@@ -556,3 +556,49 @@ fn build_command_runs_configured_steps_supports_list_and_treats_empty_steps_as_n
     assert_eq!(empty_json.json()["source"], "none");
     assert_eq!(empty_json.json()["result"], "not-configured");
 }
+
+#[test]
+fn failed_tests_are_extracted_into_json_summary_and_receipt() {
+    let sandbox = Sandbox::new();
+    let repo = repo_with_config(
+        &sandbox,
+        r#"{ "verify": { "full": [
+            { "run": ["node", "-e", "console.log('test aether::tests::alpha ... FAILED\\n\\nfailures:\\n    aether::tests::alpha\\n    aether::tests::beta\\n\\ntest result: FAILED.'); process.exit(1);"] }
+        ] } }"#,
+    );
+
+    let run = verify(&sandbox, &repo, &["--json"]);
+    assert_eq!(run.code, 1);
+    let doc = run.json();
+    assert_eq!(doc["result"], "failed");
+    assert_eq!(
+        doc["steps"][0]["failedTests"],
+        serde_json::json!(["aether::tests::alpha", "aether::tests::beta"]),
+        "{doc}"
+    );
+
+    let text = verify(&sandbox, &repo, &[]);
+    assert_eq!(text.code, 1);
+    assert!(
+        text.stdout.contains("Tests fallidos: aether::tests::alpha, aether::tests::beta"),
+        "{}",
+        text.stdout
+    );
+
+    let receipt = aether_worktrees::verify::read_receipt(&repo.dir).expect("verify receipt should be written");
+    assert_eq!(receipt.level, "full");
+    assert!(!receipt.passed);
+    assert!(receipt.dirty, "uncommitted .aether/project.json makes the test repo dirty");
+    assert_eq!(receipt.failed_tests, vec!["aether::tests::alpha", "aether::tests::beta"]);
+    assert_eq!(receipt.commit.len(), 40);
+
+    // Once committed, a clean run records dirty = false.
+    repo.git(&["add", ".aether/project.json"]);
+    repo.git(&["commit", "-m", "add verify config"]);
+    let clean_run = verify(&sandbox, &repo, &["--json"]);
+    assert_eq!(clean_run.code, 1);
+    let clean_receipt = aether_worktrees::verify::read_receipt(&repo.dir).expect("clean receipt");
+    assert!(!clean_receipt.dirty);
+    assert!(!clean_receipt.passed);
+    assert_eq!(clean_receipt.failed_tests, vec!["aether::tests::alpha", "aether::tests::beta"]);
+}

@@ -386,9 +386,40 @@ fn readiness_of(plan: &worktree::Plan) -> Readiness {
         Readiness::Not(format!("No está lista para integrar: tiene {pending} {} sin commitear; falta hacer commit.", if pending == 1 { "cambio" } else { "cambios" }))
     } else if entry.ahead == 0 {
         Readiness::Not(format!("No hay nada que integrar: la rama no tiene commits que {} no tenga.", clean(&base.branch, 60)))
+    } else if let Some(why) = failed_verify_on_head(&plan.path) {
+        Readiness::Not(why)
     } else {
         Readiness::Ready { base: base.branch, ahead: entry.ahead, behind: entry.behind }
     }
+}
+
+fn failed_verify_on_head(worktree: &Path) -> Option<String> {
+    let receipt = aether_worktrees::verify::read_receipt(worktree)?;
+    if receipt.dirty || receipt.passed {
+        return None;
+    }
+    let head = std::process::Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(worktree)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())?;
+    if receipt.commit != head {
+        return None;
+    }
+    let tests = if receipt.failed_tests.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", clean(&receipt.failed_tests.join(", "), 240))
+    };
+    Some(format!(
+        "No está lista para integrar: la última verificación ({}) falló en este commit{tests}.",
+        clean(&receipt.level, 20)
+    ))
 }
 
 const NO_USAGE: &str = "sin datos de uso";

@@ -77,7 +77,16 @@ fn quick_verify(worktree: &Path) -> Result<(), String> {
         verify::Outcome::NotConfigured => Err("no hay verificación rápida configurada".to_owned()),
         verify::Outcome::Failed => {
             let failed = report.steps.iter().find(|s| s.status != verify::StepStatus::Passed);
-            let detail = failed.map(|s| format!("{}: {}", s.step.command_line(), clean(&s.output_tail, 200))).unwrap_or_else(|| "algún paso no llegó a correr".to_owned());
+            let detail = failed
+                .map(|s| {
+                    let tests = if s.failed_tests.is_empty() {
+                        String::new()
+                    } else {
+                        format!("tests fallidos: {}; ", clean(&s.failed_tests.join(", "), 240))
+                    };
+                    format!("{}: {tests}{}", s.step.command_line(), clean(&s.output_tail, 200))
+                })
+                .unwrap_or_else(|| "algún paso no llegó a correr".to_owned());
             Err(format!("la verificación rápida falló ({detail})"))
         }
     }

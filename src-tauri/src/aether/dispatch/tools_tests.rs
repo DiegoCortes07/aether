@@ -2625,6 +2625,46 @@ fn a_mission_with_uncommitted_work_is_reported_as_not_ready_to_integrate() {
 }
 
 #[test]
+fn a_mission_whose_last_verify_failed_on_head_is_reported_as_not_ready_to_integrate() {
+    let r = rig();
+    assert!(dispatch(&r, "roja").starts_with("Hecho. Creé el worktree "));
+    let worktree = r.t.root.join("proj-worktrees").join("roja");
+    std::fs::write(worktree.join("menu.css"), "nav { color: red }\n").unwrap();
+    git(&worktree, &["add", "menu.css"]);
+    git(&worktree, &["commit", "-q", "-m", "fix: menu"]);
+    let head = String::from_utf8(
+        std::process::Command::new("git").args(["rev-parse", "HEAD"]).current_dir(&worktree).output().unwrap().stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+    let git_dir_raw = String::from_utf8(
+        std::process::Command::new("git").args(["rev-parse", "--git-dir"]).current_dir(&worktree).output().unwrap().stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+    let git_dir = {
+        let p = std::path::PathBuf::from(&git_dir_raw);
+        if p.is_absolute() { p } else { worktree.join(p) }
+    };
+    let receipt = serde_json::json!({
+        "commit": head,
+        "dirty": false,
+        "level": "full",
+        "passed": false,
+        "failedTests": ["aether::tests::broken_case"],
+        "finishedAt": 1764912000
+    });
+    std::fs::write(git_dir.join("aether-last-verify.json"), serde_json::to_string_pretty(&receipt).unwrap()).unwrap();
+    r.host.alive.store(false, Ordering::SeqCst);
+    assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Misión «roja»"))), "{:?}", r.says());
+    let report = r.says().into_iter().find(|s| s.starts_with("Misión «roja»")).unwrap();
+    assert!(report.contains("No está lista para integrar: la última verificación (full) falló en este commit (aether::tests::broken_case)."), "{report}");
+    assert!(!report.contains("Lista para integrar"), "{report}");
+}
+
+#[test]
 fn a_task_too_long_for_the_closing_line_is_typed_as_it_is_and_a_mission_with_no_task_gets_none() {
     let long = "a".repeat(crate::aether::FIRST_TASK_CHARS - 20);
     assert_eq!(super::tools::with_finish(long.clone()), long);

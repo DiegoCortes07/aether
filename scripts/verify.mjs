@@ -11,7 +11,7 @@
 // The Rust suite builds git repositories under the temp directory and refuses one under AppData or inside another
 // repository, so a plain `cargo test` fails dozens of tests on Windows. This points TEMP at a folder next to the
 // checkout. `aether-worktrees verify` runs this script (`.aether/project.json`).
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -75,9 +75,81 @@ export function onPath(program, env = process.env) {
     .some((dir) => exts.some((ext) => fs.existsSync(path.join(dir, program + ext))));
 }
 
-// A folder next to the checkout: outside AppData and outside any repository, shared by nothing else.
+function tempDirKey(checkout) {
+  const base = path.basename(checkout).replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '');
+  return base || 'checkout';
+}
+
+// A folder next to the checkout, isolated per checkout/worktree: outside AppData and outside any repository.
 export function tempDir(checkout) {
-  return path.join(path.dirname(checkout), '.aether-test-temp');
+  return path.join(path.dirname(checkout), '.aether-test-temp', tempDirKey(checkout));
+}
+
+export function extractFailedTests(output) {
+  if (typeof output !== 'string' || !output) return [];
+  const seen = new Set();
+  const names = [];
+  const add = (raw) => {
+    const name = raw.trim();
+    if (!name || seen.has(name)) return;
+    seen.add(name);
+    names.push(name);
+  };
+  let inRustFailures = false;
+  for (const rawLine of output.split(/\r?\n/)) {
+    const line = rawLine.trimEnd();
+    if (inRustFailures) {
+      if (!line || line.startsWith('test result:')) {
+        inRustFailures = false;
+      } else {
+        const m = /^    (\S+)$/.exec(line);
+        if (m) add(m[1]);
+        continue;
+      }
+    }
+    if (line === 'failures:') {
+      inRustFailures = true;
+      continue;
+    }
+    const rustInline = /^test\s+(\S+)\s+\.\.\.\s+FAILED\b/.exec(line);
+    if (rustInline) {
+      add(rustInline[1]);
+      continue;
+    }
+    const tap = /^not ok \d+\s+-\s+(.+)$/.exec(line);
+    if (tap) {
+      add(tap[1]);
+      continue;
+    }
+    const spec = /^\s*[✖×]\s+(.+?)(?:\s+\(\d+(?:\.\d+)?m?s\))?$/.exec(line);
+    if (spec && !spec[1].endsWith(':')) {
+      add(spec[1]);
+    }
+  }
+  return names;
+}
+
+export function writeVerifyReceipt(checkout, { level, passed, failedTests = [] }) {
+  if (level !== 'quick' && level !== 'full') return null;
+  const git = (args) => spawnSync('git', args, { cwd: checkout, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+  const dirRes = git(['rev-parse', '--git-dir']);
+  if (dirRes.status !== 0) return null;
+  const headRes = git(['rev-parse', 'HEAD']);
+  if (headRes.status !== 0) return null;
+  const statusRes = git(['status', '--porcelain']);
+  if (statusRes.status !== 0) return null;
+  const gitDir = path.resolve(checkout, dirRes.stdout.trim());
+  const receiptFile = path.join(gitDir, 'aether-last-verify.json');
+  const payload = {
+    commit: headRes.stdout.trim(),
+    dirty: statusRes.stdout.trim().length > 0,
+    level,
+    passed: Boolean(passed),
+    failedTests: Array.isArray(failedTests) ? failedTests : [],
+    finishedAt: Math.floor(Date.now() / 1000),
+  };
+  fs.writeFileSync(receiptFile, `${JSON.stringify(payload, null, 2)}\n`);
+  return receiptFile;
 }
 
 // Machine-wide semaphore directory. Uses LOCALAPPDATA on Windows because `verify.mjs` redirects TEMP per checkout.
@@ -318,7 +390,29 @@ export function acquireBuildSlot(options = {}) {
   });
 }
 
-function main() {
+function runStep(program, args, cwd, env) {
+  return new Promise((resolve) => {
+    const child = spawn(program, args, {
+      cwd,
+      env,
+      stdio: ['inherit', 'pipe', 'pipe'],
+      shell: program.endsWith('.cmd'),
+    });
+    const maxCaptured = 2 * 1024 * 1024;
+    let captured = '';
+    const record = (chunk) => {
+      const text = chunk.toString('utf8');
+      captured += text;
+      if (captured.length > maxCaptured) captured = captured.slice(-maxCaptured);
+    };
+    child.stdout?.on('data', (chunk) => { process.stdout.write(chunk); record(chunk); });
+    child.stderr?.on('data', (chunk) => { process.stderr.write(chunk); record(chunk); });
+    child.on('error', () => resolve({ status: 1, output: captured }));
+    child.on('close', (code) => resolve({ status: code ?? 1, output: captured }));
+  });
+}
+
+async function main() {
   const plan = steps(level, extra);
   if (!plan) {
     console.error('uso: node scripts/verify.mjs quick|full|build [-- <argumentos de cargo test>]');
@@ -335,12 +429,14 @@ function main() {
   process.once('SIGINT', onSigint);
   process.once('SIGTERM', onSigterm);
 
+  const temp = tempDir(root);
   try {
-    const temp = tempDir(root);
+    try { fs.rmSync(temp, { recursive: true, force: true }); } catch {}
     fs.mkdirSync(temp, { recursive: true });
     const env = environment(process.env, temp, onPath, guard.heldEnvValue);
     if (env.RUSTC_WRAPPER === 'sccache' && !process.env.RUSTC_WRAPPER) console.error('caché de compilación: sccache');
     const report = [];
+    const failedTests = [];
     let failed = false;
     for (const [program, args, folder] of plan) {
       const label = `${program} ${args.join(' ')}${folder === '.' ? '' : `  (en ${folder})`}`;
@@ -348,15 +444,23 @@ function main() {
       console.error(`\n== ${label}`);
       const started = Date.now();
       // `.cmd` shims need a shell on Windows; every argument here is fixed text or the caller's own test filter.
-      const done = spawnSync(program, args, { cwd: path.join(root, folder), env, stdio: 'inherit', shell: program.endsWith('.cmd') });
+      const done = await runStep(program, args, path.join(root, folder), env);
       const seconds = ((Date.now() - started) / 1000).toFixed(1);
       failed = done.status !== 0;
+      if (failed) {
+        for (const name of extractFailedTests(done.output)) {
+          if (!failedTests.includes(name)) failedTests.push(name);
+        }
+      }
       report.push(`${failed ? 'FALLÓ' : 'ok   '} ${seconds.padStart(7)} s  ${label}`);
     }
+    try { writeVerifyReceipt(root, { level, passed: !failed, failedTests }); } catch {}
     console.error(`\n${level === 'build' ? 'Compilación' : `Verificación ${level}`}:`);
     for (const line of report) console.error(`  ${line}`);
+    if (failedTests.length > 0) console.error(`  Tests fallidos: ${failedTests.join(', ')}`);
     return failed ? 1 : 0;
   } finally {
+    try { fs.rmSync(temp, { recursive: true, force: true }); } catch {}
     process.removeListener('SIGINT', onSigint);
     process.removeListener('SIGTERM', onSigterm);
     process.removeListener('exit', release);
@@ -364,4 +468,6 @@ function main() {
   }
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) process.exit(main());
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().then((code) => process.exit(code));
+}

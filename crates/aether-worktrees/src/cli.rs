@@ -591,6 +591,17 @@ fn verify_summary(report: &Report, timeout_secs: u64) -> String {
         let padding = " ".repeat(width - status.chars().count());
         summary.push_str(&format!("  {status}{padding}  {detail}\n"));
     }
+    let mut failed_tests = Vec::new();
+    for result in &report.steps {
+        for name in &result.failed_tests {
+            if !failed_tests.contains(name) {
+                failed_tests.push(name.clone());
+            }
+        }
+    }
+    if !failed_tests.is_empty() {
+        summary.push_str(&format!("  Tests fallidos: {}\n", failed_tests.join(", ")));
+    }
     summary
 }
 
@@ -608,6 +619,7 @@ fn verify_report_json(report: &Report) -> Value {
                 "durationMs": u64::try_from(result.duration.as_millis()).unwrap_or(u64::MAX),
                 "accelerator": result.accelerator,
                 "outputTail": result.output_tail,
+                "failedTests": result.failed_tests,
             })
         })
         .collect();
