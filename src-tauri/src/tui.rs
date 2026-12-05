@@ -333,8 +333,11 @@ struct Content {
     /// A board built this content: an empty radar then means that no session is active (tui-remodel S5), not that
     /// nothing was read.
     observed: bool,
-    /// A working session's row is on the radar, so its dot turns (`motion.rs`).
+    /// Something of the radar moves with the animations' frames (`motion.rs`): the dot of a working session's row, or,
+    /// with «Riel · Órbita», the moon of a session at work (running a tool included).
     moving: bool,
+    /// How far round the moon of each session is (`universe::orbit::Travel`), as the board keeps it.
+    travel: universe::orbit::Travel,
     /// The animation frame the radar draws (`Board::set_phase`); `None` draws every glyph still.
     phase: Option<u64>,
 }
@@ -434,6 +437,9 @@ struct Board {
     motion: motion::Clock,
     /// The animation frame on screen, carried into every content the board builds.
     phase: Option<u64>,
+    /// How far round the moon of each session of the rail is (`universe::orbit::Travel`): noted at every rebuild, so a
+    /// moon goes on from where it was whatever its session did in between.
+    travel: universe::orbit::Travel,
 }
 
 impl Board {
@@ -516,7 +522,7 @@ impl Board {
         self.content.as_ref()
     }
 
-    /// Whether the radar shows something that moves: a working session's turning dot.
+    /// Whether the radar shows something that moves: a working session's turning dot, or its moon in «Riel · Órbita».
     fn moving(&self) -> bool {
         self.content.as_ref().is_some_and(|content| content.moving)
     }
@@ -952,8 +958,12 @@ impl Board {
             name.map_or_else(|| line.line(), |name| format!("{} ·{name}", line.line()))
         };
         let radar_text = tree.iter().map(named).collect();
-        let moving = roster::moving(&tree);
-        let content = Content { header, radar: radar_text, selected: self.selection.index(), detail, session, nav: self.nav.clone(), stats, tree, filter, observed: true, moving, phase: self.phase };
+        // The moons of «Riel · Órbita»: who goes round is noted at the clock's frame now (the one on screen may be an
+        // old one after a rest), and a session at work, running a tool included, keeps the frames coming there.
+        let travellers = roster::travellers(&tree);
+        self.travel.note(travellers.iter().map(|(id, going)| (id.as_str(), *going)), self.motion.phase());
+        let moving = roster::moving(&tree) || (interface::rail() && travellers.iter().any(|(_, going)| *going));
+        let content = Content { header, radar: radar_text, selected: self.selection.index(), detail, session, nav: self.nav.clone(), stats, tree, filter, observed: true, moving, travel: self.travel.clone(), phase: self.phase };
         self.bucket = now / AGE_BUCKET_MS;
         let changed = !self.content.as_ref().is_some_and(|old| old.same_screen(&content));
         self.content = Some(content);
@@ -3002,7 +3012,7 @@ fn render_board_chat_in(frame: &mut Frame, area: Rect, state: &State, hud: Optio
                         render_input(frame, state, p.input, &[], panel.and_then(Panel::find_status), universe::NIGHT);
                     }
                     None => {
-                        render_rail(frame, &p, state, hud, content, panel, quota, label.as_deref(), bar);
+                        render_rail(frame, &p, state, content, panel, quota, label.as_deref(), bar);
                         render_input(frame, state, p.input, &[], panel.and_then(Panel::find_status), universe::NIGHT);
                         render_sheet(frame, area, p.detail, content);
                     }
@@ -3068,12 +3078,12 @@ fn render_panels(frame: &mut Frame, p: &layout::Panels, state: &State, content: 
 }
 
 /// «Riel · Órbita» (bandeja-riel-orbita S8): one sheet of night with no boxes but the input's. The rail on the left (the
-/// brand and the radar's rows, unboxed), the chat in the centre with the engine over it and what the bar would say that
-/// is needed to operate at the right of that row (`hud::essentials`: only when something is not well, or PLAN/EDITA),
+/// brand and the radar's rows, unboxed), the chat in the centre with the engine over it and, at the right of that row,
+/// the mode in force (`hud::modes`: PLAN or EDITA, the autonomy's profile; the observer and Engram are not named),
 /// the input box and the quiet key hints under it, and the quotas at the right (or one line over the chat). Every part
 /// is drawn inside the rects `layout::rail` gives, which every click is tested against.
 #[allow(clippy::too_many_arguments)]
-fn render_rail(frame: &mut Frame, p: &layout::Panels, state: &State, hud: Option<&HudModel>, content: &Content, panel: Option<&Panel>, quota: &Quota, label: Option<&str>, bar: &'static [shortcuts::Hint]) {
+fn render_rail(frame: &mut Frame, p: &layout::Panels, state: &State, content: &Content, panel: Option<&Panel>, quota: &Quota, label: Option<&str>, bar: &'static [shortcuts::Hint]) {
     let list = theme::block("Radar").inner(p.radar);
     let chat_area = theme::block(AETHER_TITLE).inner(p.aether);
     let focus = state.focus == Focus::Input && state.modal.is_none();
@@ -3082,6 +3092,12 @@ fn render_rail(frame: &mut Frame, p: &layout::Panels, state: &State, hud: Option
     let mark = wordmark();
     let mark_area = Rect::new(list.x + 1, p.hud.y + 1, WORDMARK_COLS.min(list.width.saturating_sub(1)), mark.len() as u16);
     frame.render_widget(Paragraph::new(mark), mark_area);
+    let lit = match (state.modal, state.focus) {
+        (Some(_), _) => Lit::Nothing,
+        (None, Focus::Navigation) => Lit::Rail,
+        (None, Focus::Input) => Lit::Chat,
+    };
+    render_constellation(frame.buffer_mut(), p, lit);
     render_radar(frame, p.radar, content, theme::Halo::Idle, false);
     // Standing on a session of the rail shows what one needs to know of it, under the rows (S9).
     let view = radar_view(content, usize::from(list.width), usize::from(list.height), true);
@@ -3099,15 +3115,21 @@ fn render_rail(frame: &mut Frame, p: &layout::Panels, state: &State, hud: Option
             render_peek(frame, Rect::new(list.x, top, list.width, list.y + list.height - top), session);
         }
     }
-    // Over the chat: the engine at the left, what needs saying at the right.
-    let top = Rect::new(chat_area.x, p.aether.y, chat_area.width, 1);
+    // Over the chat and its rule: the engine at the left and, at the right, the mode in force. Nothing else.
+    let top = Rect::new(chat_area.x, p.aether.y.saturating_sub(1), chat_area.width, 1);
     if let Some(label) = label {
         frame.render_widget(Paragraph::new(Line::styled(label.to_owned(), quiet)), top);
     }
     let chat = hud::Chat { plan: panel.is_some_and(Panel::plan_mode), auto: panel.and_then(Panel::autonomy_badge).map(str::to_owned) };
-    let essentials = hud::essentials(hud, panel.map(Panel::memory_state), &chat, panel.is_some_and(Panel::edits_mode));
-    if !essentials.is_empty() {
-        frame.render_widget(Paragraph::new(Line::from(essentials).right_aligned()), top);
+    let mut modes = Vec::new();
+    for pill in hud::modes(&chat, panel.is_some_and(Panel::edits_mode)) {
+        if !modes.is_empty() {
+            modes.push(Span::raw(" "));
+        }
+        modes.push(pill);
+    }
+    if !modes.is_empty() {
+        frame.render_widget(Paragraph::new(Line::from(modes).right_aligned()), top);
     }
     if let Some(panel) = panel {
         chat::render(frame, chat_area, panel);
@@ -3127,6 +3149,68 @@ fn render_rail(frame: &mut Frame, p: &layout::Panels, state: &State, hud: Option
         frame.render_widget(Paragraph::new(Line::from(spans)), Rect::new(input_box.x + 2, hints_y, input_box.width.saturating_sub(2), 1));
     }
     render_right(frame, p.quota, quota, content, panel.and_then(|panel| panel.live_test.progress()));
+}
+
+/// Which zone of «Riel · Órbita» the keys are in: the lines beside it wear its colour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lit {
+    /// A window floats over the screen: every line is at rest.
+    Nothing,
+    /// The keys move in the rail: the line between it and the chat is cyan.
+    Rail,
+    /// The keys write to AETHER: the lines round the chat are a quiet lavender.
+    Chat,
+}
+
+/// How far into the night a trail is at each of its last cells, and the glyph it thins out to there.
+const TRAIL_END: [(&str, f32); 3] = [("╎", 0.35), ("┊", 0.6), ("·", 0.8)];
+
+/// The lines of «Riel · Órbita», which part its zones without boxing them: a constellation round the chat. A rule on
+/// the top row of `p.aether` (under the row over the chat) joins two stars, and from each star a trail goes down
+/// between the chat and its neighbour, a cell of air away from the chat, to the row of the key hints, where it thins
+/// out and fades into the night (`TRAIL_END`). With no right column there is nothing to part the chat from on that side: one star, one trail,
+/// and the rule fades out where the chat ends.
+///
+/// At rest the lines are `theme::FAINT` and the stars `theme::CALM`, the night sky's own dim violet. The lines beside
+/// the zone the keys are in (`lit`) wear its colour, well into the night so they never compete with the text. Every
+/// colour is one of the theme's or a mix of one with the night, so `/theme` recolours them (`theme::repaint`).
+fn render_constellation(buf: &mut ratatui::buffer::Buffer, p: &layout::Panels, lit: Lit) {
+    let night = |colour: ratatui::style::Color, t: f32| theme::mix(colour, universe::NIGHT, t);
+    // A line's colour, `fade` of the way into the night, and its star's.
+    let (calm, cyan, lavender) = ((theme::FAINT, 0.0, theme::CALM), (theme::CYAN, 0.55, theme::CYAN), (theme::FOCUS, 0.7, night(theme::FOCUS, 0.25)));
+    let (left_side, right_side, rule) = match lit {
+        Lit::Nothing => (calm, calm, calm),
+        Lit::Rail => (cyan, calm, calm),
+        Lit::Chat => (lavender, lavender, lavender),
+    };
+    let ink = |(colour, depth, _): (ratatui::style::Color, f32, ratatui::style::Color), fade: f32| if depth + fade == 0.0 { colour } else { night(colour, depth + (1.0 - depth) * fade) };
+    let mut put = |x: u16, y: u16, symbol: &str, colour: ratatui::style::Color| {
+        if let Some(cell) = buf.cell_mut((x, y)) {
+            cell.set_symbol(symbol).set_fg(colour);
+        }
+    };
+    // The trails are the columns right before and right after `p.aether`, whose own first and last columns are the air
+    // between each line and the chat (`layout::rail`).
+    let (left, right, top) = (p.aether.x.saturating_sub(1), p.aether.x + p.aether.width, p.aether.y);
+    // The trails end on the row of the key hints, right under the input box.
+    let bottom = layout::input_box(p.input).bottom();
+    let beside_right = p.quota.height > 1;
+    let ends = TRAIL_END.len() as u16;
+    for (x, side) in [(left, left_side)].into_iter().chain(beside_right.then_some((right, right_side))) {
+        put(x, top, "✦", side.2);
+        for y in top + 1..=bottom {
+            match TRAIL_END.get(usize::from((y + ends).saturating_sub(bottom + 1))).filter(|_| y + ends > bottom) {
+                Some((symbol, fade)) => put(x, y, symbol, ink(side, *fade)),
+                None => put(x, y, "│", ink(side, 0.0)),
+            }
+        }
+    }
+    // The rule: between the stars, or from the star to the chat's last column, fading out there.
+    let last = right.saturating_sub(if beside_right { 1 } else { 2 });
+    for x in left + 1..=last {
+        let fade = if beside_right { None } else { TRAIL_END.get(usize::from((x + ends).saturating_sub(last + 1))).filter(|_| x + ends > last) };
+        put(x, top, "─", ink(rule, fade.map_or(0.0, |(_, fade)| *fade)));
+    }
 }
 
 /// The live run in course as a row of the rail (bandeja-riel-orbita S13), `width` cells wide: a cyan dot that beats
@@ -3173,16 +3257,16 @@ const RIGHT_INSET: u16 = 3;
 /// The right column of «Riel · Órbita» (bandeja-riel-orbita S10): the planet in its orbit at the top, the row of its
 /// ornaments under it (`/planet`; blank by default) and the quotas as thin bars (`Quota::rail_lines`). On a screen
 /// without that column (`area` one row high, over the chat, S14) the quotas are one line of numbers instead. The moons
-/// of the orbit (S12) are the rail's sessions; they move with the animations' frame only while some agent works
-/// (`Content::moving`), and are at their place of rest otherwise.
+/// of the orbit (S12) are the rail's sessions: one goes round, at the animations' frames, only while its agent works,
+/// and is still wherever that left it otherwise (`Content::travel`).
 fn render_right(frame: &mut Frame, area: Rect, quota: &Quota, content: &Content, live: Option<crate::live_test::Progress>) {
     if area.height <= 1 {
         frame.render_widget(Paragraph::new(quota.rail_line(usize::from(area.width))), area);
         return;
     }
-    let moons = roster::moons(&content.tree, content.selected);
+    let moons = roster::moons(&content.tree, content.selected, &content.travel);
     let steps = live.map(|progress| (progress.done, progress.total));
-    let orbit = universe::orbit::lines(universe::ornaments(), &moons, content.phase.filter(|_| content.moving), steps);
+    let orbit = universe::orbit::lines(universe::ornaments(), &moons, content.phase, steps);
     let rows = u16::try_from(orbit.len()).unwrap_or(u16::MAX).min(area.height);
     frame.render_widget(Paragraph::new(orbit), Rect::new(area.x, area.y, area.width.min(universe::orbit::COLS), rows));
     if area.height > RIGHT_QUOTAS_AT {

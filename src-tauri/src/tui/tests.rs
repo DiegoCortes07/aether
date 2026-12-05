@@ -6773,10 +6773,10 @@ fn a_paste_with_no_system_clipboard_says_so_and_any_other_failure_keeps_its_word
 }
 
 /// bandeja-riel-orbita S7, S8: «/interfaz riel» draws one sheet with no boxes but the input's: no status bar, the brand
-/// over the rail, and what the bar said that is needed to operate (here: no observer) over the chat; under 100 columns,
+/// over the rail, and nothing of the observer over the chat (the classic bar says it); under 100 columns,
 /// and with the classic interface, the screen is the one of today.
 #[test]
-fn the_rail_interface_draws_no_hud_row_and_no_box_but_the_inputs_and_keeps_the_observers_state_over_the_chat() {
+fn the_rail_interface_draws_no_hud_row_and_no_box_but_the_inputs_and_says_nothing_of_the_observer() {
     let classic = screen(&drawn(140, 44, &State::default()));
     interface::set(interface::Interface::Rail);
     let rail = screen(&drawn(140, 44, &State::default()));
@@ -6785,19 +6785,93 @@ fn the_rail_interface_draws_no_hud_row_and_no_box_but_the_inputs_and_keeps_the_o
     let rows: Vec<&str> = rail.lines().collect();
     assert_eq!(rail.matches('╭').count(), 1, "one box, the input's: {rail}");
     assert!(rows[39].contains('╭') && rows[41].contains('╰'), "the input box sits over the hints: {rail}");
-    assert!(rows[1].starts_with("   ▀▀▀ ▀▀▀ ▀▀▀"), "AETHER in pixels over the rail: {rail}");
+    assert!(rows[1].starts_with("  ▀▀▀ ▀▀▀ ▀▀▀"), "AETHER in pixels over the rail: {rail}");
     assert!(!rail.contains(crate::version::VERSION), "no status bar: {rail}");
     // The right column (S10): the planet in its orbit at the top, the quotas from row 16 on.
     let right = |row: &str| row.chars().skip(111).collect::<String>();
     assert!(rows[1..14].iter().filter(|row| right(row).contains('▀') || right(row).contains('▄')).count() >= 10, "{rail}");
     assert!(rows[16..].iter().any(|row| right(row).contains("Claude")), "{rail}");
-    assert!(rows[1].contains("Observador") && rows[1].contains("sin señal"), "the observer's state stays in sight: {rail}");
+    assert!(!rail.contains("Observador") && !rail.contains("sin señal"), "the observer's state is the classic bar's: {rail}");
     assert!(rows[42].contains("i escribir"), "the key hints under the box: {:?}", rows[42]);
     for screen in [&classic, &narrow] {
         let hud = screen.lines().next().unwrap();
         assert!(hud.starts_with(" ✦ AETHER │  Observador"), "{screen}");
     }
     assert_eq!(classic, screen(&drawn(140, 44, &State::default())), "switching back draws today's screen again");
+}
+
+/// Over the chat «Riel · Órbita» names the engine AETHER runs on and the mode the user turned on, nothing else: with no
+/// observer and Engram not available (what the classic bar says with a chip each), the row says only PLAN.
+#[test]
+fn over_the_chat_the_rail_says_the_mode_in_force_and_nothing_of_the_observer_or_engram() {
+    struct Plain;
+    impl chat::Engine for Plain {
+        fn say(&self, _: &str, _: Option<&str>) -> Result<(), String> { unreachable!() }
+        fn cancel(&self) {}
+    }
+    let (_tx, rx) = std::sync::mpsc::channel();
+    let mut panel = Panel::new(std::sync::Arc::new(Plain), rx).with_memory_state("offline");
+    let draw = |panel: &Panel| {
+        interface::set(interface::Interface::Rail);
+        let mut terminal = Terminal::new(TestBackend::new(140, 44)).unwrap();
+        terminal.draw(|f| render_board_chat(f, &State::default(), None, None, &Picker::default(), Some(panel))).unwrap();
+        interface::set(interface::Interface::Classic);
+        screen(&terminal).lines().nth(1).unwrap().chars().skip(27).take(83).collect::<String>()
+    };
+    assert_eq!(draw(&panel).trim(), "", "nothing but the engine, which this panel has none of");
+    panel.run_command_scoped("plan on", None);
+    assert_eq!(draw(&panel).trim(), "PLAN");
+}
+
+/// «Riel · Órbita» marks its three zones with a constellation, not with boxes: under the row over the chat a rule joins
+/// two stars, and from each star a trail goes down between the chat and its neighbour and fades out by the key hints.
+/// The trail beside the zone the keys are in wears its colour (cyan while navigating the rail, lavender on both sides of
+/// the chat while typing), and every colour is one the themes know, so `/theme` recolours the lines too. Without the
+/// right column there is one star and one trail, and the rule fades out where the chat ends.
+#[test]
+fn the_rail_frames_the_chat_with_a_constellation_whose_colours_follow_the_focus_and_the_theme() {
+    interface::set(interface::Interface::Rail);
+    let navigating = drawn(140, 44, &State::default());
+    let mut input = State::default();
+    input.focus = Focus::Input;
+    let typing = drawn(140, 44, &input);
+    let narrow = drawn(110, 40, &State::default());
+    interface::set(interface::Interface::Classic);
+    let cell = |terminal: &Terminal<TestBackend>, x: u16, y: u16| {
+        let cell = &terminal.backend().buffer()[(x, y)];
+        (cell.symbol().to_owned(), cell.fg)
+    };
+    let night = |colour: ratatui::style::Color, t: f32| theme::mix(colour, universe::NIGHT, t);
+    // The shape: the stars on the row between the header and the chat, the rule between them, a trail under each.
+    for terminal in [&navigating, &typing] {
+        assert_eq!((cell(terminal, 26, 2).0.as_str(), cell(terminal, 110, 2).0.as_str()), ("✦", "✦"), "{}", screen(terminal));
+        assert!((27..110).all(|x| cell(terminal, x, 2).0 == "─"), "the rule joins them: {}", screen(terminal));
+        for x in [26, 110] {
+            assert!((3..=39).all(|y| cell(terminal, x, y).0 == "│"), "a trail under the star at {x}: {}", screen(terminal));
+            assert_eq!([40, 41, 42].map(|y| cell(terminal, x, y).0), ["╎", "┊", "·"], "it thins out by the hints");
+        }
+        assert_eq!(screen(terminal).lines().nth(2).unwrap().matches('✦').count(), 2);
+        let lines = [26, 110].into_iter().flat_map(|x| (2..=42).map(move |y| (x, y))).chain((27..110).map(|x| (x, 2)));
+        for (x, y) in lines {
+            assert!(theme::themed(cell(terminal, x, y).1), "({x}, {y}) is drawn in {:?}, which no theme knows", cell(terminal, x, y).1);
+        }
+    }
+    // Navigating: the rail's side is cyan, the rest is at rest.
+    assert_eq!((cell(&navigating, 26, 2).1, cell(&navigating, 26, 3).1), (theme::CYAN, night(theme::CYAN, 0.55)));
+    assert_eq!((cell(&navigating, 110, 2).1, cell(&navigating, 110, 3).1, cell(&navigating, 60, 2).1), (theme::CALM, theme::FAINT, theme::FAINT));
+    // Typing: both sides of the chat and its rule are a quiet lavender.
+    for x in [26, 110] {
+        assert_eq!((cell(&typing, x, 2).1, cell(&typing, x, 3).1), (night(theme::FOCUS, 0.25), night(theme::FOCUS, 0.7)));
+    }
+    assert_eq!(cell(&typing, 60, 2).1, night(theme::FOCUS, 0.7));
+    // Every trail fades into the night as it goes down.
+    assert_eq!([40, 41, 42].map(|y| cell(&navigating, 110, y).1), [0.35, 0.6, 0.8].map(|t| night(theme::FAINT, t)));
+    // No right column: the quotas are a line at the top, so the header, the rule and the chat are a row lower; one
+    // star, one trail, and the rule fades out at the chat's last columns.
+    assert_eq!((cell(&narrow, 26, 3).0.as_str(), screen(&narrow).lines().nth(3).unwrap().matches('✦').count()), ("✦", 1), "{}", screen(&narrow));
+    assert!((27..109).all(|x| cell(&narrow, x, 3).0 == "─") && cell(&narrow, 109, 3).0 == " ", "{}", screen(&narrow));
+    assert!((4..=35).all(|y| cell(&narrow, 26, y).0 == "│") && (4..=38).all(|y| cell(&narrow, 109, y).0 == " "), "{}", screen(&narrow));
+    assert_eq!((cell(&narrow, 27, 3).1, cell(&narrow, 108, 3).1), (theme::FAINT, night(theme::FAINT, 0.8)), "the rule fades out");
 }
 
 /// What a session last said, under the rail (bandeja-riel-orbita S9), breaks between words; a word longer than a row
@@ -6836,7 +6910,10 @@ fn the_orbit_moves_with_the_animations_frames_only_while_some_agent_works() {
     let right = |state: &'static str, phase: u64| {
         let tree = tree::tree(&[row(state)], &std::collections::HashSet::new());
         let moving = roster::moving(&tree);
-        let content = Content { tree, moving, phase: Some(phase), ..Content::default() };
+        // The board notes who goes round when it reads the sessions: here, at the first frame.
+        let mut travel = universe::orbit::Travel::default();
+        travel.note(roster::travellers(&tree).iter().map(|(id, going)| (id.as_str(), *going)), Some(0));
+        let content = Content { tree, moving, travel, phase: Some(phase), ..Content::default() };
         let mut terminal = Terminal::new(TestBackend::new(28, 14)).unwrap();
         terminal.draw(|f| render_right(f, f.area(), &Quota::empty(), &content, None)).unwrap();
         (moving, terminal.backend().buffer().clone())

@@ -39,7 +39,7 @@
 use super::radar::{clean, RadarRow};
 use super::theme;
 use super::tree::{is_active, TreeLine, CURSOR};
-use super::universe::orbit::{Doing, Moon};
+use super::universe::orbit::{Doing, Moon, Travel};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
 use std::ops::Range;
@@ -475,20 +475,37 @@ fn turns(row: &RadarRow) -> bool {
 
 /// The moons of the orbit (bandeja-riel-orbita S12): one per root session of `tree` the rail lists, in its order, with
 /// what its agent does, its brand's colour and whether the cursor stands on it or on one of its sub-agents. A folded
-/// project lists no session, so its sessions have no moon either.
-pub(super) fn moons(tree: &[TreeLine], selected: Option<usize>) -> Vec<Moon> {
+/// project lists no session, so its sessions have no moon either. How far round each one is comes from `travel`.
+pub(super) fn moons(tree: &[TreeLine], selected: Option<usize>, travel: &Travel) -> Vec<Moon> {
     projects(tree, selected)
         .iter()
         .flat_map(|project| project.families.iter())
-        .map(|family| {
-            let doing = match family.row.state {
-                "error" => Doing::Failed,
-                "waiting-permission" => Doing::Waiting,
-                "working" | "running-tool" => Doing::Working,
-                _ => Doing::Idle,
-            };
-            Moon { doing, colour: theme::identity_of(&family.row.agent, family.row.source.as_deref()).color, selected: family.open }
+        .map(|family| Moon {
+            doing: doing(family.row),
+            colour: theme::identity_of(&family.row.agent, family.row.source.as_deref()).color,
+            selected: family.open,
+            leg: travel.leg(&family.row.id),
         })
+        .collect()
+}
+
+/// What the moon of a root session says its agent does. Running a tool is working: the moon goes on round.
+fn doing(row: &RadarRow) -> Doing {
+    match row.state {
+        "error" => Doing::Failed,
+        "waiting-permission" => Doing::Waiting,
+        "working" | "running-tool" => Doing::Working,
+        _ => Doing::Idle,
+    }
+}
+
+/// The sessions that have a moon (`moons`), in the rail's order: the id of each and whether its moon goes round. What
+/// the board notes in its `Travel` at every reading, and what keeps the loop waking for the orbit's frames.
+pub(super) fn travellers(tree: &[TreeLine]) -> Vec<(String, bool)> {
+    projects(tree, None)
+        .iter()
+        .flat_map(|project| project.families.iter())
+        .map(|family| (family.row.id.clone(), doing(family.row) == Doing::Working))
         .collect()
 }
 

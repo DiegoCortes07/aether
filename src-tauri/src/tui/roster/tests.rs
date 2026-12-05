@@ -442,10 +442,21 @@ fn standing_on_a_session_of_the_rail_lists_its_sub_agents_instead_of_its_dots() 
 fn the_orbit_has_one_moon_per_root_session_with_what_its_agent_does_and_its_brands_colour() {
     use crate::tui::universe::orbit::Doing::{Failed, Idle, Waiting, Working};
     let tree = lines();
-    let orbit = moons(&tree, Some(REVIEW));
+    let orbit = moons(&tree, Some(REVIEW), &Travel::default());
     assert_eq!(orbit.iter().map(|m| m.doing).collect::<Vec<_>>(), [Working, Working, Waiting, Failed, Idle, Working]);
     assert_eq!(orbit.iter().map(|m| m.selected).collect::<Vec<_>>(), [true, false, false, false, false, false]);
     assert_eq!(orbit[2].colour, theme::identity_of("codex", None).color);
     assert_eq!(orbit[0].colour, theme::identity_of("claude", Some("gentle-shell")).color);
-    assert!(moons(&tree, None).iter().all(|m| !m.selected));
+    assert!(moons(&tree, None, &Travel::default()).iter().all(|m| !m.selected));
+    // The same sessions, by id, with whether each moon goes round: what the board notes to keep them on their way.
+    let going: Vec<bool> = travellers(&tree).iter().map(|(_, going)| *going).collect();
+    assert_eq!(going, orbit.iter().map(|m| m.doing == Working).collect::<Vec<_>>());
+    // Each moon is as far round as the board noted for its session: the first one listed here went round 70 frames.
+    let ids: Vec<String> = travellers(&tree).into_iter().map(|(id, _)| id).collect();
+    let mut travel = Travel::default();
+    travel.note(ids.iter().map(|id| (id.as_str(), id == &ids[0])), Some(0));
+    travel.note(ids.iter().map(|id| (id.as_str(), false)), Some(70));
+    let noted = moons(&tree, None, &travel);
+    assert_eq!(noted.iter().map(|m| m.leg).collect::<Vec<_>>(), ids.iter().map(|id| travel.leg(id)).collect::<Vec<_>>());
+    assert_ne!(noted[0].leg.place(None), Travel::default().leg(&ids[0]).place(None), "it is where its work left it");
 }

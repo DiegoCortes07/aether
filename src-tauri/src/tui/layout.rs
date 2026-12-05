@@ -235,10 +235,13 @@ pub(crate) const RAIL_FROM: u16 = 100;
 pub(crate) const RAIL_W: u16 = 24;
 /// The right column's width (S8).
 pub(crate) const RIGHT_W: u16 = 28;
-/// Cells at the left of the chat: a margin of 2, the rail and 2 of air.
-const RAIL_SIDE: u16 = 2 + RAIL_W + 2;
-/// Cells at the right of the chat while the right column is on screen: 1 of air, the column and a margin of 1.
-const RIGHT_SIDE: u16 = 1 + RIGHT_W + 1;
+/// Cells a trail takes between the chat and its neighbour: the line and a cell of air on the chat's side.
+const TRAIL_SIDE: u16 = 2;
+/// Cells at the left of the chat: a margin of 1, the rail, a cell of air and the trail that parts them.
+const RAIL_SIDE: u16 = 1 + RAIL_W + 1 + TRAIL_SIDE;
+/// Cells at the right of the chat while the right column is on screen: the trail that parts them, the column and a
+/// margin of 1.
+const RIGHT_SIDE: u16 = TRAIL_SIDE + RIGHT_W + 1;
 /// The chat's width from which the right column is beside it: the planet and the quotas never leave it narrower.
 pub(crate) const CHAT_BESIDE: u16 = 80;
 /// From this width the right column (the planet and the quotas) is on screen; under it the quotas are one line over
@@ -264,9 +267,12 @@ pub(crate) fn is_rail(p: &Panels) -> bool {
 /// with the screen and is never under `CHAT_MIN`), its input box under it (the only box on the screen) and a row of
 /// quiet hints under that.
 ///
-/// The chat and the rail are drawn without borders, but `aether` and `radar` are given one cell larger on every side
+/// The chat and the rail are drawn without boxes, but `aether` and `radar` are given one cell larger on every side
 /// than what is drawn, as if they had one: every hit-test that takes the inside of the panel's block (the chat's
-/// transcript, its buttons, the selection, a click on the radar) lands where the frame drew. `quota` is the right
+/// transcript, its buttons, the selection, a click on the radar) lands where the frame drew. The screen's only lines
+/// go round the chat: the rule under the row over the chat on `aether`'s top row, and a trail in the column right
+/// before `aether` and in the one right after it, which part the chat from the rail and from the right column (the
+/// cell of `aether` beside each is the air between the line and the chat). `quota` is the right
 /// column, or the quota line, as drawn; `detail` is the floating detail (`sheet`), over the chat; `input` is the
 /// text row(s) inside the box. No two of the others overlap.
 pub(crate) fn rail(area: Rect, input_rows: u16) -> Option<Panels> {
@@ -283,14 +289,15 @@ pub(crate) fn rail(area: Rect, input_rows: u16) -> Option<Panels> {
     let rows = input_rows.clamp(1, INPUT_MAX_ROWS).min(height - RAIL_MIN_HEIGHT + 1);
     let hints_y = y + height - 2;
     let box_y = hints_y - rows - 2;
-    let top = if right { y + 2 } else { y + 3 };
+    // From the top: a margin row, the quota line (without the right column), the row over the chat and its rule.
+    let top = if right { y + 3 } else { y + 4 };
     let chat = Rect::new(chat_x, top, chat_w, box_y - 1 - top);
     let quota = if right {
         Rect::new(x + width - 1 - RIGHT_W, y + 1, RIGHT_W, hints_y - y - 1)
     } else {
         Rect::new(chat_x, y + 1, chat_w, 1)
     };
-    let list = Rect::new(x + 2, y + RAIL_TOP, RAIL_W, hints_y - y - RAIL_TOP);
+    let list = Rect::new(x + 1, y + RAIL_TOP, RAIL_W, hints_y - y - RAIL_TOP);
     Some(Panels {
         hud: Rect::new(x, y, width, 0),
         radar: Rect::new(list.x - 1, list.y - 1, list.width + 2, list.height + 2),

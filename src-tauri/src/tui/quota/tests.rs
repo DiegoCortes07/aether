@@ -793,7 +793,7 @@ fn the_rails_quotas_are_hairline_bars_of_what_is_left_amber_under_25_and_ruby_un
     assert!(rows[codex + 1].ends_with("   5%") && rows[codex + 1].contains("━─"), "anything left shows a cell: {:?}", rows[codex + 1]);
     let agy = rows.iter().position(|row| row.ends_with("Antigravity")).expect("Antigravity's name");
     assert_eq!(rows[agy + 1], format!("{}sin lectura", " ".repeat(11)), "no reading, no bar; under the name when it does not fit beside it: {rows:#?}");
-    // Without the right column (under 138 columns): one line of numbers, the low ones in colour; providers with nothing to say are left out.
+    // Without the right column (under 139 columns): one line of numbers, the low ones in colour; providers with nothing to say are left out.
     let line = q.rail_line(79);
     let text = line_text(&line);
     assert!(text.contains("58% · 22%") && text.contains("5% · 88%") && !text.contains("Antigravity") && !text.contains("sin lectura"), "{text}");

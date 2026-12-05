@@ -237,3 +237,72 @@ fn a_running_turn_wakes_the_loop_for_its_frames() {
     assert!(waits[0] <= Duration::from_millis(60), "{waits:?}");
     assert!(draws >= 2, "the frame of phase 1 was drawn: {draws}");
 }
+
+// ---- the moons of «Riel · Órbita» keep their way ----------------------------------------------------------------------
+
+/// «Riel · Órbita» on for this test thread, back to classic when dropped.
+struct Rail;
+impl Rail {
+    fn on() -> Self {
+        crate::tui::interface::set(crate::tui::interface::Interface::Rail);
+        Rail
+    }
+}
+impl Drop for Rail {
+    fn drop(&mut self) {
+        crate::tui::interface::set(crate::tui::interface::Interface::Classic);
+    }
+}
+
+/// The session `s` of project `p` doing `kind` at `ts`.
+fn step_of(kind: Kind, ts: u64) -> AgentEvent {
+    let mut event = AgentEvent::new(Agent::Claude, "s", ts, kind);
+    event.project = Some("p".to_owned());
+    if kind == Kind::ToolStart {
+        event.tool = Some("Bash".into());
+        event.call_id = Some("c".into());
+    }
+    event
+}
+
+/// The orbit of the right column as `board` draws it now.
+fn orbit_of(board: &Board) -> Buffer {
+    let mut terminal = Terminal::new(TestBackend::new(28, 14)).unwrap();
+    terminal.draw(|f| crate::tui::render_right(f, f.area(), &crate::tui::quota::Quota::empty(), board.content().unwrap(), None)).unwrap();
+    terminal.backend().buffer().clone()
+}
+
+/// A session that runs a tool is at work: with the rail its moon goes round, so the loop keeps waking for the frames.
+/// The classic screen draws no orbit and has nothing that moves for it.
+#[test]
+fn with_the_rail_a_session_running_a_tool_keeps_the_frames_coming_for_its_moon() {
+    let events = || vec![step_of(Kind::Prompt, NOW - 2_000), step_of(Kind::ToolStart, NOW - 1_000)];
+    assert!(!board_of(events(), NOW, Clock::Still).moving(), "classic: the row of a tool does not move");
+    let _rail = Rail::on();
+    assert!(board_of(events(), NOW, Clock::Still).moving(), "rail: its moon goes round");
+}
+
+/// The moon of a session never goes back to a starting place: when its agent starts a tool it is where it was, and
+/// when its agent stops it rests where it stopped, and stays there.
+#[test]
+fn the_moon_of_a_session_keeps_its_place_when_it_starts_a_tool_and_rests_where_it_stopped() {
+    let _rail = Rail::on();
+    let mirror = |key: u64, events: Vec<AgentEvent>| Some(Mirror { key: [key, 0, 0], coverage: Coverage::Live, offset_min: 0, events: Some(events) });
+    let (prompt, tool, end) = (step_of(Kind::Prompt, NOW - 3_000), step_of(Kind::ToolStart, NOW - 2_000), step_of(Kind::TurnEnd, NOW - 1_000));
+    let (clock, at) = Clock::fake();
+    let mut board = board_of(vec![prompt.clone()], NOW, clock);
+    // It works for 20 s.
+    at.store(20_000, Ordering::SeqCst);
+    board.set_phase(board.motion.phase());
+    let working = orbit_of(&board);
+    board.sync(mirror(2, vec![prompt.clone(), tool.clone()]), NOW);
+    assert_eq!(orbit_of(&board), working, "it starts a tool: its moon is where it was");
+    // It stops: the moon rests there, not at the place of a session that never worked, and time does not move it.
+    board.sync(mirror(3, vec![prompt, tool, end.clone()]), NOW);
+    let stopped = orbit_of(&board);
+    let (clock, _at) = Clock::fake();
+    assert_ne!(stopped, orbit_of(&board_of(vec![end], NOW, clock)), "it rests where it stopped");
+    at.store(60_000, Ordering::SeqCst);
+    board.set_phase(board.motion.phase());
+    assert_eq!(orbit_of(&board), stopped, "a resting moon is still");
+}

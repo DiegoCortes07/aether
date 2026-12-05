@@ -416,18 +416,20 @@ fn drawn_in(r: Rect) -> Rect {
 }
 
 /// bandeja-riel-orbita S8, as it is since the chat takes the room: at 140 columns a rail of 24, the chat with every
-/// column between the rail and the right column (82) and a right column of 28; no HUD row and no boxes but the input's.
+/// column between the rail and the right column but the two trails' (81) and a right column of 28; no HUD row and no
+/// boxes but the input's.
 #[test]
 fn the_rail_at_140_columns_is_a_rail_of_24_a_right_column_of_28_and_the_chat_between_them_with_no_hud_row() {
     let _rail = Rail::on();
     let p = panels(140, 44);
     assert!(is_rail(&p));
     assert_eq!(p.hud, Rect::new(0, 0, 140, 0), "no HUD row");
-    assert_eq!(drawn_in(p.radar), Rect::new(2, 5, 24, 37), "the rail: under the brand, to the hints' row");
-    assert_eq!(drawn_in(p.aether), Rect::new(28, 2, 82, 36), "the chat: from 2 past the rail to 1 before the right column, down to the input box");
+    assert_eq!(drawn_in(p.radar), Rect::new(1, 5, 24, 37), "the rail: under the brand, to the hints' row");
+    assert_eq!(drawn_in(p.aether), Rect::new(28, 3, 81, 35), "the chat: a trail and its air past the rail, the same before the right column, under its rule and down to the input box");
+    assert_eq!((p.radar.right(), p.aether.x, p.aether.right(), p.quota.x), (26, 27, 110, 111), "a free column on each side of the chat's rect: the trails'");
     assert_eq!(p.quota, Rect::new(111, 1, 28, 41), "the right column");
-    assert_eq!(p.input, Rect::new(30, 40, 78, 1), "one row of text inside the box");
-    assert_eq!(input_box(p.input), Rect::new(28, 39, 82, 3), "the box is as wide as the chat");
+    assert_eq!(p.input, Rect::new(30, 40, 77, 1), "one row of text inside the box");
+    assert_eq!(input_box(p.input), Rect::new(28, 39, 81, 3), "the box is as wide as the chat");
     assert_eq!(p.detail, Rect::new(20, 7, 100, 30), "the detail is a sheet floating in the middle");
 }
 
@@ -437,13 +439,13 @@ fn the_rail_at_140_columns_is_a_rail_of_24_a_right_column_of_28_and_the_chat_bet
 #[test]
 fn under_138_the_quotas_are_a_line_over_the_chat_under_100_the_classic_narrow_layout_and_the_chat_never_under_60() {
     let _rail = Rail::on();
-    assert_eq!(RIGHT_FROM, 138);
+    assert_eq!(RIGHT_FROM, 139);
     let p = panels(110, 40);
     assert!(is_rail(&p));
     assert_eq!(p.quota, Rect::new(28, 1, 81, 1), "one line over the chat");
-    assert_eq!(drawn_in(p.aether), Rect::new(28, 3, 81, 31), "the chat under it, every column but the rail's");
-    assert_eq!(drawn_in(panels(137, 40).aether).width, 108, "the last width without the right column");
-    assert_eq!(drawn_in(panels(138, 40).aether).width, CHAT_BESIDE, "the first with it: the chat keeps 80");
+    assert_eq!(drawn_in(p.aether), Rect::new(28, 4, 81, 30), "the chat under it and its rule, every column but the rail's");
+    assert_eq!(drawn_in(panels(138, 40).aether).width, 109, "the last width without the right column");
+    assert_eq!(drawn_in(panels(139, 40).aether).width, CHAT_BESIDE, "the first with it: the chat keeps 80");
     let p = panels(96, 40);
     assert!(!is_rail(&p), "under 100 columns: the classic layout");
     assert_eq!(p.hud.height, HUD_ROWS);
@@ -474,13 +476,13 @@ fn the_chat_has_most_of_the_width_at_every_size_and_grows_with_the_screen() {
         let chat = drawn_in(panels(width, 40).aether);
         assert!(u32::from(chat.width) * 2 > u32::from(width), "{width}: the chat has {}", chat.width);
         assert_eq!(chat.x, 28, "{width}: right after the rail");
-        let right = if width >= RIGHT_FROM { 1 + RIGHT_W + 1 } else { 1 };
+        let right = if width >= RIGHT_FROM { 2 + RIGHT_W + 1 } else { 1 };
         assert_eq!(chat.x + chat.width + right, width, "{width}: up to the right column, or the margin");
         if width + 1 != RIGHT_FROM {
             assert_eq!(drawn_in(panels(width + 1, 40).aether).width, chat.width + 1, "{width}: one more column, one more for the chat");
         }
     }
-    assert_eq!(drawn_in(panels(240, 40).aether).width, 182, "a wide screen: three quarters of it");
+    assert_eq!(drawn_in(panels(240, 40).aether).width, 181, "a wide screen: three quarters of it");
 }
 
 /// A wider screen widens the chat and the right column keeps the right edge; a draft of several lines grows the box
@@ -489,11 +491,11 @@ fn the_chat_has_most_of_the_width_at_every_size_and_grows_with_the_screen() {
 fn a_wider_screen_widens_the_chat_and_a_draft_of_several_lines_grows_the_box_upwards() {
     let _rail = Rail::on();
     let p = panels(160, 44);
-    assert_eq!(drawn_in(p.aether), Rect::new(28, 2, 102, 36), "the 20 columns more are the chat's");
+    assert_eq!(drawn_in(p.aether), Rect::new(28, 3, 101, 35), "the 20 columns more are the chat's");
     assert_eq!(p.quota.x, 131, "the right column keeps the right edge");
-    assert_eq!(input_box(p.input), Rect::new(28, 39, 102, 3), "and the input box follows the chat");
+    assert_eq!(input_box(p.input), Rect::new(28, 39, 101, 3), "and the input box follows the chat");
     let Screen::Panels(p) = layout_with(area(140, 44), true, 3, Fit::default()) else { panic!() };
-    assert_eq!(p.input, Rect::new(30, 38, 78, 3));
-    assert_eq!(input_box(p.input), Rect::new(28, 37, 82, 5));
-    assert_eq!(drawn_in(p.aether).height, 34);
+    assert_eq!(p.input, Rect::new(30, 38, 77, 3));
+    assert_eq!(input_box(p.input), Rect::new(28, 37, 81, 5));
+    assert_eq!(drawn_in(p.aether).height, 33);
 }

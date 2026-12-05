@@ -282,19 +282,20 @@ pub(super) fn status_bar(model: Option<&HudModel>, stats: Stats, memory: Option<
     status_bar_with_edits(model, stats, memory, chat, false, width)
 }
 
-/// What the bar says that is needed to operate (bandeja-riel-orbita S8), for an interface that has no bar: PLAN or
-/// EDITA, the observer's chip when it is not live (with its word, and the stale-build warning), and Engram's chip when
-/// it is not available. Empty when all of that is well: then nothing is drawn.
-pub(super) fn essentials(model: Option<&HudModel>, memory: Option<&str>, chat: &Chat, edits: bool) -> Vec<Span<'static>> {
-    let (mut named, _, _) = named(model, memory, chat, edits);
-    named.remove(0);
-    if named.first().is_some_and(|span| span.content == " ") {
-        named.remove(0);
+/// The pills of the modes in force, in the bar's order: PLAN or EDITA (plan mode wins), then the autonomy's profile.
+/// Empty with none. «Riel · Órbita» has no bar and draws these alone, beside the engine over the chat: the observer's
+/// and Engram's states are not said there.
+pub(super) fn modes(chat: &Chat, edits: bool) -> Vec<Span<'static>> {
+    let mut pills = Vec::new();
+    if chat.plan {
+        pills.push(theme::pill(PLAN, theme::LAVENDER));
+    } else if edits {
+        pills.push(theme::pill("EDITA", theme::LAVENDER));
     }
-    if named.first().is_some_and(|span| span.content == theme::divider().content) {
-        named.remove(0);
+    if let Some(profile) = chat.auto.as_deref() {
+        pills.push(theme::pill(format!("AUTO: {profile}"), theme::CYAN));
     }
-    named
+    pills
 }
 
 /// The bar's left part: the brand, PLAN or EDITA, and the observer's and Engram's chips when they are not well; whether
@@ -307,16 +308,9 @@ fn named(model: Option<&HudModel>, memory: Option<&str>, chat: &Chat, edits: boo
     let observer_well = model.is_some() && signal == Signal::Live && signal.says(word) && !stale;
     let engram = memory.filter(|state| *state != MEMORY_AVAILABLE).map(memory_reading);
     let mut named = vec![Span::styled(" ✦ AETHER", Style::new().fg(theme::LAVENDER).add_modifier(Modifier::BOLD))];
-    if chat.plan {
+    for pill in modes(chat, edits) {
         named.push(Span::raw(" "));
-        named.push(theme::pill(PLAN, theme::LAVENDER));
-    } else if edits {
-        named.push(Span::raw(" "));
-        named.push(theme::pill("EDITA", theme::LAVENDER));
-    }
-    if let Some(profile) = chat.auto.as_deref() {
-        named.push(Span::raw(" "));
-        named.push(theme::pill(format!("AUTO: {profile}"), theme::CYAN));
+        named.push(pill);
     }
     if !observer_well {
         let (reading, accent) = signal.reading();

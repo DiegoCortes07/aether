@@ -3865,14 +3865,25 @@ one of the two, the interface is «Riel · Órbita»: it is the default, and the
 thread under test, where it starts classic). The Bandeja (`!`) is the same in both.
 
 **The geometry (S8, S14; `layout::rail`).** From 100 columns and 16 rows, «Riel · Órbita» replaces the classic layout;
-under that, the classic narrow layout is drawn. There is no HUD row. At 140 columns: a margin of 2, the rail (24), 2 of
-air, the chat (82), 1, the right column (28), 1. The chat is what the screen is for, so it takes every column the rail
-and the right column leave: it starts right after the rail, it is not capped and no air is shared at its sides, and a
-wider screen is a wider chat (102 at 160 columns, 182 at 240). The right column is on screen only where the chat keeps
-80 columns beside it, from 138; from 137 down to 100 it goes and the quotas are one line over the chat, which takes its
-columns (108 at 137, 71 at 100). The chat has more than half the screen at every width and is never narrower than 60.
+under that, the classic narrow layout is drawn. There is no HUD row. At 140 columns: a margin of 1, the rail (24), 1 of
+air, a trail and its cell of air, the chat (81), a cell of air and a trail, the right column (28), 1. The chat is what
+the screen is for, so it takes every column the rail, the right column and the two trails leave: it is not capped, and
+a wider screen is a wider chat (101 at 160 columns, 181 at 240). The right column is on screen only where the chat
+keeps 80 columns beside it, from 139; from 138 down to 100 it goes and the quotas are one line over the chat, which
+takes its columns (109 at 138, 71 at 100). The chat has more than half the screen at every width and is never narrower
+than 60. From the top: a margin row, the quota line (without the right column), the row over the chat and its rule.
 From the bottom: a margin row, the row of key hints, the input box (its text rows and two borders: the only box on the
 screen, as wide as the chat) and a row of air; the chat takes the rest of its column.
+
+**The constellation (`tui::render_constellation`).** The three zones are parted by lines, not by boxes. A rule under
+the row over the chat joins two stars (`✦`), and from each star a trail (`│`) goes down between the chat and its
+neighbour, a cell of air away from the chat, to the row of the key hints, where it thins out (`╎`, `┊`, `·`) and fades
+into the night. Without the right column there is one star and one trail, and the rule fades out where the chat ends.
+At rest the lines are `theme::FAINT` and the stars `theme::CALM`. The lines beside the zone the keys are in wear its
+colour, well into the night: cyan between the rail and the chat while navigating, a quiet lavender round the chat
+while typing; with a window open all are at rest. Every colour is one of the theme's or a mix of one with the night,
+so `/theme` recolours the lines (`theme::repaint`). The trails are the column right before `Panels::aether` and the one
+right after it; the rule is its top row.
 
 Until 2026-12-04 the chat was 80 columns at most, centred in what the two columns left (4 of air after the rail, the
 right column from 120), which on a wide screen left it small between two bands of empty night.
@@ -3885,10 +3896,11 @@ an empty rect at the top, which is how `layout::is_rail` tells this layout apart
 
 **What is drawn (T4).** One sheet of night (`universe::NIGHT`, the chat's own colour), with no stars and no planet in the
 chat; the planet moves to the right column (T6). On the rail, «✦ AETHER» and the radar's rows; the filter, when there is
-one, on the row over them and «más» on the row under them. Over the chat, the engine at the left and, at the right, what
-the status bar says that is needed to operate (`hud::essentials`): PLAN or EDITA, the observer's chip when it is not live
-(with the stale-build warning) and Engram's when it is not available. Nothing is drawn there while all is well. The
-counts the bar showed (sessions, alerts, unread) are not drawn: the Bandeja and the rail say them. The input box is
+one, on the row over them and «más» on the row under them. Over the chat, the engine AETHER runs on at the left and, at
+the right, the mode in force when there is one (`hud::modes`: PLAN or EDITA, and the autonomy's profile). Nothing else
+is said there: until 2026-12-04 the row also carried the observer's chip when it was not live (with the stale-build
+warning) and Engram's when it was not available, which filled it after every rebuild; those are now only on the
+classic bar, and `/memory` says Engram's state. The counts the bar showed (sessions, alerts, unread) are not drawn: the Bandeja and the rail say them. The input box is
 lavender while it takes the text and faint otherwise; under it are the key hints, quiet (the key a little brighter than
 its word, no caps, not clickable, as before). The right column and the quota line are T6's (below).
 
@@ -3968,7 +3980,7 @@ moves; the agents' moons and their motion are T8's.
   the name. A provider without a reading says «sin lectura» there and draws no bar. When that does not fit beside the
   name, it goes on the row under it.
 
-**Under 138 columns (`Quota::rail_line`).** The quotas are one line over the chat, at its right: each provider is its
+**Under 139 columns (`Quota::rail_line`).** The quotas are one line over the chat, at its right: each provider is its
 icon and what is left of each window (`58% · 22%`, the low ones in colour), or its money. Providers with no reading are
 left out of that line. It is cut from the left when it does not fit.
 
@@ -3990,11 +4002,11 @@ pane as over the framed one: they use the pane's cells.
 
 ## Riel · Órbita: the moons of the orbit (`odd/tasks/bandeja-riel-orbita.md` T8; S12)
 
-**One moon per session.** Every root session the rail lists is a moon on the ellipse, in the rail's order and spread
-evenly round it (`roster::moons`). A folded project lists no session, so its sessions have no moon. How a moon looks
-says what its agent does (`orbit::Doing`):
-- **Working** (`working`, `running-tool`). A moon of 2×2 pixels in its brand's colour. It goes round in 48 s
-  (120 ticks of 0.4 s) with a trail of four fading pixels behind it.
+**One moon per session.** Every root session the rail lists is a moon on the ellipse (`roster::moons`). A folded
+project lists no session, so its sessions have no moon. A moon is centred on a pixel of the orbit: that pixel in its
+colour and, dimmer, the four round it. How it looks says what its agent does (`orbit::Doing`):
+- **Working** (`working`, `running-tool`). A moon in its brand's colour. It goes round one pixel of the orbit every
+  0.7 s (`FRAMES_PER_STEP`), about 45 s a turn, with a trail of five fading pixels of the orbit behind it.
 - **Resting.** One dim pixel of its brand's colour, still.
 - **Waiting for the user** (`waiting-permission`). Amber with a halo, still.
 - **Failed** (`error`). Ruby, still.
@@ -4002,9 +4014,20 @@ says what its agent does (`orbit::Doing`):
 The moon the cursor stands on (or whose sub-agent it stands on) wears a halo and is drawn over the others. Where moons
 cross, the one that needs the user stays on top.
 
-**When it moves.** The moons move only at the animations' frames (`motion.rs`). These run only while some session works,
-the same condition that turns a working session's dot (`Content::moving`). With nothing at work, every moon is at its
-place of rest, and the screen at rest never wakes for the orbit.
+**The way it goes (`orbit::path`, `orbit::Travel`).** A moon goes along the orbit's own pixels, in order: the line is
+one pixel thin all the way (each pixel touches the next, none is the inside of a corner), so a moon never jumps, never
+stalls on a corner and never leaves the line. Where a moon is depends only on how long its agent has worked. The board
+keeps that per session (`Board::travel`, noted at every rebuild): a session first seen takes the pixel farthest from
+the other moons, so nobody else moves for it; its moon sets off from where it rests when its agent starts, goes on
+while the agent runs a tool, and rests where the work stopped. Nothing takes it back to a starting place.
+
+**When it moves.** The moons move only at the animations' frames (`motion.rs`). With «Riel · Órbita» these run while
+some session is at work, running a tool included (`Content::moving`; on the classic screen, only while a session's dot
+turns). With nothing at work every moon is still, and the screen at rest never wakes for the orbit.
+
+Until 2026-12-04 a moon's place was an angle worked out from the animation clock and rounded to a pixel, and the
+frames stopped while a session ran a tool. The moon then jumped back to its place of rest at every tool call and at
+the end of every turn, moved in uneven steps, and sat half a pixel off the line.
 
 **Deviation from the prototype.** The prototype makes a resting moon drift and a waiting one beat. The brief says
 «la que descansa es un píxel apagado y quieto» and «la que me espera es ámbar con halo, quieta», so both stay still.
