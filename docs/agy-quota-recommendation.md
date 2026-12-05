@@ -3,6 +3,10 @@
 Status: investigation only. `agy_usage::ENABLED` stays `false`; no product code or setting changed.
 Every cost below is marked **measured**, **estimated**, or **unmeasured**. Web sources checked 2026-12-04.
 
+## Decision for the quota panel
+
+Keep Antigravity quota collection off. The preferred status-line hook does not start a process from Aether, but `agy` still invokes `cmd /c`; console inheritance and the absence of visible windows on Windows have not been verified. Installing it would also change the user's global CLI configuration. The on-demand fallback has a known child-window risk. Neither path meets a no-new-window guarantee on the available evidence. Do not launch a live probe as part of panel verification; revisit with a separately authorized Windows session and an opt-in hook installation.
+
 ## Recommendation (short)
 
 1. **Primary source: the `agy` status line payload (passive).** On every agent state change,
