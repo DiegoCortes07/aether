@@ -575,7 +575,7 @@ impl EngineView {
     fn empty() -> Self { Self { label: None, choices: Vec::new(), efforts: Vec::new(), direct_api: false, at: Instant::now() } }
 }
 
-enum PanelEvent { Plain(AetherEvent), Console(aether::ConsoleMessage) }
+enum PanelEvent { Plain(AetherEvent), Console(aether::ConsoleMessage), Omitted(usize) }
 type ReadEvent = Box<dyn Fn() -> Result<PanelEvent, TryRecvError>>;
 
 impl Panel {
@@ -1349,8 +1349,12 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         self
     }
 
-    pub(in crate::tui) fn set_console_events(&mut self, events: Receiver<aether::ConsoleMessage>) {
-        self.events = Some(Box::new(move || events.try_recv().map(PanelEvent::Console)));
+    pub(in crate::tui) fn set_console_events(&mut self, events: aether::console_queue::Receiver) {
+        // The count of discarded progress events comes before the next message: the notice sits where they were.
+        self.events = Some(Box::new(move || match events.take_omitted() {
+            0 => events.try_recv().map(PanelEvent::Console),
+            omitted => Ok(PanelEvent::Omitted(omitted)),
+        }));
     }
 
     /// The assembled chat of `assistant::open`.
@@ -2070,6 +2074,11 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                 }
                 let (event, at, argument, measured) = match events() {
                     Ok(PanelEvent::Plain(event)) => (event, None, None, None),
+                    Ok(PanelEvent::Omitted(omitted)) => {
+                        self.log.push(Entry::Notice(format!("se omitieron {omitted} eventos")));
+                        changed = true;
+                        continue;
+                    }
                     Ok(PanelEvent::Console(aether::ConsoleMessage::Event(e))) => (e.event, Some(e.emitted_at), e.argument, e.duration_ms),
                     Ok(PanelEvent::Console(aether::ConsoleMessage::Diff(diff))) => {
                         self.log.push_diff(&diff);

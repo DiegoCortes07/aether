@@ -221,7 +221,7 @@ fn tool_detail() -> Panel {
         fn edits_enabled(&self) -> bool { true }
     }
     let (_, plain) = channel();
-    let (tx, rx) = channel();
+    let (tx, rx) = crate::aether::console_queue::channel();
     let mut panel = Panel::new(Arc::new(Editing), plain).seeded(&turns());
     panel.set_console_events(rx);
     let start = std::time::Instant::now();

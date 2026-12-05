@@ -3180,7 +3180,7 @@ fn options_that_arrive_while_a_card_is_open_take_no_key_and_no_click() {
 #[test]
 fn s4_tool_buffer_shows_emitted_duration_and_toggles_only_the_latest_detail() {
     let (_, _, mut panel) = fixture(vec![], false);
-    let (tx, rx) = channel();
+    let (tx, rx) = aether::console_queue::channel();
     panel.set_console_events(rx);
     let start = Instant::now();
     for (tool, argument, elapsed) in [("list_dir", "docs", 5), ("read_file", "src/\x1b[31mlatest.rs", 37)] {
@@ -3204,7 +3204,7 @@ fn s4_tool_buffer_shows_emitted_duration_and_toggles_only_the_latest_detail() {
 #[test]
 fn calls_of_the_same_tool_in_a_row_are_one_row_that_counts_them_and_a_failure_keeps_its_own() {
     let (_, _, mut panel) = fixture(vec![], false);
-    let (tx, rx) = channel();
+    let (tx, rx) = aether::console_queue::channel();
     panel.set_console_events(rx);
     let start = Instant::now();
     let send = |tool: &str, ok: bool, argument: &str, elapsed: u64| {
@@ -3251,7 +3251,7 @@ fn s4_tools_reports_empty_turn_and_rejects_arguments_without_transcript_changes(
 #[test]
 fn s4_check_renders_runtime_header_and_truncation() {
     let (_, _, mut panel) = fixture(vec![], false);
-    let (tx, rx) = channel();
+    let (tx, rx) = aether::console_queue::channel();
     panel.set_console_events(rx);
     tx.send(aether::ConsoleMessage::Check { header: "cargo check · cwd: C:/demo · salida: 3 · 51 ms".into(), body: "\x1b[31mprimer diagnóstico".into(), truncated: true }).unwrap();
     panel.poll();
@@ -3361,7 +3361,7 @@ fn edits_command_toggles_and_validates_usage_and_status_shows_autonomy_only_when
 fn a_tool_call_that_ends_at_a_confirmation_is_a_waiting_row_with_no_duration_that_keeps_what_it_acts_on() {
     // The reported row was «dispatch_mission falló · 361 ms» for a launch that was only waiting for the user.
     let (_, _, mut panel) = fixture(vec![], false);
-    let (tx, rx) = channel();
+    let (tx, rx) = aether::console_queue::channel();
     panel.set_console_events(rx);
     let start = Instant::now();
     let send = |event: AetherEvent, after: u64| tx.send(aether::ConsoleMessage::Event(aether::ConsoleEvent { event, emitted_at: start + Duration::from_millis(after), argument: None, duration_ms: None })).unwrap();
@@ -3403,4 +3403,43 @@ fn a_failed_save_shows_the_fixed_no_secret_service_sentence_and_nothing_else_fro
     for raw in ["could not save the key", "credential store unavailable", "tests never use the OS credential store"] {
         assert_eq!(key_not_saved(raw.to_owned()), KEY_NOT_SAVED, "{raw}");
     }
+}
+
+fn console_event(event: AetherEvent) -> aether::ConsoleMessage {
+    aether::ConsoleMessage::Event(aether::ConsoleEvent { event, emitted_at: Instant::now(), argument: None, duration_ms: None })
+}
+
+#[test]
+fn s1_a_flooded_console_queue_keeps_its_cap_and_the_panel_says_how_many_events_it_omitted() {
+    let (_, _, mut panel) = fixture(vec![], false);
+    let (tx, rx) = aether::console_queue::channel();
+    panel.set_console_events(rx);
+    let cap = aether::console_queue::CONSOLE_QUEUE_CAP;
+    for _ in 0..cap + 7 {
+        tx.send(console_event(AetherEvent::ToolStart { tool: "read_file".into(), summary: String::new() })).unwrap();
+    }
+    tx.send(console_event(AetherEvent::State { state: "hablando" })).unwrap();
+    let before = panel.log().entries().count();
+    for _ in 0..cap / MAX_PER_TICK + 3 { panel.poll(); }
+    // The 2008 progress events sent exceed the cap by eight; the newest (the last `State`) is among those kept.
+    let notices: Vec<_> = panel.log().entries().skip(before).filter_map(|e| if let Entry::Notice(n) = e { Some(n.clone()) } else { None }).collect();
+    assert_eq!(notices, ["se omitieron 8 eventos".to_owned()]);
+    panel.poll();
+    assert_eq!(panel.log().entries().skip(before).filter(|e| matches!(e, Entry::Notice(_))).count(), 1, "the count resets after its notice");
+}
+
+#[test]
+fn s2_content_and_final_events_survive_a_progress_flood_in_order() {
+    let (_, _, mut panel) = fixture(vec![], false);
+    let (tx, rx) = aether::console_queue::channel();
+    panel.set_console_events(rx);
+    let before = panel.log().entries().count();
+    for n in 0..aether::console_queue::CONSOLE_QUEUE_CAP * 2 {
+        if n % 1_000 == 0 { tx.send(console_event(AetherEvent::Say { text: format!("parte {n}"), is_final: false })).unwrap(); }
+        tx.send(console_event(AetherEvent::State { state: "pensando" })).unwrap();
+    }
+    tx.send(console_event(AetherEvent::Say { text: "fin".into(), is_final: true })).unwrap();
+    for _ in 0..aether::console_queue::CONSOLE_QUEUE_CAP / MAX_PER_TICK * 2 { panel.poll(); }
+    let said: Vec<_> = panel.log().entries().skip(before).filter_map(|e| if let Entry::Aether { text, .. } = e { Some(text.clone()) } else { None }).collect();
+    assert_eq!(said, ["parte 0", "parte 1000", "parte 2000", "parte 3000", "fin"]);
 }
