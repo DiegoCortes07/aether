@@ -77,7 +77,7 @@ impl Provider for Recorded {
             // Which engine and model answered: a file review is routed apart from the chosen engine.
             "engine": self.inner.name(), "model": self.inner.model(), "effort": self.inner.effort(),
             "ms": started.elapsed().as_millis() as u64, "promptBytes": prompt.len(),
-            "outputTokens": usage.and_then(|u| u.output), "cacheRead": usage.and_then(|u| u.cache_read),
+            "inputTokens": usage.and_then(|u| u.input), "outputTokens": usage.and_then(|u| u.output), "cacheRead": usage.and_then(|u| u.cache_read),
             "replyChars": reply.as_ref().map(|r| r.response.chars().count()).unwrap_or(0),
             "reply": reply.as_ref().map(|r| r.response.chars().take(600).collect::<String>()).unwrap_or_default(),
             // And its end: why a reply was taken as unusable is usually there (a cut envelope, a tool call).
@@ -263,6 +263,93 @@ fn host_exe() -> PathBuf {
         .expect("build the terminal client first (cargo build --bin aether-tui) or set AETHER_EVAL_HOST_EXE")
 }
 
+/// Side B of the MCP spike (odd/tasks/aether-mcp-spike.md T2): the folder a native-tools Claude session runs in, the
+/// RULES it gets as its system prompt (the envelope contract and the catalog taken out) and where each server logs.
+struct McpSide { workspace: PathBuf, rules: PathBuf, logs: PathBuf }
+
+fn mcp_side(scratch: &std::path::Path, out: &std::path::Path) -> McpSide {
+    let workspace = scratch.join("mcp").join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let rules = scratch.join("mcp").join("native-rules.md");
+    std::fs::write(&rules, super::mcp_serve::native_rules()).unwrap();
+    let logs = PathBuf::from(format!("{}.mcp-logs", out.display()));
+    std::fs::create_dir_all(&logs).unwrap();
+    McpSide { workspace, rules, logs }
+}
+
+/// One question to `claude` with AETHER's read-only tools as its only tools (an MCP server of its own, started by the
+/// CLI), flags as the envelope's provider uses them except `--safe-mode`, which turns MCP servers off.
+fn ask_mcp(side: &McpSide, claude: &std::path::Path, model: &str, effort: Option<String>, n: usize, prompt: &str, root: &std::path::Path) -> serde_json::Value {
+    use std::io::Read;
+    let log = side.logs.join(format!("q{n}.server.jsonl"));
+    let _ = std::fs::remove_file(&log);
+    let config = side.workspace.parent().unwrap().join(format!("aether-q{n}.json"));
+    std::fs::write(&config, serde_json::json!({"mcpServers": {super::mcp_serve::SERVER_NAME: {
+        "command": host_exe(), "args": ["--mcp-serve", "--root", root], "env": {"AETHER_MCP_LOG": log},
+    }}}).to_string()).unwrap();
+    let mut cmd = std::process::Command::new(claude);
+    cmd.args(["-p", "--output-format", "stream-json", "--verbose", "--tools", "", "--restricted", "--strict-mcp-config",
+        "--disable-slash-commands", "--no-session-persistence", "--no-chrome", "--permission-mode", "dontAsk", "--permission-prompts", "none",
+        "--allowedTools", "mcp__aether", "--model", model])
+        .arg("--mcp-config").arg(&config).arg("--system-prompt-file").arg(&side.rules);
+    if let Some(effort) = effort { cmd.args(["--effort", &effort]); }
+    for var in ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "ANTHROPIC_MODEL", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_SIMPLE"] { cmd.env_remove(var); }
+    cmd.current_dir(&side.workspace).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
+    let started = Instant::now();
+    let mut child = cmd.spawn().expect("claude starts");
+    let mut stdin = child.stdin.take().unwrap();
+    let _ = stdin.write_all(prompt.as_bytes());
+    drop(stdin);
+    let mut stdout = child.stdout.take().unwrap();
+    let reader = std::thread::spawn(move || { let mut s = String::new(); let _ = stdout.read_to_string(&mut s); s });
+    let deadline = Duration::from_secs(env("AETHER_EVAL_MCP_TIMEOUT_SECS").and_then(|s| s.parse().ok()).unwrap_or(300));
+    let mut timed_out = false;
+    while child.try_wait().ok().flatten().is_none() {
+        if started.elapsed() > deadline { let _ = child.kill(); timed_out = true; break; }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = child.wait();
+    let ms = started.elapsed().as_millis() as u64;
+    let out = reader.join().unwrap_or_default();
+
+    let (mut tool_names, mut tool_errors, mut bad_lines, mut turns_seen) = (Vec::new(), 0usize, 0usize, 0usize);
+    let (mut result, mut mcp_status) = (serde_json::Value::Null, serde_json::Value::Null);
+    for line in out.lines().filter(|l| !l.trim().is_empty()) {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { bad_lines += 1; continue };
+        match v["type"].as_str() {
+            Some("system") if v["subtype"] == "init" => mcp_status = v["mcp_servers"].clone(),
+            Some("assistant") => {
+                turns_seen += 1;
+                for block in v["message"]["content"].as_array().into_iter().flatten().filter(|b| b["type"] == "tool_use") {
+                    tool_names.push(block["name"].as_str().unwrap_or_default().trim_start_matches("mcp__aether__").to_owned());
+                }
+            }
+            Some("user") => tool_errors += v["message"]["content"].as_array().into_iter().flatten()
+                .filter(|b| b["type"] == "tool_result" && b["is_error"] == true).count(),
+            Some("result") => result = v,
+            _ => {}
+        }
+    }
+    let answer = result["result"].as_str().map(|s| s.trim().to_owned()).unwrap_or_else(|| if timed_out { "ERROR: timeout".into() } else { "ERROR: no answer".into() });
+    let usage = &result["usage"];
+    let count = |key: &str| usage[key].as_u64().unwrap_or(0);
+    let server: Vec<serde_json::Value> = std::fs::read_to_string(&log).unwrap_or_default().lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+    serde_json::json!({
+        "model": model, "condition": "mcp", "answer": answer, "durationMs": ms,
+        "apiDurationMs": result["duration_api_ms"], "cliDurationMs": result["duration_ms"],
+        "modelTurns": result["num_turns"], "assistantMessages": turns_seen,
+        "toolCalls": tool_names.len(), "toolNames": tool_names, "toolErrors": tool_errors,
+        "permissionDenials": result["permission_denials"].as_array().map(|a| a.len()).unwrap_or(0),
+        "leakedMarkup": answer.contains("<invoke") || answer.contains("<function_calls") || answer.trim_start().starts_with("{\""),
+        "badStreamLines": bad_lines, "isError": result["is_error"], "subtype": result["subtype"], "timedOut": timed_out,
+        "inputTokens": count("input_tokens") + count("cache_creation_input_tokens") + count("cache_read_input_tokens"),
+        "cacheRead": count("cache_read_input_tokens"), "outputTokens": count("output_tokens"),
+        "promptBytes": prompt.len(), "mcpServers": mcp_status,
+        "serverReadyMs": server.iter().find(|r| r["event"] == "ready").map(|r| r["ms"].clone()),
+        "serverCallMs": server.iter().filter(|r| r["event"] == "call").map(|r| r["ms"].as_u64().unwrap_or(0)).sum::<u64>(),
+    })
+}
+
 #[test]
 #[ignore = "asks real questions to AETHER over the user's own Claude Code session"]
 fn eval_live_answers_a_battery_with_one_claude_model() {
@@ -441,6 +528,10 @@ fn eval_live_answers_a_battery_with_one_claude_model() {
     let baseline_out = env("AETHER_EVAL_BASELINE_OUT").map(PathBuf::from);
     let claude = crate::assistant::availability::locate("claude", &host).unwrap_or_else(|| PathBuf::from("claude"));
     let mut baseline_rows = Vec::new();
+    // `AETHER_EVAL_MCP=1` (odd/tasks/aether-mcp-spike.md T2): right after AETHER answers, the same question goes to the
+    // same Claude model calling AETHER's read-only tools natively through `aether-tui --mcp-serve`; records in `<out>.mcp.jsonl`.
+    let mcp = (env("AETHER_EVAL_MCP").as_deref() == Some("1")).then(|| mcp_side(&scratch, &out_path));
+    let mut mcp_rows = Vec::new();
 
     // What AETHER said while it handed the task over (its delivery reports whether it typed it).
     for (at, event) in trace.lock().unwrap().iter() {
@@ -468,9 +559,23 @@ fn eval_live_answers_a_battery_with_one_claude_model() {
                 serde_json::json!({"question": q, "model": "claude-haiku-5-5", "condition": "baseline", "answer": answer, "durationMs": ms, "source": format!("baseline-live-q{n}")})
             })
         });
+        // Side B, with the same moment of the machine: the World AETHER would read now. `AETHER_EVAL_MCP_FIRST=1` asks B
+        // before A, so neither side always gets the other's warm caches.
+        let ask_b = |side: &McpSide| {
+            let prompt = format!("<world>\n{}\n</world>\n{}", aether.world(), q.question);
+            let mut row = ask_mcp(side, &claude, &model, env("AETHER_EVAL_EFFORT"), n, &prompt, &cwd);
+            row["question"] = serde_json::json!(q.question);
+            row["source"] = serde_json::json!(format!("mcp-{engine}-q{n}"));
+            eprintln!("[mcp {n}] {}ms ({} tool calls, {} turns)", row["durationMs"], row["toolCalls"], row["modelTurns"]);
+            row
+        };
+        let mut b_first = mcp.as_ref().filter(|_| env("AETHER_EVAL_MCP_FIRST").as_deref() == Some("1")).map(|side| ask_b(side));
+        let counts = || (super::protocol::ENVELOPE_REPAIRED.load(std::sync::atomic::Ordering::SeqCst), super::protocol::ENVELOPE_UNREADABLE.load(std::sync::atomic::Ordering::SeqCst));
+        let before_counts = counts();
         let started = Instant::now();
         let answer = match aether.say(&q.question) { Ok(o) => o.reply, Err(e) => format!("ERROR: {}", e.message) };
         let ms = started.elapsed().as_millis() as u64;
+        let after_counts = counts();
         if let Some(row) = base.and_then(|h| h.join().ok()) { baseline_rows.push(row); }
         let tools: Vec<String> = trace.lock().unwrap().iter()
             .filter(|(_, v)| v.get("type").and_then(|t| t.as_str()) == Some("toolStart") || v.get("toolStart").is_some())
@@ -490,6 +595,23 @@ fn eval_live_answers_a_battery_with_one_claude_model() {
             record["hopAtCall"] = serde_json::json!(calls.lock().unwrap().iter().position(|c| c["error"] == "timeout").map(|i| i + 1));
         }
         if !q.expected.is_empty() { record["expected"] = serde_json::json!(q.expected); }
+        if let Some(side) = &mcp {
+            let model_calls = calls.lock().unwrap().clone();
+            let sum = |key: &str| model_calls.iter().filter_map(|c| c[key].as_u64()).sum::<u64>();
+            let chains = aether.latency().map(|l| l.call_chains).unwrap_or_default();
+            record["modelCalls"] = serde_json::json!(model_calls.len());
+            record["toolCalls"] = serde_json::json!(tools.len());
+            record["retries"] = serde_json::json!(chains.iter().filter(|c| c.retry).count());
+            record["providerErrors"] = serde_json::json!(model_calls.iter().filter(|c| !c["error"].is_null()).count());
+            record["envelopeRepaired"] = serde_json::json!(after_counts.0 - before_counts.0);
+            record["envelopeUnreadable"] = serde_json::json!(after_counts.1 - before_counts.1);
+            record["inputTokens"] = serde_json::json!(sum("inputTokens"));
+            record["outputTokens"] = serde_json::json!(sum("outputTokens"));
+            record["cacheRead"] = serde_json::json!(sum("cacheRead"));
+            record["promptBytes"] = serde_json::json!(sum("promptBytes"));
+            let row = b_first.take().unwrap_or_else(|| ask_b(side));
+            mcp_rows.push(row);
+        }
         records.push(record);
         traces.push(serde_json::json!({ "q": n, "calls": calls.lock().unwrap().clone(), "events":trace.lock().unwrap().iter().map(|(at, v)| serde_json::json!({"ms": at, "event": v})).collect::<Vec<_>>() }));
         // The agent's own session must still be visible for the next live question.
@@ -512,6 +634,7 @@ fn eval_live_answers_a_battery_with_one_claude_model() {
     write(&out_path, &records);
     write(&PathBuf::from(format!("{}.trace.jsonl", out_path.display())), &traces);
     if let Some(path) = baseline_out { write(&path, &baseline_rows); }
+    if mcp.is_some() { write(&PathBuf::from(format!("{}.mcp.jsonl", out_path.display())), &mcp_rows); }
     headless.stop();
     let _ = std::fs::remove_dir_all(&scratch);
     eprintln!("Wrote {} records to {}", records.len(), out_path.display());

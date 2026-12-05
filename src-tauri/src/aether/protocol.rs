@@ -93,6 +93,13 @@ impl Call {
 
 /// A reply that is not the JSON we asked for is still something the model wanted to say.
 pub fn parse_reply(response: &str) -> Reply {
+    // The MCP spike's benchmark (odd/tasks/aether-mcp-spike.md T2) counts the replies that were not the strict envelope.
+    #[cfg(test)]
+    {
+        let strict = serde_json::from_str::<Reply>(crate::assistant::json_payload(response)).ok().filter(filled).is_some();
+        let counter = match (strict, read_envelope(response).is_some()) { (true, _) => None, (false, true) => Some(&ENVELOPE_REPAIRED), (false, false) => Some(&ENVELOPE_UNREADABLE) };
+        if let Some(counter) = counter { counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }
+    }
     match read_envelope(response) {
         Some(r) => r,
         // A broken envelope whose say reads cleanly gives that say, never the JSON around it; any other reply is still
@@ -100,6 +107,13 @@ pub fn parse_reply(response: &str) -> Reply {
         None => Reply { say: broken_envelope(response).then(|| lenient_say(response)).flatten().unwrap_or_else(|| response.trim().to_owned()), ..Reply::default() },
     }
 }
+
+/// Replies read as an envelope only after a repair (or after text around it), and replies with no envelope at all
+/// (taken as plain text). Test builds only: the live benchmark reads them.
+#[cfg(test)]
+pub(crate) static ENVELOPE_REPAIRED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+pub(crate) static ENVELOPE_UNREADABLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 const ENVELOPE_KEYS: [&str; 4] = ["say", "calls", "options", "tasks"];
 
