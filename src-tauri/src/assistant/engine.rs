@@ -498,7 +498,8 @@ impl EngineSnapshot {
             };
             match result {
                 Ok(reply) => return (Ok(reply), used),
-                Err(e) if matches!(e.code, "cancelled" | "oversize") => return (Err(e), used),
+                Err(e) if matches!(e.code, "cancelled" | "oversize")
+                    || (engine == "openai-api" && e.code == "unauthorized") => return (Err(e), used),
                 Err(e) => {
                     failed = Some((engine, e.clone()));
                     last = Some((Err(e), used));

@@ -304,6 +304,7 @@ fn http_errors_are_redacted_and_redirects_not_followed() {
         let mock = Mock::new(vec![(status, format!("raw-body {KEY}"))]);
         let err = mock.run().unwrap_err();
         assert_eq!(err.code, expected);
+        if expected == "unauthorized" { assert!(err.message.contains("/key openai")); }
         assert!(!err.message.contains("raw-body") && !err.message.contains(KEY));
         assert_eq!(mock.calls(), 1);
     }

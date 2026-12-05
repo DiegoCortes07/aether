@@ -123,11 +123,13 @@ impl Drop for AbandonOnExit {
 type Answer = (String, Usage);
 enum Update { Delta(String), Done(Result<Answer, AssistantError>) }
 
+pub(crate) const REJECTED_KEY: &str = "OpenAI rechazó la clave. Actualízala con /key openai o revisa OPENAI_API_KEY si usas el entorno";
+
 fn fail(code: &'static str) -> AssistantError {
     AssistantError::new(code, match code {
         "cancelled" => "Cancelado",
         "no_key" => "No hay una clave para la API de OpenAI",
-        "unauthorized" => "OpenAI rechazó la clave",
+        "unauthorized" => REJECTED_KEY,
         "rate_limited" => "OpenAI pidió esperar: hay demasiadas peticiones",
         "server" => "OpenAI no está disponible ahora",
         "network" => "No se pudo conectar con OpenAI",

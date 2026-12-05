@@ -3981,6 +3981,19 @@ impl Provider for RejectedApiDraft {
 }
 
 #[test]
+fn research_regression_rejected_openai_key_is_not_retried_on_another_engine() {
+    let r = rig(&[], none());
+    let api = Flaky::new(2, "unauthorized");
+    let ds = Flaky::new(0, "network");
+    r.aether.assistant.set_api(crate::assistant::api::Engine::OpenAi, api.clone());
+    r.aether.assistant.set_deepseek(ds.clone());
+    r.aether.assistant.set_engine("openai-api", true, 1).unwrap();
+    let reply = r.aether.say("Hola").unwrap().reply;
+    assert_eq!((api.runs(), ds.runs()), (1, 0));
+    assert!(reply.contains("se descartó la respuesta"), "{reply}");
+}
+
+#[test]
 fn direct_api_fallback_does_not_publish_rejected_drafts() {
     let r = rig(&[r#"{"say":"Accepted fallback."}"#], none());
     r.aether.assistant.set_api(crate::assistant::api::Engine::OpenAi, Arc::new(RejectedApiDraft));
