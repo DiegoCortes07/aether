@@ -19,6 +19,13 @@ fn agent_of(name: &str) -> Option<Agent> {
     }
 }
 
+/// An Antigravity conversation says no start of its own: its first request (step 0, `agy_session`'s event id
+/// `<session>:0:content`) is where it started. Without it a native `agy` terminal was never tied to its conversation and
+/// the two were listed as two sessions.
+fn agy_first_request(e: &AgentEvent) -> bool {
+    e.agent == Agent::Agy && e.kind == crate::model::Kind::Prompt && e.id.strip_prefix(e.session_id.as_str()) == Some(":0:content")
+}
+
 fn norm(path: &str) -> String {
     path.replace('/', "\\").trim_end_matches('\\').to_lowercase()
 }
@@ -57,7 +64,7 @@ pub fn console_links(list: &[SessionInfo], events: &[AgentEvent]) -> Vec<(String
         }
         let entry = seen.entry((e.agent, e.session_id.as_str())).or_insert(Seen { first_ts: e.ts, project: None, started: false });
         entry.first_ts = entry.first_ts.min(e.ts);
-        entry.started |= e.kind == crate::model::Kind::SessionStart;
+        entry.started |= e.kind == crate::model::Kind::SessionStart || agy_first_request(e);
         if entry.project.is_none() {
             entry.project = e.project.clone().filter(|p| !p.trim().is_empty());
         }
@@ -68,7 +75,9 @@ pub fn console_links(list: &[SessionInfo], events: &[AgentEvent]) -> Vec<(String
         session.0 == agent
             && (!require_cwd || s.started)
             && s.first_ts >= run.started_ms
-            && s.project.as_deref().filter(|p| !p.trim().is_empty()).map_or(!require_cwd, |p| norm(p) == norm(&run.cwd))
+            // An Antigravity conversation may not say its folder (its transcript has none): its start, its time and being
+            // the only one that fits tie it, as for a run inside a shell.
+            && s.project.as_deref().filter(|p| !p.trim().is_empty()).map_or(!require_cwd || agent == Agent::Agy, |p| norm(p) == norm(&run.cwd))
     };
 
     let mut candidates: Vec<Vec<&str>> = Vec::new();
@@ -157,6 +166,30 @@ mod tests {
         let list = [console("c1", vec![run("agy", "C:\\Work\\app", 10_000)])];
         let events = [event(Agent::Agy, "agy:conv", None, 10_100)];
         assert_eq!(console_links(&list, &events), vec![("c1".to_string(), "agy:conv".to_string())]);
+    }
+
+    /// odd/tasks/subagents-and-attention-states.md (user, 2026-12-05): «habia un bug con agy, se creaban 2 sesiones, cuando
+    /// en realidad solo era 1». An `agy` terminal Aether launched is tied to the conversation that started in it.
+    #[test]
+    fn a_native_agy_terminal_is_linked_to_the_conversation_that_started_in_it() {
+        let mut agy = console("t1", vec![crate::terminal::protocol::native_launch_run("t1", "agy", "C:/Work/app", 10_000).unwrap()]);
+        agy.program = "agy".into();
+        agy.cwd = "C:/Work/app".into();
+        agy.started_ms = 10_000;
+        // The conversation's first request, as the AGY parser reads it from the transcript.
+        let first = r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nhola\n</USER_REQUEST>"}"#;
+        let start = crate::agy_session::AgyParser::new("conv").parse_line(first, 10_100, false).remove(0);
+        assert_eq!((start.kind, start.session_id.as_str()), (Kind::Prompt, "agy:conv"));
+        assert_eq!(console_links(&[agy.clone()], &[start.clone()]), vec![("t1".to_string(), "agy:conv".to_string())]);
+        // Without its first request (a later one) it is not tied, nor when it says another folder, nor a conversation older
+        // than the terminal.
+        assert!(console_links(&[agy.clone()], &[event(Agent::Agy, "agy:conv", None, 10_100)]).is_empty());
+        let mut elsewhere = start.clone();
+        elsewhere.project = Some("C:/Other".into());
+        assert!(console_links(&[agy.clone()], &[elsewhere]).is_empty());
+        let mut older = start;
+        older.ts = 9_000;
+        assert!(console_links(&[agy], &[older]).is_empty());
     }
 
     #[test]
