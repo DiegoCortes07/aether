@@ -128,8 +128,9 @@ fn final_sources_are_engine_observations_not_the_models_claims() {
     let reply = r.aether.say("Contrasta memoria y proyecto").unwrap().reply;
     assert!(reply.starts_with("## Resultado\nMemoria y estado separados."));
     assert!(reply.contains("### Fuentes consultadas (este turno)"), "{reply}");
-    assert!(reply.contains("memory_search · proyecto `proj-a` · IDs 9 · available"), "{reply}");
-    assert!(reply.contains("project_card · available: metadatos; no lectura del código"), "{reply}");
+    assert!(reply.contains("Memoria Engram · búsqueda en proyecto `proj-a` (disponible)"), "{reply}");
+    assert!(reply.contains("Ficha de proyecto (disponible): metadatos; no lectura del código"), "{reply}");
+    assert!(!reply.contains("memory_search") && !reply.contains("project_card") && !reply.contains("Aether · World") && !reply.contains("IDs 9"), "{reply}");
     assert!(!reply.contains(&r.folder.to_string_lossy().to_string()), "no raw path in provenance");
     let last = r.says().last().unwrap().clone();
     assert_eq!(last, reply, "the authoritative final event matches the returned answer");
@@ -143,7 +144,7 @@ fn unavailable_memory_is_not_reported_as_no_memories_and_sources_reset_next_turn
     let r = rig_for("actual", fake);
     script(&r, SEARCH, "Solo observaciones locales.");
     let reply = r.aether.say("Contrasta").unwrap().reply;
-    assert!(reply.contains("memory_search · proyecto `proj-a` · unavailable"), "{reply}");
+    assert!(reply.contains("Memoria Engram · búsqueda en proyecto `proj-a` (no disponible)"), "{reply}");
     assert!(reply.contains("cobertura incompleta, no ausencia de recuerdos"), "{reply}");
     *r.seq.replies.lock().unwrap() = [r#"{"say":"Hola."}"#.to_owned()].into_iter().collect();
     assert_eq!(r.aether.say("hola").unwrap().reply, "Hola.", "no stale sources or noisy casual footer");
@@ -158,9 +159,9 @@ fn a_successful_file_read_differs_from_a_card_and_a_refused_read() {
         r#"{"say":"Las notas dicen FOUND_ME."}"#.to_owned(),
     ].into_iter().collect();
     let reply = r.aether.say("Lee las notas").unwrap().reply;
-    assert!(reply.contains("read_file · available: contenido leído (acotado)"), "{reply}");
-    assert!(reply.contains("read_file · unavailable: sin contenido consultado"), "{reply}");
-    assert!(!reply.contains("project_card"));
+    assert!(reply.contains("Lectura de archivos (disponible): contenido leído (acotado)"), "{reply}");
+    assert!(reply.contains("Lectura de archivos (no disponible): sin contenido consultado"), "{reply}");
+    assert!(!reply.contains("Ficha de proyecto") && !reply.contains("read_file"));
     assert!(r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Say { text, is_final: false } if text == "Voy a leer las notas.")));
     assert!(r.host.tail_calls().is_empty());
 }
@@ -179,7 +180,7 @@ fn u4_a_dated_stale_memory_and_the_current_code_reach_the_model_together_under_t
     for phrase in ["cita el created_at de cada recuerdo", "un recuerdo anterior nunca anula el código actual", "no elijas un ganador por antigüedad"] {
         assert!(second.contains(phrase), "missing in the prompt: {phrase}");
     }
-    assert!(reply.contains("Engram · memory_search · proyecto `proj-a` · IDs 4 · available: recuerdos, no hechos actuales"), "{reply}");
-    assert!(reply.contains("Aether · read_file · available: contenido leído (acotado)"), "{reply}");
+    assert!(reply.contains("Memoria Engram · búsqueda en proyecto `proj-a` (disponible): recuerdos, no hechos actuales"), "{reply}");
+    assert!(reply.contains("Lectura de archivos (disponible): contenido leído (acotado)"), "{reply}");
     assert!(r.host.log.lock().unwrap().is_empty() && r.host.tail_calls().is_empty());
 }

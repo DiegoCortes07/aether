@@ -545,7 +545,8 @@ fn aether_reads_what_an_agent_did_and_the_files_it_modified_from_the_digest() {
     let reply = chat.backend.aether.say("¿qué hizo claude?").unwrap().reply;
     let (body, sources) = reply.split_once("\n\n### Fuentes consultadas (este turno)\n").expect("shared engine evidence footer");
     assert_eq!(body, "corrió los tests y tocó quota.rs");
-    assert!(sources.contains("agent_status · available: evidencia derivada local"));
+    assert!(sources.contains("Actividad registrada de agentes (disponible): evidencia derivada local"));
+    assert!(!sources.contains("agent_status") && !sources.contains("Aether · World"));
     assert_eq!(tools(&chat), [("agent_status".to_owned(), true)]);
     let prompts = f.prompts.lock().unwrap();
     assert_eq!(prompts.len(), 2, "the question, then the tool's answer");
@@ -786,7 +787,8 @@ fn the_memory_tool_reaches_the_tui_through_the_shared_engine() {
     let reply = chat.backend.aether.say("¿qué recuerdas?").unwrap().reply;
     let (body, sources) = reply.split_once("\n\n### Fuentes consultadas (este turno)\n").expect("shared engine evidence footer");
     assert_eq!(body, "Recuerdo algo.");
-    assert!(sources.contains("Engram · memory_search · proyecto `alpha` · IDs 3 · available"));
+    assert!(sources.contains("Memoria Engram · búsqueda en proyecto `alpha` (disponible)"));
+    assert!(!sources.contains("memory_search") && !sources.contains("IDs 3") && !sources.contains("Aether · World"));
     assert_eq!(tools(&chat), [("memory_search".to_owned(), true)]);
     let answer = f.prompts.lock().unwrap()[1].clone();
     assert!(answer.contains("engram:memory") && answer.contains("usar 7437") && answer.contains("\"kind\":\"memory\""), "{answer}");
@@ -800,7 +802,8 @@ fn without_an_engram_client_the_tui_tool_is_unavailable_and_the_turn_continues()
     let reply = chat.backend.aether.say("¿recuerdas?").unwrap().reply;
     let (body, sources) = reply.split_once("\n\n### Fuentes consultadas (este turno)\n").expect("shared engine evidence footer");
     assert_eq!(body, "Sin memoria.");
-    assert!(sources.contains("memory_context · proyecto `alpha` · unavailable"));
+    assert!(sources.contains("Memoria Engram · contexto en proyecto `alpha` (no disponible)"));
+    assert!(!sources.contains("memory_context") && !sources.contains("Aether · World"));
     assert_eq!(tools(&chat), [("memory_context".to_owned(), false)]);
     assert!(f.prompts.lock().unwrap()[1].contains("\"state\":\"unavailable\""));
 }
