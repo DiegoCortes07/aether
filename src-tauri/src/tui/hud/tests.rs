@@ -32,12 +32,14 @@ fn the_status_row_is_the_unfitted_observer_word() {
 #[test]
 fn the_model_carries_the_quota_panel_data_and_changes_only_when_what_it_shows_changes() {
     let a = [plan(Agent::Claude, vec![window("5 hours", Some(300), 42.0, Some(125 * MIN)), window("Weekly", Some(10_080), 12.0, None)])];
-    let same_text = [plan(Agent::Claude, vec![window("5 hours", Some(300), 42.2, Some(125 * MIN + 5_000)), window("Weekly", Some(10_080), 12.0, None)])];
+    let same_text = [plan(Agent::Claude, vec![window("5 hours", Some(300), 42.2, Some(125 * MIN + 1)), window("Weekly", Some(10_080), 12.0, None)])];
     let other = [plan(Agent::Claude, vec![window("5 hours", Some(300), 43.0, Some(125 * MIN)), window("Weekly", Some(10_080), 12.0, None)])];
     assert_eq!(hud_model(WORD, &a, None, NOW), hud_model(WORD, &same_text, None, NOW));
     assert_ne!(hud_model(WORD, &a, None, NOW), hud_model(WORD, &other, None, NOW));
     assert_ne!(hud_model(WORD, &a, None, NOW), hud_model("Sin observador", &a, None, NOW));
-    assert_ne!(hud_model(WORD, &a, None, NOW), hud_model(WORD, &a, None, NOW + 2 * MIN));
+    // A fixed reset clock doesn't tick down. The model changes when the reported window expires.
+    assert_eq!(hud_model(WORD, &a, None, NOW), hud_model(WORD, &a, None, NOW + 1));
+    assert_ne!(hud_model(WORD, &a, None, NOW), hud_model(WORD, &a, None, NOW + 125 * MIN));
     assert_eq!(hud_model(WORD, &a, None, NOW).quota, crate::tui::quota::quota_model(&a, None, NOW));
 }
 

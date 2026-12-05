@@ -457,8 +457,14 @@ fn the_quota_panel_draws_batteries_that_never_wrap_in_a_narrow_box() {
     let row = |y: u16| q.clone().map(|x| buf[(x, y)].symbol()).collect::<String>();
     assert!(row(top).starts_with("╭ Cuotas") && row(top).ends_with("╮"), "{}", row(top));
     assert_eq!(row(top + 1), "│✻ Claude                                │");
-    assert_eq!(row(top + 2), "│ 5h  ███████      58% restante  ↻ 2h 05m│");
-    assert_eq!(row(top + 3), "│ Sem ▋             5% restante  ↻ 3d 11h│");
+    // A clock's value (and whether the 5h reset is tomorrow) depends on the local zone.
+    for (y, prefix, percent, weekly) in [(top + 2, "│ 5h  █████████▎", "58%", false), (top + 3, "│ Sem ▊", "5%", true)] {
+        let line = row(y);
+        let (battery, clock) = line.strip_suffix('│').unwrap().split_once("↻ ").expect("visible reset clock");
+        assert!(battery.starts_with(prefix) && battery.trim_end().ends_with(percent), "{line}");
+        let shape: String = clock.chars().map(|c| if c.is_ascii_digit() { '0' } else { c }).collect();
+        assert!(shape == "00/00 00:00" || (!weekly && shape == "00:00"), "{line}");
+    }
     assert!(!text.contains("reinicia en"), "no room for the words of the reset time in 40 cells\n{text}");
     // The fill is what is left and its tip wears its hue: quiet for the healthy 5h, ruby for the 5 % of the week.
     let tip = |y: u16| q.clone().map(|x| &buf[(x, y)]).filter(|c| "█▉▊▋▌▍▎▏".contains(c.symbol())).last().unwrap();

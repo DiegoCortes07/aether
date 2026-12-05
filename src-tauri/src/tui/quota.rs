@@ -6,7 +6,7 @@
 //!   fills with that same share, what is LEFT (tui-constelacion S4), never with what is used, which would read as a
 //!   full red bar beside «3% restante»;
 //! - a window whose reset time has passed reads «reiniciado» with a full bar: nothing of it is used;
-//! - the reset countdown is `reinicia en <fmt_in>` while it lies in the future;
+//! - a future reset is shown in local time (`HH:MM`, with `DD/MM` when it falls on a different local day);
 //! - a provider without windows reads «sin lectura»; Claude adds why in fixed words (`claude_copy`, the OAuth hint first
 //!   while waiting). A window without a finite percent reads «sin lectura» too. Never a bar without a number (S13).
 //!
@@ -214,8 +214,8 @@ pub(super) struct Battery {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Reading {
     /// `used` is the clamped, rounded percent; `level` comes from the unrounded value; `reset` is the
-    /// time left until the window resets (`fmt_in`), when it lies in the future.
-    Used { used: u8, level: Level, reset: Option<String> },
+    /// local clock of a future provider-reported reset.
+    Used { used: u8, level: Level, reset: Option<ResetClock> },
     Expired,
     Unreadable,
 }
@@ -380,12 +380,31 @@ fn money_row(readings: &[&Entry], width: usize) -> Line<'static> {
     clip_line(row(false), width)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResetClock {
+    time: String,
+    later_day: bool,
+}
+
+impl ResetClock {
+    fn new(at: u64, now: u64) -> Option<Self> {
+        let (date, hour, minute) = local_clock(at)?;
+        let (year, month, day) = date;
+        if !(1..=9999).contains(&year) {
+            return None;
+        }
+        let later_day = date != local_clock(now)?.0;
+        let time = if later_day { format!("{day:02}/{month:02} {hour:02}:{minute:02}") } else { format!("{hour:02}:{minute:02}") };
+        Some(Self { time, later_day })
+    }
+}
+
 /// How the reset time of a battery is written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Reset {
-    /// `reinicia en 2h 05m`.
+    /// `reinicia a las 14:05` or `reinicia el 23/01 14:05`.
     Words,
-    /// `↻ 2h 05m`.
+    /// `↻ 14:05` or `↻ 23/01 14:05`; a date and its clock are always kept together.
     Short,
     Hidden,
 }
@@ -438,7 +457,7 @@ impl Battery {
             let used = w.used_percent.clamp(0.0, 100.0);
             // What is left: under 10 % ruby, up to 30 % amber (S26); the unrounded value decides.
             let level = if used > 90.0 { Level::High } else if used >= 70.0 { Level::Mid } else { Level::Ok };
-            let reset = w.resets_at.filter(|r| *r != 0 && *r > now_ms).map(|r| fmt_in(r - now_ms));
+            let reset = w.resets_at.and_then(|at| ResetClock::new(at, now_ms));
             Reading::Used { used: js_round(used) as u8, level, reset }
         };
         Self { label: window_label(w), reading }
@@ -463,9 +482,11 @@ impl Battery {
 
     /// The reset time as `form` writes it; `None` when the window has none ahead or the form hides it.
     fn reset(&self, form: Reset) -> Option<String> {
-        let Reading::Used { reset: Some(time), .. } = &self.reading else { return None };
+        let Reading::Used { reset: Some(clock), .. } = &self.reading else { return None };
+        let time = &clock.time;
         match form {
-            Reset::Words => Some(format!("reinicia en {time}")),
+            Reset::Words if clock.later_day => Some(format!("reinicia el {time}")),
+            Reset::Words => Some(format!("reinicia a las {time}")),
             Reset::Short => Some(format!("↻ {time}")),
             Reset::Hidden => None,
         }
@@ -501,8 +522,8 @@ impl Battery {
         Row { label, bar, indent, text, reset, level, percent }
     }
 
-    /// The compact unit `label bar NN%` with a `c`-cell bar.
-    fn unit(&self, c: usize) -> Vec<Span<'static>> {
+    /// The compact unit `label bar NN% ↻ time`, with an optional reset and a `c`-cell bar.
+    fn unit(&self, c: usize, reset: Option<&str>) -> Vec<Span<'static>> {
         let label = Style::new().fg(theme::NEUTRAL);
         let short = match &self.reading {
             Reading::Used { .. } => self.text(false),
@@ -512,6 +533,9 @@ impl Battery {
         let mut spans = vec![Span::styled(format!("{} ", self.label), label)];
         spans.extend(bar_spans(self.filled(c).unwrap_or(0), c, self.level()));
         spans.push(Span::styled(format!(" {short}"), level_style(self.level())));
+        if let Some(reset) = reset {
+            spans.push(reset_span(reset));
+        }
         spans
     }
 }
@@ -534,7 +558,7 @@ pub(super) struct Row {
 
 impl Row {
     /// The row without its alignment spaces, the bar between `▕` `▏` with `░` for the track:
-    /// `5h ▕████▌░░░░░▏ 55% restante · reinicia en 2h 05m`.
+    /// `5h ▕████▌░░░░░▏ 55% restante · reinicia a las 14:05`.
     #[cfg(test)]
     pub(super) fn plain(&self) -> String {
         let mut out = self.label.clone();
@@ -648,7 +672,7 @@ impl Entry {
         lines
     }
 
-    /// The whole provider on one row: shrink every bar first, then drop whole trailing windows behind « …».
+    /// The whole provider on one row: keep windows first, then as many whole clocks as fit.
     fn compact(&self, width: usize) -> Line<'static> {
         let head = self.title();
         let fits = |spans: &[Span<'static>]| Line::from(spans.to_vec()).width() <= width;
@@ -680,15 +704,22 @@ impl Entry {
             }
         };
         for keep in (1..=batteries.len()).rev() {
-            for c in (COMPACT_BAR_MIN..=COMPACT_BAR_MAX).rev() {
+            let visible = &batteries[..keep];
+            let row = |c, resets: &[Option<String>]| {
                 let mut spans = head.clone();
-                for (i, b) in batteries[..keep].iter().enumerate() {
+                for (i, b) in visible.iter().enumerate() {
                     spans.push(Span::raw(if i == 0 { " " } else { "  " }));
-                    spans.extend(b.unit(c));
+                    spans.extend(b.unit(c, resets.get(i).and_then(Option::as_deref)));
                 }
                 if keep < batteries.len() {
                     spans.push(Span::styled(format!(" {ELLIPSIS}"), Style::new().fg(theme::MUTED)));
                 }
+                spans
+            };
+            let Some(room) = width.checked_sub(span_cells(&row(COMPACT_BAR_MIN, &[]))) else { continue };
+            let resets = fit_resets(visible.iter().map(|b| b.reset(Reset::Short)), room);
+            for c in (COMPACT_BAR_MIN..=COMPACT_BAR_MAX).rev() {
+                let spans = row(c, &resets);
                 if fits(&spans) {
                     return Line::from(spans);
                 }
@@ -696,7 +727,7 @@ impl Entry {
         }
         let mut spans = head;
         spans.push(Span::raw(" "));
-        spans.extend(batteries[0].unit(COMPACT_BAR_MIN));
+        spans.extend(batteries[0].unit(COMPACT_BAR_MIN, None));
         clip_line(spans, width)
     }
 }
@@ -742,6 +773,26 @@ fn bar_spans(eighths: usize, cells: usize, level: Level) -> Vec<Span<'static>> {
         spans.push(Span::styled(" ".repeat(cells - lit), Style::new().bg(theme::TRACK)));
     }
     spans
+}
+
+fn reset_span(reset: &str) -> Span<'static> {
+    Span::styled(format!(" {reset}"), Style::new().fg(theme::MUTED))
+}
+
+/// Maximize the number of whole clocks within the remaining row width. Pick shorter clocks first,
+/// breaking ties in display order, then render the selected clocks beside their original percentages.
+fn fit_resets(resets: impl Iterator<Item = Option<String>>, mut room: usize) -> Vec<Option<String>> {
+    let mut resets: Vec<_> = resets.collect();
+    let mut candidates: Vec<_> = resets.iter().enumerate().filter_map(|(i, r)| r.as_ref().map(|r| (1 + cells(r), i))).collect();
+    candidates.sort_unstable();
+    for (cost, i) in candidates {
+        if let Some(left) = room.checked_sub(cost) {
+            room = left;
+        } else {
+            resets[i] = None;
+        }
+    }
+    resets
 }
 
 fn cells(text: &str) -> usize {
@@ -790,7 +841,50 @@ fn js_round(x: f64) -> f64 {
     (x + 0.5).floor()
 }
 
-/// Time left until a reset: minutes under an hour, `Hh MMm` under 48 h, otherwise `Dd Hh`.
+type LocalClock = ((i32, u16, u16), u16, u16);
+
+#[cfg(unix)]
+fn local_clock(epoch_ms: u64) -> Option<LocalClock> {
+    let seconds = libc::time_t::try_from(epoch_ms / 1_000).ok()?;
+    let mut local = std::mem::MaybeUninit::<libc::tm>::uninit();
+    // SAFETY: the pointers refer to a valid time_t and writable tm storage. Success initializes the tm.
+    let local = unsafe {
+        if libc::localtime_r(&seconds, local.as_mut_ptr()).is_null() {
+            return None;
+        }
+        local.assume_init()
+    };
+    Some(((local.tm_year.checked_add(1900)?, (local.tm_mon + 1) as u16, local.tm_mday as u16), local.tm_hour as u16, local.tm_min as u16))
+}
+
+#[cfg(windows)]
+fn local_clock(epoch_ms: u64) -> Option<LocalClock> {
+    #[repr(C)]
+    struct FileTime { low: u32, high: u32 }
+    #[repr(C)]
+    struct SystemTime { year: u16, month: u16, weekday: u16, day: u16, hour: u16, minute: u16, second: u16, millis: u16 }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn FileTimeToSystemTime(file: *const FileTime, utc: *mut SystemTime) -> i32;
+        fn SystemTimeToTzSpecificLocalTimeEx(zone: *const std::ffi::c_void, utc: *const SystemTime, local: *mut SystemTime) -> i32;
+    }
+    // FILETIME counts 100 ns intervals since 1601-01-01. Use the zone rules at the reported instant, not today's offset.
+    let ticks = epoch_ms.checked_add(11_644_473_600_000)?.checked_mul(10_000)?;
+    let file = FileTime { low: ticks as u32, high: (ticks >> 32) as u32 };
+    let mut utc = std::mem::MaybeUninit::<SystemTime>::uninit();
+    let mut local = std::mem::MaybeUninit::<SystemTime>::uninit();
+    // SAFETY: layouts match the Win32 structs, null selects the current zone, and each output is read only on success.
+    let local = unsafe {
+        if FileTimeToSystemTime(&file, utc.as_mut_ptr()) == 0
+            || SystemTimeToTzSpecificLocalTimeEx(std::ptr::null(), utc.as_ptr(), local.as_mut_ptr()) == 0 {
+            return None;
+        }
+        local.assume_init()
+    };
+    Some(((i32::from(local.year), local.month, local.day), local.hour, local.minute))
+}
+
+/// Time left until renewal in the inbox: minutes under an hour, `Hh MMm` under 48 h, otherwise `Dd Hh`.
 pub(super) fn fmt_in(ms: u64) -> String {
     let m = js_round(ms as f64 / 60_000.0) as u64;
     if m < 60 {
@@ -927,15 +1021,25 @@ impl Battery {
         let Some(left) = self.left() else {
             return spread(vec![label], vec![Span::styled(SIN_LECTURA, Style::new().fg(theme::MUTED))], width);
         };
-        let bar = width.saturating_sub(4 + 5);
+        let reset = self.reset(Reset::Short).filter(|time| 4 + 4 + 1 + cells(time) <= width);
+        let (label, percent) = if reset.is_some() {
+            (Span::styled(pad(&clip(&self.label, 3), 3), Style::new().fg(theme::MUTED)), 4)
+        } else {
+            (label, 5)
+        };
+        let bar = width.saturating_sub(label.width() + percent + reset.as_ref().map_or(0, |time| 1 + cells(time)));
         let filled = ((usize::from(left) * bar + 50) / 100).max(usize::from(left > 0)).min(bar);
         let colour = rail_colour(left);
-        Line::from(vec![
+        let mut spans = vec![
             label,
             Span::styled("━".repeat(filled), Style::new().fg(colour)),
             Span::styled("─".repeat(bar - filled), Style::new().fg(theme::FAINT)),
-            rail_percent(left, 5),
-        ])
+            rail_percent(left, percent),
+        ];
+        if let Some(reset) = reset {
+            spans.push(Span::styled(format!(" {reset}"), Style::new().fg(theme::MUTED)));
+        }
+        clip_line(spans, width)
     }
 }
 
@@ -966,19 +1070,38 @@ impl Quota {
     }
 
     /// The quotas as one line over the chat, for a rail screen without its right column (S14): each provider its icon
-    /// and what is left of each window (`58% · 22%`, the low ones in colour), or its money; providers with no reading
-    /// are left out. At the right of `width` cells, cut from the left when it does not fit.
+    /// and what is left of each window, with as many reset clocks as fit, or its money; providers with no reading
+    /// are left out. At the right of `width` cells, cut from the left if the percentages alone do not fit.
     pub(super) fn rail_line(&self, width: usize) -> Line<'static> {
+        let mut spans = self.rail_summary(std::iter::empty());
+        let space = span_cells(&spans);
+        if let Some(room) = width.checked_sub(space).filter(|room| *room > 0) {
+            let clocks = self.batteries().filter(|b| b.left().is_some()).map(|b| b.reset(Reset::Short));
+            let resets = fit_resets(clocks, room);
+            if resets.iter().any(Option::is_some) {
+                spans = self.rail_summary(resets.iter().map(Option::as_deref));
+            }
+        }
+        while span_cells(&spans) > width && !spans.is_empty() {
+            spans.remove(0);
+        }
+        Line::from(spans).right_aligned()
+    }
+
+    fn rail_summary<'a>(&self, mut resets: impl Iterator<Item = Option<&'a str>>) -> Vec<Span<'static>> {
         let mut spans: Vec<Span<'static>> = Vec::new();
         for entry in &self.entries {
             let mut said: Vec<Span<'static>> = Vec::new();
             match &entry.body {
                 Body::Windows(windows) => {
-                    for battery in windows.iter().filter_map(Battery::left) {
+                    for left in windows.iter().filter_map(Battery::left) {
                         if !said.is_empty() {
                             said.push(Span::styled(" · ", Style::new().fg(theme::FAINT)));
                         }
-                        said.push(rail_percent(battery, 0));
+                        said.push(rail_percent(left, 0));
+                        if let Some(Some(reset)) = resets.next() {
+                            said.push(reset_span(reset));
+                        }
                     }
                 }
                 Body::Balance(balance) => said.push(Span::styled(balance.text().to_owned(), Style::new().fg(theme::NEUTRAL))),
@@ -995,9 +1118,6 @@ impl Quota {
             spans.push(Span::styled(format!("{} ", who.icon), Style::new().fg(who.color)));
             spans.extend(said);
         }
-        while span_cells(&spans) > width && !spans.is_empty() {
-            spans.remove(0);
-        }
-        Line::from(spans).right_aligned()
+        spans
     }
 }

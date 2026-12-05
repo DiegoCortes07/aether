@@ -1599,7 +1599,7 @@ the quota panel (next section). One row also frees a line of the body: at the 20
 four stacked panels, so the 1×1..300×100 sweep still tiles exactly.
 
 `HudModel` still carries the quota panel's data (`HudModel::quota`): the 250 ms tick compares whole models with the one on screen
-and redraws only on change (so the reset countdown refreshes once per minute). `Session::hud()` reads only `status()`, the
+and redraws only on change (the displayed reset clock stays fixed until the local date or window state changes, or a new reset is reported). `Session::hud()` reads only `status()`, the
 (few-entry) usage store and the Claude slot, never the event store. Tests read a `#[cfg(test)]` `segments` field (one plain
 summary per provider) so the session tests keep a text view of the model.
 
@@ -1623,8 +1623,8 @@ desktop's `QUOTA_AGENTS`, `ui/app.js:13`) with one battery per window. It mirror
 | Fill | the bar is the **used** percent, clamped 0–100 (`:1280-1286`) | eighth blocks (`▏▎▍▌▋▊▉█`) over a track (a background colour): `(used% × cells × 8 + 50) / 100` eighths of the rounded percent, at least one for any use; up to 16 cells, so 128 steps (T19b, S26) |
 | Number | `Math.round(used)` and `100 − round` «restante» (`:1287`, `:1295`) | «58% restante» (halves up like `Math.round`), the percents right-aligned in one column |
 | Colour | `pct >= 90` red, `>= 70` amber, else the brand hue (`:1282`, `ui/app.css:304-305`) | by what is **left** (S26): emerald above 30 %, amber from 30 % to 10 %, ruby below 10 % (the same 70/90 % used, except that exactly 10 % left is still amber). The fill deepens towards its start; the percent is bold in the same hue. The brand hue stays on the provider's name |
-| Expired window | `resetsAt <= now`: 0 %, «reiniciado» (`:1279-1280`, `:1295`) | empty bar and «reiniciado», no reset text |
-| Reset | `reinicia en <fmtIn>` while in the future (`:1292`, `fmtIn` `:1176-1182`) | `reinicia en 2h 05m`, flush with the panel's right edge; `↻ 2h 05m` when the words do not leave a good bar |
+| Expired window | `resetsAt <= now`: 0 %, «reiniciado» (`:1279-1280`, `:1295`) | full bar (nothing used) and «reiniciado», no future reset clock |
+| Reset | `reinicia en <fmtIn>` while in the future (`:1292`, `fmtIn` `:1176-1182`) | Provider-reported `reinicia a las 14:05`, or `reinicia el 23/01 14:05` on a different local day, right-aligned. Missing or invalid times get no clock. |
 | Label | `winLabel` / `stripLabel` (`:1262-1275`, `:1449-1452`) | `5h`, `Sem` (10 080 min), `Nd`, `Nm`, else the label; words cleaned like the regexes |
 | No windows | `usageCards` copy (`:1427-1433`) | «sin lectura» (S13) and, for Claude, the reason on the next row: OAuth hint (`claudeOauthHint`, `:1385-1401`, only while waiting) or «Esperando la línea de estado» / «No se informaron límites de cuota» / «Esperando a Claude…» |
 
@@ -1642,11 +1642,11 @@ The radar is as tall as its list in both (at 80×40 at most 8 rows); a longer li
 **Columns and narrow panels (T19b).** Each battery is exactly one row, never wrapped, and every battery of the panel shares one
 set of columns (`Quota::columns`): label, bar, percent, reset time, so they line up across providers. The bar takes what is
 left, up to 16 cells. The wording gives way to keep a bar of at least 8 cells, in this order: (1) every word,
-`58% restante  reinicia en 2h 05m`; (2) the reset time shortens, `↻ 2h 05m`; (3) «restante» goes; (4) the reset time goes
+`58% restante  reinicia a las 14:05`; (2) the reset time shortens, `↻ 14:05`; (3) «restante» goes; (4) the reset time goes
 (and «restante» comes back while it fits). Under 8 cells the bar shrinks down to 4, then it is dropped (label and percent) and
 at last the text is cut with `…`. Labels are held to 8 cells. When the panel is too short for the full layout (a header and a row per
-window, with a blank row between providers when there is room), each provider becomes one compact row, `✻ Claude 5h ████▎ 58%  Sem █▎ 88%`
-(bars of 10 to 3 cells over their track): the bars shrink first, then whole trailing windows are dropped behind ` …`. An expired
+window, with a blank row between providers when there is room), each provider becomes one compact row, `✻ Claude 5h ████▎ 58% ↻ 14:05  Sem █▎ 88% ↻ 23/01 09:00`
+(bars of 10 to 3 cells over their track): keep every window that fits, then fit as many whole clocks as possible by shrinking the bars. Shorter clocks take priority, with ties in window order. Whole trailing windows are dropped behind ` …` only when the windows alone do not fit. An expired
 window reads `—` there (the strip's own symbol, `ui/app.js:1495`).
 
 ## Radar, selection and detail (T8c, T16b; S4, S13, S14, S22)
@@ -2221,7 +2221,7 @@ local usage producers); what is absent reads «sin lectura».
 | Area | Shows | Source |
 |---|---|---|
 | HUD (one row) | `AETHER — <observer word>` (Observador conectado, Conexión perdida, …) | mirror status, same words as the desktop badge |
-| ⚡ Cuotas | one box, one battery per window («58% restante», reset countdown) for Claude, Codex, Antigravity; «sin lectura» when absent (T17a) | observer usage store (no local producers) |
+| ⚡ Cuotas | one box, one battery per window («58% restante», local reset clock) for Claude, Codex, Antigravity; «sin lectura» when absent (T17a) | observer usage store (no local producers) |
 | Radar | live sessions grouped under their project (collapsible tree, S20), each with its state word, sub-agents under their parent, «datos posiblemente incompletos…» when the mirror is not live | `assistant::session_rows` over mirrored events |
 | Detalle | for the selected session: a header (agent, model, effort; state, age, live or not) and four windows that open on a click or on `1`–`4`: its sub-agents, its activity, the files it modified and its last message (S22); the old fact lines are the «Sesión» sheet behind the header. A project header keeps its summary | mirrored events; sub-agents through `aether::agents::observed`, the engine's own reading |
 | ✦ AETHER | an empty bordered panel, «sin lectura» (T16c fills it) | nothing |
@@ -3972,7 +3972,8 @@ moves; the agents' moons and their motion are T8's.
 **The quotas (`Quota::rail_lines`).** From row 16 of the column, three cells in on each side (22 cells wide):
 - **Providers.** Each provider is its icon and name, with a blank row between providers.
 - **Windows.** Each window is one row: its label, a hairline bar of what is left (`━` in its colour over a faint `─`)
-  and the percent. Anything left shows at least one cell.
+  and the percent. A future provider-reported reset is shown as `↻ 14:05` or `↻ 23/01 14:05` when it fits, shortening the bar.
+  Anything left shows at least one cell when there is room for the bar.
 - **Colours.** What is left is calm, amber under 25 % and ruby under 10 % (`RAIL_LOW`, `RAIL_CRITICAL`, as the
   prototype says). The percent is quiet while there is enough and bold in its colour when it runs low. The classic
   quota panel keeps its own marks (amber up to 30 %).
@@ -3982,7 +3983,8 @@ moves; the agents' moons and their motion are T8's.
 
 **Under 139 columns (`Quota::rail_line`).** The quotas are one line over the chat, at its right: each provider is its
 icon and what is left of each window (`58% · 22%`, the low ones in colour), or its money. Providers with no reading are
-left out of that line. It is cut from the left when it does not fit.
+left out of that line. The remaining space holds as many whole clocks as possible, shortest first. If the percentages
+alone do not fit, the line is cut from the left.
 
 ## Riel · Órbita: the terminal full screen (`odd/tasks/bandeja-riel-orbita.md` T7; S11)
 
