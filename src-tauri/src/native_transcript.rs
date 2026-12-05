@@ -5,9 +5,11 @@ use crate::pi_transcript::{network, regular, resolve_session, safe_id, sanitize,
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use crate::session_timeline::{Format, Timeline};
-use std::{collections::HashSet, fs, io::{BufRead, BufReader, Read}, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::UNIX_EPOCH};
+use std::{collections::HashSet, fs, io::{BufRead, BufReader, Read, Seek, SeekFrom}, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::UNIX_EPOCH};
 
 mod feed;
+#[cfg(test)]
+mod incremental_tests;
 
 const MAX_FILES: usize = 4096;
 /// Filtered retained text kept in memory per transcript (images and opaque blobs are stripped per line before counting).
@@ -317,9 +319,25 @@ impl NativeTranscriptStore {
         };
         let key = feed::Key { path, len, modified };
         if let Some(kept) = feed::lock(cache).text(&key) { return Ok((kept, Some(key))); }
-        let streamed = Arc::new(filtered_jsonl_stream(source, &file)?);
+        // A file that only grew since its text was kept, and still starts with the bytes that text was filtered from
+        // (its first and last 64 KiB before the resume point hash as they did; a bounded check, not every byte):
+        // filter just what was appended after the last whole line. Anything else is filtered again from its start.
+        let prior = feed::lock(cache).resumable(&key).filter(|(_, resume)| resume.matches(&file));
+        let (streamed, stopped) = match prior {
+            Some((body, resume)) => match (&*body, (&file).seek(SeekFrom::Start(resume.consumed))) {
+                (Streamed::Ok((text, malformed, _)), Ok(_)) => stream(source, &file, Some(Resumed { consumed: resume.consumed, calls: resume.calls, text: text.clone(), malformed: *malformed }))?,
+                _ => from_start(source, &file)?,
+            },
+            // Checking the prefix moved the handle.
+            None => from_start(source, &file)?,
+        };
+        let streamed = Arc::new(streamed);
+        let resume = matches!(&*streamed, Streamed::Ok(..)).then(|| feed::Resume::at(&file, stopped)).flatten();
         if stamp(&file) != Some((len, modified)) { return Ok((streamed, None)); }
-        feed::lock(cache).keep_text(&key, streamed.clone());
+        let mut kept = feed::lock(cache);
+        kept.keep_text(&key, streamed.clone());
+        if let Some(resume) = resume { kept.keep_resume(&key, resume); }
+        drop(kept);
         Ok((streamed, Some(key)))
     }
 
@@ -416,20 +434,47 @@ struct Version { path: PathBuf, len: u64, modified_ms: u64 }
 /// The last timeline built, with the file version it was built from and the notes of that read.
 static TIMELINE: Mutex<Option<(Version, Arc<Timeline>, Vec<String>)>> = Mutex::new(None);
 
+// Test-only: bytes of non-blank lines this thread has passed through the filter.
+#[cfg(test)]
+thread_local! { static FILTERED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 /// Streams one JSONL file line by line, filtering each record before counting against `MAX_BYTES`
 /// so large base64 screenshots are stripped without rejecting the session.
 fn filtered_jsonl_stream(source: NativeSource, file: impl Read) -> Result<Streamed, String> {
-    let mut reader = BufReader::with_capacity(64 * 1024, file.take(MAX_RAW_BYTES + 1));
-    let (mut text, mut malformed, mut incomplete, mut calls) = (String::new(), 0usize, false, HashSet::new());
+    stream(source, file, None).map(|(streamed, _)| streamed)
+}
+
+/// A whole pass over `file`, from its first byte whatever the handle's position.
+fn from_start(source: NativeSource, mut file: &fs::File) -> Result<(Streamed, Stopped), String> {
+    file.seek(SeekFrom::Start(0)).map_err(|_| "source unreadable")?;
+    stream(source, file, None)
+}
+
+/// What a filter pass carries from one line to the next and so must hand to a pass that continues it: the filtered
+/// text and malformed count so far, and the tool calls whose results are withheld (the filter's only cross-line state).
+pub(super) struct Resumed { pub consumed: u64, pub calls: HashSet<String>, pub text: String, pub malformed: usize }
+/// Where a pass stopped: the bytes up to the end of its last whole line, and the call set at that point.
+pub(super) struct Stopped { pub consumed: u64, pub calls: HashSet<String> }
+
+/// `filtered_jsonl_stream`, optionally continuing a pass over the same file from the end of its last whole line;
+/// `file` must then already be positioned at `from.consumed`.
+fn stream(source: NativeSource, file: impl Read, from: Option<Resumed>) -> Result<(Streamed, Stopped), String> {
+    let start = from.as_ref().map_or(0, |r| r.consumed);
+    let mut reader = BufReader::with_capacity(64 * 1024, file.take(MAX_RAW_BYTES + 1 - start));
+    let (mut text, mut malformed, mut incomplete, mut calls) = match from {
+        Some(r) => (r.text, r.malformed, false, r.calls),
+        None => (String::new(), 0usize, false, HashSet::new()),
+    };
     let mut buf = Vec::new();
-    let mut first = true;
-    let mut raw_read: u64 = 0;
+    let mut first = start == 0;
+    let mut raw_read: u64 = start;
+    let mut consumed = start;
     loop {
         buf.clear();
         let n = reader.read_until(b'\n', &mut buf).map_err(|_| "source unreadable")?;
         if n == 0 { break; }
         raw_read = raw_read.saturating_add(n as u64);
-        if raw_read > MAX_RAW_BYTES { return Ok(Streamed::TooLarge); }
+        if raw_read > MAX_RAW_BYTES { return Ok((Streamed::TooLarge, Stopped { consumed: 0, calls: HashSet::new() })); }
         let has_nl = buf.ends_with(b"\n");
         let mut slice: &[u8] = if has_nl { &buf[..buf.len() - 1] } else { &buf[..] };
         if first {
@@ -440,20 +485,24 @@ fn filtered_jsonl_stream(source: NativeSource, file: impl Read) -> Result<Stream
             if !slice.iter().all(u8::is_ascii_whitespace) { incomplete = true; }
             break;
         }
+        consumed = raw_read;
         let line = slice.strip_suffix(b"\r").unwrap_or(slice);
         if line.iter().all(u8::is_ascii_whitespace) { continue; }
         if line.len() > MAX_LINE_BYTES { malformed += 1; continue; }
+        #[cfg(test)]
+        FILTERED_BYTES.with(|c| c.set(c.get() + line.len()));
         let Ok(raw) = serde_json::from_slice::<Value>(line) else { malformed += 1; continue };
         let record = match source { NativeSource::Claude => claude(&raw, &mut calls), NativeSource::Codex => codex(&raw, &mut calls), NativeSource::Agy => sanitize(&raw) };
         let encoded = record.to_string();
         if text.len().saturating_add(encoded.len() + 1) > MAX_BYTES {
-            return Ok(Streamed::TooLarge);
+            return Ok((Streamed::TooLarge, Stopped { consumed: 0, calls: HashSet::new() }));
         }
         text.push_str(&encoded);
         text.push('\n');
     }
-    Ok(Streamed::Ok((text, malformed, incomplete)))
+    Ok((Streamed::Ok((text, malformed, incomplete)), Stopped { consumed, calls }))
 }
+
 
 fn claude(raw: &Value, calls: &mut HashSet<String>) -> Value {
     let mut out = sanitize(raw);

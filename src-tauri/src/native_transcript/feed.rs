@@ -4,8 +4,8 @@
 //!
 //! Only a store built with `NativeTranscriptStore::feed_scoped` has one. Aether's chat tools and the history CLI build
 //! their own stores and keep reading the file on every call.
-use super::{NativeSource, Streamed, Walked};
-use std::{collections::HashMap, path::PathBuf, sync::{Arc, Mutex, MutexGuard, PoisonError}, time::{Duration, Instant, SystemTime}};
+use super::{fnv, NativeSource, Stopped, Streamed, Walked, FNV_START};
+use std::{collections::{HashMap, HashSet}, fs, io::{Read, Seek, SeekFrom}, path::PathBuf, sync::{Arc, Mutex, MutexGuard, PoisonError}, time::{Duration, Instant, SystemTime}};
 
 /// Filtered text kept across every file, in bytes. One file never holds more than `MAX_BYTES` (16 MiB), and a file
 /// over that limit keeps only its "too large" verdict.
@@ -22,7 +22,36 @@ const HASHES: usize = 8;
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Key { pub path: PathBuf, pub len: u64, pub modified: SystemTime }
 
-struct Kept { len: u64, modified: SystemTime, body: Arc<Streamed>, size: usize, used: u64, hashes: Vec<(usize, u64)> }
+/// Bytes hashed at each end of the part of a file a kept text was filtered from, to tell that file still starts the same.
+const WINDOW: u64 = 64 * 1024;
+
+/// What continuing a kept text over a longer version of its file needs: where the last whole line ended, the filter's
+/// cross-line state at that point, and hashes of the first and last `WINDOW` bytes before it.
+#[derive(Clone)]
+pub(super) struct Resume { pub consumed: u64, pub calls: HashSet<String>, head: u64, tail: u64 }
+impl Resume {
+    /// `None` when nothing whole was read or the file cannot be read back.
+    pub(super) fn at(file: &fs::File, stopped: Stopped) -> Option<Self> {
+        let (head, tail) = windows(file, stopped.consumed)?;
+        Some(Self { consumed: stopped.consumed, calls: stopped.calls, head, tail })
+    }
+    pub(super) fn matches(&self, file: &fs::File) -> bool { windows(file, self.consumed) == Some((self.head, self.tail)) }
+}
+/// Hashes of the first and the last `WINDOW` bytes of `file[..end]`; `None` for an empty prefix or a short read.
+fn windows(file: &fs::File, end: u64) -> Option<(u64, u64)> {
+    if end == 0 { return None; }
+    let len = end.min(WINDOW);
+    let at = |start: u64| {
+        let mut buf = vec![0; len as usize];
+        let mut file = file;
+        file.seek(SeekFrom::Start(start)).ok()?;
+        file.read_exact(&mut buf).ok()?;
+        Some(fnv(FNV_START, &buf))
+    };
+    Some((at(0)?, at(end - len)?))
+}
+
+struct Kept { len: u64, modified: SystemTime, body: Arc<Streamed>, size: usize, used: u64, hashes: Vec<(usize, u64)>, resume: Option<Resume> }
 
 #[derive(Default)]
 pub(super) struct FeedCache {
@@ -71,7 +100,16 @@ impl FeedCache {
         }
         self.clock += 1;
         self.bytes += size;
-        self.texts.insert(key.path.clone(), Kept { len: key.len, modified: key.modified, body, size, used: self.clock, hashes: Vec::new() });
+        self.texts.insert(key.path.clone(), Kept { len: key.len, modified: key.modified, body, size, used: self.clock, hashes: Vec::new(), resume: None });
+    }
+    /// Remembers where the text just kept can be continued from.
+    pub(super) fn keep_resume(&mut self, key: &Key, resume: Resume) {
+        if let Some(kept) = self.kept_mut(key) { kept.resume = Some(resume); }
+    }
+    /// The text kept for an older, shorter version of this path and where to continue it.
+    pub(super) fn resumable(&self, key: &Key) -> Option<(Arc<Streamed>, Resume)> {
+        let kept = self.texts.get(&key.path).filter(|k| k.len < key.len)?;
+        Some((kept.body.clone(), kept.resume.clone()?))
     }
 
     /// The remembered hash state closest below `offset` in this version's text, as (offset, state).
