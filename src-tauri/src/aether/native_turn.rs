@@ -2,7 +2,7 @@
 //! calls AETHER's tools itself, through `mcp_bridge`, instead of writing calls in the JSON envelope. What migrates is the
 //! transport, not the guards: every tool call still goes through `Aether::dispatch_call` (S8).
 use super::{
-    backlog, context, mcp_bridge, mcp_rpc, native_tools, protocol, response, Aether, AetherEvent, AssistantError, Call, ToolOutcome,
+    backlog, context, mcp_bridge, mcp_rpc, native_tools, protocol, research, response, Aether, AetherEvent, AssistantError, Call, ToolOutcome,
     MAX_STEPS,
 };
 use serde_json::{json, Value};
@@ -24,6 +24,9 @@ pub(crate) const NATIVE_UNAVAILABLE: &str = "native_unavailable";
 
 /// What a native turn reads when the question is how something works (`DEPTH_NOTE` says the same for the envelope, in its words).
 const NATIVE_DEPTH_NOTE: &str = "\n[The user asked how this works: the documents only name the parts. Call read_file and search for every part they name, where it is defined and where it is enforced; then explain each layer with its file and line, and the limits you saw. The README alone is not enough here.]\n";
+
+/// The prefetch data line in a native turn's words: the model has functions, so it is told to use them for what the data lacks.
+const NATIVE_DATA_LINE: &str = "[0] Before your first step Radar already read what your question names. It is data for your answer, not calls you can make: call your tools for anything it does not hold.\n";
 
 /// The two tools that change nothing: the answer's choices and the plan the user sees (S5). They exist in plan mode too.
 pub(crate) const OFFER_OPTIONS: &str = "offer_options";
@@ -71,6 +74,8 @@ pub(super) struct NativeInput<'a> {
     pub prompt: &'a str,
     /// The turn's own prompt sections (`live_test_tools::prompt_for`, the pipeline, CI and MCP sections): their `{"tool":"` lines.
     pub extra_catalogs: &'a str,
+    /// The typed request, only on a turn the envelope would offer `web_research_intent` on (step 1, nothing prefetched, not plan mode).
+    pub research: Option<&'a str>,
     pub save_transcript: bool,
     /// What the turn's prefetch already read: the answer's sources footer includes it. Moved into the turn; given back
     /// here when the turn did not run (`NATIVE_UNAVAILABLE`), so the envelope loop starts from the same sources.
@@ -83,6 +88,8 @@ struct Asked {
     call: Call,
     /// What the model called after it, in order: `Backlog::after_ask` keeps the acting ones behind the question.
     later: Vec<Call>,
+    /// The research card: like the envelope loop, the turn ends on it and nothing waits behind it.
+    intent: bool,
 }
 
 /// Sets the flag when dropped, also while a panic unwinds: the watcher thread of a turn must never outlive the runner.
@@ -99,6 +106,8 @@ struct TurnTools {
     delegation_only: Option<PathBuf>,
     budget: usize,
     extra_catalogs: String,
+    /// The typed request `web_research_intent` builds its question from; `None` when that tool does not exist this turn.
+    research: Option<String>,
     sources: Mutex<response::Sources>,
     /// What `offer_options` collected: shown after the answer, never before.
     options: Mutex<Vec<String>>,
@@ -136,6 +145,31 @@ impl TurnTools {
                 "annotations": {"readOnlyHint": true},
             }),
         ]
+    }
+
+    /// The effect-free tool of the research card: no arguments, described by the envelope's own catalogue line.
+    fn research_intent_tool() -> Value {
+        let line = research::INTENT_CATALOGUE.trim();
+        json!({
+            "name": research::INTENT,
+            "description": line.split_once(" — ").map_or(line, |(_, what)| what),
+            "inputSchema": {"type": "object", "properties": {}},
+            "annotations": {"readOnlyHint": true},
+        })
+    }
+
+    /// `web_research_intent`, only as the first call of the turn: the question is built from the user's typed text (the
+    /// model supplies no query) and the turn ends on it, like an Ask.
+    fn research_intent(&self, first: bool) -> (String, bool) {
+        let Some(request) = self.research.as_deref().filter(|_| first) else {
+            return (format!("{}: solo vale como la primera y única llamada del turno, y solo cuando el usuario pidió investigar un tema público; no se ejecutó nada", research::INTENT), true);
+        };
+        let _transport = crate::persistence::transport_scope("mcp");
+        let question = self.aether.propose_web_search(research::intent_topic(request));
+        let call = Call { tool: research::INTENT.to_owned(), args: json!({}) };
+        self.asked.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(Asked { question, call, later: Vec::new(), intent: true });
+        self.cancel.store(true, Ordering::SeqCst);
+        (ASKED_RESULT.to_owned(), false)
     }
 
     fn offer_options(&self, args: &Value) -> (String, bool) {
@@ -178,6 +212,7 @@ impl mcp_rpc::ToolHost for TurnTools {
         self.listed_plan.store(plan, Ordering::SeqCst);
         let mut tools = native_tools::tools_for(plan, &self.extra_catalogs);
         tools.extend(Self::effect_free_tools());
+        if self.research.is_some() && !plan { tools.push(Self::research_intent_tool()); }
         tools
     }
 
@@ -189,13 +224,14 @@ impl mcp_rpc::ToolHost for TurnTools {
     fn call(&self, name: &str, args: Value) -> (String, bool) {
         // The user stopped the turn: nothing the model still calls runs, asks or is remembered (the envelope loop checks before every call).
         if self.aether.stop.load(Ordering::SeqCst) { return (STOPPED_RESULT.to_owned(), true); }
-        self.calls.fetch_add(1, Ordering::SeqCst);
+        let before = self.calls.fetch_add(1, Ordering::SeqCst);
         // The turn ends on the question: what the model still calls is not run, only remembered for the backlog.
         if let Some(asked) = self.asked.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            if !matches!(name, OFFER_OPTIONS | PROPOSE_TASKS) { asked.later.push(Call { tool: name.to_owned(), args }); }
+            if !matches!(name, OFFER_OPTIONS | PROPOSE_TASKS | research::INTENT) { asked.later.push(Call { tool: name.to_owned(), args }); }
             return (WAITING_RESULT.to_owned(), true);
         }
         match name {
+            research::INTENT => return self.research_intent(before == 0),
             OFFER_OPTIONS => return self.offer_options(&args),
             PROPOSE_TASKS => return self.propose_tasks(&args),
             _ => {}
@@ -210,7 +246,7 @@ impl mcp_rpc::ToolHost for TurnTools {
             ToolOutcome::Ask(question) => {
                 // `dispatch_call` already stored the `Pending` and showed the card. The turn is told to stop before the
                 // model can read the result; the answer (a yes, or the phrase typed on the keyboard) is the user's.
-                self.asked.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(Asked { question, call, later: Vec::new() });
+                self.asked.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(Asked { question, call, later: Vec::new(), intent: false });
                 self.cancel.store(true, Ordering::SeqCst);
                 (ASKED_RESULT.to_owned(), false)
             }
@@ -238,6 +274,7 @@ impl Aether {
             delegation_only: input.delegation_only.map(Path::to_path_buf),
             budget: context::TOOL_RESULT_BYTES.saturating_sub(128),
             extra_catalogs: input.extra_catalogs.to_owned(),
+            research: input.research.map(str::to_owned),
             sources: Mutex::new(std::mem::take(&mut *input.sources.lock().unwrap_or_else(|e| e.into_inner()))),
             options: Mutex::new(Vec::new()),
             listed_plan: AtomicBool::new(self.plan.load(Ordering::SeqCst)),
@@ -309,8 +346,9 @@ impl Aether {
         let asked = asked.filter(|_| !stopped_by_user);
         if let Some(asked) = asked {
             if input.delegation_only.is_some() { return Ok(asked.question); }
-            // What the model called after the question, and what the turn left, wait behind it instead of being dropped.
-            self.keep_backlog(backlog::Backlog::after_ask(input.user, input.profile, &asked.call, &asked.later, &[], &[]).map(backlog::Backlog::from_native_turn));
+            // What the model called after the question, and what the turn left, wait behind it instead of being dropped
+            // (the research card keeps nothing behind it, as in the envelope loop).
+            if !asked.intent { self.keep_backlog(backlog::Backlog::after_ask(input.user, input.profile, &asked.call, &asked.later, &[], &[]).map(backlog::Backlog::from_native_turn)); }
             return Ok(self.finish_turn(&asked.question, input.save_transcript));
         }
         let ran_out = timed_out.load(Ordering::SeqCst) || matches!(&result, Err(e) if e.code == "timeout");
@@ -366,6 +404,8 @@ pub(super) struct NativeTurn<'a> {
     pub results: &'a [String],
     pub omitted: bool,
     pub shortened: bool,
+    /// The typed request, when the envelope would offer the research intent on this turn (nothing prefetched).
+    pub research: Option<&'a str>,
     pub sources: &'a mut response::Sources,
 }
 
@@ -427,17 +467,20 @@ impl Aether {
         // The same message the first envelope step builds (history, world, prefetch results, the user's words), on copies:
         // a turn that falls back to the envelope starts from what it was given.
         let (mut results, mut omitted, mut shortened) = (t.results.to_vec(), t.omitted, t.shortened);
+        // Only the engine's own prefetch data line says «no functions»; it is swapped as an element, never inside a text.
+        for line in results.iter_mut().filter(|r| r.as_str() == super::PREFETCH_DATA_LINE) { *line = NATIVE_DATA_LINE.to_owned(); }
         let limit = t.engine.input_limit(None);
         let (prompt, _) = super::fit_prompt(t.world, t.history, t.user, &mut results, &mut omitted, &mut shortened, false, t.user_limit, limit, &suffix, t.digest);
         // The rules travel as the system prompt (`native_tools::turn_rules`), so the stable prefix leaves the message.
-        let message = prompt.strip_prefix(super::stable_prompt_prefix())?
-            .replace("you have no functions to call.", "call your tools for anything it does not hold.");
+        let message = prompt.strip_prefix(super::stable_prompt_prefix())?;
         let mut sources = std::mem::take(t.sources);
         if results.len() == 1 && results[0].len() > context::results_budget(limit) { sources.clipped(); }
-        let system = native_tools::turn_rules();
+        // The stable prefix as the envelope's Claude provider sends it: the marker, then the rules (fixed text only).
+        let system = format!("{}\n{}", crate::assistant::INFERENCE_MARKER, native_tools::turn_rules());
+        let research = t.research.filter(|_| !self.plan.load(Ordering::SeqCst));
         let input = NativeInput {
             user: t.user, profile: t.profile, delegation_only: None, engine: native.id, model: Some(&native.model), effort: native.effort.as_deref(),
-            system: &system, prompt: &message, extra_catalogs: &catalogs, save_transcript: !t.engine.is_direct_api(), sources: Mutex::new(sources),
+            system: &system, prompt: message, extra_catalogs: &catalogs, save_transcript: !t.engine.is_direct_api(), research, sources: Mutex::new(sources),
         };
         match self.native_turn(&input, native.runner.as_ref()) {
             Err(e) if e.code == NATIVE_UNAVAILABLE => {

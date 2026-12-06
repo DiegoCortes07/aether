@@ -26,12 +26,15 @@ Con `/native on`, un turno del chat que responde Claude Code (CLI) deja de escri
 /native off      volver al sobre JSON
 ```
 
+Además de `on` y `off`, el comando acepta los alias del analizador: `si`, `sí`, `activar` (activan) y `no`, `desactivar` (desactivan).
+
 El ajuste se guarda; sobrevive a reiniciar. `/native` sin argumento dice si está activado, que por ahora solo Claude Code (CLI) tiene herramientas nativas y que los demás motores siguen con el sobre JSON.
 
 ## Límites
 
 - Solo el motor **Claude Code (CLI)** elegido de forma explícita en `/provider` (con `auto` el turno sigue por el sobre). DeepSeek, AGY, OpenAI y las APIs siguen con el sobre JSON.
-- **El sobre sigue de respaldo.** Se queda en el sobre, sin cambios: los turnos de continuación, la continuación de una verificación fallida, una petición explícita de investigar en la web (su tarjeta de confirmación la abre el bucle del sobre) y las preguntas que el prefetch ya responde en una sola llamada. Si el CLI falla **antes de cualquier llamada a herramienta**, el turno se responde por el sobre con los mismos datos; si ya hubo una llamada, no se repite nada y el error se dice en palabras. Detener el turno, el tiempo agotado y el límite de turnos nunca pasan al sobre.
+- **El sobre sigue de respaldo.** Se queda en el sobre, sin cambios: los turnos de continuación, la continuación de una verificación fallida, una petición explícita de investigar en la web (su tarjeta de confirmación la abre el bucle del sobre) y las preguntas que el prefetch ya responde en una sola llamada. Si el CLI falla **antes de cualquier llamada a herramienta**, el turno se responde por el sobre con los mismos datos; si ya hubo una llamada, no se repite nada y el error se dice en palabras. Detener el turno, el tiempo agotado y el límite de turnos nunca pasan al sobre. Un turno que cae al sobre deja igualmente su fila `mcp_bridge_session` en la auditoría, y el texto que ya se transmitió antes de caer no se retira.
+- Una petición de investigar en la web redactada con soltura («¿Puedes averiguar qué cambió en Node.js?») conserva su tarjeta: en el primer paso, sin prefetch y fuera del modo plan, el modelo ve la herramienta `web_research_intent` (sin argumentos). Solo vale como la primera llamada del turno; la pregunta se arma con el texto que escribió el usuario (el modelo no aporta consulta) y el turno termina en ella, sin cola pendiente. `web_search` sigue rechazada.
 - El CLI instalado (`claude` 2.1.x) **no tiene `--max-turns`**: el motor cuenta los turnos del modelo en la salida y detiene el CLI al pasar el límite.
 - No hay avisos de progreso, recordatorios ni reintentos de formato del bucle del sobre: el turno lo acotan el límite de turnos y el tiempo máximo.
 - El uso de la tarjeta en memoria de `/usage` (por proveedor) aún no cuenta los turnos nativos; el ledger de `/cost` y `/budget` sí.

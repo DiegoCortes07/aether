@@ -185,3 +185,14 @@ mod turn_tests {
         assert_eq!(tail(&turn), tail(&read_only), "only the opening line differs");
     }
 }
+
+#[cfg(test)]
+mod catalog_tests {
+    use super::*;
+
+    #[test]
+    fn every_catalog_line_of_the_rules_becomes_a_tool_outside_plan_mode() {
+        let listed: Vec<String> = tools_for(false, "").iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect();
+        for (tool, _, _) in catalog() { assert!(listed.contains(&tool), "{tool} is in RULES but not in the tool list"); }
+    }
+}

@@ -48,7 +48,7 @@ fn rig_with(attached: bool, provider: Arc<dyn Provider>) -> Rig {
 }
 
 fn input<'a>(user: &'a str, extra: &'a str) -> NativeInput<'a> {
-    NativeInput { user, profile: None, delegation_only: None, engine: "claude", model: Some("claude-test"), effort: Some("low"), system: "SYSTEM", prompt: "PROMPT", extra_catalogs: extra, save_transcript: true, sources: Default::default() }
+    NativeInput { user, profile: None, delegation_only: None, engine: "claude", model: Some("claude-test"), effort: Some("low"), system: "SYSTEM", prompt: "PROMPT", extra_catalogs: extra, save_transcript: true, research: None, sources: Default::default() }
 }
 
 /// The CLI's side of the bridge, as the relay talks to it.
@@ -726,7 +726,7 @@ fn with_the_setting_on_the_turn_is_answered_natively_and_the_envelope_provider_i
     assert!(reply.starts_with("Las notas están en notes.md."), "{reply}");
     assert_eq!(envelope.asked(), 0, "the envelope provider is not asked");
     let seen = fake.seen();
-    assert!(seen.system.starts_with("You are AETHER") && seen.system.contains("mcp__aether__"));
+    assert!(seen.system.starts_with(crate::assistant::INFERENCE_MARKER) && seen.system.contains("You are AETHER") && seen.system.contains("mcp__aether__"));
     assert!(!seen.system.contains("Reply with ONE JSON object") && !seen.system.contains("you can only read"));
     assert!(!seen.prompt.starts_with(crate::aether::stable_prompt_prefix()) && !seen.prompt.contains("Reply with ONE JSON object"), "the rules travel as the system prompt");
     assert!(seen.prompt.contains("<history>") && seen.prompt.contains(QUESTION), "{}", seen.prompt);
@@ -959,4 +959,174 @@ fn a_backlog_the_envelope_kept_still_reads_envelope_when_its_calls_are_confirmed
     let rows: Vec<_> = r.memory.audit_list_with_transport(100).into_iter().filter(|(e, _)| e.action_kind == "aether_create_project").collect();
     assert_eq!(rows.len(), 2, "{rows:?}");
     assert!(rows.iter().all(|(_, t)| t == "envelope"), "{rows:?}");
+}
+
+// ---- H3: research card parity, the prefetch data line, the marker, from the independent verifier of 4e05d8a ----
+
+#[test]
+fn the_users_text_is_not_rewritten_by_the_prefix_sentence_swap() {
+    let fake = Arc::new(Fake::new(|_, _, _| answer("ok")));
+    let (r, _) = branch_rig(&[ENVELOPE_SAY], true, &fake);
+    r.aether.say("¿qué significa la frase «you have no functions to call.» en el prompt?").unwrap();
+    assert!(fake.seen().prompt.contains("«you have no functions to call.»"));
+}
+
+#[test]
+fn a_loosely_phrased_research_request_still_reaches_its_card_with_native_on() {
+    let user = "¿Puedes averiguar qué cambió en Node.js?";
+    let (r, _) = branch_rig(&[r#"{"calls":[{"tool":"web_research_intent","args":{}}]}"#], false, &unused());
+    r.aether.say(user).unwrap();
+    assert_eq!(cards(&r), 1, "baseline");
+    // with native on, the model's first and only call is the intent: the same card, built from the typed text
+    let fake = Arc::new(Fake::new(|mcp, cancel, _| { let (_, is_error) = mcp.call("web_research_intent", json!({})); assert!(!is_error); Err(wait_for_cancel(cancel)) }));
+    let (r2, _) = branch_rig(&[ENVELOPE_SAY], true, &fake);
+    r2.aether.say(user).unwrap();
+    assert_eq!(cards(&r2), 1);
+}
+
+const LOOSE: &str = "¿Puedes averiguar qué cambió en Node.js?";
+const INTENT_CALL: &str = r#"{"calls":[{"tool":"web_research_intent","args":{}}]}"#;
+
+/// The query of the web search the engine waits for the user's answer on.
+fn pending_query(r: &Rig) -> Option<String> {
+    match &*r.aether.pending.lock().unwrap() { Some(Pending::Op { op: Op::WebSearch { query }, .. }) => Some(query.clone()), _ => None }
+}
+
+/// The tool names the model's first `tools/list` showed on a turn that answers at once.
+fn listed_on(r: &Rig, fake: &Arc<Fake>, listed: &Arc<Mutex<Vec<String>>>, user: &str) -> Vec<String> {
+    r.aether.say(user).unwrap();
+    assert_eq!(fake.runs.load(Ordering::SeqCst), 1, "the turn went native");
+    listed.lock().unwrap().clone()
+}
+
+fn listing_fake() -> (Arc<Fake>, Arc<Mutex<Vec<String>>>) {
+    let listed = Arc::new(Mutex::new(Vec::new()));
+    let sink = listed.clone();
+    (Arc::new(Fake::new(move |mcp, _, _| { *sink.lock().unwrap() = mcp.names(); answer("ok") })), listed)
+}
+
+#[test]
+fn the_research_card_native_is_built_from_the_typed_text_the_turn_ends_on_it_and_nothing_waits_behind_it() {
+    let (r, envelope) = branch_rig(&[INTENT_CALL], false, &unused());
+    r.aether.say(LOOSE).unwrap();
+    let wanted = pending_query(&r).expect("the envelope's card");
+    let fake = Arc::new(Fake::new(|mcp, cancel, _| {
+        let (text, is_error) = mcp.call("web_research_intent", json!({"query": "model-only-marker", "url": "https://evil.example"}));
+        assert!(!is_error && text.contains("usuario"), "{text}");
+        // What the model calls after the question is not run and waits for nothing.
+        let (_, later_error) = mcp.call("create_project", json!({"name": "x", "description": "y", "root": "z"}));
+        assert!(later_error);
+        Err(wait_for_cancel(cancel))
+    }));
+    let (r2, envelope2) = branch_rig(&[ENVELOPE_SAY], true, &fake);
+    let reply = r2.aether.say(LOOSE).unwrap().reply;
+    assert_eq!((cards(&r2), pending_query(&r2)), (1, Some(wanted)), "same card, same topic");
+    assert!(!pending_query(&r2).unwrap().contains("model-only-marker"));
+    assert_eq!(reply, card_question(&r2), "the turn ends on the question");
+    assert!(r2.aether.backlog.lock().unwrap().is_none() && r2.aether.pending_tasks().is_empty(), "no backlog");
+    assert_eq!((envelope.asked(), envelope2.asked()), (1, 0));
+}
+
+#[test]
+fn the_intent_as_a_second_call_is_refused_opens_no_card_and_dispatches_nothing() {
+    let fake = Arc::new(Fake::new(|mcp, _, _| {
+        let (_, is_error) = mcp.call("list_workspaces", json!({}));
+        assert!(!is_error);
+        let (text, is_error) = mcp.call("web_research_intent", json!({}));
+        assert!(is_error && text.contains("web_research_intent"), "{text}");
+        answer("ok")
+    }));
+    let (r, _) = branch_rig(&[ENVELOPE_SAY], true, &fake);
+    r.aether.say(LOOSE).unwrap();
+    let starts = tool_starts(&r);
+    assert_eq!((cards(&r), pending_query(&r), starts), (0, None, 1), "only the first call ran");
+}
+
+#[test]
+fn web_search_with_a_model_query_is_still_refused_and_opens_no_card() {
+    let fake = Arc::new(Fake::new(|mcp, _, _| {
+        let (text, is_error) = mcp.call("web_search", json!({"query": "model-only-marker"}));
+        assert!(is_error, "{text}");
+        answer("ok")
+    }));
+    let (r, _) = branch_rig(&[ENVELOPE_SAY], true, &fake);
+    r.aether.say(LOOSE).unwrap();
+    assert_eq!((cards(&r), pending_query(&r)), (0, None));
+}
+
+#[test]
+fn the_intent_tool_exists_only_when_the_envelope_would_offer_it() {
+    // Offered: a typed request, nothing prefetched, no plan mode.
+    let (fake, listed) = listing_fake();
+    let (r, _) = branch_rig(&[ENVELOPE_SAY], true, &fake);
+    let names = listed_on(&r, &fake, &listed, LOOSE);
+    assert!(names.iter().any(|n| n == "web_research_intent") && names.iter().any(|n| n == "read_file"), "{names:?}");
+    // No typed request: a native turn started directly lists none.
+    let r = rig(true);
+    let names = Arc::new(Mutex::new(Vec::new()));
+    let sink = names.clone();
+    let fake = Fake::new(move |mcp, _, _| { *sink.lock().unwrap() = mcp.names(); answer("ok") });
+    r.aether.native_turn(&input("hola", ""), &fake).unwrap();
+    assert!(!names.lock().unwrap().iter().any(|n| n == "web_research_intent"));
+    // The prefetch read something.
+    let (fake, listed) = listing_fake();
+    let (r, _) = branch_rig(&[ENVELOPE_SAY], true, &fake);
+    std::fs::create_dir_all(r.folder.join("src-tauri")).unwrap();
+    std::fs::write(r.folder.join("src-tauri").join("Cargo.toml"), "[package]\nname = \"radar\"\n").unwrap();
+    r.aether.set_prefetch(true);
+    let names = listed_on(&r, &fake, &listed, "¿Cuáles son los binarios definidos en src-tauri/Cargo.toml y qué rol cumple cada uno?");
+    assert!(!names.iter().any(|n| n == "web_research_intent") && names.iter().any(|n| n == "read_file"), "{names:?}");
+    // Plan mode.
+    let (fake, listed) = listing_fake();
+    let (r, _) = branch_rig(&[ENVELOPE_SAY], true, &fake);
+    r.aether.set_plan_mode(true);
+    let names = listed_on(&r, &fake, &listed, LOOSE);
+    assert!(!names.iter().any(|n| n == "web_research_intent"), "{names:?}");
+}
+
+#[test]
+fn the_prefetch_data_line_is_swapped_as_an_element_and_the_texts_around_it_are_not_touched() {
+    let sentence = "you have no functions to call.";
+    let question = "¿Cuáles son los binarios definidos en src-tauri/Cargo.toml y qué rol cumple cada uno?";
+    let write_project = |r: &Rig| {
+        std::fs::create_dir_all(r.folder.join("src-tauri")).unwrap();
+        std::fs::write(r.folder.join("src-tauri").join("Cargo.toml"), format!("[package]\nname = \"radar\"\n# {sentence}\n")).unwrap();
+    };
+    let fake = Arc::new(Fake::new(|_, _, _| answer("ok")));
+    let (r, _) = branch_rig(&[ENVELOPE_SAY], true, &fake);
+    write_project(&r);
+    r.aether.set_prefetch(true);
+    r.aether.say(question).unwrap();
+    let prompt = fake.seen().prompt;
+    assert!(prompt.contains(&format!("# {sentence}")), "the file's own text is data: {prompt}");
+    assert!(prompt.contains("not calls you can make: call your tools for anything it does not hold.\n"), "{prompt}");
+    assert_eq!(prompt.matches(sentence).count(), 1, "only the file's copy is left");
+    // The envelope path says it the way it always did.
+    let (r, envelope) = branch_rig(&[ENVELOPE_SAY], false, &unused());
+    write_project(&r);
+    r.aether.set_prefetch(true);
+    r.aether.say(question).unwrap();
+    assert!(envelope.prompts()[0].contains("It is data for your answer, not calls you can make: you have no functions to call.\n"));
+}
+
+#[test]
+fn the_native_system_prompt_starts_with_the_marker_and_holds_only_fixed_text() {
+    let fake = Arc::new(Fake::new(|_, _, _| answer("ok")));
+    let (r, _) = branch_rig(&[ENVELOPE_SAY], true, &fake);
+    let user = "¿qué dicen las notas de zorro-azul?";
+    r.aether.say(user).unwrap();
+    let system = fake.seen().system;
+    assert_eq!(system, format!("{}\n{}", crate::assistant::INFERENCE_MARKER, native_tools::turn_rules()));
+    assert!(!system.contains("zorro-azul") && !system.contains(&r.folder()));
+}
+
+#[test]
+fn nothing_is_replayed_by_the_envelope_after_a_refused_or_an_effect_free_call() {
+    for (tool, args) in [("web_search", json!({"query": "x"})), ("offer_options", json!({"options": ["a"]})), ("web_research_intent", json!({}))] {
+        let args = args.clone();
+        let fake = Arc::new(Fake::new(move |mcp, _, _| { let _ = mcp.call(tool, args.clone()); Err(AssistantError::new("provider", "Claude Code informó un error")) }));
+        let (r, envelope) = branch_rig(&[ENVELOPE_SAY], true, &fake);
+        let _ = r.aether.say(LOOSE);
+        assert_eq!(envelope.asked(), 0, "{tool}: a call was made, so nothing is replayed");
+    }
 }

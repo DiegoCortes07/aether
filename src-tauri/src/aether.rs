@@ -1041,6 +1041,10 @@ pub(crate) fn known_documents() -> Option<std::path::PathBuf> { None }
 
 fn block(s: &str, tag: &str) -> String { s.replace(&format!("</{tag}"), &format!("<\\/{tag}")) }
 
+/// The line that opens the prefetch results of the first message: data already read, never call results. A native turn swaps
+/// exactly this element for its own wording (`native_turn::NATIVE_DATA_LINE`).
+const PREFETCH_DATA_LINE: &str = "[0] Before your first step Radar already read what your question names. It is data for your answer, not calls you can make: you have no functions to call.\n";
+
 /// The exact trusted prefix of a regular AETHER prompt, including both line breaks.
 pub(crate) fn stable_prompt_prefix() -> &'static str {
     static PREFIX: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -2460,7 +2464,7 @@ impl Aether {
             // Said as data already read, never in the shape of a call result: a model that sees its own call shapes before
             // making any reaches for native functions (S6: Gemini through AGY, twice in a row on four of six questions).
             if outcomes.iter().any(|(got, _)| !got.is_empty()) {
-                results.push("[0] Before your first step Radar already read what your question names. It is data for your answer, not calls you can make: you have no functions to call.\n".into());
+                results.push(PREFETCH_DATA_LINE.into());
             }
             let mut read_files: Vec<(String, String)> = Vec::new();
             for (got, found) in outcomes {
@@ -2500,7 +2504,7 @@ impl Aether {
         // The setting `native_tools` (off by default): the model calls the tools itself over the MCP bridge instead of writing
         // them in the envelope. `None` goes on to the loop below exactly as it always did.
         if self.native_applies(delegation_only, continuing, typed_research, synthesis_only) {
-            let turn = native_turn::NativeTurn { user, user_limit, history, session_id, engine, profile, world: &world, digest: &digest, cut: &cut, deep, terminals: &snapshot.terminals, results: &results, omitted, shortened, sources: &mut sources };
+            let turn = native_turn::NativeTurn { user, user_limit, history, session_id, engine, profile, world: &world, digest: &digest, cut: &cut, deep, terminals: &snapshot.terminals, results: &results, omitted, shortened, research: typed_research.filter(|_| !seeded && results.is_empty()), sources: &mut sources };
             if let Some(done) = self.native_branch(turn) { return done; }
         }
         for step in 1..=max_steps {
