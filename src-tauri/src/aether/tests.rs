@@ -1,5 +1,6 @@
 use super::*;
 mod call_hint_tests;
+mod prefetch_worktree_tests;
 mod session_finder_tests;
 mod page_brake_tests;
 mod latency_tests;

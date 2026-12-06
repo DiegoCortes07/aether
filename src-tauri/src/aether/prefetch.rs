@@ -5,10 +5,10 @@
 //! through the same dispatch as the model's own calls (guards, masking, audit, sources), only inside a resolved code
 //! target, and their results reach the first step as if the model had asked for them. They are a head start, never the
 //! limit: the model still asks for whatever else it needs.
-use super::{Call, CodeTarget, TurnTarget};
+use super::{Call, CodeTarget, TurnTarget, Via};
 use crate::model::{Agent, AgentEvent};
 use serde_json::json;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Files read for a question that names them; searches for one that names distinctive things but no file.
 const MAX_FILES: usize = 3;
@@ -409,6 +409,9 @@ fn changed_since(folder: &Path, since: u64) -> Vec<(String, u64)> {
 /// when several sessions span multiple worktrees.
 pub(super) fn seeds(user: &str, target: &TurnTarget, events: &[AgentEvent]) -> Vec<Call> {
     let harness = asks_about_an_agent(user).then(|| named_harness(user)).flatten();
+    // A worktree or project the question names that the turn did not resolve to a folder from the user's words (the only
+    // recognized folder is a guess, not a name): its own sessions, never the newest of any.
+    if let Some(named) = named_apart(user, target, events) { return named_seeds(&named, harness, events); }
     if let Some(h) = harness {
         let hs = harness_seeds(events, Some(h));
         if !hs.is_empty() {
@@ -541,7 +544,7 @@ fn session_read_calls(source: &str, id: &str) -> Vec<Call> {
 
 /// Tree + up to 2 newest sessions matching `harness` (or newest observed sessions when `harness` is `None`),
 /// so multi-worktree harness questions («que esta haciendo gentle shell ahora mismo») start with live evidence on step 0.
-fn harness_seeds(events: &[AgentEvent], harness: Option<&str>) -> Vec<Call> {
+pub(super) fn harness_seeds(events: &[AgentEvent], harness: Option<&str>) -> Vec<Call> {
     let mut newest: Vec<(u64, &'static str, &str)> = Vec::new();
     for e in events {
         let Some(src) = event_source_key(e) else { continue };
@@ -560,6 +563,99 @@ fn harness_seeds(events: &[AgentEvent], harness: Option<&str>) -> Vec<Call> {
     out
 }
 
+
+/// A worktree or project folder a question names, as the user wrote it and where it is.
+struct Named { written: String, dir: PathBuf }
+
+/// Words that, right before a name, say it is a folder: «del worktree X», «el proyecto docs».
+const FOLDER_WORDS: [&str; 8] = ["worktree", "worktrees", "proyecto", "project", "carpeta", "folder", "repo", "repositorio"];
+
+fn is_absolute(token: &str) -> bool {
+    let b = token.as_bytes();
+    token.starts_with('/') || (b.len() > 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\'))
+}
+
+/// The worktree or project the question names, when it names one (T20, S11). Conservative: only a question about an agent, and
+/// only a folder that exists, either by its path (a git folder, or one inside a recognized project) or by its name. A name is
+/// the folder's own name, whole, written hyphenated or underscored («arreglar-la-cadena») or right after «worktree»,
+/// «proyecto», «carpeta»…; a plain word that happens to be a folder's name is not one. The names come from what is already at
+/// hand: the recognized projects, the folders beside them (where `git worktree add` puts siblings) and the folders of the
+/// observed events.
+fn named_folder(user: &str, target: &TurnTarget, events: &[AgentEvent]) -> Option<Named> {
+    let tokens: Vec<&str> = user.split(|c: char| c.is_whitespace() || "«»\"'`¿?¡!,;()[]".contains(c)).map(|t| t.trim_end_matches(['.', ':'])).filter(|t| !t.is_empty()).collect();
+    let recognized: Vec<String> = target.recognized.iter().map(|p| crate::claude_origin::project_key(&p.to_string_lossy())).collect();
+    for token in tokens.iter().filter(|t| is_absolute(t)) {
+        let dir = PathBuf::from(token);
+        let key = crate::claude_origin::project_key(token);
+        if dir.is_dir() && (dir.join(".git").exists() || recognized.iter().any(|r| within(&key, r))) {
+            return Some(Named { written: (*token).to_owned(), dir });
+        }
+    }
+    let mut known: Vec<PathBuf> = target.recognized.clone();
+    known.extend(events.iter().filter_map(|e| e.project.as_deref()).map(PathBuf::from));
+    let mut parents: Vec<PathBuf> = Vec::new();
+    for dir in &target.recognized {
+        if let Some(parent) = dir.parent().filter(|p| !parents.contains(&p.to_path_buf())) { parents.push(parent.to_path_buf()); }
+    }
+    for parent in parents.iter().take(MAX_SIBLING_PARENTS) {
+        known.extend(std::fs::read_dir(parent).into_iter().flatten().flatten().take(MAX_SIBLINGS).map(|e| e.path()).filter(|p| p.is_dir()));
+    }
+    for (at, token) in tokens.iter().enumerate() {
+        let shaped = token.contains(['-', '_']) || at.checked_sub(1).is_some_and(|before| FOLDER_WORDS.contains(&tokens[before].to_lowercase().as_str()));
+        if !shaped || token.contains(['/', '\\']) { continue; }
+        let found = known.iter().find(|dir| dir.file_name().is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case(token)));
+        if let Some(dir) = found { return Some(Named { written: (*token).to_owned(), dir: dir.clone() }); }
+    }
+    None
+}
+
+/// The worktree or project an agent question names that the turn did not resolve to a folder from the user's words (the only
+/// recognized folder is a guess, not a name).
+fn named_apart(user: &str, target: &TurnTarget, events: &[AgentEvent]) -> Option<Named> {
+    if matches!(target.target, CodeTarget::Resolved { via, .. } if via != Via::Unique) || !asks_about_an_agent(user) { return None; }
+    named_folder(user, target, events)
+}
+
+/// Whether `seeds` seeds the sessions of a folder the question names: the screen of an agent AETHER hosts in the guessed
+/// folder is then another project's too, and is not seeded.
+pub(super) fn names_a_folder_apart(user: &str, target: &TurnTarget, events: &[AgentEvent]) -> bool {
+    named_apart(user, target, events).is_some()
+}
+
+/// Folders searched for a worktree's name beside the recognized ones: how many parents and how many entries of each.
+const MAX_SIBLING_PARENTS: usize = 8;
+const MAX_SIBLINGS: usize = 512;
+
+/// `inner` is `outer` or inside it (both as `project_key`s).
+fn within(inner: &str, outer: &str) -> bool {
+    inner == outer || inner.strip_prefix(outer).is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Sessions an agent question about a named worktree starts from. A live session whose cwd is in it: that one, as for a
+/// resolved folder. None: the sessions of that folder (`session_list` with `folder`), never another project's (S11: the
+/// newest sessions of ANY project answered s4, and the turn kept no tools to find the right one). With a harness named,
+/// only that harness is looked at.
+fn named_seeds(named: &Named, harness: Option<&str>, events: &[AgentEvent]) -> Vec<Call> {
+    let key = crate::claude_origin::project_key(&named.dir.to_string_lossy());
+    let live = events.iter()
+        .filter(|e| e.project.as_deref().map(crate::claude_origin::project_key).is_some_and(|p| within(&p, &key)))
+        .filter_map(|e| Some((e, event_source_key(e)?)))
+        .filter(|(_, source)| harness.is_none_or(|h| h == *source))
+        .max_by_key(|(e, _)| e.ts);
+    if let Some((event, source)) = live {
+        let mut out = vec![Call { tool: "agent_tree".into(), args: json!({"sessionId": event.session_id, "limit": 6}) }];
+        out.extend(session_read_calls(source, &event.session_id));
+        return out;
+    }
+    ["pi", "claude"].into_iter().filter(|source| harness.is_none_or(|h| h == *source)).map(|source| {
+        let mut args = json!({"folder": named.written, "limit": NAMED_LIST_LIMIT});
+        if source != "pi" { args["source"] = json!(source); }
+        Call { tool: "session_list".into(), args }
+    }).collect()
+}
+
+/// Sessions listed for a named worktree: its newest, a handful.
+const NAMED_LIST_LIMIT: u64 = 5;
 /// Follow-up `session_read` calls derived from a cold-observer `session_list` prefetch result: picks up to 2 newest
 /// top-level sessions (falling back to any sessions if all have a parent) so step 1 starts with live transcript evidence.
 pub(super) fn session_list_followups(call: &Call, text: &str) -> Vec<Call> {
@@ -567,6 +663,8 @@ pub(super) fn session_list_followups(call: &Call, text: &str) -> Vec<Call> {
     let Ok(val) = serde_json::from_str::<serde_json::Value>(text) else { return Vec::new() };
     let Some(rows) = val["sessions"].as_array() else { return Vec::new() };
     let source = call.args["source"].as_str().unwrap_or("pi");
+    // The list of a named folder (T20) already holds that worktree's sessions: its newest is the one the question means.
+    let wanted = if call.args["folder"].is_string() { 1 } else { 2 };
     let mut picked: Vec<&str> = Vec::new();
     for pass in [true, false] {
         for row in rows {
@@ -575,10 +673,10 @@ pub(super) fn session_list_followups(call: &Call, text: &str) -> Vec<Call> {
             if pass && !is_root { continue; }
             if !picked.contains(&id) {
                 picked.push(id);
-                if picked.len() >= 2 { break; }
+                if picked.len() >= wanted { break; }
             }
         }
-        if picked.len() >= 2 { break; }
+        if picked.len() >= wanted { break; }
     }
     picked.into_iter().flat_map(|id| session_read_calls(source, id)).collect()
 }
@@ -615,6 +713,7 @@ pub(super) fn describe(call: &Call) -> String {
         "search" => format!("search for «{}»", text("pattern")),
         "session_read" if call.args["file"].is_string() => format!("the agent's edits of {}, each with the words it wrote before it", text("file")),
         "session_read" => format!("the {} of the agent's session", if call.args["tail"] == true { "latest text" } else { "index" }),
+        "session_list" if call.args["folder"].is_string() => format!("the {} sessions of {}", harness_label(call.args["source"].as_str().or(Some("pi"))), text("folder")),
         "session_list" => format!("the index of recent {} sessions", harness_label(call.args["source"].as_str().or(Some("pi")))),
         "agent_tree" => "the agent tree".to_owned(),
         "terminal_agents" => format!("the screen of the agent's terminal {}, and whether it waits on the user", text("target")),

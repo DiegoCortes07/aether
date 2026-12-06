@@ -2462,7 +2462,7 @@ impl Aether {
             // And the screen of the agent AETHER's terminal host runs there (S9), when one does.
             let sessions = self.assistant.terminals().and_then(|t| t.list().ok()).unwrap_or_default();
             let have_session = seeds.iter().any(|c| c.tool == "session_read");
-            seeds.extend(prefetch::terminal_seeds(user, &turn_target, &sessions, have_session));
+            if !prefetch::names_a_folder_apart(user, &turn_target, &events) { seeds.extend(prefetch::terminal_seeds(user, &turn_target, &sessions, have_session)); }
             // Each seed (with the next pages of a cut read) runs on its own thread: they are independent reads, and a
             // git command or a session index takes up to a second. Their results come back in the seeds' order.
             #[cfg(test)]
