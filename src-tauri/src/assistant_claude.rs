@@ -84,10 +84,18 @@ fn system_rules<'p>(prompt: &'p str, workspace: &std::path::Path) -> Option<(Pat
     Some((file, rest))
 }
 
+/// `429` as a whole token: a path or an id that merely contains it (`req_0429abc`, `4290`) is not a rate limit.
+fn has_status_429(text: &str) -> bool {
+    text.match_indices("429").any(|(at, _)| {
+        let (before, after) = (text[..at].bytes().next_back(), text[at + 3..].bytes().next());
+        !before.is_some_and(|b| b.is_ascii_alphanumeric()) && !after.is_some_and(|b| b.is_ascii_alphanumeric())
+    })
+}
+
 /// Short, fixed wording: provider diagnostics can carry private text and are never passed through.
 pub(crate) fn provider_error(raw: &str) -> AssistantError {
     let r = raw.to_ascii_lowercase();
-    let msg = if ["usage limit", "rate limit", "quota", "429", "overloaded", "too many"].iter().any(|k| r.contains(k)) {
+    let msg = if has_status_429(&r) || ["usage limit", "rate limit", "quota", "overloaded", "too many"].iter().any(|k| r.contains(k)) {
         "Claude Code informó un límite de uso o de frecuencia; inténtalo de nuevo más tarde"
     } else if ["/login", "not logged in", "logged in", "log in", "login", "sign in", "invalid api key", "unauthorized", "authentication", "oauth"].iter().any(|k| r.contains(k)) {
         "Claude Code no tiene la sesión iniciada"

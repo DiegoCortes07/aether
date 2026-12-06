@@ -84,3 +84,12 @@ fn default_forgets_the_choice_survives_reopening_and_leaves_an_audit_row() {
     assert_eq!(Memory::open(&path).unwrap().native_tools_choice(), None, "still the default after a reopen");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_stored_value_that_is_not_text_reads_as_an_explicit_off_never_as_the_default() {
+    let m = Memory::open_in_memory().unwrap();
+    for blob in ["x'6f6e'", "x'00ff'"] {
+        m.conn.lock().unwrap().execute(&format!("INSERT OR REPLACE INTO jarvis_settings (key, value) VALUES ('native_tools', {blob})"), []).unwrap();
+        assert_eq!(m.native_tools_choice(), Some(false), "{blob}");
+    }
+}

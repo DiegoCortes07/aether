@@ -13,8 +13,11 @@ impl Memory {
     /// an explicit `off`, so an unreadable row never turns native tools on.
     pub fn native_tools_choice(&self) -> Option<bool> {
         let conn = self.conn.lock().unwrap();
-        conn.query_row("SELECT value FROM jarvis_settings WHERE key = ?1", [KEY], |r| r.get::<_, String>(0))
-            .optional().ok().flatten().map(|v| v == "on")
+        match conn.query_row("SELECT value FROM jarvis_settings WHERE key = ?1", [KEY], |r| r.get::<_, String>(0)).optional() {
+            Ok(Some(v)) => Some(v == "on"),
+            Ok(None) => None,
+            Err(_) => Some(false),
+        }
     }
 
     /// Saves the choice (`None` forgets it) and logs the change in the audit log, in one step: no log, no change.

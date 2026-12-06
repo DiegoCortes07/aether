@@ -1502,3 +1502,79 @@ fn default_returns_to_the_unchosen_state_from_the_next_turn_and_is_audited() {
     let payloads: Vec<String> = r.memory.audit_list(10).into_iter().filter(|e| e.action_kind == "native_tools").map(|e| e.payload).collect();
     assert!(payloads.contains(&r#"{"native_tools":"default"}"#.to_owned()), "{payloads:?}");
 }
+
+// ---- H5: a native turn that does not answer is counted like the envelope step that asked ----
+
+/// One `create_project` Ask for `id` on the envelope (`native` false) or natively, through a `Metered` claude/openai provider.
+/// Returns the usage log entries and how many times the native runner ran.
+fn asking_turn(id: &str, native: bool) -> (Vec<crate::assistant::usage::ProviderUsage>, usize) {
+    use crate::assistant::usage::{Metered, UsageLog};
+    let slot = Arc::new(Mutex::new(None::<Value>));
+    let args_for_fake = slot.clone();
+    let fake = Arc::new(Fake::new(move |mcp, cancel, _| {
+        let args = args_for_fake.lock().unwrap().clone().expect("args");
+        mcp.call("create_project", args);
+        Err(wait_for_cancel(cancel))
+    }));
+    let r = rig_with(true, Envelope::new(&[ENVELOPE_SAY]));
+    add_root(&r);
+    let args = new_project(&r, "nuevo");
+    *slot.lock().unwrap() = Some(args.clone());
+    let call = json!({"say": "", "calls": [{"tool": "create_project", "args": args}]}).to_string();
+    let envelope = Envelope::new(&[&call, ENVELOPE_SAY]);
+    let log = Arc::new(UsageLog::default());
+    let metered = Metered::wrap(envelope, log.clone());
+    r.aether.assistant.set_claude(metered.clone());
+    r.aether.assistant.set_openai(metered);
+    r.aether.assistant.set_engine(id, false, 1).unwrap();
+    r.memory.set_native_tools(native, 1).unwrap();
+    r.aether.set_native_runner_for(every_id(&fake));
+    r.aether.say("crea el proyecto nuevo").unwrap();
+    assert_eq!(pending_op(&r), Some("aether_create_project"), "{id} native={native}: the turn ended on the question");
+    (log.by_provider(0), fake.runs.load(Ordering::SeqCst))
+}
+
+#[test]
+fn a_native_cli_turn_that_ends_on_a_question_is_counted_once_like_the_envelope_step_that_asked() {
+    for id in ["claude", "openai"] {
+        let (envelope, _) = asking_turn(id, false);
+        let (native, runs) = asking_turn(id, true);
+        assert_eq!(runs, 1, "{id}");
+        assert_eq!((envelope.len(), native.len()), (1, 1), "{id}: {envelope:?} / {native:?}");
+        assert_eq!((native[0].totals.calls, envelope[0].totals.calls), (1, 1), "{id}");
+        assert_eq!((&native[0].provider, &native[0].model), (&envelope[0].provider, &envelope[0].model), "{id}");
+        assert!(native[0].totals.usage.elapsed_ms.is_some(), "{id}: the elapsed time");
+        assert_eq!((native[0].totals.usage.input, native[0].totals.usage.output), (None, None), "{id}: tokens are unknown");
+    }
+}
+
+#[test]
+fn an_api_engine_native_turn_that_ends_on_a_question_is_not_counted_twice() {
+    for id in ["anthropic-api", "openai-api", "deepseek"] {
+        let (log, runs) = asking_turn(id, true);
+        assert_eq!(runs, 1, "{id}");
+        assert!(log.is_empty(), "{id}: the API runner meters per request, the turn adds nothing: {log:?}");
+    }
+}
+
+#[test]
+fn a_native_cli_turn_that_fails_after_a_call_is_counted_once_and_the_envelope_still_counts_one_that_never_called() {
+    use crate::assistant::usage::{Metered, UsageLog};
+    for calls in [true, false] {
+        let slot = Arc::new(Mutex::new(String::new()));
+        let folder = slot.clone();
+        let fake = Arc::new(Fake::new(move |mcp, _, _| {
+            if calls { mcp.call("read_file", json!({"folder": folder.lock().unwrap().clone(), "path": "notes.md"})); }
+            Err(AssistantError::new("invalid", "el proveedor se cayó"))
+        }));
+        let (r, envelope) = branch_rig(&[ENVELOPE_SAY], true, &fake);
+        *slot.lock().unwrap() = r.folder();
+        let log = Arc::new(UsageLog::default());
+        r.aether.assistant.set_claude(Metered::wrap(envelope, log.clone()));
+        r.aether.say(QUESTION).unwrap();
+        let rows = log.by_provider(0);
+        // Without a call the turn went to the envelope, whose one step is the one entry.
+        assert_eq!(rows.iter().map(|p| p.totals.calls).sum::<u64>(), 1, "calls={calls}: {rows:?}");
+        assert_eq!(fake.runs.load(Ordering::SeqCst), 1);
+    }
+}

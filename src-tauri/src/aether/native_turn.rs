@@ -357,6 +357,7 @@ impl Aether {
         }
         let asked = asked.filter(|_| !stopped_by_user);
         if let Some(asked) = asked {
+            self.record_unanswered(input, started.elapsed());
             if input.delegation_only.is_some() { return Ok(asked.question); }
             // What the model called after the question, and what the turn left, wait behind it instead of being dropped
             // (the research card keeps nothing behind it, as in the envelope loop).
@@ -364,6 +365,8 @@ impl Aether {
             return Ok(self.finish_turn(&asked.question, input.save_transcript));
         }
         let ran_out = timed_out.load(Ordering::SeqCst) || matches!(&result, Err(e) if e.code == "timeout");
+        // The envelope counts the step that asked, timed out or failed; so does a native turn that called something and did not answer.
+        if host.calls.load(Ordering::SeqCst) > 0 && !stopped_by_user && matches!(&result, Err(e) if ran_out || e.code != "cancelled") { self.record_unanswered(input, started.elapsed()); }
         match result {
             _ if stopped_by_user => Ok(finish(&self.stopped(&sources, false, false, "Me detuve.", "cancelado"))),
             // The model answered but its host never listed the tools (a Codex bridge that failed to start raises no error): it did
@@ -568,6 +571,13 @@ impl Aether {
         let engine = engine_label(input.engine);
         self.note_engine(&crate::assistant::engine::EngineUse { engine, fell_back_from: None, reason: None });
         if let Some(meter) = &input.meter { meter.meter_native_turn(&answer.usage.unwrap_or_default(), elapsed.as_millis() as u64); }
+    }
+
+    /// A native CLI turn that called a tool and did not answer (it asked, ran out of time or turns, or failed) is one call in the
+    /// usage log with unknown tokens, like the envelope step that asked. Only the CLI engines carry a `meter`: the API runners
+    /// already count each request, so nothing is added for them.
+    fn record_unanswered(&self, input: &NativeInput<'_>, elapsed: Duration) {
+        if let Some(meter) = &input.meter { meter.meter_native_turn(&Default::default(), elapsed.as_millis() as u64); }
     }
 }
 

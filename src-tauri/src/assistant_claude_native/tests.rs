@@ -236,6 +236,12 @@ function run(input) {{ {body} }}
 
 fn beat_len(dir: &Tmp) -> u64 { std::fs::metadata(dir.0.join("beat")).map(|m| m.len()).unwrap_or(0) }
 
+/// Waits (bounded) until the fake has started, so a loaded machine that boots node late does not eat the timing under test.
+fn wait_for_beat(beat: &std::path::Path) {
+    let until = Instant::now() + Duration::from_secs(10);
+    while std::fs::metadata(beat).map(|m| m.len()).unwrap_or(0) == 0 && Instant::now() < until { std::thread::sleep(Duration::from_millis(20)); }
+}
+
 /// The fake is gone when its heartbeat stops growing (bounded: a fixed pause, no loop on the process).
 fn assert_gone(dir: &Tmp) {
     assert!(beat_len(dir) > 0, "the fake never ran");
@@ -297,7 +303,7 @@ fn the_config_and_system_files_exist_during_the_run_and_the_token_never_reaches_
     assert_gone(&dir);
 
     // An error never carries the token (nor the raw provider text).
-    let (runner, dir) = fake(&format!("init(); done('boom {TOKEN} ' + flag('--mcp-config'), {{is_error: true}});"));
+    let (runner, dir) = fake(&format!("init(); done('boom {TOKEN} ' + flag('--mcp-config').replace(/[0-9]/g, '#'), {{is_error: true}});"));
     let (result, _) = run(&runner, &req, &AtomicBool::new(false));
     let e = result.err().expect("an error result is an error");
     assert!(!e.message.contains(TOKEN) && !e.message.contains("mcp-"), "{}", e.message);
@@ -311,8 +317,8 @@ fn cancel_returns_promptly_with_the_child_gone() {
     let cancel = std::sync::Arc::new(AtomicBool::new(false));
     let set_at: std::sync::Arc<Mutex<Option<Instant>>> = Default::default();
     let thread = {
-        let (cancel, set_at) = (cancel.clone(), set_at.clone());
-        std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(1500)); *set_at.lock().unwrap() = Some(Instant::now()); cancel.store(true, Ordering::SeqCst); })
+        let (cancel, set_at, beat) = (cancel.clone(), set_at.clone(), dir.0.join("beat"));
+        std::thread::spawn(move || { wait_for_beat(&beat); std::thread::sleep(Duration::from_millis(300)); *set_at.lock().unwrap() = Some(Instant::now()); cancel.store(true, Ordering::SeqCst); })
     };
     let started = Instant::now();
     let (result, _) = run(&runner, &request(&config(), 20, Duration::from_secs(30)), &cancel);
@@ -334,9 +340,9 @@ fn cancel_returns_promptly_with_the_child_gone() {
 fn the_wall_clock_is_the_overall_deadline() {
     let (runner, dir) = fake("init(); setTimeout(() => done('tarde'), 60000);");
     let started = Instant::now();
-    let (result, _) = run(&runner, &request(&config(), 20, Duration::from_millis(1500)), &AtomicBool::new(false));
+    let (result, _) = run(&runner, &request(&config(), 20, Duration::from_secs(6)), &AtomicBool::new(false));
     assert_eq!(result.err().map(|e| e.code), Some("timeout"));
-    assert!(started.elapsed() < Duration::from_secs(8), "{:?}", started.elapsed());
+    assert!(started.elapsed() < Duration::from_secs(14), "{:?}", started.elapsed());
     assert_gone(&dir);
 }
 

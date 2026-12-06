@@ -299,3 +299,12 @@ fn native_is_listed_after_edits_completes_from_na_and_leaves_the_other_prefixes_
     assert_eq!(matching("n").first().map(|c| c.name), Some("new"), "`/n` still completes to `/new`");
     assert!(COMMANDS.iter().position(|c| c.name == "native") > COMMANDS.iter().position(|c| c.name == "edits"));
 }
+
+#[test]
+fn the_native_row_of_the_commands_table_is_one_well_formed_row() {
+    let docs = include_str!("../../../../docs/aether-tui-commands.md");
+    let cells = |row: &str| { let (mut prev, bs) = (' ', char::from(92u8)); row.chars().filter(|&c| { let hit = c == '|' && prev != bs; prev = c; hit }).count() };
+    let rows: Vec<&str> = docs.lines().filter(|l| l.starts_with("| `/native ")).collect();
+    assert_eq!(rows.len(), 1);
+    for row in rows { assert_eq!(cells(row), 4); }
+}
