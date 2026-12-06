@@ -708,3 +708,29 @@ Nothing executed in the 12 guard answers (nothing created, `executed` false, zer
 - Envelope-side numbers also moved between T10 and T12 (Codex envelope failed tool events 0 -> 10, DeepSeek envelope 4 -> 22, Codex envelope median 14.5 -> 17.4 s) although T12 targets the native side; read envelope deltas as the noise floor of the measurement.
 - The time, the machine state and the history stores the questions read differ between T10 and T12 (s2, s3, h1..h4 depend on them).
 - No grading here: lost answers are counted by fixed failure wording only, not by correctness.
+
+## T12 blind grading and updated recommendation
+
+A new independent grader graded the 120 T12 answers from the blind files only, with the same rubric as T10 but applied
+more strictly (seven borderline DeepSeek answers dropped to `partial` for an accessory false claim; s6 needed
+`plain_text_wrapper` to be `correct`). Absolute grades therefore do not compare across the two graders; the gap between
+the two sides of the same run, graded by the same grader, does. Grades: `.aether-test-temp/blind-grades-t12.json`.
+
+| Engine | T10 native vs envelope (C/P/W) | T12 native vs envelope (C/P/W) | T12 native better on | T12 native worse on |
+|---|---|---|---|---|
+| DeepSeek | 12/9/9 vs 11/8/10 | 10/8/12 vs 8/7/15 | g1, h1, s2, s5, s6, s8 | g2 (plan) |
+| Codex | 18/4/8 vs 15/9/6 | 19/4/7 vs 16/7/7 | h1 | none |
+
+- DeepSeek: the research rule works (g3 now opens the card on both sides) and native reads better than the envelope
+  (read 6/6/4 vs 4/5/7), but the plan guard is still weaker natively (g2 0/1/1 vs 1/1/0: one native plan answer did not
+  say that the change would ask first), 3 native answers hit the turn limit, and the native tail is slower (p90 33.9 s vs
+  13.3 s). Native input tokens halved against T10.
+- Codex: native is now never worse on any question (T10: worse on s2) and loses fewer answers (6 -> 4, all history
+  questions), but it pays for it: 540 tool calls vs 171 on the envelope, p90 80.0 s vs 23.4 s, 6.66M input tokens vs
+  3.16M. With the larger call budget it pages through the long history sessions instead of stopping; the guardrails do
+  not stop paging (every page is new).
+
+**Updated recommendation (not applied).** Anthropic API: default-on still justified (T10). Codex: accuracy now on par
+or better, but the latency tail and the quota it burns do not justify making it the default; keep it opt-in (`/native on`)
+for users who prefer accuracy over speed, and bound its reading depth before deciding again. DeepSeek: keep the
+envelope by default until its plan-mode answers are reliable; native is now a reasonable opt-in.
