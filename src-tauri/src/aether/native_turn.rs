@@ -39,7 +39,9 @@ pub(crate) struct NativeRequest<'a> {
     pub effort: Option<&'a str>,
 }
 
-pub(crate) struct NativeAnswer { pub text: String }
+/// What a native run answers: the text, the model the CLI reports it used (empty when it did not say) and its usage.
+#[derive(Default)]
+pub(crate) struct NativeAnswer { pub text: String, pub model: String, pub usage: Option<crate::assistant::usage::Usage> }
 
 /// The provider side of a native turn (implemented per engine: claude, codex, the APIs).
 pub(crate) trait NativeRunner: Send + Sync {
@@ -297,6 +299,7 @@ impl Aether {
                 Ok(text)
             }
             Err(_) if ran_out && !sources.is_empty() => Ok(finish(&self.stopped(&sources, false, false, "Me quedé sin tiempo antes de concluir.", "tiempo agotado"))),
+            Err(e) if e.code == "max_turns" && !sources.is_empty() => Ok(finish(&self.stopped(&sources, false, false, "Llegué al límite de pasos antes de concluir.", "límite de pasos"))),
             Err(e) if e.code == "cancelled" && !ran_out => Ok(finish(&self.stopped(&sources, false, false, "Me detuve.", "cancelado"))),
             Err(e) => {
                 // Never just an apology: say why in plain words and what is visible right now.

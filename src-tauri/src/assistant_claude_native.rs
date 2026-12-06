@@ -1,0 +1,284 @@
+//! Claude Code with native tool calls over the MCP bridge (odd/tasks/aether-mcp-native.md T6, S1/S5/S8).
+//!
+//! `claude` is started in stream-json mode with AETHER's bridge as its only MCP server and no built-in tool: the model calls
+//! AETHER's tools itself and every call reaches `Aether::dispatch_call` through `mcp_bridge` (S8). There is NO `--max-turns` in
+//! this CLI (L8): the runner counts the model's turns in the stream and stops the CLI past the limit, and the wall clock is the
+//! overall deadline. `--safe-mode` stays off (it turns MCP servers off); `--restricted`, `--strict-mcp-config` and
+//! `--allowedTools mcp__aether` carry the isolation, and anything that is not an AETHER tool fails closed.
+//!
+//! The stream is read by `Stream`, a pure state machine fed line by line; the process code only moves bytes.
+use crate::aether::mcp_rpc::SERVER_NAME;
+use crate::aether::native_turn::{NativeAnswer, NativeRequest, NativeRunner};
+use crate::assistant::{valid_model, AssistantError};
+use crate::assistant_claude::{parse_usage, provider_error, SCRUBBED_ENV, TOOL_USE};
+use crate::opencode_process::{Failure, PersistentChild, MAX_INPUT};
+use serde_json::Value;
+use std::collections::HashSet;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
+use std::time::{Duration, Instant};
+#[cfg(test)]
+use std::sync::Mutex;
+
+/// A stream line longer than this is a protocol error, not something to keep reading.
+pub(crate) const MAX_LINE: usize = 1 << 20;
+/// How often the run looks at the cancel flag and the clock while the model works.
+const POLL: Duration = Duration::from_millis(100);
+
+/// Every flag but `--mcp-config`, `--model`, `--effort` and `--system-prompt-file`, in order. See `claude --help` (2.1.337) and
+/// the one-shot provider's `ARGS`: the differences are the stream-json input and output, and no `--safe-mode`.
+const ARGS: [&str; 20] = [
+    "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
+    "--tools", "",
+    "--restricted", "--strict-mcp-config",
+    "--allowedTools", "mcp__aether",
+    "--disable-slash-commands", "--no-session-persistence", "--no-chrome",
+    "--permission-mode", "dontAsk", "--permission-prompts", "none",
+];
+
+fn tool_use() -> AssistantError { AssistantError::new("tool_use", TOOL_USE) }
+fn provider(message: &'static str) -> AssistantError { AssistantError::new("provider", message) }
+
+/// What one stream line means for the run.
+pub(crate) enum Event {
+    Ignore,
+    /// A piece of the model's text, as it is written.
+    Text(String),
+    /// The run's final answer.
+    Done(NativeAnswer),
+    /// The run must stop now (the CLI is killed by the caller) with this error.
+    Fail(AssistantError),
+}
+
+/// The state of one run's stream. Pure: no process, no clock.
+pub(crate) struct Stream {
+    max_turns: u32,
+    requested: String,
+    /// `system/init` listed the `aether` server as connected and nothing but AETHER's tools.
+    checked: bool,
+    /// The API messages that called a tool (one model turn each), by id.
+    turns: HashSet<String>,
+    /// Tool-calling messages that carry no id: each one counts.
+    anonymous: u32,
+    /// What came by, by type (tests report it; no text is kept).
+    #[cfg(test)]
+    pub(crate) seen: Vec<String>,
+}
+
+impl Stream {
+    pub(crate) fn new(max_turns: u32, requested: &str) -> Self {
+        Self {
+            max_turns, requested: requested.to_owned(), checked: false, turns: HashSet::new(), anonymous: 0,
+            #[cfg(test)]
+            seen: Vec::new(),
+        }
+    }
+
+    fn prefix() -> String { format!("mcp__{SERVER_NAME}__") }
+
+    /// One line of the CLI's stdout. Unknown events, and lines that are not JSON, are ignored.
+    pub(crate) fn feed(&mut self, raw: &[u8]) -> Event {
+        let mut raw = raw;
+        while let [rest @ .., b'\n' | b'\r'] = raw { raw = rest; }
+        if raw.len() > MAX_LINE { return Event::Fail(provider("Claude Code envió una línea demasiado larga")); }
+        let Ok(value) = serde_json::from_slice::<Value>(raw) else { return Event::Ignore };
+        #[cfg(test)]
+        self.seen.push(format!("{}/{}", value["type"].as_str().unwrap_or("?"), value["subtype"].as_str().or(value["event"]["type"].as_str()).unwrap_or("")));
+        match value["type"].as_str() {
+            Some("system") if value["subtype"] == "init" => self.init(&value),
+            Some("stream_event") => match (value["event"]["type"].as_str(), value["event"]["delta"]["type"].as_str(), value["event"]["delta"]["text"].as_str()) {
+                (Some("content_block_delta"), Some("text_delta"), Some(text)) if !text.is_empty() => Event::Text(text.to_owned()),
+                _ => Event::Ignore,
+            },
+            Some("assistant") => self.assistant(&value["message"]),
+            Some("result") => self.result(&value),
+            _ => Event::Ignore,
+        }
+    }
+
+    fn init(&mut self, init: &Value) -> Event {
+        let connected = init["mcp_servers"].as_array()
+            .is_some_and(|servers| servers.iter().any(|s| s["name"] == SERVER_NAME && s["status"] == "connected"));
+        if !connected { return Event::Fail(provider("Claude Code no pudo conectar las herramientas de AETHER")); }
+        // The tools the model sees: AETHER's and nothing else. A list that cannot be read cannot be trusted either.
+        let prefix = Self::prefix();
+        let Some(tools) = init["tools"].as_array() else { return Event::Fail(tool_use()) };
+        if !tools.iter().all(|t| t.as_str().is_some_and(|name| name.starts_with(&prefix))) { return Event::Fail(tool_use()); }
+        #[cfg(test)]
+        self.seen.push(format!("init: servers {:?} tools {:?}", init["mcp_servers"], tools));
+        self.checked = true;
+        Event::Ignore
+    }
+
+    fn assistant(&mut self, message: &Value) -> Event {
+        let prefix = Self::prefix();
+        let calls: Vec<&Value> = message["content"].as_array().into_iter().flatten().filter(|b| b["type"] == "tool_use").collect();
+        if calls.is_empty() { return Event::Ignore; }
+        if !calls.iter().all(|b| b["name"].as_str().is_some_and(|name| name.starts_with(&prefix))) { return Event::Fail(tool_use()); }
+        // The CLI may write one API message as several lines (one per content block): the message id makes them one turn.
+        match message["id"].as_str() {
+            Some(id) => { self.turns.insert(id.to_owned()); }
+            None => self.anonymous += 1,
+        }
+        if self.turns.len() as u64 + u64::from(self.anonymous) > u64::from(self.max_turns) {
+            return Event::Fail(AssistantError::new("max_turns", "Claude Code llegó al límite de pasos de la consulta"));
+        }
+        Event::Ignore
+    }
+
+    fn result(&self, result: &Value) -> Event {
+        // Provider diagnostics can carry private text: only the fixed wording of `provider_error` ever leaves.
+        if result["is_error"].as_bool() != Some(false) || result["subtype"].as_str() != Some("success") {
+            return Event::Fail(provider_error(result["result"].as_str().unwrap_or("")));
+        }
+        // Any denial, of any shape, means a tool outside the allowed ones was asked for.
+        if !matches!(&result["permission_denials"], Value::Null) && result["permission_denials"].as_array().is_none_or(|d| !d.is_empty()) {
+            return Event::Fail(tool_use());
+        }
+        if !self.checked { return Event::Fail(AssistantError::new("unsupported", "Claude Code no confirmó sus herramientas, así que no se aceptó la respuesta")); }
+        // Only a single entry names the model unambiguously (the usage can list auxiliary models); else the one asked for.
+        let model = match result["modelUsage"].as_object() {
+            Some(m) if m.len() == 1 => m.keys().next().cloned().unwrap_or_else(|| self.requested.clone()),
+            _ => self.requested.clone(),
+        };
+        let text = result["result"].as_str().unwrap_or("").trim().to_owned();
+        Event::Done(NativeAnswer { text, model, usage: parse_usage(&result["usage"]) })
+    }
+}
+
+/// A file made for one run: created exclusively (never over a file that exists), private to the user where the platform has
+/// modes, and removed when dropped, also while a panic unwinds. It can hold the turn's bridge token: never logged.
+pub(crate) struct TempFile(PathBuf);
+
+impl TempFile {
+    pub(crate) fn create(path: &Path, bytes: &[u8]) -> std::io::Result<Self> {
+        use std::io::Write;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(path)?;
+        let guard = Self(path.to_path_buf());
+        file.write_all(bytes)?;
+        file.flush()?;
+        Ok(guard)
+    }
+
+    fn path(&self) -> &Path { &self.0 }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); }
+}
+
+/// `text` as a file in `workspace` named by its content, so another build with other rules writes another file instead of
+/// racing on the same name (`assistant_claude::system_rules` does the same for the one-shot provider).
+fn shared_file(workspace: &Path, text: &str) -> Option<PathBuf> {
+    use std::hash::{Hash, Hasher};
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hash);
+    let file = workspace.join(format!("aether-native-rules-{:016x}.txt", hash.finish()));
+    if std::fs::read(&file).ok().as_deref() != Some(text.as_bytes()) {
+        let tmp = workspace.join(format!(".aether-native-rules-{}.tmp", uuid::Uuid::new_v4()));
+        std::fs::write(&tmp, text).ok()?;
+        if std::fs::rename(&tmp, &file).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            // Another run wrote it first: fine when its bytes are the text.
+            if std::fs::read(&file).ok().as_deref() != Some(text.as_bytes()) { return None; }
+        }
+    }
+    Some(file)
+}
+
+/// Runs `claude` for native turns: the same CLI, folder, model and effort as `ClaudeProvider`.
+pub(crate) struct ClaudeNativeRunner {
+    program: PathBuf,
+    prefix: Vec<OsString>,
+    workspace: PathBuf,
+    model: String,
+    effort: Option<String>,
+    /// What the last run's stream showed, by type (the live test reports it).
+    #[cfg(test)]
+    pub(crate) trace: Mutex<Vec<String>>,
+}
+
+impl ClaudeNativeRunner {
+    pub(crate) fn new(program: PathBuf, prefix: Vec<OsString>, workspace: PathBuf, model: String, effort: Option<String>) -> Self {
+        Self {
+            program, prefix, workspace, model, effort,
+            #[cfg(test)]
+            trace: Mutex::new(Vec::new()),
+        }
+    }
+
+    #[cfg(test)]
+    fn with(program: &str, prefix: &[&Path], workspace: &Path, model: &str) -> Self {
+        Self::new(program.into(), prefix.iter().map(|p| p.as_os_str().to_owned()).collect(), workspace.to_path_buf(), model.into(), None)
+    }
+
+    /// The whole command line of one run. `--mcp-config` and `--system-prompt-file` take FILES (inline JSON breaks on
+    /// Windows quoting, and the config holds the token).
+    fn command(&self, model: &str, effort: Option<&str>, config: &Path, system: &Path) -> Command {
+        let mut cmd = Command::new(&self.program);
+        cmd.args(&self.prefix).args(ARGS).arg("--mcp-config").arg(config).args(["--model", model]);
+        if let Some(effort) = effort { cmd.args(["--effort", effort]); }
+        cmd.arg("--system-prompt-file").arg(system).current_dir(&self.workspace);
+        for var in SCRUBBED_ENV { cmd.env_remove(var); }
+        cmd
+    }
+
+    /// Reads the CLI's stdout until the answer, a failure, the cancel flag or the deadline.
+    fn drive(child: &PersistentChild, stream: &mut Stream, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError> {
+        let deadline = Instant::now() + req.wall_clock;
+        loop {
+            if cancel.load(Ordering::SeqCst) { return Err(AssistantError::new("cancelled", "cancelado")); }
+            let now = Instant::now();
+            if now >= deadline { return Err(AssistantError::new("timeout", "Claude Code no terminó a tiempo")); }
+            match child.recv_line((deadline - now).min(POLL)) {
+                Ok(line) => match stream.feed(&line) {
+                    Event::Ignore => {}
+                    Event::Text(text) => on_text(&text),
+                    Event::Done(answer) => return Ok(answer),
+                    Event::Fail(error) => return Err(error),
+                },
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Err(provider("Claude Code terminó sin dar un resultado")),
+            }
+        }
+    }
+}
+
+impl NativeRunner for ClaudeNativeRunner {
+    fn run_native(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError> {
+        if cancel.load(Ordering::SeqCst) { return Err(AssistantError::new("cancelled", "cancelado")); }
+        let model = req.model.unwrap_or(&self.model);
+        if !valid_model(model) { return Err(provider("El modelo pedido para Claude Code no es válido")); }
+        // The effort stays only while the model accepts it: an unvalidated token never reaches the command line.
+        let effort = req.effort.or(self.effort.as_deref()).and_then(|e| crate::assistant::models::find_effort("claude", model, e));
+        if req.prompt.len() > MAX_INPUT { return Err(AssistantError::new("oversize", "El contexto supera el límite de entrada")); }
+        let message = serde_json::json!({"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": req.prompt}]}});
+        std::fs::create_dir_all(&self.workspace).map_err(|_| provider("Radar no pudo preparar su carpeta del asistente para Claude Code"))?;
+        let system = shared_file(&self.workspace, req.system).ok_or_else(|| provider("Radar no pudo preparar las reglas para Claude Code"))?;
+        // Dropped after the child (declared first): the config, which holds the turn's token, outlives the process by nothing.
+        let config = TempFile::create(&self.workspace.join(format!("aether-mcp-{}.json", uuid::Uuid::new_v4())), req.mcp_config.to_string().as_bytes())
+            .map_err(|_| provider("Radar no pudo preparar la configuración de herramientas para Claude Code"))?;
+        let mut child = PersistentChild::spawn(self.command(model, effort, config.path(), &system)).map_err(|failure| match failure {
+            Failure::Unsupported => AssistantError::new("unsupported", "El asistente necesita compatibilidad con objetos de trabajo de Windows, que no está disponible aquí"),
+            _ => provider("No se pudo iniciar Claude Code"),
+        })?;
+        // One user message; stdin stays open until the result (the CLI waits for more input), then dropping the child ends it.
+        child.write_line(message.to_string().as_bytes()).map_err(|_| provider("Claude Code terminó con un error"))?;
+        let mut stream = Stream::new(req.max_turns, model);
+        let result = Self::drive(&child, &mut stream, req, cancel, on_text);
+        #[cfg(test)]
+        { *self.trace.lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut stream.seen); }
+        drop(child);
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests;

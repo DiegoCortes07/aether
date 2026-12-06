@@ -103,7 +103,7 @@ impl NativeRunner for Fake {
     }
 }
 
-fn answer(text: &str) -> Result<NativeAnswer, AssistantError> { Ok(NativeAnswer { text: text.into() }) }
+fn answer(text: &str) -> Result<NativeAnswer, AssistantError> { Ok(NativeAnswer { text: text.into(), ..Default::default() }) }
 
 /// Waits (bounded) for the turn's cancel flag, then ends the way a provider does.
 fn wait_for_cancel(cancel: &AtomicBool) -> AssistantError {
@@ -263,6 +263,24 @@ fn the_wall_clock_ends_the_turn_with_what_was_read_or_with_the_plain_fallback() 
     let idle = Fake::new(|_, cancel, _| Err(wait_for_cancel(cancel)));
     let text = r.aether.native_turn_within(&input("lee", ""), &idle, Duration::from_millis(200)).unwrap();
     assert!(text.starts_with("No pude pensar ahora: ") && !text.contains("Fuentes consultadas"), "{text}");
+}
+
+#[test]
+fn the_turn_limit_ends_the_turn_with_what_was_read_or_with_the_plain_fallback() {
+    let r = rig(true);
+    let folder = r.folder();
+    let limit = Fake::new(move |mcp, _, _| {
+        mcp.call("read_file", json!({"folder": folder, "path": "notes.md"}));
+        Err(AssistantError::new("max_turns", "demasiados pasos"))
+    });
+    let text = r.aether.native_turn(&input("lee", ""), &limit).unwrap();
+    assert!(text.starts_with("Llegué al límite de pasos antes de concluir.") && text.contains("Límite: límite de pasos") && text.contains("### Fuentes consultadas"), "{text}");
+    assert_eq!(r.final_says(), [text]);
+
+    let r = rig(true);
+    let idle = Fake::new(|_, _, _| Err(AssistantError::new("max_turns", "demasiados pasos")));
+    let text = r.aether.native_turn(&input("lee", ""), &idle).unwrap();
+    assert!(text.starts_with("No pude pensar ahora: demasiados pasos") && !text.contains("Fuentes consultadas"), "{text}");
 }
 
 #[test]

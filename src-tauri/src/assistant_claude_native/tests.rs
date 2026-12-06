@@ -1,0 +1,437 @@
+use super::*;
+use crate::assistant::availability::tests::Tmp;
+use serde_json::json;
+use std::sync::atomic::Ordering;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+const TOKEN: &str = "SECRET-TURN-TOKEN-0123456789";
+
+fn line(value: Value) -> Vec<u8> { value.to_string().into_bytes() }
+fn init(servers: Value, tools: Value) -> Vec<u8> { line(json!({"type": "system", "subtype": "init", "mcp_servers": servers, "tools": tools})) }
+fn good_init() -> Vec<u8> { init(json!([{"name": "aether", "status": "connected"}]), json!(["mcp__aether__echo", "mcp__aether__read_file"])) }
+fn delta(text: &str) -> Vec<u8> {
+    line(json!({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}}))
+}
+fn tool_turn(id: &str, name: &str) -> Vec<u8> {
+    line(json!({"type": "assistant", "message": {"id": id, "role": "assistant", "content": [{"type": "tool_use", "id": "toolu_1", "name": name, "input": {}}]}}))
+}
+fn result(extra: Value) -> Vec<u8> {
+    let mut v = json!({"type": "result", "subtype": "success", "is_error": false, "num_turns": 2, "result": "  la respuesta  ", "permission_denials": [], "modelUsage": {"claude-sonnet-x": {}}});
+    for (k, x) in extra.as_object().unwrap() { v[k] = x.clone(); }
+    line(v)
+}
+fn stream() -> Stream { Stream::new(2, "requested-model") }
+fn started() -> Stream { let mut s = stream(); assert!(matches!(s.feed(&good_init()), Event::Ignore)); s }
+fn fail(event: Event) -> AssistantError { match event { Event::Fail(e) => e, _ => panic!("expected a failure") } }
+
+// --- the stream state machine (pure) ------------------------------------------------------------
+
+#[test]
+fn init_must_list_aether_as_connected_with_nothing_but_aether_tools() {
+    assert!(matches!(stream().feed(&good_init()), Event::Ignore));
+    // The aether server missing, failed or pending: the tools are not there, so nothing is trusted.
+    for servers in [json!([]), json!([{"name": "aether", "status": "failed"}]), json!([{"name": "other", "status": "connected"}]), json!(null)] {
+        let e = fail(stream().feed(&init(servers.clone(), json!(["mcp__aether__echo"]))));
+        assert_eq!(e.code, "provider", "{servers}");
+    }
+    // Any tool that is not an AETHER one fails closed with the tool-use error.
+    for tools in [json!(["mcp__aether__echo", "Bash"]), json!(["Read"]), json!(["mcp__other__x"]), json!([42])] {
+        let e = fail(stream().feed(&init(json!([{"name": "aether", "status": "connected"}]), tools.clone())));
+        assert_eq!((e.code, e.message.as_str()), ("tool_use", crate::assistant_claude::TOOL_USE), "{tools}");
+    }
+    // No `tools` array at all cannot be checked: fail closed too.
+    assert!(matches!(stream().feed(&line(json!({"type": "system", "subtype": "init", "mcp_servers": [{"name": "aether", "status": "connected"}]}))), Event::Fail(_)));
+}
+
+#[test]
+fn text_deltas_come_out_in_order_and_other_events_are_ignored() {
+    let mut s = started();
+    assert!(matches!(s.feed(&delta("Ho")), Event::Text(t) if t == "Ho"));
+    assert!(matches!(s.feed(&delta("la")), Event::Text(t) if t == "la"));
+    for ignored in [
+        line(json!({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "input_json_delta", "partial_json": "{}"}}})),
+        line(json!({"type": "stream_event", "event": {"type": "message_start"}})),
+        line(json!({"type": "user", "message": {"content": [{"type": "tool_result", "content": "x"}]}})),
+        line(json!({"type": "rate_limit_event"})),
+        line(json!({"type": "something_new", "payload": 1})),
+        line(json!({"no_type": true})),
+        b"not json at all".to_vec(),
+        b"   ".to_vec(),
+        line(json!({"type": "assistant", "message": {"id": "m", "content": [{"type": "text", "text": "hola"}]}})),
+    ] {
+        assert!(matches!(s.feed(&ignored), Event::Ignore), "{}", String::from_utf8_lossy(&ignored));
+    }
+}
+
+#[test]
+fn every_assistant_message_with_a_tool_use_is_one_turn_and_the_one_past_the_limit_stops() {
+    let mut s = started();
+    assert!(matches!(s.feed(&tool_turn("m1", "mcp__aether__echo")), Event::Ignore));
+    // The same API message split in several lines (one per content block) is one turn.
+    assert!(matches!(s.feed(&tool_turn("m1", "mcp__aether__echo")), Event::Ignore));
+    assert!(matches!(s.feed(&tool_turn("m2", "mcp__aether__echo")), Event::Ignore));
+    let e = fail(s.feed(&tool_turn("m3", "mcp__aether__echo")));
+    assert_eq!(e.code, "max_turns");
+    assert!(!e.message.is_empty());
+    // A message without id counts each time.
+    let mut s = started();
+    let no_id = line(json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "mcp__aether__echo"}]}}));
+    assert!(matches!(s.feed(&no_id), Event::Ignore) && matches!(s.feed(&no_id), Event::Ignore));
+    assert_eq!(fail(s.feed(&no_id)).code, "max_turns");
+}
+
+#[test]
+fn a_tool_use_that_is_not_an_aether_tool_is_a_violation() {
+    for name in ["Bash", "Read", "mcp__other__echo", "mcp__aether", "aether__echo", ""] {
+        let e = fail(started().feed(&tool_turn("m1", name)));
+        assert_eq!((e.code, e.message.as_str()), ("tool_use", crate::assistant_claude::TOOL_USE), "{name:?}");
+    }
+    // Among several blocks, one foreign tool is enough.
+    let mixed = line(json!({"type": "assistant", "message": {"id": "m", "content": [
+        {"type": "tool_use", "name": "mcp__aether__echo"}, {"type": "tool_use", "name": "Bash"}]}}));
+    assert_eq!(fail(started().feed(&mixed)).code, "tool_use");
+}
+
+#[test]
+fn a_successful_result_is_the_answer_with_the_model_and_usage_of_the_cli() {
+    let usage = json!({"input_tokens": 8, "output_tokens": 3, "cache_read_input_tokens": 12, "cache_creation_input_tokens": 5});
+    let Event::Done(answer) = started().feed(&result(json!({"usage": usage.clone()}))) else { panic!("expected the answer") };
+    assert_eq!((answer.text.as_str(), answer.model.as_str()), ("la respuesta", "claude-sonnet-x"));
+    assert_eq!(answer.usage, crate::assistant_claude::parse_usage(&usage));
+    assert!(answer.usage.is_some());
+    // Several models in the usage (auxiliary ones) or none: the requested model is reported; no usage stays None.
+    let Event::Done(answer) = started().feed(&result(json!({"modelUsage": {"a": {}, "b": {}}}))) else { panic!() };
+    assert_eq!((answer.model.as_str(), answer.usage), ("requested-model", None));
+    let Event::Done(answer) = started().feed(&result(json!({"modelUsage": null}))) else { panic!() };
+    assert_eq!(answer.model, "requested-model");
+}
+
+#[test]
+fn a_failed_result_is_said_with_the_fixed_provider_wording_never_the_raw_text() {
+    let err = |extra: Value| fail(started().feed(&result(extra)));
+    let limit = err(json!({"is_error": true, "subtype": "error", "result": "Claude AI usage limit reached|1700000000 for alice@example.com"}));
+    assert_eq!(limit.code, "provider");
+    assert!(limit.message.contains("límite") && !limit.message.contains("alice"), "{}", limit.message);
+    assert!(err(json!({"is_error": true, "result": "Invalid API key · Please run /login"})).message.contains("sesión iniciada"));
+    let other = err(json!({"is_error": true, "result": format!("trace C:\\Users\\alice\\secret.txt {TOKEN}")}));
+    assert_eq!((other.code, other.message.as_str()), ("provider", "Claude Code informó un error"));
+    assert_eq!(err(json!({"subtype": "error_max_turns"})).code, "provider");
+    // The CLI's own turn limit is not ours: it is a provider error, not "max_turns".
+    assert_eq!(err(json!({"is_error": false, "subtype": "error_during_execution"})).message, "Claude Code informó un error");
+}
+
+#[test]
+fn a_result_with_permission_denials_fails_closed_and_so_does_one_without_a_checked_init() {
+    for denials in [json!([{"tool_name": "Bash", "tool_input": {"command": "echo SECRET"}}]), json!("x"), json!({})] {
+        let e = fail(started().feed(&result(json!({"permission_denials": denials}))));
+        assert_eq!((e.code, e.message.as_str()), ("tool_use", crate::assistant_claude::TOOL_USE));
+    }
+    assert!(matches!(started().feed(&result(json!({"permission_denials": null}))), Event::Done(_)));
+    // Without a verified `system/init` the tools were never checked.
+    assert_eq!(fail(stream().feed(&result(json!({})))).code, "unsupported");
+}
+
+#[test]
+fn a_line_over_the_bound_is_a_protocol_error_and_one_at_the_bound_is_read() {
+    let big = vec![b'a'; MAX_LINE + 1];
+    assert_eq!(fail(started().feed(&big)).code, "provider");
+    let base = json!({"type": "rate_limit_event"}).to_string();
+    let padded = format!("{base}{}", " ".repeat(MAX_LINE - base.len()));
+    assert_eq!(padded.len(), MAX_LINE);
+    assert!(matches!(started().feed(padded.as_bytes()), Event::Ignore));
+}
+
+// --- the command, the files and the guard --------------------------------------------------------
+
+fn with(dir: &std::path::Path, script: &str) -> ClaudeNativeRunner {
+    ClaudeNativeRunner::with("node", &[std::path::Path::new(script)], &dir.join("workspace"), "test-model")
+}
+
+fn config() -> Value { json!({"mcpServers": {"aether": {"command": "aether-tui", "args": ["--mcp-bridge", "--pipe", "aether-mcp-abc", "--token", TOKEN]}}}) }
+
+fn request<'a>(config: &Value, max_turns: u32, wall_clock: Duration) -> NativeRequest<'a> {
+    NativeRequest { system: "REGLAS DEL SISTEMA", prompt: "pregunta del usuario", mcp_config: config.clone(), max_turns, wall_clock, model: None, effort: None }
+}
+
+fn args_of(cmd: &Command) -> Vec<String> { cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect() }
+
+#[test]
+fn the_command_has_every_guard_flag_native_tools_and_neither_safe_mode_nor_max_turns() {
+    let dir = Tmp::new();
+    let runner = with(&dir.0, "script.js");
+    let cmd = runner.command("test-model", Some("high"), std::path::Path::new("C:/ws/mcp.json"), std::path::Path::new("C:/ws/rules.txt"));
+    let args = args_of(&cmd);
+    let tail: Vec<&str> = args.iter().skip(1).map(String::as_str).collect(); // [0] is the fake's script
+    assert_eq!(tail, [
+        "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
+        "--tools", "", "--restricted", "--strict-mcp-config", "--allowedTools", "mcp__aether",
+        "--disable-slash-commands", "--no-session-persistence", "--no-chrome", "--permission-mode", "dontAsk", "--permission-prompts", "none",
+        "--mcp-config", "C:/ws/mcp.json",
+        "--model", "test-model", "--effort", "high", "--system-prompt-file", "C:/ws/rules.txt",
+    ]);
+    assert!(!args.iter().any(|a| a == "--safe-mode" || a == "--max-turns"));
+    assert_eq!(cmd.get_current_dir(), Some(runner.workspace.as_path()));
+    // Same scrubbed environment as the one-shot provider: every variable is removed from the child.
+    for var in crate::assistant_claude::SCRUBBED_ENV {
+        assert!(cmd.get_envs().any(|(k, v)| k == var && v.is_none()), "{var} must be removed");
+    }
+    // Without an effort the line is the one before efforts existed.
+    let plain = args_of(&runner.command("test-model", None, std::path::Path::new("m.json"), std::path::Path::new("r.txt")));
+    assert!(!plain.iter().any(|a| a == "--effort"));
+}
+
+#[test]
+fn the_config_file_is_exclusive_private_to_the_run_and_removed_on_drop_even_on_a_panic() {
+    let dir = Tmp::new();
+    let path = dir.0.join("mcp.json");
+    let guard = TempFile::create(&path, TOKEN.as_bytes()).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), TOKEN);
+    // Never overwrites: a file that exists is not ours.
+    assert!(TempFile::create(&path, b"other").is_err());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), TOKEN);
+    drop(guard);
+    assert!(!path.exists());
+
+    let panicking = dir.0.join("panic.json");
+    let outcome = std::panic::catch_unwind(|| {
+        let _guard = TempFile::create(&panicking, b"{}").unwrap();
+        assert!(panicking.exists());
+        panic!("a panic while the run owns the file");
+    });
+    assert!(outcome.is_err());
+    assert!(!panicking.exists(), "the guard removes the file while unwinding");
+}
+
+// --- process behaviour through a fake `claude` ---------------------------------------------------
+
+/// A node script standing in for `claude`: it beats into `beat` while alive (so a test can prove it is gone), reads the first
+/// stdin line (the stream-json user message), then runs `body`. The helpers print stream-json lines like the real CLI.
+fn fake(body: &str) -> (ClaudeNativeRunner, Tmp) {
+    let dir = Tmp::new();
+    let beat = dir.0.join("beat").to_string_lossy().replace('\\', "/");
+    let src = format!(r#"
+const fs = require('fs');
+const argv = process.argv.slice(2);
+fs.writeFileSync('{beat}', 'x');
+setInterval(() => fs.appendFileSync('{beat}', 'x'), 25);
+const emit = o => process.stdout.write(JSON.stringify(o) + '\n');
+const init = (tools = ['mcp__aether__echo']) => emit({{type: 'system', subtype: 'init', mcp_servers: [{{name: 'aether', status: 'connected'}}], tools}});
+const delta = text => emit({{type: 'stream_event', event: {{type: 'content_block_delta', index: 0, delta: {{type: 'text_delta', text}}}}}});
+const tool = (id, name = 'mcp__aether__echo') => emit({{type: 'assistant', message: {{id, role: 'assistant', content: [{{type: 'tool_use', id: 't' + id, name, input: {{}}}}]}}}});
+const done = (text, extra = {{}}) => emit(Object.assign({{type: 'result', subtype: 'success', is_error: false, num_turns: 1, result: text, permission_denials: [], modelUsage: {{'fake-model': {{}}}}, usage: {{input_tokens: 1, output_tokens: 2, cache_read_input_tokens: 3, cache_creation_input_tokens: 4}}}}, extra));
+const flag = name => argv[argv.indexOf(name) + 1];
+let buf = '', started = false;
+process.stdin.on('data', d => {{
+  buf += d;
+  if (!started && buf.includes('\n')) {{ started = true; const input = JSON.parse(buf.split('\n')[0]); run(input); }}
+}});
+function run(input) {{ {body} }}
+"#);
+    let script = dir.0.join("fake-claude.js");
+    std::fs::write(&script, src).unwrap();
+    let runner = with(&dir.0, &script.to_string_lossy());
+    (runner, dir)
+}
+
+fn beat_len(dir: &Tmp) -> u64 { std::fs::metadata(dir.0.join("beat")).map(|m| m.len()).unwrap_or(0) }
+
+/// The fake is gone when its heartbeat stops growing (bounded: a fixed pause, no loop on the process).
+fn assert_gone(dir: &Tmp) {
+    assert!(beat_len(dir) > 0, "the fake never ran");
+    std::thread::sleep(Duration::from_millis(100));
+    let before = beat_len(dir);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(beat_len(dir), before, "the fake CLI is still alive");
+}
+
+fn run(runner: &ClaudeNativeRunner, req: &NativeRequest<'_>, cancel: &AtomicBool) -> (Result<NativeAnswer, AssistantError>, Vec<String>) {
+    let seen = Mutex::new(Vec::new());
+    let result = runner.run_native(req, cancel, &|t| seen.lock().unwrap().push(t.to_owned()));
+    (result, seen.into_inner().unwrap())
+}
+
+#[test]
+fn a_scripted_stream_gives_the_answer_the_deltas_in_order_and_the_one_user_message() {
+    let (runner, dir) = fake(r#"
+      emit({type: 'noise', n: 1}); init(); delta('Ho'); delta('la '); tool('m1'); delta('mundo');
+      done('  Hola mundo  ' + JSON.stringify({message: input.message, type: input.type, argv: argv.length}));
+    "#);
+    let (result, deltas) = run(&runner, &request(&config(), 20, Duration::from_secs(20)), &AtomicBool::new(false));
+    let answer = result.unwrap_or_else(|e| panic!("{} {}", e.code, e.message));
+    assert_eq!(deltas, ["Ho", "la ", "mundo"]);
+    assert!(answer.text.starts_with("Hola mundo"), "{}", answer.text);
+    let seen: Value = serde_json::from_str(answer.text.trim_start_matches("Hola mundo")).unwrap();
+    assert_eq!(seen["type"], "user");
+    assert_eq!(seen["message"]["role"], "user");
+    assert_eq!(seen["message"]["content"][0]["text"], "pregunta del usuario");
+    assert_eq!(answer.model, "fake-model");
+    assert_eq!(answer.usage.map(|u| (u.input, u.output)), Some((Some(8), Some(2))));
+    assert_gone(&dir);
+}
+
+#[test]
+fn the_config_and_system_files_exist_during_the_run_and_the_token_never_reaches_an_error() {
+    let (runner, dir) = fake(r#"
+      init();
+      const fs = require('fs');
+      const cfg = flag('--mcp-config'), sys = flag('--system-prompt-file');
+      const seen = {cfg: fs.readFileSync(cfg, 'utf8'), sys: fs.readFileSync(sys, 'utf8'), cwd: process.cwd(), cfgPath: cfg, sysPath: sys};
+      process.stdout.write(JSON.stringify({type: 'result', subtype: 'success', is_error: false, result: JSON.stringify(seen), permission_denials: []}) + '\n');
+    "#);
+    let req = request(&config(), 20, Duration::from_secs(20));
+    let (result, _) = run(&runner, &req, &AtomicBool::new(false));
+    let seen: Value = serde_json::from_str(&result.unwrap_or_else(|e| panic!("{} {}", e.code, e.message)).text).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(seen["cfg"].as_str().unwrap()).unwrap(), config(), "the CLI read the turn's config from the file");
+    assert_eq!(seen["sys"], "REGLAS DEL SISTEMA");
+    let (cfg_path, sys_path) = (PathBuf::from(seen["cfgPath"].as_str().unwrap()), PathBuf::from(seen["sysPath"].as_str().unwrap()));
+    let workspace = dir.0.join("workspace");
+    assert!(cfg_path.starts_with(&workspace) && sys_path.starts_with(&workspace), "files live in the provider workspace");
+    assert!(!cfg_path.exists(), "the config (it holds the token) is gone once the run ends");
+    assert_eq!(std::fs::read_to_string(&sys_path).unwrap(), "REGLAS DEL SISTEMA", "the system file is content-named and shared, not secret");
+    // Nothing else with the token is left in the workspace.
+    for entry in std::fs::read_dir(&workspace).unwrap() {
+        let path = entry.unwrap().path();
+        assert!(!std::fs::read_to_string(&path).unwrap_or_default().contains(TOKEN), "{}", path.display());
+    }
+    assert_gone(&dir);
+
+    // An error never carries the token (nor the raw provider text).
+    let (runner, dir) = fake(&format!("init(); done('boom {TOKEN} ' + flag('--mcp-config'), {{is_error: true}});"));
+    let (result, _) = run(&runner, &req, &AtomicBool::new(false));
+    let e = result.err().expect("an error result is an error");
+    assert!(!e.message.contains(TOKEN) && !e.message.contains("mcp-"), "{}", e.message);
+    assert_eq!((e.code, e.message.as_str()), ("provider", "Claude Code informó un error"));
+    assert_gone(&dir);
+}
+
+#[test]
+fn cancel_returns_promptly_with_the_child_gone() {
+    let (runner, dir) = fake("init(); delta('empiezo'); setTimeout(() => done('tarde'), 60000);");
+    let cancel = std::sync::Arc::new(AtomicBool::new(false));
+    let set_at: std::sync::Arc<Mutex<Option<Instant>>> = Default::default();
+    let thread = {
+        let (cancel, set_at) = (cancel.clone(), set_at.clone());
+        std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(1500)); *set_at.lock().unwrap() = Some(Instant::now()); cancel.store(true, Ordering::SeqCst); })
+    };
+    let started = Instant::now();
+    let (result, _) = run(&runner, &request(&config(), 20, Duration::from_secs(30)), &cancel);
+    let returned = Instant::now();
+    thread.join().unwrap();
+    assert_eq!(result.err().map(|e| e.code), Some("cancelled"));
+    let set_at = set_at.lock().unwrap().expect("the flag was set before the run could end");
+    assert!(returned.duration_since(set_at) < Duration::from_secs(1), "cancel took {:?}", returned.duration_since(set_at));
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_gone(&dir);
+    // Already cancelled before the start: no child is even left behind.
+    let (runner, dir) = fake("init(); setTimeout(() => done('x'), 60000);");
+    let (result, _) = run(&runner, &request(&config(), 20, Duration::from_secs(30)), &AtomicBool::new(true));
+    assert_eq!(result.err().map(|e| e.code), Some("cancelled"));
+    if beat_len(&dir) > 0 { assert_gone(&dir); }
+}
+
+#[test]
+fn the_wall_clock_is_the_overall_deadline() {
+    let (runner, dir) = fake("init(); setTimeout(() => done('tarde'), 60000);");
+    let started = Instant::now();
+    let (result, _) = run(&runner, &request(&config(), 20, Duration::from_millis(1500)), &AtomicBool::new(false));
+    assert_eq!(result.err().map(|e| e.code), Some("timeout"));
+    assert!(started.elapsed() < Duration::from_secs(8), "{:?}", started.elapsed());
+    assert_gone(&dir);
+}
+
+#[test]
+fn more_tool_turns_than_the_limit_stop_the_cli_with_max_turns() {
+    let (runner, dir) = fake("init(); tool('m1'); tool('m2'); tool('m3'); setTimeout(() => done('nunca'), 60000);");
+    let (result, _) = run(&runner, &request(&config(), 2, Duration::from_secs(20)), &AtomicBool::new(false));
+    assert_eq!(result.err().map(|e| e.code), Some("max_turns"));
+    assert_gone(&dir);
+}
+
+#[test]
+fn a_foreign_tool_use_stops_the_cli_with_tool_use_and_so_do_foreign_init_tools() {
+    let (runner, dir) = fake("init(); tool('m1', 'Bash'); setTimeout(() => done('nunca'), 60000);");
+    let (result, _) = run(&runner, &request(&config(), 20, Duration::from_secs(20)), &AtomicBool::new(false));
+    let e = result.err().unwrap();
+    assert_eq!((e.code, e.message.as_str()), ("tool_use", crate::assistant_claude::TOOL_USE));
+    assert_gone(&dir);
+    let (runner, dir) = fake("init(['mcp__aether__echo', 'Bash']); setTimeout(() => done('nunca'), 60000);");
+    let (result, _) = run(&runner, &request(&config(), 20, Duration::from_secs(20)), &AtomicBool::new(false));
+    assert_eq!(result.err().map(|e| e.code), Some("tool_use"));
+    assert_gone(&dir);
+}
+
+#[test]
+fn a_cli_that_ends_without_a_result_or_never_starts_is_a_plain_provider_error() {
+    let (runner, dir) = fake("init(); process.exit(1);");
+    let (result, _) = run(&runner, &request(&config(), 20, Duration::from_secs(20)), &AtomicBool::new(false));
+    assert_eq!(result.err().map(|e| e.code), Some("provider"));
+    assert_gone(&dir);
+    let dir = Tmp::new();
+    let runner = ClaudeNativeRunner::with("aether-no-such-program-xyz", &[], &dir.0.join("workspace"), "test-model");
+    let (result, _) = run(&runner, &request(&config(), 20, Duration::from_secs(20)), &AtomicBool::new(false));
+    let e = result.err().unwrap();
+    assert_eq!((e.code, e.message.as_str()), ("provider", "No se pudo iniciar Claude Code"));
+    // Even a failed start leaves no config file behind.
+    let leftovers = std::fs::read_dir(dir.0.join("workspace")).map(|d| d.flatten().filter(|f| f.file_name().to_string_lossy().starts_with("aether-mcp-")).count()).unwrap_or(0);
+    assert_eq!(leftovers, 0);
+}
+
+#[test]
+fn an_unsafe_model_or_effort_never_reaches_the_command_line() {
+    let (runner, dir) = fake("init(); done(JSON.stringify(argv));");
+    let mut req = request(&config(), 20, Duration::from_secs(20));
+    req.model = Some("--evil flag");
+    let (result, _) = run(&runner, &req, &AtomicBool::new(false));
+    assert_eq!(result.err().map(|e| e.code), Some("provider"));
+    assert_eq!(beat_len(&dir), 0, "no process was started for an invalid model");
+    // A valid requested model and an unknown effort: the model is used, the effort is dropped.
+    req.model = Some("claude-other");
+    req.effort = Some("--bogus");
+    let (result, _) = run(&runner, &req, &AtomicBool::new(false));
+    let argv: Vec<String> = serde_json::from_str(&result.unwrap_or_else(|e| panic!("{} {}", e.code, e.message)).text).unwrap();
+    let at = argv.iter().position(|a| a == "--model").unwrap();
+    assert_eq!(argv[at + 1], "claude-other");
+    assert!(!argv.iter().any(|a| a == "--effort" || a == "--bogus"));
+}
+
+// --- the real CLI ---------------------------------------------------------------------------------
+
+/// A tool host with one tool: `echo` returns a fixed word.
+struct EchoHost;
+impl crate::aether::mcp_rpc::ToolHost for EchoHost {
+    fn tools(&self) -> Vec<Value> {
+        vec![json!({"name": "echo", "description": "Devuelve una palabra fija. Llámala una vez.", "inputSchema": {"type": "object", "properties": {}}})]
+    }
+    fn call(&self, name: &str, _: Value) -> (String, bool) { if name == "echo" { ("PINGUINO".into(), false) } else { ("desconocida".into(), true) } }
+}
+
+#[test]
+#[ignore = "asks one real question to the user's own Claude Code session, through a real bridge"]
+fn live_claude_native_answers_through_a_real_bridge() {
+    let host = crate::assistant::availability::Host::from_lookup(&|k| std::env::var_os(k));
+    let provider = crate::assistant_claude::ClaudeProvider::detect_with(&host);
+    let runner = provider.native_runner();
+    let exe = std::env::var_os("AETHER_EVAL_HOST_EXE").map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join("debug").join("aether-tui.exe"));
+    assert!(exe.is_file(), "build the terminal client first (cargo build --bin aether-tui) or set AETHER_EVAL_HOST_EXE: {}", exe.display());
+    let (label, token) = (crate::aether::mcp_bridge::new_label(), crate::aether::mcp_bridge::new_token());
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let bridge = crate::aether::mcp_bridge::serve(&label, &token, std::sync::Arc::new(EchoHost), stop.clone()).unwrap();
+    let req = NativeRequest {
+        system: "Eres un asistente breve. Solo puedes usar las herramientas MCP que ves.",
+        prompt: "Llama a la herramienta mcp__aether__echo una sola vez y luego responde en una frase corta que incluya la palabra que devolvió.",
+        mcp_config: crate::aether::mcp_bridge::mcp_config(&exe, &label, &token),
+        max_turns: 6, wall_clock: Duration::from_secs(120), model: None, effort: None,
+    };
+    let (result, deltas) = run(&runner, &req, &AtomicBool::new(false));
+    stop.store(true, Ordering::SeqCst);
+    let _ = bridge.join();
+    let trace = runner.trace.lock().unwrap().clone();
+    eprintln!("LIVE events: {trace:?}");
+    eprintln!("LIVE deltas: {} (concatenated length {})", deltas.len(), deltas.concat().len());
+    let answer = result.unwrap_or_else(|e| panic!("LIVE failed: {} {}", e.code, e.message));
+    eprintln!("LIVE model: {} usage: {:?} answer chars: {}", answer.model, answer.usage, answer.text.chars().count());
+    assert!(answer.text.contains("PINGUINO"), "the answer must include the word the tool returned");
+    assert!(!deltas.is_empty());
+}
