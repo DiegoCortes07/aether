@@ -45,7 +45,6 @@ impl OpenAiProvider {
         Self { program, prefix: vec![], workspace: provider_workspace("codex"), model: DEFAULT_MODEL.into(), effort: None }
     }
 
-    #[allow(dead_code)] // the engine branch (T7, second half) is its first caller
     /// The runner of native turns (odd/tasks/aether-mcp-native.md T7): the same CLI, folder, model and effort, talking to the MCP bridge.
     pub(crate) fn native_runner(&self) -> crate::assistant_codex_native::CodexNativeRunner {
         crate::assistant_codex_native::CodexNativeRunner::new(self.program.clone(), self.prefix.clone(), self.workspace.clone(), self.model.clone(), self.effort.clone())

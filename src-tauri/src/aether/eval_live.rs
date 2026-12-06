@@ -63,6 +63,8 @@ impl Provider for Recorded {
     fn with_effort(&self, effort: &str) -> Option<Arc<dyn Provider>> {
         self.inner.with_effort(effort).map(|inner| Arc::new(Recorded { inner, log: self.log.clone() }) as Arc<dyn Provider>)
     }
+    // A native turn of an API engine takes its runner from the provider the engine built: the wrapper must not hide it.
+    fn native_runner(&self) -> Option<crate::assistant::native_api::ApiNativeRunner> { self.inner.native_runner() }
     fn run(&self, prompt: &str, stop: &std::sync::atomic::AtomicBool, limits: &Limits) -> Result<crate::assistant::ProviderReply, crate::assistant::AssistantError> {
         // `AETHER_EVAL_DUMP`: a folder that keeps every prompt as sent, to replay one step on its own.
         if let Some(dir) = env("AETHER_EVAL_DUMP") {
@@ -646,4 +648,28 @@ fn question_numbers_are_ranges_and_lists_within_the_battery() {
     assert_eq!(selected("1-3,8", 10), vec![1, 2, 3, 8]);
     assert_eq!(selected("7, 9", 10), vec![7, 9]);
     assert_eq!(selected("9-12", 10), vec![9, 10]);
+}
+
+#[test]
+fn the_recorded_wrapper_forwards_the_native_runner_of_the_provider_it_wraps() {
+    struct Api;
+    impl Provider for Api {
+        fn name(&self) -> &'static str { "api" }
+        fn model(&self) -> String { "m".into() }
+        fn readiness(&self) -> Result<(), String> { Ok(()) }
+        fn native_runner(&self) -> Option<crate::assistant::native_api::ApiNativeRunner> {
+            Some(crate::assistant::native_api::ApiNativeRunner::new(crate::assistant::native_api::Wire::OpenAi, Arc::new(|| None), "http://127.0.0.1:9/", "m", None))
+        }
+        fn run(&self, _: &str, _: &std::sync::atomic::AtomicBool, _: &Limits) -> Result<crate::assistant::ProviderReply, crate::assistant::AssistantError> { unreachable!() }
+    }
+    struct Cli;
+    impl Provider for Cli {
+        fn name(&self) -> &'static str { "cli" }
+        fn model(&self) -> String { "m".into() }
+        fn readiness(&self) -> Result<(), String> { Ok(()) }
+        fn run(&self, _: &str, _: &std::sync::atomic::AtomicBool, _: &Limits) -> Result<crate::assistant::ProviderReply, crate::assistant::AssistantError> { unreachable!() }
+    }
+    let log: CallLog = Arc::default();
+    assert!(Recorded { inner: Arc::new(Api), log: log.clone() }.native_runner().is_some(), "an API engine goes native in a live evaluation");
+    assert!(Recorded { inner: Arc::new(Cli), log }.native_runner().is_none(), "a provider without native tools stays without");
 }

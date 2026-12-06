@@ -65,14 +65,26 @@ pub struct ApiNativeRunner {
     effort: Option<String>,
     /// DeepSeek's spend log: its envelope calls record there, so do these.
     spend: Option<Arc<SpendLog>>,
+    /// Told of every answered request (`Metered`): where the envelope's calls of a metered engine are counted.
+    on_call: Option<CallHook>,
 }
+
+/// What a metered engine does with each answered request of a native run: its model and what the request used.
+pub type CallHook = Arc<dyn Fn(&str, &Usage) + Send + Sync>;
 
 impl ApiNativeRunner {
     pub fn new(wire: Wire, key: KeySource, url: &str, model: &str, effort: Option<&str>) -> Self {
-        Self { wire, key, url: url.to_owned(), model: model.to_owned(), effort: effort.map(str::to_owned), spend: None }
+        Self { wire, key, url: url.to_owned(), model: model.to_owned(), effort: effort.map(str::to_owned), spend: None, on_call: None }
     }
 
     pub fn with_spend(mut self, spend: Arc<SpendLog>) -> Self { self.spend = Some(spend); self }
+
+    pub fn with_call_hook(mut self, hook: CallHook) -> Self { self.on_call = Some(hook); self }
+
+    /// One answered request, counted where the envelope counts the calls of this engine.
+    pub(crate) fn report_call(&self, model: &str, usage: &Usage) {
+        if let Some(hook) = &self.on_call { hook(model, usage); }
+    }
 
     #[cfg(test)]
     fn parts(&self) -> (Wire, String, String, Option<String>) { (self.wire, self.url.clone(), self.model.clone(), self.effort.clone()) }
@@ -197,6 +209,8 @@ impl ApiNativeRunner {
         let hit = usage.cache_read.unwrap_or(0);
         let miss = usage.cache_miss.unwrap_or_else(|| usage.input.unwrap_or(0).saturating_sub(hit));
         spend.add_for(model, crate::deepseek_balance::now_ms(), crate::assistant_deepseek::Usage { cache_hit: hit, cache_miss: miss, output: usage.output.unwrap_or(0) });
+        // The unified usage log the envelope's DeepSeek calls also feed.
+        spend.usage_log().record("deepseek", model, crate::deepseek_balance::now_ms(), *usage);
     }
 }
 
@@ -292,6 +306,7 @@ impl NativeRunner for ApiNativeRunner {
             sum(&mut total, &reply.usage);
             reported = reply.model.clone().or(reported);
             self.record_spend(model, &reply.usage);
+            self.report_call(model, &reply.usage);
             if reply.calls.is_empty() {
                 total.elapsed_ms = Some(started.elapsed().as_millis() as u64);
                 return Ok(NativeAnswer { text: reply.text.trim().to_owned(), model: reported.unwrap_or_else(|| model.to_owned()), usage: Some(total) });

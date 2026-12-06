@@ -375,7 +375,7 @@ pub(crate) struct EngineSnapshot {
 impl EngineSnapshot {
     pub(crate) fn is_direct_api(&self) -> bool { self.direct_api.is_some() }
 
-    fn provider_for(&self, engine: &str) -> Option<Arc<dyn Provider>> {
+    pub(crate) fn provider_for(&self, engine: &str) -> Option<Arc<dyn Provider>> {
         match engine {
             "deepseek" => self.deepseek.clone(),
             "agy" => Some(self.primary.clone()),

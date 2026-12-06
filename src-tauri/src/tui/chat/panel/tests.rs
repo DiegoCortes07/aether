@@ -3332,7 +3332,9 @@ fn native_command_shows_the_state_and_the_engines_toggles_and_validates_its_usag
     let (fake, _, mut panel) = fixture(vec![], false);
     panel.run_command("native");
     let note = panel.note().unwrap().to_owned();
-    assert!(note.contains("apagadas") && note.contains("Claude Code") && note.contains("sobre JSON") && note.contains("/native on|off"), "{note}");
+    assert!(note.contains("apagadas") && note.contains("/native on|off"), "{note}");
+    for engine in ["Claude Code", "Codex", "Anthropic", "OpenAI", "DeepSeek"] { assert!(note.contains(engine), "{engine}: {note}"); }
+    assert!(note.contains("AGY y auto siguen con el sobre JSON"), "{note}");
     assert!(fake.natives.lock().unwrap().is_empty(), "showing changes nothing");
 
     for bad in ["native quizas", "native on off"] {
@@ -3346,7 +3348,7 @@ fn native_command_shows_the_state_and_the_engines_toggles_and_validates_its_usag
     assert!(panel.note().unwrap().contains("activadas"), "{:?}", panel.note());
     panel.run_command("native");
     let note = panel.note().unwrap().to_owned();
-    assert!(note.contains("activadas") && note.contains("Claude Code") && note.contains("sobre JSON"), "{note}");
+    assert!(note.contains("activadas") && note.contains("Codex") && note.contains("DeepSeek") && note.contains("AGY y auto siguen con el sobre JSON"), "{note}");
 
     panel.run_command("native off");
     assert!(!fake.native_tools_enabled());

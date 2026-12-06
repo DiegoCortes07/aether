@@ -54,7 +54,6 @@ pub mod mcp_bridge;
 /// The tool registry served natively over MCP: tool list and rules (odd/tasks/aether-mcp-native.md T0).
 pub mod native_tools;
 /// A turn answered with native tool calls over the MCP bridge (odd/tasks/aether-mcp-native.md T2/T4/T5); `think_with_seed` branches into it in T6.
-#[allow(dead_code)]
 pub(crate) mod native_turn;
 /// Set only by the live evaluation (`eval_live`): session reads use the real native stores, as outside tests.
 #[cfg(test)]

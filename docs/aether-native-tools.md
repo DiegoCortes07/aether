@@ -1,6 +1,6 @@
 # Herramientas nativas de AETHER por MCP
 
-Con `/native on`, un turno del chat que responde Claude Code (CLI) deja de escribir las llamadas a herramientas en el sobre JSON y las hace como llamadas nativas a un servidor MCP que corre dentro de AETHER. Está **apagado por defecto**.
+Con `/native on`, un turno del chat que responde Claude Code (CLI), Codex (CLI), la API de Anthropic, la API de OpenAI o DeepSeek deja de escribir las llamadas a herramientas en el sobre JSON y las hace como llamadas nativas a un servidor MCP que corre dentro de AETHER. Está **apagado por defecto**.
 
 ## Qué cambia: el transporte
 
@@ -16,7 +16,23 @@ Con `/native on`, un turno del chat que responde Claude Code (CLI) deja de escri
 - **Las confirmaciones y `AUTORIZO PELIGRO` las escribes tú en el chat.** Una llamada que actúa sigue creando la tarjeta de confirmación y termina el turno; tu «sí», o la frase exacta de un peligro máximo, lo maneja la ruta de confirmación de siempre. El modelo nunca puede aportarlos.
 - **Modo plan**: la lista de herramientas se arma por turno y, en modo plan, solo trae las de lectura; si el modo cambia durante el turno, la lista se actualiza en la siguiente llamada. Y `dispatch_call` sigue rechazando todo lo demás.
 - **Auditoría**: `action_audit_log` no cambia de lugar. Cada fila lleva ahora la columna `transport` (`envelope` o `mcp`): las acciones hechas por una llamada nativa (y su confirmación posterior) dicen `mcp`; lo que haces con comandos, `envelope`. Cada turno nativo deja además una fila `mcp_bridge_session` (motor, modelo, huella del token; nunca el token). Cambiar el interruptor deja una fila `native_tools` con transporte `envelope`.
-- **Uso y presupuestos**: un turno nativo deja una fila en el ledger de uso (fuente `aether_chat`), así que cuenta en `/cost` y en los topes de `/budget`.
+- **Uso y presupuestos**: un turno nativo cuenta donde cuentan las llamadas del sobre de ese mismo motor, una sola vez. Claude Code y Codex (CLI) no tienen contador por llamada: el turno deja una fila en el ledger de uso (fuente `aether_chat`, con el motor real como proveedor), que cuenta en `/cost` y en los topes de `/budget`. Anthropic API y OpenAI API: cada petición respondida va al registro de uso en memoria, al gasto por día (`api_spend`) y a una fila del ledger, igual que una llamada del sobre; el turno no añade otra fila. DeepSeek: cada petición va a su registro de gasto y al registro de uso en memoria, como las llamadas del sobre (que tampoco dejan fila en el ledger).
+
+## Motores y cómo corre cada uno
+
+El motor se elige explícitamente en `/provider`. El modelo y el esfuerzo son los mismos que el sobre usaría para ese motor.
+
+| Motor | Cómo llama a las herramientas |
+| --- | --- |
+| `claude` (Claude Code, CLI) | `claude -p` en modo `stream-json` con `--mcp-config` (el puente), `--strict-mcp-config`, `--allowedTools mcp__aether`, `--restricted` y `--tools ""`: el CLI lanza `aether-tui --mcp-bridge`. Sin `--safe-mode` (desactivaría MCP) y sin `--max-turns` (no existe en 2.1.337: el motor cuenta los turnos). |
+| `openai` (Codex, CLI) | `codex exec` con el mismo aislamiento del sobre (sandbox de solo lectura, sin config de usuario, funciones de herramientas apagadas) más UN servidor MCP, `aether`, registrado con `-c mcp_servers.aether.*` (comando, argumentos, tiempos) y `default_tools_approval_mode=approve` **solo para ese servidor**. |
+| `anthropic-api`, `openai-api` | AETHER es el cliente MCP: el ejecutor conecta al mismo puente (mismo IPC autenticado, mismo token de turno), lista las herramientas, las convierte al formato de la API (`tool_use` o `tool_calls`) y repite petición → llamadas → resultados hasta una respuesta sin llamadas. |
+| `deepseek` | Igual que las APIs, por `/chat/completions` con `tools`; usa su registro de gasto y sus reglas de modelo y esfuerzo. Solo con una base permitida. |
+| `agy`, `auto` | Siguen con el sobre JSON (AGY hasta comprobar su soporte de herramientas por ACP). |
+
+**Por qué `approve` en Codex es seguro.** En `codex exec` no hay nadie a quien preguntar: sin aprobación, Codex rechazaría cada llamada MCP. La aprobación se limita al servidor `aether`, cuyo único contenido son las herramientas de AETHER, y ellas pasan por `dispatch_call` (modo plan, política, mediación y confirmaciones del usuario en el chat). El sandbox no se amplía, las funciones de shell y navegador siguen apagadas, y el flujo se lee denegando por defecto: una llamada a cualquier otro servidor o un evento desconocido detiene el CLI.
+
+**Un anfitrión que nunca recibió `tools/list` no corrió de forma nativa.** Todo cliente MCP lista las herramientas al arrancar. Si el turno termina sin que el puente haya recibido esa petición (por ejemplo, un puente de Codex que no arrancó no produce ningún error y el modelo respondería sin herramientas), el turno se trata como un fallo del proveedor antes de cualquier llamada: nada se ejecutó y se responde por el sobre con los mismos datos.
 
 ## Cómo activarlo
 
@@ -28,16 +44,16 @@ Con `/native on`, un turno del chat que responde Claude Code (CLI) deja de escri
 
 Además de `on` y `off`, el comando acepta los alias del analizador: `si`, `sí`, `activar` (activan) y `no`, `desactivar` (desactivan).
 
-El ajuste se guarda; sobrevive a reiniciar. `/native` sin argumento dice si está activado, que por ahora solo Claude Code (CLI) tiene herramientas nativas y que los demás motores siguen con el sobre JSON.
+El ajuste se guarda; sobrevive a reiniciar. `/native` sin argumento dice si está activado, qué motores tienen herramientas nativas (Claude Code CLI, Codex CLI, API de Anthropic, API de OpenAI y DeepSeek) y que AGY y `auto` siguen con el sobre JSON.
 
 ## Límites
 
-- Solo el motor **Claude Code (CLI)** elegido de forma explícita en `/provider` (con `auto` el turno sigue por el sobre). DeepSeek, AGY, OpenAI y las APIs siguen con el sobre JSON.
+- Solo los motores de la tabla de arriba, elegidos de forma explícita en `/provider` (con `auto` el turno sigue por el sobre). **AGY sigue en el sobre JSON** hasta comprobar su soporte de herramientas por ACP. Si el CLI de Claude Code o de Codex no está listo (no instalado o sin sesión), o una API no tiene clave (o DeepSeek tiene una base no permitida), el turno sigue por el sobre.
 - **El sobre sigue de respaldo.** Se queda en el sobre, sin cambios: los turnos de continuación, la continuación de una verificación fallida, una petición explícita de investigar en la web (su tarjeta de confirmación la abre el bucle del sobre) y las preguntas que el prefetch ya responde en una sola llamada. Si el CLI falla **antes de cualquier llamada a herramienta**, el turno se responde por el sobre con los mismos datos; si ya hubo una llamada, no se repite nada y el error se dice en palabras. Detener el turno, el tiempo agotado y el límite de turnos nunca pasan al sobre. Un turno que cae al sobre deja igualmente su fila `mcp_bridge_session` en la auditoría, y el texto que ya se transmitió antes de caer no se retira.
 - Una petición de investigar en la web redactada con soltura («¿Puedes averiguar qué cambió en Node.js?») conserva su tarjeta: en el primer paso, sin prefetch y fuera del modo plan, el modelo ve la herramienta `web_research_intent` (sin argumentos). Solo vale como la primera llamada del turno; la pregunta se arma con el texto que escribió el usuario (el modelo no aporta consulta) y el turno termina en ella, sin cola pendiente. `web_search` sigue rechazada.
 - El CLI instalado (`claude` 2.1.x) **no tiene `--max-turns`**: el motor cuenta los turnos del modelo en la salida y detiene el CLI al pasar el límite.
 - No hay avisos de progreso, recordatorios ni reintentos de formato del bucle del sobre: el turno lo acotan el límite de turnos y el tiempo máximo.
-- El uso de la tarjeta en memoria de `/usage` (por proveedor) aún no cuenta los turnos nativos; el ledger de `/cost` y `/budget` sí.
+- La tarjeta en memoria de `/usage` (por proveedor) cuenta los turnos nativos de las APIs y de DeepSeek, pero aún no los de Claude Code ni Codex (CLI); el ledger de `/cost` y `/budget` cuenta todos.
 
 ## Volver atrás
 

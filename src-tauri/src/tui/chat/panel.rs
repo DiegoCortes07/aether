@@ -851,11 +851,11 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         };
         self.note = Some(match on {
             None => format!(
-                "Herramientas nativas: {}. Solo Claude Code (CLI) las tiene por ahora; los demás motores siguen con el sobre JSON. /native on|off las cambia.",
+                "Herramientas nativas: {}. Las tienen Claude Code (CLI), Codex (CLI), la API de Anthropic, la API de OpenAI y DeepSeek; AGY y auto siguen con el sobre JSON. /native on|off las cambia.",
                 if engine.native_tools_enabled() { "activadas" } else { "apagadas" },
             ),
             Some(on) => match engine.set_native_tools_enabled(on) {
-                Ok(()) if on => "Herramientas nativas activadas: Claude Code llama a las herramientas de AETHER por MCP; los demás motores siguen con el sobre JSON. Las confirmaciones y AUTORIZO PELIGRO las sigues escribiendo tú en el chat.".to_owned(),
+                Ok(()) if on => "Herramientas nativas activadas: Claude Code, Codex, la API de Anthropic, la API de OpenAI y DeepSeek llaman a las herramientas de AETHER por MCP; AGY y auto siguen con el sobre JSON. Las confirmaciones y AUTORIZO PELIGRO las sigues escribiendo tú en el chat.".to_owned(),
                 Ok(()) => "Herramientas nativas apagadas: todos los motores usan el sobre JSON.".to_owned(),
                 Err(why) => why,
             },

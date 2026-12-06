@@ -155,6 +155,51 @@ real turn was never run for this task.
 
 **Model reported (Claude).** `modelUsage` can list auxiliary models and its keys come out alphabetically, so only a single entry names the model; with several, the model the turn was asked for (`--model`) is reported.
 
+## Native tools (`/native on`)
+
+With `/native on` (off by default; see [aether-native-tools.md](aether-native-tools.md)) a chat turn of `claude`, `openai`, `anthropic-api`, `openai-api` or `deepseek` lets the model call AETHER's tools itself over the turn's MCP bridge instead of writing them in the JSON envelope. `agy` and `auto` stay on the envelope (AGY until its ACP tool support is checked). Every call still reaches `Aether::dispatch_call`, the only gate. Model and effort are the ones the envelope would use for that engine. The envelope is the fallback: a native run that fails before its first tool call, or whose host never received `tools/list` (every MCP client lists at startup; a Codex bridge that failed to start raises no error), is answered by the envelope from the same inputs.
+
+### Claude Code (`assistant_claude_native.rs`)
+
+```
+claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages
+  --tools "" --restricted --strict-mcp-config --allowedTools mcp__aether
+  --disable-slash-commands --no-session-persistence --no-chrome --permission-mode dontAsk --permission-prompts none
+  --mcp-config <json file> --model <model> [--effort <effort>] --system-prompt-file <rules file>
+```
+
+The prompt goes through stdin as one stream-json message; the CLI starts `aether-tui --mcp-bridge --pipe <label> --token <token>` itself. Isolation, checked with real runs on `claude` 2.1.337: `--restricted` keeps `CLAUDE.md` (parent, cwd, `~/.claude`), project and user hooks, skills and user plugins out (init: 4 built-in plugins, 0 skills, 0 slash commands); the run without it loaded all of them. There is **no `--safe-mode`** (it disables MCP servers) and **no `--max-turns`** (the flag does not exist in 2.1.337): the runner counts the model's assistant messages and stops the CLI past `NATIVE_MAX_TURNS`, plus a wall clock of 180 s. Managed policy settings cannot be isolated.
+
+Fail-closed stream rules: the run fails with `tool_use` unless the init event reports the `aether` server `connected`, every listed tool starts with `mcp__aether__`, and no skill, slash command or non-built-in plugin is listed; an assistant message with a tool name outside `mcp__aether__*`, a `tool_result` or a `server_tool_use` block ends the run. Built-in tools are refused by the CLI itself, so `permission_denials` stays empty and the stream check is what fails the run. Lines over 1 MiB are a protocol error.
+
+### Codex CLI (`assistant_codex_native.rs`)
+
+```
+codex exec --sandbox read-only --ephemeral --ignore-user-config --ignore-rules --skip-git-repo-check -C <workspace> --json
+  --disable <each of DISABLED_FEATURES> -c web_search=disabled
+  -c mcp_servers.aether.command='<aether-tui>'
+  -c "mcp_servers.aether.args=['--mcp-bridge','--pipe','<label>','--token','<token>']"
+  -c mcp_servers.aether.startup_timeout_sec=30 -c mcp_servers.aether.tool_timeout_sec=<wall clock s>
+  -c mcp_servers.aether.default_tools_approval_mode=approve
+  [-c model_reasoning_effort=<effort>] [-m <model>] -
+```
+
+Values are single-quoted TOML literals because the `codex.cmd` shim of Windows cannot carry a double quote inside an argument. `--ignore-user-config` ignores `config.toml`, so the one MCP server can only come from this command line. `default_tools_approval_mode=approve` is scoped to the `aether` server: `codex exec` has nobody to ask, and the tools behind that server are guarded by `dispatch_call` (plan mode, policy, mediation, the user's confirmations in the chat); the read-only sandbox is not widened. `codex exec -` needs stdin closed after the prompt (`PersistentChild::close_stdin`). Codex has no `--max-turns` either: the runner counts the model's tool calls and stops the CLI past the limit.
+
+Fail-closed stream rules (the envelope's deny-by-default): only thread/turn events, reasoning, error notices, agent messages and `mcp_tool_call` items of the `aether` server are allowed; any other item type, any other server or an unknown event stops the CLI with `tool_use`. A turn with no answer is an error, never an empty reply.
+
+### Anthropic API, OpenAI API and DeepSeek (`assistant/native_api.rs`)
+
+There is no CLI to start the bridge relay, so AETHER is the MCP client: the runner connects to the engine's bridge with the turn's token, lists the tools (again before every request, so a plan-mode toggle shows), converts them to the provider's format and loops request → tool calls over the bridge → results until a reply has no calls. Endpoints: `https://api.anthropic.com/v1/messages` (Messages: `tool_use`/`tool_result`), `https://api.openai.com/v1/chat/completions` and DeepSeek's `/chat/completions` (`tool_calls`/`tool` messages). Key, endpoint, model and effort rules are the provider's own, taken from the provider the turn's snapshot built; DeepSeek is native only with an allowed base. A tool name the bridge did not list, a server-side tool or a non-function call ends the run with `tool_use` before anything is called.
+
+Accounting lands where the envelope's calls of the same engine land, once per answered request: `anthropic-api`/`openai-api` through `Metered` (usage log, `api_spend`, ledger row; the turn adds no row of its own), DeepSeek in its spend log and the usage log. The Claude and Codex CLIs have no per-call path, so the turn writes one ledger row.
+
+### Residual risks (reported by the workers)
+
+- **Codex**: the stream carries no proof that the bridge connected; this is now covered by the `tools/list` rule above (a run whose host never listed falls back to the envelope). Codex text arrives per message, not per token.
+- **OpenAI API**: the wire is not proven live; the stored key was rejected with HTTP 401, so only the scripted server tests cover it.
+- **DeepSeek**: thinking together with tools is not proven live.
+
 ## Usage and turn isolation
 
 Usage records successful, non-cancelled provider calls before AETHER validates the chat envelope. It keeps counts and time by configured model, never prompt text, answer text, or credentials. Unknown counts stay unknown; an explicit zero stays zero.

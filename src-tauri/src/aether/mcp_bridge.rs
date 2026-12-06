@@ -12,8 +12,6 @@
 //! side serves one connection at a time: a second client waits for the first to leave (Windows: `WaitNamedPipe` up to
 //! its connect deadline; Unix: the socket backlog) and is served afterwards. The host call never needs the engine's
 //! turn lock: it only gets an `Arc<dyn ToolHost + Send + Sync>`.
-// The engine wires `serve`, `new_token`, `new_label` and `mcp_config` in a later task of the feature.
-#![allow(dead_code)]
 use super::mcp_rpc::{self, ToolHost};
 use crate::observer::ipc::{self, IpcStream, LocalIpcEndpoint};
 use crate::observer::protocol::Session;

@@ -573,3 +573,38 @@ fn live_deepseek() {
     let provider: Arc<dyn crate::assistant::Provider> = Arc::new(crate::assistant_deepseek::DeepseekProvider::new(key, Arc::new(crate::assistant_deepseek::SpendLog::new())));
     live(Some(provider), "deepseek");
 }
+
+// ---- accounting: each answered request lands where the envelope's calls of the same engine land ----
+
+#[test]
+fn every_answered_request_goes_to_the_call_hook_once_and_a_failed_one_to_none() {
+    for wire in WIRES {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        let hook: CallHook = Arc::new(move |model: &str, usage: &Usage| sink.lock().unwrap().push((model.to_owned(), usage.input, usage.output)));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let bridge = Bridge::start(cancel.clone(), false);
+        let mock = Mock::new(wire, vec![ok(calls(wire, "", "call_1", "echo", &["{\"msg\":\"hola\"}"], 10, 3)), ok(says(wire, "Listo.", 20, 4))]);
+        let req = NativeRequest { system: "S", prompt: "P", mcp_config: bridge.config(), max_turns: 20, wall_clock: Duration::from_secs(20), model: None, effort: None };
+        runner(wire, &mock.url, None).with_call_hook(hook.clone()).run_native(&req, &cancel, &|_| {}).unwrap();
+        assert_eq!(*seen.lock().unwrap(), [(model(wire).to_owned(), Some(10), Some(3)), (model(wire).to_owned(), Some(20), Some(4))], "{wire:?}: one call per request, as the envelope counts calls");
+        seen.lock().unwrap().clear();
+        let failing = Mock::new(wire, vec![Step { status: 500, body: String::new(), delay: Duration::ZERO }]);
+        assert!(runner(wire, &failing.url, None).with_call_hook(hook).run_native(&req, &cancel, &|_| {}).is_err());
+        assert!(seen.lock().unwrap().is_empty(), "{wire:?}: a failed request is not counted");
+    }
+}
+
+#[test]
+fn deepseek_requests_land_in_its_spend_log_and_in_the_unified_usage_log_once_each() {
+    let spend = Arc::new(crate::assistant_deepseek::SpendLog::new());
+    let cancel = Arc::new(AtomicBool::new(false));
+    let bridge = Bridge::start(cancel.clone(), false);
+    let wire = Wire::Deepseek;
+    let mock = Mock::new(wire, vec![ok(calls(wire, "", "call_1", "echo", &["{\"msg\":\"hola\"}"], 10, 3)), ok(says(wire, "Listo.", 20, 4))]);
+    let req = NativeRequest { system: "S", prompt: "P", mcp_config: bridge.config(), max_turns: 20, wall_clock: Duration::from_secs(20), model: None, effort: None };
+    runner(wire, &mock.url, None).with_spend(spend.clone()).run_native(&req, &cancel, &|_| {}).unwrap();
+    assert_eq!(spend.since(0).calls, 2, "the legacy spend log, as the envelope's calls");
+    let rows = spend.usage_log().by_provider(0);
+    assert_eq!(rows.iter().map(|r| (r.provider.as_str(), r.model.as_str(), r.totals.calls)).collect::<Vec<_>>(), [("deepseek", "deepseek-flash", 2)], "the usage log the envelope also feeds");
+}

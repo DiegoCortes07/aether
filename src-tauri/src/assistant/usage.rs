@@ -192,6 +192,17 @@ impl Provider for Metered {
     fn with_model(&self, model: &str) -> Option<Arc<dyn Provider>> { self.inner.with_model(model).map(|p| self.rewrap(p)) }
     fn with_effort(&self, effort: &str) -> Option<Arc<dyn Provider>> { self.inner.with_effort(effort).map(|p| self.rewrap(p)) }
 
+    /// The inner provider's native runner, counting each answered request the way `account` counts an envelope call: once in
+    /// the log and once in the sink. A native turn therefore adds no row of its own for these engines (`record_native_run`).
+    fn native_runner(&self) -> Option<super::native_api::ApiNativeRunner> {
+        let (name, log, sink) = (self.inner.name(), self.log.clone(), self.sink.clone());
+        self.inner.native_runner().map(|runner| runner.with_call_hook(Arc::new(move |model: &str, usage: &Usage| {
+            let now = crate::deepseek_balance::now_ms();
+            log.record(name, model, now, *usage);
+            if let Some(sink) = &sink { sink(name, model, now, usage); }
+        })))
+    }
+
     fn run(&self, prompt: &str, stop: &AtomicBool, limits: &super::Limits) -> Result<ProviderReply, super::AssistantError> {
         let started = Instant::now();
         self.account(started, stop, self.inner.run(prompt, stop, limits))
@@ -425,5 +436,37 @@ mod tests {
         silent.run("p", &stop, &Limits::default()).unwrap();
         let rows = log.by_provider(0);
         assert_eq!((rows[0].totals.calls, rows[0].totals.reported, rows[0].totals.usage.input), (1, 0, None));
+    }
+
+    /// A provider with a native runner, like the API engines (the runner is never started here).
+    struct Api { model: String }
+    impl Provider for Api {
+        fn name(&self) -> &'static str { "api-fixture" }
+        fn model(&self) -> String { self.model.clone() }
+        fn readiness(&self) -> Result<(), String> { Ok(()) }
+        fn with_model(&self, model: &str) -> Option<Arc<dyn Provider>> { Some(Arc::new(Api { model: model.into() })) }
+        fn native_runner(&self) -> Option<crate::assistant::native_api::ApiNativeRunner> {
+            Some(crate::assistant::native_api::ApiNativeRunner::new(crate::assistant::native_api::Wire::OpenAi, Arc::new(|| None), "http://127.0.0.1:9/", &self.model, None))
+        }
+        fn run(&self, _: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> { Err(AssistantError::new("provider", "falló")) }
+    }
+
+    #[test]
+    fn a_metered_provider_forwards_its_native_runner_and_each_request_counts_once_in_the_log_and_the_sink() {
+        let (log, told) = (Arc::new(UsageLog::default()), Arc::new(Mutex::new(Vec::new())));
+        let sink: CallSink = { let told = told.clone(); Arc::new(move |p: &str, m: &str, _ts: u64, u: &Usage| told.lock().unwrap().push((p.to_owned(), m.to_owned(), u.input, u.output))) };
+        let p = Metered::wrap_with(Arc::new(Api { model: "m".into() }), log.clone(), sink);
+        // A provider rebuilt from it (`/model`, `/effort`) keeps the accounting.
+        let runner = p.with_model("m2").unwrap().native_runner().expect("the wrapper forwards the runner");
+        runner.report_call("m2", &usage(Some(100), Some(20), Some(40)));
+        runner.report_call("m2", &usage(Some(7), Some(1), None));
+        assert_eq!(*told.lock().unwrap(), [("api-fixture".to_owned(), "m2".to_owned(), Some(100), Some(20)), ("api-fixture".to_owned(), "m2".to_owned(), Some(7), Some(1))], "the sink hears each request once");
+        let rows = log.by_provider(0);
+        assert_eq!((rows.len(), rows[0].provider.as_str(), rows[0].model.as_str(), rows[0].totals.calls, rows[0].totals.usage.input), (1, "api-fixture", "m2", 2, Some(107)));
+        // Without a sink (no database) the log alone counts, and a provider with no native runner stays without one.
+        let log = Arc::new(UsageLog::default());
+        Metered::wrap(Arc::new(Api { model: "m".into() }), log.clone()).native_runner().unwrap().report_call("m", &usage(Some(1), Some(1), None));
+        assert_eq!(log.by_provider(0)[0].totals.calls, 1);
+        assert!(Metered::wrap(Arc::new(Canned { model: "m".into(), reply: None }), log).native_runner().is_none());
     }
 }
