@@ -103,24 +103,38 @@ fn an_mcp_call_is_allowed_only_for_the_aether_server_and_only_with_an_id() {
 }
 
 #[test]
-fn every_distinct_mcp_call_is_a_turn_and_the_one_past_the_limit_stops() {
-    let mut s = stream(); // max 2
-    // Started and completed of the same call are one turn.
-    for phase in ["started", "completed"] { assert!(matches!(s.feed(&call(phase, "c1", "aether")), Event::Ignore)); }
-    assert!(matches!(s.feed(&call("started", "c2", "aether")), Event::Ignore));
-    assert!(matches!(s.feed(&call("completed", "c2", "aether")), Event::Ignore));
-    let e = fail(s.feed(&call("started", "c3", "aether")));
+fn the_stream_has_no_turn_marker_so_the_budget_is_calls_per_turn_and_the_one_past_it_stops() {
+    // Codex emits no item between the calls of one model response and the next (live: three parallel calls and a fourth alone came as
+    // four started/completed pairs), so a turn cannot be counted: the limit is `max_turns` x CALLS_PER_TURN distinct calls.
+    assert_eq!(CALLS_PER_TURN, 3);
+    let mut s = stream(); // max 2 turns = 6 calls
+    for n in 0..6 {
+        let id = format!("c{n}");
+        // Started and completed of the same call are one call.
+        for phase in ["started", "completed"] { assert!(matches!(s.feed(&call(phase, &id, "aether")), Event::Ignore), "call {n} {phase}"); }
+    }
+    let e = fail(s.feed(&call("started", "c6", "aether")));
     assert_eq!(e.code, "max_turns");
     assert!(!e.message.is_empty());
-    // N is allowed, N+1 is not, for a limit of 1 and of 0.
+    // N x CALLS_PER_TURN is allowed, one more is not, for a limit of 1 and of 0.
     let mut one = Stream::new(1, "m");
-    assert!(matches!(one.feed(&call("started", "a", "aether")), Event::Ignore));
-    assert_eq!(fail(one.feed(&call("started", "b", "aether"))).code, "max_turns");
+    for id in ["a", "b", "c"] { assert!(matches!(one.feed(&call("started", id, "aether")), Event::Ignore)); }
+    assert_eq!(fail(one.feed(&call("started", "d", "aether"))).code, "max_turns");
     assert_eq!(fail(Stream::new(0, "m").feed(&call("started", "a", "aether"))).code, "max_turns");
-    // A foreign call is a violation before it is a count.
+    // A huge limit cannot overflow the budget.
+    let mut big = Stream::new(u32::MAX, "m");
+    assert!(matches!(big.feed(&call("started", "a", "aether")), Event::Ignore));
+    // Fail closed is unchanged: a foreign call is a violation before it is a count, at the budget or below it.
     let mut full = Stream::new(1, "m");
-    let _ = full.feed(&call("started", "a", "aether"));
-    assert_eq!(fail(full.feed(&call("started", "b", "other"))).code, "tool_use");
+    for id in ["a", "b", "c"] { let _ = full.feed(&call("started", id, "aether")); }
+    assert_eq!(fail(full.feed(&call("started", "d", "other"))).code, "tool_use");
+    // Messages and reasoning between calls neither count nor reset the budget.
+    let mut mixed = Stream::new(1, "m");
+    for id in ["a", "b", "c"] {
+        let _ = mixed.feed(&call("started", id, "aether"));
+        let _ = mixed.feed(&item("completed", json!({"id": format!("r{id}"), "type": "reasoning"})));
+    }
+    assert_eq!(fail(mixed.feed(&call("started", "d", "aether"))).code, "max_turns");
 }
 
 #[test]
@@ -447,7 +461,7 @@ fn the_wall_clock_is_the_overall_deadline() {
 
 #[test]
 fn more_tool_turns_than_the_limit_stop_the_cli_with_max_turns() {
-    let (runner, dir) = fake("tool('c1'); tool('c2'); tool('c3'); setTimeout(() => done(), 60000);");
+    let (runner, dir) = fake("tool('c1'); tool('c2'); tool('c3'); tool('c4'); tool('c5'); tool('c6'); tool('c7'); setTimeout(() => done(), 60000);");
     let (result, _) = run(&runner, &request(&config(), 2, Duration::from_secs(20)), &AtomicBool::new(false));
     assert_eq!(result.err().map(|e| e.code), Some("max_turns"));
     assert_gone(&dir);
@@ -554,4 +568,29 @@ fn live_codex_native_answers_through_a_real_bridge() {
     eprintln!("LIVE model: {} usage: {:?} answer chars: {}", answer.model, answer.usage, answer.text.chars().count());
     assert!(answer.text.contains("PINGUINO"), "the answer must include the word the tool returned");
     assert!(trace.iter().any(|t| t == "item.completed/mcp_tool_call/aether"), "the model called the aether tool");
+}
+
+#[test]
+#[ignore = "asks one real question to the user's own Codex session, through a real bridge; prints how its model turns show in the stream"]
+fn live_codex_native_turn_shape_with_parallel_calls() {
+    let host = crate::assistant::availability::Host::from_lookup(&|k| std::env::var_os(k));
+    let provider = crate::assistant_codex::OpenAiProvider::detect_with(&host);
+    let runner = provider.native_runner();
+    let exe = std::env::var_os("AETHER_EVAL_HOST_EXE").map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join("debug").join("aether-tui.exe"));
+    assert!(exe.is_file(), "build the terminal client first (cargo build --bin aether-tui) or set AETHER_EVAL_HOST_EXE: {}", exe.display());
+    let (label, token) = (crate::aether::mcp_bridge::new_label(), crate::aether::mcp_bridge::new_token());
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let bridge = crate::aether::mcp_bridge::serve(&label, &token, std::sync::Arc::new(EchoHost), stop.clone()).unwrap();
+    let req = NativeRequest {
+        system: "Eres un asistente breve. Solo puedes usar las herramientas MCP que ves.",
+        prompt: "Necesito la herramienta echo del servidor aether tres veces. Haz las tres llamadas a la vez, en paralelo, en un mismo paso. Cuando vuelvan, haz una cuarta llamada a echo sola. Luego responde en una frase.",
+        mcp_config: crate::aether::mcp_bridge::mcp_config(&exe, &label, &token),
+        max_turns: 30, wall_clock: Duration::from_secs(180), model: None, effort: None,
+    };
+    let (result, _) = run(&runner, &req, &AtomicBool::new(false));
+    stop.store(true, Ordering::SeqCst);
+    let _ = bridge.join();
+    eprintln!("LIVE events: {:?}", runner.trace.lock().unwrap().clone());
+    result.unwrap_or_else(|e| panic!("LIVE failed: {}", show(&e)));
 }

@@ -9,7 +9,8 @@
 //! Every override value is a TOML literal string in single quotes: the `codex.cmd` shim of Windows cannot carry a double quote inside
 //! an argument, and a literal string needs no escaping. The stream is read by `Stream`, a pure state machine fed line by line that
 //! denies by default (the envelope's `parse_stream` rule): anything but messages, reasoning, error notices and calls to the `aether`
-//! server stops the CLI. Codex has no `--max-turns`: the runner counts the model's tool calls and stops the CLI past the limit.
+//! server stops the CLI. Codex has no `--max-turns` and its stream has no turn marker (see `CALLS_PER_TURN`): the runner counts the model's tool calls against
+//! `max_turns` x `CALLS_PER_TURN` and stops the CLI past that budget.
 use crate::aether::mcp_rpc::SERVER_NAME;
 use crate::aether::native_turn::{NativeAnswer, NativeRequest, NativeRunner};
 use crate::assistant::{valid_model, AssistantError};
@@ -28,6 +29,14 @@ use std::{path::Path, sync::Mutex};
 
 /// A stream line longer than this is a protocol error, not something to keep reading.
 pub(crate) const MAX_LINE: usize = 1 << 20;
+/// Tool calls the budget allows per `max_turns` unit. The other runners count model messages, but `codex exec --json` shows no
+/// boundary between the model's responses: the calls of one response and of the next are plain started/completed pairs (measured live:
+/// three parallel calls and a fourth alone, no reasoning or message item between any of them), so a turn cannot be told from a call.
+/// Counting every call against `max_turns` left Codex far below the others (22-24 calls lost answers at 20). The envelope runs at most
+/// 3 reads per step (`BUDGETED_CALLS_PER_STEP`; 6 calls at most): 3 keeps that read budget (20 turns = 60 calls, more than twice the
+/// 24 an answer ever needed) and still stops a loop (one answer repeated the same tool 18 times; one run made 79 `session_list`
+/// calls); the wall clock bounds the rest.
+const CALLS_PER_TURN: u64 = 3;
 /// How often the run looks at the cancel flag and the clock while the model works.
 const POLL: Duration = Duration::from_millis(100);
 /// How long Codex waits for the bridge to answer `initialize` (its own default is 10 s; the relay starts an executable).
@@ -121,11 +130,11 @@ impl Stream {
         Event::Text(format!("{separator}{new}"))
     }
 
-    /// A call is allowed only to the `aether` server, and counts as one of the model's turns.
+    /// A call is allowed only to the `aether` server, and counts against the budget of `max_turns` x `CALLS_PER_TURN`.
     fn call(&mut self, item: &Value) -> Event {
         let (Some(SERVER_NAME), Some(id)) = (item["server"].as_str(), item["id"].as_str()) else { return Event::Fail(tool_use()) };
         self.calls.insert(id.to_owned());
-        if self.calls.len() as u64 > u64::from(self.max_turns) {
+        if self.calls.len() as u64 > u64::from(self.max_turns) * CALLS_PER_TURN {
             return Event::Fail(AssistantError::new("max_turns", "Codex llegó al límite de pasos de la consulta"));
         }
         Event::Ignore
