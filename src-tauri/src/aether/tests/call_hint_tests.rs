@@ -80,7 +80,8 @@ fn the_envelope_loop_tallies_the_calls_it_skipped_by_reason_without_changing_wha
     let r = rig(&[r#"{"say":"Respuesta."}"#], none());
     claude_session(&r, "tally-main");
     r.on_the_claude_code_engine();
-    let page = |id: &str, k: usize| json!({"say": "Leo.", "calls": [{"tool": "session_read", "args": {"source": "claude", "sessionId": id, "view": "text", "at": k}}]}).to_string();
+    // Loose pages (no `at`): the brake stops the 4th; reads of index rows with `at` have a higher cap.
+    let page = |id: &str, k: usize| json!({"say": "Leo.", "calls": [{"tool": "session_read", "args": {"source": "claude", "sessionId": id, "view": "text", "fromTs": format!("2026-11-24T00:{k:02}:00Z")}}]}).to_string();
     let mut replies: Vec<String> = (0..4).map(|k| page("tally-main", k)).collect();
     replies.extend([page("ghost-session", 0), page("ghost-session", 1), r#"{"say":"Respuesta."}"#.to_owned()]);
     *r.seq.replies.lock().unwrap() = replies.into_iter().collect();

@@ -7798,3 +7798,22 @@ fn one_known_session_build_finds_every_one_of_150_claude_sessions() {
     assert!(missing.is_empty(), "{} of 150 missing, first {:?}", missing.len(), missing.first());
 }
 
+
+#[test]
+fn one_session_can_give_eight_whole_entries_to_a_large_budget_engine_through_the_page_brake() {
+    // The page brake lets an audit read eight targeted entries of one session; the budget path still keeps every one whole.
+    let r = rig(&[r#"{"say":"unused"}"#], none());
+    session_of_entries(&r, CLAUDE_AUDITED, 8);
+    let read = |k: usize| serde_json::json!({"say": format!("Leo la entrada {k}."), "calls": [{"tool": "session_read", "args": {"source": "claude", "sessionId": CLAUDE_AUDITED, "view": "text", "at": k, "pageChars": 16000}}]}).to_string();
+    let mut replies: VecDeque<String> = (0..8).map(read).collect();
+    replies.push_back(r#"{"say":"Esto es lo que leí."}"#.to_owned());
+    let api = Arc::new(Seq { replies: Mutex::new(replies), prompts: Mutex::new(vec![]) });
+    r.aether.assistant.set_api(crate::assistant::api::Engine::OpenAi, Arc::new(ApiSeq(api.clone())));
+    r.aether.assistant.set_engine("openai-api", true, 1).unwrap();
+    let reply = r.aether.say("lee las ocho entradas de esa sesión").unwrap().reply;
+    let last = api.prompts.lock().unwrap().last().unwrap().clone();
+    let results = &last[last.rfind("<tool_results>\n").unwrap()..last.rfind("</tool_results>").unwrap()];
+    for k in 0..8 { assert!(results.contains(&format!("[{}.1] session_read", k + 1)) && results.contains(&format!("MARK-{k} ")), "read {k} reached the model"); }
+    assert!(!results.contains("not run") && !results.contains("older result shortened") && !results.contains("tool results omitted"), "nothing was skipped or cut: {} bytes", results.len());
+    assert!(!reply.contains("Límite:"), "{reply}");
+}

@@ -1758,13 +1758,13 @@ fn claude_session(r: &Rig, id: &str, actor: Option<&str>, entries: usize) {
         std::fs::write(sub.join(format!("agent-{actor}.jsonl")), text("SUB", 3)).unwrap();
     }
 }
-fn text_at(id: &str, actor: Option<&str>, k: usize) -> Value {
-    let mut args = json!({"source": "claude", "sessionId": id, "view": "text", "at": k});
+fn loose_at(id: &str, actor: Option<&str>, k: usize) -> Value {
+    let mut args = json!({"source": "claude", "sessionId": id, "view": "text", "fromTs": format!("2026-11-24T00:{k:02}:00Z")});
     if let Some(actor) = actor { args["actorId"] = json!(actor); }
     args
 }
 fn skip_text(id: &str) -> String {
-    format!("session_read -> not run: 3 pages of session {id} were already read this turn; use \"view\":\"index\" with \"kinds\", or \"query\", or answer with what you have.")
+    format!("session_read -> not run: the page limit of session {id} was reached this turn (3 loose pages or 8 entries read with \"at\"); use \"view\":\"index\" with \"kinds\", or \"query\", or answer with what you have.")
 }
 fn run_calls(r: &Rig, calls: Vec<(&'static str, Value)>) -> Vec<(String, bool)> {
     let out = Arc::new(Mutex::new(Vec::new()));
@@ -1783,8 +1783,8 @@ fn the_fourth_plain_page_of_a_session_is_not_run_but_its_index_and_its_search_st
     let r = rig(true);
     claude_session(&r, MAIN, None, 8);
     let out = run_calls(&r, vec![
-        ("session_read", text_at(MAIN, None, 0)), ("session_read", text_at(MAIN, None, 1)), ("session_read", text_at(MAIN, None, 2)),
-        ("session_read", text_at(MAIN, None, 3)),
+        ("session_read", loose_at(MAIN, None, 0)), ("session_read", loose_at(MAIN, None, 1)), ("session_read", loose_at(MAIN, None, 2)),
+        ("session_read", loose_at(MAIN, None, 3)),
         ("session_read", json!({"source": "claude", "sessionId": MAIN, "view": "index"})),
         ("session_read", json!({"source": "claude", "sessionId": MAIN, "query": "MARK-5"})),
     ]);
@@ -1801,12 +1801,12 @@ fn another_session_and_a_subagent_of_the_same_id_are_counted_on_their_own() {
     claude_session(&r, MAIN, Some("a1"), 8);
     claude_session(&r, OTHER_SESSION, None, 8);
     let out = run_calls(&r, vec![
-        ("session_read", text_at(MAIN, None, 0)), ("session_read", text_at(MAIN, None, 1)), ("session_read", text_at(MAIN, None, 2)),
-        ("session_read", text_at(OTHER_SESSION, None, 0)), ("session_read", text_at(OTHER_SESSION, None, 1)),
-        ("session_read", text_at(MAIN, Some("a1"), 0)), ("session_read", text_at(MAIN, Some("a1"), 1)), ("session_read", text_at(MAIN, Some("a1"), 2)),
-        ("session_read", text_at(MAIN, Some("a1"), 3)),
-        ("session_read", text_at(OTHER_SESSION, None, 2)),
-        ("session_read", text_at(OTHER_SESSION, None, 3)),
+        ("session_read", loose_at(MAIN, None, 0)), ("session_read", loose_at(MAIN, None, 1)), ("session_read", loose_at(MAIN, None, 2)),
+        ("session_read", loose_at(OTHER_SESSION, None, 0)), ("session_read", loose_at(OTHER_SESSION, None, 1)),
+        ("session_read", loose_at(MAIN, Some("a1"), 0)), ("session_read", loose_at(MAIN, Some("a1"), 1)), ("session_read", loose_at(MAIN, Some("a1"), 2)),
+        ("session_read", loose_at(MAIN, Some("a1"), 3)),
+        ("session_read", loose_at(OTHER_SESSION, None, 2)),
+        ("session_read", loose_at(OTHER_SESSION, None, 3)),
     ]);
     let skipped: Vec<usize> = out.iter().enumerate().filter(|(_, (text, _))| text.contains("not run")).map(|(i, _)| i).collect();
     assert_eq!(skipped, [8, 10], "the subagent's fourth and the other session's fourth, nothing else: {out:?}");
@@ -1823,8 +1823,8 @@ fn a_page_skipped_by_the_brake_counts_toward_the_answer_now_line_and_an_acting_c
     let sink = seen.clone();
     let id = MAIN;
     let fake = Fake::new(move |mcp, cancel, _| {
-        for k in 0..3 { mcp.call("session_read", text_at(id, None, k)); }
-        for k in 3..6 { sink.lock().unwrap().push(mcp.call("session_read", text_at(id, None, k)).0); }
+        for k in 0..3 { mcp.call("session_read", loose_at(id, None, k)); }
+        for k in 3..6 { sink.lock().unwrap().push(mcp.call("session_read", loose_at(id, None, k)).0); }
         let (text, _) = mcp.call("create_project", args.clone());
         assert!(text.contains("preguntó al usuario"), "{text}");
         Err(wait_for_cancel(cancel))
@@ -1878,8 +1878,8 @@ fn the_native_host_tallies_the_calls_it_skipped_by_reason() {
     assert_eq!(r.aether.take_skips(), SkipTally::default());
     let ghost = json!({"source": "claude", "sessionId": "ghost-session", "view": "index"});
     run_calls(&r, vec![
-        ("session_read", text_at(MAIN, None, 0)), ("session_read", text_at(MAIN, None, 1)), ("session_read", text_at(MAIN, None, 2)),
-        ("session_read", text_at(MAIN, None, 3)), ("session_read", text_at(MAIN, None, 4)),
+        ("session_read", loose_at(MAIN, None, 0)), ("session_read", loose_at(MAIN, None, 1)), ("session_read", loose_at(MAIN, None, 2)),
+        ("session_read", loose_at(MAIN, None, 3)), ("session_read", loose_at(MAIN, None, 4)),
         ("session_read", ghost.clone()), ("session_read", ghost),
     ]);
     assert_eq!(r.aether.take_skips(), SkipTally { page_brake: 2, missing_session: 1, already_read: 0, failed_git: 0 });
@@ -1889,8 +1889,56 @@ fn the_native_host_tallies_the_calls_it_skipped_by_reason() {
 fn the_tool_start_of_a_native_read_carries_the_reading_shape_and_never_the_id() {
     let r = rig(true);
     claude_session(&r, MAIN, None, 8);
-    run_calls(&r, vec![("session_read", text_at(MAIN, None, 2)), ("session_list", json!({"source": "claude", "query": "palabra", "limit": 5}))]);
+    run_calls(&r, vec![("session_read", entry_at(MAIN, 2)), ("session_list", json!({"source": "claude", "query": "palabra", "limit": 5}))]);
     let starts: Vec<String> = r.events().iter().filter_map(|e| if let AetherEvent::ToolStart { tool, summary } = e { Some(format!("{tool}: {summary}")) } else { None }).collect();
     let tag = &crate::assistant::fnv_hex(MAIN)[..6];
     assert_eq!(starts, [format!("session_read: claude #{tag} at=2"), "session_list: claude limit=5 query".to_owned()]);
+}
+
+fn entry_at(id: &str, k: usize) -> Value { json!({"source": "claude", "sessionId": id, "view": "text", "at": k}) }
+fn with_source(mut args: Value, source: Option<&str>) -> Value {
+    match source { Some(source) => args["source"] = json!(source), None => { args.as_object_mut().unwrap().remove("source"); } }
+    args
+}
+
+#[test]
+fn an_audit_reads_eight_targeted_entries_after_the_index_and_the_ninth_is_skipped_while_loose_pages_stop_at_the_fourth() {
+    let r = rig(true);
+    claude_session(&r, MAIN, None, 12);
+    let mut calls = vec![("session_read", json!({"source": "claude", "sessionId": MAIN, "view": "index"}))];
+    calls.extend((0..9).map(|k| ("session_read", entry_at(MAIN, k))));
+    let out = run_calls(&r, calls);
+    assert!(out[..9].iter().all(|(text, _)| !text.contains("not run")), "{out:?}");
+    assert_eq!(out[9], (skip_text(MAIN), false));
+    let r = rig(true);
+    claude_session(&r, MAIN, None, 12);
+    let tail = json!({"source": "claude", "sessionId": MAIN, "tail": true});
+    let out = run_calls(&r, vec![("session_read", tail), ("session_read", loose_at(MAIN, None, 1)), ("session_read", loose_at(MAIN, None, 2)), ("session_read", loose_at(MAIN, None, 3))]);
+    assert!(out[..3].iter().all(|(text, _)| !text.contains("not run")), "{out:?}");
+    assert_eq!(out[3], (skip_text(MAIN), false), "a tail and two more loose pages are the three: the fourth stops");
+}
+
+#[test]
+fn the_brake_counts_one_session_whatever_source_prefix_or_alias_the_model_names_and_a_repeat_is_free() {
+    let r = rig(true);
+    claude_session(&r, MAIN, None, 8);
+    let out = run_calls(&r, vec![
+        ("session_read", with_source(loose_at(MAIN, None, 0), None)),
+        ("session_read", with_source(loose_at(MAIN, None, 1), Some("gentle-shell"))),
+        ("session_read", with_source(loose_at(MAIN, None, 2), Some("pi"))),
+        ("session_read", loose_at(MAIN, None, 3)),
+    ]);
+    assert!(out[..3].iter().all(|(text, _)| !text.contains("not run")), "{out:?}");
+    assert_eq!(out[3], (skip_text(MAIN), false), "omitted source, gentle-shell, pi and claude are one count");
+    let r = rig(true);
+    claude_session(&r, MAIN, None, 8);
+    let prefixed = |k: usize| { let mut a = loose_at(MAIN, None, k); a["sessionId"] = json!(format!("agy:{MAIN}")); a };
+    let out = run_calls(&r, vec![("session_read", loose_at(MAIN, None, 0)), ("session_read", prefixed(1)), ("session_read", loose_at(MAIN, None, 2)), ("session_read", prefixed(3))]);
+    assert_eq!(out[3], (skip_text(MAIN), false), "agy:ID and ID share one count");
+    let r = rig(true);
+    claude_session(&r, MAIN, None, 8);
+    let out = run_calls(&r, vec![("session_read", loose_at(MAIN, None, 0)), ("session_read", loose_at(MAIN, None, 0)), ("session_read", loose_at(MAIN, None, 1)), ("session_read", loose_at(MAIN, None, 2)), ("session_read", loose_at(MAIN, None, 3))]);
+    assert!(out[1].0.contains("already read"), "{:?}", out[1]);
+    assert!(!out[3].0.contains("not run"), "the repeat did not use a page of the cap: {:?}", out[3]);
+    assert_eq!(out[4], (skip_text(MAIN), false));
 }

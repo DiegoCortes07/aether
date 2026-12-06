@@ -247,7 +247,7 @@ fn the_plain_session_list_example_comes_first_and_the_native_schema_still_lists_
 fn native_ids_are_found_with_that_sources_list_and_the_audit_never_pages_from_the_start() {
     for rules in [RULES.to_owned(), turn_rules()] {
         assert!(rules.contains("that source's session_list") && rules.contains("not the Pi list"), "native ids are found with that source's session_list");
-        assert!(rules.contains("never page it from its start, even an id World gave"), "the audit bullet covers ids that come from World");
+        assert!(rules.contains("never page a claude, codex or pi session from its start, even an id World gave"), "the audit bullet covers ids that come from World");
     }
     let tools = tools_for(false, "");
     let read = tools.iter().find(|t| t["name"] == "session_read").unwrap()["description"].as_str().unwrap().to_owned();
