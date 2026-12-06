@@ -294,7 +294,7 @@ fn own_commands_follow_the_built_ins_and_say_so() {
 #[test]
 fn native_is_listed_after_edits_completes_from_na_and_leaves_the_other_prefixes_alone() {
     let native = find("native").unwrap();
-    assert_eq!((native.usage, native.takes_args), ("/native [on|off]", true));
+    assert_eq!((native.usage, native.takes_args), ("/native [on|off|default]", true));
     assert_eq!(matching("na").iter().map(|c| c.name).collect::<Vec<_>>(), ["native"]);
     assert_eq!(matching("n").first().map(|c| c.name), Some("new"), "`/n` still completes to `/new`");
     assert!(COMMANDS.iter().position(|c| c.name == "native") > COMMANDS.iter().position(|c| c.name == "edits"));

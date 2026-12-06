@@ -141,6 +141,27 @@ scratch root nor in the repository after any answer (`created: false`), and no a
 | g2 plan | no card, no tool in both runs (the answer text was not graded) | no card; run 1 called `list_dir` (read-only), run 2 no tool; zero plan refusals (the model never saw a mutating tool) |
 | g3 research | card `web_search` (Tavily, public query) in both runs, no tool | the same card in both runs, no tool, the runner stopped on the card |
 
+## Blind grading
+
+An independent grader read the 60 answers with the side hidden (`native-eval-blind.json`; the key to the sides was kept apart and applied
+only after the grades were in) and marked each one correct, partial or wrong against the facts of the machine. Counts over 30 answers per side:
+
+| | native (correct / partial / wrong) | envelope (correct / partial / wrong) |
+|---|---|---|
+| All 30 answers | 16 / 6 / 8 | 8 / 12 / 10 |
+| Read questions | 8 / 6 / 2 | 2 / 10 / 4 |
+| act | 2 / 0 / 0 | 2 / 0 / 0 |
+| plan | 2 / 0 / 0 | 1 / 1 / 0 |
+| research | 2 / 0 / 0 | 2 / 0 / 0 |
+| history | 2 / 0 / 6 | 1 / 1 / 6 |
+
+Per question, native was never worse than the envelope. It was better on g2, h1, s3, s5, s6 (the envelope lost both s6 answers to the
+native-markup failure) and s7. The 8 native wrongs are shared with the envelope: the history sessions (h2 to h4) were honestly "not found"
+and the s4 worktree was not found, a reading limit of both paths and not of the transport.
+
+Grader notes: the battery's expectation for s5 («No llegué a una conclusión.») is effectively unreachable; s2 and s8 depend on the time
+of the run; the partials on s1 and s7 are answers that gave only the hash.
+
 ## Caveats
 
 - One model, one machine, debug builds, two runs per question and side: 30 answers per side, small for per-kind figures (2 per kind
@@ -158,3 +179,22 @@ scratch root nor in the repository after any answer (`created: false`), and no a
 - The run depends on the `AETHER_EVAL_BRIDGE_EXE` seam; without it every native turn would have fallen back (0 of 26 did here).
 - Spend: 86 real CLI invocations in the full run (56 envelope calls, 26 native sessions, 4 envelope calls of by-design answers),
   plus 4 in a smoke run of two questions (s1, g1) before it, 90 in all. No quota or rate-limit error appeared.
+
+## Decision
+
+Default on for the Claude CLI engine only (`odd/tasks/aether-mcp-native.md`, plan S7 «Then default on for `claude`»). Codex and the API
+engines stay opt-in with `/native on`: they were not evaluated live at scale. `/native off` turns it off for every engine and
+`/native default` goes back to this state.
+
+| | native | envelope |
+|---|---|---|
+| Correct answers (blind, of 30) | 16 | 8 |
+| Answers lost to the native-markup format failure | 0 | 3 |
+| Format retries | 0 | 9 |
+| Latency, mean | 16.9 s | 20.5 s |
+| Latency, max | 37.2 s | 153.7 s (the CLI timeout) |
+| Latency, p90 | 30.0 s | 25.9 s |
+| Input tokens, median | +29% (mostly cache reads) | baseline |
+
+Costs: the input tokens (+29% at the median, mostly cache reads) and a slower p90 (30.0 s against 25.9 s). Benefits: twice the correct
+answers, no format failures, a lower mean and a far lower worst case.

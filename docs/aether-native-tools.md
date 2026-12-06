@@ -1,6 +1,6 @@
 # Herramientas nativas de AETHER por MCP
 
-Con `/native on`, un turno del chat que responde Claude Code (CLI), Codex (CLI), la API de Anthropic, la API de OpenAI o DeepSeek deja de escribir las llamadas a herramientas en el sobre JSON y las hace como llamadas nativas a un servidor MCP que corre dentro de AETHER. Está **apagado por defecto**.
+Un turno del chat que responde Claude Code (CLI), Codex (CLI), la API de Anthropic, la API de OpenAI o DeepSeek puede dejar de escribir las llamadas a herramientas en el sobre JSON y hacerlas como llamadas nativas a un servidor MCP que corre dentro de AETHER. **Por defecto está activo solo para Claude Code (CLI)**; `/native on` lo extiende a todos esos motores y `/native off` lo apaga en todos.
 
 ## Qué cambia: el transporte
 
@@ -36,15 +36,28 @@ El motor se elige explícitamente en `/provider`. El modelo y el esfuerzo son lo
 
 ## Cómo activarlo
 
+El ajuste `native_tools` tiene tres estados:
+
+| Estado | Cómo se llega | Motores con herramientas nativas |
+|---|---|---|
+| Por defecto (sin elegir) | nunca ejecutaste `/native`, o `/native default` | solo `claude` (Claude Code CLI), elegido de forma explícita; el resto sigue con el sobre JSON |
+| Activado | `/native on` | Claude Code CLI, Codex CLI, API de Anthropic, API de OpenAI y DeepSeek |
+| Apagado | `/native off` | ninguno, Claude incluido |
+
+AGY y `auto` siguen con el sobre JSON en los tres estados. Una instalación que ya tenía `on` u `off` guardado conserva ese valor como elección explícita; una que nunca ejecutó `/native` pasa a usar Claude Code de forma nativa.
+
 ```
-/native          estado: si está activado y qué motores tienen herramientas nativas
-/native on       activar (desde el siguiente turno)
-/native off      volver al sobre JSON
+/native          estado, en palabras, y qué motores cubre
+/native on       todos los motores con herramientas nativas (desde el siguiente turno)
+/native off      ningún motor: todo vuelve al sobre JSON
+/native default  olvida la elección: nativo solo para Claude Code
 ```
 
-Además de `on` y `off`, el comando acepta los alias del analizador: `si`, `sí`, `activar` (activan) y `no`, `desactivar` (desactivan).
+Además de `on` y `off`, el comando acepta los alias del analizador: `si`, `sí`, `activar` (activan) y `no`, `desactivar` (desactivan); `defecto` equivale a `default`.
 
-El ajuste se guarda; sobrevive a reiniciar. `/native` sin argumento dice si está activado, qué motores tienen herramientas nativas (Claude Code CLI, Codex CLI, API de Anthropic, API de OpenAI y DeepSeek) y que AGY y `auto` siguen con el sobre JSON.
+El ajuste se guarda; sobrevive a reiniciar, y cada cambio (también `default`) deja su fila `native_tools` en la auditoría. `/native` sin argumento dice el estado («por defecto: activo solo para Claude CLI» cuando no se ha elegido) y qué motores cubre.
+
+**Por qué Claude va activo por defecto:** en la evaluación en vivo con corrección a ciegas respondió bien 16 de 30 respuestas frente a 8 del sobre y no perdió ninguna por fallos de formato (detalle en [perf/aether-native-eval.md](perf/aether-native-eval.md)). **Por qué los demás siguen opcionales:** Codex y las APIs aún no se han evaluado en vivo a escala; se activan con `/native on` bajo tu decisión. Para volver atrás, `/native off`.
 
 ## Límites
 
@@ -57,4 +70,4 @@ El ajuste se guarda; sobrevive a reiniciar. `/native` sin argumento dice si est�
 
 ## Volver atrás
 
-`/native off`. El camino del sobre JSON no cambió: con el ajuste apagado el turno, el prompt y las pruebas del sobre son los de siempre.
+`/native off` (apaga todos los motores, Claude incluido; `/native default` devuelve el estado por defecto). El camino del sobre JSON no cambió: con el ajuste apagado el turno, el prompt y las pruebas del sobre son los de siempre.

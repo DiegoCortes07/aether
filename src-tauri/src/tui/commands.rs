@@ -119,7 +119,7 @@ pub(crate) const COMMANDS: [Command; 69] = [
     Command { name: "hidden", usage: "/hidden", about: "lista los agentes ocultos", takes_args: false },
     Command { name: "tools", usage: "/tools", about: "muestra las herramientas registradas en el turno actual (con /edits on)", takes_args: false },
     Command { name: "edits", usage: "/edits on|off", about: "activa o apaga las ediciones micro de AETHER (apagado por defecto)", takes_args: true },
-    Command { name: "native", usage: "/native [on|off]", about: "herramientas nativas por MCP en Claude Code (apagado por defecto)", takes_args: true },
+    Command { name: "native", usage: "/native [on|off|default]", about: "herramientas nativas por MCP (por defecto solo en Claude Code)", takes_args: true },
     Command { name: "autonomy", usage: "/autonomy [preset|set|stop] [--project <ruta>]", about: "estado y control de la autonomía; stop la apaga al instante", takes_args: true },
     Command { name: "budget", usage: "/budget [set|clear] <ámbito> [valor]", about: "consumo hoy y semana; set/clear fijan topes (global, project, mission)", takes_args: true },
     Command { name: "mcp", usage: "/mcp [enable|disable|restart <nombre>]", about: "servidores MCP: estado y herramientas; enable, disable o restart un servidor", takes_args: true },

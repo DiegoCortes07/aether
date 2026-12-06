@@ -442,32 +442,51 @@ pub(super) struct NativeTurn<'a> {
 }
 
 impl Aether {
-    /// Whether native tools are on (`/native`). A read of one saved value; off without memory.
+    /// What `/native` saved: `None` while the user never chose (native for the Claude CLI only), `Some(true)` for `on` (every
+    /// engine with native tools), `Some(false)` for `off`. A read of one saved value; unchosen without memory.
+    pub fn native_tools_choice(&self) -> Option<bool> {
+        self.assistant.memory().and_then(|m| m.native_tools_choice())
+    }
+
+    /// Whether the user turned native tools on for every engine (`/native on`). The unchosen default is not that.
     pub fn native_tools_enabled(&self) -> bool {
-        self.assistant.memory().is_some_and(|m| m.native_tools())
+        self.native_tools_choice() == Some(true)
     }
 
-    /// `/native on|off`: saves the setting (audited like every change). It applies from the next turn.
-    pub fn set_native_tools_enabled(&self, on: bool) -> Result<(), String> {
+    /// `/native on|off|default`: saves the choice (`None` forgets it; audited like every change). It applies from the next turn.
+    pub fn set_native_tools_choice(&self, choice: Option<bool>) -> Result<(), String> {
         let Some(memory) = self.assistant.memory() else { return Err("no hay memoria disponible para guardar /native".to_owned()) };
-        memory.set_native_tools(on, crate::collector::now_ms())
+        memory.set_native_tools_choice(choice, crate::collector::now_ms())
     }
 
-    /// Whether the turn is answered natively: the setting is on and nothing makes this a turn the envelope must keep. A
+    /// `/native on` or `/native off`.
+    pub fn set_native_tools_enabled(&self, on: bool) -> Result<(), String> {
+        self.set_native_tools_choice(Some(on))
+    }
+
+    /// Whether the saved choice covers this engine: `on` covers all, `off` none, and while the user never chose only the
+    /// explicit `claude` engine. Which engines have native tools at all is `native_engine`'s call.
+    fn native_covers(&self, engine: &str) -> bool {
+        self.native_tools_choice().unwrap_or(engine == "claude")
+    }
+
+    /// Whether the turn is answered natively: the setting covers the chosen engine and nothing makes this a turn the envelope must keep. A
     /// failed-check continuation (`delegation_only`), a seeded follow-up (`continuing`), an explicit web-research request
     /// (its confirmation card is opened by the envelope loop) and a question the prefetch already answers
     /// (`synthesis_only`, one call) never are. `typed_research` is every typed message, not only research ones
     /// (`say_scoped`), so only a request that names a public topic (`research::topic`) keeps the envelope.
     pub(super) fn native_applies(&self, delegation_only: Option<&Path>, continuing: bool, typed_research: Option<&str>, synthesis_only: bool) -> bool {
         let research = typed_research.is_some_and(|typed| super::research::topic(typed.trim().trim_matches(['¿', '?', '¡', '!']).trim()).is_some());
-        delegation_only.is_none() && !continuing && !research && !synthesis_only && self.engine().is_some() && self.native_tools_enabled()
+        delegation_only.is_none() && !continuing && !research && !synthesis_only && self.engine().is_some() && self.native_covers(&self.assistant.engine_settings().engine)
     }
 
     /// The runner of the engine this turn is bound to, when that engine has native tools (S6): the Claude and Codex CLIs, and
     /// the `anthropic-api`, `openai-api` and `deepseek` APIs, chosen explicitly. `agy`, `auto` and anything else keep the
     /// envelope. Model and effort are the ones the envelope would use for that engine.
     fn native_engine(&self, snapshot: &crate::assistant::engine::EngineSnapshot) -> Option<NativeEngine> {
-        let id: &'static str = match self.assistant.engine_settings().engine.as_str() {
+        let chosen = self.assistant.engine_settings().engine;
+        if !self.native_covers(&chosen) { return None; }
+        let id: &'static str = match chosen.as_str() {
             "claude" => "claude",
             "openai" => "openai",
             "anthropic-api" => "anthropic-api",

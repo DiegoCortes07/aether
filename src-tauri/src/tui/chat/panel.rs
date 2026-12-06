@@ -293,10 +293,11 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
     fn mcp_shutdown(&self) {}
     /// Enables or disables bounded micro-edits (`/edits on|off`).
     fn set_edits_enabled(&self, _on: bool) -> Result<(), String> { Err(NO_DIRECT.to_owned()) }
-    /// Whether the model's tools travel as native calls over MCP (`/native`); off by default.
-    fn native_tools_enabled(&self) -> bool { false }
-    /// Turns native tools on or off (`/native on|off`).
-    fn set_native_tools_enabled(&self, _on: bool) -> Result<(), String> { Err(NO_DIRECT.to_owned()) }
+    /// What `/native` saved: `None` while never chosen (native tools for the Claude CLI only), `Some(true)` for `on` (every
+    /// engine with them), `Some(false)` for `off`.
+    fn native_tools_choice(&self) -> Option<bool> { None }
+    /// `/native on|off|default` (`None` forgets the choice).
+    fn set_native_tools_choice(&self, _choice: Option<bool>) -> Result<(), String> { Err(NO_DIRECT.to_owned()) }
     /// Concise autonomy line for `/status` when `/edits` is active; `None` when off.
     fn autonomy_status_line(&self, _session: Option<&str>, _terminals: &[crate::terminal::protocol::SessionInfo]) -> Option<String> { None }
 }
@@ -387,8 +388,8 @@ impl Engine for aether::Aether {
     fn set_edits_enabled(&self, on: bool) -> Result<(), String> {
         aether::Aether::set_edits_enabled(self, on).map(drop)
     }
-    fn native_tools_enabled(&self) -> bool { aether::Aether::native_tools_enabled(self) }
-    fn set_native_tools_enabled(&self, on: bool) -> Result<(), String> { aether::Aether::set_native_tools_enabled(self, on) }
+    fn native_tools_choice(&self) -> Option<bool> { aether::Aether::native_tools_choice(self) }
+    fn set_native_tools_choice(&self, choice: Option<bool>) -> Result<(), String> { aether::Aether::set_native_tools_choice(self, choice) }
     fn autonomy_status_line(&self, session: Option<&str>, terminals: &[crate::terminal::protocol::SessionInfo]) -> Option<String> {
         aether::Aether::autonomy_status_line(self, session, terminals)
     }
@@ -833,13 +834,15 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         });
     }
 
-    /// `/native [on|off]`: alone it says whether native tools are on and which engines have them; with `on` or `off` it sets
-    /// the setting (off by default). The engines that have no native tools keep the JSON envelope either way.
+    /// `/native [on|off|default]`: alone it says the state in plain words and which engines it covers; `on` and `off` choose for
+    /// every engine, `default` forgets the choice (native tools for the Claude CLI only). AGY and auto keep the JSON envelope
+    /// in every state.
     fn native_command(&mut self, arg: &str) {
-        let on = match arg.trim().to_lowercase().as_str() {
+        let choice = match arg.trim().to_lowercase().as_str() {
             "" => None,
-            "on" | "sí" | "si" | "activar" => Some(true),
-            "off" | "no" | "desactivar" => Some(false),
+            "on" | "sí" | "si" | "activar" => Some(Some(true)),
+            "off" | "no" | "desactivar" => Some(Some(false)),
+            "default" | "defecto" => Some(None),
             _ => {
                 self.note = Some(commands::direct::usage_note("native"));
                 return;
@@ -849,14 +852,10 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             self.note = Some("No hay un chat de AETHER activo para cambiar /native.".to_owned());
             return;
         };
-        self.note = Some(match on {
-            None => format!(
-                "Herramientas nativas: {}. Las tienen Claude Code (CLI), Codex (CLI), la API de Anthropic, la API de OpenAI y DeepSeek; AGY y auto siguen con el sobre JSON. /native on|off las cambia.",
-                if engine.native_tools_enabled() { "activadas" } else { "apagadas" },
-            ),
-            Some(on) => match engine.set_native_tools_enabled(on) {
-                Ok(()) if on => "Herramientas nativas activadas: Claude Code, Codex, la API de Anthropic, la API de OpenAI y DeepSeek llaman a las herramientas de AETHER por MCP; AGY y auto siguen con el sobre JSON. Las confirmaciones y AUTORIZO PELIGRO las sigues escribiendo tú en el chat.".to_owned(),
-                Ok(()) => "Herramientas nativas apagadas: todos los motores usan el sobre JSON.".to_owned(),
+        self.note = Some(match choice {
+            None => format!("Herramientas nativas — {} /native on|off|default lo cambia.", native_state(engine.native_tools_choice())),
+            Some(choice) => match engine.set_native_tools_choice(choice) {
+                Ok(()) => format!("{} Las confirmaciones y AUTORIZO PELIGRO las sigues escribiendo tú en el chat.", native_state(choice)),
                 Err(why) => why,
             },
         });
@@ -2270,6 +2269,15 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                 true
             }
         }
+    }
+}
+
+/// `/native` in plain words: the state and the engines it covers (AGY and auto keep the JSON envelope in every state).
+fn native_state(choice: Option<bool>) -> &'static str {
+    match choice {
+        None => "por defecto: activo solo para Claude CLI (Claude Code llama a las herramientas de AETHER por MCP; Codex, la API de Anthropic, la API de OpenAI, DeepSeek, AGY y auto siguen con el sobre JSON).",
+        Some(true) => "activadas: Claude Code (CLI), Codex (CLI), la API de Anthropic, la API de OpenAI y DeepSeek llaman a las herramientas de AETHER por MCP; AGY y auto siguen con el sobre JSON.",
+        Some(false) => "apagadas: ningún motor las usa, Claude Code incluido; todos usan el sobre JSON.",
     }
 }
 

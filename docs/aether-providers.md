@@ -155,9 +155,9 @@ real turn was never run for this task.
 
 **Model reported (Claude).** `modelUsage` can list auxiliary models and its keys come out alphabetically, so only a single entry names the model; with several, the model the turn was asked for (`--model`) is reported.
 
-## Native tools (`/native on`)
+## Native tools (`/native`)
 
-With `/native on` (off by default; see [aether-native-tools.md](aether-native-tools.md)) a chat turn of `claude`, `openai`, `anthropic-api`, `openai-api` or `deepseek` lets the model call AETHER's tools itself over the turn's MCP bridge instead of writing them in the JSON envelope. `agy` and `auto` stay on the envelope (AGY until its ACP tool support is checked). Every call still reaches `Aether::dispatch_call`, the only gate. Model and effort are the ones the envelope would use for that engine. The envelope is the fallback: a native run that fails before its first tool call, or whose host never received `tools/list` (every MCP client lists at startup; a Codex bridge that failed to start raises no error), is answered by the envelope from the same inputs.
+Native tools are on by default for the explicit `claude` engine only; `/native on` extends them to every engine below and `/native off` turns them off for all (see [aether-native-tools.md](aether-native-tools.md)). In that case a chat turn of `claude`, `openai`, `anthropic-api`, `openai-api` or `deepseek` lets the model call AETHER's tools itself over the turn's MCP bridge instead of writing them in the JSON envelope. `agy` and `auto` stay on the envelope (AGY until its ACP tool support is checked). Every call still reaches `Aether::dispatch_call`, the only gate. Model and effort are the ones the envelope would use for that engine. The envelope is the fallback: a native run that fails before its first tool call, or whose host never received `tools/list` (every MCP client lists at startup; a Codex bridge that failed to start raises no error), is answered by the envelope from the same inputs.
 
 ### Claude Code (`assistant_claude_native.rs`)
 
