@@ -100,6 +100,9 @@ impl Stream {
     }
 
     fn init(&mut self, init: &Value) -> Event {
+        // What the live probe reports, kept before any check so a run that fails closed still shows what the CLI listed.
+        #[cfg(test)]
+        self.seen.push(format!("init: {}", serde_json::json!({"mcp_servers": init["mcp_servers"], "tools": init["tools"], "plugins": init["plugins"], "skills": init["skills"], "slash_commands": init["slash_commands"]})));
         let connected = init["mcp_servers"].as_array()
             .is_some_and(|servers| servers.iter().any(|s| s["name"] == SERVER_NAME && s["status"] == "connected"));
         if !connected { return Event::Fail(provider("Claude Code no pudo conectar las herramientas de AETHER")); }
@@ -107,15 +110,25 @@ impl Stream {
         let prefix = Self::prefix();
         let Some(tools) = init["tools"].as_array() else { return Event::Fail(tool_use()) };
         if !tools.iter().all(|t| t.as_str().is_some_and(|name| name.starts_with(&prefix))) { return Event::Fail(tool_use()); }
-        #[cfg(test)]
-        self.seen.push(format!("init: servers {:?} tools {:?}", init["mcp_servers"], tools));
+        // Nothing may extend the model beyond AETHER's tools: a skill, a slash command or a plugin that is not built into the CLI
+        // (the runner's flags leave 4 built-in plugins, 0 skills and 0 slash commands in 2.1.337). An absent field is fine.
+        let listed = |field: &str| match &init[field] { Value::Null => false, Value::Array(items) => !items.is_empty(), _ => true };
+        if listed("skills") || listed("slash_commands") { return Event::Fail(tool_use()); }
+        match &init["plugins"] {
+            Value::Null => {}
+            Value::Array(plugins) => if plugins.iter().any(|p| p["path"].as_str() != Some("builtin")) { return Event::Fail(tool_use()); },
+            _ => return Event::Fail(tool_use()),
+        }
         self.checked = true;
         Event::Ignore
     }
 
     fn assistant(&mut self, message: &Value) -> Event {
         let prefix = Self::prefix();
-        let calls: Vec<&Value> = message["content"].as_array().into_iter().flatten().filter(|b| b["type"] == "tool_use").collect();
+        let blocks: Vec<&Value> = message["content"].as_array().into_iter().flatten().collect();
+        // The same blocks the one-shot `assistant_claude::parse_output` refuses: a tool result or a server-side tool is not ours.
+        if blocks.iter().any(|b| matches!(b["type"].as_str(), Some("tool_result" | "server_tool_use"))) { return Event::Fail(tool_use()); }
+        let calls: Vec<&&Value> = blocks.iter().filter(|b| b["type"] == "tool_use").collect();
         if calls.is_empty() { return Event::Ignore; }
         if !calls.iter().all(|b| b["name"].as_str().is_some_and(|name| name.starts_with(&prefix))) { return Event::Fail(tool_use()); }
         // The CLI may write one API message as several lines (one per content block): the message id makes them one turn.
@@ -172,6 +185,24 @@ impl TempFile {
 
 impl Drop for TempFile {
     fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); }
+}
+
+/// How old a config file the runner left must be before the next run removes it: no run lasts more than a few minutes, so an
+/// older one is the leftover of a killed app (it holds a dead turn's token).
+const STALE_CONFIG: Duration = Duration::from_secs(10 * 60);
+
+/// Removes `aether-mcp-*.json` files in `workspace` last modified more than `older_than` ago. Nothing else is touched and a
+/// file that cannot be removed is left alone.
+fn sweep_stale_configs(workspace: &Path, older_than: Duration) {
+    let Ok(entries) = std::fs::read_dir(workspace) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !(name.starts_with("aether-mcp-") && name.ends_with(".json")) { continue; }
+        let old = entry.metadata().ok().filter(|m| m.is_file())
+            .and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_some_and(|age| age > older_than);
+        if old { let _ = std::fs::remove_file(entry.path()); }
+    }
 }
 
 /// `text` as a file in `workspace` named by its content, so another build with other rules writes another file instead of
@@ -261,6 +292,7 @@ impl NativeRunner for ClaudeNativeRunner {
         if req.prompt.len() > MAX_INPUT { return Err(AssistantError::new("oversize", "El contexto supera el límite de entrada")); }
         let message = serde_json::json!({"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": req.prompt}]}});
         std::fs::create_dir_all(&self.workspace).map_err(|_| provider("Radar no pudo preparar su carpeta del asistente para Claude Code"))?;
+        sweep_stale_configs(&self.workspace, STALE_CONFIG);
         let system = shared_file(&self.workspace, req.system).ok_or_else(|| provider("Radar no pudo preparar las reglas para Claude Code"))?;
         // Dropped after the child (declared first): the config, which holds the turn's token, outlives the process by nothing.
         let config = TempFile::create(&self.workspace.join(format!("aether-mcp-{}.json", uuid::Uuid::new_v4())), req.mcp_config.to_string().as_bytes())

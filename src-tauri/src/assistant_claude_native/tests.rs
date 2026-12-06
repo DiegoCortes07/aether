@@ -435,3 +435,148 @@ fn live_claude_native_answers_through_a_real_bridge() {
     assert!(answer.text.contains("PINGUINO"), "the answer must include the word the tool returned");
     assert!(!deltas.is_empty());
 }
+
+// --- init hardening, tool blocks in assistant messages, the stale-config sweep -------------------
+
+fn init_with(extra: Value) -> Vec<u8> {
+    let mut v = json!({"type": "system", "subtype": "init", "mcp_servers": [{"name": "aether", "status": "connected"}], "tools": ["mcp__aether__echo"]});
+    for (k, x) in extra.as_object().unwrap() { v[k] = x.clone(); }
+    line(v)
+}
+
+#[test]
+fn init_with_a_skill_a_slash_command_or_a_non_builtin_plugin_fails_closed_with_tool_use() {
+    let builtin = json!([{"name": "a", "path": "builtin", "source": "a@builtin"}, {"name": "b", "path": "builtin"}]);
+    // What the real CLI 2.1.337 reports under the runner's flags, and absent fields: accepted.
+    for ok in [json!({"plugins": builtin, "skills": [], "slash_commands": []}), json!({}), json!({"plugins": null, "skills": null}), json!({"plugins": []})] {
+        assert!(matches!(stream().feed(&init_with(ok.clone())), Event::Ignore), "{ok}");
+    }
+    for bad in [
+        json!({"skills": ["pdf"]}),
+        json!({"slash_commands": ["compact"]}),
+        json!({"plugins": [{"name": "mine", "path": "C:/Users/alice/.claude/plugins/mine"}]}),
+        json!({"plugins": [{"name": "a", "path": "builtin"}, {"name": "x", "path": "/home/alice/p"}]}),
+        json!({"plugins": [{"name": "no-path"}]}),
+        json!({"plugins": "x"}),
+        json!({"skills": "x"}),
+    ] {
+        let e = fail(stream().feed(&init_with(bad.clone())));
+        assert_eq!((e.code, e.message.as_str()), ("tool_use", crate::assistant_claude::TOOL_USE), "{bad}");
+        // A failed init is not a verified one: the result is not accepted afterwards either.
+        let mut s = stream();
+        let _ = s.feed(&init_with(bad));
+        assert_eq!(fail(s.feed(&result(json!({})))).code, "unsupported");
+    }
+}
+
+#[test]
+fn an_assistant_message_with_a_server_tool_use_or_a_tool_result_fails_closed_like_a_foreign_tool() {
+    for block in [
+        json!({"type": "server_tool_use", "id": "s1", "name": "web_search", "input": {}}),
+        json!({"type": "tool_result", "tool_use_id": "t1", "content": "x"}),
+    ] {
+        let alone = line(json!({"type": "assistant", "message": {"id": "m", "content": [block.clone()]}}));
+        let e = fail(started().feed(&alone));
+        assert_eq!((e.code, e.message.as_str()), ("tool_use", crate::assistant_claude::TOOL_USE), "{block}");
+        // Next to an AETHER tool call it is still a violation.
+        let mixed = line(json!({"type": "assistant", "message": {"id": "m", "content": [{"type": "tool_use", "name": "mcp__aether__echo"}, block.clone()]}}));
+        assert_eq!(fail(started().feed(&mixed)).code, "tool_use", "{block}");
+    }
+    // A user message carrying the result of AETHER's own tool is how the CLI reports a call: still ignored.
+    let user = line(json!({"type": "user", "message": {"content": [{"type": "tool_result", "content": "x"}]}}));
+    assert!(matches!(started().feed(&user), Event::Ignore));
+}
+
+fn set_age(path: &Path, age: Duration) {
+    let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+    file.set_modified(std::time::SystemTime::now() - age).unwrap();
+}
+
+#[test]
+fn the_sweep_removes_only_old_aether_mcp_json_files() {
+    let dir = Tmp::new();
+    let ws = &dir.0;
+    let make = |name: &str, age: Duration| { std::fs::write(ws.join(name), "{}").unwrap(); set_age(&ws.join(name), age); };
+    let old = Duration::from_secs(11 * 60);
+    make("aether-mcp-old1.json", old);
+    make("aether-mcp-old2.json", Duration::from_secs(3600));
+    make("aether-mcp-young.json", Duration::from_secs(9 * 60));
+    make("aether-mcp-fresh.json", Duration::ZERO);
+    make("other.json", old);
+    make("aether-mcp-old.txt", old);
+    make("aether-native-rules-0000000000000000.txt", old);
+    make("my-aether-mcp-old.json", old);
+    std::fs::create_dir(ws.join("aether-mcp-dir.json")).unwrap();
+    sweep_stale_configs(ws, STALE_CONFIG);
+    let mut left: Vec<String> = std::fs::read_dir(ws).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    left.sort();
+    assert_eq!(left, ["aether-mcp-dir.json", "aether-mcp-fresh.json", "aether-mcp-old.txt", "aether-mcp-young.json", "aether-native-rules-0000000000000000.txt", "my-aether-mcp-old.json", "other.json"]);
+    // A missing folder, or a file that cannot be removed, is ignored.
+    sweep_stale_configs(&ws.join("missing"), STALE_CONFIG);
+}
+
+#[test]
+fn a_run_sweeps_the_stale_configs_of_a_killed_app_and_keeps_the_young_ones() {
+    let (runner, dir) = fake("init(); done('listo');");
+    let ws = dir.0.join("workspace");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("aether-mcp-dead.json"), TOKEN).unwrap();
+    set_age(&ws.join("aether-mcp-dead.json"), Duration::from_secs(20 * 60));
+    std::fs::write(ws.join("aether-mcp-live.json"), "{}").unwrap(); // another run's, in flight
+    let (result, _) = run(&runner, &request(&config(), 20, Duration::from_secs(20)), &AtomicBool::new(false));
+    result.unwrap_or_else(|e| panic!("{} {}", e.code, e.message));
+    assert!(!ws.join("aether-mcp-dead.json").exists());
+    assert!(ws.join("aether-mcp-live.json").exists());
+}
+
+/// The full non-plan tool list of the engine, every call answering a fixed text.
+struct FullHost(Vec<Value>);
+impl crate::aether::mcp_rpc::ToolHost for FullHost {
+    fn tools(&self) -> Vec<Value> { self.0.clone() }
+    fn call(&self, _: &str, _: Value) -> (String, bool) { ("ok".into(), false) }
+}
+
+/// The `init` line the runner recorded for the last run, as JSON.
+fn recorded_init(runner: &ClaudeNativeRunner) -> Value {
+    let trace = runner.trace.lock().unwrap().clone();
+    let raw = trace.iter().find_map(|t| t.strip_prefix("init: ")).expect("the CLI never sent system/init");
+    serde_json::from_str(raw).unwrap()
+}
+
+#[test]
+#[ignore = "one real prompt to the user's own Claude Code session with the engine's full tool list, through a real bridge"]
+fn live_claude_native_with_the_full_tool_list_offers_only_aether_tools_and_no_tool_search() {
+    let host = crate::assistant::availability::Host::from_lookup(&|k| std::env::var_os(k));
+    let provider = crate::assistant_claude::ClaudeProvider::detect_with(&host);
+    let runner = provider.native_runner();
+    let exe = std::env::var_os("AETHER_EVAL_HOST_EXE").map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join("debug").join("aether-tui.exe"));
+    assert!(exe.is_file(), "build the terminal client first (cargo build --bin aether-tui) or set AETHER_EVAL_HOST_EXE: {}", exe.display());
+    let tools = crate::aether::native_tools::tools_for(false, "");
+    let json_bytes = Value::Array(tools.clone()).to_string().len();
+    eprintln!("LIVE engine tools: {} ({} bytes of JSON)", tools.len(), json_bytes);
+    let (label, token) = (crate::aether::mcp_bridge::new_label(), crate::aether::mcp_bridge::new_token());
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let bridge = crate::aether::mcp_bridge::serve(&label, &token, std::sync::Arc::new(FullHost(tools.clone())), stop.clone()).unwrap();
+    let req = NativeRequest {
+        system: "Eres un asistente breve.",
+        prompt: "Responde con una sola palabra: hola. No uses herramientas.",
+        mcp_config: crate::aether::mcp_bridge::mcp_config(&exe, &label, &token),
+        max_turns: 4, wall_clock: Duration::from_secs(120), model: None, effort: None,
+    };
+    let (result, _) = run(&runner, &req, &AtomicBool::new(false));
+    stop.store(true, Ordering::SeqCst);
+    let _ = bridge.join();
+    let init = recorded_init(&runner);
+    let listed: Vec<&str> = init["tools"].as_array().map(|t| t.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+    let foreign: Vec<&&str> = listed.iter().filter(|t| !t.starts_with("mcp__aether__")).collect();
+    eprintln!("LIVE init.tools: {} listed, {} not mcp__aether__ {:?}; ToolSearch present: {}", listed.len(), foreign.len(), foreign, listed.contains(&"ToolSearch"));
+    eprintln!("LIVE init plugins {} skills {} slash_commands {}", init["plugins"], init["skills"], init["slash_commands"]);
+    match &result {
+        Ok(answer) => eprintln!("LIVE run succeeded: {:?} (model {})", answer.text, answer.model),
+        Err(e) => eprintln!("LIVE run failed closed: {} {}", e.code, e.message),
+    }
+    assert!(foreign.is_empty(), "the CLI offers tools that are not AETHER's: {foreign:?}");
+    assert_eq!(listed.len(), tools.len(), "every engine tool is offered to the model, none deferred");
+    result.unwrap_or_else(|e| panic!("{} {}", e.code, e.message));
+}

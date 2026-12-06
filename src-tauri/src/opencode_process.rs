@@ -44,6 +44,34 @@ fn spawn_cli(command: &mut Command) -> Result<std::process::Child, Failure> {
     command.env_remove("TAVILY_API_KEY_FILE").spawn().map_err(|_| Failure::Io)
 }
 
+/// Largest line a `PersistentChild` delivers, newline included. The biggest legitimate line is AGY's: its frames are capped by
+/// `Limits::output_bytes`, at most 4096 KiB (`AGENT_RADAR_ASSISTANT_OUTPUT_KB`), and the Claude native runner's `MAX_LINE` is
+/// 1 MiB. 8 MiB is twice the larger, so a frame those callers would reject for size still arrives and is rejected by them.
+pub const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
+/// Lines waiting for the reader at most: a child that outruns its consumer blocks on its pipe instead of growing memory
+/// (64 lines of at most `MAX_LINE_BYTES` bound the queue).
+const LINE_QUEUE: usize = 64;
+
+/// Reads `stdout` line by line on its own thread. A line longer than `limit` bytes (newline included), a read error and the end
+/// of the stream each send one `Err(())` and stop the thread, which closes the pipe; the oversized line is never delivered and
+/// never held beyond `limit + 1` bytes. A last line without newline is delivered like any other.
+#[cfg(any(windows, unix, test))]
+fn line_reader<R: std::io::Read + Send + 'static>(stdout: R, limit: usize) -> std::sync::mpsc::Receiver<Result<Vec<u8>, ()>> {
+    use std::io::BufRead;
+    let (tx, rx) = std::sync::mpsc::sync_channel(LINE_QUEUE);
+    std::thread::spawn(move || {
+        let mut reader = std::io::BufReader::new(stdout);
+        loop {
+            let mut buf = Vec::new();
+            match std::io::Read::take(&mut reader, limit as u64 + 1).read_until(10, &mut buf) {
+                Ok(n) if n > 0 && buf.len() <= limit => { if tx.send(Ok(buf)).is_err() { break; } }
+                _ => { let _ = tx.send(Err(())); break; }
+            }
+        }
+    });
+    rx
+}
+
 #[cfg(windows)]
 pub use windows::PersistentChild;
 #[cfg(unix)]
@@ -172,7 +200,6 @@ mod windows {
 
     impl PersistentChild {
         pub fn spawn(mut command: Command) -> Result<Self, Failure> {
-            use std::io::{BufRead, BufReader};
             let job = Job::new()?;
             command.creation_flags(0x00000004 | 0x08000000)
                 .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -187,18 +214,7 @@ mod windows {
             let stdout = child.stdout.take().ok_or(Failure::Io)?;
             let mut stderr = child.stderr.take().ok_or(Failure::Io)?;
             std::thread::spawn(move || { let _ = std::io::copy(&mut stderr, &mut std::io::sink()); });
-            let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                let mut reader = BufReader::new(stdout);
-                loop {
-                    let mut buf = Vec::new();
-                    match reader.read_until(b'\n', &mut buf) {
-                        Ok(0) => { let _ = tx.send(Err(())); break; }
-                        Ok(_) => { if tx.send(Ok(buf)).is_err() { break; } }
-                        Err(_) => { let _ = tx.send(Err(())); break; }
-                    }
-                }
-            });
+            let rx = line_reader(stdout, MAX_LINE_BYTES);
             Ok(Self { _job: job, child, stdin, lines: rx })
         }
 
@@ -309,7 +325,6 @@ mod unix {
 
     impl PersistentChild {
         pub fn spawn(mut command: Command) -> Result<Self, Failure> {
-            use std::io::{BufRead, BufReader};
             let job = Job::new().map_err(|_| Failure::Io)?;
             command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
             let mut child = start(&mut command, &job)?;
@@ -318,18 +333,7 @@ mod unix {
                 return Err(Failure::Io);
             };
             std::thread::spawn(move || { let _ = std::io::copy(&mut stderr, &mut std::io::sink()); });
-            let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                let mut reader = BufReader::new(stdout);
-                loop {
-                    let mut buf = Vec::new();
-                    match reader.read_until(b'\n', &mut buf) {
-                        Ok(0) => { let _ = tx.send(Err(())); break; }
-                        Ok(_) => { if tx.send(Ok(buf)).is_err() { break; } }
-                        Err(_) => { let _ = tx.send(Err(())); break; }
-                    }
-                }
-            });
+            let rx = line_reader(stdout, MAX_LINE_BYTES);
             Ok(Self { job: Some(job), child, stdin, lines: rx })
         }
 
@@ -382,6 +386,58 @@ mod tests {
         command
     }
 
+    // --- PersistentChild line bound (AGY's ACP frames and the Claude native stream both read through it) ---
+    /// Waits for the next result of `recv_line`, bounded: a hung reader fails the test instead of hanging it.
+    fn next(child: &PersistentChild) -> Result<Vec<u8>, std::sync::mpsc::RecvTimeoutError> { child.recv_line(Duration::from_secs(20)) }
+    #[test]
+    fn persistent_child_keeps_delivering_lines_in_order_and_the_unterminated_last_one() {
+        // Preserve (AGY's path): small frames in order, then a last line without newline, then the end.
+        let child = PersistentChild::spawn(node("process.stdout.write('one'+String.fromCharCode(10)+'{}'+String.fromCharCode(13)+String.fromCharCode(10)+'last')")).unwrap();
+        assert_eq!(next(&child).unwrap(), b"one\n");
+        assert_eq!(next(&child).unwrap(), [b'{', b'}', 13, 10]);
+        assert_eq!(next(&child).unwrap(), b"last");
+        assert_eq!(next(&child), Err(std::sync::mpsc::RecvTimeoutError::Disconnected));
+    }
+    #[test]
+    fn a_line_just_under_the_bound_is_delivered_and_one_over_it_is_an_error_not_a_line() {
+        let limit = 1000;
+        let feed = |bytes: Vec<u8>| line_reader(std::io::Cursor::new(bytes), limit);
+        let wait = Duration::from_secs(5);
+        // Exactly the limit, newline included: delivered whole; the next line still comes.
+        let mut at = vec![b'a'; limit - 1]; at.push(b'\n'); at.extend_from_slice(b"next\n");
+        let rx = feed(at);
+        assert_eq!(rx.recv_timeout(wait).unwrap().unwrap().len(), limit);
+        assert_eq!(rx.recv_timeout(wait).unwrap().unwrap(), b"next\n");
+        // One byte more: only the terminal error, and the line after it is never read.
+        let mut over = vec![b'a'; limit]; over.push(b'\n'); over.extend_from_slice(b"after\n");
+        let rx = feed(over);
+        assert_eq!(rx.recv_timeout(wait).unwrap(), Err(()));
+        assert!(rx.recv_timeout(wait).is_err(), "nothing follows the terminal error");
+        // No newline at all and far past the limit: the same.
+        let rx = feed(vec![b'x'; limit * 50]);
+        assert_eq!(rx.recv_timeout(wait).unwrap(), Err(()));
+    }
+    #[test]
+    fn a_child_that_streams_without_a_newline_gets_a_prompt_error_and_is_stopped() {
+        // 40 MiB with no newline, written in 1 MiB chunks: the reader gives up at MAX_LINE_BYTES instead of buffering it all.
+        let child = PersistentChild::spawn(node("const c=Buffer.alloc(1<<20,97);let i=0;const w=()=>{while(i<40){i++;if(!process.stdout.write(c))return process.stdout.once('drain',w)}};w();setInterval(()=>{},100)")).unwrap();
+        let start = Instant::now();
+        assert_eq!(next(&child), Err(std::sync::mpsc::RecvTimeoutError::Disconnected));
+        assert!(start.elapsed() < Duration::from_secs(15), "{:?}", start.elapsed());
+    }
+    #[test]
+    fn a_5_mib_line_with_its_newline_is_still_delivered_whole() {
+        let child = PersistentChild::spawn(node("process.stdout.write(Buffer.concat([Buffer.alloc(5<<20,98),Buffer.from(String.fromCharCode(10))]))")).unwrap();
+        let line = next(&child).unwrap();
+        assert_eq!(line.len(), (5 << 20) + 1);
+        assert!(line.starts_with(b"bbb") && line.ends_with(b"b\n"));
+    }
+    #[test]
+    fn a_line_just_under_the_real_bound_arrives_through_the_child() {
+        let child = PersistentChild::spawn(node("process.stdout.write(Buffer.concat([Buffer.alloc((8<<20)-1,99),Buffer.from(String.fromCharCode(10)),Buffer.from('ok'+String.fromCharCode(10))]))")).unwrap();
+        assert_eq!(next(&child).unwrap().len(), MAX_LINE_BYTES);
+        assert_eq!(next(&child).unwrap(), b"ok\n");
+    }
     #[test]
     fn tavily_path_is_not_passed_to_inference_cli() {
         let out = run_with_input(research_env_probe(), b"", &AtomicBool::new(false), Duration::from_secs(5), 100).unwrap();
