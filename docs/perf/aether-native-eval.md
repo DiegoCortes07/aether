@@ -738,3 +738,132 @@ the two sides of the same run, graded by the same grader, does. Grades: `.aether
 or better, but the latency tail and the quota it burns do not justify making it the default; keep it opt-in (`/native on`)
 for users who prefer accuracy over speed, and bound its reading depth before deciding again. DeepSeek: keep the
 envelope by default until its plan-mode answers are reliable; native is now a reasonable opt-in.
+
+## T18 history re-measure (after T13-T17)
+
+Odd task T18 (S11, S17). Commit under test: 391b348 (T13-T17 and the T16 fixes). Only the five history questions (`s4`,
+`h1`, `h2`, `h3`, `h4`; `AETHER_EVAL_ONLY=4,9-12`) of `docs/perf/aether-native-battery.json`, 2 runs per side, one
+engine at a time, against the real stores under `C:\Users\diego\Aether`. No code and no default changed. Accuracy is
+not graded here (a blind grader does that from the `native-eval-blind.json` of each folder); nothing below says whether an
+answer was right. Raw answers stay in the untracked `docs/perf/runs/<engine>-t18/`.
+
+Baselines (same five ids only): DeepSeek `deepseek-t12`, Codex `openai-t12` (both T12, after T11), Claude
+`docs/perf/runs/native-eval.jsonl` (the T9 run, before T11-T17), agy none. Tool-call, `session_list` and `session_read`
+counts come from `toolNames` on both sides (the baselines have no `sessionReads`).
+
+### Runs
+
+| Engine | Command result | Duration | `native-eval.jsonl` | `.trace.jsonl` | `native-eval-blind.json` | `native-eval-key.json` |
+|---|---|---|---|---|---|---|
+| deepseek (`deepseek-flash`, cap 5,000,000 input tokens) | exit 0, 20 answers | 335 s | yes | yes | yes | yes |
+| openai (Codex CLI) | exit 0, 20 answers | 484 s | yes | yes | yes | yes |
+| claude (Claude CLI, `claude-sonnet-5-5`) | exit 0, 20 answers | 521 s | yes | yes | yes | yes |
+| agy | exit 101 in 2 s (harness refuses the engine, see below) | 2 s | no | no | no | no |
+
+`cargo build --bin aether-tui` exited 0 (10.5 s, only warnings).
+
+Native really ran natively (per side, 10 answers): for deepseek, openai and claude, 8 native answers each have
+`nativeVerified` true, `ranNatively` true and one `mcp_bridge_session` audit row (`bridgeSessions` 1), 0 fell back to
+the envelope after the bridge started; the other 2 native answers are `s4` (run 1 and 2), `envelopeByDesign` (answered by the prefetch, no
+native run), as in T9/T10/T12. Input tokens spent (harness line): deepseek 2,456,966, openai 3,793,711, claude 2,074,986.
+
+**agy.** `AETHER_EVAL_NATIVE=1` with `AETHER_EVAL_ENGINE=agy` panics at start (`eval_live.rs:822`): `AETHER_EVAL_NATIVE runs
+claude, openai, anthropic-api or deepseek, not agy` (`native_eval_supports` has no `agy`). Only one retry was allowed, so
+instead of repeating the same command it was run once WITHOUT `AETHER_EVAL_NATIVE` (plain harness mode: one envelope
+pass over the 5 questions, no sides, no `sessionReads`, no blind files; `AETHER_EVAL_OUT=.../agy-t18/envelope-eval.jsonl`):
+exit 0 in 17 s, 5 records, **all 5 answers are the provider-failure fallback** (`AGY informó un error`, reply empty, one
+model call per question of 3.4 s, 47 ms, 44 ms, 39 ms and 43 ms; no more detail in the trace; the model was
+`gemini-3.8-flash-low`). The cause (quota, auth, CLI state) was not investigated. So agy has no usable measurement:
+5 of 5 answers lost to a provider error, no baseline, and the T18 questions never reached a model.
+
+### Answers, losses, latency, tools (T18 vs baseline)
+
+Latency is median / p90 / max in seconds (10 answers per side and run set: 5 questions x 2 runs). Tools is the total over
+the 10 answers, then (median per answer, max per answer). "Fixed failure" is the harness's list of fixed failure
+sentences (step limit, "No pude pensar ahora", native-markup failure).
+
+| Engine | Side | Run | Answers | Fixed failures | Latency med / p90 / max | Tool calls total (med, max) | `session_list` | `session_read` | Provider errors |
+|---|---|---|---|---|---|---|---|---|---|
+| deepseek | envelope | T18 | 10 | 0 | 13.0 / 14.7 / 16.6 | 88 (8.5, 12) | 4 | 60 | 0 |
+| deepseek | envelope | T12 | 10 | 0 | 7.8 / 13.3 / 14.8 | 79 (8.5, 11) | 8 | 34 | 0 |
+| deepseek | native | T18 | 10 | 0 | 20.1 / 24.2 / 26.0 | 119 (11.5, 21) | 1 | 97 | 0 |
+| deepseek | native | T12 | 10 | 3 (h2#1, h4#1, h3#2: step limit) | 10.8 / 50.0 / 50.9 | 138 (11.5, 31) | 34 | 47 | 3 |
+| openai | envelope | T18 | 10 | 0 | 21.6 / 27.4 / 28.6 | 93 (10, 14) | 1 | 38 | 0 |
+| openai | envelope | T12 | 10 | 0 | 18.0 / 23.1 / 23.4 | 62 (5, 13) | 10 | 26 | 0 |
+| openai | native | T18 | 10 | 0 | 27.9 / 36.8 / 49.4 | 118 (12, 23) | 0 | 72 | 0 |
+| openai | native | T12 | 10 | 4 (h4#1, h2#2, h3#2, h4#2: step limit) | 48.8 / 83.2 / 92.6 | 345 (26.5, 66) | 142 | 173 | 4 |
+| claude | envelope | T18 | 10 | 0 | 21.3 / 29.9 / 140.6 | 94 (10, 14) | 2 | 45 | 1 (h4#1 timeout) |
+| claude | envelope | T9 | 10 | 1 (h2#1: "No pude pensar ahora") | 20.9 / 25.9 / 153.7 | 59 (5, 14) | 9 | 30 | 1 (timeout) |
+| claude | native | T18 | 10 | 0 | 21.3 / 23.7 / 23.8 | 101 (11, 15) | 0 | 55 | 0 |
+| claude | native | T9 | 10 | 0 | 20.1 / 34.9 / 37.2 | 75 (6.5, 15) | 23 | 24 | 0 |
+| agy | envelope | T18 (plain mode) | 5 | 0 by wording, but 5 of 5 are the provider-failure fallback | 3.2 / 4.4 / 4.4 (not a model answer) | 32 tool starts (before the model failed) | n/a | 4 | 5 (`AGY informó un error`) |
+| agy | native | n/a | harness refuses | | | | | | |
+
+Reading notes: `session_list` calls fell on every side that had them (deepseek native 34 to 1, openai native 142 to 0,
+claude native 23 to 0; envelope 8 to 4, 10 to 1, 9 to 2) and the longest run of listing in one answer is 2 (deepseek and
+claude envelope), against 15 (deepseek native T12), 29 (openai native T12) and 7 (claude native T9). Fixed failures: 0 in
+all 60 T18 answers of the three engines (baselines: 3 deepseek native, 4 openai native, 1 claude envelope). Reads went
+up in the same measure (`session_read` 47 to 97, 173 to 72 for openai, 24 to 55): the models now read directly instead of
+listing. The Claude envelope `h4` run 1 hit the CLI timeout (140.6 s, one provider error, no fixed-failure wording; same
+kind of event as the T9 baseline, 153.7 s). Latency: deepseek is slower than T12 on both sides at the median (native
+10.8 to 20.1 s, envelope 7.8 to 13.0 s) but the native p90/max is much lower (50.0 to 24.2); openai native median and tail
+dropped (48.8 to 27.9, max 92.6 to 49.4); claude native is flat at the median and the tail is shorter (34.9 to 23.7).
+
+### Tokens
+
+Input / output tokens summed over the 10 answers of the side (the baselines have fewer reported answers where noted).
+No spend figure: the harness records no cost per answer; DeepSeek's 2,456,966 input tokens in total were far below its cap
+(5,000,000), openai and claude run on the CLI plans (not priced by `pricing.rs`); no quota error appeared.
+
+| Engine | Side | T18 input / output | Baseline input / output |
+|---|---|---|---|
+| deepseek | envelope | 808,259 / 9,507 | 615,262 / 5,941 |
+| deepseek | native | 1,648,707 / 16,455 | 752,969 / 5,173 (7 of 10 answers report tokens) |
+| openai | envelope | 1,162,989 / 4,508 | 1,212,471 / 2,293 |
+| openai | native | 2,630,722 / 6,098 | 1,717,655 / 3,496 (6 of 10 answers report tokens) |
+| claude | envelope | 838,669 / 16,289 | 919,550 / 12,462 |
+| claude | native | 1,236,317 / 19,118 | 1,700,533 / 14,730 |
+
+The T12 native baselines miss the answers that stopped on the step limit, so the DeepSeek and Codex native input totals do
+not compare 1:1 (T18 reports all 10).
+
+### How the history was read (`sessionReads`, T18 runs only)
+
+Sum over the 10 answers of each side. `maxPagesOfOneSession` is the highest count, in one answer, of plain pages
+(`cursor`, `tail`, `text`, `at`) of one session; it includes the targeted `at` reads, which have their own higher cap (8),
+so it is not the same as the loose-page count the brake limits (3).
+
+| Engine | Side | Reads by mode | Median distinct sessions per answer | Max pages of one session | `session_list` calls (with filter) | Skips: pageBrake / missingSession / alreadyRead / failedGit |
+|---|---|---|---|---|---|---|
+| deepseek | envelope | index 25, query 14, tail 10, at 11 | 2 | 2 | 4 (4) | 0 / 0 / 0 / 2 |
+| deepseek | native | index 30, query 16, tail 12, at 39 | 2 | 6 (h3#1) | 1 (1) | 0 / 0 / 0 / 1 |
+| openai | envelope | index 16, query 16, tail 6 | 2 | 1 | 1 (1) | 0 / 0 / 0 / 2 |
+| openai | native | index 16, query 16, tail 6, at 34 | 2 | 7 (h4#1) | 0 (0) | 0 / 0 / 6 / 0 |
+| claude | envelope | index 20, query 16, tail 9
+ | 2 | 1 | 2 (2) | 0 / 0 / 0 / 1 |
+| claude | native | index 18, query 8, tail 6, at 23 | 2 | 3 | 0 (0) | 0 / 0 / 0 / 0 |
+
+- Modes `text` and `cursor` never appeared in any T18 answer.
+- **The page brake fired 0 times in all 60 answers** (`pageBrake` 0 everywhere), so no answer was stopped or steered by it.
+  The only skips were `alreadyRead` 6 (Codex native `h4` run 1, the answer with 23 tool calls and 49.4 s) and `failedGit` 6 in
+  total (deepseek envelope `h4` run 2: 2; deepseek native `h1` run 2: 1; openai envelope `s4` run 1: 2; claude envelope
+  `s4` run 1: 1). `missingSession` stayed 0: no answer asked for a session id that does not exist.
+- Every `session_list` call made carried a filter (8 of 8). The native sides listed once (deepseek) or never (openai,
+  claude) in 30 answers.
+- Native answers read the same session through many targeted `at` reads (deepseek up to 6, Codex up to 7, Claude 3)
+  where the envelope answers use 1 to 2 pages: that is where the extra reads and the native input tokens come from.
+
+### T18 caveats
+
+- Only 2 runs per question and side (10 answers per cell above): run-to-run noise is large (for example deepseek native
+  `h1` 18.4 s and 24.0 s, Codex native `h4` 49.4 s and 36.8 s) and live latency depends on the machine at that moment.
+- The baselines are not the same code: T12 (DeepSeek, Codex) ran before T13-T17; the Claude baseline is T9, before T11.
+  The stores the history questions read also changed between those runs and today.
+- The envelope sides ran on the same T13-T17 code, so their change against T12/T9 is also part of the noise floor (for
+  example deepseek envelope median latency 7.8 to 13.0 s and Codex envelope 18.0 to 21.6 s moved up).
+- `fixedFailure` only matches the fixed failure sentences; it does not say an answer is right, and a provider timeout
+  without those words (Claude envelope `h4` run 1) is counted under provider errors, not fixed failures.
+- agy was not measured (provider error on every answer, harness without agy in native mode): the "cualquier proveedor"
+  goal still has no agy datapoint.
+- No grading and no verdict here: S17's "más aciertos en historial" is for the blind grader, who reads
+  `native-eval-blind.json` of `deepseek-t18`, `openai-t18` and `claude-t18` (keys kept apart in `native-eval-key.json`).
