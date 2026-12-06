@@ -474,9 +474,9 @@ fn the_users_yes_goes_through_the_existing_pending_path_and_runs_the_op_exactly_
     let rows = ran(&r);
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!((rows[0].0.execution_status.as_str(), rows[0].0.approved_by_user), ("ok", true));
-    // Open (parent decides): the confirmed run inserts its OWN row (`admit_op`) on the user's thread, outside the `mcp` scope, so it reads
-    // `envelope`; the ask itself wrote no row (`waiting_row` only emits `ToolWaiting`). Pinned so a change of that is noticed.
-    assert_eq!(rows[0].1, "envelope");
+    // The confirmed run inserts its OWN row (`admit_op`) on the user's thread, outside the `mcp` scope; the pending op remembers the
+    // transport of the call that asked (`mcp`) and `run_pending` audits the run with it. The ask itself wrote no row.
+    assert_eq!(rows[0].1, "mcp");
     // The same «sí» again has nothing to confirm: it never runs a second time.
     let _ = r.aether.say("sí");
     assert_eq!(ran(&r).len(), 1);

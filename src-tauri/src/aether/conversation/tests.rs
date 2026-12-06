@@ -62,7 +62,7 @@ fn rig(replies: &[&str]) -> Rig { rig_on(Arc::new(Memory::open_in_memory().unwra
 /// A question waiting for the user's yes (an operation of AETHER's own), as a turn that asked would leave it.
 fn ask(aether: &Aether) {
     let expires_at = crate::collector::now_ms() + 60_000;
-    *aether.pending.lock().unwrap() = Some(Pending::Op { op: Op::AddRoot { path: "C:/nuevo".into() }, danger: vec![], expires_at });
+    *aether.pending.lock().unwrap() = Some(Pending::Op { op: Op::AddRoot { path: "C:/nuevo".into() }, danger: vec![], expires_at, transport: "envelope" });
 }
 
 #[test]

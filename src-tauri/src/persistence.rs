@@ -469,6 +469,9 @@ const TRANSPORTS: [&str; 2] = ["mcp", "envelope"];
 
 thread_local!(static TRANSPORT: std::cell::Cell<&'static str> = const { std::cell::Cell::new("envelope") });
 
+/// The transport rows written on this thread read right now (`envelope` outside any scope).
+pub(crate) fn current_transport() -> &'static str { TRANSPORT.with(|t| t.get()) }
+
 /// Restores the previous transport of this thread when dropped (also on a panic).
 pub(crate) struct TransportScope { previous: &'static str }
 impl Drop for TransportScope {

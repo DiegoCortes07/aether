@@ -383,7 +383,8 @@ enum Pending {
     /// A terminal action waiting for the user's yes; the registry holds its single-use token.
     Action { token: String, proposal: Proposal, danger: Vec<String>, expires_at: u64, then: Option<Followup> },
     /// One of AETHER's own operations.
-    Op { op: Op, danger: Vec<String>, expires_at: u64 },
+    /// `transport` is how the call that asked reached the engine (`mcp` from a native turn): the confirmed run is audited as it.
+    Op { op: Op, danger: Vec<String>, expires_at: u64, transport: &'static str },
 }
 
 impl Pending {
@@ -2202,6 +2203,8 @@ impl Aether {
     /// Runs what the user confirmed and returns what to say about it. `ran` is set when it did run: not for a question
     /// that ran out, a choice still to be made, or an action or operation that failed.
     fn run_pending(&self, pending: Pending, confirmation: Option<&str>, now: u64, ran: &mut bool) -> String {
+        // The confirmed run is audited with the transport of the call that asked (`mcp` from a native turn), on this thread.
+        let _transport = match &pending { Pending::Op { transport, .. } => Some(crate::persistence::transport_scope(transport)), _ => None };
         if now > pending.expires_at() {
             if let Some(token) = pending.action_token() { self.assistant.reject_action(token); }
             return "Pasó más de un minuto, así que no lo hice. Pídemelo otra vez.".to_owned();
@@ -4020,7 +4023,7 @@ impl Aether {
         let what = format!("{what}{}{}", op_details(&op), note.as_ref().map(|n| format!("\n{n}")).unwrap_or_default());
         self.emit(AetherEvent::Confirm { title: op.kind().into(), what, danger: danger.clone(), parts: op_parts(&op), question: question.clone(), expires_at });
         self.state(if danger.is_empty() { "esperando" } else { "peligro" });
-        *self.pending.lock().unwrap() = Some(Pending::Op { op, danger, expires_at });
+        *self.pending.lock().unwrap() = Some(Pending::Op { op, danger, expires_at, transport: crate::persistence::current_transport() });
         ToolOutcome::Ask(question)
     }
 
