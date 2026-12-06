@@ -95,7 +95,7 @@ pub fn run_observer(args: &[std::ffi::OsString]) -> i32 {
 
 /// Helper-mode dispatch of `aether-tui`, which is copied and respawned as the observer and the terminal host.
 /// `args` is the full argv (program name first). Returns the exit code when argv[1] selects a helper
-/// (`--terminal-host`, `--observer-stop`, then `--observer`; arguments after the flag are passed on unconverted), or `None`
+/// (`--terminal-host`, `--observer-stop`, `--mcp-bridge`, then `--observer`; arguments after the flag are passed on unconverted), or `None`
 /// to run the normal entry. Must run before any terminal-UI or watcher work.
 pub fn dispatch_helper(args: &[std::ffi::OsString]) -> Option<i32> {
     let first = args.get(1)?;
@@ -115,6 +115,10 @@ pub fn dispatch_helper(args: &[std::ffi::OsString]) -> Option<i32> {
     #[cfg(windows)]
     if first == aether::mcp_serve::FLAG {
         return Some(aether::mcp_serve::main(&args[2..]));
+    }
+    // The MCP bridge of a native-tools turn: relays the CLI's stdio to the engine (`--mcp-bridge --pipe <name> --token <token>`).
+    if first == aether::mcp_bridge::FLAG {
+        return Some(aether::mcp_bridge::main(&args[2..]));
     }
     // So is the headless observer: `--observer --data-root <root>`.
     if first == OBSERVER_FLAG {

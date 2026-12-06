@@ -48,8 +48,9 @@ mod eval_live;
 #[cfg(windows)]
 pub mod mcp_serve;
 /// JSON-RPC/MCP message handling shared by the stdio spike server and the engine bridge (odd/tasks/aether-mcp-native.md T0).
-#[cfg(windows)]
 pub mod mcp_rpc;
+/// The engine side of the MCP bridge and the `--mcp-bridge` stdio relay (odd/tasks/aether-mcp-native.md T1).
+pub mod mcp_bridge;
 /// The tool registry served natively over MCP: tool list and rules (odd/tasks/aether-mcp-native.md T0).
 #[cfg(windows)]
 pub mod native_tools;

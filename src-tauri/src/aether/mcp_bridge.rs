@@ -1,0 +1,276 @@
+//! The MCP bridge (odd/tasks/aether-mcp-native.md T1): the MCP server runs inside the engine that owns the turn, and
+//! `aether-tui --mcp-bridge --pipe <label> --token <token>` relays the CLI's stdio to it over the observer's local IPC.
+//!
+//! Wire protocol over a handshaken, peer-user-checked `Session`, strictly lock-step (one reply per request):
+//!
+//! | client -> engine | engine -> client |
+//! |---|---|
+//! | `Auth { token }` (first frame) | `AuthOk`, or the connection is dropped with nothing echoed |
+//! | `Line { text }` (one JSON-RPC line from stdin) | `Lines { lines }` (what `mcp_rpc::handle` returned, one per string) |
+//!
+//! The IPC authenticates the peer user only; the per-turn token is what ties a connection to this turn. The engine
+//! side serves one connection at a time: a second client waits for the first to leave (Windows: `WaitNamedPipe` up to
+//! its connect deadline; Unix: the socket backlog) and is served afterwards. The host call never needs the engine's
+//! turn lock: it only gets an `Arc<dyn ToolHost + Send + Sync>`.
+// The engine wires `serve`, `new_token`, `new_label` and `mcp_config` in a later task of the feature.
+#![allow(dead_code)]
+use super::mcp_rpc::{self, ToolHost};
+use crate::observer::ipc::{self, IpcStream, LocalIpcEndpoint};
+use crate::observer::protocol::Session;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::ffi::OsString;
+use std::io::{self, BufRead, Read, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Helper-mode flag of `aether-tui`.
+pub const FLAG: &str = "--mcp-bridge";
+
+/// Accept deadline of the engine side: the longest `stop` waits to be noticed.
+const POLL: Duration = Duration::from_millis(250);
+/// Pause after a failed accept, so a persistent error cannot become a busy loop.
+const PACE: Duration = Duration::from_millis(10);
+const RESET_ATTEMPTS: u32 = 3;
+/// A connection that has not authenticated within this long is dropped, so it cannot hold the single slot.
+const AUTH_WINDOW: Duration = Duration::from_secs(5);
+/// Connect and IO deadline of the client side.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// The longest the client waits for the engine to answer one line (a tool call can run for a while).
+const CALL_PATIENCE: Duration = Duration::from_secs(30 * 60);
+/// The JSON-RPC error code and text of an engine that cannot be reached. Carries no label and no token.
+const UNAVAILABLE_CODE: i64 = -32000;
+const UNAVAILABLE_TEXT: &str = "AETHER no está disponible";
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+enum ClientMsg { Auth { token: String }, Line { text: String } }
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+enum ServerMsg { AuthOk, Lines { lines: Vec<String> } }
+
+/// Equality of two byte strings whose running time does not depend on where they first differ.
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = a.len() ^ b.len();
+    for i in 0..a.len().max(b.len()) {
+        diff |= usize::from(a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0));
+    }
+    std::hint::black_box(diff) == 0
+}
+
+/// A per-turn secret: 256 bits from two random UUIDs, as 64 hex digits.
+pub(crate) fn new_token() -> String {
+    format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple())
+}
+
+/// A short endpoint label (`aether-mcp-<12 hex>`): Unix socket paths are length-limited.
+pub(crate) fn new_label() -> String {
+    format!("aether-mcp-{}", &uuid::Uuid::new_v4().simple().to_string()[..12])
+}
+
+/// The `--mcp-config` JSON that makes the CLI spawn the bridge. The token travels only in the argument vector.
+pub(crate) fn mcp_config(exe: &Path, label: &str, token: &str) -> Value {
+    json!({"mcpServers": {mcp_rpc::SERVER_NAME: {
+        "command": exe.to_string_lossy(),
+        "args": [FLAG, "--pipe", label, "--token", token],
+    }}})
+}
+
+/// A stream whose idle reads outlive the IPC's own deadline. The endpoint's deadline (short, so `stop` is noticed)
+/// would otherwise end a session while the model thinks; a timed-out read has transferred nothing, so it is retried
+/// until `stop`, the patience, or (before authentication) the auth window runs out.
+struct Patient {
+    inner: IpcStream,
+    stop: Arc<AtomicBool>,
+    authed: Arc<AtomicBool>,
+    patience: Duration,
+    started: Instant,
+}
+impl Read for Patient {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let call = Instant::now();
+        loop {
+            match self.inner.read(out) {
+                Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                    let unauthenticated_too_long = !self.authed.load(Ordering::SeqCst) && self.started.elapsed() >= AUTH_WINDOW;
+                    if self.stop.load(Ordering::SeqCst) || unauthenticated_too_long || call.elapsed() >= self.patience { return Err(e); }
+                }
+                other => return other,
+            }
+        }
+    }
+}
+impl Write for Patient {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> { self.inner.write(data) }
+    fn flush(&mut self) -> io::Result<()> { self.inner.flush() }
+}
+
+/// Binds `label` now (a bind error is the caller's) and serves the bridge on a thread until `stop` is set. One
+/// connection at a time; a connection that fails authentication is dropped without touching `host`. The label is
+/// released when the thread ends, within about one accept deadline of `stop`.
+pub(crate) fn serve(label: &str, token: &str, host: Arc<dyn ToolHost + Send + Sync>, stop: Arc<AtomicBool>) -> io::Result<std::thread::JoinHandle<()>> {
+    let mut endpoint = ipc::bind(label, None)?;
+    let token = token.to_owned();
+    std::thread::Builder::new().name("aether-mcp-bridge".into()).spawn(move || {
+        while !stop.load(Ordering::SeqCst) {
+            match endpoint.accept(POLL) {
+                Ok(stream) => {
+                    converse(stream, &token, &*host, &stop);
+                    if reset(&mut endpoint).is_err() { break; }
+                }
+                Err(e) if e.kind() == io::ErrorKind::TimedOut => {}
+                Err(_) => {
+                    if reset(&mut endpoint).is_err() { break; }
+                    std::thread::sleep(PACE);
+                }
+            }
+        }
+    })
+}
+
+fn reset(endpoint: &mut LocalIpcEndpoint) -> io::Result<()> {
+    let mut result = endpoint.reset();
+    for _ in 1..RESET_ATTEMPTS {
+        if result.is_ok() { break; }
+        std::thread::sleep(PACE);
+        result = endpoint.reset();
+    }
+    result
+}
+
+/// One connection, from handshake to the end of the stream. Every failure just ends it.
+fn converse(stream: IpcStream, token: &str, host: &dyn ToolHost, stop: &Arc<AtomicBool>) {
+    let authed = Arc::new(AtomicBool::new(false));
+    let patient = Patient { inner: stream, stop: stop.clone(), authed: authed.clone(), patience: Duration::from_secs(24 * 3600), started: Instant::now() };
+    let Ok(mut session) = Session::accept(patient, |p: &Patient| p.inner.verify_peer_user()) else { return };
+    match session.read::<ClientMsg>() {
+        Ok(ClientMsg::Auth { token: given }) if constant_time_eq(given.as_bytes(), token.as_bytes()) => {}
+        _ => return, // wrong token or a line before auth: nothing is echoed and the host is never called
+    }
+    authed.store(true, Ordering::SeqCst);
+    if session.write(&ServerMsg::AuthOk).is_err() { return; }
+    while !stop.load(Ordering::SeqCst) {
+        let Ok(ClientMsg::Line { text }) = session.read::<ClientMsg>() else { return };
+        let lines = match serde_json::from_str::<Value>(&text) {
+            Ok(message) => {
+                let handled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| mcp_rpc::handle(host, &message)));
+                let Ok(out) = handled else { return };
+                out.iter().map(Value::to_string).collect()
+            }
+            Err(_) => Vec::new(), // not JSON: ignored
+        };
+        if session.write(&ServerMsg::Lines { lines }).is_err() { return; }
+    }
+}
+
+/// The client end of one authenticated bridge connection.
+pub(crate) struct Client { session: Session<Patient> }
+impl Client {
+    pub(crate) fn connect(label: &str, token: &str, timeout: Duration) -> io::Result<Self> {
+        let patient = Patient {
+            inner: IpcStream::connect(label, timeout)?,
+            stop: Arc::new(AtomicBool::new(false)),
+            authed: Arc::new(AtomicBool::new(true)),
+            patience: CALL_PATIENCE,
+            started: Instant::now(),
+        };
+        let mut session = Session::connect(patient, |p: &Patient| p.inner.verify_peer_user())?;
+        session.write(&ClientMsg::Auth { token: token.to_owned() })?;
+        match session.read::<ServerMsg>()? {
+            ServerMsg::AuthOk => Ok(Self { session }),
+            ServerMsg::Lines { .. } => Err(io::Error::new(io::ErrorKind::InvalidData, "unexpected bridge reply")),
+        }
+    }
+
+    /// Sends one stdin line and returns the lines the engine wants written to stdout.
+    pub(crate) fn exchange(&mut self, line: &str) -> io::Result<Vec<String>> {
+        self.session.write(&ClientMsg::Line { text: line.to_owned() })?;
+        match self.session.read::<ServerMsg>()? {
+            ServerMsg::Lines { lines } => Ok(lines),
+            ServerMsg::AuthOk => Err(io::Error::new(io::ErrorKind::InvalidData, "unexpected bridge reply")),
+        }
+    }
+}
+
+/// Exactly `--pipe <label> --token <token>`, each once, in either order.
+fn parse_args(args: &[OsString]) -> Option<(String, String)> {
+    let (mut pipe, mut token) = (None, None);
+    let mut it = args.iter();
+    while let Some(flag) = it.next() {
+        let slot = match flag.to_str()? {
+            "--pipe" => &mut pipe,
+            "--token" => &mut token,
+            _ => return None,
+        };
+        if slot.is_some() { return None; }
+        *slot = Some(it.next()?.to_str()?.to_owned());
+    }
+    Some((pipe?, token?))
+}
+
+/// Entry of `aether-tui --mcp-bridge ...`: relays stdin/stdout to the engine. Exit code: 0 on stdin EOF, 1 when the
+/// engine is unavailable or a line is too long, 2 for bad arguments (the message never names the values).
+pub fn main(args: &[OsString]) -> i32 {
+    let Some((label, token)) = parse_args(args) else {
+        eprintln!("aether-mcp-bridge: uso: {FLAG} --pipe <nombre> --token <token>");
+        return 2;
+    };
+    let stdout = io::stdout();
+    relay(io::stdin().lock(), stdout.lock(), || Client::connect(&label, &token, CONNECT_TIMEOUT))
+}
+
+/// The relay itself: one line in, the engine's lines out, in order. The engine is connected on the first line, so an
+/// unreachable engine can answer the request that is waiting.
+fn relay(mut input: impl BufRead, mut output: impl Write, connect: impl FnOnce() -> io::Result<Client>) -> i32 {
+    let mut connect = Some(connect);
+    let mut client: Option<Client> = None;
+    loop {
+        let line = match read_line(&mut input) {
+            Ok(Some(line)) => line,
+            Ok(None) => return 0,
+            Err(_) => return 1,
+        };
+        let exchanged = match &mut client {
+            Some(client) => client.exchange(&line),
+            None => match connect.take() {
+                Some(connect) => connect().and_then(|fresh| client.insert(fresh).exchange(&line)),
+                None => Err(io::Error::from(io::ErrorKind::NotConnected)),
+            },
+        };
+        match exchanged {
+            Ok(lines) => {
+                for text in lines {
+                    if writeln!(output, "{text}").is_err() { return 1; }
+                }
+                if output.flush().is_err() { return 1; }
+            }
+            Err(_) => {
+                if let Some(id) = serde_json::from_str::<Value>(&line).ok().and_then(|m| m.get("id").filter(|id| !id.is_null()).cloned()) {
+                    let error = json!({"jsonrpc": "2.0", "id": id, "error": {"code": UNAVAILABLE_CODE, "message": UNAVAILABLE_TEXT}});
+                    let _ = writeln!(output, "{error}").and_then(|_| output.flush());
+                }
+                return 1;
+            }
+        }
+    }
+}
+
+/// The next non-blank line, `None` at EOF; a line longer than `MAX_FRAME` (or not UTF-8) is an error that ends the relay.
+fn read_line(input: &mut impl BufRead) -> io::Result<Option<String>> {
+    loop {
+        let mut raw = Vec::new();
+        let read = input.by_ref().take(mcp_rpc::MAX_FRAME as u64 + 1).read_until(b'\n', &mut raw)?;
+        if read == 0 { return Ok(None); }
+        if raw.last() == Some(&b'\n') { raw.pop(); }
+        if raw.last() == Some(&b'\r') { raw.pop(); }
+        if raw.len() > mcp_rpc::MAX_FRAME { return Err(io::Error::new(io::ErrorKind::InvalidData, "line too long")); }
+        let text = String::from_utf8(raw).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "line is not UTF-8"))?;
+        if !text.trim().is_empty() { return Ok(Some(text)); }
+    }
+}
+
+#[cfg(test)]
+mod tests;
