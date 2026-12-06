@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 const ENDPOINT: &str = "https://api.openai.com/v1/chat/completions";
 /// Room for the reply and for the reasoning these models do before it, which counts against the same limit: 8192 cut
 /// turns short (`finish_reason: "length"`).
-const MAX_COMPLETION_TOKENS: u32 = 32_000;
+pub(crate) const MAX_COMPLETION_TOKENS: u32 = 32_000;
 
 #[derive(Clone)]
 pub struct OpenAiApiProvider {
@@ -95,6 +95,15 @@ impl Provider for OpenAiApiProvider {
     fn name(&self) -> &'static str { "openai-api" }
     fn model(&self) -> String { self.model.clone() }
     fn effort(&self) -> Option<String> { self.effort.clone() }
+    fn native_runner(&self) -> Option<crate::assistant::native_api::ApiNativeRunner> {
+        #[cfg(not(test))]
+        let url = ENDPOINT;
+        #[cfg(test)]
+        let url = self.endpoint.as_str();
+        let me = self.clone();
+        Some(crate::assistant::native_api::ApiNativeRunner::new(crate::assistant::native_api::Wire::OpenAi, Arc::new(move || me.key()),
+            url, &self.model, self.effort.as_deref()))
+    }
     fn readiness(&self) -> Result<(), String> { self.key().map(|_| ()).ok_or_else(|| fail("no_key").message) }
     fn with_model(&self, model: &str) -> Option<Arc<dyn Provider>> {
         if !valid_model(model) { return None; }
@@ -123,7 +132,7 @@ impl Drop for AbandonOnExit {
 type Answer = (String, Usage);
 enum Update { Delta(String), Done(Result<Answer, AssistantError>) }
 
-fn fail(code: &'static str) -> AssistantError {
+pub(crate) fn fail(code: &'static str) -> AssistantError {
     AssistantError::new(code, match code {
         "cancelled" => "Cancelado",
         "no_key" => "No hay una clave para la API de OpenAI",
@@ -154,7 +163,7 @@ fn check_abandoned(abandoned: &AtomicBool) -> Result<(), AssistantError> {
     if abandoned.load(Ordering::SeqCst) { Err(fail("cancelled")) } else { Ok(()) }
 }
 
-fn post(endpoint: &str, key: &str, body: &str, timeout: Duration, abandoned: &AtomicBool) -> Result<ureq::Response, AssistantError> {
+pub(crate) fn post(endpoint: &str, key: &str, body: &str, timeout: Duration, abandoned: &AtomicBool) -> Result<ureq::Response, AssistantError> {
     let agent = ureq::AgentBuilder::new().redirects(0).timeout_connect(timeout).timeout(timeout).build();
     let request = agent.post(endpoint).set("Authorization", &format!("Bearer {key}"))
         .set("Content-Type", "application/json").set("Accept", "text/event-stream");

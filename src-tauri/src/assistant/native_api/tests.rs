@@ -1,0 +1,575 @@
+//! The API runner against a local HTTP server that scripts the model and a REAL `mcp_bridge::serve` with a fake host.
+use super::*;
+use crate::aether::mcp_bridge;
+use crate::aether::mcp_rpc::ToolHost;
+use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tiny_http::{Header, Response, Server};
+
+const KEY: &str = "synthetic-key-do-not-echo";
+fn model(wire: Wire) -> &'static str { match wire { Wire::Anthropic => "claude-sonnet-5-5", Wire::OpenAi => "gpt-6.1-sol", Wire::Deepseek => "deepseek-flash" } }
+const SECRET_BODY: &str = "BODY-SECRET-TEXT";
+const WIRES: [Wire; 3] = [Wire::Anthropic, Wire::OpenAi, Wire::Deepseek];
+
+// ---- the model's side: SSE bodies per wire ----
+
+fn sse(value: Value) -> String { format!("event: {}\r\ndata: {value}\r\n\r\n", value["type"].as_str().unwrap_or("message")) }
+
+/// A reply that only says `text`, as the wire writes it.
+fn says(wire: Wire, text: &str, input: u64, output: u64) -> String {
+    match wire {
+        Wire::Anthropic => {
+            sse(json!({"type":"message_start","message":{"type":"message","role":"assistant","content":[],"model":"server-model",
+                "usage":{"input_tokens":input,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":1}}}))
+            + &sse(json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}))
+            + &sse(json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}}))
+            + &sse(json!({"type":"content_block_stop","index":0}))
+            + &sse(json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":output}}))
+            + &sse(json!({"type":"message_stop"}))
+        }
+        _ => chunk(json!({"role":"assistant","content":text}), Value::Null)
+            + &chunk(json!({}), json!("stop"))
+            + &usage_chunk(input, output) + "data: [DONE]\r\n\r\n",
+    }
+}
+
+fn chunk(delta: Value, finish: Value) -> String {
+    format!("data: {}\r\n\r\n", json!({"model":"server-model","choices":[{"index":0,"delta":delta,"finish_reason":finish}]}))
+}
+fn usage_chunk(input: u64, output: u64) -> String {
+    format!("data: {}\r\n\r\n", json!({"model":"server-model","choices":[],"usage":{"prompt_tokens":input,"completion_tokens":output}}))
+}
+
+/// A reply that says `text` and then calls `name`, its arguments written in `fragments` (streamed as they are).
+fn calls(wire: Wire, text: &str, id: &str, name: &str, fragments: &[&str], input: u64, output: u64) -> String {
+    match wire {
+        Wire::Anthropic => {
+            let mut out = sse(json!({"type":"message_start","message":{"type":"message","role":"assistant","content":[],"model":"server-model",
+                "usage":{"input_tokens":input,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":1}}}));
+            let mut index = 0;
+            if !text.is_empty() {
+                out += &sse(json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}));
+                out += &sse(json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}}));
+                out += &sse(json!({"type":"content_block_stop","index":0}));
+                index = 1;
+            }
+            out += &sse(json!({"type":"content_block_start","index":index,"content_block":{"type":"tool_use","id":id,"name":name,"input":{}}}));
+            for f in fragments { out += &sse(json!({"type":"content_block_delta","index":index,"delta":{"type":"input_json_delta","partial_json":f}})); }
+            out += &sse(json!({"type":"content_block_stop","index":index}));
+            out + &sse(json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":output}})) + &sse(json!({"type":"message_stop"}))
+        }
+        _ => {
+            let mut out = String::new();
+            if !text.is_empty() { out += &chunk(json!({"role":"assistant","content":text}), Value::Null); }
+            let mut first = true;
+            for f in fragments {
+                let call = if first { json!({"index":0,"id":id,"type":"function","function":{"name":name,"arguments":f}}) } else { json!({"index":0,"function":{"arguments":f}}) };
+                out += &chunk(json!({"tool_calls":[call]}), Value::Null);
+                first = false;
+            }
+            out + &chunk(json!({}), json!("tool_calls")) + &usage_chunk(input, output) + "data: [DONE]\r\n\r\n"
+        }
+    }
+}
+
+// ---- the HTTP server ----
+
+struct Step { status: u16, body: String, delay: Duration }
+fn ok(body: String) -> Step { Step { status: 200, body, delay: Duration::ZERO } }
+
+struct Mock {
+    server: Arc<Server>,
+    url: String,
+    /// (path, body, whether the request carried the key the wire sends it with)
+    seen: Arc<Mutex<Vec<(String, Value, bool)>>>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+impl Mock {
+    fn new(wire: Wire, steps: Vec<Step>) -> Self {
+        let server = Arc::new(Server::http("127.0.0.1:0").unwrap());
+        let url = format!("http://{}/v1/chat", server.server_addr().to_ip().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (http, log) = (server.clone(), seen.clone());
+        let worker = std::thread::spawn(move || {
+            let mut steps = steps.into_iter();
+            for mut req in http.incoming_requests() {
+                let mut body = String::new();
+                req.as_reader().read_to_string(&mut body).unwrap();
+                let carries_key = req.headers().iter().any(|h| match wire {
+                    Wire::Anthropic => h.field.equiv("x-api-key") && h.value.as_str() == KEY,
+                    _ => h.field.equiv("Authorization") && h.value.as_str() == format!("Bearer {KEY}"),
+                });
+                log.lock().unwrap().push((req.url().to_owned(), serde_json::from_str(&body).unwrap_or(Value::Null), carries_key));
+                let step = steps.next().unwrap_or(Step { status: 500, body: String::new(), delay: Duration::ZERO });
+                std::thread::sleep(step.delay);
+                let mut response = Response::from_string(step.body).with_status_code(step.status);
+                response.add_header(Header::from_bytes("Content-Type", "text/event-stream").unwrap());
+                let _ = req.respond(response);
+            }
+        });
+        Self { server, url, seen, worker: Some(worker) }
+    }
+    fn requests(&self) -> Vec<Value> { self.seen.lock().unwrap().iter().map(|(_, b, _)| b.clone()).collect() }
+}
+impl Drop for Mock {
+    fn drop(&mut self) {
+        self.server.unblock();
+        let _ = self.worker.take().unwrap().join();
+    }
+}
+
+// ---- the engine's side: a real bridge and a fake host ----
+
+struct Host { calls: Mutex<Vec<(String, Value)>>, cancel: Arc<AtomicBool>, cancel_on_call: bool }
+impl ToolHost for Host {
+    fn tools(&self) -> Vec<Value> {
+        vec![json!({"name":"echo","description":"Echoes its message","inputSchema":{"type":"object","properties":{"msg":{"type":"string"}},"required":["msg"]}})]
+    }
+    fn call(&self, name: &str, args: Value) -> (String, bool) {
+        self.calls.lock().unwrap().push((name.to_owned(), args.clone()));
+        if self.cancel_on_call { self.cancel.store(true, Ordering::SeqCst); }
+        (format!("eco: {args}"), false)
+    }
+}
+
+struct Bridge { label: String, token: String, stop: Arc<AtomicBool>, host: Arc<Host>, thread: Option<std::thread::JoinHandle<()>> }
+impl Bridge {
+    fn start(cancel: Arc<AtomicBool>, cancel_on_call: bool) -> Self {
+        let (label, token) = (mcp_bridge::new_label(), mcp_bridge::new_token());
+        let host = Arc::new(Host { calls: Mutex::new(Vec::new()), cancel, cancel_on_call });
+        let dynamic: Arc<dyn ToolHost + Send + Sync> = host.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = mcp_bridge::serve(&label, &token, dynamic, stop.clone()).expect("bind");
+        Self { label, token, stop, host, thread: Some(thread) }
+    }
+    fn config(&self) -> Value { mcp_bridge::mcp_config(std::path::Path::new("aether-tui"), &self.label, &self.token) }
+    fn calls(&self) -> Vec<(String, Value)> { self.host.calls.lock().unwrap().clone() }
+}
+impl Drop for Bridge {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() { let _ = thread.join(); }
+    }
+}
+
+struct Run { result: std::result::Result<NativeAnswer, AssistantError>, deltas: Vec<String>, requests: Vec<Value>, tool_calls: Vec<(String, Value)>, paths: Vec<String>, key_ok: bool, elapsed: Duration }
+
+struct Setup { max_turns: u32, wall_clock: Duration, cancel_on_call: bool, effort: Option<&'static str> }
+fn setup() -> Setup { Setup { max_turns: 20, wall_clock: Duration::from_secs(20), cancel_on_call: false, effort: None } }
+
+fn runner(wire: Wire, url: &str, effort: Option<&str>) -> ApiNativeRunner {
+    ApiNativeRunner::new(wire, Arc::new(|| Some(KEY.to_owned())), url, model(wire), effort)
+}
+
+fn run(wire: Wire, steps: Vec<Step>, s: Setup) -> Run {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let bridge = Bridge::start(cancel.clone(), s.cancel_on_call);
+    let mock = Mock::new(wire, steps);
+    let deltas = Mutex::new(Vec::new());
+    let req = NativeRequest { system: "SYSTEM", prompt: "PROMPT", mcp_config: bridge.config(), max_turns: s.max_turns, wall_clock: s.wall_clock, model: None, effort: s.effort };
+    let began = Instant::now();
+    let result = runner(wire, &mock.url, None).run_native(&req, &cancel, &|t| deltas.lock().unwrap().push(t.to_owned()));
+    let elapsed = began.elapsed();
+    let (paths, key_ok) = { let seen = mock.seen.lock().unwrap(); (seen.iter().map(|r| r.0.clone()).collect(), seen.iter().all(|r| r.2)) };
+    Run { result, deltas: deltas.into_inner().unwrap(), requests: mock.requests(), tool_calls: bridge.calls(), paths, key_ok, elapsed }
+}
+
+fn code(r: &Run) -> &'static str { r.result.as_ref().err().map(|e| e.code).unwrap_or("ok") }
+
+fn schema() -> Value { json!({"type":"object","properties":{"msg":{"type":"string"}},"required":["msg"]}) }
+
+// ---- (a) a tool, then the answer ----
+
+#[test]
+fn a_scripted_model_calls_one_tool_then_answers_on_every_wire() {
+    for wire in WIRES {
+        let r = run(wire, vec![ok(calls(wire, "Voy a leer. ", "call_1", "echo", &["{\"msg\":", "\"hola\"}"], 10, 3)), ok(says(wire, "Listo.", 20, 4))], setup());
+        let answer = r.result.as_ref().unwrap_or_else(|e| panic!("{wire:?}: {} {}", e.code, e.message));
+        assert_eq!(answer.text, "Listo.", "{wire:?}");
+        assert_eq!(answer.model, "server-model", "{wire:?}: the model as the API reports it");
+        assert_eq!(r.deltas, ["Voy a leer. ", "Listo."], "{wire:?}");
+        assert_eq!(r.tool_calls, [("echo".to_owned(), json!({"msg":"hola"}))], "{wire:?}");
+        let usage = answer.usage.unwrap();
+        assert_eq!((usage.input, usage.output), (Some(30), Some(7)), "{wire:?}: summed over both requests");
+        assert!(r.key_ok, "{wire:?}");
+        assert_eq!(r.requests.len(), 2, "{wire:?}");
+        let (first, second) = (&r.requests[0], &r.requests[1]);
+        assert_eq!(first["stream"], true);
+        assert_eq!(first["model"], model(wire));
+        match wire {
+            Wire::Anthropic => {
+                assert_eq!(first["tools"], json!([{"name":"echo","description":"Echoes its message","input_schema":schema()}]));
+                assert_eq!(first["system"][0]["text"], "SYSTEM");
+                assert_eq!(first["messages"], json!([{"role":"user","content":"PROMPT"}]));
+                assert_eq!(second["messages"][1], json!({"role":"assistant","content":[
+                    {"type":"text","text":"Voy a leer. "},{"type":"tool_use","id":"call_1","name":"echo","input":{"msg":"hola"}}]}));
+                assert_eq!(second["messages"][2], json!({"role":"user","content":[
+                    {"type":"tool_result","tool_use_id":"call_1","content":"eco: {\"msg\":\"hola\"}"}]}));
+            }
+            _ => {
+                assert_eq!(first["tools"], json!([{"type":"function","function":{"name":"echo","description":"Echoes its message","parameters":schema()}}]));
+                assert_eq!(first["messages"][0], json!({"role":"system","content":"SYSTEM"}));
+                assert_eq!(first["messages"][1], json!({"role":"user","content":"PROMPT"}));
+                assert_eq!(second["messages"][2], json!({"role":"assistant","content":"Voy a leer. ","tool_calls":[
+                    {"id":"call_1","type":"function","function":{"name":"echo","arguments":"{\"msg\":\"hola\"}"}}]}));
+                assert_eq!(second["messages"][3], json!({"role":"tool","tool_call_id":"call_1","content":"eco: {\"msg\":\"hola\"}"}));
+                assert!(first.get("response_format").is_none(), "{wire:?}: no JSON mode on the native path");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_requests_name_the_wires_own_path_and_limits() {
+    let r = run(Wire::OpenAi, vec![ok(says(Wire::OpenAi, "ok", 1, 1))], Setup { effort: Some("high"), ..setup() });
+    assert_eq!(r.paths, ["/v1/chat"]);
+    assert_eq!(r.requests[0]["stream_options"], json!({"include_usage":true}));
+    assert_eq!(r.requests[0]["max_completion_tokens"], 32000);
+}
+
+// ---- (b) fail closed ----
+
+#[test]
+fn a_tool_the_bridge_did_not_list_stops_the_run_before_anything_is_called() {
+    for wire in WIRES {
+        let r = run(wire, vec![ok(calls(wire, "", "call_1", "rm_rf", &["{}"], 1, 1)), ok(says(wire, "no", 1, 1))], setup());
+        assert_eq!(code(&r), "tool_use", "{wire:?}");
+        assert!(r.tool_calls.is_empty(), "{wire:?}: the host was never called");
+        assert_eq!(r.requests.len(), 1, "{wire:?}");
+    }
+}
+
+#[test]
+fn one_unlisted_call_among_listed_ones_calls_none_of_them() {
+    let wire = Wire::OpenAi;
+    let body = chunk(json!({"tool_calls":[{"index":0,"id":"a","type":"function","function":{"name":"echo","arguments":"{\"msg\":\"x\"}"}},
+        {"index":1,"id":"b","type":"function","function":{"name":"shell","arguments":"{}"}}]}), Value::Null)
+        + &chunk(json!({}), json!("tool_calls")) + "data: [DONE]\r\n\r\n";
+    let r = run(wire, vec![ok(body)], setup());
+    assert_eq!(code(&r), "tool_use");
+    assert!(r.tool_calls.is_empty());
+}
+
+#[test]
+fn a_server_side_tool_block_on_the_anthropic_wire_is_refused() {
+    for block in [json!({"type":"server_tool_use","id":"s1","name":"web_search","input":{}}), json!({"type":"mcp_tool_use","id":"m1","name":"x","server_name":"y","input":{}}),
+        json!({"type":"tool_use","id":"t1","name":"echo","input":{},"caller":{"type":"code_execution_20250825","tool_id":"srv"}})] {
+        let body = sse(json!({"type":"message_start","message":{"type":"message","role":"assistant","content":[],"model":"m","usage":{}}}))
+            + &sse(json!({"type":"content_block_start","index":0,"content_block":block}))
+            + &sse(json!({"type":"content_block_stop","index":0}))
+            + &sse(json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":1}})) + &sse(json!({"type":"message_stop"}));
+        let r = run(Wire::Anthropic, vec![ok(body)], setup());
+        assert_eq!(code(&r), "tool_use", "{block}");
+        assert!(r.tool_calls.is_empty());
+    }
+}
+
+#[test]
+fn a_non_function_tool_on_the_chat_wires_is_refused() {
+    for call in [json!({"index":0,"id":"c","type":"custom","custom":{"name":"echo","input":"x"}}), json!({"index":0,"id":"c","type":"mcp","function":{"name":"echo","arguments":"{}"}})] {
+        for wire in [Wire::OpenAi, Wire::Deepseek] {
+            let body = chunk(json!({"tool_calls":[call]}), Value::Null) + &chunk(json!({}), json!("tool_calls")) + "data: [DONE]\r\n\r\n";
+            let r = run(wire, vec![ok(body)], setup());
+            assert_eq!(code(&r), "tool_use", "{wire:?} {call}");
+            assert!(r.tool_calls.is_empty());
+        }
+    }
+    let legacy = chunk(json!({"function_call":{"name":"echo","arguments":"{}"}}), Value::Null) + &chunk(json!({}), json!("function_call")) + "data: [DONE]\r\n\r\n";
+    let r = run(Wire::OpenAi, vec![ok(legacy)], setup());
+    assert_eq!(code(&r), "tool_use");
+    assert!(r.tool_calls.is_empty());
+}
+
+// ---- (c) arguments ----
+
+#[test]
+fn streamed_argument_fragments_are_assembled_by_index() {
+    for wire in [Wire::OpenAi, Wire::Deepseek] {
+        let body = chunk(json!({"tool_calls":[{"index":0,"id":"a","type":"function","function":{"name":"echo","arguments":""}}]}), Value::Null)
+            + &chunk(json!({"tool_calls":[{"index":0,"function":{"arguments":"{\"msg\":\"a"}}]}), Value::Null)
+            + &chunk(json!({"tool_calls":[{"index":1,"id":"b","type":"function","function":{"name":"echo","arguments":"{\"msg\""}}]}), Value::Null)
+            + &chunk(json!({"tool_calls":[{"index":0,"function":{"arguments":"b\"}"}}]}), Value::Null)
+            + &chunk(json!({"tool_calls":[{"index":1,"function":{"arguments":":\"c\"}"}}]}), Value::Null)
+            + &chunk(json!({}), json!("tool_calls")) + &usage_chunk(5, 2) + "data: [DONE]\r\n\r\n";
+        let r = run(wire, vec![ok(body), ok(says(wire, "fin", 6, 1))], setup());
+        assert_eq!(r.result.as_ref().map(|a| a.text.as_str()).ok(), Some("fin"), "{wire:?}");
+        assert_eq!(r.tool_calls, [("echo".to_owned(), json!({"msg":"ab"})), ("echo".to_owned(), json!({"msg":"c"}))], "{wire:?}");
+        let tools: Vec<_> = r.requests[1]["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "tool").map(|m| m["tool_call_id"].clone()).collect();
+        assert_eq!(tools, [json!("a"), json!("b")], "{wire:?}: one tool message per call, in order");
+    }
+}
+
+#[test]
+fn arguments_that_are_not_json_become_a_tool_error_for_the_model_and_nothing_is_called() {
+    for wire in WIRES {
+        let r = run(wire, vec![ok(calls(wire, "", "call_1", "echo", &["{\"msg\": "], 1, 1)), ok(says(wire, "sigo", 1, 1))], setup());
+        assert_eq!(r.result.as_ref().map(|a| a.text.as_str()).ok(), Some("sigo"), "{wire:?}");
+        assert!(r.tool_calls.is_empty(), "{wire:?}: the host never saw it");
+        let second = r.requests[1].to_string();
+        assert!(second.contains("call_1"), "{wire:?}: the model is told which call failed");
+        match wire {
+            Wire::Anthropic => assert_eq!(r.requests[1]["messages"][2]["content"][0]["is_error"], true),
+            _ => assert!(second.contains("\"arguments\":\"{}\""), "{wire:?}: the broken arguments are not replayed"),
+        }
+    }
+}
+
+// ---- (d) turns ----
+
+#[test]
+fn max_turns_n_passes_and_n_plus_one_fails() {
+    for wire in WIRES {
+        let tool = || ok(calls(wire, "", "c", "echo", &["{\"msg\":\"x\"}"], 1, 1));
+        let r = run(wire, vec![tool(), tool(), ok(says(wire, "fin", 1, 1))], Setup { max_turns: 2, ..setup() });
+        assert_eq!(r.result.as_ref().map(|a| a.text.as_str()).ok(), Some("fin"), "{wire:?}: N tool requests, then the answer");
+        assert_eq!(r.tool_calls.len(), 2);
+        let r = run(wire, vec![tool(), tool(), tool(), ok(says(wire, "fin", 1, 1))], Setup { max_turns: 2, ..setup() });
+        assert_eq!(code(&r), "max_turns", "{wire:?}");
+        assert_eq!(r.tool_calls.len(), 2, "{wire:?}: the third request's call never ran");
+        assert_eq!(r.requests.len(), 3, "{wire:?}");
+    }
+}
+
+// ---- (e) cancel ----
+
+#[test]
+fn a_call_that_sets_cancel_ends_the_run_with_no_further_request() {
+    for wire in WIRES {
+        let r = run(wire, vec![ok(calls(wire, "", "c", "echo", &["{\"msg\":\"x\"}"], 1, 1)), ok(says(wire, "no", 1, 1))], Setup { cancel_on_call: true, ..setup() });
+        assert_eq!(code(&r), "cancelled", "{wire:?}");
+        assert_eq!(r.tool_calls.len(), 1, "{wire:?}");
+        assert_eq!(r.requests.len(), 1, "{wire:?}: nothing was sent after the Ask");
+    }
+}
+
+#[test]
+fn the_calls_queued_behind_the_one_that_cancelled_are_not_made() {
+    let wire = Wire::OpenAi;
+    let body = chunk(json!({"tool_calls":[{"index":0,"id":"a","type":"function","function":{"name":"echo","arguments":"{\"msg\":\"1\"}"}},
+        {"index":1,"id":"b","type":"function","function":{"name":"echo","arguments":"{\"msg\":\"2\"}"}}]}), Value::Null)
+        + &chunk(json!({}), json!("tool_calls")) + "data: [DONE]\r\n\r\n";
+    let r = run(wire, vec![ok(body)], Setup { cancel_on_call: true, ..setup() });
+    assert_eq!(code(&r), "cancelled");
+    assert_eq!(r.tool_calls.len(), 1);
+}
+
+#[test]
+fn cancel_while_the_model_streams_returns_promptly() {
+    for wire in WIRES {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let bridge = Bridge::start(cancel.clone(), false);
+        let mock = Mock::new(wire, vec![Step { status: 200, body: says(wire, "tarde", 1, 1), delay: Duration::from_millis(1200) }]);
+        let req = NativeRequest { system: "S", prompt: "P", mcp_config: bridge.config(), max_turns: 20, wall_clock: Duration::from_secs(20), model: None, effort: None };
+        let flag = cancel.clone();
+        let trigger = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(200)); flag.store(true, Ordering::SeqCst); });
+        let started = Instant::now();
+        let result = runner(wire, &mock.url, None).run_native(&req, &cancel, &|_| {});
+        trigger.join().unwrap();
+        assert_eq!(result.err().map(|e| e.code), Some("cancelled"), "{wire:?}");
+        assert!(started.elapsed() < Duration::from_millis(900), "{wire:?}: {:?}", started.elapsed());
+    }
+}
+
+#[test]
+fn a_run_that_starts_cancelled_sends_nothing() {
+    let cancel = Arc::new(AtomicBool::new(true));
+    let bridge = Bridge::start(cancel.clone(), false);
+    let mock = Mock::new(Wire::Anthropic, vec![ok(says(Wire::Anthropic, "no", 1, 1))]);
+    let req = NativeRequest { system: "S", prompt: "P", mcp_config: bridge.config(), max_turns: 20, wall_clock: Duration::from_secs(20), model: None, effort: None };
+    let result = runner(Wire::Anthropic, &mock.url, None).run_native(&req, &cancel, &|_| {});
+    assert_eq!(result.err().map(|e| e.code), Some("cancelled"));
+    assert!(mock.requests().is_empty());
+}
+
+// ---- (f) wall clock ----
+
+#[test]
+fn the_wall_clock_ends_the_run_with_a_timeout() {
+    for wire in WIRES {
+        let r = run(wire, vec![Step { status: 200, body: says(wire, "tarde", 1, 1), delay: Duration::from_millis(1500) }], Setup { wall_clock: Duration::from_millis(400), ..setup() });
+        assert_eq!(code(&r), "timeout", "{wire:?}");
+        assert!(r.elapsed < Duration::from_millis(1000), "{wire:?}: {:?}", r.elapsed);
+    }
+}
+
+// ---- (g) HTTP errors ----
+
+fn expected(wire: Wire, status: u16, code: &'static str) -> AssistantError {
+    match wire {
+        Wire::Anthropic => crate::assistant_anthropic_api::fail(code),
+        Wire::OpenAi => crate::assistant_openai_api::fail(code),
+        Wire::Deepseek => crate::assistant_deepseek::status_error(status),
+    }
+}
+
+#[test]
+fn http_errors_carry_the_providers_fixed_wording_and_nothing_else() {
+    for wire in WIRES {
+        for (status, code) in [(401, "unauthorized"), (429, "rate_limited"), (500, "server")] {
+            let body = json!({"error":{"message":SECRET_BODY,"type":"x"}}).to_string();
+            let r = run(wire, vec![Step { status, body, delay: Duration::ZERO }], setup());
+            let err = r.result.err().unwrap_or_else(|| panic!("{wire:?} {status}"));
+            let want = expected(wire, status, code);
+            assert_eq!((err.code, err.message.as_str()), (want.code, want.message.as_str()), "{wire:?} {status}");
+            assert_eq!(err.code, code);
+            assert!(!err.message.contains(KEY) && !err.message.contains(SECRET_BODY), "{wire:?} {status}: {}", err.message);
+            assert!(r.tool_calls.is_empty());
+        }
+    }
+}
+
+#[test]
+fn a_missing_key_is_the_providers_no_key_and_nothing_is_sent() {
+    for wire in WIRES {
+        let cancel = AtomicBool::new(false);
+        let bridge = Bridge::start(Arc::new(AtomicBool::new(false)), false);
+        let mock = Mock::new(wire, vec![]);
+        let req = NativeRequest { system: "S", prompt: "P", mcp_config: bridge.config(), max_turns: 20, wall_clock: Duration::from_secs(5), model: None, effort: None };
+        let none = ApiNativeRunner::new(wire, Arc::new(|| Some("  ".to_owned())), &mock.url, model(wire), None);
+        let err = none.run_native(&req, &cancel, &|_| {}).err().unwrap();
+        assert_eq!(err.code, "no_key", "{wire:?}");
+        assert!(mock.requests().is_empty());
+    }
+}
+
+#[test]
+fn a_bridge_that_cannot_be_reached_is_a_provider_error_and_nothing_is_sent() {
+    let mock = Mock::new(Wire::OpenAi, vec![ok(says(Wire::OpenAi, "no", 1, 1))]);
+    let config = mcp_bridge::mcp_config(std::path::Path::new("aether-tui"), "aether-mcp-nonexistent0", "token");
+    let req = NativeRequest { system: "S", prompt: "P", mcp_config: config, max_turns: 20, wall_clock: Duration::from_secs(5), model: None, effort: None };
+    let err = runner(Wire::OpenAi, &mock.url, None).run_native(&req, &AtomicBool::new(false), &|_| {}).err().unwrap();
+    assert_eq!(err.code, "provider");
+    assert!(mock.requests().is_empty());
+    let req = NativeRequest { mcp_config: json!({}), ..req };
+    assert_eq!(runner(Wire::OpenAi, &mock.url, None).run_native(&req, &AtomicBool::new(false), &|_| {}).err().map(|e| e.code), Some("provider"));
+}
+
+// ---- wire details ----
+
+#[test]
+fn deepseek_keeps_its_model_and_effort_rules_and_returns_its_reasoning_with_the_calls() {
+    let wire = Wire::Deepseek;
+    let first = chunk(json!({"reasoning_content":"pienso "}), Value::Null) + &chunk(json!({"reasoning_content":"un poco"}), Value::Null)
+        + &chunk(json!({"tool_calls":[{"index":0,"id":"c","type":"function","function":{"name":"echo","arguments":"{\"msg\":\"x\"}"}}]}), Value::Null)
+        + &chunk(json!({}), json!("tool_calls")) + "data: [DONE]\r\n\r\n";
+    let r = run(wire, vec![ok(first), ok(says(wire, "fin", 1, 1))], Setup { effort: Some("high"), ..setup() });
+    assert_eq!(code(&r), "ok");
+    // The setup's effort goes in the request, validated against the engine's table: `high` is DeepSeek's.
+    let (one, two) = (&r.requests[0], &r.requests[1]);
+    assert_eq!((one["thinking"].clone(), one["reasoning_effort"].clone()), (json!({"type":"enabled"}), json!("high")));
+    assert!(one.get("max_tokens").is_none() && one.get("response_format").is_none());
+    assert_eq!(two["messages"][2]["reasoning_content"], "pienso un poco");
+    assert_eq!(r.deltas, ["fin"], "the reasoning is never shown");
+    let plain = run(wire, vec![ok(says(wire, "ok", 1, 1))], setup());
+    assert_eq!((plain.requests[0]["thinking"].clone(), plain.requests[0]["max_tokens"].clone()), (json!({"type":"disabled"}), json!(8192)));
+    assert!(plain.requests[0].get("reasoning_effort").is_none());
+    let unknown = run(wire, vec![ok(says(wire, "ok", 1, 1))], Setup { effort: Some("ultra"), ..setup() });
+    assert!(unknown.requests[0].get("reasoning_effort").is_none(), "an effort the model lacks never reaches the request");
+}
+
+#[test]
+fn anthropic_thinking_blocks_go_back_unchanged_with_the_tool_call() {
+    let wire = Wire::Anthropic;
+    let first = sse(json!({"type":"message_start","message":{"type":"message","role":"assistant","content":[],"model":"m","usage":{}}}))
+        + &sse(json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}))
+        + &sse(json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hmm"}}))
+        + &sse(json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig=="}}))
+        + &sse(json!({"type":"content_block_stop","index":0}))
+        + &sse(json!({"type":"content_block_start","index":1,"content_block":{"type":"redacted_thinking","data":"opaque"}}))
+        + &sse(json!({"type":"content_block_stop","index":1}))
+        + &sse(json!({"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"t","name":"echo","input":{}}}))
+        + &sse(json!({"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":""}}))
+        + &sse(json!({"type":"content_block_stop","index":2}))
+        + &sse(json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":1}})) + &sse(json!({"type":"message_stop"}));
+    let r = run(wire, vec![ok(first), ok(says(wire, "fin", 1, 1))], setup());
+    assert_eq!(code(&r), "ok");
+    assert_eq!(r.tool_calls, [("echo".to_owned(), json!({}))], "no arguments is an empty object");
+    assert_eq!(r.requests[1]["messages"][1]["content"], json!([
+        {"type":"thinking","thinking":"hmm","signature":"sig=="}, {"type":"redacted_thinking","data":"opaque"},
+        {"type":"tool_use","id":"t","name":"echo","input":{}}]));
+    assert_eq!(r.deltas, ["fin"]);
+}
+
+#[test]
+fn anthropic_effort_and_a_model_override_come_from_the_request_only_when_valid() {
+    let cancel = AtomicBool::new(false);
+    let bridge = Bridge::start(Arc::new(AtomicBool::new(false)), false);
+    let mock = Mock::new(Wire::Anthropic, vec![ok(says(Wire::Anthropic, "ok", 1, 1))]);
+    let req = NativeRequest { system: "S", prompt: "P", mcp_config: bridge.config(), max_turns: 5, wall_clock: Duration::from_secs(5), model: Some("claude-other"), effort: Some("not-an-effort") };
+    runner(Wire::Anthropic, &mock.url, None).run_native(&req, &cancel, &|_| {}).unwrap();
+    let body = &mock.requests()[0];
+    assert_eq!(body["model"], "claude-other");
+    assert!(body.get("output_config").is_none());
+}
+
+#[test]
+fn a_reply_that_ends_without_its_terminator_is_truncated_not_an_answer() {
+    for wire in WIRES {
+        let full = says(wire, "corta", 1, 1);
+        let cut = full[..full.len() - if wire == Wire::Anthropic { 40 } else { 80 }].to_owned();
+        let r = run(wire, vec![ok(cut)], setup());
+        assert!(matches!(code(&r), "truncated" | "invalid"), "{wire:?}: {}", code(&r));
+    }
+}
+
+// ---- the envelope is unchanged (h) ----
+
+#[test]
+fn the_deepseek_envelope_body_still_never_carries_tools() {
+    for effort in [None, Some("none"), Some("high")] {
+        let body = crate::assistant_deepseek::request_body_with("deepseek-flash", effort, "Reply JSON");
+        assert!(body.get("tools").is_none() && body.get("tool_choice").is_none(), "{effort:?}");
+        assert_eq!(body["messages"], json!([{"role":"user","content":"Reply JSON"}]));
+    }
+}
+
+#[test]
+fn the_providers_build_their_runners_from_their_own_endpoint_model_and_effort() {
+    use crate::assistant::Provider;
+    let key: crate::assistant_deepseek::KeySource = Arc::new(|| Some(KEY.to_owned()));
+    let anthropic = crate::assistant_anthropic_api::AnthropicApiProvider::new(key.clone(), "claude-sonnet-5-5", "").unwrap();
+    let openai = crate::assistant_openai_api::OpenAiApiProvider::new(key.clone(), "gpt-6.1-sol").unwrap();
+    let deepseek = crate::assistant_deepseek::DeepseekProvider::new(key, Arc::new(crate::assistant_deepseek::SpendLog::new()));
+    let parts = |p: &dyn Provider| p.native_runner().expect("native").parts();
+    assert_eq!(parts(&anthropic), (Wire::Anthropic, "https://api.anthropic.com/v1/messages".to_owned(), "claude-sonnet-5-5".to_owned(), None));
+    assert_eq!(parts(&openai), (Wire::OpenAi, "https://api.openai.com/v1/chat/completions".to_owned(), "gpt-6.1-sol".to_owned(), None));
+    assert_eq!(parts(&deepseek), (Wire::Deepseek, "https://api.deepseek.com/chat/completions".to_owned(), "deepseek-flash".to_owned(), None));
+    let high = deepseek.with_effort("high").unwrap();
+    assert_eq!(parts(&*high).3.as_deref(), Some("high"));
+    assert!(crate::assistant_deepseek::DeepseekProvider::new(Arc::new(|| None), Arc::new(crate::assistant_deepseek::SpendLog::new())).native_runner().is_some());
+}
+
+// ---- LIVE: one tiny call per provider, only where a key is already stored ----
+
+fn live(provider: Option<std::sync::Arc<dyn crate::assistant::Provider>>, label: &str) {
+    let Some(provider) = provider.filter(|p| p.readiness().is_ok()) else { println!("{label}: not run: no key"); return; };
+    let runner = provider.native_runner().expect("the provider has a native runner");
+    let cancel = Arc::new(AtomicBool::new(false));
+    let bridge = Bridge::start(cancel.clone(), false);
+    let req = NativeRequest {
+        system: "Eres una prueba. Usa la herramienta `echo` exactamente una vez con msg=\"ping\" y luego responde solo con la palabra que devolvió.",
+        prompt: "Llama a echo con msg ping.", mcp_config: bridge.config(), max_turns: 4, wall_clock: Duration::from_secs(90), model: None, effort: None,
+    };
+    let answer = runner.run_native(&req, &cancel, &|_| {}).unwrap_or_else(|e| panic!("{label}: {} {}", e.code, e.message));
+    assert_eq!(bridge.calls().first().map(|c| c.0.as_str()), Some("echo"), "{label}");
+    println!("{label}: ok, model={}, answer_len={}, usage={:?}", answer.model, answer.text.len(), answer.usage.map(|u| (u.input, u.output)));
+}
+
+#[test]
+#[ignore = "live: one tiny call with the stored Anthropic key"]
+fn live_anthropic() { live(crate::assistant::api::Engine::Anthropic.configure_system().ok(), "anthropic-api"); }
+
+#[test]
+#[ignore = "live: one tiny call with the stored OpenAI key"]
+fn live_openai() { live(crate::assistant::api::Engine::OpenAi.configure_system().ok(), "openai-api"); }
+
+#[test]
+#[ignore = "live: one tiny call with the stored DeepSeek key"]
+fn live_deepseek() {
+    let service = Arc::new(crate::deepseek_balance::Service::system());
+    let key: crate::assistant_deepseek::KeySource = Arc::new(move || service.stored_key());
+    let provider: Arc<dyn crate::assistant::Provider> = Arc::new(crate::assistant_deepseek::DeepseekProvider::new(key, Arc::new(crate::assistant_deepseek::SpendLog::new())));
+    live(Some(provider), "deepseek");
+}

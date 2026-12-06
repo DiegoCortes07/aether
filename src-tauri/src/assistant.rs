@@ -13,6 +13,7 @@ pub mod usage;
 pub mod pricing;
 pub(crate) mod api;
 pub(crate) mod availability;
+pub(crate) mod native_api;
 use crate::model::{AgentEvent, Kind, Status as EventStatus};
 use crate::store::EventStore;
 use serde::{Deserialize, Serialize};
@@ -1141,6 +1142,10 @@ pub trait Provider: Send + Sync {
     /// The same provider asking for `effort` (a new value, like `with_model`), or `None` when it has no separate effort setting:
     /// AGY carries the effort in its model id, so changing it changes the model. Efforts are validated by `models` before this.
     fn with_effort(&self, _effort: &str) -> Option<Arc<dyn Provider>> { None }
+    /// The runner of native tool calls over the MCP bridge, for the providers that speak a function-calling API directly
+    /// (odd/tasks/aether-mcp-native.md T8, S6): the same key, endpoint, model and effort as this provider. The CLI engines and
+    /// anything else return `None`.
+    fn native_runner(&self) -> Option<native_api::ApiNativeRunner> { None }
     fn run(&self, prompt: &str, stop: &AtomicBool, limits: &Limits) -> Result<ProviderReply, AssistantError>;
     /// Runs the turn while forwarding live text chunks as they arrive. Providers without streaming
     /// fall back to `run` and emit nothing until completion.
