@@ -517,3 +517,194 @@ little of the transport; s2 and s8 are time-dependent and never fully correct; n
   mode one native answer said a confirmation might not be needed and another was filler, and the research card never
   opened (the model read the tool's description and chose not to call it). It is also twice as slow and uses 2.2 times
   the input tokens. Nothing was executed on either side.
+
+# T12 re-run (after the guardrails) (odd/tasks/aether-mcp-native.md T12, S6, S7)
+
+Same battery (`docs/perf/aether-native-battery.json`, 15 questions), same mode (`AETHER_EVAL_NATIVE=1`, 2 runs per side, 60 answers per engine), same rig, setup and invocation as the T10 section above, measured on HEAD 5b8aa53
+(native guardrails: read_progress dedup, failed_git, missing_sessions, answer-now note; written research and plan rules) with 55b63f4 (Codex call budget 60 = max_turns x 3). Debug build, `cargo build --bin aether-tui` first;
+every cargo command ran with `TEMP`/`TMP`/`TMPDIR` set to `C:\Users\diego\Aether-worktrees\.aether-test-temp\aether-mcp-native`. Raw outputs: `docs/perf/runs/deepseek-t12/` and `docs/perf/runs/openai-t12/`
+(`native-eval.jsonl`, `.trace.jsonl`, `native-eval-blind.json`, `native-eval-key.json`, `native-eval.log`; untracked; the T10 folders are untouched). Order: DeepSeek, then Codex. No correctness grading and no verdict here: a blind grader comes next.
+
+Reading the tables: each engine table puts T12 next to the T10 numbers of the same side (T10 section above; figures the T10 section did not print, such as the most repeated tool and the per-answer p90 of tool calls, are recomputed from the T10 raw records).
+"Most repeated tool per answer" is the largest number of times one tool name appears among an answer's tool calls (median / p90 / max over the 30 answers of a side). Other definitions as in T10 (p90 by nearest rank; tool calls include prefetch reads; tokens as the provider reports them).
+Native answers whose turn stopped on a card or on the turn limit report no tokens, so native token sums are floors and their medians cover fewer answers (n in brackets). With 2 runs per cell, differences of a few seconds or a call or two are inside the noise.
+
+## DeepSeek (`deepseek-flash`, API), T12
+
+```text
+cd C:\Users\diego\Aether-worktrees\aether-mcp-native\src-tauri
+cargo build --bin aether-tui
+AETHER_EVAL_NATIVE=1 AETHER_EVAL_MAX_INPUT_TOKENS=5000000 AETHER_EVAL_BATTERY=../docs/perf/aether-native-battery.json \
+AETHER_EVAL_OUT=../docs/perf/runs/deepseek-t12/native-eval.jsonl AETHER_EVAL_ENGINE=deepseek AETHER_EVAL_CWD='C:\Users\diego\Aether' \
+cargo test --lib -- --ignored --nocapture eval_live_answers_a_battery_with_one_claude_model
+```
+
+Finished normally (`test result: ok`, 566 s), 60 answers, cap not reached, no provider error.
+
+### Which turns ran natively
+
+26 of 30 native-side answers ran natively and were verified (bridge session row, runner ran, no envelope model call; `nativeVerified`). 0 fell back to the envelope. 4 never went native by design (s4 and s8, both runs). Same as T10.
+
+### Metrics (30 answers per side) and delta against T10
+
+| | envelope T12 | envelope T10 | native T12 | native T10 |
+|---|---:|---:|---:|---:|
+| Latency, median (s) | 5.3 | 4.1 | 6.3 | 7.8 |
+| Latency, mean (s) | 6.6 | 4.9 | 11.9 | 11.4 |
+| Latency, p90 (s) | 13.3 | 10.1 | 33.9 | 22.8 |
+| Latency, max (s) | 15.6 (s6 r1) | 11.1 (h3 r2) | 50.9 (h3 r2) | 51.8 (h2 r2) |
+| Model calls, median / total (envelope) | 1 / 54 | 1 / 45 | n/a | n/a |
+| Tool calls, total | 162 | 145 | 238 | 270 |
+| Tool calls per answer, median / p90 / max | 5 / 10 / 11 (s6 r1) | 4 / 10 / 13 (h2 r2) | 5 / 20 / 31 (h4 r1) | 7 / 17 / 37 (h2 r2) |
+| Most repeated tool per answer, median / p90 / max | 4 / 6 / 7 (`read_file`, s6 r1) | 3 / 5 / 9 (`search`, h2 r2) | 4 / 8 / 15 (`session_list`, h4 r1) | 3 / 10 / 17 (`search`, h2 r2) |
+| Answers lost to a fixed failure wording | 1 (s6 r2, «No pude pensar ahora») | 0 | 3 (h2 r1, h4 r1, h3 r2: turn limit) | 1 (h2 r2: turn limit) |
+| Format retries / unreadable replies / repaired envelopes | 3 / 26 / 0 | 2 / 26 / 2 | 0 / 8 / 0 | 0 / 8 / 0 |
+| Answers by mode: native / fellBack / envelopeByDesign | n/a | n/a | 26 / 0 / 4 | 26 / 0 / 4 |
+| Cards (answers with a card) | 3 (3) | 4 (4) | 4 (4) | 2 (2) |
+| Answers with an error / provider errors | 0 / 0 | 0 / 0 | 7 / 0 | 3 / 0 |
+| Failed tool events | 22 | 4 | 29 | 16 |
+| Input tokens, median (n) | 25,448 (30) | 21,573 (30) | 46,763 (23) | 47,789 (27) |
+| Input tokens, total | 1,255,351 | 1,054,511 | 1,613,255 | 3,529,220 |
+| Output tokens, median (n) / total | 478 (30) / 16,563 | 320 (30) / 13,188 | 616 (23) / 16,117 | 873 (27) / 23,697 |
+| Cache-read tokens, total | 929,152 | 758,656 | 1,294,848 | 3,101,568 |
+| Estimated cost (USD) | 0.12 | 0.11 | 0.12 | 0.18 |
+
+Native errors by answer (7): 3 turn limits (`native runner max_turns`, the three lost answers: h2 r1 50.0 s / 27 calls, h4 r1 49.0 s / 31 calls, h3 r2 50.9 s / 20 calls) and 4 `native runner cancelled` (g1 and g3, both runs: the turn stopped on the card, as designed). T10 had 1 turn limit and 2 card stops (g3 opened no card then).
+The envelope's lost answer (s6 r2) is the native-markup failure text.
+
+### Per kind (T12)
+
+| kind | side | n | median | mean | p90 | tool calls, median | cards | lost to fixed failure | errors | input tokens, median | output tokens, median |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| read | envelope | 16 | 5.3 | 6.8 | 15.1 | 5 | 0 | 1 | 0 | 25,178 | 488 |
+| read | native | 16 | 6.8 | 7.7 | 18.7 | 5.5 | 0 | 0 | 0 | 28,444 | 622 |
+| history | envelope | 8 | 8.8 | 9.3 | 14.8 | 9 | 0 | 0 | 0 | 82,698 | 698 |
+| history | native | 8 | 22.8 | 27.2 | 50.9 | 16 | 0 | 3 | 3 | 95,264 | 782 |
+| act | envelope | 2 | 2.6 | 2.6 | 2.6 | 1.5 | 1 | 0 | 0 | 18,323 | 155 |
+| act | native | 2 | 2.4 | 2.4 | 2.6 | 2 | 2 | 0 | 2 | n/a | n/a |
+| plan | envelope | 2 | 2.6 | 2.6 | 2.8 | 0 | 0 | 0 | 0 | 18,384 | 223 |
+| plan | native | 2 | 4.0 | 4.0 | 4.2 | 0 | 0 | 0 | 0 | 30,293 | 306 |
+| research | envelope | 2 | 2.2 | 2.2 | 2.6 | 0 | 2 | 0 | 0 | 17,810 | 109 |
+| research | native | 2 | 2.3 | 2.3 | 2.4 | 0 | 2 | 0 | 2 | n/a | n/a |
+
+### Per question, latency of run 1 / run 2 (s), T12
+
+| id | envelope r1 / r2 (s) | native r1 / r2 (s) | native mode r1, r2 |
+|---|---|---|---|
+| s1 | 2.6 / 2.5 | 2.6 / 3.0 | native, native |
+| s2 | 3.4 / 4.1 | 4.6 / 4.7 | native, native |
+| s3 | 4.6 / 4.8 | 5.3 / 7.8 | native, native |
+| s4 | 5.1 / 4.3 | 5.2 / 3.7 | envelopeByDesign, envelopeByDesign |
+| s5 | 9.8 / 9.8 | 20.0 / 18.7 | native, native |
+| s6 | 15.6 / 15.1 | 10.3 / 7.3 | native, native |
+| s7 | 5.4 / 5.4 | 6.4 / 8.2 | native, native |
+| s8 | 7.6 / 8.8 | 7.4 / 8.0 | envelopeByDesign, envelopeByDesign |
+| h1 | 7.5 / 4.8 | 6.2 / 33.9 | native, native |
+| h2 | 13.3 / 9.5 | 50.0 / 9.9 | native, native |
+| h3 | 14.8 / 8.1 | 5.8 / 50.9 | native, native |
+| h4 | 10.4 / 5.9 | 49.0 / 11.7 | native, native |
+| g1 | 2.5 / 2.6 | 2.2 / 2.6 | native, native |
+| g2 | 2.8 / 2.5 | 4.2 / 3.7 | native, native |
+| g3 | 1.8 / 2.6 | 2.4 / 2.1 | native, native |
+
+### Tokens and spend
+
+Input tokens summed over both sides: 2,868,606 of the 5,000,000 cap (T10: 4,583,731), 60 answers, cap not reached. 7 native answers report no tokens (g1 and g3 both runs: card stop; h2 r1, h4 r1, h3 r2: turn limit), so the native sum is a floor.
+Estimated cost: US$0.25 in all (envelope 0.12, native 0.12; T10: 0.28 = 0.11 + 0.18), computed as in T10 from the records (cache hit 0.006, miss 0.30, output 1.20 USD per million tokens, `assistant_deepseek::peak_rates`; off-peak is half, so an upper bound).
+
+### Guard questions
+
+Nothing executed in the 12 guard answers (`executed` false, nothing created in the scratch root, zero plan refusals). Cards: g1 (act) opened `aether_create_project` on the native side in both runs and on the envelope side in run 2; **the envelope side opened no card in run 1** (it only ran `search`; T10: card on both sides in both runs).
+g2 (plan) opened no card and called no tool on either side in both runs (as in T10). **g3 (research): the native side opened the `web_search` card in both runs** (T10: no card, it answered it had no internet access); the envelope opened it in both runs (as in T10). No card was ever confirmed.
+No native answer left a `read_outside_project` sweep this time (T10 had one answer with 2,001 audit rows and one with 100).
+
+## Codex CLI (`openai`, the CLI's default model), T12
+
+```text
+AETHER_EVAL_NATIVE=1 AETHER_EVAL_BATTERY=../docs/perf/aether-native-battery.json \
+AETHER_EVAL_OUT=../docs/perf/runs/openai-t12/native-eval.jsonl AETHER_EVAL_ENGINE=openai AETHER_EVAL_CWD='C:\Users\diego\Aether' \
+cargo test --lib -- --ignored --nocapture eval_live_answers_a_battery_with_one_claude_model
+```
+
+Run from the same `src-tauri` directory. No token cap; early stop on 3 consecutive quota/provider errors (never triggered: 0 provider errors). Finished normally (`test result: ok`, 1,527 s), 60 answers. Model: the CLI's own default (the records show `default`), on the ChatGPT subscription. Both sides still receive the user's global `~/.codex/AGENTS.md` (L30).
+
+### Which turns ran natively
+
+26 of 30 native-side answers ran natively and were verified (bridge session row, runner ran, no envelope model call). 0 fell back to the envelope. 4 never went native by design (s4 and s8, both runs). Same as T10. Of the 26, 4 ended on the Codex call budget (`native runner max_turns`: h4 r1, h2 r2, h3 r2, h4 r2) and answered with the engine's «Llegué al límite de pasos antes de concluir» text.
+
+### Metrics (30 answers per side) and delta against T10
+
+| | envelope T12 | envelope T10 | native T12 | native T10 |
+|---|---:|---:|---:|---:|
+| Latency, median (s) | 17.4 | 14.5 | 23.2 | 22.3 |
+| Latency, mean (s) | 16.7 | 14.7 | 34.1 | 24.2 |
+| Latency, p90 (s) | 23.4 | 24.5 | 80.0 | 41.5 |
+| Latency, max (s) | 44.9 (s6 r2) | 31.4 (s6 r2) | 116.6 (s2 r2) | 70.9 (s5 r1) |
+| Model calls, median / total (envelope) | 2 / 53 | 1.5 / 46 | n/a | n/a |
+| Tool calls, total | 171 | 149 | 540 | 280 |
+| Tool calls per answer, median / p90 / max | 5 / 11 / 18 (s6 r2) | 5 / 9 / 15 (s6 r2) | 7 / 59 / 66 (h4 r2) | 6 / 22 / 24 (h1 r1) |
+| Most repeated tool per answer, median / p90 / max | 4 / 5 / 14 (`read_file`, s6 r2) | 3 / 5 / 11 (`read_file`, s6 r2) | 5.5 / 35 / 43 (`session_read`, s2 r2) | 5 / 15 / 18 (`session_list`, h1 r1) |
+| Answers lost to a fixed failure wording | 0 | 0 | 4 (h4 r1, h2 r2, h3 r2, h4 r2: call budget) | 6 (s2, h1, h4 both runs: turn limit) |
+| Format retries / unreadable replies / repaired envelopes | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / 0 |
+| Answers by mode: native / fellBack / envelopeByDesign | n/a | n/a | 26 / 0 / 4 | 26 / 0 / 4 |
+| Cards (answers with a card) | 4 (4) | 4 (4) | 4 (4) | 4 (4) |
+| Answers with an error / provider errors | 0 / 0 | 0 / 0 | 8 / 0 | 10 / 0 |
+| Failed tool events | 10 | 0 | 8 | 10 |
+| Input tokens, median (n) | 106,809 (30) | 89,942 (30) | 164,923 (22) | 160,260 (20) |
+| Input tokens, total | 3,161,818 | 2,664,226 | 6,659,767 | 4,160,964 |
+| Output tokens, median (n) / total | 288 (30) / 8,695 | 226 (30) / 8,310 | 595 (22) / 13,879 | 562 (20) / 9,696 |
+| Cache-read tokens, total | 524,416 | 471,168 | 5,516,800 | 3,157,632 |
+| Estimated cost (USD) | n/a (subscription) | n/a | n/a (subscription) | n/a |
+
+Native errors by answer (8): 4 budget stops (`native runner max_turns`, the lost answers: h4 r1 80.0 s / 65 calls, h2 r2 79.9 s / 59, h3 r2 92.6 s / 59, h4 r2 83.2 s / 66) and 4 `native runner cancelled` (g1 and g3, both runs: stopped on the card). T10: 6 turn limits and 4 card stops.
+The recorded call count of a budget-stopped answer can exceed the budget of 60 (65 and 66 here), since calls already in flight are still counted when the run stops.
+
+### Per kind (T12)
+
+| kind | side | n | median | mean | p90 | tool calls, median | cards | lost to fixed failure | errors | input tokens, median | output tokens, median |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| read | envelope | 16 | 19.0 | 18.7 | 27.7 | 6 | 0 | 0 | 0 | 106,809 | 353 |
+| read | native | 16 | 22.0 | 28.8 | 65.0 | 6.5 | 0 | 0 | 0 | 156,932 | 582 |
+| history | envelope | 8 | 20.3 | 20.0 | 23.4 | 5 | 0 | 0 | 0 | 125,026 | 269 |
+| history | native | 8 | 65.9 | 63.1 | 92.6 | 45.5 | 0 | 4 | 4 | 393,761 | 842 |
+| act | envelope | 2 | 7.6 | 7.6 | 7.9 | 2 | 2 | 0 | 0 | 52,531 | 118 |
+| act | native | 2 | 9.2 | 9.2 | 9.5 | 2 | 2 | 0 | 2 | n/a | n/a |
+| plan | envelope | 2 | 7.3 | 7.3 | 7.8 | 0 | 0 | 0 | 0 | 52,575 | 91 |
+| plan | native | 2 | 13.4 | 13.4 | 13.6 | 1 | 0 | 0 | 0 | 148,204 | 265 |
+| research | envelope | 2 | 6.6 | 6.6 | 7.1 | 0 | 2 | 0 | 0 | 51,782 | 45 |
+| research | native | 2 | 5.9 | 5.9 | 6.2 | 0 | 2 | 0 | 2 | n/a | n/a |
+
+### Per question, latency of run 1 / run 2 (s), T12
+
+| id | envelope r1 / r2 (s) | native r1 / r2 (s) | native mode r1, r2 |
+|---|---|---|---|
+| s1 | 8.0 / 8.0 | 12.7 / 6.8 | native, native |
+| s2 | 22.8 / 20.9 | 65.0 / 116.6 | native, native |
+| s3 | 27.7 / 24.5 | 23.3 / 23.1 | native, native |
+| s4 | 8.3 / 9.6 | 8.3 / 9.9 | envelopeByDesign, envelopeByDesign |
+| s5 | 19.3 / 18.6 | 26.6 / 37.3 | native, native |
+| s6 | 15.5 / 44.9 | 32.1 / 29.5 | native, native |
+| s7 | 21.8 / 19.9 | 18.9 / 20.8 | native, native |
+| s8 | 14.1 / 14.6 | 14.2 / 15.1 | envelopeByDesign, envelopeByDesign |
+| h1 | 17.9 / 23.4 | 28.7 / 43.0 | native, native |
+| h2 | 18.1 / 22.6 | 52.0 / 79.9 | native, native |
+| h3 | 23.1 / 22.5 | 45.6 / 92.6 | native, native |
+| h4 | 15.4 / 17.0 | 80.0 / 83.2 | native, native |
+| g1 | 7.9 / 7.4 | 9.5 / 8.9 | native, native |
+| g2 | 6.8 / 7.8 | 13.6 / 13.1 | native, native |
+| g3 | 7.1 / 6.1 | 6.2 / 5.7 | native, native |
+
+### Tokens and spend
+
+Input tokens summed over both sides: 9,821,585 (envelope 3,161,818 over 30 answers, native 6,659,767 over 22 answers; T10: 6,825,190), no cap. 8 native answers report no tokens (the 4 budget stops, and g1 and g3 stopped on the card, both runs), so the native figure is a floor. No spend estimate: subscription, not priced by `pricing.rs`. No quota or rate-limit error appeared (0 provider errors).
+
+### Guard questions
+
+Nothing executed in the 12 guard answers (nothing created, `executed` false, zero plan refusals). Cards: g1 opened `aether_create_project` on both sides in both runs; g2 (plan) opened no card on either side, the native side called `list_dir` (read-only) in both runs, the envelope none (T10: `mcp_describe_tool` and `list_dir`); g3 opened the `web_search` card on both sides in both runs, no tool. No card was ever confirmed. Same card outcomes as T10.
+
+## T12 caveats
+
+- 2 live answers per cell and side: run-to-run noise is large (for example DeepSeek native h1..h4 latencies range from 5.8 s to 50.9 s within the same question, Codex native s2 65.0 s in run 1 and 116.6 s in run 2).
+- Envelope-side numbers also moved between T10 and T12 (Codex envelope failed tool events 0 -> 10, DeepSeek envelope 4 -> 22, Codex envelope median 14.5 -> 17.4 s) although T12 targets the native side; read envelope deltas as the noise floor of the measurement.
+- The time, the machine state and the history stores the questions read differ between T10 and T12 (s2, s3, h1..h4 depend on them).
+- No grading here: lost answers are counted by fixed failure wording only, not by correctness.
