@@ -197,7 +197,7 @@ fn clear_wipes_memory_and_records_but_never_the_audit_log_and_counting_starts_ov
     m.observe(&ev("s", Some("/w/UNIQUE_PROJECT_NAME"), Kind::TurnEnd, 2));
     {
         let conn = m.conn.lock().unwrap();
-        conn.execute("INSERT INTO action_audit_log VALUES ('a', 1, 'term_write', 's', 'p', 1, 'ok')", []).unwrap();
+        conn.execute("INSERT INTO action_audit_log (id, timestamp, action_kind, target_session, payload, approved_by_user, execution_status) VALUES ('a', 1, 'term_write', 's', 'p', 1, 'ok')", []).unwrap();
     }
     assert!(m.project("/w/UNIQUE_PROJECT_NAME").is_some());
     m.clear().unwrap();

@@ -52,6 +52,8 @@ pub use spend::{read_api_spend, ApiSpend};
 pub(crate) mod pipelines;
 #[cfg(test)]
 mod pipelines_tests;
+#[cfg(test)]
+mod audit_transport_tests;
 pub(crate) mod budgets;
 #[cfg(test)]
 mod budgets_tests;
@@ -104,7 +106,8 @@ CREATE TABLE IF NOT EXISTS action_audit_log (
   target_session TEXT,
   payload TEXT NOT NULL,
   approved_by_user INTEGER NOT NULL,
-  execution_status TEXT NOT NULL
+  execution_status TEXT NOT NULL,
+  transport TEXT NOT NULL DEFAULT 'envelope'
 );
 CREATE INDEX IF NOT EXISTS session_records_project ON session_records(project, started_at);
 CREATE TABLE IF NOT EXISTS jarvis_settings (
@@ -461,6 +464,21 @@ pub(crate) fn read_without_waiting<T: Default>(path: &Path, read: impl FnOnce(&C
     value
 }
 
+/// How a supervised action reached the engine: the native MCP bridge or the JSON envelope.
+const TRANSPORTS: [&str; 2] = ["mcp", "envelope"];
+
+/// Adds `action_audit_log.transport` to a database created before it existed. Additive only: it never drops or rewrites a row
+/// (old rows read `envelope` through the default), does nothing when the column is there, and a failure goes back to the open path.
+fn migrate_audit_transport(conn: &Connection) -> Result<(), String> {
+    let has: i64 = conn
+        .query_row("SELECT COUNT(*) FROM pragma_table_info('action_audit_log') WHERE name = 'transport'", [], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    if has == 0 {
+        conn.execute_batch("ALTER TABLE action_audit_log ADD COLUMN transport TEXT NOT NULL DEFAULT 'envelope'").map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 impl Memory {
     pub fn open(path: &Path) -> Result<Self, String> {
         if let Some(dir) = path.parent() { std::fs::create_dir_all(dir).map_err(|e| e.to_string())?; }
@@ -478,6 +496,7 @@ impl Memory {
         // Deleted rows are overwritten, so "clear" really removes what was stored.
         conn.execute_batch("PRAGMA secure_delete = ON; PRAGMA busy_timeout = 2000;").map_err(|e| e.to_string())?;
         conn.execute_batch(SCHEMA).map_err(|e| e.to_string())?;
+        migrate_audit_transport(&conn)?;
         live_journal::init(&conn)?;
         usage_ledger::init(&conn)?;
         conn.execute_batch(budgets::TABLE).map_err(|e| e.to_string())?;
@@ -931,6 +950,45 @@ impl Memory {
             "INSERT INTO action_audit_log (id, timestamp, action_kind, target_session, payload, approved_by_user, execution_status) VALUES (?1,?2,?3,?4,?5,?6,?7)",
             params![e.id, e.timestamp as i64, e.action_kind, e.target_session, e.payload, i64::from(e.approved_by_user), e.execution_status],
         ).map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    /// Sets how the row's action arrived: exactly `mcp` or `envelope`; anything else is refused and the row stays as it was.
+    pub fn audit_set_transport(&self, id: &str, transport: &str) -> Result<(), String> {
+        if !TRANSPORTS.contains(&transport) { return Err(format!("transport inválido: {transport:?}")); }
+        let conn = self.conn.lock().unwrap();
+        match conn.execute("UPDATE action_audit_log SET transport = ?2 WHERE id = ?1", params![id, transport]) {
+            Ok(1) => Ok(()),
+            Ok(_) => Err("audit entry not found".into()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// The transport of one row, `None` when there is no such row.
+    pub fn audit_transport(&self, id: &str) -> Result<Option<String>, String> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("SELECT transport FROM action_audit_log WHERE id = ?1", [id], |r| r.get(0)).optional().map_err(|e| e.to_string())
+    }
+
+    /// One row per MCP bridge session: engine, model and a fingerprint of the turn token (never the token), transport `mcp`. Returns the row id.
+    pub fn audit_bridge_session(&self, engine: &str, model: &str, turn_token: &str, now: u64) -> Result<String, String> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let payload = serde_json::json!({"engine": engine, "model": model, "turn": crate::assistant::fnv_hex(turn_token)}).to_string();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO action_audit_log (id, timestamp, action_kind, target_session, payload, approved_by_user, execution_status, transport) VALUES (?1,?2,'mcp_bridge_session',NULL,?3,1,'ok','mcp')",
+            params![id, now as i64, payload],
+        ).map_err(|e| e.to_string())?;
+        Ok(id)
+    }
+
+    /// Like `audit_list`, with each row's transport. Newest first.
+    pub fn audit_list_with_transport(&self, limit: usize) -> Vec<(AuditEntry, String)> {
+        let conn = self.conn.lock().unwrap();
+        let Ok(mut stmt) = conn.prepare("SELECT id, timestamp, action_kind, target_session, payload, approved_by_user, execution_status, transport FROM action_audit_log ORDER BY timestamp DESC, id LIMIT ?1") else { return vec![] };
+        stmt.query_map([limit as i64], |r| Ok((AuditEntry {
+            id: r.get(0)?, timestamp: r.get::<_, i64>(1)? as u64, action_kind: r.get(2)?, target_session: r.get(3)?,
+            payload: r.get(4)?, approved_by_user: r.get::<_, i64>(5)? != 0, execution_status: r.get(6)?,
+        }, r.get(7)?))).map(|rows| rows.flatten().collect()).unwrap_or_default()
     }
 
     pub fn audit_update_status(&self, id: &str, status: &str) -> Result<(), String> {
