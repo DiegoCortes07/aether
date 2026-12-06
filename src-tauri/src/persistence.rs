@@ -470,13 +470,25 @@ const TRANSPORTS: [&str; 2] = ["mcp", "envelope"];
 /// Adds `action_audit_log.transport` to a database created before it existed. Additive only: it never drops or rewrites a row
 /// (old rows read `envelope` through the default), does nothing when the column is there, and a failure goes back to the open path.
 fn migrate_audit_transport(conn: &Connection) -> Result<(), String> {
+    if audit_has_transport(conn)? { return Ok(()); }
+    add_transport_column(conn)
+}
+
+fn audit_has_transport(conn: &Connection) -> Result<bool, String> {
     let has: i64 = conn
         .query_row("SELECT COUNT(*) FROM pragma_table_info('action_audit_log') WHERE name = 'transport'", [], |r| r.get(0))
         .map_err(|e| e.to_string())?;
-    if has == 0 {
-        conn.execute_batch("ALTER TABLE action_audit_log ADD COLUMN transport TEXT NOT NULL DEFAULT 'envelope'").map_err(|e| e.to_string())?;
+    Ok(has > 0)
+}
+
+/// The `ALTER` itself. Two processes can open an old database at once (the app, `aether-tui`, the observer), both see no
+/// column and race to add it; the loser fails with "duplicate column name" although the database is exactly what it wanted.
+/// So a failure is an error only when the column is still missing afterwards.
+fn add_transport_column(conn: &Connection) -> Result<(), String> {
+    match conn.execute_batch("ALTER TABLE action_audit_log ADD COLUMN transport TEXT NOT NULL DEFAULT 'envelope'") {
+        Ok(()) => Ok(()),
+        Err(e) => if audit_has_transport(conn).unwrap_or(false) { Ok(()) } else { Err(e.to_string()) },
     }
-    Ok(())
 }
 
 impl Memory {

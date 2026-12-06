@@ -93,3 +93,17 @@ fn the_bridge_session_row_has_engine_model_and_a_fingerprint_but_never_the_token
     let p2: serde_json::Value = serde_json::from_str(&m.audit_list_with_transport(10).iter().find(|(e, _)| e.id == again).unwrap().0.payload).unwrap();
     assert_eq!(p2["turn"], p["turn"], "the same token gives the same fingerprint");
 }
+
+#[test]
+fn losing_the_race_to_add_the_column_is_not_an_error_but_a_real_failure_still_is() {
+    // Two processes open an old database at once: both see no column, one ALTER wins and the other would fail with
+    // "duplicate column name". The loser must open normally (the verifier of this unit reproduced 2 failures in 1200 opens).
+    let m = Memory::open_in_memory().unwrap();
+    let conn = m.conn.lock().unwrap();
+    assert!(add_transport_column(&conn).is_ok(), "the column is already there: the other connection won");
+    let n: i64 = conn.query_row("SELECT COUNT(*) FROM pragma_table_info('action_audit_log') WHERE name = 'transport'", [], |r| r.get(0)).unwrap();
+    assert_eq!(n, 1);
+    // A failure that is not a lost race is still an error: no table to alter, and no column afterwards.
+    let other = Connection::open_in_memory().unwrap();
+    assert!(add_transport_column(&other).is_err());
+}
