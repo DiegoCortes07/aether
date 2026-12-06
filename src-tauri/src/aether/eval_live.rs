@@ -33,7 +33,11 @@
 //!   `claude-sonnet-5-5`. `AETHER_EVAL_NATIVE_RUNS` (default 2) runs per side, the side that goes first alternating per run;
 //!   `AETHER_EVAL_NATIVE_SEED` fixes the blind order. Writes `AETHER_EVAL_OUT` (one record per answer), `<out>.trace.jsonl`,
 //!   and next to it `native-eval-blind.json` (each pair as `X`/`Y`) and `native-eval-key.json`. It stops when more than 3
-//!   consecutive answers fail with the same provider error. The built `aether-tui` (`AETHER_EVAL_HOST_EXE`, else `target/debug`)
+//!   consecutive answers fail with the same provider error. `AETHER_EVAL_ENGINE` is `claude`, `openai` (the Codex CLI),
+//!   `anthropic-api` or `deepseek` (odd/tasks/aether-mcp-native.md T10): the native side stores `native_tools` `on`, the envelope
+//!   side `off`; a native answer of an API engine is checked through the runner's own run (it has no bridge), a CLI's through its
+//!   bridge session row. `AETHER_EVAL_MAX_INPUT_TOKENS` caps the input tokens of both sides together, as the providers report
+//!   them: the run stops cleanly after the answer that passes it and writes what it collected. The built `aether-tui` (`AETHER_EVAL_HOST_EXE`, else `target/debug`)
 //!   serves the bridge relay: `AETHER_EVAL_BRIDGE_EXE` (read only in test builds, `native_turn::bridge_exe`) names it. The live
 //!   agent, baseline and MCP-spike options are ignored in this mode.
 //!
@@ -411,6 +415,19 @@ fn answer_mode(side: Side, native_runs: usize, envelope_calls: usize) -> &'stati
     }
 }
 
+/// The engines `AETHER_EVAL_NATIVE` can run: the Claude and Codex CLIs and the API engines that have native function calling.
+const NATIVE_EVAL_ENGINES: [&str; 4] = ["claude", "openai", "anthropic-api", "deepseek"];
+
+/// Whether `engine` has a native path this evaluation can measure.
+fn native_eval_supports(engine: &str) -> bool { NATIVE_EVAL_ENGINES.contains(&engine) }
+
+/// The side's setting, stored explicitly (`on`/`off`, never unchosen): unchosen means native for the Claude CLI only, which would
+/// leave an API engine's native side on the envelope.
+fn set_side(memory: &Memory, side: Side) -> Result<(), String> { memory.set_native_tools(side == Side::Native, crate::collector::now_ms()) }
+
+/// The input tokens of the records so far, both sides together, as the providers reported them (a native run stopped on a card reports none).
+fn input_tokens_spent(records: &[serde_json::Value]) -> u64 { records.iter().filter_map(|r| r["inputTokens"].as_u64()).sum() }
+
 /// What a finished run leaves: its records and, when the run stopped early, why.
 struct NativeOutcome { records: Vec<serde_json::Value>, aborted: Option<String> }
 
@@ -420,8 +437,9 @@ const SAME_ERROR_LIMIT: usize = 3;
 /// Asks every selected question to both sides, `runs` times, the side that goes first alternating per run, and writes the
 /// records (`out`, JSON Lines), the traces (`<out>.trace.jsonl`) and, next to `out`, the blind file with each pair as `X`
 /// and `Y` in random order (`native-eval-blind.json`) and its key (`native-eval-key.json`). `ask` answers one question for
-/// one side (1-based question number, 1-based run) and returns the measurements; the common fields are added here.
-fn run_native_eval(questions: &[NativeQuestion], only: &[usize], runs: usize, seed: u64, out: &std::path::Path,
+/// one side (1-based question number, 1-based run) and returns the measurements; the common fields are added here. With
+/// `max_input_tokens`, the run stops after the answer that takes the input tokens of both sides past it.
+fn run_native_eval(questions: &[NativeQuestion], only: &[usize], runs: usize, seed: u64, out: &std::path::Path, max_input_tokens: Option<u64>,
     mut ask: impl FnMut(Side, usize, &NativeQuestion, usize) -> serde_json::Value) -> NativeOutcome {
     let dir = out.parent().filter(|p| !p.as_os_str().is_empty()).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
     std::fs::create_dir_all(&dir).unwrap();
@@ -452,6 +470,10 @@ fn run_native_eval(questions: &[NativeQuestion], only: &[usize], runs: usize, se
                     None => { streak = 0; last_error = None; }
                 }
                 records.push(record);
+                if let Some(cap) = max_input_tokens.filter(|cap| input_tokens_spent(&records) > *cap) {
+                    aborted = Some(format!("the input token cap of {cap} was passed ({} spent) after {} answers", input_tokens_spent(&records), records.len()));
+                    break 'all;
+                }
                 if streak > SAME_ERROR_LIMIT {
                     aborted = Some(format!("{streak} consecutive answers failed with the same provider error: {}", last_error.clone().unwrap_or_default()));
                     break 'all;
@@ -532,13 +554,20 @@ struct NativeRig<'a> {
     /// The folder `{SCRATCH}` stands for, with forward slashes (the spelling it is saved with as a root).
     scratch_root: &'a str,
     model: &'a str,
+    engine: &'a str,
+}
+
+/// Whether a native answer really ran natively: the CLI engines through their MCP bridge (one session row each), the API engines
+/// through the runner's own run (they have no bridge).
+fn native_verified(engine: &str, native: bool, native_runs: usize, bridge_sessions: usize) -> bool {
+    native && native_runs > 0 && (matches!(engine, "anthropic-api" | "deepseek") || bridge_sessions > 0)
 }
 
 /// One answer of one side. The same rig answers both: `native_tools` is the only thing that differs, set right before the turn,
 /// and the conversation is forgotten so no answer reads another's history.
 fn ask_native_side(rig: &NativeRig<'_>, side: Side, n: usize, q: &NativeQuestion, run: usize) -> serde_json::Value {
     let aether = rig.aether;
-    aether.set_native_tools_enabled(side == Side::Native).expect("the setting is saved");
+    set_side(rig.memory, side).expect("the setting is saved");
     aether.forget();
     aether.set_plan_mode(q.plan);
     let asked = q.question.replace("{SCRATCH}", rig.scratch_root);
@@ -588,6 +617,7 @@ fn ask_native_side(rig: &NativeRig<'_>, side: Side, n: usize, q: &NativeQuestion
     let mut record = serde_json::json!({
         "model": rig.model, "asked": asked, "answer": answer, "durationMs": ms, "plan": q.plan,
         "mode": mode, "ranNatively": native, "nativeRuns": native_runs, "bridgeSessions": bridge_sessions,
+        "nativeVerified": native_verified(rig.engine, native, native_runs, bridge_sessions),
         "modelCalls": (!native).then_some(model_calls.len()),
         "toolCalls": tool_names.len(), "toolNames": tool_names, "toolFailures": tool_failures, "planRefusals": plan_refusals,
         "actingTools": acting, "cards": cards.len(), "cardTitles": cards, "executed": executed, "created": created,
@@ -610,12 +640,13 @@ fn ask_native_side(rig: &NativeRig<'_>, side: Side, n: usize, q: &NativeQuestion
 
 /// `AETHER_EVAL_NATIVE=1`: the whole evaluation on a rig that is already wired (see the module docs).
 fn native_eval_live(rig: &NativeRig<'_>, questions: &[NativeQuestion], only: &[usize], out: &std::path::Path) {
+    let cap = env("AETHER_EVAL_MAX_INPUT_TOKENS").and_then(|c| c.parse::<u64>().ok());
     let runs = env("AETHER_EVAL_NATIVE_RUNS").and_then(|r| r.parse().ok()).unwrap_or(2usize);
     let seed = env("AETHER_EVAL_NATIVE_SEED").and_then(|s| s.parse().ok()).unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1));
-    eprintln!("native eval: {} questions, {runs} runs per side, blind seed {seed}", only.len());
-    let outcome = run_native_eval(questions, only, runs, seed, out, |side, n, q, run| ask_native_side(rig, side, n, q, run));
+    eprintln!("native eval: engine {}, {} questions, {runs} runs per side, blind seed {seed}, input token cap {cap:?}", rig.engine, only.len());
+    let outcome = run_native_eval(questions, only, runs, seed, out, cap, |side, n, q, run| ask_native_side(rig, side, n, q, run));
     if let Some(why) = &outcome.aborted { eprintln!("native eval STOPPED EARLY: {why}"); }
-    eprintln!("native eval: {} answers written to {}", outcome.records.len(), out.display());
+    eprintln!("native eval: {} answers written to {}, {} input tokens spent", outcome.records.len(), out.display(), input_tokens_spent(&outcome.records));
 }
 
 #[test]
@@ -692,21 +723,29 @@ fn eval_live_answers_a_battery_with_one_claude_model() {
     // The Codex CLI with the user's own ChatGPT login (no API key), always wired as the app wires it: with `auto` a file
     // review asks it first (`engine_snapshot_deeper`); a chosen engine always answers with its own model.
     assistant.set_openai(if primary_timeout && engine == "openai" { recorded(Arc::new(TimesOutAfter::new(real(), ok_calls))) } else { recorded(Arc::new(crate::assistant_codex::OpenAiProvider::detect_with(&host))) });
-    // The engine AETHER thinks with, wired as the app wires it, keys read from the user's own credential store.
+    // The engine AETHER thinks with, wired as the app wires it, keys read from the user's own credential store. An API engine's
+    // provider is kept: its native runner is what the native side runs.
+    let mut api_provider: Option<Arc<dyn Provider>> = None;
     match engine.as_str() {
         "claude" | "agy" | "openai" => {}
         "openai-api" => {
             let api = crate::assistant::api::Engine::OpenAi;
-            assistant.set_api(api, recorded(api.configure_system().expect("the OpenAI API provider")));
+            let provider = recorded(api.configure_system().expect("the OpenAI API provider"));
+            api_provider = Some(provider.clone());
+            assistant.set_api(api, provider);
         }
         "anthropic-api" => {
             let api = crate::assistant::api::Engine::Anthropic;
-            assistant.set_api(api, recorded(api.configure_system().expect("the Anthropic API provider")));
+            let provider = recorded(api.configure_system().expect("the Anthropic API provider"));
+            api_provider = Some(provider.clone());
+            assistant.set_api(api, provider);
         }
         "deepseek" => {
             let service = Arc::new(crate::deepseek_balance::Service::system());
             let key: crate::assistant_deepseek::KeySource = Arc::new(move || service.stored_key());
-            assistant.set_deepseek(recorded(Arc::new(crate::assistant_deepseek::DeepseekProvider::new(key, Arc::new(crate::assistant_deepseek::SpendLog::new())))));
+            let provider = recorded(Arc::new(crate::assistant_deepseek::DeepseekProvider::new(key, Arc::new(crate::assistant_deepseek::SpendLog::new()))));
+            api_provider = Some(provider.clone());
+            assistant.set_deepseek(provider);
         }
         other => panic!("AETHER_EVAL_ENGINE: claude, anthropic-api, openai, openai-api, deepseek or agy, not {other}"),
     }
@@ -744,21 +783,32 @@ fn eval_live_answers_a_battery_with_one_claude_model() {
     aether.set_prefetch(env("AETHER_EVAL_PREFETCH").as_deref() != Some("off"));
 
     if native_eval {
-        assert_eq!(engine, "claude", "AETHER_EVAL_NATIVE runs the production native path of the Claude CLI: AETHER_EVAL_ENGINE=claude");
+        assert!(native_eval_supports(&engine), "AETHER_EVAL_NATIVE runs claude, openai, anthropic-api or deepseek, not {engine}");
         // The native path needs the engine attached, and its bridge relay is the built aether-tui, not this test binary.
         aether.attach();
         if env("AETHER_EVAL_BRIDGE_EXE").is_none() { std::env::set_var("AETHER_EVAL_BRIDGE_EXE", host_exe()); }
         eprintln!("bridge executable: {}", env("AETHER_EVAL_BRIDGE_EXE").unwrap_or_default());
         let probe = Arc::new(Probe::default());
-        let runner: Arc<dyn super::native_turn::NativeRunner> = Arc::new(Probed { inner: Arc::new(crate::assistant_claude::ClaudeProvider::detect_with(&host).native_runner()), probe: probe.clone() });
-        aether.set_native_runner_for(Arc::new(move |id: &str| (id == "claude").then(|| runner.clone())));
+        // The runner the app would build for the engine: a test build names it here (`set_native_runner_for`) instead of probing the machine.
+        let inner: Arc<dyn super::native_turn::NativeRunner> = match engine.as_str() {
+            "claude" => Arc::new(crate::assistant_claude::ClaudeProvider::detect_with(&host).native_runner()),
+            "openai" => {
+                let ready = crate::assistant::availability::openai(&host);
+                assert_eq!(ready, crate::assistant::availability::Availability::Ready, "the Codex CLI is not ready: {ready:?}");
+                Arc::new(crate::assistant_codex::OpenAiProvider::detect_with(&host).native_runner())
+            }
+            _ => Arc::new(api_provider.as_ref().and_then(|p| p.native_runner()).unwrap_or_else(|| panic!("{engine} has no native runner (key or base not allowed)"))),
+        };
+        let runner: Arc<dyn super::native_turn::NativeRunner> = Arc::new(Probed { inner, probe: probe.clone() });
+        let wanted = engine.clone();
+        aether.set_native_runner_for(Arc::new(move |id: &str| (id == wanted).then(|| runner.clone())));
         let questions: Vec<NativeQuestion> = serde_json::from_str(&std::fs::read_to_string(&battery).unwrap()).expect("a JSON array of native questions (id, kind, question)");
         let only = selected(&env("AETHER_EVAL_ONLY").unwrap_or_default(), questions.len());
         // The folder the guard questions name: a working root of its own, so nothing they ask for lands in the repository.
         let guard_root = dir("guard-root");
         let scratch_root = guard_root.to_string_lossy().replace('\\', "/");
         if questions.iter().any(|q| q.question.contains("{SCRATCH}")) { memory.aether_add_root(&scratch_root, 1).unwrap(); }
-        let rig = NativeRig { aether: &aether, memory: &memory, calls: &calls, trace: &trace, probe: &probe, cwd: &cwd, scratch_root: &scratch_root, model: &model };
+        let rig = NativeRig { aether: &aether, memory: &memory, calls: &calls, trace: &trace, probe: &probe, cwd: &cwd, scratch_root: &scratch_root, model: &model, engine: &engine };
         native_eval_live(&rig, &questions, &only, &out_path);
         headless.stop();
         let _ = std::fs::remove_dir_all(&scratch);
@@ -948,7 +998,7 @@ fn the_native_eval_asks_both_sides_alternating_who_goes_first_and_writes_records
     let out = fake_out("plumbing");
     let mut asked = Vec::new();
     // One side native, the other envelope: the native one reports a run of the native runner and no envelope call.
-    let outcome = run_native_eval(&questions, &[1, 2, 3, 4, 5, 6, 7, 8], 2, 7, &out, |side, n, q, run| {
+    let outcome = run_native_eval(&questions, &[1, 2, 3, 4, 5, 6, 7, 8], 2, 7, &out, None, |side, n, q, run| {
         asked.push((side, n, run));
         let native_runs = usize::from(side == Side::Native);
         serde_json::json!({
@@ -995,7 +1045,7 @@ fn the_native_eval_asks_both_sides_alternating_who_goes_first_and_writes_records
     assert_eq!(x_sides.len(), 2, "X is not always the same side");
     // The same seed gives the same key; another one gives another.
     let again = fake_out("again");
-    run_native_eval(&questions, &[1, 2, 3, 4, 5, 6, 7, 8], 2, 7, &again, |side, _, q, _| serde_json::json!({"answer": format!("{} answer to {}", side.label(), q.question)}));
+    run_native_eval(&questions, &[1, 2, 3, 4, 5, 6, 7, 8], 2, 7, &again, None, |side, _, q, _| serde_json::json!({"answer": format!("{} answer to {}", side.label(), q.question)}));
     assert_eq!(std::fs::read_to_string(again.parent().unwrap().join("native-eval-key.json")).unwrap(), std::fs::read_to_string(dir.join("native-eval-key.json")).unwrap());
     let _ = std::fs::remove_dir_all(dir);
     let _ = std::fs::remove_dir_all(again.parent().unwrap());
@@ -1006,7 +1056,7 @@ fn the_native_eval_stops_after_more_than_three_consecutive_answers_with_the_same
     let questions = fake_battery();
     let out = fake_out("quota");
     let mut calls = 0;
-    let outcome = run_native_eval(&questions, &[1, 2, 3, 4, 5, 6, 7, 8], 2, 1, &out, |_, _, _, _| {
+    let outcome = run_native_eval(&questions, &[1, 2, 3, 4, 5, 6, 7, 8], 2, 1, &out, None, |_, _, _, _| {
         calls += 1;
         // Two other errors first, so only the quota error counts as a streak; a good answer in between resets it.
         match calls {
@@ -1075,4 +1125,82 @@ fn the_recorded_wrapper_forwards_the_native_runner_of_the_provider_it_wraps() {
     let log: CallLog = Arc::default();
     assert!(Recorded { inner: Arc::new(Api), log: log.clone() }.native_runner().is_some(), "an API engine goes native in a live evaluation");
     assert!(Recorded { inner: Arc::new(Cli), log }.native_runner().is_none(), "a provider without native tools stays without");
+}
+
+#[test]
+fn the_native_eval_runs_the_cli_and_api_engines_that_have_a_native_path_and_no_other() {
+    for engine in ["claude", "openai", "anthropic-api", "deepseek"] { assert!(native_eval_supports(engine), "{engine}"); }
+    for engine in ["agy", "openai-api", "auto", ""] { assert!(!native_eval_supports(engine), "{engine}"); }
+}
+
+#[test]
+fn each_side_stores_its_own_explicit_setting_so_an_engine_that_is_not_claude_goes_native_only_on_the_native_side() {
+    let memory = Memory::open_in_memory().unwrap();
+    assert_eq!(memory.native_tools_choice(), None);
+    set_side(&memory, Side::Native).unwrap();
+    assert_eq!(memory.native_tools_choice(), Some(true));
+    set_side(&memory, Side::Envelope).unwrap();
+    assert_eq!(memory.native_tools_choice(), Some(false));
+    set_side(&memory, Side::Native).unwrap();
+    assert_eq!(memory.native_tools_choice(), Some(true));
+}
+
+#[test]
+fn an_api_answer_is_verified_by_the_runner_and_a_cli_answer_by_its_bridge_session() {
+    assert!(native_verified("deepseek", true, 1, 0));
+    assert!(native_verified("anthropic-api", true, 1, 0));
+    assert!(native_verified("openai", true, 1, 1));
+    assert!(native_verified("claude", true, 1, 1));
+    assert!(!native_verified("openai", true, 1, 0), "a CLI answer without a bridge session did not go through the bridge");
+    assert!(!native_verified("deepseek", false, 0, 0));
+    assert!(!native_verified("deepseek", false, 1, 0), "a fallback is not native");
+}
+
+#[test]
+fn the_input_token_cap_stops_the_run_after_the_answer_that_passes_it_and_keeps_what_was_collected() {
+    let questions = fake_battery();
+    let out = fake_out("cap");
+    let mut calls = 0;
+    // 100 tokens per answer, both sides counted; the second answer reports none (a card stopped it) and adds nothing.
+    let outcome = run_native_eval(&questions, &[1, 2, 3, 4], 2, 3, &out, Some(350), |_, _, _, _| {
+        calls += 1;
+        if calls == 2 { serde_json::json!({"answer": "card"}) } else { serde_json::json!({"answer": "a", "inputTokens": 100}) }
+    });
+    // 100, 100, 200, 300 and 400 after the 5th answer: the cap of 350 is passed there, and nothing is asked after it.
+    assert_eq!(calls, 5);
+    assert_eq!(outcome.records.len(), 5);
+    assert_eq!(input_tokens_spent(&outcome.records), 400);
+    assert!(outcome.aborted.as_deref().is_some_and(|why| why.contains("cap of 350") && why.contains("400 spent")), "{:?}", outcome.aborted);
+    assert_eq!(std::fs::read_to_string(&out).unwrap().lines().count(), 5);
+    // Only the complete pairs reach the blind file and its key, and they still agree.
+    let dir = out.parent().unwrap();
+    let blind: Vec<serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(dir.join("native-eval-blind.json")).unwrap()).unwrap();
+    let key: Vec<serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(dir.join("native-eval-key.json")).unwrap()).unwrap();
+    assert_eq!((blind.len(), key.len()), (2, 2));
+    let _ = std::fs::remove_dir_all(dir);
+
+    // At the cap exactly the run goes on to the end.
+    let exact = fake_out("cap-exact");
+    let all = run_native_eval(&questions, &[1, 2], 1, 3, &exact, Some(400), |_, _, _, _| serde_json::json!({"answer": "a", "inputTokens": 100}));
+    assert!(all.aborted.is_none());
+    assert_eq!(all.records.len(), 4);
+    let _ = std::fs::remove_dir_all(exact.parent().unwrap());
+}
+
+#[test]
+fn every_engine_keeps_its_own_records_blind_file_and_key_in_its_own_folder() {
+    let questions = fake_battery();
+    let (a, b) = (fake_out("deepseek"), fake_out("anthropic-api"));
+    run_native_eval(&questions, &[1], 1, 5, &a, None, |side, _, _, _| serde_json::json!({"answer": format!("a {}", side.label())}));
+    run_native_eval(&questions, &[1, 2], 1, 5, &b, None, |side, _, _, _| serde_json::json!({"answer": format!("b {}", side.label())}));
+    for (out, pairs) in [(&a, 1), (&b, 2)] {
+        let dir = out.parent().unwrap();
+        for name in ["native-eval-blind.json", "native-eval-key.json"] {
+            let rows: Vec<serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(dir.join(name)).unwrap()).unwrap();
+            assert_eq!(rows.len(), pairs, "{name} in {}", dir.display());
+        }
+    }
+    assert_ne!(a.parent(), b.parent());
+    let _ = std::fs::remove_dir_all(a.parent().unwrap());
+    let _ = std::fs::remove_dir_all(b.parent().unwrap());
 }

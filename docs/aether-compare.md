@@ -116,3 +116,5 @@ which does not serve that flag, so `native_turn::bridge_exe` reads `AETHER_EVAL_
 eval defaults it to `AETHER_EVAL_HOST_EXE`, else the built `target/debug/aether-tui.exe`: run
 `cargo build --bin aether-tui` first). Without it every native turn would fall back to the envelope; the records say which
 turns really ran natively (`mode`, `bridgeSessions`).
+
+The native eval also runs `AETHER_EVAL_ENGINE=openai` (Codex CLI), `anthropic-api` and `deepseek` (each side stores `native_tools` explicitly, `on` or `off`); `AETHER_EVAL_MAX_INPUT_TOKENS` stops a run cleanly once both sides' input tokens pass the cap (results in `docs/perf/aether-native-eval.md`, section T10).
