@@ -126,7 +126,7 @@ impl Guardrails {
         } else if let Some(why) = self.failed_git.blocked(call) {
             format!("{} -> not run: git already failed in this folder this turn ({why}). Do not repeat it: ask something else or answer with what you have.", super::clean(&call.tool, 30))
         } else if let Some(id) = self.missing_sessions.blocked(call) {
-            format!("session_read -> not run: no store has session `{}` (session not found earlier this turn, every store was asked). Do not ask for it again: find the right id with session_list or answer with what you have.", super::clean(&id, 80))
+            super::missing_sessions::not_run(&super::clean(&id, 80))
         } else {
             self.skipped_in_a_row = 0;
             return None;

@@ -17,6 +17,12 @@ fn key(call: &Call) -> Option<String> {
     (!id.is_empty()).then_some(id)
 }
 
+/// What a read of an id that no store has answers (the envelope loop and the native host say the same): it points to the
+/// session finder, not to paging the whole list. `id` is already cleaned by the caller.
+pub(super) fn not_run(id: &str) -> String {
+    format!("session_read -> not run: no store has session `{id}` (session not found earlier this turn, every store was asked). Do not ask for it again: search for it with session_list {{\"query\":\"<words from the question>\"}} (filters: query, folder, sinceHoursAgo) instead of paging the list, or answer with what you have.")
+}
+
 impl MissingSessions {
     /// The id `call` reads, when no store had it earlier in this turn.
     pub(super) fn blocked(&self, call: &Call) -> Option<String> {

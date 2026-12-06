@@ -18,6 +18,19 @@ Las reglas del turno nativo (`native_tools::turn_rules`, texto fijo) añaden dos
 
 Lo que el modelo recibe de tu pregunta y de tus turnos anteriores pasa por el filtro de secretos de siempre, con una excepción exacta: un identificador que es, completo, el id de una sesión que AETHER conoce (la lista de Pi, Claude, Codex, Agy u OpenCode, o una sesión viva; también en la forma `pi:<id>`) llega sin tapar, para que el modelo la lea con `session_read` en vez de buscarla con `session_list`. Solo cuenta el id entero (sin distinguir mayúsculas), nunca un prefijo, un sufijo ni algo que solo tenga forma de UUID; un agente oculto, un formato de credencial conocido y cualquier otro texto (resultados de herramientas, mundo, respuestas del asistente, auditoría, registros) se tapan igual que antes. Rige para el sobre y para el turno nativo, y la lista de ids se arma como mucho una vez por cada paso de razonamiento del turno (se reutiliza entre sus mensajes) y solo si el texto tiene un candidato: una caminata por fuente, las fuentes en paralelo y un tope de 2 s en total (si una no responde a tiempo o detienes el turno, sus ids siguen tapados).
 
+## Buscar sesiones sin recorrer la lista
+
+`session_list` acepta, en todas las fuentes, tres filtros opcionales que se aplican antes de paginar (una página filtrada trae hasta `limit` coincidencias y no sale vacía mientras queden más): `query` (de una a ocho palabras, 200 caracteres como máximo; todas deben aparecer, sin distinguir mayúsculas, en el id, la etiqueta o nombre y la carpeta de la sesión), `folder` (una ruta: la propia carpeta o lo que hay dentro; o el nombre de un proyecto) y `sinceHoursAgo` (actualizada en las últimas N horas, de 0 a 720). Un tipo o un tamaño incorrecto se rechaza con una frase fija, y una clave desconocida sigue rechazándose en las fuentes nativas. Sin filtros el resultado es el de siempre. El cursor de una lista filtrada solo continúa esa misma lista.
+
+| Fuente | Qué puede buscar |
+|---|---|
+| Pi | `query` en id, etiqueta y cwd; `folder` contra el cwd (ruta o nombre de proyecto) |
+| Claude | `query` en id, subagente y nombre de la carpeta de proyecto; `folder` contra esa carpeta, que Claude escribe con todo lo que no es letra o dígito convertido en `-` (`C--Users-diego-Aether`), así que una ruta también alcanza a las hermanas que empiezan igual seguidas de `-` |
+| Codex, Agy | `query` solo en el id: su índice no guarda carpeta, y un `folder` no encuentra nada y lo avisa en `warnings` |
+| OpenCode | `query` en id, título y cwd; `folder` contra el cwd. El proveedor no filtra: se leen hasta 8 páginas suyas hasta hallar una coincidencia |
+
+Cuando una lectura falla porque ninguna fuente tiene el id, el aviso (el del sobre y el nativo, `missing_sessions::not_run`) apunta a este buscador en vez de a «lista todo». Las descripciones de `session_list` (su línea de catálogo, con un ejemplo de los tres filtros) y `session_read` (la viñeta `- session_read:` de las reglas), que recogen el prompt del sobre, el system prompt nativo y `tools/list`, dicen que, si la pregunta trae un id, se lee directo con `view:"index"` o `query`, sin paginar desde el principio.
+
 ## Qué NO cambia
 
 - **Toda herramienta pasa por la misma compuerta** (`dispatch_call`): modo plan, política, mediación, confirmaciones y registro de auditoría. Nada de esto viaja por MCP ni se decide en el modelo.

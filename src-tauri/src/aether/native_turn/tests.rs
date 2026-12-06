@@ -1638,6 +1638,7 @@ fn a_session_no_store_has_is_not_asked_for_again() {
     let out = out.lock().unwrap().clone();
     assert!(out[0].0.contains("session not found"), "{:?}", out[0]);
     assert!(!out[1].1 && out[1].0.contains("not run: no store has session `no-such-session`"), "{:?}", out[1]);
+    assert!(out[1].0.contains("session_list {\"query\":\"<words from the question>\"}") && !out[1].0.contains("find the right id with session_list"), "{:?}", out[1]);
     assert_eq!(tool_starts(&r), 1);
 }
 

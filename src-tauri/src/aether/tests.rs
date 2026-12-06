@@ -1,4 +1,5 @@
 use super::*;
+mod session_finder_tests;
 mod latency_tests;
 mod adhoc_folder_tests;
 mod autonomy_scope_tests;
