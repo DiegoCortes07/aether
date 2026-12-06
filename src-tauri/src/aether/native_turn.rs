@@ -2,7 +2,7 @@
 //! calls AETHER's tools itself, through `mcp_bridge`, instead of writing calls in the JSON envelope. What migrates is the
 //! transport, not the guards: every tool call still goes through `Aether::dispatch_call` (S8).
 use super::{
-    backlog, context, failed_git, mcp_bridge, mcp_rpc, missing_sessions, native_tools, protocol, read_progress, research, response, Aether, AetherEvent, AssistantError, Call, ToolOutcome,
+    backlog, context, failed_git, mcp_bridge, mcp_rpc, missing_sessions, native_tools, page_brake, protocol, read_progress, research, response, Aether, AetherEvent, AssistantError, Call, ToolOutcome,
     MAX_STEPS,
 };
 use serde_json::{json, Value};
@@ -115,6 +115,7 @@ struct Guardrails {
     reads: read_progress::ReadProgress,
     failed_git: failed_git::FailedGit,
     missing_sessions: missing_sessions::MissingSessions,
+    page_brake: page_brake::PageBrake,
     skipped_in_a_row: usize,
 }
 
@@ -127,6 +128,8 @@ impl Guardrails {
             format!("{} -> not run: git already failed in this folder this turn ({why}). Do not repeat it: ask something else or answer with what you have.", super::clean(&call.tool, 30))
         } else if let Some(id) = self.missing_sessions.blocked(call) {
             super::missing_sessions::not_run(&super::clean(&id, 80))
+        } else if let Some(id) = self.page_brake.blocked(call) {
+            page_brake::not_run(&super::clean(&id, 80))
         } else {
             self.skipped_in_a_row = 0;
             return None;
@@ -140,6 +143,7 @@ impl Guardrails {
         self.reads.record(call, text);
         self.failed_git.record(call, text);
         self.missing_sessions.record(call, text);
+        self.page_brake.record(call, text);
     }
 }
 
@@ -168,9 +172,19 @@ struct TurnTools {
     listed: AtomicBool,
     /// What the turn already did, so the model is not allowed to repeat it (the envelope loop's own bookkeeping).
     guards: Mutex<Guardrails>,
+    /// How many tool calls the engine lets this turn make, only when the host knows it in the unit it counts (`calls_budget`).
+    call_budget: Option<usize>,
 }
 
 impl TurnTools {
+    /// `text` with the remaining-calls line when this was one of the last calls the engine allows (`page_brake::left_note`).
+    fn with_calls_left(&self, text: String, made: usize) -> String {
+        match self.call_budget.and_then(|budget| page_brake::left_note(budget.saturating_sub(made), "calls")) {
+            Some(note) => format!("{text} {note}"),
+            None => text,
+        }
+    }
+
     fn effect_free_tools() -> Vec<Value> {
         vec![
             json!({
@@ -294,7 +308,7 @@ impl mcp_rpc::ToolHost for TurnTools {
         let call = Call { tool: name.to_owned(), args };
         // What the envelope loop would skip is not dispatched (no audit row, no card). A skipped read is no effect, and a skip
         // can only follow a dispatched call, which already counted in `calls`: the fallback rule (never replay) is unchanged.
-        if let Some(skipped) = self.guards.lock().unwrap_or_else(|e| e.into_inner()).skip(&call) { return (skipped, false); }
+        if let Some(skipped) = self.guards.lock().unwrap_or_else(|e| e.into_inner()).skip(&call) { return (self.with_calls_left(skipped, before + 1), false); }
         // Rows the tool writes read `mcp`; the scope ends with this call, on this (bridge) thread only.
         let _transport = crate::persistence::transport_scope("mcp");
         let mut sources = self.sources.lock().unwrap_or_else(|e| e.into_inner());
@@ -302,7 +316,7 @@ impl mcp_rpc::ToolHost for TurnTools {
             ToolOutcome::Result(text) => {
                 self.guards.lock().unwrap_or_else(|e| e.into_inner()).record(&call, &text);
                 let refused = text.starts_with("refused: ");
-                (text, refused)
+                (self.with_calls_left(text, before + 1), refused)
             }
             ToolOutcome::Ask(question) => {
                 // `dispatch_call` already stored the `Pending` and showed the card. The turn is told to stop before the
@@ -344,6 +358,7 @@ impl Aether {
             calls: AtomicUsize::new(0),
             listed: AtomicBool::new(false),
             guards: Mutex::new(Guardrails::default()),
+            call_budget: calls_budget(input.engine),
         });
         let bridge_stop = Arc::new(AtomicBool::new(false));
         let bridge = match mcp_bridge::serve(&label, &token, host.clone(), bridge_stop.clone()) {
@@ -464,6 +479,13 @@ fn bridge_exe() -> std::io::Result<PathBuf> {
     #[cfg(test)]
     if let Some(exe) = std::env::var_os("AETHER_EVAL_BRIDGE_EXE").filter(|v| !v.is_empty()) { return Ok(PathBuf::from(exe)); }
     std::env::current_exe()
+}
+
+/// The calls the host knows an engine allows a turn, in the unit the host counts (one per `tools/call`): Codex only, whose runner
+/// stops the CLI past `NATIVE_MAX_TURNS` x `CALLS_PER_TURN` calls. The Claude CLI and the API engines limit model turns (a turn
+/// can carry several calls) and the host cannot see those, so a call count would announce an end that is not near: no note.
+fn calls_budget(engine: &str) -> Option<usize> {
+    (engine == "openai").then(|| NATIVE_MAX_TURNS as usize * crate::assistant_codex_native::CALLS_PER_TURN as usize)
 }
 
 /// The engine id the envelope's usage rows use, as the `EngineUse` label of a native turn.

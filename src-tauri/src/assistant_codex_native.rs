@@ -36,7 +36,7 @@ pub(crate) const MAX_LINE: usize = 1 << 20;
 /// 3 reads per step (`BUDGETED_CALLS_PER_STEP`; 6 calls at most): 3 keeps that read budget (20 turns = 60 calls, more than twice the
 /// 24 an answer ever needed) and still stops a loop (one answer repeated the same tool 18 times; one run made 79 `session_list`
 /// calls); the wall clock bounds the rest.
-const CALLS_PER_TURN: u64 = 3;
+pub(crate) const CALLS_PER_TURN: u64 = 3;
 /// How often the run looks at the cancel flag and the clock while the model works.
 const POLL: Duration = Duration::from_millis(100);
 /// How long Codex waits for the bridge to answer `initialize` (its own default is 10 s; the relay starts an executable).

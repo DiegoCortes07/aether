@@ -191,7 +191,7 @@ fn the_session_tools_say_that_an_id_from_the_question_is_read_directly() {
         assert!(read.contains(phrase), "session_read lacks «{phrase}»: {read}");
     }
     let listing = description("session_list");
-    assert!(["\"query\":\"billing\"", "\"folder\":\"Aether\"", "\"sinceHoursAgo\":48", "instead of paging", "sinceHoursAgo 0-720"].iter().all(|part| listing.contains(part)), "{listing}");
+    assert!(["\"query\":\"billing\"", "\"folder\":\"Aether\"", "\"sinceHoursAgo\":48", "only to find a session", "sinceHoursAgo 0-720"].iter().all(|part| listing.contains(part)), "{listing}");
     for phrase in ["never page a session from its start", "do not call session_list to find an id you already have", "sinceHoursAgo"] {
         assert!(RULES.contains(phrase), "the envelope rules lack «{phrase}»");
         assert!(turn_rules().contains(phrase), "the native system rules lack «{phrase}»");
@@ -217,4 +217,93 @@ fn an_opencode_list_filters_over_bounded_provider_pages_and_keeps_its_cursor_exa
     assert_eq!(ids(&page), ["ses_c"], "{page}");
     assert_eq!(page["next"]["page"], "p3");
     assert_eq!(*calls.lock().unwrap(), ["/api/session?limit=2", "/api/session?limit=2&cursor=p2"]);
+}
+
+/// The longest RULES may grow to: `u6_prompt_injection_in_code_session…` holds the prompt under 64 KiB with ~130 bytes to spare
+/// (measured at T16), so this stops a little before that test does and says why.
+const RULES_BYTES_BUDGET: usize = 59_500;
+
+#[test]
+fn the_rules_stay_within_their_byte_budget() {
+    assert!(RULES.len() <= RULES_BYTES_BUDGET, "RULES is {} bytes, {} over its budget of {RULES_BYTES_BUDGET}: the u6 prompt test has about 130 bytes of room under 64 KiB, so shorten some existing sentence before adding one", RULES.len(), RULES.len() - RULES_BYTES_BUDGET);
+}
+
+#[test]
+fn the_plain_session_list_example_comes_first_and_the_native_schema_still_lists_every_filter() {
+    let at = |needle: &str| RULES.find(needle).unwrap_or_else(|| panic!("RULES lacks {needle}"));
+    let (plain, filtered) = (at(r#"{"tool":"session_list","args":{"skip":0,"limit":20}}"#), at(r#"{"tool":"session_list","args":{"query":"billing""#));
+    assert!(plain < filtered && filtered < at(r#""source":"claude","cursor":null,"limit":20"#), "plain first, then the filters");
+    assert!(RULES[filtered..].lines().next().unwrap().contains("only to find a session"), "the filtered line reads as an exception");
+    assert!(!RULES.contains(r#""limit":20,"query":"billing""#), "no example mixes the paging values with the literal filter values");
+    let tools = tools_for(false, "");
+    let listing = tools.iter().find(|t| t["name"] == "session_list").unwrap();
+    let properties = listing["inputSchema"]["properties"].as_object().unwrap();
+    for key in ["skip", "limit", "query", "folder", "sinceHoursAgo", "source", "cursor"] { assert!(properties.contains_key(key), "the schema of session_list lacks {key}: {listing}"); }
+    assert_eq!(properties["sinceHoursAgo"]["type"], "number");
+    assert_eq!(properties["query"]["type"], "string");
+}
+
+#[test]
+fn native_ids_are_found_with_that_sources_list_and_the_audit_never_pages_from_the_start() {
+    for rules in [RULES.to_owned(), turn_rules()] {
+        assert!(rules.contains("that source's session_list") && rules.contains("not the Pi list"), "native ids are found with that source's session_list");
+        assert!(rules.contains("never page it from its start, even an id World gave"), "the audit bullet covers ids that come from World");
+    }
+    let tools = tools_for(false, "");
+    let read = tools.iter().find(|t| t["name"] == "session_read").unwrap()["description"].as_str().unwrap().to_owned();
+    assert!(read.contains("do not call session_list"), "{read}");
+}
+
+#[test]
+fn an_opencode_list_with_no_match_in_nine_provider_pages_stops_at_eight_keeps_next_and_warns() {
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let seen = calls.clone();
+    *r.aether.retained_get.lock().unwrap() = Some(Arc::new(move |uri| {
+        seen.lock().unwrap().push(uri.to_owned());
+        let page: usize = uri.split("cursor=p").nth(1).map_or(1, |n| n.parse().unwrap());
+        let next = if page < 9 { json!(format!("p{}", page + 1)) } else { Value::Null };
+        Ok(json!({"data": [{"id": format!("ses_{page}a"), "title": "noise"}, {"id": format!("ses_{page}b"), "title": "noise"}], "cursor": {"next": next}}))
+    }));
+    let page = list(&r, json!({"source": "opencode", "query": "billing", "limit": 2})).unwrap();
+    assert_eq!(calls.lock().unwrap().len(), 8, "at most eight provider fetches");
+    assert_eq!((page["state"].as_str(), page["sessions"].as_array().map(Vec::len)), (Some("empty"), Some(0)), "{page}");
+    assert_eq!(page["next"]["page"], "p9", "the cursor continues exactly after the last page scanned: {page}");
+    assert_eq!(page["warnings"], json!(["scanned 8 provider pages without a match; continue with next or narrow the filter"]));
+    let rest = list(&r, json!({"source": "opencode", "query": "billing", "limit": 2, "cursor": page["next"]})).unwrap();
+    assert_eq!((rest["next"].is_null(), rest["warnings"].clone()), (true, json!([])), "the end of the provider's pages is a plain empty, no warning: {rest}");
+}
+
+#[test]
+fn a_hidden_agent_never_appears_in_a_filtered_list_of_pi_or_claude() {
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    pi(&r, "hit-hidden", Some("C:/work/Aether"), None, 1);
+    pi(&r, "hit-visible", Some("C:/work/Aether"), None, 2);
+    native(&r, "native-claude/C--Users-diego-Aether/hit-hidden-c.jsonl", 1);
+    native(&r, "native-claude/C--Users-diego-Aether/hit-visible-c.jsonl", 2);
+    r.memory.hide_agent("hit-hidden", 5).unwrap();
+    r.memory.hide_agent("hit-hidden-c", 5).unwrap();
+    for filter in [json!({"query": "hit"}), json!({"folder": "Aether"}), json!({"sinceHoursAgo": 10}), json!({"query": "hit-hidden"})] {
+        let pi = ids(&list(&r, filter.clone()).unwrap());
+        assert!(!pi.iter().any(|id| id.contains("hidden")), "Pi {filter}: {pi:?}");
+        let claude = ids(&list(&r, with(json!({"source": "claude"}), filter.clone())).unwrap());
+        assert!(!claude.iter().any(|id| id.contains("hidden")), "Claude {filter}: {claude:?}");
+    }
+    assert_eq!(ids(&list(&r, json!({"query": "hit"})).unwrap()), ["hit-visible"], "the others stay");
+    assert_eq!(ids(&list(&r, json!({"source": "claude", "query": "hit"})).unwrap()), ["hit-visible-c"]);
+}
+
+#[test]
+fn a_filtered_claude_cursor_is_refused_by_a_list_with_another_filter_and_by_an_unfiltered_one() {
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    for (i, name) in ["s-one", "s-two", "s-three"].iter().enumerate() { native(&r, &format!("native-claude/C--Users-diego-Aether/{name}.jsonl"), 1 + i as u64); }
+    let claude = |extra: Value| list(&r, with(json!({"source": "claude", "limit": 1}), extra));
+    let first = claude(json!({"query": "s-", "folder": "Aether"})).unwrap();
+    assert!(first["next"].is_object(), "{first}");
+    let refused = Err("invalid list cursor".to_owned());
+    assert_eq!(claude(json!({"query": "s-", "folder": "Other", "cursor": first["next"]})), refused, "another folder");
+    assert_eq!(claude(json!({"query": "one", "folder": "Aether", "cursor": first["next"]})), refused, "another query");
+    assert_eq!(claude(json!({"query": "s-", "folder": "Aether", "sinceHoursAgo": 5, "cursor": first["next"]})), refused, "another window");
+    assert_eq!(claude(json!({"cursor": first["next"]})), refused, "no filter at all");
+    assert!(claude(json!({"query": "s-", "folder": "Aether", "cursor": first["next"]})).is_ok(), "the same filter continues it");
 }

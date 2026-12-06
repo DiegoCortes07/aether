@@ -1,5 +1,6 @@
 use super::*;
 mod session_finder_tests;
+mod page_brake_tests;
 mod latency_tests;
 mod adhoc_folder_tests;
 mod autonomy_scope_tests;
@@ -5901,8 +5902,9 @@ fn the_oldest_results_of_a_long_turn_are_shortened_not_dropped_and_the_answer_sa
     const READS: usize = 18;
     let r = rig(&[r#"{"say":"ok"}"#], none());
     r.on_the_claude_code_engine();
-    session_of_entries(&r, CLAUDE_AUDITED, READS);
-    let read = |k: usize| serde_json::json!({"say": format!("Leo la entrada {k}."), "calls": [{"tool": "session_read", "args": {"source": "claude", "sessionId": CLAUDE_AUDITED, "view": "text", "at": k, "pageChars": 16000}}]}).to_string();
+    // Three pages per session: the page brake (T16) lets a session give no more plain pages than that in one turn.
+    for n in 0..READS / 3 { session_of_entries(&r, &format!("{CLAUDE_AUDITED}-{n}"), READS); }
+    let read = |k: usize| serde_json::json!({"say": format!("Leo la entrada {k}."), "calls": [{"tool": "session_read", "args": {"source": "claude", "sessionId": format!("{CLAUDE_AUDITED}-{}", k / 3), "view": "text", "at": k, "pageChars": 16000}}]}).to_string();
     let mut replies: VecDeque<String> = (0..READS).map(read).collect();
     replies.push_back(r#"{"say":"Esto es lo que leí."}"#.to_owned());
     *r.seq.replies.lock().unwrap() = replies;
@@ -5949,8 +5951,8 @@ fn a_direct_api_engine_reads_as_much_as_the_large_budget_allows() {
 #[test]
 fn an_engine_of_the_large_budget_gets_every_result_of_the_turn_whole() {
     let r = rig(&[r#"{"say":"unused"}"#], none());
-    session_of_long_entries(&r, CLAUDE_AUDITED);
-    let read = |k: usize| serde_json::json!({"say": format!("Leo la entrada {k}."), "calls": [{"tool": "session_read", "args": {"source": "claude", "sessionId": CLAUDE_AUDITED, "view": "text", "at": k, "pageChars": 16000}}]}).to_string();
+    for n in 0..2 { session_of_long_entries(&r, &format!("{CLAUDE_AUDITED}-{n}")); }
+    let read = |k: usize| serde_json::json!({"say": format!("Leo la entrada {k}."), "calls": [{"tool": "session_read", "args": {"source": "claude", "sessionId": format!("{CLAUDE_AUDITED}-{}", k / 3), "view": "text", "at": k, "pageChars": 16000}}]}).to_string();
     let mut replies: VecDeque<String> = (0..6).map(read).collect();
     replies.push_back(r#"{"say":"Esto es lo que leí."}"#.to_owned());
     let api = Arc::new(Seq { replies: Mutex::new(replies), prompts: Mutex::new(vec![]) });

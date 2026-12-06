@@ -63,7 +63,7 @@ impl OpenCodeTranscriptStore {
     pub fn list(&self, cursor: Option<Value>, limit: usize) -> Result<Value,String> { self.list_filtered(cursor, limit, &SessionFilter::default()) }
     /// `list` of the sessions that pass `filter`. The provider cannot filter, so a filtered page reads provider pages
     /// (at most `MAX_LIST_FETCHES`) until one holds a match: a page never holds more than `limit` rows and its cursor
-    /// continues exactly after the provider page it came from. Out of fetches, it comes back empty with that cursor.
+    /// continues exactly after the provider page it came from. Out of fetches, it comes back empty with that cursor and a warning.
     pub fn list_filtered(&self, cursor: Option<Value>, limit: usize, filter: &SessionFilter) -> Result<Value,String> {
         if !(1..=50).contains(&limit) {return Err("invalid list limit".into());}
         let mut page=match cursor {
@@ -88,8 +88,11 @@ impl OpenCodeTranscriptStore {
                 if filter.matches(id,row["title"].as_str(),row["cwd"].as_str(),None,row["updatedMs"].as_u64()) {sessions.push(row);}
             }
             if sessions.is_empty() && following.is_some() && fetched<MAX_LIST_FETCHES && !filter.is_empty() {page=following;continue;}
+            // Out of fetches with provider pages still ahead: not "nothing matches", only "not found yet".
+            let unfinished=sessions.is_empty() && following.is_some() && !filter.is_empty();
             let continuation=following.map(|page|json!(ListCursor{source:"opencode".into(),kind:"list".into(),page}));
-            return Ok(json!({"source":"opencode","state":if sessions.is_empty(){"empty"}else{"available"},"sessions":sessions,"next":continuation,"warnings":[]}));
+            let warnings:Vec<String>=if unfinished {vec![format!("scanned {MAX_LIST_FETCHES} provider pages without a match; continue with next or narrow the filter")]} else {Vec::new()};
+            return Ok(json!({"source":"opencode","state":if sessions.is_empty(){"empty"}else{"available"},"sessions":sessions,"next":continuation,"warnings":warnings}));
         }
         unreachable!("the loop returns on its last fetch")
     }

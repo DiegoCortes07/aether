@@ -1737,3 +1737,136 @@ fn a_known_session_id_typed_by_the_user_reaches_the_native_prompt_and_an_unknown
     let prompt = fake.seen().prompt;
     assert!(prompt.lines().any(|l| l == format!("User: qué pasó en {KNOWN_ID} y en [redacted]")), "{prompt}");
 }
+
+// ---- Page brake and remaining-calls note (T16, S15) ----
+
+const MAIN: &str = "brake-main";
+const OTHER_SESSION: &str = "brake-other";
+
+/// A Claude session of `entries` entries (and, with `actor`, a subagent file of the same id) the rig's stores can read.
+fn claude_session(r: &Rig, id: &str, actor: Option<&str>, entries: usize) {
+    *r.aether.transcript_roots.lock().unwrap() = Some(vec![r.folder.clone()]);
+    let text = |label: &str, hour: u32| -> String {
+        (0..entries).map(|k| format!("{}\n", json!({"type": "user", "timestamp": format!("2026-11-24T{hour:02}:{k:02}:00.000Z"), "cwd": "C:/work/App", "message": {"role": "user", "content": format!("{label}-{k} palabra")}}))).collect()
+    };
+    let dir = r.folder.join("native-claude").join("project");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(format!("{id}.jsonl")), text("MARK", 2)).unwrap();
+    if let Some(actor) = actor {
+        let sub = dir.join(id).join("subagents");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join(format!("agent-{actor}.jsonl")), text("SUB", 3)).unwrap();
+    }
+}
+fn text_at(id: &str, actor: Option<&str>, k: usize) -> Value {
+    let mut args = json!({"source": "claude", "sessionId": id, "view": "text", "at": k});
+    if let Some(actor) = actor { args["actorId"] = json!(actor); }
+    args
+}
+fn skip_text(id: &str) -> String {
+    format!("session_read -> not run: 3 pages of session {id} were already read this turn; use \"view\":\"index\" with \"kinds\", or \"query\", or answer with what you have.")
+}
+fn run_calls(r: &Rig, calls: Vec<(&'static str, Value)>) -> Vec<(String, bool)> {
+    let out = Arc::new(Mutex::new(Vec::new()));
+    let sink = out.clone();
+    let fake = Fake::new(move |mcp, _, _| {
+        for (tool, args) in &calls { sink.lock().unwrap().push(mcp.call(tool, args.clone())); }
+        answer("ok")
+    });
+    r.aether.native_turn(&input("lee esa sesión", ""), &fake).unwrap();
+    let out = out.lock().unwrap().clone();
+    out
+}
+
+#[test]
+fn the_fourth_plain_page_of_a_session_is_not_run_but_its_index_and_its_search_still_are() {
+    let r = rig(true);
+    claude_session(&r, MAIN, None, 8);
+    let out = run_calls(&r, vec![
+        ("session_read", text_at(MAIN, None, 0)), ("session_read", text_at(MAIN, None, 1)), ("session_read", text_at(MAIN, None, 2)),
+        ("session_read", text_at(MAIN, None, 3)),
+        ("session_read", json!({"source": "claude", "sessionId": MAIN, "view": "index"})),
+        ("session_read", json!({"source": "claude", "sessionId": MAIN, "query": "MARK-5"})),
+    ]);
+    assert!(out[..3].iter().all(|(text, error)| !error && text.contains("MARK-")), "{out:?}");
+    assert_eq!(out[3], (skip_text(MAIN), false), "a skip is text, not an error, and says the fixed sentence");
+    assert!(out[4].0.contains("\"view\":\"index\"") && !out[4].0.contains("not run"), "{:?}", out[4]);
+    assert!(out[5].0.contains("MARK-5") && !out[5].0.contains("not run"), "{:?}", out[5]);
+    assert_eq!(tool_starts(&r), 5, "the skipped page was not dispatched");
+}
+
+#[test]
+fn another_session_and_a_subagent_of_the_same_id_are_counted_on_their_own() {
+    let r = rig(true);
+    claude_session(&r, MAIN, Some("a1"), 8);
+    claude_session(&r, OTHER_SESSION, None, 8);
+    let out = run_calls(&r, vec![
+        ("session_read", text_at(MAIN, None, 0)), ("session_read", text_at(MAIN, None, 1)), ("session_read", text_at(MAIN, None, 2)),
+        ("session_read", text_at(OTHER_SESSION, None, 0)), ("session_read", text_at(OTHER_SESSION, None, 1)),
+        ("session_read", text_at(MAIN, Some("a1"), 0)), ("session_read", text_at(MAIN, Some("a1"), 1)), ("session_read", text_at(MAIN, Some("a1"), 2)),
+        ("session_read", text_at(MAIN, Some("a1"), 3)),
+        ("session_read", text_at(OTHER_SESSION, None, 2)),
+        ("session_read", text_at(OTHER_SESSION, None, 3)),
+    ]);
+    let skipped: Vec<usize> = out.iter().enumerate().filter(|(_, (text, _))| text.contains("not run")).map(|(i, _)| i).collect();
+    assert_eq!(skipped, [8, 10], "the subagent's fourth and the other session's fourth, nothing else: {out:?}");
+    assert!(out[5].0.contains("SUB-"), "{:?}", out[5]);
+}
+
+#[test]
+fn a_page_skipped_by_the_brake_counts_toward_the_answer_now_line_and_an_acting_call_still_asks() {
+    let r = rig(true);
+    add_root(&r);
+    claude_session(&r, MAIN, None, 8);
+    let args = new_project(&r, "nuevo");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    let id = MAIN;
+    let fake = Fake::new(move |mcp, cancel, _| {
+        for k in 0..3 { mcp.call("session_read", text_at(id, None, k)); }
+        for k in 3..6 { sink.lock().unwrap().push(mcp.call("session_read", text_at(id, None, k)).0); }
+        let (text, _) = mcp.call("create_project", args.clone());
+        assert!(text.contains("preguntó al usuario"), "{text}");
+        Err(wait_for_cancel(cancel))
+    });
+    let text = r.aether.native_turn(&input("crea nuevo", ""), &fake).unwrap();
+    let seen = seen.lock().unwrap().clone();
+    let now = "no new evidence came back: answer now with what you have";
+    assert!(seen[0].contains("not run") && !seen[0].contains(now) && !seen[1].contains(now), "{seen:?}");
+    assert!(seen[2].contains("not run") && seen[2].contains(now), "the third skip in a row adds the line: {:?}", seen[2]);
+    assert_eq!(text, card_question(&r), "the acting call was not skipped");
+}
+
+/// What `n` cheap calls of one turn on `engine` answered.
+fn answers_of_calls(engine: &'static str, n: usize) -> Vec<String> {
+    let r = rig(true);
+    let out = Arc::new(Mutex::new(Vec::new()));
+    let sink = out.clone();
+    let fake = Fake::new(move |mcp, _, _| {
+        for _ in 0..n { sink.lock().unwrap().push(mcp.call("source_coverage", json!({})).0); }
+        answer("ok")
+    });
+    r.aether.native_turn(&NativeInput { engine, ..input("mira", "") }, &fake).unwrap();
+    let out = out.lock().unwrap().clone();
+    out
+}
+
+#[test]
+fn a_codex_turn_is_told_how_many_calls_are_left_only_in_the_last_three_of_its_budget() {
+    let budget = 60;
+    let out = answers_of_calls("openai", budget);
+    // Call number n leaves `budget - n` calls: index budget - 4 is the 57th call, with 3 left.
+    assert!(out[..budget - 4].iter().all(|text| !text.contains("[AETHER: ")), "no countdown while 4 or more are left");
+    assert!(out[budget - 4].ends_with("[AETHER: 3 calls left this turn: answer with what you have unless one more read is essential.]"), "{}", out[budget - 4]);
+    assert!(out[budget - 3].contains("[AETHER: 2 calls left this turn"), "{}", out[budget - 3]);
+    assert!(out[budget - 2].contains("[AETHER: 1 call left this turn"), "{}", out[budget - 2]);
+    assert!(out[budget - 1].contains("[AETHER: no calls left this turn: answer with what you have.]"), "{}", out[budget - 1]);
+}
+
+#[test]
+fn an_engine_whose_budget_counts_model_turns_gets_no_note_at_any_call() {
+    for engine in ["claude", "anthropic-api", "openai-api", "deepseek"] {
+        let out = answers_of_calls(engine, 25);
+        assert!(out.iter().all(|text| !text.contains("[AETHER: ")), "{engine}: the host cannot know its turns, so it says nothing");
+    }
+}
