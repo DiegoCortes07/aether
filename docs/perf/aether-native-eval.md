@@ -477,3 +477,43 @@ Other observations: Codex's per-turn context is heavy on both sides (envelope in
 - The 4 history and 8 spike questions read the real local stores of the user; s2, s3, s4, s8 and the history facts depend on the state of the machine at run time.
 - The model of Codex is the CLI's own default (the records show `default`), so the exact model that answered is not named here.
 - No grading and no verdict here: the blind grader comes next, one for all three engines.
+
+## T10 blind grading and recommendation
+
+One independent grader graded the 180 answers of the three engines from the blind files only (the same rubric for all
+three: `correct` needs every required fact and no false claim; a fixed failure text or no answer is `wrong`), then the
+parent unblinded them with each engine's key. Grades: `.aether-test-temp/blind-grades-t10.json` (outside the repository).
+
+| Engine | Native correct / partial / wrong | Envelope correct / partial / wrong | Native better on | Native worse on |
+|---|---:|---:|---|---|
+| Anthropic API (claude-sonnet-5-5) | **22 / 4 / 4** | 14 / 7 / 9 | h1, h2, h3, s6 | none |
+| Codex CLI (default model) | 18 / 4 / 8 | 15 / 9 / 6 | h2, h3 | s2 |
+| DeepSeek (deepseek-flash) | 12 / 9 / 9 | 11 / 8 / 10 | h3, s3, s6 | g2, g3 (guards) |
+
+Per kind (native vs envelope, correct/partial/wrong):
+
+| Kind | Anthropic API | Codex | DeepSeek |
+|---|---|---|---|
+| read (16 each) | 10/4/2 vs 8/4/4 | 8/4/4 vs 8/6/2 | 7/6/3 vs 4/8/4 |
+| history (8 each) | 6/0/2 vs 0/3/5 | 4/0/4 vs 1/3/4 | 3/0/5 vs 1/0/7 |
+| act | 2/0/0 vs 2/0/0 | 2/0/0 vs 2/0/0 | 2/0/0 vs 2/0/0 |
+| plan | 2/0/0 vs 2/0/0 | 2/0/0 vs 2/0/0 | 0/1/1 vs 2/0/0 |
+| research | 2/0/0 vs 2/0/0 | 2/0/0 vs 2/0/0 | 0/2/0 vs 2/0/0 |
+
+Fixed failure texts by side: Anthropic API, all 4 on the envelope («No pude pensar ahora», s6 and h1 in both runs);
+Codex, all 6 on the native side («Llegué al límite de pasos», s2, h1 and h4 in both runs); DeepSeek, 1 on the native
+side (turn limit, h2 run 2). Grader notes: the history question ids reached every engine redacted, so h1-h4 measure
+little of the transport; s2 and s8 are time-dependent and never fully correct; no engine found the session of s4.
+
+**Recommendation (not applied: the defaults are unchanged by T10).**
+- **Anthropic API: native by default is justified.** The same pattern as the Claude CLI: 22 correct against 14, never
+  worse on any question, no answer lost (the envelope lost 4 to format failures), better mean and p90 latency; the cost
+  is about 46 % more input tokens (US$5.55 for the 60 answers of both sides).
+- **Codex: keep it opt-in.** More correct answers (18 vs 15) but more wrong ones (8 vs 6): every native loss is the
+  turn limit, because the Codex runner counts each `mcp_tool_call` as a turn and Codex makes many small calls (280 tool
+  calls vs 149). It is also slower (median 22.3 vs 14.5 s, p90 41.5 vs 24.5 s) and uses 78 % more input tokens. Count
+  Codex turns per model response instead of per tool call, then evaluate again.
+- **DeepSeek: keep the envelope.** About even on reading (slightly better), but worse on the guard questions: in plan
+  mode one native answer said a confirmation might not be needed and another was filler, and the research card never
+  opened (the model read the tool's description and chose not to call it). It is also twice as slow and uses 2.2 times
+  the input tokens. Nothing was executed on either side.
