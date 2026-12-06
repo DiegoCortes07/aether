@@ -1574,10 +1574,10 @@ fn model_sets_the_model_of_the_active_provider_audited_and_says_which_engine_got
 fn model_under_auto_goes_to_what_auto_resolves_to_and_the_note_says_so() {
     let (_dir, db, mut panel) = real_panel();
     panel.run_command("provider auto");
-    panel.run_command("model gemini-3.8-flash-low");
+    panel.run_command("model gemini-4-hydrogen-low");
     let note = panel.note().unwrap().to_owned();
-    assert!(note.contains("auto") && note.contains("agy") && note.contains("gemini-3.8-flash-low"), "no key: auto is AGY\n{note}");
-    assert_eq!(stored(&db).0.get("agy").map(String::as_str), Some("gemini-3.8-flash-low"));
+    assert!(note.contains("auto") && note.contains("agy") && note.contains("gemini-4-hydrogen-low"), "no key: auto is AGY\n{note}");
+    assert_eq!(stored(&db).0.get("agy").map(String::as_str), Some("gemini-4-hydrogen-low"));
     assert_eq!(stored(&db).0.len(), 1);
 }
 
@@ -1873,14 +1873,14 @@ fn an_unknown_or_unsupported_level_lists_the_valid_ones_and_changes_nothing() {
 fn a_model_without_efforts_says_so_and_refuses_any_level() {
     let (_dir, db, mut panel) = real_panel();
     panel.run_command("provider agy");
-    panel.run_command("model gemini-pro-orchestrator-g1-pro");
+    panel.run_command("model gemini-pro-orchestrator-neon");
     let before = efforts_stored(&db);
     panel.run_command("effort");
-    assert_eq!(panel.note(), Some("Esfuerzo de agy · Orchestrator (Argon): este modelo no tiene niveles de esfuerzo."));
+    assert_eq!(panel.note(), Some("Esfuerzo de agy · Orchestrator (Neon): este modelo no tiene niveles de esfuerzo."));
     panel.run_command("effort high");
-    assert_eq!(panel.note(), Some("Esfuerzo de agy · Orchestrator (Argon): este modelo no tiene niveles de esfuerzo; no se cambió nada."));
+    assert_eq!(panel.note(), Some("Esfuerzo de agy · Orchestrator (Neon): este modelo no tiene niveles de esfuerzo; no se cambió nada."));
     assert_eq!(efforts_stored(&db), before);
-    assert_eq!(panel.engine_label().as_deref(), Some("agy · gemini-pro-orchestrator-g1-pro"), "no effort in the header");
+    assert_eq!(panel.engine_label().as_deref(), Some("agy · gemini-pro-orchestrator-neon"), "no effort in the header");
     assert!(panel.effort_choices().is_empty());
 }
 
@@ -1934,7 +1934,7 @@ fn the_panel_builds_the_effort_picker_from_the_active_model_and_writes_nothing()
 fn the_panel_builds_no_effort_picker_without_levels_or_without_a_chat() {
     let (_dir, _db, mut panel) = real_panel();
     panel.run_command("provider agy");
-    panel.run_command("model gemini-pro-orchestrator-g1-pro");
+    panel.run_command("model gemini-pro-orchestrator-neon");
     assert!(panel.effort_picker().is_none(), "a model without efforts");
     let (_, _, bare) = fixture(vec![], false);
     assert!(bare.effort_picker().is_none(), "no chat");

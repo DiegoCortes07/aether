@@ -357,7 +357,7 @@ fn chat(plan: bool) -> Chat {
 
 #[test]
 fn the_status_bar_names_a_quota_only_while_it_runs_low_and_nothing_another_panel_says() {
-    // S2: «esto se ve con demasiada info: AETHER │ agy · gemini-3.8-flash-high │ 3 sesiones · 1 agente alojado   • 1 sin
+    // S2: «esto se ve con demasiada info: AETHER │ agy · gemini-4-hydrogen-high │ 3 sesiones · 1 agente alojado   • 1 sin
     // leer  │ Claude 28% · Codex 66% · Antigravity 100% · DeepSeek $2.55.» Claude has 25 % left and Codex 5 %:
     // they run low and are named. Antigravity is whole and DeepSeek has money: the quota panel says so, the bar does not.
     let line = status_bar(Some(&with_quota()), fleet(), Some("available"), &chat(false), 220);

@@ -113,6 +113,13 @@ const argv = process.argv.slice(2);
 const send = (v) => process.stdout.write(JSON.stringify(v) + '\n');
 const generation = require('crypto').randomUUID();
 const sessions = new Map();
+// What the CLI 1.5.25 lists, read live 2026-12-06 in `session/new`; `session/set_model` refuses any other id, as the real CLI does (the harness model stays accepted).
+const availableModels = [
+  ...['neon', 'hydrogen'].flatMap((f) => ['low', 'medium', 'high', 'xhigh'].map((l) => 'gemini-4-' + f + '-' + l)),
+  ...['low', 'medium', 'high'].map((l) => 'gemini-4-carbon-' + l),
+  'gemini-pro-orchestrator-neon', 'gemini-pro-orchestrator', 'gemini-pro-orchestrator-argon',
+  ...['opus', 'sonnet'].flatMap((f) => ['low', 'medium', 'high'].map((l) => 'claude-' + f + '-5-5-' + l)),
+].map((modelId) => ({{ modelId, name: modelId }}));
 let initCount = 0;
 let seq = 0;
 rl.on('line', (line) => {{
@@ -124,10 +131,17 @@ rl.on('line', (line) => {{
   }} else if (msg.method === 'session/new') {{
     const sid = generation + ':' + ++seq;
     sessions.set(sid, {{ prompts: [] }});
-    send({{ jsonrpc: '2.0', id: msg.id, result: {{ sessionId: sid }} }});
+    send({{ jsonrpc: '2.0', id: msg.id, result: {{ sessionId: sid, models: {{ currentModelId: 'gemini-4-hydrogen-low', availableModels }} }} }});
   }} else if (msg.method === 'session/set_model') {{
-    sessions.get(msg.params.sessionId).model = msg.params.modelId;
-    send({{ jsonrpc: '2.0', id: msg.id, result: {{}} }});
+    const id = msg.params.modelId;
+    if (id === 'broken-model') {{
+      send({{ jsonrpc: '2.0', id: msg.id, error: {{ code: -32000, message: 'internal failure reading C:\Users\alice\secret.txt' }} }});
+    }} else if (id !== 'test-model' && !availableModels.some((m) => m.modelId === id)) {{
+      send({{ jsonrpc: '2.0', id: msg.id, error: {{ code: -32602, message: 'Unknown model ID: ' + id }} }});
+    }} else {{
+      sessions.get(msg.params.sessionId).model = id;
+      send({{ jsonrpc: '2.0', id: msg.id, result: {{}} }});
+    }}
   }} else if (msg.method === 'session/close') {{
     send({{ jsonrpc: '2.0', id: msg.id, result: {{}} }});
   }} else if (msg.method === 'session/prompt') {{
@@ -215,11 +229,11 @@ fn switching_models_sets_the_model_on_every_new_session_of_the_same_worker() {
     let (provider, dir) = fake_acp(ISOLATION_FAKE);
     let _cleanup = Cleanup(dir);
     let p = provider;
-    let chosen = p.with_model("gemini-3.8-flash-low").unwrap();
+    let chosen = p.with_model("gemini-4-hydrogen-low").unwrap();
     let first = isolation_state(&p, "first turn");
     assert_eq!(first["model"], "test-model");
     let mut previous_sid = first["sid"].clone();
-    for (provider, model) in [(&*chosen, "gemini-3.8-flash-low"), (&p, "test-model"), (&*chosen, "gemini-3.8-flash-low"), (&p, "test-model")] {
+    for (provider, model) in [(&*chosen, "gemini-4-hydrogen-low"), (&p, "test-model"), (&*chosen, "gemini-4-hydrogen-low"), (&p, "test-model")] {
         let state = isolation_state(provider, "next turn");
         assert_eq!(state["generation"], first["generation"]);
         assert_eq!(state["initCount"], 1);
@@ -267,8 +281,8 @@ fn persistent_worker_reuses_one_process_across_turns_and_model_switches_with_fix
     assert_eq!(argv, ["acp", "--agent", AGENT_NAME, "--include-default-customizations=false"]);
     assert!(std::fs::canonicalize(s1["cwd"].as_str().unwrap()).unwrap().ends_with("workspace"), "runs only in Radar's own folder");
 
-    let chosen = p.with_model("gemini-3.8-flash-low").expect("agy can be rebuilt for a model");
-    assert_eq!(chosen.model(), "gemini-3.8-flash-low");
+    let chosen = p.with_model("gemini-4-hydrogen-low").expect("agy can be rebuilt for a model");
+    assert_eq!(chosen.model(), "gemini-4-hydrogen-low");
     assert_eq!(p.model(), "test-model", "the provider a turn already holds is never changed");
     assert!(p.with_model("--evil").is_none(), "an unsafe name is never rebuilt into a provider");
 
@@ -277,8 +291,8 @@ fn persistent_worker_reuses_one_process_across_turns_and_model_switches_with_fix
     assert_eq!(s2["pid"], s1["pid"], "second turn must reuse the same warm worker process");
     assert_eq!(s2["initCount"], 1, "initialize runs once per worker");
     assert_ne!(s2["sid"], s1["sid"], "each turn gets a fresh isolated session");
-    assert_eq!(s2["model"], "gemini-3.8-flash-low");
-    assert_eq!(r2.model, "gemini-3.8-flash-low");
+    assert_eq!(s2["model"], "gemini-4-hydrogen-low");
+    assert_eq!(r2.model, "gemini-4-hydrogen-low");
     assert_eq!(s1["env"], s2["env"], "warm worker keeps the scrubbed environment");
     assert_cli_env(&s1["env"], AUTH);
 }
@@ -442,4 +456,51 @@ fn the_agy_session_parser_reads_xhigh_and_leaves_a_dashed_model_id_alone() {
     use crate::agy_session::split_model_and_effort;
     assert_eq!(split_model_and_effort("Gemini 4 Hydrogen (XHigh)"), Some(("Gemini 4 Hydrogen".to_owned(), Some("xhigh".to_owned()))));
     assert_eq!(split_model_and_effort("gemini-4-hydrogen-xhigh"), Some(("gemini-4-hydrogen-xhigh".to_owned(), None)), "a model id is returned whole");
+}
+
+// --- T19 (S11): the default model must be one the CLI lists, and a refused model says which one -------------
+
+#[test]
+fn the_default_model_is_one_the_cli_lists_and_a_turn_on_it_gets_an_answer() {
+    let (p, dir) = fake_acp(r#"
+      send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ok ' + model } } } });
+      send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+    "#);
+    let chosen = p.with_model(DEFAULT_MODEL).unwrap();
+    let reply = chosen.run("hola", &AtomicBool::new(false), &limits()).unwrap();
+    assert_eq!(reply.response, format!("ok {DEFAULT_MODEL}"), "the fake lists DEFAULT_MODEL, so set_model accepts it");
+    drop((p, chosen));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn an_unknown_model_names_our_model_and_never_echoes_the_provider_text() {
+    let (p, dir) = fake_acp(r#"send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });"#);
+    let old = p.with_model("gemini-3.8-flash-low").unwrap();
+    let e = old.run("hola", &AtomicBool::new(false), &limits()).unwrap_err();
+    assert_eq!((e.code, e.message.as_str()), ("provider", "AGY no conoce el modelo `gemini-3.8-flash-low`: elige otro con /model."));
+    assert!(!e.message.contains("Unknown model ID"), "{e:?}");
+    // The worker survives: the next turn on a listed model gets past set_model (only the empty answer fails).
+    let ok = p.with_model("gemini-4-neon-high").unwrap();
+    assert_eq!(ok.run("hola", &AtomicBool::new(false), &limits()).unwrap_err().code, "invalid_response");
+    drop((p, old, ok));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn any_other_set_model_error_keeps_the_fixed_text_without_the_provider_diagnostic() {
+    let (p, dir) = fake_acp(r#"send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });"#);
+    let broken = p.with_model("broken-model").unwrap();
+    let e = broken.run("hola", &AtomicBool::new(false), &limits()).unwrap_err();
+    assert_eq!((e.code, e.message.as_str()), ("provider", "AGY informó un error"));
+    drop((p, broken));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn unknown_model_needs_the_32602_code_and_an_unknown_model_message() {
+    let other_code = serde_json::json!({"code": -32000, "message": "Unknown model ID: x"});
+    let other_text = serde_json::json!({"code": -32602, "message": "Invalid params"});
+    assert!(unknown_model(&other_code, "x").is_none() && unknown_model(&other_text, "x").is_none());
+    assert!(unknown_model(&serde_json::json!({"code": -32602, "message": "Unknown model ID: x"}), "bad model").is_none(), "an id that is not a valid model never goes into the sentence");
 }

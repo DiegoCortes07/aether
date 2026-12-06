@@ -89,7 +89,7 @@ Una solicitud a la vez (`busy` en otro caso), cancelable. Valores por defecto: p
 
 | Variable | Significado |
 |---|---|
-| `AGENT_RADAR_ASSISTANT_MODEL` | Id del modelo de AGY; por defecto `gemini-3.8-flash-low` (consulta `agy models`). Un modelo guardado con `/model` en AETHER tiene prioridad sobre esta variable. |
+| `AGENT_RADAR_ASSISTANT_MODEL` | Id del modelo de AGY; por defecto `gemini-4-hydrogen-low` (consulta `agy models`). Un modelo guardado con `/model` en AETHER tiene prioridad sobre esta variable. |
 | `AGENT_RADAR_ASSISTANT_INPUT_KB`, `_OUTPUT_KB`, `_TIMEOUT_SECS` | Límites (4-512, 16-4096, 10-600). |
 | `AGENT_RADAR_ASSISTANT_DIR` | Carpeta de trabajo de AGY propiedad de Radar. |
 

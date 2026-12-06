@@ -14,7 +14,8 @@ const SIX: [&str; 6] = ["low", "medium", "high", "xhigh", "max", "ultra"];
 fn each_engine_lists_its_default_first() {
     let first = |engine| names(engine).first().copied();
     assert_eq!(first("deepseek"), Some("deepseek-flash"));
-    assert_eq!(first("agy"), Some("gemini-3.8-flash-low"));
+    assert_eq!(first("agy"), Some(crate::assistant_agy::DEFAULT_MODEL));
+    assert_eq!(first("agy"), Some("gemini-4-hydrogen-low"));
     assert_eq!(first("claude"), Some("claude-sonnet-5-5"));
     assert_eq!(first("openai"), Some("default"));
     for engine in ["deepseek", "agy", "claude", "openai"] {
@@ -27,14 +28,12 @@ fn each_engine_lists_its_default_first() {
 #[test]
 fn the_tables_hold_the_whole_catalogue_of_each_provider_in_order() {
     assert_eq!(names("agy"), [
-        "gemini-3.8-flash-low", "gemini-3.8-flash-medium", "gemini-3.8-flash-high",
-        "gemini-4-argon-low", "gemini-4-argon-medium", "gemini-4-argon-high",
         "gemini-4-hydrogen-low", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-high", "gemini-4-hydrogen-xhigh",
         "gemini-4-neon-low", "gemini-4-neon-medium", "gemini-4-neon-high", "gemini-4-neon-xhigh",
-        "gemini-pro-orchestrator-g1-pro", "gemini-pro-orchestrator-neon",
+        "gemini-4-carbon-low", "gemini-4-carbon-medium", "gemini-4-carbon-high",
+        "gemini-pro-orchestrator-neon",
         "claude-opus-5-5-low", "claude-opus-5-5-medium", "claude-opus-5-5-high",
         "claude-sonnet-5-5-low", "claude-sonnet-5-5-medium", "claude-sonnet-5-5-high",
-        "gpt-oss-120b-medium",
     ]);
     assert_eq!(names("openai"), ["default", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6-astra", "gpt-6.1-terra", "gpt-6-sol", "gpt-6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"]);
 }
@@ -45,14 +44,15 @@ fn every_entry_has_a_display_name_and_a_dated_source() {
         for model in models_for(engine) {
             assert!(!model.display.trim().is_empty(), "{engine}/{}", model.name);
             assert!(model.verified, "{engine}/{} is listed from a real catalogue", model.name);
-            assert!(model.source.contains("2026-11-1"), "{engine}/{}: {}", model.name, model.source);
+            assert!(model.source.contains("2026-1"), "{engine}/{}: {}", model.name, model.source);
         }
     }
     assert_eq!(display_name("deepseek", "deepseek-flash"), Some("DeepSeek V4.1 Flash"));
     assert_eq!(display_name("deepseek", "deepseek-v4-pro"), Some("DeepSeek V4 Pro"));
-    assert_eq!(display_name("agy", "gemini-4-argon-high"), Some("Gemini 4 Argon (High)"));
+    assert_eq!(display_name("agy", "gemini-4-carbon-high"), Some("Gemini 4 Carbon (High)"));
     assert_eq!(display_name("claude", "claude-sonnet-5-5"), Some("Claude Sonnet 5.5"));
-    assert_eq!(display_name("agy", "gemini-pro-orchestrator-g1-pro"), Some("Orchestrator (Argon)"));
+    assert_eq!(display_name("agy", "gemini-4-hydrogen-xhigh"), Some("Gemini 4 Hydrogen (XHigh)"));
+    assert_eq!(display_name("agy", "gemini-pro-orchestrator-neon"), Some("Orchestrator (Neon)"));
     let codex = [("gpt-6.2-sol", "GPT-6.2-Sol"), ("gpt-6.2-astra", "GPT-6.2-Astra"), ("gpt-6.1-sol", "GPT-6.1-Sol"), ("gpt-6-astra", "GPT-6-Astra"), ("gpt-6.1-terra", "GPT-6.1 Terra"), ("gpt-6-sol", "GPT-6-Sol"), ("gpt-6-luna", "GPT-6-Luna"), ("gpt-5.6-sol", "GPT-5.6-Sol"), ("gpt-5.6-terra", "GPT-5.6-Terra"), ("gpt-5.6-luna", "GPT-5.6-Luna")];
     for (id, name) in codex {
         assert_eq!(display_name("openai", id), Some(name), "{id}");
@@ -206,19 +206,24 @@ fn agy_efforts_are_the_suffixes_its_ids_carry_and_the_effort_is_part_of_the_mode
     assert_eq!(default_effort("agy", "gemini-4-neon-high"), Some("high"));
     assert_eq!(default_effort("agy", "gemini-4-hydrogen-medium"), Some("medium"), "the effort the id already carries");
     assert_eq!(default_effort("agy", "gemini-4-hydrogen-xhigh"), Some("xhigh"));
-    assert_eq!(efforts_for("agy", "gemini-3.8-flash-low"), ["low", "medium", "high"]);
+    assert_eq!(efforts_for("agy", "gemini-4-hydrogen-low"), ["low", "medium", "high", "xhigh"], "the default model reaches xhigh");
+    assert_eq!(efforts_for("agy", "gemini-4-carbon-medium"), ["low", "medium", "high"], "the CLI lists no Carbon xhigh");
     assert_eq!(efforts_for("agy", "claude-opus-5-5-high"), ["low", "medium", "high"]);
-    assert_eq!(efforts_for("agy", "gpt-oss-120b-medium"), ["medium"], "a family of one cannot change");
-    assert!(efforts_for("agy", "gemini-pro-orchestrator-g1-pro").is_empty());
-    assert!(efforts_for("agy", "gemini-pro-orchestrator-neon").is_empty());
-    assert_eq!(default_effort("agy", "gemini-pro-orchestrator-g1-pro"), None);
+    assert_eq!(default_effort("agy", "gemini-4-hydrogen-low"), Some("low"));
+    assert!(efforts_for("agy", "gemini-3.8-flash-low").is_empty(), "a model the CLI no longer lists has no efforts");
+    assert!(efforts_for("agy", "gemini-pro-orchestrator-neon").is_empty(), "the orchestrator has no levels");
+    assert!(efforts_for("agy", "gemini-pro-orchestrator-g1-pro").is_empty(), "no longer listed");
+    assert!(efforts_for("agy", "gpt-oss-120b-medium").is_empty(), "no longer listed");
     assert_eq!(default_effort("agy", "gemini-pro-orchestrator-neon"), None);
     assert_eq!(with_effort("agy", "gemini-4-hydrogen-low", "xhigh"), Some("gemini-4-hydrogen-xhigh"));
     assert_eq!(with_effort("agy", "gemini-4-neon-low", "xhigh"), Some("gemini-4-neon-xhigh"));
+    assert_eq!(with_effort("agy", "gemini-4-carbon-medium", "high"), Some("gemini-4-carbon-high"));
+    assert_eq!(with_effort("agy", "gemini-4-carbon-high", "low"), Some("gemini-4-carbon-low"));
+    assert_eq!(with_effort("agy", "gemini-4-carbon-high", "xhigh"), None, "Carbon has no xhigh");
     assert_eq!(with_effort("agy", "claude-sonnet-5-5-medium", "high"), Some("claude-sonnet-5-5-high"));
-    assert_eq!(with_effort("agy", "gemini-3.8-flash-low", "xhigh"), None, "that family has no xhigh");
-    assert_eq!(with_effort("agy", "gemini-pro-orchestrator-g1-pro", "high"), None);
     assert_eq!(with_effort("agy", "gemini-pro-orchestrator-neon", "high"), None);
+    assert_eq!(with_effort("agy", "gemini-3.8-flash-low", "xhigh"), None, "not listed any more");
+    assert_eq!(with_effort("agy", "gemini-4-hydrogen-low", "max"), None, "AGY efforts stop at xhigh");
 }
 
 #[test]
@@ -270,13 +275,13 @@ fn each_catalogue_names_the_families_of_its_models() {
     assert_eq!(families("openai"), ["sol", "astra", "terra", "luna"]);
     assert_eq!(families("openai-api"), ["sol", "astra", "terra", "luna"]);
     assert_eq!(families("agy"), [
-        "Gemini 3.8 Flash", "Gemini 4 Argon", "Gemini 4 Hydrogen", "Gemini 4 Neon", "Orchestrator", "Claude Opus 5.5", "Claude Sonnet 5.5", "GPT-OSS 120B",
+        "Gemini 4 Hydrogen", "Gemini 4 Neon", "Gemini 4 Carbon", "Orchestrator", "Claude Opus 5.5", "Claude Sonnet 5.5",
     ]);
-    // A dated id and a dotted version keep their line; AGY groups the levels of one model and its two orchestrators.
+    // A dated id and a dotted version keep their line; AGY groups the levels of one model.
     assert_eq!(family("claude", "claude-opus-4-5-20251101"), Some("opus"));
     assert_eq!(family("openai", "gpt-6.1-terra"), Some("terra"));
     assert_eq!(family("agy", "gemini-4-neon-xhigh"), Some("Gemini 4 Neon"));
-    assert_eq!(family("agy", "gemini-pro-orchestrator-g1-pro"), family("agy", "gemini-pro-orchestrator-neon"));
+    assert_eq!(family("agy", "gemini-4-carbon-low"), family("agy", "gemini-4-carbon-high"));
     // Every model a launch can name belongs to one; Codex's `default` is no exact model and names none.
     for engine in ["claude", "openai", "agy"] {
         for name in names(engine) {

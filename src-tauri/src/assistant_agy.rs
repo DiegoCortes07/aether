@@ -20,7 +20,7 @@ use std::{
 };
 
 pub const AGENT_NAME: &str = "radar-summarizer";
-pub const DEFAULT_MODEL: &str = "gemini-3.8-flash-low";
+pub const DEFAULT_MODEL: &str = "gemini-4-hydrogen-low";
 
 const AGENT_FILE: &str = "---
 name: radar-summarizer
@@ -110,6 +110,12 @@ fn provider_error(raw: &str) -> AssistantError {
         "AGY informó un error"
     };
     AssistantError::new("provider", msg)
+}
+
+/// «Unknown model ID» (-32602) from `session/set_model`. The sentence is built from OUR model id, never from the provider's text.
+fn unknown_model(err: &serde_json::Value, model: &str) -> Option<AssistantError> {
+    let said_unknown = err["code"].as_i64() == Some(-32602) && err["message"].as_str().is_some_and(|m| m.to_ascii_lowercase().contains("unknown model"));
+    (said_unknown && valid_model(model)).then(|| AssistantError::new("provider", format!("AGY no conoce el modelo `{model}`: elige otro con /model.")))
 }
 
 fn tool_use() -> AssistantError {
@@ -316,6 +322,7 @@ impl AcpWorker {
         let model_resp = self.wait_response(model_id, Some(&sid), None, None, stop, limits, start, &mut used)?;
         if let Some(err) = model_resp.get("error") {
             let _ = self.close_session(&sid, stop, limits, &mut used);
+            if let Some(e) = unknown_model(err, model) { return Err((e, true)); }
             return Err((provider_error(err["message"].as_str().unwrap_or("")), true));
         }
 
