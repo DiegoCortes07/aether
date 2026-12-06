@@ -271,7 +271,7 @@ fn mcp_side(scratch: &std::path::Path, out: &std::path::Path) -> McpSide {
     let workspace = scratch.join("mcp").join("ws");
     std::fs::create_dir_all(&workspace).unwrap();
     let rules = scratch.join("mcp").join("native-rules.md");
-    std::fs::write(&rules, super::mcp_serve::native_rules()).unwrap();
+    std::fs::write(&rules, super::native_tools::native_rules()).unwrap();
     let logs = PathBuf::from(format!("{}.mcp-logs", out.display()));
     std::fs::create_dir_all(&logs).unwrap();
     McpSide { workspace, rules, logs }
@@ -284,7 +284,7 @@ fn ask_mcp(side: &McpSide, claude: &std::path::Path, model: &str, effort: Option
     let log = side.logs.join(format!("q{n}.server.jsonl"));
     let _ = std::fs::remove_file(&log);
     let config = side.workspace.parent().unwrap().join(format!("aether-q{n}.json"));
-    std::fs::write(&config, serde_json::json!({"mcpServers": {super::mcp_serve::SERVER_NAME: {
+    std::fs::write(&config, serde_json::json!({"mcpServers": {super::mcp_rpc::SERVER_NAME: {
         "command": host_exe(), "args": ["--mcp-serve", "--root", root], "env": {"AETHER_MCP_LOG": log},
     }}}).to_string()).unwrap();
     let mut cmd = std::process::Command::new(claude);
