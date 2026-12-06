@@ -2,7 +2,7 @@
 //! calls AETHER's tools itself, through `mcp_bridge`, instead of writing calls in the JSON envelope. What migrates is the
 //! transport, not the guards: every tool call still goes through `Aether::dispatch_call` (S8).
 use super::{
-    backlog, context, mcp_bridge, mcp_rpc, native_tools, protocol, research, response, Aether, AetherEvent, AssistantError, Call, ToolOutcome,
+    backlog, context, failed_git, mcp_bridge, mcp_rpc, missing_sessions, native_tools, protocol, read_progress, research, response, Aether, AetherEvent, AssistantError, Call, ToolOutcome,
     MAX_STEPS,
 };
 use serde_json::{json, Value};
@@ -36,6 +36,12 @@ pub(crate) const PROPOSE_TASKS: &str = "propose_tasks";
 const ASKED_RESULT: &str = "Se preguntó al usuario y está esperando su respuesta. La respuesta es del usuario, no de ti: no la supongas ni la pidas por tu cuenta. Termina tu turno ahora, sin llamar a ninguna otra herramienta ni escribir nada más.";
 /// What the model reads for a call it makes after the user stopped the turn.
 const STOPPED_RESULT: &str = "el usuario detuvo el turno: esta llamada no se ejecutó. Termina tu turno sin llamar a nada más.";
+/// What the model reads for a call the envelope loop would have skipped as a page already read this turn (the envelope says
+/// it once for the whole step: «Repeated session_read pages or ranged read_file calls were skipped»).
+const REPEATED_READ_RESULT: &str = "not run: that page was already read this turn (same session page or same file range): asking again returns the same thing. Use what you have or ask for something different.";
+/// The envelope's synthesis idea (`synthesis_only`) once this many calls in a row were skipped.
+const ANSWER_NOW_AFTER: usize = 3;
+const ANSWER_NOW: &str = " [AETHER: no new evidence came back: answer now with what you have.]";
 /// What the model reads for any call it makes after that: nothing runs once the turn waits for the user.
 const WAITING_RESULT: &str = "el turno espera la respuesta del usuario a la pregunta ya hecha: esta llamada no se ejecutó. Termina tu turno sin llamar a nada más.";
 
@@ -102,6 +108,41 @@ impl Drop for SetOnDrop<'_> {
     fn drop(&mut self) { self.0.store(true, Ordering::SeqCst); }
 }
 
+/// What the envelope loop remembers of a turn so it does not run the same thing twice (`think_with_seed`), kept per native turn
+/// with the same helpers: pages already read, git calls that failed, sessions no store has, and the skips in a row.
+#[derive(Default)]
+struct Guardrails {
+    reads: read_progress::ReadProgress,
+    failed_git: failed_git::FailedGit,
+    missing_sessions: missing_sessions::MissingSessions,
+    skipped_in_a_row: usize,
+}
+
+impl Guardrails {
+    /// Why the envelope loop would skip this call, in its words as a tool result; `None` when it runs.
+    fn skip(&mut self, call: &Call) -> Option<String> {
+        let why = if self.reads.already_read(call) {
+            REPEATED_READ_RESULT.to_owned()
+        } else if let Some(why) = self.failed_git.blocked(call) {
+            format!("{} -> not run: git already failed in this folder this turn ({why}). Do not repeat it: ask something else or answer with what you have.", super::clean(&call.tool, 30))
+        } else if let Some(id) = self.missing_sessions.blocked(call) {
+            format!("session_read -> not run: no store has session `{}` (session not found earlier this turn, every store was asked). Do not ask for it again: find the right id with session_list or answer with what you have.", super::clean(&id, 80))
+        } else {
+            self.skipped_in_a_row = 0;
+            return None;
+        };
+        self.skipped_in_a_row += 1;
+        Some(if self.skipped_in_a_row >= ANSWER_NOW_AFTER { format!("{why}{ANSWER_NOW}") } else { why })
+    }
+
+    /// What a dispatched call returned, remembered the way the envelope loop remembers it.
+    fn record(&mut self, call: &Call, text: &str) {
+        self.reads.record(call, text);
+        self.failed_git.record(call, text);
+        self.missing_sessions.record(call, text);
+    }
+}
+
 /// The tools of one turn, served over the bridge. Calls arrive on the bridge thread, one at a time.
 struct TurnTools {
     aether: Arc<Aether>,
@@ -125,6 +166,8 @@ struct TurnTools {
     calls: AtomicUsize,
     /// Whether the host ever received `tools/list`: every MCP client lists at startup, so one that did not never reached the bridge.
     listed: AtomicBool,
+    /// What the turn already did, so the model is not allowed to repeat it (the envelope loop's own bookkeeping).
+    guards: Mutex<Guardrails>,
 }
 
 impl TurnTools {
@@ -249,11 +292,18 @@ impl mcp_rpc::ToolHost for TurnTools {
         }
         // `dispatch_call` is the only gate (S8): plan mode, the delegation rule, mediation, the policy and the question.
         let call = Call { tool: name.to_owned(), args };
+        // What the envelope loop would skip is not dispatched (no audit row, no card). A skipped read is no effect, and a skip
+        // can only follow a dispatched call, which already counted in `calls`: the fallback rule (never replay) is unchanged.
+        if let Some(skipped) = self.guards.lock().unwrap_or_else(|e| e.into_inner()).skip(&call) { return (skipped, false); }
         // Rows the tool writes read `mcp`; the scope ends with this call, on this (bridge) thread only.
         let _transport = crate::persistence::transport_scope("mcp");
         let mut sources = self.sources.lock().unwrap_or_else(|e| e.into_inner());
         match self.aether.dispatch_call(&call, &self.user, self.profile.as_deref(), self.delegation_only.as_deref(), self.budget, Some(&mut sources)) {
-            ToolOutcome::Result(text) => { let refused = text.starts_with("refused: "); (text, refused) }
+            ToolOutcome::Result(text) => {
+                self.guards.lock().unwrap_or_else(|e| e.into_inner()).record(&call, &text);
+                let refused = text.starts_with("refused: ");
+                (text, refused)
+            }
             ToolOutcome::Ask(question) => {
                 // `dispatch_call` already stored the `Pending` and showed the card. The turn is told to stop before the
                 // model can read the result; the answer (a yes, or the phrase typed on the keyboard) is the user's.
@@ -293,6 +343,7 @@ impl Aether {
             asked: Mutex::new(None),
             calls: AtomicUsize::new(0),
             listed: AtomicBool::new(false),
+            guards: Mutex::new(Guardrails::default()),
         });
         let bridge_stop = Arc::new(AtomicBool::new(false));
         let bridge = match mcp_bridge::serve(&label, &token, host.clone(), bridge_stop.clone()) {

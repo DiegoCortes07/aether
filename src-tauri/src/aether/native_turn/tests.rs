@@ -1578,3 +1578,144 @@ fn a_native_cli_turn_that_fails_after_a_call_is_counted_once_and_the_envelope_st
         assert_eq!(fake.runs.load(Ordering::SeqCst), 1);
     }
 }
+
+// ---- Guardrails (T11a, L29): what the envelope loop skips, the native host does not dispatch either ----
+
+fn page(folder: &str, start: u32) -> Value { json!({"folder": folder, "path": "notes.md", "startLine": start, "endLine": start}) }
+
+#[test]
+fn the_same_page_twice_is_not_dispatched_again_and_the_result_says_it_was_already_read() {
+    let r = rig(true);
+    let folder = r.folder();
+    let out = Arc::new(Mutex::new(Vec::new()));
+    let sink = out.clone();
+    let fake = Fake::new(move |mcp, _, _| {
+        sink.lock().unwrap().push(mcp.call("read_file", page(&folder, 1)));
+        sink.lock().unwrap().push(mcp.call("read_file", page(&folder, 1)));
+        sink.lock().unwrap().push(mcp.call("read_file", page(&folder, 2)));
+        answer("ok")
+    });
+    r.aether.native_turn(&input("lee", ""), &fake).unwrap();
+    let out = out.lock().unwrap().clone();
+    assert!(!out[0].1 && out[0].0.contains("FOUND_ME"), "{:?}", out[0]);
+    assert!(!out[1].1 && out[1].0.contains("already read") && !out[1].0.contains("FOUND_ME") && !out[1].0.contains("answer now"), "{:?}", out[1]);
+    assert_eq!(tool_starts(&r), 2, "the repeated page was not dispatched: no second ToolStart");
+    assert!(!out[2].0.contains("already read"), "another page is still read: {:?}", out[2]);
+    let reads = r.memory.audit_list_with_transport(50).iter().filter(|(e, _)| e.action_kind != "mcp_bridge_session").count();
+    assert_eq!(reads, 2, "no second audit row for the skipped page");
+}
+
+#[test]
+fn a_git_call_that_failed_is_not_run_again_in_that_folder() {
+    let r = rig(true);
+    let folder = r.folder();
+    let out = Arc::new(Mutex::new(Vec::new()));
+    let sink = out.clone();
+    let fake = Fake::new(move |mcp, _, _| {
+        sink.lock().unwrap().push(mcp.call("git", json!({"folder": folder, "args": ["no-such-subcommand"]})));
+        sink.lock().unwrap().push(mcp.call("git", json!({"folder": folder, "args": ["no-such-subcommand"]})));
+        answer("ok")
+    });
+    r.aether.native_turn(&input("estado git", ""), &fake).unwrap();
+    let out = out.lock().unwrap().clone();
+    assert!(!out[0].0.contains("not run"), "the first call runs: {:?}", out[0]);
+    assert!(!out[1].1 && out[1].0.contains("not run: git already failed in this folder this turn"), "{:?}", out[1]);
+    assert_eq!(tool_starts(&r), 1, "the second git call was not dispatched");
+}
+
+#[test]
+fn a_session_no_store_has_is_not_asked_for_again() {
+    let r = rig(true);
+    let out = Arc::new(Mutex::new(Vec::new()));
+    let sink = out.clone();
+    let fake = Fake::new(move |mcp, _, _| {
+        let args = json!({"source": "pi", "sessionId": "no-such-session", "view": "index"});
+        sink.lock().unwrap().push(mcp.call("session_read", args.clone()));
+        sink.lock().unwrap().push(mcp.call("session_read", args));
+        answer("ok")
+    });
+    r.aether.native_turn(&input("lee la sesión", ""), &fake).unwrap();
+    let out = out.lock().unwrap().clone();
+    assert!(out[0].0.contains("session not found"), "{:?}", out[0]);
+    assert!(!out[1].1 && out[1].0.contains("not run: no store has session `no-such-session`"), "{:?}", out[1]);
+    assert_eq!(tool_starts(&r), 1);
+}
+
+#[test]
+fn three_skips_in_a_row_add_the_answer_now_line_and_a_dispatched_call_resets_the_count() {
+    let r = rig(true);
+    let folder = r.folder();
+    let out = Arc::new(Mutex::new(Vec::new()));
+    let sink = out.clone();
+    let fake = Fake::new(move |mcp, _, _| {
+        let mut step = |args: Value| sink.lock().unwrap().push(mcp.call("read_file", args).0);
+        step(page(&folder, 1));
+        for _ in 0..3 { step(page(&folder, 1)); }
+        step(page(&folder, 2));
+        step(page(&folder, 1));
+        answer("ok")
+    });
+    r.aether.native_turn(&input("lee", ""), &fake).unwrap();
+    let out = out.lock().unwrap().clone();
+    let now = "no new evidence came back: answer now with what you have";
+    assert!(!out[1].contains(now) && !out[2].contains(now), "{out:?}");
+    assert!(out[3].contains("already read") && out[3].contains(now), "{:?}", out[3]);
+    assert!(!out[4].contains("already read"), "a new page is dispatched");
+    assert!(out[5].contains("already read") && !out[5].contains(now), "the count restarted: {:?}", out[5]);
+    assert_eq!(tool_starts(&r), 2);
+}
+
+#[test]
+fn a_varied_disciplined_run_dispatches_every_call_as_before() {
+    let r = rig(true);
+    let folder = r.folder();
+    let out = Arc::new(Mutex::new(Vec::new()));
+    let sink = out.clone();
+    let fake = Fake::new(move |mcp, _, _| {
+        for (tool, args) in [
+            ("read_file", json!({"folder": folder, "path": "notes.md"})),
+            ("read_file", json!({"folder": folder, "path": "notes.md"})),
+            ("read_file", page(&folder, 1)),
+            ("read_file", page(&folder, 2)),
+            ("git_status", json!({"folder": folder})),
+            ("session_read", json!({"source": "pi", "sessionId": "a", "view": "index"})),
+            ("session_read", json!({"source": "pi", "sessionId": "b", "view": "index"})),
+        ] { sink.lock().unwrap().push(mcp.call(tool, args).0); }
+        answer("ok")
+    });
+    r.aether.native_turn(&input("revisa", ""), &fake).unwrap();
+    let out = out.lock().unwrap().clone();
+    assert!(out.iter().all(|t| !t.contains("not run") && !t.contains("already read")), "{out:?}");
+    assert_eq!(tool_starts(&r), 7, "every call was dispatched");
+}
+
+#[test]
+fn an_acting_call_is_never_skipped_by_the_guards_and_still_asks() {
+    let r = rig(true);
+    add_root(&r);
+    let (folder, args) = (r.folder(), new_project(&r, "nuevo"));
+    let fake = Fake::new(move |mcp, cancel, _| {
+        for _ in 0..4 { mcp.call("read_file", page(&folder, 1)); }
+        let (text, _) = mcp.call("create_project", args.clone());
+        assert!(text.contains("preguntó al usuario"), "{text}");
+        Err(wait_for_cancel(cancel))
+    });
+    let text = r.aether.native_turn(&input("crea nuevo", ""), &fake).unwrap();
+    assert_eq!(text, card_question(&r));
+    assert_eq!(pending_op(&r), Some("aether_create_project"));
+}
+
+#[test]
+fn the_stop_guard_still_comes_before_the_guardrails() {
+    let r = rig(true);
+    let (aether, folder) = (r.aether.clone(), r.folder());
+    let fake = Fake::new(move |mcp, cancel, _| {
+        mcp.call("read_file", page(&folder, 1));
+        aether.stop.store(true, Ordering::SeqCst);
+        let (text, is_error) = mcp.call("read_file", page(&folder, 1));
+        assert!(is_error && text.contains("detuvo"), "{text}");
+        Err(wait_for_cancel(cancel))
+    });
+    r.aether.native_turn(&input("lee", ""), &fake).unwrap();
+    r.aether.stop.store(false, Ordering::SeqCst);
+}

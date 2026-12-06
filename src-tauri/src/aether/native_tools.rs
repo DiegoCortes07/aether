@@ -78,7 +78,7 @@ pub(crate) fn native_rules() -> String {
 /// `native_rules` for a chat turn, whose tool list holds more than reads outside plan mode: the same text, with an opening
 /// that does not say the session can only read. What the list holds is what the turn allows; whatever acts still asks the user.
 pub(crate) fn turn_rules() -> String {
-    rules_with("Your tools are AETHER's tools (named mcp__aether__<tool>); call them natively. The tools you can see are the ones allowed right now (in plan mode only the ones that read). A call that acts is not run until the user confirms it in the chat: you never confirm for them, and what they must type is theirs to type.\n")
+    rules_with("Your tools are AETHER's tools (named mcp__aether__<tool>); call them natively. The tools you can see are the ones allowed right now (in plan mode only the ones that read). A call that acts is not run until the user confirms it in the chat: you never confirm for them, and what they must type is theirs to type.\n- When the user asks you to research a public topic on the web, your first and only call is web_research_intent: it takes no arguments, Radar asks the user and builds the search from the user's own words.\n- In plan mode, never say a change can run without confirmation: describe the plan, because every step that acts asks the user first.\n")
 }
 
 fn rules_with(intro: &str) -> String {
@@ -181,8 +181,8 @@ mod turn_tests {
         let first = |text: &str| text.lines().position(|l| l.starts_with("Your tools are"));
         assert_eq!(first(&turn), first(&read_only));
         let at = first(&turn).unwrap();
-        let tail = |text: &str| text.lines().skip(at + 1).collect::<Vec<_>>().join("\n");
-        assert_eq!(tail(&turn), tail(&read_only), "only the opening line differs");
+        let tail = |text: &str| text.lines().skip(at + 1).filter(|l| !l.contains("web_research_intent") && !l.starts_with("- In plan mode, never say")).collect::<Vec<_>>().join("\n");
+        assert_eq!(tail(&turn), tail(&read_only), "only the opening and the two rules of the chat turn differ");
     }
 }
 
@@ -194,5 +194,21 @@ mod catalog_tests {
     fn every_catalog_line_of_the_rules_becomes_a_tool_outside_plan_mode() {
         let listed: Vec<String> = tools_for(false, "").iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect();
         for (tool, _, _) in catalog() { assert!(listed.contains(&tool), "{tool} is in RULES but not in the tool list"); }
+    }
+}
+
+#[cfg(test)]
+mod rule_tests {
+    use super::*;
+
+    #[test]
+    fn a_chat_turn_reads_the_research_and_the_plan_rules_in_its_fixed_text() {
+        let turn = turn_rules();
+        assert!(turn.contains("web_research_intent") && turn.contains("first and only call"), "{turn}");
+        assert!(turn.contains("never say a change can run without confirmation"), "{turn}");
+        assert!(!native_rules().contains("first and only call"), "only the chat turn's rules gain them");
+        assert_eq!(turn, turn_rules(), "fixed text: no world or user text");
+        let system = format!("{}\n{turn}", crate::assistant::INFERENCE_MARKER);
+        assert!(system.starts_with(crate::assistant::INFERENCE_MARKER));
     }
 }

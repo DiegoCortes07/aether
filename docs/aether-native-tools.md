@@ -10,6 +10,12 @@ Un turno del chat que responde Claude Code (CLI), Codex (CLI), la API de Anthrop
 - `offer_options` y `propose_tasks` son dos herramientas sin efectos (las opciones y los pasos que el usuario ve).
 - Los límites del bucle de pasos pasan a ser el número de turnos del modelo (el motor los cuenta) y un tiempo máximo de 180 s por turno.
 
+## Guardas del turno nativo
+
+El bucle del sobre no repite lo que ya hizo en el turno, y el anfitrión nativo tampoco, con los mismos ayudantes (`read_progress`, `failed_git`, `missing_sessions`): una página de `session_read` o un rango de `read_file` ya leídos, un `git` que ya falló en esa carpeta y una sesión que ningún almacén tiene **no se ejecutan** (sin fila de auditoría ni `ToolStart`); el modelo recibe un texto corto («not run: ...», sin error) con las palabras del sobre. Si 3 llamadas seguidas se saltan, el texto añade «no new evidence came back: answer now with what you have», como la síntesis del sobre. Las guardas van después de la parada del usuario y de las herramientas sin efectos, y antes de `dispatch_call`, que sigue siendo la única compuerta: una llamada que actúa nunca se salta. Rige para todos los motores nativos; una llamada saltada es una lectura (no un efecto) y solo puede seguir a una llamada ya ejecutada, así que la regla de no repetir el turno en el sobre no cambia. Con `/native off` el bucle del sobre es idéntico.
+
+Las reglas del turno nativo (`native_tools::turn_rules`, texto fijo) añaden dos líneas: cuando el usuario pide investigar un tema público en la web, la primera y única llamada es `web_research_intent` (Radar pregunta al usuario y arma la búsqueda con sus propias palabras); y en modo plan nunca se dice que un cambio puede ejecutarse sin confirmación: se describe el plan y cada paso que actúa pregunta al usuario.
+
 ## Qué NO cambia
 
 - **Toda herramienta pasa por la misma compuerta** (`dispatch_call`): modo plan, política, mediación, confirmaciones y registro de auditoría. Nada de esto viaja por MCP ni se decide en el modelo.
