@@ -884,3 +884,79 @@ fn the_native_setting_is_saved_audited_and_applies_from_the_next_turn() {
     assert_eq!(r.aether.say("hola").unwrap().reply, "respuesta del sobre");
     assert_eq!((envelope.asked(), fake.runs.load(Ordering::SeqCst)), (1, 0));
 }
+
+// ---- The user's stop and the transport of a queued call (verifier B1, A1) ----
+
+#[test]
+fn a_call_that_arrives_after_the_users_stop_is_not_dispatched_and_leaves_no_question() {
+    let r = rig(true);
+    add_root(&r);
+    let (aether, args) = (r.aether.clone(), new_project(&r, "tarde"));
+    let fake = Fake::new(move |mcp, cancel, _| {
+        aether.stop.store(true, Ordering::SeqCst);
+        let (_, is_error) = mcp.call("create_project", args.clone());
+        assert!(is_error, "a call after the stop is refused");
+        Err(wait_for_cancel(cancel))
+    });
+    let text = r.aether.native_turn(&input("crea tarde", ""), &fake).unwrap();
+    r.aether.stop.store(false, Ordering::SeqCst);
+    assert_eq!(text, "Me detuve.");
+    assert!(pending_op(&r).is_none() && cards(&r) == 0 && tool_starts(&r) == 0);
+    assert!(!project(&r, "tarde").exists());
+}
+
+#[test]
+fn a_stop_that_lands_after_the_question_leaves_no_pending_op_no_backlog_no_card_and_a_later_yes_does_nothing() {
+    let r = rig(true);
+    add_root(&r);
+    let (aether, first, second) = (r.aether.clone(), new_project(&r, "uno"), new_project(&r, "dos"));
+    let fake = Fake::new(move |mcp, cancel, _| {
+        mcp.call("create_project", first.clone());
+        mcp.call("create_project", second.clone());
+        aether.stop.store(true, Ordering::SeqCst);
+        Err(wait_for_cancel(cancel))
+    });
+    let text = r.aether.native_turn(&input("crea uno y dos", ""), &fake).unwrap();
+    r.aether.stop.store(false, Ordering::SeqCst);
+    assert_eq!(text, "Me detuve.");
+    assert!(pending_op(&r).is_none(), "no pending op survives the stop");
+    assert!(r.aether.backlog.lock().unwrap().is_none(), "no backlog survives the stop");
+    assert!(r.aether.pending_tasks().is_empty());
+    let _ = r.aether.say("sí");
+    assert!(!project(&r, "uno").exists() && !project(&r, "dos").exists());
+    assert!(acted(&r).iter().all(|e| e.action_kind != "aether_create_project"));
+}
+
+#[test]
+fn a_call_queued_behind_the_question_is_audited_as_mcp_when_it_is_confirmed() {
+    let r = rig(true);
+    add_root(&r);
+    let (first, second) = (new_project(&r, "uno"), new_project(&r, "dos"));
+    let fake = Fake::new(move |mcp, cancel, _| {
+        mcp.call("create_project", first.clone());
+        mcp.call("create_project", second.clone());
+        Err(wait_for_cancel(cancel))
+    });
+    r.aether.native_turn(&input("crea uno y dos", ""), &fake).unwrap();
+    r.aether.say("sí").unwrap();
+    r.aether.say("sí").unwrap();
+    let rows: Vec<_> = r.memory.audit_list_with_transport(100).into_iter().filter(|(e, _)| e.action_kind == "aether_create_project").collect();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|(_, t)| t == "mcp"), "{rows:?}");
+}
+
+#[test]
+fn a_backlog_the_envelope_kept_still_reads_envelope_when_its_calls_are_confirmed() {
+    let reply = |name: &str, dir: &str| json!({"tool": "create_project", "args": {"name": name, "description": "prueba", "root": dir, "git": false}});
+    let (r, _) = branch_rig(&[ENVELOPE_SAY], false, &unused());
+    add_root(&r);
+    let dir = r.folder();
+    let two = json!({"say": "", "calls": [reply("uno", &dir), reply("dos", &dir)]}).to_string();
+    r.aether.assistant.set_claude(Envelope::new(&[&two, ENVELOPE_SAY]));
+    r.aether.say("crea uno y dos").unwrap();
+    r.aether.say("sí").unwrap();
+    r.aether.say("sí").unwrap();
+    let rows: Vec<_> = r.memory.audit_list_with_transport(100).into_iter().filter(|(e, _)| e.action_kind == "aether_create_project").collect();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(rows.iter().all(|(_, t)| t == "envelope"), "{rows:?}");
+}

@@ -31,6 +31,8 @@ pub(crate) const PROPOSE_TASKS: &str = "propose_tasks";
 
 /// What the model reads when its call made the engine ask the user (S3): never the card's arguments, never a phrase.
 const ASKED_RESULT: &str = "Se preguntó al usuario y está esperando su respuesta. La respuesta es del usuario, no de ti: no la supongas ni la pidas por tu cuenta. Termina tu turno ahora, sin llamar a ninguna otra herramienta ni escribir nada más.";
+/// What the model reads for a call it makes after the user stopped the turn.
+const STOPPED_RESULT: &str = "el usuario detuvo el turno: esta llamada no se ejecutó. Termina tu turno sin llamar a nada más.";
 /// What the model reads for any call it makes after that: nothing runs once the turn waits for the user.
 const WAITING_RESULT: &str = "el turno espera la respuesta del usuario a la pregunta ya hecha: esta llamada no se ejecutó. Termina tu turno sin llamar a nada más.";
 
@@ -185,6 +187,8 @@ impl mcp_rpc::ToolHost for TurnTools {
     }
 
     fn call(&self, name: &str, args: Value) -> (String, bool) {
+        // The user stopped the turn: nothing the model still calls runs, asks or is remembered (the envelope loop checks before every call).
+        if self.aether.stop.load(Ordering::SeqCst) { return (STOPPED_RESULT.to_owned(), true); }
         self.calls.fetch_add(1, Ordering::SeqCst);
         // The turn ends on the question: what the model still calls is not run, only remembered for the backlog.
         if let Some(asked) = self.asked.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
@@ -296,11 +300,17 @@ impl Aether {
         // The turn ends on the question exactly like the envelope loop's `Ask` arm. It wins over the runner's result (an
         // `Err("cancelled")` is our own stop), the wall clock and what the model said after. A stop of the user comes first:
         // `stop_all` already dropped the question, so nothing is left to wait for.
-        let asked = host.asked.lock().unwrap_or_else(|e| e.into_inner()).take().filter(|_| !stopped_by_user);
+        let asked = host.asked.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if asked.is_some() && stopped_by_user {
+            // The question landed after `cancel_turn` had already emptied the slot: drop it the way that stop does.
+            drop(self.take_pending());
+            self.close_backlog();
+        }
+        let asked = asked.filter(|_| !stopped_by_user);
         if let Some(asked) = asked {
             if input.delegation_only.is_some() { return Ok(asked.question); }
             // What the model called after the question, and what the turn left, wait behind it instead of being dropped.
-            self.keep_backlog(backlog::Backlog::after_ask(input.user, input.profile, &asked.call, &asked.later, &[], &[]));
+            self.keep_backlog(backlog::Backlog::after_ask(input.user, input.profile, &asked.call, &asked.later, &[], &[]).map(backlog::Backlog::from_native_turn));
             return Ok(self.finish_turn(&asked.question, input.save_transcript));
         }
         let ran_out = timed_out.load(Ordering::SeqCst) || matches!(&result, Err(e) if e.code == "timeout");
