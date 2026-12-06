@@ -83,6 +83,7 @@ pub struct PersistentChild;
 impl PersistentChild {
     pub fn spawn(_command: Command) -> Result<Self, Failure> { Err(Failure::Unsupported) }
     pub fn write_line(&mut self, _line: &[u8]) -> Result<(), Failure> { Err(Failure::Unsupported) }
+    pub fn close_stdin(&mut self) {}
     pub fn recv_line(&self, _timeout: Duration) -> Result<Vec<u8>, std::sync::mpsc::RecvTimeoutError> {
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
     }
@@ -194,7 +195,7 @@ mod windows {
     pub struct PersistentChild {
         _job: Job,
         child: std::process::Child,
-        stdin: std::process::ChildStdin,
+        stdin: Option<std::process::ChildStdin>,
         lines: std::sync::mpsc::Receiver<Result<Vec<u8>, ()>>,
     }
 
@@ -215,15 +216,20 @@ mod windows {
             let mut stderr = child.stderr.take().ok_or(Failure::Io)?;
             std::thread::spawn(move || { let _ = std::io::copy(&mut stderr, &mut std::io::sink()); });
             let rx = line_reader(stdout, MAX_LINE_BYTES);
-            Ok(Self { _job: job, child, stdin, lines: rx })
+            Ok(Self { _job: job, child, stdin: Some(stdin), lines: rx })
         }
 
         pub fn write_line(&mut self, line: &[u8]) -> Result<(), Failure> {
             use std::io::Write;
-            self.stdin.write_all(line).map_err(|_| Failure::Io)?;
-            self.stdin.write_all(b"\n").map_err(|_| Failure::Io)?;
-            self.stdin.flush().map_err(|_| Failure::Io)
+            let stdin = self.stdin.as_mut().ok_or(Failure::Io)?;
+            stdin.write_all(line).map_err(|_| Failure::Io)?;
+            stdin.write_all(b"\n").map_err(|_| Failure::Io)?;
+            stdin.flush().map_err(|_| Failure::Io)
         }
+
+        /// Closes the child's stdin, so a CLI that reads its input to the end (`codex exec -`) sees EOF. A no-op when already
+        /// closed; `write_line` fails afterwards.
+        pub fn close_stdin(&mut self) { self.stdin = None; }
 
         pub fn recv_line(&self, timeout: Duration) -> Result<Vec<u8>, std::sync::mpsc::RecvTimeoutError> {
             match self.lines.recv_timeout(timeout) {
@@ -319,7 +325,7 @@ mod unix {
     pub struct PersistentChild {
         job: Option<Job>,
         child: std::process::Child,
-        stdin: std::process::ChildStdin,
+        stdin: Option<std::process::ChildStdin>,
         lines: std::sync::mpsc::Receiver<Result<Vec<u8>, ()>>,
     }
 
@@ -334,15 +340,20 @@ mod unix {
             };
             std::thread::spawn(move || { let _ = std::io::copy(&mut stderr, &mut std::io::sink()); });
             let rx = line_reader(stdout, MAX_LINE_BYTES);
-            Ok(Self { job: Some(job), child, stdin, lines: rx })
+            Ok(Self { job: Some(job), child, stdin: Some(stdin), lines: rx })
         }
 
         pub fn write_line(&mut self, line: &[u8]) -> Result<(), Failure> {
             use std::io::Write;
-            self.stdin.write_all(line).map_err(|_| Failure::Io)?;
-            self.stdin.write_all(b"\n").map_err(|_| Failure::Io)?;
-            self.stdin.flush().map_err(|_| Failure::Io)
+            let stdin = self.stdin.as_mut().ok_or(Failure::Io)?;
+            stdin.write_all(line).map_err(|_| Failure::Io)?;
+            stdin.write_all(b"\n").map_err(|_| Failure::Io)?;
+            stdin.flush().map_err(|_| Failure::Io)
         }
+
+        /// Closes the child's stdin, so a CLI that reads its input to the end (`codex exec -`) sees EOF. A no-op when already
+        /// closed; `write_line` fails afterwards.
+        pub fn close_stdin(&mut self) { self.stdin = None; }
 
         pub fn recv_line(&self, timeout: Duration) -> Result<Vec<u8>, std::sync::mpsc::RecvTimeoutError> {
             match self.lines.recv_timeout(timeout) {
@@ -437,6 +448,17 @@ mod tests {
         let child = PersistentChild::spawn(node("process.stdout.write(Buffer.concat([Buffer.alloc((8<<20)-1,99),Buffer.from(String.fromCharCode(10)),Buffer.from('ok'+String.fromCharCode(10))]))")).unwrap();
         assert_eq!(next(&child).unwrap().len(), MAX_LINE_BYTES);
         assert_eq!(next(&child).unwrap(), b"ok\n");
+    }
+    #[test]
+    fn close_stdin_gives_the_child_eof_and_a_second_close_or_a_later_write_is_harmless() {
+        // The child answers only once stdin ends: a newline alone never makes it speak.
+        let mut child = PersistentChild::spawn(node("let d='';process.stdin.on('data',c=>d+=c);process.stdin.on('end',()=>console.log('read:'+d.trim()))")).unwrap();
+        child.write_line(b"hello").unwrap();
+        child.close_stdin();
+        child.close_stdin();
+        assert_eq!(child.write_line(b"late"), Err(Failure::Io));
+        assert_eq!(next(&child).unwrap(), b"read:hello\n");
+        assert_eq!(next(&child), Err(std::sync::mpsc::RecvTimeoutError::Disconnected));
     }
     #[test]
     fn tavily_path_is_not_passed_to_inference_cli() {

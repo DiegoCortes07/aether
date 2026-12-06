@@ -10,6 +10,8 @@ pub mod assistant_agy;
 pub mod assistant_claude;
 #[allow(dead_code)] // wired by the engine branch (odd/tasks/aether-mcp-native.md T6, second half)
 pub(crate) mod assistant_claude_native;
+#[allow(dead_code)] // wired by the engine branch (odd/tasks/aether-mcp-native.md T7, second half)
+pub(crate) mod assistant_codex_native;
 pub mod assistant_codex;
 pub mod assistant_deepseek;
 pub mod assistant_opencode;

@@ -1,0 +1,262 @@
+//! Codex CLI with native tool calls over the MCP bridge (odd/tasks/aether-mcp-native.md T7, S1/S5/S6/S8).
+//!
+//! `codex exec` runs with the envelope provider's isolation unchanged (read-only sandbox, no user config, every tool feature off)
+//! plus ONE MCP server, AETHER's bridge, registered through `-c mcp_servers.aether.*` overrides (`--ignore-user-config` ignores
+//! `config.toml`, so the server can only come from the command line). The model calls AETHER's tools itself and every call reaches
+//! `Aether::dispatch_call` through `mcp_bridge` (S8): that is the only gate, so the one MCP server is approved as a whole
+//! (`default_tools_approval_mode=approve`, scoped to `aether`) and the sandbox is never widened.
+//!
+//! Every override value is a TOML literal string in single quotes: the `codex.cmd` shim of Windows cannot carry a double quote inside
+//! an argument, and a literal string needs no escaping. The stream is read by `Stream`, a pure state machine fed line by line that
+//! denies by default (the envelope's `parse_stream` rule): anything but messages, reasoning, error notices and calls to the `aether`
+//! server stops the CLI. Codex has no `--max-turns`: the runner counts the model's tool calls and stops the CLI past the limit.
+use crate::aether::mcp_rpc::SERVER_NAME;
+use crate::aether::native_turn::{NativeAnswer, NativeRequest, NativeRunner};
+use crate::assistant::{valid_model, AssistantError};
+use crate::assistant_codex::{parse_usage, provider_error, DEFAULT_MODEL, DISABLED_FEATURES, SCRUBBED_ENV, TOOL_USE};
+use crate::opencode_process::{Failure, PersistentChild, MAX_INPUT};
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
+use std::time::{Duration, Instant};
+#[cfg(test)]
+use std::{path::Path, sync::Mutex};
+
+/// A stream line longer than this is a protocol error, not something to keep reading.
+pub(crate) const MAX_LINE: usize = 1 << 20;
+/// How often the run looks at the cancel flag and the clock while the model works.
+const POLL: Duration = Duration::from_millis(100);
+/// How long Codex waits for the bridge to answer `initialize` (its own default is 10 s; the relay starts an executable).
+const STARTUP_TIMEOUT_SECS: u64 = 30;
+
+fn tool_use() -> AssistantError { AssistantError::new("tool_use", TOOL_USE) }
+fn provider(message: &'static str) -> AssistantError { AssistantError::new("provider", message) }
+
+/// What one stream line means for the run.
+pub(crate) enum Event {
+    Ignore,
+    /// A piece of the model's text, as it is written.
+    Text(String),
+    /// The run's final answer.
+    Done(NativeAnswer),
+    /// The run must stop now (the CLI is killed by the caller) with this error.
+    Fail(AssistantError),
+}
+
+/// The state of one run's stream. Pure: no process, no clock.
+pub(crate) struct Stream {
+    max_turns: u32,
+    requested: String,
+    /// The `aether` tool calls that came by, by item id (the start and the end of a call are one turn).
+    calls: HashSet<String>,
+    /// What was shown of each message, by item id.
+    shown: HashMap<String, String>,
+    /// Something was shown already: the next message starts a new paragraph.
+    emitted: bool,
+    /// The last completed message.
+    answer: Option<String>,
+    /// An error item came by (Codex reports warnings this way, too).
+    errored: bool,
+    /// What came by, by type (tests report it; no text is kept).
+    #[cfg(test)]
+    pub(crate) seen: Vec<String>,
+}
+
+impl Stream {
+    pub(crate) fn new(max_turns: u32, requested: &str) -> Self {
+        Self {
+            max_turns, requested: requested.to_owned(), calls: HashSet::new(), shown: HashMap::new(), emitted: false, answer: None, errored: false,
+            #[cfg(test)]
+            seen: Vec::new(),
+        }
+    }
+
+    /// One line of the CLI's stdout. Lines that are not JSON are ignored; any event this code does not know is tool use.
+    pub(crate) fn feed(&mut self, raw: &[u8]) -> Event {
+        let mut raw = raw;
+        while let [rest @ .., b'\n' | b'\r'] = raw { raw = rest; }
+        if raw.len() > MAX_LINE { return Event::Fail(provider("Codex envió una línea demasiado larga")); }
+        let Ok(value) = serde_json::from_slice::<Value>(raw) else { return Event::Ignore };
+        #[cfg(test)]
+        {
+            let mut shape = value["type"].as_str().unwrap_or("?").to_owned();
+            if let Some(kind) = value["item"]["type"].as_str() { shape = format!("{shape}/{kind}"); }
+            if value["item"]["type"] == "mcp_tool_call" { shape = format!("{shape}/{}", value["item"]["server"].as_str().unwrap_or("?")); }
+            self.seen.push(shape);
+        }
+        match value["type"].as_str() {
+            Some("thread.started" | "turn.started") => Event::Ignore,
+            // A reconnect or stream notice: it carries no tool. A turn that then fails says so itself.
+            Some("error") => Event::Ignore,
+            Some("turn.completed") => self.completed(&value["usage"]),
+            Some("turn.failed") => Event::Fail(provider_error(value["error"]["message"].as_str().unwrap_or(""))),
+            Some(kind @ ("item.started" | "item.updated" | "item.completed")) => self.item(kind == "item.completed", &value["item"]),
+            _ => Event::Fail(tool_use()),
+        }
+    }
+
+    fn item(&mut self, completed: bool, item: &Value) -> Event {
+        match item["type"].as_str() {
+            Some("reasoning") => Event::Ignore,
+            Some("error") => { self.errored = true; Event::Ignore }
+            Some("agent_message") => self.message(completed, item),
+            Some("mcp_tool_call") => self.call(item),
+            _ => Event::Fail(tool_use()),
+        }
+    }
+
+    /// Text is shown once: what a message has more than what was shown of it. A text that does not extend what was shown is not shown.
+    fn message(&mut self, completed: bool, item: &Value) -> Event {
+        let text = item["text"].as_str().unwrap_or("");
+        if completed { self.answer = Some(text.to_owned()); }
+        let before = self.shown.entry(item["id"].as_str().unwrap_or("").to_owned()).or_default();
+        let new = match text.strip_prefix(before.as_str()) { Some(new) if !new.is_empty() => new.to_owned(), _ => return Event::Ignore };
+        let separator = if before.is_empty() && self.emitted { "\n\n" } else { "" };
+        *before = text.to_owned();
+        self.emitted = true;
+        Event::Text(format!("{separator}{new}"))
+    }
+
+    /// A call is allowed only to the `aether` server, and counts as one of the model's turns.
+    fn call(&mut self, item: &Value) -> Event {
+        let (Some(SERVER_NAME), Some(id)) = (item["server"].as_str(), item["id"].as_str()) else { return Event::Fail(tool_use()) };
+        self.calls.insert(id.to_owned());
+        if self.calls.len() as u64 > u64::from(self.max_turns) {
+            return Event::Fail(AssistantError::new("max_turns", "Codex llegó al límite de pasos de la consulta"));
+        }
+        Event::Ignore
+    }
+
+    fn completed(&self, usage: &Value) -> Event {
+        let text = self.answer.as_deref().unwrap_or("").trim().to_owned();
+        // A warning is not a failed turn; an error with no answer is still the error, never an empty reply.
+        if text.is_empty() {
+            return Event::Fail(if self.errored { provider("Codex informó un error") } else { AssistantError::new("invalid_response", "Codex terminó sin dar una respuesta") });
+        }
+        Event::Done(NativeAnswer { text, model: self.requested.clone(), usage: parse_usage(usage) })
+    }
+}
+
+/// Text that can sit inside a TOML literal string (no escapes) and cross the `codex.cmd` shim and `cmd.exe` unchanged.
+fn plain(text: &str) -> bool {
+    !text.is_empty() && !text.chars().any(|c| c.is_control() || "'\"%^&|<>!`".contains(c))
+}
+
+/// The command and arguments of the bridge from `mcp_bridge::mcp_config`: exactly the `aether` server with those two keys, every
+/// string plain. Anything else cannot be proven to be the bridge, and nothing is built from it.
+fn bridge(config: &Value) -> Option<(&str, Vec<&str>)> {
+    let servers = config.get("mcpServers")?.as_object()?;
+    let server = servers.get(SERVER_NAME)?.as_object()?;
+    if servers.len() != 1 || server.len() != 2 { return None; }
+    let command = server.get("command")?.as_str().filter(|c| plain(c))?;
+    let args = server.get("args")?.as_array()?.iter().map(|a| a.as_str().filter(|a| plain(a))).collect::<Option<Vec<_>>>()?;
+    Some((command, args))
+}
+
+/// Runs `codex exec` for native turns: the same CLI, folder, model and effort as `OpenAiProvider`.
+pub(crate) struct CodexNativeRunner {
+    program: PathBuf,
+    prefix: Vec<OsString>,
+    workspace: PathBuf,
+    model: String,
+    effort: Option<String>,
+    /// What the last run's stream showed, by type (the live test reports it).
+    #[cfg(test)]
+    pub(crate) trace: Mutex<Vec<String>>,
+}
+
+impl CodexNativeRunner {
+    pub(crate) fn new(program: PathBuf, prefix: Vec<OsString>, workspace: PathBuf, model: String, effort: Option<String>) -> Self {
+        Self {
+            program, prefix, workspace, model, effort,
+            #[cfg(test)]
+            trace: Mutex::new(Vec::new()),
+        }
+    }
+
+    #[cfg(test)]
+    fn with(program: &str, prefix: &[&Path], workspace: &Path, model: &str) -> Self {
+        Self::new(program.into(), prefix.iter().map(|p| p.as_os_str().to_owned()).collect(), workspace.to_path_buf(), model.into(), None)
+    }
+
+    /// The whole command line of one run, the prompt aside (it is on stdin). The isolation flags are the envelope provider's, in
+    /// its order; the bridge follows. `effort` and `model` were validated by the caller.
+    fn command(&self, model: &str, effort: Option<&str>, mcp: &Value, wall_clock: Duration) -> Result<Command, AssistantError> {
+        let (exe, args) = bridge(mcp).ok_or_else(|| provider("Radar no pudo preparar las herramientas de AETHER para Codex"))?;
+        let list = args.iter().map(|a| format!("'{a}'")).collect::<Vec<_>>().join(",");
+        let mut cmd = Command::new(&self.program);
+        cmd.args(&self.prefix)
+            .args(["exec", "--sandbox", "read-only", "--ephemeral", "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check", "-C"])
+            .arg(&self.workspace)
+            .arg("--json");
+        for feature in DISABLED_FEATURES { cmd.args(["--disable", feature]); }
+        cmd.args(["-c", "web_search=disabled"]);
+        cmd.arg("-c").arg(format!("mcp_servers.{SERVER_NAME}.command='{exe}'"));
+        cmd.arg("-c").arg(format!("mcp_servers.{SERVER_NAME}.args=[{list}]"));
+        cmd.arg("-c").arg(format!("mcp_servers.{SERVER_NAME}.startup_timeout_sec={STARTUP_TIMEOUT_SECS}"));
+        cmd.arg("-c").arg(format!("mcp_servers.{SERVER_NAME}.tool_timeout_sec={}", wall_clock.as_secs().max(1)));
+        // AETHER's own confirmations happen inside `dispatch_call`; Codex has nobody to ask in `exec`. Only this server.
+        cmd.arg("-c").arg(format!("mcp_servers.{SERVER_NAME}.default_tools_approval_mode=approve"));
+        // A bare word is not TOML, so Codex keeps it as the literal string (`codex exec --help`): no quote is needed.
+        if let Some(effort) = effort { cmd.arg("-c").arg(format!("model_reasoning_effort={effort}")); }
+        if model != DEFAULT_MODEL { cmd.args(["-m", model]); }
+        cmd.arg("-").current_dir(&self.workspace);
+        for var in SCRUBBED_ENV { cmd.env_remove(var); }
+        Ok(cmd)
+    }
+
+    /// Reads the CLI's stdout until the answer, a failure, the cancel flag or the deadline.
+    fn drive(child: &PersistentChild, stream: &mut Stream, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError> {
+        let deadline = Instant::now() + req.wall_clock;
+        loop {
+            if cancel.load(Ordering::SeqCst) { return Err(AssistantError::new("cancelled", "cancelado")); }
+            let now = Instant::now();
+            if now >= deadline { return Err(AssistantError::new("timeout", "Codex no terminó a tiempo")); }
+            match child.recv_line((deadline - now).min(POLL)) {
+                Ok(line) => match stream.feed(&line) {
+                    Event::Ignore => {}
+                    Event::Text(text) => on_text(&text),
+                    Event::Done(answer) => return Ok(answer),
+                    Event::Fail(error) => return Err(error),
+                },
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Err(provider("Codex terminó sin completar el turno")),
+            }
+        }
+    }
+}
+
+impl NativeRunner for CodexNativeRunner {
+    fn run_native(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError> {
+        if cancel.load(Ordering::SeqCst) { return Err(AssistantError::new("cancelled", "cancelado")); }
+        let model = req.model.unwrap_or(&self.model);
+        if !valid_model(model) { return Err(provider("El modelo pedido para Codex no es válido")); }
+        // The effort stays only while the model accepts it: an unvalidated token never reaches the command line.
+        let effort = req.effort.or(self.effort.as_deref()).and_then(|e| crate::assistant::models::find_effort("openai", model, e));
+        // Codex has no system-prompt flag the envelope uses: the rules lead the one message on stdin, as they do for the envelope.
+        let input = if req.system.is_empty() { req.prompt.to_owned() } else { format!("{}\n\n{}", req.system, req.prompt) };
+        if input.len() > MAX_INPUT { return Err(AssistantError::new("oversize", "El contexto supera el límite de entrada")); }
+        std::fs::create_dir_all(&self.workspace).map_err(|_| provider("Radar no pudo preparar su carpeta del asistente para Codex"))?;
+        let command = self.command(model, effort, &req.mcp_config, req.wall_clock)?;
+        let mut child = PersistentChild::spawn(command).map_err(|failure| match failure {
+            Failure::Unsupported => AssistantError::new("unsupported", "El asistente necesita compatibilidad con objetos de trabajo de Windows, que no está disponible aquí"),
+            _ => provider("No se pudo iniciar Codex"),
+        })?;
+        // `codex exec -` reads its prompt to the end: stdin is closed after it. Dropping the child kills it and what it started.
+        child.write_line(input.as_bytes()).map_err(|_| provider("Codex terminó con un error"))?;
+        child.close_stdin();
+        let mut stream = Stream::new(req.max_turns, model);
+        let result = Self::drive(&child, &mut stream, req, cancel, on_text);
+        #[cfg(test)]
+        { *self.trace.lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut stream.seen); }
+        drop(child);
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests;
