@@ -282,6 +282,48 @@ fn a_bridge_config_that_is_not_exactly_the_aether_server_with_safe_text_is_refus
     }
 }
 
+/// Windows only: the arguments of a run reach a program behind an npm-style `codex.cmd` shim byte for byte.
+#[cfg(windows)]
+#[test]
+fn through_a_cmd_shim_an_exe_path_with_spaces_accents_or_brackets_arrives_identical_and_one_with_a_quote_or_cmd_metacharacter_is_refused() {
+    let dir = Tmp::new();
+    // The shim of npm's `codex.cmd`, with its last line pointing at a script that writes its argv down.
+    let shim = [
+        r#"@ECHO off"#, r#"GOTO start"#, r#":find_dp0"#, r#"SET dp0=%~dp0"#, r#"EXIT /b"#, r#":start"#, r#"SETLOCAL"#, r#"CALL :find_dp0"#, "",
+        r#"IF EXIST "%dp0%\node.exe" ("#, r#"  SET "_prog=%dp0%\node.exe""#, r#") ELSE ("#, r#"  SET "_prog=node""#, r#"  SET PATHEXT=%PATHEXT:;.JS;=;%"#, r#")"#, "",
+        r#"endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\dump.js" %*"#, "",
+    ].join("\r\n");
+    let program = dir.0.join("codex.cmd");
+    std::fs::write(&program, shim).unwrap();
+    std::fs::write(dir.0.join("dump.js"), "require('fs').writeFileSync(process.env.DUMP_OUT, JSON.stringify(process.argv.slice(2)));").unwrap();
+    let workspace = dir.0.join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let runner = CodexNativeRunner::new(program, Vec::new(), workspace, "test-model".into(), None);
+    let wall = Duration::from_secs(60);
+    for exe in [
+        r"C:\Program Files\Aether\aether-tui.exe", r"C:\Users\José Ñandú\Aether\aether-tui.exe", r"C:\tools\[beta] (x86)\aether-tui.exe",
+        r"C:\Users\a b\ü [1]\aether-tui.exe",
+    ] {
+        let out = dir.0.join("argv.json");
+        let _ = std::fs::remove_file(&out);
+        let mut cmd = runner.command("test-model", None, &mcp(exe), wall).unwrap();
+        cmd.env("DUMP_OUT", &out).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        let mut child = cmd.spawn().unwrap_or_else(|e| panic!("{exe}: {e}"));
+        let until = Instant::now() + Duration::from_secs(30);
+        while child.try_wait().unwrap().is_none() && Instant::now() < until { std::thread::sleep(Duration::from_millis(20)); }
+        if child.try_wait().unwrap().is_none() { let _ = child.kill(); let _ = child.wait(); panic!("{exe}: the shim never finished"); }
+        let seen: Vec<String> = serde_json::from_slice(&std::fs::read(&out).unwrap_or_else(|e| panic!("{exe}: the script wrote nothing: {e}"))).unwrap();
+        assert_eq!(seen, args_of(&cmd), "{exe}: the arguments arrive byte-identical");
+        assert!(seen.contains(&format!("mcp_servers.aether.command='{exe}'")), "{exe}: {seen:?}");
+    }
+    // A quote, `&`, `%` or `^` cannot cross the shim: the run is refused before anything starts.
+    for exe in [r"C:\it's\aether-tui.exe", r"C:\a & b\aether-tui.exe", r"C:\%PATH%\aether-tui.exe", r"C:\a^b\aether-tui.exe"] {
+        let e = runner.command("test-model", None, &mcp(exe), wall).err().unwrap_or_else(|| panic!("accepted: {exe}"));
+        assert_eq!(e.code, "provider", "{exe}");
+    }
+}
+
+
 // --- process behaviour through a fake `codex` ---------------------------------------------------
 
 /// A node script standing in for `codex`: it beats into `beat` while alive (so a test can prove it is gone), reads stdin to

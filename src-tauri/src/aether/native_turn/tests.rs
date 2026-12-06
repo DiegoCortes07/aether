@@ -48,7 +48,7 @@ fn rig_with(attached: bool, provider: Arc<dyn Provider>) -> Rig {
 }
 
 fn input<'a>(user: &'a str, extra: &'a str) -> NativeInput<'a> {
-    NativeInput { user, profile: None, delegation_only: None, engine: "claude", model: Some("claude-test"), effort: Some("low"), system: "SYSTEM", prompt: "PROMPT", extra_catalogs: extra, save_transcript: true, research: None, sources: Default::default() }
+    NativeInput { user, profile: None, delegation_only: None, engine: "claude", model: Some("claude-test"), effort: Some("low"), system: "SYSTEM", prompt: "PROMPT", extra_catalogs: extra, save_transcript: true, meter: None, research: None, sources: Default::default() }
 }
 
 /// The CLI's side of the bridge, as the relay talks to it.
@@ -743,8 +743,7 @@ fn with_the_setting_on_the_turn_is_answered_natively_and_the_envelope_provider_i
     assert_eq!((seen.max_turns, seen.model, seen.effort), (NATIVE_MAX_TURNS, Some(r.aether.assistant.engine_model("claude")), None));
     assert_eq!(r.final_says(), [reply.clone()]);
     assert!(r.events().iter().any(|e| matches!(e, AetherEvent::Engine { engine: "claude", fell_back_from: None, .. })), "the screen is told who answered");
-    let totals = r.memory.usage_totals(&crate::persistence::usage_ledger::LedgerScope::Global, 0).unwrap();
-    assert_eq!((totals.rows, totals.input, totals.output), (1, 120, 30), "one ledger row per native turn");
+    assert_eq!(ledger_rows(&r), 0, "the envelope writes no ledger row for the CLI engines, so neither does a native turn");
 }
 
 #[test]
@@ -1176,9 +1175,9 @@ fn every_engine_with_native_tools_answers_natively_with_its_own_model_and_label(
         assert!(r.events().iter().any(|e| matches!(e, AetherEvent::Engine { engine, fell_back_from: None, .. } if *engine == id)), "{id}: the screen names the real engine");
         let bridge: Vec<_> = r.memory.audit_list(20).into_iter().filter(|e| e.action_kind == "mcp_bridge_session").collect();
         assert!(bridge.len() == 1 && bridge[0].payload.contains(&format!("\"{id}\"")), "{id}: {bridge:?}");
-        // The CLI engines have no per-call accounting, so the turn records its one ledger row. The APIs record each request
-        // through their runner (the same sink the envelope's calls use): a second row here would count the turn twice.
-        assert_eq!(ledger_rows(&r), u64::from(matches!(id, "claude" | "openai")), "{id}");
+        // Neither kind writes a ledger row from the turn: the CLIs land in the usage log (see the parity test), the APIs
+        // record each request through their runner (the same sink the envelope's calls use).
+        assert_eq!(ledger_rows(&r), 0, "{id}");
     }
 }
 
@@ -1247,4 +1246,172 @@ fn a_host_that_listed_the_tools_and_answered_without_calling_any_is_a_native_ans
     let (r, envelope) = engine_rig("openai", true, every_id(&fake));
     assert!(r.aether.say(QUESTION).unwrap().reply.starts_with("Sin necesidad de herramientas."));
     assert_eq!(envelope.asked(), 0);
+}
+
+// ---- H4: what the two final verifiers reproduced (V2 A1-A3, V1 A1) ----
+
+fn research_input<'a>() -> NativeInput<'a> { let mut i = input(LOOSE, ""); i.research = Some(LOOSE); i }
+
+#[test]
+fn vp_stop_guard_is_before_everything() {
+    let r = rig(true);
+    add_root(&r);
+    let (aether, folder, mk) = (r.aether.clone(), r.folder(), new_project(&r, "tarde"));
+    let (memory, events) = (r.memory.clone(), r.events.clone());
+    // `add_root` is itself audited: only what the calls add counts.
+    let before = acted(&r).len();
+    let fake = Fake::new(move |mcp, cancel, _| {
+        aether.stop.store(true, Ordering::SeqCst);
+        for (name, args) in [
+            ("read_file", json!({"folder": folder, "path": "notes.md"})), ("list_workspaces", json!({})),
+            ("offer_options", json!({"options": ["A", "B"]})), ("propose_tasks", json!({"tasks": ["uno", "dos"]})),
+            ("web_research_intent", json!({})), ("create_project", mk.clone()), ("web_search", json!({"query": "x"})), ("no_such_tool", json!({})),
+        ] {
+            let (text, is_error) = mcp.call(name, args);
+            assert!(is_error && text.contains("detuvo"), "{name}: {text}");
+        }
+        assert_eq!(memory.audit_list(100).iter().filter(|e| e.action_kind != "mcp_bridge_session").count(), before);
+        assert!(!events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::ToolStart { .. } | AetherEvent::Confirm { .. } | AetherEvent::Tasks { .. } | AetherEvent::Options { .. })));
+        Err(wait_for_cancel(cancel))
+    });
+    let text = r.aether.native_turn(&research_input(), &fake).unwrap();
+    r.aether.stop.store(false, Ordering::SeqCst);
+    assert_eq!(text, "Me detuve.");
+    assert!(pending_op(&r).is_none() && pending_query(&r).is_none() && r.aether.backlog.lock().unwrap().is_none());
+    assert_eq!(cards(&r), 0);
+    assert!(!r.events().iter().any(|e| matches!(e, AetherEvent::Options { .. })));
+    assert!(r.aether.pending_tasks().is_empty());
+}
+
+#[test]
+fn vp_real_cancel_turn_after_ask_and_queue_then_next_say() {
+    let r = rig(true);
+    add_root(&r);
+    let (aether, first, second) = (r.aether.clone(), new_project(&r, "uno"), new_project(&r, "dos"));
+    let fake = Fake::new(move |mcp, cancel, _| {
+        mcp.call("create_project", first.clone());
+        mcp.call("create_project", second.clone());
+        assert_eq!(aether.cancel_turn(), "pending");
+        mcp.call("create_project", second.clone());
+        Err(wait_for_cancel(cancel))
+    });
+    let text = r.aether.native_turn(&input("crea uno y dos", ""), &fake).unwrap();
+    assert_eq!(text, "Me detuve.", "{text}");
+    assert!(pending_op(&r).is_none());
+    assert!(r.aether.backlog.lock().unwrap().is_none());
+    r.aether.say("sí").unwrap();
+    assert!(!project(&r, "uno").exists() && !project(&r, "dos").exists());
+    assert!(acted(&r).iter().all(|e| e.action_kind != "aether_create_project"));
+    let seen = fake.seen();
+    assert!(mcp_bridge::Client::connect(&seen.label, &seen.token, Duration::from_millis(500)).is_err(), "a straggler cannot reach the old bridge");
+}
+
+#[test]
+fn vp_never_listed_after_dispatched_call_does_not_replay() {
+    let r = rig(true);
+    add_root(&r);
+    r.memory.set_settings(&crate::persistence::AutonomySettings { enabled: true, auto_create: true, ..Default::default() }, 3).unwrap();
+    let mk = new_project(&r, "hecho");
+    let fake = Fake::unlisted(move |mcp, _, _| {
+        let (text, is_error) = mcp.call("create_project", mk.clone());
+        assert!(!is_error, "{text}");
+        answer("listo")
+    });
+    let text = r.aether.native_turn(&input("crea hecho", ""), &fake).expect("a dispatched call is never replayed by the envelope");
+    assert!(project(&r, "hecho").exists(), "the autonomy approved the call");
+    assert!(text.starts_with("listo"), "{text}");
+    assert_eq!(r.final_says(), [text]);
+}
+
+#[test]
+fn vp_intent_in_plan_mode() {
+    // The plan toggles on after the list: the intent is refused, with no card, no Pending and no «se preguntó» to the model.
+    let r = rig(true);
+    let aether = r.aether.clone();
+    let fake = Fake::new(move |mcp, _, _| {
+        assert!(mcp.names().iter().any(|n| n == "web_research_intent"));
+        aether.set_plan_mode(true);
+        let (text, is_error) = mcp.call("web_research_intent", json!({}));
+        assert!(is_error && !text.starts_with("Se preguntó al usuario"), "{text}");
+        answer("Sin tarjeta.")
+    });
+    let text = r.aether.native_turn(&research_input(), &fake).unwrap();
+    assert!(text.starts_with("Sin tarjeta."), "{text}");
+    assert_eq!((cards(&r), pending_query(&r), pending_op(&r)), (0, None, None));
+    // The plan is on from the start: the tool is not listed and a call to it is refused too.
+    let r = rig(true);
+    r.aether.set_plan_mode(true);
+    let fake = Fake::new(|mcp, _, _| {
+        assert!(!mcp.names().iter().any(|n| n == "web_research_intent"));
+        let (_, is_error) = mcp.call("web_research_intent", json!({}));
+        assert!(is_error);
+        answer("ok")
+    });
+    r.aether.native_turn(&input(LOOSE, ""), &fake).unwrap();
+    assert_eq!((cards(&r), pending_query(&r)), (0, None));
+}
+
+/// A Claude provider with a settable model and effort, like the real one: the snapshot configures it (`with_model`, `with_effort`).
+struct Lv { model: String, effort: Option<String> }
+impl Provider for Lv {
+    fn name(&self) -> &'static str { "claude" }
+    fn model(&self) -> String { self.model.clone() }
+    fn readiness(&self) -> Result<(), String> { Ok(()) }
+    fn with_model(&self, model: &str) -> Option<Arc<dyn Provider>> { Some(Arc::new(Lv { model: model.into(), effort: None })) }
+    fn effort(&self) -> Option<String> { self.effort.clone() }
+    fn with_effort(&self, effort: &str) -> Option<Arc<dyn Provider>> {
+        let e = crate::assistant::models::find_effort("claude", &self.model, effort)?;
+        Some(Arc::new(Lv { model: self.model.clone(), effort: Some(e.into()) }))
+    }
+    fn run(&self, _: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> {
+        Ok(ProviderReply { response: ENVELOPE_SAY.into(), model: self.model.clone(), usage: None })
+    }
+}
+
+#[test]
+fn vp_claude_native_effort_on_a_file_review_matches_the_envelope() {
+    let fake = Arc::new(Fake::new(|_, _, _| answer("ok")));
+    let (r, _) = branch_rig(&[ENVELOPE_SAY], true, &fake);
+    r.aether.assistant.set_claude(Arc::new(Lv { model: "claude-haiku-5-5".into(), effort: None }));
+    r.aether.assistant.set_model("claude", "claude-haiku-5-5", 2).unwrap();
+    let user = "¿qué bugs tiene game.js?";
+    assert!(crate::aether::prefetch::reviews_a_file(user));
+    let review = r.aether.assistant.engine_snapshot_deeper().provider_for("claude").unwrap();
+    let plain = r.aether.assistant.engine_snapshot().provider_for("claude").unwrap();
+    assert_ne!(review.effort(), plain.effort(), "the review thinks deeper: the test would not tell the snapshots apart otherwise");
+    r.aether.say(user).unwrap();
+    let seen = fake.seen();
+    assert_eq!((seen.model, seen.effort), (Some(review.model()), review.effort()), "the model and effort the envelope would send on this turn");
+    // A question that is not a file review takes the plain snapshot's.
+    r.aether.say("¿qué dicen las notas?").unwrap();
+    assert_eq!(fake.seen().effort, plain.effort());
+}
+
+#[test]
+fn a_native_cli_turn_lands_in_the_usage_log_like_an_envelope_call_once_and_writes_no_ledger_row() {
+    use crate::assistant::usage::{Metered, UsageLog};
+    for id in ["claude", "openai"] {
+        // One turn per path, each in its own rig and log; both go through the same `Metered` wrapper the engine builds.
+        let run = |native: bool| {
+            let usage = crate::assistant::usage::Usage { input: Some(120), output: Some(30), ..Default::default() };
+            let fake = Arc::new(Fake::new(move |_, _, _| Ok(NativeAnswer { text: "Respuesta.".into(), model: "reported-model".into(), usage: Some(usage) })));
+            let (r, envelope) = engine_rig(id, native, every_id(&fake));
+            let log = Arc::new(UsageLog::default());
+            let metered = Metered::wrap(envelope.clone(), log.clone());
+            r.aether.assistant.set_claude(metered.clone());
+            r.aether.assistant.set_openai(metered);
+            r.aether.say(QUESTION).unwrap();
+            assert_eq!((fake.runs.load(Ordering::SeqCst), envelope.asked()), if native { (1, 0) } else { (0, 1) }, "{id} native={native}");
+            let spend = r.memory.api_spend(crate::collector::now_ms()).len();
+            (log.by_provider(0), ledger_rows(&r), spend)
+        };
+        let (envelope, envelope_ledger, envelope_spend) = run(false);
+        let (native, native_ledger, native_spend) = run(true);
+        assert_eq!((envelope.len(), native.len()), (1, 1), "{id}: {envelope:?} / {native:?}");
+        assert_eq!((&native[0].provider, &native[0].model), (&envelope[0].provider, &envelope[0].model), "{id}: the same store entry");
+        assert_eq!((native[0].totals.calls, envelope[0].totals.calls), (1, 1), "{id}: once");
+        assert_eq!((native[0].totals.usage.input, native[0].totals.usage.output), (Some(120), Some(30)), "{id}: what the run reported");
+        assert!(native[0].totals.usage.elapsed_ms.is_some(), "{id}: the turn's time, like the envelope's call");
+        assert_eq!((envelope_ledger, native_ledger, envelope_spend, native_spend), (0, 0, 0, 0), "{id}: neither path writes a ledger row or an API spend");
+    }
 }

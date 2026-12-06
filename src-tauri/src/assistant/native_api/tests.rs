@@ -316,6 +316,30 @@ fn arguments_that_are_not_json_become_a_tool_error_for_the_model_and_nothing_is_
     }
 }
 
+#[test]
+fn a_tool_name_that_is_not_exactly_a_listed_one_is_tool_use_and_the_host_is_never_called() {
+    for wire in WIRES {
+        for name in ["ECHO", "Echo", " echo", "echo ", "echo\n", "echo\u{200b}", "mcp__aether__echo", "aether.echo", "echo\0"] {
+            let r = run(wire, vec![ok(calls(wire, "", "call_1", name, &["{\"msg\":\"x\"}"], 1, 1)), ok(says(wire, "no", 1, 1))], setup());
+            assert_eq!(code(&r), "tool_use", "{wire:?} {name:?}");
+            assert!(r.tool_calls.is_empty(), "{wire:?} {name:?}: the host was never called");
+            assert_eq!(r.requests.len(), 1, "{wire:?} {name:?}: no second request");
+        }
+    }
+}
+
+#[test]
+fn arguments_that_are_not_one_json_object_never_reach_the_host() {
+    for wire in WIRES {
+        let cases: [&[&str]; 7] = [&["[]"], &["\"x\""], &["null"], &["1"], &["true"], &["[{\"msg\":\"x\"}]"], &["{\"msg\":\"x\"}", "{\"msg\":\"y\"}"]];
+        for fragments in cases {
+            let r = run(wire, vec![ok(calls(wire, "", "call_1", "echo", fragments, 1, 1)), ok(says(wire, "sigo", 1, 1))], setup());
+            assert!(r.tool_calls.is_empty(), "{wire:?} {fragments:?}: the host never saw it");
+        }
+    }
+}
+
+
 // ---- (d) turns ----
 
 #[test]

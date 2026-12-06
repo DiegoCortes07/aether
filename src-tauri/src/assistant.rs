@@ -1146,6 +1146,10 @@ pub trait Provider: Send + Sync {
     /// (odd/tasks/aether-mcp-native.md T8, S6): the same key, endpoint, model and effort as this provider. The CLI engines and
     /// anything else return `None`.
     fn native_runner(&self) -> Option<native_api::ApiNativeRunner> { None }
+    /// Counts one finished native turn of a CLI engine (`claude`, `openai`) where this provider counts its envelope calls
+    /// (`usage::Metered`: the in-memory usage log `/cost` and `/usage` read), once per turn, with the turn's summed `usage`
+    /// and its wall time. The API engines count each request through `native_runner` instead; a provider that is not metered ignores it.
+    fn meter_native_turn(&self, _usage: &usage::Usage, _elapsed_ms: u64) {}
     fn run(&self, prompt: &str, stop: &AtomicBool, limits: &Limits) -> Result<ProviderReply, AssistantError>;
     /// Runs the turn while forwarding live text chunks as they arrive. Providers without streaming
     /// fall back to `run` and emit nothing until completion.

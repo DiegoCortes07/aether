@@ -51,9 +51,10 @@ pub(crate) struct NativeRequest<'a> {
     pub effort: Option<&'a str>,
 }
 
-/// What a native run answers: the text, the model the CLI reports it used (empty when it did not say) and its usage.
+/// What a native run answers: the text, the model the CLI reports it used (empty when it did not say; the books use the
+/// configured model, as the envelope does, so only the live checks read it) and its usage.
 #[derive(Default)]
-pub(crate) struct NativeAnswer { pub text: String, pub model: String, pub usage: Option<crate::assistant::usage::Usage> }
+pub(crate) struct NativeAnswer { pub text: String, #[allow(dead_code)] pub model: String, pub usage: Option<crate::assistant::usage::Usage> }
 
 /// The provider side of a native turn (implemented per engine: claude, codex, the APIs).
 pub(crate) trait NativeRunner: Send + Sync {
@@ -77,6 +78,9 @@ pub(super) struct NativeInput<'a> {
     /// The typed request, only on a turn the envelope would offer `web_research_intent` on (step 1, nothing prefetched, not plan mode).
     pub research: Option<&'a str>,
     pub save_transcript: bool,
+    /// The turn's metered provider when its engine is a CLI (`claude`, `openai`): where the envelope counts its calls, and so
+    /// where the turn counts its own, once. `None` for the API engines, whose runner counts each request.
+    pub meter: Option<Arc<dyn crate::assistant::Provider>>,
     /// What the turn's prefetch already read: the answer's sources footer includes it. Moved into the turn; given back
     /// here when the turn did not run (`NATIVE_UNAVAILABLE`), so the envelope loop starts from the same sources.
     pub sources: Mutex<response::Sources>,
@@ -166,6 +170,10 @@ impl TurnTools {
         let Some(request) = self.research.as_deref().filter(|_| first) else {
             return (format!("{}: solo vale como la primera y única llamada del turno, y solo cuando el usuario pidió investigar un tema público; no se ejecutó nada", research::INTENT), true);
         };
+        // The plan was switched on after `tools/list`: the card is a question that stores a `Pending`, and plan mode asks nothing.
+        if self.aether.plan.load(Ordering::SeqCst) {
+            return (format!("{}: el modo plan está activo, así que no se preguntó nada al usuario ni se ejecutó nada", research::INTENT), true);
+        }
         let _transport = crate::persistence::transport_scope("mcp");
         let question = self.aether.propose_web_search(research::intent_topic(request));
         let call = Call { tool: research::INTENT.to_owned(), args: json!({}) };
@@ -360,12 +368,13 @@ impl Aether {
             _ if stopped_by_user => Ok(finish(&self.stopped(&sources, false, false, "Me detuve.", "cancelado"))),
             // The model answered but its host never listed the tools (a Codex bridge that failed to start raises no error): it did
             // not run natively, nothing was called, so the envelope answers from the same inputs.
-            Ok(_) if !ran_out && !host.listed.load(Ordering::SeqCst) => {
+            // A host that called a tool without ever listing them is not replayed: that call was dispatched and may have acted.
+            Ok(_) if !ran_out && !host.listed.load(Ordering::SeqCst) && host.calls.load(Ordering::SeqCst) == 0 => {
                 *input.sources.lock().unwrap_or_else(|e| e.into_inner()) = sources;
                 Err(unavailable("el modelo respondió sin recibir las herramientas del puente".into()))
             }
             Ok(answer) => {
-                self.record_native_run(input, &answer);
+                self.record_native_run(input, &answer, started.elapsed());
                 if input.delegation_only.is_some() { return Ok(String::new()); }
                 let said = if answer.text.trim().is_empty() { "No tengo nada que decir sobre eso.".to_owned() } else { answer.text };
                 let text = protocol::final_answer(&sources.finish(&said, false, false));
@@ -409,7 +418,7 @@ fn engine_label(id: &str) -> &'static str {
 }
 
 /// A native runner the turn can use, with the model and effort it asks for.
-pub(super) struct NativeEngine { id: &'static str, runner: Arc<dyn NativeRunner>, model: String, effort: Option<String> }
+pub(super) struct NativeEngine { id: &'static str, runner: Arc<dyn NativeRunner>, model: String, effort: Option<String>, meter: Option<Arc<dyn crate::assistant::Provider>> }
 
 /// The part of the turn's loop state a native turn is built from (everything is what the first envelope step would use).
 pub(super) struct NativeTurn<'a> {
@@ -482,19 +491,15 @@ impl Aether {
                 }
             }
         };
+        // What the turn's own snapshot provider carries is what the envelope sends on this turn (a file review's snapshot
+        // thinks one effort level deeper); without one, the saved choices.
         let saved_effort = self.assistant.memory().and_then(|m| m.engine_efforts().remove(id));
-        let (model, effort) = if id == "claude" {
-            let model = self.assistant.engine_model("claude");
-            // The effort the snapshot would give the provider: the saved one, else Haiku's quick `low`, else the CLI's own.
-            let effort = saved_effort.or_else(|| model.starts_with("claude-haiku-").then(|| "low".to_owned()));
-            (model, effort)
-        } else {
-            // What the snapshot's provider carries is what the envelope would send; without one, the saved choices.
-            let provider = snapshot.provider_for(id);
-            let model = provider.as_ref().map_or_else(|| self.assistant.engine_model(id), |p| p.model());
-            (model, saved_effort.or_else(|| provider.and_then(|p| p.effort())))
-        };
-        Some(NativeEngine { id, runner, model, effort })
+        let provider = snapshot.provider_for(id);
+        let model = provider.as_ref().map_or_else(|| self.assistant.engine_model(id), |p| p.model());
+        let effort = saved_effort.or_else(|| provider.as_ref().and_then(|p| p.effort()));
+        // A CLI engine's native turn is counted once on the provider the envelope counts its calls on (`record_native_run`).
+        let meter = provider.filter(|_| matches!(id, "claude" | "openai"));
+        Some(NativeEngine { id, runner, model, effort, meter })
     }
 
     /// The native turn, when it applies and its engine has native tools. `None` means the turn goes on exactly as it
@@ -525,7 +530,7 @@ impl Aether {
         let research = t.research.filter(|_| !self.plan.load(Ordering::SeqCst));
         let input = NativeInput {
             user: t.user, profile: t.profile, delegation_only: None, engine: native.id, model: Some(&native.model), effort: native.effort.as_deref(),
-            system: &system, prompt: message, extra_catalogs: &catalogs, save_transcript: !t.engine.is_direct_api(), research, sources: Mutex::new(sources),
+            system: &system, prompt: message, extra_catalogs: &catalogs, save_transcript: !t.engine.is_direct_api(), meter: native.meter.clone(), research, sources: Mutex::new(sources),
         };
         match self.native_turn(&input, native.runner.as_ref()) {
             Err(e) if e.code == NATIVE_UNAVAILABLE => {
@@ -536,20 +541,14 @@ impl Aether {
         }
     }
 
-    /// One call of this turn in the books, like the envelope's steps: who answered, and the ledger row the budgets and the
-    /// cost views read (one per native turn, whatever the number of model turns inside the run).
-    fn record_native_run(&self, input: &NativeInput<'_>, answer: &NativeAnswer) {
+    /// One call of this turn in the books, like the envelope's steps: who answered, and (CLI engines) the entry in the usage
+    /// log `/cost` and `/usage` read, once per native turn whatever the number of model turns inside the run. No ledger row
+    /// and no API spend: the envelope writes none for these engines. The API engines count each request through their
+    /// runner, where the envelope counts its calls (`Metered`, DeepSeek's spend log): counting here would count the turn twice.
+    fn record_native_run(&self, input: &NativeInput<'_>, answer: &NativeAnswer, elapsed: Duration) {
         let engine = engine_label(input.engine);
         self.note_engine(&crate::assistant::engine::EngineUse { engine, fell_back_from: None, reason: None });
-        // The CLIs have no per-call accounting, so the turn writes its one ledger row. The API engines count each request through
-        // their runner, where the envelope counts its calls (`Metered`, DeepSeek's spend log): a row here would count the turn twice.
-        if !matches!(input.engine, "claude" | "openai") { return; }
-        if let Some(memory) = self.assistant.memory() {
-            let model = if answer.model.is_empty() { input.model.unwrap_or("") } else { answer.model.as_str() };
-            let row = crate::persistence::usage_ledger::UsageRow::from_api_call(input.engine, model, crate::collector::now_ms(), &answer.usage.unwrap_or_default());
-            // A failed write loses the row only: the turn already answered.
-            let _ = memory.usage_record(&row);
-        }
+        if let Some(meter) = &input.meter { meter.meter_native_turn(&answer.usage.unwrap_or_default(), elapsed.as_millis() as u64); }
     }
 }
 

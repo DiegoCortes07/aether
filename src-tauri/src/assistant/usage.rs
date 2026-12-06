@@ -203,6 +203,15 @@ impl Provider for Metered {
         })))
     }
 
+    /// A native turn of a CLI engine counts like one envelope call of it (`account`): the same log entry (provider and
+    /// configured model) and sink, once for the whole turn.
+    fn meter_native_turn(&self, usage: &Usage, elapsed_ms: u64) {
+        let usage = usage.with_elapsed(elapsed_ms);
+        let (name, model, now) = (self.inner.name(), self.inner.model(), crate::deepseek_balance::now_ms());
+        self.log.record(name, &model, now, usage);
+        if let Some(sink) = &self.sink { sink(name, &model, now, &usage); }
+    }
+
     fn run(&self, prompt: &str, stop: &AtomicBool, limits: &super::Limits) -> Result<ProviderReply, super::AssistantError> {
         let started = Instant::now();
         self.account(started, stop, self.inner.run(prompt, stop, limits))

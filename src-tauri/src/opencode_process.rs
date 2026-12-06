@@ -450,6 +450,18 @@ mod tests {
         assert_eq!(next(&child).unwrap(), b"ok\n");
     }
     #[test]
+    fn a_child_that_outruns_an_idle_consumer_blocks_on_its_pipe_and_every_line_arrives_in_order() {
+        // 300 lines of 100 KB (30 MB, far past the 64-line queue) written with backpressure; the consumer starts reading after 3 s.
+        let child = PersistentChild::spawn(node("const n=300;let i=0;const w=()=>{while(i<n){const l=Buffer.from(String(i).padStart(4,'0')+'x'.repeat(100000-5)+String.fromCharCode(10));i++;if(!process.stdout.write(l))return process.stdout.once('drain',w)}};w()")).unwrap();
+        std::thread::sleep(Duration::from_secs(3));
+        for i in 0..300 {
+            let line = next(&child).unwrap_or_else(|e| panic!("line {i}: {e:?}"));
+            assert_eq!(line.len(), 100_000, "line {i}");
+            assert!(line.starts_with(format!("{i:04}").as_bytes()) && line.ends_with(b"x\n"), "line {i} out of order");
+        }
+        assert_eq!(next(&child), Err(std::sync::mpsc::RecvTimeoutError::Disconnected));
+    }
+    #[test]
     fn close_stdin_gives_the_child_eof_and_a_second_close_or_a_later_write_is_harmless() {
         // The child answers only once stdin ends: a newline alone never makes it speak.
         let mut child = PersistentChild::spawn(node("let d='';process.stdin.on('data',c=>d+=c);process.stdin.on('end',()=>console.log('read:'+d.trim()))")).unwrap();
