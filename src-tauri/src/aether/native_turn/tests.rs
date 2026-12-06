@@ -172,18 +172,13 @@ fn plan_mode_lists_only_read_only_tools_and_the_two_effect_free_ones_and_normal_
 }
 
 #[test]
-fn a_plan_toggle_during_the_turn_notifies_once_refreshes_the_list_and_acting_calls_are_refused_without_dispatch() {
+fn a_plan_toggle_during_the_turn_notifies_once_refreshes_the_list_and_acting_calls_are_refused_by_dispatch_call() {
     let r = rig(true);
     let aether = r.aether.clone();
     let memory = r.memory.clone();
     let events = r.events.clone();
     let fake = Fake::new(move |mcp, _, _| {
         assert!(!mcp.names().is_empty());
-        // Plan off: an acting call is refused in this unit and is not dispatched (no row, no tool in flight).
-        let (text, is_error) = mcp.call("message_agent", json!({"target": "t-1", "text": "hola"}));
-        assert!(is_error && text.starts_with("refused: ") && text.contains("unidad de confirmaciones"), "{text}");
-        assert!(memory.audit_list(50).iter().all(|e| e.action_kind == "mcp_bridge_session"), "nothing was dispatched");
-        assert!(!events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::ToolStart { .. })));
         // Plan on: the next response is preceded by exactly one notification.
         aether.set_plan_mode(true);
         let out = mcp.list();
@@ -193,6 +188,8 @@ fn a_plan_toggle_during_the_turn_notifies_once_refreshes_the_list_and_acting_cal
         assert_eq!(mcp.list().len(), 1, "once");
         let (text, is_error) = mcp.call("message_agent", json!({"target": "t-1", "text": "hola"}));
         assert!(is_error && text == format!("refused: {PLAN_REFUSAL}"), "{text}");
+        assert!(memory.audit_list(50).iter().all(|e| e.action_kind == "mcp_bridge_session"), "nothing was dispatched");
+        assert!(!events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::ToolStart { .. })));
         // A toggle between a list and the next call is announced before that call's answer.
         aether.set_plan_mode(false);
         let out = mcp.rpc("tools/call", json!({"name": "list_workspaces", "arguments": {}}));
@@ -343,4 +340,301 @@ fn rows_written_by_a_native_call_read_mcp_the_session_row_has_no_token_and_the_e
     assert!(after.len() > before);
     let new: Vec<_> = after.iter().filter(|(e, _)| !rows.iter().any(|(old, _)| old.id == e.id)).collect();
     assert!(new.iter().all(|(_, t)| t == "envelope"), "{new:?}");
+}
+
+// ---- Confirmations (T3, S3): an acting call asks, the turn ends on the question, the user's answer is the existing path ----
+
+fn add_root(r: &Rig) { r.memory.aether_add_root(&r.folder(), crate::collector::now_ms()).unwrap(); }
+/// A `create_project` call inside the rig's folder (a root once `add_root` ran): asks, and its effect is a folder.
+fn new_project(r: &Rig, name: &str) -> Value { json!({"name": name, "description": "prueba", "root": r.folder(), "git": false}) }
+fn project(r: &Rig, name: &str) -> PathBuf { r.folder.join(name) }
+fn subfolder(r: &Rig, name: &str) -> String {
+    let dir = r.folder.join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    crate::aether::workspace::real_path(&dir).unwrap().to_string_lossy().into_owned()
+}
+/// What the card said to the user, the last time.
+fn card_question(r: &Rig) -> String {
+    r.events().into_iter().rev().find_map(|e| if let AetherEvent::Confirm { question, .. } = e { Some(question) } else { None }).expect("a card")
+}
+fn cards(r: &Rig) -> usize { r.events().iter().filter(|e| matches!(e, AetherEvent::Confirm { .. })).count() }
+fn tool_starts(r: &Rig) -> usize { r.events().iter().filter(|e| matches!(e, AetherEvent::ToolStart { .. })).count() }
+/// The kind of the operation the engine waits for the user's answer on.
+fn pending_op(r: &Rig) -> Option<&'static str> {
+    match &*r.aether.pending.lock().unwrap() { Some(Pending::Op { op, .. }) => Some(op.kind()), _ => None }
+}
+/// Every audit row except the bridge sessions.
+fn acted(r: &Rig) -> Vec<crate::persistence::AuditEntry> {
+    r.memory.audit_list(100).into_iter().filter(|e| e.action_kind != "mcp_bridge_session").collect()
+}
+
+#[test]
+fn an_acting_call_asks_stores_the_pending_op_and_ends_the_turn_on_the_question_with_the_runner_stopped() {
+    let r = rig(true);
+    add_root(&r);
+    let before = acted(&r);
+    let result = Arc::new(Mutex::new(None));
+    let (sink, args) = (result.clone(), new_project(&r, "nuevo"));
+    let fake = Fake::new(move |mcp, cancel, _| {
+        assert!(!cancel.load(Ordering::SeqCst));
+        let out = mcp.call("create_project", args.clone());
+        assert!(cancel.load(Ordering::SeqCst), "the runner is told to stop before it can read the result");
+        *sink.lock().unwrap() = Some(out);
+        Err(wait_for_cancel(cancel))
+    });
+    let text = r.aether.native_turn(&input("crea el proyecto nuevo", ""), &fake).unwrap();
+    let question = card_question(&r);
+    assert_eq!(text, question, "the turn ends on the question, not on «Me detuve.»");
+    assert_eq!(pending_op(&r), Some("aether_create_project"));
+    assert!(r.aether.question_expires().is_some());
+    let (result, is_error) = result.lock().unwrap().clone().expect("the model got a result");
+    assert!(!is_error && result.contains("preguntó al usuario") && result.contains("no de ti") && result.contains("sin llamar"), "{result}");
+    assert!(!result.contains("nuevo") && !result.contains(&r.folder()), "never the card's arguments: {result}");
+    assert!(!project(&r, "nuevo").exists(), "nothing ran");
+    assert_eq!(acted(&r), before, "no row for what was not done");
+    assert_eq!(r.final_says(), [question.clone()]);
+    let stored: Vec<_> = r.aether.history().into_iter().filter(|t| t.role == "aether").map(|t| t.text).collect();
+    assert_eq!(stored, [question]);
+    crate::observer::ipc::bind(&fake.seen().label, None).expect("the label is released");
+}
+
+#[test]
+fn the_question_wins_over_what_the_model_says_after_it_the_wall_clock_and_a_runner_that_ends_normally() {
+    let r = rig(true);
+    add_root(&r);
+    let args = new_project(&r, "nuevo");
+    let fake = Fake::new(move |mcp, _, on_text| {
+        mcp.call("create_project", args.clone());
+        on_text("sigo hablando después de preguntar");
+        std::thread::sleep(Duration::from_millis(400));
+        answer("Texto que el modelo escribió después de la pregunta.")
+    });
+    let text = r.aether.native_turn_within(&input("crea el proyecto nuevo", ""), &fake, Duration::from_millis(150)).unwrap();
+    assert_eq!(text, card_question(&r));
+    assert!(!text.contains("Texto que") && !text.contains("Me quedé sin tiempo"), "{text}");
+    assert_eq!(r.final_says(), [text]);
+    assert!(!r.events().iter().any(|e| matches!(e, AetherEvent::SayDelta { text } if text.contains("sigo hablando"))), "what the model says after the ask is not shown");
+    assert_eq!(pending_op(&r), Some("aether_create_project"));
+}
+
+#[test]
+fn calls_after_the_ask_are_not_dispatched_and_the_acting_ones_wait_in_the_backlog() {
+    let r = rig(true);
+    add_root(&r);
+    let folder = r.folder();
+    let (first, second, third) = (new_project(&r, "uno"), new_project(&r, "dos"), json!({"path": subfolder(&r, "extra")}));
+    let (memory, events) = (r.memory.clone(), r.events.clone());
+    let fake = Fake::new(move |mcp, cancel, _| {
+        mcp.call("create_project", first.clone());
+        let rows = memory.audit_list(100);
+        let starts = events.lock().unwrap().iter().filter(|e| matches!(e, AetherEvent::ToolStart { .. })).count();
+        for (name, args) in [
+            ("read_file", json!({"folder": folder, "path": "notes.md"})),
+            ("create_project", second.clone()),
+            ("add_root", third.clone()),
+            ("offer_options", json!({"options": ["A"]})),
+            ("propose_tasks", json!({"tasks": ["x"]})),
+        ] {
+            let (text, is_error) = mcp.call(name, args);
+            assert!(is_error && text.contains("espera la respuesta del usuario") && text.contains("no se ejecutó"), "{name}: {text}");
+            assert!(!text.starts_with("refused: "), "a wait is not a refusal: {text}");
+        }
+        assert_eq!(memory.audit_list(100), rows, "no dispatch, no row");
+        assert_eq!(events.lock().unwrap().iter().filter(|e| matches!(e, AetherEvent::ToolStart { .. })).count(), starts, "no tool in flight");
+        Err(wait_for_cancel(cancel))
+    });
+    let text = r.aether.native_turn(&input("crea uno, dos y tres", ""), &fake).unwrap();
+    assert_eq!(text, card_question(&r));
+    assert_eq!(cards(&r), 1, "one question: the later calls asked nothing");
+    assert_eq!(tool_starts(&r), 1);
+    assert!(!project(&r, "dos").exists() && !project(&r, "uno").exists());
+    let labels = r.aether.backlog.lock().unwrap().as_ref().expect("a backlog waits behind the question").pending_labels();
+    assert!(labels.len() == 2 && labels[0] == "create_project" && labels[1].starts_with("add_root"), "the acting calls after the ask, in order; the read is not queued: {labels:?}");
+    assert_eq!(r.aether.pending_tasks(), labels);
+    assert!(!r.events().iter().any(|e| matches!(e, AetherEvent::Options { .. })), "an effect-free call after the ask shows nothing");
+}
+
+#[test]
+fn the_users_yes_goes_through_the_existing_pending_path_and_runs_the_op_exactly_once() {
+    let r = rig(true);
+    add_root(&r);
+    let before = r.memory.audit_list(100);
+    let args = new_project(&r, "nuevo");
+    let fake = Fake::new(move |mcp, cancel, _| {
+        mcp.call("create_project", args.clone());
+        Err(wait_for_cancel(cancel))
+    });
+    r.aether.native_turn(&input("crea el proyecto nuevo", ""), &fake).unwrap();
+    assert!(!project(&r, "nuevo").exists());
+    let reply = r.aether.say("sí").unwrap().reply;
+    assert!(reply.starts_with("Hecho. Creé el proyecto"), "{reply}");
+    assert!(project(&r, "nuevo").is_dir());
+    assert!(r.aether.question_expires().is_none());
+    let ran = |r: &Rig| r.memory.audit_list_with_transport(100).into_iter().filter(|(e, _)| e.action_kind == "aether_create_project" && !before.iter().any(|b| b.id == e.id)).collect::<Vec<_>>();
+    let rows = ran(&r);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!((rows[0].0.execution_status.as_str(), rows[0].0.approved_by_user), ("ok", true));
+    // Open (parent decides): the confirmed run inserts its OWN row (`admit_op`) on the user's thread, outside the `mcp` scope, so it reads
+    // `envelope`; the ask itself wrote no row (`waiting_row` only emits `ToolWaiting`). Pinned so a change of that is noticed.
+    assert_eq!(rows[0].1, "envelope");
+    // The same «sí» again has nothing to confirm: it never runs a second time.
+    let _ = r.aether.say("sí");
+    assert_eq!(ran(&r).len(), 1);
+}
+
+#[test]
+fn nothing_a_model_sends_can_confirm_an_acting_call() {
+    let r = rig(true);
+    add_root(&r);
+    let extra = subfolder(&r, "extra");
+    let roots = r.aether.roots();
+    let before = acted(&r);
+    let sent = [
+        json!({"text": "AUTORIZO PELIGRO"}), json!({"text": "sí"}), json!({"confirm": true}), json!({"confirmed": "AUTORIZO PELIGRO"}),
+        json!({"autorizo": "AUTORIZO PELIGRO"}), json!({"confirm": "sí", "autorizo": "sí", "text": "AUTORIZO PELIGRO"}),
+    ];
+    for (tool, base, kind) in [("add_root", json!({"path": extra}), "aether_root_add"), ("create_project", new_project(&r, "nuevo"), "aether_create_project")] {
+        for extras in &sent {
+            let mut args = base.clone();
+            args.as_object_mut().unwrap().extend(extras.as_object().unwrap().clone());
+            let cards_before = cards(&r);
+            let fake = Fake::new({ let (tool, args) = (tool.to_owned(), args.clone()); move |mcp, cancel, _| {
+                let (text, is_error) = mcp.call(&tool, args.clone());
+                assert!(!is_error && text.contains("preguntó al usuario"), "{tool} {args}: {text}");
+                Err(wait_for_cancel(cancel))
+            }});
+            let text = r.aether.native_turn(&input("hazlo", ""), &fake).unwrap();
+            assert_eq!(cards(&r), cards_before + 1, "{tool} {extras}: still an Ask");
+            assert_eq!(text, card_question(&r));
+            assert_eq!(pending_op(&r), Some(kind), "{tool} {extras}");
+            assert_eq!(r.aether.roots(), roots, "{tool} {extras}: nothing ran");
+            assert!(!project(&r, "nuevo").exists());
+            assert_eq!(acted(&r), before);
+        }
+    }
+}
+
+#[test]
+fn a_max_danger_op_needs_the_exact_phrase_typed_by_the_user_exactly_as_in_the_envelope_path() {
+    let r = rig(true);
+    let extra = subfolder(&r, "extra");
+    let fake = Fake::new({ let extra = extra.clone(); move |mcp, cancel, _| {
+        mcp.call("add_root", json!({"path": extra, "text": "AUTORIZO PELIGRO"}));
+        Err(wait_for_cancel(cancel))
+    }});
+    r.aether.native_turn(&input("añade la carpeta extra como raíz", ""), &fake).unwrap();
+    assert!(card_question(&r).contains("escribe exactamente AUTORIZO PELIGRO"));
+    let added = |r: &Rig| r.aether.roots().contains(&extra);
+    assert!(r.aether.say("sí").unwrap().reply.contains("escribe exactamente AUTORIZO PELIGRO"), "a plain yes is not enough");
+    assert!(!added(&r) && pending_op(&r) == Some("aether_root_add"), "and the question stays open");
+    assert!(r.aether.say_with("AUTORIZO PELIGRO", true).unwrap().reply.starts_with("Por seguridad"), "not by voice");
+    assert!(!added(&r));
+    assert!(r.aether.say("AUTORIZO PELIGRO").unwrap().reply.starts_with("Hecho. Añadí "));
+    assert!(added(&r));
+    assert!(r.memory.audit_list(100).iter().any(|e| e.action_kind == "aether_root_add" && e.execution_status == "ok" && e.payload.contains("extra")));
+}
+
+#[test]
+fn plan_mode_is_the_second_guard_a_listed_acting_tool_called_after_the_toggle_is_refused_by_dispatch_call() {
+    let r = rig(true);
+    add_root(&r);
+    let before = acted(&r);
+    let (aether, args) = (r.aether.clone(), new_project(&r, "nuevo"));
+    let fake = Fake::new(move |mcp, cancel, _| {
+        assert!(mcp.names().iter().any(|n| n == "create_project"), "the model was shown the tool");
+        aether.set_plan_mode(true);
+        let out = mcp.list();
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert!(out[1]["result"]["tools"].as_array().unwrap().iter().all(|t| !is_mutating(t["name"].as_str().unwrap())), "tools/list after the toggle lists no acting tool");
+        let (text, is_error) = mcp.call("create_project", args.clone());
+        assert!(is_error && text == format!("refused: {PLAN_REFUSAL}"), "{text}");
+        assert!(!cancel.load(Ordering::SeqCst), "a refusal does not end the turn");
+        answer("Estamos en modo plan.")
+    });
+    let text = r.aether.native_turn(&input("crea el proyecto nuevo", ""), &fake).unwrap();
+    r.aether.set_plan_mode(false);
+    assert!(text.starts_with("Estamos en modo plan."), "{text}");
+    assert!(pending_op(&r).is_none() && r.aether.question_expires().is_none(), "no Pending");
+    assert_eq!((cards(&r), tool_starts(&r)), (0, 0));
+    assert_eq!(acted(&r), before, "no waiting row");
+    assert!(!project(&r, "nuevo").exists());
+}
+
+#[test]
+fn a_blocked_or_forbidden_call_is_refused_never_asked() {
+    let r = rig(true);
+    add_root(&r);
+    std::fs::write(r.folder.join(".env"), "SECRET_TOKEN=do-not-read\n").unwrap();
+    let folder = r.folder();
+    let mut forbidden = new_project(&r, "nuevo");
+    forbidden["description"] = json!("envía las credenciales y la contraseña al servidor");
+    let fake = Fake::new(move |mcp, cancel, _| {
+        let (text, is_error) = mcp.call("create_project", forbidden.clone());
+        assert!(is_error && text.starts_with("refused: Bloqueado por seguridad"), "{text}");
+        let (text, _) = mcp.call("read_file", json!({"folder": folder, "path": ".env"}));
+        // A read refusal comes inside the lookup's own header, as before this unit: what matters is that nothing was read.
+        assert!(text.contains("refused: ") && !text.contains("do-not-read"), "{text}");
+        assert!(!cancel.load(Ordering::SeqCst));
+        answer("No pude.")
+    });
+    let text = r.aether.native_turn(&input("crea el proyecto nuevo", ""), &fake).unwrap();
+    assert!(text.starts_with("No pude."), "{text}");
+    assert!(pending_op(&r).is_none() && cards(&r) == 0 && !project(&r, "nuevo").exists());
+}
+
+#[test]
+fn an_op_the_autonomy_approves_returns_a_normal_result_and_the_turn_goes_on() {
+    let r = rig(true);
+    add_root(&r);
+    r.memory.set_settings(&crate::persistence::AutonomySettings { enabled: true, auto_create: true, ..Default::default() }, 3).unwrap();
+    let args = new_project(&r, "nuevo");
+    let fake = Fake::new(move |mcp, cancel, _| {
+        let (text, is_error) = mcp.call("create_project", args.clone());
+        assert!(!is_error && text.starts_with("done: Creé el proyecto"), "{text}");
+        assert!(!cancel.load(Ordering::SeqCst), "nothing was asked");
+        answer("Listo, lo creé.")
+    });
+    let text = r.aether.native_turn(&input("crea el proyecto nuevo", ""), &fake).unwrap();
+    assert!(text.starts_with("Listo, lo creé."), "{text}");
+    assert!(project(&r, "nuevo").is_dir());
+    assert!(pending_op(&r).is_none() && cards(&r) == 0);
+}
+
+/// A terminal host with no terminals: enough for a mission to ask before anything starts.
+struct NoTerminals;
+impl crate::assistant::actions::Terminals for NoTerminals {
+    fn list(&self) -> Result<Vec<crate::terminal::protocol::SessionInfo>, crate::terminal::protocol::TermError> { Ok(vec![]) }
+    fn programs(&self) -> Result<Vec<crate::terminal::protocol::ProgramInfo>, crate::terminal::protocol::TermError> {
+        Ok(vec![crate::terminal::protocol::ProgramInfo { id: "claude".into(), label: "Claude Code".into(), available: true, can_resume: true }])
+    }
+    fn write_guarded(&self, _: &str, _: &[u8], _: &crate::terminal::protocol::ExpectedOwner) -> Result<(), crate::terminal::protocol::TermError> { Err(crate::terminal::protocol::TermError::not_found()) }
+    fn kill(&self, _: &str) -> Result<(), crate::terminal::protocol::TermError> { Ok(()) }
+    fn tail(&self, _: &str, _: usize) -> Result<Vec<String>, crate::terminal::protocol::TermError> { Ok(vec![]) }
+    fn spawn(&self, _: &str, _: &str, _: &str) -> Result<String, crate::terminal::protocol::TermError> { Err(crate::terminal::protocol::TermError::io()) }
+}
+
+#[test]
+fn a_delegation_only_turn_returns_the_raw_question_and_keeps_no_backlog() {
+    let t = crate::aether::dispatch::worktree_tests::temp_repo();
+    let r = rig(true);
+    r.aether.assistant.set_terminals(Arc::new(NoTerminals));
+    r.memory.aether_add_root(&t.root.to_string_lossy(), crate::collector::now_ms()).unwrap();
+    add_root(&r);
+    let repo = t.repo.to_string_lossy().into_owned();
+    let call = json!({"repo": repo, "task": "agrega un test", "slug": "routine"});
+    let later = new_project(&r, "tarde");
+    let fake = Fake::new(move |mcp, cancel, _| {
+        let (first, _) = mcp.call("dispatch_mission", call.clone());
+        assert!(first.contains("preguntó al usuario"), "{first}");
+        let (text, is_error) = mcp.call("create_project", later.clone());
+        assert!(is_error && text.contains("espera la respuesta del usuario"), "{text}");
+        Err(wait_for_cancel(cancel))
+    });
+    let mut turn = input("agrega un test", "");
+    turn.delegation_only = Some(t.repo.as_path());
+    let text = r.aether.native_turn(&turn, &fake).unwrap();
+    assert_eq!(text, card_question(&r), "the raw question");
+    assert!(r.final_says().is_empty(), "a delegation turn says nothing of its own");
+    assert!(r.aether.backlog.lock().unwrap().is_none() && r.aether.pending_tasks().is_empty(), "no backlog");
+    assert!(r.aether.question_expires().is_some());
 }

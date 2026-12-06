@@ -2,8 +2,8 @@
 //! calls AETHER's tools itself, through `mcp_bridge`, instead of writing calls in the JSON envelope. What migrates is the
 //! transport, not the guards: every tool call still goes through `Aether::dispatch_call` (S8).
 use super::{
-    backlog, clean, context, mcp_bridge, mcp_rpc, native_tools, protocol, response, Aether, AetherEvent, AssistantError, Call,
-    ToolOutcome, MAX_STEPS, PLAN_REFUSAL, READ_ONLY_TOOLS,
+    backlog, context, mcp_bridge, mcp_rpc, native_tools, protocol, response, Aether, AetherEvent, AssistantError, Call, ToolOutcome,
+    MAX_STEPS,
 };
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -22,8 +22,10 @@ const WATCH_EVERY: Duration = Duration::from_millis(50);
 pub(crate) const OFFER_OPTIONS: &str = "offer_options";
 pub(crate) const PROPOSE_TASKS: &str = "propose_tasks";
 
-/// Why a tool that acts does not run yet; T3 (confirmations) replaces this guard with the Ask/pending path.
-const ACTING_TOOLS_PENDING: &str = "las herramientas que actúan llegan con la unidad de confirmaciones: esta no se ejecutó";
+/// What the model reads when its call made the engine ask the user (S3): never the card's arguments, never a phrase.
+const ASKED_RESULT: &str = "Se preguntó al usuario y está esperando su respuesta. La respuesta es del usuario, no de ti: no la supongas ni la pidas por tu cuenta. Termina tu turno ahora, sin llamar a ninguna otra herramienta ni escribir nada más.";
+/// What the model reads for any call it makes after that: nothing runs once the turn waits for the user.
+const WAITING_RESULT: &str = "el turno espera la respuesta del usuario a la pregunta ya hecha: esta llamada no se ejecutó. Termina tu turno sin llamar a nada más.";
 
 /// What the provider needs to run one native turn.
 pub(crate) struct NativeRequest<'a> {
@@ -61,6 +63,20 @@ pub(super) struct NativeInput<'a> {
     pub save_transcript: bool,
 }
 
+/// The call that made the engine ask the user: the turn ends on its question (the envelope loop's `ToolOutcome::Ask` arm).
+struct Asked {
+    question: String,
+    call: Call,
+    /// What the model called after it, in order: `Backlog::after_ask` keeps the acting ones behind the question.
+    later: Vec<Call>,
+}
+
+/// Sets the flag when dropped, also while a panic unwinds: the watcher thread of a turn must never outlive the runner.
+struct SetOnDrop<'a>(&'a AtomicBool);
+impl Drop for SetOnDrop<'_> {
+    fn drop(&mut self) { self.0.store(true, Ordering::SeqCst); }
+}
+
 /// The tools of one turn, served over the bridge. Calls arrive on the bridge thread, one at a time.
 struct TurnTools {
     aether: Arc<Aether>,
@@ -74,6 +90,10 @@ struct TurnTools {
     options: Mutex<Vec<String>>,
     /// The plan mode the last `tools/list` (or notification) was built for.
     listed_plan: AtomicBool,
+    /// The turn's cancel flag, shared with the runner: set when a call asks, so the provider stops the CLI.
+    cancel: Arc<AtomicBool>,
+    /// The first call that asked. Once set, nothing else the model calls is dispatched.
+    asked: Mutex<Option<Asked>>,
 }
 
 impl TurnTools {
@@ -151,25 +171,30 @@ impl mcp_rpc::ToolHost for TurnTools {
     }
 
     fn call(&self, name: &str, args: Value) -> (String, bool) {
+        // The turn ends on the question: what the model still calls is not run, only remembered for the backlog.
+        if let Some(asked) = self.asked.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            if !matches!(name, OFFER_OPTIONS | PROPOSE_TASKS) { asked.later.push(Call { tool: name.to_owned(), args }); }
+            return (WAITING_RESULT.to_owned(), true);
+        }
         match name {
             OFFER_OPTIONS => return self.offer_options(&args),
             PROPOSE_TASKS => return self.propose_tasks(&args),
             _ => {}
         }
-        // This unit runs only what reads. The guard is the unit's, not a copy of `dispatch_call`'s: a tool that acts is
-        // never handed to it from here, so a plan toggled between this check and the dispatch cannot let one through.
-        if !READ_ONLY_TOOLS.contains(&name) {
-            let why = if self.aether.plan.load(Ordering::SeqCst) { PLAN_REFUSAL } else { ACTING_TOOLS_PENDING };
-            self.aether.emit(AetherEvent::Tool { tool: clean(name, 40), ok: false, summary: clean(why, 160) });
-            return (format!("refused: {why}"), true);
-        }
+        // `dispatch_call` is the only gate (S8): plan mode, the delegation rule, mediation, the policy and the question.
         let call = Call { tool: name.to_owned(), args };
         // Rows the tool writes read `mcp`; the scope ends with this call, on this (bridge) thread only.
         let _transport = crate::persistence::transport_scope("mcp");
         let mut sources = self.sources.lock().unwrap_or_else(|e| e.into_inner());
         match self.aether.dispatch_call(&call, &self.user, self.profile.as_deref(), self.delegation_only.as_deref(), self.budget, Some(&mut sources)) {
             ToolOutcome::Result(text) => { let refused = text.starts_with("refused: "); (text, refused) }
-            ToolOutcome::Ask(_) => ("la herramienta pidió una confirmación que esta unidad no maneja; no se ejecutó".to_owned(), true),
+            ToolOutcome::Ask(question) => {
+                // `dispatch_call` already stored the `Pending` and showed the card. The turn is told to stop before the
+                // model can read the result; the answer (a yes, or the phrase typed on the keyboard) is the user's.
+                self.asked.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(Asked { question, call, later: Vec::new() });
+                self.cancel.store(true, Ordering::SeqCst);
+                (ASKED_RESULT.to_owned(), false)
+            }
         }
     }
 }
@@ -186,6 +211,7 @@ impl Aether {
         let Some(engine) = self.engine() else { return Err(unavailable("el motor no está listo para llamadas nativas".into())) };
         let exe = std::env::current_exe().map_err(|e| unavailable(format!("no encuentro el ejecutable de AETHER: {e}")))?;
         let (label, token) = (mcp_bridge::new_label(), mcp_bridge::new_token());
+        let cancel = Arc::new(AtomicBool::new(false));
         let host = Arc::new(TurnTools {
             aether: engine,
             user: input.user.to_owned(),
@@ -196,6 +222,8 @@ impl Aether {
             sources: Mutex::new(response::Sources::default()),
             options: Mutex::new(Vec::new()),
             listed_plan: AtomicBool::new(self.plan.load(Ordering::SeqCst)),
+            cancel: cancel.clone(),
+            asked: Mutex::new(None),
         });
         let bridge_stop = Arc::new(AtomicBool::new(false));
         let bridge = mcp_bridge::serve(&label, &token, host.clone(), bridge_stop.clone())
@@ -215,8 +243,12 @@ impl Aether {
             model: input.model,
             effort: input.effort,
         };
-        let (cancel, done, timed_out) = (AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false));
-        let streamed = |text: &str| if input.save_transcript && !text.is_empty() { self.emit(AetherEvent::SayDelta { text: text.to_owned() }) };
+        let (done, timed_out) = (AtomicBool::new(false), AtomicBool::new(false));
+        // Once a call asked, what the model says is discarded: the turn ends on the question.
+        let streamed = |text: &str| {
+            let asked = host.asked.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+            if input.save_transcript && !text.is_empty() && !asked { self.emit(AetherEvent::SayDelta { text: text.to_owned() }) }
+        };
         let started = Instant::now();
         let result = std::thread::scope(|scope| {
             scope.spawn(|| {
@@ -226,9 +258,8 @@ impl Aether {
                     std::thread::sleep(WATCH_EVERY);
                 }
             });
-            let result = runner.run_native(&request, &cancel, &streamed);
-            done.store(true, Ordering::SeqCst);
-            result
+            let _done = SetOnDrop(&done);
+            runner.run_native(&request, &cancel, &streamed)
         });
         // Whatever happened, the label is released before the turn answers.
         bridge_stop.store(true, Ordering::SeqCst);
@@ -241,6 +272,16 @@ impl Aether {
             self.finish_turn(text, input.save_transcript)
         };
         let stopped_by_user = self.stop.load(Ordering::SeqCst);
+        // The turn ends on the question exactly like the envelope loop's `Ask` arm. It wins over the runner's result (an
+        // `Err("cancelled")` is our own stop), the wall clock and what the model said after. A stop of the user comes first:
+        // `stop_all` already dropped the question, so nothing is left to wait for.
+        let asked = host.asked.lock().unwrap_or_else(|e| e.into_inner()).take().filter(|_| !stopped_by_user);
+        if let Some(asked) = asked {
+            if input.delegation_only.is_some() { return Ok(asked.question); }
+            // What the model called after the question, and what the turn left, wait behind it instead of being dropped.
+            self.keep_backlog(backlog::Backlog::after_ask(input.user, input.profile, &asked.call, &asked.later, &[], &[]));
+            return Ok(self.finish_turn(&asked.question, input.save_transcript));
+        }
         let ran_out = timed_out.load(Ordering::SeqCst) || matches!(&result, Err(e) if e.code == "timeout");
         match result {
             _ if stopped_by_user => Ok(finish(&self.stopped(&sources, false, false, "Me detuve.", "cancelado"))),
