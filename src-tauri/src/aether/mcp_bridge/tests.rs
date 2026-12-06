@@ -254,3 +254,47 @@ fn the_arguments_are_strict_and_a_rejection_exits_two() {
         assert_eq!(main(&args(bad)), 2, "{bad:?}");
     }
 }
+
+/// A same-user peer that connects and then sends a frame header and one byte at a time, for `how_long`.
+fn trickle(label: &str, how_long: Duration) -> std::thread::JoinHandle<()> {
+    let mut stream = IpcStream::connect(label, TIMEOUT).expect("connect");
+    std::thread::spawn(move || {
+        let mut bytes = 1_048_576u32.to_le_bytes().to_vec();
+        bytes.extend([b' '; 600]);
+        let started = Instant::now();
+        for byte in bytes {
+            if started.elapsed() > how_long || stream.write_all(&[byte]).is_err() { break; }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    })
+}
+
+#[test]
+fn a_peer_trickling_bytes_cannot_outlive_the_auth_window() {
+    let engine = Engine::start();
+    let attacker = trickle(&engine.label, Duration::from_secs(9));
+    // The window is 5 s: a second later the slot must be free for the real client.
+    std::thread::sleep(AUTH_WINDOW + Duration::from_secs(1));
+    assert!(Client::connect(&engine.label, &engine.token, Duration::from_secs(3)).is_ok(), "the trickler still holds the only slot");
+    let _ = attacker.join();
+}
+
+#[test]
+fn stop_ends_the_thread_while_a_peer_trickles() {
+    let mut engine = Engine::start();
+    let attacker = trickle(&engine.label, Duration::from_secs(9));
+    std::thread::sleep(Duration::from_secs(1));
+    engine.stop.store(true, Ordering::SeqCst);
+    let thread = engine.thread.take().unwrap();
+    let (done, finished) = mpsc::channel();
+    std::thread::spawn(move || { let _ = thread.join(); let _ = done.send(()); });
+    finished.recv_timeout(Duration::from_secs(3)).expect("stop must not wait for the trickler");
+    let _ = attacker.join();
+}
+
+#[test]
+fn serve_refuses_an_empty_token() {
+    let host: Arc<dyn ToolHost + Send + Sync> = Arc::new(Fake { changed: AtomicBool::new(false), calls: Mutex::new(Vec::new()) });
+    let refused = serve(&new_label(), "", host, Arc::new(AtomicBool::new(false)));
+    assert_eq!(refused.err().map(|e| e.kind()), Some(io::ErrorKind::InvalidInput));
+}

@@ -93,6 +93,11 @@ impl Read for Patient {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         let call = Instant::now();
         loop {
+            // Checked before every read, not only after a timed-out one: a peer that trickles a byte at a time never
+            // times out, and would otherwise hold the single slot (and `stop`) for as long as it likes.
+            if self.stop.load(Ordering::SeqCst) || (!self.authed.load(Ordering::SeqCst) && self.started.elapsed() >= AUTH_WINDOW) {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
             match self.inner.read(out) {
                 Err(e) if e.kind() == io::ErrorKind::TimedOut => {
                     let unauthenticated_too_long = !self.authed.load(Ordering::SeqCst) && self.started.elapsed() >= AUTH_WINDOW;
@@ -112,6 +117,7 @@ impl Write for Patient {
 /// connection at a time; a connection that fails authentication is dropped without touching `host`. The label is
 /// released when the thread ends, within about one accept deadline of `stop`.
 pub(crate) fn serve(label: &str, token: &str, host: Arc<dyn ToolHost + Send + Sync>, stop: Arc<AtomicBool>) -> io::Result<std::thread::JoinHandle<()>> {
+    if token.is_empty() { return Err(io::Error::new(io::ErrorKind::InvalidInput, "the bridge needs a token")); }
     let mut endpoint = ipc::bind(label, None)?;
     let token = token.to_owned();
     std::thread::Builder::new().name("aether-mcp-bridge".into()).spawn(move || {
