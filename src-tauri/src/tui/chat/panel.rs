@@ -293,6 +293,10 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
     fn mcp_shutdown(&self) {}
     /// Enables or disables bounded micro-edits (`/edits on|off`).
     fn set_edits_enabled(&self, _on: bool) -> Result<(), String> { Err(NO_DIRECT.to_owned()) }
+    /// Whether the model's tools travel as native calls over MCP (`/native`); off by default.
+    fn native_tools_enabled(&self) -> bool { false }
+    /// Turns native tools on or off (`/native on|off`).
+    fn set_native_tools_enabled(&self, _on: bool) -> Result<(), String> { Err(NO_DIRECT.to_owned()) }
     /// Concise autonomy line for `/status` when `/edits` is active; `None` when off.
     fn autonomy_status_line(&self, _session: Option<&str>, _terminals: &[crate::terminal::protocol::SessionInfo]) -> Option<String> { None }
 }
@@ -383,6 +387,8 @@ impl Engine for aether::Aether {
     fn set_edits_enabled(&self, on: bool) -> Result<(), String> {
         aether::Aether::set_edits_enabled(self, on).map(drop)
     }
+    fn native_tools_enabled(&self) -> bool { aether::Aether::native_tools_enabled(self) }
+    fn set_native_tools_enabled(&self, on: bool) -> Result<(), String> { aether::Aether::set_native_tools_enabled(self, on) }
     fn autonomy_status_line(&self, session: Option<&str>, terminals: &[crate::terminal::protocol::SessionInfo]) -> Option<String> {
         aether::Aether::autonomy_status_line(self, session, terminals)
     }
@@ -711,6 +717,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             "interfaz" => self.note = Some(crate::tui::interface::command(arg)),
             "plan" => self.plan_command(arg),
             "edits" => self.edits_command(arg),
+            "native" => self.native_command(arg),
             "autonomy" => self.autonomy_command(arg, session),
             "budget" => self.budget_command(arg, session),
             "pipelines" => self.pipelines_command(arg),
@@ -823,6 +830,35 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             Ok(()) if on => "Ediciones micro de AETHER activadas (carril T1: 1 archivo, <= 20 líneas).".to_owned(),
             Ok(()) => "Ediciones micro de AETHER apagadas (solo lectura).".to_owned(),
             Err(why) => why,
+        });
+    }
+
+    /// `/native [on|off]`: alone it says whether native tools are on and which engines have them; with `on` or `off` it sets
+    /// the setting (off by default). The engines that have no native tools keep the JSON envelope either way.
+    fn native_command(&mut self, arg: &str) {
+        let on = match arg.trim().to_lowercase().as_str() {
+            "" => None,
+            "on" | "sí" | "si" | "activar" => Some(true),
+            "off" | "no" | "desactivar" => Some(false),
+            _ => {
+                self.note = Some(commands::direct::usage_note("native"));
+                return;
+            }
+        };
+        let Some(engine) = self.engine.as_ref() else {
+            self.note = Some("No hay un chat de AETHER activo para cambiar /native.".to_owned());
+            return;
+        };
+        self.note = Some(match on {
+            None => format!(
+                "Herramientas nativas: {}. Solo Claude Code (CLI) las tiene por ahora; los demás motores siguen con el sobre JSON. /native on|off las cambia.",
+                if engine.native_tools_enabled() { "activadas" } else { "apagadas" },
+            ),
+            Some(on) => match engine.set_native_tools_enabled(on) {
+                Ok(()) if on => "Herramientas nativas activadas: Claude Code llama a las herramientas de AETHER por MCP; los demás motores siguen con el sobre JSON. Las confirmaciones y AUTORIZO PELIGRO las sigues escribiendo tú en el chat.".to_owned(),
+                Ok(()) => "Herramientas nativas apagadas: todos los motores usan el sobre JSON.".to_owned(),
+                Err(why) => why,
+            },
         });
     }
 

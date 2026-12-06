@@ -404,6 +404,9 @@ impl Pending {
 
 #[cfg(test)]
 type RetainedGetter = Arc<dyn Fn(&str) -> Result<serde_json::Value, String> + Send + Sync>;
+/// Which native runner a test gives an engine id (`native_turn`); `None`: that engine has none.
+#[cfg(test)]
+type NativeRunnerFor = Arc<dyn Fn(&str) -> Option<Arc<dyn native_turn::NativeRunner>> + Send + Sync>;
 
 mod coverage;
 mod memory;
@@ -533,6 +536,9 @@ pub struct Aether {
     transcript_roots: Arc<Mutex<Option<Vec<PathBuf>>>>,
     #[cfg(test)]
     retained_get: Mutex<Option<RetainedGetter>>,
+    /// The seam of the engine's native runner in tests: unset, no engine has one (a test never finds a real CLI).
+    #[cfg(test)]
+    native_runner_for: Mutex<Option<NativeRunnerFor>>,
 }
 
 /// The instructions. Fixed text: nothing from the world or the user's files is ever put here.
@@ -1525,6 +1531,10 @@ impl Aether {
     #[cfg(test)]
     pub(crate) fn set_prefetch(&self, on: bool) { self.prefetch.store(on, Ordering::SeqCst); }
 
+    /// Which runner a test gives the engine with native tools (`native_turn::native_engine`).
+    #[cfg(test)]
+    pub(crate) fn set_native_runner_for(&self, hook: NativeRunnerFor) { *self.native_runner_for.lock().unwrap() = Some(hook); }
+
     /// Lets the engine's own threads reach it again (`engine`). Without it a mission's watch never runs a scheduled
     /// integration. The host that owns the engine calls it once (`observer::backend`); no constructor does, so a
     /// fixture can still take `Arc::get_mut` and calls it only when it needs those threads.
@@ -1541,7 +1551,7 @@ impl Aether {
         let roots = Arc::new(Mutex::new(None));
         let snapshot = snapshot::Snapshot::new(assistant.clone(), roots.clone());
         let project_state = project_state::ProjectState::new(assistant.clone(), runner.clone());
-        let engine = Arc::new(Self { me: OnceLock::new(), snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, github_ci: github_ci::GithubCi::new(), mcp: mcp_tools::State::default(), task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), prefetch: AtomicBool::new(!cfg!(test)), turn_edits: AtomicBool::new(false), user_cut: AtomicUsize::new(0), code_target: Mutex::new(None), read_cursors: Default::default(), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), backlog: Mutex::new(None), live_tasks: Mutex::new(Vec::new()), ledger: open_question::Ledger::default(), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), thread: thread::State::default(), memory_client: Mutex::new(None), #[cfg(test)] web_search_fake: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), mission_stops: Default::default(), mission_deliveries: Mutex::new(HashMap::new()), scheduled: deferred_integrate::Schedules::default(), pipelines: pipeline::State::default(), background: background::Jobs::default(), integrators: resolve::Integrators::default(), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), launch_ack: Mutex::new(Arc::new(dispatch::effective::system_ack)), call_in_flight: Mutex::new(None), launch_note: Mutex::new(None), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None) });
+        let engine = Arc::new(Self { me: OnceLock::new(), snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, github_ci: github_ci::GithubCi::new(), mcp: mcp_tools::State::default(), task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), prefetch: AtomicBool::new(!cfg!(test)), turn_edits: AtomicBool::new(false), user_cut: AtomicUsize::new(0), code_target: Mutex::new(None), read_cursors: Default::default(), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), backlog: Mutex::new(None), live_tasks: Mutex::new(Vec::new()), ledger: open_question::Ledger::default(), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), thread: thread::State::default(), memory_client: Mutex::new(None), #[cfg(test)] web_search_fake: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), mission_stops: Default::default(), mission_deliveries: Mutex::new(HashMap::new()), scheduled: deferred_integrate::Schedules::default(), pipelines: pipeline::State::default(), background: background::Jobs::default(), integrators: resolve::Integrators::default(), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), launch_ack: Mutex::new(Arc::new(dispatch::effective::system_ack)), call_in_flight: Mutex::new(None), launch_note: Mutex::new(None), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None), #[cfg(test)] native_runner_for: Mutex::new(None) });
         // C4 S8: a pipeline that had a step in flight when the app stopped is paused; nothing is launched by loading it.
         engine.recover_pipelines();
         engine
@@ -2486,6 +2496,12 @@ impl Aether {
             if !seeds.is_empty() {
                 results.push("[0] That is what Radar read before your first step: answer from it, and ask in calls only for what it does not hold.\n".into());
             }
+        }
+        // The setting `native_tools` (off by default): the model calls the tools itself over the MCP bridge instead of writing
+        // them in the envelope. `None` goes on to the loop below exactly as it always did.
+        if self.native_applies(delegation_only, continuing, typed_research, synthesis_only) {
+            let turn = native_turn::NativeTurn { user, user_limit, history, session_id, engine, profile, world: &world, digest: &digest, cut: &cut, deep, terminals: &snapshot.terminals, results: &results, omitted, shortened, sources: &mut sources };
+            if let Some(done) = self.native_branch(turn) { return done; }
         }
         for step in 1..=max_steps {
             if self.stop.load(Ordering::SeqCst) { return Ok(finish(&self.stopped(&sources, omitted, shortened, "Me detuve.", "cancelado"))); }

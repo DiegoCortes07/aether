@@ -7,7 +7,7 @@ use super::{
 };
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -17,6 +17,13 @@ pub(crate) const NATIVE_WALL_CLOCK: Duration = Duration::from_secs(180);
 pub(crate) const NATIVE_MAX_TURNS: u32 = MAX_STEPS as u32;
 /// How often a turn looks at the stop flag and the clock while the model runs.
 const WATCH_EVERY: Duration = Duration::from_millis(50);
+
+/// The code of the error that says a native turn did not run (nothing was started, or nothing acted before the provider
+/// failed): the caller answers the same turn with the JSON envelope.
+pub(crate) const NATIVE_UNAVAILABLE: &str = "native_unavailable";
+
+/// What a native turn reads when the question is how something works (`DEPTH_NOTE` says the same for the envelope, in its words).
+const NATIVE_DEPTH_NOTE: &str = "\n[The user asked how this works: the documents only name the parts. Call read_file and search for every part they name, where it is defined and where it is enforced; then explain each layer with its file and line, and the limits you saw. The README alone is not enough here.]\n";
 
 /// The two tools that change nothing: the answer's choices and the plan the user sees (S5). They exist in plan mode too.
 pub(crate) const OFFER_OPTIONS: &str = "offer_options";
@@ -63,6 +70,9 @@ pub(super) struct NativeInput<'a> {
     /// The turn's own prompt sections (`live_test_tools::prompt_for`, the pipeline, CI and MCP sections): their `{"tool":"` lines.
     pub extra_catalogs: &'a str,
     pub save_transcript: bool,
+    /// What the turn's prefetch already read: the answer's sources footer includes it. Moved into the turn; given back
+    /// here when the turn did not run (`NATIVE_UNAVAILABLE`), so the envelope loop starts from the same sources.
+    pub sources: Mutex<response::Sources>,
 }
 
 /// The call that made the engine ask the user: the turn ends on its question (the envelope loop's `ToolOutcome::Ask` arm).
@@ -96,6 +106,8 @@ struct TurnTools {
     cancel: Arc<AtomicBool>,
     /// The first call that asked. Once set, nothing else the model calls is dispatched.
     asked: Mutex<Option<Asked>>,
+    /// How many tool calls the model made: a turn that failed before the first one has done nothing to repeat.
+    calls: AtomicUsize,
 }
 
 impl TurnTools {
@@ -173,6 +185,7 @@ impl mcp_rpc::ToolHost for TurnTools {
     }
 
     fn call(&self, name: &str, args: Value) -> (String, bool) {
+        self.calls.fetch_add(1, Ordering::SeqCst);
         // The turn ends on the question: what the model still calls is not run, only remembered for the backlog.
         if let Some(asked) = self.asked.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             if !matches!(name, OFFER_OPTIONS | PROPOSE_TASKS) { asked.later.push(Call { tool: name.to_owned(), args }); }
@@ -209,7 +222,7 @@ impl Aether {
     }
 
     fn native_turn_within(&self, input: &NativeInput<'_>, runner: &dyn NativeRunner, wall_clock: Duration) -> Result<String, AssistantError> {
-        let unavailable = |why: String| AssistantError::new("native_unavailable", why);
+        let unavailable = |why: String| AssistantError::new(NATIVE_UNAVAILABLE, why);
         let Some(engine) = self.engine() else { return Err(unavailable("el motor no está listo para llamadas nativas".into())) };
         let exe = std::env::current_exe().map_err(|e| unavailable(format!("no encuentro el ejecutable de AETHER: {e}")))?;
         let (label, token) = (mcp_bridge::new_label(), mcp_bridge::new_token());
@@ -221,15 +234,21 @@ impl Aether {
             delegation_only: input.delegation_only.map(Path::to_path_buf),
             budget: context::TOOL_RESULT_BYTES.saturating_sub(128),
             extra_catalogs: input.extra_catalogs.to_owned(),
-            sources: Mutex::new(response::Sources::default()),
+            sources: Mutex::new(std::mem::take(&mut *input.sources.lock().unwrap_or_else(|e| e.into_inner()))),
             options: Mutex::new(Vec::new()),
             listed_plan: AtomicBool::new(self.plan.load(Ordering::SeqCst)),
             cancel: cancel.clone(),
             asked: Mutex::new(None),
+            calls: AtomicUsize::new(0),
         });
         let bridge_stop = Arc::new(AtomicBool::new(false));
-        let bridge = mcp_bridge::serve(&label, &token, host.clone(), bridge_stop.clone())
-            .map_err(|e| unavailable(format!("no pude abrir el puente MCP: {e}")))?;
+        let bridge = match mcp_bridge::serve(&label, &token, host.clone(), bridge_stop.clone()) {
+            Ok(bridge) => bridge,
+            Err(e) => {
+                *input.sources.lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut *host.sources.lock().unwrap_or_else(|e| e.into_inner()));
+                return Err(unavailable(format!("no pude abrir el puente MCP: {e}")));
+            }
+        };
         // One row per bridge session (S4). A failed write does not end the turn, but it is shown: the log is incomplete.
         if let Some(memory) = self.assistant.memory() {
             if memory.audit_bridge_session(input.engine, input.model.unwrap_or(""), &token, crate::collector::now_ms()).is_err() {
@@ -288,6 +307,7 @@ impl Aether {
         match result {
             _ if stopped_by_user => Ok(finish(&self.stopped(&sources, false, false, "Me detuve.", "cancelado"))),
             Ok(answer) => {
+                self.record_native_run(input, &answer);
                 if input.delegation_only.is_some() { return Ok(String::new()); }
                 let said = if answer.text.trim().is_empty() { "No tengo nada que decir sobre eso.".to_owned() } else { answer.text };
                 let text = protocol::final_answer(&sources.finish(&said, false, false));
@@ -301,12 +321,133 @@ impl Aether {
             Err(_) if ran_out && !sources.is_empty() => Ok(finish(&self.stopped(&sources, false, false, "Me quedé sin tiempo antes de concluir.", "tiempo agotado"))),
             Err(e) if e.code == "max_turns" && !sources.is_empty() => Ok(finish(&self.stopped(&sources, false, false, "Llegué al límite de pasos antes de concluir.", "límite de pasos"))),
             Err(e) if e.code == "cancelled" && !ran_out => Ok(finish(&self.stopped(&sources, false, false, "Me detuve.", "cancelado"))),
+            // The provider failed before the model made any call: nothing acted and nothing is repeated, so the turn is
+            // answered by the envelope from the same inputs. (A timeout, the turn limit and a stop are answers, above.)
+            Err(e) if !ran_out && host.calls.load(Ordering::SeqCst) == 0 && !matches!(e.code, "cancelled" | "timeout" | "max_turns") => {
+                *input.sources.lock().unwrap_or_else(|e| e.into_inner()) = sources;
+                Err(unavailable(format!("el proveedor falló antes de cualquier llamada: {}", e.message)))
+            }
             Err(e) => {
                 // Never just an apology: say why in plain words and what is visible right now.
                 let why = if ran_out { "se agotó el tiempo sin que el modelo concluyera".to_owned() } else { e.message };
                 let msg = super::fallback_say(&why, &self.assistant.events(), crate::collector::now_ms());
                 Ok(finish(&sources.finish(&msg, false, false)))
             }
+        }
+    }
+}
+
+/// A native runner the turn can use, with the model and effort it asks for.
+pub(super) struct NativeEngine { id: &'static str, runner: Arc<dyn NativeRunner>, model: String, effort: Option<String> }
+
+/// The part of the turn's loop state a native turn is built from (everything is what the first envelope step would use).
+pub(super) struct NativeTurn<'a> {
+    pub user: &'a str,
+    pub user_limit: usize,
+    pub history: &'a [(String, String)],
+    pub session_id: Option<&'a str>,
+    pub engine: &'a crate::assistant::engine::EngineSnapshot,
+    pub profile: Option<&'a str>,
+    pub world: &'a str,
+    pub digest: &'a str,
+    pub cut: &'a str,
+    pub deep: bool,
+    pub terminals: &'a [crate::terminal::protocol::SessionInfo],
+    pub results: &'a [String],
+    pub omitted: bool,
+    pub shortened: bool,
+    pub sources: &'a mut response::Sources,
+}
+
+impl Aether {
+    /// Whether native tools are on (`/native`). A read of one saved value; off without memory.
+    pub fn native_tools_enabled(&self) -> bool {
+        self.assistant.memory().is_some_and(|m| m.native_tools())
+    }
+
+    /// `/native on|off`: saves the setting (audited like every change). It applies from the next turn.
+    pub fn set_native_tools_enabled(&self, on: bool) -> Result<(), String> {
+        let Some(memory) = self.assistant.memory() else { return Err("no hay memoria disponible para guardar /native".to_owned()) };
+        memory.set_native_tools(on, crate::collector::now_ms())
+    }
+
+    /// Whether the turn is answered natively: the setting is on and nothing makes this a turn the envelope must keep. A
+    /// failed-check continuation (`delegation_only`), a seeded follow-up (`continuing`), an explicit web-research request
+    /// (its confirmation card is opened by the envelope loop) and a question the prefetch already answers
+    /// (`synthesis_only`, one call) never are. `typed_research` is every typed message, not only research ones
+    /// (`say_scoped`), so only a request that names a public topic (`research::topic`) keeps the envelope.
+    pub(super) fn native_applies(&self, delegation_only: Option<&Path>, continuing: bool, typed_research: Option<&str>, synthesis_only: bool) -> bool {
+        let research = typed_research.is_some_and(|typed| super::research::topic(typed.trim().trim_matches(['¿', '?', '¡', '!']).trim()).is_some());
+        delegation_only.is_none() && !continuing && !research && !synthesis_only && self.engine().is_some() && self.native_tools_enabled()
+    }
+
+    /// The runner of the engine this turn is bound to, when that engine has native tools: only the Claude CLI, chosen
+    /// explicitly (`auto` keeps the envelope). Its model and effort are the ones the turn's snapshot gives that engine.
+    fn native_engine(&self) -> Option<NativeEngine> {
+        if self.assistant.engine_settings().engine != "claude" { return None; }
+        let runner: Arc<dyn NativeRunner> = {
+            // A test never finds a real CLI: it names the runner it wants (`set_native_runner_for`).
+            #[cfg(test)]
+            { let hook = self.native_runner_for.lock().unwrap_or_else(|e| e.into_inner()).clone()?; hook("claude")? }
+            #[cfg(not(test))]
+            {
+                if crate::assistant::availability::claude(&crate::assistant::availability::Host::current()) != crate::assistant::availability::Availability::Ready { return None; }
+                Arc::new(crate::assistant_claude::ClaudeProvider::detect().native_runner())
+            }
+        };
+        let model = self.assistant.engine_model("claude");
+        // The effort the snapshot would give the provider: the saved one, else Haiku's quick `low`, else the CLI's own.
+        let effort = self.assistant.memory().and_then(|m| m.engine_efforts().remove("claude"))
+            .or_else(|| model.starts_with("claude-haiku-").then(|| "low".to_owned()));
+        Some(NativeEngine { id: "claude", runner, model, effort })
+    }
+
+    /// The native turn, when it applies and its engine has native tools. `None` means the turn goes on exactly as it
+    /// would have without it: the envelope loop, with the inputs it was given.
+    pub(super) fn native_branch(&self, t: NativeTurn<'_>) -> Option<Result<String, AssistantError>> {
+        let native = self.native_engine()?;
+        let plan = if self.plan.load(Ordering::SeqCst) { super::plan_rules() } else { String::new() };
+        let autonomy = if self.turn_edits_frozen() { self.autonomy_prompt(t.session_id, t.terminals) } else { String::new() };
+        let depth = if t.deep { NATIVE_DEPTH_NOTE } else { "" };
+        // The tool lines of these sections become the tool list; the prose stays in the message.
+        let sections = [super::live_test_tools::prompt_for(t.user).to_owned(), self.pipeline_prompt(t.user).to_owned(), super::github_ci::prompt_for(t.user).to_owned(), self.mcp_prompt()];
+        let catalogs = sections.concat();
+        let prose: String = sections.iter().map(|s| native_tools::strip_catalog_lines(s)).collect();
+        let suffix = format!("{}{prose}{plan}{autonomy}{depth}", t.cut);
+        // The same message the first envelope step builds (history, world, prefetch results, the user's words), on copies:
+        // a turn that falls back to the envelope starts from what it was given.
+        let (mut results, mut omitted, mut shortened) = (t.results.to_vec(), t.omitted, t.shortened);
+        let limit = t.engine.input_limit(None);
+        let (prompt, _) = super::fit_prompt(t.world, t.history, t.user, &mut results, &mut omitted, &mut shortened, false, t.user_limit, limit, &suffix, t.digest);
+        // The rules travel as the system prompt (`native_tools::turn_rules`), so the stable prefix leaves the message.
+        let message = prompt.strip_prefix(super::stable_prompt_prefix())?
+            .replace("you have no functions to call.", "call your tools for anything it does not hold.");
+        let mut sources = std::mem::take(t.sources);
+        if results.len() == 1 && results[0].len() > context::results_budget(limit) { sources.clipped(); }
+        let system = native_tools::turn_rules();
+        let input = NativeInput {
+            user: t.user, profile: t.profile, delegation_only: None, engine: native.id, model: Some(&native.model), effort: native.effort.as_deref(),
+            system: &system, prompt: &message, extra_catalogs: &catalogs, save_transcript: !t.engine.is_direct_api(), sources: Mutex::new(sources),
+        };
+        match self.native_turn(&input, native.runner.as_ref()) {
+            Err(e) if e.code == NATIVE_UNAVAILABLE => {
+                *t.sources = input.sources.into_inner().unwrap_or_else(|e| e.into_inner());
+                None
+            }
+            done => Some(done),
+        }
+    }
+
+    /// One call of this turn in the books, like the envelope's steps: who answered, and the ledger row the budgets and the
+    /// cost views read (one per native turn, whatever the number of model turns inside the run).
+    fn record_native_run(&self, input: &NativeInput<'_>, answer: &NativeAnswer) {
+        let engine: &'static str = if input.engine == "claude" { "claude" } else { "unknown" };
+        self.note_engine(&crate::assistant::engine::EngineUse { engine, fell_back_from: None, reason: None });
+        if let Some(memory) = self.assistant.memory() {
+            let model = if answer.model.is_empty() { input.model.unwrap_or("") } else { answer.model.as_str() };
+            let row = crate::persistence::usage_ledger::UsageRow::from_api_call(input.engine, model, crate::collector::now_ms(), &answer.usage.unwrap_or_default());
+            // A failed write loses the row only: the turn already answered.
+            let _ = memory.usage_record(&row);
         }
     }
 }

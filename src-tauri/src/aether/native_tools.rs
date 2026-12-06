@@ -62,17 +62,33 @@ pub(crate) fn tools_for(plan: bool, extra: &str) -> Vec<Value> {
     }).collect()
 }
 
+/// A prompt section without its `{"tool":"` catalog lines: for a native turn those lines become the tool list
+/// (`tools_for`), so the model reads the section's prose and not a second, envelope-shaped copy of each call.
+pub(crate) fn strip_catalog_lines(section: &str) -> String {
+    section.split_inclusive('\n').filter(|line| !line.trim_start().starts_with("{\"tool\":\"")).collect()
+}
+
 /// RULES for a model that calls the tools natively (side B of the benchmark): the same text without the JSON envelope
 /// contract and without the tool catalog, which the MCP tool list carries instead.
 #[cfg_attr(not(windows), allow(dead_code))] // read by the spike server (Windows only) until the native providers use it
 pub(crate) fn native_rules() -> String {
+    rules_with("Your tools are AETHER's read-only tools (named mcp__aether__<tool>); call them natively. In this session you can only read: nothing that writes, launches or sends exists here.\n")
+}
+
+/// `native_rules` for a chat turn, whose tool list holds more than reads outside plan mode: the same text, with an opening
+/// that does not say the session can only read. What the list holds is what the turn allows; whatever acts still asks the user.
+pub(crate) fn turn_rules() -> String {
+    rules_with("Your tools are AETHER's tools (named mcp__aether__<tool>); call them natively. The tools you can see are the ones allowed right now (in plan mode only the ones that read). A call that acts is not run until the user confirms it in the chat: you never confirm for them, and what they must type is theirs to type.\n")
+}
+
+fn rules_with(intro: &str) -> String {
     let mut out = String::new();
     let mut in_envelope = false;
     for line in RULES.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with("Reply with ONE JSON object") {
             in_envelope = true;
-            out.push_str("Your tools are AETHER's read-only tools (named mcp__aether__<tool>); call them natively. In this session you can only read: nothing that writes, launches or sends exists here.\n");
+            out.push_str(intro);
             out.push_str("- Every model turn costs time: call every read you already know you need in the same turn, in parallel, never one call per turn. When you have what you need, answer in plain prose for the user (no JSON).\n");
             continue;
         }
@@ -140,5 +156,32 @@ mod plan_tests {
         unique.sort();
         unique.dedup();
         assert_eq!(unique.len(), normal.len(), "no tool is listed twice");
+    }
+}
+
+#[cfg(test)]
+mod turn_tests {
+    use super::*;
+
+    #[test]
+    fn strip_catalog_lines_drops_only_the_tool_lines_and_keeps_the_prose_and_the_line_breaks() {
+        let section = "\nPipelines: the schema.\n{\"tool\":\"pipeline_status\",\"args\":{}}   (read)\n  {\"tool\":\"pipeline_create\",\"args\":{\"name\":\"x\"}}\n- a bullet that mentions {\"tool\":\"inline\"} in prose\nlast line without break";
+        assert_eq!(strip_catalog_lines(section), "\nPipelines: the schema.\n- a bullet that mentions {\"tool\":\"inline\"} in prose\nlast line without break");
+        assert_eq!(strip_catalog_lines(""), "");
+        assert_eq!(strip_catalog_lines("only prose\n"), "only prose\n");
+        assert_eq!(strip_catalog_lines("{\"tool\":\"a\",\"args\":{}}\n"), "");
+    }
+
+    #[test]
+    fn the_rules_of_a_chat_turn_are_the_native_rules_without_the_claim_that_the_session_only_reads() {
+        let (turn, read_only) = (turn_rules(), native_rules());
+        assert!(read_only.contains("you can only read") && !turn.contains("you can only read") && !turn.contains("nothing that writes"));
+        assert!(turn.contains("mcp__aether__") && turn.contains("in plan mode only the ones that read"));
+        assert!(!turn.contains("Reply with ONE JSON object") && !turn.lines().any(|l| l.trim_start().starts_with("{\"tool\":\"")));
+        let first = |text: &str| text.lines().position(|l| l.starts_with("Your tools are"));
+        assert_eq!(first(&turn), first(&read_only));
+        let at = first(&turn).unwrap();
+        let tail = |text: &str| text.lines().skip(at + 1).collect::<Vec<_>>().join("\n");
+        assert_eq!(tail(&turn), tail(&read_only), "only the opening line differs");
     }
 }
