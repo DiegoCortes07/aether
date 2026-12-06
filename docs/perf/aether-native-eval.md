@@ -867,3 +867,24 @@ so it is not the same as the loose-page count the brake limits (3).
   goal still has no agy datapoint.
 - No grading and no verdict here: S17's "más aciertos en historial" is for the blind grader, who reads
   `native-eval-blind.json` of `deepseek-t18`, `openai-t18` and `claude-t18` (keys kept apart in `native-eval-key.json`).
+
+## T18 blind grading: before vs after T13-T17
+
+One independent grader graded 120 answers to s4 and h1-h4 (DeepSeek, Codex CLI, Claude CLI; 2 runs each) with the
+earlier rubric, from one blind file that mixed four origins per question and run: the baseline answers (T12 for DeepSeek
+and Codex, T9 for Claude) and the T18 answers, each on the envelope and the native side, shuffled as A-D. The same grader
+judged before and after, so the grades compare directly. Grades: `.aether-test-temp/blind-grades-t18.json`.
+
+| Engine | Before, envelope (C/P/W) | Before, native | After, envelope | After, native |
+|---|---|---|---|---|
+| DeepSeek | 0/0/10 | 0/1/9 | 3/4/3 | 8/0/2 |
+| Codex | 0/1/9 | 3/0/7 | 1/7/2 | 8/0/2 |
+| Claude | 1/1/8 | 2/0/8 | 2/7/1 | 7/1/2 |
+| All | 1/2/27 | 5/1/24 | 6/18/6 | 23/1/6 |
+
+- History questions h1-h4 on the native side after the fixes: DeepSeek 8 of 8 correct, Codex 8 of 8, Claude 7 correct
+  and 1 partial (before: 0, 3 and 2 correct). The envelope moved from wrong to mostly partial.
+- s4 (the latest session of a worktree) stays wrong on almost every answer, before and after (2 correct of 24): engines
+  answer "not found" or describe another worktree. s4 runs on the envelope by design on both sides, so the native fixes
+  do not reach it; it needs its own look (how the worktree's Gentle Shell session is found).
+- Not graded: agy (it failed with an unknown default model, fixed in T19 and measured separately).
