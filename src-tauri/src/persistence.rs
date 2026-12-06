@@ -467,6 +467,22 @@ pub(crate) fn read_without_waiting<T: Default>(path: &Path, read: impl FnOnce(&C
 /// How a supervised action reached the engine: the native MCP bridge or the JSON envelope.
 const TRANSPORTS: [&str; 2] = ["mcp", "envelope"];
 
+thread_local!(static TRANSPORT: std::cell::Cell<&'static str> = const { std::cell::Cell::new("envelope") });
+
+/// Restores the previous transport of this thread when dropped (also on a panic).
+pub(crate) struct TransportScope { previous: &'static str }
+impl Drop for TransportScope {
+    fn drop(&mut self) { TRANSPORT.with(|t| t.set(self.previous)); }
+}
+
+/// Until the guard drops, the rows `audit_insert` writes on this thread read `transport` (`mcp` or `envelope`); every other
+/// thread, and this one outside the scope, keeps `envelope`. A name that is not a transport leaves the thread as it was.
+pub(crate) fn transport_scope(transport: &'static str) -> TransportScope {
+    let previous = TRANSPORT.with(|t| t.get());
+    if TRANSPORTS.contains(&transport) { TRANSPORT.with(|t| t.set(transport)); }
+    TransportScope { previous }
+}
+
 /// Adds `action_audit_log.transport` to a database created before it existed. Additive only: it never drops or rewrites a row
 /// (old rows read `envelope` through the default), does nothing when the column is there, and a failure goes back to the open path.
 fn migrate_audit_transport(conn: &Connection) -> Result<(), String> {
@@ -959,8 +975,8 @@ impl Memory {
     pub fn audit_insert(&self, e: &AuditEntry) -> Result<(), String> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO action_audit_log (id, timestamp, action_kind, target_session, payload, approved_by_user, execution_status) VALUES (?1,?2,?3,?4,?5,?6,?7)",
-            params![e.id, e.timestamp as i64, e.action_kind, e.target_session, e.payload, i64::from(e.approved_by_user), e.execution_status],
+            "INSERT INTO action_audit_log (id, timestamp, action_kind, target_session, payload, approved_by_user, execution_status, transport) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![e.id, e.timestamp as i64, e.action_kind, e.target_session, e.payload, i64::from(e.approved_by_user), e.execution_status, TRANSPORT.with(|t| t.get())],
         ).map(|_| ()).map_err(|e| e.to_string())
     }
 

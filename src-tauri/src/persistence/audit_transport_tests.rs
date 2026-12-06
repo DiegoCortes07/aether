@@ -107,3 +107,42 @@ fn losing_the_race_to_add_the_column_is_not_an_error_but_a_real_failure_still_is
     let other = Connection::open_in_memory().unwrap();
     assert!(add_transport_column(&other).is_err());
 }
+
+#[test]
+fn a_transport_scope_stamps_rows_written_inside_it_on_this_thread_only_and_restores_on_drop() {
+    let m = Memory::open_in_memory().unwrap();
+    m.audit_insert(&entry("before", 1, "ok")).unwrap();
+    {
+        let _scope = transport_scope("mcp");
+        m.audit_insert(&entry("inside", 2, "ok")).unwrap();
+        std::thread::scope(|s| { s.spawn(|| m.audit_insert(&entry("other-thread", 3, "ok")).unwrap()); });
+        {
+            let _nested = transport_scope("envelope");
+            m.audit_insert(&entry("nested", 4, "ok")).unwrap();
+        }
+        m.audit_insert(&entry("inside-again", 5, "ok")).unwrap();
+    }
+    m.audit_insert(&entry("after", 6, "ok")).unwrap();
+    let seen = |id: &str| m.audit_transport(id).unwrap().unwrap();
+    assert_eq!(
+        ["before", "inside", "other-thread", "nested", "inside-again", "after"].map(seen),
+        ["envelope", "mcp", "envelope", "envelope", "mcp", "envelope"],
+    );
+}
+
+#[test]
+fn a_transport_scope_is_restored_when_the_scoped_code_panics_and_a_bad_name_changes_nothing() {
+    let m = Memory::open_in_memory().unwrap();
+    let panicked = std::panic::catch_unwind(|| {
+        let _scope = transport_scope("mcp");
+        panic!("tool failed");
+    });
+    assert!(panicked.is_err());
+    {
+        let _bad = transport_scope("carrier-pigeon");
+        m.audit_insert(&entry("bad-name", 1, "ok")).unwrap();
+    }
+    m.audit_insert(&entry("after-panic", 2, "ok")).unwrap();
+    assert_eq!(m.audit_transport("bad-name").unwrap().as_deref(), Some("envelope"));
+    assert_eq!(m.audit_transport("after-panic").unwrap().as_deref(), Some("envelope"));
+}
