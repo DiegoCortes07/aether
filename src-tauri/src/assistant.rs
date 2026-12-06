@@ -160,8 +160,10 @@ fn sensitive_key(key: &str) -> bool {
     SENSITIVE_KEYS.iter().any(|w| k.contains(&w.replace('-', "_"))) || k.ends_with("_key")
 }
 
+fn has_secret_prefix(token: &str) -> bool { SECRET_PREFIXES.iter().any(|(p, min)| token.starts_with(p) && token.len() >= *min) }
+
 fn looks_secret(token: &str) -> bool {
-    if SECRET_PREFIXES.iter().any(|(p, min)| token.starts_with(p) && token.len() >= *min) { return true; }
+    if has_secret_prefix(token) { return true; }
     let all = |extra: &[char]| token.chars().all(|c| c.is_ascii_alphanumeric() || extra.contains(&c));
     let has = |f: fn(&char) -> bool| token.chars().any(|c| f(&c));
     // Hash-like tokens, and AWS-style secrets (mixed case, digits, may contain '/' and '+').
@@ -212,7 +214,10 @@ fn mask_userinfo(text: &str) -> String {
     out
 }
 
-fn redact_token(tok: &str, sep_follows: bool, mask_next: &mut bool) -> String {
+/// A value is masked by a known credential format always, and by its shape unless `kept` (the caller vouched for the token).
+fn masks(value: &str, kept: bool) -> bool { has_secret_prefix(value) || (looks_secret(value) && !kept) }
+
+fn redact_token(tok: &str, sep_follows: bool, mask_next: &mut bool, keep: &dyn Fn(&str) -> bool) -> String {
     let lower = tok.to_ascii_lowercase();
     // `=`, `:`, `==`, `!=`: the operator between a name and its value, never masked itself.
     let only_sep = tok.chars().all(|c| matches!(c, ':' | '=' | '!')) && tok.chars().any(|c| c != '!');
@@ -234,11 +239,12 @@ fn redact_token(tok: &str, sep_follows: bool, mask_next: &mut bool) -> String {
             if value.is_empty() { *mask_next = true; return tok.into(); }
             return format!("{}{REDACTED}", &tok[..=i]);
         }
-        if looks_secret(value) { return format!("{}{REDACTED}", &tok[..=i]); }
+        // `source:id` (`pi:<id>`): `keep` judges the whole token, so only the forms it names pass; `key=<id>` does not.
+        if masks(value, keep(tok)) { return format!("{}{REDACTED}", &tok[..=i]); }
     }
     // A sensitive word counts as a key when a separator follows it (`"password": x`, `KEY = x`) or it is a flag (`--password x`).
     if sensitive_key(tok) && (sep_follows || tok.starts_with('-')) { *mask_next = true; return tok.into(); }
-    if looks_secret(tok) { REDACTED.into() } else { tok.into() }
+    if masks(tok, keep(tok)) { REDACTED.into() } else { tok.into() }
 }
 
 /// `key`, `e.key`, `event.key`: the key a keyboard handler compares, never a credential's name (`api_key`, `token`).
@@ -246,7 +252,12 @@ fn compares_a_key(name: &str) -> bool { name.rsplit('.').next().is_some_and(|las
 
 /// Masks credentials in free text. Conservative on purpose: long hash-like tokens (including 40-digit
 /// commit ids) are masked too, because a hash cannot be told apart from a key by shape alone.
-pub fn redact(input: &str) -> String {
+pub fn redact(input: &str) -> String { redact_keeping(input, &|_| false) }
+
+/// `redact`, except that a token `keep` accepts passes when only its shape (a long hash-like run) would mask it: the user's
+/// own words may name a session by id. `keep` receives the whole token, exactly as typed. It never lifts a known credential
+/// format (`SECRET_PREFIXES`), a sensitive `key=value` or a masked header.
+pub(crate) fn redact_keeping(input: &str, keep: &dyn Fn(&str) -> bool) -> String {
     let text = mask_userinfo(&strip_pem(input));
     let chars: Vec<char> = text.chars().collect();
     let n = chars.len();
@@ -264,14 +275,17 @@ pub fn redact(input: &str) -> String {
         // compared in code (`password == "hunter2"`) still masks.
         let compares = chars[j..].starts_with(&['=', '=']) || chars[j..].starts_with(&['!', '=']);
         let sets = j < n && (matches!(chars[j], ':' | '=') || compares) && !(compares && compares_a_key(&tok));
-        out.push_str(&redact_token(&tok, sets, &mut mask_next));
+        out.push_str(&redact_token(&tok, sets, &mut mask_next, keep));
     }
     out
 }
 
 /// One line, no control characters, no double quotes, redacted, capped by characters.
-pub(crate) fn clean(s: &str, max: usize) -> String {
-    let flat: String = redact(s).chars().map(|c| if c.is_control() { ' ' } else if c == '"' { '\'' } else { c }).collect();
+pub(crate) fn clean(s: &str, max: usize) -> String { clean_keeping(s, max, &|_| false) }
+
+/// `clean` with `redact_keeping`'s allowance.
+pub(crate) fn clean_keeping(s: &str, max: usize, keep: &dyn Fn(&str) -> bool) -> String {
+    let flat: String = redact_keeping(s, keep).chars().map(|c| if c.is_control() { ' ' } else if c == '"' { '\'' } else { c }).collect();
     let flat = flat.split_whitespace().collect::<Vec<_>>().join(" ");
     cap(&flat, max)
 }

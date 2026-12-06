@@ -1719,3 +1719,20 @@ fn the_stop_guard_still_comes_before_the_guardrails() {
     r.aether.native_turn(&input("lee", ""), &fake).unwrap();
     r.aether.stop.store(false, Ordering::SeqCst);
 }
+
+// S12: the native prompt goes through the same guest list as the envelope's.
+
+const KNOWN_ID: &str = "01a1b910-a52f-775d-a703-9001e112f69f";
+const OTHER_ID: &str = "99f0c2d4-5b6e-4c1a-8d3f-2a7e9b1c0d55";
+
+#[test]
+fn a_known_session_id_typed_by_the_user_reaches_the_native_prompt_and_an_unknown_one_does_not() {
+    let fake = Arc::new(Fake::new(|_, _, _| answer("listo")));
+    let (r, _envelope) = branch_rig(&[ENVELOPE_SAY], true, &fake);
+    *r.aether.transcript_roots.lock().unwrap() = Some(vec![r.folder.clone()]);
+    std::fs::write(r.folder.join(format!("{KNOWN_ID}.jsonl")), format!("{}\n{}\n", json!({"type":"session","id":KNOWN_ID}), json!({"type":"message","id":"entry","message":{"role":"user","content":"hola"}}))).unwrap();
+    r.aether.say(&format!("qué pasó en {KNOWN_ID} y en {OTHER_ID}")).unwrap();
+    assert_eq!(fake.runs.load(Ordering::SeqCst), 1, "the turn was native");
+    let prompt = fake.seen().prompt;
+    assert!(prompt.lines().any(|l| l == format!("User: qué pasó en {KNOWN_ID} y en [redacted]")), "{prompt}");
+}

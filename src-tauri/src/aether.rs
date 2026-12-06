@@ -11,7 +11,7 @@ use crate::assistant::actions::{launch, targets, Proposal, RawProposal};
 use crate::terminal::protocol::LaunchOptions;
 use crate::assistant::lookups::RawLookup;
 use crate::assistant::policy::{self, Danger, MAX_PHRASE};
-use crate::assistant::{clean, Assistant, AssistantError, INFERENCE_MARKER};
+use crate::assistant::{clean, clean_keeping, Assistant, AssistantError, INFERENCE_MARKER};
 use crate::monitor::Monitor;
 use crate::persistence::verify_receipts::{ReceiptFilter, ReceiptRow, INVALID_INPUT as RECEIPT_INVALID_INPUT};
 use crate::persistence::agent_digest::{AgentDigestRow, DigestFilter, COMMAND_CHARS, EXCERPT_CHARS, FILE_CHARS, INVALID_INPUT};
@@ -414,6 +414,7 @@ mod projects;
 mod snapshot;
 mod autonomy_tools;
 mod context;
+mod known_sessions;
 pub mod latency;
 #[cfg(test)]
 mod context_tests;
@@ -1058,23 +1059,25 @@ pub fn build_prompt(world: &str, history: &[(String, String)], user: &str, resul
 /// One step's prompt, the user's message and the user turns of its history kept up to `user_chars` characters
 /// (`user_chars` of the engine's budget).
 pub(crate) fn build_prompt_with(world: &str, history: &[(String, String)], user: &str, results: &str, last_step: bool, user_chars: usize) -> String {
-    build_prompt_sized(world, history, user, results, last_step, user_chars, context::TOOL_RESULTS_BYTES)
+    build_prompt_sized(world, history, user, results, last_step, user_chars, context::TOOL_RESULTS_BYTES, &known_sessions::Guests::none())
 }
 
 /// `build_prompt_with`, the tool results kept up to `results_bytes` (`context::results_budget` of the engine): the
 /// block must take what the turn decided to keep, or an engine of the large budget gets its results cut in the middle.
-fn build_prompt_sized(world: &str, history: &[(String, String)], user: &str, results: &str, last_step: bool, user_chars: usize, results_bytes: usize) -> String {
+/// `guests` names the session ids the user's own text may carry unmasked (`known_sessions`); the assistant turns and every other part keep `clean`.
+#[allow(clippy::too_many_arguments)]
+fn build_prompt_sized(world: &str, history: &[(String, String)], user: &str, results: &str, last_step: bool, user_chars: usize, results_bytes: usize, guests: &known_sessions::Guests) -> String {
     // A user request already admitted at the engine's limit must survive a follow-up turn intact.
     // Assistant/tool summaries keep their smaller bound; history is still limited to HISTORY_TURNS.
     let recent = &history[history.len().saturating_sub(HISTORY_TURNS)..];
     let hist: String = recent.iter().map(|(role, text)| {
         let limit = if role == "user" { user_chars } else { TURN_CHARS };
-        format!("{}: {}\n", clean(role, 32), clean(text, limit))
+        format!("{}: {}\n", clean(role, 32), if role == "user" { clean_keeping(text, limit, &|t| guests.keeps(t)) } else { clean(text, limit) })
     }).collect();
     let tail = if last_step { "These are all the tool steps you get. Reply now with \"say\" and no calls.\n" } else { "" };
     format!(
         "{}<history>\n{}</history>\n<world>\n{}\n</world>\n<tool_results>\n{}</tool_results>\n{}{tail}",
-        stable_prompt_prefix(), block(&hist, "history"), block(world, "world"), context::tool_text(results, results_bytes), user_section(user, user_chars),
+        stable_prompt_prefix(), block(&hist, "history"), block(world, "world"), context::tool_text(results, results_bytes), user_section(user, user_chars, guests),
     )
 }
 
@@ -1096,6 +1099,7 @@ pub(crate) fn fit_prompt(
     limit: usize,
     suffix: &str,
     digest: &str,
+    guests: &known_sessions::Guests,
 ) -> (String, usize) {
     const NOTICE: &str = "[tool results omitted due to context limit]\n";
     let recent = &history[history.len().saturating_sub(HISTORY_TURNS)..];
@@ -1110,7 +1114,7 @@ pub(crate) fn fit_prompt(
         if text.len() <= context::results_budget(limit) || results.len() <= 1 {
             let mut prompt = format!(
                 "{}{suffix}",
-                build_prompt_sized(active_world, active_hist, user, &text, last, user_limit, context::results_budget(limit)),
+                build_prompt_sized(active_world, active_hist, user, &text, last, user_limit, context::results_budget(limit), guests),
             );
             if prompt.len() <= limit {
                 if prompt.len().saturating_add(digest.len()) <= limit { prompt.push_str(digest); }
@@ -1140,7 +1144,7 @@ pub(crate) fn fit_prompt(
     };
     let active_world = world_buf.as_deref().unwrap_or(world);
     let active_hist = &recent[hist_skip..];
-    let base = build_prompt_with(active_world, active_hist, user, NOTICE, true, user_limit).len() + suffix.len();
+    let base = build_prompt_sized(active_world, active_hist, user, NOTICE, true, user_limit, context::TOOL_RESULTS_BYTES, guests).len() + suffix.len();
     (prompt, base)
 }
 
@@ -1309,13 +1313,13 @@ fn announces_launch(text: &str) -> bool {
 /// of more lines goes in a `<message>` block that keeps them (fix-paste-and-terminal-keys: a pasted text reached the model
 /// on one line): masked as `clean` masks (`redact`), every other control character but the tab dropped, its closing tag
 /// escaped (`block`), cut at `max` characters as `clean` cuts.
-fn user_section(user: &str, max: usize) -> String {
+fn user_section(user: &str, max: usize, guests: &known_sessions::Guests) -> String {
     let text = user.replace("\r\n", "\n").replace('\r', "\n");
     let text = text.trim();
     if !text.contains('\n') {
-        return format!("User: {}\n", clean(text, max));
+        return format!("User: {}\n", clean_keeping(text, max, &|t| guests.keeps(t)));
     }
-    let kept: String = crate::assistant::redact(text).chars().filter(|c| matches!(c, '\n' | '\t') || !c.is_control()).collect();
+    let kept: String = crate::assistant::redact_keeping(text, &|t| guests.keeps(t)).chars().filter(|c| matches!(c, '\n' | '\t') || !c.is_control()).collect();
     let kept = if kept.chars().count() <= max { kept } else { format!("{}…", kept.chars().take(max.saturating_sub(1)).collect::<String>()) };
     format!("User:\n<message>\n{}\n</message>\n", block(&kept, "message"))
 }
@@ -2500,10 +2504,12 @@ impl Aether {
                 results.push("[0] That is what Radar read before your first step: answer from it, and ask in calls only for what it does not hold.\n".into());
             }
         }
+        // The session ids the user's own words may name unmasked: looked up at most once for the whole turn.
+        let guests = self.guests();
         // The setting `native_tools` (off by default): the model calls the tools itself over the MCP bridge instead of writing
         // them in the envelope. `None` goes on to the loop below exactly as it always did.
         if self.native_applies(delegation_only, continuing, typed_research, synthesis_only) {
-            let turn = native_turn::NativeTurn { user, user_limit, history, session_id, engine, profile, world: &world, digest: &digest, cut: &cut, deep, terminals: &snapshot.terminals, results: &results, omitted, shortened, research: typed_research.filter(|_| !seeded && results.is_empty()), sources: &mut sources };
+            let turn = native_turn::NativeTurn { user, user_limit, history, session_id, engine, profile, world: &world, digest: &digest, cut: &cut, deep, terminals: &snapshot.terminals, results: &results, omitted, shortened, research: typed_research.filter(|_| !seeded && results.is_empty()), sources: &mut sources, guests: &guests };
             if let Some(done) = self.native_branch(turn) { return done; }
         }
         for step in 1..=max_steps {
@@ -2540,7 +2546,7 @@ impl Aether {
             let suffix = format!("{cut}{live_test}{pipelines}{github}{mcp}{plan}{autonomy}{progress}{nudge}{chain}{depth}");
             let (mut prompt, base) = fit_prompt(
                 &world, history, user, &mut results, &mut omitted, &mut shortened, last, user_limit,
-                limit.saturating_sub(research_tool.len()), &suffix, &digest,
+                limit.saturating_sub(research_tool.len()), &suffix, &digest, &guests,
             );
             // Reserve the exact bytes above; insert at the trusted boundary, not after the user.
             if !research_tool.is_empty() { prompt.insert_str(stable_prompt_prefix().len(), research_tool); }

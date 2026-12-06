@@ -7633,3 +7633,164 @@ fn t8_handoff_refuses_multiple_hard_links() {
     assert_eq!(r.memory.audit_list(100).len(), audits);
     u1_passive(&r);
 }
+
+// S12: the ids of the sessions Aether knows pass redaction in the user's own words; nothing else does.
+
+const KNOWN_ID: &str = "01a1b910-a52f-775d-a703-9001e112f69f";
+const OTHER_ID: &str = "99f0c2d4-5b6e-4c1a-8d3f-2a7e9b1c0d55";
+
+fn known_pi_session(r: &Rig, id: &str) {
+    std::fs::write(r.folder.join(format!("{id}.jsonl")), format!("{}\n{}\n", serde_json::json!({"type":"session","id":id}), serde_json::json!({"type":"message","id":"entry","message":{"role":"user","content":"hola"}}))).unwrap();
+}
+
+/// The `User:` line of the first prompt the provider got for `question`.
+fn user_line_for(r: &Rig, question: &str) -> String {
+    r.aether.say(question).unwrap();
+    let prompt = r.prompts().first().cloned().expect("the provider was asked");
+    prompt.lines().find(|l| l.starts_with("User: ")).expect("a User line").to_owned()
+}
+
+#[test]
+fn a_known_pi_session_id_typed_by_the_user_reaches_the_envelope_prompt_intact() {
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    known_pi_session(&r, KNOWN_ID);
+    assert_eq!(user_line_for(&r, &format!("qué pasó en {KNOWN_ID}")), format!("User: qué pasó en {KNOWN_ID}"));
+}
+
+#[test]
+fn a_known_id_in_a_multiline_message_survives_too() {
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    known_pi_session(&r, KNOWN_ID);
+    r.aether.say(&format!("mira esta sesión:\n{KNOWN_ID}\ngracias")).unwrap();
+    assert!(r.prompts()[0].contains(&format!("<message>\nmira esta sesión:\n{KNOWN_ID}\ngracias\n</message>")), "{}", r.prompts()[0]);
+}
+
+#[test]
+fn a_known_id_in_a_history_user_turn_keeps_its_id() {
+    let r = rig(&[r#"{"say":"uno"}"#, r#"{"say":"dos"}"#], none());
+    known_pi_session(&r, KNOWN_ID);
+    r.aether.say(&format!("lee {KNOWN_ID}")).unwrap();
+    r.aether.say("¿y qué más?").unwrap();
+    let second = r.prompts().last().cloned().unwrap();
+    assert!(second.lines().any(|l| l == format!("user: lee {KNOWN_ID}")), "{second}");
+}
+
+#[test]
+fn an_unknown_uuid_stays_redacted() {
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    known_pi_session(&r, KNOWN_ID);
+    assert_eq!(user_line_for(&r, &format!("qué pasó en {OTHER_ID}")), "User: qué pasó en [redacted]");
+}
+
+#[test]
+fn a_prefix_or_a_suffix_of_a_known_id_stays_redacted() {
+    let r = rig(&[r#"{"say":"ok"}"#, r#"{"say":"ok"}"#, r#"{"say":"ok"}"#], none());
+    known_pi_session(&r, KNOWN_ID);
+    // All three still have the shape that masks (32+ characters): none is the id itself.
+    let longer = format!("{KNOWN_ID}ab");
+    let prefixed = format!("ab{KNOWN_ID}");
+    for (n, token) in [&longer, &prefixed].into_iter().enumerate() {
+        r.aether.say(&format!("lee {token}")).unwrap();
+        let prompt = r.prompts()[n].clone();
+        assert!(prompt.lines().any(|l| l == "User: lee [redacted]"), "{token}: {prompt}");
+    }
+    r.aether.say(&format!("lee {}", &KNOWN_ID[..35])).unwrap();
+    assert!(r.prompts()[2].lines().any(|l| l == "User: lee [redacted]"), "a cut of the id never passes: {}", r.prompts()[2]);
+}
+
+#[test]
+fn the_source_form_of_a_known_id_keeps_the_id() {
+    let r = rig(&[r#"{"say":"ok"}"#, r#"{"say":"ok"}"#], none());
+    known_pi_session(&r, KNOWN_ID);
+    assert_eq!(user_line_for(&r, &format!("lee pi:{KNOWN_ID}")), format!("User: lee pi:{KNOWN_ID}"));
+    // A source spelled any other way, or the id behind a key, is not the form.
+    r.aether.say(&format!("lee zz:{KNOWN_ID} y session={KNOWN_ID}")).unwrap();
+    assert!(r.prompts()[1].lines().any(|l| l == "User: lee zz:[redacted] y session=[redacted]"), "{}", r.prompts()[1]);
+}
+
+#[test]
+fn the_id_of_a_hidden_agent_stays_redacted() {
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    known_pi_session(&r, KNOWN_ID);
+    r.memory.hide_agent(KNOWN_ID, 5).unwrap();
+    assert_eq!(user_line_for(&r, &format!("lee {KNOWN_ID}")), "User: lee [redacted]");
+}
+
+#[test]
+fn the_id_of_a_live_event_session_passes_and_a_hidden_one_does_not() {
+    let r = rig_with_sessions(&[KNOWN_ID, OTHER_ID]);
+    r.memory.hide_agent(OTHER_ID, 5).unwrap();
+    assert_eq!(user_line_for(&r, &format!("lee {KNOWN_ID} y {OTHER_ID}")), format!("User: lee {KNOWN_ID} y [redacted]"));
+}
+
+#[test]
+fn a_secret_shaped_token_stays_redacted_even_when_a_session_has_that_id() {
+    let secrets = ["sk-abcdefghijklmnopqrstuvwxyz0123456789", "a3f5c9d1e7b24680a3f5c9d1e7b2468012345678", "AKIAIOSFODNN7EXAMPLE0123456789ab"];
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    // A session whose id is a credential format (sk-…, AKIA…) is still masked; the 40-hex token has no session behind it.
+    // Both rules (known credential format, unknown hash) hold in the one line.
+    for s in [secrets[0], secrets[2]] { known_pi_session(&r, s); }
+    r.aether.say(&format!("tengo {} y {} y {}", secrets[0], secrets[1], secrets[2])).unwrap();
+    let prompt = r.prompts()[0].clone();
+    let line = prompt.lines().find(|l| l.starts_with("User: ")).unwrap();
+    assert_eq!(line, "User: tengo [redacted] y [redacted] y [redacted]");
+}
+
+#[test]
+fn the_other_redaction_sites_keep_masking_a_known_id() {
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    known_pi_session(&r, KNOWN_ID);
+    assert_eq!(crate::assistant::redact(&format!("lee {KNOWN_ID}")), "lee [redacted]");
+    assert_eq!(clean(&format!("lee {KNOWN_ID}"), 200), "lee [redacted]");
+    assert_eq!(build_prompt("", &[("assistant".into(), format!("vi {KNOWN_ID}"))], "hola", "", false).matches(KNOWN_ID).count(), 0);
+}
+
+#[test]
+fn the_id_of_a_native_store_session_passes() {
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    retained_fixture(&r, "codex", false, "texto");
+    let id = "11111111-aaaa-4aaa-8aaa-111111111111";
+    assert_eq!(user_line_for(&r, &format!("lee {id}")), format!("User: lee {id}"));
+}
+
+#[test]
+fn a_known_id_next_to_a_key_or_a_secret_word_or_a_secret_stays_masked() {
+    let h40 = "a3f5c9d1e7b24680a3f5c9d1e7b2468012345678";
+    let r = rig(&vec![r#"{"say":"ok"}"#; 7], none());
+    known_pi_session(&r, KNOWN_ID);
+    // The id behind a key or a secret word, or fused with a secret, is not a bare id: the whole token masks (a secret value masks alone).
+    let cases = [
+        (format!("id={KNOWN_ID}"), "User: id=[redacted]"), (format!("secret:{KNOWN_ID}"), "User: secret:[redacted]"),
+        (format!("token: {KNOWN_ID}"), "User: token: [redacted]"), (format!("{KNOWN_ID}={h40}"), format!("User: {KNOWN_ID}=[redacted]").leak()),
+        (format!("{KNOWN_ID}{h40}"), "User: [redacted]"), (format!("PI:{KNOWN_ID}"), "User: PI:[redacted]"),
+    ];
+    for (n, (text, expected)) in cases.iter().enumerate() {
+        r.aether.say(text).unwrap();
+        let line = r.prompts()[n].lines().find(|l| l.starts_with("User: ")).unwrap().to_owned();
+        assert_eq!(line, *expected, "{text}");
+    }
+}
+
+#[test]
+fn a_known_id_beside_a_secret_lets_only_the_id_through_and_capitals_pass_unchanged() {
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    known_pi_session(&r, KNOWN_ID);
+    let upper = KNOWN_ID.to_ascii_uppercase();
+    assert_eq!(user_line_for(&r, &format!("{KNOWN_ID},sk-abcdefghijklmnopqrstuvwxyz0123456789")), format!("User: {KNOWN_ID},[redacted]"));
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    known_pi_session(&r, KNOWN_ID);
+    assert_eq!(user_line_for(&r, &format!("lee {upper}")), format!("User: lee {upper}"));
+}
+
+#[test]
+fn one_known_session_build_finds_every_one_of_150_claude_sessions() {
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    let dir = r.folder.join("native-claude").join("project");
+    std::fs::create_dir_all(&dir).unwrap();
+    let ids: Vec<String> = (0..150).map(|n| format!("{n:08x}-aaaa-4aaa-8aaa-111111111111")).collect();
+    for id in &ids { std::fs::write(dir.join(format!("{id}.jsonl")), format!("{}\n", serde_json::json!({"type":"user","id":"e","message":{"role":"user","content":"hola"}}))).unwrap(); }
+    let guests = r.aether.guests();
+    let missing: Vec<&String> = ids.iter().filter(|id| !guests.keeps(id)).collect();
+    assert!(missing.is_empty(), "{} of 150 missing, first {:?}", missing.len(), missing.first());
+}
+

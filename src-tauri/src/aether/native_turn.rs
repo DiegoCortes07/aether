@@ -493,6 +493,8 @@ pub(super) struct NativeTurn<'a> {
     /// The typed request, when the envelope would offer the research intent on this turn (nothing prefetched).
     pub research: Option<&'a str>,
     pub sources: &'a mut response::Sources,
+    /// The turn's guest list: the ids of known sessions the user's own words may carry (`known_sessions`).
+    pub guests: &'a super::known_sessions::Guests<'a>,
 }
 
 impl Aether {
@@ -593,7 +595,7 @@ impl Aether {
         // Only the engine's own prefetch data line says «no functions»; it is swapped as an element, never inside a text.
         for line in results.iter_mut().filter(|r| r.as_str() == super::PREFETCH_DATA_LINE) { *line = NATIVE_DATA_LINE.to_owned(); }
         let limit = t.engine.input_limit(None);
-        let (prompt, _) = super::fit_prompt(t.world, t.history, t.user, &mut results, &mut omitted, &mut shortened, false, t.user_limit, limit, &suffix, t.digest);
+        let (prompt, _) = super::fit_prompt(t.world, t.history, t.user, &mut results, &mut omitted, &mut shortened, false, t.user_limit, limit, &suffix, t.digest, t.guests);
         // The rules travel as the system prompt (`native_tools::turn_rules`), so the stable prefix leaves the message.
         let message = prompt.strip_prefix(super::stable_prompt_prefix())?;
         let mut sources = std::mem::take(t.sources);
