@@ -1870,3 +1870,27 @@ fn an_engine_whose_budget_counts_model_turns_gets_no_note_at_any_call() {
         assert!(out.iter().all(|text| !text.contains("[AETHER: ")), "{engine}: the host cannot know its turns, so it says nothing");
     }
 }
+
+#[test]
+fn the_native_host_tallies_the_calls_it_skipped_by_reason() {
+    let r = rig(true);
+    claude_session(&r, MAIN, None, 8);
+    assert_eq!(r.aether.take_skips(), SkipTally::default());
+    let ghost = json!({"source": "claude", "sessionId": "ghost-session", "view": "index"});
+    run_calls(&r, vec![
+        ("session_read", text_at(MAIN, None, 0)), ("session_read", text_at(MAIN, None, 1)), ("session_read", text_at(MAIN, None, 2)),
+        ("session_read", text_at(MAIN, None, 3)), ("session_read", text_at(MAIN, None, 4)),
+        ("session_read", ghost.clone()), ("session_read", ghost),
+    ]);
+    assert_eq!(r.aether.take_skips(), SkipTally { page_brake: 2, missing_session: 1, already_read: 0, failed_git: 0 });
+}
+
+#[test]
+fn the_tool_start_of_a_native_read_carries_the_reading_shape_and_never_the_id() {
+    let r = rig(true);
+    claude_session(&r, MAIN, None, 8);
+    run_calls(&r, vec![("session_read", text_at(MAIN, None, 2)), ("session_list", json!({"source": "claude", "query": "palabra", "limit": 5}))]);
+    let starts: Vec<String> = r.events().iter().filter_map(|e| if let AetherEvent::ToolStart { tool, summary } = e { Some(format!("{tool}: {summary}")) } else { None }).collect();
+    let tag = &crate::assistant::fnv_hex(MAIN)[..6];
+    assert_eq!(starts, [format!("session_read: claude #{tag} at=2"), "session_list: claude limit=5 query".to_owned()]);
+}

@@ -518,6 +518,10 @@ little of the transport; s2 and s8 are time-dependent and never fully correct; n
   opened (the model read the tool's description and chose not to call it). It is also twice as slow and uses 2.2 times
   the input tokens. Nothing was executed on either side.
 
+### Trace fields: how sessions were read (T17, S16)
+
+Runs made after T17 add one field to each answer record, `sessionReads`, computed from the `toolStart` events of the trace plus a per-turn tally of skipped calls; the older records (T9 to T12 folders) do not have it, and no existing field changed. The `toolStart.summary` of `session_read` and `session_list` now says the reading shape and never content: `<source> #<6 hex of the id's hash> <index|query|text|tail|cursor|at=N> [kinds=a,b] [pageChars=N] [fromTs] [toTs]` and `<source> [skip=N] [limit=N] [cursor] [query] [folder] [sinceHoursAgo=N]` (filters by name, never their values; the id and the query words never appear). `sessionReads` holds `readsByMode`, `sessions` and `sessionTags` (distinct tags), `maxPagesOfOneSession` (plain pages: text, tail, cursor, at), `listCalls`, `listCallsWithFilter` and `skips` (`pageBrake`, `missingSession`, `alreadyRead`, `failedGit`). A skipped call starts no tool, so the skips come from a counter the engine keeps (`Aether::take_skips`, read around the turn), not from the events; the counter changes no prompt, result or event.
+
 # T12 re-run (after the guardrails) (odd/tasks/aether-mcp-native.md T12, S6, S7)
 
 Same battery (`docs/perf/aether-native-battery.json`, 15 questions), same mode (`AETHER_EVAL_NATIVE=1`, 2 runs per side, 60 answers per engine), same rig, setup and invocation as the T10 section above, measured on HEAD 5b8aa53

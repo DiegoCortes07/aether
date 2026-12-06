@@ -525,6 +525,8 @@ pub struct Aether {
     launch_ack: Mutex<dispatch::effective::AckSource>,
     /// The model's tool call that is running now, until its result or its question (`waiting_row`).
     call_in_flight: Mutex<Option<String>>,
+    /// What the envelope loop and the native host skipped, by reason (`SkipTally`).
+    skips: Mutex<SkipTally>,
     /// Why a launch dropped what its request chose (an unknown model, an effort the model does not take), for the
     /// choice it opens instead of refusing (`launch_selection::View::note`).
     launch_note: Mutex<Option<String>>,
@@ -1505,8 +1507,58 @@ const HINT_ARGS: [&str; 12] = ["target", "mission", "session", "sessionId", "pat
 /// (`clean` redacts credentials) and short; empty when it has none.
 fn call_hint(call: &Call) -> String {
     if matches!(call.tool.as_str(), "mission_handoff" | research::TOOL | research::INTENT) { return String::new(); }
+    if let Some(shape) = session_hint(call) { return clean(&shape, 60); }
     HINT_ARGS.iter().map(|key| call.text(key)).find(|value| !value.is_empty()).map(|value| clean(&value, 60)).unwrap_or_default()
 }
+
+/// How a `session_read` or `session_list` reads, never what it holds (T17, S16): the live row and the eval trace keep it.
+/// `session_read`: source, `#` and six hex of the session id's hash (the id itself is redacted by `clean`, and this tag
+/// still tells reads of one session from another), the mode (`index`, `query`, `tail`, `cursor`, `at=N`, `text`), the
+/// `kinds` names, `pageChars`, and whether `fromTs`/`toTs` are set. `session_list`: source, `skip`, `limit`, `cursor`
+/// and the filters set by name (`query`, `folder`, `sinceHoursAgo=N`), never their values. `None`: any other tool.
+fn session_hint(call: &Call) -> Option<String> {
+    let args = &call.args;
+    let present = |key: &str| args.get(key).is_some_and(|v| !v.is_null());
+    let text_set = |key: &str| args.get(key).and_then(|v| v.as_str()).is_some_and(|s| !s.trim().is_empty());
+    let number = |key: &str| args.get(key).and_then(|v| v.as_u64());
+    let name_ok = |s: &str, max: usize| !s.is_empty() && s.len() <= max && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    let source = Aether::asked_source(call).ok().filter(|s| name_ok(s, 16)).unwrap_or("?");
+    let mut parts = vec![source.to_owned()];
+    match call.tool.as_str() {
+        "session_read" => {
+            let id = read_progress::bare_session_id(&call.text("sessionId")).trim().to_lowercase();
+            if !id.is_empty() { parts.push(format!("#{}", &crate::assistant::fnv_hex(&id)[..6])); }
+            if args["view"] == "index" { parts.push("index".into()); }
+            else if text_set("query") { parts.push("query".into()); }
+            else if args["tail"] == true { parts.push("tail".into()); }
+            else if present("cursor") { parts.push("cursor".into()); }
+            else if let Some(at) = number("at") { parts.push(format!("at={at}")); }
+            else { parts.push("text".into()); }
+            let kinds: Vec<&str> = match args.get("kinds") {
+                Some(serde_json::Value::Array(list)) => list.iter().filter_map(|k| k.as_str()).collect(),
+                Some(serde_json::Value::String(list)) => list.split(',').map(str::trim).collect(),
+                _ => Vec::new(),
+            };
+            let kinds: Vec<&str> = kinds.into_iter().filter(|k| name_ok(k, 16) && !k.contains('-')).take(4).collect();
+            if !kinds.is_empty() { parts.push(format!("kinds={}", kinds.join(","))); }
+            if let Some(chars) = number("pageChars") { parts.push(format!("pageChars={chars}")); }
+            for key in ["fromTs", "toTs"] { if present(key) { parts.push(key.into()); } }
+        }
+        "session_list" => {
+            for key in ["skip", "limit"] { if let Some(n) = number(key) { parts.push(format!("{key}={n}")); } }
+            if present("cursor") { parts.push("cursor".into()); }
+            for key in ["query", "folder"] { if text_set(key) { parts.push(key.into()); } }
+            if let Some(hours) = number("sinceHoursAgo") { parts.push(format!("sinceHoursAgo={hours}")); }
+        }
+        _ => return None,
+    }
+    Some(parts.join(" "))
+}
+
+/// The calls a turn skipped without running them, by reason (T17, S16): the eval reads it to judge the page brake. Counts
+/// only; no prompt, result or event changes. It accumulates across turns: the reader takes it with `take_skips`.
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SkipTally { pub page_brake: u32, pub missing_session: u32, pub already_read: u32, pub failed_git: u32 }
 
 /// True when the end of a terminal looks like the agent is asking the user something (a trust or
 /// permission question): typing a task there would answer it instead.
@@ -1561,7 +1613,7 @@ impl Aether {
         let roots = Arc::new(Mutex::new(None));
         let snapshot = snapshot::Snapshot::new(assistant.clone(), roots.clone());
         let project_state = project_state::ProjectState::new(assistant.clone(), runner.clone());
-        let engine = Arc::new(Self { me: OnceLock::new(), snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, github_ci: github_ci::GithubCi::new(), mcp: mcp_tools::State::default(), task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), prefetch: AtomicBool::new(!cfg!(test)), turn_edits: AtomicBool::new(false), user_cut: AtomicUsize::new(0), code_target: Mutex::new(None), read_cursors: Default::default(), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), backlog: Mutex::new(None), live_tasks: Mutex::new(Vec::new()), ledger: open_question::Ledger::default(), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), thread: thread::State::default(), memory_client: Mutex::new(None), #[cfg(test)] web_search_fake: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), mission_stops: Default::default(), mission_deliveries: Mutex::new(HashMap::new()), scheduled: deferred_integrate::Schedules::default(), pipelines: pipeline::State::default(), background: background::Jobs::default(), integrators: resolve::Integrators::default(), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), launch_ack: Mutex::new(Arc::new(dispatch::effective::system_ack)), call_in_flight: Mutex::new(None), launch_note: Mutex::new(None), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None), #[cfg(test)] native_runner_for: Mutex::new(None) });
+        let engine = Arc::new(Self { me: OnceLock::new(), snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, github_ci: github_ci::GithubCi::new(), mcp: mcp_tools::State::default(), task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), prefetch: AtomicBool::new(!cfg!(test)), turn_edits: AtomicBool::new(false), user_cut: AtomicUsize::new(0), code_target: Mutex::new(None), read_cursors: Default::default(), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), backlog: Mutex::new(None), live_tasks: Mutex::new(Vec::new()), ledger: open_question::Ledger::default(), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), thread: thread::State::default(), memory_client: Mutex::new(None), #[cfg(test)] web_search_fake: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), mission_stops: Default::default(), mission_deliveries: Mutex::new(HashMap::new()), scheduled: deferred_integrate::Schedules::default(), pipelines: pipeline::State::default(), background: background::Jobs::default(), integrators: resolve::Integrators::default(), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), launch_ack: Mutex::new(Arc::new(dispatch::effective::system_ack)), call_in_flight: Mutex::new(None), skips: Mutex::new(SkipTally::default()), launch_note: Mutex::new(None), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None), #[cfg(test)] native_runner_for: Mutex::new(None) });
         // C4 S8: a pipeline that had a step in flight when the app stopped is paused; nothing is launched by loading it.
         engine.recover_pipelines();
         engine
@@ -2750,21 +2802,24 @@ impl Aether {
             let mut read_consumed = false;
             for (i, call) in reply.calls.iter().take(MAX_CALLS_PER_STEP).enumerate() {
                 if self.stop.load(Ordering::SeqCst) { return Ok(finish(&self.stopped(&sources, omitted, shortened, "Me detuve.", "cancelado"))); }
-                if reads.already_read(call) { continue; }
+                if reads.already_read(call) { self.skipped(|t| t.already_read += 1); continue; }
                 // The same failure again would cost a whole step to say the same: the model is told, the call is not run.
                 if let Some(why) = failed_git.blocked(call) {
                     results.push(format!("[{step}.{}] {} -> not run: git already failed in this folder this turn ({why}). Do not repeat it: ask something else or answer with what you have.\n", i + 1, clean(&call.tool, 30)));
                     git_skipped = true;
+                    self.skipped(|t| t.failed_git += 1);
                     continue;
                 }
                 if let Some(id) = missing_sessions.blocked(call) {
                     results.push(format!("[{step}.{}] {}\n", i + 1, missing_sessions::not_run(&clean(&id, 80))));
                     session_skipped = true;
+                    self.skipped(|t| t.missing_session += 1);
                     continue;
                 }
                 if let Some(id) = page_brake.blocked(call) {
                     results.push(format!("[{step}.{}] {}\n", i + 1, page_brake::not_run(&clean(&id, 80))));
                     brake_skipped = true;
+                    self.skipped(|t| t.page_brake += 1);
                     continue;
                 }
                 new_calls = true;
@@ -3415,6 +3470,12 @@ impl Aether {
 
     /// Runs one tool call through the existing gates.
     #[cfg(test)]
+    /// Counts one skipped call (`SkipTally`).
+    fn skipped(&self, count: impl FnOnce(&mut SkipTally)) { count(&mut self.skips.lock().unwrap_or_else(|e| e.into_inner())); }
+
+    /// The skips counted since the last call, emptied (the eval harness reads it after a turn).
+    pub(crate) fn take_skips(&self) -> SkipTally { std::mem::take(&mut *self.skips.lock().unwrap_or_else(|e| e.into_inner())) }
+
     fn run_tool(&self, call: &Call, budget: usize) -> ToolOutcome { self.run_tool_recorded(call, budget, None) }
 
     fn catalog_tool(name: &str) -> Option<&'static str> {

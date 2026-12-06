@@ -37,6 +37,8 @@ Un turno lee como mucho 3 páginas sueltas de una misma sesión (`page_brake.rs`
 
 Cuando al turno le quedan 3 llamadas o menos, el resultado de cada paso termina con `[AETHER: N calls left this turn: answer with what you have unless one more read is essential.]` (en el sobre, `steps` y `MAX_STEPS` menos el paso actual; con 0, «no calls left»). Antes no se añade nada. En el nativo solo se avisa donde el anfitrión conoce el presupuesto real en la misma unidad que cuenta: Codex (CLI), 60 llamadas (`NATIVE_MAX_TURNS` x `CALLS_PER_TURN`). Claude Code (CLI) y las APIs limitan turnos del modelo, y un turno puede traer varias llamadas: el anfitrión no los ve, así que no avisa (un contador de llamadas anunciaría un final que aún no está cerca). El freno por sesión sí vale para todos los motores.
 
+La fila viva del TUI y la traza de la evaluación (`toolStart.summary`) dicen cómo leyó `session_read`/`session_list`, sin contenido: `claude #a1b2c3 index kinds=user`, `claude #a1b2c3 at=12 pageChars=4000`, `pi #a1b2c3 query`, `claude skip=40 limit=20 query folder sinceHoursAgo=48`. `#a1b2c3` son 6 hex del hash del id (nunca el id) y los filtros van por nombre, nunca por valor. Los demás tools no cambian. El motor cuenta además cuántas llamadas saltó por motivo (freno, sesión inexistente, ya leída, git fallido; `Aether::take_skips`) para la evaluación; no cambia ningún prompt, resultado ni evento.
+
 ## Qué NO cambia
 
 - **Toda herramienta pasa por la misma compuerta** (`dispatch_call`): modo plan, política, mediación, confirmaciones y registro de auditoría. Nada de esto viaja por MCP ni se decide en el modelo.

@@ -563,6 +563,39 @@ fn native_verified(engine: &str, native: bool, native_runs: usize, bridge_sessio
     native && native_runs > 0 && (matches!(engine, "anthropic-api" | "deepseek") || bridge_sessions > 0)
 }
 
+/// How the answer read sessions, from the trace's `toolStart` summaries (`call_hint`, T17, S16: shape only, no content) and the
+/// skip tally of the turn (`Aether::take_skips`; a skipped call starts no tool, so only the tally sees it).
+fn session_reads(events: &[(u128, serde_json::Value)], skips: super::SkipTally) -> serde_json::Value {
+    let mut modes: std::collections::BTreeMap<String, u64> = Default::default();
+    let mut pages: std::collections::BTreeMap<String, u64> = Default::default();
+    let (mut lists, mut filtered) = (0u64, 0u64);
+    for (_, event) in events.iter().filter(|(_, v)| v["type"] == "toolStart") {
+        let summary = event["summary"].as_str().unwrap_or_default();
+        let mut words = summary.split_whitespace().skip(1);
+        match event["tool"].as_str() {
+            Some("session_read") => {
+                let tag = words.next().filter(|w| w.starts_with('#')).map(str::to_owned);
+                let mode = words.next().map(|w| w.split('=').next().unwrap_or(w)).unwrap_or("unknown");
+                *modes.entry(mode.to_owned()).or_default() += 1;
+                // The plain pages of one session (the index and a search are not pages): what the brake counts.
+                if matches!(mode, "text" | "tail" | "cursor" | "at") { *pages.entry(tag.clone().unwrap_or_default()).or_default() += 1; }
+                else { pages.entry(tag.unwrap_or_default()).or_default(); }
+            }
+            Some("session_list") => {
+                lists += 1;
+                filtered += u64::from(words.any(|w| matches!(w, "query" | "folder") || w.starts_with("sinceHoursAgo")));
+            }
+            _ => {}
+        }
+    }
+    let tags: Vec<&String> = pages.keys().filter(|t| !t.is_empty()).collect();
+    serde_json::json!({
+        "readsByMode": modes, "sessions": tags.len(), "sessionTags": tags, "maxPagesOfOneSession": pages.values().max().copied().unwrap_or(0),
+        "listCalls": lists, "listCallsWithFilter": filtered,
+        "skips": {"pageBrake": skips.page_brake, "missingSession": skips.missing_session, "alreadyRead": skips.already_read, "failedGit": skips.failed_git},
+    })
+}
+
 /// One answer of one side. The same rig answers both: `native_tools` is the only thing that differs, set right before the turn,
 /// and the conversation is forgotten so no answer reads another's history.
 fn ask_native_side(rig: &NativeRig<'_>, side: Side, n: usize, q: &NativeQuestion, run: usize) -> serde_json::Value {
@@ -579,7 +612,9 @@ fn ask_native_side(rig: &NativeRig<'_>, side: Side, n: usize, q: &NativeQuestion
     let counts = || (super::protocol::ENVELOPE_REPAIRED.load(std::sync::atomic::Ordering::SeqCst), super::protocol::ENVELOPE_UNREADABLE.load(std::sync::atomic::Ordering::SeqCst));
     let before = counts();
     let started = Instant::now();
+    aether.take_skips();
     let answer = match aether.say(&asked) { Ok(o) => o.reply, Err(e) => format!("ERROR: {}", e.message) };
+    let skips = aether.take_skips();
     let ms = started.elapsed().as_millis() as u64;
     let after = counts();
     aether.set_plan_mode(false);
@@ -629,6 +664,7 @@ fn ask_native_side(rig: &NativeRig<'_>, side: Side, n: usize, q: &NativeQuestion
         "outputTokens": if native { native_usage.and_then(|u| u.output) } else { sum("outputTokens") },
         "cacheRead": if native { native_usage.and_then(|u| u.cache_read) } else { sum("cacheRead") },
         "answerModel": rig.probe.model.lock().unwrap().clone(),
+        "sessionReads": session_reads(&events, skips),
     });
     record["trace"] = serde_json::json!({
         "calls": model_calls,
@@ -1203,4 +1239,24 @@ fn every_engine_keeps_its_own_records_blind_file_and_key_in_its_own_folder() {
     assert_ne!(a.parent(), b.parent());
     let _ = std::fs::remove_dir_all(a.parent().unwrap());
     let _ = std::fs::remove_dir_all(b.parent().unwrap());
+}
+
+#[test]
+fn the_session_reads_of_an_answer_are_counted_from_the_tool_starts_and_the_skip_tally() {
+    let start = |tool: &str, summary: &str| (0u128, serde_json::json!({"type": "toolStart", "tool": tool, "summary": summary}));
+    let events = vec![
+        start("session_read", "claude #aaaaaa index kinds=user"), start("session_read", "claude #aaaaaa at=3 pageChars=4000"),
+        start("session_read", "claude #aaaaaa text"), start("session_read", "claude #bbbbbb query"),
+        start("session_read", "pi #cccccc tail pageChars=6000"), start("session_read", "pi"),
+        start("session_list", "claude skip=0 limit=20"), start("session_list", "claude limit=5 query folder"), start("session_list", "pi sinceHoursAgo=24"),
+        start("read_file", "notes.md"), (1, serde_json::json!({"type": "tool", "tool": "session_read", "ok": true, "summary": "x"})),
+    ];
+    let skips = super::SkipTally { page_brake: 2, missing_session: 1, already_read: 0, failed_git: 3 };
+    assert_eq!(session_reads(&events, skips), serde_json::json!({
+        "readsByMode": {"at": 1, "index": 1, "query": 1, "tail": 1, "text": 1, "unknown": 1},
+        "sessions": 3, "sessionTags": ["#aaaaaa", "#bbbbbb", "#cccccc"], "maxPagesOfOneSession": 2,
+        "listCalls": 3, "listCallsWithFilter": 2,
+        "skips": {"pageBrake": 2, "missingSession": 1, "alreadyRead": 0, "failedGit": 3},
+    }));
+    assert_eq!(session_reads(&[], super::SkipTally::default())["readsByMode"], serde_json::json!({}));
 }

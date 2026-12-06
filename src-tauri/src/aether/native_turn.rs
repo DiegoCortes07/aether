@@ -121,14 +121,18 @@ struct Guardrails {
 
 impl Guardrails {
     /// Why the envelope loop would skip this call, in its words as a tool result; `None` when it runs.
-    fn skip(&mut self, call: &Call) -> Option<String> {
+    fn skip(&mut self, call: &Call, aether: &Aether) -> Option<String> {
         let why = if self.reads.already_read(call) {
+            aether.skipped(|t| t.already_read += 1);
             REPEATED_READ_RESULT.to_owned()
         } else if let Some(why) = self.failed_git.blocked(call) {
+            aether.skipped(|t| t.failed_git += 1);
             format!("{} -> not run: git already failed in this folder this turn ({why}). Do not repeat it: ask something else or answer with what you have.", super::clean(&call.tool, 30))
         } else if let Some(id) = self.missing_sessions.blocked(call) {
+            aether.skipped(|t| t.missing_session += 1);
             super::missing_sessions::not_run(&super::clean(&id, 80))
         } else if let Some(id) = self.page_brake.blocked(call) {
+            aether.skipped(|t| t.page_brake += 1);
             page_brake::not_run(&super::clean(&id, 80))
         } else {
             self.skipped_in_a_row = 0;
@@ -308,7 +312,7 @@ impl mcp_rpc::ToolHost for TurnTools {
         let call = Call { tool: name.to_owned(), args };
         // What the envelope loop would skip is not dispatched (no audit row, no card). A skipped read is no effect, and a skip
         // can only follow a dispatched call, which already counted in `calls`: the fallback rule (never replay) is unchanged.
-        if let Some(skipped) = self.guards.lock().unwrap_or_else(|e| e.into_inner()).skip(&call) { return (self.with_calls_left(skipped, before + 1), false); }
+        if let Some(skipped) = self.guards.lock().unwrap_or_else(|e| e.into_inner()).skip(&call, &self.aether) { return (self.with_calls_left(skipped, before + 1), false); }
         // Rows the tool writes read `mcp`; the scope ends with this call, on this (bridge) thread only.
         let _transport = crate::persistence::transport_scope("mcp");
         let mut sources = self.sources.lock().unwrap_or_else(|e| e.into_inner());
