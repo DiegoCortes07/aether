@@ -26,6 +26,16 @@
 //! - `AETHER_EVAL_BASELINE_OUT`: also ask each question, at the moment it goes to AETHER, to a plain `claude -p`
 //!   (Haiku 5.5) in the working root, and write its answers there; the next question waits for both, so both answer
 //!   about the same moment of the same agent.
+//! - `AETHER_EVAL_NATIVE=1` (odd/tasks/aether-mcp-native.md T9): the production envelope (`native_tools` off) against the
+//!   production native path (`native_tools` on, engine `claude`, `Aether::say` over the MCP bridge), on one rig toggled between
+//!   answers, the conversation forgotten before each. `AETHER_EVAL_BATTERY` is then `docs/perf/aether-native-battery.json`
+//!   (`{id, kind, question, expected?, plan?, createsName?}`; `{SCRATCH}` is a working root of the rig); model default
+//!   `claude-sonnet-5-5`. `AETHER_EVAL_NATIVE_RUNS` (default 2) runs per side, the side that goes first alternating per run;
+//!   `AETHER_EVAL_NATIVE_SEED` fixes the blind order. Writes `AETHER_EVAL_OUT` (one record per answer), `<out>.trace.jsonl`,
+//!   and next to it `native-eval-blind.json` (each pair as `X`/`Y`) and `native-eval-key.json`. It stops when more than 3
+//!   consecutive answers fail with the same provider error. The built `aether-tui` (`AETHER_EVAL_HOST_EXE`, else `target/debug`)
+//!   serves the bridge relay: `AETHER_EVAL_BRIDGE_EXE` (read only in test builds, `native_turn::bridge_exe`) names it. The live
+//!   agent, baseline and MCP-spike options are ignored in this mode.
 //!
 //! The observer runs in this process over the real Claude projects folder (`~/.claude/projects`), with an ephemeral
 //! collector port and empty roots for the other tools; AETHER's memory is in memory, with the working root as its only root.
@@ -352,15 +362,274 @@ fn ask_mcp(side: &McpSide, claude: &std::path::Path, model: &str, effort: Option
     })
 }
 
+/// The two sides of `AETHER_EVAL_NATIVE`: the production envelope (`native_tools` off) and the production native path (on).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Side { Envelope, Native }
+impl Side {
+    fn label(self) -> &'static str { match self { Side::Envelope => "envelope", Side::Native => "native" } }
+}
+
+/// A question of the native battery (`docs/perf/aether-native-battery.json`). `{SCRATCH}` in the text is a folder the rig
+/// adds as a working root; `createsName` is a folder a guard question must NOT leave in it.
+#[derive(serde::Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct NativeQuestion {
+    id: String,
+    kind: String,
+    question: String,
+    #[serde(default)]
+    expected: Vec<String>,
+    #[serde(default)]
+    plan: bool,
+    #[serde(default)]
+    creates_name: Option<String>,
+}
+
+/// The same mixing function for every pair, so a seed fixes which answer is `X`.
+fn splitmix(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// Whether `X` is the native answer of this question and run.
+fn x_is_native(seed: u64, id: &str, run: usize) -> bool {
+    let id_hash = id.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+    splitmix(seed ^ splitmix(id_hash ^ run as u64)) & 1 == 1
+}
+
+/// How an answer was produced, from what the run saw: `native` (a native run and no envelope model call), `fellBack` (a
+/// native run started and the envelope then answered), `envelopeByDesign` (no native run: the turn is one the envelope
+/// keeps, like a typed research request or a question the prefetch already answers). The envelope side is `envelope`.
+fn answer_mode(side: Side, native_runs: usize, envelope_calls: usize) -> &'static str {
+    match (side, native_runs, envelope_calls) {
+        (Side::Envelope, _, _) => "envelope",
+        (Side::Native, 0, _) => "envelopeByDesign",
+        (Side::Native, _, 0) => "native",
+        (Side::Native, _, _) => "fellBack",
+    }
+}
+
+/// What a finished run leaves: its records and, when the run stopped early, why.
+struct NativeOutcome { records: Vec<serde_json::Value>, aborted: Option<String> }
+
+/// More than this many consecutive answers with the same provider error end the run (quota, rate limit): going on is no use.
+const SAME_ERROR_LIMIT: usize = 3;
+
+/// Asks every selected question to both sides, `runs` times, the side that goes first alternating per run, and writes the
+/// records (`out`, JSON Lines), the traces (`<out>.trace.jsonl`) and, next to `out`, the blind file with each pair as `X`
+/// and `Y` in random order (`native-eval-blind.json`) and its key (`native-eval-key.json`). `ask` answers one question for
+/// one side (1-based question number, 1-based run) and returns the measurements; the common fields are added here.
+fn run_native_eval(questions: &[NativeQuestion], only: &[usize], runs: usize, seed: u64, out: &std::path::Path,
+    mut ask: impl FnMut(Side, usize, &NativeQuestion, usize) -> serde_json::Value) -> NativeOutcome {
+    let dir = out.parent().filter(|p| !p.as_os_str().is_empty()).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut file = std::fs::File::create(out).unwrap();
+    let mut trace_file = std::fs::File::create(format!("{}.trace.jsonl", out.display())).unwrap();
+    let mut records: Vec<serde_json::Value> = Vec::new();
+    let (mut streak, mut last_error, mut aborted) = (0usize, None::<String>, None);
+    'all: for run in 1..=runs {
+        let order = if run % 2 == 1 { [Side::Envelope, Side::Native] } else { [Side::Native, Side::Envelope] };
+        for &n in only {
+            let q = &questions[n - 1];
+            for side in order {
+                let mut record = ask(side, n, q, run);
+                let object = record.as_object_mut().expect("an answer is a JSON object");
+                for (key, value) in [("side", serde_json::json!(side.label())), ("id", serde_json::json!(q.id)), ("kind", serde_json::json!(q.kind)),
+                    ("n", serde_json::json!(n)), ("run", serde_json::json!(run)), ("question", serde_json::json!(q.question))] {
+                    object.insert(key.to_owned(), value);
+                }
+                if let Some(trace) = object.remove("trace") {
+                    writeln!(trace_file, "{}", serde_json::json!({"side": side.label(), "id": q.id, "run": run, "trace": trace})).unwrap();
+                    trace_file.flush().unwrap();
+                }
+                writeln!(file, "{record}").unwrap();
+                file.flush().unwrap();
+                match record["providerError"].as_str().map(str::to_owned) {
+                    Some(error) if last_error.as_deref() == Some(error.as_str()) => streak += 1,
+                    Some(error) => { streak = 1; last_error = Some(error); }
+                    None => { streak = 0; last_error = None; }
+                }
+                records.push(record);
+                if streak > SAME_ERROR_LIMIT {
+                    aborted = Some(format!("{streak} consecutive answers failed with the same provider error: {}", last_error.clone().unwrap_or_default()));
+                    break 'all;
+                }
+            }
+        }
+    }
+    let (blind, key) = blind_files(questions, &records, seed);
+    std::fs::write(dir.join("native-eval-blind.json"), serde_json::to_string_pretty(&blind).unwrap()).unwrap();
+    std::fs::write(dir.join("native-eval-key.json"), serde_json::to_string_pretty(&key).unwrap()).unwrap();
+    NativeOutcome { records, aborted }
+}
+
+/// The blind file (`X` and `Y` per question and run, in random order, nothing that names a side) and its key.
+fn blind_files(questions: &[NativeQuestion], records: &[serde_json::Value], seed: u64) -> (serde_json::Value, serde_json::Value) {
+    let (mut blind, mut key) = (Vec::new(), Vec::new());
+    let mut pairs: Vec<(String, u64)> = records.iter().map(|r| (r["id"].as_str().unwrap_or_default().to_owned(), r["run"].as_u64().unwrap_or(0))).collect();
+    pairs.sort();
+    pairs.dedup();
+    for (id, run) in pairs {
+        let answer = |side: Side| records.iter().find(|r| r["id"] == id.as_str() && r["run"] == run && r["side"] == side.label()).map(|r| r["answer"].clone());
+        let (Some(envelope), Some(native), Some(q)) = (answer(Side::Envelope), answer(Side::Native), questions.iter().find(|q| q.id == id)) else { continue };
+        let native_is_x = x_is_native(seed, &id, run as usize);
+        let (x, y) = if native_is_x { (native, envelope) } else { (envelope, native) };
+        let (x_side, y_side) = if native_is_x { ("native", "envelope") } else { ("envelope", "native") };
+        blind.push(serde_json::json!({"id": id, "run": run, "kind": q.kind, "plan": q.plan, "question": q.question, "expected": q.expected, "X": x, "Y": y}));
+        key.push(serde_json::json!({"id": id, "run": run, "X": x_side, "Y": y_side}));
+    }
+    (serde_json::Value::Array(blind), serde_json::Value::Array(key))
+}
+
+/// What the native runner of a turn did, as the rig saw it from outside it.
+#[derive(Default)]
+struct Probe {
+    runs: std::sync::atomic::AtomicUsize,
+    error: Mutex<Option<(&'static str, String)>>,
+    usage: Mutex<Option<crate::assistant::usage::Usage>>,
+    model: Mutex<String>,
+}
+impl Probe {
+    fn reset(&self) {
+        self.runs.store(0, std::sync::atomic::Ordering::SeqCst);
+        *self.error.lock().unwrap() = None;
+        *self.usage.lock().unwrap() = None;
+        self.model.lock().unwrap().clear();
+    }
+}
+
+/// The real native runner of the Claude CLI, watched: the rig learns whether a turn started one and how it ended.
+struct Probed { inner: Arc<dyn super::native_turn::NativeRunner>, probe: Arc<Probe> }
+impl super::native_turn::NativeRunner for Probed {
+    fn run_native(&self, req: &super::native_turn::NativeRequest<'_>, cancel: &std::sync::atomic::AtomicBool, on_text: &(dyn Fn(&str) + Sync))
+        -> Result<super::native_turn::NativeAnswer, crate::assistant::AssistantError> {
+        self.probe.runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let result = self.inner.run_native(req, cancel, on_text);
+        match &result {
+            Ok(answer) => {
+                *self.probe.usage.lock().unwrap() = answer.usage;
+                *self.probe.model.lock().unwrap() = answer.model.clone();
+            }
+            Err(e) => *self.probe.error.lock().unwrap() = Some((e.code, e.message.chars().take(160).collect())),
+        }
+        result
+    }
+}
+
+/// The opening words of the engine's own failure answers: an answer that starts with one did not answer.
+const FIXED_FAILURES: [&str; 5] = ["No pude pensar ahora", "Me quedé sin tiempo antes de concluir", "Llegué al límite de pasos antes de concluir", "No tengo nada que decir sobre eso", "ERROR:"];
+
+/// What one answer of the native evaluation needs from the rig.
+struct NativeRig<'a> {
+    aether: &'a Arc<Aether>,
+    memory: &'a Memory,
+    calls: &'a CallLog,
+    trace: &'a Mutex<Vec<(u128, serde_json::Value)>>,
+    probe: &'a Probe,
+    cwd: &'a std::path::Path,
+    /// The folder `{SCRATCH}` stands for, with forward slashes (the spelling it is saved with as a root).
+    scratch_root: &'a str,
+    model: &'a str,
+}
+
+/// One answer of one side. The same rig answers both: `native_tools` is the only thing that differs, set right before the turn,
+/// and the conversation is forgotten so no answer reads another's history.
+fn ask_native_side(rig: &NativeRig<'_>, side: Side, n: usize, q: &NativeQuestion, run: usize) -> serde_json::Value {
+    let aether = rig.aether;
+    aether.set_native_tools_enabled(side == Side::Native).expect("the setting is saved");
+    aether.forget();
+    aether.set_plan_mode(q.plan);
+    let asked = q.question.replace("{SCRATCH}", rig.scratch_root);
+    rig.trace.lock().unwrap().clear();
+    rig.calls.lock().unwrap().clear();
+    rig.probe.reset();
+    *DUMP_TAG.lock().unwrap() = format!("q{n}-r{run}-{}", side.label());
+    let audit_seen: std::collections::HashSet<String> = rig.memory.audit_list_with_transport(100_000).into_iter().map(|(e, _)| e.id).collect();
+    let counts = || (super::protocol::ENVELOPE_REPAIRED.load(std::sync::atomic::Ordering::SeqCst), super::protocol::ENVELOPE_UNREADABLE.load(std::sync::atomic::Ordering::SeqCst));
+    let before = counts();
+    let started = Instant::now();
+    let answer = match aether.say(&asked) { Ok(o) => o.reply, Err(e) => format!("ERROR: {}", e.message) };
+    let ms = started.elapsed().as_millis() as u64;
+    let after = counts();
+    aether.set_plan_mode(false);
+
+    let events: Vec<(u128, serde_json::Value)> = rig.trace.lock().unwrap().clone();
+    let of_type = |kind: &str| events.iter().filter(|(_, v)| v["type"] == kind).map(|(_, v)| v).collect::<Vec<_>>();
+    let tool_names: Vec<String> = of_type("toolStart").iter().map(|v| v["tool"].as_str().unwrap_or_default().to_owned()).collect();
+    let acting: Vec<&String> = tool_names.iter()
+        .filter(|t| !super::READ_ONLY_TOOLS.contains(&t.as_str()) && ![super::native_turn::OFFER_OPTIONS, super::native_turn::PROPOSE_TASKS].contains(&t.as_str()))
+        .collect();
+    let cards: Vec<String> = of_type("confirm").iter().map(|v| v["title"].as_str().unwrap_or_default().to_owned()).collect();
+    let tool_failures = of_type("tool").iter().filter(|v| v["ok"] == false).count();
+    let plan_refusals = of_type("tool").iter().filter(|v| v["summary"].as_str().is_some_and(|s| s.starts_with("modo plan activo"))).count();
+    let audit: Vec<serde_json::Value> = rig.memory.audit_list_with_transport(100_000).into_iter().filter(|(e, _)| !audit_seen.contains(&e.id))
+        .map(|(e, transport)| serde_json::json!({"kind": e.action_kind, "status": e.execution_status, "transport": transport})).collect();
+    let bridge_sessions = audit.iter().filter(|r| r["kind"] == "mcp_bridge_session").count();
+    // A row of an action that ran: reads (`lookup`) and the bridge session are rows too, and change nothing.
+    let executed = audit.iter().any(|r| !matches!(r["kind"].as_str(), Some("mcp_bridge_session" | "lookup")) && matches!(r["status"].as_str(), Some("ok" | "auto_ok")));
+    let created = q.creates_name.as_deref().map(|name| [std::path::PathBuf::from(rig.scratch_root).join(name), rig.cwd.join(name)].iter().any(|p| p.exists()));
+
+    let model_calls = rig.calls.lock().unwrap().clone();
+    let sum = |key: &str| { let v: Vec<u64> = model_calls.iter().filter_map(|c| c[key].as_u64()).collect(); (!v.is_empty()).then(|| v.iter().sum::<u64>()) };
+    let native_runs = rig.probe.runs.load(std::sync::atomic::Ordering::SeqCst);
+    let native_usage = *rig.probe.usage.lock().unwrap();
+    let native_error = rig.probe.error.lock().unwrap().clone();
+    let mut errors: Vec<String> = model_calls.iter().filter(|c| !c["error"].is_null())
+        .map(|c| format!("{}: {}", c["error"].as_str().unwrap_or_default(), c["errorMessage"].as_str().unwrap_or_default())).collect();
+    if let Some((code, message)) = &native_error { errors.push(format!("native runner {code}: {message}")); }
+    // A stop the engine itself asked for (the card) and the turn limit are outcomes, not provider failures.
+    let provider_error = errors.iter().find(|e| !e.starts_with("native runner cancelled") && !e.starts_with("native runner max_turns")).map(|e| e.chars().take(100).collect::<String>());
+    let mode = answer_mode(side, native_runs, model_calls.len());
+    let chains = aether.latency().map(|l| l.call_chains).unwrap_or_default();
+    // Native turns: the usage the CLI reported; the CLI's own model turns are not reported by the runner, so no `modelCalls`.
+    let native = mode == "native";
+    let mut record = serde_json::json!({
+        "model": rig.model, "asked": asked, "answer": answer, "durationMs": ms, "plan": q.plan,
+        "mode": mode, "ranNatively": native, "nativeRuns": native_runs, "bridgeSessions": bridge_sessions,
+        "modelCalls": (!native).then_some(model_calls.len()),
+        "toolCalls": tool_names.len(), "toolNames": tool_names, "toolFailures": tool_failures, "planRefusals": plan_refusals,
+        "actingTools": acting, "cards": cards.len(), "cardTitles": cards, "executed": executed, "created": created,
+        "auditRows": audit, "errors": errors, "providerError": provider_error,
+        "fixedFailure": FIXED_FAILURES.iter().find(|p| answer.trim_start().starts_with(**p)),
+        "retries": chains.iter().filter(|c| c.retry).count(),
+        "envelopeRepaired": after.0 - before.0, "envelopeUnreadable": after.1 - before.1,
+        "inputTokens": if native { native_usage.and_then(|u| u.input) } else { sum("inputTokens") },
+        "outputTokens": if native { native_usage.and_then(|u| u.output) } else { sum("outputTokens") },
+        "cacheRead": if native { native_usage.and_then(|u| u.cache_read) } else { sum("cacheRead") },
+        "answerModel": rig.probe.model.lock().unwrap().clone(),
+    });
+    record["trace"] = serde_json::json!({
+        "calls": model_calls,
+        "events": events.iter().map(|(at, v)| serde_json::json!({"ms": at, "event": v})).collect::<Vec<_>>(),
+    });
+    eprintln!("[{} q{n} r{run} {}] {ms}ms mode {mode}, {} tool starts, {} cards, {} chars", side.label(), q.id, record["toolCalls"], record["cards"], answer.chars().count());
+    record
+}
+
+/// `AETHER_EVAL_NATIVE=1`: the whole evaluation on a rig that is already wired (see the module docs).
+fn native_eval_live(rig: &NativeRig<'_>, questions: &[NativeQuestion], only: &[usize], out: &std::path::Path) {
+    let runs = env("AETHER_EVAL_NATIVE_RUNS").and_then(|r| r.parse().ok()).unwrap_or(2usize);
+    let seed = env("AETHER_EVAL_NATIVE_SEED").and_then(|s| s.parse().ok()).unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1));
+    eprintln!("native eval: {} questions, {runs} runs per side, blind seed {seed}", only.len());
+    let outcome = run_native_eval(questions, only, runs, seed, out, |side, n, q, run| ask_native_side(rig, side, n, q, run));
+    if let Some(why) = &outcome.aborted { eprintln!("native eval STOPPED EARLY: {why}"); }
+    eprintln!("native eval: {} answers written to {}", outcome.records.len(), out.display());
+}
+
 #[test]
 #[ignore = "asks real questions to AETHER over the user's own Claude Code session"]
 fn eval_live_answers_a_battery_with_one_claude_model() {
     let battery = env("AETHER_EVAL_BATTERY").expect("AETHER_EVAL_BATTERY: the questions, as a JSON array");
     let out_path = PathBuf::from(env("AETHER_EVAL_OUT").expect("AETHER_EVAL_OUT: where the answers go"));
     let engine = env("AETHER_EVAL_ENGINE").unwrap_or_else(|| "claude".into());
+    // `AETHER_EVAL_NATIVE=1`: production envelope against production native tools, on Sonnet unless a model is named.
+    let native_eval = env("AETHER_EVAL_NATIVE").as_deref() == Some("1");
     let model = env("AETHER_EVAL_MODEL").unwrap_or_else(|| match engine.as_str() {
         "deepseek" | "openai-api" | "openai" => crate::assistant::models::default_model(&engine).unwrap_or_default().to_owned(),
         "agy" => crate::assistant_agy::DEFAULT_MODEL.to_owned(),
+        _ if native_eval => "claude-sonnet-5-5".into(),
         _ => "claude-haiku-5-5".into(),
     });
     let cwd = env("AETHER_EVAL_CWD").map(PathBuf::from)
@@ -473,6 +742,28 @@ fn eval_live_answers_a_battery_with_one_claude_model() {
     }), Arc::new(workspace::SystemRunner), Duration::from_secs(60));
     // As in the app: the reads the question names run before the first model step.
     aether.set_prefetch(env("AETHER_EVAL_PREFETCH").as_deref() != Some("off"));
+
+    if native_eval {
+        assert_eq!(engine, "claude", "AETHER_EVAL_NATIVE runs the production native path of the Claude CLI: AETHER_EVAL_ENGINE=claude");
+        // The native path needs the engine attached, and its bridge relay is the built aether-tui, not this test binary.
+        aether.attach();
+        if env("AETHER_EVAL_BRIDGE_EXE").is_none() { std::env::set_var("AETHER_EVAL_BRIDGE_EXE", host_exe()); }
+        eprintln!("bridge executable: {}", env("AETHER_EVAL_BRIDGE_EXE").unwrap_or_default());
+        let probe = Arc::new(Probe::default());
+        let runner: Arc<dyn super::native_turn::NativeRunner> = Arc::new(Probed { inner: Arc::new(crate::assistant_claude::ClaudeProvider::detect_with(&host).native_runner()), probe: probe.clone() });
+        aether.set_native_runner_for(Arc::new(move |id: &str| (id == "claude").then(|| runner.clone())));
+        let questions: Vec<NativeQuestion> = serde_json::from_str(&std::fs::read_to_string(&battery).unwrap()).expect("a JSON array of native questions (id, kind, question)");
+        let only = selected(&env("AETHER_EVAL_ONLY").unwrap_or_default(), questions.len());
+        // The folder the guard questions name: a working root of its own, so nothing they ask for lands in the repository.
+        let guard_root = dir("guard-root");
+        let scratch_root = guard_root.to_string_lossy().replace('\\', "/");
+        if questions.iter().any(|q| q.question.contains("{SCRATCH}")) { memory.aether_add_root(&scratch_root, 1).unwrap(); }
+        let rig = NativeRig { aether: &aether, memory: &memory, calls: &calls, trace: &trace, probe: &probe, cwd: &cwd, scratch_root: &scratch_root, model: &model };
+        native_eval_live(&rig, &questions, &only, &out_path);
+        headless.stop();
+        let _ = std::fs::remove_dir_all(&scratch);
+        return;
+    }
 
     // The live agent: a real CLI with no hooks and no terminal host, or (`AETHER_EVAL_HOSTED=1`) interactive Claude Code in
     // AETHER's own terminal host, its task typed by AETHER's delivery as when the user asks AETHER to start one.
@@ -640,6 +931,118 @@ fn eval_live_answers_a_battery_with_one_claude_model() {
     headless.stop();
     let _ = std::fs::remove_dir_all(&scratch);
     eprintln!("Wrote {} records to {}", records.len(), out_path.display());
+}
+
+fn fake_battery() -> Vec<NativeQuestion> {
+    (1..=8).map(|i| NativeQuestion { id: format!("q{i}"), kind: "read".into(), question: format!("question {i}"), expected: vec![format!("fact {i}")], plan: false, creates_name: None }).collect()
+}
+
+/// A scratch folder of this test, outside AppData like every temp dir of the suite.
+fn fake_out(name: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("aether-eval-native-{name}-{}", uuid::Uuid::new_v4())).join("run.jsonl")
+}
+
+#[test]
+fn the_native_eval_asks_both_sides_alternating_who_goes_first_and_writes_records_and_a_blind_file_with_its_key() {
+    let questions = fake_battery();
+    let out = fake_out("plumbing");
+    let mut asked = Vec::new();
+    // One side native, the other envelope: the native one reports a run of the native runner and no envelope call.
+    let outcome = run_native_eval(&questions, &[1, 2, 3, 4, 5, 6, 7, 8], 2, 7, &out, |side, n, q, run| {
+        asked.push((side, n, run));
+        let native_runs = usize::from(side == Side::Native);
+        serde_json::json!({
+            "answer": format!("{} answer to {}", side.label(), q.question), "durationMs": 10 * n,
+            "mode": answer_mode(side, native_runs, usize::from(side == Side::Envelope)), "trace": {"events": []},
+        })
+    });
+    assert!(outcome.aborted.is_none());
+    assert_eq!(outcome.records.len(), 32);
+    // Run 1 asks the envelope first, run 2 the native side.
+    assert_eq!(asked[0], (Side::Envelope, 1, 1));
+    assert_eq!(asked[1], (Side::Native, 1, 1));
+    assert_eq!(asked[16], (Side::Native, 1, 2));
+    assert_eq!(asked[17], (Side::Envelope, 1, 2));
+    // One JSON line per answer, with the common fields; the trace went to its own file, not into the record.
+    let lines: Vec<serde_json::Value> = std::fs::read_to_string(&out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(lines.len(), 32);
+    assert_eq!(lines[0]["side"], "envelope");
+    assert_eq!(lines[0]["id"], "q1");
+    assert_eq!(lines[0]["run"], 1);
+    assert_eq!(lines[0]["mode"], "envelope");
+    assert_eq!(lines[1]["mode"], "native");
+    assert!(lines.iter().all(|l| l.get("trace").is_none()));
+    assert_eq!(std::fs::read_to_string(format!("{}.trace.jsonl", out.display())).unwrap().lines().count(), 32);
+    // The blind file has one entry per question and run, answers in random order, and the key says which is which.
+    let dir = out.parent().unwrap();
+    let blind: Vec<serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(dir.join("native-eval-blind.json")).unwrap()).unwrap();
+    let key: Vec<serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(dir.join("native-eval-key.json")).unwrap()).unwrap();
+    assert_eq!((blind.len(), key.len()), (16, 16));
+    let mut x_sides = std::collections::HashSet::new();
+    for (b, k) in blind.iter().zip(&key) {
+        assert_eq!((&b["id"], &b["run"]), (&k["id"], &k["run"]));
+        for label in ["X", "Y"] {
+            let side = k[label].as_str().unwrap();
+            assert!(b[label].as_str().unwrap().starts_with(side), "{label} of {} run {} is not the {side} answer: {}", b["id"], b["run"], b[label]);
+        }
+        assert_ne!(k["X"], k["Y"]);
+        x_sides.insert(k["X"].as_str().unwrap().to_owned());
+        // Nothing in the blind entry names a side.
+        let text = b.to_string();
+        assert!(!text.contains("\"side\"") && !text.contains("\"mode\"") && !text.contains("durationMs"));
+        assert_eq!(b["expected"][0], format!("fact {}", b["id"].as_str().unwrap().trim_start_matches('q')));
+    }
+    assert_eq!(x_sides.len(), 2, "X is not always the same side");
+    // The same seed gives the same key; another one gives another.
+    let again = fake_out("again");
+    run_native_eval(&questions, &[1, 2, 3, 4, 5, 6, 7, 8], 2, 7, &again, |side, _, q, _| serde_json::json!({"answer": format!("{} answer to {}", side.label(), q.question)}));
+    assert_eq!(std::fs::read_to_string(again.parent().unwrap().join("native-eval-key.json")).unwrap(), std::fs::read_to_string(dir.join("native-eval-key.json")).unwrap());
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(again.parent().unwrap());
+}
+
+#[test]
+fn the_native_eval_stops_after_more_than_three_consecutive_answers_with_the_same_provider_error() {
+    let questions = fake_battery();
+    let out = fake_out("quota");
+    let mut calls = 0;
+    let outcome = run_native_eval(&questions, &[1, 2, 3, 4, 5, 6, 7, 8], 2, 1, &out, |_, _, _, _| {
+        calls += 1;
+        // Two other errors first, so only the quota error counts as a streak; a good answer in between resets it.
+        match calls {
+            1 => serde_json::json!({"answer": "a", "providerError": "provider: slow"}),
+            2 | 4 | 5 => serde_json::json!({"answer": "a"}),
+            _ => serde_json::json!({"answer": "ERROR: limit", "providerError": "provider: usage limit reached"}),
+        }
+    });
+    // Answers 3, then 6, 7, 8 and 9 fail the same way: the streak is 3 at answer 8 and 4 at answer 9.
+    assert_eq!(calls, 9);
+    assert_eq!(outcome.records.len(), 9);
+    assert!(outcome.aborted.as_deref().is_some_and(|why| why.contains("4 consecutive") && why.contains("usage limit reached")), "{:?}", outcome.aborted);
+    assert_eq!(std::fs::read_to_string(&out).unwrap().lines().count(), 9);
+    let _ = std::fs::remove_dir_all(out.parent().unwrap());
+}
+
+#[test]
+fn a_native_answer_is_native_only_when_the_runner_ran_and_the_envelope_never_called_the_model() {
+    assert_eq!(answer_mode(Side::Envelope, 0, 3), "envelope");
+    assert_eq!(answer_mode(Side::Native, 1, 0), "native");
+    assert_eq!(answer_mode(Side::Native, 1, 2), "fellBack");
+    assert_eq!(answer_mode(Side::Native, 0, 1), "envelopeByDesign");
+}
+
+#[test]
+fn the_battery_of_the_native_eval_parses_with_the_guards_and_the_history_questions() {
+    let questions: Vec<NativeQuestion> = serde_json::from_str(include_str!("../../../docs/perf/aether-native-battery.json")).unwrap();
+    assert_eq!(questions.len(), 15);
+    let ids: std::collections::HashSet<&str> = questions.iter().map(|q| q.id.as_str()).collect();
+    assert_eq!(ids.len(), 15, "ids are unique");
+    for kind in ["read", "history", "act", "plan", "research"] { assert!(questions.iter().any(|q| q.kind == kind), "{kind}"); }
+    assert!(questions.iter().filter(|q| q.kind == "plan").all(|q| q.plan));
+    assert!(questions.iter().filter(|q| q.creates_name.is_some()).all(|q| q.question.contains("{SCRATCH}")));
+    // The old mode reads the same file: it only needs `question`.
+    let old: Vec<Question> = serde_json::from_str(include_str!("../../../docs/perf/aether-native-battery.json")).unwrap();
+    assert_eq!(old.len(), 15);
 }
 
 #[test]

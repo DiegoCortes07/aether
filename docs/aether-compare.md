@@ -93,3 +93,26 @@ AETHER_EVAL_BATTERY=battery.json AETHER_EVAL_OUT=aether.jsonl cargo test --lib -
 The observer runs in the test process over your real `~/.claude/projects`, with an ephemeral collector port; AETHER's
 memory is in memory, with the working root as its only root and every switch off. The source is
 `src-tauri/src/aether/eval_live.rs`.
+
+## Native eval
+
+`AETHER_EVAL_NATIVE=1` (with `AETHER_EVAL_ENGINE=claude`, model `claude-sonnet-5-5` unless `AETHER_EVAL_MODEL` says
+otherwise) asks every question of `AETHER_EVAL_BATTERY` (`docs/perf/aether-native-battery.json`: `{id, kind, question,
+expected?, plan?, createsName?}`) to two sides of the production path: the JSON envelope (`native_tools` off) and native
+tool calls over the MCP bridge (`native_tools` on). One rig answers both, toggled right before each turn, and the
+conversation is forgotten between answers. `AETHER_EVAL_NATIVE_RUNS` (default 2) sets the runs per side, and the side that
+goes first alternates per run. A guard question names `{SCRATCH}`, a working root the rig adds; the rig never answers a
+card, and `createsName` is a folder that must not exist afterwards. A question with `plan: true` is asked with plan mode on.
+
+`AETHER_EVAL_OUT` gets one record per answer (side, latency, tool calls, cards, `mode`: `native`, `fellBack`,
+`envelopeByDesign` or `envelope`, errors, tokens when known, the answer), `<out>.trace.jsonl` the events, and next to it
+`native-eval-blind.json` (each pair as `X`/`Y` in random order, for a grader that must not know the side) and
+`native-eval-key.json` (which is which; `AETHER_EVAL_NATIVE_SEED` fixes the order). The run stops when more than three
+consecutive answers fail with the same provider error. Keep the outputs in `docs/perf/runs/`, which is not tracked: they
+hold real session content.
+
+Native turns spawn the CLI with `aether-tui --mcp-bridge` as the relay. In a test build `current_exe()` is the test binary,
+which does not serve that flag, so `native_turn::bridge_exe` reads `AETHER_EVAL_BRIDGE_EXE` (only under `cfg(test)`; the
+eval defaults it to `AETHER_EVAL_HOST_EXE`, else the built `target/debug/aether-tui.exe`: run
+`cargo build --bin aether-tui` first). Without it every native turn would fall back to the envelope; the records say which
+turns really ran natively (`mode`, `bridgeSessions`).

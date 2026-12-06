@@ -267,7 +267,7 @@ impl Aether {
     fn native_turn_within(&self, input: &NativeInput<'_>, runner: &dyn NativeRunner, wall_clock: Duration) -> Result<String, AssistantError> {
         let unavailable = |why: String| AssistantError::new(NATIVE_UNAVAILABLE, why);
         let Some(engine) = self.engine() else { return Err(unavailable("el motor no está listo para llamadas nativas".into())) };
-        let exe = std::env::current_exe().map_err(|e| unavailable(format!("no encuentro el ejecutable de AETHER: {e}")))?;
+        let exe = bridge_exe().map_err(|e| unavailable(format!("no encuentro el ejecutable de AETHER: {e}")))?;
         let (label, token) = (mcp_bridge::new_label(), mcp_bridge::new_token());
         let cancel = Arc::new(AtomicBool::new(false));
         let host = Arc::new(TurnTools {
@@ -393,6 +393,14 @@ impl Aether {
             }
         }
     }
+}
+
+/// The executable the CLI spawns as the bridge relay: this one, which serves `--mcp-bridge` in the app. In a test build
+/// `current_exe()` is the test binary, which does not: a live evaluation names the built `aether-tui` in `AETHER_EVAL_BRIDGE_EXE`.
+fn bridge_exe() -> std::io::Result<PathBuf> {
+    #[cfg(test)]
+    if let Some(exe) = std::env::var_os("AETHER_EVAL_BRIDGE_EXE").filter(|v| !v.is_empty()) { return Ok(PathBuf::from(exe)); }
+    std::env::current_exe()
 }
 
 /// The engine id the envelope's usage rows use, as the `EngineUse` label of a native turn.
