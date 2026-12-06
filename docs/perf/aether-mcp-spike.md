@@ -87,6 +87,14 @@ What migrates is the transport, not the guards: `dispatch_call` stays the only g
 
 ## Production plan (for the user's OK)
 
+> **Status (2026-12-06): implemented** on branch `feat/aether-mcp-native`. How it works and how to turn it on or off:
+> [aether-native-tools.md](../aether-native-tools.md); provider command lines and isolation evidence: [aether-providers.md](../aether-providers.md);
+> live evaluation and blind grading: [aether-native-eval.md](aether-native-eval.md). Differences from the plan below:
+> - The installed Claude CLI (2.1.337) has no `--max-turns`: the engine counts the model's turns in the stream and stops the CLI.
+> - The bridge token is the engine's own (no observer IPC token existed); the bridge checks it in constant time before any call.
+> - `agy` stays on the envelope as planned; `auto` stays on the envelope too.
+> - Default: on for the explicit Claude CLI engine only; Codex and the API engines are opt-in (`/native on`).
+
 1. **Bridge into the live engine.** The MCP server runs inside the engine that owns the turn, not as a separate observer.
    `aether-tui --mcp-bridge --pipe <name> --token <turn>` relays stdio to the engine over the existing authenticated IPC.
    Every call then sees the real memory, pending questions, plan state and audit database. New `ClaudeNativeProvider`:
