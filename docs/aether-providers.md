@@ -216,6 +216,8 @@ Usage records successful, non-cancelled provider calls before AETHER validates t
 
 Claude and Codex stay ephemeral (`--no-session-persistence` and `--ephemeral`); Radar does not resume their sessions. AGY reuses the warm `agy acp` process, not the ACP session. Each turn opens a fresh session and sets its own model. `/reset` starts fresh AETHER history without restarting a healthy worker; cancellation, timeout, or oversized output replaces the worker.
 
+**AGY and native tool attempts (envelope path, T22).** The restricted agent definition (`tools: []`) does not stop the model from reaching for functions: live, `gemini-4-hydrogen-low` ended 13 of 25 model calls in ACP `tool_call`. The ACP update names the tool (`name`, `kind: other`) and carries its arguments (`rawInput`). They are Aether's own catalogue tools (`search`, `session_read`: agy answers them itself with «unknown tool», nothing runs) and `manage_task`, an agy built-in that `tools: []` and `disabledTools` did not remove. The provider still cancels the session at the first one and drops the reply. What it keeps: the tool's name and kind (cleaned, bounded, never arguments or content) in `AssistantError.detail`, which only the eval trace (`errorDetail`) reads; the user-facing text of `tool_use` stays fixed. A call of a catalogue tool with an object of arguments is turned into the same envelope call (`{"say":"","calls":[…]}`) and goes through `parse_reply` and `dispatch_call`, so confirmations, plan mode and every guard are unchanged. Any other tool is not run: the reminder retry names it and says the answer is the JSON object starting with `{`.
+
 ## Live checks (real turn, the user's own session; ignored by default)
 
 ```

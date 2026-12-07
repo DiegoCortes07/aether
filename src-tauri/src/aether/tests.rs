@@ -15,6 +15,7 @@ mod pipeline_tools_tests;
 mod project_answers_tests;
 mod web_research_tests;
 mod web_research_intent_tests;
+mod envelope_salvage_tests;
 use crate::agent_digest::extract::{Confidence, Record, Source};
 use crate::assistant::actions::Terminals;
 use crate::assistant::{Limits, Provider, ProviderReply};
@@ -3510,6 +3511,136 @@ fn a_native_tool_attempt_is_retried_once_with_a_reminder() {
     assert!(!prompts[0].contains("REMINDER (no native tools)"));
     assert!(prompts[1].contains("REMINDER (no native tools)"), "the second try says it plainly");
     assert!(prompts[1].starts_with(&prompts[0][..200]), "same question, same world");
+}
+
+/// Fails its first run with a `tool_use` that names the tool the model tried, then answers.
+struct NamesTheTool { runs: AtomicUsize, prompts: Mutex<Vec<String>> }
+impl Provider for NamesTheTool {
+    fn name(&self) -> &'static str { "agy" }
+    fn model(&self) -> String { "names".into() }
+    fn readiness(&self) -> Result<(), String> { Ok(()) }
+    fn run(&self, prompt: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> {
+        self.prompts.lock().unwrap().push(prompt.to_owned());
+        if self.runs.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Err(AssistantError::tool_use("AGY intentó usar una herramienta nativa; se descartó la respuesta", "session_read", "other"));
+        }
+        Ok(ProviderReply { response: r#"{"say":"Todo en orden."}"#.into(), model: "names".into(), usage: None })
+    }
+}
+
+/// T22: agy's model reaches for Aether's own tools (`session_read`, `manage_task`) as functions. The retry names the one it
+/// tried and says the way to run it is the envelope; the user-facing text never carries it.
+#[test]
+fn the_retry_after_a_native_attempt_names_the_tool_and_asks_for_the_envelope() {
+    let p = Arc::new(NamesTheTool { runs: AtomicUsize::new(0), prompts: Mutex::new(vec![]) });
+    let seq = Arc::new(Seq { replies: Mutex::new(VecDeque::new()), prompts: Mutex::new(vec![]) });
+    let r = rig_with(p.clone() as Arc<dyn Provider>, seq, none());
+    let reply = r.aether.say("¿cómo vamos?").unwrap().reply;
+    assert_eq!(reply, "Todo en orden.");
+    let prompts = p.prompts.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 2, "one retry, no more");
+    assert!(prompts[1].starts_with(&format!("{}{}", prompts[0], NO_NATIVE_TOOLS)), "the generic reminder stays");
+    let extra = &prompts[1][prompts[0].len() + NO_NATIVE_TOOLS.len()..];
+    assert!(extra.contains("`session_read`") && extra.contains(r#""calls":[{"tool":"session_read","args":{...}}]"#), "{extra} [{} {}]", prompts[0].len(), prompts[1].len());
+    assert!(extra.contains("starts with `{`"), "{extra}");
+    assert!(!prompts[0].contains("`session_read`"), "only the retry names it");
+    assert!(!reply.contains("session_read"), "the user-facing text never names it: {reply}");
+}
+
+/// Provider that plays a script of replies and errors, and keeps the prompts it was asked.
+struct ScriptedErrors { steps: Mutex<VecDeque<Result<String, AssistantError>>>, prompts: Mutex<Vec<String>> }
+impl Provider for ScriptedErrors {
+    fn name(&self) -> &'static str { "agy" }
+    fn model(&self) -> String { "scripted".into() }
+    fn readiness(&self) -> Result<(), String> { Ok(()) }
+    fn run(&self, prompt: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> {
+        self.prompts.lock().unwrap().push(prompt.to_owned());
+        let step = self.steps.lock().unwrap().pop_front().unwrap_or_else(|| Err(AssistantError::new("provider", "sin guion")));
+        step.map(|response| ProviderReply { response, model: "scripted".into(), usage: None })
+    }
+}
+fn scripted_rig(settings: AutonomySettings) -> (Rig, Arc<ScriptedErrors>) {
+    let p = Arc::new(ScriptedErrors { steps: Mutex::new(VecDeque::new()), prompts: Mutex::new(vec![]) });
+    let seq = Arc::new(Seq { replies: Mutex::new(VecDeque::new()), prompts: Mutex::new(vec![]) });
+    (rig_with(p.clone() as Arc<dyn Provider>, seq, settings), p)
+}
+const FIXED_TOOL_USE: &str = "AGY intentó usar una herramienta nativa; se descartó la respuesta";
+fn attempt(tool: &str, args: serde_json::Value) -> Result<String, AssistantError> {
+    Err(AssistantError::tool_use(FIXED_TOOL_USE, tool, "other").with_call(tool, args))
+}
+
+/// T22 (agy, live): the model calls Aether's own catalogue tools as functions and the ACP update carries the arguments.
+/// A call of the catalogue is the same request as an envelope entry: it runs through the normal gate and the step is not lost.
+#[test]
+fn a_native_attempt_of_a_catalogue_tool_runs_as_the_same_envelope_call() {
+    let (r, p) = scripted_rig(none());
+    let f = r.folder.to_string_lossy().replace("\\", "/");
+    *p.steps.lock().unwrap() = [attempt("read_file", serde_json::json!({"folder": f, "path": "notes.md"})), Ok(r#"{"say":"Las notas dicen FOUND_ME."}"#.to_owned())].into_iter().collect();
+    let reply = r.aether.say("¿qué dicen las notas?").unwrap().reply;
+    assert_eq!(synthesis(&reply), "Las notas dicen FOUND_ME.");
+    let prompts = p.prompts.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 2, "no retry: the attempt was the call");
+    assert!(prompts.iter().all(|s| !s.contains("REMINDER (no native tools)")), "no reminder was needed");
+    assert!(prompts[1].contains("[1.1] read_file ->") && prompts[1].contains("FOUND_ME in the notes"), "the call ran: {}", prompts[1]);
+    assert!(!reply.contains("herramienta nativa"), "{reply}");
+}
+
+/// T22 verifier: only the exact name of a catalogue tool, with an object of arguments, becomes a call.
+#[test]
+fn a_native_attempt_becomes_a_call_only_for_an_exact_catalogue_name_with_object_args() {
+    let obj = serde_json::json!({"path": "a"});
+    let as_call = |tool: &str, args: serde_json::Value| native_attempt_as_envelope(&AssistantError::tool_use(FIXED_TOOL_USE, "read_file", "other").with_call(tool, args), "");
+    assert!(as_call("read_file", obj.clone()).is_some(), "the control converts");
+    for tool in ["Read_File", "read_file ", " read_file", "read file", "nope"] {
+        assert!(as_call(tool, obj.clone()).is_none(), "{tool:?}");
+    }
+    assert!(as_call("mcp_call", serde_json::json!({"server": "s", "tool": "t"})).is_none(), "mcp_call needs an MCP section");
+    for args in [serde_json::json!(["a"]), serde_json::json!("path=a"), serde_json::json!(null)] {
+        assert!(as_call("read_file", args.clone()).is_none(), "{args}");
+    }
+}
+
+#[test]
+fn a_native_attempt_of_an_acting_tool_still_asks_and_plan_mode_still_refuses_it() {
+    let acting = serde_json::from_str::<serde_json::Value>(&msg_call("continúa")).unwrap()["calls"][0].clone();
+    let (tool, args) = (acting["tool"].as_str().unwrap().to_owned(), acting["args"].clone());
+    // Switches off: the call asks for the user's yes and nothing is typed.
+    let (r, p) = scripted_rig(none());
+    *p.steps.lock().unwrap() = [attempt(&tool, args.clone())].into_iter().collect();
+    r.aether.say("envía el mensaje").unwrap();
+    assert!(r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Confirm { .. })), "the user is asked");
+    assert!(r.host.log.lock().unwrap().is_empty(), "nothing was sent before the yes");
+    assert_eq!(p.prompts.lock().unwrap().len(), 1, "the turn ends on the question, as an envelope call would");
+    // Plan mode: refused before any question or audit row, and the model reads why.
+    let (r, p) = scripted_rig(every_switch());
+    r.aether.set_plan_mode(true);
+    *p.steps.lock().unwrap() = [attempt(&tool, args), Ok(r#"{"say":"Este es el plan."}"#.to_owned())].into_iter().collect();
+    let reply = r.aether.say("envía el mensaje").unwrap().reply;
+    assert!(reply.starts_with("Este es el plan."), "{reply}");
+    assert!(r.host.log.lock().unwrap().is_empty());
+    assert!(!r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Confirm { .. } | AetherEvent::ToolStart { .. })));
+    assert!(p.prompts.lock().unwrap()[1].contains(&format!("refused: {PLAN_REFUSAL}")));
+}
+
+#[test]
+fn a_native_attempt_of_a_tool_the_catalogue_does_not_have_is_retried_and_named_not_run() {
+    let (r, p) = scripted_rig(none());
+    *p.steps.lock().unwrap() = [attempt("manage_task", serde_json::json!({"Action": "list"})), Ok(r#"{"say":"Todo en orden."}"#.to_owned())].into_iter().collect();
+    let reply = r.aether.say("¿cómo vamos?").unwrap().reply;
+    assert_eq!(reply, "Todo en orden.");
+    let prompts = p.prompts.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 2);
+    assert!(prompts[1].contains("REMINDER (no native tools)") && prompts[1].contains("`manage_task`"), "the retry names it");
+    assert!(!r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::ToolStart { .. })), "nothing ran");
+}
+
+#[test]
+fn a_native_attempt_with_arguments_that_are_not_an_object_is_not_run() {
+    let (r, p) = scripted_rig(none());
+    *p.steps.lock().unwrap() = [attempt("read_file", serde_json::json!("notes.md")), Ok(r#"{"say":"Todo en orden."}"#.to_owned())].into_iter().collect();
+    assert_eq!(r.aether.say("¿cómo vamos?").unwrap().reply, "Todo en orden.");
+    assert!(p.prompts.lock().unwrap()[1].contains("REMINDER (no native tools)"));
+    assert!(!r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::ToolStart { .. })));
 }
 
 #[test]

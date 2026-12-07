@@ -100,6 +100,8 @@ impl Provider for Recorded {
             "replyTail": reply.as_ref().map(|r| { let n = r.response.chars().count(); r.response.chars().skip(n.saturating_sub(400)).collect::<String>() }).unwrap_or_default(),
             "error": reply.as_ref().err().map(|e| e.code),
             "errorMessage": reply.as_ref().err().map(|e| e.message.chars().take(400).collect::<String>()),
+            // The tool a native attempt named (name and kind only), when the provider knows it.
+            "errorDetail": reply.as_ref().err().and_then(|e| e.detail.as_deref()).map(|d| d.chars().take(120).collect::<String>()),
         }));
         reply
     }

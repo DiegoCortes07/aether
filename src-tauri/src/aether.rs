@@ -944,6 +944,23 @@ const NO_NATIVE_TOOLS: &str = "
 REMINDER (no native tools): you cannot run anything yourself and you have no functions to call. Answer with ONE JSON object: put every request for data or action in \"calls\" and write the rest in \"say\".
 ";
 
+/// What the retry adds when the provider says which native tool the model tried (agy: Aether's own catalogue tools,
+/// called as functions). `tool` is already cleaned by the provider; the way to run it is an entry in "calls".
+fn named_native_reminder(tool: &str) -> String {
+    format!("You tried to call `{tool}` as a function of your own. It is not one: to use it, write it inside the envelope, as {{\"say\":\"...\",\"calls\":[{{\"tool\":\"{tool}\",\"args\":{{...}}}}]}}. Your whole reply must be that JSON object and starts with `{{`.\n")
+}
+
+/// A native attempt of a tool the catalogue has, with its arguments, is the same request as an envelope entry (T22, agy
+/// calls Aether's own `search`/`session_read` as functions and the ACP update carries the arguments): it becomes that
+/// entry and goes through the normal `parse_reply` and `dispatch_call`, so confirmations, plan mode and every guard
+/// stay as they are and the step is not lost. Any other tool, or arguments that are no object, are not run.
+fn native_attempt_as_envelope(error: &AssistantError, sections: &str) -> Option<crate::assistant::ProviderReply> {
+    let call = error.call.as_ref().filter(|_| error.code == "tool_use" && error.native_tool().is_some())?;
+    if !call.args.is_object() || !native_tools::tools_for(false, sections).iter().any(|t| t["name"] == call.tool.as_str()) { return None; }
+    let response = serde_json::json!({"say": "", "calls": [{"tool": call.tool, "args": call.args}]}).to_string();
+    Some(crate::assistant::ProviderReply { response, model: String::new(), usage: None })
+}
+
 /// Reminder appended when the model returned empty, broken, or unparseable JSON on the first attempt.
 const FORMAT_REMINDER: &str = "
 REMINDER (reply format): answer with ONE valid JSON object and nothing else: {\"say\":\"your answer in Spanish\",\"calls\":[]}. Escape any inner quotes (\\\") and line breaks (\\n) inside \"say\".
@@ -2622,6 +2639,11 @@ impl Aether {
             let per_result = per_result.min(context::TOOL_RESULT_BYTES);
             let (mut attempt, mut used) = self.measured_call(engine, &prompt, sticky, step, false);
             fell_back |= used.fell_back_from.is_some();
+            // A native call of a catalogue tool with its arguments is that envelope call (see `native_attempt_as_envelope`).
+            let sections = format!("{live_test}{pipelines}{github}{mcp}");
+            if let Some(reply) = attempt.as_ref().err().filter(|_| !last).and_then(|e| native_attempt_as_envelope(e, &sections)) { attempt = Ok(reply); }
+            // Markup that leaked next to a valid envelope with calls: those calls are what it meant to run (T22), the rest is dropped.
+            if !last { if let Ok(r) = &mut attempt { if let Some(clean) = protocol::salvage_calls_after_markup(&r.response) { r.response = clean; } } }
             // A native tool call printed as text (DeepSeek's DSML markup, odd/tasks/aether-staff-dsml-tui-selection.md S6)
             // is the same mistake as one the provider rejected: it never reaches `parse_reply` or the chat.
             let native = |attempt: &Result<crate::assistant::ProviderReply, AssistantError>| match attempt {
@@ -2631,9 +2653,13 @@ impl Aether {
             if native(&attempt) && !self.stop.load(Ordering::SeqCst) {
                 // The model reached for a function of its own, which makes the provider drop the whole answer. It is
                 // chance more than a trend: say plainly, once, that it has none, and ask again.
-                let again = if prompt.len() + NO_NATIVE_TOOLS.len() <= limit { format!("{prompt}{NO_NATIVE_TOOLS}") } else { prompt.clone() };
+                // When the provider says which tool it was (agy tries Aether's own catalogue tools), the reminder names it.
+                let named = attempt.as_ref().err().and_then(|e| e.native_tool()).map(named_native_reminder).unwrap_or_default();
+                let again = if prompt.len() + NO_NATIVE_TOOLS.len() + named.len() <= limit { format!("{prompt}{NO_NATIVE_TOOLS}{named}") } else if prompt.len() + NO_NATIVE_TOOLS.len() <= limit { format!("{prompt}{NO_NATIVE_TOOLS}") } else { prompt.clone() };
                 (attempt, used) = self.measured_call(engine, &again, Some(used.engine), step, true);
                 fell_back |= used.fell_back_from.is_some();
+                if let Some(reply) = attempt.as_ref().err().filter(|_| !last).and_then(|e| native_attempt_as_envelope(e, &sections)) { attempt = Ok(reply); }
+                if !last { if let Ok(r) = &mut attempt { if let Some(clean) = protocol::salvage_calls_after_markup(&r.response) { r.response = clean; } } }
                 // Still markup after the reminder: drop it, and say why below.
                 if matches!(&attempt, Ok(r) if protocol::leaked_native_tools(&r.response)) {
                     attempt = Err(AssistantError::new(NATIVE_MARKUP, "markup de herramientas nativas en la respuesta"));

@@ -49,10 +49,48 @@ pub(crate) const LIVE_WINDOW_MS: u64 = 2 * 60 * 60 * 1000;
 // Errors, limits, requests
 // ---------------------------------------------------------------------------------------------
 
+/// The call a model made as a native function: the same request as an envelope entry. Kept only to be run through the
+/// engine's own gate; `Debug` shows the tool and never the arguments.
+#[derive(Clone, PartialEq, Eq)]
+pub struct NativeCall { pub tool: String, pub args: serde_json::Value }
+impl std::fmt::Debug for NativeCall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "NativeCall({})", self.tool) }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct AssistantError { pub code: &'static str, pub message: String }
+pub struct AssistantError {
+    pub code: &'static str,
+    pub message: String,
+    /// What the trace and the logs may keep and the user never sees (the tool a model tried: name and kind only).
+    #[serde(skip)]
+    pub detail: Option<String>,
+    /// With a `tool_use`: the call itself, when the provider could read it (see `NativeCall`).
+    #[serde(skip)]
+    pub call: Option<NativeCall>,
+}
 impl AssistantError {
-    pub fn new(code: &'static str, message: impl Into<String>) -> Self { Self { code, message: message.into() } }
+    pub fn new(code: &'static str, message: impl Into<String>) -> Self { Self { code, message: message.into(), detail: None, call: None } }
+
+    /// A provider dropped a turn because the model reached for a native tool of its own. `name` and `kind` are already
+    /// cleaned by the provider and kept in `detail` as `tool=<name> kind=<kind>`, never arguments or content;
+    /// `message` stays the same fixed sentence.
+    pub fn tool_use(message: &str, name: &str, kind: &str) -> Self {
+        let detail = [("tool", name), ("kind", kind)].into_iter().filter(|(_, v)| !v.is_empty()).map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" ");
+        Self { code: "tool_use", message: message.to_owned(), detail: Some(detail).filter(|d| !d.is_empty()), call: None }
+    }
+
+    /// A `tool_use` that also carries the call the model made.
+    pub fn with_call(mut self, tool: &str, args: serde_json::Value) -> Self {
+        self.call = Some(NativeCall { tool: tool.to_owned(), args });
+        self
+    }
+
+    /// The tool a `tool_use` error names, if it did.
+    pub fn native_tool(&self) -> Option<&str> {
+        if self.code != "tool_use" { return None; }
+        let rest = self.detail.as_deref()?.strip_prefix("tool=")?;
+        Some(rest.split(' ').next().unwrap_or(rest)).filter(|n| !n.is_empty() && *n != "unknown")
+    }
 }
 
 /// Configurable bounds for one provider run.

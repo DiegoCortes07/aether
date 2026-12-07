@@ -325,6 +325,88 @@ fn tool_calls_server_requests_empty_answers_and_errors_are_rejected() {
 }
 
 #[test]
+fn a_discarded_native_tool_is_named_by_its_name_and_kind_only() {
+    let (p, dir) = fake_acp(r#"
+      if (text === 'update') {
+        send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'tool_call', title: 'view_file C:/secret/SEKRET-PATH.txt', kind: 'read', rawInput: { path: 'SEKRET-ARG' }, content: [{ type: 'text', text: 'SEKRET-CONTENT' }] } } });
+        complete({ usage: { inputTokens: 1 } });
+      } else if (text === 'named') {
+        send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'tool_call_update', toolName: 'run_command', kind: 'execute', rawInput: { command: 'SEKRET-CMD' } } } });
+        complete({ usage: { inputTokens: 1 } });
+      } else if (text === 'request') {
+        send({ jsonrpc: '2.0', id: 99, method: 'session/request_permission', params: { toolCall: { kind: 'edit', rawInput: { path: 'SEKRET-ARG' } } } });
+      } else if (text === 'fs') {
+        send({ jsonrpc: '2.0', id: 98, method: 'fs/read_text_file', params: { path: 'SEKRET-ARG' } });
+      } else if (text === 'bare') {
+        send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'tool_call' } } });
+        complete({ usage: { inputTokens: 1 } });
+      } else {
+        send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ok' } } } });
+        send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+      }
+    "#);
+    const FIXED: &str = "AGY intentó usar una herramienta nativa; se descartó la respuesta";
+    let run = |q: &str| p.run(q, &AtomicBool::new(false), &limits()).unwrap_err();
+    let e = run("update");
+    assert_eq!(e.code, "tool_use");
+    assert_eq!((e.message.as_str(), e.detail.as_deref()), (FIXED, Some("tool=unknown kind=read")));
+    assert_eq!(e.native_tool(), None, "a title with more than a name is no tool name");
+    assert_eq!(e.call, None, "a title is no tool name: it is not run");
+    let e = run("named");
+    assert_eq!((e.message.as_str(), e.detail.as_deref()), (FIXED, Some("tool=run_command kind=execute")));
+    assert_eq!(e.call, Some(crate::assistant::NativeCall { tool: "run_command".into(), args: serde_json::json!({"command": "SEKRET-CMD"}) }));
+    assert!(!format!("{e:?}").contains("SEKRET"), "the arguments never print: {e:?}");
+    let e = run("request");
+    assert_eq!((e.message.as_str(), e.detail.as_deref()), (FIXED, Some("kind=edit")));
+    assert_eq!(e.native_tool(), None);
+    let e = run("fs");
+    assert_eq!((e.message.as_str(), e.detail.as_deref()), (FIXED, Some("kind=fs/read_text_file")));
+    let e = run("bare");
+    assert_eq!((e.message.as_str(), e.detail.as_deref()), (FIXED, None));
+    assert_eq!(p.run("recover", &AtomicBool::new(false), &limits()).unwrap().response, "ok");
+    drop(p);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn only_a_plain_identifier_is_a_tool_name_and_only_an_object_of_args_is_a_call() {
+    let big = "A".repeat(20 * 1024);
+    let long_name = "n".repeat(41);
+    let (p, dir) = fake_acp(&format!(r#"
+      const upd = (u) => {{ send({{ jsonrpc: '2.0', method: 'session/update', params: {{ sessionId: sid, update: Object.assign({{ sessionUpdate: 'tool_call' }}, u) }} }}); complete({{ usage: {{ inputTokens: 1 }} }}); }};
+      if (text === 'big') upd({{ name: 'read_file', rawInput: '{big}' }});
+      else if (text === 'lead') upd({{ toolName: ' read_file', rawInput: {{ path: 'a' }} }});
+      else if (text === 'space') upd({{ name: 'read file', rawInput: {{ path: 'a' }} }});
+      else if (text === 'long') upd({{ name: '{long_name}', rawInput: {{ path: 'a' }} }});
+      else if (text === 'strarg') upd({{ name: 'read_file', rawInput: 'path=a' }});
+      else if (text === 'title') upd({{ title: 'read_file', rawInput: {{ path: 'a' }} }});
+      else if (text === 'path') upd({{ title: 'C:/x/SEKRET.txt', kind: 'read', rawInput: {{ path: 'a' }} }});
+      else if (text === 'ok') upd({{ name: 'read_file', rawInput: {{ path: 'a' }} }});
+    "#));
+    let run = |q: &str| p.run(q, &AtomicBool::new(false), &limits()).unwrap_err();
+    for q in ["big", "lead", "space", "long", "strarg", "title"] {
+        let e = run(q);
+        assert_eq!(e.code, "tool_use", "{q}");
+        assert_eq!(e.call, None, "{q}: not a call to run");
+    }
+    let e = run("path");
+    assert_eq!(e.detail.as_deref(), Some("tool=unknown kind=read"), "{e:?}");
+    assert!(!format!("{e:?}").contains("SEKRET") && e.native_tool().is_none());
+    let e = run("ok");
+    assert_eq!(e.call, Some(crate::assistant::NativeCall { tool: "read_file".into(), args: serde_json::json!({"path": "a"}) }));
+    drop(p);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn the_legacy_stream_names_the_tool_of_a_tool_step() {
+    let bad = stream(&[init(AGENT_NAME), line(serde_json::json!({"event":"step_update","step_update":{"step_type":"tool","tool_name":"read_file","args":"SEKRET"}})), result("SUCCESS", "x")]);
+    let e = parse_stream(&bad).unwrap_err();
+    assert_eq!((e.code, e.detail.as_deref()), ("tool_use", Some("tool=read_file")));
+    assert!(!format!("{e:?}").contains("SEKRET"), "{e:?}");
+}
+
+#[test]
 fn hangs_floods_and_cancellation_are_bounded_and_respawn_cleanly() {
     let (p, dir) = fake_acp(r#"
       if (text === 'hang') {

@@ -102,3 +102,13 @@ El ajuste se guarda; sobrevive a reiniciar, y cada cambio (también `default`) d
 ## Volver atrás
 
 `/native off` (apaga todos los motores, Claude incluido; `/native default` devuelve el estado por defecto). El camino del sobre JSON no cambió: con el ajuste apagado el turno, el prompt y las pruebas del sobre son los de siempre.
+
+## Envelope: llamadas tras marcas nativas filtradas (T22)
+
+En el camino del sobre (todos los motores; `auto` y AGY lo usan siempre), una respuesta que imprimió marcas de llamada
+nativa (`<invoke name=…>` con sus `<parameter>`, DSML, `<tool_call>`) **y** trae un sobre JSON válido con `calls` se ejecuta con
+esas llamadas: se ignoran las marcas, `say`, `options` y `tasks` se descartan y las llamadas pasan por la puerta de siempre
+(`dispatch_call`, confirmaciones, modo plan). Se aplica a la primera respuesta y al reintento del recordatorio (misma puerta,
+sin gastar otra llamada al modelo), no en el último paso (que no admite llamadas). Un sobre con solo `say` junto a marcas se
+rechaza como antes (podría describir resultados que nunca se ejecutaron), igual que las marcas solas y el `<invoke name="x">`
+suelto.
