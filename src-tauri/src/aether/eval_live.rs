@@ -146,6 +146,12 @@ fn selected(spec: &str, total: usize) -> Vec<usize> {
     out
 }
 
+/// The wall clock as UNIX epoch milliseconds: the moment a question went to AETHER and the moment its answer came back, so a
+/// live answer can be graded against what the agent had done by then (`askedAtMs`, `answeredAtMs`).
+fn epoch_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
 fn env(name: &str) -> Option<String> { std::env::var(name).ok().filter(|v| !v.trim().is_empty()) }
 
 /// The Claude sessions the observer has seen in `cwd`, by id.
@@ -613,11 +619,13 @@ fn ask_native_side(rig: &NativeRig<'_>, side: Side, n: usize, q: &NativeQuestion
     let audit_seen: std::collections::HashSet<String> = rig.memory.audit_list_with_transport(100_000).into_iter().map(|(e, _)| e.id).collect();
     let counts = || (super::protocol::ENVELOPE_REPAIRED.load(std::sync::atomic::Ordering::SeqCst), super::protocol::ENVELOPE_UNREADABLE.load(std::sync::atomic::Ordering::SeqCst));
     let before = counts();
+    let asked_at_ms = epoch_ms();
     let started = Instant::now();
     aether.take_skips();
     let answer = match aether.say(&asked) { Ok(o) => o.reply, Err(e) => format!("ERROR: {}", e.message) };
     let skips = aether.take_skips();
     let ms = started.elapsed().as_millis() as u64;
+    let answered_at_ms = epoch_ms();
     let after = counts();
     aether.set_plan_mode(false);
 
@@ -652,7 +660,7 @@ fn ask_native_side(rig: &NativeRig<'_>, side: Side, n: usize, q: &NativeQuestion
     // Native turns: the usage the CLI reported; the CLI's own model turns are not reported by the runner, so no `modelCalls`.
     let native = mode == "native";
     let mut record = serde_json::json!({
-        "model": rig.model, "asked": asked, "answer": answer, "durationMs": ms, "plan": q.plan,
+        "model": rig.model, "asked": asked, "answer": answer, "durationMs": ms, "askedAtMs": asked_at_ms, "answeredAtMs": answered_at_ms, "plan": q.plan,
         "mode": mode, "ranNatively": native, "nativeRuns": native_runs, "bridgeSessions": bridge_sessions,
         "nativeVerified": native_verified(rig.engine, native, native_runs, bridge_sessions),
         "modelCalls": (!native).then_some(model_calls.len()),
@@ -953,9 +961,11 @@ fn eval_live_answers_a_battery_with_one_claude_model() {
         let mut b_first = mcp.as_ref().filter(|_| env("AETHER_EVAL_MCP_FIRST").as_deref() == Some("1")).map(|side| ask_b(side));
         let counts = || (super::protocol::ENVELOPE_REPAIRED.load(std::sync::atomic::Ordering::SeqCst), super::protocol::ENVELOPE_UNREADABLE.load(std::sync::atomic::Ordering::SeqCst));
         let before_counts = counts();
+        let asked_at_ms = epoch_ms();
         let started = Instant::now();
         let answer = match aether.say(&q.question) { Ok(o) => o.reply, Err(e) => format!("ERROR: {}", e.message) };
         let ms = started.elapsed().as_millis() as u64;
+        let answered_at_ms = epoch_ms();
         let after_counts = counts();
         if let Some(row) = base.and_then(|h| h.join().ok()) { baseline_rows.push(row); }
         let tools: Vec<String> = trace.lock().unwrap().iter()
@@ -964,7 +974,7 @@ fn eval_live_answers_a_battery_with_one_claude_model() {
         eprintln!("[aether {n}] {ms}ms ({} chars, {} tool starts)", answer.chars().count(), tools.len());
         let mut record = serde_json::json!({
             "question": q.question, "model": model, "condition": "aether", "answer": answer,
-            "durationMs": ms, "source": format!("aether-eval-{engine}-q{n}"),
+            "durationMs": ms, "askedAtMs": asked_at_ms, "answeredAtMs": answered_at_ms, "source": format!("aether-eval-{engine}-q{n}"),
         });
         if primary_timeout {
             let hops = hops.lock().unwrap();
@@ -1131,6 +1141,26 @@ fn the_battery_of_the_native_eval_parses_with_the_guards_and_the_history_questio
     // The old mode reads the same file: it only needs `question`.
     let old: Vec<Question> = serde_json::from_str(include_str!("../../../docs/perf/aether-native-battery.json")).unwrap();
     assert_eq!(old.len(), 15);
+}
+
+#[test]
+fn the_epoch_clock_reads_unix_milliseconds_and_never_goes_back() {
+    let (a, b) = (epoch_ms(), epoch_ms());
+    // After 2024-01-01 and in milliseconds (seconds would be 1.7e9, microseconds 1.7e15).
+    assert!((1_704_067_200_000..10_000_000_000_000).contains(&a), "{a}");
+    assert!(b >= a);
+}
+
+#[test]
+fn the_live_agent_battery_parses_in_both_modes_with_six_read_questions_that_name_how_to_check_them() {
+    let text = include_str!("../../../docs/perf/aether-live-battery.json");
+    let questions: Vec<NativeQuestion> = serde_json::from_str(text).unwrap();
+    let ids: Vec<&str> = questions.iter().map(|q| q.id.as_str()).collect();
+    assert_eq!(ids, ["L1", "L2", "L3", "L4", "L5", "L6"]);
+    assert!(questions.iter().all(|q| q.kind == "read" && !q.plan && q.creates_name.is_none() && !q.expected.is_empty()));
+    let raw: Vec<serde_json::Value> = serde_json::from_str(text).unwrap();
+    assert!(raw.iter().all(|q| q["check"].as_str().is_some_and(|c| c.contains("askedAtMs"))));
+    assert_eq!(serde_json::from_str::<Vec<Question>>(text).unwrap().len(), 6);
 }
 
 #[test]

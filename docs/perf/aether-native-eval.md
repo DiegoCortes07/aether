@@ -1137,3 +1137,11 @@ two T21 and two T23 runs, shuffled A-D; truth re-verified.
 - agy loses fewer answers (wrong 6 -> 3) but gains no correct ones; s4 stays wrong on both (it says it could not read
   the transcript, or describes another agy session). agy remains the weakest engine on history questions.
 - Small samples (2 runs per cell); read the direction, not the exact counts.
+
+## Live-agent battery (T24, S18)
+
+`docs/perf/aether-live-battery.json` (L1-L6) is asked about a real coding agent that builds a Tetris in
+`Aether-worktrees/live-tetris` while AETHER answers on every engine (`AETHER_EVAL_CWD` = that folder; the agent is external and
+shared, not started by `AETHER_EVAL_AGENT`). Each question's `check` says how to establish the truth from the agent's
+transcript and git AT the answer's `askedAtMs`. Every answer record (plain and native mode) carries `askedAtMs` and
+`answeredAtMs`, UNIX epoch milliseconds; `durationMs` stays the length of the answer.
