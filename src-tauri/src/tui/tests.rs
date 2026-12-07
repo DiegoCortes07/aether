@@ -6025,6 +6025,13 @@ mod terminal_management {
         pub(super) fn listed(&self) -> usize { self.host.lists.load(Ordering::SeqCst) }
         /// Listings a command made: once its tool checked the host, its question is out.
         pub(super) fn asked(&self) -> usize { self.host.asked.load(Ordering::SeqCst) }
+        /// Whether AETHER has persisted a reply containing `needle` (waiting past host side-effects and SQLite commit).
+        pub(super) fn replied(&self, needle: &str) -> bool {
+            crate::persistence::Memory::open(&self.dir.join(crate::persistence::DB_FILE)).ok().is_some_and(|m| {
+                m.conversation_turns("tui", 20).into_iter().chain(m.aether_turns(20))
+                    .any(|t| t.role == "aether" && t.text.contains(needle))
+            })
+        }
     }
 
     /// One step of a run: the event, sent once `ready` holds and the loop has been quiet for a few polls.
@@ -6152,7 +6159,7 @@ mod terminal_management {
             (Box::new(|| { *before_yes.lock().unwrap() = Some(rig.host.log()); true }), press(KeyCode::Char('s'))),
             (now(), press(KeyCode::Char('í'))),
             (now(), press(KeyCode::Enter)),
-            (Box::new(|| !rig.host.log().is_empty()), press(KeyCode::Esc)),
+            (Box::new(|| !rig.host.log().is_empty() && rig.replied("Terminal olvidada.")), press(KeyCode::Esc)),
         ];
         let frame = drive(panel, board(), steps);
         assert_eq!(before_yes.lock().unwrap().clone(), Some(vec![]), "nothing was forgotten before the yes\n{frame}");
