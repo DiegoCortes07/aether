@@ -1146,6 +1146,12 @@ shared, not started by `AETHER_EVAL_AGENT`). Each question's `check` says how to
 transcript and git AT the answer's `askedAtMs`. Every answer record (plain and native mode) carries `askedAtMs` and
 `answeredAtMs`, UNIX epoch milliseconds; `durationMs` stays the length of the answer.
 
+`AETHER_EVAL_WARMUP_SECS` (T25b; whole seconds, 0 by default, at most 1800) makes a run sleep once its in-process observer is
+running and before its first question, checking nothing. A runbook starts the eval processes first, the agent a little
+later, and the questions begin after the agent has worked that long: the observer is already watching when the agent starts, as
+in the app (a transcript that exists before the observer starts is never adopted by its tailer). It does not change
+`AETHER_EVAL_AGENT_WARMUP_SECS`, the wait of an agent the run starts itself.
+
 ## T24 live-agent test: a Claude Code agent building a Tetris
 
 A real Claude Code agent (`claude -p`, acceptEdits, Bash git/node/npm only) built a Tetris in

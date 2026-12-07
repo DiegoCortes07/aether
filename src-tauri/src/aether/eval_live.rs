@@ -23,6 +23,10 @@
 //! - `AETHER_EVAL_AGENT`: a prompt. When set, a real `claude -p <prompt> --permission-mode dontAsk` starts in the working
 //!   root before the first question, with no hooks and outside any terminal host, and the run waits (up to
 //!   `AETHER_EVAL_AGENT_WAIT_SECS`, default 60) for the observer to see it. It is stopped when the run ends.
+//! - `AETHER_EVAL_WARMUP_SECS`: 0 (default) to 1800. Once the in-process observer is running, and before the first question,
+//!   the run only sleeps this long. A runbook starts the eval processes first and the agent afterwards, so the observer
+//!   is already watching when the agent starts (as in the app) and the questions begin after it has worked a while. It is
+//!   independent of `AETHER_EVAL_AGENT`'s own warmup.
 //! - `AETHER_EVAL_BASELINE_OUT`: also ask each question, at the moment it goes to AETHER, to a plain `claude -p`
 //!   (Haiku 5.5) in the working root, and write its answers there; the next question waits for both, so both answer
 //!   about the same moment of the same agent.
@@ -153,6 +157,12 @@ fn epoch_ms() -> u64 {
 }
 
 fn env(name: &str) -> Option<String> { std::env::var(name).ok().filter(|v| !v.trim().is_empty()) }
+
+/// `AETHER_EVAL_WARMUP_SECS`: whole seconds, 0 (default) to 1800, slept once the observer runs and before the first question.
+fn warmup_secs(raw: Option<&str>) -> Result<u64, String> {
+    let Some(raw) = raw else { return Ok(0) };
+    raw.trim().parse::<u64>().ok().filter(|secs| *secs <= 1800).ok_or_else(|| format!("AETHER_EVAL_WARMUP_SECS: whole seconds from 0 to 1800, not {raw}"))
+}
 
 /// The Claude sessions the observer has seen in `cwd`, by id.
 /// The sessions of `program`'s agent the observer has seen in `cwd`: Claude Code by its agent, Gentle Shell by its source
@@ -828,6 +838,14 @@ fn eval_live_answers_a_battery_with_one_claude_model() {
     // As in the app: the reads the question names run before the first model step.
     aether.set_prefetch(env("AETHER_EVAL_PREFETCH").as_deref() != Some("off"));
 
+    // `AETHER_EVAL_WARMUP_SECS`: the observer is already running, so an agent started now (by a runbook, after this process
+    // began) is seen from its first record, as in the app; the questions start once it has worked this long.
+    let warmup = warmup_secs(env("AETHER_EVAL_WARMUP_SECS").as_deref()).unwrap_or_else(|e| panic!("{e}"));
+    if warmup > 0 {
+        eprintln!("Observer running; first question in {warmup}s");
+        std::thread::sleep(Duration::from_secs(warmup));
+    }
+
     if native_eval {
         assert!(native_eval_supports(&engine), "AETHER_EVAL_NATIVE runs claude, openai, anthropic-api or deepseek, not {engine}");
         // The native path needs the engine attached, and its bridge relay is the built aether-tui, not this test binary.
@@ -1119,6 +1137,18 @@ fn the_native_eval_stops_after_more_than_three_consecutive_answers_with_the_same
     assert!(outcome.aborted.as_deref().is_some_and(|why| why.contains("4 consecutive") && why.contains("usage limit reached")), "{:?}", outcome.aborted);
     assert_eq!(std::fs::read_to_string(&out).unwrap().lines().count(), 9);
     let _ = std::fs::remove_dir_all(out.parent().unwrap());
+}
+
+#[test]
+fn the_warmup_is_whole_seconds_between_zero_and_the_cap_and_anything_else_is_refused() {
+    assert_eq!(warmup_secs(None), Ok(0));
+    assert_eq!(warmup_secs(Some("240")), Ok(240));
+    assert_eq!(warmup_secs(Some(" 0 ")), Ok(0));
+    assert_eq!(warmup_secs(Some("1800")), Ok(1800));
+    for bad in ["1801", "-1", "4m", "1.5"] {
+        let err = warmup_secs(Some(bad)).unwrap_err();
+        assert_eq!(err, format!("AETHER_EVAL_WARMUP_SECS: whole seconds from 0 to 1800, not {bad}"));
+    }
 }
 
 #[test]
