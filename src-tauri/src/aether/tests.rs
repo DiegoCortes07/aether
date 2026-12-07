@@ -4896,6 +4896,21 @@ fn rules_send_current_activity_questions_to_the_tail() {
     assert!(RULES.contains("offset 0 with eof=false is the start of the session, not the absence of current activity"));
 }
 
+#[test]
+fn rules_ground_live_agent_claims_in_the_session_and_count_commits_with_rev_list() {
+    let native = native_tools::turn_rules();
+    for text in [RULES, native.as_str()] {
+        for phrase in [
+            "Before saying an agent is not working, has finished or ran no tests, check its session",
+            "agent_status, session_list with folder, or session_read index",
+            "git never proves an agent's absence or its tests",
+            "A limited git log is not a total: count commits with git rev-list --count HEAD",
+        ] {
+            assert!(text.contains(phrase), "missing: {phrase}");
+        }
+    }
+}
+
 // ---- conversation binding (the TUI keeps its own conversation; the engine is the same) -----------
 
 fn conversation_rows(m: &Memory, key: &str) -> Vec<(String, String)> {
