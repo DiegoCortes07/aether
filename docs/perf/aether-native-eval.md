@@ -1178,3 +1178,11 @@ its own `askedAt`:
 Live questions are much harder than history ones (history native T21: 27/2/1). The recurring errors: «no agent is
 working» or «it finished» while it was on phases 7-8 (L1, L4), «no tests were run» after 8+ runs (L3), and commit
 counts one below the truth (5 vs 6). Native beats the envelope again. Diagnosis of why AETHER under-sees a live agent: T25.
+
+### T26 live re-run (observer first): setup flaw, read rate only
+
+The eval processes started first (their observer running) and the Tetris agent 15 s later in `live-tetris-2`, as in
+the real app; but the questions still named `live-tetris` (the T24 folder, whose agent had finished), so the answers are
+not graded. What the run does show: 36 of 36 answers read the live agent's session (T24: 14 of 36), and DeepSeek used
+the session tools in 12 of 12 answers (T24: 2 of 12). The observer starting after the agent was the main cause of the
+T24 misses. A clean re-run with questions naming the live folder follows (T27).
