@@ -1145,3 +1145,30 @@ two T21 and two T23 runs, shuffled A-D; truth re-verified.
 shared, not started by `AETHER_EVAL_AGENT`). Each question's `check` says how to establish the truth from the agent's
 transcript and git AT the answer's `askedAtMs`. Every answer record (plain and native mode) carries `askedAtMs` and
 `answeredAtMs`, UNIX epoch milliseconds; `durationMs` stays the length of the answer.
+
+## T24 live-agent test: a Claude Code agent building a Tetris
+
+A real Claude Code agent (`claude -p`, acceptEdits, Bash git/node/npm only) built a Tetris in
+`C:\Users\diego\Aether-worktrees\live-tetris` on 2026-12-07: 9 phases and 9 commits between 00:13:23 and 00:19:14, its
+final message at 00:19:31, 8+ `node --test` runs (11 -> 62 passing, with RED steps), no question to the user. From 00:17:10
+to 00:21:31, while it worked on phases 5-9 and shortly after it finished, AETHER answered six questions about it
+(`docs/perf/aether-live-battery.json`, L1-L6) on four engines at once: claude, openai and deepseek through the native
+harness (both sides, 1 run) and agy in plain mode. Every engine exited cleanly; no answer was lost to a fixed failure.
+
+One blind grader graded the 42 answers without knowing the engine or the side, each against the agent's timeline at
+its own `askedAt`:
+
+| Engine / side | C/P/W (of 6) | Median / max latency (s) |
+|---|---|---|
+| Claude native | 2/3/1 | 11.0 / 18.6 |
+| Claude envelope | 1/3/2 | 13.9 / 130.2 |
+| Codex native | 1/5/0 | 20.9 / 28.0 |
+| Codex envelope | 0/3/3 | 7.5 / 18.1 |
+| DeepSeek native | 0/2/4 | 9.5 / 22.3 |
+| DeepSeek envelope | 0/2/4 | 4.2 / 6.4 |
+| agy (envelope) | 2/3/1 | - |
+| All native / all envelope | 3/10/5 vs 1/8/9 | |
+
+Live questions are much harder than history ones (history native T21: 27/2/1). The recurring errors: «no agent is
+working» or «it finished» while it was on phases 7-8 (L1, L4), «no tests were run» after 8+ runs (L3), and commit
+counts one below the truth (5 vs 6). Native beats the envelope again. Diagnosis of why AETHER under-sees a live agent: T25.
