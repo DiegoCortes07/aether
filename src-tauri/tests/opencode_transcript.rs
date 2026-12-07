@@ -1,6 +1,6 @@
 #[path = "../src/opencode_transcript.rs"]
 mod opencode_transcript;
-pub use agent_radar_lib::{opencode_process, pi_transcript};
+pub use agent_radar_lib::{native_transcript, opencode_process, pi_transcript};
 use opencode_transcript::OpenCodeTranscriptStore;
 use serde_json::json;
 use std::sync::{Arc, Mutex};
