@@ -1045,3 +1045,35 @@ recorded truth and found no difference. Grades: `.aether-test-temp/blind-grades-
 - Claude envelope dropped (h2 lost twice to native tool markup, h4 one false claim). The markup pattern already existed
   in T18, where the reminder retry recovered it.
 - agy answers again but is weak: 2 correct of 10; h2 lost twice to the model trying a native tool. Next work.
+
+## T22 agy tier probe
+
+Live, agy over ACP (envelope path), plain mode, questions h2 and h3 (battery 10-11), 2 runs per model, nothing changed in code or defaults. The `gemini-4-hydrogen-low` row marked same session was run right after the three tiers, with the same method (2 runs); the T22 writer's earlier figure (10 calls, 5 tool_use of which 4 `manage_task`, 2 of 4 "no data") is kept in the Reading for reference.
+
+| Model | Model calls | Ended in tool_use (tool) | Converted to envelope call | Answers lost to fixed text | Answers saying "no data" | Latency median / max | Input / output tokens | Tool starts |
+|---|---|---|---|---|---|---|---|---|
+| gemini-4-hydrogen-low (same session) | 13 | 5 (4 `manage_task`, 1 `session_read`) | not visible | 0 of 4 | 1 of 4 | 7.5 s / 11.2 s | n/a / 7266 | 20 |
+| gemini-4-hydrogen-medium | 8 | 0 | 0 observed | 0 of 4 | 0 of 4 | 16.3 s / 21.7 s | n/a / 20047 | 25 |
+| gemini-4-neon-low | 8 | 0 | 0 observed | 0 of 4 | 2 of 4 | 15.7 s / 19.6 s | n/a / 10091 | 21 |
+| gemini-4-carbon-low | 8 | 0 | 0 observed | 0 of 4 | 1 of 4 | 14.7 s / 64.0 s | n/a / 8048 | 29 |
+
+Method: counts come from the eval trace (`error`/`errorDetail` per model call; "fixed text" is the harness `fixedFailure` prefix list; "no data" is a plain match on «no tengo», «no pude», «no encuentro» anywhere in the answer). agy reports no input tokens. A tool_use that the code converts into an envelope call leaves no marker in the trace, so "converted" can only say none was visible as an error. All 6 runs started and finished without a refusal or a startup error.
+
+Reading: in the same session hydrogen-low ended 5 of 13 model calls in tool_use (4 `manage_task`, 1 `session_read`, a catalogue tool attempted natively), close to the writer's earlier 5 of 10, while the three other tiers ended 0 of 24 calls (8 each) in tool_use. So the difference holds in two separate sessions, although each sample is only 4 answers per model. No answer was lost to a fixed text on any tier. On "no data" answers (a text pattern, not graded correctness, no blind grading) hydrogen-low had 1 of 4 this time against 2 of 4 earlier, hydrogen-medium 0, carbon-low 1 and neon-low 2, so that count does not separate the tiers. Hydrogen-low calls were faster (median 7.5 s, max 11.2 s) and used fewer output tokens than hydrogen-medium (7266 vs 20047), but its tool_use calls were discarded, so it made 13 calls for 4 answers against 8 for the others. carbon-low had one 64 s call; the other tiers stayed under 22 s.
+
+### T22 agy tier probe: blind grading
+
+One grader graded the 16 answers of the tier probe (h2 and h3, 2 runs, one answer per model, shuffled A-D), with the
+earlier rubric. «No data» answers count as wrong.
+
+| Model | Correct / partial / wrong (of 4) | Model calls ending in tool_use |
+|---|---|---|
+| gemini-4-hydrogen-medium | 2 / 2 / 0 | 0 of 8 |
+| gemini-4-hydrogen-low (default since 6b65de5) | 0 / 3 / 1 | 5 of 13 |
+| gemini-4-neon-low | 0 / 2 / 2 | 0 of 8 |
+| gemini-4-carbon-low | 0 / 2 / 2 | 0 of 8 |
+
+hydrogen-medium is the only tier with correct answers (both h2 runs) and no wrong ones; every tier got h3 only partly
+(none mentions «no redirects» or «never refreshed»). It costs about 2.5x the output tokens of hydrogen-low per call but
+needs fewer calls (8 vs 13 for the same 4 answers). Small sample (4 answers per model). Decision: the agy default moves
+to gemini-4-hydrogen-medium (T22d).
