@@ -4905,6 +4905,9 @@ fn rules_ground_live_agent_claims_in_the_session_and_count_commits_with_rev_list
             "agent_status, session_list with folder, or session_read index",
             "git never proves an agent's absence or its tests",
             "A limited git log is not a total: count commits with git rev-list --count HEAD",
+            "This status guidance does not replace the tools or the existing confirmation and safety rules that requested actions need.",
+            "no rellenes el hueco con lo que supones del agente",
+            "Synthesize from Git and session evidence, not a one-liner.",
         ] {
             assert!(text.contains(phrase), "missing: {phrase}");
         }
