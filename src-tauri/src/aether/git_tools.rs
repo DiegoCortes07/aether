@@ -231,7 +231,9 @@ pub(super) fn read_only_args(sub: &str, args: &[String]) -> Result<Vec<String>, 
     if sub == "blame" { out.push("--no-textconv".into()); }
     let options = || args.iter().take_while(|a| *a != "--");
     let limited = options().any(|a| a.starts_with("-n") || a.starts_with("--max-count") || (a.starts_with('-') && a.len() > 1 && a[1..].bytes().all(|c| c.is_ascii_digit())));
-    if matches!(sub, "log" | "rev-list") && !limited { out.push(DEFAULT_LOG_LIMIT.into()); }
+    // `rev-list --count` prints one line: a default cap would turn the total into 200.
+    let counted = sub == "rev-list" && options().any(|a| a == "--count");
+    if matches!(sub, "log" | "rev-list") && !limited && !counted { out.push(DEFAULT_LOG_LIMIT.into()); }
     out.extend(args.iter().cloned());
     Ok(out)
 }

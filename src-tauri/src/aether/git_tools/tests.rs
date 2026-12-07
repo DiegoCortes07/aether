@@ -133,6 +133,14 @@ fn read_only_git_gets_safe_defaults_and_a_limit() {
 }
 
 #[test]
+fn counting_commits_with_rev_list_is_not_capped_by_the_default_limit() {
+    let cap = "--max-count=200".to_owned();
+    assert!(!read_only_args("rev-list", &strs(&["--count", "HEAD"])).unwrap().contains(&cap), "a count is one line: no cap");
+    assert!(read_only_args("rev-list", &strs(&["HEAD"])).unwrap().contains(&cap), "a plain rev-list keeps the cap");
+    assert!(read_only_args("log", &strs(&["--count"])).unwrap().contains(&cap), "only rev-list counts");
+}
+
+#[test]
 fn anything_that_writes_runs_a_program_or_reads_outside_the_repo_is_refused() {
     for (sub, args) in [("push", vec![]), ("commit", vec!["-m", "x"]), ("checkout", vec!["main"]), ("reset", vec!["--hard"]), ("config", vec!["--list"]),
         ("fetch", vec![]), ("-C", vec!["..", "log"]), ("branch", vec!["new-branch"]), ("branch", vec!["-D", "feat"]), ("branch", vec!["-m", "a", "b"]),
