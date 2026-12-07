@@ -76,7 +76,12 @@ const NO_PROMPT: &str = "sin prompts observados";
 pub(super) fn find_prompt(events: &[AgentEvent], session: &str) -> Option<Last> {
     let mut textless = None;
     for e in events.iter().rev().filter(|e| e.kind == Kind::Prompt && belongs(e, session)) {
-        let text = e.text.as_deref().or(e.detail.as_deref()).map(|t| sanitize_head(t, MAX_CHARS)).filter(|t| !t.is_empty());
+        let text = e.text.as_deref().or(e.detail.as_deref()).map(|text| {
+            let shown = if crate::aether::Aether::research_refusal(text).is_some() {
+                crate::aether::Aether::OMITTED_RESEARCH_REQUEST
+            } else { text };
+            sanitize_head(shown, MAX_CHARS)
+        }).filter(|t| !t.is_empty());
         match text {
             Some(text) => return Some(Last { ts: e.ts, actor: None, text: Some(text) }),
             None if textless.is_none() => textless = Some(Last { ts: e.ts, actor: None, text: None }),

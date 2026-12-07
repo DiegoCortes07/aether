@@ -199,8 +199,26 @@ impl Aether {
     /// follows its agent, so `/missions`, `/discard` and `/merge` name the terminal that runs it now.
     pub(in crate::aether) fn mission_restarted(&self, target: &str, new: &str) {
         let Some(old) = target.strip_prefix("t-") else { return };
-        for m in self.missions.lock().unwrap().iter_mut().filter(|m| m.hosted == old) {
-            m.hosted = new.to_owned();
+        if old == new { return; }
+        let requests = {
+            let mut stops = self.mission_stops.lock().unwrap();
+            let mut missions = self.missions.lock().unwrap();
+            let mut requests = Vec::new();
+            for m in missions.iter_mut().filter(|m| m.hosted == old) {
+                m.hosted = new.to_owned();
+                if m.discarded || m.merged.is_some() { continue; }
+                m.settled = None;
+                m.settled_ms = None;
+                m.failed = None;
+                m.ready = None;
+                requests.push(m.request.clone());
+            }
+            stops.remove(old);
+            requests
+        };
+        for request in requests {
+            // Restart follows the replacement host but never replays the first instruction.
+            self.spawn_mission_watch(request, new.to_owned(), None);
         }
     }
 

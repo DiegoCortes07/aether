@@ -90,10 +90,27 @@ fn review_refactor_and_search_words_decide_their_kind() {
     assert_eq!(classify("revisa los tests del backend"), Kind::Review, "a review beats the backend words it names");
     assert_eq!(classify("juzga el diff de la API"), Kind::Review);
     assert_eq!(classify("refactoriza el módulo de cuotas"), Kind::Refactor);
-    assert_eq!(classify("refactor del backend en Rust con TDD"), Kind::Backend, "more backend words than refactor words");
+    assert_eq!(classify("refactor del backend en Rust con TDD"), Kind::Refactor, "the requested refactor takes precedence over the technologies it names");
     assert_eq!(classify("investiga cómo se guarda la sesión"), Kind::Search);
     let r = recommend("revisa el diff de esta rama", &all()).unwrap();
     assert!(r.reason.contains("Gentle Shell") && r.reason.contains("revisar un diff"), "{}", r.reason);
+}
+
+#[test]
+fn explicit_deliverable_routes_before_incidental_launch_vocabulary() {
+    let cases = [
+        ("Implementa la validación del brief de UI: documentacion, README, interfaz y pantallas", Kind::Backend, "gentle-shell"),
+        ("Por favor, implementa con TDD el parser del README de la TUI", Kind::Backend, "gentle-shell"),
+        ("Implementa una nueva interfaz para el parser de Rust con tests", Kind::Frontend, "claude"),
+        ("Refactoriza el backend en Rust con TDD para la UI de React", Kind::Refactor, "gentle-shell"),
+        ("Documenta la API, el parser y los tests del backend en Rust", Kind::Docs, "claude"),
+        ("Review the React UI, frontend and CSS", Kind::Review, "gentle-shell"),
+    ];
+    for (task, kind, program) in cases {
+        let chosen = recommend(task, &all()).unwrap();
+        assert_eq!((chosen.kind, chosen.program.as_str()), (kind, program), "{task}");
+        assert_eq!(ranked(task, &all())[0].program, program, "{task}");
+    }
 }
 
 #[test]

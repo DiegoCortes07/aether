@@ -517,7 +517,25 @@ pub(crate) const PURPOSE_CHARS: usize = 600;
 /// Characters of the task the choice's confirmation names: enough to tell which request it answers.
 const CONFIRMED_TASK_CHARS: usize = 120;
 
-/// `recommended`: what AETHER advises for a Gentle Shell start whose choice was just made; `None` anywhere else.
+/// A text-only client can change the choice by asking for different settings instead of approving it.
+pub(super) const CHANGE_IN_WORDS: &str = "para cambiar el modelo, el esfuerzo o el perfil, dímelo en vez de confirmar";
+
+/// The single effective Gentle Shell choice. Unset values still distinguish profile inheritance from defaults.
+pub(super) fn describe_effective_gentle(launch: &LaunchOptions) -> String {
+    let inherited = launch.profile.is_some();
+    let model = launch.model.as_deref().map_or_else(
+        || if inherited { "del perfil".to_owned() } else { "por defecto".to_owned() },
+        |m| clean(m, 80),
+    );
+    let effort = launch.effort.as_deref().map_or_else(
+        || if inherited { "del perfil".to_owned() } else { "por defecto".to_owned() },
+        |e| clean(e, 20),
+    );
+    let profile = launch.profile.as_deref().map_or_else(|| "sin perfil".to_owned(), |p| format!("perfil {}", clean(p, 60)));
+    format!(" con modelo {model}, esfuerzo {effort}, {profile}")
+}
+
+/// `recommended` identifies a Gentle Shell start whose choice was just made; advice belongs in the picker only.
 pub(super) fn launch_summary(proposal: &Proposal, target: &str, then: Option<&Followup>, note: Option<&str>, recommended: Option<&launch::Recommended>) -> String {
     let what = start_text(proposal, target, recommended);
     match (then, note) {

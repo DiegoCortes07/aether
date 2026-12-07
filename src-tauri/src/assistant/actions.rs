@@ -523,7 +523,7 @@ impl Registry {
                     // "!" opens the agent's own shell mode: that is a command, not a message.
                     if text.starts_with('!') { return Err(invalid("Un mensaje que empieza con ! ejecutaría un comando de shell; no se permite")); }
                     if text.chars().count() > MAX_PAYLOAD_CHARS { return Err(invalid("El mensaje a enviar es demasiado largo")); }
-                    match super::policy::danger(&text) {
+                    match super::policy::agent_danger(&text) {
                         super::policy::Danger::Deny(why) => return Err(AssistantError::new("action_blocked", format!("Bloqueado por seguridad: {why}"))),
                         super::policy::Danger::Max(reasons) => danger = reasons,
                         super::policy::Danger::None => {}

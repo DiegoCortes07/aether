@@ -38,9 +38,16 @@ struct Fake {
     plan_on: AtomicBool,
     /// The characters of a message its engine reads, as the test sets it; `None`: it says nothing of it.
     message_chars: Mutex<Option<usize>>,
+    bound: Mutex<Option<aether::protocol::BoundChoice>>,
 }
 
 impl Engine for Fake {
+    fn bound_choice(&self) -> Option<aether::protocol::BoundChoice> { self.bound.lock().unwrap().clone() }
+    fn choose_bound(&self, choice: &aether::protocol::BoundChoice) -> Option<aether::protocol::BriefChoicePayload> {
+        let mut bound = self.bound.lock().unwrap();
+        if bound.as_ref() != Some(choice) { return None; }
+        Some(bound.take()?.payload().clone())
+    }
     fn mission_unchanged(&self, folder: &str) -> Option<String> { folder.ends_with("mission-unchanged").then(|| "f48c900".to_owned()) }
     fn set_plan_mode(&self, on: bool) {
         self.plans.lock().unwrap().push(on);
@@ -94,7 +101,7 @@ fn turn(role: &str, text: &str) -> AetherTurn {
 
 fn fixture(history: Vec<AetherTurn>, cancel_ends_turn: bool) -> (Arc<Fake>, Sender<AetherEvent>, Panel) {
     let (release, gate) = channel();
-    let fake = Arc::new(Fake { said: Mutex::default(), scopes: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn, question: Mutex::default(), plans: Mutex::default(), edits: Mutex::default(), edits_on: AtomicBool::new(false), plan_on: AtomicBool::new(false), message_chars: Mutex::default() });
+    let fake = Arc::new(Fake { said: Mutex::default(), scopes: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn, question: Mutex::default(), plans: Mutex::default(), edits: Mutex::default(), edits_on: AtomicBool::new(false), plan_on: AtomicBool::new(false), message_chars: Mutex::default(), bound: Mutex::default() });
     let (tx, rx) = channel();
     // The chat opens empty; `history` is what a test wants on screen from the start.
     let panel = Panel::new(fake.clone(), rx).seeded(&history);
@@ -178,7 +185,7 @@ fn a_header_only_event_keeps_the_laid_out_transcript_and_a_message_still_relays_
 fn a_new_chat_is_empty_and_says_so_with_one_quiet_line() {
     // S27: «cada vez que abra la sesión de aether, el chat se encuentre vacio».
     let (release, gate) = channel();
-    let fake = Arc::new(Fake { said: Mutex::default(), scopes: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn: false, question: Mutex::default(), plans: Mutex::default(), plan_on: std::sync::atomic::AtomicBool::new(false), edits: Mutex::default(), edits_on: std::sync::atomic::AtomicBool::new(false), message_chars: Mutex::default() });
+    let fake = Arc::new(Fake { said: Mutex::default(), scopes: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn: false, question: Mutex::default(), plans: Mutex::default(), plan_on: std::sync::atomic::AtomicBool::new(false), edits: Mutex::default(), edits_on: std::sync::atomic::AtomicBool::new(false), message_chars: Mutex::default(), bound: Mutex::default() });
     let (_tx, rx) = channel();
     let panel = Panel::new(fake, rx);
     assert_eq!(panel.log().entries().count(), 0);
@@ -204,6 +211,30 @@ fn enter_sends_on_a_background_thread_and_the_ui_never_waits_for_the_turn() {
     wait_idle(&mut panel);
     assert_eq!(*fake.said.lock().unwrap(), ["hola"]);
     assert!(panel.note().is_none());
+}
+
+#[test]
+fn unsafe_web_research_is_not_recorded_or_retained_in_the_panel() {
+    let (root, fake, _, mut panel) = rooted();
+    let request = "Investiga cuándo salió Node.js, mi número de empleado es 654321";
+    assert_eq!(panel.submit("Hola"), Submit::Sent);
+    assert_eq!(panel.submit_input(request, Some("research-scope")), Submit::Queued);
+    assert_eq!(panel.last_submitted, None);
+    assert_eq!(panel.last_input_origin.as_ref().and_then(|origin| origin.get()), Some(&false));
+    assert!(!panel.queued().join("\n").contains("654321"));
+    assert!(!panel.pending_tasks().join("\n").contains("654321"));
+    panel.prompt_command("guardar privado", Some(request));
+    assert_eq!(panel.note(), Some("No guardé el prompt: la última consulta web contiene datos no aptos para enviar."));
+    assert!(!root.0.join(crate::tui::prompts::PROMPTS).exists());
+
+    fake.release.send(Ok(())).unwrap();
+    wait_until(&mut panel, || said(&fake).len() == 2);
+    assert_eq!(said(&fake)[1], "La consulta sería: «[oculta]». Contiene datos no aptos para enviar; quítalos o edítalos.");
+    assert_eq!(panel.last_submitted, None);
+    assert!(matches!(panel.log().entries().last(), Some(Entry::User(text)) if text == aether::Aether::OMITTED_RESEARCH_REQUEST));
+    assert!(!texts(&panel).join("\n").contains("654321"));
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
 }
 
 // ---------- terminal-manager S14: the message queue ----------
@@ -1019,15 +1050,21 @@ impl Provider for RecoveryProvider {
     fn model(&self) -> String { "canned".into() }
     fn readiness(&self) -> Result<(), String> { Ok(()) }
     fn run(&self, _: &str, _: &AtomicBool, _: &crate::assistant::Limits) -> Result<ProviderReply, AssistantError> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
+        let attempt = self.calls.fetch_add(1, Ordering::SeqCst);
         if let (Some(entered), Some(release)) = (&self.entered, &self.release) {
             entered.send(()).unwrap();
             release.lock().unwrap().recv_timeout(Duration::from_secs(2)).unwrap();
-            return Err(AssistantError::new("timeout", "fallo de prueba"));
+            return Err(match attempt {
+                0 => AssistantError::new("timeout", format!("fallo de prueba: Authorization: Bearer {RECOVERY_TEST_MARKER}")),
+                1 | 2 => AssistantError::new("forbidden", crate::assistant_openai_api::FORBIDDEN),
+                _ => AssistantError::new("no_balance", "sin saldo de prueba"),
+            });
         }
         Ok(ProviderReply { response: r#"{"say":"respuesta secundaria"}"#.into(), model: self.model(), usage: None })
     }
 }
+
+const RECOVERY_TEST_MARKER: &str = "synthetic-key-fixture-not-for-use";
 
 struct RecoveryNoKeys;
 impl KeyStore for RecoveryNoKeys {
@@ -1037,7 +1074,7 @@ impl KeyStore for RecoveryNoKeys {
 }
 
 #[test]
-fn interactive_provider_recovery_never_hops_or_submits_on_choice() {
+fn radar_s8_interactive_provider_recovery_never_hops_or_submits_on_choice() {
     use crate::tui::keys::{Action, ProviderRecovery};
     let dir = Dir(std::env::temp_dir().join(format!("agent-radar-recovery-{}", uuid::Uuid::new_v4())));
     std::fs::create_dir_all(&dir.0).unwrap();
@@ -1054,6 +1091,10 @@ fn interactive_provider_recovery_never_hops_or_submits_on_choice() {
     assistant.set_engine("openai-api", true, 1).unwrap();
     let saved = assistant.engine_settings();
     let mut panel = Panel::open_with_keys(chat, Box::new(RecoveryNoKeys));
+    let notices = |panel: &Panel| panel.log().entries().filter_map(|entry| match entry {
+        Entry::Notice(text) => Some(text.as_str()),
+        _ => None,
+    }).collect::<Vec<_>>().join("\n");
 
     for (button, expected) in [(ProviderRecovery::Picker, Action::OpenProviderModal), (ProviderRecovery::Keep, Action::Redraw)] {
         assert_eq!(panel.submit("hola"), Submit::Sent);
@@ -1064,14 +1105,23 @@ fn interactive_provider_recovery_never_hops_or_submits_on_choice() {
         release.send(()).unwrap();
         wait_idle(&mut panel);
         assert_eq!(secondary.calls.load(Ordering::SeqCst), 0);
-        let text = all_text(120, 40, &panel);
-        assert!(text.contains("No pude continuar con openai-api") && text.contains("fallo de prueba"), "{text}");
-        assert!(text.contains("Abrir selector de proveedor") && text.contains("Mantener proveedor"), "{text}");
-        let (_, inner) = screen(120, 40, &panel);
+        // The transcript can scroll the explanation off-screen while the three buttons stay visible.
+        let text = notices(&panel);
+        let why = if button == ProviderRecovery::Picker { "fallo de prueba" } else { "OpenAI denegó el acceso" };
+        assert!(text.contains(&format!("No pude continuar con openai-api: {why}")), "{text}");
+        assert_eq!(panel.engine_label().as_deref(), Some("openai-api no disponible"));
+        assert!(text.contains("Para abrir la entrada oculta de la clave, usa /key openai."), "{text}");
+        assert!(text.contains("/provider deepseek"), "{text}");
+        let (rows, inner) = screen(120, 40, &panel);
+        let shown = rows.iter().map(|row| text_of(row)).collect::<Vec<_>>().join("\n");
+        assert!(!text.contains(RECOVERY_TEST_MARKER) && !shown.contains(RECOVERY_TEST_MARKER), "the provider diagnostic must not echo a credential");
+        for label in ["Abrir selector de proveedor", "Mantener proveedor", "Desactivar fallback"] {
+            assert!(shown.contains(label), "{shown}");
+        }
         let visible = panel.recovery_on_screen(inner);
-        assert_eq!(visible, [Some(ProviderRecovery::Picker), Some(ProviderRecovery::Keep)]);
+        assert_eq!(visible, [Some(ProviderRecovery::Picker), Some(ProviderRecovery::Keep), Some(ProviderRecovery::DisableFallback)]);
         let index = usize::from(button == ProviderRecovery::Keep);
-        let (_, rect) = panel.buttons_on_screen(inner, 2).into_iter().find(|(i, _)| *i == index).unwrap();
+        let (_, rect) = panel.buttons_on_screen(inner, 3).into_iter().find(|(i, _)| *i == index).unwrap();
         assert_eq!(panel.recovery_at(inner, ratatui::layout::Position::new(rect.x, rect.y)), Some(button));
         let mut keys = crate::tui::keys::State::default();
         keys.focus = crate::tui::keys::Focus::Input;
@@ -1085,13 +1135,46 @@ fn interactive_provider_recovery_never_hops_or_submits_on_choice() {
         assert!(keys.input.is_empty());
         assert_eq!(panel.consume_provider_recovery(chosen), expected);
         assert_eq!(panel.consume_provider_recovery(button), Action::None, "a consumed choice cannot be replayed");
+        assert!(panel.can_set_key());
+        keys.input = "/key openai".into();
+        assert_eq!(keys.handle(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)), Action::SecretStart);
+        assert_eq!(keys.secret_target, Some(crate::tui::keys::SecretTarget::OpenAi));
+        assert!(keys.input.is_empty(), "key entry is separate from chat input");
         panel.poll();
         assert_eq!(assistant.engine_settings(), saved);
         assert_eq!(secondary.calls.load(Ordering::SeqCst), 0);
         assert_eq!(panel.queued(), ["mensaje en cola"]);
         assert!(panel.queue_paused());
     }
-    assert_eq!(primary.calls.load(Ordering::SeqCst), 2, "one attempt per explicit message");
+    assert_eq!(panel.submit("otro intento explícito"), Submit::Sent);
+    ready.recv_timeout(Duration::from_secs(2)).unwrap();
+    release.send(()).unwrap();
+    wait_idle(&mut panel);
+    let text = notices(&panel);
+    assert_eq!(text.matches("OpenAI denegó el acceso").count(), 1, "{text}");
+    assert_eq!(text.matches("fallo de prueba").count(), 1, "{text}");
+    assert_eq!(panel.engine_label().as_deref(), Some("openai-api no disponible"));
+    assert!(!panel.log.provider_recovery_open());
+    assert_eq!(assistant.engine_settings(), saved);
+    assert_eq!(secondary.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(panel.submit("comprobar otro fallo"), Submit::Sent);
+    ready.recv_timeout(Duration::from_secs(2)).unwrap();
+    release.send(()).unwrap();
+    wait_idle(&mut panel);
+    let (_, inner) = screen(120, 40, &panel);
+    let mut keys = crate::tui::keys::State::default();
+    keys.focus = crate::tui::keys::Focus::Input;
+    keys.recovery_choices = panel.recovery_on_screen(inner);
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    assert_eq!(keys.handle(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE)), Action::ProviderRecovery(ProviderRecovery::DisableFallback));
+    assert_eq!(assistant.engine_settings(), saved, "failure alone does not change settings");
+    assert_eq!(panel.consume_provider_recovery(ProviderRecovery::DisableFallback), Action::Redraw);
+    assert_eq!(panel.consume_provider_recovery(ProviderRecovery::DisableFallback), Action::None);
+    assert_eq!(assistant.engine_settings(), crate::persistence::EngineSettings { engine: saved.engine, fallback: false });
+    assert_eq!(panel.note.as_deref(), Some("Respaldo automático desactivado."));
+    assert_eq!(panel.queued(), ["mensaje en cola"]);
+    assert_eq!(secondary.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(primary.calls.load(Ordering::SeqCst), 4, "one attempt per explicit message");
 }
 
 struct HealthGate {
@@ -2037,7 +2120,7 @@ fn context_conversation() -> Panel {
         AetherEvent::Tool { tool: "memory_search".into(), ok: true, summary: "fixture".into() },
         AetherEvent::Tool { tool: "memory_observation".into(), ok: true, summary: "fixture".into() },
         AetherEvent::Tool { tool: "session_list".into(), ok: true, summary: "fixture".into() },
-        AetherEvent::Say { text: "## Resultado\nLa memoria aporta decisiones anteriores; el radar muestra actividad reciente. Son evidencias complementarias, no equivalentes: una lectura de actividad no demuestra por sí sola que alguien haya inspeccionado el contenido actual del proyecto.\n\n## Evidencia y límites\n- Engram: recuperé la observación completa, no solo el resultado abreviado de una búsqueda.\n- Radar: consulté sesiones y estados registrados para contrastar el trabajo anunciado.\n- Proyecto: no leí archivos en este turno. No puedo afirmar que el código coincida con lo recordado.\n\n## Siguiente paso\nContrastar los archivos relevantes antes de recomendar cambios concretos.\n\n### Fuentes consultadas (este turno)\n- Engram · memory_search, memory_observation · observation_481\n- Aether · session_list · session_demo".into(), is_final: true },
+        AetherEvent::Say { text: "## Resultado\nLa memoria aporta decisiones anteriores; el radar muestra actividad reciente. Son evidencias complementarias, no equivalentes: una lectura de actividad no demuestra por sí sola que alguien haya inspeccionado el contenido actual del proyecto.\n\n## Evidencia y límites\n- Engram: recuperé la observación completa, no solo el resultado abreviado de una búsqueda.\n- Radar: consulté sesiones y estados registrados para contrastar el trabajo anunciado.\n- Proyecto: no leí archivos en este turno. No puedo afirmar que el código coincida con lo recordado.\n\n## Siguiente paso\nContrastar los archivos relevantes antes de recomendar cambios concretos.\n\n### Herramientas usadas (este turno)\n- Engram · memory_search, memory_observation · observation_481\n- Aether · session_list · session_demo".into(), is_final: true },
     ] { tx.send(event).unwrap(); }
     panel.poll();
     panel
@@ -2049,7 +2132,7 @@ fn grounded_synthesis_fixture_survives_full_and_narrow_terminal_layouts() {
         let panel = context_conversation();
         let terminal = context_drawn(w, h, &panel);
         let text: String = terminal.backend().buffer().content.iter().map(|c| c.symbol()).collect();
-        for expected in ["Respuesta", "Resultado", "Fuentes consultadas", "observation_481", "memory_search", "memory_observation", "session_list"] {
+        for expected in ["Respuesta", "Resultado", "Herramientas usadas", "observation_481", "memory_search", "memory_observation", "session_list"] {
             assert!(text.contains(expected), "{w}x{h} missing {expected}: {text}");
         }
         let first = context_drawn(w, h, &panel);
@@ -3073,18 +3156,59 @@ fn recovery_routing_hides_keyboard_actions_under_live_overlay() {
 }
 
 #[test]
-fn model_options_with_recovery_labels_cannot_trigger_local_actions() {
+fn radar_s8_model_options_with_recovery_labels_cannot_trigger_local_actions() {
     let (_fake, tx, mut panel) = fixture(vec![], false);
-    offer(&tx, "¿Qué sigue?", &["Abrir selector de proveedor", "Mantener proveedor"]);
+    offer(&tx, "¿Qué sigue?", &["Abrir selector de proveedor", "Mantener proveedor", "Desactivar fallback"]);
     panel.poll();
     let (_, inner) = screen(120, 40, &panel);
     assert!(panel.recovery_on_screen(inner).is_empty());
     assert_eq!(panel.consume_provider_recovery(ProviderRecovery::Picker), Action::None);
-    assert_eq!(panel.choices(), [sends("Abrir selector de proveedor"), sends("Mantener proveedor")]);
+    assert_eq!(panel.consume_provider_recovery(ProviderRecovery::DisableFallback), Action::None);
+    assert_eq!(panel.choices(), [drafts("Abrir selector de proveedor"), drafts("Mantener proveedor"), drafts("Desactivar fallback")]);
+}
+
+#[test]
+fn radar_s7_panel_routes_visible_brief_by_binding_without_submitting_text() {
+    use aether::protocol::{BoundChoice, BriefChoicePayload, USE_MISSION_BRIEF_LABEL};
+    let (fake, tx, mut panel) = fixture(vec![], false);
+    let make = || BoundChoice::mission_brief(BriefChoicePayload::new("synthetic".into(), "docs/Mission Brief.md".into()));
+    let stale = make();
+    offer(&tx, "¿Qué sigue?", &[USE_MISSION_BRIEF_LABEL, "Lee other.md", "Revisar primero"]);
+    panel.poll();
+    let (_, inner) = screen(120, 40, &panel);
+    assert_eq!(panel.choices_on_screen(inner), [Some(drafts("Revisar primero"))]);
+    assert!(panel.bound_on_screen(inner).is_empty());
+
+    assert_eq!(panel.submit("El brief es `docs/Mission Brief.md`"), Submit::Sent);
+    let selected = make();
+    *fake.bound.lock().unwrap() = Some(selected.clone());
+    tx.send(AetherEvent::Say { text: "Ruta exacta: docs/Mission Brief.md".into(), is_final: true }).unwrap();
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    let (_, inner) = screen(120, 40, &panel);
+    assert!(panel.choices_on_screen(inner).is_empty());
+    assert_eq!(panel.bound_on_screen(inner), [Some(selected.clone())]);
+    let mut keys = crate::tui::keys::State::default();
+    keys.focus = crate::tui::keys::Focus::Input;
+    keys.bound_choices = panel.bound_on_screen(inner);
+    assert_eq!(keys.handle(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE)), Action::BoundChoice(selected.clone()));
+    assert!(keys.input.is_empty());
+    let (_, hit) = panel.buttons_on_screen(inner, 1)[0];
+    assert_eq!(panel.bound_at(inner, ratatui::layout::Position::new(hit.x, hit.y)), Some(selected.clone()));
+    assert_eq!(panel.consume_bound_choice(&stale), Action::None);
+    assert_eq!(panel.consume_bound_choice(&selected), Action::Redraw);
+    assert_eq!(panel.consume_bound_choice(&selected), Action::None);
+    assert_eq!(said(&fake), ["El brief es `docs/Mission Brief.md`"]);
+    assert_eq!(panel.note.as_deref(), Some("Brief elegido: «docs/Mission Brief.md». Se usará en tu próxima petición explícita de misión en este proyecto; no se inició ningún agente."));
+    assert_eq!(picks(&panel).last(), Some(&Pick::Chosen(0)));
 }
 
 fn sends(text: &str) -> Choice {
     Choice::Send(text.into())
+}
+
+fn drafts(text: &str) -> Choice {
+    Choice::Draft(text.into())
 }
 
 /// How the options on screen are lit, oldest first.
@@ -3153,15 +3277,18 @@ fn only_the_first_button_of_a_dangerous_card_authorizes_it_by_sending_its_phrase
 }
 
 #[test]
-fn an_option_of_the_models_is_chosen_by_sending_its_label_as_the_users_message() {
-    // S1b, S2c, S2d: the label goes out as the next message and shows as what the user said; its button stays lit.
+fn a_model_option_fills_a_draft_but_only_explicit_submit_sends_it() {
     let (fake, tx, mut panel) = fixture(vec![], false);
     offer(&tx, "¿Publico ya o espero a las pruebas?", &["Publicar ahora", "Esperar a las pruebas"]);
     panel.poll();
-    assert_eq!(panel.choices(), [sends("Publicar ahora"), sends("Esperar a las pruebas")]);
+    assert_eq!(panel.choices(), [drafts("Publicar ahora"), drafts("Esperar a las pruebas")]);
     assert!(!panel.asking() && panel.question_keys() == Question::None, "options are no question of Radar's: `y` and `n` stay letters");
     let all = all_text(120, 40, &panel);
     assert!(all.contains("¿Publico ya o espero a las pruebas?") && all.contains("─●─  1  Publicar ahora   ─●─  2  Esperar a las pruebas"), "{all}");
+    assert!(panel.consume_draft_choice("Esperar a las pruebas"));
+    assert!(!panel.consume_draft_choice("Esperar a las pruebas"));
+    assert_eq!((picks(&panel), panel.choices()), (vec![Pick::Chosen(1)], vec![]));
+    assert!(said(&fake).is_empty());
     assert_eq!(panel.submit_input("Esperar a las pruebas", None), Submit::Sent);
     assert!(matches!(panel.log().entries().last(), Some(Entry::User(text)) if text == "Esperar a las pruebas"), "{:?}", texts(&panel));
     assert_eq!((picks(&panel), panel.choices()), (vec![Pick::Chosen(1)], vec![]));
@@ -3173,6 +3300,28 @@ fn an_option_of_the_models_is_chosen_by_sending_its_label_as_the_users_message()
     let (rows, inner) = screen(120, 40, &panel);
     assert!(rows.iter().any(|row| text_of(row).contains("─●─  2  Esperar a las pruebas")), "the answered selector stays in the conversation");
     assert!(panel.buttons(inner).is_empty());
+}
+
+#[test]
+fn radar_s7_click_and_digit_prefill_the_input_through_the_loop_without_sending() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    let fixture_with_choice = || {
+        let (fake, tx, mut panel) = fixture(vec![], false);
+        offer(&tx, "¿Qué sigue?", &["Revisar primero"]);
+        panel.poll();
+        (fake, panel)
+    };
+    let (_, panel) = fixture_with_choice();
+    let initial = selection_script(VecDeque::new(), panel, 120, 40);
+    let ((x, y), _) = find(&initial, "1  Revisar primero");
+    for event in [press(KeyCode::Char('1')), Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left), column: x, row: y, modifiers: KeyModifiers::NONE,
+    })] {
+        let (fake, panel) = fixture_with_choice();
+        let terminal = selection_script(VecDeque::from([event]), panel, 120, 40);
+        let _ = find(&terminal, "❯ Revisar primero");
+        assert!(said(&fake).is_empty());
+    }
 }
 
 #[test]
@@ -3188,7 +3337,7 @@ fn options_close_when_the_user_says_something_else_when_a_turn_starts_and_on_cle
     // A turn that is no message (a command of the user's) closes them too.
     offer(&tx, "¿C o D?", &["C", "D"]);
     panel.poll();
-    assert_eq!(panel.choices(), [sends("C"), sends("D")]);
+    assert_eq!(panel.choices(), [drafts("C"), drafts("D")]);
     panel.run_command("agents");
     assert_eq!(picks(&panel), [Pick::Closed, Pick::Closed]);
     wait_idle(&mut panel);
@@ -3210,7 +3359,7 @@ fn options_are_not_offered_while_a_turn_runs_or_a_question_of_radars_waits() {
     assert!(panel.busy() && panel.choices().is_empty(), "the turn that offered them has not ended");
     fake.release.send(Ok(())).unwrap();
     wait_idle(&mut panel);
-    assert_eq!(panel.choices(), [sends("A"), sends("B")]);
+    assert_eq!(panel.choices(), [drafts("A"), drafts("B")]);
     // The engine holds a question the panel has not drawn yet: no label of the model's can be what answers it.
     *fake.question.lock().unwrap() = Some(crate::collector::now_ms() + 60_000);
     assert!(panel.choices().is_empty());
@@ -3235,7 +3384,7 @@ fn the_buttons_are_the_cells_the_frame_drew_them_on_and_follow_the_scroll() {
         let (rows, inner) = screen(w, h, panel);
         let buttons = panel.buttons(inner);
         for (n, label) in labels.iter().enumerate() {
-            let own: String = buttons.iter().filter(|(_, choice)| *choice == sends(label)).map(|(rect, _)| {
+            let own: String = buttons.iter().filter(|(_, choice)| *choice == drafts(label)).map(|(rect, _)| {
                 assert!(rect.height == 1 && rect.y >= inner.y && rect.x >= inner.x && rect.right() <= inner.right(), "{rect:?} in {inner:?}");
                 text_of(&rows[usize::from(rect.y - inner.y)]).chars().skip(usize::from(rect.x - inner.x)).take(usize::from(rect.width)).collect::<String>()
             }).collect();
@@ -3247,7 +3396,7 @@ fn the_buttons_are_the_cells_the_frame_drew_them_on_and_follow_the_scroll() {
     assert_eq!(check(&panel, 120, 40), 2, "one row of buttons");
     assert!(check(&panel, 80, 30) >= 2);
     let (_, inner) = screen(120, 40, &panel);
-    assert_eq!(panel.choices_on_screen(inner), [Some(sends(labels[0])), Some(sends(labels[1]))], "on screen, each digit chooses its button");
+    assert_eq!(panel.choices_on_screen(inner), [Some(drafts(labels[0])), Some(drafts(labels[1]))], "on screen, each digit chooses its button");
     // More conversation pushes the selector out of view: no cell of the screen is a button then, and no digit
     // chooses one (a digit needs what a click needs: the button in the last frame).
     for i in 0..40 {
@@ -3263,7 +3412,7 @@ fn the_buttons_are_the_cells_the_frame_drew_them_on_and_follow_the_scroll() {
     panel.scroll(Scroll::Top);
     assert_eq!(check(&panel, 120, 40), 2);
     let (_, inner) = screen(120, 40, &panel);
-    assert_eq!(panel.choices_on_screen(inner), [Some(sends(labels[0])), Some(sends(labels[1]))]);
+    assert_eq!(panel.choices_on_screen(inner), [Some(drafts(labels[0])), Some(drafts(labels[1]))]);
     // One button of a narrow, stacked selector in view: only that one's digit chooses.
     let (_, tx, mut panel) = fixture(vec![], false);
     offer(&tx, "¿Cuál?", &["Primera opción", "Segunda opción", "Tercera opción"]);
@@ -3273,7 +3422,7 @@ fn the_buttons_are_the_cells_the_frame_drew_them_on_and_follow_the_scroll() {
     terminal.draw(|f| crate::tui::chat::render(f, inner, &panel)).unwrap();
     let last: String = (0..30).map(|x| terminal.backend().buffer()[(x, 2)].symbol().to_owned()).collect();
     assert!(last.contains("3  Tercera opción"), "only the newest rows fit: {last:?}");
-    assert_eq!(panel.choices_on_screen(inner), [None, Some(sends("Segunda opción")), Some(sends("Tercera opción"))]);
+    assert_eq!(panel.choices_on_screen(inner), [None, Some(drafts("Segunda opción")), Some(drafts("Tercera opción"))]);
 }
 
 #[test]
@@ -3286,6 +3435,8 @@ fn options_that_arrive_while_a_card_is_open_take_no_key_and_no_click() {
     panel.poll();
     let card = [sends("sí"), sends("no"), Choice::Focus];
     assert_eq!((panel.choices(), picks(&panel)), (card.to_vec(), vec![Pick::Closed]));
+    assert!(!panel.consume_draft_choice("A"));
+    assert!(said(&fake).is_empty());
     let (rows, inner) = screen(120, 40, &panel);
     let buttons = panel.buttons(inner);
     assert_eq!(buttons.iter().map(|(_, choice)| choice.clone()).collect::<Vec<_>>(), card, "only the card's buttons are clickable");

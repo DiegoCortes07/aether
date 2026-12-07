@@ -10,11 +10,16 @@ use std::path::{Path, PathBuf};
 
 /// A mission dispatched the real way: its worktree, its branch and the terminal its agent runs in.
 fn dispatched(r: &Rig, slug: &str) -> (PathBuf, String, String) {
+    // These fixtures drive the terminal exit themselves, even under a parallel Git-heavy suite.
+    { let mut settle = r.aether.settle.lock().unwrap(); settle.max_ms = settle.max_ms.max(60_000); }
     assert!(matches!(r.direct("dispatch_mission", serde_json::json!({ "repo": r.repo(), "task": "agrega un test", "slug": slug })), Direct::Answer(text) if text.contains("Creé el worktree")));
     let m = r.aether.missions.lock().unwrap().iter().rev().find(|m| m.request.plan.slug == slug).cloned().expect("dispatched");
     let hosted = m.hosted.clone();
-    // The task was typed: nothing of the dispatch is still running in its own thread.
-    assert!(wait_for(|| r.writes().iter().any(|w| w.starts_with(&format!("{hosted}:agrega un test")))), "the task was delivered");
+    assert!(wait_for(|| {
+        let writes = r.writes();
+        writes.iter().any(|w| w.starts_with(&format!("{hosted}:agrega un test")))
+            && writes.contains(&format!("{hosted}:\r"))
+    }), "the task was submitted");
     (m.request.plan.path, m.request.plan.branch, hosted)
 }
 
@@ -24,8 +29,7 @@ fn stopped(r: &Rig, slug: &str, hosted: &str) {
         s.alive = false;
         s.exit_code = Some(0);
     }
-    let announced = format!("Misión «{slug}» con");
-    assert!(wait_for(|| r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Say { text, .. } if text.starts_with(&announced)))), "the watch settled");
+    settlement(r, slug);
 }
 
 fn commit_file(dir: &Path, name: &str, text: &str) {
@@ -455,9 +459,11 @@ fn lab_small_dispatch_leaves_an_explicit_slug_collision_to_the_user() {
 }
 
 fn settlement(r: &Rig, slug: &str) -> String {
-    let prefix = format!("Misión «{slug}» con ");
+    let mission = format!("Misión «{slug}»");
     let report = || r.events.lock().unwrap().iter().find_map(|e| match e {
-        AetherEvent::Say { text, is_final: true } if text.starts_with(&prefix) && text.contains("nada se integró") => Some(text.clone()),
+        AetherEvent::Say { text, is_final: true } if text.starts_with(&mission)
+            && text.contains("; HEAD: ") && text.contains("Verificación: ")
+            && text.contains("RAMA LISTA PARA INTEGRAR: ") => Some(text.clone()),
         _ => None,
     });
     assert!(wait_for(|| report().is_some()), "the watch reported {slug}");
@@ -473,7 +479,7 @@ fn lab_small_dispatch_reports_an_approved_stop_as_the_users_action_but_not_a_fai
         let (tree, branch, hosted) = dispatched(&r, slug);
         // The Enter that submits the task is part of the delivery: wait for it, or it can land after the kill below.
         assert!(wait_for(|| r.writes().contains(&format!("{hosted}:\r"))), "the task was submitted");
-        let base = git(&tree, &["rev-parse", "--short=7", "HEAD"]);
+        let base = git(&tree, &["rev-parse", "HEAD"]);
         let before = (snapshot(&r.t.repo), snapshot(&tree));
         let writes = r.writes();
         let audit_status = if kill.is_ok() { "ok" } else { "failed" };
@@ -499,8 +505,9 @@ fn lab_small_dispatch_reports_an_approved_stop_as_the_users_action_but_not_a_fai
         };
         let report = settlement(&r, slug);
         let state = row(&r, slug);
-        let agent = state["agent"].as_str().unwrap();
-        assert_eq!(report, format!("Misión «{slug}» con {agent}: sin cambios. Lo observado: {why}; el worktree no tiene commits ni diff, así que no hay resultado que revisar ni integrar. La misión está sin cambios respecto a {base}. Rama {branch} en {}; nada se integró en tu árbol.", tree.display()));
+        assert!(report.starts_with(&format!("Misión «{slug}»: {why}. Modelo enlazado:")), "{report}");
+        assert!(report.contains(&format!("Rama: {branch}; HEAD: {base}.")), "{report}");
+        assert!(report.contains("Archivos cambiados: ninguno. Verificación: no verificada. RAMA LISTA PARA INTEGRAR: no (la vigilancia de la misión se interrumpió)."), "{report}");
         assert_eq!(state["state"], why);
         assert_eq!(r.audit("term_kill"), [(true, audit_status.to_owned())]);
         assert_eq!(r.writes(), [writes, vec![format!("kill {hosted}")]].concat());
@@ -802,12 +809,11 @@ fn a_mission_merged_while_its_agent_ran_is_announced_as_integrated_when_it_ends(
     commit_file(&tree, "feature.txt", "nuevo\n");
     assert!(matches!(merge(&r, "m8"), Direct::Asked(_)));
     assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho. Integré"));
-    let merged = git(&r.t.repo, &["rev-parse", "--short=7", "HEAD"]);
+    let tip = git(&tree, &["rev-parse", "HEAD"]);
     stopped(&r, "m8", &hosted);
-    let said: Vec<String> = r.events.lock().unwrap().iter().filter_map(|e| if let AetherEvent::Say { text, .. } = e { Some(text.clone()) } else { None }).collect();
-    let report = said.iter().find(|s| s.starts_with("Misión «m8» con")).unwrap();
-    assert!(report.ends_with(&format!("; su rama se integró en tu árbol con tu /merge (commit {merged}).")), "{report}");
-    assert!(!report.contains("nada se integró"), "{report}");
+    let report = settlement(&r, "m8");
+    assert!(report.contains(&format!("HEAD: {tip}. Archivos cambiados: feature.txt. Verificación: no verificada.")), "{report}");
+    assert!(report.contains("RAMA LISTA PARA INTEGRAR: no (rama ya integrada por el usuario)."), "{report}");
 }
 
 #[test]

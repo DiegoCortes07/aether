@@ -147,10 +147,20 @@ impl Aether {
     /// `stop_agent`; `always_ask` as in `message_agent_with`.
     pub(in crate::aether) fn stop_agent_with(&self, call: &Call, always_ask: bool) -> ToolOutcome {
         let target = match self.call_target("stop_agent", call) { Ok(t) => t, Err(refused) => return refused };
-        self.act_with(RawProposal {
-            title: "Detener una terminal".into(), target_session: target, action: ACTION_KILL.into(),
+        self.propose_terminal_stop(target, "Detener una terminal", always_ask, None)
+    }
+
+    /// Only the deterministic bulk clarification can request this single-target, written-only stop.
+    pub(in crate::aether) fn stop_scoped_agent(&self, reference: String) -> ToolOutcome {
+        let note = format!("Terminal elegida: {reference}. Confirma con el teclado.");
+        self.propose_terminal_stop(reference, super::super::terminal_stop_scope::CONFIRM_TITLE, true, Some(&note))
+    }
+
+    fn propose_terminal_stop(&self, target: String, title: &str, always_ask: bool, note: Option<&str>) -> ToolOutcome {
+        self.act_noted(RawProposal {
+            title: title.into(), target_session: target, action: ACTION_KILL.into(),
             payload: String::new(), explanation: "Pedido por el usuario en el chat".into(), launch: Default::default(),
-        }, None, vec![], always_ask)
+        }, None, vec![], always_ask, note)
     }
 
     /// The confirmation path shared by typed `/stop` and a chat `stop_agent` proposal. Record the user's stop
@@ -159,6 +169,13 @@ impl Aether {
     pub(in crate::aether) fn execute_pending_action(&self, token: &str, proposal: &Proposal, confirmation: Option<&str>) -> Result<ActionOutcome, crate::assistant::AssistantError> {
         let execute = || self.assistant.execute_user_approved(token, proposal, confirmation);
         let Some(hosted) = proposal.target_session.strip_prefix("t-").filter(|_| proposal.action == ACTION_KILL) else { return execute() };
+        if super::super::terminal_stop_scope::requires_written(proposal)
+            && (self.plan_mode() || !self.visible_stop_scope_target(&proposal.target_session)
+                || self.stop.load(std::sync::atomic::Ordering::SeqCst))
+        {
+            self.assistant.reject_action(token);
+            return Err(crate::assistant::AssistantError::new("permission", "La terminal ya no está disponible para esta parada. No detuve ninguna terminal."));
+        }
         if !self.missions.lock().unwrap().iter().any(|m| m.hosted == hosted) { return execute(); }
         let mut stops = self.mission_stops.lock().unwrap();
         let inserted = stops.insert(hosted.to_owned());

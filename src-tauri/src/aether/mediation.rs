@@ -55,12 +55,12 @@ pub(super) fn prepare(call: &mut Call, user: &str) -> Result<(), String> {
     };
     // Refinement must not hide a risk in the source request. The normal proposal/first-task
     // classifier will still check the exact payload before executing it.
-    match policy::danger(user) {
+    match policy::agent_danger(user) {
         // If the rendered payload is also denied, let the normal handler record its blocked audit.
-        Danger::Deny(why) if !matches!(policy::danger(&rendered), Danger::Deny(_)) => {
+        Danger::Deny(why) if !matches!(policy::agent_danger(&rendered), Danger::Deny(_)) => {
             return Err(format!("Bloqueado por seguridad: {why}"));
         }
-        Danger::Max(original) if !matches!(policy::danger(&rendered), Danger::Max(rendered) if original.iter().all(|why| rendered.contains(why))) => {
+        Danger::Max(original) if !matches!(policy::agent_danger(&rendered), Danger::Max(rendered) if original.iter().all(|why| rendered.contains(why))) => {
             return Err("La instrucción reformulada debe conservar los riesgos explícitos de la petición.".into());
         }
         _ => {}

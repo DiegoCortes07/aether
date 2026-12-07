@@ -56,11 +56,16 @@ impl Watch {
     /// Forget the work seen so far: quiet counts again only after new output (the agent was waiting at a question).
     pub fn rearm(&mut self) { self.worked = false; }
 
+    /// A failed terminal listing is not a disappearance, but cannot extend the watch past its cap.
+    pub(super) fn expired(&self, now_ms: u64) -> bool {
+        now_ms.saturating_sub(self.started_ms) > self.settle.max_ms
+    }
+
     /// One look at the terminal (`None` = it is no longer listed). `Some` once the mission has settled.
     pub fn observe(&mut self, session: Option<&SessionInfo>, now_ms: u64) -> Option<Settled> {
         let Some(s) = session else { return Some(Settled::Gone) };
         if !s.alive { return Some(Settled::Exited(s.exit_code)); }
-        if now_ms.saturating_sub(self.started_ms) > self.settle.max_ms { return Some(Settled::TimedOut); }
+        if self.expired(now_ms) { return Some(Settled::TimedOut); }
         // Quiet means the program said so: a host that does not report idle time never settles by silence.
         let idle = s.idle_ms?;
         if idle < self.settle.active_ms { self.worked = true; }

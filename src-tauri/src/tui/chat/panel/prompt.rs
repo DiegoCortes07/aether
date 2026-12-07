@@ -17,6 +17,7 @@ use std::path::PathBuf;
 /// What `/prompt` says without the data root (no chat was assembled).
 pub(super) const NO_ROOT: &str = "Sin la carpeta de datos de Aether no hay prompts ni comandos propios.";
 const PRIVATE_OR_PENDING: &str = "No guardé el prompt: el último mensaje es de API directa o aún no tiene un proveedor confirmado.";
+const PRIVATE_RESEARCH: &str = "No guardé el prompt: la última consulta web contiene datos no aptos para enviar.";
 /// The word of `/prompt guardar <nombre>`.
 const SAVE: &str = "guardar";
 
@@ -101,6 +102,10 @@ impl Panel {
             self.note = Some("No hay ningún mensaje tuyo en el historial que guardar: envía uno primero.".to_owned());
             return;
         };
+        if crate::aether::Aether::research_refusal(text).is_some() {
+            self.note = Some(PRIVATE_RESEARCH.into());
+            return;
+        }
         if self._backend.is_some() && self.last_input_origin.as_ref().and_then(|origin| origin.get()) != Some(&true) {
             self.note = Some(PRIVATE_OR_PENDING.into());
             return;

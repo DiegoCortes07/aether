@@ -516,7 +516,7 @@ impl EngineSnapshot {
             match result {
                 Ok(reply) => return (Ok(reply), used),
                 Err(e) if matches!(e.code, "cancelled" | "oversize")
-                    || (engine == "openai-api" && e.code == "unauthorized") => return (Err(e), used),
+                    || (engine == "openai-api" && matches!(e.code, "unauthorized" | "forbidden")) => return (Err(e), used),
                 Err(e) => {
                     failed = Some((engine, e.clone()));
                     last = Some((Err(e), used));
@@ -966,6 +966,28 @@ mod tests {
             assert_eq!(r.unwrap().response, OK, "{code}");
             assert_eq!(used, EngineUse { engine: "agy", fell_back_from: Some("deepseek"), reason: Some("se cayó".into()) }, "{code}");
             assert_eq!((ds.runs(), agy.runs()), (1, 1), "{code}");
+        }
+    }
+
+    #[test]
+    fn radar_s8_permission_rejection_never_hops_but_quota_still_can() {
+        for (code, hop) in [("unauthorized", false), ("forbidden", false), ("no_balance", true)] {
+            let (agy, ds) = (Fake::new("agy", vec![]), Fake::new("deepseek", vec![]));
+            let api = Fake::new("openai-api", vec![Err((code, "rechazo local de prueba"))]);
+            let a = rig(&agy, Some(&ds), "openai-api", true);
+            a.set_api(crate::assistant::api::Engine::OpenAi, api.clone());
+            let saved = a.engine_settings();
+            let (result, used) = go(&a, None);
+            if hop {
+                assert_eq!(result.unwrap().response, OK);
+                assert_eq!((used.engine, used.fell_back_from, used.reason.as_deref()), ("deepseek", Some("openai-api"), Some("rechazo local de prueba")));
+            } else {
+                let err = result.unwrap_err();
+                assert_eq!((err.code, err.message.as_str()), (code, "rechazo local de prueba"));
+                assert_eq!(used, EngineUse { engine: "openai-api", fell_back_from: None, reason: None });
+            }
+            assert_eq!((api.runs(), ds.runs(), agy.runs()), (1, usize::from(hop), 0));
+            assert_eq!(a.engine_settings(), saved);
         }
     }
 

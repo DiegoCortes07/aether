@@ -155,6 +155,12 @@ impl Handoff {
         Ok(Self(markdown))
     }
 
+    /// Append only Rust-validated text taken from the mission's pinned commit, not model/file-system evidence.
+    pub(crate) fn with_briefs(mut self, briefs: &crate::aether::dispatch::worktree::BriefSnapshot) -> Self {
+        self.0.push_str(&briefs.markdown());
+        self
+    }
+
     pub(crate) fn markdown(&self) -> &str { &self.0 }
 
     /// The same handoff for a mission that works directly on a folder without Git: its finish section carries the folder
@@ -279,7 +285,7 @@ impl HandoffStore {
 }
 
 #[cfg(windows)]
-fn has_single_link(file: &fs::File, _: &fs::Metadata) -> io::Result<bool> {
+pub(in crate::aether) fn has_single_link(file: &fs::File, _: &fs::Metadata) -> io::Result<bool> {
     use std::{ffi::c_void, mem::MaybeUninit, os::windows::io::AsRawHandle};
 
     // BY_HANDLE_FILE_INFORMATION (FILETIME is two DWORDs).
@@ -310,7 +316,7 @@ fn has_single_link(file: &fs::File, _: &fs::Metadata) -> io::Result<bool> {
 }
 
 #[cfg(not(windows))]
-fn has_single_link(_: &fs::File, meta: &fs::Metadata) -> io::Result<bool> {
+pub(in crate::aether) fn has_single_link(_: &fs::File, meta: &fs::Metadata) -> io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
     Ok(meta.nlink() == 1)
 }

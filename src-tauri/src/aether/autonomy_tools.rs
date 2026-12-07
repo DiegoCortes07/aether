@@ -117,7 +117,8 @@ impl Aether {
                 }
                 None => Handoff::build_unrecorded(brief, &project, partial)?,
             };
-            match crate::assistant::policy::danger(handoff.markdown()) {
+            let handoff = match &mission.plan.briefs { Some(briefs) => handoff.with_briefs(briefs), None => handoff };
+            match crate::assistant::policy::agent_danger(handoff.markdown()) {
                 crate::assistant::policy::Danger::Deny(why) => return Err(format!("Bloqueado por seguridad: {why}")),
                 crate::assistant::policy::Danger::Max(reasons) => danger.extend(reasons),
                 crate::assistant::policy::Danger::None => (),
@@ -160,6 +161,7 @@ impl Aether {
         if self.plan.load(std::sync::atomic::Ordering::SeqCst) { return Err("plan_mode".into()); }
         if self.conversation_key() != op.conversation { return Err("changed_since_proposal: cambió la conversación; pide la delegación de nuevo en esta".into()); }
         self.mission_repo_allowed(&op.mission.plan.repo)?;
+        if let Some(briefs) = &op.mission.plan.briefs { briefs.revalidate(&*self.runner, &op.mission.plan)?; }
         let current = self.pending_delegation_checkpoint(op.conversation.as_deref(), &op.mission.plan.repo)?;
         if current != op.checkpoint { return Err("changed_since_proposal: cambió el checkpoint".into()); }
         Ok(())

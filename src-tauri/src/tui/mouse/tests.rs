@@ -701,8 +701,10 @@ fn a_click_on_a_button_of_the_selector_chooses_it_and_the_rest_of_the_chat_still
     for (modal, help) in [(true, false), (true, true)] {
         assert!(!matches!(choose(modal, help, click(x, y)), Action::Submit(_) | Action::FocusInput), "modal {modal}, help {help}");
     }
-    // No selector open: every click is what `act_with` says.
     let view = View { area: area(120, 40), content: None, modal: false, help: false, chat: false, picker: &picker, preview: None, input_rows: 1 };
+    let draft = [(Rect::new(x, y, 10, 1), Choice::Draft("Revisar".into()))];
+    assert_eq!(act_choosing(&view, layout(view.area), click(x, y), &draft), Action::DraftChoice("Revisar".into()));
+    // No selector open: every click is what `act_with` says.
     assert_eq!(act_choosing(&view, layout(view.area), click(x, y), &[]), Action::FocusInput);
 }
 

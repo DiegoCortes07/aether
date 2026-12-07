@@ -459,7 +459,7 @@ impl Aether {
         let mut seeds = vec![format!("[AETHER] {status}: {} -> {}\n", clean(&confirmed, 300), answered)];
         seeds.extend(results);
         seeds.extend(backlog.unfinished_seed());
-        match self.think_with_seed(&backlog.request, user_limit, history, session_id, engine, backlog.profile.as_deref(), seeds, backlog.overflow.iter().take(MAX_QUEUED).map(call_label).chain(backlog.steps.iter().cloned()).collect(), CONTINUE_STEPS, false, None, None) {
+        match self.think_with_seed(&backlog.request, user_limit, history, session_id, engine, backlog.profile.as_deref(), seeds, backlog.overflow.iter().take(MAX_QUEUED).map(call_label).chain(backlog.steps.iter().cloned()).collect(), CONTINUE_STEPS, false, None, None, None) {
             Ok(continued) if !continued.is_empty() => format!("{reply}\n\n{continued}"),
             _ => reply,
         }

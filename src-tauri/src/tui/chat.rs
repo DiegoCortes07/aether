@@ -45,7 +45,8 @@
 //! cancelled or replaced card keeps only what it asked.
 //!
 //! The selector (chat-decision-selector; `selector.rs` draws it). What needs the user's decision is a row of numbered
-//! buttons inside the conversation, under a strip of sky, each behind a planet of its own colour. It has two sources:
+//! buttons inside the conversation, under a strip of sky, each behind a planet of its own colour. It separates
+//! confirmations, unbound suggestions and runtime actions:
 //!
 //! - An open card (`Card::Keys`), where its keys' hint was: «Sí», «No» and «Otra respuesta»; for a dangerous card
 //!   «Autorizar» and «No», under the row that still names its phrase. «Sí» and «No» send what `y` and `n` send;
@@ -53,12 +54,15 @@
 //!   button (its digit or a click) or the typed phrase authorizes a dangerous action, and nothing else does. «Otra
 //!   respuesta» only gives the input the focus.
 //! - The options a final answer of the model leaves to the user (`AetherEvent::Options`, `Entry::Options`): at most three
-//!   labels, drawn right under the answer they belong to. Choosing one sends its label as the user's next message.
+//!   labels, drawn right under the answer they belong to. Choosing one fills an editable draft; Enter sends it separately.
+//! - A runtime choice uses its bound action and payload, not the displayed label. Selecting a mission brief binds only
+//!   the exact file in its project; it neither starts a mission nor approves one. An unrelated direct command withdraws
+//!   the selection. Mission preflight checks the bound file and other required inputs before asking for approval.
 //!
-//! With the input focused and empty, or from the radar, `1`, `2` and `3` choose a button (`keys` rule 25); a left click on one chooses it
-//! whatever the focus (`mouse::act_choosing`, over `Panel::buttons`). Both need the button on screen in the last frame
-//! (`Panel::choices_on_screen`), and both are the `Submit` of a typed line, so there is one way to answer. Only the
-//! newest selector is ever open, and options that arrive while a card of Radar's waits are shown closed. A selector
+//! With the input focused and empty, or from the radar, `1`, `2` and `3` choose a button (`keys` rule 25); a left click
+//! chooses it too. Both need the button on screen in the last frame. Approvals still send the card's exact answer;
+//! suggestions and runtime choices never submit a label. Only the newest selector is ever open, and options that
+//! arrive while a card of Radar's waits are shown closed. A selector
 //! closes when it is answered (the chosen button stays lit and the others dim: `Entry::Confirm::answered`,
 //! `Pick::Chosen`), when the user sends anything else, when a new turn starts, on `/clear`, and, a card's, when its
 //! question expires or is cancelled; a closed one takes no key and no click.
@@ -266,6 +270,15 @@ pub(super) struct Log {
     asked: Option<String>,
     /// The rows of the entries as the last frames laid them out (`Laid`).
     laid: RefCell<Laid>,
+    provider_issue: Option<ProviderIssue>,
+    effective_engine: Option<&'static str>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ProviderIssue {
+    engine: &'static str,
+    code: &'static str,
+    message: String,
 }
 
 /// The rows of the entries as they were last laid out (`entry_lines`), kept between frames. An entry draws the same rows
@@ -450,14 +463,47 @@ impl Log {
         }).unwrap_or(false)
     }
 
+    #[cfg(test)]
     pub(super) fn offer_provider_recovery(&mut self, engine: &'static str) {
+        self.report_provider_failure(engine, "provider", "el proveedor no respondió");
+    }
+
+    pub(super) fn provider_status(&self) -> Option<String> {
+        let issue = self.provider_issue.as_ref()?;
+        Some(match self.effective_engine.filter(|&engine| engine != issue.engine) {
+            Some(engine) => format!("motor efectivo: {engine} · {} no disponible", issue.engine),
+            None => format!("{} no disponible", issue.engine),
+        })
+    }
+
+    pub(super) fn provider_available(&mut self, engine: &'static str) -> bool {
+        let before = self.provider_status();
+        self.effective_engine = Some(engine);
+        if self.provider_issue.as_ref().is_some_and(|issue| issue.engine == engine) {
+            self.provider_issue = None;
+            self.close_options(None);
+        }
+        self.provider_status() != before
+    }
+
+    pub(super) fn report_provider_failure(&mut self, engine: &'static str, code: &'static str, message: &str) -> bool {
+        let message = crate::assistant::clean(&crate::assistant::redact(message), 240);
+        let issue = ProviderIssue { engine, code, message };
+        if self.effective_engine == Some(engine) { self.effective_engine = None; }
+        if self.provider_issue.as_ref() == Some(&issue) { return false; }
+        let why = &issue.message;
+        let controls = if engine == "openai-api" {
+            " Para abrir la entrada oculta de la clave, usa /key openai. Para cambiar de motor, usa /provider deepseek si está configurado."
+        } else { "" };
         self.close_options(None);
-        self.push(Entry::Notice(format!("Falló {engine}. Puedes revisar el proveedor o mantenerlo y decidir qué enviar después.")));
+        self.push(Entry::Notice(format!("No pude continuar con {engine}: {why}. No cambié de proveedor. No repetiré el turno automáticamente.{controls}")));
+        self.provider_issue = Some(issue);
         let pick = if self.card_waits() { Pick::Closed } else { Pick::RecoveryOpen };
         self.push_clean(Entry::Options {
-            labels: ["Abrir selector de proveedor", "Mantener proveedor"].map(str::to_owned).into(),
+            labels: ["Abrir selector de proveedor", "Mantener proveedor", "Desactivar fallback"].map(str::to_owned).into(),
             pick,
         });
+        true
     }
 
     /// Closes the options that wait for the user (S2d): with `chosen`, that button of the newest options stays lit;
@@ -711,6 +757,12 @@ impl Log {
                 self.push(Entry::Notice("conversación borrada".into()));
             }
             AetherEvent::Engine { engine, fell_back_from: Some(from), reason } => {
+                if *from == "openai-api" {
+                    let effective_changed = self.effective_engine.replace(engine) != Some(engine);
+                    let issue = ProviderIssue { engine: from, code: "fallback", message: reason.clone().unwrap_or_default() };
+                    if self.provider_issue.as_ref() == Some(&issue) { return effective_changed; }
+                    self.provider_issue = Some(issue);
+                }
                 let why = reason.as_deref().map(|r| format!(": {r}")).unwrap_or_default();
                 self.push(Entry::Notice(format!("respondió {engine}; {from} falló{why}")));
             }
@@ -1046,12 +1098,17 @@ fn answer_body(text: &str, inner: usize) -> Vec<Line<'static>> {
     lines
 }
 
-/// Visually recedes the provenance footer (`### Fuentes consultadas (este turno)`) into a faint footnote so it never
-/// competes with AETHER's actual answer while keeping every source identifier intact for reading, copy and export.
+/// Recognizes the current evidence labels and the legacy heading in saved replies.
+fn evidence_footer_starts(plain: &str) -> bool {
+    let label = plain.trim().to_ascii_lowercase();
+    ["herramientas usadas", "fuentes web:", "fuentes consultadas"].iter().any(|prefix| label.starts_with(prefix))
+}
+
+/// Visually recedes the evidence footer while keeping its text intact for reading, copy and export.
 fn mute_sources_footer(lines: &mut [Line<'static>]) {
     let Some(start) = lines.iter().position(|line| {
         let plain: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
-        plain.trim().to_ascii_lowercase().starts_with("fuentes consultadas")
+        evidence_footer_starts(&plain)
     }) else {
         return;
     };
@@ -1071,7 +1128,7 @@ fn accent_prose(lines: &mut [Line<'static>]) {
     let (mut words, mut painted) = (0, 0);
     for line in lines {
         let plain: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
-        if plain.trim().to_ascii_lowercase().starts_with("fuentes consultadas") { break; }
+        if evidence_footer_starts(&plain) { break; }
         // Conservatively leave technical rows alone, including wrapped URLs and identifiers.
         if plain.contains("://") || plain.contains(['/', '_', '=', '@', '{', '}']) { continue; }
         let mut out = Vec::new();

@@ -166,12 +166,12 @@
 //!    command mode, and only while the loop says a selector is open (`State::choices`, read from the chat before every
 //!    key: what each of its buttons does, the first one first, and `None` for a button the last frame did not show):
 //!    `1`, `2` and `3` choose that button, when it is on screen: a digit chooses only what a click could. A button that
-//!    sends (`Choice::Send`: «Sí» and «No» of a card, «Autorizar» of a dangerous card, which sends its phrase, an
-//!    option of the model's) is `Submit` of its text, exactly as typing it and Enter would; one that only gives the
-//!    input the focus (`Choice::Focus`: «Otra respuesta») is `FocusInput`, and nothing is typed.
+//!    sends (`Choice::Send`: «Sí» and «No» of a card, or «Autorizar» of a dangerous card) is `Submit` of its text.
+//!    A model suggestion (`Choice::Draft`) only fills editable input; Enter submits separately. A button that only
+//!    gives the input focus (`Choice::Focus`: «Otra respuesta») is `FocusInput`, and nothing is typed.
 //!    A digit with no button (`3` of a two-button selector, `0`, `4`…) or whose button is scrolled out of view, any
 //!    digit once a character is typed, in command mode or with AltGr, is typed text (rule 5). In navigation focus with no detail window
-//!    open the same digits choose too, whatever draft the input keeps: an open question is answered where the user is,
+//!    open the same digits choose too: an open question is answered where the user is,
 //!    as rule 18's `y` and `n` are, and `Choice::Focus` takes them to the input as `i` would. There a digit with no
 //!    button on screen keeps rule 9 (the detail windows), which `1`, `2` and `3` get back once the selector closes.
 //!    Ctrl+digit is still the jump of rule 17, and rule 18's `y` and `n` are what they were.
@@ -223,8 +223,10 @@ pub(crate) enum Question {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Choice {
     /// Sends this text as the user's message, exactly as typing it and Enter would: «sí» or «no» to a card, the phrase
-    /// of a dangerous card for its «Autorizar», the label of one of the model's options.
+    /// of a dangerous card for its «Autorizar».
     Send(String),
+    /// An unbound conversational suggestion: editable input, never an automatic turn.
+    Draft(String),
     /// Only gives the input the focus, for the user to type: «Otra respuesta».
     Focus,
 }
@@ -327,10 +329,11 @@ pub(crate) enum Scroll {
 pub(crate) enum ProviderRecovery {
     Picker,
     Keep,
+    DisableFallback,
 }
 
 impl ProviderRecovery {
-    pub(crate) const BUTTONS: [Self; 2] = [Self::Picker, Self::Keep];
+    pub(crate) const BUTTONS: [Self; 3] = [Self::Picker, Self::Keep, Self::DisableFallback];
 }
 
 #[allow(dead_code)]
@@ -364,6 +367,8 @@ pub(crate) enum Action {
     KeyRefused,
     OpenProviderModal,
     ProviderRecovery(ProviderRecovery),
+    BoundChoice(crate::aether::protocol::BoundChoice),
+    DraftChoice(String),
     ModalMove(Dir),
     /// ←/→ (h/l) in a modal: the next (`true`) or previous tab of a launch choice with agent tabs; nothing anywhere else.
     ModalTab(bool),
@@ -531,6 +536,7 @@ pub(crate) struct State {
     /// on screen, and empty when no selector is open. The loop sets it before every key.
     pub(crate) choices: Vec<Option<Choice>>,
     pub(crate) recovery_choices: Vec<Option<ProviderRecovery>>,
+    pub(crate) bound_choices: Vec<Option<crate::aether::protocol::BoundChoice>>,
     /// The key being handled is a line break a keystroke paste ended with, not one the user pressed (the loop sets it
     /// before every key): it never runs a `!` line (rule 24).
     pub(crate) burst_break: bool,
@@ -700,6 +706,7 @@ impl State {
     /// Called only after the panel accepts a plain message, never on a raw Enter.
     pub(crate) fn accepted_message(&mut self, text: &str) {
         const HISTORY_LIMIT: usize = 100;
+        if crate::aether::research_input_is_private(text) { self.submitted = None; return; }
         self.history.push_back(text.to_owned());
         if self.history.len() > HISTORY_LIMIT {
             self.history.pop_front();
@@ -710,6 +717,7 @@ impl State {
     /// The panel refused the message just sent (a turn running, no chat): the line comes back as it was, chips and
     /// cursor included (rule 11).
     pub(crate) fn restore_submitted(&mut self, text: &str) {
+        if crate::aether::research_input_is_private(text) { self.submitted = None; return; }
         match self.submitted.take() {
             Some(draft) => {
                 self.input = draft.input;
@@ -763,8 +771,9 @@ impl State {
         let button = c.to_digit(10).and_then(|digit| (digit as usize).checked_sub(1))?;
         let action = match self.choices.get(button).and_then(Option::as_ref) {
             Some(Choice::Send(text)) => Action::Submit(text.clone()),
+            Some(Choice::Draft(text)) => Action::DraftChoice(text.clone()),
             Some(Choice::Focus) => Action::FocusInput,
-            None => Action::ProviderRecovery((*self.recovery_choices.get(button)?)?),
+            None => self.local_choice(button)?,
         };
         self.history_at = None;
         self.history_draft = None;
@@ -780,12 +789,37 @@ impl State {
         let button = c.to_digit(10).and_then(|digit| (digit as usize).checked_sub(1))?;
         Some(match self.choices.get(button).and_then(Option::as_ref) {
             Some(Choice::Send(text)) => Action::Submit(text.clone()),
+            Some(Choice::Draft(text)) => Action::DraftChoice(text.clone()),
             Some(Choice::Focus) => {
                 self.focus = Focus::Input;
                 Action::FocusInput
             }
-            None => Action::ProviderRecovery((*self.recovery_choices.get(button)?)?),
+            None => self.local_choice(button)?,
         })
+    }
+
+    pub(crate) fn can_prefill_choice(&self) -> bool {
+        self.question == Question::None && !self.command_mode && self.modal.is_none()
+            && self.secret.is_none() && self.search.is_none() && self.find.is_none()
+    }
+
+    pub(crate) fn prefill_choice(&mut self, text: String) -> Action {
+        if !self.can_prefill_choice() { return Action::None; }
+        self.checkpoint(false);
+        self.input = text;
+        self.cursor = self.input.len();
+        self.focus = Focus::Input;
+        self.history_at = None;
+        self.history_draft = None;
+        self.edited();
+        Action::Redraw
+    }
+
+    fn local_choice(&self, button: usize) -> Option<Action> {
+        if let Some(choice) = self.bound_choices.get(button).and_then(Option::as_ref) {
+            return Some(Action::BoundChoice(choice.clone()));
+        }
+        Some(Action::ProviderRecovery((*self.recovery_choices.get(button)?)?))
     }
 
     /// Ctrl+C (rule 2): quit on the second press, else the first thing it can do here.

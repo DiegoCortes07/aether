@@ -69,12 +69,14 @@ pub(crate) enum Direct {
 impl Aether {
     /// Runs one of the S11 tools for a command. Blocking (the host is asked), so the caller runs it off the UI thread.
     /// Refused while a turn runs, like a second message. `target` is resolved with `resolve_reference` first (alive
-    /// terminals preferred for a write) and the tool receives its exact `t-` ref.
+    /// terminals preferred for a write) and the tool receives its exact `t-` ref. A direct request withdraws any
+    /// brief choice; only `/mission` can consume a selected brief instead.
     pub(crate) fn run_direct(&self, call: &Call) -> Result<Direct, String> {
         if !TOOLS.contains(&call.tool.as_str()) {
             return Err(format!("«{}» no se puede ejecutar como comando", clean(&call.tool, 40)));
         }
         let Ok(_turn) = self.turn.try_lock() else { return Err(BUSY.to_owned()) };
+        if call.tool != "dispatch_mission" { self.clear_brief_choice(); }
         // A new command is a new request, as a new message is (`say_scoped`): a cancel before it does not stop it.
         self.stop.store(false, std::sync::atomic::Ordering::SeqCst);
         let mut call = call.clone();
@@ -114,7 +116,7 @@ impl Aether {
             super::resolve::STOP => self.ask_integrator_stop(&call.text("mission")),
             super::resolve::PROMPT => self.integrator_prompt(&call.text("mission")),
             // Read tools never write; launch authorization is carried explicitly above.
-            _ => self.run_tool_recorded(&call, BUDGET, None),
+            _ => self.run_tool_recorded(&call, BUDGET, None, false),
         };
         let direct = match outcome {
             // What a turn does with a question: say it (it is stored with the conversation, so the «sí» reads in context).

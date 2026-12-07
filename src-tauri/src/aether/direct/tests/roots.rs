@@ -109,7 +109,7 @@ fn removing_a_root_that_is_not_saved_is_refused_with_a_sentence_and_writes_nothi
 #[test]
 fn the_model_cannot_remove_a_root() {
     let r = rig();
-    let outcome = r.aether.run_tool_recorded(&Call { tool: "remove_root".into(), args: json!({ "path": r.t.root.to_string_lossy() }) }, 4_000, None);
+    let outcome = r.aether.run_tool_recorded(&Call { tool: "remove_root".into(), args: json!({ "path": r.t.root.to_string_lossy() }) }, 4_000, None, false);
     assert!(matches!(&outcome, ToolOutcome::Result(text) if text.starts_with("refused: unknown tool")), "remove_root is typed-only: the model's table does not know it");
     assert!(r.aether.pending.lock().unwrap().is_none());
     assert_eq!(r.memory.aether_roots(), vec![r.t.root.to_string_lossy().into_owned()]);

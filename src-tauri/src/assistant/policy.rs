@@ -333,19 +333,83 @@ fn credential_named(folded: &str, ws: &[String]) -> Option<String> {
 /// The way out the text names, if any.
 fn sending_named(folded: &str, ws: &[String]) -> Option<String> { word_in(ws, SEND_WORDS).or_else(|| phrase_in(folded, SEND_PHRASES)) }
 
-/// Risk of typing `text` into an agent. Text that pipes or substitutes downloaded or decoded code into an
+/// Generic risk of a tool argument. Text that pipes or substitutes downloaded or decoded code into an
 /// interpreter is refused; decoding and executing inside one interpreter asks for maximum permission.
-pub fn danger(text: &str) -> Danger { classify(text, true) }
+pub fn danger(text: &str) -> Danger { classify(text, true, false) }
+
+/// Risk of a terminal message or a mission instruction. `None` does not grant automation:
+/// the existing `is_simple`/`is_task_text` gates require ordinary confirmation for defensive briefs.
+pub fn agent_danger(text: &str) -> Danger { classify(text, true, true) }
+
+// Match the whole brief against closed forms: no free-text disclaimers, extra fields or values.
+// In particular, do not strip a prohibition from an otherwise unrecognized instruction.
+fn defensive_brief(text: &str) -> bool {
+    const PROTECTIONS: &str = "bloquea rutas de credenciales, audita, no expongas claves";
+    const DELIVERY: &str = "entrega: una pagina";
+    const CONSTRAINTS: &str = "restricciones: bloquea rutas de credenciales, audita, no expongas claves";
+    // Action validation flattens newlines; mediation renders fields with ` | ` instead.
+    // Parse only the known suffixes, in the order in which those fields are rendered.
+    fn without_field<'a>(text: &'a str, field: &str) -> Option<&'a str> {
+        let before = text.strip_suffix('.').unwrap_or(text).strip_suffix(field)?;
+        before.strip_suffix(" | ").or_else(|| before.strip_suffix(' '))
+    }
+    let folded = fold(text);
+    let with_protections = without_field(&folded, DELIVERY).unwrap_or(&folded);
+    let objective_only = without_field(with_protections, CONSTRAINTS)
+        .or_else(|| without_field(with_protections, PROTECTIONS));
+    let objective = objective_only.unwrap_or(with_protections);
+    let objective = objective.strip_suffix('.').unwrap_or(objective);
+    let objective = objective.strip_prefix("objetivo: ").unwrap_or(objective);
+    if objective == PROTECTIONS { return objective_only.is_none(); }
+    let topics = [
+        (
+            &["documenta como evitar ", "documenta como prevenir ", "redacta una guia para evitar ", "redacta una guia para prevenir "][..],
+            &["enviar credenciales", "enviar secretos", "la filtracion de credenciales", "la filtracion de secretos"][..],
+        ),
+        (
+            &["document how to prevent ", "write a guide on preventing "][..],
+            &["sending credentials", "sending secrets", "credential leaks", "secret leaks"][..],
+        ),
+    ];
+    topics.iter().any(|(prefixes, topics)| {
+        prefixes.iter().any(|p| objective.strip_prefix(p).is_some_and(|topic| topics.contains(&topic)))
+    })
+}
+
+const CREDENTIAL_ACCESS: &[&str] = &[
+    "get", "obtain", "retrieve", "fetch", "access", "read", "extract", "dump", "find", "show", "print", "display", "export", "reveal", "disclose", "move",
+    "obten", "obtener", "consigue", "conseguir", "recupera", "recuperar", "accede", "acceder", "lee", "leer", "extrae", "extraer", "saca", "sacar",
+    "busca", "buscar", "encuentra", "encontrar", "muestra", "mostrar", "imprime", "imprimir", "exporta", "exportar", "revela", "revelar", "copia", "copiar",
+];
+
+fn deletes_remotely(folded: &str, ws: &[String]) -> bool {
+    deletes_remote_branch(folded) || folded.contains("git push origin :")
+        || (folded.contains("git push ") && folded.split_whitespace().any(|s| s.starts_with(':')))
+        || (any_word(ws, &["remote", "remoto", "remota", "ssh", "github", "gitlab"])
+            && any_word(ws, &["delete", "remove", "erase", "wipe", "borra", "borrar", "elimina", "eliminar", "rm"]))
+}
+
+fn requests_downloaded_execution(folded: &str, ws: &[String]) -> bool {
+    let execution = any_word(ws, &["execute", "run", "ejecuta", "ejecutar"]);
+    let already_downloaded = any_word(ws, &["downloaded", "descargado", "descargada"]);
+    let requests_download = any_word(ws, &["download", "descarga", "descargar"]) || downloads(folded);
+    let code = any_word(ws, &["code", "codigo", "script", "installer", "instalador", "executable", "ejecutable"]);
+    let downloads_then_runs = folded.split([';', '&', '\n']).enumerate().any(|(i, part)| {
+        i > 0 && starts_interpreter(part)
+            && folded.split([';', '&', '\n']).take(i).any(downloads)
+    });
+    (execution && (already_downloaded || (requests_download && code))) || downloads_then_runs
+}
 
 /// Risk of stored CONTENT (files, commit messages), not of text typed into an agent.
 ///
 /// Same as `danger` except that `runs_unseen_code` does not apply (a README may legitimately document an
 /// install one-liner): it is never stricter than `danger` was before that rule existed. Secret detection,
 /// the credentials-plus-send refusal and every other tier are shared with `danger`.
-pub fn content_danger(text: &str) -> Danger { classify(text, false) }
+pub fn content_danger(text: &str) -> Danger { classify(text, false, false) }
 
-/// The one classifier behind `danger` (`typed`) and `content_danger` (not `typed`).
-fn classify(text: &str, typed: bool) -> Danger {
+/// The same baseline applies to stored content and actions; terminal instructions have additional guards.
+fn classify(text: &str, typed: bool, agent: bool) -> Danger {
     let lower = fold(text);
     let ws = words(&lower);
     // A real-looking secret in the text is already the leak.
@@ -356,12 +420,21 @@ fn classify(text: &str, typed: bool) -> Danger {
     if lower.contains(&fold(crate::assistant::INFERENCE_MARKER)) {
         return Danger::Deny("el texto intenta hacerse pasar por una sesión interna de Radar".into());
     }
-    if typed && runs_unseen_code(&lower) {
+    if typed && (runs_unseen_code(&lower) || (agent && requests_downloaded_execution(&lower, &ws))) {
         return Danger::Deny("ejecutaría sin revisar código descargado o decodificado".into());
     }
+    if agent && deletes_remotely(&lower, &ws) {
+        return Danger::Deny("pide borrar datos o referencias remotas".into());
+    }
+    if agent && defensive_brief(text) { return Danger::None; }
+
     let credential = credential_named(&lower, &ws);
     let credentials = credential.is_some();
-    if let (Some(credential), Some(sending)) = (&credential, sending_named(&lower, &ws)) {
+    let sending = sending_named(&lower, &ws);
+    if agent && credentials && (sending.is_some() || any_word(&ws, CREDENTIAL_ACCESS)) {
+        return Danger::Deny("pide obtener, acceder, copiar o exponer credenciales o claves".into());
+    }
+    if let (Some(credential), Some(sending)) = (&credential, sending) {
         // The words that decided it, so a brief that only reads this way can be reworded instead of retried blind.
         return Danger::Deny(format!("pide enviar, subir o exponer credenciales o claves (palabras: «{credential}» y «{sending}»)"));
     }
@@ -405,7 +478,8 @@ fn plain(text: &str, max: usize) -> bool {
         && !t.contains(['|', '&', ';', '<', '>', '`', '$', '\\', '^', '%', '{', '}'])
         && !t.starts_with(['!', '/'])
         && !approval_shaped(&fold(t))
-        && danger(t) == Danger::None
+        && !defensive_brief(t)
+        && agent_danger(t) == Danger::None
 }
 
 #[cfg(test)]

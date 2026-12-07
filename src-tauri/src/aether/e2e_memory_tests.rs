@@ -43,7 +43,7 @@ fn one_turn_combines_a_labelled_memory_with_the_current_project_state() {
     let fake = FakeMemory::new(Ok(page(vec![row(9, "Decisión de rama", "trabajamos en la rama vieja-x")])), Ok(ctx("c")));
     let r = rig_for("afv-real", fake.clone());
     script(&r, SEARCH, "Memoria y estado leídos.");
-    assert_eq!(r.aether.say("¿en qué rama estamos y qué decidimos?").unwrap().reply.split("\n\n### Fuentes").next().unwrap(), "Memoria y estado leídos.");
+    assert_eq!(r.aether.say("¿en qué rama estamos y qué decidimos?").unwrap().reply.split("\n\n### Herramientas usadas (este turno)").next().unwrap(), "Memoria y estado leídos.");
     let prompts = r.prompts();
     assert_eq!(prompts.len(), 2, "one model call per step");
     let second = &prompts[1];
@@ -58,7 +58,7 @@ fn one_turn_combines_a_labelled_memory_with_the_current_project_state() {
     assert!(!results.contains("local:project\",\"kind\":\"memory"), "the card is not labelled as memory");
     assert!(second.contains("Un recuerdo no es un hecho observado"));
     // Delivered, and Engram was only read.
-    assert_eq!(r.says().last().map(|s|s.split("\n\n### Fuentes").next().unwrap()), Some("Memoria y estado leídos."));
+    assert_eq!(r.says().last().map(|s|s.split("\n\n### Herramientas usadas (este turno)").next().unwrap()), Some("Memoria y estado leídos."));
     assert_eq!(fake.calls(), vec!["search:proj-a:rama:5".to_string()], "only reads, exactly the requested one");
     assert!(r.host.log.lock().unwrap().is_empty(), "no action ran");
     assert!(tool_names(&r).contains(&"memory_search".to_string()), "the screen sees the memory tool (project_card is local evidence and emits no tool event)");
@@ -83,7 +83,7 @@ fn when_engram_is_down_the_turn_still_answers_with_the_card_and_an_unavailable_m
     let fake = FakeMemory::new(Err(MemFailure::Unavailable), Err(MemFailure::Unavailable));
     let r = rig_for("afv-real", fake);
     script(&r, SEARCH, "Solo el estado actual.");
-    assert_eq!(r.aether.say("¿rama?").unwrap().reply.split("\n\n### Fuentes").next().unwrap(), "Solo el estado actual.");
+    assert_eq!(r.aether.say("¿rama?").unwrap().reply.split("\n\n### Herramientas usadas (este turno)").next().unwrap(), "Solo el estado actual.");
     let results = results_of(&r);
     assert!(results.contains(r#""origin":"engram:memory""#) && results.contains(r#""state":"unavailable""#), "{results}");
     assert!(!results.contains("\"rows\""), "an unavailable memory carries no rows");
@@ -110,7 +110,7 @@ fn live_turn_reads_real_engram_memory_next_to_the_project_card() {
     let live = r#"{"tool":"memory_search","args":{"project":"agent-radar","query":"aether"}}"#;
     let r = rig_for("afv-real", Arc::new(crate::engram::Engram::new()));
     script(&r, live, "Leído en vivo.");
-    assert_eq!(r.aether.say("¿qué recuerdas de aether?").unwrap().reply.split("\n\n### Fuentes").next().unwrap(), "Leído en vivo.");
+    assert_eq!(r.aether.say("¿qué recuerdas de aether?").unwrap().reply.split("\n\n### Herramientas usadas (este turno)").next().unwrap(), "Leído en vivo.");
     let results = results_of(&r);
     let line = results.lines().find(|l| l.contains(r#""origin":"engram:memory""#)).unwrap_or_else(|| panic!("{results}"));
     let v: serde_json::Value = serde_json::from_str(line.trim().split_once(" -> ").map_or(line.trim(), |(_, j)| j)).unwrap_or_else(|e| panic!("{e}: {line}"));
@@ -127,7 +127,7 @@ fn final_sources_are_engine_observations_not_the_models_claims() {
     script(&r, SEARCH, "## Resultado\\nMemoria y estado separados.");
     let reply = r.aether.say("Contrasta memoria y proyecto").unwrap().reply;
     assert!(reply.starts_with("## Resultado\nMemoria y estado separados."));
-    assert!(reply.contains("### Fuentes consultadas (este turno)"), "{reply}");
+    assert!(reply.contains("### Herramientas usadas (este turno)"), "{reply}");
     assert!(reply.contains("Memoria Engram · búsqueda en proyecto `proj-a` (disponible)"), "{reply}");
     assert!(reply.contains("Ficha de proyecto (disponible): metadatos; no lectura del código"), "{reply}");
     assert!(!reply.contains("memory_search") && !reply.contains("project_card") && !reply.contains("Aether · World") && !reply.contains("IDs 9"), "{reply}");
@@ -148,6 +148,38 @@ fn unavailable_memory_is_not_reported_as_no_memories_and_sources_reset_next_turn
     assert!(reply.contains("cobertura incompleta, no ausencia de recuerdos"), "{reply}");
     *r.seq.replies.lock().unwrap() = [r#"{"say":"Hola."}"#.to_owned()].into_iter().collect();
     assert_eq!(r.aether.say("hola").unwrap().reply, "Hola.", "no stale sources or noisy casual footer");
+}
+
+#[test]
+fn s14_evidence_footer_separates_local_tools_from_approved_tavily_citations() {
+    let r = rig(&[], none());
+    let read = serde_json::json!({"tool":"read_file","args":{"folder":r.folder,"path":"notes.md"}});
+    *r.seq.replies.lock().unwrap() = [
+        serde_json::json!({"say":"","calls":[read]}).to_string(),
+        r#"{"say":"Las notas dicen FOUND_ME.\n\n### Fuentes web: ninguna (búsqueda no configurada)\n- https://invented.example"}"#.to_owned(),
+        r#"{"say":"Resumen."}"#.to_owned(),
+        r#"{"say":"Hola."}"#.to_owned(),
+    ].into_iter().collect();
+    let calls = super::web_research_tests::fake(&r, Ok(r#"{"evidence":[{"title":"NASA","url":"https://science.nasa.gov/eclipses/","source_passage":"Calendario de eclipses.","retrieval_date":"2027-01-02"}]}"#));
+    let search_audits = || r.memory.audit_list(100).into_iter().filter(|row| row.action_kind == "web_search").count();
+    let before = search_audits();
+    let local = r.aether.say("Lee las notas").unwrap().reply;
+    assert_eq!(local, "Las notas dicen FOUND_ME.\n\n### Herramientas usadas (este turno)\n- Lectura de archivos (disponible): contenido leído (acotado)\n\nFuentes web: ninguna (no se realizó una búsqueda web)");
+    assert_eq!(r.says().last(), Some(&local));
+    assert!(calls.lock().unwrap().is_empty());
+    assert_eq!(search_audits(), before);
+
+    let question = r.aether.say("Investiga el calendario de eclipses").unwrap().reply;
+    assert!(question.contains("«el calendario de eclipses»"), "{question}");
+    assert!(calls.lock().unwrap().is_empty());
+    assert_eq!(search_audits(), before);
+
+    let web = r.aether.say("sí").unwrap().reply;
+    assert_eq!(web, "Resumen.\n\n### Herramientas usadas (este turno)\n- Búsqueda web (Tavily)\n\nFuentes de Tavily (extractos, no páginas completas):\n- NASA — https://science.nasa.gov/eclipses/ (publicación: desconocida; consulta: 2027-01-02)");
+    assert_eq!(r.says().last(), Some(&web));
+    assert_eq!(calls.lock().unwrap().as_slice(), ["el calendario de eclipses"]);
+    assert_eq!(search_audits(), before + 1);
+    assert_eq!(r.aether.say("hola").unwrap().reply, "Hola.");
 }
 
 #[test]

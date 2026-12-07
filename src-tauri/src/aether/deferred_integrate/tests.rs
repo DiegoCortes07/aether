@@ -21,6 +21,7 @@ fn mission(id: &str, slug: &str, branch: &str, repo: &Path, wt: &Path) -> Missio
         request: MissionRequest {
             id: id.into(),
             plan: Plan {
+                briefs: None,
                 repo: repo.to_path_buf(),
                 path: wt.to_path_buf(),
                 branch: branch.into(),

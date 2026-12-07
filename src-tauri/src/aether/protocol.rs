@@ -38,7 +38,61 @@ impl Reply {
     /// a final answer asks.
     pub fn choices(&self) -> Vec<String> {
         if !self.calls.is_empty() { return Vec::new(); }
-        offered(&self.options)
+        conversational_options(&self.options)
+    }
+}
+
+pub const USE_MISSION_BRIEF_LABEL: &str = "Ese archivo es el brief: el agente debe cumplirlo";
+
+/// Wire replies contain only conversational labels. The fixed runtime action label is reserved after cleaning,
+/// so a model cannot paint the same control with conversational behavior.
+pub fn conversational_options(options: &[String]) -> Vec<String> {
+    offered(options).into_iter().filter(|label| {
+        !label.eq_ignore_ascii_case(USE_MISSION_BRIEF_LABEL)
+            && !label.starts_with(['/', '!', ':'])
+            // A suggestion is an editable chat draft, not a command or a brief selector.
+            && !label.split(|c: char| c.is_whitespace() || "`\"«»".contains(c))
+                .any(|token| {
+                    let token = token.trim_end_matches(|c: char| ".,:;!?)]}".contains(c));
+                    let token = token.to_ascii_lowercase();
+                    token.ends_with(".md") || token.ends_with(".txt")
+                })
+    }).collect()
+}
+
+/// Rust-only selector protocol. Deliberately not deserializable from a model reply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChoiceActionId {
+    UseMissionBrief,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BriefChoicePayload {
+    project: std::path::PathBuf,
+    path: String,
+}
+
+impl BriefChoicePayload {
+    pub(crate) fn new(project: std::path::PathBuf, path: String) -> Self { Self { project, path } }
+    pub fn project(&self) -> &std::path::Path { &self.project }
+    pub fn path(&self) -> &str { &self.path }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoundChoice {
+    action_id: ChoiceActionId,
+    payload: BriefChoicePayload,
+    proposal: uuid::Uuid,
+}
+
+impl BoundChoice {
+    pub(crate) fn mission_brief(payload: BriefChoicePayload) -> Self {
+        Self { action_id: ChoiceActionId::UseMissionBrief, payload, proposal: uuid::Uuid::new_v4() }
+    }
+    pub fn action_id(&self) -> ChoiceActionId { self.action_id }
+    pub fn payload(&self) -> &BriefChoicePayload { &self.payload }
+    pub fn label(&self) -> &'static str {
+        match self.action_id { ChoiceActionId::UseMissionBrief => USE_MISSION_BRIEF_LABEL }
     }
 }
 
@@ -49,8 +103,8 @@ impl Reply {
 /// of a dropped one. A label is the model's text, so it is cleaned like any other (no terminal escapes or control
 /// characters, one line, `OPTION_CHARS` at most) and loses its invisible characters (`invisible`); an empty one is
 /// dropped. A label the user's words would say yes to a confirmation with («sí», «dale», the max-permission phrase:
-/// `parse_answer`) is dropped too: choosing an option sends its label as the user's message, and the model must never
-/// be able to write the user's yes. One that says no («Cancelar») is offered: a no authorizes nothing.
+/// `parse_answer`) is dropped too: a model suggestion must not even draft the user's yes.
+/// One that says no («Cancelar») is offered as editable text, never as a confirmation control.
 pub fn offered(options: &[String]) -> Vec<String> {
     options.iter()
         .take(MAX_OPTIONS)

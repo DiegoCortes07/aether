@@ -8,6 +8,10 @@ use std::path::{Path, PathBuf};
 
 use crate::aether::workspace::{is_repo_root, real_path, unchanged_path, Runner};
 
+#[path = "brief_snapshot.rs"]
+mod brief_snapshot;
+pub(crate) use brief_snapshot::BriefSnapshot;
+
 /// Longest slug: it ends up in a folder name and a branch name.
 pub const SLUG_MAX: usize = 40;
 
@@ -22,17 +26,53 @@ pub struct Plan {
     /// The branch the repository had checked out when the mission was planned (`commit_base` is its tip then); `None`
     /// on a detached `HEAD`. `/merge` integrates only into this branch.
     pub source_branch: Option<String>,
+    /// Exact input brief data on the approval card, if dispatch detected any.
+    pub(crate) briefs: Option<BriefSnapshot>,
 }
 
 impl Plan {
     /// A mission that works directly on an authorized folder that is not a Git repository (`isolation: "folder"`): the
     /// folder is both `repo` and `path`, and there is no branch or base commit (both empty).
     pub fn folder(path: PathBuf, slug: &str) -> Plan {
-        Plan { repo: path.clone(), path, branch: String::new(), slug: slug.to_owned(), commit_base: String::new(), source_branch: None }
+        Plan { repo: path.clone(), path, branch: String::new(), slug: slug.to_owned(), commit_base: String::new(), source_branch: None, briefs: None }
+    }
+
+    /// Detect an input brief reference without accessing the filesystem.
+    pub(super) fn references_brief(task: &str) -> bool {
+        !brief_snapshot::input_paths(task).is_empty()
+    }
+
+    /// Resolve the exact selected brief and references in each independent request from the pinned commit.
+    /// Every input goes through the same path, content, and aggregate limits before anything is created.
+    pub(super) fn snapshot_brief_requests<'a>(&self, runner: &dyn Runner, selected: Option<&str>, requests: impl IntoIterator<Item = &'a str>) -> Result<BriefSnapshot, String> {
+        brief_snapshot::snapshot_requests(runner, self, selected, requests)
+    }
+
+    /// Read the input briefs of a single request.
+    pub(crate) fn snapshot_briefs(&self, runner: &dyn Runner, task: &str) -> Result<BriefSnapshot, String> {
+        self.snapshot_brief_requests(runner, None, [task])
     }
 
     /// Whether this is a folder mission: no worktree, no branch, nothing to merge or discard.
     pub fn is_folder(&self) -> bool { self.branch.is_empty() }
+}
+
+#[cfg(test)]
+#[test]
+fn brief_preflight_counts_the_exact_binding_and_inputs_from_both_requests() {
+    use crate::aether::workspace::SystemRunner;
+
+    let plan = Plan::folder(PathBuf::new(), "brief-inputs");
+    let human = r"Lee `docs\Mission Brief.md` y `human.md`; crea `output.md`";
+    let raw = "Lee `first.md` y `second.md`";
+    let selected = Some(r"docs\Mission Brief.md");
+    // The slash-variant duplicate and the output don't count; the four remaining paths reach the folder guard.
+    assert_eq!(plan.snapshot_brief_requests(&SystemRunner, selected, [human, raw]).unwrap_err(),
+        "Los briefs de entrada requieren un commit y un worktree Git aislado");
+    // Adding one more raw input exceeds the cap only when the selected file and the human inputs both count.
+    let raw = "Lee `first.md`, `second.md` y `third.md`";
+    assert_eq!(plan.snapshot_brief_requests(&SystemRunner, selected, [human, raw]).unwrap_err(),
+        "La misión menciona demasiados briefs de entrada");
 }
 
 /// The nearest folder at or above `folder` that holds a `.git` entry or is itself a bare repository (a repository, or
@@ -157,11 +197,12 @@ fn plan_from(
     if exists_at_all(&path) { return Err(format!("ya existe la carpeta de la misión «{slug}»; no la toco")); }
     let branch = format!("aether/{slug}-{shortid}");
     if branch_tip(runner, &repo, &branch).is_some() { return Err(format!("ya existe la rama {branch}")); }
-    Ok(Plan { repo, path, branch, slug: slug.to_owned(), commit_base, source_branch })
+    Ok(Plan { repo, path, branch, slug: slug.to_owned(), commit_base, source_branch, briefs: None })
 }
 
 /// `git worktree add -b <branch> <path> <commit_base>`, after checking again that nothing appeared in between.
 pub fn create(runner: &dyn Runner, plan: &Plan) -> Result<(), String> {
+    if let Some(briefs) = &plan.briefs { briefs.revalidate(runner, plan)?; }
     let container = plan.path.parent().ok_or_else(|| "ruta de misión no válida".to_owned())?;
     container_ok(container)?;
     if !exists_at_all(container) {

@@ -125,11 +125,14 @@ enum Update { Delta(String), Done(Result<Answer, AssistantError>) }
 
 pub(crate) const REJECTED_KEY: &str = "OpenAI rechazó la clave. Actualízala con /key openai o revisa OPENAI_API_KEY si usas el entorno";
 
+pub(crate) const FORBIDDEN: &str = "OpenAI denegó el acceso: revisa los permisos del proyecto o si el modelo está habilitado";
+
 fn fail(code: &'static str) -> AssistantError {
     AssistantError::new(code, match code {
         "cancelled" => "Cancelado",
         "no_key" => "No hay una clave para la API de OpenAI",
         "unauthorized" => REJECTED_KEY,
+        "forbidden" => FORBIDDEN,
         "rate_limited" => "OpenAI pidió esperar: hay demasiadas peticiones",
         "server" => "OpenAI no está disponible ahora",
         "network" => "No se pudo conectar con OpenAI",
@@ -181,10 +184,15 @@ fn post(endpoint: &str, key: &str, body: &str, timeout: Duration, abandoned: &At
     if let (400 | 429, Some(resp)) = (status, refused) {
         let _ = resp.into_reader().take(16 * 1024).read_to_string(&mut body);
     }
-    let error = serde_json::from_str::<Value>(&body).map(|v| v["error"].clone()).unwrap_or(Value::Null);
+    Err(refusal(status, &body))
+}
+
+fn refusal(status: u16, body: &str) -> AssistantError {
+    let error = serde_json::from_str::<Value>(body).map(|v| v["error"].clone()).unwrap_or(Value::Null);
     let reason = ["code", "type"].iter().find_map(|field| error[*field].as_str()).unwrap_or_default();
-    Err(fail(match status {
-        401 | 403 => "unauthorized",
+    fail(match status {
+        401 => "unauthorized",
+        403 => "forbidden",
         429 if reason == "insufficient_quota" => "no_balance",
         429 => "rate_limited",
         404 => "no_model",
@@ -192,7 +200,7 @@ fn post(endpoint: &str, key: &str, body: &str, timeout: Duration, abandoned: &At
         400 => "rejected",
         500..=599 => "server",
         _ => "invalid",
-    }))
+    })
 }
 
 fn read_line(reader: &mut impl BufRead, line: &mut Vec<u8>, bound: usize, abandoned: &AtomicBool) -> Result<(), AssistantError> {

@@ -186,15 +186,28 @@ fn u6_verification_status_rows_distinguish_applicable_historical_and_empty_recei
 }
 
 #[test]
+fn s14_evidence_footer_replaces_model_footer_claims_but_preserves_fenced_examples() {
+    let answer = "Resultado.\n```md\n### Herramientas usadas (este turno)\nFuentes web: ejemplo\n```";
+    let mut tools = Sources::default();
+    tools.local("terminal_tail", true);
+    for forged in ["### Fuentes consultadas (este turno)", "### Herramientas usadas (este turno)",
+        "Fuentes web: ninguna (búsqueda no configurada)", "Fuentes de Tavily (extractos, no páginas completas):"] {
+        let model = format!("{answer}\n\n{forged}\n- https://invented.example");
+        assert_eq!(tools.finish(&model, false, false), format!("{answer}\n\n### Herramientas usadas (este turno)\n- Terminal alojada (disponible): cola de terminal alojada; no historial completo\n\nFuentes web: ninguna (no se realizó una búsqueda web)"));
+        assert_eq!(Sources::default().finish(&model, false, false), answer);
+    }
+}
+
+#[test]
 fn finish_strips_stray_world_tags_and_duplicate_footers_without_touching_code_fences_or_urls() {
     let mut sources = Sources::default();
     sources.record(&call("git_status"), r#"{"state":"available","fetched":false}"#);
     let raw = "El agente trabaja en la rama principal (#world).\n#World\n\n### Fuentes consultadas (este turno)\n- Aether · World\n- git_status";
     let finished = sources.finish(raw, false, false);
-    assert!(finished.starts_with("El agente trabaja en la rama principal.\n\n### Fuentes consultadas (este turno)\n- Estado de Git (disponible):"), "{finished}");
+    assert!(finished.starts_with("El agente trabaja en la rama principal.\n\n### Herramientas usadas (este turno)\n- Estado de Git (disponible):"), "{finished}");
     assert!(!finished.to_ascii_lowercase().contains("#world"), "{finished}");
     assert!(!finished.contains("Aether · World") && !finished.contains("git_status"), "{finished}");
-    assert_eq!(finished.matches("### Fuentes consultadas (este turno)").count(), 1, "{finished}");
+    assert_eq!(finished.matches("### Herramientas usadas (este turno)").count(), 1, "{finished}");
 
     let with_url_and_code = "Revisa https://example.com/docs#world y el ejemplo:\n```md\n#world\n```";
     assert_eq!(Sources::default().finish(with_url_and_code, false, false), with_url_and_code);

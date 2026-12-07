@@ -233,6 +233,9 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
     fn question_expires(&self) -> Option<u64> { None }
     fn launch_selection(&self) -> Option<aether::LaunchSelection> { None }
     fn launch_approval(&self) -> Option<aether::LaunchApproval> { None }
+    fn clear_brief_choice(&self) {}
+    fn bound_choice(&self) -> Option<aether::protocol::BoundChoice> { None }
+    fn choose_bound(&self, _choice: &aether::protocol::BoundChoice) -> Option<aether::protocol::BriefChoicePayload> { None }
     fn choose_launch_model(&self, _id: &str, _model: &str) -> Result<aether::ChosenLaunch, String> { Err(NO_DIRECT.into()) }
     /// The profile, the model and the effort chosen together (a Gentle Shell launch): `None` keeps the request's own value, `Some("")` is none.
     fn choose_launch(&self, _id: &str, _model: &str, _effort: Option<&str>, _profile: Option<&str>) -> Result<aether::ChosenLaunch, String> { Err(NO_DIRECT.into()) }
@@ -332,6 +335,9 @@ impl Engine for aether::Aether {
     }
     fn launch_selection(&self) -> Option<aether::LaunchSelection> { aether::Aether::launch_selection(self) }
     fn launch_approval(&self) -> Option<aether::LaunchApproval> { aether::Aether::launch_approval(self) }
+    fn clear_brief_choice(&self) { aether::Aether::clear_brief_choice(self); }
+    fn bound_choice(&self) -> Option<aether::protocol::BoundChoice> { aether::Aether::bound_choice(self) }
+    fn choose_bound(&self, choice: &aether::protocol::BoundChoice) -> Option<aether::protocol::BriefChoicePayload> { aether::Aether::choose_bound(self, choice) }
     fn choose_launch_model(&self, id: &str, model: &str) -> Result<aether::ChosenLaunch, String> { aether::Aether::choose_launch_model(self, id, model) }
     fn choose_launch_for(&self, id: &str, program: Option<&str>, model: &str, rest: Option<(&str, &str)>) -> Result<aether::ChosenLaunch, String> {
         let (effort, profile) = rest.map_or((None, None), |(effort, profile)| (Some(effort), Some(profile)));
@@ -435,8 +441,6 @@ struct Finished {
     request: Option<Request>,
     note: Option<String>,
     effect: Option<Effect>,
-    /// What the user just chose in the launch picker, shown in the conversation as its «Elección de inicio» card.
-    chosen: Option<aether::ChosenLaunch>,
 }
 
 /// The view before the first draw tells the real one.
@@ -487,12 +491,13 @@ struct Asked {
 
 struct Turn {
     handle: JoinHandle<()>,
+    previous_bound: Option<aether::protocol::BoundChoice>,
     /// When Enter started it: the clock of the live row.
     started: Instant,
     done: Receiver<Result<Finished, String>>,
     /// The result once read (`Some(None)`: the thread died without one); read before the events are drained.
     result: Option<Option<Result<Finished, String>>>,
-    recovery: Option<&'static str>,
+    recovery: Option<(&'static str, &'static str, String)>,
 }
 
 pub(in crate::tui) struct Panel {
@@ -554,6 +559,7 @@ pub(in crate::tui) struct Panel {
     /// The newest question a `Confirm` announced, until it is answered, cancelled or expires (S14).
     question: Option<Asked>,
     scoped_approval: Option<String>,
+    displayed_bound: Option<aether::protocol::BoundChoice>,
     /// The tool the running turn uses now and what it acts on (`AetherEvent::ToolStart`, S14), until its `Tool` arrives.
     using: Option<(String, String)>,
     /// Plan mode (S14), as this panel told the engine: for this run only, never saved.
@@ -631,7 +637,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     pub(in crate::tui) fn new(engine: Arc<dyn Engine>, events: Receiver<AetherEvent>) -> Self {
         let log = Log::default();
         let edits = engine.edits_enabled();
-        Self { edits, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: Some(engine), events: Some(Box::new(move || events.try_recv().map(PanelEvent::Plain))), tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), question: None, scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT }
+        Self { displayed_bound: None, edits, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: Some(engine), events: Some(Box::new(move || events.try_recv().map(PanelEvent::Plain))), tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), question: None, scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT }
     }
 
     /// `/provider <name>` (T10, S10, S11): saves the choice through the assistant (one audited, atomic write), reads it back, and
@@ -694,6 +700,9 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     pub(in crate::tui) fn run_command_scoped(&mut self, text: &str, session: Option<&str>) {
         let text = text.trim();
         let (word, arg) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+        if word != "mission" {
+            if let Some(engine) = &self.engine { engine.clear_brief_choice(); }
+        }
         // Another command withdraws a preset that waits for its «sí»; `/autonomy` itself decides what to do with it.
         if word != "autonomy" { self.autonomy_pending = None; }
         match word {
@@ -1078,6 +1087,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     /// Starts `work` on the one background thread (`aether-turn`). False when the thread could not be started (said in
     /// the log). The caller has already refused a second one.
     fn start(&mut self, engine: Arc<dyn Engine>, state: &'static str, work: impl FnOnce(&dyn Engine) -> Result<Finished, String> + Send + 'static) -> bool {
+        let previous_bound = engine.bound_choice();
         let (tx, done) = channel();
         let handle = match thread::Builder::new().name("aether-turn".into()).spawn(move || {
             let _ = tx.send(work(&*engine));
@@ -1093,10 +1103,11 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         (self.frame, self.cancelling, self.using) = (0, false, None);
         // A new turn: the options the last answer left no longer wait (chat-decision-selector S2d). A message that
         // chose one lights its button right after (`send_now`).
+        self.displayed_bound = None;
         self.log.close_options(None);
         self.rendered.take();
         self.scroll.set(0);
-        self.turn = Some(Turn { handle, started: Instant::now(), done, result: None, recovery: None });
+        self.turn = Some(Turn { handle, previous_bound, started: Instant::now(), done, result: None, recovery: None });
         true
     }
 
@@ -1236,7 +1247,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     /// without a chat (the header is then the plain title). The cached value: it costs nothing per redraw, and every change made
     /// through this panel (`/provider`, the picker, `/model`, `/key`) refreshes it before the redraw that shows it.
     pub(in crate::tui) fn engine_label(&self) -> Option<String> {
-        self.view_cache.label.clone()
+        self.log.provider_status().or_else(|| self.view_cache.label.clone())
     }
 
     pub(in crate::tui) fn has_direct_api_model(&self) -> bool { self.view_cache.direct_api }
@@ -1397,11 +1408,8 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         let rest = rest.map(|(effort, profile)| (effort.to_owned(), profile.to_owned()));
         self.start(engine, STATE_HEARD, move |engine| {
             let chosen = engine.choose_launch_for(&id, program.as_deref(), &model, rest.as_ref().map(|(e, p)| (e.as_str(), p.as_str())));
-            // The choice is shown in the conversation as its «Elección de inicio» card; a refusal stays a note.
-            Ok(match chosen {
-                Ok(chosen) => Finished { chosen: Some(chosen), ..Finished::default() },
-                Err(why) => Finished { note: Some(why), ..Finished::default() },
-            })
+            // The scoped approval is the only transcript card for a successful choice.
+            Ok(Finished { note: chosen.err(), ..Finished::default() })
         });
     }
 
@@ -1502,7 +1510,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     pub(in crate::tui) fn unavailable(reason: &str) -> Self {
         let mut log = Log::default();
         log.push(Entry::Notice(reason.to_owned()));
-        Self { edits: false, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: None, events: None, tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), question: None, scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT }
+        Self { displayed_bound: None, edits: false, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: None, events: None, tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), question: None, scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT }
     }
 
     /// First run: one non-blocking note suggesting `/setup`, only while `none_ready` and never after it was shown once. The offer
@@ -1729,11 +1737,17 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         if text.is_empty() {
             return Submit::Empty;
         }
+        let refusal = aether::Aether::research_refusal(text);
         // The line that answers a `/autonomy preset` confirmation is never a message: it applies or cancels, and ends there.
-        if self.autonomy_pending.is_some() {
+        if self.autonomy_pending.is_some() && refusal.is_none() {
             self.answer_autonomy(text);
             return Submit::Sent;
         }
+        let text = if let Some(diagnostic) = refusal {
+            self.last_submitted = None;
+            if let Some(origin) = &prompt_save { let _ = origin.set(false); }
+            diagnostic
+        } else { text };
         if self.turn.is_some() {
             self.queue.push_back(Queued { text: text.to_owned(), session: session.map(str::to_owned), prompt_save, review_after_failure: false });
             return Submit::Queued;
@@ -1767,10 +1781,13 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             self.log.close_options(chosen);
         }
         // An answer («sí», «no», the dangerous-action phrase) is no message of the user's: `/retry` never resends it.
-        if !answers {
+        let refused_research = aether::Aether::research_refusal(text).is_some();
+        if refused_research {
+            self.last_submitted = None;
+        } else if !answers {
             self.last_submitted = Some(text.to_owned());
         }
-        self.log.push(Entry::User(text.to_owned()));
+        self.log.push(Entry::User(if refused_research { aether::Aether::OMITTED_RESEARCH_REQUEST } else { text }.to_owned()));
         self.rendered.take();
         if let Some(max) = cut {
             self.tell(format!("Tu mensaje tiene {length} caracteres; con este motor AETHER lee hasta {max}: recibió los primeros {max}."));
@@ -1791,6 +1808,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                 _ => None,
             },
             None if self.question_waits() => None,
+            None if self.displayed_bound.is_some() => None,
             None => self.log.open_options().and_then(|labels| labels.iter().position(|label| label == text)),
         }
     }
@@ -1881,9 +1899,9 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     /// A card's buttons follow `question_keys`: only while no turn runs and the engine still holds that question.
     /// «Sí» and «No» send the words `y` and `n` send; «Otra respuesta» only focuses the input. «Autorizar» of a
     /// dangerous card sends its phrase: the engine still requires it, so nothing else authorizes one, and the press is
-    /// the user's own (a card takes keys and clicks only while the engine holds its question). The options of an answer send their
-    /// label, and are offered only while no turn runs and no question of Radar's waits, drawn or not: a label is the
-    /// model's text, and must never be what answers a confirmation.
+    /// the user's own (a card takes keys and clicks only while the engine holds its question). An answer's unbound
+    /// suggestions only fill an editable draft, and are offered only when no turn or confirmation waits. Runtime
+    /// choices use separate handlers that validate the action and payload; none of these choices submit a label.
     fn choices(&self) -> Vec<Choice> {
         let send = |text: &str| Choice::Send(text.to_owned());
         match self.question_keys() {
@@ -1891,10 +1909,22 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             Question::Danger => return vec![send(crate::assistant::policy::MAX_PHRASE), send("no")],
             Question::None => {}
         }
-        if self.turn.is_some() || self.question_waits() {
-            return Vec::new();
-        }
-        self.log.open_options().map_or_else(Vec::new, |labels| labels.iter().map(|label| send(label)).collect())
+        if !self.draft_choices_available() { return Vec::new(); }
+        self.log.open_options().map_or_else(Vec::new, |labels| labels.iter().cloned().map(Choice::Draft).collect())
+    }
+
+    fn draft_choices_available(&self) -> bool {
+        self.turn.is_none() && !self.question_waits() && self.autonomy_pending.is_none()
+            && self.displayed_bound.is_none() && !self.log.provider_recovery_open()
+            && !self.engine.as_ref().is_some_and(|engine| engine.launch_selection().is_some() || engine.launch_approval().is_some())
+    }
+
+    pub(in crate::tui) fn consume_draft_choice(&mut self, text: &str) -> bool {
+        if !self.draft_choices_available() { return false; }
+        let Some(index) = self.log.open_options().and_then(|labels| labels.iter().position(|label| label == text)) else { return false; };
+        self.log.close_options(Some(index));
+        self.rendered.take();
+        true
     }
 
     /// The cells of the screen each button of the open selector was drawn on in the last frame (S2b), with what
@@ -1933,6 +1963,39 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         choices.into_iter().enumerate().map(|(button, choice)| shown.iter().any(|(seen, _)| *seen == button).then_some(choice)).collect()
     }
 
+    fn active_bound(&self) -> Option<&aether::protocol::BoundChoice> {
+        let choice = self.displayed_bound.as_ref()?;
+        let engine = self.engine.as_ref()?;
+        if self.busy() || self.question_waits() || self.autonomy_pending.is_some()
+            || engine.launch_approval().is_some() || engine.launch_selection().is_some()
+            || self.log.open_options().is_none() || engine.bound_choice().as_ref() != Some(choice)
+        { return None; }
+        Some(choice)
+    }
+
+    pub(in crate::tui) fn bound_on_screen(&self, inner: ratatui::layout::Rect) -> Vec<Option<aether::protocol::BoundChoice>> {
+        let Some(choice) = self.active_bound() else { return Vec::new() };
+        vec![(!self.buttons_on_screen(inner, 1).is_empty()).then(|| choice.clone())]
+    }
+
+    pub(in crate::tui) fn bound_at(&self, inner: ratatui::layout::Rect, at: ratatui::layout::Position) -> Option<aether::protocol::BoundChoice> {
+        let choice = self.active_bound()?;
+        self.buttons_on_screen(inner, 1).iter().any(|(_, cells)| cells.contains(at)).then(|| choice.clone())
+    }
+
+    pub(in crate::tui) fn consume_bound_choice(&mut self, selected: &aether::protocol::BoundChoice) -> Action {
+        if self.active_bound() != Some(selected) { return Action::None; }
+        let brief = self.engine.as_ref().and_then(|engine| engine.choose_bound(selected));
+        self.displayed_bound = None;
+        self.log.close_options(brief.as_ref().map(|_| 0));
+        self.rendered.take();
+        match brief {
+            Some(brief) => self.tell(format!("Brief elegido: «{}». Se usará en tu próxima petición explícita de misión en este proyecto; no se inició ningún agente.", brief.path())),
+            None => self.tell("La opción ya no está vigente. Vuelve a indicar la ruta exacta del brief.".into()),
+        }
+        Action::Redraw
+    }
+
     fn provider_recovery_available(&self) -> bool {
         self.turn.is_none() && !self.question_waits() && self.log.provider_recovery_open()
     }
@@ -1957,6 +2020,17 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         match choice {
             ProviderRecovery::Picker => Action::OpenProviderModal,
             ProviderRecovery::Keep => Action::Redraw,
+            ProviderRecovery::DisableFallback => {
+                let saved = self._backend.as_ref().is_some_and(|backend| {
+                    let assistant = &backend.assistant;
+                    let current = assistant.engine_settings();
+                    !current.fallback || assistant.set_engine(&current.engine, false, crate::collector::now_ms())
+                        .is_ok_and(|info| info.engine == current.engine && !info.fallback)
+                });
+                self.note = Some(if saved { "Respaldo automático desactivado." } else { "No pude desactivar el respaldo automático." }.into());
+                self.note_expires = None;
+                Action::Redraw
+            }
         }
     }
 
@@ -2028,6 +2102,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     pub(in crate::tui) fn escape(&mut self) -> bool {
         let Some(engine) = &self.engine else { return false };
         if self.turn.is_none() && !self.asking {
+            engine.clear_brief_choice();
             return false;
         }
         let note = if self.turn.is_some() { CANCELLING_NOTE } else { QUESTION_CANCELLED_NOTE };
@@ -2051,6 +2126,10 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         let (pushed, rows) = (self.log.pushed(), (self.scroll.get() > 0 || self.selection_held.get()).then(|| self.rendered_rows().len()));
         let (mut changed, header) = self.poll_events();
         changed |= self.sync_launch_approval();
+        if self.displayed_bound.is_some() && self.active_bound().is_none() {
+            self.displayed_bound = None;
+            changed |= self.log.close_options(None);
+        }
         changed |= self.observe_watch();
         // A `!` line that ended (S14): its output, like a command's, at the bottom.
         changed |= self.poll_shell();
@@ -2113,8 +2192,12 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                         continue;
                     }
                     Ok(PanelEvent::Console(aether::ConsoleMessage::Event(e))) => (e.event, Some(e.emitted_at), e.argument, e.duration_ms),
-                    Ok(PanelEvent::Console(aether::ConsoleMessage::ProviderRecovery { engine })) => {
-                        if let Some(turn) = self.turn.as_mut() { turn.recovery = Some(engine); }
+                    Ok(PanelEvent::Console(aether::ConsoleMessage::ProviderRecovery { engine, code, message })) => {
+                        if let Some(turn) = self.turn.as_mut() { turn.recovery = Some((engine, code, message)); }
+                        continue;
+                    }
+                    Ok(PanelEvent::Console(aether::ConsoleMessage::ProviderAvailable { engine })) => {
+                        header |= self.log.provider_available(engine);
                         continue;
                     }
                     Ok(PanelEvent::Console(aether::ConsoleMessage::Diff(diff))) => {
@@ -2153,7 +2236,18 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                         self.using = Some((tool, summary));
                         header = true;
                     }
-                    event => {
+                    mut event => {
+                        // The structured recovery notice owns the failure paragraph. Keep any evidence in final speech.
+                        if let AetherEvent::Say { text, is_final: true } = &mut event {
+                            if self.turn.as_ref().is_some_and(|turn| turn.recovery.is_some()) {
+                                if let Some((_, evidence)) = text.split_once("\n\n") {
+                                    *text = evidence.to_owned();
+                                } else {
+                                    changed |= self.log.drop_draft();
+                                    continue;
+                                }
+                            }
+                        }
                         // A tool's result, the question it asked or the final answer: no tool is in use any more.
                         // A call that stopped at a question keeps what its live row said it acts on.
                         let acted_on = match (&event, &self.using) {
@@ -2162,6 +2256,15 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                         };
                         if matches!(event, AetherEvent::Tool { .. } | AetherEvent::ToolWaiting { .. } | AetherEvent::Confirm { .. } | AetherEvent::Say { is_final: true, .. } | AetherEvent::Cleared) {
                             header |= self.using.take().is_some();
+                        }
+                        if let AetherEvent::Options { options } = &mut event {
+                            *options = aether::protocol::conversational_options(options);
+                        }
+                        if matches!(event, AetherEvent::Options { .. } | AetherEvent::Confirm { .. }
+                            | AetherEvent::Say { is_final: true, .. } | AetherEvent::Cleared)
+                            && self.displayed_bound.take().is_some()
+                        {
+                            changed |= self.log.close_options(None);
                         }
                         if let AetherEvent::Confirm { danger, expires_at, .. } = &event {
                             self.scoped_approval = None;
@@ -2205,11 +2308,13 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     /// Joins the turn if `poll` already read its result.
     fn finish_turn(&mut self) -> bool {
         let Some(result) = self.turn.as_mut().and_then(|t| t.result.take()) else { return false };
+        let mut previous_bound = None;
         if let Some(turn) = self.turn.take() {
+            previous_bound = turn.previous_bound;
             let _ = turn.handle.join();
-            if let Some(engine) = turn.recovery {
-                // Render after the final speech (research can still return its collected citations).
-                self.log.offer_provider_recovery(engine);
+            if let Some((engine, code, message)) = turn.recovery {
+                // Render after final speech so research can still return its collected citations.
+                self.log.report_provider_failure(engine, code, &message);
                 for queued in &mut self.queue { queued.review_after_failure = true; }
             }
         }
@@ -2219,12 +2324,16 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         self.using = None;
         self.refresh_engine_view();
         match result {
-            Some(Ok(Finished { output, request, note, effect, chosen })) => {
+            Some(Ok(Finished { output, request, note, effect })) => {
+                if !self.question_waits() && !self.log.provider_recovery_open() {
+                    if let Some(choice) = self.engine.as_ref().and_then(|engine| engine.bound_choice()).filter(|choice| Some(choice) != previous_bound.as_ref()) {
+                        let options = vec![choice.label().to_owned()];
+                        self.log.apply(&AetherEvent::Options { options });
+                        self.displayed_bound = Some(choice);
+                    }
+                }
                 if let Some(output) = output {
                     self.log.push(Entry::Output { title: output.0, body: output.1 });
-                }
-                if let Some(chosen) = chosen {
-                    self.log.push(Entry::Choice(chosen));
                 }
                 self.requests.extend(request);
                 self.note = note;

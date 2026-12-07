@@ -108,6 +108,8 @@ impl Aether {
 
     /// Only ever called with the turn lock held.
     fn set_current(&self, id: &str) {
+        self.choice_intent.lock().unwrap().clear();
+        self.read_plan.lock().unwrap().take();
         if let Some(bound) = self.conversation.lock().unwrap().as_mut() { bound.current = id.to_owned(); }
     }
 
@@ -270,6 +272,8 @@ impl Aether {
             let _ = memory.audit_update_status(id, "ok");
         }
 
+        self.choice_intent.lock().unwrap().clear();
+        self.read_plan.lock().unwrap().take();
         Ok(UndoneExchange { turns: removed, restored_files })
     }
 

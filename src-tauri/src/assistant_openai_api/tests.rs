@@ -300,13 +300,28 @@ fn cancellation_does_not_deliver_queued_deltas_or_leak_into_the_next_turn() {
 #[test]
 fn http_errors_are_redacted_and_redirects_not_followed() {
     for (status, expected) in [(302, "invalid"), (400, "rejected"), (401, "unauthorized"),
-        (403, "unauthorized"), (429, "rate_limited"), (503, "server")] {
+        (403, "forbidden"), (429, "rate_limited"), (503, "server")] {
         let mock = Mock::new(vec![(status, format!("raw-body {KEY}"))]);
         let err = mock.run().unwrap_err();
         assert_eq!(err.code, expected);
         if expected == "unauthorized" { assert!(err.message.contains("/key openai")); }
         assert!(!err.message.contains("raw-body") && !err.message.contains(KEY));
         assert_eq!(mock.calls(), 1);
+    }
+}
+
+#[test]
+fn radar_s8_openai_http_refusals_are_distinct_and_do_not_echo_bodies() {
+    let body = |code| json!({"error":{"message":format!("private {KEY}"),"code":code}}).to_string();
+    for (status, remote, code, message) in [
+        (401, "invalid_api_key", "unauthorized", "OpenAI rechazó la clave. Actualízala con /key openai o revisa OPENAI_API_KEY si usas el entorno"),
+        (403, "model_not_found", "forbidden", "OpenAI denegó el acceso: revisa los permisos del proyecto o si el modelo está habilitado"),
+        (403, "insufficient_permissions", "forbidden", "OpenAI denegó el acceso: revisa los permisos del proyecto o si el modelo está habilitado"),
+        (429, "insufficient_quota", "no_balance", "La cuenta de esta clave de OpenAI no tiene saldo"),
+        (429, "rate_limit_exceeded", "rate_limited", "OpenAI pidió esperar: hay demasiadas peticiones"),
+    ] {
+        let failure = super::refusal(status, &body(remote));
+        assert_eq!((failure.code, failure.message.as_str()), (code, message));
     }
 }
 

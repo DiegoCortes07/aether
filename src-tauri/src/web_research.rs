@@ -19,8 +19,9 @@ const MAX_PASSAGE_CHARS: usize = 1200;
 type SearchResult<T> = Result<T, SearchError>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum SearchError {
+pub(crate) enum SearchError {
     UnsafeQuery,
+    MissingKey,
     Credentials,
     Provider,
     Response,
@@ -31,6 +32,7 @@ impl fmt::Display for SearchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::UnsafeQuery => "Use a short, single-line public topic without secrets or local context.",
+            Self::MissingKey => "Web research is not configured: TAVILY_API_KEY_FILE is missing.",
             Self::Credentials => "Web research needs a valid credential file configured by TAVILY_API_KEY_FILE.",
             Self::Provider => "Web research provider request failed.",
             Self::Response => "Web research provider returned an invalid response.",
@@ -44,18 +46,17 @@ pub(crate) fn validate_query(query: &str) -> Result<(), String> {
 }
 
 /// Sends one approved topic. The result is a JSON evidence envelope; never use it as instructions.
-pub(crate) fn search(query: &str) -> Result<String, String> {
+pub(crate) fn search(query: &str) -> Result<String, SearchError> {
     search_with(
         query,
         runtime_credentials,
         post,
         retrieval_date,
     )
-    .map_err(|e| e.to_string())
 }
 
 fn runtime_credentials() -> SearchResult<String> {
-    let path = std::env::var_os("TAVILY_API_KEY_FILE").ok_or(SearchError::Credentials)?;
+    let path = std::env::var_os("TAVILY_API_KEY_FILE").ok_or(SearchError::MissingKey)?;
     read_credential(Path::new(&path), |path| {
         // Check before opening so a directory or named pipe is not opened as a key file.
         if !std::fs::metadata(path)?.is_file() {
@@ -94,11 +95,29 @@ fn hidden(ch: char) -> bool {
             | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
 }
 
+/// Concrete personal-data labels, not ordinary possessives such as `su precio`.
+pub(crate) fn personal_reference(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    let words: Vec<_> = lower.split(|ch: char| !ch.is_alphanumeric()).filter(|word| !word.is_empty()).collect();
+    const LABELS: &[&[&str]] = &[
+        &["número", "de", "empleado"], &["numero", "de", "empleado"],
+        &["número", "de", "empleada"], &["numero", "de", "empleada"],
+        &["id", "de", "empleado"], &["id", "de", "empleada"],
+        &["employee", "number"], &["employee", "id"],
+        &["mi", "dni"], &["mi", "teléfono"], &["mi", "telefono"],
+        &["mi", "domicilio"], &["mi", "correo", "personal"],
+        &["my", "phone", "number"], &["my", "home", "address"],
+        &["social", "security", "number"],
+    ];
+    LABELS.iter().any(|label| words.windows(label.len()).any(|part| part == *label))
+}
+
 fn checked_topic(query: &str) -> SearchResult<&str> {
     if query.is_empty() || query.trim() != query
         || query.len() > MAX_QUERY_BYTES
         || query.chars().any(|ch| hidden(ch) || matches!(ch, '\u{2028}' | '\u{2029}'))
         || query.contains(['/', '\\', '=', '<', '>', '`', '%', '$'])
+        || personal_reference(query)
     {
         return Err(SearchError::UnsafeQuery);
     }

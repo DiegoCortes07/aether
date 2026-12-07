@@ -2430,18 +2430,18 @@ where
                 state.question = panel.as_ref().map_or(keys::Question::None, Panel::question_keys);
                 // ...and what the digits of the chat's open selector choose (keys rule 25), read the same way: each button
                 // the last frame showed, by the screen that frame was drawn with, as a click finds it.
-                (state.choices, state.recovery_choices) = match panel.as_ref() {
+                (state.choices, state.recovery_choices, state.bound_choices) = match panel.as_ref() {
                     Some(panel) => {
                         let size = terminal.size().map_err(io::Error::other)?;
                         match live_screen(screen_of(Rect::new(0, 0, size.width, size.height), &state, attached.as_ref().map(|view| view.zoom)), Some(panel)) {
                             Screen::Panels(p) => {
                                 let inner = theme::block(AETHER_TITLE).inner(p.aether);
-                                (panel.choices_on_screen(inner), panel.recovery_on_screen(inner))
+                                (panel.choices_on_screen(inner), panel.recovery_on_screen(inner), panel.bound_on_screen(inner))
                             }
-                            _ => (Vec::new(), Vec::new()),
+                            _ => (Vec::new(), Vec::new(), Vec::new()),
                         }
                     }
-                    None => (Vec::new(), Vec::new()),
+                    None => (Vec::new(), Vec::new(), Vec::new()),
                 };
                 state.queued = panel.as_ref().map_or(0, Panel::queue_len);
                 state.now_ms = crate::collector::now_ms();
@@ -2572,6 +2572,13 @@ where
                 let view = mouse::View { area: Rect::new(0, 0, size.width, size.height), content: board.content(), modal: state.modal.is_some(), help: state.modal == Some(Modal::Legend), chat: chatting(&state), picker: &picker, preview: preview.as_ref(), input_rows: input_rows(&state, Rect::new(0, 0, size.width, size.height), None) };
                 let now = crate::collector::now_ms();
                 let action = mouse::act_choosing(&view, screen, event, &buttons);
+                // Only clicks the mouse router actually gave to the chat may choose a bound action.
+                let action = match (screen, panel.as_ref(), &action) {
+                    (Screen::Panels(p), Some(panel), Action::FocusInput) => panel.bound_at(
+                        theme::block(AETHER_TITLE).inner(p.aether), Position::new(event.column, event.row))
+                        .map_or(action, Action::BoundChoice),
+                    _ => action,
+                };
                 // A recovery button can take only a click that reached the chat, never one through an overlay.
                 let recovery_hit = match (screen, panel.as_ref(), &action) {
                     (Screen::Panels(p), Some(panel), Action::FocusInput) => panel.recovery_at(
@@ -2676,6 +2683,15 @@ where
             other => other,
         };
         let action = match action {
+            Action::DraftChoice(text) => {
+                if state.can_prefill_choice() && panel.as_mut().is_some_and(|panel| panel.consume_draft_choice(&text)) {
+                    if let Some(view) = attached.as_mut() { view.focus_chat(); }
+                    state.prefill_choice(text)
+                } else { Action::None }
+            }
+            Action::BoundChoice(choice) => {
+                panel.as_mut().map_or(Action::None, |panel| panel.consume_bound_choice(&choice))
+            }
             Action::ProviderRecovery(choice) => {
                 let action = panel.as_mut().map_or(Action::None, |panel| panel.consume_provider_recovery(choice));
                 if action == Action::OpenProviderModal { state.modal = Some(Modal::Provider); }

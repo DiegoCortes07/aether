@@ -173,9 +173,11 @@ pub(crate) fn test_gentle_launch_handoff(aether: Arc<Aether>, events: Receiver<A
     assert!(state.modal.is_none(), "one card follows the three steps");
     let AetherEvent::Confirm { what, .. } = aether.launch_approval().expect("the card").card else { panic!("not a card") };
     assert!(
-        what.contains("con modelo antigravity/gemini-4-neon (recomendado: claude-bridge/claude-opus-5-5), esfuerzo medium (recomendado), perfil opus-sonnet-deepseek (recomendado)"),
+        what.contains("con modelo antigravity/gemini-4-neon, esfuerzo medium, perfil opus-sonnet-deepseek") && !what.contains("recomendación:"),
         "{what}"
     );
+    let launch_cards: Vec<_> = panel.log().entries().filter(|entry| matches!(entry, chat::Entry::Choice(_) | chat::Entry::Confirm { .. })).collect();
+    assert!(matches!(launch_cards.as_slice(), [chat::Entry::Confirm { .. }]), "expected only one approval card, got {launch_cards:?}");
     state.question = panel.question_keys();
     assert_eq!(state.question, keys::Question::Plain);
     let Action::Submit(answer) = state.handle(key(KeyCode::Char('y'))) else { panic!("expected a separate confirmation") };

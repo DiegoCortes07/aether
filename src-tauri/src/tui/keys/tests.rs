@@ -2953,10 +2953,15 @@ fn a_digit_on_an_empty_input_chooses_that_button_of_the_open_selector() {
     s.choices = card_choices();
     assert_eq!(s.handle(ch('3')), Action::FocusInput);
     assert!(s.input.is_empty() && s.focus == Focus::Input);
-    // An option of the model's sends its label, word for word.
+    // A model suggestion only fills the draft after the panel validates the selection.
     let mut s = typing();
-    s.choices = vec![Some(Choice::Send("Publicar ahora".into())), Some(Choice::Send("Esperar a las pruebas".into()))];
-    assert_eq!(s.handle(ch('2')), Action::Submit("Esperar a las pruebas".into()));
+    s.choices = vec![Some(Choice::Draft("Publicar ahora".into())), Some(Choice::Draft("Esperar a las pruebas".into()))];
+    assert_eq!(s.handle(ch('2')), Action::DraftChoice("Esperar a las pruebas".into()));
+    assert!(s.input.is_empty());
+    assert_eq!(s.prefill_choice("Esperar a las pruebas".into()), Action::Redraw);
+    assert_eq!(s.input, "Esperar a las pruebas");
+    s.handle(ch('.'));
+    assert_eq!(s.handle(key(KeyCode::Enter)), Action::Submit("Esperar a las pruebas.".into()));
     // A dangerous card: `1` («Autorizar») sends its phrase, as typing it and Enter would; `2` says «no»; `y`, the yes
     // of an ordinary card, authorizes nothing and is typed.
     let phrase = crate::assistant::policy::MAX_PHRASE;

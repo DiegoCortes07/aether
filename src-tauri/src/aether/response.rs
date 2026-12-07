@@ -1,4 +1,4 @@
-//! Engine-owned, bounded provenance for this turn only; never parse the model's source claims.
+//! Engine-owned, bounded tool evidence for this turn. Approved Tavily citations are rendered separately.
 use super::Call;
 use serde_json::Value;
 
@@ -144,15 +144,17 @@ impl Sources {
         };
         self.push(format!("{label} ({}): {}", state_label(state), if unavailable { "sin contenido consultado" } else { detail }));
     }
+    /// Normal chat never calls Tavily: approved research renders its own citations in `research`.
     /// `omitted`: a result was dropped whole for lack of room; `shortened`: older ones only kept their start.
     pub(super) fn finish(&self, answer: &str, omitted: bool, shortened: bool) -> String {
         let clean = sanitize_answer(answer);
         if self.rows.is_empty() { return clean; }
-        let mut text = format!("{clean}\n\n### Fuentes consultadas (este turno)");
+        let mut text = format!("{clean}\n\n### Herramientas usadas (este turno)");
         for row in &self.rows { text.push_str("\n- "); text.push_str(row); }
         if omitted { text.push_str("\n- Límite: parte de los resultados quedó fuera del contexto del modelo."); }
         if shortened { text.push_str("\n- Límite: los resultados más antiguos de este turno se acortaron para caber en el contexto del modelo."); }
         if self.clipped { text.push_str("\n- Límite: un resultado de herramienta se recortó en su parte central para caber en el contexto del modelo."); }
+        text.push_str("\n\nFuentes web: ninguna (no se realizó una búsqueda web)");
         text
     }
 }
@@ -177,11 +179,16 @@ fn source_label(source: &str) -> &'static str {
     }
 }
 
-/// Removes stray internal `#world` tags or model-duplicated `Fuentes consultadas` footers outside fenced code blocks,
-/// leaving ordinary answers untouched byte-for-byte.
+// Keep recognizing the retired tool heading in model output. None of these footers
+// can be supplied by the model; the Tavily citation renderer never passes through here.
+const FOOTER_PREFIXES: &[&str] = &[
+    "fuentes consultadas", "herramientas usadas (este turno)", "fuentes web:", "fuentes de tavily (extractos, no páginas completas):",
+];
+
+/// Removes stray internal `#world` tags and model-supplied evidence footers outside fenced code blocks.
 fn sanitize_answer(answer: &str) -> String {
     let lower = answer.to_ascii_lowercase();
-    if !lower.contains("#world") && !lower.contains("fuentes consultadas") {
+    if !lower.contains("#world") && !FOOTER_PREFIXES.iter().any(|prefix| lower.contains(prefix)) {
         return answer.to_owned();
     }
     let mut kept = Vec::new();
@@ -196,7 +203,7 @@ fn sanitize_answer(answer: &str) -> String {
         if !in_fence {
             let low = trimmed.to_ascii_lowercase();
             let heading = low.trim_start_matches('#').trim_start();
-            if heading.starts_with("fuentes consultadas") {
+            if FOOTER_PREFIXES.iter().any(|prefix| heading.starts_with(prefix)) {
                 break;
             }
             if low.contains("#world") {

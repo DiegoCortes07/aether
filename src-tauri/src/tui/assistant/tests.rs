@@ -543,7 +543,7 @@ fn aether_reads_what_an_agent_did_and_the_files_it_modified_from_the_digest() {
     assert!(chat.backend.aether.freeze_snapshot_for_test(std::time::Duration::from_secs(10)), "the snapshot never finished a pass");
     seed_digest(&f.db(), "s1", "cargo test --lib tui", 0, &[], "src/tui/quota.rs");
     let reply = chat.backend.aether.say("¿qué hizo claude?").unwrap().reply;
-    let (body, sources) = reply.split_once("\n\n### Fuentes consultadas (este turno)\n").expect("shared engine evidence footer");
+    let (body, sources) = reply.split_once("\n\n### Herramientas usadas (este turno)\n").expect("shared engine evidence footer");
     assert_eq!(body, "corrió los tests y tocó quota.rs");
     assert!(sources.contains("Actividad registrada de agentes (disponible): evidencia derivada local"));
     assert!(!sources.contains("agent_status") && !sources.contains("Aether · World"));
@@ -785,7 +785,7 @@ fn the_memory_tool_reaches_the_tui_through_the_shared_engine() {
     let chat = assemble(&f.db(), parts(), || f.providers(&[r#"{"say":"","calls":[{"tool":"memory_search","args":{"project":"alpha","query":"puerto"}}]}"#, r#"{"say":"Recuerdo algo."}"#])).ok().expect("builds");
     chat.backend.aether.set_memory_client(Arc::new(FakeMemory(Ok(found))));
     let reply = chat.backend.aether.say("¿qué recuerdas?").unwrap().reply;
-    let (body, sources) = reply.split_once("\n\n### Fuentes consultadas (este turno)\n").expect("shared engine evidence footer");
+    let (body, sources) = reply.split_once("\n\n### Herramientas usadas (este turno)\n").expect("shared engine evidence footer");
     assert_eq!(body, "Recuerdo algo.");
     assert!(sources.contains("Memoria Engram · búsqueda en proyecto `alpha` (disponible)"));
     assert!(!sources.contains("memory_search") && !sources.contains("IDs 3") && !sources.contains("Aether · World"));
@@ -800,7 +800,7 @@ fn without_an_engram_client_the_tui_tool_is_unavailable_and_the_turn_continues()
     f.create_db();
     let chat = assemble(&f.db(), parts(), || f.providers(&[r#"{"say":"","calls":[{"tool":"memory_context","args":{"project":"alpha"}}]}"#, r#"{"say":"Sin memoria."}"#])).ok().expect("builds");
     let reply = chat.backend.aether.say("¿recuerdas?").unwrap().reply;
-    let (body, sources) = reply.split_once("\n\n### Fuentes consultadas (este turno)\n").expect("shared engine evidence footer");
+    let (body, sources) = reply.split_once("\n\n### Herramientas usadas (este turno)\n").expect("shared engine evidence footer");
     assert_eq!(body, "Sin memoria.");
     assert!(sources.contains("Memoria Engram · contexto en proyecto `alpha` (no disponible)"));
     assert!(!sources.contains("memory_context") && !sources.contains("Aether · World"));

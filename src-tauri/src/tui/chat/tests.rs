@@ -178,6 +178,32 @@ fn cleared_empties_the_log_and_a_fallback_engine_is_noted() {
 }
 
 #[test]
+fn radar_s8_provider_header_and_notice_have_distinct_lifetimes() {
+    let mut log = Log::default();
+    let hop = |why: &str| AetherEvent::Engine {
+        engine: "deepseek", fell_back_from: Some("openai-api"), reason: Some(why.into()),
+    };
+    let header = Some("motor efectivo: deepseek · openai-api no disponible");
+    assert!(log.apply(&hop("sin saldo")));
+    assert_eq!(log.provider_status().as_deref(), header);
+    assert!(!log.apply(&hop("sin saldo")));
+    assert_eq!(log.entries().count(), 1);
+    assert!(log.apply(&hop("sin red")));
+    assert_eq!(log.provider_status().as_deref(), header);
+    assert_eq!(log.entries().cloned().collect::<Vec<_>>(), [
+        Entry::Notice("respondió deepseek; openai-api falló: sin saldo".into()),
+        Entry::Notice("respondió deepseek; openai-api falló: sin red".into()),
+    ]);
+    log.clear();
+    assert_eq!(log.provider_status().as_deref(), header);
+    assert_eq!(log.entries().count(), 0);
+    assert!(log.provider_available("openai-api"));
+    assert_eq!(log.provider_status(), None);
+    assert_eq!(log.entries().count(), 0);
+    assert!(log.apply(&hop("sin red")), "a failure after recovery starts a new incident");
+}
+
+#[test]
 fn the_log_keeps_only_the_last_500_entries() {
     let mut log = Log::default();
     for i in 0..650 {
@@ -718,7 +744,7 @@ fn accent_count(lines: &[Line]) -> usize {
 
 #[test]
 fn long_final_prose_has_sparse_stable_letter_accents_without_changing_text() {
-    let text = format!("{}\n\n### Fuentes consultadas (este turno)\n- Engram: memory_observation / observation_481\n- Radar: session_scope", "El contexto permite explicar avances concretos mientras conserva evidencia verificable para responder con claridad. ".repeat(14));
+    let text = format!("{}\n\n### Herramientas usadas (este turno)\n- Engram: memory_observation / observation_481\n- Radar: session_scope", "El contexto permite explicar avances concretos mientras conserva evidencia verificable para responder con claridad. ".repeat(14));
     for width in [100, 42] {
         let styled = answer(&text, width);
         assert!((1..=4).contains(&accent_count(&styled)), "a few letters, not whole words: {}", accent_count(&styled));
@@ -728,8 +754,27 @@ fn long_final_prose_has_sparse_stable_letter_accents_without_changing_text() {
         unmarked[0].spans[1] = Span::styled("  ", base());
         assert_eq!(plain(&unmarked), plain(&original));
         assert!(styled.iter().all(|l| l.width() <= width));
-        let footer = styled.iter().position(|l| plain(&[l.clone()])[0].contains("Fuentes consultadas")).unwrap();
+        let footer = styled.iter().position(|l| plain(&[l.clone()])[0].contains("Herramientas usadas")).unwrap();
         assert_eq!(accent_count(&styled[footer..]), 0, "source identifiers stay literal");
+    }
+}
+
+#[test]
+fn evidence_footers_are_muted_in_new_and_historical_answers() {
+    for footer in [
+        "### Herramientas usadas (este turno)\n- Engram: observation_481\n\nFuentes web: ninguna (búsqueda no configurada)",
+        "### Fuentes consultadas (este turno)\n- Engram: observation_481",
+        "Fuentes web: ninguna (búsqueda no configurada)",
+    ] {
+        let text = format!("Respuesta.\n\n{footer}");
+        let styled = answer_body(&text, 80);
+        assert_eq!(plain(&styled), plain(&markdown(&text, 80, Paper::CHAT)));
+        assert!(!styled[0].spans.iter().all(|span| span.style.fg == Some(theme::FAINT)));
+        let first = styled.iter().position(|line| {
+            let text: String = line.spans.iter().map(|span| span.content.as_ref()).collect();
+            text.contains("Herramientas usadas") || text.contains("Fuentes")
+        }).unwrap();
+        assert!(styled[first..].iter().flat_map(|line| &line.spans).all(|span| span.style.fg == Some(theme::FAINT)), "{footer}");
     }
 }
 
@@ -750,12 +795,12 @@ fn completed_answer_after_tool_activity_has_a_clear_synthesis_boundary() {
     log.apply(&say("Voy a contrastar el contexto disponible.", false));
     log.apply(&AetherEvent::Tool { tool: "memory_search".into(), ok: true, summary: String::new() });
     log.apply(&AetherEvent::Tool { tool: "memory_observation".into(), ok: true, summary: String::new() });
-    log.apply(&say("## Resultado\n- Memoria contrastada.\n\n### Fuentes consultadas (este turno)\n- Engram: observation_481", true));
+    log.apply(&say("## Resultado\n- Memoria contrastada.\n\n### Herramientas usadas (este turno)\n- Engram: observation_481", true));
     for width in [100, 42] {
         let lines = rows(&log, width, 60);
         let text = plain(&lines).join("\n");
         assert!(text.contains("Respuesta"), "{text}");
-        assert!(text.contains("memory_search") && text.contains("memory_observation") && text.contains("Fuentes consultadas"));
+        assert!(text.contains("memory_search") && text.contains("memory_observation") && text.contains("Herramientas usadas"));
         let label = lines.iter().flat_map(|l| &l.spans).find(|s| s.content.contains("Respuesta")).unwrap();
         assert!(label.style.add_modifier.contains(Modifier::BOLD));
         assert!(lines.iter().all(|l| l.width() <= width));

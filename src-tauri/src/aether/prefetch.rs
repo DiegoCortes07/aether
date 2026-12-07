@@ -643,16 +643,29 @@ pub(crate) fn reviews_a_file(user: &str) -> bool {
         && ["qué hace", "que hace", "falta", "defect", "bug", "error", "revis", "problema", "fallo", "mal "].iter().any(|p| lower.contains(p))
 }
 
+fn named_paths(user: &str, folder: &Path) -> Vec<String> {
+    let mut files = Vec::new();
+    for word in words(user).filter_map(file_word).take(12) {
+        // As written, or by its name alone anywhere in the project («¿qué hace prefetch.rs?»).
+        let path = if folder.join(&word).is_file() { Some(word) } else if word.contains('/') { None } else { find_by_name(folder, &word) };
+        if let Some(path) = path.filter(|p| !files.contains(p)) { files.push(path); }
+        if files.len() == MAX_FILES { break; }
+    }
+    files
+}
+
+/// Separate from speculative seeds so a named file does not compete with unrelated tools or harnesses.
+pub(super) fn named_reads(user: &str, target: &TurnTarget) -> Vec<Call> {
+    let CodeTarget::Resolved { target: folder, .. } = &target.target else { return Vec::new() };
+    let root = folder.to_string_lossy();
+    named_paths(user, folder).into_iter().map(|path| Call { tool: "read_file".into(), args: json!({"folder": root, "path": path}) }).collect()
+}
+
 pub(super) fn seeds_in(user: &str, folder: &Path) -> Vec<Call> {
     if !folder.is_dir() { return Vec::new(); }
     let call = |tool: &str, args: serde_json::Value| Call { tool: tool.into(), args };
     let root = folder.to_string_lossy().into_owned();
-    let mut files: Vec<String> = Vec::new();
-    for word in words(user).filter_map(file_word) {
-        // As written, or by its name alone anywhere in the project («¿qué hace prefetch.rs?»).
-        let path = if folder.join(&word).is_file() { Some(word.clone()) } else if word.contains('/') { None } else { find_by_name(folder, &word) };
-        if let Some(path) = path.filter(|p| files.len() < MAX_FILES && !files.contains(p)) { files.push(path); }
-    }
+    let files = named_paths(user, folder);
     let mut out: Vec<Call> = files.iter().map(|path| call("read_file", json!({"folder": root, "path": path}))).collect();
     // A question about the project (not purely about an agent's work or Git status) starts from the project's overview.
     let git_only = asks_about_git(user) && !asks_how(user) && files.is_empty();

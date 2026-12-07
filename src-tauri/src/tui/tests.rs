@@ -2373,6 +2373,10 @@ fn key_chat_keyed(store: &Arc<FakeStore>, primary: Arc<dyn crate::assistant::Pro
 
 /// `key_chat_keyed` with any DeepSeek key reader (a counting one, for the tests that watch the credential store).
 fn key_chat_reader(store: &Arc<FakeStore>, primary: Arc<dyn crate::assistant::Provider>, key_reader: crate::assistant_deepseek::KeySource) -> (KeyDir, std::path::PathBuf, Panel) {
+    key_chat_providers(store, primary, key_reader, None)
+}
+
+fn key_chat_providers(store: &Arc<FakeStore>, primary: Arc<dyn crate::assistant::Provider>, key_reader: crate::assistant_deepseek::KeySource, openai_api: Option<Arc<dyn crate::assistant::Provider>>) -> (KeyDir, std::path::PathBuf, Panel) {
     use crate::model::{Agent, AgentEvent, Kind};
     let dir = KeyDir(std::env::temp_dir().join(format!("agent-radar-tui-key-{}", uuid::Uuid::new_v4())));
     std::fs::create_dir_all(&dir.0).unwrap();
@@ -2389,6 +2393,9 @@ fn key_chat_reader(store: &Arc<FakeStore>, primary: Arc<dyn crate::assistant::Pr
     })
     .ok()
     .expect("assembles");
+    if let Some(provider) = openai_api {
+        chat.backend.assistant.set_api(crate::assistant::api::Engine::OpenAi, provider);
+    }
     (dir, db, Panel::open_with_keys(chat, Box::new(store.clone())))
 }
 
@@ -2747,7 +2754,7 @@ fn a_click_on_a_button_of_a_card_chooses_it_through_the_loop_and_a_click_beside_
 }
 
 #[test]
-fn an_option_of_the_models_is_sent_by_its_digit_or_a_click_and_shows_as_what_the_user_said() {
+fn a_model_suggestion_drafts_by_digit_or_click_and_only_enter_sends_it() {
     let events = || vec![
         crate::aether::AetherEvent::Say { text: "¿Publico ya o espero a las pruebas?".into(), is_final: true },
         crate::aether::AetherEvent::Options { options: vec!["Publicar ahora".into(), "Esperar a las pruebas".into()] },
@@ -2755,32 +2762,34 @@ fn an_option_of_the_models_is_sent_by_its_digit_or_a_click_and_shows_as_what_the
     let focus = Some(press(KeyCode::Char('i')));
     let (frame, said) = selector_run(events(), None, vec![focus.clone()]);
     assert!(frame.contains("─●─  1  Publicar ahora   ─●─  2  Esperar a las pruebas") && said.is_empty(), "{frame}");
-    let (frame, said) = selector_run(events(), None, vec![focus.clone(), None, Some(press(KeyCode::Char('2')))]);
-    assert_eq!(said, ["Esperar a las pruebas"]);
-    assert!(frame.contains("tú") && frame.matches("Esperar a las pruebas").count() == 2, "the label is in the conversation as the user's message: {frame}");
+    let draft = vec![focus.clone(), None, Some(press(KeyCode::Char('2'))), None];
+    let (frame, said) = selector_run(events(), None, draft.clone());
+    assert!(said.is_empty() && frame.lines().last().map(input_part).unwrap().contains("❯ Esperar a las pruebas"), "the label is only a draft: {said:?}\n{frame}");
+    let (_, said) = selector_run(events(), None, [draft, vec![Some(press(KeyCode::Char('!'))), None, Some(press(KeyCode::Enter))]].concat());
+    assert_eq!(said, ["Esperar a las pruebas!"], "only the explicitly submitted, edited draft is sent");
     // With text typed, and for a digit with no button, the digit is text.
     let (frame, said) = selector_run(events(), None, vec![focus.clone(), None, Some(press(KeyCode::Char('3')))]);
     assert!(said.is_empty() && frame.lines().last().map(input_part).unwrap().contains("❯ 3"), "{said:?}\n{frame}");
-    // From the radar the digit of a button on screen sends it too (keys rule 25), and one with no button sends nothing.
+    // From the radar the visible digit also drafts and focuses input; a digit without a button sends nothing.
     let (frame, said) = selector_run(events(), None, vec![]);
     assert!(said.is_empty());
-    let (_, said) = selector_run(events(), None, vec![None, Some(press(KeyCode::Char('1')))]);
-    assert_eq!(said, ["Publicar ahora"]);
+    let (draft, said) = selector_run(events(), None, vec![None, Some(press(KeyCode::Char('1')))]);
+    assert!(said.is_empty() && draft.lines().last().map(input_part).unwrap().contains("❯ Publicar ahora"), "{said:?}\n{draft}");
     let (_, said) = selector_run(events(), None, vec![None, Some(press(KeyCode::Char('3')))]);
     assert!(said.is_empty(), "{said:?}");
-    // A click chooses, once: the answered selector takes no second one.
+    // A click fills the draft once; the closed selector cannot replace it.
     let first = frame_cell(&frame, "1  Publicar ahora");
     let (after, said) = selector_run(events(), None, vec![left_press(first), None, None]);
-    assert_eq!(said, ["Publicar ahora"]);
+    assert!(said.is_empty() && after.lines().last().map(input_part).unwrap().contains("❯ Publicar ahora"), "{said:?}\n{after}");
     let again = frame_cell(&after, "2  Esperar a las pruebas");
-    let (_, said) = selector_run(events(), None, vec![left_press(first), None, None, left_press(again), None]);
-    assert_eq!(said, ["Publicar ahora"], "a closed selector takes no click");
+    let (after, said) = selector_run(events(), None, vec![left_press(first), None, None, left_press(again), None]);
+    assert!(said.is_empty() && after.lines().last().map(input_part).unwrap().contains("❯ Publicar ahora"), "a closed selector takes no click: {said:?}\n{after}");
 }
 
 #[test]
-fn a_click_on_a_button_sends_that_button_whatever_glyphs_the_labels_before_it_hold() {
-    // A label of emoji joined by zero-width joiners is drawn narrower than its characters add up to: the cells of every
-    // button after it must still be the cells it is drawn on, or a click on one button sends another.
+fn a_click_drafts_the_right_suggestion_regardless_of_the_glyphs_in_the_previous_label() {
+    // A label of emoji joined by zero-width joiners is drawn narrower than its characters add up to: each button's
+    // hitbox must still match the cells it was drawn on, or a click could draft a different label.
     let family = "👨\u{200d}👩\u{200d}👧\u{200d}👦";
     let events = || vec![
         crate::aether::AetherEvent::Say { text: "¿Borro o conservo?".into(), is_final: true },
@@ -2792,16 +2801,18 @@ fn a_click_on_a_button_sends_that_button_whatever_glyphs_the_labels_before_it_ho
     let symbol = |column: u16| terminal.backend().buffer()[(column, y)].symbol().to_owned();
     assert_eq!((symbol(x - 8), symbol(x - 7), symbol(x - 3)), ("─".to_owned(), "●".to_owned(), "2".to_owned()), "its ringed planet and its digit head it\n{}", screen(&terminal));
     for (what, column) in [("its label", x), ("the end of its label", x + 8), ("its digit", x - 3), ("its planet", x - 7), ("its ring", x - 8)] {
-        let (_, said) = selector_terminal(events(), None, vec![left_press((column, y))], (140, 40));
-        assert_eq!(said, ["Conservar"], "a click on {what}");
+        let (after, said) = selector_terminal(events(), None, vec![left_press((column, y))], (140, 40));
+        let frame = screen(&after);
+        assert!(said.is_empty() && frame.lines().last().map(input_part).unwrap().contains("❯ Conservar"), "a click on {what}: {said:?}\n{frame}");
     }
-    // The cells between two buttons are no button, and the first one's own words send the first one.
+    // The cells between two buttons draft nothing, and the first one's own words draft the first label.
     for column in [x - 9, x + 9] {
-        let (_, said) = selector_terminal(events(), None, vec![left_press((column, y))], (140, 40));
-        assert!(said.is_empty(), "a click beside it, at column {column}: {said:?}");
+        let (after, said) = selector_terminal(events(), None, vec![left_press((column, y))], (140, 40));
+        let frame = screen(&after);
+        assert!(said.is_empty() && !frame.lines().last().map(input_part).unwrap().contains('❯'), "a click beside it, at column {column}: {said:?}\n{frame}");
     }
-    let (_, said) = selector_terminal(events(), None, vec![left_press(shown_at(&terminal, "Borrar todo"))], (140, 40));
-    assert!(said.len() == 1 && said[0].ends_with(" Borrar todo"), "{said:?}");
+    let (after, said) = selector_terminal(events(), None, vec![left_press(shown_at(&terminal, "Borrar todo"))], (140, 40));
+    assert!(said.is_empty() && screen(&after).lines().last().map(input_part).unwrap().contains(" Borrar todo"), "{said:?}\n{}", screen(&after));
 }
 
 #[test]
@@ -2821,7 +2832,7 @@ fn a_digit_chooses_only_a_button_the_last_frame_showed() {
     let top = vec![ctrl(KeyCode::Home), None];
     let one = Some(press(KeyCode::Char('1')));
     let (frame, said) = selector_run(options(), None, [start.clone(), vec![one.clone()]].concat());
-    assert_eq!(said, ["Publicar ahora"], "on screen, `1` chooses: {frame}");
+    assert!(said.is_empty() && frame.lines().last().map(input_part).unwrap().contains("❯ Publicar ahora"), "on screen, `1` drafts: {said:?}\n{frame}");
     let (frame, said) = selector_run(options(), None, [start.clone(), top.clone(), vec![one.clone()]].concat());
     assert!(said.is_empty(), "out of view, `1` sends nothing: {said:?}\n{frame}");
     assert!(!frame.contains("─●─") && frame.contains("línea 0"), "the selector is scrolled out of view: {frame}");
@@ -2829,7 +2840,7 @@ fn a_digit_chooses_only_a_button_the_last_frame_showed() {
     // Back at the newest message, with the input emptied again, `1` chooses.
     let back = vec![None, Some(press(KeyCode::Backspace)), ctrl(KeyCode::End), None, one.clone()];
     let (frame, said) = selector_run(options(), None, [start.clone(), top.clone(), vec![one.clone()], back].concat());
-    assert_eq!(said, ["Publicar ahora"], "{frame}");
+    assert!(said.is_empty() && frame.lines().last().map(input_part).unwrap().contains("❯ Publicar ahora"), "{said:?}\n{frame}");
     // A card follows the same rule for its digits; `y` answers it wherever the view is, as it always did.
     let later = crate::collector::now_ms() + 60_000;
     let card = || long(vec![crate::aether::AetherEvent::Confirm { title: "Crear repo".into(), what: "crear el repo demo".into(), danger: vec![], parts: vec![], question: String::new(), expires_at: later }]);
@@ -6591,45 +6602,42 @@ fn direct_api_prompt_policy_preserves_saved_shell_lines() {
 #[test]
 fn direct_api_prompt_save_cannot_be_enabled_by_switching_to_agy() {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    struct Observed(Arc<AtomicUsize>);
+    struct Observed(&'static str, AtomicUsize);
     impl crate::assistant::Provider for Observed {
-        fn name(&self) -> &'static str { "agy" }
+        fn name(&self) -> &'static str { self.0 }
         fn model(&self) -> String { "silent".into() }
         fn readiness(&self) -> Result<(), String> { Ok(()) }
         fn run(&self, prompt: &str, stop: &std::sync::atomic::AtomicBool, limits: &crate::assistant::Limits) -> Result<crate::assistant::ProviderReply, crate::assistant::AssistantError> {
-            self.0.fetch_add(1, Ordering::SeqCst);
+            self.1.fetch_add(1, Ordering::SeqCst);
             crate::assistant::Provider::run(&Silent, prompt, stop, limits)
         }
     }
-    let calls = Arc::new(AtomicUsize::new(0));
-    let (root, db, panel) = key_chat_with(&Arc::new(FakeStore::default()), Arc::new(Observed(calls.clone())));
-    // Each next phase waits for actual dispatch, after the turn's origin receipt is set.
-    // Fixed sleeps can race a queued turn under the full parallel suite.
+    let api = Arc::new(Observed("openai-api", AtomicUsize::new(0)));
+    let agy = Arc::new(Observed("agy", AtomicUsize::new(0)));
+    // Tests deliberately do not wire real APIs. Wait for each selected fake, not a fallback to AGY.
+    let (root, db, panel) = key_chat_providers(&Arc::new(FakeStore::default()), agy.clone(), Arc::new(|| None), Some(api.clone()));
+    let calls = || [api.1.load(Ordering::SeqCst), agy.1.load(Ordering::SeqCst)];
+    // A provider call observes the turn after its input origin receipt is set.
     let mut phases: Vec<std::collections::VecDeque<Option<Event>>> = vec![
         [vec![Some(press(KeyCode::Char('i'))), None], typed_line("/provider openai-api"), typed_line("private fixture message")].concat().into(),
         [typed_line("/provider agy"), typed_line("/prompt guardar privado"), typed_line("fresh legacy fixture message")].concat().into(),
         [typed_line("/prompt guardar publico"), vec![Some(scripted_quit())]].concat().into(),
     ];
     let mut phase = 0;
-    let mut empty = false;
     let started = std::time::Instant::now();
     let mut terminal = Terminal::new(TestBackend::new(140, 40)).unwrap();
-    run_loop_chat(&mut terminal, |wait: Duration| {
-        assert!(started.elapsed() < Duration::from_secs(15), "synthetic turn did not dispatch: phase={phase}, calls={}", calls.load(Ordering::SeqCst));
-        // Match scripted(): look-ahead and paste-grace reads must not consume the next keyboard burst.
-        if empty && (wait.is_zero() || wait == PASTE_GRACE) { return Ok(None); }
+    run_loop_chat(&mut terminal, one_at_a_time(|| {
         if phases[phase].is_empty() && phase < 2 {
-            if calls.load(Ordering::SeqCst) < phase + 1 {
-                empty = true;
-                std::thread::yield_now();
+            if calls()[phase] == 0 {
+                assert!(started.elapsed() < Duration::from_secs(15), "synthetic turn did not dispatch: phase={phase}, calls={:?}", calls());
+                std::thread::sleep(Duration::from_millis(1));
                 return Ok(None);
             }
             phase += 1;
         }
-        let event = phases[phase].pop_front().unwrap_or(None);
-        empty = event.is_none();
-        Ok(event)
-    }, || None, |_| None, Some(panel), || {}, || {}).unwrap();
+        Ok(phases[phase].pop_front().expect("the script must quit"))
+    }), || None, |_| None, Some(panel), || {}, || {}).unwrap();
+    assert_eq!(calls(), [1, 1]);
     let prompts = root.0.join("prompts");
     assert!(!prompts.join("privado.md").exists());
     assert_eq!(std::fs::read_to_string(prompts.join("publico.md")).unwrap(), "fresh legacy fixture message");

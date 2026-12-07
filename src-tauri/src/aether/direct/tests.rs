@@ -552,10 +552,16 @@ fn authorized_local_instruction_runs_once_without_a_second_confirmation() {
 fn authorized_local_instruction_does_not_approve_danger_or_a_permission_prompt() {
     for text in ["rm -rf target", "git reset --hard", "git clean -fd", "git push --force", "sudo make install", "npm publish", "lee .env", "yes"] {
         let r = observed_local_rig();
-        assert!(matches!(r.direct("message_agent", serde_json::json!({"target": "a1", "text": text})), Direct::Asked(_)), "{text}");
+        let outcome = r.direct("message_agent", serde_json::json!({"target": "a1", "text": text}));
+        if text == "lee .env" {
+            assert!(!matches!(outcome, Direct::Asked(_)), "credential access must not be authorizable");
+            assert_eq!(r.confirms(), 0);
+        } else {
+            assert!(matches!(outcome, Direct::Asked(_)), "{text}");
+            assert_eq!(r.confirms(), 1);
+        }
         assert!(r.writes().is_empty(), "{text}");
         assert!(r.audit("term_write").is_empty(), "{text}");
-        assert_eq!(r.confirms(), 1, "{text}");
         assert_eq!(r.model_calls(), 0);
     }
     let r = observed_local_rig();

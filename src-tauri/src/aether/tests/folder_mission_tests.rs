@@ -139,14 +139,25 @@ fn merge_and_discard_of_a_folder_mission_are_refused_clearly_and_touch_nothing()
 #[test]
 fn the_settle_notice_says_it_worked_directly_on_the_folder() {
     let b = build(vec![], none());
-    *b.aether.settle.lock().unwrap() = crate::aether::dispatch::watch::Settle { active_ms: 20, idle_ms: 20, max_ms: 60 };
+    *b.aether.settle.lock().unwrap() = crate::aether::dispatch::watch::Settle { active_ms: 20, idle_ms: 400, max_ms: 60_000 };
     let folder = b.project("notas");
     b.seq.replies.lock().unwrap().push_back(call("dispatch_mission", &args(&folder, serde_json::json!({}))));
     b.aether.say("lanza un agente en notas").unwrap();
     b.aether.say("sí").unwrap();
-    assert!(wait_for(|| b.says().iter().any(|s| s.contains("Trabajó directamente sobre la carpeta"))), "{:?}", b.says());
-    let notice = b.says().into_iter().find(|s| s.contains("Trabajó directamente")).unwrap();
-    assert!(notice.contains("sin worktree Git ni rama") && notice.contains("nada que integrar ni descartar") && !notice.contains("Rama "), "{notice}");
+    assert!(wait_for(|| b.says().iter().any(|s| s.starts_with("Ya le pasé la tarea"))), "{:?}", b.says());
+    // Simulate a successful listing after the delivered task's terminal disappears.
+    assert_eq!(spawned(&b), [("n1".to_owned(), folder)]);
+    b.host.spawned.lock().unwrap().clear();
+    let close = || b.events.lock().unwrap().iter().find_map(|event| match event {
+        AetherEvent::Say { text, is_final: true } if text.starts_with("Misión «notas»")
+            && text.contains("RAMA LISTA PARA INTEGRAR: ") => Some(text.clone()),
+        _ => None,
+    });
+    assert!(wait_for(|| close().is_some()), "{:?}", b.says());
+    let notice = close().unwrap();
+    assert!(notice.contains("la terminal del agente se cerró"), "{notice}");
+    assert!(notice.contains("Rama: desconocido; HEAD: desconocido. Archivos cambiados: no disponibles. Verificación: no verificada. RAMA LISTA PARA INTEGRAR: no (misión sin worktree Git)."), "{notice}");
+    assert!(notice.contains("La terminal se inició directamente en la carpeta, sin worktree Git ni rama; no hay rama que integrar ni descartar."), "{notice}");
     assert!(b.cmds.calls().is_empty(), "{:?}", b.cmds.calls());
 }
 

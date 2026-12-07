@@ -94,11 +94,38 @@ pub(crate) fn fold(text: &str) -> String {
     }).collect()
 }
 
-/// The kind with the most matching words. Ties go to the interface first (a TUI in Rust is still a TUI), then to a
-/// review, a refactor and the backend (rigor over speed); documentation and search win only on their own.
+/// Read an explicit instruction before falling back to keyword scoring. For implementation, only the direct
+/// deliverable can make it interface work: mentions later in the brief do not change the task type.
+fn explicit_kind(mut words: &[&str]) -> Option<Kind> {
+    if let Some(rest) = words.strip_prefix(&["por", "favor"]) { words = rest; }
+    if let Some(rest) = words.strip_prefix(&["please"]) { words = rest; }
+    if let Some(rest) = words.strip_prefix(&["quiero", "que"]) { words = rest; }
+    let (&verb, rest) = words.split_first()?;
+    match verb {
+        "implementa" | "implementar" | "implement" => {
+            let rest = rest.strip_prefix(&["con", "tdd"]).or_else(|| rest.strip_prefix(&["with", "tdd"])).unwrap_or(rest);
+            let object = rest.iter().copied().find(|w| !matches!(*w,
+                "el" | "la" | "los" | "las" | "un" | "una" | "unos" | "unas" | "nuevo" | "nueva"
+                | "nuevos" | "nuevas" | "a" | "an" | "the" | "new"));
+            Some(if object.is_some_and(|w| FRONTEND.contains(&w)) { Kind::Frontend } else { Kind::Backend })
+        }
+        "refactoriza" | "refactorizar" | "refactor" => Some(Kind::Refactor),
+        "documenta" | "documentar" | "document" | "resume" | "resumir" | "summarize" | "explica" | "explicar" | "explain" => Some(Kind::Docs),
+        "revisa" | "revisar" | "review" | "juzga" | "juzgar" | "audita" | "auditar" | "audit" => Some(Kind::Review),
+        "investiga" | "investigar" | "research" | "busca" | "buscar" | "search" | "find" | "encuentra" => {
+            // A compound request that explicitly asks for a summary has that deliverable, not just a search.
+            Some(if matches!(rest, ["y", "resume" | "documenta", ..] | ["and", "summarize" | "document", ..]) { Kind::Docs } else { Kind::Search })
+        }
+        _ => None,
+    }
+}
+
+/// Explicit deliverables win. With no recognized instruction, score the words; ties go to interface, review,
+/// refactor and backend before documentation or search.
 pub fn classify(task: &str) -> Kind {
     let text = fold(task);
     let words: Vec<&str> = text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    if let Some(kind) = explicit_kind(&words) { return kind; }
     let count = |list: &[&str]| words.iter().filter(|w| list.contains(w)).count();
     let back = count(BACKEND) + BACKEND_PHRASES.iter().filter(|p| text.contains(*p)).count();
     // Declaration order is the tie-break order. `max_by_key` keeps the last maximum, so it scans the list reversed.

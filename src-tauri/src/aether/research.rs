@@ -3,25 +3,73 @@ use super::*;
 
 pub(super) const TOOL: &str = "web_search";
 pub(super) const INTENT: &str = "web_research_intent";
-pub(super) const INTENT_CATALOGUE: &str = "\n{\"tool\":\"web_research_intent\",\"args\":{}} — sole call for requested public research; Radar confirms the typed topic. Never use for local data or ask for a URL.\n";
+pub(super) const INTENT_CATALOGUE: &str = "\n{\"tool\":\"web_research_intent\",\"args\":{\"query\":\"...\"}} — sole call for requested public research. Optional query must be an exact phrase from the current typed public topic; use {} to keep the extracted topic. Radar shows exactly what will be sent and asks for confirmation. Never use for local data or ask for a URL.\n";
 pub(super) const DESTINATION: &str = "https://api.tavily.com/search";
 pub(super) const APPROVAL_REQUIRED: &str = "La consulta web requiere confirmación escrita vigente, fuera del modo plan.";
-const INVALID_QUERY: &str = "Envía un tema público breve en un mensaje separado, sin URL, datos locales ni credenciales.";
-const PROVIDER_FAILURE: &str = "No pude consultar Tavily. Comprueba que TAVILY_API_KEY_FILE esté configurada o inténtalo de nuevo.";
+pub(super) const NO_TOPIC: &str = "No hay un tema público para buscar. Indica qué quieres investigar.";
+const UNSAFE_QUERY: &str = "La consulta sería: «[oculta]». Contiene datos no aptos para enviar; quítalos o edítalos.";
+const LOCAL_QUERY: &str = "La consulta sería: «[oculta]». Contiene datos locales o no aptos para enviar; quítalos o edítalos.";
+const PATH_QUERY: &str = "La consulta sería: «[oculta]». Contiene una ruta local; quítala o edítala.";
+const EXAMPLE_PATH_QUERY: &str = "La consulta sería: «./README.md». Contiene una ruta local; quítala o edítala.";
+const PROVIDER_FAILURE: &str = "No pude consultar Tavily. Inténtalo de nuevo.";
+const SETUP: &str = "Configura esa variable con la ruta absoluta a un fichero privado que contenga solo la clave de Tavily.";
+const SEARCH_USED: &str = "### Herramientas usadas (este turno)\n- Búsqueda web (Tavily)";
+const SEARCH_NOT_CONFIGURED: &str = "Fuentes web: ninguna (búsqueda no configurada)";
+pub(super) const OMITTED_REQUEST: &str = "[consulta web no apta; texto omitido]";
+
+pub(super) enum Proposal {
+    Proposed(String),
+    Rejected(String),
+}
+
+impl Proposal {
+    fn query(&self) -> &str {
+        match self { Self::Proposed(query) | Self::Rejected(query) => query }
+    }
+}
+
+use crate::web_research::SearchError;
+
+fn search_error(error: SearchError, query: &str) -> String {
+    let reason = match error {
+        SearchError::UnsafeQuery => return UNSAFE_QUERY.into(),
+        SearchError::MissingKey => format!("No hay búsqueda web configurada: falta TAVILY_API_KEY_FILE. Esto se habilita así: {SETUP}"),
+        SearchError::Credentials => format!("No pude leer una clave válida de TAVILY_API_KEY_FILE. {SETUP}"),
+        _ => PROVIDER_FAILURE.into(),
+    };
+    let mut reply = format!("{reason}\nLa consulta sería: «{query}».");
+    if error == SearchError::MissingKey {
+        reply.push_str(&format!("\n\n{SEARCH_NOT_CONFIGURED}"));
+    } else if search_attempted(error) {
+        reply.push_str(&format!("\n\n{SEARCH_USED}\n\nFuentes web: ninguna (consulta no completada)"));
+    }
+    reply
+}
+
+fn search_attempted(error: SearchError) -> bool {
+    matches!(error, SearchError::Provider | SearchError::Response | SearchError::Clock)
+}
 const NO_SUMMARY: &str = "Tavily respondió, pero no pude resumir la evidencia.";
 
 #[cfg(test)]
-pub(super) type Fake = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
+pub(super) type Fake = Arc<dyn Fn(&str) -> Result<String, SearchError> + Send + Sync>;
 
 /// Only an explicit standalone human request can supply an outbound topic. No model output,
 /// history, World, agent text, or selected session contributes bytes to it.
 pub(super) fn topic(user: &str) -> Option<&str> {
-    let user = user.trim();
-    // Bare commands already have a query grammar. Keep its language-specific prefixes
-    // and any terminal punctuation (e.g. the exclamation mark in Oklahoma!).
-    if let Some(query) = command_topic(user) { return (!local_or_mixed(query)).then_some(query); }
-    if local_or_mixed(user) { return None; }
+    let query = request_topic(user)?;
+    // Local work still routes through ordinary chat. Explicit URLs, paths and other
+    // rejected single topics can be diagnosed without giving them to the intent model.
+    (!local_or_mixed(user) || query.contains(['/', '\\'])).then_some(query)
+}
 
+pub(super) fn request_topic(user: &str) -> Option<&str> {
+    let user = user.trim();
+    if ["investiga", "research", "busca en internet", "busca en la web"].iter().any(|verb| user.eq_ignore_ascii_case(verb)) {
+        return Some("");
+    }
+    // Bare commands keep language-specific prefixes and terminal punctuation.
+    if let Some(query) = command_topic(user) { return Some(query); }
     let text = user.trim_matches(['¿', '?', '¡', '!']).trim();
     let text = strip_prefix_folded(text, "por favor ").unwrap_or(text);
     const REQUESTS: &[&str] = &[
@@ -51,15 +99,22 @@ fn public_subject(text: &str) -> &str {
     ["sobre ", "about "].iter().find_map(|p| strip_prefix_folded(text, p)).unwrap_or(text)
 }
 
-pub(super) fn is_intent(call: &Call) -> bool {
-    call.tool == INTENT && call.args.as_object().is_some_and(serde_json::Map::is_empty)
+pub(super) fn intent_query(call: &Call) -> Option<Option<&str>> {
+    if call.tool != INTENT { return None; }
+    let args = call.args.as_object()?;
+    match args.len() {
+        0 => Some(None),
+        1 => Some(Some(args.get("query")?.as_str()?)),
+        _ => None,
+    }
 }
 
-pub(super) fn intent_topic(request: &str) -> &str {
-    // Check the original before stripping anything: a wrapper cannot hide a second task.
-    if local_or_mixed(request) { return ""; }
+fn intent_topic(request: &str) -> &str {
     let text = request.trim().trim_matches(['¿', '?', '¡', '!']).trim();
-    if let Some(query) = topic(text) { return query; }
+    topic(text).or_else(|| implicit_topic(text, request.ends_with('?'))).unwrap_or("")
+}
+
+fn implicit_topic(text: &str, question: bool) -> Option<&str> {
     // Keep a contiguous slice, never a generated paraphrase. Unrecognized wrappers or
     // statements may contain unrelated context; ask for a standalone topic instead.
     const WRAPPERS: &[&str] = &[
@@ -68,16 +123,12 @@ pub(super) fn intent_topic(request: &str) -> &str {
     ];
     for prefix in WRAPPERS {
         if let Some(query) = strip_prefix_folded(text, prefix) {
-            return ["sobre ", "about "].iter().find_map(|prefix| strip_prefix_folded(query, prefix)).unwrap_or(query);
+            return Some(["sobre ", "about "].iter().find_map(|prefix| strip_prefix_folded(query, prefix)).unwrap_or(query));
         }
     }
     const QUESTIONS: &[&str] = &["qué ", "cuál ", "cuáles ", "cuándo ", "cómo ", "dónde ", "por qué ",
         "what ", "which ", "when ", "how ", "where ", "why "];
-    if request.ends_with('?') && QUESTIONS.iter().any(|prefix| strip_prefix_folded(text, prefix).is_some()) {
-        text
-    } else {
-        ""
-    }
+    (question && QUESTIONS.iter().any(|prefix| strip_prefix_folded(text, prefix).is_some())).then_some(text)
 }
 
 fn strip_prefix_folded<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
@@ -92,25 +143,81 @@ fn strip_prefix_folded<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
 
 /// Conservative signals, not a confidentiality classifier. Do not split a mixed request and
 /// guess which clause was public; both routes must see a single standalone public topic.
-fn local_or_mixed(text: &str) -> bool {
+pub(super) fn local_or_mixed(text: &str) -> bool {
     let lower = text.to_lowercase();
     let words: Vec<_> = lower.split(|c: char| !c.is_alphanumeric()).filter(|s| !s.is_empty()).collect();
-    const PRIVATE: &[&str] = &["mi", "mis", "mío", "mía", "tu", "tus", "su", "sus", "nuestro", "nuestra", "nuestros", "nuestras",
-        "vuestro", "vuestra", "vuestros", "vuestras", "my", "mine", "our", "ours", "your", "yours", "his", "her", "their", "theirs", "its"];
-    const CLAUSE: &[&str] = &["y", "and", "luego", "después", "entonces", "también", "además", "pero", "aunque",
-        "then", "afterwards", "also", "but", "however", "separately"];
-    if words.iter().any(|word| PRIVATE.contains(word) || CLAUSE.contains(word)) { return true; }
-    let words = words.join(" ");
-    if ["este repositorio", "este proyecto", "la misión", "el agente", "el archivo de configuración", "the config file", "this repository", "this project", "the local file"]
-        .iter().any(|fragment| words.contains(fragment)) { return true; }
+    const OWNERS: &[&str] = &["mi", "mis", "tu", "tus", "su", "sus", "nuestro", "nuestra", "nuestros", "nuestras",
+        "vuestro", "vuestra", "vuestros", "vuestras", "my", "our", "your", "this"];
+    const LOCAL: &[&str] = &["repo", "repositorio", "proyecto", "project", "workspace", "worktree", "directorio",
+        "directory", "archivo", "fichero", "file", "terminal", "máquina", "machine", "pruebas", "tests",
+        "sesión", "session", "conversación", "conversation", "logs", "credenciales", "credentials", "contraseña",
+        "código", "code", "historial", "history", "notas", "notes", "diario", "journal", "correos", "emails",
+        "password", "passwords", "contraseñas", "clave", "claves", "key", "keys", "secreto", "secret", "secrets",
+        "token", "tokens", "configuración", "config", "settings", "inbox", "buzón"];
+    const CONJUNCTIONS: &[&str] = &["y", "and", "luego", "then", "después", "also", "también"];
+    const ACTIONS: &[&str] = &["lee", "read", "abre", "open", "revisa", "check", "ejecuta", "run", "envía", "send",
+        "copia", "copy", "edita", "edit", "borra", "delete"];
+    if words.windows(2).any(|pair| OWNERS.contains(&pair[0]) && LOCAL.contains(&pair[1])
+        || CONJUNCTIONS.contains(&pair[0]) && ACTIONS.contains(&pair[1])) { return true; }
+    let words = format!(" {} ", words.join(" "));
+    if ["este repositorio", "este proyecto", "la misión", "el agente", "archivo de configuración",
+        "fichero de configuración", "the configuration file", "the config file", "this repository",
+        "the local file", "revisar las pruebas", "revisa las pruebas", "check the tests", "lee el archivo",
+        "lee el fichero", "read the file", "local history", "historial local"]
+        .iter().any(|phrase| words.contains(&format!(" {phrase} "))) { return true; }
     let body = text.trim().trim_matches(['¿', '?', '¡', '!', '.']);
-    body.contains(['\n', '\r', ';', ',', '¿', '?', '¡', '!'])
+    body.contains(['\n', '\r', ';'])
         || body.match_indices(':').any(|(at, _)| !body[at..].starts_with("://"))
         || body.as_bytes().windows(2).any(|pair| pair[0] == b'.' && pair[1].is_ascii_whitespace())
 }
 
-pub(super) fn explicit_yes(user: &str) -> bool {
-    matches!(user.trim().to_lowercase().as_str(), "sí" | "si" | "yes")
+pub(super) fn explicit_yes(user: &str) -> bool { user == "sí" }
+
+pub(super) fn retry(user: &str) -> bool {
+    matches!(user.trim().to_lowercase().as_str(), "búscalo" | "buscalo" | "dale")
+}
+
+pub(super) fn search_retry(user: &str) -> bool {
+    matches!(user.trim().to_lowercase().as_str(), "búscalo" | "buscalo")
+}
+
+fn local_path(query: &str) -> bool {
+    query.contains('\\') || query.contains('/') && !query.contains("://")
+}
+
+fn path_diagnostic(query: &str) -> &'static str {
+    // Do not infer that arbitrary relative paths are public: their components can be private.
+    match query {
+        "./README.md" => EXAMPLE_PATH_QUERY,
+        _ => PATH_QUERY,
+    }
+}
+
+/// Refuse before rendering, storage, pending-answer parsing or inference. Ordinary local
+/// instructions (without a concrete privacy signal) may still go through ordinary chat.
+fn research_refusal(request: &str) -> Option<&'static str> {
+    let request = request.trim();
+    // The panel can forward a fixed diagnostic instead of retaining a refused input.
+    match request {
+        OMITTED_REQUEST | UNSAFE_QUERY => return Some(UNSAFE_QUERY),
+        PATH_QUERY => return Some(PATH_QUERY),
+        EXAMPLE_PATH_QUERY => return Some(EXAMPLE_PATH_QUERY),
+        _ => {}
+    }
+    let explicit = request_topic(request);
+    let text = request.trim_matches(['¿', '?', '¡', '!']).trim();
+    let subject = explicit.or_else(|| implicit_topic(text, request.ends_with('?')))?;
+    if crate::web_research::personal_reference(request) { return Some(UNSAFE_QUERY); }
+    if explicit.is_none() { return None; }
+    if local_path(subject) { return Some(path_diagnostic(subject)); }
+    if subject.is_empty() { return None; }
+    // Validate the extracted bytes independently of the routing decision. Mixed text with a
+    // concrete rejection (credential, URL, control character, etc.) must not fall into chat.
+    if crate::web_research::validate_query(subject).is_err() || clean(subject, subject.len()) != subject
+        || subject.contains(['«', '»', '[', ']', '*', '_', '~', '@', '#']) {
+        return Some(UNSAFE_QUERY);
+    }
+    None
 }
 
 pub(super) fn validate_query(query: &str) -> Result<(), String> {
@@ -119,11 +226,14 @@ pub(super) fn validate_query(query: &str) -> Result<(), String> {
     let subject = lower.trim_end_matches(['.', '?', '!']).trim_end();
     let lacks_topic = ["esto", "eso", "aquello", "lo anterior", "this", "that", "the above", "it"]
         .iter().any(|&word| subject == word || subject.strip_suffix(word).is_some_and(|head| head.ends_with(' ')));
-    if lacks_topic || local_or_mixed(query) || crate::web_research::validate_query(query).is_err()
-        || clean(query, query.len()) != query
+    if query.is_empty() || lacks_topic { return Err(NO_TOPIC.into()); }
+    if crate::web_research::personal_reference(query) { return Err(UNSAFE_QUERY.into()); }
+    if local_path(query) { return Err(path_diagnostic(query).into()); }
+    if local_or_mixed(query) { return Err(LOCAL_QUERY.into()); }
+    if crate::web_research::validate_query(query).is_err() || clean(query, query.len()) != query
         || query.contains(['«', '»', '[', ']', '*', '_', '~', '@', '#'])
     {
-        return Err(INVALID_QUERY.into());
+        return Err(UNSAFE_QUERY.into());
     }
     Ok(())
 }
@@ -180,7 +290,9 @@ fn plain_summary(raw: &str) -> Option<String> {
     let text = protocol::final_answer(&crate::assistant::redact(raw));
     // Prose only. Disallow markup, links (including bare domains and e-mail), and delimited tool
     // payloads. Canonical citations are always rendered independently, even if this check fails.
+    let lower = text.to_lowercase();
     if text.is_empty() || text.len() > 4_000 || protocol::prints_calls(&text)
+        || ["fuentes web:", "fuentes de tavily", "herramientas usadas"].iter().any(|heading| lower.contains(heading))
         || !text.chars().all(|c| c.is_alphanumeric() || " \n.,-–—;:¿?¡!()'\"«»".contains(c))
         || text.as_bytes().windows(2).any(|w| w[0] == b':' && w[1].is_ascii_alphanumeric())
         || text.split(|c: char| !(c.is_alphanumeric() || matches!(c, '.' | '-'))).any(disallowed_dotted_word)
@@ -199,13 +311,74 @@ fn disallowed_dotted_word(word: &str) -> bool {
 }
 
 impl Aether {
+    /// Shared with the TUI: `Some` is a safe local diagnostic, never the unsafe draft.
+    pub(crate) fn research_refusal(request: &str) -> Option<&'static str> { research_refusal(request) }
+
+    /// A queue entry may keep this marker, never the refused draft itself.
+    pub(crate) const OMITTED_RESEARCH_REQUEST: &'static str = OMITTED_REQUEST;
+
+    pub(super) fn clear_web_search(&self) {
+        let key = self.conversation_key();
+        self.research_topics.lock().unwrap().remove(&key);
+    }
+
+    pub(super) fn current_web_search(&self, query: &str) -> bool {
+        let key = self.conversation_key();
+        matches!(self.research_topics.lock().unwrap().get(&key),
+            Some(Proposal::Proposed(proposed)) if proposed == query)
+    }
+
+    pub(super) fn reject_web_search(&self, op: &Op) {
+        if let Op::WebSearch { query } = op {
+            let key = self.conversation_key();
+            if let Some(proposal) = self.research_topics.lock().unwrap().get_mut(&key) {
+                if matches!(proposal, Proposal::Proposed(proposed) if proposed == query) {
+                    *proposal = Proposal::Rejected(query.clone());
+                }
+            }
+        }
+    }
+
+    pub(super) fn reopen_web_search(&self) -> Option<String> {
+        let key = self.conversation_key();
+        let query = self.research_topics.lock().unwrap().get(&key)?.query().to_owned();
+        Some(self.propose_web_search(&query))
+    }
+
+    pub(super) fn propose_web_intent(&self, request: &str, suggested: Option<&str>) -> String {
+        self.clear_web_search();
+        // Validate the complete human subject, not just the slice the model chose.
+        if let Some(reason) = Self::research_refusal(request) { return reason.into(); }
+        if local_path(request) { return path_diagnostic(intent_topic(request)).into(); }
+        if local_or_mixed(request) { return LOCAL_QUERY.into(); }
+        let human = intent_topic(request);
+        if let Err(reason) = validate_query(human) { return reason; }
+        if let Some(query) = suggested {
+            if let Err(reason) = validate_query(query) { return reason; }
+        }
+        let query = match suggested {
+            Some(query) if !query.is_empty() && human.match_indices(query).any(|(at, found)| {
+                let token = |c: char| c.is_alphanumeric() || matches!(c, '.' | '-' | '_');
+                !human[..at].ends_with(token) && !human[at + found.len()..].starts_with(token)
+            }) => query,
+            Some(_) => return NO_TOPIC.into(),
+            None => human,
+        };
+        self.propose_web_search(query)
+    }
+
     pub(super) fn propose_web_search(&self, query: &str) -> String {
         if self.plan_mode() { return APPROVAL_REQUIRED.into(); }
-        if let Err(why) = validate_query(query) { return why; }
-        match self.ask_op(Op::WebSearch { query: query.to_owned() }, vec![]) {
-            ToolOutcome::Ask(question) => question,
-            ToolOutcome::Result(_) => unreachable!("ask_op always opens a confirmation"),
+        if let Err(why) = validate_query(query) {
+            self.clear_web_search();
+            return why;
         }
+        let ToolOutcome::Ask(question) = self.ask_op(Op::WebSearch { query: query.to_owned() }, vec![]) else {
+            unreachable!("ask_op always opens a confirmation");
+        };
+        let key = self.conversation_key();
+        self.research_topics.lock().unwrap().insert(key, Proposal::Proposed(query.to_owned()));
+        question
     }
 
     pub(super) fn execute_web_search(&self, query: &str) -> Result<String, String> {
@@ -213,29 +386,43 @@ impl Aether {
         if self.stop.load(Ordering::SeqCst) || self.plan_mode() { return Err(APPROVAL_REQUIRED.into()); }
         #[cfg(test)]
         let response = {
-            let fake = self.web_search_fake.lock().unwrap().clone()
-                .ok_or_else(|| PROVIDER_FAILURE.to_owned())?;
-            fake(query)
+            let fake = self.web_search_fake.lock().unwrap().clone();
+            fake.map_or(Err(SearchError::MissingKey), |fake| fake(query))
         };
         #[cfg(not(test))]
         let response = crate::web_research::search(query);
-        let data = response.map_err(|_| PROVIDER_FAILURE.to_owned())?;
-        serde_json::from_str::<Evidence>(&data).map_err(|_| PROVIDER_FAILURE.to_owned())?;
-        Ok(data)
+        let result = response.and_then(|data| {
+            serde_json::from_str::<Evidence>(&data).map_err(|_| SearchError::Response)?;
+            Ok(data)
+        });
+        if result.is_ok() || result.as_ref().err().is_some_and(|error| search_attempted(*error)) {
+            self.emit(AetherEvent::Tool {
+                tool: TOOL.into(), ok: result.is_ok(),
+                summary: if result.is_ok() { "Tavily respondió" } else { "consulta web no completada" }.into(),
+            });
+        }
+        result.map_err(|error| {
+            if error != SearchError::UnsafeQuery && validate_query(query).is_ok() && !self.stop.load(Ordering::SeqCst) {
+                let key = self.conversation_key();
+                self.research_topics.lock().unwrap().insert(key, Proposal::Rejected(query.to_owned()));
+            }
+            search_error(error, query)
+        })
     }
 
     pub(super) fn approved_web_search(&self, op: &Op, engine: &crate::assistant::engine::EngineSnapshot) -> String {
         let Op::WebSearch { query } = op else { unreachable!() };
+        self.clear_web_search();
         let result = self.run_op(op, true);
-        self.emit(AetherEvent::Tool {
-            tool: TOOL.into(), ok: result.is_ok(),
-            summary: if result.is_ok() { "Tavily respondió" } else { "consulta web no completada" }.into(),
-        });
         let evidence = match result { Ok(data) => data, Err(why) => return why };
-        let Ok(rows) = serde_json::from_str::<Evidence>(&evidence) else { return PROVIDER_FAILURE.into() };
+        let Ok(rows) = serde_json::from_str::<Evidence>(&evidence) else {
+            return search_error(SearchError::Response, query);
+        };
         let sources: Vec<_> = rows.evidence.iter()
             .filter_map(|row| citation_line(row).map(|line| (line, &row.source_passage))).take(5).collect();
-        if sources.is_empty() { return "Tavily no encontró fuentes útiles.".into(); }
+        if sources.is_empty() {
+            return format!("Tavily no encontró fuentes útiles.\n\n{SEARCH_USED}\n\nFuentes web: ninguna (sin resultados útiles)");
+        }
         let summary = self.summarize_web_search(query, &evidence, engine);
         let quote_sources = summary.is_err() && !self.stop.load(Ordering::SeqCst);
         let sources: Vec<_> = sources.into_iter().map(|(line, passage)| {
@@ -248,7 +435,7 @@ impl Aether {
                 format!("{line}\n  Extracto: «{quote}{more}»")
             } else { line }
         }).collect();
-        format!("{}\n\nFuentes de Tavily (extractos, no páginas completas):\n{}",
+        format!("{}\n\n{SEARCH_USED}\n\nFuentes de Tavily (extractos, no páginas completas):\n{}",
             summary.unwrap_or_else(|reason| reason), sources.join("\n"))
     }
 
@@ -268,11 +455,18 @@ impl Aether {
         let (answer, used) = engine.complete_primary(&prompt, &self.stop);
         self.note_engine(&used);
         if self.stop.load(Ordering::SeqCst) { return Err(NO_SUMMARY.into()); }
-        if answer.as_ref().is_err_and(|e| e.code != "cancelled") { self.offer_provider_recovery(used.engine); }
+        match &answer {
+            Err(e) if e.code != "cancelled" => self.offer_provider_recovery(used.engine, e),
+            Ok(_) => self.emit_console_block(|| ConsoleMessage::ProviderAvailable { engine: used.engine }),
+            _ => {}
+        }
         let answer = match answer {
             Ok(reply) if !protocol::leaked_native_tools(&reply.response) => reply,
             Err(e) if used.engine == "openai-api" && e.code == "unauthorized" => {
                 return Err(format!("No pude resumir con openai-api. {}.", crate::assistant_openai_api::REJECTED_KEY));
+            }
+            Err(e) if used.engine == "openai-api" && e.code == "forbidden" => {
+                return Err(format!("No pude resumir con openai-api. {}.", crate::assistant_openai_api::FORBIDDEN));
             }
             Err(_) => return Err(format!("No pude resumir con {}. Revisa el proveedor o inténtalo de nuevo.", used.engine)),
             _ => return Err(NO_SUMMARY.into()),
