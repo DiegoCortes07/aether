@@ -565,7 +565,13 @@ struct Bound { focus: thread::Focus, trees: Vec<PathBuf> }
 
 /// A turn's `CodeTarget` with every recognized folder it was resolved from.
 #[derive(Clone, Debug)]
-struct TurnTarget { target: CodeTarget, recognized: Vec<PathBuf> }
+struct TurnTarget {
+    target: CodeTarget,
+    recognized: Vec<PathBuf>,
+    /// The working roots (saved or default): where a worktree is looked for on the first question, before any project is
+    /// recognized from events.
+    roots: Vec<PathBuf>,
+}
 
 /// A timeline selector on a source that has none: refused for what it is, not "not found" nor "unavailable".
 fn unsupported_capability(call: &Call) -> String {
@@ -2458,11 +2464,13 @@ impl Aether {
         // model's own calls, so the first step starts from the evidence instead of spending a whole call to ask for it.
         let mut seeded = false;
         if !continuing && delegation_only.is_none() && !self.plan.load(Ordering::SeqCst) && self.prefetch.load(Ordering::SeqCst) {
-            let mut seeds = prefetch::seeds(user, &turn_target, &events);
+            // The folders the question names, worked out once for the seeds and for the terminal screens below.
+            let named = prefetch::named_apart(user, &turn_target, &events);
+            let mut seeds = prefetch::seeds_for(user, &turn_target, &events, &named);
             // And the screen of the agent AETHER's terminal host runs there (S9), when one does.
             let sessions = self.assistant.terminals().and_then(|t| t.list().ok()).unwrap_or_default();
             let have_session = seeds.iter().any(|c| c.tool == "session_read");
-            if !prefetch::names_a_folder_apart(user, &turn_target, &events) { seeds.extend(prefetch::terminal_seeds(user, &turn_target, &sessions, have_session)); }
+            if named.is_empty() { seeds.extend(prefetch::terminal_seeds(user, &turn_target, &sessions, have_session)); }
             // Each seed (with the next pages of a cut read) runs on its own thread: they are independent reads, and a
             // git command or a session index takes up to a second. Their results come back in the seeds' order.
             #[cfg(test)]
@@ -3418,7 +3426,8 @@ impl Aether {
         if let CodeTarget::Resolved { target: tree, via, actor } = &target {
             if *via != Via::Unique { self.thread.set_destination(key.as_ref(), thread::Destination { worktree: tree.clone(), label: label(tree), actor: actor.clone() }); }
         }
-        let turn = TurnTarget { target, recognized };
+        let roots = self.roots().into_iter().map(PathBuf::from).collect();
+        let turn = TurnTarget { target, recognized, roots };
         *self.code_target.lock().unwrap() = Some(turn.clone());
         turn
     }

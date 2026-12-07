@@ -7060,7 +7060,7 @@ fn u6_ambiguous_target_keeps_only_aligned_historical_linkage_under_budget() {
     // Exercise the actual tool with the ambiguous target at a budget that fits some but not all rows.
     *r.aether.code_target.lock().unwrap() = Some(TurnTarget {
         target: CodeTarget::Ambiguous { candidates: vec![r.folder.clone(), w.0.clone()], reason: "test" },
-        recognized: vec![r.folder.clone(), w.0.clone()],
+        recognized: vec![r.folder.clone(), w.0.clone()], roots: vec![],
     });
     let budget = 850;
     let compact = verification_text(&r, json!({}), budget);
