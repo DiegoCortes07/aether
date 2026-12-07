@@ -1077,3 +1077,46 @@ hydrogen-medium is the only tier with correct answers (both h2 runs) and no wron
 (none mentions «no redirects» or «never refreshed»). It costs about 2.5x the output tokens of hydrogen-low per call but
 needs fewer calls (8 vs 13 for the same 4 answers). Small sample (4 answers per model). Decision: the agy default moves
 to gemini-4-hydrogen-medium (T22d).
+
+## T23 final check: agy and Claude after T22
+
+Live, HEAD eeb2ae1, nothing changed in code or defaults. Questions s4, h1-h4 (battery 4, 9-12), compared with T21 (`docs/perf/runs/claude-t21/`, `agy-t21/run1|run2/`). Runs (all started, no startup error, no retry needed):
+
+| Run | Command (summary) | Exit | Duration | Files |
+|---|---|---|---|---|
+| claude | `AETHER_EVAL_NATIVE=1 ... AETHER_EVAL_ENGINE=claude` (2 runs per side) | 0 | 508 s wall (test 477.9 s); 20 answers, 1,832,256 input tokens | `runs/claude-t23/`: `native-eval.jsonl`, `.trace.jsonl`, `.log`, `native-eval-blind.json`, `native-eval-key.json` |
+| agy run1 | plain mode, no model override | 0 | 128 s (test 127.3 s); 5 answers | `runs/agy-t23/run1/`: `native-eval.jsonl`, `.trace.jsonl`, `.log` |
+| agy run2 | same | 0 | 134 s (test 133.5 s); 5 answers | `runs/agy-t23/run2/`: same three files |
+
+`cargo build --bin aether-tui` exited 0 first. No grading and no verdict here; the blind grading is for the grader. Latency is median / p90 / max in seconds. Tools is the total, then (median, max) per answer. Run folders stay untracked.
+
+### Claude CLI (10 answers per side and set)
+
+| Side | Set | Fixed failures | Provider errors | Latency | Tool calls | `session_list` | `session_read` |
+|---|---|---|---|---|---|---|---|
+| envelope | T21 | 2 (h2 run 1 and 2: "No pude pensar ahora") | 0 | 18.5 / 20.8 / 21.9 | 69 (6, 14) | 2 | 52 |
+| envelope | T23 | 0 | 1 (h2 run 2: `timeout: Claude Code no respondió dentro del límite de tiempo`, one 120 s call) | 17.8 / 22.0 / 149.6 | 67 (6, 13) | 2 | 50 |
+| native | T21 | 0 | 0 | 19.4 / 21.7 / 29.9 | 86 (7, 15) | 4 | 67 |
+| native | T23 | 0 | 0 | 19.6 / 21.7 / 21.9 | 82 (7, 15) | 4 | 64 |
+
+- Fixed failures fixed: both envelope h2 answers of T21 (the fixed text after leaked native markup) are now real answers (no `fixedFailure`, 2414 and 2819 characters). Both still needed 1 retry.
+- Envelope h2 detail (reply text checked only for markup tags, an envelope and non-empty `calls`): run 1 first reply was markup without an envelope, the reminder retry returned a valid envelope with a call, then a final say. Run 2 had a 120 s provider timeout, then a reply starting with markup, then a reply with markup plus a valid envelope with calls (the case T22 salvages), then a final say. The trace has no salvage marker, so the salvage cannot be seen directly; what is observed is that this sequence ended in an answer where T21 ended in the fixed text. The run 2 timeout is the only provider error and the source of the 149.6 s maximum.
+- Envelope `envelopeUnreadable`: T21 6, T23 2 (s4 run 2); `envelopeRepaired` 0 in both.
+- Native `sessionReads` (10 answers): T21 `listCalls` 4, all filtered, max pages of one session 3, page brake 0; reads by mode index 28, tail 11, at 22, query 6. T23 `listCalls` 4, all filtered, max pages 3, page brake 0, already-read skips 0, missing-session skips 0; reads by mode index 18, tail 10, at 24, query 12.
+
+### agy (plain mode, envelope; 2 runs x 5 answers)
+
+| Set | Model recorded | Answers lost to fixed text | Provider errors | Model calls | Ended in tool_use | Latency (10 answers) | Tool starts (incl. seeds) | `session_list` | `session_read` | "No data" answers |
+|---|---|---|---|---|---|---|---|---|---|---|
+| T21 | gemini-4-hydrogen-low | 3 of 10 | 0 | 25 | 13 (tool names not logged: `errorDetail` null) | 21.8 / 25.1 / 33.9 | 58 (5, 14) | 1 | 30 | 4 of 10 |
+| T23 | gemini-4-hydrogen-medium | 0 of 10 | 0 | 18 | 0 | 26.9 / 30.0 / 33.7 | 56 (3, 13) | 0 | 40 | 2 of 10 |
+
+- Per run, T23: run1 9 model calls, latency 26.9 / 30.0 / 30.0, 27 tool starts; run2 9 model calls, 29.2 / 33.7 / 33.7, 29 tool starts. T21: run1 12 calls (7 tool_use), run2 13 calls (6 tool_use).
+- Fixed failures fixed: the 3 T21 answers lost to a fixed text (h2 twice among them) are gone. Because no call ended in tool_use, there is no `errorDetail` with tool names to report and no conversion into an envelope call could be exercised or seen in this sample; the 13 to 0 drop coincides with the model change (hydrogen-low to hydrogen-medium), so it cannot be attributed to the conversion from this data.
+- "No data" is a plain match on «no tengo», «no pude», «no encuentro» in the answer, not graded correctness.
+
+### Reading
+
+Claude: no fixed-text answer on either side (T21: 2, both envelope h2); the one provider error is a 120 s timeout inside envelope h2 run 2, which still ended in an answer. Native counts of tools, listings (4) and latency are close to T21. agy: no model call ended in tool_use (T21: 13 of 25), no answer lost to a fixed text (T21: 3 of 10); calls fell from 25 to 18 and latency rose by about 5 s at the median (the medium tier is slower). Samples are 5 answers per run; answer quality is not assessed here.
+
+Analysis script (outside the repo): `C:\Users\diego\Aether-worktrees\.aether-test-temp\t23\an.js` (parent deletes the folder).
