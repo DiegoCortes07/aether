@@ -548,6 +548,7 @@ fn the_default_model_is_one_the_cli_lists_and_a_turn_on_it_gets_an_answer() {
       send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ok ' + model } } } });
       send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
     "#);
+    assert_eq!(DEFAULT_MODEL, "gemini-4-hydrogen-medium", "the T22 tier probe's pick");
     let chosen = p.with_model(DEFAULT_MODEL).unwrap();
     let reply = chosen.run("hola", &AtomicBool::new(false), &limits()).unwrap();
     assert_eq!(reply.response, format!("ok {DEFAULT_MODEL}"), "the fake lists DEFAULT_MODEL, so set_model accepts it");

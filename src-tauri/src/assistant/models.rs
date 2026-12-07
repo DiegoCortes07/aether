@@ -55,8 +55,8 @@ const DEEPSEEK: [Model; 2] = [
     efforts(model("deepseek-v4-pro", "DeepSeek V4 Pro", DEEPSEEK_SRC), DEEPSEEK_EFFORTS, Some("none")),
 ];
 const AGY: [Model; 18] = [
-    model("gemini-4-hydrogen-low", "Gemini 4 Hydrogen (Low)", AGY_SRC),
     model("gemini-4-hydrogen-medium", "Gemini 4 Hydrogen (Medium)", AGY_SRC),
+    model("gemini-4-hydrogen-low", "Gemini 4 Hydrogen (Low)", AGY_SRC),
     model("gemini-4-hydrogen-high", "Gemini 4 Hydrogen (High)", AGY_SRC),
     model("gemini-4-hydrogen-xhigh", "Gemini 4 Hydrogen (XHigh)", AGY_SRC),
     model("gemini-4-neon-low", "Gemini 4 Neon (Low)", AGY_SRC),

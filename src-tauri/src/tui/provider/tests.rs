@@ -374,7 +374,7 @@ fn going_back_returns_to_the_providers_on_the_one_that_was_opened_and_closes_not
 fn the_model_cursor_clamps_and_a_click_moves_it_in_range_only() {
     let mut p = models_step("agy", None);
     p.step(Dir::Up);
-    assert_eq!(p.cursor_model().unwrap().1, "gemini-4-hydrogen-low");
+    assert_eq!(p.cursor_model().unwrap().1, "gemini-4-hydrogen-medium");
     for _ in 0..40 {
         p.step(Dir::Down);
     }

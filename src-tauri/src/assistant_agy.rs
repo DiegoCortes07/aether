@@ -20,7 +20,7 @@ use std::{
 };
 
 pub const AGENT_NAME: &str = "radar-summarizer";
-pub const DEFAULT_MODEL: &str = "gemini-4-hydrogen-low";
+pub const DEFAULT_MODEL: &str = "gemini-4-hydrogen-medium";
 /// Arguments of a discarded native call that may be kept to run it as an envelope call.
 const MAX_NATIVE_ARGS_BYTES: usize = 16 * 1024;
 

@@ -3047,7 +3047,7 @@ fn enter_on_agy_then_its_default_model_and_on_deepseek_saves_one_audited_row_eac
     let (_dir, db, panel) = key_chat(&Arc::new(FakeStore::default()));
     let frame = run_chat(panel, events);
     assert_eq!(engine_rows(&db), ("agy".into(), 1));
-    assert!(frame.contains("Proveedor: agy") && header_row(&frame).contains("agy · gemini-4-hydrogen-low"), "the result is on screen in that redraw\n{frame}");
+    assert!(frame.contains("Proveedor: agy") && header_row(&frame).contains("agy · gemini-4-hydrogen-medium"), "the result is on screen in that redraw\n{frame}");
 
     let (_dir, db, panel) = key_chat(&Arc::new(FakeStore::default()));
     let mut events = pick_row(3);

@@ -15,7 +15,7 @@ fn each_engine_lists_its_default_first() {
     let first = |engine| names(engine).first().copied();
     assert_eq!(first("deepseek"), Some("deepseek-flash"));
     assert_eq!(first("agy"), Some(crate::assistant_agy::DEFAULT_MODEL));
-    assert_eq!(first("agy"), Some("gemini-4-hydrogen-low"));
+    assert_eq!(first("agy"), Some("gemini-4-hydrogen-medium"));
     assert_eq!(first("claude"), Some("claude-sonnet-5-5"));
     assert_eq!(first("openai"), Some("default"));
     for engine in ["deepseek", "agy", "claude", "openai"] {
@@ -28,7 +28,7 @@ fn each_engine_lists_its_default_first() {
 #[test]
 fn the_tables_hold_the_whole_catalogue_of_each_provider_in_order() {
     assert_eq!(names("agy"), [
-        "gemini-4-hydrogen-low", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-high", "gemini-4-hydrogen-xhigh",
+        "gemini-4-hydrogen-medium", "gemini-4-hydrogen-low", "gemini-4-hydrogen-high", "gemini-4-hydrogen-xhigh",
         "gemini-4-neon-low", "gemini-4-neon-medium", "gemini-4-neon-high", "gemini-4-neon-xhigh",
         "gemini-4-carbon-low", "gemini-4-carbon-medium", "gemini-4-carbon-high",
         "gemini-pro-orchestrator-neon",
@@ -206,7 +206,7 @@ fn agy_efforts_are_the_suffixes_its_ids_carry_and_the_effort_is_part_of_the_mode
     assert_eq!(default_effort("agy", "gemini-4-neon-high"), Some("high"));
     assert_eq!(default_effort("agy", "gemini-4-hydrogen-medium"), Some("medium"), "the effort the id already carries");
     assert_eq!(default_effort("agy", "gemini-4-hydrogen-xhigh"), Some("xhigh"));
-    assert_eq!(efforts_for("agy", "gemini-4-hydrogen-low"), ["low", "medium", "high", "xhigh"], "the default model reaches xhigh");
+    assert_eq!(efforts_for("agy", "gemini-4-hydrogen-low"), ["low", "medium", "high", "xhigh"], "the old default still reaches xhigh");
     assert_eq!(efforts_for("agy", "gemini-4-carbon-medium"), ["low", "medium", "high"], "the CLI lists no Carbon xhigh");
     assert_eq!(efforts_for("agy", "claude-opus-5-5-high"), ["low", "medium", "high"]);
     assert_eq!(default_effort("agy", "gemini-4-hydrogen-low"), Some("low"));
