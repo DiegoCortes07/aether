@@ -1120,3 +1120,20 @@ Live, HEAD eeb2ae1, nothing changed in code or defaults. Questions s4, h1-h4 (ba
 Claude: no fixed-text answer on either side (T21: 2, both envelope h2); the one provider error is a 120 s timeout inside envelope h2 run 2, which still ended in an answer. Native counts of tools, listings (4) and latency are close to T21. agy: no model call ended in tool_use (T21: 13 of 25), no answer lost to a fixed text (T21: 3 of 10); calls fell from 25 to 18 and latency rose by about 5 s at the median (the medium tier is slower). Samples are 5 answers per run; answer quality is not assessed here.
 
 Analysis script (outside the repo): `C:\Users\diego\Aether-worktrees\.aether-test-temp\t23\an.js` (parent deletes the folder).
+
+### T23 blind grading: T21 vs T23 (agy and Claude)
+
+One grader graded 60 answers (s4 and h1-h4): per Claude group the T21 and T23 answers on both sides, per agy group its
+two T21 and two T23 runs, shuffled A-D; truth re-verified.
+
+| Engine / side | T21 (C/P/W) | T23 (C/P/W) |
+|---|---|---|
+| Claude native | 8/2/0 | 8/2/0 |
+| Claude envelope | 1/4/5 | 2/6/2 |
+| agy (envelope only; T21 hydrogen-low, T23 hydrogen-medium) | 2/2/6 | 2/5/3 |
+
+- Claude envelope h2 went from two lost answers to one correct and one partial (markup salvage and retry); h4 lost one
+  answer fewer. The native side is unchanged.
+- agy loses fewer answers (wrong 6 -> 3) but gains no correct ones; s4 stays wrong on both (it says it could not read
+  the transcript, or describes another agy session). agy remains the weakest engine on history questions.
+- Small samples (2 runs per cell); read the direction, not the exact counts.
