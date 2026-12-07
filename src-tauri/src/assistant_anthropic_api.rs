@@ -10,7 +10,7 @@ mod sse;
 const ENDPOINT: &str = "https://api.anthropic.com/v1/messages";
 /// Room for the reply and for the thinking Claude 5.x does before it, which counts against the same limit: 8192 cut
 /// turns short. Every model of the table accepts this much.
-const MAX_TOKENS: u32 = 32_000;
+pub(crate) const MAX_TOKENS: u32 = 32_000;
 
 #[derive(Clone)]
 pub struct AnthropicApiProvider {
@@ -60,7 +60,7 @@ impl AnthropicApiProvider {
     }
 }
 
-fn fail(code: &'static str) -> AssistantError {
+pub(crate) fn fail(code: &'static str) -> AssistantError {
     AssistantError::new(code, match code {
         "cancelled" => "Cancelado",
         "no_key" => "No hay una clave de Anthropic válida configurada",
@@ -108,7 +108,7 @@ fn io_error(err: io::Error) -> AssistantError {
     })
 }
 
-fn send(url: &str, key: &str, body: &str, timeout: Duration) -> Result<ureq::Response, AssistantError> {
+pub(crate) fn send(url: &str, key: &str, body: &str, timeout: Duration) -> Result<ureq::Response, AssistantError> {
     let agent = ureq::AgentBuilder::new().redirects(0).timeout_connect(timeout).timeout(timeout).user_agent("aether-radar").build();
     match agent.post(url).set("x-api-key", key).set("anthropic-version", "2023-06-01")
         .set("content-type", "application/json").set("accept", "text/event-stream").send_string(body)
@@ -144,6 +144,11 @@ impl Provider for AnthropicApiProvider {
     fn with_effort(&self, effort: &str) -> Option<Arc<dyn Provider>> {
         let level = crate::assistant::models::find_effort("anthropic-api", &self.model, effort)?;
         Some(Arc::new(Self { effort: Some(level.to_owned()), ..self.clone() }) as Arc<dyn Provider>)
+    }
+    fn native_runner(&self) -> Option<crate::assistant::native_api::ApiNativeRunner> {
+        let me = self.clone();
+        Some(crate::assistant::native_api::ApiNativeRunner::new(crate::assistant::native_api::Wire::Anthropic, Arc::new(move || me.stored_key()),
+            self.endpoint(), &self.model, self.effort.as_deref()))
     }
     fn readiness(&self) -> Result<(), String> { self.stored_key().map(|_| ()).ok_or_else(|| fail("no_key").message) }
     fn run(&self, prompt: &str, stop: &AtomicBool, limits: &Limits) -> Result<ProviderReply, AssistantError> {

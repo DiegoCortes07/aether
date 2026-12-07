@@ -24,7 +24,7 @@ pub const DISABLED_FEATURES: [&str; 15] = [
 ];
 
 /// Variables that would switch the credential, the billing or the endpoint of the user's own login (`CODEX_HOME` is kept: it is where that login lives).
-const SCRUBBED_ENV: [&str; 7] = ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL", "OPENAI_API_BASE", "OPENAI_ORG_ID", "OPENAI_PROJECT_ID"];
+pub(crate) const SCRUBBED_ENV: [&str; 7] = ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL", "OPENAI_API_BASE", "OPENAI_ORG_ID", "OPENAI_PROJECT_ID"];
 
 pub struct OpenAiProvider {
     program: PathBuf,
@@ -45,16 +45,29 @@ impl OpenAiProvider {
         Self { program, prefix: vec![], workspace: provider_workspace("codex"), model: DEFAULT_MODEL.into(), effort: None }
     }
 
+    /// The runner of native turns (odd/tasks/aether-mcp-native.md T7): the same CLI, folder, model and effort, talking to the MCP bridge.
+    pub(crate) fn native_runner(&self) -> crate::assistant_codex_native::CodexNativeRunner {
+        crate::assistant_codex_native::CodexNativeRunner::new(self.program.clone(), self.prefix.clone(), self.workspace.clone(), self.model.clone(), self.effort.clone())
+    }
+
     #[cfg(test)]
     fn with(program: &str, prefix: &[&std::path::Path], workspace: &std::path::Path, model: &str) -> Self {
         Self { program: program.into(), prefix: prefix.iter().map(|p| p.as_os_str().to_owned()).collect(), workspace: workspace.to_path_buf(), model: model.into(), effort: None }
     }
 }
 
+/// `429` as a whole token: a path or an id that merely contains it (`req_0429abc`, `4290`) is not a rate limit.
+fn has_status_429(text: &str) -> bool {
+    text.match_indices("429").any(|(at, _)| {
+        let (before, after) = (text[..at].bytes().next_back(), text[at + 3..].bytes().next());
+        !before.is_some_and(|b| b.is_ascii_alphanumeric()) && !after.is_some_and(|b| b.is_ascii_alphanumeric())
+    })
+}
+
 /// Short, fixed wording: provider diagnostics can carry private text and are never passed through.
-fn provider_error(raw: &str) -> AssistantError {
+pub(crate) fn provider_error(raw: &str) -> AssistantError {
     let r = raw.to_ascii_lowercase();
-    let msg = if ["quota", "rate limit", "429", "usage limit", "too many", "exceeded"].iter().any(|k| r.contains(k)) {
+    let msg = if has_status_429(&r) || ["quota", "rate limit", "usage limit", "too many", "exceeded"].iter().any(|k| r.contains(k)) {
         "Codex informó un límite de cuota o de frecuencia; inténtalo de nuevo más tarde"
     } else if ["not logged in", "log in", "login", "sign in", "unauthorized", "401", "authentication"].iter().any(|k| r.contains(k)) {
         "Codex no tiene la sesión iniciada"
@@ -108,7 +121,7 @@ pub fn parse_stream(bytes: &[u8], model: &str) -> Result<ProviderReply, Assistan
     Ok(ProviderReply { response, model: model.to_owned(), usage })
 }
 
-fn parse_usage(value: &Value) -> Option<Usage> {
+pub(crate) fn parse_usage(value: &Value) -> Option<Usage> {
     let fields = value.as_object()?;
     let count = |key| fields.get(key).and_then(Value::as_u64);
     // Codex's input_tokens already includes cached_input_tokens.

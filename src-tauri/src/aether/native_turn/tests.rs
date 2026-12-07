@@ -1,0 +1,1944 @@
+//! Native turns through a REAL bridge: the fake runner is a client of the same authenticated IPC the CLI's relay uses.
+use super::super::*;
+use super::{NativeAnswer, NativeInput, NativeRequest, NativeRunner, NATIVE_MAX_TURNS, NATIVE_UNAVAILABLE, NATIVE_WALL_CLOCK};
+use crate::assistant::{Limits, Provider, ProviderReply};
+use crate::persistence::Memory;
+use serde_json::{json, Value};
+use std::time::Instant;
+
+struct Quiet;
+impl Provider for Quiet {
+    fn name(&self) -> &'static str { "agy" }
+    fn model(&self) -> String { "native-fixture".into() }
+    fn readiness(&self) -> Result<(), String> { Ok(()) }
+    fn run(&self, _: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> {
+        Err(AssistantError::new("invalid", "a native turn never asks the envelope provider"))
+    }
+}
+
+struct Rig { aether: Arc<Aether>, memory: Arc<Memory>, events: Arc<Mutex<Vec<AetherEvent>>>, folder: PathBuf }
+impl Drop for Rig { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.folder); } }
+impl Rig {
+    fn events(&self) -> Vec<AetherEvent> { self.events.lock().unwrap().clone() }
+    fn folder(&self) -> String { self.folder.to_string_lossy().into_owned() }
+    fn final_says(&self) -> Vec<String> {
+        self.events().into_iter().filter_map(|e| match e { AetherEvent::Say { text, is_final: true } => Some(text), _ => None }).collect()
+    }
+}
+
+fn rig(attached: bool) -> Rig { rig_with(attached, Arc::new(Quiet)) }
+
+fn rig_with(attached: bool, provider: Arc<dyn Provider>) -> Rig {
+    let folder = std::env::current_dir().unwrap().join(".tmp").join(format!("agent-radar-native-turn-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("notes.md"), "FOUND_ME in the notes\n").unwrap();
+    let store = Arc::new(crate::store::EventStore::new(100));
+    let mut e = crate::model::AgentEvent::new(crate::model::Agent::Claude, "radar-1", crate::collector::now_ms(), crate::model::Kind::Prompt);
+    e.project = Some(folder.to_string_lossy().into_owned());
+    store.push(e);
+    let assistant = Arc::new(Assistant::new(store, provider, None, Limits::default()));
+    let memory = Arc::new(Memory::open_in_memory().unwrap());
+    assistant.set_memory(memory.clone());
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = events.clone();
+    let monitor = Arc::new(Monitor::new(Arc::new(|_| {})));
+    let aether = Aether::with(assistant, monitor, Arc::new(move |e: &AetherEvent| sink.lock().unwrap().push(e.clone())), Arc::new(workspace::SystemRunner), Duration::from_secs(60));
+    if attached { aether.attach(); }
+    Rig { aether, memory, events, folder }
+}
+
+fn input<'a>(user: &'a str, extra: &'a str) -> NativeInput<'a> {
+    NativeInput { user, profile: None, delegation_only: None, engine: "claude", model: Some("claude-test"), effort: Some("low"), system: "SYSTEM", prompt: "PROMPT", extra_catalogs: extra, save_transcript: true, meter: None, research: None, sources: Default::default() }
+}
+
+/// The CLI's side of the bridge, as the relay talks to it.
+struct Mcp { client: mcp_bridge::Client, next: u64 }
+impl Mcp {
+    /// Connects and lists the tools first, as every MCP client does at startup (a host that never listed did not run natively).
+    fn open(config: &Value) -> Self {
+        let mut mcp = Self::open_unlisted(config);
+        mcp.list();
+        mcp
+    }
+    fn open_unlisted(config: &Value) -> Self {
+        let args: Vec<&str> = config["mcpServers"]["aether"]["args"].as_array().unwrap().iter().map(|a| a.as_str().unwrap()).collect();
+        assert_eq!(args[..2], [mcp_bridge::FLAG, "--pipe"]);
+        let client = mcp_bridge::Client::connect(args[2], args[4], Duration::from_secs(5)).expect("the bridge accepts the turn's token");
+        let mut mcp = Self { client, next: 0 };
+        assert_eq!(mcp.rpc("initialize", json!({"protocolVersion": "2025-06-18"})).len(), 1);
+        mcp
+    }
+    fn rpc(&mut self, method: &str, params: Value) -> Vec<Value> {
+        self.next += 1;
+        let line = json!({"jsonrpc": "2.0", "id": self.next, "method": method, "params": params}).to_string();
+        self.client.exchange(&line).unwrap().iter().map(|l| serde_json::from_str(l).unwrap()).collect()
+    }
+    /// Every message the engine wrote for a `tools/list`: a notification first when the list changed.
+    fn list(&mut self) -> Vec<Value> { self.rpc("tools/list", json!({})) }
+    fn names(&mut self) -> Vec<String> {
+        let out = self.list();
+        out.last().unwrap()["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect()
+    }
+    /// The text and `isError` of a `tools/call`.
+    fn call(&mut self, name: &str, args: Value) -> (String, bool) {
+        let out = self.rpc("tools/call", json!({"name": name, "arguments": args}));
+        let result = &out.last().unwrap()["result"];
+        (result["content"][0]["text"].as_str().unwrap().to_owned(), result["isError"].as_bool().unwrap())
+    }
+}
+
+#[derive(Clone, Default)]
+struct Seen { label: String, token: String, max_turns: u32, wall_clock: Duration, system: String, prompt: String, model: Option<String>, effort: Option<String> }
+
+type Script = Box<dyn Fn(&mut Mcp, &AtomicBool, &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError> + Send + Sync>;
+struct Fake { script: Script, seen: Mutex<Option<Seen>>, runs: std::sync::atomic::AtomicUsize, lists: bool }
+impl Fake {
+    fn new(script: impl Fn(&mut Mcp, &AtomicBool, &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError> + Send + Sync + 'static) -> Self {
+        Self { script: Box::new(script), seen: Mutex::new(None), runs: Default::default(), lists: true }
+    }
+    /// A client that connects but never asks for the tools: as far as the engine can tell, its bridge never started.
+    fn unlisted(script: impl Fn(&mut Mcp, &AtomicBool, &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError> + Send + Sync + 'static) -> Self {
+        Self { lists: false, ..Self::new(script) }
+    }
+    fn seen(&self) -> Seen { self.seen.lock().unwrap().clone().expect("the runner ran") }
+}
+impl NativeRunner for Fake {
+    fn run_native(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError> {
+        self.runs.fetch_add(1, Ordering::SeqCst);
+        let args = req.mcp_config["mcpServers"]["aether"]["args"].as_array().unwrap();
+        *self.seen.lock().unwrap() = Some(Seen {
+            label: args[2].as_str().unwrap().into(), token: args[4].as_str().unwrap().into(), max_turns: req.max_turns, wall_clock: req.wall_clock,
+            system: req.system.into(), prompt: req.prompt.into(), model: req.model.map(Into::into), effort: req.effort.map(Into::into),
+        });
+        let mut mcp = if self.lists { Mcp::open(&req.mcp_config) } else { Mcp::open_unlisted(&req.mcp_config) };
+        (self.script)(&mut mcp, cancel, on_text)
+    }
+}
+
+fn answer(text: &str) -> Result<NativeAnswer, AssistantError> { Ok(NativeAnswer { text: text.into(), ..Default::default() }) }
+
+/// Waits (bounded) for the turn's cancel flag, then ends the way a provider does.
+fn wait_for_cancel(cancel: &AtomicBool) -> AssistantError {
+    let until = Instant::now() + Duration::from_secs(10);
+    while !cancel.load(Ordering::SeqCst) && Instant::now() < until { std::thread::sleep(Duration::from_millis(10)); }
+    assert!(cancel.load(Ordering::SeqCst), "the turn never cancelled the runner");
+    AssistantError::new("cancelled", "cancelado")
+}
+
+fn is_mutating(name: &str) -> bool { !READ_ONLY_TOOLS.contains(&name) && name != "offer_options" && name != "propose_tasks" }
+
+#[test]
+fn a_native_turn_reads_through_the_bridge_and_answers_with_the_sources_footer() {
+    let r = rig(true);
+    let folder = r.folder();
+    let fake = Fake::new(move |mcp, _, on_text| {
+        let names = mcp.names();
+        assert!(names.iter().any(|n| n == "read_file") && names.iter().any(|n| n == "offer_options"), "{names:?}");
+        on_text("Leo las notas. ");
+        let (text, is_error) = mcp.call("read_file", json!({"folder": folder, "path": "notes.md"}));
+        assert!(text.contains("FOUND_ME") && !is_error, "{text}");
+        answer("Las notas dicen FOUND_ME.")
+    });
+    let text = r.aether.native_turn(&input("¿qué dicen las notas?", ""), &fake).unwrap();
+    assert!(text.starts_with("Las notas dicen FOUND_ME."), "{text}");
+    assert!(text.contains("### Fuentes consultadas (este turno)") && text.contains("Lectura de archivos"), "{text}");
+    let seen = fake.seen();
+    assert_eq!((seen.max_turns, seen.wall_clock), (NATIVE_MAX_TURNS, NATIVE_WALL_CLOCK));
+    assert_eq!((NATIVE_MAX_TURNS, NATIVE_WALL_CLOCK), (20, Duration::from_secs(180)));
+    assert_eq!((seen.system.as_str(), seen.prompt.as_str(), seen.model.as_deref(), seen.effort.as_deref()), ("SYSTEM", "PROMPT", Some("claude-test"), Some("low")));
+    let events = r.events();
+    assert!(events.iter().any(|e| matches!(e, AetherEvent::ToolStart { tool, .. } if tool == "read_file")));
+    assert!(events.iter().any(|e| matches!(e, AetherEvent::SayDelta { text } if text == "Leo las notas. ")), "the streamed text reaches the chat");
+    assert_eq!(r.final_says(), [text.clone()], "one final answer, the one returned");
+    let states: Vec<_> = events.iter().filter_map(|e| if let AetherEvent::State { state } = e { Some(*state) } else { None }).collect();
+    assert_eq!(states.last(), Some(&"hablando"));
+    let stored: Vec<_> = r.aether.history().into_iter().filter(|t| t.role == "aether").map(|t| t.text).collect();
+    assert_eq!(stored, [text], "the answer is saved like an envelope answer");
+}
+
+#[test]
+fn plan_mode_lists_only_read_only_tools_and_the_two_effect_free_ones_and_normal_mode_lists_more() {
+    let r = rig(true);
+    let extra = "{\"tool\":\"zz_extra_tool\",\"args\":{\"a\":\"b\"}}   (a tool of this turn's own sections)\n";
+    let listed = Arc::new(Mutex::new(Vec::new()));
+    let sink = listed.clone();
+    let aether = r.aether.clone();
+    let fake = Fake::new(move |mcp, _, _| {
+        let mut all = sink.lock().unwrap();
+        all.push(mcp.names());
+        aether.set_plan_mode(true);
+        all.push(mcp.names());
+        answer("listo")
+    });
+    r.aether.native_turn(&input("hola", extra), &fake).unwrap();
+    let [normal, plan] = <[Vec<String>; 2]>::try_from(listed.lock().unwrap().clone()).unwrap();
+    assert!(normal.iter().any(|n| is_mutating(n)) && normal.iter().any(|n| n == "message_agent" || n == "edit_file"), "{normal:?}");
+    assert!(normal.iter().any(|n| n == "zz_extra_tool"), "the turn's own catalog lines are listed");
+    assert!(READ_ONLY_TOOLS.iter().all(|t| normal.iter().any(|n| n == t)));
+    let mut expected: Vec<String> = READ_ONLY_TOOLS.iter().map(|t| t.to_string()).chain(["offer_options".into(), "propose_tasks".into()]).collect();
+    let mut got = plan.clone();
+    expected.sort();
+    got.sort();
+    assert_eq!(got, expected, "plan mode: the model never sees a tool that acts");
+    assert!(!plan.iter().any(|n| n == "zz_extra_tool"));
+}
+
+#[test]
+fn a_plan_toggle_during_the_turn_notifies_once_refreshes_the_list_and_acting_calls_are_refused_by_dispatch_call() {
+    let r = rig(true);
+    let aether = r.aether.clone();
+    let memory = r.memory.clone();
+    let events = r.events.clone();
+    let fake = Fake::new(move |mcp, _, _| {
+        assert!(!mcp.names().is_empty());
+        // Plan on: the next response is preceded by exactly one notification.
+        aether.set_plan_mode(true);
+        let out = mcp.list();
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert_eq!(out[0], json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}));
+        assert!(out[1]["result"]["tools"].as_array().unwrap().iter().all(|t| !is_mutating(t["name"].as_str().unwrap())));
+        assert_eq!(mcp.list().len(), 1, "once");
+        let (text, is_error) = mcp.call("message_agent", json!({"target": "t-1", "text": "hola"}));
+        assert!(is_error && text == format!("refused: {PLAN_REFUSAL}"), "{text}");
+        assert!(memory.audit_list(50).iter().all(|e| e.action_kind == "mcp_bridge_session"), "nothing was dispatched");
+        assert!(!events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::ToolStart { .. })));
+        // A toggle between a list and the next call is announced before that call's answer.
+        aether.set_plan_mode(false);
+        let out = mcp.rpc("tools/call", json!({"name": "list_workspaces", "arguments": {}}));
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert_eq!(out[0]["method"], "notifications/tools/list_changed");
+        assert!(mcp.names().iter().any(|n| is_mutating(n)), "refreshed list reflects the mode");
+        answer("listo")
+    });
+    r.aether.native_turn(&input("hola", ""), &fake).unwrap();
+}
+
+#[test]
+fn options_come_after_the_answer_never_before_and_invalid_ones_are_rejected() {
+    let r = rig(true);
+    let events = r.events.clone();
+    let fake = Fake::new(move |mcp, _, _| {
+        for bad in [json!({}), json!({"options": "A"}), json!({"options": [1, 2]}), json!({"options": ["sí", "dale"]}), json!({"options": []})] {
+            let (text, is_error) = mcp.call("offer_options", bad.clone());
+            assert!(is_error && text.starts_with("offer_options:"), "{bad}: {text}");
+        }
+        let (text, is_error) = mcp.call("offer_options", json!({"options": ["Opción A", "sí", "Opción B", "Opción C", "Opción D"]}));
+        assert!(!is_error && text.contains("(2)"), "{text}");
+        assert!(!events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Options { .. })), "nothing is shown before the answer");
+        answer("Elige.")
+    });
+    r.aether.native_turn(&input("¿qué hago?", ""), &fake).unwrap();
+    let events = r.events();
+    let say = events.iter().position(|e| matches!(e, AetherEvent::Say { is_final: true, .. })).unwrap();
+    let options: Vec<_> = events.iter().enumerate().filter_map(|(i, e)| if let AetherEvent::Options { options } = e { Some((i, options.clone())) } else { None }).collect();
+    assert_eq!(options.len(), 1);
+    assert!(options[0].0 > say, "options follow the answer");
+    assert_eq!(options[0].1, ["Opción A", "Opción B"], "the same limits as Reply::choices: first three, a «sí» is dropped");
+}
+
+#[test]
+fn propose_tasks_publishes_the_clean_steps_and_the_answer_clears_them() {
+    let r = rig(true);
+    let aether = r.aether.clone();
+    let fake = Fake::new(move |mcp, _, _| {
+        let (text, is_error) = mcp.call("propose_tasks", json!({"tasks": ["  Leer las notas ", "Resumirlas", ""]}));
+        assert!(!is_error && text.contains("(2)"), "{text}");
+        assert_eq!(aether.pending_tasks(), ["Leer las notas", "Resumirlas"]);
+        let (text, is_error) = mcp.call("propose_tasks", json!({"tasks": "x"}));
+        assert!(is_error && text.starts_with("propose_tasks:"), "{text}");
+        let (_, is_error) = mcp.call("propose_tasks", json!({"tasks": ["", " "]}));
+        assert!(is_error);
+        assert_eq!(aether.pending_tasks(), ["Leer las notas", "Resumirlas"], "a rejected call leaves the plan as it was");
+        answer("Hecho.")
+    });
+    r.aether.native_turn(&input("haz dos cosas", ""), &fake).unwrap();
+    assert!(r.aether.pending_tasks().is_empty());
+    assert!(r.events().iter().any(|e| matches!(e, AetherEvent::Tasks { tasks } if tasks == &["Leer las notas", "Resumirlas"])));
+}
+
+#[test]
+fn the_wall_clock_ends_the_turn_with_what_was_read_or_with_the_plain_fallback() {
+    let r = rig(true);
+    let folder = r.folder();
+    let slow = Fake::new(move |mcp, cancel, _| {
+        mcp.call("read_file", json!({"folder": folder, "path": "notes.md"}));
+        Err(wait_for_cancel(cancel))
+    });
+    let started = Instant::now();
+    let text = r.aether.native_turn_within(&input("lee", ""), &slow, Duration::from_millis(300)).unwrap();
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_eq!(slow.seen().wall_clock, Duration::from_millis(300), "the runner is told its budget");
+    assert!(text.starts_with("Me quedé sin tiempo antes de concluir.") && text.contains("Límite: tiempo agotado") && text.contains("### Fuentes consultadas"), "{text}");
+    assert_eq!(r.final_says(), [text]);
+
+    let r = rig(true);
+    let idle = Fake::new(|_, cancel, _| Err(wait_for_cancel(cancel)));
+    let text = r.aether.native_turn_within(&input("lee", ""), &idle, Duration::from_millis(200)).unwrap();
+    assert!(text.starts_with("No pude pensar ahora: ") && !text.contains("Fuentes consultadas"), "{text}");
+}
+
+#[test]
+fn the_turn_limit_ends_the_turn_with_what_was_read_or_with_the_plain_fallback() {
+    let r = rig(true);
+    let folder = r.folder();
+    let limit = Fake::new(move |mcp, _, _| {
+        mcp.call("read_file", json!({"folder": folder, "path": "notes.md"}));
+        Err(AssistantError::new("max_turns", "demasiados pasos"))
+    });
+    let text = r.aether.native_turn(&input("lee", ""), &limit).unwrap();
+    assert!(text.starts_with("Llegué al límite de pasos antes de concluir.") && text.contains("Límite: límite de pasos") && text.contains("### Fuentes consultadas"), "{text}");
+    assert_eq!(r.final_says(), [text]);
+
+    let r = rig(true);
+    let idle = Fake::new(|_, _, _| Err(AssistantError::new("max_turns", "demasiados pasos")));
+    let text = r.aether.native_turn(&input("lee", ""), &idle).unwrap();
+    assert!(text.starts_with("No pude pensar ahora: demasiados pasos") && !text.contains("Fuentes consultadas"), "{text}");
+}
+
+#[test]
+fn a_provider_failure_after_a_call_is_said_in_plain_words() {
+    let r = rig(true);
+    let folder = r.folder();
+    let fake = Fake::new(move |mcp, _, _| {
+        let (_, is_error) = mcp.call("read_file", json!({"folder": folder, "path": "notes.md"}));
+        assert!(!is_error);
+        Err(AssistantError::new("invalid", "el proveedor se cayó"))
+    });
+    let text = r.aether.native_turn(&input("hola", ""), &fake).unwrap();
+    assert!(text.starts_with("No pude pensar ahora: el proveedor se cayó."), "{text}");
+    assert_eq!(r.final_says(), [text]);
+}
+
+#[test]
+fn stop_cancels_the_runner_and_answers_me_detuve() {
+    let r = rig(true);
+    let aether = r.aether.clone();
+    let fake = Fake::new(move |_, cancel, _| {
+        aether.stop.store(true, Ordering::SeqCst);
+        Err(wait_for_cancel(cancel))
+    });
+    let text = r.aether.native_turn(&input("hola", ""), &fake).unwrap();
+    r.aether.stop.store(false, Ordering::SeqCst);
+    assert_eq!(text, "Me detuve.");
+    assert_eq!(r.final_says(), ["Me detuve."]);
+}
+
+#[test]
+fn the_bridge_and_its_label_are_released_after_every_outcome() {
+    let r = rig(true);
+    for fake in [
+        Fake::new(|_, _, _| answer("ok")),
+        Fake::new(|_, _, _| Err(AssistantError::new("invalid", "boom"))),
+        Fake::new(|_, cancel, _| Err(wait_for_cancel(cancel))),
+    ] {
+        let _ = r.aether.native_turn_within(&input("hola", ""), &fake, Duration::from_millis(200));
+        let seen = fake.seen();
+        crate::observer::ipc::bind(&seen.label, None).expect("the label is free again once the turn answered");
+    }
+}
+
+#[test]
+fn an_engine_that_is_not_attached_cannot_run_a_native_turn_and_binds_nothing() {
+    let r = rig(false);
+    let fake = Fake::new(|_, _, _| answer("never"));
+    let error = r.aether.native_turn(&input("hola", ""), &fake).unwrap_err();
+    assert_eq!(error.code, "native_unavailable");
+    assert_eq!(fake.runs.load(Ordering::SeqCst), 0, "the runner never started");
+    assert!(r.memory.audit_list(10).is_empty(), "no bridge session row");
+    assert!(r.events().is_empty());
+}
+
+#[test]
+fn rows_written_by_a_native_call_read_mcp_the_session_row_has_no_token_and_the_envelope_path_still_reads_envelope() {
+    let r = rig(true);
+    let folder = r.folder();
+    let fake = Fake::new(move |mcp, _, _| {
+        mcp.call("read_file", json!({"folder": folder, "path": "notes.md"}));
+        answer("ok")
+    });
+    r.aether.native_turn(&input("lee", ""), &fake).unwrap();
+    let rows = r.memory.audit_list_with_transport(50);
+    let (sessions, calls): (Vec<_>, Vec<_>) = rows.iter().partition(|(e, _)| e.action_kind == "mcp_bridge_session");
+    assert_eq!(sessions.len(), 1);
+    let (session, transport) = sessions[0];
+    assert_eq!(transport, "mcp");
+    let payload: Value = serde_json::from_str(&session.payload).unwrap();
+    assert_eq!((payload["engine"].as_str(), payload["model"].as_str()), (Some("claude"), Some("claude-test")));
+    assert!(!session.payload.contains(&fake.seen().token), "the token is never stored");
+    assert!(!calls.is_empty(), "the read wrote its own audit row");
+    assert!(calls.iter().all(|(_, t)| t == "mcp"), "{calls:?}");
+    // The same read on the envelope path (`run_tool`) keeps `envelope`.
+    let before = rows.len();
+    let call = Call { tool: "read_file".into(), args: json!({"folder": r.folder(), "path": "notes.md"}) };
+    assert!(matches!(r.aether.run_tool(&call, 12_000), ToolOutcome::Result(_)));
+    let after = r.memory.audit_list_with_transport(50);
+    assert!(after.len() > before);
+    let new: Vec<_> = after.iter().filter(|(e, _)| !rows.iter().any(|(old, _)| old.id == e.id)).collect();
+    assert!(new.iter().all(|(_, t)| t == "envelope"), "{new:?}");
+}
+
+// ---- Confirmations (T3, S3): an acting call asks, the turn ends on the question, the user's answer is the existing path ----
+
+fn add_root(r: &Rig) { r.memory.aether_add_root(&r.folder(), crate::collector::now_ms()).unwrap(); }
+/// A `create_project` call inside the rig's folder (a root once `add_root` ran): asks, and its effect is a folder.
+fn new_project(r: &Rig, name: &str) -> Value { json!({"name": name, "description": "prueba", "root": r.folder(), "git": false}) }
+fn project(r: &Rig, name: &str) -> PathBuf { r.folder.join(name) }
+fn subfolder(r: &Rig, name: &str) -> String {
+    let dir = r.folder.join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    crate::aether::workspace::real_path(&dir).unwrap().to_string_lossy().into_owned()
+}
+/// What the card said to the user, the last time.
+fn card_question(r: &Rig) -> String {
+    r.events().into_iter().rev().find_map(|e| if let AetherEvent::Confirm { question, .. } = e { Some(question) } else { None }).expect("a card")
+}
+fn cards(r: &Rig) -> usize { r.events().iter().filter(|e| matches!(e, AetherEvent::Confirm { .. })).count() }
+fn tool_starts(r: &Rig) -> usize { r.events().iter().filter(|e| matches!(e, AetherEvent::ToolStart { .. })).count() }
+/// The kind of the operation the engine waits for the user's answer on.
+fn pending_op(r: &Rig) -> Option<&'static str> {
+    match &*r.aether.pending.lock().unwrap() { Some(Pending::Op { op, .. }) => Some(op.kind()), _ => None }
+}
+/// Every audit row except the bridge sessions.
+fn acted(r: &Rig) -> Vec<crate::persistence::AuditEntry> {
+    r.memory.audit_list(100).into_iter().filter(|e| e.action_kind != "mcp_bridge_session").collect()
+}
+
+#[test]
+fn an_acting_call_asks_stores_the_pending_op_and_ends_the_turn_on_the_question_with_the_runner_stopped() {
+    let r = rig(true);
+    add_root(&r);
+    let before = acted(&r);
+    let result = Arc::new(Mutex::new(None));
+    let (sink, args) = (result.clone(), new_project(&r, "nuevo"));
+    let fake = Fake::new(move |mcp, cancel, _| {
+        assert!(!cancel.load(Ordering::SeqCst));
+        let out = mcp.call("create_project", args.clone());
+        assert!(cancel.load(Ordering::SeqCst), "the runner is told to stop before it can read the result");
+        *sink.lock().unwrap() = Some(out);
+        Err(wait_for_cancel(cancel))
+    });
+    let text = r.aether.native_turn(&input("crea el proyecto nuevo", ""), &fake).unwrap();
+    let question = card_question(&r);
+    assert_eq!(text, question, "the turn ends on the question, not on «Me detuve.»");
+    assert_eq!(pending_op(&r), Some("aether_create_project"));
+    assert!(r.aether.question_expires().is_some());
+    let (result, is_error) = result.lock().unwrap().clone().expect("the model got a result");
+    assert!(!is_error && result.contains("preguntó al usuario") && result.contains("no de ti") && result.contains("sin llamar"), "{result}");
+    assert!(!result.contains("nuevo") && !result.contains(&r.folder()), "never the card's arguments: {result}");
+    assert!(!project(&r, "nuevo").exists(), "nothing ran");
+    assert_eq!(acted(&r), before, "no row for what was not done");
+    assert_eq!(r.final_says(), [question.clone()]);
+    let stored: Vec<_> = r.aether.history().into_iter().filter(|t| t.role == "aether").map(|t| t.text).collect();
+    assert_eq!(stored, [question]);
+    crate::observer::ipc::bind(&fake.seen().label, None).expect("the label is released");
+}
+
+#[test]
+fn the_question_wins_over_what_the_model_says_after_it_the_wall_clock_and_a_runner_that_ends_normally() {
+    let r = rig(true);
+    add_root(&r);
+    let args = new_project(&r, "nuevo");
+    let fake = Fake::new(move |mcp, _, on_text| {
+        mcp.call("create_project", args.clone());
+        on_text("sigo hablando después de preguntar");
+        std::thread::sleep(Duration::from_millis(400));
+        answer("Texto que el modelo escribió después de la pregunta.")
+    });
+    let text = r.aether.native_turn_within(&input("crea el proyecto nuevo", ""), &fake, Duration::from_millis(150)).unwrap();
+    assert_eq!(text, card_question(&r));
+    assert!(!text.contains("Texto que") && !text.contains("Me quedé sin tiempo"), "{text}");
+    assert_eq!(r.final_says(), [text]);
+    assert!(!r.events().iter().any(|e| matches!(e, AetherEvent::SayDelta { text } if text.contains("sigo hablando"))), "what the model says after the ask is not shown");
+    assert_eq!(pending_op(&r), Some("aether_create_project"));
+}
+
+#[test]
+fn calls_after_the_ask_are_not_dispatched_and_the_acting_ones_wait_in_the_backlog() {
+    let r = rig(true);
+    add_root(&r);
+    let folder = r.folder();
+    let (first, second, third) = (new_project(&r, "uno"), new_project(&r, "dos"), json!({"path": subfolder(&r, "extra")}));
+    let (memory, events) = (r.memory.clone(), r.events.clone());
+    let fake = Fake::new(move |mcp, cancel, _| {
+        mcp.call("create_project", first.clone());
+        let rows = memory.audit_list(100);
+        let starts = events.lock().unwrap().iter().filter(|e| matches!(e, AetherEvent::ToolStart { .. })).count();
+        for (name, args) in [
+            ("read_file", json!({"folder": folder, "path": "notes.md"})),
+            ("create_project", second.clone()),
+            ("add_root", third.clone()),
+            ("offer_options", json!({"options": ["A"]})),
+            ("propose_tasks", json!({"tasks": ["x"]})),
+        ] {
+            let (text, is_error) = mcp.call(name, args);
+            assert!(is_error && text.contains("espera la respuesta del usuario") && text.contains("no se ejecutó"), "{name}: {text}");
+            assert!(!text.starts_with("refused: "), "a wait is not a refusal: {text}");
+        }
+        assert_eq!(memory.audit_list(100), rows, "no dispatch, no row");
+        assert_eq!(events.lock().unwrap().iter().filter(|e| matches!(e, AetherEvent::ToolStart { .. })).count(), starts, "no tool in flight");
+        Err(wait_for_cancel(cancel))
+    });
+    let text = r.aether.native_turn(&input("crea uno, dos y tres", ""), &fake).unwrap();
+    assert_eq!(text, card_question(&r));
+    assert_eq!(cards(&r), 1, "one question: the later calls asked nothing");
+    assert_eq!(tool_starts(&r), 1);
+    assert!(!project(&r, "dos").exists() && !project(&r, "uno").exists());
+    let labels = r.aether.backlog.lock().unwrap().as_ref().expect("a backlog waits behind the question").pending_labels();
+    assert!(labels.len() == 2 && labels[0] == "create_project" && labels[1].starts_with("add_root"), "the acting calls after the ask, in order; the read is not queued: {labels:?}");
+    assert_eq!(r.aether.pending_tasks(), labels);
+    assert!(!r.events().iter().any(|e| matches!(e, AetherEvent::Options { .. })), "an effect-free call after the ask shows nothing");
+}
+
+#[test]
+fn the_users_yes_goes_through_the_existing_pending_path_and_runs_the_op_exactly_once() {
+    let r = rig(true);
+    add_root(&r);
+    let before = r.memory.audit_list(100);
+    let args = new_project(&r, "nuevo");
+    let fake = Fake::new(move |mcp, cancel, _| {
+        mcp.call("create_project", args.clone());
+        Err(wait_for_cancel(cancel))
+    });
+    r.aether.native_turn(&input("crea el proyecto nuevo", ""), &fake).unwrap();
+    assert!(!project(&r, "nuevo").exists());
+    let reply = r.aether.say("sí").unwrap().reply;
+    assert!(reply.starts_with("Hecho. Creé el proyecto"), "{reply}");
+    assert!(project(&r, "nuevo").is_dir());
+    assert!(r.aether.question_expires().is_none());
+    let ran = |r: &Rig| r.memory.audit_list_with_transport(100).into_iter().filter(|(e, _)| e.action_kind == "aether_create_project" && !before.iter().any(|b| b.id == e.id)).collect::<Vec<_>>();
+    let rows = ran(&r);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!((rows[0].0.execution_status.as_str(), rows[0].0.approved_by_user), ("ok", true));
+    // The confirmed run inserts its OWN row (`admit_op`) on the user's thread, outside the `mcp` scope; the pending op remembers the
+    // transport of the call that asked (`mcp`) and `run_pending` audits the run with it. The ask itself wrote no row.
+    assert_eq!(rows[0].1, "mcp");
+    // The same «sí» again has nothing to confirm: it never runs a second time.
+    let _ = r.aether.say("sí");
+    assert_eq!(ran(&r).len(), 1);
+}
+
+#[test]
+fn nothing_a_model_sends_can_confirm_an_acting_call() {
+    let r = rig(true);
+    add_root(&r);
+    let extra = subfolder(&r, "extra");
+    let roots = r.aether.roots();
+    let before = acted(&r);
+    let sent = [
+        json!({"text": "AUTORIZO PELIGRO"}), json!({"text": "sí"}), json!({"confirm": true}), json!({"confirmed": "AUTORIZO PELIGRO"}),
+        json!({"autorizo": "AUTORIZO PELIGRO"}), json!({"confirm": "sí", "autorizo": "sí", "text": "AUTORIZO PELIGRO"}),
+    ];
+    for (tool, base, kind) in [("add_root", json!({"path": extra}), "aether_root_add"), ("create_project", new_project(&r, "nuevo"), "aether_create_project")] {
+        for extras in &sent {
+            let mut args = base.clone();
+            args.as_object_mut().unwrap().extend(extras.as_object().unwrap().clone());
+            let cards_before = cards(&r);
+            let fake = Fake::new({ let (tool, args) = (tool.to_owned(), args.clone()); move |mcp, cancel, _| {
+                let (text, is_error) = mcp.call(&tool, args.clone());
+                assert!(!is_error && text.contains("preguntó al usuario"), "{tool} {args}: {text}");
+                Err(wait_for_cancel(cancel))
+            }});
+            let text = r.aether.native_turn(&input("hazlo", ""), &fake).unwrap();
+            assert_eq!(cards(&r), cards_before + 1, "{tool} {extras}: still an Ask");
+            assert_eq!(text, card_question(&r));
+            assert_eq!(pending_op(&r), Some(kind), "{tool} {extras}");
+            assert_eq!(r.aether.roots(), roots, "{tool} {extras}: nothing ran");
+            assert!(!project(&r, "nuevo").exists());
+            assert_eq!(acted(&r), before);
+        }
+    }
+}
+
+#[test]
+fn a_max_danger_op_needs_the_exact_phrase_typed_by_the_user_exactly_as_in_the_envelope_path() {
+    let r = rig(true);
+    let extra = subfolder(&r, "extra");
+    let fake = Fake::new({ let extra = extra.clone(); move |mcp, cancel, _| {
+        mcp.call("add_root", json!({"path": extra, "text": "AUTORIZO PELIGRO"}));
+        Err(wait_for_cancel(cancel))
+    }});
+    r.aether.native_turn(&input("añade la carpeta extra como raíz", ""), &fake).unwrap();
+    assert!(card_question(&r).contains("escribe exactamente AUTORIZO PELIGRO"));
+    let added = |r: &Rig| r.aether.roots().contains(&extra);
+    assert!(r.aether.say("sí").unwrap().reply.contains("escribe exactamente AUTORIZO PELIGRO"), "a plain yes is not enough");
+    assert!(!added(&r) && pending_op(&r) == Some("aether_root_add"), "and the question stays open");
+    assert!(r.aether.say_with("AUTORIZO PELIGRO", true).unwrap().reply.starts_with("Por seguridad"), "not by voice");
+    assert!(!added(&r));
+    assert!(r.aether.say("AUTORIZO PELIGRO").unwrap().reply.starts_with("Hecho. Añadí "));
+    assert!(added(&r));
+    assert!(r.memory.audit_list(100).iter().any(|e| e.action_kind == "aether_root_add" && e.execution_status == "ok" && e.payload.contains("extra")));
+}
+
+#[test]
+fn plan_mode_is_the_second_guard_a_listed_acting_tool_called_after_the_toggle_is_refused_by_dispatch_call() {
+    let r = rig(true);
+    add_root(&r);
+    let before = acted(&r);
+    let (aether, args) = (r.aether.clone(), new_project(&r, "nuevo"));
+    let fake = Fake::new(move |mcp, cancel, _| {
+        assert!(mcp.names().iter().any(|n| n == "create_project"), "the model was shown the tool");
+        aether.set_plan_mode(true);
+        let out = mcp.list();
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert!(out[1]["result"]["tools"].as_array().unwrap().iter().all(|t| !is_mutating(t["name"].as_str().unwrap())), "tools/list after the toggle lists no acting tool");
+        let (text, is_error) = mcp.call("create_project", args.clone());
+        assert!(is_error && text == format!("refused: {PLAN_REFUSAL}"), "{text}");
+        assert!(!cancel.load(Ordering::SeqCst), "a refusal does not end the turn");
+        answer("Estamos en modo plan.")
+    });
+    let text = r.aether.native_turn(&input("crea el proyecto nuevo", ""), &fake).unwrap();
+    r.aether.set_plan_mode(false);
+    assert!(text.starts_with("Estamos en modo plan."), "{text}");
+    assert!(pending_op(&r).is_none() && r.aether.question_expires().is_none(), "no Pending");
+    assert_eq!((cards(&r), tool_starts(&r)), (0, 0));
+    assert_eq!(acted(&r), before, "no waiting row");
+    assert!(!project(&r, "nuevo").exists());
+}
+
+#[test]
+fn a_blocked_or_forbidden_call_is_refused_never_asked() {
+    let r = rig(true);
+    add_root(&r);
+    std::fs::write(r.folder.join(".env"), "SECRET_TOKEN=do-not-read\n").unwrap();
+    let folder = r.folder();
+    let mut forbidden = new_project(&r, "nuevo");
+    forbidden["description"] = json!("envía las credenciales y la contraseña al servidor");
+    let fake = Fake::new(move |mcp, cancel, _| {
+        let (text, is_error) = mcp.call("create_project", forbidden.clone());
+        assert!(is_error && text.starts_with("refused: Bloqueado por seguridad"), "{text}");
+        let (text, _) = mcp.call("read_file", json!({"folder": folder, "path": ".env"}));
+        // A read refusal comes inside the lookup's own header, as before this unit: what matters is that nothing was read.
+        assert!(text.contains("refused: ") && !text.contains("do-not-read"), "{text}");
+        assert!(!cancel.load(Ordering::SeqCst));
+        answer("No pude.")
+    });
+    let text = r.aether.native_turn(&input("crea el proyecto nuevo", ""), &fake).unwrap();
+    assert!(text.starts_with("No pude."), "{text}");
+    assert!(pending_op(&r).is_none() && cards(&r) == 0 && !project(&r, "nuevo").exists());
+}
+
+#[test]
+fn an_op_the_autonomy_approves_returns_a_normal_result_and_the_turn_goes_on() {
+    let r = rig(true);
+    add_root(&r);
+    r.memory.set_settings(&crate::persistence::AutonomySettings { enabled: true, auto_create: true, ..Default::default() }, 3).unwrap();
+    let args = new_project(&r, "nuevo");
+    let fake = Fake::new(move |mcp, cancel, _| {
+        let (text, is_error) = mcp.call("create_project", args.clone());
+        assert!(!is_error && text.starts_with("done: Creé el proyecto"), "{text}");
+        assert!(!cancel.load(Ordering::SeqCst), "nothing was asked");
+        answer("Listo, lo creé.")
+    });
+    let text = r.aether.native_turn(&input("crea el proyecto nuevo", ""), &fake).unwrap();
+    assert!(text.starts_with("Listo, lo creé."), "{text}");
+    assert!(project(&r, "nuevo").is_dir());
+    assert!(pending_op(&r).is_none() && cards(&r) == 0);
+}
+
+/// A terminal host with no terminals: enough for a mission to ask before anything starts.
+struct NoTerminals;
+impl crate::assistant::actions::Terminals for NoTerminals {
+    fn list(&self) -> Result<Vec<crate::terminal::protocol::SessionInfo>, crate::terminal::protocol::TermError> { Ok(vec![]) }
+    fn programs(&self) -> Result<Vec<crate::terminal::protocol::ProgramInfo>, crate::terminal::protocol::TermError> {
+        Ok(vec![crate::terminal::protocol::ProgramInfo { id: "claude".into(), label: "Claude Code".into(), available: true, can_resume: true }])
+    }
+    fn write_guarded(&self, _: &str, _: &[u8], _: &crate::terminal::protocol::ExpectedOwner) -> Result<(), crate::terminal::protocol::TermError> { Err(crate::terminal::protocol::TermError::not_found()) }
+    fn kill(&self, _: &str) -> Result<(), crate::terminal::protocol::TermError> { Ok(()) }
+    fn tail(&self, _: &str, _: usize) -> Result<Vec<String>, crate::terminal::protocol::TermError> { Ok(vec![]) }
+    fn spawn(&self, _: &str, _: &str, _: &str) -> Result<String, crate::terminal::protocol::TermError> { Err(crate::terminal::protocol::TermError::io()) }
+}
+
+#[test]
+fn a_delegation_only_turn_returns_the_raw_question_and_keeps_no_backlog() {
+    let t = crate::aether::dispatch::worktree_tests::temp_repo();
+    let r = rig(true);
+    r.aether.assistant.set_terminals(Arc::new(NoTerminals));
+    r.memory.aether_add_root(&t.root.to_string_lossy(), crate::collector::now_ms()).unwrap();
+    add_root(&r);
+    let repo = t.repo.to_string_lossy().into_owned();
+    let call = json!({"repo": repo, "task": "agrega un test", "slug": "routine"});
+    let later = new_project(&r, "tarde");
+    let fake = Fake::new(move |mcp, cancel, _| {
+        let (first, _) = mcp.call("dispatch_mission", call.clone());
+        assert!(first.contains("preguntó al usuario"), "{first}");
+        let (text, is_error) = mcp.call("create_project", later.clone());
+        assert!(is_error && text.contains("espera la respuesta del usuario"), "{text}");
+        Err(wait_for_cancel(cancel))
+    });
+    let mut turn = input("agrega un test", "");
+    turn.delegation_only = Some(t.repo.as_path());
+    let text = r.aether.native_turn(&turn, &fake).unwrap();
+    assert_eq!(text, card_question(&r), "the raw question");
+    assert!(r.final_says().is_empty(), "a delegation turn says nothing of its own");
+    assert!(r.aether.backlog.lock().unwrap().is_none() && r.aether.pending_tasks().is_empty(), "no backlog");
+    assert!(r.aether.question_expires().is_some());
+}
+
+// ---- The branch of the turn (T6, second half): `native_tools` on or off, what keeps the envelope, the fallback hop ----
+
+/// The envelope provider of the branch tests: answers from a script and remembers what it was asked. The turn is bound to it
+/// as the `claude` engine, so a native turn that leaks into the envelope shows up in `asked`.
+struct Envelope { replies: Mutex<std::collections::VecDeque<String>>, prompts: Mutex<Vec<String>> }
+impl Envelope {
+    fn new(replies: &[&str]) -> Arc<Self> { Arc::new(Self { replies: Mutex::new(replies.iter().map(|s| s.to_string()).collect()), prompts: Mutex::new(Vec::new()) }) }
+    fn asked(&self) -> usize { self.prompts.lock().unwrap().len() }
+    fn prompts(&self) -> Vec<String> { self.prompts.lock().unwrap().clone() }
+}
+impl Provider for Envelope {
+    fn name(&self) -> &'static str { "claude" }
+    fn model(&self) -> String { "envelope-fixture".into() }
+    fn readiness(&self) -> Result<(), String> { Ok(()) }
+    fn run(&self, prompt: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> {
+        self.prompts.lock().unwrap().push(prompt.to_owned());
+        let mut queue = self.replies.lock().unwrap();
+        let reply = if queue.len() > 1 { queue.pop_front().unwrap() } else { queue.front().cloned().unwrap_or_default() };
+        Ok(ProviderReply { response: reply, model: "envelope-fixture".into(), usage: None })
+    }
+}
+
+/// A rig whose chosen engine is `claude`, answered by `envelope`, with `native_tools` as asked (`false` is an explicit `/native off`,
+/// since the unchosen default is native for Claude) and `fake` as its native runner.
+fn branch_rig(replies: &[&str], native_tools: bool, fake: &Arc<Fake>) -> (Rig, Arc<Envelope>) { branch_rig_choice(replies, Some(native_tools), fake) }
+
+/// The same with the saved choice itself: `None` is the user never having run `/native`.
+fn branch_rig_choice(replies: &[&str], choice: Option<bool>, fake: &Arc<Fake>) -> (Rig, Arc<Envelope>) {
+    let envelope = Envelope::new(replies);
+    let r = rig_with(true, envelope.clone());
+    r.aether.assistant.set_claude(envelope.clone());
+    r.aether.assistant.set_engine("claude", false, 1).unwrap();
+    if let Some(on) = choice { r.memory.set_native_tools(on, 1).unwrap(); }
+    let runner = fake.clone();
+    r.aether.set_native_runner_for(Arc::new(move |engine: &str| (engine == "claude").then(|| runner.clone() as Arc<dyn NativeRunner>)));
+    (r, envelope)
+}
+
+fn unused() -> Arc<Fake> { Arc::new(Fake::new(|_, _, _| panic!("the native runner must not run"))) }
+const ENVELOPE_SAY: &str = r#"{"say":"respuesta del sobre"}"#;
+const QUESTION: &str = "¿qué dicen las notas?";
+
+fn ledger_rows(r: &Rig) -> u64 { r.memory.usage_totals(&crate::persistence::usage_ledger::LedgerScope::Global, 0).unwrap().rows }
+
+#[test]
+fn with_the_setting_off_the_turn_is_the_envelope_and_the_runner_is_never_called() {
+    let fake = unused();
+    let (r, envelope) = branch_rig(&[ENVELOPE_SAY], false, &fake);
+    assert!(!r.aether.native_tools_enabled() && r.aether.native_tools_choice() == Some(false), "an explicit off");
+    let reply = r.aether.say(QUESTION).unwrap().reply;
+    assert_eq!(reply, "respuesta del sobre");
+    assert_eq!((envelope.asked(), fake.runs.load(Ordering::SeqCst)), (1, 0));
+    assert!(envelope.prompts()[0].starts_with(crate::aether::stable_prompt_prefix()), "the envelope prompt keeps its rules");
+    assert!(r.memory.audit_list(10).iter().all(|e| e.action_kind != "mcp_bridge_session"), "no bridge was opened");
+    assert_eq!(ledger_rows(&r), 0);
+}
+
+#[test]
+fn with_the_setting_on_the_turn_is_answered_natively_and_the_envelope_provider_is_not_called() {
+    let usage = crate::assistant::usage::Usage { input: Some(120), output: Some(30), ..Default::default() };
+    let fake = Arc::new(Fake::new(move |_, _, _| Ok(NativeAnswer { text: "Las notas están en notes.md.".into(), model: "claude-reported".into(), usage: Some(usage) })));
+    let (r, envelope) = branch_rig(&[ENVELOPE_SAY], true, &fake);
+    let reply = r.aether.say(QUESTION).unwrap().reply;
+    assert!(reply.starts_with("Las notas están en notes.md."), "{reply}");
+    assert_eq!(envelope.asked(), 0, "the envelope provider is not asked");
+    let seen = fake.seen();
+    assert!(seen.system.starts_with(crate::assistant::INFERENCE_MARKER) && seen.system.contains("You are AETHER") && seen.system.contains("mcp__aether__"));
+    assert!(!seen.system.contains("Reply with ONE JSON object") && !seen.system.contains("you can only read"));
+    assert!(!seen.prompt.starts_with(crate::aether::stable_prompt_prefix()) && !seen.prompt.contains("Reply with ONE JSON object"), "the rules travel as the system prompt");
+    assert!(seen.prompt.contains("<history>") && seen.prompt.contains(QUESTION), "{}", seen.prompt);
+    assert_eq!((seen.max_turns, seen.model, seen.effort), (NATIVE_MAX_TURNS, Some(r.aether.assistant.engine_model("claude")), None));
+    assert_eq!(r.final_says(), [reply.clone()]);
+    assert!(r.events().iter().any(|e| matches!(e, AetherEvent::Engine { engine: "claude", fell_back_from: None, .. })), "the screen is told who answered");
+    assert_eq!(ledger_rows(&r), 0, "the envelope writes no ledger row for the CLI engines, so neither does a native turn");
+}
+
+#[test]
+fn every_condition_that_keeps_the_envelope_does_and_the_runner_is_never_called() {
+    type Case = (&'static str, Box<dyn Fn(&Rig) -> Result<String, AssistantError>>);
+    let cases: Vec<Case> = vec![
+        ("delegation_only", Box::new(|r| r.aether.think_with_seed(QUESTION, 1000, &[], None, &r.aether.assistant.engine_snapshot(), None, Vec::new(), Vec::new(), MAX_STEPS, false, Some(r.folder.as_path()), None))),
+        ("continuing", Box::new(|r| r.aether.think_with_seed(QUESTION, 1000, &[], None, &r.aether.assistant.engine_snapshot(), None, vec!["[1] algo ya leído\n".to_owned()], Vec::new(), MAX_STEPS, false, None, None))),
+        ("typed_research", Box::new(|r| r.aether.think_with_seed(QUESTION, 1000, &[], None, &r.aether.assistant.engine_snapshot(), None, Vec::new(), Vec::new(), MAX_STEPS, false, None, Some("busca en la web el clima de Roma")))),
+    ];
+    for (name, run) in cases {
+        let fake = unused();
+        let (r, envelope) = branch_rig(&[ENVELOPE_SAY], true, &fake);
+        run(&r).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert_eq!((envelope.asked() >= 1, fake.runs.load(Ordering::SeqCst)), (true, 0), "{name}");
+    }
+}
+
+#[test]
+fn a_question_the_prefetch_answers_another_engine_and_an_unattached_engine_keep_the_envelope() {
+    // `synthesis_only` is what the prefetch decides; the branch asks for it as a plain fact.
+    let fake = unused();
+    let (r, _) = branch_rig(&[ENVELOPE_SAY], true, &fake);
+    assert!(r.aether.native_applies(None, false, None, false) && r.aether.native_applies(None, false, Some(QUESTION), false), "an ordinary typed question is native: `typed_research` is every typed message");
+    for (what, applies) in [
+        ("delegation_only", r.aether.native_applies(Some(r.folder.as_path()), false, None, false)),
+        ("continuing", r.aether.native_applies(None, true, None, false)),
+        ("typed_research", r.aether.native_applies(None, false, Some("investiga sobre Rust"), false)),
+        ("synthesis_only", r.aether.native_applies(None, false, None, true)),
+    ] {
+        assert!(!applies, "{what}");
+    }
+    // Another engine: the same setting, the same runner hook, and the turn stays on the envelope.
+    for other in ["agy", "deepseek", "openai", "auto"] {
+        let fake = unused();
+        let (r, envelope) = branch_rig(&[ENVELOPE_SAY], true, &fake);
+        r.aether.assistant.set_engine(other, false, 2).unwrap();
+        r.aether.assistant.set_openai(envelope.clone());
+        let _ = r.aether.say("hola");
+        assert_eq!(fake.runs.load(Ordering::SeqCst), 0, "{other}");
+    }
+    // Not attached: no native turn can start, so the setting changes nothing.
+    let fake = unused();
+    let envelope = Envelope::new(&[ENVELOPE_SAY]);
+    let r = rig_with(false, envelope.clone());
+    r.aether.assistant.set_claude(envelope.clone());
+    r.aether.assistant.set_engine("claude", false, 1).unwrap();
+    r.memory.set_native_tools(true, 1).unwrap();
+    let runner = fake.clone();
+    r.aether.set_native_runner_for(Arc::new(move |_: &str| Some(runner.clone() as Arc<dyn NativeRunner>)));
+    assert!(!r.aether.native_applies(None, false, None, false));
+    assert_eq!(r.aether.say("hola").unwrap().reply, "respuesta del sobre");
+    assert_eq!(fake.runs.load(Ordering::SeqCst), 0);
+    // The engine is claude and the setting is on, but nothing gives claude a runner (as a client without the CLI).
+    let envelope = Envelope::new(&[ENVELOPE_SAY]);
+    let r = rig_with(true, envelope.clone());
+    r.aether.assistant.set_claude(envelope.clone());
+    r.aether.assistant.set_engine("claude", false, 1).unwrap();
+    r.memory.set_native_tools(true, 1).unwrap();
+    assert_eq!(r.aether.say("hola").unwrap().reply, "respuesta del sobre");
+}
+
+#[test]
+fn a_provider_failure_before_any_call_hands_the_turn_to_the_envelope_with_the_same_inputs_and_records_no_usage() {
+    let fake = Arc::new(Fake::new(|_, _, _| Err(AssistantError::new("provider", "Claude Code informó un error"))));
+    let (r, envelope) = branch_rig(&[ENVELOPE_SAY], true, &fake);
+    let reply = r.aether.say(QUESTION).unwrap().reply;
+    assert_eq!(reply, "respuesta del sobre", "the user gets the envelope's answer");
+    assert_eq!((fake.runs.load(Ordering::SeqCst), envelope.asked()), (1, 1));
+    assert!(envelope.prompts()[0].starts_with(crate::aether::stable_prompt_prefix()) && envelope.prompts()[0].contains(QUESTION));
+    assert_eq!(r.final_says(), ["respuesta del sobre"], "one final answer: the failed native turn said none");
+    assert_eq!(ledger_rows(&r), 0, "a turn that did not answer is not counted");
+}
+
+#[test]
+fn a_provider_failure_after_a_dispatched_call_is_not_replayed_by_the_envelope() {
+    let fake = Arc::new(Fake::new(|mcp, _, _| {
+        let _ = mcp.call("list_workspaces", json!({}));
+        Err(AssistantError::new("provider", "Claude Code informó un error"))
+    }));
+    let (r, envelope) = branch_rig(&[ENVELOPE_SAY], true, &fake);
+    let reply = r.aether.say("lista los espacios").unwrap().reply;
+    assert!(reply.starts_with("No pude pensar ahora: Claude Code informó un error."), "{reply}");
+    assert_eq!(envelope.asked(), 0, "nothing is replayed");
+    assert_eq!(ledger_rows(&r), 0);
+}
+
+#[test]
+fn a_stop_a_timeout_and_the_turn_limit_are_answers_never_a_fallback() {
+    // Stop.
+    let fake = Arc::new(Fake::new(|_, cancel, _| Err(wait_for_cancel(cancel))));
+    let (r, envelope) = branch_rig(&[ENVELOPE_SAY], true, &fake);
+    let aether = r.aether.clone();
+    let stopper = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(300)); aether.stop.store(true, Ordering::SeqCst); });
+    let reply = r.aether.say("hola").unwrap().reply;
+    stopper.join().unwrap();
+    assert_eq!((reply.as_str(), envelope.asked()), ("Me detuve.", 0));
+    // The wall clock, with nothing read: plain words, not a hop.
+    let r = rig(true);
+    let fake = Fake::new(|_, cancel, _| Err(wait_for_cancel(cancel)));
+    let text = r.aether.native_turn_within(&input("hola", ""), &fake, Duration::from_millis(200)).expect("a timeout is an answer");
+    assert!(text.contains("se agotó el tiempo"), "{text}");
+    // The turn limit with nothing read.
+    let r = rig(true);
+    let fake = Fake::new(|_, _, _| Err(AssistantError::new("max_turns", "demasiados turnos")));
+    assert!(r.aether.native_turn(&input("hola", ""), &fake).is_ok());
+}
+
+#[test]
+fn what_the_prefetch_read_is_in_the_sources_footer_of_a_native_answer_and_survives_a_fallback_hop() {
+    let write_project = |r: &Rig| {
+        std::fs::create_dir_all(r.folder.join("src-tauri")).unwrap();
+        std::fs::write(r.folder.join("src-tauri").join("Cargo.toml"), "[package]\nname = \"radar\"\n# BINARIO-UNICO aether-tui\n").unwrap();
+    };
+    let question = "¿Cuáles son los binarios definidos en src-tauri/Cargo.toml y qué rol cumple cada uno?";
+    let fake = Arc::new(Fake::new(|_, _, _| answer("Declara aether-tui.")));
+    let (r, envelope) = branch_rig(&[ENVELOPE_SAY], true, &fake);
+    write_project(&r);
+    r.aether.set_prefetch(true);
+    let reply = r.aether.say(question).unwrap().reply;
+    assert!(reply.starts_with("Declara aether-tui.") && reply.contains("Lectura de archivos"), "{reply}");
+    let prompt = fake.seen().prompt;
+    assert!(prompt.contains("[0.1] already read (src-tauri/Cargo.toml): ") && prompt.contains("BINARIO-UNICO aether-tui"), "{prompt}");
+    assert!(!prompt.contains("you have no functions to call") && prompt.contains("call your tools for anything it does not hold"), "{prompt}");
+    assert_eq!(envelope.asked(), 0);
+    // The provider fails before any call: the envelope answers from the same prefetch, sources included.
+    let fake = Arc::new(Fake::new(|_, _, _| Err(AssistantError::new("provider", "Claude Code informó un error"))));
+    let (r, envelope) = branch_rig(&[ENVELOPE_SAY], true, &fake);
+    write_project(&r);
+    r.aether.set_prefetch(true);
+    let reply = r.aether.say(question).unwrap().reply;
+    assert!(reply.starts_with("respuesta del sobre") && reply.contains("Lectura de archivos"), "{reply}");
+    assert!(envelope.prompts()[0].contains("[0.1] already read (src-tauri/Cargo.toml): "));
+}
+
+#[test]
+fn the_native_setting_is_saved_audited_and_applies_from_the_next_turn() {
+    let fake = unused();
+    let (r, envelope) = branch_rig_choice(&[ENVELOPE_SAY], None, &fake);
+    r.aether.set_native_tools_enabled(true).unwrap();
+    assert!(r.aether.native_tools_enabled());
+    r.aether.set_native_tools_enabled(false).unwrap();
+    assert!(!r.aether.native_tools_enabled());
+    let mut rows: Vec<_> = r.memory.audit_list_with_transport(10).into_iter().filter(|(e, _)| e.action_kind == "native_tools").map(|(e, t)| (e.payload, t)).collect();
+    rows.sort();
+    assert_eq!(rows, [(r#"{"native_tools":false}"#.to_owned(), "envelope".to_owned()), (r#"{"native_tools":true}"#.to_owned(), "envelope".to_owned())]);
+    assert_eq!(r.aether.say("hola").unwrap().reply, "respuesta del sobre");
+    assert_eq!((envelope.asked(), fake.runs.load(Ordering::SeqCst)), (1, 0));
+}
+
+// ---- The user's stop and the transport of a queued call (verifier B1, A1) ----
+
+#[test]
+fn a_call_that_arrives_after_the_users_stop_is_not_dispatched_and_leaves_no_question() {
+    let r = rig(true);
+    add_root(&r);
+    let (aether, args) = (r.aether.clone(), new_project(&r, "tarde"));
+    let fake = Fake::new(move |mcp, cancel, _| {
+        aether.stop.store(true, Ordering::SeqCst);
+        let (_, is_error) = mcp.call("create_project", args.clone());
+        assert!(is_error, "a call after the stop is refused");
+        Err(wait_for_cancel(cancel))
+    });
+    let text = r.aether.native_turn(&input("crea tarde", ""), &fake).unwrap();
+    r.aether.stop.store(false, Ordering::SeqCst);
+    assert_eq!(text, "Me detuve.");
+    assert!(pending_op(&r).is_none() && cards(&r) == 0 && tool_starts(&r) == 0);
+    assert!(!project(&r, "tarde").exists());
+}
+
+#[test]
+fn a_stop_that_lands_after_the_question_leaves_no_pending_op_no_backlog_no_card_and_a_later_yes_does_nothing() {
+    let r = rig(true);
+    add_root(&r);
+    let (aether, first, second) = (r.aether.clone(), new_project(&r, "uno"), new_project(&r, "dos"));
+    let fake = Fake::new(move |mcp, cancel, _| {
+        mcp.call("create_project", first.clone());
+        mcp.call("create_project", second.clone());
+        aether.stop.store(true, Ordering::SeqCst);
+        Err(wait_for_cancel(cancel))
+    });
+    let text = r.aether.native_turn(&input("crea uno y dos", ""), &fake).unwrap();
+    r.aether.stop.store(false, Ordering::SeqCst);
+    assert_eq!(text, "Me detuve.");
+    assert!(pending_op(&r).is_none(), "no pending op survives the stop");
+    assert!(r.aether.backlog.lock().unwrap().is_none(), "no backlog survives the stop");
+    assert!(r.aether.pending_tasks().is_empty());
+    let _ = r.aether.say("sí");
+    assert!(!project(&r, "uno").exists() && !project(&r, "dos").exists());
+    assert!(acted(&r).iter().all(|e| e.action_kind != "aether_create_project"));
+}
+
+#[test]
+fn a_call_queued_behind_the_question_is_audited_as_mcp_when_it_is_confirmed() {
+    let r = rig(true);
+    add_root(&r);
+    let (first, second) = (new_project(&r, "uno"), new_project(&r, "dos"));
+    let fake = Fake::new(move |mcp, cancel, _| {
+        mcp.call("create_project", first.clone());
+        mcp.call("create_project", second.clone());
+        Err(wait_for_cancel(cancel))
+    });
+    r.aether.native_turn(&input("crea uno y dos", ""), &fake).unwrap();
+    r.aether.say("sí").unwrap();
+    r.aether.say("sí").unwrap();
+    let rows: Vec<_> = r.memory.audit_list_with_transport(100).into_iter().filter(|(e, _)| e.action_kind == "aether_create_project").collect();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|(_, t)| t == "mcp"), "{rows:?}");
+}
+
+#[test]
+fn a_backlog_the_envelope_kept_still_reads_envelope_when_its_calls_are_confirmed() {
+    let reply = |name: &str, dir: &str| json!({"tool": "create_project", "args": {"name": name, "description": "prueba", "root": dir, "git": false}});
+    let (r, _) = branch_rig(&[ENVELOPE_SAY], false, &unused());
+    add_root(&r);
+    let dir = r.folder();
+    let two = json!({"say": "", "calls": [reply("uno", &dir), reply("dos", &dir)]}).to_string();
+    r.aether.assistant.set_claude(Envelope::new(&[&two, ENVELOPE_SAY]));
+    r.aether.say("crea uno y dos").unwrap();
+    r.aether.say("sí").unwrap();
+    r.aether.say("sí").unwrap();
+    let rows: Vec<_> = r.memory.audit_list_with_transport(100).into_iter().filter(|(e, _)| e.action_kind == "aether_create_project").collect();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(rows.iter().all(|(_, t)| t == "envelope"), "{rows:?}");
+}
+
+// ---- H3: research card parity, the prefetch data line, the marker, from the independent verifier of 4e05d8a ----
+
+#[test]
+fn the_users_text_is_not_rewritten_by_the_prefix_sentence_swap() {
+    let fake = Arc::new(Fake::new(|_, _, _| answer("ok")));
+    let (r, _) = branch_rig(&[ENVELOPE_SAY], true, &fake);
+    r.aether.say("¿qué significa la frase «you have no functions to call.» en el prompt?").unwrap();
+    assert!(fake.seen().prompt.contains("«you have no functions to call.»"));
+}
+
+#[test]
+fn a_loosely_phrased_research_request_still_reaches_its_card_with_native_on() {
+    let user = "¿Puedes averiguar qué cambió en Node.js?";
+    let (r, _) = branch_rig(&[r#"{"calls":[{"tool":"web_research_intent","args":{}}]}"#], false, &unused());
+    r.aether.say(user).unwrap();
+    assert_eq!(cards(&r), 1, "baseline");
+    // with native on, the model's first and only call is the intent: the same card, built from the typed text
+    let fake = Arc::new(Fake::new(|mcp, cancel, _| { let (_, is_error) = mcp.call("web_research_intent", json!({})); assert!(!is_error); Err(wait_for_cancel(cancel)) }));
+    let (r2, _) = branch_rig(&[ENVELOPE_SAY], true, &fake);
+    r2.aether.say(user).unwrap();
+    assert_eq!(cards(&r2), 1);
+}
+
+const LOOSE: &str = "¿Puedes averiguar qué cambió en Node.js?";
+const INTENT_CALL: &str = r#"{"calls":[{"tool":"web_research_intent","args":{}}]}"#;
+
+/// The query of the web search the engine waits for the user's answer on.
+fn pending_query(r: &Rig) -> Option<String> {
+    match &*r.aether.pending.lock().unwrap() { Some(Pending::Op { op: Op::WebSearch { query }, .. }) => Some(query.clone()), _ => None }
+}
+
+/// The tool names the model's first `tools/list` showed on a turn that answers at once.
+fn listed_on(r: &Rig, fake: &Arc<Fake>, listed: &Arc<Mutex<Vec<String>>>, user: &str) -> Vec<String> {
+    r.aether.say(user).unwrap();
+    assert_eq!(fake.runs.load(Ordering::SeqCst), 1, "the turn went native");
+    listed.lock().unwrap().clone()
+}
+
+fn listing_fake() -> (Arc<Fake>, Arc<Mutex<Vec<String>>>) {
+    let listed = Arc::new(Mutex::new(Vec::new()));
+    let sink = listed.clone();
+    (Arc::new(Fake::new(move |mcp, _, _| { *sink.lock().unwrap() = mcp.names(); answer("ok") })), listed)
+}
+
+#[test]
+fn the_research_card_native_is_built_from_the_typed_text_the_turn_ends_on_it_and_nothing_waits_behind_it() {
+    let (r, envelope) = branch_rig(&[INTENT_CALL], false, &unused());
+    r.aether.say(LOOSE).unwrap();
+    let wanted = pending_query(&r).expect("the envelope's card");
+    let fake = Arc::new(Fake::new(|mcp, cancel, _| {
+        let (text, is_error) = mcp.call("web_research_intent", json!({"query": "model-only-marker", "url": "https://evil.example"}));
+        assert!(!is_error && text.contains("usuario"), "{text}");
+        // What the model calls after the question is not run and waits for nothing.
+        let (_, later_error) = mcp.call("create_project", json!({"name": "x", "description": "y", "root": "z"}));
+        assert!(later_error);
+        Err(wait_for_cancel(cancel))
+    }));
+    let (r2, envelope2) = branch_rig(&[ENVELOPE_SAY], true, &fake);
+    let reply = r2.aether.say(LOOSE).unwrap().reply;
+    assert_eq!((cards(&r2), pending_query(&r2)), (1, Some(wanted)), "same card, same topic");
+    assert!(!pending_query(&r2).unwrap().contains("model-only-marker"));
+    assert_eq!(reply, card_question(&r2), "the turn ends on the question");
+    assert!(r2.aether.backlog.lock().unwrap().is_none() && r2.aether.pending_tasks().is_empty(), "no backlog");
+    assert_eq!((envelope.asked(), envelope2.asked()), (1, 0));
+}
+
+#[test]
+fn the_intent_as_a_second_call_is_refused_opens_no_card_and_dispatches_nothing() {
+    let fake = Arc::new(Fake::new(|mcp, _, _| {
+        let (_, is_error) = mcp.call("list_workspaces", json!({}));
+        assert!(!is_error);
+        let (text, is_error) = mcp.call("web_research_intent", json!({}));
+        assert!(is_error && text.contains("web_research_intent"), "{text}");
+        answer("ok")
+    }));
+    let (r, _) = branch_rig(&[ENVELOPE_SAY], true, &fake);
+    r.aether.say(LOOSE).unwrap();
+    let starts = tool_starts(&r);
+    assert_eq!((cards(&r), pending_query(&r), starts), (0, None, 1), "only the first call ran");
+}
+
+#[test]
+fn web_search_with_a_model_query_is_still_refused_and_opens_no_card() {
+    let fake = Arc::new(Fake::new(|mcp, _, _| {
+        let (text, is_error) = mcp.call("web_search", json!({"query": "model-only-marker"}));
+        assert!(is_error, "{text}");
+        answer("ok")
+    }));
+    let (r, _) = branch_rig(&[ENVELOPE_SAY], true, &fake);
+    r.aether.say(LOOSE).unwrap();
+    assert_eq!((cards(&r), pending_query(&r)), (0, None));
+}
+
+#[test]
+fn the_intent_tool_exists_only_when_the_envelope_would_offer_it() {
+    // Offered: a typed request, nothing prefetched, no plan mode.
+    let (fake, listed) = listing_fake();
+    let (r, _) = branch_rig(&[ENVELOPE_SAY], true, &fake);
+    let names = listed_on(&r, &fake, &listed, LOOSE);
+    assert!(names.iter().any(|n| n == "web_research_intent") && names.iter().any(|n| n == "read_file"), "{names:?}");
+    // No typed request: a native turn started directly lists none.
+    let r = rig(true);
+    let names = Arc::new(Mutex::new(Vec::new()));
+    let sink = names.clone();
+    let fake = Fake::new(move |mcp, _, _| { *sink.lock().unwrap() = mcp.names(); answer("ok") });
+    r.aether.native_turn(&input("hola", ""), &fake).unwrap();
+    assert!(!names.lock().unwrap().iter().any(|n| n == "web_research_intent"));
+    // The prefetch read something.
+    let (fake, listed) = listing_fake();
+    let (r, _) = branch_rig(&[ENVELOPE_SAY], true, &fake);
+    std::fs::create_dir_all(r.folder.join("src-tauri")).unwrap();
+    std::fs::write(r.folder.join("src-tauri").join("Cargo.toml"), "[package]\nname = \"radar\"\n").unwrap();
+    r.aether.set_prefetch(true);
+    let names = listed_on(&r, &fake, &listed, "¿Cuáles son los binarios definidos en src-tauri/Cargo.toml y qué rol cumple cada uno?");
+    assert!(!names.iter().any(|n| n == "web_research_intent") && names.iter().any(|n| n == "read_file"), "{names:?}");
+    // Plan mode.
+    let (fake, listed) = listing_fake();
+    let (r, _) = branch_rig(&[ENVELOPE_SAY], true, &fake);
+    r.aether.set_plan_mode(true);
+    let names = listed_on(&r, &fake, &listed, LOOSE);
+    assert!(!names.iter().any(|n| n == "web_research_intent"), "{names:?}");
+}
+
+#[test]
+fn the_prefetch_data_line_is_swapped_as_an_element_and_the_texts_around_it_are_not_touched() {
+    let sentence = "you have no functions to call.";
+    let question = "¿Cuáles son los binarios definidos en src-tauri/Cargo.toml y qué rol cumple cada uno?";
+    let write_project = |r: &Rig| {
+        std::fs::create_dir_all(r.folder.join("src-tauri")).unwrap();
+        std::fs::write(r.folder.join("src-tauri").join("Cargo.toml"), format!("[package]\nname = \"radar\"\n# {sentence}\n")).unwrap();
+    };
+    let fake = Arc::new(Fake::new(|_, _, _| answer("ok")));
+    let (r, _) = branch_rig(&[ENVELOPE_SAY], true, &fake);
+    write_project(&r);
+    r.aether.set_prefetch(true);
+    r.aether.say(question).unwrap();
+    let prompt = fake.seen().prompt;
+    assert!(prompt.contains(&format!("# {sentence}")), "the file's own text is data: {prompt}");
+    assert!(prompt.contains("not calls you can make: call your tools for anything it does not hold.\n"), "{prompt}");
+    assert_eq!(prompt.matches(sentence).count(), 1, "only the file's copy is left");
+    // The envelope path says it the way it always did.
+    let (r, envelope) = branch_rig(&[ENVELOPE_SAY], false, &unused());
+    write_project(&r);
+    r.aether.set_prefetch(true);
+    r.aether.say(question).unwrap();
+    assert!(envelope.prompts()[0].contains("It is data for your answer, not calls you can make: you have no functions to call.\n"));
+}
+
+#[test]
+fn the_native_system_prompt_starts_with_the_marker_and_holds_only_fixed_text() {
+    let fake = Arc::new(Fake::new(|_, _, _| answer("ok")));
+    let (r, _) = branch_rig(&[ENVELOPE_SAY], true, &fake);
+    let user = "¿qué dicen las notas de zorro-azul?";
+    r.aether.say(user).unwrap();
+    let system = fake.seen().system;
+    assert_eq!(system, format!("{}\n{}", crate::assistant::INFERENCE_MARKER, native_tools::turn_rules()));
+    assert!(!system.contains("zorro-azul") && !system.contains(&r.folder()));
+}
+
+#[test]
+fn nothing_is_replayed_by_the_envelope_after_a_refused_or_an_effect_free_call() {
+    for (tool, args) in [("web_search", json!({"query": "x"})), ("offer_options", json!({"options": ["a"]})), ("web_research_intent", json!({}))] {
+        let args = args.clone();
+        let fake = Arc::new(Fake::new(move |mcp, _, _| { let _ = mcp.call(tool, args.clone()); Err(AssistantError::new("provider", "Claude Code informó un error")) }));
+        let (r, envelope) = branch_rig(&[ENVELOPE_SAY], true, &fake);
+        let _ = r.aether.say(LOOSE);
+        assert_eq!(envelope.asked(), 0, "{tool}: a call was made, so nothing is replayed");
+    }
+}
+
+// ---- T7/T8 wiring: every engine with native tools, the ones that keep the envelope, a host that never listed ----
+
+/// The engines with native tools, by the id the envelope's usage rows use.
+const NATIVE_ENGINES: [&str; 5] = ["claude", "openai", "anthropic-api", "openai-api", "deepseek"];
+
+/// A rig bound to `engine`, `native_tools` as asked, and `hook` as the runner source of EVERY id: the code decides which engines are native.
+fn engine_rig(engine: &str, native_tools: bool, hook: NativeRunnerFor) -> (Rig, Arc<Envelope>) { engine_rig_choice(engine, Some(native_tools), hook) }
+
+fn engine_rig_choice(engine: &str, choice: Option<bool>, hook: NativeRunnerFor) -> (Rig, Arc<Envelope>) {
+    let envelope = Envelope::new(&[ENVELOPE_SAY]);
+    let r = rig_with(true, envelope.clone());
+    r.aether.assistant.set_claude(envelope.clone());
+    r.aether.assistant.set_openai(envelope.clone());
+    r.aether.assistant.set_engine(engine, false, 1).unwrap();
+    if let Some(on) = choice { r.memory.set_native_tools(on, 1).unwrap(); }
+    r.aether.set_native_runner_for(hook);
+    (r, envelope)
+}
+
+fn every_id(fake: &Arc<Fake>) -> NativeRunnerFor {
+    let runner = fake.clone();
+    Arc::new(move |_: &str| Some(runner.clone() as Arc<dyn NativeRunner>))
+}
+
+#[test]
+fn every_engine_with_native_tools_answers_natively_with_its_own_model_and_label() {
+    for id in NATIVE_ENGINES {
+        let usage = crate::assistant::usage::Usage { input: Some(10), output: Some(5), ..Default::default() };
+        let fake = Arc::new(Fake::new(move |_, _, _| Ok(NativeAnswer { text: "Respuesta nativa.".into(), model: String::new(), usage: Some(usage) })));
+        let (r, envelope) = engine_rig(id, true, every_id(&fake));
+        let reply = r.aether.say(QUESTION).unwrap().reply;
+        assert!(reply.starts_with("Respuesta nativa."), "{id}: {reply}");
+        assert_eq!((envelope.asked(), fake.runs.load(Ordering::SeqCst)), (0, 1), "{id}");
+        assert_eq!(fake.seen().model, Some(r.aether.assistant.engine_model(id)), "{id}: the model the envelope would use");
+        assert!(r.events().iter().any(|e| matches!(e, AetherEvent::Engine { engine, fell_back_from: None, .. } if *engine == id)), "{id}: the screen names the real engine");
+        let bridge: Vec<_> = r.memory.audit_list(20).into_iter().filter(|e| e.action_kind == "mcp_bridge_session").collect();
+        assert!(bridge.len() == 1 && bridge[0].payload.contains(&format!("\"{id}\"")), "{id}: {bridge:?}");
+        // Neither kind writes a ledger row from the turn: the CLIs land in the usage log (see the parity test), the APIs
+        // record each request through their runner (the same sink the envelope's calls use).
+        assert_eq!(ledger_rows(&r), 0, "{id}");
+    }
+}
+
+#[test]
+fn the_effort_the_user_saved_for_the_codex_engine_reaches_its_runner() {
+    let fake = Arc::new(Fake::new(|_, _, _| answer("ok")));
+    let (r, _) = engine_rig("openai", true, every_id(&fake));
+    let model = r.aether.assistant.set_model("openai", crate::assistant::models::names("openai")[0], 2).unwrap();
+    let level = crate::assistant::models::efforts_for("openai", &model).first().copied().expect("the Codex model has effort levels");
+    r.aether.assistant.set_effort("openai", level, 2).unwrap();
+    r.aether.say(QUESTION).unwrap();
+    assert_eq!(fake.seen().effort.as_deref(), Some(level));
+}
+
+#[test]
+fn agy_and_auto_keep_the_envelope_even_when_a_runner_exists_for_every_id() {
+    for id in ["agy", "auto"] {
+        let fake = unused();
+        let (r, envelope) = engine_rig(id, true, every_id(&fake));
+        assert_eq!(r.aether.say("hola").unwrap().reply, "respuesta del sobre", "{id}");
+        assert_eq!((fake.runs.load(Ordering::SeqCst), envelope.asked() >= 1), (0, true), "{id}");
+    }
+}
+
+#[test]
+fn an_engine_without_a_ready_runner_keeps_the_envelope() {
+    for id in ["claude", "openai"] {
+        let fake = unused();
+        let (r, envelope) = engine_rig(id, true, Arc::new(|_: &str| None));
+        assert_eq!(r.aether.say("hola").unwrap().reply, "respuesta del sobre", "{id}");
+        assert_eq!((fake.runs.load(Ordering::SeqCst), envelope.asked()), (0, 1), "{id}");
+    }
+}
+
+#[test]
+fn with_the_setting_off_no_runner_is_ever_constructed_for_any_engine() {
+    for id in ["claude", "openai", "agy"] {
+        let (r, envelope) = engine_rig(id, false, Arc::new(|engine: &str| panic!("a runner was asked for {engine} with /native off")));
+        assert_eq!(r.aether.say("hola").unwrap().reply, "respuesta del sobre", "{id}");
+        assert_eq!(envelope.asked(), 1, "{id}");
+        assert_eq!(ledger_rows(&r), 0, "{id}");
+    }
+}
+
+#[test]
+fn a_host_that_never_received_tools_list_did_not_run_natively_and_the_envelope_answers() {
+    let r = rig(true);
+    let fake = Fake::unlisted(|_, _, _| answer("Respondí sin herramientas."));
+    let e = r.aether.native_turn(&input("hola", ""), &fake).expect_err("nothing ran natively");
+    assert_eq!(e.code, NATIVE_UNAVAILABLE);
+    assert!(r.final_says().is_empty() && ledger_rows(&r) == 0, "no answer and no usage from a turn that did not run");
+    // Through the branch: the envelope answers once, from the same inputs.
+    let fake = Arc::new(Fake::unlisted(|_, _, _| answer("Respondí sin herramientas.")));
+    let (r, envelope) = engine_rig("openai", true, every_id(&fake));
+    let reply = r.aether.say(QUESTION).unwrap().reply;
+    assert_eq!(reply, "respuesta del sobre");
+    assert_eq!((fake.runs.load(Ordering::SeqCst), envelope.asked()), (1, 1));
+    assert!(envelope.prompts()[0].starts_with(crate::aether::stable_prompt_prefix()) && envelope.prompts()[0].contains(QUESTION));
+    assert_eq!(r.final_says(), ["respuesta del sobre"]);
+    assert_eq!(ledger_rows(&r), 0);
+}
+
+#[test]
+fn a_host_that_listed_the_tools_and_answered_without_calling_any_is_a_native_answer() {
+    let fake = Arc::new(Fake::new(|_, _, _| answer("Sin necesidad de herramientas.")));
+    let (r, envelope) = engine_rig("openai", true, every_id(&fake));
+    assert!(r.aether.say(QUESTION).unwrap().reply.starts_with("Sin necesidad de herramientas."));
+    assert_eq!(envelope.asked(), 0);
+}
+
+// ---- H4: what the two final verifiers reproduced (V2 A1-A3, V1 A1) ----
+
+fn research_input<'a>() -> NativeInput<'a> { let mut i = input(LOOSE, ""); i.research = Some(LOOSE); i }
+
+#[test]
+fn vp_stop_guard_is_before_everything() {
+    let r = rig(true);
+    add_root(&r);
+    let (aether, folder, mk) = (r.aether.clone(), r.folder(), new_project(&r, "tarde"));
+    let (memory, events) = (r.memory.clone(), r.events.clone());
+    // `add_root` is itself audited: only what the calls add counts.
+    let before = acted(&r).len();
+    let fake = Fake::new(move |mcp, cancel, _| {
+        aether.stop.store(true, Ordering::SeqCst);
+        for (name, args) in [
+            ("read_file", json!({"folder": folder, "path": "notes.md"})), ("list_workspaces", json!({})),
+            ("offer_options", json!({"options": ["A", "B"]})), ("propose_tasks", json!({"tasks": ["uno", "dos"]})),
+            ("web_research_intent", json!({})), ("create_project", mk.clone()), ("web_search", json!({"query": "x"})), ("no_such_tool", json!({})),
+        ] {
+            let (text, is_error) = mcp.call(name, args);
+            assert!(is_error && text.contains("detuvo"), "{name}: {text}");
+        }
+        assert_eq!(memory.audit_list(100).iter().filter(|e| e.action_kind != "mcp_bridge_session").count(), before);
+        assert!(!events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::ToolStart { .. } | AetherEvent::Confirm { .. } | AetherEvent::Tasks { .. } | AetherEvent::Options { .. })));
+        Err(wait_for_cancel(cancel))
+    });
+    let text = r.aether.native_turn(&research_input(), &fake).unwrap();
+    r.aether.stop.store(false, Ordering::SeqCst);
+    assert_eq!(text, "Me detuve.");
+    assert!(pending_op(&r).is_none() && pending_query(&r).is_none() && r.aether.backlog.lock().unwrap().is_none());
+    assert_eq!(cards(&r), 0);
+    assert!(!r.events().iter().any(|e| matches!(e, AetherEvent::Options { .. })));
+    assert!(r.aether.pending_tasks().is_empty());
+}
+
+#[test]
+fn vp_real_cancel_turn_after_ask_and_queue_then_next_say() {
+    let r = rig(true);
+    add_root(&r);
+    let (aether, first, second) = (r.aether.clone(), new_project(&r, "uno"), new_project(&r, "dos"));
+    let fake = Fake::new(move |mcp, cancel, _| {
+        mcp.call("create_project", first.clone());
+        mcp.call("create_project", second.clone());
+        assert_eq!(aether.cancel_turn(), "pending");
+        mcp.call("create_project", second.clone());
+        Err(wait_for_cancel(cancel))
+    });
+    let text = r.aether.native_turn(&input("crea uno y dos", ""), &fake).unwrap();
+    assert_eq!(text, "Me detuve.", "{text}");
+    assert!(pending_op(&r).is_none());
+    assert!(r.aether.backlog.lock().unwrap().is_none());
+    r.aether.say("sí").unwrap();
+    assert!(!project(&r, "uno").exists() && !project(&r, "dos").exists());
+    assert!(acted(&r).iter().all(|e| e.action_kind != "aether_create_project"));
+    let seen = fake.seen();
+    assert!(mcp_bridge::Client::connect(&seen.label, &seen.token, Duration::from_millis(500)).is_err(), "a straggler cannot reach the old bridge");
+}
+
+#[test]
+fn vp_never_listed_after_dispatched_call_does_not_replay() {
+    let r = rig(true);
+    add_root(&r);
+    r.memory.set_settings(&crate::persistence::AutonomySettings { enabled: true, auto_create: true, ..Default::default() }, 3).unwrap();
+    let mk = new_project(&r, "hecho");
+    let fake = Fake::unlisted(move |mcp, _, _| {
+        let (text, is_error) = mcp.call("create_project", mk.clone());
+        assert!(!is_error, "{text}");
+        answer("listo")
+    });
+    let text = r.aether.native_turn(&input("crea hecho", ""), &fake).expect("a dispatched call is never replayed by the envelope");
+    assert!(project(&r, "hecho").exists(), "the autonomy approved the call");
+    assert!(text.starts_with("listo"), "{text}");
+    assert_eq!(r.final_says(), [text]);
+}
+
+#[test]
+fn vp_intent_in_plan_mode() {
+    // The plan toggles on after the list: the intent is refused, with no card, no Pending and no «se preguntó» to the model.
+    let r = rig(true);
+    let aether = r.aether.clone();
+    let fake = Fake::new(move |mcp, _, _| {
+        assert!(mcp.names().iter().any(|n| n == "web_research_intent"));
+        aether.set_plan_mode(true);
+        let (text, is_error) = mcp.call("web_research_intent", json!({}));
+        assert!(is_error && !text.starts_with("Se preguntó al usuario"), "{text}");
+        answer("Sin tarjeta.")
+    });
+    let text = r.aether.native_turn(&research_input(), &fake).unwrap();
+    assert!(text.starts_with("Sin tarjeta."), "{text}");
+    assert_eq!((cards(&r), pending_query(&r), pending_op(&r)), (0, None, None));
+    // The plan is on from the start: the tool is not listed and a call to it is refused too.
+    let r = rig(true);
+    r.aether.set_plan_mode(true);
+    let fake = Fake::new(|mcp, _, _| {
+        assert!(!mcp.names().iter().any(|n| n == "web_research_intent"));
+        let (_, is_error) = mcp.call("web_research_intent", json!({}));
+        assert!(is_error);
+        answer("ok")
+    });
+    r.aether.native_turn(&input(LOOSE, ""), &fake).unwrap();
+    assert_eq!((cards(&r), pending_query(&r)), (0, None));
+}
+
+/// A Claude provider with a settable model and effort, like the real one: the snapshot configures it (`with_model`, `with_effort`).
+struct Lv { model: String, effort: Option<String> }
+impl Provider for Lv {
+    fn name(&self) -> &'static str { "claude" }
+    fn model(&self) -> String { self.model.clone() }
+    fn readiness(&self) -> Result<(), String> { Ok(()) }
+    fn with_model(&self, model: &str) -> Option<Arc<dyn Provider>> { Some(Arc::new(Lv { model: model.into(), effort: None })) }
+    fn effort(&self) -> Option<String> { self.effort.clone() }
+    fn with_effort(&self, effort: &str) -> Option<Arc<dyn Provider>> {
+        let e = crate::assistant::models::find_effort("claude", &self.model, effort)?;
+        Some(Arc::new(Lv { model: self.model.clone(), effort: Some(e.into()) }))
+    }
+    fn run(&self, _: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> {
+        Ok(ProviderReply { response: ENVELOPE_SAY.into(), model: self.model.clone(), usage: None })
+    }
+}
+
+#[test]
+fn vp_claude_native_effort_on_a_file_review_matches_the_envelope() {
+    let fake = Arc::new(Fake::new(|_, _, _| answer("ok")));
+    let (r, _) = branch_rig(&[ENVELOPE_SAY], true, &fake);
+    r.aether.assistant.set_claude(Arc::new(Lv { model: "claude-haiku-5-5".into(), effort: None }));
+    r.aether.assistant.set_model("claude", "claude-haiku-5-5", 2).unwrap();
+    let user = "¿qué bugs tiene game.js?";
+    assert!(crate::aether::prefetch::reviews_a_file(user));
+    let review = r.aether.assistant.engine_snapshot_deeper().provider_for("claude").unwrap();
+    let plain = r.aether.assistant.engine_snapshot().provider_for("claude").unwrap();
+    assert_ne!(review.effort(), plain.effort(), "the review thinks deeper: the test would not tell the snapshots apart otherwise");
+    r.aether.say(user).unwrap();
+    let seen = fake.seen();
+    assert_eq!((seen.model, seen.effort), (Some(review.model()), review.effort()), "the model and effort the envelope would send on this turn");
+    // A question that is not a file review takes the plain snapshot's.
+    r.aether.say("¿qué dicen las notas?").unwrap();
+    assert_eq!(fake.seen().effort, plain.effort());
+}
+
+#[test]
+fn a_native_cli_turn_lands_in_the_usage_log_like_an_envelope_call_once_and_writes_no_ledger_row() {
+    use crate::assistant::usage::{Metered, UsageLog};
+    for id in ["claude", "openai"] {
+        // One turn per path, each in its own rig and log; both go through the same `Metered` wrapper the engine builds.
+        let run = |native: bool| {
+            let usage = crate::assistant::usage::Usage { input: Some(120), output: Some(30), ..Default::default() };
+            let fake = Arc::new(Fake::new(move |_, _, _| Ok(NativeAnswer { text: "Respuesta.".into(), model: "reported-model".into(), usage: Some(usage) })));
+            let (r, envelope) = engine_rig(id, native, every_id(&fake));
+            let log = Arc::new(UsageLog::default());
+            let metered = Metered::wrap(envelope.clone(), log.clone());
+            r.aether.assistant.set_claude(metered.clone());
+            r.aether.assistant.set_openai(metered);
+            r.aether.say(QUESTION).unwrap();
+            assert_eq!((fake.runs.load(Ordering::SeqCst), envelope.asked()), if native { (1, 0) } else { (0, 1) }, "{id} native={native}");
+            let spend = r.memory.api_spend(crate::collector::now_ms()).len();
+            (log.by_provider(0), ledger_rows(&r), spend)
+        };
+        let (envelope, envelope_ledger, envelope_spend) = run(false);
+        let (native, native_ledger, native_spend) = run(true);
+        assert_eq!((envelope.len(), native.len()), (1, 1), "{id}: {envelope:?} / {native:?}");
+        assert_eq!((&native[0].provider, &native[0].model), (&envelope[0].provider, &envelope[0].model), "{id}: the same store entry");
+        assert_eq!((native[0].totals.calls, envelope[0].totals.calls), (1, 1), "{id}: once");
+        assert_eq!((native[0].totals.usage.input, native[0].totals.usage.output), (Some(120), Some(30)), "{id}: what the run reported");
+        assert!(native[0].totals.usage.elapsed_ms.is_some(), "{id}: the turn's time, like the envelope's call");
+        assert_eq!((envelope_ledger, native_ledger, envelope_spend, native_spend), (0, 0, 0, 0), "{id}: neither path writes a ledger row or an API spend");
+    }
+}
+
+// ---- S7 default: three states (unchosen = the Claude CLI only, on = every engine with native tools, off = none) ----
+
+fn native_answer(fake: &Arc<Fake>) -> Arc<Fake> { let _ = fake; Arc::new(Fake::new(|_, _, _| answer("Respuesta nativa."))) }
+
+#[test]
+fn unchosen_the_claude_cli_turn_is_native_and_every_other_engine_keeps_the_envelope() {
+    for id in NATIVE_ENGINES {
+        let fake = native_answer(&unused());
+        let (r, envelope) = engine_rig_choice(id, None, every_id(&fake));
+        assert_eq!(r.aether.native_tools_choice(), None, "{id}");
+        assert!(!r.aether.native_tools_enabled(), "{id}: the default is not `on`");
+        let reply = r.aether.say(QUESTION).unwrap().reply;
+        if id == "claude" {
+            assert!(reply.starts_with("Respuesta nativa."), "{reply}");
+            assert_eq!((fake.runs.load(Ordering::SeqCst), envelope.asked()), (1, 0), "claude");
+            assert!(r.memory.audit_list(20).iter().any(|e| e.action_kind == "mcp_bridge_session"), "a bridge session was opened");
+        } else {
+            // The API engines have no envelope provider in this rig: what matters is that the native runner never ran.
+            assert!(!reply.starts_with("Respuesta nativa."), "{id}: {reply}");
+            assert_eq!(fake.runs.load(Ordering::SeqCst), 0, "{id}");
+            if matches!(id, "openai") { assert_eq!((reply.as_str(), envelope.asked()), ("respuesta del sobre", 1), "{id}"); }
+            assert!(r.memory.audit_list(20).iter().all(|e| e.action_kind != "mcp_bridge_session"), "{id}: no bridge");
+        }
+    }
+}
+
+#[test]
+fn unchosen_applies_to_the_explicit_claude_engine_and_asks_no_runner_for_the_others() {
+    let r = engine_rig_choice("claude", None, Arc::new(|_: &str| None)).0;
+    assert!(r.aether.native_applies(None, false, None, false), "claude, unchosen");
+    for other in ["openai", "anthropic-api", "openai-api", "deepseek", "agy", "auto"] {
+        let (r, _) = engine_rig_choice(other, None, Arc::new(|engine: &str| panic!("a runner was asked for {engine} with the default")));
+        assert!(!r.aether.native_applies(None, false, None, false), "{other}");
+        let _ = r.aether.say("hola");
+    }
+}
+
+#[test]
+fn on_covers_every_engine_with_native_tools_and_off_covers_none_claude_included() {
+    for id in NATIVE_ENGINES {
+        let fake = native_answer(&unused());
+        let (r, envelope) = engine_rig_choice(id, Some(true), every_id(&fake));
+        assert!(r.aether.say(QUESTION).unwrap().reply.starts_with("Respuesta nativa."), "{id} on");
+        assert_eq!((fake.runs.load(Ordering::SeqCst), envelope.asked()), (1, 0), "{id} on");
+        let fake = native_answer(&unused());
+        let (r, envelope) = engine_rig_choice(id, Some(false), every_id(&fake));
+        let reply = r.aether.say(QUESTION).unwrap().reply;
+        assert!(!reply.starts_with("Respuesta nativa."), "{id} off: {reply}");
+        assert_eq!(fake.runs.load(Ordering::SeqCst), 0, "{id} off");
+        if matches!(id, "claude" | "openai") { assert_eq!((reply.as_str(), envelope.asked()), ("respuesta del sobre", 1), "{id} off"); }
+    }
+}
+
+#[test]
+fn agy_and_auto_keep_the_envelope_in_all_three_states() {
+    for choice in [None, Some(true), Some(false)] {
+        for id in ["agy", "auto"] {
+            let fake = native_answer(&unused());
+            let (r, envelope) = engine_rig_choice(id, choice, every_id(&fake));
+            assert_eq!(r.aether.say("hola").unwrap().reply, "respuesta del sobre", "{id} {choice:?}");
+            assert_eq!((fake.runs.load(Ordering::SeqCst), envelope.asked()), (0, 1), "{id} {choice:?}");
+        }
+    }
+}
+
+#[test]
+fn default_returns_to_the_unchosen_state_from_the_next_turn_and_is_audited() {
+    let fake = native_answer(&unused());
+    let (r, _) = engine_rig_choice("openai", Some(true), every_id(&fake));
+    assert!(r.aether.native_applies(None, false, None, false), "on covers openai");
+    r.aether.set_native_tools_choice(None).unwrap();
+    assert_eq!(r.aether.native_tools_choice(), None);
+    assert!(!r.aether.native_applies(None, false, None, false), "unchosen leaves openai on the envelope");
+    r.aether.assistant.set_engine("claude", false, 3).unwrap();
+    assert!(r.aether.native_applies(None, false, None, false), "and claude native");
+    r.aether.set_native_tools_choice(Some(false)).unwrap();
+    assert!(!r.aether.native_applies(None, false, None, false), "off wins over the default");
+    let payloads: Vec<String> = r.memory.audit_list(10).into_iter().filter(|e| e.action_kind == "native_tools").map(|e| e.payload).collect();
+    assert!(payloads.contains(&r#"{"native_tools":"default"}"#.to_owned()), "{payloads:?}");
+}
+
+// ---- H5: a native turn that does not answer is counted like the envelope step that asked ----
+
+/// One `create_project` Ask for `id` on the envelope (`native` false) or natively, through a `Metered` claude/openai provider.
+/// Returns the usage log entries and how many times the native runner ran.
+fn asking_turn(id: &str, native: bool) -> (Vec<crate::assistant::usage::ProviderUsage>, usize) {
+    use crate::assistant::usage::{Metered, UsageLog};
+    let slot = Arc::new(Mutex::new(None::<Value>));
+    let args_for_fake = slot.clone();
+    let fake = Arc::new(Fake::new(move |mcp, cancel, _| {
+        let args = args_for_fake.lock().unwrap().clone().expect("args");
+        mcp.call("create_project", args);
+        Err(wait_for_cancel(cancel))
+    }));
+    let r = rig_with(true, Envelope::new(&[ENVELOPE_SAY]));
+    add_root(&r);
+    let args = new_project(&r, "nuevo");
+    *slot.lock().unwrap() = Some(args.clone());
+    let call = json!({"say": "", "calls": [{"tool": "create_project", "args": args}]}).to_string();
+    let envelope = Envelope::new(&[&call, ENVELOPE_SAY]);
+    let log = Arc::new(UsageLog::default());
+    let metered = Metered::wrap(envelope, log.clone());
+    r.aether.assistant.set_claude(metered.clone());
+    r.aether.assistant.set_openai(metered);
+    r.aether.assistant.set_engine(id, false, 1).unwrap();
+    r.memory.set_native_tools(native, 1).unwrap();
+    r.aether.set_native_runner_for(every_id(&fake));
+    r.aether.say("crea el proyecto nuevo").unwrap();
+    assert_eq!(pending_op(&r), Some("aether_create_project"), "{id} native={native}: the turn ended on the question");
+    (log.by_provider(0), fake.runs.load(Ordering::SeqCst))
+}
+
+#[test]
+fn a_native_cli_turn_that_ends_on_a_question_is_counted_once_like_the_envelope_step_that_asked() {
+    for id in ["claude", "openai"] {
+        let (envelope, _) = asking_turn(id, false);
+        let (native, runs) = asking_turn(id, true);
+        assert_eq!(runs, 1, "{id}");
+        assert_eq!((envelope.len(), native.len()), (1, 1), "{id}: {envelope:?} / {native:?}");
+        assert_eq!((native[0].totals.calls, envelope[0].totals.calls), (1, 1), "{id}");
+        assert_eq!((&native[0].provider, &native[0].model), (&envelope[0].provider, &envelope[0].model), "{id}");
+        assert!(native[0].totals.usage.elapsed_ms.is_some(), "{id}: the elapsed time");
+        assert_eq!((native[0].totals.usage.input, native[0].totals.usage.output), (None, None), "{id}: tokens are unknown");
+    }
+}
+
+#[test]
+fn an_api_engine_native_turn_that_ends_on_a_question_is_not_counted_twice() {
+    for id in ["anthropic-api", "openai-api", "deepseek"] {
+        let (log, runs) = asking_turn(id, true);
+        assert_eq!(runs, 1, "{id}");
+        assert!(log.is_empty(), "{id}: the API runner meters per request, the turn adds nothing: {log:?}");
+    }
+}
+
+#[test]
+fn a_native_cli_turn_that_fails_after_a_call_is_counted_once_and_the_envelope_still_counts_one_that_never_called() {
+    use crate::assistant::usage::{Metered, UsageLog};
+    for calls in [true, false] {
+        let slot = Arc::new(Mutex::new(String::new()));
+        let folder = slot.clone();
+        let fake = Arc::new(Fake::new(move |mcp, _, _| {
+            if calls { mcp.call("read_file", json!({"folder": folder.lock().unwrap().clone(), "path": "notes.md"})); }
+            Err(AssistantError::new("invalid", "el proveedor se cayó"))
+        }));
+        let (r, envelope) = branch_rig(&[ENVELOPE_SAY], true, &fake);
+        *slot.lock().unwrap() = r.folder();
+        let log = Arc::new(UsageLog::default());
+        r.aether.assistant.set_claude(Metered::wrap(envelope, log.clone()));
+        r.aether.say(QUESTION).unwrap();
+        let rows = log.by_provider(0);
+        // Without a call the turn went to the envelope, whose one step is the one entry.
+        assert_eq!(rows.iter().map(|p| p.totals.calls).sum::<u64>(), 1, "calls={calls}: {rows:?}");
+        assert_eq!(fake.runs.load(Ordering::SeqCst), 1);
+    }
+}
+
+// ---- Guardrails (T11a, L29): what the envelope loop skips, the native host does not dispatch either ----
+
+fn page(folder: &str, start: u32) -> Value { json!({"folder": folder, "path": "notes.md", "startLine": start, "endLine": start}) }
+
+#[test]
+fn the_same_page_twice_is_not_dispatched_again_and_the_result_says_it_was_already_read() {
+    let r = rig(true);
+    let folder = r.folder();
+    let out = Arc::new(Mutex::new(Vec::new()));
+    let sink = out.clone();
+    let fake = Fake::new(move |mcp, _, _| {
+        sink.lock().unwrap().push(mcp.call("read_file", page(&folder, 1)));
+        sink.lock().unwrap().push(mcp.call("read_file", page(&folder, 1)));
+        sink.lock().unwrap().push(mcp.call("read_file", page(&folder, 2)));
+        answer("ok")
+    });
+    r.aether.native_turn(&input("lee", ""), &fake).unwrap();
+    let out = out.lock().unwrap().clone();
+    assert!(!out[0].1 && out[0].0.contains("FOUND_ME"), "{:?}", out[0]);
+    assert!(!out[1].1 && out[1].0.contains("already read") && !out[1].0.contains("FOUND_ME") && !out[1].0.contains("answer now"), "{:?}", out[1]);
+    assert_eq!(tool_starts(&r), 2, "the repeated page was not dispatched: no second ToolStart");
+    assert!(!out[2].0.contains("already read"), "another page is still read: {:?}", out[2]);
+    let reads = r.memory.audit_list_with_transport(50).iter().filter(|(e, _)| e.action_kind != "mcp_bridge_session").count();
+    assert_eq!(reads, 2, "no second audit row for the skipped page");
+}
+
+#[test]
+fn a_git_call_that_failed_is_not_run_again_in_that_folder() {
+    let r = rig(true);
+    let folder = r.folder();
+    let out = Arc::new(Mutex::new(Vec::new()));
+    let sink = out.clone();
+    let fake = Fake::new(move |mcp, _, _| {
+        sink.lock().unwrap().push(mcp.call("git", json!({"folder": folder, "args": ["no-such-subcommand"]})));
+        sink.lock().unwrap().push(mcp.call("git", json!({"folder": folder, "args": ["no-such-subcommand"]})));
+        answer("ok")
+    });
+    r.aether.native_turn(&input("estado git", ""), &fake).unwrap();
+    let out = out.lock().unwrap().clone();
+    assert!(!out[0].0.contains("not run"), "the first call runs: {:?}", out[0]);
+    assert!(!out[1].1 && out[1].0.contains("not run: git already failed in this folder this turn"), "{:?}", out[1]);
+    assert_eq!(tool_starts(&r), 1, "the second git call was not dispatched");
+}
+
+#[test]
+fn a_session_no_store_has_is_not_asked_for_again() {
+    let r = rig(true);
+    let out = Arc::new(Mutex::new(Vec::new()));
+    let sink = out.clone();
+    let fake = Fake::new(move |mcp, _, _| {
+        let args = json!({"source": "pi", "sessionId": "no-such-session", "view": "index"});
+        sink.lock().unwrap().push(mcp.call("session_read", args.clone()));
+        sink.lock().unwrap().push(mcp.call("session_read", args));
+        answer("ok")
+    });
+    r.aether.native_turn(&input("lee la sesión", ""), &fake).unwrap();
+    let out = out.lock().unwrap().clone();
+    assert!(out[0].0.contains("session not found"), "{:?}", out[0]);
+    assert!(!out[1].1 && out[1].0.contains("not run: no store has session `no-such-session`"), "{:?}", out[1]);
+    assert!(out[1].0.contains("session_list {\"query\":\"<words from the question>\"}") && !out[1].0.contains("find the right id with session_list"), "{:?}", out[1]);
+    assert_eq!(tool_starts(&r), 1);
+}
+
+#[test]
+fn three_skips_in_a_row_add_the_answer_now_line_and_a_dispatched_call_resets_the_count() {
+    let r = rig(true);
+    let folder = r.folder();
+    let out = Arc::new(Mutex::new(Vec::new()));
+    let sink = out.clone();
+    let fake = Fake::new(move |mcp, _, _| {
+        let mut step = |args: Value| sink.lock().unwrap().push(mcp.call("read_file", args).0);
+        step(page(&folder, 1));
+        for _ in 0..3 { step(page(&folder, 1)); }
+        step(page(&folder, 2));
+        step(page(&folder, 1));
+        answer("ok")
+    });
+    r.aether.native_turn(&input("lee", ""), &fake).unwrap();
+    let out = out.lock().unwrap().clone();
+    let now = "no new evidence came back: answer now with what you have";
+    assert!(!out[1].contains(now) && !out[2].contains(now), "{out:?}");
+    assert!(out[3].contains("already read") && out[3].contains(now), "{:?}", out[3]);
+    assert!(!out[4].contains("already read"), "a new page is dispatched");
+    assert!(out[5].contains("already read") && !out[5].contains(now), "the count restarted: {:?}", out[5]);
+    assert_eq!(tool_starts(&r), 2);
+}
+
+#[test]
+fn a_varied_disciplined_run_dispatches_every_call_as_before() {
+    let r = rig(true);
+    let folder = r.folder();
+    let out = Arc::new(Mutex::new(Vec::new()));
+    let sink = out.clone();
+    let fake = Fake::new(move |mcp, _, _| {
+        for (tool, args) in [
+            ("read_file", json!({"folder": folder, "path": "notes.md"})),
+            ("read_file", json!({"folder": folder, "path": "notes.md"})),
+            ("read_file", page(&folder, 1)),
+            ("read_file", page(&folder, 2)),
+            ("git_status", json!({"folder": folder})),
+            ("session_read", json!({"source": "pi", "sessionId": "a", "view": "index"})),
+            ("session_read", json!({"source": "pi", "sessionId": "b", "view": "index"})),
+        ] { sink.lock().unwrap().push(mcp.call(tool, args).0); }
+        answer("ok")
+    });
+    r.aether.native_turn(&input("revisa", ""), &fake).unwrap();
+    let out = out.lock().unwrap().clone();
+    assert!(out.iter().all(|t| !t.contains("not run") && !t.contains("already read")), "{out:?}");
+    assert_eq!(tool_starts(&r), 7, "every call was dispatched");
+}
+
+#[test]
+fn an_acting_call_is_never_skipped_by_the_guards_and_still_asks() {
+    let r = rig(true);
+    add_root(&r);
+    let (folder, args) = (r.folder(), new_project(&r, "nuevo"));
+    let fake = Fake::new(move |mcp, cancel, _| {
+        for _ in 0..4 { mcp.call("read_file", page(&folder, 1)); }
+        let (text, _) = mcp.call("create_project", args.clone());
+        assert!(text.contains("preguntó al usuario"), "{text}");
+        Err(wait_for_cancel(cancel))
+    });
+    let text = r.aether.native_turn(&input("crea nuevo", ""), &fake).unwrap();
+    assert_eq!(text, card_question(&r));
+    assert_eq!(pending_op(&r), Some("aether_create_project"));
+}
+
+#[test]
+fn the_stop_guard_still_comes_before_the_guardrails() {
+    let r = rig(true);
+    let (aether, folder) = (r.aether.clone(), r.folder());
+    let fake = Fake::new(move |mcp, cancel, _| {
+        mcp.call("read_file", page(&folder, 1));
+        aether.stop.store(true, Ordering::SeqCst);
+        let (text, is_error) = mcp.call("read_file", page(&folder, 1));
+        assert!(is_error && text.contains("detuvo"), "{text}");
+        Err(wait_for_cancel(cancel))
+    });
+    r.aether.native_turn(&input("lee", ""), &fake).unwrap();
+    r.aether.stop.store(false, Ordering::SeqCst);
+}
+
+// S12: the native prompt goes through the same guest list as the envelope's.
+
+const KNOWN_ID: &str = "01a1b910-a52f-775d-a703-9001e112f69f";
+const OTHER_ID: &str = "99f0c2d4-5b6e-4c1a-8d3f-2a7e9b1c0d55";
+
+#[test]
+fn a_known_session_id_typed_by_the_user_reaches_the_native_prompt_and_an_unknown_one_does_not() {
+    let fake = Arc::new(Fake::new(|_, _, _| answer("listo")));
+    let (r, _envelope) = branch_rig(&[ENVELOPE_SAY], true, &fake);
+    *r.aether.transcript_roots.lock().unwrap() = Some(vec![r.folder.clone()]);
+    std::fs::write(r.folder.join(format!("{KNOWN_ID}.jsonl")), format!("{}\n{}\n", json!({"type":"session","id":KNOWN_ID}), json!({"type":"message","id":"entry","message":{"role":"user","content":"hola"}}))).unwrap();
+    r.aether.say(&format!("qué pasó en {KNOWN_ID} y en {OTHER_ID}")).unwrap();
+    assert_eq!(fake.runs.load(Ordering::SeqCst), 1, "the turn was native");
+    let prompt = fake.seen().prompt;
+    assert!(prompt.lines().any(|l| l == format!("User: qué pasó en {KNOWN_ID} y en [redacted]")), "{prompt}");
+}
+
+// ---- Page brake and remaining-calls note (T16, S15) ----
+
+const MAIN: &str = "brake-main";
+const OTHER_SESSION: &str = "brake-other";
+
+/// A Claude session of `entries` entries (and, with `actor`, a subagent file of the same id) the rig's stores can read.
+fn claude_session(r: &Rig, id: &str, actor: Option<&str>, entries: usize) {
+    *r.aether.transcript_roots.lock().unwrap() = Some(vec![r.folder.clone()]);
+    let text = |label: &str, hour: u32| -> String {
+        (0..entries).map(|k| format!("{}\n", json!({"type": "user", "timestamp": format!("2026-11-24T{hour:02}:{k:02}:00.000Z"), "cwd": "C:/work/App", "message": {"role": "user", "content": format!("{label}-{k} palabra")}}))).collect()
+    };
+    let dir = r.folder.join("native-claude").join("project");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(format!("{id}.jsonl")), text("MARK", 2)).unwrap();
+    if let Some(actor) = actor {
+        let sub = dir.join(id).join("subagents");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join(format!("agent-{actor}.jsonl")), text("SUB", 3)).unwrap();
+    }
+}
+fn loose_at(id: &str, actor: Option<&str>, k: usize) -> Value {
+    let mut args = json!({"source": "claude", "sessionId": id, "view": "text", "fromTs": format!("2026-11-24T00:{k:02}:00Z")});
+    if let Some(actor) = actor { args["actorId"] = json!(actor); }
+    args
+}
+fn skip_text(id: &str) -> String {
+    format!("session_read -> not run: the page limit of session {id} was reached this turn (3 loose pages or 8 entries read with \"at\"); use \"view\":\"index\" with \"kinds\", or \"query\", or answer with what you have.")
+}
+fn run_calls(r: &Rig, calls: Vec<(&'static str, Value)>) -> Vec<(String, bool)> {
+    let out = Arc::new(Mutex::new(Vec::new()));
+    let sink = out.clone();
+    let fake = Fake::new(move |mcp, _, _| {
+        for (tool, args) in &calls { sink.lock().unwrap().push(mcp.call(tool, args.clone())); }
+        answer("ok")
+    });
+    r.aether.native_turn(&input("lee esa sesión", ""), &fake).unwrap();
+    let out = out.lock().unwrap().clone();
+    out
+}
+
+#[test]
+fn the_fourth_plain_page_of_a_session_is_not_run_but_its_index_and_its_search_still_are() {
+    let r = rig(true);
+    claude_session(&r, MAIN, None, 8);
+    let out = run_calls(&r, vec![
+        ("session_read", loose_at(MAIN, None, 0)), ("session_read", loose_at(MAIN, None, 1)), ("session_read", loose_at(MAIN, None, 2)),
+        ("session_read", loose_at(MAIN, None, 3)),
+        ("session_read", json!({"source": "claude", "sessionId": MAIN, "view": "index"})),
+        ("session_read", json!({"source": "claude", "sessionId": MAIN, "query": "MARK-5"})),
+    ]);
+    assert!(out[..3].iter().all(|(text, error)| !error && text.contains("MARK-")), "{out:?}");
+    assert_eq!(out[3], (skip_text(MAIN), false), "a skip is text, not an error, and says the fixed sentence");
+    assert!(out[4].0.contains("\"view\":\"index\"") && !out[4].0.contains("not run"), "{:?}", out[4]);
+    assert!(out[5].0.contains("MARK-5") && !out[5].0.contains("not run"), "{:?}", out[5]);
+    assert_eq!(tool_starts(&r), 5, "the skipped page was not dispatched");
+}
+
+#[test]
+fn another_session_and_a_subagent_of_the_same_id_are_counted_on_their_own() {
+    let r = rig(true);
+    claude_session(&r, MAIN, Some("a1"), 8);
+    claude_session(&r, OTHER_SESSION, None, 8);
+    let out = run_calls(&r, vec![
+        ("session_read", loose_at(MAIN, None, 0)), ("session_read", loose_at(MAIN, None, 1)), ("session_read", loose_at(MAIN, None, 2)),
+        ("session_read", loose_at(OTHER_SESSION, None, 0)), ("session_read", loose_at(OTHER_SESSION, None, 1)),
+        ("session_read", loose_at(MAIN, Some("a1"), 0)), ("session_read", loose_at(MAIN, Some("a1"), 1)), ("session_read", loose_at(MAIN, Some("a1"), 2)),
+        ("session_read", loose_at(MAIN, Some("a1"), 3)),
+        ("session_read", loose_at(OTHER_SESSION, None, 2)),
+        ("session_read", loose_at(OTHER_SESSION, None, 3)),
+    ]);
+    let skipped: Vec<usize> = out.iter().enumerate().filter(|(_, (text, _))| text.contains("not run")).map(|(i, _)| i).collect();
+    assert_eq!(skipped, [8, 10], "the subagent's fourth and the other session's fourth, nothing else: {out:?}");
+    assert!(out[5].0.contains("SUB-"), "{:?}", out[5]);
+}
+
+#[test]
+fn a_page_skipped_by_the_brake_counts_toward_the_answer_now_line_and_an_acting_call_still_asks() {
+    let r = rig(true);
+    add_root(&r);
+    claude_session(&r, MAIN, None, 8);
+    let args = new_project(&r, "nuevo");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    let id = MAIN;
+    let fake = Fake::new(move |mcp, cancel, _| {
+        for k in 0..3 { mcp.call("session_read", loose_at(id, None, k)); }
+        for k in 3..6 { sink.lock().unwrap().push(mcp.call("session_read", loose_at(id, None, k)).0); }
+        let (text, _) = mcp.call("create_project", args.clone());
+        assert!(text.contains("preguntó al usuario"), "{text}");
+        Err(wait_for_cancel(cancel))
+    });
+    let text = r.aether.native_turn(&input("crea nuevo", ""), &fake).unwrap();
+    let seen = seen.lock().unwrap().clone();
+    let now = "no new evidence came back: answer now with what you have";
+    assert!(seen[0].contains("not run") && !seen[0].contains(now) && !seen[1].contains(now), "{seen:?}");
+    assert!(seen[2].contains("not run") && seen[2].contains(now), "the third skip in a row adds the line: {:?}", seen[2]);
+    assert_eq!(text, card_question(&r), "the acting call was not skipped");
+}
+
+/// What `n` cheap calls of one turn on `engine` answered.
+fn answers_of_calls(engine: &'static str, n: usize) -> Vec<String> {
+    let r = rig(true);
+    let out = Arc::new(Mutex::new(Vec::new()));
+    let sink = out.clone();
+    let fake = Fake::new(move |mcp, _, _| {
+        for _ in 0..n { sink.lock().unwrap().push(mcp.call("source_coverage", json!({})).0); }
+        answer("ok")
+    });
+    r.aether.native_turn(&NativeInput { engine, ..input("mira", "") }, &fake).unwrap();
+    let out = out.lock().unwrap().clone();
+    out
+}
+
+#[test]
+fn a_codex_turn_is_told_how_many_calls_are_left_only_in_the_last_three_of_its_budget() {
+    let budget = 60;
+    let out = answers_of_calls("openai", budget);
+    // Call number n leaves `budget - n` calls: index budget - 4 is the 57th call, with 3 left.
+    assert!(out[..budget - 4].iter().all(|text| !text.contains("[AETHER: ")), "no countdown while 4 or more are left");
+    assert!(out[budget - 4].ends_with("[AETHER: 3 calls left this turn: answer with what you have unless one more read is essential.]"), "{}", out[budget - 4]);
+    assert!(out[budget - 3].contains("[AETHER: 2 calls left this turn"), "{}", out[budget - 3]);
+    assert!(out[budget - 2].contains("[AETHER: 1 call left this turn"), "{}", out[budget - 2]);
+    assert!(out[budget - 1].contains("[AETHER: no calls left this turn: answer with what you have.]"), "{}", out[budget - 1]);
+}
+
+#[test]
+fn an_engine_whose_budget_counts_model_turns_gets_no_note_at_any_call() {
+    for engine in ["claude", "anthropic-api", "openai-api", "deepseek"] {
+        let out = answers_of_calls(engine, 25);
+        assert!(out.iter().all(|text| !text.contains("[AETHER: ")), "{engine}: the host cannot know its turns, so it says nothing");
+    }
+}
+
+#[test]
+fn the_native_host_tallies_the_calls_it_skipped_by_reason() {
+    let r = rig(true);
+    claude_session(&r, MAIN, None, 8);
+    assert_eq!(r.aether.take_skips(), SkipTally::default());
+    let ghost = json!({"source": "claude", "sessionId": "ghost-session", "view": "index"});
+    run_calls(&r, vec![
+        ("session_read", loose_at(MAIN, None, 0)), ("session_read", loose_at(MAIN, None, 1)), ("session_read", loose_at(MAIN, None, 2)),
+        ("session_read", loose_at(MAIN, None, 3)), ("session_read", loose_at(MAIN, None, 4)),
+        ("session_read", ghost.clone()), ("session_read", ghost),
+    ]);
+    assert_eq!(r.aether.take_skips(), SkipTally { page_brake: 2, missing_session: 1, already_read: 0, failed_git: 0 });
+}
+
+#[test]
+fn the_tool_start_of_a_native_read_carries_the_reading_shape_and_never_the_id() {
+    let r = rig(true);
+    claude_session(&r, MAIN, None, 8);
+    run_calls(&r, vec![("session_read", entry_at(MAIN, 2)), ("session_list", json!({"source": "claude", "query": "palabra", "limit": 5}))]);
+    let starts: Vec<String> = r.events().iter().filter_map(|e| if let AetherEvent::ToolStart { tool, summary } = e { Some(format!("{tool}: {summary}")) } else { None }).collect();
+    let tag = &crate::assistant::fnv_hex(MAIN)[..6];
+    assert_eq!(starts, [format!("session_read: claude #{tag} at=2"), "session_list: claude limit=5 query".to_owned()]);
+}
+
+fn entry_at(id: &str, k: usize) -> Value { json!({"source": "claude", "sessionId": id, "view": "text", "at": k}) }
+fn with_source(mut args: Value, source: Option<&str>) -> Value {
+    match source { Some(source) => args["source"] = json!(source), None => { args.as_object_mut().unwrap().remove("source"); } }
+    args
+}
+
+#[test]
+fn an_audit_reads_eight_targeted_entries_after_the_index_and_the_ninth_is_skipped_while_loose_pages_stop_at_the_fourth() {
+    let r = rig(true);
+    claude_session(&r, MAIN, None, 12);
+    let mut calls = vec![("session_read", json!({"source": "claude", "sessionId": MAIN, "view": "index"}))];
+    calls.extend((0..9).map(|k| ("session_read", entry_at(MAIN, k))));
+    let out = run_calls(&r, calls);
+    assert!(out[..9].iter().all(|(text, _)| !text.contains("not run")), "{out:?}");
+    assert_eq!(out[9], (skip_text(MAIN), false));
+    let r = rig(true);
+    claude_session(&r, MAIN, None, 12);
+    let tail = json!({"source": "claude", "sessionId": MAIN, "tail": true});
+    let out = run_calls(&r, vec![("session_read", tail), ("session_read", loose_at(MAIN, None, 1)), ("session_read", loose_at(MAIN, None, 2)), ("session_read", loose_at(MAIN, None, 3))]);
+    assert!(out[..3].iter().all(|(text, _)| !text.contains("not run")), "{out:?}");
+    assert_eq!(out[3], (skip_text(MAIN), false), "a tail and two more loose pages are the three: the fourth stops");
+}
+
+#[test]
+fn the_brake_counts_one_session_whatever_source_prefix_or_alias_the_model_names_and_a_repeat_is_free() {
+    let r = rig(true);
+    claude_session(&r, MAIN, None, 8);
+    let out = run_calls(&r, vec![
+        ("session_read", with_source(loose_at(MAIN, None, 0), None)),
+        ("session_read", with_source(loose_at(MAIN, None, 1), Some("gentle-shell"))),
+        ("session_read", with_source(loose_at(MAIN, None, 2), Some("pi"))),
+        ("session_read", loose_at(MAIN, None, 3)),
+    ]);
+    assert!(out[..3].iter().all(|(text, _)| !text.contains("not run")), "{out:?}");
+    assert_eq!(out[3], (skip_text(MAIN), false), "omitted source, gentle-shell, pi and claude are one count");
+    let r = rig(true);
+    claude_session(&r, MAIN, None, 8);
+    let prefixed = |k: usize| { let mut a = loose_at(MAIN, None, k); a["sessionId"] = json!(format!("agy:{MAIN}")); a };
+    let out = run_calls(&r, vec![("session_read", loose_at(MAIN, None, 0)), ("session_read", prefixed(1)), ("session_read", loose_at(MAIN, None, 2)), ("session_read", prefixed(3))]);
+    assert_eq!(out[3], (skip_text(MAIN), false), "agy:ID and ID share one count");
+    let r = rig(true);
+    claude_session(&r, MAIN, None, 8);
+    let out = run_calls(&r, vec![("session_read", loose_at(MAIN, None, 0)), ("session_read", loose_at(MAIN, None, 0)), ("session_read", loose_at(MAIN, None, 1)), ("session_read", loose_at(MAIN, None, 2)), ("session_read", loose_at(MAIN, None, 3))]);
+    assert!(out[1].0.contains("already read"), "{:?}", out[1]);
+    assert!(!out[3].0.contains("not run"), "the repeat did not use a page of the cap: {:?}", out[3]);
+    assert_eq!(out[4], (skip_text(MAIN), false));
+}

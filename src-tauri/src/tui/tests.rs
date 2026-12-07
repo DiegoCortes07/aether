@@ -3047,7 +3047,7 @@ fn enter_on_agy_then_its_default_model_and_on_deepseek_saves_one_audited_row_eac
     let (_dir, db, panel) = key_chat(&Arc::new(FakeStore::default()));
     let frame = run_chat(panel, events);
     assert_eq!(engine_rows(&db), ("agy".into(), 1));
-    assert!(frame.contains("Proveedor: agy") && header_row(&frame).contains("agy · gemini-3.8-flash-low"), "the result is on screen in that redraw\n{frame}");
+    assert!(frame.contains("Proveedor: agy") && header_row(&frame).contains("agy · gemini-4-hydrogen-medium"), "the result is on screen in that redraw\n{frame}");
 
     let (_dir, db, panel) = key_chat(&Arc::new(FakeStore::default()));
     let mut events = pick_row(3);
@@ -3808,7 +3808,7 @@ fn model_m_and_provider_without_arguments_open_the_same_provider_step() {
 
 #[test]
 fn enter_on_a_provider_closes_step_one_and_opens_that_providers_models_saving_nothing() {
-    for (engine, first, last) in [("agy", "Gemini 3.8 Flash (Low)", "gpt-oss-120b-medium"), ("claude", "Claude Sonnet 5.5", "claude-haiku-5-5"), ("openai", "Predeterminado de Codex", "gpt-5.6-luna"), ("deepseek", "DeepSeek V4.1 Flash", "deepseek-v4-pro")] {
+    for (engine, first, last) in [("agy", "Gemini 4 Hydrogen (Low)", "claude-sonnet-5-5-high"), ("claude", "Claude Sonnet 5.5", "claude-haiku-5-5"), ("openai", "Predeterminado de Codex", "gpt-5.6-luna"), ("deepseek", "DeepSeek V4.1 Flash", "deepseek-v4-pro")] {
         let (_d, db, panel) = key_chat(&Arc::new(FakeStore::default()));
         let frame = run_chat(panel, open_models_of(engine));
         assert!(frame.contains(first) && frame.contains(last), "{engine}: every model is listed\n{frame}");
@@ -3825,9 +3825,9 @@ fn enter_in_the_model_step_saves_provider_and_model_together_closes_and_shows_bo
     events.extend([press(KeyCode::Char('j')), press(KeyCode::Char('j')), press(KeyCode::Enter)]);
     let frame = run_chat(panel, events);
     let (engine, models, audits) = stored_pair(&db);
-    assert_eq!((engine.as_str(), models.get("agy").map(String::as_str), audits), ("agy", Some("gemini-3.8-flash-high"), 1), "one audited change");
+    assert_eq!((engine.as_str(), models.get("agy").map(String::as_str), audits), ("agy", Some("gemini-4-hydrogen-high"), 1), "one audited change");
     assert!(!frame.contains("Enter guarda") && !frame.contains("Selección actual"), "the picker closed\n{frame}");
-    assert!(header_row(&frame).contains("✦ AETHER · agy · gemini-3.8-flash-high"), "{frame}");
+    assert!(header_row(&frame).contains("✦ AETHER · agy · gemini-4-hydrogen-high"), "{frame}");
     assert!(frame.contains("Proveedor: agy") && frame.contains("próximo turno"), "the note and the header agree in the same redraw\n{frame}");
 }
 
@@ -4076,9 +4076,9 @@ fn esc_closes_the_effort_picker_saving_nothing_and_never_returns_to_the_provider
 
 #[test]
 fn a_model_without_efforts_and_a_chat_that_does_not_exist_open_no_picker_and_answer_in_the_chat() {
-    let run = effort_run(&["provider agy", "model gemini-pro-orchestrator-g1-pro"], command("effort"));
+    let run = effort_run(&["provider agy", "model gemini-pro-orchestrator-neon"], command("effort"));
     the_modal_is_closed(&run.frame);
-    assert!(aether_note(&run.frame).contains("Orchestrator (Argon): este modelo no tiene niveles de esfuerzo."), "{}", run.frame);
+    assert!(aether_note(&run.frame).contains("Orchestrator (Neon): este modelo no tiene niveles de esfuerzo."), "{}", run.frame);
     assert!(run.efforts.is_empty());
     let text = bare_chat_screen(command("effort"));
     the_modal_is_closed(&text);

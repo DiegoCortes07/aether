@@ -13,6 +13,7 @@ pub mod usage;
 pub mod pricing;
 pub(crate) mod api;
 pub(crate) mod availability;
+pub(crate) mod native_api;
 use crate::model::{AgentEvent, Kind, Status as EventStatus};
 use crate::store::EventStore;
 use serde::{Deserialize, Serialize};
@@ -48,10 +49,48 @@ pub(crate) const LIVE_WINDOW_MS: u64 = 2 * 60 * 60 * 1000;
 // Errors, limits, requests
 // ---------------------------------------------------------------------------------------------
 
+/// The call a model made as a native function: the same request as an envelope entry. Kept only to be run through the
+/// engine's own gate; `Debug` shows the tool and never the arguments.
+#[derive(Clone, PartialEq, Eq)]
+pub struct NativeCall { pub tool: String, pub args: serde_json::Value }
+impl std::fmt::Debug for NativeCall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "NativeCall({})", self.tool) }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct AssistantError { pub code: &'static str, pub message: String }
+pub struct AssistantError {
+    pub code: &'static str,
+    pub message: String,
+    /// What the trace and the logs may keep and the user never sees (the tool a model tried: name and kind only).
+    #[serde(skip)]
+    pub detail: Option<String>,
+    /// With a `tool_use`: the call itself, when the provider could read it (see `NativeCall`).
+    #[serde(skip)]
+    pub call: Option<NativeCall>,
+}
 impl AssistantError {
-    pub fn new(code: &'static str, message: impl Into<String>) -> Self { Self { code, message: message.into() } }
+    pub fn new(code: &'static str, message: impl Into<String>) -> Self { Self { code, message: message.into(), detail: None, call: None } }
+
+    /// A provider dropped a turn because the model reached for a native tool of its own. `name` and `kind` are already
+    /// cleaned by the provider and kept in `detail` as `tool=<name> kind=<kind>`, never arguments or content;
+    /// `message` stays the same fixed sentence.
+    pub fn tool_use(message: &str, name: &str, kind: &str) -> Self {
+        let detail = [("tool", name), ("kind", kind)].into_iter().filter(|(_, v)| !v.is_empty()).map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" ");
+        Self { code: "tool_use", message: message.to_owned(), detail: Some(detail).filter(|d| !d.is_empty()), call: None }
+    }
+
+    /// A `tool_use` that also carries the call the model made.
+    pub fn with_call(mut self, tool: &str, args: serde_json::Value) -> Self {
+        self.call = Some(NativeCall { tool: tool.to_owned(), args });
+        self
+    }
+
+    /// The tool a `tool_use` error names, if it did.
+    pub fn native_tool(&self) -> Option<&str> {
+        if self.code != "tool_use" { return None; }
+        let rest = self.detail.as_deref()?.strip_prefix("tool=")?;
+        Some(rest.split(' ').next().unwrap_or(rest)).filter(|n| !n.is_empty() && *n != "unknown")
+    }
 }
 
 /// Configurable bounds for one provider run.
@@ -159,8 +198,10 @@ fn sensitive_key(key: &str) -> bool {
     SENSITIVE_KEYS.iter().any(|w| k.contains(&w.replace('-', "_"))) || k.ends_with("_key")
 }
 
+fn has_secret_prefix(token: &str) -> bool { SECRET_PREFIXES.iter().any(|(p, min)| token.starts_with(p) && token.len() >= *min) }
+
 fn looks_secret(token: &str) -> bool {
-    if SECRET_PREFIXES.iter().any(|(p, min)| token.starts_with(p) && token.len() >= *min) { return true; }
+    if has_secret_prefix(token) { return true; }
     let all = |extra: &[char]| token.chars().all(|c| c.is_ascii_alphanumeric() || extra.contains(&c));
     let has = |f: fn(&char) -> bool| token.chars().any(|c| f(&c));
     // Hash-like tokens, and AWS-style secrets (mixed case, digits, may contain '/' and '+').
@@ -211,7 +252,10 @@ fn mask_userinfo(text: &str) -> String {
     out
 }
 
-fn redact_token(tok: &str, sep_follows: bool, mask_next: &mut bool) -> String {
+/// A value is masked by a known credential format always, and by its shape unless `kept` (the caller vouched for the token).
+fn masks(value: &str, kept: bool) -> bool { has_secret_prefix(value) || (looks_secret(value) && !kept) }
+
+fn redact_token(tok: &str, sep_follows: bool, mask_next: &mut bool, keep: &dyn Fn(&str) -> bool) -> String {
     let lower = tok.to_ascii_lowercase();
     // `=`, `:`, `==`, `!=`: the operator between a name and its value, never masked itself.
     let only_sep = tok.chars().all(|c| matches!(c, ':' | '=' | '!')) && tok.chars().any(|c| c != '!');
@@ -233,11 +277,12 @@ fn redact_token(tok: &str, sep_follows: bool, mask_next: &mut bool) -> String {
             if value.is_empty() { *mask_next = true; return tok.into(); }
             return format!("{}{REDACTED}", &tok[..=i]);
         }
-        if looks_secret(value) { return format!("{}{REDACTED}", &tok[..=i]); }
+        // `source:id` (`pi:<id>`): `keep` judges the whole token, so only the forms it names pass; `key=<id>` does not.
+        if masks(value, keep(tok)) { return format!("{}{REDACTED}", &tok[..=i]); }
     }
     // A sensitive word counts as a key when a separator follows it (`"password": x`, `KEY = x`) or it is a flag (`--password x`).
     if sensitive_key(tok) && (sep_follows || tok.starts_with('-')) { *mask_next = true; return tok.into(); }
-    if looks_secret(tok) { REDACTED.into() } else { tok.into() }
+    if masks(tok, keep(tok)) { REDACTED.into() } else { tok.into() }
 }
 
 /// `key`, `e.key`, `event.key`: the key a keyboard handler compares, never a credential's name (`api_key`, `token`).
@@ -245,7 +290,12 @@ fn compares_a_key(name: &str) -> bool { name.rsplit('.').next().is_some_and(|las
 
 /// Masks credentials in free text. Conservative on purpose: long hash-like tokens (including 40-digit
 /// commit ids) are masked too, because a hash cannot be told apart from a key by shape alone.
-pub fn redact(input: &str) -> String {
+pub fn redact(input: &str) -> String { redact_keeping(input, &|_| false) }
+
+/// `redact`, except that a token `keep` accepts passes when only its shape (a long hash-like run) would mask it: the user's
+/// own words may name a session by id. `keep` receives the whole token, exactly as typed. It never lifts a known credential
+/// format (`SECRET_PREFIXES`), a sensitive `key=value` or a masked header.
+pub(crate) fn redact_keeping(input: &str, keep: &dyn Fn(&str) -> bool) -> String {
     let text = mask_userinfo(&strip_pem(input));
     let chars: Vec<char> = text.chars().collect();
     let n = chars.len();
@@ -263,14 +313,17 @@ pub fn redact(input: &str) -> String {
         // compared in code (`password == "hunter2"`) still masks.
         let compares = chars[j..].starts_with(&['=', '=']) || chars[j..].starts_with(&['!', '=']);
         let sets = j < n && (matches!(chars[j], ':' | '=') || compares) && !(compares && compares_a_key(&tok));
-        out.push_str(&redact_token(&tok, sets, &mut mask_next));
+        out.push_str(&redact_token(&tok, sets, &mut mask_next, keep));
     }
     out
 }
 
 /// One line, no control characters, no double quotes, redacted, capped by characters.
-pub(crate) fn clean(s: &str, max: usize) -> String {
-    let flat: String = redact(s).chars().map(|c| if c.is_control() { ' ' } else if c == '"' { '\'' } else { c }).collect();
+pub(crate) fn clean(s: &str, max: usize) -> String { clean_keeping(s, max, &|_| false) }
+
+/// `clean` with `redact_keeping`'s allowance.
+pub(crate) fn clean_keeping(s: &str, max: usize, keep: &dyn Fn(&str) -> bool) -> String {
+    let flat: String = redact_keeping(s, keep).chars().map(|c| if c.is_control() { ' ' } else if c == '"' { '\'' } else { c }).collect();
     let flat = flat.split_whitespace().collect::<Vec<_>>().join(" ");
     cap(&flat, max)
 }
@@ -1141,6 +1194,14 @@ pub trait Provider: Send + Sync {
     /// The same provider asking for `effort` (a new value, like `with_model`), or `None` when it has no separate effort setting:
     /// AGY carries the effort in its model id, so changing it changes the model. Efforts are validated by `models` before this.
     fn with_effort(&self, _effort: &str) -> Option<Arc<dyn Provider>> { None }
+    /// The runner of native tool calls over the MCP bridge, for the providers that speak a function-calling API directly
+    /// (odd/tasks/aether-mcp-native.md T8, S6): the same key, endpoint, model and effort as this provider. The CLI engines and
+    /// anything else return `None`.
+    fn native_runner(&self) -> Option<native_api::ApiNativeRunner> { None }
+    /// Counts one finished native turn of a CLI engine (`claude`, `openai`) where this provider counts its envelope calls
+    /// (`usage::Metered`: the in-memory usage log `/cost` and `/usage` read), once per turn, with the turn's summed `usage`
+    /// and its wall time. The API engines count each request through `native_runner` instead; a provider that is not metered ignores it.
+    fn meter_native_turn(&self, _usage: &usage::Usage, _elapsed_ms: u64) {}
     fn run(&self, prompt: &str, stop: &AtomicBool, limits: &Limits) -> Result<ProviderReply, AssistantError>;
     /// Runs the turn while forwarding live text chunks as they arrive. Providers without streaming
     /// fall back to `run` and emit nothing until completion.

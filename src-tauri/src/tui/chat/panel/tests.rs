@@ -35,6 +35,9 @@ struct Fake {
     /// Every `/edits` toggle the panel told it, in order, plus current state.
     edits: Mutex<Vec<bool>>,
     edits_on: AtomicBool,
+    /// Every `/native` toggle the panel told it, in order, plus current state.
+    natives: Mutex<Vec<Option<bool>>>,
+    native_on: Mutex<Option<bool>>,
     plan_on: AtomicBool,
     /// The characters of a message its engine reads, as the test sets it; `None`: it says nothing of it.
     message_chars: Mutex<Option<usize>>,
@@ -56,6 +59,12 @@ impl Engine for Fake {
     fn set_edits_enabled(&self, on: bool) -> Result<(), String> {
         self.edits.lock().unwrap().push(on);
         self.edits_on.store(on, Ordering::SeqCst);
+        Ok(())
+    }
+    fn native_tools_choice(&self) -> Option<bool> { *self.native_on.lock().unwrap() }
+    fn set_native_tools_choice(&self, choice: Option<bool>) -> Result<(), String> {
+        self.natives.lock().unwrap().push(choice);
+        *self.native_on.lock().unwrap() = choice;
         Ok(())
     }
     fn autonomy_status_line(&self, session: Option<&str>, terminals: &[crate::terminal::protocol::SessionInfo]) -> Option<String> {
@@ -94,7 +103,7 @@ fn turn(role: &str, text: &str) -> AetherTurn {
 
 fn fixture(history: Vec<AetherTurn>, cancel_ends_turn: bool) -> (Arc<Fake>, Sender<AetherEvent>, Panel) {
     let (release, gate) = channel();
-    let fake = Arc::new(Fake { said: Mutex::default(), scopes: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn, question: Mutex::default(), plans: Mutex::default(), edits: Mutex::default(), edits_on: AtomicBool::new(false), plan_on: AtomicBool::new(false), message_chars: Mutex::default() });
+    let fake = Arc::new(Fake { said: Mutex::default(), scopes: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn, question: Mutex::default(), plans: Mutex::default(), edits: Mutex::default(), edits_on: AtomicBool::new(false), natives: Mutex::default(), native_on: Mutex::default(), plan_on: AtomicBool::new(false), message_chars: Mutex::default() });
     let (tx, rx) = channel();
     // The chat opens empty; `history` is what a test wants on screen from the start.
     let panel = Panel::new(fake.clone(), rx).seeded(&history);
@@ -178,7 +187,7 @@ fn a_header_only_event_keeps_the_laid_out_transcript_and_a_message_still_relays_
 fn a_new_chat_is_empty_and_says_so_with_one_quiet_line() {
     // S27: «cada vez que abra la sesión de aether, el chat se encuentre vacio».
     let (release, gate) = channel();
-    let fake = Arc::new(Fake { said: Mutex::default(), scopes: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn: false, question: Mutex::default(), plans: Mutex::default(), plan_on: std::sync::atomic::AtomicBool::new(false), edits: Mutex::default(), edits_on: std::sync::atomic::AtomicBool::new(false), message_chars: Mutex::default() });
+    let fake = Arc::new(Fake { said: Mutex::default(), scopes: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn: false, question: Mutex::default(), plans: Mutex::default(), plan_on: std::sync::atomic::AtomicBool::new(false), edits: Mutex::default(), edits_on: std::sync::atomic::AtomicBool::new(false), natives: Mutex::default(), native_on: Mutex::default(), message_chars: Mutex::default() });
     let (_tx, rx) = channel();
     let panel = Panel::new(fake, rx);
     assert_eq!(panel.log().entries().count(), 0);
@@ -1565,10 +1574,10 @@ fn model_sets_the_model_of_the_active_provider_audited_and_says_which_engine_got
 fn model_under_auto_goes_to_what_auto_resolves_to_and_the_note_says_so() {
     let (_dir, db, mut panel) = real_panel();
     panel.run_command("provider auto");
-    panel.run_command("model gemini-3.8-flash-low");
+    panel.run_command("model gemini-4-hydrogen-low");
     let note = panel.note().unwrap().to_owned();
-    assert!(note.contains("auto") && note.contains("agy") && note.contains("gemini-3.8-flash-low"), "no key: auto is AGY\n{note}");
-    assert_eq!(stored(&db).0.get("agy").map(String::as_str), Some("gemini-3.8-flash-low"));
+    assert!(note.contains("auto") && note.contains("agy") && note.contains("gemini-4-hydrogen-low"), "no key: auto is AGY\n{note}");
+    assert_eq!(stored(&db).0.get("agy").map(String::as_str), Some("gemini-4-hydrogen-low"));
     assert_eq!(stored(&db).0.len(), 1);
 }
 
@@ -1864,14 +1873,14 @@ fn an_unknown_or_unsupported_level_lists_the_valid_ones_and_changes_nothing() {
 fn a_model_without_efforts_says_so_and_refuses_any_level() {
     let (_dir, db, mut panel) = real_panel();
     panel.run_command("provider agy");
-    panel.run_command("model gemini-pro-orchestrator-g1-pro");
+    panel.run_command("model gemini-pro-orchestrator-neon");
     let before = efforts_stored(&db);
     panel.run_command("effort");
-    assert_eq!(panel.note(), Some("Esfuerzo de agy · Orchestrator (Argon): este modelo no tiene niveles de esfuerzo."));
+    assert_eq!(panel.note(), Some("Esfuerzo de agy · Orchestrator (Neon): este modelo no tiene niveles de esfuerzo."));
     panel.run_command("effort high");
-    assert_eq!(panel.note(), Some("Esfuerzo de agy · Orchestrator (Argon): este modelo no tiene niveles de esfuerzo; no se cambió nada."));
+    assert_eq!(panel.note(), Some("Esfuerzo de agy · Orchestrator (Neon): este modelo no tiene niveles de esfuerzo; no se cambió nada."));
     assert_eq!(efforts_stored(&db), before);
-    assert_eq!(panel.engine_label().as_deref(), Some("agy · gemini-pro-orchestrator-g1-pro"), "no effort in the header");
+    assert_eq!(panel.engine_label().as_deref(), Some("agy · gemini-pro-orchestrator-neon"), "no effort in the header");
     assert!(panel.effort_choices().is_empty());
 }
 
@@ -1925,7 +1934,7 @@ fn the_panel_builds_the_effort_picker_from_the_active_model_and_writes_nothing()
 fn the_panel_builds_no_effort_picker_without_levels_or_without_a_chat() {
     let (_dir, _db, mut panel) = real_panel();
     panel.run_command("provider agy");
-    panel.run_command("model gemini-pro-orchestrator-g1-pro");
+    panel.run_command("model gemini-pro-orchestrator-neon");
     assert!(panel.effort_picker().is_none(), "a model without efforts");
     let (_, _, bare) = fixture(vec![], false);
     assert!(bare.effort_picker().is_none(), "no chat");
@@ -3316,6 +3325,49 @@ fn s4_tools_prints_only_bounded_sanitized_metadata() {
     assert!(lines[63].starts_with("read_file · ok · src/file-63.rs "));
     assert!(lines.iter().all(|line| line.chars().count() <= 205));
     assert!(!body.contains("ignore unstructured summary"));
+}
+
+#[test]
+fn native_command_says_each_state_in_plain_words_sets_all_three_and_validates_its_usage() {
+    let (fake, _, mut panel) = fixture(vec![], false);
+    panel.run_command("native");
+    let note = panel.note().unwrap().to_owned();
+    assert!(note.contains("por defecto: activo solo para Claude CLI") && note.contains("/native on|off|default"), "{note}");
+    assert!(note.contains("Codex") && note.contains("DeepSeek") && note.contains("AGY y auto siguen con el sobre JSON"), "{note}");
+    assert!(fake.natives.lock().unwrap().is_empty(), "showing changes nothing");
+
+    for bad in ["native quizas", "native on off", "native default on"] {
+        panel.run_command(bad);
+        assert_eq!(panel.note(), Some(crate::tui::commands::direct::usage_note("native").as_str()));
+    }
+    assert!(fake.natives.lock().unwrap().is_empty(), "a bad argument changes nothing");
+
+    panel.run_command("native on");
+    assert_eq!(fake.native_tools_choice(), Some(true));
+    assert!(panel.note().unwrap().contains("activadas"), "{:?}", panel.note());
+    panel.run_command("native");
+    let note = panel.note().unwrap().to_owned();
+    for engine in ["Claude Code", "Codex", "Anthropic", "OpenAI", "DeepSeek"] { assert!(note.contains(engine), "{engine}: {note}"); }
+    assert!(note.contains("activadas") && note.contains("AGY y auto siguen con el sobre JSON") && !note.contains("por defecto"), "{note}");
+
+    panel.run_command("native off");
+    assert_eq!(fake.native_tools_choice(), Some(false));
+    panel.run_command("native");
+    let note = panel.note().unwrap().to_owned();
+    assert!(note.contains("apagadas") && note.contains("Claude Code incluido"), "{note}");
+
+    panel.run_command("native default");
+    assert_eq!(fake.native_tools_choice(), None);
+    assert!(panel.note().unwrap().contains("por defecto: activo solo para Claude CLI"), "{:?}", panel.note());
+    assert_eq!(*fake.natives.lock().unwrap(), [Some(true), Some(false), None]);
+    assert!(fake.edits.lock().unwrap().is_empty(), "the autonomy switches are untouched");
+}
+
+#[test]
+fn native_command_without_a_chat_says_so_and_changes_nothing() {
+    let mut panel = Panel::unavailable("sin backend");
+    panel.run_command("native on");
+    assert_eq!(panel.note(), Some("No hay un chat de AETHER activo para cambiar /native."));
 }
 
 #[test]

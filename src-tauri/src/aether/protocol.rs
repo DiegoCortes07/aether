@@ -93,6 +93,13 @@ impl Call {
 
 /// A reply that is not the JSON we asked for is still something the model wanted to say.
 pub fn parse_reply(response: &str) -> Reply {
+    // The MCP spike's benchmark (odd/tasks/aether-mcp-spike.md T2) counts the replies that were not the strict envelope.
+    #[cfg(test)]
+    {
+        let strict = serde_json::from_str::<Reply>(crate::assistant::json_payload(response)).ok().filter(filled).is_some();
+        let counter = match (strict, read_envelope(response).is_some()) { (true, _) => None, (false, true) => Some(&ENVELOPE_REPAIRED), (false, false) => Some(&ENVELOPE_UNREADABLE) };
+        if let Some(counter) = counter { counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }
+    }
     match read_envelope(response) {
         Some(r) => r,
         // A broken envelope whose say reads cleanly gives that say, never the JSON around it; any other reply is still
@@ -100,6 +107,13 @@ pub fn parse_reply(response: &str) -> Reply {
         None => Reply { say: broken_envelope(response).then(|| lenient_say(response)).flatten().unwrap_or_else(|| response.trim().to_owned()), ..Reply::default() },
     }
 }
+
+/// Replies read as an envelope only after a repair (or after text around it), and replies with no envelope at all
+/// (taken as plain text). Test builds only: the live benchmark reads them.
+#[cfg(test)]
+pub(crate) static ENVELOPE_REPAIRED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+pub(crate) static ENVELOPE_UNREADABLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 const ENVELOPE_KEYS: [&str; 4] = ["say", "calls", "options", "tasks"];
 
@@ -1072,4 +1086,45 @@ pub fn parse_answer(text: &str) -> Answer {
     const YES: &[&str] = &["si", "sí", "dale", "ok", "okay", "vale", "hazlo", "hazlo ya", "confirmo", "adelante", "yes", "claro", "procede", "sí hazlo", "si hazlo", "sí por favor", "si por favor", "sí, hazlo"];
     const NO: &[&str] = &["no", "cancela", "cancelar", "olvídalo", "olvidalo", "no lo hagas", "mejor no", "para", "detente", "nada", "cancelalo", "cancélalo"];
     if YES.contains(&cleaned.as_str()) { Answer::Yes } else if NO.contains(&cleaned.as_str()) { Answer::No } else { Answer::Other }
+}
+
+/// A reply that printed a native call (DSML markup, an `<invoke>` with its `<parameter>`s, a tool tag) AND holds a valid
+/// envelope that carries calls (T22: Claude wrote the markup again on the reminder retry, then «Perdón, corrijo el
+/// formato» and a fenced envelope): the same reply cut down to that envelope's calls, with no say, options or tasks.
+/// The calls are what the model meant to run and they take the usual gate (`dispatch_call`, confirmations, plan mode);
+/// the reply's words are never kept, since a model that printed a call may believe it ran and describe results that never
+/// existed (see `leaked_native_tools`). A reply whose envelope has only a say, or none, is not salvaged.
+pub fn salvage_calls_after_markup(response: &str) -> Option<String> {
+    let printed_call = DSML_MARKERS.iter().chain(TOOL_TAGS).any(|m| response.contains(m)) || prints_a_call(response);
+    if !printed_call || !leaked_native_tools(response) { return None; }
+    // The markup's own spans go first: an envelope inside a `<parameter>` is an argument of the printed call, never the
+    // model's reply. Of the envelopes left, the LAST is the one that counts (the correction; an earlier one may be quoted).
+    let rest = without_markup_spans(response);
+    let mut last: Option<Reply> = None;
+    let mut inside = 0;
+    for at in envelope_starts(&rest) {
+        if at < inside { continue; }
+        if let Some(value) = crate::assistant::first_json_value(&rest[at..]) { inside = at + value.len(); }
+        if let Some(found) = envelope_at(&rest[at..]) { last = Some(found); }
+    }
+    let calls: Vec<serde_json::Value> = last?.calls.into_iter()
+        .map(|c| serde_json::json!({"tool": c.tool, "args": c.args})).collect();
+    (!calls.is_empty()).then(|| serde_json::json!({"say": "", "calls": calls}).to_string())
+}
+
+/// `text` without its printed-call spans: `<invoke …</invoke>`, `<function_calls>…</function_calls>`,
+/// `<tool_call>…</tool_call>` and DSML blocks, each from its opening to its closing tag, or to the end when never closed.
+fn without_markup_spans(text: &str) -> String {
+    const SPANS: [(&str, &str); 3] = [("<invoke", "</invoke>"), ("<function_calls>", "</function_calls>"), ("<tool_call>", "</tool_call>")];
+    let mut out = text.to_owned();
+    loop {
+        let mut opens: Vec<(usize, &str)> = SPANS.iter().filter_map(|(o, c)| out.find(o).map(|at| (at, *c))).collect();
+        opens.extend(DSML_MARKERS.iter().filter_map(|m| out.find(m).map(|at| (at, "</\u{FF5C}DSML\u{FF5C}"))));
+        let Some(&(at, close)) = opens.iter().min_by_key(|(at, _)| *at) else { return out };
+        let end = out[at..].find(close).map(|c| at + c + close.len())
+            // A DSML closing tag ends at its `>`.
+            .map(|e| if close.starts_with("</\u{FF5C}") { out[e..].find('>').map_or(out.len(), |g| e + g + 1) } else { e })
+            .unwrap_or(out.len());
+        out.replace_range(at..end, " ");
+    }
 }

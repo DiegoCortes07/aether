@@ -200,8 +200,8 @@ fn engine_and_model_refuse_unknown_engines_models_and_auto_without_touching_anyt
 #[test]
 fn engine_and_model_with_the_same_values_still_audit_the_choice_of_provider() {
     let m = Memory::open_in_memory().unwrap();
-    m.set_engine_and_model("agy", "gemini-4-argon-high", 1).unwrap();
-    m.set_engine_and_model("agy", "gemini-4-argon-high", 2).unwrap();
+    m.set_engine_and_model("agy", "gemini-4-neon-high", 1).unwrap();
+    m.set_engine_and_model("agy", "gemini-4-neon-high", 2).unwrap();
     assert_eq!(m.audit_list(100).len(), 2);
 }
 
@@ -315,7 +315,7 @@ fn the_existing_writers_keep_the_efforts_of_the_row() {
     m.set_engine_settings(&EngineSettings { engine: "openai".into(), fallback: false }, 3).unwrap();
     assert_eq!(m.engine_efforts(), models(&[("claude", "high"), ("deepseek", "max")]));
     m.set_engine_model("openai", "gpt-6-luna", 4).unwrap();
-    m.set_engine_and_model("agy", "gemini-4-argon-high", 5).unwrap();
+    m.set_engine_and_model("agy", "gemini-4-neon-high", 5).unwrap();
     m.clear_engine_model("openai", 6).unwrap();
     assert_eq!(m.engine_efforts(), models(&[("claude", "high"), ("deepseek", "max")]));
     assert_eq!(m.engine_settings(), EngineSettings { engine: "agy".into(), fallback: false });

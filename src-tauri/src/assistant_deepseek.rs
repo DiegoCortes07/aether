@@ -139,6 +139,7 @@ fn count_call(spend: &mut AetherSpend, model: &str, u: &Usage) {
     spend.est_usd += (u.cache_hit as f64 * r_hit + u.cache_miss as f64 * r_miss + u.output as f64 * r_out) / 1e6;
 }
 
+#[derive(Clone)]
 pub struct DeepseekProvider { base: String, key: KeySource, spend: Arc<SpendLog>, model: String, effort: Option<String> }
 
 impl DeepseekProvider {
@@ -150,6 +151,20 @@ impl DeepseekProvider {
 
 fn fail(code: &'static str, message: &str) -> AssistantError { AssistantError::new(code, message) }
 fn invalid() -> AssistantError { fail("invalid", "DeepSeek devolvió una respuesta que no se pudo usar") }
+
+/// The fixed sentence of a failure the native runner finds while reading a reply (HTTP statuses go through `status_error`).
+pub(crate) fn native_fail(code: &'static str) -> AssistantError {
+    match code {
+        "cancelled" => fail(code, "Cancelado"),
+        "no_key" => fail(code, "No hay una clave de DeepSeek guardada"),
+        "timeout" => fail(code, "DeepSeek no respondió dentro del límite de tiempo"),
+        "network" => fail(code, "No se pudo conectar con DeepSeek"),
+        "oversize" => fail(code, "La respuesta de DeepSeek supera el límite de tamaño"),
+        "truncated" => fail(code, "DeepSeek alcanzó su límite de generación antes de completar la respuesta"),
+        "tool_use" => fail(code, "DeepSeek intentó usar una herramienta nativa; se descartó la respuesta"),
+        _ => invalid(),
+    }
+}
 
 /// The body of one request. `thinking` is off (a chat answer does not need the chain of thought, which is slower and
 /// dearer), JSON mode is on only when the prompt says "json" (the API requires it), and there is no `tools`.
@@ -261,7 +276,7 @@ pub fn status_error(status: u16) -> AssistantError {
 }
 
 /// One blocking request. Redirects are not followed, so the key can only ever reach the host it was sent to.
-fn send_request(url: &str, key: &str, body: &str, timeout: Duration, accept: &str) -> Result<ureq::Response, AssistantError> {
+pub(crate) fn send_request(url: &str, key: &str, body: &str, timeout: Duration, accept: &str) -> Result<ureq::Response, AssistantError> {
     let agent = ureq::AgentBuilder::new().redirects(0).timeout(timeout).user_agent("aether-radar").build();
     let sent = agent.post(url)
         .set("Authorization", &format!("Bearer {key}"))
@@ -314,6 +329,16 @@ impl Provider for DeepseekProvider {
     fn with_effort(&self, effort: &str) -> Option<Arc<dyn Provider>> {
         let effort = crate::assistant::models::find_effort("deepseek", &self.model, effort)?;
         Some(Arc::new(Self { base: self.base.clone(), key: self.key.clone(), spend: self.spend.clone(), model: self.model.clone(), effort: Some(effort.to_owned()) }))
+    }
+
+    /// Native tool calls: the same base, key, model and effort rules (`request_body_with`), over `/chat/completions` with `tools`.
+    /// The envelope path never sends `tools`; only this runner does.
+    fn native_runner(&self) -> Option<crate::assistant::native_api::ApiNativeRunner> {
+        if !crate::deepseek_balance::allowed(&self.base) { return None; }
+        let me = self.clone();
+        let url = format!("{}/chat/completions", self.base.trim_end_matches('/'));
+        Some(crate::assistant::native_api::ApiNativeRunner::new(crate::assistant::native_api::Wire::Deepseek, Arc::new(move || me.stored_key()),
+            &url, &self.model, self.effort.as_deref()).with_spend(self.spend.clone()))
     }
 
     fn readiness(&self) -> Result<(), String> {

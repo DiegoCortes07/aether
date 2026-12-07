@@ -112,7 +112,7 @@ cwd = the same empty workspace; the prompt is on stdin (`-`). `-m` is omitted fo
 - OpenAI: `codex debug models` → `supported_reasoning_levels` and the default level of each `list` model (low … max, plus `ultra` on gpt-6.2-sol, gpt-6.2-astra (both default `low`), gpt-6.1-sol, gpt-6-astra, gpt-6.1-terra, gpt-6-sol, gpt-5.6-sol, gpt-5.6-terra). The hidden entries (`gpt-reserve`, `codex-auto-review`) are not listed: they are not offered by Codex itself. The `default` model (no `-m`) lists the levels every listed model has. Passed as `-c model_reasoning_effort=<level>`.
 - Anthropic: `claude --help` (2.1.325) `--effort low|medium|high|xhigh|max`, and the Anthropic effort page for which model takes which level (`xhigh` is not supported by Opus 4.6 and Sonnet 4.6; default `high`, `medium` on Opus 5.5 and Haiku 5.5). The Mythos models are NOT listed: they are limited availability, not selectable by every account. Passed as `--effort <level>`.
 - DeepSeek: the `thinking_mode` page. `reasoning_effort` is `low|high|max` and only counts with `thinking` enabled; AETHER's own level `none` is thinking off (what it always sent) and stays the default. With any level other than `none` the fixed `max_tokens` cap (4096) is not sent: the API default is 64K in thinking mode (128K with `max`) and the reasoning counts toward it, so the cap would cut the answer.
-- AGY: there is no separate field; `agy models` ids end in `-low|-medium|-high|-xhigh` and the levels of a family are those ids. `/effort high` saves the sibling id (`gemini-4-hydrogen-medium` → `gemini-4-hydrogen-high`, `gemini-4-neon-medium` → `gemini-4-neon-high`). Refreshed on 2026-11-20 with `gemini-4-neon-{low,medium,high,xhigh}` and `gemini-pro-orchestrator-neon` (23 AGY rows in all).
+- AGY: there is no separate field; `agy models` ids end in `-low|-medium|-high|-xhigh` and the levels of a family are those ids. `/effort high` saves the sibling id (`gemini-4-hydrogen-medium` → `gemini-4-hydrogen-high`, `gemini-4-neon-medium` → `gemini-4-neon-high`). Refreshed on 2026-12-06 from the `session/new` list of agy 1.5.25: 18 rows: `gemini-4-{hydrogen,neon}-{low,medium,high,xhigh}`, `gemini-4-carbon-{low,medium,high}` (the CLI lists no Carbon xhigh), `gemini-pro-orchestrator-neon` and `claude-{opus,sonnet}-5-5-{low,medium,high}` (Hydrogen first: `gemini-4-hydrogen-medium` is the default; it replaced `gemini-4-hydrogen-low` after the T22 blind-graded tier probe (2/2/0 and 0 of 8 model calls in tool_use, against 0/3/1 and 5 of 13 for low), and `gemini-3.8-flash-low` before that, which the CLI now refuses with `-32602 Unknown model ID`). The rows the CLI no longer lists are gone (Gemini 3.8 Flash, Argon, `gemini-pro-orchestrator-g1-pro`, GPT-OSS); `gemini-pro-orchestrator` and `-argon`, which it lists, are not offered. When `session/set_model` is refused as an unknown model, the chat says «AGY no conoce el modelo `<id>`: elige otro con /model.» with AETHER's own id, never the provider's text; any other AGY error keeps «AGY informó un error».
 Models gained by the 2026-11-14 refresh: `claude-fable-5-2` (now the third Claude row; the `fable` alias resolves to it) and the previous generations (13 Claude rows in all).
 
 | Flag | Source | Why |
@@ -155,6 +155,53 @@ real turn was never run for this task.
 
 **Model reported (Claude).** `modelUsage` can list auxiliary models and its keys come out alphabetically, so only a single entry names the model; with several, the model the turn was asked for (`--model`) is reported.
 
+## Native tools (`/native`)
+
+Native tools are on by default for the explicit `claude` engine only; `/native on` extends them to every engine below and `/native off` turns them off for all (see [aether-native-tools.md](aether-native-tools.md)). In that case a chat turn of `claude`, `openai`, `anthropic-api`, `openai-api` or `deepseek` lets the model call AETHER's tools itself over the turn's MCP bridge instead of writing them in the JSON envelope. `agy` and `auto` stay on the envelope (AGY until its ACP tool support is checked). Every call still reaches `Aether::dispatch_call`, the only gate. Model and effort are the ones the envelope would use for that engine. The envelope is the fallback: a native run that fails before its first tool call, or whose host never received `tools/list` (every MCP client lists at startup; a Codex bridge that failed to start raises no error), is answered by the envelope from the same inputs.
+
+### Claude Code (`assistant_claude_native.rs`)
+
+```
+claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages
+  --tools "" --restricted --strict-mcp-config --allowedTools mcp__aether
+  --disable-slash-commands --no-session-persistence --no-chrome --permission-mode dontAsk --permission-prompts none
+  --mcp-config <json file> --model <model> [--effort <effort>] --system-prompt-file <rules file>
+```
+
+The prompt goes through stdin as one stream-json message; the CLI starts `aether-tui --mcp-bridge --pipe <label> --token <token>` itself. Isolation, checked with real runs on `claude` 2.1.337: `--restricted` keeps `CLAUDE.md` (parent, cwd, `~/.claude`), project and user hooks, skills and user plugins out (init: 4 built-in plugins, 0 skills, 0 slash commands); the run without it loaded all of them. There is **no `--safe-mode`** (it disables MCP servers) and **no `--max-turns`** (the flag does not exist in 2.1.337): the runner counts the model's assistant messages and stops the CLI past `NATIVE_MAX_TURNS`, plus a wall clock of 180 s. Managed policy settings cannot be isolated.
+
+Fail-closed stream rules: the run fails with `tool_use` unless the init event reports the `aether` server `connected`, every listed tool starts with `mcp__aether__`, and no skill, slash command or non-built-in plugin is listed; an assistant message with a tool name outside `mcp__aether__*`, a `tool_result` or a `server_tool_use` block ends the run. Built-in tools are refused by the CLI itself, so `permission_denials` stays empty and the stream check is what fails the run. Lines over 1 MiB are a protocol error.
+
+### Codex CLI (`assistant_codex_native.rs`)
+
+```
+codex exec --sandbox read-only --ephemeral --ignore-user-config --ignore-rules --skip-git-repo-check -C <workspace> --json
+  --disable <each of DISABLED_FEATURES> -c web_search=disabled
+  -c mcp_servers.aether.command='<aether-tui>'
+  -c "mcp_servers.aether.args=['--mcp-bridge','--pipe','<label>','--token','<token>']"
+  -c mcp_servers.aether.startup_timeout_sec=30 -c mcp_servers.aether.tool_timeout_sec=<wall clock s>
+  -c mcp_servers.aether.default_tools_approval_mode=approve
+  [-c model_reasoning_effort=<effort>] [-m <model>] -
+```
+
+Values are single-quoted TOML literals because the `codex.cmd` shim of Windows cannot carry a double quote inside an argument. `--ignore-user-config` ignores `config.toml`, so the one MCP server can only come from this command line. `default_tools_approval_mode=approve` is scoped to the `aether` server: `codex exec` has nobody to ask, and the tools behind that server are guarded by `dispatch_call` (plan mode, policy, mediation, the user's confirmations in the chat); the read-only sandbox is not widened. `codex exec -` needs stdin closed after the prompt (`PersistentChild::close_stdin`). Codex has no `--max-turns`, and its stream has no turn marker (live, codex-cli 0.174: three parallel calls and a fourth alone came as four started/completed pairs with no reasoning or message item between them), so the runner cannot count model responses like the other runners. It counts distinct tool calls against `max_turns` x 3 (60 for the default 20; 3 is the envelope's reads per step), instead of one turn per call (which cost Codex answers at 22-24 calls). Anything that is not an allowed item still stops the run.
+
+**The user's global `~/.codex/AGENTS.md` still reaches Codex (checked 2026-12-06, codex-cli 0.174, not fixable from the command line).** `--ignore-user-config` skips `config.toml` only. The one key that touches instruction files, `project_doc_max_bytes`, applies to project files only: with `-c project_doc_max_bytes=0` the size warning (an `error` item, "Combined user instructions use N bytes") disappears, but the input tokens of the same prompt stay identical (41146 vs 41146), so the file is still sent. `codex exec --help`, `codex --help` and `codex features list` offer no switch for it, and the config keys the binary knows (`project_doc_fallback_filenames`, `model_instructions_file`, `instructions`, `include_*_instructions`) do not drop it. Repointing `CODEX_HOME` would need a copy of `auth.json`, which a token refresh could invalidate in the user's real login, so it is not done. The native rules the model receives stay the only AETHER instructions; the global file is still the user's own.
+
+Fail-closed stream rules (the envelope's deny-by-default): only thread/turn events, reasoning, error notices, agent messages and `mcp_tool_call` items of the `aether` server are allowed; any other item type, any other server or an unknown event stops the CLI with `tool_use`. A turn with no answer is an error, never an empty reply.
+
+### Anthropic API, OpenAI API and DeepSeek (`assistant/native_api.rs`)
+
+There is no CLI to start the bridge relay, so AETHER is the MCP client: the runner connects to the engine's bridge with the turn's token, lists the tools (again before every request, so a plan-mode toggle shows), converts them to the provider's format and loops request → tool calls over the bridge → results until a reply has no calls. Endpoints: `https://api.anthropic.com/v1/messages` (Messages: `tool_use`/`tool_result`), `https://api.openai.com/v1/chat/completions` and DeepSeek's `/chat/completions` (`tool_calls`/`tool` messages). Key, endpoint, model and effort rules are the provider's own, taken from the provider the turn's snapshot built; DeepSeek is native only with an allowed base. A tool name the bridge did not list, a server-side tool or a non-function call ends the run with `tool_use` before anything is called.
+
+Accounting lands where the envelope's calls of the same engine land, once per answered request: `anthropic-api`/`openai-api` through `Metered` (usage log, `api_spend`, ledger row; the turn adds no row of its own), DeepSeek in its spend log and the usage log. The Claude and Codex CLIs have no per-call path: the native turn is counted once, when it answers, in the same in-memory usage log an envelope call of that engine goes through (`Provider::meter_native_turn` on the snapshot's `Metered` provider: provider, configured model, the usage the run summed, the turn's wall time). It writes no ledger row and no `api_spend`, as the envelope writes none for these engines.
+
+### Residual risks (reported by the workers)
+
+- **Codex**: the stream carries no proof that the bridge connected; this is now covered by the `tools/list` rule above (a run whose host never listed falls back to the envelope). Codex text arrives per message, not per token.
+- **OpenAI API**: the wire is not proven live; the stored key was rejected with HTTP 401, so only the scripted server tests cover it.
+- **DeepSeek**: thinking together with tools is not proven live.
+
 ## Usage and turn isolation
 
 Usage records successful, non-cancelled provider calls before AETHER validates the chat envelope. It keeps counts and time by configured model, never prompt text, answer text, or credentials. Unknown counts stay unknown; an explicit zero stays zero.
@@ -168,6 +215,8 @@ Usage records successful, non-cancelled provider calls before AETHER validates t
 | OpenCode | Radar reads no token counts from its stream. |
 
 Claude and Codex stay ephemeral (`--no-session-persistence` and `--ephemeral`); Radar does not resume their sessions. AGY reuses the warm `agy acp` process, not the ACP session. Each turn opens a fresh session and sets its own model. `/reset` starts fresh AETHER history without restarting a healthy worker; cancellation, timeout, or oversized output replaces the worker.
+
+**AGY and native tool attempts (envelope path, T22).** The restricted agent definition (`tools: []`) does not stop the model from reaching for functions: live, `gemini-4-hydrogen-low` ended 13 of 25 model calls in ACP `tool_call`. The ACP update names the tool (`name`, `kind: other`) and carries its arguments (`rawInput`). They are Aether's own catalogue tools (`search`, `session_read`: agy answers them itself with «unknown tool», nothing runs) and `manage_task`, an agy built-in that `tools: []` and `disabledTools` did not remove. The provider still cancels the session at the first one and drops the reply. What it keeps: the tool's name and kind (cleaned, bounded, never arguments or content) in `AssistantError.detail`, which only the eval trace (`errorDetail`) reads; the user-facing text of `tool_use` stays fixed. A call of a catalogue tool with an object of arguments is turned into the same envelope call (`{"say":"","calls":[…]}`) and goes through `parse_reply` and `dispatch_call`, so confirmations, plan mode and every guard are unchanged. Any other tool is not run: the reminder retry names it and says the answer is the JSON object starting with `{`.
 
 ## Live checks (real turn, the user's own session; ignored by default)
 

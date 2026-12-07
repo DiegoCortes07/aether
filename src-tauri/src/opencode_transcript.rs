@@ -1,11 +1,13 @@
 //! Read-only OpenCode v2 retained messages, not the compacted live context.
-use crate::{opencode_process, pi_transcript};
+use crate::{native_transcript::SessionFilter, opencode_process, pi_transcript};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{process::Command, sync::atomic::AtomicBool, time::Duration};
 
 const CAP: usize = 2 * 1024 * 1024;
 const MAX_PAGES: usize = 8192;
+/// Provider pages a filtered list reads to fill one page.
+const MAX_LIST_FETCHES: usize = 8;
 type Getter = dyn Fn(&str) -> Result<Value, String> + Send + Sync;
 pub struct OpenCodeTranscriptStore { get: Box<Getter> }
 #[derive(Default, Serialize, Deserialize)]
@@ -58,30 +60,41 @@ impl OpenCodeTranscriptStore {
         if value.to_string().len()>CAP {return Err("provider response exceeds read limit".into());}
         Ok(value)
     }
-    pub fn list(&self, cursor: Option<Value>, limit: usize) -> Result<Value,String> {
+    pub fn list(&self, cursor: Option<Value>, limit: usize) -> Result<Value,String> { self.list_filtered(cursor, limit, &SessionFilter::default()) }
+    /// `list` of the sessions that pass `filter`. The provider cannot filter, so a filtered page reads provider pages
+    /// (at most `MAX_LIST_FETCHES`) until one holds a match: a page never holds more than `limit` rows and its cursor
+    /// continues exactly after the provider page it came from. Out of fetches, it comes back empty with that cursor and a warning.
+    pub fn list_filtered(&self, cursor: Option<Value>, limit: usize, filter: &SessionFilter) -> Result<Value,String> {
         if !(1..=50).contains(&limit) {return Err("invalid list limit".into());}
-        let page=match cursor {
+        let mut page=match cursor {
             None=>None,
             Some(v)=>{let c:ListCursor=serde_json::from_value(v).map_err(|_|"invalid list cursor")?;
                 if c.source!="opencode" || c.kind!="list" || !token(&c.page,4096) {return Err("invalid list cursor".into());} Some(c.page)}
         };
-        let uri=format!("/api/session?limit={limit}{}",page.as_ref().map(|p|format!("&cursor={p}")).unwrap_or_default());
-        let v=match self.fetch(&uri) {Ok(v)=>v,Err(_)=>return Ok(unavailable(true))};
-        let records=rows(&v)?;let following=next(&v)?;
-        if records.len()>limit || (records.is_empty() && following.is_some()) || (following.is_some() && following==page) {return Err("nonprogressing provider pagination".into());}
-        let mut sessions=Vec::new();
-        for r in records {
-            let id=r["id"].as_str().filter(|s|token(s,128)).ok_or("invalid provider session")?;
-            let mut row=json!({"source":"opencode","id":id});
-            for (from,to) in [("title","title"),("directory","cwd")] {
-                if let Some(s)=r[from].as_str() {row[to]=pi_transcript::sanitize(&json!(s.chars().take(500).collect::<String>()));}
+        for fetched in 1..=MAX_LIST_FETCHES {
+            let uri=format!("/api/session?limit={limit}{}",page.as_ref().map(|p|format!("&cursor={p}")).unwrap_or_default());
+            let v=match self.fetch(&uri) {Ok(v)=>v,Err(_)=>return Ok(unavailable(true))};
+            let records=rows(&v)?;let following=next(&v)?;
+            if records.len()>limit || (records.is_empty() && following.is_some()) || (following.is_some() && following==page) {return Err("nonprogressing provider pagination".into());}
+            let mut sessions=Vec::new();
+            for r in records {
+                let id=r["id"].as_str().filter(|s|token(s,128)).ok_or("invalid provider session")?;
+                let mut row=json!({"source":"opencode","id":id});
+                for (from,to) in [("title","title"),("directory","cwd")] {
+                    if let Some(s)=r[from].as_str() {row[to]=pi_transcript::sanitize(&json!(s.chars().take(500).collect::<String>()));}
+                }
+                if let Some(parent)=r["parentID"].as_str().filter(|s|token(s,128)) {row["parentSessionId"]=json!(parent);}
+                if let Some(updated) = r["time"]["updated"].as_u64() { row["updatedMs"] = json!(updated); }
+                if filter.matches(id,row["title"].as_str(),row["cwd"].as_str(),None,row["updatedMs"].as_u64()) {sessions.push(row);}
             }
-            if let Some(parent)=r["parentID"].as_str().filter(|s|token(s,128)) {row["parentSessionId"]=json!(parent);}
-            if let Some(updated) = r["time"]["updated"].as_u64() { row["updatedMs"] = json!(updated); }
-            sessions.push(row);
+            if sessions.is_empty() && following.is_some() && fetched<MAX_LIST_FETCHES && !filter.is_empty() {page=following;continue;}
+            // Out of fetches with provider pages still ahead: not "nothing matches", only "not found yet".
+            let unfinished=sessions.is_empty() && following.is_some() && !filter.is_empty();
+            let continuation=following.map(|page|json!(ListCursor{source:"opencode".into(),kind:"list".into(),page}));
+            let warnings:Vec<String>=if unfinished {vec![format!("scanned {MAX_LIST_FETCHES} provider pages without a match; continue with next or narrow the filter")]} else {Vec::new()};
+            return Ok(json!({"source":"opencode","state":if sessions.is_empty(){"empty"}else{"available"},"sessions":sessions,"next":continuation,"warnings":warnings}));
         }
-        let continuation=following.map(|page|json!(ListCursor{source:"opencode".into(),kind:"list".into(),page}));
-        Ok(json!({"source":"opencode","state":if sessions.is_empty(){"empty"}else{"available"},"sessions":sessions,"next":continuation,"warnings":[]}))
+        unreachable!("the loop returns on its last fetch")
     }
     pub fn read(&self, session_id: &str, cursor: Option<Value>, page_chars: usize) -> Result<Value,String> {
         if !token(session_id,128) || !(1..=16384).contains(&page_chars) {return Err("invalid session or page size".into());}

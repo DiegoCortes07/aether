@@ -138,8 +138,8 @@ impl Headless {
 
     pub fn events(&self) -> &EventStore { &self.events }
     /// The same store, shared: the live evaluation (`aether::eval_live`) builds AETHER over what this observer sees.
-    #[cfg(test)]
-#[cfg_attr(not(windows), allow(dead_code))] // its one caller, `aether::eval_live`, is Windows-only
+    /// Also the MCP spike server (`aether::mcp_serve`).
+#[cfg_attr(not(windows), allow(dead_code))] // its callers, `aether::eval_live` and `aether::mcp_serve`, are Windows-only
     pub fn events_arc(&self) -> Arc<EventStore> { self.events.clone() }
     pub fn usage(&self) -> &UsageStore { &self.usage }
     pub fn persists(&self) -> bool { self.memory.is_some() }

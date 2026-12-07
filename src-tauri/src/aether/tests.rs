@@ -1,4 +1,8 @@
 use super::*;
+mod call_hint_tests;
+mod prefetch_worktree_tests;
+mod session_finder_tests;
+mod page_brake_tests;
 mod latency_tests;
 mod adhoc_folder_tests;
 mod autonomy_scope_tests;
@@ -11,6 +15,7 @@ mod pipeline_tools_tests;
 mod project_answers_tests;
 mod web_research_tests;
 mod web_research_intent_tests;
+mod envelope_salvage_tests;
 use crate::agent_digest::extract::{Confidence, Record, Source};
 use crate::assistant::actions::Terminals;
 use crate::assistant::{Limits, Provider, ProviderReply};
@@ -3508,6 +3513,136 @@ fn a_native_tool_attempt_is_retried_once_with_a_reminder() {
     assert!(prompts[1].starts_with(&prompts[0][..200]), "same question, same world");
 }
 
+/// Fails its first run with a `tool_use` that names the tool the model tried, then answers.
+struct NamesTheTool { runs: AtomicUsize, prompts: Mutex<Vec<String>> }
+impl Provider for NamesTheTool {
+    fn name(&self) -> &'static str { "agy" }
+    fn model(&self) -> String { "names".into() }
+    fn readiness(&self) -> Result<(), String> { Ok(()) }
+    fn run(&self, prompt: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> {
+        self.prompts.lock().unwrap().push(prompt.to_owned());
+        if self.runs.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Err(AssistantError::tool_use("AGY intentó usar una herramienta nativa; se descartó la respuesta", "session_read", "other"));
+        }
+        Ok(ProviderReply { response: r#"{"say":"Todo en orden."}"#.into(), model: "names".into(), usage: None })
+    }
+}
+
+/// T22: agy's model reaches for Aether's own tools (`session_read`, `manage_task`) as functions. The retry names the one it
+/// tried and says the way to run it is the envelope; the user-facing text never carries it.
+#[test]
+fn the_retry_after_a_native_attempt_names_the_tool_and_asks_for_the_envelope() {
+    let p = Arc::new(NamesTheTool { runs: AtomicUsize::new(0), prompts: Mutex::new(vec![]) });
+    let seq = Arc::new(Seq { replies: Mutex::new(VecDeque::new()), prompts: Mutex::new(vec![]) });
+    let r = rig_with(p.clone() as Arc<dyn Provider>, seq, none());
+    let reply = r.aether.say("¿cómo vamos?").unwrap().reply;
+    assert_eq!(reply, "Todo en orden.");
+    let prompts = p.prompts.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 2, "one retry, no more");
+    assert!(prompts[1].starts_with(&format!("{}{}", prompts[0], NO_NATIVE_TOOLS)), "the generic reminder stays");
+    let extra = &prompts[1][prompts[0].len() + NO_NATIVE_TOOLS.len()..];
+    assert!(extra.contains("`session_read`") && extra.contains(r#""calls":[{"tool":"session_read","args":{...}}]"#), "{extra} [{} {}]", prompts[0].len(), prompts[1].len());
+    assert!(extra.contains("starts with `{`"), "{extra}");
+    assert!(!prompts[0].contains("`session_read`"), "only the retry names it");
+    assert!(!reply.contains("session_read"), "the user-facing text never names it: {reply}");
+}
+
+/// Provider that plays a script of replies and errors, and keeps the prompts it was asked.
+struct ScriptedErrors { steps: Mutex<VecDeque<Result<String, AssistantError>>>, prompts: Mutex<Vec<String>> }
+impl Provider for ScriptedErrors {
+    fn name(&self) -> &'static str { "agy" }
+    fn model(&self) -> String { "scripted".into() }
+    fn readiness(&self) -> Result<(), String> { Ok(()) }
+    fn run(&self, prompt: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> {
+        self.prompts.lock().unwrap().push(prompt.to_owned());
+        let step = self.steps.lock().unwrap().pop_front().unwrap_or_else(|| Err(AssistantError::new("provider", "sin guion")));
+        step.map(|response| ProviderReply { response, model: "scripted".into(), usage: None })
+    }
+}
+fn scripted_rig(settings: AutonomySettings) -> (Rig, Arc<ScriptedErrors>) {
+    let p = Arc::new(ScriptedErrors { steps: Mutex::new(VecDeque::new()), prompts: Mutex::new(vec![]) });
+    let seq = Arc::new(Seq { replies: Mutex::new(VecDeque::new()), prompts: Mutex::new(vec![]) });
+    (rig_with(p.clone() as Arc<dyn Provider>, seq, settings), p)
+}
+const FIXED_TOOL_USE: &str = "AGY intentó usar una herramienta nativa; se descartó la respuesta";
+fn attempt(tool: &str, args: serde_json::Value) -> Result<String, AssistantError> {
+    Err(AssistantError::tool_use(FIXED_TOOL_USE, tool, "other").with_call(tool, args))
+}
+
+/// T22 (agy, live): the model calls Aether's own catalogue tools as functions and the ACP update carries the arguments.
+/// A call of the catalogue is the same request as an envelope entry: it runs through the normal gate and the step is not lost.
+#[test]
+fn a_native_attempt_of_a_catalogue_tool_runs_as_the_same_envelope_call() {
+    let (r, p) = scripted_rig(none());
+    let f = r.folder.to_string_lossy().replace("\\", "/");
+    *p.steps.lock().unwrap() = [attempt("read_file", serde_json::json!({"folder": f, "path": "notes.md"})), Ok(r#"{"say":"Las notas dicen FOUND_ME."}"#.to_owned())].into_iter().collect();
+    let reply = r.aether.say("¿qué dicen las notas?").unwrap().reply;
+    assert_eq!(synthesis(&reply), "Las notas dicen FOUND_ME.");
+    let prompts = p.prompts.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 2, "no retry: the attempt was the call");
+    assert!(prompts.iter().all(|s| !s.contains("REMINDER (no native tools)")), "no reminder was needed");
+    assert!(prompts[1].contains("[1.1] read_file ->") && prompts[1].contains("FOUND_ME in the notes"), "the call ran: {}", prompts[1]);
+    assert!(!reply.contains("herramienta nativa"), "{reply}");
+}
+
+/// T22 verifier: only the exact name of a catalogue tool, with an object of arguments, becomes a call.
+#[test]
+fn a_native_attempt_becomes_a_call_only_for_an_exact_catalogue_name_with_object_args() {
+    let obj = serde_json::json!({"path": "a"});
+    let as_call = |tool: &str, args: serde_json::Value| native_attempt_as_envelope(&AssistantError::tool_use(FIXED_TOOL_USE, "read_file", "other").with_call(tool, args), "");
+    assert!(as_call("read_file", obj.clone()).is_some(), "the control converts");
+    for tool in ["Read_File", "read_file ", " read_file", "read file", "nope"] {
+        assert!(as_call(tool, obj.clone()).is_none(), "{tool:?}");
+    }
+    assert!(as_call("mcp_call", serde_json::json!({"server": "s", "tool": "t"})).is_none(), "mcp_call needs an MCP section");
+    for args in [serde_json::json!(["a"]), serde_json::json!("path=a"), serde_json::json!(null)] {
+        assert!(as_call("read_file", args.clone()).is_none(), "{args}");
+    }
+}
+
+#[test]
+fn a_native_attempt_of_an_acting_tool_still_asks_and_plan_mode_still_refuses_it() {
+    let acting = serde_json::from_str::<serde_json::Value>(&msg_call("continúa")).unwrap()["calls"][0].clone();
+    let (tool, args) = (acting["tool"].as_str().unwrap().to_owned(), acting["args"].clone());
+    // Switches off: the call asks for the user's yes and nothing is typed.
+    let (r, p) = scripted_rig(none());
+    *p.steps.lock().unwrap() = [attempt(&tool, args.clone())].into_iter().collect();
+    r.aether.say("envía el mensaje").unwrap();
+    assert!(r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Confirm { .. })), "the user is asked");
+    assert!(r.host.log.lock().unwrap().is_empty(), "nothing was sent before the yes");
+    assert_eq!(p.prompts.lock().unwrap().len(), 1, "the turn ends on the question, as an envelope call would");
+    // Plan mode: refused before any question or audit row, and the model reads why.
+    let (r, p) = scripted_rig(every_switch());
+    r.aether.set_plan_mode(true);
+    *p.steps.lock().unwrap() = [attempt(&tool, args), Ok(r#"{"say":"Este es el plan."}"#.to_owned())].into_iter().collect();
+    let reply = r.aether.say("envía el mensaje").unwrap().reply;
+    assert!(reply.starts_with("Este es el plan."), "{reply}");
+    assert!(r.host.log.lock().unwrap().is_empty());
+    assert!(!r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Confirm { .. } | AetherEvent::ToolStart { .. })));
+    assert!(p.prompts.lock().unwrap()[1].contains(&format!("refused: {PLAN_REFUSAL}")));
+}
+
+#[test]
+fn a_native_attempt_of_a_tool_the_catalogue_does_not_have_is_retried_and_named_not_run() {
+    let (r, p) = scripted_rig(none());
+    *p.steps.lock().unwrap() = [attempt("manage_task", serde_json::json!({"Action": "list"})), Ok(r#"{"say":"Todo en orden."}"#.to_owned())].into_iter().collect();
+    let reply = r.aether.say("¿cómo vamos?").unwrap().reply;
+    assert_eq!(reply, "Todo en orden.");
+    let prompts = p.prompts.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 2);
+    assert!(prompts[1].contains("REMINDER (no native tools)") && prompts[1].contains("`manage_task`"), "the retry names it");
+    assert!(!r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::ToolStart { .. })), "nothing ran");
+}
+
+#[test]
+fn a_native_attempt_with_arguments_that_are_not_an_object_is_not_run() {
+    let (r, p) = scripted_rig(none());
+    *p.steps.lock().unwrap() = [attempt("read_file", serde_json::json!("notes.md")), Ok(r#"{"say":"Todo en orden."}"#.to_owned())].into_iter().collect();
+    assert_eq!(r.aether.say("¿cómo vamos?").unwrap().reply, "Todo en orden.");
+    assert!(p.prompts.lock().unwrap()[1].contains("REMINDER (no native tools)"));
+    assert!(!r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::ToolStart { .. })));
+}
+
 #[test]
 fn one_unusable_reply_is_asked_again_before_giving_up() {
     // DeepSeek's JSON mode sometimes answers with empty content: one bad reply must not throw the turn away.
@@ -4761,6 +4896,24 @@ fn rules_send_current_activity_questions_to_the_tail() {
     assert!(RULES.contains("offset 0 with eof=false is the start of the session, not the absence of current activity"));
 }
 
+#[test]
+fn rules_ground_live_agent_claims_in_the_session_and_count_commits_with_rev_list() {
+    let native = native_tools::turn_rules();
+    for text in [RULES, native.as_str()] {
+        for phrase in [
+            "Before saying an agent is not working, has finished or ran no tests, check its session",
+            "agent_status, session_list with folder, or session_read index",
+            "git never proves an agent's absence or its tests",
+            "A limited git log is not a total: count commits with git rev-list --count HEAD",
+            "This status guidance does not replace the tools or the existing confirmation and safety rules that requested actions need.",
+            "no rellenes el hueco con lo que supones del agente",
+            "Synthesize from Git and session evidence, not a one-liner.",
+        ] {
+            assert!(text.contains(phrase), "missing: {phrase}");
+        }
+    }
+}
+
 // ---- conversation binding (the TUI keeps its own conversation; the engine is the same) -----------
 
 fn conversation_rows(m: &Memory, key: &str) -> Vec<(String, String)> {
@@ -5900,8 +6053,9 @@ fn the_oldest_results_of_a_long_turn_are_shortened_not_dropped_and_the_answer_sa
     const READS: usize = 18;
     let r = rig(&[r#"{"say":"ok"}"#], none());
     r.on_the_claude_code_engine();
-    session_of_entries(&r, CLAUDE_AUDITED, READS);
-    let read = |k: usize| serde_json::json!({"say": format!("Leo la entrada {k}."), "calls": [{"tool": "session_read", "args": {"source": "claude", "sessionId": CLAUDE_AUDITED, "view": "text", "at": k, "pageChars": 16000}}]}).to_string();
+    // Three pages per session: the page brake (T16) lets a session give no more plain pages than that in one turn.
+    for n in 0..READS / 3 { session_of_entries(&r, &format!("{CLAUDE_AUDITED}-{n}"), READS); }
+    let read = |k: usize| serde_json::json!({"say": format!("Leo la entrada {k}."), "calls": [{"tool": "session_read", "args": {"source": "claude", "sessionId": format!("{CLAUDE_AUDITED}-{}", k / 3), "view": "text", "at": k, "pageChars": 16000}}]}).to_string();
     let mut replies: VecDeque<String> = (0..READS).map(read).collect();
     replies.push_back(r#"{"say":"Esto es lo que leí."}"#.to_owned());
     *r.seq.replies.lock().unwrap() = replies;
@@ -5948,8 +6102,8 @@ fn a_direct_api_engine_reads_as_much_as_the_large_budget_allows() {
 #[test]
 fn an_engine_of_the_large_budget_gets_every_result_of_the_turn_whole() {
     let r = rig(&[r#"{"say":"unused"}"#], none());
-    session_of_long_entries(&r, CLAUDE_AUDITED);
-    let read = |k: usize| serde_json::json!({"say": format!("Leo la entrada {k}."), "calls": [{"tool": "session_read", "args": {"source": "claude", "sessionId": CLAUDE_AUDITED, "view": "text", "at": k, "pageChars": 16000}}]}).to_string();
+    for n in 0..2 { session_of_long_entries(&r, &format!("{CLAUDE_AUDITED}-{n}")); }
+    let read = |k: usize| serde_json::json!({"say": format!("Leo la entrada {k}."), "calls": [{"tool": "session_read", "args": {"source": "claude", "sessionId": format!("{CLAUDE_AUDITED}-{}", k / 3), "view": "text", "at": k, "pageChars": 16000}}]}).to_string();
     let mut replies: VecDeque<String> = (0..6).map(read).collect();
     replies.push_back(r#"{"say":"Esto es lo que leí."}"#.to_owned());
     let api = Arc::new(Seq { replies: Mutex::new(replies), prompts: Mutex::new(vec![]) });
@@ -7055,7 +7209,7 @@ fn u6_ambiguous_target_keeps_only_aligned_historical_linkage_under_budget() {
     // Exercise the actual tool with the ambiguous target at a budget that fits some but not all rows.
     *r.aether.code_target.lock().unwrap() = Some(TurnTarget {
         target: CodeTarget::Ambiguous { candidates: vec![r.folder.clone(), w.0.clone()], reason: "test" },
-        recognized: vec![r.folder.clone(), w.0.clone()],
+        recognized: vec![r.folder.clone(), w.0.clone()], roots: vec![],
     });
     let budget = 850;
     let compact = verification_text(&r, json!({}), budget);
@@ -7632,4 +7786,184 @@ fn t8_handoff_refuses_multiple_hard_links() {
     assert_eq!(std::fs::read(&linked).unwrap(), stored);
     assert_eq!(r.memory.audit_list(100).len(), audits);
     u1_passive(&r);
+}
+
+// S12: the ids of the sessions Aether knows pass redaction in the user's own words; nothing else does.
+
+const KNOWN_ID: &str = "01a1b910-a52f-775d-a703-9001e112f69f";
+const OTHER_ID: &str = "99f0c2d4-5b6e-4c1a-8d3f-2a7e9b1c0d55";
+
+fn known_pi_session(r: &Rig, id: &str) {
+    std::fs::write(r.folder.join(format!("{id}.jsonl")), format!("{}\n{}\n", serde_json::json!({"type":"session","id":id}), serde_json::json!({"type":"message","id":"entry","message":{"role":"user","content":"hola"}}))).unwrap();
+}
+
+/// The `User:` line of the first prompt the provider got for `question`.
+fn user_line_for(r: &Rig, question: &str) -> String {
+    r.aether.say(question).unwrap();
+    let prompt = r.prompts().first().cloned().expect("the provider was asked");
+    prompt.lines().find(|l| l.starts_with("User: ")).expect("a User line").to_owned()
+}
+
+#[test]
+fn a_known_pi_session_id_typed_by_the_user_reaches_the_envelope_prompt_intact() {
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    known_pi_session(&r, KNOWN_ID);
+    assert_eq!(user_line_for(&r, &format!("qué pasó en {KNOWN_ID}")), format!("User: qué pasó en {KNOWN_ID}"));
+}
+
+#[test]
+fn a_known_id_in_a_multiline_message_survives_too() {
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    known_pi_session(&r, KNOWN_ID);
+    r.aether.say(&format!("mira esta sesión:\n{KNOWN_ID}\ngracias")).unwrap();
+    assert!(r.prompts()[0].contains(&format!("<message>\nmira esta sesión:\n{KNOWN_ID}\ngracias\n</message>")), "{}", r.prompts()[0]);
+}
+
+#[test]
+fn a_known_id_in_a_history_user_turn_keeps_its_id() {
+    let r = rig(&[r#"{"say":"uno"}"#, r#"{"say":"dos"}"#], none());
+    known_pi_session(&r, KNOWN_ID);
+    r.aether.say(&format!("lee {KNOWN_ID}")).unwrap();
+    r.aether.say("¿y qué más?").unwrap();
+    let second = r.prompts().last().cloned().unwrap();
+    assert!(second.lines().any(|l| l == format!("user: lee {KNOWN_ID}")), "{second}");
+}
+
+#[test]
+fn an_unknown_uuid_stays_redacted() {
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    known_pi_session(&r, KNOWN_ID);
+    assert_eq!(user_line_for(&r, &format!("qué pasó en {OTHER_ID}")), "User: qué pasó en [redacted]");
+}
+
+#[test]
+fn a_prefix_or_a_suffix_of_a_known_id_stays_redacted() {
+    let r = rig(&[r#"{"say":"ok"}"#, r#"{"say":"ok"}"#, r#"{"say":"ok"}"#], none());
+    known_pi_session(&r, KNOWN_ID);
+    // All three still have the shape that masks (32+ characters): none is the id itself.
+    let longer = format!("{KNOWN_ID}ab");
+    let prefixed = format!("ab{KNOWN_ID}");
+    for (n, token) in [&longer, &prefixed].into_iter().enumerate() {
+        r.aether.say(&format!("lee {token}")).unwrap();
+        let prompt = r.prompts()[n].clone();
+        assert!(prompt.lines().any(|l| l == "User: lee [redacted]"), "{token}: {prompt}");
+    }
+    r.aether.say(&format!("lee {}", &KNOWN_ID[..35])).unwrap();
+    assert!(r.prompts()[2].lines().any(|l| l == "User: lee [redacted]"), "a cut of the id never passes: {}", r.prompts()[2]);
+}
+
+#[test]
+fn the_source_form_of_a_known_id_keeps_the_id() {
+    let r = rig(&[r#"{"say":"ok"}"#, r#"{"say":"ok"}"#], none());
+    known_pi_session(&r, KNOWN_ID);
+    assert_eq!(user_line_for(&r, &format!("lee pi:{KNOWN_ID}")), format!("User: lee pi:{KNOWN_ID}"));
+    // A source spelled any other way, or the id behind a key, is not the form.
+    r.aether.say(&format!("lee zz:{KNOWN_ID} y session={KNOWN_ID}")).unwrap();
+    assert!(r.prompts()[1].lines().any(|l| l == "User: lee zz:[redacted] y session=[redacted]"), "{}", r.prompts()[1]);
+}
+
+#[test]
+fn the_id_of_a_hidden_agent_stays_redacted() {
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    known_pi_session(&r, KNOWN_ID);
+    r.memory.hide_agent(KNOWN_ID, 5).unwrap();
+    assert_eq!(user_line_for(&r, &format!("lee {KNOWN_ID}")), "User: lee [redacted]");
+}
+
+#[test]
+fn the_id_of_a_live_event_session_passes_and_a_hidden_one_does_not() {
+    let r = rig_with_sessions(&[KNOWN_ID, OTHER_ID]);
+    r.memory.hide_agent(OTHER_ID, 5).unwrap();
+    assert_eq!(user_line_for(&r, &format!("lee {KNOWN_ID} y {OTHER_ID}")), format!("User: lee {KNOWN_ID} y [redacted]"));
+}
+
+#[test]
+fn a_secret_shaped_token_stays_redacted_even_when_a_session_has_that_id() {
+    let secrets = ["sk-abcdefghijklmnopqrstuvwxyz0123456789", "a3f5c9d1e7b24680a3f5c9d1e7b2468012345678", "AKIAIOSFODNN7EXAMPLE0123456789ab"];
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    // A session whose id is a credential format (sk-…, AKIA…) is still masked; the 40-hex token has no session behind it.
+    // Both rules (known credential format, unknown hash) hold in the one line.
+    for s in [secrets[0], secrets[2]] { known_pi_session(&r, s); }
+    r.aether.say(&format!("tengo {} y {} y {}", secrets[0], secrets[1], secrets[2])).unwrap();
+    let prompt = r.prompts()[0].clone();
+    let line = prompt.lines().find(|l| l.starts_with("User: ")).unwrap();
+    assert_eq!(line, "User: tengo [redacted] y [redacted] y [redacted]");
+}
+
+#[test]
+fn the_other_redaction_sites_keep_masking_a_known_id() {
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    known_pi_session(&r, KNOWN_ID);
+    assert_eq!(crate::assistant::redact(&format!("lee {KNOWN_ID}")), "lee [redacted]");
+    assert_eq!(clean(&format!("lee {KNOWN_ID}"), 200), "lee [redacted]");
+    assert_eq!(build_prompt("", &[("assistant".into(), format!("vi {KNOWN_ID}"))], "hola", "", false).matches(KNOWN_ID).count(), 0);
+}
+
+#[test]
+fn the_id_of_a_native_store_session_passes() {
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    retained_fixture(&r, "codex", false, "texto");
+    let id = "11111111-aaaa-4aaa-8aaa-111111111111";
+    assert_eq!(user_line_for(&r, &format!("lee {id}")), format!("User: lee {id}"));
+}
+
+#[test]
+fn a_known_id_next_to_a_key_or_a_secret_word_or_a_secret_stays_masked() {
+    let h40 = "a3f5c9d1e7b24680a3f5c9d1e7b2468012345678";
+    let r = rig(&vec![r#"{"say":"ok"}"#; 7], none());
+    known_pi_session(&r, KNOWN_ID);
+    // The id behind a key or a secret word, or fused with a secret, is not a bare id: the whole token masks (a secret value masks alone).
+    let cases = [
+        (format!("id={KNOWN_ID}"), "User: id=[redacted]"), (format!("secret:{KNOWN_ID}"), "User: secret:[redacted]"),
+        (format!("token: {KNOWN_ID}"), "User: token: [redacted]"), (format!("{KNOWN_ID}={h40}"), format!("User: {KNOWN_ID}=[redacted]").leak()),
+        (format!("{KNOWN_ID}{h40}"), "User: [redacted]"), (format!("PI:{KNOWN_ID}"), "User: PI:[redacted]"),
+    ];
+    for (n, (text, expected)) in cases.iter().enumerate() {
+        r.aether.say(text).unwrap();
+        let line = r.prompts()[n].lines().find(|l| l.starts_with("User: ")).unwrap().to_owned();
+        assert_eq!(line, *expected, "{text}");
+    }
+}
+
+#[test]
+fn a_known_id_beside_a_secret_lets_only_the_id_through_and_capitals_pass_unchanged() {
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    known_pi_session(&r, KNOWN_ID);
+    let upper = KNOWN_ID.to_ascii_uppercase();
+    assert_eq!(user_line_for(&r, &format!("{KNOWN_ID},sk-abcdefghijklmnopqrstuvwxyz0123456789")), format!("User: {KNOWN_ID},[redacted]"));
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    known_pi_session(&r, KNOWN_ID);
+    assert_eq!(user_line_for(&r, &format!("lee {upper}")), format!("User: lee {upper}"));
+}
+
+#[test]
+fn one_known_session_build_finds_every_one_of_150_claude_sessions() {
+    let r = rig(&[r#"{"say":"ok"}"#], none());
+    let dir = r.folder.join("native-claude").join("project");
+    std::fs::create_dir_all(&dir).unwrap();
+    let ids: Vec<String> = (0..150).map(|n| format!("{n:08x}-aaaa-4aaa-8aaa-111111111111")).collect();
+    for id in &ids { std::fs::write(dir.join(format!("{id}.jsonl")), format!("{}\n", serde_json::json!({"type":"user","id":"e","message":{"role":"user","content":"hola"}}))).unwrap(); }
+    let guests = r.aether.guests();
+    let missing: Vec<&String> = ids.iter().filter(|id| !guests.keeps(id)).collect();
+    assert!(missing.is_empty(), "{} of 150 missing, first {:?}", missing.len(), missing.first());
+}
+
+
+#[test]
+fn one_session_can_give_eight_whole_entries_to_a_large_budget_engine_through_the_page_brake() {
+    // The page brake lets an audit read eight targeted entries of one session; the budget path still keeps every one whole.
+    let r = rig(&[r#"{"say":"unused"}"#], none());
+    session_of_entries(&r, CLAUDE_AUDITED, 8);
+    let read = |k: usize| serde_json::json!({"say": format!("Leo la entrada {k}."), "calls": [{"tool": "session_read", "args": {"source": "claude", "sessionId": CLAUDE_AUDITED, "view": "text", "at": k, "pageChars": 16000}}]}).to_string();
+    let mut replies: VecDeque<String> = (0..8).map(read).collect();
+    replies.push_back(r#"{"say":"Esto es lo que leí."}"#.to_owned());
+    let api = Arc::new(Seq { replies: Mutex::new(replies), prompts: Mutex::new(vec![]) });
+    r.aether.assistant.set_api(crate::assistant::api::Engine::OpenAi, Arc::new(ApiSeq(api.clone())));
+    r.aether.assistant.set_engine("openai-api", true, 1).unwrap();
+    let reply = r.aether.say("lee las ocho entradas de esa sesión").unwrap().reply;
+    let last = api.prompts.lock().unwrap().last().unwrap().clone();
+    let results = &last[last.rfind("<tool_results>\n").unwrap()..last.rfind("</tool_results>").unwrap()];
+    for k in 0..8 { assert!(results.contains(&format!("[{}.1] session_read", k + 1)) && results.contains(&format!("MARK-{k} ")), "read {k} reached the model"); }
+    assert!(!results.contains("not run") && !results.contains("older result shortened") && !results.contains("tool results omitted"), "nothing was skipped or cut: {} bytes", results.len());
+    assert!(!reply.contains("Límite:"), "{reply}");
 }

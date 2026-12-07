@@ -1,0 +1,664 @@
+//! A turn answered with native tool calls over the MCP bridge (odd/tasks/aether-mcp-native.md T2, T4, T5): the model
+//! calls AETHER's tools itself, through `mcp_bridge`, instead of writing calls in the JSON envelope. What migrates is the
+//! transport, not the guards: every tool call still goes through `Aether::dispatch_call` (S8).
+use super::{
+    backlog, context, failed_git, mcp_bridge, mcp_rpc, missing_sessions, native_tools, page_brake, protocol, read_progress, research, response, Aether, AetherEvent, AssistantError, Call, ToolOutcome,
+    MAX_STEPS,
+};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// What replaces the envelope loop's reading budget: the longest the model may take, tools included (S5).
+pub(crate) const NATIVE_WALL_CLOCK: Duration = Duration::from_secs(180);
+/// What replaces `MAX_STEPS`: the model's own turns (`--max-turns`).
+pub(crate) const NATIVE_MAX_TURNS: u32 = MAX_STEPS as u32;
+/// How often a turn looks at the stop flag and the clock while the model runs.
+const WATCH_EVERY: Duration = Duration::from_millis(50);
+
+/// The code of the error that says a native turn did not run (nothing was started, or nothing acted before the provider
+/// failed): the caller answers the same turn with the JSON envelope.
+pub(crate) const NATIVE_UNAVAILABLE: &str = "native_unavailable";
+
+/// What a native turn reads when the question is how something works (`DEPTH_NOTE` says the same for the envelope, in its words).
+const NATIVE_DEPTH_NOTE: &str = "\n[The user asked how this works: the documents only name the parts. Call read_file and search for every part they name, where it is defined and where it is enforced; then explain each layer with its file and line, and the limits you saw. The README alone is not enough here.]\n";
+
+/// The prefetch data line in a native turn's words: the model has functions, so it is told to use them for what the data lacks.
+const NATIVE_DATA_LINE: &str = "[0] Before your first step Radar already read what your question names. It is data for your answer, not calls you can make: call your tools for anything it does not hold.\n";
+
+/// The two tools that change nothing: the answer's choices and the plan the user sees (S5). They exist in plan mode too.
+pub(crate) const OFFER_OPTIONS: &str = "offer_options";
+pub(crate) const PROPOSE_TASKS: &str = "propose_tasks";
+
+/// What the model reads when its call made the engine ask the user (S3): never the card's arguments, never a phrase.
+const ASKED_RESULT: &str = "Se preguntó al usuario y está esperando su respuesta. La respuesta es del usuario, no de ti: no la supongas ni la pidas por tu cuenta. Termina tu turno ahora, sin llamar a ninguna otra herramienta ni escribir nada más.";
+/// What the model reads for a call it makes after the user stopped the turn.
+const STOPPED_RESULT: &str = "el usuario detuvo el turno: esta llamada no se ejecutó. Termina tu turno sin llamar a nada más.";
+/// What the model reads for a call the envelope loop would have skipped as a page already read this turn (the envelope says
+/// it once for the whole step: «Repeated session_read pages or ranged read_file calls were skipped»).
+const REPEATED_READ_RESULT: &str = "not run: that page was already read this turn (same session page or same file range): asking again returns the same thing. Use what you have or ask for something different.";
+/// The envelope's synthesis idea (`synthesis_only`) once this many calls in a row were skipped.
+const ANSWER_NOW_AFTER: usize = 3;
+const ANSWER_NOW: &str = " [AETHER: no new evidence came back: answer now with what you have.]";
+/// What the model reads for any call it makes after that: nothing runs once the turn waits for the user.
+const WAITING_RESULT: &str = "el turno espera la respuesta del usuario a la pregunta ya hecha: esta llamada no se ejecutó. Termina tu turno sin llamar a nada más.";
+
+/// What the provider needs to run one native turn.
+pub(crate) struct NativeRequest<'a> {
+    pub system: &'a str,
+    pub prompt: &'a str,
+    /// The `--mcp-config` JSON that makes the CLI spawn the bridge relay.
+    pub mcp_config: Value,
+    pub max_turns: u32,
+    pub wall_clock: Duration,
+    pub model: Option<&'a str>,
+    pub effort: Option<&'a str>,
+}
+
+/// What a native run answers: the text, the model the CLI reports it used (empty when it did not say; the books use the
+/// configured model, as the envelope does, so only the live checks read it) and its usage.
+#[derive(Default)]
+pub(crate) struct NativeAnswer { pub text: String, #[allow(dead_code)] pub model: String, pub usage: Option<crate::assistant::usage::Usage> }
+
+/// The provider side of a native turn (implemented per engine: claude, codex, the APIs).
+pub(crate) trait NativeRunner: Send + Sync {
+    /// Runs the model with its tools served over the bridge described by `req.mcp_config`. Returns promptly after `cancel` is set.
+    fn run_native(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError>;
+}
+
+/// What a native turn needs from the turn that starts it.
+pub(super) struct NativeInput<'a> {
+    pub user: &'a str,
+    pub profile: Option<&'a str>,
+    pub delegation_only: Option<&'a Path>,
+    /// The engine's name, for the bridge-session audit row.
+    pub engine: &'a str,
+    pub model: Option<&'a str>,
+    pub effort: Option<&'a str>,
+    pub system: &'a str,
+    pub prompt: &'a str,
+    /// The turn's own prompt sections (`live_test_tools::prompt_for`, the pipeline, CI and MCP sections): their `{"tool":"` lines.
+    pub extra_catalogs: &'a str,
+    /// The typed request, only on a turn the envelope would offer `web_research_intent` on (step 1, nothing prefetched, not plan mode).
+    pub research: Option<&'a str>,
+    pub save_transcript: bool,
+    /// The turn's metered provider when its engine is a CLI (`claude`, `openai`): where the envelope counts its calls, and so
+    /// where the turn counts its own, once. `None` for the API engines, whose runner counts each request.
+    pub meter: Option<Arc<dyn crate::assistant::Provider>>,
+    /// What the turn's prefetch already read: the answer's sources footer includes it. Moved into the turn; given back
+    /// here when the turn did not run (`NATIVE_UNAVAILABLE`), so the envelope loop starts from the same sources.
+    pub sources: Mutex<response::Sources>,
+}
+
+/// The call that made the engine ask the user: the turn ends on its question (the envelope loop's `ToolOutcome::Ask` arm).
+struct Asked {
+    question: String,
+    call: Call,
+    /// What the model called after it, in order: `Backlog::after_ask` keeps the acting ones behind the question.
+    later: Vec<Call>,
+    /// The research card: like the envelope loop, the turn ends on it and nothing waits behind it.
+    intent: bool,
+}
+
+/// Sets the flag when dropped, also while a panic unwinds: the watcher thread of a turn must never outlive the runner.
+struct SetOnDrop<'a>(&'a AtomicBool);
+impl Drop for SetOnDrop<'_> {
+    fn drop(&mut self) { self.0.store(true, Ordering::SeqCst); }
+}
+
+/// What the envelope loop remembers of a turn so it does not run the same thing twice (`think_with_seed`), kept per native turn
+/// with the same helpers: pages already read, git calls that failed, sessions no store has, and the skips in a row.
+#[derive(Default)]
+struct Guardrails {
+    reads: read_progress::ReadProgress,
+    failed_git: failed_git::FailedGit,
+    missing_sessions: missing_sessions::MissingSessions,
+    page_brake: page_brake::PageBrake,
+    skipped_in_a_row: usize,
+}
+
+impl Guardrails {
+    /// Why the envelope loop would skip this call, in its words as a tool result; `None` when it runs.
+    fn skip(&mut self, call: &Call, aether: &Aether) -> Option<String> {
+        let why = if self.reads.already_read(call) {
+            aether.skipped(|t| t.already_read += 1);
+            REPEATED_READ_RESULT.to_owned()
+        } else if let Some(why) = self.failed_git.blocked(call) {
+            aether.skipped(|t| t.failed_git += 1);
+            format!("{} -> not run: git already failed in this folder this turn ({why}). Do not repeat it: ask something else or answer with what you have.", super::clean(&call.tool, 30))
+        } else if let Some(id) = self.missing_sessions.blocked(call) {
+            aether.skipped(|t| t.missing_session += 1);
+            super::missing_sessions::not_run(&super::clean(&id, 80))
+        } else if let Some(id) = self.page_brake.blocked(call) {
+            aether.skipped(|t| t.page_brake += 1);
+            page_brake::not_run(&super::clean(&id, 80))
+        } else {
+            self.skipped_in_a_row = 0;
+            return None;
+        };
+        self.skipped_in_a_row += 1;
+        Some(if self.skipped_in_a_row >= ANSWER_NOW_AFTER { format!("{why}{ANSWER_NOW}") } else { why })
+    }
+
+    /// What a dispatched call returned, remembered the way the envelope loop remembers it.
+    fn record(&mut self, call: &Call, text: &str) {
+        self.reads.record(call, text);
+        self.failed_git.record(call, text);
+        self.missing_sessions.record(call, text);
+        self.page_brake.record(call, text);
+    }
+}
+
+/// The tools of one turn, served over the bridge. Calls arrive on the bridge thread, one at a time.
+struct TurnTools {
+    aether: Arc<Aether>,
+    user: String,
+    profile: Option<String>,
+    delegation_only: Option<PathBuf>,
+    budget: usize,
+    extra_catalogs: String,
+    /// The typed request `web_research_intent` builds its question from; `None` when that tool does not exist this turn.
+    research: Option<String>,
+    sources: Mutex<response::Sources>,
+    /// What `offer_options` collected: shown after the answer, never before.
+    options: Mutex<Vec<String>>,
+    /// The plan mode the last `tools/list` (or notification) was built for.
+    listed_plan: AtomicBool,
+    /// The turn's cancel flag, shared with the runner: set when a call asks, so the provider stops the CLI.
+    cancel: Arc<AtomicBool>,
+    /// The first call that asked. Once set, nothing else the model calls is dispatched.
+    asked: Mutex<Option<Asked>>,
+    /// How many tool calls the model made: a turn that failed before the first one has done nothing to repeat.
+    calls: AtomicUsize,
+    /// Whether the host ever received `tools/list`: every MCP client lists at startup, so one that did not never reached the bridge.
+    listed: AtomicBool,
+    /// What the turn already did, so the model is not allowed to repeat it (the envelope loop's own bookkeeping).
+    guards: Mutex<Guardrails>,
+    /// How many tool calls the engine lets this turn make, only when the host knows it in the unit it counts (`calls_budget`).
+    call_budget: Option<usize>,
+}
+
+impl TurnTools {
+    /// `text` with the remaining-calls line when this was one of the last calls the engine allows (`page_brake::left_note`).
+    fn with_calls_left(&self, text: String, made: usize) -> String {
+        match self.call_budget.and_then(|budget| page_brake::left_note(budget.saturating_sub(made), "calls")) {
+            Some(note) => format!("{text} {note}"),
+            None => text,
+        }
+    }
+
+    fn effect_free_tools() -> Vec<Value> {
+        vec![
+            json!({
+                "name": OFFER_OPTIONS,
+                "description": format!("Ofrece al usuario hasta {} alternativas cortas (máximo {} caracteres cada una, la que recomiendas primero) como botones junto a tu respuesta final. No hace nada por sí sola: se muestran cuando terminas de responder. Nunca ofrezcas un «sí» ni una confirmación: eso lo escribe el usuario.", protocol::MAX_OPTIONS, protocol::OPTION_CHARS),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"options": {"type": "array", "items": {"type": "string", "maxLength": protocol::OPTION_CHARS}, "maxItems": protocol::MAX_OPTIONS, "description": "Las alternativas, la recomendada primero"}},
+                    "required": ["options"],
+                },
+                "annotations": {"readOnlyHint": true},
+            }),
+            json!({
+                "name": PROPOSE_TASKS,
+                "description": "Muestra al usuario los pasos ordenados que quedan de su petición. No ejecuta nada y no da permiso para nada: cada paso que actúe sigue pidiendo su confirmación.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"tasks": {"type": "array", "items": {"type": "string"}, "description": "Los pasos, en orden"}},
+                    "required": ["tasks"],
+                },
+                "annotations": {"readOnlyHint": true},
+            }),
+        ]
+    }
+
+    /// The effect-free tool of the research card: no arguments, described by the envelope's own catalogue line.
+    fn research_intent_tool() -> Value {
+        let line = research::INTENT_CATALOGUE.trim();
+        json!({
+            "name": research::INTENT,
+            "description": line.split_once(" — ").map_or(line, |(_, what)| what),
+            "inputSchema": {"type": "object", "properties": {}},
+            "annotations": {"readOnlyHint": true},
+        })
+    }
+
+    /// `web_research_intent`, only as the first call of the turn: the question is built from the user's typed text (the
+    /// model supplies no query) and the turn ends on it, like an Ask.
+    fn research_intent(&self, first: bool) -> (String, bool) {
+        let Some(request) = self.research.as_deref().filter(|_| first) else {
+            return (format!("{}: solo vale como la primera y única llamada del turno, y solo cuando el usuario pidió investigar un tema público; no se ejecutó nada", research::INTENT), true);
+        };
+        // The plan was switched on after `tools/list`: the card is a question that stores a `Pending`, and plan mode asks nothing.
+        if self.aether.plan.load(Ordering::SeqCst) {
+            return (format!("{}: el modo plan está activo, así que no se preguntó nada al usuario ni se ejecutó nada", research::INTENT), true);
+        }
+        let _transport = crate::persistence::transport_scope("mcp");
+        let question = self.aether.propose_web_search(research::intent_topic(request));
+        let call = Call { tool: research::INTENT.to_owned(), args: json!({}) };
+        self.asked.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(Asked { question, call, later: Vec::new(), intent: true });
+        self.cancel.store(true, Ordering::SeqCst);
+        (ASKED_RESULT.to_owned(), false)
+    }
+
+    fn offer_options(&self, args: &Value) -> (String, bool) {
+        let Some(items) = args.get("options").and_then(Value::as_array) else {
+            return (format!("{OFFER_OPTIONS}: «options» debe ser una lista de textos"), true);
+        };
+        let Some(labels) = items.iter().map(|item| item.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>() else {
+            return (format!("{OFFER_OPTIONS}: cada opción debe ser un texto"), true);
+        };
+        let options = protocol::offered(&labels);
+        if options.is_empty() {
+            return (format!("{OFFER_OPTIONS}: ninguna opción sirve (vacías, o un «sí»/confirmación que solo escribe el usuario); no se ofreció nada"), true);
+        }
+        let text = format!("Opciones registradas ({}): se mostrarán junto a tu respuesta final.", options.len());
+        *self.options.lock().unwrap_or_else(|e| e.into_inner()) = options;
+        (text, false)
+    }
+
+    fn propose_tasks(&self, args: &Value) -> (String, bool) {
+        let Some(items) = args.get("tasks").and_then(Value::as_array) else {
+            return (format!("{PROPOSE_TASKS}: «tasks» debe ser una lista de textos"), true);
+        };
+        let Some(labels) = items.iter().map(|item| item.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>() else {
+            return (format!("{PROPOSE_TASKS}: cada paso debe ser un texto"), true);
+        };
+        let tasks = backlog::clean_steps(labels);
+        if tasks.is_empty() {
+            return (format!("{PROPOSE_TASKS}: ningún paso sirve; no se mostró nada"), true);
+        }
+        let text = format!("Pasos registrados ({}).", tasks.len());
+        // A failed-check continuation never changes the queue (the envelope loop's own rule).
+        if self.delegation_only.is_none() { self.aether.publish_tasks(tasks); }
+        (text, false)
+    }
+}
+
+impl mcp_rpc::ToolHost for TurnTools {
+    fn tools(&self) -> Vec<Value> {
+        self.listed.store(true, Ordering::SeqCst);
+        let plan = self.aether.plan.load(Ordering::SeqCst);
+        self.listed_plan.store(plan, Ordering::SeqCst);
+        let mut tools = native_tools::tools_for(plan, &self.extra_catalogs);
+        tools.extend(Self::effect_free_tools());
+        if self.research.is_some() && !plan { tools.push(Self::research_intent_tool()); }
+        tools
+    }
+
+    fn take_list_changed(&self) -> bool {
+        let plan = self.aether.plan.load(Ordering::SeqCst);
+        self.listed_plan.swap(plan, Ordering::SeqCst) != plan
+    }
+
+    fn call(&self, name: &str, args: Value) -> (String, bool) {
+        // The user stopped the turn: nothing the model still calls runs, asks or is remembered (the envelope loop checks before every call).
+        if self.aether.stop.load(Ordering::SeqCst) { return (STOPPED_RESULT.to_owned(), true); }
+        let before = self.calls.fetch_add(1, Ordering::SeqCst);
+        // The turn ends on the question: what the model still calls is not run, only remembered for the backlog.
+        if let Some(asked) = self.asked.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            if !matches!(name, OFFER_OPTIONS | PROPOSE_TASKS | research::INTENT) { asked.later.push(Call { tool: name.to_owned(), args }); }
+            return (WAITING_RESULT.to_owned(), true);
+        }
+        match name {
+            research::INTENT => return self.research_intent(before == 0),
+            OFFER_OPTIONS => return self.offer_options(&args),
+            PROPOSE_TASKS => return self.propose_tasks(&args),
+            _ => {}
+        }
+        // `dispatch_call` is the only gate (S8): plan mode, the delegation rule, mediation, the policy and the question.
+        let call = Call { tool: name.to_owned(), args };
+        // What the envelope loop would skip is not dispatched (no audit row, no card). A skipped read is no effect, and a skip
+        // can only follow a dispatched call, which already counted in `calls`: the fallback rule (never replay) is unchanged.
+        if let Some(skipped) = self.guards.lock().unwrap_or_else(|e| e.into_inner()).skip(&call, &self.aether) { return (self.with_calls_left(skipped, before + 1), false); }
+        // Rows the tool writes read `mcp`; the scope ends with this call, on this (bridge) thread only.
+        let _transport = crate::persistence::transport_scope("mcp");
+        let mut sources = self.sources.lock().unwrap_or_else(|e| e.into_inner());
+        match self.aether.dispatch_call(&call, &self.user, self.profile.as_deref(), self.delegation_only.as_deref(), self.budget, Some(&mut sources)) {
+            ToolOutcome::Result(text) => {
+                self.guards.lock().unwrap_or_else(|e| e.into_inner()).record(&call, &text);
+                let refused = text.starts_with("refused: ");
+                (self.with_calls_left(text, before + 1), refused)
+            }
+            ToolOutcome::Ask(question) => {
+                // `dispatch_call` already stored the `Pending` and showed the card. The turn is told to stop before the
+                // model can read the result; the answer (a yes, or the phrase typed on the keyboard) is the user's.
+                self.asked.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(Asked { question, call, later: Vec::new(), intent: false });
+                self.cancel.store(true, Ordering::SeqCst);
+                (ASKED_RESULT.to_owned(), false)
+            }
+        }
+    }
+}
+
+impl Aether {
+    /// One turn answered with native tool calls (`NATIVE_WALL_CLOCK` to finish). `Err` with code `native_unavailable`
+    /// means the turn did not start and the caller may answer it another way; any other outcome is an answer.
+    pub(super) fn native_turn(&self, input: &NativeInput<'_>, runner: &dyn NativeRunner) -> Result<String, AssistantError> {
+        self.native_turn_within(input, runner, NATIVE_WALL_CLOCK)
+    }
+
+    fn native_turn_within(&self, input: &NativeInput<'_>, runner: &dyn NativeRunner, wall_clock: Duration) -> Result<String, AssistantError> {
+        let unavailable = |why: String| AssistantError::new(NATIVE_UNAVAILABLE, why);
+        let Some(engine) = self.engine() else { return Err(unavailable("el motor no está listo para llamadas nativas".into())) };
+        let exe = bridge_exe().map_err(|e| unavailable(format!("no encuentro el ejecutable de AETHER: {e}")))?;
+        let (label, token) = (mcp_bridge::new_label(), mcp_bridge::new_token());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let host = Arc::new(TurnTools {
+            aether: engine,
+            user: input.user.to_owned(),
+            profile: input.profile.map(str::to_owned),
+            delegation_only: input.delegation_only.map(Path::to_path_buf),
+            budget: context::TOOL_RESULT_BYTES.saturating_sub(128),
+            extra_catalogs: input.extra_catalogs.to_owned(),
+            research: input.research.map(str::to_owned),
+            sources: Mutex::new(std::mem::take(&mut *input.sources.lock().unwrap_or_else(|e| e.into_inner()))),
+            options: Mutex::new(Vec::new()),
+            listed_plan: AtomicBool::new(self.plan.load(Ordering::SeqCst)),
+            cancel: cancel.clone(),
+            asked: Mutex::new(None),
+            calls: AtomicUsize::new(0),
+            listed: AtomicBool::new(false),
+            guards: Mutex::new(Guardrails::default()),
+            call_budget: calls_budget(input.engine),
+        });
+        let bridge_stop = Arc::new(AtomicBool::new(false));
+        let bridge = match mcp_bridge::serve(&label, &token, host.clone(), bridge_stop.clone()) {
+            Ok(bridge) => bridge,
+            Err(e) => {
+                *input.sources.lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut *host.sources.lock().unwrap_or_else(|e| e.into_inner()));
+                return Err(unavailable(format!("no pude abrir el puente MCP: {e}")));
+            }
+        };
+        // One row per bridge session (S4). A failed write does not end the turn, but it is shown: the log is incomplete.
+        if let Some(memory) = self.assistant.memory() {
+            if memory.audit_bridge_session(input.engine, input.model.unwrap_or(""), &token, crate::collector::now_ms()).is_err() {
+                self.emit(AetherEvent::Tool { tool: "mcp_bridge".into(), ok: false, summary: "no pude dejar constancia de la sesión del puente en el registro".into() });
+            }
+        }
+        let request = NativeRequest {
+            system: input.system,
+            prompt: input.prompt,
+            mcp_config: mcp_bridge::mcp_config(&exe, &label, &token),
+            max_turns: NATIVE_MAX_TURNS,
+            wall_clock,
+            model: input.model,
+            effort: input.effort,
+        };
+        let (done, timed_out) = (AtomicBool::new(false), AtomicBool::new(false));
+        // Once a call asked, what the model says is discarded: the turn ends on the question.
+        let streamed = |text: &str| {
+            let asked = host.asked.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+            if input.save_transcript && !text.is_empty() && !asked { self.emit(AetherEvent::SayDelta { text: text.to_owned() }) }
+        };
+        let started = Instant::now();
+        let result = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(Ordering::SeqCst) {
+                    if self.stop.load(Ordering::SeqCst) { cancel.store(true, Ordering::SeqCst); }
+                    else if started.elapsed() >= wall_clock { timed_out.store(true, Ordering::SeqCst); cancel.store(true, Ordering::SeqCst); }
+                    std::thread::sleep(WATCH_EVERY);
+                }
+            });
+            let _done = SetOnDrop(&done);
+            runner.run_native(&request, &cancel, &streamed)
+        });
+        // Whatever happened, the label is released before the turn answers.
+        bridge_stop.store(true, Ordering::SeqCst);
+        let _ = bridge.join();
+
+        let sources = std::mem::take(&mut *host.sources.lock().unwrap_or_else(|e| e.into_inner()));
+        let options = std::mem::take(&mut *host.options.lock().unwrap_or_else(|e| e.into_inner()));
+        let finish = |text: &str| if input.delegation_only.is_some() { String::new() } else {
+            self.publish_tasks(Vec::new());
+            self.finish_turn(text, input.save_transcript)
+        };
+        let stopped_by_user = self.stop.load(Ordering::SeqCst);
+        // The turn ends on the question exactly like the envelope loop's `Ask` arm. It wins over the runner's result (an
+        // `Err("cancelled")` is our own stop), the wall clock and what the model said after. A stop of the user comes first:
+        // `stop_all` already dropped the question, so nothing is left to wait for.
+        let asked = host.asked.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if asked.is_some() && stopped_by_user {
+            // The question landed after `cancel_turn` had already emptied the slot: drop it the way that stop does.
+            drop(self.take_pending());
+            self.close_backlog();
+        }
+        let asked = asked.filter(|_| !stopped_by_user);
+        if let Some(asked) = asked {
+            self.record_unanswered(input, started.elapsed());
+            if input.delegation_only.is_some() { return Ok(asked.question); }
+            // What the model called after the question, and what the turn left, wait behind it instead of being dropped
+            // (the research card keeps nothing behind it, as in the envelope loop).
+            if !asked.intent { self.keep_backlog(backlog::Backlog::after_ask(input.user, input.profile, &asked.call, &asked.later, &[], &[]).map(backlog::Backlog::from_native_turn)); }
+            return Ok(self.finish_turn(&asked.question, input.save_transcript));
+        }
+        let ran_out = timed_out.load(Ordering::SeqCst) || matches!(&result, Err(e) if e.code == "timeout");
+        // The envelope counts the step that asked, timed out or failed; so does a native turn that called something and did not answer.
+        if host.calls.load(Ordering::SeqCst) > 0 && !stopped_by_user && matches!(&result, Err(e) if ran_out || e.code != "cancelled") { self.record_unanswered(input, started.elapsed()); }
+        match result {
+            _ if stopped_by_user => Ok(finish(&self.stopped(&sources, false, false, "Me detuve.", "cancelado"))),
+            // The model answered but its host never listed the tools (a Codex bridge that failed to start raises no error): it did
+            // not run natively, nothing was called, so the envelope answers from the same inputs.
+            // A host that called a tool without ever listing them is not replayed: that call was dispatched and may have acted.
+            Ok(_) if !ran_out && !host.listed.load(Ordering::SeqCst) && host.calls.load(Ordering::SeqCst) == 0 => {
+                *input.sources.lock().unwrap_or_else(|e| e.into_inner()) = sources;
+                Err(unavailable("el modelo respondió sin recibir las herramientas del puente".into()))
+            }
+            Ok(answer) => {
+                self.record_native_run(input, &answer, started.elapsed());
+                if input.delegation_only.is_some() { return Ok(String::new()); }
+                let said = if answer.text.trim().is_empty() { "No tengo nada que decir sobre eso.".to_owned() } else { answer.text };
+                let text = protocol::final_answer(&sources.finish(&said, false, false));
+                self.publish_tasks(Vec::new());
+                self.state("hablando");
+                self.publish_turn_say(text.clone(), true, input.save_transcript);
+                // What the answer leaves to the user to choose, right after the words it belongs to (chat-decision-selector S1b).
+                if !options.is_empty() { self.emit(AetherEvent::Options { options }); }
+                Ok(text)
+            }
+            Err(_) if ran_out && !sources.is_empty() => Ok(finish(&self.stopped(&sources, false, false, "Me quedé sin tiempo antes de concluir.", "tiempo agotado"))),
+            Err(e) if e.code == "max_turns" && !sources.is_empty() => Ok(finish(&self.stopped(&sources, false, false, "Llegué al límite de pasos antes de concluir.", "límite de pasos"))),
+            Err(e) if e.code == "cancelled" && !ran_out => Ok(finish(&self.stopped(&sources, false, false, "Me detuve.", "cancelado"))),
+            // The provider failed before the model made any call: nothing acted and nothing is repeated, so the turn is
+            // answered by the envelope from the same inputs. (A timeout, the turn limit and a stop are answers, above.)
+            Err(e) if !ran_out && host.calls.load(Ordering::SeqCst) == 0 && !matches!(e.code, "cancelled" | "timeout" | "max_turns") => {
+                *input.sources.lock().unwrap_or_else(|e| e.into_inner()) = sources;
+                Err(unavailable(format!("el proveedor falló antes de cualquier llamada: {}", e.message)))
+            }
+            Err(e) => {
+                // Never just an apology: say why in plain words and what is visible right now.
+                let why = if ran_out { "se agotó el tiempo sin que el modelo concluyera".to_owned() } else { e.message };
+                let msg = super::fallback_say(&why, &self.assistant.events(), crate::collector::now_ms());
+                Ok(finish(&sources.finish(&msg, false, false)))
+            }
+        }
+    }
+}
+
+/// The executable the CLI spawns as the bridge relay: this one, which serves `--mcp-bridge` in the app. In a test build
+/// `current_exe()` is the test binary, which does not: a live evaluation names the built `aether-tui` in `AETHER_EVAL_BRIDGE_EXE`.
+fn bridge_exe() -> std::io::Result<PathBuf> {
+    #[cfg(test)]
+    if let Some(exe) = std::env::var_os("AETHER_EVAL_BRIDGE_EXE").filter(|v| !v.is_empty()) { return Ok(PathBuf::from(exe)); }
+    std::env::current_exe()
+}
+
+/// The calls the host knows an engine allows a turn, in the unit the host counts (one per `tools/call`): Codex only, whose runner
+/// stops the CLI past `NATIVE_MAX_TURNS` x `CALLS_PER_TURN` calls. The Claude CLI and the API engines limit model turns (a turn
+/// can carry several calls) and the host cannot see those, so a call count would announce an end that is not near: no note.
+fn calls_budget(engine: &str) -> Option<usize> {
+    (engine == "openai").then(|| NATIVE_MAX_TURNS as usize * crate::assistant_codex_native::CALLS_PER_TURN as usize)
+}
+
+/// The engine id the envelope's usage rows use, as the `EngineUse` label of a native turn.
+fn engine_label(id: &str) -> &'static str {
+    match id { "claude" => "claude", "openai" => "openai", "anthropic-api" => "anthropic-api", "openai-api" => "openai-api", "deepseek" => "deepseek", _ => "unknown" }
+}
+
+/// A native runner the turn can use, with the model and effort it asks for.
+pub(super) struct NativeEngine { id: &'static str, runner: Arc<dyn NativeRunner>, model: String, effort: Option<String>, meter: Option<Arc<dyn crate::assistant::Provider>> }
+
+/// The part of the turn's loop state a native turn is built from (everything is what the first envelope step would use).
+pub(super) struct NativeTurn<'a> {
+    pub user: &'a str,
+    pub user_limit: usize,
+    pub history: &'a [(String, String)],
+    pub session_id: Option<&'a str>,
+    pub engine: &'a crate::assistant::engine::EngineSnapshot,
+    pub profile: Option<&'a str>,
+    pub world: &'a str,
+    pub digest: &'a str,
+    pub cut: &'a str,
+    pub deep: bool,
+    pub terminals: &'a [crate::terminal::protocol::SessionInfo],
+    pub results: &'a [String],
+    pub omitted: bool,
+    pub shortened: bool,
+    /// The typed request, when the envelope would offer the research intent on this turn (nothing prefetched).
+    pub research: Option<&'a str>,
+    pub sources: &'a mut response::Sources,
+    /// The turn's guest list: the ids of known sessions the user's own words may carry (`known_sessions`).
+    pub guests: &'a super::known_sessions::Guests<'a>,
+}
+
+impl Aether {
+    /// What `/native` saved: `None` while the user never chose (native for the Claude CLI only), `Some(true)` for `on` (every
+    /// engine with native tools), `Some(false)` for `off`. A read of one saved value; unchosen without memory.
+    pub fn native_tools_choice(&self) -> Option<bool> {
+        self.assistant.memory().and_then(|m| m.native_tools_choice())
+    }
+
+    /// Whether the user turned native tools on for every engine (`/native on`). The unchosen default is not that.
+    pub fn native_tools_enabled(&self) -> bool {
+        self.native_tools_choice() == Some(true)
+    }
+
+    /// `/native on|off|default`: saves the choice (`None` forgets it; audited like every change). It applies from the next turn.
+    pub fn set_native_tools_choice(&self, choice: Option<bool>) -> Result<(), String> {
+        let Some(memory) = self.assistant.memory() else { return Err("no hay memoria disponible para guardar /native".to_owned()) };
+        memory.set_native_tools_choice(choice, crate::collector::now_ms())
+    }
+
+    /// `/native on` or `/native off`.
+    pub fn set_native_tools_enabled(&self, on: bool) -> Result<(), String> {
+        self.set_native_tools_choice(Some(on))
+    }
+
+    /// Whether the saved choice covers this engine: `on` covers all, `off` none, and while the user never chose only the
+    /// explicit `claude` engine. Which engines have native tools at all is `native_engine`'s call.
+    fn native_covers(&self, engine: &str) -> bool {
+        self.native_tools_choice().unwrap_or(engine == "claude")
+    }
+
+    /// Whether the turn is answered natively: the setting covers the chosen engine and nothing makes this a turn the envelope must keep. A
+    /// failed-check continuation (`delegation_only`), a seeded follow-up (`continuing`), an explicit web-research request
+    /// (its confirmation card is opened by the envelope loop) and a question the prefetch already answers
+    /// (`synthesis_only`, one call) never are. `typed_research` is every typed message, not only research ones
+    /// (`say_scoped`), so only a request that names a public topic (`research::topic`) keeps the envelope.
+    pub(super) fn native_applies(&self, delegation_only: Option<&Path>, continuing: bool, typed_research: Option<&str>, synthesis_only: bool) -> bool {
+        let research = typed_research.is_some_and(|typed| super::research::topic(typed.trim().trim_matches(['¿', '?', '¡', '!']).trim()).is_some());
+        delegation_only.is_none() && !continuing && !research && !synthesis_only && self.engine().is_some() && self.native_covers(&self.assistant.engine_settings().engine)
+    }
+
+    /// The runner of the engine this turn is bound to, when that engine has native tools (S6): the Claude and Codex CLIs, and
+    /// the `anthropic-api`, `openai-api` and `deepseek` APIs, chosen explicitly. `agy`, `auto` and anything else keep the
+    /// envelope. Model and effort are the ones the envelope would use for that engine.
+    fn native_engine(&self, snapshot: &crate::assistant::engine::EngineSnapshot) -> Option<NativeEngine> {
+        let chosen = self.assistant.engine_settings().engine;
+        if !self.native_covers(&chosen) { return None; }
+        let id: &'static str = match chosen.as_str() {
+            "claude" => "claude",
+            "openai" => "openai",
+            "anthropic-api" => "anthropic-api",
+            "openai-api" => "openai-api",
+            "deepseek" => "deepseek",
+            _ => return None,
+        };
+        let runner: Arc<dyn NativeRunner> = {
+            // A test never finds a real CLI or key: it names the runner it wants (`set_native_runner_for`).
+            #[cfg(test)]
+            { let _ = snapshot; let hook = self.native_runner_for.lock().unwrap_or_else(|e| e.into_inner()).clone()?; hook(id)? }
+            #[cfg(not(test))]
+            {
+                use crate::assistant::availability::{self, Availability, Host};
+                match id {
+                    "claude" if availability::claude(&Host::current()) == Availability::Ready => Arc::new(crate::assistant_claude::ClaudeProvider::detect().native_runner()),
+                    "openai" if availability::openai(&Host::current()) == Availability::Ready => Arc::new(crate::assistant_codex::OpenAiProvider::detect().native_runner()),
+                    // The API providers the turn's snapshot built, with the model and effort applied (None: a CLI, or a disallowed DeepSeek base).
+                    "anthropic-api" | "openai-api" | "deepseek" => Arc::new(snapshot.provider_for(id)?.native_runner()?),
+                    _ => return None,
+                }
+            }
+        };
+        // What the turn's own snapshot provider carries is what the envelope sends on this turn (a file review's snapshot
+        // thinks one effort level deeper); without one, the saved choices.
+        let saved_effort = self.assistant.memory().and_then(|m| m.engine_efforts().remove(id));
+        let provider = snapshot.provider_for(id);
+        let model = provider.as_ref().map_or_else(|| self.assistant.engine_model(id), |p| p.model());
+        let effort = saved_effort.or_else(|| provider.as_ref().and_then(|p| p.effort()));
+        // A CLI engine's native turn is counted once on the provider the envelope counts its calls on (`record_native_run`).
+        let meter = provider.filter(|_| matches!(id, "claude" | "openai"));
+        Some(NativeEngine { id, runner, model, effort, meter })
+    }
+
+    /// The native turn, when it applies and its engine has native tools. `None` means the turn goes on exactly as it
+    /// would have without it: the envelope loop, with the inputs it was given.
+    pub(super) fn native_branch(&self, t: NativeTurn<'_>) -> Option<Result<String, AssistantError>> {
+        let native = self.native_engine(t.engine)?;
+        let plan = if self.plan.load(Ordering::SeqCst) { super::plan_rules() } else { String::new() };
+        let autonomy = if self.turn_edits_frozen() { self.autonomy_prompt(t.session_id, t.terminals) } else { String::new() };
+        let depth = if t.deep { NATIVE_DEPTH_NOTE } else { "" };
+        // The tool lines of these sections become the tool list; the prose stays in the message.
+        let sections = [super::live_test_tools::prompt_for(t.user).to_owned(), self.pipeline_prompt(t.user).to_owned(), super::github_ci::prompt_for(t.user).to_owned(), self.mcp_prompt()];
+        let catalogs = sections.concat();
+        let prose: String = sections.iter().map(|s| native_tools::strip_catalog_lines(s)).collect();
+        let suffix = format!("{}{prose}{plan}{autonomy}{depth}", t.cut);
+        // The same message the first envelope step builds (history, world, prefetch results, the user's words), on copies:
+        // a turn that falls back to the envelope starts from what it was given.
+        let (mut results, mut omitted, mut shortened) = (t.results.to_vec(), t.omitted, t.shortened);
+        // Only the engine's own prefetch data line says «no functions»; it is swapped as an element, never inside a text.
+        for line in results.iter_mut().filter(|r| r.as_str() == super::PREFETCH_DATA_LINE) { *line = NATIVE_DATA_LINE.to_owned(); }
+        let limit = t.engine.input_limit(None);
+        let (prompt, _) = super::fit_prompt(t.world, t.history, t.user, &mut results, &mut omitted, &mut shortened, false, t.user_limit, limit, &suffix, t.digest, t.guests);
+        // The rules travel as the system prompt (`native_tools::turn_rules`), so the stable prefix leaves the message.
+        let message = prompt.strip_prefix(super::stable_prompt_prefix())?;
+        let mut sources = std::mem::take(t.sources);
+        if results.len() == 1 && results[0].len() > context::results_budget(limit) { sources.clipped(); }
+        // The stable prefix as the envelope's Claude provider sends it: the marker, then the rules (fixed text only).
+        let system = format!("{}\n{}", crate::assistant::INFERENCE_MARKER, native_tools::turn_rules());
+        let research = t.research.filter(|_| !self.plan.load(Ordering::SeqCst));
+        let input = NativeInput {
+            user: t.user, profile: t.profile, delegation_only: None, engine: native.id, model: Some(&native.model), effort: native.effort.as_deref(),
+            system: &system, prompt: message, extra_catalogs: &catalogs, save_transcript: !t.engine.is_direct_api(), meter: native.meter.clone(), research, sources: Mutex::new(sources),
+        };
+        match self.native_turn(&input, native.runner.as_ref()) {
+            Err(e) if e.code == NATIVE_UNAVAILABLE => {
+                *t.sources = input.sources.into_inner().unwrap_or_else(|e| e.into_inner());
+                None
+            }
+            done => Some(done),
+        }
+    }
+
+    /// One call of this turn in the books, like the envelope's steps: who answered, and (CLI engines) the entry in the usage
+    /// log `/cost` and `/usage` read, once per native turn whatever the number of model turns inside the run. No ledger row
+    /// and no API spend: the envelope writes none for these engines. The API engines count each request through their
+    /// runner, where the envelope counts its calls (`Metered`, DeepSeek's spend log): counting here would count the turn twice.
+    fn record_native_run(&self, input: &NativeInput<'_>, answer: &NativeAnswer, elapsed: Duration) {
+        let engine = engine_label(input.engine);
+        self.note_engine(&crate::assistant::engine::EngineUse { engine, fell_back_from: None, reason: None });
+        if let Some(meter) = &input.meter { meter.meter_native_turn(&answer.usage.unwrap_or_default(), elapsed.as_millis() as u64); }
+    }
+
+    /// A native CLI turn that called a tool and did not answer (it asked, ran out of time or turns, or failed) is one call in the
+    /// usage log with unknown tokens, like the envelope step that asked. Only the CLI engines carry a `meter`: the API runners
+    /// already count each request, so nothing is added for them.
+    fn record_unanswered(&self, input: &NativeInput<'_>, elapsed: Duration) {
+        if let Some(meter) = &input.meter { meter.meter_native_turn(&Default::default(), elapsed.as_millis() as u64); }
+    }
+}
+
+#[cfg(test)]
+mod tests;

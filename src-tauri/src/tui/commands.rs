@@ -57,7 +57,7 @@ pub(crate) const PROVIDER_USAGE: &str = "/provider <motor>: auto | deepseek | ag
 pub(crate) const API_HELP: &str = "anthropic-api y openai-api: facturación por clave API (no sesión CLI). Guarda tu clave con /key anthropic o /key openai y elige modelo con /model y /effort. /prompt guardar no guarda mensajes de API directa.";
 
 /// `clear` stays the last row: the key machine's tests walk the table up to it.
-pub(crate) const COMMANDS: [Command; 68] = [
+pub(crate) const COMMANDS: [Command; 69] = [
     Command { name: "provider", usage: "/provider <motor>", about: "abre el selector de proveedor", takes_args: true },
     Command { name: KEY, usage: "/key deepseek|anthropic|openai", about: "guarda API key (DeepSeek/Anthropic/OpenAI)", takes_args: true },
     Command { name: "login", usage: "/login openai", about: "inicia sesión con OpenAI (Codex)", takes_args: true },
@@ -119,6 +119,7 @@ pub(crate) const COMMANDS: [Command; 68] = [
     Command { name: "hidden", usage: "/hidden", about: "lista los agentes ocultos", takes_args: false },
     Command { name: "tools", usage: "/tools", about: "muestra las herramientas registradas en el turno actual (con /edits on)", takes_args: false },
     Command { name: "edits", usage: "/edits on|off", about: "activa o apaga las ediciones micro de AETHER (apagado por defecto)", takes_args: true },
+    Command { name: "native", usage: "/native [on|off|default]", about: "herramientas nativas por MCP (por defecto solo en Claude Code)", takes_args: true },
     Command { name: "autonomy", usage: "/autonomy [preset|set|stop] [--project <ruta>]", about: "estado y control de la autonomía; stop la apaga al instante", takes_args: true },
     Command { name: "budget", usage: "/budget [set|clear] <ámbito> [valor]", about: "consumo hoy y semana; set/clear fijan topes (global, project, mission)", takes_args: true },
     Command { name: "mcp", usage: "/mcp [enable|disable|restart <nombre>]", about: "servidores MCP: estado y herramientas; enable, disable o restart un servidor", takes_args: true },

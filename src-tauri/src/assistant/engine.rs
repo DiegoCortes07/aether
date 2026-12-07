@@ -375,7 +375,7 @@ pub(crate) struct EngineSnapshot {
 impl EngineSnapshot {
     pub(crate) fn is_direct_api(&self) -> bool { self.direct_api.is_some() }
 
-    fn provider_for(&self, engine: &str) -> Option<Arc<dyn Provider>> {
+    pub(crate) fn provider_for(&self, engine: &str) -> Option<Arc<dyn Provider>> {
         match engine {
             "deepseek" => self.deepseek.clone(),
             "agy" => Some(self.primary.clone()),
@@ -1115,7 +1115,7 @@ mod tests {
         }
     }
     fn swap_rig(engine: &str) -> (Assistant, Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<String>>>) {
-        let (agy, agy_used) = Swappable::new("agy", "gemini-3.8-flash-low");
+        let (agy, agy_used) = Swappable::new("agy", "gemini-4-hydrogen-low");
         let (ds, ds_used) = Swappable::new("deepseek", "deepseek-flash");
         let a = Assistant::new(Arc::new(EventStore::new(10)), agy as Arc<dyn Provider>, None, Limits::default());
         let memory = Arc::new(Memory::open_in_memory().unwrap());
@@ -1142,10 +1142,10 @@ mod tests {
     #[test]
     fn the_agy_model_is_chosen_the_same_way_and_the_other_engine_is_untouched() {
         let (a, agy_used, ds_used) = swap_rig("agy");
-        a.set_model("agy", "gemini-3.8-flash-low", 5).unwrap();
+        a.set_model("agy", "gemini-4-hydrogen-low", 5).unwrap();
         a.set_model("deepseek", "deepseek-v4-pro", 6).unwrap();
         let (reply, used) = go(&a, None);
-        assert_eq!((reply.unwrap().model.as_str(), used.engine), ("gemini-3.8-flash-low", "agy"));
+        assert_eq!((reply.unwrap().model.as_str(), used.engine), ("gemini-4-hydrogen-low", "agy"));
         assert_eq!((agy_used.lock().unwrap().len(), ds_used.lock().unwrap().len()), (1, 0));
     }
 
@@ -1153,7 +1153,7 @@ mod tests {
     fn without_a_saved_model_the_provider_keeps_its_own() {
         let (a, _, _) = swap_rig("deepseek");
         assert_eq!(a.engine_model("deepseek"), "deepseek-flash");
-        assert_eq!(a.engine_model("agy"), "gemini-3.8-flash-low");
+        assert_eq!(a.engine_model("agy"), "gemini-4-hydrogen-low");
         assert_eq!(a.engine_model("claude"), "claude-sonnet-5-5", "a provider that is not wired falls back to the table's default");
         assert_eq!(go(&a, None).0.unwrap().model, "deepseek-flash");
         a.set_model("deepseek", "deepseek-v4-pro", 3).unwrap();
@@ -1173,7 +1173,7 @@ mod tests {
         assert_eq!(a.set_model("deepseek", "nope", 9).unwrap_err(), "Modelo desconocido");
         assert_eq!(a.set_model("gpt", "nope", 9).unwrap_err(), "Motor desconocido");
         let bare = Assistant::new(Arc::new(EventStore::new(10)), Fake::new("agy", vec![]) as Arc<dyn Provider>, None, Limits::default());
-        assert!(bare.set_model("agy", "gemini-3.8-flash-low", 1).unwrap_err().contains("memoria"));
+        assert!(bare.set_model("agy", "gemini-4-hydrogen-low", 1).unwrap_err().contains("memoria"));
     }
 
     #[test]
@@ -1209,7 +1209,7 @@ mod tests {
             assert_eq!((a.engine_settings().engine, a.engine_model("deepseek")), ("deepseek".to_owned(), "deepseek-v4-pro".to_owned()));
         }
         let bare = Assistant::new(Arc::new(EventStore::new(10)), Swappable::new("agy", "m").0 as Arc<dyn Provider>, None, Limits::default());
-        assert!(bare.set_engine_and_model("agy", "gemini-3.8-flash-low", 1).unwrap_err().contains("memoria"));
+        assert!(bare.set_engine_and_model("agy", "gemini-4-hydrogen-low", 1).unwrap_err().contains("memoria"));
     }
 
     #[test]
@@ -1219,7 +1219,7 @@ mod tests {
         a.set_model("deepseek", "deepseek-v4-pro", 3).unwrap();
         assert_eq!(a.active_model(), ("deepseek", "deepseek-v4-pro".to_owned()));
         a.set_engine("agy", true, 4).unwrap();
-        assert_eq!(a.active_model(), ("agy", "gemini-3.8-flash-low".to_owned()));
+        assert_eq!(a.active_model(), ("agy", "gemini-4-hydrogen-low".to_owned()));
     }
 
     #[test]

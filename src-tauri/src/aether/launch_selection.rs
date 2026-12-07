@@ -447,7 +447,7 @@ impl Aether {
                 let expires_at = crate::collector::now_ms() + QUESTION_MS;
                 let title = op.kind().into();
                 let parts = op_parts(&op);
-                (Pending::Op { op, danger: danger.clone(), expires_at }, title, what, parts, expires_at)
+                (Pending::Op { op, danger: danger.clone(), expires_at, transport: crate::persistence::current_transport() }, title, what, parts, expires_at)
             }
         };
         let mut slot = self.pending.lock().unwrap();

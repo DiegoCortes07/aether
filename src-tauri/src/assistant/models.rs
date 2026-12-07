@@ -45,7 +45,7 @@ const LOW_TO_HIGH: &[&str] = &["low", "medium", "high"];
 /// `none` is no thinking at all, what AETHER has always sent to DeepSeek.
 const DEEPSEEK_EFFORTS: &[&str] = &["none", "low", "high", "max"];
 
-const AGY_SRC: &str = "`agy models`, read 2026-11-13 (re-verified 2026-11-14; refreshed 2026-11-20 with Gemini 4 Neon)";
+const AGY_SRC: &str = "`agy models`, read 2026-12-06 from the CLI 1.5.25 `session/new` model list (Gemini 4 Hydrogen, Neon and Carbon, one orchestrator and the Claude 5.5 rows)";
 const CODEX_SRC: &str = "`codex debug models` (Codex 0.169.0, visibility \"list\", supported_reasoning_levels), read 2026-11-17";
 const CLAUDE_SRC: &str = "`claude --help` (2.1.325): --model takes a full name, --effort low|medium|high|xhigh|max; Anthropic models-overview and effort pages, read 2026-11-14";
 const DEEPSEEK_SRC: &str = "https://api-docs.deepseek.com/quick_start/pricing and the thinking_mode page, read 2026-11-14; also assistant_deepseek::MODEL, the model every DeepSeek request has used so far";
@@ -54,22 +54,18 @@ const DEEPSEEK: [Model; 2] = [
     efforts(model("deepseek-flash", "DeepSeek V4.1 Flash", DEEPSEEK_SRC), DEEPSEEK_EFFORTS, Some("none")),
     efforts(model("deepseek-v4-pro", "DeepSeek V4 Pro", DEEPSEEK_SRC), DEEPSEEK_EFFORTS, Some("none")),
 ];
-const AGY: [Model; 23] = [
-    model("gemini-3.8-flash-low", "Gemini 3.8 Flash (Low)", AGY_SRC),
-    model("gemini-3.8-flash-medium", "Gemini 3.8 Flash (Medium)", AGY_SRC),
-    model("gemini-3.8-flash-high", "Gemini 3.8 Flash (High)", AGY_SRC),
-    model("gemini-4-argon-low", "Gemini 4 Argon (Low)", AGY_SRC),
-    model("gemini-4-argon-medium", "Gemini 4 Argon (Medium)", AGY_SRC),
-    model("gemini-4-argon-high", "Gemini 4 Argon (High)", AGY_SRC),
-    model("gemini-4-hydrogen-low", "Gemini 4 Hydrogen (Low)", AGY_SRC),
+const AGY: [Model; 18] = [
     model("gemini-4-hydrogen-medium", "Gemini 4 Hydrogen (Medium)", AGY_SRC),
+    model("gemini-4-hydrogen-low", "Gemini 4 Hydrogen (Low)", AGY_SRC),
     model("gemini-4-hydrogen-high", "Gemini 4 Hydrogen (High)", AGY_SRC),
     model("gemini-4-hydrogen-xhigh", "Gemini 4 Hydrogen (XHigh)", AGY_SRC),
     model("gemini-4-neon-low", "Gemini 4 Neon (Low)", AGY_SRC),
     model("gemini-4-neon-medium", "Gemini 4 Neon (Medium)", AGY_SRC),
     model("gemini-4-neon-high", "Gemini 4 Neon (High)", AGY_SRC),
     model("gemini-4-neon-xhigh", "Gemini 4 Neon (XHigh)", AGY_SRC),
-    model("gemini-pro-orchestrator-g1-pro", "Orchestrator (Argon)", AGY_SRC),
+    model("gemini-4-carbon-low", "Gemini 4 Carbon (Low)", AGY_SRC),
+    model("gemini-4-carbon-medium", "Gemini 4 Carbon (Medium)", AGY_SRC),
+    model("gemini-4-carbon-high", "Gemini 4 Carbon (High)", AGY_SRC),
     model("gemini-pro-orchestrator-neon", "Orchestrator (Neon)", AGY_SRC),
     model("claude-opus-5-5-low", "Claude Opus 5.5 (Low)", AGY_SRC),
     model("claude-opus-5-5-medium", "Claude Opus 5.5 (Medium)", AGY_SRC),
@@ -77,7 +73,6 @@ const AGY: [Model; 23] = [
     model("claude-sonnet-5-5-low", "Claude Sonnet 5.5 (Low)", AGY_SRC),
     model("claude-sonnet-5-5-medium", "Claude Sonnet 5.5 (Medium)", AGY_SRC),
     model("claude-sonnet-5-5-high", "Claude Sonnet 5.5 (High)", AGY_SRC),
-    model("gpt-oss-120b-medium", "GPT-OSS 120B (Medium)", AGY_SRC),
 ];
 /// Claude's table leaves out the Mythos models on purpose: they are limited-availability, not something every account can select.
 const CLAUDE: [Model; 13] = [

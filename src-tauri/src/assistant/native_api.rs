@@ -1,0 +1,336 @@
+//! Native function calling for the direct API engines (odd/tasks/aether-mcp-native.md T8; S6, S8): `anthropic-api`, `openai-api`
+//! and `deepseek` call AETHER's tools themselves, through the MCP bridge of the turn.
+//!
+//! An API has no CLI to start the bridge relay, so this runner is the MCP client itself: it connects to the engine's
+//! endpoint with the turn's token (`mcp_config`), lists the tools, converts them to the provider's own format and loops:
+//! request, stream the text, make every tool call over the bridge (`tools/call`), send the results back, until the reply has
+//! no tool calls. Every call is therefore answered by the engine's `TurnTools` through `Aether::dispatch_call` (S8): plan
+//! mode, confirmations and the audit are unchanged, and this module never executes anything itself.
+//!
+//! One loop, two wire formats: Anthropic Messages (`tool_use` / `tool_result` blocks) and OpenAI-compatible Chat Completions
+//! (`tool_calls` / `tool` messages; OpenAI and DeepSeek). The key, endpoint, HTTP helper and fixed error wording are each
+//! provider's own. Fail closed: a name the bridge did not list, a server-side tool or any non-function call ends the run
+//! with `tool_use` before anything is called.
+mod stream;
+
+use crate::aether::mcp_bridge;
+use crate::aether::mcp_rpc::{PROTOCOL_VERSION, SERVER_NAME};
+use crate::aether::native_turn::{NativeAnswer, NativeRequest, NativeRunner};
+use crate::assistant::{models, usage::Usage, valid_model, AssistantError};
+use crate::assistant_deepseek::{KeySource, SpendLog};
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
+use stream::{Reply, ToolCall};
+
+type Result<T> = std::result::Result<T, AssistantError>;
+
+/// How long the run waits for the bridge to accept the connection.
+const BRIDGE_CONNECT: Duration = Duration::from_secs(5);
+/// How often a run looks at the cancel flag and the clock while the model streams.
+const WATCH_EVERY: Duration = Duration::from_millis(25);
+/// What the model reads when its arguments were not a JSON object: nothing was called.
+const BAD_ARGUMENTS: &str = "los argumentos de la llamada no son un objeto JSON válido: no se ejecutó. Repite la llamada con argumentos válidos.";
+
+/// The wire format of an API engine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wire { Anthropic, OpenAi, Deepseek }
+
+impl Wire {
+    /// The provider's own fixed wording for a failure code.
+    fn failer(self) -> fn(&'static str) -> AssistantError {
+        match self {
+            Self::Anthropic => crate::assistant_anthropic_api::fail,
+            Self::OpenAi => crate::assistant_openai_api::fail,
+            Self::Deepseek => crate::assistant_deepseek::native_fail,
+        }
+    }
+    fn fail(self, code: &'static str) -> AssistantError { self.failer()(code) }
+    /// The engine id of `models` (its efforts).
+    fn engine(self) -> &'static str {
+        match self { Self::Anthropic => "anthropic-api", Self::OpenAi => "openai-api", Self::Deepseek => "deepseek" }
+    }
+}
+
+/// Runs one native turn against a direct API. Built by the provider (`Provider::native_runner`), so it carries that provider's
+/// key source, endpoint, model and effort.
+#[derive(Clone)]
+pub struct ApiNativeRunner {
+    wire: Wire,
+    key: KeySource,
+    url: String,
+    model: String,
+    effort: Option<String>,
+    /// DeepSeek's spend log: its envelope calls record there, so do these.
+    spend: Option<Arc<SpendLog>>,
+    /// Told of every answered request (`Metered`): where the envelope's calls of a metered engine are counted.
+    on_call: Option<CallHook>,
+}
+
+/// What a metered engine does with each answered request of a native run: its model and what the request used.
+pub type CallHook = Arc<dyn Fn(&str, &Usage) + Send + Sync>;
+
+impl ApiNativeRunner {
+    pub fn new(wire: Wire, key: KeySource, url: &str, model: &str, effort: Option<&str>) -> Self {
+        Self { wire, key, url: url.to_owned(), model: model.to_owned(), effort: effort.map(str::to_owned), spend: None, on_call: None }
+    }
+
+    pub fn with_spend(mut self, spend: Arc<SpendLog>) -> Self { self.spend = Some(spend); self }
+
+    pub fn with_call_hook(mut self, hook: CallHook) -> Self { self.on_call = Some(hook); self }
+
+    /// One answered request, counted where the envelope counts the calls of this engine.
+    pub(crate) fn report_call(&self, model: &str, usage: &Usage) {
+        if let Some(hook) = &self.on_call { hook(model, usage); }
+    }
+
+    #[cfg(test)]
+    fn parts(&self) -> (Wire, String, String, Option<String>) { (self.wire, self.url.clone(), self.model.clone(), self.effort.clone()) }
+
+    fn key(&self) -> Option<String> {
+        let key = (self.key)()?;
+        let key = key.trim();
+        (!key.is_empty() && key.bytes().all(|b| b.is_ascii_graphic())).then(|| key.to_owned())
+    }
+
+    /// The body of one request: the same model and effort rules as the provider's envelope request, plus `tools`.
+    fn body(&self, model: &str, effort: Option<&str>, system: &str, tools: &[Value], messages: &[Value]) -> Value {
+        let mut body = match self.wire {
+            Wire::Anthropic => {
+                let mut body = json!({"model": model, "max_tokens": crate::assistant_anthropic_api::MAX_TOKENS, "stream": true, "messages": messages});
+                if !system.is_empty() { body["system"] = json!([{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}]); }
+                if let Some(effort) = effort { body["output_config"] = json!({"effort": effort}); }
+                body
+            }
+            Wire::OpenAi => {
+                let mut all = vec![json!({"role": "system", "content": system})];
+                all.extend(messages.iter().cloned());
+                let mut body = json!({"model": model, "messages": all, "stream": true, "stream_options": {"include_usage": true},
+                    "max_completion_tokens": crate::assistant_openai_api::MAX_COMPLETION_TOKENS});
+                if let Some(effort) = effort { body["reasoning_effort"] = json!(effort); }
+                body
+            }
+            Wire::Deepseek => {
+                // Thinking off unless an effort other than `none` is chosen: DeepSeek's own rules, in one place.
+                let mut body = crate::assistant_deepseek::request_body_with(model, effort, "");
+                let mut all = vec![json!({"role": "system", "content": system})];
+                all.extend(messages.iter().cloned());
+                body["messages"] = json!(all);
+                body["stream"] = json!(true);
+                body["stream_options"] = json!({"include_usage": true});
+                body
+            }
+        };
+        if !tools.is_empty() { body["tools"] = json!(tools); }
+        body
+    }
+
+    /// The provider's tool format for what the bridge listed, and the names it listed.
+    fn convert(&self, listed: &[Value]) -> (Vec<Value>, HashSet<String>) {
+        let (mut tools, mut names) = (Vec::new(), HashSet::new());
+        for tool in listed {
+            let Some(name) = tool["name"].as_str().filter(|n| !n.is_empty()) else { continue };
+            let description = tool["description"].as_str().unwrap_or_default();
+            let schema = if tool["inputSchema"].is_object() { tool["inputSchema"].clone() } else { json!({"type": "object"}) };
+            names.insert(name.to_owned());
+            tools.push(match self.wire {
+                Wire::Anthropic => json!({"name": name, "description": description, "input_schema": schema}),
+                _ => json!({"type": "function", "function": {"name": name, "description": description, "parameters": schema}}),
+            });
+        }
+        (tools, names)
+    }
+
+    /// The tool results as the next messages of the conversation.
+    fn results(&self, results: Vec<(String, String, bool)>) -> Vec<Value> {
+        match self.wire {
+            Wire::Anthropic => vec![json!({"role": "user", "content": results.into_iter().map(|(id, text, is_error)| {
+                let mut block = json!({"type": "tool_result", "tool_use_id": id, "content": text});
+                if is_error { block["is_error"] = json!(true); }
+                block
+            }).collect::<Vec<_>>()})],
+            _ => results.into_iter().map(|(id, text, _)| json!({"role": "tool", "tool_call_id": id, "content": text})).collect(),
+        }
+    }
+
+    /// One streamed request. The HTTP and the reading run on a thread, so a cancel or the deadline is noticed within
+    /// `WATCH_EVERY` even while the server is silent; the thread ends by itself at the request's own timeout.
+    fn request(&self, key: &str, body: &Value, cancel: &AtomicBool, deadline: Instant, on_text: &(dyn Fn(&str) + Sync)) -> Result<Reply> {
+        enum Update { Text(String), Done(Result<Reply>) }
+        let wire = self.wire;
+        let check = || {
+            if cancel.load(Ordering::SeqCst) { Err(wire.fail("cancelled")) }
+            else if Instant::now() >= deadline { Err(wire.fail("timeout")) }
+            else { Ok(()) }
+        };
+        check()?;
+        let (url, key, body) = (self.url.clone(), key.to_owned(), body.to_string());
+        let abandoned = Arc::new(AtomicBool::new(false));
+        let _abandon_on_exit = AbandonOnExit(abandoned.clone());
+        let flag = abandoned.clone();
+        let (tx, rx) = mpsc::sync_channel(8);
+        std::thread::Builder::new().name("aether-native-api".into()).spawn(move || {
+            let result = (|| {
+                let alive = || if flag.load(Ordering::SeqCst) { Err(wire.fail("cancelled")) } else { Ok(()) };
+                alive()?;
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() { return Err(wire.fail("timeout")); }
+                let response = match wire {
+                    Wire::Anthropic => crate::assistant_anthropic_api::send(&url, &key, &body, left)?,
+                    Wire::OpenAi => crate::assistant_openai_api::post(&url, &key, &body, left, &flag)?,
+                    Wire::Deepseek => crate::assistant_deepseek::send_request(&url, &key, &body, left, "text/event-stream")?,
+                };
+                let mut parser = stream::parser(wire);
+                stream::read(response.into_reader(), wire, &alive, &mut *parser, &mut |text| tx.send(Update::Text(text.to_owned())).map_err(|_| wire.fail("cancelled")))?;
+                parser.finish()
+            })();
+            let _ = tx.send(Update::Done(result)); // the receiver is gone after a cancel or the deadline
+        }).map_err(|_| wire.fail("network"))?;
+        loop {
+            check()?;
+            match rx.recv_timeout(WATCH_EVERY) {
+                Ok(update) => {
+                    check()?;
+                    match update {
+                        Update::Text(text) => on_text(&text),
+                        Update::Done(done) => return done,
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(wire.fail("network")),
+            }
+        }
+    }
+
+    fn record_spend(&self, model: &str, usage: &Usage) {
+        let Some(spend) = &self.spend else { return };
+        let hit = usage.cache_read.unwrap_or(0);
+        let miss = usage.cache_miss.unwrap_or_else(|| usage.input.unwrap_or(0).saturating_sub(hit));
+        spend.add_for(model, crate::deepseek_balance::now_ms(), crate::assistant_deepseek::Usage { cache_hit: hit, cache_miss: miss, output: usage.output.unwrap_or(0) });
+        // The unified usage log the envelope's DeepSeek calls also feed.
+        spend.usage_log().record("deepseek", model, crate::deepseek_balance::now_ms(), *usage);
+    }
+}
+
+struct AbandonOnExit(Arc<AtomicBool>);
+impl Drop for AbandonOnExit {
+    fn drop(&mut self) { self.0.store(true, Ordering::SeqCst); }
+}
+
+fn bridge_down() -> AssistantError { AssistantError::new("provider", "No se pudo usar las herramientas de AETHER") }
+
+/// The MCP client side of the bridge: the lock-step lines the CLI would have written to the relay's stdin.
+struct Bridge { client: mcp_bridge::Client, next: u64 }
+
+impl Bridge {
+    /// Connects with the label and token of `config` (`mcp_bridge::mcp_config`) and opens the MCP session.
+    fn open(config: &Value, wait: Duration) -> Result<Self> {
+        let args: Vec<&str> = config["mcpServers"][SERVER_NAME]["args"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+        let after = |flag: &str| args.iter().position(|a| *a == flag).and_then(|i| args.get(i + 1)).copied();
+        let (Some(label), Some(token)) = (after("--pipe"), after("--token")) else { return Err(bridge_down()) };
+        let client = mcp_bridge::Client::connect(label, token, wait.min(BRIDGE_CONNECT)).map_err(|_| bridge_down())?;
+        let mut bridge = Self { client, next: 0 };
+        bridge.rpc("initialize", json!({"protocolVersion": PROTOCOL_VERSION, "capabilities": {}, "clientInfo": {"name": "aether-api-runner", "version": env!("CARGO_PKG_VERSION")}}))?;
+        bridge.client.exchange(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}).to_string()).map_err(|_| bridge_down())?;
+        Ok(bridge)
+    }
+
+    /// The `result` of the response to `method`; notifications that come before it are ignored (the next `tools/list` reads the change).
+    fn rpc(&mut self, method: &str, params: Value) -> Result<Value> {
+        self.next += 1;
+        let id = self.next;
+        let line = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string();
+        let lines = self.client.exchange(&line).map_err(|_| bridge_down())?;
+        for text in lines {
+            let Ok(message) = serde_json::from_str::<Value>(&text) else { continue };
+            if message["id"] != json!(id) || message.get("method").is_some() { continue; }
+            return if message.get("error").is_some() { Err(bridge_down()) } else { Ok(message["result"].clone()) };
+        }
+        Err(bridge_down())
+    }
+
+    fn tools(&mut self) -> Result<Vec<Value>> {
+        Ok(self.rpc("tools/list", json!({}))?["tools"].as_array().cloned().unwrap_or_default())
+    }
+
+    /// The text of the tool's result and whether it is an error. A protocol error is the model's to read too.
+    fn call(&mut self, name: &str, args: Value) -> Result<(String, bool)> {
+        let result = self.rpc("tools/call", json!({"name": name, "arguments": args}))?;
+        let text = result["content"].as_array().map(|parts| parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join("\n")).unwrap_or_default();
+        Ok((text, result["isError"].as_bool().unwrap_or(false)))
+    }
+}
+
+fn add(total: &mut Option<u64>, more: Option<u64>) {
+    *total = match (*total, more) {
+        (Some(a), Some(b)) => a.checked_add(b),
+        (a, None) => a,
+        (None, b) => b,
+    };
+}
+
+fn sum(total: &mut Usage, more: &Usage) {
+    add(&mut total.input, more.input);
+    add(&mut total.output, more.output);
+    add(&mut total.cache_read, more.cache_read);
+    add(&mut total.cache_write, more.cache_write);
+    add(&mut total.cache_miss, more.cache_miss);
+}
+
+impl NativeRunner for ApiNativeRunner {
+    fn run_native(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer> {
+        let wire = self.wire;
+        let started = Instant::now();
+        let deadline = started + req.wall_clock;
+        let check = || {
+            if cancel.load(Ordering::SeqCst) { Err(wire.fail("cancelled")) }
+            else if Instant::now() >= deadline { Err(wire.fail("timeout")) }
+            else { Ok(()) }
+        };
+        check()?;
+        let key = self.key().ok_or_else(|| wire.fail("no_key"))?;
+        // What the engine chose for this turn, held to the same table the provider checks: an unknown effort never reaches the request.
+        let model = req.model.map(|m| models::canonical(wire.engine(), m)).filter(|m| valid_model(m)).unwrap_or(&self.model);
+        let effort = req.effort.and_then(|e| models::find_effort(wire.engine(), model, e)).or(self.effort.as_deref());
+        let mut bridge = Bridge::open(&req.mcp_config, deadline.saturating_duration_since(Instant::now()))?;
+        let mut messages = vec![json!({"role": "user", "content": req.prompt})];
+        let (mut total, mut reported, mut tool_turns) = (Usage::default(), None, 0u32);
+        loop {
+            check()?;
+            // Listed again for every request: a plan-mode toggle changes what the model may see (S2).
+            let (tools, names) = self.convert(&bridge.tools()?);
+            check()?;
+            let reply = self.request(&key, &self.body(model, effort, req.system, &tools, &messages), cancel, deadline, on_text)?;
+            sum(&mut total, &reply.usage);
+            reported = reply.model.clone().or(reported);
+            self.record_spend(model, &reply.usage);
+            self.report_call(model, &reply.usage);
+            if reply.calls.is_empty() {
+                total.elapsed_ms = Some(started.elapsed().as_millis() as u64);
+                return Ok(NativeAnswer { text: reply.text.trim().to_owned(), model: reported.unwrap_or_else(|| model.to_owned()), usage: Some(total) });
+            }
+            // Nothing is called unless every call names a tool the bridge listed.
+            if reply.calls.iter().any(|call| !names.contains(&call.name)) { return Err(wire.fail("tool_use")); }
+            tool_turns += 1;
+            if tool_turns > req.max_turns { return Err(AssistantError::new("max_turns", "El modelo llegó al límite de pasos de la consulta")); }
+            messages.push(reply.assistant);
+            let mut results = Vec::new();
+            for ToolCall { id, name, args } in reply.calls {
+                // A call that asked the user (S3) or the user's stop sets `cancel`: the calls queued behind it are not made.
+                check()?;
+                let (text, is_error) = match args {
+                    Some(args) => bridge.call(&name, args)?,
+                    None => (BAD_ARGUMENTS.to_owned(), true),
+                };
+                results.push((id, text, is_error));
+            }
+            check()?;
+            messages.extend(self.results(results));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

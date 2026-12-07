@@ -124,7 +124,7 @@ fn fit_prompt_drops_oldest_history_and_truncates_world_when_base_exceeds_limit()
     let world = format!("HEAD-WORLD {}", "w".repeat(4_000));
     let user = "quiero 3 agentes mas en aether";
     let (mut results, mut omitted, mut shortened) = (Vec::new(), false, false);
-    let (prompt, _) = fit_prompt(&world, &history, user, &mut results, &mut omitted, &mut shortened, false, USER_CHARS, limit, "", "");
+    let (prompt, _) = fit_prompt(&world, &history, user, &mut results, &mut omitted, &mut shortened, false, USER_CHARS, limit, "", "", &crate::aether::known_sessions::Guests::none());
     assert!(prompt.len() <= limit, "prompt {} must fit inside {limit}", prompt.len());
     assert!(prompt.contains(user), "current user message is preserved");
     assert!(section(&prompt, "history").contains("turn-11"), "newest history turn is kept");
@@ -133,7 +133,7 @@ fn fit_prompt_drops_oldest_history_and_truncates_world_when_base_exceeds_limit()
     // Even with empty history and an oversized world (e.g. 20 KB world on a 64 KiB cap), world is truncated to fit.
     let huge_world = format!("WORLD-START {}", "é".repeat(15_000));
     let (mut results, mut omitted, mut shortened) = (Vec::new(), false, false);
-    let (prompt, _) = fit_prompt(&huge_world, &[], user, &mut results, &mut omitted, &mut shortened, false, USER_CHARS, limit, "", "");
+    let (prompt, _) = fit_prompt(&huge_world, &[], user, &mut results, &mut omitted, &mut shortened, false, USER_CHARS, limit, "", "", &crate::aether::known_sessions::Guests::none());
     assert!(prompt.len() <= limit, "prompt {} must fit inside {limit}", prompt.len());
     assert!(prompt.contains(user));
     assert!(section(&prompt, "world").starts_with("WORLD-START"));
@@ -141,7 +141,7 @@ fn fit_prompt_drops_oldest_history_and_truncates_world_when_base_exceeds_limit()
 
     // Safety: a synthetic limit smaller than RULES alone must still terminate cleanly.
     let (mut results, mut omitted, mut shortened) = (Vec::new(), false, false);
-    let (prompt, _) = fit_prompt("small world", &history, user, &mut results, &mut omitted, &mut shortened, false, USER_CHARS, 100, "", "");
+    let (prompt, _) = fit_prompt("small world", &history, user, &mut results, &mut omitted, &mut shortened, false, USER_CHARS, 100, "", "", &crate::aether::known_sessions::Guests::none());
     assert!(section(&prompt, "history").is_empty());
     assert!(section(&prompt, "world").trim().is_empty());
 }
@@ -164,7 +164,7 @@ fn u5_a_small_budget_trims_whole_results_and_a_large_one_keeps_them_all() {
     for (limit, user_chars, trims) in [(crate::assistant::Limits::default().input_bytes, USER_CHARS, true), (crate::assistant::engine::DEEPSEEK_INPUT_BYTES, USER_CHARS_LARGE, false)] {
         let mut results: Vec<String> = (1..=9).map(envelope).collect();
         let (mut omitted, mut shortened) = (false, false);
-        let (prompt, _) = fit_prompt("w", &[], "pregunta", &mut results, &mut omitted, &mut shortened, false, user_chars, limit, "", "");
+        let (prompt, _) = fit_prompt("w", &[], "pregunta", &mut results, &mut omitted, &mut shortened, false, user_chars, limit, "", "", &crate::aether::known_sessions::Guests::none());
         assert!(prompt.len() <= limit, "{} > {limit}", prompt.len());
         assert_eq!(omitted || shortened, trims, "limit {limit}");
         if !trims { assert_eq!((1..=9).filter(|n| prompt.contains(&format!("[{n}.1] read_file"))).count(), 9); }

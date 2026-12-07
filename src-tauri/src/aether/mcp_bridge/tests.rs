@@ -1,0 +1,300 @@
+use super::*;
+use serde_json::json;
+use std::io::Cursor;
+use std::sync::atomic::AtomicBool;
+use std::sync::{mpsc, Mutex};
+use std::time::Duration;
+
+const TIMEOUT: Duration = Duration::from_secs(5);
+
+struct Fake { changed: AtomicBool, calls: Mutex<Vec<(String, Value)>> }
+impl ToolHost for Fake {
+    fn tools(&self) -> Vec<Value> { vec![json!({"name": "echo"})] }
+    fn call(&self, name: &str, args: Value) -> (String, bool) {
+        self.calls.lock().unwrap().push((name.to_owned(), args.clone()));
+        if name == "boom" { ("fallo".into(), true) } else { (format!("ok {args}"), false) }
+    }
+    fn take_list_changed(&self) -> bool { self.changed.swap(false, Ordering::SeqCst) }
+}
+
+/// A running engine side on a fresh label; stopped and joined when dropped.
+struct Engine { label: String, token: String, stop: Arc<AtomicBool>, fake: Arc<Fake>, thread: Option<std::thread::JoinHandle<()>> }
+impl Engine {
+    fn start() -> Self {
+        let (label, token) = (new_label(), new_token());
+        let fake = Arc::new(Fake { changed: AtomicBool::new(false), calls: Mutex::new(Vec::new()) });
+        let host: Arc<dyn ToolHost + Send + Sync> = fake.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = serve(&label, &token, host, stop.clone()).expect("bind");
+        Self { label, token, stop, fake, thread: Some(thread) }
+    }
+    fn client(&self) -> io::Result<Client> { Client::connect(&self.label, &self.token, TIMEOUT) }
+    fn calls(&self) -> usize { self.fake.calls.lock().unwrap().len() }
+}
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() { let _ = thread.join(); }
+    }
+}
+
+fn request(id: u64, method: &str, params: Value) -> String {
+    json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string()
+}
+fn parse(lines: &[String]) -> Vec<Value> { lines.iter().map(|l| serde_json::from_str(l).unwrap()).collect() }
+
+#[test]
+fn tools_list_and_tools_call_reach_the_host_over_a_real_endpoint() {
+    let engine = Engine::start();
+    let mut client = engine.client().expect("auth");
+    let listed = parse(&client.exchange(&request(1, "tools/list", json!({}))).unwrap());
+    assert_eq!(listed, vec![json!({"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "echo"}]}})]);
+    let ok = parse(&client.exchange(&request(2, "tools/call", json!({"name": "echo", "arguments": {"a": 1}}))).unwrap());
+    assert_eq!(ok[0]["result"], json!({"content": [{"type": "text", "text": "ok {\"a\":1}"}], "isError": false}));
+    let bad = parse(&client.exchange(&request(3, "tools/call", json!({"name": "boom", "arguments": {}}))).unwrap());
+    assert_eq!(bad[0]["result"], json!({"content": [{"type": "text", "text": "fallo"}], "isError": true}));
+    assert_eq!(engine.fake.calls.lock().unwrap()[0], ("echo".to_owned(), json!({"a": 1})));
+}
+
+#[test]
+fn a_wrong_token_is_dropped_without_calling_the_host_and_the_next_client_still_works() {
+    let engine = Engine::start();
+    assert!(Client::connect(&engine.label, "not-the-token", TIMEOUT).is_err());
+    assert_eq!(engine.calls(), 0);
+    let mut client = engine.client().expect("right token after a wrong one");
+    assert_eq!(parse(&client.exchange(&request(1, "ping", json!({}))).unwrap())[0]["result"], json!({}));
+}
+
+#[test]
+fn a_line_before_auth_is_dropped_without_calling_the_host() {
+    let engine = Engine::start();
+    let stream = IpcStream::connect(&engine.label, TIMEOUT).unwrap();
+    let mut session = Session::connect(stream, |s: &IpcStream| s.verify_peer_user()).unwrap();
+    session.write(&ClientMsg::Line { text: request(1, "tools/call", json!({"name": "echo"})) }).unwrap();
+    assert!(session.read::<ServerMsg>().is_err(), "nothing is echoed back");
+    assert_eq!(engine.calls(), 0);
+}
+
+#[test]
+fn a_notification_gets_empty_lines() {
+    let engine = Engine::start();
+    let mut client = engine.client().unwrap();
+    let out = client.exchange(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}).to_string()).unwrap();
+    assert!(out.is_empty());
+}
+
+#[test]
+fn a_list_change_arrives_before_the_response_in_the_same_lines() {
+    let engine = Engine::start();
+    let mut client = engine.client().unwrap();
+    engine.fake.changed.store(true, Ordering::SeqCst);
+    let out = parse(&client.exchange(&request(9, "tools/list", json!({}))).unwrap());
+    assert_eq!(out.len(), 2);
+    assert_eq!(out[0], json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}));
+    assert_eq!(out[1]["id"], 9);
+}
+
+#[test]
+fn a_line_that_is_not_json_is_ignored_and_the_session_continues() {
+    let engine = Engine::start();
+    let mut client = engine.client().unwrap();
+    assert!(client.exchange("this is not json").unwrap().is_empty());
+    assert_eq!(parse(&client.exchange(&request(1, "ping", json!({}))).unwrap())[0]["id"], 1);
+}
+
+#[test]
+fn stop_ends_the_serve_thread_and_releases_the_label() {
+    let mut engine = Engine::start();
+    engine.stop.store(true, Ordering::SeqCst);
+    let thread = engine.thread.take().unwrap();
+    let (done, finished) = mpsc::channel();
+    std::thread::spawn(move || { let _ = thread.join(); let _ = done.send(()); });
+    finished.recv_timeout(Duration::from_secs(3)).expect("the thread ends within about one accept timeout");
+    let rebound = ipc::bind(&engine.label, None);
+    assert!(rebound.is_ok(), "the label can be bound again");
+}
+
+#[test]
+fn stop_ends_the_thread_even_with_an_idle_authenticated_client() {
+    let mut engine = Engine::start();
+    let _client = engine.client().unwrap();
+    std::thread::sleep(Duration::from_millis(700)); // longer than the accept timeout: an idle client is not dropped
+    engine.stop.store(true, Ordering::SeqCst);
+    let thread = engine.thread.take().unwrap();
+    let (done, finished) = mpsc::channel();
+    std::thread::spawn(move || { let _ = thread.join(); let _ = done.send(()); });
+    finished.recv_timeout(Duration::from_secs(3)).expect("stop interrupts the idle read");
+}
+
+#[test]
+fn an_idle_client_keeps_its_session_past_the_accept_timeout() {
+    let engine = Engine::start();
+    let mut client = engine.client().unwrap();
+    std::thread::sleep(Duration::from_millis(700));
+    assert_eq!(parse(&client.exchange(&request(1, "ping", json!({}))).unwrap())[0]["id"], 1);
+}
+
+/// Documented behavior: one connection at a time. A second client waits for the first to leave, then is served; the
+/// first is never disturbed meanwhile.
+#[test]
+fn a_second_client_waits_until_the_first_leaves_then_is_served() {
+    let engine = Engine::start();
+    let mut first = engine.client().unwrap();
+    let (label, token) = (engine.label.clone(), engine.token.clone());
+    let second = std::thread::spawn(move || {
+        let mut client = Client::connect(&label, &token, Duration::from_secs(10)).expect("served after the first leaves");
+        client.exchange(&request(2, "ping", json!({}))).unwrap()
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(parse(&first.exchange(&request(1, "ping", json!({}))).unwrap())[0]["id"], 1);
+    drop(first);
+    assert_eq!(parse(&second.join().unwrap())[0]["id"], 2);
+}
+
+fn run_relay(input: &str, connect: impl FnOnce() -> io::Result<Client>) -> (i32, Vec<Value>, String) {
+    let mut output = Vec::new();
+    let code = relay(Cursor::new(input.as_bytes().to_vec()), &mut output, connect);
+    let text = String::from_utf8(output).unwrap();
+    (code, text.lines().map(|l| serde_json::from_str(l).unwrap()).collect(), text)
+}
+
+#[test]
+fn the_relay_forwards_lines_in_order_and_ends_cleanly_on_eof() {
+    let engine = Engine::start();
+    let input = format!("{}\n\n{}\r\n{}\n", request(1, "ping", json!({})), request(2, "tools/list", json!({})),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let (code, out, _) = run_relay(&input, || engine.client());
+    assert_eq!(code, 0);
+    assert_eq!(out.iter().map(|m| m["id"].clone()).collect::<Vec<_>>(), vec![json!(1), json!(2)]);
+}
+
+#[test]
+fn the_relay_on_empty_input_exits_zero_without_connecting() {
+    let (code, out, _) = run_relay("", || panic!("must not connect"));
+    assert_eq!((code, out.len()), (0, 0));
+}
+
+#[test]
+fn an_oversized_line_ends_the_relay() {
+    let big = "a".repeat(mcp_rpc::MAX_FRAME + 10);
+    let (code, out, _) = run_relay(&format!("{big}\n{}\n", request(1, "ping", json!({}))), || panic!("must not connect"));
+    assert_eq!(code, 1);
+    assert!(out.is_empty());
+}
+
+#[test]
+fn an_unreachable_engine_answers_the_waiting_request_with_32000_and_no_secret() {
+    let token = "secret-token-0123";
+    let label = new_label();
+    let (code, out, text) = run_relay(&format!("{}\n", request(3, "ping", json!({}))), || Client::connect(&label, token, Duration::from_millis(200)));
+    assert_eq!(code, 1);
+    assert_eq!(out, vec![json!({"jsonrpc": "2.0", "id": 3, "error": {"code": -32000, "message": "AETHER no está disponible"}})]);
+    assert!(!text.contains(token) && !text.contains(&label));
+}
+
+#[test]
+fn an_unreachable_engine_leaves_a_notification_unanswered() {
+    let (code, out, _) = run_relay(&format!("{}\n", json!({"jsonrpc": "2.0", "method": "notifications/initialized"})),
+        || Err(io::Error::other("down")));
+    assert_eq!((code, out.len()), (1, 0));
+}
+
+#[test]
+fn a_wrong_token_reads_as_unreachable_in_the_relay() {
+    let engine = Engine::start();
+    let (code, out, text) = run_relay(&format!("{}\n", request(4, "ping", json!({}))), || Client::connect(&engine.label, "wrong-token", TIMEOUT));
+    assert_eq!((code, out[0]["id"].clone()), (1, json!(4)));
+    assert!(!text.contains("wrong-token"));
+    assert_eq!(engine.calls(), 0);
+}
+
+#[test]
+fn mcp_config_names_the_bridge_and_keeps_the_token_only_in_the_args() {
+    let config = mcp_config(Path::new("/opt/apps/aether-tui"), "aether-mcp-0123456789ab", "tok-123");
+    assert_eq!(config, json!({"mcpServers": {"aether": {
+        "command": "/opt/apps/aether-tui",
+        "args": ["--mcp-bridge", "--pipe", "aether-mcp-0123456789ab", "--token", "tok-123"],
+    }}}));
+    assert_eq!(config.to_string().matches("tok-123").count(), 1);
+    assert_eq!(config["mcpServers"][mcp_rpc::SERVER_NAME]["args"][4], "tok-123");
+}
+
+#[test]
+fn tokens_and_labels_have_the_promised_shape() {
+    let (a, b) = (new_token(), new_token());
+    assert_eq!(a.len(), 64);
+    assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
+    assert_ne!(a, b);
+    let label = new_label();
+    assert!(label.starts_with("aether-mcp-") && label.len() == "aether-mcp-".len() + 12, "{label}");
+    assert!(label.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'));
+    assert_ne!(label, new_label());
+}
+
+#[test]
+fn constant_time_eq_compares_content_and_length() {
+    assert!(constant_time_eq(b"abc", b"abc"));
+    assert!(constant_time_eq(b"", b""));
+    assert!(!constant_time_eq(b"abc", b"abd"));
+    assert!(!constant_time_eq(b"abc", b"abcd"));
+    assert!(!constant_time_eq(b"abcd", b"abc"));
+    assert!(!constant_time_eq(b"", b"a"));
+}
+
+fn args(list: &[&str]) -> Vec<OsString> { list.iter().map(OsString::from).collect() }
+
+#[test]
+fn the_arguments_are_strict_and_a_rejection_exits_two() {
+    assert_eq!(parse_args(&args(&["--pipe", "l", "--token", "t"])), Some(("l".to_owned(), "t".to_owned())));
+    assert_eq!(parse_args(&args(&["--token", "t", "--pipe", "l"])), Some(("l".to_owned(), "t".to_owned())));
+    for bad in [&["--pipe", "l"][..], &["--token", "t"], &[], &["--pipe", "l", "--pipe", "m", "--token", "t"],
+        &["--pipe", "l", "--token", "t", "--token", "u"], &["--pipe", "l", "--token", "t", "--extra"],
+        &["--pipe", "l", "--token"], &["--pipe", "l", "--token", "t", "x"]] {
+        assert_eq!(parse_args(&args(bad)), None, "{bad:?}");
+        assert_eq!(main(&args(bad)), 2, "{bad:?}");
+    }
+}
+
+/// A same-user peer that connects and then sends a frame header and one byte at a time, for `how_long`.
+fn trickle(label: &str, how_long: Duration) -> std::thread::JoinHandle<()> {
+    let mut stream = IpcStream::connect(label, TIMEOUT).expect("connect");
+    std::thread::spawn(move || {
+        let mut bytes = 1_048_576u32.to_le_bytes().to_vec();
+        bytes.extend([b' '; 600]);
+        let started = Instant::now();
+        for byte in bytes {
+            if started.elapsed() > how_long || stream.write_all(&[byte]).is_err() { break; }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    })
+}
+
+#[test]
+fn a_peer_trickling_bytes_cannot_outlive_the_auth_window() {
+    let engine = Engine::start();
+    let attacker = trickle(&engine.label, Duration::from_secs(9));
+    // The window is 5 s: a second later the slot must be free for the real client.
+    std::thread::sleep(AUTH_WINDOW + Duration::from_secs(1));
+    assert!(Client::connect(&engine.label, &engine.token, Duration::from_secs(3)).is_ok(), "the trickler still holds the only slot");
+    let _ = attacker.join();
+}
+
+#[test]
+fn stop_ends_the_thread_while_a_peer_trickles() {
+    let mut engine = Engine::start();
+    let attacker = trickle(&engine.label, Duration::from_secs(9));
+    std::thread::sleep(Duration::from_secs(1));
+    engine.stop.store(true, Ordering::SeqCst);
+    let thread = engine.thread.take().unwrap();
+    let (done, finished) = mpsc::channel();
+    std::thread::spawn(move || { let _ = thread.join(); let _ = done.send(()); });
+    finished.recv_timeout(Duration::from_secs(3)).expect("stop must not wait for the trickler");
+    let _ = attacker.join();
+}
+
+#[test]
+fn serve_refuses_an_empty_token() {
+    let host: Arc<dyn ToolHost + Send + Sync> = Arc::new(Fake { changed: AtomicBool::new(false), calls: Mutex::new(Vec::new()) });
+    let refused = serve(&new_label(), "", host, Arc::new(AtomicBool::new(false)));
+    assert_eq!(refused.err().map(|e| e.kind()), Some(io::ErrorKind::InvalidInput));
+}

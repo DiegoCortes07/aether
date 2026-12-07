@@ -404,3 +404,13 @@ fn an_effort_the_model_lacks_or_a_non_token_is_refused_and_a_model_change_keeps_
     assert_eq!(p.with_model("opus").unwrap().with_effort("high").unwrap().model(), "opus", "an old alias still resolves its efforts");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn a_429_inside_a_path_or_an_id_is_not_a_rate_limit() {
+    for raw in ["boom C:/ws/aether-mcp-1a429b2c.json", "request_id req_0429abc failed", "4290 files"] {
+        assert_eq!(provider_error(raw).message, "Claude Code informó un error", "{raw}");
+    }
+    for raw in ["HTTP 429 Too Many Requests", "error: 429", "(429)", "status=429."] {
+        assert!(provider_error(raw).message.contains("límite"), "{raw}");
+    }
+}

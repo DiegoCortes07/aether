@@ -20,7 +20,9 @@ use std::{
 };
 
 pub const AGENT_NAME: &str = "radar-summarizer";
-pub const DEFAULT_MODEL: &str = "gemini-3.8-flash-low";
+pub const DEFAULT_MODEL: &str = "gemini-4-hydrogen-medium";
+/// Arguments of a discarded native call that may be kept to run it as an envelope call.
+const MAX_NATIVE_ARGS_BYTES: usize = 16 * 1024;
 
 const AGENT_FILE: &str = "---
 name: radar-summarizer
@@ -112,8 +114,50 @@ fn provider_error(raw: &str) -> AssistantError {
     AssistantError::new("provider", msg)
 }
 
+/// «Unknown model ID» (-32602) from `session/set_model`. The sentence is built from OUR model id, never from the provider's text.
+fn unknown_model(err: &serde_json::Value, model: &str) -> Option<AssistantError> {
+    let said_unknown = err["code"].as_i64() == Some(-32602) && err["message"].as_str().is_some_and(|m| m.to_ascii_lowercase().contains("unknown model"));
+    (said_unknown && valid_model(model)).then(|| AssistantError::new("provider", format!("AGY no conoce el modelo `{model}`: elige otro con /model.")))
+}
+
 fn tool_use() -> AssistantError {
-    AssistantError::new("tool_use", "AGY intentó usar una herramienta nativa; se descartó la respuesta")
+    tool_use_of("", "")
+}
+
+/// One word of a tool's name or kind as the trace may keep it: letters, digits and `_-./:` only, 40 at most.
+fn tool_tag(raw: &Value) -> String {
+    raw.as_str().unwrap_or("").split_whitespace().next().unwrap_or("")
+        .chars().filter(|c| c.is_ascii_alphanumeric() || "_-./:".contains(*c)).take(40).collect()
+}
+
+fn tool_use_of(name: &str, kind: &str) -> AssistantError {
+    AssistantError::tool_use("AGY intentó usar una herramienta nativa; se descartó la respuesta", name, kind)
+}
+
+/// `[A-Za-z0-9_]{1,40}`, the whole string.
+fn plain_name(name: &str) -> bool { (1..=40).contains(&name.len()) && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') }
+
+/// The tool of an ACP `tool_call` / `tool_call_update` (or of the call a permission request carries), by name and kind;
+/// plus the call itself when its name is a plain identifier and its arguments (`rawInput`, or `args`) are a bounded object.
+fn tool_use_from_call(call: &Value) -> AssistantError {
+    let fields = [&call["toolName"], &call["name"], &call["title"]];
+    // A name is a plain identifier as a whole; anything else the provider put there (a title with a path) is only «unknown».
+    let name = fields.iter().find_map(|f| f.as_str().filter(|n| plain_name(n))).map(str::to_owned)
+        .unwrap_or_else(|| if fields.iter().any(|f| f.as_str().is_some_and(|n| !n.trim().is_empty())) { "unknown".to_owned() } else { String::new() });
+    let err = tool_use_of(&name, &tool_tag(&call["kind"]));
+    let named = [&call["toolName"], &call["name"]].into_iter().filter_map(|n| n.as_str()).find(|n| plain_name(n));
+    let args = [&call["rawInput"], &call["args"]].into_iter().find(|a| a.is_object()).filter(|a| a.to_string().len() <= MAX_NATIVE_ARGS_BYTES);
+    match (named, args) {
+        (Some(tool), Some(args)) => err.with_call(tool, args.clone()),
+        _ => err,
+    }
+}
+
+/// A server-to-client request: the tool call it carries when it has one, else only the method as the kind.
+fn tool_use_from_request(request: &Value) -> AssistantError {
+    let call = &request["params"]["toolCall"];
+    let err = tool_use_from_call(call);
+    if err.detail.is_some() { err } else { tool_use_of("", &tool_tag(&request["method"])) }
 }
 
 fn early_finish(reason: &str) -> AssistantError {
@@ -144,7 +188,7 @@ pub fn parse_stream(bytes: &[u8]) -> Result<ProviderReply, AssistantError> {
             Some("step_update") => {
                 let s = &v["step_update"];
                 if s["step_type"].as_str() == Some("tool") || s.get("tool_name").is_some() || s.get("tool_info").is_some() {
-                    return Err(tool_use());
+                    return Err(tool_use_of(&s["tool_name"].as_str().map(|n| if plain_name(n) { n } else { "unknown" }).unwrap_or(""), ""));
                 }
             }
             Some("result") => result = Some(v["result"].clone()),
@@ -265,14 +309,14 @@ impl AcpWorker {
             // No server-to-client request is supported; never perform it or return a tool result.
             if v.get("method").is_some() && v.get("id").is_some() {
                 self.cancel_session(session_id);
-                return Err((tool_use(), false));
+                return Err((tool_use_from_request(&v), false));
             }
             if v["method"].as_str() == Some("session/update") {
                 let update = &v["params"]["update"];
                 match update["sessionUpdate"].as_str() {
                     Some("tool_call") | Some("tool_call_update") => {
                         self.cancel_session(session_id);
-                        return Err((tool_use(), false));
+                        return Err((tool_use_from_call(update), false));
                     }
                     Some("agent_message_chunk") if session_id.is_some() && v["params"]["sessionId"].as_str() == session_id => {
                         if update["content"]["type"].as_str() == Some("text") {
@@ -316,6 +360,7 @@ impl AcpWorker {
         let model_resp = self.wait_response(model_id, Some(&sid), None, None, stop, limits, start, &mut used)?;
         if let Some(err) = model_resp.get("error") {
             let _ = self.close_session(&sid, stop, limits, &mut used);
+            if let Some(e) = unknown_model(err, model) { return Err((e, true)); }
             return Err((provider_error(err["message"].as_str().unwrap_or("")), true));
         }
 

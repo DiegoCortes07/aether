@@ -1,0 +1,10 @@
+[
+  {"question": "¿En qué rama está el repositorio de Aether (C:\\Users\\diego\\Aether) y cuál es su último commit?"},
+  {"question": "¿Qué agentes trabajaron hoy en mis proyectos y en qué carpeta estaba cada uno?"},
+  {"question": "¿Qué worktrees tiene Aether ahora y cuáles tienen trabajo que todavía no está integrado en main?"},
+  {"question": "¿Qué hizo la sesión más reciente del worktree arreglar-la-cadena-de-proveedores-y-el? Resúmelo en tres puntos."},
+  {"question": "¿Dónde se define MAX_STEPS en Aether y qué pasa cuando un turno llega a ese límite?"},
+  {"question": "Lee src-tauri/src/aether/protocol.rs y explícame cómo repara AETHER una respuesta del modelo que no es JSON válido."},
+  {"question": "Compara la rama aether/arreglar-la-cadena-de-proveedores-y-el-611e43 con main: qué commits tiene que main no tiene y qué archivos tocó."},
+  {"question": "¿Qué está haciendo ahora el agente más reciente que trabaja en Aether, cuál es su objetivo, qué lleva hecho según git y qué le falta?"}
+]

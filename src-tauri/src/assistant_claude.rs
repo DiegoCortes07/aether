@@ -25,7 +25,7 @@ const ARGS: [&str; 15] = [
 ];
 
 /// Keep direct-API keys in the parent and preserve the CLI's login, billing, endpoint and model.
-const SCRUBBED_ENV: [&str; 13] = [
+pub(crate) const SCRUBBED_ENV: [&str; 13] = [
     "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "ANTHROPIC_MODEL", "ANTHROPIC_CUSTOM_HEADERS",
     "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY", "ANTHROPIC_BEDROCK_BASE_URL", "ANTHROPIC_VERTEX_BASE_URL",
     "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_SIMPLE",
@@ -48,6 +48,11 @@ impl ClaudeProvider {
     pub(crate) fn detect_with(host: &crate::assistant::availability::Host) -> Self {
         let program = crate::assistant::availability::locate("claude", host).unwrap_or_else(|| PathBuf::from("claude"));
         Self { program, prefix: vec![], workspace: provider_workspace("claude"), model: DEFAULT_MODEL.into(), effort: None }
+    }
+
+    /// The runner of native turns (odd/tasks/aether-mcp-native.md T6): the same CLI, folder, model and effort, talking to the MCP bridge.
+    pub(crate) fn native_runner(&self) -> crate::assistant_claude_native::ClaudeNativeRunner {
+        crate::assistant_claude_native::ClaudeNativeRunner::new(self.program.clone(), self.prefix.clone(), self.workspace.clone(), self.model.clone(), self.effort.clone())
     }
 
     #[cfg(test)]
@@ -79,10 +84,18 @@ fn system_rules<'p>(prompt: &'p str, workspace: &std::path::Path) -> Option<(Pat
     Some((file, rest))
 }
 
+/// `429` as a whole token: a path or an id that merely contains it (`req_0429abc`, `4290`) is not a rate limit.
+fn has_status_429(text: &str) -> bool {
+    text.match_indices("429").any(|(at, _)| {
+        let (before, after) = (text[..at].bytes().next_back(), text[at + 3..].bytes().next());
+        !before.is_some_and(|b| b.is_ascii_alphanumeric()) && !after.is_some_and(|b| b.is_ascii_alphanumeric())
+    })
+}
+
 /// Short, fixed wording: provider diagnostics can carry private text and are never passed through.
-fn provider_error(raw: &str) -> AssistantError {
+pub(crate) fn provider_error(raw: &str) -> AssistantError {
     let r = raw.to_ascii_lowercase();
-    let msg = if ["usage limit", "rate limit", "quota", "429", "overloaded", "too many"].iter().any(|k| r.contains(k)) {
+    let msg = if has_status_429(&r) || ["usage limit", "rate limit", "quota", "overloaded", "too many"].iter().any(|k| r.contains(k)) {
         "Claude Code informó un límite de uso o de frecuencia; inténtalo de nuevo más tarde"
     } else if ["/login", "not logged in", "logged in", "log in", "login", "sign in", "invalid api key", "unauthorized", "authentication", "oauth"].iter().any(|k| r.contains(k)) {
         "Claude Code no tiene la sesión iniciada"
@@ -127,7 +140,7 @@ pub fn parse_output(bytes: &[u8], requested: &str) -> Result<ProviderReply, Assi
     Ok(ProviderReply { response, model, usage: parse_usage(&result["usage"]) })
 }
 
-fn parse_usage(value: &Value) -> Option<Usage> {
+pub(crate) fn parse_usage(value: &Value) -> Option<Usage> {
     let fields = value.as_object()?;
     let count = |key| fields.get(key).and_then(Value::as_u64);
     let cache_read = count("cache_read_input_tokens");

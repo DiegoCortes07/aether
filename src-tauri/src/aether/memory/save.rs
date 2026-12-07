@@ -27,7 +27,7 @@ impl Aether {
         let what = op_summary(&op);
         let question = self.ask_text(&what, &[]);
         let expires_at = crate::collector::now_ms() + QUESTION_MS;
-        *slot = Some(Pending::Op { op, danger: vec![], expires_at });
+        *slot = Some(Pending::Op { op, danger: vec![], expires_at, transport: crate::persistence::current_transport() });
         drop(slot);
         // No parts and no `question`: this card and the question after it keep their own validated display.
         self.emit(AetherEvent::Confirm { title: "memory_save".into(), what, danger: vec![], parts: vec![], question: String::new(), expires_at });

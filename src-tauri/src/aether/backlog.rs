@@ -169,6 +169,8 @@ pub(super) struct Backlog {
     attended: usize,
     /// The call that asked and the ones queued behind it.
     total: usize,
+    /// How the queued calls reached the engine: they are dispatched under this transport when the question is answered.
+    transport: &'static str,
 }
 
 impl Backlog {
@@ -183,10 +185,13 @@ impl Backlog {
         let refused = unrun.iter().filter(|(_, why)| !why.starts_with("Bloqueado por seguridad")).cloned().collect();
         let total = calls.len() + 1;
         let steps = clean_steps(remaining_steps.iter().cloned()).into();
-        let mut backlog = Self { question: String::new(), request: request.to_owned(), profile: profile.map(str::to_owned), calls, overflow, steps, refused, attended: 1, total };
+        let mut backlog = Self { question: String::new(), request: request.to_owned(), profile: profile.map(str::to_owned), calls, overflow, steps, refused, attended: 1, total, transport: "envelope" };
         backlog.asked(&asking.tool);
         (backlog.has_calls() || backlog.unfinished()).then_some(backlog)
     }
+
+    /// The backlog of a native turn: its queued calls came over the MCP bridge, so they read `mcp` when they run.
+    pub(super) fn from_native_turn(mut self) -> Self { self.transport = "mcp"; self }
 
     pub(super) fn has_calls(&self) -> bool { !self.calls.is_empty() }
 
@@ -420,6 +425,8 @@ impl Aether {
         while !stopped() {
             let Some((call, place, total)) = backlog.next() else { break };
             self.publish_tasks(backlog.pending_labels());
+            // The rows and questions of a call read the transport it came over, not the thread of the user's answer.
+            let _transport = crate::persistence::transport_scope(backlog.transport);
             match self.dispatch_call(&call, &backlog.request, backlog.profile.as_deref(), None, context::TOOL_RESULT_BYTES.saturating_sub(128), None) {
                 ToolOutcome::Result(text) => {
                     backlog.record(&call.tool, &text);

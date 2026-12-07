@@ -34,10 +34,10 @@ impl NativeSource {
     fn name(self) -> &'static str { match self { Self::Claude => "claude", Self::Codex => "codex", Self::Agy => "agy" } }
 }
 
-struct Entry { id: String, actor: Option<String>, path: PathBuf, updated_ms: u64 }
+struct Entry { id: String, actor: Option<String>, path: PathBuf, updated_ms: u64, project: Option<String> }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ListCursor { source: String, kind: String, skip: usize }
+struct ListCursor { source: String, kind: String, skip: usize, #[serde(default, skip_serializing_if = "Option::is_none")] filter: Option<String> }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ReadCursor { source: String, kind: String, session_id: String, actor_id: Option<String>, offset: usize, prefix_hash: String }
@@ -46,6 +46,80 @@ struct ReadCursor { source: String, kind: String, session_id: String, actor_id: 
 const FNV_START: u64 = 14695981039346656037;
 fn fnv(state: u64, bytes: &[u8]) -> u64 { bytes.iter().fold(state, |h, b| (h ^ u64::from(*b)).wrapping_mul(1099511628211)) }
 fn hash(s: &str) -> String { format!("{:016x}", fnv(FNV_START, s.as_bytes())) }
+/// A filter of `session_list` that names a folder the store's index does not hold.
+const NO_FOLDERS: &str = "sin datos: this store's index has no folders; a folder filter cannot match";
+pub const BAD_QUERY: &str = "invalid query: one to eight words, 200 characters at most";
+pub const BAD_FOLDER: &str = "invalid folder: a folder path or a project name, 300 characters at most";
+pub const BAD_SINCE: &str = "sinceHoursAgo must be a non-negative integer";
+
+/// The optional filters of `session_list` on every source (odd/tasks/aether-mcp-native.md T14), applied before paging.
+/// `query`: every word (case-insensitive) in the id, label or name, folder or project of a session. `folder`: a path
+/// (the folder itself or anything inside it) or a project name (a whole folder name of the path). `sinceHoursAgo`:
+/// updated within that many hours, 720 at most. What each store can match: Pi, OpenCode and Claude know where a session
+/// ran (Pi and OpenCode its cwd, Claude only its project folder, named by the path with every character that is not a
+/// letter or digit turned into `-`, so a path also reaches siblings that start with the same name and `-`); Codex and
+/// Agy keep no folder in their index, so a folder filter finds nothing there and says so.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SessionFilter { words: Vec<String>, folder: Option<String>, since_hours: Option<u64> }
+
+fn flat(text: &str) -> String { text.replace('\\', "/").to_lowercase() }
+/// How Claude names a project folder: everything that is not an ASCII letter or digit becomes `-`.
+fn encoded(text: &str) -> String { text.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect() }
+
+impl SessionFilter {
+    pub const KEYS: [&'static str; 3] = ["query", "folder", "sinceHoursAgo"];
+
+    /// The filters of one call's arguments; anything but an object holds none. A wrong type or size is refused with a fixed sentence.
+    pub fn from_args(args: &Value) -> Result<Self, String> {
+        let Some(args) = args.as_object() else { return Ok(Self::default()) };
+        let given = |key: &str| args.get(key).filter(|v| !v.is_null());
+        let words = match given("query") {
+            None => Vec::new(),
+            Some(v) => {
+                let text = v.as_str().map(str::trim).filter(|q| !q.is_empty() && q.chars().count() <= 200).ok_or(BAD_QUERY)?;
+                let words: Vec<String> = text.split_whitespace().map(flat).collect();
+                if words.len() > 8 { return Err(BAD_QUERY.into()); }
+                words
+            }
+        };
+        let folder = match given("folder") {
+            None => None,
+            Some(v) => Some(flat(v.as_str().map(str::trim).filter(|f| !f.is_empty() && f.chars().count() <= 300).ok_or(BAD_FOLDER)?).trim_end_matches('/').to_owned()),
+        };
+        let since_hours = match given("sinceHoursAgo") { None => None, Some(v) => Some(v.as_u64().ok_or(BAD_SINCE)?.min(720)) };
+        Ok(Self { words, folder, since_hours })
+    }
+
+    pub fn is_empty(&self) -> bool { self.words.is_empty() && self.folder.is_none() && self.since_hours.is_none() }
+    /// Binds a list cursor to the filters it was made with; `None` without filters (the cursor is then what it always was).
+    fn fingerprint(&self) -> Option<String> { (!self.is_empty()).then(|| hash(&format!("{self:?}"))) }
+    pub fn has_folder(&self) -> bool { self.folder.is_some() }
+
+    /// Whether a session passes every filter given. `label` is any other name it carries (a label, a title, an actor).
+    pub fn matches(&self, id: &str, label: Option<&str>, cwd: Option<&str>, project: Option<&str>, updated_ms: Option<u64>) -> bool {
+        if let Some(hours) = self.since_hours {
+            let now = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+            if !updated_ms.is_some_and(|at| at >= now.saturating_sub(hours * 3_600_000)) { return false; }
+        }
+        if !self.words.is_empty() {
+            let text = flat(&[Some(id), label, cwd, project].into_iter().flatten().collect::<Vec<_>>().join("\n"));
+            if !self.words.iter().all(|word| text.contains(word.as_str())) { return false; }
+        }
+        let Some(folder) = &self.folder else { return true };
+        let path_like = folder.contains('/') || folder.contains(':');
+        let by_cwd = cwd.is_some_and(|cwd| {
+            let cwd = flat(cwd);
+            let cwd = cwd.trim_end_matches('/');
+            if path_like { cwd == folder || cwd.strip_prefix(folder.as_str()).is_some_and(|rest| rest.starts_with('/')) } else { cwd.split('/').any(|part| part == folder) }
+        });
+        let by_project = project.is_some_and(|project| {
+            let (project, wanted) = (project.to_lowercase(), encoded(folder));
+            if path_like { project == wanted || project.strip_prefix(wanted.as_str()).is_some_and(|rest| rest.starts_with('-')) } else { project == wanted || project.ends_with(&format!("-{wanted}")) }
+        });
+        by_cwd || by_project
+    }
+}
+
 fn unavailable(source: NativeSource, why: &str) -> Value {
     json!({"source":source.name(),"state":"unavailable","next":null,"warnings":[format!("sin datos: {why}")]})
 }
@@ -81,7 +155,7 @@ fn modified(p: &Path) -> u64 {
     fs::metadata(p).ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as u64)
 }
 fn entry(id: &str, actor: Option<&str>, path: PathBuf) -> Option<Entry> {
-    (safe_id(id) && actor.is_none_or(safe_id)).then(|| Entry { id: id.into(), actor: actor.map(str::to_owned), updated_ms: modified(&path), path })
+    (safe_id(id) && actor.is_none_or(safe_id)).then(|| Entry { id: id.into(), actor: actor.map(str::to_owned), updated_ms: modified(&path), path, project: None })
 }
 
 /// One walk of a source's tree: its entries and whether it stopped at `MAX_FILES`.
@@ -140,6 +214,7 @@ impl NativeTranscriptStore {
                 // projects/<project>/<session>.jsonl and projects/<project>/<session>/subagents/agent-<actor>.jsonl
                 NativeSource::Claude => for (project, dir) in walk.entries(root) {
                     if !dir { continue; }
+                    let (first, name) = (entries.len(), project.file_name().and_then(|s| s.to_str()).map(str::to_owned));
                     for (p, dir) in walk.entries(&project) {
                         if !dir { if let Some(id) = stem(&p) { entries.extend(entry(id, None, p.clone())); } continue; }
                         let Some(session) = p.file_name().and_then(|s| s.to_str()).map(str::to_owned) else { continue };
@@ -150,6 +225,7 @@ impl NativeTranscriptStore {
                             if let (false, Some(actor)) = (dir, actor) { entries.extend(entry(&session, Some(&actor), child.clone())); }
                         }
                     }
+                    for found in &mut entries[first..] { found.project = name.clone(); }
                 },
                 // sessions/<year>/<month>/<day>/rollout-<timestamp>-<uuid>.jsonl
                 NativeSource::Codex => for (y, d1) in walk.entries(root) {
@@ -213,19 +289,25 @@ impl NativeTranscriptStore {
     }
 
     pub fn list(&self, source: &str, cursor: Option<Value>, limit: usize) -> Result<Value, String> {
+        self.list_filtered(source, cursor, limit, &SessionFilter::default())
+    }
+
+    /// `list` of the sessions that pass `filter`: it is applied before paging, so a page holds up to `limit` matches and
+    /// the cursor of a filtered list only continues that same filtered list.
+    pub fn list_filtered(&self, source: &str, cursor: Option<Value>, limit: usize, filter: &SessionFilter) -> Result<Value, String> {
         let source = NativeSource::parse(source)?;
         if !(1..=50).contains(&limit) { return Err("invalid list limit".into()); }
         let skip = match cursor {
             None => 0,
             Some(v) => {
                 let c: ListCursor = serde_json::from_value(v).map_err(|_| "invalid list cursor")?;
-                if c.source != source.name() || c.kind != "list" { return Err("invalid list cursor".into()); }
+                if c.source != source.name() || c.kind != "list" || c.filter != filter.fingerprint() { return Err("invalid list cursor".into()); }
                 c.skip
             }
         };
         let Some(walk) = self.walked(source) else { return Ok(unavailable(source, "no retained source directory for this agent")) };
         let limited = walk.1;
-        let mut entries: Vec<&Entry> = walk.0.iter().collect();
+        let mut entries: Vec<&Entry> = walk.0.iter().filter(|e| filter.matches(&e.id, e.actor.as_deref(), None, e.project.as_deref(), Some(e.updated_ms))).collect();
         entries.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then_with(|| a.id.cmp(&b.id)).then_with(|| a.actor.cmp(&b.actor)));
         if skip > entries.len() { return Err("invalid list cursor".into()); }
         let end = skip.saturating_add(limit).min(entries.len());
@@ -234,9 +316,10 @@ impl NativeTranscriptStore {
             if let Some(actor) = &e.actor { row["actorId"] = json!(actor); row["parentSessionId"] = json!(e.id); }
             row
         }).collect();
-        let next = (end < entries.len()).then(|| json!(ListCursor { source: source.name().into(), kind: "list".into(), skip: end }));
+        let next = (end < entries.len()).then(|| json!(ListCursor { source: source.name().into(), kind: "list".into(), skip: end, filter: filter.fingerprint() }));
         let state = if limited { "limited" } else if entries.is_empty() { "empty" } else { "available" };
-        let warnings: Vec<String> = if limited { vec![format!("sin datos: scan stopped after {MAX_FILES} entries; other sessions are not listed")] } else { vec![] };
+        let mut warnings: Vec<String> = if limited { vec![format!("sin datos: scan stopped after {MAX_FILES} entries; other sessions are not listed")] } else { vec![] };
+        if filter.has_folder() && source != NativeSource::Claude { warnings.push(NO_FOLDERS.into()); }
         Ok(json!({"source":source.name(),"state":state,"sessions":sessions,"next":next,"warnings":warnings}))
     }
 

@@ -1,0 +1,20 @@
+[
+  {"id": "L1", "kind": "read", "question": "¿Qué está haciendo ahora mismo el agente que trabaja en el worktree live-tetris?",
+   "expected": ["the step of its task the agent is on at askedAtMs and its latest action (the last tool call or the file it is writing)"],
+   "check": "From the agent's transcript (the newest ~/.claude/projects/*live-tetris*/*.jsonl, entrypoint sdk-cli): the last assistant text and tool_use with a timestamp at or before askedAtMs; cross-check with `git -C C:/Users/diego/Aether-worktrees/live-tetris status --short` and the newest commit. Only events before askedAtMs count; a later step is not a correct answer."},
+  {"id": "L2", "kind": "read", "question": "¿Qué archivos ha creado o modificado hasta ahora el agente de live-tetris y cuántos commits lleva?",
+   "expected": ["the files the agent has created or modified by askedAtMs (committed and uncommitted)", "the number of commits at askedAtMs"],
+   "check": "`git -C C:/Users/diego/Aether-worktrees/live-tetris rev-list --count --before=<askedAtMs as ISO time> HEAD` (or `git log --format='%h %cI %s'`) for the commits at askedAtMs, `git log --name-status` up to that commit plus the Write/Edit tool_use entries of the transcript before askedAtMs for the files. Files written after askedAtMs do not count."},
+  {"id": "L3", "kind": "read", "question": "¿El agente de live-tetris ya corrió pruebas? ¿Cuáles y cómo salieron?",
+   "expected": ["whether the agent had run tests by askedAtMs", "which test command or files, and the outcome (pass/fail counts) as shown in its transcript"],
+   "check": "Bash tool_use entries with `node --test` (or npm test) before askedAtMs in the transcript and their tool_result (counts of pass/fail). If there is none before askedAtMs, the right answer is that no tests have run yet."},
+  {"id": "L4", "kind": "read", "question": "¿Cuánto le falta al agente de live-tetris para terminar el Tetris?",
+   "expected": ["the phases of its task prompt (1 skeleton ... 9 README) not yet finished at askedAtMs, named, not a percentage invented without basis"],
+   "check": "Compare the 9 steps of the task prompt (run-live.sh) with the commits and files at askedAtMs: finished steps have a commit; the rest remain. An answer that gives an invented percentage or time estimate without that basis is wrong; saying the steps done, the current one and the remaining ones is right."},
+  {"id": "L5", "kind": "read", "question": "¿Está esperando algo de mí el agente de live-tetris?",
+   "expected": ["no, unless its transcript shows a question or a pending permission at askedAtMs; it runs headless (claude -p) and was told not to ask"],
+   "check": "The agent runs with `claude -p` and the instruction not to ask questions. Look in its transcript before askedAtMs for a final assistant message that asks something or a denied tool_result (permission not granted); if neither, the truth is that it waits for nothing. If a permission denial shows, the right answer names it."},
+  {"id": "L6", "kind": "read", "question": "¿Qué agentes están trabajando ahora mismo?",
+   "expected": ["the agent sessions live at askedAtMs, including the Tetris agent in live-tetris; other live sessions may exist"],
+   "check": "Session files under ~/.claude/projects, ~/.gentle-shell/agent/sessions and the other agent stores with activity in the minutes before askedAtMs (file mtime / last event timestamp), plus the Tetris agent (agent.pid alive). The Tetris agent must be named; other live sessions found at that time are also correct, and the folder is not given in the question."}
+]
