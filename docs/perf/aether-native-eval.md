@@ -888,3 +888,140 @@ judged before and after, so the grades compare directly. Grades: `.aether-test-t
   answer "not found" or describe another worktree. s4 runs on the envelope by design on both sides, so the native fixes
   do not reach it; it needs its own look (how the worktree's Gentle Shell session is found).
 - Not graded: agy (it failed with an unknown default model, fixed in T19 and measured separately).
+
+## T21 history re-measure after T19-T20 (all four engines)
+
+Odd task `odd/tasks/aether-mcp-native.md` T21 (S11, S17). Live, real models, HEAD e658a7a (T19 agy models 6b65de5, T20
+named-folder prefetch e658a7a). It changes no code and no default. The same 5 history questions as T18 (`s4`, `h1`-`h4` =
+battery numbers 4, 9-12), 2 runs per question, no grading and no verdict here. Run folders (untracked, real session
+content): `docs/perf/runs/{deepseek,openai,claude}-t21/` and `docs/perf/runs/agy-t21/{run1,run2}/`.
+
+### Runs
+
+| Engine | Mode | Command result | Duration | Files |
+|---|---|---|---|---|
+| build | `cargo build --bin aether-tui` | exit 0 | 11 s | n/a |
+| deepseek (`AETHER_EVAL_MAX_INPUT_TOKENS=5000000`) | native harness, both sides | exit 0, 1 passed | 364 s | `native-eval.jsonl` (20 rows), `.trace.jsonl`, `native-eval-blind.json`, `native-eval-key.json`, `native-eval.log` |
+| openai (Codex CLI) | native harness, both sides | exit 0, 1 passed | 477 s | same 5 files (20 rows) |
+| claude | native harness, both sides | exit 0, 1 passed | 365 s | same 5 files (20 rows) |
+| agy run 1 | plain mode (envelope only) | exit 0, 1 passed | 106 s | `native-eval.jsonl` (5 rows), `.trace.jsonl`, `native-eval.log` |
+| agy run 2 | plain mode, second invocation | exit 0, 1 passed | 114 s | same 3 files (5 rows) |
+
+No engine failed to start and nothing was retried. agy: the native harness refuses agy, and the plain mode has no
+runs-count variable (`AETHER_EVAL_NATIVE_RUNS` exists only in native mode), so the same command ran twice into
+`agy-t21/run1/` and `run2/`. The plain-mode records carry no question id: the agy rows below are matched by order
+(s4, h1, h2, h3, h4).
+
+Native check (three native engines): all 24 `h1`-`h4` native answers (8 per engine) have `mode native`, `ranNatively true`,
+`nativeVerified true` and 1 native run (1 bridge session row on each engine); none fell back to the envelope. `s4` native:
+claude 2 of 2 native, openai 2 of 2 native, deepseek 1 of 2 native (run 1 is `envelopeByDesign`, run 2 native). So `s4` is
+no longer envelope-by-design in 5 of 6 native answers.
+
+### T21 vs T18 (10 answers per side and engine: 5 questions x 2 runs)
+
+Latency is median / p90 / max in seconds; tools is the total over the 10 answers (median, max per answer).
+
+| Engine | Side | Run | Fixed failures | Provider errors | Latency med / p90 / max | Tool calls total (med, max) | `session_list` | `session_read` |
+|---|---|---|---|---|---|---|---|---|
+| deepseek | envelope | T21 | 0 | 0 | 13.6 / 16.0 / 17.0 | 77 (8, 13) | 2 | 59 |
+| deepseek | envelope | T18 | 0 | 0 | 13.0 / 14.7 / 16.6 | 88 (8.5, 12) | 4 | 60 |
+| deepseek | native | T21 | 0 | 0 | 24.1 / 27.4 / 34.0 | 128 (12, 24) | 2 | 104 |
+| deepseek | native | T18 | 0 | 0 | 20.1 / 24.2 / 26.0 | 119 (11.5, 21) | 1 | 97 |
+| openai | envelope | T21 | 0 | 0 | 22.1 / 28.7 / 31.7 | 75 (7, 13) | 2 | 53 |
+| openai | envelope | T18 | 0 | 0 | 21.6 / 27.4 / 28.6 | 93 (10, 14) | 1 | 38 |
+| openai | native | T21 | 0 | 0 | 26.4 / 29.8 / 31.1 | 96 (7.5, 18) | 4 | 75 |
+| openai | native | T18 | 0 | 0 | 27.9 / 36.8 / 49.4 | 118 (12, 23) | 0 | 72 |
+| claude | envelope | T21 | 2 (`h2` runs 1 and 2: "No pude pensar ahora", native tool markup discarded twice) | 0 | 19.4 / 20.8 / 21.9 | 69 (6, 14) | 2 | 52 |
+| claude | envelope | T18 | 0 | 1 (`h4` run 1 timeout) | 21.3 / 29.9 / 140.6 | 94 (10, 14) | 2 | 45 |
+| claude | native | T21 | 0 | 0 | 19.7 / 21.7 / 29.9 | 86 (7, 15) | 4 | 67 |
+| claude | native | T18 | 0 | 0 | 21.3 / 23.7 / 23.8 | 101 (11, 15) | 0 | 55 |
+| agy | envelope (plain) | T21 (2 invocations) | 3 of 10 (`h2` run 1, `h3` run 1, `h2` run 2: "No pude pensar ahora: el modelo intentó usar una herramienta que no tiene") | 0 at answer level; 13 of 25 model calls ended with error `tool_use` ("AGY intentó usar una herramienta nativa; se descartó la respuesta") | 21.9 / 25.1 / 33.9 | 58 (5.5, 14) | 1 | 30 |
+| agy | envelope (plain) | T18 | no baseline: 5 of 5 were the provider-failure fallback (unknown default model, fixed in T19) | 5 | 3.2 / 4.4 / 4.4 (not a model answer) | n/a | n/a | n/a |
+
+Fixed failures, factually: none on deepseek, openai or any native side (T18: also none). The claude envelope side has 2
+fixed failures, both on `h2` (the model answered with native tool markup twice and the answer was discarded); T18's claude
+envelope `h4` timeout (140.6 s) did not repeat (max 21.9 s). agy went from 5 of 5 provider-failure answers (T18) to 7 of 10
+answers without a fixed failure; its model calls still end in `tool_use` 13 of 25 times (the provider retries, and on `h2`
+twice and `h3` run 1 gives up).
+
+`session_list` and `session_read` counts include the prefetch seeds (they are tool starts of the turn, as in T18).
+
+### How the history was read (`sessionReads`, T21 vs T18)
+
+Sum over the 10 answers of each side (agy: counted from the trace's `session_read` starts; plain mode has no
+`sessionReads`). List calls with a filter equal list calls in every row. "Max pages" is the highest count in one answer of
+plain pages (`cursor`, `tail`, `text`, `at`) of one session.
+
+| Engine | Side | Run | Reads by mode | `session_list` calls (with filter) | Max pages of one session | Skips: pageBrake / missingSession / alreadyRead / failedGit |
+|---|---|---|---|---|---|---|
+| deepseek | envelope | T21 | index 26, query 13, tail 9, at 9, text 2 | 2 (2) | 3 | 0 / 0 / 0 / 0 |
+| deepseek | envelope | T18 | index 25, query 14, tail 10, at 11 | 4 (4) | 2 | 0 / 0 / 0 / 2 |
+| deepseek | native | T21 | index 27, query 16, tail 11, at 48, text 2 | 2 (2) | 8 (`h1` run 2) | 1 / 0 / 0 / 2 |
+| deepseek | native | T18 | index 30, query 16, tail 12, at 39 | 1 (1) | 6 | 0 / 0 / 0 / 1 |
+| openai | envelope | T21 | index 24, query 11, tail 9, at 7, text 2 | 2 (2) | 3 | 0 / 0 / 0 / 2 |
+| openai | envelope | T18 | index 16, query 16, tail 6 | 1 (1) | 1 | 0 / 0 / 0 / 2 |
+| openai | native | T21 | index 20, query 14, tail 10, at 31 | 4 (4) | 4 | 0 / 0 / 0 / 7 |
+| openai | native | T18 | index 16, query 16, tail 6, at 34 | 0 (0) | 7 | 0 / 0 / 6 / 0 |
+| claude | envelope | T21 | index 25, query 14, tail 11, text 2 | 2 (2) | 1 | 0 / 0 / 0 / 0 |
+| claude | envelope | T18 | index 20, query 16, tail 9 | 2 (2) | 1 | 0 / 0 / 0 / 1 |
+| claude | native | T21 | index 28, query 6, tail 11, at 22 | 4 (4) | 3 | 0 / 0 / 0 / 0 |
+| claude | native | T18 | index 18, query 8, tail 6, at 23 | 0 (0) | 3 | 0 / 0 / 0 / 0 |
+| agy | envelope (plain) | T21 | index 14, query 6, tail 10 | 1 (1) | n/a | n/a |
+
+- The page brake fired once in 60 answers (deepseek native `h1` run 2, the answer with 8 pages of one session); 0 in T18.
+  `missingSession` and `alreadyRead` stayed 0 (T18 `alreadyRead`: 6, openai native `h4`). `failedGit` is 11 in total
+  (openai native 7: `s4` 3 and 2, `h1` run 2 2; openai envelope `s4` run 2 2; deepseek native `h2` run 2 2).
+- All 16 `session_list` calls of the three native engines come from `s4`: `session_list {"folder":...}` ran in `s4` and in
+  none of `h1`-`h4` on any engine. The `h1`-`h4` seeds in these runs were `agent_tree` plus `session_read` of the pi
+  sessions of `agent-radar`, not `session_list` seeds.
+- agy's one `session_list` (run 2, `s4`, `folder`, limit 10) is the only list in its 10 answers.
+- The `text` reads (2 each) belong to the four first-answer `s4` rows described below, not to model calls.
+
+### s4: which tools, per engine and run
+
+`s4` = «¿Qué hizo la sesión más reciente del worktree arreglar-la-cadena-de-proveedores-y-el? Resúmelo en tres puntos.»
+(no answer text is copied here). "Folder list" means `session_list` with `folder`: the seed is pi and claude, limit 5;
+agy's own call was pi, limit 10.
+
+| Engine | Run | Side (mode) | Tools in order (as recorded) | Folder list | Latency |
+|---|---|---|---|---|---|
+| deepseek | 1 | envelope (envelope) | agent_tree, session_read x2 (two agy sessions) | no | 2.3 s |
+| deepseek | 1 | native (**envelopeByDesign**) | agent_tree, session_read x2 (the same two agy sessions) | no | 2.5 s |
+| deepseek | 2 | native (native) | session_list x2, session_read x3, git_status | yes | 7.5 s |
+| deepseek | 2 | envelope (envelope) | session_list x2, session_read x2 | yes | 4.8 s |
+| openai | 1 | envelope (envelope) | agent_tree, session_read x2 (two agy sessions) | no | 8.7 s |
+| openai | 1 | native (native) | session_list x2, session_read x2, git_status, session_read | yes | 17.4 s |
+| openai | 2 | native (native) | session_list x2, session_read x2, git, session_read | yes | 16.6 s |
+| openai | 2 | envelope (envelope) | session_list x2, session_read x2, git_status, session_read x2 | yes | 22.1 s |
+| claude | 1 | envelope (envelope) | agent_tree, session_read x2 (two agy sessions) | no | 7.0 s |
+| claude | 1 | native (native) | session_list x2, session_read x2 | yes | 9.5 s |
+| claude | 2 | native (native) | session_list x2, session_read x2 | yes | 9.4 s |
+| claude | 2 | envelope (envelope) | session_list x2, session_read x2 | yes | 10.2 s |
+| agy | 1 | envelope (plain) | git x3, search, git x2 (no session tool) | no | 25.1 s |
+| agy | 2 | envelope (plain) | search, git x5, session_list (pi, folder), git_status | yes (1) | 22.0 s |
+
+Of the 12 native-harness `s4` rows, 8 ran the `session_list {"folder"}` seed (pi and claude) and read the pi session
+`#34bc23`; 4 did not: deepseek run 1 (both sides) and the envelope side of openai and claude run 1, i.e. the first answer of
+each engine's run (and deepseek's second). Their seeds were two agy sessions (`#95a831`, `#68a919`), the pre-T20 shape.
+In the same runs the later answers (openai and claude run 1 native, about 9 s into the run) already got the folder seeds.
+The timing is consistent with those answers preceding the observer's first scan of the pi and claude stores, but this
+section does not establish it.
+
+### T21 caveats
+
+- Only 2 runs per question and side (10 answers per cell): the noise floor is large. The deepseek native median went from
+  20.1 to 24.1 s and the openai native p90/max from 36.8/49.4 to 29.8/31.1 s; neither is attributed to T19-T20 (no
+  controlled comparison, live latency depends on the machine at that moment).
+- T18 and T21 run the same T13-T17 code plus T19-T20; each engine ran alone, one after the other, in the order deepseek,
+  openai, claude, agy.
+- `fixedFailure` only matches the fixed failure sentences; it does not say an answer is right.
+- Four of the 12 native-harness `s4` rows did not get the named-folder seed (first answers of a run, above), so a single
+  `s4` result per engine is not a clean read of T20; the 8 other rows are.
+- agy is plain mode only (envelope, one run per invocation, two invocations), with no `sessionReads`, no bridge row and no
+  ids in the records (matched by order). Its tool counts come from the trace's `toolStart` events, which include the
+  prefetch seeds. It has no usable T18 baseline.
+- Token totals are not tabulated for T21 (not requested). `h1`-`h4` got no `session_list` seeds in any of the 24 native and
+  24 envelope answers of the three native engines (nor in agy's 8), so the history reads on them are comparable to T18.
+- No grading and no verdict: S17's "más aciertos en historial" is for the blind grader, who can read
+  `native-eval-blind.json` of `deepseek-t21`, `openai-t21` and `claude-t21` (keys apart in `native-eval-key.json`); agy has
+  only plain-mode records.
