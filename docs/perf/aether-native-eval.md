@@ -1186,3 +1186,26 @@ the real app; but the questions still named `live-tetris` (the T24 folder, whose
 not graded. What the run does show: 36 of 36 answers read the live agent's session (T24: 14 of 36), and DeepSeek used
 the session tools in 12 of 12 answers (T24: 2 of 12). The observer starting after the agent was the main cause of the
 T24 misses. A clean re-run with questions naming the live folder follows (T27).
+
+### T27 clean live re-run and blind grading against T24
+
+Same task and questions as T24, with the questions naming the live folder (`tetris-live-b`), the eval observer started
+before the agent (as in the real app), and the T25 rule and fixes in place. The agent worked through every question
+(01:22-01:24, 4 commits, step 5 in progress). One grader graded all 84 answers of T24 and T27 mixed, with engine, side
+and run hidden, each against its own agent's timeline at its own `askedAt`.
+
+| Engine / side | T24 (C/P/W) | T27 (C/P/W) |
+|---|---|---|
+| Claude native | 3/2/1 | 6/0/0 |
+| Claude envelope | 1/3/2 | 6/0/0 |
+| Codex native | 1/4/1 | 6/0/0 |
+| Codex envelope | 1/2/3 | 6/0/0 |
+| DeepSeek native | 0/3/3 | 6/0/0 |
+| DeepSeek envelope | 0/2/4 | 5/1/0 |
+| agy | 2/2/2 | 6/0/0 |
+| All | 8/18/16 | 41/1/0 |
+
+Most of the jump comes from the observer seeing the agent from its first line (T24 started the observer after the agent;
+the real app's long-running observer does not have that gap), the rest from the grounding rule (DeepSeek now reads the
+session before claiming absence or no tests). One run per side and one agent per run: read the direction, not the
+exact counts.
