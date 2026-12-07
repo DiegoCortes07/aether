@@ -1025,3 +1025,23 @@ section does not establish it.
 - No grading and no verdict: S17's "más aciertos en historial" is for the blind grader, who can read
   `native-eval-blind.json` of `deepseek-t21`, `openai-t21` and `claude-t21` (keys apart in `native-eval-key.json`); agy has
   only plain-mode records.
+
+## T21 blind grading: T18 vs T21, and agy
+
+One new grader graded 130 answers to s4 and h1-h4 from one blind file: per DeepSeek, Codex CLI and Claude CLI group the
+T18 and T21 answers on both sides (four, shuffled A-D), and per agy group its two T21 runs. The grader re-verified the
+recorded truth and found no difference. Grades: `.aether-test-temp/blind-grades-t21.json`.
+
+| Engine | T18 envelope (C/P/W) | T18 native | T21 envelope | T21 native |
+|---|---|---|---|---|
+| DeepSeek | 3/4/3 | 8/0/2 | 3/4/3 | 9/0/1 |
+| Codex | 1/7/2 | 8/0/2 | 3/6/1 | 10/0/0 |
+| Claude | 2/7/1 | 8/0/2 | 1/5/4 | 8/2/0 |
+| agy (envelope only) | - | - | 2/2/6 | - |
+
+- s4 on the native side: T18 0 of 6 correct; T21 Codex 2 correct, DeepSeek 1 correct (its other run was the cold-start
+  case that still got foreign seeds, fixed next), Claude 2 partial (right session, wrong name of the pause note).
+- h1-h4 on the native side stay correct on every engine (24 of 24 in T21): T20's folder seed did not hurt them.
+- Claude envelope dropped (h2 lost twice to native tool markup, h4 one false claim). The markup pattern already existed
+  in T18, where the reminder retry recovered it.
+- agy answers again but is weak: 2 correct of 10; h2 lost twice to the model trying a native tool. Next work.
