@@ -2452,30 +2452,39 @@ fn the_tool_in_use_is_a_live_row_above_the_turn_that_turns_with_the_tick_and_its
     let (rows, _) = screen(120, 40, &panel);
     let text: Vec<String> = rows.iter().map(|r| text_of(r)).collect();
     let live = text.iter().position(|r| r.contains("Buscando información…")).expect("the live row");
-    assert!(text[live - 1].contains("◓ usando  terminal_agents  t-gs1 …"), "right above the live row: {text:#?}");
+    // chat-design-proposals, proposal 6: the last place of the trail, where its finished row will stay, under what came
+    // before it and a blank row over the live one.
+    assert!(text[live - 2].contains("╰ ◓  terminal_agents   t-gs1") && text[live - 1].trim().is_empty(), "{text:#?}");
+    assert!(text[live - 3].contains("¿qué hace el agente?"), "it hugs what came before, as a finished one does: {text:#?}");
     assert!(!texts(&panel).iter().any(|t| t.contains("t-gs1")), "a live row, not an entry of the log");
     // It turns with the tick of the live row.
     panel.set_frame(1);
-    assert!(all_text(120, 40, &panel).contains("◑ usando  terminal_agents"));
+    assert!(all_text(120, 40, &panel).contains("◑  terminal_agents"));
     // What it acts on is cleaned like every text of the log.
     tx.send(AetherEvent::ToolStart { tool: "read_file".into(), summary: "notas\u{1b}[31m.md".into() }).unwrap();
     panel.poll();
     let all = all_text(120, 60, &panel); // tall enough for the whole card under the large figure
-    assert!(all.contains("usando  read_file  notas.md …") && !all.contains('\u{1b}'), "the escape sequence is dropped: {all}");
+    assert!(all.contains("◑  read_file         notas.md") && !all.contains('\u{1b}'), "the escape sequence is dropped: {all}");
+    let row_of = |panel: &Panel| all_text(120, 60, panel).lines().position(|row| row.contains(" read_file ")).expect("its row");
+    let running = row_of(&panel);
     // Its result ends it: the finished chip, as before (a failure says «falló», a success nothing).
     tx.send(AetherEvent::Tool { tool: "read_file".into(), ok: false, summary: "sin acceso".into() }).unwrap();
     panel.poll();
     assert_eq!(panel.using(), None);
     let all = all_text(120, 60, &panel); // tall enough for the whole card under the large figure
-    assert!(!all.contains("usando") && all.contains(" read_file  falló") && !all.contains("sin acceso"), "{all}");
+    let ended = all.lines().find(|row| row.contains(" read_file ")).unwrap().trim_end_matches(['│', ' ']);
+    assert!(ended.contains("╰ ✕  read_file ") && ended.ends_with("falló") && !all.contains("sin acceso"), "{all}");
+    assert_eq!(row_of(&panel), running, "it ends where it ran: nothing moves");
     tx.send(AetherEvent::ToolStart { tool: "terminal_agents".into(), summary: String::new() }).unwrap();
     panel.poll();
-    assert!(all_text(120, 40, &panel).contains("usando  terminal_agents  …"), "nothing to name: just the tool");
+    let all = all_text(120, 60, &panel);
+    assert!(all.contains("├ ✕  read_file ") && all.contains("╰ ◑  terminal_agents "), "nothing to name: just the tool, joined to the one before it: {all}");
     // The turn's end takes it away too.
     fake.release.send(Ok(())).unwrap();
     wait_idle(&mut panel);
     assert_eq!(panel.using(), None);
-    assert!(!all_text(120, 40, &panel).contains("usando"));
+    let all = all_text(120, 60, &panel);
+    assert!(!all.contains("terminal_agents") && all.contains("╰ ✕  read_file "), "{all}");
 }
 
 #[test]
@@ -2490,7 +2499,7 @@ fn a_short_panel_keeps_the_live_row_before_the_tool_and_the_queue() {
         let mut terminal = Terminal::new(TestBackend::new(60, h)).unwrap();
         terminal.draw(|f| crate::tui::chat::render(f, f.area(), &panel)).unwrap();
         let all: String = terminal.backend().buffer().content.iter().map(|c| c.symbol()).collect();
-        let (live, tool, queue) = (all.contains("Escuchando…"), all.contains("usando"), all.contains("en cola (1)"));
+        let (live, tool, queue) = (all.contains("Escuchando…"), all.contains(" terminal_agents "), all.contains("en cola (1)"));
         assert!((!tool || live) && (!queue || live) && (!queue || tool), "{h}: the live row first, then the tool, then the queue");
         full |= live && tool && queue && all.contains("› dos");
     }
@@ -2547,7 +2556,7 @@ fn a_new_step_or_the_answer_ends_the_tool_in_use_even_for_a_tool_that_sends_no_r
     tx.send(AetherEvent::State { state: "pensando" }).unwrap();
     panel.poll();
     assert_eq!(panel.using(), None, "the next step: the tool is done");
-    assert!(!all_text(120, 40, &panel).contains("usando"));
+    assert!(!all_text(120, 40, &panel).contains("list_projects"));
     tx.send(AetherEvent::ToolStart { tool: "memory_status".into(), summary: String::new() }).unwrap();
     tx.send(AetherEvent::State { state: "hablando" }).unwrap();
     panel.poll();
@@ -3344,7 +3353,8 @@ fn s4_tool_buffer_shows_emitted_duration_and_toggles_only_the_latest_detail() {
     panel.poll();
     let text = |panel: &Panel| screen(80, 24, panel).0.iter().map(|row| text_of(row)).collect::<Vec<_>>().join("\n");
     let collapsed = text(&panel);
-    assert!(collapsed.contains("read_file  src/latest.rs ok · 37 ms"), "{collapsed}");
+    let row = collapsed.lines().find(|row| row.contains("read_file")).unwrap().trim_end_matches(['│', ' ']);
+    assert!(row.contains("╰ ✓  read_file         src/latest.rs  ") && row.ends_with(" 37 ms"), "{collapsed}");
     assert!(!collapsed.contains("Argumento:") && !collapsed.contains("raw output"));
     panel.toggle_tool_detail();
     let expanded = text(&panel);
@@ -3374,10 +3384,11 @@ fn calls_of_the_same_tool_in_a_row_are_one_row_that_counts_them_and_a_failure_ke
     panel.poll();
     let rows: Vec<String> = screen(100, 30, &panel).0.iter().map(|row| text_of(row)).filter(|r| !r.trim().is_empty()).collect();
     let text = rows.join("\n");
-    assert!(text.contains("session_read ×2  s2 ok · 30 ms"), "{text}");
-    assert!(text.contains("read_file ×3  c.rs ok · 60 ms"), "{text}");
-    assert!(text.contains("read_file  secret.rs falló"), "a failure has its own row: {text}");
-    assert!(text.contains("read_file  d.rs ok · 7 ms") && text.contains("git  status ok · 3 ms"), "{text}");
+    let row = |start: &str, end: &str| rows.iter().any(|row| row.contains(start) && row.trim_end_matches(['│', ' ']).ends_with(end));
+    assert!(row("├ ✓  session_read ×2   s2  ", " 30 ms"), "{text}");
+    assert!(row("├ ✓  read_file ×3      c.rs  ", " 60 ms"), "{text}");
+    assert!(row("├ ✕  read_file         secret.rs  ", " falló · 5 ms"), "a failure has its own row: {text}");
+    assert!(row("├ ✓  read_file         d.rs  ", " 7 ms") && row("╰ ✓  git               status  ", " 3 ms"), "{text}");
     assert_eq!(rows.iter().filter(|r| r.contains("read_file")).count(), 3, "{text}");
     // Every argument of the folded calls is in its detail.
     assert_eq!(panel.log().entries().count(), 5);
@@ -3566,8 +3577,9 @@ fn a_tool_call_that_ends_at_a_confirmation_is_a_waiting_row_with_no_duration_tha
     send(AetherEvent::ToolWaiting { tool: "dispatch_mission".into(), summary: "esperando confirmación".into() }, 361);
     panel.poll();
     let text = screen(80, 24, &panel).0.iter().map(|row| text_of(row)).collect::<Vec<_>>().join("\n");
-    assert!(text.contains("dispatch_mission  C:/proj esperando confirmación"), "{text}");
-    assert!(!text.contains("falló") && !text.contains("361 ms") && !text.contains("usando dispatch_mission"), "{text}");
+    let row = text.lines().find(|row| row.contains("dispatch_mission")).unwrap().trim_end_matches(['│', ' ']);
+    assert!(row.contains("╰ ◆  dispatch_mission  C:/proj") && row.ends_with(" esperando confirmación"), "{text}");
+    assert!(!text.contains("falló") && !text.contains("361 ms") && text.matches("dispatch_mission").count() == 1, "{text}");
 }
 
 #[test]

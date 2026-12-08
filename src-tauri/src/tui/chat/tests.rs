@@ -257,7 +257,7 @@ fn s4_diff_hunk_markers_are_not_file_headers() {
 }
 
 #[test]
-fn intermediate_steps_are_dim_and_a_tool_is_a_quiet_chip_that_only_says_more_when_it_failed() {
+fn intermediate_steps_are_dim_and_a_tool_is_a_quiet_chip_behind_its_state_that_only_says_more_when_it_failed() {
     let mut log = Log::default();
     log.apply(&say("pensando en voz alta", false));
     log.apply(&AetherEvent::Tool { tool: "session_list".into(), ok: true, summary: "largo".into() });
@@ -267,19 +267,82 @@ fn intermediate_steps_are_dim_and_a_tool_is_a_quiet_chip_that_only_says_more_whe
     assert_eq!(plain(&lines)[0], " ✧ pensando en voz alta");
     let words = lines[0].spans.iter().find(|s| s.content.contains("pensando")).unwrap();
     assert_eq!(words.style.fg, Some(MUTED));
-    // tui-constelacion S6: a tool is a quiet chip, its name in neutral text on the pill colour, with no glyph of its own.
-    // One that went well says nothing more; a failed one is followed by «falló» in ruby. The event carries no duration.
+    // tui-constelacion S6: a tool is a quiet chip, its name in neutral text on the pill colour; chat-design-proposals,
+    // proposal 6, puts its state before it and joins the calls of a row. One that went well says nothing more; a failed
+    // one says «falló» in ruby at the right. The event carries no duration.
     let text = plain(&lines);
-    assert_eq!(text[1..], ["    session_list ", "    read_file  falló"], "tools hug the entry before them");
-    assert!(!text.iter().any(|l| l.contains('⚙') || l.contains('·') || l.contains("OK") || l.contains("ERROR")), "{text:?}");
-    for (row, name) in [(1, " session_list "), (2, " read_file ")] {
-        let chip = &lines[row].spans[2];
+    assert_eq!(text[1..], ["   ├ ✓  session_list ".to_owned(), format!("   ╰ ✕  read_file {}falló", " ".repeat(36))], "tools hug the entry before them");
+    assert!(!text.iter().any(|l| l.contains('⚙') || l.contains('·') || l.contains("OK") || l.contains(" ok") || l.contains("ERROR")), "{text:?}");
+    for (row, join, glyph, colour, name) in [(1, "├ ", "✓ ", theme::EMERALD, " session_list "), (2, "╰ ", "✕ ", theme::RUBY, " read_file ")] {
+        let spans = &lines[row].spans;
+        assert_eq!((spans[2].content.as_ref(), spans[2].style.fg), (join, Some(theme::FAINT)), "a fine line joins them");
+        assert_eq!((spans[3].content.as_ref(), spans[3].style.fg), (glyph, Some(colour)));
+        let chip = &spans[4];
         assert_eq!((chip.content.as_ref(), chip.style.fg, chip.style.bg), (name, Some(theme::NEUTRAL), Some(theme::PILL_BG)));
         assert!(!chip.style.add_modifier.contains(Modifier::BOLD), "quiet: {chip:?}");
     }
-    assert_eq!(lines[1].spans.len(), 3, "the margin, the indent and the chip: {:?}", lines[1]);
+    assert_eq!(lines[1].spans.len(), 5, "the margin, the indent, the line, the state and the chip: {:?}", lines[1]);
     let failed = lines[2].spans.last().unwrap();
     assert_eq!((failed.content.as_ref(), failed.style.fg, failed.style.bg), ("falló", Some(theme::RUBY), Some(NIGHT)));
+}
+
+/// chat-design-proposals, proposal 6: the arguments of a trail share a column, the times the right edge, and a time is
+/// said in the unit a person would use.
+#[test]
+fn the_trail_of_a_turn_lines_up_its_arguments_and_its_times() {
+    let mut log = Log::default();
+    log.push(Entry::User("limpia".into()));
+    log.complete_tool("read_file", true, Some("src/a.rs"), Some(100));
+    log.complete_tool("read_file", true, Some("src/tui/chat.rs"), Some(212));
+    log.complete_tool("cargo_test", false, Some("--lib tui::chat"), Some(42_318));
+    log.complete_tool("build", true, Some("release"), Some(65_900));
+    log.apply(&say("Listo.", true));
+    let lines = rows(&log, 74, 40);
+    let text = plain(&lines);
+    let trail: Vec<&String> = text.iter().filter(|row| row.starts_with("   ├") || row.starts_with("   ╰")).collect();
+    assert_eq!(trail, [
+        "   ├ ✓  read_file ×2      src/tui/chat.rs                          312 ms",
+        "   ├ ✕  cargo_test        --lib tui::chat                  falló · 42,3 s",
+        "   ╰ ✓  build             release                              1 min 05 s",
+    ]);
+    // On a wide screen the times do not drift away from their calls.
+    let wide = plain(&rows(&log, 200, 40));
+    assert!(wide.iter().filter(|row| row.contains(" ms") || row.contains(" s")).all(|row| cells(row) == 1 + INDENT + READ_MAX), "{wide:#?}");
+    // The time of a failed call is quiet; the failure is not.
+    let failed = lines.iter().find(|line| plain(&[(*line).clone()])[0].contains("cargo_test")).unwrap();
+    let style = |needle: &str| failed.spans.iter().find(|s| s.content == needle).unwrap_or_else(|| panic!("{needle}: {failed:?}")).style.fg;
+    assert_eq!((style("falló"), style(" · 42,3 s")), (Some(theme::RUBY), Some(MUTED)));
+    assert_eq!([0, 840, 999, 1_000, 4_299, 59_999, 60_000, 3_661_000].map(spent), ["0 ms", "840 ms", "999 ms", "1,0 s", "4,2 s", "59,9 s", "1 min 00 s", "61 min 01 s"]);
+}
+
+#[test]
+fn a_narrow_trail_gives_up_the_argument_then_the_line_and_never_the_name_nor_the_failure() {
+    let mut log = Log::default();
+    log.complete_tool("cargo_test", false, Some("--lib tui::chat::tests"), Some(42_318));
+    let row = |width| plain(&rows(&log, width, 5)).remove(0);
+    for width in 15..90 {
+        let row = row(width);
+        assert!(cells(&row) < width && row.contains("falló"), "{width}: {row:?}");
+        assert!(width < 24 || row.contains(" cargo_test "), "{width}: {row:?}");
+    }
+    let (whole, cut, bare, unjoined) = (row(60), row(48), row(36), row(33));
+    assert!(whole.contains("╰ ✕  cargo_test ") && whole.contains("--lib tui::chat:…") && whole.ends_with("falló · 42,3 s"), "{whole:?}");
+    assert!(cut.contains('…') && cut.ends_with("falló · 42,3 s"), "{cut:?}");
+    assert!(bare.contains("╰ ✕  cargo_test ") && !bare.contains("--lib") && bare.ends_with("falló · 42,3 s"), "{bare:?}");
+    assert!(!unjoined.contains('╰') && unjoined.contains("✕  cargo_test ") && unjoined.ends_with("falló · 42,3 s"), "{unjoined:?}");
+    assert!(row(30).ends_with("cargo_test        falló"), "the time goes after the line, and no argument takes its place: {:?}", row(30));
+}
+
+#[test]
+fn an_open_detail_hangs_from_the_line_of_its_trail() {
+    let mut log = Log::default();
+    log.complete_tool("read_file", true, Some("src/a.rs"), Some(5));
+    log.toggle_tool_detail();
+    assert_eq!(plain(&rows(&log, 60, 9))[1], "       Argumento: src/a.rs");
+    log.apply(&AetherEvent::ToolWaiting { tool: "dispatch_mission".into(), summary: "esperando confirmación".into() });
+    log.toggle_tool_detail();
+    let text = plain(&rows(&log, 60, 9));
+    assert!(text[0].starts_with("   ├ ✓ ") && text[1].starts_with("   ╰ ◆ "), "{text:?}");
 }
 
 #[test]
@@ -289,8 +352,8 @@ fn a_tool_name_too_long_for_the_row_is_cut_and_a_failed_one_still_says_so() {
         log.apply(&AetherEvent::Tool { tool: "una herramienta con un nombre larguísimo de verdad".into(), ok, summary: String::new() });
         let text = plain(&rows(&log, 30, 5));
         assert_eq!(text.len(), 1);
-        assert!(text[0].starts_with("    una herramienta") && Line::from(text[0].as_str()).width() <= 29, "cut inside the right margin: {text:?}");
-        assert_eq!(text[0].ends_with("  falló"), !ok, "{text:?}");
+        assert!(text[0].starts_with(if ok { "   ✓  una herramienta" } else { "   ✕  una herram" }) && Line::from(text[0].as_str()).width() <= 29, "cut inside the right margin: {text:?}");
+        assert_eq!(text[0].ends_with(" falló"), !ok, "{text:?}");
     }
 }
 
@@ -1072,7 +1135,7 @@ fn a_tool_that_stopped_at_a_question_says_what_it_waits_for_and_never_that_it_fa
     log.apply(&AetherEvent::ToolWaiting { tool: "dispatch_mission".into(), summary: "esperando confirmación".into() });
     let lines = rows(&log, 60, 10);
     let text = plain(&lines);
-    assert_eq!(text, ["    dispatch_mission  esperando confirmación"]);
+    assert_eq!(text, [format!("   ╰ ◆  dispatch_mission {}esperando confirmación", " ".repeat(12))]);
     assert!(!text[0].contains("falló") && !text[0].contains(" ok"), "{text:?}");
     // Amber, the colour of something pending: not the ruby of a failure nor the muted grey of a finished call.
     let status = lines[0].spans.last().unwrap();

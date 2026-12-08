@@ -10,9 +10,9 @@
 //! answer is drawn, not shown raw (`answer_body`: fenced code as a darker slot, headings, list items, `**bold**` and
 //! `` `code` ``). While an answer arrives (`SayDelta`) its draft is drawn the same way, with a `▌` after its last word
 //! (`provisional`, `push_cursor`), so what is read does not change when it ends. An intermediate `Say` (not final) keeps
-//! those rows, all of them muted, behind the same mark. A tool is a quiet chip, its
-//! name in neutral text on the pill colour with no glyph, followed by «falló» in ruby only when it failed
-//! (tui-constelacion S6; the event carries no duration and the summary is not shown). A confirmation is a banner
+//! those rows, all of them muted, behind the same mark. A tool call is a row of the turn's trail (`Call`): the fine line
+//! that joins it to the next one, its state (`✓`, `✕` with «falló», `◆` with what it waits for, a spinner while it
+//! runs), its name as a quiet chip, what it acts on and, at the right, how long it took. A confirmation is a banner
 //! behind a `▌` bar, amber for an ordinary one and ruby under one hazard rule for a dangerous one, with how to answer
 //! it; when the engine says its parts apart (chat-prompts-y-estado S1) what will be done, the prompt that will be sent
 //! and the agent's data are blocks of their own, and the question AETHER says next, which repeats the card, is not
@@ -32,8 +32,8 @@
 //! clock (`Panel::animate`, ten frames a second: `motion::FRAME`), and explicit Ctrl+X turns it into «Cancelando…». The state pill beside the figure
 //! says the same phase; with no figure («Riel · Órbita») the live row alone says it. Nothing here is asked of the model: no state, no row. Once
 //! the turn ended in a question, that row says how long it still waits (`waiting_line`). While one of the model's tools runs
-//! (`AetherEvent::ToolStart`, terminal-manager S14), a second live row above it says which, «usando <herramienta> …»,
-//! with what it acts on; its spinner turns with the same clock and the row goes when the tool's `Tool` arrives.
+//! (`AetherEvent::ToolStart`, terminal-manager S14), it has the last row of the trail, with what it acts on; its spinner
+//! turns with the same clock and its finished row takes that same place when the tool's `Tool` arrives.
 //!
 //! Scroll. The view is an offset in rows above the newest one (`Panel::scroll_by`, `Panel::scroll`); 0 is pinned to the
 //! bottom, where new content follows. Scrolled up, the view holds still as content arrives and the footer says `↓ N nuevos`.
@@ -159,7 +159,7 @@ const USER_LABEL: &str = "tú";
 const EMPTY_HINT: &str = "sesión nueva · pulsa i y pregunta por tus agentes";
 /// The rule above a dangerous confirmation.
 const HAZARD: &str = "▞";
-/// What follows the chip of a tool that failed; one that went well says nothing.
+/// What the row of a tool that failed says; one that went well says nothing.
 const TOOL_FAILED: &str = "falló";
 /// What an open dangerous card says above its selector, before its phrase: its first button sends it, or it is typed.
 const CARD_PHRASE: &str = "pulsa 1 para autorizar, o escribe";
@@ -249,12 +249,13 @@ pub(super) fn tool_ui_text(text: &str, cap: usize) -> String {
     head
 }
 
+/// `text` in at most `width` cells, cut with «…» wherever they end: a path or an option keeps as much as fits.
 fn tool_cell_clip(text: &str, width: usize) -> String {
     if width == 0 { return String::new(); }
     if cells(text) <= width { return text.to_owned(); }
-    let head = last::wrap(text, width.saturating_sub(1).max(1)).into_iter().next().unwrap_or_default();
-    if width == 1 || cells(&head) >= width { return "…".into(); }
-    format!("{head}…")
+    let mut used = 1;
+    let head: String = text.chars().take_while(|c| { used += last::cells(*c); used <= width }).collect();
+    format!("{}…", head.trim_end())
 }
 
 #[derive(Debug, Default)]
@@ -306,6 +307,8 @@ struct Place {
     draft: bool,
     /// The error whose message `/retry` sends again (`Log::resend`).
     resend: bool,
+    /// A tool call followed by another one: the line of their trail goes on under it.
+    joined: bool,
 }
 
 #[derive(Debug)]
@@ -417,6 +420,11 @@ impl Log {
     #[cfg(test)]
     pub(super) fn entries(&self) -> impl Iterator<Item = &Entry> {
         self.entries.iter()
+    }
+
+    /// Whether the newest entry is a tool call: the one in course goes on with its trail.
+    fn ends_in_tool(&self) -> bool {
+        matches!(self.entries.back(), Some(Entry::Tool { .. }))
     }
 
     /// How many entries were ever pushed.
@@ -1517,6 +1525,99 @@ fn paused_lines(who: &str, project: &str, what: &str, inner: usize) -> Vec<Line<
     }).collect()
 }
 
+/// The line that joins the calls of a trail (chat-design-proposals, proposal 6), on the row of a call that is not the
+/// last one and on that of the last one; and on the rows of an open detail, under a call of each kind.
+const TRAIL_ON: &str = "├ ";
+const TRAIL_END: &str = "╰ ";
+const TRAIL_PAST: &str = "│ ";
+const TRAIL_OVER: &str = "  ";
+/// Cells of the name's chip: the arguments of a trail start at the same column. A longer name takes what it needs.
+const TOOL_COLUMN: usize = 18;
+/// Narrowest row that keeps that column, and the fewest cells an argument is worth drawing in.
+const TOOL_COLUMN_MIN: usize = 48;
+const HINT_MIN: usize = 4;
+
+/// One tool call as a row of the trail, running or finished: its state's glyph, its name, what it acts on and, at the
+/// right, what became of it and how long it took.
+struct Call<'a> {
+    glyph: &'a str,
+    colour: Color,
+    name: &'a str,
+    hint: &'a str,
+    /// What became of it in words, in the state's colour: «falló», what it waits for. Nothing when it went well: the
+    /// glyph is enough.
+    said: &'a str,
+    time: &'a str,
+}
+
+impl Call<'_> {
+    /// The row in `width` cells after the indent, behind `line`, the trail's. At most `READ_MAX` of them, so on a wide
+    /// screen a time stays near its call. What does not fit goes in this order: the argument, the line, the time, and
+    /// only then the end of the name; what became of it stays.
+    fn row(&self, line: &'static str, width: usize) -> Line<'static> {
+        let width = width.min(READ_MAX);
+        let said = tool_cell_clip(self.said, width.saturating_sub(6));
+        let mut time = match (said.is_empty(), self.time.is_empty()) {
+            (_, true) => String::new(),
+            (true, false) => self.time.to_owned(),
+            (false, false) => format!(" · {}", self.time),
+        };
+        let mut line = Some(line);
+        // The cells of everything but the name's chip and the argument, with the blank before what is at the right.
+        let around = |line: Option<&str>, time: &str| {
+            let right = cells(&said) + cells(time);
+            line.map_or(0, cells) + cells(self.glyph) + if right > 0 { right + 1 } else { 0 }
+        };
+        let chip = cells(self.name) + 2;
+        if around(line, &time) + chip > width { line = None; }
+        if around(line, &time) + chip > width { time.clear(); }
+        let name = tool_cell_clip(self.name, width.saturating_sub(around(line, &time) + 2));
+        let chip = cells(&name) + 2;
+        let free = width.saturating_sub(around(line, &time) + chip);
+        let mut spans = vec![margin(), Span::styled(" ".repeat(INDENT), base())];
+        spans.extend(line.map(|line| Span::styled(line, base().fg(theme::FAINT))));
+        spans.push(Span::styled(self.glyph.to_owned(), base().fg(self.colour)));
+        spans.push(Span::styled(format!(" {name} "), Style::new().fg(theme::NEUTRAL).bg(theme::PILL_BG)));
+        let mut used = 0;
+        // The argument: after the column of the names, a blank before it and another before what is at the right.
+        let gap = 1 + if width >= TOOL_COLUMN_MIN { TOOL_COLUMN.saturating_sub(chip) } else { 0 };
+        let room = free.saturating_sub(gap + 1);
+        if line.is_some() && !self.hint.is_empty() && room >= HINT_MIN.min(cells(self.hint)) {
+            let hint = tool_cell_clip(self.hint, room);
+            used = gap + cells(&hint);
+            spans.extend([Span::styled(" ".repeat(gap), base()), Span::styled(hint, base().fg(MUTED))]);
+        }
+        if cells(&said) + cells(&time) > 0 {
+            spans.push(Span::styled(" ".repeat(free - used + 1), base()));
+            if !said.is_empty() { spans.push(Span::styled(said, base().fg(self.colour))); }
+            if !time.is_empty() { spans.push(Span::styled(time, base().fg(MUTED))); }
+        }
+        Line::from(spans)
+    }
+}
+
+/// How long a call took, in the unit a person would say it in: `840 ms`, `4,2 s`, `1 min 05 s`. Never rounded up.
+fn spent(ms: u128) -> String {
+    match ms {
+        0..1_000 => format!("{ms} ms"),
+        1_000..60_000 => format!("{},{} s", ms / 1_000, ms % 1_000 / 100),
+        _ => elapsed(u64::try_from(ms / 1_000).unwrap_or(u64::MAX)),
+    }
+}
+
+/// The trail that ends in `lines` goes on under them: its last call is no longer the last one. Only on the rows of this
+/// frame, never on the kept ones: they change when the call in course becomes an entry.
+fn extend_trail(lines: &mut [Line<'static>]) {
+    for line in lines.iter_mut().rev() {
+        let Some(span) = line.spans.get_mut(INDENT) else { return };
+        match span.content.as_ref() {
+            TRAIL_OVER => *span = Span::styled(TRAIL_PAST, base().fg(theme::FAINT)),
+            TRAIL_END => { span.content = TRAIL_ON.into(); return }
+            _ => return,
+        }
+    }
+}
+
 /// The lines of one entry for `width` columns (margin included), in its `place`. An entry whose selector is open adds
 /// the cells of its buttons to `hits`, in its own rows and columns.
 fn entry_lines(entry: &Entry, width: usize, place: Place, hits: &mut Vec<selector::Hit>) -> Vec<Line<'static>> {
@@ -1554,29 +1655,20 @@ fn entry_lines(entry: &Entry, width: usize, place: Place, hits: &mut Vec<selecto
         }
         Entry::Tool { tool, ok, waiting, summary, detail, duration_ms, expanded, times } => {
             let tool = &if *times > 1 { format!("{tool} ×{times}") } else { tool.clone() };
-            let status = if *ok { "ok" } else { TOOL_FAILED };
-            let tail = match (waiting, duration_ms) {
-                (Some(words), _) => format!(" {words}"),
-                (None, Some(ms)) => format!(" {status} · {ms} ms"),
-                (None, None) if !*ok || !summary.is_empty() => format!(" {status}"),
-                (None, None) => String::new(),
+            let (glyph, colour, said) = match (waiting, ok) {
+                (Some(words), _) => ("◆ ", theme::AMBER, words.as_str()),
+                (None, true) => ("✓ ", theme::EMERALD, ""),
+                (None, false) => ("✕ ", theme::RUBY, TOOL_FAILED),
             };
+            let time = duration_ms.filter(|_| waiting.is_none()).map(spent).unwrap_or_default();
             let width = inner.saturating_sub(INDENT);
-            let tail = tool_cell_clip(&tail, width.saturating_sub(3));
-            let name = tool_cell_clip(tool, width.saturating_sub(2 + cells(&tail)));
-            let hint_width = width.saturating_sub(2 + cells(&name) + cells(&tail) + 1);
-            let hint = tool_cell_clip(summary, hint_width);
-            let mut spans = vec![margin(), Span::styled(" ".repeat(INDENT), base()), Span::styled(format!(" {name} "), Style::new().fg(theme::NEUTRAL).bg(theme::PILL_BG))];
-            if !hint.is_empty() { spans.push(Span::styled(format!(" {hint}"), muted)); }
-            if !tail.is_empty() {
-                // Keep the separating space outside of the status style.
-                let style = if waiting.is_some() { base().fg(theme::AMBER) } else if *ok { muted } else { base().fg(theme::RUBY) };
-                spans.extend([Span::styled(" ", base()), Span::styled(tail.trim_start().to_owned(), style)]);
-            }
-            let mut rows = vec![Line::from(spans)];
+            let call = Call { glyph, colour, name: tool, hint: summary, said, time: &time };
+            let mut rows = vec![call.row(if place.joined { TRAIL_ON } else { TRAIL_END }, width)];
             if *expanded && width > 0 {
+                // Under the name, on the trail's line while it goes on.
                 let detail = if detail.is_empty() { "Sin detalle registrado." } else { detail };
-                rows.extend(last::wrap(detail, width).into_iter().map(|line| Line::from(vec![margin(), Span::styled(" ".repeat(INDENT), base()), Span::styled(line, muted)])));
+                let line = Span::styled(if place.joined { TRAIL_PAST } else { TRAIL_OVER }, base().fg(theme::FAINT));
+                rows.extend(last::wrap(detail, width.saturating_sub(4).max(1)).into_iter().map(|text| Line::from(vec![margin(), Span::styled(" ".repeat(INDENT), base()), line.clone(), Span::styled("  ", base()), Span::styled(text, muted)])));
             }
             rows
         }
@@ -1648,6 +1740,7 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, mut spots: Option<
     for (index, entry) in log.entries.iter().enumerate().rev() {
         let place = Place {
             resend: log.resend && Some(index) == newest_error,
+            joined: matches!((entry, newer), (Entry::Tool { .. }, Some(Entry::Tool { .. }))),
             card: if Some(index) == open_card { log.card } else { Card::Closed },
             draft: log.draft.is_some() && index + 1 == log.entries.len() && matches!(entry, Entry::Aether { is_final: false, .. }),
         };
@@ -1801,28 +1894,13 @@ fn waiting_line(waiting: &Waiting, width: usize) -> Line<'static> {
     Line::from(spans)
 }
 
-/// The row of the tool the running turn uses now (S14), right above its live row: a spinner that turns with that row's
-/// frame (a quarter turn behind it), «usando», the tool's name as the chip its finished row will be, and what it acts
-/// on, cleaned like every text of the log and cut to the width with «…».
+/// The row of the tool the running turn uses now (S14): the last row of the trail, as its finished row will be (`Call`),
+/// with a spinner for its state that turns with the live row's frame (a quarter turn behind it). What it acts on is
+/// cleaned like every text of the log.
 fn tool_line(tool: &str, summary: &str, frame: usize, width: usize) -> Line<'static> {
-    let room = width.saturating_sub(2 * MARGIN + INDENT);
-    let quiet = Style::new().fg(MUTED).bg(NIGHT);
-    let name = super::commands::clip(&last::sanitize(tool).replace('\n', " "), room.saturating_sub(12).max(1));
-    let mut spans = vec![
-        margin(),
-        Span::styled(" ".repeat(INDENT), base()),
-        Span::styled(format!("{} ", spinner(frame + 1)), base().fg(theme::CYAN)),
-        Span::styled("usando ", quiet),
-        Span::styled(format!(" {name} "), Style::new().fg(theme::NEUTRAL).bg(theme::PILL_BG)),
-    ];
-    let used: usize = spans.iter().map(Span::width).sum::<usize>() - MARGIN;
-    let summary = last::sanitize(summary).replace('\n', " ");
-    let tail = if summary.trim().is_empty() { " …".to_owned() } else { format!(" {} …", summary.trim()) };
-    let left = width.saturating_sub(MARGIN + used + MARGIN);
-    if left > 1 {
-        spans.push(Span::styled(super::commands::clip(&tail, left), quiet));
-    }
-    Line::from(spans)
+    let one_line = |text: &str| last::sanitize(text).replace('\n', " ").trim().to_owned();
+    let (glyph, name, hint) = (format!("{} ", spinner(frame + 1)), one_line(tool), one_line(summary));
+    Call { glyph: &glyph, colour: theme::CYAN, name: &name, hint: &hint, said: "", time: "" }.row(TRAIL_END, width.saturating_sub(2 * MARGIN + INDENT))
 }
 
 /// The live row of a running `!` line (S14): a spinner, «ejecutando `!<línea>`», then, while they fit, its seconds and
@@ -2005,8 +2083,8 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
     let shell: Vec<Line<'static>> = shell.into_iter().take(height - live.len()).collect();
     let tool: Vec<Line<'static>> = tool.into_iter().take(height - live.len() - shell.len()).collect();
     queue.truncate(height - live.len() - shell.len() - tool.len());
-    let tail: Vec<Line<'static>> = shell.into_iter().chain(tool).chain(live).chain(queue).collect();
-    let reserved = match tail.len() {
+    let rows = tool.len() + shell.len() + live.len() + queue.len();
+    let reserved = match rows {
         0 => 0,
         rows if height >= rows + 3 => rows + 1,
         rows => rows,
@@ -2014,6 +2092,11 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
     let talk = height.saturating_sub(reserved);
     panel.set_view(width, talk);
     let mut lines = window(panel.log(), width, talk, panel.scroll_offset());
+    // With the newest row in view the tool in course closes the trail, right under it and over the blank row: the place
+    // where its finished row will stay (chat-design-proposals, proposal 6). Scrolled up, it is with the live rows.
+    let (trail, tool) = if reserved > rows && panel.scroll_offset() == 0 { (tool, Vec::new()) } else { (Vec::new(), tool) };
+    if !trail.is_empty() && panel.log().ends_in_tool() { extend_trail(&mut lines); }
+    let tail: Vec<Line<'static>> = shell.into_iter().chain(tool).chain(live).chain(queue).collect();
     // The matches of the chat search on the rows in view (S14, Ctrl+F): these rows end `scroll_offset` rows above the
     // newest drawn row, so row `i` here is row `start + i` of the whole drawn conversation the matches were found in.
     if let Some((hits, current)) = panel.find_view() {
@@ -2027,8 +2110,9 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
             }
         }
     }
-    if !tail.is_empty() {
-        if reserved > tail.len() && !lines.is_empty() {
+    if !tail.is_empty() || !trail.is_empty() {
+        lines.extend(trail);
+        if reserved > rows && !lines.is_empty() {
             lines.push(Line::default());
         }
         lines.extend(tail);
