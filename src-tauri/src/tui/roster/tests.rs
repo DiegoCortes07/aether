@@ -4,7 +4,7 @@ use crate::tui::tree::{header_id, tree};
 use std::collections::HashSet;
 
 fn row(id: &str, depth: usize, agent: &str, project: &str, state: &'static str, age_min: u64) -> RadarRow {
-    RadarRow { id: id.into(), depth, agent: agent.into(), source: None, project: Some(project.into()), model: None, state, word: state_word(state), age_ms: age_min * 60_000, open_tools: 0, role: None, unread: false, alias: None, done: false }
+    RadarRow { id: id.into(), depth, agent: agent.into(), source: None, project: Some(project.into()), model: None, state, word: state_word(state), age_ms: age_min * 60_000, open_tools: 0, role: None, unread: false, alias: None, done: false, tool: None, nick: None }
 }
 
 fn rose(mut row: RadarRow) -> RadarRow {

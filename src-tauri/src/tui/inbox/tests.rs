@@ -9,7 +9,7 @@ const NOW: u64 = 10_000_000_000;
 fn row(id: &str, depth: usize, state: &'static str) -> RadarRow {
     RadarRow {
         id: id.into(), depth, agent: "claude".into(), source: None, project: Some("c:/work/rutas".into()), model: Some("claude-opus".into()),
-        state, word: radar::state_word(state), age_ms: 1_000, open_tools: 0, role: None, unread: false, alias: None, done: false,
+        state, word: radar::state_word(state), age_ms: 1_000, open_tools: 0, role: None, unread: false, alias: None, done: false, tool: None, nick: None,
     }
 }
 

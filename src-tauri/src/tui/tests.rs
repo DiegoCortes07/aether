@@ -1358,6 +1358,82 @@ mod board_tests {
         let (_, text) = run_with(script.iter().cloned().chain([f1(), Some(press(KeyCode::Char('x'))), f1(), Some(ctrl_c())]).collect(), alert_board(), &mut seen);
         assert_eq!(text, typed, "F1 typed nothing, `x` under the help typed nothing, and F1 closed it");
     }
+
+    fn prompted(session: &str, project: &str, ts: u64, text: Option<&str>) -> AgentEvent {
+        let mut e = ev(session, Kind::Prompt, ts);
+        e.project = Some(project.into());
+        e.text = text.map(str::to_owned);
+        e
+    }
+
+    fn nicks(board: &Board) -> Vec<(String, Option<String>)> {
+        let mut all: Vec<_> = board.rows.iter().map(|r| (r.id.clone(), r.nick.clone())).collect();
+        all.sort();
+        all
+    }
+
+    /// panel-agentes-apodos S2, S4: the nickname is fixed by the first prompt with text and never changes after it.
+    #[test]
+    fn a_root_session_keeps_the_nickname_of_its_first_prompt_with_text() {
+        let mut board = Board::default();
+        let mut events = vec![prompted("a", "/work/one", NOW - 3_000, Some("Arregla los tests del login"))];
+        board.sync(Some(feed(events.clone(), 1, Coverage::Live)), NOW);
+        assert_eq!(nicks(&board), vec![("a".to_owned(), Some("arregla tests".to_owned()))]);
+        events.push(prompted("a", "/work/one", NOW - 1_000, Some("ahora migrar database")));
+        board.sync(Some(feed(events, 2, Coverage::Live)), NOW);
+        assert_eq!(nicks(&board), vec![("a".to_owned(), Some("arregla tests".to_owned()))], "later prompts never rename it");
+    }
+
+    /// S5: no captured text, no nickname; one that appears later is taken then (and only then).
+    #[test]
+    fn a_session_without_captured_text_has_no_nickname_until_a_prompt_with_text_arrives() {
+        let mut board = Board::default();
+        let mut events = vec![prompted("a", "/work/one", NOW - 3_000, None)];
+        board.sync(Some(feed(events.clone(), 1, Coverage::Live)), NOW);
+        assert_eq!(nicks(&board), vec![("a".to_owned(), None)]);
+        events.push(prompted("a", "/work/one", NOW - 1_000, Some("documentar api")));
+        board.sync(Some(feed(events, 2, Coverage::Live)), NOW);
+        assert_eq!(nicks(&board), vec![("a".to_owned(), Some("documentar api".to_owned()))]);
+    }
+
+    /// S4: the same goal in the same project and program gets `·2`; another project or program does not.
+    #[test]
+    fn the_same_goal_in_the_same_project_and_program_gets_a_numeric_suffix() {
+        let mut board = Board::default();
+        let mut other_program = prompted("c", "/work/one", NOW - 1_000, Some("Run the tests"));
+        other_program.agent = Agent::Codex;
+        let events = vec![
+            prompted("a", "/work/one", NOW - 3_000, Some("Run the tests")),
+            prompted("b", "/work/one", NOW - 2_000, Some("run the TESTS please")),
+            other_program,
+            prompted("d", "/work/two", NOW - 500, Some("Run the tests")),
+        ];
+        board.sync(Some(feed(events, 1, Coverage::Live)), NOW);
+        let got = nicks(&board);
+        let nick = |id: &str| got.iter().find(|(i, _)| i == id).unwrap().1.clone().unwrap();
+        let mut same = [nick("a"), nick("b")];
+        same.sort();
+        assert_eq!(same, ["run tests".to_owned(), "run tests·2".to_owned()]);
+        assert_eq!(nick("c"), "run tests");
+        assert_eq!(nick("d"), "run tests");
+        // A later rebuild changes nothing.
+        let before = got.clone();
+        board.rebuild(NOW + 1_000);
+        assert_eq!(nicks(&board), before);
+    }
+
+    /// D4: a sub-agent keeps its role, never a nickname.
+    #[test]
+    fn a_sub_agent_row_gets_no_nickname() {
+        let mut board = Board::default();
+        let mut kid = prompted("kid", "/work/one", NOW - 1_000, Some("Explorar la caché"));
+        kid.parent_session_id = Some("a".into());
+        let events = vec![prompted("a", "/work/one", NOW - 3_000, Some("Arregla login")), kid];
+        board.sync(Some(feed(events, 1, Coverage::Live)), NOW);
+        let got = nicks(&board);
+        assert_eq!(got.iter().find(|(i, _)| i == "a").unwrap().1.as_deref(), Some("arregla login"));
+        assert_eq!(got.iter().find(|(i, _)| i == "kid").unwrap().1, None);
+    }
 }
 
 /// Runs the loop over `events` and returns the last frame drawn (the events must end with Ctrl+C, which draws nothing).
@@ -6948,7 +7024,7 @@ fn with_the_rail_enter_opens_the_hosted_terminal_full_screen_under_one_row_of_ta
 fn the_orbit_moves_with_the_animations_frames_only_while_some_agent_works() {
     let row = |state: &'static str| radar::RadarRow {
         id: "s".into(), depth: 0, agent: "claude".into(), source: None, project: Some("p".into()), model: None, state, word: radar::state_word(state),
-        age_ms: 0, open_tools: 0, role: None, unread: false, alias: None, done: false,
+        age_ms: 0, open_tools: 0, role: None, unread: false, alias: None, done: false, tool: None, nick: None,
     };
     let right = |state: &'static str, phase: u64| {
         let tree = tree::tree(&[row(state)], &std::collections::HashSet::new());

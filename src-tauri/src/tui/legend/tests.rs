@@ -48,7 +48,7 @@ fn every_sample_is_a_piece_of_a_real_list_with_the_style_the_list_gives_it() {
         role: None,
         unread: false,
         alias: None,
-        done: false,
+        done: false, tool: None, nick: None,
     };
     let fleet = vec![
         session("c", 0, "claude", "p", "working", 0),

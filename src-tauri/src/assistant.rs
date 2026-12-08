@@ -705,6 +705,8 @@ pub(crate) struct SessionRow {
     pub(crate) state: &'static str,
     pub(crate) open_tools: Vec<(Option<String>, String, Option<String>)>,
     pub(crate) prompt: Option<String>,
+    /// The text of the FIRST prompt event that carried captured text (never `detail`), kept for the session's life.
+    pub(crate) first_prompt: Option<String>,
 }
 
 /// The id of the sub-agent that produced `e` inside its parent's own session (Claude Code: the parent's `session_id`,
@@ -751,7 +753,7 @@ pub(crate) fn session_rows(events: &[AgentEvent]) -> Vec<SessionRow> {
             SessionRow {
                 id: e.session_id.clone(), parent: None, agent: serde_json::to_value(e.agent).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default(),
                 source: None, project: projects.get(e.session_id.as_str()).cloned().flatten(), model: None, effort: None,
-                first_ts: e.ts, last_ts: e.ts, ended: false, state: "working", open_tools: vec![], prompt: None,
+                first_ts: e.ts, last_ts: e.ts, ended: false, state: "working", open_tools: vec![], prompt: None, first_prompt: None,
             }
         });
         if !known_metadata {
@@ -796,6 +798,7 @@ pub(crate) fn session_rows(events: &[AgentEvent]) -> Vec<SessionRow> {
             Kind::Prompt => {
                 row.ended = false;
                 row.state = "working";
+                if row.first_prompt.is_none() { row.first_prompt = e.text.clone(); }
                 row.prompt = e.text.clone().or_else(|| e.detail.clone()).or(row.prompt.take());
                 asking.insert(e.session_id.as_str(), false);
             }

@@ -1151,3 +1151,27 @@ fn a_gentle_shell_session_still_waits_when_its_tailed_tool_start_arrives_after_t
     tool.source = ask.source.clone();
     assert_eq!(session_rows(&[ask, tool])[0].state, "waiting-permission");
 }
+
+#[test]
+fn the_first_prompt_with_captured_text_is_kept_and_never_overwritten() {
+    let said = |session: &str, ts: u64, text: Option<&str>, detail: Option<&str>| {
+        let mut e = ev(session, Some("/w/one"), Kind::Prompt, ts);
+        e.text = text.map(str::to_owned);
+        e.detail = detail.map(str::to_owned);
+        e
+    };
+    let rows = session_rows(&[
+        said("kept", 1, Some("arregla los tests"), None),
+        said("kept", 2, Some("ahora la caché"), None),
+        said("late", 1, None, Some("sin texto")),
+        said("late", 2, Some("el primero con texto"), None),
+        said("late", 3, Some("otro"), None),
+        said("blank", 1, None, Some("solo detalle")),
+    ]);
+    let first = |id: &str| rows.iter().find(|r| r.id == id).unwrap().first_prompt.clone();
+    assert_eq!(first("kept").as_deref(), Some("arregla los tests"));
+    assert_eq!(rows.iter().find(|r| r.id == "kept").unwrap().prompt.as_deref(), Some("ahora la caché"), "the last prompt keeps its behavior");
+    assert_eq!(first("late").as_deref(), Some("el primero con texto"), "a prompt without text is skipped, never its detail");
+    assert_eq!(first("blank"), None, "detail is not prompt text");
+    assert_eq!(rows.iter().find(|r| r.id == "blank").unwrap().prompt.as_deref(), Some("solo detalle"));
+}

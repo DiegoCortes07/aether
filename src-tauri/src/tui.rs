@@ -35,6 +35,7 @@ mod live_test_view;
 mod live_terminal;
 mod legend;
 mod mouse;
+mod nick;
 mod picker;
 mod prompts;
 mod provider;
@@ -433,6 +434,10 @@ struct Board {
     mention_files: mention::Files,
     /// The names this computer gives the hosted terminals (`/alias`, `r`), by host id, as `tui-settings.json` keeps them.
     aliases: settings::Aliases,
+    /// The nickname each root session got (id -> (project + program group, nickname)), fixed the first time a source
+    /// exists and never changed for the life of the run (panel-agentes-apodos S4). Sessions that left stay: a name is
+    /// never handed to another one.
+    nicks: std::collections::HashMap<String, (String, String)>,
     /// Where the animations take their time from (`motion.rs`): live for the user, still by default.
     motion: motion::Clock,
     /// The animation frame on screen, carried into every content the board builds.
@@ -859,6 +864,25 @@ impl Board {
         }
     }
 
+    /// Gives every root session its nickname: from the first prompt with captured text, the first time one exists, and
+    /// unique among the root sessions of the same project and program (first seen keeps the plain name). The mission
+    /// slug (D2) is not read: the board has no mission briefs, only project groups (`mission_project_groups`).
+    fn fix_nicknames(&mut self, radar: &mut [radar::RadarRow], rows: &[crate::assistant::SessionRow]) {
+        for row in radar.iter_mut().filter(|r| r.depth == 0) {
+            if !self.nicks.contains_key(&row.id) {
+                let Some(session) = rows.iter().find(|s| s.id == row.id && s.parent.is_none()) else { continue };
+                let Some(base) = session.first_prompt.as_deref().and_then(nick::from_text) else { continue };
+                let group = format!("{}|{}|{}", row.project.as_deref().unwrap_or_default(), row.agent, row.source.as_deref().unwrap_or_default());
+                let name = {
+                    let taken: Vec<&str> = self.nicks.values().filter(|(g, _)| *g == group).map(|(_, n)| n.as_str()).collect();
+                    nick::disambiguate(&base, &taken)
+                };
+                self.nicks.insert(row.id.clone(), (group, name));
+            }
+            row.nick = self.nicks.get(&row.id).map(|(_, n)| n.clone());
+        }
+    }
+
     fn rebuild(&mut self, now: u64) -> bool {
         let coverage = self.coverage.unwrap_or(Coverage::Incomplete);
         // A sub-agent that lives inside its parent's session (Claude Code) is a row of its own under it, as every other one.
@@ -873,6 +897,7 @@ impl Board {
                 }
             }
         }
+        self.fix_nicknames(&mut radar.rows, &rows);
         // Every root session's activity is noted, the ones about to leave the radar included: one that comes back
         // says it moved.
         self.note_activity(&radar.rows, &rows);

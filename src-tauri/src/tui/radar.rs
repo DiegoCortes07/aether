@@ -108,6 +108,9 @@ pub(super) fn age_text(ms: u64) -> String {
     }
 }
 
+/// The most characters of an open tool's name a row keeps.
+const TOOL_CHARS: usize = 40;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct RadarRow {
     pub(super) id: String,
@@ -136,6 +139,11 @@ pub(super) struct RadarRow {
     /// This root session just finished a task (its turn ended; `Board::note_finished`) and has not worked since: the list
     /// draws a check beside its name. `radar_rows` leaves it false; the board marks it (`Board::rebuild`).
     pub(super) done: bool,
+    /// The name of the last tool the session has open (`SessionRow.open_tools`), one clean line: the chip reads it.
+    pub(super) tool: Option<String>,
+    /// The stable nickname of a root session (`nick`; panel-agentes-apodos). `radar_rows` leaves it empty: the board fixes
+    /// it once (`Board::rebuild`) and never changes it.
+    pub(super) nick: Option<String>,
 }
 
 impl RadarRow {
@@ -270,6 +278,8 @@ pub(super) fn radar_rows(rows: &[SessionRow], now: u64, coverage: Coverage) -> R
                 unread: false,
                 alias: None,
                 done: false,
+                tool: r.open_tools.last().map(|(_, name, _)| clean(name, TOOL_CHARS)),
+                nick: None,
             }
         })
         .collect();
@@ -335,7 +345,7 @@ pub(super) fn reconcile_hosted(radar: &mut Radar, hosted: &[crate::terminal::pro
             project: Some(crate::assistant::norm(cwd)), model: None,
             state: if s.alive { "host-alive" } else { "host-exited" },
             word: state_word(if s.alive { "host-alive" } else { "host-exited" }),
-            age_ms: now.saturating_sub(s.started_ms), open_tools: 0, role: None, unread: false, alias: None, done: false,
+            age_ms: now.saturating_sub(s.started_ms), open_tools: 0, role: None, unread: false, alias: None, done: false, tool: None, nick: None,
         });
     }
 }

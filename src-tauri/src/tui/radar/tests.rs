@@ -596,7 +596,7 @@ fn a_hidden_agent_is_in_neither_the_radar_rows_nor_the_shared_session_rows_and_c
 fn filter_row(id: &str, depth: usize, agent: &str, project: &str, state: &'static str) -> RadarRow {
     RadarRow {
         id: id.into(), depth, agent: agent.into(), source: None, project: Some(format!(r"C:\work\{project}")), model: None,
-        state, word: state_word(state), age_ms: 0, open_tools: 0, role: None, unread: false, alias: None, done: false,
+        state, word: state_word(state), age_ms: 0, open_tools: 0, role: None, unread: false, alias: None, done: false, tool: None, nick: None,
     }
 }
 
@@ -648,7 +648,7 @@ fn a_session_keeps_its_project_while_it_is_open_or_rested_less_than_thirty_minut
     // viva, o en reposo desde hace menos de 30 min.»
     let row = |state: &'static str, age_ms: u64| RadarRow {
         id: "s".into(), depth: 0, agent: "claude".into(), source: None, project: None, model: None, state, word: state_word(state),
-        age_ms, open_tools: 0, role: None, unread: false, alias: None, done: false,
+        age_ms, open_tools: 0, role: None, unread: false, alias: None, done: false, tool: None, nick: None,
     };
     let long = 5 * 60 * 60_000;
     for state in ["working", "running-tool", "waiting-permission", "error", "host-alive"] {
@@ -698,4 +698,21 @@ fn a_session_asking_or_interrupted_says_so_in_words() {
     assert!(crate::tui::tree::needs_user(&r.rows[0]), "a question needs the user");
     let facts = detail(&session_rows(&events), "s", NOW, Coverage::Live, 0).unwrap();
     assert!(facts.contains(&"motivo: el turno terminó con una pregunta para ti (observado)".to_string()), "{facts:?}");
+}
+
+#[test]
+fn a_row_carries_the_name_of_its_last_open_tool_and_no_nickname_yet() {
+    let tool_at = |kind: Kind, ts: u64, name: &str, call: &str| {
+        let mut e = tool("s", kind, ts, call);
+        e.tool = Some(name.into());
+        e
+    };
+    let rows = |events: &[AgentEvent]| radar_rows(&session_rows(events), NOW, Coverage::Live).rows;
+    let both = [tool_at(Kind::ToolStart, NOW - 3, "Read", "a"), tool_at(Kind::ToolStart, NOW - 2, "Edit", "b")];
+    assert_eq!(rows(&both)[0].tool.as_deref(), Some("Edit"), "the last one opened");
+    assert_eq!(rows(&both)[0].nick, None, "the board fixes nicknames, not radar_rows");
+    let after = [both[0].clone(), both[1].clone(), tool_at(Kind::ToolEnd, NOW - 1, "Edit", "b")];
+    assert_eq!(rows(&after)[0].tool.as_deref(), Some("Read"));
+    let none = [ev("s", Kind::Prompt, NOW - 1)];
+    assert_eq!(rows(&none)[0].tool, None);
 }
