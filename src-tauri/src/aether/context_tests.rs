@@ -1,5 +1,8 @@
 use crate::aether::build_prompt;
 
+#[path = "tests/continuity.rs"]
+mod continuity;
+
 fn section<'a>(prompt: &'a str, tag: &str) -> &'a str {
     prompt.split_once(&format!("<{tag}>\n")).unwrap().1
         .split_once(&format!("</{tag}>\n")).unwrap().0

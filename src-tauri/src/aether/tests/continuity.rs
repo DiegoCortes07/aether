@@ -1,0 +1,208 @@
+//! Capture the actual request sent by `say_scoped`. Scripted replies are fixtures, not model evaluations.
+use super::super::*;
+use crate::assistant::{Limits, Provider, ProviderReply};
+use crate::model::{Agent, AgentEvent, Kind};
+use crate::persistence::Memory;
+use crate::store::EventStore;
+use serde_json::json;
+use std::collections::VecDeque;
+
+const RESEARCHER: &str = "research-4729";
+const VISUAL: &str = "visual-8351";
+const PROJECT: &str = "investigar-modelos-integrables";
+const DOCUMENT: &str = "docs/perf/integracion-de-modelos-externos.md";
+const INTRO: &str = "¿Qué investigó el agente inactivo de Gentle Shell de investigar-modelos-integrables?";
+const COMPARISON: &str = "¿Implementarlo chocaría con la integración nativa de AGY?";
+const CORRECTION: &str = "me refiero al modelo de gentle shell, el que hizo la investigacion";
+
+struct Script {
+    replies: Mutex<VecDeque<String>>,
+    prompts: Mutex<Vec<String>>,
+}
+
+impl Provider for Script {
+    fn name(&self) -> &'static str { "agy" }
+    fn model(&self) -> String { "fixture".into() }
+    fn readiness(&self) -> Result<(), String> { Ok(()) }
+    fn run(&self, prompt: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> {
+        self.prompts.lock().unwrap().push(prompt.to_owned());
+        let response = self.replies.lock().unwrap().pop_front().expect("unexpected model step");
+        Ok(ProviderReply { response, model: self.model(), usage: None })
+    }
+}
+
+struct Fixture {
+    root: PathBuf,
+    aether: Arc<Aether>,
+    script: Arc<Script>,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        for file in ["research.jsonl", "visual.jsonl"] { let _ = std::fs::remove_file(self.root.join(file)); }
+        let _ = std::fs::remove_dir(&self.root);
+    }
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let root = std::env::temp_dir().join(format!("aether-continuity-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let store = Arc::new(EventStore::new(16));
+        for (id, file, project, task) in [
+            (RESEARCHER, "research.jsonl", PROJECT, format!("Investiga integrar modelos externos; entrega {DOCUMENT}")),
+            (VISUAL, "visual.jsonl", "propuestas-visuales", "Propón diseños para el panel".into()),
+        ] {
+            let cwd = root.join(project).to_string_lossy().into_owned();
+            let records = [
+                json!({"type":"session", "id":id, "cwd":cwd}),
+                json!({"type":"message", "id":"m1", "message":{"role":"user", "timestamp":1000, "content":[{"type":"text", "text":task}]}}),
+            ];
+            std::fs::write(root.join(file), format!("{}\n{}\n", records[0], records[1])).unwrap();
+            for (ts, kind) in [(1_000, Kind::Prompt), (2_000, Kind::SessionEnd)] {
+                let mut event = AgentEvent::new(Agent::Claude, id, ts, kind);
+                event.source = Some("gentle-shell".into());
+                event.project = Some(cwd.clone());
+                if kind == Kind::Prompt {
+                    event.text = Some(task.clone());
+                    event.model = Some(if id == RESEARCHER { "fixture-research-model" } else { "fixture-visual-model" }.into());
+                }
+                store.push(event);
+            }
+        }
+        let script = Arc::new(Script { replies: Mutex::default(), prompts: Mutex::default() });
+        let assistant = Arc::new(Assistant::new(store, script.clone(), None, Limits::default()));
+        let memory = Arc::new(Memory::open_in_memory().unwrap());
+        memory.aether_add_root(root.to_str().unwrap(), 1).unwrap();
+        assistant.set_memory(memory);
+        let aether = Aether::with(assistant, Arc::new(Monitor::new(Arc::new(|_| {}))), Arc::new(|_| {}), Arc::new(workspace::SystemRunner), Duration::from_millis(100));
+        *aether.transcript_roots.lock().unwrap() = Some(vec![root.clone()]);
+        Self { root, aether, script }
+    }
+
+    fn turn(&self, user: &str, read: Option<&str>, say: &str, selected: Option<&str>) -> Vec<String> {
+        let before = self.script.prompts.lock().unwrap().len();
+        let mut replies = self.script.replies.lock().unwrap();
+        assert!(replies.is_empty());
+        if let Some(id) = read {
+            replies.push_back(json!({"say":"Leo la sesión.", "calls":[{"tool":"session_read", "args":{"source":"pi", "sessionId":id, "view":"index"}}]}).to_string());
+        }
+        replies.push_back(json!({"say":say}).to_string());
+        drop(replies);
+        self.aether.say_scoped(user, false, selected).unwrap();
+        let prompts = self.script.prompts.lock().unwrap()[before..].to_vec();
+        assert_eq!(prompts.len(), if read.is_some() { 2 } else { 1 });
+        prompts
+    }
+
+    fn establish_research(&self) {
+        let prompts = self.turn(INTRO, Some(RESEARCHER), &format!("Investigó la integración de modelos externos en {DOCUMENT}."), None);
+        assert!(prompts[1].contains(DOCUMENT));
+    }
+}
+
+fn world(prompt: &str) -> &str { super::section(prompt, "world") }
+fn history(prompt: &str) -> &str { super::section(prompt, "history") }
+fn rules(prompt: &str) -> &str { prompt.split_once("<history>\n").unwrap().0 }
+
+#[test]
+fn correction_preserves_the_research_and_pending_comparison() {
+    let f = Fixture::new();
+    f.turn(INTRO, Some(VISUAL), "El agente de propuestas visuales solo sugirió diseños.", Some(VISUAL));
+    let comparison = f.turn(COMPARISON, None, "Ese agente solo hizo propuestas visuales.", Some(VISUAL));
+    assert_eq!(focus(&comparison[0]), format!(r#"{{"sessionId":"{VISUAL}","source":"pi"}}"#));
+    let prompts = f.turn(CORRECTION, Some(RESEARCHER), "Respuesta de prueba.", Some(VISUAL));
+    let prompt = &prompts[0];
+    for text in [INTRO, COMPARISON, "El agente de propuestas visuales"] {
+        assert!(history(prompt).contains(text), "missing prior context: {text}");
+    }
+    assert!(prompt.contains(CORRECTION));
+    assert!(focus(prompt).contains(VISUAL), "the incorrect first read still owns recorded focus before the repair read");
+    let resolved = world(prompt).split_once("## Correction reference").unwrap().1.lines().nth(1).unwrap();
+    assert_eq!(serde_json::from_str::<serde_json::Value>(resolved).unwrap(), json!({"source":"pi", "sessionId":RESEARCHER}));
+    assert!(world(prompt).contains("## Selected session"));
+    assert!(rules(prompt).contains("A referent correction applies to the still-unanswered request"));
+    let results = super::section(&prompts[1], "tool_results");
+    assert!(results.contains(DOCUMENT), "the real session read must return the research task: {results}");
+    assert!(!results.contains("notThreadFocus") && !results.contains("actorMismatch"), "the verified researcher is wrongly marked as unrelated: {results}");
+    let next = f.turn("¿Y qué entregó?", None, "Respuesta de prueba.", Some(VISUAL));
+    assert!(focus(&next[0]).contains(RESEARCHER));
+}
+
+#[test]
+fn a_literal_model_question_remains_a_model_question() {
+    let f = Fixture::new();
+    f.establish_research();
+    let user = "¿Qué modelo usó el agente de investigar-modelos-integrables?";
+    let prompts = f.turn(user, None, "Respuesta de prueba.", None);
+    assert!(prompts[0].contains(user));
+    let evidence = world(&prompts[0]).split_once("## First-turn observed agent evidence\n").unwrap().1.lines().next().unwrap();
+    let evidence: serde_json::Value = serde_json::from_str(evidence).unwrap();
+    let researcher = evidence["agentTree"]["orchestrators"].as_array().unwrap().iter()
+        .find(|row| row["sessionId"] == RESEARCHER).unwrap();
+    assert_eq!(researcher["model"], "fixture-research-model");
+    assert!(rules(&prompts[0]).contains("A standalone question about a model asks for the model"));
+}
+
+#[test]
+fn an_explicit_topic_change_takes_precedence_over_prior_intent() {
+    let f = Fixture::new();
+    f.establish_research();
+    f.turn(COMPARISON, None, "No pude comprobarlo.", None);
+    let user = "Cambiando de tema: ¿qué propuso la sesión visual-8351?";
+    let prompts = f.turn(user, Some(VISUAL), "Propuso diseños para el panel.", None);
+    assert!(prompts[0].contains(user));
+    assert!(history(&prompts[0]).contains(COMPARISON));
+    assert!(!world(&prompts[0]).contains("a follow-up means it"), "the old research focus is presented as an instruction despite the explicitly new topic");
+    assert!(rules(&prompts[0]).contains("An explicit topic change starts a new request"));
+    assert!(!super::section(&prompts[1], "tool_results").contains("notThreadFocus"));
+    let next = f.turn("¿Y qué entregó?", None, "Respuesta de prueba.", None);
+    let focus = world(&next[0]).split_once("## Thread focus").unwrap().1.lines().nth(1).unwrap();
+    assert!(focus.contains(VISUAL) && !focus.contains(RESEARCHER), "{focus}");
+}
+
+#[test]
+fn ambiguity_requires_clarification_not_a_cursor_guess() {
+    let f = Fixture::new();
+    f.turn("Hay dos agentes de Gentle Shell.", None, "Uno investigó modelos y el otro propuso diseños.", None);
+    let prompts = f.turn("¿Qué modelo usó ese agente?", None, "Respuesta de prueba.", Some(VISUAL));
+    let prompt = &prompts[0];
+    assert!(history(prompt).contains("Uno investigó modelos y el otro propuso diseños."));
+    assert!(world(prompt).contains(RESEARCHER) && world(prompt).contains(VISUAL));
+    assert!(world(prompt).contains("## Selected session"));
+    assert!(rules(prompt).contains("If the referent remains ambiguous, ask one clarifying question"));
+    assert!(!rules(prompt).contains("carries no Thread focus, focus on that session"), "the global cursor default contradicts the clarification rule");
+    assert!(!rules(prompt).contains("that session (its source and id) is the one this conversation is investigating"), "the global focus rule contradicts user intent precedence");
+}
+
+fn focus(prompt: &str) -> &str {
+    world(prompt).split_once("## Thread focus").unwrap().1.lines().nth(1).unwrap()
+}
+
+#[test]
+fn a_model_read_cannot_promote_an_unverified_correction() {
+    for prior in ["Háblame de un agente.", "Compara investigar-modelos-integrables con propuestas-visuales."] {
+        let f = Fixture::new();
+        f.turn(prior, Some(VISUAL), "El otro agente propuso diseños.", None);
+        let prompts = f.turn(CORRECTION, Some(RESEARCHER), "Respuesta de prueba.", None);
+        assert!(!world(&prompts[0]).contains("## Correction reference"));
+        assert!(super::section(&prompts[1], "tool_results").contains("notThreadFocus"), "no unique user anchor: {prior}");
+        let next = f.turn("¿Y qué entregó?", None, "Respuesta de prueba.", None);
+        assert!(focus(&next[0]).contains(VISUAL));
+    }
+}
+
+#[test]
+fn an_ordinary_followup_keeps_the_verified_session_not_the_cursor() {
+    let f = Fixture::new();
+    f.establish_research();
+    let prompts = f.turn("¿Y qué entregó?", Some(VISUAL), "Respuesta de prueba.", Some(VISUAL));
+    let focus = world(&prompts[0]).split_once("## Thread focus").unwrap().1.lines().nth(1).unwrap();
+    assert!(focus.contains(RESEARCHER) && !focus.contains(VISUAL), "{focus}");
+    assert!(world(&prompts[0]).contains("## Selected session"));
+    let results = super::section(&prompts[1], "tool_results");
+    assert!(results.contains("notThreadFocus") && results.contains(RESEARCHER), "{results}");
+    let next = f.turn("¿Y qué probó?", None, "Respuesta de prueba.", None);
+    let focus = world(&next[0]).split_once("## Thread focus").unwrap().1.lines().nth(1).unwrap();
+    assert!(focus.contains(RESEARCHER) && !focus.contains(VISUAL), "{focus}");
+}

@@ -25,7 +25,7 @@ pub(super) fn tool_text_flagged(text: &str, max: usize) -> (String, bool) {
     (format!("{}{TOOL_CLIP}{}", &text[..head], &text[tail..]), true)
 }
 
-fn event_source(event: &AgentEvent) -> Option<Source> {
+pub(super) fn event_source(event: &AgentEvent) -> Option<Source> {
     match event.source.as_deref() {
         Some("gentle-shell" | "pi") => Some(Source::Pi),
         Some("claude") => Some(Source::Claude),
@@ -39,7 +39,7 @@ fn event_source(event: &AgentEvent) -> Option<Source> {
         },
     }
 }
-fn source_name(source: Option<Source>) -> &'static str {
+pub(super) fn source_name(source: Option<Source>) -> &'static str {
     match source { Some(Source::Claude) => "claude", Some(Source::Codex) => "codex", Some(Source::Pi) => "pi", Some(Source::OpenCode) => "opencode", Some(Source::Agy) => "agy", _ => "unknown" }
 }
 
