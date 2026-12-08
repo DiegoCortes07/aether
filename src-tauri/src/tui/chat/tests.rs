@@ -647,7 +647,7 @@ fn a_dangerous_confirmation_is_a_ruby_banner_under_one_hazard_rule_with_a_bar_on
     }
     // Every word stays, in its colour: the title, what will be done, why it is dangerous and how to answer.
     let words: Vec<&str> = text[1..].iter().map(|l| l.trim()).collect();
-    assert_eq!(words, ["▌ ⚠ Borrar", "▌ Borrar todo", "▌ peligro: borra archivos", "▌ escribe exactamente AUTORIZO PELIGRO o «no»"]);
+    assert_eq!(words, ["▌ ◆ Borrar", "▌ Borrar todo", "▌ peligro: borra archivos", "▌ escribe exactamente AUTORIZO PELIGRO o «no»"]);
     let style = |row: usize| lines[row].spans[2].style;
     assert!(style(1).fg == Some(theme::RUBY) && style(1).add_modifier.contains(Modifier::BOLD));
     assert!(style(2).fg == Some(TEXT) && !style(2).add_modifier.contains(Modifier::BOLD));
@@ -660,7 +660,7 @@ fn a_dangerous_confirmation_is_a_ruby_banner_under_one_hazard_rule_with_a_bar_on
     let text = plain(&lines);
     assert!(!text.iter().any(|l| l.contains(HAZARD)), "{text:?}");
     assert!(lines.iter().all(|l| l.spans[1].style.fg == Some(theme::AMBER)));
-    assert!(lines[0].spans.iter().any(|s| s.content == "⚠ Borrar" && s.style.fg == Some(theme::AMBER)));
+    assert!(lines[0].spans.iter().any(|s| s.content == "◆ Borrar" && s.style.fg == Some(theme::AMBER)));
 }
 
 #[test]
@@ -801,7 +801,7 @@ fn an_open_card_draws_its_selector_in_place_of_the_keys_hint_and_keeps_every_oth
     let mut log = Log::default();
     log.apply(&confirm(&[]));
     let asked = plain(&rows(&log, 100, 20));
-    assert_eq!(asked.iter().map(|row| row.trim()).collect::<Vec<_>>(), ["▌ ⚠ Crear repo", "▌ Crear el repo demo", "▌ responde «sí» o «no»"], "a card nobody opened yet is answered with words, as before");
+    assert_eq!(asked.iter().map(|row| row.trim()).collect::<Vec<_>>(), ["▌ ◆ Crear repo", "▌ Crear el repo demo", "▌ responde «sí» o «no»"], "a card nobody opened yet is answered with words, as before");
     log.set_card(Card::Keys);
     let lines = rows(&log, 100, 20);
     let text = plain(&lines);
@@ -822,7 +822,7 @@ fn an_open_card_draws_its_selector_in_place_of_the_keys_hint_and_keeps_every_oth
     let lines = rows(&log, 100, 20);
     let text = plain(&lines);
     let words: Vec<&str> = text.iter().map(|row| row.trim()).collect();
-    assert_eq!(words[1..5], ["▌ ⚠ Crear repo", "▌ Crear el repo demo", "▌ peligro: borra archivos", "▌ pulsa 1 para autorizar, o escribe AUTORIZO PELIGRO"], "{text:?}");
+    assert_eq!(words[1..5], ["▌ ◆ Crear repo", "▌ Crear el repo demo", "▌ peligro: borra archivos", "▌ pulsa 1 para autorizar, o escribe AUTORIZO PELIGRO"], "{text:?}");
     assert!(is_sky(&text[5], " ▌ "), "{text:?}");
     assert_eq!(words[6..], ["▌ ─●─  1  Autorizar   ─●─  2  No"], "two buttons, numbered 1 and 2: {text:?}");
     assert_eq!((style_of(&lines, MAX_PHRASE).fg, style_of(&lines, MAX_PHRASE).bg), (Some(NIGHT), Some(theme::RUBY)));
@@ -1215,6 +1215,55 @@ fn the_rows_kept_between_frames_are_bounded_without_a_walk_over_the_whole_log() 
         let kept: usize = log.laid.borrow().slots.values().map(Vec::len).sum();
         assert!(kept <= LAID_MAX && kept == log.laid.borrow().kept, "{kept} kept rows after {n} changes");
     }
+}
+
+// ---- Readable in every theme (chat-design-proposals, proposal 1) ------------------------------------------------
+
+/// Every word the conversation draws, whatever says it, is at least 4.5:1 on its own ground in the three themes, and no
+/// mark of the chat has an emoji form a console could draw in colours of its own.
+#[test]
+fn every_word_of_the_chat_is_readable_in_the_three_themes_and_no_mark_has_an_emoji_form() {
+    let mut log = Log::default();
+    log.push(Entry::User("una pregunta del usuario".into()));
+    log.apply(&say("un paso intermedio", false));
+    log.apply(&AetherEvent::Tool { tool: "read_file".into(), ok: true, summary: "x".into() });
+    log.apply(&AetherEvent::Tool { tool: "git_diff".into(), ok: false, summary: "x".into() });
+    log.apply(&AetherEvent::ToolWaiting { tool: "dispatch_mission".into(), summary: "esperando confirmación".into() });
+    log.apply(&say("# Uno\n## Dos\nprosa **fuerte** y `código`\n- punto\n1. número\n> cita\n```rust\nlet x = \"a\"; // nota\n```\n### Fuentes consultadas (este turno)\n- src/tui/chat.rs", true));
+    log.push(Entry::Done { who: "Claude".into(), project: "voybus".into(), unchanged: None });
+    log.push(Entry::Done { who: "Claude".into(), project: "voybus".into(), unchanged: Some("abc1234".into()) });
+    log.push(Entry::Paused { who: "Codex".into(), project: "voybus".into(), what: "espera 2 subagentes".into() });
+    log.push(Entry::Notice("un aviso".into()));
+    log.push(Entry::Error("sin red\nse agotó la espera".into()));
+    log.push(Entry::Output { title: "ayuda".into(), body: "líneas".into() });
+    log.push(Entry::Choice(chosen(Some("high"), Some("solo-gemini"), "una tarea")));
+    log.push_diff("-viejo\n+nuevo\n contexto");
+    let mut checked = 0;
+    let mut check = |what: &str, lines: &[Line]| {
+        for span in lines.iter().flat_map(|line| &line.spans) {
+            assert!(!span.content.chars().any(|c| "✔⚠✖❌✅⚡⏳".contains(c)), "{what}: {span:?}");
+            if span.content.chars().filter(|c| c.is_alphabetic()).count() < 2 { continue; }
+            let (text, on) = (span.style.fg.expect("a colour"), span.style.bg.expect("a ground"));
+            for theme in theme::theme_names() {
+                let ratio = theme::contrast_under(theme, text, on);
+                assert!(ratio >= 4.5, "{what}, {theme}: {:?} is {ratio:.2}:1", span.content);
+                checked += 1;
+            }
+        }
+    };
+    check("the conversation", &rows(&log, 100, usize::MAX));
+    for danger in [&[][..], &["borra archivos"]] {
+        let mut log = Log::default();
+        log.apply(&card_with_parts(danger, ""));
+        for card in [Card::Ask, Card::Keys, Card::Expired, Card::Closed] {
+            log.set_card(card);
+            check(&format!("{card:?}"), &rows(&log, 100, usize::MAX));
+        }
+        log.answer_card(Some(1));
+        check("answered", &rows(&log, 100, usize::MAX));
+    }
+    check("a new chat", &super::welcome::lines(120, 60));
+    assert!(checked > 200, "{checked}");
 }
 
 // ---- A new chat (`welcome`) -------------------------------------------------------------------------------------

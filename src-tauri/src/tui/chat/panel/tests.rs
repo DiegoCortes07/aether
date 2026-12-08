@@ -372,7 +372,7 @@ fn an_open_question_card_offers_its_keys_only_while_no_turn_runs_and_the_engine_
     assert_eq!(panel.question_keys(), Question::Plain);
     assert_eq!(panel.log().card(), Card::Keys);
     let all = all_text(120, 60, &panel); // tall enough for the whole card under the large figure
-    assert!(all.contains("⚠ Crear repo") && all.contains("crear el repo demo") && all.contains("─●─  1  Sí   ─●─  2  No   ─●─  3  Otra respuesta"), "{all}");
+    assert!(all.contains("◆ Crear repo") && all.contains("crear el repo demo") && all.contains("─●─  1  Sí   ─●─  2  No   ─●─  3  Otra respuesta"), "{all}");
     // The engine no longer holds it (another window answered it): no key answers it, though the panel still asks.
     *fake.question.lock().unwrap() = None;
     assert_eq!(panel.question_keys(), Question::None);
@@ -2897,9 +2897,9 @@ fn a_root_session_that_finished_is_told_in_a_gold_card_that_is_not_a_message() {
     assert!(matches!(panel.log().entries().last(), Some(Entry::Done { who, project, unchanged: None }) if who == "Claude" && project == "blog"));
     let (rows, _) = screen(100, 20, &panel);
     let text: Vec<String> = rows.iter().map(|r| text_of(r)).collect();
-    let head = text.iter().position(|r| r.contains("✔ Claude terminó su tarea")).unwrap_or_else(|| panic!("{text:#?}"));
+    let head = text.iter().position(|r| r.contains("✓ Claude terminó su tarea")).unwrap_or_else(|| panic!("{text:#?}"));
     assert!(text[head + 1].contains("proyecto blog"), "{text:#?}");
-    let gold = rows[head].iter().find(|c| c.symbol() == "✔").map(|c| c.fg);
+    let gold = rows[head].iter().find(|c| c.symbol() == "✓").map(|c| c.fg);
     assert_eq!(gold, Some(crate::tui::theme::GOLD), "the head is the gold nothing else in the chat uses");
     // Not a message of the user's nor of the model's: nothing was said and `/copy` has nothing to take.
     assert!(fake.said.lock().unwrap().is_empty());
@@ -2919,7 +2919,7 @@ fn a_root_session_that_only_paused_is_one_quiet_row_that_says_what_it_waits_for_
     // The panel is narrow: the row wraps, so what it says is read with its rows joined.
     let said = |panel: &Panel| all_text(100, 40, panel).split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(said(&panel).contains("‖ Claude en pausa · espera 2 subagentes · proyecto blog"), "{text:#?}");
-    assert!(!text.join("\n").contains("terminó su tarea") && !text.join("\n").contains('✔'), "{text:#?}");
+    assert!(!text.join("\n").contains("terminó su tarea") && !text.join("\n").contains('✓'), "{text:#?}");
     assert!(rows[at].iter().all(|c| c.fg != crate::tui::theme::GOLD), "quiet: none of the finished card's gold");
     // The same session pauses again (its wake-up turn launched something else): the row says the new wait, once.
     panel.note_paused("Claude", "blog", "espera 1 proceso en segundo plano");
@@ -2932,7 +2932,7 @@ fn a_root_session_that_only_paused_is_one_quiet_row_that_says_what_it_waits_for_
     let all = said(&panel);
     assert_eq!(all.matches("en pausa").count(), 2, "{all}");
     assert!(all.contains("‖ Codex en pausa · espera 1 subagente") && !all.contains("Codex en pausa · espera 1 subagente · proyecto"), "{all}");
-    assert!(all.find("Codex en pausa").unwrap() < all.find("✔ Claude terminó su tarea").unwrap(), "{all}");
+    assert!(all.find("Codex en pausa").unwrap() < all.find("✓ Claude terminó su tarea").unwrap(), "{all}");
     // Not a message: nothing was said and `/copy` has nothing to take.
     assert!(fake.said.lock().unwrap().is_empty() && panel.log().replies().is_empty() && !panel.busy());
 }
@@ -2942,7 +2942,7 @@ fn a_finished_card_with_no_project_says_only_who_and_a_long_name_wraps() {
     let (_, _, mut panel) = fixture(vec![], false);
     panel.note_done("Gentle Shell con un nombre muy muy largo para que no quepa en una sola fila del panel", "");
     let all = all_text(60, 20, &panel);
-    assert!(all.contains("✔ Gentle Shell"), "{all}");
+    assert!(all.contains("✓ Gentle Shell"), "{all}");
     assert!(all.contains("fila del panel"), "the whole name is there, wrapped: {all}");
     assert!(!all.contains("proyecto"), "{all}");
 }
@@ -3000,7 +3000,7 @@ fn an_open_card_offers_its_three_buttons_and_an_answer_keeps_its_button_lit() {
         wait_idle(&mut panel);
         assert_eq!(panel.choices(), [sends("sí"), sends("no"), Choice::Focus]);
         let all = all_text(120, 40, &panel);
-        assert!(all.contains("⚠ Crear repo") && all.contains("crear el repo demo") && all.contains(CARD_BUTTONS), "{all}");
+        assert!(all.contains("◆ Crear repo") && all.contains("crear el repo demo") && all.contains(CARD_BUTTONS), "{all}");
         // The loop submits a chosen button like a typed line: one path for both.
         assert_eq!(panel.submit_input(words, None), Submit::Sent);
         assert!(panel.choices().is_empty(), "{words}: a closed selector takes no key and no click");
@@ -3436,7 +3436,7 @@ fn a_session_that_closed_its_turn_in_a_mission_with_no_commit_and_no_diff_is_not
     let head = text.iter().position(|r| r.contains("○ Gentle Shell cerró su turno sin cambios")).unwrap_or_else(|| panic!("{text:#?}"));
     assert!(text[head + 1].contains("proyecto analizar"), "{text:#?}");
     assert!(text[head + 2].contains("la misión sigue en f48c900: sin commits ni diff, nada que revisar"), "{text:#?}");
-    assert!(!text.iter().any(|r| r.contains("terminó su tarea") || r.contains('✔')), "{text:#?}");
+    assert!(!text.iter().any(|r| r.contains("terminó su tarea") || r.contains('✓')), "{text:#?}");
     let mark = rows[head].iter().find(|c| c.symbol() == "○").map(|c| c.fg);
     assert_eq!(mark, Some(crate::tui::theme::AMBER), "amber, not the gold of a finished task");
     // Any other folder, or none, keeps the gold card of a finished task.
@@ -3445,7 +3445,7 @@ fn a_session_that_closed_its_turn_in_a_mission_with_no_commit_and_no_diff_is_not
         assert!(matches!(panel.log().entries().last(), Some(Entry::Done { who, unchanged: None, .. }) if who == "Claude"));
     }
     let (rows, _) = screen(110, 30, &panel);
-    assert!(rows.iter().any(|r| text_of(r).contains("✔ Claude terminó su tarea")));
+    assert!(rows.iter().any(|r| text_of(r).contains("✓ Claude terminó su tarea")));
 }
 
 #[test]

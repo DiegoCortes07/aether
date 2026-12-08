@@ -231,20 +231,21 @@ pub(super) fn divider() -> Span<'static> {
 /// and the three prose accents), and the night sky's (`universe.rs`: the night, two star colours, the bright star and
 /// the figure's heart and ring, `RING`; its first star colour is `CALM` and the figure's body and letters are `FOCUS`,
 /// already in the table).
-const SOURCE: [Color; 34] = {
+const SOURCE: [Color; 35] = {
     use super::{chat, universe};
     [
         CANVAS, SURFACE, BORDER, FOCUS, CYAN, EMERALD, AMBER, RUBY, LAVENDER, TEXT, MUTED, FAINT, SELECTED_BG, USER_BG, PILL_BG, TRACK, SHADOW, NEUTRAL, CALM,
         chat::CODE_BG, chat::CODE, chat::CHIP_BG, chat::STRONG, chat::INLINE_CODE, chat::CODE_STRING, chat::CODE_NUMBER,
         chat::PROSE_ACCENTS[0], chat::PROSE_ACCENTS[1], chat::PROSE_ACCENTS[2],
         universe::NIGHT, universe::STAR_COLORS[1], universe::STAR_COLORS[2], universe::BRIGHT_STAR, universe::RING,
+        GOLD,
     ]
 };
 
 /// One theme: its name, as `/theme` takes it, and the colour of each entry of `SOURCE`.
 struct Palette {
     name: &'static str,
-    colours: [Color; 34],
+    colours: [Color; 35],
 }
 
 const fn rgb(r: u8, g: u8, b: u8) -> Color {
@@ -264,6 +265,7 @@ const PALETTES: [Palette; 3] = [
             rgb(10, 10, 12), rgb(205, 232, 255), rgb(36, 36, 72), rgb(255, 228, 160), rgb(150, 232, 255), rgb(175, 245, 195), rgb(255, 210, 150), rgb(215, 200, 250),
             rgb(175, 220, 235), rgb(240, 210, 185),
             rgb(0, 0, 0), rgb(95, 155, 195), rgb(205, 125, 175), rgb(255, 255, 255), rgb(255, 175, 225),
+            rgb(255, 224, 130),
         ],
     },
     // A light background: near-white canvas and bars, dark text, deep accents.
@@ -276,6 +278,7 @@ const PALETTES: [Palette; 3] = [
             rgb(238, 240, 246), rgb(25, 60, 120), rgb(225, 229, 245), rgb(120, 70, 0), rgb(0, 85, 130), rgb(20, 105, 50), rgb(150, 70, 0), rgb(90, 70, 150),
             rgb(30, 95, 120), rgb(130, 80, 40),
             rgb(247, 248, 252), rgb(100, 150, 180), rgb(190, 120, 160), rgb(90, 80, 160), rgb(200, 60, 140),
+            rgb(116, 80, 0),
         ],
     },
 ];
@@ -388,6 +391,12 @@ fn derived(palette: &Palette, colour: Color) -> Option<Color> {
         }
     }
     best.map(|(_, i, j, t)| mix(palette.colours[i], palette.colours[j], t))
+}
+
+/// The contrast of `text` on `on` as the theme called `name` draws them, for the tests of a block that picks its colours.
+#[cfg(test)]
+pub(super) fn contrast_under(name: &str, text: Color, on: Color) -> f64 {
+    tests::contrast(tests::under(name, text), tests::under(name, on))
 }
 
 /// Whether the themes know `colour`: one of `SOURCE`, or a mix of two of them (`derived`). What a colour drawn on

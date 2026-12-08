@@ -1029,8 +1029,9 @@ fn answer_body(text: &str, inner: usize) -> Vec<Line<'static>> {
     lines
 }
 
-/// Visually recedes the provenance footer (`### Fuentes consultadas (este turno)`) into a faint footnote so it never
-/// competes with AETHER's actual answer while keeping every source identifier intact for reading, copy and export.
+/// Visually recedes the provenance footer (`### Fuentes consultadas (este turno)`) into a muted footnote, with no bold
+/// and no colour of its own, so it never competes with AETHER's actual answer while keeping every source identifier
+/// intact for reading, copy and export. Muted and not `theme::FAINT`: these are words, and faint is for rules.
 fn mute_sources_footer(lines: &mut [Line<'static>]) {
     let Some(start) = lines.iter().position(|line| {
         let plain: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
@@ -1038,7 +1039,7 @@ fn mute_sources_footer(lines: &mut [Line<'static>]) {
     }) else {
         return;
     };
-    let quiet = base().fg(theme::FAINT);
+    let quiet = base().fg(MUTED);
     for line in &mut lines[start..] {
         for span in &mut line.spans {
             span.style = quiet;
@@ -1107,7 +1108,7 @@ pub(super) fn markdown(text: &str, inner: usize, paper: Paper) -> Vec<Line<'stat
                 None => Some(!language.is_empty() && !NOT_CODE.contains(&language.to_ascii_lowercase().as_str())),
             };
             if fenced.is_some() && !language.is_empty() {
-                let label = code.fg(theme::mix(CODE_BG, LAVENDER, 0.75)).add_modifier(Modifier::BOLD);
+                let label = code.fg(theme::mix(CODE_BG, LAVENDER, 0.85)).add_modifier(Modifier::BOLD);
                 code_rows(language, &vec![label; language.chars().count()], code_room, code, paper, &mut out);
             }
             continue;
@@ -1187,7 +1188,7 @@ fn confirm_lines(title: &str, what: &str, danger: &[String], parts: &[ConfirmPar
     let bg = theme::mix(NIGHT, accent, 0.14);
     let on = Style::new().fg(TEXT).bg(bg);
     let room = inner.saturating_sub(3).max(1);
-    let mut rows: Vec<Vec<Span<'static>>> = vec![vec![Span::styled(format!("⚠ {title}"), on.fg(accent).add_modifier(Modifier::BOLD))]];
+    let mut rows: Vec<Vec<Span<'static>>> = vec![vec![Span::styled(format!("◆ {title}"), on.fg(accent).add_modifier(Modifier::BOLD))]];
     if parts.is_empty() {
         rows.extend(last::wrap(what, room).into_iter().map(|l| vec![Span::styled(l, on)]));
     } else {
@@ -1205,7 +1206,7 @@ fn confirm_lines(title: &str, what: &str, danger: &[String], parts: &[ConfirmPar
         (Card::Closed, _) => None,
     };
     if card == Card::Expired {
-        rows.extend(last::wrap(CARD_EXPIRED, room).into_iter().map(|l| vec![Span::styled(l, on.fg(MUTED).add_modifier(Modifier::ITALIC))]));
+        rows.extend(last::wrap(CARD_EXPIRED, room).into_iter().map(|l| vec![Span::styled(l, on.fg(theme::NEUTRAL).add_modifier(Modifier::ITALIC))]));
     }
     for row in answer.iter().flat_map(|answer| last::wrap(answer, room)) {
         let bold = on.add_modifier(Modifier::BOLD);
@@ -1283,7 +1284,8 @@ fn part_rows(parts: &[ConfirmPart], room: usize, on: Style) -> Vec<Vec<Span<'sta
         }
         let (bar, label, ink) = match part.kind {
             PartKind::Prompt => (Span::styled("▎ ", on.fg(LAVENDER).bg(PROMPT_BG)), on.fg(LAVENDER), on.bg(PROMPT_BG)),
-            _ => (Span::styled("│ ", on.fg(theme::FAINT)), on.fg(MUTED), on.fg(theme::NEUTRAL)),
+            // The muted grey falls under AA on a card's tint, so what is secondary here is the neutral one.
+            _ => (Span::styled("│ ", on.fg(theme::FAINT)), on.fg(theme::NEUTRAL), on.fg(theme::NEUTRAL)),
         };
         // One blank row before the block and one after it; two blocks in a row share theirs.
         if rows.last().is_some_and(|row| !row.is_empty()) { rows.push(Vec::new()); }
@@ -1308,14 +1310,14 @@ fn done_lines(who: &str, project: &str, unchanged: Option<&str>, inner: usize) -
     let bg = theme::mix(NIGHT, accent, 0.14);
     let on = Style::new().fg(TEXT).bg(bg);
     let room = inner.saturating_sub(3).max(1);
-    let head = match unchanged { Some(_) => format!("○ {who} cerró su turno sin cambios"), None => format!("✔ {who} terminó su tarea") };
+    let head = match unchanged { Some(_) => format!("○ {who} cerró su turno sin cambios"), None => format!("✓ {who} terminó su tarea") };
     let mut rows: Vec<Vec<Span<'static>>> = last::wrap(&head, room).into_iter().map(|l| vec![Span::styled(l, on.fg(accent).add_modifier(Modifier::BOLD))]).collect();
     if !project.is_empty() {
-        rows.extend(last::wrap(&format!("proyecto {project}"), room).into_iter().map(|l| vec![Span::styled(l, on.fg(MUTED))]));
+        rows.extend(last::wrap(&format!("proyecto {project}"), room).into_iter().map(|l| vec![Span::styled(l, on.fg(theme::NEUTRAL))]));
     }
     if let Some(base) = unchanged {
         let detail = format!("la misión sigue en {base}: sin commits ni diff, nada que revisar ni integrar");
-        rows.extend(last::wrap(&detail, room).into_iter().map(|l| vec![Span::styled(l, on.fg(MUTED))]));
+        rows.extend(last::wrap(&detail, room).into_iter().map(|l| vec![Span::styled(l, on.fg(theme::NEUTRAL))]));
     }
     let bar = Span::styled("▌ ", Style::new().fg(accent).bg(bg));
     rows.into_iter().map(|row| {
