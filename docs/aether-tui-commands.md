@@ -40,8 +40,8 @@ Ask naturally, for example «¿Puedes averiguar qué cambió en Node.js?», with
 | `/live note <texto>` | Guarda hasta 240 caracteres en el paso de la corrida seleccionada: `/live note Cambiar "Enviar" por "Guardar"`. También puedes decir «Anota: falta el pie del gráfico». | Bitácora local |
 | `/live history`, `/live show <ID>` | Recupera los resultados. «Revisa la prueba 7 y recomienda un agente para corregirla» prepara el encargo; lanzarlo requiere otra confirmación. [Ejemplos de los tres modos](aether-live-test.md). | Consultar no lanza un agente |
 | `/tail <agente> [n]` | The agent's row and the last `n` lines of its output (20 by default, at most 60), masked | No |
-| `/send <agente> <texto>` | Types the text into the agent's terminal and presses Enter | Yes, always |
-| `/stop <agente>` | Stops the agent's terminal and everything it started | Yes, always |
+| `/send <agente> <texto>` | Types the text into the agent's terminal and presses Enter; `<agente>` may also be `all` / `todos` / `*` to broadcast to all live writable agents under one aggregated confirmation | Yes, always |
+| `/stop <agente>` | Stops the agent's terminal and everything it started; `<agente>` may also be `all` / `todos` / `*` to stop all live non-internal agents under one aggregated confirmation | Yes, always |
 | `/new <programa> [carpeta] [tarea]` | Starts the program in the folder and, once it is ready, types the task. The folder is the word after the program when it is `@carpeta` or a directory that exists (absolute, or inside the project of the session selected in the radar); otherwise the folder of that selected session. Without a task the agent opens idle, the card says so, and nothing is typed into it | Yes, always |
 | `/open <agente>` | Opens the agent's terminal in the terminal view; writes nothing to it | No |
 | `/mission <repo> <tarea>` | Dispatches a mission: a worktree of its own next to the repository, on a new `aether/` branch, with the recommended agent and the task | Yes, always |
@@ -121,6 +121,7 @@ Con `/edits on`, `/status` y `/context` incluyen el carril, los archivos y líne
 `<agente>` is any of:
 
 - its ref `t-<id>` or its terminal id;
+- `all`, `todos` or `*` for `/send` and `/stop` (acts on all live non-internal hosted terminals under one aggregated confirmation, omitting ended terminals and — for `/send` — unwritable/waiting agents, and reporting each one's outcome);
 - a mission's id or slug (its terminal);
 - the start of its program or title, in any case (`cod` for `codex`, `rev` for a terminal titled `review`).
 

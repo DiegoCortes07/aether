@@ -89,8 +89,14 @@ impl Aether {
 
     /// Typed commands first try the separately guarded `local_instruction` path. Mediated proposals always show
     /// the rendered message for confirmation: adding section labels must not turn a short permission answer into
-    /// automatic input.
+    /// automatic input. Multi-target (`targets: [...]`) and global (`target: "all" | "todos" | "*"`) calls route
+    /// through the aggregated confirmation path in `dispatch::global`.
     pub(in crate::aether) fn message_agent_with(&self, call: &Call, always_ask: bool) -> ToolOutcome {
+        match super::global::parse_scope(call) {
+            Ok(super::global::TargetScope::Single) => {}
+            Ok(scope) => return self.plan_global_message(call, scope, always_ask),
+            Err(why) => return self.refuse("message_agent", &why),
+        }
         let target = match self.call_target("message_agent", call) { Ok(t) => t, Err(refused) => return refused };
         self.act_with(RawProposal {
             title: "Mensaje a un agente".into(), target_session: target, action: "term_write".into(),
@@ -103,6 +109,10 @@ impl Aether {
     pub(in crate::aether) fn local_instruction(&self, call: &Call) -> Option<ToolOutcome> {
         use super::super::projects::{guarded, Access};
         use crate::assistant::policy;
+        // Global/multi-target messages always go through the aggregated confirmation card.
+        if super::global::is_global_selector(&call.text("target")) || call.args.get("targets").is_some_and(|v| !v.is_null()) {
+            return None;
+        }
         let text = call.text("text");
         // Inspect the original input, not a cleaned version that could hide shell/control syntax.
         if !policy::is_task_text(&text) { return None; }
@@ -144,8 +154,13 @@ impl Aether {
     /// `stop_agent`: stops that terminal and everything it started, after the user's yes.
     pub(in crate::aether) fn stop_agent(&self, call: &Call) -> ToolOutcome { self.stop_agent_with(call, false) }
 
-    /// `stop_agent`; `always_ask` as in `message_agent_with`.
+    /// `stop_agent`; `always_ask` as in `message_agent_with`. Global/multi-target stops always confirm.
     pub(in crate::aether) fn stop_agent_with(&self, call: &Call, always_ask: bool) -> ToolOutcome {
+        match super::global::parse_scope(call) {
+            Ok(super::global::TargetScope::Single) => {}
+            Ok(scope) => return self.plan_global_stop(call, scope, always_ask),
+            Err(why) => return self.refuse("stop_agent", &why),
+        }
         let target = match self.call_target("stop_agent", call) { Ok(t) => t, Err(refused) => return refused };
         self.act_with(RawProposal {
             title: "Detener una terminal".into(), target_session: target, action: ACTION_KILL.into(),
