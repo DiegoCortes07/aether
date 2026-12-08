@@ -735,6 +735,11 @@ pub(crate) fn session_rows(events: &[AgentEvent]) -> Vec<SessionRow> {
         let late = !matches!(e.kind, Kind::PermissionResolved | Kind::PermissionRequest | Kind::SessionEnd | Kind::Prompt)
             && by.get(e.session_id.as_str()).is_some_and(|r| r.state == "waiting-permission")
             && asked.get(e.session_id.as_str()).is_some_and(|t| e.ts < *t);
+        // Gentle Shell lineage announcements and retained transcript summaries contribute
+        // identity/project metadata. They are not new work for a session we already know.
+        let known_metadata = by.contains_key(e.session_id.as_str())
+            && e.source.as_deref() == Some(crate::pi_session::SOURCE)
+            && (e.id.starts_with("pi-lineage:") || e.id.starts_with("pi-retained:"));
         let row = by.entry(e.session_id.as_str()).or_insert_with(|| {
             order.push(e.session_id.as_str());
             SessionRow {
@@ -743,8 +748,10 @@ pub(crate) fn session_rows(events: &[AgentEvent]) -> Vec<SessionRow> {
                 first_ts: e.ts, last_ts: e.ts, ended: false, state: "working", open_tools: vec![], prompt: None,
             }
         });
-        row.first_ts = row.first_ts.min(e.ts);
-        row.last_ts = row.last_ts.max(e.ts);
+        if !known_metadata {
+            row.first_ts = row.first_ts.min(e.ts);
+            row.last_ts = row.last_ts.max(e.ts);
+        }
         if in_session_actor(e).is_some() && !matches!(e.kind, Kind::PermissionRequest | Kind::PermissionResolved) {
             continue;
         }
@@ -752,6 +759,7 @@ pub(crate) fn session_rows(events: &[AgentEvent]) -> Vec<SessionRow> {
         if e.source.is_some() { row.source = e.source.clone(); }
         if e.model.is_some() { row.model = e.model.clone(); }
         if e.effort.is_some() { row.effort = e.effort.clone(); }
+        if known_metadata { continue; }
         match e.kind {
             Kind::SessionEnd => { row.ended = true; row.state = "ended"; row.open_tools.clear(); }
             Kind::ToolStart => {

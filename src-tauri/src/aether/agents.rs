@@ -738,6 +738,11 @@ impl Ctx<'_> {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn fixture_tree(events: &[AgentEvent], now: u64) -> Value {
+    tree(events, &|_| Vec::new(), now, &Query { session: None, limit: 12, budget: 32_000, missions: &[] })
+}
+
 /// The answer for the orchestrators in `events`, shrunk to `q.budget` by dropping the oldest orchestrators last-first.
 pub(super) fn tree(events: &[AgentEvent], store: &dyn Fn(&str) -> Vec<AgentDigestRow>, now: u64, q: &Query) -> Value {
     let rows = assistant::session_rows(events);
