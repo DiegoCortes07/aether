@@ -268,3 +268,9 @@ fn hex_octal_and_padded_forms_never_widen_the_host() {
     }
     assert_eq!(url(Some("http://127.0.0.1:00080/v1")).as_deref(), Ok("http://127.0.0.1:00080/v1/chat/completions"));
 }
+
+#[test]
+fn a_402_from_a_local_server_is_an_unusable_answer() {
+    assert_eq!(fail("payment_required").code, "invalid");
+    assert_eq!(fail("payment_required").message, fail("invalid").message);
+}

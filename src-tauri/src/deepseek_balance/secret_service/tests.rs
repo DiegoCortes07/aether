@@ -165,3 +165,10 @@ fn the_environment_name_follows_the_account() {
 fn the_sentence_starts_with_the_words_the_panel_recognises() {
     assert!(no_service_sentence("OPENAI_API_KEY").starts_with(crate::deepseek_balance::NO_SERVICE_PREFIX));
 }
+
+#[test]
+fn each_account_names_its_own_variable() {
+    assert_eq!(env_name("openrouter-api-key"), "OPENROUTER_API_KEY");
+    assert_eq!(env_name("openai-api-key"), "OPENAI_API_KEY");
+    assert_eq!(env_name("deepseek-api-key"), "DEEPSEEK_API_KEY");
+}

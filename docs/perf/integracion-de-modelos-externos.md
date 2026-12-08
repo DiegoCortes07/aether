@@ -262,7 +262,17 @@ Prueba real en un portátil con RTX 3050 Ti de 4 GB y `qwen3:4b`:
 - **Lentitud:** con 32 768 de contexto, un turno trivial tarda unos dos minutos.
 - **Herramientas:** el modelo pequeño no siempre llama a la herramienta.
 
-Pendiente: los preajustes remotos (OpenRouter, Gemini, Kimi).
+**Proveedor genérico (2026-12-08).** Las API compatibles con OpenAI son ahora filas del registro (`Compat` en
+`assistant/registry.rs`, `assistant_compat.rs`). `local` usa ese mismo proveedor, sin cambiar su comportamiento. **OpenRouter** es
+la primera fila remota: una línea `compat_engine!`, con la dirección fija `https://openrouter.ai/api/v1/chat/completions` (comprobada
+en su referencia oficial), la clave por `/key openrouter` u `OPENROUTER_API_KEY` y el modelo libre.
+
+- Las pruebas usan un servidor falso. La prueba real existe pero está marcada `#[ignore]` y no se ejecutó, porque no hay clave.
+- El gasto todavía no se estima, aunque OpenRouter informa `usage.cost`.
+- Cómo añadir otra API compatible: sección «Adding another compatible API» de `docs/aether-providers.md`.
+
+Pendiente: filas para Groq, Gemini y Kimi (cada una es una línea más sus pruebas). También las filas compatibles con Anthropic,
+que el proveedor genérico todavía no admite.
 
 **Objetivo:** uno o dos ids nuevos (por ejemplo `compat-openai` y `compat-anthropic`), cada uno con preajustes de una **lista
 cerrada**, más un preajuste local restringido a loopback.
