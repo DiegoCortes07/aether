@@ -204,6 +204,61 @@ impl TerminalClient {
         parse(self.inner.request("spawn", fields, SPAWN_TIMEOUT)?)
     }
 
+    /// Read-only preflight check before creating a worktree or asking for launch confirmation: detects when an
+    /// already-running terminal host from another build or older protocol has live terminals and would reject this launch.
+    /// Never starts a new host, never asks the running host to shut down, and never leaks a background connection/thread.
+    pub fn preflight_launch(&self, program: &str, options: &protocol::LaunchOptions) -> Result<(), TermError> {
+        let needs_current_build = program == protocol::PROGRAM_GENTLE_SHELL && (options.model.is_some() || options.profile.is_some());
+        if let Some(conn) = self.inner.conn.lock().unwrap().as_ref().filter(|c| !c.dead.load(Ordering::SeqCst)).cloned() {
+            if conn.version != PROTOCOL_VERSION {
+                let live = live_terminals(&conn);
+                if live != Some(0) {
+                    return Err(TermError::host_protocol_mismatch(conn.version, PROTOCOL_VERSION, live));
+                }
+                return Ok(());
+            }
+            if needs_current_build && conn.build.as_deref() != Some(super::HOST_BUILD_ID) && live_terminals(&conn) != Some(0) {
+                return Err(TermError::host_stale());
+            }
+            return Ok(());
+        }
+        // No cached client connection: run a short-lived synchronous probe and close the TCP stream immediately
+        // (no background `read_loop` thread, no `Host.clients` slot leak, and no `shutdown` RPC).
+        let Some(info) = protocol::read_host_info(&super::host_file(&self.inner.cfg.base_dir)) else { return Ok(()) };
+        let addr = SocketAddr::from(([127, 0, 0, 1], info.port));
+        let Ok(stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(1)) else { return Ok(()) };
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+        let Ok(mut writer) = stream.try_clone() else { return Ok(()) };
+        let Ok(read_stream) = stream.try_clone() else { return Ok(()) };
+        let mut reader = BufReader::new(read_stream);
+        let mut hello = json!({ "rid": 0, "op": "hello", "token": info.token }).to_string().into_bytes();
+        hello.push(b'\n');
+        let result = if writer.write_all(&hello).is_ok() {
+            if let Ok(Some(frame)) = protocol::read_frame(&mut reader, MAX_HOST_FRAME) {
+                if let Ok(reply) = serde_json::from_slice::<Value>(&frame) {
+                    if reply.get("ok") == Some(&Value::Bool(true)) {
+                        let remote_version = reply["result"]["version"].as_u64().and_then(|v| u32::try_from(v).ok()).unwrap_or(info.version);
+                        let build = reply["result"]["build"].as_str();
+                        if remote_version != PROTOCOL_VERSION {
+                            let live = count_active_terminals(&mut writer, &mut reader);
+                            if live != Some(0) {
+                                Err(TermError::host_protocol_mismatch(remote_version, PROTOCOL_VERSION, live))
+                            } else { Ok(()) }
+                        } else if needs_current_build && build != Some(super::HOST_BUILD_ID) {
+                            if count_active_terminals(&mut writer, &mut reader) != Some(0) {
+                                Err(TermError::host_stale())
+                            } else { Ok(()) }
+                        } else { Ok(()) }
+                    } else { Ok(()) }
+                } else { Ok(()) }
+            } else { Ok(()) }
+        } else { Ok(()) };
+        let _ = stream.shutdown(Shutdown::Both);
+        result
+    }
+
     /// Like `spawn_resume`, with the model and effort in `options`. A separate operation makes an older host reject rather than
     /// ignore the choice, and that rejection is reported as an outdated host.
     pub fn spawn_launch(&self, program: &str, cwd: &str, title: Option<&str>, resume: Option<&str>, options: &protocol::LaunchOptions, cols: u16, rows: u16) -> Result<Spawned, TermError> {
@@ -927,22 +982,25 @@ mod tests {
             let ops = Arc::new(Mutex::new(Vec::new()));
             let (seen, build) = (ops.clone(), build.map(str::to_owned));
             std::thread::spawn(move || {
-                let Ok((stream, _)) = listener.accept() else { return };
-                let mut writer = stream.try_clone().unwrap();
-                let mut reader = BufReader::new(stream);
-                while let Ok(Some(frame)) = protocol::read_frame(&mut reader, protocol::MAX_FRAME) {
-                    let request: Value = serde_json::from_slice(&frame).unwrap();
-                    let op = request["op"].as_str().unwrap_or_default().to_owned();
-                    seen.lock().unwrap().push(op.clone());
-                    let reply = match op.as_str() {
-                        "hello" => json!({"ok": true, "result": {"pid": 4242, "version": PROTOCOL_VERSION, "build": build}}),
-                        "shutdown" if busy => json!({"ok": false, "error": TermError::busy()}),
-                        "spawn_launch" => json!({"ok": true, "result": {"id": "fake-1", "linkedSessionId": null}}),
-                        _ => json!({"ok": true, "result": null}),
-                    };
-                    let mut line = json!({"rid": request["rid"], "ok": reply["ok"], "result": reply["result"], "error": reply["error"]}).to_string();
-                    line.push('\n');
-                    if writer.write_all(line.as_bytes()).is_err() { return; }
+                for stream in listener.incoming().flatten() {
+                    let Ok(mut writer) = stream.try_clone() else { continue };
+                    let mut reader = BufReader::new(stream);
+                    while let Ok(Some(frame)) = protocol::read_frame(&mut reader, protocol::MAX_FRAME) {
+                        let request: Value = serde_json::from_slice(&frame).unwrap();
+                        let op = request["op"].as_str().unwrap_or_default().to_owned();
+                        seen.lock().unwrap().push(op.clone());
+                        let reply = match op.as_str() {
+                            "hello" => json!({"ok": true, "result": {"pid": 4242, "version": PROTOCOL_VERSION, "build": build}}),
+                            "list" if busy => json!({"ok": true, "result": [{"alive": true}]}),
+                            "list" => json!({"ok": true, "result": []}),
+                            "shutdown" if busy => json!({"ok": false, "error": TermError::busy()}),
+                            "spawn_launch" => json!({"ok": true, "result": {"id": "fake-1", "linkedSessionId": null}}),
+                            _ => json!({"ok": true, "result": null}),
+                        };
+                        let mut line = json!({"rid": request["rid"], "ok": reply["ok"], "result": reply["result"], "error": reply["error"]}).to_string();
+                        line.push('\n');
+                        if writer.write_all(line.as_bytes()).is_err() { break; }
+                    }
                 }
             });
             FakeHost { dir, ops }
@@ -981,6 +1039,23 @@ mod tests {
         let started = host.client().spawn_launch("codex", "C:\\w", None, None, &chosen(Some("gpt-6"), None), 80, 24).unwrap();
         assert_eq!(started.id, "fake-1");
         assert_eq!(host.ops(), ["hello", "shutdown", "spawn_launch"]);
+    }
+
+    #[test]
+    fn preflight_launch_detects_busy_stale_host_before_creating_worktrees_without_sending_shutdown() {
+        let host = FakeHost::start(Some("another-build"), true);
+        let gs_profile = chosen(None, Some("codex-only"));
+        let err = host.client().preflight_launch(protocol::PROGRAM_GENTLE_SHELL, &gs_profile).unwrap_err();
+        assert_eq!(err, TermError::host_stale());
+        // Read-only check: must never send shutdown or spawn_launch.
+        assert!(!host.ops().iter().any(|op| op == "shutdown" || op == "spawn_launch"), "ops: {:?}", host.ops());
+        // Programs that take model on argv (like claude/codex) or plain Gentle Shell without profile/model pass preflight.
+        assert!(host.client().preflight_launch("claude", &chosen(Some("claude-opus-5-5"), None)).is_ok());
+        assert!(host.client().preflight_launch(protocol::PROGRAM_GENTLE_SHELL, &protocol::LaunchOptions::default()).is_ok());
+        // Repeated probes must close their temporary sockets cleanly without exhausting client slots.
+        for _ in 0..8 {
+            assert_eq!(host.client().preflight_launch(protocol::PROGRAM_GENTLE_SHELL, &gs_profile).unwrap_err(), TermError::host_stale());
+        }
     }
 
     #[test]

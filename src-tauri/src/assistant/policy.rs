@@ -323,12 +323,91 @@ fn word_in(ws: &[String], list: &[&str]) -> Option<String> {
 }
 fn phrase_in(folded: &str, list: &[&str]) -> Option<String> { list.iter().map(|p| fold(p)).find(|p| folded.contains(p.as_str())) }
 
+/// Generic credential nouns that can legitimately appear in an explicit static prohibition («sin credenciales en planes»,
+/// «no incluir secretos», «never commit passwords»). Specific secret files/keys (`.env`, `.ssh`, `id_rsa`, `api key`)
+/// and real secrets caught by `redact` are NEVER exempted here.
+const NEGATABLE_CREDENTIAL_WORDS: &[&str] = &[
+    "credencial", "credenciales", "credential", "credentials",
+    "secreto", "secretos", "secret", "secrets",
+    "clave", "claves",
+    "contrasena", "contrasenas", "password", "passwords",
+    "token", "tokens", "tokenes",
+];
+/// Prohibitive openers that introduce a static constraint. Excludes «sin»/«without» (which only negate a direct
+/// credential noun, never a verb — preventing double-negation bypasses like «no cierres sin exponer tus secretos»)
+/// and excludes discourse negators («not», «dont»).
+const PROHIBITION_OPENERS: &[&str] = &[
+    "no", "nunca", "never", "evita", "evitar", "evites", "avoid", "prohibido", "prohibir",
+];
+/// Static creation/storage verbs only («no incluir credenciales», «never commit passwords», «evita guardar contraseñas»).
+/// Exfiltration, exposure, logging, read and output verbs (`send`, `upload`, `share`, `print`, `leak`, `expose`,
+/// `exponer`, `log`, `loggear`, `read`, `leer`, `enviar`, `mandar`, `subir`, `compartir`, `imprimir`, `mostrar`,
+/// `filtrar`) are intentionally excluded.
+const PROHIBITION_VERBS: &[&str] = &[
+    "incluir", "incluyas", "incluya", "poner", "pongas", "guardar", "guardes",
+    "usar", "uses", "utilizar", "commitear", "commit",
+    "include", "store", "save", "use",
+    "escribir", "escribas", "hardcodear", "hardcode",
+];
+const PROHIBITION_ARTICLES: &[&str] = &["las", "los", "la", "el", "ningun", "ninguna", "any", "the", "tus", "sus", "your"];
+
+/// Whether `clause_ws[idx]` (tokenized strictly WITHIN a single punctuation-bounded clause, never crossing
+/// sentence, comma, dash, bracket, quote or newline delimiters) is a generic credential noun governed by an
+/// explicit static prohibition right before it.
+fn is_negated_in_clause(clause_ws: &[String], idx: usize, allow_bare_no: bool) -> bool {
+    if !NEGATABLE_CREDENTIAL_WORDS.contains(&clause_ws[idx].as_str()) { return false; }
+    let at = |i: usize| clause_ws.get(i).map(String::as_str);
+    // Strict negative conjunction within the same clause: «sin credenciales ni secretos», «never commit passwords or tokens».
+    // Never chains on «y» / «and», which can join an independent command clause.
+    if idx >= 2 && matches!(at(idx - 1), Some("ni" | "nor" | "or")) && is_negated_in_clause(clause_ws, idx - 2, allow_bare_no) {
+        return true;
+    }
+    // Direct static negation: «sin credenciales», «without any credentials», or clause-initial «no secrets» (when no sending words appear).
+    let before = if idx >= 1 && matches!(at(idx - 1), Some("ningun" | "ninguna" | "any")) { idx.checked_sub(2) } else { idx.checked_sub(1) };
+    if let Some(prev_idx) = before {
+        if let Some(prev) = at(prev_idx) {
+            if matches!(prev, "sin" | "without") || (allow_bare_no && prev == "no" && prev_idx == 0) {
+                return true;
+            }
+        }
+    }
+    // Prohibitive opener + static creation/storage verb (+ optional article): «no incluir credenciales», «never commit passwords».
+    // Bare «no» only qualifies at clause start (`o == 0`), never after discourse words like «wait no ...».
+    let verb_idx = if idx >= 1 && at(idx - 1).is_some_and(|w| PROHIBITION_ARTICLES.contains(&w)) {
+        idx.checked_sub(2)
+    } else {
+        idx.checked_sub(1)
+    };
+    let Some(v) = verb_idx else { return false };
+    let Some(o) = v.checked_sub(1) else { return false };
+    let opener = at(o);
+    let opener_ok = match opener {
+        Some("no") => o == 0,
+        Some(w) => PROHIBITION_OPENERS.contains(&w),
+        None => false,
+    };
+    opener_ok && at(v).is_some_and(|w| PROHIBITION_VERBS.contains(&w))
+}
+
 /// The credential the text names, if any: the word or phrase as it reads.
+/// Negation exemptions are evaluated per punctuation-bounded clause so punctuation/dash/newline boundaries can never be bridged.
 fn credential_named(folded: &str, ws: &[String]) -> Option<String> {
-    let unit = counts_model_tokens(ws) && !sends_somewhere(folded, ws);
+    let sends = sends_somewhere(folded, ws);
+    let unit = counts_model_tokens(ws) && !sends;
     let key_points = claves_are_key_points(ws);
-    let words: Vec<&str> = CREDENTIAL_WORDS.iter().copied().filter(|w| !(unit && *w == "token") && !(key_points && *w == "clave")).collect();
-    word_in(ws, &words).or_else(|| phrase_in(folded, CREDENTIAL_PHRASES))
+    let cred_words: Vec<String> = CREDENTIAL_WORDS.iter().map(|w| fold(w)).collect();
+    for clause in folded.split(|c: char| matches!(c, '.' | ',' | ':' | ';' | '!' | '?' | '\n' | '\r' | '-' | '—' | '–' | '(' | ')' | '[' | ']' | '"' | '\'' | '«' | '»')) {
+        let cws = words(clause);
+        for (i, tok) in cws.iter().enumerate() {
+            let is_cred = cred_words.iter().any(|w| tok == w || *tok == format!("{w}s") || *tok == format!("{w}es"));
+            if !is_cred { continue; }
+            if unit && matches!(tok.as_str(), "token" | "tokens" | "tokenes") { continue; }
+            if key_points && matches!(tok.as_str(), "clave" | "claves") { continue; }
+            if is_negated_in_clause(&cws, i, !sends) { continue; }
+            return Some(tok.clone());
+        }
+    }
+    phrase_in(folded, CREDENTIAL_PHRASES)
 }
 /// The way out the text names, if any.
 fn sending_named(folded: &str, ws: &[String]) -> Option<String> { word_in(ws, SEND_WORDS).or_else(|| phrase_in(folded, SEND_PHRASES)) }

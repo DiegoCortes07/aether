@@ -1928,6 +1928,42 @@ fn terminal_agents_default_and_max_lines_cover_longer_outputs() {
     assert_eq!(max_lines.last().unwrap(), "out-149");
 }
 
+#[test]
+fn terminal_agents_flags_only_truly_merged_worktree_branches_never_fresh_or_dirty_ones() {
+    let r = rig();
+    // 1. Two parallel worktrees dispatched off the same main commit C0.
+    assert!(dispatch(&r, "fresh").starts_with("Hecho."));
+    assert!(dispatch(&r, "parallel").starts_with("Hecho."));
+    let missions = r.aether.missions.lock().unwrap().clone();
+    let (fresh_wt, fresh_branch) = (missions[0].request.plan.path.clone(), missions[0].request.plan.branch.clone());
+    let parallel_wt = missions[1].request.plan.path.clone();
+    let v1: serde_json::Value = serde_json::from_str(&result(r.aether.run_tool(&Call { tool: "terminal_agents".into(), args: serde_json::json!({}) }, 16_000))).unwrap();
+    for row in v1["rows"].as_array().unwrap() {
+        assert!(row.get("branchMerged").is_none(), "fresh 0-commit worktree must not be flagged merged: {row}");
+    }
+
+    // 2. Merge Mission 1 (--no-ff) into main so parent HEAD advances past C0, while Mission 2 still has 0 commits at C0.
+    std::fs::write(fresh_wt.join("done.txt"), "ok\n").unwrap();
+    git(&fresh_wt, &["add", "done.txt"]);
+    git(&fresh_wt, &["commit", "-m", "feat: done"]);
+    git(&r.t.repo, &["merge", "--no-ff", &fresh_branch, "-m", "merge done"]);
+    // Also simulate surviving terminal with no in-memory Mission entry (e.g. after AETHER restart).
+    r.aether.missions.lock().unwrap().clear();
+    let v2: serde_json::Value = serde_json::from_str(&result(r.aether.run_tool(&Call { tool: "terminal_agents".into(), args: serde_json::json!({}) }, 16_000))).unwrap();
+    let rows2 = v2["rows"].as_array().unwrap();
+    let fresh_row = rows2.iter().find(|row| row["cwd"].as_str().is_some_and(|c| c.ends_with("fresh"))).unwrap();
+    let parallel_row = rows2.iter().find(|row| row["cwd"].as_str().is_some_and(|c| c.ends_with("parallel"))).unwrap();
+    assert_eq!(fresh_row["branchMerged"], serde_json::json!(true), "merged clean worktree must be flagged: {fresh_row}");
+    assert!(parallel_row.get("branchMerged").is_none(), "0-commit parallel worktree must NOT be flagged merged even after main advances: {parallel_row}");
+    let _ = parallel_wt;
+
+    // 3. Uncommitted edits in the merged worktree clear branchMerged.
+    std::fs::write(fresh_wt.join("wip.txt"), "uncommitted\n").unwrap();
+    let v3: serde_json::Value = serde_json::from_str(&result(r.aether.run_tool(&Call { tool: "terminal_agents".into(), args: serde_json::json!({}) }, 16_000))).unwrap();
+    let fresh_dirty = v3["rows"].as_array().unwrap().iter().find(|row| row["cwd"].as_str().is_some_and(|c| c.ends_with("fresh"))).unwrap();
+    assert!(fresh_dirty.get("branchMerged").is_none(), "dirty worktree must not be flagged merged: {fresh_dirty}");
+}
+
 /// Dispatches one mission with `slug` and approves it.
 fn dispatch(r: &Rig, slug: &str) -> String {
     r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "task": "arregla el CSS", "slug": slug}))]);

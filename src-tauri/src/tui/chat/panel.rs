@@ -1830,12 +1830,17 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         let answer = crate::aether::protocol::parse_answer(text);
         let answers = self.question_waits() && answer != crate::aether::protocol::Answer::Other;
         // The button of the open selector these words choose, typed or sent by the button itself (chat-decision-selector
-        // S2c, S2d): it stays lit once the selector closes.
+        // S2c, S2d): it stays lit once the selector closes. If the user typed an unambiguous ordinal («la segunda opción»),
+        // forward the matched option label to the engine just as pressing its digit key does.
         let chosen = self.chosen_button(text, answer);
+        let resolved_label = if self.question.is_none() {
+            chosen.and_then(|idx| self.log.open_options().and_then(|labels| labels.get(idx).cloned()))
+        } else { None };
+        let outgoing = resolved_label.as_deref().unwrap_or(text);
         // A message longer than the engine reads is cut there by AETHER, never silently (fix-paste-and-terminal-keys).
-        let length = text.chars().count();
+        let length = outgoing.chars().count();
         let cut = engine.message_chars().filter(|max| length > *max);
-        let (said, scope) = (text.to_owned(), session.map(str::to_owned));
+        let (said, scope) = (outgoing.to_owned(), session.map(str::to_owned));
         if !self.start(engine, STATE_HEARD, move |engine| engine.say_with_origin(&said, scope.as_deref(), prompt_save.as_deref()).map(|()| Finished::default())) {
             return false;
         }
@@ -1856,7 +1861,8 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         self.log.push(Entry::User(super::Sent::at(text, crate::collector::now_ms())));
         self.rendered.take();
         if let Some(max) = cut {
-            self.tell(format!("Tu mensaje tiene {length} caracteres; con este motor AETHER lee hasta {max}: recibió los primeros {max}."));
+            let omitted = length.saturating_sub(max);
+            self.tell(format!("Tu mensaje tiene {length} caracteres; con este motor AETHER lee hasta {max}: recibió los primeros {max} (se omitieron {omitted})."));
         }
         true
     }
@@ -1874,7 +1880,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                 _ => None,
             },
             None if self.question_waits() => None,
-            None => self.log.open_options().and_then(|labels| labels.iter().position(|label| label == text)),
+            None => self.log.open_options().and_then(|labels| crate::aether::protocol::resolve_option_choice(text, labels)),
         }
     }
 

@@ -276,7 +276,15 @@ impl Aether {
         let catalog_available = catalog.is_some();
         let catalog = catalog.unwrap_or_default();
         let models: Vec<_> = catalog.iter().map(|c| c.id.clone()).collect();
-        let note = if own { request.note() } else { None };
+        let mut note = if own { request.note() } else { None };
+        if gentle_shell && note.is_none() {
+            let probe = LaunchOptions { profile: Some("probe".into()), ..LaunchOptions::default() };
+            if let Some(err) = self.assistant.terminals().and_then(|t| t.preflight_launch(program, &probe).err()) {
+                if matches!(err.code.as_str(), "host_stale" | "host_outdated") {
+                    note = Some("El host de terminales es de otra compilación y tiene terminales abiertas: Gentle Shell con perfil o modelo requerirá cerrar esas terminales antes, o puedes elegir Claude Code u otro agente.".into());
+                }
+            }
+        }
         let routed = request.routed();
         // Gentle Shell with something to choose: the profile and the effort are chosen too, each against what the
         // request asked for and what is recommended for the task.

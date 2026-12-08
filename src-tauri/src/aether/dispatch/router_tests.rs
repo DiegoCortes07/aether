@@ -185,3 +185,18 @@ fn a_missing_ideal_agent_is_said_on_the_first_and_agents_outside_the_chain_come_
     assert_eq!(got[3].why, "no está en la cadena de este tipo de encargo; se ofrece por si prefieres usarlo");
     assert!(ranked("revisa el diff", &[prog("shell", "Consola", true)]).is_empty(), "nothing an agent can start, no tabs");
 }
+
+#[test]
+fn choose_normalizes_program_aliases_and_never_falls_back_when_explicit_program_is_unavailable() {
+    let programs = all();
+    for alias in ["Claude Code", "claude-code", "CLAUDE", "claude_code"] {
+        let pick = choose(alias, "investigar /live", &programs).unwrap_or_else(|e| panic!("{alias}: {e}"));
+        assert_eq!(pick.program, "claude", "{alias}");
+        assert!(pick.chosen, "{alias}");
+    }
+    assert_eq!(choose("Gentle Shell", "revisa tests", &programs).unwrap().program, "gentle-shell");
+    assert_eq!(choose("Antigravity CLI", "investigar", &programs).unwrap().program, "agy");
+    // When Claude is explicitly requested but unavailable, refuse clearly instead of falling back to agy.
+    let without_claude: Vec<ProgramInfo> = all().into_iter().filter(|p| p.id != "claude").collect();
+    assert!(choose("Claude Code", "investigar /live", &without_claude).is_err());
+}

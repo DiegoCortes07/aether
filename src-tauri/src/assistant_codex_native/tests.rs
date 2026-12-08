@@ -594,3 +594,18 @@ fn live_codex_native_turn_shape_with_parallel_calls() {
     eprintln!("LIVE events: {:?}", runner.trace.lock().unwrap().clone());
     result.unwrap_or_else(|e| panic!("LIVE failed: {}", show(&e)));
 }
+
+#[test]
+fn preserves_substantive_answer_before_offer_options_when_final_message_is_a_pointer() {
+    let mut s = Stream::new(5, "requested-model");
+    let full = "El documento docs/aether-live-visual-proposals.md propone tres fases: Fase 1 color real, Fase 2 Sixel/halfblocks, Fase 3 streaming CDP.";
+    assert!(matches!(s.feed(&message("m0", "Leyendo el documento...")), Event::Text(_)));
+    assert!(matches!(s.feed(&call("completed", "c0", "aether")), Event::Ignore));
+    assert!(matches!(s.feed(&message("m1", full)), Event::Text(_)));
+    let offer = item("completed", json!({"id": "c1", "type": "mcp_tool_call", "server": "aether", "tool": "offer_options", "arguments": {}, "result": null, "error": null, "status": "completed"}));
+    assert!(matches!(s.feed(&offer), Event::Ignore));
+    assert!(matches!(s.feed(&message("m2", "El documento de pruebas visuales ya te lo expliqué arriba. Quedan pendientes tres opciones.")), Event::Text(_)));
+    let Event::Done(answer) = s.feed(&completed(json!({}))) else { panic!("expected Done") };
+    assert!(answer.text.contains("Fase 1 color real"), "lost full answer: {}", answer.text);
+    assert!(!answer.text.contains("Leyendo el documento"), "must not keep progress note: {}", answer.text);
+}

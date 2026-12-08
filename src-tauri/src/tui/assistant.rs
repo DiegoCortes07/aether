@@ -182,6 +182,7 @@ pub(super) trait HostLink: Send + Sync {
     fn spawn_resume(&self, _program: &str, _cwd: &str, _title: &str, _resume: &str, _options: &LaunchOptions) -> Result<String, TermError> {
         Err(TermError::resume_unsupported())
     }
+    fn preflight_launch(&self, _program: &str, _options: &LaunchOptions) -> Result<(), TermError> { Ok(()) }
     /// Whether `spawn_resume` works over this link.
     fn resumes(&self) -> bool { false }
     /// Drops an ended terminal and its scrollback (`/forget`). A link that cannot refuses.
@@ -225,6 +226,9 @@ impl HostLink for ClientLink {
     }
     fn spawn_resume(&self, program: &str, cwd: &str, title: &str, resume: &str, options: &LaunchOptions) -> Result<String, TermError> {
         self.client.spawn_launch(program, cwd, Some(title), Some(resume), options, 120, 30).map(|s| s.id)
+    }
+    fn preflight_launch(&self, program: &str, options: &LaunchOptions) -> Result<(), TermError> {
+        self.client.preflight_launch(program, options)
     }
     fn resumes(&self) -> bool { true }
 }
@@ -306,6 +310,9 @@ impl Terminals for HostTerminals {
         self.link.spawn_resume(program, cwd, title, resume, options)
     }
     fn resumes(&self) -> bool { self.link.resumes() }
+    fn preflight_launch(&self, program: &str, options: &LaunchOptions) -> Result<(), TermError> {
+        self.link.preflight_launch(program, options)
+    }
 }
 
 /// Latest complete shared-host observation. Polling runs off the UI thread; dropping the
