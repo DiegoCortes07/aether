@@ -484,16 +484,17 @@ fn bridge_exe() -> std::io::Result<PathBuf> {
     std::env::current_exe()
 }
 
-/// The calls the host knows an engine allows a turn, in the unit the host counts (one per `tools/call`): Codex only, whose runner
-/// stops the CLI past `NATIVE_MAX_TURNS` x `CALLS_PER_TURN` calls. The Claude CLI and the API engines limit model turns (a turn
-/// can carry several calls) and the host cannot see those, so a call count would announce an end that is not near: no note.
+/// The calls the host knows an engine allows a turn, in the unit the host counts (one per `tools/call`): Codex and AGY,
+/// whose runners stop the CLI past `NATIVE_MAX_TURNS` x `CALLS_PER_TURN` calls. The Claude CLI and the API engines limit
+/// model turns (a turn can carry several calls) and the host cannot see those, so a call count would announce an end that is
+/// not near: no note.
 fn calls_budget(engine: &str) -> Option<usize> {
-    (engine == "openai").then(|| NATIVE_MAX_TURNS as usize * crate::assistant_codex_native::CALLS_PER_TURN as usize)
+    matches!(engine, "openai" | "agy").then(|| NATIVE_MAX_TURNS as usize * crate::assistant_codex_native::CALLS_PER_TURN as usize)
 }
 
 /// The engine id the envelope's usage rows use, as the `EngineUse` label of a native turn.
 fn engine_label(id: &str) -> &'static str {
-    match id { "claude" => "claude", "openai" => "openai", "anthropic-api" => "anthropic-api", "openai-api" => "openai-api", "deepseek" => "deepseek", _ => "unknown" }
+    match id { "claude" => "claude", "openai" => "openai", "agy" => "agy", "anthropic-api" => "anthropic-api", "openai-api" => "openai-api", "deepseek" => "deepseek", _ => "unknown" }
 }
 
 /// A native runner the turn can use, with the model and effort it asks for.
@@ -524,11 +525,11 @@ pub(super) struct NativeTurn<'a> {
 
 impl Aether {
     /// Whether this resolved engine supports native tools over the MCP bridge.
-    /// Always covers every supported engine (`claude`, `openai`, `anthropic-api`, `openai-api`, `deepseek`).
+    /// Always covers every supported engine (`claude`, `openai`, `agy`, `anthropic-api`, `openai-api`, `deepseek`).
     fn native_covers(&self, engine: &str) -> bool {
         #[cfg(test)]
         if self.force_envelope.load(Ordering::SeqCst) { return false; }
-        matches!(engine, "claude" | "openai" | "anthropic-api" | "openai-api" | "deepseek")
+        matches!(engine, "claude" | "openai" | "agy" | "anthropic-api" | "openai-api" | "deepseek")
     }
 
     /// Whether the turn is answered natively: the resolved engine has native tools and nothing makes this a turn the envelope
@@ -557,6 +558,7 @@ impl Aether {
                 match id {
                     "claude" if availability::claude(&Host::current()) == Availability::Ready => Arc::new(crate::assistant_claude::ClaudeProvider::detect().native_runner()),
                     "openai" if availability::openai(&Host::current()) == Availability::Ready => Arc::new(crate::assistant_codex::OpenAiProvider::detect().native_runner()),
+                    "agy" if availability::agy(&Host::current()) == Availability::Ready => Arc::new(crate::assistant_agy::AgyProvider::detect().native_runner()),
                     // The API providers the turn's snapshot built, with the model and effort applied (None: a CLI, or a disallowed DeepSeek base).
                     "anthropic-api" | "openai-api" | "deepseek" => Arc::new(snapshot.provider_for(id)?.native_runner()?),
                     _ => return None,
@@ -570,7 +572,7 @@ impl Aether {
         let model = provider.as_ref().map_or_else(|| self.assistant.engine_model(id), |p| p.model());
         let effort = saved_effort.or_else(|| provider.as_ref().and_then(|p| p.effort()));
         // A CLI engine's native turn is counted once on the provider the envelope counts its calls on (`record_native_run`).
-        let meter = provider.filter(|_| matches!(id, "claude" | "openai"));
+        let meter = provider.filter(|_| matches!(id, "claude" | "openai" | "agy"));
         Some(NativeEngine { id, runner, model, effort, meter })
     }
 

@@ -1149,7 +1149,7 @@ fn nothing_is_replayed_by_the_envelope_after_a_refused_or_an_effect_free_call() 
 // ---- T7/T8 wiring: every engine with native tools, the ones that keep the envelope, a host that never listed ----
 
 /// The engines with native tools, by the id the envelope's usage rows use.
-const NATIVE_ENGINES: [&str; 5] = ["claude", "openai", "anthropic-api", "openai-api", "deepseek"];
+const NATIVE_ENGINES: [&str; 6] = ["claude", "openai", "agy", "anthropic-api", "openai-api", "deepseek"];
 
 /// A rig bound to `engine` and `hook` as the runner source of EVERY id: the code decides which engines are native.
 fn engine_rig(engine: &str, hook: NativeRunnerFor) -> (Rig, Arc<Envelope>) {
@@ -1198,15 +1198,32 @@ fn the_effort_the_user_saved_for_the_codex_engine_reaches_its_runner() {
 }
 
 #[test]
-fn agy_keeps_the_envelope_until_phase_2_even_when_a_runner_exists_for_every_id() {
-    let fake = unused();
-    let (r, envelope) = engine_rig("agy", every_id(&fake));
-    assert_eq!(r.aether.say("hola").unwrap().reply, "respuesta del sobre");
-    assert_eq!((fake.runs.load(Ordering::SeqCst), envelope.asked() >= 1), (0, true));
+fn agy_answers_natively_by_default_with_mcp_transport_audit_and_usage_accounting() {
+    use crate::assistant::usage::{Metered, UsageLog};
+    let usage = crate::assistant::usage::Usage { output: Some(25), cache_read: Some(10), ..Default::default() };
+    let fake = Arc::new(Fake::new(move |_, _, _| Ok(NativeAnswer { text: "Respuesta AGY nativa.".into(), model: "gemini-4-hydrogen-medium".into(), usage: Some(usage) })));
+    let envelope = Envelope::new(&[ENVELOPE_SAY]);
+    let log = Arc::new(UsageLog::default());
+    let metered = Metered::wrap(envelope.clone(), log.clone());
+    let r = rig_with(true, metered);
+    r.aether.assistant.set_engine("agy", false, 1).unwrap();
+    r.aether.set_native_runner_for(every_id(&fake));
+    let reply = r.aether.say(QUESTION).unwrap().reply;
+    assert!(reply.starts_with("Respuesta AGY nativa."), "{reply}");
+    assert_eq!((fake.runs.load(Ordering::SeqCst), envelope.asked()), (1, 0));
+    assert!(r.events().iter().any(|e| matches!(e, AetherEvent::Engine { engine, fell_back_from: None, .. } if *engine == "agy")));
+    let bridge: Vec<_> = r.memory.audit_list_with_transport(20).into_iter().filter(|(e, _)| e.action_kind == "mcp_bridge_session").collect();
+    assert_eq!(bridge.len(), 1);
+    assert_eq!(bridge[0].1, "mcp");
+    assert!(bridge[0].0.payload.contains("\"agy\""));
+    let rows = log.by_provider(0);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].totals.calls, 1);
+    assert_eq!(rows[0].totals.usage.output, Some(25));
 }
 
 #[test]
-fn auto_uses_native_when_resolved_to_a_supported_engine_and_envelope_when_resolved_to_agy() {
+fn auto_uses_native_when_resolved_to_deepseek_or_agy() {
     // When `auto` resolves to `deepseek` (ready), it uses the native runner for `deepseek`.
     let fake = Arc::new(Fake::new(|_, _, _| answer("Respuesta nativa de auto.")));
     let (r, envelope) = engine_rig("auto", every_id(&fake));
@@ -1217,12 +1234,14 @@ fn auto_uses_native_when_resolved_to_a_supported_engine_and_envelope_when_resolv
     assert_eq!((fake.runs.load(Ordering::SeqCst), envelope.asked()), (1, 0));
     assert!(r.events().iter().any(|e| matches!(e, AetherEvent::Engine { engine, .. } if *engine == "deepseek")));
 
-    // When `auto` resolves to `agy` (no deepseek, AGY fallback), it keeps the envelope in Phase 1a.
-    let fake = unused();
+    // When `auto` resolves to `agy`, it also uses the native runner for `agy`.
+    let fake = Arc::new(Fake::new(|_, _, _| answer("Respuesta nativa de auto->agy.")));
     let (r, envelope) = engine_rig("auto", every_id(&fake));
     if r.aether.assistant.engine_snapshot().effective_engine() == "agy" {
-        assert_eq!(r.aether.say("hola").unwrap().reply, "respuesta del sobre");
-        assert_eq!((fake.runs.load(Ordering::SeqCst), envelope.asked() >= 1), (0, true));
+        let reply = r.aether.say(QUESTION).unwrap().reply;
+        assert!(reply.starts_with("Respuesta nativa de auto->agy."), "{reply}");
+        assert_eq!((fake.runs.load(Ordering::SeqCst), envelope.asked()), (1, 0));
+        assert!(r.events().iter().any(|e| matches!(e, AetherEvent::Engine { engine, .. } if *engine == "agy")));
     }
 }
 

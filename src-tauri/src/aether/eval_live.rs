@@ -433,8 +433,8 @@ fn answer_mode(side: Side, native_runs: usize, envelope_calls: usize) -> &'stati
     }
 }
 
-/// The engines `AETHER_EVAL_NATIVE` can run: the Claude and Codex CLIs and the API engines that have native function calling.
-const NATIVE_EVAL_ENGINES: [&str; 4] = ["claude", "openai", "anthropic-api", "deepseek"];
+/// The engines `AETHER_EVAL_NATIVE` can run: the Claude, Codex and AGY CLIs and the API engines that have native function calling.
+const NATIVE_EVAL_ENGINES: [&str; 5] = ["claude", "openai", "agy", "anthropic-api", "deepseek"];
 
 /// Whether `engine` has a native path this evaluation can measure.
 fn native_eval_supports(engine: &str) -> bool { NATIVE_EVAL_ENGINES.contains(&engine) }
@@ -1226,8 +1226,8 @@ fn the_recorded_wrapper_forwards_the_native_runner_of_the_provider_it_wraps() {
 
 #[test]
 fn the_native_eval_runs_the_cli_and_api_engines_that_have_a_native_path_and_no_other() {
-    for engine in ["claude", "openai", "anthropic-api", "deepseek"] { assert!(native_eval_supports(engine), "{engine}"); }
-    for engine in ["agy", "openai-api", "auto", ""] { assert!(!native_eval_supports(engine), "{engine}"); }
+    for engine in ["claude", "openai", "agy", "anthropic-api", "deepseek"] { assert!(native_eval_supports(engine), "{engine}"); }
+    for engine in ["openai-api", "auto", ""] { assert!(!native_eval_supports(engine), "{engine}"); }
 }
 
 #[test]
