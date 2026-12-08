@@ -4431,12 +4431,12 @@ impl Aether {
             if self.stop.load(Ordering::SeqCst) { return Err("AETHER está detenido; no hice nada".into()); }
             if self.plan_mode() && !c.allowlisted() { return Err(PLAN_REFUSAL.into()); }
         }
-        if matches!(op, Op::GlobalAgents(_)) {
+        if let Op::GlobalAgents(g) = op {
             if !approved {
                 return Err("las acciones globales sobre varios agentes requieren tu confirmación explícita; no hice nada".into());
             }
             if self.stop.load(Ordering::SeqCst) { return Err("AETHER está detenido; no hice nada".into()); }
-            if self.plan_mode() { return Err(PLAN_REFUSAL.into()); }
+            if self.plan_mode() && !g.typed { return Err(PLAN_REFUSAL.into()); }
         }
         if matches!(op, Op::Pipeline(_)) && !approved {
             return Err("iniciar, reanudar o cancelar un pipeline requiere tu confirmación explícita; no hice nada".into());

@@ -94,7 +94,7 @@ impl Aether {
     pub(in crate::aether) fn message_agent_with(&self, call: &Call, always_ask: bool) -> ToolOutcome {
         match super::global::parse_scope(call) {
             Ok(super::global::TargetScope::Single) => {}
-            Ok(scope) => return self.plan_global_message(call, scope),
+            Ok(scope) => return self.plan_global_message(call, scope, always_ask),
             Err(why) => return self.refuse("message_agent", &why),
         }
         let target = match self.call_target("message_agent", call) { Ok(t) => t, Err(refused) => return refused };
@@ -158,7 +158,7 @@ impl Aether {
     pub(in crate::aether) fn stop_agent_with(&self, call: &Call, always_ask: bool) -> ToolOutcome {
         match super::global::parse_scope(call) {
             Ok(super::global::TargetScope::Single) => {}
-            Ok(scope) => return self.plan_global_stop(call, scope),
+            Ok(scope) => return self.plan_global_stop(call, scope, always_ask),
             Err(why) => return self.refuse("stop_agent", &why),
         }
         let target = match self.call_target("stop_agent", call) { Ok(t) => t, Err(refused) => return refused };

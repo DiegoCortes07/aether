@@ -121,7 +121,7 @@ Con `/edits on`, `/status` y `/context` incluyen el carril, los archivos y líne
 `<agente>` is any of:
 
 - its ref `t-<id>` or its terminal id;
-- `all`, `todos` or `*` for `/send` and `/stop` (acts on all live non-internal hosted terminals under one aggregated confirmation, omitting ended/unwritable/waiting agents and reporting each one's outcome);
+- `all`, `todos` or `*` for `/send` and `/stop` (acts on all live non-internal hosted terminals under one aggregated confirmation, omitting ended terminals and — for `/send` — unwritable/waiting agents, and reporting each one's outcome);
 - a mission's id or slug (its terminal);
 - the start of its program or title, in any case (`cod` for `codex`, `rev` for a terminal titled `review`).
 

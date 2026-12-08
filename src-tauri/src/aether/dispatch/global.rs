@@ -97,6 +97,8 @@ pub(in crate::aether) struct GlobalAgentsOp {
     pub kind: GlobalKind,
     pub recipients: Vec<PlannedTarget>,
     pub skipped: Vec<SkippedTarget>,
+    /// True only when initiated from a user-typed slash command (`run_direct`), never from tool JSON.
+    pub typed: bool,
 }
 
 impl GlobalAgentsOp {
@@ -234,7 +236,7 @@ fn waiting_reason(
 }
 
 impl Aether {
-    pub(in crate::aether) fn plan_global_message(&self, call: &Call, scope: TargetScope) -> ToolOutcome {
+    pub(in crate::aether) fn plan_global_message(&self, call: &Call, scope: TargetScope, typed: bool) -> ToolOutcome {
         let payload = clean_message(&call.text("text"));
         if payload.is_empty() {
             return self.refuse("message_agent", "El mensaje a enviar está vacío");
@@ -247,18 +249,23 @@ impl Aether {
         }
         let danger = match policy::danger(&payload) {
             Danger::Deny(why) => {
-                self.assistant.record_blocked_action(ACTION_WRITE, "all", &payload);
+                let audit_scope = match &scope {
+                    TargetScope::All => "all".to_owned(),
+                    TargetScope::List(items) => items.join(", "),
+                    TargetScope::Single => "single".to_owned(),
+                };
+                self.assistant.record_blocked_action(ACTION_WRITE, &audit_scope, &payload);
                 return self.refuse("message_agent", &format!("Bloqueado por seguridad: {why}"));
             }
             Danger::Max(reasons) => reasons,
             Danger::None => Vec::new(),
         };
         let include_waiting = include_waiting_flag(call);
-        self.plan_global_action("message_agent", GlobalKind::Message { payload, include_waiting }, scope, danger)
+        self.plan_global_action("message_agent", GlobalKind::Message { payload, include_waiting }, scope, danger, typed)
     }
 
-    pub(in crate::aether) fn plan_global_stop(&self, _call: &Call, scope: TargetScope) -> ToolOutcome {
-        self.plan_global_action("stop_agent", GlobalKind::Stop, scope, Vec::new())
+    pub(in crate::aether) fn plan_global_stop(&self, _call: &Call, scope: TargetScope, typed: bool) -> ToolOutcome {
+        self.plan_global_action("stop_agent", GlobalKind::Stop, scope, Vec::new(), typed)
     }
 
     fn check_global_rate_limit(&self) -> Result<(), String> {
@@ -322,7 +329,7 @@ impl Aether {
         }
     }
 
-    fn plan_global_action(&self, tool: &str, kind: GlobalKind, scope: TargetScope, danger: Vec<String>) -> ToolOutcome {
+    fn plan_global_action(&self, tool: &str, kind: GlobalKind, scope: TargetScope, danger: Vec<String>, typed: bool) -> ToolOutcome {
         if let Err(why) = self.check_global_rate_limit() {
             return self.refuse(tool, &why);
         }
@@ -408,7 +415,7 @@ impl Aether {
             return self.refuse(tool, msg.trim());
         }
 
-        self.ask_op(Op::GlobalAgents(Box::new(GlobalAgentsOp { kind, recipients, skipped })), danger)
+        self.ask_op(Op::GlobalAgents(Box::new(GlobalAgentsOp { kind, recipients, skipped, typed })), danger)
     }
 
     pub(in crate::aether) fn execute_global_agents(&self, op: &GlobalAgentsOp) -> Result<String, String> {
@@ -417,9 +424,6 @@ impl Aether {
             return Err("no hay conexión con las terminales de Radar".into());
         };
         let list = term.list().map_err(|_| "no se pudo consultar las terminales de Radar".to_owned())?;
-        let events = self.assistant.events();
-        let waiting_perm = waiting_sessions(&events);
-        let waiting_rows = waiting_state_map(&events);
         let visible: Vec<SessionInfo> = list.iter().filter(|s| !self.assistant.internal_terminal(s)).cloned().collect();
         let live_targets = targets(&visible);
 
@@ -453,8 +457,11 @@ impl Aether {
                         continue;
                     }
                     if !*include_waiting {
+                        let events = self.assistant.events();
+                        let waiting_perm = waiting_sessions(&events);
+                        let waiting_rows = waiting_state_map(&events);
                         if let Some(why) = waiting_reason(session, Some(expected_owner), &waiting_perm, &waiting_rows, &*term) {
-                            skipped.push((planned.label.clone(), format!("omitido antes de enviar ({why})")));
+                            skipped.push((planned.label.clone(), format!("empezó a esperar antes de enviar: {why}")));
                             continue;
                         }
                     }

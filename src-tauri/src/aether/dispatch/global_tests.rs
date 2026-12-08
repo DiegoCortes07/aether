@@ -302,6 +302,7 @@ fn broadcast_rechecks_waiting_and_owner_and_reports_partial_failure_without_abor
         live_session("a2", "codex", r"C:\work\repo-b", 2),
         live_session("a3", "claude", r"C:\work\repo-c", 3),
         live_session("a4", "gentle-shell", r"C:\work\repo-d", 4),
+        live_session("a5", "claude", r"C:\work\repo-e", 5),
     ]);
     r.model(&[
         call_json("message_agent", serde_json::json!({
@@ -327,17 +328,21 @@ fn broadcast_rechecks_waiting_and_owner_and_reports_partial_failure_without_abor
         "a4".into(),
         TermError::new("profile_unconfirmed", "unconfirmed"),
     );
+    // a5 changes owner before user says yes -> reported as failed without writing!
+    r.host.sessions.lock().unwrap().iter_mut().find(|s| s.id == "a5").unwrap().linked_session_id = Some("sess-different".into());
 
     let done = r.aether.say("sí").unwrap().reply;
     let log = r.host.log.lock().unwrap().clone();
     assert!(log.iter().any(|l| l.starts_with("a1:")), "a1 must still succeed: {log:?}");
     assert!(!log.iter().any(|l| l.starts_with("a2:")), "a2 started waiting and must NOT be written: {log:?}");
     assert!(!log.iter().any(|l| l.starts_with("a3:")), "a3 exited and must NOT be written: {log:?}");
-    assert!(done.contains("1 entregado, 1 omitido, 2 fallidos"), "{done}");
+    assert!(!log.iter().any(|l| l.starts_with("a5:")), "a5 changed owner and must NOT be written: {log:?}");
+    assert!(done.contains("1 entregado, 1 omitido, 3 fallidos"), "{done}");
     assert!(done.contains("t-a1") && done.contains("entregado"), "{done}");
-    assert!(done.contains("t-a2") && done.contains("omitido"), "{done}");
+    assert!(done.contains("t-a2") && done.contains("omitido (empezó a esperar antes de enviar:"), "{done}");
     assert!(done.contains("t-a3") && done.contains("fallido"), "{done}");
     assert!(done.contains("t-a4") && done.contains("fallido"), "{done}");
+    assert!(done.contains("t-a5") && done.contains("ya no pertenece a ese agente"), "{done}");
 }
 
 #[test]
@@ -580,12 +585,14 @@ fn direct_commands_send_all_and_stop_all_confirm_and_preserve_single_target() {
 }
 
 #[test]
-fn plan_mode_refuses_global_message_and_global_stop() {
+fn plan_mode_refuses_model_global_actions_while_allowing_typed_send_all_and_stop_all() {
     let r = rig(vec![
         live_session("a1", "claude", r"C:\work\repo-a", 1),
         live_session("a2", "codex", r"C:\work\repo-b", 2),
     ]);
     r.aether.set_plan_mode(true);
+
+    // Model-driven global message_agent and stop_agent are refused in plan mode.
     r.model(&[
         call_json("message_agent", serde_json::json!({
             "target": "all",
@@ -596,5 +603,30 @@ fn plan_mode_refuses_global_message_and_global_stop() {
     let reply = r.aether.say("dile a todos que no paren").unwrap().reply;
     assert!(reply.contains("modo plan") || reply.contains("Modo plan"), "{reply}");
     assert!(r.confirms().is_empty());
+
+    r.model(&[
+        call_json("stop_agent", serde_json::json!({ "target": "all" })),
+        r#"{"say":"Modo plan."}"#.into(),
+    ]);
+    let stop_reply = r.aether.say("detén todos los agentes").unwrap().reply;
+    assert!(stop_reply.contains("modo plan") || stop_reply.contains("Modo plan"), "{stop_reply}");
+    assert!(r.confirms().is_empty());
     assert!(r.host.log.lock().unwrap().is_empty());
+
+    // User-typed `/send all` and `/stop all` still work in plan mode after explicit confirmation.
+    let asked_send = r.aether.run_direct(&Call {
+        tool: "message_agent".into(),
+        args: serde_json::json!({ "target": "all", "text": "sigan trabajando" }),
+    }).unwrap();
+    assert!(matches!(asked_send, Direct::Asked(_)), "{asked_send:?}");
+    let done_send = r.aether.say("sí").unwrap().reply;
+    assert!(done_send.contains("2 entregados, 0 omitidos, 0 fallidos"), "{done_send}");
+
+    let asked_stop = r.aether.run_direct(&Call {
+        tool: "stop_agent".into(),
+        args: serde_json::json!({ "target": "all" }),
+    }).unwrap();
+    assert!(matches!(asked_stop, Direct::Asked(_)), "{asked_stop:?}");
+    let done_stop = r.aether.say("sí").unwrap().reply;
+    assert!(done_stop.contains("2 detenidos, 0 omitidos, 0 fallidos"), "{done_stop}");
 }
