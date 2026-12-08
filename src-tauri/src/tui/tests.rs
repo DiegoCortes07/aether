@@ -997,8 +997,13 @@ mod board_tests {
         assert!(text.contains("❯  x"), "Space was typed, Tab ignored, and the input kept the focus\n{text}");
     }
 
-    fn run_with(script: Vec<Option<Event>>, mut mirrors: VecDeque<Option<Mirror>>, seen: &mut Vec<Option<FeedKey>>) -> (usize, String) {
-        let mut terminal = Terminal::new(TestBackend::new(260, 30)).unwrap();
+    fn run_with(script: Vec<Option<Event>>, mirrors: VecDeque<Option<Mirror>>, seen: &mut Vec<Option<FeedKey>>) -> (usize, String) {
+        run_with_height(30, script, mirrors, seen)
+    }
+
+    /// `run_with` on a terminal of 260 columns and `height` rows.
+    fn run_with_height(height: u16, script: Vec<Option<Event>>, mut mirrors: VecDeque<Option<Mirror>>, seen: &mut Vec<Option<FeedKey>>) -> (usize, String) {
+        let mut terminal = Terminal::new(TestBackend::new(260, height)).unwrap();
         let mut script: VecDeque<Option<Event>> = script.into();
         let mut draws = 0;
         run_loop_with(
@@ -1290,7 +1295,9 @@ mod board_tests {
         let (draws, text) = run_with(vec![open(), Some(ctrl_c())], alert_board(), &mut seen);
         assert_eq!(draws, 2);
         assert!(text.contains("╭ Ayuda ─") && text.contains("Leyenda del radar") && text.contains("una sesión que trabaja") && text.contains("Esc, q o ? cierra"), "{text}");
-        assert!(text.contains("abrir la terminal seleccionada en un panel"), "the shortcuts of the radar follow the legend\n{text}");
+        // The legend grew with the nickname and the chips (panel-agentes-apodos), so the shortcuts need a taller window.
+        let (_, tall) = run_with_height(120, vec![open(), Some(ctrl_c())], alert_board(), &mut seen);
+        assert!(tall.contains("abrir la terminal seleccionada en un panel"), "the shortcuts of the radar follow the legend\n{tall}");
         assert_eq!(words(text.lines().last().map(input_part).unwrap()), "AYUDA ↑ ↓ desplazar PgUp PgDn página Esc cerrar", "the badge and the keys of the window\n{text}");
         // Esc, `q` and `?` close it and that is all they do: the screen is the one before `?` (`q` did not quit).
         for code in [KeyCode::Esc, KeyCode::Char('q'), KeyCode::Char('?')] {
@@ -1917,12 +1924,12 @@ mod visual {
 
     #[test]
     fn the_help_floats_centred_with_the_lavender_halo_over_panels_at_rest_and_the_badge_says_ayuda() {
-        let p = panels(140, 44);
+        let p = panels(140, 64);
         let body = modal_body(&p);
         let area = help::area(body);
         assert_eq!(area, Rect::new(body.x + (body.width - 104) / 2, body.y + 1, 104, body.height - 2), "centred in the body, one row free above and below");
         let board = board_of(fleet());
-        let buf = buffer(140, 44, &help_open(), &board, &Picker::default());
+        let buf = buffer(140, 64, &help_open(), &board, &Picker::default());
         // The window: rounded, the lavender halo, a bold title, and how to close it on its bottom border, quietly.
         let (r, b) = (area.x + area.width - 1, area.y + area.height - 1);
         for ((x, y), symbol) in [((area.x, area.y), "╭"), ((r, area.y), "╮"), ((area.x, b), "╰"), ((r, b), "╯")] {
@@ -1949,7 +1956,7 @@ mod visual {
         assert!(resting.iter().all(|c| !c.modifier.contains(Modifier::BOLD)), "the resting session is not bold");
         assert_fg(&cells(&buf, area, "espera permiso"), theme::AMBER, "the permission wait");
         assert_fg(&cells(&buf, area, "con error"), theme::RUBY, "the error");
-        let name = cells(&buf, Rect::new(area.x, area.y + 10, area.width, 1), "proyecto");
+        let name = cells(&buf, Rect::new(area.x, area.y + 19, area.width, 1), "proyecto");
         assert_fg(&name, theme::NEUTRAL, "the folded project");
         assert_bold(&name, "the folded project");
         for what in ["una sesión que trabaja", "un proyecto plegado"] {

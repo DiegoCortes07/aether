@@ -16,8 +16,6 @@
 //! | `?` | waits for your answer | `waiting-answer` |
 //! | `✕` | error | `error` |
 //! | `z` | rests | `idle`, `interrupted`, `ended` |
-// The rail and the classic radar draw the chip and the nickname in the next step (T3); until then only tests read them.
-#![allow(dead_code)]
 
 use super::radar::clean;
 
@@ -92,6 +90,7 @@ pub(super) fn from_text(text: &str) -> Option<String> {
 }
 
 /// The nickname a mission slug (kebab case) gives.
+#[allow(dead_code)] // follow-up: the board has no mission brief to name a nickname from yet
 pub(super) fn from_slug(slug: &str) -> Option<String> {
     words(&clean(slug, 400))
 }

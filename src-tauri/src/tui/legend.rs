@@ -20,7 +20,7 @@
 //! not readings: nothing of the user's radar is shown here.
 use super::radar::{state_word, RadarRow};
 use super::tree::TreeLine;
-use super::{roster, theme};
+use super::{nick, roster, theme};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
@@ -45,7 +45,9 @@ fn sample(agent: &str, depth: usize, state: &'static str, age_min: u64) -> Radar
         role: None,
         unread: false,
         alias: None,
-        done: false, tool: None, nick: None,
+        done: false,
+        tool: None,
+        nick: None,
     }
 }
 
@@ -59,6 +61,18 @@ const SESSIONS: [(&str, &str, u64, &str); 6] = [
     ("deepseek", "idle", 50, "en reposo, y hace cuánto"),
 ];
 
+/// The chips of the panel (`nick::chip`): the glyph, a state it is drawn in (its colour only reinforces it) and what it says.
+const CHIPS: [(&str, &str, &str); 8] = [
+    (nick::EDIT, "working", "edita"),
+    (nick::SEARCH, "working", "lee o busca"),
+    (nick::COMMAND, "working", "ejecuta un comando"),
+    (nick::PAUSE, "waiting-permission", "espera tu permiso"),
+    (nick::ASK, "waiting-answer", "espera tu respuesta"),
+    (nick::REST, "idle", "reposo"),
+    (nick::ERROR, "error", "error"),
+    (nick::TOOL, "running-tool", "otra herramienta"),
+];
+
 /// The rows of the legend: a sample of each mark of the radar, drawn as the list draws it when it is not selected (its
 /// two-cell gutter included, which is the left margin of the section), and what the mark means.
 pub(super) fn rows() -> Vec<(Vec<Span<'static>>, &'static str)> {
@@ -69,6 +83,14 @@ pub(super) fn rows() -> Vec<(Vec<Span<'static>>, &'static str)> {
     let listed = roster::roster(&tree, None, roster::natural_width(&tree));
     let mut rows: Vec<(Vec<Span<'static>>, &'static str)> = listed.marks.into_iter().zip(SESSIONS).map(|(mark, (.., what))| (mark.spans, what)).collect();
     let kid = sample("claude", 1, "working", 0);
+    // A session with a nickname and an open tool, drawn by the list: «programa·apodo» and its chip after it.
+    let named = RadarRow { nick: Some("tests".into()), tool: Some("Edit".into()), ..sample("claude", 0, "working", 0) };
+    let named = [TreeLine::Session { row: named, last: false }];
+    let listed = roster::roster(&named, None, roster::natural_width(&named));
+    rows.extend(listed.marks.into_iter().map(|mark| (mark.spans, "apodo (programa·apodo) y lo que hace")));
+    for (glyph, state, what) in CHIPS {
+        rows.push((alone(roster::chip_span(glyph, state, false)), what));
+    }
     rows.push((alone(roster::kids(&[&kid, &kid], false)), "subagentes: se listan al seleccionar su sesión"));
     rows.push((alone(roster::unread()), "algo nuevo que aún no has visto"));
     rows.push((roster::project("proyecto", Some(2), false, false), "un proyecto plegado"));
