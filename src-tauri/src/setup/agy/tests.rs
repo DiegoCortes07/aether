@@ -53,6 +53,7 @@ fn applied(plan: Result<Install, String>) -> (Value, Value, Option<String>) {
 #[test]
 fn the_hook_command_is_quoted_for_the_shell_agy_runs_it_with() {
     assert_eq!(hook_command(Path::new("C:\\Program Files\\a b\\aether-agy-statusline.exe"), false), "\"C:\\Program Files\\a b\\aether-agy-statusline.exe\"");
+    assert_eq!(hook_command(Path::new("C:\\npm\\@diegocortes07\\bin\\aether-agy-statusline.exe"), false), "C:\\npm\\@diegocortes07\\bin\\aether-agy-statusline.exe", "no space: no quotes for cmd to drop");
     assert_eq!(hook_command(Path::new("/opt/it's here/aether-agy-statusline"), true), r"'/opt/it'\''s here/aether-agy-statusline'");
     assert_eq!([Action::parse(None), Action::parse(Some("status")), Action::parse(Some("install")), Action::parse(Some("uninstall")), Action::parse(Some("refresh")), Action::parse(Some("poll"))],
         [Some(Action::Status), Some(Action::Status), Some(Action::Install), Some(Action::Uninstall), Some(Action::Refresh), None]);

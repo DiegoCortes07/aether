@@ -63,10 +63,19 @@ impl Paths {
     }
 }
 
-/// The status line command for the hook, quoted for the shell `agy` runs it with: `"<path>"` for `cmd /c`,
-/// `'<path>'` for `sh -c` (a single quote in the path becomes `'\''`).
+/// The status line command for the hook, for the shell `agy` runs it with: `'<path>'` for `sh -c` (a single quote in
+/// the path becomes `'\''`); for `cmd /c` the bare path, quoted only when it has a space. `cmd` drops the outer
+/// quotes of a line that holds a character such as `@` (the npm folder is `@diegocortes07`), so a path that needs
+/// no quotes gets none.
 pub(crate) fn hook_command(hook: &Path, posix: bool) -> String {
-    if posix { format!("'{}'", hook.display().to_string().replace('\'', r"'\''")) } else { format!("\"{}\"", hook.display()) }
+    let path = hook.display().to_string();
+    if posix {
+        format!("'{}'", path.replace('\'', r"'\''"))
+    } else if path.contains(char::is_whitespace) {
+        format!("\"{path}\"")
+    } else {
+        path
+    }
 }
 
 fn is_hook(line: &Map<String, Value>) -> bool {

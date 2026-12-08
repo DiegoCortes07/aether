@@ -1137,7 +1137,8 @@ impl Quota {
                     }
                     // Labels that name a family («Gem Sem») keep their cells; anything longer is cut to three as before.
                     let widest = windows.iter().map(|battery| cells(&battery.label)).max().unwrap_or(0);
-                    let label_cells = if widest <= RAIL_LABEL_MAX { widest.max(RAIL_LABEL) } else { RAIL_LABEL };
+                    // Only Antigravity's: every other provider's rows stay as they were.
+                    let label_cells = if entry.id == AGY && widest <= RAIL_LABEL_MAX { widest.max(RAIL_LABEL) } else { RAIL_LABEL };
                     out.extend(windows.iter().map(|battery| battery.rail_row(width, label_cells)));
                 }
                 Body::Balance(balance) => out.extend(named(name, vec![Span::styled(balance.text().to_owned(), balance.style())], width)),
@@ -1145,7 +1146,7 @@ impl Quota {
                 Body::Missing { reason } => {
                     out.extend(named(name, vec![Span::styled(SIN_LECTURA, Style::new().fg(theme::MUTED))], width));
                     // Why, under it, only when the column has room for the whole of it.
-                    if let Some(why) = reason.as_ref().map(|r| format!("({r})")).filter(|why| cells(why) <= width) {
+                    if let Some(why) = reason.as_ref().map(|r| format!("({r})")).filter(|why| entry.id == AGY && cells(why) <= width) {
                         out.push(spread(Vec::new(), vec![Span::styled(why, Style::new().fg(theme::MUTED))], width));
                     }
                 }
