@@ -426,6 +426,8 @@ pub(crate) enum SecretTarget {
     DeepSeek,
     Anthropic,
     OpenAi,
+    /// A keyed OpenAI-compatible engine, by its registry id: its label, aliases and store come from its row.
+    Compat(&'static str),
 }
 
 impl SecretTarget {
@@ -434,7 +436,7 @@ impl SecretTarget {
         match engine.api {
             Some(api::Engine::Anthropic) => Some(Self::Anthropic),
             Some(api::Engine::OpenAi) => Some(Self::OpenAi),
-            Some(api::Engine::Local) => None,
+            Some(engine @ api::Engine::Compat(id)) => engine.keyed().then_some(Self::Compat(id)),
             None if engine.id == "deepseek" => Some(Self::DeepSeek),
             None => None,
         }
@@ -445,6 +447,7 @@ impl SecretTarget {
             Self::DeepSeek => "DeepSeek",
             Self::Anthropic => "Anthropic",
             Self::OpenAi => "OpenAI",
+            Self::Compat(id) => registry::get(id).map_or(id, |row| row.label),
         }
     }
 }
@@ -2127,5 +2130,15 @@ mod registry_pins {
         for arg in ["anthropic", "anthropic-api", "claude", "CLAUDE", "Anthropic-API"] { assert_eq!(T::from_arg(arg), Some(T::Anthropic), "{arg}"); }
         for arg in ["openai", "openai-api", "OpenAI"] { assert_eq!(T::from_arg(arg), Some(T::OpenAi), "{arg}"); }
         for arg in ["", "codex", "opencode", "x", "agy", "auto", "openai-api ", "deepseek-api"] { assert_eq!(T::from_arg(arg), None, "{arg}"); }
+    }
+
+    #[test]
+    fn a_compat_target_takes_its_label_from_the_row_and_a_keyless_row_has_none() {
+        use crate::assistant::registry::{self, compat_engine};
+        static ROW: registry::EngineInfo = compat_engine!("testcompat", "TestCloud", "https://api.testcloud.example/v1/chat/completions", "testcompat-api-key", "TESTCOMPAT_API_KEY", "AETHER_TESTCOMPAT_MODEL");
+        registry::register_for_test(&ROW);
+        assert_eq!(T::Compat("testcompat").label(), "TestCloud");
+        assert_eq!(T::from_arg("local"), None, "the keyless row is never a /key target");
+        assert_eq!((T::DeepSeek.label(), T::Anthropic.label(), T::OpenAi.label()), ("DeepSeek", "Anthropic", "OpenAI"));
     }
 }

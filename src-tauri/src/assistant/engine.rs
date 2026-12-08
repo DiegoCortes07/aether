@@ -167,8 +167,9 @@ impl Assistant {
             let reason = match (self.api_provider(engine), engine.key_required()) {
                 (None, _) => Some(engine.model_required()),
                 // The keyless engine says what its own passive readiness says (a fixed text), never "needs a key".
-                (Some(p), None) => p.readiness().err().map(|why| if why == crate::assistant_local::BAD_URL { crate::assistant_local::BAD_URL } else { engine.model_required() }),
-                (Some(p), Some(key)) => p.readiness().err().map(|_| key),
+                (Some(p), None) => p.readiness().err().map(|why| engine.refusal().filter(|refused| why == *refused).unwrap_or_else(|| engine.model_required())),
+                // A keyed compat engine with its key but no model says the model is missing; any other failure of a keyed engine is its key.
+                (Some(p), Some(key)) => p.readiness().err().map(|why| if engine.compat_row().is_some() && why == engine.model_required() { engine.model_required() } else { key }),
             };
             EngineCapability { engine: engine.id(), supported: true, ready: Some(reason.is_none()), reason }
         }));

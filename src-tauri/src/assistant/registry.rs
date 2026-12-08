@@ -49,6 +49,39 @@ pub(crate) struct EngineInfo {
     pub counts_calls: bool,
     /// Whether it serves a large-context model, so its input limit is raised whatever the configured one.
     pub large_context: bool,
+    /// Set for an OpenAI-compatible Chat Completions API (`assistant_compat`): everything its provider needs beyond the fields above.
+    pub compat: Option<Compat>,
+}
+
+/// Where a compat engine sends its requests.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Endpoint {
+    /// The full `https://…/chat/completions` URL, a constant of the row: the only host its key is ever sent to.
+    Fixed(&'static str),
+    /// A server on the user's own machine, chosen by `url_env` (`default` when unset) and refused unless it is loopback (`refused` says so).
+    Loopback { url_env: &'static str, default: &'static str, refused: &'static str },
+}
+
+/// How a compat engine is authorised.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CompatKey {
+    /// Keyless: no `Authorization` header is ever sent, there is no key store and no `/key` target.
+    None,
+    /// A key in the credential store `account` (then the row's `key_env`); `missing` is what its absence says and `audit` the `action_kind` of `/key`.
+    Store { account: &'static str, missing: &'static str, audit: &'static str },
+}
+
+/// What a compat engine needs besides its row: the endpoint, the key, the model variable and its fixed wording.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Compat {
+    pub endpoint: Endpoint,
+    pub key: CompatKey,
+    /// The environment variable that names its model (free text, also set with `/model`).
+    pub model_env: &'static str,
+    /// What a missing model says.
+    pub no_model: &'static str,
+    /// The fixed Spanish sentence of each failure code; never carries the server's words.
+    pub fail: crate::assistant_openai_api::Fail,
 }
 
 const CLI_SESSION: &str = "sesión CLI · ";
@@ -56,8 +89,37 @@ const API_BILLED: &str = "cobro por clave API · ";
 const LOCAL_SERVER: &str = "servidor local · sin clave · ";
 
 const fn row(id: &'static str, kind: Kind, label: &'static str, models: Catalogue) -> EngineInfo {
-    EngineInfo { id, kind, label, models, prices: PriceList::None, key_env: None, key_aliases: &[], api: None, identity: id, spend_brand: id, transport: "", native: false, counts_calls: false, large_context: false }
+    EngineInfo { id, kind, label, models, prices: PriceList::None, key_env: None, key_aliases: &[], api: None, identity: id, spend_brand: id, transport: "", native: false, counts_calls: false, large_context: false, compat: None }
 }
+
+/// The row of a compat engine: `compat` and what follows from it (its key variable, label and billing text).
+pub(crate) const fn compat_row(id: &'static str, label: &'static str, key_env: &'static str, compat: Compat) -> EngineInfo {
+    EngineInfo { key_env: Some(key_env), api: Some(api::Engine::Compat(id)), transport: API_BILLED, native: true, compat: Some(compat), ..row(id, Kind::Api, label, Catalogue::Free) }
+}
+
+/// A keyed OpenAI-compatible API on a fixed https endpoint: one row is one call of this macro (id, label, full chat-completions
+/// URL, credential-store account, key variable, model variable). `/key <id>` stores the key; the texts name the label.
+#[cfg_attr(not(test), allow(unused_macros))]
+macro_rules! compat_engine {
+    ($id:literal, $label:literal, $endpoint:literal, $account:literal, $env:literal, $model_env:literal) => {
+        $crate::assistant::registry::EngineInfo {
+            key_aliases: &[$id],
+            ..$crate::assistant::registry::compat_row($id, $label, $env, $crate::assistant::registry::Compat {
+                endpoint: $crate::assistant::registry::Endpoint::Fixed($endpoint),
+                key: $crate::assistant::registry::CompatKey::Store {
+                    account: $account,
+                    missing: concat!("Sin API key de ", $label, ". Usa /key ", $id, " o /setup."),
+                    audit: concat!($id, "_key"),
+                },
+                model_env: $model_env,
+                no_model: concat!("Configura el modelo de ", $label, " con /model <nombre> o ", $model_env, "."),
+                fail: |code| $crate::assistant_compat::fail($label, $id, code),
+            })
+        }
+    };
+}
+#[cfg_attr(not(test), allow(unused_imports))]
+pub(crate) use compat_engine;
 
 /// In the order `/setup` lists them.
 const ROWS: [EngineInfo; 8] = [
@@ -89,7 +151,19 @@ const ROWS: [EngineInfo; 8] = [
         ..row("openai-api", Kind::Api, "OpenAI API", Catalogue::OpenAiApi)
     },
     // Keyless and unpriced; small context windows keep the default input budget (`large_context: false`). Never `auto`, never a fallback.
-    EngineInfo { api: Some(api::Engine::Local), transport: LOCAL_SERVER, native: true, ..row("local", Kind::Api, "Local", Catalogue::Free) },
+    EngineInfo {
+        api: Some(api::Engine::Compat("local")),
+        transport: LOCAL_SERVER,
+        native: true,
+        compat: Some(Compat {
+            endpoint: Endpoint::Loopback { url_env: crate::assistant_local::URL_ENV, default: crate::assistant_local::DEFAULT_BASE, refused: crate::assistant_local::BAD_URL },
+            key: CompatKey::None,
+            model_env: crate::assistant_local::MODEL_ENV,
+            no_model: crate::assistant_local::NO_MODEL,
+            fail: crate::assistant_local::fail,
+        }),
+        ..row("local", Kind::Api, "Local", Catalogue::Free)
+    },
 ];
 
 pub(crate) static ENGINES: [EngineInfo; ROWS.len()] = ROWS;
@@ -105,9 +179,43 @@ pub(crate) const IDS: [&str; ROWS.len()] = {
     ids
 };
 
+/// How many rows are a direct API engine (`api` set).
+pub(crate) const API_COUNT: usize = {
+    let (mut n, mut i) = (0, 0);
+    while i < ROWS.len() {
+        if ROWS[i].api.is_some() { n += 1; }
+        i += 1;
+    }
+    n
+};
+
+/// The direct API engines, in table order.
+pub(crate) const API_ENGINES: [api::Engine; API_COUNT] = {
+    let mut engines = [api::Engine::Anthropic; API_COUNT];
+    let (mut n, mut i) = (0, 0);
+    while i < ROWS.len() {
+        if let Some(engine) = ROWS[i].api { engines[n] = engine; n += 1; }
+        i += 1;
+    }
+    engines
+};
+
 /// The row of `id` (exact, case-sensitive); `None` for anything that is not an engine.
 pub(crate) fn get(id: &str) -> Option<&'static EngineInfo> {
-    ENGINES.iter().find(|e| e.id == id)
+    let row = ENGINES.iter().find(|e| e.id == id);
+    #[cfg(test)]
+    let row = row.or_else(|| EXTRA.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().find(|e| e.id == id));
+    row
+}
+
+/// Rows only a test knows (a synthetic keyed compat engine): found by `get`, never part of `ENGINES`.
+#[cfg(test)]
+static EXTRA: std::sync::Mutex<Vec<&'static EngineInfo>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(crate) fn register_for_test(row: &'static EngineInfo) {
+    let mut extra = EXTRA.lock().unwrap_or_else(|e| e.into_inner());
+    if !extra.iter().any(|e| e.id == row.id) { extra.push(row); }
 }
 
 #[cfg(test)]

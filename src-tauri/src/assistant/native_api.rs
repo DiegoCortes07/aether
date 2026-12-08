@@ -36,27 +36,43 @@ const BAD_ARGUMENTS: &str = "los argumentos de la llamada no son un objeto JSON 
 
 /// The wire format of an API engine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Wire { Anthropic, OpenAi, Deepseek, Local }
+pub enum Wire {
+    Anthropic,
+    OpenAi,
+    Deepseek,
+    /// An OpenAI-compatible row of the registry (`assistant_compat`), by its id: keyless or keyed, as the row says.
+    Compat(&'static str),
+}
 
 impl Wire {
+    /// `local`, the keyless loopback compat row, as the tests name it.
+    #[cfg(test)]
+    #[allow(non_upper_case_globals)]
+    pub(crate) const Local: Wire = Wire::Compat("local");
+
+    /// A compat row without a key never sends one.
+    fn keyless(self) -> bool {
+        matches!(self, Self::Compat(id) if crate::assistant::registry::get(id).and_then(|row| row.compat).is_some_and(|c| c.key == crate::assistant::registry::CompatKey::None))
+    }
+
     /// The provider's own fixed wording for a failure code.
     fn failer(self) -> fn(&'static str) -> AssistantError {
         match self {
             Self::Anthropic => crate::assistant_anthropic_api::fail,
             Self::OpenAi => crate::assistant_openai_api::fail,
             Self::Deepseek => crate::assistant_deepseek::native_fail,
-            Self::Local => crate::assistant_local::fail,
+            Self::Compat(id) => crate::assistant::registry::get(id).and_then(|row| row.compat).expect("a compat wire names a compat row").fail,
         }
     }
     fn fail(self, code: &'static str) -> AssistantError { self.failer()(code) }
     /// The engine id of `models` (its efforts).
     pub(crate) fn engine(self) -> &'static str {
-        match self { Self::Anthropic => "anthropic-api", Self::OpenAi => "openai-api", Self::Deepseek => "deepseek", Self::Local => "local" }
+        match self { Self::Anthropic => "anthropic-api", Self::OpenAi => "openai-api", Self::Deepseek => "deepseek", Self::Compat(id) => id }
     }
 }
 
 /// Runs one native turn against a direct API. Built by the provider (`Provider::native_runner`), so it carries that provider's
-/// key source (unused by `Local`, which sends no key), endpoint, model and effort.
+/// key source (unused by a keyless compat row, which sends no key), endpoint, model and effort.
 #[derive(Clone)]
 pub struct ApiNativeRunner {
     wire: Wire,
@@ -105,7 +121,7 @@ impl ApiNativeRunner {
                 if let Some(effort) = effort { body["output_config"] = json!({"effort": effort}); }
                 body
             }
-            Wire::OpenAi | Wire::Local => {
+            Wire::OpenAi | Wire::Compat(_) => {
                 let mut all = vec![json!({"role": "system", "content": system})];
                 all.extend(messages.iter().cloned());
                 let mut body = json!({"model": model, "messages": all, "stream": true, "stream_options": {"include_usage": true}});
@@ -186,7 +202,7 @@ impl ApiNativeRunner {
                     Wire::OpenAi => crate::assistant_openai_api::post(&url, key.as_deref().unwrap_or_default(), &body, left, &flag)?,
                     Wire::Deepseek => crate::assistant_deepseek::send_request(&url, key.as_deref().unwrap_or_default(), &body, left, "text/event-stream")?,
                     // No key, so no `Authorization` header: a local server is never handed a credential.
-                    Wire::Local => crate::assistant_openai_api::post_with(&url, None, &body, left, &flag, wire.failer())?,
+                    Wire::Compat(_) => crate::assistant_openai_api::post_with(&url, key.as_deref(), &body, left, &flag, wire.failer())?,
                 };
                 let mut parser = stream::parser(wire);
                 stream::read(response.into_reader(), wire, &alive, &mut *parser, &mut |text| tx.send(Update::Text(text.to_owned())).map_err(|_| wire.fail("cancelled")))?;
@@ -296,7 +312,7 @@ impl NativeRunner for ApiNativeRunner {
             else { Ok(()) }
         };
         check()?;
-        let key = if wire == Wire::Local { None } else { Some(self.key().ok_or_else(|| wire.fail("no_key"))?) };
+        let key = if wire.keyless() { None } else { Some(self.key().ok_or_else(|| wire.fail("no_key"))?) };
         // What the engine chose for this turn, held to the same table the provider checks: an unknown effort never reaches the request.
         let model = req.model.map(|m| models::canonical(wire.engine(), m)).filter(|m| valid_model(m)).unwrap_or(&self.model);
         let effort = req.effort.and_then(|e| models::find_effort(wire.engine(), model, e)).or(self.effort.as_deref());

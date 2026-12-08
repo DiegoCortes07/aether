@@ -145,6 +145,8 @@ type Answer = (String, Usage);
 enum Update { Delta(String), Done(Result<Answer, AssistantError>) }
 
 pub(crate) fn fail(code: &'static str) -> AssistantError {
+    // OpenAI itself answers a missing credit with 429; a 402 keeps reading as the unusable answer it always was.
+    let code = if code == "payment_required" { "invalid" } else { code };
     AssistantError::new(code, match code {
         "cancelled" => "Cancelado",
         "no_key" => "No hay una clave para la API de OpenAI",
@@ -212,6 +214,7 @@ pub(crate) fn post_with(endpoint: &str, key: Option<&str>, body: &str, timeout: 
         401 | 403 => "unauthorized",
         429 if reason == "insufficient_quota" => "no_balance",
         429 => "rate_limited",
+        402 => "payment_required",
         404 => "no_model",
         400 if reason == "model_not_found" => "no_model",
         400 => "rejected",

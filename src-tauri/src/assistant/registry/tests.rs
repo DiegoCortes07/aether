@@ -155,3 +155,61 @@ fn the_local_row_is_keyless_unpriced_native_small_context_and_never_a_key_target
     assert_eq!(models::default_model("local"), None);
     assert!(names("local").is_empty() && models::efforts_for("local", "qwen3:4b").is_empty());
 }
+
+// ---- compat rows (odd/tasks/compat-provider.md D2-D4) ----
+
+#[test]
+fn every_fixed_endpoint_is_https_and_not_loopback_and_every_loopback_row_is_keyless() {
+    use crate::assistant::registry::{self, CompatKey, Endpoint};
+    let mut compat_rows = 0;
+    for row in registry::ENGINES.iter() {
+        let Some(compat) = row.compat else { continue };
+        compat_rows += 1;
+        assert_eq!(row.api, Some(Engine::Compat(row.id)), "{}: addressed by its own id", row.id);
+        match compat.endpoint {
+            Endpoint::Fixed(url) => {
+                let rest = url.strip_prefix("https://").unwrap_or_else(|| panic!("{}: not https: {url}", row.id));
+                let host = rest.split(['/', ':']).next().unwrap().to_ascii_lowercase();
+                assert!(!host.is_empty() && host != "localhost" && !host.starts_with("127.") && host != "[::1]" && host != "0.0.0.0" && !host.ends_with(".local"), "{}: loopback host {host}", row.id);
+                assert!(url.ends_with("/chat/completions") && !url.contains(['?', '#', '@', ' ']), "{}: {url}", row.id);
+                assert!(matches!(compat.key, CompatKey::Store { .. }), "{}: a fixed endpoint is a keyed one", row.id);
+            }
+            Endpoint::Loopback { .. } => assert_eq!(compat.key, CompatKey::None, "{}: a loopback row never has a key", row.id),
+        }
+        match compat.key {
+            CompatKey::Store { account, .. } => {
+                assert!(row.key_env.is_some() && !row.key_aliases.is_empty() && account.ends_with("-api-key"), "{}: a keyed row names its variable, alias and account", row.id);
+            }
+            CompatKey::None => assert!(row.key_env.is_none() && row.key_aliases.is_empty(), "{}: a keyless row has no variable and no /key", row.id),
+        }
+        assert_eq!(row.kind, registry::Kind::Api, "{}", row.id);
+    }
+    assert!(compat_rows >= 1, "`local` is one");
+    let from_table: Vec<Engine> = registry::ENGINES.iter().filter_map(|e| e.api).collect();
+    assert_eq!(crate::assistant::api::ENGINES.to_vec(), from_table, "the boot list is every API row in table order");
+    assert_eq!(&from_table[..2], [Engine::Anthropic, Engine::OpenAi], "anthropic-api and openai-api come first");
+}
+
+#[test]
+fn a_keyed_compat_engine_is_addressed_by_its_row_for_keys_models_and_configuration() {
+    use crate::assistant::registry::{self, compat_engine};
+    use crate::assistant::Provider;
+    static ROW: registry::EngineInfo = compat_engine!("testcompat", "TestCloud", "https://api.testcloud.example/v1/chat/completions", "testcompat-api-key", "TESTCOMPAT_API_KEY", "AETHER_TESTCOMPAT_MODEL");
+    registry::register_for_test(&ROW);
+    let engine = Engine::from_id("testcompat").unwrap();
+    assert_eq!(engine, Engine::Compat("testcompat"));
+    assert_eq!(engine.id(), "testcompat");
+    assert!(engine.keyed());
+    assert_eq!((engine.key_account(), engine.key_env(), engine.model_env(), engine.audit_kind()), (Some("testcompat-api-key"), Some("TESTCOMPAT_API_KEY"), "AETHER_TESTCOMPAT_MODEL", Some("testcompat_key")));
+    assert_eq!(engine.key_required(), Some("Sin API key de TestCloud. Usa /key testcompat o /setup."));
+    assert_eq!(engine.model_required(), "Configura el modelo de TestCloud con /model <nombre> o AETHER_TESTCOMPAT_MODEL.");
+    assert_eq!((engine.default_model(), engine.refusal()), ("", None));
+    assert!(engine.os_key_store().is_some());
+    assert_eq!(crate::setup::auth::env_name("testcompat"), Some("TESTCOMPAT_API_KEY"));
+    // Configured from a reader: the key and the model come from the row's variables, and nothing else is read.
+    let read = |name: &str| match name { "TESTCOMPAT_API_KEY" => Some("k".to_owned()), "AETHER_TESTCOMPAT_MODEL" => Some(" vendor/m:free ".to_owned()), _ => None };
+    let provider = engine.configure(read).unwrap();
+    assert_eq!((provider.name(), provider.model(), provider.readiness()), ("testcompat", "vendor/m:free".to_owned(), Ok(())));
+    let no_key = engine.configure(|name| (name == "AETHER_TESTCOMPAT_MODEL").then(|| "m".to_owned())).unwrap();
+    assert_eq!(no_key.readiness(), Err("Sin API key de TestCloud. Usa /key testcompat o /setup.".to_owned()));
+}

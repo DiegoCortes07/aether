@@ -1,5 +1,6 @@
 use super::*;
 use crate::assistant::{AssistantError, Limits, Provider, ProviderReply};
+use crate::assistant::native_api::Wire;
 use serde_json::{json, Value};
 use std::sync::{atomic::AtomicBool, Arc};
 use std::time::Duration;

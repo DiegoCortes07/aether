@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use tiny_http::{Header, Response, Server};
 
 const KEY: &str = "synthetic-key-do-not-echo";
-fn model(wire: Wire) -> &'static str { match wire { Wire::Anthropic => "claude-sonnet-5-5", Wire::OpenAi => "gpt-6.1-sol", Wire::Deepseek => "deepseek-flash", Wire::Local => "qwen3:4b" } }
+fn model(wire: Wire) -> &'static str { match wire { Wire::Anthropic => "claude-sonnet-5-5", Wire::OpenAi => "gpt-6.1-sol", Wire::Deepseek => "deepseek-flash", Wire::Compat(_) => "qwen3:4b" } }
 const SECRET_BODY: &str = "BODY-SECRET-TEXT";
 const WIRES: [Wire; 3] = [Wire::Anthropic, Wire::OpenAi, Wire::Deepseek];
 
@@ -281,6 +281,56 @@ fn local_http_errors_are_the_local_servers_fixed_wording_and_no_key_is_needed() 
     assert_eq!(mock.requests().len(), 1);
 }
 
+// ---- a keyed compat wire: the key, the plain body, the row's own wording ----
+
+static KEYED_ROW: crate::assistant::registry::EngineInfo = crate::assistant::registry::compat_engine!("testcompat", "TestCloud", "https://api.testcloud.example/v1/chat/completions", "testcompat-api-key", "TESTCOMPAT_API_KEY", "AETHER_TESTCOMPAT_MODEL");
+
+fn keyed_wire() -> Wire {
+    crate::assistant::registry::register_for_test(&KEYED_ROW);
+    Wire::Compat("testcompat")
+}
+
+#[test]
+fn a_keyed_compat_wire_runs_a_tool_round_trip_with_its_key_and_the_plain_body() {
+    let wire = keyed_wire();
+    let r = run(wire, vec![ok(calls(wire, "", "call_1", "echo", &["{\"msg\":", "\"hola\"}"], 10, 3)), ok(says(wire, "Listo.", 20, 4))], Setup { effort: Some("high"), ..setup() });
+    let answer = r.result.as_ref().unwrap_or_else(|e| panic!("{} {}", e.code, e.message));
+    assert_eq!(answer.text, "Listo.");
+    assert_eq!(r.tool_calls, [("echo".to_owned(), json!({"msg":"hola"}))], "the call went through the bridge");
+    assert!(r.key_ok, "every request carried `Authorization: Bearer <key>`");
+    assert_eq!(r.requests.len(), 2);
+    for request in &r.requests {
+        let keys: Vec<_> = request.as_object().unwrap().keys().map(String::as_str).collect();
+        for banned in ["max_completion_tokens", "max_tokens", "reasoning_effort", "reasoning"] { assert!(!keys.contains(&banned), "{banned}"); }
+        assert_eq!((request["stream"].clone(), request["stream_options"].clone(), request["model"].clone()), (json!(true), json!({"include_usage":true}), json!("qwen3:4b")));
+    }
+    assert_eq!(r.requests[1]["messages"][3], json!({"role":"tool","tool_call_id":"call_1","content":"eco: {\"msg\":\"hola\"}"}));
+}
+
+#[test]
+fn a_keyed_compat_wire_without_a_key_sends_nothing_and_says_which_key_is_missing() {
+    let wire = keyed_wire();
+    let bridge = Bridge::start(Arc::new(AtomicBool::new(false)), false);
+    let mock = Mock::new(wire, vec![ok(says(wire, "ok", 1, 1))]);
+    let req = NativeRequest { system: "S", prompt: "P", mcp_config: bridge.config(), max_turns: 20, wall_clock: Duration::from_secs(5), model: None, effort: None };
+    let keyless = ApiNativeRunner::new(wire, Arc::new(|| None), &mock.url, model(wire), None);
+    let error = keyless.run_native(&req, &AtomicBool::new(false), &|_| {}).err().expect("a keyed run without a key fails");
+    assert_eq!((error.code, error.message.as_str()), ("no_key", "Sin API key de TestCloud. Usa /key testcompat o /setup."));
+    assert!(mock.requests().is_empty());
+}
+
+#[test]
+fn keyed_compat_http_errors_are_the_rows_fixed_wording() {
+    let wire = keyed_wire();
+    for (status, want) in [(401, "unauthorized"), (402, "no_balance"), (404, "no_model"), (429, "rate_limited"), (500, "server")] {
+        let body = json!({"error":{"message":SECRET_BODY}}).to_string();
+        let r = run(wire, vec![Step { status, body, delay: Duration::ZERO }], setup());
+        let err = r.result.err().unwrap();
+        assert_eq!((err.code, err.message.clone()), (want, crate::assistant_compat::fail("TestCloud", "testcompat", want).message), "{status}");
+        assert!(err.message.contains("TestCloud") && !err.message.contains(SECRET_BODY), "{status}");
+    }
+}
+
 // ---- (b) fail closed ----
 
 #[test]
@@ -477,7 +527,7 @@ fn expected(wire: Wire, status: u16, code: &'static str) -> AssistantError {
         Wire::Anthropic => crate::assistant_anthropic_api::fail(code),
         Wire::OpenAi => crate::assistant_openai_api::fail(code),
         Wire::Deepseek => crate::assistant_deepseek::status_error(status),
-        Wire::Local => crate::assistant_local::fail(code),
+        Wire::Compat(_) => crate::assistant_local::fail(code),
     }
 }
 

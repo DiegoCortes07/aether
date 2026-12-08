@@ -1488,7 +1488,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     }
 
     /// Submit of the secret entry: checks the format, writes through the credential store and audits it
-    /// (`deepseek_key` / `anthropic_key` / `openai_key`, payload `set`, never the key or its length): `pending` before,
+    /// (`deepseek_key` / `anthropic_key` / `openai_key` / `<id>_key` of a compat engine, payload `set`, never the key or its length): `pending` before,
     /// `ok` or `error` after. The note says what happened in the same redraw and success is shown only after the write.
     /// The buffer is wiped before returning.
     pub(in crate::tui) fn set_api_key(&mut self, target: crate::tui::keys::SecretTarget, mut secret: Secret) -> bool {
@@ -1512,6 +1512,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             SecretTarget::DeepSeek => (KEY_ACTION, "DeepSeek"),
             SecretTarget::Anthropic => (crate::assistant::api::Engine::Anthropic.audit_kind().expect("a keyed engine"), "Anthropic"),
             SecretTarget::OpenAi => (crate::assistant::api::Engine::OpenAi.audit_kind().expect("a keyed engine"), "OpenAI"),
+            SecretTarget::Compat(id) => (crate::assistant::api::Engine::Compat(id).audit_kind().expect("a keyed engine"), target.label()),
         };
         if target == SecretTarget::DeepSeek && self.keys.is_none() {
             return (NO_KEY_CHAT.to_owned(), false);
@@ -1530,6 +1531,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                 SecretTarget::DeepSeek => self.keys.as_ref().ok_or_else(|| KEY_NOT_SAVED.to_owned())?.set_key(&validated).map_err(key_not_saved),
                 SecretTarget::Anthropic => api_store(crate::assistant::api::Engine::Anthropic).set(&validated).map_err(key_not_saved),
                 SecretTarget::OpenAi => api_store(crate::assistant::api::Engine::OpenAi).set(&validated).map_err(key_not_saved),
+                SecretTarget::Compat(id) => api_store(crate::assistant::api::Engine::Compat(id)).set(&validated).map_err(key_not_saved),
             });
         let closed = memory.audit_update_status(&id, if outcome.is_ok() { "ok" } else { "error" });
         match (outcome, closed) {

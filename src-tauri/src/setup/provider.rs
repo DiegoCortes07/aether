@@ -51,10 +51,10 @@ fn deepseek_ready(env: &Env) -> bool {
     EnvFallback::new(Shared((env.keys)("deepseek")), move |name| var(name)).get().ok().flatten().is_some()
 }
 
-/// `local` as the process environment configures it: a valid loopback address (unset is Ollama's default) and a model name.
-fn local_ready(env: &Env) -> bool {
-    let var = |name: &str| (env.var)(name);
-    crate::assistant_local::LocalProvider::new(var(crate::assistant_local::URL_ENV).as_deref(), var(crate::assistant_local::MODEL_ENV).as_deref().map(str::trim)).readiness().is_ok()
+/// A keyless compat engine (`local`) as the process environment configures it: a valid loopback address (unset is the row's default) and a model name.
+fn keyless_ready(api: api::Engine, env: &Env) -> bool {
+    let var = env.var.clone();
+    api.configure(move |name| var(name)).is_ok_and(|p| p.readiness().is_ok())
 }
 
 fn api_ready(engine: &str, env: &Env) -> bool {
@@ -64,11 +64,11 @@ fn api_ready(engine: &str, env: &Env) -> bool {
 }
 
 pub(crate) fn status(engine: &str, env: &Env) -> Status {
-    match engine {
-        "deepseek" => if deepseek_ready(env) { Status::Ready } else { Status::NeedsKey },
+    match (engine, api::Engine::from_id(engine)) {
+        ("deepseek", _) => if deepseek_ready(env) { Status::Ready } else { Status::NeedsKey },
         // Keyless: ready when its address is valid and a model is configured, else it needs setting up (never «necesita clave»).
-        "local" => if local_ready(env) { Status::Ready } else { Status::NotConfigured },
-        e if api::Engine::from_id(e).is_some() => if api_ready(e, env) { Status::Ready } else { Status::NeedsKey },
+        (_, Some(api)) if !api.keyed() => if keyless_ready(api, env) { Status::Ready } else { Status::NotConfigured },
+        (e, Some(_)) => if api_ready(e, env) { Status::Ready } else { Status::NeedsKey },
         _ => {
             let table = engine::capabilities_for(Some(deepseek_ready(env)), &env.host);
             let Some(row) = table.iter().find(|c| c.engine == engine) else { return Status::Missing };
