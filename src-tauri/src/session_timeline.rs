@@ -31,7 +31,7 @@ const REASONING_CHARS: usize = 2000;
 
 /// Which harness wrote the records.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Format { Claude, Codex, Pi }
+pub enum Format { Claude, Codex, Pi, Agy }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum View {
@@ -628,6 +628,62 @@ impl Builder {
             _ => {}
         }
     }
+
+    /// Antigravity CLI JSONL transcript records (`brain/<conv>/.system_generated/logs/transcript.jsonl`).
+    fn agy(&mut self, raw: &Value) {
+        let ts = raw["created_at"].as_str().or_else(|| raw["timestamp"].as_str()).and_then(parse_iso_ms);
+        let status = raw["status"].as_str();
+        if status.is_some_and(|s| !matches!(s, "DONE" | "ERROR")) { return; }
+        match (raw["source"].as_str(), raw["type"].as_str()) {
+            (Some("USER_EXPLICIT"), Some("USER_INPUT")) => {
+                let text = raw["content"].as_str().unwrap_or_default();
+                let inner = inside(text, "USER_REQUEST").unwrap_or(text);
+                self.prompt(ts, inner);
+            }
+            (Some("MODEL"), Some("PLANNER_RESPONSE")) => {
+                if let Some(thought) = raw["thinking"].as_str().or_else(|| raw["reasoning"].as_str()) {
+                    self.reasoning(ts, thought);
+                }
+                for tool in raw["tool_calls"].as_array().into_iter().flatten() {
+                    let raw_name = tool["name"].as_str().unwrap_or("tool");
+                    let name = raw_name.strip_prefix("default_api:").unwrap_or(raw_name);
+                    let args = &tool["args"];
+                    match name {
+                        "run_command" => self.command(ts, None, args["CommandLine"].as_str().unwrap_or_default(), args["Cwd"].as_str()),
+                        "edit_file" | "write_file" | "replace_file_content" | "multi_replace_file_content" | "write_to_file" => {
+                            match args["Path"].as_str().or_else(|| args["TargetFile"].as_str()) {
+                                Some(path) => self.edit(ts, None, name, path, &edit_body(args)),
+                                None => self.tool(ts, None, name, args),
+                            }
+                        }
+                        "invoke_subagent" => self.tool(ts, None, "Agent", args),
+                        other => self.tool(ts, None, other, args),
+                    }
+                }
+                if let Some(text) = raw["content"].as_str() {
+                    self.say(ts, text);
+                }
+            }
+            (Some("MODEL"), Some("GENERIC")) => {
+                let text = raw["content"].as_str().unwrap_or_default();
+                let failed = status == Some("ERROR");
+                if !text.trim().is_empty() || failed {
+                    self.result(ts, None, text, failed);
+                }
+            }
+            (Some("SYSTEM"), Some("SYSTEM_MESSAGE")) => {
+                let text = raw["content"].as_str().unwrap_or_default();
+                if !text.trim().is_empty() {
+                    self.notice(ts, one_line(text, LINE_CHARS), text);
+                }
+            }
+            _ => match raw["role"].as_str() {
+                Some("user") => if let Some(text) = raw["content"].as_str() { self.prompt(ts, text); },
+                Some("assistant") => if let Some(text) = raw["content"].as_str() { self.say(ts, text); },
+                _ => {}
+            },
+        }
+    }
     /// One edit per file a patch names.
     fn patch(&mut self, ts: Option<u64>, id: Option<&str>, patch: &str) {
         let files: Vec<&str> = patch.lines().filter_map(|l| ["*** Update File: ", "*** Add File: ", "*** Delete File: "].iter().find_map(|p| l.strip_prefix(p))).map(str::trim).collect();
@@ -678,7 +734,7 @@ impl Timeline {
         if let Some(cwd) = start_cwd { b.enter(cwd); }
         for line in filtered.lines() {
             let Ok(raw) = serde_json::from_str::<Value>(line) else { continue };
-            match format { Format::Claude => b.claude(&raw), Format::Codex => b.codex(&raw), Format::Pi => b.pi(&raw) }
+            match format { Format::Claude => b.claude(&raw), Format::Codex => b.codex(&raw), Format::Pi => b.pi(&raw), Format::Agy => b.agy(&raw) }
         }
         b.finish()
     }

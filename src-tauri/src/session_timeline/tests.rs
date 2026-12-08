@@ -440,3 +440,27 @@ fn a_file_history_lists_its_edits_in_order_with_the_change_and_the_words_before_
     let small = small["content"].as_str().unwrap();
     assert!(small.contains("function collides(matrix, x, y)") && !small.contains("const ROWS = 20;") && small.contains("game.js"), "{small}");
 }
+
+#[test]
+fn agy_transcript_builds_a_navigable_timeline_with_prompts_tools_and_report() {
+    let t = Timeline::parse(Format::Agy, &jsonl(&[
+        json!({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "created_at": "2026-12-08T16:13:00Z", "content": "<USER_REQUEST>Investiga /live visual</USER_REQUEST>"}),
+        json!({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-08T16:14:00Z", "tool_calls": [
+            {"name": "default_api:write_file", "args": {"Path": "C:/Users/d/Aether/docs/aether-live-visual-proposals.md", "Content": "# Propuestas\nFase 1"}},
+            {"name": "default_api:run_command", "args": {"CommandLine": "cargo test --lib live_test", "Cwd": "C:/Users/d/Aether"}},
+            {"name": "default_api:invoke_subagent", "args": {"Role": "Live Explorer", "Prompt": "Revisa live_test"}}
+        ]}),
+        json!({"step_index": 2, "source": "MODEL", "type": "GENERIC", "status": "DONE", "created_at": "2026-12-08T16:15:00Z", "content": "test result: ok. 12 passed; 0 failed"}),
+        json!({"step_index": 3, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-08T16:16:00Z", "content": "Informe listo en docs/aether-live-visual-proposals.md con 3 fases."}),
+    ]), None);
+    let idx = t.page(&Request::default());
+    assert_eq!(idx["state"], "available");
+    let rows = rows(&idx).join("\n");
+    assert!(rows.contains("prompt") && rows.contains("Investiga /live visual"), "{rows}");
+    assert!(rows.contains("edit") && rows.contains("aether-live-visual-proposals.md"), "{rows}");
+    assert!(rows.contains("test") && rows.contains("cargo test --lib live_test"), "{rows}");
+    assert!(rows.contains("agent"), "{rows}");
+    assert!(rows.contains("report") && rows.contains("Informe listo"), "{rows}");
+    let tail = t.page(&Request { view: View::Text, tail: true, ..Request::default() });
+    assert!(tail["content"].as_str().unwrap().contains("Informe listo en docs/aether-live-visual-proposals.md"));
+}

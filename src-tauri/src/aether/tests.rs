@@ -6646,16 +6646,36 @@ fn u4_a_source_without_timeline_is_refused_as_unsupported_not_as_missing() {
     u1_script(&r, calls, "Listo.");
     let reply = r.aether.say("¿por qué lo hizo agy?").unwrap().reply;
     let results = r.prompts()[1].clone();
-    assert_eq!(results.matches(r#""reason":"unsupported_capability""#).count(), 2, "{results}");
-    assert_eq!(results.matches(r#""state":"refused""#).count(), 2, "{results}");
-    assert!(reply.contains("Historial de sesión (Antigravity, rechazada): capacidad no soportada en esta fuente (sin timeline)"), "{reply}");
+    // OpenCode still has no timeline (`unsupported_capability`), while Antigravity (`agy`) now supports timeline navigation.
+    assert_eq!(results.matches(r#""reason":"unsupported_capability""#).count(), 1, "{results}");
+    assert_eq!(results.matches(r#""state":"refused""#).count(), 1, "{results}");
+    assert!(!reply.contains("Historial de sesión (Antigravity, rechazada): capacidad no soportada"), "{reply}");
     assert!(reply.contains("Historial de sesión (OpenCode, rechazada): capacidad no soportada en esta fuente (sin timeline)"), "{reply}");
     assert!(reply.contains("Historial de sesión (Claude, no disponible): sin página consultada"), "unavailable stays its own state: {reply}");
     assert!(!reply.contains("session_read") && !reply.contains("native-root") && !reply.contains("ses_one") && !reply.contains("no-such-session"), "{reply}");
-    // The legacy error text of the session reader is unchanged (a direct caller still gets the error).
-    let err = r.aether.session_tool(&Call { tool: "session_read".into(), args: serde_json::json!({"source":"agy","sessionId":"native-root","view":"index"}) }).unwrap_err();
+    // OpenCode still returns the unsupported-source error directly; Antigravity now returns a timeline page.
+    let err = r.aether.session_tool(&Call { tool: "session_read".into(), args: serde_json::json!({"source":"opencode","sessionId":"ses_one","view":"index"}) }).unwrap_err();
     assert!(err.starts_with("unsupported source argument"), "{err}");
+    let agy_idx = r.aether.session_tool(&Call { tool: "session_read".into(), args: serde_json::json!({"source":"agy","sessionId":"native-root","view":"index"}) }).unwrap();
+    assert!(agy_idx.contains(r#""view":"index""#), "{agy_idx}");
     u1_passive(&r);
+}
+
+#[test]
+fn resolve_code_target_matches_natural_language_worktree_slug_and_allows_fleet_overview_reads() {
+    let main = PathBuf::from(r"C:\Users\diego\Aether");
+    let visual = PathBuf::from(r"C:\Users\diego\Aether-worktrees\pruebas-visuales-live");
+    let rail = PathBuf::from(r"C:\Users\diego\Aether-worktrees\riel-izquierdo-cristalino");
+    let recognized = vec![main.clone(), visual.clone(), rail.clone()];
+    // Natural-language phrase «pruebas visuales» resolves uniquely to «pruebas-visuales-live».
+    let got = resolve_code_target("el documento de pruebas visuales, que dice?", &recognized, &[], &[], None, None);
+    assert_eq!(got, CodeTarget::Resolved { target: visual.clone(), via: Via::User, actor: None });
+    // Fleet overview («resúmeme qué hicieron todos los agentes») allows read_file across recognized worktrees.
+    let fleet = resolve_code_target("resumeme, que hicieron todos los agentes?", &recognized, &[], &[], None, None);
+    assert!(matches!(fleet, CodeTarget::Ambiguous { reason: "fleet_overview", .. }), "{fleet:?}");
+    let turn = TurnTarget { target: fleet, recognized: recognized.clone(), roots: vec![] };
+    let call = Call { tool: "read_file".into(), args: serde_json::json!({"folder": visual.to_string_lossy(), "path": "docs/aether-live-visual-proposals.md"}) };
+    assert!(turn.refusal(&call).is_none(), "fleet overview must allow reading any recognized worktree");
 }
 
 /// U5: a provider that answers a fixed list of steps (a reply, or the code of the error it fails with) and remembers every prompt.

@@ -445,7 +445,7 @@ impl NativeTranscriptStore {
         let format = match source {
             NativeSource::Claude => Format::Claude,
             NativeSource::Codex => Format::Codex,
-            NativeSource::Agy => return Err(NO_TIMELINE.into()),
+            NativeSource::Agy => Format::Agy,
         };
         if !safe_id(session_id) { return Err("invalid session id or page size".into()); }
         if let Some(actor) = actor_id { if source != NativeSource::Claude || !safe_id(actor) { return Err("invalid actor id".into()); } }
