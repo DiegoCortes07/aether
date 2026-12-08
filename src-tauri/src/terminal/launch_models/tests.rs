@@ -34,3 +34,59 @@ fn gentle_shell_catalog_includes_antigravity_bridge_gemini_and_hybrid_provider_m
 fn unsupported_catalogs_are_unavailable_not_an_empty_verified_list() {
     for program in ["opencode", "deepseek"] { assert!(for_program(program).is_none()); }
 }
+
+fn found(id: &str, efforts: Option<&[&str]>) -> crate::assistant::discovery::Found {
+    crate::assistant::discovery::Found {
+        id: id.into(),
+        display: None,
+        efforts: efforts.map(|e| e.iter().map(|s| (*s).to_owned()).collect()),
+        default_effort: None,
+    }
+}
+
+#[test]
+fn gentle_shell_lists_what_the_source_lists_seed_first_and_drops_what_it_no_longer_has() {
+    use crate::assistant::discovery::{inject, Source};
+    let _guard = inject(Source::GentleShell, vec![
+        found("antigravity/gemini-5-xenon", None),
+        found("antigravity/gemini-4-neon", None),
+        found("antigravity/gemini-pro-orchestrator", Some(&["off"])),
+    ]);
+    let actual = for_program("gentle-shell").unwrap();
+    let ids: Vec<&str> = actual.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(ids, ["antigravity/gemini-4-neon", "antigravity/gemini-5-xenon", "antigravity/gemini-pro-orchestrator"]);
+    assert_eq!(actual[0].efforts.as_deref(), Some(GENTLE_THINKING));
+    assert_eq!(actual[1].efforts.as_deref(), Some(GENTLE_THINKING));
+    assert_eq!(actual[2].efforts.as_deref(), Some(&["off"][..]));
+    assert_eq!(gentle_shell_names(), ids);
+    assert_eq!(gentle_shell_efforts_for("antigravity/gemini-pro-orchestrator"), ["off"]);
+    assert_eq!(gentle_shell_efforts_for("antigravity/gemini-5-xenon"), GENTLE_THINKING);
+}
+
+#[test]
+fn gentle_shell_without_a_source_list_is_the_seed() {
+    let actual = for_program("gentle-shell").unwrap();
+    assert_eq!(actual.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), GENTLE_SHELL_MODELS);
+    assert_eq!(gentle_shell_names(), GENTLE_SHELL_MODELS);
+    assert!(actual.iter().all(|c| c.efforts.as_deref() == Some(GENTLE_THINKING)));
+}
+
+#[test]
+fn opencode_lists_the_source_models_with_unknown_efforts() {
+    use crate::assistant::discovery::{inject, Source};
+    let _guard = inject(Source::OpenCode, vec![found("anthropic/claude-x", None), found("openai/gpt-y", None)]);
+    let actual = for_program("opencode").expect("opencode catalog from its source");
+    assert_eq!(actual.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["anthropic/claude-x", "openai/gpt-y"]);
+    assert!(actual.iter().all(|c| c.efforts.is_none()));
+}
+
+#[test]
+fn a_new_codex_or_claude_model_reaches_the_launch_selector() {
+    use crate::assistant::discovery::{inject, Source};
+    let _codex = inject(Source::Codex, vec![found("gpt-9-nova", Some(&["low", "high"]))]);
+    let _claude = inject(Source::Claude, vec![found("claude-opus-9-1", None)]);
+    let codex = for_program("codex").unwrap();
+    let nova = codex.iter().find(|c| c.id == "gpt-9-nova").expect("new codex model");
+    assert_eq!(nova.efforts.as_deref(), Some(&["low", "high"][..]));
+    assert!(for_program("claude").unwrap().iter().any(|c| c.id == "claude-opus-9-1"));
+}

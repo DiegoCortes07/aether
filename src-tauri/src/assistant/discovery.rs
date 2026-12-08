@@ -67,6 +67,8 @@ pub(crate) struct Found {
 pub(crate) const FILE_TTL: Duration = Duration::from_secs(5 * 60);
 pub(crate) const COMMAND_TTL: Duration = Duration::from_secs(12 * 60 * 60);
 pub(crate) const RETRY_AFTER: Duration = Duration::from_secs(30 * 60);
+// Only the real machine path uses it; tests read no real catalog.
+#[cfg_attr(test, allow(dead_code))]
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
 /// A bigger file or output is not a catalog.
 const MAX_BYTES: u64 = 4 * 1024 * 1024;
@@ -276,19 +278,27 @@ fn read_capped(path: &Path) -> Option<String> {
     std::fs::read_to_string(path).ok()
 }
 
+// Only the real machine path uses it; tests read no real catalog.
+#[cfg_attr(test, allow(dead_code))]
 fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
 }
 
+// Only the real machine path uses it; tests read no real catalog.
+#[cfg_attr(test, allow(dead_code))]
 fn home() -> Option<PathBuf> {
     env("USERPROFILE").or_else(|| env("HOME")).map(PathBuf::from).filter(|p| p.is_absolute())
 }
 
+// Only the real machine path uses it; tests read no real catalog.
+#[cfg_attr(test, allow(dead_code))]
 fn config_dir(variable: &str, folder: &str) -> Option<PathBuf> {
     env(variable).map(PathBuf::from).filter(|p| p.is_absolute()).or_else(|| Some(home()?.join(folder)))
 }
 
 /// The newest `*-cc.json` (not `*.badges.json`) in Claude Code's model-catalog folder.
+// Only the real machine path uses it; tests read no real catalog.
+#[cfg_attr(test, allow(dead_code))]
 fn newest_claude_catalog(dir: &Path) -> Option<PathBuf> {
     std::fs::read_dir(dir).ok()?
         .filter_map(Result::ok)
@@ -300,6 +310,8 @@ fn newest_claude_catalog(dir: &Path) -> Option<PathBuf> {
 
 /// Runs `argv` with no window, no input and no error output, and returns what it printed if it exited well within
 /// `COMMAND_TIMEOUT`; a program that takes longer is killed with what it started.
+// Only the real machine path uses it; tests read no real catalog.
+#[cfg_attr(test, allow(dead_code))]
 fn run_quietly(argv: &[OsString]) -> Option<String> {
     use std::io::Read;
     use std::process::{Command, Stdio};
@@ -334,6 +346,8 @@ fn run_quietly(argv: &[OsString]) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
+// Only the real machine path uses it; tests read no real catalog.
+#[cfg_attr(test, allow(dead_code))]
 fn kill_tree(child: &mut std::process::Child) {
     #[cfg(windows)]
     {
@@ -345,6 +359,8 @@ fn kill_tree(child: &mut std::process::Child) {
 }
 
 /// Reads `source` on this machine.
+// Only the real machine path uses it; tests read no real catalog.
+#[cfg_attr(test, allow(dead_code))]
 fn fetch_real(source: Source) -> Option<Vec<Found>> {
     use crate::terminal::protocol;
     let lookup = |name: &str| std::env::var(name).ok();
@@ -361,6 +377,8 @@ fn fetch_real(source: Source) -> Option<Vec<Found>> {
 }
 
 /// `model-catalog` under AETHER's state folder (`%LOCALAPPDATA%\agent-radar`, the XDG cache folder elsewhere).
+// Only the real machine path uses it; tests read no real catalog.
+#[cfg_attr(test, allow(dead_code))]
 fn copy_dir() -> Option<PathBuf> {
     #[cfg(windows)]
     let root = crate::platform_paths::windows_state_dir(std::env::var_os("LOCALAPPDATA"));

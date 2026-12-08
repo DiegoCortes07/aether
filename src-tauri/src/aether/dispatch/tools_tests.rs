@@ -3449,3 +3449,13 @@ fn the_screen_reads_back_what_aether_sent_an_agent_its_handoff_else_its_task() {
     r.aether.stop_all();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn recommend_agent_lists_a_gentle_shell_model_the_source_just_added() {
+    use crate::assistant::discovery::{inject, Found, Source};
+    let _guard = inject(Source::GentleShell, vec![Found { id: "antigravity/gemini-5-xenon".into(), display: None, efforts: None, default_effort: None }]);
+    let r = rig();
+    let review: serde_json::Value = serde_json::from_str(&result(r.aether.run_tool(&Call { tool: "recommend_agent".into(), args: serde_json::json!({"task": "revisa el diff de esta rama"}) }, 4_000))).unwrap();
+    assert_eq!(review["program"], "gentle-shell", "{review}");
+    assert!(review["validModels"].as_array().unwrap().iter().any(|m| m == "antigravity/gemini-5-xenon"), "{review}");
+}

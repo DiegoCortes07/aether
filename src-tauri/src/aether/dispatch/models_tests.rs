@@ -292,3 +292,24 @@ fn the_providers_of_a_profile_are_read_from_the_models_of_its_roles_and_never_fr
     assert_eq!(observed_providers(&saved("cheap", Some("OpenRouter/beam-free"), Some("opencode/beam-free")), &[]), ["openrouter", "opencode"]);
     assert_eq!(observed_providers(&saved("bare", Some("gpt-6.2-sol"), Some("claude-opus-5-5")), &models(&["gemini-4-neon", "mystery", "/x", " "])), ["codex", "claude", "agy"]);
 }
+
+#[test]
+fn choices_follow_the_discovered_launch_catalogs() {
+    use super::models::choices;
+    use crate::assistant::discovery::{inject, Found, Source};
+    let found = |id: &str, efforts: Option<&[&str]>| Found { id: id.into(), display: None, efforts: efforts.map(|e| e.iter().map(|s| (*s).to_owned()).collect()), default_effort: None };
+    let _gentle = inject(Source::GentleShell, vec![found("antigravity/gemini-5-xenon", None), found("antigravity/gemini-pro-orchestrator", Some(&["off"]))]);
+    let _opencode = inject(Source::OpenCode, vec![found("anthropic/claude-x", None)]);
+    let _codex = inject(Source::Codex, vec![found("gpt-9-nova", Some(&["low", "high"]))]);
+    let _claude = inject(Source::Claude, vec![found("claude-opus-9-1", None)]);
+    let gentle = choices("gentle-shell");
+    let xenon = gentle.iter().find(|(m, _)| *m == "antigravity/gemini-5-xenon").expect("new Gentle Shell model");
+    assert!(xenon.1.contains(&"xhigh"));
+    let orchestrator = gentle.iter().find(|(m, _)| *m == "antigravity/gemini-pro-orchestrator").unwrap();
+    // `off` is not a level the launch passes (`protocol::validate_effort`), so a model without thinking offers none.
+    assert!(orchestrator.1.is_empty(), "{orchestrator:?}");
+    assert!(gentle.iter().all(|(m, _)| *m != "deepseek/deepseek-flash"), "a model the source no longer lists is not offered");
+    assert!(choices("opencode").is_empty(), "OpenCode keeps taking any safe name: no validModels");
+    assert!(choices("codex").iter().any(|(m, e)| *m == "gpt-9-nova" && e == &["low", "high"]));
+    assert!(choices("claude").iter().any(|(m, _)| *m == "claude-opus-9-1"));
+}

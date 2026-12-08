@@ -92,6 +92,7 @@ The user chooses; AETHER only suggests (ADR-02). `start_agent` and `dispatch_mis
 | `opencode` | Any safe name (`[A-Za-z0-9._:/@+-]`, 1 to 100 characters) | Refused | Not allowed |
 | `gentle-shell` | Any safe name | Any known level | A saved profile (read from `profiles.json`); its orchestrator model and thinking level apply to that terminal only, and an explicit `model` or `effort` wins over the profile's |
 
+- The catalogs are not fixed lists: what Claude Code, Codex, Antigravity, Gentle Shell and OpenCode list on this machine is read on demand (cached, with the last known list kept when a read fails), and the built-in names are the seed. A new model appears without a code change; a seed model Gentle Shell no longer lists is not offered. OpenCode's list is only offered as names (its efforts are unknown); any safe name still launches.
 - A word that only one catalog name contains ("haiku", "6.2-astra") is that model; several matches are listed, never guessed ("hydrogen" lists the four ids; "astra" lists `gpt-6.2-astra` and `gpt-6-astra`).
 - A model with no `program` picks the program that serves it: "opus" starts Claude Code, "6.2-astra" Codex, "gemini-4-hydrogen-high" Antigravity.
 - The confirmation names the program, model, effort and profile. The audit row of the start repeats them. For Gentle Shell the confirmation always says the three, against what is recommended (next section).
@@ -195,7 +196,7 @@ Both sources are the agent's own word, not proof of what a provider served.
 | Claude Code | Opus 5.5 | Opus 5.5 | Opus 5.5 | Opus 5.5 | Haiku 5.5 |
 | Codex | Astra | Astra | Terra | Luna | Luna |
 | Antigravity | Gemini 4 Neon (high) | Neon (high) | Neon (high) | Hydrogen (medium) | Hydrogen (low) |
-| OpenCode | no catalog: its configured model | | | | |
+| OpenCode | no catalog to check against: its configured model | | | | |
 | Gentle Shell | profile `opus-sonnet-deepseek` | `opus-sonnet-deepseek` | `opus-sonnet-deepseek` | `opus-deepseek-fleet` | `opus-deepseek-fleet`, then `deepseek-only` |
 
 Three more roles come from the kind of task (`dispatch/router.rs`) and its words (decisions of 2026-11-23, `docs/aether-agent-routing-decisions.md`):
@@ -231,7 +232,7 @@ A recommendation never launches anything; it is what the user reads before choos
 | `task` | The request this recommendation answers, on one line of at most 60 characters. With several requests at once, `recommend_agent` is called once per request and each answer is shown under its own task. |
 | `promptSummary` | A summary (at most 200 characters, cut at a word) of the prompt a launch would send the agent. |
 | `model`, `effort` | The suggested model and its own default effort. Suggestions only: the user's choice wins. |
-| `validModels`, `modelEfforts` | Every model the launch accepts by name, and the efforts each one accepts. Antigravity carries the effort in the model id, so its lists are empty; OpenCode has no catalog. |
+| `validModels`, `modelEfforts` | Every model the launch accepts by name, and the efforts each one accepts. Antigravity carries the effort in the model id, so its lists are empty; OpenCode is not listed here: it takes any safe name, so no model is refused. |
 | `orchestrator` | Gentle Shell only: the `profile`, `model` and `effort` of the orchestrator of the recommended profile (of the active one when none is recommended). |
 | `profiles` | Gentle Shell only: every saved profile (orchestrator, thinking, worker, active). The recommended one has `recommended: true` and a short `reason`, also given as `profileReason`. |
 
