@@ -2,7 +2,7 @@
 
 Fecha: 2026-12-07. Base leída: commit `97b6ca5`.
 
-**Estado:** propuesta. No se implementó nada.
+**Estado:** implementadas las propuestas 1 y 3 a 10 (2026-12-07). La 2, movimiento reducido, se descartó por decisión del usuario, así que las transiciones de la 10 no tienen interruptor. El diagnóstico y los bocetos describen el chat anterior a esos cambios; su aspecto actual está en `docs/aether-tui.md`.
 
 **Alcance de la evidencia:** todo sale de leer el código. No se ejecutó la TUI, no se generó la vista previa HTML y nada se probó en pantalla. Las razones de contraste se calcularon con la fórmula WCAG 2.x sobre los valores RGB del código. Los bocetos son ASCII: muestran estructura, no color.
 

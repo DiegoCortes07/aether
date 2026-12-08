@@ -1979,28 +1979,37 @@ cursor), the S13 classification, the key rules (S14) and the mouse geometry are 
 - **Quota batteries (T19b).** See «Quota panel».
 - **Radar (T19c).** Sub-agents hang under their parent's icon with `├─`, and `└─` for the last one of that parent. The
   project's active count is emerald; connectors, separators and ages are muted.
-- **AETHER chat (T19d).** The user's turn is a block with `❯ tú` and the words under the name. An answer starts with a bold
+- **AETHER chat (T19d; docs/chat-design-proposals.md).** The user's turn is a block: `❯`, the words beside it and, at the
+  right of its first row, the local time it was sent at (left out on a narrow panel). An answer starts with a bold
   lavender `✧` and its body is indented to it. S26's brief names a `✧ AETHER` label per answer; the name stays in the
   panel title alone because S25 asked that it never appear twice. The usual Markdown of an answer is drawn, not shown
-  raw: a fenced block is a darker slot behind a bar, with its language on the first row and its lines never re-flowed;
+  raw, also while the answer arrives (a `▌` follows its last word): a fenced block is a darker slot behind a bar, with its
+  language and how many lines it has on the first row and its lines never re-flowed (`↳` in the place of the bar marks a
+  row that goes on with the line before it), and the last block of the newest answer reminds of `/copy código`; a table
+  has its columns lined up, or is one record per row when they do not fit;
   `#` headings are bold in the colour of their level (lavender, cyan, emerald); `-`, `*`, `+` items get a `•` in the
   colour of their depth and a hanging indent, and `1.` / `1)` items keep their number in bold cyan; `> ` is a quote,
   italic behind a bar, and a line of `---` a faint rule; `**bold**` is bold gold and `` `code` `` a cyan chip, inline,
   and a lone mark is left as text. Inside a fenced block strings, numbers and comments are coloured, and keywords too
-  when the fence names a language (a light pass over common keywords, not a parser). Colour never changes the text. A tool is a pill and its outcome, `⚙ git diff · OK` or `· ERROR` (the
-  event carries no duration, so none is shown). A confirmation is a banner behind a `▌` bar: amber for an ordinary one,
-  ruby between two hazard rules for a dangerous one, with the exact phrase as a badge. The state is a pill beside the
-  figure (`○ en reposo` neutral, the phase of the running turn in its colour, `◆ esperando tu respuesta` amber while a
-  question waits), the footer keys are caps, and a thumb in the right margin shows where the view is when the
-  conversation does not fit.
+  when the fence names a language (a light pass over common keywords, not a parser). Colour never changes the text.
+  The tool calls of a turn are a trail joined by a fine line, `├ ✓  read_file   src/tui/chat.rs   312 ms`: the state's
+  glyph (`✓`, `✕` with «falló», `◆` with what it waits for), the name as a chip, the arguments in one column and the times
+  at the right (`840 ms`, `4,2 s`, `1 min 05 s`). Too narrow, the argument goes first, then the line, then the time. A
+  confirmation is a banner behind a `▌` bar: amber for an ordinary one, ruby between two hazard rules for a dangerous one,
+  with the exact phrase as a badge; once answered or expired it is dim. An error is a card behind a ruby bar, its first
+  line loud, and the one of the last message says that `/retry` sends it again. The state is a pill beside the figure
+  (`○ en reposo` neutral, the phase of the running turn in its colour, `◆ esperando tu respuesta` amber while a question
+  waits); with no figure the live row alone says the phase. The footer keys are caps, and a thumb in the right margin
+  shows where the view is when the conversation does not fit.
 - **Live row (a running turn).** From Enter until the turn ends, the last row of the conversation says what AETHER is
   doing: `✧ ◐ Buscando información…  12 s  ·  Ctrl+X para cancelar`. The words are the engine's own state
   (`AetherEvent::State`): escuchando → «Escuchando» (shown at once, before any event), pensando → «Pensando»,
   investigando → «Buscando información», actuando → «Ejecutando la acción», hablando → «Escribiendo la respuesta»; Ctrl+X
   turns the row into «Cancelando…». The spinner and the seconds are the panel's own clock (`Panel::animate`, one frame
-  per 100 ms, see «Animaciones»), so the row moves even when the engine is silent, and only a running turn repaints. The row stays in
+  per 100 ms, see «Animaciones»), so the row moves even when the engine is silent. The row stays in
   view while the conversation is scrolled; on a narrow panel the hint goes first, then the seconds, never the phase. The
-  tools of the turn still land above it as pills when each one ends (the engine reports a tool only once it finished).
+  tool in use is the last row of the trail, with a spinner for its state, and its finished row takes that same place.
+  While a question waits, that row counts down the time left to answer it, with a short bar beside the words.
 - **Provider modal (T19e).** A floating window: the backdrop keeps its text and loses most of its colour, the window casts
   a shadow to the right and below, wears the lavender halo and sits on the surface colour; the cursor row has a bright
   `❯` and the active background across the whole row. Outside the window only colours change, never a symbol.
@@ -2023,7 +2032,7 @@ cursor), the S13 classification, the key rules (S14) and the mouse geometry are 
   sections that fit whole are drawn; a narrow or short panel keeps the quiet line alone. Every command it names comes
   from the command table, so a renamed one is left out.
 - **Tool rows fold (2026-12-01).** Calls of the same tool in a row that went fine are one row of the trail
-  (`read_file ×3  c.rs ok · 60 ms`): the newest argument beside it, every argument in its detail, the time of all of
+  (`✓  read_file ×3   c.rs   60 ms`): the newest argument beside it, every argument in its detail, the time of all of
   them. A failed call, a call that waits for the user, another tool or a row whose detail is open keep a row of their
   own.
 - **Chat layout (T20c).** While the input writes to AETHER (input focus, not command mode) `layout::layout_for(area,
@@ -2455,10 +2464,10 @@ a one-cell left margin (never under the figure), newest at the bottom, a blank r
 
 | Entry | Look |
 |---|---|
-| user turn | block on a slightly lighter night colour: label `tú` (Cyan, bold) on its own row, then the text |
+| user turn | block on a slightly lighter night colour: `❯` (Cyan, bold), the text beside it and the local time at the right |
 | answer (`Say` final) | lavender `✧` mark, plain light text, continuation rows indented under the text |
 | intermediate step (`Say` not final) | same mark, dim text |
-| tool | one dim line `⚙ <tool> · ok` or `· error` (summary not shown), hugging the entry before it |
+| tool | one row of the trail: `├` or `╰`, the state's glyph, the name, what it acts on and its time, hugging the entry before it |
 | confirmation | amber `▌` marker on a dark amber block, yellow text: title, what, dangers in red, and how to answer |
 | notice / error | dim / red `✕` |
 
@@ -3069,10 +3078,10 @@ question before it stores it, so nothing is decided while a turn runs):
 summary }` (additive: the desktop's `ui/aether.js` ignores a type it does not know). `summary` is one fixed argument that
 names what the call acts on (`target`, `mission`, `session`, `sessionId`, `path`, `folder`, `repo`, `base`, `project`,
 `pattern`, `query`, `program`, the first one present), passed through `clean` (one line, credentials redacted, 60
-characters): never a message's text, a task or contents. While the turn runs, the chat draws it on a live row right above
-the turn's own live row: «◓ usando ` terminal_agents ` t-gs1 …», its spinner turning with that row's frame (the existing
+characters): never a message's text, a task or contents. While the turn runs, the chat draws it as the last row of the
+turn's trail, above its live row: «╰ ◓ ` terminal_agents ` t-gs1», its spinner turning with that row's frame (the existing
 250 ms tick) and its text cleaned like every text of the log. The row goes when the tool's `Tool` event arrives (its
-finished chip is drawn as before: the name, and «falló» only when it failed), when a question or the final answer
+finished row takes its place, with its time, and «falló» only when it failed), when a question or the final answer
 arrives, and when the turn ends. A short chat keeps the live row first, then the tool row, then the queue.
 
 **Status bar.** The HUD row is the fixed status bar of S14 («proveedor · modelo · esfuerzo · tokens/cuota · agentes ·
@@ -3761,7 +3770,7 @@ and neither is the release build nor real agents.
 La TUI tiene pocas animaciones, pequeñas y acotadas, todas con un mismo reloj (`src-tauri/src/tui/motion.rs`):
 
 - **Qué se mueve.** El spinner de las filas vivas del chat (`◐ ◓ ◑ ◒`): la de un turno en curso, la de su herramienta en
-  uso (`usando …`) y la de una línea `!` en ejecución. En el radar, el punto `●` de una sesión que trabaja
+  uso (la última del rastro) y la de una línea `!` en ejecución. En el radar, el punto `●` de una sesión que trabaja
   (`working`) gira con los mismos glifos, en su color esmeralda. Una sesión ejecutando una herramienta (`⚙`), esperando
   permiso, con error o en reposo no se mueve, ni las filas de subagentes, ni el cielo del panel de AETHER
   (`universe.rs`), ni nada más.
@@ -3774,6 +3783,11 @@ La TUI tiene pocas animaciones, pequeñas y acotadas, todas con un mismo reloj (
   Mientras corre un turno la estrella de la tarea en curso titila (`✦ ✧ ⋆ ✧`, un glifo cada 5 fotogramas, medio
   segundo) con el reloj de ese mismo turno: no tiene reloj propio, así que en reposo queda quieta y nunca despierta el
   bucle por sí sola; entre dos fotogramas cambia esa única celda. Un mensaje en cola nunca titila.
+- **Llegadas al chat (2026-12-07).** Tres entradas cambian de color una sola vez al llegar, sin moverse y con su texto
+  legible desde el primer fotograma: la `✧` de la respuesta final va de blanco a lavanda (400 ms), la barra de una
+  confirmación de tenue a su color (300 ms) y el fondo de «terminó su tarea» de un dorado más vivo al habitual (600 ms).
+  Se pintan sobre las filas del fotograma, nunca sobre las guardadas (`chat::Arrival`). No hay ninguna con la vista
+  desplazada hacia arriba, durante una selección ni al mostrar una conversación anterior, y al acabar el bucle reposa.
 - **Cuándo.** Solo mientras algo de eso está en pantalla. Sin nada que se mueva, el bucle despierta exactamente como
   antes (`TICK` de 250 ms, o `PANE_TICK` de 30 ms con una terminal acoplada): ni una espera ni un dibujo de más.
 - **Tope de fps.** Un fotograma dura `motion::FRAME` = 100 ms: **10 fps como máximo**, nunca por encima del máximo de
