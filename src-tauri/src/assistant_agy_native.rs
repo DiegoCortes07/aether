@@ -339,6 +339,8 @@ fn pick_option<'a>(options: &'a [Value], kind_prefix: &str) -> Option<&'a str> {
 struct AcpSession {
     child: PersistentChild,
     next_id: u64,
+    /// Allowed permission requests that carried no `toolCallId`, counted against the same budget.
+    anonymous_permissions: usize,
 }
 
 impl AcpSession {
@@ -361,7 +363,7 @@ impl AcpSession {
             Failure::Unsupported => AssistantError::new("unsupported", "AGY necesita compatibilidad con objetos de trabajo de Windows"),
             _ => AssistantError::new("provider", "No se pudo iniciar AGY en modo nativo"),
         })?;
-        Ok(Self { child, next_id: 1 })
+        Ok(Self { child, next_id: 1, anonymous_permissions: 0 })
     }
 
     fn send(&mut self, method: &str, params: Value) -> Result<u64, AssistantError> {
@@ -432,13 +434,16 @@ impl AcpSession {
                     match validate_allowed_tool_call(&v["params"]["toolCall"]) {
                         Ok(_) => {
                             // An approved call is known by its id, so its later `tool_call_update` frames are accepted.
-                            if let Some(call_id) = v["params"]["toolCall"]["toolCallId"].as_str().filter(|id| !id.is_empty()) {
-                                seen_calls.insert(call_id.to_owned());
-                                if seen_calls.len() > max_calls {
-                                    let _ = self.send_raw(&json!({"jsonrpc": "2.0", "id": req_id, "result": {"outcome": {"outcome": "cancelled"}}}));
-                                    self.cancel(session_id);
-                                    return Err(AssistantError::new("max_turns", "AGY superó el límite de llamadas de herramientas del turno"));
-                                }
+                            // A permission without an id (the shape AGY 1.5.25 sends) is counted on its own, so the budget
+                            // holds even if no `tool_call` frame follows.
+                            let over = match v["params"]["toolCall"]["toolCallId"].as_str().filter(|id| !id.is_empty()) {
+                                Some(call_id) => { seen_calls.insert(call_id.to_owned()); seen_calls.len() > max_calls }
+                                None => { self.anonymous_permissions += 1; self.anonymous_permissions > max_calls }
+                            };
+                            if over {
+                                let _ = self.send_raw(&json!({"jsonrpc": "2.0", "id": req_id, "result": {"outcome": {"outcome": "cancelled"}}}));
+                                self.cancel(session_id);
+                                return Err(AssistantError::new("max_turns", "AGY superó el límite de llamadas de herramientas del turno"));
                             }
                             let Some(opt) = pick_option(options, "allow") else {
                                 let _ = self.send_raw(&json!({"jsonrpc": "2.0", "id": req_id, "result": {"outcome": {"outcome": "cancelled"}}}));
@@ -898,6 +903,107 @@ rl.on("line", (line) => {
         };
         let ans = fake_runner(&ws, &script).with_gemini_source(ws.join("no-gemini")).run_native(&req, &AtomicBool::new(false), &|_| {}).unwrap();
         assert_eq!(ans.text, "Listo");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn tool_call_updates_cannot_rename_and_rejected_ids_are_not_kept() {
+        let ok = json!({"toolCallId": "c1", "name": "call_mcp_tool", "args": {"ServerName": "aether", "ToolName": "session_list", "Arguments": {}}});
+        let mut seen = HashSet::new();
+        check_tool_update("tool_call", &ok, &mut seen, 3).unwrap();
+        for bad in [
+            json!({"toolCallId": "c1", "toolName": "run_command"}),
+            json!({"toolCallId": "c1", "rawInput": {"CommandLine": "whoami"}}),
+            json!({"toolCallId": "c1", "name": "call_mcp_tool", "args": {"ServerName": "codegraph", "ToolName": "x", "Arguments": {}}}),
+            json!({"toolCallId": 1, "status": "completed"}),
+            json!({"toolCallId": "", "status": "completed"}),
+            json!({"status": "completed"}),
+        ] {
+            assert_eq!(check_tool_update("tool_call_update", &bad, &mut seen, 3).unwrap_err().code, "tool_use", "{bad}");
+        }
+        check_tool_update("tool_call_update", &json!({"toolCallId": "c1", "status": "in_progress", "name": null}), &mut seen, 3).unwrap();
+        let mut fresh = HashSet::new();
+        assert_eq!(check_tool_update("tool_call", &json!({"toolCallId": "b1", "name": "run_command", "args": {}}), &mut fresh, 3).unwrap_err().code, "tool_use");
+        assert!(fresh.is_empty(), "a rejected call is never remembered");
+        for _ in 0..5 { check_tool_update("tool_call", &ok, &mut fresh, 1).unwrap(); }
+    }
+
+    #[test]
+    fn settings_are_sanitized_and_the_real_bridge_config_is_accepted() {
+        assert_eq!(sanitized_settings("\u{feff}{\"security\":{\"auth\":{\"selectedType\":\"oauth-personal\"},\"folderTrust\":{}},\"mcpServers\":{\"u\":{}}}"),
+            Some(json!({"security": {"auth": {"selectedType": "oauth-personal"}}})));
+        assert_eq!(sanitized_settings("{\"security\":{\"auth\":\"oauth\"}}"), None);
+        assert_eq!(sanitized_settings("not json"), None);
+        for bad in [json!({"mcpServers": {"aether": {"command": "", "args": []}}}), json!({"mcpServers": {"aether": {"command": "a", "args": [1]}}}),
+                    json!({"mcpServers": {"aether": {"command": "a"}}}), json!({"mcpServers": []})] {
+            assert!(validate_aether_only(&bad).is_err(), "{bad}");
+        }
+        validate_aether_only(&crate::aether::mcp_bridge::mcp_config(Path::new("aether-tui"), "lbl", "tok")).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn drop_and_sweep_never_delete_through_the_antigravity_junction() {
+        let home = std::env::temp_dir().join(format!("aether-fake-gemini-{}", uuid::Uuid::new_v4()));
+        let app = home.join("antigravity-cli");
+        std::fs::create_dir_all(app.join("nested")).unwrap();
+        std::fs::write(app.join("nested").join("deep.txt"), "keep").unwrap();
+        let mcp = json!({"mcpServers": {"aether": {"command": "a", "args": []}}});
+        let staged = StagedGeminiDir::create(&mcp, Some(&home)).unwrap();
+        assert!(staged.path().join("antigravity-cli").join("nested").join("deep.txt").is_file());
+        drop(staged);
+        assert!(app.join("nested").join("deep.txt").is_file());
+        let base = home.join("base");
+        let old = base.join(format!("{STAGED_PREFIX}old"));
+        std::fs::create_dir_all(&old).unwrap();
+        link_dir_readonly(&app, &old.join("antigravity-cli")).unwrap();
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let f = std::fs::OpenOptions::new().write(true).custom_flags(0x02000000).open(&old).unwrap();
+            f.set_modified(SystemTime::now() - Duration::from_secs(3600)).unwrap();
+        }
+        sweep_stale_dirs(&base);
+        assert!(!old.exists());
+        assert!(app.join("nested").join("deep.txt").is_file());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn permissions_without_an_id_still_count_against_the_call_budget() {
+        let ws = std::env::temp_dir().join(format!("aether-agy-anon-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let script = write_js(&ws, "anon_perm.mjs", r#"
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const out = (v) => console.log(JSON.stringify(v));
+let n = 0;
+const ask = () => { n += 1; out({ jsonrpc: "2.0", id: "p" + n, method: "session/request_permission", params: { sessionId: "s-1",
+  toolCall: { name: "call_mcp_tool", args: { ServerName: "aether", ToolName: "session_list", Arguments: {} } },
+  options: [{ optionId: "allow", kind: "allow_once" }, { optionId: "deny", kind: "reject_once" }] } }); };
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  const m = msg.method, i = msg.id;
+  if (m === "initialize") out({ jsonrpc: "2.0", id: i, result: { protocolVersion: 1 } });
+  else if (m === "session/new") out({ jsonrpc: "2.0", id: i, result: { sessionId: "s-1" } });
+  else if (m === "session/set_model") out({ jsonrpc: "2.0", id: i, result: {} });
+  else if (m === "session/prompt") ask();
+  else if (typeof i === "string" && i.startsWith("p")) {
+    if (i === "p4" && msg.result?.outcome?.optionId === "allow") process.exit(3);
+    if (msg.result?.outcome?.optionId === "allow") ask();
+  }
+});
+"#);
+        let req = NativeRequest {
+            system: "SYS", prompt: "USER",
+            mcp_config: json!({"mcpServers": {"aether": {"command": "x", "args": []}}}),
+            max_turns: 1, wall_clock: Duration::from_secs(10),
+            model: Some("gemini-4-hydrogen-medium"), effort: None,
+        };
+        let err = match fake_runner(&ws, &script).with_gemini_source(ws.join("no-gemini")).run_native(&req, &AtomicBool::new(false), &|_| {}) {
+            Err(e) => e,
+            Ok(_) => panic!("the fourth anonymous permission must not be allowed"),
+        };
+        assert_eq!(err.code, "max_turns");
         let _ = std::fs::remove_dir_all(&ws);
     }
 
