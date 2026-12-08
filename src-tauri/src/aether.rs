@@ -2202,10 +2202,7 @@ impl Aether {
         }
         self.state("escuchando");
         let reply = match self.answer_pending(&user, text, voice, save_transcript, limit, &history, session_id, &engine) {
-            Some(r) => {
-                self.clear_offered_options();
-                r
-            }
+            Some(r) => r,
             None if !voice && research::topic(text.trim()).is_some() => {
                 self.drop_backlog();
                 let query = research::topic(text.trim()).expect("matched typed research request");
@@ -2241,6 +2238,7 @@ impl Aether {
         let question = self.question_identity();
         let mut slot = self.pending.lock().unwrap();
         let mut pending = slot.take()?;
+        self.clear_offered_options();
         let operation = match &mut pending { Pending::LaunchApproval(_, inner) => inner.as_mut(), other => other };
         let answer = if matches!(operation, Pending::Op { op: Op::WebSearch { .. }, .. }) {
             let answer = parse_answer(raw_user);

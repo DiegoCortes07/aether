@@ -277,8 +277,11 @@ impl Aether {
     }
 
     /// Whether a terminal's worktree branch is already merged into its parent repository's HEAD, so AETHER can
-    /// identify stale merged terminals and suggest closing them. Never flags a freshly branched or dirty worktree
-    /// whose branch still sits on the same commit as parent HEAD (0 commits ahead).
+    /// identify stale merged terminals and suggest closing them.
+    ///
+    /// Checks `mission.merged`, or proves the clean worktree's branch tip (`wt_tip`) appears as a merged side-branch
+    /// parent (2nd+ parent) of a merge commit on parent `HEAD`'s `--first-parent` history. This guarantees that a
+    /// freshly branched 0-commit worktree is NEVER falsely flagged even after `main` advances with other merges.
     fn worktree_branch_merged(&self, cwd: &str, mission: Option<&super::tools::Mission>) -> Option<bool> {
         if mission.is_some_and(|m| m.merged.is_some()) { return Some(true); }
         let path = std::path::Path::new(cwd);
@@ -292,16 +295,22 @@ impl Aether {
         let status_args: Vec<String> = ["status", "--porcelain"].into_iter().map(str::to_owned).collect();
         let (st_code, st_out) = self.runner.run("git", &status_args, path).ok()?;
         if st_code != 0 || !st_out.trim().is_empty() { return Some(false); }
-        // Compare branch tip against parent HEAD: a freshly created worktree at 0 commits ahead has tip == parent_head
-        // and must NOT be treated as an already-merged branch.
         let head_args: Vec<String> = ["rev-parse", "HEAD"].into_iter().map(str::to_owned).collect();
         let (wt_code, wt_tip) = self.runner.run("git", &head_args, path).ok()?;
-        let (parent_code, parent_head) = self.runner.run("git", &head_args, &wp.parent).ok()?;
-        if wt_code != 0 || parent_code != 0 { return None; }
-        if wt_tip.trim() == parent_head.trim() { return Some(false); }
-        let merge_args: Vec<String> = ["merge-base", "--is-ancestor", branch, "HEAD"].into_iter().map(str::to_owned).collect();
-        let (merge_code, _) = self.runner.run("git", &merge_args, &wp.parent).ok()?;
-        Some(merge_code == 0)
+        if wt_code != 0 { return None; }
+        let wt_tip = wt_tip.trim();
+        if wt_tip.is_empty() { return None; }
+        // If we know the mission's base commit and it has 0 commits beyond base, it was never merged.
+        if mission.is_some_and(|m| m.request.plan.commit_base == wt_tip) { return Some(false); }
+        // Walk merge commits on parent HEAD's first-parent mainline; a side branch merged into main has its tip
+        // recorded as a 2nd+ parent (`parts[2..]`), whereas an unmerged 0-commit branch off an older main commit
+        // only ever sits on the 1st-parent chain.
+        let merge_args: Vec<String> = ["rev-list", "--first-parent", "--merges", "--parents", "-n", "200", "HEAD"]
+            .into_iter().map(str::to_owned).collect();
+        let (m_code, m_out) = self.runner.run("git", &merge_args, &wp.parent).ok()?;
+        if m_code != 0 { return None; }
+        let merged = m_out.lines().any(|line| line.split_whitespace().skip(2).any(|parent| parent == wt_tip));
+        Some(merged)
     }
 
     /// The hosted id (without `t-`) of the agent a `target` or `mission` argument names; any terminal of the host counts, alive or not.
