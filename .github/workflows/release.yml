@@ -53,9 +53,9 @@ jobs:
           TMPDIR: ${{ runner.temp }}
         run: node scripts/verify.mjs full
 
-      - name: cargo build --release (aether-tui, aether-observer, agent-radar-history)
+      - name: cargo build --release (aether-tui, aether-observer, agent-radar-history, aether-agy-statusline)
         working-directory: src-tauri
-        run: cargo build --release --bin aether-tui --bin aether-observer --bin agent-radar-history
+        run: cargo build --release --bin aether-tui --bin aether-observer --bin agent-radar-history --bin aether-agy-statusline
 
       - name: cargo build --release (aether-worktrees)
         run: cargo build --release --manifest-path crates/aether-worktrees/Cargo.toml
@@ -64,7 +64,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p dist/bin
-          for exe in aether-tui aether-observer agent-radar-history; do cp "src-tauri/target/release/$exe.exe" dist/bin/; done
+          for exe in aether-tui aether-observer agent-radar-history aether-agy-statusline; do cp "src-tauri/target/release/$exe.exe" dist/bin/; done
           cp crates/aether-worktrees/target/release/aether-worktrees.exe dist/bin/
 
       - name: Stage npm packages
@@ -113,9 +113,9 @@ jobs:
             src-tauri -> target
             crates/aether-worktrees -> target
 
-      - name: cargo build --release (aether-tui, aether-observer, agent-radar-history)
+      - name: cargo build --release (aether-tui, aether-observer, agent-radar-history, aether-agy-statusline)
         working-directory: src-tauri
-        run: cargo build --release --bin aether-tui --bin aether-observer --bin agent-radar-history
+        run: cargo build --release --bin aether-tui --bin aether-observer --bin agent-radar-history --bin aether-agy-statusline
 
       - name: cargo build --release (aether-worktrees)
         run: cargo build --release --manifest-path crates/aether-worktrees/Cargo.toml
@@ -123,7 +123,7 @@ jobs:
       - name: Collect binaries
         run: |
           mkdir -p dist/linux-x64/bin dist/linux-x64/pack
-          for bin in aether-tui aether-observer agent-radar-history; do cp "src-tauri/target/release/$bin" dist/linux-x64/bin/; done
+          for bin in aether-tui aether-observer agent-radar-history aether-agy-statusline; do cp "src-tauri/target/release/$bin" dist/linux-x64/bin/; done
           cp crates/aether-worktrees/target/release/aether-worktrees dist/linux-x64/bin/
           chmod 0755 dist/linux-x64/bin/*
 

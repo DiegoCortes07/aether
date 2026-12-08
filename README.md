@@ -38,12 +38,12 @@ npm elige el binario de tu sistema. El [asistente de configuración](docs/aether
 
 Si npm devuelve `E404` o prefieres no usarlo, abre [Releases de Aether](https://github.com/DiegoCortes07/aether/releases). Una versión de GitHub puede ofrecer ejecutables aunque no esté publicada en npm. Si no ves una versión con binarios para tu sistema, sigue los [pasos de compilación](#desarrollo-desde-el-código-fuente).
 
-En **Assets**, descarga `aether-tui`, `aether-observer`, `agent-radar-history` y `aether-worktrees` de la misma versión. En Windows elige los cuatro archivos con extensión `.exe`; en Linux, los cuatro sin extensión. Guárdalos juntos y abre una terminal en esa carpeta:
+En **Assets**, descarga `aether-tui`, `aether-observer`, `agent-radar-history`, `aether-worktrees` y `aether-agy-statusline` de la misma versión. En Windows elige los cinco archivos con extensión `.exe`; en Linux, los cinco sin extensión. Guárdalos juntos y abre una terminal en esa carpeta:
 
 | Sistema | Primera configuración | Para volver a abrir Aether |
 |---|---|---|
 | Windows (PowerShell) | `.\aether-tui.exe --setup` | `.\aether-tui.exe` |
-| Linux | Primero `chmod +x aether-tui aether-observer agent-radar-history aether-worktrees`, luego `./aether-tui --setup`. | `./aether-tui` |
+| Linux | Primero `chmod +x aether-tui aether-observer agent-radar-history aether-worktrees aether-agy-statusline`, luego `./aether-tui --setup`. | `./aether-tui` |
 
 ### Actualizar
 
@@ -63,7 +63,7 @@ npm install -g @diegocortes07/aether@latest
 
 La pregunta solo aparece en una terminal interactiva. `AETHER_NO_UPDATE_CHECK=1` la desactiva, igual que `AETHER_OFFLINE=1`.
 
-**Ejecutables descargados.** No se actualizan solos. Cierra Aether, descarga los cuatro ejecutables de la [última versión](https://github.com/DiegoCortes07/aether/releases/latest) y reemplaza los anteriores en la misma carpeta.
+**Ejecutables descargados.** No se actualizan solos. Cierra Aether, descarga los cinco ejecutables de la [última versión](https://github.com/DiegoCortes07/aether/releases/latest) y reemplaza los anteriores en la misma carpeta.
 
 ### Linux: escritorio, SSH y WSL2
 
@@ -126,7 +126,7 @@ No se aceptan el perfil completo, carpetas del sistema como `Windows`, `Program 
 - **Claude Code:** el observador lee pasivamente transcripciones en `~/.claude/projects` (puedes cambiar la ubicación con `CLAUDE_CONFIG_DIR`). Para eventos HTTP, deja que `aether setup` fusione los hooks (crea `settings.json.aether-backup-<fecha>` antes y nunca borra lo tuyo) o, a mano, haz una copia de seguridad de `~/.claude/settings.json` y añade el bloque de hooks de [docs/claude-code-hooks.json](docs/claude-code-hooks.json); envían eventos a `POST http://127.0.0.1:47821/hooks/claude` y usan `"timeout": 2`. Opcionalmente configura la barra de estado con [docs/claude-statusline.json](docs/claude-statusline.json) y `scripts/claude-statusline.mjs`: sustituye `<RUTA_AL_REPO>` por la ruta real del repositorio. Envía datos a `POST /usage/claude`.
 - **Codex CLI:** no necesita configuración adicional; lee `~/.codex/sessions`. Puedes cambiar la ubicación con `CODEX_HOME` o `AGENT_RADAR_CODEX_DIR`.
 - **OpenCode:** necesita `opencode` en `PATH` (en Linux, sin extensión).
-- **Antigravity:** lee `~/.gemini/antigravity-cli`; puedes cambiar la ubicación con `AGENT_RADAR_AGY_DIR`.
+- **Antigravity:** lee `~/.gemini/antigravity-cli`; puedes cambiar la ubicación con `AGENT_RADAR_AGY_DIR`. Su cuota es opcional: `aether agy-quota install` (pregunta antes, deja copia de seguridad y se deshace con `aether agy-quota uninstall`) conecta la línea de estado de `agy` con Aether, que entonces muestra la cuota con su antigüedad sin ejecutar `agy`. Detalle en [docs/aether-setup.md](docs/aether-setup.md).
 - **Gentle Shell:** lee `~/.gentle-shell/agent/sessions` y `gentle-agents/sessions`; puedes cambiar la ubicación con `AGENT_RADAR_GENTLE_SHELL_DIR`. También recibe eventos en `POST /hooks/pi-live`.
 
 ### 4. Memoria opcional
@@ -165,12 +165,12 @@ cargo run --manifest-path crates/aether-worktrees/Cargo.toml -- --help
 # Detener el observador compartido
 cargo run --manifest-path src-tauri/Cargo.toml --bin aether-tui -- --observer-stop
 # Prueba local del paquete npm (pack + install en una carpeta temporal; no publica nada)
-node scripts/npm-e2e.mjs --bin-dir <carpeta con los cuatro binarios de release> [--target win32-x64|linux-x64]
+node scripts/npm-e2e.mjs --bin-dir <carpeta con los cinco binarios de release> [--target win32-x64|linux-x64]
 ```
 
-En Linux los cuatro binarios se llaman `aether-tui`, `aether-observer`, `agent-radar-history` y `aether-worktrees` (sin `.exe`), y esa prueba también ejecuta `aether setup` (por una pseudoterminal, con `HOME` y las carpetas XDG dentro de una carpeta temporal), su segunda ejecución y `aether stop`, sin Rust ni Cargo en el `PATH`; necesita `script` (util-linux). Las demás órdenes de este bloque se escriben igual en `sh`.
+En Linux los cinco binarios se llaman `aether-tui`, `aether-observer`, `agent-radar-history`, `aether-worktrees` y `aether-agy-statusline` (sin `.exe`), y esa prueba también ejecuta `aether setup` (por una pseudoterminal, con `HOME` y las carpetas XDG dentro de una carpeta temporal), su segunda ejecución y `aether stop`, sin Rust ni Cargo en el `PATH`; necesita `script` (util-linux). Las demás órdenes de este bloque se escriben igual en `sh`.
 
-El manifiesto de `src-tauri` produce `aether-tui`, `aether-observer` y `agent-radar-history`; el de `crates/aether-worktrees` produce `aether-worktrees`. `aether-tui` también admite `--observer`, `--observer-stop [--data-root <ruta>]` y `--terminal-host`.
+El manifiesto de `src-tauri` produce `aether-tui`, `aether-observer`, `agent-radar-history` y `aether-agy-statusline` (el comando de línea de estado que `agy` ejecuta si instalas su cuota); el de `crates/aether-worktrees` produce `aether-worktrees`. `aether-tui` también admite `--observer`, `--observer-stop [--data-root <ruta>]`, `--agy-quota [status|install|uninstall|refresh]` y `--terminal-host`.
 
 ## Datos locales
 

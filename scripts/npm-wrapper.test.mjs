@@ -18,7 +18,7 @@ const isWindowsHost = process.platform === 'win32';
 const read = (...p) => readFileSync(path.join(root, ...p), 'utf8').replace(/\r\n/g, '\n');
 const json = (...p) => JSON.parse(read(...p));
 
-const LINUX_BINARIES = ['aether-tui', 'aether-observer', 'agent-radar-history', 'aether-worktrees'];
+const LINUX_BINARIES = ['aether-tui', 'aether-observer', 'agent-radar-history', 'aether-worktrees', 'aether-agy-statusline'];
 
 test('every subcommand maps to its executable and arguments on both platforms', () => {
   for (const [platform, suffix] of [['win32', '.exe'], ['linux', '']]) {
@@ -28,6 +28,8 @@ test('every subcommand maps to its executable and arguments on both platforms', 
     assert.deepEqual(w.resolveCommand(['stop'], platform), { kind: 'run', exe: exe('aether-tui'), args: ['--observer-stop'] });
     assert.deepEqual(w.resolveCommand(['history', '--help', 'x'], platform), { kind: 'run', exe: exe('agent-radar-history'), args: ['--help', 'x'] });
     assert.deepEqual(w.resolveCommand(['worktrees', 'list', '-a'], platform), { kind: 'run', exe: exe('aether-worktrees'), args: ['list', '-a'] });
+    assert.deepEqual(w.resolveCommand(['agy-quota'], platform), { kind: 'run', exe: exe('aether-tui'), args: ['--agy-quota'] });
+    assert.deepEqual(w.resolveCommand(['agy-quota', 'install'], platform), { kind: 'run', exe: exe('aether-tui'), args: ['--agy-quota', 'install'] });
     assert.deepEqual(w.resolveCommand(['nope'], platform), { kind: 'unknown', command: 'nope' });
   }
 });
@@ -191,7 +193,7 @@ test('package manifests: names, bin, platform pins and one shared version', () =
   assert.equal(linux.name, '@diegocortes07/aether-linux-x64');
   assert.deepEqual(linux.os, ['linux']);
   assert.deepEqual(linux.cpu, ['x64']);
-  assert.deepEqual(linux.files, LINUX_BINARIES.map((b) => `bin/${b}`), 'the four binaries, not SHA256SUMS.txt');
+  assert.deepEqual(linux.files, LINUX_BINARIES.map((b) => `bin/${b}`), 'the five binaries, not SHA256SUMS.txt');
   assert.equal(linux.license, win.license);
   assert.deepEqual(linux.repository, win.repository);
   for (const bin of [win, linux]) {
@@ -208,7 +210,7 @@ test('the targets know their package, binaries and mode, and the host decides th
   assert.deepEqual(TARGETS['linux-x64'].binaries, LINUX_BINARIES);
   assert.equal(TARGETS['linux-x64'].mode, 0o755);
   assert.deepEqual(TARGETS['win32-x64'].binaries, EXES);
-  assert.deepEqual(EXES, ['aether-tui.exe', 'aether-observer.exe', 'agent-radar-history.exe', 'aether-worktrees.exe']);
+  assert.deepEqual(EXES, ['aether-tui.exe', 'aether-observer.exe', 'agent-radar-history.exe', 'aether-worktrees.exe', 'aether-agy-statusline.exe']);
   assert.equal(hostTarget('win32', 'x64'), 'win32-x64');
   assert.equal(hostTarget('linux', 'x64'), 'linux-x64');
   assert.throws(() => hostTarget('darwin', 'arm64'), /darwin-arm64/);
@@ -257,7 +259,7 @@ test('stage (win32-x64) copies assets and exes, syncs every version and writes S
     const sums = readFileSync(r.sumsPath, 'utf8');
     const hash = createHash('sha256').update('bytes-aether-tui.exe').digest('hex');
     assert.ok(sums.includes(`${hash}  aether-tui.exe`));
-    assert.equal(sums.trim().split('\n').length, 4);
+    assert.equal(sums.trim().split('\n').length, 5);
 
     rmSync(path.join(binDir, 'aether-worktrees.exe'));
     assert.throws(() => stage({ repoRoot: repo, binDir, target: 'win32-x64' }), /aether-worktrees\.exe/);
@@ -266,7 +268,7 @@ test('stage (win32-x64) copies assets and exes, syncs every version and writes S
   }
 });
 
-test('stage (linux-x64) copies the four binaries without .exe, keeps mode 0755 and writes SHA256SUMS.txt', () => {
+test('stage (linux-x64) copies the five binaries without .exe, keeps mode 0755 and writes SHA256SUMS.txt', () => {
   const { tmp, repo, binDir } = fixture(LINUX_BINARIES);
   try {
     for (const b of LINUX_BINARIES) chmodSync(path.join(binDir, b), 0o644);
@@ -370,7 +372,10 @@ test('release workflow: Windows stays on windows-latest and Linux builds on ubun
   assert.match(jobOf(y, 'build'), /runs-on: windows-latest/);
   const linux = jobOf(y, 'build-linux');
   assert.match(linux, /runs-on: ubuntu-22\.04/, 'glibc 2.35: compatible with Ubuntu 22.04+, Debian 12+, Fedora, Arch and WSL2');
-  assert.match(linux, /cargo build --release --bin aether-tui --bin aether-observer --bin agent-radar-history/);
+  assert.match(linux, /cargo build --release --bin aether-tui --bin aether-observer --bin agent-radar-history --bin aether-agy-statusline/);
+  for (const job of [jobOf(y, 'build'), linux]) {
+    assert.match(job, /for \w+ in aether-tui aether-observer agent-radar-history aether-agy-statusline; do cp /, 'the status line hook is collected with the rest');
+  }
   assert.match(linux, /cargo build --release --manifest-path crates\/aether-worktrees\/Cargo\.toml/);
   assert.match(linux, /chmod 0755/);
   assert.match(linux, /node scripts\/check-glibc\.mjs --max 2\.35 /, 'a binary needing a newer glibc fails the job');

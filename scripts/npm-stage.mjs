@@ -5,12 +5,12 @@ import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const EXES = ['aether-tui.exe', 'aether-observer.exe', 'agent-radar-history.exe', 'aether-worktrees.exe'];
+export const EXES = ['aether-tui.exe', 'aether-observer.exe', 'agent-radar-history.exe', 'aether-worktrees.exe', 'aether-agy-statusline.exe'];
 
-/** The platform packages: their folder under `npm/`, the four binaries they hold and the mode those get (null: leave as is). */
+/** The platform packages: their folder under `npm/`, the five binaries they hold and the mode those get (null: leave as is). */
 export const TARGETS = {
   'win32-x64': { dir: 'aether-win32-x64', binaries: EXES, mode: null },
-  'linux-x64': { dir: 'aether-linux-x64', binaries: ['aether-tui', 'aether-observer', 'agent-radar-history', 'aether-worktrees'], mode: 0o755 },
+  'linux-x64': { dir: 'aether-linux-x64', binaries: ['aether-tui', 'aether-observer', 'agent-radar-history', 'aether-worktrees', 'aether-agy-statusline'], mode: 0o755 },
 };
 
 /** The target of a host (default: this one); throws for a platform no package is built for. */
