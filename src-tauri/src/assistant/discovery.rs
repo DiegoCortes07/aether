@@ -204,7 +204,12 @@ impl Catalogs {
     fn read_copy(&self, source: Source) -> Option<Arc<[Found]>> {
         let text = read_capped(&self.copy_path(source)?)?;
         let saved: Saved = serde_json::from_str(&text).ok()?;
-        let models: Vec<Found> = saved.models.into_iter().filter(|f| safe_id(&f.id)).collect();
+        // The copy is a file anyone could edit: it is held to the same rules as a fresh read.
+        let models: Vec<Found> = saved.models.into_iter().filter(|f| safe_id(&f.id)).map(|f| {
+            let efforts = f.efforts.map(|e| safe_efforts(e.iter().map(String::as_str))).filter(|e| !e.is_empty());
+            let default_effort = f.default_effort.filter(|d| efforts.iter().flatten().any(|e| e == d));
+            Found { efforts, default_effort, ..found(&f.id, f.display.as_deref()) }
+        }).collect();
         finish(models).map(Arc::from)
     }
 
@@ -240,7 +245,10 @@ impl Catalogs {
                 let me = Arc::clone(self);
                 let spawned = std::thread::Builder::new().name(format!("model-catalog-{}", source.key())).spawn(move || me.refresh(source));
                 if spawned.is_err() {
-                    self.entries.lock().unwrap().entry(source).or_default().refreshing = false;
+                    let mut entries = self.entries.lock().unwrap();
+                    let entry = entries.entry(source).or_default();
+                    entry.refreshing = false;
+                    entry.failed = true;
                 }
             } else {
                 self.refresh(source);
@@ -252,7 +260,8 @@ impl Catalogs {
     /// Asks `source` once and keeps the answer, or keeps the last known list when it fails. An answer equal to the list
     /// already kept leaves that same list in place, so callers that cache what they built from it need not rebuild.
     fn refresh(&self, source: Source) {
-        let fresh = (self.fetch)(source);
+        // A source that panics is a failed read: the flag that keeps refreshes one at a time must not stay set.
+        let fresh = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.fetch)(source))).ok().flatten();
         let changed = {
             let mut entries = self.entries.lock().unwrap();
             let entry = entries.entry(source).or_default();
@@ -325,10 +334,11 @@ fn run_quietly(argv: &[OsString]) -> Option<String> {
     }
     let mut child = cmd.spawn().ok()?;
     let stdout = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
+    let (sent, output) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
         let mut out = Vec::new();
         let _ = stdout.take(MAX_BYTES).read_to_end(&mut out);
-        out
+        let _ = sent.send(out);
     });
     let deadline = Instant::now() + COMMAND_TIMEOUT;
     let status = loop {
@@ -341,7 +351,8 @@ fn run_quietly(argv: &[OsString]) -> Option<String> {
     if status.is_none() {
         kill_tree(&mut child);
     }
-    let out = reader.join().ok()?;
+    // Something the program started may keep its output open after it exits: the reader is then left behind, never waited on.
+    let out = output.recv_timeout(Duration::from_secs(5)).ok()?;
     status.filter(|s| s.success())?;
     String::from_utf8(out).ok()
 }

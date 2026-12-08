@@ -167,11 +167,12 @@ fn nothing_known_and_a_failing_source_is_no_list() {
 fn a_command_source_never_waits_and_refreshes_once_in_the_background() {
     let calls = Arc::new(AtomicUsize::new(0));
     let script: Script = Arc::new(Mutex::new(vec![Some(one("agy-model"))]));
-    let cat = Catalogs::new(scripted(script, calls.clone(), Duration::from_millis(300)), None);
+    let cat = Catalogs::new(scripted(script, calls.clone(), Duration::from_millis(1500)), None);
     let now = Instant::now();
     let started = Instant::now();
     assert!(cat.current(Source::Agy, now).is_none());
-    assert!(started.elapsed() < Duration::from_millis(250), "current waited for the command");
+    // Far below the command's 1.5 s, with room for a busy machine.
+    assert!(started.elapsed() < Duration::from_millis(1000), "current waited for the command");
     let later = now + Duration::from_secs(1);
     let hammer: Vec<_> = (0..4)
         .map(|_| {
@@ -243,4 +244,52 @@ fn injection_lasts_as_long_as_its_guard() {
         assert!(current(Source::Claude).is_none());
     }
     assert!(current(Source::Codex).is_none());
+}
+
+#[test]
+fn a_tampered_saved_copy_keeps_only_launchable_efforts_and_safe_ids() {
+    let dir = Scratch::new();
+    std::fs::create_dir_all(&dir.0).unwrap();
+    std::fs::write(dir.0.join("codex.json"), json!({"saved_at": 0, "models": [
+        {"id": "gpt-x", "display": "x".repeat(500), "efforts": ["low", "high\" x", "high", "low"], "default_effort": "evil"},
+        {"id": "-bad", "display": null, "efforts": null, "default_effort": null}
+    ]}).to_string()).unwrap();
+    let cat = Catalogs::new(scripted(Arc::new(Mutex::new(vec![None])), Arc::new(AtomicUsize::new(0)), Duration::ZERO), Some(dir.0.clone()));
+    let list = cat.current(Source::Codex, Instant::now()).unwrap();
+    assert_eq!(ids(&list), ["gpt-x"]);
+    assert_eq!(list[0].efforts.as_deref(), Some(&["low".to_owned(), "high".to_owned()][..]));
+    assert_eq!(list[0].default_effort, None);
+    assert_eq!(list[0].display, None, "an oversized display is dropped as when it is first read");
+}
+
+#[test]
+fn a_panicking_command_fetch_does_not_block_later_refreshes() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c = calls.clone();
+    let cat = Catalogs::new(Box::new(move |_| {
+        if c.fetch_add(1, Ordering::SeqCst) == 0 { panic!("a source that panics") }
+        Some(one("ok"))
+    }), None);
+    let now = Instant::now();
+    cat.current(Source::Agy, now);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while calls.load(Ordering::SeqCst) == 0 { assert!(Instant::now() < deadline); std::thread::sleep(Duration::from_millis(10)); }
+    // Let the panicking thread unwind before asking again.
+    std::thread::sleep(Duration::from_millis(300));
+    cat.current(Source::Agy, now + RETRY_AFTER);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while calls.load(Ordering::SeqCst) < 2 { assert!(Instant::now() < deadline, "refreshing stayed set after the panic"); std::thread::sleep(Duration::from_millis(10)); }
+}
+
+/// Reads this machine's real catalogs (no authentication file, programs run with no window). Ignored by default: it depends
+/// on what is installed. Run with `node scripts/verify.mjs full -- --lib live_catalogs_of_this_machine -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn live_catalogs_of_this_machine() {
+    for source in [Source::Codex, Source::Claude, Source::Agy, Source::GentleShell, Source::OpenCode] {
+        let started = std::time::Instant::now();
+        let list = super::fetch_real(source);
+        let ids: Vec<&str> = list.iter().flatten().map(|f| f.id.as_str()).collect();
+        println!("{source:?}: {} models in {:?}: {}", ids.len(), started.elapsed(), ids.iter().take(40).copied().collect::<Vec<_>>().join(", "));
+    }
 }
