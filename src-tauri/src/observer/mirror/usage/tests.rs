@@ -43,7 +43,7 @@ impl Fixture {
         impl Drop for StopOnDrop<'_> { fn drop(&mut self) { self.0.store(true, Ordering::SeqCst); } }
         scope(|s| {
             let server = s.spawn(|| serve(&self.label, Duration::from_secs(3), &self.events, &self.usage,
-                || HostFacts { status: HostStatus { capture_enabled: true }, claude: self.claude.lock().unwrap().clone(), write_failures: *self.write_failures.lock().unwrap(), feed: self.feed.lock().unwrap().clone(), away: None }, &self.stop));
+                || HostFacts { status: HostStatus { capture_enabled: true }, claude: self.claude.lock().unwrap().clone(), write_failures: *self.write_failures.lock().unwrap(), feed: self.feed.lock().unwrap().clone(), away: None, agy: None }, &self.stop));
             let _stop = StopOnDrop(&self.stop);
             let started = Instant::now();
             while query(&self.label, Query::Status, Duration::from_secs(2)).is_err() {
@@ -384,7 +384,7 @@ fn the_observers_feed_coverage_reaches_the_feed_sink_and_follows_the_observer() 
     *f.feed.lock().unwrap() = Some(snapshot.clone());
     let (seen, on_feed) = feed_host();
     f.run(|f, _| {
-        let mirror = UsageMirror::spawn(f.label.clone(), h.sink(), h.local.clone(), h.status_sink(), h.facts_sink(), Some(on_feed), FAST);
+        let mirror = UsageMirror::spawn(f.label.clone(), h.sink(), h.local.clone(), h.status_sink(), Arc::new(|_| {}), h.facts_sink(), Some(on_feed), FAST);
         wait_until("the first coverage", || !seen.lock().unwrap().is_empty());
         assert_eq!(seen.lock().unwrap()[0], vec![(stream(Source::Claude, "s1"), Coverage::Complete)]);
         // The feed worker publishes a later pass: the next round delivers it whole.
@@ -399,7 +399,7 @@ fn an_observer_that_sends_no_feed_never_calls_the_feed_sink() {
     let (f, h) = (Fixture::new(), Host::new());
     let (seen, on_feed) = feed_host();
     f.run(|f, _| {
-        let mirror = UsageMirror::spawn(f.label.clone(), h.sink(), h.local.clone(), h.status_sink(), h.facts_sink(), Some(on_feed), FAST);
+        let mirror = UsageMirror::spawn(f.label.clone(), h.sink(), h.local.clone(), h.status_sink(), Arc::new(|_| {}), h.facts_sink(), Some(on_feed), FAST);
         wait_until("two facts rounds, so Status was answered", || h.facts().len() >= 2);
         assert!(seen.lock().unwrap().is_empty(), "no field means no call: the client keeps what it had");
         mirror.join().unwrap();

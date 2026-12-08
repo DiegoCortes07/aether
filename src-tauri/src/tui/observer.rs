@@ -48,7 +48,7 @@ use crate::observer::ownership::Ownership;
 use crate::observer::startup::{self, LaunchFailure, LaunchResult};
 use crate::observer::status_view::{Launch, LaunchReason, Mode, ObserverFacts, ObserverView};
 use crate::store::EventStore;
-use crate::usage::{ClaudeStatusSink, ClaudeUsageStatus, PlanUsage, UsageSink, UsageStore};
+use crate::usage::{AgyStatusSink, AgyUsageStatus, ClaudeStatusSink, ClaudeUsageStatus, PlanUsage, UsageSink, UsageStore};
 use serde_json::Value;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -91,6 +91,8 @@ pub(super) struct Session {
     events: Arc<EventStore>,
     usage: Arc<UsageStore>,
     claude: Arc<Mutex<ClaudeUsageStatus>>,
+    /// The observer's last word on the Antigravity status line reading; `None` until it says one.
+    agy: Arc<Mutex<Option<AgyUsageStatus>>>,
     facts: Arc<Mutex<Option<ObserverFacts>>>,
     /// The observer's last feed coverage (S4): replaced whole on each `Status` answer that carries one, never written by
     /// the terminal itself, so a reader copies it under a brief lock and AETHER sees what the observer reported.
@@ -242,15 +244,18 @@ pub(super) fn start(root: &DataRoot, launcher: impl FnOnce(&DataRoot) -> LaunchR
     let usage_sink: UsageSink = crate::observer::usage_sink(usage.clone(), Arc::new(|_| {}));
     let claude_slot = claude.clone();
     let on_status: ClaudeStatusSink = Arc::new(move |status| *claude_slot.lock().unwrap_or_else(PoisonError::into_inner) = status);
+    let agy: Arc<Mutex<Option<AgyUsageStatus>>> = Arc::default();
+    let agy_slot = agy.clone();
+    let on_agy: AgyStatusSink = Arc::new(move |status| *agy_slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(status));
     let facts_slot = facts.clone();
     let on_facts = Arc::new(move |observed| *facts_slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(observed));
     let feed: CoverageSnapshot = Arc::default();
     let feed_slot = feed.clone();
     // The copy is made by the mirror before this runs; the lock is held only for the swap, never across IPC.
     let on_feed: FeedSink = Arc::new(move |coverage| *feed_slot.lock().unwrap_or_else(PoisonError::into_inner) = coverage);
-    let usage_mirror = startup::start_usage_mirror_with_feed(root, usage_sink, usage.clone(), on_status, on_facts, on_feed);
+    let usage_mirror = startup::start_usage_mirror_with_feed(root, usage_sink, usage.clone(), on_status, on_agy, on_facts, on_feed);
 
-    Session { events, usage, claude, facts, feed, report, launch, mirror: Some(mirror), usage_mirror: Some(usage_mirror), balance: None, memory_db: root.memory_path(), hidden_polled: Mutex::new(None), hidden_seen: Mutex::default(), spend: Mutex::default(), clean: true }
+    Session { events, usage, claude, agy, facts, feed, report, launch, mirror: Some(mirror), usage_mirror: Some(usage_mirror), balance: None, memory_db: root.memory_path(), hidden_polled: Mutex::new(None), hidden_seen: Mutex::default(), spend: Mutex::default(), clean: true }
 }
 
 fn read<T: Clone>(slot: &Mutex<T>) -> T {
@@ -328,7 +333,7 @@ impl Session {
         };
         let facts = read(&self.facts);
         let balance = self.balance.as_ref().and_then(Balance::report);
-        hud_model(&word, &self.usage.all(), Some(&read(&self.claude)), now).with_build(facts.as_ref(), BUILD_ID).with_balance(balance.as_ref()).with_spend(&self.api_spend(now))
+        hud_model(&word, &self.usage.all(), Some(&read(&self.claude)), now).with_agy(read(&self.agy)).with_build(facts.as_ref(), BUILD_ID).with_balance(balance.as_ref()).with_spend(&self.api_spend(now))
     }
 
     /// What the direct API keys spent today and this month, read from the database the chat writes to

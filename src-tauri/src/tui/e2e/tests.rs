@@ -97,7 +97,7 @@ fn the_terminal_shows_a_live_observer_then_says_so_when_it_goes_away() {
     });
     let claude = ClaudeUsageStatus { state: ClaudeUsageState::Available, last_received_ms: Some(now), oauth: None };
     std::thread::scope(|s| {
-        let server = s.spawn(|| serve(&label(&root), Duration::from_secs(3), &remote, &usage, || HostFacts { status: HostStatus { capture_enabled: true }, claude: Some(claude.clone()), write_failures: None, feed: None, away: None }, &stop));
+        let server = s.spawn(|| serve(&label(&root), Duration::from_secs(3), &remote, &usage, || HostFacts { status: HostStatus { capture_enabled: true }, claude: Some(claude.clone()), write_failures: None, feed: None, away: None, agy: None }, &stop));
         let _guard = StopOnDrop(&stop);
         // The first usage query is immediate and the next is 10 s away: start the session only once the server listens.
         let slot: std::sync::Arc<std::sync::Mutex<Option<crate::observer::mirror::Report>>> = Default::default();

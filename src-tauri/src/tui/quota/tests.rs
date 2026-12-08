@@ -891,3 +891,111 @@ fn the_spend_rows_keep_anthropic_first_whatever_order_the_readings_come_in() {
     let rows: Vec<(&str, &str)> = q.entries.iter().filter(|e| matches!(e.body, Body::Spend(_))).map(|e| (e.id, e.name)).collect();
     assert_eq!(rows, [("anthropic-api", "Anthropic API"), ("openai-api", "OpenAI API")], "only the engines AETHER prices, in the panel's order");
 }
+
+// ---------- the Antigravity status line reading (odd/tasks/agy-statusline-quota.md S4) ----------
+
+fn agy_reading(read_ago_ms: u64, windows: Vec<UsageWindow>) -> PlanUsage {
+    PlanUsage { agent: Agent::Agy, plan: Some("Pro".into()), windows, updated_ms: NOW - read_ago_ms, source: "Antigravity status line".into() }
+}
+
+fn agy_windows() -> Vec<UsageWindow> {
+    vec![window("5 hours", Some(300), 37.572193, Some(90 * MIN)), window("Weekly", Some(10_080), 6.22, Some(3 * 24 * 60 * MIN))]
+}
+
+fn agy_status(state: crate::usage::AgyUsageState) -> Option<crate::usage::AgyUsageStatus> {
+    Some(crate::usage::AgyUsageStatus { state })
+}
+
+#[test]
+fn an_antigravity_reading_shows_its_windows_their_reset_and_how_old_it_is() {
+    let q = model(&[agy_reading(3 * MIN, agy_windows())], None);
+    let rows = text(&q, 60, 20);
+    let head = rows.iter().position(|row| row.contains("Antigravity")).expect("Antigravity's block");
+    assert!(rows[head].contains(" Pro ") && rows[head].ends_with("hace 3m"), "{rows:#?}");
+    assert_eq!(Line::from(rows[head].as_str()).width(), 60, "the age sits at the right edge");
+    assert!(rows[head + 1].contains("5h") && rows[head + 1].contains("62% restante") && rows[head + 1].ends_with(&word_reset(90 * MIN)), "{rows:#?}");
+    assert!(rows[head + 2].contains("Sem") && rows[head + 2].contains("94% restante"), "{rows:#?}");
+    // Under a minute old it was read just now; nobody else has an age (their readings are polled).
+    assert!(text(&model(&[agy_reading(59_000, agy_windows())], None), 60, 20)[head].ends_with("ahora"));
+    let others = model(&[plan(Agent::Claude, agy_windows()), plan(Agent::Codex, agy_windows())], None);
+    assert!(text(&others, 60, 20).iter().all(|row| !row.contains("hace") && !row.contains("ahora") && !row.contains("obsoleta")));
+}
+
+#[test]
+fn an_antigravity_reading_older_than_fifteen_minutes_says_obsoleta_in_every_layout() {
+    let edge = model(&[agy_reading(15 * MIN, agy_windows())], None);
+    assert!(text(&edge, 60, 20).iter().any(|row| row.ends_with("hace 15m")), "fifteen minutes is still fresh");
+    let old = model(&[agy_reading(125 * MIN, agy_windows())], None);
+    let rows = text(&old, 60, 20);
+    assert!(rows.iter().any(|row| row.contains("Antigravity") && row.ends_with("obsoleta · 2h 05m")), "{rows:#?}");
+    assert!(rows.iter().any(|row| row.contains("62% restante")), "the numbers stay, with their age: {rows:#?}");
+    // One row per provider, and the one line over the chat: the word alone.
+    let compact = text(&old, 70, 3);
+    assert!(compact.iter().any(|row| row.contains("Antigravity") && row.contains("obsoleta") && row.contains("62%")), "{compact:#?}");
+    let line = line_text(&old.rail_line(79));
+    assert!(line.contains("62%") && line.contains("94%") && line.ends_with(" obsoleta"), "{line}");
+    let fresh = model(&[agy_reading(3 * MIN, agy_windows())], None);
+    assert!(!text(&fresh, 70, 3).concat().contains("hace") && !line_text(&fresh.rail_line(79)).contains("hace"), "a fresh reading adds no words to the short forms");
+    // The rail's column: beside the name when it fits, under it when it does not.
+    let rail: Vec<String> = fresh.rail_lines(22).iter().map(line_text).collect();
+    assert!(rail.iter().any(|row| row.contains("Antigravity") && row.ends_with("hace 3m") && row.chars().count() == 22), "{rail:#?}");
+    let rail: Vec<String> = old.rail_lines(22).iter().map(line_text).collect();
+    let name = rail.iter().position(|row| row.ends_with("Antigravity")).expect("the name alone");
+    assert_eq!(rail[name + 1], format!("{}obsoleta · 2h 05m", " ".repeat(22 - 17)), "{rail:#?}");
+}
+
+#[test]
+fn an_antigravity_window_whose_reset_has_passed_reads_reiniciado() {
+    let passed = UsageWindow { label: "5 hours".into(), used_percent: 80.0, window_mins: Some(300), resets_at: Some(NOW - 1) };
+    let q = model(&[agy_reading(20 * MIN, vec![passed, window("Weekly", Some(10_080), 6.22, Some(3 * 24 * 60 * MIN))])], None);
+    assert_eq!(rows_of(&q, "agy")[0], "5h  ▕██████████▏ reiniciado", "nothing of a window that has reset is used");
+    assert!(rows_of(&q, "agy")[1].contains("94% restante"));
+}
+
+#[test]
+fn antigravity_without_a_reading_says_why_in_fixed_words() {
+    use crate::usage::AgyUsageState as S;
+    let cases = [
+        (S::NotInstalled, "Falta el hook de agy"),
+        (S::Waiting, "Esperando a agy"),
+        (S::Unreadable, "Lectura ilegible"),
+        (S::NoQuota, "Sin cuotas en uso"),
+    ];
+    for (state, why) in cases {
+        let q = model(&[], None).with_agy(agy_status(state));
+        let rows = text(&q, 60, 20);
+        let head = rows.iter().position(|row| row.contains("Antigravity")).expect("its own block");
+        assert_eq!((rows[head + 1].as_str(), rows[head + 2].as_str()), (" sin lectura", format!(" ({why})").as_str()), "{rows:#?}");
+        assert!(text(&q, 70, 3).iter().any(|row| row.contains("Antigravity") && row.ends_with(&format!("sin lectura ({why})"))), "one row per provider says it too");
+        // The rail: under «sin lectura», when it fits its column.
+        let rail: Vec<String> = q.rail_lines(22).iter().map(line_text).collect();
+        let name = rail.iter().position(|row| row.ends_with("Antigravity")).expect("the name alone");
+        assert_eq!(rail[name + 2].trim_start(), format!("({why})"), "{rail:#?}");
+        assert!(rail.iter().all(|row| !row.contains("Esperando la línea")), "Claude's longer reason does not fit the column and stays out: {rail:#?}");
+    }
+    // Nothing said by the observer, a state this build does not know, or a reading on its way: the quiet shared row.
+    for quiet in [None, agy_status(S::Unknown), agy_status(S::Available)] {
+        assert_eq!(model(&[], None).with_agy(quiet), model(&[], None));
+    }
+    // The reason is only for a missing reading; it never replaces windows.
+    let read = model(&[agy_reading(MIN, agy_windows())], None);
+    assert_eq!(read.clone().with_agy(agy_status(S::NotInstalled)), read);
+}
+
+#[test]
+fn two_antigravity_families_keep_their_name_on_every_window_the_week_too() {
+    let windows = vec![
+        window("Gem · 5h", Some(300), 10.0, None), window("Gem · weekly", Some(10_080), 20.0, None),
+        window("3P · 5h", Some(300), 30.0, None), window("3P · weekly", Some(10_080), 40.0, None),
+    ];
+    let q = model(&[agy_reading(MIN, windows)], None);
+    let labels: Vec<&str> = batteries(&q, "agy").iter().map(|b| b.label.as_str()).collect();
+    assert_eq!(labels, ["Gem 5h", "Gem Sem", "3P 5h", "3P Sem"]);
+    // The rail's column gives these labels their cells instead of cutting them to three.
+    let rail: Vec<String> = q.rail_lines(22).iter().map(line_text).collect();
+    let name = rail.iter().position(|row| row.contains("Antigravity")).unwrap();
+    for (row, label) in rail[name + 1..name + 5].iter().zip(labels) {
+        assert!(row.starts_with(&format!("{label} ")) && row.chars().count() == 22, "{rail:#?}");
+    }
+    assert!(rail[name + 1].ends_with(" 90%") && rail[name + 4].ends_with(" 60%"), "{rail:#?}");
+}

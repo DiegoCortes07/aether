@@ -139,7 +139,7 @@ fn answered_with(answer: Response) -> Result<(), StopError> {
 
 #[test]
 fn any_answer_other_than_stopping_is_unexpected() {
-    assert_eq!(answered_with(Response::Usage { usage: vec![], claude_status: None }), Err(StopError::Unexpected));
+    assert_eq!(answered_with(Response::Usage { usage: vec![], claude_status: None, agy_status: None }), Err(StopError::Unexpected));
     assert_eq!(answered_with(Response::Error { code: crate::observer::api::ErrorCode::Internal }), Err(StopError::Unexpected));
     assert_eq!(answered_with(Response::Stopping {}), Ok(()));
 }

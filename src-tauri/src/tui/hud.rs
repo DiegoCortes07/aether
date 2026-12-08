@@ -76,6 +76,16 @@ impl HudModel {
         self
     }
 
+    /// The same model with why Antigravity has no reading, as the observer said it (`Quota::with_agy`).
+    pub(super) fn with_agy(mut self, status: Option<crate::usage::AgyUsageStatus>) -> Self {
+        self.quota = self.quota.with_agy(status);
+        #[cfg(test)]
+        {
+            self.segments = self.quota.segments();
+        }
+        self
+    }
+
     /// The same model with what is left in DeepSeek in its quota panel (T20f, S27; `Quota::with_balance`). It is part of
     /// the model, so a new amount redraws on the next tick like any other change.
     pub(super) fn with_balance(mut self, report: Option<&crate::deepseek_balance::Report>) -> Self {

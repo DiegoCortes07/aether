@@ -6,7 +6,7 @@ use super::feed_wire::{self, FeedStream};
 use crate::agent_feed::worker::CoverageSnapshot;
 use super::protocol::MAX_FRAME_BYTES;
 use crate::store::{EventCursor, EventPage, EventStore, MAX_EVENT_PAGE_SIZE};
-use crate::usage::{ClaudeUsageStatus, PlanUsage, UsageStore};
+use crate::usage::{AgyUsageStatus, ClaudeUsageStatus, PlanUsage, UsageStore};
 use serde::{Deserialize, Serialize};
 
 /// Largest serialized `Response`: 64 KiB of headroom below the protocol frame limit.
@@ -64,6 +64,9 @@ pub(crate) enum Response {
         usage: Vec<PlanUsage>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         claude_status: Option<ClaudeUsageStatus>,
+        /// Where the passive Antigravity reading stands; optional both ways like `claude_status`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agy_status: Option<AgyUsageStatus>,
     },
     /// Answers `Request::Away`: at most `away::MAX_ROWS` rows, worst first, how many more and whether part of the time
     /// nobody watched. An observer without the log answers `Error { code: Internal }`.
@@ -91,10 +94,12 @@ pub(crate) struct HostFacts {
     pub feed: Option<CoverageSnapshot>,
     /// What the host saw happen, for `Away` (a handle only).
     pub away: Option<AwaySource>,
+    /// Why there is, or is not, an Antigravity status line reading (`agy_statusline`).
+    pub agy: Option<AgyUsageStatus>,
 }
 
 impl From<HostStatus> for HostFacts {
-    fn from(status: HostStatus) -> Self { Self { status, claude: None, write_failures: None, feed: None, away: None } }
+    fn from(status: HostStatus) -> Self { Self { status, claude: None, write_failures: None, feed: None, away: None, agy: None } }
 }
 
 /// The host's log of what happened and its database, to answer `Away`.
@@ -121,11 +126,11 @@ fn fits(response: &Response) -> Result<bool, ()> {
 }
 
 #[cfg(test)]
-pub(crate) fn dispatch(request: &Request, inputs: &Inputs) -> Response { dispatch_with(request, inputs, None, None, None, None) }
+pub(crate) fn dispatch(request: &Request, inputs: &Inputs) -> Response { dispatch_with(request, inputs, None, None, None, None, None) }
 
-/// `dispatch` plus the host's Claude status (only `Usage` carries it), write-failure count and feed coverage (only `Status` does).
+/// `dispatch` plus the host's Claude and Antigravity statuses (only `Usage` carries them), write-failure count and feed coverage (only `Status` does).
 /// The feed lock is held only for the copy; a `Status` over budget with it is sent without it. `away` answers `Away`.
-pub(crate) fn dispatch_with(request: &Request, inputs: &Inputs, claude: Option<ClaudeUsageStatus>, write_failures: Option<u64>, feed: Option<&CoverageSnapshot>, away: Option<&AwaySource>) -> Response {
+pub(crate) fn dispatch_with(request: &Request, inputs: &Inputs, claude: Option<ClaudeUsageStatus>, agy: Option<AgyUsageStatus>, write_failures: Option<u64>, feed: Option<&CoverageSnapshot>, away: Option<&AwaySource>) -> Response {
     match request {
         Request::Away { since } => match away {
             Some(source) => {
@@ -153,7 +158,7 @@ pub(crate) fn dispatch_with(request: &Request, inputs: &Inputs, claude: Option<C
         },
         Request::Stop {} => Response::Stopping {},
         Request::Usage {} => {
-            let response = Response::Usage { usage: inputs.usage.all(), claude_status: claude };
+            let response = Response::Usage { usage: inputs.usage.all(), claude_status: claude, agy_status: agy };
             match fits(&response) {
                 Ok(true) => response,
                 Ok(false) => error(ErrorCode::ResponseTooLarge),

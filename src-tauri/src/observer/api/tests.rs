@@ -39,7 +39,7 @@ fn status_reports_epoch_highwater_and_capture_flag() {
 fn usage_returns_the_store_snapshot() {
     let (events, usages) = (EventStore::new(1), UsageStore::new());
     usages.set(usage(7));
-    assert_eq!(run(&Request::Usage {}, &events, &usages, true), Response::Usage { usage: vec![usage(7)], claude_status: None });
+    assert_eq!(run(&Request::Usage {}, &events, &usages, true), Response::Usage { usage: vec![usage(7)], claude_status: None, agy_status: None });
 }
 
 #[test]
@@ -120,7 +120,7 @@ fn wire_json_round_trips_and_rejects_unknown_fields() {
         assert_eq!(serde_json::from_str::<Request>(&serde_json::to_string(&request).unwrap()).unwrap(), request);
     }
     let responses = [Response::Status { epoch: "e".into(), highwater: 0, capture_enabled: false, write_failures: None, build: None, feed: None },
-        Response::Usage { usage: vec![usage(1)], claude_status: None }, Response::Stopping {}, Response::Error { code: ErrorCode::InvalidLimit }];
+        Response::Usage { usage: vec![usage(1)], claude_status: None, agy_status: None }, Response::Stopping {}, Response::Error { code: ErrorCode::InvalidLimit }];
     for response in responses {
         assert_eq!(serde_json::from_str::<Response>(&serde_json::to_string(&response).unwrap()).unwrap(), response);
     }
@@ -228,7 +228,7 @@ fn empty_store_responses() {
     let (page, omitted) = events_of(run(&after(None, 256), &events, &usages, true));
     assert_eq!((omitted, page.events.len(), page.next.sequence, page.gap), (0, 0, 0, None));
     assert!(matches!(run(&Request::Status {}, &events, &usages, true), Response::Status { highwater: 0, .. }));
-    assert_eq!(run(&Request::Usage {}, &events, &usages, true), Response::Usage { usage: vec![], claude_status: None });
+    assert_eq!(run(&Request::Usage {}, &events, &usages, true), Response::Usage { usage: vec![], claude_status: None, agy_status: None });
 }
 
 #[test]
@@ -245,7 +245,7 @@ fn claude_status() -> ClaudeUsageStatus {
 }
 
 fn run_with(request: &Request, events: &EventStore, usage: &UsageStore, claude: Option<ClaudeUsageStatus>) -> Response {
-    dispatch_with(request, &Inputs { events, usage, status: HostStatus { capture_enabled: true } }, claude, None, None, None)
+    dispatch_with(request, &Inputs { events, usage, status: HostStatus { capture_enabled: true } }, claude, None, None, None, None)
 }
 
 #[test]
@@ -253,8 +253,8 @@ fn usage_carries_the_claude_status_when_the_host_has_one() {
     let (events, usages) = (EventStore::new(1), UsageStore::new());
     usages.set(usage(7));
     assert_eq!(run_with(&Request::Usage {}, &events, &usages, Some(claude_status())),
-        Response::Usage { usage: vec![usage(7)], claude_status: Some(claude_status()) });
-    assert_eq!(run_with(&Request::Usage {}, &events, &usages, None), Response::Usage { usage: vec![usage(7)], claude_status: None });
+        Response::Usage { usage: vec![usage(7)], claude_status: Some(claude_status()), agy_status: None });
+    assert_eq!(run_with(&Request::Usage {}, &events, &usages, None), Response::Usage { usage: vec![usage(7)], claude_status: None, agy_status: None });
 }
 
 #[test]
@@ -269,13 +269,13 @@ fn the_status_does_not_change_other_responses() {
 #[test]
 fn a_usage_frame_without_the_field_still_decodes_and_none_is_not_serialized() {
     let old = r#"{"type":"usage","usage":[]}"#;
-    assert_eq!(serde_json::from_str::<Response>(old).unwrap(), Response::Usage { usage: vec![], claude_status: None });
-    assert_eq!(serde_json::to_string(&Response::Usage { usage: vec![], claude_status: None }).unwrap(), old);
+    assert_eq!(serde_json::from_str::<Response>(old).unwrap(), Response::Usage { usage: vec![], claude_status: None, agy_status: None });
+    assert_eq!(serde_json::to_string(&Response::Usage { usage: vec![], claude_status: None, agy_status: None }).unwrap(), old);
 }
 
 #[test]
 fn a_usage_frame_with_the_status_round_trips() {
-    let response = Response::Usage { usage: vec![usage(1)], claude_status: Some(claude_status()) };
+    let response = Response::Usage { usage: vec![usage(1)], claude_status: Some(claude_status()), agy_status: None };
     let json = serde_json::to_string(&response).unwrap();
     assert!(json.contains(r#""claude_status":{"state":"waitingForStatusline","lastReceivedMs":null,"oauth":{"state":"rateLimited","retryInMins":3}}"#), "{json}");
     assert_eq!(serde_json::from_str::<Response>(&json).unwrap(), response);
@@ -297,7 +297,7 @@ fn the_status_json_is_pinned() {
 #[test]
 fn the_budget_is_unchanged_and_counts_the_status() {
     assert_eq!(RESPONSE_BUDGET_BYTES, MAX_FRAME_BYTES - 64 * 1024);
-    let small = serde_json::to_vec(&Response::Usage { usage: vec![], claude_status: Some(claude_status()) }).unwrap();
+    let small = serde_json::to_vec(&Response::Usage { usage: vec![], claude_status: Some(claude_status()), agy_status: None }).unwrap();
     assert!(small.len() < 256);
     let (events, usages) = (EventStore::new(1), UsageStore::new());
     let mut big = usage(1);
@@ -314,7 +314,7 @@ fn a_baseline_frame_decodes_and_a_status_frame_is_tolerated_by_an_old_reader() {
     assert_eq!(serde_json::to_string(&r).unwrap(), baseline, "None re-encodes byte-identically");
     #[derive(Deserialize)] #[serde(tag = "type", rename_all = "snake_case")]
     enum Old { Usage { usage: Vec<PlanUsage> }, #[allow(dead_code)] Status {} }
-    let with = serde_json::to_string(&Response::Usage { usage: vec![usage(1)], claude_status: Some(claude_status()) }).unwrap();
+    let with = serde_json::to_string(&Response::Usage { usage: vec![usage(1)], claude_status: Some(claude_status()), agy_status: None }).unwrap();
     assert!(matches!(serde_json::from_str::<Old>(&with).unwrap(), Old::Usage { usage } if usage.len() == 1));
 }
 
@@ -322,7 +322,7 @@ fn a_baseline_frame_decodes_and_a_status_frame_is_tolerated_by_an_old_reader() {
 #[test]
 fn the_status_is_counted_in_the_budget_boundary() {
     let (events, usages) = (EventStore::new(1), UsageStore::new());
-    let len0 = |c: Option<ClaudeUsageStatus>| serde_json::to_vec(&Response::Usage { usage: vec![{ let mut u = usage(1); u.plan = Some(String::new()); u }], claude_status: c }).unwrap().len();
+    let len0 = |c: Option<ClaudeUsageStatus>| serde_json::to_vec(&Response::Usage { usage: vec![{ let mut u = usage(1); u.plan = Some(String::new()); u }], claude_status: c, agy_status: None }).unwrap().len();
     let max = RESPONSE_BUDGET_BYTES - len0(Some(claude_status()));
     for (n, fits) in [(max, true), (max + 1, false)] {
         let mut u = usage(1); u.plan = Some("p".repeat(n)); usages.set(u);
@@ -332,7 +332,7 @@ fn the_status_is_counted_in_the_budget_boundary() {
 
 fn status_with(write_failures: Option<u64>) -> Response {
     let events = EventStore::new(1);
-    dispatch_with(&Request::Status {}, &Inputs { events: &events, usage: &UsageStore::new(), status: HostStatus { capture_enabled: true } }, None, write_failures, None, None)
+    dispatch_with(&Request::Status {}, &Inputs { events: &events, usage: &UsageStore::new(), status: HostStatus { capture_enabled: true } }, None, None, write_failures, None, None)
 }
 
 
@@ -403,7 +403,7 @@ fn the_build_field_is_additive_on_the_wire() {
 
 fn status_feed(feed: Option<&CoverageSnapshot>) -> Response {
     let events = EventStore::new(1);
-    dispatch_with(&Request::Status {}, &Inputs { events: &events, usage: &UsageStore::new(), status: HostStatus { capture_enabled: true } }, None, None, feed, None)
+    dispatch_with(&Request::Status {}, &Inputs { events: &events, usage: &UsageStore::new(), status: HostStatus { capture_enabled: true } }, None, None, None, feed, None)
 }
 
 fn snapshot_of(n: usize) -> CoverageSnapshot {

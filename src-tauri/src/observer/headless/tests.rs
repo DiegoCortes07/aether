@@ -185,12 +185,13 @@ fn composition_has_no_verification_notifier_backend_or_credentialed_pollers() {
     let root = DataRoot::new(base.to_path_buf()).unwrap();
     let headless = Headless::start(&root, config(&base, true)).unwrap();
     // Exhaustive: a new field (scheduler, notifier, backend, ...) must be added here on purpose.
-    let Headless { events: _, usage: _, capture_text: _, claude_status: _, memory, away: _, monitor: _, capture, usage_workers } = &headless;
+    let Headless { events: _, usage: _, capture_text: _, claude_status: _, memory, away: _, monitor: _, capture, usage_workers, agy_status: _, agy_reader } = &headless;
     let native = &capture.native;
     assert!(native.feed.is_some() && memory.is_some(), "digest feed persists local observations");
     assert!(native.oauth.is_none() && native.codex_usage.is_none() && native.ticker.is_none());
     assert_eq!(native.handles.len(), 2, "offline starts AGY and Codex watchers only");
     assert!(usage_workers.is_empty(), "usage_pollers off starts no quota poller");
+    assert!(agy_reader.is_none(), "nor the reader of the Antigravity status line reading");
     stop_bounded(headless);
 }
 
@@ -292,8 +293,8 @@ fn the_collectors_claude_status_reaches_the_slot_and_the_usage_response() {
     assert_eq!((status.state.clone(), status.oauth), (ClaudeUsageState::Available, None));
     let host = headless.status();
     let inputs = Inputs { events: headless.events(), usage: headless.usage(), status: host.status };
-    match dispatch_with(&Request::Usage {}, &inputs, host.claude, host.write_failures, None, None) {
-        Response::Usage { usage, claude_status } => assert_eq!((usage.len(), claude_status), (1, Some(status))),
+    match dispatch_with(&Request::Usage {}, &inputs, host.claude, host.agy, host.write_failures, None, None) {
+        Response::Usage { usage, claude_status, .. } => assert_eq!((usage.len(), claude_status), (1, Some(status))),
         other => panic!("unexpected {other:?}"),
     }
     assert_eq!(post(headless.collector_addr(), "/usage/claude", r#"{"x":1}"#), 200);
@@ -310,7 +311,7 @@ fn the_memory_write_failure_count_reaches_the_status_response_and_is_absent_with
     let host = headless.status();
     assert_eq!(host.write_failures, Some(0), "a healthy database has counted no failure");
     let inputs = Inputs { events: headless.events(), usage: headless.usage(), status: host.status };
-    assert!(matches!(dispatch_with(&Request::Status {}, &inputs, None, host.write_failures, host.feed.as_ref(), None),
+    assert!(matches!(dispatch_with(&Request::Status {}, &inputs, None, None, host.write_failures, host.feed.as_ref(), None),
         Response::Status { write_failures: Some(0), capture_enabled: true, .. }));
     stop_bounded(headless);
 
@@ -338,13 +339,13 @@ fn a_session_that_stops_with_an_error_reaches_the_away_answer() {
     let report = loop {
         let host = headless.status();
         let inputs = Inputs { events: headless.events(), usage: headless.usage(), status: host.status };
-        let Response::Away { report } = dispatch_with(&Request::Away { since }, &inputs, None, None, None, host.away.as_ref()) else { panic!("an observer with the log answers Away") };
+        let Response::Away { report } = dispatch_with(&Request::Away { since }, &inputs, None, None, None, None, host.away.as_ref()) else { panic!("an observer with the log answers Away") };
         if !report.rows.is_empty() || std::time::Instant::now() > deadline { break report; }
         std::thread::sleep(std::time::Duration::from_millis(20));
     };
     assert_eq!(report.rows.iter().map(|r| (r.id.as_str(), r.kind, r.agent.as_str())).collect::<Vec<_>>(), vec![("error:s", crate::away::RowKind::Red, "claude")]);
     let inputs = Inputs { events: headless.events(), usage: headless.usage(), status: headless.status().status };
-    assert!(matches!(dispatch_with(&Request::Away { since }, &inputs, None, None, None, None), Response::Error { code: crate::observer::api::ErrorCode::Internal }));
+    assert!(matches!(dispatch_with(&Request::Away { since }, &inputs, None, None, None, None, None), Response::Error { code: crate::observer::api::ErrorCode::Internal }));
     stop_bounded(headless);
 }
 

@@ -43,17 +43,18 @@ pub(crate) fn start_mirror(
 }
 
 /// Client mode: merges the usage snapshots of the observer owning `root` through `sink` (the normal usage sink), only
-/// entries newer than `store`'s, reports the observer's own facts (`Status`) to `on_facts` and its feed coverage to
+/// entries newer than `store`'s, reports its Antigravity reading status to `on_agy`, the observer's own facts (`Status`) to `on_facts` and its feed coverage to
 /// `on_feed` on each `Status` answer that carries one. Same label derivation as `start_mirror`.
 pub(crate) fn start_usage_mirror_with_feed(
     root: &DataRoot,
     sink: crate::usage::UsageSink,
     store: Arc<crate::usage::UsageStore>,
     on_status: crate::usage::ClaudeStatusSink,
+    on_agy: crate::usage::AgyStatusSink,
     on_facts: super::status_view::FactsSink,
     on_feed: super::mirror::FeedSink,
 ) -> super::mirror::UsageMirror {
-    super::mirror::UsageMirror::start_with_feed(super::cli::label(root), sink, store, on_status, on_facts, on_feed)
+    super::mirror::UsageMirror::start_with_feed(super::cli::label(root), sink, store, on_status, on_agy, on_facts, on_feed)
 }
 
 #[cfg(test)]
