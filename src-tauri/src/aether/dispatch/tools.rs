@@ -66,8 +66,7 @@ const NO_SESSION: &str = "sin datos: no se observó ninguna sesión de su agente
 /// The mission as AETHER records it at the launch and explains it later: what it was asked (the handoff's objective,
 /// else the task typed to the agent without AETHER's closing line) and why (the handoff's context; a typed task has none).
 fn brief_of(m: &MissionRequest, created_ms: u64) -> crate::persistence::MissionBrief {
-    let typed = m.task.strip_suffix(crate::aether::edit::handoff::FINISH_LINE)
-        .or_else(|| m.task.strip_suffix(crate::aether::edit::handoff::SHORT_FINISH_LINE)).unwrap_or(&m.task);
+    let typed = task_without_closing_instruction(&m.task);
     let (objective, why) = match &m.motive {
         Some(motive) => (motive.objective.as_str(), Some(motive.why.as_str())),
         None => (typed, None),
@@ -110,9 +109,7 @@ impl MissionRequest {
     /// else its task without the closing line every mission gets.
     pub fn purpose(&self) -> &str {
         if let Some(objective) = self.motive.as_ref().map(|m| m.objective.trim()).filter(|o| !o.is_empty()) { return objective; }
-        let task = self.task.as_str();
-        task.strip_suffix(crate::aether::edit::handoff::FINISH_LINE)
-            .or_else(|| task.strip_suffix(crate::aether::edit::handoff::SHORT_FINISH_LINE)).map_or(task, str::trim_end)
+        task_without_closing_instruction(&self.task)
     }
 
     /// What the confirmation says it will do.
@@ -163,6 +160,12 @@ fn gentle_shell_serves(model: &str, programs: &[crate::terminal::protocol::Progr
     let program = crate::terminal::protocol::PROGRAM_GENTLE_SHELL;
     let canonical = crate::terminal::gentle_profiles::canonical_model(model);
     (programs.iter().any(|p| p.id == program && p.available) && crate::terminal::launch_models::gentle_shell_names().contains(&canonical.as_str())).then(|| program.to_owned())
+}
+
+fn task_without_closing_instruction(task: &str) -> &str {
+    use crate::aether::edit::handoff::{FINISH_LINE, SHORT_FINISH_LINE, TASK_DONE_INSTRUCTION};
+    [FINISH_LINE, SHORT_FINISH_LINE, TASK_DONE_INSTRUCTION].into_iter()
+        .find_map(|instruction| task.strip_suffix(instruction)).map_or(task, str::trim_end)
 }
 
 /// `task` followed by AETHER's closing line, when there is a task and the two fit in what a terminal is sent at once.
@@ -621,7 +624,11 @@ impl Aether {
         let recommended = self.recommended_launch(&pick.program, &task, pick.kind);
         // A mission typed straight into the agent ends with how to leave its branch ready to integrate (a handoff carries
         // the same in its own section). It is part of the task the card shows, so what is approved is what is typed.
-        let task = if brief.is_none() && folder.is_none() { with_finish(task) } else { task };
+        let task = match (brief.is_some(), folder.is_some()) {
+            (true, _) => task,
+            (false, false) => with_finish(task),
+            (false, true) => crate::aether::edit::handoff::with_task_done_instruction(task),
+        };
         let request = MissionRequest { id, plan, program: pick.program, label: pick.label, reason: pick.reason, task, launch, note, recommended, in_words: !choosing, motive: None };
         if let Some(brief) = brief { return self.ask_delegation(request, brief, danger); }
         // The mission's own repo decides: a project may be stricter than the global autonomy, never looser than its master switch.

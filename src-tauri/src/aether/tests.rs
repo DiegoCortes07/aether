@@ -2772,12 +2772,13 @@ fn a_new_agent_with_a_task_starts_after_a_yes_and_gets_its_first_instruction_whe
     let folder = b.project("blog");
     *b.seq.replies.lock().unwrap() = VecDeque::from([call("start_agent", &format!(r#"{{"program":"claude","folder":"{}","task":"crea el esqueleto de la web"}}"#, esc(&folder)))]);
     let q = b.aether.say("crea un Claude que haga el esqueleto").unwrap().reply;
-    assert!(q.contains("iniciar claude en ") && q.contains("pasarle esta tarea: «crea el esqueleto de la web»"), "{q}");
+    let task = format!("crea el esqueleto de la web {}", super::edit::handoff::TASK_DONE_INSTRUCTION);
+    assert!(q.contains("iniciar claude en ") && q.contains(&format!("pasarle esta tarea: «{task}»")), "{q}");
     assert!(b.host.log.lock().unwrap().is_empty());
     let done = b.aether.say("sí").unwrap().reply;
     assert!(done.starts_with("Hecho. Agente iniciado.") && done.contains("Le paso la tarea"), "{done}");
     assert!(wait_for(|| b.host.log.lock().unwrap().len() >= 3), "{:?}", b.host.log.lock().unwrap());
-    assert_eq!(*b.host.log.lock().unwrap(), vec![format!("spawn claude {folder}"), "n1:crea el esqueleto de la web".to_string(), "n1:\r".to_string()]);
+    assert_eq!(*b.host.log.lock().unwrap(), vec![format!("spawn claude {folder}"), format!("n1:{task}"), "n1:\r".to_string()]);
     assert!(wait_for(|| b.says().iter().any(|s| s.starts_with("Ya le pasé la tarea al agente nuevo"))));
     let a = b.memory.audit_list(10);
     assert!(a.iter().any(|e| e.action_kind == "aether_task" && e.execution_status == "ok"));

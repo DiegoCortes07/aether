@@ -192,6 +192,52 @@ pub fn reasoning_pulse(raw: &str) -> Option<String> {
 }
 
 impl AgentEvent {
+    /// Whether this tool call launches a process that can outlive the turn. Background sub-agents are tracked separately.
+    pub(crate) fn launches_background_process(&self) -> bool {
+        if self.kind != Kind::ToolStart { return false; }
+        if let Some(tool) = self.tool.as_deref() {
+            if tool.eq_ignore_ascii_case("Agent") || tool.eq_ignore_ascii_case("Task") { return false; }
+            // Pi reports the dedicated tool name even when no input text is captured.
+            if tool.eq_ignore_ascii_case("bash_background") || tool.eq_ignore_ascii_case("monitor") { return true; }
+        }
+        let Some(input) = self.text.as_deref() else { return false; };
+        match serde_json::from_str::<serde_json::Value>(input) {
+            Ok(input) => input.get("run_in_background").and_then(serde_json::Value::as_bool) == Some(true),
+            // Claude's capture may clip compact JSON after the flag.
+            Err(_) => input.contains(r#""run_in_background":true"#),
+        }
+    }
+
+    /// A completion declaration comes only from captured root assistant text, never from activity or tool output.
+    pub fn declares_task_done(&self) -> bool {
+        if self.kind != Kind::Message || self.asks || self.tool.is_some()
+            || self.actor.is_some() || self.actor_id.is_some() || self.parent_session_id.is_some()
+        {
+            return false;
+        }
+        let Some(text) = self.text.as_deref() else { return false };
+        // Codex silently clips at 4,000 characters. At the boundary we cannot prove the marker was last.
+        if self.agent == Agent::Codex && text.chars().take(4_000).count() == 4_000 { return false; }
+        let mut lines = text.lines();
+        if !matches!(lines.next_back(), Some("AETHER:TASK_DONE" | "RAMA LISTA PARA INTEGRAR: sí")) {
+            return false;
+        }
+        // An example in an unclosed Markdown fence is not an instruction from the assistant.
+        let mut fence = None;
+        for line in lines {
+            let line = line.trim_start();
+            let Some(first @ (b'`' | b'~')) = line.as_bytes().first().copied() else { continue };
+            let count = line.bytes().take_while(|b| *b == first).count();
+            if count < 3 { continue; }
+            match fence {
+                None => fence = Some((first, count)),
+                Some((open, width)) if open == first && count >= width && line[count..].trim().is_empty() => fence = None,
+                _ => {}
+            }
+        }
+        fence.is_none()
+    }
+
     pub fn new(agent: Agent, session_id: impl Into<String>, ts: u64, kind: Kind) -> Self {
         Self {
             id: uuid::Uuid::new_v4().to_string(),
@@ -222,6 +268,47 @@ impl AgentEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn declares_task_done_only_on_an_exact_unquoted_final_line() {
+        for agent in [Agent::Claude, Agent::Codex, Agent::Agy, Agent::Opencode] {
+            let mut event = AgentEvent::new(agent, "root", 1, Kind::Message);
+            if agent == Agent::Claude { event.source = Some("gentle-shell".into()); }
+            for text in ["AETHER:TASK_DONE", "Resumen\r\nAETHER:TASK_DONE\r\n", "Resumen\nRAMA LISTA PARA INTEGRAR: sí"] {
+                event.text = Some(text.into());
+                assert!(event.declares_task_done(), "{agent:?}: {text:?}");
+            }
+            for text in ["", "AETHER:TASK_DONE\nSigo trabajando", "Listo AETHER:TASK_DONE", "AETHER:TASK_DONE ",
+                " AETHER:TASK_DONE", "> AETHER:TASK_DONE", "`AETHER:TASK_DONE`", "```text\nAETHER:TASK_DONE\n```",
+                "~~~text\nAETHER:TASK_DONE", "RAMA LISTA PARA INTEGRAR: no", "SIN CAMBIOS", "RAMA LISTA PARA INTEGRAR: sí, casi"] {
+                event.text = Some(text.into());
+                assert!(!event.declares_task_done(), "{agent:?}: {text:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn declares_task_done_rejects_non_assistant_child_and_unreliable_events() {
+        let mut event = AgentEvent::new(Agent::Codex, "root", 1, Kind::Message);
+        assert!(!event.declares_task_done(), "capture off");
+        event.detail = Some("AETHER:TASK_DONE".into());
+        assert!(!event.declares_task_done(), "detail is not assistant text");
+        event.text = Some("AETHER:TASK_DONE".into());
+        for kind in [Kind::Prompt, Kind::ToolEnd, Kind::Reasoning, Kind::TurnEnd, Kind::SessionEnd, Kind::SubagentEnd, Kind::Observation] {
+            assert!(!AgentEvent { kind, ..event.clone() }.declares_task_done(), "{kind:?}");
+        }
+        for child in [AgentEvent { actor: Some("Explore".into()), ..event.clone() },
+            AgentEvent { actor_id: Some("child".into()), ..event.clone() },
+            AgentEvent { parent_session_id: Some("parent".into()), ..event.clone() },
+            AgentEvent { tool: Some("shell".into()), ..event.clone() },
+            AgentEvent { asks: true, ..event.clone() }] {
+            assert!(!child.declares_task_done(), "{child:?}");
+        }
+        event.text = Some(format!("{}\nAETHER:TASK_DONE", "x".repeat(3_982)));
+        assert!(event.declares_task_done());
+        event.text = Some(format!("{}\nAETHER:TASK_DONE", "x".repeat(3_983)));
+        assert!(!event.declares_task_done(), "could be a silently clipped Codex prefix");
+    }
 
     #[test]
     fn confidence_is_omitted_when_absent_and_named_on_the_wire_when_set() {

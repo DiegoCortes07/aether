@@ -1652,6 +1652,7 @@ fn a_folder_mission_with_a_handoff_is_not_told_to_commit_on_a_branch() {
     let md = std::fs::read_to_string(entry.path()).unwrap();
     assert!(!md.contains("en esta rama") && !md.contains("RAMA LISTA PARA INTEGRAR"), "{md}");
     assert!(md.contains("no ejecutes git init") && md.contains("resume qué archivos cambiaste"), "{md}");
+    assert!(md.contains(super::handoff::TASK_DONE_INSTRUCTION), "{md}");
     assert!(!folder.join(".git").exists());
     let _ = std::fs::remove_dir_all(root);
 }

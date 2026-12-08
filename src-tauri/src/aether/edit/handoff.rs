@@ -17,6 +17,18 @@ pub(crate) const FINISH: &str = "Deja la rama lista para integrar antes de dar l
 - Si alguna prueba falla, nunca cierres con `RAMA LISTA PARA INTEGRAR: sí` ni la descartes como ajena en silencio: corrígela si viene de tus cambios o cierra con `RAMA LISTA PARA INTEGRAR: no` nombrando los tests fallidos exactos y por qué parecen preexistentes.\n\
 - No integres la rama ni publiques nada: de eso se encarga el usuario.\n\
 - Cierra tu respuesta con una sola línea: `RAMA LISTA PARA INTEGRAR: sí`, o `RAMA LISTA PARA INTEGRAR: no` seguida de qué falta, o `SIN CAMBIOS` seguida del motivo si no cambiaste nada.";
+pub(crate) const TASK_DONE_INSTRUCTION: &str = "Solo cuando la tarea haya terminado, cierra tu respuesta con una última línea exacta: AETHER:TASK_DONE";
+
+/// Keep the approved task intact if there is no room for the protocol in one terminal submission.
+pub(in crate::aether) fn with_task_done_instruction(task: String) -> String {
+    if task.is_empty() || task.ends_with(TASK_DONE_INSTRUCTION)
+        || task.chars().count() + 1 + TASK_DONE_INSTRUCTION.chars().count() > crate::aether::FIRST_TASK_CHARS
+    {
+        return task;
+    }
+    format!("{task} {TASK_DONE_INSTRUCTION}")
+}
+
 /// The closing words of a mission that works directly on a folder with no Git: nothing to commit or integrate.
 pub(crate) const FOLDER_FINISH: &str = "Trabajas directamente sobre la carpeta, sin Git: no ejecutes git init ni hagas commits ni crees ramas. Al terminar, resume qué archivos cambiaste (creados, modificados o movidos) y qué no pudiste hacer.";
 /// The same, short enough to follow a task typed straight into the agent (a mission with no handoff file).
@@ -168,9 +180,19 @@ impl Handoff {
 
 {FOLDER_FINISH}
 
+{TASK_DONE_INSTRUCTION}
+
 "));
         Self(self.0.replacen(&branch, &folder, 1))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn declares_task_done_instruction_replaces_branch_instructions_in_folder_handoffs() {
+    let handoff = Handoff(format!("## finish\n\n{FINISH}\n\n"));
+    assert!(handoff.markdown().contains("RAMA LISTA PARA INTEGRAR: sí"));
+    assert_eq!(handoff.for_folder().markdown(), format!("## finish\n\n{FOLDER_FINISH}\n\n{TASK_DONE_INSTRUCTION}\n\n"));
 }
 
 #[derive(Clone)]

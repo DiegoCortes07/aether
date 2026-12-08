@@ -3887,6 +3887,7 @@ impl Aether {
             payload: program, explanation: "Pedido por el usuario en el chat".into(),
             launch: LaunchOptions { model: choice(model), effort: choice(effort), profile: choice(profile), shared_cargo_target: true },
         };
+        let followup = |task| Followup { task: edit::handoff::with_task_done_instruction(task), automatic: false };
         // A model's explicit no-task launch never skips the yes: only the user's own typed command does.
         if authorization == LaunchAuthorization::Proposal && self.select_launch_model.load(Ordering::SeqCst) {
             let p = match self.assistant.check_launch(&raw) { Ok(p) => p, Err(e) => return self.refuse("start_agent", &e.message) };
@@ -3894,7 +3895,7 @@ impl Aether {
             // A Gentle Shell start carries what `recommend_agent` advises for its task into the launch choice.
             let asked = task.as_deref().unwrap_or_default();
             let recommended = self.recommended_launch(&raw.payload, asked, dispatch::router::classify(asked));
-            return self.stage_launch(launch_selection::Request::Agent { raw, then: task.map(|task| Followup { task, automatic: false }), no_task: without_task, recommended }, danger, epoch);
+            return self.stage_launch(launch_selection::Request::Agent { raw, then: task.map(followup), no_task: without_task, recommended }, danger, epoch);
         }
         // A folder the user approved for starts before (`actions::folders`) counts here as a saved one; missions do not use it.
         let folder = call.text("folder");
@@ -3904,7 +3905,7 @@ impl Aether {
         // C3: a cap reached makes a launch AETHER would start alone ask instead; the typed one only carries the note.
         let budget = self.budget_gate(std::path::Path::new(folder.trim()), !always_ask);
         if typed_safe {
-            let out = self.act_authorized(raw, task.map(|task| Followup { task, automatic: false }));
+            let out = self.act_authorized(raw, task.map(followup));
             let notes = [budget.exceeded.clone(), budget.notes.clone()].into_iter().flatten().collect::<Vec<_>>().join("\n");
             return match out {
                 ToolOutcome::Result(text) if without_task && text.starts_with("done:") => ToolOutcome::Result(format!("{text} {NO_TASK}")),
@@ -3914,7 +3915,7 @@ impl Aether {
         }
         let notes = [budget.exceeded.clone(), budget.notes.clone()].into_iter().flatten().collect::<Vec<_>>().join("\n");
         match task {
-            Some(task) => self.act_noted(raw, Some(Followup { task, automatic: false }), danger,
+            Some(task) => self.act_noted(raw, Some(followup(task)), danger,
                 confirm_only || always_ask || call.args.get("live_run_id").is_some() || budget.exceeded.is_some(), (!notes.is_empty()).then_some(notes.as_str())),
             None => self.act_noted(raw, None, danger, true, Some(NO_TASK)),
         }

@@ -589,7 +589,7 @@ fn external_worktree_groups_with_parent_without_a_mission() {
 }
 
 #[test]
-fn multiline_initial_task_is_cleaned_to_one_submission_not_raw_newlines() {
+fn declares_task_done_instruction_is_delivered_in_one_clean_submission() {
     let r = rig();
     let q = r.aether.run_tool(&Call { tool: "start_agent".into(), args: serde_json::json!({
         "program":"claude", "folder":r.repo(), "task":"revisa README\nagrega tests"
@@ -598,7 +598,7 @@ fn multiline_initial_task_is_cleaned_to_one_submission_not_raw_newlines() {
     assert!(r.host.log.lock().unwrap().is_empty());
     assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho."));
     assert!(wait_for(|| r.says().iter().any(|s| s.contains("Ya le pasé"))));
-    assert_eq!(*r.host.log.lock().unwrap(), [format!("spawn claude {}", r.repo()), "n1:revisa README agrega tests".into(), "n1:\r".into()]);
+    assert_eq!(*r.host.log.lock().unwrap(), [format!("spawn claude {}", r.repo()), "n1:revisa README agrega tests Solo cuando la tarea haya terminado, cierra tu respuesta con una última línea exacta: AETHER:TASK_DONE".into(), "n1:\r".into()]);
     assert_eq!(r.memory.audit_list(20).iter().filter(|a| a.action_kind == "aether_task" && a.execution_status == "ok").count(), 1);
     r.aether.stop_all();
 }
