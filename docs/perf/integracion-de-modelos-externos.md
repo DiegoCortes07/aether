@@ -244,6 +244,26 @@ la topología de respaldo), no son motores o migrarlos cambiaría lo que se ve:
 
 ### Fase 1. Motores de API compatibles (OpenAI / Anthropic) y locales
 
+#### Estado de la fase 1 (2026-12-08)
+
+Primer motor hecho: `local`, con cualquier servidor compatible con OpenAI en el propio PC y Ollama por defecto. Guía en
+[`docs/aether-local-engine.md`](../aether-local-engine.md).
+
+- **Dirección:** `AETHER_LOCAL_URL` solo admite loopback por `http`. `localhost` se traduce a `127.0.0.1` sin consultar DNS.
+- **Sin clave:** no se envía ninguna clave.
+- **Modelo:** libre con `/model`.
+- **Uso explícito:** solo se usa si se elige, y nunca cae a un motor en la nube.
+- **Privacidad:** no se guardan transcripciones y no hay fila de gasto.
+- **Herramientas:** el modelo usa las de AETHER por el puente MCP, y todas pasan por `dispatch_call`.
+
+Prueba real en un portátil con RTX 3050 Ti de 4 GB y `qwen3:4b`:
+
+- **Contexto:** el prompt nativo de AETHER ocupa unos 16 600 tokens, así que Ollama necesita `OLLAMA_CONTEXT_LENGTH` de 20 000 o más (por defecto usa 4096 y recorta en silencio).
+- **Lentitud:** con 32 768 de contexto, un turno trivial tarda unos dos minutos.
+- **Herramientas:** el modelo pequeño no siempre llama a la herramienta.
+
+Pendiente: los preajustes remotos (OpenRouter, Gemini, Kimi).
+
 **Objetivo:** uno o dos ids nuevos (por ejemplo `compat-openai` y `compat-anthropic`), cada uno con preajustes de una **lista
 cerrada**, más un preajuste local restringido a loopback.
 

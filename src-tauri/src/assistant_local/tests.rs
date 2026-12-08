@@ -259,3 +259,11 @@ fn local_answers_a_synthetic_prompt_against_the_users_server() {
     let answer = reply.response.trim_start();
     assert!(!answer.starts_with("Okay") && !answer.starts_with("<think>") && !reply.response.contains("</think>"), "chain of thought in the answer: {:?}", reply.response);
 }
+
+#[test]
+fn hex_octal_and_padded_forms_never_widen_the_host() {
+    for raw in ["http://0x7f.0.0.1/v1", "http://0177.0.0.1/v1", "http://127.000.000.001/v1", "http://localhost./v1", "http://[0:0:0:0:0:0:0:1]/v1"] {
+        assert_eq!(url(Some(raw)), Err(BAD_URL), "{raw:?}");
+    }
+    assert_eq!(url(Some("http://127.0.0.1:00080/v1")).as_deref(), Ok("http://127.0.0.1:00080/v1/chat/completions"));
+}

@@ -53,8 +53,20 @@ Reading: 74 KB is roughly 18 000-21 000 tokens (an **estimate** at 3.5-4 bytes p
 the server reported 2050. That is the 4096 window silently truncating the prompt: the reported number is what survived, not the
 size of the prompt. So with the default window AETHER's rules and tool list do not reach the model. Size the window from the
 estimate plus room for the world, the history and tool results: **`OLLAMA_CONTEXT_LENGTH=32768`**. On a 4 GB GPU a window that
-large spills the KV cache into RAM and slows every turn (the tiny prompts above already took 6-100 s on that laptop). The exact
-token count with a larger window is not measured yet.
+large spills the KV cache into RAM and slows every turn.
+
+### Measured again with `OLLAMA_CONTEXT_LENGTH=32768` (2026-12-08, same laptop: RTX 3050 Ti 4 GB, `qwen3:4b`)
+
+| What | Result |
+| --- | --- |
+| AETHER's native prompt (same 74 341-byte request) | `prompt_tokens = 16558`, server log `n_ctx = 32768`, `truncated = 0`; answer `LISTO`, **129 s** |
+| One native tool call over the bridge | **Failed**: the model did not call the tool. One request, 4340 output tokens (mostly reasoning), answer `secret`, 786 s |
+
+Reading: AETHER's native rules and tools take about **16 600 tokens**, so the window must be at least ~20 000 tokens; 16 384 is
+too small. With 32 768 the prompt arrives whole, but on this laptop a trivial turn takes about two minutes, and `qwen3:4b` did not
+reliably call a tool (it did once at 4096 with a tiny prompt, and did not at 32 768). The engine works end to end; whether a
+small local model is good enough is a model and hardware question, not an AETHER one. A machine with more VRAM, or a larger
+model that is better at tools, is the way to make it useful.
 
 ## Errors
 
