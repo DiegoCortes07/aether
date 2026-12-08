@@ -21,9 +21,6 @@ mod agent_digest_tests;
 pub mod autonomy;
 #[cfg(test)]
 mod autonomy_tests;
-mod native_tools;
-#[cfg(test)]
-mod native_tools_tests;
 pub(crate) mod conversations;
 #[allow(dead_code)] // Dispatch and the TUI will consume this in later slices.
 pub(crate) mod autonomy_tools;

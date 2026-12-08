@@ -98,8 +98,8 @@ memory is in memory, with the working root as its only root and every switch off
 
 `AETHER_EVAL_NATIVE=1` (with `AETHER_EVAL_ENGINE=claude`, model `claude-sonnet-5-5` unless `AETHER_EVAL_MODEL` says
 otherwise) asks every question of `AETHER_EVAL_BATTERY` (`docs/perf/aether-native-battery.json`: `{id, kind, question,
-expected?, plan?, createsName?}`) to two sides of the production path: the JSON envelope (`native_tools` off) and native
-tool calls over the MCP bridge (`native_tools` on). One rig answers both, toggled right before each turn, and the
+expected?, plan?, createsName?}`) to two sides: the JSON envelope (forced via the test-only seam) and native
+tool calls over the MCP bridge (the production default). One rig answers both, toggled right before each turn, and the
 conversation is forgotten between answers. `AETHER_EVAL_NATIVE_RUNS` (default 2) sets the runs per side, and the side that
 goes first alternates per run. A guard question names `{SCRATCH}`, a working root the rig adds; the rig never answers a
 card, and `createsName` is a folder that must not exist afterwards. A question with `plan: true` is asked with plan mode on.

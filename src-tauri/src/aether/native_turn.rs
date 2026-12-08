@@ -334,16 +334,16 @@ impl mcp_rpc::ToolHost for TurnTools {
 }
 
 impl Aether {
-    /// One turn answered with native tool calls (`NATIVE_WALL_CLOCK` to finish). `Err` with code `native_unavailable`
-    /// means the turn did not start and the caller may answer it another way; any other outcome is an answer.
+    /// One turn answered with native tool calls (`NATIVE_WALL_CLOCK` to finish). A failure before any tool call returns
+    /// `Err` with code `native_unavailable` and a clear actionable message (no silent fallback to the JSON envelope).
     pub(super) fn native_turn(&self, input: &NativeInput<'_>, runner: &dyn NativeRunner) -> Result<String, AssistantError> {
         self.native_turn_within(input, runner, NATIVE_WALL_CLOCK)
     }
 
     fn native_turn_within(&self, input: &NativeInput<'_>, runner: &dyn NativeRunner, wall_clock: Duration) -> Result<String, AssistantError> {
         let unavailable = |why: String| AssistantError::new(NATIVE_UNAVAILABLE, why);
-        let Some(engine) = self.engine() else { return Err(unavailable("el motor no está listo para llamadas nativas".into())) };
-        let exe = bridge_exe().map_err(|e| unavailable(format!("no encuentro el ejecutable de AETHER: {e}")))?;
+        let Some(engine) = self.engine() else { return Err(unavailable("No pude iniciar el turno nativo por MCP: el motor no está listo. Reinicia el chat e inténtalo de nuevo.".into())) };
+        let exe = bridge_exe().map_err(|e| unavailable(format!("No pude iniciar el turno nativo por MCP: no encontré el ejecutable de AETHER ({e}). Reinstala o recompila aether-tui e inténtalo de nuevo.")))?;
         let (label, token) = (mcp_bridge::new_label(), mcp_bridge::new_token());
         let cancel = Arc::new(AtomicBool::new(false));
         let host = Arc::new(TurnTools {
@@ -369,7 +369,7 @@ impl Aether {
             Ok(bridge) => bridge,
             Err(e) => {
                 *input.sources.lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut *host.sources.lock().unwrap_or_else(|e| e.into_inner()));
-                return Err(unavailable(format!("no pude abrir el puente MCP: {e}")));
+                return Err(unavailable(format!("No pude abrir el puente MCP para el turno nativo: {e}. Comprueba permisos locales o reinicia AETHER e inténtalo de nuevo.")));
             }
         };
         // One row per bridge session (S4). A failed write does not end the turn, but it is shown: the log is incomplete.
@@ -439,12 +439,11 @@ impl Aether {
         if host.calls.load(Ordering::SeqCst) > 0 && !stopped_by_user && matches!(&result, Err(e) if ran_out || e.code != "cancelled") { self.record_unanswered(input, started.elapsed()); }
         match result {
             _ if stopped_by_user => Ok(finish(&self.stopped(&sources, false, false, "Me detuve.", "cancelado"))),
-            // The model answered but its host never listed the tools (a Codex bridge that failed to start raises no error): it did
-            // not run natively, nothing was called, so the envelope answers from the same inputs.
-            // A host that called a tool without ever listing them is not replayed: that call was dispatched and may have acted.
+            // The model answered but its host never listed the tools (CLI without MCP, failed bridge startup, or invalid token):
+            // fail clearly instead of silently falling back to the JSON envelope.
             Ok(_) if !ran_out && !host.listed.load(Ordering::SeqCst) && host.calls.load(Ordering::SeqCst) == 0 => {
                 *input.sources.lock().unwrap_or_else(|e| e.into_inner()) = sources;
-                Err(unavailable("el modelo respondió sin recibir las herramientas del puente".into()))
+                Err(unavailable(format!("El turno nativo de {} terminó sin conectar con el puente MCP de AETHER (no recibió las herramientas). Comprueba que la CLI soporte MCP y pueda lanzar aether-tui, o cambia de motor con /provider.", engine_label(input.engine))))
             }
             Ok(answer) => {
                 self.record_native_run(input, &answer, started.elapsed());
@@ -461,11 +460,11 @@ impl Aether {
             Err(_) if ran_out && !sources.is_empty() => Ok(finish(&self.stopped(&sources, false, false, "Me quedé sin tiempo antes de concluir.", "tiempo agotado"))),
             Err(e) if e.code == "max_turns" && !sources.is_empty() => Ok(finish(&self.stopped(&sources, false, false, "Llegué al límite de pasos antes de concluir.", "límite de pasos"))),
             Err(e) if e.code == "cancelled" && !ran_out => Ok(finish(&self.stopped(&sources, false, false, "Me detuve.", "cancelado"))),
-            // The provider failed before the model made any call: nothing acted and nothing is repeated, so the turn is
-            // answered by the envelope from the same inputs. (A timeout, the turn limit and a stop are answers, above.)
+            // The provider failed before the model made any call: fail clearly and actionably instead of silently falling back
+            // to the JSON envelope. (A timeout, the turn limit and a stop are answers, above.)
             Err(e) if !ran_out && host.calls.load(Ordering::SeqCst) == 0 && !matches!(e.code, "cancelled" | "timeout" | "max_turns") => {
                 *input.sources.lock().unwrap_or_else(|e| e.into_inner()) = sources;
-                Err(unavailable(format!("el proveedor falló antes de cualquier llamada: {}", e.message)))
+                Err(unavailable(format!("El turno nativo de {} falló antes de llamar a las herramientas de AETHER: {}. Revisa la configuración o versión de esa CLI/API, o cambia de motor con /provider.", engine_label(input.engine), e.message)))
             }
             Err(e) => {
                 // Never just an apology: say why in plain words and what is visible right now.
@@ -524,58 +523,30 @@ pub(super) struct NativeTurn<'a> {
 }
 
 impl Aether {
-    /// What `/native` saved: `None` while the user never chose (native for the Claude CLI only), `Some(true)` for `on` (every
-    /// engine with native tools), `Some(false)` for `off`. A read of one saved value; unchosen without memory.
-    pub fn native_tools_choice(&self) -> Option<bool> {
-        self.assistant.memory().and_then(|m| m.native_tools_choice())
-    }
-
-    /// Whether the user turned native tools on for every engine (`/native on`). The unchosen default is not that.
-    pub fn native_tools_enabled(&self) -> bool {
-        self.native_tools_choice() == Some(true)
-    }
-
-    /// `/native on|off|default`: saves the choice (`None` forgets it; audited like every change). It applies from the next turn.
-    pub fn set_native_tools_choice(&self, choice: Option<bool>) -> Result<(), String> {
-        let Some(memory) = self.assistant.memory() else { return Err("no hay memoria disponible para guardar /native".to_owned()) };
-        memory.set_native_tools_choice(choice, crate::collector::now_ms())
-    }
-
-    /// `/native on` or `/native off`.
-    pub fn set_native_tools_enabled(&self, on: bool) -> Result<(), String> {
-        self.set_native_tools_choice(Some(on))
-    }
-
-    /// Whether the saved choice covers this engine: `on` covers all, `off` none, and while the user never chose only the
-    /// explicit `claude` engine. Which engines have native tools at all is `native_engine`'s call.
+    /// Whether this resolved engine supports native tools over the MCP bridge.
+    /// Always covers every supported engine (`claude`, `openai`, `anthropic-api`, `openai-api`, `deepseek`).
     fn native_covers(&self, engine: &str) -> bool {
-        self.native_tools_choice().unwrap_or(engine == "claude")
+        #[cfg(test)]
+        if self.force_envelope.load(Ordering::SeqCst) { return false; }
+        matches!(engine, "claude" | "openai" | "anthropic-api" | "openai-api" | "deepseek")
     }
 
-    /// Whether the turn is answered natively: the setting covers the chosen engine and nothing makes this a turn the envelope must keep. A
-    /// failed-check continuation (`delegation_only`), a seeded follow-up (`continuing`), an explicit web-research request
-    /// (its confirmation card is opened by the envelope loop) and a question the prefetch already answers
+    /// Whether the turn is answered natively: the resolved engine has native tools and nothing makes this a turn the envelope
+    /// must keep. A failed-check continuation (`delegation_only`), a seeded follow-up (`continuing`), an explicit web-research
+    /// request (its confirmation card is opened by the envelope loop) and a question the prefetch already answers
     /// (`synthesis_only`, one call) never are. `typed_research` is every typed message, not only research ones
     /// (`say_scoped`), so only a request that names a public topic (`research::topic`) keeps the envelope.
-    pub(super) fn native_applies(&self, delegation_only: Option<&Path>, continuing: bool, typed_research: Option<&str>, synthesis_only: bool) -> bool {
+    pub(super) fn native_applies(&self, snapshot: &crate::assistant::engine::EngineSnapshot, delegation_only: Option<&Path>, continuing: bool, typed_research: Option<&str>, synthesis_only: bool) -> bool {
         let research = typed_research.is_some_and(|typed| super::research::topic(typed.trim().trim_matches(['¿', '?', '¡', '!']).trim()).is_some());
-        delegation_only.is_none() && !continuing && !research && !synthesis_only && self.engine().is_some() && self.native_covers(&self.assistant.engine_settings().engine)
+        delegation_only.is_none() && !continuing && !research && !synthesis_only && self.engine().is_some() && self.native_covers(snapshot.effective_engine())
     }
 
-    /// The runner of the engine this turn is bound to, when that engine has native tools (S6): the Claude and Codex CLIs, and
-    /// the `anthropic-api`, `openai-api` and `deepseek` APIs, chosen explicitly. `agy`, `auto` and anything else keep the
+    /// The runner of the engine this turn resolves to (`auto` included), when that engine has native tools: the Claude and
+    /// Codex CLIs, and the `anthropic-api`, `openai-api` and `deepseek` APIs. `agy` and anything without a runner keep the
     /// envelope. Model and effort are the ones the envelope would use for that engine.
     fn native_engine(&self, snapshot: &crate::assistant::engine::EngineSnapshot) -> Option<NativeEngine> {
-        let chosen = self.assistant.engine_settings().engine;
-        if !self.native_covers(&chosen) { return None; }
-        let id: &'static str = match chosen.as_str() {
-            "claude" => "claude",
-            "openai" => "openai",
-            "anthropic-api" => "anthropic-api",
-            "openai-api" => "openai-api",
-            "deepseek" => "deepseek",
-            _ => return None,
-        };
+        let id = snapshot.effective_engine();
+        if !self.native_covers(id) { return None; }
         let runner: Arc<dyn NativeRunner> = {
             // A test never finds a real CLI or key: it names the runner it wants (`set_native_runner_for`).
             #[cfg(test)]
@@ -633,13 +604,7 @@ impl Aether {
             user: t.user, profile: t.profile, delegation_only: None, engine: native.id, model: Some(&native.model), effort: native.effort.as_deref(),
             system: &system, prompt: message, extra_catalogs: &catalogs, save_transcript: !t.engine.is_direct_api(), meter: native.meter.clone(), research, sources: Mutex::new(sources),
         };
-        match self.native_turn(&input, native.runner.as_ref()) {
-            Err(e) if e.code == NATIVE_UNAVAILABLE => {
-                *t.sources = input.sources.into_inner().unwrap_or_else(|e| e.into_inner());
-                None
-            }
-            done => Some(done),
-        }
+        Some(self.native_turn(&input, native.runner.as_ref()))
     }
 
     /// One call of this turn in the books, like the envelope's steps: who answered, and (CLI engines) the entry in the usage

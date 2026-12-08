@@ -696,17 +696,14 @@ impl Provider for Envelope {
     }
 }
 
-/// A rig whose chosen engine is `claude`, answered by `envelope`, with `native_tools` as asked (`false` is an explicit `/native off`,
-/// since the unchosen default is native for Claude) and `fake` as its native runner.
-fn branch_rig(replies: &[&str], native_tools: bool, fake: &Arc<Fake>) -> (Rig, Arc<Envelope>) { branch_rig_choice(replies, Some(native_tools), fake) }
-
-/// The same with the saved choice itself: `None` is the user never having run `/native`.
-fn branch_rig_choice(replies: &[&str], choice: Option<bool>, fake: &Arc<Fake>) -> (Rig, Arc<Envelope>) {
+/// A rig whose chosen engine is `claude`, answered by `envelope`, with `fake` as its native runner.
+/// `native = false` uses the test-only `force_envelope` seam to compare envelope parity.
+fn branch_rig(replies: &[&str], native: bool, fake: &Arc<Fake>) -> (Rig, Arc<Envelope>) {
     let envelope = Envelope::new(replies);
     let r = rig_with(true, envelope.clone());
     r.aether.assistant.set_claude(envelope.clone());
     r.aether.assistant.set_engine("claude", false, 1).unwrap();
-    if let Some(on) = choice { r.memory.set_native_tools(on, 1).unwrap(); }
+    r.aether.set_force_envelope(!native);
     let runner = fake.clone();
     r.aether.set_native_runner_for(Arc::new(move |engine: &str| (engine == "claude").then(|| runner.clone() as Arc<dyn NativeRunner>)));
     (r, envelope)
@@ -719,20 +716,40 @@ const QUESTION: &str = "¿qué dicen las notas?";
 fn ledger_rows(r: &Rig) -> u64 { r.memory.usage_totals(&crate::persistence::usage_ledger::LedgerScope::Global, 0).unwrap().rows }
 
 #[test]
-fn with_the_setting_off_the_turn_is_the_envelope_and_the_runner_is_never_called() {
-    let fake = unused();
-    let (r, envelope) = branch_rig(&[ENVELOPE_SAY], false, &fake);
-    assert!(!r.aether.native_tools_enabled() && r.aether.native_tools_choice() == Some(false), "an explicit off");
-    let reply = r.aether.say(QUESTION).unwrap().reply;
-    assert_eq!(reply, "respuesta del sobre");
-    assert_eq!((envelope.asked(), fake.runs.load(Ordering::SeqCst)), (1, 0));
-    assert!(envelope.prompts()[0].starts_with(crate::aether::stable_prompt_prefix()), "the envelope prompt keeps its rules");
-    assert!(r.memory.audit_list(10).iter().all(|e| e.action_kind != "mcp_bridge_session"), "no bridge was opened");
-    assert_eq!(ledger_rows(&r), 0);
+fn legacy_saved_native_tools_setting_is_ignored_on_startup_and_turns_stay_native() {
+    for legacy in ["off", "on", "garbage"] {
+        let dir = std::env::current_dir().unwrap().join(".tmp").join(format!("legacy-native-tools-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("radar.db");
+        {
+            let _ = Memory::open(&db).unwrap();
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute("INSERT OR REPLACE INTO jarvis_settings (key, value) VALUES ('native_tools', ?1)", [legacy]).unwrap();
+        }
+        // Reopening with the legacy row succeeds cleanly without failing.
+        let memory = Arc::new(Memory::open(&db).unwrap());
+        let envelope = Envelope::new(&[ENVELOPE_SAY]);
+        let store = Arc::new(crate::store::EventStore::new(100));
+        let assistant = Arc::new(Assistant::new(store, envelope.clone(), None, Limits::default()));
+        assistant.set_memory(memory.clone());
+        assistant.set_claude(envelope.clone());
+        assistant.set_engine("claude", false, 1).unwrap();
+        let monitor = Arc::new(Monitor::new(Arc::new(|_| {})));
+        let aether = Aether::with(assistant, monitor, Arc::new(|_| {}), Arc::new(workspace::SystemRunner), Duration::from_secs(60));
+        aether.attach();
+        let fake = Arc::new(Fake::new(|_, _, _| answer("Respuesta nativa.")));
+        let runner = fake.clone();
+        aether.set_native_runner_for(Arc::new(move |_: &str| Some(runner.clone() as Arc<dyn NativeRunner>)));
+        let reply = aether.say(QUESTION).unwrap().reply;
+        assert!(reply.starts_with("Respuesta nativa."), "legacy={legacy}: {reply}");
+        assert_eq!((fake.runs.load(Ordering::SeqCst), envelope.asked()), (1, 0), "legacy={legacy}");
+        assert!(memory.audit_list(20).iter().all(|e| e.action_kind != "native_tools"), "no native_tools audit row");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[test]
-fn with_the_setting_on_the_turn_is_answered_natively_and_the_envelope_provider_is_not_called() {
+fn supported_engine_answers_natively_by_default_and_the_envelope_provider_is_not_called() {
     let usage = crate::assistant::usage::Usage { input: Some(120), output: Some(30), ..Default::default() };
     let fake = Arc::new(Fake::new(move |_, _, _| Ok(NativeAnswer { text: "Las notas están en notes.md.".into(), model: "claude-reported".into(), usage: Some(usage) })));
     let (r, envelope) = branch_rig(&[ENVELOPE_SAY], true, &fake);
@@ -767,21 +784,22 @@ fn every_condition_that_keeps_the_envelope_does_and_the_runner_is_never_called()
 }
 
 #[test]
-fn a_question_the_prefetch_answers_another_engine_and_an_unattached_engine_keep_the_envelope() {
+fn a_question_the_prefetch_answers_an_unsupported_engine_and_an_unattached_engine_keep_the_envelope() {
     // `synthesis_only` is what the prefetch decides; the branch asks for it as a plain fact.
     let fake = unused();
     let (r, _) = branch_rig(&[ENVELOPE_SAY], true, &fake);
-    assert!(r.aether.native_applies(None, false, None, false) && r.aether.native_applies(None, false, Some(QUESTION), false), "an ordinary typed question is native: `typed_research` is every typed message");
+    let snap = r.aether.assistant.engine_snapshot();
+    assert!(r.aether.native_applies(&snap, None, false, None, false) && r.aether.native_applies(&snap, None, false, Some(QUESTION), false), "an ordinary typed question is native: `typed_research` is every typed message");
     for (what, applies) in [
-        ("delegation_only", r.aether.native_applies(Some(r.folder.as_path()), false, None, false)),
-        ("continuing", r.aether.native_applies(None, true, None, false)),
-        ("typed_research", r.aether.native_applies(None, false, Some("investiga sobre Rust"), false)),
-        ("synthesis_only", r.aether.native_applies(None, false, None, true)),
+        ("delegation_only", r.aether.native_applies(&snap, Some(r.folder.as_path()), false, None, false)),
+        ("continuing", r.aether.native_applies(&snap, None, true, None, false)),
+        ("typed_research", r.aether.native_applies(&snap, None, false, Some("investiga sobre Rust"), false)),
+        ("synthesis_only", r.aether.native_applies(&snap, None, false, None, true)),
     ] {
         assert!(!applies, "{what}");
     }
-    // Another engine: the same setting, the same runner hook, and the turn stays on the envelope.
-    for other in ["agy", "deepseek", "openai", "auto"] {
+    // Another engine without a runner in this hook stays on the envelope.
+    for other in ["agy", "deepseek", "openai"] {
         let fake = unused();
         let (r, envelope) = branch_rig(&[ENVELOPE_SAY], true, &fake);
         r.aether.assistant.set_engine(other, false, 2).unwrap();
@@ -789,36 +807,35 @@ fn a_question_the_prefetch_answers_another_engine_and_an_unattached_engine_keep_
         let _ = r.aether.say("hola");
         assert_eq!(fake.runs.load(Ordering::SeqCst), 0, "{other}");
     }
-    // Not attached: no native turn can start, so the setting changes nothing.
+    // Not attached: no native turn can start, so the turn keeps the envelope.
     let fake = unused();
     let envelope = Envelope::new(&[ENVELOPE_SAY]);
     let r = rig_with(false, envelope.clone());
     r.aether.assistant.set_claude(envelope.clone());
     r.aether.assistant.set_engine("claude", false, 1).unwrap();
-    r.memory.set_native_tools(true, 1).unwrap();
     let runner = fake.clone();
     r.aether.set_native_runner_for(Arc::new(move |_: &str| Some(runner.clone() as Arc<dyn NativeRunner>)));
-    assert!(!r.aether.native_applies(None, false, None, false));
+    let snap = r.aether.assistant.engine_snapshot();
+    assert!(!r.aether.native_applies(&snap, None, false, None, false));
     assert_eq!(r.aether.say("hola").unwrap().reply, "respuesta del sobre");
     assert_eq!(fake.runs.load(Ordering::SeqCst), 0);
-    // The engine is claude and the setting is on, but nothing gives claude a runner (as a client without the CLI).
+    // The engine is claude, but nothing gives claude a runner (as a client without the CLI).
     let envelope = Envelope::new(&[ENVELOPE_SAY]);
     let r = rig_with(true, envelope.clone());
     r.aether.assistant.set_claude(envelope.clone());
     r.aether.assistant.set_engine("claude", false, 1).unwrap();
-    r.memory.set_native_tools(true, 1).unwrap();
     assert_eq!(r.aether.say("hola").unwrap().reply, "respuesta del sobre");
 }
 
 #[test]
-fn a_provider_failure_before_any_call_hands_the_turn_to_the_envelope_with_the_same_inputs_and_records_no_usage() {
+fn a_provider_failure_before_any_call_fails_clearly_and_never_falls_back_to_the_envelope() {
     let fake = Arc::new(Fake::new(|_, _, _| Err(AssistantError::new("provider", "Claude Code informó un error"))));
     let (r, envelope) = branch_rig(&[ENVELOPE_SAY], true, &fake);
-    let reply = r.aether.say(QUESTION).unwrap().reply;
-    assert_eq!(reply, "respuesta del sobre", "the user gets the envelope's answer");
-    assert_eq!((fake.runs.load(Ordering::SeqCst), envelope.asked()), (1, 1));
-    assert!(envelope.prompts()[0].starts_with(crate::aether::stable_prompt_prefix()) && envelope.prompts()[0].contains(QUESTION));
-    assert_eq!(r.final_says(), ["respuesta del sobre"], "one final answer: the failed native turn said none");
+    let err = r.aether.say(QUESTION).expect_err("must fail clearly instead of silently falling back");
+    assert_eq!(err.code, NATIVE_UNAVAILABLE);
+    assert!(err.message.contains("Claude Code informó un error") && err.message.contains("/provider"), "{}", err.message);
+    assert_eq!((fake.runs.load(Ordering::SeqCst), envelope.asked()), (1, 0));
+    assert!(r.final_says().is_empty(), "no silent envelope answer");
     assert_eq!(ledger_rows(&r), 0, "a turn that did not answer is not counted");
 }
 
@@ -857,7 +874,7 @@ fn a_stop_a_timeout_and_the_turn_limit_are_answers_never_a_fallback() {
 }
 
 #[test]
-fn what_the_prefetch_read_is_in_the_sources_footer_of_a_native_answer_and_survives_a_fallback_hop() {
+fn what_the_prefetch_read_is_in_the_sources_footer_of_a_native_answer() {
     let write_project = |r: &Rig| {
         std::fs::create_dir_all(r.folder.join("src-tauri")).unwrap();
         std::fs::write(r.folder.join("src-tauri").join("Cargo.toml"), "[package]\nname = \"radar\"\n# BINARIO-UNICO aether-tui\n").unwrap();
@@ -873,29 +890,14 @@ fn what_the_prefetch_read_is_in_the_sources_footer_of_a_native_answer_and_surviv
     assert!(prompt.contains("[0.1] already read (src-tauri/Cargo.toml): ") && prompt.contains("BINARIO-UNICO aether-tui"), "{prompt}");
     assert!(!prompt.contains("you have no functions to call") && prompt.contains("call your tools for anything it does not hold"), "{prompt}");
     assert_eq!(envelope.asked(), 0);
-    // The provider fails before any call: the envelope answers from the same prefetch, sources included.
+    // The provider fails before any call: fails clearly, never falls back silently to the envelope.
     let fake = Arc::new(Fake::new(|_, _, _| Err(AssistantError::new("provider", "Claude Code informó un error"))));
     let (r, envelope) = branch_rig(&[ENVELOPE_SAY], true, &fake);
     write_project(&r);
     r.aether.set_prefetch(true);
-    let reply = r.aether.say(question).unwrap().reply;
-    assert!(reply.starts_with("respuesta del sobre") && reply.contains("Lectura de archivos"), "{reply}");
-    assert!(envelope.prompts()[0].contains("[0.1] already read (src-tauri/Cargo.toml): "));
-}
-
-#[test]
-fn the_native_setting_is_saved_audited_and_applies_from_the_next_turn() {
-    let fake = unused();
-    let (r, envelope) = branch_rig_choice(&[ENVELOPE_SAY], None, &fake);
-    r.aether.set_native_tools_enabled(true).unwrap();
-    assert!(r.aether.native_tools_enabled());
-    r.aether.set_native_tools_enabled(false).unwrap();
-    assert!(!r.aether.native_tools_enabled());
-    let mut rows: Vec<_> = r.memory.audit_list_with_transport(10).into_iter().filter(|(e, _)| e.action_kind == "native_tools").map(|(e, t)| (e.payload, t)).collect();
-    rows.sort();
-    assert_eq!(rows, [(r#"{"native_tools":false}"#.to_owned(), "envelope".to_owned()), (r#"{"native_tools":true}"#.to_owned(), "envelope".to_owned())]);
-    assert_eq!(r.aether.say("hola").unwrap().reply, "respuesta del sobre");
-    assert_eq!((envelope.asked(), fake.runs.load(Ordering::SeqCst)), (1, 0));
+    let err = r.aether.say(question).expect_err("must not fall back silently");
+    assert_eq!(err.code, NATIVE_UNAVAILABLE);
+    assert_eq!(envelope.asked(), 0);
 }
 
 // ---- The user's stop and the transport of a queued call (verifier B1, A1) ----
@@ -1149,16 +1151,13 @@ fn nothing_is_replayed_by_the_envelope_after_a_refused_or_an_effect_free_call() 
 /// The engines with native tools, by the id the envelope's usage rows use.
 const NATIVE_ENGINES: [&str; 5] = ["claude", "openai", "anthropic-api", "openai-api", "deepseek"];
 
-/// A rig bound to `engine`, `native_tools` as asked, and `hook` as the runner source of EVERY id: the code decides which engines are native.
-fn engine_rig(engine: &str, native_tools: bool, hook: NativeRunnerFor) -> (Rig, Arc<Envelope>) { engine_rig_choice(engine, Some(native_tools), hook) }
-
-fn engine_rig_choice(engine: &str, choice: Option<bool>, hook: NativeRunnerFor) -> (Rig, Arc<Envelope>) {
+/// A rig bound to `engine` and `hook` as the runner source of EVERY id: the code decides which engines are native.
+fn engine_rig(engine: &str, hook: NativeRunnerFor) -> (Rig, Arc<Envelope>) {
     let envelope = Envelope::new(&[ENVELOPE_SAY]);
     let r = rig_with(true, envelope.clone());
     r.aether.assistant.set_claude(envelope.clone());
     r.aether.assistant.set_openai(envelope.clone());
     r.aether.assistant.set_engine(engine, false, 1).unwrap();
-    if let Some(on) = choice { r.memory.set_native_tools(on, 1).unwrap(); }
     r.aether.set_native_runner_for(hook);
     (r, envelope)
 }
@@ -1173,7 +1172,7 @@ fn every_engine_with_native_tools_answers_natively_with_its_own_model_and_label(
     for id in NATIVE_ENGINES {
         let usage = crate::assistant::usage::Usage { input: Some(10), output: Some(5), ..Default::default() };
         let fake = Arc::new(Fake::new(move |_, _, _| Ok(NativeAnswer { text: "Respuesta nativa.".into(), model: String::new(), usage: Some(usage) })));
-        let (r, envelope) = engine_rig(id, true, every_id(&fake));
+        let (r, envelope) = engine_rig(id, every_id(&fake));
         let reply = r.aether.say(QUESTION).unwrap().reply;
         assert!(reply.starts_with("Respuesta nativa."), "{id}: {reply}");
         assert_eq!((envelope.asked(), fake.runs.load(Ordering::SeqCst)), (0, 1), "{id}");
@@ -1190,7 +1189,7 @@ fn every_engine_with_native_tools_answers_natively_with_its_own_model_and_label(
 #[test]
 fn the_effort_the_user_saved_for_the_codex_engine_reaches_its_runner() {
     let fake = Arc::new(Fake::new(|_, _, _| answer("ok")));
-    let (r, _) = engine_rig("openai", true, every_id(&fake));
+    let (r, _) = engine_rig("openai", every_id(&fake));
     let model = r.aether.assistant.set_model("openai", crate::assistant::models::names("openai")[0], 2).unwrap();
     let level = crate::assistant::models::efforts_for("openai", &model).first().copied().expect("the Codex model has effort levels");
     r.aether.assistant.set_effort("openai", level, 2).unwrap();
@@ -1199,12 +1198,31 @@ fn the_effort_the_user_saved_for_the_codex_engine_reaches_its_runner() {
 }
 
 #[test]
-fn agy_and_auto_keep_the_envelope_even_when_a_runner_exists_for_every_id() {
-    for id in ["agy", "auto"] {
-        let fake = unused();
-        let (r, envelope) = engine_rig(id, true, every_id(&fake));
-        assert_eq!(r.aether.say("hola").unwrap().reply, "respuesta del sobre", "{id}");
-        assert_eq!((fake.runs.load(Ordering::SeqCst), envelope.asked() >= 1), (0, true), "{id}");
+fn agy_keeps_the_envelope_until_phase_2_even_when_a_runner_exists_for_every_id() {
+    let fake = unused();
+    let (r, envelope) = engine_rig("agy", every_id(&fake));
+    assert_eq!(r.aether.say("hola").unwrap().reply, "respuesta del sobre");
+    assert_eq!((fake.runs.load(Ordering::SeqCst), envelope.asked() >= 1), (0, true));
+}
+
+#[test]
+fn auto_uses_native_when_resolved_to_a_supported_engine_and_envelope_when_resolved_to_agy() {
+    // When `auto` resolves to `deepseek` (ready), it uses the native runner for `deepseek`.
+    let fake = Arc::new(Fake::new(|_, _, _| answer("Respuesta nativa de auto.")));
+    let (r, envelope) = engine_rig("auto", every_id(&fake));
+    r.aether.assistant.set_deepseek(envelope.clone());
+    assert_eq!(r.aether.assistant.engine_snapshot().effective_engine(), "deepseek");
+    let reply = r.aether.say(QUESTION).unwrap().reply;
+    assert!(reply.starts_with("Respuesta nativa de auto."), "{reply}");
+    assert_eq!((fake.runs.load(Ordering::SeqCst), envelope.asked()), (1, 0));
+    assert!(r.events().iter().any(|e| matches!(e, AetherEvent::Engine { engine, .. } if *engine == "deepseek")));
+
+    // When `auto` resolves to `agy` (no deepseek, AGY fallback), it keeps the envelope in Phase 1a.
+    let fake = unused();
+    let (r, envelope) = engine_rig("auto", every_id(&fake));
+    if r.aether.assistant.engine_snapshot().effective_engine() == "agy" {
+        assert_eq!(r.aether.say("hola").unwrap().reply, "respuesta del sobre");
+        assert_eq!((fake.runs.load(Ordering::SeqCst), envelope.asked() >= 1), (0, true));
     }
 }
 
@@ -1212,44 +1230,35 @@ fn agy_and_auto_keep_the_envelope_even_when_a_runner_exists_for_every_id() {
 fn an_engine_without_a_ready_runner_keeps_the_envelope() {
     for id in ["claude", "openai"] {
         let fake = unused();
-        let (r, envelope) = engine_rig(id, true, Arc::new(|_: &str| None));
+        let (r, envelope) = engine_rig(id, Arc::new(|_: &str| None));
         assert_eq!(r.aether.say("hola").unwrap().reply, "respuesta del sobre", "{id}");
         assert_eq!((fake.runs.load(Ordering::SeqCst), envelope.asked()), (0, 1), "{id}");
     }
 }
 
 #[test]
-fn with_the_setting_off_no_runner_is_ever_constructed_for_any_engine() {
-    for id in ["claude", "openai", "agy"] {
-        let (r, envelope) = engine_rig(id, false, Arc::new(|engine: &str| panic!("a runner was asked for {engine} with /native off")));
-        assert_eq!(r.aether.say("hola").unwrap().reply, "respuesta del sobre", "{id}");
-        assert_eq!(envelope.asked(), 1, "{id}");
-        assert_eq!(ledger_rows(&r), 0, "{id}");
-    }
-}
-
-#[test]
-fn a_host_that_never_received_tools_list_did_not_run_natively_and_the_envelope_answers() {
+fn a_host_that_never_received_tools_list_fails_clearly_and_never_falls_back_to_the_envelope() {
     let r = rig(true);
     let fake = Fake::unlisted(|_, _, _| answer("Respondí sin herramientas."));
     let e = r.aether.native_turn(&input("hola", ""), &fake).expect_err("nothing ran natively");
     assert_eq!(e.code, NATIVE_UNAVAILABLE);
+    assert!(e.message.contains("puente MCP") && e.message.contains("/provider"), "{}", e.message);
     assert!(r.final_says().is_empty() && ledger_rows(&r) == 0, "no answer and no usage from a turn that did not run");
-    // Through the branch: the envelope answers once, from the same inputs.
+    // Through the branch: fails clearly, never falls back silently to the envelope.
     let fake = Arc::new(Fake::unlisted(|_, _, _| answer("Respondí sin herramientas.")));
-    let (r, envelope) = engine_rig("openai", true, every_id(&fake));
-    let reply = r.aether.say(QUESTION).unwrap().reply;
-    assert_eq!(reply, "respuesta del sobre");
-    assert_eq!((fake.runs.load(Ordering::SeqCst), envelope.asked()), (1, 1));
-    assert!(envelope.prompts()[0].starts_with(crate::aether::stable_prompt_prefix()) && envelope.prompts()[0].contains(QUESTION));
-    assert_eq!(r.final_says(), ["respuesta del sobre"]);
+    let (r, envelope) = engine_rig("openai", every_id(&fake));
+    let e = r.aether.say(QUESTION).expect_err("must not fall back silently");
+    assert_eq!(e.code, NATIVE_UNAVAILABLE);
+    assert!(e.message.contains("openai") && e.message.contains("puente MCP"), "{}", e.message);
+    assert_eq!((fake.runs.load(Ordering::SeqCst), envelope.asked()), (1, 0));
+    assert!(r.final_says().is_empty());
     assert_eq!(ledger_rows(&r), 0);
 }
 
 #[test]
 fn a_host_that_listed_the_tools_and_answered_without_calling_any_is_a_native_answer() {
     let fake = Arc::new(Fake::new(|_, _, _| answer("Sin necesidad de herramientas.")));
-    let (r, envelope) = engine_rig("openai", true, every_id(&fake));
+    let (r, envelope) = engine_rig("openai", every_id(&fake));
     assert!(r.aether.say(QUESTION).unwrap().reply.starts_with("Sin necesidad de herramientas."));
     assert_eq!(envelope.asked(), 0);
 }
@@ -1401,7 +1410,8 @@ fn a_native_cli_turn_lands_in_the_usage_log_like_an_envelope_call_once_and_write
         let run = |native: bool| {
             let usage = crate::assistant::usage::Usage { input: Some(120), output: Some(30), ..Default::default() };
             let fake = Arc::new(Fake::new(move |_, _, _| Ok(NativeAnswer { text: "Respuesta.".into(), model: "reported-model".into(), usage: Some(usage) })));
-            let (r, envelope) = engine_rig(id, native, every_id(&fake));
+            let (r, envelope) = engine_rig(id, every_id(&fake));
+            r.aether.set_force_envelope(!native);
             let log = Arc::new(UsageLog::default());
             let metered = Metered::wrap(envelope.clone(), log.clone());
             r.aether.assistant.set_claude(metered.clone());
@@ -1422,85 +1432,20 @@ fn a_native_cli_turn_lands_in_the_usage_log_like_an_envelope_call_once_and_write
     }
 }
 
-// ---- S7 default: three states (unchosen = the Claude CLI only, on = every engine with native tools, off = none) ----
-
-fn native_answer(fake: &Arc<Fake>) -> Arc<Fake> { let _ = fake; Arc::new(Fake::new(|_, _, _| answer("Respuesta nativa."))) }
+// ---- Native by default for all supported engines (no /native toggle or audit row) ----
 
 #[test]
-fn unchosen_the_claude_cli_turn_is_native_and_every_other_engine_keeps_the_envelope() {
+fn native_covers_all_supported_engines_by_default_and_never_writes_native_tools_audit() {
     for id in NATIVE_ENGINES {
-        let fake = native_answer(&unused());
-        let (r, envelope) = engine_rig_choice(id, None, every_id(&fake));
-        assert_eq!(r.aether.native_tools_choice(), None, "{id}");
-        assert!(!r.aether.native_tools_enabled(), "{id}: the default is not `on`");
+        let fake = Arc::new(Fake::new(|_, _, _| answer("Respuesta nativa.")));
+        let (r, envelope) = engine_rig(id, every_id(&fake));
+        assert!(r.aether.native_covers(id), "{id}");
         let reply = r.aether.say(QUESTION).unwrap().reply;
-        if id == "claude" {
-            assert!(reply.starts_with("Respuesta nativa."), "{reply}");
-            assert_eq!((fake.runs.load(Ordering::SeqCst), envelope.asked()), (1, 0), "claude");
-            assert!(r.memory.audit_list(20).iter().any(|e| e.action_kind == "mcp_bridge_session"), "a bridge session was opened");
-        } else {
-            // The API engines have no envelope provider in this rig: what matters is that the native runner never ran.
-            assert!(!reply.starts_with("Respuesta nativa."), "{id}: {reply}");
-            assert_eq!(fake.runs.load(Ordering::SeqCst), 0, "{id}");
-            if matches!(id, "openai") { assert_eq!((reply.as_str(), envelope.asked()), ("respuesta del sobre", 1), "{id}"); }
-            assert!(r.memory.audit_list(20).iter().all(|e| e.action_kind != "mcp_bridge_session"), "{id}: no bridge");
-        }
+        assert!(reply.starts_with("Respuesta nativa."), "{id}: {reply}");
+        assert_eq!((fake.runs.load(Ordering::SeqCst), envelope.asked()), (1, 0), "{id}");
+        assert!(r.memory.audit_list(20).iter().any(|e| e.action_kind == "mcp_bridge_session"), "{id}: bridge session logged");
+        assert!(r.memory.audit_list(20).iter().all(|e| e.action_kind != "native_tools"), "{id}: no native_tools audit row");
     }
-}
-
-#[test]
-fn unchosen_applies_to_the_explicit_claude_engine_and_asks_no_runner_for_the_others() {
-    let r = engine_rig_choice("claude", None, Arc::new(|_: &str| None)).0;
-    assert!(r.aether.native_applies(None, false, None, false), "claude, unchosen");
-    for other in ["openai", "anthropic-api", "openai-api", "deepseek", "agy", "auto"] {
-        let (r, _) = engine_rig_choice(other, None, Arc::new(|engine: &str| panic!("a runner was asked for {engine} with the default")));
-        assert!(!r.aether.native_applies(None, false, None, false), "{other}");
-        let _ = r.aether.say("hola");
-    }
-}
-
-#[test]
-fn on_covers_every_engine_with_native_tools_and_off_covers_none_claude_included() {
-    for id in NATIVE_ENGINES {
-        let fake = native_answer(&unused());
-        let (r, envelope) = engine_rig_choice(id, Some(true), every_id(&fake));
-        assert!(r.aether.say(QUESTION).unwrap().reply.starts_with("Respuesta nativa."), "{id} on");
-        assert_eq!((fake.runs.load(Ordering::SeqCst), envelope.asked()), (1, 0), "{id} on");
-        let fake = native_answer(&unused());
-        let (r, envelope) = engine_rig_choice(id, Some(false), every_id(&fake));
-        let reply = r.aether.say(QUESTION).unwrap().reply;
-        assert!(!reply.starts_with("Respuesta nativa."), "{id} off: {reply}");
-        assert_eq!(fake.runs.load(Ordering::SeqCst), 0, "{id} off");
-        if matches!(id, "claude" | "openai") { assert_eq!((reply.as_str(), envelope.asked()), ("respuesta del sobre", 1), "{id} off"); }
-    }
-}
-
-#[test]
-fn agy_and_auto_keep_the_envelope_in_all_three_states() {
-    for choice in [None, Some(true), Some(false)] {
-        for id in ["agy", "auto"] {
-            let fake = native_answer(&unused());
-            let (r, envelope) = engine_rig_choice(id, choice, every_id(&fake));
-            assert_eq!(r.aether.say("hola").unwrap().reply, "respuesta del sobre", "{id} {choice:?}");
-            assert_eq!((fake.runs.load(Ordering::SeqCst), envelope.asked()), (0, 1), "{id} {choice:?}");
-        }
-    }
-}
-
-#[test]
-fn default_returns_to_the_unchosen_state_from_the_next_turn_and_is_audited() {
-    let fake = native_answer(&unused());
-    let (r, _) = engine_rig_choice("openai", Some(true), every_id(&fake));
-    assert!(r.aether.native_applies(None, false, None, false), "on covers openai");
-    r.aether.set_native_tools_choice(None).unwrap();
-    assert_eq!(r.aether.native_tools_choice(), None);
-    assert!(!r.aether.native_applies(None, false, None, false), "unchosen leaves openai on the envelope");
-    r.aether.assistant.set_engine("claude", false, 3).unwrap();
-    assert!(r.aether.native_applies(None, false, None, false), "and claude native");
-    r.aether.set_native_tools_choice(Some(false)).unwrap();
-    assert!(!r.aether.native_applies(None, false, None, false), "off wins over the default");
-    let payloads: Vec<String> = r.memory.audit_list(10).into_iter().filter(|e| e.action_kind == "native_tools").map(|e| e.payload).collect();
-    assert!(payloads.contains(&r#"{"native_tools":"default"}"#.to_owned()), "{payloads:?}");
 }
 
 // ---- H5: a native turn that does not answer is counted like the envelope step that asked ----
@@ -1527,7 +1472,7 @@ fn asking_turn(id: &str, native: bool) -> (Vec<crate::assistant::usage::Provider
     r.aether.assistant.set_claude(metered.clone());
     r.aether.assistant.set_openai(metered);
     r.aether.assistant.set_engine(id, false, 1).unwrap();
-    r.memory.set_native_tools(native, 1).unwrap();
+    r.aether.set_force_envelope(!native);
     r.aether.set_native_runner_for(every_id(&fake));
     r.aether.say("crea el proyecto nuevo").unwrap();
     assert_eq!(pending_op(&r), Some("aether_create_project"), "{id} native={native}: the turn ended on the question");
@@ -1558,7 +1503,7 @@ fn an_api_engine_native_turn_that_ends_on_a_question_is_not_counted_twice() {
 }
 
 #[test]
-fn a_native_cli_turn_that_fails_after_a_call_is_counted_once_and_the_envelope_still_counts_one_that_never_called() {
+fn a_native_cli_turn_that_fails_after_a_call_is_counted_once_and_one_that_never_called_fails_without_envelope_fallback() {
     use crate::assistant::usage::{Metered, UsageLog};
     for calls in [true, false] {
         let slot = Arc::new(Mutex::new(String::new()));
@@ -1570,11 +1515,18 @@ fn a_native_cli_turn_that_fails_after_a_call_is_counted_once_and_the_envelope_st
         let (r, envelope) = branch_rig(&[ENVELOPE_SAY], true, &fake);
         *slot.lock().unwrap() = r.folder();
         let log = Arc::new(UsageLog::default());
-        r.aether.assistant.set_claude(Metered::wrap(envelope, log.clone()));
-        r.aether.say(QUESTION).unwrap();
+        r.aether.assistant.set_claude(Metered::wrap(envelope.clone(), log.clone()));
+        let outcome = r.aether.say(QUESTION);
         let rows = log.by_provider(0);
-        // Without a call the turn went to the envelope, whose one step is the one entry.
-        assert_eq!(rows.iter().map(|p| p.totals.calls).sum::<u64>(), 1, "calls={calls}: {rows:?}");
+        if calls {
+            outcome.unwrap();
+            assert_eq!(rows.iter().map(|p| p.totals.calls).sum::<u64>(), 1, "calls=true: {rows:?}");
+        } else {
+            let err = outcome.expect_err("must fail clearly without falling back to envelope");
+            assert_eq!(err.code, NATIVE_UNAVAILABLE);
+            assert_eq!(envelope.asked(), 0);
+            assert_eq!(rows.iter().map(|p| p.totals.calls).sum::<u64>(), 0, "calls=false: {rows:?}");
+        }
         assert_eq!(fake.runs.load(Ordering::SeqCst), 1);
     }
 }

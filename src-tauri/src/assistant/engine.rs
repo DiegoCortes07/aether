@@ -450,6 +450,11 @@ impl EngineSnapshot {
         order
     }
 
+    /// The first engine this snapshot routes to (`auto` resolved to its concrete target).
+    pub(crate) fn effective_engine(&self) -> &'static str {
+        self.order(None).first().copied().unwrap_or("agy")
+    }
+
     /// How much prompt the first engine of the order takes.
     pub(crate) fn input_limit(&self, sticky: Option<&'static str>) -> usize {
         let first = self.order(sticky).first().copied().unwrap_or("agy");
