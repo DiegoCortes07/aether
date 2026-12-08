@@ -8,7 +8,9 @@
 //! A user turn is a block on a slightly lighter night colour with the label `❯ tú` and the words under the name. An answer
 //! (`Say` final) starts with a bold lavender `✧` and its body is indented to that mark; the usual Markdown of a model's
 //! answer is drawn, not shown raw (`answer_body`: fenced code as a darker slot, headings, list items, `**bold**` and
-//! `` `code` ``). An intermediate `Say` (not final) is a muted line behind the same mark. A tool is a quiet chip, its
+//! `` `code` ``). While an answer arrives (`SayDelta`) its draft is drawn the same way, with a `▌` after its last word
+//! (`provisional`, `push_cursor`), so what is read does not change when it ends. An intermediate `Say` (not final) keeps
+//! those rows, all of them muted, behind the same mark. A tool is a quiet chip, its
 //! name in neutral text on the pill colour with no glyph, followed by «falló» in ruby only when it failed
 //! (tui-constelacion S6; the event carries no duration and the summary is not shown). A confirmation is a banner
 //! behind a `▌` bar, amber for an ordinary one and ruby under one hazard rule for a dangerous one, with how to answer
@@ -286,10 +288,21 @@ struct Laid {
     kept: usize,
 }
 
+/// What the rows of an entry depend on besides the entry itself and the width: where it stands in the conversation and
+/// what the log knows about it. Part of what a `Slot` answers for, so it only holds what changes with the conversation,
+/// never with the clock.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Place {
+    /// How a confirmation is answered.
+    card: Card,
+    /// The answer that is arriving now (`Log::draft`), not a step that already closed.
+    draft: bool,
+}
+
 #[derive(Debug)]
 struct Slot {
     entry: Entry,
-    card: Card,
+    place: Place,
     lines: Vec<Line<'static>>,
     hits: Vec<selector::Hit>,
     seen: u64,
@@ -314,21 +327,21 @@ impl Laid {
         hasher.finish()
     }
 
-    /// `entry_lines`, laid out once for an entry, a width and a card.
-    fn lines(&mut self, entry: &Entry, width: usize, card: Card, hits: &mut Vec<selector::Hit>) -> Vec<Line<'static>> {
+    /// `entry_lines`, laid out once for an entry, a width and a place.
+    fn lines(&mut self, entry: &Entry, width: usize, place: Place, hits: &mut Vec<selector::Hit>) -> Vec<Line<'static>> {
         if self.width != width {
             self.slots.clear();
             self.kept = 0;
             self.width = width;
         }
         let (pass, key) = (self.pass, Self::key(entry));
-        if let Some(slot) = self.slots.get_mut(&key).and_then(|slots| slots.iter_mut().find(|slot| slot.card == card && slot.entry == *entry)) {
+        if let Some(slot) = self.slots.get_mut(&key).and_then(|slots| slots.iter_mut().find(|slot| slot.place == place && slot.entry == *entry)) {
             slot.seen = pass;
             hits.extend_from_slice(&slot.hits);
             return slot.lines.clone();
         }
         let mut own = Vec::new();
-        let lines = entry_lines(entry, width, card, &mut own);
+        let lines = entry_lines(entry, width, place, &mut own);
         hits.extend_from_slice(&own);
         // The whole walks keep this within the log (`sweep`); should none come while the log changes, it starts again
         // rather than grow.
@@ -336,7 +349,7 @@ impl Laid {
             self.slots.clear();
             self.kept = 0;
         }
-        self.slots.entry(key).or_default().push(Slot { entry: entry.clone(), card, lines: lines.clone(), hits: own, seen: pass });
+        self.slots.entry(key).or_default().push(Slot { entry: entry.clone(), place, lines: lines.clone(), hits: own, seen: pass });
         self.kept += 1;
         lines
     }
@@ -869,17 +882,57 @@ fn user_lines(text: &str, inner: usize) -> Vec<Line<'static>> {
     lines
 }
 
-/// `text` wrapped under a hanging `mark`: the mark on the first row, the next rows indented to its width only.
-fn marked(mark: &'static str, mark_style: Style, text_style: Style, text: &str, inner: usize) -> Vec<Line<'static>> {
-    let indent = cells(mark);
-    last::wrap(text, inner.saturating_sub(indent).max(1))
-        .into_iter()
-        .enumerate()
-        .map(|(i, row)| {
-            let head = if i == 0 { Span::styled(mark, mark_style) } else { Span::styled(" ".repeat(indent), base()) };
-            Line::from(vec![margin(), head, Span::styled(row, text_style)])
-        })
-        .collect()
+/// `lines` (the Markdown of a message) with AETHER's mark on the first row, in the place of its indent: both are
+/// `INDENT` cells. The name itself stays in the panel title alone: S25 asked that it never appear twice, so the answers
+/// carry the mark, not the word.
+fn headed(mut lines: Vec<Line<'static>>, style: Style) -> Vec<Line<'static>> {
+    let mark = Span::styled(AETHER_MARK, style);
+    match lines.first_mut() {
+        Some(first) if first.spans.len() > 1 => first.spans[1] = mark,
+        Some(first) => first.spans.push(mark),
+        None => lines.push(Line::from(vec![margin(), mark])),
+    }
+    lines
+}
+
+/// The text of an answer that is still arriving, as it is drawn: what `text` will most likely be once its last line is
+/// whole. Only that line changes, and only outside a block of code: an open `` ` `` or `**` is closed, half of a `**` waits
+/// for its other half, and a line that is nothing but marks so far (`#`, `- `, `**`, ` `` `) waits for its words, so no mark
+/// flashes on screen before it means something.
+fn provisional(text: &str) -> std::borrow::Cow<'_, str> {
+    let start = text.rfind('\n').map_or(0, |at| at + 1);
+    let last = &text[start..];
+    let words = last.trim();
+    if text[..start].lines().filter(|line| line.trim_start().starts_with("```")).count() % 2 == 1 {
+        // In a block of code every mark is code, but for the first backticks of the fence that closes it.
+        return if matches!(words, "`" | "``") { text[..start - 1].into() } else { text.into() };
+    }
+    if words.starts_with("```") { return text.into(); }
+    if words.chars().all(|c| "*_-+#>` ".contains(c)) { return text[..start].into(); }
+    let half = last.chars().rev().take_while(|c| *c == '*').count() % 2;
+    let mut shown = text[..text.len() - half].to_owned();
+    for mark in ["`", "**"] {
+        if shown[start..].matches(mark).count() % 2 == 1 { shown.push_str(mark); }
+    }
+    shown.into()
+}
+
+/// What marks the end of an answer that is still arriving.
+const CURSOR: &str = "▌";
+
+/// The cursor after the last cell of `lines`: in the padding of a block of code, which keeps its width, or after the
+/// words of a row of prose. A row of prose as wide as the panel lends it the cell of its right margin.
+fn push_cursor(lines: &mut [Line<'static>]) {
+    let Some(last) = lines.last_mut() else { return };
+    let slot = last.spans.last().filter(|span| span.style.bg == Some(CODE_BG) && !span.content.is_empty() && span.content.trim().is_empty()).cloned();
+    if let Some(padding) = slot {
+        last.spans.pop();
+        last.spans.push(Span::styled(CURSOR, padding.style.fg(LAVENDER)));
+        last.spans.push(Span::styled(" ".repeat(padding.content.len() - 1), padding.style));
+        return;
+    }
+    if last.spans.len() == 1 { last.spans.push(Span::styled(" ".repeat(INDENT), base())); }
+    last.spans.push(Span::styled(CURSOR, base().fg(LAVENDER)));
 }
 
 /// Which inline marks of a paragraph are open at the end of a row, carried to its next row.
@@ -1412,27 +1465,29 @@ fn paused_lines(who: &str, project: &str, what: &str, inner: usize) -> Vec<Line<
     }).collect()
 }
 
-/// The lines of one entry for `width` columns (margin included); `card` says how a confirmation is answered. An entry
-/// whose selector is open adds the cells of its buttons to `hits`, in its own rows and columns.
-fn entry_lines(entry: &Entry, width: usize, card: Card, hits: &mut Vec<selector::Hit>) -> Vec<Line<'static>> {
+/// The lines of one entry for `width` columns (margin included), in its `place`. An entry whose selector is open adds
+/// the cells of its buttons to `hits`, in its own rows and columns.
+fn entry_lines(entry: &Entry, width: usize, place: Place, hits: &mut Vec<selector::Hit>) -> Vec<Line<'static>> {
     let inner = width.saturating_sub(2 * MARGIN).max(1);
     let muted = Style::new().fg(MUTED).bg(NIGHT);
     let aether = base().fg(LAVENDER);
     match entry {
         Entry::User(text) => user_lines(text, inner),
-        Entry::Aether { text, is_final: true } => {
-            // AETHER's mark takes the indent of the first row (both are `INDENT` cells). The name itself stays in the
-            // panel title alone: S25 asked that it never appear twice, so the answers carry the mark, not the word.
-            let mut lines = answer_body(text, inner);
-            let mark = Span::styled(AETHER_MARK, aether.add_modifier(Modifier::BOLD));
-            match lines.first_mut() {
-                Some(first) if first.spans.len() > 1 => first.spans[1] = mark,
-                Some(first) => first.spans.push(mark),
-                None => lines.push(Line::from(vec![margin(), mark])),
-            }
+        Entry::Aether { text, is_final: true } => headed(answer_body(text, inner), aether.add_modifier(Modifier::BOLD)),
+        Entry::Aether { text, is_final: false } if place.draft => {
+            let mut lines = markdown(&provisional(text), inner, Paper::CHAT);
+            mute_sources_footer(&mut lines);
+            let mut lines = headed(lines, aether.add_modifier(Modifier::BOLD));
+            push_cursor(&mut lines);
             lines
         }
-        Entry::Aether { text, is_final: false } => marked(AETHER_MARK, aether, muted, text, inner),
+        // A step on the way, already closed: the rows its draft had, all in grey, so nothing moves when it closes and it
+        // does not compete with the answer.
+        Entry::Aether { text, is_final: false } => {
+            let mut lines = markdown(text, inner, Paper::CHAT);
+            for span in lines.iter_mut().flat_map(|line| &mut line.spans) { span.style = muted; }
+            headed(lines, aether)
+        }
         Entry::Options { labels, pick } => {
             // Under the answer they belong to: indented like its words and as wide as they are.
             let drawn = selector::draw(labels, *pick, inner.saturating_sub(INDENT).max(1), NIGHT);
@@ -1500,7 +1555,7 @@ fn entry_lines(entry: &Entry, width: usize, card: Card, hits: &mut Vec<selector:
             }
             lines
         }
-        Entry::Confirm { title, what, danger, parts, answered } => confirm_lines(title, what, danger, parts, inner, card, *answered, hits),
+        Entry::Confirm { title, what, danger, parts, answered } => confirm_lines(title, what, danger, parts, inner, place.card, *answered, hits),
         Entry::Notice(text) => last::wrap(text, inner).into_iter().map(|l| Line::from(vec![margin(), Span::styled(l, muted)])).collect(),
         Entry::Done { who, project, unchanged } => done_lines(who, project, unchanged.as_deref(), inner),
         Entry::Paused { who, project, what } => paused_lines(who, project, what, inner),
@@ -1538,9 +1593,12 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, mut spots: Option<
     // Whether the walk reached the oldest entry: then every entry of the log was asked for.
     let mut whole = true;
     for (index, entry) in log.entries.iter().enumerate().rev() {
-        let card = if Some(index) == open_card { log.card } else { Card::Closed };
+        let place = Place {
+            card: if Some(index) == open_card { log.card } else { Card::Closed },
+            draft: log.draft.is_some() && index + 1 == log.entries.len() && matches!(entry, Entry::Aether { is_final: false, .. }),
+        };
         let mut hits = Vec::new();
-        let mut lines = laid.lines(entry, width, card, &mut hits);
+        let mut lines = laid.lines(entry, width, place, &mut hits);
         let previous = index.checked_sub(1).and_then(|i| log.entries.get(i));
         if width >= 13 && matches!(entry, Entry::Aether { is_final: true, .. })
             && matches!(previous, Some(Entry::Tool { .. } | Entry::Aether { is_final: false, .. }))

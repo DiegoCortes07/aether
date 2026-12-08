@@ -1217,6 +1217,69 @@ fn the_rows_kept_between_frames_are_bounded_without_a_walk_over_the_whole_log() 
     }
 }
 
+// ---- The answer while it arrives (chat-design-proposals, proposal 3) --------------------------------------------
+
+fn delta(text: &str) -> AetherEvent {
+    AetherEvent::SayDelta { text: text.into() }
+}
+
+#[test]
+fn a_draft_is_drawn_as_the_answer_it_will_be_with_a_cursor_at_its_end() {
+    let mut log = Log::default();
+    for piece in ["## Resul", "tado\nCambié **3 archivos**:\n- `theme", ".rs`\n- `quo"] { log.apply(&delta(piece)); }
+    let lines = rows(&log, 60, 20);
+    assert_eq!(plain(&lines), [" ✧ Resultado", "   Cambié 3 archivos:", "   • theme.rs", "   • quo▌"]);
+    let style = |needle: &str| style_of(&lines, needle);
+    assert_eq!((style("Cambié ").fg, style("3 archivos").fg), (Some(TEXT), Some(STRONG)), "the colours of a finished answer, not the grey of a step");
+    assert_eq!((style("quo").fg, style("quo").bg), (Some(INLINE_CODE), Some(CHIP_BG)), "a mark still open on the last line is closed for now");
+    assert_eq!((style("▌").fg, style("▌").bg), (Some(LAVENDER), Some(NIGHT)));
+    // The answer takes its place: the same rows, without the cursor.
+    let whole = "## Resultado\nCambié **3 archivos**:\n- `theme.rs`\n- `quota.rs`";
+    log.apply(&delta("ta.rs`"));
+    let draft = plain(&rows(&log, 60, 20));
+    log.apply(&say(whole, true));
+    let done = plain(&rows(&log, 60, 20));
+    assert_eq!(draft.iter().map(|row| row.replace('▌', "")).collect::<Vec<_>>(), done);
+    assert!(!done.join("\n").contains('▌'));
+}
+
+#[test]
+fn no_mark_of_a_draft_shows_raw_at_any_point_of_its_arrival_and_no_row_passes_the_width() {
+    let text = "# Título **fuerte**\n\nCambié **tres archivos** y `dos rutas`:\n- **uno** con `código`\n* dos\n\n---\n```rust\nlet x = 1;\n```\n> cita\nfin";
+    let mut log = Log::default();
+    for (n, c) in text.chars().enumerate() {
+        log.apply(&delta(&c.to_string()));
+        for width in [60, 18] {
+            let lines = rows(&log, width, 60);
+            let shown = plain(&lines);
+            let all = shown.join("\n");
+            assert!(!all.contains(['*', '`', '#']) && !all.contains("--"), "after {} characters, width {width}: {shown:#?}", n + 1);
+            assert_eq!(all.matches('▌').count(), 1, "one cursor: {shown:#?}");
+            assert!(lines.iter().all(|line| line.width() <= width), "after {} characters, width {width}: {shown:#?}", n + 1);
+        }
+    }
+    // Inside a block of code a lone mark is code: shown, and the cursor sits in the slot without widening it.
+    let mut log = Log::default();
+    log.apply(&delta("```sh\necho **"));
+    let lines = rows(&log, 40, 10);
+    assert_eq!(plain(&lines)[1].trim_end(), "   ▎ echo **▌");
+    assert_eq!((lines[1].width(), lines[0].width()), (39, 39));
+    assert!(lines[1].spans.iter().skip(2).all(|s| s.style.bg == Some(CODE_BG)));
+}
+
+#[test]
+fn a_step_that_closed_keeps_the_rows_of_its_draft_in_grey() {
+    let mut log = Log::default();
+    let text = "Voy a leer **dos archivos** con `read_file`:\n- uno\n- dos";
+    log.apply(&delta(text));
+    let draft = plain(&rows(&log, 40, 20));
+    log.apply(&say(text, false));
+    let lines = rows(&log, 40, 20);
+    assert_eq!(plain(&lines), draft.iter().map(|row| row.replace('▌', "")).collect::<Vec<_>>(), "nothing moves when it closes");
+    assert!(lines.iter().flat_map(|l| &l.spans).filter(|s| !s.content.trim().is_empty() && !s.content.contains('✧'))
+        .all(|s| (s.style.fg, s.style.bg) == (Some(MUTED), Some(NIGHT)) && s.style.add_modifier.is_empty()), "{lines:?}");
+}
+
 // ---- Readable in every theme (chat-design-proposals, proposal 1) ------------------------------------------------
 
 /// Every word the conversation draws, whatever says it, is at least 4.5:1 on its own ground in the three themes, and no
