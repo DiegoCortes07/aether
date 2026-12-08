@@ -204,6 +204,39 @@ modo plan.
   independiente. **Coordinación:** `native_turn.rs` lo está cambiando la otra misión. Esta fase debe esperar a que se integre, o
   limitarse a los archivos que esa misión no toca.
 
+#### Estado de la fase 0 (2026-12-07)
+
+Primer corte hecho en `src-tauri/src/assistant/registry.rs`: una fila `EngineInfo` por motor (`auto`, `claude`, `openai`,
+`deepseek`, `agy`, `anthropic-api`, `openai-api`) con su tipo, etiqueta, catálogo de modelos, lista de precios, variable de clave,
+alias de `/key`, motor de API, identidad visual, marca de gasto y nota de transporte. Ya leen de ella:
+
+| Sitio | Qué dejó de listar a mano |
+| --- | --- |
+| `assistant/models.rs` | `models_for`, `family` y los alias (ahora por catálogo) |
+| `assistant/pricing.rs` | `price` e `is_priced` |
+| `assistant/api.rs` | `from_id`, `from_key_target` e `id` |
+| `setup/provider.rs`, `setup.rs` (`guidance`), `setup/auth.rs` (`env_name`) | La lista de motores y las variables de clave |
+| `persistence.rs` (`EngineSettings::is_valid`) | Los motores que se pueden guardar |
+| `assistant/engine.rs` (`turn_effort`) | El esfuerzo bajo de Haiku, por catálogo Claude |
+| `tui/quota.rs`, `tui/chat/usage_card.rs`, `tui/provider.rs`, `tui/keys.rs` | Filas de gasto y su marca, etiquetas e identidad, nota de transporte, alias de `/key` |
+
+Las pruebas de fijación de `assistant/registry/tests.rs`, `turn_effort_pins` y los módulos `registry_pins` de `usage_card.rs`,
+`tui/provider.rs` y `tui/keys.rs` usan valores escritos a mano, copiados del código anterior. Pasan con el código nuevo. El agente que las escribió informó que
+también pasaban con el anterior; esa ejecución no se repitió de forma independiente.
+El orden de las filas de gasto se fija con una prueba de comportamiento en `tui/quota/tests.rs`.
+
+**Pendiente, a propósito.** Estos sitios siguen con listas propias, porque los cambia la rama
+`aether/nativo-por-defecto-y-agy-nativo-5813ce` o porque migrarlos cambiaría lo que se ve:
+
+| Sitio | Motivo |
+| --- | --- |
+| `aether/native_turn.rs` (`engine_label`, `native_engine`, el `matches!` de motores CLI) | La otra rama añade `agy` en esas mismas líneas. Tras su integración, sumar un campo `native` al registro |
+| `aether/eval_live.rs:437` (`NATIVE_EVAL_ENGINES`) | La otra rama la cambia a `[&str; 5]` con `agy` |
+| `assistant/engine.rs` (`table`, `auto_chain`, `provider_for`, `limits_for`, `order`, brazos de error) | Construyen proveedores y la topología de respaldo. `limits_for` depende además de la API directa configurada. Es la siguiente unidad, después de integrar la otra rama |
+| `aether.rs:653` y `:975`, `tui/chat/panel.rs:1360`, `tui/commands.rs:56-57` | Zonas o archivos que edita la otra rama |
+| `tui/chat/usage_card.rs` (`estimate_cost` y sus tarifas) | Tiene una segunda tabla de precios que no coincide con `pricing.rs`. Unificarlas cambiaría las cifras mostradas, así que es una decisión del dueño |
+| `tui/chat/usage_card.rs` (`detect_provider_key`), `assistant/actions/launch.rs:15`, `assistant/native_api.rs` (`Wire::engine`) | Mezclan claves que no son motores (`codex`, `opencode`) o asignan programas a motores |
+
 ### Fase 1. Motores de API compatibles (OpenAI / Anthropic) y locales
 
 **Objetivo:** uno o dos ids nuevos (por ejemplo `compat-openai` y `compat-anthropic`), cada uno con preajustes de una **lista
