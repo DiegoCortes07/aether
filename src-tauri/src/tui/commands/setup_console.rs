@@ -200,5 +200,28 @@ pub(crate) fn main(_args: &[std::ffi::OsString]) -> i32 {
     }
 }
 
+/// `aether-tui --agy-quota [status|install|uninstall|refresh]`: the Antigravity quota reading (`crate::setup::agy`) over the
+/// real console. `install` and `uninstall` ask before they write, so they need an interactive terminal; `status` and
+/// `refresh` only print. 0 done (a «no» included), 1 failed, refused or cancelled, 2 bad usage or no terminal to ask on.
+pub(crate) fn agy_quota(args: &[std::ffi::OsString]) -> i32 {
+    use crate::setup::agy::{self, Action, Paths};
+    use std::io::IsTerminal;
+    let Some(action) = Action::parse(args.first().and_then(|a| a.to_str())).filter(|_| args.len() <= 1) else {
+        eprintln!("{}", agy::USAGE);
+        return 2;
+    };
+    if action.asks() && !(io::stdin().is_terminal() && io::stdout().is_terminal()) {
+        eprintln!("aether-tui --agy-quota {} necesita una terminal interactiva: pregunta antes de escribir.", args[0].to_string_lossy());
+        return 2;
+    }
+    let Some(paths) = Paths::system() else {
+        eprintln!("aether-tui: no se pudo ubicar la carpeta de datos de AETHER o la de agy.");
+        return 1;
+    };
+    let color = color_enabled(io::stdout().is_terminal(), std::env::var_os("NO_COLOR"));
+    let mut console = Console::new(io::stdin().lock(), io::stdout(), Box::new(read_hidden)).with_color(color);
+    agy::run(&mut console, &paths, action).unwrap_or(1)
+}
+
 #[cfg(test)]
 mod tests;

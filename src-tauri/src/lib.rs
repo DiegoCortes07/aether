@@ -92,6 +92,9 @@ pub const OBSERVER_STOP_FLAG: &str = "--observer-stop";
 /// Helper mode of the guided setup: `--setup` runs it on the console and goes on to the TUI when the user asks.
 pub const SETUP_FLAG: &str = "--setup";
 
+/// Helper mode of the Antigravity quota reading: `--agy-quota [status|install|uninstall|refresh]`.
+pub const AGY_QUOTA_FLAG: &str = "--agy-quota";
+
 /// Entry of the headless observer (`aether-observer` binary and `aether-tui --observer`); returns its process exit code.
 pub fn run_observer(args: &[std::ffi::OsString]) -> i32 {
     observer::cli::main(args)
@@ -99,7 +102,7 @@ pub fn run_observer(args: &[std::ffi::OsString]) -> i32 {
 
 /// Helper-mode dispatch of `aether-tui`, which is copied and respawned as the observer and the terminal host.
 /// `args` is the full argv (program name first). Returns the exit code when argv[1] selects a helper
-/// (`--terminal-host`, `--observer-stop`, `--mcp-bridge`, then `--observer`; arguments after the flag are passed on unconverted), or `None`
+/// (`--terminal-host`, `--observer-stop`, `--setup`, `--agy-quota`, `--mcp-bridge`, then `--observer`; arguments after the flag are passed on unconverted), or `None`
 /// to run the normal entry. Must run before any terminal-UI or watcher work.
 pub fn dispatch_helper(args: &[std::ffi::OsString]) -> Option<i32> {
     let first = args.get(1)?;
@@ -114,6 +117,10 @@ pub fn dispatch_helper(args: &[std::ffi::OsString]) -> Option<i32> {
     // The guided setup: reads and writes only what the user confirms, then may continue into the terminal UI.
     if first == SETUP_FLAG {
         return Some(tui::setup(&args[2..]));
+    }
+    // The Antigravity quota reading: its status, and the opt-in install of the status line hook.
+    if first == AGY_QUOTA_FLAG {
+        return Some(tui::agy_quota(&args[2..]));
     }
     // Spike: AETHER's read-only tools as a stdio MCP server (`--mcp-serve --root <folder>`).
     #[cfg(windows)]

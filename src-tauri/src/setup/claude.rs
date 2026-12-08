@@ -162,10 +162,10 @@ pub(crate) fn settings_path(config_dir: Option<&str>, home: Option<&Path>) -> Op
     }
 }
 
-fn pretty(value: &Value) -> String { serde_json::to_string_pretty(value).unwrap_or_default() }
+pub(super) fn pretty(value: &Value) -> String { serde_json::to_string_pretty(value).unwrap_or_default() }
 
 /// Copies the file next to itself under the backup name; never overwrites an earlier backup.
-fn back_up(path: &Path, bytes: &[u8], now_ms: u64) -> std::io::Result<PathBuf> {
+pub(super) fn back_up(path: &Path, bytes: &[u8], now_ms: u64) -> std::io::Result<PathBuf> {
     use std::io::Write;
     let dir = path.parent().unwrap_or(Path::new("."));
     for n in 0.. {
@@ -181,7 +181,7 @@ fn back_up(path: &Path, bytes: &[u8], now_ms: u64) -> std::io::Result<PathBuf> {
 }
 
 /// Writes through a temporary file in the same folder, so a failure or an interruption leaves the original.
-fn write_atomically(path: &Path, text: &str) -> std::io::Result<()> {
+pub(super) fn write_atomically(path: &Path, text: &str) -> std::io::Result<()> {
     if let Some(dir) = path.parent() { std::fs::create_dir_all(dir)?; }
     let tmp = path.with_file_name("settings.json.aether-tmp");
     let result = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, path));

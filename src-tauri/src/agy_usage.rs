@@ -4,6 +4,10 @@
 //! `group<TAB>limit name<TAB>NN%<TAB>reset time (ISO 8601)`, where NN% is what REMAINS.
 //! No model is called and no credential is read: `agy` uses its own session. The rows are shown
 //! as meters like the other agents (used = 100 - remaining). Unknown rows are skipped, never guessed.
+//!
+//! That poll is off (`ENABLED`). The quota panel reads the passive status line instead (`agy_statusline`); what is
+//! left here to run is `OnDemand`: `agy usage --json` once, when the user asks, behind a five-minute cache.
+use crate::agy_statusline::{self, Origin, Reading};
 use crate::model::Agent;
 use crate::opencode_process::{self, Failure};
 use crate::timeutil::parse_iso_ms;
@@ -209,5 +213,239 @@ bad row\n\tFive Hour\t50%\t2026-11-02T17:10:28Z\nX\tWeekly\tNaN%\t2026-11-02T17:
         assert_eq!(u.windows[0].label, "Other · Monthly Credits Remaining");
         assert_eq!(u.windows[0].window_mins, None);
         assert_eq!(u.windows[0].used_percent, 60.0);
+    }
+}
+
+// ---------- on demand: `agy usage --json`, only when the user asks ----------
+
+/// The user's own word that an on-demand `agy usage` may run although no window-safety probe has passed: set to `1`.
+pub const ON_DEMAND_ENV: &str = "AETHER_AGY_USAGE_ON_DEMAND";
+
+/// No probe has shown `agy usage` free of windows: in five launches from a GUI parent one coincided with a new Windows
+/// Terminal window (docs/agy-gui-probe-windows.md). Until one passes, an on-demand read needs `ON_DEMAND_ENV`.
+pub const WINDOW_SAFETY_PROVEN: bool = false;
+
+/// A reading younger than this answers a request without starting `agy`.
+pub const CACHE_MS: u64 = 5 * 60_000;
+
+/// Whether an on-demand `agy usage` may run at all: a passed window-safety probe, or the user's explicit word.
+pub fn on_demand_allowed(var: &dyn Fn(&str) -> Option<String>) -> bool {
+    WINDOW_SAFETY_PROVEN || var(ON_DEMAND_ENV).as_deref().map(str::trim) == Some("1")
+}
+
+/// What starts `agy usage --json` and returns its stdout. Injected, so no test starts `agy`.
+pub trait Runner: Send + Sync {
+    fn run(&self) -> Result<Vec<u8>, Failure>;
+}
+
+/// The user's own `agy`, started directly (the launch shape the probe measured) under the bounded runner: no window
+/// of its own, a job object, a timeout and an output cap. `--json` exists from CLI 1.5.22.
+pub struct AgyCli;
+
+impl Runner for AgyCli {
+    fn run(&self) -> Result<Vec<u8>, Failure> {
+        let mut command = Command::new("agy");
+        command.args(["usage", "--json"]);
+        opencode_process::run(command, &AtomicBool::new(false), TIMEOUT, LIMIT)
+    }
+}
+
+/// The reading in the output of `agy usage --json`: `status` is `SUCCESS` and the buckets sit under
+/// `command.data.groups[].buckets[]`, each with its `id` and the fields the status line gives (`remaining_fraction`,
+/// `reset_time`). `None` for anything else; nothing is guessed.
+pub fn parse_json(output: &str, now_ms: u64) -> Option<Reading> {
+    let v: serde_json::Value = serde_json::from_str(output.trim()).ok()?;
+    if v.get("status")?.as_str()? != "SUCCESS" { return None; }
+    let mut found = serde_json::Map::new();
+    for group in v.get("command")?.get("data")?.get("groups")?.as_array()?.iter().take(16) {
+        for bucket in group.get("buckets").and_then(serde_json::Value::as_array).into_iter().flatten().take(16) {
+            if let Some(id) = bucket.get("id").and_then(serde_json::Value::as_str) { found.insert(id.to_owned(), bucket.clone()); }
+        }
+    }
+    Reading::from_buckets(&found, Origin::UsageCommand, now_ms)
+}
+
+/// How a request ended.
+#[derive(Debug, PartialEq)]
+pub enum Answer {
+    /// A reading younger than `CACHE_MS` was already there: `agy` was not started.
+    Cached(Reading),
+    /// `agy usage --json` ran and its reading was stored.
+    Fresh(Reading),
+    /// On-demand reads are off (`on_demand_allowed`): `agy` was not started.
+    Refused,
+    Failed(Failure),
+}
+
+/// The on-demand read. It runs only inside `request`, which only the user's explicit command calls; it has no timer.
+/// The cache is the reading file itself, so a fresh status line reading answers too.
+pub struct OnDemand<R> {
+    runner: R,
+    /// The data folder that holds the reading.
+    dir: std::path::PathBuf,
+    allowed: bool,
+    flight: std::sync::Mutex<()>,
+}
+
+impl<R: Runner> OnDemand<R> {
+    pub fn new(runner: R, dir: std::path::PathBuf, allowed: bool) -> Self {
+        Self { runner, dir, allowed, flight: std::sync::Mutex::new(()) }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn runner(&self) -> &R { &self.runner }
+
+    /// One at a time: a request made while another is in flight waits for it and is answered by its reading.
+    pub fn request(&self, now_ms: u64) -> Answer {
+        let _flight = self.flight.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let agy_statusline::Loaded::Reading(last) = agy_statusline::load(&self.dir.join(agy_statusline::READING_FILE)) {
+            if now_ms.saturating_sub(last.written_ms) < CACHE_MS { return Answer::Cached(last); }
+        }
+        if !self.allowed { return Answer::Refused; }
+        let bytes = match self.runner.run() {
+            Ok(bytes) => bytes,
+            Err(failure) => return Answer::Failed(failure),
+        };
+        let Some(reading) = parse_json(&String::from_utf8_lossy(&bytes), now_ms) else { return Answer::Failed(Failure::Io) };
+        match agy_statusline::write_reading(&self.dir, &reading) {
+            Ok(()) => Answer::Fresh(reading),
+            Err(_) => Answer::Failed(Failure::Io),
+        }
+    }
+}
+
+#[cfg(test)]
+mod on_demand_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
+
+    const T0: u64 = 1_795_000_000_000;
+    /// The shape of `agy usage --json` (CLI 1.5.25) as users pasted it in google-antigravity/antigravity-cli#2278 and
+    /// #2140, with made-up numbers.
+    const RECORDED: &str = r#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
+        {"name":"Gemini Models","buckets":[
+            {"id":"gemini-weekly","window":"weekly","remaining_fraction":0.75,"reset_time":"2026-12-12T07:50:32Z"},
+            {"id":"gemini-5h","window":"5h","remaining_fraction":0.5,"reset_time":"2026-12-07T19:25:26Z"}]},
+        {"name":"Claude and GPT models","buckets":[
+            {"id":"3p-5h","window":"5h","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"}]}]}}}"#;
+
+    struct Dir(std::path::PathBuf);
+    impl Dir {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("aether-agy-on-demand-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for Dir {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    }
+
+    /// Counts its runs; answers `output` after `delay`.
+    #[derive(Clone)]
+    struct Fake { runs: Arc<AtomicUsize>, output: Result<&'static str, ()>, delay: Duration }
+    impl Fake {
+        fn answering(output: &'static str) -> Self { Self { runs: Arc::default(), output: Ok(output), delay: Duration::ZERO } }
+        fn runs(&self) -> usize { self.runs.load(Ordering::SeqCst) }
+    }
+    impl Runner for Fake {
+        fn run(&self) -> Result<Vec<u8>, Failure> {
+            self.runs.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(self.delay);
+            self.output.map(|text| text.as_bytes().to_vec()).map_err(|()| Failure::Timeout)
+        }
+    }
+
+    #[test]
+    fn the_json_output_becomes_the_same_windows_as_the_status_line() {
+        let usage = parse_json(RECORDED, T0).unwrap().plan_usage();
+        assert_eq!((usage.agent, usage.updated_ms, usage.source.as_str()), (Agent::Agy, T0, "Antigravity usage"));
+        let rows: Vec<_> = usage.windows.iter().map(|w| (w.label.as_str(), w.used_percent, w.window_mins)).collect();
+        assert_eq!(rows, vec![("5 hours", 50.0, Some(300)), ("Weekly", 25.0, Some(10_080))], "the epoch bucket is left out");
+        for nothing in ["", "not json", r#"{"status":"ERROR"}"#, r#"{"status":"SUCCESS"}"#, r#"{"status":"SUCCESS","command":{"data":{"groups":[]}}}"#] {
+            assert!(parse_json(nothing, T0).is_none(), "{nothing}");
+        }
+    }
+
+    #[test]
+    fn on_demand_reads_are_off_until_a_probe_passes_or_the_user_says_so() {
+        assert!(!WINDOW_SAFETY_PROVEN, "no window-safety probe has passed");
+        assert!(!on_demand_allowed(&|_| None));
+        assert!(!on_demand_allowed(&|_| Some("true".into())) && !on_demand_allowed(&|_| Some(String::new())));
+        assert!(on_demand_allowed(&|name| (name == ON_DEMAND_ENV).then(|| "1".to_owned())));
+    }
+
+    #[test]
+    fn no_request_no_run_and_a_refused_request_does_not_run_either() {
+        let (dir, fake) = (Dir::new(), Fake::answering(RECORDED));
+        let closed = OnDemand::new(fake.clone(), dir.0.clone(), false);
+        assert_eq!(fake.runs(), 0, "building it starts nothing");
+        assert_eq!(closed.request(T0), Answer::Refused);
+        assert_eq!(fake.runs(), 0);
+        assert_eq!(agy_statusline::load(&dir.0.join(agy_statusline::READING_FILE)), agy_statusline::Loaded::Missing);
+    }
+
+    #[test]
+    fn a_request_runs_once_stores_the_reading_and_is_answered_from_it_for_five_minutes() {
+        let (dir, fake) = (Dir::new(), Fake::answering(RECORDED));
+        let on_demand = OnDemand::new(fake.clone(), dir.0.clone(), true);
+        let Answer::Fresh(first) = on_demand.request(T0) else { panic!("the first request runs") };
+        assert_eq!((first.written_ms, first.origin), (T0, Origin::UsageCommand));
+        assert_eq!(agy_statusline::load(&dir.0.join(agy_statusline::READING_FILE)), agy_statusline::Loaded::Reading(first.clone()));
+        assert_eq!(on_demand.request(T0 + CACHE_MS - 1), Answer::Cached(first));
+        assert_eq!(fake.runs(), 1);
+        assert!(matches!(on_demand.request(T0 + CACHE_MS), Answer::Fresh(_)));
+        assert_eq!(fake.runs(), 2, "after five minutes it is asked again");
+    }
+
+    #[test]
+    fn a_fresh_status_line_reading_answers_without_starting_agy_even_when_reads_are_off() {
+        let (dir, fake) = (Dir::new(), Fake::answering(RECORDED));
+        let line = Reading::from_status_line(&serde_json::json!({ "quota": { "gemini-5h": { "remaining_fraction": 0.5, "reset_time": "2026-12-07T19:25:26Z" } } }), T0).unwrap();
+        agy_statusline::write_reading(&dir.0, &line).unwrap();
+        for allowed in [false, true] {
+            assert_eq!(OnDemand::new(fake.clone(), dir.0.clone(), allowed).request(T0 + 60_000), Answer::Cached(line.clone()));
+        }
+        assert_eq!(fake.runs(), 0);
+    }
+
+    #[test]
+    fn requests_made_together_start_agy_once() {
+        let dir = Dir::new();
+        let fake = Fake { delay: Duration::from_millis(150), ..Fake::answering(RECORDED) };
+        let on_demand = Arc::new(OnDemand::new(fake.clone(), dir.0.clone(), true));
+        let answers: Vec<Answer> = std::thread::scope(|s| {
+            let asked: Vec<_> = (0..4).map(|_| { let one = on_demand.clone(); s.spawn(move || one.request(T0)) }).collect();
+            asked.into_iter().map(|a| a.join().unwrap()).collect()
+        });
+        assert_eq!(fake.runs(), 1, "single flight");
+        assert_eq!(answers.iter().filter(|a| matches!(a, Answer::Fresh(_))).count(), 1);
+        assert_eq!(answers.iter().filter(|a| matches!(a, Answer::Cached(_))).count(), 3, "the others were answered by its reading");
+    }
+
+    #[test]
+    fn a_failed_or_unreadable_run_stores_nothing() {
+        let dir = Dir::new();
+        let failing = Fake { output: Err(()), ..Fake::answering("") };
+        assert_eq!(OnDemand::new(failing, dir.0.clone(), true).request(T0), Answer::Failed(Failure::Timeout));
+        assert_eq!(OnDemand::new(Fake::answering("Gemini Models\tWeekly\t99%\t2026-11-07T14:57:30Z\n"), dir.0.clone(), true).request(T0), Answer::Failed(Failure::Io));
+        assert_eq!(agy_statusline::load(&dir.0.join(agy_statusline::READING_FILE)), agy_statusline::Loaded::Missing);
+    }
+
+    /// The on-demand read has one caller, the user's explicit command; no host, watcher or panel reaches it.
+    #[test]
+    fn only_the_explicit_command_reaches_the_on_demand_read() {
+        let callers = [
+            ("observer/capture.rs", include_str!("observer/capture.rs")), ("observer/headless.rs", include_str!("observer/headless.rs")),
+            ("observer/runtime.rs", include_str!("observer/runtime.rs")), ("agy_statusline.rs", include_str!("agy_statusline.rs")),
+            ("agy_watcher.rs", include_str!("agy_watcher.rs")), ("tui/observer.rs", include_str!("tui/observer.rs")),
+            ("tui/quota.rs", include_str!("tui/quota.rs")), ("tui/hud.rs", include_str!("tui/hud.rs")),
+        ];
+        for (file, source) in callers {
+            assert!(!source.contains("OnDemand") && !source.contains("AgyCli"), "{file} must not start `agy usage`");
+        }
+        assert!(include_str!("setup/agy.rs").contains("OnDemand::new(AgyCli"), "the explicit command is its caller");
+        assert!(!ENABLED, "and the background poll stays off");
     }
 }

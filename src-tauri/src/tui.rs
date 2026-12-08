@@ -116,6 +116,12 @@ pub(crate) fn setup(args: &[std::ffi::OsString]) -> i32 {
     commands::setup_console::main(args)
 }
 
+/// `aether-tui --agy-quota [status|install|uninstall|refresh]` (dispatched by `dispatch_helper`): the Antigravity quota
+/// reading on the plain console.
+pub(crate) fn agy_quota(args: &[std::ffi::OsString]) -> i32 {
+    commands::setup_console::agy_quota(args)
+}
+
 /// Exit codes: 0 quit by the user, 1 terminal/IO failure, unresolved data root or failed terminal restore, 2 not attached to an interactive terminal.
 pub(crate) fn run() -> i32 {
     if !(io::stdin().is_terminal() && io::stdout().is_terminal()) {

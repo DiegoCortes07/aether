@@ -11,6 +11,7 @@ use crate::persistence::Memory;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+pub(crate) mod agy;
 pub(crate) mod auth;
 pub(crate) mod claude;
 pub(crate) mod diagnosis;
