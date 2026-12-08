@@ -144,6 +144,28 @@ fn the_files_are_listed_by_agent_and_by_project_with_their_diff() {
 }
 
 #[test]
+fn enter_goes_into_the_whole_file_and_esc_comes_back_to_the_list() {
+    let lab = Lab::new();
+    let text: String = (1..=60).map(|n| format!("line {n}\n")).collect();
+    lab.write("app/a.txt", text.as_bytes());
+    lab.commit("app");
+    lab.write("app/a.txt", text.replace("line 30\n", "changed\n").as_bytes());
+    let app = lab.path("app");
+    let mut rig = Rig::open(lab, vec![edit("a", &app, 1, &format!("{app}/a.txt")), event("a", &app, 2, "turn.end", json!({}))]);
+    assert!(rig.screen().contains("Enter abrir"), "{}", rig.screen());
+    rig.key(K::Enter);
+    let screen = rig.screen();
+    assert!(screen.contains("30 − line 30") && screen.contains("30 + changed"), "on the first change\n{screen}");
+    assert!(!screen.contains("trabajando") && !screen.contains("~ a.txt"), "the file has the whole width\n{screen}");
+    rig.key(K::Home);
+    assert!(rig.screen().contains(" 1   line 1 "), "{}", rig.screen());
+    rig.key(K::End);
+    assert!(rig.screen().contains("60   line 60"), "{}", rig.screen());
+    rig.key(K::Esc);
+    assert!(rig.screen().contains("~ a.txt"), "{}", rig.screen());
+}
+
+#[test]
 fn it_opens_on_the_files_of_the_session_selected_on_the_radar() {
     let lab = Lab::new();
     lab.write("app/a.txt", b"x\n");

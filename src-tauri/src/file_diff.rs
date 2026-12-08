@@ -13,6 +13,9 @@ use std::path::{Path, PathBuf};
 pub const MAX_LINES: usize = 4000;
 /// Untracked files larger than this are not read.
 const MAX_UNTRACKED_BYTES: u64 = 256 * 1024;
+/// The same two limits when the whole file is asked for.
+const MAX_WHOLE_LINES: usize = 100_000;
+const MAX_WHOLE_BYTES: u64 = 1024 * 1024;
 pub(crate) const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -174,11 +177,16 @@ pub(crate) fn git_args(args: &[&str]) -> Vec<String> {
 /// The change of one file of a project against HEAD. `Err` is only for a request that makes no sense
 /// (a path outside the project, git failing); "not a repository" and "too large" are normal answers.
 pub fn diff(runner: &dyn Runner, project: &str, path: &str) -> Result<FileDiff, String> {
-    diff_from(runner, project, path, None)
+    compare(runner, project, path, None, false)
 }
 
-/// `diff` against the commit `base` instead of HEAD, so what a branch already committed shows too.
-pub(crate) fn diff_from(runner: &dyn Runner, project: &str, path: &str, base: Option<&str>) -> Result<FileDiff, String> {
+/// `diff` with every line of the file in it, not only the ones around a change, and against the commit `base` instead of
+/// HEAD when there is one, so what a branch already committed shows too.
+pub(crate) fn diff_whole(runner: &dyn Runner, project: &str, path: &str, base: Option<&str>) -> Result<FileDiff, String> {
+    compare(runner, project, path, base, true)
+}
+
+fn compare(runner: &dyn Runner, project: &str, path: &str, base: Option<&str>, whole: bool) -> Result<FileDiff, String> {
     let t = resolve(project, path)?;
     let rel = t.rel.as_str();
     match git(runner, &t.root, &["rev-parse", "--is-inside-work-tree"]) {
@@ -199,7 +207,7 @@ pub(crate) fn diff_from(runner: &dyn Runner, project: &str, path: &str, base: Op
         if t.abs.is_file() && matches!(git(runner, &t.root, &["check-ignore", "-q", "--", rel]), Ok((0, _))) {
             return Ok(empty(rel, "ignored"));
         }
-        return untracked(&t);
+        return untracked(&t, whole);
     }
     // `git diff` converts a worktree file through `filter.<driver>.clean/process`: code the repository, and so
     // an agent working in it, chooses. A file that selects any filter (macros included) is not diffed by git.
@@ -211,7 +219,9 @@ pub(crate) fn diff_from(runner: &dyn Runner, project: &str, path: &str, base: Op
     }
     // `diff-index` and not `diff`: that one rewrites the index when a file was only touched, whatever it is told about
     // locks, and an agent may be committing.
-    let out = match git(runner, &t.root, &["diff-index", "-p", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "-U3", base, "--", rel]) {
+    let args = |around| git_args(&["diff-index", "-p", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", around, base, "--", rel]);
+    let answer = if whole { runner.run_long("git", &args("-U1000000"), &t.root) } else { runner.run("git", &args("-U3"), &t.root) };
+    let out = match answer {
         Ok((0, out)) => out,
         Err(e) if e.contains("excedió el límite") => return Ok(empty(rel, "tooLarge")),
         Err(e) if e.contains("UTF-8") => return Ok(empty(rel, "notUtf8")),
@@ -224,7 +234,7 @@ pub(crate) fn diff_from(runner: &dyn Runner, project: &str, path: &str, base: Op
         return Ok(empty(rel, "binary"));
     }
     let head = out.split("\n@@").next().unwrap_or("");
-    let (hunks, additions, deletions, truncated) = parse_unified(&out, MAX_LINES);
+    let (hunks, additions, deletions, truncated) = parse_unified(&out, if whole { MAX_WHOLE_LINES } else { MAX_LINES });
     if hunks.is_empty() {
         return Ok(empty(rel, "unchanged")); // a mode change only
     }
@@ -233,13 +243,14 @@ pub(crate) fn diff_from(runner: &dyn Runner, project: &str, path: &str, base: Op
 }
 
 /// A file git does not track: everything in it is new.
-fn untracked(t: &Target) -> Result<FileDiff, String> {
+fn untracked(t: &Target, whole: bool) -> Result<FileDiff, String> {
+    let (max_bytes, max_lines) = if whole { (MAX_WHOLE_BYTES, MAX_WHOLE_LINES) } else { (MAX_UNTRACKED_BYTES, MAX_LINES) };
     let rel = t.rel.as_str();
     let meta = match std::fs::metadata(&t.abs) {
         Ok(m) if m.is_file() => m,
         _ => return Ok(empty(rel, "missing")),
     };
-    if meta.len() > MAX_UNTRACKED_BYTES {
+    if meta.len() > max_bytes {
         return Ok(empty(rel, "tooLarge"));
     }
     let bytes = std::fs::read(&t.abs).map_err(|_| "No se pudo leer el archivo.".to_owned())?;
@@ -249,7 +260,7 @@ fn untracked(t: &Target) -> Result<FileDiff, String> {
     let text = String::from_utf8_lossy(&bytes);
     let body: String = text.lines().map(|l| format!("+{l}\n")).collect();
     let count = text.lines().count();
-    let (hunks, additions, deletions, truncated) = parse_unified(&format!("@@ -0,0 +1,{count} @@\n{body}"), MAX_LINES);
+    let (hunks, additions, deletions, truncated) = parse_unified(&format!("@@ -0,0 +1,{count} @@\n{body}"), max_lines);
     let first_line = first_changed(&hunks);
     Ok(FileDiff { path: rel.to_owned(), state: "untracked", additions, deletions, truncated, first_line, hunks })
 }

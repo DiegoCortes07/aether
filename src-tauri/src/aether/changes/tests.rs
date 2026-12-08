@@ -395,6 +395,30 @@ fn reading_runs_nothing_the_repository_chooses() {
 }
 
 #[test]
+fn a_file_is_shown_whole_with_its_changes_in_place() {
+    let lab = Lab::new();
+    let text = |changed: &str| (1..=6000).map(|n| if n == 3000 { format!("{changed}\n") } else { format!("a line of the file, number {n}\n") }).collect::<String>();
+    lab.write("app/long.txt", text("before").as_bytes());
+    lab.write("app/same.txt", b"x\ny\n");
+    lab.commit("app");
+    lab.write("app/long.txt", text("after").as_bytes());
+    lab.write("app/new.txt", text("new").as_bytes());
+    let access = Access { roots: lab.roots(), seen: vec![] };
+    let trees = scan(&SystemRunner, &[lab.path("app")], &access);
+    let lines = |rel: &str| {
+        let shown = diff(&SystemRunner, &trees[0], rel, &access).unwrap();
+        assert!(!shown.truncated && shown.hunks.len() == 1, "{rel}: {} {}", shown.state, shown.hunks.len());
+        shown.hunks.into_iter().flat_map(|h| h.lines).map(|l| (l.kind, l.new, l.text)).collect::<Vec<_>>()
+    };
+    let long = lines("long.txt");
+    assert_eq!(long.len(), 6001, "every line, and the one it had before");
+    assert_eq!(long[2999..3001], [("del", None, "before".to_owned()), ("add", Some(3000), "after".to_owned())]);
+    assert_eq!((long[0].1, long[6000].1), (Some(1), Some(6000)));
+    assert_eq!(lines("new.txt").len(), 6000);
+    assert_eq!(lines("same.txt"), [("ctx", Some(1), "x".to_owned()), ("ctx", Some(2), "y".to_owned())], "one without differences is still shown");
+}
+
+#[test]
 fn reading_leaves_the_index_alone() {
     let lab = Lab::new();
     lab.write("app/icon.png", b"\0png");

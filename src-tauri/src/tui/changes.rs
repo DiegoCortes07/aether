@@ -881,6 +881,9 @@ fn diff_rows(answer: &Result<FileDiff, String>) -> Vec<DiffRow> {
         Err(why) => return vec![DiffRow::Note(why.clone())],
     };
     let mut rows = Vec::new();
+    if diff.state == "filtered" && !diff.hunks.is_empty() {
+        rows.push(DiffRow::Note("Git lo transforma con un filtro (LFS u otro): se ve sin marcar los cambios.".into()));
+    }
     for (i, hunk) in diff.hunks.iter().enumerate() {
         let inside = hunk.header.rsplit("@@").next().unwrap_or_default().trim().to_owned();
         if i > 0 || hunk.lines.first().is_some_and(|l| l.old.or(l.new).is_some_and(|n| n > 1)) {
@@ -892,7 +895,7 @@ fn diff_rows(answer: &Result<FileDiff, String>) -> Vec<DiffRow> {
         }));
     }
     if diff.truncated {
-        rows.push(DiffRow::Note("El diff sigue: es demasiado largo para mostrarlo entero.".into()));
+        rows.push(DiffRow::Note("El archivo sigue: es demasiado largo para mostrarlo entero.".into()));
     }
     if rows.is_empty() {
         let why = match diff.state {

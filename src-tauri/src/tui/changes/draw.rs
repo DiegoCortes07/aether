@@ -13,7 +13,7 @@ use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 use ratatui::Frame;
 use std::path::Path;
 
-/// Under this width the list and the file take turns.
+/// Under this width the list has no file beside it.
 const SPLIT: u16 = 90;
 /// A line longer than this is drawn without colours: no one reads them there, and colouring it on every frame costs.
 const COLOURED: usize = 2_000;
@@ -33,16 +33,14 @@ pub(super) fn geometry(area: Rect, view: &View) -> Geometry {
     let body = Rect::new(area.x + 1, area.y + 2, area.width.saturating_sub(2), area.height.saturating_sub(4));
     let hints = Rect::new(area.x + 2, area.bottom().saturating_sub(1), area.width.saturating_sub(4), area.height.min(1));
     let none = Rect::new(body.x, body.y, 0, 0);
-    // The text being edited has the whole width: it is what the user came for.
-    let (list, file) = if view.editor.is_some() {
+    // The file the user went into has the whole width: it is what they came for.
+    let (list, file) = if view.editor.is_some() || view.pane == Pane::File {
         (none, body)
     } else if area.width >= SPLIT {
         let w = (body.width * 2 / 5).min(54);
         (Rect { width: w, ..body }, Rect::new(body.x + w + 2, body.y, body.width - w - 2, body.height))
-    } else if view.pane == Pane::List {
-        (body, none)
     } else {
-        (none, body)
+        (body, none)
     };
     // Inside the frame: a row that says whose the file is, a row of air, the lines.
     let mut text = if file.width < 4 || file.height < 5 { none } else { Rect::new(file.x + 2, file.y + 3, file.width - 4, file.height - 4) };
@@ -73,14 +71,14 @@ fn ctrl(c: char) -> Option<KeyEvent> {
 
 fn hints(view: &View) -> Vec<Hint> {
     if view.editor.is_some() {
-        return vec![("Ctrl+S", "guardar", ctrl('s')), ("Ctrl+Z", "deshacer", ctrl('z')), ("Ctrl+K", "quitar línea", ctrl('k')), ("Esc", "volver al diff", press(KeyCode::Esc))];
+        return vec![("Ctrl+S", "guardar", ctrl('s')), ("Ctrl+Z", "deshacer", ctrl('z')), ("Ctrl+K", "quitar línea", ctrl('k')), ("Esc", "volver", press(KeyCode::Esc))];
     }
     let other = if view.by == By::Agent { "por proyecto" } else { "por agente" };
     match (view.selected(), view.pane) {
         (None, _) => vec![("r", "releer", press(KeyCode::Char('r')))],
         (_, Pane::List) => vec![
             ("j k", "moverte", None),
-            ("→", "diff", press(KeyCode::Right)),
+            ("Enter", "abrir", press(KeyCode::Enter)),
             ("e", "editar", press(KeyCode::Char('e'))),
             ("Tab", other, press(KeyCode::Tab)),
             ("r", "releer", press(KeyCode::Char('r'))),

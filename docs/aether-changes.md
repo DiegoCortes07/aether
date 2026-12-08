@@ -93,7 +93,7 @@ recolocarlos si el archivo se mueve, que es justo el error que se quiere evitar.
 - Solo texto UTF-8 sin NUL y de hasta 1 MiB. No se crean, borran ni renombran archivos.
 - Git corre con `SystemRunner`: sin hooks, sin fsmonitor, sin `textconv` ni diff externo. Los filtros de contenido del
   repositorio (`filter.<nombre>.clean`) se anulan en cada lectura: son órdenes que un agente podría elegir. Un archivo con
-  filtro sale en la lista sin recuento y sin diff.
+  filtro sale en la lista sin recuento y se ve sin marcar los cambios.
 - Leer no escribe el índice ni toma su bloqueo. Por eso se usa `git diff-index` y no `git diff`, que lo reescribe aunque se
   le pida lo contrario.
 - La vista es del usuario. No añade herramientas al modelo y no cambia `/edits` ni `/autonomy`.
@@ -105,7 +105,9 @@ posible, con el temporal ya escrito en disco.
 ## La pantalla
 
 Ocupa toda la pantalla, con la misma franja superior que las pruebas en vivo. A la izquierda, la lista; a la derecha, el
-diff. El editor ocupa todo el ancho. Con menos de 90 columnas se ve una cosa cada vez. Las teclas están en
+archivo seleccionado. Enter entra en él a todo el ancho y Esc vuelve a la lista. Siempre se ve el archivo completo, con las
+líneas añadidas y quitadas marcadas en su sitio, y se abre en el primer cambio. Si no hay con qué comparar (sin
+diferencias, con filtro o sin git), se ve igual, sin marcas. Con menos de 90 columnas la lista ocupa toda la pantalla. Las teclas están en
 [aether-tui.md](aether-tui.md#cambios).
 
 ```
@@ -118,7 +120,7 @@ diff. El editor ocupa todo el ancho. Con menos de 90 columnas se ve una cosa cad
                                           │  42 − let b = 2;                                  │
   sin agente atribuible                   │  42 + let b = 3;                                  │
     ~ README.md                 +1 −1     ╰───────────────────────────────────────────────────╯
-  j k mover   → diff   e editar   Tab por proyecto   r releer
+  j k moverte   Enter abrir   e editar   Tab por proyecto   r releer
 ```
 
 ## Dónde está el código
@@ -127,7 +129,7 @@ diff. El editor ocupa todo el ancho. Con menos de 90 columnas se ve una cosa cad
 |---|---|
 | Atribución, agrupación y estado de git | `src-tauri/src/aether/changes.rs` |
 | Permiso de carpeta, abrir y guardar con conflicto | `src-tauri/src/aether/changes/file.rs` |
-| Diff de un archivo contra una base | `src-tauri/src/file_diff.rs` (`diff_from`) |
+| Archivo completo con sus cambios contra una base | `src-tauri/src/file_diff.rs` (`diff_whole`) |
 | Vista, teclas y trabajo fuera del hilo de la interfaz | `src-tauri/src/tui/changes.rs` |
 | Editor de líneas | `src-tauri/src/tui/changes/editor.rs` |
 | Dibujo | `src-tauri/src/tui/changes/draw.rs` |

@@ -3804,16 +3804,16 @@ La TUI tiene pocas animaciones, pequeñas y acotadas, todas con un mismo reloj (
 
 ## Cambios
 
-The files the agents modified, the diff of each one and a line editor (`src-tauri/src/tui/changes.rs`, with `draw.rs` and
+The files the agents modified, each one whole with its changes marked, and a line editor (`src-tauri/src/tui/changes.rs`, with `draw.rs` and
 `editor.rs`). `c` in navigation or `/changes` opens it over the whole screen, on the first file of the session selected in
 the radar. What it shows, who a file is attributed to and what may be written is decided in [aether-changes.md](aether-changes.md);
 this is how it behaves.
 
 | Where | Keys |
 |---|---|
-| List | `j`/`k` and the arrows move by files, Tab changes between «por agente» and «por proyecto», `→`, `l` or Enter go to the diff, `e` edits, `r` reads git again, Esc or `c` closes |
-| Diff | `j`/`k` move by lines, `n`/`N` by changes, `←`/`→` scroll a long line, `e` or Enter edits on that line, Esc goes back to the list |
-| Editor | typing, pasting, Ctrl+Z, Ctrl+Y, Ctrl+K (takes the line out), Ctrl+S saves, Esc goes back to the diff |
+| List | `j`/`k` and the arrows move by files, Tab changes between «por agente» and «por proyecto», Enter (also `→` or `l`) goes into the file, `e` edits, `r` reads git again, Esc or `c` closes |
+| File | `j`/`k` move by lines, `n`/`N` by changes, `←`/`→` scroll a long line, `e` or Enter edits on that line, Esc goes back to the list |
+| Editor | typing, pasting, Ctrl+Z, Ctrl+Y, Ctrl+K (takes the line out), Ctrl+S saves, Esc goes back to the file |
 
 A click selects a file, a line or a grouping, puts the caret, or does what a hint says; the wheel scrolls.
 

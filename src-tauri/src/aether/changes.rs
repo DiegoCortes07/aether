@@ -10,7 +10,7 @@ use super::edit::paths;
 use super::projects;
 use super::workspace::{self, Runner};
 use crate::assistant::{self, classify_file_tool, session_rows, split_detail_path, SessionRow};
-use crate::file_diff::{self, FileDiff};
+use crate::file_diff::{self, DiffLine, FileDiff, Hunk};
 use crate::model::{AgentEvent, Kind, Status};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -689,7 +689,17 @@ pub(crate) fn diff(runner: &dyn Runner, tree: &Tree, rel: &str, access: &file::A
     if let paths::PathGuard::Refuse(why) = paths::classify_write_path(&real.root, Path::new(&real.rel)) {
         return Err(file::sentence(why.message()));
     }
-    file_diff::diff_from(runner, &root, rel, tree.base.as_deref())
+    let mut diff = file_diff::diff_whole(runner, &root, rel, tree.base.as_deref())?;
+    // Nothing to compare, or nothing that may be compared: the file itself, with no line marked.
+    if diff.hunks.is_empty() && matches!(diff.state, "unchanged" | "filtered" | "notRepo") {
+        if let Ok((_, mut lines)) = file::on_disk(&real.root, &real.rel).and_then(|bytes| file::split(&bytes)) {
+            // The empty one after the last line break is for the editor's caret.
+            lines.pop_if(|line| line.text.is_empty());
+            let lines: Vec<DiffLine> = lines.into_iter().zip(1..).map(|(line, n)| DiffLine { kind: "ctx", old: Some(n), new: Some(n), text: line.text }).collect();
+            diff.hunks.extend((!lines.is_empty()).then(|| Hunk { header: String::new(), lines }));
+        }
+    }
+    Ok(diff)
 }
 
 /// The folder guard of the model's own tools (`git_status`, `project_card`).
