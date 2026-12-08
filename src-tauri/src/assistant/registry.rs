@@ -154,7 +154,7 @@ macro_rules! compat_engine {
 pub(crate) use compat_engine;
 
 /// In the order `/setup` lists them.
-const ROWS: [EngineInfo; 9] = [
+const ROWS: [EngineInfo; 13] = [
     row("auto", Kind::Auto, "auto", Catalogue::None),
     EngineInfo { transport: CLI_SESSION, native: true, large_context: true, ..row("claude", Kind::Cli, "Claude", Catalogue::Claude) },
     EngineInfo { transport: CLI_SESSION, native: true, counts_calls: true, large_context: true, ..row("openai", Kind::Cli, "Codex", Catalogue::Codex) },
@@ -199,6 +199,14 @@ const ROWS: [EngineInfo; 9] = [
     },
     // OpenAI-compatible, keyed, unpriced, free-text model; explicit only, never `auto`. Adding the next one is one more line like this.
     compat_engine!("openrouter", "OpenRouter", "https://openrouter.ai/api/v1/chat/completions", "openrouter-api-key", "OPENROUTER_API_KEY", "AETHER_OPENROUTER_MODEL"),
+    // Groq: https://console.groq.com/docs/openai. Default quirks; NO VERIFICADO: whether it accepts stream_options (the cap is max_completion_tokens, not sent).
+    compat_engine!("groq", "Groq", "https://api.groq.com/openai/v1/chat/completions", "groq-api-key", "GROQ_API_KEY", "AETHER_GROQ_MODEL"),
+    // Kimi, the Moonshot platform (not Kimi Code, a separate product on api.kimi.com/coding/v1): https://platform.kimi.ai/docs/api/chat. Key variable MOONSHOT_API_KEY.
+    EngineInfo { key_aliases: &["kimi", "moonshot"], ..compat_engine!("kimi", "Kimi", "https://api.moonshot.ai/v1/chat/completions", "kimi-api-key", "MOONSHOT_API_KEY", "AETHER_KIMI_MODEL") },
+    // Z.ai general API (not the coding plan endpoint /api/coding/paas/v4): https://docs.z.ai/api-reference/llm/chat-completion. NO VERIFICADO: stream_options, and the key variable name (ZAI_API_KEY comes from pi-ai).
+    compat_engine!("zai", "Z.ai", "https://api.z.ai/api/paas/v4/chat/completions", "zai-api-key", "ZAI_API_KEY", "AETHER_ZAI_MODEL"),
+    // Gemini OpenAI-compatible endpoint: https://ai.google.dev/gemini-api/docs/openai. NO VERIFICADO: the token-cap field and the developer role (neither is sent).
+    compat_engine!("gemini", "Gemini", "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", "gemini-api-key", "GEMINI_API_KEY", "AETHER_GEMINI_MODEL"),
 ];
 
 pub(crate) static ENGINES: [EngineInfo; ROWS.len()] = ROWS;

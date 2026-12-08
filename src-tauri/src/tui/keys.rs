@@ -2141,6 +2141,10 @@ mod registry_pins {
         assert_eq!(T::from_arg("local"), None, "the keyless row is never a /key target");
         for arg in ["openrouter", "OpenRouter"] { assert_eq!(T::from_arg(arg), Some(T::Compat("openrouter")), "{arg}"); }
         assert_eq!(T::Compat("openrouter").label(), "OpenRouter");
+        for (args, id, label) in [(&["groq", "GROQ"][..], "groq", "Groq"), (&["kimi", "Kimi", "moonshot", "MOONSHOT"], "kimi", "Kimi"), (&["zai", "ZAI"], "zai", "Z.ai"), (&["gemini", "Gemini"], "gemini", "Gemini")] {
+            for arg in args { assert_eq!(T::from_arg(arg), Some(T::Compat(id)), "{arg}"); }
+            assert_eq!(T::Compat(id).label(), label, "{id}");
+        }
         assert_eq!((T::DeepSeek.label(), T::Anthropic.label(), T::OpenAi.label()), ("DeepSeek", "Anthropic", "OpenAI"));
     }
 }

@@ -363,3 +363,63 @@ fn a_row_without_usage_in_streaming_omits_stream_options_and_a_reply_without_usa
     let usage = reply.usage.expect("usage record");
     assert_eq!((usage.input, usage.output), (None, None), "unreported usage is unknown, never 0");
 }
+
+// ---- Groq, Kimi, Z.ai and Gemini rows (odd/tasks/compat-quirks.md T2, D2, D4) ----
+
+/// (id, label, endpoint, account, key variable, model variable): each written out by hand from the provider's documentation, never read back from the row.
+const NEW_ROWS: [(&str, &str, &str, &str, &str, &str); 4] = [
+    ("groq", "Groq", "https://api.groq.com/openai/v1/chat/completions", "groq-api-key", "GROQ_API_KEY", "AETHER_GROQ_MODEL"),
+    ("kimi", "Kimi", "https://api.moonshot.ai/v1/chat/completions", "kimi-api-key", "MOONSHOT_API_KEY", "AETHER_KIMI_MODEL"),
+    ("zai", "Z.ai", "https://api.z.ai/api/paas/v4/chat/completions", "zai-api-key", "ZAI_API_KEY", "AETHER_ZAI_MODEL"),
+    ("gemini", "Gemini", "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", "gemini-api-key", "GEMINI_API_KEY", "AETHER_GEMINI_MODEL"),
+];
+
+fn new_row(id: &str) -> &'static EngineInfo { crate::assistant::registry::get(id).unwrap_or_else(|| panic!("the {id} row")) }
+
+#[test]
+fn the_new_rows_are_keyed_fixed_https_rows_with_default_quirks_after_openrouter() {
+    let ids = crate::assistant::registry::IDS;
+    let at = ids.iter().position(|id| *id == "openrouter").unwrap();
+    assert_eq!(&ids[at + 1..], ["groq", "kimi", "zai", "gemini"]);
+    for (id, label, endpoint, account, env, model_env) in NEW_ROWS {
+        let row = new_row(id);
+        assert_eq!((row.id, row.label, row.key_env, row.native, row.api), (id, label, Some(env), true, Some(crate::assistant::api::Engine::Compat(id))), "{id}");
+        assert!(row.key_aliases.contains(&id), "{id}");
+        let compat = row.compat.as_ref().unwrap();
+        assert!(matches!(compat.endpoint, Endpoint::Fixed(url) if url == endpoint), "{id}");
+        let missing = format!("Sin API key de {label}. Usa /key {id} o /setup.");
+        let CompatKey::Store { account: got, missing: said, audit } = compat.key else { panic!("{id}: keyed") };
+        assert_eq!((got, said, audit), (account, missing.as_str(), format!("{id}_key").as_str()), "{id}");
+        assert_eq!((compat.model_env, compat.quirks), (model_env, Quirks::DEFAULT), "{id}");
+        assert_eq!(CompatProvider::for_row(row, key(Some(KEY)), Some(MODEL)).endpoint.as_deref(), Ok(endpoint), "{id}");
+    }
+    assert_eq!(new_row("kimi").key_aliases, ["kimi", "moonshot"]);
+}
+
+#[test]
+fn each_new_row_sends_the_bearer_and_the_default_body() {
+    for (id, label, ..) in NEW_ROWS {
+        let mock = Mock::sse("Hola.");
+        let reply = run(&CompatProvider::for_row(new_row(id), key(Some(KEY)), Some(MODEL)).with_url(&mock.url())).unwrap();
+        assert_eq!((reply.response.as_str(), reply.model.as_str()), ("Hola.", MODEL), "{label}");
+        assert_eq!(mock.header("Authorization"), [Some(format!("Bearer {KEY}"))], "{label}");
+        let seen = mock.seen.lock().unwrap();
+        let body = &seen[0].3;
+        assert_eq!(*body, json!({"model": MODEL, "messages": [{"role":"user","content":PROMPT}], "stream": true, "stream_options": {"include_usage": true}}), "{label}");
+        let mut keys = keys_of(body);
+        keys.sort_unstable();
+        assert_eq!(keys, ["messages", "model", "stream", "stream_options"], "{label}");
+    }
+}
+
+#[test]
+fn each_new_row_without_a_key_sends_nothing_and_says_how_to_set_one() {
+    for (id, label, ..) in NEW_ROWS {
+        let mock = Mock::sse("no");
+        for source in [None, key(None), key(Some(" "))] {
+            let error = run(&CompatProvider::for_row(new_row(id), source, Some(MODEL)).with_url(&mock.url())).unwrap_err();
+            assert_eq!((error.code, error.message.as_str()), ("no_key", format!("Sin API key de {label}. Usa /key {id} o /setup.").as_str()), "{id}");
+        }
+        assert_eq!(mock.calls(), 0, "{id}");
+    }
+}

@@ -53,7 +53,7 @@ pub(crate) const KEY: &str = "key";
 pub(crate) const KEYS: &str = "keys";
 
 /// Full help and execution help; keep the popup descriptions short.
-pub(crate) const PROVIDER_USAGE: &str = "/provider <motor>: auto | deepseek | agy | claude | openai | anthropic-api | openai-api | local | openrouter";
+pub(crate) const PROVIDER_USAGE: &str = "/provider <motor>: auto | deepseek | agy | claude | openai | anthropic-api | openai-api | local | openrouter | groq | kimi | zai | gemini";
 pub(crate) const API_HELP: &str = "anthropic-api y openai-api: facturación por clave API (no sesión CLI). Guarda tu clave con /key anthropic o /key openai y elige modelo con /model y /effort. /prompt guardar no guarda mensajes de API directa. local: un servidor en tu propio PC (Ollama), sin clave ni cobro; solo si lo eliges, nunca entra en auto ni en el respaldo. Elige su modelo con /model <nombre>. openrouter: API compatible con OpenAI, facturación en tu cuenta de OpenRouter (AETHER no estima el gasto); guarda tu clave con /key openrouter y elige el modelo con /model <proveedor/modelo>; solo si lo eliges, nunca entra en auto.";
 
 /// `clear` stays the last row: the key machine's tests walk the table up to it.

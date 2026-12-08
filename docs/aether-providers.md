@@ -19,9 +19,22 @@ Save your API key in Windows Credential Manager (via `/key anthropic` or `/key o
 
 `openrouter` is a keyed OpenAI-compatible API: explicit only, never in `auto`, falls back like the other keyed APIs when the fallback is on, no transcripts, billed to your OpenRouter account and not priced by AETHER yet. See [aether-openrouter.md](aether-openrouter.md).
 
+### Compatible API rows (Groq, Kimi, Z.ai, Gemini)
+
+Each is one `compat_engine!` row with the default quirks (no token cap sent, `stream_options.include_usage` sent, role `system`); explicit only, never in `auto`, no transcripts, not priced. Endpoints and variables were checked against each provider's own documentation; what could not be confirmed is marked *no verificado*.
+
+| Engine ID | Endpoint | Key variable (store account) | Model variable | Official doc | Unverified |
+| --- | --- | --- | --- | --- | --- |
+| `groq` | `https://api.groq.com/openai/v1/chat/completions` | `GROQ_API_KEY` (`groq-api-key`) | `AETHER_GROQ_MODEL` | https://console.groq.com/docs/openai | whether `stream_options` is accepted |
+| `kimi` | `https://api.moonshot.ai/v1/chat/completions` | `MOONSHOT_API_KEY` (`kimi-api-key`); `/key kimi` or `/key moonshot` | `AETHER_KIMI_MODEL` | https://platform.kimi.ai/docs/api/chat | none |
+| `zai` | `https://api.z.ai/api/paas/v4/chat/completions` | `ZAI_API_KEY` (`zai-api-key`) | `AETHER_ZAI_MODEL` | https://docs.z.ai/api-reference/llm/chat-completion | whether `stream_options` is accepted; the variable name (taken from pi-ai) |
+| `gemini` | `https://generativelanguage.googleapis.com/v1beta/openai/chat/completions` | `GEMINI_API_KEY` (`gemini-api-key`) | `AETHER_GEMINI_MODEL` | https://ai.google.dev/gemini-api/docs/openai | the token-cap field and the developer role (neither is sent) |
+
+Kimi Code's coding endpoint (`https://api.kimi.com/coding/v1`) and Z.ai's coding plan endpoint (`https://api.z.ai/api/coding/paas/v4`) are separate products with their own keys; these rows do not use them. Thinking text from these APIs (`reasoning`, `reasoning_content`) is ignored, never shown.
+
 ### Adding another compatible API
 
-An API that speaks OpenAI Chat Completions (Groq, Kimi, Gemini's OpenAI endpoint…) is one line in `ROWS` of `src-tauri/src/assistant/registry.rs`, after `openrouter`:
+An API that speaks OpenAI Chat Completions is one line in `ROWS` of `src-tauri/src/assistant/registry.rs`, after the last compat row (`gemini`); the Groq row, for example:
 
 ```rust
 compat_engine!("groq", "Groq", "https://api.groq.com/openai/v1/chat/completions", "groq-api-key", "GROQ_API_KEY", "AETHER_GROQ_MODEL"),

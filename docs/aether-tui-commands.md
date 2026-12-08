@@ -27,7 +27,7 @@ Ask naturally, for example «¿Puedes averiguar qué cambió en Node.js?», with
 
 | Usage | What it does | Asks for confirmation |
 |-------|--------------|-----------------------|
-| `/provider <id>` | Saves AETHER's provider. Bare, opens the picker. IDs: `auto`, `agy`, `deepseek`, `claude`, `openai`, `anthropic-api`, `openai-api`, `local` (a server on your own PC, no key: see [aether-local-engine.md](aether-local-engine.md)), `openrouter` (keyed OpenAI-compatible API, `/key openrouter`: see [aether-openrouter.md](aether-openrouter.md)) | No |
+| `/provider <id>` | Saves AETHER's provider. Bare, opens the picker. IDs: `auto`, `agy`, `deepseek`, `claude`, `openai`, `anthropic-api`, `openai-api`, `local` (a server on your own PC, no key: see [aether-local-engine.md](aether-local-engine.md)), `openrouter` (keyed OpenAI-compatible API, `/key openrouter`: see [aether-openrouter.md](aether-openrouter.md)), `groq`, `kimi`, `zai`, `gemini` (keyed OpenAI-compatible APIs, `/key <id>`; `/key moonshot` also works for `kimi`: see [aether-providers.md](aether-providers.md)) | No |
 | `/key deepseek` | Saves the DeepSeek key in the OS credential store (typed in a hidden entry): the Credential Manager on Windows, the Secret Service on Linux. On Linux with no Secret Service (SSH, a server, WSL2 without D-Bus) it says so and names the environment variables that work instead (`DEEPSEEK_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`); a key is never written to a file | No |
 | `/login openai` | Says how to sign in to Codex (`codex login`); starts nothing | No |
 | `/model <nombre>` | Saves the model of the active provider; bare, opens the picker | No |

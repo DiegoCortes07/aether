@@ -281,7 +281,7 @@ fn the_menu_lists_the_eight_engines_with_their_state() {
     }
     provider::run(&m, &mut Spy(&mut p, &seen), &fx.env()).unwrap();
     let options = seen.borrow().clone();
-    assert_eq!(options.len(), 9);
+    assert_eq!(options.len(), 13);
     for (option, engine) in options.iter().zip(provider::ENGINES) { assert!(option.starts_with(engine), "{option}"); }
     assert!(options[1].contains("necesita login"), "{}", options[1]);
     assert!(options[3].contains("necesita clave"), "{}", options[3]);

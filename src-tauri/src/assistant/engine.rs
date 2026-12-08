@@ -736,7 +736,7 @@ mod tests {
             let before = a.engine_settings();
             let audit_before = a.memory.lock().unwrap().as_ref().unwrap().audit_list(100).len();
             let capabilities = a.engine_capabilities();
-            assert_eq!(capabilities.iter().map(|c| c.engine).collect::<Vec<_>>(), ["auto", "claude", "openai", "deepseek", "agy", "anthropic-api", "openai-api", "local", "openrouter"]);
+            assert_eq!(capabilities.iter().map(|c| c.engine).collect::<Vec<_>>(), ["auto", "claude", "openai", "deepseek", "agy", "anthropic-api", "openai-api", "local", "openrouter", "groq", "kimi", "zai", "gemini"]);
             for c in &capabilities[1..3] {
                 assert!(c.supported, "claude and openai are enabled (T4)");
                 assert_eq!((c.ready, c.reason), (Some(false), Some("CLI no encontrada.")));
