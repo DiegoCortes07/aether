@@ -2269,7 +2269,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                             }
                             let applied = self.log.apply(&event);
                             changed |= applied;
-                            match (&event, self.log.entries().last()) {
+                            match (&event, self.log.entries.back()) {
                                 (AetherEvent::Cleared, _) => arrived.push(None),
                                 // Not the words that only repeat a card: they are not drawn.
                                 (AetherEvent::Say { is_final: true, .. }, Some(Entry::Aether { is_final: true, .. })) if applied => arrived.push(Some(super::Arrival::Answer)),
