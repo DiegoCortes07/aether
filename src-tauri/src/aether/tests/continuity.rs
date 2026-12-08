@@ -121,7 +121,7 @@ fn correction_preserves_the_research_and_pending_comparison() {
     let resolved = world(prompt).split_once("## Correction reference").unwrap().1.lines().nth(1).unwrap();
     assert_eq!(serde_json::from_str::<serde_json::Value>(resolved).unwrap(), json!({"source":"pi", "sessionId":RESEARCHER}));
     assert!(world(prompt).contains("## Selected session"));
-    assert!(rules(prompt).contains("A referent correction applies to the still-unanswered request"));
+    assert!(rules(prompt).contains("verify any Correction reference with session_read, then resume the pending question with its project and task"));
     let results = super::section(&prompts[1], "tool_results");
     assert!(results.contains(DOCUMENT), "the real session read must return the research task: {results}");
     assert!(!results.contains("notThreadFocus") && !results.contains("actorMismatch"), "the verified researcher is wrongly marked as unrelated: {results}");
@@ -141,7 +141,7 @@ fn a_literal_model_question_remains_a_model_question() {
     let researcher = evidence["agentTree"]["orchestrators"].as_array().unwrap().iter()
         .find(|row| row["sessionId"] == RESEARCHER).unwrap();
     assert_eq!(researcher["model"], "fixture-research-model");
-    assert!(rules(&prompts[0]).contains("A standalone question about a model asks for the model"));
+    assert!(rules(&prompts[0]).contains("For literal model questions, give the observed model, not advice"));
 }
 
 #[test]
@@ -154,7 +154,7 @@ fn an_explicit_topic_change_takes_precedence_over_prior_intent() {
     assert!(prompts[0].contains(user));
     assert!(history(&prompts[0]).contains(COMPARISON));
     assert!(!world(&prompts[0]).contains("a follow-up means it"), "the old research focus is presented as an instruction despite the explicitly new topic");
-    assert!(rules(&prompts[0]).contains("An explicit topic change starts a new request"));
+    assert!(rules(&prompts[0]).contains("A new topic drops old intent"));
     assert!(!super::section(&prompts[1], "tool_results").contains("notThreadFocus"));
     let next = f.turn("¿Y qué entregó?", None, "Respuesta de prueba.", None);
     let focus = world(&next[0]).split_once("## Thread focus").unwrap().1.lines().nth(1).unwrap();
@@ -170,7 +170,8 @@ fn ambiguity_requires_clarification_not_a_cursor_guess() {
     assert!(history(prompt).contains("Uno investigó modelos y el otro propuso diseños."));
     assert!(world(prompt).contains(RESEARCHER) && world(prompt).contains(VISUAL));
     assert!(world(prompt).contains("## Selected session"));
-    assert!(rules(prompt).contains("If the referent remains ambiguous, ask one clarifying question"));
+    assert!(rules(prompt).contains("If ambiguous, ask one clarifying question"));
+    assert!(rules(prompt).contains("Use Selected and its known descendants only when the user refers to the selection"));
     assert!(!rules(prompt).contains("carries no Thread focus, focus on that session"), "the global cursor default contradicts the clarification rule");
     assert!(!rules(prompt).contains("that session (its source and id) is the one this conversation is investigating"), "the global focus rule contradicts user intent precedence");
 }
