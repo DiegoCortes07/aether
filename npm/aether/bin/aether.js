@@ -20,6 +20,7 @@ Uso:
   aether stop                  Detiene el observador en segundo plano
   aether history <args...>     Historial de sesiones (agent-radar-history)
   aether worktrees <args...>   Gestor de worktrees de git (aether-worktrees)
+  aether agy-quota [acción]    Cuota de Antigravity: status (por defecto), install, uninstall, refresh
   aether --help, -h            Muestra esta ayuda
   aether --version, -v         Muestra la versión
 
@@ -45,6 +46,7 @@ function resolveCommand(argv, platform = process.platform) {
   if (first === 'stop') return { kind: 'run', exe: `aether-tui${suffix}`, args: ['--observer-stop'] };
   if (first === 'history') return { kind: 'run', exe: `agent-radar-history${suffix}`, args: rest };
   if (first === 'worktrees') return { kind: 'run', exe: `aether-worktrees${suffix}`, args: rest };
+  if (first === 'agy-quota') return { kind: 'run', exe: `aether-tui${suffix}`, args: ['--agy-quota', ...rest] };
   return { kind: 'unknown', command: first };
 }
 

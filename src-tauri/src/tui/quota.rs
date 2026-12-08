@@ -8,7 +8,10 @@
 //! - a window whose reset time has passed reads «reiniciado» with a full bar: nothing of it is used;
 //! - a future reset is shown in local time (`HH:MM`, with `DD/MM` when it falls on a different local day);
 //! - a provider without windows reads «sin lectura»; Claude adds why in fixed words (`claude_copy`, the OAuth hint first
-//!   while waiting). A window without a finite percent reads «sin lectura» too. Never a bar without a number (S13).
+//!   while waiting). A window without a finite percent reads «sin lectura» too. Never a bar without a number (S13);
+//! - Antigravity's reading is passive (the `agy` status line, only while a session is open), so it says how old it is
+//!   («hace 3m», «ahora») and, past `QUOTA_FRESH_MS`, «obsoleta · 2h 05m»; without a reading it says why in fixed
+//!   words too (`agy_copy`, from the observer's status).
 //!
 //! The look is S26's. The bar is drawn with eighth blocks (`▏▎▍▌▋▊▉█`) over a track, so a 10-cell bar has 80 steps. Its
 //! hue follows what is LEFT: quiet (`theme::CALM`, the percent in plain text) above 30 %, amber from 30 % down to 10 %,
@@ -29,7 +32,8 @@ use crate::assistant::registry;
 use crate::deepseek_balance::Report;
 use crate::persistence::ApiSpend;
 use crate::model::Agent;
-use crate::usage::{ClaudeUsageState, ClaudeUsageStatus, OauthState, PlanUsage, UsageWindow};
+use crate::notify::QUOTA_FRESH_MS;
+use crate::usage::{AgyUsageState, AgyUsageStatus, ClaudeUsageState, ClaudeUsageStatus, OauthState, PlanUsage, UsageWindow};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
@@ -41,6 +45,12 @@ pub(super) const TITLE: &str = "Cuotas";
 const SIN_LECTURA: &str = "sin lectura";
 /// The agent key of the one provider that reports money instead of windows.
 const DEEPSEEK: &str = "deepseek";
+/// The agent key of the one provider whose reading is passive and carries its age.
+const AGY: &str = "agy";
+const STALE: &str = "obsoleta";
+/// Cells of a window label in the rail's column; a longer one gets its own cells up to `RAIL_LABEL_MAX`.
+const RAIL_LABEL: usize = 3;
+const RAIL_LABEL_MAX: usize = 7;
 /// Cells of a battery bar: as many as fit up to `BAR_MAX`; from `BAR_GOOD` the full words are kept beside it, and under
 /// `BAR_MIN` no bar is drawn.
 const BAR_MAX: usize = 16;
@@ -67,13 +77,49 @@ pub(super) struct Entry {
     pub(super) id: &'static str,
     pub(super) name: &'static str,
     pub(super) plan: Option<String>,
+    /// How old the reading is, for a provider that is not polled (Antigravity).
+    pub(super) age: Option<Age>,
     pub(super) body: Body,
+}
+
+/// How long ago a passive reading was taken, in whole minutes, and whether that is too long to act on it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Age {
+    /// `None` under a minute.
+    span: Option<String>,
+    stale: bool,
+}
+
+impl Age {
+    fn of(read_ms: u64, now_ms: u64) -> Self {
+        let age = now_ms.saturating_sub(read_ms);
+        let minutes = age / 60_000;
+        Self { span: (minutes > 0).then(|| fmt_in(minutes * 60_000)), stale: age > QUOTA_FRESH_MS }
+    }
+
+    /// «ahora», «hace 3m», or «obsoleta · 2h 05m» once it is stale.
+    fn text(&self) -> String {
+        match (&self.span, self.stale) {
+            (Some(span), true) => format!("{STALE} · {span}"),
+            (Some(span), false) => format!("hace {span}"),
+            (None, _) => "ahora".to_string(),
+        }
+    }
+
+    fn span(&self) -> Span<'static> {
+        Span::styled(self.text(), Style::new().fg(theme::MUTED))
+    }
+
+    /// The one word the short forms have room for, only when the reading is stale.
+    fn mark(&self) -> Option<Span<'static>> {
+        self.stale.then(|| Span::styled(format!(" {STALE}"), Style::new().fg(theme::MUTED)))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Body {
     Windows(Vec<Battery>),
-    /// No windows: «sin lectura», with the reason when there is one (Claude only).
+    /// No windows: «sin lectura», with the reason when there is one (Claude, and Antigravity through `Quota::with_agy`).
     Missing { reason: Option<String> },
     /// Money spent through a direct API key, today and this month: two numbers and never a bar.
     Spend(Spend),
@@ -253,7 +299,7 @@ impl Quota {
     pub(super) fn with_balance(mut self, report: Option<&Report>) -> Self {
         self.entries.retain(|e| e.id != DEEPSEEK);
         if let Some(balance) = report.and_then(Balance::of) {
-            self.entries.push(Entry { id: DEEPSEEK, name: "DeepSeek", plan: None, body: Body::Balance(balance) });
+            self.entries.push(Entry { id: DEEPSEEK, name: "DeepSeek", plan: None, age: None, body: Body::Balance(balance) });
         }
         self
     }
@@ -265,8 +311,17 @@ impl Quota {
         for engine in registry::ENGINES.iter().filter(|e| crate::assistant::pricing::is_priced(e.id)) {
             let (id, name) = (engine.id, engine.label);
             if let Some(spent) = spend.iter().find(|s| s.provider == id) {
-                self.entries.push(Entry { id, name, plan: None, body: Body::Spend(Spend::of(spent)) });
+                self.entries.push(Entry { id, name, plan: None, age: None, body: Body::Spend(Spend::of(spent)) });
             }
+        }
+        self
+    }
+
+    /// The same panel with why Antigravity has no reading, as the observer's status says it. A reading is never
+    /// replaced by a reason; a status without one to give (none yet, or a reading on its way) leaves the quiet row.
+    pub(super) fn with_agy(mut self, status: Option<AgyUsageStatus>) -> Self {
+        if let Some(Body::Missing { reason }) = self.entries.iter_mut().find(|e| e.id == AGY).map(|e| &mut e.body) {
+            *reason = status.and_then(agy_copy);
         }
         self
     }
@@ -439,8 +494,12 @@ pub(super) fn quota_model(usage: &[PlanUsage], claude: Option<&ClaudeUsageStatus
         .map(|(agent, id, name)| {
             let found = usage.iter().find(|u| u.agent == agent).filter(|u| !u.windows.is_empty());
             match found {
-                Some(u) => Entry { id, name, plan: u.plan.clone().filter(|p| !p.trim().is_empty()), body: Body::Windows(u.windows.iter().map(|w| Battery::new(w, now_ms)).collect()) },
-                None => Entry { id, name, plan: None, body: Body::Missing { reason: (agent == Agent::Claude).then(|| claude_copy(claude)) } },
+                Some(u) => Entry {
+                    id, name, plan: u.plan.clone().filter(|p| !p.trim().is_empty()),
+                    age: (agent == Agent::Agy).then(|| Age::of(u.updated_ms, now_ms)),
+                    body: Body::Windows(u.windows.iter().map(|w| Battery::new(w, now_ms)).collect()),
+                },
+                None => Entry { id, name, plan: None, age: None, body: Body::Missing { reason: (agent == Agent::Claude).then(|| claude_copy(claude)) } },
             }
         })
         .collect();
@@ -637,9 +696,13 @@ impl Entry {
         rows
     }
 
-    /// Header and one row per window (or per «sin lectura» line), each indented by one cell.
+    /// Header and one row per window (or per «sin lectura» line), each indented by one cell. A reading with an age
+    /// says it at the right edge of the header, or under it when the two do not fit on one row.
     fn full(&self, width: usize, columns: Columns) -> Vec<Line<'static>> {
-        let mut lines = vec![clip_line(self.title(), width)];
+        let mut lines = match &self.age {
+            Some(age) => named(self.title(), vec![age.span()], width).into_iter().map(|line| clip_line(line.spans, width)).collect(),
+            None => vec![clip_line(self.title(), width)],
+        };
         match &self.body {
             Body::Windows(batteries) => {
                 for b in batteries {
@@ -670,7 +733,8 @@ impl Entry {
 
     /// The whole provider on one row: keep windows first, then as many whole clocks as fit.
     fn compact(&self, width: usize) -> Line<'static> {
-        let head = self.title();
+        let mut head = self.title();
+        head.extend(self.age.as_ref().and_then(Age::mark));
         let fits = |spans: &[Span<'static>]| Line::from(spans.to_vec()).width() <= width;
         let batteries = match &self.body {
             Body::Windows(batteries) => batteries,
@@ -895,14 +959,12 @@ pub(super) fn fmt_in(ms: u64) -> String {
     format!("{}d {}h", h / 24, h % 24)
 }
 
-/// The short label of a window: "Sem" for the week, else its time after its cleaned group. The group
+/// The short label of a window: its time ("Sem" for the week) after its cleaned group, when it names one. The group
 /// clean-up is done word by word: drop a leading `Gemini <version> `, drop the
 /// words model/models, `and` becomes `+`, spaces around `+` go.
 pub(super) fn window_label(w: &UsageWindow) -> String {
-    if w.window_mins == Some(10_080) {
-        return "Sem".to_string();
-    }
     let time = match w.window_mins.filter(|m| *m != 0) {
+        Some(10_080) => "Sem".to_string(),
         Some(m) if m % 1440 == 0 => format!("{}d", m / 1440),
         Some(m) if m % 60 == 0 => format!("{}h", m / 60),
         Some(m) => format!("{m}m"),
@@ -956,6 +1018,19 @@ fn oauth_hint(status: &ClaudeUsageStatus) -> Option<String> {
         OauthState::Network => "Sin conexión con el endpoint de uso; se reintenta".to_string(),
         OauthState::ParseError => "Respuesta de uso ilegible; se reintenta".to_string(),
     })
+}
+
+/// Why Antigravity has no reading, in fixed words short enough for the rail's column; `None` when the status has
+/// nothing to add.
+fn agy_copy(status: AgyUsageStatus) -> Option<String> {
+    let why = match status.state {
+        AgyUsageState::NotInstalled => "Falta el hook de agy",
+        AgyUsageState::Waiting => "Esperando a agy",
+        AgyUsageState::Unreadable => "Lectura ilegible",
+        AgyUsageState::NoQuota => "Sin cuotas en uso",
+        AgyUsageState::Available | AgyUsageState::Unknown => return None,
+    };
+    Some(why.to_string())
 }
 
 /// What is left of a window under which «Riel · Órbita» says it in amber, and under which in ruby (bandeja-riel-orbita
@@ -1012,16 +1087,16 @@ impl Battery {
         }
     }
 
-    /// One row of the rail's right column: the label, a hairline bar of what is left (`━` in its colour over a faint
-    /// `─`; anything left shows at least one cell) and the percent; «sin lectura» without a number.
-    fn rail_row(&self, width: usize) -> Line<'static> {
-        let label = Span::styled(pad(&clip(&self.label, 3), 4), Style::new().fg(theme::MUTED));
+    /// One row of the rail's right column: the label in `label` cells, a hairline bar of what is left (`━` in its
+    /// colour over a faint `─`; anything left shows at least one cell) and the percent; «sin lectura» without a number.
+    fn rail_row(&self, width: usize, label_cells: usize) -> Line<'static> {
+        let label = Span::styled(pad(&clip(&self.label, label_cells), label_cells + 1), Style::new().fg(theme::MUTED));
         let Some(left) = self.left() else {
             return spread(vec![label], vec![Span::styled(SIN_LECTURA, Style::new().fg(theme::MUTED))], width);
         };
-        let reset = self.reset(Reset::Short).filter(|time| 4 + 4 + 1 + cells(time) <= width);
+        let reset = self.reset(Reset::Short).filter(|time| label_cells + 1 + 4 + 1 + cells(time) <= width);
         let (label, percent) = if reset.is_some() {
-            (Span::styled(pad(&clip(&self.label, 3), 3), Style::new().fg(theme::MUTED)), 4)
+            (Span::styled(pad(&clip(&self.label, label_cells), label_cells), Style::new().fg(theme::MUTED)), 4)
         } else {
             (label, 5)
         };
@@ -1056,12 +1131,25 @@ impl Quota {
             let name = vec![Span::styled(format!("{} ", who.icon), Style::new().fg(who.color)), Span::styled(entry.name, Style::new().fg(theme::NEUTRAL))];
             match &entry.body {
                 Body::Windows(windows) => {
-                    out.push(Line::from(name));
-                    out.extend(windows.iter().map(|battery| battery.rail_row(width)));
+                    match &entry.age {
+                        Some(age) => out.extend(named(name, vec![age.span()], width)),
+                        None => out.push(Line::from(name)),
+                    }
+                    // Labels that name a family («Gem Sem») keep their cells; anything longer is cut to three as before.
+                    let widest = windows.iter().map(|battery| cells(&battery.label)).max().unwrap_or(0);
+                    // Only Antigravity's: every other provider's rows stay as they were.
+                    let label_cells = if entry.id == AGY && widest <= RAIL_LABEL_MAX { widest.max(RAIL_LABEL) } else { RAIL_LABEL };
+                    out.extend(windows.iter().map(|battery| battery.rail_row(width, label_cells)));
                 }
                 Body::Balance(balance) => out.extend(named(name, vec![Span::styled(balance.text().to_owned(), balance.style())], width)),
                 Body::Spend(spend) => out.extend(named(name, spend.sums(false), width)),
-                Body::Missing { .. } => out.extend(named(name, vec![Span::styled(SIN_LECTURA, Style::new().fg(theme::MUTED))], width)),
+                Body::Missing { reason } => {
+                    out.extend(named(name, vec![Span::styled(SIN_LECTURA, Style::new().fg(theme::MUTED))], width));
+                    // Why, under it, only when the column has room for the whole of it.
+                    if let Some(why) = reason.as_ref().map(|r| format!("({r})")).filter(|why| entry.id == AGY && cells(why) <= width) {
+                        out.push(spread(Vec::new(), vec![Span::styled(why, Style::new().fg(theme::MUTED))], width));
+                    }
+                }
             }
         }
         out
@@ -1101,6 +1189,9 @@ impl Quota {
                             said.push(reset_span(reset));
                         }
                     }
+                    if !said.is_empty() {
+                        said.extend(entry.age.as_ref().and_then(Age::mark));
+                    }
                 }
                 Body::Balance(balance) => said.push(Span::styled(balance.text().to_owned(), Style::new().fg(theme::NEUTRAL))),
                 Body::Spend(spend) => said.extend(spend.sums(false)),
@@ -1126,7 +1217,7 @@ mod registry_pins {
 
     #[test]
     fn the_brand_each_spend_row_wears_is_what_it_was() {
-        let brand = |id: &'static str| Entry { id, name: "x", plan: None, body: Body::Missing { reason: None } }.brand();
+        let brand = |id: &'static str| Entry { id, name: "x", plan: None, age: None, body: Body::Missing { reason: None } }.brand();
         for (id, wears) in [("anthropic-api", "claude"), ("openai-api", "codex"), ("claude", "claude"), ("codex", "codex"), ("agy", "agy"), ("deepseek", "deepseek"), ("openai", "openai"), ("auto", "auto"), ("x", "x")] {
             assert_eq!(brand(id), theme::identity(wears), "{id}");
         }

@@ -37,6 +37,32 @@ pub struct PlanUsage {
 
 pub type UsageSink = std::sync::Arc<dyn Fn(PlanUsage) + Send + Sync>;
 pub type ClaudeStatusSink = std::sync::Arc<dyn Fn(ClaudeUsageStatus) + Send + Sync>;
+pub type AgyStatusSink = std::sync::Arc<dyn Fn(AgyUsageStatus) + Send + Sync>;
+
+/// Where the passive Antigravity reading stands (`agy_statusline`): why there is no quota, or that there is one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AgyUsageState {
+    /// `agy`'s settings do not run Aether's status line hook.
+    NotInstalled,
+    /// The hook is installed and no reading was written yet: no interactive `agy` session ran since.
+    Waiting,
+    /// The reading file is there and cannot be understood.
+    Unreadable,
+    /// `agy` reported, and no bucket of the account is in use (all disabled or without a share).
+    NoQuota,
+    Available,
+    /// A state a newer observer knows and this build does not.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Separate from the quota snapshot, like `ClaudeUsageStatus`: a missing reading is never zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgyUsageStatus {
+    pub state: AgyUsageState,
+}
 
 /// Connection observations, separate from quota snapshots (missing is never zero).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

@@ -233,7 +233,7 @@ fn a_launched_observer_is_mirrored_into_local_stores_only() {
     usage.set(PlanUsage { agent: Agent::Claude, plan: None, windows: vec![], updated_ms: 7, source: "test".into() });
     let claude = ClaudeUsageStatus { state: ClaudeUsageState::Available, last_received_ms: Some(5), oauth: None };
     std::thread::scope(|s| {
-        let server = s.spawn(|| serve(&label(&root), Duration::from_secs(3), &remote, &usage, || HostFacts { status: HostStatus { capture_enabled: true }, claude: Some(claude.clone()), write_failures: Some(2), feed: None, away: None }, &stop));
+        let server = s.spawn(|| serve(&label(&root), Duration::from_secs(3), &remote, &usage, || HostFacts { status: HostStatus { capture_enabled: true }, claude: Some(claude.clone()), write_failures: Some(2), feed: None, away: None, agy: None }, &stop));
         let _guard = StopOnDrop(&stop);
         // The first usage query is immediate and the next is 10 s away: start the session only once the server listens.
         let slot: std::sync::Arc<std::sync::Mutex<Option<crate::observer::mirror::Report>>> = Default::default();
@@ -624,7 +624,7 @@ fn the_real_observer_is_asked_its_build_through_its_pipe_and_is_gone_once_it_sto
     let (_temp, root) = temp_root();
     let (remote, usage, stop) = (EventStore::new(8), UsageStore::new(), AtomicBool::new(false));
     std::thread::scope(|s| {
-        let server = s.spawn(|| serve(&label(&root), Duration::from_secs(3), &remote, &usage, || HostFacts { status: HostStatus { capture_enabled: true }, claude: None, write_failures: None, feed: None, away: None }, &stop));
+        let server = s.spawn(|| serve(&label(&root), Duration::from_secs(3), &remote, &usage, || HostFacts { status: HostStatus { capture_enabled: true }, claude: None, write_failures: None, feed: None, away: None, agy: None }, &stop));
         let live = Live::new(&root);
         wait_until("the server to answer", || live.build().is_some());
         assert_eq!(live.build(), Some(Some(BUILD_ID.to_owned())), "the serving binary's own identity");
@@ -647,7 +647,7 @@ fn the_observers_feed_coverage_is_mirrored_into_the_sessions_snapshot() {
     let (remote, usage, stop) = (EventStore::new(8), UsageStore::new(), AtomicBool::new(false));
     let observed = feed_of(Source::Codex, "c1", Coverage::Partial);
     std::thread::scope(|s| {
-        let server = s.spawn(|| serve(&label(&root), Duration::from_secs(3), &remote, &usage, || HostFacts { status: HostStatus { capture_enabled: true }, claude: None, write_failures: None, feed: Some(observed.clone()), away: None }, &stop));
+        let server = s.spawn(|| serve(&label(&root), Duration::from_secs(3), &remote, &usage, || HostFacts { status: HostStatus { capture_enabled: true }, claude: None, write_failures: None, feed: Some(observed.clone()), away: None, agy: None }, &stop));
         let _guard = StopOnDrop(&stop);
         let slot: Arc<Mutex<Option<crate::observer::mirror::Report>>> = Default::default();
         let gate = crate::observer::startup::start_mirror(
@@ -671,7 +671,7 @@ fn an_observer_without_a_feed_leaves_the_sessions_coverage_empty() {
     let (_temp, root) = temp_root();
     let (remote, usage, stop) = (EventStore::new(8), UsageStore::new(), AtomicBool::new(false));
     std::thread::scope(|s| {
-        let server = s.spawn(|| serve(&label(&root), Duration::from_secs(3), &remote, &usage, || HostFacts { status: HostStatus { capture_enabled: true }, claude: None, write_failures: None, feed: None, away: None }, &stop));
+        let server = s.spawn(|| serve(&label(&root), Duration::from_secs(3), &remote, &usage, || HostFacts { status: HostStatus { capture_enabled: true }, claude: None, write_failures: None, feed: None, away: None, agy: None }, &stop));
         let _guard = StopOnDrop(&stop);
         // A missed first usage poll waits ten seconds, racing the facts assertion's deadline.
         // Synchronize with the real server, without changing either production or test timeouts.

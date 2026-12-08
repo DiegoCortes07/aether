@@ -160,7 +160,7 @@ mod mirror {
             let slot: Arc<Mutex<Option<Report>>> = Arc::default();
             let gate = start_mirror(&root, crate::observer::event_sink(Arc::new(EventStore::new(8)), Arc::new(|_| {})), Arc::new(EventStore::new(8)), slot.clone(), Arc::new(|| {}), Arc::new(|| {}));
             wait_until("the server to answer", || slot.lock().unwrap().is_some_and(|r| matches!(r.status, Status::Live { .. })));
-            let mirror = super::super::start_usage_mirror_with_feed(&root, sink, local.clone(), Arc::new(|_| {}), Arc::new(|_| {}), Arc::new(|_| {}));
+            let mirror = super::super::start_usage_mirror_with_feed(&root, sink, local.clone(), Arc::new(|_| {}), Arc::new(|_| {}), Arc::new(|_| {}), Arc::new(|_| {}));
             wait_until("the first usage feed", || *fed.lock().unwrap() == [7]);
             stop.store(true, Ordering::SeqCst);
             assert!(server.join().unwrap().is_ok());

@@ -13,7 +13,8 @@
     "bin/aether-tui",
     "bin/aether-observer",
     "bin/agent-radar-history",
-    "bin/aether-worktrees"
+    "bin/aether-worktrees",
+    "bin/aether-agy-statusline"
   ],
   "license": "ISC",
   "repository": {

@@ -14,6 +14,7 @@
 //! so it reads the quotas (S21; `Config::standard` turns them on, tests leave them off). An OAuth
 //! outcome folds into the Claude status the `Usage` reply carries. `opencode_usage` is disabled by its
 //! own constant and the DeepSeek reader lives in `Backend`. No monitor ticker is started.
+//! The Antigravity status line reader (`agy_statusline`) starts with those pollers; it only looks at a local file.
 use super::api::{AwaySource, HostFacts, HostStatus};
 use crate::away::AwayLog;
 use crate::monitor::Monitor;
@@ -25,8 +26,8 @@ use super::data_root::DataRoot;
 use crate::claude_origin::{ClaudeOrigin, GentleSessions, DEFAULT_HOLD_MS};
 use crate::persistence::Memory;
 use crate::store::EventStore;
-use crate::usage::{ClaudeUsageStatus, OauthStatus, UsageStore};
-use crate::{agy_watcher, codex_watcher, collector, pi_watcher, tailer};
+use crate::usage::{AgyUsageStatus, ClaudeUsageStatus, OauthStatus, UsageStore};
+use crate::{agy_statusline, agy_watcher, codex_watcher, collector, pi_watcher, tailer};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -37,7 +38,8 @@ pub(crate) struct Config {
     pub addr: String,
     pub roots: Roots,
     pub capture_text: bool,
-    /// Start the AGY, Codex and Claude OAuth usage pollers (they read provider credentials and call the network).
+    /// Start the AGY, Codex and Claude OAuth usage pollers (they read provider credentials and call the network),
+    /// and the reader of the Antigravity status line reading (a local file).
     pub usage_pollers: bool,
 }
 
@@ -70,6 +72,18 @@ pub(crate) struct Headless {
     monitor: Arc<Monitor>,
     capture: Capture,
     usage_workers: capture::UsageWorkers,
+    /// Latest state of the Antigravity status line reading (`None` until the reader looked, or without a reader).
+    agy_status: Arc<Mutex<Option<AgyUsageStatus>>>,
+    agy_reader: Option<agy_statusline::Worker>,
+}
+
+/// Where the Antigravity reading of this data root is, and the `settings.json` next to the watched `agy` folder
+/// (the roots are `<agy folder>/brain`), which says whether the hook is installed.
+fn agy_sources(root: &DataRoot, roots: &Roots) -> agy_statusline::Sources {
+    agy_statusline::Sources {
+        reading: root.as_path().join(agy_statusline::READING_FILE),
+        settings: roots.agy.first().and_then(|brain| brain.parent()).map(|folder| folder.join("settings.json")),
+    }
 }
 
 /// An OAuth poll outcome folded into the Claude status slot, through `ClaudeUsageStatus::with_oauth`.
@@ -115,6 +129,7 @@ impl Headless {
         }));
         let origin = ClaudeOrigin::new(Arc::new(move |cwd: &str| gentle.is_live(cwd, collector::now_ms())), DEFAULT_HOLD_MS);
         let feed = feed_sources(&config.roots);
+        let agy_sources = agy_sources(root, &config.roots);
         let quotas = away.clone();
         let usage_sink = super::usage_sink(usage.clone(), Arc::new(move |u| quotas.on_usage(&u, collector::now_ms())));
         let oauth = oauth_sink(claude_status.clone());
@@ -132,8 +147,13 @@ impl Headless {
             Some(feed), true,
         )?;
         // After the bind: a bind error starts no poller either.
-        let usage_workers = capture::start_usage(!config.usage_pollers, usage_sink, oauth);
-        Ok(Self { events, usage, capture_text, claude_status, memory, away, monitor, capture, usage_workers })
+        let usage_workers = capture::start_usage(!config.usage_pollers, usage_sink.clone(), oauth);
+        let agy_status: Arc<Mutex<Option<AgyUsageStatus>>> = Arc::default();
+        let agy_slot = agy_status.clone();
+        let agy_reader = config.usage_pollers.then(|| {
+            agy_statusline::spawn(agy_sources, usage_sink, Arc::new(move |status| *agy_slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(status)))
+        });
+        Ok(Self { events, usage, capture_text, claude_status, memory, away, monitor, capture, usage_workers, agy_status, agy_reader })
     }
 
     pub fn events(&self) -> &EventStore { &self.events }
@@ -155,23 +175,26 @@ impl Headless {
             write_failures: self.memory.as_ref().map(|memory| memory.write_failures()),
             feed: self.capture.native.feed.as_ref().map(|feed| feed.coverage_snapshot()),
             away: Some(AwaySource { log: self.away.clone(), memory: self.memory.clone() }),
+            agy: *self.agy_status.lock().unwrap_or_else(PoisonError::into_inner),
         }
     }
 
     /// Exit order: signal collector, readers, native workers; then join them; then the
     /// stores and Memory are dropped. The caller drops the ownership guard afterwards.
     pub fn stop(self) {
-        let Self { events, usage, capture_text, claude_status, memory, away, monitor, capture, usage_workers } = self;
+        let Self { events, usage, capture_text, claude_status, memory, away, monitor, capture, usage_workers, agy_status, agy_reader } = self;
         let Capture { collector, tailer, pi, mut native, readers } = capture;
         collector.stop();
         for reader in &readers { reader.stop(); }
         native.stop();
         usage_workers.stop();
+        if let Some(reader) = &agy_reader { reader.stop(); }
         let _ = collector.join();
         for reader in readers { let _ = reader.join(); }
         native.join();
         usage_workers.join();
-        drop((tailer, pi, native, events, usage, capture_text, claude_status, memory, away, monitor));
+        if let Some(reader) = agy_reader { reader.join(); }
+        drop((tailer, pi, native, events, usage, capture_text, claude_status, memory, away, monitor, agy_status));
     }
 }
 

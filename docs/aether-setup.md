@@ -60,11 +60,28 @@ only on a terminal and never when `NO_COLOR` is set; piped output is plain text.
 - The rewritten file is pretty-printed with its keys in alphabetical order (the JSON library keeps no order); the backup keeps the
   original text and layout.
 
+## Antigravity quota (opt-in, outside the five steps)
+
+The guided setup never touches `agy`. The quota panel can show Antigravity's quota only if you turn its reading on yourself:
+
+| Command | What it does |
+|---|---|
+| `aether agy-quota` (or `aether-tui --agy-quota status`) | Reads only: whether the hook is installed, the last reading and its age. |
+| `aether agy-quota install` | Shows the change to `~/.gemini/antigravity-cli/settings.json` (only `statusLine`), asks (default no), backs the file up as `settings.json.aether-backup-<UTC time>` and points `statusLine.command` at `aether-agy-statusline`. Your own status line command, if you had one, keeps running behind it; without one, `agy`'s built-in line stays. |
+| `aether agy-quota uninstall` | Asks, backs up, and puts `statusLine` back exactly as it was before the install (or removes it). Deletes the stored reading. |
+| `aether agy-quota refresh` | Runs `agy usage --json` once, unless a reading under 5 minutes old exists. Off unless you set `AETHER_AGY_USAGE_ON_DEMAND=1`: `agy usage` can open a terminal window (`docs/agy-gui-probe-windows.md`). |
+
+The hook stores the quota buckets and the plan name, never the account, the folder or the conversation. `agy` writes a reading only
+while an interactive session is open, so the panel says how old the reading is and marks it «obsoleta» after 15 minutes. Aether never
+starts `agy` for this except in `refresh`. `install` and `uninstall` need an interactive terminal. As with the Claude Code merge, the
+rewritten file has its keys in alphabetical order; a `settings.json` that is not strict JSON is left alone.
+
 ## How to revert
 
 | To undo | Do this |
 |---|---|
 | The Claude Code merge | Copy `settings.json.aether-backup-<timestamp>` over `settings.json` (or delete only the Aether hooks and `statusLine` you do not want) |
+| The Antigravity quota hook | `aether agy-quota uninstall`, or copy `settings.json.aether-backup-<timestamp>` over `~/.gemini/antigravity-cli/settings.json` |
 | The provider | `/provider <motor>` in the TUI (audited like any change) |
 | A key in the key store | Windows: remove the entry from *Administrador de credenciales* → *Credenciales de Windows* (servicio `aether-radar`). Linux: remove the `aether-radar` entry with your keyring manager (for example Seahorse, *Contraseñas y claves*) |
 | An environment variable | Windows: `[Environment]::SetEnvironmentVariable("NAME", $null, "User")` in PowerShell. Linux: delete the `export` line from your shell profile and open a new shell |

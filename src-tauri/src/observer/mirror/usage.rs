@@ -30,7 +30,7 @@ use crate::agent_feed::{schedule::StreamKey, Coverage};
 use crate::observer::api::Response;
 use crate::observer::feed_wire::from_wire;
 use crate::observer::status_view::{FactsSink, ObserverFacts};
-use crate::usage::{ClaudeStatusSink, ClaudeUsageStatus, PlanUsage, UsageSink, UsageStore};
+use crate::usage::{AgyStatusSink, AgyUsageStatus, ClaudeStatusSink, ClaudeUsageStatus, PlanUsage, UsageSink, UsageStore};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -58,19 +58,20 @@ impl UsageMirror {
 
     /// `start` plus the observer's feed coverage: every `Status` answer that carries one is handed to `on_feed`
     /// (already bounded and sanitized, never holding a lock of the caller); an answer without it calls nothing.
-    pub(crate) fn start_with_feed(label: String, sink: UsageSink, store: Arc<UsageStore>, on_status: ClaudeStatusSink, on_facts: FactsSink, on_feed: FeedSink) -> Self {
-        Self::spawn(label, sink, store, on_status, on_facts, Some(on_feed), USAGE_INTERVAL)
+    /// `on_agy` receives the observer's Antigravity reading status when it changes.
+    pub(crate) fn start_with_feed(label: String, sink: UsageSink, store: Arc<UsageStore>, on_status: ClaudeStatusSink, on_agy: AgyStatusSink, on_facts: FactsSink, on_feed: FeedSink) -> Self {
+        Self::spawn(label, sink, store, on_status, on_agy, on_facts, Some(on_feed), USAGE_INTERVAL)
     }
 
     #[cfg(test)]
     fn start_every(label: String, sink: UsageSink, store: Arc<UsageStore>, on_status: ClaudeStatusSink, on_facts: FactsSink, interval: Duration) -> Self {
-        Self::spawn(label, sink, store, on_status, on_facts, None, interval)
+        Self::spawn(label, sink, store, on_status, Arc::new(|_| {}), on_facts, None, interval)
     }
 
-    fn spawn(label: String, sink: UsageSink, store: Arc<UsageStore>, on_status: ClaudeStatusSink, on_facts: FactsSink, on_feed: Option<FeedSink>, interval: Duration) -> Self {
+    fn spawn(label: String, sink: UsageSink, store: Arc<UsageStore>, on_status: ClaudeStatusSink, on_agy: AgyStatusSink, on_facts: FactsSink, on_feed: Option<FeedSink>, interval: Duration) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
-        let thread = thread::spawn(move || run(&label, &flag, &sink, &store, &on_status, &on_facts, on_feed.as_ref(), interval));
+        let thread = thread::spawn(move || run(&label, &flag, &sink, &store, &on_status, &on_agy, &on_facts, on_feed.as_ref(), interval));
         Self { stop, thread: Some(thread) }
     }
 
@@ -92,15 +93,20 @@ impl Drop for UsageMirror {
     fn drop(&mut self) { self.stop(); }
 }
 
-fn run(label: &str, stop: &AtomicBool, sink: &UsageSink, store: &UsageStore, on_status: &ClaudeStatusSink, on_facts: &FactsSink, on_feed: Option<&FeedSink>, interval: Duration) {
+fn run(label: &str, stop: &AtomicBool, sink: &UsageSink, store: &UsageStore, on_status: &ClaudeStatusSink, on_agy: &AgyStatusSink, on_facts: &FactsSink, on_feed: Option<&FeedSink>, interval: Duration) {
     let mut delivered: Option<ClaudeUsageStatus> = None;
+    let mut delivered_agy: Option<AgyUsageStatus> = None;
     while !stop.load(Ordering::SeqCst) {
         let reply = query(label, Query::Usage, POLL_TIMEOUT);
         let reachable = reply.is_ok();
-        if let Ok(Response::Usage { usage, claude_status }) = reply {
+        if let Ok(Response::Usage { usage, claude_status, agy_status }) = reply {
             if let Some(status) = claude_status.filter(|s| delivered.as_ref() != Some(s)) {
                 delivered = Some(status.clone());
                 on_status(status);
+            }
+            if let Some(status) = agy_status.filter(|s| delivered_agy != Some(*s)) {
+                delivered_agy = Some(status);
+                on_agy(status);
             }
             for entry in usage {
                 if stop.load(Ordering::SeqCst) { break; }

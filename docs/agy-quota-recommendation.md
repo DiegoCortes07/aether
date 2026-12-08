@@ -1,9 +1,18 @@
 # Antigravity quota: how to show it without visible terminals
 
-Status: investigation only. `agy_usage::ENABLED` stays `false`; no product code or setting changed.
+Status: implemented as recommended below (2026-12-08), opt-in. `agy_usage::ENABLED` stays `false`: the background poll is still off.
 Every cost below is marked **measured**, **estimated**, or **unmeasured**. Web sources checked 2026-12-04.
 
-## Decision for the quota panel
+## What shipped
+
+- **Passive reading.** `aether-agy-statusline` (a native binary, `src-tauri/src/agy_statusline.rs`) is the status line command `agy` runs. It keeps only `quota` and `plan_tier` from the payload (never `email`, `cwd` or the session), writes them atomically to `agy-quota.json` in Aether's data folder (at most once a minute while nothing changes), and then runs the status line command the user had, with the same payload on stdin and its output passed through. The observer reads that file only when its size or time changes (one `stat` every 5 s on a parked thread; no `agy` process, no network, no credential).
+- **Opt-in install.** Nothing touches `~/.gemini/antigravity-cli/settings.json` unless the user runs `aether agy-quota install` (`aether-tui --agy-quota install`): it shows the change, asks (default no), backs the file up as `settings.json.aether-backup-<UTC time>` and writes through a temporary file. Without a status line of the user's own it sets `stack_with_default`, so the built-in line stays. `aether agy-quota uninstall` puts back exactly what was there. `aether agy-quota` (status) only reads.
+- **Panel.** Antigravity's windows show with their reset and the age of the reading («hace 3m»); past 15 min (`QUOTA_FRESH_MS`) the reading says «obsoleta · 2h 05m»; a window whose reset has passed reads «reiniciado»; `disabled` and epoch buckets are left out; without a reading the row says «sin lectura» and why (no hook, waiting for `agy`, unreadable, no quota in use).
+- **On-demand fallback, off by default.** `aether agy-quota refresh` runs `agy usage --json` once, behind a 5 min cache (the reading file itself) and single-flight, through an injected runner. It refuses unless `AETHER_AGY_USAGE_ON_DEMAND=1`, because the window-safety probe below has not passed (`agy_usage::WINDOW_SAFETY_PROVEN` is `false`). Nothing but that command reaches it; a test pins that.
+
+Still open, all **unmeasured**: whether `agy` shows a window when it runs a status line command on Windows (the hook itself opens none, but `agy` starts it through `cmd /c`); the hook's cost per run and the idle impact (the measurements in the verification plan were not run: they need a live `agy` session); and the exact shape of `agy usage --json`, taken from user reports rather than from a run. The single-flight is per process, so two `refresh` commands started at once in two terminals can both run.
+
+## Decision for the quota panel (investigation, 2026-12-04)
 
 Keep Antigravity quota collection off. The preferred status-line hook does not start a process from Aether, but `agy` still invokes `cmd /c`; console inheritance and the absence of visible windows on Windows have not been verified. Installing it would also change the user's global CLI configuration. The on-demand fallback has a known child-window risk. Neither path meets a no-new-window guarantee on the available evidence. Do not launch a live probe as part of panel verification; revisit with a separately authorized Windows session and an opt-in hook installation.
 

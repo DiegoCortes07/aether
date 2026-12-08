@@ -25,10 +25,11 @@ pub fn brief(usage: &[PlanUsage], claude: &ClaudeUsageStatus, opencode: &Report,
             None => out.push_str(&format!("{label}: sin datos ({})\n", missing_reason(agent, claude))),
         }
     }
-    match usage.iter().find(|u| u.agent == Agent::Agy) {
+    // Antigravity's reading is passive (the `agy` status line, `agy_statusline`): its age is in «leído hace», and a
+    // reading with no window in use is no reading.
+    match usage.iter().find(|u| u.agent == Agent::Agy).filter(|u| !u.windows.is_empty()) {
         Some(u) => push_reading(&mut out, "Antigravity", u, &[], now),
-        None if !crate::agy_usage::ENABLED => out.push_str("Antigravity: sin datos (consulta de cuota apagada: abría ventanas de terminal)\n"),
-        None => out.push_str("Antigravity: sin datos (sin informe del proveedor todavía)\n"),
+        None => out.push_str("Antigravity: sin datos (sin lectura de la línea de estado de agy: necesita su hook opcional y una sesión de agy abierta)\n"),
     }
     out.push_str(&format!("OpenCode: sin cuota del proveedor; sus cifras son gasto local (estado: {})\n", clean(opencode.state, 20)));
     if out.chars().count() > MAX_CHARS {
@@ -324,6 +325,19 @@ mod tests {
         let rendered = brief(&usage, &ClaudeUsageStatus::default(), &Report::default(), 10_000);
         let parsed = remaining_from_brief(&rendered);
         assert_eq!(parsed, direct);
+    }
+
+    #[test]
+    fn antigravity_without_a_window_in_use_is_sin_datos_and_says_where_its_reading_comes_from() {
+        const MISSING: &str = "Antigravity: sin datos (sin lectura de la línea de estado de agy: necesita su hook opcional y una sesión de agy abierta)";
+        let no_windows = snapshot(Agent::Agy, vec![], 9_000, "Antigravity status line");
+        for usage in [vec![], vec![no_windows]] {
+            let text = brief(&usage, &ClaudeUsageStatus::default(), &Report::default(), 10_000);
+            assert!(text.lines().any(|l| l == MISSING), "{text}");
+        }
+        let window = UsageWindow { label: "5 hours".into(), used_percent: 38.0, window_mins: Some(300), resets_at: Some(90_000) };
+        let text = brief(&[snapshot(Agent::Agy, vec![window], 9_000, "Antigravity status line")], &ClaudeUsageStatus::default(), &Report::default(), 10_000);
+        assert!(text.lines().any(|l| l.starts_with("Antigravity") && l.contains("Antigravity status line") && !l.contains("sin datos")), "{text}");
     }
 
     // odd/tasks/aether-c2-observability-parity.md S6/S10.
