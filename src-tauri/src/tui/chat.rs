@@ -29,7 +29,8 @@
 //! `✧ ◐ Buscando información…  12 s  ·  Ctrl+X para cancelar`, from Enter until the turn ends. Its words are the engine's
 //! state (`phase`: escuchando, pensando, investigando, actuando, hablando), its spinner and seconds are the panel's own
 //! clock (`Panel::animate`, ten frames a second: `motion::FRAME`), and explicit Ctrl+X turns it into «Cancelando…». The state pill beside the figure
-//! says the same phase. Nothing here is asked of the model: no state, no row. While one of the model's tools runs
+//! says the same phase; with no figure («Riel · Órbita») the live row alone says it. Nothing here is asked of the model: no state, no row. Once
+//! the turn ended in a question, that row says how long it still waits (`waiting_line`). While one of the model's tools runs
 //! (`AetherEvent::ToolStart`, terminal-manager S14), a second live row above it says which, «usando <herramienta> …»,
 //! with what it acts on; its spinner turns with the same clock and the row goes when the tool's `Tool` arrives.
 //!
@@ -100,7 +101,7 @@ mod tests;
 pub(super) use panel::{Panel, Request, Submit, QUIT_WAIT};
 pub(super) use selector::Pick;
 pub(super) use usage_card::UsageCard;
-use panel::Activity;
+use panel::{Activity, Waiting};
 #[cfg(test)]
 pub(super) use panel::Engine;
 #[cfg(test)]
@@ -161,6 +162,8 @@ const HAZARD: &str = "▞";
 const TOOL_FAILED: &str = "falló";
 /// What an open dangerous card says above its selector, before its phrase: its first button sends it, or it is typed.
 const CARD_PHRASE: &str = "pulsa 1 para autorizar, o escribe";
+/// What a question says of itself while it waits: its live row, and a turn that stopped at it.
+const WAITING: &str = "Esperando tu respuesta";
 /// What an expired card says instead of how to answer it.
 const CARD_EXPIRED: &str = "la pregunta venció: no se hizo nada; pídelo otra vez si aún lo quieres";
 /// The head of the queue rows (S14).
@@ -1236,18 +1239,26 @@ pub(super) fn markdown(text: &str, inner: usize, paper: Paper) -> Vec<Line<'stat
 /// one paragraph: what will be done as plain words, the prompt that will be sent on a surface of its own behind a
 /// lavender bar and under who receives it, the agent's data as quoted rows under what they are; a blank row sets each
 /// quoted block apart.
+///
+/// A blank row sets the title apart from what will be done. A card that no longer waits recedes: a weaker bar and tint
+/// and its words in the neutral tone, with the button it was answered with still lit; one that expired swaps the waiting
+/// glyph for `○`. How long an open one still waits is not here but in the live row (`waiting_line`): rows that changed
+/// every second would be laid out again and would break a selection.
 fn confirm_lines(title: &str, what: &str, danger: &[String], parts: &[ConfirmPart], inner: usize, card: Card, answered: Option<usize>, hits: &mut Vec<selector::Hit>) -> Vec<Line<'static>> {
     let accent = if danger.is_empty() { theme::AMBER } else { theme::RUBY };
-    let bg = theme::mix(NIGHT, accent, 0.14);
-    let on = Style::new().fg(TEXT).bg(bg);
+    let over = matches!(card, Card::Closed | Card::Expired);
+    let bg = theme::mix(NIGHT, accent, if over { 0.07 } else { 0.14 });
+    let on = Style::new().fg(if over { theme::NEUTRAL } else { TEXT }).bg(bg);
+    let loud = on.fg(if over { theme::NEUTRAL } else { accent }).add_modifier(Modifier::BOLD);
     let room = inner.saturating_sub(3).max(1);
-    let mut rows: Vec<Vec<Span<'static>>> = vec![vec![Span::styled(format!("◆ {title}"), on.fg(accent).add_modifier(Modifier::BOLD))]];
+    let glyph = if card == Card::Expired { "○" } else { "◆" };
+    let mut rows: Vec<Vec<Span<'static>>> = vec![vec![Span::styled(format!("{glyph} {title}"), loud)], Vec::new()];
     if parts.is_empty() {
         rows.extend(last::wrap(what, room).into_iter().map(|l| vec![Span::styled(l, on)]));
     } else {
         rows.extend(part_rows(parts, room, on));
     }
-    rows.extend(danger.iter().flat_map(|d| last::wrap(&format!("peligro: {d}"), room)).map(|l| vec![Span::styled(l, on.fg(theme::RUBY).add_modifier(Modifier::BOLD))]));
+    rows.extend(danger.iter().flat_map(|d| last::wrap(&format!("peligro: {d}"), room)).map(|l| vec![Span::styled(l, loud)]));
     let answer = match (card, danger.is_empty()) {
         (Card::Ask, true) => Some("responde «sí» o «no»".to_owned()),
         (Card::Ask, false) => Some(format!("escribe exactamente {MAX_PHRASE} o «no»")),
@@ -1287,10 +1298,10 @@ fn confirm_lines(title: &str, what: &str, danger: &[String], parts: &[ConfirmPar
         }
         rows.extend(drawn.rows);
     }
-    let bar = Span::styled("▌ ", Style::new().fg(accent).bg(bg));
+    let bar = Span::styled("▌ ", Style::new().fg(if over { theme::mix(NIGHT, accent, 0.45) } else { accent }).bg(bg));
     let mut lines = Vec::new();
     if !danger.is_empty() {
-        lines.push(Line::from(vec![margin(), Span::styled(HAZARD.repeat(inner), Style::new().fg(theme::mix(NIGHT, accent, 0.7)).bg(bg))]));
+        lines.push(Line::from(vec![margin(), Span::styled(HAZARD.repeat(inner), Style::new().fg(theme::mix(NIGHT, accent, if over { 0.35 } else { 0.7 })).bg(bg))]));
     }
     for row in rows {
         let used: usize = 2 + row.iter().map(Span::width).sum::<usize>();
@@ -1676,7 +1687,7 @@ fn phase(state: &str) -> (&'static str, Color) {
         "investigando" => ("Buscando información", theme::CYAN),
         "actuando" => ("Ejecutando la acción", theme::AMBER),
         "hablando" => ("Escribiendo la respuesta", LAVENDER),
-        "esperando" | "peligro" => ("Esperando tu respuesta", theme::AMBER),
+        "esperando" | "peligro" => (WAITING, theme::AMBER),
         "parado" => ("Deteniendo", theme::AMBER),
         "reposo" => ("Terminando", theme::EMERALD),
         _ => ("Trabajando", LAVENDER),
@@ -1721,6 +1732,28 @@ fn activity_line(activity: &Activity, width: usize) -> Line<'static> {
         }
         used += extra.width();
         spans.push(extra);
+    }
+    Line::from(spans)
+}
+
+/// The live row of an open question, in the place of a running turn's (chat-design-proposals, proposal 8): AETHER's mark,
+/// the waiting glyph and, while they fit, how long it still waits in the Bandeja's words and a short bar that empties
+/// beside them. Too narrow, the bar goes first and the seconds next. The last ten seconds are bold; nothing blinks.
+fn waiting_line(waiting: &Waiting, width: usize) -> Line<'static> {
+    let mut on = base().fg(theme::AMBER);
+    if waiting.left.is_some_and(|left| left <= 10) { on = on.add_modifier(Modifier::BOLD); }
+    let mut spans = vec![margin(), Span::styled(AETHER_MARK, base().fg(LAVENDER).add_modifier(Modifier::BOLD)), Span::styled(format!("◆ {WAITING}"), on)];
+    let Some(left) = waiting.left else { return Line::from(spans) };
+    let bar = vec![
+        Span::styled(format!("  {}", "━".repeat(waiting.lit)), base().fg(theme::AMBER)),
+        Span::styled("╌".repeat(Waiting::BAR - waiting.lit), base().fg(theme::FAINT)),
+    ];
+    let mut used: usize = spans.iter().map(Span::width).sum();
+    for extra in [vec![Span::styled(format!("  ·  caduca en {left} s"), on)], bar] {
+        let more: usize = extra.iter().map(Span::width).sum();
+        if used + more + MARGIN > width { break; }
+        used += more;
+        spans.extend(extra);
     }
     Line::from(spans)
 }
@@ -1800,7 +1833,9 @@ fn queue_lines(queued: &[&str], paused: bool, width: usize) -> Vec<Line<'static>
     lines
 }
 
-/// An active turn or confirmation has a pill in its phase's colour; at rest the sky is left alone.
+/// An active turn or confirmation has a pill in its phase's colour; at rest the sky is left alone. It stands beside the
+/// figure; with no figure the live row says the same, so the header keeps it only when that row has no room
+/// (chat-design-proposals, proposal 4).
 fn state_pill(panel: &Panel) -> Option<Span<'static>> {
     if panel.asking() {
         return Some(theme::pill("esperando tu respuesta", theme::AMBER));
@@ -1859,7 +1894,10 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
     // What is pending is drawn as a constellation (`constellation`): the star of the task in course twinkles on the
     // running turn's own clock, so it is still at rest and never wakes the loop by itself.
     let pending = panel.pending_tasks();
-    let pill = state_pill(panel);
+    let (width, height) = (usize::from(body.width), usize::from(body.height));
+    let room_for_live = height > 0 && width > 2 * MARGIN;
+    let said_below = room_for_live && (panel.activity().is_some() || panel.waiting().is_some());
+    let pill = state_pill(panel).filter(|_| parts.figure.is_some() || !said_below);
     let sky = constellation::Pending { tasks: &pending, queued: panel.queue_len(), frame: panel.activity().map(|activity| activity.frame) };
     let mut head = Vec::new();
     if parts.figure.is_some() {
@@ -1907,16 +1945,16 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
     }
 
     // Conversation: newest at the bottom (or `scroll` rows above it); a short one sits on the last rows, sky above it.
-    // A running turn keeps the last rows of the body for its live row, and the queued messages under it (S14), with a
+    // A running turn, or an open question, keeps the last rows of the body for its live row, and the queued messages
+    // under it (S14), with a
     // blank row above them when there is room, so what AETHER is doing and what waits stay in view wherever the
     // conversation is scrolled. Every one of those rows is out of the conversation's view (`set_view`).
-    let (width, height) = (usize::from(body.width), usize::from(body.height));
-    let activity = panel.activity().filter(|_| height > 0 && width > 2 * MARGIN);
+    let activity = panel.activity().filter(|_| room_for_live);
     // The tool in use, right above the live row (S14).
     let tool = activity.and_then(|activity| panel.using().map(|(tool, summary)| tool_line(tool, summary, activity.frame, width)));
-    let live = activity.map(|activity| activity_line(&activity, width));
+    let live = activity.map(|activity| activity_line(&activity, width)).or_else(|| panel.waiting().filter(|_| room_for_live).map(|waiting| waiting_line(&waiting, width)));
     // A running `!` line (S14) has a live row of its own, above AETHER's, whether or not a turn runs.
-    let shell = panel.shell_activity().filter(|_| height > 0 && width > 2 * MARGIN).map(|(line, frame, elapsed)| shell_line(line, frame, elapsed.as_secs(), width));
+    let shell = panel.shell_activity().filter(|_| room_for_live).map(|(line, frame, elapsed)| shell_line(line, frame, elapsed.as_secs(), width));
     let queued = panel.queued();
     let mut queue = queue_lines(&queued, panel.queue_paused(), width);
     // A short body keeps the live row first, then the `!` row, then the tool, then as much of the queue as fits.

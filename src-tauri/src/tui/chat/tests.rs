@@ -647,12 +647,12 @@ fn a_dangerous_confirmation_is_a_ruby_banner_under_one_hazard_rule_with_a_bar_on
     }
     // Every word stays, in its colour: the title, what will be done, why it is dangerous and how to answer.
     let words: Vec<&str> = text[1..].iter().map(|l| l.trim()).collect();
-    assert_eq!(words, ["▌ ◆ Borrar", "▌ Borrar todo", "▌ peligro: borra archivos", "▌ escribe exactamente AUTORIZO PELIGRO o «no»"]);
+    assert_eq!(words, ["▌ ◆ Borrar", "▌", "▌ Borrar todo", "▌ peligro: borra archivos", "▌ escribe exactamente AUTORIZO PELIGRO o «no»"]);
     let style = |row: usize| lines[row].spans[2].style;
     assert!(style(1).fg == Some(theme::RUBY) && style(1).add_modifier.contains(Modifier::BOLD));
-    assert!(style(2).fg == Some(TEXT) && !style(2).add_modifier.contains(Modifier::BOLD));
-    assert!(style(3).fg == Some(theme::RUBY) && style(3).add_modifier.contains(Modifier::BOLD));
-    assert!(style(4).fg == Some(TEXT) && style(4).add_modifier.contains(Modifier::BOLD));
+    assert!(style(3).fg == Some(TEXT) && !style(3).add_modifier.contains(Modifier::BOLD));
+    assert!(style(4).fg == Some(theme::RUBY) && style(4).add_modifier.contains(Modifier::BOLD));
+    assert!(style(5).fg == Some(TEXT) && style(5).add_modifier.contains(Modifier::BOLD));
     let phrase = lines.iter().flat_map(|l| &l.spans).find(|s| s.content == MAX_PHRASE).expect("the phrase is one span");
     assert_eq!((phrase.style.fg, phrase.style.bg), (Some(NIGHT), Some(theme::RUBY)));
     // An ordinary question: amber bar, no hazard rules, no phrase.
@@ -801,14 +801,14 @@ fn an_open_card_draws_its_selector_in_place_of_the_keys_hint_and_keeps_every_oth
     let mut log = Log::default();
     log.apply(&confirm(&[]));
     let asked = plain(&rows(&log, 100, 20));
-    assert_eq!(asked.iter().map(|row| row.trim()).collect::<Vec<_>>(), ["▌ ◆ Crear repo", "▌ Crear el repo demo", "▌ responde «sí» o «no»"], "a card nobody opened yet is answered with words, as before");
+    assert_eq!(asked.iter().map(|row| row.trim()).collect::<Vec<_>>(), ["▌ ◆ Crear repo", "▌", "▌ Crear el repo demo", "▌ responde «sí» o «no»"], "a card nobody opened yet is answered with words, as before");
     log.set_card(Card::Keys);
     let lines = rows(&log, 100, 20);
     let text = plain(&lines);
-    assert_eq!(text.len(), 4, "{text:?}");
-    assert_eq!(text[..2], asked[..2], "the card keeps every word it had");
-    assert!(is_sky(&text[2], " ▌ "), "a strip of sky: {text:?}");
-    assert_eq!(text[3].trim_end(), " ▌ ─●─  1  Sí   ─●─  2  No   ─●─  3  Otra respuesta");
+    assert_eq!(text.len(), 5, "{text:?}");
+    assert_eq!(text[..3], asked[..3], "the card keeps every word it had");
+    assert!(is_sky(&text[3], " ▌ "), "a strip of sky: {text:?}");
+    assert_eq!(text[4].trim_end(), " ▌ ─●─  1  Sí   ─●─  2  No   ─●─  3  Otra respuesta");
     assert!(!text.join("\n").contains("y sí") && !text.join("\n").contains("responde"), "{text:?}");
     // Still one block: the bar and a background on every row, each as wide as the card.
     for line in &lines {
@@ -822,9 +822,9 @@ fn an_open_card_draws_its_selector_in_place_of_the_keys_hint_and_keeps_every_oth
     let lines = rows(&log, 100, 20);
     let text = plain(&lines);
     let words: Vec<&str> = text.iter().map(|row| row.trim()).collect();
-    assert_eq!(words[1..5], ["▌ ◆ Crear repo", "▌ Crear el repo demo", "▌ peligro: borra archivos", "▌ pulsa 1 para autorizar, o escribe AUTORIZO PELIGRO"], "{text:?}");
-    assert!(is_sky(&text[5], " ▌ "), "{text:?}");
-    assert_eq!(words[6..], ["▌ ─●─  1  Autorizar   ─●─  2  No"], "two buttons, numbered 1 and 2: {text:?}");
+    assert_eq!(words[1..6], ["▌ ◆ Crear repo", "▌", "▌ Crear el repo demo", "▌ peligro: borra archivos", "▌ pulsa 1 para autorizar, o escribe AUTORIZO PELIGRO"], "{text:?}");
+    assert!(is_sky(&text[6], " ▌ "), "{text:?}");
+    assert_eq!(words[7..], ["▌ ─●─  1  Autorizar   ─●─  2  No"], "two buttons, numbered 1 and 2: {text:?}");
     assert_eq!((style_of(&lines, MAX_PHRASE).fg, style_of(&lines, MAX_PHRASE).bg), (Some(NIGHT), Some(theme::RUBY)));
 }
 
@@ -837,10 +837,14 @@ fn a_closed_card_keeps_the_button_it_was_answered_with_lit_and_draws_none_when_i
     log.set_card(Card::Keys);
     let open = plain(&rows(&log, 100, 20));
     log.set_card(Card::Closed);
-    assert_eq!(plain(&rows(&log, 100, 20)), asked[..2], "closed with no answer: only what it asked, as before");
+    assert_eq!(plain(&rows(&log, 100, 20)), asked[..3], "closed with no answer: only what it asked, as before");
     assert!(log.answer_card(Some(1)));
     let lines = rows(&log, 100, 20);
     assert_eq!(plain(&lines), open, "answered: the buttons stay where they were");
+    // It recedes: a weaker bar and tint, its title in the neutral tone, and every word still readable (proposal 8).
+    let quiet = theme::mix(NIGHT, theme::AMBER, 0.07);
+    assert!(lines.iter().all(|line| line.spans[1].style == Style::new().fg(theme::mix(NIGHT, theme::AMBER, 0.45)).bg(quiet)), "{lines:?}");
+    assert_eq!((style_of(&lines, "◆ Crear repo").fg, style_of(&lines, "Crear el repo demo").fg), (Some(theme::NEUTRAL), Some(theme::NEUTRAL)));
     assert!(style_of(&lines, "No").add_modifier.contains(Modifier::BOLD) && style_of(&lines, " 2 ").bg == Some(theme::CYAN), "«No» is lit");
     for (label, cap) in [("Sí", " 1 "), ("Otra respuesta", " 3 ")] {
         assert!(!style_of(&lines, label).add_modifier.contains(Modifier::BOLD) && style_of(&lines, label).fg == Some(theme::NEUTRAL), "{label} is dim");
@@ -853,12 +857,12 @@ fn a_closed_card_keeps_the_button_it_was_answered_with_lit_and_draws_none_when_i
     assert!(text.last().unwrap().contains("responde «sí» o «no»"), "{text:?}");
     // Expired: it says so and has no buttons. Open again (the engine kept it): no button is lit any more.
     log.set_card(Card::Expired);
-    let text = plain(&rows(&log, 100, 40))[5..].join("\n");
-    assert!(text.contains("la pregunta venció") && !text.contains('●'), "{text}");
+    let text = plain(&rows(&log, 100, 40))[6..].join("\n");
+    assert!(text.contains("○ Crear repo") && text.contains("la pregunta venció") && !text.contains('●') && !text.contains('◆'), "{text}");
     log.answer_card(Some(0));
     log.set_card(Card::Keys);
     log.set_card(Card::Closed);
-    assert!(!plain(&rows(&log, 100, 40))[5..].join("\n").contains('●'), "an answer that left it open lights nothing once it closes");
+    assert!(!plain(&rows(&log, 100, 40))[6..].join("\n").contains('●'), "an answer that left it open lights nothing once it closes");
 }
 
 #[test]
@@ -1278,6 +1282,18 @@ fn a_step_that_closed_keeps_the_rows_of_its_draft_in_grey() {
     assert_eq!(plain(&lines), draft.iter().map(|row| row.replace('▌', "")).collect::<Vec<_>>(), "nothing moves when it closes");
     assert!(lines.iter().flat_map(|l| &l.spans).filter(|s| !s.content.trim().is_empty() && !s.content.contains('✧'))
         .all(|s| (s.style.fg, s.style.bg) == (Some(MUTED), Some(NIGHT)) && s.style.add_modifier.is_empty()), "{lines:?}");
+}
+
+// ---- The live row of a question (chat-design-proposals, proposal 8) ---------------------------------------------
+
+#[test]
+fn the_row_of_a_question_empties_its_bar_and_gives_up_the_bar_first_and_the_seconds_next() {
+    let line = |left, lit, width| plain(&[waiting_line(&Waiting { left, lit }, width)]).remove(0);
+    assert_eq!(line(Some(42), 7, 80), " ✧ ◆ Esperando tu respuesta  ·  caduca en 42 s  ━━━━━━━╌╌╌");
+    assert_eq!(line(Some(1), 1, 80), " ✧ ◆ Esperando tu respuesta  ·  caduca en 1 s  ━╌╌╌╌╌╌╌╌╌");
+    assert_eq!(line(Some(42), 7, 58), " ✧ ◆ Esperando tu respuesta  ·  caduca en 42 s", "no cell for the whole bar");
+    assert_eq!(line(Some(42), 7, 40), " ✧ ◆ Esperando tu respuesta");
+    assert_eq!(line(None, 0, 80), " ✧ ◆ Esperando tu respuesta", "no deadline to count");
 }
 
 // ---- Readable in every theme (chat-design-proposals, proposal 1) ------------------------------------------------

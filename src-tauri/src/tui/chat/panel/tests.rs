@@ -888,6 +888,112 @@ fn the_state_pill_says_its_words_in_its_colour_with_no_glyph() {
     assert_eq!(pill(&panel), (" esperando tu respuesta ".to_owned(), theme::AMBER, theme::tint(theme::AMBER)));
 }
 
+/// `draw` with «Riel · Órbita» on, as the panel is drawn alone in `w`×`h` cells: no figure, a header of one row.
+fn rail_rows(w: u16, h: u16, panel: &Panel) -> (Vec<Row>, Rect) {
+    use crate::tui::interface::{set, Interface};
+    let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+    set(Interface::Rail);
+    terminal.draw(|f| crate::tui::chat::render(f, f.area(), panel)).unwrap();
+    set(Interface::Classic);
+    let buf = terminal.backend().buffer();
+    ((0..h).map(|y| (0..w).map(|x| buf[(x, y)].clone()).collect()).collect(), Rect::new(0, 0, w, h))
+}
+
+/// chat-design-proposals, proposal 4: with no figure the live row alone says what the turn does; the header keeps what
+/// the live row does not tell.
+#[test]
+fn without_the_figure_the_phase_is_said_once_by_the_live_row_and_the_header_keeps_the_pending_tasks() {
+    let (fake, tx, mut panel) = fixture(vec![], false);
+    panel.submit("hola");
+    tx.send(AetherEvent::State { state: "pensando" }).unwrap();
+    tx.send(AetherEvent::Tasks { tasks: vec!["leer el módulo".into(), "escribir las pruebas".into()] }).unwrap();
+    panel.poll();
+    let (rows, _) = rail_rows(100, 30, &panel);
+    let text: Vec<String> = rows.iter().map(|r| text_of(r)).collect();
+    let all = text.join("\n");
+    assert_eq!(all.to_lowercase().matches("pensando…").count(), 1, "{all}");
+    assert!(all.contains("✧ ◐ Pensando…") && text[0].trim_start().starts_with("✦ Pendientes · 2"), "{all}");
+    // No room for a conversation, so no live row: the header says it, or nobody would.
+    let (rows, _) = rail_rows(60, 1, &panel);
+    assert!(text_of(&rows[0]).contains("pensando…"), "{:?}", text_of(&rows[0]));
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+}
+
+/// chat-design-proposals, proposal 8: an open question says how long it still waits, in the live row's place.
+#[test]
+fn an_open_question_has_a_live_row_that_counts_down_and_its_buttons_stay_where_they_are_drawn() {
+    use crate::tui::theme;
+    let (fake, tx, mut panel) = fixture(vec![], false);
+    panel.submit("crea el repo");
+    ask(&fake, &tx, &[], crate::collector::now_ms() + 42_000);
+    panel.poll();
+    assert!(!rail_rows(100, 30, &panel).0.iter().any(|r| text_of(r).contains("caduca en")), "while the turn runs its own row is the live one");
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    panel.poll();
+    let (rows, inner) = rail_rows(100, 30, &panel);
+    let text: Vec<String> = rows.iter().map(|r| text_of(r)).collect();
+    let all = text.join("\n");
+    let live = text.iter().position(|r| r.contains("caduca en")).unwrap_or_else(|| panic!("{all}"));
+    assert_eq!(live, 28, "the last row over the footer: {all}");
+    assert!(text[live].starts_with(" ✧ ◆ Esperando tu respuesta  ·  caduca en 42 s  ━━━━━━━━━━"), "{:?}", text[live]);
+    assert!(text[live - 1].trim().is_empty() && text[live - 2].contains("─●─  1  Sí"), "{all}");
+    assert_eq!(all.matches("sperando tu respuesta").count(), 1, "said once, with no pill in the header: {all}");
+    assert!(rows[live].iter().all(|c| !c.modifier.contains(Modifier::BOLD) || matches!(c.symbol(), "✧" | " ")), "quiet while there is time");
+    // The buttons are clicked where the frame drew them, the new row counted.
+    crate::tui::interface::set(crate::tui::interface::Interface::Rail);
+    let buttons = panel.buttons(inner);
+    crate::tui::interface::set(crate::tui::interface::Interface::Classic);
+    assert_eq!(buttons.len(), 3);
+    for ((rect, _), label) in buttons.iter().zip(["Sí", "No", "Otra respuesta"]) {
+        let own: String = text[usize::from(rect.y)].chars().skip(usize::from(rect.x)).take(usize::from(rect.width)).collect();
+        assert!(own.trim_end().ends_with(label), "{own:?}");
+    }
+    // Scrolled up, the row stays. In the classic view the pill beside the figure still says it.
+    panel.scroll_by(3);
+    assert!(text_of(&rail_rows(100, 12, &panel).0[10]).contains("caduca en"));
+    // It is redrawn when its second changes, and only then: the laid out conversation is not touched.
+    let laid = panel.rendered_rows();
+    assert!(!panel.poll(), "the same second: nothing to draw");
+    let start = Instant::now();
+    while !panel.poll() {
+        assert!(start.elapsed() < Duration::from_secs(5), "the second never changed");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(Rc::ptr_eq(&laid, &panel.rendered_rows()), "the countdown lays nothing out again");
+    assert!(all_rail(&panel).contains("caduca en 41 s"));
+    // The last ten seconds are bold, and nothing blinks.
+    let (fake, tx, mut panel) = fixture(vec![], false);
+    ask(&fake, &tx, &[], crate::collector::now_ms() + 9_000);
+    panel.poll();
+    let (rows, _) = rail_rows(100, 30, &panel);
+    let row = &rows[28];
+    let words: Vec<_> = row.iter().filter(|c| c.symbol().chars().all(char::is_alphanumeric)).collect();
+    assert!(words.len() > 20 && words.iter().all(|c| c.modifier.contains(Modifier::BOLD) && !c.modifier.contains(Modifier::SLOW_BLINK) && c.fg == theme::AMBER), "{:?}", text_of(row));
+    // Expired, the row goes: the engine no longer holds the question.
+    let (fake, tx, mut panel) = fixture(vec![], false);
+    ask(&fake, &tx, &[], crate::collector::now_ms() + 100);
+    panel.poll();
+    std::thread::sleep(Duration::from_millis(150));
+    panel.poll();
+    let all = all_rail(&panel);
+    assert!(!all.contains("caduca en") && all.contains("○ Crear repo") && all.contains("la pregunta venció"), "{all}");
+    drop(fake);
+}
+
+#[test]
+fn the_bar_of_a_question_is_the_share_of_its_own_time_that_is_left() {
+    let at = |left_ms: u64| Waiting::at(1_000, 61_000, 61_000 - left_ms);
+    assert_eq!([60_000, 59_001, 42_000, 10_000, 1, 0].map(at), [(60, 10), (60, 10), (42, 7), (10, 2), (1, 1), (0, 0)].map(|(left, lit)| Waiting { left: Some(left), lit }));
+    assert_eq!(Waiting::at(1_000, 61_000, 0).left, Some(60), "a clock set back never counts past the whole wait");
+    assert_eq!([Waiting::at(1_000, u64::MAX, 2_000), Waiting::at(5, 5, 5)].map(|w| w.left), [None, None]);
+}
+
+fn all_rail(panel: &Panel) -> String {
+    rail_rows(100, 30, panel).0.iter().map(|r| text_of(r)).collect::<Vec<_>>().join("\n")
+}
+
 /// Where the half blocks of the figure are inside the panel, as (column, row) offsets; nothing else draws one.
 fn figure_cells(rows: &[Row]) -> Vec<(usize, usize)> {
     rows.iter().enumerate().flat_map(|(y, row)| row.iter().enumerate().filter(|(_, c)| matches!(c.symbol(), "▀" | "▄")).map(move |(x, _)| (x, y))).collect()

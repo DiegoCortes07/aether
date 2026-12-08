@@ -491,6 +491,32 @@ struct Asked {
     expires_at: u64,
 }
 
+/// What the live row of an open question says (chat-design-proposals, proposal 8): how long it still waits for the
+/// user. Only the picture of it: whether the question expired is the engine's to say (`question_expires`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::tui) struct Waiting {
+    /// Whole seconds left, the started one included, as the Bandeja counts them; none for a question without a deadline
+    /// worth counting.
+    pub(in crate::tui) left: Option<u64>,
+    /// How much of its time is left, in the cells of a bar of `Waiting::BAR`.
+    pub(in crate::tui) lit: usize,
+}
+
+impl Waiting {
+    /// Cells of the bar that empties beside the seconds.
+    pub(in crate::tui) const BAR: usize = 10;
+    /// The longest wait that is counted: a question lasts a minute, and a deadline far from that is no countdown.
+    const LONGEST_MS: u64 = 60 * 60 * 1000;
+
+    /// The question asked at `asked_at` that expires at `expires_at`, seen at `now` (ms since the epoch).
+    fn at(asked_at: u64, expires_at: u64, now: u64) -> Waiting {
+        let total = expires_at.saturating_sub(asked_at);
+        if total == 0 || total > Self::LONGEST_MS { return Waiting { left: None, lit: 0 }; }
+        let left = expires_at.saturating_sub(now).min(total).div_ceil(1000);
+        Waiting { left: Some(left), lit: (left as usize * Self::BAR).div_ceil(total.div_ceil(1000) as usize).min(Self::BAR) }
+    }
+}
+
 struct Turn {
     handle: JoinHandle<()>,
     /// When Enter started it: the clock of the live row.
@@ -558,6 +584,8 @@ pub(in crate::tui) struct Panel {
     pending_tasks: Vec<String>,
     /// The newest question a `Confirm` announced, until it is answered, cancelled or expires (S14).
     question: Option<Asked>,
+    /// What its live row says, as of the last `poll`: the row is drawn again when this changes, once a second.
+    waiting: Option<Waiting>,
     scoped_approval: Option<String>,
     /// The tool the running turn uses now and what it acts on (`AetherEvent::ToolStart`, S14), until its `Tool` arrives.
     using: Option<(String, String)>,
@@ -636,7 +664,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     pub(in crate::tui) fn new(engine: Arc<dyn Engine>, events: Receiver<AetherEvent>) -> Self {
         let log = Log::default();
         let edits = engine.edits_enabled();
-        Self { edits, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: Some(engine), events: Some(Box::new(move || events.try_recv().map(PanelEvent::Plain))), tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), question: None, scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT }
+        Self { edits, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: Some(engine), events: Some(Box::new(move || events.try_recv().map(PanelEvent::Plain))), tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), question: None, waiting: None, scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT }
     }
 
     /// `/provider <name>` (T10, S10, S11): saves the choice through the assistant (one audited, atomic write), reads it back, and
@@ -1535,7 +1563,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     pub(in crate::tui) fn unavailable(reason: &str) -> Self {
         let mut log = Log::default();
         log.push(Entry::Notice(reason.to_owned()));
-        Self { edits: false, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: None, events: None, tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), question: None, scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT }
+        Self { edits: false, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: None, events: None, tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), question: None, waiting: None, scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT }
     }
 
     /// First run: one non-blocking note suggesting `/setup`, only while `none_ready` and never after it was shown once. The offer
@@ -1607,6 +1635,12 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         self.turn.as_ref()?;
         let secs = (self.frame as u64).saturating_mul(FRAME.as_millis() as u64) / 1000;
         Some(Activity { state: self.state, frame: self.frame, secs, cancelling: self.cancelling })
+    }
+
+    /// The open question, as its live row shows it; `None` while a turn runs (its own row is the live one) and once it
+    /// was answered, cancelled or expired.
+    pub(in crate::tui) fn waiting(&self) -> Option<Waiting> {
+        self.waiting.filter(|_| self.asking && self.turn.is_none())
     }
 
     /// The tool the running turn uses now and what it acts on (S14), as the engine announced them; `None` at rest and
@@ -2075,6 +2109,9 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         // The open question first (S14): it decides whether the queue may go on.
         changed |= self.sync_question();
         changed |= self.send_queued();
+        // Its countdown is drawn under the conversation: the frame redraws with it, the laid out rows stay.
+        let waiting = self.question.filter(|_| self.asking && self.turn.is_none()).map(|asked| Waiting::at(asked.asked_at, asked.expires_at, crate::collector::now_ms()));
+        changed |= std::mem::replace(&mut self.waiting, waiting) != waiting;
         if let Some(message) = self.live_test.poll_journal() {
             if !message.is_empty() { self.print(("Pruebas en vivo".into(), message)); }
             changed = true;
