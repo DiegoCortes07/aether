@@ -96,9 +96,11 @@ pub(crate) const TURN_CHARS: usize = 800;
 /// budget: about what fits beside RULES (≈33 KB), the world, the tool results and twelve turns of history. No engine a
 /// turn runs on has that budget since 2026-11-27 (`engine::limits_for`): it is what a name that is no engine reads.
 pub(crate) const USER_CHARS: usize = 2_000;
-/// The same with an engine whose budget is DeepSeek's 256 KiB or more: a long pasted text goes whole up to here
-/// (fix-paste-and-terminal-keys; the user chose a limit by engine). A full prompt at this size stays under that budget.
-pub(crate) const USER_CHARS_LARGE: usize = 12_000;
+/// The same with an engine whose budget is DeepSeek's 256 KiB or more: a long pasted text (e.g. a full chat log)
+/// goes whole up to here (`USER_CHARS_LARGE`). History user turns cap at `HISTORY_USER_CHARS_LARGE` so a full prompt
+/// with 12 turns of history still stays comfortably under the 256 KiB budget.
+pub(crate) const USER_CHARS_LARGE: usize = 24_000;
+pub(crate) const HISTORY_USER_CHARS_LARGE: usize = 12_000;
 
 /// The characters of the user's message an engine with an input budget of `input_bytes` reads.
 pub(crate) fn user_chars(input_bytes: usize) -> usize {
@@ -1181,8 +1183,9 @@ fn build_prompt_sized(world: &str, history: &[(String, String)], user: &str, res
     // A user request already admitted at the engine's limit must survive a follow-up turn intact.
     // Assistant/tool summaries keep their smaller bound; history is still limited to HISTORY_TURNS.
     let recent = &history[history.len().saturating_sub(HISTORY_TURNS)..];
+    let hist_user_limit = user_chars.min(HISTORY_USER_CHARS_LARGE);
     let hist: String = recent.iter().map(|(role, text)| {
-        let limit = if role == "user" { user_chars } else { TURN_CHARS };
+        let limit = if role == "user" { hist_user_limit } else { TURN_CHARS };
         format!("{}: {}\n", clean(role, 32), if role == "user" { clean_keeping(text, limit, &|t| guests.keeps(t)) } else { clean(text, limit) })
     }).collect();
     let tail = if last_step { "These are all the tool steps you get. Reply now with \"say\" and no calls.\n" } else { "" };
@@ -1265,7 +1268,8 @@ pub(crate) fn fit_prompt(
 /// mensaje se corta a mitad del punto 2» about a message AETHER had cut at 2,000 characters.
 fn cut_note(user: &str, limit: usize, total: usize) -> String {
     if total <= limit || user.chars().count() != limit { return String::new(); }
-    format!("[AETHER cut the user's message above: this engine reads its first {limit} of {total} characters, so the rest never reached you. If the missing part matters, tell the user that AETHER received only the first {limit} characters and ask for the rest; never say their message was incomplete.]\n")
+    let omitted = total.saturating_sub(limit);
+    format!("[AETHER cut the user's message above: this engine reads its first {limit} of {total} characters, so the rest never reached you. Answer completely using everything you received first, state plainly that AETHER received only the first {limit} of {total} characters ({omitted} omitted), and never replace your answer with a bare option asking the user to paste the rest; never say their message was incomplete.]\n")
 }
 
 /// Notes of earlier steps a later prompt carries (the newest), each cut to `NOTE_CHARS`.

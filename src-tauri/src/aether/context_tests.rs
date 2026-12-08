@@ -100,17 +100,18 @@ fn a_multi_line_message_keeps_its_lines_in_a_block_with_its_secrets_masked_and_i
 
 #[test]
 fn the_message_limit_follows_the_engines_input_budget_and_a_full_large_prompt_still_fits_it() {
-    use crate::aether::{build_prompt_with, user_chars, USER_CHARS, USER_CHARS_LARGE};
+    use crate::aether::{build_prompt_with, user_chars, HISTORY_USER_CHARS_LARGE, USER_CHARS, USER_CHARS_LARGE};
     let large = crate::assistant::engine::DEEPSEEK_INPUT_BYTES;
-    assert_eq!((USER_CHARS, USER_CHARS_LARGE), (2_000, 12_000));
+    assert_eq!((USER_CHARS, USER_CHARS_LARGE, HISTORY_USER_CHARS_LARGE), (2_000, 24_000, 12_000));
     assert_eq!(user_chars(crate::assistant::Limits::default().input_bytes), USER_CHARS);
     assert_eq!(user_chars(large), USER_CHARS_LARGE);
-    // The largest prompt of a DeepSeek turn: a full world, twelve turns of history at their caps (every user turn a long
-    // message), a long message and full tool results.
-    let history: Vec<(String, String)> = (0..12).map(|i| if i % 2 == 0 { ("user".into(), "u".repeat(USER_CHARS_LARGE)) } else { ("aether".into(), "a".repeat(2_000)) }).collect();
+    // The largest prompt of a DeepSeek turn: a full world, twelve turns of history at their caps,
+    // a 24k current pasted message and full tool results.
+    let history: Vec<(String, String)> = (0..12).map(|i| if i % 2 == 0 { ("user".into(), "u".repeat(HISTORY_USER_CHARS_LARGE)) } else { ("aether".into(), "a".repeat(2_000)) }).collect();
     let prompt = build_prompt_with(&"w".repeat(9_000), &history, &"m".repeat(USER_CHARS_LARGE), &"r".repeat(36_000), true, USER_CHARS_LARGE);
     assert!(prompt.len() < large, "{} bytes", prompt.len());
-    assert_eq!(section(&prompt, "history").matches(&"u".repeat(USER_CHARS_LARGE)).count(), 6, "each long user turn kept whole");
+    assert_eq!(section(&prompt, "history").matches(&"u".repeat(HISTORY_USER_CHARS_LARGE)).count(), 6, "each history user turn kept up to HISTORY_USER_CHARS_LARGE");
+    assert!(prompt.contains(&"m".repeat(USER_CHARS_LARGE)), "current long paste kept whole up to USER_CHARS_LARGE");
 }
 
 #[test]

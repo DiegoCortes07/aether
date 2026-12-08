@@ -1861,7 +1861,8 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         self.log.push(Entry::User(super::Sent::at(text, crate::collector::now_ms())));
         self.rendered.take();
         if let Some(max) = cut {
-            self.tell(format!("Tu mensaje tiene {length} caracteres; con este motor AETHER lee hasta {max}: recibió los primeros {max}."));
+            let omitted = length.saturating_sub(max);
+            self.tell(format!("Tu mensaje tiene {length} caracteres; con este motor AETHER lee hasta {max}: recibió los primeros {max} (se omitieron {omitted})."));
         }
         true
     }
