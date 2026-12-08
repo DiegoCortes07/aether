@@ -13,6 +13,12 @@ fn ev(session: &str, ts: u64, kind: Kind) -> AgentEvent {
     e
 }
 
+fn done(session: &str, ts: u64) -> AgentEvent {
+    let mut e = ev(session, ts, Kind::Message);
+    e.text = Some("AETHER:TASK_DONE".into());
+    e
+}
+
 fn tool(session: &str, ts: u64, name: &str) -> AgentEvent {
     let mut e = ev(session, ts, Kind::ToolStart);
     e.tool = Some(name.into());
@@ -40,7 +46,8 @@ fn a_root_turn_with_a_file_change_finishes_with_the_exact_notice() {
         let mut t = TurnTracker::default();
         assert_eq!(t.observe(&ev("s1", T0, Kind::Prompt), T0), None);
         assert_eq!(t.observe(&tool("s1", T0 + 1_000, name), T0 + 1_000), None);
-        let n = t.observe(&ev("s1", T0 + 5_000, Kind::TurnEnd), T0 + 5_000).unwrap_or_else(|| panic!("{name}: no notice"));
+        let n = t.observe(&done("s1", T0 + 5_000), T0 + 5_000).unwrap_or_else(|| panic!("{name}: no notice"));
+        assert_eq!(t.observe(&ev("s1", T0 + 5_000, Kind::TurnEnd), T0 + 5_000), None);
         assert_eq!(n.id, finished_id("s1", T0 + 5_000), "{name}");
         assert_eq!(n.kind, NoticeKind::Finished, "{name}");
         assert_eq!(n.agent, "claude", "{name}");
@@ -62,15 +69,14 @@ fn a_short_turn_that_only_reads_is_not_news() {
 }
 
 #[test]
-fn a_long_turn_without_file_changes_is_relevant_from_exactly_the_threshold() {
-    let mut t = TurnTracker::default();
-    t.observe(&ev("s1", T0, Kind::Prompt), T0);
-    let n = t.observe(&ev("s1", T0 + RELEVANT_MS, Kind::TurnEnd), T0 + RELEVANT_MS);
-    assert_eq!(n.map(|n| n.id), Some(finished_id("s1", T0 + RELEVANT_MS)));
-
-    let mut t = TurnTracker::default();
-    t.observe(&ev("s2", T0, Kind::Prompt), T0);
-    assert_eq!(t.observe(&ev("s2", T0 + RELEVANT_MS - 1, Kind::TurnEnd), T0 + RELEVANT_MS - 1), None);
+fn duration_does_not_make_a_turn_complete_with_or_without_file_changes() {
+    for (elapsed, edits) in [(RELEVANT_MS - 1, false), (RELEVANT_MS, false), (RELEVANT_MS + 1, true)] {
+        let mut t = TurnTracker::default();
+        t.observe(&ev("s1", T0, Kind::Prompt), T0);
+        if edits { t.observe(&tool("s1", T0 + 1, "Edit"), T0 + 1); }
+        let at = T0 + elapsed;
+        assert_eq!(t.observe(&ev("s1", at, Kind::TurnEnd), at), None, "{elapsed} {edits}");
+    }
 }
 
 #[test]
@@ -91,8 +97,9 @@ fn a_sub_agent_turn_end_never_closes_or_announces_the_root_turn() {
     only_actor_id.actor_id = Some("a1".into());
     assert_eq!(t.observe(&only_actor_id, T0 + 2_500), None, "an actor id alone is not a root event");
     assert_eq!(t.len(), 1);
-    let n = t.observe(&ev("s1", T0 + 3_000, Kind::TurnEnd), T0 + 3_000);
-    assert_eq!(n.map(|n| n.id), Some(finished_id("s1", T0 + 3_000)), "the root end still announces");
+    assert_eq!(t.observe(&sub(done("s1", T0 + 2_600)), T0 + 2_600), None);
+    let n = t.observe(&done("s1", T0 + 3_000), T0 + 3_000);
+    assert_eq!(n.map(|n| n.id), Some(finished_id("s1", T0 + 3_000)), "the root declaration still announces");
 }
 
 #[test]
@@ -107,17 +114,13 @@ fn a_child_session_turn_end_is_ignored() {
 }
 
 #[test]
-fn a_sub_agent_edit_counts_toward_the_root_turn_but_a_child_session_edit_does_not() {
-    let mut t = TurnTracker::default();
-    t.observe(&ev("s1", T0, Kind::Prompt), T0);
-    t.observe(&sub(tool("s1", T0 + 1_000, "Edit")), T0 + 1_000);
-    let n = t.observe(&ev("s1", T0 + 5_000, Kind::TurnEnd), T0 + 5_000);
-    assert_eq!(n.map(|n| n.id), Some(finished_id("s1", T0 + 5_000)), "the sub-agent edit counted");
-
-    let mut t = TurnTracker::default();
-    t.observe(&ev("s2", T0, Kind::Prompt), T0);
-    t.observe(&child(tool("s2", T0 + 1_000, "Edit")), T0 + 1_000);
-    assert_eq!(t.observe(&ev("s2", T0 + 5_000, Kind::TurnEnd), T0 + 5_000), None, "another session's edit is not ours");
+fn a_subagent_or_child_edit_is_not_a_root_completion() {
+    for edit in [sub(tool("s1", T0 + 1, "Edit")), child(tool("s2", T0 + 1, "Edit"))] {
+        let mut t = TurnTracker::default();
+        t.observe(&ev("s1", T0, Kind::Prompt), T0);
+        t.observe(&edit, edit.ts);
+        assert_eq!(t.observe(&ev("s1", T0 + 2, Kind::TurnEnd), T0 + 2), None);
+    }
 }
 
 #[test]
@@ -153,12 +156,12 @@ fn two_relevant_turns_in_one_session_give_two_different_notices() {
     let mut t = TurnTracker::default();
     t.observe(&ev("s1", T0, Kind::Prompt), T0);
     t.observe(&tool("s1", T0 + 1_000, "Write"), T0 + 1_000);
-    let first = t.observe(&ev("s1", T0 + 2_000, Kind::TurnEnd), T0 + 2_000).unwrap();
-    assert_eq!(t.observe(&ev("s1", T0 + 3_000, Kind::TurnEnd), T0 + 3_000), None, "no new prompt, no new notice");
+    let first = t.observe(&done("s1", T0 + 2_000), T0 + 2_000).unwrap();
+    assert_eq!(t.observe(&done("s1", T0 + 3_000), T0 + 3_000), None, "no work since the last declaration");
 
     t.observe(&ev("s1", T0 + 4_000, Kind::Prompt), T0 + 4_000);
     t.observe(&tool("s1", T0 + 5_000, "Edit"), T0 + 5_000);
-    let second = t.observe(&ev("s1", T0 + 6_000, Kind::TurnEnd), T0 + 6_000).unwrap();
+    let second = t.observe(&done("s1", T0 + 6_000), T0 + 6_000).unwrap();
     assert_ne!(first.id, second.id);
     assert_eq!(second.id, finished_id("s1", T0 + 6_000));
 }
@@ -193,7 +196,7 @@ fn the_tracker_never_holds_more_than_five_hundred_turns() {
     // the oldest were evicted, the newest survive
     let last = T0 + 999;
     t.observe(&tool("s999", last, "Edit"), last);
-    assert!(t.observe(&ev("s999", last + 1, Kind::TurnEnd), last + 1).is_some(), "the newest turn is still tracked");
+    assert!(t.observe(&done("s999", last + 1), last + 1).is_some(), "the newest turn can declare completion");
     assert_eq!(t.observe(&ev("s0", last + 1, Kind::TurnEnd), last + 1), None, "the oldest was evicted");
 }
 
@@ -224,7 +227,7 @@ fn the_turn_is_attributed_to_the_agent_of_its_event() {
     let mut edit = tool("s1", T0 + 1, "apply_patch");
     edit.agent = Agent::Codex;
     t.observe(&edit, T0 + 1);
-    let mut end = ev("s1", T0 + 2, Kind::TurnEnd);
+    let mut end = done("s1", T0 + 2);
     end.agent = Agent::Codex;
     end.project = None;
     let n = t.observe(&end, T0 + 2).unwrap();
@@ -368,20 +371,34 @@ fn a_root_turn_that_ends_asking_waits_for_the_user_instead_of_finishing() {
     let mut answer = ev("s", T0 + 2, Kind::Message);
     answer.asks = true;
     t.observe(&answer, T0);
-    let notice = t.observe(&ev("s", T0 + 3, Kind::TurnEnd), T0).expect("a question is news");
-    assert_eq!((notice.id.as_str(), notice.kind), (format!("asks:s:{}", T0 + 3).as_str(), NoticeKind::Blocked));
+    assert_eq!(t.observe(&done("s", T0 + 3), T0), None);
+    let notice = t.observe(&ev("s", T0 + 4, Kind::TurnEnd), T0).expect("a relevant question is news");
+    assert_eq!((notice.id.as_str(), notice.kind), (format!("asks:s:{}", T0 + 4).as_str(), NoticeKind::Blocked));
     // The hook's copy of the answer says it alone.
     t.observe(&ev("h", T0, Kind::Prompt), T0);
     t.observe(&tool("h", T0 + 1, "Write"), T0);
     let mut stop = ev("h", T0 + 2, Kind::TurnEnd);
     stop.asks = true;
     assert_eq!(t.observe(&stop, T0).map(|n| n.kind), Some(NoticeKind::Blocked));
-    // A question followed by more work, or a sub-agent's question, still ends in a finished turn.
+    assert_eq!(t.observe(&done("h", T0 + 3), T0), None);
+    // A question followed by more work does not veto a new declaration.
     t.observe(&ev("w", T0, Kind::Prompt), T0);
     t.observe(&answer_of("w", T0 + 1), T0);
     t.observe(&sub(answer_of("w", T0 + 2)), T0);
     t.observe(&tool("w", T0 + 3, "Edit"), T0);
-    assert_eq!(t.observe(&ev("w", T0 + 4, Kind::TurnEnd), T0).map(|n| n.kind), Some(NoticeKind::Finished));
+    assert_eq!(t.observe(&done("w", T0 + 4), T0).map(|n| n.kind), Some(NoticeKind::Finished));
+}
+
+#[test]
+fn a_question_without_edits_is_relevant_from_exactly_the_duration_threshold() {
+    for (elapsed, expected) in [(RELEVANT_MS - 1, None), (RELEVANT_MS, Some(NoticeKind::Blocked))] {
+        let mut t = TurnTracker::default();
+        t.observe(&ev("s", T0, Kind::Prompt), T0);
+        let mut question = ev("s", T0 + elapsed, Kind::TurnEnd);
+        question.asks = true;
+        assert_eq!(t.observe(&question, question.ts).map(|n| n.kind), expected);
+        assert_eq!(t.observe(&question, question.ts), None, "repeated stop is not a new question");
+    }
 }
 
 fn answer_of(session: &str, ts: u64) -> AgentEvent {

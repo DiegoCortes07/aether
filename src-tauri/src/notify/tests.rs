@@ -353,6 +353,9 @@ fn event(session: &str, ts: u64, kind: Kind, tool: Option<&str>) -> AgentEvent {
 fn finish_a_turn(n: &Notifier, session: &str) {
     n.on_event(&event(session, T0 - 5_000, Kind::Prompt, None), T0);
     n.on_event(&event(session, T0 - 3_000, Kind::ToolStart, Some("Edit")), T0);
+    let mut done = event(session, T0, Kind::Message, None);
+    done.text = Some("AETHER:TASK_DONE".into());
+    n.on_event(&done, T0);
     n.on_event(&event(session, T0, Kind::TurnEnd, None), T0);
 }
 
@@ -403,6 +406,9 @@ fn a_replayed_turn_gives_no_toast() {
     let now = T0 + FRESH_MS + 1;
     n.on_event(&event("s1", T0 - 5_000, Kind::Prompt, None), now);
     n.on_event(&event("s1", T0 - 3_000, Kind::ToolStart, Some("Edit")), now);
+    let mut done = event("s1", T0, Kind::Message, None);
+    done.text = Some("AETHER:TASK_DONE".into());
+    n.on_event(&done, now);
     n.on_event(&event("s1", T0, Kind::TurnEnd, None), now);
     assert_eq!(n.tick(now + GRACE_MS), 0);
 }
