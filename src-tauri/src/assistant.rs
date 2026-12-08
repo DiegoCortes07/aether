@@ -355,7 +355,9 @@ fn inference_sessions(events: &[AgentEvent]) -> HashSet<&str> {
 /// A session without an own project inherits its caller's, so nested agents stay with their orchestrator.
 fn session_projects(events: &[AgentEvent]) -> HashMap<&str, Option<String>> {
     let mut map: HashMap<&str, Option<String>> = HashMap::new();
-    for e in events {
+    let mut revoked_at = HashMap::new();
+    for (index, e) in events.iter().enumerate() {
+        if crate::pi_session::is_lineage_revocation(e) { revoked_at.insert(e.session_id.as_str(), index); }
         let Some(p) = e.project.as_deref().filter(|p| !p.trim().is_empty()) else { continue };
         let p = norm(p);
         match map.get(e.session_id.as_str()) {
@@ -366,9 +368,10 @@ fn session_projects(events: &[AgentEvent]) -> HashMap<&str, Option<String>> {
     }
     for _ in 0..4 {
         let mut changed = false;
-        for e in events {
+        for (index, e) in events.iter().enumerate() {
             let Some(parent) = e.parent_session_id.as_deref() else { continue };
-            if map.contains_key(e.session_id.as_str()) { continue; }
+            if revoked_at.get(e.session_id.as_str()).is_some_and(|revoked| index <= *revoked)
+                || map.contains_key(e.session_id.as_str()) { continue; }
             if let Some(Some(p)) = map.get(parent).cloned() { map.insert(&e.session_id, Some(p)); changed = true; }
         }
         if !changed { break; }
@@ -736,6 +739,12 @@ pub(crate) fn session_rows(events: &[AgentEvent]) -> Vec<SessionRow> {
         let late = !matches!(e.kind, Kind::PermissionResolved | Kind::PermissionRequest | Kind::SessionEnd | Kind::Prompt)
             && by.get(e.session_id.as_str()).is_some_and(|r| r.state == "waiting-permission")
             && asked.get(e.session_id.as_str()).is_some_and(|t| e.ts < *t);
+        // Gentle Shell lineage announcements and retained transcript summaries contribute
+        // identity/project metadata. They are not new work for a session we already know.
+        let revoked = crate::pi_session::is_lineage_revocation(e);
+        let known_metadata = by.contains_key(e.session_id.as_str())
+            && e.source.as_deref() == Some(crate::pi_session::SOURCE)
+            && (revoked || e.id.starts_with("pi-lineage:") || e.id.starts_with("pi-retained:"));
         let row = by.entry(e.session_id.as_str()).or_insert_with(|| {
             order.push(e.session_id.as_str());
             SessionRow {
@@ -744,15 +753,18 @@ pub(crate) fn session_rows(events: &[AgentEvent]) -> Vec<SessionRow> {
                 first_ts: e.ts, last_ts: e.ts, ended: false, state: "working", open_tools: vec![], prompt: None,
             }
         });
-        row.first_ts = row.first_ts.min(e.ts);
-        row.last_ts = row.last_ts.max(e.ts);
+        if !known_metadata {
+            row.first_ts = row.first_ts.min(e.ts);
+            row.last_ts = row.last_ts.max(e.ts);
+        }
         if in_session_actor(e).is_some() && !matches!(e.kind, Kind::PermissionRequest | Kind::PermissionResolved) {
             continue;
         }
-        if e.parent_session_id.is_some() { row.parent = e.parent_session_id.clone(); }
+        if revoked || e.parent_session_id.is_some() { row.parent = e.parent_session_id.clone(); }
         if e.source.is_some() { row.source = e.source.clone(); }
         if e.model.is_some() { row.model = e.model.clone(); }
         if e.effort.is_some() { row.effort = e.effort.clone(); }
+        if known_metadata { continue; }
         match e.kind {
             Kind::SessionEnd => { row.ended = true; row.state = "ended"; row.open_tools.clear(); }
             Kind::ToolStart => {

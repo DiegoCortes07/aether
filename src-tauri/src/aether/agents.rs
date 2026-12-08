@@ -141,6 +141,8 @@ fn act(events: &[&AgentEvent]) -> Act {
     // The model of the newest event that names one.
     let mut model: Option<&String> = None;
     for e in events {
+        // The session projection already consumed this relationship change; it is not activity.
+        if crate::pi_session::is_lineage_revocation(e) { continue; }
         a.first_ts = a.first_ts.min(e.ts);
         a.last_ts = a.last_ts.max(e.ts);
         if e.model.is_some() { model = e.model.as_ref(); }
@@ -355,6 +357,8 @@ impl<'a> Actors<'a> {
     fn index(evs: &[&'a AgentEvent]) -> Self {
         let mut actors = Actors { ids: Vec::new(), own: HashMap::new(), marks: HashMap::new(), launches: Vec::new(), answers: HashMap::new() };
         for e in evs.iter().copied() {
+            // A separate child session's former task ID is not an actor inside that session.
+            if e.parent_session_id.is_some() { continue; }
             let id = match (e.actor_id.as_deref(), e.kind) {
                 (Some(id), _) => Some(normalize_agent_id(id)),
                 (None, Kind::SubagentStart | Kind::SubagentEnd) => e.call_id.as_deref().map(normalize_agent_id),
@@ -450,9 +454,9 @@ fn timing(a: &Act, state: &str) -> (Value, Value) {
     (when(started), ended.map_or(Value::Null, when))
 }
 
-/// The events of a session that are its own: all of them for a child, the ones no sub-agent produced for anything else.
+/// A separate session's events remain its own even if it no longer has a parent in the current projection.
 fn own_events<'a>(is_child: bool, evs: &[&'a AgentEvent]) -> Vec<&'a AgentEvent> {
-    if is_child { evs.to_vec() } else { evs.iter().copied().filter(|e| e.actor_id.is_none()).collect() }
+    if is_child { evs.to_vec() } else { evs.iter().copied().filter(|e| e.actor_id.is_none() || e.parent_session_id.is_some()).collect() }
 }
 
 impl<'a> Ctx<'a> {
@@ -736,6 +740,11 @@ impl Ctx<'_> {
             seen(clean(id, 80), &a, a.model.as_deref(), captured(linked.as_ref()), self.now, Vec::new())
         }).collect()
     }
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_tree(events: &[AgentEvent], now: u64) -> Value {
+    tree(events, &|_| Vec::new(), now, &Query { session: None, limit: 12, budget: 32_000, missions: &[] })
 }
 
 /// The answer for the orchestrators in `events`, shrunk to `q.budget` by dropping the oldest orchestrators last-first.

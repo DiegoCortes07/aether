@@ -81,17 +81,24 @@ pub fn bridge_maps(pi_roots: &[PathBuf]) -> Vec<PathBuf> {
     }
     out
 }
-/// Conversation ids the bridge maps to pi sessions (bounded; a missing or malformed map lists none).
-fn read_bridge_mirrors(maps: &[PathBuf]) -> HashSet<String> {
-    let mut out = HashSet::new();
+/// A listed AGY mirror is suppressed as before. An unambiguous `sid:<id>@acp` key also names
+/// the visible Pi session to which children of that mirror can link.
+type BridgeMirrors = HashMap<String, Option<String>>;
+
+fn read_bridge_mirrors(maps: &[PathBuf]) -> BridgeMirrors {
+    let mut out = BridgeMirrors::new();
     for map in maps {
         if !controlled_file(map) || std::fs::metadata(map).map_or(true, |m| m.len() > MAX_BRIDGE_MAP_BYTES) { continue; }
         let Ok(text) = std::fs::read_to_string(map) else { continue; };
         let Ok(Value::Object(entries)) = serde_json::from_str::<Value>(&text) else { continue; };
-        for entry in entries.values().take(MAX_DISCOVERED) {
-            if let Some(id) = entry["conversationId"].as_str().map(str::trim).filter(|s| crate::agy_session::safe_conv_id(s)) {
-                out.insert(id.to_owned());
-            }
+        for (key, entry) in entries.into_iter().take(MAX_DISCOVERED) {
+            let Some(id) = entry["conversationId"].as_str().map(str::trim).filter(|s| crate::agy_session::safe_conv_id(s)) else { continue; };
+            let pi = key.strip_prefix("sid:").and_then(|s| s.strip_suffix("@acp"))
+                .filter(|s| crate::agy_session::safe_conv_id(s));
+            // Never choose between contradictory aliases. Suppression does not depend on the key.
+            out.entry(id.to_owned()).and_modify(|old| {
+                if old.as_deref() != pi { *old = None; }
+            }).or_insert_with(|| pi.map(str::to_owned));
         }
     }
     out
@@ -223,7 +230,7 @@ pub struct AgyWatcher {
     started_ms: u64,
     stop: AtomicBool,
     defaults_memo: Mutex<Option<Memo<(Option<String>, HashMap<String, String>)>>>,
-    mirrors_memo: Mutex<Option<Memo<HashSet<String>>>>,
+    mirrors_memo: Mutex<Option<Memo<BridgeMirrors>>>,
 }
 impl AgyWatcher {
     pub fn new(sink: Sink, capture: Arc<AtomicBool>, roots: Vec<PathBuf>) -> Arc<Self> {
@@ -244,8 +251,18 @@ impl AgyWatcher {
         remembered(&self.defaults_memo, &defaults_inputs(&self.roots), || read_agy_defaults(&self.roots))
     }
     /// Conversations that mirror a pi session (`read_bridge_mirrors`), read again only when a map changed.
-    fn mirrors(&self) -> HashSet<String> {
+    fn mirrors(&self) -> BridgeMirrors {
         remembered(&self.mirrors_memo, &self.bridge, || read_bridge_mirrors(&self.bridge))
+    }
+    fn emit(&self, mut event: crate::model::AgentEvent, mirrors: &BridgeMirrors) {
+        // Keep native conversation IDs inside the parser for transcript lookups. Translate only
+        // the parent reference that consumers see, not the child's identity or provider.
+        if let Some(pi) = event.parent_session_id.as_deref().and_then(|id| id.strip_prefix("agy:"))
+            .and_then(|id| mirrors.get(id)).and_then(Option::as_ref) {
+            event.parent_session_id = Some(pi.clone());
+        }
+        if !self.capture.load(Ordering::Relaxed) { crate::agy_session::withhold_capture(&mut event); }
+        (self.sink)(event);
     }
     fn emit_history(&self, path: &Path, conversation: &str, history_until: u64, meta: Option<&AgySubagentMeta>, project: Option<&str>, default_model: Option<&str>) {
         let mut bytes = Vec::new();
@@ -258,12 +275,10 @@ impl AgyWatcher {
             let _ = parser.attach_meta(m, self.started_ms);
         }
         let now = now_ms();
+        let mirrors = self.mirrors();
         for line in String::from_utf8_lossy(&bytes[..end]).lines().map(str::trim).filter(|l| !l.is_empty()) {
             let capture = self.capture.load(Ordering::Relaxed);
-            for mut e in parser.parse_line(line, now, capture) {
-                if !self.capture.load(Ordering::Relaxed) { crate::agy_session::withhold_capture(&mut e); }
-                (self.sink)(e);
-            }
+            for e in parser.parse_line(line, now, capture) { self.emit(e, &mirrors); }
         }
     }
     /// Headless startup only: replay timestamped recent evidence, never an undated record or
@@ -275,7 +290,7 @@ impl AgyWatcher {
         let spawned: HashMap<_, _> = files.values().flat_map(|f| f.parser.spawned().iter())
             .map(|(k, v)| (k.clone(), v.clone())).collect();
         for (path, f) in files.iter_mut() {
-            if mirrors.contains(&f.conversation) { f.parser.hide(); }
+            if mirrors.contains_key(&f.conversation) { f.parser.hide(); }
             if f.replayed || f.last_len > MAX_REPLAY_BYTES || !controlled_file(path) { continue; }
             // Complete the startup snapshot: Cursor::poll is bounded to 4 MiB per call.
             while f.cursor.offset() < f.last_len {
@@ -307,10 +322,7 @@ impl AgyWatcher {
                 let events = parser.parse_line(line, ts.unwrap_or(0), capture);
                 if !ts.is_some_and(|t| t <= now && now - t <= crate::assistant::LIVE_WINDOW_MS
                     && closed.is_none_or(|end| t > end)) { continue; }
-                for mut event in events {
-                    if !self.capture.load(Ordering::Relaxed) { crate::agy_session::withhold_capture(&mut event); }
-                    (self.sink)(event);
-                }
+                for event in events { self.emit(event, &mirrors); }
             }
         }
     }
@@ -382,7 +394,7 @@ impl AgyWatcher {
         let mirrors = self.mirrors();
         for f in files.values_mut() {
             f.parser.set_defaults(workspaces.get(&f.conversation).map(String::as_str), default_model.as_deref());
-            if mirrors.contains(&f.conversation) { f.parser.hide(); }
+            if mirrors.contains_key(&f.conversation) { f.parser.hide(); }
         }
     }
     pub fn follow_once(&self) {
@@ -392,7 +404,7 @@ impl AgyWatcher {
         let mut files = self.files.lock().unwrap();
         let mut spawned: HashMap<String, AgySubagentMeta> = HashMap::new();
         for f in files.values_mut() {
-            if mirrors.contains(&f.conversation) { f.parser.hide(); }
+            if mirrors.contains_key(&f.conversation) { f.parser.hide(); }
             f.parser.set_defaults(workspaces.get(&f.conversation).map(String::as_str), default_model.as_deref());
             for (k, v) in f.parser.spawned() {
                 spawned.insert(k.clone(), v.clone());
@@ -508,10 +520,7 @@ impl AgyWatcher {
                 }
             }
 
-            for mut e in pending {
-                if !self.capture.load(Ordering::Relaxed) { crate::agy_session::withhold_capture(&mut e); }
-                (self.sink)(e);
-            }
+            for e in pending { self.emit(e, &mirrors); }
         }
     }
     pub fn spawn(self: &Arc<Self>) -> std::thread::JoinHandle<()> {
@@ -560,7 +569,7 @@ mod tests {
         let (model, workspaces) = w.defaults();
         assert_eq!(model.as_deref(), Some("model-a"));
         assert_eq!(workspaces.get("conv-a").map(String::as_str), Some("C:/one"));
-        assert!(w.mirrors().contains("mirror-a"));
+        assert_eq!(w.mirrors()["mirror-a"].as_deref(), Some("x"));
 
         // Same lengths and times, new content: only a re-read could see it.
         put(&settings, r#"{"model":"model-b"}"#, stamp);
@@ -569,7 +578,7 @@ mod tests {
         let (model, workspaces) = w.defaults();
         assert_eq!(model.as_deref(), Some("model-a"), "unchanged settings are answered from the last read");
         assert_eq!(workspaces.get("conv-a").map(String::as_str), Some("C:/one"));
-        assert!(w.mirrors().contains("mirror-a"));
+        assert_eq!(w.mirrors()["mirror-a"].as_deref(), Some("x"));
 
         let later = stamp + Duration::from_secs(1);
         for path in [&settings, &history, &map] {
@@ -578,7 +587,8 @@ mod tests {
         let (model, workspaces) = w.defaults();
         assert_eq!(model.as_deref(), Some("model-b"), "a new modification time reads the settings again");
         assert_eq!(workspaces.get("conv-a").map(String::as_str), Some("C:/two"));
-        assert!(w.mirrors().contains("mirror-b") && !w.mirrors().contains("mirror-a"));
+        assert_eq!(w.mirrors()["mirror-b"].as_deref(), Some("x"));
+        assert!(!w.mirrors().contains_key("mirror-a"));
         let _ = std::fs::remove_dir_all(&agy_dir);
     }
 
@@ -1060,7 +1070,7 @@ mod tests {
     }
 
     #[test]
-    fn pi_bridge_mirrors_are_never_emitted_on_any_path() {
+    fn t2_lineage_pi_bridge_mirrors_are_hidden_and_native_children_follow_the_pi_parent() {
         let base = std::env::temp_dir().join(format!("agy-bridge-{}", uuid::Uuid::new_v4()));
         let root = base.join("brain");
         let agent = base.join("gentle-shell/agent");
@@ -1070,8 +1080,14 @@ mod tests {
         std::fs::create_dir_all(agent.join("antigravity-bridge")).unwrap();
         std::fs::write(&maps[0], r#"{
   "sid:01a2052b-ca41-7005-9b7e-8d8d9ff5278e@acp": {"conversationId": "old-mapped", "lastStepIdx": -1, "lastMessageCount": 263},
-  "sid:01a20573-f01e-72c1-83a3-c2060bad3405@acp": {"conversationId": "new-mapped", "lastStepIdx": -1, "lastMessageCount": 10}
+  "sid:01a20573-f01e-72c1-83a3-c2060bad3405@acp": {"conversationId": "new-mapped", "lastStepIdx": -1, "lastMessageCount": 10},
+  "sid:other-a@acp": {"conversationId": "conflict"},
+  "sid:other-b@acp": {"conversationId": "conflict"},
+  "invalid-key": {"conversationId": "unaddressed"}
 }"#).unwrap();
+        let aliases = read_bridge_mirrors(&maps);
+        assert_eq!(aliases.get("conflict"), Some(&None));
+        assert_eq!(aliases.get("unaddressed"), Some(&None));
         let now = now_ms();
         assert!(crate::timeutil::parse_iso_ms(&iso(now)).is_some_and(|t| t.abs_diff(now) < 1000), "fixture clock");
         let at = iso(now - 60_000);
@@ -1119,8 +1135,24 @@ mod tests {
         let emitted = ids(&events);
         for mirror in mirrors { assert!(!emitted.contains(mirror), "{mirror} is a pi-bridge mirror: {emitted:?}"); }
         for plain in ["agy:old-plain", "agy:new-plain", "agy:native-child"] { assert!(emitted.contains(plain), "{plain} still shows: {emitted:?}"); }
-        assert!(events.iter().filter(|e| e.session_id == "agy:native-child").all(|e| e.parent_session_id.as_deref() == Some("agy:old-mapped")),
-            "a native subagent of a mirror stays visible and keeps its real parent id");
+        let native_links: Vec<_> = events.iter().filter(|e| e.session_id == "agy:native-child")
+            .map(|e| (e.agent, e.parent_session_id.as_deref())).collect();
+        assert!(native_links.iter().all(|&(agent, parent)| agent == crate::model::Agent::Agy
+            && parent == Some("01a2052b-ca41-7005-9b7e-8d8d9ff5278e")), "native child must point to the visible Pi parent: {native_links:?}");
+        assert!(events.iter().filter(|e| ["agy:old-plain", "agy:new-plain"].contains(&e.session_id.as_str()))
+            .all(|e| e.parent_session_id.is_none()), "ordinary AGY conversations remain independent");
+        let mut pi = AgentEvent::new(crate::model::Agent::Codex, "01a2052b-ca41-7005-9b7e-8d8d9ff5278e", now, crate::model::Kind::Prompt);
+        pi.source = Some("gentle-shell".into());
+        pi.project = Some("C:/fixture/native-project".into());
+        let mut combined = events.clone();
+        combined.push(pi);
+        let rows = crate::assistant::session_rows_with_actors(&combined);
+        let native = rows.iter().find(|r| r.id == "agy:native-child").unwrap();
+        assert_eq!(native.project, Some(crate::assistant::norm("C:/fixture/native-project")));
+        let tree = crate::aether::agents::fixture_tree(&combined, now);
+        let pi = tree["orchestrators"].as_array().unwrap().iter()
+            .find(|r| r["project"] == "native-project").unwrap();
+        assert_eq!(pi["subagents"][0]["id"], "agy:native-child", "{tree}");
         drop(events);
         w.stop();
         let _ = std::fs::remove_dir_all(&base);
