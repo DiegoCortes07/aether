@@ -518,6 +518,8 @@ impl Waiting {
 }
 
 struct Turn {
+    /// It sends a message `/retry` would send again: not a command's job nor the answer to a question.
+    resendable: bool,
     handle: JoinHandle<()>,
     /// When Enter started it: the clock of the live row.
     started: Instant,
@@ -1157,7 +1159,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         self.log.close_options(None);
         self.rendered.take();
         self.scroll.set(0);
-        self.turn = Some(Turn { handle, started: Instant::now(), done, result: None });
+        self.turn = Some(Turn { resendable: false, handle, started: Instant::now(), done, result: None });
         true
     }
 
@@ -1836,6 +1838,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         // An answer («sí», «no», the dangerous-action phrase) is no message of the user's: `/retry` never resends it.
         if !answers {
             self.last_submitted = Some(text.to_owned());
+            if let Some(turn) = &mut self.turn { turn.resendable = true; }
         }
         self.log.push(Entry::User(text.to_owned()));
         self.rendered.take();
@@ -2240,7 +2243,9 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     /// Joins the turn if `poll` already read its result.
     fn finish_turn(&mut self) -> bool {
         let Some(result) = self.turn.as_mut().and_then(|t| t.result.take()) else { return false };
+        let mut resendable = false;
         if let Some(turn) = self.turn.take() {
+            resendable = turn.resendable;
             let _ = turn.handle.join();
         }
         self.note = None;
@@ -2272,8 +2277,10 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                     None => {}
                 }
             }
-            Some(Err(message)) => self.log.push(Entry::Error(message)),
-            None => self.log.push(Entry::Error(DIED.into())),
+            failed => {
+                let message = match failed { Some(Err(message)) => message, _ => DIED.into() };
+                if resendable { self.log.push_resendable(message) } else { self.log.push(Entry::Error(message)) }
+            }
         }
         // A queued line has no binding to a confirmation. In particular, a «sí» typed while its card was still
         // being generated must neither answer the new card nor reach the model alone once the card is closed.

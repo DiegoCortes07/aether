@@ -16,7 +16,8 @@
 //! behind a `▌` bar, amber for an ordinary one and ruby under one hazard rule for a dangerous one, with how to answer
 //! it; when the engine says its parts apart (chat-prompts-y-estado S1) what will be done, the prompt that will be sent
 //! and the agent's data are blocks of their own, and the question AETHER says next, which repeats the card, is not
-//! drawn (`Log::asked`). Notices and errors have their own colours. The name AETHER is the panel title only (S25): S26's brief
+//! drawn (`Log::asked`). An error is a ruby card whose first line is loud, and says how to send again the message it
+//! belongs to; a notice is quiet words behind a `·`. The name AETHER is the panel title only (S25): S26's brief
 //! names a `✧ AETHER` label per answer, and the mark alone does that job without repeating the word. Events that carry
 //! no conversation (`State`, `OutsideRead`, plain `Engine`) change nothing here; `State` is the panel's. Every span
 //! carries an explicit colour on the night background and the text area is cleared of stars before it is drawn.
@@ -269,6 +270,9 @@ pub(super) struct Log {
     /// is not drawn (chat-prompts-y-estado S2). Forgotten once anything else is said or the card is no longer the
     /// newest entry.
     asked: Option<String>,
+    /// The newest error is of the last message the user sent, so it says that `/retry` sends it again. Forgotten with the
+    /// next message or error.
+    resend: bool,
     /// The rows of the entries as the last frames laid them out (`Laid`).
     laid: RefCell<Laid>,
 }
@@ -300,6 +304,8 @@ struct Place {
     card: Card,
     /// The answer that is arriving now (`Log::draft`), not a step that already closed.
     draft: bool,
+    /// The error whose message `/retry` sends again (`Log::resend`).
+    resend: bool,
 }
 
 #[derive(Debug)]
@@ -493,6 +499,13 @@ impl Log {
     pub(super) fn clear(&mut self) {
         self.entries.clear();
         self.draft = None;
+        self.resend = false;
+    }
+
+    /// The error of the last message the user sent: it says how to send it again.
+    pub(super) fn push_resendable(&mut self, why: String) {
+        self.push(Entry::Error(why));
+        self.resend = true;
     }
 
     /// Appends `entry` with its text sanitized, dropping the oldest beyond `MAX_ENTRIES`.
@@ -501,6 +514,7 @@ impl Log {
     }
 
     fn push_bounded(&mut self, entry: Entry, max_chars: usize) {
+        if matches!(entry, Entry::User(_) | Entry::Error(_)) { self.resend = false; }
         let clean = |s: String| last::sanitize_bounded(&s, max_chars);
         let entry = match entry {
             Entry::User(t) => Entry::User(last::sanitize_head(&t, max_chars)),
@@ -1303,14 +1317,48 @@ fn confirm_lines(title: &str, what: &str, danger: &[String], parts: &[ConfirmPar
     if !danger.is_empty() {
         lines.push(Line::from(vec![margin(), Span::styled(HAZARD.repeat(inner), Style::new().fg(theme::mix(NIGHT, accent, if over { 0.35 } else { 0.7 })).bg(bg))]));
     }
-    for row in rows {
-        let used: usize = 2 + row.iter().map(Span::width).sum::<usize>();
+    lines.extend(barred(rows, bar, on, inner));
+    lines
+}
+
+/// The rows of a card: each behind `bar` and padded in `on` to `inner` cells, so the card is one block.
+fn barred(rows: Vec<Vec<Span<'static>>>, bar: Span<'static>, on: Style, inner: usize) -> impl Iterator<Item = Line<'static>> {
+    rows.into_iter().map(move |row| {
+        let used: usize = bar.width() + row.iter().map(Span::width).sum::<usize>();
         let mut spans = vec![margin(), bar.clone()];
         spans.extend(row);
         spans.push(Span::styled(" ".repeat(inner.saturating_sub(used)), on));
-        lines.push(Line::from(spans));
+        Line::from(spans)
+    })
+}
+
+/// How an error says the message it belongs to is sent again: the command, then the words after it.
+const RETRY_COMMAND: &str = "/retry";
+const RETRY_WORDS: &str = " lo envía otra vez";
+
+/// An error: a card behind a ruby bar, its first line loud and the rest of it plain words under that line
+/// (chat-design-proposals, proposal 9). With `resend`, its last row says which command sends the message again; nothing
+/// ever sends it by itself. Its tint is the quiet one, so it is not taken for a dangerous question.
+fn error_lines(text: &str, inner: usize, resend: bool) -> Vec<Line<'static>> {
+    let on = Style::new().fg(TEXT).bg(theme::mix(NIGHT, theme::RUBY, 0.07));
+    let loud = on.fg(theme::RUBY).add_modifier(Modifier::BOLD);
+    let room = inner.saturating_sub(2 + INDENT + 1).max(1);
+    let (first, rest) = text.split_once('\n').unwrap_or((text, ""));
+    let mut rows: Vec<Vec<Span<'static>>> = last::wrap(first, room).into_iter().enumerate()
+        .map(|(i, row)| vec![Span::styled(format!("{}{row}", if i == 0 { "✕ " } else { "  " }), loud)]).collect();
+    if rows.is_empty() { rows.push(vec![Span::styled("✕", loud)]); }
+    rows.extend(last::wrap(rest, room).into_iter().map(|row| vec![Span::styled(format!("  {row}"), on)]));
+    if resend && cells(RETRY_COMMAND) + cells(RETRY_WORDS) <= room {
+        rows.push(vec![Span::styled("  ", on), Span::styled(RETRY_COMMAND, on.fg(theme::CYAN)), Span::styled(RETRY_WORDS, on.fg(theme::NEUTRAL))]);
     }
-    lines
+    barred(rows, Span::styled("▌ ", on.fg(theme::RUBY)), on, inner).collect()
+}
+
+/// A notice: quiet words hanging behind a `·`, so it does not read as loose prose.
+fn notice_lines(text: &str, inner: usize) -> Vec<Line<'static>> {
+    let quiet = base().fg(MUTED);
+    last::wrap(text, inner.saturating_sub(INDENT).max(1)).into_iter().enumerate()
+        .map(|(i, row)| Line::from(vec![margin(), Span::styled(if i == 0 { "· " } else { "  " }, quiet), Span::styled(row, quiet)])).collect()
 }
 
 /// The parts of a card as rows `room` cells wide, on the card's own style `on` (an empty row is a blank one). An action
@@ -1383,14 +1431,7 @@ fn done_lines(who: &str, project: &str, unchanged: Option<&str>, inner: usize) -
         let detail = format!("la misión sigue en {base}: sin commits ni diff, nada que revisar ni integrar");
         rows.extend(last::wrap(&detail, room).into_iter().map(|l| vec![Span::styled(l, on.fg(theme::NEUTRAL))]));
     }
-    let bar = Span::styled("▌ ", Style::new().fg(accent).bg(bg));
-    rows.into_iter().map(|row| {
-        let used: usize = 2 + row.iter().map(Span::width).sum::<usize>();
-        let mut spans = vec![margin(), bar.clone()];
-        spans.extend(row);
-        spans.push(Span::styled(" ".repeat(inner.saturating_sub(used)), on));
-        Line::from(spans)
-    }).collect()
+    barred(rows, Span::styled("▌ ", on.fg(accent)), on, inner).collect()
 }
 
 /// What the card of a launch choice is called on its upper edge, and what its lower edge says is still to do.
@@ -1567,10 +1608,10 @@ fn entry_lines(entry: &Entry, width: usize, place: Place, hits: &mut Vec<selecto
             lines
         }
         Entry::Confirm { title, what, danger, parts, answered } => confirm_lines(title, what, danger, parts, inner, place.card, *answered, hits),
-        Entry::Notice(text) => last::wrap(text, inner).into_iter().map(|l| Line::from(vec![margin(), Span::styled(l, muted)])).collect(),
+        Entry::Notice(text) => notice_lines(text, inner),
         Entry::Done { who, project, unchanged } => done_lines(who, project, unchanged.as_deref(), inner),
         Entry::Paused { who, project, what } => paused_lines(who, project, what, inner),
-        Entry::Error(text) => last::wrap(&format!("✕ {text}"), inner).into_iter().map(|l| Line::from(vec![margin(), Span::styled(l, base().fg(theme::RUBY))])).collect(),
+        Entry::Error(text) => error_lines(text, inner, place.resend),
         Entry::Output { title, body } | Entry::Integrator { title, body, .. } => {
             // A head in AETHER's colour, then the lines as they came, indented under it.
             let mut lines: Vec<Line<'static>> = last::wrap(&format!("▸ {title}"), inner).into_iter()
@@ -1599,12 +1640,14 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, mut spots: Option<
     let mut newer: Option<&Entry> = None;
     // Only the newest card can still be open (one question at a time, S14); the ones before it were answered or replaced.
     let open_card = log.entries.iter().rposition(|e| matches!(e, Entry::Confirm { .. }));
+    let newest_error = log.entries.iter().rposition(|e| matches!(e, Entry::Error(_)));
     let mut laid = log.laid.borrow_mut();
     laid.begin();
     // Whether the walk reached the oldest entry: then every entry of the log was asked for.
     let mut whole = true;
     for (index, entry) in log.entries.iter().enumerate().rev() {
         let place = Place {
+            resend: log.resend && Some(index) == newest_error,
             card: if Some(index) == open_card { log.card } else { Card::Closed },
             draft: log.draft.is_some() && index + 1 == log.entries.len() && matches!(entry, Entry::Aether { is_final: false, .. }),
         };

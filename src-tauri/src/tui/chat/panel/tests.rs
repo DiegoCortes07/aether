@@ -994,6 +994,45 @@ fn all_rail(panel: &Panel) -> String {
     rail_rows(100, 30, panel).0.iter().map(|r| text_of(r)).collect::<Vec<_>>().join("\n")
 }
 
+/// chat-design-proposals, proposal 9: the error of a message says how to send it again; that of a command, of an answer
+/// to a question or of an older message does not, because `/retry` would send something else.
+#[test]
+fn only_the_error_of_the_last_message_offers_to_send_it_again() {
+    const HINT: &str = "/retry lo envía otra vez";
+    let (fake, tx, mut panel) = fixture(vec![], false);
+    let fail = |panel: &mut Panel, why: &str| {
+        fake.release.send(Err(why.into())).unwrap();
+        wait_idle(panel);
+    };
+    panel.submit("¿qué hay?");
+    fail(&mut panel, "sin red");
+    let all = all_rail(&panel);
+    assert!(all.contains("▌ ✕ sin red") && all.matches(HINT).count() == 1, "{all}");
+    assert_eq!(said(&fake), ["¿qué hay?"], "it only says so: nothing is sent by itself");
+    // The next message: the older error no longer offers what would now send another thing, and a second one does.
+    panel.submit("otra cosa");
+    assert!(!all_rail(&panel).contains(HINT), "{}", all_rail(&panel));
+    fail(&mut panel, "sigue sin red");
+    let all = all_rail(&panel);
+    assert!(all.matches(HINT).count() == 1 && all.find("sigue sin red").unwrap() < all.find(HINT).unwrap(), "{all}");
+    // A command that fails: `/retry` would send the message before it.
+    panel.submit("una más");
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    assert!(panel.start(panel.engine.clone().unwrap(), STATE_COMMAND, |_| Err("no existe esa misión".into())));
+    wait_idle(&mut panel);
+    let all = all_rail(&panel);
+    assert!(all.contains("✕ no existe esa misión") && !all.contains(HINT), "{all}");
+    // An answer to a question is no message.
+    ask(&fake, &tx, &[], crate::collector::now_ms() + 60_000);
+    panel.poll();
+    panel.submit("sí");
+    *fake.question.lock().unwrap() = None;
+    fail(&mut panel, "no pude crearlo");
+    let all = all_rail(&panel);
+    assert!(all.contains("✕ no pude crearlo") && !all.contains(HINT), "{all}");
+}
+
 /// Where the half blocks of the figure are inside the panel, as (column, row) offsets; nothing else draws one.
 fn figure_cells(rows: &[Row]) -> Vec<(usize, usize)> {
     rows.iter().enumerate().flat_map(|(y, row)| row.iter().enumerate().filter(|(_, c)| matches!(c.symbol(), "▀" | "▄")).map(move |(x, _)| (x, y))).collect()

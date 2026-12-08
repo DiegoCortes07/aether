@@ -402,9 +402,36 @@ fn errors_and_notices_read_plainly() {
     log.push(Entry::Notice(assistant::UNAVAILABLE.into()));
     let lines = rows(&log, 200, 5);
     let text = plain(&lines);
-    assert_eq!(text[0].trim(), "✕ sin red");
+    assert_eq!(text[0].trim(), "▌ ✕ sin red");
     assert!(lines[0].spans.iter().any(|s| s.style.fg == Some(theme::RUBY) && s.content.contains("sin red")));
-    assert_eq!(text[2].trim(), assistant::UNAVAILABLE);
+    assert_eq!(text[2].trim(), format!("· {}", assistant::UNAVAILABLE));
+}
+
+/// chat-design-proposals, proposal 9: what failed first and loud, the rest readable under it, and a notice behind a mark
+/// so it does not read as loose prose.
+#[test]
+fn an_error_is_a_card_whose_first_line_is_loud_and_whose_rest_is_plain_and_a_notice_hangs_behind_its_mark() {
+    let mut log = Log::default();
+    log.push(Entry::Error("El proveedor no respondió a tiempo\nSe agotaron 120 s de espera y la conexión se cerró".into()));
+    log.push(Entry::Notice("respondió claude; codex falló: sin cuota hasta mañana".into()));
+    let lines = rows(&log, 44, 20);
+    let text: Vec<String> = plain(&lines).iter().map(|row| row.trim_end().to_owned()).collect();
+    assert_eq!(text, [
+        " ▌ ✕ El proveedor no respondió a tiempo",
+        " ▌   Se agotaron 120 s de espera y la",
+        " ▌   conexión se cerró",
+        "",
+        " · respondió claude; codex falló: sin cuota",
+        "   hasta mañana",
+    ]);
+    let ground = theme::mix(NIGHT, theme::RUBY, 0.07);
+    for row in &lines[..3] {
+        assert_eq!((row.spans[1].content.as_ref(), row.spans[1].style), ("▌ ", Style::new().fg(theme::RUBY).bg(ground)));
+        assert!(row.width() == 43 && row.spans[1..].iter().all(|s| s.style.bg == Some(ground)), "one block: {row:?}");
+    }
+    assert!(lines[0].spans[2].style.fg == Some(theme::RUBY) && lines[0].spans[2].style.add_modifier.contains(Modifier::BOLD));
+    assert!(lines[1].spans[2..].iter().all(|s| s.style.fg == Some(TEXT) && s.style.add_modifier.is_empty()), "{:?}", lines[1]);
+    assert!(lines[4].spans.iter().all(|s| s.style.add_modifier.is_empty()) && lines[4].spans.last().unwrap().style.fg == Some(MUTED));
 }
 
 // ---------- T18a (S25): the provider's JSON never reaches the screen ----------
