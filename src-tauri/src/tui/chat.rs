@@ -609,19 +609,24 @@ impl Log {
         self.push_clean(entry);
     }
 
-    /// A root session paused (`Entry::Paused`). While the newest entry is already the pause of that session its row is
-    /// rewritten: an agent that pauses again and again is one row that says what it waits for now, not a column of them.
+    /// A root session paused (`Entry::Paused`). Deduplicates per `(who, project)` across recent interleaved entries
+    /// (not only the immediately preceding row): identical repeated pauses are suppressed, and a changed wait state
+    /// replaces the earlier pause row instead of stacking duplicates.
     pub(super) fn note_paused(&mut self, who: &str, project: &str, what: &str) {
-        self.push(Entry::Paused { who: who.to_owned(), project: project.to_owned(), what: what.to_owned() });
-        let newest = self.entries.len() - 1;
-        let Some(before) = newest.checked_sub(1) else { return };
-        let same = match (&self.entries[before], &self.entries[newest]) {
-            (Entry::Paused { who: a, project: b, .. }, Entry::Paused { who: c, project: d, .. }) => a == c && b == d,
-            _ => false,
-        };
-        if same {
-            self.entries.remove(before);
+        let clean = |s: &str| last::sanitize_bounded(s, last::MAX_CHARS).replace('\n', " ");
+        let (c_who, c_project, c_what) = (clean(who), clean(project), clean(what));
+        let start = self.entries.len().saturating_sub(24);
+        if let Some(pos) = (start..self.entries.len()).rev().find(|&i| {
+            matches!(&self.entries[i], Entry::Paused { who: a, project: b, .. } if a == &c_who && b == &c_project)
+        }) {
+            if let Entry::Paused { what: prev_what, .. } = &self.entries[pos] {
+                if prev_what == &c_what {
+                    return;
+                }
+            }
+            self.entries.remove(pos);
         }
+        self.push_clean(Entry::Paused { who: c_who, project: c_project, what: c_what });
     }
 
     fn push_background(&mut self, entry: Entry) {

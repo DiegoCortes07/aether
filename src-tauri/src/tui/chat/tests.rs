@@ -1619,3 +1619,22 @@ fn a_data_part_keeps_every_space_across_a_wrap() {
     let text: String = rows.iter().flatten().map(|s| s.content.to_string()).collect();
     assert!(text.matches(' ').count() >= 3 || text.contains("ab   cd"), "{text:?}");
 }
+
+#[test]
+fn note_paused_deduplicates_across_interleaved_agents_and_updates_when_wait_changes() {
+    let mut log = Log::default();
+    log.note_paused("agy", "pruebas-visuales-live", "espera 1 subagente");
+    log.note_paused("claude", "riel-izquierdo-cristalino", "espera 4 procesos en segundo plano");
+    // Same agy pause repeated after another agent's pause must be suppressed, not stacked.
+    log.note_paused("agy", "pruebas-visuales-live", "espera 1 subagente");
+    // Changed claude pause replaces its earlier row instead of keeping both.
+    log.note_paused("claude", "riel-izquierdo-cristalino", "espera 1 proceso en segundo plano");
+    let paused: Vec<(&str, &str, &str)> = log.entries().filter_map(|e| match e {
+        Entry::Paused { who, project, what } => Some((who.as_str(), project.as_str(), what.as_str())),
+        _ => None,
+    }).collect();
+    assert_eq!(paused, vec![
+        ("agy", "pruebas-visuales-live", "espera 1 subagente"),
+        ("claude", "riel-izquierdo-cristalino", "espera 1 proceso en segundo plano"),
+    ]);
+}
