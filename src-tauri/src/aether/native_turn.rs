@@ -32,6 +32,42 @@ const NATIVE_DATA_LINE: &str = "[0] Before your first step Radar already read wh
 pub(crate) const OFFER_OPTIONS: &str = "offer_options";
 pub(crate) const PROPOSE_TASKS: &str = "propose_tasks";
 
+/// Whether `name` is an effect-free presentation tool (`offer_options` / `propose_tasks`), with or without the
+/// `mcp__aether__` server prefix. Text emitted in the same assistant turn as ONLY these tools is part of the
+/// user-facing answer, not an intermediate tool-search note.
+pub(crate) fn is_presentation_tool(name: &str) -> bool {
+    let bare = name.strip_prefix("mcp__aether__").unwrap_or(name);
+    matches!(bare, OFFER_OPTIONS | PROPOSE_TASKS)
+}
+
+/// Combines substantive assistant text emitted alongside `offer_options`/`propose_tasks` (`preserved`) with the
+/// final post-tool assistant message (`final_text`), so a short wrap-up like «Tienes las tres opciones debajo»
+/// never discards the real answer the model wrote right before calling `offer_options`.
+pub(crate) fn merge_presentation_answer(preserved: &str, final_text: &str) -> String {
+    let prev = preserved.trim();
+    let last = final_text.trim();
+    if prev.is_empty() { return last.to_owned(); }
+    if last.is_empty() { return prev.to_owned(); }
+    if last.contains(prev) { return last.to_owned(); }
+    if prev.contains(last) { return prev.to_owned(); }
+    if looks_like_options_pointer(last) {
+        return prev.to_owned();
+    }
+    format!("{prev}\n\n{last}")
+}
+
+fn looks_like_options_pointer(text: &str) -> bool {
+    if text.chars().count() > 280 { return false; }
+    let lower = text.to_lowercase();
+    const POINTERS: &[&str] = &[
+        "ya te lo expliqué", "ya te lo explique", "expliqué arriba", "explique arriba",
+        "tienes las", "elige una de las", "elige una opción", "elige una opcion",
+        "dime cuál de las", "dime cual de las", "opciones debajo", "opciones de abajo",
+        "opciones abajo", "para continuar", "quedan pendientes",
+    ];
+    POINTERS.iter().any(|p| lower.contains(p))
+}
+
 /// What the model reads when its call made the engine ask the user (S3): never the card's arguments, never a phrase.
 const ASKED_RESULT: &str = "Se preguntó al usuario y está esperando su respuesta. La respuesta es del usuario, no de ti: no la supongas ni la pidas por tu cuenta. Termina tu turno ahora, sin llamar a ninguna otra herramienta ni escribir nada más.";
 /// What the model reads for a call it makes after the user stopped the turn.
@@ -193,7 +229,7 @@ impl TurnTools {
         vec![
             json!({
                 "name": OFFER_OPTIONS,
-                "description": format!("Ofrece al usuario hasta {} alternativas cortas (máximo {} caracteres cada una, la que recomiendas primero) como botones junto a tu respuesta final. No hace nada por sí sola: se muestran cuando terminas de responder. Nunca ofrezcas un «sí» ni una confirmación: eso lo escribe el usuario.", protocol::MAX_OPTIONS, protocol::OPTION_CHARS),
+                "description": format!("Ofrece al usuario hasta {} alternativas cortas (máximo {} caracteres cada una, la que recomiendas primero) como botones junto a tu respuesta final. Úsala SOLO cuando exista una decisión genuina entre caminos distintos que deba tomar el usuario: NUNCA en lugar de responder una pregunta, resumen, auditoría o explicación. Escribe siempre tu respuesta completa en tu mensaje final (después de llamar a esta herramienta) y nunca respondas solo «elige una opción» ni «ya te lo expliqué arriba». Nunca ofrezcas un «sí» ni una confirmación: eso lo escribe el usuario.", protocol::MAX_OPTIONS, protocol::OPTION_CHARS),
                 "inputSchema": {
                     "type": "object",
                     "properties": {"options": {"type": "array", "items": {"type": "string", "maxLength": protocol::OPTION_CHARS}, "maxItems": protocol::MAX_OPTIONS, "description": "Las alternativas, la recomendada primero"}},
@@ -254,7 +290,7 @@ impl TurnTools {
         if options.is_empty() {
             return (format!("{OFFER_OPTIONS}: ninguna opción sirve (vacías, o un «sí»/confirmación que solo escribe el usuario); no se ofreció nada"), true);
         }
-        let text = format!("Opciones registradas ({}): se mostrarán junto a tu respuesta final.", options.len());
+        let text = format!("Opciones registradas ({}): se mostrarán como botones debajo de tu respuesta final. Escribe ahora tu respuesta completa al usuario (nunca respondas solo «elige una opción» ni «ya te lo expliqué arriba»).", options.len());
         *self.options.lock().unwrap_or_else(|e| e.into_inner()) = options;
         (text, false)
     }
@@ -454,7 +490,12 @@ impl Aether {
                 self.state("hablando");
                 self.publish_turn_say(text.clone(), true, input.save_transcript);
                 // What the answer leaves to the user to choose, right after the words it belongs to (chat-decision-selector S1b).
-                if !options.is_empty() { self.emit(AetherEvent::Options { options }); }
+                if !options.is_empty() {
+                    self.record_offered_options(&options);
+                    self.emit(AetherEvent::Options { options });
+                } else {
+                    self.clear_offered_options();
+                }
                 Ok(text)
             }
             Err(_) if ran_out && !sources.is_empty() => Ok(finish(&self.stopped(&sources, false, false, "Me quedé sin tiempo antes de concluir.", "tiempo agotado"))),

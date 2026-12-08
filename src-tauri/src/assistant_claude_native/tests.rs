@@ -586,3 +586,29 @@ fn live_claude_native_with_the_full_tool_list_offers_only_aether_tools_and_no_to
     assert_eq!(listed.len(), tools.len(), "every engine tool is offered to the model, none deferred");
     result.unwrap_or_else(|e| panic!("{} {}", e.code, e.message));
 }
+
+#[test]
+fn preserves_substantive_answer_written_alongside_offer_options_when_final_turn_is_a_pointer() {
+    let mut s = started();
+    let full_summary = "Resumen de los 3 agentes:\n1. Riel cristalino: 4 commits, 11 tests fallidos.\n2. /live visual: estudio de 258 líneas.\n3. Acciones globales: 5 commits.";
+    // Earlier progress note before a real tool call must NOT be preserved.
+    let progress = line(json!({"type": "assistant", "message": {"id": "m0", "role": "assistant", "content": [
+        {"type": "text", "text": "Revisando el estado de git..."},
+        {"type": "tool_use", "id": "t0", "name": "mcp__aether__echo", "input": {}}
+    ]}}));
+    assert!(matches!(s.feed(&progress), Event::Ignore));
+    // Substantive answer emitted in the same assistant message as offer_options (split across two JSON lines).
+    let ans_text = line(json!({"type": "assistant", "message": {"id": "m1", "role": "assistant", "content": [
+        {"type": "text", "text": full_summary}
+    ]}}));
+    let ans_tool = line(json!({"type": "assistant", "message": {"id": "m1", "role": "assistant", "content": [
+        {"type": "tool_use", "id": "t1", "name": "mcp__aether__offer_options", "input": {"options": ["A", "B", "C"]}}
+    ]}}));
+    assert!(matches!(s.feed(&ans_text), Event::Ignore));
+    assert!(matches!(s.feed(&ans_tool), Event::Ignore));
+    // Post-tool wrap-up only points at the options.
+    let res = result(json!({"result": "Tienes las tres opciones debajo para continuar."}));
+    let Event::Done(answer) = s.feed(&res) else { panic!("expected Done") };
+    assert!(answer.text.contains("Resumen de los 3 agentes"), "lost full answer: {}", answer.text);
+    assert!(!answer.text.contains("Revisando el estado de git"), "must not keep pre-tool progress note: {}", answer.text);
+}

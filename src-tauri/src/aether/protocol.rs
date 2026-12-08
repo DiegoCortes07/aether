@@ -1088,6 +1088,46 @@ pub fn parse_answer(text: &str) -> Answer {
     if YES.contains(&cleaned.as_str()) { Answer::Yes } else if NO.contains(&cleaned.as_str()) { Answer::No } else { Answer::Other }
 }
 
+/// Resolves which offered option (0-based index) `text` selects: either an exact label match or a short,
+/// unambiguous ordinal reply in Spanish/English (e.g. «1», «la primera opción», «la segunda», «perdón, la primera opción»).
+pub fn resolve_option_choice(text: &str, labels: &[String]) -> Option<usize> {
+    if labels.is_empty() { return None; }
+    let trimmed = text.trim();
+    if let Some(pos) = labels.iter().position(|label| label == trimmed) {
+        return Some(pos);
+    }
+    if trimmed.chars().count() > 48 { return None; }
+    let folded: String = trimmed.to_lowercase().chars().map(|c| match c {
+        'á' | 'à' | 'ä' | 'â' => 'a',
+        'é' | 'è' | 'ë' | 'ê' => 'e',
+        'í' | 'ì' | 'ï' | 'î' => 'i',
+        'ó' | 'ò' | 'ö' | 'ô' => 'o',
+        'ú' | 'ù' | 'ü' | 'û' => 'u',
+        c if matches!(c, '¡' | '!' | '¿' | '?' | '.' | ',' | ';' | ':' | '"' | '\'' | '«' | '»' | '(' | ')') => ' ',
+        c => c,
+    }).collect();
+    let mut norm = folded.split_whitespace().collect::<Vec<_>>().join(" ");
+    // Strip at most two leading conversational fillers («perdón, mejor la primera opción»).
+    const PREFIXES: &[&str] = &[
+        "perdon ", "disculpa ", "mejor ", "prefiero ", "elige ", "elijo ", "quiero ", "dame ",
+        "vamos con ", "hagamos ", "usemos ", "usa ", "ir con ", "voy con ", "me quedo con ",
+    ];
+    for _ in 0..2 {
+        let Some(rest) = PREFIXES.iter().find_map(|p| norm.strip_prefix(p)) else { break };
+        norm = rest.to_owned();
+    }
+    let idx = match norm.as_str() {
+        "1" | "la 1" | "el 1" | "opcion 1" | "la opcion 1" | "primera" | "la primera" | "primero" | "el primero"
+        | "primera opcion" | "la primera opcion" | "opcion primera" | "first" | "first option" => 0,
+        "2" | "la 2" | "el 2" | "opcion 2" | "la opcion 2" | "segunda" | "la segunda" | "segundo" | "el segundo"
+        | "segunda opcion" | "la segunda opcion" | "opcion segunda" | "second" | "second option" => 1,
+        "3" | "la 3" | "el 3" | "opcion 3" | "la opcion 3" | "tercera" | "la tercera" | "tercero" | "el tercero"
+        | "tercera opcion" | "la tercera opcion" | "opcion tercera" | "third" | "third option" => 2,
+        _ => return None,
+    };
+    (idx < labels.len()).then_some(idx)
+}
+
 /// A reply that printed a native call (DSML markup, an `<invoke>` with its `<parameter>`s, a tool tag) AND holds a valid
 /// envelope that carries calls (T22: Claude wrote the markup again on the reminder retry, then «Perdón, corrijo el
 /// formato» and a fenced envelope): the same reply cut down to that envelope's calls, with no say, options or tasks.
@@ -1126,5 +1166,29 @@ fn without_markup_spans(text: &str) -> String {
             .map(|e| if close.starts_with("</\u{FF5C}") { out[e..].find('>').map_or(out.len(), |g| e + g + 1) } else { e })
             .unwrap_or(out.len());
         out.replace_range(at..end, " ");
+    }
+}
+
+#[cfg(test)]
+mod option_choice_tests {
+    use super::resolve_option_choice;
+
+    #[test]
+    fn resolves_exact_labels_and_spanish_ordinal_replies() {
+        let labels = vec![
+            "Lánzalo con Claude Code en lugar de Gentle Shell".to_owned(),
+            "Esperaré a cerrar terminales y te aviso".to_owned(),
+            "Muéstrame qué terminales tengo abiertas".to_owned(),
+        ];
+        assert_eq!(resolve_option_choice("Lánzalo con Claude Code en lugar de Gentle Shell", &labels), Some(0));
+        assert_eq!(resolve_option_choice("la segunda opción", &labels), Some(1));
+        assert_eq!(resolve_option_choice("perdón, la primera opción", &labels), Some(0));
+        assert_eq!(resolve_option_choice("opción 3", &labels), Some(2));
+        assert_eq!(resolve_option_choice("2", &labels), Some(1));
+        assert_eq!(resolve_option_choice("mejor la primera", &labels), Some(0));
+        assert_eq!(resolve_option_choice("iniciarlo en claude", &labels), None);
+        assert_eq!(resolve_option_choice("quiero que me resumas las 3 ramas y me digas que hizo la primera opcion", &labels), None);
+        // Out-of-range ordinal returns None.
+        assert_eq!(resolve_option_choice("la tercera opción", &labels[..2]), None);
     }
 }

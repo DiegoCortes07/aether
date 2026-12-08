@@ -68,6 +68,10 @@ pub(crate) struct Stream {
     emitted: bool,
     /// The last completed message.
     answer: Option<String>,
+    /// Substantive message emitted immediately before presentation-only calls (`offer_options`, `propose_tasks`).
+    preserved_text: String,
+    /// Whether a non-presentation tool ran since the last completed message.
+    non_presentation_after_msg: bool,
     /// An error item came by (Codex reports warnings this way, too).
     errored: bool,
     /// What came by, by type (tests report it; no text is kept).
@@ -78,7 +82,8 @@ pub(crate) struct Stream {
 impl Stream {
     pub(crate) fn new(max_turns: u32, requested: &str) -> Self {
         Self {
-            max_turns, requested: requested.to_owned(), calls: HashSet::new(), shown: HashMap::new(), emitted: false, answer: None, errored: false,
+            max_turns, requested: requested.to_owned(), calls: HashSet::new(), shown: HashMap::new(), emitted: false,
+            answer: None, preserved_text: String::new(), non_presentation_after_msg: false, errored: false,
             #[cfg(test)]
             seen: Vec::new(),
         }
@@ -121,7 +126,10 @@ impl Stream {
     /// Text is shown once: what a message has more than what was shown of it. A text that does not extend what was shown is not shown.
     fn message(&mut self, completed: bool, item: &Value) -> Event {
         let text = item["text"].as_str().unwrap_or("");
-        if completed { self.answer = Some(text.to_owned()); }
+        if completed {
+            self.answer = Some(text.to_owned());
+            self.non_presentation_after_msg = false;
+        }
         let before = self.shown.entry(item["id"].as_str().unwrap_or("").to_owned()).or_default();
         let new = match text.strip_prefix(before.as_str()) { Some(new) if !new.is_empty() => new.to_owned(), _ => return Event::Ignore };
         let separator = if before.is_empty() && self.emitted { "\n\n" } else { "" };
@@ -137,11 +145,23 @@ impl Stream {
         if self.calls.len() as u64 > u64::from(self.max_turns) * CALLS_PER_TURN {
             return Event::Fail(AssistantError::new("max_turns", "Codex llegó al límite de pasos de la consulta"));
         }
+        let tool = item["tool"].as_str().unwrap_or("");
+        if crate::aether::native_turn::is_presentation_tool(tool) {
+            if !self.non_presentation_after_msg {
+                if let Some(prev) = self.answer.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    self.preserved_text = prev.to_owned();
+                }
+            }
+        } else {
+            self.non_presentation_after_msg = true;
+            self.preserved_text.clear();
+        }
         Event::Ignore
     }
 
     fn completed(&self, usage: &Value) -> Event {
-        let text = self.answer.as_deref().unwrap_or("").trim().to_owned();
+        let raw = self.answer.as_deref().unwrap_or("").trim();
+        let text = crate::aether::native_turn::merge_presentation_answer(&self.preserved_text, raw);
         // A warning is not a failed turn; an error with no answer is still the error, never an empty reply.
         if text.is_empty() {
             return Event::Fail(if self.errored { provider("Codex informó un error") } else { AssistantError::new("invalid_response", "Codex terminó sin dar una respuesta") });

@@ -331,6 +331,7 @@ impl NativeRunner for ApiNativeRunner {
         let mut bridge = Bridge::open(&req.mcp_config, deadline.saturating_duration_since(Instant::now()))?;
         let mut messages = vec![json!({"role": "user", "content": req.prompt})];
         let (mut total, mut reported, mut tool_turns) = (Usage::default(), None, 0u32);
+        let mut preserved_text = String::new();
         loop {
             check()?;
             // Listed again for every request: a plan-mode toggle changes what the model may see (S2).
@@ -343,10 +344,17 @@ impl NativeRunner for ApiNativeRunner {
             self.report_call(model, &reply.usage);
             if reply.calls.is_empty() {
                 total.elapsed_ms = Some(started.elapsed().as_millis() as u64);
-                return Ok(NativeAnswer { text: reply.text.trim().to_owned(), model: reported.unwrap_or_else(|| model.to_owned()), usage: Some(total) });
+                let text = crate::aether::native_turn::merge_presentation_answer(&preserved_text, &reply.text);
+                return Ok(NativeAnswer { text, model: reported.unwrap_or_else(|| model.to_owned()), usage: Some(total) });
             }
             // Nothing is called unless every call names a tool the bridge listed.
             if reply.calls.iter().any(|call| !names.contains(&call.name)) { return Err(wire.fail("tool_use")); }
+            if reply.calls.iter().all(|call| crate::aether::native_turn::is_presentation_tool(&call.name)) {
+                let text = reply.text.trim();
+                if !text.is_empty() { preserved_text = text.to_owned(); }
+            } else {
+                preserved_text.clear();
+            }
             tool_turns += 1;
             if tool_turns > req.max_turns { return Err(AssistantError::new("max_turns", "El modelo llegó al límite de pasos de la consulta")); }
             messages.push(reply.assistant);

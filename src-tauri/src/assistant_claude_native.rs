@@ -63,6 +63,13 @@ pub(crate) struct Stream {
     turns: HashSet<String>,
     /// Tool-calling messages that carry no id: each one counts.
     anonymous: u32,
+    /// Current assistant message being assembled across split stream-json lines (same `message.id`).
+    current_msg_id: Option<String>,
+    current_text: String,
+    current_tools: Vec<String>,
+    /// Substantive text emitted alongside presentation-only tools (`offer_options`, `propose_tasks`),
+    /// preserved if the post-tool follow-up only points at the options.
+    preserved_text: String,
     /// What came by, by type (tests report it; no text is kept).
     #[cfg(test)]
     pub(crate) seen: Vec<String>,
@@ -72,6 +79,7 @@ impl Stream {
     pub(crate) fn new(max_turns: u32, requested: &str) -> Self {
         Self {
             max_turns, requested: requested.to_owned(), checked: false, turns: HashSet::new(), anonymous: 0,
+            current_msg_id: None, current_text: String::new(), current_tools: Vec::new(), preserved_text: String::new(),
             #[cfg(test)]
             seen: Vec::new(),
         }
@@ -123,14 +131,49 @@ impl Stream {
         Event::Ignore
     }
 
+    fn flush_current_message(&mut self) {
+        if !self.current_tools.is_empty() {
+            if self.current_tools.iter().all(|name| crate::aether::native_turn::is_presentation_tool(name)) {
+                let text = self.current_text.trim();
+                if !text.is_empty() {
+                    self.preserved_text = text.to_owned();
+                }
+            } else {
+                self.preserved_text.clear();
+            }
+        }
+        self.current_msg_id = None;
+        self.current_text.clear();
+        self.current_tools.clear();
+    }
+
     fn assistant(&mut self, message: &Value) -> Event {
         let prefix = Self::prefix();
         let blocks: Vec<&Value> = message["content"].as_array().into_iter().flatten().collect();
         // The same blocks the one-shot `assistant_claude::parse_output` refuses: a tool result or a server-side tool is not ours.
         if blocks.iter().any(|b| matches!(b["type"].as_str(), Some("tool_result" | "server_tool_use"))) { return Event::Fail(tool_use()); }
+        let msg_id = message["id"].as_str().map(str::to_owned);
+        let same_message = msg_id.is_some() && msg_id == self.current_msg_id;
+        if !same_message {
+            self.flush_current_message();
+            self.current_msg_id = msg_id;
+        }
+        for block in &blocks {
+            if block["type"] == "text" {
+                if let Some(t) = block["text"].as_str() {
+                    if !self.current_text.is_empty() && !t.is_empty() { self.current_text.push('\n'); }
+                    self.current_text.push_str(t);
+                }
+            }
+        }
         let calls: Vec<&&Value> = blocks.iter().filter(|b| b["type"] == "tool_use").collect();
         if calls.is_empty() { return Event::Ignore; }
         if !calls.iter().all(|b| b["name"].as_str().is_some_and(|name| name.starts_with(&prefix))) { return Event::Fail(tool_use()); }
+        for b in &calls {
+            if let Some(name) = b["name"].as_str() {
+                self.current_tools.push(name.to_owned());
+            }
+        }
         // The CLI may write one API message as several lines (one per content block): the message id makes them one turn.
         match message["id"].as_str() {
             Some(id) => { self.turns.insert(id.to_owned()); }
@@ -142,7 +185,8 @@ impl Stream {
         Event::Ignore
     }
 
-    fn result(&self, result: &Value) -> Event {
+    fn result(&mut self, result: &Value) -> Event {
+        self.flush_current_message();
         // Provider diagnostics can carry private text: only the fixed wording of `provider_error` ever leaves.
         if result["is_error"].as_bool() != Some(false) || result["subtype"].as_str() != Some("success") {
             return Event::Fail(provider_error(result["result"].as_str().unwrap_or("")));
@@ -157,7 +201,8 @@ impl Stream {
             Some(m) if m.len() == 1 => m.keys().next().cloned().unwrap_or_else(|| self.requested.clone()),
             _ => self.requested.clone(),
         };
-        let text = result["result"].as_str().unwrap_or("").trim().to_owned();
+        let raw = result["result"].as_str().unwrap_or("").trim();
+        let text = crate::aether::native_turn::merge_presentation_answer(&self.preserved_text, raw);
         Event::Done(NativeAnswer { text, model, usage: parse_usage(&result["usage"]) })
     }
 }
