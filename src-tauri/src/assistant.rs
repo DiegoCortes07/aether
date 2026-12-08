@@ -11,6 +11,7 @@ pub mod engine;
 pub mod models;
 pub mod usage;
 pub mod pricing;
+pub(crate) mod discovery;
 pub(crate) mod registry;
 pub(crate) mod api;
 pub(crate) mod availability;
