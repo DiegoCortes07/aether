@@ -3734,3 +3734,18 @@ fn s2_content_and_final_events_survive_a_progress_flood_in_order() {
     let said: Vec<_> = panel.log().entries().skip(before).filter_map(|e| if let Entry::Aether { text, .. } = e { Some(text.clone()) } else { None }).collect();
     assert_eq!(said, ["parte 0", "parte 1000", "parte 2000", "parte 3000", "fin"]);
 }
+
+#[test]
+fn registry_pins_provider_accepts_every_engine_name_trimmed_and_lowercased_and_refuses_the_rest() {
+    let usage = format!("Uso: {}", crate::tui::commands::PROVIDER_USAGE);
+    for name in ["auto", "claude", "openai", "deepseek", "agy", "anthropic-api", "openai-api", " Claude ", "AUTO", "OpenAI-API"] {
+        let (_dir, _db, mut panel) = real_panel();
+        assert!(panel.set_provider(name), "{name}");
+        assert_ne!(panel.note().unwrap(), usage, "{name}");
+    }
+    for name in ["", "codex", "opencode", "anthropic", "openai-apix", "gpt", "x"] {
+        let (_dir, _db, mut panel) = real_panel();
+        assert!(!panel.set_provider(name), "{name:?}");
+        assert_eq!(panel.note().unwrap(), usage, "{name:?}");
+    }
+}

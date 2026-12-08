@@ -1355,7 +1355,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     fn choose_provider(&self, name: &str) -> Result<String, String> {
         let name = name.trim().to_ascii_lowercase();
         let api = crate::assistant::api::Engine::from_id(&name);
-        if api.is_none() && !matches!(name.as_str(), "deepseek" | "auto" | "agy" | "claude" | "openai") {
+        if crate::assistant::registry::get(&name).is_none() {
             return Err(format!("Uso: {}", commands::PROVIDER_USAGE));
         }
         let backend = self._backend.as_ref().ok_or_else(|| NO_PROVIDER_CHAT.to_owned())?;

@@ -408,7 +408,7 @@ impl EngineSnapshot {
         // tool results, forcing many extra round-trips during a session audit or the reading of a project. A name that is
         // no engine reaches no provider and keeps the configured default.
         let direct = self.direct_api.as_ref().is_some_and(|(api, _)| api.id() == engine);
-        if matches!(engine, "deepseek" | "agy" | "claude" | "openai") || direct { limits.input_bytes = limits.input_bytes.max(DEEPSEEK_INPUT_BYTES); }
+        if super::registry::get(engine).is_some_and(|e| e.large_context) || direct { limits.input_bytes = limits.input_bytes.max(DEEPSEEK_INPUT_BYTES); }
         #[cfg(test)]
         if self.test_input_cap > 0 { limits.input_bytes = limits.input_bytes.min(self.test_input_cap); }
         limits
@@ -564,6 +564,26 @@ mod tests {
                 Err((code, message)) => Err(AssistantError::new(code, message)),
             }
         }
+    }
+
+    #[test]
+    fn registry_pins_the_input_limit_of_an_engine_is_the_large_one_for_deepseek_and_the_clis_and_for_the_configured_direct_api() {
+        let agy = Fake::new("agy", vec![]);
+        let a = rig(&agy, None, "agy", false);
+        let mut snapshot = a.engine_snapshot();
+        let small = snapshot.limits.input_bytes;
+        assert!(small < DEEPSEEK_INPUT_BYTES);
+        let cases = |snapshot: &EngineSnapshot, large: &[&str]| {
+            for id in ["auto", "claude", "openai", "deepseek", "agy", "anthropic-api", "openai-api", "", "codex", "opencode", "AUTO", "Claude", "x"] {
+                let want = if large.contains(&id) { DEEPSEEK_INPUT_BYTES } else { small };
+                assert_eq!(snapshot.limits_for(id).input_bytes, want, "{id:?} with {large:?}");
+            }
+        };
+        cases(&snapshot, &["claude", "openai", "deepseek", "agy"]);
+        snapshot.direct_api = Some((api::Engine::Anthropic, None));
+        cases(&snapshot, &["claude", "openai", "deepseek", "agy", "anthropic-api"]);
+        snapshot.direct_api = Some((api::Engine::OpenAi, None));
+        cases(&snapshot, &["claude", "openai", "deepseek", "agy", "openai-api"]);
     }
 
     #[test]

@@ -24,8 +24,6 @@ pub(crate) enum Kind {
 pub(crate) struct EngineInfo {
     /// The name `/provider` takes and the settings store.
     pub id: &'static str,
-    /// Read by no production site yet: the engine wiring that will (`engine.rs`) waits for the native-default branch.
-    #[allow(dead_code)]
     pub kind: Kind,
     /// What the usage card and the quota panel call it.
     pub label: &'static str,
@@ -45,22 +43,28 @@ pub(crate) struct EngineInfo {
     pub spend_brand: &'static str,
     /// What the provider picker says before the row's state.
     pub transport: &'static str,
+    /// Whether a turn can be answered natively over the MCP bridge (its runner is built in `native_turn.rs`).
+    pub native: bool,
+    /// Whether the host counts the native turn's tool calls (one per `tools/call`): the runner stops the CLI past a budget of them.
+    pub counts_calls: bool,
+    /// Whether it serves a large-context model, so its input limit is raised whatever the configured one.
+    pub large_context: bool,
 }
 
 const CLI_SESSION: &str = "sesión CLI · ";
 const API_BILLED: &str = "cobro por clave API · ";
 
 const fn row(id: &'static str, kind: Kind, label: &'static str, models: Catalogue) -> EngineInfo {
-    EngineInfo { id, kind, label, models, prices: PriceList::None, key_env: None, key_aliases: &[], api: None, identity: id, spend_brand: id, transport: "" }
+    EngineInfo { id, kind, label, models, prices: PriceList::None, key_env: None, key_aliases: &[], api: None, identity: id, spend_brand: id, transport: "", native: false, counts_calls: false, large_context: false }
 }
 
 /// In the order `/setup` lists them.
 const ROWS: [EngineInfo; 7] = [
     row("auto", Kind::Auto, "auto", Catalogue::None),
-    EngineInfo { transport: CLI_SESSION, ..row("claude", Kind::Cli, "Claude", Catalogue::Claude) },
-    EngineInfo { transport: CLI_SESSION, ..row("openai", Kind::Cli, "Codex", Catalogue::Codex) },
-    EngineInfo { key_env: Some("DEEPSEEK_API_KEY"), key_aliases: &["deepseek"], ..row("deepseek", Kind::Api, "DeepSeek", Catalogue::Deepseek) },
-    row("agy", Kind::Cli, "AGY", Catalogue::Agy),
+    EngineInfo { transport: CLI_SESSION, native: true, large_context: true, ..row("claude", Kind::Cli, "Claude", Catalogue::Claude) },
+    EngineInfo { transport: CLI_SESSION, native: true, counts_calls: true, large_context: true, ..row("openai", Kind::Cli, "Codex", Catalogue::Codex) },
+    EngineInfo { key_env: Some("DEEPSEEK_API_KEY"), key_aliases: &["deepseek"], native: true, large_context: true, ..row("deepseek", Kind::Api, "DeepSeek", Catalogue::Deepseek) },
+    EngineInfo { native: true, counts_calls: true, large_context: true, ..row("agy", Kind::Cli, "AGY", Catalogue::Agy) },
     EngineInfo {
         prices: PriceList::Anthropic,
         key_env: Some("ANTHROPIC_API_KEY"),
@@ -69,6 +73,7 @@ const ROWS: [EngineInfo; 7] = [
         identity: "claude",
         spend_brand: "claude",
         transport: API_BILLED,
+        native: true,
         ..row("anthropic-api", Kind::Api, "Anthropic API", Catalogue::Claude)
     },
     EngineInfo {
@@ -79,6 +84,7 @@ const ROWS: [EngineInfo; 7] = [
         identity: "openai",
         spend_brand: "codex",
         transport: API_BILLED,
+        native: true,
         ..row("openai-api", Kind::Api, "OpenAI API", Catalogue::OpenAiApi)
     },
 ];

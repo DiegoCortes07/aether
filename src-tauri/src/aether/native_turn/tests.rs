@@ -1913,3 +1913,40 @@ fn the_brake_counts_one_session_whatever_source_prefix_or_alias_the_model_names_
     assert!(!out[3].0.contains("not run"), "the repeat did not use a page of the cap: {:?}", out[3]);
     assert_eq!(out[4], (skip_text(MAIN), false));
 }
+
+// ---- registry_pins: the per-engine lists of this module, as they were before they read the registry ----
+const ALL_IDS: [&str; 7] = ["auto", "claude", "openai", "deepseek", "agy", "anthropic-api", "openai-api"];
+const NOT_ENGINES: [&str; 7] = ["", "codex", "opencode", "AUTO", "Claude", "anthropic", "x"];
+
+#[test]
+fn registry_pins_native_covers_only_the_six_engines_with_native_tools() {
+    let fake = Arc::new(Fake::new(|_, _, _| answer("ok")));
+    let (r, _) = engine_rig("claude", every_id(&fake));
+    for id in ["claude", "openai", "agy", "anthropic-api", "openai-api", "deepseek"] { assert!(r.aether.native_covers(id), "{id}"); }
+    for id in ["auto"].into_iter().chain(NOT_ENGINES) { assert!(!r.aether.native_covers(id), "{id}"); }
+}
+
+#[test]
+fn registry_pins_the_host_counts_calls_only_for_codex_and_agy() {
+    let budget = NATIVE_MAX_TURNS as usize * crate::assistant_codex_native::CALLS_PER_TURN as usize;
+    for id in ["openai", "agy"] { assert_eq!(super::calls_budget(id), Some(budget), "{id}"); }
+    for id in ["auto", "claude", "deepseek", "anthropic-api", "openai-api"].into_iter().chain(NOT_ENGINES) { assert_eq!(super::calls_budget(id), None, "{id}"); }
+}
+
+#[test]
+fn registry_pins_the_usage_label_is_the_id_of_a_native_engine_and_unknown_for_anything_else() {
+    for id in ["claude", "openai", "agy", "anthropic-api", "openai-api", "deepseek"] { assert_eq!(super::engine_label(id), id); }
+    for id in ["auto"].into_iter().chain(NOT_ENGINES) { assert_eq!(super::engine_label(id), "unknown", "{id}"); }
+}
+
+#[test]
+fn registry_pins_only_the_cli_engines_carry_the_provider_that_counts_their_native_turn() {
+    for id in ALL_IDS.into_iter().filter(|id| *id != "auto") {
+        let fake = Arc::new(Fake::new(|_, _, _| answer("ok")));
+        let (r, _) = engine_rig(id, every_id(&fake));
+        let snapshot = r.aether.assistant.engine_snapshot();
+        let metered = r.aether.native_engine(&snapshot).map(|n| n.meter.is_some());
+        let expected = match id { "claude" | "openai" | "agy" => Some(true), "deepseek" | "anthropic-api" | "openai-api" => Some(false), _ => unreachable!() };
+        assert_eq!(metered, expected, "{id}");
+    }
+}

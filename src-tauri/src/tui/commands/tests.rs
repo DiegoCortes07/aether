@@ -299,3 +299,10 @@ fn native_command_is_removed_from_registry_autocomplete_and_docs() {
     let docs = include_str!("../../../../docs/aether-tui-commands.md");
     assert!(!docs.contains("/native"), "docs/aether-tui-commands.md must not list /native");
 }
+
+#[test]
+fn registry_pins_the_provider_help_names_every_engine_in_setup_order() {
+    assert_eq!(PROVIDER_USAGE, "/provider <motor>: auto | deepseek | agy | claude | openai | anthropic-api | openai-api");
+    for id in crate::assistant::registry::IDS { assert!(PROVIDER_USAGE.split(" | ").any(|w| w.ends_with(id)), "a new engine row is listed in the usage: {id}"); }
+    assert!(API_HELP.starts_with("anthropic-api y openai-api: facturación por clave API (no sesión CLI)."));
+}
