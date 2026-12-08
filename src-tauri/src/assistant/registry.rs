@@ -99,7 +99,6 @@ pub(crate) const fn compat_row(id: &'static str, label: &'static str, key_env: &
 
 /// A keyed OpenAI-compatible API on a fixed https endpoint: one row is one call of this macro (id, label, full chat-completions
 /// URL, credential-store account, key variable, model variable). `/key <id>` stores the key; the texts name the label.
-#[cfg_attr(not(test), allow(unused_macros))]
 macro_rules! compat_engine {
     ($id:literal, $label:literal, $endpoint:literal, $account:literal, $env:literal, $model_env:literal) => {
         $crate::assistant::registry::EngineInfo {
@@ -122,7 +121,7 @@ macro_rules! compat_engine {
 pub(crate) use compat_engine;
 
 /// In the order `/setup` lists them.
-const ROWS: [EngineInfo; 8] = [
+const ROWS: [EngineInfo; 9] = [
     row("auto", Kind::Auto, "auto", Catalogue::None),
     EngineInfo { transport: CLI_SESSION, native: true, large_context: true, ..row("claude", Kind::Cli, "Claude", Catalogue::Claude) },
     EngineInfo { transport: CLI_SESSION, native: true, counts_calls: true, large_context: true, ..row("openai", Kind::Cli, "Codex", Catalogue::Codex) },
@@ -164,6 +163,8 @@ const ROWS: [EngineInfo; 8] = [
         }),
         ..row("local", Kind::Api, "Local", Catalogue::Free)
     },
+    // OpenAI-compatible, keyed, unpriced, free-text model; explicit only, never `auto`. Adding the next one is one more line like this.
+    compat_engine!("openrouter", "OpenRouter", "https://openrouter.ai/api/v1/chat/completions", "openrouter-api-key", "OPENROUTER_API_KEY", "AETHER_OPENROUTER_MODEL"),
 ];
 
 pub(crate) static ENGINES: [EngineInfo; ROWS.len()] = ROWS;

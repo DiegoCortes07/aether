@@ -17,6 +17,18 @@ Save your API key in Windows Credential Manager (via `/key anthropic` or `/key o
 
 `local` is the one direct engine without a key, a price or a fallback: it talks to a server on your own machine (Ollama by default), never enters `auto`, never falls back to a cloud engine and records no spend. See [aether-local-engine.md](aether-local-engine.md).
 
+`openrouter` is a keyed OpenAI-compatible API: explicit only, never in `auto`, falls back like the other keyed APIs when the fallback is on, no transcripts, billed to your OpenRouter account and not priced by AETHER yet. See [aether-openrouter.md](aether-openrouter.md).
+
+### Adding another compatible API
+
+An API that speaks OpenAI Chat Completions (Groq, Kimi, Gemini's OpenAI endpoint…) is one line in `ROWS` of `src-tauri/src/assistant/registry.rs`, after `openrouter`:
+
+```rust
+compat_engine!("groq", "Groq", "https://api.groq.com/openai/v1/chat/completions", "groq-api-key", "GROQ_API_KEY", "AETHER_GROQ_MODEL"),
+```
+
+Then: raise the `ROWS` length; update the pins that list engine ids (`registry/tests.rs` `IDS` and the guidance lines, `engine.rs` capabilities order, `native_turn/tests.rs` `NATIVE_ENGINES`/`ALL_IDS`, `setup/tests.rs` menu count, `PROVIDER_USAGE` / `API_HELP` in `tui/commands.rs` and its test); add the row's tests in `assistant_compat/tests.rs` (bearer, exact body, no key, 401/402, `/key <id>` in `tui/keys.rs`, fallback) and an `#[ignore]` live test; add `docs/aether-<id>.md` and a row here and in `aether-tui-commands.md`. Fixed endpoints must be https and non-loopback (a test checks the table). Anthropic-style APIs need a different wire and are out of scope.
+
 `/model` and `/effort` select models and reasoning effort live from the verified Claude and OpenAI catalogs and persist your choice in AETHER's engine settings (applied on the next turn without restarting). Agent-launch catalogs are unchanged.
 
 - **Fallback:** If enabled, AETHER can fall back to ready DeepSeek or otherwise AGY and reports the hop. That target stays fixed throughout the turn; if it fails on a later step, AETHER does not switch again. It never substitutes Claude Code, Codex, or the other direct API. Disable fallback if you want the turn to go only to the selected provider.

@@ -2139,6 +2139,8 @@ mod registry_pins {
         registry::register_for_test(&ROW);
         assert_eq!(T::Compat("testcompat").label(), "TestCloud");
         assert_eq!(T::from_arg("local"), None, "the keyless row is never a /key target");
+        for arg in ["openrouter", "OpenRouter"] { assert_eq!(T::from_arg(arg), Some(T::Compat("openrouter")), "{arg}"); }
+        assert_eq!(T::Compat("openrouter").label(), "OpenRouter");
         assert_eq!((T::DeepSeek.label(), T::Anthropic.label(), T::OpenAi.label()), ("DeepSeek", "Anthropic", "OpenAI"));
     }
 }

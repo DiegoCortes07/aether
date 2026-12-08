@@ -1149,7 +1149,7 @@ fn nothing_is_replayed_by_the_envelope_after_a_refused_or_an_effect_free_call() 
 // ---- T7/T8 wiring: every engine with native tools, the ones that keep the envelope, a host that never listed ----
 
 /// The engines with native tools, by the id the envelope's usage rows use.
-const NATIVE_ENGINES: [&str; 7] = ["claude", "openai", "agy", "anthropic-api", "openai-api", "deepseek", "local"];
+const NATIVE_ENGINES: [&str; 8] = ["claude", "openai", "agy", "anthropic-api", "openai-api", "deepseek", "local", "openrouter"];
 
 /// A rig bound to `engine` and `hook` as the runner source of EVERY id: the code decides which engines are native.
 fn engine_rig(engine: &str, hook: NativeRunnerFor) -> (Rig, Arc<Envelope>) {
@@ -1915,14 +1915,14 @@ fn the_brake_counts_one_session_whatever_source_prefix_or_alias_the_model_names_
 }
 
 // ---- registry_pins: the per-engine lists of this module, as they were before they read the registry ----
-const ALL_IDS: [&str; 8] = ["auto", "claude", "openai", "deepseek", "agy", "anthropic-api", "openai-api", "local"];
+const ALL_IDS: [&str; 9] = ["auto", "claude", "openai", "deepseek", "agy", "anthropic-api", "openai-api", "local", "openrouter"];
 const NOT_ENGINES: [&str; 7] = ["", "codex", "opencode", "AUTO", "Claude", "anthropic", "x"];
 
 #[test]
-fn registry_pins_native_covers_only_the_seven_engines_with_native_tools() {
+fn registry_pins_native_covers_only_the_eight_engines_with_native_tools() {
     let fake = Arc::new(Fake::new(|_, _, _| answer("ok")));
     let (r, _) = engine_rig("claude", every_id(&fake));
-    for id in ["claude", "openai", "agy", "anthropic-api", "openai-api", "deepseek", "local"] { assert!(r.aether.native_covers(id), "{id}"); }
+    for id in ["claude", "openai", "agy", "anthropic-api", "openai-api", "deepseek", "local", "openrouter"] { assert!(r.aether.native_covers(id), "{id}"); }
     for id in ["auto"].into_iter().chain(NOT_ENGINES) { assert!(!r.aether.native_covers(id), "{id}"); }
 }
 
@@ -1930,12 +1930,12 @@ fn registry_pins_native_covers_only_the_seven_engines_with_native_tools() {
 fn registry_pins_the_host_counts_calls_only_for_codex_and_agy() {
     let budget = NATIVE_MAX_TURNS as usize * crate::assistant_codex_native::CALLS_PER_TURN as usize;
     for id in ["openai", "agy"] { assert_eq!(super::calls_budget(id), Some(budget), "{id}"); }
-    for id in ["auto", "claude", "deepseek", "anthropic-api", "openai-api", "local"].into_iter().chain(NOT_ENGINES) { assert_eq!(super::calls_budget(id), None, "{id}"); }
+    for id in ["auto", "claude", "deepseek", "anthropic-api", "openai-api", "local", "openrouter"].into_iter().chain(NOT_ENGINES) { assert_eq!(super::calls_budget(id), None, "{id}"); }
 }
 
 #[test]
 fn registry_pins_the_usage_label_is_the_id_of_a_native_engine_and_unknown_for_anything_else() {
-    for id in ["claude", "openai", "agy", "anthropic-api", "openai-api", "deepseek", "local"] { assert_eq!(super::engine_label(id), id); }
+    for id in ["claude", "openai", "agy", "anthropic-api", "openai-api", "deepseek", "local", "openrouter"] { assert_eq!(super::engine_label(id), id); }
     for id in ["auto"].into_iter().chain(NOT_ENGINES) { assert_eq!(super::engine_label(id), "unknown", "{id}"); }
 }
 
@@ -1946,7 +1946,7 @@ fn registry_pins_only_the_cli_engines_carry_the_provider_that_counts_their_nativ
         let (r, _) = engine_rig(id, every_id(&fake));
         let snapshot = r.aether.assistant.engine_snapshot();
         let metered = r.aether.native_engine(&snapshot).map(|n| n.meter.is_some());
-        let expected = match id { "claude" | "openai" | "agy" => Some(true), "deepseek" | "anthropic-api" | "openai-api" | "local" => Some(false), _ => unreachable!() };
+        let expected = match id { "claude" | "openai" | "agy" => Some(true), "deepseek" | "anthropic-api" | "openai-api" | "local" | "openrouter" => Some(false), _ => unreachable!() };
         assert_eq!(metered, expected, "{id}");
     }
 }

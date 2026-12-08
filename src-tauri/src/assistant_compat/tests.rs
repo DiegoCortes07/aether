@@ -215,3 +215,91 @@ fn the_local_row_is_keyless_loopback_and_unchanged_by_a_key_source() {
     let refused = CompatProvider::new(row, None, Some("https://example.com/v1"), Some("qwen3:4b"));
     assert_eq!(refused.readiness(), Err(crate::assistant_local::BAD_URL.to_owned()));
 }
+
+// ---- the real OpenRouter row (odd/tasks/compat-provider.md D8) ----
+
+const OR_NO_KEY: &str = "Sin API key de OpenRouter. Usa /key openrouter o /setup.";
+const OR_MODEL: &str = "openai/gpt-oss-20b:free";
+
+fn openrouter() -> &'static EngineInfo { crate::assistant::registry::get("openrouter").expect("the openrouter row") }
+
+fn or_provider(mock: &Mock, source: Option<KeySource>, model: Option<&str>) -> CompatProvider { CompatProvider::for_row(openrouter(), source, model).with_url(&mock.url()) }
+
+#[test]
+fn the_openrouter_row_is_a_keyed_fixed_https_row_with_its_own_account_and_variables() {
+    let row = openrouter();
+    assert_eq!((row.id, row.label, row.key_env, row.key_aliases), ("openrouter", "OpenRouter", Some("OPENROUTER_API_KEY"), &["openrouter"][..]));
+    let compat = row.compat.as_ref().unwrap();
+    assert!(matches!(compat.endpoint, Endpoint::Fixed("https://openrouter.ai/api/v1/chat/completions")));
+    assert_eq!(compat.key, CompatKey::Store { account: "openrouter-api-key", missing: OR_NO_KEY, audit: "openrouter_key" });
+    assert_eq!((compat.model_env, row.native, row.api), ("AETHER_OPENROUTER_MODEL", true, Some(crate::assistant::api::Engine::Compat("openrouter"))));
+    let p = CompatProvider::for_row(row, key(Some(KEY)), Some(OR_MODEL));
+    assert_eq!(p.endpoint.as_deref(), Ok("https://openrouter.ai/api/v1/chat/completions"));
+}
+
+#[test]
+fn openrouter_sends_the_bearer_and_the_plain_body_with_no_attribution_headers() {
+    let mock = Mock::sse("Hola.");
+    let reply = run(&or_provider(&mock, key(Some(KEY)), Some(OR_MODEL))).unwrap();
+    assert_eq!((reply.response.as_str(), reply.model.as_str()), ("Hola.", OR_MODEL));
+    assert_eq!(mock.header("Authorization"), [Some(format!("Bearer {KEY}"))]);
+    assert_eq!((mock.header("HTTP-Referer"), mock.header("X-OpenRouter-Title")), (vec![None], vec![None]));
+    let seen = mock.seen.lock().unwrap();
+    let body = &seen[0].3;
+    assert_eq!(*body, json!({"model": OR_MODEL, "messages": [{"role":"user","content":PROMPT}], "stream": true, "stream_options": {"include_usage": true}}));
+    let mut keys: Vec<&str> = body.as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["messages", "model", "stream", "stream_options"], "no max_completion_tokens, no reasoning fields");
+}
+
+#[test]
+fn openrouter_without_a_key_sends_nothing_and_says_how_to_set_one() {
+    let mock = Mock::sse("no");
+    for source in [None, key(None), key(Some(" "))] {
+        let error = run(&or_provider(&mock, source, Some(OR_MODEL))).unwrap_err();
+        assert_eq!((error.code, error.message.as_str()), ("no_key", OR_NO_KEY));
+    }
+    assert_eq!(mock.calls(), 0);
+}
+
+#[test]
+fn openrouter_402_is_the_no_credit_text_and_401_the_rejected_key_text_without_the_server_words() {
+    for (status, code, text) in [
+        (402, "no_balance", "La cuenta de esta clave de OpenRouter no tiene saldo."),
+        (401, "unauthorized", "OpenRouter rechazó la clave. Cámbiala con /key openrouter."),
+    ] {
+        let mock = Mock::status(status);
+        let error = run(&or_provider(&mock, key(Some(KEY)), Some(OR_MODEL))).unwrap_err();
+        assert_eq!((error.code, error.message.as_str()), (code, text), "{status}");
+        assert!(![SECRET, KEY, OR_MODEL].iter().any(|s| error.message.contains(s)), "{status}");
+    }
+}
+
+#[test]
+fn openrouter_streamed_usage_with_an_extra_cost_field_is_read_and_the_cost_ignored() {
+    let body = event(json!({"choices":[{"index":0,"delta":{"role":"assistant","content":"Hola."},"finish_reason":null}]}))
+        + &event(json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}))
+        + &event(json!({"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5,"cost":0.00042,"is_byok":false,"cost_details":{"upstream_inference_cost":0.0004}}}))
+        + "data: [DONE]\r\n\r\n";
+    let mock = Mock::new(vec![(200, None, body)]);
+    let reply = run(&or_provider(&mock, key(Some(KEY)), Some(OR_MODEL))).unwrap();
+    assert_eq!(reply.response, "Hola.");
+    let usage = reply.usage.expect("usage");
+    assert_eq!((usage.input, usage.output), (Some(3), Some(2)));
+    assert!(crate::assistant::pricing::cost_micro_usd("openrouter", OR_MODEL, &usage).is_none(), "not priced: the reported cost is not used");
+}
+
+/// A live call to the real OpenRouter API; it costs money, so it only runs when asked for (`--ignored`) with a key and a model set.
+#[test]
+#[ignore = "calls the real OpenRouter API with OPENROUTER_API_KEY and AETHER_OPENROUTER_MODEL"]
+fn openrouter_answers_a_synthetic_prompt() {
+    let (Some(api_key), Some(model)) = (std::env::var("OPENROUTER_API_KEY").ok().filter(|v| !v.trim().is_empty()), std::env::var("AETHER_OPENROUTER_MODEL").ok().filter(|v| !v.trim().is_empty())) else {
+        eprintln!("skipped: set OPENROUTER_API_KEY and AETHER_OPENROUTER_MODEL (for example a :free model) to run this live test");
+        return;
+    };
+    let source: KeySource = Arc::new(move || Some(api_key.clone()));
+    let p = CompatProvider::for_row(openrouter(), Some(source), Some(&model));
+    let limits = Limits { input_bytes: 256, output_bytes: 4096, timeout: Duration::from_secs(60) };
+    let reply = p.run("Responde solo con la palabra: hola", &AtomicBool::new(false), &limits).expect("OpenRouter answered");
+    assert!(!reply.response.trim().is_empty());
+}

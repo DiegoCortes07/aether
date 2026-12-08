@@ -736,7 +736,7 @@ mod tests {
             let before = a.engine_settings();
             let audit_before = a.memory.lock().unwrap().as_ref().unwrap().audit_list(100).len();
             let capabilities = a.engine_capabilities();
-            assert_eq!(capabilities.iter().map(|c| c.engine).collect::<Vec<_>>(), ["auto", "claude", "openai", "deepseek", "agy", "anthropic-api", "openai-api", "local"]);
+            assert_eq!(capabilities.iter().map(|c| c.engine).collect::<Vec<_>>(), ["auto", "claude", "openai", "deepseek", "agy", "anthropic-api", "openai-api", "local", "openrouter"]);
             for c in &capabilities[1..3] {
                 assert!(c.supported, "claude and openai are enabled (T4)");
                 assert_eq!((c.ready, c.reason), (Some(false), Some("CLI no encontrada.")));
@@ -1548,6 +1548,21 @@ mod tests {
             assert_eq!(result.unwrap_err(), AssistantError::new("network", DOWN));
             assert_eq!(used, EngineUse { engine: "local", fell_back_from: None, reason: None });
             assert_eq!((fake_local.runs(), agy.runs(), ds.runs()), (1, 0, 0), "no other provider was called");
+        }
+    }
+
+    #[test]
+    fn a_chosen_openrouter_engine_falls_back_like_the_other_keyed_apis_only_when_the_fallback_is_on() {
+        const DOWN: &str = "No se pudo conectar con OpenRouter.";
+        for (fallback, answered_by, fell_back_from) in [(true, "agy", Some("openrouter")), (false, "openrouter", None)] {
+            let agy = Fake::new("agy", vec![Ok(OK)]);
+            let router = Fake::new("openrouter", vec![Err(("network", DOWN))]);
+            let a = rig(&agy, None, "openrouter", fallback);
+            a.set_api(api::Engine::Compat("openrouter"), router.clone());
+            assert!(a.engine_snapshot().is_direct_api(), "a direct API: no transcript rows");
+            let (result, used) = go(&a, None);
+            assert_eq!((used.engine, used.fell_back_from, result.is_ok()), (answered_by, fell_back_from, fallback), "fallback {fallback}");
+            assert_eq!((router.runs(), agy.runs()), (1, usize::from(fallback)));
         }
     }
 
