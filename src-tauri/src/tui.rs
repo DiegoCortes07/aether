@@ -193,17 +193,14 @@ trait Stop {
     fn chat_feed(&self) -> Option<crate::agent_feed::worker::CoverageSnapshot> { None }
 }
 
-/// Tells the chat which root sessions just closed a turn, named as the radar names them: the card of a finished task,
-/// or the quiet row of one that only paused to wait for a sub-agent or a background process (chat-prompts-y-estado S4).
+/// Tells the chat about fresh root declarations and observed pauses, named as the radar names the sessions.
 fn say_finished(panel: &mut Panel, news: Vec<finished::News>) {
     for n in news {
         let who = theme::display_name(&n.agent, n.source.as_deref());
         let project = n.project.as_deref().map(|p| radar::clean(crate::assistant::base_name(p), 40)).unwrap_or_default();
-        if n.waits.any() {
-            panel.note_paused(who, &project, &n.waits.words());
-        } else {
-            // The folder decides the card: a mission's worktree with no commit and no diff has no finished task to announce.
-            panel.note_finished(who, &project, n.project.as_deref());
+        match n.outcome {
+            finished::Outcome::Declared => panel.note_done(who, &project),
+            finished::Outcome::Paused(waits) => panel.note_paused(who, &project, &waits.words()),
         }
     }
 }
@@ -877,7 +874,7 @@ impl Board {
         // says it moved.
         self.note_activity(&radar.rows, &rows);
         let events = &self.events;
-        self.finished.observe(&radar.rows, now, &|id| finished::pending(events, id, now));
+        self.finished.observe(&radar.rows, now, events, &|id| finished::pending(events, id, now));
         // Only the projects with an active session are listed (tui-remodel S5). A hosted terminal that was alive when
         // the host last answered counts, whatever its session does and although the host is not current.
         let alive: HashSet<String> = self.hosted.iter().filter(|s| s.alive).map(radar::host_row_id).collect();

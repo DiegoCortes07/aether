@@ -68,9 +68,9 @@ fn the_last_look_is_saved_once_a_minute_while_working_and_at_once_on_leaving() {
 }
 
 /// S15 (L18 «1, si»): worst first: what went wrong (an error, a loop, a quota nearly spent), who waits for the user
-/// now with how long, then what finished with its files and turns, then how many more.
+/// now with how long, then observed turns with their files and turns, then how many more.
 #[test]
-fn the_message_says_what_went_wrong_then_who_waits_then_what_finished_then_how_many_more() {
+fn the_message_says_what_went_wrong_then_who_waits_then_observed_turns_then_how_many_more() {
     let mut finished = row("finished:s3:1", RowKind::Finished, "codex", "api");
     (finished.files, finished.turns) = (Some(4), Some(2));
     let mut one = row("finished:s4:1", RowKind::Finished, "claude", "web");
@@ -94,8 +94,8 @@ fn the_message_says_what_went_wrong_then_who_waits_then_what_finished_then_how_m
             "✕ Claude · web repitió 4 veces un comando que falla",
             "✕ Codex tiene la cuota casi agotada",
             "◆ Claude · docs te espera hace 3 min",
-            "✓ Codex · api terminó · 4 archivos · 2 turnos",
-            "✓ Claude · web terminó · 1 archivo · 1 turno",
+            "○ Codex · api cerró un turno (observado) · 4 archivos · 2 turnos",
+            "○ Claude · web cerró un turno (observado) · 1 archivo · 1 turno",
             "y 2 más",
         ]
     );

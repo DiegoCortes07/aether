@@ -41,7 +41,6 @@ struct Fake {
 }
 
 impl Engine for Fake {
-    fn mission_unchanged(&self, folder: &str) -> Option<String> { folder.ends_with("mission-unchanged").then(|| "f48c900".to_owned()) }
     fn set_plan_mode(&self, on: bool) {
         self.plans.lock().unwrap().push(on);
         self.plan_on.store(on, Ordering::SeqCst);
@@ -3665,26 +3664,16 @@ fn a_tool_call_that_ends_at_a_confirmation_is_a_waiting_row_with_no_duration_tha
 }
 
 #[test]
-fn a_session_that_closed_its_turn_in_a_mission_with_no_commit_and_no_diff_is_not_told_as_a_finished_task() {
-    // The fake engine answers like `Aether::mission_unchanged`: only that mission's worktree is unchanged.
+fn a_mission_declaration_gets_a_completion_card_without_git_evidence() {
+    use crate::tui::{finished::{News, Outcome}, say_finished};
     let (_, _, mut panel) = fixture(vec![], false);
-    panel.note_finished("Gentle Shell", "analizar", Some("C:/w/proj-worktrees/mission-unchanged"));
-    assert!(matches!(panel.log().entries().last(), Some(Entry::Done { unchanged: Some(base), .. }) if base == "f48c900"));
-    let (rows, _) = screen(140, 40, &panel);
-    let text: Vec<String> = rows.iter().map(|r| text_of(r)).collect();
-    let head = text.iter().position(|r| r.contains("○ Gentle Shell cerró su turno sin cambios")).unwrap_or_else(|| panic!("{text:#?}"));
-    assert!(text[head + 1].contains("proyecto analizar"), "{text:#?}");
-    assert!(text[head + 2].contains("la misión sigue en f48c900: sin commits ni diff, nada que revisar"), "{text:#?}");
-    assert!(!text.iter().any(|r| r.contains("terminó su tarea") || r.contains('✓')), "{text:#?}");
-    let mark = rows[head].iter().find(|c| c.symbol() == "○").map(|c| c.fg);
-    assert_eq!(mark, Some(crate::tui::theme::AMBER), "amber, not the gold of a finished task");
-    // Any other folder, or none, keeps the gold card of a finished task.
-    for folder in [Some("C:/w/proj"), None] {
-        panel.note_finished("Claude", "blog", folder);
-        assert!(matches!(panel.log().entries().last(), Some(Entry::Done { who, unchanged: None, .. }) if who == "Claude"));
-    }
+    say_finished(&mut panel, vec![News { agent: "claude".into(), source: None,
+        project: Some("C:/w/proj-worktrees/mission-unchanged".into()), outcome: Outcome::Declared }]);
+    assert!(matches!(panel.log().entries().last(), Some(Entry::Done { who, unchanged: None, .. }) if who == "Claude"));
     let (rows, _) = screen(110, 30, &panel);
-    assert!(rows.iter().any(|r| text_of(r).contains("✓ Claude terminó su tarea")));
+    let text: Vec<String> = rows.iter().map(|r| text_of(r)).collect();
+    assert_eq!(text.iter().filter(|r| r.contains("✓ Claude terminó su tarea")).count(), 1);
+    assert!(!text.iter().any(|r| r.contains("sin cambios")), "{text:#?}");
 }
 
 #[test]

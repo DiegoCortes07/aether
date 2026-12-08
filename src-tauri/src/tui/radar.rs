@@ -133,7 +133,7 @@ pub(super) struct RadarRow {
     /// The name this computer gave its hosted terminal (`/alias`, `r`; terminal-manager S8), already one clean line:
     /// the list draws it after the program's name. `radar_rows` leaves it empty; the board fills it (`Board::rebuild`).
     pub(super) alias: Option<String>,
-    /// This root session just finished a task (its turn ended; `Board::note_finished`) and has not worked since: the list
+    /// This root session declared its task done and has not worked since: the list
     /// draws a check beside its name. `radar_rows` leaves it false; the board marks it (`Board::rebuild`).
     pub(super) done: bool,
 }

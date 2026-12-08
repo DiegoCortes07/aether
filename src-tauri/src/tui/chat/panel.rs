@@ -213,9 +213,6 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
     fn live_roots(&self) -> Vec<String> { Vec::new() }
     /// Trusted run-local worktree/source pairs; empty for engines without mission metadata.
     fn mission_project_groups(&self) -> Vec<(String, String)> { Vec::new() }
-    /// The commit a mission of this run is unchanged from, when `folder` is its worktree and it holds no commit and no
-    /// diff since it was created; `None` for any other folder or a mission with changes. Runs git: brief, blocking.
-    fn mission_unchanged(&self, _folder: &str) -> Option<String> { None }
     /// The missions of this run that wait for the user (bandeja S2): failed, or with a branch ready to integrate. Read
     /// from memory; empty for engines without missions.
     fn inbox_missions(&self) -> Vec<aether::dispatch::tools::MissionNote> { Vec::new() }
@@ -315,7 +312,6 @@ impl Engine for aether::Aether {
     fn mission_project_groups(&self) -> Vec<(String, String)> {
         aether::Aether::mission_project_groups(self)
     }
-    fn mission_unchanged(&self, folder: &str) -> Option<String> { aether::Aether::mission_unchanged(self, folder) }
     fn inbox_missions(&self) -> Vec<aether::dispatch::tools::MissionNote> { aether::Aether::inbox_missions(self) }
     fn sent_request(&self, hosted: Option<&str>, prompt: Option<&str>) -> Result<aether::SentRequest, String> { aether::Aether::sent_request(self, hosted, prompt) }
     fn direct(&self, call: &aether::protocol::Call) -> Result<aether::direct::Direct, String> {
@@ -1891,7 +1887,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         self.queue.len()
     }
 
-    /// A root session finished its task (`finished`): a card of its own at the bottom of the conversation, and the view
+    /// A root session declared its task done (`finished`): a card of its own at the bottom of the conversation, and the view
     /// with it. Not a message: the model never sees it and `/retry` is unaffected.
     pub(in crate::tui) fn note_done(&mut self, who: &str, project: &str) {
         self.log.push(Entry::Done { who: who.to_owned(), project: project.to_owned(), unchanged: None });
@@ -1903,16 +1899,6 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     /// saying what (`what`: «espera 2 subagentes»), never the card of a finished task. Not a message either.
     pub(in crate::tui) fn note_paused(&mut self, who: &str, project: &str, what: &str) {
         self.log.note_paused(who, project, what);
-        self.rendered.take();
-    }
-
-    /// A root session closed its turn with nothing pending. `folder` is where it works: when that is a mission's worktree
-    /// with no commit and no diff, the turn left no result, so the card says «sin cambios» instead of a finished task.
-    pub(in crate::tui) fn note_finished(&mut self, who: &str, project: &str, folder: Option<&str>) {
-        let unchanged = folder.and_then(|folder| self.engine.as_ref().and_then(|engine| engine.mission_unchanged(folder)));
-        let finished = unchanged.is_none();
-        self.log.push(Entry::Done { who: who.to_owned(), project: project.to_owned(), unchanged });
-        if finished { self.arrive(super::Arrival::Done); }
         self.rendered.take();
     }
 

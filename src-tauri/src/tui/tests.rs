@@ -619,10 +619,9 @@ mod board_tests {
     }
 
     /// chat-prompts-y-estado S4: a root that closes its turn while the sub-agent it launched still works, or after
-    /// launching a process in the background, is reported as paused and not marked; it is reported finished, once, when
-    /// the turn that follows ends with nothing pending.
+    /// launching a process in the background, is reported as paused and not marked. A wake-up turn does not declare finish.
     #[test]
-    fn a_root_session_whose_turn_ends_while_it_waits_for_a_sub_agent_or_a_process_is_paused_and_finishes_after_its_wake_up() {
+    fn a_root_session_whose_turn_ends_while_it_waits_for_a_sub_agent_or_a_process_is_paused_without_promotion() {
         let done = |board: &Board| board.content().expect("content").tree.iter().find_map(|l| match l { tree::TreeLine::Session { row, .. } if row.id == "alpha" => Some(row.done), _ => None });
         let mut events = sessions_at(NOW);
         let mut board = Board::default();
@@ -637,8 +636,9 @@ mod board_tests {
         board.sync(Some(feed(events.clone(), 2, Coverage::Live)), NOW + 1_000);
         let news = board.take_finished();
         assert_eq!(news.len(), 1, "{news:?}");
-        assert_eq!(news[0].waits, finished::Waits { subagents: 1, processes: 1 });
-        assert_eq!(news[0].waits.words(), "espera 1 subagente y 1 proceso en segundo plano");
+        let finished::Outcome::Paused(waits) = news[0].outcome else { panic!("expected a pause: {news:?}") };
+        assert_eq!(waits, finished::Waits { subagents: 1, processes: 1 });
+        assert_eq!(waits.words(), "espera 1 subagente y 1 proceso en segundo plano");
         assert_eq!(done(&board), Some(false), "paused wears no check");
         // The sub-agent works on (its events carry the root's session) and ends; the root wakes up and ends its turn.
         let mut inside = ev("alpha", Kind::ToolStart, NOW + 2_000);
@@ -650,15 +650,12 @@ mod board_tests {
         assert!(board.take_finished().is_empty(), "the sub-agent ending is not the root finishing");
         events.push(ev("alpha", Kind::TurnEnd, NOW + 4_000));
         board.sync(Some(feed(events, 4, Coverage::Live)), NOW + 4_000);
-        let news = board.take_finished();
-        assert_eq!(news.len(), 1, "{news:?}");
-        assert!(!news[0].waits.any(), "nothing pending: finished");
-        assert_eq!(done(&board), Some(true));
-        assert!(board.take_finished().is_empty(), "said once");
+        assert!(board.take_finished().is_empty(), "the wake-up turn is not a declaration");
+        assert_eq!(done(&board), Some(false));
     }
 
     #[test]
-    fn a_root_session_whose_turn_ends_is_marked_on_the_radar_and_reported_once_but_a_session_already_idle_is_not() {
+    fn only_a_fresh_declaration_is_marked_and_reported_once_even_if_the_whole_turn_arrives_in_one_snapshot() {
         let mut working = sessions_at(NOW);
         let mut board = Board::default();
         board.sync(Some(feed(working.clone(), 1, Coverage::Live)), NOW);
@@ -666,14 +663,25 @@ mod board_tests {
         assert_eq!(board.content().expect("content").tree.iter().find_map(|l| match l { tree::TreeLine::Session { row, .. } if row.id == "alpha" => Some(row.done), _ => None }), Some(false));
         // alpha's turn ends: it goes from running a tool to idle.
         working.push(ev("alpha", Kind::TurnEnd, NOW + 1_000));
-        board.sync(Some(feed(working, 2, Coverage::Live)), NOW + 1_000);
+        board.sync(Some(feed(working.clone(), 2, Coverage::Live)), NOW + 1_000);
+        assert!(board.take_finished().is_empty(), "a plain turn end is not news");
+        let mut done = ev("alpha", Kind::Message, NOW + 2_100);
+        done.text = Some("Listo.\nAETHER:TASK_DONE".into());
+        working.extend([ev("alpha", Kind::Prompt, NOW + 2_000), done, ev("alpha", Kind::TurnEnd, NOW + 2_200)]);
+        board.sync(Some(feed(working.clone(), 3, Coverage::Live)), NOW + 2_200);
         let news = board.take_finished();
         assert_eq!(news.len(), 1, "{news:?}");
+        assert_eq!(news[0].outcome, finished::Outcome::Declared);
         // Windows folds the case of a project path into its key; Linux keeps it.
         assert_eq!(news[0].project.as_deref(), Some(if cfg!(windows) { "c:/work/one" } else { "C:/work/one" }));
         assert_eq!(board.content().expect("content").tree.iter().find_map(|l| match l { tree::TreeLine::Session { row, .. } if row.id == "alpha" => Some(row.done), _ => None }), Some(true), "the radar row wears the mark");
         assert_eq!(board.content().expect("content").tree.iter().find_map(|l| match l { tree::TreeLine::Session { row, .. } if row.id == "beta" => Some(row.done), _ => None }), Some(false));
-        assert!(board.take_finished().is_empty(), "said once");
+        board.sync(Some(feed(working.clone(), 4, Coverage::Live)), NOW + 2_300);
+        assert!(board.take_finished().is_empty(), "same declaration is said once");
+        working.extend([ev("alpha", Kind::Prompt, NOW + 3_000), ev("alpha", Kind::TurnEnd, NOW + 3_200)]);
+        board.sync(Some(feed(working, 5, Coverage::Live)), NOW + 3_200);
+        assert!(board.take_finished().is_empty());
+        assert_eq!(board.content().expect("content").tree.iter().find_map(|l| match l { tree::TreeLine::Session { row, .. } if row.id == "alpha" => Some(row.done), _ => None }), Some(false), "activity clears the mark even if the row stays idle across snapshots");
     }
 
     fn drawn_board(board: &Board, w: u16, h: u16) -> String {

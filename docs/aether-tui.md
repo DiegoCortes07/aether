@@ -3684,24 +3684,29 @@ parts as before, the desktop as the same card with `what` as its one paragraph. 
 says right after the card: a chat that shows the card does not draw that sentence again (`chat::Log::asked`; the
 desktop still reads it aloud). Only the `Say` right after the card is the repeat; anything else said is shown.
 
-**Paused is not finished.** A root session's `turn.end` used to be announced as «terminó su tarea». An agent that
-launches a sub-agent or a background process closes its turn to wait for it and is woken when it ends, so those
-turns were announced too, and again after the wake-up. When a root's turn ends the chat now asks what it still waits
-for:
+**A closed turn is not a finished task.** The TUI reports «terminó su tarea» and shows a gold check only for a fresh
+declaration by the root assistant: the exact final line `AETHER:TASK_DONE` (or `RAMA LISTA PARA INTEGRAR: sí` for a
+mission). A prompt, tool output, or sub-agent cannot declare completion for the root. If a program cannot provide
+reliable assistant text, the panel shows observed activity only. A declaration does not prove that tests passed or
+that anything changed in Git. Historical declarations are not announced on first sight, and a declaration more than
+one minute old is not announced even if it arrives in a new snapshot. The same declaration is not announced again,
+and later activity clears the check (which also expires after two minutes).
+
+When a root closes a turn, the TUI checks what it still waits for:
 
 - sub-agents: child sessions under it that still work, and sub-agents inside its own session (Claude Code keeps the
   parent's session id on a sub-agent's events), pending from their `subagent.start` to the `subagent.end` with the
   same id; a start mark older than two hours is no longer waited for;
-- background processes: the tool calls of the turn that just ended whose input says `"run_in_background":true`
-  (a background sub-agent counts as the sub-agent it is, not as a process too). Nothing records a process ending, so
-  this is read from the launch alone: the captured input is cut at 4000 characters, and a process meant to keep
-  running (a dev server) reads as a pause.
+- background processes: Pi's `bash_background` and `monitor` tool starts count even without captured input. Other
+  tools count when their JSON input sets `run_in_background` to `true` (including captured compact input clipped
+  after the flag). Background `Agent` and `Task` calls count as sub-agents instead. This is read from the launch
+  alone, so a process meant to keep running (a dev server) reads as a pause.
 
-With something pending there is no card, no sound and no check on the radar: one quiet row, «‖ Claude en pausa ·
-espera 1 subagente y 1 proceso en segundo plano», rewritten in place while it is the newest thing in the chat. The
-task is announced as finished, once, when a turn ends with nothing pending; in the terminal chat also when the
-sub-agents it waited for rest while the root stays idle (`tui/finished.rs`). The desktop decides in `rootWaits`
-(`ui/app.js`), from the sub-agents its store still holds open and the launches it counted in that turn.
+With background work pending there is no completion card, sound or check: only a quiet row, «‖ Claude en pausa ·
+espera 1 subagente y 1 proceso en segundo plano», rewritten in place while it is the newest thing in the chat.
+Questions and permissions retain their own waiting states. A declaration seen during a wait does not become a
+completion when the wait ends. Neither an ordinary `turn.end`, repeated idle, nor a closed terminal declares a task
+finished.
 
 ## Performance with five agents (`odd/tasks/tui-performance-five-agents.md`; S1–S5)
 
@@ -4121,8 +4126,9 @@ very first start has no last look, so nothing is said.
 - `✕ <agent> · <folder> repitió N veces un comando que falla`: the monitor's loop of failures.
 - `✕ <agent> tiene la cuota casi agotada`: a quota window at 90 % or more.
 - `◆ <agent> · <folder> te espera hace N min`: who waits for your permission right now, from the radar's root rows.
-- `✓ <agent> · <folder> terminó · N archivos · N turnos`: a root turn that changed files or ran a minute or more, the
-  same rule as the finished-turn toast. The counts come from the stored session, and a count of zero is left out.
+- `○ <agent> · <folder> cerró un turno (observado) · N archivos · N turnos`: a root turn that changed files or ran a
+  minute or more. This is observed activity, not a declaration of task completion. The counts come from the stored
+  session, and a count of zero is left out.
 
 **Where the data comes from.** The observer, the process that runs while the TUI is closed, now keeps the log of what
 happened (`away::AwayLog`). Its `Monitor` feeds the log the loops. The monitor runs without a ticker, so it reports no
