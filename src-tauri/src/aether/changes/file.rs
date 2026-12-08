@@ -221,3 +221,8 @@ fn keep_mode(old: &Path, new: &Path) -> Result<(), String> {
 fn keep_mode(_old: &Path, _new: &Path) -> Result<(), String> {
     Ok(())
 }
+
+/// The bytes of an open file now, for an early warning: a save checks by itself. Blocking.
+pub(crate) fn on_disk(root: &Path, rel: &str) -> Result<Vec<u8>, String> {
+    read(&plain_file(root, Path::new(rel))?)
+}

@@ -1068,7 +1068,7 @@ fn inline(row: &str, style: Style, strong: Style, pairs: Marks, open: &mut Marks
 /// The colour of every character of one code line, on `plain`: a quoted string (only when its quote closes on the line),
 /// a number, a comment to the end of the line (`//` or `# ` at the start of the line or after a space, so a URL is not
 /// one) and, when `keywords` says the block is in a named language, the words of `KEYWORDS` in lavender.
-fn code_colours(line: &str, plain: Style, keywords: bool) -> Vec<Style> {
+pub(super) fn code_colours(line: &str, plain: Style, keywords: bool) -> Vec<Style> {
     let chars: Vec<char> = line.chars().collect();
     let mut styles = vec![plain; chars.len()];
     let word = |c: char| c.is_alphanumeric() || c == '_';

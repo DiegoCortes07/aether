@@ -17,6 +17,7 @@
 mod assistant;
 mod away;
 mod balance;
+mod changes;
 mod chat;
 mod clipboard;
 mod commands;
@@ -424,6 +425,8 @@ struct Board {
     manage: Option<picker::Manage>,
     /// The Bandeja (`tui::inbox`, bandeja S1–S3): its sheet while it is open, and what was dismissed in this run.
     inbox: inbox::Inbox,
+    /// «Cambios» (`tui::changes`): the files agents modified and the line editor, while it is open.
+    changes: changes::Changes,
     /// The selected Bandeja item's hosted terminal, read in solo-lectura (`live_terminal::Watch`), and the screen it
     /// showed on the last frame.
     inbox_screen: Option<(String, live_terminal::Watch, String)>,
@@ -522,6 +525,29 @@ impl Board {
     /// The session the user has selected in the radar (a project header is not one), for AETHER to treat as "esta sesión".
     fn selected_session(&self) -> Option<&str> {
         self.selection.selected().filter(|_| !self.selection.selected_is_header())
+    }
+
+    fn changes_feed(&self) -> changes::Feed<'_> {
+        changes::Feed { events: &self.events, worktrees: self.mission_groups.iter().map(|(worktree, _)| worktree.clone()).collect(), now: crate::collector::now_ms() }
+    }
+
+    fn open_changes(&mut self, panel: Option<&Panel>) {
+        let roots = panel.map_or_else(|| std::sync::Arc::new(Vec::new) as changes::Roots, Panel::work_roots);
+        let session = self.selected_session().map(str::to_owned);
+        let mut changes = std::mem::take(&mut self.changes);
+        changes.open(&self.changes_feed(), roots, session.as_deref());
+        self.changes = changes;
+    }
+
+    /// Takes in what the threads of «Cambios» answered; true when its screen changed.
+    fn sync_changes(&mut self, area: Rect) -> bool {
+        if !self.changes.is_open() {
+            return false;
+        }
+        let mut changes = std::mem::take(&mut self.changes);
+        let changed = changes.tick(&self.changes_feed(), area);
+        self.changes = changes;
+        changed
     }
 
     fn content(&self) -> Option<&Content> {
@@ -2034,6 +2060,12 @@ where
         let mut text = String::new();
         terminal
             .draw(|frame| {
+                // «Cambios» takes the whole screen: nothing is drawn under it, so no caret of what is there shows through.
+                if board.changes.is_open() {
+                    changes::render(frame, &board.changes, state.quit_hint());
+                    theme::repaint(frame.buffer_mut(), Rect::default());
+                    return;
+                }
                 let body = attached.as_ref().map(|view| view.zoom);
                 match attached {
                     Some(view) => render_attached(frame, state, hud, board, picker, panel, view),
@@ -2151,13 +2183,27 @@ where
         // from the pane anyway (`terminal_view::input` sends nothing for it).
         // Ctrl+1 … Ctrl+9 jump to another hosted terminal from the pane too (S8): the loop takes them, the child never does.
         let global_key = matches!(&event, Some(Event::Key(key)) if keys::is_help_key(*key) || keys::jump_key(*key).is_some());
-        let terminal_keys = terminal_keys_allowed(&state, attached.as_ref().is_some_and(|view| view.focus == terminal_view::Focus::Terminal), global_key);
+        let terminal_keys = !board.changes.is_open() && terminal_keys_allowed(&state, attached.as_ref().is_some_and(|view| view.focus == terminal_view::Focus::Terminal), global_key);
         // The terminal attached in a pane is the one the user looks at: it is never unread (S8).
         board.watch(attached.as_ref().map(|view| view.current().id.as_str()));
         // What the attached pane did with a paste (its keys, a right click), handled as the pane's action below.
         let mut pasted = None;
         // The keys of a paste typed by the terminal are one paste, chips and line breaks included (S1, S2).
         let event = match event {
+            // Typed into the editor of «Cambios», they are one paste too, the line breaks it ended with included.
+            Some(Event::Key(key)) if board.changes.is_open() => match keys::paste_key(key).filter(|_| board.changes.takes_text()) {
+                Some(_) => match keystroke_paste(key, &mut next_event, &mut ahead)? {
+                    Some(mut text) => {
+                        while let Some(Some(keys::PasteKey::Break(c))) = ahead.front().map(|event| if let Event::Key(key) = event { keys::paste_key(*key) } else { None }) {
+                            text.push(c);
+                            ahead.pop_front();
+                        }
+                        Some(Event::Paste(text))
+                    }
+                    None => Some(Event::Key(key)),
+                },
+                None => Some(Event::Key(key)),
+            },
             Some(Event::Key(key)) if !terminal_keys && state.takes_paste_keys() && keys::paste_key(key).is_some() => match keystroke_paste(key, &mut next_event, &mut ahead)? {
                 Some(text) => {
                     // Its trailing line breaks were put back first in `ahead`, in order.
@@ -2194,7 +2240,7 @@ where
         // frame, never bound to the chat's rows) and a right click pastes into the child. A modal, the command preview
         // drawn over the pane, and the drags and the release of a selection in progress stay the loop's.
         let pane_action = match (&event, attached.as_mut()) {
-            (Some(Event::Mouse(m)), Some(view)) if state.modal.is_none() && !board.inbox.is_open() => {
+            (Some(Event::Mouse(m)), Some(view)) if state.modal.is_none() && !board.inbox.is_open() && !board.changes.is_open() => {
                 let size = terminal.size().map_err(io::Error::other)?;
                 let at = Position::new(m.column, m.row);
                 let popup = match (state.preview(), screen_of(Rect::new(0, 0, size.width, size.height), &state, Some(view.zoom))) {
@@ -2276,6 +2322,7 @@ where
                 // The Bandeja's watch follows the item now selected (bandeja S1).
                 sync_inbox_screen(&mut board, panel.as_ref(), shown.as_ref(), &host);
                 let size = terminal.size().map_err(io::Error::other)?;
+                board.sync_changes(Rect::new(0, 0, size.width, size.height));
                 sync_fit(&mut state, Rect::new(0, 0, size.width, size.height), board.content(), shown.as_ref().map(|hud| &hud.quota));
                 board.set_phase(board.motion.phase());
                 let text = draw(terminal, &state, shown.as_ref(), &board, &picker, panel.as_ref(), selection.as_mut(), attached.as_mut())?;
@@ -2343,10 +2390,11 @@ where
                 let screened = sync_inbox_screen(&mut board, panel.as_ref(), now.as_ref(), &host);
                 // New sessions or quota readings resize the radar and the quota panel (chat-libre-segundo-plano S3).
                 let size = terminal.size().map_err(io::Error::other)?;
+                let changed = board.sync_changes(Rect::new(0, 0, size.width, size.height));
                 let fit = state.fit;
                 sync_fit(&mut state, Rect::new(0, 0, size.width, size.height), board.content(), now.as_ref().map(|hud| &hud.quota));
                 let refit = state.fit != fit;
-                if now != shown || panels || chat || disarmed || output || hint_expired || mentioned || refit || screened {
+                if now != shown || panels || chat || disarmed || output || hint_expired || mentioned || refit || screened || changed {
                     shown = now;
                     sync_model_names(&mut state, panel.as_ref());
                     board.set_phase(board.motion.phase());
@@ -2354,6 +2402,23 @@ where
                     after_draw();
                 }
                 continue;
+            }
+            // «Cambios» takes every key, click and paste while it is open; Ctrl+C too when quitting would lose what was
+            // typed in its editor.
+            Some(Event::Key(key)) if board.changes.is_open() && (board.changes.unsaved() || !(key.code == KeyCode::Char('c') && key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL))) => {
+                let size = terminal.size().map_err(io::Error::other)?;
+                let outcome = board.changes.key(key, Rect::new(0, 0, size.width, size.height));
+                act_changes(outcome, &mut board)
+            }
+            Some(Event::Mouse(event)) if board.changes.is_open() => {
+                let size = terminal.size().map_err(io::Error::other)?;
+                let outcome = board.changes.mouse(event, Rect::new(0, 0, size.width, size.height));
+                act_changes(outcome, &mut board)
+            }
+            Some(Event::Paste(text)) if board.changes.is_open() => {
+                let size = terminal.size().map_err(io::Error::other)?;
+                let outcome = board.changes.paste(&text, Rect::new(0, 0, size.width, size.height));
+                act_changes(outcome, &mut board)
             }
             // The open Bandeja (bandeja S3) takes every key but Ctrl+C, which keeps arming the quit, and every click and
             // wheel notch; a paste does nothing under it.
@@ -2674,6 +2739,14 @@ where
                 board.inbox.open(items);
                 sync_inbox_screen(&mut board, panel.as_ref(), shown.as_ref(), &host);
             }
+            // `c` and `/changes`: the files agents modified, the selected session's first.
+            Action::OpenChanges => board.open_changes(panel.as_ref()),
+            Action::Command(text) if command_word(text).0 == commands::CHANGES => match command_word(text).1.trim() {
+                "" => board.open_changes(panel.as_ref()),
+                _ => {
+                    if let Some(panel) = panel.as_mut() { panel.tell(format!("Uso: /{}", commands::CHANGES)); }
+                }
+            },
             Action::OpenTerminal => match board.selected_terminal() {
                 // A pane of the screen (S9): the loop keeps running while it is attached.
                 Some(target) => {
@@ -3555,6 +3628,18 @@ fn act_inbox(tray: inbox::Tray, board: &mut Board, mut panel: Option<&mut Panel>
             }
         }
         other => if board.inbox.apply(other, &entries) { Action::Redraw } else { Action::None },
+    }
+}
+
+/// What «Cambios» did with a key, a click or a paste, as the loop's action.
+fn act_changes(outcome: changes::Outcome, board: &mut Board) -> Action {
+    match outcome {
+        changes::Outcome::Nothing => Action::None,
+        changes::Outcome::Redraw => Action::Redraw,
+        changes::Outcome::Close => {
+            board.changes.close();
+            Action::Redraw
+        }
     }
 }
 

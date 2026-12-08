@@ -638,6 +638,12 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         self.engine.as_ref().map_or_else(Vec::new, |engine| engine.inbox_missions())
     }
 
+    /// The user's working roots, read when asked and not before: a thread of «Cambios» does it (`tui::changes`).
+    pub(in crate::tui) fn work_roots(&self) -> crate::tui::changes::Roots {
+        let engine = self.engine.clone();
+        Arc::new(move || engine.as_ref().map(|engine| engine.live_roots()).unwrap_or_default())
+    }
+
     /// What AETHER sent an agent, for the help window (`h` on the radar): its handoff, else the task it typed.
     pub(in crate::tui) fn sent_request(&self, hosted: Option<&str>, prompt: Option<&str>) -> Result<aether::SentRequest, String> {
         self.engine.as_ref().map_or_else(|| Err(NO_SENT.to_owned()), |engine| engine.sent_request(hosted, prompt))

@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 
 pub(crate) mod file;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// Files listed per folder; the rest are counted in its note.
 const MAX_FILES: usize = 400;

@@ -3,17 +3,17 @@ use super::*;
 use crate::aether::workspace::SystemRunner;
 use serde_json::{json, Value};
 
-const NOW: u64 = 10_000_000;
+pub(crate) const NOW: u64 = 10_000_000;
 
 /// An event of session `id` in `project`; `more` adds or replaces fields.
-fn event(id: &str, project: &str, ts: u64, kind: &str, more: Value) -> AgentEvent {
+pub(crate) fn event(id: &str, project: &str, ts: u64, kind: &str, more: Value) -> AgentEvent {
     let mut value = json!({ "id": format!("{id}-{ts}-{kind}"), "agent": "claude", "sessionId": id, "project": project, "ts": NOW - 1000 + ts, "kind": kind });
     value.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
     serde_json::from_value(value).unwrap()
 }
 
 /// A finished edit of `detail`.
-fn edit(id: &str, project: &str, ts: u64, detail: &str) -> AgentEvent {
+pub(crate) fn edit(id: &str, project: &str, ts: u64, detail: &str) -> AgentEvent {
     event(id, project, ts, "tool.end", json!({ "tool": "Edit", "detail": detail, "callId": format!("c{ts}"), "status": "ok" }))
 }
 
@@ -202,10 +202,10 @@ fn the_diff_listing_pairs_letters_with_counts() {
 }
 
 /// A folder of its own with a repository `app` in it; everything is removed at the end.
-struct Lab(PathBuf);
+pub(crate) struct Lab(pub(crate) PathBuf);
 
 impl Lab {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let base = std::env::temp_dir().canonicalize().unwrap().join(format!("aether-changes-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(base.join("app")).unwrap();
         let text = base.to_string_lossy().into_owned();
@@ -217,30 +217,30 @@ impl Lab {
         lab.commit("app");
         lab
     }
-    fn git(&self, dir: &str, args: &[&str]) {
+    pub(crate) fn git(&self, dir: &str, args: &[&str]) {
         let out = std::process::Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]).args(args).current_dir(self.0.join(dir)).output().unwrap();
         assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
     }
-    fn commit(&self, dir: &str) {
+    pub(crate) fn commit(&self, dir: &str) {
         self.git(dir, &["add", "-A"]);
         self.git(dir, &["commit", "-q", "-m", "c"]);
     }
-    fn write(&self, rel: &str, bytes: &[u8]) {
+    pub(crate) fn write(&self, rel: &str, bytes: &[u8]) {
         let path = self.0.join(rel);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, bytes).unwrap();
     }
-    fn read(&self, rel: &str) -> Vec<u8> {
+    pub(crate) fn read(&self, rel: &str) -> Vec<u8> {
         std::fs::read(self.0.join(rel)).unwrap()
     }
-    fn path(&self, rel: &str) -> String {
+    pub(crate) fn path(&self, rel: &str) -> String {
         self.0.join(rel).to_string_lossy().into_owned()
     }
-    fn roots(&self) -> Vec<String> {
+    pub(crate) fn roots(&self) -> Vec<String> {
         vec![self.path("app")]
     }
     /// A mission's worktree, beside the repository as `dispatch` creates it: outside the root.
-    fn worktree(&self) -> String {
+    pub(crate) fn worktree(&self) -> String {
         self.git("app", &["worktree", "add", "-q", "-b", "aether/m", "../app-worktrees/m"]);
         "app-worktrees/m".into()
     }

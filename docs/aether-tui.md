@@ -3802,6 +3802,32 @@ La TUI tiene pocas animaciones, pequeñas y acotadas, todas con un mismo reloj (
 - **Pruebas.** Las pruebas del bucle que no miran las animaciones corren con el reloj quieto (`Clock::Still`), y las de
   `motion/tests.rs` con uno falso cuya hora fijan ellas: nada duerme.
 
+## Cambios
+
+The files the agents modified, the diff of each one and a line editor (`src-tauri/src/tui/changes.rs`, with `draw.rs` and
+`editor.rs`). `c` in navigation or `/changes` opens it over the whole screen, on the first file of the session selected in
+the radar. What it shows, who a file is attributed to and what may be written is decided in [aether-changes.md](aether-changes.md);
+this is how it behaves.
+
+| Where | Keys |
+|---|---|
+| List | `j`/`k` and the arrows move by files, Tab changes between «por agente» and «por proyecto», `→`, `l` or Enter go to the diff, `e` edits, `r` reads git again, Esc or `c` closes |
+| Diff | `j`/`k` move by lines, `n`/`N` by changes, `←`/`→` scroll a long line, `e` or Enter edits on that line, Esc goes back to the list |
+| Editor | typing, pasting, Ctrl+Z, Ctrl+Y, Ctrl+K (takes the line out), Ctrl+S saves, Esc goes back to the diff |
+
+A click selects a file, a line or a grouping, puts the caret, or does what a hint says; the wheel scrolls.
+
+**Threads.** Git and the disk are asked on threads of their own and their answers are taken in on the loop's tick. One diff
+is read at a time, the one selected when the last one ended. Git is read again after a save, on `r`, and at most every 15
+seconds while the agents keep doing things. An open file is compared with the disk every 2 seconds: if nobody typed, the
+new version replaces it; if somebody did, the frame says «cambió en disco».
+
+**What waits for an answer.** An agent at work on the file (a second Ctrl+S saves), a file that changed on disk (`r` takes
+the disk's, `s` saves over it) and leaving with something unsaved (`d`). Ctrl+C keeps arming the quit, except with
+something unsaved, when it asks too.
+
+**Under it** nothing is drawn, and neither the radar, the chat nor an attached terminal gets a key or a paste.
+
 ## Bandeja (`odd/tasks/bandeja-riel-orbita.md` T1; S1–S3)
 
 One sheet over the interface that gathers everything that waits for the user (`src-tauri/src/tui/inbox.rs`). `!` in
