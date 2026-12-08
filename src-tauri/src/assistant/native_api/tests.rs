@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use tiny_http::{Header, Response, Server};
 
 const KEY: &str = "synthetic-key-do-not-echo";
-fn model(wire: Wire) -> &'static str { match wire { Wire::Anthropic => "claude-sonnet-5-5", Wire::OpenAi => "gpt-6.1-sol", Wire::Deepseek => "deepseek-flash" } }
+fn model(wire: Wire) -> &'static str { match wire { Wire::Anthropic => "claude-sonnet-5-5", Wire::OpenAi => "gpt-6.1-sol", Wire::Deepseek => "deepseek-flash", Wire::Local => "qwen3:4b" } }
 const SECRET_BODY: &str = "BODY-SECRET-TEXT";
 const WIRES: [Wire; 3] = [Wire::Anthropic, Wire::OpenAi, Wire::Deepseek];
 
@@ -82,7 +82,7 @@ fn ok(body: String) -> Step { Step { status: 200, body, delay: Duration::ZERO } 
 struct Mock {
     server: Arc<Server>,
     url: String,
-    /// (path, body, whether the request carried the key the wire sends it with)
+    /// (path, body, whether the request carried the key the wire sends it with; for `Local`, whether it carried any credential header)
     seen: Arc<Mutex<Vec<(String, Value, bool)>>>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
@@ -99,6 +99,7 @@ impl Mock {
                 req.as_reader().read_to_string(&mut body).unwrap();
                 let carries_key = req.headers().iter().any(|h| match wire {
                     Wire::Anthropic => h.field.equiv("x-api-key") && h.value.as_str() == KEY,
+                    Wire::Local => h.field.equiv("Authorization") || h.field.equiv("x-api-key"),
                     _ => h.field.equiv("Authorization") && h.value.as_str() == format!("Bearer {KEY}"),
                 });
                 log.lock().unwrap().push((req.url().to_owned(), serde_json::from_str(&body).unwrap_or(Value::Null), carries_key));
@@ -172,7 +173,7 @@ fn run(wire: Wire, steps: Vec<Step>, s: Setup) -> Run {
     let began = Instant::now();
     let result = runner(wire, &mock.url, None).run_native(&req, &cancel, &|t| deltas.lock().unwrap().push(t.to_owned()));
     let elapsed = began.elapsed();
-    let (paths, key_ok) = { let seen = mock.seen.lock().unwrap(); (seen.iter().map(|r| r.0.clone()).collect(), seen.iter().all(|r| r.2)) };
+    let (paths, key_ok) = { let seen = mock.seen.lock().unwrap(); (seen.iter().map(|r| r.0.clone()).collect(), seen.iter().all(|r| r.2 != (wire == Wire::Local))) };
     Run { result, deltas: deltas.into_inner().unwrap(), requests: mock.requests(), tool_calls: bridge.calls(), paths, key_ok, elapsed }
 }
 
@@ -227,6 +228,57 @@ fn the_requests_name_the_wires_own_path_and_limits() {
     assert_eq!(r.paths, ["/v1/chat"]);
     assert_eq!(r.requests[0]["stream_options"], json!({"include_usage":true}));
     assert_eq!(r.requests[0]["max_completion_tokens"], 32000);
+}
+
+// ---- the local wire: keyless, no limits, reasoning ignored ----
+
+#[test]
+fn the_local_wire_runs_a_tool_round_trip_without_a_key_or_a_limit() {
+    let wire = Wire::Local;
+    let first = chunk(json!({"role":"assistant","content":"","reasoning":"pienso"}), Value::Null)
+        + &calls(wire, "", "call_1", "echo", &["{\"msg\":", "\"hola\"}"], 10, 3);
+    let r = run(wire, vec![ok(first), ok(says(wire, "Listo.", 20, 4))], Setup { effort: Some("high"), ..setup() });
+    let answer = r.result.as_ref().unwrap_or_else(|e| panic!("{} {}", e.code, e.message));
+    assert_eq!(answer.text, "Listo.");
+    assert_eq!(r.deltas, ["Listo."], "the reasoning is never shown");
+    assert_eq!(r.tool_calls, [("echo".to_owned(), json!({"msg":"hola"}))], "the call went through the bridge");
+    assert!(r.key_ok, "no Authorization or key header on any request");
+    assert_eq!(r.requests.len(), 2);
+    for request in &r.requests {
+        let keys: Vec<_> = request.as_object().unwrap().keys().map(String::as_str).collect();
+        for banned in ["max_completion_tokens", "max_tokens", "reasoning_effort", "reasoning"] { assert!(!keys.contains(&banned), "{banned}"); }
+        assert_eq!((request["stream"].clone(), request["stream_options"].clone(), request["model"].clone()), (json!(true), json!({"include_usage":true}), json!("qwen3:4b")));
+    }
+    assert_eq!(r.requests[1]["messages"][3], json!({"role":"tool","tool_call_id":"call_1","content":"eco: {\"msg\":\"hola\"}"}));
+    let usage = answer.usage.unwrap();
+    assert_eq!((usage.input, usage.output), (Some(30), Some(7)));
+}
+
+#[test]
+fn a_local_tool_the_bridge_did_not_list_is_tool_use_and_nothing_is_called() {
+    let wire = Wire::Local;
+    let r = run(wire, vec![ok(calls(wire, "", "call_1", "rm_rf", &["{}"], 1, 1))], setup());
+    assert_eq!(code(&r), "tool_use");
+    assert_eq!(r.result.err().unwrap().message, crate::assistant_local::fail("tool_use").message);
+    assert!(r.tool_calls.is_empty());
+}
+
+#[test]
+fn local_http_errors_are_the_local_servers_fixed_wording_and_no_key_is_needed() {
+    for (status, want) in [(404, "no_model"), (500, "server")] {
+        let body = json!({"error":{"message":SECRET_BODY}}).to_string();
+        let r = run(Wire::Local, vec![Step { status, body, delay: Duration::ZERO }], setup());
+        let err = r.result.err().unwrap();
+        assert_eq!((err.code, err.message.clone()), (want, crate::assistant_local::fail(want).message), "{status}");
+        assert!(!err.message.contains(SECRET_BODY));
+    }
+    // Unlike every other wire, a source with no key does not stop the run.
+    let bridge = Bridge::start(Arc::new(AtomicBool::new(false)), false);
+    let mock = Mock::new(Wire::Local, vec![ok(says(Wire::Local, "ok", 1, 1))]);
+    let req = NativeRequest { system: "S", prompt: "P", mcp_config: bridge.config(), max_turns: 20, wall_clock: Duration::from_secs(5), model: None, effort: None };
+    let keyless = ApiNativeRunner::new(Wire::Local, Arc::new(|| None), &mock.url, model(Wire::Local), None);
+    assert_eq!(keyless.run_native(&req, &AtomicBool::new(false), &|_| {}).unwrap().text, "ok");
+    assert_eq!(mock.requests().len(), 1);
 }
 
 // ---- (b) fail closed ----
@@ -425,6 +477,7 @@ fn expected(wire: Wire, status: u16, code: &'static str) -> AssistantError {
         Wire::Anthropic => crate::assistant_anthropic_api::fail(code),
         Wire::OpenAi => crate::assistant_openai_api::fail(code),
         Wire::Deepseek => crate::assistant_deepseek::status_error(status),
+        Wire::Local => crate::assistant_local::fail(code),
     }
 }
 

@@ -36,7 +36,7 @@ const BAD_ARGUMENTS: &str = "los argumentos de la llamada no son un objeto JSON 
 
 /// The wire format of an API engine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Wire { Anthropic, OpenAi, Deepseek }
+pub enum Wire { Anthropic, OpenAi, Deepseek, Local }
 
 impl Wire {
     /// The provider's own fixed wording for a failure code.
@@ -45,17 +45,18 @@ impl Wire {
             Self::Anthropic => crate::assistant_anthropic_api::fail,
             Self::OpenAi => crate::assistant_openai_api::fail,
             Self::Deepseek => crate::assistant_deepseek::native_fail,
+            Self::Local => crate::assistant_local::fail,
         }
     }
     fn fail(self, code: &'static str) -> AssistantError { self.failer()(code) }
     /// The engine id of `models` (its efforts).
-    fn engine(self) -> &'static str {
-        match self { Self::Anthropic => "anthropic-api", Self::OpenAi => "openai-api", Self::Deepseek => "deepseek" }
+    pub(crate) fn engine(self) -> &'static str {
+        match self { Self::Anthropic => "anthropic-api", Self::OpenAi => "openai-api", Self::Deepseek => "deepseek", Self::Local => "local" }
     }
 }
 
 /// Runs one native turn against a direct API. Built by the provider (`Provider::native_runner`), so it carries that provider's
-/// key source, endpoint, model and effort.
+/// key source (unused by `Local`, which sends no key), endpoint, model and effort.
 #[derive(Clone)]
 pub struct ApiNativeRunner {
     wire: Wire,
@@ -87,7 +88,7 @@ impl ApiNativeRunner {
     }
 
     #[cfg(test)]
-    fn parts(&self) -> (Wire, String, String, Option<String>) { (self.wire, self.url.clone(), self.model.clone(), self.effort.clone()) }
+    pub(crate) fn parts(&self) -> (Wire, String, String, Option<String>) { (self.wire, self.url.clone(), self.model.clone(), self.effort.clone()) }
 
     fn key(&self) -> Option<String> {
         let key = (self.key)()?;
@@ -104,12 +105,15 @@ impl ApiNativeRunner {
                 if let Some(effort) = effort { body["output_config"] = json!({"effort": effort}); }
                 body
             }
-            Wire::OpenAi => {
+            Wire::OpenAi | Wire::Local => {
                 let mut all = vec![json!({"role": "system", "content": system})];
                 all.extend(messages.iter().cloned());
-                let mut body = json!({"model": model, "messages": all, "stream": true, "stream_options": {"include_usage": true},
-                    "max_completion_tokens": crate::assistant_openai_api::MAX_COMPLETION_TOKENS});
-                if let Some(effort) = effort { body["reasoning_effort"] = json!(effort); }
+                let mut body = json!({"model": model, "messages": all, "stream": true, "stream_options": {"include_usage": true}});
+                // A local server decides its own limits and has no effort levels: any such field pollutes some models' answers.
+                if self.wire == Wire::OpenAi {
+                    body["max_completion_tokens"] = json!(crate::assistant_openai_api::MAX_COMPLETION_TOKENS);
+                    if let Some(effort) = effort { body["reasoning_effort"] = json!(effort); }
+                }
                 body
             }
             Wire::Deepseek => {
@@ -157,7 +161,7 @@ impl ApiNativeRunner {
 
     /// One streamed request. The HTTP and the reading run on a thread, so a cancel or the deadline is noticed within
     /// `WATCH_EVERY` even while the server is silent; the thread ends by itself at the request's own timeout.
-    fn request(&self, key: &str, body: &Value, cancel: &AtomicBool, deadline: Instant, on_text: &(dyn Fn(&str) + Sync)) -> Result<Reply> {
+    fn request(&self, key: Option<&str>, body: &Value, cancel: &AtomicBool, deadline: Instant, on_text: &(dyn Fn(&str) + Sync)) -> Result<Reply> {
         enum Update { Text(String), Done(Result<Reply>) }
         let wire = self.wire;
         let check = || {
@@ -166,7 +170,7 @@ impl ApiNativeRunner {
             else { Ok(()) }
         };
         check()?;
-        let (url, key, body) = (self.url.clone(), key.to_owned(), body.to_string());
+        let (url, key, body) = (self.url.clone(), key.map(str::to_owned), body.to_string());
         let abandoned = Arc::new(AtomicBool::new(false));
         let _abandon_on_exit = AbandonOnExit(abandoned.clone());
         let flag = abandoned.clone();
@@ -178,9 +182,11 @@ impl ApiNativeRunner {
                 let left = deadline.saturating_duration_since(Instant::now());
                 if left.is_zero() { return Err(wire.fail("timeout")); }
                 let response = match wire {
-                    Wire::Anthropic => crate::assistant_anthropic_api::send(&url, &key, &body, left)?,
-                    Wire::OpenAi => crate::assistant_openai_api::post(&url, &key, &body, left, &flag)?,
-                    Wire::Deepseek => crate::assistant_deepseek::send_request(&url, &key, &body, left, "text/event-stream")?,
+                    Wire::Anthropic => crate::assistant_anthropic_api::send(&url, key.as_deref().unwrap_or_default(), &body, left)?,
+                    Wire::OpenAi => crate::assistant_openai_api::post(&url, key.as_deref().unwrap_or_default(), &body, left, &flag)?,
+                    Wire::Deepseek => crate::assistant_deepseek::send_request(&url, key.as_deref().unwrap_or_default(), &body, left, "text/event-stream")?,
+                    // No key, so no `Authorization` header: a local server is never handed a credential.
+                    Wire::Local => crate::assistant_openai_api::post_with(&url, None, &body, left, &flag, wire.failer())?,
                 };
                 let mut parser = stream::parser(wire);
                 stream::read(response.into_reader(), wire, &alive, &mut *parser, &mut |text| tx.send(Update::Text(text.to_owned())).map_err(|_| wire.fail("cancelled")))?;
@@ -290,7 +296,7 @@ impl NativeRunner for ApiNativeRunner {
             else { Ok(()) }
         };
         check()?;
-        let key = self.key().ok_or_else(|| wire.fail("no_key"))?;
+        let key = if wire == Wire::Local { None } else { Some(self.key().ok_or_else(|| wire.fail("no_key"))?) };
         // What the engine chose for this turn, held to the same table the provider checks: an unknown effort never reaches the request.
         let model = req.model.map(|m| models::canonical(wire.engine(), m)).filter(|m| valid_model(m)).unwrap_or(&self.model);
         let effort = req.effort.and_then(|e| models::find_effort(wire.engine(), model, e)).or(self.effort.as_deref());
@@ -302,7 +308,7 @@ impl NativeRunner for ApiNativeRunner {
             // Listed again for every request: a plan-mode toggle changes what the model may see (S2).
             let (tools, names) = self.convert(&bridge.tools()?);
             check()?;
-            let reply = self.request(&key, &self.body(model, effort, req.system, &tools, &messages), cancel, deadline, on_text)?;
+            let reply = self.request(key.as_deref(), &self.body(model, effort, req.system, &tools, &messages), cancel, deadline, on_text)?;
             sum(&mut total, &reply.usage);
             reported = reply.model.clone().or(reported);
             self.record_spend(model, &reply.usage);
