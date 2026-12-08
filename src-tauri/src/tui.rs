@@ -3221,8 +3221,9 @@ fn render_rail(frame: &mut Frame, p: &layout::Panels, state: &State, content: &C
     let chat_area = theme::block(AETHER_TITLE).inner(p.aether);
     let focus = state.focus == Focus::Input && state.modal.is_none();
     let quiet = Style::new().fg(theme::MUTED);
-    // AETHER in pixels over the rail (S9), from the planet's lavender to the pink of its ring.
-    let mark = wordmark();
+    // AETHER in pixels over the rail (S9), as lit glass, and its reflection on the row of air under it unless the
+    // filter is written there.
+    let mark = wordmark(content.filter.is_none());
     let mark_area = Rect::new(list.x + 1, p.hud.y + 1, WORDMARK_COLS.min(list.width.saturating_sub(1)), mark.len() as u16);
     frame.render_widget(Paragraph::new(mark), mark_area);
     let lit = match (state.modal, state.focus) {
@@ -3420,27 +3421,60 @@ const LETTERS: [(char, [&str; 5]); 5] = [
 /// The wordmark's width: six letters of three columns and a column between each two.
 const WORDMARK_COLS: u16 = 23;
 
-/// «AETHER» in half-block pixels (bandeja-riel-orbita S9): 23 cells by 3 rows, each column a step from
-/// `theme::LAVENDER` to the ring's pink (`universe::RING`). Two pixel rows per row of cells: `▀` for a lit top pixel
-/// (over the lit bottom one's colour when both are), `▄` for a lit bottom one alone; an unlit pixel is the night.
-fn wordmark() -> Vec<Line<'static>> {
+/// Pixel columns each pixel row of the wordmark's body is shifted by: the light falls across the letters, not straight
+/// down them.
+const WORDMARK_SLANT: usize = 2;
+/// How far towards the ring's pink the wordmark's lit edge gets at its last column.
+const WORDMARK_EDGE: f32 = 0.5;
+/// How far into the night each half row of the wordmark's reflection is, the nearer one first.
+const WORDMARK_REFLECTION: [f32; 2] = [0.45, 0.75];
+
+/// The colour of the wordmark's pixel at (`row`, `col`): glass lit from above. Its top row is the lit edge, from the
+/// bright star's white to half way to the ring's pink; under it the body goes from `theme::LAVENDER` to the ring's pink
+/// (`universe::RING`) along a slanted light (`WORDMARK_SLANT`). Each is a mix of two of the theme's colours and never of
+/// three, which is what lets `/theme` recolour it (`theme::repaint`).
+fn wordmark_ink(row: usize, col: usize) -> ratatui::style::Color {
+    let last = usize::from(WORDMARK_COLS) - 1;
+    if row == 0 {
+        return theme::mix(universe::BRIGHT_STAR, universe::RING, WORDMARK_EDGE * col as f32 / last as f32);
+    }
+    let body_rows = LETTERS[0].1.len() - 1;
+    theme::mix(theme::LAVENDER, universe::RING, (col + WORDMARK_SLANT * (row - 1)) as f32 / (last + WORDMARK_SLANT * (body_rows - 1)) as f32)
+}
+
+/// «AETHER» in half-block pixels (bandeja-riel-orbita S9), 23 cells by 3 rows, as lit glass (`wordmark_ink`). Two pixel
+/// rows per row of cells: `▀` for a lit top pixel (over the lit bottom one's colour when both are), `▄` for a lit
+/// bottom one alone; an unlit pixel is the night.
+///
+/// `reflected` adds a fourth row under it, the word's reflection as on a pane of glass: its two lowest pixel rows
+/// mirrored, in the night sky's dim violet (`theme::CALM`), each half row further into the night
+/// (`WORDMARK_REFLECTION`). It is the row of air over the rail's list, so it is left out when something is written
+/// there (the filter).
+fn wordmark(reflected: bool) -> Vec<Line<'static>> {
     let width = usize::from(WORDMARK_COLS);
+    let rows = LETTERS[0].1.len();
     let lit = |row: usize, col: usize| -> bool {
         let (letter, dx) = (col / 4, col % 4);
-        row < 5 && dx < 3 && LETTERS.iter().find(|(c, _)| *c == "AETHER".as_bytes()[letter] as char).is_some_and(|(_, rows)| rows[row].as_bytes()[dx] == b'#')
+        row < rows && dx < 3 && LETTERS.iter().find(|(c, _)| *c == "AETHER".as_bytes()[letter] as char).is_some_and(|(_, rows)| rows[row].as_bytes()[dx] == b'#')
     };
-    (0..3)
+    // The colour of half row `half` at `col`, `None` for the night: the letters' pixel rows, a half row of air, then the
+    // reflection, which reads the letters from their last pixel row up.
+    let pixel = |half: usize, col: usize| {
+        let mirrored = half.checked_sub(rows + 1).filter(|at| *at < WORDMARK_REFLECTION.len());
+        match mirrored {
+            Some(at) => lit(rows - 1 - at, col).then(|| theme::mix(theme::CALM, universe::NIGHT, WORDMARK_REFLECTION[at])),
+            None => lit(half, col).then(|| wordmark_ink(half, col)),
+        }
+    };
+    (0..if reflected { 4 } else { 3 })
         .map(|line| {
             Line::from(
                 (0..width)
-                    .map(|col| {
-                        let colour = theme::mix(theme::LAVENDER, universe::RING, col as f32 / (width - 1) as f32);
-                        match (lit(2 * line, col), lit(2 * line + 1, col)) {
-                            (true, true) => Span::styled("▀", Style::new().fg(colour).bg(colour)),
-                            (true, false) => Span::styled("▀", Style::new().fg(colour)),
-                            (false, true) => Span::styled("▄", Style::new().fg(colour)),
-                            (false, false) => Span::raw(" "),
-                        }
+                    .map(|col| match (pixel(2 * line, col), pixel(2 * line + 1, col)) {
+                        (Some(top), Some(bottom)) => Span::styled("▀", Style::new().fg(top).bg(bottom)),
+                        (Some(top), None) => Span::styled("▀", Style::new().fg(top)),
+                        (None, Some(bottom)) => Span::styled("▄", Style::new().fg(bottom)),
+                        (None, None) => Span::raw(" "),
                     })
                     .collect::<Vec<_>>(),
             )
@@ -3456,7 +3490,10 @@ fn render_peek(frame: &mut Frame, area: Rect, session: &detail::Model) {
     let width = usize::from(area.width);
     let quiet = Style::new().fg(theme::MUTED);
     let brand = session.who.color;
-    let mut lines: Vec<Line<'static>> = vec![Line::from(vec![Span::styled("─".repeat(6.min(width)), Style::new().fg(brand)), Span::styled("─".repeat(width.saturating_sub(6)), Style::new().fg(theme::FAINT))]), Line::raw("")];
+    // The rule: its agent's colour, then a hairline that fades into the night like the ones of the rail's projects.
+    let mut rule = vec![Span::styled("─".repeat(6.min(width)), Style::new().fg(brand))];
+    rule.extend(roster::hairline(width.saturating_sub(6)));
+    let mut lines: Vec<Line<'static>> = vec![Line::from(rule), Line::raw("")];
     lines.extend(session.mascot.iter().cloned());
     lines.push(Line::raw(""));
     lines.push(Line::styled(format!("{} {}", session.who.icon, session.name), Style::new().fg(brand).add_modifier(Modifier::BOLD)));
