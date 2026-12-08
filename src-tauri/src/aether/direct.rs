@@ -79,13 +79,17 @@ impl Aether {
         self.stop.store(false, std::sync::atomic::Ordering::SeqCst);
         let mut call = call.clone();
         if let Some(raw) = call.args.get("target").and_then(|v| v.as_str()).map(str::to_owned) {
-            // A write prefers the alive terminals a word could name; reading, or forgetting an ended one, does not.
-            match self.resolve_reference(&raw, call.tool != "terminal_agents" && call.tool != work::FORGET) {
-                Ok(id) => call.args["target"] = serde_json::json!(format!("t-{id}")),
-                Err(why) => {
-                    let _ = self.refuse(&call.tool, &why);
-                    self.state("reposo");
-                    return Ok(Direct::Refused(why));
+            let global_target = matches!(call.tool.as_str(), "message_agent" | "stop_agent")
+                && super::dispatch::global::is_global_selector(&raw);
+            if !global_target {
+                // A write prefers the alive terminals a word could name; reading, or forgetting an ended one, does not.
+                match self.resolve_reference(&raw, call.tool != "terminal_agents" && call.tool != work::FORGET) {
+                    Ok(id) => call.args["target"] = serde_json::json!(format!("t-{id}")),
+                    Err(why) => {
+                        let _ = self.refuse(&call.tool, &why);
+                        self.state("reposo");
+                        return Ok(Direct::Refused(why));
+                    }
                 }
             }
         }

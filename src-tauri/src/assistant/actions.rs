@@ -761,6 +761,89 @@ impl Registry {
             Err(why) => Err(AssistantError::new("action_failed", why)),
         }
     }
+
+    /// Executes one already user-approved `term_write` target inside a confirmed global broadcast, keeping the exact
+    /// payload checks, audit row, owner recheck, echo pacing and Enter submission of a single confirmed write without
+    /// the desktop single-context `MAX_TARGETS` cut.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn execute_approved_write(
+        &self,
+        target: &Target,
+        owner: &ExpectedOwner,
+        raw_text: &str,
+        term: &dyn Terminals,
+        memory: Option<&Memory>,
+        waiting: &[String],
+        now: u64,
+    ) -> Result<ActionOutcome, AssistantError> {
+        let text = clean_message(raw_text);
+        if text.is_empty() { return Err(invalid("El mensaje a enviar está vacío")); }
+        if text.starts_with('!') { return Err(invalid("Un mensaje que empieza con ! ejecutaría un comando de shell; no se permite")); }
+        if text.chars().count() > MAX_PAYLOAD_CHARS { return Err(invalid("El mensaje a enviar es demasiado largo")); }
+        if let super::policy::Danger::Deny(why) = super::policy::danger(&text) {
+            return Err(AssistantError::new("action_blocked", format!("Bloqueado por seguridad: {why}")));
+        }
+        let Some(memory) = memory else {
+            return Err(AssistantError::new("audit_unavailable", "No hay registro de auditoría disponible; no se ejecuta nada sin dejar constancia."));
+        };
+        let target_label = label(target);
+        let proposal = Proposal {
+            title: "Mensaje global a agentes".into(),
+            target_session: target.reference.clone(),
+            action: ACTION_WRITE.into(),
+            payload: text.clone(),
+            explanation: "Acción global confirmada por el usuario".into(),
+            launch: LaunchOptions::default(),
+        };
+        let plan = Plan::Write { hosted_id: target.hosted_id.clone(), owner: owner.clone(), text };
+        let audit_target = format!("{} | {} | host={} owner={}", proposal.target_session, target_label, target.hosted_id, owner.session_id);
+        let audit = entry(&proposal, &audit_target, now, true, "pending");
+        memory.audit_insert(&audit).map_err(|_| AssistantError::new("audit_unavailable", "No se pudo escribir el registro de auditoría; no se ejecutó nada."))?;
+        let result = run(&plan, term, waiting, echo::Pace::of_run());
+        let status = match &result { Ok(_) => "ok", Err(_) => "failed" };
+        let _ = memory.audit_update_status(&audit.id, status);
+        match result {
+            Ok(d) => Ok(ActionOutcome { status: "ok", message: d.message, spawned: d.spawned }),
+            Err(why) => Err(AssistantError::new("action_failed", why)),
+        }
+    }
+
+    /// Executes one already user-approved `term_kill` target inside a confirmed global stop, keeping the exact
+    /// audit row and owner recheck of a single confirmed stop without the desktop single-context `MAX_TARGETS` cut.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn execute_approved_kill(
+        &self,
+        target: &Target,
+        owner: Option<&ExpectedOwner>,
+        term: &dyn Terminals,
+        memory: Option<&Memory>,
+        waiting: &[String],
+        now: u64,
+    ) -> Result<ActionOutcome, AssistantError> {
+        let Some(memory) = memory else {
+            return Err(AssistantError::new("audit_unavailable", "No hay registro de auditoría disponible; no se ejecuta nada sin dejar constancia."));
+        };
+        let target_label = label(target);
+        let proposal = Proposal {
+            title: "Detención global de terminales".into(),
+            target_session: target.reference.clone(),
+            action: ACTION_KILL.into(),
+            payload: String::new(),
+            explanation: "Acción global confirmada por el usuario".into(),
+            launch: LaunchOptions::default(),
+        };
+        let plan = Plan::Kill { hosted_id: target.hosted_id.clone(), owner: owner.cloned() };
+        let audit_target = format!("{} | {} | host={} owner={}", proposal.target_session, target_label, target.hosted_id, owner.map_or("-", |o| o.session_id.as_str()));
+        let audit = entry(&proposal, &audit_target, now, true, "pending");
+        memory.audit_insert(&audit).map_err(|_| AssistantError::new("audit_unavailable", "No se pudo escribir el registro de auditoría; no se ejecutó nada."))?;
+        let result = run(&plan, term, waiting, echo::Pace::of_run());
+        let status = match &result { Ok(_) => "ok", Err(_) => "failed" };
+        let _ = memory.audit_update_status(&audit.id, status);
+        match result {
+            Ok(d) => Ok(ActionOutcome { status: "ok", message: d.message, spawned: d.spawned }),
+            Err(why) => Err(AssistantError::new("action_failed", why)),
+        }
+    }
 }
 
 fn entry(p: &Proposal, target: &str, now: u64, approved: bool, status: &str) -> AuditEntry {

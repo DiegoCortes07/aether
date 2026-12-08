@@ -294,6 +294,9 @@ enum Op {
     Pipeline(Box<pipeline::PipelineOp>),
     /// One call of a tool of an MCP server (C6): asked, unless the user allowlisted the tool as read-only.
     McpCall(Box<mcp_tools::McpCallOp>),
+    /// A global multi-agent action (`message_agent` / `stop_agent` with `target: "all"` or `targets: [...]`):
+    /// always confirmed once with all recipients and omitted agents listed.
+    GlobalAgents(Box<dispatch::global::GlobalAgentsOp>),
 }
 
 impl Op {
@@ -322,6 +325,7 @@ impl Op {
             Op::LiveTest(_) => live_test_tools::AUDIT,
             Op::Pipeline(p) => p.kind(),
             Op::McpCall(_) => mcp_tools::AUDIT,
+            Op::GlobalAgents(g) => g.kind(),
         }
     }
     fn target(&self) -> String {
@@ -349,6 +353,7 @@ impl Op {
             Op::LiveTest(_) => "local live test".into(),
             Op::Pipeline(p) => p.target(),
             Op::McpCall(c) => c.target(),
+            Op::GlobalAgents(g) => g.target(),
         }
     }
     /// The ops only a command the user typed proposes (or that must never be confirmed by voice).
@@ -480,6 +485,8 @@ pub struct Aether {
     epoch: Arc<AtomicU64>,
     /// When projects were created alone, newest last (they are rationed like the other automatic actions).
     creates: Mutex<Vec<u64>>,
+    /// When confirmed global multi-agent actions ran, newest last (rate-limited per window).
+    global_ops: Mutex<Vec<u64>>,
     turn: Mutex<()>,
     pending: Mutex<Option<Pending>>,
     /// What the reply that asked the open question left to do after it (`backlog.rs`): its later action calls and the
@@ -1460,6 +1467,7 @@ fn op_summary(op: &Op) -> String {
         Op::LiveTest(_) => "iniciar en segundo plano la prueba local del plan que se muestra".into(),
         Op::Pipeline(p) => p.summary(),
         Op::McpCall(c) => c.summary(),
+        Op::GlobalAgents(g) => g.summary(),
         Op::Run(r) => format!(
             "ejecutar «{}» en {}",
             clean(&r.command, 200),
@@ -1507,6 +1515,7 @@ fn op_parts(op: &Op) -> Vec<ConfirmPart> {
         Op::ScheduleIntegration(s) => s.confirm_parts(),
         Op::LiveTest(plan) => live_test_tools::approval_parts(plan),
         Op::McpCall(c) => c.parts(),
+        Op::GlobalAgents(g) => g.parts(),
         Op::Edit(e) => vec![
             ConfirmPart::action(format!(
                 "editar {} ({} líneas cambiadas)",
@@ -1536,6 +1545,9 @@ const HINT_ARGS: [&str; 12] = ["target", "mission", "session", "sessionId", "pat
 fn call_hint(call: &Call) -> String {
     if matches!(call.tool.as_str(), "mission_handoff" | research::TOOL | research::INTENT) { return String::new(); }
     if let Some(shape) = session_hint(call) { return clean(&shape, 60); }
+    if let Some(arr) = call.args.get("targets").and_then(|v| v.as_array()).filter(|a| !a.is_empty()) {
+        return format!("{} agentes", arr.len());
+    }
     HINT_ARGS.iter().map(|key| call.text(key)).find(|value| !value.is_empty()).map(|value| clean(&value, 60)).unwrap_or_default()
 }
 
@@ -1645,7 +1657,7 @@ impl Aether {
         let roots = Arc::new(Mutex::new(None));
         let snapshot = snapshot::Snapshot::new(assistant.clone(), roots.clone());
         let project_state = project_state::ProjectState::new(assistant.clone(), runner.clone());
-        let engine = Arc::new(Self { me: OnceLock::new(), snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, github_ci: github_ci::GithubCi::new(), mcp: mcp_tools::State::default(), task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), prefetch: AtomicBool::new(!cfg!(test)), turn_edits: AtomicBool::new(false), user_cut: AtomicUsize::new(0), code_target: Mutex::new(None), read_cursors: Default::default(), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), backlog: Mutex::new(None), live_tasks: Mutex::new(Vec::new()), ledger: open_question::Ledger::default(), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), thread: thread::State::default(), memory_client: Mutex::new(None), #[cfg(test)] web_search_fake: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), mission_stops: Default::default(), mission_deliveries: Mutex::new(HashMap::new()), scheduled: deferred_integrate::Schedules::default(), pipelines: pipeline::State::default(), background: background::Jobs::default(), integrators: resolve::Integrators::default(), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), launch_ack: Mutex::new(Arc::new(dispatch::effective::system_ack)), call_in_flight: Mutex::new(None), skips: Mutex::new(SkipTally::default()), launch_note: Mutex::new(None), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None), #[cfg(test)] native_runner_for: Mutex::new(None), #[cfg(test)] force_envelope: AtomicBool::new(false) });
+        let engine = Arc::new(Self { me: OnceLock::new(), snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, github_ci: github_ci::GithubCi::new(), mcp: mcp_tools::State::default(), task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), prefetch: AtomicBool::new(!cfg!(test)), turn_edits: AtomicBool::new(false), user_cut: AtomicUsize::new(0), code_target: Mutex::new(None), read_cursors: Default::default(), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), global_ops: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), backlog: Mutex::new(None), live_tasks: Mutex::new(Vec::new()), ledger: open_question::Ledger::default(), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), thread: thread::State::default(), memory_client: Mutex::new(None), #[cfg(test)] web_search_fake: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), mission_stops: Default::default(), mission_deliveries: Mutex::new(HashMap::new()), scheduled: deferred_integrate::Schedules::default(), pipelines: pipeline::State::default(), background: background::Jobs::default(), integrators: resolve::Integrators::default(), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), launch_ack: Mutex::new(Arc::new(dispatch::effective::system_ack)), call_in_flight: Mutex::new(None), skips: Mutex::new(SkipTally::default()), launch_note: Mutex::new(None), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None), #[cfg(test)] native_runner_for: Mutex::new(None), #[cfg(test)] force_envelope: AtomicBool::new(false) });
         // C4 S8: a pipeline that had a step in flight when the app stopped is paused; nothing is launched by loading it.
         engine.recover_pipelines();
         engine
@@ -2177,6 +2189,7 @@ impl Aether {
                 let live_test = matches!(&pending, Pending::Op { op: Op::LiveTest(_), .. });
                 let pipeline = matches!(&pending, Pending::Op { op: Op::Pipeline(_), .. });
                 let mcp_call = matches!(&pending, Pending::Op { op: Op::McpCall(_), .. });
+                let global_agents = matches!(&pending, Pending::Op { op: Op::GlobalAgents(_), .. });
                 let typed = matches!(&pending, Pending::Op { op, .. } if op.typed_only());
                 *slot = Some(pending);
                 drop(slot);
@@ -2191,6 +2204,8 @@ impl Aether {
                     "Por seguridad, iniciar, reanudar o cancelar un pipeline solo lo autorizo si lo escribes con el teclado. Por voz solo puedes decir «no».".to_owned()
                 } else if mcp_call {
                     "Por seguridad, llamar a una herramienta MCP (un programa externo) solo lo autorizo si lo escribes con el teclado. Por voz solo puedes decir «no».".to_owned()
+                } else if global_agents {
+                    "Por seguridad, las acciones globales sobre varios agentes solo las autorizo si las confirmas con el teclado. Por voz solo puedes decir «no».".to_owned()
                 } else if live_test {
                     "Para iniciar la prueba local, confirma el plan con el teclado. Por voz solo puedes decir «no».".to_owned()
                 } else if delivery {
@@ -4416,6 +4431,13 @@ impl Aether {
             if self.stop.load(Ordering::SeqCst) { return Err("AETHER está detenido; no hice nada".into()); }
             if self.plan_mode() && !c.allowlisted() { return Err(PLAN_REFUSAL.into()); }
         }
+        if matches!(op, Op::GlobalAgents(_)) {
+            if !approved {
+                return Err("las acciones globales sobre varios agentes requieren tu confirmación explícita; no hice nada".into());
+            }
+            if self.stop.load(Ordering::SeqCst) { return Err("AETHER está detenido; no hice nada".into()); }
+            if self.plan_mode() { return Err(PLAN_REFUSAL.into()); }
+        }
         if matches!(op, Op::Pipeline(_)) && !approved {
             return Err("iniciar, reanudar o cancelar un pipeline requiere tu confirmación explícita; no hice nada".into());
         }
@@ -4440,6 +4462,7 @@ impl Aether {
         let payload = match op {
             Op::Delegate(m) => m.audit_payload(),
             Op::McpCall(c) => c.audit_payload(),
+            Op::GlobalAgents(g) => g.audit_payload(),
             Op::Edit(e) => autonomy_audit_payload(
                 "in_place",
                 &[e.rel_path.to_string_lossy().replace('\\', "/")],
@@ -4507,6 +4530,7 @@ impl Aether {
             Op::LiveTest(plan) => self.start_live_test(plan),
             Op::Pipeline(p) => self.run_pipeline_op(p, memory),
             Op::McpCall(c) => self.run_mcp_call(c),
+            Op::GlobalAgents(g) => self.execute_global_agents(g),
         }
     }
 

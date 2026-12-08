@@ -5,6 +5,7 @@
 pub(crate) mod control;
 pub(crate) mod diff;
 pub(crate) mod effective;
+pub(crate) mod global;
 pub(crate) mod integrate;
 pub(crate) mod models;
 pub(crate) mod router;
@@ -22,3 +23,5 @@ mod watch_tests;
 pub(crate) mod worktree_tests;
 #[cfg(test)]
 mod tools_tests;
+#[cfg(test)]
+mod global_tests;

@@ -1533,6 +1533,48 @@ impl Assistant {
         self.actions.execute_confirmed(token, proposal, confirmation, &*term, memory.as_deref(), &waiting, crate::collector::now_ms())
     }
 
+    /// Executes one already user-approved `term_write` inside a confirmed global multi-agent operation.
+    pub(crate) fn execute_approved_global_write(
+        &self,
+        target: &actions::Target,
+        owner: &crate::terminal::protocol::ExpectedOwner,
+        text: &str,
+    ) -> Result<actions::ActionOutcome, AssistantError> {
+        let term = self.terminals.lock().unwrap().clone()
+            .ok_or_else(|| AssistantError::new("action_failed", "No hay conexión con las terminales de Radar"))?;
+        let memory = self.memory.lock().unwrap().clone();
+        let waiting = waiting_sessions(&self.store.snapshot());
+        self.actions.execute_approved_write(target, owner, text, &*term, memory.as_deref(), &waiting, crate::collector::now_ms())
+    }
+
+    /// Executes one already user-approved `term_kill` inside a confirmed global multi-agent operation.
+    pub(crate) fn execute_approved_global_kill(
+        &self,
+        target: &actions::Target,
+        owner: Option<&crate::terminal::protocol::ExpectedOwner>,
+    ) -> Result<actions::ActionOutcome, AssistantError> {
+        let term = self.terminals.lock().unwrap().clone()
+            .ok_or_else(|| AssistantError::new("action_failed", "No hay conexión con las terminales de Radar"))?;
+        let memory = self.memory.lock().unwrap().clone();
+        let waiting = waiting_sessions(&self.store.snapshot());
+        self.actions.execute_approved_kill(target, owner, &*term, memory.as_deref(), &waiting, crate::collector::now_ms())
+    }
+
+    /// Records a security-blocked action proposal in the audit log, matching `propose_with`.
+    pub(crate) fn record_blocked_action(&self, action: &str, target: &str, payload: &str) {
+        if let Some(m) = self.memory.lock().unwrap().clone() {
+            let _ = m.audit_insert(&crate::persistence::AuditEntry {
+                id: uuid::Uuid::new_v4().to_string(),
+                timestamp: crate::collector::now_ms(),
+                action_kind: action.to_owned(),
+                target_session: Some(clean(target, 120)),
+                payload: redact(payload).chars().take(500).collect(),
+                approved_by_user: false,
+                execution_status: "blocked".into(),
+            });
+        }
+    }
+
     /// The user clicked "Rechazar".
     pub fn reject_action(&self, token: &str) {
         let memory = self.memory.lock().unwrap().clone();
