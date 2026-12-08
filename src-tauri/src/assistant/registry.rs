@@ -206,7 +206,8 @@ const ROWS: [EngineInfo; 13] = [
     // Z.ai general API (not the coding plan endpoint /api/coding/paas/v4): https://docs.z.ai/api-reference/llm/chat-completion. NO VERIFICADO: stream_options, and the key variable name (ZAI_API_KEY comes from pi-ai).
     compat_engine!("zai", "Z.ai", "https://api.z.ai/api/paas/v4/chat/completions", "zai-api-key", "ZAI_API_KEY", "AETHER_ZAI_MODEL"),
     // Gemini OpenAI-compatible endpoint: https://ai.google.dev/gemini-api/docs/openai. NO VERIFICADO: the token-cap field and the developer role (neither is sent).
-    compat_engine!("gemini", "Gemini", "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", "gemini-api-key", "GEMINI_API_KEY", "AETHER_GEMINI_MODEL"),
+    // Its own identity: the theme paints "gemini" as AGY (Antigravity), which this API row is not.
+    EngineInfo { identity: "gemini-api", spend_brand: "gemini-api", ..compat_engine!("gemini", "Gemini", "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", "gemini-api-key", "GEMINI_API_KEY", "AETHER_GEMINI_MODEL") },
 ];
 
 pub(crate) static ENGINES: [EngineInfo; ROWS.len()] = ROWS;

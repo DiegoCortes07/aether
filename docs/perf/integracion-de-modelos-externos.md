@@ -271,8 +271,34 @@ en su referencia oficial), la clave por `/key openrouter` u `OPENROUTER_API_KEY`
 - El gasto todavía no se estima, aunque OpenRouter informa `usage.cost`.
 - Cómo añadir otra API compatible: sección «Adding another compatible API» de `docs/aether-providers.md`.
 
-Pendiente: filas para Groq, Gemini y Kimi (cada una es una línea más sus pruebas). También las filas compatibles con Anthropic,
-que el proveedor genérico todavía no admite.
+**Manías y más filas (2026-12-08).** Cada fila compatible puede declarar `Quirks`, inspiradas en el `compat` de pi-ai: el campo de
+tokens máximos, si se envía el uso en el streaming y si acepta el rol `developer`. El valor por defecto es el comportamiento
+anterior. Hay cuatro filas nuevas, con la dirección comprobada en la documentación oficial de cada proveedor:
+
+- `groq`: `https://api.groq.com/openai/v1/chat/completions`.
+- `kimi`: `https://api.moonshot.ai/v1/chat/completions`, también con `/key moonshot`.
+- `zai`: `https://api.z.ai/api/paas/v4/chat/completions`.
+- `gemini`: `https://generativelanguage.googleapis.com/v1beta/openai/chat/completions`.
+
+Kimi Code y el *coding plan* de Z.ai son productos aparte, con direcciones y claves propias, y no están en el registro.
+
+**Coordinación con otras ramas (2026-12-08).**
+
+- `aether/modelos-auto-y-panel-agentes-92de9e` (descubrimiento de modelos desde las CLI y archivos de caché) cambia
+  `assistant/models.rs`, igual que esta rama:
+  - Su `Catalogue` no tiene `Free`. Al integrar las dos ramas, debe añadir `Free => &[]` en `seed` y en `source_of`, y mantener
+    `is_free` y `has_models` de esta rama.
+  - Su descubrimiento no consulta APIs por HTTP. Para que las filas compatibles muestren sus modelos reales falta una fuente
+    `GET {base}/models` por fila (con su clave). Esa fuente reutilizaría su copia guardada, su refresco en segundo plano y su
+    última lista conocida, sin abrir la red al mostrar el selector.
+- `aether/arreglar-la-cadena-de-proveedores-y-el-611e43` es una instantánea en pausa sobre un `main` antiguo. Toca `engine.rs`,
+  `assistant_openai_api.rs`, `panel.rs` y `keys.rs`. Hay que rehacerla sobre el registro, no fusionarla tal cual.
+
+Pendiente:
+
+- Filas compatibles con Anthropic (MiniMax, o la vía Anthropic de OpenRouter), que el proveedor genérico todavía no admite.
+- El descubrimiento de modelos por HTTP.
+- El gasto a partir de `usage.cost` de OpenRouter.
 
 **Objetivo:** uno o dos ids nuevos (por ejemplo `compat-openai` y `compat-anthropic`), cada uno con preajustes de una **lista
 cerrada**, más un preajuste local restringido a loopback.

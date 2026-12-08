@@ -1281,6 +1281,12 @@ mod registry_pins {
     use super::*;
 
     #[test]
+    fn the_gemini_api_row_does_not_wear_agy() {
+        assert_ne!(provider_identity("gemini"), theme::identity("agy"), "the Gemini API row is not Antigravity");
+        assert_eq!(provider_identity("agy"), theme::identity("agy"));
+    }
+
+    #[test]
     fn the_label_and_the_identity_of_every_provider_are_what_they_were() {
         let labels = [("auto", "auto"), ("claude", "Claude"), ("openai", "Codex"), ("deepseek", "DeepSeek"), ("agy", "AGY"), ("anthropic-api", "Anthropic API"), ("openai-api", "OpenAI API"), ("opencode", "OpenCode")];
         for (id, label) in labels { assert_eq!(provider_label(id), label, "{id}"); }
