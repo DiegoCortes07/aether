@@ -530,6 +530,8 @@ struct Turn {
 
 pub(in crate::tui) struct Panel {
     log: Log,
+    /// What arrived while it was looked at and still settles: since when, and the frame it is drawn at. One of a kind.
+    arrivals: Vec<(super::Arrival, Instant, usize)>,
     pub(in crate::tui) live_test: super::super::live_test_view::Viewer,
     /// The whole conversation as drawn at one width (`rendered_rows`), and where the buttons of its open selector
     /// (`buttons`) and its newest entries (`newest`) are in it; laid out again only when the log or the width changed.
@@ -666,7 +668,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     pub(in crate::tui) fn new(engine: Arc<dyn Engine>, events: Receiver<AetherEvent>) -> Self {
         let log = Log::default();
         let edits = engine.edits_enabled();
-        Self { edits, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: Some(engine), events: Some(Box::new(move || events.try_recv().map(PanelEvent::Plain))), tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), question: None, waiting: None, scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT }
+        Self { edits, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, arrivals: Vec::new(), live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: Some(engine), events: Some(Box::new(move || events.try_recv().map(PanelEvent::Plain))), tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), question: None, waiting: None, scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT }
     }
 
     /// `/provider <name>` (T10, S10, S11): saves the choice through the assistant (one audited, atomic write), reads it back, and
@@ -1178,6 +1180,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             return CLEAR_BUSY;
         }
         self.log.clear();
+        self.arrivals.clear();
         self.rendered.take();
         self.scroll.set(0);
         self.mark = self.log.pushed();
@@ -1565,7 +1568,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     pub(in crate::tui) fn unavailable(reason: &str) -> Self {
         let mut log = Log::default();
         log.push(Entry::Notice(reason.to_owned()));
-        Self { edits: false, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: None, events: None, tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), question: None, waiting: None, scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT }
+        Self { edits: false, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, arrivals: Vec::new(), live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: None, events: None, tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), question: None, waiting: None, scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT }
     }
 
     /// First run: one non-blocking note suggesting `/setup`, only while `none_ready` and never after it was shown once. The offer
@@ -1606,9 +1609,34 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         self.turn.is_some()
     }
 
-    /// Whether a live row with a spinner is on screen: a running turn (and its tool row) or a running `!` line.
+    /// Whether something moves on screen: a live row with a spinner, of a running turn (and its tool row) or a running
+    /// `!` line, or an entry that just arrived and settles.
     pub(in crate::tui) fn moving(&self) -> bool {
-        self.turn.is_some() || self.shell.is_some()
+        self.turn.is_some() || self.shell.is_some() || !self.arrivals.is_empty()
+    }
+
+    /// `arrival` is now the newest entry of its kind. Only what the user sees arrive settles: with the view scrolled up,
+    /// or held by a selection, it is simply there; and what a resumed conversation shows was there already.
+    fn arrive(&mut self, arrival: super::Arrival) {
+        if self.scroll.get() > 0 || self.selection_held.get() { return; }
+        self.arrivals.retain(|(kind, ..)| *kind != arrival);
+        self.arrivals.push((arrival, Instant::now(), 0));
+    }
+
+    /// What settles now and the frame each is at.
+    pub(super) fn arriving(&self) -> impl Iterator<Item = (super::Arrival, usize)> + '_ {
+        self.arrivals.iter().map(|(arrival, _, frame)| (*arrival, *frame))
+    }
+
+    /// Moves the arrivals to the frame of now and forgets the ones that ended, so the loop rests again; whether any did.
+    fn animate_arrivals(&mut self) -> bool {
+        let mut moved = false;
+        self.arrivals.retain_mut(|(arrival, since, frame)| {
+            let now = (since.elapsed().as_millis() / FRAME.as_millis()) as usize;
+            moved |= std::mem::replace(frame, now) != now;
+            now < arrival.frames()
+        });
+        moved
     }
 
     /// A confirmation is waiting for the user's answer.
@@ -1655,7 +1683,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     /// Advances the live rows and expires a temporary note. True when either needs a redraw; separate from event polling.
     pub(in crate::tui) fn animate(&mut self) -> bool {
         // A running `!` line has a live row of its own (S14), whether or not a turn runs.
-        let shell = self.animate_shell();
+        let shell = self.animate_shell() | self.animate_arrivals();
         let mut expired = false;
         if let Some((deadline, timed_note)) = self.note_expires.as_ref() {
             // Legacy command handlers can replace the text directly. Their note has no deadline.
@@ -1902,6 +1930,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     /// with it. Not a message: the model never sees it and `/retry` is unaffected.
     pub(in crate::tui) fn note_done(&mut self, who: &str, project: &str) {
         self.log.push(Entry::Done { who: who.to_owned(), project: project.to_owned(), unchanged: None });
+        self.arrive(super::Arrival::Done);
         self.rendered.take();
     }
 
@@ -1916,7 +1945,9 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     /// with no commit and no diff, the turn left no result, so the card says «sin cambios» instead of a finished task.
     pub(in crate::tui) fn note_finished(&mut self, who: &str, project: &str, folder: Option<&str>) {
         let unchanged = folder.and_then(|folder| self.engine.as_ref().and_then(|engine| engine.mission_unchanged(folder)));
+        let finished = unchanged.is_none();
         self.log.push(Entry::Done { who: who.to_owned(), project: project.to_owned(), unchanged });
+        if finished { self.arrive(super::Arrival::Done); }
         self.rendered.take();
     }
 
@@ -2147,6 +2178,8 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         }
         let (mut changed, mut header) = (false, false);
         let mut drained = true;
+        // What these events brought into view (`arrive`); `None`: everything before it left the screen.
+        let mut arrived: Vec<Option<super::Arrival>> = Vec::new();
         if let Some(events) = &self.events {
             for taken in 0..=MAX_PER_TICK {
                 if taken == MAX_PER_TICK {
@@ -2234,11 +2267,22 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                             if matches!(event, AetherEvent::Confirm { .. } | AetherEvent::Say { is_final: true, .. } | AetherEvent::Cleared) {
                                 self.tool_started = None;
                             }
-                            changed |= self.log.apply(&event);
+                            let applied = self.log.apply(&event);
+                            changed |= applied;
+                            match (&event, self.log.entries().last()) {
+                                (AetherEvent::Cleared, _) => arrived.push(None),
+                                // Not the words that only repeat a card: they are not drawn.
+                                (AetherEvent::Say { is_final: true, .. }, Some(Entry::Aether { is_final: true, .. })) if applied => arrived.push(Some(super::Arrival::Answer)),
+                                (AetherEvent::Confirm { .. }, Some(Entry::Confirm { .. })) => arrived.push(Some(super::Arrival::Card)),
+                                _ => {}
+                            }
                         }
                     }
                 }
             }
+        }
+        for arrival in arrived {
+            match arrival { Some(arrival) => self.arrive(arrival), None => self.arrivals.clear() }
         }
         if drained {
             changed |= self.finish_turn();

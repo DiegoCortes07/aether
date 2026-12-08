@@ -1488,6 +1488,20 @@ fn a_table_that_is_arriving_shows_whole_rows_only() {
     assert_eq!(all[2..6], ["   Archivo    Cambio", "   ────────   ──────", "   theme.rs   uno", "   chat.rs    dos"], "{all:#?}");
 }
 
+/// Proposal 10: the words of a finished task's card are readable from its first frame, in the three themes.
+#[test]
+fn the_strongest_tint_of_an_arriving_card_keeps_its_words_readable() {
+    let mut lines = done_lines("Claude", "voybus", None, 60);
+    Arrival::Done.paint(&mut lines, 0);
+    for span in lines.iter().flat_map(|line| &line.spans).filter(|span| !span.content.trim().is_empty()) {
+        assert_eq!(span.style.bg, Some(theme::mix(NIGHT, theme::GOLD, DONE_FRESH)));
+        for name in theme::theme_names() {
+            let ratio = theme::contrast_under(name, span.style.fg.unwrap(), span.style.bg.unwrap());
+            assert!(ratio >= 4.5, "{name}: {:?} is {ratio:.2}:1", span.content);
+        }
+    }
+}
+
 #[test]
 fn only_a_named_block_that_the_copy_command_takes_offers_it() {
     assert!(copies_named_code("a\n```rust\nlet x = 1;\nlet y = 2;\n```\nb"));

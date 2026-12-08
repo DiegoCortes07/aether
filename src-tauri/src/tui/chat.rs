@@ -1549,7 +1549,7 @@ fn part_rows(parts: &[ConfirmPart], room: usize, on: Style) -> Vec<Vec<Span<'sta
 /// not a finished task, so the card is amber, has no check and says «sin cambios».
 fn done_lines(who: &str, project: &str, unchanged: Option<&str>, inner: usize) -> Vec<Line<'static>> {
     let accent = if unchanged.is_some() { theme::AMBER } else { theme::GOLD };
-    let bg = theme::mix(NIGHT, accent, 0.14);
+    let bg = theme::mix(NIGHT, accent, DONE_TINT);
     let on = Style::new().fg(TEXT).bg(bg);
     let room = inner.saturating_sub(3).max(1);
     let head = match unchanged { Some(_) => format!("○ {who} cerró su turno sin cambios"), None => format!("✓ {who} terminó su tarea") };
@@ -1848,9 +1848,70 @@ pub(super) fn window(log: &Log, width: usize, height: usize, offset: usize) -> V
 }
 
 
+/// The rows of the conversation an entry was drawn on, counted from the newest one back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Block {
+    /// How many rows above the newest one its first row is.
+    up: usize,
+    rows: usize,
+}
+
+/// What just arrived in the conversation and settles into its look (chat-design-proposals, proposal 10): one short pass
+/// of colour, in the place it keeps. Its words are readable from the first frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Arrival {
+    /// The final answer: its `✧` goes from the colour of the words (no star's: those stay in the sky) to lavender.
+    Answer,
+    /// A confirmation: its bar goes from faint to its colour.
+    Card,
+    /// An agent finished its task: the gold of its card comes down to the usual tint.
+    Done,
+}
+
+/// How strong the tint of a finished task's card is, and how strong when it has just arrived: the words on it keep
+/// their contrast in the three themes.
+const DONE_TINT: f32 = 0.14;
+const DONE_FRESH: f32 = 0.24;
+
+impl Arrival {
+    /// How many frames it takes (`motion::FRAME` each); after them the entry is as it stays.
+    fn frames(self) -> usize {
+        match self { Arrival::Answer => 4, Arrival::Card => 3, Arrival::Done => 6 }
+    }
+
+    /// `lines`, the rows of the entry, at `frame`. Only on the rows of a frame, never on the kept ones: a selection
+    /// compares those whole, styles included.
+    fn paint(self, lines: &mut [Line<'static>], frame: usize) {
+        let part = frame as f32 / self.frames() as f32;
+        match self {
+            Arrival::Answer => {
+                let Some(line) = lines.first_mut() else { return };
+                let Some(at) = line.spans.iter().position(|span| span.content.starts_with('✧') && span.style.fg == Some(LAVENDER)) else { return };
+                let (words, style) = (line.spans[at].content['✧'.len_utf8()..].to_owned(), line.spans[at].style);
+                line.spans.splice(at..=at, [Span::styled("✧", style.fg(theme::mix(TEXT, LAVENDER, part))), Span::styled(words, style)]);
+            }
+            Arrival::Card => for span in lines.iter_mut().filter_map(|line| line.spans.get_mut(1)) {
+                // A card that was answered meanwhile has its bar faint already.
+                let Some(accent) = span.style.fg.filter(|fg| span.content.starts_with('▌') && [theme::AMBER, theme::RUBY].contains(fg)) else { continue };
+                // From a quarter of the way between the card's own tint and the accent.
+                let shown = 0.25 + 0.75 * part;
+                span.style.fg = Some(theme::mix(NIGHT, accent, DONE_TINT + (1.0 - DONE_TINT) * shown));
+            },
+            Arrival::Done => {
+                let (rest, now) = (theme::mix(NIGHT, theme::GOLD, DONE_TINT), theme::mix(NIGHT, theme::GOLD, DONE_FRESH + (DONE_TINT - DONE_FRESH) * part));
+                for span in lines.iter_mut().flat_map(|line| &mut line.spans).filter(|span| span.style.bg == Some(rest)) { span.style.bg = Some(now); }
+            }
+        }
+    }
+}
+
 /// Where the newest entries a frame paints over are in the drawn conversation (`drawn`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Newest {
+    /// The newest final answer, the newest confirmation and the newest finished task.
+    answer: Option<Block>,
+    card: Option<Block>,
+    done: Option<Block>,
     /// How many rows above the newest one the header of the last block of code of the newest answer is, when
     /// `/copy código` takes that block.
     code: Option<usize>,
@@ -1873,6 +1934,7 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, mut noted: Option<
     let open_card = log.entries.iter().rposition(|e| matches!(e, Entry::Confirm { .. }));
     let newest_error = log.entries.iter().rposition(|e| matches!(e, Entry::Error(_)));
     let newest_answer = log.entries.iter().rposition(|e| matches!(e, Entry::Aether { is_final: true, .. }));
+    let newest_done = log.entries.iter().rposition(|e| matches!(e, Entry::Done { unchanged: None, .. }));
     let mut laid = log.laid.borrow_mut();
     laid.begin();
     // Whether the walk reached the oldest entry: then every entry of the log was asked for.
@@ -1906,7 +1968,11 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, mut noted: Option<
             let below = out.len() + lines.len();
             let card = matches!(entry, Entry::Confirm { .. });
             noted.spots.extend(hits.iter().map(|hit| Spot { up: below - 1 - hit.row, x: hit.x, width: hit.width, button: hit.button, card }));
+            let block = Some(Block { up: below - 1, rows: lines.len() });
+            if Some(index) == open_card { noted.newest.card = block; }
+            if Some(index) == newest_done { noted.newest.done = block; }
             if let (true, Entry::Aether { text, .. }) = (Some(index) == newest_answer, entry) {
+                noted.newest.answer = block;
                 noted.newest.code = lines.iter().rposition(|line| line.spans.iter().any(|span| span.style == code_label()))
                     .filter(|_| copies_named_code(text)).map(|row| below - 1 - row);
             }
@@ -2248,9 +2314,17 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
     let (trail, tool) = if reserved > rows && panel.scroll_offset() == 0 { (tool, Vec::new()) } else { (Vec::new(), tool) };
     if !trail.is_empty() && panel.log().ends_in_tool() { extend_trail(&mut lines); }
     // What is painted over the rows of this frame alone. They end `scroll_offset` rows above the newest one.
-    let seen = |up: usize| (panel.scroll_offset() + lines.len()).checked_sub(up + 1).filter(|row| *row < lines.len());
+    let (shown, below) = (lines.len(), panel.scroll_offset());
+    let seen = |up: usize| (below + shown).checked_sub(up + 1).filter(|row| *row < shown);
     let newest = panel.newest();
     if let Some(row) = newest.code.and_then(seen) { remind_copy(&mut lines[row]); }
+    for (arrival, at) in panel.arriving() {
+        let block = match arrival { Arrival::Answer => newest.answer, Arrival::Card => newest.card, Arrival::Done => newest.done };
+        // A block whose first row is out of view is left as it stays: it is being read already.
+        let Some((first, block)) = block.and_then(|block| Some((seen(block.up)?, block))) else { continue };
+        let end = (first + block.rows).min(lines.len());
+        arrival.paint(&mut lines[first..end], at);
+    }
     let tail: Vec<Line<'static>> = shell.into_iter().chain(tool).chain(live).chain(queue).collect();
     // The matches of the chat search on the rows in view (S14, Ctrl+F): these rows end `scroll_offset` rows above the
     // newest drawn row, so row `i` here is row `start + i` of the whole drawn conversation the matches were found in.

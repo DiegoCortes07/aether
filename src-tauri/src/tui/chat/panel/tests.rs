@@ -994,6 +994,88 @@ fn all_rail(panel: &Panel) -> String {
     rail_rows(100, 30, panel).0.iter().map(|r| text_of(r)).collect::<Vec<_>>().join("\n")
 }
 
+/// The colours of the first cell of `row` that shows `glyph`, in the row that says `words`.
+fn colours(panel: &Panel, words: &str, glyph: &str) -> (ratatui::style::Color, ratatui::style::Color) {
+    let rows = rail_rows(100, 30, panel).0;
+    let row = rows.iter().find(|row| text_of(row).contains(words)).unwrap_or_else(|| panic!("no row says {words}"));
+    let cell = row.iter().find(|cell| cell.symbol() == glyph).unwrap_or_else(|| panic!("no {glyph}: {}", text_of(row)));
+    (cell.fg, cell.bg)
+}
+
+/// Takes the arrivals `ms` back in time and moves them, as the loop would then.
+fn later(panel: &mut Panel, ms: u64) -> bool {
+    for (_, since, _) in &mut panel.arrivals { *since = since.checked_sub(Duration::from_millis(ms)).unwrap(); }
+    panel.animate()
+}
+
+/// chat-design-proposals, proposal 10: the three arrivals change colour alone, for as long as they say, and then the
+/// panel rests: nothing wakes the loop any more. The laid out rows are the ones they stay with from the first frame.
+#[test]
+fn what_arrives_settles_in_colour_once_and_then_the_loop_rests() {
+    use crate::tui::theme;
+    use ratatui::style::Color;
+    let answer: fn(&mut Panel, &Sender<AetherEvent>) = |panel, tx| { tx.send(AetherEvent::Say { text: "Listo, Diego.".into(), is_final: true }).unwrap(); panel.poll(); };
+    let card: fn(&mut Panel, &Sender<AetherEvent>) = |panel, tx| {
+        tx.send(AetherEvent::Confirm { title: "Crear repo".into(), what: "algo".into(), danger: vec![], parts: vec![], question: String::new(), expires_at: u64::MAX }).unwrap();
+        panel.poll();
+    };
+    let done: fn(&mut Panel, &Sender<AetherEvent>) = |panel, _| panel.note_done("Claude", "voybus");
+    let tint = theme::mix(super::super::NIGHT, theme::GOLD, 0.14);
+    for (name, arrive, words, glyph, frames, rest, from) in [
+        ("answer", answer, "Listo, Diego.", "✧", 4, (Some(super::super::LAVENDER), None), (Some(super::super::TEXT), None)),
+        ("card", card, "Crear repo", "▌", 3, (Some(theme::AMBER), None), (None, None)),
+        ("done", done, "Claude terminó su tarea", "▌", 6, (Some(theme::GOLD), Some(tint)), (Some(theme::GOLD), None)),
+    ] {
+        let is = |seen: (Color, Color), want: (Option<Color>, Option<Color>)| want.0.is_none_or(|fg| fg == seen.0) && want.1.is_none_or(|bg| bg == seen.1);
+        let (_, tx, mut panel) = fixture(vec![turn("user", "hola")], false);
+        assert!(!panel.moving(), "{name}: history never settles");
+        arrive(&mut panel, &tx);
+        let text = all_rail(&panel);
+        let laid = panel.rendered_rows();
+        let mut seen = vec![colours(&panel, words, glyph)];
+        assert!(panel.moving() && is(seen[0], from) && !is(seen[0], rest), "{name}: {seen:?}");
+        for frame in 1..frames {
+            assert!(later(&mut panel, 100) && panel.moving(), "{name}, frame {frame}");
+            let now = colours(&panel, words, glyph);
+            assert!(!seen.contains(&now) && !is(now, rest), "{name}, frame {frame}: each one is a step: {seen:?}, {now:?}");
+            assert_eq!(all_rail(&panel), text, "{name}, frame {frame}: no word and no row moves");
+            seen.push(now);
+        }
+        assert!(later(&mut panel, 100), "{name}: the frame that leaves it as it stays is drawn");
+        assert!(is(colours(&panel, words, glyph), rest) && !panel.moving(), "{name}");
+        assert!(!later(&mut panel, 1_000), "{name}: and nothing more");
+        assert_eq!(panel.rendered_rows(), laid, "{name}: a selection never saw it");
+    }
+}
+
+#[test]
+fn nothing_settles_out_of_view_nor_in_a_conversation_that_was_there_already() {
+    let say = |text: &str| AetherEvent::Say { text: text.into(), is_final: true };
+    // Scrolled up, what arrives is below the view.
+    let mut panel = long_chat();
+    rail_rows(60, 12, &panel);
+    panel.scroll_by(5);
+    panel.note_done("Claude", "voybus");
+    assert!(!panel.moving());
+    // Another conversation takes the place of the one something was arriving in.
+    let (_, tx, mut panel) = fixture(vec![], false);
+    tx.send(say("Listo.")).unwrap();
+    panel.poll();
+    assert!(panel.moving());
+    panel.show_turns(&[turn("user", "antes"), turn("aether", "una respuesta de antes")]);
+    assert!(!panel.moving());
+    assert_eq!(colours(&panel, "una respuesta de antes", "✧").0, super::super::LAVENDER);
+    // So does deleting it.
+    tx.send(say("Otra.")).unwrap();
+    tx.send(AetherEvent::Cleared).unwrap();
+    panel.poll();
+    assert!(!panel.moving());
+    // An intermediate step is not the answer, and a session that changed nothing finished no task.
+    tx.send(AetherEvent::Say { text: "un paso".into(), is_final: false }).unwrap();
+    panel.poll();
+    assert!(!panel.moving());
+}
+
 /// chat-design-proposals, proposal 5: a message says when it was sent, the one just sent and the one of a resumed
 /// conversation alike; a stored turn without a time says none.
 #[test]
