@@ -3975,9 +3975,11 @@ orbit's motion (T8). Live tests in the rail (T9).
 ## Riel · Órbita: the rail (`odd/tasks/bandeja-riel-orbita.md` T5; S9)
 
 **The wordmark.** «AETHER» in half-block pixels over the rail (`tui::wordmark`): letters three pixels wide and five
-tall, 23 cells by 3 rows, each column a step from `theme::LAVENDER` to the ring's pink (`universe::RING`).
+tall, 23 cells by 3 rows, lit as glass, with its reflection on the row under it (see "Riel · Órbita: the crystal look").
+Until 2026-12-08 each column was one flat step from `theme::LAVENDER` to the ring's pink (`universe::RING`).
 
-**The rows (`roster::rail`).** One list, never side by side. Each project is a quiet heading. Each root session is one
+**The rows (`roster::rail`).** One list, never side by side. Each project is a quiet heading, its name followed by a
+hairline that fades out. Each root session is one
 row: the cursor, its state mark, its brand icon and its name, the «done» check and the «unread» dot as on the radar,
 and, while its sub-agents are not listed under it, one dot per sub-agent at the right of the row. A dot is ruby for one
 that failed, amber for one waiting for the user, cyan for one working, and quiet otherwise. The cursor `❯` takes the
@@ -4023,7 +4025,7 @@ now, before its sub-agent dots.
   hosted terminal with no telemetry (`abierta`, `cerrada`), or a session that works with no tool open say nothing.
 
 **Standing on a session (`tui::render_peek`).** In navigation, with no window open, under the rows of the rail:
-- a rule that starts in the agent's colour;
+- a rule that starts in the agent's colour and then fades into the night;
 - its mascot;
 - who it is, the project and the model, what it does and since when;
 - its sub-agents (a failed one in ruby, the finished ones counted);
@@ -4061,6 +4063,68 @@ With the detail closed the sheet is not there: the mouse code drops its rect, an
   opens with `o` (its windows with `0`–`4`, as before).
 - «Al pasar» is standing on a row with the keys or a click: the mouse moving over a row does not show it, because the
   TUI does not track mouse movement today.
+
+## Riel · Órbita: the crystal look (2026-12-08; `docs/aether-riel-cristalino-propuestas.md`, direction A)
+
+How the rail is drawn, not what it says or does: the keys, the clicks, the filter, the folding, the 24 columns, the
+rows from the top (`RAIL_TOP`) and the text of every row are what they were. Three directions were compared in
+`docs/aether-riel-cristalino-propuestas.md`; this is the one it chose, «Cristal».
+
+```text
+ █▀█ █▀▀ ▀█▀ █ █ █▀▀ █▀▄      the lit edge on the top pixel row, the body under it
+ █▀█ █▀   █  █▀█ █▀  █▀▄
+ ▀ ▀ ▀▀▀  ▀  ▀ ▀ ▀▀▀ ▀ ▀
+ █ █ █▀▀  █  █ █ █▀▀ █ █      the reflection, each half row further into the night
+
+   aether ───────────────     a hairline that fades out
+ ❯ ● ✻ claude·tests    ✎      the pane: light comes in at the left and dissolves
+   ◆ ✻ claude·refac… ⏸ •
+```
+
+- **The wordmark is lit glass (`tui::wordmark`, `tui::wordmark_ink`).** The same letters and the same cells. The top
+  pixel row is a lit edge: the bright star's white (`universe::BRIGHT_STAR`) at the first column, half way to the
+  ring's pink (`universe::RING`) at the last. Under it the body goes from `theme::LAVENDER` to the ring's pink, and
+  every pixel row is two columns further along than the one over it, so the light falls across the letters.
+- **Its reflection.** On the row of air between the word and the list, the word's two lowest pixel rows mirrored, in
+  the night sky's dim violet (`theme::CALM`): the nearer half row 45 % of the way into the night, the further one
+  75 %. The filter is written on that row, so while there is a filter the reflection is not drawn.
+- **The selected row is a pane, not a slab (`roster::pane`, `roster::pane_ink`).** Its band is the night with 13 %
+  of the keys' cyan (`theme::CYAN`) at the first cell, and 85 % of that light is gone at the 24th, a step at every
+  cell (until 2026-12-08 it was flat `theme::SELECTED_BG`, which the classic radar keeps). The cursor `❯` in the
+  agent's colour and the text of the row are unchanged, so the selection is still said by a glyph and not by the band
+  alone. A sub-agent's row and a project's heading take the same pane when they are the selected one.
+- **A project's heading has a hairline (`roster::hairline`, `roster::hairline_ink`).** After the name (and the count
+  of a folded project), a cell of air and a rule in the night sky's dim violet (`theme::CALM`, the colour of the
+  constellation's stars at rest): 55 % of the way into the night at its first cell, about as quiet as the
+  constellation's lines, and 95 % at its last. The row's last cell stays free. A name that leaves fewer than two cells
+  for it has none: nothing is cut from the name to make room.
+- **The rule of the view under the rows (`tui::render_peek`)** is the same hairline after its six cells in the agent's
+  colour (until 2026-12-08 the rest of it was flat `theme::FAINT`).
+
+**`/theme`.** Every colour above is one of the theme table's (`theme::SOURCE`) or a mix of two of them, never of
+three: that is what `theme::repaint` can take to another palette (`theme::derived`). It is why the lit edge and the
+body are two separate ramps and not one colour mixed with white and then with the night, and why nothing fades into an
+agent's brand colour, which no palette maps. The tests pin it (`theme::themed`).
+
+**Fades are a hue into the night, never a grey.** `theme::derived` recolours a mix by finding the two table colours it
+lies between, a cell at a time. The table's greys and dark backgrounds (`FAINT`, `BORDER`, `MUTED`, `SELECTED_BG`,
+`USER_BG`, `SURFACE`, the night) sit on nearly one line, so each cell of a grey fade is found between a different
+pair, and the other palettes do not keep those pairs in the same order: measured on 24 cells, a fade from
+`SELECTED_BG` or from `FAINT` into the night came out in patches under «alto-contraste» and «claro» (a cell up to
+68 nearer the light than the one before it, of about 120 from end to end). A fade of a hue is found between its own
+two colours: cyan and `CALM` into the night stay in order under the three themes (10 at most, a rounding's worth, of
+60 to 230). `roster/tests.rs` pins that for the pane and for a hairline of every length. A new fade on the rail should
+start from this rule.
+
+**Small screens and plain consoles.** Nothing here takes a cell the rail did not already have, so 100 columns and a low
+screen draw it as before: the view under the rows is the first thing a low screen cuts, as it was. A console without
+24-bit colour shows the same glyphs in the colours it approximates; the cursor, the state glyphs and the chips do not
+depend on any of the fades.
+
+**What it could have been.** «Filamento» (letters of box-drawing lines, a selection with no band) and «Faceta»
+(letters cut in two tones, corner marks round the selected row) are in the proposals document with why they were not
+chosen: both lean on glyphs that are not one cell wide in every font, and the second needs colours `/theme` cannot
+recolour.
 
 ## Riel · Órbita: the right column (`odd/tasks/bandeja-riel-orbita.md` T6; S10, S14)
 
