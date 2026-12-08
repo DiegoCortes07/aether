@@ -611,4 +611,13 @@ fn preserves_substantive_answer_written_alongside_offer_options_when_final_turn_
     let Event::Done(answer) = s.feed(&res) else { panic!("expected Done") };
     assert!(answer.text.contains("Resumen de los 3 agentes"), "lost full answer: {}", answer.text);
     assert!(!answer.text.contains("Revisando el estado de git"), "must not keep pre-tool progress note: {}", answer.text);
+
+    // Multi-message / id: null split: text-only message followed by a separate offer_options message preserves the text.
+    let mut s2 = started();
+    let msg_text = line(json!({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": full_summary}]}}));
+    let msg_opt = line(json!({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "t2", "name": "mcp__aether__offer_options", "input": {"options": ["A", "B"]}}]}}));
+    assert!(matches!(s2.feed(&msg_text), Event::Ignore));
+    assert!(matches!(s2.feed(&msg_opt), Event::Ignore));
+    let Event::Done(ans2) = s2.feed(&result(json!({"result": "Elige una de las tres opciones de abajo."}))) else { panic!("expected Done") };
+    assert!(ans2.text.contains("Resumen de los 3 agentes"), "lost multi-message answer: {}", ans2.text);
 }

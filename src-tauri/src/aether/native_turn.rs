@@ -463,6 +463,7 @@ impl Aether {
         }
         let asked = asked.filter(|_| !stopped_by_user);
         if let Some(asked) = asked {
+            self.clear_offered_options();
             self.record_unanswered(input, started.elapsed());
             if input.delegation_only.is_some() { return Ok(asked.question); }
             // What the model called after the question, and what the turn left, wait behind it instead of being dropped

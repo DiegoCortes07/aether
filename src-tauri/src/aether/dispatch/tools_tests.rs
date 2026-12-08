@@ -1928,6 +1928,33 @@ fn terminal_agents_default_and_max_lines_cover_longer_outputs() {
     assert_eq!(max_lines.last().unwrap(), "out-149");
 }
 
+#[test]
+fn terminal_agents_flags_only_truly_merged_worktree_branches_never_fresh_or_dirty_ones() {
+    let r = rig();
+    // 1. Freshly dispatched worktree (0 commits ahead of main): must NOT be flagged branchMerged.
+    assert!(dispatch(&r, "fresh").starts_with("Hecho."));
+    let fresh_wt = r.aether.missions.lock().unwrap()[0].request.plan.path.clone();
+    let fresh_branch = r.aether.missions.lock().unwrap()[0].request.plan.branch.clone();
+    let v1: serde_json::Value = serde_json::from_str(&result(r.aether.run_tool(&Call { tool: "terminal_agents".into(), args: serde_json::json!({}) }, 16_000))).unwrap();
+    let row1 = &v1["rows"].as_array().unwrap()[0];
+    assert!(row1.get("branchMerged").is_none(), "fresh 0-commit worktree must not be flagged merged: {row1}");
+
+    // 2. Commit on the worktree branch and merge it with --no-ff into main (clean worktree): MUST be flagged branchMerged = true.
+    std::fs::write(fresh_wt.join("done.txt"), "ok\n").unwrap();
+    git(&fresh_wt, &["add", "done.txt"]);
+    git(&fresh_wt, &["commit", "-m", "feat: done"]);
+    git(&r.t.repo, &["merge", "--no-ff", &fresh_branch, "-m", "merge done"]);
+    let v2: serde_json::Value = serde_json::from_str(&result(r.aether.run_tool(&Call { tool: "terminal_agents".into(), args: serde_json::json!({}) }, 16_000))).unwrap();
+    let row2 = &v2["rows"].as_array().unwrap()[0];
+    assert_eq!(row2["branchMerged"], serde_json::json!(true), "merged clean worktree must be flagged: {row2}");
+
+    // 3. Uncommitted edits in the worktree clear branchMerged even if its branch commit is in main.
+    std::fs::write(fresh_wt.join("wip.txt"), "uncommitted\n").unwrap();
+    let v3: serde_json::Value = serde_json::from_str(&result(r.aether.run_tool(&Call { tool: "terminal_agents".into(), args: serde_json::json!({}) }, 16_000))).unwrap();
+    let row3 = &v3["rows"].as_array().unwrap()[0];
+    assert!(row3.get("branchMerged").is_none(), "dirty worktree must not be flagged merged: {row3}");
+}
+
 /// Dispatches one mission with `slug` and approves it.
 fn dispatch(r: &Rig, slug: &str) -> String {
     r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "task": "arregla el CSS", "slug": slug}))]);

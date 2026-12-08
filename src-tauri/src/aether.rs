@@ -822,10 +822,10 @@ fn resolve_code_target(user: &str, recognized: &[PathBuf], aliases: &[(String, P
     match (explicit.len(), recognized.len()) {
         (1, _) => CodeTarget::Resolved { target: explicit[0].clone(), via: Via::User, actor: None },
         (n, _) if n > 1 => CodeTarget::Ambiguous { candidates: explicit.into_iter().cloned().collect(), reason: "multiple_matches" },
+        (_, n) if n > 1 && asks_about_all_agents(user) => CodeTarget::Ambiguous { candidates: recognized.to_vec(), reason: "fleet_overview" },
         _ if kept.is_some() => { let kept = kept.unwrap(); CodeTarget::Resolved { target: kept.worktree.clone(), via: Via::Thread, actor: kept.actor.clone() } }
         (_, 0) => CodeTarget::Unresolved,
         (_, 1) => CodeTarget::Resolved { target: recognized[0].clone(), via: Via::Unique, actor: None },
-        _ if asks_about_all_agents(user) => CodeTarget::Ambiguous { candidates: recognized.to_vec(), reason: "fleet_overview" },
         _ => CodeTarget::Ambiguous { candidates: recognized.to_vec(), reason: "missing_target" },
     }
 }
@@ -2175,12 +2175,10 @@ impl Aether {
         if let Some(opts) = saved_options.as_deref().filter(|o| !o.is_empty()) {
             let summary = opts.iter().enumerate().map(|(i, o)| format!("{}) {}", i + 1, o)).collect::<Vec<_>>().join(" | ");
             let note = format!("[Opciones ofrecidas al usuario: {summary}]");
-            if let Some((_, last_aether)) = history.iter_mut().rev().find(|(role, text)| role == "aether" && text.trim() != "Me detuve.") {
-                last_aether.push('\n');
-                last_aether.push_str(&note);
-            } else {
-                history.push(("aether".to_owned(), note));
-            }
+            // Keep the options note as its own short history entry so `TURN_CHARS` (800) on a long previous reply never clips it.
+            let insert_at = history.iter().rposition(|(role, text)| role == "aether" && text.trim() != "Me detuve.")
+                .map_or(history.len(), |i| i + 1);
+            history.insert(insert_at, ("aether".to_owned(), note));
             if self.pending.lock().unwrap().is_none() {
                 if let Some(idx) = protocol::resolve_option_choice(&effective_user, opts) {
                     if opts[idx] != effective_user.trim() {
@@ -2204,7 +2202,10 @@ impl Aether {
         }
         self.state("escuchando");
         let reply = match self.answer_pending(&user, text, voice, save_transcript, limit, &history, session_id, &engine) {
-            Some(r) => r,
+            Some(r) => {
+                self.clear_offered_options();
+                r
+            }
             None if !voice && research::topic(text.trim()).is_some() => {
                 self.drop_backlog();
                 let query = research::topic(text.trim()).expect("matched typed research request");
@@ -3045,6 +3046,7 @@ impl Aether {
                         results.push(envelope);
                     },
                     ToolOutcome::Ask(question) => {
+                        self.clear_offered_options();
                         // The turn ends on the question. What the reply still asked for after this call, and what the
                         // turn left refused, wait behind it (`backlog.rs`) instead of being dropped.
                         if delegation_only.is_none() {

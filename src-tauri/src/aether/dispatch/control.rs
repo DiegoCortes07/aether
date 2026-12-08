@@ -277,7 +277,8 @@ impl Aether {
     }
 
     /// Whether a terminal's worktree branch is already merged into its parent repository's HEAD, so AETHER can
-    /// identify stale merged terminals and suggest closing them.
+    /// identify stale merged terminals and suggest closing them. Never flags a freshly branched or dirty worktree
+    /// whose branch still sits on the same commit as parent HEAD (0 commits ahead).
     fn worktree_branch_merged(&self, cwd: &str, mission: Option<&super::tools::Mission>) -> Option<bool> {
         if mission.is_some_and(|m| m.merged.is_some()) { return Some(true); }
         let path = std::path::Path::new(cwd);
@@ -287,6 +288,17 @@ impl Aether {
         if code != 0 { return None; }
         let branch = stdout.trim();
         if branch.is_empty() || matches!(branch, "HEAD" | "main" | "master") { return None; }
+        // Dirty worktree still has unmerged local edits.
+        let status_args: Vec<String> = ["status", "--porcelain"].into_iter().map(str::to_owned).collect();
+        let (st_code, st_out) = self.runner.run("git", &status_args, path).ok()?;
+        if st_code != 0 || !st_out.trim().is_empty() { return Some(false); }
+        // Compare branch tip against parent HEAD: a freshly created worktree at 0 commits ahead has tip == parent_head
+        // and must NOT be treated as an already-merged branch.
+        let head_args: Vec<String> = ["rev-parse", "HEAD"].into_iter().map(str::to_owned).collect();
+        let (wt_code, wt_tip) = self.runner.run("git", &head_args, path).ok()?;
+        let (parent_code, parent_head) = self.runner.run("git", &head_args, &wp.parent).ok()?;
+        if wt_code != 0 || parent_code != 0 { return None; }
+        if wt_tip.trim() == parent_head.trim() { return Some(false); }
         let merge_args: Vec<String> = ["merge-base", "--is-ancestor", branch, "HEAD"].into_iter().map(str::to_owned).collect();
         let (merge_code, _) = self.runner.run("git", &merge_args, &wp.parent).ok()?;
         Some(merge_code == 0)

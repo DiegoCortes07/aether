@@ -67,6 +67,9 @@ pub(crate) struct Stream {
     current_msg_id: Option<String>,
     current_text: String,
     current_tools: Vec<String>,
+    /// Most recent text-only assistant message (no tools), carried into an immediately following
+    /// presentation-only message (`offer_options`/`propose_tasks`) and cleared on any real tool call.
+    last_text_only: String,
     /// Substantive text emitted alongside presentation-only tools (`offer_options`, `propose_tasks`),
     /// preserved if the post-tool follow-up only points at the options.
     preserved_text: String,
@@ -79,7 +82,8 @@ impl Stream {
     pub(crate) fn new(max_turns: u32, requested: &str) -> Self {
         Self {
             max_turns, requested: requested.to_owned(), checked: false, turns: HashSet::new(), anonymous: 0,
-            current_msg_id: None, current_text: String::new(), current_tools: Vec::new(), preserved_text: String::new(),
+            current_msg_id: None, current_text: String::new(), current_tools: Vec::new(),
+            last_text_only: String::new(), preserved_text: String::new(),
             #[cfg(test)]
             seen: Vec::new(),
         }
@@ -132,15 +136,19 @@ impl Stream {
     }
 
     fn flush_current_message(&mut self) {
-        if !self.current_tools.is_empty() {
-            if self.current_tools.iter().all(|name| crate::aether::native_turn::is_presentation_tool(name)) {
-                let text = self.current_text.trim();
-                if !text.is_empty() {
-                    self.preserved_text = text.to_owned();
-                }
-            } else {
-                self.preserved_text.clear();
+        let text = self.current_text.trim().to_owned();
+        if self.current_tools.is_empty() {
+            if !text.is_empty() {
+                self.last_text_only = text;
             }
+        } else if self.current_tools.iter().all(|name| crate::aether::native_turn::is_presentation_tool(name)) {
+            let candidate = if !text.is_empty() { text } else { std::mem::take(&mut self.last_text_only) };
+            if !candidate.is_empty() {
+                self.preserved_text = candidate;
+            }
+        } else {
+            self.preserved_text.clear();
+            self.last_text_only.clear();
         }
         self.current_msg_id = None;
         self.current_text.clear();
@@ -153,6 +161,8 @@ impl Stream {
         // The same blocks the one-shot `assistant_claude::parse_output` refuses: a tool result or a server-side tool is not ours.
         if blocks.iter().any(|b| matches!(b["type"].as_str(), Some("tool_result" | "server_tool_use"))) { return Event::Fail(tool_use()); }
         let msg_id = message["id"].as_str().map(str::to_owned);
+        let calls: Vec<&&Value> = blocks.iter().filter(|b| b["type"] == "tool_use").collect();
+        // Anonymous (`id: null`) text line immediately followed by an anonymous `tool_use` line stays paired via `last_text_only`.
         let same_message = msg_id.is_some() && msg_id == self.current_msg_id;
         if !same_message {
             self.flush_current_message();
@@ -166,7 +176,6 @@ impl Stream {
                 }
             }
         }
-        let calls: Vec<&&Value> = blocks.iter().filter(|b| b["type"] == "tool_use").collect();
         if calls.is_empty() { return Event::Ignore; }
         if !calls.iter().all(|b| b["name"].as_str().is_some_and(|name| name.starts_with(&prefix))) { return Event::Fail(tool_use()); }
         for b in &calls {
