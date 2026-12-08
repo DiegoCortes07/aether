@@ -5,7 +5,8 @@
 //! `Log` and `rows` are pure; `panel` owns the engine, the events and the background turn.
 //!
 //! What an entry is, and how it looks (T18a, T19d; S25, S26; margin of one cell, a blank row between turns, full width).
-//! A user turn is a block on a slightly lighter night colour with the label `❯ tú` and the words under the name. An answer
+//! A user turn is a block on a slightly lighter night colour: `❯`, the words beside it and, at the right of the first row,
+//! the time it was sent (`Sent`). An answer
 //! (`Say` final) starts with a bold lavender `✧` and its body is indented to that mark; the usual Markdown of a model's
 //! answer is drawn, not shown raw (`answer_body`: fenced code as a darker slot, headings, list items, `**bold**` and
 //! `` `code` ``). While an answer arrives (`SayDelta`) its draft is drawn the same way, with a `▌` after its last word
@@ -155,7 +156,10 @@ const INDENT: usize = 2;
 /// cards wrap at the panel's width, so a wide screen is used whole.
 const READ_MAX: usize = 100;
 const AETHER_MARK: &str = "✧ ";
-const USER_LABEL: &str = "tú";
+/// What heads the user's turn, and the cells the other rows of it hang by.
+const USER_MARK: &str = " ❯ ";
+/// Fewest cells of words beside the time of a turn; with less the time is not drawn.
+const USER_MIN: usize = 24;
 /// What the empty chat says: every session starts without the earlier conversation on screen.
 const EMPTY_HINT: &str = "sesión nueva · pulsa i y pregunta por tus agentes";
 /// The rule above a dangerous confirmation.
@@ -193,9 +197,51 @@ pub(super) enum Card {
     Closed,
 }
 
+/// A message of the user's, and the hour and minute of this machine's clock it was sent at when that is known
+/// (chat-design-proposals, proposal 5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Sent {
+    pub(super) text: String,
+    at: Option<(u16, u16)>,
+}
+
+impl Sent {
+    /// `text` sent at `epoch_ms`; a stored turn without a time has a zero there.
+    pub(super) fn at(text: &str, epoch_ms: u64) -> Self {
+        let at = (epoch_ms > 0).then(|| super::quota::local_clock(epoch_ms)).flatten().map(|(_, hour, minute)| (hour, minute));
+        Self { text: text.to_owned(), at }
+    }
+}
+
+/// A message whose time is not known.
+#[cfg(test)]
+impl From<String> for Sent {
+    fn from(text: String) -> Self {
+        Self { text, at: None }
+    }
+}
+
+#[cfg(test)]
+impl From<&str> for Sent {
+    fn from(text: &str) -> Self {
+        text.to_owned().into()
+    }
+}
+
+#[cfg(test)]
+impl Entry {
+    /// The entry, a message of the user without its time: what a test compares when the clock gave it one.
+    fn untimed(&self) -> Entry {
+        match self {
+            Entry::User(sent) => Entry::User(sent.text.clone().into()),
+            entry => entry.clone(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Entry {
-    User(String),
+    User(Sent),
     Aether { text: String, is_final: bool },
     /// What the answer just before it leaves to the user to choose (`AetherEvent::Options`, chat-decision-selector
     /// S1b): the labels of its buttons, and how they are lit. Drawn as a selector that hugs its answer. Never sent to
@@ -327,7 +373,7 @@ impl Laid {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         std::mem::discriminant(entry).hash(&mut hasher);
         match entry {
-            Entry::User(text) | Entry::Notice(text) | Entry::Error(text) | Entry::Diff(text) | Entry::Aether { text, .. } => text.hash(&mut hasher),
+            Entry::User(Sent { text, .. }) | Entry::Notice(text) | Entry::Error(text) | Entry::Diff(text) | Entry::Aether { text, .. } => text.hash(&mut hasher),
             Entry::Tool { tool, summary, duration_ms, times, .. } => (tool, summary, duration_ms, times).hash(&mut hasher),
             Entry::Output { title, body } => (title, body).hash(&mut hasher),
             Entry::Integrator { id, body, .. } => (id, body).hash(&mut hasher),
@@ -414,7 +460,7 @@ impl Log {
     pub(super) fn show_history(&mut self, turns: &[AetherTurn]) {
         self.clear();
         for t in turns {
-            self.push(if t.role == "user" { Entry::User(t.text.clone()) } else { Entry::Aether { text: t.text.clone(), is_final: true } });
+            self.push(if t.role == "user" { Entry::User(Sent::at(&t.text, t.ts)) } else { Entry::Aether { text: t.text.clone(), is_final: true } });
         }
     }
 
@@ -496,7 +542,7 @@ impl Log {
     /// on screen (cleared, or older than what the log keeps): nothing is dropped then.
     pub(super) fn drop_exchange(&mut self, user: &str) -> bool {
         let user = last::sanitize_bounded(user, last::MAX_CHARS);
-        let Some(at) = self.entries.iter().rposition(|e| matches!(e, Entry::User(t) if *t == user)) else { return false };
+        let Some(at) = self.entries.iter().rposition(|e| matches!(e, Entry::User(sent) if sent.text == user)) else { return false };
         let tail: Vec<Entry> = self.entries.drain(at..).skip(1).filter(|e| matches!(e, Entry::Output { .. } | Entry::Usage(_))).collect();
         self.entries.extend(tail);
         self.draft = None;
@@ -526,7 +572,7 @@ impl Log {
         if matches!(entry, Entry::User(_) | Entry::Error(_)) { self.resend = false; }
         let clean = |s: String| last::sanitize_bounded(&s, max_chars);
         let entry = match entry {
-            Entry::User(t) => Entry::User(last::sanitize_head(&t, max_chars)),
+            Entry::User(sent) => Entry::User(Sent { text: last::sanitize_head(&sent.text, max_chars), at: sent.at }),
             Entry::Aether { text, is_final: true } => Entry::Aether { text: last::sanitize_reply(&say_text(&text)), is_final: true },
             Entry::Aether { text, is_final: false } => Entry::Aether { text: clean(say_text(&text)), is_final: false },
             Entry::Tool { tool, ok, waiting, summary, detail, duration_ms, expanded, times } => Entry::Tool {
@@ -883,29 +929,26 @@ fn cells(text: &str) -> usize {
     Line::from(text).width()
 }
 
-/// `text` as rows of the user's block: the `❯ tú` label, then the words under the name, every row padded to `inner`
-/// columns on the lighter background.
-fn user_lines(text: &str, inner: usize) -> Vec<Line<'static>> {
+/// `sent` as rows of the user's block: `❯` and the words beside it, the other rows hanging under the first one, and the
+/// time at the right of the first; every row padded to `inner` columns on the lighter background. No row of words
+/// reaches the column of the time, so it stands alone; where that leaves too little for them there is no time.
+fn user_lines(sent: &Sent, inner: usize) -> Vec<Line<'static>> {
     let block = base().bg(USER_BG);
-    let pad = |used: usize| Span::styled(" ".repeat(inner.saturating_sub(used)), block);
-    let label = vec![
-        margin(),
-        Span::styled(" ❯ ", block.fg(theme::CYAN).add_modifier(Modifier::BOLD)),
-        Span::styled(USER_LABEL, block.add_modifier(Modifier::BOLD)),
-        pad(3 + cells(USER_LABEL)),
-    ];
-    let mut lines = vec![Line::from(label)];
-    for logical in text.split('\n').filter(|_| !text.is_empty()) {
-        let logical = Line::from(Span::styled(logical, block));
-        for (_, row) in super::layout::wrap_editable(&logical, inner.saturating_sub(4).max(1)) {
-            let used = 3 + row.width();
-            let mut spans = vec![margin(), Span::styled("   ", block)];
-            spans.extend(row.spans);
-            spans.push(pad(used));
-            lines.push(Line::from(spans));
-        }
-    }
-    lines
+    let (lead, room) = (cells(USER_MARK), inner.saturating_sub(cells(USER_MARK) + 1).max(1));
+    let time = sent.at.map(|(hour, minute)| format!("  {hour:02}:{minute:02}")).filter(|time| room >= USER_MIN + cells(time)).unwrap_or_default();
+    let words = sent.text.split('\n').flat_map(|logical| super::layout::wrap_editable(&Line::from(Span::styled(logical, block)), room - cells(&time)));
+    words.enumerate().map(|(n, (_, row))| {
+        let first = n == 0;
+        let mark = if first { Span::styled(USER_MARK, block.fg(theme::CYAN).add_modifier(Modifier::BOLD)) } else { Span::styled(" ".repeat(lead), block) };
+        // With the blank cell the block ends in.
+        let right = if first && !time.is_empty() { format!("{time} ") } else { String::new() };
+        let pad = inner.saturating_sub(lead + row.width() + cells(&right));
+        let mut spans = vec![margin(), mark];
+        spans.extend(row.spans);
+        spans.push(Span::styled(" ".repeat(pad), block));
+        if !right.is_empty() { spans.push(Span::styled(right, block.fg(theme::NEUTRAL))); }
+        Line::from(spans)
+    }).collect()
 }
 
 /// `lines` (the Markdown of a message) with AETHER's mark on the first row, in the place of its indent: both are
@@ -1704,7 +1747,7 @@ fn entry_lines(entry: &Entry, width: usize, place: Place, hits: &mut Vec<selecto
     let muted = Style::new().fg(MUTED).bg(NIGHT);
     let aether = base().fg(LAVENDER);
     match entry {
-        Entry::User(text) => user_lines(text, inner),
+        Entry::User(sent) => user_lines(sent, inner),
         Entry::Aether { text, is_final: true } => headed(answer_body(text, inner), aether.add_modifier(Modifier::BOLD)),
         Entry::Aether { text, is_final: false } if place.draft => {
             let mut lines = markdown(&provisional(text), inner, Paper::CHAT);

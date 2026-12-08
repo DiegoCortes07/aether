@@ -207,7 +207,7 @@ fn enter_sends_on_a_background_thread_and_the_ui_never_waits_for_the_turn() {
     assert_eq!(panel.submit("  hola  "), Submit::Sent);
     assert!(start.elapsed() < Duration::from_secs(1), "submit returned while the turn is held open");
     assert!(panel.busy());
-    assert!(matches!(panel.log().entries().last(), Some(Entry::User(t)) if t == "hola"));
+    assert!(matches!(panel.log().entries().last(), Some(Entry::User(t)) if t.text == "hola"));
     assert!(!panel.poll(), "nothing new while the turn is held: polling does not block either");
     fake.release.send(Ok(())).unwrap();
     wait_idle(&mut panel);
@@ -241,7 +241,7 @@ fn an_enter_during_a_turn_is_queued_shown_under_the_conversation_and_sent_in_ord
     wait_until(&mut panel, || said(&fake).len() == 2);
     assert!(panel.busy());
     assert_eq!(panel.queued(), ["tres"]);
-    assert!(matches!(panel.log().entries().last(), Some(Entry::User(t)) if t == "dos\nsegunda línea"), "{:?}", texts(&panel));
+    assert!(matches!(panel.log().entries().last(), Some(Entry::User(t)) if t.text == "dos\nsegunda línea"), "{:?}", texts(&panel));
     assert!(all_text(120, 40, &panel).contains("en cola (1)"));
     fake.release.send(Ok(())).unwrap();
     wait_until(&mut panel, || said(&fake).len() == 3);
@@ -631,7 +631,7 @@ fn the_panel_draws_the_universe_the_figure_and_the_conversation_at_120x60_and_80
         let inner = crate::tui::theme::block(crate::tui::AETHER_TITLE).inner(area);
         let rows: Vec<String> = (inner.y..inner.y + inner.height).map(|y| (inner.x..inner.x + inner.width).map(|x| buf[(x, y)].symbol()).collect()).collect();
         let all = rows.join("\n");
-        assert!(all.contains("hola AETHER") && all.contains("✧ Hola, Diego.") && all.contains("¿qué hay?") && all.contains("tú"), "{w}x{h}\n{all}");
+        assert!(all.contains("hola AETHER") && all.contains("✧ Hola, Diego.") && all.contains("❯ ¿qué hay?"), "{w}x{h}\n{all}");
         assert!(rows[rows.len() - 2].contains("¿qué hay?"), "newest just above the footer line\n{all}");
         let figure = universe::layout(inner).figure.expect("fits");
         assert_eq!((figure.width, figure.height), size, "{w}x{h}: a conversation keeps the figure its panel has room for");
@@ -994,6 +994,23 @@ fn all_rail(panel: &Panel) -> String {
     rail_rows(100, 30, panel).0.iter().map(|r| text_of(r)).collect::<Vec<_>>().join("\n")
 }
 
+/// chat-design-proposals, proposal 5: a message says when it was sent, the one just sent and the one of a resumed
+/// conversation alike; a stored turn without a time says none.
+#[test]
+fn a_message_of_the_users_says_the_time_it_was_sent_at() {
+    let clock = |ms: u64| { let (_, h, m) = crate::tui::quota::local_clock(ms).unwrap(); format!("{h:02}:{m:02}") };
+    let stored = 1_700_000_000_000;
+    let (_, _tx, mut panel) = fixture(vec![AetherTurn { ts: stored, ..turn("user", "con hora") }, turn("user", "sin hora")], false);
+    let before = crate::collector::now_ms();
+    assert_eq!(panel.submit("recién enviado"), Submit::Sent);
+    let after = crate::collector::now_ms();
+    let all = all_rail(&panel);
+    let row = |words: &str| all.lines().find(|row| row.contains(words)).unwrap_or_else(|| panic!("{words}: {all}")).to_owned();
+    assert!(row("❯ con hora").contains(&clock(stored)), "{all}");
+    assert!(!row("❯ sin hora").contains(':'), "{all}");
+    assert!([before, after].iter().any(|ms| row("❯ recién enviado").contains(&clock(*ms))), "{all}");
+}
+
 /// chat-design-proposals, proposal 7: the newest answer's last block says how it is copied, and only on the screen: the
 /// laid out rows, which a selection copies and compares, never change when a newer answer takes the reminder away.
 #[test]
@@ -1290,7 +1307,7 @@ fn a_real_turn_is_recorded_and_the_next_start_opens_empty_with_the_conversation_
     wait_idle(&mut panel);
     panel.poll();
     assert_eq!(
-        panel.log().entries().cloned().collect::<Vec<_>>(),
+        panel.log().entries().map(Entry::untimed).collect::<Vec<_>>(),
         [Entry::User("hola".into()), Entry::Aether { text: "Hola desde la TUI.".into(), is_final: true }],
         "the user turn first, then what AETHER said (the final Say event), each once"
     );
@@ -3230,7 +3247,7 @@ fn an_option_of_the_models_is_chosen_by_sending_its_label_as_the_users_message()
     let all = all_text(120, 40, &panel);
     assert!(all.contains("¿Publico ya o espero a las pruebas?") && all.contains("─●─  1  Publicar ahora   ─●─  2  Esperar a las pruebas"), "{all}");
     assert_eq!(panel.submit_input("Esperar a las pruebas", None), Submit::Sent);
-    assert!(matches!(panel.log().entries().last(), Some(Entry::User(text)) if text == "Esperar a las pruebas"), "{:?}", texts(&panel));
+    assert!(matches!(panel.log().entries().last(), Some(Entry::User(sent)) if sent.text == "Esperar a las pruebas"), "{:?}", texts(&panel));
     assert_eq!((picks(&panel), panel.choices()), (vec![Pick::Chosen(1)], vec![]));
     wait_until(&mut panel, || said(&fake).len() == 1);
     assert_eq!(said(&fake), ["Esperar a las pruebas"]);

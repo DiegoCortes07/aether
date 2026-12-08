@@ -1846,7 +1846,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             self.last_submitted = Some(text.to_owned());
             if let Some(turn) = &mut self.turn { turn.resendable = true; }
         }
-        self.log.push(Entry::User(text.to_owned()));
+        self.log.push(Entry::User(super::Sent::at(text, crate::collector::now_ms())));
         self.rendered.take();
         if let Some(max) = cut {
             self.tell(format!("Tu mensaje tiene {length} caracteres; con este motor AETHER lee hasta {max}: recibió los primeros {max}."));

@@ -181,7 +181,7 @@ fn cleared_empties_the_log_and_a_fallback_engine_is_noted() {
 fn the_log_keeps_only_the_last_500_entries() {
     let mut log = Log::default();
     for i in 0..650 {
-        log.push(Entry::User(format!("m{i}")));
+        log.push(Entry::User(format!("m{i}").into()));
     }
     assert_eq!(log.entries().count(), MAX_ENTRIES);
     assert_eq!(log.entries().next(), Some(&Entry::User("m150".into())));
@@ -206,11 +206,11 @@ fn labels_are_coloured_and_text_wraps_inside_the_width() {
     let text = plain(&lines);
     assert!(text.iter().any(|l| l.contains("una pregunta")), "{text:?}");
     assert!(text.iter().all(|l| Line::from(l.as_str()).width() <= 24), "{text:?}");
-    // S26: «prefijo `❯ tú`» and a lavender marker on the answers.
+    // S26: the `❯` of the user and a lavender marker on the answers.
     let chevron = lines[0].spans.iter().find(|s| s.content.contains('❯')).unwrap();
     assert_eq!((chevron.style.fg, chevron.style.bg), (Some(theme::CYAN), Some(USER_BG)));
-    let user = lines[0].spans.iter().find(|s| s.content.contains("tú")).unwrap();
-    assert!(user.style.add_modifier.contains(Modifier::BOLD) && user.style.bg == Some(USER_BG));
+    let user = lines[0].spans.iter().find(|s| s.content.contains("una")).unwrap();
+    assert_eq!((user.style.fg, user.style.bg), (Some(TEXT), Some(USER_BG)), "the words start beside it: {text:?}");
     let aether = lines.iter().flat_map(|l| &l.spans).find(|s| s.content.contains('✧')).unwrap();
     assert_eq!(aether.content, "✧ ");
     assert_eq!(aether.style.fg, Some(LAVENDER));
@@ -227,6 +227,7 @@ fn reliability_user_history_retains_multiline_indentation_and_wraps_long_words()
     assert!(text.iter().any(|l| l.starts_with("      check   output")), "{text:?}");
     assert!(text.iter().all(|l| cells(l) <= 22), "{text:?}");
     assert!(text.iter().any(|l| l.trim() == "done"), "{text:?}");
+    assert!(text[0].starts_with("  ❯ steps:"), "{text:?}");
     assert!(lines.iter().skip(1).flat_map(|l| &l.spans).any(|span| span.content.contains("check") && span.style.fg == Some(TEXT) && span.style.bg == Some(USER_BG)));
 }
 
@@ -362,7 +363,7 @@ fn the_newest_entries_stay_at_the_bottom_when_the_panel_is_short() {
     let log = Log::from_history(&(0..30).map(|i| turn("user", &format!("mensaje {i}"))).collect::<Vec<_>>());
     let text = plain(&rows(&log, 40, 5));
     assert_eq!(text.len(), 5);
-    assert!(text[4].contains("mensaje 29") && text[1].contains("mensaje 28"), "{text:?}");
+    assert!(text[4].contains("mensaje 29") && text[2].contains("mensaje 28") && text[0].contains("mensaje 27"), "{text:?}");
 }
 
 #[test]
@@ -557,7 +558,7 @@ fn rows_have_a_small_margin_a_hanging_mark_and_a_blank_line_between_turns() {
     let text = plain(&lines);
     assert!(text.iter().all(|l| Line::from(l.as_str()).width() <= 30), "{text:?}");
     assert_eq!(text.iter().filter(|l| l.trim().is_empty()).count(), 1, "one blank line between the two turns: {text:?}");
-    assert!(text.iter().any(|l| l.trim() == "❯ tú"), "the user label sits on its own row: {text:?}");
+    assert_eq!(text[0].trim_end(), "  ❯ una pregunta", "a short message is one row, with no label");
     // The answer: the mark heads the first row and the body hangs under the words («sangría de lectura cuidada»).
     let first = text.iter().position(|l| l.trim_start().starts_with('✧')).expect("mark");
     assert!(text[first].starts_with(" ✧ una respuesta"), "{text:?}");
@@ -567,10 +568,9 @@ fn rows_have_a_small_margin_a_hanging_mark_and_a_blank_line_between_turns() {
             assert!(s.style.fg.is_some(), "every span has an explicit colour: {s:?}");
         }
     }
-    // The user's turn is a block on a slightly lighter background that spans the row, its words under the name.
+    // The user's turn is a block on a slightly lighter background that spans the row.
     let block: Vec<&Line> = lines.iter().take_while(|l| l.spans.iter().any(|s| s.style.bg == Some(USER_BG))).collect();
-    assert_eq!(block.len(), 2);
-    assert_eq!(plain(&[block[1].clone()])[0].trim_end(), "    una pregunta");
+    assert_eq!(block.len(), 1);
     for row in block {
         assert_eq!(row.width(), 29, "margin plus the block, to the right margin");
         assert!(row.spans.iter().skip(1).all(|s| s.style.bg == Some(USER_BG)), "no cut in the block: {row:?}");
@@ -856,8 +856,8 @@ fn completed_answer_after_tool_activity_has_a_clear_synthesis_boundary() {
 fn a_long_message_of_the_users_keeps_its_beginning_and_says_how_much_more_it_had() {
     // fix-paste-and-terminal-keys: a long pasted message showed only its end, as if its start had been lost.
     let mut log = Log::default();
-    log.push(Entry::User(format!("INICIO{}", "x".repeat(last::MAX_CHARS + 494))));
-    let Some(Entry::User(kept)) = log.entries().next() else { panic!("no user entry") };
+    log.push(Entry::User(format!("INICIO{}", "x".repeat(last::MAX_CHARS + 494)).into()));
+    let Some(Entry::User(Sent { text: kept, .. })) = log.entries().next() else { panic!("no user entry") };
     assert!(kept.starts_with("INICIOxxx"), "{}", &kept[..20]);
     assert!(kept.ends_with("\n… +500 caracteres más"), "{}", &kept[kept.len() - 40..]);
     // AETHER's own long text still keeps its end (the newest words).
@@ -973,7 +973,7 @@ fn the_options_of_an_answer_are_a_selector_that_hugs_it() {
     // The next turn stands apart from it by the usual blank row.
     log.push(Entry::User("otra cosa".into()));
     let text = plain(&rows(&log, 100, 20));
-    assert!(text[3].trim().is_empty() && text[4].contains("tú"), "{text:?}");
+    assert!(text[3].trim().is_empty() && text[4].contains("❯ otra cosa"), "{text:?}");
 }
 
 #[test]
@@ -1300,7 +1300,7 @@ fn the_rows_kept_between_frames_are_the_rows_a_first_layout_draws() {
 #[test]
 fn the_rows_kept_between_frames_are_bounded_without_a_walk_over_the_whole_log() {
     let mut log = Log::default();
-    log.push(Entry::User("una pregunta larga ".repeat(20)));
+    log.push(Entry::User("una pregunta larga ".repeat(20).into()));
     for n in 0..2 * LAID_MAX + 10 {
         // The answer grows by a word: its entry is another one for the kept rows, and two rows of it fill the view.
         log.apply(&AetherEvent::SayDelta { text: format!("palabra{n} ") });
@@ -1372,6 +1372,34 @@ fn a_step_that_closed_keeps_the_rows_of_its_draft_in_grey() {
     assert_eq!(plain(&lines), draft.iter().map(|row| row.replace('▌', "")).collect::<Vec<_>>(), "nothing moves when it closes");
     assert!(lines.iter().flat_map(|l| &l.spans).filter(|s| !s.content.trim().is_empty() && !s.content.contains('✧'))
         .all(|s| (s.style.fg, s.style.bg) == (Some(MUTED), Some(NIGHT)) && s.style.add_modifier.is_empty()), "{lines:?}");
+}
+
+// ---- The user's turn (chat-design-proposals, proposal 5) --------------------------------------------------------
+
+#[test]
+fn the_time_of_the_users_turn_stands_alone_at_the_right_of_its_first_row() {
+    let sent = |text: &str, at| { let mut log = Log::default(); log.push(Entry::User(Sent { text: text.into(), at })); log };
+    let long = "revisa el módulo del selector y dime si conserva el contraste\n  y el resto";
+    let lines = rows(&sent(long, Some((9, 5))), 50, 20);
+    assert_eq!(plain(&lines), [
+        "  ❯ revisa el módulo del selector y dime   09:05",
+        "    si conserva el contraste",
+        "      y el resto",
+    ].map(|row| format!("{row:<49}")));
+    let time = lines[0].spans.iter().find(|s| s.content.contains("09:05")).unwrap();
+    assert_eq!((time.style.fg, time.style.bg), (Some(theme::NEUTRAL), Some(USER_BG)));
+    for width in 6..80 {
+        for at in [None, Some((23, 59))] {
+            let lines = rows(&sent(long, at), width, 60);
+            assert!(lines.iter().all(|line| line.width() == width - 1), "{width}: {:#?}", plain(&lines));
+            assert_eq!(plain(&lines).concat().contains("23:59"), at.is_some() && width >= 37, "{width}: too narrow, the words have the whole row");
+        }
+    }
+    // Two messages that say the same at two times are not the same rows.
+    let mut log = sent("igual", Some((10, 0)));
+    log.push(Entry::User(Sent { text: "igual".into(), at: Some((10, 1)) }));
+    let text = plain(&rows(&log, 60, 20));
+    assert!(text[0].contains("10:00") && text[2].contains("10:01"), "{text:?}");
 }
 
 // ---- Code and tables (chat-design-proposals, proposal 7) --------------------------------------------------------
@@ -1486,7 +1514,8 @@ fn the_row_of_a_question_empties_its_bar_and_gives_up_the_bar_first_and_the_seco
 #[test]
 fn every_word_of_the_chat_is_readable_in_the_three_themes_and_no_mark_has_an_emoji_form() {
     let mut log = Log::default();
-    log.push(Entry::User("una pregunta del usuario".into()));
+    log.push(Entry::User(Sent { text: "una pregunta del usuario".into(), at: Some((14, 32)) }));
+    assert!(theme::theme_names().iter().all(|name| theme::contrast_under(name, theme::NEUTRAL, USER_BG) >= 4.5), "the time of the user's turn, which has no letters");
     log.apply(&say("un paso intermedio", false));
     log.apply(&AetherEvent::Tool { tool: "read_file".into(), ok: true, summary: "x".into() });
     log.apply(&AetherEvent::Tool { tool: "git_diff".into(), ok: false, summary: "x".into() });

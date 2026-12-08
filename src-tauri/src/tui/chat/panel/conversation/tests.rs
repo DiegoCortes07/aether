@@ -78,7 +78,8 @@ impl Rig {
         assert_eq!(self.panel.submit(text), Submit::Sent);
         settle(&mut self.panel);
     }
-    pub(super) fn entries(&self) -> Vec<Entry> { self.panel.log().entries().cloned().collect() }
+    /// What is on screen, without the time of the user's messages: it is this machine's clock.
+    pub(super) fn entries(&self) -> Vec<Entry> { self.panel.log().entries().map(Entry::untimed).collect() }
     pub(super) fn memory(&self) -> Memory { Memory::open(&self.db).unwrap() }
     pub(super) fn prompts(&self) -> Vec<String> { self.model.prompts.lock().unwrap().clone() }
     /// The id of the conversation the engine reads and writes now.
