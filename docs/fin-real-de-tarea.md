@@ -1,19 +1,16 @@
-# Fin real de tarea
-Separar la actividad observada de la declaración de fin. Trabajo exclusivo en esta rama.
+# Cuándo anuncia Aether que un agente terminó su tarea
 
-## Specs
-S1. «fin de turno, idle repetido, subagentes vivos, proceso en segundo plano o pregunta pendiente NO producen «terminó su tarea»»
-S2. «una señal explícita de fin sí produce exactamente un aviso; reanudar tras el fin revierte el estado»
-S3. «Cubrir todos los programas (claude, codex, gentle-shell, agy, opencode) con degradación clara cuando un programa no pueda emitir la señal.»
-S4. «sin cambios no relacionados.»
+Un agente puede cerrar un turno y seguir trabajando. El panel y las notificaciones deben reservar «terminó su tarea» para una **declaración del agente raíz**, no para la ausencia de actividad.
 
-## Tasks
-T1 S1-S3 · inline · diseño, contrato de señal y lanzamiento · pendiente
-T2 S1-S2 · worker · proyección de estado del panel · pendiente
-T3 S1-S2 · worker · notificaciones de escritorio · pendiente
-T4 S1-S4 · inline + verify · verificación rápida y completa · pendiente
+## Causa del falso aviso
 
-## Log
-L1. Lee primero el handoff: C:\Users\diego\AppData\Local\agent-radar\aether/handoffs\a7fbe1.md
-L2. Causa: src-tauri/src/tui/finished.rs:127-171 interpreta pasar de working a idle (o quedarse sin pendientes) como fin; src-tauri/src/tui/chat.rs:1555 anuncia que terminó la tarea. Por separado, src-tauri/src/notify/events.rs:68-75 convierte TurnEnd en Finished por duración o ediciones. Ninguna observación expresa intención.
-L3. Protocolo: línea final exacta AETHER:TASK_DONE en un mensaje del asistente raíz, nunca en un prompt, salida de herramienta o texto citado en mitad de una respuesta. Para misiones con línea final obligatoria se acepta también la línea existente exacta RAMA LISTA PARA INTEGRAR: sí. La marca declara fin, no éxito de las pruebas. Si no hay texto fiable, no hay anuncio. La actividad posterior invalida la declaración y no se promociona una pausa al desaparecer una espera. Se descartan el silencio, el cierre de terminal y el diff como pruebas de fin.
+En la versión anterior al cambio, `src-tauri/src/tui/finished.rs:127-171` interpretaba la transición de trabajo a reposo, o el fin de una espera, como finalización; `src-tauri/src/tui/chat.rs:1555` dibujaba el aviso. Por separado, `src-tauri/src/notify/events.rs:68-75` convertía `TurnEnd` en `Finished` por duración o ediciones. Ninguna de esas observaciones expresa la intención del agente.
+
+## Contrato
+
+- **Declaración:** la última línea del mensaje del asistente raíz es exactamente `AETHER:TASK_DONE`. En misiones de rama se reconoce también la línea final existente `RAMA LISTA PARA INTEGRAR: sí`. No se leen como declaraciones los prompts, las salidas de herramientas ni los mensajes de subagentes.
+- **Veto:** si Aether observa una pregunta, un permiso o trabajo dependiente pendiente, no anuncia el fin. Cuando se despeja la espera no recupera una declaración rechazada. La actividad posterior revierte el estado de terminado; un aviso ya entregado no se puede retirar.
+- **Alcance:** Claude, Codex, Gentle Shell, Antigravity y OpenCode comparten el contrato de eventos. Si el adaptador no entrega texto fiable, la captura está apagada o el agente no declara fin, no hay aviso de finalización. No se activa la captura de texto para detectar esta marca.
+- **Qué significa:** la declaración informa que el agente da por terminada su tarea. No es un comprobante de que las pruebas pasaron ni una autorización para integrar.
+
+Se descartaron el silencio, la duración del turno, las ediciones y el cierre de la terminal: también ocurren en pausas o interrupciones. Ante evidencia insuficiente, Aether conserva el estado observado.
