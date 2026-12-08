@@ -3667,13 +3667,18 @@ fn a_tool_call_that_ends_at_a_confirmation_is_a_waiting_row_with_no_duration_tha
 fn a_mission_declaration_gets_a_completion_card_without_git_evidence() {
     use crate::tui::{finished::{News, Outcome}, say_finished};
     let (_, _, mut panel) = fixture(vec![], false);
+    let before = panel.log().entries().count();
     say_finished(&mut panel, vec![News { agent: "claude".into(), source: None,
         project: Some("C:/w/proj-worktrees/mission-unchanged".into()), outcome: Outcome::Declared }]);
-    assert!(matches!(panel.log().entries().last(), Some(Entry::Done { who, unchanged: None, .. }) if who == "Claude"));
+    // A native session keeps the radar's lowercase name, and the card is the only new entry.
+    assert_eq!(panel.log().entries().skip(before).cloned().collect::<Vec<_>>(), vec![Entry::Done {
+        who: "claude".into(), project: "mission-unchanged".into(), unchanged: None,
+    }]);
     let (rows, _) = screen(110, 30, &panel);
     let text: Vec<String> = rows.iter().map(|r| text_of(r)).collect();
-    assert_eq!(text.iter().filter(|r| r.contains("✓ Claude terminó su tarea")).count(), 1);
-    assert!(!text.iter().any(|r| r.contains("sin cambios")), "{text:#?}");
+    let cards: Vec<&str> = text.iter().filter_map(|r| r.trim_start().strip_prefix("▌ "))
+        .map(str::trim_end).collect();
+    assert_eq!(cards, ["✓ claude terminó su tarea", "proyecto mission-unchanged"], "{text:#?}");
 }
 
 #[test]

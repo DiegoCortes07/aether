@@ -1356,10 +1356,12 @@ fn a_task_supplied_after_clarification_uses_the_normal_confirmation_and_delivery
     r.model(&[call("start_agent", folder_args(&r, serde_json::json!({"program": "claude"})))]);
     let question = r.aether.say("arregla el parser").unwrap().reply;
     assert!(question.starts_with("Para esto necesito tu OK:"), "{question}");
-    assert!(question.contains("«arregla el parser»"));
+    let task = format!("arregla el parser {}", crate::aether::edit::handoff::TASK_DONE_INSTRUCTION);
+    assert!(question.contains(&format!("«{task}»")), "{question}");
     assert!(r.host.spawned.lock().unwrap().is_empty());
     assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho."));
-    assert!(wait_for(|| r.host.log.lock().unwrap().iter().any(|line| line.contains("arregla el parser"))));
+    let expected = [format!("spawn claude {}", r.repo()), format!("n1:{task}"), "n1:\r".into()];
+    assert!(wait_for(|| *r.host.log.lock().unwrap() == expected), "{:?}", r.host.log.lock().unwrap());
     assert_eq!(r.host.spawned.lock().unwrap().len(), 1);
     assert!(r.memory.audit_list(100).iter().any(|e| e.action_kind == "term_spawn" && e.approved_by_user));
 }
@@ -2970,14 +2972,17 @@ fn a_dangerous_continued_step_needs_its_own_typed_radar_authorization() {
 fn two_agents_asked_in_one_reply_both_start_each_after_its_own_yes() {
     let r = rig();
     r.model(&[two_agents(&r), DONE.into()]);
+    let instruction = crate::aether::edit::handoff::TASK_DONE_INSTRUCTION;
+    let claude_task = format!("revisa el README {instruction}");
+    let codex_task = format!("ordena los imports {instruction}");
     let first = r.aether.say(TWO_AGENTS).unwrap().reply;
-    assert!(first.contains("iniciar claude en ") && first.contains("revisa el README") && !first.contains("codex"), "{first}");
+    assert!(first.contains("iniciar claude en ") && first.contains(&format!("«{claude_task}»")) && !first.contains("codex"), "{first}");
     assert!(r.host.spawned.lock().unwrap().is_empty(), "nothing starts before its yes");
 
     let second = r.aether.say("sí").unwrap().reply;
     let (done, next) = second.split_once("\n\n").unwrap_or((second.as_str(), ""));
     assert_eq!(done, STARTED, "the reply to the answered task comes first, as it always was");
-    assert!(next.starts_with("Siguiente encargo (2 de 2): Para esto necesito tu OK: voy a iniciar codex en ") && next.contains("ordena los imports"), "{second}");
+    assert!(next.starts_with("Siguiente encargo (2 de 2): Para esto necesito tu OK: voy a iniciar codex en ") && next.contains(&format!("«{codex_task}»")), "{second}");
     assert_eq!(spawns(&r), [format!("spawn claude {}", r.repo())], "the second agent waits for its own yes");
     assert!(matches!(&*r.aether.pending.lock().unwrap(), Some(crate::aether::Pending::Action { .. })), "its question is the open one");
     assert_eq!(r.events.lock().unwrap().iter().filter(|e| matches!(e, AetherEvent::Confirm { .. })).count(), 2, "each task had its own card");
@@ -2988,7 +2993,9 @@ fn two_agents_asked_in_one_reply_both_start_each_after_its_own_yes() {
     assert_eq!(r.script.prompts.lock().unwrap().len(), 1, "the answers never call the model");
     // Each task is typed into its own agent, once.
     let typed = |line: &str| r.host.log.lock().unwrap().iter().filter(|l| l.as_str() == line).count();
-    assert!(wait_for(|| typed("n1:revisa el README") == 1 && typed("n2:ordena los imports") == 1), "{:?}", r.host.log.lock().unwrap());
+    let claude_input = format!("n1:{claude_task}");
+    let codex_input = format!("n2:{codex_task}");
+    assert!(wait_for(|| typed(&claude_input) == 1 && typed(&codex_input) == 1), "{:?}", r.host.log.lock().unwrap());
     assert!(wait_for(|| r.memory.audit_list(20).iter().filter(|a| a.action_kind == "aether_task" && a.execution_status == "ok").count() == 2));
     r.aether.stop_all();
 }
