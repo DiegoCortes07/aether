@@ -15,6 +15,12 @@ use serde_json::Value;
 use std::collections::HashMap;
 
 pub const SOURCE: &str = "gentle-shell";
+const LINEAGE_REVOKED: &str = "pi-lineage-revoked:";
+
+pub(crate) fn is_lineage_revocation(event: &AgentEvent) -> bool {
+    event.kind == Kind::Observation && event.source.as_deref() == Some(SOURCE)
+        && event.id.starts_with(LINEAGE_REVOKED)
+}
 const MAX_TEXT_CHARS: usize = 4000;
 const MAX_PROMPT_CHARS: usize = 4000;
 const MAX_DETAIL_CHARS: usize = 160;
@@ -148,7 +154,21 @@ impl PiParser {
     pub(crate) fn lineage_update(&self, now: u64) -> Option<AgentEvent> {
         let task = self.lineage.as_ref()?;
         let mut event = self.event(now, Kind::SessionStart)?;
-        event.id = format!("pi-lineage:{}:{}", event.session_id, task.id);
+        event.id = format!("pi-lineage:{}:{}:{now}", event.session_id, task.id);
+        Some(event)
+    }
+
+    /// Withdraw only the task-derived relationship, not the transcript's own provider or project.
+    pub(crate) fn revoke_lineage(&mut self, now: u64) -> Option<AgentEvent> {
+        let update = self.lineage_update(now);
+        self.lineage = None;
+        let mut event = update?;
+        event.kind = Kind::Observation;
+        event.id = format!("{LINEAGE_REVOKED}{}", event.id);
+        event.parent_session_id = None;
+        event.actor = None;
+        event.actor_id = None;
+        event.model = self.model.clone();
         Some(event)
     }
 

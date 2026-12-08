@@ -42,6 +42,8 @@ fn stem_session(path: &Path) -> Option<&str> {
 #[derive(Clone, Default)]
 struct LineageIndex {
     valid: HashMap<PathBuf, Lineage>,
+    /// Only competing validated task records with different parents can revoke an existing link.
+    disputed: HashSet<PathBuf>,
 }
 
 pub struct PiWatcher {
@@ -151,8 +153,9 @@ fn read_task(path: &Path, remaining_bytes: u64) -> Option<(u64, bool, Option<Lin
 /// answer is charged the bytes its read took, so the budget admits exactly the records a fresh read would.
 fn task_lineage(roots: &[PathBuf], cache: &mut HashMap<PathBuf, TaskRead>) -> LineageIndex {
     let mut remaining_bytes = TASK_METADATA_SCAN_BYTES;
-    let mut out = HashMap::new();
+    let mut out = HashMap::<PathBuf, Lineage>::new();
     let mut conflicts = HashSet::new();
+    let mut disputed = HashSet::new();
     let mut kept = HashMap::new();
     for root in roots {
         // Only the exact Gentle Agents session root authorizes its sibling task directory.
@@ -199,14 +202,17 @@ fn task_lineage(roots: &[PathBuf], cache: &mut HashMap<PathBuf, TaskRead>) -> Li
                 conflicts.insert(target);
                 continue;
             }
-            if out.contains_key(&target) { conflicts.insert(target.clone()); }
+            if let Some(prior) = out.get(&target) {
+                if prior.parent_session_id != task.parent_session_id { disputed.insert(target.clone()); }
+                conflicts.insert(target.clone());
+            }
             out.insert(target, task);
         }
     }
     for path in &conflicts { out.remove(path); }
     // Files that left the 128 newest are forgotten; a later scan reads them again if they come back.
     *cache = kept;
-    LineageIndex { valid: out }
+    LineageIndex { valid: out, disputed }
 }
 
 impl PiWatcher {
@@ -339,6 +345,7 @@ impl PiWatcher {
         for path in order {
             let canon = path.canonicalize().ok();
             let task = canon.as_ref().and_then(|p| lineage.valid.get(p));
+            let disputed = canon.as_ref().is_some_and(|p| lineage.disputed.contains(p));
             let mut pending = Vec::new();
             let mut parent_id: Option<String> = None;
 
@@ -350,7 +357,13 @@ impl PiWatcher {
                     let until = f.history_until;
                     self.emit_history(&path, until, capture, task, now);
                 }
-                if let Some(task) = task { let _ = f.parser.attach_lineage(task, now); }
+                if disputed {
+                    let revocation = f.parser.revoke_lineage(now);
+                    if f.lineage_announced { pending.extend(revocation); }
+                    f.lineage_announced = false;
+                } else if let Some(task) = task {
+                    let _ = f.parser.attach_lineage(task, now);
+                }
                 if let Some((at, kind)) = f.retained.take() {
                     if let Some(snapshot) = f.parser.retained_snapshot(at, kind) {
                         pending.push(snapshot);
@@ -685,6 +698,88 @@ mod tests {
             assert!(row.ended && row.state == "ended", "{id} reopened as {}", row.state);
         }
         assert!(events.iter().filter(|e| e.session_id == "conflicting").all(|e| e.parent_session_id.is_none()));
+    }
+
+    #[test]
+    fn t2_lineage_explicit_conflict_revokes_a_published_link_without_reopening() {
+        use crate::model::Agent;
+        let fx = Fx::new();
+        let sub = fx.root.join("gentle-agents/sessions");
+        let tasks = fx.root.join("gentle-agents/tasks");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&tasks).unwrap();
+        for (id, project) in [("root-a", "C:/project-a"), ("root-b", "C:/project-b")] {
+            let header = SESSION.replace("s-1", id).replace("C:/p", project);
+            fx.append(&format!("{id}.jsonl"), &format!("{header}\n{MODEL}\n{USER}\n"));
+        }
+        let agy = MODEL.replace("openai-codex", "antigravity").replace("gpt-6.1-sol", "gemini-fixture");
+        let ids = ["live-child", "closed-child"];
+        for id in ids {
+            let path = sub.join(format!("{id}.jsonl"));
+            std::fs::write(&path, format!("{{\"type\":\"session\",\"id\":\"{id}\"}}\n{agy}\n{USER}\n")).unwrap();
+            t2_task(&tasks, &format!("{id}-a"), "root-a", &path, "deepseek/deepseek-fixture");
+        }
+        let w = PiWatcher::with_start(fx.sink.clone(), fx.capture.clone(), vec![fx.root.join("sessions"), sub.clone()], 0);
+        w.scan(); w.follow_once();
+        let tree_of = |events: &[AgentEvent]| crate::aether::agents::fixture_tree(events, now_ms());
+        {
+            let events = fx.seen.lock().unwrap();
+            let tree = tree_of(&events);
+            let root = tree["orchestrators"].as_array().unwrap().iter().find(|r| r["sessionId"] == "root-a").unwrap();
+            assert_eq!(root["subagents"].as_array().unwrap().len(), 2, "{tree}");
+        }
+        (fx.sink)(AgentEvent::new(Agent::Agy, "closed-child", now_ms(), Kind::SessionEnd));
+        let start = fx.seen.lock().unwrap().len();
+        // Missing metadata is not evidence that the previously validated link was false.
+        let first = tasks.join("live-child-a.json");
+        let saved = std::fs::read(&first).unwrap();
+        std::fs::write(&first, "{}").unwrap();
+        w.scan(); w.follow_once();
+        assert_eq!(fx.seen.lock().unwrap().len(), start);
+        std::fs::write(&first, saved).unwrap();
+        for id in ids {
+            t2_task(&tasks, &format!("{id}-b"), "root-b", &sub.join(format!("{id}.jsonl")), "deepseek/deepseek-fixture");
+        }
+        writeln!(std::fs::OpenOptions::new().append(true).open(sub.join("live-child.jsonl")).unwrap(), "{USER}").unwrap();
+        w.scan(); w.follow_once(); w.scan(); w.follow_once();
+        {
+            let events = fx.seen.lock().unwrap();
+            let tail = &events[start..];
+            let prompt = tail.iter().find(|e| e.kind == Kind::Prompt).expect("independent prompt still emits");
+            assert_eq!((prompt.agent, prompt.parent_session_id.as_deref()), (Agent::Agy, None), "conflict must clear the old link before the next prompt");
+            assert!(tail.iter().all(|e| e.parent_session_id.is_none() && e.agent == Agent::Agy));
+            assert_eq!(tail.iter().filter(|e| e.kind == Kind::Observation && e.text.is_none()).count(), 2);
+            assert_eq!(tail.iter().filter(|e| e.kind == Kind::Prompt).count(), 1);
+            let rows = crate::assistant::session_rows_with_actors(&events);
+            for id in ids {
+                let row = rows.iter().find(|r| r.id == id).unwrap();
+                assert_eq!((row.parent.as_deref(), row.project.as_deref()), (None, None), "{id}");
+                assert_eq!(row.ended, id == "closed-child", "{id}");
+            }
+            let tree = tree_of(&events);
+            let roots = tree["orchestrators"].as_array().unwrap();
+            assert_eq!(roots.len(), 4, "{tree}");
+            for id in ids {
+                let row = roots.iter().find(|r| r["sessionId"] == id).unwrap();
+                assert_eq!(row["agent"], serde_json::to_value(Agent::Agy).unwrap());
+                assert!(row["project"].is_null(), "{tree}");
+                if id == "closed-child" { assert_eq!(row["state"], "ended_result_unobserved", "{tree}"); }
+            }
+            assert!(roots.iter().all(|r| r["subagents"] == serde_json::json!([])), "{tree}");
+            assert_eq!(crate::assistant::project_events(&events, "C:/project-a").iter()
+                .filter(|e| ids.contains(&e.session_id.as_str())).count(), 0);
+            assert!(events[..start].iter().any(|e| e.session_id == "live-child" && e.parent_session_id.as_deref() == Some("root-a")), "history is unchanged");
+        }
+        for id in ids { std::fs::write(tasks.join(format!("{id}-a.json")), "{}").unwrap(); }
+        w.scan(); w.follow_once();
+        let events = fx.seen.lock().unwrap();
+        let rows = crate::assistant::session_rows_with_actors(&events);
+        for id in ids {
+            let row = rows.iter().find(|r| r.id == id).unwrap();
+            assert_eq!(row.parent.as_deref(), Some("root-b"));
+            assert_eq!(row.project, Some(crate::assistant::norm("C:/project-b")));
+            assert_eq!(row.ended, id == "closed-child");
+        }
     }
 
     #[test]
