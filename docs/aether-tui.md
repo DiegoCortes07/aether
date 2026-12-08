@@ -3822,8 +3822,9 @@ is read at a time, the one selected when the last one ended. Git is read again a
 seconds while the agents keep doing things. An open file is compared with the disk every 2 seconds: if nobody typed, the
 new version replaces it; if somebody did, the frame says «cambió en disco».
 
-**What waits for an answer.** An agent at work on the file (a second Ctrl+S saves), a file that changed on disk (`r` takes
-the disk's, `s` saves over it) and leaving with something unsaved (`d`). Ctrl+C keeps arming the quit, except with
+**What waits for an answer.** An agent at work on the file (a second Ctrl+S saves), a file that changed on disk (Ctrl+R
+takes the disk's, Ctrl+O saves over it) and leaving with something unsaved (Ctrl+D). No answer is a plain letter: the
+second one comes up by itself while the user may be typing, and what is typed under it still goes to the text. Ctrl+C keeps arming the quit, except with
 something unsaved, when it asks too.
 
 **Under it** nothing is drawn, and neither the radar, the chat nor an attached terminal gets a key or a paste.

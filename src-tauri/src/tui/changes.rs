@@ -210,9 +210,10 @@ impl Changes {
         self.view.is_some()
     }
 
-    /// Whether a file is being edited: typed text and pastes are for it.
+    /// Whether a file is being edited: typed text and pastes are for it. Also under a conflict, which comes up by itself
+    /// while the user may be typing.
     pub(super) fn takes_text(&self) -> bool {
-        self.view.as_ref().is_some_and(|v| v.editor.is_some() && v.ask.is_none())
+        self.view.as_ref().is_some_and(|v| v.editor.is_some() && matches!(v.ask, None | Some(Ask::Conflict(_))))
     }
 
     /// Whether leaving now would lose something the user typed.
@@ -395,6 +396,13 @@ impl View {
             if let Head::Tree { tree, .. } = group.head {
                 self.items.extend(self.snapshot.trees[tree].note.is_some().then_some(Item::Note(tree)));
             }
+        }
+        if self.by == By::Agent {
+            let noted: Vec<Item> = (0..self.snapshot.trees.len()).filter(|t| self.snapshot.trees[*t].note.is_some()).map(Item::Note).collect();
+            if !noted.is_empty() && !self.items.is_empty() {
+                self.items.push(Item::Blank);
+            }
+            self.items.extend(noted);
         }
         let files: Vec<(usize, usize)> = self.items.iter().enumerate().filter_map(|(at, item)| if let Item::File(row) = item { Some((at, *row)) } else { None }).collect();
         let same = |target: &Target| files.iter().filter(|(_, row)| self.target(*row) == *target).map(|(at, _)| *at).collect::<Vec<_>>();
@@ -629,15 +637,19 @@ impl View {
         Outcome::Redraw
     }
 
-    fn answer(&mut self, ask: Ask, key: KeyEvent) -> Outcome {
-        let letter = if let KeyCode::Char(c) = key.code { Some((c.to_ascii_lowercase(), key.modifiers.contains(KeyModifiers::CONTROL))) } else { None };
-        match (ask, letter) {
+    /// A key while a question waits; `None` when it answers nothing and is for the text. The answers are never plain
+    /// letters: a conflict comes up by itself, and what was being typed must not choose which version is lost. Nor is
+    /// Ctrl+S the one that writes over the disk's: it may be the second press of an impatient save.
+    fn answer(&mut self, ask: Ask, key: KeyEvent) -> Option<Outcome> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL) && !key.modifiers.contains(KeyModifiers::ALT);
+        let letter = if let (KeyCode::Char(c), true) = (key.code, ctrl) { Some(c.to_ascii_lowercase()) } else { None };
+        let outcome = match (ask, letter) {
             _ if key.code == KeyCode::Esc => {
                 self.ask = None;
                 Outcome::Redraw
             }
-            (Ask::Live(..), Some(('s', true))) => self.save(true),
-            (Ask::Conflict(disk), Some(('r', false))) => {
+            (Ask::Live(..), Some('s')) => self.save(true),
+            (Ask::Conflict(disk), Some('r')) => {
                 self.ask = None;
                 match self.editor.as_mut().map(|(_, editor)| editor.take(disk)) {
                     Some(Err(why)) => self.say(why, true),
@@ -645,15 +657,17 @@ impl View {
                 }
             }
             // Over the version just found, and only while it is still that one.
-            (Ask::Conflict(disk), Some(('s', false))) => {
+            (Ask::Conflict(disk), Some('o')) => {
                 if let Some((_, editor)) = self.editor.as_mut() {
                     editor.doc.base = disk;
                 }
                 self.save(true)
             }
-            (Ask::Discard, Some(('d', false))) => self.leave_editor(),
+            (Ask::Discard, Some('d')) => self.leave_editor(),
+            (Ask::Conflict(_), _) => return None,
             _ => Outcome::Nothing,
-        }
+        };
+        Some(outcome)
     }
 
     fn insert(&mut self, text: &str) -> Outcome {
@@ -691,8 +705,8 @@ impl View {
     }
 
     fn key(&mut self, key: KeyEvent, area: Rect) -> Outcome {
-        if let Some(ask) = self.ask.clone() {
-            return self.answer(ask, key);
+        if let Some(outcome) = self.ask.clone().and_then(|ask| self.answer(ask, key)) {
+            return outcome;
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL) && !key.modifiers.contains(KeyModifiers::ALT);
         let g = draw::geometry(area, self);

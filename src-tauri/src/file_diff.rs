@@ -157,6 +157,10 @@ fn empty(rel: &str, state: &'static str) -> FileDiff {
 }
 
 pub(crate) fn git(runner: &dyn Runner, dir: &Path, args: &[&str]) -> Result<(i32, String), String> {
+    runner.run("git", &git_args(args), dir)
+}
+
+pub(crate) fn git_args(args: &[&str]) -> Vec<String> {
     // The runner merges stderr into the text we parse: git's line-ending warnings must not be able to appear in it.
     let mut full = vec!["-c".to_owned(), "core.safecrlf=false".to_owned()];
     // `check-ignore` takes plain path names and refuses pathspec magic; the others are told to read `[1]` literally.
@@ -164,7 +168,7 @@ pub(crate) fn git(runner: &dyn Runner, dir: &Path, args: &[&str]) -> Result<(i32
         full.insert(0, "--literal-pathspecs".to_owned());
     }
     full.extend(args.iter().map(|a| (*a).to_owned()));
-    runner.run("git", &full, dir)
+    full
 }
 
 /// The change of one file of a project against HEAD. `Err` is only for a request that makes no sense
@@ -205,7 +209,9 @@ pub(crate) fn diff_from(runner: &dyn Runner, project: &str, path: &str, base: Op
         Ok(_) => return Ok(empty(rel, "filtered")),
         Err(e) => return Err(e),
     }
-    let out = match git(runner, &t.root, &["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "-U3", base, "--", rel]) {
+    // `diff-index` and not `diff`: that one rewrites the index when a file was only touched, whatever it is told about
+    // locks, and an agent may be committing.
+    let out = match git(runner, &t.root, &["diff-index", "-p", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "-U3", base, "--", rel]) {
         Ok((0, out)) => out,
         Err(e) if e.contains("excedió el límite") => return Ok(empty(rel, "tooLarge")),
         Err(e) if e.contains("UTF-8") => return Ok(empty(rel, "notUtf8")),

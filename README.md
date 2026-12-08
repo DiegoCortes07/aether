@@ -228,6 +228,7 @@ Guías técnicas:
 
 - [TUI](docs/aether-tui.md), [comandos](docs/aether-tui-commands.md) y [configuración inicial](docs/aether-setup.md).
 - [Proveedores](docs/aether-providers.md), [API Anthropic](docs/aether-anthropic-api.md) y [API OpenAI](docs/aether-openai-api.md).
+- [Archivos modificados por agente y editor de líneas](docs/aether-changes.md) (`c` o `/changes`).
 - [Despacho](docs/aether-dispatch.md), [worktrees](docs/aether-worktrees.md) e [historial](docs/history-cli.md).
 - [Arquitectura](docs/ARCHITECTURE.md) y [host de terminal](docs/terminal-host.md).
 

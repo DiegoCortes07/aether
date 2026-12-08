@@ -19,7 +19,7 @@ pub(crate) fn edit(id: &str, project: &str, ts: u64, detail: &str) -> AgentEvent
 
 fn tree_at(root: &str, files: &[(&str, State)]) -> Tree {
     let files = files.iter().map(|(rel, state)| Changed { rel: (*rel).to_owned(), state: *state, added: Some(1), removed: Some(0) }).collect();
-    Tree { root: root.into(), seen_as: None, project: root.into(), linked: false, git: true, branch: Some("main".into()), base: None, base_name: None, files, note: None }
+    Tree { root: root.into(), seen_as: None, project: root.into(), linked: false, git: true, branch: Some("main".into()), base: None, base_name: None, files, partial: false, more: 0, note: None }
 }
 
 fn linked(root: &str, project: &str, files: &[(&str, State)]) -> Tree {
@@ -74,6 +74,45 @@ fn an_edit_that_failed_or_whose_path_was_cut_names_nobody() {
 }
 
 #[test]
+fn an_edit_nobody_saw_end_well_names_nobody() {
+    let start = event("a", "/w/app", 1, "tool.start", json!({ "tool": "Edit", "detail": "/w/app/x.rs", "callId": "k", "status": "pending" }));
+    let trees = || vec![tree_at("/w/app", &[("x.rs", State::Modified)])];
+    // The user said no to it and the turn ended: Claude Code sends no end for the call.
+    let s = build(&[start.clone(), event("a", "/w/app", 2, "turn.end", json!({}))], trees(), NOW);
+    assert!(ties(&s, "x.rs").is_empty());
+    // An end with no path of its own (Gentle Shell): the start says which file it was.
+    let s = build(&[start, event("a", "/w/app", 2, "tool.end", json!({ "tool": "Edit", "callId": "k", "status": "ok" })), event("a", "/w/app", 3, "turn.end", json!({}))], trees(), NOW);
+    assert_eq!(ties(&s, "x.rs"), [observed("a")]);
+    // Codex says no status: only its own words for a patch it applied count.
+    let patch = |answer: &str| {
+        let events = [
+            event("c", "/w/app", 1, "tool.start", json!({ "agent": "codex", "tool": "apply_patch", "detail": "x.rs", "callId": "p" })),
+            event("c", "/w/app", 2, "tool.end", json!({ "agent": "codex", "tool": "apply_patch", "callId": "p", "text": answer })),
+            event("c", "/w/app", 3, "turn.end", json!({ "agent": "codex" })),
+        ];
+        ties(&build(&events, trees(), NOW), "x.rs")
+    };
+    assert_eq!(patch("Exit code: 0\nOutput:\nSuccess. Updated the following files:\nM x.rs\n"), [observed("c")]);
+    assert!(patch("apply_patch verification failed: Failed to find expected lines in x.rs").is_empty());
+    assert!(patch("aborted before dispatch").is_empty());
+}
+
+#[test]
+fn a_long_list_is_cut_without_losing_what_an_agent_edited() {
+    let names: Vec<String> = (0..MAX_FILES + 20).map(|i| format!("build/{i:04}.txt")).chain(["src/z.rs".to_owned()]).collect();
+    let files: Vec<(&str, State)> = names.iter().map(|n| (n.as_str(), State::Untracked)).collect();
+    let events = [edit("a", "/w/app", 1, "src/z.rs")];
+    let s = build(&events, vec![tree_at("/w/app", &files)], NOW);
+    let mine = s.rows.iter().find(|r| r.rel == "src/z.rs").unwrap();
+    assert_eq!((mine.state, ties(&s, "src/z.rs")), (State::Untracked, vec![observed("a")]));
+    assert_eq!(s.rows.len(), MAX_FILES + 1);
+    assert_eq!(s.trees[0].note.as_deref(), Some("20 archivos más sin mostrar"));
+    // A file that is not in a list known to be short is not said to be the same.
+    let s = build(&events, vec![Tree { partial: true, ..tree_at("/w/app", &[]) }], NOW);
+    assert_eq!(s.rows[0].state, State::Unknown);
+}
+
+#[test]
 fn git_alone_names_an_agent_only_in_a_worktree_where_one_worked() {
     let files = [("shell.txt", State::Modified)];
     let events = [edit("a", "/w/app", 1, "/w/app/x.rs")];
@@ -98,8 +137,8 @@ fn git_alone_names_an_agent_only_in_a_worktree_where_one_worked() {
 fn a_sub_agent_counts_as_its_root_session() {
     let events = [
         event("root", "/w/app", 1, "prompt", json!({})),
-        event("child", "/w/app", 2, "tool.end", json!({ "tool": "Write", "detail": "/w/app/x.rs", "parentSessionId": "root" })),
-        event("root", "/w/app", 3, "tool.end", json!({ "tool": "Edit", "detail": "/w/app/y.rs", "actor": "Explore", "actorId": "7" })),
+        event("child", "/w/app", 2, "tool.end", json!({ "tool": "Write", "detail": "/w/app/x.rs", "parentSessionId": "root", "status": "ok" })),
+        event("root", "/w/app", 3, "tool.end", json!({ "tool": "Edit", "detail": "/w/app/y.rs", "actor": "Explore", "actorId": "7", "status": "ok" })),
     ];
     let s = build(&events, vec![tree_at("/w/app", &[("x.rs", State::Added), ("y.rs", State::Modified)])], NOW);
     assert_eq!(ties(&s, "x.rs"), [observed("root")]);
@@ -318,6 +357,81 @@ fn a_folder_the_user_neither_works_in_nor_saw_is_not_read_and_a_secret_is_not_sh
     assert_eq!(states(&trees[0]), [(".env", State::Untracked, None, None)], "listed, its content never read");
     assert!(diff(&SystemRunner, &trees[0], ".env", &access).is_err());
     assert!(diff(&SystemRunner, &trees[0], "../outside.txt", &access).is_err());
+}
+
+#[test]
+fn hundreds_of_modified_files_are_read() {
+    let lab = Lab::new();
+    let name = |i: usize| format!("app/src/components/dashboard/widgets/part{i:04}.tsx");
+    (0..700).for_each(|i| lab.write(&name(i), b"a\n"));
+    lab.commit("app");
+    (0..700).for_each(|i| lab.write(&name(i), b"bb\n"));
+    let trees = scan(&SystemRunner, &[lab.path("app")], &Access { roots: lab.roots(), seen: vec![] });
+    assert_eq!((trees[0].files.len(), trees[0].partial, trees[0].note.clone()), (700, false, None));
+    assert!(trees[0].files.iter().all(|f| (f.state, f.added, f.removed) == (State::Modified, Some(1), Some(1))));
+}
+
+#[test]
+fn reading_runs_nothing_the_repository_chooses() {
+    let lab = Lab::new();
+    lab.write("app/.gitattributes", b"*.txt filter=evil\n");
+    lab.write("app/plain.rs", b"a\n");
+    lab.commit("app");
+    lab.git("app", &["config", "filter.evil.clean", "touch ../RAN; cat"]);
+    lab.git("app", &["config", "filter.evil.process", "touch ../RAN"]);
+    lab.git("app", &["config", "filter.evil.required", "true"]);
+    lab.write("app/a.txt", b"one\nTWO\n");
+    lab.write("app/plain.rs", b"b\n");
+    let access = Access { roots: lab.roots(), seen: vec![] };
+    let trees = scan(&SystemRunner, &[lab.path("app")], &access);
+    assert_eq!(states(&trees[0]), [("a.txt", State::Modified, None, None), ("plain.rs", State::Modified, Some(1), Some(1))], "{:?}", trees[0].note);
+    assert_eq!(diff(&SystemRunner, &trees[0], "a.txt", &access).unwrap().state, "filtered");
+    assert!(!lab.0.join("RAN").exists());
+    // A name the setting that turns it off cannot say: nothing is compared, and the folder says so.
+    lab.git("app", &["config", "filter.a=b.clean", "touch ../RAN; cat"]);
+    let trees = scan(&SystemRunner, &[lab.path("app")], &access);
+    assert!(trees[0].files.is_empty() && trees[0].partial && trees[0].note.is_some());
+    assert!(!lab.0.join("RAN").exists());
+}
+
+#[test]
+fn reading_leaves_the_index_alone() {
+    let lab = Lab::new();
+    // The same bytes with another time: what a refresh would write down.
+    std::fs::File::options().write(true).open(lab.0.join("app/a.txt")).unwrap().set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60)).unwrap();
+    let index = || std::fs::read(lab.0.join("app/.git/index")).unwrap();
+    let before = index();
+    let access = Access { roots: lab.roots(), seen: vec![] };
+    let trees = scan(&SystemRunner, &[lab.path("app")], &access);
+    assert!(trees[0].files.is_empty(), "a touched file is not a modified one: {:?}", trees[0].files);
+    assert_eq!(diff(&SystemRunner, &trees[0], "a.txt", &access).unwrap().state, "unchanged");
+    assert!(index() == before);
+    // An agent that holds the lock does not stop the reading.
+    lab.write("app/.git/index.lock", b"");
+    lab.write("app/a.txt", b"one\nTWO\n");
+    let trees = scan(&SystemRunner, &[lab.path("app")], &access);
+    assert_eq!(states(&trees[0]), [("a.txt", State::Modified, Some(1), Some(1))]);
+}
+
+#[test]
+fn a_repository_that_names_another_checkout_is_still_read() {
+    let lab = Lab::new();
+    lab.write("app/some/longer/folder/name/x.txt", b"x\n");
+    lab.git("app", &["config", "core.worktree", &lab.path("app/some/longer/folder/name").replace('\\', "/")]);
+    assert_eq!(scan(&SystemRunner, &[lab.path("app")], &Access { roots: lab.roots(), seen: vec![] }).len(), 1);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_protected_file_is_not_shown_through_a_junction() {
+    let lab = Lab::new();
+    lab.write("app/.secrets/k.txt", b"SECRET\n");
+    let link = |path: &str| lab.path(path).replace('/', "\\");
+    assert!(std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(link("app/docs")).arg(link("app/.secrets")).output().unwrap().status.success());
+    let access = Access { roots: lab.roots(), seen: vec![] };
+    let trees = scan(&SystemRunner, &[lab.path("app")], &access);
+    assert!(diff(&SystemRunner, &trees[0], "docs/k.txt", &access).is_err());
+    std::fs::remove_dir(lab.0.join("app/docs")).unwrap();
 }
 
 #[test]

@@ -17,6 +17,8 @@ struct Step {
     new: Vec<TextLine>,
     before: (usize, usize),
     after: (usize, usize),
+    /// Whether the file started with a BOM, before and after.
+    bom: (bool, bool),
     /// Typed characters: the next one on the same line joins this step.
     typing: bool,
 }
@@ -107,19 +109,24 @@ impl Editor {
     pub(super) fn take(&mut self, bytes: Vec<u8>) -> Result<(), String> {
         let (bom, lines) = file::split(&bytes)?;
         let caret = (self.line, self.col);
-        self.doc.bom = bom;
         self.replace(0, self.doc.lines.len(), lines, caret, false);
+        self.doc.bom = bom;
+        if let Some(step) = self.undo.last_mut() {
+            step.bom.1 = bom;
+        }
         self.doc.base = bytes;
         self.stale = false;
         self.dirty = self.bytes() != self.doc.base;
         Ok(())
     }
 
-    /// The version on disk in place of one nobody touched: there is nothing to go back to.
+    /// The version on disk in place of one with nothing unsaved. What the user had typed and saved comes back with undo.
     pub(super) fn reload(&mut self, bytes: Vec<u8>) -> Result<(), String> {
+        if !self.undo.is_empty() {
+            return self.take(bytes);
+        }
         let (bom, lines) = file::split(&bytes)?;
         (self.doc.bom, self.doc.lines, self.doc.base) = (bom, lines, bytes);
-        self.undo.clear();
         self.redo.clear();
         (self.dirty, self.stale) = (false, false);
         self.place((self.line, self.col));
@@ -160,7 +167,8 @@ impl Editor {
                 if self.undo.len() == UNDO {
                     self.undo.remove(0);
                 }
-                self.undo.push(Step { at, old, new, before, after, typing });
+                let bom = (self.doc.bom, self.doc.bom);
+                self.undo.push(Step { at, old, new, before, after, bom, typing });
             }
         }
         self.place(after);
@@ -170,6 +178,7 @@ impl Editor {
     fn step_back(&mut self) -> Did {
         let Some(step) = self.undo.pop() else { return Did::Nothing };
         self.doc.lines.splice(step.at..step.at + step.new.len(), step.old.iter().cloned());
+        self.doc.bom = step.bom.0;
         self.place(step.before);
         self.redo.push(step);
         self.dirty = self.bytes() != self.doc.base;
@@ -179,6 +188,7 @@ impl Editor {
     fn step_again(&mut self) -> Did {
         let Some(mut step) = self.redo.pop() else { return Did::Nothing };
         self.doc.lines.splice(step.at..step.at + step.old.len(), step.new.iter().cloned());
+        self.doc.bom = step.bom.1;
         self.place(step.after);
         step.typing = false;
         self.undo.push(step);

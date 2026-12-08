@@ -24,7 +24,7 @@ pub(super) struct Geometry {
     /// The frame of the file, and its lines inside.
     pub(super) file: Rect,
     pub(super) text: Rect,
-    /// The question that waits, over the last rows of the text.
+    /// The question that waits, under the lines.
     pub(super) ask: Rect,
     pub(super) hints: Rect,
 }
@@ -45,11 +45,13 @@ pub(super) fn geometry(area: Rect, view: &View) -> Geometry {
         (none, body)
     };
     // Inside the frame: a row that says whose the file is, a row of air, the lines.
-    let text = if file.width < 4 || file.height < 5 { none } else { Rect::new(file.x + 2, file.y + 3, file.width - 4, file.height - 4) };
+    let mut text = if file.width < 4 || file.height < 5 { none } else { Rect::new(file.x + 2, file.y + 3, file.width - 4, file.height - 4) };
     let ask = match view.ask {
         Some(_) if file.width >= 4 && file.height >= 6 => Rect::new(file.x + 1, file.bottom() - 4, file.width - 2, 3),
         _ => none,
     };
+    // The caret is never under the question: a conflict leaves the text alive.
+    text.height = text.height.saturating_sub(ask.height);
     Geometry { list, file, text, ask, hints }
 }
 
@@ -89,7 +91,6 @@ fn hints(view: &View) -> Vec<Hint> {
 
 /// The question that waits: what happened, what it means, and the answers.
 fn question(ask: &Ask) -> (String, &'static str, Vec<Hint>) {
-    let letter = |c| press(KeyCode::Char(c));
     match ask {
         Ask::Live(name, editing) => (
             if *editing { format!("{name} está editando este archivo ahora") } else { format!("{name} sigue trabajando y ya editó este archivo") },
@@ -99,9 +100,9 @@ fn question(ask: &Ask) -> (String, &'static str, Vec<Hint>) {
         Ask::Conflict(_) => (
             "El archivo cambió en disco desde que lo abriste".into(),
             "No se guardó nada.",
-            vec![("r", "cargar la del disco", letter('r')), ("s", "guardar la mía encima", letter('s')), ("Esc", "seguir editando", press(KeyCode::Esc))],
+            vec![("Ctrl+R", "cargar la del disco", ctrl('r')), ("Ctrl+O", "guardar la mía encima", ctrl('o')), ("Esc", "seguir editando", press(KeyCode::Esc))],
         ),
-        Ask::Discard => ("Hay cambios sin guardar".into(), "", vec![("d", "descartarlos", letter('d')), ("Esc", "seguir editando", press(KeyCode::Esc))]),
+        Ask::Discard => ("Hay cambios sin guardar".into(), "", vec![("Ctrl+D", "descartarlos", ctrl('d')), ("Esc", "seguir editando", press(KeyCode::Esc))]),
     }
 }
 
@@ -223,7 +224,7 @@ fn mark(state: State) -> (&'static str, Color) {
         State::Modified => ("~", theme::AMBER),
         State::Added | State::Untracked => ("+", theme::EMERALD),
         State::Deleted => ("−", theme::RUBY),
-        State::Clean => ("·", theme::MUTED),
+        State::Clean | State::Unknown => ("·", theme::MUTED),
     }
 }
 
@@ -335,8 +336,11 @@ fn list(buf: &mut Buffer, area: Rect, view: &View) {
             Item::Blank => {}
             Item::Head(heading) => list_head(buf, row, view, *heading, i),
             Item::Note(tree) => {
-                let note = view.snapshot.trees[*tree].note.as_deref().unwrap_or_default();
-                put(buf, row.x + 4, row.y, row.right(), vec![Span::styled(head(note, usize::from(row.width.saturating_sub(4))), Style::new().fg(theme::MUTED))]);
+                let tree = &view.snapshot.trees[*tree];
+                let note = tree.note.as_deref().unwrap_or_default();
+                // By agent it is under no folder: it says which one it is about.
+                let (x, note) = if view.by == By::Agent { (row.x + 1, format!("{}: {note}", folder_name(&tree.root))) } else { (row.x + 4, note.to_owned()) };
+                put(buf, x, row.y, row.right(), vec![Span::styled(head(&note, usize::from(row.right().saturating_sub(x))), Style::new().fg(theme::MUTED))]);
             }
             Item::File(file) => list_file(buf, row, view, &view.snapshot.rows[*file], i == view.at),
         }
@@ -400,7 +404,7 @@ fn list_file(buf: &mut Buffer, row: Rect, view: &View, file: &Row, selected: boo
     let live = view.snapshot.live_on(file).first().is_some_and(|(_, editing)| *editing);
     let (dir, name) = file.rel.rsplit_once('/').unwrap_or(("", &file.rel));
     let name_style = match file.state {
-        State::Clean => Style::new().fg(theme::NEUTRAL),
+        State::Clean | State::Unknown => Style::new().fg(theme::NEUTRAL),
         State::Deleted => Style::new().fg(theme::NEUTRAL).add_modifier(Modifier::CROSSED_OUT),
         _ => Style::new().fg(theme::TEXT),
     };
@@ -599,7 +603,7 @@ fn edited(frame: &mut Frame, g: &Geometry, view: &View, target: &Target, editor:
         let comment = if here { theme::NEUTRAL } else { theme::MUTED };
         put(buf, x, y, area.right(), code(&line.text, editor.left, usize::from(area.right().saturating_sub(x)), Style::new().fg(theme::TEXT), comment));
     }
-    if view.ask.is_some() || area.width == 0 {
+    if matches!(view.ask, Some(Ask::Live(..) | Ask::Discard)) || area.width == 0 {
         return;
     }
     let cell = editor::cell_of(&editor.doc.lines[editor.line].text, editor.col).saturating_sub(editor.left) + digits + 3;

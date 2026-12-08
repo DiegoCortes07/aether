@@ -19,8 +19,15 @@ pub(crate) mod file;
 #[cfg(test)]
 pub(crate) mod tests;
 
-/// Files listed per folder; the rest are counted in its note.
+/// Files listed per folder, besides the ones an agent was seen editing: those are always listed. The rest are counted in
+/// its note.
 const MAX_FILES: usize = 400;
+/// Files of a folder kept from one reading to the next.
+const MAX_READ: usize = 5_000;
+/// Bytes of paths given to one command: Windows takes 32 KiB of command line.
+const MAX_ARGS: usize = 20 * 1024;
+/// What Codex answers to a patch it applied. Its events carry no status, and every failure says something else.
+const PATCHED: &str = "Success. Updated the following files";
 /// Folders read in one scan, the most recently active first, and how many at the same time.
 pub(crate) const MAX_TREES: usize = 24;
 const AT_ONCE: usize = 6;
@@ -66,6 +73,8 @@ pub(crate) enum State {
     Untracked,
     /// An agent edited it and git sees no difference now (reverted, merged, ignored), or the folder has no git.
     Clean,
+    /// An agent edited it and the list of its folder is not complete: whether it differs is for its own diff to say.
+    Unknown,
 }
 
 /// A file git reports as different from the folder's base.
@@ -92,6 +101,9 @@ pub(crate) struct Tree {
     pub(crate) base: Option<String>,
     pub(crate) base_name: Option<String>,
     pub(crate) files: Vec<Changed>,
+    /// `files` is not everything that differs, and how many are known to be missing.
+    pub(crate) partial: bool,
+    pub(crate) more: usize,
     /// What could not be read, or what was left out.
     pub(crate) note: Option<String>,
 }
@@ -212,8 +224,16 @@ impl<'a> Families<'a> {
     }
 }
 
-/// Every edit the events show, each (root session, file) once. A call whose end says it failed counts for nothing; one
-/// that has not ended in a session at work is `open`.
+/// Whether the end of a tool call says that it did what it was asked.
+fn succeeded(end: &AgentEvent) -> bool {
+    match end.status {
+        Some(status) => status == Status::Ok,
+        None => end.text.as_deref().is_some_and(|text| text.contains(PATCHED)),
+    }
+}
+
+/// Every edit the events show, each (root session, file) once. Only a call that ended well counts, and one that has not
+/// ended in a session at work (`open`): one that failed, was denied or was left behind edited nothing.
 fn touches(events: &[AgentEvent], families: &Families) -> Vec<Touch> {
     let mut ended: HashMap<(&str, &str), bool> = HashMap::new();
     // Where each session's last turn ended: a call it left without an end is not running any more.
@@ -222,7 +242,7 @@ fn touches(events: &[AgentEvent], families: &Families) -> Vec<Touch> {
         let id = e.session_id.as_str();
         match (e.kind, e.call_id.as_deref()) {
             (Kind::ToolEnd, Some(call)) => {
-                ended.insert((id, call), e.status == Some(Status::Error));
+                ended.insert((id, call), succeeded(e));
             }
             (Kind::TurnEnd | Kind::SessionEnd, _) if e.actor_id.is_none() => {
                 turn_end.insert(id, i);
@@ -236,7 +256,9 @@ fn touches(events: &[AgentEvent], families: &Families) -> Vec<Touch> {
         let edits = matches!(e.kind, Kind::ToolStart | Kind::ToolEnd) && e.tool.as_deref().is_some_and(|tool| classify_file_tool(tool) == Some("modified"));
         let id = e.session_id.as_str();
         let end = e.call_id.as_deref().and_then(|call| ended.get(&(id, call)));
-        if !edits || e.status == Some(Status::Error) || end == Some(&true) {
+        let open = e.kind == Kind::ToolStart && e.call_id.is_some() && end.is_none() && families.working.contains(id) && turn_end.get(id).is_none_or(|end| *end < i);
+        let done = if e.kind == Kind::ToolEnd { succeeded(e) } else { end == Some(&true) };
+        if !edits || !(done || open) {
             continue;
         }
         // A detail the adapter cut short names no file.
@@ -247,7 +269,6 @@ fn touches(events: &[AgentEvent], families: &Families) -> Vec<Touch> {
             (false, Some(folder)) => tidy(&format!("{folder}/{path}")),
             (false, None) => continue,
         };
-        let open = e.kind == Kind::ToolStart && e.call_id.is_some() && end.is_none() && families.working.contains(id) && turn_end.get(id).is_none_or(|end| *end < i);
         let root = families.root(id);
         match at.get(&(root, key(&path))) {
             Some(touch) => found[*touch].open |= open,
@@ -273,10 +294,17 @@ pub(crate) fn folders(events: &[AgentEvent], worktrees: &[String]) -> Vec<String
         .collect()
 }
 
+/// Reading must never take the index lock from an agent that is committing. `git diff` takes it all the same: here only
+/// commands that never write the index are used.
+const NO_LOCKS: &str = "--no-optional-locks";
+
 fn git(runner: &dyn Runner, dir: &Path, args: &[&str]) -> Result<(i32, String), String> {
-    // Reading must never take the index lock from an agent that is committing.
-    let full: Vec<&str> = std::iter::once("--no-optional-locks").chain(args.iter().copied()).collect();
-    file_diff::git(runner, dir, &full)
+    file_diff::git(runner, dir, &[&[NO_LOCKS], args].concat())
+}
+
+/// `git` for the list of a whole folder.
+fn git_long(runner: &dyn Runner, dir: &Path, args: &[&str]) -> Result<(i32, String), String> {
+    runner.run_long("git", &file_diff::git_args(&[&[NO_LOCKS], args].concat()), dir)
 }
 
 /// The one line git answers, `None` when it failed or said nothing.
@@ -313,10 +341,10 @@ fn tree(runner: &dyn Runner, folder: &str, access: &file::Access) -> Option<Tree
     let top = line(runner, &dir, &["rev-parse", "--show-toplevel"]).and_then(|top| file::readable(Path::new(&top), access).ok());
     let Some(root) = top else {
         let seen_as = (key(folder) != key_of(&dir)).then(|| key(folder));
-        return Some(Tree { project: dir.clone(), root: dir, seen_as, linked: false, git: false, branch: None, base: None, base_name: None, files: Vec::new(), note: None });
+        return Some(Tree { project: dir.clone(), root: dir, seen_as, linked: false, git: false, branch: None, base: None, base_name: None, files: Vec::new(), partial: false, more: 0, note: None });
     };
-    let inside = key_of(&dir)[key_of(&root).len()..].to_owned();
-    let seen_as = key(folder).strip_suffix(&inside).filter(|seen| *seen != key_of(&root)).map(str::to_owned);
+    // A repository may name a checkout that is not around the folder (`core.worktree`): then there is no other spelling.
+    let seen_as = key_of(&dir).strip_prefix(&key_of(&root)).and_then(|inside| key(folder).strip_suffix(inside).map(str::to_owned)).filter(|seen| *seen != key_of(&root));
     let branch = line(runner, &root, &["symbolic-ref", "--short", "-q", "HEAD"]);
     let source = workspace::worktree_project(&root).map(|w| w.parent);
     let from = source.as_deref().and_then(|source| {
@@ -325,48 +353,121 @@ fn tree(runner: &dyn Runner, folder: &str, access: &file::Access) -> Option<Tree
         Some((base, line(runner, source, &["symbolic-ref", "--short", "-q", "HEAD"])))
     });
     let (base, base_name) = from.map_or((None, None), |(base, name)| (Some(base), name));
-    let (files, note) = changed(runner, &root, base.as_deref());
-    Some(Tree { linked: source.is_some(), project: source.unwrap_or_else(|| root.clone()), root, seen_as, git: true, branch, base, base_name, files, note })
+    let List { files, partial, more, note } = changed(runner, &root, base.as_deref());
+    Some(Tree { linked: source.is_some(), project: source.unwrap_or_else(|| root.clone()), root, seen_as, git: true, branch, base, base_name, files, partial, more, note })
 }
 
-fn changed(runner: &dyn Runner, root: &Path, base: Option<&str>) -> (Vec<Changed>, Option<String>) {
+/// The settings that leave every content filter of the repository (`filter.<name>.clean`) without a command, and whether
+/// it has any. Comparing a file with git runs them: code the repository, and so an agent working in it, chooses.
+fn no_filters(runner: &dyn Runner, root: &Path) -> Result<Vec<String>, ()> {
+    let names = match git_long(runner, root, &["config", "--name-only", "-z", "--get-regexp", r"^filter\."]) {
+        Ok((0, out)) => out,
+        // Nothing matched.
+        Ok((1, _)) => return Ok(Vec::new()),
+        _ => return Err(()),
+    };
+    let mut drivers: Vec<&str> = names.split('\0').filter_map(|name| name.rsplit_once('.')).map(|(driver, _)| driver).filter(|driver| *driver != "filter").collect();
+    drivers.sort_unstable();
+    drivers.dedup();
+    // `-c` would cut such a name in two and leave the filter as it is.
+    if drivers.iter().any(|driver| driver.contains('=')) {
+        return Err(());
+    }
+    Ok(drivers.iter().flat_map(|driver| ["clean=", "smudge=", "process=", "required=false"].map(|off| format!("{driver}.{off}"))).collect())
+}
+
+/// What `changed` found.
+#[derive(Default)]
+struct List {
+    files: Vec<Changed>,
+    partial: bool,
+    more: usize,
+    note: Option<String>,
+}
+
+/// The tracked files of `root` that differ from `against`.
+fn tracked(runner: &dyn Runner, root: &Path, against: &str) -> Result<Vec<Changed>, ()> {
+    let off = no_filters(runner, root)?;
+    let mut args: Vec<&str> = off.iter().flat_map(|setting| ["-c", setting.as_str()]).collect();
+    args.extend(["diff-index", "--raw", "--numstat", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", against, "--"]);
+    let Ok((0, out)) = git_long(runner, root, &args) else { return Err(()) };
+    let mut files = parse_diff(&out);
+    if !off.is_empty() {
+        // What a filter would have changed is not what was counted.
+        let filtered = filtered(runner, root, &files)?;
+        for file in files.iter_mut().filter(|f| filtered.contains(&f.rel)) {
+            (file.added, file.removed) = (None, None);
+        }
+    }
+    Ok(files)
+}
+
+/// The ones of `files` a content filter is set for.
+fn filtered(runner: &dyn Runner, root: &Path, files: &[Changed]) -> Result<HashSet<String>, ()> {
+    let mut found = HashSet::new();
+    let mut rest = files;
+    while !rest.is_empty() {
+        let mut bytes = 0;
+        let some = rest.iter().take_while(|f| { bytes += f.rel.len() + 3; bytes <= MAX_ARGS }).count().max(1);
+        let mut args = vec!["check-attr", "-z", "filter", "--"];
+        args.extend(rest[..some].iter().map(|f| f.rel.as_str()));
+        let Ok((0, out)) = git_long(runner, root, &args) else { return Err(()) };
+        let fields: Vec<&str> = out.split('\0').collect();
+        found.extend(fields.chunks_exact(3).filter(|f| !matches!(f[2], "unspecified" | "unset")).map(|f| f[0].to_owned()));
+        rest = &rest[some..];
+    }
+    Ok(found)
+}
+
+fn changed(runner: &dyn Runner, root: &Path, base: Option<&str>) -> List {
     const FAILED: &str = "git no pudo leer todos los cambios de esta carpeta";
-    let mut files = Vec::new();
-    let mut note = None;
+    let mut list = List::default();
+    let mut failed = false;
     let against = match base {
         Some(base) => base,
         None if line(runner, root, &["rev-parse", "--verify", "-q", "HEAD"]).is_some() => "HEAD",
         None => file_diff::EMPTY_TREE,
     };
-    match git(runner, root, &["diff", "--raw", "--numstat", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", against, "--"]) {
-        Ok((0, out)) => files = parse_diff(&out),
-        _ => note = Some(FAILED.to_owned()),
+    match tracked(runner, root, against) {
+        Ok(files) => list.files = files,
+        Err(()) => failed = true,
     }
-    let others = |how: &str| git(runner, root, &["ls-files", "-z", "--others", "--exclude-standard", how]);
+    let others = |how: &str| git_long(runner, root, &["ls-files", "-z", "--others", "--exclude-standard", how]);
     // Build output nobody ignored can be longer than the runner reads: then its folders are listed instead, and skipped.
-    match others("--").or_else(|_| others("--directory")) {
+    let whole = others("--");
+    list.partial = whole.is_err();
+    match whole.or_else(|_| others("--directory")) {
         Ok((0, out)) => {
-            let tracked: HashSet<String> = files.iter().map(|f: &Changed| f.rel.clone()).collect();
+            let tracked: HashSet<String> = list.files.iter().map(|f| f.rel.clone()).collect();
             for rel in out.split('\0').filter(|rel| !rel.is_empty() && !rel.ends_with('/') && !tracked.contains(*rel)) {
-                let added = if files.len() < MAX_FILES { count_lines(root, rel) } else { None };
-                files.push(Changed { rel: rel.to_owned(), state: State::Untracked, added, removed: None });
+                // The tracked ones are in already: what is left out is new files, the last ones.
+                if list.files.len() >= MAX_READ {
+                    list.more += 1;
+                    continue;
+                }
+                let added = if list.files.len() < MAX_FILES { count_lines(root, rel) } else { None };
+                list.files.push(Changed { rel: rel.to_owned(), state: State::Untracked, added, removed: None });
             }
         }
-        _ => note = Some(FAILED.to_owned()),
+        _ => failed = true,
     }
-    files.sort_by(|a, b| a.rel.cmp(&b.rel));
-    if files.len() > MAX_FILES {
-        note = Some(format!("{} archivos más sin mostrar", files.len() - MAX_FILES));
-        files.truncate(MAX_FILES);
+    if list.files.len() > MAX_READ {
+        list.more += list.files.len() - MAX_READ;
+        list.files.truncate(MAX_READ);
     }
-    (files, note)
+    list.partial |= failed || list.more > 0;
+    list.note = (failed || (list.partial && list.more == 0)).then(|| FAILED.to_owned());
+    list.files.sort_by(|a, b| a.rel.cmp(&b.rel));
+    list
 }
 
-/// The files of `git diff --raw --numstat -z --no-renames`: every file's letter (`:… M\0path\0`), then its counts
-/// (`a\td\tpath\0`, `-` for a binary one).
+/// The files of `git diff-index --raw --numstat -z --no-renames`: every file's letter (`:… M\0path\0`), then its counts
+/// (`a\td\tpath\0`, `-` for a binary one). A file that was only touched has a letter and no counts: it is left out.
 fn parse_diff(out: &str) -> Vec<Changed> {
     let mut files: Vec<Changed> = Vec::new();
     let mut at: HashMap<String, usize> = HashMap::new();
+    // Files git did not compare yet, the mode the same on both sides.
+    let mut touched: HashSet<usize> = HashSet::new();
     let mut fields = out.split('\0');
     while let Some(field) = fields.next() {
         if let Some(raw) = field.strip_prefix(':') {
@@ -376,6 +477,16 @@ fn parse_diff(out: &str) -> Vec<Changed> {
                 Some('D') => State::Deleted,
                 _ => State::Modified,
             };
+            // One in the middle of a merge is told twice.
+            if at.contains_key(rel) {
+                continue;
+            }
+            let parts: Vec<&str> = raw.split(' ').collect();
+            if let [old, new, _, sha, "M"] = parts[..] {
+                if old == new && sha.bytes().all(|b| b == b'0') {
+                    touched.insert(files.len());
+                }
+            }
             at.insert(rel.to_owned(), files.len());
             files.push(Changed { rel: rel.to_owned(), state, added: None, removed: None });
             continue;
@@ -383,8 +494,14 @@ fn parse_diff(out: &str) -> Vec<Changed> {
         let mut counts = field.splitn(3, '\t');
         if let (Some(added), Some(removed), Some(file)) = (counts.next(), counts.next(), counts.next().and_then(|rel| at.get(rel))) {
             (files[*file].added, files[*file].removed) = (added.parse().ok(), removed.parse().ok());
+            touched.remove(file);
         }
     }
+    let mut i = 0;
+    files.retain(|_| {
+        i += 1;
+        !touched.contains(&(i - 1))
+    });
     files
 }
 
@@ -399,7 +516,7 @@ fn count_lines(root: &Path, rel: &str) -> Option<u32> {
 }
 
 /// Crosses the events with what git reported.
-pub(crate) fn build(events: &[AgentEvent], trees: Vec<Tree>, now: u64) -> Snapshot {
+pub(crate) fn build(events: &[AgentEvent], mut trees: Vec<Tree>, now: u64) -> Snapshot {
     let sessions = session_rows(events);
     let families = Families::of(&sessions, now);
     // Every spelling of every tree's root, the deepest first: a nested worktree wins over what is around it.
@@ -444,7 +561,8 @@ pub(crate) fn build(events: &[AgentEvent], trees: Vec<Tree>, now: u64) -> Snapsh
         }
         let Some(author) = author(&touch.session) else { continue };
         let row = *at.entry((tree, key(&rel))).or_insert_with(|| {
-            rows.push(Row { tree, rel, state: State::Clean, added: None, removed: None, who: Vec::new() });
+            let state = if tree.is_some_and(|t| trees[t].partial) { State::Unknown } else { State::Clean };
+            rows.push(Row { tree, rel, state, added: None, removed: None, who: Vec::new() });
             rows.len() - 1
         });
         rows[row].who.push(Who { author, evidence: Evidence::Observed, editing: touch.open });
@@ -453,6 +571,19 @@ pub(crate) fn build(events: &[AgentEvent], trees: Vec<Tree>, now: u64) -> Snapsh
         let Some(tree) = row.tree.filter(|t| trees[*t].linked) else { continue };
         if let (1, Some(only)) = (workers[tree].len(), workers[tree].iter().next()) {
             row.who.extend(author(only).map(|author| Who { author, evidence: Evidence::Worktree, editing: false }));
+        }
+    }
+    // The cut comes last, when it is known which files somebody was seen editing.
+    let mut listed = vec![0; trees.len()];
+    rows.retain(|row| {
+        let Some(tree) = row.tree.filter(|_| row.who.iter().all(|w| w.evidence != Evidence::Observed)) else { return true };
+        listed[tree] += 1;
+        listed[tree] <= MAX_FILES
+    });
+    for (tree, listed) in trees.iter_mut().zip(listed) {
+        let hidden = tree.more + listed.saturating_sub(MAX_FILES);
+        if hidden > 0 && tree.note.is_none() {
+            tree.note = Some(format!("{hidden} archivos más sin mostrar"));
         }
     }
     Snapshot { trees, authors, rows }
@@ -525,7 +656,13 @@ pub(crate) fn diff(runner: &dyn Runner, tree: &Tree, rel: &str, access: &file::A
     if let paths::PathGuard::Refuse(why) = paths::classify_write_path(&root, Path::new(rel)) {
         return Err(file::sentence(why.message()));
     }
-    file_diff::diff_from(runner, &root.to_string_lossy(), rel, tree.base.as_deref())
+    // A link may give a protected file another name.
+    let root = root.to_string_lossy();
+    let real = file_diff::resolve(&root, rel)?;
+    if let paths::PathGuard::Refuse(why) = paths::classify_write_path(&real.root, Path::new(&real.rel)) {
+        return Err(file::sentence(why.message()));
+    }
+    file_diff::diff_from(runner, &root, rel, tree.base.as_deref())
 }
 
 /// The folder guard of the model's own tools (`git_status`, `project_card`).

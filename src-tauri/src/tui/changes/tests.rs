@@ -188,19 +188,103 @@ fn a_file_an_agent_changed_meanwhile_is_not_written_over_until_the_user_says_so(
     rig.ctrl('s');
     assert_eq!(rig.lab.read("app/a.txt"), b"agent\n");
     let screen = rig.screen();
-    assert!(screen.contains("El archivo cambió en disco desde que lo abriste") && screen.contains("s guardar la mía encima"), "{screen}");
-    // Typing answers nothing and writes nothing.
-    assert_eq!(rig.key(K::Char('x')), Outcome::Nothing);
+    assert!(screen.contains("El archivo cambió en disco desde que lo abriste") && screen.contains("Ctrl+O guardar la mía encima"), "{screen}");
+    // Plain letters answer nothing and write nothing.
+    rig.typed("rs");
+    assert_eq!(rig.lab.read("app/a.txt"), b"agent\n");
+    rig.key(K::Backspace);
+    rig.key(K::Backspace);
     rig.key(K::Esc);
     rig.ctrl('s');
     assert_eq!(rig.lab.read("app/a.txt"), b"agent\n", "going on editing decided nothing");
     // A third version between the question and the answer is another question.
     rig.lab.write("app/a.txt", b"agent again\n");
-    rig.key(K::Char('s'));
+    rig.ctrl('o');
     assert_eq!(rig.lab.read("app/a.txt"), b"agent again\n");
     assert!(matches!(rig.view().ask, Some(Ask::Conflict(_))));
-    rig.key(K::Char('s'));
+    rig.ctrl('o');
     assert_eq!(rig.lab.read("app/a.txt"), b"one\ntwo\nmine three\n");
+}
+
+#[test]
+fn what_was_being_typed_never_answers_a_conflict() {
+    let mut rig = rested();
+    rig.key(K::Char('e'));
+    rig.typed("mine ");
+    rig.lab.write("app/a.txt", b"AGENT WORK\n");
+    // The save is on its way while the user goes on typing, and its question comes up in the middle.
+    rig.changes.key(KeyEvent::new(K::Char('s'), KeyModifiers::CONTROL), AREA);
+    rig.typed("las ");
+    assert!(matches!(rig.view().ask, Some(Ask::Conflict(_))));
+    rig.typed("sesiones reales del día");
+    assert_eq!(rig.changes.paste(" const x = 1;", AREA), Outcome::Redraw);
+    // Nor does an impatient second Ctrl+S.
+    rig.ctrl('s');
+    rig.ctrl('s');
+    assert_eq!(rig.lab.read("app/a.txt"), b"AGENT WORK\n");
+    assert_eq!(rig.editor().bytes(), "one\ntwo\nmine las sesiones reales del día const x = 1;three\n".as_bytes(), "and not a letter is lost");
+}
+
+#[test]
+fn the_caret_is_never_under_the_question() {
+    let lab = Lab::new();
+    lab.write("app/a.txt", "x\n".repeat(100).as_bytes());
+    let app = lab.path("app");
+    let mut rig = Rig::open(lab, vec![edit("a", &app, 1, &format!("{app}/a.txt")), event("a", &app, 2, "turn.end", json!({}))]);
+    rig.key(K::Char('e'));
+    rig.press(K::End, KeyModifiers::CONTROL);
+    rig.typed("here");
+    rig.lab.write("app/a.txt", b"agent\n");
+    rig.ctrl('s');
+    let screen = rig.screen();
+    assert!(screen.contains("El archivo cambió en disco") && screen.contains("here"), "{screen}");
+}
+
+#[test]
+fn a_version_that_was_saved_comes_back_after_an_agent_replaced_it() {
+    let mut rig = rested();
+    rig.key(K::Char('e'));
+    rig.typed("mine ");
+    rig.ctrl('s');
+    rig.lab.write("app/a.txt", b"AGENT\n");
+    rig.look();
+    assert_eq!(rig.editor().bytes(), b"AGENT\n");
+    rig.ctrl('z');
+    assert_eq!(rig.editor().bytes(), b"one\ntwo\nmine three\n");
+    assert!(rig.changes.unsaved());
+}
+
+#[test]
+fn undo_after_taking_the_disks_version_gives_the_bom_back() {
+    let lab = Lab::new();
+    lab.write("app/a.txt", b"\xEF\xBB\xBFone\r\ntwo\r\n");
+    let app = lab.path("app");
+    let mut rig = Rig::open(lab, vec![edit("a", &app, 1, &format!("{app}/a.txt")), event("a", &app, 2, "turn.end", json!({}))]);
+    rig.key(K::Char('e'));
+    rig.typed("x");
+    let mine = rig.editor().bytes();
+    rig.lab.write("app/a.txt", b"agent\r\n");
+    rig.ctrl('s');
+    rig.ctrl('r');
+    assert_eq!(rig.editor().bytes(), b"agent\r\n");
+    rig.ctrl('z');
+    assert_eq!(rig.editor().bytes(), mine);
+    rig.ctrl('y');
+    assert_eq!(rig.editor().bytes(), b"agent\r\n");
+}
+
+#[test]
+fn what_is_left_out_of_a_long_list_is_said_by_agent_too() {
+    let lab = Lab::new();
+    (0..420).for_each(|i| lab.write(&format!("app/build/out{i}.txt"), b"x\n"));
+    lab.write("app/src/z.rs", b"fn main() {}\n");
+    let app = lab.path("app");
+    let mut rig = Rig::open(lab, vec![edit("a", &app, 1, &format!("{app}/src/z.rs (+1)")), event("a", &app, 2, "turn.end", json!({}))]);
+    assert_eq!(rig.selected(), "src/z.rs");
+    assert!(rig.screen().contains("+ z.rs") && !rig.screen().contains("sin diferencias"), "{}", rig.screen());
+    rig.key(K::End);
+    assert!(matches!(rig.view().items.last(), Some(Item::Note(0))));
+    assert_eq!(rig.view().snapshot.trees[0].note.as_deref(), Some("20 archivos más sin mostrar"));
 }
 
 #[test]
@@ -210,7 +294,7 @@ fn the_version_on_disk_can_be_taken_and_mine_comes_back_with_undo() {
     rig.typed("mine ");
     rig.lab.write("app/a.txt", b"agent\n");
     rig.ctrl('s');
-    rig.key(K::Char('r'));
+    rig.ctrl('r');
     assert_eq!((rig.editor().bytes().as_slice(), rig.changes.unsaved()), (b"agent\n".as_slice(), false));
     rig.ctrl('z');
     assert_eq!(rig.editor().bytes(), b"one\ntwo\nmine three\n");
@@ -280,7 +364,7 @@ fn leaving_with_something_unsaved_asks_first() {
         assert!(rig.changes.unsaved());
     }
     rig.key(K::Esc);
-    assert_eq!(rig.click("d descartarlos"), Outcome::Redraw);
+    assert_eq!(rig.click("Ctrl+D descartarlos"), Outcome::Redraw);
     assert!(rig.view().editor.is_none());
     assert_eq!(rig.lab.read("app/a.txt"), b"one\ntwo\nthree\n");
 }

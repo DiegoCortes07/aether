@@ -32,7 +32,7 @@ ven lo que un agente escribe desde la shell. La vista cruza las dos fuentes y si
 
 | Evidencia | Cuándo | Cómo se ve |
 |---|---|---|
-| **Observado** | Una herramienta de edición de la sesión (o de su subagente) nombró el archivo y no falló | Icono del agente en su color |
+| **Observado** | Una herramienta de edición de la sesión (o de su subagente) nombró el archivo y terminó bien, o está abierta ahora | Icono del agente en su color |
 | **Por su worktree** | Git lo da por cambiado, nadie lo nombró, y en ese worktree enlazado trabajó una sola sesión raíz | Icono apagado y «por su worktree» |
 | **Sin agente** | Git lo da por cambiado y no se cumple ninguna de las anteriores | Grupo «sin agente atribuible» |
 
@@ -40,9 +40,14 @@ Reglas:
 
 - Si varios agentes nombraron el mismo archivo, sale en el grupo de cada uno y el diff los nombra a todos. El diff es del
   archivo, no de un agente: no se inventa un reparto de líneas.
+- Una edición que falló, que el usuario rechazó o que quedó sin final no cuenta. Codex no informa del estado de sus
+  herramientas: solo cuenta un parche cuya respuesta dice que se aplicó.
 - En una carpeta compartida (el checkout principal) nunca se infiere nada: ahí también escribe el usuario.
 - Un subagente que vive dentro de la sesión de su padre (Claude Code) cuenta en el grupo de la sesión raíz.
 - Los eventos están en memoria (5 000 como máximo). Lo que salió de esa ventana pasa a «por su worktree» o «sin agente».
+- Lo que un adaptador no cuenta no se puede atribuir: de un parche de Codex con varios archivos solo llega el primero, y los
+  eventos de OpenCode no traen la ruta.
+- Se listan 400 archivos por carpeta, más todos los que se vio editar a un agente. Los demás se cuentan al final de la lista.
 
 ### Contra qué se compara
 
@@ -60,11 +65,15 @@ recolocarlos si el archivo se mueve, que es justo el error que se quiere evitar.
 1. **Abrir.** Lee los bytes y guarda esa copia como base. Cada línea conserva su propio final (`\n`, `\r\n` o ninguno) y se
    respeta el BOM: una línea que no tocas vuelve al disco byte a byte.
 2. **Guardar** (`Ctrl+S`). Comprueba otra vez la ruta, escribe un temporal en la misma carpeta y, justo antes de
-   reemplazar, vuelve a leer el archivo y lo compara con la base.
-3. **Conflicto.** Si cambió, no se escribe nada y se ofrece: `r` cargar la versión del disco y descartar la mía, `s`
-   guardar la mía encima, o `Esc` seguir editando. `s` toma como base nueva la versión que se acaba de encontrar, así que
-   un tercer cambio vuelve a dar conflicto: nunca hay una escritura a ciegas.
-4. **Nunca** hay commit, `git add` ni formateo automático.
+   reemplazar, vuelve a leer el archivo y lo compara con la base. Se puede seguir escribiendo mientras tanto.
+3. **Conflicto.** Si cambió, no se escribe nada y se ofrece: `Ctrl+R` cargar la versión del disco (`Ctrl+Z` trae la mía),
+   `Ctrl+O` guardar la mía encima, o `Esc` seguir editando. `Ctrl+O` toma como base nueva la versión que se acaba de
+   encontrar, así que un tercer cambio vuelve a dar conflicto: nunca hay una escritura a ciegas. La pregunta aparece sola,
+   quizá a media palabra; por eso ninguna respuesta es una letra suelta ni otro `Ctrl+S`, y lo que se teclea sigue yendo al
+   texto.
+4. **Mientras está abierto** se compara con el disco cada 2 segundos. Sin nada por guardar, la versión nueva ocupa su lugar;
+   con algo escrito, el marco dice «cambió en disco».
+5. **Nunca** hay commit, `git add` ni formateo automático.
 
 ### Agente vivo
 
@@ -82,7 +91,11 @@ recolocarlos si el archivo se mueve, que es justo el error que se quiere evitar.
 - El archivo pasa por `edit::paths`: existe, no sale de la carpeta ni por enlaces, no está en `.git`, no parece un secreto y
   no es de los datos de Aether. Con una ruta protegida tampoco se muestra el diff.
 - Solo texto UTF-8 sin NUL y de hasta 1 MiB. No se crean, borran ni renombran archivos.
-- Git corre con `SystemRunner`: sin hooks, sin fsmonitor, sin `textconv` ni diff externo.
+- Git corre con `SystemRunner`: sin hooks, sin fsmonitor, sin `textconv` ni diff externo. Los filtros de contenido del
+  repositorio (`filter.<nombre>.clean`) se anulan en cada lectura: son órdenes que un agente podría elegir. Un archivo con
+  filtro sale en la lista sin recuento y sin diff.
+- Leer no escribe el índice ni toma su bloqueo. Por eso se usa `git diff-index` y no `git diff`, que lo reescribe aunque se
+  le pida lo contrario.
 - La vista es del usuario. No añade herramientas al modelo y no cambia `/edits` ni `/autonomy`.
 
 **Límite conocido.** Entre la última lectura y el reemplazo queda un instante en el que otro proceso podría escribir. Ni
@@ -92,7 +105,8 @@ posible, con el temporal ya escrito en disco.
 ## La pantalla
 
 Ocupa toda la pantalla, con la misma franja superior que las pruebas en vivo. A la izquierda, la lista; a la derecha, el
-diff o el editor. Con menos de 90 columnas se ve una cosa cada vez.
+diff. El editor ocupa todo el ancho. Con menos de 90 columnas se ve una cosa cada vez. Las teclas están en
+[aether-tui.md](aether-tui.md#cambios).
 
 ```
   ± cambios    por agente   por proyecto                                     Esc vuelve   ✦ AETHER
