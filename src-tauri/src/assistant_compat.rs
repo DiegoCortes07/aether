@@ -2,10 +2,11 @@
 //! field (`registry::Compat`), the keyless loopback `local` and any keyed API on a fixed https endpoint (OpenRouter, Groq…).
 //! It reuses the shared OpenAI streaming transport (`assistant_openai_api`): a keyed row sends `Authorization: Bearer <key>`
 //! only to its own fixed endpoint (redirects are off), a keyless row sends no header at all. The request carries the model, the
-//! messages, `stream` and `stream_options.include_usage` and nothing else: no token limit and no reasoning effort. The model is
+//! messages, `stream` and `stream_options.include_usage` and nothing else: no token limit and no reasoning effort, unless the row's
+//! `Quirks` say otherwise (a token-cap field, no `stream_options`). The model is
 //! free text. Every failure is a fixed Spanish sentence that names the row's label; the server's own words are never passed through.
 use crate::assistant::native_api::{ApiNativeRunner, Wire};
-use crate::assistant::registry::{Compat, CompatKey, Endpoint, EngineInfo};
+use crate::assistant::registry::{Compat, CompatKey, Endpoint, EngineInfo, MaxTokensField};
 use crate::assistant::{valid_model, AssistantError, Limits, Provider, ProviderReply};
 use crate::assistant_deepseek::KeySource;
 use crate::assistant_openai_api::stream_complete;
@@ -71,8 +72,14 @@ impl CompatProvider {
                 CompatKey::None => None,
                 CompatKey::Store { .. } => Some(self.stored_key().ok_or_else(|| (wording.fail)("no_key"))?),
             };
-            let body = json!({"model": model, "messages": [{"role": "user", "content": prompt}],
-                "stream": true, "stream_options": {"include_usage": true}});
+            let mut body = json!({"model": model, "messages": [{"role": "user", "content": prompt}], "stream": true});
+            let quirks = wording.quirks;
+            if quirks.usage_in_streaming { body["stream_options"] = json!({"include_usage": true}); }
+            match quirks.max_tokens_field {
+                MaxTokensField::None => {}
+                MaxTokensField::MaxTokens(n) => body["max_tokens"] = json!(n),
+                MaxTokensField::MaxCompletionTokens(n) => body["max_completion_tokens"] = json!(n),
+            }
             Ok((key, body.to_string()))
         })
     }

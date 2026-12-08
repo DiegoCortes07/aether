@@ -303,3 +303,63 @@ fn openrouter_answers_a_synthetic_prompt() {
     let reply = p.run("Responde solo con la palabra: hola", &AtomicBool::new(false), &limits).expect("OpenRouter answered");
     assert!(!reply.response.trim().is_empty());
 }
+
+// ---- quirks: a row's own differences from the plain request ----
+
+use crate::assistant::registry::{register_for_test, MaxTokensField, Quirks};
+
+static CAP_ROW: EngineInfo = compat_engine!("testcap", "CapCloud", "https://api.capcloud.example/v1/chat/completions", "testcap-api-key", "TESTCAP_API_KEY", "AETHER_TESTCAP_MODEL"; quirks = Quirks { max_tokens_field: MaxTokensField::MaxTokens(1234), ..Quirks::DEFAULT });
+static CAP_COMPLETION_ROW: EngineInfo = compat_engine!("testcapc", "CapCloud", "https://api.capcloud.example/v1/chat/completions", "testcapc-api-key", "TESTCAPC_API_KEY", "AETHER_TESTCAPC_MODEL"; quirks = Quirks { max_tokens_field: MaxTokensField::MaxCompletionTokens(777), ..Quirks::DEFAULT });
+static NO_USAGE_ROW: EngineInfo = compat_engine!("testnousage", "NoUsageCloud", "https://api.nousage.example/v1/chat/completions", "testnousage-api-key", "TESTNOUSAGE_API_KEY", "AETHER_TESTNOUSAGE_MODEL"; quirks = Quirks { usage_in_streaming: false, ..Quirks::DEFAULT });
+
+fn keys_of(body: &Value) -> Vec<&str> { body.as_object().unwrap().keys().map(String::as_str).collect() }
+
+fn sent(row: &'static EngineInfo, reply: String) -> (Result<ProviderReply, AssistantError>, Value) {
+    register_for_test(row);
+    let mock = Mock::new(vec![(200, None, reply)]);
+    let result = run(&CompatProvider::for_row(row, key(Some(KEY)), Some(MODEL)).with_url(&mock.url()));
+    let body = mock.seen.lock().unwrap()[0].3.clone();
+    (result, body)
+}
+
+#[test]
+fn the_default_row_sends_exactly_the_plain_key_set() {
+    let mock = Mock::sse("Hola.");
+    run(&mock.provider(key(Some(KEY)), Some(MODEL))).unwrap();
+    let body = mock.seen.lock().unwrap()[0].3.clone();
+    let mut keys = keys_of(&body);
+    keys.sort_unstable();
+    assert_eq!(keys, ["messages", "model", "stream", "stream_options"]);
+    assert_eq!(ROW.compat.unwrap().quirks, Quirks::DEFAULT);
+}
+
+#[test]
+fn a_max_tokens_row_sends_max_tokens_with_its_value_and_no_other_cap() {
+    let (result, body) = sent(&CAP_ROW, answer("Hola."));
+    assert_eq!(result.unwrap().response, "Hola.");
+    assert_eq!(body["max_tokens"], json!(1234));
+    assert!(body.get("max_completion_tokens").is_none());
+    assert_eq!(body["stream_options"], json!({"include_usage": true}));
+}
+
+#[test]
+fn a_max_completion_tokens_row_sends_max_completion_tokens_with_its_value_and_no_other_cap() {
+    let (result, body) = sent(&CAP_COMPLETION_ROW, answer("Hola."));
+    assert_eq!(result.unwrap().response, "Hola.");
+    assert_eq!(body["max_completion_tokens"], json!(777));
+    assert!(body.get("max_tokens").is_none());
+}
+
+#[test]
+fn a_row_without_usage_in_streaming_omits_stream_options_and_a_reply_without_usage_has_none() {
+    let no_usage = event(json!({"choices":[{"index":0,"delta":{"role":"assistant","content":"Hola."},"finish_reason":null}]}))
+        + &event(json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]})) + "data: [DONE]\r\n\r\n";
+    let (result, body) = sent(&NO_USAGE_ROW, no_usage);
+    let reply = result.unwrap();
+    let mut keys = keys_of(&body);
+    keys.sort_unstable();
+    assert_eq!(keys, ["messages", "model", "stream"]);
+    assert_eq!(reply.response, "Hola.");
+    let usage = reply.usage.expect("usage record");
+    assert_eq!((usage.input, usage.output), (None, None), "unreported usage is unknown, never 0");
+}

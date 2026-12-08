@@ -818,3 +818,66 @@ fn local_reports_how_many_prompt_tokens_aethers_native_rules_take() {
         Err(e) => println!("run ended with {} {} (measurement above still stands)", e.code, e.message),
     }
 }
+
+// ---- quirks on the native body ----
+
+use crate::assistant::registry::{register_for_test, MaxTokensField, Quirks};
+
+static CAP_ROW: crate::assistant::registry::EngineInfo = crate::assistant::registry::compat_engine!("testnativecap", "CapCloud", "https://api.capcloud.example/v1/chat/completions", "testnativecap-api-key", "TESTNATIVECAP_API_KEY", "AETHER_TESTNATIVECAP_MODEL"; quirks = Quirks { max_tokens_field: MaxTokensField::MaxTokens(1234), ..Quirks::DEFAULT });
+static CAP_COMPLETION_ROW: crate::assistant::registry::EngineInfo = crate::assistant::registry::compat_engine!("testnativecapc", "CapCloud", "https://api.capcloud.example/v1/chat/completions", "testnativecapc-api-key", "TESTNATIVECAPC_API_KEY", "AETHER_TESTNATIVECAPC_MODEL"; quirks = Quirks { max_tokens_field: MaxTokensField::MaxCompletionTokens(777), ..Quirks::DEFAULT });
+static NO_USAGE_ROW: crate::assistant::registry::EngineInfo = crate::assistant::registry::compat_engine!("testnativenousage", "NoUsageCloud", "https://api.nousage.example/v1/chat/completions", "testnativenousage-api-key", "TESTNATIVENOUSAGE_API_KEY", "AETHER_TESTNATIVENOUSAGE_MODEL"; quirks = Quirks { usage_in_streaming: false, ..Quirks::DEFAULT });
+static DEVELOPER_ROW: crate::assistant::registry::EngineInfo = crate::assistant::registry::compat_engine!("testnativedev", "DevCloud", "https://api.devcloud.example/v1/chat/completions", "testnativedev-api-key", "TESTNATIVEDEV_API_KEY", "AETHER_TESTNATIVEDEV_MODEL"; quirks = Quirks { developer_role: true, ..Quirks::DEFAULT });
+
+fn quirky(row: &'static crate::assistant::registry::EngineInfo, body: String) -> Run {
+    register_for_test(row);
+    run(Wire::Compat(row.id), vec![ok(body)], setup())
+}
+
+fn sorted_keys(body: &Value) -> Vec<&str> {
+    let mut keys: Vec<_> = body.as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    keys
+}
+
+#[test]
+fn the_default_compat_row_sends_exactly_the_plain_native_key_set_and_the_system_role() {
+    let wire = keyed_wire();
+    let r = run(wire, vec![ok(says(wire, "Listo.", 1, 1))], setup());
+    assert_eq!(sorted_keys(&r.requests[0]), ["messages", "model", "stream", "stream_options", "tools"]);
+    assert_eq!(r.requests[0]["messages"][0], json!({"role":"system","content":"SYSTEM"}));
+}
+
+#[test]
+fn a_max_tokens_row_sends_max_tokens_with_its_value_on_the_native_path() {
+    let r = quirky(&CAP_ROW, says(Wire::Compat("testnativecap"), "Listo.", 1, 1));
+    assert_eq!(r.result.as_ref().unwrap().text, "Listo.");
+    assert_eq!(r.requests[0]["max_tokens"], json!(1234));
+    assert!(r.requests[0].get("max_completion_tokens").is_none());
+}
+
+#[test]
+fn a_max_completion_tokens_row_sends_max_completion_tokens_with_its_value_on_the_native_path() {
+    let r = quirky(&CAP_COMPLETION_ROW, says(Wire::Compat("testnativecapc"), "Listo.", 1, 1));
+    assert_eq!(r.result.as_ref().unwrap().text, "Listo.");
+    assert_eq!(r.requests[0]["max_completion_tokens"], json!(777));
+    assert!(r.requests[0].get("max_tokens").is_none());
+}
+
+#[test]
+fn a_row_without_usage_in_streaming_omits_stream_options_and_answers_with_no_usage_natively() {
+    let reply = chunk(json!({"role":"assistant","content":"Listo."}), Value::Null) + &chunk(json!({}), json!("stop")) + "data: [DONE]\r\n\r\n";
+    let r = quirky(&NO_USAGE_ROW, reply);
+    let answer = r.result.as_ref().unwrap_or_else(|e| panic!("{} {}", e.code, e.message));
+    assert_eq!(sorted_keys(&r.requests[0]), ["messages", "model", "stream", "tools"]);
+    assert_eq!(answer.text, "Listo.");
+    let usage = answer.usage.expect("usage record");
+    assert_eq!((usage.input, usage.output), (None, None), "unreported usage is unknown, never 0");
+}
+
+#[test]
+fn a_developer_role_row_sends_the_system_prompt_as_developer() {
+    let r = quirky(&DEVELOPER_ROW, says(Wire::Compat("testnativedev"), "Listo.", 1, 1));
+    assert_eq!(r.result.as_ref().unwrap().text, "Listo.");
+    assert_eq!(r.requests[0]["messages"][0], json!({"role":"developer","content":"SYSTEM"}));
+    assert_eq!(r.requests[0]["messages"][1], json!({"role":"user","content":"PROMPT"}));
+}

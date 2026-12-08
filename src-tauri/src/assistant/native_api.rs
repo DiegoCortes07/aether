@@ -16,6 +16,7 @@ mod stream;
 use crate::aether::mcp_bridge;
 use crate::aether::mcp_rpc::{PROTOCOL_VERSION, SERVER_NAME};
 use crate::aether::native_turn::{NativeAnswer, NativeRequest, NativeRunner};
+use crate::assistant::registry::{MaxTokensField, Quirks};
 use crate::assistant::{models, usage::Usage, valid_model, AssistantError};
 use crate::assistant_deepseek::{KeySource, SpendLog};
 use serde_json::{json, Value};
@@ -122,9 +123,20 @@ impl ApiNativeRunner {
                 body
             }
             Wire::OpenAi | Wire::Compat(_) => {
-                let mut all = vec![json!({"role": "system", "content": system})];
+                // Only a compat row has quirks; OpenAI itself keeps the plain request.
+                let quirks = match self.wire {
+                    Wire::Compat(id) => crate::assistant::registry::get(id).and_then(|row| row.compat).map_or(Quirks::DEFAULT, |c| c.quirks),
+                    _ => Quirks::DEFAULT,
+                };
+                let mut all = vec![json!({"role": if quirks.developer_role { "developer" } else { "system" }, "content": system})];
                 all.extend(messages.iter().cloned());
-                let mut body = json!({"model": model, "messages": all, "stream": true, "stream_options": {"include_usage": true}});
+                let mut body = json!({"model": model, "messages": all, "stream": true});
+                if quirks.usage_in_streaming { body["stream_options"] = json!({"include_usage": true}); }
+                match quirks.max_tokens_field {
+                    MaxTokensField::None => {}
+                    MaxTokensField::MaxTokens(n) => body["max_tokens"] = json!(n),
+                    MaxTokensField::MaxCompletionTokens(n) => body["max_completion_tokens"] = json!(n),
+                }
                 // A local server decides its own limits and has no effort levels: any such field pollutes some models' answers.
                 if self.wire == Wire::OpenAi {
                     body["max_completion_tokens"] = json!(crate::assistant_openai_api::MAX_COMPLETION_TOKENS);

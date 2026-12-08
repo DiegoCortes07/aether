@@ -82,6 +82,35 @@ pub(crate) struct Compat {
     pub no_model: &'static str,
     /// The fixed Spanish sentence of each failure code; never carries the server's words.
     pub fail: crate::assistant_openai_api::Fail,
+    /// How the row differs from the plain request; `Quirks::DEFAULT` is what every row did before quirks existed.
+    pub quirks: Quirks,
+}
+
+/// Which token-cap field a compat row sends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MaxTokensField {
+    /// No cap: the server decides.
+    None,
+    /// `max_tokens` with this value.
+    MaxTokens(u32),
+    /// `max_completion_tokens` with this value.
+    MaxCompletionTokens(u32),
+}
+
+/// The few ways OpenAI-compatible APIs differ in a request (the idea, and the names, come from pi-ai's `compat`). The default is
+/// the plain request; set only what a provider's documentation requires. The stream parser already ignores any
+/// `reasoning`/`reasoning_content` delta, so no thinking quirk exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Quirks {
+    pub max_tokens_field: MaxTokensField,
+    /// Whether the API accepts `stream_options.include_usage`; when false the field is omitted and the reply carries no usage.
+    pub usage_in_streaming: bool,
+    /// Whether the system prompt goes in role `developer` instead of `system` (native turns only: a plain turn has no system message).
+    pub developer_role: bool,
+}
+
+impl Quirks {
+    pub(crate) const DEFAULT: Quirks = Quirks { max_tokens_field: MaxTokensField::None, usage_in_streaming: true, developer_role: false };
 }
 
 const CLI_SESSION: &str = "sesión CLI · ";
@@ -98,9 +127,12 @@ pub(crate) const fn compat_row(id: &'static str, label: &'static str, key_env: &
 }
 
 /// A keyed OpenAI-compatible API on a fixed https endpoint: one row is one call of this macro (id, label, full chat-completions
-/// URL, credential-store account, key variable, model variable). `/key <id>` stores the key; the texts name the label.
+/// URL, credential-store account, key variable, model variable), plus an optional `; quirks = Quirks { … }`. `/key <id>` stores the key; the texts name the label.
 macro_rules! compat_engine {
     ($id:literal, $label:literal, $endpoint:literal, $account:literal, $env:literal, $model_env:literal) => {
+        $crate::assistant::registry::compat_engine!($id, $label, $endpoint, $account, $env, $model_env; quirks = $crate::assistant::registry::Quirks::DEFAULT)
+    };
+    ($id:literal, $label:literal, $endpoint:literal, $account:literal, $env:literal, $model_env:literal; quirks = $quirks:expr) => {
         $crate::assistant::registry::EngineInfo {
             key_aliases: &[$id],
             ..$crate::assistant::registry::compat_row($id, $label, $env, $crate::assistant::registry::Compat {
@@ -113,6 +145,7 @@ macro_rules! compat_engine {
                 model_env: $model_env,
                 no_model: concat!("Configura el modelo de ", $label, " con /model <nombre> o ", $model_env, "."),
                 fail: |code| $crate::assistant_compat::fail($label, $id, code),
+                quirks: $quirks,
             })
         }
     };
@@ -160,6 +193,7 @@ const ROWS: [EngineInfo; 9] = [
             model_env: crate::assistant_local::MODEL_ENV,
             no_model: crate::assistant_local::NO_MODEL,
             fail: crate::assistant_local::fail,
+            quirks: Quirks::DEFAULT,
         }),
         ..row("local", Kind::Api, "Local", Catalogue::Free)
     },

@@ -27,6 +27,14 @@ An API that speaks OpenAI Chat Completions (Groq, Kimi, Gemini's OpenAI endpoint
 compat_engine!("groq", "Groq", "https://api.groq.com/openai/v1/chat/completions", "groq-api-key", "GROQ_API_KEY", "AETHER_GROQ_MODEL"),
 ```
 
+A provider that differs from the plain request adds `; quirks = Quirks { … }` to the call (defaults are the plain request, so a row without it is unchanged). The set follows pi-ai's `compat` options and stays minimal:
+
+- `max_tokens_field: MaxTokensField::MaxTokens(n)` / `MaxCompletionTokens(n)` sends `max_tokens` / `max_completion_tokens` with `n` (default `None`: no cap, the server decides). Set it when the API requires a cap or only honors one of the two names.
+- `usage_in_streaming: false` omits `stream_options` (default `true` sends `include_usage`). Set it when the API rejects that field; the reply then has no token counts (unknown, never 0).
+- `developer_role: true` sends the system prompt of a native turn as role `developer` instead of `system` (default `false`). Set it only for an API that documents it; a plain turn has no system message.
+
+Thinking text (`reasoning` / `reasoning_content`) is already ignored by the stream parser for every row, so there is no quirk for it.
+
 Then: raise the `ROWS` length; update the pins that list engine ids (`registry/tests.rs` `IDS` and the guidance lines, `engine.rs` capabilities order, `native_turn/tests.rs` `NATIVE_ENGINES`/`ALL_IDS`, `setup/tests.rs` menu count, `PROVIDER_USAGE` / `API_HELP` in `tui/commands.rs` and its test); add the row's tests in `assistant_compat/tests.rs` (bearer, exact body, no key, 401/402, `/key <id>` in `tui/keys.rs`, fallback) and an `#[ignore]` live test; add `docs/aether-<id>.md` and a row here and in `aether-tui-commands.md`. Fixed endpoints must be https and non-loopback (a test checks the table). Anthropic-style APIs need a different wire and are out of scope.
 
 `/model` and `/effort` select models and reasoning effort live from the verified Claude and OpenAI catalogs and persist your choice in AETHER's engine settings (applied on the next turn without restarting). Agent-launch catalogs are unchanged.
