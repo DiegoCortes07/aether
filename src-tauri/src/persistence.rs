@@ -746,7 +746,7 @@ impl Memory {
     /// are kept as they are. A model that is not one of the engine's (and an engine without models, `auto` included)
     /// changes nothing; so does choosing the model already saved.
     pub fn set_engine_model(&self, engine: &str, model: &str, now: u64) -> Result<(), String> {
-        if crate::assistant::models::models_for(engine).is_empty() { return Err("Motor desconocido".into()); }
+        if !crate::assistant::models::has_models(engine) { return Err("Motor desconocido".into()); }
         if !crate::assistant::models::is_valid(engine, model) { return Err("Modelo desconocido".into()); }
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
@@ -763,7 +763,7 @@ impl Memory {
     /// is saved with `set_engine_settings`) and the model must be one of its own. A refusal changes nothing. Unlike
     /// `set_engine_model`, choosing the values already saved still writes (and audits) the choice of provider.
     pub fn set_engine_and_model(&self, engine: &str, model: &str, now: u64) -> Result<(), String> {
-        if crate::assistant::models::models_for(engine).is_empty() { return Err("Motor desconocido".into()); }
+        if !crate::assistant::models::has_models(engine) { return Err("Motor desconocido".into()); }
         if !crate::assistant::models::is_valid(engine, model) { return Err("Modelo desconocido".into()); }
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
@@ -778,7 +778,7 @@ impl Memory {
     /// Forgets the model saved for one engine (`/model default`), so the provider's own default applies again: audited like
     /// `set_engine_model`, one atomic write, engine and fallback kept. Nothing saved for it writes nothing.
     pub fn clear_engine_model(&self, engine: &str, now: u64) -> Result<(), String> {
-        if crate::assistant::models::models_for(engine).is_empty() { return Err("Motor desconocido".into()); }
+        if !crate::assistant::models::has_models(engine) { return Err("Motor desconocido".into()); }
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
         let mut row = parse_engine_row(stored_engine_row(&tx).as_deref());
@@ -794,7 +794,7 @@ impl Memory {
     /// and choosing the effort already saved change nothing.
     pub fn set_engine_effort(&self, engine: &str, effort: &str, now: u64) -> Result<(), String> {
         use crate::assistant::models;
-        if models::models_for(engine).is_empty() { return Err("Motor desconocido".into()); }
+        if !models::has_models(engine) { return Err("Motor desconocido".into()); }
         if models::effort_is_in_model(engine) { return Err("El esfuerzo de ese proveedor va en el modelo".into()); }
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
@@ -809,7 +809,7 @@ impl Memory {
     /// Forgets the effort saved for one engine (`/effort default`), so the provider's own default applies again: audited like
     /// `set_engine_effort`, one atomic write. Nothing saved for it writes nothing.
     pub fn clear_engine_effort(&self, engine: &str, now: u64) -> Result<(), String> {
-        if crate::assistant::models::models_for(engine).is_empty() { return Err("Motor desconocido".into()); }
+        if !crate::assistant::models::has_models(engine) { return Err("Motor desconocido".into()); }
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
         let mut row = parse_engine_row(stored_engine_row(&tx).as_deref());

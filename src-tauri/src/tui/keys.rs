@@ -434,6 +434,7 @@ impl SecretTarget {
         match engine.api {
             Some(api::Engine::Anthropic) => Some(Self::Anthropic),
             Some(api::Engine::OpenAi) => Some(Self::OpenAi),
+            Some(api::Engine::Local) => None,
             None if engine.id == "deepseek" => Some(Self::DeepSeek),
             None => None,
         }

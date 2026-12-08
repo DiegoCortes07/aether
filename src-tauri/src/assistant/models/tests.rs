@@ -301,3 +301,17 @@ fn a_model_that_is_not_listed_and_an_engine_without_families_name_none() {
     assert_eq!(family("auto", "claude-opus-5-5"), None);
     assert_eq!(family("", ""), None);
 }
+
+#[test]
+fn local_accepts_any_valid_model_name_and_no_other_engine_loosens() {
+    for name in ["qwen3:4b", "llama3.2:3b-instruct-q4_K_M", "Gemma3:1B", "library/phi4:latest", "a"] {
+        assert!(is_valid("local", name), "{name}");
+        assert!(has_models("local") && is_free("local"));
+    }
+    for name in ["", "-x", "two words", "a
+b", "ñandú", &"x".repeat(65)] { assert!(!is_valid("local", name), "{name:?}"); }
+    assert!(models_for("local").is_empty() && names("local").is_empty() && default_model("local").is_none());
+    assert!(!is_valid("deepseek", "qwen3:4b") && !is_valid("openai-api", "qwen3:4b") && !is_valid("auto", "qwen3:4b") && !is_valid("llama", "qwen3:4b"));
+    assert!(!has_models("auto") && !has_models("x") && has_models("deepseek"));
+    assert_eq!(efforts_for("local", "qwen3:4b"), Vec::<&str>::new());
+}

@@ -53,13 +53,14 @@ pub(crate) struct EngineInfo {
 
 const CLI_SESSION: &str = "sesión CLI · ";
 const API_BILLED: &str = "cobro por clave API · ";
+const LOCAL_SERVER: &str = "servidor local · sin clave · ";
 
 const fn row(id: &'static str, kind: Kind, label: &'static str, models: Catalogue) -> EngineInfo {
     EngineInfo { id, kind, label, models, prices: PriceList::None, key_env: None, key_aliases: &[], api: None, identity: id, spend_brand: id, transport: "", native: false, counts_calls: false, large_context: false }
 }
 
 /// In the order `/setup` lists them.
-const ROWS: [EngineInfo; 7] = [
+const ROWS: [EngineInfo; 8] = [
     row("auto", Kind::Auto, "auto", Catalogue::None),
     EngineInfo { transport: CLI_SESSION, native: true, large_context: true, ..row("claude", Kind::Cli, "Claude", Catalogue::Claude) },
     EngineInfo { transport: CLI_SESSION, native: true, counts_calls: true, large_context: true, ..row("openai", Kind::Cli, "Codex", Catalogue::Codex) },
@@ -87,6 +88,8 @@ const ROWS: [EngineInfo; 7] = [
         native: true,
         ..row("openai-api", Kind::Api, "OpenAI API", Catalogue::OpenAiApi)
     },
+    // Keyless and unpriced; small context windows keep the default input budget (`large_context: false`). Never `auto`, never a fallback.
+    EngineInfo { api: Some(api::Engine::Local), transport: LOCAL_SERVER, native: true, ..row("local", Kind::Api, "Local", Catalogue::Free) },
 ];
 
 pub(crate) static ENGINES: [EngineInfo; ROWS.len()] = ROWS;

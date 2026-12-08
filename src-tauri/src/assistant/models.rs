@@ -121,7 +121,7 @@ const OPENAI_API: [Model; 10] = [
 
 /// Which table of models an engine reads (`registry::EngineInfo::models`): the tables stay private to this file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Catalogue { None, Claude, Codex, OpenAiApi, Deepseek, Agy }
+pub enum Catalogue { None, Claude, Codex, OpenAiApi, Deepseek, Agy, Free }
 
 /// Names accepted besides the listed ones (typed, or read from a stored row) but never offered: Claude Code's `--model` aliases
 /// that T3 stored before the full names were listed. Every engine with that catalogue accepts them.
@@ -135,6 +135,16 @@ fn catalogue(engine: &str) -> Catalogue {
     registry::get(engine).map_or(Catalogue::None, |e| e.models)
 }
 
+/// Whether `engine` takes any model name (`valid_model`) instead of a listed one: the local server's models are whatever the user pulled.
+pub fn is_free(engine: &str) -> bool {
+    catalogue(engine) == Catalogue::Free
+}
+
+/// Whether `engine` has a model to choose: a listed one or, for the free-text engine, any valid name. False for `auto` and anything unknown.
+pub fn has_models(engine: &str) -> bool {
+    is_free(engine) || !models_for(engine).is_empty()
+}
+
 /// The models of `engine` as the picker lists them, the default first. Empty for `auto` and for anything unknown.
 pub fn models_for(engine: &str) -> &'static [Model] {
     match catalogue(engine) {
@@ -143,7 +153,7 @@ pub fn models_for(engine: &str) -> &'static [Model] {
         Catalogue::Claude => &CLAUDE,
         Catalogue::Codex => &OPENAI,
         Catalogue::OpenAiApi => &OPENAI_API,
-        Catalogue::None => &[],
+        Catalogue::Free | Catalogue::None => &[],
     }
 }
 
@@ -174,7 +184,7 @@ pub fn family(engine: &str, name: &str) -> Option<&'static str> {
         Catalogue::Claude => m.name.strip_prefix("claude-")?.split('-').next().and_then(word),
         Catalogue::Codex | Catalogue::OpenAiApi => m.name.strip_prefix("gpt-")?.rsplit('-').next().and_then(word),
         Catalogue::Agy => m.display.split(" (").next().map(str::trim).filter(|family| !family.is_empty()),
-        Catalogue::Deepseek | Catalogue::None => None,
+        Catalogue::Deepseek | Catalogue::Free | Catalogue::None => None,
     }
 }
 
@@ -193,11 +203,13 @@ pub fn canonical<'a>(engine: &str, model: &'a str) -> &'a str {
 
 /// The table's own spelling of `typed` for `engine` (ASCII case-insensitive, no trimming), if it is one of its models or aliases.
 pub fn find(engine: &str, typed: &str) -> Option<&'static str> {
+    if is_free(engine) { return None; }
     accepted(engine).find(|name| name.eq_ignore_ascii_case(typed))
 }
 
 /// Whether `model` is spelled exactly as one of `engine`'s models or aliases (what a stored value must be).
 pub fn is_valid(engine: &str, model: &str) -> bool {
+    if is_free(engine) { return super::valid_model(model); }
     accepted(engine).any(|name| name == model)
 }
 

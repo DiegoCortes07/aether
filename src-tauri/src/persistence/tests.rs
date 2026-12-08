@@ -895,3 +895,26 @@ fn the_setup_offer_survives_reopening_the_database() {
     assert!(!Memory::open(&db).unwrap().claim_setup_offer(2));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_local_model_is_saved_per_engine_reloads_and_loosens_no_other_engine() {
+    let dir = scratch("local-model");
+    let path = dir.join("m.db");
+    {
+        let m = Memory::open(&path).unwrap();
+        m.set_engine_model("local", "qwen3:4b", 1).unwrap();
+        m.set_engine_model("deepseek", "deepseek-v4-pro", 2).unwrap();
+        assert!(m.set_engine_model("local", "two words", 3).is_err());
+        assert!(m.set_engine_model("deepseek", "qwen3:4b", 3).is_err());
+        assert!(m.set_engine_effort("local", "high", 4).is_err(), "local has no efforts");
+    }
+    let m = Memory::open(&path).unwrap();
+    assert_eq!(m.engine_models().get("local").map(String::as_str), Some("qwen3:4b"), "the stored row survives a reload");
+    assert_eq!(m.engine_models().get("deepseek").map(String::as_str), Some("deepseek-v4-pro"));
+    m.set_engine_and_model("local", "llama3.2:3b", 5).unwrap();
+    assert_eq!((m.engine_settings().engine, m.engine_models().get("local").cloned()), ("local".to_owned(), Some("llama3.2:3b".to_owned())));
+    assert!(m.engine_settings().is_valid());
+    m.clear_engine_model("local", 6).unwrap();
+    assert!(m.engine_models().get("local").is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -13,6 +13,9 @@ Save your API key in Windows Credential Manager (via `/key anthropic` or `/key o
 | --- | --- | --- | --- |
 | [`anthropic-api`](aether-anthropic-api.md) | `claude-sonnet-5-5` (`high`) | `aether-radar` / `anthropic-api-key` (`ANTHROPIC_API_KEY`) | `AETHER_ANTHROPIC_MODEL` |
 | [`openai-api`](aether-openai-api.md) | `gpt-6.1-sol` (`low`) | `aether-radar` / `openai-api-key` (`OPENAI_API_KEY`) | `AETHER_OPENAI_MODEL` |
+| [`local`](aether-local-engine.md) | none: `/model <name>` or `AETHER_LOCAL_MODEL` (no effort) | none: keyless, loopback server (`AETHER_LOCAL_URL`) | `AETHER_LOCAL_MODEL` |
+
+`local` is the one direct engine without a key, a price or a fallback: it talks to a server on your own machine (Ollama by default), never enters `auto`, never falls back to a cloud engine and records no spend. See [aether-local-engine.md](aether-local-engine.md).
 
 `/model` and `/effort` select models and reasoning effort live from the verified Claude and OpenAI catalogs and persist your choice in AETHER's engine settings (applied on the next turn without restarting). Agent-launch catalogs are unchanged.
 
@@ -157,7 +160,7 @@ real turn was never run for this task.
 
 ## Native tools (default transport)
 
-Native tools over the turn's MCP bridge are the default and sole transport for `claude`, `openai`, `agy`, `anthropic-api`, `openai-api` and `deepseek` (both when selected explicitly and when `auto` resolves to them; see [aether-native-tools.md](aether-native-tools.md)). There is no `/native` toggle; legacy saved state is ignored on startup. Every call still reaches `Aether::dispatch_call`, the only gate. Model and effort are the ones the envelope would use for that engine. There is no silent fallback to the JSON envelope: a native run that fails before its first tool call, or whose host never received `tools/list`, fails with a clear actionable error instead of retrying on the envelope.
+Native tools over the turn's MCP bridge are the default and sole transport for `claude`, `openai`, `agy`, `anthropic-api`, `openai-api`, `deepseek` and `local` (both when selected explicitly and when `auto` resolves to them; see [aether-native-tools.md](aether-native-tools.md)). There is no `/native` toggle; legacy saved state is ignored on startup. Every call still reaches `Aether::dispatch_call`, the only gate. Model and effort are the ones the envelope would use for that engine. There is no silent fallback to the JSON envelope: a native run that fails before its first tool call, or whose host never received `tools/list`, fails with a clear actionable error instead of retrying on the envelope.
 
 ### Claude Code (`assistant_claude_native.rs`)
 

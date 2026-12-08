@@ -5,7 +5,7 @@ use crate::assistant::usage::Usage;
 use crate::assistant::{models, pricing};
 use crate::persistence::EngineSettings;
 
-const IDS: [&str; 7] = ["auto", "claude", "openai", "deepseek", "agy", "anthropic-api", "openai-api"];
+const IDS: [&str; 8] = ["auto", "claude", "openai", "deepseek", "agy", "anthropic-api", "openai-api", "local"];
 const UNKNOWN: [&str; 7] = ["", "codex", "opencode", "AUTO", "Claude", "anthropic", "x"];
 
 fn names(engine: &str) -> Vec<&'static str> {
@@ -131,11 +131,27 @@ fn the_setup_list_the_key_variables_and_the_saved_choice_are_what_they_were() {
 fn the_setup_guidance_names_every_engine_and_key_variable_in_order() {
     let fixture = crate::setup::tests::Fx::new();
     let text = crate::setup::guidance(&fixture.env());
-    assert!(text.contains("/provider <motor>  (auto, claude, openai, deepseek, agy, anthropic-api, openai-api); luego /model y /effort."), "{text}");
+    assert!(text.contains("/provider <motor>  (auto, claude, openai, deepseek, agy, anthropic-api, openai-api, local); luego /model y /effort."), "{text}");
     assert!(text.contains("o la variable DEEPSEEK_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY.\n"), "{text}");
     // The engines' states follow, in the same order, after the list.
     let mut at = text.find("luego /model y /effort.").unwrap();
     for id in IDS {
         at += text[at..].find(&format!("{id}: ")).unwrap_or_else(|| panic!("{id}\n{text}"));
     }
+}
+
+#[test]
+fn the_local_row_is_keyless_unpriced_native_small_context_and_never_a_key_target() {
+    use crate::assistant::registry::{self, Kind};
+    let row = registry::get("local").expect("the local row");
+    assert_eq!((row.kind, row.label, row.key_env, row.key_aliases.len(), row.native, row.counts_calls, row.large_context), (Kind::Api, "Local", None, 0, true, false, false));
+    assert_eq!((row.transport, row.api), ("servidor local · sin clave · ", Some(Engine::Local)));
+    assert_eq!(registry::IDS.iter().position(|id| *id == "local"), Some(registry::IDS.len() - 1), "after openai-api");
+    assert_eq!(Engine::from_id("local"), Some(Engine::Local));
+    assert_eq!(Engine::from_key_target("local"), None);
+    assert!(Engine::Local.key_account().is_none() && Engine::Local.key_env().is_none() && Engine::Local.audit_kind().is_none() && Engine::Local.os_key_store().is_none());
+    assert_eq!(crate::setup::auth::env_name("local"), None);
+    assert!(!pricing::is_priced("local") && pricing::cost_micro_usd("local", "qwen3:4b", &usage(Some(10), None, None, Some(5))).is_none());
+    assert_eq!(models::default_model("local"), None);
+    assert!(names("local").is_empty() && models::efforts_for("local", "qwen3:4b").is_empty());
 }

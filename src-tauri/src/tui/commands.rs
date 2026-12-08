@@ -53,8 +53,8 @@ pub(crate) const KEY: &str = "key";
 pub(crate) const KEYS: &str = "keys";
 
 /// Full help and execution help; keep the popup descriptions short.
-pub(crate) const PROVIDER_USAGE: &str = "/provider <motor>: auto | deepseek | agy | claude | openai | anthropic-api | openai-api";
-pub(crate) const API_HELP: &str = "anthropic-api y openai-api: facturación por clave API (no sesión CLI). Guarda tu clave con /key anthropic o /key openai y elige modelo con /model y /effort. /prompt guardar no guarda mensajes de API directa.";
+pub(crate) const PROVIDER_USAGE: &str = "/provider <motor>: auto | deepseek | agy | claude | openai | anthropic-api | openai-api | local";
+pub(crate) const API_HELP: &str = "anthropic-api y openai-api: facturación por clave API (no sesión CLI). Guarda tu clave con /key anthropic o /key openai y elige modelo con /model y /effort. /prompt guardar no guarda mensajes de API directa. local: un servidor en tu propio PC (Ollama), sin clave ni cobro; solo si lo eliges, nunca entra en auto ni en el respaldo. Elige su modelo con /model <nombre>.";
 
 /// `clear` stays the last row: the key machine's tests walk the table up to it.
 pub(crate) const COMMANDS: [Command; 68] = [

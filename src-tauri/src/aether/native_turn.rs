@@ -525,7 +525,7 @@ pub(super) struct NativeTurn<'a> {
 
 impl Aether {
     /// Whether this resolved engine supports native tools over the MCP bridge.
-    /// Always covers every supported engine (`claude`, `openai`, `agy`, `anthropic-api`, `openai-api`, `deepseek`).
+    /// Always covers every supported engine (`claude`, `openai`, `agy`, `anthropic-api`, `openai-api`, `deepseek`, `local`).
     fn native_covers(&self, engine: &str) -> bool {
         #[cfg(test)]
         if self.force_envelope.load(Ordering::SeqCst) { return false; }
@@ -543,7 +543,7 @@ impl Aether {
     }
 
     /// The runner of the engine this turn resolves to (`auto` included), when that engine has native tools: the Claude and
-    /// Codex CLIs, AGY (`agy acp`), and the `anthropic-api`, `openai-api` and `deepseek` APIs. An engine without a ready runner
+    /// Codex CLIs, AGY (`agy acp`), and the `anthropic-api`, `openai-api`, `deepseek` and `local` APIs. An engine without a ready runner
     /// keeps the envelope. Model and effort are the ones the envelope would use for that engine.
     fn native_engine(&self, snapshot: &crate::assistant::engine::EngineSnapshot) -> Option<NativeEngine> {
         let id = snapshot.effective_engine();
@@ -560,7 +560,7 @@ impl Aether {
                     "openai" if availability::openai(&Host::current()) == Availability::Ready => Arc::new(crate::assistant_codex::OpenAiProvider::detect().native_runner()),
                     "agy" if availability::agy(&Host::current()) == Availability::Ready => Arc::new(crate::assistant_agy::AgyProvider::detect().native_runner()),
                     // The API providers the turn's snapshot built, with the model and effort applied (None: a CLI, or a disallowed DeepSeek base).
-                    "anthropic-api" | "openai-api" | "deepseek" => Arc::new(snapshot.provider_for(id)?.native_runner()?),
+                    "anthropic-api" | "openai-api" | "deepseek" | "local" => Arc::new(snapshot.provider_for(id)?.native_runner()?),
                     _ => return None,
                 }
             }

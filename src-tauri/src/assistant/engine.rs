@@ -26,6 +26,12 @@ const READINESS_UNCHECKED: &str = "Disponibilidad no comprobada.";
 /// S6). Haiku is the fast model: at low effort its answers kept their coverage and took half the time (a final answer of
 /// 2,300 output tokens at the CLI's own default came down to about 720). `None` leaves the provider's own default, as
 /// before; the launch advice keeps the model table's default (`models::default_effort`), this is only for AETHER.
+/// The table's spelling of `model` for `engine`, or the typed name itself for the free-text engine (`local`), when it is acceptable.
+fn accepted_model<'a>(engine: &str, model: &'a str) -> Result<&'a str, String> {
+    if models::is_free(engine) { return models::is_valid(engine, model).then_some(model).ok_or_else(|| "Modelo desconocido".to_owned()); }
+    models::find(engine, model).ok_or_else(|| "Modelo desconocido".to_owned())
+}
+
 fn turn_effort(engine: &str, model: &str) -> Option<&'static str> {
     (registry::get(engine).is_some_and(|e| e.models == models::Catalogue::Claude) && model.starts_with("claude-haiku-")).then_some("low")
 }
@@ -158,10 +164,11 @@ impl Assistant {
     pub fn engine_capabilities(&self) -> Vec<EngineCapability> {
         let mut caps = capabilities_for(Some(self.deepseek_ready()), &availability::Host::current());
         caps.extend(api::ENGINES.map(|engine| {
-            let reason = match self.api_provider(engine) {
-                None => Some(engine.model_required()),
-                Some(p) if p.readiness().is_err() => Some(engine.key_required()),
-                Some(_) => None,
+            let reason = match (self.api_provider(engine), engine.key_required()) {
+                (None, _) => Some(engine.model_required()),
+                // The keyless engine says what its own passive readiness says (a fixed text), never "needs a key".
+                (Some(p), None) => p.readiness().err().map(|why| if why == crate::assistant_local::BAD_URL { crate::assistant_local::BAD_URL } else { engine.model_required() }),
+                (Some(p), Some(key)) => p.readiness().err().map(|_| key),
             };
             EngineCapability { engine: engine.id(), supported: true, ready: Some(reason.is_none()), reason }
         }));
@@ -188,8 +195,8 @@ impl Assistant {
     /// is not one of that engine's, or an engine without a model list (`auto` included), changes nothing.
     pub fn set_model(&self, engine: &str, model: &str, now: u64) -> Result<String, String> {
         let memory = self.memory.lock().unwrap().clone().ok_or_else(|| "La memoria local no está disponible".to_owned())?;
-        if models::models_for(engine).is_empty() { return Err("Motor desconocido".into()); }
-        let model = models::find(engine, model).ok_or_else(|| "Modelo desconocido".to_owned())?;
+        if !models::has_models(engine) { return Err("Motor desconocido".into()); }
+        let model = accepted_model(engine, model)?;
         memory.set_engine_model(engine, model, now)?;
         Ok(model.to_owned())
     }
@@ -198,8 +205,8 @@ impl Assistant {
     /// resolves to and the table's spelling of the model. A model that is not one of the engine's, or `auto`, changes nothing.
     pub fn set_engine_and_model(&self, engine: &str, model: &str, now: u64) -> Result<(EngineInfo, String), String> {
         let memory = self.memory.lock().unwrap().clone().ok_or_else(|| "La memoria local no está disponible".to_owned())?;
-        if models::models_for(engine).is_empty() { return Err("Motor desconocido".into()); }
-        let model = models::find(engine, model).ok_or_else(|| "Modelo desconocido".to_owned())?;
+        if !models::has_models(engine) { return Err("Motor desconocido".into()); }
+        let model = accepted_model(engine, model)?;
         memory.set_engine_and_model(engine, model, now)?;
         Ok((self.engine_info(), model.to_owned()))
     }
@@ -216,7 +223,7 @@ impl Assistant {
     /// the model. An effort the model lacks, or an engine without models (`auto` included), changes nothing.
     pub fn set_effort(&self, engine: &str, effort: &str, now: u64) -> Result<(String, String), String> {
         let memory = self.memory.lock().unwrap().clone().ok_or_else(|| "La memoria local no está disponible".to_owned())?;
-        if models::models_for(engine).is_empty() { return Err("Motor desconocido".into()); }
+        if !models::has_models(engine) { return Err("Motor desconocido".into()); }
         let model = self.engine_model(engine);
         let level = models::find_effort(engine, &model, effort).ok_or_else(|| "Esfuerzo desconocido".to_owned())?;
         if models::effort_is_in_model(engine) {
@@ -232,7 +239,7 @@ impl Assistant {
     /// again. AGY has none to forget (its effort is its model id), so it refuses and changes nothing.
     pub fn clear_effort(&self, engine: &str, now: u64) -> Result<(), String> {
         let memory = self.memory.lock().unwrap().clone().ok_or_else(|| "La memoria local no está disponible".to_owned())?;
-        if models::models_for(engine).is_empty() { return Err("Motor desconocido".into()); }
+        if !models::has_models(engine) { return Err("Motor desconocido".into()); }
         if models::effort_is_in_model(engine) { return Err("Antigravity lleva el esfuerzo en el modelo: elige otro nivel con /effort".into()); }
         memory.clear_engine_effort(engine, now)
     }
@@ -343,7 +350,8 @@ impl Assistant {
             _ => {}
         }
         let direct_api = api::Engine::from_id(&settings.engine).map(|e| (e, self.api_provider(e).map(|p| configured(e.id(), p))));
-        let api_fallback = (direct_api.is_some() && settings.fallback).then_some(if deepseek_ready { "deepseek" } else { "agy" });
+        // `local` never falls back: a prompt meant to stay on this machine must not reach a cloud engine (D4).
+        let api_fallback = (direct_api.as_ref().is_some_and(|(e, _)| e.keyed()) && settings.fallback).then_some(if deepseek_ready { "deepseek" } else { "agy" });
         let auto_cli = if settings.engine == "auto" && !deepseek_ready { auto_chain(&availability::Host::current(), claude.is_some(), openai.is_some()) } else { vec![] };
         EngineSnapshot { settings, deepseek, deepseek_ready, claude, openai, direct_api, api_fallback, auto_cli, review_first, primary, limits: self.limits.clone(), #[cfg(test)] test_input_cap: self.test_input_cap.load(Ordering::SeqCst) }
     }
@@ -407,7 +415,7 @@ impl EngineSnapshot {
         // Every engine serves a large-context model: with 64 KiB the rules and the world leave room for only one or two
         // tool results, forcing many extra round-trips during a session audit or the reading of a project. A name that is
         // no engine reaches no provider and keeps the configured default.
-        let direct = self.direct_api.as_ref().is_some_and(|(api, _)| api.id() == engine);
+        let direct = self.direct_api.as_ref().is_some_and(|(api, _)| api.id() == engine && api.keyed());
         if super::registry::get(engine).is_some_and(|e| e.large_context) || direct { limits.input_bytes = limits.input_bytes.max(DEEPSEEK_INPUT_BYTES); }
         #[cfg(test)]
         if self.test_input_cap > 0 { limits.input_bytes = limits.input_bytes.min(self.test_input_cap); }
@@ -574,7 +582,7 @@ mod tests {
         let small = snapshot.limits.input_bytes;
         assert!(small < DEEPSEEK_INPUT_BYTES);
         let cases = |snapshot: &EngineSnapshot, large: &[&str]| {
-            for id in ["auto", "claude", "openai", "deepseek", "agy", "anthropic-api", "openai-api", "", "codex", "opencode", "AUTO", "Claude", "x"] {
+            for id in ["auto", "claude", "openai", "deepseek", "agy", "anthropic-api", "openai-api", "local", "", "codex", "opencode", "AUTO", "Claude", "x"] {
                 let want = if large.contains(&id) { DEEPSEEK_INPUT_BYTES } else { small };
                 assert_eq!(snapshot.limits_for(id).input_bytes, want, "{id:?} with {large:?}");
             }
@@ -584,6 +592,8 @@ mod tests {
         cases(&snapshot, &["claude", "openai", "deepseek", "agy", "anthropic-api"]);
         snapshot.direct_api = Some((api::Engine::OpenAi, None));
         cases(&snapshot, &["claude", "openai", "deepseek", "agy", "openai-api"]);
+        snapshot.direct_api = Some((api::Engine::Local, None));
+        cases(&snapshot, &["claude", "openai", "deepseek", "agy"]); // a local context window is small: it keeps the default budget
     }
 
     #[test]
@@ -725,7 +735,7 @@ mod tests {
             let before = a.engine_settings();
             let audit_before = a.memory.lock().unwrap().as_ref().unwrap().audit_list(100).len();
             let capabilities = a.engine_capabilities();
-            assert_eq!(capabilities.iter().map(|c| c.engine).collect::<Vec<_>>(), ["auto", "claude", "openai", "deepseek", "agy", "anthropic-api", "openai-api"]);
+            assert_eq!(capabilities.iter().map(|c| c.engine).collect::<Vec<_>>(), ["auto", "claude", "openai", "deepseek", "agy", "anthropic-api", "openai-api", "local"]);
             for c in &capabilities[1..3] {
                 assert!(c.supported, "claude and openai are enabled (T4)");
                 assert_eq!((c.ready, c.reason), (Some(false), Some("CLI no encontrada.")));
@@ -1518,5 +1528,79 @@ mod tests {
         assert_eq!(a.engine_effort("claude"), Some("high".to_owned()));
         a.engine_snapshot().complete("prompt", &AtomicBool::new(false), None).0.unwrap();
         assert_eq!(*claude_used.lock().unwrap(), [("claude-opus-4-6".to_owned(), None)]);
+    }
+
+    fn local(model: Option<&str>) -> Arc<dyn Provider> { Arc::new(crate::assistant_local::LocalProvider::new(None, model)) }
+
+    #[test]
+    fn registry_pins_a_chosen_local_engine_never_falls_back_to_a_cloud_engine_even_with_the_fallback_on() {
+        const DOWN: &str = "No se pudo conectar con el servidor local (¿está abierto Ollama?).";
+        for deepseek_ready in [false, true] {
+            let agy = Fake::new("agy", vec![Ok(OK)]);
+            let ds = if deepseek_ready { Fake::new("deepseek", vec![Ok(OK)]) } else { Fake::not_ready("deepseek") };
+            let fake_local = Fake::new("local", vec![Err(("network", DOWN))]);
+            let a = rig(&agy, Some(&ds), "local", true);
+            a.set_api(api::Engine::Local, fake_local.clone());
+            assert!(a.engine_snapshot().is_direct_api(), "local is a direct API: no transcript rows, /compact refused");
+            assert_eq!(a.engine_order(None), ["local"]);
+            let (result, used) = go(&a, None);
+            assert_eq!(result.unwrap_err(), AssistantError::new("network", DOWN));
+            assert_eq!(used, EngineUse { engine: "local", fell_back_from: None, reason: None });
+            assert_eq!((fake_local.runs(), agy.runs(), ds.runs()), (1, 0, 0), "no other provider was called");
+        }
+    }
+
+    #[test]
+    fn registry_pins_auto_never_resolves_to_local_and_the_keyed_apis_still_fall_back() {
+        let agy = Fake::new("agy", vec![Ok(OK)]);
+        let ds = Fake::not_ready("deepseek");
+        let a = rig(&agy, Some(&ds), "auto", true);
+        a.set_api(api::Engine::Local, Fake::new("local", vec![]));
+        assert_eq!(a.engine_order(None), ["agy"]);
+        assert_eq!(a.engine_info().effective, "agy");
+        assert!(a.engine_snapshot().provider_for("local").is_none(), "an unselected direct API is never handed out");
+        assert_eq!(a.engine_input_limit(None), DEEPSEEK_INPUT_BYTES);
+        a.set_api(api::Engine::OpenAi, Fake::new("openai-api", vec![]));
+        a.set_engine("openai-api", true, 3).unwrap();
+        assert_eq!(a.engine_order(None), ["openai-api", "agy"]);
+    }
+
+    #[test]
+    fn registry_pins_local_takes_any_valid_model_name_and_every_other_engine_stays_strict() {
+        let agy = Fake::new("agy", vec![]);
+        let a = rig(&agy, None, "local", true);
+        a.set_api(api::Engine::Local, local(None));
+        assert_eq!(a.engine_model("local"), "");
+        assert_eq!(a.set_model("local", "qwen3:4b", 5), Ok("qwen3:4b".to_owned()));
+        assert_eq!(a.engine_model("local"), "qwen3:4b");
+        assert_eq!(a.set_model("local", "Llama3.2:3b-Instruct", 6), Ok("Llama3.2:3b-Instruct".to_owned()), "the name is kept as typed");
+        for bad in ["", "-x", "two words", "a\nb", &"x".repeat(65)] {
+            assert_eq!(a.set_model("local", bad, 7), Err("Modelo desconocido".to_owned()), "{bad:?}");
+        }
+        assert_eq!(a.engine_model("local"), "Llama3.2:3b-Instruct", "a refusal changes nothing");
+        assert_eq!(a.set_model("deepseek", "qwen3:4b", 8), Err("Modelo desconocido".to_owned()));
+        assert_eq!(a.set_model("auto", "qwen3:4b", 8), Err("Motor desconocido".to_owned()));
+        assert_eq!(a.set_model("llama", "qwen3:4b", 8), Err("Motor desconocido".to_owned()));
+        let (info, saved) = a.set_engine_and_model("local", "gemma3:1b", 9).unwrap();
+        assert_eq!((info.effective, saved.as_str()), ("local", "gemma3:1b"));
+        assert_eq!(a.engine_model("local"), "gemma3:1b");
+        assert!(a.set_effort("local", "high", 10).is_err(), "local has no efforts");
+        assert_eq!(a.engine_effort("local"), None);
+        a.clear_model("local", 11).unwrap();
+        assert_eq!(a.engine_model("local"), "");
+    }
+
+    #[test]
+    fn registry_pins_the_local_capability_is_its_passive_state_and_never_asks_for_a_key() {
+        let agy = Fake::new("agy", vec![]);
+        let a = rig(&agy, None, "auto", true);
+        let state = |a: &Assistant| a.engine_capabilities().into_iter().find(|c| c.engine == "local").map(|c| (c.supported, c.ready, c.reason)).unwrap();
+        assert_eq!(state(&a), (true, Some(false), Some(crate::assistant_local::NO_MODEL)), "not wired");
+        a.set_api(api::Engine::Local, local(None));
+        assert_eq!(state(&a), (true, Some(false), Some(crate::assistant_local::NO_MODEL)));
+        a.set_api(api::Engine::Local, Arc::new(crate::assistant_local::LocalProvider::new(Some("http://example.com/v1"), Some("qwen3:4b"))));
+        assert_eq!(state(&a), (true, Some(false), Some(crate::assistant_local::BAD_URL)));
+        a.set_api(api::Engine::Local, local(Some("qwen3:4b")));
+        assert_eq!(state(&a), (true, Some(true), None));
     }
 }
