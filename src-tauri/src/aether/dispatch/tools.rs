@@ -612,6 +612,11 @@ impl Aether {
             Err(why) if choosing => { note.get_or_insert(why); LaunchOptions::default() }
             Err(why) => return self.refuse(TOOL, &why),
         };
+        if !choosing {
+            if let Err(err) = term.preflight_launch(&pick.program, &launch) {
+                return self.refuse(TOOL, &launch::spawn_error(&pick.program, &err));
+            }
+        }
         let requested_slug = call.text("slug");
         let named_slug = !requested_slug.is_empty();
         let slug = if named_slug { requested_slug } else { worktree::slugify(&task) };
@@ -660,6 +665,10 @@ impl Aether {
 
     /// After the user's yes (inside `run_op`, so the audit row already exists): worktree, agent, first instruction.
     pub(in crate::aether) fn run_dispatch(&self, m: &MissionRequest) -> Result<String, String> {
+        // Check terminal host parity before creating any git worktree so a stale host fails immediately with no rollback.
+        if let Some(term) = self.assistant.terminals() {
+            term.preflight_launch(&m.program, &m.launch).map_err(|e| launch::spawn_error(&m.program, &e))?;
+        }
         if m.plan.is_folder() {
             // Nothing to create: the agent starts in the folder itself, checked again now (it may have become a repository).
             self.folder_mission_folder(&m.plan.path.to_string_lossy())?;
@@ -747,9 +756,9 @@ impl Aether {
         // No task: the agent stays idle for the user to write to; there is nothing to deliver and no delivery row.
         let folder = m.plan.is_folder();
         let placed = if folder {
-            format!("Lancé {}{} directamente en la carpeta {} ({FOLDER_NOTICE})", m.label, launch::describe(&m.launch), m.plan.path.to_string_lossy())
+            format!("Lancé {}{} directamente en la carpeta {} ({FOLDER_NOTICE}; comprobando arranque)", m.label, launch::describe(&m.launch), m.plan.path.to_string_lossy())
         } else {
-            format!("Creé el worktree {} (rama {}) y lancé {}{} allí", m.plan.path.to_string_lossy(), m.plan.branch, m.label, launch::describe(&m.launch))
+            format!("Creé el worktree {} (rama {}) y lancé {}{} allí (comprobando arranque)", m.plan.path.to_string_lossy(), m.plan.branch, m.label, launch::describe(&m.launch))
         };
         let Some(delivery) = delivery else {
             if folder {
@@ -763,9 +772,9 @@ impl Aether {
         self.deliver_first(hosted, m.task.clone(), false, None, Some(delivery));
         let after = if folder { "te aviso del estado observado" } else { "te aviso del estado observado y el diff; tu árbol y tus terminales no se tocan" };
         Ok(format!(
-            "{placed}. {}La tarea queda pendiente hasta que esté listo; {after}.{}",
+            "{placed}. {}La tarea queda pendiente hasta comprobar que la sesión responda; {after}.{}",
             // What was asked for is not what runs: the session's own word comes later, from the watch.
-            if m.launch.is_empty() { "" } else { "Eso es lo aprobado, no una comprobación. En cuanto la sesión arranque te digo en qué modelo corre de verdad. " },
+            if m.launch.is_empty() { "" } else { "Eso es lo aprobado, todavía no una comprobación. En cuanto la sesión arranque te digo en qué modelo corre de verdad. " },
             cargo,
         ))
     }

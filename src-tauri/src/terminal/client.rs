@@ -204,6 +204,39 @@ impl TerminalClient {
         parse(self.inner.request("spawn", fields, SPAWN_TIMEOUT)?)
     }
 
+    /// Read-only preflight check before creating a worktree or asking for launch confirmation: detects when an
+    /// already-running terminal host from another build or older protocol has live terminals and would reject this launch.
+    /// Never starts a new host and never asks the running host to shut down.
+    pub fn preflight_launch(&self, program: &str, options: &protocol::LaunchOptions) -> Result<(), TermError> {
+        let conn = {
+            let guard = self.inner.conn.lock().unwrap();
+            guard.as_ref().filter(|c| !c.dead.load(Ordering::SeqCst)).cloned()
+        };
+        let conn = match conn {
+            Some(c) => c,
+            None => {
+                let Some(info) = protocol::read_host_info(&super::host_file(&self.inner.cfg.base_dir)) else { return Ok(()) };
+                match self.inner.open(&info) {
+                    OpenResult::Connected(c) => c,
+                    OpenResult::Incompatible(err) => return Err(err),
+                    OpenResult::Retry => return Ok(()),
+                }
+            }
+        };
+        if conn.version != PROTOCOL_VERSION {
+            let live = live_terminals(&conn);
+            if live != Some(0) {
+                return Err(TermError::host_protocol_mismatch(conn.version, PROTOCOL_VERSION, live));
+            }
+            return Ok(());
+        }
+        let needs_current_build = program == protocol::PROGRAM_GENTLE_SHELL && (options.model.is_some() || options.profile.is_some());
+        if needs_current_build && conn.build.as_deref() != Some(super::HOST_BUILD_ID) && live_terminals(&conn) != Some(0) {
+            return Err(TermError::host_stale());
+        }
+        Ok(())
+    }
+
     /// Like `spawn_resume`, with the model and effort in `options`. A separate operation makes an older host reject rather than
     /// ignore the choice, and that rejection is reported as an outdated host.
     pub fn spawn_launch(&self, program: &str, cwd: &str, title: Option<&str>, resume: Option<&str>, options: &protocol::LaunchOptions, cols: u16, rows: u16) -> Result<Spawned, TermError> {
@@ -981,6 +1014,19 @@ mod tests {
         let started = host.client().spawn_launch("codex", "C:\\w", None, None, &chosen(Some("gpt-6"), None), 80, 24).unwrap();
         assert_eq!(started.id, "fake-1");
         assert_eq!(host.ops(), ["hello", "shutdown", "spawn_launch"]);
+    }
+
+    #[test]
+    fn preflight_launch_detects_busy_stale_host_before_creating_worktrees_without_sending_shutdown() {
+        let host = FakeHost::start(Some("another-build"), true);
+        let gs_profile = chosen(None, Some("codex-only"));
+        let err = host.client().preflight_launch(protocol::PROGRAM_GENTLE_SHELL, &gs_profile).unwrap_err();
+        assert_eq!(err, TermError::host_stale());
+        // Read-only check: must never send shutdown or spawn_launch.
+        assert!(!host.ops().iter().any(|op| op == "shutdown" || op == "spawn_launch"), "ops: {:?}", host.ops());
+        // Programs that take model on argv (like claude/codex) or plain Gentle Shell without profile/model pass preflight.
+        assert!(host.client().preflight_launch("claude", &chosen(Some("claude-opus-5-5"), None)).is_ok());
+        assert!(host.client().preflight_launch(protocol::PROGRAM_GENTLE_SHELL, &protocol::LaunchOptions::default()).is_ok());
     }
 
     #[test]

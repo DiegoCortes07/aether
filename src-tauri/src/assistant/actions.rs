@@ -101,6 +101,9 @@ pub trait Terminals: Send + Sync {
     /// Why this host cannot start programs at all, when it cannot: a proposal to start one is refused with these words
     /// instead of being offered and failing after the user said yes. The default is a host that can.
     fn spawn_refusal(&self) -> Option<&'static str> { None }
+    /// Read-only preflight check before creating a worktree or confirming a launch: catches `host_stale` /
+    /// `host_outdated` up front so a stale terminal host never creates and rolls back a worktree.
+    fn preflight_launch(&self, _program: &str, _options: &crate::terminal::protocol::LaunchOptions) -> Result<(), TermError> { Ok(()) }
     /// Whether the host was up the last time `list` asked, as far as this link can tell without asking again (and never
     /// starting one). `None` when it cannot tell, the default.
     fn connected(&self) -> Option<bool> { None }

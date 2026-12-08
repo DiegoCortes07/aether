@@ -201,14 +201,29 @@ pub fn brief(task: &str, max: usize) -> String {
     format!("{}…", whole.trim_end())
 }
 
+/// Maps user/model aliases and labels («Claude Code», «claude-code», «Gentle Shell», «Antigravity CLI») to canonical program ids.
+fn canonical_program_alias(raw: &str) -> &str {
+    match raw {
+        "claude" | "claude code" | "claude-code" | "claude_code" | "claudecode" => "claude",
+        "gentle-shell" | "gentle shell" | "gentle_shell" | "gentleshell" | "pi" => "gentle-shell",
+        "agy" | "antigravity" | "antigravity cli" | "antigravity-cli" | "antigravity_cli" => "agy",
+        "codex" | "codex cli" | "codex-cli" | "codex_cli" => "codex",
+        "opencode" | "open code" | "open-code" | "open_code" => "opencode",
+        other => other,
+    }
+}
+
 /// The user's program when they named one (it must be startable), otherwise the recommendation.
 pub fn choose(explicit: &str, task: &str, programs: &[ProgramInfo]) -> Result<Recommendation, String> {
     let explicit = explicit.trim();
     if explicit.is_empty() {
         return recommend(task, programs).ok_or_else(|| crate::assistant::actions::launch::refuse_program("", programs));
     }
-    let program = programs.iter().find(|p| p.id == explicit && spawnable(p))
-        .ok_or_else(|| crate::assistant::actions::launch::refuse_program(explicit, programs))?;
+    let lowered = explicit.to_lowercase();
+    let canonical = canonical_program_alias(&lowered);
+    let program = programs.iter()
+        .find(|p| (p.id == canonical || p.id.eq_ignore_ascii_case(explicit) || p.label.eq_ignore_ascii_case(explicit)) && spawnable(p))
+        .ok_or_else(|| crate::assistant::actions::launch::refuse_program(canonical, programs))?;
     Ok(Recommendation {
         program: program.id.clone(), label: program.label.clone(), kind: classify(task),
         reason: format!("{}: lo elegiste tú", program.label), fallback: false, chosen: true,

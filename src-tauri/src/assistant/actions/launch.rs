@@ -245,7 +245,7 @@ pub fn spawn_error(program: &str, err: &TermError) -> String {
         // The host still runs terminals: the message counts them and says what frees the host; they are joined and listed.
         "host_outdated" if err.message.contains("activa") => format!("No inicié {name}. {}. Las tienes en la lista de terminales.", clean(&err.message, 300)),
         "host_outdated" => "El host de terminales es de una versión anterior y no admite elegir modelo ni perfil. Ciérralo (cierra y vuelve a abrir Radar) para que AETHER inicie uno nuevo, o inicia el agente sin elegir modelo.".into(),
-        "host_stale" => format!("No inicié {name}: el host de terminales viene de otra compilación de AETHER y todavía tiene terminales abiertas, así que lo iniciaría sin el perfil ni el modelo elegidos. Cierra esas terminales (AETHER iniciará un host nuevo) y vuelve a pedirlo, o inícialo sin elegir perfil ni modelo."),
+        "host_stale" => format!("No inicié {name}: el host de terminales viene de otra compilación de AETHER y todavía tiene terminales abiertas, así que lo iniciaría sin el perfil ni el modelo elegidos. Cierra esas terminales (AETHER iniciará un host nuevo) y vuelve a pedirlo, inícialo sin perfil ni modelo, o elige otro agente (como Claude Code)."),
         "launch_unsupported" => format!("{name} no permite elegir ese modelo, esfuerzo o perfil desde AETHER. Inícialo sin esa opción o elige otro agente."),
         "bad_launch" => "El modelo, el esfuerzo o el perfil elegido no es válido. Usa un nombre de la lista del agente (letras, dígitos y . _ : / @ + -).".into(),
         "unknown_profile" => format!("Ese perfil de Gentle Shell no existe o no tiene modelo orquestador. {} Elige uno de esos nombres.", clean(&gentle_profiles::profile_listing(&|k| std::env::var(k).ok()), 400)),
@@ -258,7 +258,7 @@ pub fn spawn_error(program: &str, err: &TermError) -> String {
 }
 
 /// What follows a start that ran without the shared Cargo directory: the host of the terminals is of another AETHER build.
-pub const WITHOUT_SHARED_CARGO: &str = "Corre sin el directorio de Cargo compartido porque el host de terminales es de otra compilación (versión) de AETHER; las compilaciones de este agente no compartirán la caché.";
+pub const WITHOUT_SHARED_CARGO: &str = "Corre sin el directorio de Cargo compartido porque el host de terminales es de otra compilación de AETHER: las compilaciones de este agente usarán su propio directorio target y no compartirán la caché (cerrar las terminales abiertas permite iniciar un host actualizado).";
 
 /// Starts `program` through the host: plain `spawn` when nothing was chosen, `spawn_launch` otherwise.
 pub fn start(term: &dyn Terminals, program: &str, cwd: &str, title: &str, launch: &LaunchOptions) -> Result<String, String> {
