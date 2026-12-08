@@ -308,10 +308,111 @@ fn local_accepts_any_valid_model_name_and_no_other_engine_loosens() {
         assert!(is_valid("local", name), "{name}");
         assert!(has_models("local") && is_free("local"));
     }
-    for name in ["", "-x", "two words", "a
-b", "ñandú", &"x".repeat(65)] { assert!(!is_valid("local", name), "{name:?}"); }
+    for name in ["", "-x", "two words", "a\nb", "ñandú", &"x".repeat(65)] { assert!(!is_valid("local", name), "{name:?}"); }
     assert!(models_for("local").is_empty() && names("local").is_empty() && default_model("local").is_none());
     assert!(!is_valid("deepseek", "qwen3:4b") && !is_valid("openai-api", "qwen3:4b") && !is_valid("auto", "qwen3:4b") && !is_valid("llama", "qwen3:4b"));
     assert!(!has_models("auto") && !has_models("x") && has_models("deepseek"));
     assert_eq!(efforts_for("local", "qwen3:4b"), Vec::<&str>::new());
+}
+
+mod discovered {
+    use super::*;
+    use crate::assistant::discovery::{self, Found, Source};
+
+    fn found(id: &str, display: Option<&str>) -> Found {
+        Found { id: id.to_owned(), display: display.map(str::to_owned), efforts: None, default_effort: None }
+    }
+
+    fn codex_source() -> Vec<Found> {
+        vec![
+            Found { efforts: Some(SIX.iter().map(|e| e.to_string()).collect()), default_effort: Some("medium".into()), ..found("gpt-7-nova", Some("GPT-7 Nova")) },
+            found("gpt-6.2-sol", Some("GPT-6.2-Sol")),
+        ]
+    }
+
+    #[test]
+    fn a_new_codex_model_is_listed_after_the_seed_ones_with_the_efforts_its_source_gives() {
+        let _guard = discovery::inject(Source::Codex, codex_source());
+        let listed = names("openai");
+        assert_eq!(listed, ["default", "gpt-6.2-sol", "gpt-7-nova"]);
+        assert_eq!(default_model("openai"), Some("default"));
+        assert!(is_valid("openai", "gpt-7-nova"));
+        assert_eq!(efforts_for("openai", "gpt-7-nova"), SIX);
+        assert_eq!(default_effort("openai", "gpt-7-nova"), Some("medium"));
+        assert_eq!(display_name("openai", "gpt-7-nova"), Some("GPT-7 Nova"));
+        assert_eq!(family("openai", "gpt-7-nova"), Some("nova"));
+        assert_eq!(models_for("openai")[2].source, Source::Codex.label());
+        // A seed model keeps its own efforts when the source says none.
+        assert_eq!(efforts_for("openai", "gpt-6.2-sol"), SIX);
+        assert_eq!(default_effort("openai", "gpt-6.2-sol"), Some("low"));
+    }
+
+    #[test]
+    fn a_seed_model_the_source_dropped_is_not_listed_but_stays_accepted() {
+        let _guard = discovery::inject(Source::Codex, codex_source());
+        assert!(!names("openai").contains(&"gpt-5.6-sol"));
+        assert!(is_valid("openai", "gpt-5.6-sol"));
+        assert_eq!(find("openai", "GPT-5.6-SOL"), Some("gpt-5.6-sol"));
+        assert_eq!(efforts_for("openai", "gpt-5.6-sol"), SIX);
+        assert_eq!(default_effort("openai", "gpt-5.6-sol"), Some("low"));
+        assert_eq!(with_effort("openai", "gpt-5.6-sol", "max"), Some("gpt-5.6-sol"));
+    }
+
+    #[test]
+    fn a_new_claude_model_gets_the_safe_family_defaults() {
+        let _guard = discovery::inject(Source::Claude, vec![found("claude-opus-6", None), found("claude-sonnet-5-5", None)]);
+        let listed = names("claude");
+        assert_eq!(listed.first(), Some(&"claude-sonnet-5-5"));
+        assert_eq!(listed.last(), Some(&"claude-opus-6"));
+        assert_eq!(listed.len(), 2);
+        assert_eq!(default_model("claude"), Some("claude-sonnet-5-5"));
+        assert_eq!(efforts_for("claude", "claude-opus-6"), ["low", "medium", "high"]);
+        assert_eq!(default_effort("claude", "claude-opus-6"), None);
+        assert_eq!(display_name("claude", "claude-opus-6"), Some("Claude Opus 6"));
+        assert_eq!(family("claude", "claude-opus-6"), Some("opus"));
+        // Seed models keep their seed efforts; aliases and unlisted seed names still work.
+        assert_eq!(efforts_for("claude", "claude-sonnet-5-5"), FIVE);
+        assert_eq!(canonical("claude", "sonnet"), "claude-sonnet-5-5");
+        assert!(is_valid("claude", "sonnet"));
+        assert!(is_valid("claude", "claude-opus-4-8"));
+        assert_eq!(efforts_for("claude", "claude-opus-4-8"), FIVE);
+    }
+
+    #[test]
+    fn a_new_agy_family_gets_its_levels_from_the_ids() {
+        let _guard = discovery::inject(Source::Agy, vec![
+            found("gemini-4-hydrogen-medium", Some("Gemini 4 Hydrogen (Medium)")),
+            found("gemini-5-xenon-low", Some("Gemini 5 Xenon (Low)")),
+            found("gemini-5-xenon-high", Some("Gemini 5 Xenon (High)")),
+            found("gemini-pro-orchestrator", Some("Orchestrator")),
+        ]);
+        assert_eq!(names("agy"), ["gemini-4-hydrogen-medium", "gemini-5-xenon-low", "gemini-5-xenon-high", "gemini-pro-orchestrator"]);
+        assert_eq!(efforts_for("agy", "gemini-5-xenon-low"), ["low", "high"]);
+        assert_eq!(with_effort("agy", "gemini-5-xenon-low", "high"), Some("gemini-5-xenon-high"));
+        assert_eq!(default_effort("agy", "gemini-5-xenon-high"), Some("high"));
+        assert_eq!(family("agy", "gemini-5-xenon-low"), Some("Gemini 5 Xenon"));
+        assert!(efforts_for("agy", "gemini-pro-orchestrator").is_empty());
+        // A seed family the source dropped still answers for a stored row.
+        assert!(is_valid("agy", "gemini-4-neon-high"));
+        assert_eq!(efforts_for("agy", "gemini-4-neon-high"), ["low", "medium", "high", "xhigh"]);
+    }
+
+    #[test]
+    fn deepseek_and_the_openai_api_have_no_source() {
+        let deepseek = names("deepseek");
+        let api = names("openai-api");
+        let _codex = discovery::inject(Source::Codex, codex_source());
+        let _claude = discovery::inject(Source::Claude, vec![found("claude-opus-6", None)]);
+        let _agy = discovery::inject(Source::Agy, vec![found("gemini-5-xenon-low", None)]);
+        assert_eq!(names("deepseek"), deepseek);
+        assert_eq!(names("openai-api"), api);
+        assert!(!is_valid("openai-api", "gpt-7-nova"));
+    }
+
+    #[test]
+    fn the_merged_slice_is_reused_while_the_discovered_list_is_the_same() {
+        let _guard = discovery::inject(Source::Codex, codex_source());
+        let (a, b) = (models_for("openai"), models_for("openai"));
+        assert!(std::ptr::eq(a, b));
+    }
 }

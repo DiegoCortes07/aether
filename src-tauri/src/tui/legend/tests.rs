@@ -4,17 +4,27 @@ use ratatui::style::Modifier;
 use std::collections::HashSet;
 
 /// The legend section of the help window: the sample, then what it means, from the same column on every row.
-const ROWS: [&str; 9] = [
-    "  ● ✻ claude        trabajando  <1m  una sesión que trabaja",
-    "  ⚙ ⬡ codex         ejecutando  <1m  ejecuta una herramienta",
-    "  ◆ ϟ opencode  espera permiso   3m  necesita tu permiso",
-    "  ? ✻ claude       te pregunta   2m  te hizo una pregunta",
-    "  ✕ ✦ agy            con error   4m  terminó con un error",
-    "  ○ ◈ deepseek       en reposo  50m  en reposo, y hace cuánto",
-    "  +2                                 subagentes: se listan al seleccionar su sesión",
+const ROWS: [&str; 18] = [
+    "  ● ✻ claude        trabajando  <1m    una sesión que trabaja",
+    "  ⚙ ⬡ codex         ejecutando  <1m    ejecuta una herramienta",
+    "  ◆ ϟ opencode  espera permiso   3m    necesita tu permiso",
+    "  ? ✻ claude       te pregunta   2m    te hizo una pregunta",
+    "  ✕ ✦ agy            con error   4m    terminó con un error",
+    "  ○ ◈ deepseek       en reposo  50m    en reposo, y hace cuánto",
+    // panel-agentes-apodos S3: the nickname and the chips.
+    "  ● ✻ claude·tests ✎  trabajando  <1m  apodo (programa·apodo) y lo que hace",
+    "  ✎                                    edita",
+    "  ⌕                                    lee o busca",
+    "  ⌨                                    ejecuta un comando",
+    "  ⏸                                    espera tu permiso",
+    "  ?                                    espera tu respuesta",
+    "  z                                    reposo",
+    "  ✕                                    error",
+    "  ⚙                                    otra herramienta",
+    "  +2                                   subagentes: se listan al seleccionar su sesión",
     // terminal-manager S8: the «unread» dot.
-    "  •                                  algo nuevo que aún no has visto",
-    "  proyecto · 2 sesiones              un proyecto plegado",
+    "  •                                    algo nuevo que aún no has visto",
+    "  proyecto · 2 sesiones                un proyecto plegado",
 ];
 
 fn text(spans: &[Span]) -> String {
@@ -48,7 +58,7 @@ fn every_sample_is_a_piece_of_a_real_list_with_the_style_the_list_gives_it() {
         role: None,
         unread: false,
         alias: None,
-        done: false,
+        done: false, tool: None, nick: None,
     };
     let fleet = vec![
         session("c", 0, "claude", "p", "working", 0),
@@ -61,12 +71,17 @@ fn every_sample_is_a_piece_of_a_real_list_with_the_style_the_list_gives_it() {
         session("a", 0, "agy", "p", "error", 4),
         RadarRow { unread: true, ..session("d", 0, "deepseek", "p", "idle", 50) },
         session("d2", 0, "deepseek", "p", "idle", 50),
+        RadarRow { nick: Some("tests".into()), tool: Some("Edit".into()), ..session("n", 0, "claude", "p", "working", 0) },
+        RadarRow { tool: Some("Read".into()), ..session("n2", 0, "claude", "p", "working", 0) },
+        RadarRow { tool: Some("Bash".into()), ..session("n3", 0, "claude", "p", "working", 0) },
         session("f1", 0, "claude", "proyecto", "working", 5),
         session("f2", 0, "claude", "proyecto", "working", 6),
     ];
     let folded: HashSet<String> = [header_id(Some("proyecto"))].into();
     let list = roster::roster(&tree(&fleet, &folded), None, 200);
-    let on_the_radar: Vec<&Span> = list.marks.iter().flat_map(|mark| &mark.spans).collect();
+    // The chips are drawn by both lists; the radar names them only on a row with a nickname or a tool.
+    let rail = roster::rail(&tree(&fleet, &folded), None, 24);
+    let on_the_radar: Vec<&Span> = list.marks.iter().chain(&rail.marks).flat_map(|mark| &mark.spans).collect();
     for (sample, what) in rows() {
         let drawn: Vec<&Span> = sample.iter().filter(|span| !span.content.trim().is_empty()).collect();
         assert!(!drawn.is_empty(), "{what}");
@@ -102,4 +117,25 @@ fn every_explanation_is_quiet_text_from_the_same_column() {
         let before: usize = line.spans[..line.spans.len() - 1].iter().map(Span::width).sum();
         assert_eq!(before, column, "row {i} explains from column {column}");
     }
+}
+
+/// panel-agentes-apodos S3, S6: every chip of the panel is named with its meaning, and a sample row shows a nickname.
+#[test]
+fn the_legend_names_every_chip_and_shows_a_nickname() {
+    let drawn: Vec<(String, &str)> = rows().iter().map(|(sample, what)| (text(sample), *what)).collect();
+    for (chip, what) in [
+        ("✎", "edita"),
+        ("⌕", "lee o busca"),
+        ("⌨", "ejecuta un comando"),
+        ("⏸", "espera tu permiso"),
+        ("?", "espera tu respuesta"),
+        ("z", "reposo"),
+        ("✕", "error"),
+        ("⚙", "otra herramienta"),
+    ] {
+        assert!(drawn.iter().any(|(sample, said)| sample.trim() == chip && said.contains(what)), "{chip} {what}: {drawn:#?}");
+    }
+    assert!(drawn.iter().any(|(sample, what)| sample.contains("claude·tests ✎") && what.contains("apodo")), "{drawn:#?}");
+    // Colour only reinforces: the glyph is the same one in every state it can be drawn for.
+    assert_eq!(rows().len(), ROWS.len());
 }

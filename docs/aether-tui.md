@@ -3582,6 +3582,9 @@ every session one row under it, in columns every row of the radar shares.
   permission, ruby when one failed), its model (the agent's own name is not said twice: `opus-5-5` beside `claude`;
   Gentle Shell keeps the whole name), what it does in a word or two (`roster::word`: trabajando, ejecutando, espera
   permiso, en reposo, con error, abierta, cerrada, sin host) and how long ago it last moved (`<1m`, `18m`, `2h05`, `3d`).
+- A root session with a nickname (see «Nickname and activity chip» under the rail) says `claude·tests` instead of `claude`, and
+  one that has a nickname or an open tool says its chip right after the name (`claude·tests ✎`); the state word already
+  says the rest, so a row with neither is as it always was. A nickname is cut with «…» before the program's name is.
 - Sub-agents are a count until their session, or one of them, is selected; then they are listed under it by the role
   they were launched as, each with what it does.
 - A panel too narrow for every column gives up, in this order: part of the model, the model, part of the name, the
@@ -3949,6 +3952,43 @@ that failed, amber for one waiting for the user, cyan for one working, and quiet
 colour of the agent it stands on. The rail shows no model, no state word and no age. The tree lines are the radar's, each
 carried by exactly one row, so `j`/`k`, Space, Tab, the filter, the scroll and a click work as on the radar. Standing on
 a session or on one of its sub-agents lists the sub-agents under it (each its own line, as on the radar) and its dots go.
+
+**Nickname and activity chip (`odd/tasks/panel-agentes-apodos.md`; proposal B of `docs/aether-panel-agentes-propuestas.md`).**
+Still one line per agent and 24 cells wide: `<programa>·<apodo>` and, at the right, a one-cell chip of what the agent does
+now, before its sub-agent dots.
+
+```text
+  ● ✻ claude·tests    ✎
+  ◆ ✻ claude·refac… ⏸ •
+  ● ✦ agy·docs        ⌕
+  ○ ✦ agy             z
+```
+
+- *The nickname* is the first two significant words of the first prompt the session captured (`nick::from_text`: no
+  stopwords, lowercase, at most 14 characters). It is fixed when that prompt is first seen and does not change for the
+  life of the session. Two sessions of the same program in the same project that would share it get `·2`, `·3`…
+  (`tests·2`). Only root sessions have one; a sub-agent keeps its role. The alias you gave a terminal wins: with an
+  alias the row says `claude «alias»` as before. Nothing is invented: with no captured prompt the row says the
+  program's name alone, and the nickname never comes from the project's name or the model. The mission slug of an
+  agent AETHER launched is not a source yet (`nick::from_slug` exists, nothing feeds it).
+- *Narrow rows.* When the row is short of room the nickname gives way first (`claude·refac…`), the program's name
+  stays whole while it fits, then the sub-agent dots are cut, and the chip is the last thing to go.
+- *The chip* (`nick::chip`), one glyph in the colour of the state (the colour only reinforces it: every chip is also
+  in `/leyenda`):
+
+  | chip | means | when |
+  |---|---|---|
+  | `✎` | edita | an edit tool is open |
+  | `⌕` | lee o busca | a read or search tool is open |
+  | `⌨` | ejecuta un comando | a command tool is open |
+  | `⚙` | otra herramienta | any other tool is open |
+  | `⏸` | espera tu permiso | the session waits for a permission |
+  | `?` | espera tu respuesta | the session waits for an answer |
+  | `✕` | error | the session ended in an error |
+  | `z` | reposo | idle, interrupted or ended |
+
+  The chip disappears when the observation is not current: a terminal the host no longer vouches for (`sin host`), a
+  hosted terminal with no telemetry (`abierta`, `cerrada`), or a session that works with no tool open say nothing.
 
 **Standing on a session (`tui::render_peek`).** In navigation, with no window open, under the rows of the rail:
 - a rule that starts in the agent's colour;

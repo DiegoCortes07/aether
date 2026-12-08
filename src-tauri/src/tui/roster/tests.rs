@@ -4,7 +4,7 @@ use crate::tui::tree::{header_id, tree};
 use std::collections::HashSet;
 
 fn row(id: &str, depth: usize, agent: &str, project: &str, state: &'static str, age_min: u64) -> RadarRow {
-    RadarRow { id: id.into(), depth, agent: agent.into(), source: None, project: Some(project.into()), model: None, state, word: state_word(state), age_ms: age_min * 60_000, open_tools: 0, role: None, unread: false, alias: None, done: false }
+    RadarRow { id: id.into(), depth, agent: agent.into(), source: None, project: Some(project.into()), model: None, state, word: state_word(state), age_ms: age_min * 60_000, open_tools: 0, role: None, unread: false, alias: None, done: false, tool: None, nick: None }
 }
 
 fn rose(mut row: RadarRow) -> RadarRow {
@@ -459,4 +459,99 @@ fn the_orbit_has_one_moon_per_root_session_with_what_its_agent_does_and_its_bran
     let noted = moons(&tree, None, &travel);
     assert_eq!(noted.iter().map(|m| m.leg).collect::<Vec<_>>(), ids.iter().map(|id| travel.leg(id)).collect::<Vec<_>>());
     assert_ne!(noted[0].leg.place(None), Travel::default().leg(&ids[0]).place(None), "it is where its work left it");
+}
+
+/// `row` with the nickname and the open tool the board gives a root session (panel-agentes-apodos T2).
+fn nicked(mut row: RadarRow, nick: Option<&str>, tool: Option<&str>) -> RadarRow {
+    row.nick = nick.map(Into::into);
+    row.tool = tool.map(Into::into);
+    row
+}
+
+/// The rows of the rail for `fleet` at 24 cells, project heading first, trailing spaces cut.
+fn rail_rows(fleet: &[RadarRow], selected: Option<usize>) -> Vec<String> {
+    let list = rail(&tree(fleet, &HashSet::new()), selected, 24);
+    assert!(list.marks.iter().all(|mark| mark.width() <= 24), "{:#?}", drawn(&list, 24));
+    drawn(&list, 24)
+}
+
+/// panel-agentes-apodos S2, S3: one line per agent, `programa·apodo` and, at the right, the chip of what it does now.
+/// The scenario of proposal B at the rail's 24 cells: the nickname gives way before the chip and the sub-agent dot.
+#[test]
+fn the_rail_says_program_and_nickname_with_the_chip_of_what_each_agent_does() {
+    let fleet = vec![
+        nicked(row("c1", 0, "claude", "aether", "working", 0), Some("tests"), Some("Edit")),
+        nicked(row("c2", 0, "claude", "aether", "waiting-permission", 0), Some("refactor"), None),
+        role(row("c2k", 1, "claude", "aether", "working", 0), "scout"),
+        nicked(row("a1", 0, "agy", "aether", "working", 0), Some("docs"), Some("Read")),
+        row("a2", 0, "agy", "aether", "idle", 0),
+    ];
+    assert_eq!(
+        rail_rows(&fleet, None),
+        [
+            "  aether",
+            "  ● ✻ claude·tests    ✎",
+            "  ◆ ✻ claude·refac… ⏸ •",
+            "  ● ✦ agy·docs        ⌕",
+            "  ○ ✦ agy             z",
+        ]
+    );
+}
+
+/// D1: the alias wins, so the label is what it was; the chip is still there.
+#[test]
+fn an_alias_keeps_its_label_and_the_chip_still_shows() {
+    let mut aliased = nicked(row("c", 0, "claude", "aether", "working", 0), Some("tests"), Some("Edit"));
+    aliased.alias = Some("rev".into());
+    assert_eq!(rail_rows(&[aliased], None)[1], "  ● ✻ claude «rev»    ✎");
+}
+
+/// S5: a long nickname is what is cut, never the program name; the chip stays.
+#[test]
+fn a_long_nickname_is_cut_before_the_program_name_and_the_chip() {
+    let long = nicked(row("c", 0, "claude", "aether", "working", 0), Some("refactorización"), Some("Bash"));
+    let rows = rail_rows(&[long], None);
+    assert_eq!(rows[1], "  ● ✻ claude·refacto… ⌨");
+    assert!(rows[1].contains("claude") && rows[1].ends_with('⌨'));
+}
+
+/// S5: no chip for an observation the host does not vouch for; D4: a sub-agent has neither nickname nor chip.
+#[test]
+fn a_stale_host_row_has_no_chip_and_a_sub_agent_row_has_neither_nickname_nor_chip() {
+    let fleet = vec![
+        nicked(row("h", 0, "claude", "aether", "host-stale", 0), Some("tests"), None),
+        nicked(role(row("k", 1, "claude", "aether", "working", 0), "scout"), Some("tests"), Some("Edit")),
+    ];
+    let rows = rail_rows(&fleet, None);
+    assert_eq!(rows[1], "  ○ ✻ claude·tests    •", "no chip for host-stale (the dot is its sub-agent)");
+    let listed = rail_rows(&fleet, Some(1));
+    assert_eq!(listed[2], "    └ scout           •", "{listed:#?}");
+    assert!(!listed[2].contains("tests") && !listed[2].contains('✎'));
+}
+
+/// The classic radar: the label rule and the chip right after it; a row with neither nickname nor tool is as it was.
+#[test]
+fn the_classic_row_says_the_nickname_and_the_chip_after_the_label_and_leaves_plain_rows_alone() {
+    let fleet = vec![
+        nicked(row("c", 0, "claude", "aether", "working", 0), Some("tests"), Some("Edit")),
+        row("p", 0, "claude", "aether", "working", 0),
+    ];
+    let lines = tree(&fleet, &HashSet::new());
+    let width = natural_width(&lines);
+    let list = roster(&lines, None, width);
+    let rows = drawn(&list, width);
+    assert_eq!(rows[1], "   ● ✻ claude·tests ✎  trabajando  <1m");
+    assert_eq!(rows[2], "   ● ✻ claude          trabajando  <1m");
+}
+
+#[test]
+fn the_classic_row_keeps_the_alias_label_and_cuts_the_nickname_before_the_name() {
+    let mut aliased = nicked(row("a", 0, "claude", "aether", "working", 0), Some("tests"), Some("Edit"));
+    aliased.alias = Some("rev".into());
+    let lines = tree(&[aliased], &HashSet::new());
+    let rows = drawn(&roster(&lines, None, natural_width(&lines)), natural_width(&lines));
+    assert_eq!(rows[1], "   ● ✻ claude «rev» ✎  trabajando  <1m");
+    let long = nicked(row("l", 0, "claude", "aether", "working", 0), Some("refactorización"), None);
+    let narrow = drawn(&roster(&tree(&[long], &HashSet::new()), None, 16), 16);
+    assert!(narrow[1].contains("claude·"), "{narrow:#?}");
 }

@@ -641,6 +641,21 @@ fn launch(target: PathBuf, args: Vec<OsString>, env: &dyn Fn(&str) -> Option<Str
     argv
 }
 
+/// The command line that runs `program_id` with only `args` (no session, model or profile), for a read-only question such as
+/// listing its models: the program is found exactly as a launch finds it, and a `.cmd` shim goes through `cmd.exe /d /c`.
+/// Gentle Shell gets `--` before `args`, as its launch does. `None` for an unknown program or one that is not installed.
+pub fn query_argv(program_id: &str, args: &[&str], env: &dyn Fn(&str) -> Option<String>) -> Option<Vec<OsString>> {
+    let mut rest: Vec<OsString> = Vec::new();
+    let target = if program_id == PROGRAM_GENTLE_SHELL {
+        rest.push("--".into());
+        gentle_shell_cmd(env).filter(|p| p.is_file() && cmd_safe_path(p))?
+    } else {
+        find_in_path(cli_executables(program_id), env)?
+    };
+    rest.extend(args.iter().map(OsString::from));
+    Some(launch(target, rest, env))
+}
+
 /// The programs the host can start. `test-shell` exists only with the test flag set.
 pub fn programs(env: &dyn Fn(&str) -> Option<String>) -> Vec<ProgramInfo> {
     #[cfg(unix)]
@@ -905,6 +920,29 @@ mod tests {
 
     fn no_env(_: &str) -> Option<String> {
         None
+    }
+
+    #[test]
+    fn query_argv_has_no_answer_for_an_unknown_or_missing_program() {
+        let on_path = FakePath::of(&["claude"]);
+        assert_eq!(query_argv("nope", &["models"], &on_path.env()), None);
+        assert_eq!(query_argv(PROGRAM_CODEX, &["models"], &on_path.env()), None);
+        assert_eq!(query_argv(PROGRAM_GENTLE_SHELL, &["--list-models"], &no_env), None);
+    }
+
+    #[test]
+    fn query_argv_runs_the_found_program_with_only_the_given_arguments() {
+        let on_path = FakePath::of(&["opencode"]);
+        let argv = query_argv(PROGRAM_OPENCODE, &["models"], &on_path.env()).unwrap();
+        let want = launch(on_path.dir.join(shim("opencode")), vec!["models".into()], &on_path.env());
+        assert_eq!(argv, want);
+        assert_eq!(argv.last().unwrap(), "models");
+
+        let dir = std::env::temp_dir().join(format!("radar-term-q-{}", uuid::Uuid::new_v4()));
+        let script = install_gentle(&dir);
+        let argv = query_argv(PROGRAM_GENTLE_SHELL, &["--list-models"], &gentle_env(&dir)).unwrap();
+        assert_eq!(argv, launch(script, vec!["--".into(), "--list-models".into()], &gentle_env(&dir)));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

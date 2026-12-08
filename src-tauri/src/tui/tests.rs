@@ -997,8 +997,13 @@ mod board_tests {
         assert!(text.contains("❯  x"), "Space was typed, Tab ignored, and the input kept the focus\n{text}");
     }
 
-    fn run_with(script: Vec<Option<Event>>, mut mirrors: VecDeque<Option<Mirror>>, seen: &mut Vec<Option<FeedKey>>) -> (usize, String) {
-        let mut terminal = Terminal::new(TestBackend::new(260, 30)).unwrap();
+    fn run_with(script: Vec<Option<Event>>, mirrors: VecDeque<Option<Mirror>>, seen: &mut Vec<Option<FeedKey>>) -> (usize, String) {
+        run_with_height(30, script, mirrors, seen)
+    }
+
+    /// `run_with` on a terminal of 260 columns and `height` rows.
+    fn run_with_height(height: u16, script: Vec<Option<Event>>, mut mirrors: VecDeque<Option<Mirror>>, seen: &mut Vec<Option<FeedKey>>) -> (usize, String) {
+        let mut terminal = Terminal::new(TestBackend::new(260, height)).unwrap();
         let mut script: VecDeque<Option<Event>> = script.into();
         let mut draws = 0;
         run_loop_with(
@@ -1290,7 +1295,9 @@ mod board_tests {
         let (draws, text) = run_with(vec![open(), Some(ctrl_c())], alert_board(), &mut seen);
         assert_eq!(draws, 2);
         assert!(text.contains("╭ Ayuda ─") && text.contains("Leyenda del radar") && text.contains("una sesión que trabaja") && text.contains("Esc, q o ? cierra"), "{text}");
-        assert!(text.contains("abrir la terminal seleccionada en un panel"), "the shortcuts of the radar follow the legend\n{text}");
+        // The legend grew with the nickname and the chips (panel-agentes-apodos), so the shortcuts need a taller window.
+        let (_, tall) = run_with_height(120, vec![open(), Some(ctrl_c())], alert_board(), &mut seen);
+        assert!(tall.contains("abrir la terminal seleccionada en un panel"), "the shortcuts of the radar follow the legend\n{tall}");
         assert_eq!(words(text.lines().last().map(input_part).unwrap()), "AYUDA ↑ ↓ desplazar PgUp PgDn página Esc cerrar", "the badge and the keys of the window\n{text}");
         // Esc, `q` and `?` close it and that is all they do: the screen is the one before `?` (`q` did not quit).
         for code in [KeyCode::Esc, KeyCode::Char('q'), KeyCode::Char('?')] {
@@ -1357,6 +1364,82 @@ mod board_tests {
         assert!(text.contains("╭ Ayuda ─") && text.lines().last().map(input_part).unwrap().starts_with(" AYUDA "), "{text}");
         let (_, text) = run_with(script.iter().cloned().chain([f1(), Some(press(KeyCode::Char('x'))), f1(), Some(ctrl_c())]).collect(), alert_board(), &mut seen);
         assert_eq!(text, typed, "F1 typed nothing, `x` under the help typed nothing, and F1 closed it");
+    }
+
+    fn prompted(session: &str, project: &str, ts: u64, text: Option<&str>) -> AgentEvent {
+        let mut e = ev(session, Kind::Prompt, ts);
+        e.project = Some(project.into());
+        e.text = text.map(str::to_owned);
+        e
+    }
+
+    fn nicks(board: &Board) -> Vec<(String, Option<String>)> {
+        let mut all: Vec<_> = board.rows.iter().map(|r| (r.id.clone(), r.nick.clone())).collect();
+        all.sort();
+        all
+    }
+
+    /// panel-agentes-apodos S2, S4: the nickname is fixed by the first prompt with text and never changes after it.
+    #[test]
+    fn a_root_session_keeps_the_nickname_of_its_first_prompt_with_text() {
+        let mut board = Board::default();
+        let mut events = vec![prompted("a", "/work/one", NOW - 3_000, Some("Arregla los tests del login"))];
+        board.sync(Some(feed(events.clone(), 1, Coverage::Live)), NOW);
+        assert_eq!(nicks(&board), vec![("a".to_owned(), Some("arregla tests".to_owned()))]);
+        events.push(prompted("a", "/work/one", NOW - 1_000, Some("ahora migrar database")));
+        board.sync(Some(feed(events, 2, Coverage::Live)), NOW);
+        assert_eq!(nicks(&board), vec![("a".to_owned(), Some("arregla tests".to_owned()))], "later prompts never rename it");
+    }
+
+    /// S5: no captured text, no nickname; one that appears later is taken then (and only then).
+    #[test]
+    fn a_session_without_captured_text_has_no_nickname_until_a_prompt_with_text_arrives() {
+        let mut board = Board::default();
+        let mut events = vec![prompted("a", "/work/one", NOW - 3_000, None)];
+        board.sync(Some(feed(events.clone(), 1, Coverage::Live)), NOW);
+        assert_eq!(nicks(&board), vec![("a".to_owned(), None)]);
+        events.push(prompted("a", "/work/one", NOW - 1_000, Some("documentar api")));
+        board.sync(Some(feed(events, 2, Coverage::Live)), NOW);
+        assert_eq!(nicks(&board), vec![("a".to_owned(), Some("documentar api".to_owned()))]);
+    }
+
+    /// S4: the same goal in the same project and program gets `·2`; another project or program does not.
+    #[test]
+    fn the_same_goal_in_the_same_project_and_program_gets_a_numeric_suffix() {
+        let mut board = Board::default();
+        let mut other_program = prompted("c", "/work/one", NOW - 1_000, Some("Run the tests"));
+        other_program.agent = Agent::Codex;
+        let events = vec![
+            prompted("a", "/work/one", NOW - 3_000, Some("Run the tests")),
+            prompted("b", "/work/one", NOW - 2_000, Some("run the TESTS please")),
+            other_program,
+            prompted("d", "/work/two", NOW - 500, Some("Run the tests")),
+        ];
+        board.sync(Some(feed(events, 1, Coverage::Live)), NOW);
+        let got = nicks(&board);
+        let nick = |id: &str| got.iter().find(|(i, _)| i == id).unwrap().1.clone().unwrap();
+        let mut same = [nick("a"), nick("b")];
+        same.sort();
+        assert_eq!(same, ["run tests".to_owned(), "run tests·2".to_owned()]);
+        assert_eq!(nick("c"), "run tests");
+        assert_eq!(nick("d"), "run tests");
+        // A later rebuild changes nothing.
+        let before = got.clone();
+        board.rebuild(NOW + 1_000);
+        assert_eq!(nicks(&board), before);
+    }
+
+    /// D4: a sub-agent keeps its role, never a nickname.
+    #[test]
+    fn a_sub_agent_row_gets_no_nickname() {
+        let mut board = Board::default();
+        let mut kid = prompted("kid", "/work/one", NOW - 1_000, Some("Explorar la caché"));
+        kid.parent_session_id = Some("a".into());
+        let events = vec![prompted("a", "/work/one", NOW - 3_000, Some("Arregla login")), kid];
+        board.sync(Some(feed(events, 1, Coverage::Live)), NOW);
+        let got = nicks(&board);
+        assert_eq!(got.iter().find(|(i, _)| i == "a").unwrap().1.as_deref(), Some("arregla login"));
+        assert_eq!(got.iter().find(|(i, _)| i == "kid").unwrap().1, None);
     }
 }
 
@@ -1841,12 +1924,12 @@ mod visual {
 
     #[test]
     fn the_help_floats_centred_with_the_lavender_halo_over_panels_at_rest_and_the_badge_says_ayuda() {
-        let p = panels(140, 44);
+        let p = panels(140, 64);
         let body = modal_body(&p);
         let area = help::area(body);
         assert_eq!(area, Rect::new(body.x + (body.width - 104) / 2, body.y + 1, 104, body.height - 2), "centred in the body, one row free above and below");
         let board = board_of(fleet());
-        let buf = buffer(140, 44, &help_open(), &board, &Picker::default());
+        let buf = buffer(140, 64, &help_open(), &board, &Picker::default());
         // The window: rounded, the lavender halo, a bold title, and how to close it on its bottom border, quietly.
         let (r, b) = (area.x + area.width - 1, area.y + area.height - 1);
         for ((x, y), symbol) in [((area.x, area.y), "╭"), ((r, area.y), "╮"), ((area.x, b), "╰"), ((r, b), "╯")] {
@@ -1873,7 +1956,7 @@ mod visual {
         assert!(resting.iter().all(|c| !c.modifier.contains(Modifier::BOLD)), "the resting session is not bold");
         assert_fg(&cells(&buf, area, "espera permiso"), theme::AMBER, "the permission wait");
         assert_fg(&cells(&buf, area, "con error"), theme::RUBY, "the error");
-        let name = cells(&buf, Rect::new(area.x, area.y + 10, area.width, 1), "proyecto");
+        let name = cells(&buf, Rect::new(area.x, area.y + 19, area.width, 1), "proyecto");
         assert_fg(&name, theme::NEUTRAL, "the folded project");
         assert_bold(&name, "the folded project");
         for what in ["una sesión que trabaja", "un proyecto plegado"] {
@@ -6948,7 +7031,7 @@ fn with_the_rail_enter_opens_the_hosted_terminal_full_screen_under_one_row_of_ta
 fn the_orbit_moves_with_the_animations_frames_only_while_some_agent_works() {
     let row = |state: &'static str| radar::RadarRow {
         id: "s".into(), depth: 0, agent: "claude".into(), source: None, project: Some("p".into()), model: None, state, word: radar::state_word(state),
-        age_ms: 0, open_tools: 0, role: None, unread: false, alias: None, done: false,
+        age_ms: 0, open_tools: 0, role: None, unread: false, alias: None, done: false, tool: None, nick: None,
     };
     let right = |state: &'static str, phase: u64| {
         let tree = tree::tree(&[row(state)], &std::collections::HashSet::new());

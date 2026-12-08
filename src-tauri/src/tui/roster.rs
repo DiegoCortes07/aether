@@ -36,6 +36,7 @@
 //!
 //! The legend (`legend.rs`) explains these marks with sample rows it draws through `roster`, `project`, `kids` and
 //! `unread`, the functions the list is drawn with: that is why they are visible to it, and why a mark has one look.
+use super::nick;
 use super::radar::{clean, RadarRow};
 use super::theme;
 use super::tree::{is_active, TreeLine, CURSOR};
@@ -227,6 +228,11 @@ pub(super) fn done() -> Span<'static> {
     Span::styled(DONE, Style::new().fg(theme::GOLD).add_modifier(Modifier::BOLD))
 }
 
+/// The chip of what a session does now (`nick::chip`): its glyph in the colour of its state, which only reinforces it.
+pub(super) fn chip_span(glyph: &'static str, state: &str, selected: bool) -> Span<'static> {
+    Span::styled(glyph, state_style(state, selected))
+}
+
 /// How many sub-agents a session has, while they are not listed under it: quiet, or the colour of the one that needs a
 /// look (a permission wait before an error: it is what stops the work).
 pub(super) fn kids(kids: &[&RadarRow], selected: bool) -> Span<'static> {
@@ -248,13 +254,38 @@ struct Family<'a> {
     kids: Vec<(usize, &'a RadarRow, bool)>,
     /// The session or one of its sub-agents is selected: they are listed under it.
     open: bool,
-    /// Its name and, after it, the name this computer gave its terminal.
+    /// Its name and, after it, the name this computer gave its terminal or, with no such name, its nickname.
     label: String,
+    /// The program's name and the nickname that follows it in `label` (`name·nick`): the part `label_in` cuts first.
+    nicked: Option<(String, String)>,
     model: String,
     age: String,
 }
 
 impl Family<'_> {
+    /// `label` in at most `room` cells. A nickname is what gives way, with «…», and the program's name stays whole while
+    /// it fits; anything else is cut as a whole.
+    fn label_in(&self, room: usize) -> String {
+        match &self.nicked {
+            Some((name, nick)) if wide(&self.label) > room && wide(name) <= room => {
+                let left = room - wide(name);
+                if left >= 2 { format!("{name}{}", clean(&format!("·{nick}"), left)) } else { name.clone() }
+            }
+            _ => cut(&self.label, room),
+        }
+    }
+
+    /// The chip of what the session does now, `None` when there is nothing current to say.
+    fn chip(&self) -> Option<&'static str> {
+        nick::chip(self.row.state, self.row.tool.as_deref())
+    }
+
+    /// The chip the classic row draws: only on a row the nickname or an open tool says something about, since its state
+    /// word already says the rest.
+    fn row_chip(&self) -> Option<&'static str> {
+        self.chip().filter(|_| self.row.nick.is_some() || self.row.tool.is_some())
+    }
+
     /// The marks after the name: the «unread» dot and, closed, the count of its sub-agents.
     fn extras(&self, selected: bool) -> Vec<Span<'static>> {
         let mut spans = Vec::new();
@@ -271,9 +302,9 @@ impl Family<'_> {
         spans
     }
 
-    /// Cells its name cell takes when nothing is cut: the brand glyph, the name and the marks.
+    /// Cells its name cell takes when nothing is cut: the brand glyph, the name, the chip and the marks.
     fn who_width(&self) -> usize {
-        2 + wide(&self.label) + cells(&self.extras(false))
+        2 + wide(&self.label) + self.row_chip().map_or(0, |_| 2) + cells(&self.extras(false))
     }
 }
 
@@ -305,11 +336,13 @@ fn projects(tree: &[TreeLine], selected: Option<usize>) -> Vec<Project<'_>> {
             let next = (line + 1..end).find(|&j| session(&tree[j]).is_some_and(|(r, _)| r.depth == 0)).unwrap_or(end);
             let kids: Vec<(usize, &RadarRow, bool)> = (line + 1..next).filter_map(|j| session(&tree[j]).map(|(kid, last)| (j, kid, last))).collect();
             let name = clean(theme::display_name(&row.agent, row.source.as_deref()), MAX_FIELD);
-            let label = match row.alias.as_deref() {
-                Some(alias) => format!("{name} «{alias}»"),
-                None => name,
+            // The alias wins over the nickname (panel-agentes-apodos D1); only a root session has either.
+            let (label, nicked) = match (row.alias.as_deref(), row.nick.as_deref()) {
+                (Some(alias), _) => (format!("{name} «{alias}»"), None),
+                (None, Some(nick)) => (format!("{name}·{nick}"), Some((name, nick.to_owned()))),
+                (None, None) => (name, None),
             };
-            project.families.push(Family { at: line, row, kids, open: selected.is_some_and(|s| (line..next).contains(&s)), label, model: model(row), age: age(row.age_ms) });
+            project.families.push(Family { at: line, row, kids, open: selected.is_some_and(|s| (line..next).contains(&s)), label, nicked, model: model(row), age: age(row.age_ms) });
             line = next;
         }
         out.push(project);
@@ -410,10 +443,14 @@ fn session_row(family: &Family, columns: Columns, width: usize, selected: bool) 
     let brand = Style::new().fg(who.color);
     let name = if active { brand.add_modifier(Modifier::BOLD) } else { quiet(selected) };
     let extras = family.extras(selected);
-    let label = cut(&family.label, columns.name.saturating_sub(2 + cells(&extras)));
+    let chip = family.row_chip();
+    let label = family.label_in(columns.name.saturating_sub(2 + cells(&extras) + chip.map_or(0, |_| 2)));
     let mut spans = vec![gutter(selected), glyph(row.state, selected), Span::raw(" ")];
     spans.push(Span::styled(who.icon, if active { brand.add_modifier(Modifier::BOLD) } else { brand }));
     spans.push(Span::styled(format!(" {label}"), name));
+    if let Some(glyph) = chip {
+        spans.extend([Span::raw(" "), chip_span(glyph, row.state, selected)]);
+    }
     spans.extend(extras);
     if columns.model > 0 {
         spans.push(blank((LEFT + columns.name + GAP).saturating_sub(cells(&spans))));
@@ -618,15 +655,27 @@ pub(super) fn rail(tree: &[TreeLine], selected: Option<usize>, width: usize) -> 
             if row.unread {
                 marks.extend([Span::raw(" "), unread()]);
             }
-            // The dots keep a cell free at the right and at least one between them and the name.
-            let dots_room = width.saturating_sub(LEFT + 2 + 4 + cells(&marks)).min(dots.len());
-            let right: Vec<Span<'static>> = dots.into_iter().take(dots_room).collect();
+            // At the right, the chip and then the dots, a cell free after them and at least one between them and the name:
+            // when the row is short of room the nickname gives way first, then the dots, never the chip.
+            let chip = family.chip();
+            let chip_cells = if chip.is_some() { 2 } else { 0 };
+            let dots_room = width.saturating_sub(LEFT + 2 + 4 + cells(&marks) + chip_cells).min(dots.len());
+            let mut right: Vec<Span<'static>> = Vec::new();
+            if let Some(glyph) = chip {
+                right.push(chip_span(glyph, row.state, picked));
+            }
+            if chip.is_some() && dots_room > 0 {
+                right.push(Span::raw(" "));
+            }
+            right.extend(dots.into_iter().take(dots_room));
             let room = width.saturating_sub(LEFT + 2 + cells(&marks) + cells(&right) + usize::from(!right.is_empty()) + END);
-            let mut left = vec![rail_gutter(picked, who.color), glyph(row.state, picked), Span::raw(" "), Span::styled(who.icon, brand), Span::styled(format!(" {}", cut(&family.label, room)), name)];
+            let mut left = vec![rail_gutter(picked, who.color), glyph(row.state, picked), Span::raw(" "), Span::styled(who.icon, brand), Span::styled(format!(" {}", family.label_in(room)), name)];
             left.extend(marks);
-            let mut right = right;
             right.push(blank(END));
-            rows.push((joined(left, right, width, picked), family.at, turns(row)));
+            // One cell between the name and what is at the right is enough here: the nickname already gave way for it.
+            left.push(blank(width.saturating_sub(cells(&left) + cells(&right)).max(usize::from(cells(&right) > END))));
+            left.extend(right);
+            rows.push((banded(left, picked), family.at, turns(row)));
             if family.open {
                 for (at, kid, last) in &family.kids {
                     let picked = selected == Some(*at);

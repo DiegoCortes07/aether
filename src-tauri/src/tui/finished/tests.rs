@@ -3,7 +3,7 @@ use super::*;
 fn row(id: &str, depth: usize, state: &'static str) -> RadarRow {
     RadarRow {
         id: id.into(), depth, agent: "claude".into(), source: None, project: Some("/work/blog".into()), model: None, state,
-        word: super::super::radar::state_word(state), age_ms: 0, open_tools: 0, role: None, unread: false, alias: None, done: false,
+        word: super::super::radar::state_word(state), age_ms: 0, open_tools: 0, role: None, unread: false, alias: None, done: false, tool: None, nick: None,
     }
 }
 

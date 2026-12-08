@@ -96,8 +96,9 @@ pub fn choices(program: &str) -> Vec<(&'static str, Vec<&'static str>)> {
     use crate::terminal::{launch_models, protocol};
     if program == protocol::PROGRAM_GENTLE_SHELL {
         // Only the levels the launch itself accepts: an offered choice must be startable.
-        let efforts: Vec<&str> = launch_models::gentle_shell_efforts().iter().copied().filter(|e| protocol::validate_effort(e).is_ok()).collect();
-        return launch_models::gentle_shell_names().iter().map(|m| (*m, efforts.clone())).collect();
+        return launch_models::gentle_shell_names().iter()
+            .map(|m| (*m, launch_models::gentle_shell_efforts_for(m).iter().copied().filter(|e| protocol::validate_effort(e).is_ok()).collect()))
+            .collect();
     }
     let Some(engine) = crate::assistant::actions::launch::engine_for(program) else { return Vec::new() };
     models::names(engine).into_iter()
