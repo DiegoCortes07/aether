@@ -41,6 +41,7 @@ use super::radar::{clean, RadarRow};
 use super::theme;
 use super::tree::{is_active, TreeLine, CURSOR};
 use super::universe::orbit::{Doing, Moon, Travel};
+use super::universe::NIGHT;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
 use std::ops::Range;
@@ -620,12 +621,64 @@ fn rail_gutter(selected: bool, colour: Color) -> Span<'static> {
     if selected { Span::styled(CURSOR, Style::new().fg(colour).add_modifier(Modifier::BOLD)) } else { Span::raw("  ") }
 }
 
+/// How far into the night a hairline of the rail is at its first cell and at its last.
+const HAIRLINE: (f32, f32) = (0.55, 0.95);
+/// How much of the light's colour the pane of the rail's selected row has at its first cell.
+const PANE_LIGHT: f32 = 0.13;
+/// How much of that light is gone at the pane's last cell.
+const PANE_END: f32 = 0.85;
+
+// Why these fades are a hue into the night and not a grey into it (`theme::FAINT`, `theme::SELECTED_BG`): `/theme`
+// recolours a mix by finding the two colours it lies between (`theme::derived`), and the theme's greys and dark
+// backgrounds sit on nearly one line, so a grey fade is found between a different pair at every cell and comes out in
+// patches under the other themes. A fade of a hue is found between its own two colours. `roster/tests.rs` pins it.
+
+/// The colour of a hairline of the rail `along` it (0 at its first cell, 1 at its last): the night sky's dim violet
+/// (`theme::CALM`, the constellation's stars at rest), about as quiet as its lines, fading into the night.
+fn hairline_ink(along: f32) -> Color {
+    theme::mix(theme::CALM, NIGHT, HAIRLINE.0 + (HAIRLINE.1 - HAIRLINE.0) * along.clamp(0.0, 1.0))
+}
+
+/// A hairline of the rail, `cells` wide: a rule that fades into the night from its first cell to its last
+/// (`hairline_ink`). Every cell is a mix of two of the theme's colours, so `/theme` recolours it.
+pub(super) fn hairline(cells: usize) -> Vec<Span<'static>> {
+    let last = cells.saturating_sub(1).max(1) as f32;
+    (0..cells).map(|at| Span::styled("─", Style::new().fg(hairline_ink(at as f32 / last)))).collect()
+}
+
+/// The band under the selected row of the rail `along` it (0 at its first cell, 1 at its last): the night with a little
+/// of the light the keys have everywhere (`theme::CYAN`, `PANE_LIGHT`), less of it at every cell (`PANE_END`).
+fn pane_ink(along: f32) -> Color {
+    theme::mix(NIGHT, theme::CYAN, PANE_LIGHT * (1.0 - PANE_END * along.clamp(0.0, 1.0)))
+}
+
+/// The selected row of the rail as a pane of glass, not a slab: light comes in at its first cell and dissolves into
+/// the night towards the last of the rail's `width` (`pane_ink`). A cell each, so the band changes under every one;
+/// the text and its colours are the row's own.
+fn pane(spans: Vec<Span<'static>>, selected: bool, width: usize) -> Vec<Span<'static>> {
+    if !selected {
+        return spans;
+    }
+    let last = width.saturating_sub(1).max(1) as f32;
+    let mut out = Vec::new();
+    let mut x = 0;
+    for span in &spans {
+        for cell in span.styled_graphemes(Style::default()) {
+            let band = pane_ink(x as f32 / last);
+            x += wide(cell.symbol);
+            out.push(Span::styled(cell.symbol.to_owned(), cell.style.bg(band)));
+        }
+    }
+    out
+}
+
 /// The list of «Riel · Órbita» (bandeja-riel-orbita S9) for an inner width of `width`: one list, the projects as quiet
 /// headings and every root session as one row with its state mark, its brand icon, its name and, while its
 /// sub-agents are not listed under it, one dot per sub-agent at the right (ruby for one that failed). The same tree
 /// lines as `roster`, each carried by exactly one row, so the keys, the scroll and a click work on it the same way;
-/// the selected row has the cursor in its agent's colour and the band. No model, no state word, no age: standing on a
-/// session says them (`tui::render_peek`).
+/// the selected row has the cursor in its agent's colour and the pane of light (`pane`). A project's name is followed
+/// by a hairline that fades out (`hairline`), where the row has room for one. No model, no state word, no age:
+/// standing on a session says them (`tui::render_peek`).
 pub(super) fn rail(tree: &[TreeLine], selected: Option<usize>, width: usize) -> Roster {
     let mut out = Roster::default();
     let mut y = 0;
@@ -638,7 +691,14 @@ pub(super) fn rail(tree: &[TreeLine], selected: Option<usize>, width: usize) -> 
             if *collapsed {
                 spans.push(Span::styled(format!(" · {sessions}"), quiet(picked)));
             }
-            rows.push((banded(spans, picked), at, false));
+            // The hairline after the name: a cell of air, at least two of line, and the row's free last cell.
+            let line = width.saturating_sub(cells(&spans) + 1 + END);
+            if line >= 2 {
+                spans.push(blank(1));
+                spans.extend(hairline(line));
+                spans.push(blank(END));
+            }
+            rows.push((pane(spans, picked, width), at, false));
         }
         for family in &group.families {
             let row = family.row;
@@ -675,7 +735,7 @@ pub(super) fn rail(tree: &[TreeLine], selected: Option<usize>, width: usize) -> 
             // One cell between the name and what is at the right is enough here: the nickname already gave way for it.
             left.push(blank(width.saturating_sub(cells(&left) + cells(&right)).max(usize::from(cells(&right) > END))));
             left.extend(right);
-            rows.push((banded(left, picked), family.at, turns(row)));
+            rows.push((pane(left, picked, width), family.at, turns(row)));
             if family.open {
                 for (at, kid, last) in &family.kids {
                     let picked = selected == Some(*at);
@@ -684,7 +744,7 @@ pub(super) fn rail(tree: &[TreeLine], selected: Option<usize>, width: usize) -> 
                     let indent = 2 * kid.depth;
                     let room = width.saturating_sub(2 + indent + 2 + 2 + END);
                     let left = vec![gutter(picked), blank(indent), Span::styled(if *last { "└ " } else { "├ " }, branch), Span::styled(cut(kid.role.as_deref().unwrap_or(NO_ROLE), room), text)];
-                    rows.push((joined(left, vec![dot(kid), blank(END)], width, picked), *at, false));
+                    rows.push((pane(joined(left, vec![dot(kid), blank(END)], width, false), picked, width), *at, false));
                 }
             }
         }

@@ -413,10 +413,12 @@ fn the_rail_is_one_list_of_marks_icons_names_and_a_dot_per_sub_agent_with_the_cu
     let dots: Vec<Style> = claude.spans.iter().filter(|s| s.content == "•").map(|s| s.style).collect();
     assert_eq!(dots.iter().map(|s| s.fg).collect::<Vec<_>>(), [Some(theme::CYAN), Some(theme::RUBY)]);
     assert!(text(mark_of(&list, GENTLE)).trim_end().ends_with("•••"));
-    // The selected row: the cursor in codex's colour, the band.
+    // The selected row: the cursor in codex's colour, and the pane of light across its 24 cells.
     let codex = mark_of(&list, CODEX);
-    assert_eq!(style_of(codex, CURSOR).fg, Some(theme::identity_of("codex", None).color));
-    assert!(codex.spans.iter().all(|s| s.style.bg == Some(theme::SELECTED_BG)));
+    assert!(text(codex).starts_with(CURSOR), "{:?}", text(codex));
+    assert_eq!(style_of(codex, CURSOR.trim_end()).fg, Some(theme::identity_of("codex", None).color));
+    assert_eq!(codex.width(), 24, "the pane is as wide as the rail");
+    assert!(codex.spans.iter().all(|s| s.style.bg.is_some()), "{:?}", text(codex));
     assert_eq!(list.selected, Some(mark_of(&list, CODEX).y..mark_of(&list, CODEX).y + 1));
     assert!(mark_of(&list, AGY).spans.iter().any(|s| s.content == "✕" && s.style.fg == Some(theme::RUBY)));
     assert!(mark_of(&list, OPENCODE).turning && !mark_of(&list, DEEPSEEK).turning);
@@ -489,7 +491,7 @@ fn the_rail_says_program_and_nickname_with_the_chip_of_what_each_agent_does() {
     assert_eq!(
         rail_rows(&fleet, None),
         [
-            "  aether",
+            "  aether ──────────────",
             "  ● ✻ claude·tests    ✎",
             "  ◆ ✻ claude·refac… ⏸ •",
             "  ● ✦ agy·docs        ⌕",
@@ -554,4 +556,85 @@ fn the_classic_row_keeps_the_alias_label_and_cuts_the_nickname_before_the_name()
     let long = nicked(row("l", 0, "claude", "aether", "working", 0), Some("refactorización"), None);
     let narrow = drawn(&roster(&tree(&[long], &HashSet::new()), None, 16), 16);
     assert!(narrow[1].contains("claude·"), "{narrow:#?}");
+}
+
+/// The crystal look of the rail. The selected row is a pane of light, not a slab: the night with a little of the keys'
+/// cyan at its first cell, less of it at every cell after it, each a colour `/theme` recolours; its text and its
+/// colours are the row's own, and no other row has a band.
+#[test]
+fn the_selected_row_of_the_rail_is_a_pane_that_dissolves_into_the_night_and_keeps_its_text() {
+    let tree = lines();
+    let (plain, list) = (rail(&tree, None, 24), rail(&tree, Some(CODEX), 24));
+    let codex = mark_of(&list, CODEX);
+    let band: Vec<Color> = codex.spans.iter().map(|s| s.style.bg.expect("a band under every cell")).collect();
+    assert_eq!(band.len(), 24, "a cell each: {:?}", text(codex));
+    assert_eq!((band[0], band[23]), (theme::mix(NIGHT, theme::CYAN, 0.13), theme::mix(NIGHT, theme::CYAN, 0.13 * 0.15)));
+    let light = |colour: &Color| match colour {
+        Color::Rgb(r, g, b) => u32::from(*r) + u32::from(*g) + u32::from(*b),
+        _ => 0,
+    };
+    assert!(band.windows(2).all(|pair| light(&pair[0]) >= light(&pair[1])) && light(&band[11]) < light(&band[0]), "never back towards the light: {band:?}");
+    assert!(band.iter().all(|colour| theme::themed(*colour)), "{band:?}");
+    // What the row says, and in which colours, is what it says unselected, but for the cursor.
+    let rest = mark_of(&plain, CODEX);
+    assert_eq!(text(codex).trim_start_matches(CURSOR), text(rest).trim_start());
+    assert_eq!(style_of(codex, "⬡").fg, style_of(rest, "⬡").fg);
+    for mark in list.marks.iter().filter(|mark| mark.line != Some(CODEX)) {
+        assert!(mark.spans.iter().all(|s| s.style.bg.is_none()), "{:?}", text(mark));
+    }
+    // A sub-agent's row and a project's heading take the same pane when they are the selected one.
+    for line in [REVIEW, 0] {
+        let list = rail(&tree, Some(line), 24);
+        let picked = mark_of(&list, line);
+        assert!(text(picked).starts_with(CURSOR) && picked.spans.iter().all(|s| s.style.bg.is_some()), "{:?}", text(picked));
+        assert_eq!(picked.spans[0].style.bg, Some(band[0]));
+    }
+}
+
+/// The crystal look of the rail. A project's name is followed by a hairline that fades into the night, a cell of air
+/// after the name and the row's last cell free; a name that leaves no room for two cells of it has none, and a folded
+/// project keeps its count before it.
+#[test]
+fn a_project_of_the_rail_is_followed_by_a_hairline_that_fades_and_gives_way_to_a_long_name() {
+    let fleet = |project: &str| vec![row("a", 0, "claude", project, "idle", 0), row("b", 0, "agy", project, "idle", 0)];
+    let heading = |project: &str, folded: bool, width: usize| {
+        let folded: HashSet<String> = if folded { [header_id(Some(project))].into() } else { HashSet::new() };
+        let list = rail(&tree(&fleet(project), &folded), None, width);
+        assert!(list.marks.iter().all(|mark| mark.width() <= width), "{:#?}", drawn(&list, width));
+        mark_of(&list, 0).clone()
+    };
+    let open = heading("aether", false, 24);
+    assert_eq!(text(&open), format!("  aether {} ", "─".repeat(14)));
+    let line: Vec<Color> = open.spans.iter().filter(|s| s.content == "─").map(|s| s.style.fg.expect("a colour")).collect();
+    assert_eq!((line[0], line[13]), (theme::mix(theme::CALM, NIGHT, 0.55), theme::mix(theme::CALM, NIGHT, 0.95)), "the stars' violet, into the night");
+    assert!(line.iter().all(|colour| theme::themed(*colour)) && line.windows(2).all(|pair| pair[0] != pair[1]), "{line:?}");
+    assert_eq!(text(&heading("aether", true, 24)), format!("  aether · 2 {} ", "─".repeat(10)));
+    // Twenty cells of name leave one for the line: none is drawn, and nothing is cut from the name for it.
+    let long = "a".repeat(20);
+    assert_eq!(text(&heading(&long, false, 24)), format!("  {long}"));
+    assert_eq!(text(&heading(&"a".repeat(18), false, 24)), format!("  {} ── ", "a".repeat(18)));
+    assert!(hairline(0).is_empty() && hairline(1)[0].style.fg == Some(line[0]));
+}
+
+/// `/theme` recolours a fade a cell at a time, by the two colours each cell lies between (`theme::derived`). Under
+/// every theme the pane and a hairline of any length still go one way, towards that theme's night: no cell is back
+/// towards the light by more than a rounding's worth, which is what a patch in the fade would be.
+#[test]
+fn the_fades_of_the_rail_stay_in_order_under_every_theme() {
+    // The most a cell may be nearer the light than the one before it, summed over its three channels.
+    const ROUNDING: i32 = 10;
+    let channels = |colour: Color| match colour {
+        Color::Rgb(r, g, b) => [i32::from(r), i32::from(g), i32::from(b)],
+        other => panic!("{other:?} is not a colour of the table"),
+    };
+    let mut fades: Vec<(String, Vec<Color>)> = vec![("the pane".to_owned(), (0..24).map(|x| pane_ink(x as f32 / 23.0)).collect())];
+    fades.extend((2..=21).map(|cells| (format!("a hairline of {cells}"), hairline(cells).iter().map(|span| span.style.fg.expect("a colour")).collect())));
+    for name in theme::theme_names() {
+        let night = channels(theme::under(name, NIGHT));
+        for (what, fade) in &fades {
+            let away: Vec<i32> = fade.iter().map(|colour| channels(theme::under(name, *colour)).iter().zip(night).map(|(c, n)| (c - n).abs()).sum()).collect();
+            assert!(away.windows(2).all(|pair| pair[1] - pair[0] <= ROUNDING), "{what} under «{name}» has a patch: {away:?}");
+            assert!(away[0] > away[away.len() - 1] && away[0] >= 3 * ROUNDING, "{what} under «{name}» does not fade: {away:?}");
+        }
+    }
 }

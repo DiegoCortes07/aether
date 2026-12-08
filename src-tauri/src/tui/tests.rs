@@ -7008,6 +7008,55 @@ fn the_rail_frames_the_chat_with_a_constellation_whose_colours_follow_the_focus_
     assert_eq!((cell(&narrow, 27, 3).1, cell(&narrow, 108, 3).1), (theme::FAINT, night(theme::FAINT, 0.8)), "the rule fades out");
 }
 
+/// The crystal look of the rail: «AETHER» is lit glass. Its letters are the ones it had; the top pixel row is a lit
+/// edge (the bright star's white, half way to the ring's pink at the last column), the body goes from lavender to the
+/// ring's pink along a slanted light, and under the word is its reflection, each half row further into the night. Every
+/// colour is one the themes know, so `/theme` recolours the word.
+#[test]
+fn the_wordmark_is_lit_glass_over_its_reflection_in_colours_the_themes_know() {
+    let (plain, mirrored) = (wordmark(false), wordmark(true));
+    let text = |line: &Line| line.spans.iter().map(|span| span.content.as_ref()).collect::<String>();
+    // The shapes: the same three rows of letters, and the reflection repeats the letters' last row.
+    assert_eq!(plain.iter().map(text).collect::<Vec<_>>(), ["▀▀▀ ▀▀▀ ▀▀▀ ▀ ▀ ▀▀▀ ▀▀▄", "▀▀▀ ▀▀   ▀  ▀▀▀ ▀▀  ▀▀▄", "▀ ▀ ▀▀▀  ▀  ▀ ▀ ▀▀▀ ▀ ▀"]);
+    assert_eq!((mirrored.len(), &mirrored[..3]), (4, &plain[..]), "the reflection is a fourth row under the same word");
+    assert_eq!(text(&mirrored[3]), text(&plain[2]));
+    assert!(mirrored.iter().all(|line| line.width() == usize::from(WORDMARK_COLS)));
+    let style = |line: usize, col: usize| mirrored[line].spans[col].style;
+    let night = |colour: ratatui::style::Color, t: f32| theme::mix(colour, universe::NIGHT, t);
+    // The lit edge over the body, at the first letter and at the last.
+    assert_eq!((style(0, 0).fg, style(0, 0).bg), (Some(universe::BRIGHT_STAR), Some(theme::LAVENDER)));
+    assert_eq!(style(0, 20).fg, Some(theme::mix(universe::BRIGHT_STAR, universe::RING, 0.5 * 20.0 / 22.0)));
+    // The body: lavender where the light comes in, the ring's pink at the last pixel, and a row lower is a step on.
+    assert_eq!(style(2, 22).fg, Some(universe::RING));
+    assert_eq!((style(1, 0).fg, style(1, 0).bg), (Some(theme::mix(theme::LAVENDER, universe::RING, 2.0 / 28.0)), Some(theme::mix(theme::LAVENDER, universe::RING, 4.0 / 28.0))));
+    // The reflection: the night sky's violet, the further half row deeper in the night, and nothing of it brighter
+    // than the dimmest pixel of the word.
+    assert_eq!((style(3, 0).fg, style(3, 0).bg), (Some(night(theme::CALM, 0.45)), Some(night(theme::CALM, 0.75))));
+    let light = |colour: ratatui::style::Color| match colour {
+        ratatui::style::Color::Rgb(r, g, b) => u32::from(r) + u32::from(g) + u32::from(b),
+        _ => 0,
+    };
+    let colours = |lines: &[Line]| lines.iter().flat_map(|line| &line.spans).flat_map(|span| [span.style.fg, span.style.bg]).flatten().collect::<Vec<_>>();
+    let (word, reflection) = (colours(&mirrored[..3]), colours(&mirrored[3..]));
+    assert!(reflection.iter().map(|c| light(*c)).max() < word.iter().map(|c| light(*c)).min(), "{reflection:?}");
+    for colour in word.into_iter().chain(reflection) {
+        assert!(theme::themed(colour), "{colour:?} is a colour no theme knows");
+    }
+}
+
+/// The reflection is drawn on the row of air between the word and the rail's list; the filter is written on that row,
+/// so while there is one the reflection is not drawn. The word itself is on the same rows either way.
+#[test]
+fn the_wordmarks_reflection_gives_its_row_to_the_filter() {
+    let row = |frame: &str, y: usize| frame.lines().nth(y).unwrap().chars().take(25).collect::<String>();
+    let open = rail_run(vec![]);
+    assert_eq!(row(&open, 3), "  ▀ ▀ ▀▀▀  ▀  ▀ ▀ ▀▀▀ ▀ ▀", "{open}");
+    assert_eq!(row(&open, 4), row(&open, 3), "the reflection, under the word: {open}");
+    let filtered = rail_run([vec![press(KeyCode::Char('f'))], chars("codex"), vec![press(KeyCode::Enter)]].concat());
+    assert_eq!(row(&filtered, 3), row(&open, 3), "{filtered}");
+    assert!(row(&filtered, 4).contains("filtro «codex»") && !row(&filtered, 4).contains('▀'), "{filtered}");
+}
+
 /// What a session last said, under the rail (bandeja-riel-orbita S9), breaks between words; a word longer than a row
 /// is cut.
 #[test]

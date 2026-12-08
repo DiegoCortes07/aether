@@ -399,6 +399,13 @@ pub(super) fn contrast_under(name: &str, text: Color, on: Color) -> f64 {
     tests::contrast(tests::under(name, text), tests::under(name, on))
 }
 
+/// `colour` as the theme called `name` draws it, for the tests of a block whose colours must stay in order under every
+/// theme (a fade).
+#[cfg(test)]
+pub(super) fn under(name: &str, colour: Color) -> Color {
+    tests::under(name, colour)
+}
+
 /// Whether the themes know `colour`: one of `SOURCE`, or a mix of two of them (`derived`). What a colour drawn on
 /// purpose must be, so `/theme` recolours it; the tests of a block that picks its own colours check them with this.
 #[cfg(test)]
