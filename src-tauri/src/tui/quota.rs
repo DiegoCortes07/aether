@@ -837,10 +837,11 @@ fn js_round(x: f64) -> f64 {
     (x + 0.5).floor()
 }
 
-type LocalClock = ((i32, u16, u16), u16, u16);
+pub(super) type LocalClock = ((i32, u16, u16), u16, u16);
 
+/// The date, hour and minute of `epoch_ms` on this machine's clock, with the zone's rules of that day.
 #[cfg(unix)]
-fn local_clock(epoch_ms: u64) -> Option<LocalClock> {
+pub(super) fn local_clock(epoch_ms: u64) -> Option<LocalClock> {
     let seconds = libc::time_t::try_from(epoch_ms / 1_000).ok()?;
     let mut local = std::mem::MaybeUninit::<libc::tm>::uninit();
     // SAFETY: the pointers refer to a valid time_t and writable tm storage. Success initializes the tm.
@@ -853,8 +854,9 @@ fn local_clock(epoch_ms: u64) -> Option<LocalClock> {
     Some(((local.tm_year.checked_add(1900)?, (local.tm_mon + 1) as u16, local.tm_mday as u16), local.tm_hour as u16, local.tm_min as u16))
 }
 
+/// The date, hour and minute of `epoch_ms` on this machine's clock, with the zone's rules of that day.
 #[cfg(windows)]
-fn local_clock(epoch_ms: u64) -> Option<LocalClock> {
+pub(super) fn local_clock(epoch_ms: u64) -> Option<LocalClock> {
     #[repr(C)]
     struct FileTime { low: u32, high: u32 }
     #[repr(C)]

@@ -64,7 +64,7 @@ fn luminance(color: Color) -> f64 {
 }
 
 /// WCAG contrast ratio of a text colour on a background.
-fn contrast(text: Color, on: Color) -> f64 {
+pub(super) fn contrast(text: Color, on: Color) -> f64 {
     let (a, b) = (luminance(text), luminance(on));
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
@@ -209,7 +209,7 @@ fn settings_root() -> std::path::PathBuf {
 }
 
 /// `colour` in the palette called `name`.
-fn under(name: &str, colour: Color) -> Color {
+pub(super) fn under(name: &str, colour: Color) -> Color {
     remap_in(find(name).unwrap(), colour, false)
 }
 
@@ -271,6 +271,24 @@ fn every_theme_keeps_the_contrast_rules_of_the_default_one() {
     }
 }
 
+/// The grounds of the chat's cards (a finished task's gold, a question's amber, a danger's ruby): their own accent and
+/// both tones of their words are readable on them in every theme, and gold is a colour of its own in each.
+#[test]
+fn the_words_of_a_card_are_readable_on_its_tint_in_every_theme() {
+    for name in theme_names() {
+        for accent in [GOLD, AMBER, RUBY] {
+            let ground = mix(NIGHT, accent, 0.14);
+            for text in [accent, TEXT, NEUTRAL] {
+                let ratio = contrast(under(name, text), under(name, ground));
+                assert!(ratio >= AA, "{name}: {text:?} on the tint of {accent:?}: {ratio:.2}");
+            }
+        }
+        assert!(contrast(under(name, GOLD), under(name, CANVAS)) >= AA && contrast(under(name, GOLD), under(name, SURFACE)) >= AA, "{name}: gold on the plain grounds");
+        assert_ne!(under(name, GOLD), under(name, AMBER), "{name}: news and a question are told apart");
+    }
+    assert!(luminance(under("claro", GOLD)) < 0.2 && luminance(under("alto-contraste", GOLD)) > 0.7, "recoloured, not kept");
+}
+
 #[test]
 fn the_light_theme_has_a_light_background_and_dark_text() {
     assert!(luminance(under("claro", CANVAS)) > 0.9 && luminance(under("claro", SURFACE)) > 0.85 && luminance(under("claro", NIGHT)) > 0.85);
@@ -292,8 +310,8 @@ fn a_mix_of_two_palette_colours_becomes_the_same_mix_of_theirs_and_any_other_col
     // A code block's label: lavender over the code background, which sits next to the canvas, so the dark end may be
     // either; the colour is that mix's within a few units.
     let near = |a: Color, b: Color| matches!((a, b), (Color::Rgb(r, g, b1), Color::Rgb(x, y, z)) if r.abs_diff(x) <= 8 && g.abs_diff(y) <= 8 && b1.abs_diff(z) <= 8);
-    let label = under("claro", mix(super::super::chat::CODE_BG, LAVENDER, 0.75));
-    assert!(near(label, mix(under("claro", super::super::chat::CODE_BG), under("claro", LAVENDER), 0.75)), "a code block's label: {label:?}");
+    let label = under("claro", mix(super::super::chat::CODE_BG, LAVENDER, 0.85));
+    assert!(near(label, mix(under("claro", super::super::chat::CODE_BG), under("claro", LAVENDER), 0.85)), "a code block's label: {label:?}");
     // The dark colours sit close together: a mix of two of them (the picker's shadow over a bar) may be found between
     // other dark neighbours, but on the light theme it is always light, and on the dark ones always dark.
     let dark: Vec<Color> = SOURCE.iter().copied().filter(|c| luminance(*c) < 0.025).collect();

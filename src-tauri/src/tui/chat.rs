@@ -5,16 +5,20 @@
 //! `Log` and `rows` are pure; `panel` owns the engine, the events and the background turn.
 //!
 //! What an entry is, and how it looks (T18a, T19d; S25, S26; margin of one cell, a blank row between turns, full width).
-//! A user turn is a block on a slightly lighter night colour with the label `❯ tú` and the words under the name. An answer
+//! A user turn is a block on a slightly lighter night colour: `❯`, the words beside it and, at the right of the first row,
+//! the time it was sent (`Sent`). An answer
 //! (`Say` final) starts with a bold lavender `✧` and its body is indented to that mark; the usual Markdown of a model's
 //! answer is drawn, not shown raw (`answer_body`: fenced code as a darker slot, headings, list items, `**bold**` and
-//! `` `code` ``). An intermediate `Say` (not final) is a muted line behind the same mark. A tool is a quiet chip, its
-//! name in neutral text on the pill colour with no glyph, followed by «falló» in ruby only when it failed
-//! (tui-constelacion S6; the event carries no duration and the summary is not shown). A confirmation is a banner
+//! `` `code` ``). While an answer arrives (`SayDelta`) its draft is drawn the same way, with a `▌` after its last word
+//! (`provisional`, `push_cursor`), so what is read does not change when it ends. An intermediate `Say` (not final) keeps
+//! those rows, all of them muted, behind the same mark. A tool call is a row of the turn's trail (`Call`): the fine line
+//! that joins it to the next one, its state (`✓`, `✕` with «falló», `◆` with what it waits for, a spinner while it
+//! runs), its name as a quiet chip, what it acts on and, at the right, how long it took. A confirmation is a banner
 //! behind a `▌` bar, amber for an ordinary one and ruby under one hazard rule for a dangerous one, with how to answer
 //! it; when the engine says its parts apart (chat-prompts-y-estado S1) what will be done, the prompt that will be sent
 //! and the agent's data are blocks of their own, and the question AETHER says next, which repeats the card, is not
-//! drawn (`Log::asked`). Notices and errors have their own colours. The name AETHER is the panel title only (S25): S26's brief
+//! drawn (`Log::asked`). An error is a ruby card whose first line is loud, and says how to send again the message it
+//! belongs to; a notice is quiet words behind a `·`. The name AETHER is the panel title only (S25): S26's brief
 //! names a `✧ AETHER` label per answer, and the mark alone does that job without repeating the word. Events that carry
 //! no conversation (`State`, `OutsideRead`, plain `Engine`) change nothing here; `State` is the panel's. Every span
 //! carries an explicit colour on the night background and the text area is cleared of stars before it is drawn.
@@ -27,9 +31,10 @@
 //! `✧ ◐ Buscando información…  12 s  ·  Ctrl+X para cancelar`, from Enter until the turn ends. Its words are the engine's
 //! state (`phase`: escuchando, pensando, investigando, actuando, hablando), its spinner and seconds are the panel's own
 //! clock (`Panel::animate`, ten frames a second: `motion::FRAME`), and explicit Ctrl+X turns it into «Cancelando…». The state pill beside the figure
-//! says the same phase. Nothing here is asked of the model: no state, no row. While one of the model's tools runs
-//! (`AetherEvent::ToolStart`, terminal-manager S14), a second live row above it says which, «usando <herramienta> …»,
-//! with what it acts on; its spinner turns with the same clock and the row goes when the tool's `Tool` arrives.
+//! says the same phase; with no figure («Riel · Órbita») the live row alone says it. Nothing here is asked of the model: no state, no row. Once
+//! the turn ended in a question, that row says how long it still waits (`waiting_line`). While one of the model's tools runs
+//! (`AetherEvent::ToolStart`, terminal-manager S14), it has the last row of the trail, with what it acts on; its spinner
+//! turns with the same clock and its finished row takes that same place when the tool's `Tool` arrives.
 //!
 //! Scroll. The view is an offset in rows above the newest one (`Panel::scroll_by`, `Panel::scroll`); 0 is pinned to the
 //! bottom, where new content follows. Scrolled up, the view holds still as content arrives and the footer says `↓ N nuevos`.
@@ -90,6 +95,7 @@ mod panel;
 mod constellation;
 mod memory_confirmation;
 mod selector;
+mod table;
 mod welcome;
 pub(super) mod usage_card;
 #[cfg(test)]
@@ -98,7 +104,7 @@ mod tests;
 pub(super) use panel::{Panel, Request, Submit, QUIT_WAIT};
 pub(super) use selector::Pick;
 pub(super) use usage_card::UsageCard;
-use panel::Activity;
+use panel::{Activity, Waiting};
 #[cfg(test)]
 pub(super) use panel::Engine;
 #[cfg(test)]
@@ -150,15 +156,20 @@ const INDENT: usize = 2;
 /// cards wrap at the panel's width, so a wide screen is used whole.
 const READ_MAX: usize = 100;
 const AETHER_MARK: &str = "✧ ";
-const USER_LABEL: &str = "tú";
+/// What heads the user's turn, and the cells the other rows of it hang by.
+const USER_MARK: &str = " ❯ ";
+/// Fewest cells of words beside the time of a turn; with less the time is not drawn.
+const USER_MIN: usize = 24;
 /// What the empty chat says: every session starts without the earlier conversation on screen.
 const EMPTY_HINT: &str = "sesión nueva · pulsa i y pregunta por tus agentes";
 /// The rule above a dangerous confirmation.
 const HAZARD: &str = "▞";
-/// What follows the chip of a tool that failed; one that went well says nothing.
+/// What the row of a tool that failed says; one that went well says nothing.
 const TOOL_FAILED: &str = "falló";
 /// What an open dangerous card says above its selector, before its phrase: its first button sends it, or it is typed.
 const CARD_PHRASE: &str = "pulsa 1 para autorizar, o escribe";
+/// What a question says of itself while it waits: its live row, and a turn that stopped at it.
+const WAITING: &str = "Esperando tu respuesta";
 /// What an expired card says instead of how to answer it.
 const CARD_EXPIRED: &str = "la pregunta venció: no se hizo nada; pídelo otra vez si aún lo quieres";
 /// The head of the queue rows (S14).
@@ -186,9 +197,51 @@ pub(super) enum Card {
     Closed,
 }
 
+/// A message of the user's, and the hour and minute of this machine's clock it was sent at when that is known
+/// (chat-design-proposals, proposal 5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Sent {
+    pub(super) text: String,
+    at: Option<(u16, u16)>,
+}
+
+impl Sent {
+    /// `text` sent at `epoch_ms`; a stored turn without a time has a zero there.
+    pub(super) fn at(text: &str, epoch_ms: u64) -> Self {
+        let at = (epoch_ms > 0).then(|| super::quota::local_clock(epoch_ms)).flatten().map(|(_, hour, minute)| (hour, minute));
+        Self { text: text.to_owned(), at }
+    }
+}
+
+/// A message whose time is not known.
+#[cfg(test)]
+impl From<String> for Sent {
+    fn from(text: String) -> Self {
+        Self { text, at: None }
+    }
+}
+
+#[cfg(test)]
+impl From<&str> for Sent {
+    fn from(text: &str) -> Self {
+        text.to_owned().into()
+    }
+}
+
+#[cfg(test)]
+impl Entry {
+    /// The entry, a message of the user without its time: what a test compares when the clock gave it one.
+    fn untimed(&self) -> Entry {
+        match self {
+            Entry::User(sent) => Entry::User(sent.text.clone().into()),
+            entry => entry.clone(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Entry {
-    User(String),
+    User(Sent),
     Aether { text: String, is_final: bool },
     /// What the answer just before it leaves to the user to choose (`AetherEvent::Options`, chat-decision-selector
     /// S1b): the labels of its buttons, and how they are lit. Drawn as a selector that hugs its answer. Never sent to
@@ -243,12 +296,13 @@ pub(super) fn tool_ui_text(text: &str, cap: usize) -> String {
     head
 }
 
+/// `text` in at most `width` cells, cut with «…» wherever they end: a path or an option keeps as much as fits.
 fn tool_cell_clip(text: &str, width: usize) -> String {
     if width == 0 { return String::new(); }
     if cells(text) <= width { return text.to_owned(); }
-    let head = last::wrap(text, width.saturating_sub(1).max(1)).into_iter().next().unwrap_or_default();
-    if width == 1 || cells(&head) >= width { return "…".into(); }
-    format!("{head}…")
+    let mut used = 1;
+    let head: String = text.chars().take_while(|c| { used += last::cells(*c); used <= width }).collect();
+    format!("{}…", head.trim_end())
 }
 
 #[derive(Debug, Default)]
@@ -264,6 +318,9 @@ pub(super) struct Log {
     /// is not drawn (chat-prompts-y-estado S2). Forgotten once anything else is said or the card is no longer the
     /// newest entry.
     asked: Option<String>,
+    /// The newest error is of the last message the user sent, so it says that `/retry` sends it again. Forgotten with the
+    /// next message or error.
+    resend: bool,
     /// The rows of the entries as the last frames laid them out (`Laid`).
     laid: RefCell<Laid>,
 }
@@ -286,10 +343,25 @@ struct Laid {
     kept: usize,
 }
 
+/// What the rows of an entry depend on besides the entry itself and the width: where it stands in the conversation and
+/// what the log knows about it. Part of what a `Slot` answers for, so it only holds what changes with the conversation,
+/// never with the clock.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Place {
+    /// How a confirmation is answered.
+    card: Card,
+    /// The answer that is arriving now (`Log::draft`), not a step that already closed.
+    draft: bool,
+    /// The error whose message `/retry` sends again (`Log::resend`).
+    resend: bool,
+    /// A tool call followed by another one: the line of their trail goes on under it.
+    joined: bool,
+}
+
 #[derive(Debug)]
 struct Slot {
     entry: Entry,
-    card: Card,
+    place: Place,
     lines: Vec<Line<'static>>,
     hits: Vec<selector::Hit>,
     seen: u64,
@@ -301,7 +373,7 @@ impl Laid {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         std::mem::discriminant(entry).hash(&mut hasher);
         match entry {
-            Entry::User(text) | Entry::Notice(text) | Entry::Error(text) | Entry::Diff(text) | Entry::Aether { text, .. } => text.hash(&mut hasher),
+            Entry::User(Sent { text, .. }) | Entry::Notice(text) | Entry::Error(text) | Entry::Diff(text) | Entry::Aether { text, .. } => text.hash(&mut hasher),
             Entry::Tool { tool, summary, duration_ms, times, .. } => (tool, summary, duration_ms, times).hash(&mut hasher),
             Entry::Output { title, body } => (title, body).hash(&mut hasher),
             Entry::Integrator { id, body, .. } => (id, body).hash(&mut hasher),
@@ -314,21 +386,21 @@ impl Laid {
         hasher.finish()
     }
 
-    /// `entry_lines`, laid out once for an entry, a width and a card.
-    fn lines(&mut self, entry: &Entry, width: usize, card: Card, hits: &mut Vec<selector::Hit>) -> Vec<Line<'static>> {
+    /// `entry_lines`, laid out once for an entry, a width and a place.
+    fn lines(&mut self, entry: &Entry, width: usize, place: Place, hits: &mut Vec<selector::Hit>) -> Vec<Line<'static>> {
         if self.width != width {
             self.slots.clear();
             self.kept = 0;
             self.width = width;
         }
         let (pass, key) = (self.pass, Self::key(entry));
-        if let Some(slot) = self.slots.get_mut(&key).and_then(|slots| slots.iter_mut().find(|slot| slot.card == card && slot.entry == *entry)) {
+        if let Some(slot) = self.slots.get_mut(&key).and_then(|slots| slots.iter_mut().find(|slot| slot.place == place && slot.entry == *entry)) {
             slot.seen = pass;
             hits.extend_from_slice(&slot.hits);
             return slot.lines.clone();
         }
         let mut own = Vec::new();
-        let lines = entry_lines(entry, width, card, &mut own);
+        let lines = entry_lines(entry, width, place, &mut own);
         hits.extend_from_slice(&own);
         // The whole walks keep this within the log (`sweep`); should none come while the log changes, it starts again
         // rather than grow.
@@ -336,7 +408,7 @@ impl Laid {
             self.slots.clear();
             self.kept = 0;
         }
-        self.slots.entry(key).or_default().push(Slot { entry: entry.clone(), card, lines: lines.clone(), hits: own, seen: pass });
+        self.slots.entry(key).or_default().push(Slot { entry: entry.clone(), place, lines: lines.clone(), hits: own, seen: pass });
         self.kept += 1;
         lines
     }
@@ -388,13 +460,18 @@ impl Log {
     pub(super) fn show_history(&mut self, turns: &[AetherTurn]) {
         self.clear();
         for t in turns {
-            self.push(if t.role == "user" { Entry::User(t.text.clone()) } else { Entry::Aether { text: t.text.clone(), is_final: true } });
+            self.push(if t.role == "user" { Entry::User(Sent::at(&t.text, t.ts)) } else { Entry::Aether { text: t.text.clone(), is_final: true } });
         }
     }
 
     #[cfg(test)]
     pub(super) fn entries(&self) -> impl Iterator<Item = &Entry> {
         self.entries.iter()
+    }
+
+    /// Whether the newest entry is a tool call: the one in course goes on with its trail.
+    fn ends_in_tool(&self) -> bool {
+        matches!(self.entries.back(), Some(Entry::Tool { .. }))
     }
 
     /// How many entries were ever pushed.
@@ -465,7 +542,7 @@ impl Log {
     /// on screen (cleared, or older than what the log keeps): nothing is dropped then.
     pub(super) fn drop_exchange(&mut self, user: &str) -> bool {
         let user = last::sanitize_bounded(user, last::MAX_CHARS);
-        let Some(at) = self.entries.iter().rposition(|e| matches!(e, Entry::User(t) if *t == user)) else { return false };
+        let Some(at) = self.entries.iter().rposition(|e| matches!(e, Entry::User(sent) if sent.text == user)) else { return false };
         let tail: Vec<Entry> = self.entries.drain(at..).skip(1).filter(|e| matches!(e, Entry::Output { .. } | Entry::Usage(_))).collect();
         self.entries.extend(tail);
         self.draft = None;
@@ -477,6 +554,13 @@ impl Log {
     pub(super) fn clear(&mut self) {
         self.entries.clear();
         self.draft = None;
+        self.resend = false;
+    }
+
+    /// The error of the last message the user sent: it says how to send it again.
+    pub(super) fn push_resendable(&mut self, why: String) {
+        self.push(Entry::Error(why));
+        self.resend = true;
     }
 
     /// Appends `entry` with its text sanitized, dropping the oldest beyond `MAX_ENTRIES`.
@@ -485,9 +569,10 @@ impl Log {
     }
 
     fn push_bounded(&mut self, entry: Entry, max_chars: usize) {
+        if matches!(entry, Entry::User(_) | Entry::Error(_)) { self.resend = false; }
         let clean = |s: String| last::sanitize_bounded(&s, max_chars);
         let entry = match entry {
-            Entry::User(t) => Entry::User(last::sanitize_head(&t, max_chars)),
+            Entry::User(sent) => Entry::User(Sent { text: last::sanitize_head(&sent.text, max_chars), at: sent.at }),
             Entry::Aether { text, is_final: true } => Entry::Aether { text: last::sanitize_reply(&say_text(&text)), is_final: true },
             Entry::Aether { text, is_final: false } => Entry::Aether { text: clean(say_text(&text)), is_final: false },
             Entry::Tool { tool, ok, waiting, summary, detail, duration_ms, expanded, times } => Entry::Tool {
@@ -844,42 +929,90 @@ fn cells(text: &str) -> usize {
     Line::from(text).width()
 }
 
-/// `text` as rows of the user's block: the `❯ tú` label, then the words under the name, every row padded to `inner`
-/// columns on the lighter background.
-fn user_lines(text: &str, inner: usize) -> Vec<Line<'static>> {
+/// `sent` as rows of the user's block: `❯` and the words beside it, the other rows hanging under the first one, and the
+/// time at the right of the first; every row padded to `inner` columns on the lighter background. No row of words
+/// reaches the column of the time, so it stands alone; where that leaves too little for them there is no time.
+fn user_lines(sent: &Sent, inner: usize) -> Vec<Line<'static>> {
     let block = base().bg(USER_BG);
-    let pad = |used: usize| Span::styled(" ".repeat(inner.saturating_sub(used)), block);
-    let label = vec![
-        margin(),
-        Span::styled(" ❯ ", block.fg(theme::CYAN).add_modifier(Modifier::BOLD)),
-        Span::styled(USER_LABEL, block.add_modifier(Modifier::BOLD)),
-        pad(3 + cells(USER_LABEL)),
-    ];
-    let mut lines = vec![Line::from(label)];
-    for logical in text.split('\n').filter(|_| !text.is_empty()) {
-        let logical = Line::from(Span::styled(logical, block));
-        for (_, row) in super::layout::wrap_editable(&logical, inner.saturating_sub(4).max(1)) {
-            let used = 3 + row.width();
-            let mut spans = vec![margin(), Span::styled("   ", block)];
-            spans.extend(row.spans);
-            spans.push(pad(used));
-            lines.push(Line::from(spans));
-        }
+    let (lead, room) = (cells(USER_MARK), inner.saturating_sub(cells(USER_MARK) + 1).max(1));
+    let time = sent.at.map(|(hour, minute)| format!("  {hour:02}:{minute:02}")).filter(|time| room >= USER_MIN + cells(time)).unwrap_or_default();
+    let words = sent.text.split('\n').flat_map(|logical| super::layout::wrap_editable(&Line::from(Span::styled(logical, block)), room - cells(&time)));
+    words.enumerate().map(|(n, (_, row))| {
+        let first = n == 0;
+        let mark = if first { Span::styled(USER_MARK, block.fg(theme::CYAN).add_modifier(Modifier::BOLD)) } else { Span::styled(" ".repeat(lead), block) };
+        // With the blank cell the block ends in.
+        let right = if first && !time.is_empty() { format!("{time} ") } else { String::new() };
+        let pad = inner.saturating_sub(lead + row.width() + cells(&right));
+        let mut spans = vec![margin(), mark];
+        spans.extend(row.spans);
+        spans.push(Span::styled(" ".repeat(pad), block));
+        if !right.is_empty() { spans.push(Span::styled(right, block.fg(theme::NEUTRAL))); }
+        Line::from(spans)
+    }).collect()
+}
+
+/// `lines` (the Markdown of a message) with AETHER's mark on the first row, in the place of its indent: both are
+/// `INDENT` cells. The name itself stays in the panel title alone: S25 asked that it never appear twice, so the answers
+/// carry the mark, not the word.
+fn headed(mut lines: Vec<Line<'static>>, style: Style) -> Vec<Line<'static>> {
+    let mark = Span::styled(AETHER_MARK, style);
+    match lines.first_mut() {
+        Some(first) if first.spans.len() > 1 => first.spans[1] = mark,
+        Some(first) => first.spans.push(mark),
+        None => lines.push(Line::from(vec![margin(), mark])),
     }
     lines
 }
 
-/// `text` wrapped under a hanging `mark`: the mark on the first row, the next rows indented to its width only.
-fn marked(mark: &'static str, mark_style: Style, text_style: Style, text: &str, inner: usize) -> Vec<Line<'static>> {
-    let indent = cells(mark);
-    last::wrap(text, inner.saturating_sub(indent).max(1))
-        .into_iter()
-        .enumerate()
-        .map(|(i, row)| {
-            let head = if i == 0 { Span::styled(mark, mark_style) } else { Span::styled(" ".repeat(indent), base()) };
-            Line::from(vec![margin(), head, Span::styled(row, text_style)])
-        })
-        .collect()
+/// The text of an answer that is still arriving, as it is drawn: what `text` will most likely be once its last line is
+/// whole. Only that line changes, and only outside a block of code: an open `` ` `` or `**` is closed, half of a `**` waits
+/// for its other half, and a line that is nothing but marks so far (`#`, `- `, `**`, ` `` `) waits for its words, so no mark
+/// flashes on screen before it means something.
+fn provisional(text: &str) -> std::borrow::Cow<'_, str> {
+    let start = text.rfind('\n').map_or(0, |at| at + 1);
+    let last = &text[start..];
+    let words = last.trim();
+    if text[..start].lines().filter(|line| line.trim_start().starts_with("```")).count() % 2 == 1 {
+        // In a block of code every mark is code, but for the first backticks of the fence that closes it.
+        return if matches!(words, "`" | "``") { text[..start - 1].into() } else { text.into() };
+    }
+    if words.starts_with("```") { return text.into(); }
+    // A row of a table waits until it is whole, and its titles until the line under them says they are ones: until then
+    // a table is not told from prose with bars in it.
+    let bar = |line: &str| line.trim_start().starts_with('|');
+    if bar(last) || words.is_empty() {
+        let mut above = text[..start].lines().rev().take_while(|line| bar(line));
+        if let (Some(titles), None) = (above.next(), above.next()) {
+            let from = text[..start].trim_end_matches('\n').len() - titles.len();
+            if start - from == titles.len() + 1 { return text[..from].into(); }
+        }
+        return text[..start].into();
+    }
+    if words.chars().all(|c| "*_-+#>` ".contains(c)) { return text[..start].into(); }
+    let half = last.chars().rev().take_while(|c| *c == '*').count() % 2;
+    let mut shown = text[..text.len() - half].to_owned();
+    for mark in ["`", "**"] {
+        if shown[start..].matches(mark).count() % 2 == 1 { shown.push_str(mark); }
+    }
+    shown.into()
+}
+
+/// What marks the end of an answer that is still arriving.
+const CURSOR: &str = "▌";
+
+/// The cursor after the last cell of `lines`: in the padding of a block of code, which keeps its width, or after the
+/// words of a row of prose. A row of prose as wide as the panel lends it the cell of its right margin.
+fn push_cursor(lines: &mut [Line<'static>]) {
+    let Some(last) = lines.last_mut() else { return };
+    let slot = last.spans.last().filter(|span| span.style.bg == Some(CODE_BG) && !span.content.is_empty() && span.content.trim().is_empty()).cloned();
+    if let Some(padding) = slot {
+        last.spans.pop();
+        last.spans.push(Span::styled(CURSOR, padding.style.fg(LAVENDER)));
+        last.spans.push(Span::styled(" ".repeat(padding.content.len() - 1), padding.style));
+        return;
+    }
+    if last.spans.len() == 1 { last.spans.push(Span::styled(" ".repeat(INDENT), base())); }
+    last.spans.push(Span::styled(CURSOR, base().fg(LAVENDER)));
 }
 
 /// Which inline marks of a paragraph are open at the end of a row, carried to its next row.
@@ -887,6 +1020,11 @@ fn marked(mark: &'static str, mark_style: Style, text_style: Style, text: &str, 
 struct Marks {
     bold: bool,
     code: bool,
+}
+
+/// The marks a paragraph holds an even number of: the ones that are read as marks (`inline`).
+fn pairs_of(words: &str) -> Marks {
+    Marks { bold: words.matches("**").count() % 2 == 0, code: words.matches('`').count() % 2 == 0 }
 }
 
 /// One wrapped row of prose as spans: `**bold**` wears `strong` (bold gold in prose; a heading passes its own style, so
@@ -971,10 +1109,61 @@ fn code_colours(line: &str, plain: Style, keywords: bool) -> Vec<Style> {
     styles
 }
 
+/// The first row of a fenced block that names its language: the name at the left and, once the block is whole, how many
+/// lines it has at the right (chat-design-proposals, proposal 7). Neither is ever cut into two rows.
+fn code_head(language: &str, lines: Option<usize>, room: usize, plain: Style, paper: Paper) -> Line<'static> {
+    let language = tool_cell_clip(language, room);
+    let count = match lines { Some(1) => "1 línea".to_owned(), Some(n) => format!("{n} líneas"), None => String::new() };
+    let count = if cells(&language) + 2 + cells(&count) <= room { count } else { String::new() };
+    let pad = room - cells(&language) - cells(&count);
+    let mut spans = paper.lead();
+    spans.extend([
+        Span::styled("▎", Style::new().fg(theme::mix(paper.ground, LAVENDER, 0.5)).bg(CODE_BG)), Span::styled(" ", plain),
+        Span::styled(language, code_label()), Span::styled(" ".repeat(pad), plain), Span::styled(count, plain.fg(MUTED)), Span::styled(" ", plain),
+    ]);
+    Line::from(spans)
+}
+
+/// How a fenced block says its language; no other words wear it.
+fn code_label() -> Style {
+    Style::new().fg(theme::mix(CODE_BG, LAVENDER, 0.85)).bg(CODE_BG).add_modifier(Modifier::BOLD)
+}
+
+/// What the header of the last block of the newest answer reminds of (`Newest::code`), and what is between it and the
+/// count of lines.
+const COPY_CODE: &str = "/copy código";
+const COPY_GAP: &str = "  ·  ";
+
+/// The reminder written over the blanks of `line`, the header of a block of code, when they are enough. Only on the rows
+/// of a frame, never on the kept ones: a newer answer takes it away from this one, and rows already read do not change.
+fn remind_copy(line: &mut Line<'static>) {
+    let Some(at) = line.spans.iter().position(|span| span.style == code_label()) else { return };
+    let Some(blank) = line.spans.get(at + 1).filter(|span| span.content.trim().is_empty()).cloned() else { return };
+    let Some(free) = blank.width().checked_sub(cells(COPY_CODE) + cells(COPY_GAP)).filter(|free| *free >= 2) else { return };
+    let quiet = blank.style.fg(MUTED);
+    line.spans.splice(at + 1..=at + 1, [Span::styled(" ".repeat(free), blank.style), Span::styled(COPY_CODE, quiet), Span::styled(COPY_GAP, quiet)]);
+}
+
+/// Whether `/copy código` takes a block of `text` that has a header to say it on: the last one, with a language and
+/// closed, and the one the command itself finds.
+fn copies_named_code(text: &str) -> bool {
+    let (mut open, mut last): (Option<(bool, usize)>, Option<(bool, usize)>) = (None, None);
+    for (n, line) in text.split('\n').enumerate() {
+        let Some(language) = line.trim_start().strip_prefix("```") else { continue };
+        match open.take() {
+            Some((named, from)) => last = Some((named, n - from - 1)),
+            None => open = Some((!language.trim().is_empty(), n)),
+        }
+    }
+    open.is_none() && matches!(last, Some((true, lines)) if super::commands::conversation::last_code_block(text).is_some_and(|code| code.split('\n').count() == lines))
+}
+
 /// The rows of one code line: cut every `room` cells (never re-flowed, its indentation kept), each behind the block's
-/// bar and padded to the block's width in `plain`. `colours` is one style per character (`code_colours`).
+/// bar and padded to the block's width in `plain`. A row that goes on with the line before it has `↳` in the place of
+/// the bar, so a cut is told from a line break. `colours` is one style per character (`code_colours`).
 fn code_rows(line: &str, colours: &[Style], room: usize, plain: Style, paper: Paper, out: &mut Vec<Line<'static>>) {
     let bar = Span::styled("▎", Style::new().fg(theme::mix(paper.ground, LAVENDER, 0.5)).bg(CODE_BG));
+    let cut = Span::styled("↳", Style::new().fg(theme::mix(paper.ground, LAVENDER, 0.75)).bg(CODE_BG));
     // Each row is its runs of one colour, so a string or a comment cut by the edge keeps its colour on the next row.
     let mut rows: Vec<Vec<(String, Style)>> = vec![Vec::new()];
     let mut used = 0;
@@ -991,10 +1180,10 @@ fn code_rows(line: &str, colours: &[Style], room: usize, plain: Style, paper: Pa
         }
         used += w;
     }
-    for row in rows {
+    for (n, row) in rows.into_iter().enumerate() {
         let pad = room.saturating_sub(row.iter().map(|(text, _)| cells(text)).sum());
         let mut spans = paper.lead();
-        spans.extend([bar.clone(), Span::styled(" ", plain)]);
+        spans.extend([if n == 0 { bar.clone() } else { cut.clone() }, Span::styled(" ", plain)]);
         spans.extend(row.into_iter().map(|(text, style)| Span::styled(text, style)));
         spans.push(Span::styled(" ".repeat(pad + 1), plain));
         out.push(Line::from(spans));
@@ -1012,8 +1201,10 @@ fn numbered(body: &str) -> Option<(&str, &str)> {
 /// The body of a final answer (S26): prose wrapped to a readable width and indented, with the common Markdown of a
 /// model's answer drawn in colour instead of shown raw.
 ///
-/// - A fenced block (```) is a darker slot with a bar, its language on the first row and its lines never re-flowed;
-///   strings, numbers and comments are coloured, and keywords too when the fence names a language (`code_colours`).
+/// - A fenced block (```) is a darker slot with a bar, its language and how many lines it has on the first row and its
+///   lines never re-flowed (`↳` where one is cut by the width); strings, numbers and comments are coloured, and keywords
+///   too when the fence names a language (`code_colours`).
+/// - A table has its columns lined up, or is one record per row when they do not fit (`table`).
 /// - `#` headings are bold in the colour of their level (`level_colour`: lavender, cyan, emerald).
 /// - `-`, `*` and `+` items get a `•` in the colour of their depth and a hanging indent; `1.` / `1)` items keep their
 ///   number, in bold cyan.
@@ -1029,8 +1220,9 @@ fn answer_body(text: &str, inner: usize) -> Vec<Line<'static>> {
     lines
 }
 
-/// Visually recedes the provenance footer (`### Fuentes consultadas (este turno)`) into a faint footnote so it never
-/// competes with AETHER's actual answer while keeping every source identifier intact for reading, copy and export.
+/// Visually recedes the provenance footer (`### Fuentes consultadas (este turno)`) into a muted footnote, with no bold
+/// and no colour of its own, so it never competes with AETHER's actual answer while keeping every source identifier
+/// intact for reading, copy and export. Muted and not `theme::FAINT`: these are words, and faint is for rules.
 fn mute_sources_footer(lines: &mut [Line<'static>]) {
     let Some(start) = lines.iter().position(|line| {
         let plain: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
@@ -1038,7 +1230,7 @@ fn mute_sources_footer(lines: &mut [Line<'static>]) {
     }) else {
         return;
     };
-    let quiet = base().fg(theme::FAINT);
+    let quiet = base().fg(MUTED);
     for line in &mut lines[start..] {
         for span in &mut line.spans {
             span.style = quiet;
@@ -1056,7 +1248,8 @@ fn accent_prose(lines: &mut [Line<'static>]) {
         let plain: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
         if plain.trim().to_ascii_lowercase().starts_with("fuentes consultadas") { break; }
         // Conservatively leave technical rows alone, including wrapped URLs and identifiers.
-        if plain.contains("://") || plain.contains(['/', '_', '=', '@', '{', '}']) { continue; }
+        // The columns of a table are told from prose by the blanks between them.
+        if plain.contains("://") || plain.contains(['/', '_', '=', '@', '{', '}']) || plain.trim().contains("   ") { continue; }
         let mut out = Vec::new();
         for span in std::mem::take(&mut line.spans) {
             if span.style != base() || painted >= 4 {
@@ -1095,11 +1288,19 @@ pub(super) fn markdown(text: &str, inner: usize, paper: Paper) -> Vec<Line<'stat
     let code_room = inner.saturating_sub(paper.indent + 3).max(1);
     let code = Style::new().fg(CODE).bg(CODE_BG);
     let base = || paper.base();
-    let pairs_of = |words: &str| Marks { bold: words.matches("**").count() % 2 == 0, code: words.matches('`').count() % 2 == 0 };
     let mut out = Vec::new();
     // `Some(keywords)` inside a fenced block.
     let mut fenced: Option<bool> = None;
-    for line in text.split('\n') {
+    let all: Vec<&str> = text.split('\n').collect();
+    let fence = |line: &str| line.trim_start().starts_with("```");
+    let mut at = 0;
+    while let Some(line) = all.get(at).copied() {
+        if let Some((table, taken)) = (fenced.is_none() && !fence(line)).then(|| table::read(&all[at..])).flatten() {
+            out.extend(table.rows(room, paper));
+            at += taken;
+            continue;
+        }
+        at += 1;
         if let Some(language) = line.trim_start().strip_prefix("```") {
             let language = language.trim();
             fenced = match fenced {
@@ -1107,8 +1308,8 @@ pub(super) fn markdown(text: &str, inner: usize, paper: Paper) -> Vec<Line<'stat
                 None => Some(!language.is_empty() && !NOT_CODE.contains(&language.to_ascii_lowercase().as_str())),
             };
             if fenced.is_some() && !language.is_empty() {
-                let label = code.fg(theme::mix(CODE_BG, LAVENDER, 0.75)).add_modifier(Modifier::BOLD);
-                code_rows(language, &vec![label; language.chars().count()], code_room, code, paper, &mut out);
+                // How many lines it has is known once its closing fence is here.
+                out.push(code_head(language, all[at..].iter().position(|line| fence(line)), code_room, code, paper));
             }
             continue;
         }
@@ -1182,18 +1383,26 @@ pub(super) fn markdown(text: &str, inner: usize, paper: Paper) -> Vec<Line<'stat
 /// one paragraph: what will be done as plain words, the prompt that will be sent on a surface of its own behind a
 /// lavender bar and under who receives it, the agent's data as quoted rows under what they are; a blank row sets each
 /// quoted block apart.
+///
+/// A blank row sets the title apart from what will be done. A card that no longer waits recedes: a weaker bar and tint
+/// and its words in the neutral tone, with the button it was answered with still lit; one that expired swaps the waiting
+/// glyph for `○`. How long an open one still waits is not here but in the live row (`waiting_line`): rows that changed
+/// every second would be laid out again and would break a selection.
 fn confirm_lines(title: &str, what: &str, danger: &[String], parts: &[ConfirmPart], inner: usize, card: Card, answered: Option<usize>, hits: &mut Vec<selector::Hit>) -> Vec<Line<'static>> {
     let accent = if danger.is_empty() { theme::AMBER } else { theme::RUBY };
-    let bg = theme::mix(NIGHT, accent, 0.14);
-    let on = Style::new().fg(TEXT).bg(bg);
+    let over = matches!(card, Card::Closed | Card::Expired);
+    let bg = theme::mix(NIGHT, accent, if over { 0.07 } else { 0.14 });
+    let on = Style::new().fg(if over { theme::NEUTRAL } else { TEXT }).bg(bg);
+    let loud = on.fg(if over { theme::NEUTRAL } else { accent }).add_modifier(Modifier::BOLD);
     let room = inner.saturating_sub(3).max(1);
-    let mut rows: Vec<Vec<Span<'static>>> = vec![vec![Span::styled(format!("⚠ {title}"), on.fg(accent).add_modifier(Modifier::BOLD))]];
+    let glyph = if card == Card::Expired { "○" } else { "◆" };
+    let mut rows: Vec<Vec<Span<'static>>> = vec![vec![Span::styled(format!("{glyph} {title}"), loud)], Vec::new()];
     if parts.is_empty() {
         rows.extend(last::wrap(what, room).into_iter().map(|l| vec![Span::styled(l, on)]));
     } else {
         rows.extend(part_rows(parts, room, on));
     }
-    rows.extend(danger.iter().flat_map(|d| last::wrap(&format!("peligro: {d}"), room)).map(|l| vec![Span::styled(l, on.fg(theme::RUBY).add_modifier(Modifier::BOLD))]));
+    rows.extend(danger.iter().flat_map(|d| last::wrap(&format!("peligro: {d}"), room)).map(|l| vec![Span::styled(l, loud)]));
     let answer = match (card, danger.is_empty()) {
         (Card::Ask, true) => Some("responde «sí» o «no»".to_owned()),
         (Card::Ask, false) => Some(format!("escribe exactamente {MAX_PHRASE} o «no»")),
@@ -1205,7 +1414,7 @@ fn confirm_lines(title: &str, what: &str, danger: &[String], parts: &[ConfirmPar
         (Card::Closed, _) => None,
     };
     if card == Card::Expired {
-        rows.extend(last::wrap(CARD_EXPIRED, room).into_iter().map(|l| vec![Span::styled(l, on.fg(MUTED).add_modifier(Modifier::ITALIC))]));
+        rows.extend(last::wrap(CARD_EXPIRED, room).into_iter().map(|l| vec![Span::styled(l, on.fg(theme::NEUTRAL).add_modifier(Modifier::ITALIC))]));
     }
     for row in answer.iter().flat_map(|answer| last::wrap(answer, room)) {
         let bold = on.add_modifier(Modifier::BOLD);
@@ -1233,19 +1442,53 @@ fn confirm_lines(title: &str, what: &str, danger: &[String], parts: &[ConfirmPar
         }
         rows.extend(drawn.rows);
     }
-    let bar = Span::styled("▌ ", Style::new().fg(accent).bg(bg));
+    let bar = Span::styled("▌ ", Style::new().fg(if over { theme::mix(NIGHT, accent, 0.45) } else { accent }).bg(bg));
     let mut lines = Vec::new();
     if !danger.is_empty() {
-        lines.push(Line::from(vec![margin(), Span::styled(HAZARD.repeat(inner), Style::new().fg(theme::mix(NIGHT, accent, 0.7)).bg(bg))]));
+        lines.push(Line::from(vec![margin(), Span::styled(HAZARD.repeat(inner), Style::new().fg(theme::mix(NIGHT, accent, if over { 0.35 } else { 0.7 })).bg(bg))]));
     }
-    for row in rows {
-        let used: usize = 2 + row.iter().map(Span::width).sum::<usize>();
+    lines.extend(barred(rows, bar, on, inner));
+    lines
+}
+
+/// The rows of a card: each behind `bar` and padded in `on` to `inner` cells, so the card is one block.
+fn barred(rows: Vec<Vec<Span<'static>>>, bar: Span<'static>, on: Style, inner: usize) -> impl Iterator<Item = Line<'static>> {
+    rows.into_iter().map(move |row| {
+        let used: usize = bar.width() + row.iter().map(Span::width).sum::<usize>();
         let mut spans = vec![margin(), bar.clone()];
         spans.extend(row);
         spans.push(Span::styled(" ".repeat(inner.saturating_sub(used)), on));
-        lines.push(Line::from(spans));
+        Line::from(spans)
+    })
+}
+
+/// How an error says the message it belongs to is sent again: the command, then the words after it.
+const RETRY_COMMAND: &str = "/retry";
+const RETRY_WORDS: &str = " lo envía otra vez";
+
+/// An error: a card behind a ruby bar, its first line loud and the rest of it plain words under that line
+/// (chat-design-proposals, proposal 9). With `resend`, its last row says which command sends the message again; nothing
+/// ever sends it by itself. Its tint is the quiet one, so it is not taken for a dangerous question.
+fn error_lines(text: &str, inner: usize, resend: bool) -> Vec<Line<'static>> {
+    let on = Style::new().fg(TEXT).bg(theme::mix(NIGHT, theme::RUBY, 0.07));
+    let loud = on.fg(theme::RUBY).add_modifier(Modifier::BOLD);
+    let room = inner.saturating_sub(2 + INDENT + 1).max(1);
+    let (first, rest) = text.split_once('\n').unwrap_or((text, ""));
+    let mut rows: Vec<Vec<Span<'static>>> = last::wrap(first, room).into_iter().enumerate()
+        .map(|(i, row)| vec![Span::styled(format!("{}{row}", if i == 0 { "✕ " } else { "  " }), loud)]).collect();
+    if rows.is_empty() { rows.push(vec![Span::styled("✕", loud)]); }
+    rows.extend(last::wrap(rest, room).into_iter().map(|row| vec![Span::styled(format!("  {row}"), on)]));
+    if resend && cells(RETRY_COMMAND) + cells(RETRY_WORDS) <= room {
+        rows.push(vec![Span::styled("  ", on), Span::styled(RETRY_COMMAND, on.fg(theme::CYAN)), Span::styled(RETRY_WORDS, on.fg(theme::NEUTRAL))]);
     }
-    lines
+    barred(rows, Span::styled("▌ ", on.fg(theme::RUBY)), on, inner).collect()
+}
+
+/// A notice: quiet words hanging behind a `·`, so it does not read as loose prose.
+fn notice_lines(text: &str, inner: usize) -> Vec<Line<'static>> {
+    let quiet = base().fg(MUTED);
+    last::wrap(text, inner.saturating_sub(INDENT).max(1)).into_iter().enumerate()
+        .map(|(i, row)| Line::from(vec![margin(), Span::styled(if i == 0 { "· " } else { "  " }, quiet), Span::styled(row, quiet)])).collect()
 }
 
 /// The parts of a card as rows `room` cells wide, on the card's own style `on` (an empty row is a blank one). An action
@@ -1283,7 +1526,8 @@ fn part_rows(parts: &[ConfirmPart], room: usize, on: Style) -> Vec<Vec<Span<'sta
         }
         let (bar, label, ink) = match part.kind {
             PartKind::Prompt => (Span::styled("▎ ", on.fg(LAVENDER).bg(PROMPT_BG)), on.fg(LAVENDER), on.bg(PROMPT_BG)),
-            _ => (Span::styled("│ ", on.fg(theme::FAINT)), on.fg(MUTED), on.fg(theme::NEUTRAL)),
+            // The muted grey falls under AA on a card's tint, so what is secondary here is the neutral one.
+            _ => (Span::styled("│ ", on.fg(theme::FAINT)), on.fg(theme::NEUTRAL), on.fg(theme::NEUTRAL)),
         };
         // One blank row before the block and one after it; two blocks in a row share theirs.
         if rows.last().is_some_and(|row| !row.is_empty()) { rows.push(Vec::new()); }
@@ -1305,26 +1549,19 @@ fn part_rows(parts: &[ConfirmPart], room: usize, on: Style) -> Vec<Vec<Span<'sta
 /// not a finished task, so the card is amber, has no check and says «sin cambios».
 fn done_lines(who: &str, project: &str, unchanged: Option<&str>, inner: usize) -> Vec<Line<'static>> {
     let accent = if unchanged.is_some() { theme::AMBER } else { theme::GOLD };
-    let bg = theme::mix(NIGHT, accent, 0.14);
+    let bg = theme::mix(NIGHT, accent, DONE_TINT);
     let on = Style::new().fg(TEXT).bg(bg);
     let room = inner.saturating_sub(3).max(1);
-    let head = match unchanged { Some(_) => format!("○ {who} cerró su turno sin cambios"), None => format!("✔ {who} terminó su tarea") };
+    let head = match unchanged { Some(_) => format!("○ {who} cerró su turno sin cambios"), None => format!("✓ {who} terminó su tarea") };
     let mut rows: Vec<Vec<Span<'static>>> = last::wrap(&head, room).into_iter().map(|l| vec![Span::styled(l, on.fg(accent).add_modifier(Modifier::BOLD))]).collect();
     if !project.is_empty() {
-        rows.extend(last::wrap(&format!("proyecto {project}"), room).into_iter().map(|l| vec![Span::styled(l, on.fg(MUTED))]));
+        rows.extend(last::wrap(&format!("proyecto {project}"), room).into_iter().map(|l| vec![Span::styled(l, on.fg(theme::NEUTRAL))]));
     }
     if let Some(base) = unchanged {
         let detail = format!("la misión sigue en {base}: sin commits ni diff, nada que revisar ni integrar");
-        rows.extend(last::wrap(&detail, room).into_iter().map(|l| vec![Span::styled(l, on.fg(MUTED))]));
+        rows.extend(last::wrap(&detail, room).into_iter().map(|l| vec![Span::styled(l, on.fg(theme::NEUTRAL))]));
     }
-    let bar = Span::styled("▌ ", Style::new().fg(accent).bg(bg));
-    rows.into_iter().map(|row| {
-        let used: usize = 2 + row.iter().map(Span::width).sum::<usize>();
-        let mut spans = vec![margin(), bar.clone()];
-        spans.extend(row);
-        spans.push(Span::styled(" ".repeat(inner.saturating_sub(used)), on));
-        Line::from(spans)
-    }).collect()
+    barred(rows, Span::styled("▌ ", on.fg(accent)), on, inner).collect()
 }
 
 /// What the card of a launch choice is called on its upper edge, and what its lower edge says is still to do.
@@ -1410,27 +1647,122 @@ fn paused_lines(who: &str, project: &str, what: &str, inner: usize) -> Vec<Line<
     }).collect()
 }
 
-/// The lines of one entry for `width` columns (margin included); `card` says how a confirmation is answered. An entry
-/// whose selector is open adds the cells of its buttons to `hits`, in its own rows and columns.
-fn entry_lines(entry: &Entry, width: usize, card: Card, hits: &mut Vec<selector::Hit>) -> Vec<Line<'static>> {
+/// The line that joins the calls of a trail (chat-design-proposals, proposal 6), on the row of a call that is not the
+/// last one and on that of the last one; and on the rows of an open detail, under a call of each kind.
+const TRAIL_ON: &str = "├ ";
+const TRAIL_END: &str = "╰ ";
+const TRAIL_PAST: &str = "│ ";
+const TRAIL_OVER: &str = "  ";
+/// Cells of the name's chip: the arguments of a trail start at the same column. A longer name takes what it needs.
+const TOOL_COLUMN: usize = 18;
+/// Narrowest row that keeps that column, and the fewest cells an argument is worth drawing in.
+const TOOL_COLUMN_MIN: usize = 48;
+const HINT_MIN: usize = 4;
+
+/// One tool call as a row of the trail, running or finished: its state's glyph, its name, what it acts on and, at the
+/// right, what became of it and how long it took.
+struct Call<'a> {
+    glyph: &'a str,
+    colour: Color,
+    name: &'a str,
+    hint: &'a str,
+    /// What became of it in words, in the state's colour: «falló», what it waits for. Nothing when it went well: the
+    /// glyph is enough.
+    said: &'a str,
+    time: &'a str,
+}
+
+impl Call<'_> {
+    /// The row in `width` cells after the indent, behind `line`, the trail's. At most `READ_MAX` of them, so on a wide
+    /// screen a time stays near its call. What does not fit goes in this order: the argument, the line, the time, and
+    /// only then the end of the name; what became of it stays.
+    fn row(&self, line: &'static str, width: usize) -> Line<'static> {
+        let width = width.min(READ_MAX);
+        let said = tool_cell_clip(self.said, width.saturating_sub(6));
+        let mut time = match (said.is_empty(), self.time.is_empty()) {
+            (_, true) => String::new(),
+            (true, false) => self.time.to_owned(),
+            (false, false) => format!(" · {}", self.time),
+        };
+        let mut line = Some(line);
+        // The cells of everything but the name's chip and the argument, with the blank before what is at the right.
+        let around = |line: Option<&str>, time: &str| {
+            let right = cells(&said) + cells(time);
+            line.map_or(0, cells) + cells(self.glyph) + if right > 0 { right + 1 } else { 0 }
+        };
+        let chip = cells(self.name) + 2;
+        if around(line, &time) + chip > width { line = None; }
+        if around(line, &time) + chip > width { time.clear(); }
+        let name = tool_cell_clip(self.name, width.saturating_sub(around(line, &time) + 2));
+        let chip = cells(&name) + 2;
+        let free = width.saturating_sub(around(line, &time) + chip);
+        let mut spans = vec![margin(), Span::styled(" ".repeat(INDENT), base())];
+        spans.extend(line.map(|line| Span::styled(line, base().fg(theme::FAINT))));
+        spans.push(Span::styled(self.glyph.to_owned(), base().fg(self.colour)));
+        spans.push(Span::styled(format!(" {name} "), Style::new().fg(theme::NEUTRAL).bg(theme::PILL_BG)));
+        let mut used = 0;
+        // The argument: after the column of the names, a blank before it and another before what is at the right.
+        let gap = 1 + if width >= TOOL_COLUMN_MIN { TOOL_COLUMN.saturating_sub(chip) } else { 0 };
+        let room = free.saturating_sub(gap + 1);
+        if line.is_some() && !self.hint.is_empty() && room >= HINT_MIN.min(cells(self.hint)) {
+            let hint = tool_cell_clip(self.hint, room);
+            used = gap + cells(&hint);
+            spans.extend([Span::styled(" ".repeat(gap), base()), Span::styled(hint, base().fg(MUTED))]);
+        }
+        if cells(&said) + cells(&time) > 0 {
+            spans.push(Span::styled(" ".repeat(free - used + 1), base()));
+            if !said.is_empty() { spans.push(Span::styled(said, base().fg(self.colour))); }
+            if !time.is_empty() { spans.push(Span::styled(time, base().fg(MUTED))); }
+        }
+        Line::from(spans)
+    }
+}
+
+/// How long a call took, in the unit a person would say it in: `840 ms`, `4,2 s`, `1 min 05 s`. Never rounded up.
+fn spent(ms: u128) -> String {
+    match ms {
+        0..1_000 => format!("{ms} ms"),
+        1_000..60_000 => format!("{},{} s", ms / 1_000, ms % 1_000 / 100),
+        _ => elapsed(u64::try_from(ms / 1_000).unwrap_or(u64::MAX)),
+    }
+}
+
+/// The trail that ends in `lines` goes on under them: its last call is no longer the last one. Only on the rows of this
+/// frame, never on the kept ones: they change when the call in course becomes an entry.
+fn extend_trail(lines: &mut [Line<'static>]) {
+    for line in lines.iter_mut().rev() {
+        let Some(span) = line.spans.get_mut(INDENT) else { return };
+        match span.content.as_ref() {
+            TRAIL_OVER => *span = Span::styled(TRAIL_PAST, base().fg(theme::FAINT)),
+            TRAIL_END => { span.content = TRAIL_ON.into(); return }
+            _ => return,
+        }
+    }
+}
+
+/// The lines of one entry for `width` columns (margin included), in its `place`. An entry whose selector is open adds
+/// the cells of its buttons to `hits`, in its own rows and columns.
+fn entry_lines(entry: &Entry, width: usize, place: Place, hits: &mut Vec<selector::Hit>) -> Vec<Line<'static>> {
     let inner = width.saturating_sub(2 * MARGIN).max(1);
     let muted = Style::new().fg(MUTED).bg(NIGHT);
     let aether = base().fg(LAVENDER);
     match entry {
-        Entry::User(text) => user_lines(text, inner),
-        Entry::Aether { text, is_final: true } => {
-            // AETHER's mark takes the indent of the first row (both are `INDENT` cells). The name itself stays in the
-            // panel title alone: S25 asked that it never appear twice, so the answers carry the mark, not the word.
-            let mut lines = answer_body(text, inner);
-            let mark = Span::styled(AETHER_MARK, aether.add_modifier(Modifier::BOLD));
-            match lines.first_mut() {
-                Some(first) if first.spans.len() > 1 => first.spans[1] = mark,
-                Some(first) => first.spans.push(mark),
-                None => lines.push(Line::from(vec![margin(), mark])),
-            }
+        Entry::User(sent) => user_lines(sent, inner),
+        Entry::Aether { text, is_final: true } => headed(answer_body(text, inner), aether.add_modifier(Modifier::BOLD)),
+        Entry::Aether { text, is_final: false } if place.draft => {
+            let mut lines = markdown(&provisional(text), inner, Paper::CHAT);
+            mute_sources_footer(&mut lines);
+            let mut lines = headed(lines, aether.add_modifier(Modifier::BOLD));
+            push_cursor(&mut lines);
             lines
         }
-        Entry::Aether { text, is_final: false } => marked(AETHER_MARK, aether, muted, text, inner),
+        // A step on the way, already closed: the rows its draft had, all in grey, so nothing moves when it closes and it
+        // does not compete with the answer.
+        Entry::Aether { text, is_final: false } => {
+            let mut lines = markdown(text, inner, Paper::CHAT);
+            for span in lines.iter_mut().flat_map(|line| &mut line.spans) { span.style = muted; }
+            headed(lines, aether)
+        }
         Entry::Options { labels, pick } => {
             // Under the answer they belong to: indented like its words and as wide as they are.
             let drawn = selector::draw(labels, *pick, inner.saturating_sub(INDENT).max(1), NIGHT);
@@ -1445,29 +1777,20 @@ fn entry_lines(entry: &Entry, width: usize, card: Card, hits: &mut Vec<selector:
         }
         Entry::Tool { tool, ok, waiting, summary, detail, duration_ms, expanded, times } => {
             let tool = &if *times > 1 { format!("{tool} ×{times}") } else { tool.clone() };
-            let status = if *ok { "ok" } else { TOOL_FAILED };
-            let tail = match (waiting, duration_ms) {
-                (Some(words), _) => format!(" {words}"),
-                (None, Some(ms)) => format!(" {status} · {ms} ms"),
-                (None, None) if !*ok || !summary.is_empty() => format!(" {status}"),
-                (None, None) => String::new(),
+            let (glyph, colour, said) = match (waiting, ok) {
+                (Some(words), _) => ("◆ ", theme::AMBER, words.as_str()),
+                (None, true) => ("✓ ", theme::EMERALD, ""),
+                (None, false) => ("✕ ", theme::RUBY, TOOL_FAILED),
             };
+            let time = duration_ms.filter(|_| waiting.is_none()).map(spent).unwrap_or_default();
             let width = inner.saturating_sub(INDENT);
-            let tail = tool_cell_clip(&tail, width.saturating_sub(3));
-            let name = tool_cell_clip(tool, width.saturating_sub(2 + cells(&tail)));
-            let hint_width = width.saturating_sub(2 + cells(&name) + cells(&tail) + 1);
-            let hint = tool_cell_clip(summary, hint_width);
-            let mut spans = vec![margin(), Span::styled(" ".repeat(INDENT), base()), Span::styled(format!(" {name} "), Style::new().fg(theme::NEUTRAL).bg(theme::PILL_BG))];
-            if !hint.is_empty() { spans.push(Span::styled(format!(" {hint}"), muted)); }
-            if !tail.is_empty() {
-                // Keep the separating space outside of the status style.
-                let style = if waiting.is_some() { base().fg(theme::AMBER) } else if *ok { muted } else { base().fg(theme::RUBY) };
-                spans.extend([Span::styled(" ", base()), Span::styled(tail.trim_start().to_owned(), style)]);
-            }
-            let mut rows = vec![Line::from(spans)];
+            let call = Call { glyph, colour, name: tool, hint: summary, said, time: &time };
+            let mut rows = vec![call.row(if place.joined { TRAIL_ON } else { TRAIL_END }, width)];
             if *expanded && width > 0 {
+                // Under the name, on the trail's line while it goes on.
                 let detail = if detail.is_empty() { "Sin detalle registrado." } else { detail };
-                rows.extend(last::wrap(detail, width).into_iter().map(|line| Line::from(vec![margin(), Span::styled(" ".repeat(INDENT), base()), Span::styled(line, muted)])));
+                let line = Span::styled(if place.joined { TRAIL_PAST } else { TRAIL_OVER }, base().fg(theme::FAINT));
+                rows.extend(last::wrap(detail, width.saturating_sub(4).max(1)).into_iter().map(|text| Line::from(vec![margin(), Span::styled(" ".repeat(INDENT), base()), line.clone(), Span::styled("  ", base()), Span::styled(text, muted)])));
             }
             rows
         }
@@ -1498,11 +1821,11 @@ fn entry_lines(entry: &Entry, width: usize, card: Card, hits: &mut Vec<selector:
             }
             lines
         }
-        Entry::Confirm { title, what, danger, parts, answered } => confirm_lines(title, what, danger, parts, inner, card, *answered, hits),
-        Entry::Notice(text) => last::wrap(text, inner).into_iter().map(|l| Line::from(vec![margin(), Span::styled(l, muted)])).collect(),
+        Entry::Confirm { title, what, danger, parts, answered } => confirm_lines(title, what, danger, parts, inner, place.card, *answered, hits),
+        Entry::Notice(text) => notice_lines(text, inner),
         Entry::Done { who, project, unchanged } => done_lines(who, project, unchanged.as_deref(), inner),
         Entry::Paused { who, project, what } => paused_lines(who, project, what, inner),
-        Entry::Error(text) => last::wrap(&format!("✕ {text}"), inner).into_iter().map(|l| Line::from(vec![margin(), Span::styled(l, base().fg(theme::RUBY))])).collect(),
+        Entry::Error(text) => error_lines(text, inner, place.resend),
         Entry::Output { title, body } | Entry::Integrator { title, body, .. } => {
             // A head in AETHER's colour, then the lines as they came, indented under it.
             let mut lines: Vec<Line<'static>> = last::wrap(&format!("▸ {title}"), inner).into_iter()
@@ -1524,21 +1847,107 @@ pub(super) fn window(log: &Log, width: usize, height: usize, offset: usize) -> V
     lay(log, width, height, offset, None)
 }
 
-/// `window`, which also notes in `spots` where the buttons of every open selector it walked past were drawn.
-fn lay(log: &Log, width: usize, height: usize, offset: usize, mut spots: Option<&mut Vec<Spot>>) -> Vec<Line<'static>> {
+
+/// The rows of the conversation an entry was drawn on, counted from the newest one back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Block {
+    /// How many rows above the newest one its first row is.
+    up: usize,
+    rows: usize,
+}
+
+/// What just arrived in the conversation and settles into its look (chat-design-proposals, proposal 10): one short pass
+/// of colour, in the place it keeps. Its words are readable from the first frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Arrival {
+    /// The final answer: its `✧` goes from the colour of the words (no star's: those stay in the sky) to lavender.
+    Answer,
+    /// A confirmation: its bar goes from faint to its colour.
+    Card,
+    /// An agent finished its task: the gold of its card comes down to the usual tint.
+    Done,
+}
+
+/// How strong the tint of a finished task's card is, and how strong when it has just arrived: the words on it keep
+/// their contrast in the three themes.
+const DONE_TINT: f32 = 0.14;
+const DONE_FRESH: f32 = 0.24;
+
+impl Arrival {
+    /// How many frames it takes (`motion::FRAME` each); after them the entry is as it stays.
+    fn frames(self) -> usize {
+        match self { Arrival::Answer => 4, Arrival::Card => 3, Arrival::Done => 6 }
+    }
+
+    /// `lines`, the rows of the entry, at `frame`. Only on the rows of a frame, never on the kept ones: a selection
+    /// compares those whole, styles included.
+    fn paint(self, lines: &mut [Line<'static>], frame: usize) {
+        let part = frame as f32 / self.frames() as f32;
+        match self {
+            Arrival::Answer => {
+                let Some(line) = lines.first_mut() else { return };
+                let Some(at) = line.spans.iter().position(|span| span.content.starts_with('✧') && span.style.fg == Some(LAVENDER)) else { return };
+                let (words, style) = (line.spans[at].content['✧'.len_utf8()..].to_owned(), line.spans[at].style);
+                line.spans.splice(at..=at, [Span::styled("✧", style.fg(theme::mix(TEXT, LAVENDER, part))), Span::styled(words, style)]);
+            }
+            Arrival::Card => for span in lines.iter_mut().filter_map(|line| line.spans.get_mut(1)) {
+                // A card that was answered meanwhile has its bar faint already.
+                let Some(accent) = span.style.fg.filter(|fg| span.content.starts_with('▌') && [theme::AMBER, theme::RUBY].contains(fg)) else { continue };
+                // From a quarter of the way between the card's own tint and the accent.
+                let shown = 0.25 + 0.75 * part;
+                span.style.fg = Some(theme::mix(NIGHT, accent, DONE_TINT + (1.0 - DONE_TINT) * shown));
+            },
+            Arrival::Done => {
+                let (rest, now) = (theme::mix(NIGHT, theme::GOLD, DONE_TINT), theme::mix(NIGHT, theme::GOLD, DONE_FRESH + (DONE_TINT - DONE_FRESH) * part));
+                for span in lines.iter_mut().flat_map(|line| &mut line.spans).filter(|span| span.style.bg == Some(rest)) { span.style.bg = Some(now); }
+            }
+        }
+    }
+}
+
+/// Where the newest entries a frame paints over are in the drawn conversation (`drawn`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Newest {
+    /// The newest final answer, the newest confirmation and the newest finished task.
+    answer: Option<Block>,
+    card: Option<Block>,
+    done: Option<Block>,
+    /// How many rows above the newest one the header of the last block of code of the newest answer is, when
+    /// `/copy código` takes that block.
+    code: Option<usize>,
+}
+
+/// What a walk over the whole log notes besides its rows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Noted {
+    /// The buttons of every open selector.
+    spots: Vec<Spot>,
+    newest: Newest,
+}
+
+/// `window`, which also notes in `noted` where it drew what a click or a frame looks for.
+fn lay(log: &Log, width: usize, height: usize, offset: usize, mut noted: Option<&mut Noted>) -> Vec<Line<'static>> {
     let need = height.saturating_add(offset);
     let mut out: Vec<Line<'static>> = Vec::new();
     let mut newer: Option<&Entry> = None;
     // Only the newest card can still be open (one question at a time, S14); the ones before it were answered or replaced.
     let open_card = log.entries.iter().rposition(|e| matches!(e, Entry::Confirm { .. }));
+    let newest_error = log.entries.iter().rposition(|e| matches!(e, Entry::Error(_)));
+    let newest_answer = log.entries.iter().rposition(|e| matches!(e, Entry::Aether { is_final: true, .. }));
+    let newest_done = log.entries.iter().rposition(|e| matches!(e, Entry::Done { unchanged: None, .. }));
     let mut laid = log.laid.borrow_mut();
     laid.begin();
     // Whether the walk reached the oldest entry: then every entry of the log was asked for.
     let mut whole = true;
     for (index, entry) in log.entries.iter().enumerate().rev() {
-        let card = if Some(index) == open_card { log.card } else { Card::Closed };
+        let place = Place {
+            resend: log.resend && Some(index) == newest_error,
+            joined: matches!((entry, newer), (Entry::Tool { .. }, Some(Entry::Tool { .. }))),
+            card: if Some(index) == open_card { log.card } else { Card::Closed },
+            draft: log.draft.is_some() && index + 1 == log.entries.len() && matches!(entry, Entry::Aether { is_final: false, .. }),
+        };
         let mut hits = Vec::new();
-        let mut lines = laid.lines(entry, width, card, &mut hits);
+        let mut lines = laid.lines(entry, width, place, &mut hits);
         let previous = index.checked_sub(1).and_then(|i| log.entries.get(i));
         if width >= 13 && matches!(entry, Entry::Aether { is_final: true, .. })
             && matches!(previous, Some(Entry::Tool { .. } | Entry::Aether { is_final: false, .. }))
@@ -1553,12 +1962,20 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, mut spots: Option<
         if newer.is_some_and(|n| !matches!(n, Entry::Tool { .. } | Entry::Options { .. })) {
             lines.push(Line::default());
         }
-        if let Some(spots) = spots.as_deref_mut() {
+        if let Some(noted) = noted.as_deref_mut() {
             // Counted from the newest row: the last of these rows is `out.len()` rows above it. (Only a card and an
             // answer's options have buttons, and neither gets the «Respuesta» rows above.)
             let below = out.len() + lines.len();
             let card = matches!(entry, Entry::Confirm { .. });
-            spots.extend(hits.iter().map(|hit| Spot { up: below - 1 - hit.row, x: hit.x, width: hit.width, button: hit.button, card }));
+            noted.spots.extend(hits.iter().map(|hit| Spot { up: below - 1 - hit.row, x: hit.x, width: hit.width, button: hit.button, card }));
+            let block = Some(Block { up: below - 1, rows: lines.len() });
+            if Some(index) == open_card { noted.newest.card = block; }
+            if Some(index) == newest_done { noted.newest.done = block; }
+            if let (true, Entry::Aether { text, .. }) = (Some(index) == newest_answer, entry) {
+                noted.newest.answer = block;
+                noted.newest.code = lines.iter().rposition(|line| line.spans.iter().any(|span| span.style == code_label()))
+                    .filter(|_| copies_named_code(text)).map(|row| below - 1 - row);
+            }
         }
         lines.append(&mut out);
         out = lines;
@@ -1576,12 +1993,19 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, mut spots: Option<
     out.split_off(out.len().saturating_sub(height))
 }
 
-/// The whole conversation drawn at `width` (`window` with no bound) and where the buttons of its open selector are
-/// (chat-decision-selector S2b); no spots when no selector is open.
+/// The whole conversation drawn at `width` (`window` with no bound) and what is where in it: the buttons of its open
+/// selector (chat-decision-selector S2b; no spots when none is open) and the newest entries a frame paints over.
+fn laid_out(log: &Log, width: usize) -> (Vec<Line<'static>>, Noted) {
+    let mut noted = Noted::default();
+    let lines = lay(log, width, usize::MAX, 0, Some(&mut noted));
+    (lines, noted)
+}
+
+/// `laid_out` with the buttons alone.
+#[cfg(test)]
 pub(super) fn drawn(log: &Log, width: usize) -> (Vec<Line<'static>>, Vec<Spot>) {
-    let mut spots = Vec::new();
-    let lines = lay(log, width, usize::MAX, 0, Some(&mut spots));
-    (lines, spots)
+    let (lines, noted) = laid_out(log, width);
+    (lines, noted.spots)
 }
 
 /// The last `height` rows of the log (see `window`).
@@ -1616,7 +2040,7 @@ fn phase(state: &str) -> (&'static str, Color) {
         "investigando" => ("Buscando información", theme::CYAN),
         "actuando" => ("Ejecutando la acción", theme::AMBER),
         "hablando" => ("Escribiendo la respuesta", LAVENDER),
-        "esperando" | "peligro" => ("Esperando tu respuesta", theme::AMBER),
+        "esperando" | "peligro" => (WAITING, theme::AMBER),
         "parado" => ("Deteniendo", theme::AMBER),
         "reposo" => ("Terminando", theme::EMERALD),
         _ => ("Trabajando", LAVENDER),
@@ -1665,28 +2089,35 @@ fn activity_line(activity: &Activity, width: usize) -> Line<'static> {
     Line::from(spans)
 }
 
-/// The row of the tool the running turn uses now (S14), right above its live row: a spinner that turns with that row's
-/// frame (a quarter turn behind it), «usando», the tool's name as the chip its finished row will be, and what it acts
-/// on, cleaned like every text of the log and cut to the width with «…».
-fn tool_line(tool: &str, summary: &str, frame: usize, width: usize) -> Line<'static> {
-    let room = width.saturating_sub(2 * MARGIN + INDENT);
-    let quiet = Style::new().fg(MUTED).bg(NIGHT);
-    let name = super::commands::clip(&last::sanitize(tool).replace('\n', " "), room.saturating_sub(12).max(1));
-    let mut spans = vec![
-        margin(),
-        Span::styled(" ".repeat(INDENT), base()),
-        Span::styled(format!("{} ", spinner(frame + 1)), base().fg(theme::CYAN)),
-        Span::styled("usando ", quiet),
-        Span::styled(format!(" {name} "), Style::new().fg(theme::NEUTRAL).bg(theme::PILL_BG)),
+/// The live row of an open question, in the place of a running turn's (chat-design-proposals, proposal 8): AETHER's mark,
+/// the waiting glyph and, while they fit, how long it still waits in the Bandeja's words and a short bar that empties
+/// beside them. Too narrow, the bar goes first and the seconds next. The last ten seconds are bold; nothing blinks.
+fn waiting_line(waiting: &Waiting, width: usize) -> Line<'static> {
+    let mut on = base().fg(theme::AMBER);
+    if waiting.left.is_some_and(|left| left <= 10) { on = on.add_modifier(Modifier::BOLD); }
+    let mut spans = vec![margin(), Span::styled(AETHER_MARK, base().fg(LAVENDER).add_modifier(Modifier::BOLD)), Span::styled(format!("◆ {WAITING}"), on)];
+    let Some(left) = waiting.left else { return Line::from(spans) };
+    let bar = vec![
+        Span::styled(format!("  {}", "━".repeat(waiting.lit)), base().fg(theme::AMBER)),
+        Span::styled("╌".repeat(Waiting::BAR - waiting.lit), base().fg(theme::FAINT)),
     ];
-    let used: usize = spans.iter().map(Span::width).sum::<usize>() - MARGIN;
-    let summary = last::sanitize(summary).replace('\n', " ");
-    let tail = if summary.trim().is_empty() { " …".to_owned() } else { format!(" {} …", summary.trim()) };
-    let left = width.saturating_sub(MARGIN + used + MARGIN);
-    if left > 1 {
-        spans.push(Span::styled(super::commands::clip(&tail, left), quiet));
+    let mut used: usize = spans.iter().map(Span::width).sum();
+    for extra in [vec![Span::styled(format!("  ·  caduca en {left} s"), on)], bar] {
+        let more: usize = extra.iter().map(Span::width).sum();
+        if used + more + MARGIN > width { break; }
+        used += more;
+        spans.extend(extra);
     }
     Line::from(spans)
+}
+
+/// The row of the tool the running turn uses now (S14): the last row of the trail, as its finished row will be (`Call`),
+/// with a spinner for its state that turns with the live row's frame (a quarter turn behind it). What it acts on is
+/// cleaned like every text of the log.
+fn tool_line(tool: &str, summary: &str, frame: usize, width: usize) -> Line<'static> {
+    let one_line = |text: &str| last::sanitize(text).replace('\n', " ").trim().to_owned();
+    let (glyph, name, hint) = (format!("{} ", spinner(frame + 1)), one_line(tool), one_line(summary));
+    Call { glyph: &glyph, colour: theme::CYAN, name: &name, hint: &hint, said: "", time: "" }.row(TRAIL_END, width.saturating_sub(2 * MARGIN + INDENT))
 }
 
 /// The live row of a running `!` line (S14): a spinner, «ejecutando `!<línea>`», then, while they fit, its seconds and
@@ -1740,7 +2171,9 @@ fn queue_lines(queued: &[&str], paused: bool, width: usize) -> Vec<Line<'static>
     lines
 }
 
-/// An active turn or confirmation has a pill in its phase's colour; at rest the sky is left alone.
+/// An active turn or confirmation has a pill in its phase's colour; at rest the sky is left alone. It stands beside the
+/// figure; with no figure the live row says the same, so the header keeps it only when that row has no room
+/// (chat-design-proposals, proposal 4).
 fn state_pill(panel: &Panel) -> Option<Span<'static>> {
     if panel.asking() {
         return Some(theme::pill("esperando tu respuesta", theme::AMBER));
@@ -1799,7 +2232,10 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
     // What is pending is drawn as a constellation (`constellation`): the star of the task in course twinkles on the
     // running turn's own clock, so it is still at rest and never wakes the loop by itself.
     let pending = panel.pending_tasks();
-    let pill = state_pill(panel);
+    let (width, height) = (usize::from(body.width), usize::from(body.height));
+    let room_for_live = height > 0 && width > 2 * MARGIN;
+    let said_below = room_for_live && (panel.activity().is_some() || panel.waiting().is_some());
+    let pill = state_pill(panel).filter(|_| parts.figure.is_some() || !said_below);
     let sky = constellation::Pending { tasks: &pending, queued: panel.queue_len(), frame: panel.activity().map(|activity| activity.frame) };
     let mut head = Vec::new();
     if parts.figure.is_some() {
@@ -1847,16 +2283,16 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
     }
 
     // Conversation: newest at the bottom (or `scroll` rows above it); a short one sits on the last rows, sky above it.
-    // A running turn keeps the last rows of the body for its live row, and the queued messages under it (S14), with a
+    // A running turn, or an open question, keeps the last rows of the body for its live row, and the queued messages
+    // under it (S14), with a
     // blank row above them when there is room, so what AETHER is doing and what waits stay in view wherever the
     // conversation is scrolled. Every one of those rows is out of the conversation's view (`set_view`).
-    let (width, height) = (usize::from(body.width), usize::from(body.height));
-    let activity = panel.activity().filter(|_| height > 0 && width > 2 * MARGIN);
+    let activity = panel.activity().filter(|_| room_for_live);
     // The tool in use, right above the live row (S14).
     let tool = activity.and_then(|activity| panel.using().map(|(tool, summary)| tool_line(tool, summary, activity.frame, width)));
-    let live = activity.map(|activity| activity_line(&activity, width));
+    let live = activity.map(|activity| activity_line(&activity, width)).or_else(|| panel.waiting().filter(|_| room_for_live).map(|waiting| waiting_line(&waiting, width)));
     // A running `!` line (S14) has a live row of its own, above AETHER's, whether or not a turn runs.
-    let shell = panel.shell_activity().filter(|_| height > 0 && width > 2 * MARGIN).map(|(line, frame, elapsed)| shell_line(line, frame, elapsed.as_secs(), width));
+    let shell = panel.shell_activity().filter(|_| room_for_live).map(|(line, frame, elapsed)| shell_line(line, frame, elapsed.as_secs(), width));
     let queued = panel.queued();
     let mut queue = queue_lines(&queued, panel.queue_paused(), width);
     // A short body keeps the live row first, then the `!` row, then the tool, then as much of the queue as fits.
@@ -1864,8 +2300,8 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
     let shell: Vec<Line<'static>> = shell.into_iter().take(height - live.len()).collect();
     let tool: Vec<Line<'static>> = tool.into_iter().take(height - live.len() - shell.len()).collect();
     queue.truncate(height - live.len() - shell.len() - tool.len());
-    let tail: Vec<Line<'static>> = shell.into_iter().chain(tool).chain(live).chain(queue).collect();
-    let reserved = match tail.len() {
+    let rows = tool.len() + shell.len() + live.len() + queue.len();
+    let reserved = match rows {
         0 => 0,
         rows if height >= rows + 3 => rows + 1,
         rows => rows,
@@ -1873,6 +2309,23 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
     let talk = height.saturating_sub(reserved);
     panel.set_view(width, talk);
     let mut lines = window(panel.log(), width, talk, panel.scroll_offset());
+    // With the newest row in view the tool in course closes the trail, right under it and over the blank row: the place
+    // where its finished row will stay (chat-design-proposals, proposal 6). Scrolled up, it is with the live rows.
+    let (trail, tool) = if reserved > rows && panel.scroll_offset() == 0 { (tool, Vec::new()) } else { (Vec::new(), tool) };
+    if !trail.is_empty() && panel.log().ends_in_tool() { extend_trail(&mut lines); }
+    // What is painted over the rows of this frame alone. They end `scroll_offset` rows above the newest one.
+    let (shown, below) = (lines.len(), panel.scroll_offset());
+    let seen = |up: usize| (below + shown).checked_sub(up + 1).filter(|row| *row < shown);
+    let newest = panel.newest();
+    if let Some(row) = newest.code.and_then(seen) { remind_copy(&mut lines[row]); }
+    for (arrival, at) in panel.arriving() {
+        let block = match arrival { Arrival::Answer => newest.answer, Arrival::Card => newest.card, Arrival::Done => newest.done };
+        // A block whose first row is out of view is left as it stays: it is being read already.
+        let Some((first, block)) = block.and_then(|block| Some((seen(block.up)?, block))) else { continue };
+        let end = (first + block.rows).min(lines.len());
+        arrival.paint(&mut lines[first..end], at);
+    }
+    let tail: Vec<Line<'static>> = shell.into_iter().chain(tool).chain(live).chain(queue).collect();
     // The matches of the chat search on the rows in view (S14, Ctrl+F): these rows end `scroll_offset` rows above the
     // newest drawn row, so row `i` here is row `start + i` of the whole drawn conversation the matches were found in.
     if let Some((hits, current)) = panel.find_view() {
@@ -1886,8 +2339,9 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
             }
         }
     }
-    if !tail.is_empty() {
-        if reserved > tail.len() && !lines.is_empty() {
+    if !tail.is_empty() || !trail.is_empty() {
+        lines.extend(trail);
+        if reserved > rows && !lines.is_empty() {
             lines.push(Line::default());
         }
         lines.extend(tail);

@@ -2757,7 +2757,7 @@ fn an_option_of_the_models_is_sent_by_its_digit_or_a_click_and_shows_as_what_the
     assert!(frame.contains("─●─  1  Publicar ahora   ─●─  2  Esperar a las pruebas") && said.is_empty(), "{frame}");
     let (frame, said) = selector_run(events(), None, vec![focus.clone(), None, Some(press(KeyCode::Char('2')))]);
     assert_eq!(said, ["Esperar a las pruebas"]);
-    assert!(frame.contains("tú") && frame.matches("Esperar a las pruebas").count() == 2, "the label is in the conversation as the user's message: {frame}");
+    assert!(frame.contains("❯ Esperar a las pruebas") && frame.matches("Esperar a las pruebas").count() == 2, "the label is in the conversation as the user's message: {frame}");
     // With text typed, and for a digit with no button, the digit is text.
     let (frame, said) = selector_run(events(), None, vec![focus.clone(), None, Some(press(KeyCode::Char('3')))]);
     assert!(said.is_empty() && frame.lines().last().map(input_part).unwrap().contains("❯ 3"), "{said:?}\n{frame}");

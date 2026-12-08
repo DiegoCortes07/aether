@@ -177,6 +177,7 @@ impl Panel {
     /// conversation's).
     pub(super) fn show_turns(&mut self, turns: &[AetherTurn]) {
         self.log.show_history(turns);
+        self.arrivals.clear();
         self.last_submitted = None;
         self.asking = false;
         self.question = None;
@@ -189,6 +190,7 @@ impl Panel {
     pub(super) fn drop_exchange(&mut self, removed: &[AetherTurn], restored_files: &[PathBuf]) {
         let user = removed.iter().find(|t| t.role == "user").map(|t| t.text.as_str()).unwrap_or_default();
         let on_screen = self.log.drop_exchange(user);
+        self.arrivals.clear();
         self.rendered.take();
         self.scroll.set(0);
         let mut note = undone_note(removed, on_screen);

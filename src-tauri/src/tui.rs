@@ -3176,7 +3176,7 @@ fn render_rail(frame: &mut Frame, p: &layout::Panels, state: &State, content: &C
                 spans.push(Span::raw("    "));
             }
             spans.push(Span::styled(hint.cap, Style::new().fg(theme::NEUTRAL)));
-            spans.push(Span::styled(format!(" {}", hint.word), Style::new().fg(theme::FAINT)));
+            spans.push(Span::styled(format!(" {}", hint.word), Style::new().fg(theme::MUTED)));
         }
         frame.render_widget(Paragraph::new(Line::from(spans)), Rect::new(input_box.x + 2, hints_y, input_box.width.saturating_sub(2), 1));
     }

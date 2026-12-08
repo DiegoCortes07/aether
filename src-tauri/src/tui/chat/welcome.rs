@@ -42,7 +42,7 @@ pub(super) fn lines(width: usize, height: usize) -> Vec<Line<'static>> {
     // Narrow or short: the quiet line alone, as before.
     if room < LABEL + 20 || height < 8 { return out; }
     let lead = lead_lines(LEAD, text_room, Style::new().fg(MUTED).bg(NIGHT));
-    let close = lead_lines(CLOSE, text_room, Style::new().fg(theme::FAINT).bg(NIGHT));
+    let close = lead_lines(CLOSE, text_room, Style::new().fg(MUTED).bg(NIGHT));
     let mut body: Vec<Line<'static>> = Vec::new();
     for section in &SECTIONS {
         let rows = section_lines(section, text_room);

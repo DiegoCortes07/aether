@@ -181,7 +181,7 @@ fn cleared_empties_the_log_and_a_fallback_engine_is_noted() {
 fn the_log_keeps_only_the_last_500_entries() {
     let mut log = Log::default();
     for i in 0..650 {
-        log.push(Entry::User(format!("m{i}")));
+        log.push(Entry::User(format!("m{i}").into()));
     }
     assert_eq!(log.entries().count(), MAX_ENTRIES);
     assert_eq!(log.entries().next(), Some(&Entry::User("m150".into())));
@@ -206,11 +206,11 @@ fn labels_are_coloured_and_text_wraps_inside_the_width() {
     let text = plain(&lines);
     assert!(text.iter().any(|l| l.contains("una pregunta")), "{text:?}");
     assert!(text.iter().all(|l| Line::from(l.as_str()).width() <= 24), "{text:?}");
-    // S26: «prefijo `❯ tú`» and a lavender marker on the answers.
+    // S26: the `❯` of the user and a lavender marker on the answers.
     let chevron = lines[0].spans.iter().find(|s| s.content.contains('❯')).unwrap();
     assert_eq!((chevron.style.fg, chevron.style.bg), (Some(theme::CYAN), Some(USER_BG)));
-    let user = lines[0].spans.iter().find(|s| s.content.contains("tú")).unwrap();
-    assert!(user.style.add_modifier.contains(Modifier::BOLD) && user.style.bg == Some(USER_BG));
+    let user = lines[0].spans.iter().find(|s| s.content.contains("una")).unwrap();
+    assert_eq!((user.style.fg, user.style.bg), (Some(TEXT), Some(USER_BG)), "the words start beside it: {text:?}");
     let aether = lines.iter().flat_map(|l| &l.spans).find(|s| s.content.contains('✧')).unwrap();
     assert_eq!(aether.content, "✧ ");
     assert_eq!(aether.style.fg, Some(LAVENDER));
@@ -227,6 +227,7 @@ fn reliability_user_history_retains_multiline_indentation_and_wraps_long_words()
     assert!(text.iter().any(|l| l.starts_with("      check   output")), "{text:?}");
     assert!(text.iter().all(|l| cells(l) <= 22), "{text:?}");
     assert!(text.iter().any(|l| l.trim() == "done"), "{text:?}");
+    assert!(text[0].starts_with("  ❯ steps:"), "{text:?}");
     assert!(lines.iter().skip(1).flat_map(|l| &l.spans).any(|span| span.content.contains("check") && span.style.fg == Some(TEXT) && span.style.bg == Some(USER_BG)));
 }
 
@@ -257,7 +258,7 @@ fn s4_diff_hunk_markers_are_not_file_headers() {
 }
 
 #[test]
-fn intermediate_steps_are_dim_and_a_tool_is_a_quiet_chip_that_only_says_more_when_it_failed() {
+fn intermediate_steps_are_dim_and_a_tool_is_a_quiet_chip_behind_its_state_that_only_says_more_when_it_failed() {
     let mut log = Log::default();
     log.apply(&say("pensando en voz alta", false));
     log.apply(&AetherEvent::Tool { tool: "session_list".into(), ok: true, summary: "largo".into() });
@@ -267,19 +268,82 @@ fn intermediate_steps_are_dim_and_a_tool_is_a_quiet_chip_that_only_says_more_whe
     assert_eq!(plain(&lines)[0], " ✧ pensando en voz alta");
     let words = lines[0].spans.iter().find(|s| s.content.contains("pensando")).unwrap();
     assert_eq!(words.style.fg, Some(MUTED));
-    // tui-constelacion S6: a tool is a quiet chip, its name in neutral text on the pill colour, with no glyph of its own.
-    // One that went well says nothing more; a failed one is followed by «falló» in ruby. The event carries no duration.
+    // tui-constelacion S6: a tool is a quiet chip, its name in neutral text on the pill colour; chat-design-proposals,
+    // proposal 6, puts its state before it and joins the calls of a row. One that went well says nothing more; a failed
+    // one says «falló» in ruby at the right. The event carries no duration.
     let text = plain(&lines);
-    assert_eq!(text[1..], ["    session_list ", "    read_file  falló"], "tools hug the entry before them");
-    assert!(!text.iter().any(|l| l.contains('⚙') || l.contains('·') || l.contains("OK") || l.contains("ERROR")), "{text:?}");
-    for (row, name) in [(1, " session_list "), (2, " read_file ")] {
-        let chip = &lines[row].spans[2];
+    assert_eq!(text[1..], ["   ├ ✓  session_list ".to_owned(), format!("   ╰ ✕  read_file {}falló", " ".repeat(36))], "tools hug the entry before them");
+    assert!(!text.iter().any(|l| l.contains('⚙') || l.contains('·') || l.contains("OK") || l.contains(" ok") || l.contains("ERROR")), "{text:?}");
+    for (row, join, glyph, colour, name) in [(1, "├ ", "✓ ", theme::EMERALD, " session_list "), (2, "╰ ", "✕ ", theme::RUBY, " read_file ")] {
+        let spans = &lines[row].spans;
+        assert_eq!((spans[2].content.as_ref(), spans[2].style.fg), (join, Some(theme::FAINT)), "a fine line joins them");
+        assert_eq!((spans[3].content.as_ref(), spans[3].style.fg), (glyph, Some(colour)));
+        let chip = &spans[4];
         assert_eq!((chip.content.as_ref(), chip.style.fg, chip.style.bg), (name, Some(theme::NEUTRAL), Some(theme::PILL_BG)));
         assert!(!chip.style.add_modifier.contains(Modifier::BOLD), "quiet: {chip:?}");
     }
-    assert_eq!(lines[1].spans.len(), 3, "the margin, the indent and the chip: {:?}", lines[1]);
+    assert_eq!(lines[1].spans.len(), 5, "the margin, the indent, the line, the state and the chip: {:?}", lines[1]);
     let failed = lines[2].spans.last().unwrap();
     assert_eq!((failed.content.as_ref(), failed.style.fg, failed.style.bg), ("falló", Some(theme::RUBY), Some(NIGHT)));
+}
+
+/// chat-design-proposals, proposal 6: the arguments of a trail share a column, the times the right edge, and a time is
+/// said in the unit a person would use.
+#[test]
+fn the_trail_of_a_turn_lines_up_its_arguments_and_its_times() {
+    let mut log = Log::default();
+    log.push(Entry::User("limpia".into()));
+    log.complete_tool("read_file", true, Some("src/a.rs"), Some(100));
+    log.complete_tool("read_file", true, Some("src/tui/chat.rs"), Some(212));
+    log.complete_tool("cargo_test", false, Some("--lib tui::chat"), Some(42_318));
+    log.complete_tool("build", true, Some("release"), Some(65_900));
+    log.apply(&say("Listo.", true));
+    let lines = rows(&log, 74, 40);
+    let text = plain(&lines);
+    let trail: Vec<&String> = text.iter().filter(|row| row.starts_with("   ├") || row.starts_with("   ╰")).collect();
+    assert_eq!(trail, [
+        "   ├ ✓  read_file ×2      src/tui/chat.rs                          312 ms",
+        "   ├ ✕  cargo_test        --lib tui::chat                  falló · 42,3 s",
+        "   ╰ ✓  build             release                              1 min 05 s",
+    ]);
+    // On a wide screen the times do not drift away from their calls.
+    let wide = plain(&rows(&log, 200, 40));
+    assert!(wide.iter().filter(|row| row.contains(" ms") || row.contains(" s")).all(|row| cells(row) == 1 + INDENT + READ_MAX), "{wide:#?}");
+    // The time of a failed call is quiet; the failure is not.
+    let failed = lines.iter().find(|line| plain(&[(*line).clone()])[0].contains("cargo_test")).unwrap();
+    let style = |needle: &str| failed.spans.iter().find(|s| s.content == needle).unwrap_or_else(|| panic!("{needle}: {failed:?}")).style.fg;
+    assert_eq!((style("falló"), style(" · 42,3 s")), (Some(theme::RUBY), Some(MUTED)));
+    assert_eq!([0, 840, 999, 1_000, 4_299, 59_999, 60_000, 3_661_000].map(spent), ["0 ms", "840 ms", "999 ms", "1,0 s", "4,2 s", "59,9 s", "1 min 00 s", "61 min 01 s"]);
+}
+
+#[test]
+fn a_narrow_trail_gives_up_the_argument_then_the_line_and_never_the_name_nor_the_failure() {
+    let mut log = Log::default();
+    log.complete_tool("cargo_test", false, Some("--lib tui::chat::tests"), Some(42_318));
+    let row = |width| plain(&rows(&log, width, 5)).remove(0);
+    for width in 15..90 {
+        let row = row(width);
+        assert!(cells(&row) < width && row.contains("falló"), "{width}: {row:?}");
+        assert!(width < 24 || row.contains(" cargo_test "), "{width}: {row:?}");
+    }
+    let (whole, cut, bare, unjoined) = (row(60), row(48), row(36), row(33));
+    assert!(whole.contains("╰ ✕  cargo_test ") && whole.contains("--lib tui::chat:…") && whole.ends_with("falló · 42,3 s"), "{whole:?}");
+    assert!(cut.contains('…') && cut.ends_with("falló · 42,3 s"), "{cut:?}");
+    assert!(bare.contains("╰ ✕  cargo_test ") && !bare.contains("--lib") && bare.ends_with("falló · 42,3 s"), "{bare:?}");
+    assert!(!unjoined.contains('╰') && unjoined.contains("✕  cargo_test ") && unjoined.ends_with("falló · 42,3 s"), "{unjoined:?}");
+    assert!(row(30).ends_with("cargo_test        falló"), "the time goes after the line, and no argument takes its place: {:?}", row(30));
+}
+
+#[test]
+fn an_open_detail_hangs_from_the_line_of_its_trail() {
+    let mut log = Log::default();
+    log.complete_tool("read_file", true, Some("src/a.rs"), Some(5));
+    log.toggle_tool_detail();
+    assert_eq!(plain(&rows(&log, 60, 9))[1], "       Argumento: src/a.rs");
+    log.apply(&AetherEvent::ToolWaiting { tool: "dispatch_mission".into(), summary: "esperando confirmación".into() });
+    log.toggle_tool_detail();
+    let text = plain(&rows(&log, 60, 9));
+    assert!(text[0].starts_with("   ├ ✓ ") && text[1].starts_with("   ╰ ◆ "), "{text:?}");
 }
 
 #[test]
@@ -289,8 +353,8 @@ fn a_tool_name_too_long_for_the_row_is_cut_and_a_failed_one_still_says_so() {
         log.apply(&AetherEvent::Tool { tool: "una herramienta con un nombre larguísimo de verdad".into(), ok, summary: String::new() });
         let text = plain(&rows(&log, 30, 5));
         assert_eq!(text.len(), 1);
-        assert!(text[0].starts_with("    una herramienta") && Line::from(text[0].as_str()).width() <= 29, "cut inside the right margin: {text:?}");
-        assert_eq!(text[0].ends_with("  falló"), !ok, "{text:?}");
+        assert!(text[0].starts_with(if ok { "   ✓  una herramienta" } else { "   ✕  una herram" }) && Line::from(text[0].as_str()).width() <= 29, "cut inside the right margin: {text:?}");
+        assert_eq!(text[0].ends_with(" falló"), !ok, "{text:?}");
     }
 }
 
@@ -299,7 +363,7 @@ fn the_newest_entries_stay_at_the_bottom_when_the_panel_is_short() {
     let log = Log::from_history(&(0..30).map(|i| turn("user", &format!("mensaje {i}"))).collect::<Vec<_>>());
     let text = plain(&rows(&log, 40, 5));
     assert_eq!(text.len(), 5);
-    assert!(text[4].contains("mensaje 29") && text[1].contains("mensaje 28"), "{text:?}");
+    assert!(text[4].contains("mensaje 29") && text[2].contains("mensaje 28") && text[0].contains("mensaje 27"), "{text:?}");
 }
 
 #[test]
@@ -402,9 +466,36 @@ fn errors_and_notices_read_plainly() {
     log.push(Entry::Notice(assistant::UNAVAILABLE.into()));
     let lines = rows(&log, 200, 5);
     let text = plain(&lines);
-    assert_eq!(text[0].trim(), "✕ sin red");
+    assert_eq!(text[0].trim(), "▌ ✕ sin red");
     assert!(lines[0].spans.iter().any(|s| s.style.fg == Some(theme::RUBY) && s.content.contains("sin red")));
-    assert_eq!(text[2].trim(), assistant::UNAVAILABLE);
+    assert_eq!(text[2].trim(), format!("· {}", assistant::UNAVAILABLE));
+}
+
+/// chat-design-proposals, proposal 9: what failed first and loud, the rest readable under it, and a notice behind a mark
+/// so it does not read as loose prose.
+#[test]
+fn an_error_is_a_card_whose_first_line_is_loud_and_whose_rest_is_plain_and_a_notice_hangs_behind_its_mark() {
+    let mut log = Log::default();
+    log.push(Entry::Error("El proveedor no respondió a tiempo\nSe agotaron 120 s de espera y la conexión se cerró".into()));
+    log.push(Entry::Notice("respondió claude; codex falló: sin cuota hasta mañana".into()));
+    let lines = rows(&log, 44, 20);
+    let text: Vec<String> = plain(&lines).iter().map(|row| row.trim_end().to_owned()).collect();
+    assert_eq!(text, [
+        " ▌ ✕ El proveedor no respondió a tiempo",
+        " ▌   Se agotaron 120 s de espera y la",
+        " ▌   conexión se cerró",
+        "",
+        " · respondió claude; codex falló: sin cuota",
+        "   hasta mañana",
+    ]);
+    let ground = theme::mix(NIGHT, theme::RUBY, 0.07);
+    for row in &lines[..3] {
+        assert_eq!((row.spans[1].content.as_ref(), row.spans[1].style), ("▌ ", Style::new().fg(theme::RUBY).bg(ground)));
+        assert!(row.width() == 43 && row.spans[1..].iter().all(|s| s.style.bg == Some(ground)), "one block: {row:?}");
+    }
+    assert!(lines[0].spans[2].style.fg == Some(theme::RUBY) && lines[0].spans[2].style.add_modifier.contains(Modifier::BOLD));
+    assert!(lines[1].spans[2..].iter().all(|s| s.style.fg == Some(TEXT) && s.style.add_modifier.is_empty()), "{:?}", lines[1]);
+    assert!(lines[4].spans.iter().all(|s| s.style.add_modifier.is_empty()) && lines[4].spans.last().unwrap().style.fg == Some(MUTED));
 }
 
 // ---------- T18a (S25): the provider's JSON never reaches the screen ----------
@@ -467,7 +558,7 @@ fn rows_have_a_small_margin_a_hanging_mark_and_a_blank_line_between_turns() {
     let text = plain(&lines);
     assert!(text.iter().all(|l| Line::from(l.as_str()).width() <= 30), "{text:?}");
     assert_eq!(text.iter().filter(|l| l.trim().is_empty()).count(), 1, "one blank line between the two turns: {text:?}");
-    assert!(text.iter().any(|l| l.trim() == "❯ tú"), "the user label sits on its own row: {text:?}");
+    assert_eq!(text[0].trim_end(), "  ❯ una pregunta", "a short message is one row, with no label");
     // The answer: the mark heads the first row and the body hangs under the words («sangría de lectura cuidada»).
     let first = text.iter().position(|l| l.trim_start().starts_with('✧')).expect("mark");
     assert!(text[first].starts_with(" ✧ una respuesta"), "{text:?}");
@@ -477,10 +568,9 @@ fn rows_have_a_small_margin_a_hanging_mark_and_a_blank_line_between_turns() {
             assert!(s.style.fg.is_some(), "every span has an explicit colour: {s:?}");
         }
     }
-    // The user's turn is a block on a slightly lighter background that spans the row, its words under the name.
+    // The user's turn is a block on a slightly lighter background that spans the row.
     let block: Vec<&Line> = lines.iter().take_while(|l| l.spans.iter().any(|s| s.style.bg == Some(USER_BG))).collect();
-    assert_eq!(block.len(), 2);
-    assert_eq!(plain(&[block[1].clone()])[0].trim_end(), "    una pregunta");
+    assert_eq!(block.len(), 1);
     for row in block {
         assert_eq!(row.width(), 29, "margin plus the block, to the right margin");
         assert!(row.spans.iter().skip(1).all(|s| s.style.bg == Some(USER_BG)), "no cut in the block: {row:?}");
@@ -501,7 +591,7 @@ fn a_fenced_code_block_is_a_darker_slot_that_keeps_its_lines() {
     assert!(!text.iter().any(|l| l.contains("```")), "the fences are never drawn: {text:?}");
     let code: Vec<usize> = (0..lines.len()).filter(|i| lines[*i].spans.iter().any(|s| s.style.bg == Some(CODE_BG))).collect();
     assert_eq!(code, [1, 2, 3, 4], "the language row and the three code lines");
-    assert_eq!(text[1].trim(), "▎ rust");
+    assert_eq!(text[1].trim(), format!("▎ rust{}3 líneas", " ".repeat(21)));
     assert_eq!(text[2].trim_end(), "   ▎ fn main() {");
     assert_eq!(text[3].trim_end(), "   ▎     let x = 1;", "indentation is kept, the line is not re-flowed");
     assert_eq!(text[4].trim_end(), "   ▎ }");
@@ -647,12 +737,12 @@ fn a_dangerous_confirmation_is_a_ruby_banner_under_one_hazard_rule_with_a_bar_on
     }
     // Every word stays, in its colour: the title, what will be done, why it is dangerous and how to answer.
     let words: Vec<&str> = text[1..].iter().map(|l| l.trim()).collect();
-    assert_eq!(words, ["▌ ⚠ Borrar", "▌ Borrar todo", "▌ peligro: borra archivos", "▌ escribe exactamente AUTORIZO PELIGRO o «no»"]);
+    assert_eq!(words, ["▌ ◆ Borrar", "▌", "▌ Borrar todo", "▌ peligro: borra archivos", "▌ escribe exactamente AUTORIZO PELIGRO o «no»"]);
     let style = |row: usize| lines[row].spans[2].style;
     assert!(style(1).fg == Some(theme::RUBY) && style(1).add_modifier.contains(Modifier::BOLD));
-    assert!(style(2).fg == Some(TEXT) && !style(2).add_modifier.contains(Modifier::BOLD));
-    assert!(style(3).fg == Some(theme::RUBY) && style(3).add_modifier.contains(Modifier::BOLD));
-    assert!(style(4).fg == Some(TEXT) && style(4).add_modifier.contains(Modifier::BOLD));
+    assert!(style(3).fg == Some(TEXT) && !style(3).add_modifier.contains(Modifier::BOLD));
+    assert!(style(4).fg == Some(theme::RUBY) && style(4).add_modifier.contains(Modifier::BOLD));
+    assert!(style(5).fg == Some(TEXT) && style(5).add_modifier.contains(Modifier::BOLD));
     let phrase = lines.iter().flat_map(|l| &l.spans).find(|s| s.content == MAX_PHRASE).expect("the phrase is one span");
     assert_eq!((phrase.style.fg, phrase.style.bg), (Some(NIGHT), Some(theme::RUBY)));
     // An ordinary question: amber bar, no hazard rules, no phrase.
@@ -660,7 +750,7 @@ fn a_dangerous_confirmation_is_a_ruby_banner_under_one_hazard_rule_with_a_bar_on
     let text = plain(&lines);
     assert!(!text.iter().any(|l| l.contains(HAZARD)), "{text:?}");
     assert!(lines.iter().all(|l| l.spans[1].style.fg == Some(theme::AMBER)));
-    assert!(lines[0].spans.iter().any(|s| s.content == "⚠ Borrar" && s.style.fg == Some(theme::AMBER)));
+    assert!(lines[0].spans.iter().any(|s| s.content == "◆ Borrar" && s.style.fg == Some(theme::AMBER)));
 }
 
 #[test]
@@ -680,7 +770,7 @@ fn the_markdown_look_is_drawn_flush_on_another_ground_and_only_code_keeps_its_ow
     assert_eq!(text[0], "Título", "no margin and no indent: {text:?}");
     assert_eq!(text[1], "• uno con código");
     assert_eq!(text[2], "", "a blank line stays a blank row");
-    assert_eq!((text[3].trim_end(), text[4].trim_end()), ("▎ rust", "▎ let x = 1;"), "the slot starts at the first column");
+    assert_eq!((text[3].trim_end(), text[4].trim_end()), ("▎ rust                1 línea", "▎ let x = 1;"), "the slot starts at the first column");
     assert_eq!(text[5], "▎ cita");
     assert!(lines[3].width() == 30 && lines[4].width() == 30, "the slot spans the width it was given: {text:?}");
     assert!(lines.iter().all(|l| l.width() <= 30), "{text:?}");
@@ -766,8 +856,8 @@ fn completed_answer_after_tool_activity_has_a_clear_synthesis_boundary() {
 fn a_long_message_of_the_users_keeps_its_beginning_and_says_how_much_more_it_had() {
     // fix-paste-and-terminal-keys: a long pasted message showed only its end, as if its start had been lost.
     let mut log = Log::default();
-    log.push(Entry::User(format!("INICIO{}", "x".repeat(last::MAX_CHARS + 494))));
-    let Some(Entry::User(kept)) = log.entries().next() else { panic!("no user entry") };
+    log.push(Entry::User(format!("INICIO{}", "x".repeat(last::MAX_CHARS + 494)).into()));
+    let Some(Entry::User(Sent { text: kept, .. })) = log.entries().next() else { panic!("no user entry") };
     assert!(kept.starts_with("INICIOxxx"), "{}", &kept[..20]);
     assert!(kept.ends_with("\n… +500 caracteres más"), "{}", &kept[kept.len() - 40..]);
     // AETHER's own long text still keeps its end (the newest words).
@@ -801,14 +891,14 @@ fn an_open_card_draws_its_selector_in_place_of_the_keys_hint_and_keeps_every_oth
     let mut log = Log::default();
     log.apply(&confirm(&[]));
     let asked = plain(&rows(&log, 100, 20));
-    assert_eq!(asked.iter().map(|row| row.trim()).collect::<Vec<_>>(), ["▌ ⚠ Crear repo", "▌ Crear el repo demo", "▌ responde «sí» o «no»"], "a card nobody opened yet is answered with words, as before");
+    assert_eq!(asked.iter().map(|row| row.trim()).collect::<Vec<_>>(), ["▌ ◆ Crear repo", "▌", "▌ Crear el repo demo", "▌ responde «sí» o «no»"], "a card nobody opened yet is answered with words, as before");
     log.set_card(Card::Keys);
     let lines = rows(&log, 100, 20);
     let text = plain(&lines);
-    assert_eq!(text.len(), 4, "{text:?}");
-    assert_eq!(text[..2], asked[..2], "the card keeps every word it had");
-    assert!(is_sky(&text[2], " ▌ "), "a strip of sky: {text:?}");
-    assert_eq!(text[3].trim_end(), " ▌ ─●─  1  Sí   ─●─  2  No   ─●─  3  Otra respuesta");
+    assert_eq!(text.len(), 5, "{text:?}");
+    assert_eq!(text[..3], asked[..3], "the card keeps every word it had");
+    assert!(is_sky(&text[3], " ▌ "), "a strip of sky: {text:?}");
+    assert_eq!(text[4].trim_end(), " ▌ ─●─  1  Sí   ─●─  2  No   ─●─  3  Otra respuesta");
     assert!(!text.join("\n").contains("y sí") && !text.join("\n").contains("responde"), "{text:?}");
     // Still one block: the bar and a background on every row, each as wide as the card.
     for line in &lines {
@@ -822,9 +912,9 @@ fn an_open_card_draws_its_selector_in_place_of_the_keys_hint_and_keeps_every_oth
     let lines = rows(&log, 100, 20);
     let text = plain(&lines);
     let words: Vec<&str> = text.iter().map(|row| row.trim()).collect();
-    assert_eq!(words[1..5], ["▌ ⚠ Crear repo", "▌ Crear el repo demo", "▌ peligro: borra archivos", "▌ pulsa 1 para autorizar, o escribe AUTORIZO PELIGRO"], "{text:?}");
-    assert!(is_sky(&text[5], " ▌ "), "{text:?}");
-    assert_eq!(words[6..], ["▌ ─●─  1  Autorizar   ─●─  2  No"], "two buttons, numbered 1 and 2: {text:?}");
+    assert_eq!(words[1..6], ["▌ ◆ Crear repo", "▌", "▌ Crear el repo demo", "▌ peligro: borra archivos", "▌ pulsa 1 para autorizar, o escribe AUTORIZO PELIGRO"], "{text:?}");
+    assert!(is_sky(&text[6], " ▌ "), "{text:?}");
+    assert_eq!(words[7..], ["▌ ─●─  1  Autorizar   ─●─  2  No"], "two buttons, numbered 1 and 2: {text:?}");
     assert_eq!((style_of(&lines, MAX_PHRASE).fg, style_of(&lines, MAX_PHRASE).bg), (Some(NIGHT), Some(theme::RUBY)));
 }
 
@@ -837,10 +927,14 @@ fn a_closed_card_keeps_the_button_it_was_answered_with_lit_and_draws_none_when_i
     log.set_card(Card::Keys);
     let open = plain(&rows(&log, 100, 20));
     log.set_card(Card::Closed);
-    assert_eq!(plain(&rows(&log, 100, 20)), asked[..2], "closed with no answer: only what it asked, as before");
+    assert_eq!(plain(&rows(&log, 100, 20)), asked[..3], "closed with no answer: only what it asked, as before");
     assert!(log.answer_card(Some(1)));
     let lines = rows(&log, 100, 20);
     assert_eq!(plain(&lines), open, "answered: the buttons stay where they were");
+    // It recedes: a weaker bar and tint, its title in the neutral tone, and every word still readable (proposal 8).
+    let quiet = theme::mix(NIGHT, theme::AMBER, 0.07);
+    assert!(lines.iter().all(|line| line.spans[1].style == Style::new().fg(theme::mix(NIGHT, theme::AMBER, 0.45)).bg(quiet)), "{lines:?}");
+    assert_eq!((style_of(&lines, "◆ Crear repo").fg, style_of(&lines, "Crear el repo demo").fg), (Some(theme::NEUTRAL), Some(theme::NEUTRAL)));
     assert!(style_of(&lines, "No").add_modifier.contains(Modifier::BOLD) && style_of(&lines, " 2 ").bg == Some(theme::CYAN), "«No» is lit");
     for (label, cap) in [("Sí", " 1 "), ("Otra respuesta", " 3 ")] {
         assert!(!style_of(&lines, label).add_modifier.contains(Modifier::BOLD) && style_of(&lines, label).fg == Some(theme::NEUTRAL), "{label} is dim");
@@ -853,12 +947,12 @@ fn a_closed_card_keeps_the_button_it_was_answered_with_lit_and_draws_none_when_i
     assert!(text.last().unwrap().contains("responde «sí» o «no»"), "{text:?}");
     // Expired: it says so and has no buttons. Open again (the engine kept it): no button is lit any more.
     log.set_card(Card::Expired);
-    let text = plain(&rows(&log, 100, 40))[5..].join("\n");
-    assert!(text.contains("la pregunta venció") && !text.contains('●'), "{text}");
+    let text = plain(&rows(&log, 100, 40))[6..].join("\n");
+    assert!(text.contains("○ Crear repo") && text.contains("la pregunta venció") && !text.contains('●') && !text.contains('◆'), "{text}");
     log.answer_card(Some(0));
     log.set_card(Card::Keys);
     log.set_card(Card::Closed);
-    assert!(!plain(&rows(&log, 100, 40))[5..].join("\n").contains('●'), "an answer that left it open lights nothing once it closes");
+    assert!(!plain(&rows(&log, 100, 40))[6..].join("\n").contains('●'), "an answer that left it open lights nothing once it closes");
 }
 
 #[test]
@@ -879,7 +973,7 @@ fn the_options_of_an_answer_are_a_selector_that_hugs_it() {
     // The next turn stands apart from it by the usual blank row.
     log.push(Entry::User("otra cosa".into()));
     let text = plain(&rows(&log, 100, 20));
-    assert!(text[3].trim().is_empty() && text[4].contains("tú"), "{text:?}");
+    assert!(text[3].trim().is_empty() && text[4].contains("❯ otra cosa"), "{text:?}");
 }
 
 #[test]
@@ -1041,7 +1135,7 @@ fn a_tool_that_stopped_at_a_question_says_what_it_waits_for_and_never_that_it_fa
     log.apply(&AetherEvent::ToolWaiting { tool: "dispatch_mission".into(), summary: "esperando confirmación".into() });
     let lines = rows(&log, 60, 10);
     let text = plain(&lines);
-    assert_eq!(text, ["    dispatch_mission  esperando confirmación"]);
+    assert_eq!(text, [format!("   ╰ ◆  dispatch_mission {}esperando confirmación", " ".repeat(12))]);
     assert!(!text[0].contains("falló") && !text[0].contains(" ok"), "{text:?}");
     // Amber, the colour of something pending: not the ruby of a failure nor the muted grey of a finished call.
     let status = lines[0].spans.last().unwrap();
@@ -1206,7 +1300,7 @@ fn the_rows_kept_between_frames_are_the_rows_a_first_layout_draws() {
 #[test]
 fn the_rows_kept_between_frames_are_bounded_without_a_walk_over_the_whole_log() {
     let mut log = Log::default();
-    log.push(Entry::User("una pregunta larga ".repeat(20)));
+    log.push(Entry::User("una pregunta larga ".repeat(20).into()));
     for n in 0..2 * LAID_MAX + 10 {
         // The answer grows by a word: its entry is another one for the kept rows, and two rows of it fill the view.
         log.apply(&AetherEvent::SayDelta { text: format!("palabra{n} ") });
@@ -1215,6 +1309,266 @@ fn the_rows_kept_between_frames_are_bounded_without_a_walk_over_the_whole_log() 
         let kept: usize = log.laid.borrow().slots.values().map(Vec::len).sum();
         assert!(kept <= LAID_MAX && kept == log.laid.borrow().kept, "{kept} kept rows after {n} changes");
     }
+}
+
+// ---- The answer while it arrives (chat-design-proposals, proposal 3) --------------------------------------------
+
+fn delta(text: &str) -> AetherEvent {
+    AetherEvent::SayDelta { text: text.into() }
+}
+
+#[test]
+fn a_draft_is_drawn_as_the_answer_it_will_be_with_a_cursor_at_its_end() {
+    let mut log = Log::default();
+    for piece in ["## Resul", "tado\nCambié **3 archivos**:\n- `theme", ".rs`\n- `quo"] { log.apply(&delta(piece)); }
+    let lines = rows(&log, 60, 20);
+    assert_eq!(plain(&lines), [" ✧ Resultado", "   Cambié 3 archivos:", "   • theme.rs", "   • quo▌"]);
+    let style = |needle: &str| style_of(&lines, needle);
+    assert_eq!((style("Cambié ").fg, style("3 archivos").fg), (Some(TEXT), Some(STRONG)), "the colours of a finished answer, not the grey of a step");
+    assert_eq!((style("quo").fg, style("quo").bg), (Some(INLINE_CODE), Some(CHIP_BG)), "a mark still open on the last line is closed for now");
+    assert_eq!((style("▌").fg, style("▌").bg), (Some(LAVENDER), Some(NIGHT)));
+    // The answer takes its place: the same rows, without the cursor.
+    let whole = "## Resultado\nCambié **3 archivos**:\n- `theme.rs`\n- `quota.rs`";
+    log.apply(&delta("ta.rs`"));
+    let draft = plain(&rows(&log, 60, 20));
+    log.apply(&say(whole, true));
+    let done = plain(&rows(&log, 60, 20));
+    assert_eq!(draft.iter().map(|row| row.replace('▌', "")).collect::<Vec<_>>(), done);
+    assert!(!done.join("\n").contains('▌'));
+}
+
+#[test]
+fn no_mark_of_a_draft_shows_raw_at_any_point_of_its_arrival_and_no_row_passes_the_width() {
+    let text = "# Título **fuerte**\n\nCambié **tres archivos** y `dos rutas`:\n- **uno** con `código`\n* dos\n\n---\n```rust\nlet x = 1;\n```\n> cita\nfin";
+    let mut log = Log::default();
+    for (n, c) in text.chars().enumerate() {
+        log.apply(&delta(&c.to_string()));
+        for width in [60, 18] {
+            let lines = rows(&log, width, 60);
+            let shown = plain(&lines);
+            let all = shown.join("\n");
+            assert!(!all.contains(['*', '`', '#']) && !all.contains("--"), "after {} characters, width {width}: {shown:#?}", n + 1);
+            assert_eq!(all.matches('▌').count(), 1, "one cursor: {shown:#?}");
+            assert!(lines.iter().all(|line| line.width() <= width), "after {} characters, width {width}: {shown:#?}", n + 1);
+        }
+    }
+    // Inside a block of code a lone mark is code: shown, and the cursor sits in the slot without widening it.
+    let mut log = Log::default();
+    log.apply(&delta("```sh\necho **"));
+    let lines = rows(&log, 40, 10);
+    assert_eq!(plain(&lines)[1].trim_end(), "   ▎ echo **▌");
+    assert_eq!((lines[1].width(), lines[0].width()), (39, 39));
+    assert!(lines[1].spans.iter().skip(2).all(|s| s.style.bg == Some(CODE_BG)));
+}
+
+#[test]
+fn a_step_that_closed_keeps_the_rows_of_its_draft_in_grey() {
+    let mut log = Log::default();
+    let text = "Voy a leer **dos archivos** con `read_file`:\n- uno\n- dos";
+    log.apply(&delta(text));
+    let draft = plain(&rows(&log, 40, 20));
+    log.apply(&say(text, false));
+    let lines = rows(&log, 40, 20);
+    assert_eq!(plain(&lines), draft.iter().map(|row| row.replace('▌', "")).collect::<Vec<_>>(), "nothing moves when it closes");
+    assert!(lines.iter().flat_map(|l| &l.spans).filter(|s| !s.content.trim().is_empty() && !s.content.contains('✧'))
+        .all(|s| (s.style.fg, s.style.bg) == (Some(MUTED), Some(NIGHT)) && s.style.add_modifier.is_empty()), "{lines:?}");
+}
+
+// ---- The user's turn (chat-design-proposals, proposal 5) --------------------------------------------------------
+
+#[test]
+fn the_time_of_the_users_turn_stands_alone_at_the_right_of_its_first_row() {
+    let sent = |text: &str, at| { let mut log = Log::default(); log.push(Entry::User(Sent { text: text.into(), at })); log };
+    let long = "revisa el módulo del selector y dime si conserva el contraste\n  y el resto";
+    let lines = rows(&sent(long, Some((9, 5))), 50, 20);
+    assert_eq!(plain(&lines), [
+        "  ❯ revisa el módulo del selector y dime   09:05",
+        "    si conserva el contraste",
+        "      y el resto",
+    ].map(|row| format!("{row:<49}")));
+    let time = lines[0].spans.iter().find(|s| s.content.contains("09:05")).unwrap();
+    assert_eq!((time.style.fg, time.style.bg), (Some(theme::NEUTRAL), Some(USER_BG)));
+    for width in 6..80 {
+        for at in [None, Some((23, 59))] {
+            let lines = rows(&sent(long, at), width, 60);
+            assert!(lines.iter().all(|line| line.width() == width - 1), "{width}: {:#?}", plain(&lines));
+            assert_eq!(plain(&lines).concat().contains("23:59"), at.is_some() && width >= 37, "{width}: too narrow, the words have the whole row");
+        }
+    }
+    // Two messages that say the same at two times are not the same rows.
+    let mut log = sent("igual", Some((10, 0)));
+    log.push(Entry::User(Sent { text: "igual".into(), at: Some((10, 1)) }));
+    let text = plain(&rows(&log, 60, 20));
+    assert!(text[0].contains("10:00") && text[2].contains("10:01"), "{text:?}");
+}
+
+// ---- Code and tables (chat-design-proposals, proposal 7) --------------------------------------------------------
+
+#[test]
+fn the_header_of_a_block_counts_its_lines_once_it_is_whole_and_a_cut_line_says_it_goes_on() {
+    let source = "```rust\nfn main() {\n    let mensaje = \"una línea larga\";\n}\n```";
+    let lines = answer(source, 36);
+    let text = plain(&lines);
+    assert_eq!(text, [
+        " ✧ ▎ rust                 3 líneas ",
+        "   ▎ fn main() {                   ",
+        "   ▎     let mensaje = \"una línea  ",
+        "   ↳ larga\";                       ",
+        "   ▎ }                             ",
+    ].map(str::to_owned).map(|row| format!("{:<35}", row.trim_end())));
+    assert!(lines.iter().all(|line| line.width() == 35), "{text:?}");
+    assert!(plain(&answer("```sh\nls\n```", 36))[0].trim_end().ends_with(" 1 línea"));
+    // Still open, nobody knows how many it will have; with no language there is no header, as before.
+    assert_eq!(plain(&answer("```rust\nfn main() {", 36))[0].trim_end(), " ✧ ▎ rust");
+    assert_eq!(plain(&answer("```\nuno\n```", 36)).len(), 1);
+    // Too narrow for both, the language stays, on one row.
+    assert_eq!(plain(&answer("```typescript\nx\n```", 20))[0].trim_end(), " ✧ ▎ typescript");
+}
+
+#[test]
+fn a_table_has_its_columns_lined_up_in_cells_and_its_inline_marks_drawn() {
+    let source = "Cambios:\n| Archivo | Cambio | Riesgo |\n|:--|:-:|--:|\n| `theme.rs` | **+1** color | bajo |\n| 界.rs | a \\| b | medio |\n| solo |\nfin";
+    for (lines, lead) in [(answer(source, 60), "   "), (markdown(source, 60, Paper::flush(theme::CANVAS)), "")] {
+        let text = plain(&lines);
+        assert_eq!(text[1..], [
+            "Archivo     Cambio    Riesgo",
+            "────────   ────────   ──────",
+            "theme.rs   +1 color     bajo",
+            "界.rs       a | b      medio",
+            "solo",
+        ].map(|row| format!("{lead}{row}")).into_iter().chain([format!("{lead}fin")]).collect::<Vec<_>>());
+        assert_eq!(style_of(&lines, "Archivo").fg, Some(LAVENDER));
+        assert_eq!((style_of(&lines, "theme.rs").bg, style_of(&lines, "+1").fg), (Some(CHIP_BG), Some(STRONG)), "the look of any other words");
+        assert_eq!(style_of(&lines, "────────").fg, Some(theme::FAINT));
+    }
+}
+
+#[test]
+fn a_table_that_does_not_fit_is_a_record_per_row_and_loses_nothing() {
+    let source = "| Archivo | Cambio |\n|---|---|\n| theme.rs | un color nuevo en la tabla |\n| chat.rs | tres ramas | y una más |";
+    assert_eq!(plain(&answer(source, 30)), [
+        " ✧ Archivo  theme.rs",
+        "   Cambio   un color nuevo en",
+        "            la tabla",
+        "   ───────────────",
+        "   Archivo  chat.rs",
+        "   Cambio   tres ramas | y",
+        "            una más",
+    ]);
+    // No room beside the titles either: the values go under them.
+    assert_eq!(plain(&answer("| Archivo | Cambio |\n|---|---|\n| theme.rs | un color |", 20)), [" ✧ Archivo", "     theme.rs", "   Cambio", "     un color"]);
+    for width in 12..70 {
+        let lines = answer(source, width);
+        let all = plain(&lines).concat().replace([' ', '✧', '─', '|'], "");
+        assert!(lines.iter().all(|line| line.width() <= width), "{width}: {:#?}", plain(&lines));
+        for word in ["theme.rs", "nuevo", "ramas", "más"] { assert!(all.contains(word), "{width}, {word}: {all}"); }
+    }
+}
+
+#[test]
+fn bars_that_make_no_table_stay_prose_and_code_keeps_its_own() {
+    assert_eq!(plain(&answer("usa a | b\ny sigue", 60)), [" ✧ usa a | b", "   y sigue"]);
+    assert_eq!(plain(&answer("| a | b |\n|---|\n| c | d |", 60))[0], " ✧ | a | b |", "another number of columns under the titles");
+    assert_eq!(plain(&answer("a | b\n---", 60))[0], " ✧ a | b", "a rule is not the line of a table");
+    let code = plain(&answer("```\n| a |\n|---|\n```", 60));
+    assert!(code[0].contains("| a |") && code[1].contains("|---|"), "{code:?}");
+    assert_eq!(plain(&answer("| orden |\n|---|\n| `ls | wc` |", 60)), [" ✧ orden", "   ───────", "   ls | wc"]);
+}
+
+#[test]
+fn a_table_that_is_arriving_shows_whole_rows_only() {
+    let source = "Cambios:\n\n| Archivo | Cambio |\n|---|---|\n| theme.rs | uno |\n| chat.rs | dos |\n\nfin";
+    let mut log = Log::default();
+    for (n, c) in source.chars().enumerate() {
+        log.apply(&delta(&c.to_string()));
+        let text = plain(&rows(&log, 60, 30));
+        assert!(!text.join("\n").contains('|') && text.join("\n").matches('▌').count() == 1, "after {} characters: {text:#?}", n + 1);
+    }
+    let all = plain(&rows(&log, 60, 30));
+    assert_eq!(all[2..6], ["   Archivo    Cambio", "   ────────   ──────", "   theme.rs   uno", "   chat.rs    dos"], "{all:#?}");
+}
+
+/// Proposal 10: the words of a finished task's card are readable from its first frame, in the three themes.
+#[test]
+fn the_strongest_tint_of_an_arriving_card_keeps_its_words_readable() {
+    let mut lines = done_lines("Claude", "voybus", None, 60);
+    Arrival::Done.paint(&mut lines, 0);
+    for span in lines.iter().flat_map(|line| &line.spans).filter(|span| !span.content.trim().is_empty()) {
+        assert_eq!(span.style.bg, Some(theme::mix(NIGHT, theme::GOLD, DONE_FRESH)));
+        for name in theme::theme_names() {
+            let ratio = theme::contrast_under(name, span.style.fg.unwrap(), span.style.bg.unwrap());
+            assert!(ratio >= 4.5, "{name}: {:?} is {ratio:.2}:1", span.content);
+        }
+    }
+}
+
+#[test]
+fn only_a_named_block_that_the_copy_command_takes_offers_it() {
+    assert!(copies_named_code("a\n```rust\nlet x = 1;\nlet y = 2;\n```\nb"));
+    assert!(!copies_named_code("```rust\nx\n```\n```\ny\n```"), "it would copy the last one, which has no header");
+    assert!(!copies_named_code("```rust\nx") && !copies_named_code("sin código") && !copies_named_code("```rust\n\n```"));
+}
+
+// ---- The live row of a question (chat-design-proposals, proposal 8) ---------------------------------------------
+
+#[test]
+fn the_row_of_a_question_empties_its_bar_and_gives_up_the_bar_first_and_the_seconds_next() {
+    let line = |left, lit, width| plain(&[waiting_line(&Waiting { left, lit }, width)]).remove(0);
+    assert_eq!(line(Some(42), 7, 80), " ✧ ◆ Esperando tu respuesta  ·  caduca en 42 s  ━━━━━━━╌╌╌");
+    assert_eq!(line(Some(1), 1, 80), " ✧ ◆ Esperando tu respuesta  ·  caduca en 1 s  ━╌╌╌╌╌╌╌╌╌");
+    assert_eq!(line(Some(42), 7, 58), " ✧ ◆ Esperando tu respuesta  ·  caduca en 42 s", "no cell for the whole bar");
+    assert_eq!(line(Some(42), 7, 40), " ✧ ◆ Esperando tu respuesta");
+    assert_eq!(line(None, 0, 80), " ✧ ◆ Esperando tu respuesta", "no deadline to count");
+}
+
+// ---- Readable in every theme (chat-design-proposals, proposal 1) ------------------------------------------------
+
+/// Every word the conversation draws, whatever says it, is at least 4.5:1 on its own ground in the three themes, and no
+/// mark of the chat has an emoji form a console could draw in colours of its own.
+#[test]
+fn every_word_of_the_chat_is_readable_in_the_three_themes_and_no_mark_has_an_emoji_form() {
+    let mut log = Log::default();
+    log.push(Entry::User(Sent { text: "una pregunta del usuario".into(), at: Some((14, 32)) }));
+    assert!(theme::theme_names().iter().all(|name| theme::contrast_under(name, theme::NEUTRAL, USER_BG) >= 4.5), "the time of the user's turn, which has no letters");
+    log.apply(&say("un paso intermedio", false));
+    log.apply(&AetherEvent::Tool { tool: "read_file".into(), ok: true, summary: "x".into() });
+    log.apply(&AetherEvent::Tool { tool: "git_diff".into(), ok: false, summary: "x".into() });
+    log.apply(&AetherEvent::ToolWaiting { tool: "dispatch_mission".into(), summary: "esperando confirmación".into() });
+    log.apply(&say("# Uno\n## Dos\nprosa **fuerte** y `código`\n- punto\n1. número\n> cita\n```rust\nlet x = \"a\"; // nota\n```\n### Fuentes consultadas (este turno)\n- src/tui/chat.rs", true));
+    log.push(Entry::Done { who: "Claude".into(), project: "voybus".into(), unchanged: None });
+    log.push(Entry::Done { who: "Claude".into(), project: "voybus".into(), unchanged: Some("abc1234".into()) });
+    log.push(Entry::Paused { who: "Codex".into(), project: "voybus".into(), what: "espera 2 subagentes".into() });
+    log.push(Entry::Notice("un aviso".into()));
+    log.push(Entry::Error("sin red\nse agotó la espera".into()));
+    log.push(Entry::Output { title: "ayuda".into(), body: "líneas".into() });
+    log.push(Entry::Choice(chosen(Some("high"), Some("solo-gemini"), "una tarea")));
+    log.push_diff("-viejo\n+nuevo\n contexto");
+    let mut checked = 0;
+    let mut check = |what: &str, lines: &[Line]| {
+        for span in lines.iter().flat_map(|line| &line.spans) {
+            assert!(!span.content.chars().any(|c| "✔⚠✖❌✅⚡⏳".contains(c)), "{what}: {span:?}");
+            if span.content.chars().filter(|c| c.is_alphabetic()).count() < 2 { continue; }
+            let (text, on) = (span.style.fg.expect("a colour"), span.style.bg.expect("a ground"));
+            for theme in theme::theme_names() {
+                let ratio = theme::contrast_under(theme, text, on);
+                assert!(ratio >= 4.5, "{what}, {theme}: {:?} is {ratio:.2}:1", span.content);
+                checked += 1;
+            }
+        }
+    };
+    check("the conversation", &rows(&log, 100, usize::MAX));
+    for danger in [&[][..], &["borra archivos"]] {
+        let mut log = Log::default();
+        log.apply(&card_with_parts(danger, ""));
+        for card in [Card::Ask, Card::Keys, Card::Expired, Card::Closed] {
+            log.set_card(card);
+            check(&format!("{card:?}"), &rows(&log, 100, usize::MAX));
+        }
+        log.answer_card(Some(1));
+        check("answered", &rows(&log, 100, usize::MAX));
+    }
+    check("a new chat", &super::welcome::lines(120, 60));
+    assert!(checked > 200, "{checked}");
 }
 
 // ---- A new chat (`welcome`) -------------------------------------------------------------------------------------

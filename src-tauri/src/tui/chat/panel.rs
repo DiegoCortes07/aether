@@ -484,7 +484,35 @@ struct Asked {
     expires_at: u64,
 }
 
+/// What the live row of an open question says (chat-design-proposals, proposal 8): how long it still waits for the
+/// user. Only the picture of it: whether the question expired is the engine's to say (`question_expires`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::tui) struct Waiting {
+    /// Whole seconds left, the started one included, as the Bandeja counts them; none for a question without a deadline
+    /// worth counting.
+    pub(in crate::tui) left: Option<u64>,
+    /// How much of its time is left, in the cells of a bar of `Waiting::BAR`.
+    pub(in crate::tui) lit: usize,
+}
+
+impl Waiting {
+    /// Cells of the bar that empties beside the seconds.
+    pub(in crate::tui) const BAR: usize = 10;
+    /// The longest wait that is counted: a question lasts a minute, and a deadline far from that is no countdown.
+    const LONGEST_MS: u64 = 60 * 60 * 1000;
+
+    /// The question asked at `asked_at` that expires at `expires_at`, seen at `now` (ms since the epoch).
+    fn at(asked_at: u64, expires_at: u64, now: u64) -> Waiting {
+        let total = expires_at.saturating_sub(asked_at);
+        if total == 0 || total > Self::LONGEST_MS { return Waiting { left: None, lit: 0 }; }
+        let left = expires_at.saturating_sub(now).min(total).div_ceil(1000);
+        Waiting { left: Some(left), lit: (left as usize * Self::BAR).div_ceil(total.div_ceil(1000) as usize).min(Self::BAR) }
+    }
+}
+
 struct Turn {
+    /// It sends a message `/retry` would send again: not a command's job nor the answer to a question.
+    resendable: bool,
     handle: JoinHandle<()>,
     /// When Enter started it: the clock of the live row.
     started: Instant,
@@ -495,10 +523,12 @@ struct Turn {
 
 pub(in crate::tui) struct Panel {
     log: Log,
+    /// What arrived while it was looked at and still settles: since when, and the frame it is drawn at. One of a kind.
+    arrivals: Vec<(super::Arrival, Instant, usize)>,
     pub(in crate::tui) live_test: super::super::live_test_view::Viewer,
-    /// The whole conversation as drawn at one width (`rendered_rows`), and where the buttons of its open selector are
-    /// in it (`buttons`); laid out again only when the log or the width changed.
-    rendered: RefCell<Option<(usize, Rc<Vec<Line<'static>>>, Vec<super::Spot>)>>,
+    /// The whole conversation as drawn at one width (`rendered_rows`), and where the buttons of its open selector
+    /// (`buttons`) and its newest entries (`newest`) are in it; laid out again only when the log or the width changed.
+    rendered: RefCell<Option<(usize, Rc<Vec<Line<'static>>>, super::Noted)>>,
     selection_held: Cell<bool>,
     host: Option<assistant::HostObservation>,
     live_hidden: Option<crate::persistence::Hidden>,
@@ -551,6 +581,8 @@ pub(in crate::tui) struct Panel {
     pending_tasks: Vec<String>,
     /// The newest question a `Confirm` announced, until it is answered, cancelled or expires (S14).
     question: Option<Asked>,
+    /// What its live row says, as of the last `poll`: the row is drawn again when this changes, once a second.
+    waiting: Option<Waiting>,
     scoped_approval: Option<String>,
     /// The tool the running turn uses now and what it acts on (`AetherEvent::ToolStart`, S14), until its `Tool` arrives.
     using: Option<(String, String)>,
@@ -629,7 +661,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     pub(in crate::tui) fn new(engine: Arc<dyn Engine>, events: Receiver<AetherEvent>) -> Self {
         let log = Log::default();
         let edits = engine.edits_enabled();
-        Self { edits, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: Some(engine), events: Some(Box::new(move || events.try_recv().map(PanelEvent::Plain))), tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), question: None, scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT }
+        Self { edits, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, arrivals: Vec::new(), live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: Some(engine), events: Some(Box::new(move || events.try_recv().map(PanelEvent::Plain))), tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), question: None, waiting: None, scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT }
     }
 
     /// `/provider <name>` (T10, S10, S11): saves the choice through the assistant (one audited, atomic write), reads it back, and
@@ -1094,7 +1126,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         self.log.close_options(None);
         self.rendered.take();
         self.scroll.set(0);
-        self.turn = Some(Turn { handle, started: Instant::now(), done, result: None });
+        self.turn = Some(Turn { resendable: false, handle, started: Instant::now(), done, result: None });
         true
     }
 
@@ -1113,6 +1145,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             return CLEAR_BUSY;
         }
         self.log.clear();
+        self.arrivals.clear();
         self.rendered.take();
         self.scroll.set(0);
         self.mark = self.log.pushed();
@@ -1500,7 +1533,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     pub(in crate::tui) fn unavailable(reason: &str) -> Self {
         let mut log = Log::default();
         log.push(Entry::Notice(reason.to_owned()));
-        Self { edits: false, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: None, events: None, tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), question: None, scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT }
+        Self { edits: false, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, arrivals: Vec::new(), live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: None, events: None, tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), question: None, waiting: None, scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT }
     }
 
     /// First run: one non-blocking note suggesting `/setup`, only while `none_ready` and never after it was shown once. The offer
@@ -1541,9 +1574,34 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         self.turn.is_some()
     }
 
-    /// Whether a live row with a spinner is on screen: a running turn (and its tool row) or a running `!` line.
+    /// Whether something moves on screen: a live row with a spinner, of a running turn (and its tool row) or a running
+    /// `!` line, or an entry that just arrived and settles.
     pub(in crate::tui) fn moving(&self) -> bool {
-        self.turn.is_some() || self.shell.is_some()
+        self.turn.is_some() || self.shell.is_some() || !self.arrivals.is_empty()
+    }
+
+    /// `arrival` is now the newest entry of its kind. Only what the user sees arrive settles: with the view scrolled up,
+    /// or held by a selection, it is simply there; and what a resumed conversation shows was there already.
+    fn arrive(&mut self, arrival: super::Arrival) {
+        if self.scroll.get() > 0 || self.selection_held.get() { return; }
+        self.arrivals.retain(|(kind, ..)| *kind != arrival);
+        self.arrivals.push((arrival, Instant::now(), 0));
+    }
+
+    /// What settles now and the frame each is at.
+    pub(super) fn arriving(&self) -> impl Iterator<Item = (super::Arrival, usize)> + '_ {
+        self.arrivals.iter().map(|(arrival, _, frame)| (*arrival, *frame))
+    }
+
+    /// Moves the arrivals to the frame of now and forgets the ones that ended, so the loop rests again; whether any did.
+    fn animate_arrivals(&mut self) -> bool {
+        let mut moved = false;
+        self.arrivals.retain_mut(|(arrival, since, frame)| {
+            let now = (since.elapsed().as_millis() / FRAME.as_millis()) as usize;
+            moved |= std::mem::replace(frame, now) != now;
+            now < arrival.frames()
+        });
+        moved
     }
 
     /// A confirmation is waiting for the user's answer.
@@ -1574,6 +1632,12 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         Some(Activity { state: self.state, frame: self.frame, secs, cancelling: self.cancelling })
     }
 
+    /// The open question, as its live row shows it; `None` while a turn runs (its own row is the live one) and once it
+    /// was answered, cancelled or expired.
+    pub(in crate::tui) fn waiting(&self) -> Option<Waiting> {
+        self.waiting.filter(|_| self.asking && self.turn.is_none())
+    }
+
     /// The tool the running turn uses now and what it acts on (S14), as the engine announced them; `None` at rest and
     /// between tools.
     pub(in crate::tui) fn using(&self) -> Option<(&str, &str)> {
@@ -1584,7 +1648,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     /// Advances the live rows and expires a temporary note. True when either needs a redraw; separate from event polling.
     pub(in crate::tui) fn animate(&mut self) -> bool {
         // A running `!` line has a live row of its own (S14), whether or not a turn runs.
-        let shell = self.animate_shell();
+        let shell = self.animate_shell() | self.animate_arrivals();
         let mut expired = false;
         if let Some((deadline, timed_note)) = self.note_expires.as_ref() {
             // Legacy command handlers can replace the text directly. Their note has no deadline.
@@ -1646,10 +1710,16 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         let width = self.view.get().0;
         let mut cache = self.rendered.borrow_mut();
         if cache.as_ref().is_none_or(|(w, ..)| *w != width) {
-            let (rows, spots) = super::drawn(&self.log, width);
-            *cache = Some((width, Rc::new(rows), spots));
+            let (rows, noted) = super::laid_out(&self.log, width);
+            *cache = Some((width, Rc::new(rows), noted));
         }
         Rc::clone(&cache.as_ref().unwrap().1)
+    }
+
+    /// Where the newest entries a frame paints over are in those rows.
+    pub(super) fn newest(&self) -> super::Newest {
+        self.rendered_rows();
+        self.rendered.borrow().as_ref().map(|(_, _, noted)| noted.newest.clone()).unwrap_or_default()
     }
 
     pub(in crate::tui) fn transcript_top(&self) -> usize {
@@ -1767,8 +1837,9 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         // An answer («sí», «no», the dangerous-action phrase) is no message of the user's: `/retry` never resends it.
         if !answers {
             self.last_submitted = Some(text.to_owned());
+            if let Some(turn) = &mut self.turn { turn.resendable = true; }
         }
-        self.log.push(Entry::User(text.to_owned()));
+        self.log.push(Entry::User(super::Sent::at(text, crate::collector::now_ms())));
         self.rendered.take();
         if let Some(max) = cut {
             self.tell(format!("Tu mensaje tiene {length} caracteres; con este motor AETHER lee hasta {max}: recibió los primeros {max}."));
@@ -1824,6 +1895,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     /// with it. Not a message: the model never sees it and `/retry` is unaffected.
     pub(in crate::tui) fn note_done(&mut self, who: &str, project: &str) {
         self.log.push(Entry::Done { who: who.to_owned(), project: project.to_owned(), unchanged: None });
+        self.arrive(super::Arrival::Done);
         self.rendered.take();
     }
 
@@ -1838,7 +1910,9 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     /// with no commit and no diff, the turn left no result, so the card says «sin cambios» instead of a finished task.
     pub(in crate::tui) fn note_finished(&mut self, who: &str, project: &str, folder: Option<&str>) {
         let unchanged = folder.and_then(|folder| self.engine.as_ref().and_then(|engine| engine.mission_unchanged(folder)));
+        let finished = unchanged.is_none();
         self.log.push(Entry::Done { who: who.to_owned(), project: project.to_owned(), unchanged });
+        if finished { self.arrive(super::Arrival::Done); }
         self.rendered.take();
     }
 
@@ -1908,7 +1982,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         let card = self.question_keys() != Question::None;
         let (total, top) = (self.rendered_rows().len(), self.transcript_top());
         let cache = self.rendered.borrow();
-        let spots = cache.as_ref().map_or(&[][..], |(_, _, spots)| spots.as_slice());
+        let spots = cache.as_ref().map_or(&[][..], |(_, _, noted)| noted.spots.as_slice());
         spots.iter().filter(|spot| spot.card == card && spot.button < choices.len()).filter_map(|spot| {
             // The spot's row in the drawn conversation, then in the rows the frame showed.
             let row = total.checked_sub(spot.up + 1)?.checked_sub(top).filter(|row| *row < usize::from(area.height))?;
@@ -2040,6 +2114,9 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         // The open question first (S14): it decides whether the queue may go on.
         changed |= self.sync_question();
         changed |= self.send_queued();
+        // Its countdown is drawn under the conversation: the frame redraws with it, the laid out rows stay.
+        let waiting = self.question.filter(|_| self.asking && self.turn.is_none()).map(|asked| Waiting::at(asked.asked_at, asked.expires_at, crate::collector::now_ms()));
+        changed |= std::mem::replace(&mut self.waiting, waiting) != waiting;
         if let Some(message) = self.live_test.poll_journal() {
             if !message.is_empty() { self.print(("Pruebas en vivo".into(), message)); }
             changed = true;
@@ -2066,6 +2143,8 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         }
         let (mut changed, mut header) = (false, false);
         let mut drained = true;
+        // What these events brought into view (`arrive`); `None`: everything before it left the screen.
+        let mut arrived: Vec<Option<super::Arrival>> = Vec::new();
         if let Some(events) = &self.events {
             for taken in 0..=MAX_PER_TICK {
                 if taken == MAX_PER_TICK {
@@ -2153,11 +2232,22 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                             if matches!(event, AetherEvent::Confirm { .. } | AetherEvent::Say { is_final: true, .. } | AetherEvent::Cleared) {
                                 self.tool_started = None;
                             }
-                            changed |= self.log.apply(&event);
+                            let applied = self.log.apply(&event);
+                            changed |= applied;
+                            match (&event, self.log.entries.back()) {
+                                (AetherEvent::Cleared, _) => arrived.push(None),
+                                // Not the words that only repeat a card: they are not drawn.
+                                (AetherEvent::Say { is_final: true, .. }, Some(Entry::Aether { is_final: true, .. })) if applied => arrived.push(Some(super::Arrival::Answer)),
+                                (AetherEvent::Confirm { .. }, Some(Entry::Confirm { .. })) => arrived.push(Some(super::Arrival::Card)),
+                                _ => {}
+                            }
                         }
                     }
                 }
             }
+        }
+        for arrival in arrived {
+            match arrival { Some(arrival) => self.arrive(arrival), None => self.arrivals.clear() }
         }
         if drained {
             changed |= self.finish_turn();
@@ -2168,7 +2258,9 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     /// Joins the turn if `poll` already read its result.
     fn finish_turn(&mut self) -> bool {
         let Some(result) = self.turn.as_mut().and_then(|t| t.result.take()) else { return false };
+        let mut resendable = false;
         if let Some(turn) = self.turn.take() {
+            resendable = turn.resendable;
             let _ = turn.handle.join();
         }
         self.note = None;
@@ -2200,8 +2292,10 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                     None => {}
                 }
             }
-            Some(Err(message)) => self.log.push(Entry::Error(message)),
-            None => self.log.push(Entry::Error(DIED.into())),
+            failed => {
+                let message = match failed { Some(Err(message)) => message, _ => DIED.into() };
+                if resendable { self.log.push_resendable(message) } else { self.log.push(Entry::Error(message)) }
+            }
         }
         // A queued line has no binding to a confirmation. In particular, a «sí» typed while its card was still
         // being generated must neither answer the new card nor reach the model alone once the card is closed.

@@ -198,7 +198,7 @@ fn enter_sends_on_a_background_thread_and_the_ui_never_waits_for_the_turn() {
     assert_eq!(panel.submit("  hola  "), Submit::Sent);
     assert!(start.elapsed() < Duration::from_secs(1), "submit returned while the turn is held open");
     assert!(panel.busy());
-    assert!(matches!(panel.log().entries().last(), Some(Entry::User(t)) if t == "hola"));
+    assert!(matches!(panel.log().entries().last(), Some(Entry::User(t)) if t.text == "hola"));
     assert!(!panel.poll(), "nothing new while the turn is held: polling does not block either");
     fake.release.send(Ok(())).unwrap();
     wait_idle(&mut panel);
@@ -232,7 +232,7 @@ fn an_enter_during_a_turn_is_queued_shown_under_the_conversation_and_sent_in_ord
     wait_until(&mut panel, || said(&fake).len() == 2);
     assert!(panel.busy());
     assert_eq!(panel.queued(), ["tres"]);
-    assert!(matches!(panel.log().entries().last(), Some(Entry::User(t)) if t == "dos\nsegunda línea"), "{:?}", texts(&panel));
+    assert!(matches!(panel.log().entries().last(), Some(Entry::User(t)) if t.text == "dos\nsegunda línea"), "{:?}", texts(&panel));
     assert!(all_text(120, 40, &panel).contains("en cola (1)"));
     fake.release.send(Ok(())).unwrap();
     wait_until(&mut panel, || said(&fake).len() == 3);
@@ -363,7 +363,7 @@ fn an_open_question_card_offers_its_keys_only_while_no_turn_runs_and_the_engine_
     assert_eq!(panel.question_keys(), Question::Plain);
     assert_eq!(panel.log().card(), Card::Keys);
     let all = all_text(120, 60, &panel); // tall enough for the whole card under the large figure
-    assert!(all.contains("⚠ Crear repo") && all.contains("crear el repo demo") && all.contains("─●─  1  Sí   ─●─  2  No   ─●─  3  Otra respuesta"), "{all}");
+    assert!(all.contains("◆ Crear repo") && all.contains("crear el repo demo") && all.contains("─●─  1  Sí   ─●─  2  No   ─●─  3  Otra respuesta"), "{all}");
     // The engine no longer holds it (another window answered it): no key answers it, though the panel still asks.
     *fake.question.lock().unwrap() = None;
     assert_eq!(panel.question_keys(), Question::None);
@@ -622,7 +622,7 @@ fn the_panel_draws_the_universe_the_figure_and_the_conversation_at_120x60_and_80
         let inner = crate::tui::theme::block(crate::tui::AETHER_TITLE).inner(area);
         let rows: Vec<String> = (inner.y..inner.y + inner.height).map(|y| (inner.x..inner.x + inner.width).map(|x| buf[(x, y)].symbol()).collect()).collect();
         let all = rows.join("\n");
-        assert!(all.contains("hola AETHER") && all.contains("✧ Hola, Diego.") && all.contains("¿qué hay?") && all.contains("tú"), "{w}x{h}\n{all}");
+        assert!(all.contains("hola AETHER") && all.contains("✧ Hola, Diego.") && all.contains("❯ ¿qué hay?"), "{w}x{h}\n{all}");
         assert!(rows[rows.len() - 2].contains("¿qué hay?"), "newest just above the footer line\n{all}");
         let figure = universe::layout(inner).figure.expect("fits");
         assert_eq!((figure.width, figure.height), size, "{w}x{h}: a conversation keeps the figure its panel has room for");
@@ -879,6 +879,275 @@ fn the_state_pill_says_its_words_in_its_colour_with_no_glyph() {
     assert_eq!(pill(&panel), (" esperando tu respuesta ".to_owned(), theme::AMBER, theme::tint(theme::AMBER)));
 }
 
+/// `draw` with «Riel · Órbita» on, as the panel is drawn alone in `w`×`h` cells: no figure, a header of one row.
+fn rail_rows(w: u16, h: u16, panel: &Panel) -> (Vec<Row>, Rect) {
+    use crate::tui::interface::{set, Interface};
+    let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+    set(Interface::Rail);
+    terminal.draw(|f| crate::tui::chat::render(f, f.area(), panel)).unwrap();
+    set(Interface::Classic);
+    let buf = terminal.backend().buffer();
+    ((0..h).map(|y| (0..w).map(|x| buf[(x, y)].clone()).collect()).collect(), Rect::new(0, 0, w, h))
+}
+
+/// chat-design-proposals, proposal 4: with no figure the live row alone says what the turn does; the header keeps what
+/// the live row does not tell.
+#[test]
+fn without_the_figure_the_phase_is_said_once_by_the_live_row_and_the_header_keeps_the_pending_tasks() {
+    let (fake, tx, mut panel) = fixture(vec![], false);
+    panel.submit("hola");
+    tx.send(AetherEvent::State { state: "pensando" }).unwrap();
+    tx.send(AetherEvent::Tasks { tasks: vec!["leer el módulo".into(), "escribir las pruebas".into()] }).unwrap();
+    panel.poll();
+    let (rows, _) = rail_rows(100, 30, &panel);
+    let text: Vec<String> = rows.iter().map(|r| text_of(r)).collect();
+    let all = text.join("\n");
+    assert_eq!(all.to_lowercase().matches("pensando…").count(), 1, "{all}");
+    assert!(all.contains("✧ ◐ Pensando…") && text[0].trim_start().starts_with("✦ Pendientes · 2"), "{all}");
+    // No room for a conversation, so no live row: the header says it, or nobody would.
+    let (rows, _) = rail_rows(60, 1, &panel);
+    assert!(text_of(&rows[0]).contains("pensando…"), "{:?}", text_of(&rows[0]));
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+}
+
+/// chat-design-proposals, proposal 8: an open question says how long it still waits, in the live row's place.
+#[test]
+fn an_open_question_has_a_live_row_that_counts_down_and_its_buttons_stay_where_they_are_drawn() {
+    use crate::tui::theme;
+    let (fake, tx, mut panel) = fixture(vec![], false);
+    panel.submit("crea el repo");
+    ask(&fake, &tx, &[], crate::collector::now_ms() + 42_000);
+    panel.poll();
+    assert!(!rail_rows(100, 30, &panel).0.iter().any(|r| text_of(r).contains("caduca en")), "while the turn runs its own row is the live one");
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    panel.poll();
+    let (rows, inner) = rail_rows(100, 30, &panel);
+    let text: Vec<String> = rows.iter().map(|r| text_of(r)).collect();
+    let all = text.join("\n");
+    let live = text.iter().position(|r| r.contains("caduca en")).unwrap_or_else(|| panic!("{all}"));
+    assert_eq!(live, 28, "the last row over the footer: {all}");
+    assert!(text[live].starts_with(" ✧ ◆ Esperando tu respuesta  ·  caduca en 42 s  ━━━━━━━━━━"), "{:?}", text[live]);
+    assert!(text[live - 1].trim().is_empty() && text[live - 2].contains("─●─  1  Sí"), "{all}");
+    assert_eq!(all.matches("sperando tu respuesta").count(), 1, "said once, with no pill in the header: {all}");
+    assert!(rows[live].iter().all(|c| !c.modifier.contains(Modifier::BOLD) || matches!(c.symbol(), "✧" | " ")), "quiet while there is time");
+    // The buttons are clicked where the frame drew them, the new row counted.
+    crate::tui::interface::set(crate::tui::interface::Interface::Rail);
+    let buttons = panel.buttons(inner);
+    crate::tui::interface::set(crate::tui::interface::Interface::Classic);
+    assert_eq!(buttons.len(), 3);
+    for ((rect, _), label) in buttons.iter().zip(["Sí", "No", "Otra respuesta"]) {
+        let own: String = text[usize::from(rect.y)].chars().skip(usize::from(rect.x)).take(usize::from(rect.width)).collect();
+        assert!(own.trim_end().ends_with(label), "{own:?}");
+    }
+    // Scrolled up, the row stays. In the classic view the pill beside the figure still says it.
+    panel.scroll_by(3);
+    assert!(text_of(&rail_rows(100, 12, &panel).0[10]).contains("caduca en"));
+    // It is redrawn when its second changes, and only then: the laid out conversation is not touched.
+    let laid = panel.rendered_rows();
+    assert!(!panel.poll(), "the same second: nothing to draw");
+    let start = Instant::now();
+    while !panel.poll() {
+        assert!(start.elapsed() < Duration::from_secs(5), "the second never changed");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(Rc::ptr_eq(&laid, &panel.rendered_rows()), "the countdown lays nothing out again");
+    assert!(all_rail(&panel).contains("caduca en 41 s"));
+    // The last ten seconds are bold, and nothing blinks.
+    let (fake, tx, mut panel) = fixture(vec![], false);
+    ask(&fake, &tx, &[], crate::collector::now_ms() + 9_000);
+    panel.poll();
+    let (rows, _) = rail_rows(100, 30, &panel);
+    let row = &rows[28];
+    let words: Vec<_> = row.iter().filter(|c| c.symbol().chars().all(char::is_alphanumeric)).collect();
+    assert!(words.len() > 20 && words.iter().all(|c| c.modifier.contains(Modifier::BOLD) && !c.modifier.contains(Modifier::SLOW_BLINK) && c.fg == theme::AMBER), "{:?}", text_of(row));
+    // Expired, the row goes: the engine no longer holds the question.
+    let (fake, tx, mut panel) = fixture(vec![], false);
+    ask(&fake, &tx, &[], crate::collector::now_ms() + 100);
+    panel.poll();
+    std::thread::sleep(Duration::from_millis(150));
+    panel.poll();
+    let all = all_rail(&panel);
+    assert!(!all.contains("caduca en") && all.contains("○ Crear repo") && all.contains("la pregunta venció"), "{all}");
+    drop(fake);
+}
+
+#[test]
+fn the_bar_of_a_question_is_the_share_of_its_own_time_that_is_left() {
+    let at = |left_ms: u64| Waiting::at(1_000, 61_000, 61_000 - left_ms);
+    assert_eq!([60_000, 59_001, 42_000, 10_000, 1, 0].map(at), [(60, 10), (60, 10), (42, 7), (10, 2), (1, 1), (0, 0)].map(|(left, lit)| Waiting { left: Some(left), lit }));
+    assert_eq!(Waiting::at(1_000, 61_000, 0).left, Some(60), "a clock set back never counts past the whole wait");
+    assert_eq!([Waiting::at(1_000, u64::MAX, 2_000), Waiting::at(5, 5, 5)].map(|w| w.left), [None, None]);
+}
+
+fn all_rail(panel: &Panel) -> String {
+    rail_rows(100, 30, panel).0.iter().map(|r| text_of(r)).collect::<Vec<_>>().join("\n")
+}
+
+/// The colours of the first cell of `row` that shows `glyph`, in the row that says `words`.
+fn colours(panel: &Panel, words: &str, glyph: &str) -> (ratatui::style::Color, ratatui::style::Color) {
+    let rows = rail_rows(100, 30, panel).0;
+    let row = rows.iter().find(|row| text_of(row).contains(words)).unwrap_or_else(|| panic!("no row says {words}"));
+    let cell = row.iter().find(|cell| cell.symbol() == glyph).unwrap_or_else(|| panic!("no {glyph}: {}", text_of(row)));
+    (cell.fg, cell.bg)
+}
+
+/// Takes the arrivals `ms` back in time and moves them, as the loop would then.
+fn later(panel: &mut Panel, ms: u64) -> bool {
+    for (_, since, _) in &mut panel.arrivals { *since = since.checked_sub(Duration::from_millis(ms)).unwrap(); }
+    panel.animate()
+}
+
+/// chat-design-proposals, proposal 10: the three arrivals change colour alone, for as long as they say, and then the
+/// panel rests: nothing wakes the loop any more. The laid out rows are the ones they stay with from the first frame.
+#[test]
+fn what_arrives_settles_in_colour_once_and_then_the_loop_rests() {
+    use crate::tui::theme;
+    use ratatui::style::Color;
+    let answer: fn(&mut Panel, &Sender<AetherEvent>) = |panel, tx| { tx.send(AetherEvent::Say { text: "Listo, Diego.".into(), is_final: true }).unwrap(); panel.poll(); };
+    let card: fn(&mut Panel, &Sender<AetherEvent>) = |panel, tx| {
+        tx.send(AetherEvent::Confirm { title: "Crear repo".into(), what: "algo".into(), danger: vec![], parts: vec![], question: String::new(), expires_at: u64::MAX }).unwrap();
+        panel.poll();
+    };
+    let done: fn(&mut Panel, &Sender<AetherEvent>) = |panel, _| panel.note_done("Claude", "voybus");
+    let tint = theme::mix(super::super::NIGHT, theme::GOLD, 0.14);
+    for (name, arrive, words, glyph, frames, rest, from) in [
+        ("answer", answer, "Listo, Diego.", "✧", 4, (Some(super::super::LAVENDER), None), (Some(super::super::TEXT), None)),
+        ("card", card, "Crear repo", "▌", 3, (Some(theme::AMBER), None), (None, None)),
+        ("done", done, "Claude terminó su tarea", "▌", 6, (Some(theme::GOLD), Some(tint)), (Some(theme::GOLD), None)),
+    ] {
+        let is = |seen: (Color, Color), want: (Option<Color>, Option<Color>)| want.0.is_none_or(|fg| fg == seen.0) && want.1.is_none_or(|bg| bg == seen.1);
+        let (_, tx, mut panel) = fixture(vec![turn("user", "hola")], false);
+        assert!(!panel.moving(), "{name}: history never settles");
+        arrive(&mut panel, &tx);
+        let text = all_rail(&panel);
+        let laid = panel.rendered_rows();
+        let mut seen = vec![colours(&panel, words, glyph)];
+        assert!(panel.moving() && is(seen[0], from) && !is(seen[0], rest), "{name}: {seen:?}");
+        for frame in 1..frames {
+            assert!(later(&mut panel, 100) && panel.moving(), "{name}, frame {frame}");
+            let now = colours(&panel, words, glyph);
+            assert!(!seen.contains(&now) && !is(now, rest), "{name}, frame {frame}: each one is a step: {seen:?}, {now:?}");
+            assert_eq!(all_rail(&panel), text, "{name}, frame {frame}: no word and no row moves");
+            seen.push(now);
+        }
+        assert!(later(&mut panel, 100), "{name}: the frame that leaves it as it stays is drawn");
+        assert!(is(colours(&panel, words, glyph), rest) && !panel.moving(), "{name}");
+        assert!(!later(&mut panel, 1_000), "{name}: and nothing more");
+        assert_eq!(panel.rendered_rows(), laid, "{name}: a selection never saw it");
+    }
+}
+
+#[test]
+fn nothing_settles_out_of_view_nor_in_a_conversation_that_was_there_already() {
+    let say = |text: &str| AetherEvent::Say { text: text.into(), is_final: true };
+    // Scrolled up, what arrives is below the view.
+    let mut panel = long_chat();
+    rail_rows(60, 12, &panel);
+    panel.scroll_by(5);
+    panel.note_done("Claude", "voybus");
+    assert!(!panel.moving());
+    // Another conversation takes the place of the one something was arriving in.
+    let (_, tx, mut panel) = fixture(vec![], false);
+    tx.send(say("Listo.")).unwrap();
+    panel.poll();
+    assert!(panel.moving());
+    panel.show_turns(&[turn("user", "antes"), turn("aether", "una respuesta de antes")]);
+    assert!(!panel.moving());
+    assert_eq!(colours(&panel, "una respuesta de antes", "✧").0, super::super::LAVENDER);
+    // So does deleting it.
+    tx.send(say("Otra.")).unwrap();
+    tx.send(AetherEvent::Cleared).unwrap();
+    panel.poll();
+    assert!(!panel.moving());
+    // An intermediate step is not the answer, and a session that changed nothing finished no task.
+    tx.send(AetherEvent::Say { text: "un paso".into(), is_final: false }).unwrap();
+    panel.poll();
+    assert!(!panel.moving());
+}
+
+/// chat-design-proposals, proposal 5: a message says when it was sent, the one just sent and the one of a resumed
+/// conversation alike; a stored turn without a time says none.
+#[test]
+fn a_message_of_the_users_says_the_time_it_was_sent_at() {
+    let clock = |ms: u64| { let (_, h, m) = crate::tui::quota::local_clock(ms).unwrap(); format!("{h:02}:{m:02}") };
+    let stored = 1_700_000_000_000;
+    let (_, _tx, mut panel) = fixture(vec![AetherTurn { ts: stored, ..turn("user", "con hora") }, turn("user", "sin hora")], false);
+    let before = crate::collector::now_ms();
+    assert_eq!(panel.submit("recién enviado"), Submit::Sent);
+    let after = crate::collector::now_ms();
+    let all = all_rail(&panel);
+    let row = |words: &str| all.lines().find(|row| row.contains(words)).unwrap_or_else(|| panic!("{words}: {all}")).to_owned();
+    assert!(row("❯ con hora").contains(&clock(stored)), "{all}");
+    assert!(!row("❯ sin hora").contains(':'), "{all}");
+    assert!([before, after].iter().any(|ms| row("❯ recién enviado").contains(&clock(*ms))), "{all}");
+}
+
+/// chat-design-proposals, proposal 7: the newest answer's last block says how it is copied, and only on the screen: the
+/// laid out rows, which a selection copies and compares, never change when a newer answer takes the reminder away.
+#[test]
+fn the_last_block_of_the_newest_answer_says_how_to_copy_it_without_changing_the_laid_out_rows() {
+    const HINT: &str = "/copy código  ·  1 línea";
+    let code = |n: usize| format!("Prueba {n}:\n```rust\nlet a{n} = 1;\n```\ny:\n```sh\nls {n}\n```");
+    let (_, tx, mut panel) = fixture(vec![turn("aether", &code(1))], false);
+    let all = all_rail(&panel);
+    assert_eq!(all.matches("/copy").count(), 1, "the last block alone: {all}");
+    assert!(all.lines().any(|row| row.contains("▎ sh") && row.trim_end().ends_with(HINT)), "{all}");
+    let before = panel.rendered_rows();
+    assert!(!before.iter().any(|row| row.spans.iter().any(|s| s.content.contains("/copy"))));
+    tx.send(AetherEvent::Say { text: code(2), is_final: true }).unwrap();
+    panel.poll();
+    let all = all_rail(&panel);
+    assert!(all.matches("/copy").count() == 1 && all.find("ls 1").unwrap() < all.find("/copy").unwrap(), "{all}");
+    assert_eq!(panel.rendered_rows()[..before.len()], before[..], "the rows of the older answer are the ones they were");
+    // Scrolled out of view there is nothing to paint on; too narrow, nothing is painted.
+    rail_rows(100, 8, &panel);
+    panel.scroll_by(6);
+    assert!(!rail_rows(100, 8, &panel).0.iter().any(|row| text_of(row).contains("/copy")));
+    panel.scroll_by(-6);
+    assert!(!rail_rows(30, 30, &panel).0.iter().any(|row| text_of(row).contains("/copy")));
+}
+
+/// chat-design-proposals, proposal 9: the error of a message says how to send it again; that of a command, of an answer
+/// to a question or of an older message does not, because `/retry` would send something else.
+#[test]
+fn only_the_error_of_the_last_message_offers_to_send_it_again() {
+    const HINT: &str = "/retry lo envía otra vez";
+    let (fake, tx, mut panel) = fixture(vec![], false);
+    let fail = |panel: &mut Panel, why: &str| {
+        fake.release.send(Err(why.into())).unwrap();
+        wait_idle(panel);
+    };
+    panel.submit("¿qué hay?");
+    fail(&mut panel, "sin red");
+    let all = all_rail(&panel);
+    assert!(all.contains("▌ ✕ sin red") && all.matches(HINT).count() == 1, "{all}");
+    assert_eq!(said(&fake), ["¿qué hay?"], "it only says so: nothing is sent by itself");
+    // The next message: the older error no longer offers what would now send another thing, and a second one does.
+    panel.submit("otra cosa");
+    assert!(!all_rail(&panel).contains(HINT), "{}", all_rail(&panel));
+    fail(&mut panel, "sigue sin red");
+    let all = all_rail(&panel);
+    assert!(all.matches(HINT).count() == 1 && all.find("sigue sin red").unwrap() < all.find(HINT).unwrap(), "{all}");
+    // A command that fails: `/retry` would send the message before it.
+    panel.submit("una más");
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    assert!(panel.start(panel.engine.clone().unwrap(), STATE_COMMAND, |_| Err("no existe esa misión".into())));
+    wait_idle(&mut panel);
+    let all = all_rail(&panel);
+    assert!(all.contains("✕ no existe esa misión") && !all.contains(HINT), "{all}");
+    // An answer to a question is no message.
+    ask(&fake, &tx, &[], crate::collector::now_ms() + 60_000);
+    panel.poll();
+    panel.submit("sí");
+    *fake.question.lock().unwrap() = None;
+    fail(&mut panel, "no pude crearlo");
+    let all = all_rail(&panel);
+    assert!(all.contains("✕ no pude crearlo") && !all.contains(HINT), "{all}");
+}
+
 /// Where the half blocks of the figure are inside the panel, as (column, row) offsets; nothing else draws one.
 fn figure_cells(rows: &[Row]) -> Vec<(usize, usize)> {
     rows.iter().enumerate().flat_map(|(y, row)| row.iter().enumerate().filter(|(_, c)| matches!(c.symbol(), "▀" | "▄")).map(move |(x, _)| (x, y))).collect()
@@ -1111,7 +1380,7 @@ fn a_real_turn_is_recorded_and_the_next_start_opens_empty_with_the_conversation_
     wait_idle(&mut panel);
     panel.poll();
     assert_eq!(
-        panel.log().entries().cloned().collect::<Vec<_>>(),
+        panel.log().entries().map(Entry::untimed).collect::<Vec<_>>(),
         [Entry::User("hola".into()), Entry::Aether { text: "Hola desde la TUI.".into(), is_final: true }],
         "the user turn first, then what AETHER said (the final Say event), each once"
     );
@@ -2298,30 +2567,39 @@ fn the_tool_in_use_is_a_live_row_above_the_turn_that_turns_with_the_tick_and_its
     let (rows, _) = screen(120, 40, &panel);
     let text: Vec<String> = rows.iter().map(|r| text_of(r)).collect();
     let live = text.iter().position(|r| r.contains("Buscando información…")).expect("the live row");
-    assert!(text[live - 1].contains("◓ usando  terminal_agents  t-gs1 …"), "right above the live row: {text:#?}");
+    // chat-design-proposals, proposal 6: the last place of the trail, where its finished row will stay, under what came
+    // before it and a blank row over the live one.
+    assert!(text[live - 2].contains("╰ ◓  terminal_agents   t-gs1") && text[live - 1].trim().is_empty(), "{text:#?}");
+    assert!(text[live - 3].contains("¿qué hace el agente?"), "it hugs what came before, as a finished one does: {text:#?}");
     assert!(!texts(&panel).iter().any(|t| t.contains("t-gs1")), "a live row, not an entry of the log");
     // It turns with the tick of the live row.
     panel.set_frame(1);
-    assert!(all_text(120, 40, &panel).contains("◑ usando  terminal_agents"));
+    assert!(all_text(120, 40, &panel).contains("◑  terminal_agents"));
     // What it acts on is cleaned like every text of the log.
     tx.send(AetherEvent::ToolStart { tool: "read_file".into(), summary: "notas\u{1b}[31m.md".into() }).unwrap();
     panel.poll();
     let all = all_text(120, 60, &panel); // tall enough for the whole card under the large figure
-    assert!(all.contains("usando  read_file  notas.md …") && !all.contains('\u{1b}'), "the escape sequence is dropped: {all}");
+    assert!(all.contains("◑  read_file         notas.md") && !all.contains('\u{1b}'), "the escape sequence is dropped: {all}");
+    let row_of = |panel: &Panel| all_text(120, 60, panel).lines().position(|row| row.contains(" read_file ")).expect("its row");
+    let running = row_of(&panel);
     // Its result ends it: the finished chip, as before (a failure says «falló», a success nothing).
     tx.send(AetherEvent::Tool { tool: "read_file".into(), ok: false, summary: "sin acceso".into() }).unwrap();
     panel.poll();
     assert_eq!(panel.using(), None);
     let all = all_text(120, 60, &panel); // tall enough for the whole card under the large figure
-    assert!(!all.contains("usando") && all.contains(" read_file  falló") && !all.contains("sin acceso"), "{all}");
+    let ended = all.lines().find(|row| row.contains(" read_file ")).unwrap().trim_end_matches(['│', ' ']);
+    assert!(ended.contains("╰ ✕  read_file ") && ended.ends_with("falló") && !all.contains("sin acceso"), "{all}");
+    assert_eq!(row_of(&panel), running, "it ends where it ran: nothing moves");
     tx.send(AetherEvent::ToolStart { tool: "terminal_agents".into(), summary: String::new() }).unwrap();
     panel.poll();
-    assert!(all_text(120, 40, &panel).contains("usando  terminal_agents  …"), "nothing to name: just the tool");
+    let all = all_text(120, 60, &panel);
+    assert!(all.contains("├ ✕  read_file ") && all.contains("╰ ◑  terminal_agents "), "nothing to name: just the tool, joined to the one before it: {all}");
     // The turn's end takes it away too.
     fake.release.send(Ok(())).unwrap();
     wait_idle(&mut panel);
     assert_eq!(panel.using(), None);
-    assert!(!all_text(120, 40, &panel).contains("usando"));
+    let all = all_text(120, 60, &panel);
+    assert!(!all.contains("terminal_agents") && all.contains("╰ ✕  read_file "), "{all}");
 }
 
 #[test]
@@ -2336,7 +2614,7 @@ fn a_short_panel_keeps_the_live_row_before_the_tool_and_the_queue() {
         let mut terminal = Terminal::new(TestBackend::new(60, h)).unwrap();
         terminal.draw(|f| crate::tui::chat::render(f, f.area(), &panel)).unwrap();
         let all: String = terminal.backend().buffer().content.iter().map(|c| c.symbol()).collect();
-        let (live, tool, queue) = (all.contains("Escuchando…"), all.contains("usando"), all.contains("en cola (1)"));
+        let (live, tool, queue) = (all.contains("Escuchando…"), all.contains(" terminal_agents "), all.contains("en cola (1)"));
         assert!((!tool || live) && (!queue || live) && (!queue || tool), "{h}: the live row first, then the tool, then the queue");
         full |= live && tool && queue && all.contains("› dos");
     }
@@ -2393,7 +2671,7 @@ fn a_new_step_or_the_answer_ends_the_tool_in_use_even_for_a_tool_that_sends_no_r
     tx.send(AetherEvent::State { state: "pensando" }).unwrap();
     panel.poll();
     assert_eq!(panel.using(), None, "the next step: the tool is done");
-    assert!(!all_text(120, 40, &panel).contains("usando"));
+    assert!(!all_text(120, 40, &panel).contains("list_projects"));
     tx.send(AetherEvent::ToolStart { tool: "memory_status".into(), summary: String::new() }).unwrap();
     tx.send(AetherEvent::State { state: "hablando" }).unwrap();
     panel.poll();
@@ -2888,9 +3166,9 @@ fn a_root_session_that_finished_is_told_in_a_gold_card_that_is_not_a_message() {
     assert!(matches!(panel.log().entries().last(), Some(Entry::Done { who, project, unchanged: None }) if who == "Claude" && project == "blog"));
     let (rows, _) = screen(100, 20, &panel);
     let text: Vec<String> = rows.iter().map(|r| text_of(r)).collect();
-    let head = text.iter().position(|r| r.contains("✔ Claude terminó su tarea")).unwrap_or_else(|| panic!("{text:#?}"));
+    let head = text.iter().position(|r| r.contains("✓ Claude terminó su tarea")).unwrap_or_else(|| panic!("{text:#?}"));
     assert!(text[head + 1].contains("proyecto blog"), "{text:#?}");
-    let gold = rows[head].iter().find(|c| c.symbol() == "✔").map(|c| c.fg);
+    let gold = rows[head].iter().find(|c| c.symbol() == "✓").map(|c| c.fg);
     assert_eq!(gold, Some(crate::tui::theme::GOLD), "the head is the gold nothing else in the chat uses");
     // Not a message of the user's nor of the model's: nothing was said and `/copy` has nothing to take.
     assert!(fake.said.lock().unwrap().is_empty());
@@ -2910,7 +3188,7 @@ fn a_root_session_that_only_paused_is_one_quiet_row_that_says_what_it_waits_for_
     // The panel is narrow: the row wraps, so what it says is read with its rows joined.
     let said = |panel: &Panel| all_text(100, 40, panel).split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(said(&panel).contains("‖ Claude en pausa · espera 2 subagentes · proyecto blog"), "{text:#?}");
-    assert!(!text.join("\n").contains("terminó su tarea") && !text.join("\n").contains('✔'), "{text:#?}");
+    assert!(!text.join("\n").contains("terminó su tarea") && !text.join("\n").contains('✓'), "{text:#?}");
     assert!(rows[at].iter().all(|c| c.fg != crate::tui::theme::GOLD), "quiet: none of the finished card's gold");
     // The same session pauses again (its wake-up turn launched something else): the row says the new wait, once.
     panel.note_paused("Claude", "blog", "espera 1 proceso en segundo plano");
@@ -2923,7 +3201,7 @@ fn a_root_session_that_only_paused_is_one_quiet_row_that_says_what_it_waits_for_
     let all = said(&panel);
     assert_eq!(all.matches("en pausa").count(), 2, "{all}");
     assert!(all.contains("‖ Codex en pausa · espera 1 subagente") && !all.contains("Codex en pausa · espera 1 subagente · proyecto"), "{all}");
-    assert!(all.find("Codex en pausa").unwrap() < all.find("✔ Claude terminó su tarea").unwrap(), "{all}");
+    assert!(all.find("Codex en pausa").unwrap() < all.find("✓ Claude terminó su tarea").unwrap(), "{all}");
     // Not a message: nothing was said and `/copy` has nothing to take.
     assert!(fake.said.lock().unwrap().is_empty() && panel.log().replies().is_empty() && !panel.busy());
 }
@@ -2933,7 +3211,7 @@ fn a_finished_card_with_no_project_says_only_who_and_a_long_name_wraps() {
     let (_, _, mut panel) = fixture(vec![], false);
     panel.note_done("Gentle Shell con un nombre muy muy largo para que no quepa en una sola fila del panel", "");
     let all = all_text(60, 20, &panel);
-    assert!(all.contains("✔ Gentle Shell"), "{all}");
+    assert!(all.contains("✓ Gentle Shell"), "{all}");
     assert!(all.contains("fila del panel"), "the whole name is there, wrapped: {all}");
     assert!(!all.contains("proyecto"), "{all}");
 }
@@ -2991,7 +3269,7 @@ fn an_open_card_offers_its_three_buttons_and_an_answer_keeps_its_button_lit() {
         wait_idle(&mut panel);
         assert_eq!(panel.choices(), [sends("sí"), sends("no"), Choice::Focus]);
         let all = all_text(120, 40, &panel);
-        assert!(all.contains("⚠ Crear repo") && all.contains("crear el repo demo") && all.contains(CARD_BUTTONS), "{all}");
+        assert!(all.contains("◆ Crear repo") && all.contains("crear el repo demo") && all.contains(CARD_BUTTONS), "{all}");
         // The loop submits a chosen button like a typed line: one path for both.
         assert_eq!(panel.submit_input(words, None), Submit::Sent);
         assert!(panel.choices().is_empty(), "{words}: a closed selector takes no key and no click");
@@ -3042,7 +3320,7 @@ fn an_option_of_the_models_is_chosen_by_sending_its_label_as_the_users_message()
     let all = all_text(120, 40, &panel);
     assert!(all.contains("¿Publico ya o espero a las pruebas?") && all.contains("─●─  1  Publicar ahora   ─●─  2  Esperar a las pruebas"), "{all}");
     assert_eq!(panel.submit_input("Esperar a las pruebas", None), Submit::Sent);
-    assert!(matches!(panel.log().entries().last(), Some(Entry::User(text)) if text == "Esperar a las pruebas"), "{:?}", texts(&panel));
+    assert!(matches!(panel.log().entries().last(), Some(Entry::User(sent)) if sent.text == "Esperar a las pruebas"), "{:?}", texts(&panel));
     assert_eq!((picks(&panel), panel.choices()), (vec![Pick::Chosen(1)], vec![]));
     wait_until(&mut panel, || said(&fake).len() == 1);
     assert_eq!(said(&fake), ["Esperar a las pruebas"]);
@@ -3190,7 +3468,8 @@ fn s4_tool_buffer_shows_emitted_duration_and_toggles_only_the_latest_detail() {
     panel.poll();
     let text = |panel: &Panel| screen(80, 24, panel).0.iter().map(|row| text_of(row)).collect::<Vec<_>>().join("\n");
     let collapsed = text(&panel);
-    assert!(collapsed.contains("read_file  src/latest.rs ok · 37 ms"), "{collapsed}");
+    let row = collapsed.lines().find(|row| row.contains("read_file")).unwrap().trim_end_matches(['│', ' ']);
+    assert!(row.contains("╰ ✓  read_file         src/latest.rs  ") && row.ends_with(" 37 ms"), "{collapsed}");
     assert!(!collapsed.contains("Argumento:") && !collapsed.contains("raw output"));
     panel.toggle_tool_detail();
     let expanded = text(&panel);
@@ -3220,10 +3499,11 @@ fn calls_of_the_same_tool_in_a_row_are_one_row_that_counts_them_and_a_failure_ke
     panel.poll();
     let rows: Vec<String> = screen(100, 30, &panel).0.iter().map(|row| text_of(row)).filter(|r| !r.trim().is_empty()).collect();
     let text = rows.join("\n");
-    assert!(text.contains("session_read ×2  s2 ok · 30 ms"), "{text}");
-    assert!(text.contains("read_file ×3  c.rs ok · 60 ms"), "{text}");
-    assert!(text.contains("read_file  secret.rs falló"), "a failure has its own row: {text}");
-    assert!(text.contains("read_file  d.rs ok · 7 ms") && text.contains("git  status ok · 3 ms"), "{text}");
+    let row = |start: &str, end: &str| rows.iter().any(|row| row.contains(start) && row.trim_end_matches(['│', ' ']).ends_with(end));
+    assert!(row("├ ✓  session_read ×2   s2  ", " 30 ms"), "{text}");
+    assert!(row("├ ✓  read_file ×3      c.rs  ", " 60 ms"), "{text}");
+    assert!(row("├ ✕  read_file         secret.rs  ", " falló · 5 ms"), "a failure has its own row: {text}");
+    assert!(row("├ ✓  read_file         d.rs  ", " 7 ms") && row("╰ ✓  git               status  ", " 3 ms"), "{text}");
     assert_eq!(rows.iter().filter(|r| r.contains("read_file")).count(), 3, "{text}");
     // Every argument of the folded calls is in its detail.
     assert_eq!(panel.log().entries().count(), 5);
@@ -3379,8 +3659,9 @@ fn a_tool_call_that_ends_at_a_confirmation_is_a_waiting_row_with_no_duration_tha
     send(AetherEvent::ToolWaiting { tool: "dispatch_mission".into(), summary: "esperando confirmación".into() }, 361);
     panel.poll();
     let text = screen(80, 24, &panel).0.iter().map(|row| text_of(row)).collect::<Vec<_>>().join("\n");
-    assert!(text.contains("dispatch_mission  C:/proj esperando confirmación"), "{text}");
-    assert!(!text.contains("falló") && !text.contains("361 ms") && !text.contains("usando dispatch_mission"), "{text}");
+    let row = text.lines().find(|row| row.contains("dispatch_mission")).unwrap().trim_end_matches(['│', ' ']);
+    assert!(row.contains("╰ ◆  dispatch_mission  C:/proj") && row.ends_with(" esperando confirmación"), "{text}");
+    assert!(!text.contains("falló") && !text.contains("361 ms") && text.matches("dispatch_mission").count() == 1, "{text}");
 }
 
 #[test]
@@ -3394,7 +3675,7 @@ fn a_session_that_closed_its_turn_in_a_mission_with_no_commit_and_no_diff_is_not
     let head = text.iter().position(|r| r.contains("○ Gentle Shell cerró su turno sin cambios")).unwrap_or_else(|| panic!("{text:#?}"));
     assert!(text[head + 1].contains("proyecto analizar"), "{text:#?}");
     assert!(text[head + 2].contains("la misión sigue en f48c900: sin commits ni diff, nada que revisar"), "{text:#?}");
-    assert!(!text.iter().any(|r| r.contains("terminó su tarea") || r.contains('✔')), "{text:#?}");
+    assert!(!text.iter().any(|r| r.contains("terminó su tarea") || r.contains('✓')), "{text:#?}");
     let mark = rows[head].iter().find(|c| c.symbol() == "○").map(|c| c.fg);
     assert_eq!(mark, Some(crate::tui::theme::AMBER), "amber, not the gold of a finished task");
     // Any other folder, or none, keeps the gold card of a finished task.
@@ -3403,7 +3684,7 @@ fn a_session_that_closed_its_turn_in_a_mission_with_no_commit_and_no_diff_is_not
         assert!(matches!(panel.log().entries().last(), Some(Entry::Done { who, unchanged: None, .. }) if who == "Claude"));
     }
     let (rows, _) = screen(110, 30, &panel);
-    assert!(rows.iter().any(|r| text_of(r).contains("✔ Claude terminó su tarea")));
+    assert!(rows.iter().any(|r| text_of(r).contains("✓ Claude terminó su tarea")));
 }
 
 #[test]

@@ -309,6 +309,30 @@ fn event_loop() {
 
 /// What one frame of «Riel · Órbita» costs (bandeja-riel-orbita S12) with 1 and 5 busy agents: at rest, and at each
 /// animation frame while they work (`Board::set_phase`, which moves the moons of the orbit and nothing else).
+/// What one piece of a streamed answer costs (chat-design-proposals, proposal 3): the piece applied and the conversation
+/// laid out again, for an answer that is already `kb` long.
+#[test]
+#[ignore = "measurement: prints timings, asserts nothing about them"]
+fn streamed_piece() {
+    let paragraph = "## Paso\nRevisé **tres archivos** y cambié `src/tui/chat.rs`. Sigue una frase larga para que la línea envuelva varias veces en el panel.\n\n- un punto con `código`\n- otro punto\n\n```rust\nlet paso = \"uno\"; // nota\n```\n";
+    for kb in [1, 4, 16, 32] {
+        let mut log = chat::Log::from_history(&conversation(20));
+        while_len(&mut log, paragraph, kb * 1024);
+        let times = timed(60, || {
+            log.apply(&AetherEvent::SayDelta { text: "palabra ".into() });
+            std::hint::black_box(chat::drawn(&log, 120));
+        });
+        println!("streamed piece, answer of {kb} KB: {}", summary(times));
+    }
+}
+
+/// Streams whole copies of `text` into `log` until the answer is at least `len` bytes.
+fn while_len(log: &mut chat::Log, text: &str, len: usize) {
+    for _ in 0..len.div_ceil(text.len()) {
+        log.apply(&AetherEvent::SayDelta { text: text.into() });
+    }
+}
+
 #[test]
 #[ignore = "measurement: prints timings, asserts nothing about them"]
 fn rail_frame() {
