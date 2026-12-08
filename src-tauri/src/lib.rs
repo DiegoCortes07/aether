@@ -32,6 +32,7 @@ pub mod offline;
 pub mod observer;
 pub mod file_diff;
 pub mod codex_watcher;
+pub mod agy_statusline;
 pub mod agy_usage;
 pub mod backfill;
 pub mod opencode_usage;
