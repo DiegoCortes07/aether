@@ -66,6 +66,7 @@ pub(crate) mod agents;
 pub(crate) mod conversation;
 pub(crate) mod direct;
 pub(crate) mod dispatch;
+pub(crate) mod changes;
 pub(crate) mod edit;
 mod read_progress;
 mod code_facts;
