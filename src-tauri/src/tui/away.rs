@@ -7,7 +7,7 @@
 //!   works, and at once on focus lost and on quit, so the time with Aether closed counts too.
 //! - **When it is said.** On coming back: the focus gained, the first input after the gap, or Aether's start.
 //! - **What it says.** The observer's report since the last look (`Request::Away`: errors, loops, quotas nearly spent,
-//!   finished turns with their files and turns), and who waits for the user right now, from the radar, with how long.
+//!   observed closed turns with their files and turns), and who waits for the user right now, from the radar, with how long.
 //!   The observer is asked off the loop's thread; no answer in time, or an older observer, says nothing.
 use crate::away::{AwayReport, RowKind};
 use std::sync::mpsc::{self, Receiver};
@@ -132,7 +132,7 @@ pub(super) struct Waiting {
     pub(super) since: u64,
 }
 
-/// The message: worst first, «✕» what went wrong, «◆» who waits for the user now, «✓» what finished, then how many
+/// The message: worst first, «✕» what went wrong, «◆» who waits for the user now, «○» observed turns, then how many
 /// more; `None` when there is nothing to tell. `name` turns an agent's key («claude») into its name.
 pub(super) fn message(report: &AwayReport, waiting: &[Waiting], now: u64, name: impl Fn(&str) -> String) -> Option<String> {
     let who = |agent: &str, folder: &str| if folder.is_empty() { name(agent) } else { format!("{} · {folder}", name(agent)) };
@@ -157,7 +157,8 @@ pub(super) fn message(report: &AwayReport, waiting: &[Waiting], now: u64, name: 
         lines.push(format!("◆ {who} te espera hace {}", ago(now.saturating_sub(wait.since))));
     }
     for row in report.rows.iter().filter(|row| row.kind == RowKind::Finished) {
-        let mut line = format!("✓ {} terminó", who(&row.agent, &row.folder));
+        // The observer reports a substantial closed turn here, not a declaration of task completion.
+        let mut line = format!("○ {} cerró un turno (observado)", who(&row.agent, &row.folder));
         if let Some(files) = row.files.filter(|files| *files > 0) {
             line.push_str(&format!(" · {files} {}", if files == 1 { "archivo" } else { "archivos" }));
         }

@@ -53,14 +53,151 @@ fn finish_turn_at(n: &Notifier, session: &str, project: &str, end: u64) {
     let mut edit = event(session, project, end - 3_000, Kind::ToolStart);
     edit.tool = Some("Edit".into());
     n.on_event(&edit, end);
+    n.on_event(&declaration(session, project, end), end);
     n.on_event(&event(session, project, end, Kind::TurnEnd), end);
 }
 
 fn finish_turn(n: &Notifier, session: &str) { finish_turn_at(n, session, PROJECT, T0); }
 
+fn declaration(session: &str, project: &str, ts: u64) -> AgentEvent {
+    let mut e = event(session, project, ts, Kind::Message);
+    e.text = Some("AETHER:TASK_DONE".into());
+    e
+}
+
+#[test]
+fn waits_and_undeclared_turns_never_queue_or_audit_a_completion() {
+    for wait in [None, Some(Kind::SubagentStart), Some(Kind::ToolStart), Some(Kind::Message), Some(Kind::PermissionRequest)] {
+        let fake = Fake::new();
+        let n = verifying(&fake);
+        let start = T0 - RELEVANT_MS;
+        n.on_event(&event("s", PROJECT, start, Kind::Prompt), start);
+        let mut edit = event("s", PROJECT, start + 1, Kind::ToolStart);
+        edit.tool = Some("Edit".into());
+        n.on_event(&edit, edit.ts);
+        let done = declaration("s", PROJECT, T0 - 1);
+        if let Some(kind) = wait {
+            let mut waiting = event("s", PROJECT, T0 - 2, kind);
+            waiting.call_id = Some("wait".into());
+            waiting.asks = kind == Kind::Message;
+            if kind == Kind::ToolStart {
+                waiting.tool = Some("Bash".into());
+                waiting.text = Some(r#"{"command":"npm test","run_in_background":true,"description":"Run the test suite"}"#.into());
+            }
+            n.on_event(&waiting, waiting.ts);
+            n.on_event(&done, T0 - 1);
+        }
+        for ts in [T0, T0 + 1] {
+            n.on_event(&event("s", PROJECT, ts, Kind::TurnEnd), ts);
+        }
+        if let Some(kind) = match wait {
+            Some(Kind::SubagentStart) => Some(Kind::SubagentEnd),
+            Some(Kind::PermissionRequest) => Some(Kind::PermissionResolved),
+            _ => None,
+        } {
+            let mut cleared = event("s", PROJECT, T0 + 2, kind);
+            cleared.call_id = Some("wait".into());
+            n.on_event(&cleared, cleared.ts);
+            n.on_event(&done, T0 + 3);
+        }
+        verdict(&n, "s", passed(), T0 + 4);
+        if wait == Some(Kind::Message) {
+            let expected = Toast { title: "Claude Code - proj".into(), body: PHRASE_BLOCKED.into(), grouped: 0 };
+            assert_eq!(n.tick(T0 + GRACE_MS - 1), 0);
+            assert_eq!(n.tick(T0 + GRACE_MS), 1, "a relevant question uses grace, not the verdict hold");
+            assert_eq!(fake.shown(), vec![expected.clone()]);
+            assert_eq!(fake.recorded(), vec![(expected, true)]);
+        }
+        assert_eq!(n.tick(T0 + HOLD_MAX_MS + GRACE_MS), 0, "{wait:?}");
+        let expected = if wait == Some(Kind::Message) { 1 } else { 0 };
+        assert_eq!(fake.shown().len(), expected, "{wait:?}");
+        assert_eq!(fake.recorded().len(), expected, "{wait:?}");
+    }
+}
+
+#[test]
+fn an_explicit_short_declaration_notifies_once_then_fresh_work_can_declare_again() {
+    let fake = Fake::new();
+    let n = Notifier::new(settings(60), fake.clone() as Arc<dyn Surface>);
+    for (index, at) in [T0, T0 + 10 * GRACE_MS].into_iter().enumerate() {
+        n.on_event(&event("s", PLAIN, at - 1, Kind::Prompt), at - 1);
+        let done = declaration("s", PLAIN, at);
+        n.on_event(&done, at);
+        n.on_event(&done, at + 1);
+        n.on_event(&event("s", PLAIN, at + 2, Kind::TurnEnd), at + 2);
+        assert_eq!(n.tick(at + GRACE_MS), 1);
+        n.on_event(&declaration("s", PLAIN, at + GRACE_MS + 1), at + GRACE_MS + 1);
+        assert_eq!(n.tick(at + 2 * GRACE_MS + 1), 0);
+        let toast = Toast { title: "Claude Code - plain".into(), body: PHRASE_FINISHED.into(), grouped: 0 };
+        assert_eq!(fake.shown(), vec![toast.clone(); index + 1]);
+        assert_eq!(fake.recorded(), vec![(toast, true); index + 1]);
+    }
+}
+
 fn verdict(n: &Notifier, session: &str, v: Verdict, now: u64) { n.on_verification(session, "claude", Some(PROJECT), v, now); }
 
 fn passed() -> Verdict { Verdict::Passed { tests: Some(3) } }
+
+#[test]
+fn clearing_a_child_wait_never_promotes_the_blocked_declaration() {
+    let fake = Fake::new();
+    let n = Notifier::new(settings(60), fake.clone() as Arc<dyn Surface>);
+    let mut child = event("child", PLAIN, T0 - 4, Kind::Prompt);
+    child.parent_session_id = Some("root".into());
+    n.on_event(&child, child.ts);
+    for (ts, asks, detail) in [(T0 - 3, true, None), (T0 - 2, false, Some(crate::model::TURN_ABORTED)), (T0 - 1, false, None)] {
+        let mut end = event("child", PLAIN, ts, Kind::TurnEnd);
+        end.parent_session_id = Some("root".into());
+        end.asks = asks;
+        end.detail = detail.map(str::to_owned);
+        n.on_event(&end, ts);
+        n.on_event(&declaration("root", PLAIN, ts), ts);
+    }
+    let done = declaration("root", PLAIN, T0);
+    n.on_event(&done, T0);
+    let mut end = event("child", PLAIN, T0 + 1, Kind::SessionEnd);
+    end.parent_session_id = child.parent_session_id;
+    n.on_event(&end, end.ts);
+    n.on_event(&done, T0 + 1);
+    n.on_event(&event("root", PLAIN, T0 + 2, Kind::TurnEnd), T0 + 2);
+    assert_eq!(n.tick(T0 + 2 * GRACE_MS), 0);
+    assert!(fake.shown().is_empty() && fake.recorded().is_empty());
+    let at = T0 + 2 * GRACE_MS + 1;
+    n.on_event(&declaration("root", PLAIN, at), at);
+    assert_eq!(n.tick(at + GRACE_MS), 1);
+    let toast = Toast { title: "Claude Code - plain".into(), body: PHRASE_FINISHED.into(), grouped: 0 };
+    assert_eq!(fake.shown(), vec![toast.clone()]);
+    assert_eq!(fake.recorded(), vec![(toast, true)]);
+}
+
+#[test]
+fn resume_cancels_a_pending_completion_even_when_it_is_not_held() {
+    for project in [PLAIN, PROJECT] {
+        let fake = Fake::new();
+        let n = verifying(&fake);
+        finish_turn_at(&n, "s", project, T0);
+        verdict(&n, "s", passed(), T0 + 1);
+        n.on_event(&event("s", project, T0 + 2, Kind::Prompt), T0 + 2);
+        assert_eq!(n.tick(T0 + HOLD_MAX_MS + GRACE_MS), 0, "{project}");
+        assert!(fake.shown().is_empty() && fake.recorded().is_empty(), "{project}");
+    }
+}
+
+#[test]
+fn a_duplicate_failed_verdict_cannot_create_a_second_notice_after_settling() {
+    for v in [Verdict::Failed { exit: Some(1) }, Verdict::TimedOut] {
+        let fake = Fake::new();
+        let n = verifying(&fake);
+        finish_turn(&n, "s");
+        verdict(&n, "s", v, T0 + 1);
+        verdict(&n, "s", v, T0 + 2);
+        assert_eq!(n.tick(T0 + 2), 1);
+        assert_eq!(n.tick(T0 + HOLD_MAX_MS + GRACE_MS), 0);
+        let toast = Toast { title: "Claude Code - proj".into(), body: v.phrase(true), grouped: 0 };
+        assert_eq!(fake.shown(), vec![toast.clone()]);
+        assert_eq!(fake.recorded(), vec![(toast, true)]);
+    }
+}
 
 // ---- the verdict and its words --------------------------------------------------------------------------------
 
@@ -232,8 +369,9 @@ fn a_pass_for_a_session_with_nothing_held_shows_nothing() {
 #[test]
 fn a_failure_for_a_session_with_nothing_held_offers_one_fresh_red_toast() {
     for (v, phrase) in [
-        (Verdict::Failed { exit: Some(1) }, "Terminó · la verificación falló (exit 1)."),
-        (Verdict::TimedOut, "Terminó · la verificación superó el tiempo límite."),
+        (Verdict::Failed { exit: Some(1) }, "La verificación falló (exit 1)."),
+        (Verdict::Failed { exit: None }, "La verificación falló (exit ?)."),
+        (Verdict::TimedOut, "La verificación superó el tiempo límite."),
     ] {
         let fake = Fake::new();
         let n = verifying(&fake);
@@ -290,17 +428,17 @@ fn without_any_verdict_the_toast_comes_exactly_at_the_hold_limit() {
 // ---- the session resumes before the verdict -------------------------------------------------------------------
 
 #[test]
-fn a_root_event_after_the_turn_end_releases_the_held_notice_as_unverified() {
-    for kind in [Kind::Prompt, Kind::ToolStart, Kind::SubagentStart, Kind::PermissionRequest] {
+fn a_root_event_after_the_declaration_cancels_the_held_notice() {
+    for kind in [Kind::Prompt, Kind::ModelCall, Kind::Reasoning, Kind::Message, Kind::ToolStart, Kind::SubagentStart, Kind::PermissionRequest] {
         let fake = Fake::new();
         let n = verifying(&fake);
         finish_turn(&n, "s1");
         assert_eq!(n.tick(T0 + 500), 0);
         n.on_event(&event("s1", PROJECT, T0 + 1_000, kind), T0 + 1_000);
-        assert_eq!(n.tick(T0 + 1_000), 1, "{kind:?}");
-        assert_eq!(fake.bodies(), vec![UNVERIFIED.to_string()], "{kind:?}");
-        assert_eq!(fake.recorded().len(), 1);
-        assert_eq!(n.tick(T0 + HOLD_MAX_MS + 1), 0, "{kind:?}: once");
+        assert_eq!(n.tick(T0 + 1_000), 0, "{kind:?}");
+        verdict(&n, "s1", passed(), T0 + 2_000);
+        assert_eq!(n.tick(T0 + HOLD_MAX_MS + 1), 0, "{kind:?}: no delayed completion");
+        assert!(fake.shown().is_empty() && fake.recorded().is_empty(), "{kind:?}");
     }
 }
 
@@ -323,7 +461,6 @@ fn events_that_are_not_a_root_resume_of_the_same_session_keep_the_notice_held() 
         ("same instant", event("s1", PROJECT, T0, Kind::Prompt)),
         ("before the turn end", event("s1", PROJECT, T0 - 1, Kind::ToolStart)),
         ("turn end", event("s1", PROJECT, T0 + 1_000, Kind::TurnEnd)),
-        ("message", event("s1", PROJECT, T0 + 1_000, Kind::Message)),
         ("tool end", event("s1", PROJECT, T0 + 1_000, Kind::ToolEnd)),
     ];
     for (what, e) in ignored {
@@ -344,17 +481,17 @@ fn two_turns_before_any_verdict_give_each_turn_at_most_one_toast() {
     let fake = Fake::new();
     let n = verifying(&fake);
     finish_turn(&n, "s1");
-    // turn 2: its prompt resumes the session and releases turn 1
+    // Turn 2's prompt invalidates turn 1's pending completion.
     finish_turn_at(&n, "s1", PROJECT, T0 + 120_000);
-    assert_eq!(n.tick(T0 + 130_000), 1, "turn 1 went out as unverified");
-    assert_eq!(fake.bodies(), vec![UNVERIFIED.to_string()]);
+    assert_eq!(n.tick(T0 + 130_000), 0, "turn 1 was canceled");
+    assert!(fake.shown().is_empty() && fake.recorded().is_empty());
 
     verdict(&n, "s1", passed(), T0 + 130_000);
     assert_eq!(n.tick(T0 + 130_000), 1, "the verdict settles the newest turn only");
-    assert_eq!(fake.bodies(), vec![UNVERIFIED.to_string(), PASSED_3.to_string()]);
+    assert_eq!(fake.bodies(), vec![PASSED_3.to_string()]);
     verdict(&n, "s1", passed(), T0 + 140_000);
     assert_eq!(n.tick(T0 + HOLD_MAX_MS * 2), 0, "nothing else is held");
-    assert_eq!(fake.recorded().len(), 2);
+    assert_eq!(fake.recorded().len(), 1);
 }
 
 // ---- dropped notices and unrelated verdicts ---------------------------------------------------------------------
@@ -463,20 +600,21 @@ fn a_verdict_after_the_held_notice_was_settled_is_a_new_report_not_a_second_sett
     assert_eq!(n.tick(T0 + 1), 1);
     verdict(&n, "s1", Verdict::Failed { exit: Some(7) }, T0 + 5_000);
     assert_eq!(n.tick(T0 + 5_000 + GRACE_MS), 1, "a failure that comes later is heard");
-    assert_eq!(fake.bodies(), vec![PASSED_3.to_string(), "Terminó · la verificación falló (exit 7).".to_string()]);
+    assert_eq!(fake.bodies(), vec![PASSED_3.to_string(), "La verificación falló (exit 7).".to_string()]);
 }
 
 #[test]
-fn a_verdict_after_the_held_notice_was_released_by_a_resume_is_heard_too() {
+fn a_failed_verdict_after_resume_cancels_completion_is_still_heard() {
     let fake = Fake::new();
     let n = verifying(&fake);
     finish_turn(&n, "s1");
     n.on_event(&event("s1", PROJECT, T0 + 10_000, Kind::Prompt), T0 + 10_000);
-    assert_eq!(n.tick(T0 + 10_000), 1);
-    assert_eq!(fake.bodies(), vec![UNVERIFIED.to_string()]);
+    assert_eq!(n.tick(T0 + 10_000), 0);
+    assert!(fake.shown().is_empty() && fake.recorded().is_empty());
     verdict(&n, "s1", Verdict::Failed { exit: Some(2) }, T0 + 20_000);
-    assert_eq!(n.tick(T0 + 20_000 + GRACE_MS), 1, "the release left nothing held, so this failure is its own report");
-    assert_eq!(fake.bodies()[1], "Terminó · la verificación falló (exit 2).");
+    assert_eq!(n.tick(T0 + 20_000 + GRACE_MS), 1, "nothing is held, so this failure is its own report");
+    assert_eq!(fake.bodies(), vec!["La verificación falló (exit 2).".to_string()]);
+    assert_eq!(fake.recorded(), vec![(fake.shown()[0].clone(), true)]);
 }
 
 #[test]
@@ -523,6 +661,9 @@ fn a_turn_that_ends_without_a_known_project_is_not_held() {
     edit.tool = Some("Edit".into());
     n.on_event(&bare(T0 - 5_000, Kind::Prompt), T0);
     n.on_event(&edit, T0);
+    let mut done = bare(T0, Kind::Message);
+    done.text = Some("AETHER:TASK_DONE".into());
+    n.on_event(&done, T0);
     n.on_event(&bare(T0, Kind::TurnEnd), T0);
     assert_eq!(n.tick(T0 + GRACE_MS), 1, "nobody knows whether this project is verified: the usual toast, on time");
     assert_eq!(fake.bodies(), vec![PHRASE_FINISHED.to_string()]);

@@ -2201,7 +2201,8 @@ fn an_answer_that_announces_a_launch_without_the_tool_is_asked_once_more_and_the
     let folder = b.project("blog");
     *b.seq.replies.lock().unwrap() = VecDeque::from([PROMISE.to_owned(), start_call(&folder, "arregla los tests")]);
     let q = b.aether.say("arregla los tests con un agente").unwrap().reply;
-    assert!(q.contains("iniciar claude en ") && q.contains("«arregla los tests»"), "Radar's own question, not the promise: {q}");
+    let task = format!("arregla los tests {}", super::edit::handoff::TASK_DONE_INSTRUCTION);
+    assert!(q.contains("iniciar claude en ") && q.contains(&format!("«{task}»")), "Radar's own question, not the promise: {q}");
     let prompts = b.seq.prompts.lock().unwrap().clone();
     assert_eq!(prompts.len(), 2, "one more step, with the reminder");
     assert!(!prompts[0].contains("no agent was launched") && prompts[1].contains("no agent was launched"), "{}", prompts[1]);
@@ -2260,7 +2261,8 @@ fn a_turn_that_ends_on_a_refused_launch_is_asked_once_more_and_the_corrected_cal
     let folder = b.project("blog");
     *b.seq.replies.lock().unwrap() = VecDeque::from([refused.clone(), gives_up.to_owned(), start_call(&folder, "arregla los tests")]);
     let q = b.aether.say("arregla los tests con un agente").unwrap().reply;
-    assert!(q.contains("iniciar claude en ") && q.contains("«arregla los tests»"), "the launch card, not the resignation: {q}");
+    let task = format!("arregla los tests {}", super::edit::handoff::TASK_DONE_INSTRUCTION);
+    assert!(q.contains("iniciar claude en ") && q.contains(&format!("«{task}»")), "the launch card, not the resignation: {q}");
     let prompts = b.seq.prompts.lock().unwrap().clone();
     assert_eq!(prompts.len(), 3, "the refused call, the answer that gives up, and one more step");
     assert!(!prompts[1].contains("stands refused") && prompts[2].contains("dispatch_mission stands refused"), "{}", prompts[2]);
@@ -2772,12 +2774,13 @@ fn a_new_agent_with_a_task_starts_after_a_yes_and_gets_its_first_instruction_whe
     let folder = b.project("blog");
     *b.seq.replies.lock().unwrap() = VecDeque::from([call("start_agent", &format!(r#"{{"program":"claude","folder":"{}","task":"crea el esqueleto de la web"}}"#, esc(&folder)))]);
     let q = b.aether.say("crea un Claude que haga el esqueleto").unwrap().reply;
-    assert!(q.contains("iniciar claude en ") && q.contains("pasarle esta tarea: «crea el esqueleto de la web»"), "{q}");
+    let task = format!("crea el esqueleto de la web {}", super::edit::handoff::TASK_DONE_INSTRUCTION);
+    assert!(q.contains("iniciar claude en ") && q.contains(&format!("pasarle esta tarea: «{task}»")), "{q}");
     assert!(b.host.log.lock().unwrap().is_empty());
     let done = b.aether.say("sí").unwrap().reply;
     assert!(done.starts_with("Hecho. Agente iniciado.") && done.contains("Le paso la tarea"), "{done}");
     assert!(wait_for(|| b.host.log.lock().unwrap().len() >= 3), "{:?}", b.host.log.lock().unwrap());
-    assert_eq!(*b.host.log.lock().unwrap(), vec![format!("spawn claude {folder}"), "n1:crea el esqueleto de la web".to_string(), "n1:\r".to_string()]);
+    assert_eq!(*b.host.log.lock().unwrap(), vec![format!("spawn claude {folder}"), format!("n1:{task}"), "n1:\r".to_string()]);
     assert!(wait_for(|| b.says().iter().any(|s| s.starts_with("Ya le pasé la tarea al agente nuevo"))));
     let a = b.memory.audit_list(10);
     assert!(a.iter().any(|e| e.action_kind == "aether_task" && e.execution_status == "ok"));
@@ -2791,7 +2794,8 @@ fn with_the_switch_on_a_plain_task_goes_without_asking_but_an_odd_one_still_asks
     let folder = b.project("blog");
     *b.seq.replies.lock().unwrap() = VecDeque::from([call("start_agent", &format!(r#"{{"program":"claude","folder":"{}","task":"arregla los tests"}}"#, esc(&folder))), DONE.into()]);
     assert_eq!(b.aether.say("arranca un Claude").unwrap().reply, "Listo.");
-    assert!(wait_for(|| b.host.log.lock().unwrap().contains(&"n1:arregla los tests".to_string())));
+    let input = format!("n1:arregla los tests {}", super::edit::handoff::TASK_DONE_INSTRUCTION);
+    assert!(wait_for(|| b.host.log.lock().unwrap().contains(&input)), "{:?}", b.host.log.lock().unwrap());
     // A task with shell syntax is not "plain": the user is asked even though starting agents is allowed alone.
     let b2 = build(vec![], on);
     let f2 = b2.project("blog");
@@ -2998,7 +3002,8 @@ fn the_first_instruction_waits_while_the_new_agent_sits_at_its_own_permission_pr
     std::thread::sleep(Duration::from_millis(250));
     assert_eq!(b.host.log.lock().unwrap().len(), 1, "only the spawn: nothing typed at its prompt");
     b.store.push(AgentEvent::new(Agent::Claude, "radar-n1", crate::collector::now_ms() + 1, Kind::ToolStart));
-    assert!(wait_for(|| b.host.log.lock().unwrap().iter().any(|l| l == "n1:empieza")), "{:?}", b.host.log.lock().unwrap());
+    let input = format!("n1:empieza {}", super::edit::handoff::TASK_DONE_INSTRUCTION);
+    assert!(wait_for(|| b.host.log.lock().unwrap().contains(&input)), "{:?}", b.host.log.lock().unwrap());
 }
 
 #[test]

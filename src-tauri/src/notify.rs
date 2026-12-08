@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use crate::monitor::{Alert, AlertKind, AlertState};
-use crate::model::{AgentEvent, Kind};
+use crate::model::AgentEvent;
 use crate::persistence::NotifySettings;
 use crate::usage::PlanUsage;
 
@@ -42,14 +42,15 @@ impl Verdict {
         }
     }
 
-    fn phrase(self) -> String {
+    fn phrase(self, completion: bool) -> String {
+        let check = if completion { "Terminó · la verificación" } else { "La verificación" };
         match self {
-            Verdict::Passed { tests: None } => "Terminó · la verificación pasó.".to_string(),
-            Verdict::Passed { tests: Some(1) } => "Terminó · la verificación pasó (1 test).".to_string(),
-            Verdict::Passed { tests: Some(n) } => format!("Terminó · la verificación pasó ({n} tests)."),
-            Verdict::Failed { exit: Some(code) } => format!("Terminó · la verificación falló (exit {code})."),
-            Verdict::Failed { exit: None } => "Terminó · la verificación falló (exit ?).".to_string(),
-            Verdict::TimedOut => "Terminó · la verificación superó el tiempo límite.".to_string(),
+            Verdict::Passed { tests: None } => format!("{check} pasó."),
+            Verdict::Passed { tests: Some(1) } => format!("{check} pasó (1 test)."),
+            Verdict::Passed { tests: Some(n) } => format!("{check} pasó ({n} tests)."),
+            Verdict::Failed { exit: Some(code) } => format!("{check} falló (exit {code})."),
+            Verdict::Failed { exit: None } => format!("{check} falló (exit ?)."),
+            Verdict::TimedOut => format!("{check} superó el tiempo límite."),
             Verdict::Unverified => "Terminó · sin verificar.".to_string(),
         }
     }
@@ -61,7 +62,7 @@ pub struct Notice {
     pub kind: NoticeKind,
     pub agent: String,
     pub folder: String,
-    /// Set only on a finished notice that went through verification.
+    /// A verification result, attached to a declared completion or a standalone red alert.
     pub verdict: Option<Verdict>,
 }
 
@@ -89,7 +90,7 @@ impl Notice {
         };
         let title = if self.folder.is_empty() { label.to_string() } else { format!("{label} - {}", self.folder) };
         let phrase = match (self.verdict, self.kind) {
-            (Some(verdict), _) => verdict.phrase(),
+            (Some(verdict), _) => verdict.phrase(!self.id.starts_with("verdict:")),
             (None, NoticeKind::Blocked) => PHRASE_BLOCKED.to_string(),
             (None, NoticeKind::Finished) => PHRASE_FINISHED.to_string(),
             (None, NoticeKind::Red) => PHRASE_RED.to_string(),
@@ -127,7 +128,7 @@ pub struct Policy {
     held: HashSet<String>,
 }
 
-/// The turn-end instant of a held notice id `finished:{session}:{ts}` of `session`; session ids may contain ':'.
+/// The declaration instant of a completion notice id `finished:{session}:{ts}`; session ids may contain ':'.
 fn held_ts(id: &str, session: &str) -> Option<u64> {
     let rest = id.strip_prefix("finished:")?;
     let (owner, ts) = rest.rsplit_once(':')?;
@@ -184,20 +185,17 @@ impl Policy {
         true
     }
 
-    /// The session moved on after `after_ts`: its held notices from earlier turns become due now as unverified.
-    pub fn release_held(&mut self, session: &str, after_ts: u64, now_ms: u64) {
-        let released: Vec<String> = self.held.iter().filter(|id| held_ts(id, session).is_some_and(|ts| ts < after_ts)).cloned().collect();
-        for id in released {
-            self.held.remove(&id);
-            if let Some((_, at)) = self.pending.iter_mut().find(|(n, _)| n.id == id) {
-                *at = now_ms;
-            }
-        }
+    /// Resuming invalidates completion, including a notice held for verification or settled but not yet shown.
+    fn cancel_completion(&mut self, session: &str, resumed_at: u64, interrupted: bool) {
+        let canceled = |id: &str| held_ts(id, session).is_some_and(|ts| ts < resumed_at || interrupted && ts == resumed_at);
+        self.held.retain(|id| !canceled(id));
+        self.pending.retain(|(notice, _)| !canceled(&notice.id));
     }
 
     /// The condition cleared: cancels a pending notice and forgets the id.
     pub fn resolve(&mut self, id: &str) {
         self.pending.retain(|(n, _)| n.id != id);
+        self.held.remove(id);
         self.remembered.remove(id);
     }
 
@@ -207,6 +205,7 @@ impl Policy {
         self.pending = waiting;
         let mut toasts = Vec::new();
         for (notice, _) in due {
+            self.held.remove(&notice.id);
             if !self.settings.enabled || view.in_view || now_ms < view.muted_until_ms {
                 continue;
             }
@@ -267,9 +266,7 @@ impl Notifier {
     /// A verification verdict arrived for the turn of `session`.
     pub fn on_verification(&self, session: &str, agent: &str, project: Option<&str>, verdict: Verdict, now_ms: u64) {
         let mut policy = self.policy.lock().unwrap();
-        if policy.settle(session, verdict, now_ms) {
-            return;
-        }
+        let settled = policy.settle(session, verdict, now_ms);
         let tag = match verdict {
             Verdict::Failed { exit: Some(code) } => format!("failed:{code}"),
             Verdict::Failed { exit: None } => "failed:?".to_string(),
@@ -280,11 +277,12 @@ impl Notifier {
             let mut recent = self.recent_red.lock().unwrap();
             recent.retain(|_, at| now_ms.saturating_sub(*at) < HOLD_MAX_MS);
             let key = format!("{session}:{tag}");
-            if recent.get(&key).is_some_and(|at| now_ms.saturating_sub(*at) < SAME_VERDICT_MS) {
+            if !settled && recent.get(&key).is_some_and(|at| now_ms.saturating_sub(*at) < SAME_VERDICT_MS) {
                 return;
             }
             recent.insert(key, now_ms);
         }
+        if settled { return; }
         let mut notice = Notice::new(&format!("verdict:{session}:{tag}:{now_ms}"), NoticeKind::Red, agent, project);
         notice.verdict = Some(verdict);
         policy.offer(now_ms, notice);
@@ -305,16 +303,15 @@ impl Notifier {
         }
     }
 
-    /// Feeds one event to the turn tracker; a finished turn worth looking at becomes a notice.
+    /// Only a fresh, explicit root completion may become a desktop completion notice.
     pub fn on_event(&self, e: &AgentEvent, now_ms: u64) {
-        let resumes = matches!(e.kind, Kind::Prompt | Kind::ToolStart | Kind::SubagentStart | Kind::PermissionRequest)
-            && e.parent_session_id.is_none() && e.actor.is_none() && e.actor_id.is_none();
-        if resumes {
-            self.policy.lock().unwrap().release_held(&e.session_id, e.ts, now_ms);
+        let mut tracker = self.tracker.lock().unwrap();
+        let notice = tracker.observe(e, now_ms);
+        if let Some(session) = events::resumed_session(e, now_ms) {
+            self.policy.lock().unwrap().cancel_completion(session, e.ts, events::interrupted(e));
         }
-        let notice = self.tracker.lock().unwrap().observe(e, now_ms);
         if let Some(notice) = notice {
-            let hold = e.kind == Kind::TurnEnd && notice.kind == NoticeKind::Finished && {
+            let hold = notice.kind == NoticeKind::Finished && {
                 let verifier = self.verifier.lock().unwrap().clone();
                 match (verifier, e.project.as_deref()) {
                     (Some(f), Some(project)) => f(project),

@@ -58,7 +58,26 @@ fn tool(session: &str, ts: u64, name: &str) -> AgentEvent {
 fn finish_a_turn(log: &AwayLog, session: &str, now: u64) {
     log.on_event(&ev(session, now - 5_000, Kind::Prompt), now);
     log.on_event(&tool(session, now - 3_000, "Edit"), now);
+    let mut done = ev(session, now, Kind::Message);
+    done.text = Some("AETHER:TASK_DONE".into());
+    log.on_event(&done, now);
     log.on_event(&ev(session, now, Kind::TurnEnd), now);
+}
+
+#[test]
+fn a_relevant_question_is_logged_as_blocked_not_finished() {
+    let log = AwayLog::new(T0);
+    log.on_event(&ev("s", T0, Kind::Prompt), T0);
+    log.on_event(&tool("s", T0 + 1, "Edit"), T0 + 1);
+    let mut question = ev("s", T0 + 2, Kind::TurnEnd);
+    question.asks = true;
+    log.on_event(&question, question.ts);
+    log.on_event(&question, question.ts);
+    assert_eq!(log.entries(), vec![Entry {
+        id: format!("asks:s:{}", question.ts), kind: RowKind::Blocked, ts: question.ts,
+        agent: "claude".into(), project: Some(PROJECT.into()), subject: String::new(),
+        count: None, session: Some("s".into()), resolved: false,
+    }]);
 }
 
 fn usage(percent: f64, resets: Option<u64>, updated: u64) -> PlanUsage {

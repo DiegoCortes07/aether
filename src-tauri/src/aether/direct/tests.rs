@@ -327,7 +327,7 @@ fn the_gentle_shell_screen_that_never_got_its_task_receives_it_once_with_enter()
     start(&r, "gentle-shell");
     assert!(wait_for(|| r.audit("aether_task") == [(true, "ok".into())]), "{:?}", r.writes());
     assert!(wait_for(|| said(&r, |text| text == SENT_TO_GENTLE_SHELL)));
-    assert_eq!(r.writes(), [format!("spawn gentle-shell {}", r.repo()), "n5:revisa el README".into(), "n5:\r".into()]);
+    assert_eq!(r.writes(), [format!("spawn gentle-shell {}", r.repo()), format!("n5:revisa el README {}", crate::aether::edit::handoff::TASK_DONE_INSTRUCTION), "n5:\r".into()]);
     assert_eq!(r.model_calls(), 0);
 }
 
@@ -341,7 +341,7 @@ fn a_gentle_shell_that_has_not_said_it_is_ready_is_given_time_before_its_silence
     assert!(wait_for(|| r.writes().len() > 1), "a version that words its ready state differently still gets the task");
     assert!(launched.elapsed() >= Duration::from_millis(480), "typed {:?} after the launch, before the screen could say it was ready", launched.elapsed());
     assert!(wait_for(|| said(&r, |text| text == SENT_TO_GENTLE_SHELL)));
-    assert_eq!(r.writes(), [format!("spawn gentle-shell {}", r.repo()), "n5:revisa el README".into(), "n5:\r".into()]);
+    assert_eq!(r.writes(), [format!("spawn gentle-shell {}", r.repo()), format!("n5:revisa el README {}", crate::aether::edit::handoff::TASK_DONE_INSTRUCTION), "n5:\r".into()]);
 }
 
 #[test]
@@ -365,7 +365,7 @@ fn claude_code_waiting_with_its_permission_mode_in_the_footer_receives_the_task(
     *r.host.tail.lock().unwrap() = claude_ready_screen();
     start(&r, "claude");
     assert!(wait_for(|| r.audit("aether_task") == [(true, "ok".into())]), "{:?}", r.writes());
-    assert_eq!(r.writes(), [format!("spawn claude {}", r.repo()), "n5:revisa el README".into(), "n5:\r".into()]);
+    assert_eq!(r.writes(), [format!("spawn claude {}", r.repo()), format!("n5:revisa el README {}", crate::aether::edit::handoff::TASK_DONE_INSTRUCTION), "n5:\r".into()]);
 }
 
 #[test]

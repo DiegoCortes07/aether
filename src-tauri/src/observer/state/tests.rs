@@ -131,10 +131,11 @@ fn injected_scheduler_emits_states_and_releases_held_toast_as_unverified() {
         verify::runtime::Started { verify, config, scheduler: Some(scheduler) }
     });
     let now = collector::now_ms();
-    // A changed file makes the finished turn relevant; all verification work is fake.
-    for (kind, tool) in [(Kind::Prompt, None), (Kind::ToolStart, Some("Edit")), (Kind::TurnEnd, None)] {
+    // The root declares completion after the edit; all verification work is fake.
+    for (kind, tool) in [(Kind::Prompt, None), (Kind::ToolStart, Some("Edit")), (Kind::Message, None), (Kind::TurnEnd, None)] {
         let mut event = AgentEvent::new(Agent::Claude, "session", now, kind);
         event.project = Some("/synthetic/project".into());
+        if kind == Kind::Message { event.text = Some("AETHER:TASK_DONE".into()); }
         event.tool = tool.map(str::to_owned);
         (state.sink)(event);
     }

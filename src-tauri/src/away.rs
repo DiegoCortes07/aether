@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::{AgentEvent, Kind};
 use crate::monitor::{Alert, AlertKind, AlertState};
-use crate::notify::{coverage, folder_name, quota_notices, Coverage, Support, TurnTracker, FRESH_MS};
+use crate::notify::{coverage, folder_name, quota_notices, Coverage, NoticeKind, Support, TurnTracker, FRESH_MS};
 use crate::persistence::{Memory, SessionRecord};
 use crate::usage::PlanUsage;
 
@@ -273,7 +273,7 @@ impl AwayLog {
         }
     }
 
-    /// A finished turn worth looking at, by the same rule as the toast; and a root session that stopped with an error
+    /// A declaration or relevant question, by the same rule as the toast; and a root session that stopped with an error
     /// (`error:<session>`, its latest error as the subject).
     pub fn on_event(&self, e: &AgentEvent, now_ms: u64) {
         let mut inner = self.inner.lock().unwrap();
@@ -303,7 +303,11 @@ impl AwayLog {
         let Some(notice) = inner.tracker.observe(e, now_ms) else { return };
         inner.push(Entry {
             id: notice.id,
-            kind: RowKind::Finished,
+            kind: match notice.kind {
+                NoticeKind::Blocked => RowKind::Blocked,
+                NoticeKind::Finished => RowKind::Finished,
+                NoticeKind::Red => RowKind::Red,
+            },
             ts: e.ts,
             agent: notice.agent,
             project: e.project.clone(),
