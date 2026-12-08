@@ -1,0 +1,141 @@
+//! Pins the per-engine answers every migrated site gave before the registry existed: hard-coded from the code of that day,
+//! never read back from the registry, so a row that drifts from the old literal lists fails here.
+use crate::assistant::api::Engine;
+use crate::assistant::usage::Usage;
+use crate::assistant::{models, pricing};
+use crate::persistence::EngineSettings;
+
+const IDS: [&str; 7] = ["auto", "claude", "openai", "deepseek", "agy", "anthropic-api", "openai-api"];
+const UNKNOWN: [&str; 7] = ["", "codex", "opencode", "AUTO", "Claude", "anthropic", "x"];
+
+fn names(engine: &str) -> Vec<&'static str> {
+    models::models_for(engine).iter().map(|m| m.name).collect()
+}
+
+#[test]
+fn the_catalogue_of_every_engine_is_what_it_was() {
+    let claude = names("claude");
+    assert_eq!(claude.len(), 13);
+    assert_eq!((claude[0], claude[1], claude[12]), ("claude-sonnet-5-5", "claude-opus-5-5", "claude-opus-4-5-20251101"));
+    assert_eq!(names("anthropic-api"), claude);
+    let openai = names("openai");
+    assert_eq!(openai.len(), 11);
+    assert_eq!((openai[0], openai[1], openai[10]), ("default", "gpt-6.2-sol", "gpt-5.6-luna"));
+    let api = names("openai-api");
+    assert_eq!(api.len(), 10);
+    assert_eq!((api[0], api[1], api[9]), ("gpt-6.1-sol", "gpt-6.2-sol", "gpt-5.6-luna"));
+    assert_eq!(names("deepseek"), ["deepseek-flash", "deepseek-v4-pro"]);
+    let agy = names("agy");
+    assert_eq!(agy.len(), 18);
+    assert_eq!((agy[0], agy[11], agy[17]), ("gemini-4-hydrogen-medium", "gemini-pro-orchestrator-neon", "claude-sonnet-5-5-high"));
+    assert!(names("auto").is_empty());
+    for id in UNKNOWN { assert!(models::models_for(id).is_empty(), "{id}"); }
+}
+
+#[test]
+fn the_default_model_and_names_follow_the_catalogue() {
+    let defaults = [("auto", None), ("claude", Some("claude-sonnet-5-5")), ("openai", Some("default")), ("deepseek", Some("deepseek-flash")), ("agy", Some("gemini-4-hydrogen-medium")), ("anthropic-api", Some("claude-sonnet-5-5")), ("openai-api", Some("gpt-6.1-sol"))];
+    for (id, model) in defaults { assert_eq!(models::default_model(id), model, "{id}"); }
+    for id in UNKNOWN { assert_eq!(models::default_model(id), None, "{id}"); }
+    assert_eq!(models::listing("deepseek"), "deepseek-flash, deepseek-v4-pro");
+    assert_eq!(models::listing("auto"), "");
+    assert_eq!(models::display_name("openai", "default"), Some("Predeterminado de Codex"));
+    assert_eq!(models::display_name("auto", "default"), None);
+}
+
+#[test]
+fn a_model_joins_its_family_by_the_engine_it_is_listed_on() {
+    assert_eq!(models::family("claude", "claude-opus-5-5"), Some("opus"));
+    assert_eq!(models::family("anthropic-api", "claude-fable-5-2"), Some("fable"));
+    assert_eq!(models::family("claude", "claude-opus-4-5-20251101"), Some("opus"));
+    assert_eq!(models::family("openai", "gpt-6.2-astra"), Some("astra"));
+    assert_eq!(models::family("openai-api", "gpt-5.6-luna"), Some("luna"));
+    assert_eq!(models::family("openai", "default"), None);
+    assert_eq!(models::family("agy", "gemini-4-neon-low"), Some("Gemini 4 Neon"));
+    assert_eq!(models::family("agy", "claude-opus-5-5-low"), Some("Claude Opus 5.5"));
+    assert_eq!(models::family("deepseek", "deepseek-flash"), None);
+    assert_eq!(models::family("auto", "claude-opus-5-5"), None);
+    assert_eq!(models::family("openai", "claude-opus-5-5"), None);
+    for id in UNKNOWN { assert_eq!(models::family(id, "claude-opus-5-5"), None, "{id}"); }
+}
+
+#[test]
+fn claude_aliases_stay_accepted_on_both_claude_engines_and_nowhere_else() {
+    for engine in ["claude", "anthropic-api"] {
+        assert_eq!(models::canonical(engine, "sonnet"), "claude-sonnet-5-5", "{engine}");
+        assert_eq!(models::canonical(engine, "opus"), "claude-opus-5-5", "{engine}");
+        assert_eq!(models::canonical(engine, "fable"), "claude-fable-5-2", "{engine}");
+        assert_eq!(models::canonical(engine, "Sonnet"), "Sonnet", "{engine}");
+        assert_eq!(models::find(engine, "SONNET"), Some("sonnet"), "{engine}");
+        assert_eq!(models::find(engine, "Claude-Opus-5-5"), Some("claude-opus-5-5"), "{engine}");
+        assert!(models::is_valid(engine, "opus") && models::is_valid(engine, "claude-haiku-5-5"), "{engine}");
+        assert!(!models::is_valid(engine, "SONNET") && !models::is_valid(engine, "gpt-6.1-sol"), "{engine}");
+        assert_eq!(models::with_effort(engine, "sonnet", "low"), Some("sonnet"), "{engine}");
+        assert_eq!(models::efforts_for(engine, "opus"), ["low", "medium", "high", "xhigh", "max"], "{engine}");
+        assert_eq!(models::default_effort(engine, "fable"), Some("high"), "{engine}");
+    }
+    for engine in ["openai", "openai-api", "deepseek", "agy", "auto", "Claude", "anthropic"] {
+        for alias in ["sonnet", "opus", "fable"] {
+            assert_eq!(models::canonical(engine, alias), alias, "{engine} {alias}");
+            assert_eq!(models::find(engine, alias), None, "{engine} {alias}");
+            assert!(!models::is_valid(engine, alias), "{engine} {alias}");
+        }
+    }
+    assert!(models::is_valid("openai", "default") && !models::is_valid("auto", "default"));
+    assert_eq!(models::efforts_for("deepseek", "deepseek-flash"), ["none", "low", "high", "max"]);
+    assert_eq!(models::efforts_for("agy", "gemini-4-neon-low"), ["low", "medium", "high", "xhigh"]);
+    assert!(models::effort_is_in_model("agy") && !models::effort_is_in_model("claude"));
+}
+
+fn usage(input: Option<u64>, read: Option<u64>, miss: Option<u64>, output: Option<u64>) -> Usage {
+    Usage { input, output, cache_read: read, cache_write: None, cache_miss: miss, elapsed_ms: None }
+}
+
+#[test]
+fn only_the_two_api_engines_are_priced_and_an_unknown_price_is_never_zero() {
+    for id in IDS { assert_eq!(pricing::is_priced(id), id == "anthropic-api" || id == "openai-api", "{id}"); }
+    for id in UNKNOWN { assert!(!pricing::is_priced(id), "{id}"); }
+    let claude = usage(Some(15), Some(7), Some(8), Some(11));
+    assert_eq!(pricing::cost_micro_usd("anthropic-api", "claude-sonnet-5-5", &claude), Some(127));
+    let gpt = usage(Some(1000), Some(400), Some(600), Some(200));
+    assert_eq!(pricing::cost_micro_usd("openai-api", "gpt-6.1-sol", &gpt), Some(3240));
+    for (id, model) in [("claude", "claude-sonnet-5-5"), ("openai", "gpt-6.1-sol"), ("deepseek", "deepseek-flash"), ("agy", "gemini-4-neon-low"), ("auto", "claude-sonnet-5-5"), ("anthropic-api", "gpt-6.1-sol"), ("openai-api", "claude-sonnet-5-5"), ("anthropic-api", "sonnet"), ("Anthropic-API", "claude-sonnet-5-5"), ("", "claude-sonnet-5-5"), ("opencode", "x")] {
+        assert_eq!(pricing::cost_micro_usd(id, model, &claude), None, "{id} {model}");
+    }
+}
+
+#[test]
+fn the_direct_api_ids_and_key_aliases_resolve_as_before() {
+    assert_eq!(Engine::from_id("anthropic-api"), Some(Engine::Anthropic));
+    assert_eq!(Engine::from_id("openai-api"), Some(Engine::OpenAi));
+    for id in ["auto", "claude", "openai", "deepseek", "agy"].into_iter().chain(UNKNOWN).chain(["Anthropic-API", "openai-api "]) {
+        assert_eq!(Engine::from_id(id), None, "{id}");
+    }
+    for target in ["anthropic", "ANTHROPIC-API", "Claude", "anthropic-api", "claude"] { assert_eq!(Engine::from_key_target(target), Some(Engine::Anthropic), "{target}"); }
+    for target in ["openai", "OpenAI-Api", "OPENAI", "openai-api"] { assert_eq!(Engine::from_key_target(target), Some(Engine::OpenAi), "{target}"); }
+    for target in ["deepseek", "", "codex", "x", "openai-api ", "agy", "auto"] { assert_eq!(Engine::from_key_target(target), None, "{target}"); }
+    assert_eq!((Engine::Anthropic.id(), Engine::OpenAi.id()), ("anthropic-api", "openai-api"));
+}
+
+#[test]
+fn the_setup_list_the_key_variables_and_the_saved_choice_are_what_they_were() {
+    assert_eq!(crate::setup::provider::ENGINES, IDS);
+    for id in IDS { assert!(EngineSettings { engine: id.into(), fallback: true }.is_valid(), "{id}"); }
+    for id in UNKNOWN { assert!(!EngineSettings { engine: id.into(), fallback: true }.is_valid(), "{id}"); }
+    let vars = [("deepseek", Some("DEEPSEEK_API_KEY")), ("anthropic-api", Some("ANTHROPIC_API_KEY")), ("openai-api", Some("OPENAI_API_KEY")), ("auto", None), ("claude", None), ("openai", None), ("agy", None)];
+    for (id, var) in vars { assert_eq!(crate::setup::auth::env_name(id), var, "{id}"); }
+    for id in UNKNOWN.into_iter().chain(["DEEPSEEK", "anthropic"]) { assert_eq!(crate::setup::auth::env_name(id), None, "{id}"); }
+}
+
+#[test]
+fn the_setup_guidance_names_every_engine_and_key_variable_in_order() {
+    let fixture = crate::setup::tests::Fx::new();
+    let text = crate::setup::guidance(&fixture.env());
+    assert!(text.contains("/provider <motor>  (auto, claude, openai, deepseek, agy, anthropic-api, openai-api); luego /model y /effort."), "{text}");
+    assert!(text.contains("o la variable DEEPSEEK_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY.\n"), "{text}");
+    // The engines' states follow, in the same order, after the list.
+    let mut at = text.find("luego /model y /effort.").unwrap();
+    for id in IDS {
+        at += text[at..].find(&format!("{id}: ")).unwrap_or_else(|| panic!("{id}\n{text}"));
+    }
+}

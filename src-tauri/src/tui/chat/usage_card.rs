@@ -10,6 +10,7 @@
 //! tokens so runtime theme repainting (`constelación`, `alto-contraste`, `claro`) stays intact.
 
 use crate::assistant::clean;
+use crate::assistant::registry;
 use crate::assistant::usage::{ProviderUsage, UsageTotals};
 use crate::assistant_deepseek::AetherSpend;
 use crate::tui::last;
@@ -863,24 +864,16 @@ fn openai_api_rates(model: &str) -> (f64, f64, f64) {
 }
 
 fn provider_label(name: &str) -> &str {
-    match name {
-        "agy" => "AGY",
-        "claude" => "Claude",
-        "anthropic-api" => "Anthropic API",
-        "openai" => "Codex",
-        "openai-api" => "OpenAI API",
-        "deepseek" => "DeepSeek",
-        "opencode" => "OpenCode",
-        other => other,
+    match registry::get(name) {
+        Some(engine) => engine.label,
+        // Not an engine of AETHER's, but its usage is read from disk all the same.
+        None if name == "opencode" => "OpenCode",
+        None => name,
     }
 }
 
 fn provider_identity(key: &str) -> theme::Identity {
-    match key {
-        "anthropic-api" => theme::identity("claude"),
-        "openai-api" => theme::identity("openai"),
-        other => theme::identity(other),
-    }
+    theme::identity(registry::get(key).map_or(key, |engine| engine.identity))
 }
 
 fn detect_provider_key(engine: &str) -> String {
@@ -1280,5 +1273,20 @@ mod tests {
         assert_eq!(fmt_elapsed(840), "840ms");
         assert_eq!(fmt_elapsed(8_420), "8.4s");
         assert_eq!(fmt_elapsed(134_000), "2m 14s");
+    }
+}
+
+#[cfg(test)]
+mod registry_pins {
+    use super::*;
+
+    #[test]
+    fn the_label_and_the_identity_of_every_provider_are_what_they_were() {
+        let labels = [("auto", "auto"), ("claude", "Claude"), ("openai", "Codex"), ("deepseek", "DeepSeek"), ("agy", "AGY"), ("anthropic-api", "Anthropic API"), ("openai-api", "OpenAI API"), ("opencode", "OpenCode")];
+        for (id, label) in labels { assert_eq!(provider_label(id), label, "{id}"); }
+        for id in ["", "codex", "AUTO", "Claude", "anthropic", "x"] { assert_eq!(provider_label(id), id, "{id}"); }
+        for (id, wears) in [("anthropic-api", "claude"), ("openai-api", "openai"), ("auto", "auto"), ("claude", "claude"), ("openai", "openai"), ("deepseek", "deepseek"), ("agy", "agy"), ("codex", "codex"), ("opencode", "opencode"), ("x", "x")] {
+            assert_eq!(provider_identity(id), theme::identity(wears), "{id}");
+        }
     }
 }

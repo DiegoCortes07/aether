@@ -186,6 +186,7 @@
 use super::commands::{self, Preview};
 use super::mention;
 use super::secret::Secret;
+use crate::assistant::{api, registry};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::sync::Arc;
 
@@ -429,14 +430,12 @@ pub(crate) enum SecretTarget {
 
 impl SecretTarget {
     pub(crate) fn from_arg(arg: &str) -> Option<Self> {
-        if arg.eq_ignore_ascii_case("deepseek") {
-            Some(Self::DeepSeek)
-        } else if arg.eq_ignore_ascii_case("anthropic") || arg.eq_ignore_ascii_case("anthropic-api") || arg.eq_ignore_ascii_case("claude") {
-            Some(Self::Anthropic)
-        } else if arg.eq_ignore_ascii_case("openai") || arg.eq_ignore_ascii_case("openai-api") {
-            Some(Self::OpenAi)
-        } else {
-            None
+        let engine = registry::ENGINES.iter().find(|e| e.key_aliases.iter().any(|a| arg.eq_ignore_ascii_case(a)))?;
+        match engine.api {
+            Some(api::Engine::Anthropic) => Some(Self::Anthropic),
+            Some(api::Engine::OpenAi) => Some(Self::OpenAi),
+            None if engine.id == "deepseek" => Some(Self::DeepSeek),
+            None => None,
         }
     }
 
@@ -2114,5 +2113,18 @@ impl State {
             }
             _ => Action::None,
         }
+    }
+}
+
+#[cfg(test)]
+mod registry_pins {
+    use super::SecretTarget as T;
+
+    #[test]
+    fn the_key_command_targets_resolve_as_before() {
+        for arg in ["deepseek", "DeepSeek"] { assert_eq!(T::from_arg(arg), Some(T::DeepSeek), "{arg}"); }
+        for arg in ["anthropic", "anthropic-api", "claude", "CLAUDE", "Anthropic-API"] { assert_eq!(T::from_arg(arg), Some(T::Anthropic), "{arg}"); }
+        for arg in ["openai", "openai-api", "OpenAI"] { assert_eq!(T::from_arg(arg), Some(T::OpenAi), "{arg}"); }
+        for arg in ["", "codex", "opencode", "x", "agy", "auto", "openai-api ", "deepseek-api"] { assert_eq!(T::from_arg(arg), None, "{arg}"); }
     }
 }

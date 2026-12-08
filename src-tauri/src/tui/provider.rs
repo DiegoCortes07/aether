@@ -36,7 +36,7 @@ use super::keys::Dir;
 use super::theme;
 use crate::assistant::engine::{capabilities, EngineCapability};
 use super::tree::CURSOR;
-use crate::assistant::models;
+use crate::assistant::{models, registry};
 use ratatui::buffer::Buffer;
 use std::{borrow::Cow, cell::Cell};
 use ratatui::layout::Rect;
@@ -971,11 +971,7 @@ impl Picker {
         let r = &self.rows[i];
         let gutter = if i == self.cursor { CURSOR } else { "  " };
         let mark = if self.current.as_deref() == Some(r.label) { " (actual)" } else { "" };
-        let transport = match r.label {
-            "claude" | "openai" => "sesión CLI · ",
-            "anthropic-api" | "openai-api" => "cobro por clave API · ",
-            _ => "",
-        };
+        let transport = registry::get(r.label).map_or("", |engine| engine.transport);
         format!("{gutter}{}{mark}: {transport}{}", r.label, r.word)
     }
 }
@@ -1474,4 +1470,20 @@ pub(super) fn render(frame: &mut Frame, body: Rect, picker: &Picker) {
     cast_shadow(frame.buffer_mut(), body, area);
     frame.render_widget(Clear, area);
     frame.render_widget(Paragraph::new(lines).block(block).style(Style::new().fg(theme::TEXT).bg(theme::SURFACE)), area);
+}
+
+#[cfg(test)]
+mod registry_pins {
+    use super::*;
+
+    #[test]
+    fn the_transport_note_of_every_row_is_what_it_was() {
+        let notes = [("auto", ""), ("claude", "sesión CLI · "), ("openai", "sesión CLI · "), ("deepseek", ""), ("agy", ""), ("anthropic-api", "cobro por clave API · "), ("openai-api", "cobro por clave API · "), ("opencode", ""), ("codex", ""), ("Claude", "")];
+        let caps: Vec<EngineCapability> = notes.iter().map(|(engine, _)| EngineCapability { engine, supported: true, ready: Some(true), reason: None }).collect();
+        let picker = Picker::new(&caps, None);
+        for (i, (engine, note)) in notes.iter().enumerate() {
+            let text = picker.row_text(i);
+            assert!(text.ends_with(&format!("{engine}: {note}{AVAILABLE}")), "{text}");
+        }
+    }
 }

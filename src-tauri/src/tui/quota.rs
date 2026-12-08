@@ -25,6 +25,7 @@
 //! too and, as a last resort, the text is cut with «…». A panel too short for the full layout (header, one row per
 //! window) falls back to one row per provider with all its windows side by side.
 use super::theme;
+use crate::assistant::registry;
 use crate::deepseek_balance::Report;
 use crate::persistence::ApiSpend;
 use crate::model::Agent;
@@ -168,8 +169,6 @@ pub(super) struct Spend {
 }
 
 const SPEND_LABEL: &str = "Gasto";
-/// The engines billed to the user's own key, in the panel's order, with the brand each wears (`theme::identity`).
-const SPEND_PROVIDERS: [(&str, &str); 2] = [("anthropic-api", "Anthropic API"), ("openai-api", "OpenAI API")];
 
 impl Spend {
     fn of(spend: &ApiSpend) -> Self {
@@ -263,7 +262,8 @@ impl Quota {
     /// key that was never charged through AETHER has no row; the rows come after everything else, Anthropic first.
     pub(super) fn with_spend(mut self, spend: &[ApiSpend]) -> Self {
         self.entries.retain(|e| !matches!(e.body, Body::Spend(_)));
-        for (id, name) in SPEND_PROVIDERS {
+        for engine in registry::ENGINES.iter().filter(|e| crate::assistant::pricing::is_priced(e.id)) {
+            let (id, name) = (engine.id, engine.label);
             if let Some(spent) = spend.iter().find(|s| s.provider == id) {
                 self.entries.push(Entry { id, name, plan: None, body: Body::Spend(Spend::of(spent)) });
             }
@@ -612,11 +612,7 @@ impl Entry {
     /// The identity this entry wears. A direct API key wears the brand of who it pays (Anthropic's is Claude's, OpenAI's
     /// is Codex's) here only: the engine itself keeps its own look everywhere else (`theme::identity`).
     fn brand(&self) -> theme::Identity {
-        theme::identity(match self.id {
-            "anthropic-api" => "claude",
-            "openai-api" => "codex",
-            id => id,
-        })
+        theme::identity(registry::get(self.id).map_or(self.id, |engine| engine.spend_brand))
     }
 
     /// The mark of the brand alone, for a row several providers share.
@@ -1119,5 +1115,18 @@ impl Quota {
             spans.extend(said);
         }
         spans
+    }
+}
+
+#[cfg(test)]
+mod registry_pins {
+    use super::*;
+
+    #[test]
+    fn the_brand_each_spend_row_wears_is_what_it_was() {
+        let brand = |id: &'static str| Entry { id, name: "x", plan: None, body: Body::Missing { reason: None } }.brand();
+        for (id, wears) in [("anthropic-api", "claude"), ("openai-api", "codex"), ("claude", "claude"), ("codex", "codex"), ("agy", "agy"), ("deepseek", "deepseek"), ("openai", "openai"), ("auto", "auto"), ("x", "x")] {
+            assert_eq!(brand(id), theme::identity(wears), "{id}");
+        }
     }
 }
