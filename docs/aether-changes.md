@@ -1,0 +1,119 @@
+# «Cambios»: archivos modificados por agente y por proyecto, con edición de líneas
+
+Diseño de la vista que muestra qué archivos modificó cada agente, agrupados también por proyecto, y que deja corregir
+líneas sin salir de Aether. Se abre con `c` en el radar o con `/changes`.
+
+## Qué había antes de esta vista
+
+- **Interfaz.** La aplicación de escritorio ya no existe ([ARCHITECTURE.md](ARCHITECTURE.md)); la única interfaz es la TUI
+  (`aether-tui`, ratatui). La vista va ahí.
+- **Archivos por sesión.** La ventana `3 Archivos` del detalle lista nombres cortos de una sola sesión, sacados de los
+  eventos (`tui/last.rs`). No abre nada, no mira git y no agrupa.
+- **Diff de misión.** `/diff <misión>` imprime el diff en el chat, recortado.
+- **Diff por archivo.** `file_diff.rs` calcula el de un archivo contra `HEAD` sin ejecutar filtros del repositorio. Lo
+  usaba la aplicación de escritorio; hoy no lo usa nadie.
+- **Escritura.** `aether/edit` tiene los guardias de ruta (`paths.rs`) y el reemplazo atómico (`patch.rs`) de las
+  microediciones de AETHER.
+
+## Opciones evaluadas
+
+| Opción | A favor | En contra | Decisión |
+|---|---|---|---|
+| Ampliar la ventana `3 Archivos` | Ya existe | Es de una sesión y muy estrecha para un diff | No |
+| Imprimir diffs en el chat | Nada nuevo que dibujar | No se puede navegar ni editar | No |
+| Abrir `$EDITOR` o VS Code | Editor completo | Sale de Aether y no avisa de un agente vivo ni de un conflicto | No |
+| Añadir un widget de editor (`tui-textarea`) | Menos código propio | Dependencia nueva; no conserva finales de línea mixtos ni marca líneas | No |
+| **Vista a pantalla completa propia** | Mismo lenguaje visual que la Bandeja y las pruebas en vivo; sin dependencias | Hay que escribir un editor pequeño | **Sí** |
+
+## Quién cambió cada archivo
+
+Git dice **qué** cambió, pero no **quién**. Los eventos dicen qué herramienta de qué agente nombró un archivo, pero no
+ven lo que un agente escribe desde la shell. La vista cruza las dos fuentes y siempre dice de dónde sale la atribución:
+
+| Evidencia | Cuándo | Cómo se ve |
+|---|---|---|
+| **Observado** | Una herramienta de edición de la sesión (o de su subagente) nombró el archivo y no falló | Icono del agente en su color |
+| **Por su worktree** | Git lo da por cambiado, nadie lo nombró, y en ese worktree enlazado trabajó una sola sesión raíz | Icono apagado y «por su worktree» |
+| **Sin agente** | Git lo da por cambiado y no se cumple ninguna de las anteriores | Grupo «sin agente atribuible» |
+
+Reglas:
+
+- Si varios agentes nombraron el mismo archivo, sale en el grupo de cada uno y el diff los nombra a todos. El diff es del
+  archivo, no de un agente: no se inventa un reparto de líneas.
+- En una carpeta compartida (el checkout principal) nunca se infiere nada: ahí también escribe el usuario.
+- Un subagente que vive dentro de la sesión de su padre (Claude Code) cuenta en el grupo de la sesión raíz.
+- Los eventos están en memoria (5 000 como máximo). Lo que salió de esa ventana pasa a «por su worktree» o «sin agente».
+
+### Contra qué se compara
+
+- Checkout principal: contra `HEAD` (lo que falta confirmar).
+- Worktree enlazado: contra el ancestro común con el `HEAD` de su repositorio de origen. Así se ve todo el trabajo de una
+  misión, también lo que el agente ya confirmó en su rama.
+
+Un proyecto agrupa su checkout y sus worktrees, con la misma asociación que ya usa el radar.
+
+## Modelo de edición
+
+Se edita **el archivo entero**, situado en la línea del diff en la que estabas. Un editor de fragmentos obligaría a
+recolocarlos si el archivo se mueve, que es justo el error que se quiere evitar.
+
+1. **Abrir.** Lee los bytes y guarda esa copia como base. Cada línea conserva su propio final (`\n`, `\r\n` o ninguno) y se
+   respeta el BOM: una línea que no tocas vuelve al disco byte a byte.
+2. **Guardar** (`Ctrl+S`). Comprueba otra vez la ruta, escribe un temporal en la misma carpeta y, justo antes de
+   reemplazar, vuelve a leer el archivo y lo compara con la base.
+3. **Conflicto.** Si cambió, no se escribe nada y se ofrece: `r` cargar la versión del disco y descartar la mía, `s`
+   guardar la mía encima, o `Esc` seguir editando. `s` toma como base nueva la versión que se acaba de encontrar, así que
+   un tercer cambio vuelve a dar conflicto: nunca hay una escritura a ciegas.
+4. **Nunca** hay commit, `git add` ni formateo automático.
+
+### Agente vivo
+
+| Situación | Aviso | Al guardar |
+|---|---|---|
+| Tiene abierta una herramienta de edición sobre ese archivo | `● <agente> lo está editando` (ámbar) | Pide un segundo `Ctrl+S` |
+| Está trabajando y ya editó ese archivo | `● <agente> sigue activo` | Pide un segundo `Ctrl+S` |
+| Trabaja en esa carpeta pero no se le vio tocar el archivo | Ninguno en el archivo | La detección de conflicto lo cubre |
+
+## Seguridad
+
+- **Ver** exige la misma puerta que `git_status`: la carpeta está en una raíz de trabajo o es un proyecto observado.
+- **Editar** es más estricto: la carpeta está dentro de una raíz de trabajo, o es un worktree que **el propio repositorio**
+  (que sí está en una raíz) lista en `git worktree list`. Lo que diga el worktree de sí mismo no autoriza nada.
+- El archivo pasa por `edit::paths`: existe, no sale de la carpeta ni por enlaces, no está en `.git`, no parece un secreto y
+  no es de los datos de Aether. Con una ruta protegida tampoco se muestra el diff.
+- Solo texto UTF-8 sin NUL y de hasta 1 MiB. No se crean, borran ni renombran archivos.
+- Git corre con `SystemRunner`: sin hooks, sin fsmonitor, sin `textconv` ni diff externo.
+- La vista es del usuario. No añade herramientas al modelo y no cambia `/edits` ni `/autonomy`.
+
+**Límite conocido.** Entre la última lectura y el reemplazo queda un instante en el que otro proceso podría escribir. Ni
+Windows ni Linux ofrecen «reemplaza solo si no cambió» para procesos que no cooperan; la comprobación se hace lo más tarde
+posible, con el temporal ya escrito en disco.
+
+## La pantalla
+
+Ocupa toda la pantalla, con la misma franja superior que las pruebas en vivo. A la izquierda, la lista; a la derecha, el
+diff o el editor. Con menos de 90 columnas se ve una cosa cada vez.
+
+```
+  ± cambios    por agente   por proyecto                                     Esc vuelve   ✦ AETHER
+
+  ✻ claude · Aether            ● 3        ╭ src/tui/theme.rs ─────────────────────── +12 −3 ╮
+    ~ theme.rs      src/tui    +12 −3     │ ✻ claude · desde main   ● claude lo está editando │
+  ❯ + changes.rs    src/tui       +240    │                                                   │
+    − viejo.rs      src            −40    │  41   let a = 1;                                  │
+                                          │  42 − let b = 2;                                  │
+  sin agente atribuible                   │  42 + let b = 3;                                  │
+    ~ README.md                 +1 −1     ╰───────────────────────────────────────────────────╯
+  j k mover   → diff   e editar   Tab por proyecto   r releer
+```
+
+## Dónde está el código
+
+| Parte | Archivo |
+|---|---|
+| Atribución, agrupación y estado de git | `src-tauri/src/aether/changes.rs` |
+| Permiso de carpeta, abrir y guardar con conflicto | `src-tauri/src/aether/changes/file.rs` |
+| Diff de un archivo contra una base | `src-tauri/src/file_diff.rs` (`diff_from`) |
+| Vista, teclas y trabajo fuera del hilo de la interfaz | `src-tauri/src/tui/changes.rs` |
+| Editor de líneas | `src-tauri/src/tui/changes/editor.rs` |
+| Dibujo | `src-tauri/src/tui/changes/draw.rs` |
