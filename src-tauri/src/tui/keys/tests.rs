@@ -2533,7 +2533,7 @@ fn the_navigation_keys_that_were_there_keep_doing_what_they_did() {
         (ch('k'), Action::Move(Dir::Up)), (key(K::Enter), Action::Select), (ch(' '), Action::ToggleGroup), (key(K::Tab), Action::ToggleGroup),
         (ch('1'), Action::Window(Win::Open(Pane::Subagents))), (ch('0'), Action::Window(Win::Open(Pane::Session))), (ch('i'), Action::FocusInput),
         (ch('m'), Action::OpenProviderModal), (ch('y'), Action::CopyReply), (ch('Y'), Action::CopyCode), (ch('!'), Action::OpenInbox),
-        (ch('?'), Action::OpenHelp), (ch('f'), Action::Redraw), (ch('>'), Action::CycleTerminal(Dir::Down)), (ch('<'), Action::CycleTerminal(Dir::Up)),
+        (ch('c'), Action::OpenChanges), (ch('?'), Action::OpenHelp), (ch('f'), Action::Redraw), (ch('>'), Action::CycleTerminal(Dir::Down)), (ch('<'), Action::CycleTerminal(Dir::Up)),
         (ch('/'), Action::FocusInput), (ch(':'), Action::FocusInput),
     ];
     for (k, action) in cases {

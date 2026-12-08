@@ -51,13 +51,15 @@ pub(crate) struct Command {
 pub(crate) const KEY: &str = "key";
 /// The word that, alone, opens the help window in the key machine (`keys::State::command`), as `?` and F1 do.
 pub(crate) const KEYS: &str = "keys";
+/// The word that opens «Cambios» (`tui::changes`), as `c` on the radar does; the loop answers it.
+pub(crate) const CHANGES: &str = "changes";
 
 /// Full help and execution help; keep the popup descriptions short.
 pub(crate) const PROVIDER_USAGE: &str = "/provider <motor>: auto | deepseek | agy | claude | openai | anthropic-api | openai-api | local | openrouter | groq | kimi | zai | gemini";
 pub(crate) const API_HELP: &str = "anthropic-api y openai-api: facturación por clave API (no sesión CLI). Guarda tu clave con /key anthropic o /key openai y elige modelo con /model y /effort. /prompt guardar no guarda mensajes de API directa. local: un servidor en tu propio PC (Ollama), sin clave ni cobro; solo si lo eliges, nunca entra en auto ni en el respaldo. Elige su modelo con /model <nombre>. openrouter: API compatible con OpenAI, facturación en tu cuenta de OpenRouter (AETHER no estima el gasto); guarda tu clave con /key openrouter y elige el modelo con /model <proveedor/modelo>; solo si lo eliges, nunca entra en auto. groq, kimi, zai y gemini funcionan igual: /key groq, /key kimi (o moonshot), /key zai o /key gemini, y /model <nombre>.";
 
 /// `clear` stays the last row: the key machine's tests walk the table up to it.
-pub(crate) const COMMANDS: [Command; 68] = [
+pub(crate) const COMMANDS: [Command; 69] = [
     Command { name: "provider", usage: "/provider <motor>", about: "abre el selector de proveedor", takes_args: true },
     Command { name: KEY, usage: "/key deepseek|anthropic|openai", about: "guarda API key (DeepSeek/Anthropic/OpenAI)", takes_args: true },
     Command { name: "login", usage: "/login openai", about: "inicia sesión con OpenAI (Codex)", takes_args: true },
@@ -133,6 +135,7 @@ pub(crate) const COMMANDS: [Command; 68] = [
     Command { name: "live", usage: "/live [open|close|note|history|show|terminal]", about: "ver pruebas, historial y notas", takes_args: true },
     Command { name: "theme", usage: "/theme [nombre]", about: "lista los temas o cambia al que nombres (se guarda para el próximo inicio)", takes_args: true },
     Command { name: KEYS, usage: "/keys", about: "abre la ayuda con todos los atajos de teclado (como ? o F1)", takes_args: false },
+    Command { name: CHANGES, usage: "/changes", about: "los archivos que modificó cada agente, su diff y un editor de líneas (como c)", takes_args: false },
     Command { name: "clear", usage: "/clear", about: "limpia el chat y oculta el radar", takes_args: false },
 ];
 

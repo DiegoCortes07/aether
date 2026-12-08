@@ -486,6 +486,21 @@ fn away_told(mut panel: Panel) -> Panel {
     panel
 }
 
+/// «Cambios» over a small real repository, after `keys`: `t` is Tab, `r` is →, `s` is Ctrl+S, the rest are themselves.
+fn changes_scene(w: u16, h: u16, keys: &str, conflict: bool) -> String {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    let keys: Vec<_> = keys
+        .chars()
+        .map(|c| match c {
+            't' => (KeyCode::Tab, KeyModifiers::NONE),
+            'r' => (KeyCode::Right, KeyModifiers::NONE),
+            's' => (KeyCode::Char('s'), KeyModifiers::CONTROL),
+            c => (KeyCode::Char(c), KeyModifiers::NONE),
+        })
+        .collect();
+    html(&super::changes::tests::scene(w, h, &keys, conflict))
+}
+
 /// A scene drawn with «Riel · Órbita» on (bandeja-riel-orbita S8), the classic interface back afterwards.
 fn rail(scene: impl FnOnce() -> String) -> String {
     super::interface::set(super::interface::Interface::Rail);
@@ -548,6 +563,15 @@ fn write_the_preview_page() {
         ("200×50 · Riel · pantalla ancha: el chat toma todo lo que dejan el riel y la columna derecha", rail(|| scene(200, 50, &typing, true))),
         ("110×40 · Riel · sin columna derecha (bajo 138): las cuotas en una línea sobre el chat", rail(|| scene(110, 40, &typing, true))),
         ("96×40 · Riel · bajo 100 columnas: el layout estrecho de hoy", rail(|| scene(96, 40, &typing, true))),
+        // «Cambios» (`c`): by agent, by project, the diff with the keys, the editor, its two questions, and a narrow screen.
+        ("140×40 · Cambios (c) · por agente", changes_scene(140, 40, "", false)),
+        ("140×40 · Cambios · por proyecto", changes_scene(140, 40, "t", false)),
+        ("140×40 · Cambios · diff", changes_scene(140, 40, "jjrn", false)),
+        ("140×40 · Cambios · editor", changes_scene(140, 40, "jjrexy", false)),
+        ("140×40 · Cambios · agente vivo al guardar", changes_scene(140, 40, "jjrexs", false)),
+        ("140×40 · Cambios · conflicto al guardar", changes_scene(140, 40, "jjrexss", true)),
+        ("80×24 · Cambios · lista", changes_scene(80, 24, "", false)),
+        ("80×24 · Cambios · diff", changes_scene(80, 24, "jjr", false)),
         ("140×44 · Riel · Bandeja", rail(|| inbox_scene(140, 44, 0, false))),
         ("140×44 · Riel · de pie en un agente: lo esencial bajo el riel, cursor de su color", rail(|| detail_scene(140, 44, &State::default(), "c", &[]))),
         ("140×44 · Riel · de pie en un subagente (la lista se abre)", rail(|| detail_scene(140, 44, &State::default(), "g", &[]))),

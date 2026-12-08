@@ -314,6 +314,16 @@ fn replace_file_atomic(tmp: &Path, target: &Path) -> Result<(), String> {
 /// Writes `bytes` to a unique temp file in the same directory as `path`, syncs it, and atomically
 /// replaces `path` without leaving stray temp files on failure.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_atomic_when(path, bytes, |_| Ok::<(), String>(()))
+}
+
+/// [`write_atomic`] that asks `ready` right before the replacement, with the new file (its argument) already on disk:
+/// an error leaves `path` as it is and no temp file behind.
+pub(crate) fn write_atomic_when<E: From<String>>(
+    path: &Path,
+    bytes: &[u8],
+    ready: impl FnOnce(&Path) -> Result<(), E>,
+) -> Result<(), E> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
 
     let parent = path
@@ -338,12 +348,17 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
 
     if let Err(e) = write_res {
         let _ = std::fs::remove_file(&tmp_path);
+        return Err(e.into());
+    }
+
+    if let Err(e) = ready(&tmp_path) {
+        let _ = std::fs::remove_file(&tmp_path);
         return Err(e);
     }
 
     if let Err(e) = replace_file_atomic(&tmp_path, path) {
         let _ = std::fs::remove_file(&tmp_path);
-        return Err(e);
+        return Err(e.into());
     }
 
     Ok(())

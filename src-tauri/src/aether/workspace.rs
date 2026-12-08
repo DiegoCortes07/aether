@@ -92,6 +92,10 @@ pub(crate) fn pin_git_env(cmd: &mut std::process::Command) {
 pub trait Runner: Send + Sync {
     fn run(&self, program: &str, args: &[String], cwd: &Path) -> Result<(i32, String), String>;
 
+    /// `run` for the list of a whole folder's files, which may be much longer than what anything else reads. The default is
+    /// plain `run`, so every other runner behaves as before.
+    fn run_long(&self, program: &str, args: &[String], cwd: &Path) -> Result<(i32, String), String> { self.run(program, args, cwd) }
+
     /// `gh` with its arguments, for the read-only GitHub client. `keep_tail` asks for the LAST bytes of a long output instead of
     /// an error (a CI log). The default is plain `run`, so every other runner behaves as before.
     fn run_gh(&self, args: &[String], cwd: &Path, _keep_tail: bool) -> Result<(i32, String), String> { self.run("gh", args, cwd) }
@@ -99,6 +103,7 @@ pub trait Runner: Send + Sync {
 
 const TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(90);
 const OUTPUT_LIMIT: usize = 64 * 1024;
+const LONG_LIMIT: usize = 4 * 1024 * 1024;
 /// How much of a long output `run_gh(.., keep_tail = true)` holds on to; the caller cuts it further.
 const TAIL_KEEP: usize = 256 * 1024;
 
@@ -110,6 +115,8 @@ pub struct SystemRunner;
 impl Runner for SystemRunner {
     fn run(&self, program: &str, args: &[String], cwd: &Path) -> Result<(i32, String), String> { self.exec(program, args, cwd, false, None) }
 
+    fn run_long(&self, program: &str, args: &[String], cwd: &Path) -> Result<(i32, String), String> { self.exec_up_to(LONG_LIMIT, program, args, cwd, false, None) }
+
     fn run_gh(&self, args: &[String], cwd: &Path, keep_tail: bool) -> Result<(i32, String), String> {
         self.exec("gh", args, cwd, true, keep_tail.then_some(TAIL_KEEP))
     }
@@ -119,6 +126,10 @@ impl SystemRunner {
     /// `gh_env` drops `GH_REPO`/`GH_HOST` so gh cannot be pointed elsewhere; `keep_tail` keeps only the last bytes (lossy UTF-8)
     /// instead of failing when the output is long.
     pub(crate) fn exec(&self, program: &str, args: &[String], cwd: &Path, gh_env: bool, keep_tail: Option<usize>) -> Result<(i32, String), String> {
+        self.exec_up_to(OUTPUT_LIMIT, program, args, cwd, gh_env, keep_tail)
+    }
+
+    fn exec_up_to(&self, limit: usize, program: &str, args: &[String], cwd: &Path, gh_env: bool, keep_tail: Option<usize>) -> Result<(i32, String), String> {
         use std::io::Read;
         use std::process::{Command, Stdio};
         use std::sync::{Arc, Mutex};
@@ -152,7 +163,7 @@ impl SystemRunner {
                                 v.0.extend_from_slice(&buf[..n]);
                                 if v.0.len() > keep { let extra = v.0.len() - keep; v.0.drain(..extra); }
                             }
-                            else if v.0.len() + n > OUTPUT_LIMIT { v.1 = true; }
+                            else if v.0.len() + n > limit { v.1 = true; }
                             else { v.0.extend_from_slice(&buf[..n]); }
                         }
                         Err(_) => { sink.lock().unwrap().1 = true; break; }
