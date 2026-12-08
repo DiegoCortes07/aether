@@ -208,7 +208,7 @@ Accounting lands where the envelope's calls of the same engine land, once per an
 
 ### Residual risks (reported by the workers)
 
-- **Codex**: the stream carries no proof that the bridge connected; this is now covered by the `tools/list` rule above (a run whose host never listed falls back to the envelope). Codex text arrives per message, not per token.
+- **Codex**: the stream carries no proof that the bridge connected; this is now covered by the `tools/list` rule above (a run whose host never listed fails with a clear error; it no longer falls back to the envelope). Codex text arrives per message, not per token.
 - **OpenAI API**: the wire is not proven live; the stored key was rejected with HTTP 401, so only the scripted server tests cover it.
 - **DeepSeek**: thinking together with tools is not proven live.
 

@@ -78,7 +78,7 @@ El motor se elige explícitamente en `/provider`. El modelo y el esfuerzo son lo
 
 ## Envelope: llamadas tras marcas nativas filtradas (T22)
 
-En el camino del sobre (motores sin transporte nativo, como AGY, y turnos que mantienen el sobre por diseño), una respuesta que imprimió marcas de llamada
+En el camino del sobre (motores sin runner nativo listo y turnos que mantienen el sobre por diseño), una respuesta que imprimió marcas de llamada
 nativa (`<invoke name=…>` con sus `<parameter>`, DSML, `<tool_call>`) **y** trae un sobre JSON válido con `calls` se ejecuta con
 esas llamadas: se ignoran las marcas, `say`, `options` y `tasks` se descartan y las llamadas pasan por la puerta de siempre
 (`dispatch_call`, confirmaciones, modo plan). Se aplica a la primera respuesta y al reintento del recordatorio (misma puerta,

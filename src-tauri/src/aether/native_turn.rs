@@ -19,7 +19,7 @@ pub(crate) const NATIVE_MAX_TURNS: u32 = MAX_STEPS as u32;
 const WATCH_EVERY: Duration = Duration::from_millis(50);
 
 /// The code of the error that says a native turn did not run (nothing was started, or nothing acted before the provider
-/// failed): the caller answers the same turn with the JSON envelope.
+/// failed). It reaches the user as a clear, actionable error: the turn never falls back to the JSON envelope.
 pub(crate) const NATIVE_UNAVAILABLE: &str = "native_unavailable";
 
 /// What a native turn reads when the question is how something works (`DEPTH_NOTE` says the same for the envelope, in its words).
@@ -543,8 +543,8 @@ impl Aether {
     }
 
     /// The runner of the engine this turn resolves to (`auto` included), when that engine has native tools: the Claude and
-    /// Codex CLIs, and the `anthropic-api`, `openai-api` and `deepseek` APIs. `agy` and anything without a runner keep the
-    /// envelope. Model and effort are the ones the envelope would use for that engine.
+    /// Codex CLIs, AGY (`agy acp`), and the `anthropic-api`, `openai-api` and `deepseek` APIs. An engine without a ready runner
+    /// keeps the envelope. Model and effort are the ones the envelope would use for that engine.
     fn native_engine(&self, snapshot: &crate::assistant::engine::EngineSnapshot) -> Option<NativeEngine> {
         let id = snapshot.effective_engine();
         if !self.native_covers(id) { return None; }

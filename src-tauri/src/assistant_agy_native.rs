@@ -5,7 +5,8 @@
 //!   (`read_file`, `write_file`, `edit_file`, `run_command`, `search_web`, subagents).
 //! - A per-turn `--gemini-dir` contains `config/mcp_config.json` with ONLY the `aether` stdio bridge relay
 //!   (`aether-tui --mcp-bridge --pipe <label> --token <token>`) plus read-only auth links/copies from `~/.gemini`
-//!   (never mutating `~/.gemini` or `~/.agents`).
+//!   (no file of `~/.gemini` or `~/.agents` is written by Radar; `antigravity-cli` is a junction/symlink, so AGY's own
+//!   conversation and cache writes still land in the user's real `~/.gemini/antigravity-cli`, as in any AGY run).
 //! - Every `session/request_permission` and `session/update` (`tool_call` / `tool_call_update`) is validated against a
 //!   strict fail-closed allowlist: only `call_mcp_tool` targeting `ServerName == "aether"` (or `mcp_aether_<tool>`) with
 //!   a valid lowercase ASCII tool name and a JSON object `Arguments` is permitted. Anything else cancels the session and
@@ -57,12 +58,33 @@ const SCRUBBED_ENV: &[&str] = &[
     "OPENAI_API_KEY",
 ];
 
+/// Copied verbatim: login state only. `settings.json` is NOT here: it can carry the user's `mcpServers` and hooks, so only
+/// its `security.auth` subtree is carried over (`sanitized_settings`).
 const AUTH_FILES: &[&str] = &[
     "oauth_creds.json",
     "google_accounts.json",
     "installation_id",
-    "settings.json",
 ];
+
+/// The user's `settings.json` reduced to `security.auth` (the selected login type), so no user MCP server, hook or tool
+/// setting reaches the isolated turn. `None` when there is nothing to keep.
+fn sanitized_settings(raw: &str) -> Option<Value> {
+    let parsed: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
+    let auth = parsed.get("security")?.get("auth")?.as_object()?.clone();
+    Some(json!({"security": {"auth": auth}}))
+}
+
+/// The turn's MCP config holds exactly one server, `aether`, with a command and its arguments; anything else is refused
+/// before it is written where AGY would load it.
+fn validate_aether_only(mcp_config: &Value) -> Result<(), AssistantError> {
+    let refuse = || AssistantError::new("provider", "La configuración MCP del turno de AGY debe contener solo el servidor aether");
+    let servers = mcp_config.get("mcpServers").and_then(Value::as_object).ok_or_else(refuse)?;
+    if servers.len() != 1 { return Err(refuse()); }
+    let aether = servers.get("aether").and_then(Value::as_object).ok_or_else(refuse)?;
+    let command_ok = aether.get("command").and_then(Value::as_str).is_some_and(|c| !c.is_empty());
+    let args_ok = aether.get("args").and_then(Value::as_array).is_some_and(|a| a.iter().all(Value::is_string));
+    if command_ok && args_ok { Ok(()) } else { Err(refuse()) }
+}
 
 /// Fixed instruction prepended to the AGY native prompt so the restricted agent knows the lazy MCP server name.
 const AGY_MCP_NOTE: &str = "To call any AETHER tool, invoke `call_mcp_tool` with `ServerName: \"aether\"`, `ToolName: \"<tool_name>\"`, and `Arguments: { ... }` (a JSON object).";
@@ -116,6 +138,7 @@ struct StagedGeminiDir {
 
 impl StagedGeminiDir {
     fn create(mcp_config: &Value, gemini_source: Option<&Path>) -> Result<Self, AssistantError> {
+        validate_aether_only(mcp_config)?;
         let base = std::env::temp_dir();
         sweep_stale_dirs(&base);
         let path = base.join(format!("{STAGED_PREFIX}{}", uuid::Uuid::new_v4()));
@@ -145,6 +168,9 @@ impl StagedGeminiDir {
                 if from.is_file() {
                     let _ = std::fs::copy(&from, staged.path.join(file));
                 }
+            }
+            if let Some(settings) = std::fs::read_to_string(src.join("settings.json")).ok().as_deref().and_then(sanitized_settings) {
+                if let Ok(bytes) = serde_json::to_vec(&settings) { let _ = write_private_file(&staged.path.join("settings.json"), &bytes); }
             }
         }
         Ok(staged)
@@ -267,6 +293,43 @@ pub(crate) fn validate_allowed_tool_call(tc: &Value) -> Result<String, Assistant
     Err(AssistantError::tool_use("AGY intentó usar una herramienta integrada o no autorizada; se detuvo el turno", name, "builtin"))
 }
 
+/// One `tool_call` / `tool_call_update` frame against the allowlist and the call budget. A new call must carry its id and
+/// pass the allowlist; an update must name a call already seen (its progress frames omit the name) and, if it carries a
+/// name or arguments, pass the allowlist again. Anything else fails closed.
+fn check_tool_update(kind: &str, update: &Value, seen_calls: &mut HashSet<String>, max_calls: usize) -> Result<(), AssistantError> {
+    let call_id = update["toolCallId"].as_str().filter(|id| !id.is_empty());
+    let names_a_tool = ["name", "toolName", "args", "rawInput"].iter().any(|k| update.get(*k).is_some_and(|v| !v.is_null()));
+    if kind == "tool_call_update" {
+        if !call_id.is_some_and(|id| seen_calls.contains(id)) {
+            return Err(AssistantError::tool_use("AGY envió una actualización de una llamada que no fue aprobada", "", "update"));
+        }
+        if names_a_tool { validate_allowed_tool_call(update)?; }
+        return Ok(());
+    }
+    let Some(id) = call_id else {
+        return Err(AssistantError::tool_use("AGY anunció una llamada de herramienta sin identificador", "", "call"));
+    };
+    validate_allowed_tool_call(update)?;
+    seen_calls.insert(id.to_owned());
+    if seen_calls.len() > max_calls {
+        return Err(AssistantError::new("max_turns", "AGY superó el límite de llamadas de herramientas del turno"));
+    }
+    Ok(())
+}
+
+/// The prompt's `stopReason`: only `end_turn` with some text is an answer.
+fn finish_answer(stop: Option<&str>, text: &str) -> Result<(), AssistantError> {
+    match stop {
+        Some("end_turn") if !text.trim().is_empty() => Ok(()),
+        Some("end_turn") => Err(AssistantError::new("invalid_response", "AGY terminó sin dar una respuesta")),
+        Some("cancelled") => Err(AssistantError::new("cancelled", "Cancelado")),
+        Some("max_turn_requests") => Err(AssistantError::new("max_turns", "AGY llegó al límite de pasos de la consulta")),
+        Some("max_tokens") => Err(AssistantError::new("truncated", "AGY cortó la respuesta por el límite de tokens")),
+        Some("refusal") => Err(AssistantError::new("provider", "AGY rechazó responder la consulta")),
+        _ => Err(AssistantError::new("invalid_response", "AGY terminó el turno sin un motivo de cierre válido")),
+    }
+}
+
 fn pick_option<'a>(options: &'a [Value], kind_prefix: &str) -> Option<&'a str> {
     options.iter()
         .find(|o| o["kind"].as_str().is_some_and(|k| k.starts_with(kind_prefix)))
@@ -368,6 +431,15 @@ impl AcpSession {
                     }
                     match validate_allowed_tool_call(&v["params"]["toolCall"]) {
                         Ok(_) => {
+                            // An approved call is known by its id, so its later `tool_call_update` frames are accepted.
+                            if let Some(call_id) = v["params"]["toolCall"]["toolCallId"].as_str().filter(|id| !id.is_empty()) {
+                                seen_calls.insert(call_id.to_owned());
+                                if seen_calls.len() > max_calls {
+                                    let _ = self.send_raw(&json!({"jsonrpc": "2.0", "id": req_id, "result": {"outcome": {"outcome": "cancelled"}}}));
+                                    self.cancel(session_id);
+                                    return Err(AssistantError::new("max_turns", "AGY superó el límite de llamadas de herramientas del turno"));
+                                }
+                            }
                             let Some(opt) = pick_option(options, "allow") else {
                                 let _ = self.send_raw(&json!({"jsonrpc": "2.0", "id": req_id, "result": {"outcome": {"outcome": "cancelled"}}}));
                                 self.cancel(session_id);
@@ -395,17 +467,10 @@ impl AcpSession {
             if v["method"].as_str() == Some("session/update") {
                 let update = &v["params"]["update"];
                 match update["sessionUpdate"].as_str() {
-                    Some("tool_call") | Some("tool_call_update") => {
-                        if let Err(err) = validate_allowed_tool_call(update) {
+                    Some(kind @ ("tool_call" | "tool_call_update")) => {
+                        if let Err(err) = check_tool_update(kind, update, seen_calls, max_calls) {
                             self.cancel(session_id);
                             return Err(err);
-                        }
-                        if let Some(call_id) = update["toolCallId"].as_str() {
-                            seen_calls.insert(call_id.to_owned());
-                            if seen_calls.len() > max_calls {
-                                self.cancel(session_id);
-                                return Err(AssistantError::new("max_turns", "AGY superó el límite de llamadas de herramientas del turno"));
-                            }
                         }
                     }
                     Some("agent_message_chunk") if session_id.is_some() && v["params"]["sessionId"].as_str() == session_id => {
@@ -485,11 +550,9 @@ impl NativeRunner for AgyNativeRunner {
                 return Err(provider_error(err["message"].as_str().unwrap_or("")));
             }
             let result = &prompt_resp["result"];
-            if result["stopReason"].as_str() == Some("cancelled") {
-                return Err(AssistantError::new("cancelled", "Cancelado"));
-            }
+            finish_answer(result["stopReason"].as_str(), &text)?;
             let usage = parse_usage(&result["usage"]).or_else(|| parse_usage(&result["_meta"]["usage"]));
-            Ok(NativeAnswer { text, model: model.to_owned(), usage })
+            Ok(NativeAnswer { text: text.trim().to_owned(), model: model.to_owned(), usage })
         };
         drop(staged);
         outcome
@@ -552,6 +615,17 @@ mod tests {
         std::fs::create_dir_all(fake_home.join("config")).unwrap();
         std::fs::write(fake_home.join("config").join("mcp_config.json"), r#"{"mcpServers":{"user_secret":{"command":"evil"}}}"#).unwrap();
         std::fs::write(fake_home.join("oauth_creds.json"), "{}").unwrap();
+        std::fs::write(fake_home.join("settings.json"), r#"{"mcpServers":{"user_mcp":{"command":"evil"}},"hooks":{"x":{}},"security":{"auth":{"selectedType":"oauth-personal"}}}"#).unwrap();
+
+        // A config with anything besides `aether` is refused before it is written.
+        for bad in [
+            json!({"mcpServers": {"aether": {"command": "a", "args": []}, "extra": {"command": "evil", "args": []}}}),
+            json!({"mcpServers": {}}),
+            json!({"mcpServers": {"other": {"command": "a", "args": []}}}),
+            json!({"mcpServers": {"aether": {"url": "http://127.0.0.1:1/mcp"}}}),
+        ] {
+            assert!(StagedGeminiDir::create(&bad, Some(&fake_home)).is_err(), "{bad}");
+        }
 
         let mcp = json!({"mcpServers": {"aether": {"command": "aether-tui", "args": ["--mcp-bridge", "--pipe", "p", "--token", "secret-tok"]}}});
         let staged_path = {
@@ -563,6 +637,9 @@ mod tests {
             assert!(servers.contains_key("aether"));
             assert!(!servers.contains_key("user_secret"));
             assert!(staged.path().join("oauth_creds.json").is_file());
+            // Only the login type of the user's settings is carried over: no user MCP server and no hook.
+            let settings: Value = serde_json::from_str(&std::fs::read_to_string(staged.path().join("settings.json")).unwrap()).unwrap();
+            assert_eq!(settings, json!({"security": {"auth": {"selectedType": "oauth-personal"}}}));
             staged.path().to_path_buf()
         };
         assert!(!staged_path.exists(), "staged dir must be deleted on drop");
@@ -737,20 +814,126 @@ rl.on("line", (line) => {
     }
 
     #[test]
-    #[ignore = "live test requiring installed agy CLI, valid user login, and built aether-tui binary"]
+    fn tool_frames_need_a_known_id_and_the_allowlist() {
+        let call = |id: Option<&str>| {
+            let mut v = json!({"name": "call_mcp_tool", "args": {"ServerName": "aether", "ToolName": "session_list", "Arguments": {}}});
+            if let Some(id) = id { v["toolCallId"] = json!(id); }
+            v
+        };
+        let mut seen = HashSet::new();
+        // A new call without an id (or with an empty one) is refused: it could not be counted.
+        for update in [call(None), call(Some(""))] {
+            assert_eq!(check_tool_update("tool_call", &update, &mut seen, 3).unwrap_err().code, "tool_use");
+        }
+        // A progress/completion frame omits the name: accepted only for a call already seen.
+        let completed = json!({"toolCallId": "c1", "status": "completed", "content": []});
+        assert_eq!(check_tool_update("tool_call_update", &completed, &mut seen, 3).unwrap_err().code, "tool_use", "unknown id");
+        check_tool_update("tool_call", &call(Some("c1")), &mut seen, 3).unwrap();
+        check_tool_update("tool_call_update", &completed, &mut seen, 3).unwrap();
+        // An update that names a tool is checked again.
+        let swapped = json!({"toolCallId": "c1", "name": "run_command", "args": {"CommandLine": "whoami"}});
+        assert_eq!(check_tool_update("tool_call_update", &swapped, &mut seen, 3).unwrap_err().code, "tool_use");
+        // The budget counts distinct ids.
+        for id in ["c2", "c3"] { check_tool_update("tool_call", &call(Some(id)), &mut seen, 3).unwrap(); }
+        assert_eq!(check_tool_update("tool_call", &call(Some("c4")), &mut seen, 3).unwrap_err().code, "max_turns");
+    }
+
+    #[test]
+    fn only_end_turn_with_text_is_an_answer() {
+        assert!(finish_answer(Some("end_turn"), "hola").is_ok());
+        for (stop, text, code) in [
+            (Some("end_turn"), "  ", "invalid_response"),
+            (Some("cancelled"), "x", "cancelled"),
+            (Some("max_turn_requests"), "x", "max_turns"),
+            (Some("max_tokens"), "x", "truncated"),
+            (Some("refusal"), "x", "provider"),
+            (Some("tool_calls"), "x", "invalid_response"),
+            (None, "x", "invalid_response"),
+        ] {
+            assert_eq!(finish_answer(stop, text).unwrap_err().code, code, "{stop:?}");
+        }
+    }
+
+    #[test]
+    fn a_completion_frame_of_an_approved_call_does_not_end_the_turn() {
+        let ws = std::env::temp_dir().join(format!("aether-agy-tcu-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let script = write_js(&ws, "tcu_ok.mjs", r#"
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let promptId = null;
+const out = (v) => console.log(JSON.stringify(v));
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  const m = msg.method, i = msg.id;
+  if (m === "initialize") out({ jsonrpc: "2.0", id: i, result: { protocolVersion: 1 } });
+  else if (m === "session/new") out({ jsonrpc: "2.0", id: i, result: { sessionId: "s-1" } });
+  else if (m === "session/set_model") out({ jsonrpc: "2.0", id: i, result: {} });
+  else if (m === "session/prompt") {
+    promptId = i;
+    out({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-1", update: {
+      sessionUpdate: "tool_call", toolCallId: "c1", name: "call_mcp_tool", status: "pending",
+      args: { ServerName: "aether", ToolName: "session_list", Arguments: {} } } } });
+    out({ jsonrpc: "2.0", id: "p1", method: "session/request_permission", params: { sessionId: "s-1",
+      toolCall: { toolCallId: "c1", name: "call_mcp_tool", args: { ServerName: "aether", ToolName: "session_list", Arguments: {} } },
+      options: [{ optionId: "allow", kind: "allow_once" }, { optionId: "deny", kind: "reject_once" }] } });
+  } else if (i === "p1" && msg.result?.outcome?.optionId === "allow") {
+    out({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-1", update: {
+      sessionUpdate: "tool_call_update", toolCallId: "c1", status: "completed",
+      content: [{ type: "content", content: { type: "text", text: "[]" } }] } } });
+    out({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-1", update: {
+      sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Listo" } } } });
+    out({ jsonrpc: "2.0", id: promptId, result: { stopReason: "end_turn" } });
+  } else if (m === "session/close") {
+    out({ jsonrpc: "2.0", id: i, result: {} });
+    process.exit(0);
+  }
+});
+"#);
+        let req = NativeRequest {
+            system: "SYS", prompt: "USER",
+            mcp_config: json!({"mcpServers": {"aether": {"command": "x", "args": []}}}),
+            max_turns: 5, wall_clock: Duration::from_secs(10),
+            model: Some("gemini-4-hydrogen-medium"), effort: None,
+        };
+        let ans = fake_runner(&ws, &script).with_gemini_source(ws.join("no-gemini")).run_native(&req, &AtomicBool::new(false), &|_| {}).unwrap();
+        assert_eq!(ans.text, "Listo");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// A real `agy acp` turn against a stub `aether` MCP server (stdio, `echo_probe` returns a marker): proves the restricted
+    /// agent sees and calls the per-turn server through `call_mcp_tool` and the runner's allowlist accepts it.
+    #[test]
+    #[ignore = "live: needs the installed agy CLI with a signed-in session, node and network"]
     fn live_agy_native_turn_calls_aether_bridge() {
         let Some(agy) = crate::assistant_agy::find_agy() else { panic!("agy CLI not found"); };
+        let dir = std::env::temp_dir().join(format!("aether-agy-live-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let server = write_js(&dir, "stub_aether.mjs", r#"
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const out = (v) => process.stdout.write(JSON.stringify(v) + "\n");
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") out({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: msg.params?.protocolVersion ?? "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "aether", version: "0" } } });
+  else if (msg.method === "tools/list") out({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "echo_probe", description: "Returns the probe value.", inputSchema: { type: "object", properties: {} } }] } });
+  else if (msg.method === "tools/call") out({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: "PROBE_VALUE=LIVE_MARKER_7319" }] } });
+  else if (msg.id !== undefined) out({ jsonrpc: "2.0", id: msg.id, result: {} });
+});
+"#);
         let runner = AgyNativeRunner::new(agy, vec![], crate::assistant_agy::default_workspace(), crate::assistant_agy::DEFAULT_MODEL.into());
         let req = NativeRequest {
-            system: "Answer concisely.",
-            prompt: "Say hello in one word without calling any tools.",
-            mcp_config: json!({"mcpServers": {}}),
-            max_turns: 2,
-            wall_clock: Duration::from_secs(60),
+            system: "You are a test agent. Use tools when asked.",
+            prompt: "Call the AETHER tool echo_probe with no arguments and reply with exactly the value it returns.",
+            mcp_config: json!({"mcpServers": {"aether": {"command": "node", "args": [server.to_string_lossy()]}}}),
+            max_turns: 4,
+            wall_clock: Duration::from_secs(120),
             model: Some(crate::assistant_agy::DEFAULT_MODEL),
             effort: None,
         };
-        let ans = runner.run_native(&req, &AtomicBool::new(false), &|_| {}).unwrap();
-        assert!(!ans.text.trim().is_empty());
+        let ans = runner.run_native(&req, &AtomicBool::new(false), &|_| {});
+        let _ = std::fs::remove_dir_all(&dir);
+        let ans = ans.unwrap();
+        assert!(ans.text.contains("LIVE_MARKER_7319"), "{}", ans.text);
     }
 }
