@@ -2036,6 +2036,23 @@ fn a_dangerous_mission_task_needs_the_exact_typed_phrase() {
 }
 
 #[test]
+fn a_profile_newly_saved_in_gentle_shell_is_listed_and_kept_as_last_known_when_its_file_fails() {
+    // odd/tasks/modelos-auto-y-panel-agentes.md, T4 (S2, S5): the profiles come from Gentle Shell's own file, never from a
+    // list kept by hand, and the last list read survives the file going missing or unreadable.
+    let r = rig();
+    let saved = || crate::terminal::gentle_profiles::ProfileInfo { name: "nuevo-perfil".into(), orchestrator_model: Some("claude-bridge/claude-opus-5-5".into()), orchestrator_thinking: Some("high".into()), worker_model: Some("openai-codex/gpt-6-astra".into()), active: true };
+    r.aether.set_profile_source(Arc::new(|| Vec::new()));
+    assert!(r.aether.profiles().iter().all(|p| p.name != "nuevo-perfil"), "not saved yet");
+    r.aether.set_profile_source(Arc::new(move || vec![saved()]));
+    assert!(r.aether.profiles().iter().any(|p| p.name == "nuevo-perfil"), "listed as soon as Gentle Shell saves it");
+    r.aether.set_profile_source(Arc::new(|| Vec::new()));
+    let last_known = r.aether.profiles();
+    let kept = last_known.iter().find(|p| p.name == "nuevo-perfil").expect("the last known list survives a failed read");
+    assert_eq!(kept.orchestrator_model.as_deref(), Some("claude-bridge/claude-opus-5-5"));
+    assert!(r.aether.check_profile(Some("nuevo-perfil")).is_ok());
+}
+
+#[test]
 fn gentle_shell_profiles_are_remembered_in_memory_and_recommended_by_remaining_quota() {
     let r = rig();
     r.memory.seed_gentle_profiles().unwrap();
