@@ -195,6 +195,26 @@ mod catalog_tests {
         let listed: Vec<String> = tools_for(false, "").iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect();
         for (tool, _, _) in catalog() { assert!(listed.contains(&tool), "{tool} is in RULES but not in the tool list"); }
     }
+
+    #[test]
+    fn global_agent_actions_expose_multi_target_schema_and_prompt_guidance() {
+        let normal = tools_for(false, "");
+        let msg = normal.iter().find(|t| t["name"] == "message_agent").expect("message_agent schema");
+        let msg_props = &msg["inputSchema"]["properties"];
+        assert_eq!(msg_props["target"]["type"], "string");
+        assert_eq!(msg_props["targets"]["type"], "array");
+        assert_eq!(msg_props["include_waiting"]["type"], "boolean");
+        assert!(msg["description"].as_str().unwrap().contains("all"));
+
+        let stop = normal.iter().find(|t| t["name"] == "stop_agent").expect("stop_agent schema");
+        let stop_props = &stop["inputSchema"]["properties"];
+        assert_eq!(stop_props["target"]["type"], "string");
+        assert_eq!(stop_props["targets"]["type"], "array");
+        assert!(stop["description"].as_str().unwrap().contains("all"));
+
+        let rules = turn_rules();
+        assert!(rules.contains("target:\"all\"") && rules.contains("include_waiting:true"), "{rules}");
+    }
 }
 
 #[cfg(test)]
