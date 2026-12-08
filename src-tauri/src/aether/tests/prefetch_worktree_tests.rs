@@ -173,9 +173,13 @@ fn the_s4_turn_keeps_its_tools_so_the_native_branch_runs_instead_of_answering_fr
     let runner = Arc::new(Counting { runs: Default::default(), prompt: Mutex::new(String::new()) });
     let hook = runner.clone();
     r.aether.set_native_runner_for(Arc::new(move |engine: &str| (engine == "claude").then(|| hook.clone() as Arc<dyn NativeRunner>)));
-    let reply = r.aether.say(S4).unwrap().reply;
+    let outcome = r.aether.say(S4);
     let _ = std::fs::remove_dir_all(&base);
-    assert_eq!(runner.runs.load(Ordering::SeqCst), 1, "the native branch runs (this fake never lists the tools, so the envelope then answers): {reply}");
+    // This fake never lists the tools: the turn fails clearly instead of falling back to the envelope.
+    let err = outcome.expect_err("a host that never listed the tools is an error, not an envelope answer");
+    assert_eq!(err.code, crate::aether::native_turn::NATIVE_UNAVAILABLE);
+    assert!(envelope.prompts.lock().unwrap().is_empty(), "the envelope is never asked");
+    assert_eq!(runner.runs.load(Ordering::SeqCst), 1, "the native branch runs");
     let prompt = runner.prompt.lock().unwrap().clone();
     assert!(prompt.contains(&format!("already read (the Gentle Shell sessions of {WORKTREE})")), "its own sessions were listed: {prompt}");
     assert!(!prompt.contains("the agent tree") && !prompt.contains("of the agent's session"), "nothing of the other project's session was read: {prompt}");

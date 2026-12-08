@@ -18,7 +18,7 @@ fn the_table_is_well_formed() {
         [
             "provider", "key", "login", "model", "effort", "help", "status", "agents", "tail", "send", "stop", "new", "open", "mission", "missions", "diff", "merge", "resolve", "discard", "recommend",
             "approve", "deny", "deliver", "interrupt", "restart", "forget", "folders", "roots", "setup", "watch", "alerts", "alias", "worktrees", "project", "memory", "profile",
-            "reset", "resume", "rename", "undo", "compact", "export", "copy", "retry", "context", "plan", "prompt", "cost", "usage", "hide", "unhide", "hidden", "tools", "edits", "native", "autonomy", "budget", "mcp", "pipelines", "planet", "prs", "interfaz", "integrador", "stop-integrator", "integrator-prompt", "live", "theme", "keys", "clear",
+            "reset", "resume", "rename", "undo", "compact", "export", "copy", "retry", "context", "plan", "prompt", "cost", "usage", "hide", "unhide", "hidden", "tools", "edits", "autonomy", "budget", "mcp", "pipelines", "planet", "prs", "interfaz", "integrador", "stop-integrator", "integrator-prompt", "live", "theme", "keys", "clear",
         ],
         "the commands that exist today, `clear` last"
     );
@@ -292,19 +292,10 @@ fn own_commands_follow_the_built_ins_and_say_so() {
 }
 
 #[test]
-fn native_is_listed_after_edits_completes_from_na_and_leaves_the_other_prefixes_alone() {
-    let native = find("native").unwrap();
-    assert_eq!((native.usage, native.takes_args), ("/native [on|off|default]", true));
-    assert_eq!(matching("na").iter().map(|c| c.name).collect::<Vec<_>>(), ["native"]);
+fn native_command_is_removed_from_registry_autocomplete_and_docs() {
+    assert!(find("native").is_none());
+    assert!(matching("na").is_empty());
     assert_eq!(matching("n").first().map(|c| c.name), Some("new"), "`/n` still completes to `/new`");
-    assert!(COMMANDS.iter().position(|c| c.name == "native") > COMMANDS.iter().position(|c| c.name == "edits"));
-}
-
-#[test]
-fn the_native_row_of_the_commands_table_is_one_well_formed_row() {
     let docs = include_str!("../../../../docs/aether-tui-commands.md");
-    let cells = |row: &str| { let (mut prev, bs) = (' ', char::from(92u8)); row.chars().filter(|&c| { let hit = c == '|' && prev != bs; prev = c; hit }).count() };
-    let rows: Vec<&str> = docs.lines().filter(|l| l.starts_with("| `/native ")).collect();
-    assert_eq!(rows.len(), 1);
-    for row in rows { assert_eq!(cells(row), 4); }
+    assert!(!docs.contains("/native"), "docs/aether-tui-commands.md must not list /native");
 }

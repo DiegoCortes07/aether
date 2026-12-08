@@ -7,6 +7,7 @@ pub(crate) mod live_test;
 pub mod away;
 pub mod assistant;
 pub mod assistant_agy;
+pub(crate) mod assistant_agy_native;
 pub mod assistant_claude;
 pub(crate) mod assistant_claude_native;
 pub(crate) mod assistant_codex_native;

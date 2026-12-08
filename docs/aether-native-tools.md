@@ -1,6 +1,6 @@
 # Herramientas nativas de AETHER por MCP
 
-Un turno del chat que responde Claude Code (CLI), Codex (CLI), la API de Anthropic, la API de OpenAI o DeepSeek puede dejar de escribir las llamadas a herramientas en el sobre JSON y hacerlas como llamadas nativas a un servidor MCP que corre dentro de AETHER. **Por defecto está activo solo para Claude Code (CLI)**; `/native on` lo extiende a todos esos motores y `/native off` lo apaga en todos.
+Un turno del chat que responde Claude Code (CLI), Codex (CLI), AGY (`agy acp`), la API de Anthropic, la API de OpenAI o DeepSeek usa de forma predeterminada y exclusiva llamadas nativas a un servidor MCP que corre dentro de AETHER (en lugar del sobre JSON). Si `auto` se resuelve a uno de esos motores, el turno también usa el transporte nativo. No existe interruptor `/native`: el ajuste guardado de versiones previas se ignora al arrancar sin fallar.
 
 ## Qué cambia: el transporte
 
@@ -12,7 +12,7 @@ Un turno del chat que responde Claude Code (CLI), Codex (CLI), la API de Anthrop
 
 ## Guardas del turno nativo
 
-El bucle del sobre no repite lo que ya hizo en el turno, y el anfitrión nativo tampoco, con los mismos ayudantes (`read_progress`, `failed_git`, `missing_sessions`): una página de `session_read` o un rango de `read_file` ya leídos, un `git` que ya falló en esa carpeta y una sesión que ningún almacén tiene **no se ejecutan** (sin fila de auditoría ni `ToolStart`); el modelo recibe un texto corto («not run: ...», sin error) con las palabras del sobre. Si 3 llamadas seguidas se saltan, el texto añade «no new evidence came back: answer now with what you have», como la síntesis del sobre. Las guardas van después de la parada del usuario y de las herramientas sin efectos, y antes de `dispatch_call`, que sigue siendo la única compuerta: una llamada que actúa nunca se salta. Rige para todos los motores nativos; una llamada saltada es una lectura (no un efecto) y solo puede seguir a una llamada ya ejecutada, así que la regla de no repetir el turno en el sobre no cambia. Con `/native off` el bucle del sobre es idéntico.
+El bucle del sobre no repite lo que ya hizo en el turno, y el anfitrión nativo tampoco, con los mismos ayudantes (`read_progress`, `failed_git`, `missing_sessions`): una página de `session_read` o un rango de `read_file` ya leídos, un `git` que ya falló en esa carpeta y una sesión que ningún almacén tiene **no se ejecutan** (sin fila de auditoría ni `ToolStart`); el modelo recibe un texto corto («not run: ...», sin error) con las palabras del sobre. Si 3 llamadas seguidas se saltan, el texto añade «no new evidence came back: answer now with what you have», como la síntesis del sobre. Las guardas van después de la parada del usuario y de las herramientas sin efectos, y antes de `dispatch_call`, que sigue siendo la única compuerta: una llamada que actúa nunca se salta. Rige para todos los motores nativos; una llamada saltada es una lectura (no un efecto) y solo puede seguir a una llamada ya ejecutada, así que la regla de no repetir el turno en el sobre no cambia.
 
 Las reglas del turno nativo (`native_tools::turn_rules`, texto fijo) añaden dos líneas: cuando el usuario pide investigar un tema público en la web, la primera y única llamada es `web_research_intent` (Radar pregunta al usuario y arma la búsqueda con sus propias palabras); y en modo plan nunca se dice que un cambio puede ejecutarse sin confirmación: se describe el plan y cada paso que actúa pregunta al usuario.
 
@@ -46,7 +46,7 @@ La fila viva del TUI y la traza de la evaluación (`toolStart.summary`) dicen c�
 - **Toda herramienta pasa por la misma compuerta** (`dispatch_call`): modo plan, política, mediación, confirmaciones y registro de auditoría. Nada de esto viaja por MCP ni se decide en el modelo.
 - **Las confirmaciones y `AUTORIZO PELIGRO` las escribes tú en el chat.** Una llamada que actúa sigue creando la tarjeta de confirmación y termina el turno; tu «sí», o la frase exacta de un peligro máximo, lo maneja la ruta de confirmación de siempre. El modelo nunca puede aportarlos.
 - **Modo plan**: la lista de herramientas se arma por turno y, en modo plan, solo trae las de lectura; si el modo cambia durante el turno, la lista se actualiza en la siguiente llamada. Y `dispatch_call` sigue rechazando todo lo demás.
-- **Auditoría**: `action_audit_log` no cambia de lugar. Cada fila lleva ahora la columna `transport` (`envelope` o `mcp`): las acciones hechas por una llamada nativa (y su confirmación posterior) dicen `mcp`; lo que haces con comandos, `envelope`. Cada turno nativo deja además una fila `mcp_bridge_session` (motor, modelo, huella del token; nunca el token). Cambiar el interruptor deja una fila `native_tools` con transporte `envelope`.
+- **Auditoría**: `action_audit_log` no cambia de lugar. Cada fila lleva la columna `transport` (`envelope` o `mcp`): las acciones hechas por una llamada nativa (y su confirmación posterior) dicen `mcp`; lo que haces con comandos, `envelope`. Cada turno nativo deja además una fila `mcp_bridge_session` (motor, modelo, huella del token; nunca el token).
 - **Uso y presupuestos**: un turno nativo cuenta donde cuentan las llamadas del sobre de ese mismo motor, una sola vez. Claude Code y Codex (CLI): el turno completo entra una sola vez en el registro de uso en memoria que leen `/cost` y `/usage`, con la misma entrada (proveedor y modelo configurado) que una llamada del sobre y la suma de lo que reportó la ejecución. Un turno que ya llamó una herramienta y no responde (termina en una pregunta de confirmación, agota el tiempo o el límite de turnos, o falla) cuenta una sola vez con tokens desconocidos y su tiempo, como el paso del sobre que preguntó; detener el turno no cuenta nada, como en el sobre; no escribe fila en el ledger ni gasto por día, igual que el sobre con esos motores. Anthropic API y OpenAI API: cada petición respondida va al registro de uso en memoria, al gasto por día (`api_spend`) y a una fila del ledger, igual que una llamada del sobre; el turno no añade otra fila. DeepSeek: cada petición va a su registro de gasto y al registro de uso en memoria, como las llamadas del sobre (que tampoco dejan fila en el ledger).
 
 ## Motores y cómo corre cada uno
@@ -59,55 +59,26 @@ El motor se elige explícitamente en `/provider`. El modelo y el esfuerzo son lo
 | `openai` (Codex, CLI) | `codex exec` con el mismo aislamiento del sobre (sandbox de solo lectura, sin config de usuario, funciones de herramientas apagadas) más UN servidor MCP, `aether`, registrado con `-c mcp_servers.aether.*` (comando, argumentos, tiempos) y `default_tools_approval_mode=approve` **solo para ese servidor**. |
 | `anthropic-api`, `openai-api` | AETHER es el cliente MCP: el ejecutor conecta al mismo puente (mismo IPC autenticado, mismo token de turno), lista las herramientas, las convierte al formato de la API (`tool_use` o `tool_calls`) y repite petición → llamadas → resultados hasta una respuesta sin llamadas. |
 | `deepseek` | Igual que las APIs, por `/chat/completions` con `tools`; usa su registro de gasto y sus reglas de modelo y esfuerzo. Solo con una base permitida. |
-| `agy`, `auto` | Siguen con el sobre JSON (AGY hasta comprobar su soporte de herramientas por ACP). |
+| `agy` (Antigravity, CLI ACP) | `agy acp --agent radar-native --include-default-customizations=false --gemini-dir <dir temporal>` con un `config/mcp_config.json` por turno que expone únicamente el servidor `aether` (`aether-tui --mcp-bridge`), sin herramientas integradas ni MCPs del usuario; `session/request_permission` y `session/update` aplican una lista blanca de fallo cerrado solo para `call_mcp_tool` sobre `aether` (detalle en [perf/agy-native-spike.md](perf/agy-native-spike.md)). |
+| `auto` | Resuelve al motor efectivo (`deepseek`, `claude`, `openai` o `agy`) y usa siempre el transporte nativo de ese motor. |
 
 **Por qué `approve` en Codex es seguro.** En `codex exec` no hay nadie a quien preguntar: sin aprobación, Codex rechazaría cada llamada MCP. La aprobación se limita al servidor `aether`, cuyo único contenido son las herramientas de AETHER, y ellas pasan por `dispatch_call` (modo plan, política, mediación y confirmaciones del usuario en el chat). El sandbox no se amplía, las funciones de shell y navegador siguen apagadas, y el flujo se lee denegando por defecto: una llamada a cualquier otro servidor o un evento desconocido detiene el CLI.
 
-**Un anfitrión que nunca recibió `tools/list` no corrió de forma nativa.** Todo cliente MCP lista las herramientas al arrancar. Si el turno termina sin que el puente haya recibido esa petición (por ejemplo, un puente de Codex que no arrancó no produce ningún error y el modelo respondería sin herramientas), el turno se trata como un fallo del proveedor antes de cualquier llamada: nada se ejecutó y se responde por el sobre con los mismos datos.
-
-## Cómo activarlo
-
-El ajuste `native_tools` tiene tres estados:
-
-| Estado | Cómo se llega | Motores con herramientas nativas |
-|---|---|---|
-| Por defecto (sin elegir) | nunca ejecutaste `/native`, o `/native default` | solo `claude` (Claude Code CLI), elegido de forma explícita; el resto sigue con el sobre JSON |
-| Activado | `/native on` | Claude Code CLI, Codex CLI, API de Anthropic, API de OpenAI y DeepSeek |
-| Apagado | `/native off` | ninguno, Claude incluido |
-
-AGY y `auto` siguen con el sobre JSON en los tres estados. Una instalación que ya tenía `on` u `off` guardado conserva ese valor como elección explícita; una que nunca ejecutó `/native` pasa a usar Claude Code de forma nativa.
-
-```
-/native          estado, en palabras, y qué motores cubre
-/native on       todos los motores con herramientas nativas (desde el siguiente turno)
-/native off      ningún motor: todo vuelve al sobre JSON
-/native default  olvida la elección: nativo solo para Claude Code
-```
-
-Además de `on` y `off`, el comando acepta los alias del analizador: `si`, `sí`, `activar` (activan) y `no`, `desactivar` (desactivan); `defecto` equivale a `default`.
-
-El ajuste se guarda; sobrevive a reiniciar, y cada cambio (también `default`) deja su fila `native_tools` en la auditoría. `/native` sin argumento dice el estado («por defecto: activo solo para Claude CLI» cuando no se ha elegido) y qué motores cubre.
-
-**Por qué Claude va activo por defecto:** en la evaluación en vivo con corrección a ciegas respondió bien 16 de 30 respuestas frente a 8 del sobre y no perdió ninguna por fallos de formato (detalle en [perf/aether-native-eval.md](perf/aether-native-eval.md)). **Por qué los demás siguen opcionales:** Codex y las APIs aún no se han evaluado en vivo a escala; se activan con `/native on` bajo tu decisión. Para volver atrás, `/native off`.
+**Un anfitrión que nunca recibió `tools/list` falla explícitamente.** Todo cliente MCP lista las herramientas al arrancar. Si el turno termina sin que el puente haya recibido esa petición (por ejemplo, una CLI sin soporte MCP, un puente que no arrancó o un token inválido), el turno falla con un error claro y accionable en vez de volver en silencio al sobre JSON.
 
 ## Límites
 
-- Solo los motores de la tabla de arriba, elegidos de forma explícita en `/provider` (con `auto` el turno sigue por el sobre). **AGY sigue en el sobre JSON** hasta comprobar su soporte de herramientas por ACP. Si el CLI de Claude Code o de Codex no está listo (no instalado o sin sesión), o una API no tiene clave (o DeepSeek tiene una base no permitida), el turno sigue por el sobre.
-- **El sobre sigue de respaldo.** Se queda en el sobre, sin cambios: los turnos de continuación, la continuación de una verificación fallida, una petición explícita de investigar en la web (su tarjeta de confirmación la abre el bucle del sobre) y las preguntas que el prefetch ya responde en una sola llamada. Si el CLI falla **antes de cualquier llamada a herramienta**, el turno se responde por el sobre con los mismos datos; si ya hubo una llamada, no se repite nada y el error se dice en palabras. Detener el turno, el tiempo agotado y el límite de turnos nunca pasan al sobre. Un turno que cae al sobre deja igualmente su fila `mcp_bridge_session` en la auditoría, y el texto que ya se transmitió antes de caer no se retira.
+- Todos los motores de la tabla de arriba (`claude`, `openai`, `agy`, `anthropic-api`, `openai-api` y `deepseek`) usan herramientas nativas siempre, tanto si se eligen explícitamente en `/provider` como cuando `auto` se resuelve a ellos.
+- **Sin caída oculta al sobre.** Siguen usando el sobre por diseño los turnos de continuación, la continuación de una verificación fallida, una petición explícita de investigar en la web (su tarjeta de confirmación la abre el bucle del sobre) y las preguntas que el prefetch ya responde en una sola llamada. En cambio, si un turno nativo falla (CLI sin MCP, puente que no arranca, token inválido o error del proveedor antes de llamar a herramientas), **no vuelve al sobre JSON por su cuenta**: devuelve un error claro y accionable. Si ya hubo una llamada, no se repite nada y el error se dice en palabras. Detener el turno, el tiempo agotado y el límite de turnos tampoco pasan al sobre.
 - Una petición de investigar en la web redactada con soltura («¿Puedes averiguar qué cambió en Node.js?») conserva su tarjeta: en el primer paso, sin prefetch y fuera del modo plan, el modelo ve la herramienta `web_research_intent` (sin argumentos). Solo vale como la primera llamada del turno; la pregunta se arma con el texto que escribió el usuario (el modelo no aporta consulta) y el turno termina en ella, sin cola pendiente. `web_search` sigue rechazada.
 - **Una pregunta sobre un agente que nombra un worktree o proyecto** (prefetch, `aether/prefetch.rs`, T20): si ninguna carpeta se resolvió con las palabras del usuario (el foco que el hilo conserva no cuenta: solo lo que el usuario o un actor fijaron) y la pregunta nombra una carpeta que existe, nunca se siembran las sesiones más recientes de *otro* proyecto. Nombrar vale por ruta absoluta (una carpeta git, o dentro de un proyecto reconocido) o por el nombre completo de la carpeta, escrito con guion o guion bajo (`arreglar-la-cadena-de-proveedores-y-el`) o justo después de «worktree», «proyecto», «carpeta», «repo»; una palabra suelta que casualmente es el nombre de una carpeta no cuenta. Los nombres salen de lo que ya hay a mano: los proyectos reconocidos, las carpetas hermanas de esos (donde `git worktree add` deja los worktrees) las carpetas de los eventos observados y, en la primera pregunta (sin proyectos reconocidos todavía), las raíces de trabajo, sus carpetas directas y los worktrees enlazados de esos repositorios (`.git/worktrees/*/gitdir`), todo acotado y sin escanear. Con dos carpetas nombradas a la vez (`multiple_matches`) se siembra cada una (máximo 2). Si una sesión viva tiene su cwd dentro de esa carpeta se siembra esa (índice, final del texto y árbol); si no, se siembra un `session_list` acotado (5) con `{"folder":"<ruta de la carpeta>"}` (la ruta resuelta si el nombre existe, para que el filtro compare por ruta y no por un nombre suelto) para Gentle Shell y Claude (solo el arnés nombrado, si lo hay), la pregunta no se responde con las semillas y el turno conserva sus herramientas (nativo o sobre) para leer la sesión. Una pregunta que no nombra ninguna carpeta conserva exactamente las semillas de siempre.
 - El CLI instalado (`claude` 2.1.x) **no tiene `--max-turns`**: el motor cuenta los turnos del modelo en la salida y detiene el CLI al pasar el límite.
 - No hay avisos de progreso, recordatorios ni reintentos de formato del bucle del sobre: el turno lo acotan el límite de turnos y el tiempo máximo.
 - La tarjeta en memoria de `/usage` (por proveedor) cuenta los turnos nativos de todos los motores nativos, en el mismo almacén que sus llamadas del sobre; el ledger solo recibe lo que el sobre también le deja (las APIs de Anthropic y OpenAI).
-- Si el CLI de Claude parece listo (ejecutable y archivo de credenciales presentes) pero no puede ejecutarse, cada turno vuelve al sobre y deja una fila `mcp_bridge_session` en el registro de auditoría.
-
-## Volver atrás
-
-`/native off` (apaga todos los motores, Claude incluido; `/native default` devuelve el estado por defecto). El camino del sobre JSON no cambió: con el ajuste apagado el turno, el prompt y las pruebas del sobre son los de siempre.
 
 ## Envelope: llamadas tras marcas nativas filtradas (T22)
 
-En el camino del sobre (todos los motores; `auto` y AGY lo usan siempre), una respuesta que imprimió marcas de llamada
+En el camino del sobre (motores sin runner nativo listo y turnos que mantienen el sobre por diseño), una respuesta que imprimió marcas de llamada
 nativa (`<invoke name=…>` con sus `<parameter>`, DSML, `<tool_call>`) **y** trae un sobre JSON válido con `calls` se ejecuta con
 esas llamadas: se ignoran las marcas, `say`, `options` y `tasks` se descartan y las llamadas pasan por la puerta de siempre
 (`dispatch_call`, confirmaciones, modo plan). Se aplica a la primera respuesta y al reintento del recordatorio (misma puerta,

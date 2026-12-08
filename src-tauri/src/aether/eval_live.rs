@@ -433,15 +433,14 @@ fn answer_mode(side: Side, native_runs: usize, envelope_calls: usize) -> &'stati
     }
 }
 
-/// The engines `AETHER_EVAL_NATIVE` can run: the Claude and Codex CLIs and the API engines that have native function calling.
-const NATIVE_EVAL_ENGINES: [&str; 4] = ["claude", "openai", "anthropic-api", "deepseek"];
+/// The engines `AETHER_EVAL_NATIVE` can run: the Claude, Codex and AGY CLIs and the API engines that have native function calling.
+const NATIVE_EVAL_ENGINES: [&str; 5] = ["claude", "openai", "agy", "anthropic-api", "deepseek"];
 
 /// Whether `engine` has a native path this evaluation can measure.
 fn native_eval_supports(engine: &str) -> bool { NATIVE_EVAL_ENGINES.contains(&engine) }
 
-/// The side's setting, stored explicitly (`on`/`off`, never unchosen): unchosen means native for the Claude CLI only, which would
-/// leave an API engine's native side on the envelope.
-fn set_side(memory: &Memory, side: Side) -> Result<(), String> { memory.set_native_tools(side == Side::Native, crate::collector::now_ms()) }
+/// Switches the test-only envelope override so the A/B eval can compare the native path against the JSON envelope.
+fn set_side(aether: &Aether, side: Side) { aether.set_force_envelope(side == Side::Envelope); }
 
 /// The input tokens of the records so far, both sides together, as the providers reported them (a native run stopped on a card reports none).
 fn input_tokens_spent(records: &[serde_json::Value]) -> u64 { records.iter().filter_map(|r| r["inputTokens"].as_u64()).sum() }
@@ -618,7 +617,7 @@ fn session_reads(events: &[(u128, serde_json::Value)], skips: super::SkipTally) 
 /// and the conversation is forgotten so no answer reads another's history.
 fn ask_native_side(rig: &NativeRig<'_>, side: Side, n: usize, q: &NativeQuestion, run: usize) -> serde_json::Value {
     let aether = rig.aether;
-    set_side(rig.memory, side).expect("the setting is saved");
+    set_side(aether, side);
     aether.forget();
     aether.set_plan_mode(q.plan);
     let asked = q.question.replace("{SCRATCH}", rig.scratch_root);
@@ -1227,20 +1226,8 @@ fn the_recorded_wrapper_forwards_the_native_runner_of_the_provider_it_wraps() {
 
 #[test]
 fn the_native_eval_runs_the_cli_and_api_engines_that_have_a_native_path_and_no_other() {
-    for engine in ["claude", "openai", "anthropic-api", "deepseek"] { assert!(native_eval_supports(engine), "{engine}"); }
-    for engine in ["agy", "openai-api", "auto", ""] { assert!(!native_eval_supports(engine), "{engine}"); }
-}
-
-#[test]
-fn each_side_stores_its_own_explicit_setting_so_an_engine_that_is_not_claude_goes_native_only_on_the_native_side() {
-    let memory = Memory::open_in_memory().unwrap();
-    assert_eq!(memory.native_tools_choice(), None);
-    set_side(&memory, Side::Native).unwrap();
-    assert_eq!(memory.native_tools_choice(), Some(true));
-    set_side(&memory, Side::Envelope).unwrap();
-    assert_eq!(memory.native_tools_choice(), Some(false));
-    set_side(&memory, Side::Native).unwrap();
-    assert_eq!(memory.native_tools_choice(), Some(true));
+    for engine in ["claude", "openai", "agy", "anthropic-api", "deepseek"] { assert!(native_eval_supports(engine), "{engine}"); }
+    for engine in ["openai-api", "auto", ""] { assert!(!native_eval_supports(engine), "{engine}"); }
 }
 
 #[test]

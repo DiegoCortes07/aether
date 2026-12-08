@@ -155,9 +155,9 @@ real turn was never run for this task.
 
 **Model reported (Claude).** `modelUsage` can list auxiliary models and its keys come out alphabetically, so only a single entry names the model; with several, the model the turn was asked for (`--model`) is reported.
 
-## Native tools (`/native`)
+## Native tools (default transport)
 
-Native tools are on by default for the explicit `claude` engine only; `/native on` extends them to every engine below and `/native off` turns them off for all (see [aether-native-tools.md](aether-native-tools.md)). In that case a chat turn of `claude`, `openai`, `anthropic-api`, `openai-api` or `deepseek` lets the model call AETHER's tools itself over the turn's MCP bridge instead of writing them in the JSON envelope. `agy` and `auto` stay on the envelope (AGY until its ACP tool support is checked). Every call still reaches `Aether::dispatch_call`, the only gate. Model and effort are the ones the envelope would use for that engine. The envelope is the fallback: a native run that fails before its first tool call, or whose host never received `tools/list` (every MCP client lists at startup; a Codex bridge that failed to start raises no error), is answered by the envelope from the same inputs.
+Native tools over the turn's MCP bridge are the default and sole transport for `claude`, `openai`, `agy`, `anthropic-api`, `openai-api` and `deepseek` (both when selected explicitly and when `auto` resolves to them; see [aether-native-tools.md](aether-native-tools.md)). There is no `/native` toggle; legacy saved state is ignored on startup. Every call still reaches `Aether::dispatch_call`, the only gate. Model and effort are the ones the envelope would use for that engine. There is no silent fallback to the JSON envelope: a native run that fails before its first tool call, or whose host never received `tools/list`, fails with a clear actionable error instead of retrying on the envelope.
 
 ### Claude Code (`assistant_claude_native.rs`)
 
@@ -190,6 +190,16 @@ Values are single-quoted TOML literals because the `codex.cmd` shim of Windows c
 
 Fail-closed stream rules (the envelope's deny-by-default): only thread/turn events, reasoning, error notices, agent messages and `mcp_tool_call` items of the `aether` server are allowed; any other item type, any other server or an unknown event stops the CLI with `tool_use`. A turn with no answer is an error, never an empty reply.
 
+### AGY (`assistant_agy_native.rs`)
+
+```
+agy acp --agent radar-native --include-default-customizations=false --gemini-dir <per-turn temp dir>
+```
+
+Each native turn creates an isolated `--gemini-dir` containing `config/mcp_config.json` with ONLY the `aether` stdio bridge relay (`aether-tui --mcp-bridge --pipe <label> --token <token>`) plus read-only links/copies of `~/.gemini` auth files (never modifying `~/.gemini` or `~/.agents`), and deletes the temp dir when the turn finishes. The restricted agent `.agents/agents/radar-native.md` (`tools: []`, `excludeDefaultComponents: true`, `inheritMcp: true`, leaving `radar-summarizer.md` untouched) removes every built-in AGY tool (`read_file`, `write_file`, `edit_file`, `run_command`, `search_web`, subagents) and every user MCP server.
+
+Fail-closed ACP rules: `session/request_permission` and `session/update` (`tool_call`/`tool_call_update`) allow ONLY `call_mcp_tool` targeting `ServerName == "aether"` (or `mcp_aether_<tool>`) with a valid lowercase ASCII snake_case tool name and a JSON object `Arguments`. Any built-in tool, other server, malformed name/args, or unknown server-to-client RPC cancels the session and fails closed with `tool_use`. Call budget is `NATIVE_MAX_TURNS * 3` (60), wall clock is 180 s, and `usage` (`outputTokens`, `cachedReadTokens`, `cachedWriteTokens`) is metered once on the AGY provider via `Metered::meter_native_turn`. See [perf/agy-native-spike.md](perf/agy-native-spike.md).
+
 ### Anthropic API, OpenAI API and DeepSeek (`assistant/native_api.rs`)
 
 There is no CLI to start the bridge relay, so AETHER is the MCP client: the runner connects to the engine's bridge with the turn's token, lists the tools (again before every request, so a plan-mode toggle shows), converts them to the provider's format and loops request → tool calls over the bridge → results until a reply has no calls. Endpoints: `https://api.anthropic.com/v1/messages` (Messages: `tool_use`/`tool_result`), `https://api.openai.com/v1/chat/completions` and DeepSeek's `/chat/completions` (`tool_calls`/`tool` messages). Key, endpoint, model and effort rules are the provider's own, taken from the provider the turn's snapshot built; DeepSeek is native only with an allowed base. A tool name the bridge did not list, a server-side tool or a non-function call ends the run with `tool_use` before anything is called.
@@ -198,7 +208,7 @@ Accounting lands where the envelope's calls of the same engine land, once per an
 
 ### Residual risks (reported by the workers)
 
-- **Codex**: the stream carries no proof that the bridge connected; this is now covered by the `tools/list` rule above (a run whose host never listed falls back to the envelope). Codex text arrives per message, not per token.
+- **Codex**: the stream carries no proof that the bridge connected; this is now covered by the `tools/list` rule above (a run whose host never listed fails with a clear error; it no longer falls back to the envelope). Codex text arrives per message, not per token.
 - **OpenAI API**: the wire is not proven live; the stored key was rejected with HTTP 401, so only the scripted server tests cover it.
 - **DeepSeek**: thinking together with tools is not proven live.
 

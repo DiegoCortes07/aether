@@ -60,6 +60,11 @@ impl AgyProvider {
         }
     }
 
+    /// Native MCP runner over isolated `agy acp`, reusing this provider's binary, workspace and model.
+    pub(crate) fn native_runner(&self) -> crate::assistant_agy_native::AgyNativeRunner {
+        crate::assistant_agy_native::AgyNativeRunner::new(self.program.clone(), self.prefix.clone(), self.workspace.clone(), self.model.clone())
+    }
+
     #[cfg(test)]
     fn with(program: &str, prefix: &[&Path], workspace: &Path, model: &str) -> Self {
         Self {
@@ -72,12 +77,12 @@ impl AgyProvider {
     }
 }
 
-fn default_workspace() -> PathBuf {
+pub(crate) fn default_workspace() -> PathBuf {
     if let Some(dir) = std::env::var_os("AGENT_RADAR_ASSISTANT_DIR").filter(|d| !d.is_empty()) { return PathBuf::from(dir); }
     crate::platform_paths::local_state_dir_or_temp().join("assistant")
 }
 
-fn find_agy() -> Option<PathBuf> {
+pub(crate) fn find_agy() -> Option<PathBuf> {
     let file = crate::platform_paths::exe("agy");
     let file = file.as_str();
     let from_path = std::env::var_os("PATH").into_iter().flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>()).map(|d| d.join(file));
@@ -100,7 +105,7 @@ fn ensure_agent_file(workspace: &Path) -> Result<(), AssistantError> {
 }
 
 /// Short, fixed wording: provider diagnostics can carry private text and are never passed through.
-fn provider_error(raw: &str) -> AssistantError {
+pub(crate) fn provider_error(raw: &str) -> AssistantError {
     let r = raw.to_ascii_lowercase();
     let msg = if ["quota", "rate limit", "exhaust", "429", "resource_exhausted", "too many"].iter().any(|k| r.contains(k)) {
         "AGY informó un límite de cuota o de frecuencia; inténtalo de nuevo más tarde"
@@ -115,7 +120,7 @@ fn provider_error(raw: &str) -> AssistantError {
 }
 
 /// «Unknown model ID» (-32602) from `session/set_model`. The sentence is built from OUR model id, never from the provider's text.
-fn unknown_model(err: &serde_json::Value, model: &str) -> Option<AssistantError> {
+pub(crate) fn unknown_model(err: &serde_json::Value, model: &str) -> Option<AssistantError> {
     let said_unknown = err["code"].as_i64() == Some(-32602) && err["message"].as_str().is_some_and(|m| m.to_ascii_lowercase().contains("unknown model"));
     (said_unknown && valid_model(model)).then(|| AssistantError::new("provider", format!("AGY no conoce el modelo `{model}`: elige otro con /model.")))
 }
@@ -210,7 +215,7 @@ pub fn parse_stream(bytes: &[u8]) -> Result<ProviderReply, AssistantError> {
     Ok(ProviderReply { response, model, usage: parse_usage(&result["usage"]) })
 }
 
-fn parse_usage(value: &Value) -> Option<Usage> {
+pub(crate) fn parse_usage(value: &Value) -> Option<Usage> {
     let fields = value.as_object()?;
     let count = |key| fields.get(key).and_then(Value::as_u64);
     // ACP has not established whether inputTokens includes cached tokens; do not normalize it or infer a miss.
