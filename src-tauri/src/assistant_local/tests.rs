@@ -238,3 +238,24 @@ fn the_native_runner_is_keyless_local_and_uses_the_validated_endpoint() {
     assert_eq!(runner.parts(), (Wire::Local, "http://127.0.0.1:1234/v1/chat/completions".to_owned(), MODEL.to_owned(), None));
     assert_eq!(Wire::Local.engine(), "local");
 }
+
+// ---- LIVE: the user's own server (Ollama), by hand: `-- --ignored --nocapture` ----
+
+fn live_provider() -> LocalProvider {
+    let model = std::env::var(MODEL_ENV).ok().filter(|m| !m.trim().is_empty()).unwrap_or_else(|| MODEL.to_owned());
+    LocalProvider::new(std::env::var(URL_ENV).ok().as_deref(), Some(model.trim()))
+}
+
+#[test]
+#[ignore = "live: one turn against the user's local server (AETHER_LOCAL_URL, AETHER_LOCAL_MODEL)"]
+fn local_answers_a_synthetic_prompt_against_the_users_server() {
+    let provider = live_provider();
+    let limits = Limits { input_bytes: 4096, output_bytes: 64 * 1024, timeout: Duration::from_secs(600) };
+    let started = std::time::Instant::now();
+    let reply = provider.run("Responde únicamente con la palabra LISTO.", &AtomicBool::new(false), &limits)
+        .unwrap_or_else(|e| panic!("{} {}", e.code, e.message));
+    println!("model = {}, took {:?}, answer = {:?}, usage = {:?}", reply.model, started.elapsed(), reply.response, reply.usage);
+    assert!(reply.response.contains("LISTO"), "{:?}", reply.response);
+    let answer = reply.response.trim_start();
+    assert!(!answer.starts_with("Okay") && !answer.starts_with("<think>") && !reply.response.contains("</think>"), "chain of thought in the answer: {:?}", reply.response);
+}

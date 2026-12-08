@@ -685,3 +685,86 @@ fn deepseek_requests_land_in_its_spend_log_and_in_the_unified_usage_log_once_eac
     let rows = spend.usage_log().by_provider(0);
     assert_eq!(rows.iter().map(|r| (r.provider.as_str(), r.model.as_str(), r.totals.calls)).collect::<Vec<_>>(), [("deepseek", "deepseek-flash", 2)], "the usage log the envelope also feeds");
 }
+
+// ---- LIVE: the local wire against the user's own server (Ollama), by hand: `-- --ignored --nocapture` ----
+
+/// A fake host with the given MCP tools; every call is recorded and answered with `reply`.
+struct LiveHost { tools: Vec<Value>, reply: &'static str, calls: Mutex<Vec<(String, Value)>> }
+impl ToolHost for LiveHost {
+    fn tools(&self) -> Vec<Value> { self.tools.clone() }
+    fn call(&self, name: &str, args: Value) -> (String, bool) {
+        self.calls.lock().unwrap().push((name.to_owned(), args));
+        (self.reply.to_owned(), false)
+    }
+}
+
+fn live_local_runner() -> ApiNativeRunner {
+    use crate::assistant::Provider;
+    let model = std::env::var(crate::assistant_local::MODEL_ENV).ok().filter(|m| !m.trim().is_empty()).unwrap_or_else(|| "qwen3:4b".to_owned());
+    let provider = crate::assistant_local::LocalProvider::new(std::env::var(crate::assistant_local::URL_ENV).ok().as_deref(), Some(model.trim()));
+    provider.native_runner().expect("the local provider has a native runner")
+}
+
+/// Serves `host` over a real bridge and runs `runner` once. Returns the result, the elapsed time and the usage of each request.
+fn live_local_run(runner: ApiNativeRunner, host: &Arc<LiveHost>, system: &str, prompt: &str, max_turns: u32) -> (Result<NativeAnswer>, Duration, Vec<Usage>) {
+    let (label, token) = (mcp_bridge::new_label(), mcp_bridge::new_token());
+    let dynamic: Arc<dyn ToolHost + Send + Sync> = host.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread = mcp_bridge::serve(&label, &token, dynamic, stop.clone()).expect("bind");
+    let per_request = Arc::new(Mutex::new(Vec::new()));
+    let log = per_request.clone();
+    let runner = runner.with_call_hook(Arc::new(move |_, usage| log.lock().unwrap().push(usage.clone())));
+    let req = NativeRequest {
+        system, prompt, mcp_config: mcp_bridge::mcp_config(std::path::Path::new("aether-tui"), &label, &token),
+        max_turns, wall_clock: Duration::from_secs(900), model: None, effort: None,
+    };
+    let cancel = AtomicBool::new(false);
+    let began = Instant::now();
+    let result = runner.run_native(&req, &cancel, &|_| {});
+    let elapsed = began.elapsed();
+    stop.store(true, Ordering::SeqCst);
+    let _ = thread.join();
+    let usages = per_request.lock().unwrap().clone();
+    (result, elapsed, usages)
+}
+
+#[test]
+#[ignore = "live: one native tool call against the user's local server (AETHER_LOCAL_URL, AETHER_LOCAL_MODEL)"]
+fn local_native_runner_calls_one_tool_over_the_bridge() {
+    let tools = vec![json!({"name":"get_secret_word","description":"Returns the secret word. Takes no arguments.","inputSchema":{"type":"object","properties":{}}})];
+    let host = Arc::new(LiveHost { tools, reply: "MANZANA", calls: Mutex::new(Vec::new()) });
+    let (result, elapsed, usages) = live_local_run(live_local_runner(), &host,
+        "Eres una prueba. Usa las herramientas cuando te lo pidan.", "Llama a la herramienta get_secret_word y responde solo con la palabra que devuelve.", 6);
+    let calls = host.calls.lock().unwrap().clone();
+    println!("took {elapsed:?}, requests = {}, per-request usage = {:?}", usages.len(), usages.iter().map(|u| (u.input, u.output)).collect::<Vec<_>>());
+    println!("tool calls through the bridge = {calls:?}");
+    let answer = result.unwrap_or_else(|e| panic!("{} {}", e.code, e.message));
+    println!("model = {}, answer = {:?}, total usage = {:?}", answer.model, answer.text, answer.usage.as_ref().map(|u| (u.input, u.output)));
+    assert_eq!(calls.len(), 1, "exactly one call: {calls:?}");
+    assert_eq!(calls[0].0, "get_secret_word");
+    assert!(answer.text.contains("MANZANA"), "{:?}", answer.text);
+}
+
+#[test]
+#[ignore = "live: measures AETHER's native prompt on the user's local server (AETHER_LOCAL_URL, AETHER_LOCAL_MODEL)"]
+fn local_reports_how_many_prompt_tokens_aethers_native_rules_take() {
+    let system = format!("{}\n{}", crate::assistant::INFERENCE_MARKER, crate::aether::native_tools::turn_rules());
+    let tools = crate::aether::native_tools::tools_for(false, "");
+    let host = Arc::new(LiveHost { tools: tools.clone(), reply: "(sin datos)", calls: Mutex::new(Vec::new()) });
+    let runner = live_local_runner();
+    let prompt = "Responde únicamente con la palabra LISTO.";
+    let (converted, _) = runner.convert(&tools);
+    let sent = runner.body("measure", None, &system, &converted, &[json!({"role":"user","content":prompt})]).to_string();
+    let (result, elapsed, usages) = live_local_run(runner, &host, &system, prompt, 4);
+    let first = usages.first().and_then(|u| u.input);
+    println!("system bytes = {}, tools = {} ({} bytes as sent), first request body bytes = {}", system.len(), tools.len(), serde_json::to_string(&converted).unwrap().len(), sent.len());
+    println!("took {elapsed:?}, per-request usage = {:?}", usages.iter().map(|u| (u.input, u.output)).collect::<Vec<_>>());
+    match first {
+        Some(tokens) => println!("prompt_tokens (first request) = {tokens}; near or below the 4096 default (truncation suspected) = {}", tokens <= 4096 + 64),
+        None => println!("the server reported no prompt_tokens"),
+    }
+    match result {
+        Ok(answer) => println!("model = {}, answer = {:?}, tool calls = {:?}", answer.model, answer.text, host.calls.lock().unwrap()),
+        Err(e) => println!("run ended with {} {} (measurement above still stands)", e.code, e.message),
+    }
+}
