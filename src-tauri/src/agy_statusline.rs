@@ -234,10 +234,11 @@ pub(crate) fn load(path: &Path) -> Loaded {
     }
 }
 
-/// The status line command the user had before the hook was installed, when there was one.
+/// The status line command the user had before the hook was installed, when there was one. Never the hook itself:
+/// a record that named it would make every run start another.
 fn chained_command(dir: &Path) -> Option<String> {
     let v: Value = serde_json::from_slice(&read_bounded(&dir.join(HOOK_FILE)).ok()?).ok()?;
-    v.get("chain")?.as_str().map(str::to_owned).filter(|c| !c.trim().is_empty())
+    v.get("chain")?.as_str().map(str::to_owned).filter(|c| !c.trim().is_empty() && !c.contains(HOOK_NAME))
 }
 
 /// One run of the hook: keep the quota of `input` in `dir`, then hand `input` to the user's own status line command
@@ -328,12 +329,14 @@ pub(crate) struct Watch {
     reading: Option<Stamp>,
     settings: Option<Stamp>,
     hook_installed: bool,
+    /// Whether a reading was handed on and is still what the store shows.
+    delivered: bool,
     state: Option<AgyUsageState>,
 }
 
 impl Watch {
     pub(crate) fn new(sources: Sources) -> Self {
-        Self { sources, reading: None, settings: None, hook_installed: false, state: None }
+        Self { sources, reading: None, settings: None, hook_installed: false, delivered: false, state: None }
     }
 
     pub(crate) fn poll(&mut self) -> Change {
@@ -343,12 +346,19 @@ impl Watch {
         if self.reading != Some(seen) {
             self.reading = Some(seen);
             state = match load(&self.sources.reading) {
-                Loaded::Missing => None,
+                Loaded::Missing => {
+                    // The reading is gone (the hook was uninstalled): what the store holds of it goes too.
+                    if std::mem::take(&mut self.delivered) {
+                        change.usage = Some(PlanUsage { agent: Agent::Agy, plan: None, windows: Vec::new(), updated_ms: now_ms(), source: Origin::StatusLine.label().to_owned() });
+                    }
+                    None
+                }
                 Loaded::Unreadable => Some(AgyUsageState::Unreadable),
                 Loaded::Reading(reading) => {
                     let usage = reading.plan_usage();
                     let state = if usage.windows.is_empty() { AgyUsageState::NoQuota } else { AgyUsageState::Available };
                     change.usage = Some(usage);
+                    self.delivered = true;
                     Some(state)
                 }
             };

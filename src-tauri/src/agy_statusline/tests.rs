@@ -151,8 +151,8 @@ fn the_hook_hands_the_whole_payload_to_the_command_the_user_had_even_when_it_kee
         hook(&dir.0, input, T0, &mut |command, bytes| calls.push((command.to_owned(), bytes.to_vec())));
     }
     assert_eq!(calls, vec![("node ~/my-line.js".to_owned(), RECORDED.as_bytes().to_vec()), ("node ~/my-line.js".to_owned(), b"{not json".to_vec())]);
-    // No command recorded, or an empty one: nothing runs.
-    for sidecar in [json!({ "chain": null }), json!({ "chain": "  " }), json!([])] {
+    // No command recorded, an empty one, or the hook itself (which would start itself again): nothing runs.
+    for sidecar in [json!({ "chain": null }), json!({ "chain": "  " }), json!({ "chain": "\"C:\\x\\aether-agy-statusline.exe\"" }), json!([])] {
         std::fs::write(dir.0.join(HOOK_FILE), sidecar.to_string()).unwrap();
         hook(&dir.0, RECORDED.as_bytes(), T0, &mut no_chain());
     }
@@ -208,7 +208,10 @@ fn the_reader_says_why_there_is_no_reading_then_reads_each_new_one_once() {
     std::fs::write(dir.reading(), "{not json").unwrap();
     assert_eq!(watch.poll(), Change { usage: None, status: status(AgyUsageState::Unreadable) });
     std::fs::remove_file(dir.reading()).unwrap();
-    assert_eq!(watch.poll().status, status(AgyUsageState::Waiting));
+    let gone = watch.poll();
+    assert_eq!(gone.status, status(AgyUsageState::Waiting));
+    assert_eq!(gone.usage.map(|u| (u.agent, u.windows.len())), Some((Agent::Agy, 0)), "a removed reading clears what the panel showed");
+    assert_eq!(watch.poll(), Change::default(), "and it is cleared once");
 }
 
 #[test]
