@@ -228,7 +228,7 @@ fn folders_are_listed_once_the_latest_first() {
 fn the_diff_listing_pairs_letters_with_counts() {
     let out = ":100644 100644 a b M\0a b.rs\0:000000 100644 0 b A\0new.rs\0:100644 000000 a 0 D\0old\tx.rs\0:100644 100644 a b M\0img.png\0\
                3\t1\ta b.rs\09\t0\tnew.rs\00\t4\told\tx.rs\0-\t-\timg.png\0";
-    let files: Vec<_> = parse_diff(out).into_iter().map(|f| (f.rel, f.state, f.added, f.removed)).collect();
+    let files: Vec<_> = parse_diff(out).0.into_iter().map(|f| (f.rel, f.state, f.added, f.removed)).collect();
     assert_eq!(
         files,
         [
@@ -397,8 +397,13 @@ fn reading_runs_nothing_the_repository_chooses() {
 #[test]
 fn reading_leaves_the_index_alone() {
     let lab = Lab::new();
+    lab.write("app/icon.png", b"\0png");
+    lab.write("app/other.png", b"\0png");
+    lab.commit("app");
     // The same bytes with another time: what a refresh would write down.
-    std::fs::File::options().write(true).open(lab.0.join("app/a.txt")).unwrap().set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60)).unwrap();
+    for touched in ["app/a.txt", "app/icon.png"] {
+        std::fs::File::options().write(true).open(lab.0.join(touched)).unwrap().set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60)).unwrap();
+    }
     let index = || std::fs::read(lab.0.join("app/.git/index")).unwrap();
     let before = index();
     let access = Access { roots: lab.roots(), seen: vec![] };
@@ -409,8 +414,9 @@ fn reading_leaves_the_index_alone() {
     // An agent that holds the lock does not stop the reading.
     lab.write("app/.git/index.lock", b"");
     lab.write("app/a.txt", b"one\nTWO\n");
+    lab.write("app/other.png", b"\0new one");
     let trees = scan(&SystemRunner, &[lab.path("app")], &access);
-    assert_eq!(states(&trees[0]), [("a.txt", State::Modified, Some(1), Some(1))]);
+    assert_eq!(states(&trees[0]), [("a.txt", State::Modified, Some(1), Some(1)), ("other.png", State::Modified, None, None)]);
 }
 
 #[test]

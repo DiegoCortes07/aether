@@ -391,7 +391,9 @@ fn tracked(runner: &dyn Runner, root: &Path, against: &str) -> Result<Vec<Change
     let mut args: Vec<&str> = off.iter().flat_map(|setting| ["-c", setting.as_str()]).collect();
     args.extend(["diff-index", "--raw", "--numstat", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", against, "--"]);
     let Ok((0, out)) = git_long(runner, root, &args) else { return Err(()) };
-    let mut files = parse_diff(&out);
+    let (mut files, unsure) = parse_diff(&out);
+    let same = same_bytes(runner, root, &unsure);
+    files.retain(|f| !same.contains(f.rel.as_str()));
     if !off.is_empty() {
         // What a filter would have changed is not what was counted.
         let filtered = filtered(runner, root, &files)?;
@@ -402,21 +404,42 @@ fn tracked(runner: &dyn Runner, root: &Path, against: &str) -> Result<Vec<Change
     Ok(files)
 }
 
+/// `paths` in runs that fit in one command.
+fn runs<'a>(paths: &[&'a str]) -> Vec<Vec<&'a str>> {
+    let mut runs: Vec<Vec<&str>> = Vec::new();
+    let mut bytes = MAX_ARGS;
+    for path in paths {
+        bytes += path.len() + 3;
+        if bytes > MAX_ARGS {
+            runs.push(Vec::new());
+            bytes = path.len() + 3;
+        }
+        runs.last_mut().unwrap().push(path);
+    }
+    runs
+}
+
 /// The ones of `files` a content filter is set for.
 fn filtered(runner: &dyn Runner, root: &Path, files: &[Changed]) -> Result<HashSet<String>, ()> {
     let mut found = HashSet::new();
-    let mut rest = files;
-    while !rest.is_empty() {
-        let mut bytes = 0;
-        let some = rest.iter().take_while(|f| { bytes += f.rel.len() + 3; bytes <= MAX_ARGS }).count().max(1);
-        let mut args = vec!["check-attr", "-z", "filter", "--"];
-        args.extend(rest[..some].iter().map(|f| f.rel.as_str()));
-        let Ok((0, out)) = git_long(runner, root, &args) else { return Err(()) };
+    for some in runs(&files.iter().map(|f| f.rel.as_str()).collect::<Vec<_>>()) {
+        let Ok((0, out)) = git_long(runner, root, &[&["check-attr", "-z", "filter", "--"], some.as_slice()].concat()) else { return Err(()) };
         let fields: Vec<&str> = out.split('\0').collect();
         found.extend(fields.chunks_exact(3).filter(|f| !matches!(f[2], "unspecified" | "unset")).map(|f| f[0].to_owned()));
-        rest = &rest[some..];
     }
     Ok(found)
+}
+
+/// The ones of `unsure` (a binary file and the blob it is compared with) whose bytes are still that blob: they were only
+/// touched. What cannot be read stays listed.
+fn same_bytes<'a>(runner: &dyn Runner, root: &Path, unsure: &'a [(String, String)]) -> HashSet<&'a str> {
+    let blobs: HashMap<&str, &str> = unsure.iter().map(|(rel, blob)| (rel.as_str(), blob.as_str())).collect();
+    let mut same = HashSet::new();
+    for some in runs(&unsure.iter().map(|(rel, _)| rel.as_str()).collect::<Vec<_>>()) {
+        let Ok((0, out)) = git_long(runner, root, &[&["hash-object", "--no-filters", "--"], some.as_slice()].concat()) else { continue };
+        same.extend(some.into_iter().zip(out.lines()).filter(|(rel, hash)| blobs[rel] == *hash).map(|(rel, _)| rel));
+    }
+    same
 }
 
 fn changed(runner: &dyn Runner, root: &Path, base: Option<&str>) -> List {
@@ -462,12 +485,14 @@ fn changed(runner: &dyn Runner, root: &Path, base: Option<&str>) -> List {
 }
 
 /// The files of `git diff-index --raw --numstat -z --no-renames`: every file's letter (`:… M\0path\0`), then its counts
-/// (`a\td\tpath\0`, `-` for a binary one). A file that was only touched has a letter and no counts: it is left out.
-fn parse_diff(out: &str) -> Vec<Changed> {
+/// (`a\td\tpath\0`, `-` for a binary one). A text file that was only touched has a letter and no counts: it is left out. A
+/// binary one has the same `-` as one that changed: those come apart too, with the blob they are compared with.
+fn parse_diff(out: &str) -> (Vec<Changed>, Vec<(String, String)>) {
     let mut files: Vec<Changed> = Vec::new();
     let mut at: HashMap<String, usize> = HashMap::new();
     // Files git did not compare yet, the mode the same on both sides.
-    let mut touched: HashSet<usize> = HashSet::new();
+    let mut touched: HashMap<usize, &str> = HashMap::new();
+    let mut unsure = Vec::new();
     let mut fields = out.split('\0');
     while let Some(field) = fields.next() {
         if let Some(raw) = field.strip_prefix(':') {
@@ -482,9 +507,9 @@ fn parse_diff(out: &str) -> Vec<Changed> {
                 continue;
             }
             let parts: Vec<&str> = raw.split(' ').collect();
-            if let [old, new, _, sha, "M"] = parts[..] {
+            if let [old, new, blob, sha, "M"] = parts[..] {
                 if old == new && sha.bytes().all(|b| b == b'0') {
-                    touched.insert(files.len());
+                    touched.insert(files.len(), blob);
                 }
             }
             at.insert(rel.to_owned(), files.len());
@@ -494,15 +519,17 @@ fn parse_diff(out: &str) -> Vec<Changed> {
         let mut counts = field.splitn(3, '\t');
         if let (Some(added), Some(removed), Some(file)) = (counts.next(), counts.next(), counts.next().and_then(|rel| at.get(rel))) {
             (files[*file].added, files[*file].removed) = (added.parse().ok(), removed.parse().ok());
-            touched.remove(file);
+            if let Some(blob) = touched.remove(file).filter(|_| added == "-") {
+                unsure.push((files[*file].rel.clone(), blob.to_owned()));
+            }
         }
     }
     let mut i = 0;
     files.retain(|_| {
         i += 1;
-        !touched.contains(&(i - 1))
+        !touched.contains_key(&(i - 1))
     });
-    files
+    (files, unsure)
 }
 
 /// The lines of a new file, unless it is large or binary, or may hold a secret (then it is not read at all).
