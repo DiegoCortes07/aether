@@ -323,12 +323,72 @@ fn word_in(ws: &[String], list: &[&str]) -> Option<String> {
 }
 fn phrase_in(folded: &str, list: &[&str]) -> Option<String> { list.iter().map(|p| fold(p)).find(|p| folded.contains(p.as_str())) }
 
+/// Generic credential nouns that can legitimately appear in an explicit prohibition («sin credenciales en planes»,
+/// «no incluir secretos», «never commit passwords»). Specific secret files/keys (`.env`, `.ssh`, `id_rsa`, `api key`)
+/// and real secrets caught by `redact` are NEVER exempted here.
+const NEGATABLE_CREDENTIAL_WORDS: &[&str] = &[
+    "credencial", "credenciales", "credential", "credentials",
+    "secreto", "secretos", "secret", "secrets",
+    "clave", "claves",
+    "contrasena", "contrasenas", "password", "passwords",
+    "token", "tokens", "tokenes",
+];
+const PROHIBITION_OPENERS: &[&str] = &[
+    "no", "not", "nunca", "never", "evita", "evitar", "evites", "avoid",
+    "prohibido", "prohibir", "sin", "without", "dont",
+];
+const PROHIBITION_VERBS: &[&str] = &[
+    "incluir", "incluyas", "incluya", "poner", "pongas", "guardar", "guardes",
+    "usar", "uses", "utilizar", "tocar", "toques", "leer", "leas",
+    "exponer", "expongas", "enviar", "envies", "mandar", "mandes",
+    "subir", "subas", "compartir", "compartas", "inspeccionar", "inspecciones",
+    "commitear", "commit", "include", "store", "save", "use", "touch", "read",
+    "expose", "send", "upload", "share", "log", "loggear", "imprimir", "print",
+    "leak", "filtrar", "pedir", "pidas", "mostrar", "muestres",
+    "escribir", "escribas", "hardcodear", "hardcode",
+];
+const PROHIBITION_ARTICLES: &[&str] = &["las", "los", "la", "el", "ningun", "ninguna", "any", "the", "tus", "sus", "your"];
+
+/// Whether `ws[idx]` is a generic credential noun governed by an explicit prohibition/negation right before it
+/// (e.g. «sin credenciales», «no incluir secretos», «sin credenciales ni claves»). Checked per occurrence so a
+/// negated mention never masks a positive credential mention elsewhere in the same text.
+fn is_negated_credential(ws: &[String], idx: usize) -> bool {
+    if !NEGATABLE_CREDENTIAL_WORDS.contains(&ws[idx].as_str()) { return false; }
+    let at = |i: usize| ws.get(i).map(String::as_str);
+    // Chained negation: «sin credenciales ni secretos», «never commit passwords or tokens».
+    if idx >= 2 && matches!(at(idx - 1), Some("ni" | "or" | "nor" | "y" | "and")) && is_negated_credential(ws, idx - 2) {
+        return true;
+    }
+    // Direct negation: «sin credenciales», «without any credentials», «no secrets».
+    let before = if idx >= 1 && matches!(at(idx - 1), Some("ningun" | "ninguna" | "any")) { idx.checked_sub(2) } else { idx.checked_sub(1) };
+    if before.and_then(at).is_some_and(|w| matches!(w, "sin" | "without" | "no")) {
+        return true;
+    }
+    // Prohibitive opener + action verb (+ optional article): «no incluir credenciales», «nunca exponer los secretos».
+    let verb_idx = if idx >= 1 && at(idx - 1).is_some_and(|w| PROHIBITION_ARTICLES.contains(&w)) {
+        idx.checked_sub(2)
+    } else {
+        idx.checked_sub(1)
+    };
+    let Some(v) = verb_idx else { return false };
+    let Some(o) = v.checked_sub(1) else { return false };
+    at(v).is_some_and(|w| PROHIBITION_VERBS.contains(&w)) && at(o).is_some_and(|w| PROHIBITION_OPENERS.contains(&w))
+}
+
 /// The credential the text names, if any: the word or phrase as it reads.
 fn credential_named(folded: &str, ws: &[String]) -> Option<String> {
     let unit = counts_model_tokens(ws) && !sends_somewhere(folded, ws);
     let key_points = claves_are_key_points(ws);
-    let words: Vec<&str> = CREDENTIAL_WORDS.iter().copied().filter(|w| !(unit && *w == "token") && !(key_points && *w == "clave")).collect();
-    word_in(ws, &words).or_else(|| phrase_in(folded, CREDENTIAL_PHRASES))
+    let cred_words: Vec<String> = CREDENTIAL_WORDS.iter().map(|w| fold(w)).collect();
+    for (i, tok) in ws.iter().enumerate() {
+        let is_cred = cred_words.iter().any(|w| tok == w || *tok == format!("{w}s") || *tok == format!("{w}es"));
+        if !is_cred { continue; }
+        if unit && matches!(tok.as_str(), "token" | "tokens" | "tokenes") { continue; }
+        if key_points && matches!(tok.as_str(), "clave" | "claves") { continue; }
+        if is_negated_credential(ws, i) { continue; }
+        return Some(tok.clone());
+    }
+    phrase_in(folded, CREDENTIAL_PHRASES)
 }
 /// The way out the text names, if any.
 fn sending_named(folded: &str, ws: &[String]) -> Option<String> { word_in(ws, SEND_WORDS).or_else(|| phrase_in(folded, SEND_PHRASES)) }
