@@ -5,7 +5,7 @@ use crate::assistant::usage::Usage;
 use crate::assistant::{models, pricing};
 use crate::persistence::EngineSettings;
 
-const IDS: [&str; 7] = ["auto", "claude", "openai", "deepseek", "agy", "anthropic-api", "openai-api"];
+const IDS: [&str; 13] = ["auto", "claude", "openai", "deepseek", "agy", "anthropic-api", "openai-api", "local", "openrouter", "groq", "kimi", "zai", "gemini"];
 const UNKNOWN: [&str; 7] = ["", "codex", "opencode", "AUTO", "Claude", "anthropic", "x"];
 
 fn names(engine: &str) -> Vec<&'static str> {
@@ -122,7 +122,7 @@ fn the_setup_list_the_key_variables_and_the_saved_choice_are_what_they_were() {
     assert_eq!(crate::setup::provider::ENGINES, IDS);
     for id in IDS { assert!(EngineSettings { engine: id.into(), fallback: true }.is_valid(), "{id}"); }
     for id in UNKNOWN { assert!(!EngineSettings { engine: id.into(), fallback: true }.is_valid(), "{id}"); }
-    let vars = [("deepseek", Some("DEEPSEEK_API_KEY")), ("anthropic-api", Some("ANTHROPIC_API_KEY")), ("openai-api", Some("OPENAI_API_KEY")), ("auto", None), ("claude", None), ("openai", None), ("agy", None)];
+    let vars = [("deepseek", Some("DEEPSEEK_API_KEY")), ("anthropic-api", Some("ANTHROPIC_API_KEY")), ("openai-api", Some("OPENAI_API_KEY")), ("openrouter", Some("OPENROUTER_API_KEY")), ("groq", Some("GROQ_API_KEY")), ("kimi", Some("MOONSHOT_API_KEY")), ("zai", Some("ZAI_API_KEY")), ("gemini", Some("GEMINI_API_KEY")), ("auto", None), ("claude", None), ("openai", None), ("agy", None)];
     for (id, var) in vars { assert_eq!(crate::setup::auth::env_name(id), var, "{id}"); }
     for id in UNKNOWN.into_iter().chain(["DEEPSEEK", "anthropic"]) { assert_eq!(crate::setup::auth::env_name(id), None, "{id}"); }
 }
@@ -131,11 +131,85 @@ fn the_setup_list_the_key_variables_and_the_saved_choice_are_what_they_were() {
 fn the_setup_guidance_names_every_engine_and_key_variable_in_order() {
     let fixture = crate::setup::tests::Fx::new();
     let text = crate::setup::guidance(&fixture.env());
-    assert!(text.contains("/provider <motor>  (auto, claude, openai, deepseek, agy, anthropic-api, openai-api); luego /model y /effort."), "{text}");
-    assert!(text.contains("o la variable DEEPSEEK_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY.\n"), "{text}");
+    assert!(text.contains("/provider <motor>  (auto, claude, openai, deepseek, agy, anthropic-api, openai-api, local, openrouter, groq, kimi, zai, gemini); luego /model y /effort."), "{text}");
+    assert!(text.contains("o la variable DEEPSEEK_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY / OPENROUTER_API_KEY / GROQ_API_KEY / MOONSHOT_API_KEY / ZAI_API_KEY / GEMINI_API_KEY.\n"), "{text}");
     // The engines' states follow, in the same order, after the list.
     let mut at = text.find("luego /model y /effort.").unwrap();
     for id in IDS {
         at += text[at..].find(&format!("{id}: ")).unwrap_or_else(|| panic!("{id}\n{text}"));
     }
+}
+
+#[test]
+fn the_local_row_is_keyless_unpriced_native_small_context_and_never_a_key_target() {
+    use crate::assistant::registry::{self, Kind};
+    let row = registry::get("local").expect("the local row");
+    assert_eq!((row.kind, row.label, row.key_env, row.key_aliases.len(), row.native, row.counts_calls, row.large_context), (Kind::Api, "Local", None, 0, true, false, false));
+    assert_eq!((row.transport, row.api), ("servidor local · sin clave · ", Some(Engine::Local)));
+    assert_eq!(registry::IDS.iter().position(|id| *id == "local"), Some(registry::IDS.len() - 6), "after openai-api, before the compat rows that follow (openrouter, groq, kimi, zai, gemini)");
+    assert_eq!(Engine::from_id("local"), Some(Engine::Local));
+    assert_eq!(Engine::from_key_target("local"), None);
+    assert!(Engine::Local.key_account().is_none() && Engine::Local.key_env().is_none() && Engine::Local.audit_kind().is_none() && Engine::Local.os_key_store().is_none());
+    assert_eq!(crate::setup::auth::env_name("local"), None);
+    assert!(!pricing::is_priced("local") && pricing::cost_micro_usd("local", "qwen3:4b", &usage(Some(10), None, None, Some(5))).is_none());
+    assert_eq!(models::default_model("local"), None);
+    assert!(names("local").is_empty() && models::efforts_for("local", "qwen3:4b").is_empty());
+}
+
+// ---- compat rows (odd/tasks/compat-provider.md D2-D4) ----
+
+#[test]
+fn every_fixed_endpoint_is_https_and_not_loopback_and_every_loopback_row_is_keyless() {
+    use crate::assistant::registry::{self, CompatKey, Endpoint};
+    let mut compat_rows = 0;
+    for row in registry::ENGINES.iter() {
+        let Some(compat) = row.compat else { continue };
+        compat_rows += 1;
+        assert_eq!(row.api, Some(Engine::Compat(row.id)), "{}: addressed by its own id", row.id);
+        match compat.endpoint {
+            Endpoint::Fixed(url) => {
+                let rest = url.strip_prefix("https://").unwrap_or_else(|| panic!("{}: not https: {url}", row.id));
+                let host = rest.split(['/', ':']).next().unwrap().to_ascii_lowercase();
+                assert!(!host.is_empty() && host != "localhost" && !host.starts_with("127.") && host != "[::1]" && host != "0.0.0.0" && !host.ends_with(".local"), "{}: loopback host {host}", row.id);
+                assert!(url.ends_with("/chat/completions") && !url.contains(['?', '#', '@', ' ']), "{}: {url}", row.id);
+                assert!(matches!(compat.key, CompatKey::Store { .. }), "{}: a fixed endpoint is a keyed one", row.id);
+            }
+            Endpoint::Loopback { .. } => assert_eq!(compat.key, CompatKey::None, "{}: a loopback row never has a key", row.id),
+        }
+        match compat.key {
+            CompatKey::Store { account, .. } => {
+                assert!(row.key_env.is_some() && !row.key_aliases.is_empty() && account.ends_with("-api-key"), "{}: a keyed row names its variable, alias and account", row.id);
+            }
+            CompatKey::None => assert!(row.key_env.is_none() && row.key_aliases.is_empty(), "{}: a keyless row has no variable and no /key", row.id),
+        }
+        assert_eq!(row.kind, registry::Kind::Api, "{}", row.id);
+    }
+    assert!(compat_rows >= 1, "`local` is one");
+    let from_table: Vec<Engine> = registry::ENGINES.iter().filter_map(|e| e.api).collect();
+    assert_eq!(crate::assistant::api::ENGINES.to_vec(), from_table, "the boot list is every API row in table order");
+    assert_eq!(&from_table[..2], [Engine::Anthropic, Engine::OpenAi], "anthropic-api and openai-api come first");
+}
+
+#[test]
+fn a_keyed_compat_engine_is_addressed_by_its_row_for_keys_models_and_configuration() {
+    use crate::assistant::registry::{self, compat_engine};
+    use crate::assistant::Provider;
+    static ROW: registry::EngineInfo = compat_engine!("testcompat", "TestCloud", "https://api.testcloud.example/v1/chat/completions", "testcompat-api-key", "TESTCOMPAT_API_KEY", "AETHER_TESTCOMPAT_MODEL");
+    registry::register_for_test(&ROW);
+    let engine = Engine::from_id("testcompat").unwrap();
+    assert_eq!(engine, Engine::Compat("testcompat"));
+    assert_eq!(engine.id(), "testcompat");
+    assert!(engine.keyed());
+    assert_eq!((engine.key_account(), engine.key_env(), engine.model_env(), engine.audit_kind()), (Some("testcompat-api-key"), Some("TESTCOMPAT_API_KEY"), "AETHER_TESTCOMPAT_MODEL", Some("testcompat_key")));
+    assert_eq!(engine.key_required(), Some("Sin API key de TestCloud. Usa /key testcompat o /setup."));
+    assert_eq!(engine.model_required(), "Configura el modelo de TestCloud con /model <nombre> o AETHER_TESTCOMPAT_MODEL.");
+    assert_eq!((engine.default_model(), engine.refusal()), ("", None));
+    assert!(engine.os_key_store().is_some());
+    assert_eq!(crate::setup::auth::env_name("testcompat"), Some("TESTCOMPAT_API_KEY"));
+    // Configured from a reader: the key and the model come from the row's variables, and nothing else is read.
+    let read = |name: &str| match name { "TESTCOMPAT_API_KEY" => Some("k".to_owned()), "AETHER_TESTCOMPAT_MODEL" => Some(" vendor/m:free ".to_owned()), _ => None };
+    let provider = engine.configure(read).unwrap();
+    assert_eq!((provider.name(), provider.model(), provider.readiness()), ("testcompat", "vendor/m:free".to_owned(), Ok(())));
+    let no_key = engine.configure(|name| (name == "AETHER_TESTCOMPAT_MODEL").then(|| "m".to_owned())).unwrap();
+    assert_eq!(no_key.readiness(), Err("Sin API key de TestCloud. Usa /key testcompat o /setup.".to_owned()));
 }

@@ -55,7 +55,8 @@ impl Backend {
         // the database keeps by day, which is what the quota panels show. Without a database it is only metered.
         let spend: Option<assistant::usage::CallSink> = input.memory.clone().map(|memory| {
             Arc::new(move |provider: &str, model: &str, ts: u64, usage: &assistant::usage::Usage| {
-                memory.record_api_spend(provider, model, ts, assistant::pricing::cost_micro_usd(provider, model, usage));
+                // An unpriced engine (`local`) costs nothing: no spend row at all, never a «sin precio» one. Its usage still goes to the ledger.
+                if assistant::pricing::is_priced(provider) { memory.record_api_spend(provider, model, ts, assistant::pricing::cost_micro_usd(provider, model, usage)); }
                 // One ledger row per call (fresh key); the call layer knows no project or mission, so both are NULL. A
                 // failed write loses the row only: the call already answered.
                 let _ = memory.usage_record(&crate::persistence::usage_ledger::UsageRow::from_api_call(provider, model, ts, usage));

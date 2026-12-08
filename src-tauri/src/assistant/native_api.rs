@@ -16,6 +16,7 @@ mod stream;
 use crate::aether::mcp_bridge;
 use crate::aether::mcp_rpc::{PROTOCOL_VERSION, SERVER_NAME};
 use crate::aether::native_turn::{NativeAnswer, NativeRequest, NativeRunner};
+use crate::assistant::registry::{MaxTokensField, Quirks};
 use crate::assistant::{models, usage::Usage, valid_model, AssistantError};
 use crate::assistant_deepseek::{KeySource, SpendLog};
 use serde_json::{json, Value};
@@ -36,26 +37,43 @@ const BAD_ARGUMENTS: &str = "los argumentos de la llamada no son un objeto JSON 
 
 /// The wire format of an API engine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Wire { Anthropic, OpenAi, Deepseek }
+pub enum Wire {
+    Anthropic,
+    OpenAi,
+    Deepseek,
+    /// An OpenAI-compatible row of the registry (`assistant_compat`), by its id: keyless or keyed, as the row says.
+    Compat(&'static str),
+}
 
 impl Wire {
+    /// `local`, the keyless loopback compat row, as the tests name it.
+    #[cfg(test)]
+    #[allow(non_upper_case_globals)]
+    pub(crate) const Local: Wire = Wire::Compat("local");
+
+    /// A compat row without a key never sends one.
+    fn keyless(self) -> bool {
+        matches!(self, Self::Compat(id) if crate::assistant::registry::get(id).and_then(|row| row.compat).is_some_and(|c| c.key == crate::assistant::registry::CompatKey::None))
+    }
+
     /// The provider's own fixed wording for a failure code.
     fn failer(self) -> fn(&'static str) -> AssistantError {
         match self {
             Self::Anthropic => crate::assistant_anthropic_api::fail,
             Self::OpenAi => crate::assistant_openai_api::fail,
             Self::Deepseek => crate::assistant_deepseek::native_fail,
+            Self::Compat(id) => crate::assistant::registry::get(id).and_then(|row| row.compat).expect("a compat wire names a compat row").fail,
         }
     }
     fn fail(self, code: &'static str) -> AssistantError { self.failer()(code) }
     /// The engine id of `models` (its efforts).
-    fn engine(self) -> &'static str {
-        match self { Self::Anthropic => "anthropic-api", Self::OpenAi => "openai-api", Self::Deepseek => "deepseek" }
+    pub(crate) fn engine(self) -> &'static str {
+        match self { Self::Anthropic => "anthropic-api", Self::OpenAi => "openai-api", Self::Deepseek => "deepseek", Self::Compat(id) => id }
     }
 }
 
 /// Runs one native turn against a direct API. Built by the provider (`Provider::native_runner`), so it carries that provider's
-/// key source, endpoint, model and effort.
+/// key source (unused by a keyless compat row, which sends no key), endpoint, model and effort.
 #[derive(Clone)]
 pub struct ApiNativeRunner {
     wire: Wire,
@@ -87,7 +105,7 @@ impl ApiNativeRunner {
     }
 
     #[cfg(test)]
-    fn parts(&self) -> (Wire, String, String, Option<String>) { (self.wire, self.url.clone(), self.model.clone(), self.effort.clone()) }
+    pub(crate) fn parts(&self) -> (Wire, String, String, Option<String>) { (self.wire, self.url.clone(), self.model.clone(), self.effort.clone()) }
 
     fn key(&self) -> Option<String> {
         let key = (self.key)()?;
@@ -104,12 +122,26 @@ impl ApiNativeRunner {
                 if let Some(effort) = effort { body["output_config"] = json!({"effort": effort}); }
                 body
             }
-            Wire::OpenAi => {
-                let mut all = vec![json!({"role": "system", "content": system})];
+            Wire::OpenAi | Wire::Compat(_) => {
+                // Only a compat row has quirks; OpenAI itself keeps the plain request.
+                let quirks = match self.wire {
+                    Wire::Compat(id) => crate::assistant::registry::get(id).and_then(|row| row.compat).map_or(Quirks::DEFAULT, |c| c.quirks),
+                    _ => Quirks::DEFAULT,
+                };
+                let mut all = vec![json!({"role": if quirks.developer_role { "developer" } else { "system" }, "content": system})];
                 all.extend(messages.iter().cloned());
-                let mut body = json!({"model": model, "messages": all, "stream": true, "stream_options": {"include_usage": true},
-                    "max_completion_tokens": crate::assistant_openai_api::MAX_COMPLETION_TOKENS});
-                if let Some(effort) = effort { body["reasoning_effort"] = json!(effort); }
+                let mut body = json!({"model": model, "messages": all, "stream": true});
+                if quirks.usage_in_streaming { body["stream_options"] = json!({"include_usage": true}); }
+                match quirks.max_tokens_field {
+                    MaxTokensField::None => {}
+                    MaxTokensField::MaxTokens(n) => body["max_tokens"] = json!(n),
+                    MaxTokensField::MaxCompletionTokens(n) => body["max_completion_tokens"] = json!(n),
+                }
+                // A local server decides its own limits and has no effort levels: any such field pollutes some models' answers.
+                if self.wire == Wire::OpenAi {
+                    body["max_completion_tokens"] = json!(crate::assistant_openai_api::MAX_COMPLETION_TOKENS);
+                    if let Some(effort) = effort { body["reasoning_effort"] = json!(effort); }
+                }
                 body
             }
             Wire::Deepseek => {
@@ -157,7 +189,7 @@ impl ApiNativeRunner {
 
     /// One streamed request. The HTTP and the reading run on a thread, so a cancel or the deadline is noticed within
     /// `WATCH_EVERY` even while the server is silent; the thread ends by itself at the request's own timeout.
-    fn request(&self, key: &str, body: &Value, cancel: &AtomicBool, deadline: Instant, on_text: &(dyn Fn(&str) + Sync)) -> Result<Reply> {
+    fn request(&self, key: Option<&str>, body: &Value, cancel: &AtomicBool, deadline: Instant, on_text: &(dyn Fn(&str) + Sync)) -> Result<Reply> {
         enum Update { Text(String), Done(Result<Reply>) }
         let wire = self.wire;
         let check = || {
@@ -166,7 +198,7 @@ impl ApiNativeRunner {
             else { Ok(()) }
         };
         check()?;
-        let (url, key, body) = (self.url.clone(), key.to_owned(), body.to_string());
+        let (url, key, body) = (self.url.clone(), key.map(str::to_owned), body.to_string());
         let abandoned = Arc::new(AtomicBool::new(false));
         let _abandon_on_exit = AbandonOnExit(abandoned.clone());
         let flag = abandoned.clone();
@@ -178,9 +210,11 @@ impl ApiNativeRunner {
                 let left = deadline.saturating_duration_since(Instant::now());
                 if left.is_zero() { return Err(wire.fail("timeout")); }
                 let response = match wire {
-                    Wire::Anthropic => crate::assistant_anthropic_api::send(&url, &key, &body, left)?,
-                    Wire::OpenAi => crate::assistant_openai_api::post(&url, &key, &body, left, &flag)?,
-                    Wire::Deepseek => crate::assistant_deepseek::send_request(&url, &key, &body, left, "text/event-stream")?,
+                    Wire::Anthropic => crate::assistant_anthropic_api::send(&url, key.as_deref().unwrap_or_default(), &body, left)?,
+                    Wire::OpenAi => crate::assistant_openai_api::post(&url, key.as_deref().unwrap_or_default(), &body, left, &flag)?,
+                    Wire::Deepseek => crate::assistant_deepseek::send_request(&url, key.as_deref().unwrap_or_default(), &body, left, "text/event-stream")?,
+                    // No key, so no `Authorization` header: a local server is never handed a credential.
+                    Wire::Compat(_) => crate::assistant_openai_api::post_with(&url, key.as_deref(), &body, left, &flag, wire.failer())?,
                 };
                 let mut parser = stream::parser(wire);
                 stream::read(response.into_reader(), wire, &alive, &mut *parser, &mut |text| tx.send(Update::Text(text.to_owned())).map_err(|_| wire.fail("cancelled")))?;
@@ -290,7 +324,7 @@ impl NativeRunner for ApiNativeRunner {
             else { Ok(()) }
         };
         check()?;
-        let key = self.key().ok_or_else(|| wire.fail("no_key"))?;
+        let key = if wire.keyless() { None } else { Some(self.key().ok_or_else(|| wire.fail("no_key"))?) };
         // What the engine chose for this turn, held to the same table the provider checks: an unknown effort never reaches the request.
         let model = req.model.map(|m| models::canonical(wire.engine(), m)).filter(|m| valid_model(m)).unwrap_or(&self.model);
         let effort = req.effort.and_then(|e| models::find_effort(wire.engine(), model, e)).or(self.effort.as_deref());
@@ -302,7 +336,7 @@ impl NativeRunner for ApiNativeRunner {
             // Listed again for every request: a plan-mode toggle changes what the model may see (S2).
             let (tools, names) = self.convert(&bridge.tools()?);
             check()?;
-            let reply = self.request(&key, &self.body(model, effort, req.system, &tools, &messages), cancel, deadline, on_text)?;
+            let reply = self.request(key.as_deref(), &self.body(model, effort, req.system, &tools, &messages), cancel, deadline, on_text)?;
             sum(&mut total, &reply.usage);
             reported = reply.model.clone().or(reported);
             self.record_spend(model, &reply.usage);

@@ -131,7 +131,7 @@ fn api_key(memory: &Memory, p: &mut dyn Prompter, env: &Env, engine: &str) -> As
 
 /// The `action_kind` `/key` audits with.
 fn audit_kind(engine: &str) -> &'static str {
-    api::Engine::from_id(engine).map_or("deepseek_key", api::Engine::audit_kind)
+    api::Engine::from_id(engine).and_then(api::Engine::audit_kind).unwrap_or("deepseek_key")
 }
 
 fn store_key(memory: &Memory, p: &mut dyn Prompter, env: &Env, engine: &str) -> Ask<()> {

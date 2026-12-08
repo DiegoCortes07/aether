@@ -153,7 +153,11 @@ impl Env {
             keys: Box::new(|engine| match engine {
                 "deepseek" => Arc::new(crate::deepseek_balance::OsKeyStore::deepseek()) as Arc<dyn KeyStore>,
                 other => match crate::assistant::api::Engine::from_id(other) {
-                    Some(api) => Arc::new(api.os_key_store()),
+                    // `local` is keyless: it has no store, like `auto` and the CLIs.
+                    Some(api) => match api.os_key_store() {
+                        Some(store) => Arc::new(store),
+                        None => Arc::new(NoStore),
+                    },
                     None => Arc::new(NoStore),
                 },
             }),

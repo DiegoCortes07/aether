@@ -132,6 +132,7 @@ const NO_MODEL_CHAT: &str = "Sin chat no hay modelo que cambiar.";
 const EFFORT_USAGE: &str = "uso: /effort <nivel> (o /effort default)";
 const EFFORT_NOT_SAVED: &str = "No se pudo guardar el esfuerzo; no se cambió nada.";
 const MODEL_NOT_SAVED: &str = "No se pudo guardar el modelo; no se cambió nada.";
+const LOCAL_MODEL_HINT: &str = "Escribe /model <nombre> (por ejemplo qwen3:4b).";
 const PROVIDER_NOT_SAVED: &str = "No se pudo guardar el proveedor; no se cambió nada.";
 const PAIR_NOT_SAVED: &str = "No se pudo guardar el proveedor y el modelo; no se cambió nada.";
 const NO_PROVIDER_CHAT: &str = "Sin chat no hay ajustes que cambiar.";
@@ -1187,11 +1188,14 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         let assistant = &backend.assistant;
         let info = assistant.engine_info();
         let engine = info.effective;
-        let valid = models::listing(engine);
+        let free = models::is_free(engine);
+        let valid = if free { LOCAL_MODEL_HINT.to_owned() } else { models::listing(engine) };
         let target = if info.engine == "auto" { format!("{engine} (auto)") } else { engine.to_owned() };
         let arg = arg.trim();
         if arg.is_empty() {
-            return format!("Modelo de {target}: {} · válidos: {valid} · uso: /model <nombre>", assistant.engine_model(engine));
+            let model = assistant.engine_model(engine);
+            if free { return format!("Modelo de {target}: {} · {valid}", if model.is_empty() { "sin configurar" } else { &model }); }
+            return format!("Modelo de {target}: {model} · válidos: {valid} · uso: /model <nombre>");
         }
         if matches!(arg, "default" | "-") {
             return match assistant.clear_model(engine, crate::collector::now_ms()) {
@@ -1200,7 +1204,8 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             };
         }
         let refusal = || format!("Modelo desconocido para {engine}; válidos: {valid}. Uso: /model <nombre> (o /model default)");
-        let Some(model) = models::find(engine, arg) else { return refusal() };
+        let model = if free { models::is_valid(engine, arg).then_some(arg) } else { models::find(engine, arg) };
+        let Some(model) = model else { return if free { format!("Nombre de modelo no válido para {engine}. {valid}") } else { refusal() } };
         match assistant.set_model(engine, model, crate::collector::now_ms()) {
             Ok(saved) if assistant.engine_model(engine) == saved => format!("Modelo de {target}: {saved} (desde el próximo turno)"),
             Ok(_) | Err(_) => MODEL_NOT_SAVED.to_owned(),
@@ -1355,7 +1360,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     fn choose_provider(&self, name: &str) -> Result<String, String> {
         let name = name.trim().to_ascii_lowercase();
         let api = crate::assistant::api::Engine::from_id(&name);
-        if api.is_none() && !matches!(name.as_str(), "deepseek" | "auto" | "agy" | "claude" | "openai") {
+        if crate::assistant::registry::get(&name).is_none() {
             return Err(format!("Uso: {}", commands::PROVIDER_USAGE));
         }
         let backend = self._backend.as_ref().ok_or_else(|| NO_PROVIDER_CHAT.to_owned())?;
@@ -1367,7 +1372,12 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         let key = if name == "deepseek" && !info.deepseek_ready { " (sin clave: usa /key deepseek)" } else { "" };
         if let Some(api) = api {
             let model = backend.assistant.engine_model(api.id());
-            let model = if model.is_empty() { "sin configurar" } else { &model };
+            let unset = model.is_empty();
+            let model = if unset { "sin configurar" } else { &model };
+            if !api.keyed() {
+                let hint = if unset { format!(". {LOCAL_MODEL_HINT}") } else { String::new() };
+                return Ok(format!("Proveedor: {} (servidor local, sin clave) · modelo: {model} · sin respaldo{hint}", api.id()));
+            }
             let fallback = if !info.fallback { "sin respaldo" } else if info.deepseek_ready { "respaldo: DeepSeek" } else { "respaldo: AGY" };
             return Ok(format!("Proveedor: {} (facturación por clave API) · modelo: {model} · {fallback}", api.id()));
         }
@@ -1478,7 +1488,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     }
 
     /// Submit of the secret entry: checks the format, writes through the credential store and audits it
-    /// (`deepseek_key` / `anthropic_key` / `openai_key`, payload `set`, never the key or its length): `pending` before,
+    /// (`deepseek_key` / `anthropic_key` / `openai_key` / `<id>_key` of a compat engine, payload `set`, never the key or its length): `pending` before,
     /// `ok` or `error` after. The note says what happened in the same redraw and success is shown only after the write.
     /// The buffer is wiped before returning.
     pub(in crate::tui) fn set_api_key(&mut self, target: crate::tui::keys::SecretTarget, mut secret: Secret) -> bool {
@@ -1500,8 +1510,9 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         let Some(memory) = backend.assistant.memory() else { return (NO_KEY_CHAT.to_owned(), false) };
         let (action_kind, label) = match target {
             SecretTarget::DeepSeek => (KEY_ACTION, "DeepSeek"),
-            SecretTarget::Anthropic => (crate::assistant::api::Engine::Anthropic.audit_kind(), "Anthropic"),
-            SecretTarget::OpenAi => (crate::assistant::api::Engine::OpenAi.audit_kind(), "OpenAI"),
+            SecretTarget::Anthropic => (crate::assistant::api::Engine::Anthropic.audit_kind().expect("a keyed engine"), "Anthropic"),
+            SecretTarget::OpenAi => (crate::assistant::api::Engine::OpenAi.audit_kind().expect("a keyed engine"), "OpenAI"),
+            SecretTarget::Compat(id) => (crate::assistant::api::Engine::Compat(id).audit_kind().expect("a keyed engine"), target.label()),
         };
         if target == SecretTarget::DeepSeek && self.keys.is_none() {
             return (NO_KEY_CHAT.to_owned(), false);
@@ -1520,6 +1531,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                 SecretTarget::DeepSeek => self.keys.as_ref().ok_or_else(|| KEY_NOT_SAVED.to_owned())?.set_key(&validated).map_err(key_not_saved),
                 SecretTarget::Anthropic => api_store(crate::assistant::api::Engine::Anthropic).set(&validated).map_err(key_not_saved),
                 SecretTarget::OpenAi => api_store(crate::assistant::api::Engine::OpenAi).set(&validated).map_err(key_not_saved),
+                SecretTarget::Compat(id) => api_store(crate::assistant::api::Engine::Compat(id)).set(&validated).map_err(key_not_saved),
             });
         let closed = memory.audit_update_status(&id, if outcome.is_ok() { "ok" } else { "error" });
         match (outcome, closed) {
@@ -2361,7 +2373,7 @@ fn default_store() -> Box<dyn KeyStore> {
 
 #[cfg(not(test))]
 fn api_store(engine: crate::assistant::api::Engine) -> Box<dyn KeyStore> {
-    Box::new(engine.os_key_store())
+    Box::new(engine.os_key_store().expect("a keyed engine"))
 }
 
 #[cfg(test)]

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use tiny_http::{Header, Response, Server};
 
 const KEY: &str = "synthetic-key-do-not-echo";
-fn model(wire: Wire) -> &'static str { match wire { Wire::Anthropic => "claude-sonnet-5-5", Wire::OpenAi => "gpt-6.1-sol", Wire::Deepseek => "deepseek-flash" } }
+fn model(wire: Wire) -> &'static str { match wire { Wire::Anthropic => "claude-sonnet-5-5", Wire::OpenAi => "gpt-6.1-sol", Wire::Deepseek => "deepseek-flash", Wire::Compat(_) => "qwen3:4b" } }
 const SECRET_BODY: &str = "BODY-SECRET-TEXT";
 const WIRES: [Wire; 3] = [Wire::Anthropic, Wire::OpenAi, Wire::Deepseek];
 
@@ -82,7 +82,7 @@ fn ok(body: String) -> Step { Step { status: 200, body, delay: Duration::ZERO } 
 struct Mock {
     server: Arc<Server>,
     url: String,
-    /// (path, body, whether the request carried the key the wire sends it with)
+    /// (path, body, whether the request carried the key the wire sends it with; for `Local`, whether it carried any credential header)
     seen: Arc<Mutex<Vec<(String, Value, bool)>>>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
@@ -99,6 +99,7 @@ impl Mock {
                 req.as_reader().read_to_string(&mut body).unwrap();
                 let carries_key = req.headers().iter().any(|h| match wire {
                     Wire::Anthropic => h.field.equiv("x-api-key") && h.value.as_str() == KEY,
+                    Wire::Local => h.field.equiv("Authorization") || h.field.equiv("x-api-key"),
                     _ => h.field.equiv("Authorization") && h.value.as_str() == format!("Bearer {KEY}"),
                 });
                 log.lock().unwrap().push((req.url().to_owned(), serde_json::from_str(&body).unwrap_or(Value::Null), carries_key));
@@ -172,7 +173,7 @@ fn run(wire: Wire, steps: Vec<Step>, s: Setup) -> Run {
     let began = Instant::now();
     let result = runner(wire, &mock.url, None).run_native(&req, &cancel, &|t| deltas.lock().unwrap().push(t.to_owned()));
     let elapsed = began.elapsed();
-    let (paths, key_ok) = { let seen = mock.seen.lock().unwrap(); (seen.iter().map(|r| r.0.clone()).collect(), seen.iter().all(|r| r.2)) };
+    let (paths, key_ok) = { let seen = mock.seen.lock().unwrap(); (seen.iter().map(|r| r.0.clone()).collect(), seen.iter().all(|r| r.2 != (wire == Wire::Local))) };
     Run { result, deltas: deltas.into_inner().unwrap(), requests: mock.requests(), tool_calls: bridge.calls(), paths, key_ok, elapsed }
 }
 
@@ -227,6 +228,107 @@ fn the_requests_name_the_wires_own_path_and_limits() {
     assert_eq!(r.paths, ["/v1/chat"]);
     assert_eq!(r.requests[0]["stream_options"], json!({"include_usage":true}));
     assert_eq!(r.requests[0]["max_completion_tokens"], 32000);
+}
+
+// ---- the local wire: keyless, no limits, reasoning ignored ----
+
+#[test]
+fn the_local_wire_runs_a_tool_round_trip_without_a_key_or_a_limit() {
+    let wire = Wire::Local;
+    let first = chunk(json!({"role":"assistant","content":"","reasoning":"pienso"}), Value::Null)
+        + &calls(wire, "", "call_1", "echo", &["{\"msg\":", "\"hola\"}"], 10, 3);
+    let r = run(wire, vec![ok(first), ok(says(wire, "Listo.", 20, 4))], Setup { effort: Some("high"), ..setup() });
+    let answer = r.result.as_ref().unwrap_or_else(|e| panic!("{} {}", e.code, e.message));
+    assert_eq!(answer.text, "Listo.");
+    assert_eq!(r.deltas, ["Listo."], "the reasoning is never shown");
+    assert_eq!(r.tool_calls, [("echo".to_owned(), json!({"msg":"hola"}))], "the call went through the bridge");
+    assert!(r.key_ok, "no Authorization or key header on any request");
+    assert_eq!(r.requests.len(), 2);
+    for request in &r.requests {
+        let keys: Vec<_> = request.as_object().unwrap().keys().map(String::as_str).collect();
+        for banned in ["max_completion_tokens", "max_tokens", "reasoning_effort", "reasoning"] { assert!(!keys.contains(&banned), "{banned}"); }
+        assert_eq!((request["stream"].clone(), request["stream_options"].clone(), request["model"].clone()), (json!(true), json!({"include_usage":true}), json!("qwen3:4b")));
+    }
+    assert_eq!(r.requests[1]["messages"][3], json!({"role":"tool","tool_call_id":"call_1","content":"eco: {\"msg\":\"hola\"}"}));
+    let usage = answer.usage.unwrap();
+    assert_eq!((usage.input, usage.output), (Some(30), Some(7)));
+}
+
+#[test]
+fn a_local_tool_the_bridge_did_not_list_is_tool_use_and_nothing_is_called() {
+    let wire = Wire::Local;
+    let r = run(wire, vec![ok(calls(wire, "", "call_1", "rm_rf", &["{}"], 1, 1))], setup());
+    assert_eq!(code(&r), "tool_use");
+    assert_eq!(r.result.err().unwrap().message, crate::assistant_local::fail("tool_use").message);
+    assert!(r.tool_calls.is_empty());
+}
+
+#[test]
+fn local_http_errors_are_the_local_servers_fixed_wording_and_no_key_is_needed() {
+    for (status, want) in [(404, "no_model"), (500, "server")] {
+        let body = json!({"error":{"message":SECRET_BODY}}).to_string();
+        let r = run(Wire::Local, vec![Step { status, body, delay: Duration::ZERO }], setup());
+        let err = r.result.err().unwrap();
+        assert_eq!((err.code, err.message.clone()), (want, crate::assistant_local::fail(want).message), "{status}");
+        assert!(!err.message.contains(SECRET_BODY));
+    }
+    // Unlike every other wire, a source with no key does not stop the run.
+    let bridge = Bridge::start(Arc::new(AtomicBool::new(false)), false);
+    let mock = Mock::new(Wire::Local, vec![ok(says(Wire::Local, "ok", 1, 1))]);
+    let req = NativeRequest { system: "S", prompt: "P", mcp_config: bridge.config(), max_turns: 20, wall_clock: Duration::from_secs(5), model: None, effort: None };
+    let keyless = ApiNativeRunner::new(Wire::Local, Arc::new(|| None), &mock.url, model(Wire::Local), None);
+    assert_eq!(keyless.run_native(&req, &AtomicBool::new(false), &|_| {}).unwrap().text, "ok");
+    assert_eq!(mock.requests().len(), 1);
+}
+
+// ---- a keyed compat wire: the key, the plain body, the row's own wording ----
+
+static KEYED_ROW: crate::assistant::registry::EngineInfo = crate::assistant::registry::compat_engine!("testcompat", "TestCloud", "https://api.testcloud.example/v1/chat/completions", "testcompat-api-key", "TESTCOMPAT_API_KEY", "AETHER_TESTCOMPAT_MODEL");
+
+fn keyed_wire() -> Wire {
+    crate::assistant::registry::register_for_test(&KEYED_ROW);
+    Wire::Compat("testcompat")
+}
+
+#[test]
+fn a_keyed_compat_wire_runs_a_tool_round_trip_with_its_key_and_the_plain_body() {
+    let wire = keyed_wire();
+    let r = run(wire, vec![ok(calls(wire, "", "call_1", "echo", &["{\"msg\":", "\"hola\"}"], 10, 3)), ok(says(wire, "Listo.", 20, 4))], Setup { effort: Some("high"), ..setup() });
+    let answer = r.result.as_ref().unwrap_or_else(|e| panic!("{} {}", e.code, e.message));
+    assert_eq!(answer.text, "Listo.");
+    assert_eq!(r.tool_calls, [("echo".to_owned(), json!({"msg":"hola"}))], "the call went through the bridge");
+    assert!(r.key_ok, "every request carried `Authorization: Bearer <key>`");
+    assert_eq!(r.requests.len(), 2);
+    for request in &r.requests {
+        let keys: Vec<_> = request.as_object().unwrap().keys().map(String::as_str).collect();
+        for banned in ["max_completion_tokens", "max_tokens", "reasoning_effort", "reasoning"] { assert!(!keys.contains(&banned), "{banned}"); }
+        assert_eq!((request["stream"].clone(), request["stream_options"].clone(), request["model"].clone()), (json!(true), json!({"include_usage":true}), json!("qwen3:4b")));
+    }
+    assert_eq!(r.requests[1]["messages"][3], json!({"role":"tool","tool_call_id":"call_1","content":"eco: {\"msg\":\"hola\"}"}));
+}
+
+#[test]
+fn a_keyed_compat_wire_without_a_key_sends_nothing_and_says_which_key_is_missing() {
+    let wire = keyed_wire();
+    let bridge = Bridge::start(Arc::new(AtomicBool::new(false)), false);
+    let mock = Mock::new(wire, vec![ok(says(wire, "ok", 1, 1))]);
+    let req = NativeRequest { system: "S", prompt: "P", mcp_config: bridge.config(), max_turns: 20, wall_clock: Duration::from_secs(5), model: None, effort: None };
+    let keyless = ApiNativeRunner::new(wire, Arc::new(|| None), &mock.url, model(wire), None);
+    let error = keyless.run_native(&req, &AtomicBool::new(false), &|_| {}).err().expect("a keyed run without a key fails");
+    assert_eq!((error.code, error.message.as_str()), ("no_key", "Sin API key de TestCloud. Usa /key testcompat o /setup."));
+    assert!(mock.requests().is_empty());
+}
+
+#[test]
+fn keyed_compat_http_errors_are_the_rows_fixed_wording() {
+    let wire = keyed_wire();
+    for (status, want) in [(401, "unauthorized"), (402, "no_balance"), (404, "no_model"), (429, "rate_limited"), (500, "server")] {
+        let body = json!({"error":{"message":SECRET_BODY}}).to_string();
+        let r = run(wire, vec![Step { status, body, delay: Duration::ZERO }], setup());
+        let err = r.result.err().unwrap();
+        assert_eq!((err.code, err.message.clone()), (want, crate::assistant_compat::fail("TestCloud", "testcompat", want).message), "{status}");
+        assert!(err.message.contains("TestCloud") && !err.message.contains(SECRET_BODY), "{status}");
+    }
 }
 
 // ---- (b) fail closed ----
@@ -425,6 +527,7 @@ fn expected(wire: Wire, status: u16, code: &'static str) -> AssistantError {
         Wire::Anthropic => crate::assistant_anthropic_api::fail(code),
         Wire::OpenAi => crate::assistant_openai_api::fail(code),
         Wire::Deepseek => crate::assistant_deepseek::status_error(status),
+        Wire::Compat(_) => crate::assistant_local::fail(code),
     }
 }
 
@@ -631,4 +734,150 @@ fn deepseek_requests_land_in_its_spend_log_and_in_the_unified_usage_log_once_eac
     assert_eq!(spend.since(0).calls, 2, "the legacy spend log, as the envelope's calls");
     let rows = spend.usage_log().by_provider(0);
     assert_eq!(rows.iter().map(|r| (r.provider.as_str(), r.model.as_str(), r.totals.calls)).collect::<Vec<_>>(), [("deepseek", "deepseek-flash", 2)], "the usage log the envelope also feeds");
+}
+
+// ---- LIVE: the local wire against the user's own server (Ollama), by hand: `-- --ignored --nocapture` ----
+
+/// A fake host with the given MCP tools; every call is recorded and answered with `reply`.
+struct LiveHost { tools: Vec<Value>, reply: &'static str, calls: Mutex<Vec<(String, Value)>> }
+impl ToolHost for LiveHost {
+    fn tools(&self) -> Vec<Value> { self.tools.clone() }
+    fn call(&self, name: &str, args: Value) -> (String, bool) {
+        self.calls.lock().unwrap().push((name.to_owned(), args));
+        (self.reply.to_owned(), false)
+    }
+}
+
+fn live_local_runner() -> ApiNativeRunner {
+    use crate::assistant::Provider;
+    let model = std::env::var(crate::assistant_local::MODEL_ENV).ok().filter(|m| !m.trim().is_empty()).unwrap_or_else(|| "qwen3:4b".to_owned());
+    let provider = crate::assistant_local::LocalProvider::new(std::env::var(crate::assistant_local::URL_ENV).ok().as_deref(), Some(model.trim()));
+    provider.native_runner().expect("the local provider has a native runner")
+}
+
+/// Serves `host` over a real bridge and runs `runner` once. Returns the result, the elapsed time and the usage of each request.
+fn live_local_run(runner: ApiNativeRunner, host: &Arc<LiveHost>, system: &str, prompt: &str, max_turns: u32) -> (Result<NativeAnswer>, Duration, Vec<Usage>) {
+    let (label, token) = (mcp_bridge::new_label(), mcp_bridge::new_token());
+    let dynamic: Arc<dyn ToolHost + Send + Sync> = host.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread = mcp_bridge::serve(&label, &token, dynamic, stop.clone()).expect("bind");
+    let per_request = Arc::new(Mutex::new(Vec::new()));
+    let log = per_request.clone();
+    let runner = runner.with_call_hook(Arc::new(move |_, usage| log.lock().unwrap().push(usage.clone())));
+    let req = NativeRequest {
+        system, prompt, mcp_config: mcp_bridge::mcp_config(std::path::Path::new("aether-tui"), &label, &token),
+        max_turns, wall_clock: Duration::from_secs(900), model: None, effort: None,
+    };
+    let cancel = AtomicBool::new(false);
+    let began = Instant::now();
+    let result = runner.run_native(&req, &cancel, &|_| {});
+    let elapsed = began.elapsed();
+    stop.store(true, Ordering::SeqCst);
+    let _ = thread.join();
+    let usages = per_request.lock().unwrap().clone();
+    (result, elapsed, usages)
+}
+
+#[test]
+#[ignore = "live: one native tool call against the user's local server (AETHER_LOCAL_URL, AETHER_LOCAL_MODEL)"]
+fn local_native_runner_calls_one_tool_over_the_bridge() {
+    let tools = vec![json!({"name":"get_secret_word","description":"Returns the secret word. Takes no arguments.","inputSchema":{"type":"object","properties":{}}})];
+    let host = Arc::new(LiveHost { tools, reply: "MANZANA", calls: Mutex::new(Vec::new()) });
+    let (result, elapsed, usages) = live_local_run(live_local_runner(), &host,
+        "Eres una prueba. Usa las herramientas cuando te lo pidan.", "Llama a la herramienta get_secret_word y responde solo con la palabra que devuelve.", 6);
+    let calls = host.calls.lock().unwrap().clone();
+    println!("took {elapsed:?}, requests = {}, per-request usage = {:?}", usages.len(), usages.iter().map(|u| (u.input, u.output)).collect::<Vec<_>>());
+    println!("tool calls through the bridge = {calls:?}");
+    let answer = result.unwrap_or_else(|e| panic!("{} {}", e.code, e.message));
+    println!("model = {}, answer = {:?}, total usage = {:?}", answer.model, answer.text, answer.usage.as_ref().map(|u| (u.input, u.output)));
+    assert_eq!(calls.len(), 1, "exactly one call: {calls:?}");
+    assert_eq!(calls[0].0, "get_secret_word");
+    assert!(answer.text.contains("MANZANA"), "{:?}", answer.text);
+}
+
+#[test]
+#[ignore = "live: measures AETHER's native prompt on the user's local server (AETHER_LOCAL_URL, AETHER_LOCAL_MODEL)"]
+fn local_reports_how_many_prompt_tokens_aethers_native_rules_take() {
+    let system = format!("{}\n{}", crate::assistant::INFERENCE_MARKER, crate::aether::native_tools::turn_rules());
+    let tools = crate::aether::native_tools::tools_for(false, "");
+    let host = Arc::new(LiveHost { tools: tools.clone(), reply: "(sin datos)", calls: Mutex::new(Vec::new()) });
+    let runner = live_local_runner();
+    let prompt = "Responde únicamente con la palabra LISTO.";
+    let (converted, _) = runner.convert(&tools);
+    let sent = runner.body("measure", None, &system, &converted, &[json!({"role":"user","content":prompt})]).to_string();
+    let (result, elapsed, usages) = live_local_run(runner, &host, &system, prompt, 4);
+    let first = usages.first().and_then(|u| u.input);
+    println!("system bytes = {}, tools = {} ({} bytes as sent), first request body bytes = {}", system.len(), tools.len(), serde_json::to_string(&converted).unwrap().len(), sent.len());
+    println!("took {elapsed:?}, per-request usage = {:?}", usages.iter().map(|u| (u.input, u.output)).collect::<Vec<_>>());
+    match first {
+        Some(tokens) => println!("prompt_tokens (first request) = {tokens}; near or below the 4096 default (truncation suspected) = {}", tokens <= 4096 + 64),
+        None => println!("the server reported no prompt_tokens"),
+    }
+    match result {
+        Ok(answer) => println!("model = {}, answer = {:?}, tool calls = {:?}", answer.model, answer.text, host.calls.lock().unwrap()),
+        Err(e) => println!("run ended with {} {} (measurement above still stands)", e.code, e.message),
+    }
+}
+
+// ---- quirks on the native body ----
+
+use crate::assistant::registry::{register_for_test, MaxTokensField, Quirks};
+
+static CAP_ROW: crate::assistant::registry::EngineInfo = crate::assistant::registry::compat_engine!("testnativecap", "CapCloud", "https://api.capcloud.example/v1/chat/completions", "testnativecap-api-key", "TESTNATIVECAP_API_KEY", "AETHER_TESTNATIVECAP_MODEL"; quirks = Quirks { max_tokens_field: MaxTokensField::MaxTokens(1234), ..Quirks::DEFAULT });
+static CAP_COMPLETION_ROW: crate::assistant::registry::EngineInfo = crate::assistant::registry::compat_engine!("testnativecapc", "CapCloud", "https://api.capcloud.example/v1/chat/completions", "testnativecapc-api-key", "TESTNATIVECAPC_API_KEY", "AETHER_TESTNATIVECAPC_MODEL"; quirks = Quirks { max_tokens_field: MaxTokensField::MaxCompletionTokens(777), ..Quirks::DEFAULT });
+static NO_USAGE_ROW: crate::assistant::registry::EngineInfo = crate::assistant::registry::compat_engine!("testnativenousage", "NoUsageCloud", "https://api.nousage.example/v1/chat/completions", "testnativenousage-api-key", "TESTNATIVENOUSAGE_API_KEY", "AETHER_TESTNATIVENOUSAGE_MODEL"; quirks = Quirks { usage_in_streaming: false, ..Quirks::DEFAULT });
+static DEVELOPER_ROW: crate::assistant::registry::EngineInfo = crate::assistant::registry::compat_engine!("testnativedev", "DevCloud", "https://api.devcloud.example/v1/chat/completions", "testnativedev-api-key", "TESTNATIVEDEV_API_KEY", "AETHER_TESTNATIVEDEV_MODEL"; quirks = Quirks { developer_role: true, ..Quirks::DEFAULT });
+
+fn quirky(row: &'static crate::assistant::registry::EngineInfo, body: String) -> Run {
+    register_for_test(row);
+    run(Wire::Compat(row.id), vec![ok(body)], setup())
+}
+
+fn sorted_keys(body: &Value) -> Vec<&str> {
+    let mut keys: Vec<_> = body.as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    keys
+}
+
+#[test]
+fn the_default_compat_row_sends_exactly_the_plain_native_key_set_and_the_system_role() {
+    let wire = keyed_wire();
+    let r = run(wire, vec![ok(says(wire, "Listo.", 1, 1))], setup());
+    assert_eq!(sorted_keys(&r.requests[0]), ["messages", "model", "stream", "stream_options", "tools"]);
+    assert_eq!(r.requests[0]["messages"][0], json!({"role":"system","content":"SYSTEM"}));
+}
+
+#[test]
+fn a_max_tokens_row_sends_max_tokens_with_its_value_on_the_native_path() {
+    let r = quirky(&CAP_ROW, says(Wire::Compat("testnativecap"), "Listo.", 1, 1));
+    assert_eq!(r.result.as_ref().unwrap().text, "Listo.");
+    assert_eq!(r.requests[0]["max_tokens"], json!(1234));
+    assert!(r.requests[0].get("max_completion_tokens").is_none());
+}
+
+#[test]
+fn a_max_completion_tokens_row_sends_max_completion_tokens_with_its_value_on_the_native_path() {
+    let r = quirky(&CAP_COMPLETION_ROW, says(Wire::Compat("testnativecapc"), "Listo.", 1, 1));
+    assert_eq!(r.result.as_ref().unwrap().text, "Listo.");
+    assert_eq!(r.requests[0]["max_completion_tokens"], json!(777));
+    assert!(r.requests[0].get("max_tokens").is_none());
+}
+
+#[test]
+fn a_row_without_usage_in_streaming_omits_stream_options_and_answers_with_no_usage_natively() {
+    let reply = chunk(json!({"role":"assistant","content":"Listo."}), Value::Null) + &chunk(json!({}), json!("stop")) + "data: [DONE]\r\n\r\n";
+    let r = quirky(&NO_USAGE_ROW, reply);
+    let answer = r.result.as_ref().unwrap_or_else(|e| panic!("{} {}", e.code, e.message));
+    assert_eq!(sorted_keys(&r.requests[0]), ["messages", "model", "stream", "tools"]);
+    assert_eq!(answer.text, "Listo.");
+    let usage = answer.usage.expect("usage record");
+    assert_eq!((usage.input, usage.output), (None, None), "unreported usage is unknown, never 0");
+}
+
+#[test]
+fn a_developer_role_row_sends_the_system_prompt_as_developer() {
+    let r = quirky(&DEVELOPER_ROW, says(Wire::Compat("testnativedev"), "Listo.", 1, 1));
+    assert_eq!(r.result.as_ref().unwrap().text, "Listo.");
+    assert_eq!(r.requests[0]["messages"][0], json!({"role":"developer","content":"SYSTEM"}));
+    assert_eq!(r.requests[0]["messages"][1], json!({"role":"user","content":"PROMPT"}));
 }

@@ -123,7 +123,7 @@ fn direct_api_configuration_checks_only_explicit_model_and_live_key_without_expo
             *key.lock().unwrap() = invalid_key.map(str::to_owned);
             let caps = a.engine_capabilities();
             let cap = caps.iter().find(|c| c.engine == engine.id()).unwrap();
-            assert_eq!((cap.ready, cap.reason), (Some(false), Some(engine.key_required())));
+            assert_eq!((cap.ready, cap.reason), (Some(false), Some(engine.key_required().unwrap())));
             let error = a.complete_engine("synthetic prompt", &AtomicBool::new(false), None).0.unwrap_err();
             assert_eq!(error.code, "no_key");
             assert!(!serde_json::to_string(&error).unwrap().contains("synthetic"));
@@ -205,7 +205,8 @@ fn an_answered_direct_api_call_adds_its_price_to_the_spend_of_its_key_and_no_oth
     let mut input = inputs(legacy.clone());
     let memory = Arc::new(Memory::open_in_memory().unwrap());
     input.memory = Some(memory.clone());
-    let apis = [(api::Engine::Anthropic, "claude-opus-5-5"), (api::Engine::OpenAi, "gpt-6.1-sol")]
+    let usage = input.spend.usage_log();
+    let apis = [(api::Engine::Anthropic, "claude-opus-5-5"), (api::Engine::OpenAi, "gpt-6.1-sol"), (api::Engine::Local, "qwen3:4b")]
         .map(|(engine, model)| (engine, Arc::new(Priced(engine, model)) as Arc<dyn assistant::Provider>));
     let b = Backend::new_with_apis(input, callbacks(), apis);
     let a = &b.assistant;
@@ -222,6 +223,10 @@ fn an_answered_direct_api_call_adds_its_price_to_the_spend_of_its_key_and_no_oth
         b.aether.say("synthetic private question").unwrap();
     }
     let spend = memory.api_spend(now());
+    // `local` answered too (usage counted below) and costs nothing: no spend row at all, not even a «sin precio» one.
+    assert!(spend.iter().all(|s| s.provider != "local"), "{spend:?}");
+    let local = usage.by_provider(0).into_iter().find(|row| row.provider == "local").expect("the local call is counted");
+    assert_eq!((local.model.as_str(), local.totals.calls, local.totals.usage.input), ("qwen3:4b", 1, Some(1000)));
     // 600 plain + 400 cached + 200 out: Opus 5.5 at 4 / 0.20 / 20, GPT-6.1 Sol at 2 / 0.10 / 10 dollars per million.
     assert_eq!(spend.iter().map(|s| (s.provider.as_str(), s.today_micro_usd, s.month_micro_usd, s.month_unpriced)).collect::<Vec<_>>(),
         [("anthropic-api", 6480, 6480, 0), ("openai-api", 3240, 3240, 0)]);

@@ -266,7 +266,7 @@ fn the_current_engine_is_the_default_and_keeping_it_writes_nothing() {
 }
 
 #[test]
-fn the_menu_lists_the_seven_engines_with_their_state() {
+fn the_menu_lists_the_eight_engines_with_their_state() {
     let fx = Fx::new();
     fx.install("claude");
     let m = memory();
@@ -281,12 +281,13 @@ fn the_menu_lists_the_seven_engines_with_their_state() {
     }
     provider::run(&m, &mut Spy(&mut p, &seen), &fx.env()).unwrap();
     let options = seen.borrow().clone();
-    assert_eq!(options.len(), 7);
+    assert_eq!(options.len(), 13);
     for (option, engine) in options.iter().zip(provider::ENGINES) { assert!(option.starts_with(engine), "{option}"); }
     assert!(options[1].contains("necesita login"), "{}", options[1]);
     assert!(options[3].contains("necesita clave"), "{}", options[3]);
     assert!(options[2].contains("falta la CLI"), "{}", options[2]);
     assert!(options[0].contains("recomendado"), "{}", options[0]);
+    assert!(options[7].starts_with("local") && options[7].contains("sin configurar") && !options[7].contains("clave"), "{}", options[7]);
     assert!(options[1].contains("○") && options[2].contains("·"), "{options:?}");
     let column = |o: &str| o.chars().position(|c| matches!(c, '✓' | '○' | '·')).unwrap();
     assert!(options.iter().all(|o| column(o) == column(&options[0])), "the badges line up: {options:?}");
@@ -857,4 +858,20 @@ fn on_unix_the_panel_guidance_names_the_system_key_store_not_the_windows_one() {
     let fx = Fx::new();
     let text = guidance(&fx.env());
     assert!(text.contains("almacén de claves del sistema") && !text.contains("Administrador de credenciales"), "{text}");
+}
+
+#[test]
+fn local_is_ready_with_a_model_in_the_environment_and_never_needs_a_key() {
+    let fx = Fx::new();
+    assert_eq!(provider::status("local", &fx.env()), provider::Status::NotConfigured, "no model yet");
+    fx.set_var("AETHER_LOCAL_MODEL", "qwen3:4b");
+    assert_eq!(provider::status("local", &fx.env()), provider::Status::Ready);
+    fx.set_var("AETHER_LOCAL_URL", "http://example.com/v1");
+    assert_eq!(provider::status("local", &fx.env()), provider::Status::NotConfigured, "a non-loopback address is refused");
+    fx.set_var("AETHER_LOCAL_URL", "http://localhost:11434/v1");
+    assert_eq!(provider::status("local", &fx.env()), provider::Status::Ready);
+    assert_eq!(provider::Status::NotConfigured.label(), "sin configurar");
+    let text = guidance(&fx.env());
+    assert!(text.contains("local: listo"), "{text}");
+    assert!(!text.contains("local: necesita clave"), "{text}");
 }

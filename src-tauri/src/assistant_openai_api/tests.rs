@@ -343,3 +343,9 @@ fn stalled_request_obeys_the_deadline() {
     assert_eq!(request.url(), "/v1/chat/completions");
     drop(request); // The caller has already returned, without waiting for a response.
 }
+
+#[test]
+fn a_402_still_reads_as_the_unusable_answer() {
+    assert_eq!(fail("payment_required").code, "invalid");
+    assert_eq!(fail("payment_required").message, fail("invalid").message);
+}

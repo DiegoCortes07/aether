@@ -32,7 +32,11 @@ pub(super) fn env_name(account: &str) -> &'static str {
     match account {
         "anthropic-api-key" => "ANTHROPIC_API_KEY",
         "openai-api-key" => "OPENAI_API_KEY",
-        _ => "DEEPSEEK_API_KEY",
+        // A compat engine's account names its own variable in the registry row.
+        other => crate::assistant::registry::ENGINES.iter()
+            .find(|row| row.compat.is_some_and(|c| matches!(c.key, crate::assistant::registry::CompatKey::Store { account, .. } if account == other)))
+            .and_then(|row| row.key_env)
+            .unwrap_or("DEEPSEEK_API_KEY"),
     }
 }
 

@@ -32,61 +32,71 @@ impl OpenAiApiProvider {
         (!key.is_empty() && key.bytes().all(|b| b.is_ascii_graphic())).then(|| key.to_owned())
     }
 
-    fn complete(&self, prompt: &str, stop: &AtomicBool, limits: &Limits, mut delta: Option<&mut dyn FnMut(&str)>) -> Result<ProviderReply, AssistantError> {
-        let started = Instant::now();
-        let check = || {
-            if stop.load(Ordering::SeqCst) { return Err(fail("cancelled")); }
-            let left = limits.timeout.saturating_sub(started.elapsed());
-            if left.is_zero() { Err(fail("timeout")) } else { Ok(left) }
-        };
-        check()?;
-        if prompt.len() > limits.input_bytes { return Err(fail("oversize")); }
-        let key = self.key().ok_or_else(|| fail("no_key"))?;
-        let mut body_json = json!({"model":self.model,"messages":[{"role":"user","content":prompt}],
-            "stream":true,"stream_options":{"include_usage":true},"max_completion_tokens":MAX_COMPLETION_TOKENS});
-        if let Some(effort) = self.effort.as_deref() {
-            body_json["reasoning_effort"] = json!(effort);
-        }
-        let body = body_json.to_string();
+    fn complete(&self, prompt: &str, stop: &AtomicBool, limits: &Limits, delta: Option<&mut dyn FnMut(&str)>) -> Result<ProviderReply, AssistantError> {
         #[cfg(not(test))]
-        let endpoint = ENDPOINT;
+        let endpoint = ENDPOINT.to_owned();
         #[cfg(test)]
         let endpoint = self.endpoint.clone();
-        let (cap, timeout, streaming) = (limits.output_bytes, limits.timeout, delta.is_some());
-        let (tx, rx) = mpsc::sync_channel(4);
-        check()?;
-        let abandoned = Arc::new(AtomicBool::new(false));
-        let _abandon_on_exit = AbandonOnExit(abandoned.clone());
-        std::thread::Builder::new().spawn(move || {
-            let result = (|| {
-                let left = timeout.saturating_sub(started.elapsed());
-                if left.is_zero() { return Err(fail("timeout")); }
-                let resp = post(endpoint.as_ref(), &key, &body, left, &abandoned)?;
-                consume(resp.into_reader(), cap, &abandoned, |text| {
-                    if streaming { tx.send(Update::Delta(text.to_owned())).map_err(|_| fail("cancelled"))?; }
-                    Ok(())
-                })
-            })();
-            let _ = tx.send(Update::Done(result)); // Receiver may have gone away on cancellation or deadline.
-        }).map_err(|_| fail("network"))?;
-        // Exiting marks this call abandoned and drops its receiver, but does not interrupt blocked I/O.
-        loop {
-            let wait = check()?.min(Duration::from_millis(50));
-            match rx.recv_timeout(wait) {
-                Ok(update) => {
-                    check()?;
-                    match update {
-                        Update::Delta(text) => if let Some(callback) = &mut delta { callback(&text); },
-                        Update::Done(result) => {
-                            let (response, usage) = result?;
-                            return Ok(ProviderReply { response, model: self.model.clone(),
-                                usage: Some(usage.with_elapsed(started.elapsed().as_millis() as u64)) });
-                        }
+        stream_complete(fail, endpoint, &self.model, prompt, stop, limits, delta, || {
+            let key = self.key().ok_or_else(|| fail("no_key"))?;
+            let mut body = json!({"model":self.model,"messages":[{"role":"user","content":prompt}],
+                "stream":true,"stream_options":{"include_usage":true},"max_completion_tokens":MAX_COMPLETION_TOKENS});
+            if let Some(effort) = self.effort.as_deref() {
+                body["reasoning_effort"] = json!(effort);
+            }
+            Ok((Some(key), body.to_string()))
+        })
+    }
+}
+
+/// One streamed Chat Completions request on a worker thread, shared by every OpenAI-compatible provider. `prepare` runs after the
+/// cancel/deadline/size checks and returns the key to send (none: no `Authorization` header) and the request body; `fail` is the
+/// provider's own fixed wording.
+pub(crate) fn stream_complete(fail: Fail, endpoint: String, model: &str, prompt: &str, stop: &AtomicBool, limits: &Limits,
+    mut delta: Option<&mut dyn FnMut(&str)>, prepare: impl FnOnce() -> Result<(Option<String>, String), AssistantError>) -> Result<ProviderReply, AssistantError> {
+    let started = Instant::now();
+    let check = || {
+        if stop.load(Ordering::SeqCst) { return Err(fail("cancelled")); }
+        let left = limits.timeout.saturating_sub(started.elapsed());
+        if left.is_zero() { Err(fail("timeout")) } else { Ok(left) }
+    };
+    check()?;
+    if prompt.len() > limits.input_bytes { return Err(fail("oversize")); }
+    let (key, body) = prepare()?;
+    let (cap, timeout, streaming) = (limits.output_bytes, limits.timeout, delta.is_some());
+    let (tx, rx) = mpsc::sync_channel(4);
+    check()?;
+    let abandoned = Arc::new(AtomicBool::new(false));
+    let _abandon_on_exit = AbandonOnExit(abandoned.clone());
+    std::thread::Builder::new().spawn(move || {
+        let result = (|| {
+            let left = timeout.saturating_sub(started.elapsed());
+            if left.is_zero() { return Err(fail("timeout")); }
+            let resp = post_with(endpoint.as_ref(), key.as_deref(), &body, left, &abandoned, fail)?;
+            consume_with(resp.into_reader(), cap, &abandoned, fail, |text| {
+                if streaming { tx.send(Update::Delta(text.to_owned())).map_err(|_| fail("cancelled"))?; }
+                Ok(())
+            })
+        })();
+        let _ = tx.send(Update::Done(result)); // Receiver may have gone away on cancellation or deadline.
+    }).map_err(|_| fail("network"))?;
+    // Exiting marks this call abandoned and drops its receiver, but does not interrupt blocked I/O.
+    loop {
+        let wait = check()?.min(Duration::from_millis(50));
+        match rx.recv_timeout(wait) {
+            Ok(update) => {
+                check()?;
+                match update {
+                    Update::Delta(text) => if let Some(callback) = &mut delta { callback(&text); },
+                    Update::Done(result) => {
+                        let (response, usage) = result?;
+                        return Ok(ProviderReply { response, model: model.to_owned(),
+                            usage: Some(usage.with_elapsed(started.elapsed().as_millis() as u64)) });
                     }
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(fail("network")),
             }
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(fail("network")),
         }
     }
 }
@@ -129,10 +139,14 @@ impl Drop for AbandonOnExit {
     fn drop(&mut self) { self.0.store(true, Ordering::SeqCst); }
 }
 
+/// A provider's fixed wording for a failure code.
+pub(crate) type Fail = fn(&'static str) -> AssistantError;
 type Answer = (String, Usage);
 enum Update { Delta(String), Done(Result<Answer, AssistantError>) }
 
 pub(crate) fn fail(code: &'static str) -> AssistantError {
+    // OpenAI itself answers a missing credit with 429; a 402 keeps reading as the unusable answer it always was.
+    let code = if code == "payment_required" { "invalid" } else { code };
     AssistantError::new(code, match code {
         "cancelled" => "Cancelado",
         "no_key" => "No hay una clave para la API de OpenAI",
@@ -159,15 +173,21 @@ fn io_code(err: &io::Error) -> &'static str {
     }
 }
 
-fn check_abandoned(abandoned: &AtomicBool) -> Result<(), AssistantError> {
+fn check_abandoned(abandoned: &AtomicBool, fail: Fail) -> Result<(), AssistantError> {
     if abandoned.load(Ordering::SeqCst) { Err(fail("cancelled")) } else { Ok(()) }
 }
 
 pub(crate) fn post(endpoint: &str, key: &str, body: &str, timeout: Duration, abandoned: &AtomicBool) -> Result<ureq::Response, AssistantError> {
+    post_with(endpoint, Some(key), body, timeout, abandoned, fail)
+}
+
+/// `post` for any OpenAI-compatible server: no `key` sends no `Authorization` header at all, and `fail` words the errors.
+pub(crate) fn post_with(endpoint: &str, key: Option<&str>, body: &str, timeout: Duration, abandoned: &AtomicBool, fail: Fail) -> Result<ureq::Response, AssistantError> {
     let agent = ureq::AgentBuilder::new().redirects(0).timeout_connect(timeout).timeout(timeout).build();
-    let request = agent.post(endpoint).set("Authorization", &format!("Bearer {key}"))
-        .set("Content-Type", "application/json").set("Accept", "text/event-stream");
-    check_abandoned(abandoned)?;
+    let mut request = agent.post(endpoint);
+    if let Some(key) = key { request = request.set("Authorization", &format!("Bearer {key}")); }
+    let request = request.set("Content-Type", "application/json").set("Accept", "text/event-stream");
+    check_abandoned(abandoned, fail)?;
     let sent = request.send_string(body);
     let (status, refused) = match sent {
         Ok(resp) if resp.status() == 200 => return Ok(resp),
@@ -194,6 +214,7 @@ pub(crate) fn post(endpoint: &str, key: &str, body: &str, timeout: Duration, aba
         401 | 403 => "unauthorized",
         429 if reason == "insufficient_quota" => "no_balance",
         429 => "rate_limited",
+        402 => "payment_required",
         404 => "no_model",
         400 if reason == "model_not_found" => "no_model",
         400 => "rejected",
@@ -202,12 +223,12 @@ pub(crate) fn post(endpoint: &str, key: &str, body: &str, timeout: Duration, aba
     }))
 }
 
-fn read_line(reader: &mut impl BufRead, line: &mut Vec<u8>, bound: usize, abandoned: &AtomicBool) -> Result<(), AssistantError> {
+fn read_line(reader: &mut impl BufRead, line: &mut Vec<u8>, bound: usize, abandoned: &AtomicBool, fail: Fail) -> Result<(), AssistantError> {
     line.clear();
     loop {
-        check_abandoned(abandoned)?;
+        check_abandoned(abandoned, fail)?;
         let available = reader.fill_buf();
-        check_abandoned(abandoned)?;
+        check_abandoned(abandoned, fail)?;
         let available = available.map_err(|e| fail(io_code(&e)))?;
         if available.is_empty() { return Ok(()); }
         let end = available.iter().position(|&b| b == b'\n');
@@ -219,7 +240,12 @@ fn read_line(reader: &mut impl BufRead, line: &mut Vec<u8>, bound: usize, abando
     }
 }
 
-fn consume(reader: impl Read, cap: usize, abandoned: &AtomicBool, mut emit: impl FnMut(&str) -> Result<(), AssistantError>) -> Result<Answer, AssistantError> {
+#[cfg(test)]
+fn consume(reader: impl Read, cap: usize, abandoned: &AtomicBool, emit: impl FnMut(&str) -> Result<(), AssistantError>) -> Result<Answer, AssistantError> {
+    consume_with(reader, cap, abandoned, fail, emit)
+}
+
+fn consume_with(reader: impl Read, cap: usize, abandoned: &AtomicBool, fail: Fail, mut emit: impl FnMut(&str) -> Result<(), AssistantError>) -> Result<Answer, AssistantError> {
     // Include SSE/JSON overhead without letting comments, long lines or multi-line frames bypass the budget.
     let mut wire_left = cap.saturating_mul(32).saturating_add(64 * 1024);
     let frame_cap = cap.saturating_mul(8).saturating_add(64 * 1024);
@@ -228,7 +254,7 @@ fn consume(reader: impl Read, cap: usize, abandoned: &AtomicBool, mut emit: impl
     let (mut stopped, mut terminal, mut usage) = (false, false, Usage::default());
     let invalid = || fail("invalid");
     loop {
-        read_line(&mut reader, &mut line, wire_left.min(frame_cap), abandoned)?;
+        read_line(&mut reader, &mut line, wire_left.min(frame_cap), abandoned, fail)?;
         if line.is_empty() {
             // This is the end of the HTTP response body, not necessarily the end of the connection.
             return if terminal { Ok((text, usage)) } else { Err(fail("truncated")) };
@@ -290,7 +316,7 @@ fn consume(reader: impl Read, cap: usize, abandoned: &AtomicBool, mut emit: impl
             let content = delta["content"].as_str().ok_or_else(invalid)?;
             if content.len() > cap.saturating_sub(text.len()) { return Err(fail("oversize")); }
             if !content.is_empty() {
-                check_abandoned(abandoned)?;
+                check_abandoned(abandoned, fail)?;
                 text.push_str(content);
                 emit(content)?;
             }

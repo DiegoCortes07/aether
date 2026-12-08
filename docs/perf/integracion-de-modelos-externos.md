@@ -204,11 +204,12 @@ modo plan.
   independiente. **Coordinación:** `native_turn.rs` lo está cambiando la otra misión. Esta fase debe esperar a que se integre, o
   limitarse a los archivos que esa misión no toca.
 
-#### Estado de la fase 0 (2026-12-07)
+#### Estado de la fase 0 (2026-12-08)
 
 Primer corte hecho en `src-tauri/src/assistant/registry.rs`: una fila `EngineInfo` por motor (`auto`, `claude`, `openai`,
 `deepseek`, `agy`, `anthropic-api`, `openai-api`) con su tipo, etiqueta, catálogo de modelos, lista de precios, variable de clave,
-alias de `/key`, motor de API, identidad visual, marca de gasto y nota de transporte. Ya leen de ella:
+alias de `/key`, motor de API, identidad visual, marca de gasto, nota de transporte, si tiene turno nativo (`native`), si el host
+cuenta sus llamadas (`counts_calls`) y si usa el límite de entrada grande (`large_context`). Ya leen de ella:
 
 | Sitio | Qué dejó de listar a mano |
 | --- | --- |
@@ -219,25 +220,85 @@ alias de `/key`, motor de API, identidad visual, marca de gasto y nota de transp
 | `persistence.rs` (`EngineSettings::is_valid`) | Los motores que se pueden guardar |
 | `assistant/engine.rs` (`turn_effort`) | El esfuerzo bajo de Haiku, por catálogo Claude |
 | `tui/quota.rs`, `tui/chat/usage_card.rs`, `tui/provider.rs`, `tui/keys.rs` | Filas de gasto y su marca, etiquetas e identidad, nota de transporte, alias de `/key` |
+| `aether/native_turn.rs` (`calls_budget`, `engine_label`, `native_covers`, el contador de uso de las CLI por `kind == Cli`) | Qué motores tienen turno nativo, cuáles cuentan llamadas y cuáles se miden por turno |
+| `assistant/engine.rs` (`limits_for`) | Los motores con límite de entrada de 256 KiB (las API directas, solo si están configuradas) |
+| `tui/chat/panel.rs` (`choose_provider`) | Los nombres que acepta `/provider` |
+| `tui/commands.rs` (`PROVIDER_USAGE`, `API_HELP`) | Siguen como texto fijo, con un orden distinto al del registro. Una prueba fija su texto y comprueba que nombra cada motor |
 
 Las pruebas de fijación de `assistant/registry/tests.rs`, `turn_effort_pins` y los módulos `registry_pins` de `usage_card.rs`,
 `tui/provider.rs` y `tui/keys.rs` usan valores escritos a mano, copiados del código anterior. Pasan con el código nuevo. El agente que las escribió informó que
 también pasaban con el anterior; esa ejecución no se repitió de forma independiente.
 El orden de las filas de gasto se fija con una prueba de comportamiento en `tui/quota/tests.rs`.
 
-**Pendiente, a propósito.** Estos sitios siguen con listas propias, porque los cambia la rama
-`aether/nativo-por-defecto-y-agy-nativo-5813ce` o porque migrarlos cambiaría lo que se ve:
+**Pendiente, a propósito.** Estos sitios siguen con código o listas propias porque son comportamiento (construir un proveedor,
+la topología de respaldo), no son motores o migrarlos cambiaría lo que se ve:
 
 | Sitio | Motivo |
 | --- | --- |
-| `aether/native_turn.rs` (`engine_label`, `native_engine`, el `matches!` de motores CLI) | La otra rama añade `agy` en esas mismas líneas. Tras su integración, sumar un campo `native` al registro |
-| `aether/eval_live.rs:437` (`NATIVE_EVAL_ENGINES`) | La otra rama la cambia a `[&str; 5]` con `agy` |
-| `assistant/engine.rs` (`table`, `auto_chain`, `provider_for`, `limits_for`, `order`, brazos de error) | Construyen proveedores y la topología de respaldo. `limits_for` depende además de la API directa configurada. Es la siguiente unidad, después de integrar la otra rama |
-| `aether.rs:653` y `:975`, `tui/chat/panel.rs:1360`, `tui/commands.rs:56-57` | Zonas o archivos que edita la otra rama |
+| `aether/native_turn.rs` (`native_engine`: qué runner se construye) | Construye el runner de cada motor (`detect()`, disponibilidad, `provider_for`). Un motor nuevo añade su brazo aquí |
+| `assistant/engine.rs` (`table`, `auto_chain`, `provider_for`, `order`, brazos de error) | Construyen proveedores y fijan la topología de respaldo; no son listas de ids puras |
+| `aether/eval_live.rs` (`NATIVE_EVAL_ENGINES` y los proveedores de la evaluación en vivo) | Arnés de evaluación en vivo: excluye `openai-api` a propósito y construye proveedores reales |
+| `aether.rs` (~656 y ~978) | Mapean el enum `Agent` (incluye `codex` y `opencode`, que no son motores) a ids de fuente y nombres visibles |
 | `tui/chat/usage_card.rs` (`estimate_cost` y sus tarifas) | Tiene una segunda tabla de precios que no coincide con `pricing.rs`. Unificarlas cambiaría las cifras mostradas, así que es una decisión del dueño |
 | `tui/chat/usage_card.rs` (`detect_provider_key`), `assistant/actions/launch.rs:15`, `assistant/native_api.rs` (`Wire::engine`) | Mezclan claves que no son motores (`codex`, `opencode`) o asignan programas a motores |
 
 ### Fase 1. Motores de API compatibles (OpenAI / Anthropic) y locales
+
+#### Estado de la fase 1 (2026-12-08)
+
+Primer motor hecho: `local`, con cualquier servidor compatible con OpenAI en el propio PC y Ollama por defecto. Guía en
+[`docs/aether-local-engine.md`](../aether-local-engine.md).
+
+- **Dirección:** `AETHER_LOCAL_URL` solo admite loopback por `http`. `localhost` se traduce a `127.0.0.1` sin consultar DNS.
+- **Sin clave:** no se envía ninguna clave.
+- **Modelo:** libre con `/model`.
+- **Uso explícito:** solo se usa si se elige, y nunca cae a un motor en la nube.
+- **Privacidad:** no se guardan transcripciones y no hay fila de gasto.
+- **Herramientas:** el modelo usa las de AETHER por el puente MCP, y todas pasan por `dispatch_call`.
+
+Prueba real en un portátil con RTX 3050 Ti de 4 GB y `qwen3:4b`:
+
+- **Contexto:** el prompt nativo de AETHER ocupa unos 16 600 tokens, así que Ollama necesita `OLLAMA_CONTEXT_LENGTH` de 20 000 o más (por defecto usa 4096 y recorta en silencio).
+- **Lentitud:** con 32 768 de contexto, un turno trivial tarda unos dos minutos.
+- **Herramientas:** el modelo pequeño no siempre llama a la herramienta.
+
+**Proveedor genérico (2026-12-08).** Las API compatibles con OpenAI son ahora filas del registro (`Compat` en
+`assistant/registry.rs`, `assistant_compat.rs`). `local` usa ese mismo proveedor, sin cambiar su comportamiento. **OpenRouter** es
+la primera fila remota: una línea `compat_engine!`, con la dirección fija `https://openrouter.ai/api/v1/chat/completions` (comprobada
+en su referencia oficial), la clave por `/key openrouter` u `OPENROUTER_API_KEY` y el modelo libre.
+
+- Las pruebas usan un servidor falso. La prueba real existe pero está marcada `#[ignore]` y no se ejecutó, porque no hay clave.
+- El gasto todavía no se estima, aunque OpenRouter informa `usage.cost`.
+- Cómo añadir otra API compatible: sección «Adding another compatible API» de `docs/aether-providers.md`.
+
+**Manías y más filas (2026-12-08).** Cada fila compatible puede declarar `Quirks`, inspiradas en el `compat` de pi-ai: el campo de
+tokens máximos, si se envía el uso en el streaming y si acepta el rol `developer`. El valor por defecto es el comportamiento
+anterior. Hay cuatro filas nuevas, con la dirección comprobada en la documentación oficial de cada proveedor:
+
+- `groq`: `https://api.groq.com/openai/v1/chat/completions`.
+- `kimi`: `https://api.moonshot.ai/v1/chat/completions`, también con `/key moonshot`.
+- `zai`: `https://api.z.ai/api/paas/v4/chat/completions`.
+- `gemini`: `https://generativelanguage.googleapis.com/v1beta/openai/chat/completions`.
+
+Kimi Code y el *coding plan* de Z.ai son productos aparte, con direcciones y claves propias, y no están en el registro.
+
+**Coordinación con otras ramas (2026-12-08).**
+
+- `aether/modelos-auto-y-panel-agentes-92de9e` (descubrimiento de modelos desde las CLI y archivos de caché) cambia
+  `assistant/models.rs`, igual que esta rama:
+  - Su `Catalogue` no tiene `Free`. Al integrar las dos ramas, debe añadir `Free => &[]` en `seed` y en `source_of`, y mantener
+    `is_free` y `has_models` de esta rama.
+  - Su descubrimiento no consulta APIs por HTTP. Para que las filas compatibles muestren sus modelos reales falta una fuente
+    `GET {base}/models` por fila (con su clave). Esa fuente reutilizaría su copia guardada, su refresco en segundo plano y su
+    última lista conocida, sin abrir la red al mostrar el selector.
+- `aether/arreglar-la-cadena-de-proveedores-y-el-611e43` es una instantánea en pausa sobre un `main` antiguo. Toca `engine.rs`,
+  `assistant_openai_api.rs`, `panel.rs` y `keys.rs`. Hay que rehacerla sobre el registro, no fusionarla tal cual.
+
+Pendiente:
+
+- Filas compatibles con Anthropic (MiniMax, o la vía Anthropic de OpenRouter), que el proveedor genérico todavía no admite.
+- El descubrimiento de modelos por HTTP.
+- El gasto a partir de `usage.cost` de OpenRouter.
 
 **Objetivo:** uno o dos ids nuevos (por ejemplo `compat-openai` y `compat-anthropic`), cada uno con preajustes de una **lista
 cerrada**, más un preajuste local restringido a loopback.

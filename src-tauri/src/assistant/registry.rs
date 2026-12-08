@@ -24,8 +24,6 @@ pub(crate) enum Kind {
 pub(crate) struct EngineInfo {
     /// The name `/provider` takes and the settings store.
     pub id: &'static str,
-    /// Read by no production site yet: the engine wiring that will (`engine.rs`) waits for the native-default branch.
-    #[allow(dead_code)]
     pub kind: Kind,
     /// What the usage card and the quota panel call it.
     pub label: &'static str,
@@ -45,22 +43,123 @@ pub(crate) struct EngineInfo {
     pub spend_brand: &'static str,
     /// What the provider picker says before the row's state.
     pub transport: &'static str,
+    /// Whether a turn can be answered natively over the MCP bridge (its runner is built in `native_turn.rs`).
+    pub native: bool,
+    /// Whether the host counts the native turn's tool calls (one per `tools/call`): the runner stops the CLI past a budget of them.
+    pub counts_calls: bool,
+    /// Whether it serves a large-context model, so its input limit is raised whatever the configured one.
+    pub large_context: bool,
+    /// Set for an OpenAI-compatible Chat Completions API (`assistant_compat`): everything its provider needs beyond the fields above.
+    pub compat: Option<Compat>,
+}
+
+/// Where a compat engine sends its requests.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Endpoint {
+    /// The full `https://…/chat/completions` URL, a constant of the row: the only host its key is ever sent to.
+    Fixed(&'static str),
+    /// A server on the user's own machine, chosen by `url_env` (`default` when unset) and refused unless it is loopback (`refused` says so).
+    Loopback { url_env: &'static str, default: &'static str, refused: &'static str },
+}
+
+/// How a compat engine is authorised.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CompatKey {
+    /// Keyless: no `Authorization` header is ever sent, there is no key store and no `/key` target.
+    None,
+    /// A key in the credential store `account` (then the row's `key_env`); `missing` is what its absence says and `audit` the `action_kind` of `/key`.
+    Store { account: &'static str, missing: &'static str, audit: &'static str },
+}
+
+/// What a compat engine needs besides its row: the endpoint, the key, the model variable and its fixed wording.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Compat {
+    pub endpoint: Endpoint,
+    pub key: CompatKey,
+    /// The environment variable that names its model (free text, also set with `/model`).
+    pub model_env: &'static str,
+    /// What a missing model says.
+    pub no_model: &'static str,
+    /// The fixed Spanish sentence of each failure code; never carries the server's words.
+    pub fail: crate::assistant_openai_api::Fail,
+    /// How the row differs from the plain request; `Quirks::DEFAULT` is what every row did before quirks existed.
+    pub quirks: Quirks,
+}
+
+/// Which token-cap field a compat row sends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MaxTokensField {
+    /// No cap: the server decides.
+    None,
+    /// `max_tokens` with this value.
+    MaxTokens(u32),
+    /// `max_completion_tokens` with this value.
+    MaxCompletionTokens(u32),
+}
+
+/// The few ways OpenAI-compatible APIs differ in a request (the idea, and the names, come from pi-ai's `compat`). The default is
+/// the plain request; set only what a provider's documentation requires. The stream parser already ignores any
+/// `reasoning`/`reasoning_content` delta, so no thinking quirk exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Quirks {
+    pub max_tokens_field: MaxTokensField,
+    /// Whether the API accepts `stream_options.include_usage`; when false the field is omitted and the reply carries no usage.
+    pub usage_in_streaming: bool,
+    /// Whether the system prompt goes in role `developer` instead of `system` (native turns only: a plain turn has no system message).
+    pub developer_role: bool,
+}
+
+impl Quirks {
+    pub(crate) const DEFAULT: Quirks = Quirks { max_tokens_field: MaxTokensField::None, usage_in_streaming: true, developer_role: false };
 }
 
 const CLI_SESSION: &str = "sesión CLI · ";
 const API_BILLED: &str = "cobro por clave API · ";
+const LOCAL_SERVER: &str = "servidor local · sin clave · ";
 
 const fn row(id: &'static str, kind: Kind, label: &'static str, models: Catalogue) -> EngineInfo {
-    EngineInfo { id, kind, label, models, prices: PriceList::None, key_env: None, key_aliases: &[], api: None, identity: id, spend_brand: id, transport: "" }
+    EngineInfo { id, kind, label, models, prices: PriceList::None, key_env: None, key_aliases: &[], api: None, identity: id, spend_brand: id, transport: "", native: false, counts_calls: false, large_context: false, compat: None }
 }
 
+/// The row of a compat engine: `compat` and what follows from it (its key variable, label and billing text).
+pub(crate) const fn compat_row(id: &'static str, label: &'static str, key_env: &'static str, compat: Compat) -> EngineInfo {
+    EngineInfo { key_env: Some(key_env), api: Some(api::Engine::Compat(id)), transport: API_BILLED, native: true, compat: Some(compat), ..row(id, Kind::Api, label, Catalogue::Free) }
+}
+
+/// A keyed OpenAI-compatible API on a fixed https endpoint: one row is one call of this macro (id, label, full chat-completions
+/// URL, credential-store account, key variable, model variable), plus an optional `; quirks = Quirks { … }`. `/key <id>` stores the key; the texts name the label.
+macro_rules! compat_engine {
+    ($id:literal, $label:literal, $endpoint:literal, $account:literal, $env:literal, $model_env:literal) => {
+        $crate::assistant::registry::compat_engine!($id, $label, $endpoint, $account, $env, $model_env; quirks = $crate::assistant::registry::Quirks::DEFAULT)
+    };
+    ($id:literal, $label:literal, $endpoint:literal, $account:literal, $env:literal, $model_env:literal; quirks = $quirks:expr) => {
+        $crate::assistant::registry::EngineInfo {
+            key_aliases: &[$id],
+            ..$crate::assistant::registry::compat_row($id, $label, $env, $crate::assistant::registry::Compat {
+                endpoint: $crate::assistant::registry::Endpoint::Fixed($endpoint),
+                key: $crate::assistant::registry::CompatKey::Store {
+                    account: $account,
+                    missing: concat!("Sin API key de ", $label, ". Usa /key ", $id, " o /setup."),
+                    audit: concat!($id, "_key"),
+                },
+                model_env: $model_env,
+                no_model: concat!("Configura el modelo de ", $label, " con /model <nombre> o ", $model_env, "."),
+                fail: |code| $crate::assistant_compat::fail($label, $id, code),
+                quirks: $quirks,
+            })
+        }
+    };
+}
+#[cfg_attr(not(test), allow(unused_imports))]
+pub(crate) use compat_engine;
+
 /// In the order `/setup` lists them.
-const ROWS: [EngineInfo; 7] = [
+const ROWS: [EngineInfo; 13] = [
     row("auto", Kind::Auto, "auto", Catalogue::None),
-    EngineInfo { transport: CLI_SESSION, ..row("claude", Kind::Cli, "Claude", Catalogue::Claude) },
-    EngineInfo { transport: CLI_SESSION, ..row("openai", Kind::Cli, "Codex", Catalogue::Codex) },
-    EngineInfo { key_env: Some("DEEPSEEK_API_KEY"), key_aliases: &["deepseek"], ..row("deepseek", Kind::Api, "DeepSeek", Catalogue::Deepseek) },
-    row("agy", Kind::Cli, "AGY", Catalogue::Agy),
+    EngineInfo { transport: CLI_SESSION, native: true, large_context: true, ..row("claude", Kind::Cli, "Claude", Catalogue::Claude) },
+    EngineInfo { transport: CLI_SESSION, native: true, counts_calls: true, large_context: true, ..row("openai", Kind::Cli, "Codex", Catalogue::Codex) },
+    EngineInfo { key_env: Some("DEEPSEEK_API_KEY"), key_aliases: &["deepseek"], native: true, large_context: true, ..row("deepseek", Kind::Api, "DeepSeek", Catalogue::Deepseek) },
+    EngineInfo { native: true, counts_calls: true, large_context: true, ..row("agy", Kind::Cli, "AGY", Catalogue::Agy) },
     EngineInfo {
         prices: PriceList::Anthropic,
         key_env: Some("ANTHROPIC_API_KEY"),
@@ -69,6 +168,7 @@ const ROWS: [EngineInfo; 7] = [
         identity: "claude",
         spend_brand: "claude",
         transport: API_BILLED,
+        native: true,
         ..row("anthropic-api", Kind::Api, "Anthropic API", Catalogue::Claude)
     },
     EngineInfo {
@@ -79,8 +179,35 @@ const ROWS: [EngineInfo; 7] = [
         identity: "openai",
         spend_brand: "codex",
         transport: API_BILLED,
+        native: true,
         ..row("openai-api", Kind::Api, "OpenAI API", Catalogue::OpenAiApi)
     },
+    // Keyless and unpriced; small context windows keep the default input budget (`large_context: false`). Never `auto`, never a fallback.
+    EngineInfo {
+        api: Some(api::Engine::Compat("local")),
+        transport: LOCAL_SERVER,
+        native: true,
+        compat: Some(Compat {
+            endpoint: Endpoint::Loopback { url_env: crate::assistant_local::URL_ENV, default: crate::assistant_local::DEFAULT_BASE, refused: crate::assistant_local::BAD_URL },
+            key: CompatKey::None,
+            model_env: crate::assistant_local::MODEL_ENV,
+            no_model: crate::assistant_local::NO_MODEL,
+            fail: crate::assistant_local::fail,
+            quirks: Quirks::DEFAULT,
+        }),
+        ..row("local", Kind::Api, "Local", Catalogue::Free)
+    },
+    // OpenAI-compatible, keyed, unpriced, free-text model; explicit only, never `auto`. Adding the next one is one more line like this.
+    compat_engine!("openrouter", "OpenRouter", "https://openrouter.ai/api/v1/chat/completions", "openrouter-api-key", "OPENROUTER_API_KEY", "AETHER_OPENROUTER_MODEL"),
+    // Groq: https://console.groq.com/docs/openai. Default quirks; NO VERIFICADO: whether it accepts stream_options (the cap is max_completion_tokens, not sent).
+    compat_engine!("groq", "Groq", "https://api.groq.com/openai/v1/chat/completions", "groq-api-key", "GROQ_API_KEY", "AETHER_GROQ_MODEL"),
+    // Kimi, the Moonshot platform (not Kimi Code, a separate product on api.kimi.com/coding/v1): https://platform.kimi.ai/docs/api/chat. Key variable MOONSHOT_API_KEY.
+    EngineInfo { key_aliases: &["kimi", "moonshot"], ..compat_engine!("kimi", "Kimi", "https://api.moonshot.ai/v1/chat/completions", "kimi-api-key", "MOONSHOT_API_KEY", "AETHER_KIMI_MODEL") },
+    // Z.ai general API (not the coding plan endpoint /api/coding/paas/v4): https://docs.z.ai/api-reference/llm/chat-completion. NO VERIFICADO: stream_options, and the key variable name (ZAI_API_KEY comes from pi-ai).
+    compat_engine!("zai", "Z.ai", "https://api.z.ai/api/paas/v4/chat/completions", "zai-api-key", "ZAI_API_KEY", "AETHER_ZAI_MODEL"),
+    // Gemini OpenAI-compatible endpoint: https://ai.google.dev/gemini-api/docs/openai. NO VERIFICADO: the token-cap field and the developer role (neither is sent).
+    // Its own identity: the theme paints "gemini" as AGY (Antigravity), which this API row is not.
+    EngineInfo { identity: "gemini-api", spend_brand: "gemini-api", ..compat_engine!("gemini", "Gemini", "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", "gemini-api-key", "GEMINI_API_KEY", "AETHER_GEMINI_MODEL") },
 ];
 
 pub(crate) static ENGINES: [EngineInfo; ROWS.len()] = ROWS;
@@ -96,9 +223,43 @@ pub(crate) const IDS: [&str; ROWS.len()] = {
     ids
 };
 
+/// How many rows are a direct API engine (`api` set).
+pub(crate) const API_COUNT: usize = {
+    let (mut n, mut i) = (0, 0);
+    while i < ROWS.len() {
+        if ROWS[i].api.is_some() { n += 1; }
+        i += 1;
+    }
+    n
+};
+
+/// The direct API engines, in table order.
+pub(crate) const API_ENGINES: [api::Engine; API_COUNT] = {
+    let mut engines = [api::Engine::Anthropic; API_COUNT];
+    let (mut n, mut i) = (0, 0);
+    while i < ROWS.len() {
+        if let Some(engine) = ROWS[i].api { engines[n] = engine; n += 1; }
+        i += 1;
+    }
+    engines
+};
+
 /// The row of `id` (exact, case-sensitive); `None` for anything that is not an engine.
 pub(crate) fn get(id: &str) -> Option<&'static EngineInfo> {
-    ENGINES.iter().find(|e| e.id == id)
+    let row = ENGINES.iter().find(|e| e.id == id);
+    #[cfg(test)]
+    let row = row.or_else(|| EXTRA.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().find(|e| e.id == id));
+    row
+}
+
+/// Rows only a test knows (a synthetic keyed compat engine): found by `get`, never part of `ENGINES`.
+#[cfg(test)]
+static EXTRA: std::sync::Mutex<Vec<&'static EngineInfo>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(crate) fn register_for_test(row: &'static EngineInfo) {
+    let mut extra = EXTRA.lock().unwrap_or_else(|e| e.into_inner());
+    if !extra.iter().any(|e| e.id == row.id) { extra.push(row); }
 }
 
 #[cfg(test)]

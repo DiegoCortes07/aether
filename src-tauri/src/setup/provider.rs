@@ -4,7 +4,7 @@
 //! `set_engine_effort`, the very calls `/provider`, `/model` and `/effort` end in, so the validation and the audit row are theirs.
 use super::{ui, Ask, Env, Prompter};
 use crate::assistant::availability::{CLI_MISSING, NO_SESSION};
-use crate::assistant::{api, engine, models, registry};
+use crate::assistant::{api, engine, models, registry, Provider};
 use crate::deepseek_balance::{EnvFallback, KeyStore};
 use crate::persistence::{EngineSettings, Memory};
 use std::sync::Arc;
@@ -12,7 +12,7 @@ use std::sync::Arc;
 pub(crate) const ENGINES: [&str; registry::IDS.len()] = registry::IDS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Status { Ready, NeedsLogin, NeedsKey, Missing, NeedsSetup }
+pub(crate) enum Status { Ready, NeedsLogin, NeedsKey, Missing, NeedsSetup, NotConfigured }
 
 impl Status {
     pub(crate) fn label(self) -> &'static str {
@@ -22,6 +22,7 @@ impl Status {
             Self::NeedsKey => "necesita clave",
             Self::Missing => "falta la CLI",
             Self::NeedsSetup => "nada listo todavía",
+            Self::NotConfigured => "sin configurar",
         }
     }
 
@@ -29,7 +30,7 @@ impl Status {
     pub(crate) fn icon(self) -> char {
         match self {
             Self::Ready => '✓',
-            Self::NeedsLogin | Self::NeedsKey => '○',
+            Self::NeedsLogin | Self::NeedsKey | Self::NotConfigured => '○',
             Self::Missing | Self::NeedsSetup => '·',
         }
     }
@@ -50,6 +51,12 @@ fn deepseek_ready(env: &Env) -> bool {
     EnvFallback::new(Shared((env.keys)("deepseek")), move |name| var(name)).get().ok().flatten().is_some()
 }
 
+/// A keyless compat engine (`local`) as the process environment configures it: a valid loopback address (unset is the row's default) and a model name.
+fn keyless_ready(api: api::Engine, env: &Env) -> bool {
+    let var = env.var.clone();
+    api.configure(move |name| var(name)).is_ok_and(|p| p.readiness().is_ok())
+}
+
 fn api_ready(engine: &str, env: &Env) -> bool {
     let Some(name) = super::auth::env_name(engine) else { return false };
     let stored = (env.keys)(engine).get().ok().flatten().is_some_and(|k| !k.trim().is_empty());
@@ -57,9 +64,11 @@ fn api_ready(engine: &str, env: &Env) -> bool {
 }
 
 pub(crate) fn status(engine: &str, env: &Env) -> Status {
-    match engine {
-        "deepseek" => if deepseek_ready(env) { Status::Ready } else { Status::NeedsKey },
-        e if api::Engine::from_id(e).is_some() => if api_ready(e, env) { Status::Ready } else { Status::NeedsKey },
+    match (engine, api::Engine::from_id(engine)) {
+        ("deepseek", _) => if deepseek_ready(env) { Status::Ready } else { Status::NeedsKey },
+        // Keyless: ready when its address is valid and a model is configured, else it needs setting up (never «necesita clave»).
+        (_, Some(api)) if !api.keyed() => if keyless_ready(api, env) { Status::Ready } else { Status::NotConfigured },
+        (e, Some(_)) => if api_ready(e, env) { Status::Ready } else { Status::NeedsKey },
         _ => {
             let table = engine::capabilities_for(Some(deepseek_ready(env)), &env.host);
             let Some(row) = table.iter().find(|c| c.engine == engine) else { return Status::Missing };

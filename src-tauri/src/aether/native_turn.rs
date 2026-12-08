@@ -489,12 +489,12 @@ fn bridge_exe() -> std::io::Result<PathBuf> {
 /// model turns (a turn can carry several calls) and the host cannot see those, so a call count would announce an end that is
 /// not near: no note.
 fn calls_budget(engine: &str) -> Option<usize> {
-    matches!(engine, "openai" | "agy").then(|| NATIVE_MAX_TURNS as usize * crate::assistant_codex_native::CALLS_PER_TURN as usize)
+    crate::assistant::registry::get(engine).is_some_and(|e| e.counts_calls).then(|| NATIVE_MAX_TURNS as usize * crate::assistant_codex_native::CALLS_PER_TURN as usize)
 }
 
 /// The engine id the envelope's usage rows use, as the `EngineUse` label of a native turn.
 fn engine_label(id: &str) -> &'static str {
-    match id { "claude" => "claude", "openai" => "openai", "agy" => "agy", "anthropic-api" => "anthropic-api", "openai-api" => "openai-api", "deepseek" => "deepseek", _ => "unknown" }
+    crate::assistant::registry::get(id).filter(|e| e.native).map_or("unknown", |e| e.id)
 }
 
 /// A native runner the turn can use, with the model and effort it asks for.
@@ -525,11 +525,11 @@ pub(super) struct NativeTurn<'a> {
 
 impl Aether {
     /// Whether this resolved engine supports native tools over the MCP bridge.
-    /// Always covers every supported engine (`claude`, `openai`, `agy`, `anthropic-api`, `openai-api`, `deepseek`).
+    /// Always covers every supported engine (`claude`, `openai`, `agy`, `anthropic-api`, `openai-api`, `deepseek`, `local`).
     fn native_covers(&self, engine: &str) -> bool {
         #[cfg(test)]
         if self.force_envelope.load(Ordering::SeqCst) { return false; }
-        matches!(engine, "claude" | "openai" | "agy" | "anthropic-api" | "openai-api" | "deepseek")
+        crate::assistant::registry::get(engine).is_some_and(|e| e.native)
     }
 
     /// Whether the turn is answered natively: the resolved engine has native tools and nothing makes this a turn the envelope
@@ -543,7 +543,7 @@ impl Aether {
     }
 
     /// The runner of the engine this turn resolves to (`auto` included), when that engine has native tools: the Claude and
-    /// Codex CLIs, AGY (`agy acp`), and the `anthropic-api`, `openai-api` and `deepseek` APIs. An engine without a ready runner
+    /// Codex CLIs, AGY (`agy acp`), and the `anthropic-api`, `openai-api`, `deepseek` and `local` APIs. An engine without a ready runner
     /// keeps the envelope. Model and effort are the ones the envelope would use for that engine.
     fn native_engine(&self, snapshot: &crate::assistant::engine::EngineSnapshot) -> Option<NativeEngine> {
         let id = snapshot.effective_engine();
@@ -559,8 +559,8 @@ impl Aether {
                     "claude" if availability::claude(&Host::current()) == Availability::Ready => Arc::new(crate::assistant_claude::ClaudeProvider::detect().native_runner()),
                     "openai" if availability::openai(&Host::current()) == Availability::Ready => Arc::new(crate::assistant_codex::OpenAiProvider::detect().native_runner()),
                     "agy" if availability::agy(&Host::current()) == Availability::Ready => Arc::new(crate::assistant_agy::AgyProvider::detect().native_runner()),
-                    // The API providers the turn's snapshot built, with the model and effort applied (None: a CLI, or a disallowed DeepSeek base).
-                    "anthropic-api" | "openai-api" | "deepseek" => Arc::new(snapshot.provider_for(id)?.native_runner()?),
+                    // The API providers (every direct API row, compat ones included) the turn's snapshot built, with the model and effort applied (None: a CLI, or a disallowed DeepSeek base).
+                    id if id == "deepseek" || crate::assistant::api::Engine::from_id(id).is_some() => Arc::new(snapshot.provider_for(id)?.native_runner()?),
                     _ => return None,
                 }
             }
@@ -572,7 +572,7 @@ impl Aether {
         let model = provider.as_ref().map_or_else(|| self.assistant.engine_model(id), |p| p.model());
         let effort = saved_effort.or_else(|| provider.as_ref().and_then(|p| p.effort()));
         // A CLI engine's native turn is counted once on the provider the envelope counts its calls on (`record_native_run`).
-        let meter = provider.filter(|_| matches!(id, "claude" | "openai" | "agy"));
+        let meter = provider.filter(|_| crate::assistant::registry::get(id).is_some_and(|e| e.kind == crate::assistant::registry::Kind::Cli));
         Some(NativeEngine { id, runner, model, effort, meter })
     }
 

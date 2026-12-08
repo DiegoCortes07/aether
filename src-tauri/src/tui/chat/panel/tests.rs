@@ -3734,3 +3734,47 @@ fn s2_content_and_final_events_survive_a_progress_flood_in_order() {
     let said: Vec<_> = panel.log().entries().skip(before).filter_map(|e| if let Entry::Aether { text, .. } = e { Some(text.clone()) } else { None }).collect();
     assert_eq!(said, ["parte 0", "parte 1000", "parte 2000", "parte 3000", "fin"]);
 }
+
+#[test]
+fn registry_pins_provider_accepts_every_engine_name_trimmed_and_lowercased_and_refuses_the_rest() {
+    let usage = format!("Uso: {}", crate::tui::commands::PROVIDER_USAGE);
+    for name in ["auto", "claude", "openai", "deepseek", "agy", "anthropic-api", "openai-api", " Claude ", "AUTO", "OpenAI-API"] {
+        let (_dir, _db, mut panel) = real_panel();
+        assert!(panel.set_provider(name), "{name}");
+        assert_ne!(panel.note().unwrap(), usage, "{name}");
+    }
+    for name in ["", "codex", "opencode", "anthropic", "openai-apix", "gpt", "x"] {
+        let (_dir, _db, mut panel) = real_panel();
+        assert!(!panel.set_provider(name), "{name:?}");
+        assert_eq!(panel.note().unwrap(), usage, "{name:?}");
+    }
+}
+
+#[test]
+fn local_is_a_keyless_direct_api_whose_model_is_free_text_and_has_no_efforts() {
+    let (_dir, db, mut panel) = real_panel();
+    assert!(panel.set_provider("local"));
+    assert!(panel.has_direct_api_model());
+    let note = panel.note().unwrap().to_owned();
+    assert!(note.contains("servidor local, sin clave") && note.contains("sin respaldo") && note.contains("/model <nombre>") && note.contains("qwen3:4b") && !note.contains("clave API"), "{note}");
+    assert_eq!(efforts_stored(&db).0.get("local"), None);
+    panel.run_command("model");
+    assert_eq!(panel.note(), Some("Modelo de local: sin configurar · Escribe /model <nombre> (por ejemplo qwen3:4b)."));
+    let before = efforts_stored(&db);
+    panel.run_command("model two words");
+    assert!(panel.note().unwrap().starts_with("Nombre de modelo no válido para local."), "{:?}", panel.note());
+    assert!(!panel.note().unwrap().contains("two words"));
+    assert_eq!(efforts_stored(&db), before);
+    panel.run_command("model qwen3:4b");
+    assert_eq!(panel.note(), Some("Modelo de local: qwen3:4b (desde el próximo turno)"));
+    assert_eq!(efforts_stored(&db).0.get("local").map(String::as_str), Some("qwen3:4b"));
+    assert_eq!(panel.engine_label().as_deref(), Some("local · qwen3:4b"));
+    panel.run_command("effort high");
+    assert_eq!(panel.note(), Some("Esfuerzo de local · qwen3:4b: este modelo no tiene niveles de esfuerzo; no se cambió nada."));
+    assert!(panel.effort_picker().is_none() && panel.effort_choices().is_empty());
+    panel.run_command("model default");
+    assert_eq!(efforts_stored(&db).0.get("local"), None);
+    assert!(panel.set_provider("deepseek"));
+    panel.run_command("model qwen3:4b");
+    assert!(panel.note().unwrap().starts_with("Modelo desconocido para deepseek"), "other engines stay strict: {:?}", panel.note());
+}

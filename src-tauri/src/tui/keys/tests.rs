@@ -755,7 +755,7 @@ fn other_key_names_are_refused_before_any_text_is_kept() {
         assert_eq!(enter_key(&mut s, line), Action::SecretStart, "{line:?}");
         assert!(s.secret.is_some() && s.input.is_empty());
     }
-    for line in ["/key gemini", "/key", "/key deepseek extra", "/key sk-abc12345"] {
+    for line in ["/key mistral", "/key", "/key deepseek extra", "/key sk-abc12345"] {
         let mut s = typing();
         assert_eq!(enter_key(&mut s, line), Action::KeyRefused, "{line:?}");
         assert!(s.secret.is_none() && s.input.is_empty());
