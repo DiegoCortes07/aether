@@ -4,12 +4,12 @@
 //! `set_engine_effort`, the very calls `/provider`, `/model` and `/effort` end in, so the validation and the audit row are theirs.
 use super::{ui, Ask, Env, Prompter};
 use crate::assistant::availability::{CLI_MISSING, NO_SESSION};
-use crate::assistant::{api, engine, models};
+use crate::assistant::{api, engine, models, registry};
 use crate::deepseek_balance::{EnvFallback, KeyStore};
 use crate::persistence::{EngineSettings, Memory};
 use std::sync::Arc;
 
-pub(crate) const ENGINES: [&str; 7] = ["auto", "claude", "openai", "deepseek", "agy", "anthropic-api", "openai-api"];
+pub(crate) const ENGINES: [&str; registry::IDS.len()] = registry::IDS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Status { Ready, NeedsLogin, NeedsKey, Missing, NeedsSetup }

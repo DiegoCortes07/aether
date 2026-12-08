@@ -1,5 +1,5 @@
 //! Explicit direct-API engine IDs, OS credential storage, and configuration.
-use super::{models, AssistantError, Provider};
+use super::{models, registry, AssistantError, Provider};
 use crate::assistant_deepseek::KeySource;
 use crate::deepseek_balance::{KeyStore, OsKeyStore};
 use std::sync::Arc;
@@ -11,21 +11,15 @@ pub(crate) const ENGINES: [Engine; 2] = [Engine::Anthropic, Engine::OpenAi];
 
 impl Engine {
     pub(crate) fn from_id(id: &str) -> Option<Self> {
-        ENGINES.into_iter().find(|e| e.id() == id)
+        registry::get(id)?.api
     }
 
     pub(crate) fn from_key_target(target: &str) -> Option<Self> {
-        if target.eq_ignore_ascii_case("anthropic") || target.eq_ignore_ascii_case("anthropic-api") || target.eq_ignore_ascii_case("claude") {
-            Some(Self::Anthropic)
-        } else if target.eq_ignore_ascii_case("openai") || target.eq_ignore_ascii_case("openai-api") {
-            Some(Self::OpenAi)
-        } else {
-            None
-        }
+        registry::ENGINES.iter().find(|e| e.key_aliases.iter().any(|a| target.eq_ignore_ascii_case(a)))?.api
     }
 
     pub(crate) fn id(self) -> &'static str {
-        match self { Self::Anthropic => "anthropic-api", Self::OpenAi => "openai-api" }
+        registry::ENGINES.iter().find(|e| e.api == Some(self)).expect("every API engine has a registry row").id
     }
 
     pub(crate) fn key_account(self) -> &'static str {
@@ -103,6 +97,13 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_api_engines_are_the_registry_api_rows_in_order() {
+        let rows: Vec<Engine> = registry::ENGINES.iter().filter_map(|e| e.api).collect();
+        assert_eq!(rows, ENGINES);
+        assert!(registry::ENGINES.iter().all(|e| e.api.is_none() || e.kind == registry::Kind::Api));
+    }
 
     #[test]
     fn a_missing_key_points_to_key_or_setup_and_not_to_settings() {

@@ -27,7 +27,24 @@ const READINESS_UNCHECKED: &str = "Disponibilidad no comprobada.";
 /// 2,300 output tokens at the CLI's own default came down to about 720). `None` leaves the provider's own default, as
 /// before; the launch advice keeps the model table's default (`models::default_effort`), this is only for AETHER.
 fn turn_effort(engine: &str, model: &str) -> Option<&'static str> {
-    (matches!(engine, "claude" | "anthropic-api") && model.starts_with("claude-haiku-")).then_some("low")
+    (registry::get(engine).is_some_and(|e| e.models == models::Catalogue::Claude) && model.starts_with("claude-haiku-")).then_some("low")
+}
+
+#[cfg(test)]
+mod turn_effort_pins {
+    use super::turn_effort;
+
+    #[test]
+    fn only_haiku_on_a_claude_engine_gets_a_default_effort() {
+        for engine in ["claude", "anthropic-api"] {
+            assert_eq!(turn_effort(engine, "claude-haiku-5-5"), Some("low"), "{engine}");
+            assert_eq!(turn_effort(engine, "claude-sonnet-5-5"), None, "{engine}");
+            assert_eq!(turn_effort(engine, "sonnet"), None, "{engine}");
+        }
+        for engine in ["auto", "openai", "deepseek", "agy", "openai-api", "", "Claude", "anthropic", "opencode"] {
+            assert_eq!(turn_effort(engine, "claude-haiku-5-5"), None, "{engine}");
+        }
+    }
 }
 
 /// The level after `current` (or after the model's own default) in the levels the model offers, up to medium: DeepSeek's

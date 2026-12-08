@@ -5,6 +5,7 @@
 //! file of Aether: keys go to the OS key store (the same one `/key` uses) or stay in the user's own environment.
 
 use crate::assistant::availability::Host;
+use crate::assistant::registry;
 use crate::deepseek_balance::KeyStore;
 use crate::persistence::Memory;
 use std::path::{Path, PathBuf};
@@ -226,10 +227,12 @@ pub(crate) fn summary(memory: &Memory, env: &Env) -> String {
 /// What `/setup` shows inside the TUI: the diagnosis and the exact commands of every step, named like the console flow.
 pub(crate) fn guidance(env: &Env) -> String {
     let states: Vec<String> = provider::ENGINES.iter().map(|e| format!("{e}: {}", provider::status(e, env).label())).collect();
+    let engines = provider::ENGINES.join(", ");
+    let key_vars = registry::ENGINES.iter().filter_map(|e| e.key_env).collect::<Vec<_>>().join(" / ");
     format!(
         "Paso 1 · Entorno\n{}\n\n\
-         Paso 2 · Proveedor\n  · /provider <motor>  (auto, claude, openai, deepseek, agy, anthropic-api, openai-api); luego /model y /effort.\n  · {}\n\n\
-         Paso 3 · Clave o inicio de sesión\n  · /key deepseek, /key anthropic o /key openai (campo oculto, {}), o la variable DEEPSEEK_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY.\n  · claude: ejecuta `claude` y usa /login. Codex: `codex login` en otra terminal.\n\n\
+         Paso 2 · Proveedor\n  · /provider <motor>  ({engines}); luego /model y /effort.\n  · {}\n\n\
+         Paso 3 · Clave o inicio de sesión\n  · /key deepseek, /key anthropic o /key openai (campo oculto, {}), o la variable {key_vars}.\n  · claude: ejecuta `claude` y usa /login. Codex: `codex login` en otra terminal.\n\n\
          Paso 4 · Claude Code\n  · Hooks y statusLine, con copia de seguridad: lo hace el asistente.\n\n\
          Paso 5 · Resumen\n  · El asistente interactivo completo se abre desde una terminal con `aether setup` (o `aether-tui --setup`).",
         diagnosis::render(&diagnosis::diagnose(env)),

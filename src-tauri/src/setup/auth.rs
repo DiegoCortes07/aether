@@ -54,10 +54,7 @@ pub(crate) fn env_hint(name: &str, windows: bool) -> (&'static str, String) {
 }
 
 pub(crate) fn env_name(engine: &str) -> Option<&'static str> {
-    match engine {
-        "deepseek" => Some("DEEPSEEK_API_KEY"),
-        _ => api::Engine::from_id(engine).map(api::Engine::key_env),
-    }
+    crate::assistant::registry::get(engine)?.key_env
 }
 
 pub(crate) fn run(memory: &Memory, p: &mut dyn Prompter, env: &Env, engine: &str) -> Ask<()> {

@@ -884,3 +884,10 @@ fn a_provider_without_a_reading_never_renders_zero_percent() {
     }
     assert!(q.segments().iter().all(|s| s.contains("sin lectura")), "{:?}", q.segments());
 }
+
+#[test]
+fn the_spend_rows_keep_anthropic_first_whatever_order_the_readings_come_in() {
+    let q = model(&[], None).with_spend(&[spent("openai-api", 4_200, 4_200, 0), spent("opencode", 5, 5, 0), spent("deepseek", 5, 5, 0), spent("anthropic-api", 123_400, 123_400, 0)]);
+    let rows: Vec<(&str, &str)> = q.entries.iter().filter(|e| matches!(e.body, Body::Spend(_))).map(|e| (e.id, e.name)).collect();
+    assert_eq!(rows, [("anthropic-api", "Anthropic API"), ("openai-api", "OpenAI API")], "only the engines AETHER prices, in the panel's order");
+}

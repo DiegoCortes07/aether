@@ -8,6 +8,7 @@
 //! The tables are STATIC, like `models.rs`. To refresh them, read the two pricing pages named below and edit the
 //! arrays; `docs/aether-providers.md` says how.
 
+use super::registry;
 use super::usage::Usage;
 
 /// Prices in US dollars per million tokens, which is also micro-dollars per token.
@@ -68,17 +69,25 @@ const OPENAI: [(&str, Price); 10] = [
     ("gpt-5.6-luna", openai(0.20, 0.02, 1.20, [0.40, 0.04, 1.80])),
 ];
 
+/// Which list prices an engine's calls are costed with (`registry::EngineInfo::prices`): the tables stay private to this file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PriceList { None, Anthropic, OpenAi }
+
+fn price_list(provider: &str) -> PriceList {
+    registry::get(provider).map_or(PriceList::None, |e| e.prices)
+}
+
 fn price(provider: &str, model: &str) -> Option<Price> {
-    let table: &[(&str, Price)] = match provider {
-        "anthropic-api" => &ANTHROPIC,
-        "openai-api" => &OPENAI,
-        _ => return None,
+    let table: &[(&str, Price)] = match price_list(provider) {
+        PriceList::Anthropic => &ANTHROPIC,
+        PriceList::OpenAi => &OPENAI,
+        PriceList::None => return None,
     };
     table.iter().find(|(name, _)| *name == model).map(|(_, price)| *price)
 }
 
 /// The engines whose calls are billed to the user's own API key and therefore have a spend to show.
-pub fn is_priced(provider: &str) -> bool { matches!(provider, "anthropic-api" | "openai-api") }
+pub fn is_priced(provider: &str) -> bool { price_list(provider) != PriceList::None }
 
 /// What one call cost, in millionths of a US dollar. `None` when it cannot be known: the model has no listed price, or
 /// the provider did not report the output or the size of the prompt. An unknown is never counted as zero.

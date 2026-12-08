@@ -313,8 +313,7 @@ impl Default for EngineSettings {
 
 impl EngineSettings {
     pub fn is_valid(&self) -> bool {
-        matches!(self.engine.as_str(), "auto" | "claude" | "openai" | "deepseek" | "agy")
-            || crate::assistant::api::Engine::from_id(&self.engine).is_some()
+        crate::assistant::registry::get(&self.engine).is_some()
     }
 }
 

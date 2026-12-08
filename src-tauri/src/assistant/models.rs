@@ -15,6 +15,8 @@
 //! Claude's old aliases (`sonnet`, `opus`, `fable`, T3) are not listed (the picker offers the full names), but they stay ACCEPTED: a
 //! stored row that holds one keeps loading and `/model sonnet` still works (`ALIASES`).
 
+use super::registry;
+
 /// One selectable model.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Model {
@@ -117,26 +119,31 @@ const OPENAI_API: [Model; 10] = [
     efforts(model("gpt-5.6-luna", "GPT-5.6-Luna", CODEX_SRC), LOW_TO_MAX, Some("medium")),
 ];
 
+/// Which table of models an engine reads (`registry::EngineInfo::models`): the tables stay private to this file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Catalogue { None, Claude, Codex, OpenAiApi, Deepseek, Agy }
+
 /// Names accepted besides the listed ones (typed, or read from a stored row) but never offered: Claude Code's `--model` aliases
-/// that T3 stored before the full names were listed.
-const ALIASES: [(&str, &str, &str); 6] = [
-    ("claude", "sonnet", "claude-sonnet-5-5"),
-    ("claude", "opus", "claude-opus-5-5"),
-    ("claude", "fable", "claude-fable-5-2"),
-    ("anthropic-api", "sonnet", "claude-sonnet-5-5"),
-    ("anthropic-api", "opus", "claude-opus-5-5"),
-    ("anthropic-api", "fable", "claude-fable-5-2"),
+/// that T3 stored before the full names were listed. Every engine with that catalogue accepts them.
+const ALIASES: [(Catalogue, &str, &str); 3] = [
+    (Catalogue::Claude, "sonnet", "claude-sonnet-5-5"),
+    (Catalogue::Claude, "opus", "claude-opus-5-5"),
+    (Catalogue::Claude, "fable", "claude-fable-5-2"),
 ];
+
+fn catalogue(engine: &str) -> Catalogue {
+    registry::get(engine).map_or(Catalogue::None, |e| e.models)
+}
 
 /// The models of `engine` as the picker lists them, the default first. Empty for `auto` and for anything unknown.
 pub fn models_for(engine: &str) -> &'static [Model] {
-    match engine {
-        "deepseek" => &DEEPSEEK,
-        "agy" => &AGY,
-        "claude" | "anthropic-api" => &CLAUDE,
-        "openai" => &OPENAI,
-        "openai-api" => &OPENAI_API,
-        _ => &[],
+    match catalogue(engine) {
+        Catalogue::Deepseek => &DEEPSEEK,
+        Catalogue::Agy => &AGY,
+        Catalogue::Claude => &CLAUDE,
+        Catalogue::Codex => &OPENAI,
+        Catalogue::OpenAiApi => &OPENAI_API,
+        Catalogue::None => &[],
     }
 }
 
@@ -163,23 +170,25 @@ pub fn display_name(engine: &str, name: &str) -> Option<&'static str> {
 pub fn family(engine: &str, name: &str) -> Option<&'static str> {
     let m = models_for(engine).iter().find(|m| m.name == name)?;
     let word = |w: &'static str| (!w.is_empty() && w.chars().all(|c| c.is_ascii_alphabetic())).then_some(w);
-    match engine {
-        "claude" | "anthropic-api" => m.name.strip_prefix("claude-")?.split('-').next().and_then(word),
-        "openai" | "openai-api" => m.name.strip_prefix("gpt-")?.rsplit('-').next().and_then(word),
-        "agy" => m.display.split(" (").next().map(str::trim).filter(|family| !family.is_empty()),
-        _ => None,
+    match catalogue(engine) {
+        Catalogue::Claude => m.name.strip_prefix("claude-")?.split('-').next().and_then(word),
+        Catalogue::Codex | Catalogue::OpenAiApi => m.name.strip_prefix("gpt-")?.rsplit('-').next().and_then(word),
+        Catalogue::Agy => m.display.split(" (").next().map(str::trim).filter(|family| !family.is_empty()),
+        Catalogue::Deepseek | Catalogue::None => None,
     }
 }
 
 /// Every spelling `engine` accepts: the listed names, then its aliases.
 fn accepted<'a>(engine: &'a str) -> impl Iterator<Item = &'static str> + 'a {
-    models_for(engine).iter().map(|m| m.name).chain(ALIASES.iter().filter(move |(e, ..)| *e == engine).map(|(_, a, _)| *a))
+    let catalogue = catalogue(engine);
+    models_for(engine).iter().map(|m| m.name).chain(ALIASES.iter().filter(move |(c, ..)| *c == catalogue).map(|(_, a, _)| *a))
 }
 
 /// What to show for a stored `model`: an alias becomes its full listed name (the stored row is never rewritten), anything else is
 /// returned as it is.
 pub fn canonical<'a>(engine: &str, model: &'a str) -> &'a str {
-    ALIASES.iter().find(|(e, a, _)| *e == engine && *a == model).map_or(model, |(_, _, full)| full)
+    let catalogue = catalogue(engine);
+    ALIASES.iter().find(|(c, a, _)| *c == catalogue && *a == model).map_or(model, |(_, _, full)| full)
 }
 
 /// The table's own spelling of `typed` for `engine` (ASCII case-insensitive, no trimming), if it is one of its models or aliases.
