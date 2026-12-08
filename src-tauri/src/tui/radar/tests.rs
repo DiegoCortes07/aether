@@ -192,6 +192,46 @@ fn random_sequences_never_disagree_with_session_rows() {
     }
 }
 
+#[test]
+fn t2_lineage_renders_child_under_idle_parent_after_pi_shutdown() {
+    use crate::tui::{render_board_chat, Board, Mirror};
+    use ratatui::{backend::TestBackend, Terminal};
+
+    let project = "C:/fixture/lineage-project";
+    let mut kid = child(AgentEvent::new(Agent::Agy, "gem-child", NOW - 1_000, Kind::Prompt), "pi-parent");
+    kid.source = Some("gentle-shell".into());
+    kid.actor = Some("gem-worker".into());
+    let mut events = vec![
+        with_project(ev("pi-parent", Kind::Prompt, NOW - 180_000), project),
+        ev("pi-parent", Kind::TurnEnd, NOW - 120_000),
+        kid,
+    ];
+    let render = |events: &[AgentEvent]| {
+        let mut board = Board::default();
+        board.sync(Some(Mirror { key: [1, 0, 0], coverage: Coverage::Live, offset_min: 0, events: Some(events.to_vec()) }), NOW);
+        let mut term = Terminal::new(TestBackend::new(200, 42)).unwrap();
+        term.draw(|f| render_board_chat(f, &State::default(), None, board.content(), &Default::default(), None)).unwrap();
+        let buf = term.backend().buffer();
+        (0..42).map(|y| (0..200).map(|x| buf[(x, y)].symbol()).collect::<String>()).collect::<Vec<_>>().join("\n")
+    };
+    let live = render(&events);
+    assert!(live.contains("lineage-project") && live.contains("gem-worker") && live.contains("en reposo"), "{live}");
+
+    // The observer shutdown frame need not repeat the parent link carried by the tailed session.
+    let frame = crate::pi_live::parse(&serde_json::json!({
+        "schema":"aether.pi-live/v1", "observerId":"fixture", "sessionId":"gem-child", "cwd":project,
+        "streamId":"session", "sequence":1, "kind":"session", "phase":"shutdown", "text":"", "truncated":false
+    }).to_string()).unwrap();
+    let shutdown = crate::pi_live::to_event(&frame, Agent::Agy, NOW).unwrap();
+    assert_eq!(shutdown.kind, Kind::SessionEnd);
+    assert!(shutdown.parent_session_id.is_none() && shutdown.status.is_none());
+    events.push(shutdown);
+    let ended = render(&events);
+    assert!(ended.contains("lineage-project") && ended.contains("gem-worker") && ended.contains("sin resultado"), "{ended}");
+    let rows = radar(&events, NOW, Coverage::Live);
+    assert!(!rows.rows.iter().any(|row| row.id == "gem-child"), "the ended child is no longer a live radar row");
+}
+
 // ---------- selection ----------
 
 fn ids(list: &[&str]) -> Vec<String> {
