@@ -591,7 +591,7 @@ fn a_fenced_code_block_is_a_darker_slot_that_keeps_its_lines() {
     assert!(!text.iter().any(|l| l.contains("```")), "the fences are never drawn: {text:?}");
     let code: Vec<usize> = (0..lines.len()).filter(|i| lines[*i].spans.iter().any(|s| s.style.bg == Some(CODE_BG))).collect();
     assert_eq!(code, [1, 2, 3, 4], "the language row and the three code lines");
-    assert_eq!(text[1].trim(), "▎ rust");
+    assert_eq!(text[1].trim(), format!("▎ rust{}3 líneas", " ".repeat(21)));
     assert_eq!(text[2].trim_end(), "   ▎ fn main() {");
     assert_eq!(text[3].trim_end(), "   ▎     let x = 1;", "indentation is kept, the line is not re-flowed");
     assert_eq!(text[4].trim_end(), "   ▎ }");
@@ -770,7 +770,7 @@ fn the_markdown_look_is_drawn_flush_on_another_ground_and_only_code_keeps_its_ow
     assert_eq!(text[0], "Título", "no margin and no indent: {text:?}");
     assert_eq!(text[1], "• uno con código");
     assert_eq!(text[2], "", "a blank line stays a blank row");
-    assert_eq!((text[3].trim_end(), text[4].trim_end()), ("▎ rust", "▎ let x = 1;"), "the slot starts at the first column");
+    assert_eq!((text[3].trim_end(), text[4].trim_end()), ("▎ rust                1 línea", "▎ let x = 1;"), "the slot starts at the first column");
     assert_eq!(text[5], "▎ cita");
     assert!(lines[3].width() == 30 && lines[4].width() == 30, "the slot spans the width it was given: {text:?}");
     assert!(lines.iter().all(|l| l.width() <= 30), "{text:?}");
@@ -1372,6 +1372,99 @@ fn a_step_that_closed_keeps_the_rows_of_its_draft_in_grey() {
     assert_eq!(plain(&lines), draft.iter().map(|row| row.replace('▌', "")).collect::<Vec<_>>(), "nothing moves when it closes");
     assert!(lines.iter().flat_map(|l| &l.spans).filter(|s| !s.content.trim().is_empty() && !s.content.contains('✧'))
         .all(|s| (s.style.fg, s.style.bg) == (Some(MUTED), Some(NIGHT)) && s.style.add_modifier.is_empty()), "{lines:?}");
+}
+
+// ---- Code and tables (chat-design-proposals, proposal 7) --------------------------------------------------------
+
+#[test]
+fn the_header_of_a_block_counts_its_lines_once_it_is_whole_and_a_cut_line_says_it_goes_on() {
+    let source = "```rust\nfn main() {\n    let mensaje = \"una línea larga\";\n}\n```";
+    let lines = answer(source, 36);
+    let text = plain(&lines);
+    assert_eq!(text, [
+        " ✧ ▎ rust                 3 líneas ",
+        "   ▎ fn main() {                   ",
+        "   ▎     let mensaje = \"una línea  ",
+        "   ↳ larga\";                       ",
+        "   ▎ }                             ",
+    ].map(str::to_owned).map(|row| format!("{:<35}", row.trim_end())));
+    assert!(lines.iter().all(|line| line.width() == 35), "{text:?}");
+    assert!(plain(&answer("```sh\nls\n```", 36))[0].trim_end().ends_with(" 1 línea"));
+    // Still open, nobody knows how many it will have; with no language there is no header, as before.
+    assert_eq!(plain(&answer("```rust\nfn main() {", 36))[0].trim_end(), " ✧ ▎ rust");
+    assert_eq!(plain(&answer("```\nuno\n```", 36)).len(), 1);
+    // Too narrow for both, the language stays, on one row.
+    assert_eq!(plain(&answer("```typescript\nx\n```", 20))[0].trim_end(), " ✧ ▎ typescript");
+}
+
+#[test]
+fn a_table_has_its_columns_lined_up_in_cells_and_its_inline_marks_drawn() {
+    let source = "Cambios:\n| Archivo | Cambio | Riesgo |\n|:--|:-:|--:|\n| `theme.rs` | **+1** color | bajo |\n| 界.rs | a \\| b | medio |\n| solo |\nfin";
+    for (lines, lead) in [(answer(source, 60), "   "), (markdown(source, 60, Paper::flush(theme::CANVAS)), "")] {
+        let text = plain(&lines);
+        assert_eq!(text[1..], [
+            "Archivo     Cambio    Riesgo",
+            "────────   ────────   ──────",
+            "theme.rs   +1 color     bajo",
+            "界.rs       a | b      medio",
+            "solo",
+        ].map(|row| format!("{lead}{row}")).into_iter().chain([format!("{lead}fin")]).collect::<Vec<_>>());
+        assert_eq!(style_of(&lines, "Archivo").fg, Some(LAVENDER));
+        assert_eq!((style_of(&lines, "theme.rs").bg, style_of(&lines, "+1").fg), (Some(CHIP_BG), Some(STRONG)), "the look of any other words");
+        assert_eq!(style_of(&lines, "────────").fg, Some(theme::FAINT));
+    }
+}
+
+#[test]
+fn a_table_that_does_not_fit_is_a_record_per_row_and_loses_nothing() {
+    let source = "| Archivo | Cambio |\n|---|---|\n| theme.rs | un color nuevo en la tabla |\n| chat.rs | tres ramas | y una más |";
+    assert_eq!(plain(&answer(source, 30)), [
+        " ✧ Archivo  theme.rs",
+        "   Cambio   un color nuevo en",
+        "            la tabla",
+        "   ───────────────",
+        "   Archivo  chat.rs",
+        "   Cambio   tres ramas | y",
+        "            una más",
+    ]);
+    // No room beside the titles either: the values go under them.
+    assert_eq!(plain(&answer("| Archivo | Cambio |\n|---|---|\n| theme.rs | un color |", 20)), [" ✧ Archivo", "     theme.rs", "   Cambio", "     un color"]);
+    for width in 12..70 {
+        let lines = answer(source, width);
+        let all = plain(&lines).concat().replace([' ', '✧', '─', '|'], "");
+        assert!(lines.iter().all(|line| line.width() <= width), "{width}: {:#?}", plain(&lines));
+        for word in ["theme.rs", "nuevo", "ramas", "más"] { assert!(all.contains(word), "{width}, {word}: {all}"); }
+    }
+}
+
+#[test]
+fn bars_that_make_no_table_stay_prose_and_code_keeps_its_own() {
+    assert_eq!(plain(&answer("usa a | b\ny sigue", 60)), [" ✧ usa a | b", "   y sigue"]);
+    assert_eq!(plain(&answer("| a | b |\n|---|\n| c | d |", 60))[0], " ✧ | a | b |", "another number of columns under the titles");
+    assert_eq!(plain(&answer("a | b\n---", 60))[0], " ✧ a | b", "a rule is not the line of a table");
+    let code = plain(&answer("```\n| a |\n|---|\n```", 60));
+    assert!(code[0].contains("| a |") && code[1].contains("|---|"), "{code:?}");
+    assert_eq!(plain(&answer("| orden |\n|---|\n| `ls | wc` |", 60)), [" ✧ orden", "   ───────", "   ls | wc"]);
+}
+
+#[test]
+fn a_table_that_is_arriving_shows_whole_rows_only() {
+    let source = "Cambios:\n\n| Archivo | Cambio |\n|---|---|\n| theme.rs | uno |\n| chat.rs | dos |\n\nfin";
+    let mut log = Log::default();
+    for (n, c) in source.chars().enumerate() {
+        log.apply(&delta(&c.to_string()));
+        let text = plain(&rows(&log, 60, 30));
+        assert!(!text.join("\n").contains('|') && text.join("\n").matches('▌').count() == 1, "after {} characters: {text:#?}", n + 1);
+    }
+    let all = plain(&rows(&log, 60, 30));
+    assert_eq!(all[2..6], ["   Archivo    Cambio", "   ────────   ──────", "   theme.rs   uno", "   chat.rs    dos"], "{all:#?}");
+}
+
+#[test]
+fn only_a_named_block_that_the_copy_command_takes_offers_it() {
+    assert!(copies_named_code("a\n```rust\nlet x = 1;\nlet y = 2;\n```\nb"));
+    assert!(!copies_named_code("```rust\nx\n```\n```\ny\n```"), "it would copy the last one, which has no header");
+    assert!(!copies_named_code("```rust\nx") && !copies_named_code("sin código") && !copies_named_code("```rust\n\n```"));
 }
 
 // ---- The live row of a question (chat-design-proposals, proposal 8) ---------------------------------------------

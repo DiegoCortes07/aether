@@ -531,9 +531,9 @@ struct Turn {
 pub(in crate::tui) struct Panel {
     log: Log,
     pub(in crate::tui) live_test: super::super::live_test_view::Viewer,
-    /// The whole conversation as drawn at one width (`rendered_rows`), and where the buttons of its open selector are
-    /// in it (`buttons`); laid out again only when the log or the width changed.
-    rendered: RefCell<Option<(usize, Rc<Vec<Line<'static>>>, Vec<super::Spot>)>>,
+    /// The whole conversation as drawn at one width (`rendered_rows`), and where the buttons of its open selector
+    /// (`buttons`) and its newest entries (`newest`) are in it; laid out again only when the log or the width changed.
+    rendered: RefCell<Option<(usize, Rc<Vec<Line<'static>>>, super::Noted)>>,
     selection_held: Cell<bool>,
     host: Option<assistant::HostObservation>,
     live_hidden: Option<crate::persistence::Hidden>,
@@ -1717,10 +1717,16 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         let width = self.view.get().0;
         let mut cache = self.rendered.borrow_mut();
         if cache.as_ref().is_none_or(|(w, ..)| *w != width) {
-            let (rows, spots) = super::drawn(&self.log, width);
-            *cache = Some((width, Rc::new(rows), spots));
+            let (rows, noted) = super::laid_out(&self.log, width);
+            *cache = Some((width, Rc::new(rows), noted));
         }
         Rc::clone(&cache.as_ref().unwrap().1)
+    }
+
+    /// Where the newest entries a frame paints over are in those rows.
+    pub(super) fn newest(&self) -> super::Newest {
+        self.rendered_rows();
+        self.rendered.borrow().as_ref().map(|(_, _, noted)| noted.newest.clone()).unwrap_or_default()
     }
 
     pub(in crate::tui) fn transcript_top(&self) -> usize {
@@ -1980,7 +1986,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         let card = self.question_keys() != Question::None;
         let (total, top) = (self.rendered_rows().len(), self.transcript_top());
         let cache = self.rendered.borrow();
-        let spots = cache.as_ref().map_or(&[][..], |(_, _, spots)| spots.as_slice());
+        let spots = cache.as_ref().map_or(&[][..], |(_, _, noted)| noted.spots.as_slice());
         spots.iter().filter(|spot| spot.card == card && spot.button < choices.len()).filter_map(|spot| {
             // The spot's row in the drawn conversation, then in the rows the frame showed.
             let row = total.checked_sub(spot.up + 1)?.checked_sub(top).filter(|row| *row < usize::from(area.height))?;

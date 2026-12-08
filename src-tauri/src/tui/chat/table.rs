@@ -1,0 +1,175 @@
+//! The tables of a Markdown message (chat-design-proposals, proposal 7). `read` takes one from the lines of a message: a
+//! row of titles, a row of dashes (`:---`, `---:`, `:---:` align their column) and the rows after it. `rows` draws it:
+//!
+//! ```text
+//! Archivo     Cambio     Riesgo          Archivo  theme.rs
+//! ────────    ────────   ──────          Cambio   +1 color
+//! theme.rs    +1 color   bajo            ───────────────
+//! chat.rs     3 ramas    medio           Archivo  chat.rs
+//! ```
+//!
+//! In columns when they fit in the width, measured in cells of what is drawn (`**bold**` and `` `code` `` lose their
+//! marks), and otherwise one record per row, each value after its title and wrapped under itself: a table is never cut.
+use super::{inline, pairs_of, Marks, Paper, LAVENDER, STRONG};
+use crate::tui::{last, theme};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Align {
+    Left,
+    Centre,
+    Right,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Table {
+    titles: Vec<String>,
+    align: Vec<Align>,
+    /// Each as long as `titles`.
+    rows: Vec<Vec<String>>,
+}
+
+/// Blank cells between two columns.
+const GAP: usize = 3;
+/// Fewest cells a value of a record needs beside its title; with less it goes under it.
+const VALUE_MIN: usize = 12;
+/// Cells of the line between two records.
+const RULE: usize = 15;
+
+/// The cells of one line of a table: what its bars separate, without the ones at its ends. A `\|` is a bar of the text,
+/// and so is one inside `` `code` `` that closes on the line.
+fn split(line: &str) -> Vec<String> {
+    let line = line.trim();
+    let line = line.strip_prefix('|').unwrap_or(line);
+    let (mut cells, mut cell, mut code) = (Vec::new(), String::new(), false);
+    let mut rest = line.char_indices().peekable();
+    while let Some((at, c)) = rest.next() {
+        match c {
+            '\\' if rest.peek().is_some_and(|(_, next)| *next == '|') => {
+                rest.next();
+                cell.push('|');
+            }
+            '`' => {
+                code = !code && line[at + 1..].contains('`');
+                cell.push(c);
+            }
+            '|' if !code => cells.push(std::mem::take(&mut cell).trim().to_owned()),
+            _ => cell.push(c),
+        }
+    }
+    // What follows the last bar is a cell only when it says something: a closing bar opens none.
+    if !cell.trim().is_empty() || cells.is_empty() { cells.push(cell.trim().to_owned()); }
+    cells
+}
+
+/// The alignment a cell of the second line gives its column; none when the line is not the one under the titles.
+fn dashes(cell: &str) -> Option<Align> {
+    let (left, right) = (cell.starts_with(':'), cell.ends_with(':'));
+    let line = cell.trim_matches(':');
+    if line.is_empty() || !line.chars().all(|c| c == '-') { return None; }
+    Some(match (left, right) { (true, true) => Align::Centre, (false, true) => Align::Right, _ => Align::Left })
+}
+
+/// The table `lines` start with and how many of them it takes; none when they start with anything else. It ends at the
+/// first line without a bar. A row with fewer cells than titles has the rest empty; one with more keeps them all, in its
+/// last column.
+pub(super) fn read(lines: &[&str]) -> Option<(Table, usize)> {
+    let (head, under) = (lines.first()?, lines.get(1)?);
+    if !head.contains('|') || !under.contains('|') { return None; }
+    let align: Vec<Align> = split(under).iter().map(|cell| dashes(cell)).collect::<Option<_>>()?;
+    let titles = split(head);
+    if titles.len() != align.len() { return None; }
+    let body = lines[2..].iter().take_while(|line| line.contains('|') && !line.trim_start().starts_with("```"));
+    let rows: Vec<Vec<String>> = body.map(|line| {
+        let mut cells = split(line);
+        if cells.len() > titles.len() {
+            let extra = cells.split_off(titles.len() - 1).join(" | ");
+            cells.push(extra);
+        }
+        cells.resize(titles.len(), String::new());
+        cells
+    }).collect();
+    let taken = 2 + rows.len();
+    Some((Table { titles, align, rows }, taken))
+}
+
+/// `words` as the spans of one row, in `style`, its marks drawn and not shown.
+fn drawn(words: &str, style: Style) -> Vec<Span<'static>> {
+    inline(words, style, style.fg(STRONG).add_modifier(Modifier::BOLD), pairs_of(words), &mut Marks::default())
+}
+
+fn width(spans: &[Span]) -> usize {
+    spans.iter().map(Span::width).sum()
+}
+
+impl Table {
+    /// The table in `room` cells after the lead of `paper`.
+    pub(super) fn rows(&self, room: usize, paper: Paper) -> Vec<Line<'static>> {
+        let title = paper.base().fg(LAVENDER).add_modifier(Modifier::BOLD);
+        let titles: Vec<Vec<Span>> = self.titles.iter().map(|cell| drawn(cell, title)).collect();
+        let body: Vec<Vec<Vec<Span>>> = self.rows.iter().map(|row| row.iter().map(|cell| drawn(cell, paper.base())).collect()).collect();
+        let widths: Vec<usize> = (0..titles.len()).map(|n| body.iter().map(|row| width(&row[n])).chain([width(&titles[n]), 1]).max().unwrap_or(1)).collect();
+        if widths.iter().sum::<usize>() + GAP * (widths.len() - 1) > room {
+            return self.records(room, paper, title);
+        }
+        let line = |cells: Vec<Vec<Span<'static>>>| {
+            let mut spans = paper.lead();
+            let mut blank = 0;
+            for (n, cell) in cells.into_iter().enumerate() {
+                let free = widths[n] - width(&cell);
+                let before = match self.align[n] { Align::Left => 0, Align::Centre => free / 2, Align::Right => free };
+                // Blanks are drawn with what follows them, so no row ends in them.
+                if !cell.is_empty() {
+                    if blank + before > 0 { spans.push(Span::styled(" ".repeat(blank + before), paper.base())); }
+                    spans.extend(cell);
+                    blank = free - before + GAP;
+                } else {
+                    blank += widths[n] + GAP;
+                }
+            }
+            Line::from(spans)
+        };
+        let rule = widths.iter().map(|w| vec![Span::styled("─".repeat(*w), paper.base().fg(theme::FAINT))]).collect();
+        [line(titles), line(rule)].into_iter().chain(body.into_iter().map(line)).collect()
+    }
+
+    /// The table as one record per row: its titles down the left, their values beside them, or under them when there is
+    /// no room beside, and a short line between two records.
+    fn records(&self, room: usize, paper: Paper, title: Style) -> Vec<Line<'static>> {
+        let label = self.titles.iter().map(|cell| width(&drawn(cell, title))).max().unwrap_or(0) + 2;
+        let beside = label + VALUE_MIN <= room;
+        let mut out = Vec::new();
+        let mut push = |spans: Vec<Span<'static>>| {
+            let mut row = paper.lead();
+            row.extend(spans);
+            out.push(Line::from(row));
+        };
+        // A table that has no row yet still says its titles.
+        let none = vec![vec![String::new(); self.titles.len()]];
+        for (n, row) in if self.rows.is_empty() { &none } else { &self.rows }.iter().enumerate() {
+            if n > 0 { push(vec![Span::styled("─".repeat(RULE.min(room)), paper.base().fg(theme::FAINT))]); }
+            for (name, value) in self.titles.iter().zip(row) {
+                let indent = if beside { label } else { 2.min(room - 1) };
+                let (pairs, mut open) = (pairs_of(value), Marks::default());
+                let mut values = last::wrap(value, room - indent).into_iter()
+                    .map(|text| inline(&text, paper.base(), paper.base().fg(STRONG).add_modifier(Modifier::BOLD), pairs, &mut open)).collect::<Vec<_>>().into_iter();
+                if beside {
+                    let mut head = drawn(name, title);
+                    if let Some(first) = values.next() {
+                        head.push(Span::styled(" ".repeat(label - width(&head)), paper.base()));
+                        head.extend(first);
+                    }
+                    push(head);
+                } else {
+                    let (pairs, mut open) = (pairs_of(name), Marks::default());
+                    for text in last::wrap(name, room) { push(inline(&text, title, title, pairs, &mut open)); }
+                }
+                for value in values {
+                    push([Span::styled(" ".repeat(indent), paper.base())].into_iter().chain(value).collect());
+                }
+            }
+        }
+        out
+    }
+}

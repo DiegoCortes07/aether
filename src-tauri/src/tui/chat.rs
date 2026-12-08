@@ -94,6 +94,7 @@ mod panel;
 mod constellation;
 mod memory_confirmation;
 mod selector;
+mod table;
 mod welcome;
 pub(super) mod usage_card;
 #[cfg(test)]
@@ -933,6 +934,17 @@ fn provisional(text: &str) -> std::borrow::Cow<'_, str> {
         return if matches!(words, "`" | "``") { text[..start - 1].into() } else { text.into() };
     }
     if words.starts_with("```") { return text.into(); }
+    // A row of a table waits until it is whole, and its titles until the line under them says they are ones: until then
+    // a table is not told from prose with bars in it.
+    let bar = |line: &str| line.trim_start().starts_with('|');
+    if bar(last) || words.is_empty() {
+        let mut above = text[..start].lines().rev().take_while(|line| bar(line));
+        if let (Some(titles), None) = (above.next(), above.next()) {
+            let from = text[..start].trim_end_matches('\n').len() - titles.len();
+            if start - from == titles.len() + 1 { return text[..from].into(); }
+        }
+        return text[..start].into();
+    }
     if words.chars().all(|c| "*_-+#>` ".contains(c)) { return text[..start].into(); }
     let half = last.chars().rev().take_while(|c| *c == '*').count() % 2;
     let mut shown = text[..text.len() - half].to_owned();
@@ -965,6 +977,11 @@ fn push_cursor(lines: &mut [Line<'static>]) {
 struct Marks {
     bold: bool,
     code: bool,
+}
+
+/// The marks a paragraph holds an even number of: the ones that are read as marks (`inline`).
+fn pairs_of(words: &str) -> Marks {
+    Marks { bold: words.matches("**").count() % 2 == 0, code: words.matches('`').count() % 2 == 0 }
 }
 
 /// One wrapped row of prose as spans: `**bold**` wears `strong` (bold gold in prose; a heading passes its own style, so
@@ -1049,10 +1066,61 @@ fn code_colours(line: &str, plain: Style, keywords: bool) -> Vec<Style> {
     styles
 }
 
+/// The first row of a fenced block that names its language: the name at the left and, once the block is whole, how many
+/// lines it has at the right (chat-design-proposals, proposal 7). Neither is ever cut into two rows.
+fn code_head(language: &str, lines: Option<usize>, room: usize, plain: Style, paper: Paper) -> Line<'static> {
+    let language = tool_cell_clip(language, room);
+    let count = match lines { Some(1) => "1 línea".to_owned(), Some(n) => format!("{n} líneas"), None => String::new() };
+    let count = if cells(&language) + 2 + cells(&count) <= room { count } else { String::new() };
+    let pad = room - cells(&language) - cells(&count);
+    let mut spans = paper.lead();
+    spans.extend([
+        Span::styled("▎", Style::new().fg(theme::mix(paper.ground, LAVENDER, 0.5)).bg(CODE_BG)), Span::styled(" ", plain),
+        Span::styled(language, code_label()), Span::styled(" ".repeat(pad), plain), Span::styled(count, plain.fg(MUTED)), Span::styled(" ", plain),
+    ]);
+    Line::from(spans)
+}
+
+/// How a fenced block says its language; no other words wear it.
+fn code_label() -> Style {
+    Style::new().fg(theme::mix(CODE_BG, LAVENDER, 0.85)).bg(CODE_BG).add_modifier(Modifier::BOLD)
+}
+
+/// What the header of the last block of the newest answer reminds of (`Newest::code`), and what is between it and the
+/// count of lines.
+const COPY_CODE: &str = "/copy código";
+const COPY_GAP: &str = "  ·  ";
+
+/// The reminder written over the blanks of `line`, the header of a block of code, when they are enough. Only on the rows
+/// of a frame, never on the kept ones: a newer answer takes it away from this one, and rows already read do not change.
+fn remind_copy(line: &mut Line<'static>) {
+    let Some(at) = line.spans.iter().position(|span| span.style == code_label()) else { return };
+    let Some(blank) = line.spans.get(at + 1).filter(|span| span.content.trim().is_empty()).cloned() else { return };
+    let Some(free) = blank.width().checked_sub(cells(COPY_CODE) + cells(COPY_GAP)).filter(|free| *free >= 2) else { return };
+    let quiet = blank.style.fg(MUTED);
+    line.spans.splice(at + 1..=at + 1, [Span::styled(" ".repeat(free), blank.style), Span::styled(COPY_CODE, quiet), Span::styled(COPY_GAP, quiet)]);
+}
+
+/// Whether `/copy código` takes a block of `text` that has a header to say it on: the last one, with a language and
+/// closed, and the one the command itself finds.
+fn copies_named_code(text: &str) -> bool {
+    let (mut open, mut last): (Option<(bool, usize)>, Option<(bool, usize)>) = (None, None);
+    for (n, line) in text.split('\n').enumerate() {
+        let Some(language) = line.trim_start().strip_prefix("```") else { continue };
+        match open.take() {
+            Some((named, from)) => last = Some((named, n - from - 1)),
+            None => open = Some((!language.trim().is_empty(), n)),
+        }
+    }
+    open.is_none() && matches!(last, Some((true, lines)) if super::commands::conversation::last_code_block(text).is_some_and(|code| code.split('\n').count() == lines))
+}
+
 /// The rows of one code line: cut every `room` cells (never re-flowed, its indentation kept), each behind the block's
-/// bar and padded to the block's width in `plain`. `colours` is one style per character (`code_colours`).
+/// bar and padded to the block's width in `plain`. A row that goes on with the line before it has `↳` in the place of
+/// the bar, so a cut is told from a line break. `colours` is one style per character (`code_colours`).
 fn code_rows(line: &str, colours: &[Style], room: usize, plain: Style, paper: Paper, out: &mut Vec<Line<'static>>) {
     let bar = Span::styled("▎", Style::new().fg(theme::mix(paper.ground, LAVENDER, 0.5)).bg(CODE_BG));
+    let cut = Span::styled("↳", Style::new().fg(theme::mix(paper.ground, LAVENDER, 0.75)).bg(CODE_BG));
     // Each row is its runs of one colour, so a string or a comment cut by the edge keeps its colour on the next row.
     let mut rows: Vec<Vec<(String, Style)>> = vec![Vec::new()];
     let mut used = 0;
@@ -1069,10 +1137,10 @@ fn code_rows(line: &str, colours: &[Style], room: usize, plain: Style, paper: Pa
         }
         used += w;
     }
-    for row in rows {
+    for (n, row) in rows.into_iter().enumerate() {
         let pad = room.saturating_sub(row.iter().map(|(text, _)| cells(text)).sum());
         let mut spans = paper.lead();
-        spans.extend([bar.clone(), Span::styled(" ", plain)]);
+        spans.extend([if n == 0 { bar.clone() } else { cut.clone() }, Span::styled(" ", plain)]);
         spans.extend(row.into_iter().map(|(text, style)| Span::styled(text, style)));
         spans.push(Span::styled(" ".repeat(pad + 1), plain));
         out.push(Line::from(spans));
@@ -1090,8 +1158,10 @@ fn numbered(body: &str) -> Option<(&str, &str)> {
 /// The body of a final answer (S26): prose wrapped to a readable width and indented, with the common Markdown of a
 /// model's answer drawn in colour instead of shown raw.
 ///
-/// - A fenced block (```) is a darker slot with a bar, its language on the first row and its lines never re-flowed;
-///   strings, numbers and comments are coloured, and keywords too when the fence names a language (`code_colours`).
+/// - A fenced block (```) is a darker slot with a bar, its language and how many lines it has on the first row and its
+///   lines never re-flowed (`↳` where one is cut by the width); strings, numbers and comments are coloured, and keywords
+///   too when the fence names a language (`code_colours`).
+/// - A table has its columns lined up, or is one record per row when they do not fit (`table`).
 /// - `#` headings are bold in the colour of their level (`level_colour`: lavender, cyan, emerald).
 /// - `-`, `*` and `+` items get a `•` in the colour of their depth and a hanging indent; `1.` / `1)` items keep their
 ///   number, in bold cyan.
@@ -1135,7 +1205,8 @@ fn accent_prose(lines: &mut [Line<'static>]) {
         let plain: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
         if plain.trim().to_ascii_lowercase().starts_with("fuentes consultadas") { break; }
         // Conservatively leave technical rows alone, including wrapped URLs and identifiers.
-        if plain.contains("://") || plain.contains(['/', '_', '=', '@', '{', '}']) { continue; }
+        // The columns of a table are told from prose by the blanks between them.
+        if plain.contains("://") || plain.contains(['/', '_', '=', '@', '{', '}']) || plain.trim().contains("   ") { continue; }
         let mut out = Vec::new();
         for span in std::mem::take(&mut line.spans) {
             if span.style != base() || painted >= 4 {
@@ -1174,11 +1245,19 @@ pub(super) fn markdown(text: &str, inner: usize, paper: Paper) -> Vec<Line<'stat
     let code_room = inner.saturating_sub(paper.indent + 3).max(1);
     let code = Style::new().fg(CODE).bg(CODE_BG);
     let base = || paper.base();
-    let pairs_of = |words: &str| Marks { bold: words.matches("**").count() % 2 == 0, code: words.matches('`').count() % 2 == 0 };
     let mut out = Vec::new();
     // `Some(keywords)` inside a fenced block.
     let mut fenced: Option<bool> = None;
-    for line in text.split('\n') {
+    let all: Vec<&str> = text.split('\n').collect();
+    let fence = |line: &str| line.trim_start().starts_with("```");
+    let mut at = 0;
+    while let Some(line) = all.get(at).copied() {
+        if let Some((table, taken)) = (fenced.is_none() && !fence(line)).then(|| table::read(&all[at..])).flatten() {
+            out.extend(table.rows(room, paper));
+            at += taken;
+            continue;
+        }
+        at += 1;
         if let Some(language) = line.trim_start().strip_prefix("```") {
             let language = language.trim();
             fenced = match fenced {
@@ -1186,8 +1265,8 @@ pub(super) fn markdown(text: &str, inner: usize, paper: Paper) -> Vec<Line<'stat
                 None => Some(!language.is_empty() && !NOT_CODE.contains(&language.to_ascii_lowercase().as_str())),
             };
             if fenced.is_some() && !language.is_empty() {
-                let label = code.fg(theme::mix(CODE_BG, LAVENDER, 0.85)).add_modifier(Modifier::BOLD);
-                code_rows(language, &vec![label; language.chars().count()], code_room, code, paper, &mut out);
+                // How many lines it has is known once its closing fence is here.
+                out.push(code_head(language, all[at..].iter().position(|line| fence(line)), code_room, code, paper));
             }
             continue;
         }
@@ -1725,14 +1804,32 @@ pub(super) fn window(log: &Log, width: usize, height: usize, offset: usize) -> V
     lay(log, width, height, offset, None)
 }
 
-/// `window`, which also notes in `spots` where the buttons of every open selector it walked past were drawn.
-fn lay(log: &Log, width: usize, height: usize, offset: usize, mut spots: Option<&mut Vec<Spot>>) -> Vec<Line<'static>> {
+
+/// Where the newest entries a frame paints over are in the drawn conversation (`drawn`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Newest {
+    /// How many rows above the newest one the header of the last block of code of the newest answer is, when
+    /// `/copy código` takes that block.
+    code: Option<usize>,
+}
+
+/// What a walk over the whole log notes besides its rows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Noted {
+    /// The buttons of every open selector.
+    spots: Vec<Spot>,
+    newest: Newest,
+}
+
+/// `window`, which also notes in `noted` where it drew what a click or a frame looks for.
+fn lay(log: &Log, width: usize, height: usize, offset: usize, mut noted: Option<&mut Noted>) -> Vec<Line<'static>> {
     let need = height.saturating_add(offset);
     let mut out: Vec<Line<'static>> = Vec::new();
     let mut newer: Option<&Entry> = None;
     // Only the newest card can still be open (one question at a time, S14); the ones before it were answered or replaced.
     let open_card = log.entries.iter().rposition(|e| matches!(e, Entry::Confirm { .. }));
     let newest_error = log.entries.iter().rposition(|e| matches!(e, Entry::Error(_)));
+    let newest_answer = log.entries.iter().rposition(|e| matches!(e, Entry::Aether { is_final: true, .. }));
     let mut laid = log.laid.borrow_mut();
     laid.begin();
     // Whether the walk reached the oldest entry: then every entry of the log was asked for.
@@ -1760,12 +1857,16 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, mut spots: Option<
         if newer.is_some_and(|n| !matches!(n, Entry::Tool { .. } | Entry::Options { .. })) {
             lines.push(Line::default());
         }
-        if let Some(spots) = spots.as_deref_mut() {
+        if let Some(noted) = noted.as_deref_mut() {
             // Counted from the newest row: the last of these rows is `out.len()` rows above it. (Only a card and an
             // answer's options have buttons, and neither gets the «Respuesta» rows above.)
             let below = out.len() + lines.len();
             let card = matches!(entry, Entry::Confirm { .. });
-            spots.extend(hits.iter().map(|hit| Spot { up: below - 1 - hit.row, x: hit.x, width: hit.width, button: hit.button, card }));
+            noted.spots.extend(hits.iter().map(|hit| Spot { up: below - 1 - hit.row, x: hit.x, width: hit.width, button: hit.button, card }));
+            if let (true, Entry::Aether { text, .. }) = (Some(index) == newest_answer, entry) {
+                noted.newest.code = lines.iter().rposition(|line| line.spans.iter().any(|span| span.style == code_label()))
+                    .filter(|_| copies_named_code(text)).map(|row| below - 1 - row);
+            }
         }
         lines.append(&mut out);
         out = lines;
@@ -1783,12 +1884,19 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, mut spots: Option<
     out.split_off(out.len().saturating_sub(height))
 }
 
-/// The whole conversation drawn at `width` (`window` with no bound) and where the buttons of its open selector are
-/// (chat-decision-selector S2b); no spots when no selector is open.
+/// The whole conversation drawn at `width` (`window` with no bound) and what is where in it: the buttons of its open
+/// selector (chat-decision-selector S2b; no spots when none is open) and the newest entries a frame paints over.
+fn laid_out(log: &Log, width: usize) -> (Vec<Line<'static>>, Noted) {
+    let mut noted = Noted::default();
+    let lines = lay(log, width, usize::MAX, 0, Some(&mut noted));
+    (lines, noted)
+}
+
+/// `laid_out` with the buttons alone.
+#[cfg(test)]
 pub(super) fn drawn(log: &Log, width: usize) -> (Vec<Line<'static>>, Vec<Spot>) {
-    let mut spots = Vec::new();
-    let lines = lay(log, width, usize::MAX, 0, Some(&mut spots));
-    (lines, spots)
+    let (lines, noted) = laid_out(log, width);
+    (lines, noted.spots)
 }
 
 /// The last `height` rows of the log (see `window`).
@@ -2096,6 +2204,10 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
     // where its finished row will stay (chat-design-proposals, proposal 6). Scrolled up, it is with the live rows.
     let (trail, tool) = if reserved > rows && panel.scroll_offset() == 0 { (tool, Vec::new()) } else { (Vec::new(), tool) };
     if !trail.is_empty() && panel.log().ends_in_tool() { extend_trail(&mut lines); }
+    // What is painted over the rows of this frame alone. They end `scroll_offset` rows above the newest one.
+    let seen = |up: usize| (panel.scroll_offset() + lines.len()).checked_sub(up + 1).filter(|row| *row < lines.len());
+    let newest = panel.newest();
+    if let Some(row) = newest.code.and_then(seen) { remind_copy(&mut lines[row]); }
     let tail: Vec<Line<'static>> = shell.into_iter().chain(tool).chain(live).chain(queue).collect();
     // The matches of the chat search on the rows in view (S14, Ctrl+F): these rows end `scroll_offset` rows above the
     // newest drawn row, so row `i` here is row `start + i` of the whole drawn conversation the matches were found in.

@@ -994,6 +994,31 @@ fn all_rail(panel: &Panel) -> String {
     rail_rows(100, 30, panel).0.iter().map(|r| text_of(r)).collect::<Vec<_>>().join("\n")
 }
 
+/// chat-design-proposals, proposal 7: the newest answer's last block says how it is copied, and only on the screen: the
+/// laid out rows, which a selection copies and compares, never change when a newer answer takes the reminder away.
+#[test]
+fn the_last_block_of_the_newest_answer_says_how_to_copy_it_without_changing_the_laid_out_rows() {
+    const HINT: &str = "/copy código  ·  1 línea";
+    let code = |n: usize| format!("Prueba {n}:\n```rust\nlet a{n} = 1;\n```\ny:\n```sh\nls {n}\n```");
+    let (_, tx, mut panel) = fixture(vec![turn("aether", &code(1))], false);
+    let all = all_rail(&panel);
+    assert_eq!(all.matches("/copy").count(), 1, "the last block alone: {all}");
+    assert!(all.lines().any(|row| row.contains("▎ sh") && row.trim_end().ends_with(HINT)), "{all}");
+    let before = panel.rendered_rows();
+    assert!(!before.iter().any(|row| row.spans.iter().any(|s| s.content.contains("/copy"))));
+    tx.send(AetherEvent::Say { text: code(2), is_final: true }).unwrap();
+    panel.poll();
+    let all = all_rail(&panel);
+    assert!(all.matches("/copy").count() == 1 && all.find("ls 1").unwrap() < all.find("/copy").unwrap(), "{all}");
+    assert_eq!(panel.rendered_rows()[..before.len()], before[..], "the rows of the older answer are the ones they were");
+    // Scrolled out of view there is nothing to paint on; too narrow, nothing is painted.
+    rail_rows(100, 8, &panel);
+    panel.scroll_by(6);
+    assert!(!rail_rows(100, 8, &panel).0.iter().any(|row| text_of(row).contains("/copy")));
+    panel.scroll_by(-6);
+    assert!(!rail_rows(30, 30, &panel).0.iter().any(|row| text_of(row).contains("/copy")));
+}
+
 /// chat-design-proposals, proposal 9: the error of a message says how to send it again; that of a command, of an answer
 /// to a question or of an older message does not, because `/retry` would send something else.
 #[test]
