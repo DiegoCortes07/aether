@@ -1,5 +1,7 @@
 # Tarjetas de sesión y terminales
 
+> **Documento histórico:** describe la interfaz de escritorio retirada (Hilo, Columnas y sus tarjetas; ver `odd/tasks/eliminar-ui-escritorio.md`). El único cliente vigente es la TUI `aether-tui`: el radar, el detalle y el chat de AETHER se documentan en [aether-tui.md](aether-tui.md), [aether-tui-commands.md](aether-tui-commands.md) y [README.md](../README.md).
+
 Para iniciar desde una consola, abre Terminales, elige la carpeta y pulsa **Abrir consola**. Tab ofrece completado en PowerShell, por ejemplo para `cd`. Escribe `claude`, `codex`, `agy` u `opencode`: el agente corre dentro de esa consola, sin un proceso duplicado. Radar solo vincula la tarjeta si la coincidencia de agente, inicio y carpeta es única; si es ambigua no la vincula. Cuando el host observa el fin del agente, retira el vínculo y rechaza escrituras protegidas de esa ejecución. Alias o ejecutables invocados directamente pueden saltarse los marcadores y no vincularse. Los lanzamientos directos y **Continuar aquí** siguen disponibles; consulta [Host de terminales](terminal-host.md).
 
 Hilo y Columnas muestran cada sesión de un agente como una **tarjeta**. Se puede preguntar sobre una tarjeta (Preguntar) y,

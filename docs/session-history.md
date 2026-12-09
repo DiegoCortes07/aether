@@ -1,5 +1,7 @@
 # Historial de una sesión de Claude Code
 
+> **Documento histórico:** describe «Continuar aquí» y «Cargar historial» de las tarjetas de la aplicación de escritorio retirada. El módulo `src-tauri/src/backfill.rs` sigue en el árbol, pero la TUI actual no lo conecta; el historial se consulta con `agent-radar-history` ([history-cli.md](history-cli.md)) y el observador lee las transcripciones en vivo (ver [ARCHITECTURE.md](ARCHITECTURE.md)).
+
 Radar recibe los datos de Claude Code por dos caminos en vivo: los hooks HTTP y el seguimiento del archivo de
 transcripción (`~/.claude/projects/<proyecto>/<sesión>.jsonl`), que solo lee lo que se añade **después** de empezar a
 mirarlo. Por eso una sesión que ya venía en marcha antes de que Radar la viera (Radar reiniciado, o una sesión que
