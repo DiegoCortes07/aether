@@ -191,6 +191,7 @@ impl Guardrails {
 struct TurnTools {
     aether: Arc<Aether>,
     user: String,
+    original: Option<String>,
     profile: Option<String>,
     delegation_only: Option<PathBuf>,
     budget: usize,
@@ -352,7 +353,7 @@ impl mcp_rpc::ToolHost for TurnTools {
         // Rows the tool writes read `mcp`; the scope ends with this call, on this (bridge) thread only.
         let _transport = crate::persistence::transport_scope("mcp");
         let mut sources = self.sources.lock().unwrap_or_else(|e| e.into_inner());
-        match self.aether.dispatch_call(&call, &self.user, self.profile.as_deref(), self.delegation_only.as_deref(), self.budget, Some(&mut sources)) {
+        match self.aether.dispatch_call_with_origin(&call, &self.user, self.profile.as_deref(), self.delegation_only.as_deref(), self.budget, Some(&mut sources), self.original.as_deref()) {
             ToolOutcome::Result(text) => {
                 self.guards.lock().unwrap_or_else(|e| e.into_inner()).record(&call, &text);
                 let refused = text.starts_with("refused: ");
@@ -377,6 +378,10 @@ impl Aether {
     }
 
     fn native_turn_within(&self, input: &NativeInput<'_>, runner: &dyn NativeRunner, wall_clock: Duration) -> Result<String, AssistantError> {
+        self.native_turn_with_origin(input, runner, wall_clock, None)
+    }
+
+    fn native_turn_with_origin(&self, input: &NativeInput<'_>, runner: &dyn NativeRunner, wall_clock: Duration, original: Option<&str>) -> Result<String, AssistantError> {
         let unavailable = |why: String| AssistantError::new(NATIVE_UNAVAILABLE, why);
         let Some(engine) = self.engine() else { return Err(unavailable("No pude iniciar el turno nativo por MCP: el motor no está listo. Reinicia el chat e inténtalo de nuevo.".into())) };
         let exe = bridge_exe().map_err(|e| unavailable(format!("No pude iniciar el turno nativo por MCP: no encontré el ejecutable de AETHER ({e}). Reinstala o recompila aether-tui e inténtalo de nuevo.")))?;
@@ -385,6 +390,7 @@ impl Aether {
         let host = Arc::new(TurnTools {
             aether: engine,
             user: input.user.to_owned(),
+            original: original.map(str::to_owned),
             profile: input.profile.map(str::to_owned),
             delegation_only: input.delegation_only.map(Path::to_path_buf),
             budget: context::TOOL_RESULT_BYTES.saturating_sub(128),
@@ -468,7 +474,7 @@ impl Aether {
             if input.delegation_only.is_some() { return Ok(asked.question); }
             // What the model called after the question, and what the turn left, wait behind it instead of being dropped
             // (the research card keeps nothing behind it, as in the envelope loop).
-            if !asked.intent { self.keep_backlog(backlog::Backlog::after_ask(input.user, input.profile, &asked.call, &asked.later, &[], &[]).map(backlog::Backlog::from_native_turn)); }
+            if !asked.intent { self.keep_backlog(backlog::Backlog::after_ask(input.user, input.profile, &asked.call, &asked.later, &[], &[]).map(|b| b.with_original(original).from_native_turn())); }
             return Ok(self.finish_turn(&asked.question, input.save_transcript));
         }
         let ran_out = timed_out.load(Ordering::SeqCst) || matches!(&result, Err(e) if e.code == "timeout");
@@ -545,6 +551,7 @@ pub(super) struct NativeEngine { id: &'static str, runner: Arc<dyn NativeRunner>
 /// The part of the turn's loop state a native turn is built from (everything is what the first envelope step would use).
 pub(super) struct NativeTurn<'a> {
     pub user: &'a str,
+    pub original: Option<&'a str>,
     pub user_limit: usize,
     pub history: &'a [(String, String)],
     pub session_id: Option<&'a str>,
@@ -648,7 +655,7 @@ impl Aether {
             user: t.user, profile: t.profile, delegation_only: None, engine: native.id, model: Some(&native.model), effort: native.effort.as_deref(),
             system: &system, prompt: message, extra_catalogs: &catalogs, save_transcript: !t.engine.is_direct_api(), meter: native.meter.clone(), research, sources: Mutex::new(sources),
         };
-        Some(self.native_turn(&input, native.runner.as_ref()))
+        Some(self.native_turn_with_origin(&input, native.runner.as_ref(), NATIVE_WALL_CLOCK, t.original))
     }
 
     /// One call of this turn in the books, like the envelope's steps: who answered, and (CLI engines) the entry in the usage

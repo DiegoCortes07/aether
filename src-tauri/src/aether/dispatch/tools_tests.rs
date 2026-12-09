@@ -2020,6 +2020,111 @@ fn dispatch(r: &Rig, slug: &str) -> String {
     r.aether.say("sí").unwrap().reply
 }
 
+// Exercise the real native transport with a deterministic MCP client, not a live AI provider.
+struct MissionNative(serde_json::Value, Mutex<Vec<(String, serde_json::Value)>>);
+impl crate::aether::native_turn::NativeRunner for MissionNative {
+    fn run_native(&self, req: &crate::aether::native_turn::NativeRequest<'_>, _: &AtomicBool,
+        _: &(dyn Fn(&str) + Sync),
+    ) -> Result<crate::aether::native_turn::NativeAnswer, AssistantError> {
+        use serde_json::{json, Value};
+        let config = &req.mcp_config["mcpServers"]["aether"]["args"];
+        let mut client = crate::aether::mcp_bridge::Client::connect(config[2].as_str().unwrap(), config[4].as_str().unwrap(), Duration::from_secs(5)).unwrap();
+        let mut rpc = |id, method, params| {
+            let line = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string();
+            let result = client.exchange(&line).unwrap();
+            serde_json::from_str::<Value>(result.last().unwrap()).unwrap()
+        };
+        let _ = rpc(1, "initialize", json!({"protocolVersion": "2025-06-18"}));
+        let _ = rpc(2, "tools/list", json!({}));
+        let mut calls = self.1.lock().unwrap();
+        let name = if calls.is_empty() { "dispatch_mission" } else { "mission_status" };
+        let args = if calls.is_empty() { self.0.clone() } else { json!({"mission": "exacto"}) };
+        let response = rpc(3, "tools/call", json!({"name": name, "arguments": args}));
+        calls.push((name.into(), response));
+        Ok(crate::aether::native_turn::NativeAnswer { text: "Aquí está el estado.".into(), ..Default::default() })
+    }
+}
+
+#[test]
+fn dependable_multiline_request_reaches_one_agent_only_after_approval() {
+    exact_chat_handoff(false, "  Encarga a un agente arreglar el CSS.\n\tSolo menu.css; no publiques.\nAceptación: conservar `nav  > a`.  ");
+}
+
+#[test]
+fn dependable_native_multiline_handoff_and_status_use_the_same_gates() {
+    exact_chat_handoff(true, "Encarga a un agente arreglar el CSS.\nSolo menu.css; no publiques.");
+}
+
+#[test]
+fn dependable_one_line_task_only_call_cannot_drop_constraints() {
+    exact_chat_handoff(false, "Encarga a un agente corregir menu.css y adjuntar una captura del resultado");
+    exact_chat_handoff(false, "Encarga a un agente corregir el contraste del menú, toca únicamente menu.css y mantén exactamente `nav  > a`; aceptación: contraste AA y no publiques nada.");
+}
+
+#[test]
+fn dependable_quoted_instruction_and_later_launch_keep_the_inline_route() {
+    use serde_json::json;
+    let r = rig();
+    let literal = "Conserva  DOS espacios y no cambies menu.css.";
+    r.model(&[call("dispatch_mission", json!({"repo": r.repo(), "instruction": {"verbatim": literal}, "slug": "literal"}))]);
+    let question = r.aether.say(&format!("Envía literalmente «{literal}» al agente aislado")).unwrap().reply;
+    assert!(question.contains("Conserva DOS espacios") && !question.contains("handoff"), "{question}");
+    assert!(r.host.spawned.lock().unwrap().is_empty());
+    assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho."));
+    assert!(wait_for(|| r.host.log.lock().unwrap().iter().any(|s| s.starts_with(&format!("n1:{literal} ")))));
+    let r = rig();
+    r.model(&[call("dispatch_mission", json!({"repo": r.repo(), "task": "revisa el CSS", "slug": "continuacion"}))]);
+    let question = r.aether.say("lánzalo").unwrap().reply;
+    assert!(question.contains("revisa el CSS") && !question.contains("handoff"), "{question}");
+    assert!(r.host.spawned.lock().unwrap().is_empty());
+    assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho. Creé el worktree"));
+    assert_eq!(r.host.spawned.lock().unwrap().len(), 1);
+}
+
+fn exact_chat_handoff(native: bool, request: &str) {
+    use serde_json::json;
+    let r = rig();
+    let store = crate::aether::edit::handoff::HandoffStore::new(r.t.root.join(".handoffs"));
+    *r.aether.handoff_store.lock().unwrap() = Some(store.clone());
+    let worktree = r.t.root.join("proj-worktrees").join("exacto");
+    let args = json!({"repo": r.repo(), "task": "arregla el CSS", "slug": "exacto", "user_request": "Texto inventado por el modelo"});
+    let runner = Arc::new(MissionNative(args.clone(), Mutex::new(Vec::new())));
+    if native {
+        r.aether.attach();
+        r.aether.assistant.set_claude(r.script.clone());
+        r.aether.assistant.set_engine("claude", false, 1).unwrap();
+        let mock = runner.clone();
+        r.aether.set_native_runner_for(Arc::new(move |_| Some(mock.clone() as Arc<dyn crate::aether::native_turn::NativeRunner>)));
+    } else {
+        r.model(&[call("dispatch_mission", args)]);
+    }
+    let proposal = r.aether.say(request).unwrap().reply;
+    assert!(proposal.starts_with("Para esto necesito tu OK"), "{proposal}");
+    assert!(r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Confirm { parts, .. }
+        if parts.iter().any(|part| part.label == "Petición original del usuario" && part.text == request))));
+    assert!(!worktree.exists());
+    assert!(r.host.spawned.lock().unwrap().is_empty());
+    assert!(!r.t.root.join(".handoffs").exists());
+    let approved = r.aether.say("sí").unwrap().reply;
+    assert!(approved.starts_with("Hecho. Creé el worktree"), "{approved}");
+    let id = r.memory.mission_briefs()[0].id.clone();
+    let handoff = store.path_for(&id).unwrap();
+    let contents = std::fs::read_to_string(&handoff).unwrap();
+    assert!(contents.contains(&format!("\n{request}\n")));
+    assert!(!contents.contains("Texto inventado por el modelo"));
+    assert!(wait_for(|| r.host.log.lock().unwrap().iter().any(|line| line.starts_with("n1:Lee primero el handoff:") && line.ends_with(handoff.to_str().unwrap()))));
+    assert_eq!(r.host.spawned.lock().unwrap().len(), 1);
+    if native {
+        r.aether.say("¿Cuál es el estado de la misión exacto?").unwrap();
+        let calls = runner.1.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1].0, "mission_status");
+        let content = calls[1].1["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(content.contains("\"verification\":\"unobserved\""), "{content}");
+        assert_eq!(r.host.spawned.lock().unwrap().len(), 1);
+    }
+}
+
 #[test]
 fn dependable_mission_followup_needs_deliverables_and_current_full_verification() {
     use serde_json::json;

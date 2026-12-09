@@ -426,6 +426,31 @@ fn failed_verify_on_head(worktree: &Path) -> Option<String> {
     ))
 }
 
+/// Keep routine launch-only chat on its existing route. A user-authored scope, prohibition, or acceptance
+/// qualifier needs the exact-request route even if the model only supplied a short task summary.
+pub(in crate::aether) fn request_needs_handoff(text: &str, task: &str) -> bool {
+    let text = text.trim();
+    let lower = text.to_lowercase();
+    let proposed = task.to_lowercase();
+    // Even without a constraint keyword, a shorter tool argument cannot replace the user's
+    // authored brief. Keep routing-only turns and separately queued agent tasks on their own paths.
+    let single = crate::aether::backlog::split_chained_request(text).len() == 1
+        && ![" agentes", " agents", " y otro ", " y otra ", " and another "].iter().any(|p| lower.contains(p));
+    if single && !proposed.is_empty() {
+        let brief = ["encarga a un agente ", "pide a un agente ", "agente para ", "agent to ", "delegate the task "]
+            .iter().find_map(|prefix| lower.split_once(prefix).map(|(_, brief)| brief));
+        if brief.is_some_and(|b| !b.trim().is_empty() && !proposed.contains(b.trim())) { return true; }
+        // A second deliverable omitted from the proposed task must be shown on the card.
+        if [" y ", " and ", ", "].iter().filter_map(|sep| lower.split_once(sep).map(|(_, tail)| tail.trim()))
+            .any(|tail| tail.split_whitespace().count() >= 3 && !proposed.contains(tail)) { return true; }
+    }
+    text.contains(['\n', '\r', ';', '`']) || text.split(|c: char| !c.is_alphabetic())
+        .map(str::to_lowercase)
+        .any(|word| matches!(word.as_str(), "solo" | "solamente" | "únicamente" | "exclusivamente" | "excepto"
+            | "sin" | "no" | "mantén" | "conserva" | "aceptación" | "criterio" | "criterios" | "requisito" | "requisitos"
+            | "only" | "except" | "without" | "never" | "not" | "preserve" | "acceptance" | "criteria" | "must" | "unless"))
+}
+
 /// A terminal prompt is evidence only on the mission's exact live host, not another terminal in the same folder.
 fn host_waiting(term: &dyn crate::assistant::actions::Terminals, terminals: &[crate::terminal::protocol::SessionInfo],
     hosted: &str, program: &str, waiting: &[String],
@@ -593,15 +618,33 @@ impl Aether {
     }
 
     pub(in crate::aether) fn dispatch_mission_with(&self, call: &Call, authorization: crate::aether::LaunchAuthorization) -> ToolOutcome {
+        self.dispatch_mission_impl(call, authorization, None)
+    }
+
+    /// The normal chat engine supplies the original turn out of band, after mediation. Route through the same planning
+    /// checks as any mission, but always use a confirmed handoff for this isolated request.
+    pub(in crate::aether) fn dispatch_chat_handoff(&self, call: &Call, user_request: &str) -> ToolOutcome {
+        self.dispatch_mission_impl(call, crate::aether::LaunchAuthorization::Proposal, Some(user_request))
+    }
+
+    fn dispatch_mission_impl(&self, call: &Call, authorization: crate::aether::LaunchAuthorization, user_request: Option<&str>) -> ToolOutcome {
         const TOOL: &str = "dispatch_mission";
         let epoch = self.launch_epoch();
 
         // An explicit "no task" leaves the task empty: nothing is invented, nothing is typed, and it is always asked.
         let explicit = match self.explicit_no_task(TOOL, call) { Ok(explicit) => explicit, Err(refused) => return refused };
-        let brief = if !explicit && authorization == crate::aether::LaunchAuthorization::Proposal && self.turn_edits_frozen() {
-            match HandoffBrief::from_args(&call.args) {
-                Ok(brief) => Some(brief),
-                Err(why) => return self.refuse(TOOL, &why),
+        if user_request.is_some() && !explicit && !matches!(call.text("isolation").trim(), "" | "worktree") {
+            return self.refuse(TOOL, "el handoff de la petición requiere un worktree Git aislado");
+        }
+        let brief = if !explicit && authorization == crate::aether::LaunchAuthorization::Proposal && (user_request.is_some() || self.turn_edits_frozen()) {
+            if user_request.is_some() && !self.turn_edits_frozen() && call.args.get("handoff").is_none() {
+                let task = call.text("task");
+                Some(HandoffBrief { objective: task, context: String::new(), constraints: String::new(), format: String::new(), plan: String::new(), acceptance: String::new() })
+            } else {
+                match HandoffBrief::from_args(&call.args) {
+                    Ok(brief) => Some(brief),
+                    Err(why) => return self.refuse(TOOL, &why),
+                }
             }
         } else { None };
         let (task, danger) = if explicit {
@@ -683,7 +726,7 @@ impl Aether {
             (false, true) => crate::aether::edit::handoff::with_task_done_instruction(task),
         };
         let request = MissionRequest { id, plan, program: pick.program, label: pick.label, reason: pick.reason, task, launch, note, recommended, in_words: !choosing, motive: None };
-        if let Some(brief) = brief { return self.ask_delegation(request, brief, danger); }
+        if let Some(brief) = brief { return self.ask_delegation(request, brief, danger, user_request); }
         // The mission's own repo decides: a project may be stricter than the global autonomy, never looser than its master switch.
         let settings_allow = self.assistant.memory().is_some_and(|m| {
             let s = m.effective_autonomy_for(Some(&request.plan.repo.to_string_lossy())); s.auto_spawn && s.auto_message

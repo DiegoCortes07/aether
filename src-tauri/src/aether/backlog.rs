@@ -157,6 +157,8 @@ pub(super) struct Backlog {
     question: String,
     /// The user's words of the turn that asked: what a queued call is mediated against, and what a continuation goes on with.
     pub(super) request: String,
+    /// Original chat text, kept apart from mediation input and the later confirmation reply.
+    pub(super) original: Option<String>,
     /// The profile that turn was bound to.
     pub(super) profile: Option<String>,
     calls: VecDeque<Call>,
@@ -185,9 +187,14 @@ impl Backlog {
         let refused = unrun.iter().filter(|(_, why)| !why.starts_with("Bloqueado por seguridad")).cloned().collect();
         let total = calls.len() + 1;
         let steps = clean_steps(remaining_steps.iter().cloned()).into();
-        let mut backlog = Self { question: String::new(), request: request.to_owned(), profile: profile.map(str::to_owned), calls, overflow, steps, refused, attended: 1, total, transport: "envelope" };
+        let mut backlog = Self { question: String::new(), request: request.to_owned(), original: None, profile: profile.map(str::to_owned), calls, overflow, steps, refused, attended: 1, total, transport: "envelope" };
         backlog.asked(&asking.tool);
         (backlog.has_calls() || backlog.unfinished()).then_some(backlog)
+    }
+
+    pub(super) fn with_original(mut self, original: Option<&str>) -> Self {
+        self.original = original.map(str::to_owned);
+        self
     }
 
     /// The backlog of a native turn: its queued calls came over the MCP bridge, so they read `mcp` when they run.
@@ -427,7 +434,7 @@ impl Aether {
             self.publish_tasks(backlog.pending_labels());
             // The rows and questions of a call read the transport it came over, not the thread of the user's answer.
             let _transport = crate::persistence::transport_scope(backlog.transport);
-            match self.dispatch_call(&call, &backlog.request, backlog.profile.as_deref(), None, context::TOOL_RESULT_BYTES.saturating_sub(128), None) {
+            match self.dispatch_call_with_origin(&call, &backlog.request, backlog.profile.as_deref(), None, context::TOOL_RESULT_BYTES.saturating_sub(128), None, backlog.original.as_deref()) {
                 ToolOutcome::Result(text) => {
                     backlog.record(&call.tool, &text);
                     self.publish_tasks(backlog.pending_labels());
@@ -466,7 +473,7 @@ impl Aether {
         let mut seeds = vec![format!("[AETHER] {status}: {} -> {}\n", clean(&confirmed, 300), answered)];
         seeds.extend(results);
         seeds.extend(backlog.unfinished_seed());
-        match self.think_with_seed(&backlog.request, user_limit, history, session_id, engine, backlog.profile.as_deref(), seeds, backlog.overflow.iter().take(MAX_QUEUED).map(call_label).chain(backlog.steps.iter().cloned()).collect(), CONTINUE_STEPS, false, None, None) {
+        match self.think_with_origin(&backlog.request, user_limit, history, session_id, engine, backlog.profile.as_deref(), seeds, backlog.overflow.iter().take(MAX_QUEUED).map(call_label).chain(backlog.steps.iter().cloned()).collect(), CONTINUE_STEPS, false, None, None, backlog.original.as_deref()) {
             Ok(continued) if !continued.is_empty() => format!("{reply}\n\n{continued}"),
             _ => reply,
         }
