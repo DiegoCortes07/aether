@@ -873,9 +873,9 @@ pub fn resolve_program_launch(
                 (PROGRAM_AGY, Some(r)) => vec!["--conversation".into(), r.into()],
                 (_, Some(r)) => vec!["--session".into(), r.into()], // opencode
             };
-            // OpenCode's root interface accepts --session but not --model. Its mini interface accepts both and stays
-            // interactive (unlike `run`). Keep the root interface for launches and resumes without an explicit model.
-            if id == PROGRAM_OPENCODE && options.model.is_some() { args.insert(0, "mini".into()); }
+            // The root TUI treats `!` in the first instruction as a shell shortcut. Mini takes literal task text
+            // and supports model selection. Preserve the original UI when simply resuming without a model.
+            if id == PROGRAM_OPENCODE && (resume.is_none() || options.model.is_some()) { args.insert(0, "mini".into()); }
             args.extend(flags);
             Ok(ResolvedProgram { argv: launch(target, args, env), env: Vec::new(), linked_session_id: linked_resume.or(seeded), handoff: None })
         }
@@ -1515,7 +1515,9 @@ mod tests {
         assert_eq!(codex.argv, cmd_prefix(&fake.dir.join(shim("codex"))), ".cmd runs through cmd.exe /d /c");
         assert!(codex.linked_session_id.is_none());
         let opencode = resolve_program("opencode", &env).unwrap();
-        assert_eq!(opencode.argv, cmd_prefix(&fake.dir.join(shim("opencode"))));
+        let mut mini = cmd_prefix(&fake.dir.join(shim("opencode")));
+        mini.push("mini".into());
+        assert_eq!(opencode.argv, mini);
         assert!(opencode.linked_session_id.is_none());
         let agy = resolve_program("agy", &env).unwrap();
         assert_eq!(agy.argv, vec![OsString::from(fake.dir.join(shim("agy")))]);
@@ -1602,14 +1604,14 @@ mod tests {
     }
 
     #[test]
-    fn opencode_uses_mini_only_with_a_selected_model() {
+    fn opencode_uses_mini_for_new_tasks_and_for_explicit_models() {
         let fake = FakePath::of(&["opencode"]);
         let env = fake.env();
         for resume in [None, Some("ses_0123456789abcdef")] {
             for model in [None, Some("opencode/deepseek-v4.1-flash-free")] {
                 let r = resolve_program_launch("opencode", resume, &opts(model, None), &env).unwrap();
                 let mut want = cmd_prefix(&fake.dir.join(shim("opencode")));
-                if model.is_some() { want.push("mini".into()); }
+                if resume.is_none() || model.is_some() { want.push("mini".into()); }
                 if let Some(id) = resume { want.extend(["--session", id].map(OsString::from)); }
                 if let Some(id) = model { want.extend(["--model", id].map(OsString::from)); }
                 assert_eq!(r.argv, want, "resume={resume:?}, model={model:?}");

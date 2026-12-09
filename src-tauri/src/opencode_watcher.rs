@@ -73,7 +73,8 @@ impl OpenCodeWatcher {
             if self.stop.load(Ordering::SeqCst) { return; }
             let Some(id) = v["id"].as_str().filter(|s| valid_id(s)) else { continue; };
             let parent = v["parentID"].as_str().filter(|p| valid_id(p)).map(|p| format!("opencode:{p}"));
-            let project = clean_directory(&v["directory"]);
+            // v2.4.2 nests the working directory under location; retain support for older listings.
+            let project = clean_directory(&v["location"]["directory"]).or_else(|| clean_directory(&v["directory"]));
             if !state.sessions.contains_key(id) && state.sessions.len() < TRACK_CAP {
                 let created = v["time"]["created"].as_u64();
                 let baseline = reconnect || !created.is_some_and(|t| t >= self.started);
@@ -396,6 +397,18 @@ mod independent_security {
             }
         }
     }
+    #[test]
+    fn opencode_v2_location_supplies_the_project_for_session_linking() {
+        let (w, seen) = setup();
+        w.poll_with(&mut |_| Ok(json!({"data":[]})));
+        w.poll_with(&mut |path| Ok(if path == "/api/session" {
+            json!({"data":[{"id":"ses_new", "time":{"created":u64::MAX}, "location":{"directory":"C:/test/work"}}]})
+        } else { json!({"data":[{"id":"m1", "type":"user", "text":"Hola!"}]}) }));
+        let events = seen.lock().unwrap();
+        assert!(events.iter().any(|e| e.kind == Kind::SessionStart));
+        assert!(events.iter().all(|e| e.project.as_deref() == Some("C:/test/work")));
+    }
+
     #[test]
     fn parent_ids_and_session_context_limits() {
         for (parent, expected) in [

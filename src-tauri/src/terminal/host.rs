@@ -105,8 +105,11 @@ fn env_lookup(key: &str) -> Option<String> {
     std::env::var(key).ok()
 }
 
-fn configure_pty_command(mut cmd: CommandBuilder, cwd: &Path) -> CommandBuilder {
+fn configure_pty_command(mut cmd: CommandBuilder, cwd: &Path, program: &str) -> CommandBuilder {
     cmd.cwd(cwd);
+    // OpenCode mini reads PWD even on Windows. Inheriting the host's value would create its
+    // session in the host's project instead of the validated launch directory.
+    if program == protocol::PROGRAM_OPENCODE { cmd.env("PWD", cwd); }
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
     // A host started with credentials in its environment must not pass them to PTY children.
@@ -659,7 +662,7 @@ impl Host {
         if program_id == console::PROGRAM_SHELL {
             console::ensure_shell_files(&env_lookup).map_err(|_| TermError::spawn_failed())?;
         }
-        let mut cmd = configure_pty_command(CommandBuilder::from_argv(program.argv.clone()), &cwd);
+        let mut cmd = configure_pty_command(CommandBuilder::from_argv(program.argv.clone()), &cwd, program_id);
         for (key, value) in &program.env {
             cmd.env(key, value);
         }
@@ -1057,6 +1060,16 @@ mod tests {
         assert!(result.unwrap()["id"].is_string());
     }
 
+    #[test]
+    fn opencode_pwd_is_the_validated_terminal_folder_not_the_hosts_folder() {
+        for (program, expected) in [("opencode", "worktree"), ("claude", "host"), ("codex", "host"), ("agy", "host"), ("gentle-shell", "host")] {
+            let mut cmd = CommandBuilder::from_argv(vec!["fixture".into()]);
+            cmd.env("PWD", "host");
+            let cmd = configure_pty_command(cmd, Path::new("worktree"), program);
+            assert_eq!(cmd.get_env("PWD"), Some(OsStr::new(expected)), "{program}");
+        }
+    }
+
     fn assert_pty_removes_keys(anthropic: &str, openai: &str) {
         let mut cmd = CommandBuilder::from_argv(vec!["fixture.exe".into()]);
         cmd.env(anthropic, "synthetic");
@@ -1064,7 +1077,7 @@ mod tests {
         for key in ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"] {
             assert!(cmd.get_env(key) == Some(OsStr::new("synthetic")), "fixture missing {key}");
         }
-        let cmd = configure_pty_command(cmd, Path::new("fixture-dir"));
+        let cmd = configure_pty_command(cmd, Path::new("fixture-dir"), "opencode");
         for key in ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", anthropic, openai] {
             assert!(cmd.get_env(key).is_none(), "{key} present");
         }
@@ -1088,7 +1101,7 @@ mod tests {
         cmd.env("ANTHROPIC_API_KEY_FILE", "keep");
         cmd.env("TERM", "old-term");
         cmd.env("COLORTERM", "old-color");
-        let cmd = configure_pty_command(cmd, Path::new("fixture-dir"));
+        let cmd = configure_pty_command(cmd, Path::new("fixture-dir"), "claude");
         for (key, expected) in [
             ("AETHER_TEST_PTY_SENTINEL", "keep"),
             ("ANTHROPIC_API_KEY_FILE", "keep"),

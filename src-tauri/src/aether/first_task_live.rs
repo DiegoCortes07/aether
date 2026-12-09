@@ -7,7 +7,8 @@
 //! AETHER_LIVE_AGENT=gentle-shell cargo test --lib -- --ignored --nocapture first_task_live
 //! ```
 //!
-//! `AETHER_LIVE_AGENT` is `gentle-shell` (default), `claude` or `codex`; `AETHER_LIVE_CWD` is the folder the agent
+//! `AETHER_LIVE_AGENT` is `gentle-shell` (default), `claude`, `codex` or `opencode`. Use an isolated OpenCode profile
+//! for its real feed check; `AETHER_LIVE_MODEL` optionally selects its model. `AETHER_LIVE_CWD` is the folder the agent
 //! starts in (default: a new empty one); `AETHER_LIVE_TASK` is the prompt (default: a one-word answer); `AETHER_LIVE_HOST_EXE` is a build of Radar that understands
 //! `--terminal-host` (default: `target/debug/aether-tui.exe`, then `target/release`).
 use std::path::PathBuf;
@@ -147,7 +148,15 @@ fn a_real_agent_started_in_the_host_takes_its_first_task() {
         if let AetherEvent::Say { text, .. } = e { sink.lock().unwrap().push((born.elapsed(), text.clone())); }
     }), Arc::new(workspace::SystemRunner), Duration::from_secs(60));
 
-    let hosted = live.spawn(&program, &cwd.to_string_lossy(), "live").expect("the host starts the program");
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let watcher = (program == "opencode").then(|| {
+        let sink = observed.clone();
+        let w = crate::opencode_watcher::OpenCodeWatcher::new(Arc::new(move |e| sink.lock().unwrap().push(e)), Arc::new(true.into()));
+        w.poll(); // Baseline before launching: old sessions cannot satisfy the test.
+        w
+    });
+    let options = LaunchOptions { model: std::env::var("AETHER_LIVE_MODEL").ok(), ..Default::default() };
+    let hosted = live.spawn_launch(&program, &cwd.to_string_lossy(), "live", &options).expect("the host starts the program");
     // «login» is on the list of words a question to the user carries: the task's own echo must not hold Enter back.
     let task = std::env::var("AETHER_LIVE_TASK").unwrap_or_else(|_| "Responde solo con la palabra: login. No uses herramientas ni modifiques nada.".into());
     aether.deliver_later(hosted.clone(), task.clone(), false);
@@ -158,6 +167,30 @@ fn a_real_agent_started_in_the_host_takes_its_first_task() {
     std::thread::sleep(Duration::from_secs(8));
     let screen = live.tail(&hosted, 60).unwrap_or_default();
     let rows: Vec<String> = memory.audit_list(20).into_iter().filter(|a| a.action_kind == "aether_task").map(|a| a.execution_status).collect();
+    let mut received = false;
+    if let Some(w) = watcher {
+        let end = Instant::now() + Duration::from_secs(25);
+        while Instant::now() < end {
+            w.poll();
+            let list = live.list().unwrap_or_default();
+            let events = observed.lock().unwrap();
+            for (id, sid) in crate::terminal::protocol::session_links(&list, &events) {
+                if id == hosted { live.client.link(&id, &sid).unwrap(); }
+            }
+            received = list.iter().filter(|s| s.id == hosted && s.alive).filter_map(|s| s.linked_session_id.as_deref())
+                .any(|sid| events.iter().any(|e| e.session_id == sid && e.kind == crate::model::Kind::Prompt && e.text.as_deref() == Some(&task)));
+            if received { break; }
+            drop(events);
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        if !received {
+            let events = observed.lock().unwrap();
+            println!("OpenCode feed: {} session starts, {} matching prompts; linked={}",
+                events.iter().filter(|e| e.kind == crate::model::Kind::SessionStart).count(),
+                events.iter().filter(|e| e.kind == crate::model::Kind::Prompt && e.text.as_deref() == Some(&task)).count(),
+                live.list().unwrap_or_default().iter().any(|s| s.id == hosted && s.linked_session_id.is_some()));
+        }
+    }
     let _ = live.kill(&hosted);
     std::thread::sleep(Duration::from_millis(500));
     let _ = live.client.shutdown_host();
@@ -176,7 +209,8 @@ fn a_real_agent_started_in_the_host_takes_its_first_task() {
 
     let says = says.lock().unwrap();
     let writes = live.writes.lock().unwrap();
-    assert_eq!(writes.iter().filter(|(_, w)| w.contains("Responde solo") && w.ends_with("ok")).count(), 1, "the task is typed exactly once");
+    assert_eq!(writes.iter().filter(|(_, w)| w == &format!("{task:?} -> ok")).count(), 1, "the task is typed exactly once");
+    if program == "opencode" { assert!(received, "no matching prompt observed in the live linked OpenCode session"); }
     assert!(says.iter().any(|(_, text)| text.starts_with("Ya le pasé la tarea")), "text and Enter went in: {says:?}");
     // A one-word answer can be over before the screen counts as working; Gentle Shell, the reported case, never is.
     if program == "gentle-shell" {
