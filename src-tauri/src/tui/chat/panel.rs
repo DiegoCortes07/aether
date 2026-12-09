@@ -659,6 +659,10 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         self.engine.as_ref().map_or_else(Vec::new, |engine| engine.mission_project_groups())
     }
 
+    pub(in crate::tui) fn mission_briefs(&self) -> Vec<crate::persistence::MissionBrief> {
+        self.engine.as_ref().and_then(|e| e.live_memory()).map_or_else(Vec::new, |m| m.mission_briefs())
+    }
+
     /// A chat over `engine`. It opens empty (S27): the turns of earlier sessions stay stored, and the engine still gives
     /// them to the model as context, but they are not drawn again; only what is said from now on is.
     pub(in crate::tui) fn new(engine: Arc<dyn Engine>, events: Receiver<AetherEvent>) -> Self {

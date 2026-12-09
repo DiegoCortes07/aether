@@ -371,7 +371,10 @@ impl Content {
     /// Whether `other` draws the same screen. `tree` also carries the raw ages, which move without the text
     /// moving («<1 min» stays «<1 min»), so they are compared through the text and the identity instead.
     fn same_screen(&self, other: &Content) -> bool {
-        let identity = |c: &Content| c.tree.iter().map(|l| match l { tree::TreeLine::Session { row, .. } => (row.source.clone(), row.depth, row.role.clone(), row.unread, row.alias.clone()), tree::TreeLine::Header { .. } => (None, 0, None, false, None) }).collect::<Vec<_>>();
+        let identity = |c: &Content| c.tree.iter().map(|l| match l {
+            tree::TreeLine::Session { row, .. } => (row.source.clone(), row.depth, row.role.clone(), row.unread, row.alias.clone(), row.nick.clone()),
+            tree::TreeLine::Header { .. } => (None, 0, None, false, None, None),
+        }).collect::<Vec<_>>();
         self.header == other.header
             && self.filter == other.filter
             && self.radar == other.radar
@@ -387,6 +390,13 @@ impl Content {
 /// Ages move without events, so the panels are rebuilt from the cached events at least this often (ms).
 const AGE_BUCKET_MS: u64 = 10_000;
 
+struct SessionNick {
+    group: String,
+    name: String,
+    /// A provisional first-prompt name can be replaced when this mission is recorded.
+    awaiting_brief: Option<String>,
+}
+
 /// The panels' state: the cached events, the selection and the text built from them. Rebuilt only when the mirror's
 /// change key or coverage moved, a key changed the selection, or the age bucket turned; never clones the store.
 #[derive(Default)]
@@ -394,6 +404,7 @@ struct Board {
     events: Vec<AgentEvent>,
     /// Bounded, trusted display associations from this chat engine's remembered missions.
     mission_groups: Vec<(String, String)>,
+    mission_briefs: Vec<crate::persistence::MissionBrief>,
     hosted: Vec<crate::terminal::protocol::SessionInfo>,
     host_current: bool,
     host_known: bool,
@@ -440,10 +451,9 @@ struct Board {
     mention_files: mention::Files,
     /// The names this computer gives the hosted terminals (`/alias`, `r`), by host id, as `tui-settings.json` keeps them.
     aliases: settings::Aliases,
-    /// The nickname each root session got (id -> (project + program group, nickname)), fixed the first time a source
-    /// exists and never changed for the life of the run (panel-agentes-apodos S4). Sessions that left stay: a name is
-    /// never handed to another one.
-    nicks: std::collections::HashMap<String, (String, String)>,
+    /// Names stay reserved for the run, even after a root session leaves. Only a handoff still waiting for
+    /// its brief can trade its first-prompt fallback for a mission name.
+    nicks: std::collections::HashMap<String, SessionNick>,
     /// Where the animations take their time from (`motion.rs`): live for the user, still by default.
     motion: motion::Clock,
     /// The animation frame on screen, carried into every content the board builds.
@@ -504,7 +514,10 @@ impl Board {
             hosted |= self.host_unavailable(now);
         }
         let groups = panel.map_or_else(Vec::new, Panel::mission_project_groups);
-        if self.mission_groups == groups { return hosted; }
+        let briefs = panel.map_or_else(Vec::new, Panel::mission_briefs);
+        if self.mission_groups == groups && self.mission_briefs == briefs { return hosted; }
+        self.nicks.retain(|_, nick| !nick.awaiting_brief.as_ref().is_some_and(|id| briefs.iter().any(|b| b.id == *id)));
+        self.mission_briefs = briefs;
         self.mission_groups = groups;
         self.rebuild(now)
     }
@@ -894,21 +907,24 @@ impl Board {
     }
 
     /// Gives every root session its nickname: from the first prompt with captured text, the first time one exists, and
-    /// unique among the root sessions of the same project and program (first seen keeps the plain name). The mission
-    /// slug (D2) is not read: the board has no mission briefs, only project groups (`mission_project_groups`).
+    /// unique among the root sessions of the same project and program. A dispatch pointer names its mission instead.
     fn fix_nicknames(&mut self, radar: &mut [radar::RadarRow], rows: &[crate::assistant::SessionRow]) {
         for row in radar.iter_mut().filter(|r| r.depth == 0) {
             if !self.nicks.contains_key(&row.id) {
                 let Some(session) = rows.iter().find(|s| s.id == row.id && s.parent.is_none()) else { continue };
-                let Some(base) = session.first_prompt.as_deref().and_then(nick::from_text) else { continue };
+                let Some(prompt) = session.first_prompt.as_deref() else { continue };
+                let mission = crate::aether::agents::handoff_mission(prompt);
+                let brief = mission.and_then(|id| self.mission_briefs.iter().find(|b| b.id == id));
+                let Some(base) = brief.and_then(nick::from_brief).or_else(|| nick::from_text(prompt)) else { continue };
                 let group = format!("{}|{}|{}", row.project.as_deref().unwrap_or_default(), row.agent, row.source.as_deref().unwrap_or_default());
                 let name = {
-                    let taken: Vec<&str> = self.nicks.values().filter(|(g, _)| *g == group).map(|(_, n)| n.as_str()).collect();
+                    let taken: Vec<&str> = self.nicks.values().filter(|n| n.group == group).map(|n| n.name.as_str()).collect();
                     nick::disambiguate(&base, &taken)
                 };
-                self.nicks.insert(row.id.clone(), (group, name));
+                let awaiting_brief = mission.filter(|_| brief.is_none()).map(str::to_owned);
+                self.nicks.insert(row.id.clone(), SessionNick { group, name, awaiting_brief });
             }
-            row.nick = self.nicks.get(&row.id).map(|(_, n)| n.clone());
+            row.nick = self.nicks.get(&row.id).map(|n| n.name.clone());
         }
     }
 
