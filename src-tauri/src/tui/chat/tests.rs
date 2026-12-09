@@ -348,15 +348,15 @@ fn an_open_detail_hangs_from_the_line_of_its_trail() {
     log.complete_tool("read_file", true, Some("src/b.rs"), Some(5));
     log.toggle_newest_activity();
     // A row that stands for two calls says what each acted on; one call whose row says it all adds nothing.
-    assert_eq!(plain(&rows(&log, 60, 9))[1..], ["   ╰ ✓  read_file ×2      src/b.rs                    10 ms", "       Argumento: src/a.rs · src/b.rs"]);
+    assert_eq!(plain(&rows(&log, 60, 9))[1..], ["   ╰ ✓  read_file ×2      src/b.rs                    10 ms", "       src/a.rs · src/b.rs"]);
     log.complete_tool("git_status", true, Some("C:/proj"), Some(5));
     // A call that follows is of the same activity, open like it, and the line of the trail goes on under the detail.
     let text = plain(&rows(&log, 60, 9));
     assert_eq!(text.len(), 4, "{text:?}");
-    assert!(text[0].starts_with(" ▾ 3 pasos · 15 ms") && text[1].starts_with("   ├ ✓ ") && text[2] == "   │   Argumento: src/a.rs · src/b.rs" && text[3].starts_with("   ╰ ✓  git_status "), "{text:?}");
+    assert!(text[0].starts_with(" ▾ 3 pasos · 15 ms") && text[1].starts_with("   ├ ✓ ") && text[2] == "   │   src/a.rs · src/b.rs" && text[3].starts_with("   ╰ ✓  git_status "), "{text:?}");
     // Too narrow for what it acted on: the detail says it whole.
     let narrow = plain(&rows(&log, 26, 9));
-    assert!(narrow.iter().any(|row| row.contains("Argumento: C:/proj")), "{narrow:?}");
+    assert!(narrow.iter().any(|row| row.trim() == "C:/proj"), "{narrow:?}");
 }
 
 /// 2026-12-09, «rediseñar el árbol de herramientas del turno»: the calls of a turn are one row in the user's words,
@@ -377,11 +377,11 @@ fn the_calls_of_a_turn_are_one_quiet_row_that_names_no_tool_and_no_time() {
     for hidden in ["agent_tree", "session_read", "mcp_list", "git_status", "mission_status", "terminal_agents", "read_file", " ms", " s ", "×", "Respuesta"] {
         assert!(!all.contains(hidden), "{hidden}: {all}");
     }
-    // Quiet: muted words, a faint separator and a failure that is said, not shouted. Nothing bold.
+    // Quiet: muted words, a faint separator and a failure the turn got over that is said, not shouted. Nothing bold.
     let summary = &lines[2].spans;
     assert_eq!(summary.iter().map(|s| s.content.as_ref()).collect::<Vec<_>>(), [" ", "▸ ", "10 pasos", " · ", "agentes, sesiones, MCP y más", " · ", "1 falló"]);
     assert_eq!([summary[1].style.fg, summary[2].style.fg, summary[3].style.fg, summary[4].style.fg], [Some(MUTED), Some(MUTED), Some(theme::FAINT), Some(MUTED)]);
-    assert!(summary[6].style.fg == Some(theme::RUBY) && summary.iter().all(|s| !s.style.add_modifier.contains(Modifier::BOLD) && s.style.bg == Some(NIGHT)), "{summary:?}");
+    assert!(summary[6].style.fg == Some(theme::NEUTRAL) && summary.iter().all(|s| !s.style.add_modifier.contains(Modifier::BOLD) && s.style.bg == Some(NIGHT)), "{summary:?}");
     // Every call is still in the log, as it was: folding is only how it is drawn.
     assert_eq!(log.entries().filter(|e| matches!(e, Entry::Tool { .. })).count(), 9);
     // Opened, it says how many, how many failed and the time of all of them, over every call with its own.
@@ -438,14 +438,17 @@ fn a_call_that_waits_for_an_answer_is_never_folded_away_until_it_is_answered() {
     log.push(Entry::User("lanza un agente".into()));
     log.complete_tool("list_projects", true, None, Some(3));
     log.wait_tool("dispatch_mission", "esperando confirmación", Some("C:/proj"));
-    log.apply(&card_with_parts(&[], "¿lo hago?"));
     let pending = " ◆ Esperando confirmación · dispatch_mission C:/proj";
     let text = plain(&rows(&log, 70, 30));
-    // The summary is of what was done; the call that waits says so on its own row, above its card.
+    // The summary is of what was done; the call that waits says so on its own row.
     assert_eq!(text[2..4], [" ▸ 1 paso · proyectos", pending], "{text:#?}");
+    // 2026-12-09, one voice: once its question is an open card right below, the card says it and the row is not
+    // repeated. The call is still not counted as done.
+    log.apply(&card_with_parts(&[], "¿lo hago?"));
     for card in [Card::Ask, Card::Keys] {
         log.set_card(card);
-        assert!(plain(&rows(&log, 70, 30)).contains(&pending.to_owned()), "{card:?}");
+        let text = plain(&rows(&log, 70, 30));
+        assert!(text[2] == " ▸ 1 paso · proyectos" && text[3].is_empty() && text[4].contains("Iniciar agente") && !text.contains(&pending.to_owned()), "{card:?}: {text:#?}");
     }
     // The question expired, or the user answered: it is one more step of the activity.
     log.set_card(Card::Expired);
@@ -458,6 +461,36 @@ fn a_call_that_waits_for_an_answer_is_never_folded_away_until_it_is_answered() {
     log.toggle_newest_activity();
     let open = plain(&rows(&log, 70, 30));
     assert!(open.iter().any(|row| row.starts_with("   ╰ ◆  dispatch_mission ") && row.ends_with("esperando confirmación")), "{open:#?}");
+    // With nothing done before it, the call whose card is open leaves no row and no gap of its own above the card.
+    let mut log = Log::default();
+    log.push(Entry::User("lanza un agente".into()));
+    log.wait_tool("dispatch_mission", "esperando confirmación", Some("C:/proj"));
+    log.apply(&card_with_parts(&[], "¿lo hago?"));
+    let text = plain(&rows(&log, 70, 30));
+    assert!(text[1].is_empty() && text[2].contains("Iniciar agente"), "{text:#?}");
+}
+
+/// 2026-12-09: a call that failed inside a turn that went on is no alarm: its count is said in plain words. It is said
+/// in the colour of an error only when the turn itself ended in one. The row of the call, once opened, is unchanged.
+#[test]
+fn the_failures_of_an_activity_are_an_alarm_only_when_the_turn_ended_in_an_error() {
+    let said = |log: &Log| -> Vec<Option<Color>> {
+        rows(log, 70, 40).iter().flat_map(|line| line.spans.iter()).filter(|span| span.content.contains("falló")).map(|span| span.style.fg).collect()
+    };
+    let mut log = Log::default();
+    log.push(Entry::User("uno".into()));
+    log.complete_tool("read_file", false, Some("a.rs"), Some(1));
+    assert_eq!(said(&log), [Some(theme::NEUTRAL)], "while the turn runs");
+    log.apply(&say("Listo.", true));
+    assert_eq!(said(&log), [Some(theme::NEUTRAL)], "the turn answered");
+    log.push(Entry::User("dos".into()));
+    log.complete_tool("read_file", false, Some("b.rs"), Some(1));
+    log.push(Entry::Error("sin respuesta del motor".into()));
+    assert_eq!(said(&log), [Some(theme::NEUTRAL), Some(theme::RUBY)], "only the turn that ended in an error");
+    log.toggle_newest_activity();
+    let open = rows(&log, 70, 40);
+    let call = open.iter().find(|line| plain(std::slice::from_ref(line))[0].contains("✕  read_file")).expect("the row of the call");
+    assert!(call.spans.iter().any(|span| span.content.contains("falló") && span.style.fg == Some(theme::RUBY)), "{call:?}");
 }
 
 #[test]

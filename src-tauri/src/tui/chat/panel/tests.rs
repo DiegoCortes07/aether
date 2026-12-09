@@ -809,7 +809,7 @@ fn a_busy_panel_shows_the_state_and_the_queued_message() {
     let (terminal, area) = drawn(120, 40, &panel);
     let buf = terminal.backend().buffer();
     let all: String = (area.y..area.y + area.height).map(|y| (area.x..area.x + area.width).map(|x| buf[(x, y)].symbol()).collect::<String>() + "\n").collect();
-    assert!(all.contains("pensando…"), "{all}");
+    assert!(all.contains("✧ ◐ Pensando…") && !all.contains("pensando…"), "the live row says the state, and nothing repeats it: {all}");
     assert!(all.contains("Ctrl+X"), "{all}");
     assert!(all.contains("en cola (1)") && all.contains("› dos"), "S14: the queued message is in view: {all}");
     let _ = fake.release.send(Ok(()));
@@ -843,7 +843,7 @@ fn a_running_turn_says_what_it_is_doing_under_the_conversation_until_it_ends() {
     let later = all_text(120, 40, &panel);
     assert!(later.contains("✧ ◓ Escribiendo la respuesta…  1 min 05 s"), "{later}");
     assert!(all_text(200, 40, &panel).contains("…  1 min 05 s  ·  Ctrl+X para cancelar"), "with room, the hint stays beside the longer clock");
-    assert!(later.contains(" escribiendo la respuesta… ") && !later.contains("◓ escribiendo"), "the state pill says the same phase, in words alone\n{later}");
+    assert!(!later.contains("escribiendo la respuesta…"), "2026-12-09: the live row says the phase and no pill repeats it\n{later}");
     fake.release.send(Ok(())).unwrap();
     wait_idle(&mut panel);
     let all = all_text(120, 60, &panel); // tall enough for the whole card under the large figure
@@ -854,8 +854,9 @@ fn a_running_turn_says_what_it_is_doing_under_the_conversation_until_it_ends() {
 fn the_state_pill_says_its_words_in_its_colour_with_no_glyph() {
     use crate::tui::theme;
     // tui-constelacion S6: the pill is the first thing on the first row, one margin cell in: ` words ` on the tint of its colour.
+    // 2026-12-09: it is drawn only where the live row has no room to say the same, so here the panel is one row.
     let pill = |panel: &Panel| {
-        let (rows, _) = screen(120, 40, panel);
+        let (rows, _) = rail_rows(60, 1, panel);
         let cells: Vec<_> = rows[0][1..].iter().take_while(|c| c.bg != universe::NIGHT).collect();
         let first = cells.first().expect("a pill at the start of the header");
         (cells.iter().map(|c| c.symbol()).collect::<String>(), first.fg, first.bg)
@@ -876,6 +877,10 @@ fn the_state_pill_says_its_words_in_its_colour_with_no_glyph() {
     panel.poll();
     assert!(panel.asking());
     assert_eq!(pill(&panel), (" esperando tu respuesta ".to_owned(), theme::AMBER, theme::tint(theme::AMBER)));
+    // With room for the live row, with or without the figure, that row alone says it.
+    let roomy = all_text(120, 40, &panel);
+    assert_eq!(roomy.matches("sperando tu respuesta").count(), 1, "{roomy}");
+    assert!(roomy.contains("◆ Esperando tu respuesta"), "{roomy}");
 }
 
 /// `draw` with «Riel · Órbita» on, as the panel is drawn alone in `w`×`h` cells: no figure, a header of one row.
@@ -940,7 +945,7 @@ fn an_open_question_has_a_live_row_that_counts_down_and_its_buttons_stay_where_t
         let own: String = text[usize::from(rect.y)].chars().skip(usize::from(rect.x)).take(usize::from(rect.width)).collect();
         assert!(own.trim_end().ends_with(label), "{own:?}");
     }
-    // Scrolled up, the row stays. In the classic view the pill beside the figure still says it.
+    // Scrolled up, the row stays: it is the one place that says it, in the classic view too.
     panel.scroll_by(3);
     assert!(text_of(&rail_rows(100, 12, &panel).0[10]).contains("caduca en"));
     // It is redrawn when its second changes, and only then: the laid out conversation is not touched.
@@ -3543,7 +3548,7 @@ fn calls_of_the_same_tool_in_a_row_are_one_row_that_counts_them_and_a_failure_ke
     assert!(row("├ ✕  read_file         secret.rs  ", " falló · 5 ms"), "a failure has its own row: {text}");
     assert!(row("├ ✓  read_file         d.rs  ", " 7 ms") && row("╰ ✓  git               status  ", " 3 ms"), "{text}");
     assert_eq!(rows.iter().filter(|r| r.contains("read_file")).count(), 3, "{text}");
-    assert!(rows.iter().any(|r| r.contains(" ▾ 8 pasos · 1 falló · 105 ms")) && rows.iter().any(|r| r.contains("│   Argumento: a.rs · b.rs · c.rs")), "{text}");
+    assert!(rows.iter().any(|r| r.contains(" ▾ 8 pasos · 1 falló · 105 ms")) && rows.iter().any(|r| r.contains("│   a.rs · b.rs · c.rs")), "{text}");
     // Every argument of the folded calls is in its detail.
     assert_eq!(panel.log().entries().count(), 5);
     let detail = panel.log().entries().find_map(|e| match e { Entry::Tool { tool, times: 3, detail, .. } if tool == "read_file" => Some(detail.clone()), _ => None }).unwrap();

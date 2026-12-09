@@ -32,17 +32,18 @@
 //! in focus (`Panel::toggle_activity`) and it becomes `▾ 14 pasos · 1 falló · 6,2 s` over the trail of its calls
 //! (`Call`): the fine line that joins each to the next, its state (`✓`, `✕` with «falló», `◆` with what it waits for),
 //! its name as a quiet chip, what it acts on and, at the right, how long it took; a row that stands for several calls
-//! lists what each acted on under it. The focus is the nearest activity at or above the bottom of the view, so
+//! lists what each acted on under it, with no label. The focus is the nearest activity at or above the bottom of the view, so
 //! scrolling chooses which one the key opens; its mark is lavender and it says the key. A call that stopped at a
 //! question the user has not answered is never folded away: it keeps a row of its own that leads with what it waits
-//! for (`Fold::Pending`). Folding is only how the log is drawn: every call stays an `Entry::Tool`, with what `/tools`,
+//! for (`Fold::Pending`), unless that question is an open card right below, which says it. A failure is said in the
+//! colour of an error only when the turn itself ended in one (`Run::broke`): one the turn got over is no alarm. Folding is only how the log is drawn: every call stays an `Entry::Tool`, with what `/tools`,
 //! the audit and the export read.
 //!
 //! A running turn. The user sees that AETHER heard and what it is doing: the last row of the conversation is a live row,
 //! `✧ ◐ Buscando información…  12 s  ·  Ctrl+X para cancelar`, from Enter until the turn ends. Its words are the engine's
 //! state (`phase`: escuchando, pensando, investigando, actuando, hablando), its spinner and seconds are the panel's own
-//! clock (`Panel::animate`, ten frames a second: `motion::FRAME`), and explicit Ctrl+X turns it into «Cancelando…». The state pill beside the figure
-//! says the same phase; with no figure («Riel · Órbita») the live row alone says it. Nothing here is asked of the model: no state, no row. Once
+//! clock (`Panel::animate`, ten frames a second: `motion::FRAME`), and explicit Ctrl+X turns it into «Cancelando…». The live row alone
+//! says the phase (2026-12-09: one voice); the state pill of the header says it only where that row has no room. Nothing here is asked of the model: no state, no row. Once
 //! the turn ended in a question, that row says how long it still waits (`waiting_line`). While one of the model's tools runs
 //! (`AetherEvent::ToolStart`, terminal-manager S14), the row under the activity says what it is about and what it acts
 //! on (`step_line`: `◓ sesiones · s2`); with the activity open it is the last row of the trail instead (`tool_line`),
@@ -1820,6 +1821,8 @@ struct Run {
     steps: u32,
     failed: u32,
     spent: Option<u128>,
+    /// The turn it is of ended in an error: only then its failures are said in the colour of one.
+    broke: bool,
     /// What each call was about, the newest first; none for a tool `topic` does not know.
     topics: Vec<Option<&'static str>>,
 }
@@ -1854,7 +1857,7 @@ impl Run {
             0 => None,
             1 => Some(format!("1 {TOOL_FAILED}")),
             more => Some(format!("{more} fallaron")),
-        }.map(|words| (words, base().fg(theme::RUBY)));
+        }.map(|words| (words, base().fg(if self.broke { theme::RUBY } else { theme::NEUTRAL })));
         let extra = if self.open { self.spent.map(spent) } else { Some(self.subjects()).filter(|words| !words.is_empty()) }.map(|words| (words, quiet));
         let parts = |extra: Option<(String, Style)>| -> Vec<(String, Style)> {
             let head = std::iter::once((count.clone(), quiet));
@@ -1981,7 +1984,7 @@ fn entry_lines(entry: &Entry, width: usize, place: Place, hits: &mut Vec<selecto
             if more && !detail.is_empty() && width > 0 {
                 // Under the name, on the trail's line while it goes on.
                 let line = Span::styled(if place.joined { TRAIL_PAST } else { TRAIL_OVER }, base().fg(theme::FAINT));
-                rows.extend(last::wrap(detail, width.saturating_sub(4).max(1)).into_iter().map(|text| Line::from(vec![margin(), Span::styled(" ".repeat(INDENT), base()), line.clone(), Span::styled("  ", base()), Span::styled(text, muted)])));
+                rows.extend(last::wrap(detail.strip_prefix(ARGUMENT).unwrap_or(detail), width.saturating_sub(4).max(1)).into_iter().map(|text| Line::from(vec![margin(), Span::styled(" ".repeat(INDENT), base()), line.clone(), Span::styled("  ", base()), Span::styled(text, muted)])));
             }
             rows
         }
@@ -2144,6 +2147,8 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, mut noted: Option<
     // The activity the walk is inside of, and whether the user said anything after the entry it is at.
     let mut run: Option<Run> = None;
     let mut answered = false;
+    // Whether the turn of the entry the walk is at ended in an error.
+    let mut broke = false;
     for (index, entry) in log.entries.iter().enumerate().rev() {
         let fold = match entry {
             Entry::Tool { expanded: true, .. } => Fold::Open,
@@ -2160,7 +2165,9 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, mut noted: Option<
             fold,
         };
         let mut hits = Vec::new();
-        let mut lines = if fold == Fold::Hidden { Vec::new() } else { laid.lines(entry, width, place, &mut hits) };
+        // A call that waits says so on its row, unless its question is an open card below it: then the card says it.
+        let carded = fold == Fold::Pending && open_card.is_some_and(|card| card > index);
+        let mut lines = if fold == Fold::Hidden || carded { Vec::new() } else { laid.lines(entry, width, place, &mut hits) };
         let previous = index.checked_sub(1).and_then(|i| log.entries.get(i));
         // What stands above the answer and could be read as part of it: an open trail, or a step said on the way (right
         // above it, or above the activity that followed). Under a closed activity alone the answer's own mark is enough.
@@ -2176,12 +2183,14 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, mut noted: Option<
             lines.splice(0..0, [label, Line::default()]);
         }
         // A blank row under every entry but the calls inside one activity and the entry an answer's options hug.
-        if newer.is_some_and(|n| !matches!((entry, n), (Entry::Tool { .. }, Entry::Tool { .. }) | (_, Entry::Options { .. }))) {
+        // (Nor under a call with no row and no summary above it: it stands for nothing on the screen.)
+        let unseen = carded && !matches!(previous, Some(Entry::Tool { .. }));
+        if !unseen && newer.is_some_and(|n| !matches!((entry, n), (Entry::Tool { .. }, Entry::Tool { .. }) | (_, Entry::Options { .. }))) {
             lines.push(Line::default());
         }
         let mut summary = None;
         if let Entry::Tool { tool, ok, duration_ms, expanded, times, .. } = entry {
-            let run = run.get_or_insert(Run { last: index, open: *expanded, steps: 0, failed: 0, spent: None, topics: Vec::new() });
+            let run = run.get_or_insert(Run { last: index, open: *expanded, steps: 0, failed: 0, spent: None, broke, topics: Vec::new() });
             // A call that still waits for the user says so on its own row: the summary is of what was done.
             if fold != Fold::Pending {
                 run.steps += *times;
@@ -2198,6 +2207,7 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, mut noted: Option<
             }
         }
         answered |= matches!(entry, Entry::User(_));
+        broke = match entry { Entry::Error(_) => true, Entry::User(_) => false, _ => broke };
         if let Some(noted) = noted.as_deref_mut() {
             if let Some(last) = summary {
                 noted.activity.push(Shown { up: out.len() + lines.len() - 1, first: index, last });
@@ -2493,7 +2503,8 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
     let (width, height) = (usize::from(body.width), usize::from(body.height));
     let room_for_live = height > 0 && width > 2 * MARGIN;
     let said_below = room_for_live && (panel.activity().is_some() || panel.waiting().is_some());
-    let pill = state_pill(panel).filter(|_| parts.figure.is_some() || !said_below);
+    // The live row says the state of the turn; the pill says it only where that row has no room (2026-12-09: one voice).
+    let pill = state_pill(panel).filter(|_| !said_below);
     let sky = constellation::Pending { tasks: &pending, queued: panel.queue_len(), frame: panel.activity().map(|activity| activity.frame) };
     let mut head = Vec::new();
     if parts.figure.is_some() {
