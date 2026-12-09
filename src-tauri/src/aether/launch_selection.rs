@@ -1,14 +1,16 @@
 //! A TUI selection is not an approval. It holds no executable action token.
 use super::*;
 use crate::assistant::actions::IssuedProposal;
-use crate::terminal::{launch_models, protocol::LaunchOptions};
+use crate::terminal::{launch_models, protocol::{LaunchOptions, PROGRAM_OPENCODE}};
 
 const CHOOSE: &str = "Elige el modelo del agente antes de confirmar su inicio.";
+const CHOOSE_OPENCODE: &str = "Elige un modelo de OpenCode o continúa sin elegirlo antes de confirmar su inicio.";
 /// The same for a launch whose catalog confirms efforts beside the model (Claude Code, Codex): both are chosen.
 const CHOOSE_EFFORT: &str = "Elige el modelo y el esfuerzo del agente antes de confirmar su inicio.";
 /// The same for a Gentle Shell launch, whose choice is the three.
 const CHOOSE_GENTLE: &str = "Elige el perfil, el modelo y el esfuerzo del agente antes de confirmar su inicio.";
 const STALE: &str = "La solicitud de inicio ya no está pendiente.";
+const NO_MODEL_CHOSEN: &str = "sin elegir modelo";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct View {
@@ -177,7 +179,7 @@ impl View {
 
     /// What the user is told while the choice is open: what is still to be chosen before the confirmation.
     fn choose_text(&self) -> &'static str {
-        if self.gentle.is_some() { CHOOSE_GENTLE } else if self.chooses_effort() { CHOOSE_EFFORT } else { CHOOSE }
+        if self.program == PROGRAM_OPENCODE { CHOOSE_OPENCODE } else if self.gentle.is_some() { CHOOSE_GENTLE } else if self.chooses_effort() { CHOOSE_EFFORT } else { CHOOSE }
     }
 }
 
@@ -188,7 +190,9 @@ impl Selection {
     /// What is being asked, before the model is chosen: the program and, when there is one, the whole task.
     pub(super) fn summary(&self) -> String {
         let (program, _) = self.request.options();
-        let missing = if self.view.gentle.is_some() {
+        let missing = if program == PROGRAM_OPENCODE {
+            "falta elegir si usar un modelo"
+        } else if self.view.gentle.is_some() {
             "falta elegir perfil, modelo y esfuerzo"
         } else if self.view.chooses_effort() { "falta elegir modelo y esfuerzo" } else { "falta elegir modelo" };
         match &self.request {
@@ -274,7 +278,16 @@ impl Aether {
             None => launch_models::for_program(program),
         };
         let catalog_available = catalog.is_some();
-        let catalog = catalog.unwrap_or_default();
+        let mut catalog = catalog.unwrap_or_default();
+        // OpenCode accepts a safe explicit model even if discovery did not list it. Keep only the requested extra id,
+        // never an inferred model, and validate it as the launch does.
+        if program == PROGRAM_OPENCODE {
+            if let Some(model) = preferred.as_deref().filter(|m| crate::terminal::protocol::validate_model(m).is_ok()) {
+                if !catalog.iter().any(|choice| choice.id == model) {
+                    catalog.push(launch_models::Choice { id: model.to_owned(), efforts: None });
+                }
+            }
+        }
         let models: Vec<_> = catalog.iter().map(|c| c.id.clone()).collect();
         let mut note = if own { request.note() } else { None };
         if gentle_shell && note.is_none() {
@@ -373,7 +386,8 @@ impl Aether {
     /// The model alone: the effort and the profile stay the request's own.
     pub(crate) fn choose_launch_model(&self, id: &str, model: &str) -> Result<Chosen, String> { self.choose_launch(id, model, None, None) }
 
-    /// The user's choice for the pending launch `id`: what the card then says and what the yes launches. For `effort`
+    /// The user's choice for the pending launch `id`: what the card then says and what the yes launches. OpenCode accepts
+    /// an empty `model` to continue without overriding its model. For `effort`
     /// and `profile`, `None` keeps the request's own value, `Some("")` is none and `Some(x)` sets it. Everything is
     /// validated as the request's own choice is: the model against the catalog, the effort against the levels the
     /// catalog confirms for that model, the profile against the saved ones. `Ok` carries what the chat says about the
@@ -402,9 +416,14 @@ impl Aether {
             } else {
                 (model.to_owned(), None)
             };
-            let choice = catalog.iter().find(|c| c.id == model || c.id == lookup).ok_or("El modelo no está disponible para este agente.")?;
+            let (chosen_model, levels) = if target == PROGRAM_OPENCODE && model.is_empty() {
+                (String::new(), None)
+            } else {
+                let choice = catalog.iter().find(|c| c.id == model || c.id == lookup).ok_or("El modelo no está disponible para este agente.")?;
+                (choice.id.clone(), choice.efforts.clone())
+            };
             let switch = tab.map(|t| (t.program.clone(), t.gentle.as_ref().map(|g| g.recommended.clone()), t.reason.clone()));
-            (s.request.clone(), s.danger.clone(), choice.id.clone(), inferred, choice.efforts.clone(), switch)
+            (s.request.clone(), s.danger.clone(), chosen_model, inferred, levels, switch)
         };
         if let Some((program, recommended, reason)) = switch { request.switch_to(&program, recommended, &reason); }
         let (program, options) = request.options();
@@ -479,7 +498,7 @@ impl Aether {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Chosen {
     pub agent: String,
-    /// The model id, or «por defecto» when none was chosen.
+    /// The model id, or a description of the absence of a model override.
     pub model: String,
     pub effort: Option<String>,
     pub profile: Option<String>,
@@ -502,7 +521,12 @@ impl Chosen {
             (_, false) if self.purpose != self.task => format!("«{}»", self.purpose),
             _ => format!("la tarea «{}»", self.task),
         };
-        format!("Escogiste el modelo {}{beside} para {what}. Falta confirmar el inicio de {}.", self.model, self.agent)
+        let decision = if self.model == NO_MODEL_CHOSEN {
+            "Decidiste continuar sin elegir modelo".to_owned()
+        } else {
+            format!("Escogiste el modelo {}{beside}", self.model)
+        };
+        format!("{decision} para {what}. Falta confirmar el inicio de {}.", self.agent)
     }
 }
 
@@ -510,7 +534,9 @@ impl Chosen {
 pub(super) fn confirmation(program: &str, launch: &LaunchOptions, task: &str, purpose: &str) -> Chosen {
     Chosen {
         agent: crate::assistant::actions::launch::label(program).to_owned(),
-        model: launch.model.as_deref().map_or_else(|| "por defecto".to_owned(), |m| clean(m, 80)),
+        model: launch.model.as_deref().map_or_else(|| {
+            if program == PROGRAM_OPENCODE { NO_MODEL_CHOSEN } else { "por defecto" }.to_owned()
+        }, |m| clean(m, 80)),
         effort: launch.effort.as_deref().map(|e| clean(e, 20)),
         profile: launch.profile.as_deref().map(|p| clean(p, 60)),
         task: dispatch::router::brief(task, CONFIRMED_TASK_CHARS),

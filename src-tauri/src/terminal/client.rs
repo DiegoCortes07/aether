@@ -200,6 +200,9 @@ impl TerminalClient {
         if let Some(resume) = resume {
             fields["resume"] = json!(resume);
         }
+        if program == protocol::PROGRAM_OPENCODE {
+            return parse(self.inner.request_opencode_launch("spawn", fields)?);
+        }
         self.inner.leave_older_host()?;
         parse(self.inner.request("spawn", fields, SPAWN_TIMEOUT)?)
     }
@@ -208,7 +211,9 @@ impl TerminalClient {
     /// already-running terminal host from another build or older protocol has live terminals and would reject this launch.
     /// Never starts a new host, never asks the running host to shut down, and never leaks a background connection/thread.
     pub fn preflight_launch(&self, program: &str, options: &protocol::LaunchOptions) -> Result<(), TermError> {
-        let needs_current_build = program == protocol::PROGRAM_GENTLE_SHELL && (options.model.is_some() || options.profile.is_some());
+        let needs_current_build = program == protocol::PROGRAM_OPENCODE
+            || (program == protocol::PROGRAM_GENTLE_SHELL && (options.model.is_some() || options.profile.is_some()));
+        let stale = || if program == protocol::PROGRAM_OPENCODE { TermError::host_build_mismatch() } else { TermError::host_stale() };
         if let Some(conn) = self.inner.conn.lock().unwrap().as_ref().filter(|c| !c.dead.load(Ordering::SeqCst)).cloned() {
             if conn.version != PROTOCOL_VERSION {
                 let live = live_terminals(&conn);
@@ -218,7 +223,7 @@ impl TerminalClient {
                 return Ok(());
             }
             if needs_current_build && conn.build.as_deref() != Some(super::HOST_BUILD_ID) && live_terminals(&conn) != Some(0) {
-                return Err(TermError::host_stale());
+                return Err(stale());
             }
             return Ok(());
         }
@@ -248,7 +253,7 @@ impl TerminalClient {
                             } else { Ok(()) }
                         } else if needs_current_build && build != Some(super::HOST_BUILD_ID) {
                             if count_active_terminals(&mut writer, &mut reader) != Some(0) {
-                                Err(TermError::host_stale())
+                                Err(stale())
                             } else { Ok(()) }
                         } else { Ok(()) }
                     } else { Ok(()) }
@@ -265,12 +270,15 @@ impl TerminalClient {
         if options.is_empty() && !options.shared_cargo_target {
             return self.spawn_resume(program, cwd, title, resume, cols, rows);
         }
+        let fields = launch_fields(program, cwd, title, resume, options, cols, rows);
+        if program == protocol::PROGRAM_OPENCODE {
+            return parse(self.inner.request_opencode_launch("spawn_launch", fields).map_err(outdated_host)?);
+        }
         // Gentle Shell takes a chosen profile or model through the host's own extension and handoff: only a host of this
-        // build applies them. Other programs take the choice on their command line and may use a busy older host.
+        // build applies them. Remaining programs may use a busy older build.
         let required = options.shared_cargo_target
             || (program == protocol::PROGRAM_GENTLE_SHELL && (options.model.is_some() || options.profile.is_some()));
         self.inner.ensure_current_host(required)?;
-        let fields = launch_fields(program, cwd, title, resume, options, cols, rows);
         parse(self.inner.request("spawn_launch", fields, SPAWN_TIMEOUT).map_err(outdated_host)?)
     }
 
@@ -422,6 +430,25 @@ impl Inner {
         }
     }
 
+    /// Launch on the very connection whose build was checked. Recheck after a failed send instead of using the
+    /// ordinary request retry, which may reconnect to another build.
+    fn request_opencode_launch(self: &Arc<Self>, op: &str, fields: Value) -> Result<Value, TermError> {
+        for _ in 0..2 {
+            let conn = self.ensure_current_host(true).map_err(|err| {
+                if err.code == "host_stale" { TermError::host_build_mismatch() } else { err }
+            })?;
+            if conn.build.as_deref() != Some(super::HOST_BUILD_ID) {
+                return Err(TermError::host_build_mismatch());
+            }
+            match conn.call(op, fields.clone(), SPAWN_TIMEOUT) {
+                Ok(value) => return Ok(value),
+                Err(CallError::Failed(err)) => return Err(err),
+                Err(CallError::NotSent) => {}
+            }
+        }
+        Err(TermError::disconnected())
+    }
+
     fn live_conn(&self) -> Option<Arc<Conn>> {
         self.conn.lock().unwrap().as_ref().filter(|c| !c.dead.load(Ordering::SeqCst)).cloned()
     }
@@ -451,11 +478,11 @@ impl Inner {
 
     /// Before a launch: a host from another build (`HOST_BUILD_ID`) would start the program its own way (its argv, its
     /// Gentle Shell extension and handoff), so it is replaced while it runs no session. A host that still runs some is
-    /// kept, unless `required` (a choice only the current build applies): then the launch is refused with `host_stale`.
+    /// kept, unless `required` (a launch only the current build supports): then the launch is refused with `host_stale`.
     ///
     /// A host of an older protocol was joined only to show and close its terminals: nothing starts in it, whatever
     /// the launch. Busy, the launch is refused with `host_outdated` and how many terminals it still runs.
-    fn ensure_current_host(self: &Arc<Self>, required: bool) -> Result<(), TermError> {
+    fn ensure_current_host(self: &Arc<Self>, required: bool) -> Result<Arc<Conn>, TermError> {
         let conn = self.connection()?;
         let older = conn.version != PROTOCOL_VERSION;
         let outdated = |live: Option<usize>| TermError::host_protocol_mismatch(conn.version, PROTOCOL_VERSION, live);
@@ -466,13 +493,13 @@ impl Inner {
                 return Err(outdated(live));
             }
         } else if conn.build.as_deref() == Some(super::HOST_BUILD_ID) || self.existing_only {
-            return Ok(());
+            return Ok(conn);
         }
         match conn.call("shutdown", json!({}), REQUEST_TIMEOUT) {
             Ok(_) | Err(CallError::NotSent) => {}
             // A terminal started in it since the count.
             Err(CallError::Failed(err)) if err.code == "busy" && older => return Err(outdated(None)),
-            Err(CallError::Failed(err)) if err.code == "busy" => return if required { Err(TermError::host_stale()) } else { Ok(()) },
+            Err(CallError::Failed(err)) if err.code == "busy" => return if required { Err(TermError::host_stale()) } else { Ok(conn) },
             Err(CallError::Failed(err)) => return Err(err),
         }
         conn.mark_dead();
@@ -487,13 +514,13 @@ impl Inner {
         if fresh.version != PROTOCOL_VERSION {
             return Err(TermError::host_protocol_mismatch(fresh.version, PROTOCOL_VERSION, live_terminals(&fresh)));
         }
-        if fresh.build.as_deref() == Some(super::HOST_BUILD_ID) || !required { Ok(()) } else { Err(TermError::host_stale()) }
+        if fresh.build.as_deref() == Some(super::HOST_BUILD_ID) || !required { Ok(fresh) } else { Err(TermError::host_stale()) }
     }
 
     /// Before a plain start, which any host of the current protocol may run: a joined host of an older protocol is
     /// replaced while it runs no terminal, and refuses the start while it does (`ensure_current_host`).
     fn leave_older_host(self: &Arc<Self>) -> Result<(), TermError> {
-        if self.connection()?.version == PROTOCOL_VERSION { Ok(()) } else { self.ensure_current_host(false) }
+        if self.connection()?.version == PROTOCOL_VERSION { Ok(()) } else { self.ensure_current_host(false).map(|_| ()) }
     }
 
     fn connect_or_start(self: &Arc<Self>) -> Result<Arc<Conn>, TermError> {
@@ -973,6 +1000,10 @@ mod tests {
 
     impl FakeHost {
         fn start(build: Option<&str>, busy: bool) -> Self {
+            Self::start_with_replacement(build, busy, false)
+        }
+
+        fn start_with_replacement(build: Option<&str>, busy: bool, replace: bool) -> Self {
             let dir = std::env::temp_dir().join(format!("radar-term-fake-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(&dir).unwrap();
             let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -981,27 +1012,39 @@ mod tests {
             protocol::write_host_info(&super::super::host_file(&dir), &info).unwrap();
             let ops = Arc::new(Mutex::new(Vec::new()));
             let (seen, build) = (ops.clone(), build.map(str::to_owned));
+            let replacement = replace.then(|| std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap());
+            let replacement_info = replacement.as_ref().map(|next| HostInfo { port: next.local_addr().unwrap().port(), ..info });
+            let host_file = super::super::host_file(&dir);
             std::thread::spawn(move || {
-                for stream in listener.incoming().flatten() {
-                    let Ok(mut writer) = stream.try_clone() else { continue };
-                    let mut reader = BufReader::new(stream);
-                    while let Ok(Some(frame)) = protocol::read_frame(&mut reader, protocol::MAX_FRAME) {
-                        let request: Value = serde_json::from_slice(&frame).unwrap();
-                        let op = request["op"].as_str().unwrap_or_default().to_owned();
-                        seen.lock().unwrap().push(op.clone());
-                        let reply = match op.as_str() {
-                            "hello" => json!({"ok": true, "result": {"pid": 4242, "version": PROTOCOL_VERSION, "build": build}}),
-                            "list" if busy => json!({"ok": true, "result": [{"alive": true}]}),
-                            "list" => json!({"ok": true, "result": []}),
-                            "shutdown" if busy => json!({"ok": false, "error": TermError::busy()}),
-                            "spawn_launch" => json!({"ok": true, "result": {"id": "fake-1", "linkedSessionId": null}}),
-                            _ => json!({"ok": true, "result": null}),
-                        };
-                        let mut line = json!({"rid": request["rid"], "ok": reply["ok"], "result": reply["result"], "error": reply["error"]}).to_string();
-                        line.push('\n');
-                        if writer.write_all(line.as_bytes()).is_err() { break; }
+                let serve = |listener: std::net::TcpListener, build: Option<&str>, busy: bool, next: Option<HostInfo>| {
+                    for stream in listener.incoming().flatten() {
+                        let Ok(mut writer) = stream.try_clone() else { continue };
+                        let mut reader = BufReader::new(stream);
+                        while let Ok(Some(frame)) = protocol::read_frame(&mut reader, protocol::MAX_FRAME) {
+                            let request: Value = serde_json::from_slice(&frame).unwrap();
+                            let op = request["op"].as_str().unwrap_or_default().to_owned();
+                            seen.lock().unwrap().push(op.clone());
+                            let reply = match op.as_str() {
+                                "hello" => json!({"ok": true, "result": {"pid": 4242, "version": PROTOCOL_VERSION, "build": build}}),
+                                "list" if busy => json!({"ok": true, "result": one_live_terminal()}),
+                                "list" => json!({"ok": true, "result": []}),
+                                "shutdown" if busy => json!({"ok": false, "error": TermError::busy()}),
+                                "spawn" | "spawn_launch" => json!({"ok": true, "result": {"id": "fake-1", "linkedSessionId": null}}),
+                                _ => json!({"ok": true, "result": null}),
+                            };
+                            let mut line = json!({"rid": request["rid"], "ok": reply["ok"], "result": reply["result"], "error": reply["error"]}).to_string();
+                            line.push('\n');
+                            if let Some(next) = next.as_ref().filter(|_| op == "shutdown" && !busy) {
+                                protocol::write_host_info(&host_file, next).unwrap();
+                                let _ = writer.write_all(line.as_bytes());
+                                return;
+                            }
+                            if writer.write_all(line.as_bytes()).is_err() { break; }
+                        }
                     }
-                }
+                };
+                serve(listener, build.as_deref(), busy, replacement_info);
+                if let Some(next) = replacement { serve(next, Some(super::super::HOST_BUILD_ID), false, None); }
             });
             FakeHost { dir, ops }
         }
@@ -1020,6 +1063,41 @@ mod tests {
 
     fn chosen(model: Option<&str>, profile: Option<&str>) -> protocol::LaunchOptions {
         protocol::LaunchOptions { model: model.map(str::to_owned), profile: profile.map(str::to_owned), ..Default::default() }
+    }
+
+    #[test]
+    fn opencode_refuses_busy_same_protocol_stale_host_before_preflight_or_spawn_can_use_it() {
+        let program = protocol::PROGRAM_OPENCODE;
+        let path = "C:\\w";
+        let host = FakeHost::start(Some("another-build"), true);
+        let client = host.client();
+        for options in [chosen(None, None), chosen(Some("opencode/beam-free"), None)] {
+            let err = client.preflight_launch(program, &options).unwrap_err();
+            assert_eq!(err.code, "host_build_mismatch");
+        }
+        assert_eq!(host.ops(), ["hello", "list", "hello", "list"]);
+        let plain = client.spawn(program, path, None, 80, 24).unwrap_err();
+        let model = client.spawn_launch(program, path, None, None, &chosen(Some("opencode/beam-free"), None), 80, 24).unwrap_err();
+        assert_eq!(plain, model);
+        assert_eq!(plain.code, "host_build_mismatch");
+        assert_eq!(host.ops(), ["hello", "list", "hello", "list", "hello", "shutdown", "shutdown"]);
+        assert_eq!(client.preflight_launch(program, &chosen(None, None)).unwrap_err(), plain);
+        assert_eq!(host.ops().last().map(String::as_str), Some("list"));
+    }
+
+    #[test]
+    fn opencode_replaces_idle_same_protocol_stale_host_before_plain_or_chosen_spawn() {
+        for (model, op) in [(None, "spawn"), (Some("opencode/beam-free"), "spawn_launch")] {
+            let host = FakeHost::start_with_replacement(Some("another-build"), false, true);
+            let client = host.client();
+            let program = protocol::PROGRAM_OPENCODE;
+            let options = chosen(model, None);
+            assert!(client.preflight_launch(program, &options).is_ok());
+            assert_eq!(host.ops(), ["hello", "list"]);
+            let spawned = client.spawn_launch(program, "C:\\w", None, None, &options, 80, 24).unwrap();
+            assert_eq!(spawned.id, "fake-1");
+            assert_eq!(host.ops(), ["hello", "list", "hello", "shutdown", "hello", op]);
+        }
     }
 
     #[test]

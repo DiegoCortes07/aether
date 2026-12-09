@@ -2,6 +2,26 @@ use super::*;
 use crate::aether::{Aether, AetherEvent};
 use std::sync::{mpsc::{Receiver, Sender}, Arc};
 
+#[test]
+fn opencode_picker_starts_without_a_model_unless_one_was_requested() {
+    let model = "opencode/deepseek-v4.1-flash-free";
+    for (models, preferred, expected) in [
+        (vec![model.into()], None, ""),
+        (vec![model.into()], Some(model.into()), model),
+        (Vec::new(), None, ""),
+    ] {
+        let mut picker = Picker::for_launch(crate::aether::LaunchSelection {
+            program: "opencode".into(), id: "launch".into(),
+            catalog_available: !models.is_empty(),
+            recommended: (!models.is_empty()).then(|| model.into()),
+            models, preferred, ..Default::default()
+        });
+        assert_eq!(picker.launch_id(), Some("launch"));
+        if expected.is_empty() { assert!(picker.row_text(0).contains("Sin elegir modelo")); }
+        assert_eq!(picker.launch_enter().unwrap().model, expected);
+    }
+}
+
 fn until(mut ready: impl FnMut() -> bool) {
     let end = std::time::Instant::now() + Duration::from_secs(20);
     while !ready() {

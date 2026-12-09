@@ -69,13 +69,17 @@ impl Terminals for Host {
         }).collect())
     }
     fn programs(&self) -> Result<Vec<ProgramInfo>, TermError> {
-        Ok(vec![
+        let mut programs = vec![
             ProgramInfo { id: "claude".into(), label: "Claude Code".into(), available: true, can_resume: true },
             ProgramInfo { id: "codex".into(), label: "Codex".into(), available: true, can_resume: true },
             ProgramInfo { id: "agy".into(), label: "Antigravity CLI".into(), available: false, can_resume: false },
             ProgramInfo { id: "gentle-shell".into(), label: "Gentle Shell".into(), available: true, can_resume: true },
             ProgramInfo { id: "shell".into(), label: "Consola".into(), available: true, can_resume: false },
-        ])
+        ];
+        if *self.listed_program.lock().unwrap() == Some("opencode") {
+            programs.push(ProgramInfo { id: "opencode".into(), label: "OpenCode".into(), available: true, can_resume: true });
+        }
+        Ok(programs)
     }
     fn write_guarded(&self, id: &str, bytes: &[u8], owner: &ExpectedOwner) -> Result<(), TermError> {
         self.write_attempts.fetch_add(1, Ordering::SeqCst);
@@ -191,6 +195,50 @@ fn launch_selection_requires_choice_and_then_a_separate_approval() {
     r.aether.say("sí").unwrap();
     assert_eq!(*r.host.launches.lock().unwrap(), [format!("claude {} Some(\"claude-opus-5-5\")/None/None", r.repo())]);
     assert!(r.host.log.lock().unwrap().is_empty());
+}
+
+#[test]
+fn opencode_can_continue_without_a_model_but_still_needs_approval() {
+    let r = rig();
+    *r.host.listed_program.lock().unwrap() = Some("opencode");
+    r.aether.enable_launch_selection();
+    let model = "opencode/deepseek-v4.1-flash-free";
+    *r.aether.launch_fixture.lock().unwrap() = Some(vec![crate::terminal::launch_models::Choice { id: model.into(), efforts: None }]);
+    r.model(&[call("start_agent", serde_json::json!({"folder": r.repo(), "program": "opencode", "no_task": true}))]);
+    assert_eq!(r.aether.say("Crea un agente OpenCode sin tarea").unwrap().reply,
+        "Elige un modelo de OpenCode o continúa sin elegirlo antes de confirmar su inicio.");
+    let view = r.aether.launch_selection().unwrap();
+    assert_eq!(view.preferred, None);
+    assert_eq!(r.aether.choose_launch_model(&view.id, "missing/model").unwrap_err(), "El modelo no está disponible para este agente.");
+    assert!(r.aether.launch_approval().is_none());
+    let chosen = r.aether.choose_launch_model(&view.id, "").unwrap();
+    assert_eq!(chosen.model, "sin elegir modelo");
+    assert_eq!(chosen.text(), "Decidiste continuar sin elegir modelo para iniciar OpenCode sin tarea. Falta confirmar el inicio de OpenCode.");
+    assert!(matches!(r.aether.launch_approval().unwrap().card, AetherEvent::Confirm { what, .. } if !what.contains(model)));
+    assert!(r.host.spawned.lock().unwrap().is_empty());
+    assert!(r.memory.audit_list(20).iter().all(|a| a.action_kind != "term_spawn"));
+    r.model(&[DONE.into()]);
+    assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho."));
+    assert!(r.host.launches.lock().unwrap().is_empty());
+    assert_eq!(*r.host.spawned.lock().unwrap(), [("n1".into(), r.repo())]);
+}
+
+#[test]
+fn opencode_picker_keeps_safe_requested_model_when_discovery_is_unavailable() {
+    let r = rig();
+    *r.host.listed_program.lock().unwrap() = Some("opencode");
+    r.aether.enable_launch_selection();
+    let model = "opencode/custom-model";
+    *r.aether.launch_fixture.lock().unwrap() = Some(Vec::new());
+    r.model(&[call("start_agent", serde_json::json!({"folder": r.repo(), "program": "opencode", "model": model, "no_task": true}))]);
+    r.aether.say("Crea un agente OpenCode con opencode/custom-model sin tarea").unwrap();
+    let view = r.aether.launch_selection().unwrap();
+    assert!(!view.catalog_available);
+    assert_eq!(view.preferred.as_deref(), Some(model));
+    assert_eq!(view.models, [model]);
+    assert!(r.aether.choose_launch_model(&view.id, model).is_ok());
+    assert!(matches!(r.aether.launch_approval().unwrap().card, AetherEvent::Confirm { what, .. } if what.contains(model)));
+    assert!(r.host.spawned.lock().unwrap().is_empty());
 }
 
 #[test]
