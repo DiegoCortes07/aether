@@ -85,7 +85,7 @@ impl Terminals for FakeHost {
     fn spawn(&self, program: &str, cwd: &str, _: &str) -> Result<String, TermError> {
         if self.record_mission.load(std::sync::atomic::Ordering::SeqCst) {
             self.sessions.lock().unwrap().push(SessionInfo { id: "n".into(), program: program.into(), title: "mission".into(),
-                cwd: cwd.into(), linked_session_id: Some("fake-n".into()), started_ms: 1, alive: true, exit_code: None,
+                cwd: cwd.into(), linked_session_id: Some("mission-agent".into()), started_ms: 1, alive: true, exit_code: None,
                 idle_ms: Some(5000), agents: vec![] });
         }
         Ok("n".into())
