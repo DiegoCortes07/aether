@@ -51,6 +51,7 @@ impl TermError {
     pub fn resume_unsupported() -> Self { Self::new("resume_unsupported", "Ese programa no permite continuar sesiones") }
     pub fn host_outdated() -> Self { Self::new("host_outdated", "El host de terminales es de una versión anterior y no admite elegir modelo: ciérralo para que AETHER inicie uno nuevo") }
     pub fn host_stale() -> Self { Self::new("host_stale", "El host de terminales es de otra compilación de AETHER y todavía tiene terminales abiertas: iniciaría Gentle Shell sin el perfil ni el modelo elegidos. Cierra esas terminales para que AETHER inicie uno nuevo") }
+    pub fn host_build_mismatch() -> Self { Self::new("host_build_mismatch", "Este inicio requiere un host de terminales de la misma compilación de AETHER. Cierra las terminales abiertas del host anterior, si las hay, y vuelve a intentarlo.") }
     pub fn host_protocol_mismatch(host_version: u32, expected_version: u32, active_terminals: Option<usize>) -> Self {
         let message = match active_terminals {
             Some(n) if n > 0 => format!(
@@ -872,6 +873,9 @@ pub fn resolve_program_launch(
                 (PROGRAM_AGY, Some(r)) => vec!["--conversation".into(), r.into()],
                 (_, Some(r)) => vec!["--session".into(), r.into()], // opencode
             };
+            // The root TUI treats `!` in the first instruction as a shell shortcut. Mini takes literal task text
+            // and supports model selection. Preserve the original UI when simply resuming without a model.
+            if id == PROGRAM_OPENCODE && (resume.is_none() || options.model.is_some()) { args.insert(0, "mini".into()); }
             args.extend(flags);
             Ok(ResolvedProgram { argv: launch(target, args, env), env: Vec::new(), linked_session_id: linked_resume.or(seeded), handoff: None })
         }
@@ -1511,7 +1515,9 @@ mod tests {
         assert_eq!(codex.argv, cmd_prefix(&fake.dir.join(shim("codex"))), ".cmd runs through cmd.exe /d /c");
         assert!(codex.linked_session_id.is_none());
         let opencode = resolve_program("opencode", &env).unwrap();
-        assert_eq!(opencode.argv, cmd_prefix(&fake.dir.join(shim("opencode"))));
+        let mut mini = cmd_prefix(&fake.dir.join(shim("opencode")));
+        mini.push("mini".into());
+        assert_eq!(opencode.argv, mini);
         assert!(opencode.linked_session_id.is_none());
         let agy = resolve_program("agy", &env).unwrap();
         assert_eq!(agy.argv, vec![OsString::from(fake.dir.join(shim("agy")))]);
@@ -1592,14 +1598,27 @@ mod tests {
         let r = resolve_program_launch("agy", None, &opts(Some("gemini-4-hydrogen-high"), None), &env).unwrap();
         assert_eq!(r.argv, vec![OsString::from(fake.dir.join(shim("agy"))), "--model".into(), "gemini-4-hydrogen-high".into()]);
 
-        let r = resolve_program_launch("opencode", None, &opts(Some("opencode/beam-free"), None), &env).unwrap();
-        let mut want = cmd_prefix(&fake.dir.join(shim("opencode")));
-        want.extend(["--model", "opencode/beam-free"].map(OsString::from));
-        assert_eq!(r.argv, want);
-
         // Only an effort is as valid as only a model.
         let r = resolve_program_launch("claude", None, &opts(None, Some("low")), &env).unwrap();
         assert_eq!(r.argv, vec![OsString::from(fake.dir.join(shim("claude"))), "--session-id".into(), r.linked_session_id.as_ref().unwrap().into(), "--effort".into(), "low".into()]);
+    }
+
+    #[test]
+    fn opencode_uses_mini_for_new_tasks_and_for_explicit_models() {
+        let fake = FakePath::of(&["opencode"]);
+        let env = fake.env();
+        for resume in [None, Some("ses_0123456789abcdef")] {
+            for model in [None, Some("opencode/deepseek-v4.1-flash-free")] {
+                let r = resolve_program_launch("opencode", resume, &opts(model, None), &env).unwrap();
+                let mut want = cmd_prefix(&fake.dir.join(shim("opencode")));
+                if resume.is_none() || model.is_some() { want.push("mini".into()); }
+                if let Some(id) = resume { want.extend(["--session", id].map(OsString::from)); }
+                if let Some(id) = model { want.extend(["--model", id].map(OsString::from)); }
+                assert_eq!(r.argv, want, "resume={resume:?}, model={model:?}");
+                assert_eq!(r.linked_session_id.as_deref(), resume);
+                assert!(r.env.is_empty() && r.handoff.is_none());
+            }
+        }
     }
 
     #[test]

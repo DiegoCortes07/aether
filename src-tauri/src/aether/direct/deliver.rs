@@ -32,9 +32,12 @@ impl Track {
     pub fn set(&self, phase: Phase) { *self.phase.lock().unwrap() = phase; }
     pub fn sent(&self) -> bool { *self.phase.lock().unwrap() == Phase::Sent }
 
-    pub fn matches(&self, s: &SessionInfo) -> bool {
-        s.id == self.hosted && s.alive && s.program == self.program && norm(&s.cwd) == self.cwd
+    /// Identity alone is for exit reporting, never permission to write.
+    pub fn same_launch(&self, s: &SessionInfo) -> bool {
+        s.id == self.hosted && s.program == self.program && norm(&s.cwd) == self.cwd
     }
+
+    pub fn matches(&self, s: &SessionInfo) -> bool { s.alive && self.same_launch(s) }
 }
 
 #[derive(Debug, Clone)]

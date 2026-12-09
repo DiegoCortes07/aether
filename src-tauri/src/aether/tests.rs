@@ -108,6 +108,118 @@ impl Rig {
 
 impl Drop for Rig { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.folder); } }
 
+fn early_exit_rig() -> Rig {
+    let seq = Arc::new(Seq { replies: Mutex::new(VecDeque::new()), prompts: Mutex::new(vec![]) });
+    let folder = std::env::temp_dir().join(format!("aether-early-exit-{}", uuid::Uuid::new_v4()));
+    rig_events_runner_in(seq.clone(), seq, none(), Arc::new(workspace::SystemRunner), folder, |_, _| {})
+}
+
+// The rig audits its initial settings; only delivery itself creates aether_task records.
+fn delivery_audit(r: &Rig) -> Vec<String> {
+    r.memory.audit_list(10).into_iter().filter(|row| row.action_kind == "aether_task").map(|row| row.execution_status).collect()
+}
+
+fn early_exit_mission(r: &Rig, hosted: &str) -> Arc<direct::deliver::Track> {
+    use dispatch::{tools::{Mission, MissionRequest}, worktree::Plan};
+    let mission = Mission {
+        request: MissionRequest {
+            id: "early-exit".into(), plan: Plan { repo: r.folder.clone(), path: r.folder.clone(), branch: String::new(),
+                slug: "early-exit".into(), commit_base: String::new(), source_branch: None },
+            program: "opencode".into(), label: "OpenCode".into(), task: "Hola!".into(), reason: String::new(),
+            note: None, launch: Default::default(), recommended: None, in_words: false, motive: None,
+        },
+        hosted: hosted.into(), started_ms: 1, settled: None, failed: None, merged: None, discarded: false, settled_ms: None, ready: None,
+    };
+    let track = Arc::new(direct::deliver::Track::new(&mission));
+    r.aether.mission_deliveries.lock().unwrap().insert(mission.request.id.clone(), track.clone());
+    r.aether.missions.lock().unwrap().push(mission);
+    track
+}
+
+fn early_exit_report(r: &Rig) -> Vec<String> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while r.says().is_empty() && std::time::Instant::now() < deadline { std::thread::sleep(Duration::from_millis(10)); }
+    r.says()
+}
+
+#[test]
+fn early_launch_exit_reports_a_dead_opencode_before_delivery() {
+    let r = early_exit_rig();
+    r.host.extra.lock().unwrap().push(SessionInfo {
+        id: "dead".into(), program: "opencode".into(), title: "OpenCode".into(), cwd: r.host.cwd.clone(),
+        linked_session_id: None, started_ms: 1, alive: false, exit_code: Some(1), idle_ms: None, agents: vec![],
+    });
+    let track = early_exit_mission(&r, "dead");
+    r.aether.deliver_first("dead".into(), "Hola!".into(), false, None, Some(track.clone()));
+    assert_eq!(early_exit_report(&r), ["No le pasé la tarea al agente nuevo. El proceso terminó con código 1. Revisa su terminal para ver el detalle."]);
+    assert!(!track.sent());
+    assert_eq!(r.host.tail_calls(), ["dead", "dead"], "one bounded reread after the first tail");
+    assert!(r.host.log.lock().unwrap().is_empty(), "the task or Enter reached the terminal");
+    assert!(delivery_audit(&r).is_empty());
+}
+
+struct ExitDuringDelivery(Arc<Host>, bool);
+impl Terminals for ExitDuringDelivery {
+    fn list(&self) -> Result<Vec<SessionInfo>, TermError> { self.0.list() }
+    fn programs(&self) -> Result<Vec<ProgramInfo>, TermError> { self.0.programs() }
+    fn kill(&self, id: &str) -> Result<(), TermError> { self.0.kill(id) }
+    fn spawn(&self, program: &str, cwd: &str, title: &str) -> Result<String, TermError> { self.0.spawn(program, cwd, title) }
+    fn tail(&self, _: &str, _: usize) -> Result<Vec<String>, TermError> {
+        let writes = self.0.log.lock().unwrap().len();
+        if writes == 0 { return Ok(vec!["› Type here".into()]); }
+        if self.1 && writes == 1 { return Ok(vec!["› Hola!".into()]); }
+        let mut extra = self.0.extra.lock().unwrap();
+        extra[0].alive = false;
+        extra[0].exit_code = Some(1);
+        extra[0].idle_ms = Some(0); // fresh fatal output is not evidence of work
+        let detail = if self.1 { "Error: Model not found: 'private model'" }
+            else { "Unrecognized flag: --model in command opencode 'private model'" };
+        Ok(vec!["› Hola!".into(), detail.into()])
+    }
+    fn write_guarded(&self, id: &str, bytes: &[u8], owner: &ExpectedOwner) -> Result<(), TermError> {
+        self.0.write_guarded(id, bytes, owner)
+    }
+}
+
+fn exit_during_delivery(after_enter: bool) -> (Rig, Arc<direct::deliver::Track>) {
+    let r = early_exit_rig();
+    r.host.extra.lock().unwrap().push(SessionInfo {
+        id: "late".into(), program: "opencode".into(), title: "OpenCode".into(), cwd: r.host.cwd.clone(),
+        linked_session_id: Some("oc-session".into()), started_ms: 1, alive: true, exit_code: None, idle_ms: Some(2000), agents: vec![],
+    });
+    r.aether.assistant.set_terminals(Arc::new(ExitDuringDelivery(r.host.clone(), after_enter)));
+    let track = early_exit_mission(&r, "late");
+    r.aether.deliver_first("late".into(), "Hola!".into(), false, None, Some(track.clone()));
+    (r, track)
+}
+
+#[test]
+fn early_launch_exit_after_typing_never_presses_enter_or_claims_delivery() {
+    let (r, track) = exit_during_delivery(false);
+    assert_eq!(early_exit_report(&r), ["La tarea pudo quedar escrita, pero no confirmé su envío y no la reenviaré. El proceso terminó con código 1: Unrecognized flag: --model in command opencode"]);
+    assert_eq!(*r.host.log.lock().unwrap(), ["late:Hola!"]);
+    assert!(!track.sent());
+    assert_eq!(delivery_audit(&r), ["failed"]);
+    assert!(r.aether.history().iter().all(|turn| !turn.text.contains("private model")));
+    let retry = r.aether.run_direct(&Call { tool: "deliver_mission".into(), args: serde_json::json!({"mission": "early-exit"}) }).unwrap();
+    assert!(matches!(retry, direct::Direct::Refused(why) if why.contains("puede estar escrita en su terminal; revísala antes de enviar nada")));
+    assert_eq!(*r.host.log.lock().unwrap(), ["late:Hola!"]);
+    assert_eq!(delivery_audit(&r), ["failed"]);
+}
+
+#[test]
+fn early_launch_exit_after_enter_does_not_treat_fatal_output_as_receipt() {
+    let (r, track) = exit_during_delivery(true);
+    assert_eq!(early_exit_report(&r), ["Envié Enter, pero no pude confirmar que el agente recibiera la tarea y no la reenviaré. El proceso terminó con código 1: Model not found"]);
+    assert!(track.sent(), "Enter was accepted; do not allow a replay");
+    assert_eq!(delivery_audit(&r), ["failed"]);
+    assert!(r.aether.history().iter().all(|turn| !turn.text.contains("private model")));
+    let retry = r.aether.run_direct(&Call { tool: "deliver_mission".into(), args: serde_json::json!({"mission": "early-exit"}) }).unwrap();
+    assert!(matches!(retry, direct::Direct::Refused(why) if why.contains("ya se envió a su terminal")));
+    assert_eq!(*r.host.log.lock().unwrap(), ["late:Hola!", "late:\r"]);
+    assert_eq!(delivery_audit(&r), ["failed"]);
+}
+
 /// A provider that stays inside the model call until the test lets it go: a real turn in progress.
 struct Halt { started: Arc<AtomicBool>, release: Arc<AtomicBool> }
 impl Provider for Halt {

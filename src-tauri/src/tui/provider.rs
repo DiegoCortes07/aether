@@ -647,13 +647,21 @@ impl Picker {
         let chooses_effort = view.chooses_effort();
         let recommended = view.recommended.as_deref();
         // The whole catalogue is always listed; its families only filter it, and no family is made up for its models.
-        let filter = Filter::families(engine, &view.models, recommended);
-        let rows: Vec<_> = view.models.into_iter().map(|id| ModelRow { recommended: recommended == Some(id.as_str()), ..ModelRow::plain(id.clone(), id) }).collect();
-        // What the request asked for, else the recommended model, else the first.
-        let cursor = [view.preferred.as_deref(), recommended].into_iter().flatten().find_map(|p| rows.iter().position(|r| r.name == p)).unwrap_or(0);
+        let opencode = view.program == crate::terminal::protocol::PROGRAM_OPENCODE;
+        let mut models = view.models;
+        let has_models = !models.is_empty();
+        if opencode { models.insert(0, String::new()); }
+        let filter = Filter::families(engine, &models, recommended);
+        let rows: Vec<_> = models.into_iter().map(|id| {
+            if opencode && id.is_empty() { return ModelRow::plain("", "Sin elegir modelo"); }
+            ModelRow { recommended: recommended == Some(id.as_str()), ..ModelRow::plain(id.clone(), id) }
+        }).collect();
+        // OpenCode only highlights a model when requested; other agents still start on the recommendation or first row.
+        let fallback = if opencode { None } else { recommended };
+        let cursor = [view.preferred.as_deref(), fallback].into_iter().flatten().find_map(|p| rows.iter().position(|r| r.name == p)).unwrap_or(0);
         let notice = if !view.catalog_available {
             Some("Catálogo no disponible para este agente.")
-        } else if rows.is_empty() {
+        } else if !has_models {
             Some("No hay modelos disponibles para este agente.")
         } else {
             None

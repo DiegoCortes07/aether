@@ -244,6 +244,8 @@ pub fn spawn_error(program: &str, err: &TermError) -> String {
     match err.code.as_str() {
         // The host still runs terminals: the message counts them and says what frees the host; they are joined and listed.
         "host_outdated" if err.message.contains("activa") => format!("No inicié {name}. {}. Las tienes en la lista de terminales.", clean(&err.message, 300)),
+        "host_build_mismatch" => format!("No inicié {name}. {}", clean(&err.message, 300)),
+        "host_outdated" if program == OPENCODE => format!("No inicié {name}. Actualiza el host de terminales: cierra sus terminales abiertas y vuelve a abrir Radar."),
         "host_outdated" => "El host de terminales es de una versión anterior y no admite elegir modelo ni perfil. Ciérralo (cierra y vuelve a abrir Radar) para que AETHER inicie uno nuevo, o inicia el agente sin elegir modelo.".into(),
         "host_stale" => format!("No inicié {name}: el host de terminales viene de otra compilación de AETHER y todavía tiene terminales abiertas, así que lo iniciaría sin el perfil ni el modelo elegidos. Cierra esas terminales (AETHER iniciará un host nuevo) y vuelve a pedirlo, inícialo sin perfil ni modelo, o elige otro agente (como Claude Code)."),
         "launch_unsupported" => format!("{name} no permite elegir ese modelo, esfuerzo o perfil desde AETHER. Inícialo sin esa opción o elige otro agente."),

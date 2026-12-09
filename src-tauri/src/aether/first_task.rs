@@ -102,6 +102,12 @@ pub(super) enum Delivery {
     Question,
     /// The Enter itself failed; the text may sit unsent in the input.
     Unsent,
+    /// OpenCode exited before the pending Enter; text may have reached its PTY.
+    ExitedBeforeSubmit(Option<i64>),
+    /// Enter was accepted by the host, but OpenCode exited before receipt was confirmed.
+    ExitedAfterEnter(Option<i64>),
+    /// Enter was accepted, but there is no current observation of that OpenCode launch.
+    EnterUnverified,
     /// The delivery was stopped («parar todo», a cancelled turn) between the text and Enter.
     Stopped,
     /// The text never showed in an input, so Enter was not pressed: something else has the screen.
@@ -118,7 +124,7 @@ pub(super) enum Proof {
 
 impl Delivery {
     /// Text and Enter both went in.
-    pub(super) fn sent(self) -> bool { matches!(self, Delivery::Started(_) | Delivery::Sent) }
+    pub(super) fn sent(self) -> bool { matches!(self, Delivery::Started(_) | Delivery::Sent | Delivery::ExitedAfterEnter(_) | Delivery::EnterUnverified) }
 
     /// What the user is told. Typing is never reported as execution: only `Started` says the agent is at work, and
     /// none of them says the work is done.
@@ -131,7 +137,8 @@ impl Delivery {
             Delivery::Question => format!("Escribí la tarea en la terminal del agente nuevo ({agent}), pero ahora parece estar preguntándote algo y no pulsé Enter para no responderle por ti. Respóndele en su terminal y pulsa Enter para enviarla."),
             Delivery::Stopped => format!("Escribí la tarea en la terminal del agente nuevo ({agent}), pero la entrega se detuvo antes de pulsar Enter. El texto quedó en su entrada sin enviar: pulsa Enter en su terminal si quieres que la haga."),
             Delivery::Unechoed => format!("Escribí la tarea en la terminal del agente nuevo ({agent}), pero no apareció en su entrada y no pulsé Enter: puede haber un aviso o un diálogo en pantalla que Enter habría contestado. Revisa su terminal; no la reenvío para evitar duplicados."),
-            Delivery::Unsent => "No pude confirmar el envío completo de la tarea; puede haberse escrito parcialmente y no la reintentaré para evitar duplicados. La terminal se conserva para inspección.".to_owned(),
+            Delivery::ExitedAfterEnter(_) | Delivery::EnterUnverified => "Envié Enter, pero no pude confirmar que el agente recibiera la tarea y no la reenviaré.".to_owned(),
+            Delivery::Unsent | Delivery::ExitedBeforeSubmit(_) => "No pude confirmar el envío completo de la tarea; puede haberse escrito parcialmente y no la reintentaré para evitar duplicados. La terminal se conserva para inspección.".to_owned(),
         }
     }
 }
@@ -188,6 +195,16 @@ fn press(term: &dyn Terminals, hosted: &str, launch: &SessionInfo, owner: &mut E
     }
 }
 
+fn same_launch(current: &SessionInfo, launch: &SessionInfo) -> bool {
+    current.id == launch.id && current.program == launch.program && current.cwd == launch.cwd && current.started_ms == launch.started_ms
+}
+
+/// An observed exit of this exact OpenCode launch, including a known exit without a code.
+pub(super) fn opencode_exit(term: &dyn Terminals, launch: &SessionInfo) -> Option<Option<i64>> {
+    if launch.program != crate::terminal::protocol::PROGRAM_OPENCODE { return None; }
+    term.list().ok()?.into_iter().find(|s| !s.alive && same_launch(s, launch)).map(|s| s.exit_code)
+}
+
 /// True when the agent that owns the terminal reported doing something since `typed_at`.
 fn fed(assistant: &Assistant, owner: &ExpectedOwner, typed_at: u64) -> bool {
     assistant.events().iter().any(|e| e.session_id == owner.session_id && e.ts >= typed_at
@@ -203,7 +220,8 @@ pub(super) fn submit(
     drawn_before: Option<&[String]>, typed_at: u64, pace: Pace, asks: &dyn Fn(&[String]) -> bool, stop: &dyn Fn() -> bool, entered: &mut dyn FnMut(),
 ) -> Delivery {
     let read = || term.tail(hosted, SCREEN_LINES).ok();
-    let idle = || term.list().ok().and_then(|list| list.into_iter().find(|s| s.id == hosted)).and_then(|s| s.idle_ms);
+    let is_opencode = launch.program == crate::terminal::protocol::PROGRAM_OPENCODE;
+    let snapshot = || term.list().ok()?.into_iter().find(|s| s.id == hosted && (!is_opencode || same_launch(s, launch)));
     // The screen as the host draws it, when it can: the task wrapped inside the input's frame reads whole there, and a
     // dialog the user already answered is gone from it. The transcript keeps both in pieces (2026-12-01: Claude Code
     // held back as «asking» by its old trust dialog, agy's typed task «not in its input»). An older host draws none,
@@ -224,6 +242,7 @@ pub(super) fn submit(
     while !shown && typed.elapsed() < pace.echo {
         if stop() { return Delivery::Stopped; }
         std::thread::sleep(pace.poll);
+        if let Some(code) = opencode_exit(term, launch) { return Delivery::ExitedBeforeSubmit(code); }
         let Some(now) = read() else { continue };
         shown = drawn().is_some_and(|rows| screen_shows(old, &rows, task))
             || echoed(before, &now, task)
@@ -244,6 +263,9 @@ pub(super) fn submit(
         let waiting = crate::assistant::waiting_sessions(&assistant.events()).contains(&owner.session_id);
         if waiting || asking(&screen) { return if presses == 0 { Delivery::Question } else { Delivery::Refused }; }
         let seen = refusals(&screen);
+        if let Some(code) = opencode_exit(term, launch) {
+            return if presses == 0 { Delivery::ExitedBeforeSubmit(code) } else { Delivery::ExitedAfterEnter(code) };
+        }
         if !press(term, hosted, launch, &mut owner) { return if refused { Delivery::Refused } else { Delivery::Unsent }; }
         presses += 1;
         if presses == 1 {
@@ -258,9 +280,17 @@ pub(super) fn submit(
             std::thread::sleep(pace.poll);
             // The refusal is read before anything ends the wait: a stop must not report a refused Enter as sent.
             if read().is_some_and(|now| refusals(&now) > seen) { rebuffed = true; refused = true; }
+            // A fatal line also resets idle_ms. Use the same exact-launch snapshot for both
+            // liveness and activity, and let an observed exit win over screen-based success.
+            let current = if is_opencode { snapshot() } else { None };
+            if let Some(ended) = current.as_ref().filter(|s| !s.alive) {
+                return Delivery::ExitedAfterEnter(ended.exit_code);
+            }
+            let unverified = is_opencode && current.is_none();
+            let finished_wait = || if refused { Delivery::Refused } else if unverified { Delivery::EnterUnverified } else { Delivery::Sent };
             if fed(assistant, &owner, typed_at) { return Delivery::Started(Proof::Feed); }
-            if stop() { return if refused { Delivery::Refused } else { Delivery::Sent }; }
-            let quiet_for = idle();
+            if stop() { return finished_wait(); }
+            let quiet_for = if is_opencode { current.and_then(|s| s.idle_ms) } else { snapshot().and_then(|s| s.idle_ms) };
             if rebuffed {
                 // The program said no: once it stops writing (its startup is over), Enter again.
                 if quiet_for.is_some_and(|ms| ms >= pace.quiet.as_millis() as u64) { break; }
@@ -278,7 +308,7 @@ pub(super) fn submit(
                 // Nothing refused it and the terminal went quiet again: more waiting would only delay the report.
                 if !refused && pressed.elapsed() >= pace.sustain * 4 && quiet_for.is_some_and(|ms| ms >= (pace.sustain * 2).as_millis() as u64) { return Delivery::Sent; }
             }
-            if Instant::now() >= deadline { return if refused { Delivery::Refused } else { Delivery::Sent }; }
+            if Instant::now() >= deadline { return finished_wait(); }
         }
         if presses >= MAX_PRESSES || Instant::now() >= deadline { return Delivery::Refused; }
     }
