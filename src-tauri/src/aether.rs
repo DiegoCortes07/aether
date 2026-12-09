@@ -75,6 +75,7 @@ mod screen_prompt;
 mod failed_git;
 mod missing_sessions;
 mod page_brake;
+mod investigation_intent;
 mod prefetch;
 mod thread;
 mod research;

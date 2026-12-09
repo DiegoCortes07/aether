@@ -78,6 +78,7 @@ fn strip_prefix_folded<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
 /// Conservative signals, not a confidentiality classifier. Do not split a mixed request and
 /// guess which clause was public; both routes must see a single standalone public topic.
 fn local_or_mixed(text: &str) -> bool {
+    if super::investigation_intent::local_scope(text) { return true; }
     let lower = text.to_lowercase();
     let words: Vec<_> = lower.split(|c: char| !c.is_alphanumeric()).filter(|s| !s.is_empty()).collect();
     const PRIVATE: &[&str] = &["mi", "mis", "mío", "mía", "tu", "tus", "su", "sus", "nuestro", "nuestra", "nuestros", "nuestras",
