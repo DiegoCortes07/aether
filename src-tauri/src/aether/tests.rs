@@ -7612,12 +7612,35 @@ fn t9_spawn_count(r: &Rig) -> usize {
 fn t9_l4_feature_launches_one_mission_without_a_pending_ui_clause() {
     let repo = dispatch::worktree_tests::temp_repo();
     let r = t9_rig(&repo, t9_mission(&repo.repo, "perfiles", "Muestra los profiles del proveedor"));
-    let reply = r.aether.say(T9_REQUEST).unwrap().reply;
+    // A routine, authorized one-line task still launches exactly once with no new confirmation.
+    let reply = r.aether.say("Organiza el recomendador por familias y proveedores").unwrap().reply;
     let prompts = r.prompts();
     assert_eq!(t9_spawn_count(&r), 1, "{reply}; {} provider calls, nudged: {}", prompts.len(), prompts.iter().any(|p| p.contains(T9_SEED)));
     assert_eq!(reply, "Inicié la misión del recomendador.");
     assert_eq!(prompts.len(), 2);
     assert!(!prompts.iter().any(|p| p.contains(T9_SEED)));
+    assert!(!repo.root.join("proj-worktrees/perfiles").exists());
+    assert!(r.aether.pending_tasks().is_empty());
+}
+
+#[test]
+fn t9_full_feature_brief_launches_once_after_approval_without_a_pending_ui_clause() {
+    let repo = dispatch::worktree_tests::temp_repo();
+    let r = t9_rig(&repo, t9_mission(&repo.repo, "perfiles", "Muestra los profiles del proveedor"));
+    let store = edit::handoff::HandoffStore::new(repo.root.join("handoffs"));
+    *r.aether.handoff_store.lock().unwrap() = Some(store.clone());
+    // The summary fits the automatic message gate; the text actually requested does not.
+    assert!(!crate::assistant::policy::is_task_text(T9_REQUEST));
+    let question = r.aether.say(T9_REQUEST).unwrap().reply;
+    assert!(question.starts_with("Para esto necesito tu OK"), "{question}");
+    assert_eq!(t9_spawn_count(&r), 0);
+    assert!(!repo.root.join("handoffs").exists());
+    assert!(r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Confirm { parts, .. } if parts.iter().any(|p| p.text == T9_REQUEST))));
+    let approved = r.aether.say("sí").unwrap().reply;
+    assert_eq!(t9_spawn_count(&r), 1, "{approved}");
+    let id = r.memory.mission_briefs()[0].id.clone();
+    assert!(std::fs::read_to_string(store.path_for(&id).unwrap()).unwrap().contains(T9_REQUEST));
+    assert!(!r.prompts().iter().any(|p| p.contains(T9_SEED)));
     assert!(!repo.root.join("proj-worktrees/perfiles").exists());
     assert!(r.aether.pending_tasks().is_empty());
 }
