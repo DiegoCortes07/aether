@@ -2244,6 +2244,7 @@ fn mission_status_history_dates_only_the_persisted_confirmed_exchange() {
     assert!(dispatch(&r, "retro-css").starts_with("Hecho."));
     assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Ya le pasé la tarea"))));
     *r.host.listed_program.lock().unwrap() = Some("gentle-shell");
+    *r.host.tail.lock().unwrap() = vec!["❯".into()];
     *r.aether.transcript_roots.lock().unwrap() = Some(vec![r.t.root.clone()]);
     let ask = Call { tool: "ask_mission_agent".into(), args: json!({"mission": "retro-css", "question": "¿Por qué cambiaste la prueba?"}) };
     let proposed = r.aether.run_direct(&ask).unwrap();

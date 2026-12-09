@@ -216,8 +216,17 @@ fn fed(assistant: &Assistant, owner: &ExpectedOwner, typed_at: u64) -> bool {
 /// user; `stop` ends the wait; `entered` runs once, when the first Enter is in (a mission's watch starts there).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn submit(
+    term: &dyn Terminals, assistant: &Assistant, hosted: &str, launch: &SessionInfo, owner: ExpectedOwner, task: &str, before: &[String],
+    drawn_before: Option<&[String]>, typed_at: u64, pace: Pace, asks: &dyn Fn(&[String]) -> bool, stop: &dyn Fn() -> bool, entered: &mut dyn FnMut(),
+) -> Delivery {
+    submit_checked(term, assistant, hosted, launch, owner, task, before, drawn_before, typed_at, pace, asks, stop, entered, &|| true)
+}
+
+/// A confirmed follow-up may additionally require that the composer still holds exactly that message.
+pub(super) fn submit_checked(
     term: &dyn Terminals, assistant: &Assistant, hosted: &str, launch: &SessionInfo, mut owner: ExpectedOwner, task: &str, before: &[String],
     drawn_before: Option<&[String]>, typed_at: u64, pace: Pace, asks: &dyn Fn(&[String]) -> bool, stop: &dyn Fn() -> bool, entered: &mut dyn FnMut(),
+    may_press: &dyn Fn() -> bool,
 ) -> Delivery {
     let read = || term.tail(hosted, SCREEN_LINES).ok();
     let is_opencode = launch.program == crate::terminal::protocol::PROGRAM_OPENCODE;
@@ -266,6 +275,7 @@ pub(super) fn submit(
         if let Some(code) = opencode_exit(term, launch) {
             return if presses == 0 { Delivery::ExitedBeforeSubmit(code) } else { Delivery::ExitedAfterEnter(code) };
         }
+        if !may_press() { return Delivery::Unsent; }
         if !press(term, hosted, launch, &mut owner) { return if refused { Delivery::Refused } else { Delivery::Unsent }; }
         presses += 1;
         if presses == 1 {

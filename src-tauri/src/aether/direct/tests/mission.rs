@@ -76,6 +76,12 @@ fn mission_question_requires_confirmation_and_only_reads_a_dated_bound_reply() {
     assert_eq!(r.writes(), before);
     assert!(r.audit("ask_mission_agent").is_empty());
     link(&hosted, Some("bound"));
+    *r.host.tail.lock().unwrap() = vec!["❯ borrador sin enviar".into()];
+    assert!(matches!(ask(question.clone()), Direct::Asked(_)));
+    let held = r.aether.say("sí").unwrap().reply;
+    assert!(held.contains("entrada vacía"), "{held}");
+    assert_eq!(r.writes(), before);
+    *r.host.tail.lock().unwrap() = vec!["❯".into()];
     assert!(matches!(ask(question), Direct::Asked(_)));
     assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho."));
     let writes = r.writes();

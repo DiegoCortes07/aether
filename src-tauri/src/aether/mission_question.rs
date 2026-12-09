@@ -53,6 +53,23 @@ pub(in crate::aether) struct LaterExplanation {
     text: String,
 }
 
+/// A recognizable prompt and its wrapped input, never a partial echo or folded paste.
+fn composer_matches(rows: &[String], expected: &str) -> bool {
+    let visible = |s: &str| s.trim().trim_matches('│').trim().to_owned();
+    let Some((at, mut value)) = rows.iter().enumerate().rev().find_map(|(i, row)| {
+        visible(row).strip_prefix(['❯', '›', '>']).map(|rest| (i, rest.trim().to_owned()))
+    }) else { return false };
+    for line in &rows[at + 1..] {
+        let line = visible(line);
+        if line.is_empty() { continue; }
+        if line.chars().all(|c| ('\u{2500}'..='\u{257f}').contains(&c)) { break; }
+        if matches!(line.as_str(), "? for shortcuts" | "ctrl+c to exit") { break; }
+        if !value.is_empty() { value.push(' '); }
+        value.push_str(&line);
+    }
+    value == expected
+}
+
 impl Aether {
     fn exact_question_mission(&self, name: &str) -> Result<Mission, String> {
         let missions = self.missions.lock().unwrap();
@@ -128,6 +145,9 @@ impl Aether {
             || super::first_task::asks_now(&t.agent, &screen) {
             return Err("el agente espera una respuesta o permiso; no envié la pregunta".into());
         }
+        if !composer_matches(&screen, "") {
+            return Err("no pude verificar una entrada vacía; no escribí la pregunta".into());
+        }
         Ok(())
     }
 
@@ -147,12 +167,17 @@ impl Aether {
             .find(|s| &s.id == id && s.alive).ok_or("la terminal ya no está activa")?;
         let before = term.tail(id, super::first_task::SCREEN_LINES).map_err(|_| "no puedo observar la entrada")?;
         let drawn = term.screen(id).ok();
+        if !composer_matches(drawn.as_deref().unwrap_or(&before), "") {
+            return Err("no pude verificar una entrada vacía; no escribí la pregunta".into());
+        }
         let at = crate::collector::now_ms();
         term.write_guarded(id, q.message.as_bytes(), owner).map_err(|_| "el agente no acepta la pregunta")?;
         let cancelled = || self.stop.load(Ordering::SeqCst) || self.plan_mode() || self.question_waiting(&owner.session_id);
-        let delivery = super::first_task::submit(term.as_ref(), &self.assistant, id, &launch, owner.clone(), &q.message,
+        let exact = || term.screen(id).or_else(|_| term.tail(id, super::first_task::SCREEN_LINES))
+            .is_ok_and(|rows| composer_matches(&rows, &q.message));
+        let delivery = super::first_task::submit_checked(term.as_ref(), &self.assistant, id, &launch, owner.clone(), &q.message,
             &before, drawn.as_deref(), at, super::first_task::Pace::of(self.task_wait),
-            &|s| super::first_task::asks_now(&q.target.agent, s), &cancelled, &mut || {});
+            &|s| super::first_task::asks_now(&q.target.agent, s), &cancelled, &mut || {}, &exact);
         if delivery.sent() { Ok("Envié la pregunta al agente de esa misión; aún no consta una respuesta.".into()) }
         else { Err("No pude confirmar el envío de la pregunta; puede quedar texto en la entrada. Revisa la terminal.".into()) }
     }
