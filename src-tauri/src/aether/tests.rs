@@ -13,6 +13,7 @@ mod mcp_tools_tests;
 mod pipeline_tests;
 mod pipeline_tools_tests;
 mod project_answers_tests;
+mod direct_investigation;
 mod web_research_tests;
 mod web_research_intent_tests;
 mod envelope_salvage_tests;

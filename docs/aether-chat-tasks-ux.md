@@ -8,6 +8,18 @@ Fecha: 2026-12-09. Rama: `aether/mejorar-experiencia-chat-23aa99`. Base leída: 
 
 ---
 
+## Investigación directa en el chat
+
+Aether puede responder en el mismo turno, sin abrir una misión, a peticiones de solo lectura como «Explícame `src/main.rs`», «¿Por qué se tomó la decisión de arquitectura sobre la persistencia?» o «Busca en la documentación local dónde se menciona “reintentos”». También admite peticiones equivalentes en inglés. Si hay más de un destino posible, identifica el proyecto o worktree en la petición.
+
+«Resume la documentación local y las reuniones sobre Estado de Pago» busca la frase completa y resume tanto la documentación como las actas o notas de reunión que encuentre. Si solo encuentra un tipo de fuente, lo indica por separado.
+
+La respuesta se basa en extractos del proyecto seleccionado, con los archivos consultados y, si están disponibles, sus intervalos de líneas. Indica una carpeta relativa como `docs/guias/` o escribe «solo en docs» para limitar la búsqueda, o un archivo como `docs/guia.md` para consultar solo ese archivo. La búsqueda es acotada: no encontrar una coincidencia no demuestra que no exista. Si la ruta no está permitida, falta el archivo o no hay un extracto útil, Aether lo indica en lugar de presentar una explicación como si hubiera leído la fuente. Las peticiones con varios archivos explícitos o con acciones como editar, ejecutar o delegar siguen el flujo habitual; la investigación directa no elige la primera ruta por su cuenta.
+
+Para buscar en la web pública, indícalo por separado (por ejemplo, «Busca en la web novedades de Node.js»). Aether muestra la consulta y su destino antes de enviarla; la búsqueda local no abre esa confirmación ni envía archivos a Tavily.
+
+---
+
 ## 1. Resumen ejecutivo
 
 AETHER no tiene un plan con estados. Tiene una **lista de textos que dice qué queda**, y la reemplaza entera cada vez que el modelo o el backlog la reescriben. Eso produce cuatro síntomas:

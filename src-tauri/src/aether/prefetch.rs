@@ -376,6 +376,11 @@ fn source_files(folder: &Path, mut each: impl FnMut(&str, String, u64)) {
             let file_name = entry.file_name().to_string_lossy().into_owned();
             let Ok(kind) = entry.file_type() else { continue };
             if kind.is_dir() {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    if !entry.metadata().is_ok_and(|m| m.file_attributes() & 0x400 == 0) { continue; }
+                }
                 if !file_name.starts_with('.') && !NOT_SOURCE.contains(&file_name.to_ascii_lowercase().as_str()) { stack.push(entry.path()); }
             } else if kind.is_file() {
                 let modified = entry.metadata().and_then(|m| m.modified()).ok()
@@ -389,7 +394,7 @@ fn source_files(folder: &Path, mut each: impl FnMut(&str, String, u64)) {
 
 /// A file the question names without its folder (`prefetch.rs`, `game.js`), found in the project: the one changed last
 /// when several share the name.
-fn find_by_name(folder: &Path, name: &str) -> Option<String> {
+pub(super) fn find_by_name(folder: &Path, name: &str) -> Option<String> {
     let mut best: Option<(u64, String)> = None;
     source_files(folder, |file_name, rel, modified| {
         if file_name.eq_ignore_ascii_case(name) && best.as_ref().is_none_or(|(at, _)| modified > *at) { best = Some((modified, rel)); }

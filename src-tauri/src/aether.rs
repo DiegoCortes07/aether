@@ -76,6 +76,7 @@ mod failed_git;
 mod missing_sessions;
 mod page_brake;
 mod investigation_intent;
+mod direct_investigation;
 mod prefetch;
 mod thread;
 mod research;
@@ -2632,6 +2633,16 @@ impl Aether {
             if let Some(folder) = prefetch::hosted_choice(user, candidates, &sessions) {
                 turn_target.target = CodeTarget::Resolved { target: folder, via: Via::Unique, actor: None };
                 *self.code_target.lock().unwrap() = Some(turn_target.clone());
+            }
+        }
+        // A standalone local investigation has a bounded, tool-free answer in either chat transport.
+        // Use the current user's input only; a continuation or injected option cannot authorize a new read.
+        if !continuing && delegation_only.is_none() && remaining_steps.is_empty()
+            && !self.plan.load(Ordering::SeqCst) && self.user_cut.load(Ordering::SeqCst) == 0
+        {
+            if let Some(request) = original.filter(|raw| raw.trim() == user.trim()).and_then(investigation_intent::request) {
+                self.clear_offered_options();
+                return Ok(finish(&self.investigate_direct(request, user, &turn_target.target, engine)));
             }
         }
         let continuation = self.continuation_block(&turn_target);
