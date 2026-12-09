@@ -1999,9 +1999,9 @@ cursor), the S13 classification, the key rules (S14) and the mouse geometry are 
   at the right (`840 ms`, `4,2 s`, `1 min 05 s`). Too narrow, the argument goes first, then the line, then the time. A
   confirmation is a banner behind a `▌` bar: amber for an ordinary one, ruby between two hazard rules for a dangerous one,
   with the exact phrase as a badge; once answered or expired it is dim. An error is a card behind a ruby bar, its first
-  line loud, and the one of the last message says that `/retry` sends it again. The state is a pill beside the figure
-  (`○ en reposo` neutral, the phase of the running turn in its colour, `◆ esperando tu respuesta` amber while a question
-  waits); with no figure the live row alone says the phase. The footer keys are caps, and a thumb in the right margin
+  line loud, and the one of the last message says that `/retry` sends it again. The state of a running turn and of a question that waits is said
+  by the live row alone (2026-12-09); the pill of the header (the phase in its colour, `esperando tu respuesta` in amber)
+  is drawn only where that row has no room. The footer keys are caps, and a thumb in the right margin
   shows where the view is when the conversation does not fit.
 - **Live row (a running turn).** From Enter until the turn ends, the last row of the conversation says what AETHER is
   doing: `✧ ◐ Buscando información…  12 s  ·  Ctrl+X para cancelar`. The words are the engine's own state
@@ -2044,12 +2044,17 @@ cursor), the S13 classification, the key rules (S14) and the mouse geometry are 
   named) and says how many failed. No tool name and no time. The answer follows under its own `✧`; the «✧ Respuesta»
   label is kept only under an open trail or a step said on the way. **Ctrl+O** (input focus) opens the activity in
   focus: `▾ 14 pasos · 1 falló · 2,4 s` over the trail above, one row per call with what it acted on and its time; a
-  row that stands for several calls, or whose argument did not fit, lists it whole under it («Argumento: …»). Ctrl+O
+  row that stands for several calls, or whose argument did not fit, lists it whole under it, with no label. Ctrl+O
   again closes it. **Focus:** the nearest activity at or above the bottom of the view, so scrolling chooses which one
   the key opens; its mark is lavender, its count brighter, and it says `Ctrl+O` while that fits. Scrolled up, the
   summary keeps its row while the trail opens under it; a summary out of the view is brought to its top. **Never
   folded:** a call that stopped at a question the user has not answered keeps a row of its own, `◆ Esperando
-  confirmación · dispatch_mission C:/proj`, above its card; once answered or expired it is one more step. Errors and
+  confirmación · dispatch_mission C:/proj`, unless its question is an open card right below it: then the card says it
+  and the row is not repeated (the call is still not counted as done). Once answered or expired it is one more step.
+  **Failures:** «1 falló» is said in neutral words when the turn went on, and in ruby only when the turn itself
+  ended in an error; the row of the call, once opened, keeps its ruby `✕`. **One voice (2026-12-09):** the live row
+  says what a running turn does and that a question waits; the state pill of the header says it only where that row
+  has no room, with or without the figure. Errors and
   confirmation cards are unchanged. Narrow, the summary gives up its subjects (or its time), never its count nor its
   failures. Folding is only how the log is drawn: every call stays an `Entry::Tool`, so `/tools`, the audit and the
   export read what they read before.
