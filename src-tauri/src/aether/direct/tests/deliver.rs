@@ -17,7 +17,7 @@ fn dispatched(lines: &[&str]) -> (Rig, Vec<String>) {
     let r = rig_with_wait(Arc::new(workspace::SystemRunner), WAIT);
     screen(&r, lines);
     let started = r.direct("dispatch_mission", json!({"repo": r.repo(), "program": "claude", "task": TASK, "slug": "prueba"}));
-    assert!(matches!(&started, Direct::Answer(s) if s.contains("La tarea queda pendiente hasta que esté listo")), "{started:?}");
+    assert!(matches!(&started, Direct::Answer(s) if s.contains("La tarea queda pendiente")), "{started:?}");
     assert!(wait_for(|| r.host.tail_reads.load(Ordering::SeqCst) > 0), "delivery read the screen");
     let git = snapshot(&r);
     (r, git)

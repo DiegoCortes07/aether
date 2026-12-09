@@ -8,6 +8,7 @@ use crate::persistence::Memory;
 use crate::store::EventStore;
 use crate::terminal::protocol::{ExpectedOwner, ProgramInfo, SessionInfo, TermError};
 use crate::tui::chat::Entry;
+use crate::aether::{HISTORY_TURNS, HISTORY_USER_CHARS_LARGE, TURN_CHARS, USER_CHARS_LARGE};
 use crate::tui::commands::direct::usage_note;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -451,10 +452,10 @@ fn context_says_what_the_model_sees_now() {
     assert_eq!(title, "Contexto");
     let lines: Vec<&str> = body.lines().collect();
     assert!(lines[0].starts_with("Proveedor: auto (responde agy) · modelo: "), "{body}");
-    assert_eq!(lines[1..], [
-        "Conversación: «hola» (tui) · 2 turnos guardados",
-        // AGY reads as much as DeepSeek since 7f4d163, so its user budget is the large one.
-        "Al modelo van, en cada paso de un turno: los últimos 2 de esos turnos (como máximo 12; los tuyos hasta 12000 caracteres, los de AETHER hasta 800), tu mensaje (hasta 12000 caracteres con este motor, con sus saltos de línea) y lo que Radar observa en ese momento (agentes, alertas, proyectos y cuota)",
+    assert_eq!(lines[1], "Conversación: «hola» (tui) · 2 turnos guardados");
+    // AGY reads as much as DeepSeek since 7f4d163, so its user budget is the large one; history keeps its own cap.
+    assert_eq!(lines[2], format!("Al modelo van, en cada paso de un turno: los últimos 2 de esos turnos (como máximo {HISTORY_TURNS}; los tuyos hasta {HISTORY_USER_CHARS_LARGE} caracteres, los de AETHER hasta {TURN_CHARS}), tu mensaje (hasta {USER_CHARS_LARGE} caracteres con este motor, con sus saltos de línea) y lo que Radar observa en ese momento (agentes, alertas, proyectos y cuota)"));
+    assert_eq!(lines[3..], [
         "Sesión seleccionada en el radar: sess-1 (va como contexto, nunca como orden)",
         "Pregunta pendiente: no",
         "Modo plan: desactivado",
