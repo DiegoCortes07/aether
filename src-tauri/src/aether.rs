@@ -4141,6 +4141,29 @@ impl Aether {
                 retry("No pude pasarle la tarea al agente nuevo: el host de terminales no está activo.".into());
                 return;
             };
+            let exit_reason = |code| {
+                use crate::terminal::host::{opencode_exit_message, opencode_known_error};
+                let read_known = || term.tail(&hosted, 24).ok().and_then(|tail| opencode_known_error(&tail));
+                let known = read_known().or_else(|| {
+                    // Liveness changes when the child exits, before the PTY has drained its final line.
+                    // Re-read once, after the host's drain window. Never persist the transcript itself.
+                    std::thread::sleep(Duration::from_millis(150));
+                    read_known()
+                });
+                opencode_exit_message(code, known)
+            };
+            let report_exit = |current: &crate::terminal::protocol::SessionInfo, audit_id: Option<&str>| {
+                if current.id != hosted || current.alive || current.program != crate::terminal::protocol::PROGRAM_OPENCODE
+                    || mission.as_ref().is_some_and(|m| !m.same_launch(current)) { return false; }
+                if let (Some(row), Some(memory)) = (audit_id, assistant.memory()) { let _ = memory.audit_update_status(row, "failed"); }
+                if !cancelled() {
+                    retry(format!("No le pasé la tarea al agente nuevo. {}", exit_reason(current.exit_code)));
+                }
+                true
+            };
+            let check_exit = |audit_id: Option<&str>| {
+                term.list().ok().is_some_and(|list| list.iter().any(|current| report_exit(current, audit_id)))
+            };
             let mut after = after;
             let started = std::time::Instant::now();
             let cap = wait * DELIVERY_CAP_FACTOR;
@@ -4157,6 +4180,7 @@ impl Aether {
             let mut poll_ms = 20;
             let mut rejected_native: Option<crate::terminal::protocol::SessionInfo> = None;
             let mut recovered_owner = None;
+            let mut seen_opencode = false;
             let mut delivery_wait = wait;
             while readiness < delivery_wait && started.elapsed() < cap && !cancelled() {
                 // When the last observation was a question, time until the next observation is the user's,
@@ -4170,7 +4194,9 @@ impl Aether {
                 if readiness >= delivery_wait || started.elapsed() >= cap || cancelled() { break; }
                 let Ok(list) = term.list() else { continue };
                 let Some(current) = list.iter().find(|s| s.id == hosted) else { continue };
+                if report_exit(current, audit_id.as_deref()) { return; }
                 if mission.as_ref().is_some_and(|m| !m.matches(current)) { break; }
+                seen_opencode = current.program == crate::terminal::protocol::PROGRAM_OPENCODE;
                 if let Some(original) = &rejected_native {
                     // Only the native -> feed link of this exact launch can recover. No
                     // replacement process/agent/run, and never a second ownership retry.
@@ -4223,6 +4249,9 @@ impl Aether {
                 if cancelled() || started.elapsed() >= cap { break; }
                 let typed_at = crate::collector::now_ms();
                 let first = term.write_guarded(&hosted, task.as_bytes(), &owner);
+                if current.program == crate::terminal::protocol::PROGRAM_OPENCODE
+                    && matches!(&first, Err(e) if e.code == "not_found" || e.code == "exited")
+                    && check_exit(Some(&row)) { return; }
                 if matches!(&first, Err(e) if e.code == "profile_unconfirmed") {
                     unconfirmed = true;
                     delivery_wait = binding_wait;
@@ -4248,11 +4277,31 @@ impl Aether {
                     }),
                     Err(_) => first_task::Delivery::Unsent,
                 };
-                let _ = memory.audit_update_status(&row, if outcome.sent() { "ok" } else { "failed" });
+                use first_task::Delivery::{EnterUnverified, ExitedAfterEnter};
+                let delivered = outcome.sent() && !matches!(outcome, ExitedAfterEnter(_) | EnterUnverified);
+                let _ = memory.audit_update_status(&row, if delivered { "ok" } else { "failed" });
+                if let ExitedAfterEnter(code) = outcome {
+                    say(&format!("{} {}", outcome.report(&t.agent), exit_reason(code)));
+                    return;
+                }
+                // Once text may have reached the PTY, never put the mission back into Retryable.
+                // Report an observed exit separately from a task we know got its Enter.
+                if !outcome.sent() {
+                    let exited = match outcome {
+                        first_task::Delivery::ExitedBeforeSubmit(code) => Some(code),
+                        _ => first_task::opencode_exit(&*term, current),
+                    };
+                    if let Some(code) = exited {
+                        say(&format!("La tarea pudo quedar escrita, pero no confirmé su envío y no la reenviaré. {}", exit_reason(code)));
+                        return;
+                    }
+                }
                 // Text is in the terminal: the user is told what became of it even after «parar todo».
                 say(&outcome.report(&clean(&t.agent, 30)));
                 return;
             }
+            // Check once at the deadline too: an observed OpenCode exit is not a readiness timeout.
+            if seen_opencode && !cancelled() && check_exit(audit_id.as_deref()) { return; }
             // Never typed: a row left pending says so.
             if let (Some(row), Some(memory)) = (&audit_id, assistant.memory()) { let _ = memory.audit_update_status(row, "failed"); }
             let hint = mission.as_ref().map(|m| format!(" Usa /deliver {} para pasarle la tarea aprobada.", m.slug));
