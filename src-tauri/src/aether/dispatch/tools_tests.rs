@@ -2038,6 +2038,10 @@ fn mission_status_says_the_objective_what_the_agent_does_now_and_the_phase_its_g
     assert_eq!(first["phase"], "sin sesión observada de su agente; Git: sin commits ni cambios todavía", "{first}");
     assert_eq!(r.memory.mission_briefs().first().map(|b| (b.objective.as_str(), b.why.clone())), Some(("arregla el CSS", None)), "recorded at the launch");
 
+    // No live host link: its exact first task in the isolated worktree binds the observation.
+    let mut hosts = r.host.list().unwrap();
+    for h in &mut hosts { h.linked_session_id = None; }
+    *r.host.sessions.lock().unwrap() = Some(hosts);
     // Its agent's session in the worktree, running a command.
     let now = crate::collector::now_ms();
     let mut prompt = crate::model::AgentEvent::new(crate::model::Agent::Claude, "s-menu", now, crate::model::Kind::Prompt);
@@ -2059,6 +2063,217 @@ fn mission_status_says_the_objective_what_the_agent_does_now_and_the_phase_its_g
     assert_eq!(last["phase"], "trabajando; Git: con commits y cambios sin commitear", "{last}");
     // What the row said before is still there.
     assert!(last["diff"].as_str().unwrap().contains("menu.css") && last["state"].is_string() && last["slug"] == "menu", "{last}");
+}
+
+#[test]
+fn mission_status_history_separates_claims_observed_results_and_gaps_without_sending() {
+    use crate::agent_digest::extract::{Confidence, Record, Source};
+    use crate::model::{Agent, AgentEvent, Kind};
+    use crate::persistence::agent_digest::{AgentDigestInput, AgentDigestPolicy, SourcePointer};
+    use serde_json::json;
+
+    let r = rig();
+    assert!(dispatch(&r, "reconexion").starts_with("Hecho."));
+    assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Ya le pasé la tarea"))));
+    let (mission, worktree, started) = {
+        let missions = r.aether.missions.lock().unwrap();
+        let m = &missions[0];
+        (m.request.id.clone(), m.request.plan.path.clone(), m.started_ms)
+    };
+    let read = || serde_json::from_str::<serde_json::Value>(&result(r.aether.run_tool(
+        &Call { tool: "mission_status".into(), args: json!({"mission": mission}) }, 16_000,
+    ))).unwrap()["rows"][0].clone();
+    let terminal_only = read();
+    assert_eq!(terminal_only["startedMs"], started);
+    let initial = terminal_only["history"]["entries"].as_array().unwrap();
+    assert_eq!(initial.iter().find(|e| e["kind"] == "request").unwrap(), &json!(
+        {"kind": "request", "atMs": started, "source": "dispatch", "objective": "arregla el CSS", "why": null}
+    ));
+    assert!(!initial.iter().any(|e| e["kind"] == "reception"));
+    assert!(terminal_only["history"]["gaps"].as_array().unwrap().iter().any(|g| g == "reception"));
+
+    let session = "radar-n1";
+    let at = crate::collector::now_ms();
+    let event = |offset, kind, text: Option<String>| {
+        let mut e = AgentEvent::new(Agent::Claude, session, at + offset, kind);
+        e.project = Some(worktree.to_string_lossy().into_owned());
+        e.text = text;
+        e
+    };
+    let mut run = event(2, Kind::ToolStart, None);
+    run.tool = Some("Bash".into());
+    run.detail = Some("cargo test reconnect".into());
+    run.call_id = Some("test-a".into());
+    let mut done = event(3, Kind::ToolEnd, None);
+    done.tool = run.tool.clone();
+    done.call_id = run.call_id.clone();
+    let mut blocker = event(4, Kind::PermissionRequest, None);
+    blocker.detail = Some("Se requiere autorización para la suite completa".into());
+    for e in [
+        event(1, Kind::Prompt, Some(format!("Lee primero el handoff: handoffs/{mission}.md"))), run, done, blocker,
+        event(5, Kind::Message, Some("Terminé el arreglo y pasó la suite completa".into())),
+    ] { r.store.push(e); }
+    let pointer = SourcePointer { source: Source::Claude, session_id: session.into(), actor_id: None, call_id: Some("test-a".into()), sequence: 1 };
+    let record = Record { source: Source::Claude, session_id: session.into(), call_id: pointer.call_id.clone(),
+        command: Some("cargo test reconnect".into()), exit_code: Some(0), errors: vec![], traces: vec![],
+        files_modified: vec![], confidence: Confidence::Structured };
+    r.memory.agent_store_insert(&AgentDigestInput { pointer, timestamp_ms: at + 3, record }, at + 7, AgentDigestPolicy::default()).unwrap();
+    std::fs::write(worktree.join("reconnect.css"), "nav { color: red }\n").unwrap();
+    let writes = r.host.write_attempts.load(Ordering::SeqCst);
+    assert_eq!(read()["history"]["offer"], "Veo qué cambió, pero no quedó registrado por qué. ¿Quieres que se lo pregunte al agente de esta misión?");
+    assert_eq!(r.host.write_attempts.load(Ordering::SeqCst), writes, "query must not send even when the rationale is missing");
+    r.store.push(event(6, Kind::Prompt, Some(format!("[Aether: pregunta posterior de la misión {mission}] ¿Por qué?"))));
+    r.store.push(event(7, Kind::Message, Some("Lo cambié para evitar una reconexión doble".into())));
+    let row = read();
+    let history = &row["history"];
+    let entries = history["entries"].as_array().unwrap();
+    assert!(entries.windows(2).all(|pair| pair[0]["atMs"].as_u64().unwrap() <= pair[1]["atMs"].as_u64().unwrap()));
+    let entry = |kind| entries.iter().find(|e| e["kind"] == kind).unwrap_or_else(|| panic!("missing {kind}: {history}"));
+    assert_eq!(entry("reception")["atMs"], at + 1);
+    assert_eq!(entry("reception")["session"], session);
+    assert_eq!(entry("said")["text"], "Terminé el arreglo y pasó la suite completa");
+    assert_eq!(entry("said")["atMs"], at + 5);
+    assert_eq!(entry("command_result")["command"], "cargo test reconnect");
+    assert_eq!(entry("command_result")["exitCode"], 0);
+    assert_eq!(entry("command_result")["source"], "agent_digest");
+    assert_eq!(entry("command_result")["atMs"], at + 3);
+    assert_eq!(entry("blocker")["atMs"], at + 4);
+    assert!(entry("worktree_diff")["files"].as_array().unwrap().iter().any(|f| f == "reconnect.css"));
+    assert!(!entries.iter().any(|e| e["kind"] == "retrospective"), "a marker alone cannot establish a confirmed exchange");
+    assert!(!history.to_string().contains("Lo cambié para evitar una reconexión doble"), "a marked turn must not be reported as original reasoning either");
+    assert_eq!(history["lastActivityMs"], at + 7);
+    assert!(history["gaps"].as_array().unwrap().iter().any(|gap| gap == "completion"));
+    assert!(!entries.iter().any(|e| e["kind"] == "reasoning" && e["atMs"] == at + 7));
+
+    r.store.push(event(8, Kind::Prompt, Some("Resume tu trabajo".into())));
+    r.store.push(event(9, Kind::Reasoning, Some("No exponer pensamiento interno".into())));
+    r.store.push(event(10, Kind::Message, Some("Motivo: mantener compatible la reconexión".into())));
+    let row = read();
+    let history = &row["history"];
+    assert!(history["offer"].is_null());
+    assert!(!history.to_string().contains("No exponer pensamiento interno"));
+    assert!(history["entries"].as_array().unwrap().iter().any(|e| e["kind"] == "said"
+        && e["atMs"] == at + 10 && e["explicitRationale"] == true && e["text"] == "Motivo: mantener compatible la reconexión"));
+}
+
+#[test]
+fn mission_status_history_does_not_mix_similar_overlapping_sessions_with_the_same_cwd() {
+    use crate::model::{Agent, AgentEvent, Kind};
+    use serde_json::json;
+
+    let r = rig();
+    assert!(dispatch(&r, "css-menu").starts_with("Hecho."));
+    assert!(dispatch(&r, "css-menu-otro").starts_with("Hecho."));
+    let mut hosts = r.host.list().unwrap();
+    for h in &mut hosts { h.linked_session_id = None; }
+    *r.host.sessions.lock().unwrap() = Some(hosts);
+    let ids: Vec<_> = r.memory.mission_briefs().into_iter().map(|b| (b.slug, b.id)).collect();
+    let at = crate::collector::now_ms();
+    for (offset, slug, said) in [(1, "css-menu", "Cambio del menú principal"), (2, "css-menu-otro", "Cambio del menú secundario")] {
+        let id = &ids.iter().find(|(s, _)| s == slug).unwrap().1;
+        let mut prompt = AgentEvent::new(Agent::Claude, slug, at + offset, Kind::Prompt);
+        prompt.project = Some(r.repo());
+        prompt.text = Some(format!("Lee primero el handoff: handoffs/{id}.md"));
+        let mut message = AgentEvent::new(Agent::Claude, slug, at + offset + 2, Kind::Message);
+        message.project = Some(r.repo());
+        message.text = Some(said.into());
+        r.store.push(message);
+        r.store.push(prompt);
+    }
+    let mut unrelated = AgentEvent::new(Agent::Claude, "unrelated", at + 5, Kind::Message);
+    unrelated.project = Some(r.aether.missions.lock().unwrap()[0].request.plan.path.to_string_lossy().into_owned());
+    unrelated.text = Some("No atribuir a ninguna misión".into());
+    r.store.push(unrelated);
+    for (slug, expected, foreign) in [("css-menu", "menú principal", "menú secundario"), ("css-menu-otro", "menú secundario", "menú principal")] {
+        let output = result(r.aether.run_tool(&Call { tool: "mission_status".into(), args: json!({"mission": slug}) }, 16_000));
+        let status: serde_json::Value = serde_json::from_str(&output).unwrap();
+        let rows = status["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["slug"], slug);
+        assert_eq!(rows[0]["session"], slug);
+        let history = rows[0]["history"].to_string();
+        assert!(history.contains(expected) && !history.contains(foreign) && !history.contains("No atribuir"), "{history}");
+    }
+}
+
+#[test]
+fn mission_status_rejects_replayed_task_when_host_links_a_different_session() {
+    use crate::model::{Agent, AgentEvent, Kind};
+    let r = rig();
+    assert!(dispatch(&r, "vinculada").starts_with("Hecho."));
+    let m = r.aether.missions.lock().unwrap()[0].clone();
+    let mut prompt = AgentEvent::new(Agent::Claude, "other-session", m.started_ms + 1, Kind::Prompt);
+    prompt.project = Some(m.request.plan.path.to_string_lossy().into_owned());
+    prompt.text = Some(m.request.task.clone());
+    r.store.push(prompt);
+    let row = result(r.aether.run_tool(&Call { tool: "mission_status".into(), args: serde_json::json!({"mission":"vinculada"}) }, 16_000));
+    assert!(!row.contains("other-session"));
+    assert!(serde_json::from_str::<serde_json::Value>(&row).unwrap()["rows"][0]["session"].is_null());
+}
+
+#[test]
+fn mission_status_followup_refuses_enter_if_a_dialog_appears_after_typing() {
+    use crate::aether::direct::Direct;
+    let r = rig();
+    assert!(dispatch(&r, "dialogo").starts_with("Hecho."));
+    assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Ya le pasé la tarea"))));
+    *r.host.tail.lock().unwrap() = vec!["❯".into()];
+    *r.host.on_write.lock().unwrap() = Some(Box::new(|host, bytes| {
+        if bytes != b"\r" {
+            *host.tail.lock().unwrap() = vec!["Do you trust the files in this folder?".into(),
+                "❯ 1. Yes, proceed".into(), "Enter to confirm · Esc to exit".into()];
+        }
+    }));
+    let start = r.host.log.lock().unwrap().len();
+    let ask = Call { tool: "ask_mission_agent".into(), args: serde_json::json!({"mission":"dialogo","question":"¿Por qué cambiaste la prueba?"}) };
+    let proposal = r.aether.run_direct(&ask).unwrap();
+    assert!(matches!(proposal, Direct::Asked(_)), "{proposal:?}");
+    assert_eq!(r.host.log.lock().unwrap().len(), start);
+    let reply = r.aether.say("sí").unwrap().reply;
+    let log = r.host.log.lock().unwrap();
+    assert!(log[start..].iter().any(|s| s.starts_with("n1:[Aether:")), "{reply} {log:?}");
+    assert!(!log[start..].iter().any(|line| line == "n1:\r") && !reply.starts_with("Hecho."), "{reply}");
+}
+
+#[test]
+fn mission_status_history_dates_only_the_persisted_confirmed_exchange() {
+    use crate::aether::direct::Direct;
+    use serde_json::json;
+
+    let r = rig();
+    assert!(dispatch(&r, "retro-css").starts_with("Hecho."));
+    assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Ya le pasé la tarea"))));
+    *r.host.listed_program.lock().unwrap() = Some("gentle-shell");
+    *r.host.tail.lock().unwrap() = vec!["❯".into()];
+    *r.aether.transcript_roots.lock().unwrap() = Some(vec![r.t.root.clone()]);
+    let ask = Call { tool: "ask_mission_agent".into(), args: json!({"mission": "retro-css", "question": "¿Por qué cambiaste la prueba?"}) };
+    let proposed = r.aether.run_direct(&ask).unwrap();
+    assert!(matches!(proposed, Direct::Asked(_)), "{proposed:?}");
+    assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho."));
+    let log = r.host.log.lock().unwrap().clone();
+    let sent = log.iter().filter_map(|line| line.strip_prefix("n1:")).find(|line| line.starts_with("[Aether: pregunta posterior de la misión ")).unwrap();
+    let prompt_ms = crate::timeutil::parse_iso_ms("2099-05-01T12:00:01Z").unwrap();
+    let answer_ms = prompt_ms + 1_000;
+    let answer = "Porque la prueba no cubría la reconexión.";
+    let transcript = [json!({"type": "session", "id": "radar-n1"}),
+        json!({"type": "message", "id": "prompt", "message": {"timestamp": prompt_ms, "role": "user", "content": sent}}),
+        json!({"type": "message", "id": "answer", "parentId": "prompt", "message": {"timestamp": answer_ms, "role": "assistant", "content": [{"type": "text", "text": answer}]}})];
+    std::fs::write(r.t.root.join("radar-n1.jsonl"), transcript.map(|line| line.to_string()).join("\n") + "\n").unwrap();
+
+    let output = result(r.aether.run_tool(&Call { tool: "mission_status".into(), args: json!({"mission": "retro-css"}) }, 16_000));
+    let status: serde_json::Value = serde_json::from_str(&output).unwrap();
+    let history = &status["rows"][0]["history"];
+    let entries = history["entries"].as_array().unwrap();
+    let explanation = entries.iter().find(|e| e["kind"] == "retrospective").unwrap_or_else(|| panic!("{history}"));
+    assert_eq!(explanation["atMs"], answer_ms);
+    assert_eq!(explanation["source"], "confirmed_mission_exchange");
+    assert_eq!(explanation["record"]["text"], answer);
+    let id = r.aether.missions.lock().unwrap()[0].request.id.clone();
+    r.aether.missions.lock().unwrap().clear();
+    let saved = result(r.aether.run_tool(&Call { tool: "mission_status".into(), args: json!({"mission": id}) }, 16_000));
+    assert!(saved.contains(answer) && saved.contains("registro histórico"), "{saved}");
+    assert!(history["gaps"].as_array().unwrap().iter().any(|gap| gap == "original_rationale"));
+    assert_eq!(*r.host.log.lock().unwrap(), log);
 }
 
 #[test]

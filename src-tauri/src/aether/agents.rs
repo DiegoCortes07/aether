@@ -101,12 +101,12 @@ struct Act {
     messages: Vec<Message>,
 }
 
-fn is_shell(tool: &str) -> bool {
+pub(super) fn is_shell(tool: &str) -> bool {
     let t = tool.to_lowercase();
     t.contains("bash") || matches!(t.as_str(), "shell" | "exec" | "exec_command" | "shell_command" | "local_shell" | "run_command" | "powershell" | "terminal" | "execute_command" | "run_terminal_cmd")
 }
 
-fn is_edit(tool: &str) -> bool {
+pub(super) fn is_edit(tool: &str) -> bool {
     matches!(tool.to_lowercase().as_str(), "edit" | "write" | "multiedit" | "notebookedit" | "apply_patch" | "str_replace" | "str_replace_editor" | "write_file" | "edit_file" | "create")
 }
 
@@ -117,7 +117,7 @@ fn launches_subagent(tool: &str) -> bool {
 
 /// Native Codex captures function arguments in text, not detail. Extract only the shell command;
 /// never promote arbitrary tool output, opaque blocks or whole argument objects into activity prose.
-fn activity_detail(e: &AgentEvent) -> Option<String> {
+pub(super) fn activity_detail(e: &AgentEvent) -> Option<String> {
     if let Some(detail) = &e.detail { return Some(clean(detail, 160)); }
     if e.kind != Kind::ToolStart || e.agent != crate::model::Agent::Codex || !is_shell(e.tool.as_deref().unwrap_or("")) { return None; }
     let args: Value = serde_json::from_str(e.text.as_deref()?).ok()?;
@@ -246,7 +246,7 @@ fn doing(a: &Act, state: &str, now: u64) -> String {
 }
 
 /// What the tool itself reported for a call: ok, failed, or nothing either way (pending, or no end event seen).
-fn verdict(status: Option<Status>) -> Option<bool> {
+pub(super) fn verdict(status: Option<Status>) -> Option<bool> {
     match status {
         Some(Status::Ok) => Some(true),
         Some(Status::Error) => Some(false),
@@ -308,7 +308,7 @@ struct Motive { objective: Value, status: &'static str, why: Value, mission: Val
 fn mission_of<'m>(a: &Act, project: Option<&str>, missions: &'m [MissionBrief]) -> Option<(&'m MissionBrief, &'static str)> {
     if let Some(id) = a.handoff.as_deref() { return missions.iter().find(|m| m.id == id).map(|m| (m, BY_HANDOFF)); }
     let project = project?;
-    missions.iter().find(|m| assistant::norm(&m.worktree) == project && m.created_ms <= a.last_ts).map(|m| (m, BY_FOLDER))
+    missions.iter().find(|m| !m.branch.is_empty() && assistant::norm(&m.worktree) == project && m.created_ms <= a.last_ts).map(|m| (m, BY_FOLDER))
 }
 
 /// The objective of a mission as AETHER recorded it at the launch.
@@ -459,12 +459,17 @@ fn own_events<'a>(is_child: bool, evs: &[&'a AgentEvent]) -> Vec<&'a AgentEvent>
     if is_child { evs.to_vec() } else { evs.iter().copied().filter(|e| e.actor_id.is_none() || e.parent_session_id.is_some()).collect() }
 }
 
+fn events_by_session(events: &[AgentEvent]) -> HashMap<&str, Vec<&AgentEvent>> {
+    let mut by_session: HashMap<&str, Vec<&AgentEvent>> = HashMap::new();
+    for e in events { by_session.entry(e.session_id.as_str()).or_default().push(e); }
+    for v in by_session.values_mut() { v.sort_by_key(|e| e.ts); }
+    by_session
+}
+
 impl<'a> Ctx<'a> {
     /// The events of every session in time order, the rows by id and who is whose child.
     fn index(events: &'a [AgentEvent], rows: &'a [assistant::SessionRow], store: &'a dyn Fn(&str) -> Vec<AgentDigestRow>, now: u64, missions: &'a [MissionBrief]) -> Self {
-        let mut by_session: HashMap<&str, Vec<&AgentEvent>> = HashMap::new();
-        for e in events { by_session.entry(e.session_id.as_str()).or_default().push(e); }
-        for v in by_session.values_mut() { v.sort_by_key(|e| e.ts); }
+        let mut by_session = events_by_session(events);
         let row_map: HashMap<&str, &assistant::SessionRow> = rows.iter().map(|r| (r.id.as_str(), r)).collect();
         let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
         for r in rows {
@@ -656,18 +661,59 @@ pub(crate) fn observed(events: &[AgentEvent], rows: &[assistant::SessionRow], se
     ctx.rows.contains_key(session).then(|| ctx.observed(session))
 }
 
-/// The session of `mission`'s agent, tied as `agent_tree` ties it (the handoff its first task points to, else the
-/// mission's worktree): its id, its `state` and the sentence of `now`, from its newest such session. `None` when no
-/// session of it was observed.
-pub(crate) fn mission_session(events: &[AgentEvent], mission: &MissionBrief, now: u64) -> Option<(String, &'static str, String)> {
+pub(super) struct MissionSession<'a> {
+    pub id: String,
+    pub state: &'static str,
+    pub now: String,
+    pub binding: &'static str,
+    pub received_ms: Option<u64>,
+    pub last_ms: u64,
+    pub events: Vec<&'a AgentEvent>,
+}
+
+/// Use the tree's event index and activity projection, but not its folder heuristic. A dispatch can
+/// bind by its first observed handoff or its host's explicit session link; neither a terminal launch
+/// nor a session link by itself proves the request was received.
+pub(super) fn mission_session<'a>(events: &'a [AgentEvent], mission: &MissionBrief, task: &str, linked: Option<&str>, now: u64) -> Option<MissionSession<'a>> {
     let rows = assistant::session_rows(events);
-    let no_store = |_: &str| Vec::new();
-    let missions = std::slice::from_ref(mission);
-    let ctx = Ctx::index(events, &rows, &no_store, now, missions);
-    rows.iter().filter(|r| r.parent.is_none())
-        .filter_map(|r| { let a = ctx.session_act(&r.id); mission_of(&a, r.project.as_deref(), missions).map(|_| (r, a)) })
-        .max_by_key(|(_, a)| a.last_ts)
-        .map(|(r, a)| { let st = state(&a, now); (ident(&r.id), st, doing(&a, st, now)) })
+    let by_session = events_by_session(events);
+    let mut candidates: Vec<_> = rows.iter().filter(|r| r.parent.is_none() && linked.is_none_or(|id| r.id == id)).filter_map(|r| {
+        let mut stream = own_events(false, by_session.get(r.id.as_str())?);
+        let prompt = stream.iter().find(|e| e.kind == Kind::Prompt).copied();
+        let text = prompt.and_then(|e| e.text.as_deref()).filter(|t| !t.trim().is_empty());
+        let handoff = text.and_then(handoff_mission);
+        let (binding, received_ms) = match (prompt, handoff) {
+            (Some(p), Some(id)) if id == mission.id && p.ts >= mission.created_ms => ("handoff", Some(p.ts)),
+            (_, Some(_)) => return None,
+            (Some(p), None) if !mission.branch.is_empty() && !task.trim().is_empty()
+                && p.ts >= mission.created_ms && text.is_some_and(|t| t.trim() == task.trim())
+                && p.project.as_ref().is_some_and(|dir| assistant::norm(dir) == assistant::norm(&mission.worktree)) =>
+                    ("worktree_and_request", Some(p.ts)),
+            _ if Some(r.id.as_str()) == linked => {
+                let received = prompt.filter(|p| p.ts >= mission.created_ms && !task.trim().is_empty() && text.is_some_and(|t| t.trim() == task.trim()));
+                if text.is_some() && received.is_none() { return None; }
+                ("terminal_session_link", received.map(|p| p.ts))
+            }
+            _ => return None,
+        };
+        let floor = received_ms.unwrap_or(mission.created_ms);
+        stream.retain(|e| e.ts >= floor && !crate::pi_session::is_lineage_revocation(e));
+        // A later mission handoff ends the portion attributable to the original mission.
+        if let Some(end) = stream.iter().position(|e| e.kind == Kind::Prompt && Some(e.id.as_str()) != prompt.map(|p| p.id.as_str())
+            && e.text.as_deref().and_then(handoff_mission).is_some_and(|id| id != mission.id)) {
+            stream.truncate(end);
+        }
+        if stream.is_empty() { return None; }
+        let a = act(&stream);
+        let st = state(&a, now);
+        Some((r.id.as_str(), MissionSession { id: ident(&r.id), state: st, now: doing(&a, st, now), binding,
+            received_ms, last_ms: a.last_ts, events: stream }))
+    }).collect();
+    // Never pick between two plausible recipients by who spoke last.
+    if candidates.len() > 1 {
+        candidates.retain(|(id, _)| Some(*id) == linked);
+    }
+    candidates.pop().map(|(_, s)| s)
 }
 
 impl Open {

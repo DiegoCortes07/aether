@@ -97,6 +97,23 @@ struct Call { label: String, mark: Option<&'static str> }
 
 pub struct Timeline { entries: Vec<Entry>, dirs: Vec<Dir> }
 
+impl Timeline {
+    /// A dated closing report within the unique turn opened by this confirmed question.
+    /// Use the original event times, not the shortened dates rendered in an index page.
+    pub(crate) fn reply_to_prompt(&self, marker: &str, sent_ms: u64) -> Option<(usize, String, &str)> {
+        let mut matches = self.entries.iter().enumerate().filter(|(_, e)| e.kind == Kind::Prompt
+            && e.head.strip_prefix(marker).is_some_and(|rest| rest.starts_with(' ')));
+        let (n, prompt) = matches.next()?;
+        let received = prompt.ts.filter(|ms| *ms >= sent_ms)?;
+        if matches.next().is_some() { return None; }
+        let (index, report) = self.entries.iter().enumerate().skip(n + 1)
+            .take_while(|(_, e)| e.kind != Kind::Prompt)
+            .find(|(_, e)| e.kind == Kind::Say && e.mark == Some("report"))?;
+        let at = report.ts.filter(|t| *t >= received)?;
+        Some((index, iso(at), &report.head))
+    }
+}
+
 /// A time the model gave: epoch milliseconds, or ISO-8601 with `Z` or an explicit `±HH:MM` offset (seconds optional,
 /// a space instead of `T` accepted). A time with no offset is refused: guessing its zone is how a cut goes wrong.
 pub fn parse_ts(v: &Value) -> Result<Option<u64>, String> {
