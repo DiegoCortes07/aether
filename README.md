@@ -107,11 +107,12 @@ La forma guiada es `aether setup` (o `aether-tui --setup`); dentro de la TUI, `/
 
 ### 1. Elige un proveedor para AETHER
 
-Pulsa `m` o escribe `/provider <motor>`. Los motores son `auto`, `deepseek`, `agy`, `claude`, `openai`, `anthropic-api` y `openai-api`. `auto` es el valor inicial: usa `deepseek` si tiene clave; si no, `agy` si su CLI está instalada; si tampoco, la primera lista de `claude` y luego `openai` (CLI instalada y sesión iniciada). La cabecera siempre dice qué motor responde.
+Pulsa `m` o escribe `/provider <motor>`. Los motores son `auto`, `claude`, `openai`, `deepseek`, `agy`, `anthropic-api`, `openai-api`, `local`, `openrouter`, `groq`, `kimi`, `zai` y `gemini`. `auto` es el valor inicial: usa `deepseek` si tiene clave; si no, `agy` si su CLI está instalada; si tampoco, la primera lista de `claude` y luego `openai` (CLI instalada y sesión iniciada). Los motores `local`, `openrouter`, `groq`, `kimi`, `zai` y `gemini` solo se usan si los eliges: nunca entran en `auto`. La cabecera siempre dice qué motor responde.
 
-- Para guardar una clave, usa `/key deepseek`, `/key anthropic` o `/key openai`. Las claves se guardan en el Administrador de credenciales de Windows o, en Linux, en el servicio de secretos (Secret Service), servicio `aether-radar`, con las cuentas `deepseek-api-key`, `anthropic-api-key` y `openai-api-key`, respectivamente.
+- Para guardar una clave, usa `/key <motor>`: `/key deepseek`, `/key anthropic`, `/key openai`, `/key openrouter`, `/key groq`, `/key kimi` (o `/key moonshot`), `/key zai` o `/key gemini`; `local` no tiene clave. Las claves se guardan en el Administrador de credenciales de Windows o, en Linux, en el servicio de secretos (Secret Service), servicio `aether-radar`, con una cuenta por motor (`deepseek-api-key`, `anthropic-api-key`, `openai-api-key`, `openrouter-api-key`, `groq-api-key`, `kimi-api-key`, `zai-api-key`, `gemini-api-key`).
 - Para Codex, selecciona `openai` y usa `/login openai`.
 - Usa `/model <nombre>` y `/effort <nivel>` para ajustar modelo y esfuerzo.
+- `local` habla con un servidor compatible con OpenAI en tu propio PC (Ollama por defecto), sin clave ni cobro: elige su modelo con `/model <nombre>`. `openrouter`, `groq`, `kimi`, `zai` y `gemini` son APIs compatibles con OpenAI que se facturan en tu cuenta. Detalle en [docs/aether-providers.md](docs/aether-providers.md), [docs/aether-local-engine.md](docs/aether-local-engine.md) y [docs/aether-openrouter.md](docs/aether-openrouter.md).
 - Las API directas `anthropic-api` y `openai-api` buscan primero la clave guardada y después `ANTHROPIC_API_KEY` o `OPENAI_API_KEY`. Sus modelos por defecto son `claude-sonnet-5-5` y `gpt-6.1-sol`; puedes cambiarlos con `AETHER_ANTHROPIC_MODEL` y `AETHER_OPENAI_MODEL`. DeepSeek usa `deepseek-flash` por defecto; lee la clave guardada y, si no hay ninguna, `DEEPSEEK_API_KEY` (solo lectura: Aether nunca la escribe en disco). En Linux sin servicio de secretos esa variable es la única vía.
 - Como respaldo opcional puedes configurar `AGENT_RADAR_ASSISTANT_FALLBACK=opencode` y `AGENT_RADAR_ASSISTANT_FALLBACK_MODEL`.
 
@@ -139,7 +140,7 @@ Aether puede consultar un servidor HTTP local de Engram en `http://127.0.0.1:743
 |---|---|
 | `?` o `F1` | Ayuda |
 | `i` | Chat |
-| `/` o `:` | Comandos; hay 59 integrados |
+| `/` o `:` | Comandos; hay 69 integrados |
 | `m` | Proveedor y modelo |
 | `Shift+Tab` o `/plan` | Modo plan |
 | `Enter` | Abrir la terminal alojada del agente seleccionado (en la interfaz clásica: `o`, y `O` a pantalla completa) |
@@ -227,14 +228,19 @@ El paquete npm toma la versión de `[package]` en `src-tauri/Cargo.toml` (`scrip
 Guías técnicas:
 
 - [TUI](docs/aether-tui.md), [comandos](docs/aether-tui-commands.md) y [configuración inicial](docs/aether-setup.md).
-- [Proveedores](docs/aether-providers.md), [API Anthropic](docs/aether-anthropic-api.md) y [API OpenAI](docs/aether-openai-api.md).
-- [Archivos modificados por agente y editor de líneas](docs/aether-changes.md) (`c` o `/changes`).
-- [Despacho](docs/aether-dispatch.md), [worktrees](docs/aether-worktrees.md) e [historial](docs/history-cli.md).
-- [Arquitectura](docs/ARCHITECTURE.md) y [host de terminal](docs/terminal-host.md).
+- [Proveedores](docs/aether-providers.md), [API Anthropic](docs/aether-anthropic-api.md), [API OpenAI](docs/aether-openai-api.md), [motor local](docs/aether-local-engine.md) y [OpenRouter](docs/aether-openrouter.md).
+- [Autonomía acotada](docs/aether-autonomy.md), [MCP](docs/aether-mcp.md), [PRs y CI de GitHub](docs/aether-github-ci.md), [investigación web](docs/aether-web-research.md) y [pruebas `/live`](docs/aether-live-test.md).
+- [Visibilidad de agentes](docs/aether-agent-visibility.md) y [archivos modificados y editor de líneas](docs/aether-changes.md) (`c` o `/changes`).
+- [Despacho y pipelines](docs/aether-dispatch.md), [worktrees](docs/aether-worktrees.md) e [historial](docs/history-cli.md).
+- [Arquitectura](docs/ARCHITECTURE.md), [host de terminal](docs/terminal-host.md) y [cobertura de observación](docs/adapters.md).
+- [Rutas de agentes](docs/aether-agent-routing-decisions.md), [perfiles de Gentle Shell](docs/aether-gentle-shell-profiles.md) y [comparación con y sin Aether](docs/aether-compare.md).
 
-Planes y registro históricos:
+Planes, auditorías y registro históricos:
 
-- [Plan de diseño](docs/aether-design-plan.md) y [plan de fixtures](docs/aether-provider-fixtures-plan.md).
+- [Plan de diseño](docs/aether-design-plan.md), [plan de fixtures](docs/aether-provider-fixtures-plan.md) y [plan de evolución de 8 capacidades](docs/aether-evolution-architecture-plan.md).
+- [Propuestas de diseño del chat](docs/chat-design-proposals.md), [plan y tareas del chat](docs/aether-chat-tasks-ux.md), [auditoría E2E del chat](docs/aether-chat-e2e-audit.md), [propuestas del panel de agentes](docs/aether-panel-agentes-propuestas.md) y [propuestas visuales de `/live`](docs/aether-live-visual-proposals.md).
+- [Tarjetas de sesión](docs/session-cards.md) e [historial de sesión](docs/session-history.md): describen la interfaz de escritorio retirada.
+- [Velocidad de compilación y pruebas](docs/build-speed.md): mediciones de 2026-11-23/24.
 
 ## Licencia
 
