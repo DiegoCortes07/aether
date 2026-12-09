@@ -1,6 +1,6 @@
 # Agent and model routing: decisions (2026-11-23)
 
-Decided with the user on 2026-11-23. **Status: documented, not implemented yet.** The code (`src-tauri/src/aether/dispatch/router.rs`, `dispatch/models.rs`, their tests and `docs/aether-dispatch.md`) still has the old order until the pending tasks at the end are done.
+Decided with the user on 2026-11-23. **Status: implemented in the router and the model advice; the router's quota check and the saved `astra-*` profiles remain open.** `src-tauri/src/aether/dispatch/router.rs` and `dispatch/models.rs` now use the chains and profile tables below; `docs/aether-dispatch.md` documents the current behavior. See "Pending tasks".
 
 ## Rules (from the user, verbatim intent)
 
@@ -95,8 +95,8 @@ Sources: blog.google (Introducing Gemini 4 Neon), artificialanalysis.ai (Coding 
 
 ## Pending tasks
 
-1. `router.rs`: new chains above; Gentle Shell and Claude first, Codex fourth, OpenCode last.
-2. `dispatch/models.rs`: profile by context (`claude-gemini` for high risk and review, `opus-deepseek-fleet` for long sessions); AGY suggests Neon instead of Argon.
-3. Router "available" today means "the executable is on PATH" (`terminal/protocol.rs:515`), not "subscription active". Decide whether to check quota there too.
-4. Update the built-in/saved `astra-*` profiles to `gpt-6.2-astra` where they are defined.
-5. Tests for each change and `docs/aether-dispatch.md`.
+1. ~~`router.rs`: new chains above; Gentle Shell and Claude first, Codex fourth, OpenCode last.~~ Done (`router::order`, one chain per `Kind`).
+2. ~~`dispatch/models.rs`: profile by context (`claude-gemini` for high risk and review, `opus-deepseek-fleet` for long sessions); AGY suggests Neon instead of Argon.~~ Done (`preferred_profiles`, `Role::Review`, `Role::HighRisk`, `Role::LongSession`, and the AGY `gemini-4-neon-*` recommendations).
+3. **Open:** Router "available" today means "the executable is on PATH" (`src-tauri/src/assistant/actions.rs` `spawnable`, through `terminal/protocol.rs`), not "subscription active". Decide whether to check quota there too.
+4. **Open:** Confirm the built-in/saved `astra-*` profiles use `gpt-6.2-astra` where they are defined (`gpt-6-astra` still exists as a separate model).
+5. Tests for each change and `docs/aether-dispatch.md`: covered by the router/models test suites; keep them in step with this document.
