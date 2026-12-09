@@ -88,7 +88,7 @@ pub(super) fn phase(m: &Mission, session: Option<&str>, git: &Result<diff::Missi
     let agent = match session {
         None => "sin sesión observada de su agente",
         Some("working") => "trabajando",
-        Some("ended_ok") => "su sesión terminó bien",
+        Some("ended_ok") => "su sesión terminó sin error observado; no acredita la entrega",
         Some("ended_failed") => "su sesión terminó con error",
         Some("ended_result_unobserved") => "su sesión terminó; resultado no observado",
         Some(_) => "sin eventos recientes de su sesión; no se sabe si terminó",
@@ -330,6 +330,7 @@ impl Aether {
 /// The mission's changes now, read inside its worktree. Untracked files under a folder the project lists in
 /// `integrate.regenerable` are a tool's or a build's, never the mission's work, so they are left out (as `/merge` does).
 fn read_changes(plan: &worktree::Plan) -> Result<diff::MissionDiff, String> {
+    worktree::registered(&workspace::SystemRunner, plan).map_err(|_| "el worktree ya no está asociado a la rama de la misión".to_owned())?;
     let stop = AtomicBool::new(false);
     let mut read = diff::read(&crate::verify::SystemGit, &plan.path, &plan.commit_base, &stop)?;
     let extra = super::integrate::project_regenerable(&plan.repo);
@@ -365,7 +366,7 @@ impl Readiness {
             Readiness::Ready { base, ahead, behind } => {
                 let behind = if *behind > 0 { format!("; {} avanzó {} {} desde entonces", clean(base, 60), behind, if *behind == 1 { "commit" } else { "commits" }) } else { String::new() };
                 format!(
-                    "Lista para integrar en {}: {} {}, árbol limpio{behind}. La verificación del proyecto no la ejecutó AETHER: `aether-worktrees integrate` la corre antes de integrar (docs/aether-worktrees.md).",
+                    "Git: Lista para integrar en {}: {} {}, árbol limpio{behind}. La verificación del proyecto no la ejecutó AETHER: `aether-worktrees integrate` la corre antes de integrar (docs/aether-worktrees.md). Esto no confirma que se cumplió la petición.",
                     clean(base, 60), ahead, if *ahead == 1 { "commit" } else { "commits" },
                 )
             }
@@ -423,6 +424,51 @@ fn failed_verify_on_head(worktree: &Path) -> Option<String> {
         "No está lista para integrar: la última verificación ({}) falló en este commit{tests}.",
         clean(&receipt.level, 20)
     ))
+}
+
+/// A terminal prompt is evidence only on the mission's exact live host, not another terminal in the same folder.
+fn host_waiting(term: &dyn crate::assistant::actions::Terminals, terminals: &[crate::terminal::protocol::SessionInfo],
+    hosted: &str, program: &str, waiting: &[String],
+) -> bool {
+    let mut hosts = terminals.iter().filter(|s| s.id == hosted);
+    let Some(host) = hosts.next().filter(|s| s.alive) else { return false };
+    if hosts.next().is_some() { return false; }
+    crate::assistant::actions::targets(std::slice::from_ref(host)).into_iter().any(|t| t.owner.is_some_and(|o| waiting.contains(&o.session_id)))
+        || term.tail(hosted, 30).is_ok_and(|rows| crate::aether::first_task::asks_now(program, &rows))
+}
+
+/// A receipt describes a verification run, not acceptance of the user's requirements.
+fn completion_evidence(plan: &worktree::Plan, git: Option<&diff::MissionDiff>, waiting: bool) -> serde_json::Value {
+    use serde_json::json;
+    let (deliverables, verification, next, receipt) = match git {
+        None => ("unobserved", "unobserved", "Comprueba el entregable y su verificación en la fuente autorizada; no hay un diff verificable de este worktree.", None),
+        Some(d) if d.truncated => ("partial_view", "unobserved", "Revisa la lista completa de cambios en el worktree antes de evaluar la entrega.", None),
+        Some(d) if !d.uncommitted.is_empty() => ("uncommitted", "unobserved", "Revisa los cambios pendientes; verifica la versión final en el worktree de la misión.", None),
+        Some(d) if d.committed.is_empty() => ("none_observed", "unobserved", "Identifica el entregable solicitado y comprueba si existe; un mensaje del agente no lo acredita.", None),
+        Some(d) => {
+            let receipt = aether_worktrees::verify::read_receipt(&plan.path)
+                .filter(|r| !r.dirty && d.head.as_deref() == Some(r.commit.as_str()));
+            let (verification, next) = match &receipt {
+                Some(r) if matches!(r.level.as_str(), "quick" | "full") && !r.passed =>
+                    ("failed", "Revisa el fallo registrado en este commit antes de dar la tarea por terminada."),
+                Some(r) if r.level == "full" && r.complete_run =>
+                    ("full_passed", "Contrasta el contenido del entregable con los criterios originales; la verificación del proyecto no acredita por sí sola que se cumplieron."),
+                Some(r) if r.level == "full" =>
+                    ("full_incomplete", "El recibo no acredita una ejecución completa; falta observar la verificación completa de este commit."),
+                Some(r) if r.level == "quick" =>
+                    ("quick_only", "Falta observar la verificación completa de este commit."),
+                _ => ("unobserved", "Falta observar un resultado de verificación en este commit; el historial puede mostrar comandos individuales, no la suite completa."),
+            };
+            ("committed_diff", verification, next, receipt)
+        }
+    };
+    json!({"deliverables": deliverables, "verification": verification, "acceptance": "not_assessed",
+        "waitingForUser": waiting,
+        "next": if waiting { "El agente espera una respuesta o permiso: revisa la solicitud en su terminal; no se envió nada automáticamente." } else { next },
+        "receipt": receipt.filter(|r| matches!(r.level.as_str(), "quick" | "full")).map(|r| json!({
+            "source": "aether-worktrees receipt", "commit": r.commit, "level": r.level, "passed": r.passed, "completeRun": r.complete_run,
+            "failedTests": r.failed_tests.iter().take(8).map(|name| clean(name, 120)).collect::<Vec<_>>(),
+        }))})
 }
 
 const NO_USAGE: &str = "sin datos de uso";
@@ -864,9 +910,7 @@ impl Aether {
                 let Some(v) = watch.observe(seen.as_ref(), now_ms()) else { continue };
                 if v != watch::Settled::Idle { break v; }
                 // Quiet at a question (a permission prompt) is not finished: say so once and keep watching.
-                let owner = crate::assistant::actions::targets(&list).into_iter().find(|t| t.hosted_id == hosted).and_then(|t| t.owner);
-                let waiting = owner.is_some_and(|o| crate::assistant::waiting_sessions(&assistant.events()).contains(&o.session_id))
-                    || crate::aether::first_task::asks_now(&m.program, &term.tail(&hosted, 30).unwrap_or_default());
+                let waiting = host_waiting(term.as_ref(), &list, &hosted, &m.program, &crate::assistant::waiting_sessions(&assistant.events()));
                 if !waiting { break v; }
                 watch.rearm();
                 if !std::mem::replace(&mut told_waiting, true) {
@@ -901,6 +945,10 @@ impl Aether {
             // A mission with no change has nothing to integrate and already said so; one the user merged is past this.
             let facts = (!unchanged && !merged_already).then(|| readiness_of(&m.plan));
             let ready = facts.as_ref().map_or_else(String::new, |facts| format!(" {}", facts.sentence()));
+            let next = if unchanged || merged_already { String::new() } else {
+                completion_evidence(&m.plan, read.as_ref().ok(), false)["next"].as_str()
+                    .map(|s| format!(" {s}")).unwrap_or_default()
+            };
             // The Bandeja lists a branch that is ready (bandeja S2): the facts this sentence was said from are kept.
             if let Some(Readiness::Ready { base, ahead, behind }) = facts {
                 let files = read.as_ref().map(|d| d.committed.iter().map(|c| c.path.clone()).chain(d.uncommitted.iter().map(|(p, _)| p.clone())).take(SUMMARY_FILES).collect()).unwrap_or_default();
@@ -911,7 +959,7 @@ impl Aether {
             // Only when the ledger has rows for it: a mission with no usage says nothing here (mission_status says «sin datos de uso»).
             let used = mission_usage(assistant.memory().as_deref(), &m.id).filter(|u| u != NO_USAGE).map_or_else(String::new, |u| format!(" Uso: {u}."));
             say(format!(
-                "Misión «{}» con {}: {}{ran}{ready}{used} Rama {} en {}; {integrated}.",
+                "Misión «{}» con {}: {}{ran}{ready}{used}{next} Rama {} en {}; {integrated}.",
                 m.plan.slug, clean(&m.label, 40), settle_headline(&why, &changes, unchanged), m.plan.branch, m.plan.path.to_string_lossy(),
             ));
             tick();
@@ -939,6 +987,8 @@ impl Aether {
                 loop {
                     let answer = serde_json::json!({"state": "missions", "rows": [{"mission": brief.id, "slug": brief.slug,
                         "objective": brief.objective, "startedMs": brief.created_ms, "history": history,
+                        "completion": {"deliverables": "unobserved", "verification": "unobserved", "acceptance": "not_assessed",
+                            "next": "Consulta el entregable y la verificación desde una fuente autorizada; el registro histórico no comprueba el worktree actual."},
                         "state": "registro histórico; terminal y diff actuales no verificados"}]}).to_string();
                     if answer.chars().count() <= budget || !history::trim(&mut history) {
                         self.emit(AetherEvent::Tool { tool: TOOL.into(), ok: true, summary: "historia conservada".into() });
@@ -952,15 +1002,19 @@ impl Aether {
             return ToolOutcome::Result(serde_json::json!({ "state": "missions", "rows": [], "note": "no hay misiones despachadas en esta sesión" }).to_string());
         }
         let events = self.assistant.events();
-        let terminals = self.assistant.terminals().and_then(|host| host.list().ok()).unwrap_or_default();
+        let host = self.assistant.terminals();
+        let terminals = host.as_ref().and_then(|host| host.list().ok()).unwrap_or_default();
         let now = now_ms();
+        let waiting = crate::assistant::waiting_sessions(&events);
         let mut rows: Vec<serde_json::Value> = missions.iter().map(|m| {
             let brief = brief_of(&m.request, m.started_ms);
             let linked = history::linked_session(&terminals, m);
             let session = agents::mission_session(&events, &brief, &m.request.task, linked, now);
             // A discarded mission has no worktree left to read.
             let folder = m.request.plan.is_folder();
-            let git = if m.discarded || folder { Err("descartada".to_owned()) } else { read_changes(&m.request.plan) };
+            let git = if m.discarded || folder { Err("sin worktree de misión".to_owned()) } else {
+                self.mission_repo_allowed(&m.request.plan.repo).and_then(|()| read_changes(&m.request.plan))
+            };
             let (state, diff) = if folder {
                 (m.settled.clone().unwrap_or_else(|| "terminal iniciada; este estado no confirma entrega ni ejecución".into()),
                     format!("{FOLDER_NOTICE}: AETHER no lee un diff porque no hay rama ni worktree; los cambios caen directo en la carpeta."))
@@ -969,7 +1023,14 @@ impl Aether {
             } else {
                 (m.settled.clone().unwrap_or_else(|| "terminal iniciada; este estado no confirma entrega ni ejecución".into()), changes_said(&m.request.plan, &git).0)
             };
-            let history = history::present(self, &brief, session.as_ref(), git.as_ref().ok(), now_ms());
+            let history = history::present(self, &brief, session.as_ref(), git.as_ref().ok(), now);
+            let waiting_for_user = session.as_ref().and_then(|s| s.events.last()).is_some_and(|e| {
+                e.kind == crate::model::Kind::PermissionRequest && waiting.contains(&e.session_id)
+            });
+            let waiting_for_user = !m.discarded && (waiting_for_user || host.as_ref().is_some_and(|host| {
+                host_waiting(host.as_ref(), &terminals, &m.hosted, &m.request.program, &waiting)
+            }));
+            let completion = completion_evidence(&m.request.plan, git.as_ref().ok(), waiting_for_user);
             let (resolves, resolution) = self.integrators.links(&m.request.id);
             let usage = mission_usage(self.assistant.memory().as_deref(), &m.request.id);
             let path = m.request.plan.path.to_string_lossy().into_owned();
@@ -985,14 +1046,14 @@ impl Aether {
                 "branch": branch, "worktree": worktree, "base": base,
                 "objective": Some(brief.objective).filter(|o| !o.is_empty()), "why": brief.why,
                 "session": session.as_ref().map(|s| &s.id), "now": session.as_ref().map_or(NO_SESSION, |s| s.now.as_str()),
-                "phase": phase(m, session.as_ref().map(|s| s.state), &git), "history": history,
+                "phase": phase(m, session.as_ref().map(|s| s.state), &git), "history": history, "completion": completion,
                 "state": state, "diff": diff, "usage": usage, "startedMs": m.started_ms,
                 "merged": m.merged.as_deref().map(short), "into": m.request.plan.source_branch, "discarded": m.discarded,
             })
         }).collect();
         // Whole rows are dropped (oldest first) to fit the budget: a cut JSON object would not be an answer.
         let note = "usage resume lo que la misión gastó según el registro de uso (costo: «sin tarifa» o «al menos» cuando falta precio, nunca 0 inventado; «sin datos de uso» sin filas); diff leído ahora dentro de cada worktree; objective y why son lo que AETHER registró al lanzarla (null: sin datos; el handoff no se vuelve a leer); now y phase salen de la sesión observada de su agente y de su Git leído ahora, nunca de una suposición; AETHER no integra ni borra misiones por su cuenta: solo el /merge o el /discard que el usuario escribe y confirma (merged dice el commit de merge en la rama into; discarded, que se borró); arranque, texto enviado, salida e inactividad no prueban trabajo ni tarea completada";
-        let history_note = "history: fechas en milisegundos UTC; said es lo que el agente declaró, command_result solo el resultado observado del comando indicado, worktree_diff una lectura actual (no fecha ni autoría del cambio); gaps indica evidencia que falta, no que no ocurrió; la última actividad no acredita finalización. Una explicación posterior no prueba el motivo original.";
+        let history_note = "history: fechas en milisegundos UTC; said es lo que el agente declaró, command_result solo el resultado observado del comando indicado, worktree_diff una lectura actual (no fecha ni autoría del cambio); gaps indica evidencia que falta, no que no ocurrió; la última actividad no acredita finalización. Una explicación posterior no prueba el motivo original. completion separa el diff del resultado de verificación de ese commit; acceptance no se deduce de ninguno. next orienta sin autorizar acciones.";
         let mut truncated = false;
         let answer = loop {
             let answer = serde_json::json!({ "state": "missions", "rows": rows, "truncated": truncated, "note": note, "historyNote": history_note }).to_string();

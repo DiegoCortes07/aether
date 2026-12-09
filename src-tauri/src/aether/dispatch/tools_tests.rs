@@ -2020,7 +2020,74 @@ fn dispatch(r: &Rig, slug: &str) -> String {
     r.aether.say("sí").unwrap().reply
 }
 
-// Handoff dc46ac: each mission says what it was asked, what its agent does now and how far it got, from its session
+#[test]
+fn dependable_mission_followup_needs_deliverables_and_current_full_verification() {
+    use serde_json::json;
+    let r = rig();
+    assert!(dispatch(&r, "dependable").starts_with("Hecho."));
+    assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Ya le pasé la tarea"))));
+    let worktree = r.t.root.join("proj-worktrees").join("dependable");
+    let followup = |state: &str, verification: &str, waiting: bool| {
+        let writes = r.host.write_attempts.load(Ordering::SeqCst);
+        r.model(&[call("mission_status", json!({"mission": "dependable"})), "{\"say\":\"Aquí está el estado.\",\"calls\":[]}".into()]);
+        assert_eq!(r.aether.say("¿Cuál es el estado de la misión dependable?").unwrap().reply, "Aquí está el estado.");
+        let prompts = r.script.prompts.lock().unwrap();
+        let observed = prompts.last().unwrap();
+        assert!(observed.contains(&format!("\"deliverables\":\"{state}\"")), "{observed}");
+        assert!(observed.contains(&format!("\"verification\":\"{verification}\"")), "{observed}");
+        assert!(observed.contains("\"acceptance\":\"not_assessed\""), "{observed}");
+        assert!(observed.contains(&format!("\"waitingForUser\":{waiting}")), "{observed}");
+        assert_eq!(r.host.write_attempts.load(Ordering::SeqCst), writes);
+        assert_eq!(r.host.spawned.lock().unwrap().len(), 1);
+    };
+    followup("none_observed", "unobserved", false);
+    *r.host.tail.lock().unwrap() = ["Do you trust the files in this folder?", "❯ 1. Yes, proceed", "  2. No, exit", "Enter to confirm · Esc to exit"].map(String::from).to_vec();
+    followup("none_observed", "unobserved", true);
+    let mut unrelated = r.host.list().unwrap();
+    unrelated[0].id = "other-host".into();
+    *r.host.sessions.lock().unwrap() = Some(unrelated);
+    followup("none_observed", "unobserved", false);
+    *r.host.sessions.lock().unwrap() = None;
+    *r.host.tail.lock().unwrap() = vec!["ready".into()];
+    let at = crate::collector::now_ms();
+    use crate::model::{Agent, AgentEvent, Kind};
+    let mut report = AgentEvent::new(Agent::Claude, "radar-n1", at, Kind::Message);
+    report.project = Some(worktree.to_string_lossy().into_owned());
+    report.text = Some("Terminé y todas las pruebas pasaron".into());
+    r.store.push(report.clone());
+    let mut blocked = report.clone();
+    (blocked.ts, blocked.kind, blocked.text) = (at + 1, Kind::PermissionRequest, None);
+    r.store.push(blocked);
+    followup("none_observed", "unobserved", true);
+    report.ts = at + 2;
+    r.store.push(report);
+    std::fs::write(worktree.join("menu.css"), "nav { color: red }\n").unwrap();
+    followup("uncommitted", "unobserved", false);
+    git(&worktree, &["add", "menu.css"]);
+    git(&worktree, &["commit", "-q", "-m", "fix: menu"]);
+    followup("committed_diff", "unobserved", false);
+    let rev = |args: &[&str]| String::from_utf8(std::process::Command::new("git").args(args)
+        .current_dir(&worktree).output().unwrap().stdout).unwrap().trim().to_owned();
+    let receipt = worktree.join(rev(&["rev-parse", "--git-dir"])).join("aether-last-verify.json");
+    let head = rev(&["rev-parse", "HEAD"]);
+    for (level, passed, complete, expected) in [
+        ("quick", true, Some(true), "quick_only"), ("full", false, Some(true), "failed"),
+        ("full", true, None, "full_incomplete"), ("full", true, Some(false), "full_incomplete"),
+        ("full", true, Some(true), "full_passed"),
+    ] {
+        let mut doc = json!({"commit": head, "dirty": false, "level": level, "passed": passed});
+        if let Some(complete) = complete { doc["completeRun"] = json!(complete); }
+        std::fs::write(&receipt, doc.to_string()).unwrap();
+        followup("committed_diff", expected, false);
+    }
+    std::fs::write(worktree.join("menu.css"), "nav { color: blue }\n").unwrap();
+    followup("uncommitted", "unobserved", false);
+    git(&worktree, &["add", "menu.css"]);
+    git(&worktree, &["commit", "-q", "-m", "fix: contrast"]);
+    followup("committed_diff", "unobserved", false);
+}
+
+// Handoff dc46ac: each mission says what it was asked, what the agent does now and how far it got, from its session
 // and its Git, and «sin datos» for what was not observed.
 #[test]
 fn mission_status_says_the_objective_what_the_agent_does_now_and_the_phase_its_git_shows() {
