@@ -318,3 +318,28 @@ OK: config tests passed {
   greeting: 'hola'
 }
 ```
+
+---
+
+## 7. Dirección acordada de trazabilidad y consulta de misiones
+
+Aether ya tiene una base: al consultar una misión puede reunir el objetivo registrado, la hora de inicio, la sesión observada y, cuando hay un worktree, su diff actual. El siguiente paso es pasar de esa foto del estado a una historia que se pueda consultar desde el chat, empezando por las misiones que el propio Aether despachó y extendiéndolo después a los agentes iniciados por fuera. Una prueba clave será distinguir dos misiones parecidas en el mismo proyecto sin mezclar sus acciones. Esta dirección quedó acordada; todavía no se implementaron cambios en el código.
+
+### Trazabilidad de principio a fin
+
+Quiero saber qué se le pidió al agente, cuándo recibió la misión, cómo la abordó, qué decisiones tomó y por qué, qué archivos modificó, qué pruebas ejecutó, si encontró un bloqueo y si hay evidencia reciente de que sigue trabajando. Y, sobre todo, quiero poder comparar lo que dijo que hizo con lo que realmente se pudo comprobar.
+
+Por ejemplo, si pregunto «¿terminó el arreglo?», una respuesta útil sería:
+
+> *El agente dijo que terminó a las 14:20. El diff muestra el cambio solicitado y a las 14:18 pasó la prueba de reconexión. No encontré un resultado de la suite completa. La última actividad observada fue a las 14:20.*
+
+Eso sirve más que un indicador verde: dice qué puedo dar por hecho y qué queda por verificar. Abrir una terminal no prueba que el agente recibió la misión; el silencio no prueba que terminó; y un cambio en una carpeta compartida no basta para atribuírselo.
+
+### Regla de no interrupción al agente
+
+También quedó tomada una decisión: preguntarle a Aether no significa darle permiso para interrumpir al agente.
+
+- Si pregunto por qué tomó una decisión y el motivo quedó registrado, Aether debe mostrármelo con su fuente.
+- Si no consta, debe decir: *«Veo qué cambió, pero no quedó registrado por qué. ¿Quieres que se lo pregunte al agente de esta misión?»*.
+- Solo si acepto se envía la pregunta.
+- Si el agente responde después, su explicación queda fechada como posterior, no como evidencia de lo que pensaba al momento del cambio.
