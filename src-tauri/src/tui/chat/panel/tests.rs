@@ -3225,7 +3225,7 @@ fn a_message_longer_than_the_engine_reads_says_how_much_aether_received() {
     fake.release.send(Ok(())).unwrap();
     wait_idle(&mut panel);
     assert_eq!(panel.submit_scoped(&"x".repeat(25), None), Submit::Sent);
-    assert_eq!(panel.note(), Some("Tu mensaje tiene 25 caracteres; con este motor AETHER lee hasta 10: recibió los primeros 10."));
+    assert_eq!(panel.note(), Some("Tu mensaje tiene 25 caracteres; con este motor AETHER lee hasta 10: recibió los primeros 10 (se omitieron 15)."));
     fake.release.send(Ok(())).unwrap();
     wait_idle(&mut panel);
     assert_eq!(fake.said.lock().unwrap().last().map(String::len), Some(25), "the panel sends it whole; the engine cuts it");

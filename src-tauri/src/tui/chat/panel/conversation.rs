@@ -12,7 +12,7 @@
 //! `show_current`.
 use super::super::UsageCard;
 use super::{export, AetherTurn, Effect, Engine, Finished, Panel, Request, Submit, BUSY_NOTE};
-use crate::aether::{HISTORY_TURNS, TURN_CHARS, USER_CHARS};
+use crate::aether::{HISTORY_TURNS, HISTORY_USER_CHARS_LARGE, TURN_CHARS, USER_CHARS};
 use crate::assistant::clean;
 use crate::tui::commands::conversation::{label, last_code_block, list_text, undone_note, Conv, CopyWhat};
 use crate::tui::commands::direct::refusal;
@@ -152,10 +152,12 @@ impl Panel {
         match engine.conversation() {
             Ok(c) => {
                 lines.push(format!("Conversación: {} · {} turnos guardados", label(&c), c.turns));
-                // What the engine reads of a message of the user's, now and in the history (`aether::user_chars`).
+                // What the engine reads of a message of the user's, now and in the history (`aether::user_chars`):
+                // history user turns keep their own smaller cap (`HISTORY_USER_CHARS_LARGE`), the current one does not.
                 let chars = engine.message_chars().unwrap_or(USER_CHARS);
+                let history_chars = chars.min(HISTORY_USER_CHARS_LARGE);
                 lines.push(format!(
-                    "Al modelo van, en cada paso de un turno: los últimos {} de esos turnos (como máximo {HISTORY_TURNS}; los tuyos hasta {chars} caracteres, los de AETHER hasta {TURN_CHARS}), tu mensaje (hasta {chars} caracteres con este motor, con sus saltos de línea) y lo que Radar observa en ese momento (agentes, alertas, proyectos y cuota)",
+                    "Al modelo van, en cada paso de un turno: los últimos {} de esos turnos (como máximo {HISTORY_TURNS}; los tuyos hasta {history_chars} caracteres, los de AETHER hasta {TURN_CHARS}), tu mensaje (hasta {chars} caracteres con este motor, con sus saltos de línea) y lo que Radar observa en ese momento (agentes, alertas, proyectos y cuota)",
                     c.turns.min(HISTORY_TURNS),
                 ));
             }

@@ -5727,8 +5727,9 @@ fn a_long_multi_line_message_reaches_every_engine_whole_the_cli_ones_included() 
 fn a_message_cut_at_the_engine_limit_tells_the_model_that_aether_cut_it() {
     // 2026-11-23: a 2,119-character brief reached a 64 KiB engine as its first 2,000 characters, unsaid, and the reply told
     // the user «tu mensaje se corta a mitad del punto 2», as if the user had sent it incomplete.
-    // The limit is every engine's 12,000 characters since 2026-11-27: a message past it is still cut, and still said.
-    let text = "Supón que en dos turnos envías las mismas instrucciones y el mismo documento. ".repeat(180);
+    // The limit is every engine's 24,000 characters since 2026-12-08: a message past it is still cut, and still said.
+    let unit = "Supón que en dos turnos envías las mismas instrucciones y el mismo documento. ";
+    let text = unit.repeat(USER_CHARS_LARGE / unit.chars().count() + 1);
     let total = text.trim().chars().count();
     assert!(total > USER_CHARS_LARGE);
     let r = rig(&[r#"{"say":"recibido"}"#, r#"{"say":"vale"}"#], none());
