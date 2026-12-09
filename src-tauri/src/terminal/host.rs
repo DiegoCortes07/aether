@@ -622,6 +622,10 @@ impl Host {
         };
         let options = if chosen { protocol::LaunchOptions::from_request(request)? } else { protocol::LaunchOptions::default() };
         let program = protocol::resolve_program_launch(program_id, resume, &options, &env_lookup)?;
+        self.spawn_resolved(request, chosen, program_id, cwd_text, program)
+    }
+
+    fn spawn_resolved(self: &Arc<Self>, request: &Value, chosen: bool, program_id: &str, cwd_text: &str, program: protocol::ResolvedProgram) -> Result<Value, TermError> {
         #[cfg(windows)]
         let is_remote_drive: &dyn Fn(char) -> bool = &sys::is_remote_drive;
         #[cfg(unix)]
@@ -735,13 +739,34 @@ impl Host {
         let host = self.clone();
         let s = session.clone();
         let reader_thread = std::thread::spawn(move || host.pump_output(&s, reader));
+        // A spawn reply for OpenCode means the PTY child survived startup, not merely that the OS
+        // created it. Keep the output pump running (including ConPTY's cursor handshake), and hold
+        // neither the session list nor the lifecycle lock during the bounded observation.
+        let is_opencode = program_id == protocol::PROGRAM_OPENCODE;
+        let startup = if is_opencode { observe_opencode_start(&mut *child) } else { Ok(None) };
+        let early_code = startup.as_ref().ok().copied().flatten();
+        let (diagnostic_tx, diagnostic_rx) = sync_channel(1);
         let host = self.clone();
         let s = session.clone();
         std::thread::spawn(move || {
-            let code = child.wait().map(|st| st.exit_code() as i64).ok();
-            host.finish(&s, code, reader_thread);
+            let code = early_code.or_else(|| child.wait().map(|st| st.exit_code() as i64).ok());
+            if is_opencode {
+                host.finish_opencode(&s, code, reader_thread, early_code.map(|_| diagnostic_tx));
+            } else {
+                host.finish(&s, code, reader_thread);
+            }
         });
 
+        match startup {
+            Ok(Some(code)) => {
+                // The exit is already known. A slow or blocked drain must never turn it into
+                // success or make the spawn request wait for PTY teardown.
+                let lines = diagnostic_rx.recv_timeout(Duration::from_millis(250)).unwrap_or_default();
+                return Err(TermError::new("launch_exited", &opencode_exit_message(Some(code), opencode_known_error(&lines))));
+            }
+            Err(_) => return Err(TermError::new("launch_unverified", "No pude comprobar si el proceso de OpenCode seguía activo")),
+            Ok(None) => {}
+        }
         self.broadcast_sessions();
         Ok(json!({ "id": session.id, "linkedSessionId": program.linked_session_id }))
     }
@@ -831,6 +856,41 @@ impl Host {
         }
     }
 
+    fn finish_opencode(&self, session: &Arc<Session>, code: Option<i64>, reader: std::thread::JoinHandle<()>, diagnostic: Option<SyncSender<Vec<String>>>) {
+        {
+            let mut st = session.state.lock().unwrap();
+            st.alive = false;
+            st.exit_code = code;
+        }
+        // Guarded task writes now reject the dead process. Give the reader a bounded chance to
+        // collect the final diagnostic before closing the console or publishing the exit event.
+        let deadline = Instant::now() + Duration::from_millis(150);
+        while !reader.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let diagnostic = {
+            let mut st = session.state.lock().unwrap();
+            self.flush_locked(&session.id, &mut st);
+            diagnostic.map(|tx| (tx, st.ring.contents()))
+        };
+        if let Some((tx, output)) = diagnostic {
+            let _ = tx.send(protocol::tail_lines(&output, 24));
+        }
+        prune_exited(&mut self.sessions.lock().unwrap());
+        self.broadcast(&event_line(&json!({ "ev": "exit", "id": session.id, "code": code })));
+        self.broadcast_sessions();
+
+        if let Some(job) = &session.job {
+            let _ = job.terminate(code.unwrap_or(1) as u32);
+        }
+        // Keep the reader draining while closing ConPTY, and do not join an output reader
+        // that another process might still be keeping open. No session lock covers teardown.
+        let writer = session.writer.lock().unwrap().take();
+        let master = session.master.lock().unwrap().take();
+        drop(writer);
+        drop(master);
+    }
+
     /// Runs once the program exited: closes the pseudo console so the reader drains and
     /// ends, keeps the scrollback, and tells every client.
     fn finish(&self, session: &Arc<Session>, code: Option<i64>, reader: std::thread::JoinHandle<()>) {
@@ -851,6 +911,45 @@ impl Host {
         prune_exited(&mut self.sessions.lock().unwrap());
         self.broadcast(&event_line(&json!({ "ev": "exit", "id": session.id, "code": code })));
         self.broadcast_sessions();
+    }
+}
+
+fn observe_opencode_start(child: &mut dyn portable_pty::Child) -> std::io::Result<Option<i64>> {
+    // The Windows npm shim can take over half a second just to report a rejected flag.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Some(status) = child.try_wait()? { return Ok(Some(status.exit_code() as i64)); }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() { return Ok(None); }
+        std::thread::sleep(left.min(Duration::from_millis(20)));
+    }
+}
+
+/// PTY output is only evidence for a fixed diagnostic. Never put the original line, echoed
+/// prompt, flag value, provider error body, etc. into an RPC error or a saved conversation.
+pub(crate) fn opencode_known_error(tail: &[String]) -> Option<&'static str> {
+    const MODEL_FLAG: &str = "Unrecognized flag: --model in command opencode";
+    protocol::strip_ansi(tail.join("\n").as_bytes()).iter().rev().find_map(|line| {
+        let line = line.trim();
+        let line = line.strip_prefix("Error: ").unwrap_or(line);
+        if line.strip_prefix(MODEL_FLAG).is_some_and(|suffix| suffix.is_empty() || suffix.starts_with(char::is_whitespace)) {
+            return Some(MODEL_FLAG);
+        }
+        if line.starts_with("Managed service port ") && line.contains("is already in use by another process") {
+            return Some("el puerto del servicio de OpenCode está en uso");
+        }
+        ["Invalid configuration", "Model not found"].into_iter().find(|label| {
+            line.strip_prefix(*label).is_some_and(|suffix| suffix.is_empty() || suffix.starts_with(':'))
+        })
+    })
+}
+
+pub(crate) fn opencode_exit_message(code: Option<i64>, known: Option<&'static str>) -> String {
+    let message = code.map_or_else(|| "El proceso terminó (sin código de salida)".to_owned(),
+        |code| format!("El proceso terminó con código {code}"));
+    match known {
+        Some(detail) => format!("{message}: {detail}"),
+        None => format!("{message}. Revisa su terminal para ver el detalle."),
     }
 }
 
@@ -901,6 +1000,62 @@ mod echo_measure;
 mod tests {
     use super::*;
     use std::ffi::OsStr;
+
+    fn launch_fixture(program: &str, unix: &str, windows: &str) -> (Arc<Host>, Result<Value, TermError>) {
+        let host = Arc::new(Host {
+            token: String::new(), info_path: PathBuf::new(), shim_path: None,
+            sessions: Mutex::new(Vec::new()), clients: Mutex::new(HashMap::new()),
+            next_client: AtomicU64::new(1), lifecycle: Mutex::new(Lifecycle { idle_since: None, exiting: false }),
+        });
+        let argv = if cfg!(windows) { vec!["cmd.exe", "/d", "/c", windows] } else { vec!["/bin/sh", "-c", unix] };
+        let resolved = protocol::ResolvedProgram {
+            argv: argv.into_iter().map(Into::into).collect(), env: vec![], linked_session_id: None, handoff: None,
+        };
+        let cwd = std::env::current_dir().unwrap();
+        let result = host.spawn_resolved(&json!({}), false, program, cwd.to_str().unwrap(), resolved);
+        (host, result)
+    }
+
+    #[test]
+    fn early_launch_exit_returns_child_code_and_pty_error_instead_of_id() {
+        let (_, result) = launch_fixture("opencode", "echo 'Unrecognized flag: --model in command opencode' >&2; exit 1", "echo Unrecognized flag: --model in command opencode 1>&2 & exit /b 1");
+        assert_eq!(result.unwrap_err(), TermError::new("launch_exited", "El proceso terminó con código 1: Unrecognized flag: --model in command opencode"));
+    }
+
+    #[test]
+    fn early_launch_exit_in_a_cli_shim_returns_the_service_error() {
+        let (_, result) = launch_fixture("opencode",
+            "sleep 1; echo 'Error: Managed service port 28894 on 127.0.0.1 is already in use by another process.' >&2; exit 1",
+            "ping -n 2 127.0.0.1 >nul & echo Error: Managed service port 28894 on 127.0.0.1 is already in use by another process. 1>&2 & exit /b 1");
+        assert_eq!(result.unwrap_err(), TermError::new("launch_exited", "El proceso terminó con código 1: el puerto del servicio de OpenCode está en uso"));
+    }
+
+    #[test]
+    fn early_launch_exit_sanitizes_diagnostic_before_reporting_it() {
+        let lines = vec!["\x1b[31mError: token=not-for-display\x1b[0m".into(), "Usage: opencode [options]".into()];
+        assert_eq!(opencode_exit_message(Some(1), opencode_known_error(&lines)), "El proceso terminó con código 1. Revisa su terminal para ver el detalle.");
+        let known = vec!["\x1b[31mError: Unrecognized flag: --model in command opencode 'private model'\x1b[0m".into()];
+        assert_eq!(opencode_exit_message(Some(1), opencode_known_error(&known)), "El proceso terminó con código 1: Unrecognized flag: --model in command opencode");
+        assert_eq!(opencode_known_error(&["Error: Invalid configuration: '/private/path'".into()]), Some("Invalid configuration"));
+        assert_eq!(opencode_known_error(&["Help: Model not found: an example".into()]), None);
+    }
+
+    #[test]
+    fn early_launch_exit_allows_a_live_opencode() {
+        let (host, result) = launch_fixture("opencode", "read line", "set /p line=");
+        let value = result.unwrap();
+        let id = value["id"].as_str().unwrap();
+        let current = host.find(&json!({"id": id})).unwrap().info();
+        assert!(current.alive);
+        assert_eq!(current.exit_code, None);
+        host.handle_request(0, &json!({"op": "kill", "id": id})).unwrap();
+    }
+
+    #[test]
+    fn early_launch_exit_preserves_other_programs_spawn_acknowledgement() {
+        let (_, result) = launch_fixture("claude", "exit 1", "exit /b 1");
+        assert!(result.unwrap()["id"].is_string());
+    }
 
     fn assert_pty_removes_keys(anthropic: &str, openai: &str) {
         let mut cmd = CommandBuilder::from_argv(vec!["fixture.exe".into()]);
