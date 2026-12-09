@@ -322,7 +322,7 @@ Reglas:
 
 ### 7.4 Render
 
-**Riel (por defecto).** Un bloque de hasta 4 filas sobre la conversación, solo mientras haya tareas:
+**Riel (por defecto).** Una cabecera y hasta 4 tareas (5 filas como máximo) sobre la conversación, solo mientras haya tareas:
 
 ```text
  ✦ Plan · 2/5
@@ -332,7 +332,7 @@ Reglas:
  · y 2 más · /tasks
 ```
 
-- El encabezado lleva el progreso `hechas/total` del plan, sin contar mensajes en cola. Si hay mensajes, se dice aparte: `· 2 mensajes`.
+- El encabezado lleva el progreso `hechas/total` del plan, sin contar mensajes en cola. Dice `Plan` si la lista la declaró el modelo y `Tareas` si solo son llamadas encoladas. Si hay mensajes, se dice aparte: `· 2 mensajes`.
 - Cada fila: glifo + etiqueta. El `active` sustituye a `label` mientras está `InProgress`.
 - Si el alto no da para 4 filas, se recorta a 2 y luego a una sola línea: `✦ 2/5 · Escribiendo las pruebas · /tasks`.
 - Nunca quita más de lo que deja: el cuerpo de la conversación conserva al menos 3 filas; la lista no crece más de 5 filas ni del 30 % del alto.
