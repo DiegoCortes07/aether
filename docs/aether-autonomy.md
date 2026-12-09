@@ -121,7 +121,7 @@ La función pura `aether::edit::check` es monotónica: nadie puede bajar de carr
 ## Herramientas en el chat
 
 - La fila de herramienta muestra el argumento cuando hay metadatos seguros y la duración cuando el motor observó el inicio y el fin. Si faltan los tiempos, no se estima la duración.
-- Con el foco en el chat, Ctrl+O alterna el detalle de la última herramienta. Las teclas `o` y `O` conservan su función en navegación.
+- Con el foco en el chat, Ctrl+O despliega o pliega la actividad en foco: cada llamada del turno, sobre qué actuó y cuánto tardó. Las teclas `o` y `O` conservan su función en navegación.
 - Con `/edits on`, `/tools` consulta como máximo 64 registros del último turno de usuario de la conversación actual. No vuelca contenido de archivos, salida cruda ni credenciales.
 - La barra muestra `EDITA` cuando el interruptor está activo, salvo en modo `PLAN`. `/status` y `/context` comparten el carril, los archivos y líneas pendientes, y el identificador del último checkpoint conservado de la conversación y el proyecto seleccionado. Si no hay ninguno o no se puede consultar, lo indican. Con `edits` apagado esas líneas no aparecen.
 - Después de aplicar una edición, el diff aparece en el transcript: verde para adiciones, rojo para eliminaciones y atenuado para contexto. La vista ocupa hasta 200 filas y avisa si corta el diff. Esto no cambia la tarjeta de aprobación.
