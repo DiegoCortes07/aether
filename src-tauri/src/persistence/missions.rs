@@ -42,6 +42,17 @@ impl Memory {
         tx.commit().map_err(|e| e.to_string())
     }
 
+    /// Confirmed exchanges for this mission only. Other activity must not crowd them out.
+    pub(crate) fn confirmed_questions(&self, mission: &str) -> Vec<(u64, String)> {
+        let conn = self.conn.lock().unwrap();
+        let Ok(mut stmt) = conn.prepare("SELECT timestamp, payload FROM action_audit_log
+            WHERE action_kind = 'ask_mission_agent' AND approved_by_user = 1 AND execution_status = 'ok'
+            AND CASE WHEN json_valid(payload) THEN json_extract(payload, '$.mission') END = ?1
+            ORDER BY timestamp DESC, id LIMIT 6") else { return Vec::new() };
+        stmt.query_map([mission], |r| Ok((r.get::<_, i64>(0)?.max(0) as u64, r.get(1)?)))
+            .map(|rows| rows.flatten().collect()).unwrap_or_default()
+    }
+
     /// Every recorded mission, newest first. An unreadable store is no rows, which the views say as «sin datos».
     pub fn mission_briefs(&self) -> Vec<MissionBrief> {
         let conn = self.conn.lock().unwrap();

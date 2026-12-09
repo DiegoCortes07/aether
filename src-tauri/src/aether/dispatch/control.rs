@@ -92,16 +92,20 @@ impl Aether {
     /// automatic input. Multi-target (`targets: [...]`) and global (`target: "all" | "todos" | "*"`) calls route
     /// through the aggregated confirmation path in `dispatch::global`.
     pub(in crate::aether) fn message_agent_with(&self, call: &Call, always_ask: bool) -> ToolOutcome {
+        if crate::assistant::actions::clean_message(&call.text("text")).contains(crate::aether::mission_question::PREFIX) {
+            return self.refuse("message_agent", "las preguntas posteriores de misión requieren ask_mission_agent");
+        }
         match super::global::parse_scope(call) {
             Ok(super::global::TargetScope::Single) => {}
             Ok(scope) => return self.plan_global_message(call, scope, always_ask),
             Err(why) => return self.refuse("message_agent", &why),
         }
         let target = match self.call_target("message_agent", call) { Ok(t) => t, Err(refused) => return refused };
+        let mission_target = target.strip_prefix("t-").is_some_and(|id| self.missions.lock().unwrap().iter().any(|m| m.hosted == id));
         self.act_with(RawProposal {
             title: "Mensaje a un agente".into(), target_session: target, action: "term_write".into(),
             payload: call.text("text"), explanation: "Pedido por el usuario en el chat".into(), launch: Default::default(),
-        }, None, vec![], always_ask || call.args.get("instruction").is_some())
+        }, None, vec![], always_ask || mission_target || call.args.get("instruction").is_some())
     }
 
     /// A typed instruction is already authorized, but only in a canonical saved workspace, to an observed agent that
@@ -115,7 +119,7 @@ impl Aether {
         }
         let text = call.text("text");
         // Inspect the original input, not a cleaned version that could hide shell/control syntax.
-        if !policy::is_task_text(&text) { return None; }
+        if !policy::is_task_text(&text) || crate::assistant::actions::clean_message(&text).contains(crate::aether::mission_question::PREFIX) { return None; }
         let term = self.assistant.terminals()?;
         let list = term.list().ok()?;
         let target = targets(&list).into_iter().find(|t| t.reference == call.text("target"))?;

@@ -28,6 +28,83 @@ fn stopped(r: &Rig, slug: &str, hosted: &str) {
     assert!(wait_for(|| r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Say { text, .. } if text.starts_with(&announced)))), "the watch settled");
 }
 
+#[test]
+fn mission_question_requires_confirmation_and_only_reads_a_dated_bound_reply() {
+    use serde_json::json;
+    let r = rig();
+    let (_, _, hosted) = dispatched(&r, "pregunta");
+    assert!(wait_for(|| r.writes().contains(&format!("{hosted}:\r"))), "{:?}", r.writes());
+    let other = String::from("a2"); // Another hosted agent in the same project.
+    for (id, session) in [(&hosted, "bound"), (&other, "other")] {
+        let mut sessions = r.host.sessions.lock().unwrap();
+        let s = sessions.iter_mut().find(|s| &s.id == id).unwrap();
+        s.linked_session_id = Some(session.into());
+        s.program = "gentle-shell".into();
+    }
+    *r.aether.transcript_roots.lock().unwrap() = Some(vec![r.t.root.clone()]);
+    let ask = |args| r.direct("ask_mission_agent", args);
+    let question = json!({"mission":"pregunta","question":"¿Por qué cambiaste la prueba?"});
+    let mission_id = r.aether.missions.lock().unwrap().iter().find(|m| m.hosted == hosted).unwrap().request.id.clone();
+    let read = || r.direct("mission_followups", json!({"mission":"pregunta"}));
+    let before = r.writes();
+    r.autonomy(true);
+    assert_eq!(read(), Direct::Answer("[]".into()));
+    assert!(matches!(ask(json!({"mission":"pregunta","question":"¿Por qué?","approved":true})), Direct::Refused(_)));
+    assert_eq!(ask(json!({"mission":"desconocida","question":"¿Por qué?"})), Direct::Refused("no encuentro la misión; usa su id de mission_status".into()));
+    let generic = || r.direct("message_agent", json!({"target":format!("t-{hosted}"),"text":format!("[Aether: pregunta posterior de la misión {mission_id}] ¿Por qué?")}));
+    assert_eq!(generic(), Direct::Refused("las preguntas posteriores de misión requieren ask_mission_agent".into()));
+    let link = |terminal: &str, session: Option<&str>| {
+        r.host.sessions.lock().unwrap().iter_mut().find(|s| s.id == terminal).unwrap().linked_session_id = session.map(str::to_owned);
+    };
+    let unbound = Direct::Refused("no hay un único agente activo identificado para esa misión".into());
+    link(&hosted, None);
+    assert_eq!(ask(question.clone()), unbound);
+    link(&hosted, Some("bound"));
+    link(&other, Some("bound"));
+    assert_eq!(ask(question.clone()), unbound);
+    link(&other, Some("other"));
+    r.model.2.lock().unwrap().push_back(json!({"calls":[{"tool":"ask_mission_agent","args":question.clone()}]}).to_string());
+    let proposal = r.aether.say("Pregúntale al agente de la misión pregunta por qué cambió la prueba.").unwrap().reply;
+    assert!(proposal.contains("¿Por qué cambiaste la prueba?"), "{proposal}");
+    assert_eq!(r.writes(), before);
+    assert_eq!(r.aether.say("no").unwrap().reply, "Cancelado. No hice nada.");
+    assert_eq!(r.writes(), before);
+    assert!(r.audit("ask_mission_agent").is_empty());
+    assert!(matches!(ask(question.clone()), Direct::Asked(_)));
+    link(&hosted, Some("replacement"));
+    assert!(r.aether.say("sí").unwrap().reply.contains("cambió"));
+    assert_eq!(r.writes(), before);
+    assert!(r.audit("ask_mission_agent").is_empty());
+    link(&hosted, Some("bound"));
+    assert!(matches!(ask(question), Direct::Asked(_)));
+    assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho."));
+    let writes = r.writes();
+    let sent = writes[before.len()].strip_prefix(&format!("{hosted}:")).unwrap();
+    assert!(sent.starts_with(&format!("[Aether: pregunta posterior de la misión {mission_id}]")));
+    assert_eq!(writes[before.len() + 1..], [format!("{hosted}:\r")]);
+    assert_eq!(r.audit("ask_mission_agent"), [(true, "ok".into())]);
+    assert_eq!(read(), Direct::Answer("[]".into()));
+    let transcript = |session: &str, prompt: &str, answer: &str| {
+        let date = |s| crate::timeutil::parse_iso_ms(s).unwrap();
+        let rows = [json!({"type":"session","id":session}),
+            json!({"type":"message","id":"prompt","message":{"timestamp":date("2099-05-01T12:00:01Z"),"role":"user","content":prompt}}),
+            json!({"type":"message","id":"answer","parentId":"prompt","message":{"timestamp":date("2099-05-01T12:00:02Z"),"role":"assistant","content":[{"type":"text","text":answer}]}})];
+        std::fs::write(r.t.root.join(format!("{session}.jsonl")), rows.map(|row| row.to_string()).join("\n") + "\n").unwrap();
+    };
+    transcript("other", sent, "Explicación de otra misión");
+    transcript("bound", "Otro encargo", "Respuesta a otro encargo");
+    assert_eq!(read(), Direct::Answer("[]".into()));
+    transcript("bound", sent, "Porque la prueba no cubría el caso.");
+    let Direct::Answer(text) = read() else { panic!("expected follow-ups") };
+    let result: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(result[0]["kind"], "explicación posterior");
+    assert_eq!(result[0]["answeredAt"], "2099-05-01T12:00:02Z");
+    assert_eq!(result[0]["text"], "Porque la prueba no cubría el caso.");
+    r.aether.missions.lock().unwrap().clear();
+    assert_eq!(r.direct("mission_followups", json!({"mission": mission_id})), Direct::Answer(text));
+    assert_eq!(r.writes(), writes);
+}
+
 fn commit_file(dir: &Path, name: &str, text: &str) {
     std::fs::write(dir.join(name), text).unwrap();
     git(dir, &["add", "--", name]);

@@ -13,8 +13,20 @@ Tracker: `odd/tasks/aether-dispatch.md`. Plan context: `docs/aether-copilot-plan
 | `mission_status {mission?}` | Each mission of this run (by id or slug): agent, branch, worktree, state and its diff, read now; what it was asked and why (`objective`, `why`), what its agent does now (`session`, `now`) and how far it got (`phase`); `usage`: tokens, cache hit % and estimated cost of the mission from the usage ledger («costo estimado: sin tarifa» or «al menos US$X» when prices are missing, never an invented 0; «sin datos de uso» without rows). The mission's closing report adds «Uso: …» when the ledger has rows for it | Nothing |
 | `start_agent {program, folder, task or no_task, model?, effort?, profile?}` | Starts an agent in any existing local folder named by its full path (see "Where an agent may start"), after the user's yes | A terminal, after the user's yes |
 | `terminal_agents {target?, lines?}` | The agents the terminal host runs: id, program, title, folder, alive or exit code, linked session, mission; with `target` (or `mission`) also the last `lines` (default 20, at most 60) plain lines of its output, masked | Nothing |
-| `message_agent {target, instruction}` | Sends a refined task to a running agent; `target` is a `t-` ref, terminal id, or mission id or slug. A short answer to the agent's own question uses `text` instead. | The same terminal, subject to the existing write gates |
+| `message_agent {target, instruction}` | Sends a refined task to a running agent; `target` is a `t-` ref, terminal id, or mission id or slug. A short answer to the agent's own question uses `text` instead. Not for questions about mission history. | Subject to the existing write gates; chat proposals to a mission's terminal always confirm |
+| `ask_mission_agent {mission, question}` | Proposes a specific history question to the uniquely identified agent bound to the exact mission id or slug. | The exact question is sent only after user confirmation, even in unattended mode |
+| `mission_followups {mission}` | Reads dated later explanations from the confirmed exchange in the bound session. | Nothing |
 | `stop_agent {target}` | Stops that terminal and what it started; same kinds of `target` | After the user's yes |
+
+## Asking about a mission without interrupting its agent
+
+`mission_status` includes a bounded chronological `history`: `entries` are dated observations with their sources; `gaps` names what was not verified. A successful targeted test is not evidence for the whole suite. A worktree diff describes the files at query time, not who edited them or when. `lastActivityMs` is the latest observation of the agent, not the time the query read Git. A retained mission can be queried by its id after a restart without reading a potentially reused worktree.
+
+A mission history query never sends anything to the agent. Cite a recorded reason with its source; if it was not recorded, the chat offers: «Veo qué cambió, pero no quedó registrado por qué. ¿Quieres que se lo pregunte al agente de esta misión?»
+
+If the user wants to ask, Aether shows the exact question and its recipient in a confirmation card. A model argument cannot approve it. Aether refuses unknown, ambiguous or unlinked recipients rather than substituting another terminal from the same folder. The outgoing message starts with `[Aether: pregunta posterior de la misión <id>]` and includes a reference to distinguish repeated questions. A change of recipient before confirmation cancels the send.
+
+`mission_followups` quotes the first dated report in the retained session's matching exchange, before any intervening user prompt. It labels the quote `explicación posterior` and provides its UTC date and source session; it is not evidence of what the agent thought when making the change. An empty result means no matching explanation was observed in the available evidence, not that the agent did not answer. This lookup requires a retained, linked Pi/Gentle Shell, Claude Code, Codex or Antigravity timeline.
 
 ## Where an agent may start
 
