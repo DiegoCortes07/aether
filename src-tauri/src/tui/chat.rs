@@ -11,9 +11,8 @@
 //! answer is drawn, not shown raw (`answer_body`: fenced code as a darker slot, headings, list items, `**bold**` and
 //! `` `code` ``). While an answer arrives (`SayDelta`) its draft is drawn the same way, with a `▌` after its last word
 //! (`provisional`, `push_cursor`), so what is read does not change when it ends. An intermediate `Say` (not final) keeps
-//! those rows, all of them muted, behind the same mark. A tool call is a row of the turn's trail (`Call`): the fine line
-//! that joins it to the next one, its state (`✓`, `✕` with «falló», `◆` with what it waits for, a spinner while it
-//! runs), its name as a quiet chip, what it acts on and, at the right, how long it took. A confirmation is a banner
+//! those rows, all of them muted, behind the same mark. The tool calls of a step are its activity (see «Activity»
+//! below): one quiet row that counts them, and their trail only when the user opens it. A confirmation is a banner
 //! behind a `▌` bar, amber for an ordinary one and ruby under one hazard rule for a dangerous one, with how to answer
 //! it; when the engine says its parts apart (chat-prompts-y-estado S1) what will be done, the prompt that will be sent
 //! and the agent's data are blocks of their own, and the question AETHER says next, which repeats the card, is not
@@ -27,14 +26,27 @@
 //! keeps its number in cyan, `**bold**` is gold, `` `code` `` a cyan chip, a quote italic behind a bar, and a fenced block
 //! colours its strings, numbers, comments and (in a named language) keywords. Colour never changes the text of a row.
 //!
+//! Activity (2026-12-09: «rediseñar el árbol de herramientas del turno»). The calls a turn makes one after another are
+//! one row in the conversation, in the user's words: `▸ 14 pasos · agentes, sesiones, git y más`, and « · 1 falló» when
+//! one did. No names of tools and no times: an ordinary turn is the question and the answer. Ctrl+O opens the activity
+//! in focus (`Panel::toggle_activity`) and it becomes `▾ 14 pasos · 1 falló · 6,2 s` over the trail of its calls
+//! (`Call`): the fine line that joins each to the next, its state (`✓`, `✕` with «falló», `◆` with what it waits for),
+//! its name as a quiet chip, what it acts on and, at the right, how long it took; a row that stands for several calls
+//! lists what each acted on under it. The focus is the nearest activity at or above the bottom of the view, so
+//! scrolling chooses which one the key opens; its mark is lavender and it says the key. A call that stopped at a
+//! question the user has not answered is never folded away: it keeps a row of its own that leads with what it waits
+//! for (`Fold::Pending`). Folding is only how the log is drawn: every call stays an `Entry::Tool`, with what `/tools`,
+//! the audit and the export read.
+//!
 //! A running turn. The user sees that AETHER heard and what it is doing: the last row of the conversation is a live row,
 //! `✧ ◐ Buscando información…  12 s  ·  Ctrl+X para cancelar`, from Enter until the turn ends. Its words are the engine's
 //! state (`phase`: escuchando, pensando, investigando, actuando, hablando), its spinner and seconds are the panel's own
 //! clock (`Panel::animate`, ten frames a second: `motion::FRAME`), and explicit Ctrl+X turns it into «Cancelando…». The state pill beside the figure
 //! says the same phase; with no figure («Riel · Órbita») the live row alone says it. Nothing here is asked of the model: no state, no row. Once
 //! the turn ended in a question, that row says how long it still waits (`waiting_line`). While one of the model's tools runs
-//! (`AetherEvent::ToolStart`, terminal-manager S14), it has the last row of the trail, with what it acts on; its spinner
-//! turns with the same clock and its finished row takes that same place when the tool's `Tool` arrives.
+//! (`AetherEvent::ToolStart`, terminal-manager S14), the row under the activity says what it is about and what it acts
+//! on (`step_line`: `◓ sesiones · s2`); with the activity open it is the last row of the trail instead (`tool_line`),
+//! where its finished row will stay. Its spinner turns with the same clock.
 //!
 //! Scroll. The view is an offset in rows above the newest one (`Panel::scroll_by`, `Panel::scroll`); 0 is pinned to the
 //! bottom, where new content follows. Scrolled up, the view holds still as content arrives and the footer says `↓ N nuevos`.
@@ -166,6 +178,15 @@ const EMPTY_HINT: &str = "sesión nueva · pulsa i y pregunta por tus agentes";
 const HAZARD: &str = "▞";
 /// What the row of a tool that failed says; one that went well says nothing.
 const TOOL_FAILED: &str = "falló";
+/// What heads the detail of a call: what it acted on.
+const ARGUMENT: &str = "Argumento: ";
+/// What heads the summary of an activity that is closed, and of one that is open.
+const ACTIVITY_CLOSED: &str = "▸ ";
+const ACTIVITY_OPEN: &str = "▾ ";
+/// The key that opens and closes the activity in focus, as its summary says it.
+const ACTIVITY_KEY: &str = "Ctrl+O";
+/// Most subjects the summary of an activity names; with more it says «y más».
+const ACTIVITY_TOPICS: usize = 3;
 /// What an open dangerous card says above its selector, before its phrase: its first button sends it, or it is typed.
 const CARD_PHRASE: &str = "pulsa 1 para autorizar, o escribe";
 /// What a question says of itself while it waits: its live row, and a turn that stopped at it.
@@ -251,6 +272,7 @@ pub(super) enum Entry {
     /// failed. Its words are the engine's (`AetherEvent::ToolWaiting`).
     /// `times`: how many calls in a row this row stands for (`Log::complete_tool` folds a call that went fine into the
     /// row of the same tool right before it), drawn as «×N» after the name when more than one.
+    /// `expanded`: the activity it belongs to is open (Ctrl+O), so its row is drawn. The calls of one activity share it.
     Tool { tool: String, ok: bool, waiting: Option<String>, summary: String, detail: String, duration_ms: Option<u128>, expanded: bool, times: u32 },
     Diff(String),
     Check { header: String, body: String, truncated: bool },
@@ -356,6 +378,21 @@ struct Place {
     resend: bool,
     /// A tool call followed by another one: the line of their trail goes on under it.
     joined: bool,
+    /// How a tool call is drawn.
+    fold: Fold,
+}
+
+/// How a tool call is drawn inside its activity. A call of an activity that is closed, and waits for nothing, has no
+/// rows at all: the summary of the activity counts it (`Run`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Fold {
+    /// The activity is open: a row of its trail.
+    #[default]
+    Open,
+    /// It stopped at a question the user has not answered: a row of its own, whatever the activity.
+    Pending,
+    /// The activity is closed: no row, its summary counts it.
+    Hidden,
 }
 
 #[derive(Debug)]
@@ -469,9 +506,14 @@ impl Log {
         self.entries.iter()
     }
 
-    /// Whether the newest entry is a tool call: the one in course goes on with its trail.
+    /// Whether the newest entry is a tool call: the one in course is of the same activity.
     fn ends_in_tool(&self) -> bool {
         matches!(self.entries.back(), Some(Entry::Tool { .. }))
+    }
+
+    /// Whether the newest entry is a call of an open activity: the tool in course goes on with its trail.
+    fn trail_open(&self) -> bool {
+        matches!(self.entries.back(), Some(Entry::Tool { expanded: true, .. }))
     }
 
     /// How many entries were ever pushed.
@@ -683,15 +725,15 @@ impl Log {
     pub(super) fn complete_tool(&mut self, tool: &str, ok: bool, argument: Option<&str>, duration_ms: Option<u128>) {
         // The same tool again right after itself, and fine both times: one row that counts the calls («read_file ×9»),
         // with the newest argument beside it, every argument in its detail and the time of all of them. A turn that reads
-        // nine files is one line of its trail, not nine (2026-12-01: «reestructurar la vista del chat»). A failure, a call
-        // that waits for the user and a row whose detail is open always keep a row of their own.
+        // nine files is one line of its trail, not nine (2026-12-01: «reestructurar la vista del chat»). A failure and a
+        // call that waits for the user always keep a row of their own.
         if ok && self.draft.is_none() {
-            if let Some(Entry::Tool { tool: last, ok: true, waiting: None, summary, detail, duration_ms: spent, expanded: false, times }) = self.entries.back_mut() {
+            if let Some(Entry::Tool { tool: last, ok: true, waiting: None, summary, detail, duration_ms: spent, times, .. }) = self.entries.back_mut() {
                 if last == tool {
                     *times += 1;
                     if let Some(argument) = argument {
                         *summary = tool_ui_text(argument, 80);
-                        let joined = if detail.is_empty() { format!("Argumento: {argument}") } else { format!("{detail} · {argument}") };
+                        let joined = if detail.is_empty() { format!("{ARGUMENT}{argument}") } else { format!("{detail} · {argument}") };
                         *detail = tool_ui_text(&joined, 240);
                     }
                     *spent = match (*spent, duration_ms) { (Some(a), Some(b)) => Some(a + b), (a, b) => a.or(b) };
@@ -704,12 +746,11 @@ impl Log {
 
     fn push_tool(&mut self, tool: &str, ok: bool, argument: Option<&str>, duration_ms: Option<u128>) {
         self.drop_draft();
-        if let Some(expanded) = self.entries.iter_mut().rev().find_map(|entry| match entry {
-            Entry::Tool { expanded, .. } => Some(expanded), _ => None,
-        }) { *expanded = false; }
+        // A call that follows another one is of the same activity: open like it, or closed like it.
+        let expanded = self.trail_open();
         self.push(Entry::Tool {
             tool: tool.into(), ok, waiting: None, summary: argument.unwrap_or_default().into(),
-            detail: argument.map_or_else(String::new, |text| format!("Argumento: {text}")), duration_ms, expanded: false, times: 1,
+            detail: argument.map_or_else(String::new, |text| format!("{ARGUMENT}{text}")), duration_ms, expanded, times: 1,
         });
     }
 
@@ -720,10 +761,25 @@ impl Log {
         if let Some(Entry::Tool { waiting: slot, .. }) = self.entries.back_mut() { *slot = Some(tool_ui_text(waiting, 40)); }
     }
 
-    pub(super) fn toggle_tool_detail(&mut self) -> bool {
-        let Some(Entry::Tool { expanded, .. }) = self.entries.iter_mut().rev().find(|entry| matches!(entry, Entry::Tool { .. })) else { return false; };
-        *expanded = !*expanded;
-        true
+    /// Opens the activity whose calls are the entries `first..=last`, or closes it when it is open (Ctrl+O): where it
+    /// is comes from the drawn conversation (`Shown`). True when that changed what is drawn.
+    pub(super) fn toggle_activity(&mut self, first: usize, last: usize) -> bool {
+        if first > last || last >= self.entries.len() { return false; }
+        let open = !matches!(self.entries.get(first), Some(Entry::Tool { expanded: true, .. }));
+        let mut changed = false;
+        for entry in self.entries.range_mut(first..=last) {
+            if let Entry::Tool { expanded, .. } = entry {
+                changed |= std::mem::replace(expanded, open) != open;
+            }
+        }
+        changed
+    }
+
+    /// `toggle_activity` on the newest activity of the conversation.
+    #[cfg(test)]
+    pub(super) fn toggle_newest_activity(&mut self) -> bool {
+        let Some(shown) = laid_out(self, 80).1.activity.first().copied() else { return false };
+        self.toggle_activity(shown.first, shown.last)
     }
 
     /// Applies one engine event; true when the log changed. `State` is not conversation.
@@ -1682,6 +1738,12 @@ impl Call<'_> {
     /// screen a time stays near its call. What does not fit goes in this order: the argument, the line, the time, and
     /// only then the end of the name; what became of it stays.
     fn row(&self, line: &'static str, width: usize) -> Line<'static> {
+        self.drawn(line, width).0
+    }
+
+    /// `row`, and whether it says the whole of what the call acts on.
+    fn drawn(&self, line: &'static str, width: usize) -> (Line<'static>, bool) {
+        let mut whole = self.hint.is_empty();
         let width = width.min(READ_MAX);
         let said = tool_cell_clip(self.said, width.saturating_sub(6));
         let mut time = match (said.is_empty(), self.time.is_empty()) {
@@ -1711,6 +1773,7 @@ impl Call<'_> {
         let room = free.saturating_sub(gap + 1);
         if line.is_some() && !self.hint.is_empty() && room >= HINT_MIN.min(cells(self.hint)) {
             let hint = tool_cell_clip(self.hint, room);
+            whole = hint == self.hint;
             used = gap + cells(&hint);
             spans.extend([Span::styled(" ".repeat(gap), base()), Span::styled(hint, base().fg(MUTED))]);
         }
@@ -1719,8 +1782,126 @@ impl Call<'_> {
             if !said.is_empty() { spans.push(Span::styled(said, base().fg(self.colour))); }
             if !time.is_empty() { spans.push(Span::styled(time, base().fg(MUTED))); }
         }
+        (Line::from(spans), whole)
+    }
+}
+
+/// What a tool is about, in the user's words: the summary of an activity names subjects, never tools. A tool this does
+/// not know (another server's, a new one) is counted without a name.
+fn topic(tool: &str) -> Option<&'static str> {
+    Some(match tool {
+        "agent_tree" | "agent_status" | "terminal_agents" | "hidden_agents" | "recommend_agent" | "start_agent" | "stop_agent"
+        | "message_agent" | "delete_agent" | "hide_agent" | "unhide_agent" => "agentes",
+        "session_list" | "session_read" | "source_coverage" => "sesiones",
+        "read_file" | "list_dir" | "search" | "edit_file" => "archivos",
+        "git" | "git_status" | "publish_branches" | "create_github_repo" => "git",
+        "mission_status" | "mission_handoff" | "dispatch_mission" | "dispatch_pipeline" => "misiones",
+        "verification_status" => "verificación",
+        "terminal_tail" | "run_command" => "terminales",
+        "project_card" | "list_projects" | "scan_projects" | "create_project" | "add_root" | "list_workspaces" => "proyectos",
+        "audit" => "auditoría",
+        "memory" => "memoria",
+        _ if tool.starts_with("memory_") => "memoria",
+        _ if tool.starts_with("mcp_") => "MCP",
+        _ if tool.starts_with("pipeline_") => "misiones",
+        _ if tool.starts_with("web_research") => "web",
+        _ if tool.contains("worktree") || tool.contains("integration") => "worktrees",
+        _ => return None,
+    })
+}
+
+/// The calls a turn made one after another, as the walk over the log counts them from the newest back (`lay`): what
+/// their summary says.
+#[derive(Debug)]
+struct Run {
+    /// The newest of its entries.
+    last: usize,
+    open: bool,
+    steps: u32,
+    failed: u32,
+    spent: Option<u128>,
+    /// What each call was about, the newest first; none for a tool `topic` does not know.
+    topics: Vec<Option<&'static str>>,
+}
+
+impl Run {
+    /// The subjects of its calls in the order they first came up: «agentes», «agentes y git», «agentes, sesiones y
+    /// git», and «… y más» beyond `ACTIVITY_TOPICS` of them or with a call that has no name here.
+    fn subjects(&self) -> String {
+        let (mut named, mut more) = (Vec::<&str>::new(), false);
+        for topic in self.topics.iter().rev() {
+            match topic {
+                Some(topic) if named.contains(topic) => {}
+                Some(topic) if named.len() < ACTIVITY_TOPICS => named.push(topic),
+                _ => more = true,
+            }
+        }
+        match (named.as_slice(), more) {
+            ([], _) => String::new(),
+            (all, true) => format!("{} y más", all.join(", ")),
+            ([one], false) => (*one).to_owned(),
+            ([head @ .., tail], false) => format!("{} y {tail}", head.join(", ")),
+        }
+    }
+
+    /// The summary in `width` cells after its mark, on the column of an answer's words. Closed: how many calls, what
+    /// they were about and how many failed. Open, over its trail: how many, how many failed and the time of all of
+    /// them. Too narrow, the subjects or the time go first; the count and the failures stay.
+    fn line(&self, width: usize) -> Line<'static> {
+        let quiet = base().fg(MUTED);
+        let count = if self.steps == 1 { "1 paso".to_owned() } else { format!("{} pasos", self.steps) };
+        let failed = match self.failed {
+            0 => None,
+            1 => Some(format!("1 {TOOL_FAILED}")),
+            more => Some(format!("{more} fallaron")),
+        }.map(|words| (words, base().fg(theme::RUBY)));
+        let extra = if self.open { self.spent.map(spent) } else { Some(self.subjects()).filter(|words| !words.is_empty()) }.map(|words| (words, quiet));
+        let parts = |extra: Option<(String, Style)>| -> Vec<(String, Style)> {
+            let head = std::iter::once((count.clone(), quiet));
+            if self.open { head.chain(failed.clone()).chain(extra).collect() } else { head.chain(extra).chain(failed.clone()).collect() }
+        };
+        let wide = |parts: &[(String, Style)]| parts.iter().map(|(words, _)| cells(words)).sum::<usize>() + 3 * parts.len().saturating_sub(1);
+        let mut shown = parts(extra);
+        if wide(&shown) > width { shown = parts(None); }
+        let mut spans = vec![margin(), Span::styled(if self.open { ACTIVITY_OPEN } else { ACTIVITY_CLOSED }, quiet)];
+        let mut left = width;
+        for (at, (words, style)) in shown.into_iter().enumerate() {
+            if at > 0 {
+                if left <= 3 { break; }
+                left -= 3;
+                spans.push(Span::styled(" · ", base().fg(theme::FAINT)));
+            }
+            let words = tool_cell_clip(&words, left);
+            left = left.saturating_sub(cells(&words));
+            spans.push(Span::styled(words, style));
+        }
         Line::from(spans)
     }
+}
+
+/// The summary of the activity Ctrl+O acts on: its mark in AETHER's colour, its count brighter and, while it fits, the
+/// key. Only on the rows of a frame, never on the kept ones: the focus follows the scroll, and a copy never takes it.
+fn focus_activity(line: &mut Line<'static>, width: usize) {
+    if line.spans.len() < 3 { return; }
+    line.spans[1].style = base().fg(LAVENDER).add_modifier(Modifier::BOLD);
+    line.spans[2].style = base().fg(theme::NEUTRAL);
+    let key = format!("  ·  {ACTIVITY_KEY}");
+    if line.width() + cells(&key) + MARGIN <= width { line.spans.push(Span::styled(key, base().fg(MUTED))); }
+}
+
+/// The row of a call that stopped at a question the user has not answered, in `width` cells after its mark: what it
+/// waits for first, in the colour of a question, then which call and what it acts on while they fit.
+fn pending_line(waiting: &str, tool: &str, hint: &str, width: usize) -> Line<'static> {
+    let mut chars = waiting.chars();
+    let said: String = chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default();
+    let said = tool_cell_clip(&said, width);
+    let what = if hint.is_empty() { tool.to_owned() } else { format!("{tool} {hint}") };
+    let room = width.saturating_sub(cells(&said) + 3);
+    let mut spans = vec![margin(), Span::styled("◆ ", base().fg(theme::AMBER)), Span::styled(said, base().fg(theme::AMBER))];
+    if room >= HINT_MIN {
+        spans.extend([Span::styled(" · ", base().fg(theme::FAINT)), Span::styled(tool_cell_clip(&what, room), base().fg(MUTED))]);
+    }
+    Line::from(spans)
 }
 
 /// How long a call took, in the unit a person would say it in: `840 ms`, `4,2 s`, `1 min 05 s`. Never rounded up.
@@ -1780,7 +1961,11 @@ fn entry_lines(entry: &Entry, width: usize, place: Place, hits: &mut Vec<selecto
                 Line::from(spans)
             }).collect()
         }
-        Entry::Tool { tool, ok, waiting, summary, detail, duration_ms, expanded, times } => {
+        Entry::Tool { tool, ok, waiting, summary, detail, duration_ms, times, .. } => {
+            let width = inner.saturating_sub(INDENT);
+            if let (Fold::Pending, Some(words)) = (place.fold, waiting) {
+                return vec![pending_line(words, tool, summary, width)];
+            }
             let tool = &if *times > 1 { format!("{tool} ×{times}") } else { tool.clone() };
             let (glyph, colour, said) = match (waiting, ok) {
                 (Some(words), _) => ("◆ ", theme::AMBER, words.as_str()),
@@ -1788,12 +1973,13 @@ fn entry_lines(entry: &Entry, width: usize, place: Place, hits: &mut Vec<selecto
                 (None, false) => ("✕ ", theme::RUBY, TOOL_FAILED),
             };
             let time = duration_ms.filter(|_| waiting.is_none()).map(spent).unwrap_or_default();
-            let width = inner.saturating_sub(INDENT);
             let call = Call { glyph, colour, name: tool, hint: summary, said, time: &time };
-            let mut rows = vec![call.row(if place.joined { TRAIL_ON } else { TRAIL_END }, width)];
-            if *expanded && width > 0 {
+            let (row, whole) = call.drawn(if place.joined { TRAIL_ON } else { TRAIL_END }, width);
+            let mut rows = vec![row];
+            // What the row could not say: what every call it stands for acted on, or the one that did not fit in it.
+            let more = *times > 1 || !whole || detail.strip_prefix(ARGUMENT).is_some_and(|acted_on| acted_on != summary);
+            if more && !detail.is_empty() && width > 0 {
                 // Under the name, on the trail's line while it goes on.
-                let detail = if detail.is_empty() { "Sin detalle registrado." } else { detail };
                 let line = Span::styled(if place.joined { TRAIL_PAST } else { TRAIL_OVER }, base().fg(theme::FAINT));
                 rows.extend(last::wrap(detail, width.saturating_sub(4).max(1)).into_iter().map(|text| Line::from(vec![margin(), Span::styled(" ".repeat(INDENT), base()), line.clone(), Span::styled("  ", base()), Span::styled(text, muted)])));
             }
@@ -1928,6 +2114,17 @@ struct Noted {
     /// The buttons of every open selector.
     spots: Vec<Spot>,
     newest: Newest,
+    /// The summary of every activity, the newest first.
+    activity: Vec<Shown>,
+}
+
+/// Where the summary of an activity is in the drawn conversation, and which entries are its calls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Shown {
+    /// How many rows above the newest one its summary is.
+    up: usize,
+    first: usize,
+    last: usize,
 }
 
 /// `window`, which also notes in `noted` where it drew what a click or a frame looks for.
@@ -1944,18 +2141,32 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, mut noted: Option<
     laid.begin();
     // Whether the walk reached the oldest entry: then every entry of the log was asked for.
     let mut whole = true;
+    // The activity the walk is inside of, and whether the user said anything after the entry it is at.
+    let mut run: Option<Run> = None;
+    let mut answered = false;
     for (index, entry) in log.entries.iter().enumerate().rev() {
+        let fold = match entry {
+            Entry::Tool { expanded: true, .. } => Fold::Open,
+            // Still a question: nothing of the user's came after it, and the card it opened (if one did) still waits.
+            Entry::Tool { waiting: Some(_), .. } if !answered && open_card.is_none_or(|card| card < index || matches!(log.card, Card::Ask | Card::Keys)) => Fold::Pending,
+            Entry::Tool { .. } => Fold::Hidden,
+            _ => Fold::Open,
+        };
         let place = Place {
             resend: log.resend && Some(index) == newest_error,
-            joined: matches!((entry, newer), (Entry::Tool { .. }, Some(Entry::Tool { .. }))),
+            joined: fold == Fold::Open && matches!((entry, newer), (Entry::Tool { .. }, Some(Entry::Tool { .. }))),
             card: if Some(index) == open_card { log.card } else { Card::Closed },
             draft: log.draft.is_some() && index + 1 == log.entries.len() && matches!(entry, Entry::Aether { is_final: false, .. }),
+            fold,
         };
         let mut hits = Vec::new();
-        let mut lines = laid.lines(entry, width, place, &mut hits);
+        let mut lines = if fold == Fold::Hidden { Vec::new() } else { laid.lines(entry, width, place, &mut hits) };
         let previous = index.checked_sub(1).and_then(|i| log.entries.get(i));
+        // What stands above the answer and could be read as part of it: an open trail, or a step said on the way (right
+        // above it, or above the activity that followed). Under a closed activity alone the answer's own mark is enough.
+        let stepped = || matches!(log.entries.iter().take(index).rev().find(|e| !matches!(e, Entry::Tool { .. })), Some(Entry::Aether { is_final: false, .. }));
         if width >= 13 && matches!(entry, Entry::Aether { is_final: true, .. })
-            && matches!(previous, Some(Entry::Tool { .. } | Entry::Aether { is_final: false, .. }))
+            && (matches!(previous, Some(Entry::Tool { expanded: true, .. })) || stepped())
         {
             // Separate the synthesis from its activity trail without dropping any intermediate evidence.
             if let Some(first) = lines.first_mut().filter(|l| l.spans.len() > 1) {
@@ -1964,16 +2175,39 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, mut noted: Option<
             let label = Line::from(vec![margin(), Span::styled("✧ Respuesta", base().fg(LAVENDER).add_modifier(Modifier::BOLD))]);
             lines.splice(0..0, [label, Line::default()]);
         }
-        if newer.is_some_and(|n| !matches!(n, Entry::Tool { .. } | Entry::Options { .. })) {
+        // A blank row under every entry but the calls inside one activity and the entry an answer's options hug.
+        if newer.is_some_and(|n| !matches!((entry, n), (Entry::Tool { .. }, Entry::Tool { .. }) | (_, Entry::Options { .. }))) {
             lines.push(Line::default());
         }
+        let mut summary = None;
+        if let Entry::Tool { tool, ok, duration_ms, expanded, times, .. } = entry {
+            let run = run.get_or_insert(Run { last: index, open: *expanded, steps: 0, failed: 0, spent: None, topics: Vec::new() });
+            // A call that still waits for the user says so on its own row: the summary is of what was done.
+            if fold != Fold::Pending {
+                run.steps += *times;
+                run.failed += u32::from(!*ok);
+                run.spent = match (run.spent, *duration_ms) { (Some(a), Some(b)) => Some(a + b), (a, b) => a.or(b) };
+                run.topics.push(topic(tool));
+            }
+        }
+        // The oldest call of the activity: its summary heads it.
+        if matches!(entry, Entry::Tool { .. }) && !matches!(previous, Some(Entry::Tool { .. })) {
+            if let Some(run) = run.take().filter(|run| run.steps > 0) {
+                lines.insert(0, run.line(width.saturating_sub(2 * MARGIN).max(1).saturating_sub(INDENT)));
+                summary = Some(run.last);
+            }
+        }
+        answered |= matches!(entry, Entry::User(_));
         if let Some(noted) = noted.as_deref_mut() {
+            if let Some(last) = summary {
+                noted.activity.push(Shown { up: out.len() + lines.len() - 1, first: index, last });
+            }
             // Counted from the newest row: the last of these rows is `out.len()` rows above it. (Only a card and an
             // answer's options have buttons, and neither gets the «Respuesta» rows above.)
             let below = out.len() + lines.len();
             let card = matches!(entry, Entry::Confirm { .. });
-            noted.spots.extend(hits.iter().map(|hit| Spot { up: below - 1 - hit.row, x: hit.x, width: hit.width, button: hit.button, card }));
-            let block = Some(Block { up: below - 1, rows: lines.len() });
+            noted.spots.extend(hits.iter().map(|hit| Spot { up: below.saturating_sub(1 + hit.row), x: hit.x, width: hit.width, button: hit.button, card }));
+            let block = Some(Block { up: below.saturating_sub(1), rows: lines.len() });
             if Some(index) == open_card { noted.newest.card = block; }
             if Some(index) == newest_done { noted.newest.done = block; }
             if let (true, Entry::Aether { text, .. }) = (Some(index) == newest_answer, entry) {
@@ -2123,6 +2357,25 @@ fn tool_line(tool: &str, summary: &str, frame: usize, width: usize) -> Line<'sta
     let one_line = |text: &str| last::sanitize(text).replace('\n', " ").trim().to_owned();
     let (glyph, name, hint) = (format!("{} ", spinner(frame + 1)), one_line(tool), one_line(summary));
     Call { glyph: &glyph, colour: theme::CYAN, name: &name, hint: &hint, said: "", time: "" }.row(TRAIL_END, width.saturating_sub(2 * MARGIN + INDENT))
+}
+
+/// The row of the tool the running turn uses now while its activity is closed: under the summary, a spinner, what the
+/// tool is about in the user's words (`topic`; its name when it has none there) and what it acts on. One row that
+/// changes in place, so a turn of many calls reads as progress and not as a list.
+fn step_line(tool: &str, summary: &str, frame: usize, width: usize) -> Line<'static> {
+    let one_line = |text: &str| last::sanitize(text).replace('\n', " ").trim().to_owned();
+    let (name, hint) = (one_line(tool), one_line(summary));
+    let room = width.saturating_sub(2 * MARGIN + INDENT + 2);
+    let about = tool_cell_clip(topic(&name).unwrap_or(&name), room);
+    let left = room.saturating_sub(cells(&about) + 3);
+    let mut spans = vec![
+        margin(), Span::styled(" ".repeat(INDENT), base()),
+        Span::styled(format!("{} ", spinner(frame + 1)), base().fg(theme::CYAN)), Span::styled(about, base().fg(theme::NEUTRAL)),
+    ];
+    if !hint.is_empty() && left >= HINT_MIN.min(cells(&hint)) {
+        spans.extend([Span::styled(" · ", base().fg(theme::FAINT)), Span::styled(tool_cell_clip(&hint, left), base().fg(MUTED))]);
+    }
+    Line::from(spans)
 }
 
 /// The live row of a running `!` line (S14): a spinner, «ejecutando `!<línea>`», then, while they fit, its seconds and
@@ -2293,8 +2546,12 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
     // blank row above them when there is room, so what AETHER is doing and what waits stay in view wherever the
     // conversation is scrolled. Every one of those rows is out of the conversation's view (`set_view`).
     let activity = panel.activity().filter(|_| room_for_live);
-    // The tool in use, right above the live row (S14).
-    let tool = activity.and_then(|activity| panel.using().map(|(tool, summary)| tool_line(tool, summary, activity.frame, width)));
+    // The tool in use, right above the live row (S14): the last row of an open trail, or one quiet row that says what
+    // the turn is at.
+    let trail_open = panel.log().trail_open();
+    let tool = activity.and_then(|activity| panel.using().map(|(tool, summary)| {
+        if trail_open { tool_line(tool, summary, activity.frame, width) } else { step_line(tool, summary, activity.frame, width) }
+    }));
     let live = activity.map(|activity| activity_line(&activity, width)).or_else(|| panel.waiting().filter(|_| room_for_live).map(|waiting| waiting_line(&waiting, width)));
     // A running `!` line (S14) has a live row of its own, above AETHER's, whether or not a turn runs.
     let shell = panel.shell_activity().filter(|_| room_for_live).map(|(line, frame, elapsed)| shell_line(line, frame, elapsed.as_secs(), width));
@@ -2306,9 +2563,12 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
     let tool: Vec<Line<'static>> = tool.into_iter().take(height - live.len() - shell.len()).collect();
     queue.truncate(height - live.len() - shell.len() - tool.len());
     let rows = tool.len() + shell.len() + live.len() + queue.len();
+    // The tool in use hangs under the summary of its activity. Before the first call of one ends there is no summary
+    // yet: a blank row sets it apart from what came before, where that summary will be.
+    let apart = !tool.is_empty() && !trail_open && !panel.log().ends_in_tool() && panel.scroll_offset() == 0 && height >= rows + 4;
     let reserved = match rows {
         0 => 0,
-        rows if height >= rows + 3 => rows + 1,
+        rows if height >= rows + 3 => rows + 1 + usize::from(apart),
         rows => rows,
     };
     let talk = height.saturating_sub(reserved);
@@ -2317,10 +2577,11 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
     // With the newest row in view the tool in course closes the trail, right under it and over the blank row: the place
     // where its finished row will stay (chat-design-proposals, proposal 6). Scrolled up, it is with the live rows.
     let (trail, tool) = if reserved > rows && panel.scroll_offset() == 0 { (tool, Vec::new()) } else { (Vec::new(), tool) };
-    if !trail.is_empty() && panel.log().ends_in_tool() { extend_trail(&mut lines); }
+    if !trail.is_empty() && trail_open { extend_trail(&mut lines); }
     // What is painted over the rows of this frame alone. They end `scroll_offset` rows above the newest one.
     let (shown, below) = (lines.len(), panel.scroll_offset());
     let seen = |up: usize| (below + shown).checked_sub(up + 1).filter(|row| *row < shown);
+    if let Some(row) = panel.focused_activity().and_then(|activity| seen(activity.up)) { focus_activity(&mut lines[row], width); }
     let newest = panel.newest();
     if let Some(row) = newest.code.and_then(seen) { remind_copy(&mut lines[row]); }
     for (arrival, at) in panel.arriving() {
@@ -2345,6 +2606,9 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
         }
     }
     if !tail.is_empty() || !trail.is_empty() {
+        if apart && !lines.is_empty() {
+            lines.push(Line::default());
+        }
         lines.extend(trail);
         if reserved > rows && !lines.is_empty() {
             lines.push(Line::default());

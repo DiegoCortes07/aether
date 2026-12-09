@@ -80,6 +80,7 @@ fn working(state: &'static str) -> Panel {
     for event in [
         AetherEvent::Tool { tool: "agent_status".into(), ok: true, summary: String::new() },
         AetherEvent::Tool { tool: "session_read".into(), ok: true, summary: String::new() },
+        AetherEvent::ToolStart { tool: "git_status".into(), summary: "C:/work/agent-radar".into() },
         AetherEvent::State { state },
     ] {
         tx.send(event).unwrap();
@@ -234,7 +235,46 @@ fn tool_detail() -> Panel {
     tx.send(crate::aether::ConsoleMessage::Diff("@@ -8,2 +8,2 @@\n contexto\n-anterior\n+nuevo".into())).unwrap();
     tx.send(crate::aether::ConsoleMessage::Check { header: "cargo check · cwd: C:/demo · salida: 0 · 82 ms".into(), body: "Finished dev profile".into(), truncated: false }).unwrap();
     panel.poll();
-    panel.toggle_tool_detail();
+    panel.toggle_activity();
+    panel.with_memory_state("available")
+}
+
+/// A turn of many routine calls, one of them failed, folded into the row of its activity (2026-12-09, «rediseñar el
+/// árbol de herramientas del turno»); with `asks`, a turn that stopped at a question nobody has answered yet.
+fn activity(asks: bool) -> Panel {
+    let turn = |text: &str| AetherTurn { id: 0, ts: 0, role: "user".into(), text: text.into() };
+    let (_, plain) = channel();
+    let (tx, rx) = crate::aether::console_queue::channel();
+    let mut panel = Panel::new(Arc::new(Sample), plain).seeded(&[turn(if asks { "lanza un agente que arregle el test que falla" } else { "¿cómo va la misión del chat?" })]);
+    panel.set_console_events(rx);
+    let mut at = std::time::Instant::now();
+    let mut send = |event: AetherEvent, after_ms: u64, argument: Option<&str>| {
+        at += std::time::Duration::from_millis(after_ms);
+        tx.send(crate::aether::ConsoleMessage::Event(crate::aether::ConsoleEvent { event, emitted_at: at, argument: argument.map(str::to_owned), duration_ms: None })).unwrap();
+    };
+    let calls: &[(&str, bool, u64, Option<&str>)] = if asks {
+        &[("list_projects", true, 6, None), ("recommend_agent", true, 31, Some("arregla el test que falla"))]
+    } else {
+        &[
+            ("agent_tree", true, 12, None), ("session_read", true, 9, Some("s1")), ("session_read", true, 14, Some("s2")), ("session_read", true, 11, Some("s3")),
+            ("session_read", true, 14, Some("s4")), ("mcp_list", true, 0, None), ("git_status", true, 2_300, Some("C:/work/aether")), ("git", true, 22, Some("log --oneline -5")),
+            ("git", true, 19, Some("diff --stat main")), ("mission_status", true, 9, Some("mejorar-chat")), ("verification_status", true, 4, None),
+            ("terminal_agents", true, 3, None), ("read_file", false, 1, Some("docs/plan.md")),
+        ]
+    };
+    for (tool, ok, took, argument) in calls {
+        send(AetherEvent::ToolStart { tool: (*tool).into(), summary: String::new() }, 0, None);
+        send(AetherEvent::Tool { tool: (*tool).into(), ok: *ok, summary: String::new() }, *took, *argument);
+    }
+    if asks {
+        send(AetherEvent::ToolStart { tool: "dispatch_mission".into(), summary: "C:/work/aether".into() }, 0, None);
+        send(AetherEvent::ToolWaiting { tool: "dispatch_mission".into(), summary: "esperando confirmación".into() }, 40, None);
+        send(AetherEvent::Confirm { title: "Iniciar agente".into(), what: "Claude Code en C:/work/aether: «arregla el test que falla»".into(), danger: vec![], parts: vec![], question: String::new(), expires_at: crate::collector::now_ms() + 120_000 }, 0, None);
+    } else {
+        send(AetherEvent::Say { text: "La misión **mejorar-chat** sigue en curso. El agente ya rediseñó el árbol de herramientas y ahora corre la verificación.\n\n- Rama `aether/mejorar-chat`: 3 commits, sin conflictos\n- Falta la verificación completa, unos 5 min".into(), is_final: true }, 0, None);
+    }
+    panel.poll();
+    std::mem::forget(tx);
     panel.with_memory_state("available")
 }
 
@@ -284,13 +324,13 @@ fn scene(w: u16, h: u16, state: &State, with_data: bool) -> String {
 }
 
 fn scene_with(w: u16, h: u16, state: &State, with_data: bool, panel: Panel) -> String {
-    scene_of(w, h, state, with_data, panel, |_| {})
+    scene_of(w, h, state, with_data, &panel, |_| {})
 }
 
 /// A scene of the detail windows: session `select` of the sample fleet selected in the radar, then `wins` applied the
 /// way the keys or a click would, at the size the frame is drawn with.
 fn detail_scene(w: u16, h: u16, state: &State, select: &str, wins: &[Win]) -> String {
-    scene_of(w, h, state, true, chat(), |board| {
+    scene_of(w, h, state, true, &chat(), |board| {
         if let Some(line) = board.ids.iter().position(|id| id == select) {
             board.act(&Action::Pick { line, fold: false }, NOW);
         }
@@ -300,7 +340,7 @@ fn detail_scene(w: u16, h: u16, state: &State, select: &str, wins: &[Win]) -> St
     })
 }
 
-fn scene_of(w: u16, h: u16, state: &State, with_data: bool, panel: Panel, prepare: impl FnOnce(&mut Board)) -> String {
+fn scene_of(w: u16, h: u16, state: &State, with_data: bool, panel: &Panel, prepare: impl FnOnce(&mut Board)) -> String {
     let mut board = Board::default();
     let balance = crate::deepseek_balance::Report::Ok { available: true, currency: "USD".into(), total: 8.42, granted: 0.0, topped_up: 8.42, updated_ms: NOW };
     let hud = with_data.then(|| hud_model("Observador conectado", &usage(), None, NOW).with_balance(Some(&balance)));
@@ -309,8 +349,16 @@ fn scene_of(w: u16, h: u16, state: &State, with_data: bool, panel: Panel, prepar
     }
     prepare(&mut board);
     let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
-    terminal.draw(|f| render_board_chat(f, state, hud.as_ref(), board.content(), &Picker::default(), with_data.then_some(&panel))).unwrap();
+    terminal.draw(|f| render_board_chat(f, state, hud.as_ref(), board.content(), &Picker::default(), with_data.then_some(panel))).unwrap();
     html(terminal.backend().buffer())
+}
+
+/// The turn of `activity` opened the way the key opens it: drawn folded first, so the panel knows its view, then Ctrl+O.
+fn activity_opened(w: u16, h: u16, state: &State) -> String {
+    let mut panel = activity(false);
+    scene_of(w, h, state, true, &panel, |_| {});
+    panel.toggle_activity();
+    scene_of(w, h, state, true, &panel, |_| {})
 }
 
 /// The Bandeja (bandeja S1) open over the sample board, `moves` times `j` from its first item: the fleet's permission
@@ -555,6 +603,12 @@ fn write_the_preview_page() {
         ("140×44 · Bandeja · permiso de Claude Code con respuestas (1 · 3)", inbox_answer_scene(false)),
         ("140×44 · Bandeja · permiso respondido", inbox_answer_scene(true)),
         ("88×30 · Bandeja a pantalla completa", inbox_scene(88, 30, 0, false)),
+        // The activity of a turn (2026-12-09): one row, the same turn opened with Ctrl+O, a call that waits, and narrow.
+        ("140×44 · actividad del turno plegada", scene_with(140, 44, &typing, true, activity(false))),
+        ("140×44 · actividad del turno abierta (Ctrl+O)", activity_opened(140, 44, &typing)),
+        ("140×44 · actividad · una llamada espera confirmación", scene_with(140, 44, &typing, true, activity(true))),
+        ("84×44 · actividad del turno plegada", scene_with(84, 44, &typing, true, activity(false))),
+        ("84×44 · actividad del turno abierta (Ctrl+O)", activity_opened(84, 44, &typing)),
         ("140×44 · detalle de herramienta", scene_with(140, 44, &typing, true, tool_detail())),
         ("80×24 · detalle de herramienta", scene_with(80, 24, &typing, true, tool_detail())),
         ("140×44 · Riel · navegación (/interfaz riel)", rail(|| scene(140, 44, &State::default(), true))),

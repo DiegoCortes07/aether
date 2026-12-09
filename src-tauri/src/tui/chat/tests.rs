@@ -194,6 +194,7 @@ fn text_is_sanitized_whatever_its_origin() {
     log.apply(&say("a\x1b]0;titulo\x07b\x00c", true));
     log.push(Entry::User("x\x1b[2Jy\r".into()));
     log.apply(&AetherEvent::Tool { tool: "t\x1b[1mool".into(), ok: true, summary: String::new() });
+    log.toggle_newest_activity();
     let all = plain(&rows(&log, 60, 20)).join("\n");
     assert!(all.contains("rojo ok") && all.contains("abc") && all.contains("xy") && all.contains("tool"), "{all}");
     assert!(!all.chars().any(|c| c == '\x1b' || c == '\x07' || c == '\0' || c == '\r'), "{all:?}");
@@ -268,12 +269,16 @@ fn intermediate_steps_are_dim_and_a_tool_is_a_quiet_chip_behind_its_state_that_o
     assert_eq!(plain(&lines)[0], " ✧ pensando en voz alta");
     let words = lines[0].spans.iter().find(|s| s.content.contains("pensando")).unwrap();
     assert_eq!(words.style.fg, Some(MUTED));
+    // Its calls are one quiet row until the user opens them.
+    assert_eq!(plain(&lines)[1..], ["", " ▸ 2 pasos · sesiones y archivos · 1 falló"]);
+    log.toggle_newest_activity();
+    let lines = rows(&log, 60, 10).split_off(2);
     // tui-constelacion S6: a tool is a quiet chip, its name in neutral text on the pill colour; chat-design-proposals,
     // proposal 6, puts its state before it and joins the calls of a row. One that went well says nothing more; a failed
     // one says «falló» in ruby at the right. The event carries no duration.
     let text = plain(&lines);
-    assert_eq!(text[1..], ["   ├ ✓  session_list ".to_owned(), format!("   ╰ ✕  read_file {}falló", " ".repeat(36))], "tools hug the entry before them");
-    assert!(!text.iter().any(|l| l.contains('⚙') || l.contains('·') || l.contains("OK") || l.contains(" ok") || l.contains("ERROR")), "{text:?}");
+    assert_eq!(text, [" ▾ 2 pasos · 1 falló".to_owned(), "   ├ ✓  session_list ".to_owned(), format!("   ╰ ✕  read_file {}falló", " ".repeat(36))]);
+    assert!(!text[1..].iter().any(|l| l.contains('⚙') || l.contains('·') || l.contains("OK") || l.contains(" ok") || l.contains("ERROR")), "{text:?}");
     for (row, join, glyph, colour, name) in [(1, "├ ", "✓ ", theme::EMERALD, " session_list "), (2, "╰ ", "✕ ", theme::RUBY, " read_file ")] {
         let spans = &lines[row].spans;
         assert_eq!((spans[2].content.as_ref(), spans[2].style.fg), (join, Some(theme::FAINT)), "a fine line joins them");
@@ -298,6 +303,7 @@ fn the_trail_of_a_turn_lines_up_its_arguments_and_its_times() {
     log.complete_tool("cargo_test", false, Some("--lib tui::chat"), Some(42_318));
     log.complete_tool("build", true, Some("release"), Some(65_900));
     log.apply(&say("Listo.", true));
+    log.toggle_newest_activity();
     let lines = rows(&log, 74, 40);
     let text = plain(&lines);
     let trail: Vec<&String> = text.iter().filter(|row| row.starts_with("   ├") || row.starts_with("   ╰")).collect();
@@ -308,7 +314,7 @@ fn the_trail_of_a_turn_lines_up_its_arguments_and_its_times() {
     ]);
     // On a wide screen the times do not drift away from their calls.
     let wide = plain(&rows(&log, 200, 40));
-    assert!(wide.iter().filter(|row| row.contains(" ms") || row.contains(" s")).all(|row| cells(row) == 1 + INDENT + READ_MAX), "{wide:#?}");
+    assert!(wide.iter().filter(|row| row.starts_with("   ├") || row.starts_with("   ╰")).all(|row| cells(row) == 1 + INDENT + READ_MAX), "{wide:#?}");
     // The time of a failed call is quiet; the failure is not.
     let failed = lines.iter().find(|line| plain(&[(*line).clone()])[0].contains("cargo_test")).unwrap();
     let style = |needle: &str| failed.spans.iter().find(|s| s.content == needle).unwrap_or_else(|| panic!("{needle}: {failed:?}")).style.fg;
@@ -320,7 +326,8 @@ fn the_trail_of_a_turn_lines_up_its_arguments_and_its_times() {
 fn a_narrow_trail_gives_up_the_argument_then_the_line_and_never_the_name_nor_the_failure() {
     let mut log = Log::default();
     log.complete_tool("cargo_test", false, Some("--lib tui::chat::tests"), Some(42_318));
-    let row = |width| plain(&rows(&log, width, 5)).remove(0);
+    log.toggle_newest_activity();
+    let row = |width| plain(&rows(&log, width, 40)).remove(1);
     for width in 15..90 {
         let row = row(width);
         assert!(cells(&row) < width && row.contains("falló"), "{width}: {row:?}");
@@ -338,12 +345,119 @@ fn a_narrow_trail_gives_up_the_argument_then_the_line_and_never_the_name_nor_the
 fn an_open_detail_hangs_from_the_line_of_its_trail() {
     let mut log = Log::default();
     log.complete_tool("read_file", true, Some("src/a.rs"), Some(5));
-    log.toggle_tool_detail();
-    assert_eq!(plain(&rows(&log, 60, 9))[1], "       Argumento: src/a.rs");
-    log.apply(&AetherEvent::ToolWaiting { tool: "dispatch_mission".into(), summary: "esperando confirmación".into() });
-    log.toggle_tool_detail();
+    log.complete_tool("read_file", true, Some("src/b.rs"), Some(5));
+    log.toggle_newest_activity();
+    // A row that stands for two calls says what each acted on; one call whose row says it all adds nothing.
+    assert_eq!(plain(&rows(&log, 60, 9))[1..], ["   ╰ ✓  read_file ×2      src/b.rs                    10 ms", "       Argumento: src/a.rs · src/b.rs"]);
+    log.complete_tool("git_status", true, Some("C:/proj"), Some(5));
+    // A call that follows is of the same activity, open like it, and the line of the trail goes on under the detail.
     let text = plain(&rows(&log, 60, 9));
-    assert!(text[0].starts_with("   ├ ✓ ") && text[1].starts_with("   ╰ ◆ "), "{text:?}");
+    assert_eq!(text.len(), 4, "{text:?}");
+    assert!(text[0].starts_with(" ▾ 3 pasos · 15 ms") && text[1].starts_with("   ├ ✓ ") && text[2] == "   │   Argumento: src/a.rs · src/b.rs" && text[3].starts_with("   ╰ ✓  git_status "), "{text:?}");
+    // Too narrow for what it acted on: the detail says it whole.
+    let narrow = plain(&rows(&log, 26, 9));
+    assert!(narrow.iter().any(|row| row.contains("Argumento: C:/proj")), "{narrow:?}");
+}
+
+/// 2026-12-09, «rediseñar el árbol de herramientas del turno»: the calls of a turn are one row in the user's words,
+/// with no name of a tool and no time; the answer follows it under its own mark.
+#[test]
+fn the_calls_of_a_turn_are_one_quiet_row_that_names_no_tool_and_no_time() {
+    let mut log = Log::default();
+    log.push(Entry::User("¿cómo va la misión?".into()));
+    for (tool, ok, ms) in [("agent_tree", true, 12), ("session_read", true, 9), ("session_read", true, 9), ("mcp_list", true, 0), ("git_status", true, 2_300),
+        ("git", true, 20), ("mission_status", true, 9), ("verification_status", true, 4), ("terminal_agents", true, 3), ("read_file", false, 1)] {
+        log.complete_tool(tool, ok, Some("algo"), Some(ms));
+    }
+    log.apply(&say("Sigue en curso.", true));
+    let lines = rows(&log, 80, 20);
+    let text = plain(&lines);
+    assert_eq!(text[1..], ["", " ▸ 10 pasos · agentes, sesiones, MCP y más · 1 falló", "", " ✧ Sigue en curso."], "{text:#?}");
+    let all = text.join("\n");
+    for hidden in ["agent_tree", "session_read", "mcp_list", "git_status", "mission_status", "terminal_agents", "read_file", " ms", " s ", "×", "Respuesta"] {
+        assert!(!all.contains(hidden), "{hidden}: {all}");
+    }
+    // Quiet: muted words, a faint separator and a failure that is said, not shouted. Nothing bold.
+    let summary = &lines[2].spans;
+    assert_eq!(summary.iter().map(|s| s.content.as_ref()).collect::<Vec<_>>(), [" ", "▸ ", "10 pasos", " · ", "agentes, sesiones, MCP y más", " · ", "1 falló"]);
+    assert_eq!([summary[1].style.fg, summary[2].style.fg, summary[3].style.fg, summary[4].style.fg], [Some(MUTED), Some(MUTED), Some(theme::FAINT), Some(MUTED)]);
+    assert!(summary[6].style.fg == Some(theme::RUBY) && summary.iter().all(|s| !s.style.add_modifier.contains(Modifier::BOLD) && s.style.bg == Some(NIGHT)), "{summary:?}");
+    // Every call is still in the log, as it was: folding is only how it is drawn.
+    assert_eq!(log.entries().filter(|e| matches!(e, Entry::Tool { .. })).count(), 9);
+    // Opened, it says how many, how many failed and the time of all of them, over every call with its own.
+    assert!(log.toggle_newest_activity());
+    let open = plain(&rows(&log, 80, 30));
+    assert_eq!(open[2], " ▾ 10 pasos · 1 falló · 2,3 s");
+    assert!(open[3].starts_with("   ├ ✓  agent_tree ") && open[3].ends_with(" 12 ms"), "{open:#?}");
+    assert!(open.iter().any(|row| row.starts_with("   ├ ✓  session_read ×2 ") && row.ends_with(" 18 ms")), "{open:#?}");
+    assert!(open.iter().any(|row| row.starts_with("   ╰ ✕  read_file ") && row.ends_with("falló · 1 ms")), "{open:#?}");
+    // An open trail stands apart from the answer under it.
+    assert!(open.contains(&" ✧ Respuesta".to_owned()), "{open:#?}");
+    assert!(log.toggle_newest_activity());
+    assert_eq!(plain(&rows(&log, 80, 20)), text, "closed again, it is as it was");
+}
+
+#[test]
+fn the_summary_of_an_activity_names_subjects_in_the_order_they_came_up() {
+    let summary = |tools: &[&str]| {
+        let mut log = Log::default();
+        for tool in tools { log.complete_tool(tool, true, None, None); }
+        plain(&rows(&log, 90, 5)).remove(0)
+    };
+    assert_eq!(summary(&["git_status"]), " ▸ 1 paso · git");
+    assert_eq!(summary(&["git", "git_status", "session_read"]), " ▸ 3 pasos · git y sesiones");
+    assert_eq!(summary(&["memory_search", "mcp_call", "worktrees_status"]), " ▸ 3 pasos · memoria, MCP y worktrees");
+    assert_eq!(summary(&["read_file", "git", "agent_tree", "mission_status"]), " ▸ 4 pasos · archivos, git, agentes y más");
+    // A tool with no name here is counted, never named.
+    assert_eq!(summary(&["herramienta_nueva"]), " ▸ 1 paso");
+    assert_eq!(summary(&["git", "herramienta_nueva"]), " ▸ 2 pasos · git y más");
+}
+
+#[test]
+fn a_narrow_summary_gives_up_its_subjects_and_never_its_count_nor_its_failures() {
+    let mut log = Log::default();
+    for (tool, ok) in [("agent_tree", true), ("session_read", true), ("git_status", true), ("read_file", false), ("read_file", false)] {
+        log.complete_tool(tool, ok, Some("algo"), Some(1_200));
+    }
+    for width in 8..90 {
+        for open in [false, true] {
+            let all = plain(&rows(&log, width, usize::MAX));
+            assert!(cells(&all[0]) < width, "{width}: {all:?}");
+            assert!(width < 24 || all[0].contains("5 pasos") && all[0].contains("2 fallaron"), "{width}: {all:?}");
+            assert_eq!(all[0].starts_with(" ▾ "), open, "{width}: {all:?}");
+            log.toggle_newest_activity();
+        }
+    }
+    assert_eq!(plain(&rows(&log, 60, 5)), [" ▸ 5 pasos · agentes, sesiones, git y más · 2 fallaron"]);
+    assert_eq!(plain(&rows(&log, 40, 5)), [" ▸ 5 pasos · 2 fallaron"]);
+}
+
+#[test]
+fn a_call_that_waits_for_an_answer_is_never_folded_away_until_it_is_answered() {
+    let mut log = Log::default();
+    log.push(Entry::User("lanza un agente".into()));
+    log.complete_tool("list_projects", true, None, Some(3));
+    log.wait_tool("dispatch_mission", "esperando confirmación", Some("C:/proj"));
+    log.apply(&card_with_parts(&[], "¿lo hago?"));
+    let pending = " ◆ Esperando confirmación · dispatch_mission C:/proj";
+    let text = plain(&rows(&log, 70, 30));
+    // The summary is of what was done; the call that waits says so on its own row, above its card.
+    assert_eq!(text[2..4], [" ▸ 1 paso · proyectos", pending], "{text:#?}");
+    for card in [Card::Ask, Card::Keys] {
+        log.set_card(card);
+        assert!(plain(&rows(&log, 70, 30)).contains(&pending.to_owned()), "{card:?}");
+    }
+    // The question expired, or the user answered: it is one more step of the activity.
+    log.set_card(Card::Expired);
+    let text = plain(&rows(&log, 70, 30));
+    assert!(text[2] == " ▸ 2 pasos · proyectos y misiones" && !text.contains(&pending.to_owned()), "{text:#?}");
+    log.set_card(Card::Keys);
+    log.push(Entry::User("sí".into()));
+    assert!(!plain(&rows(&log, 70, 30)).contains(&pending.to_owned()));
+    // Opened, the call is a row of the trail with what it waited for.
+    log.toggle_newest_activity();
+    let open = plain(&rows(&log, 70, 30));
+    assert!(open.iter().any(|row| row.starts_with("   ╰ ◆  dispatch_mission ") && row.ends_with("esperando confirmación")), "{open:#?}");
 }
 
 #[test]
@@ -351,7 +465,8 @@ fn a_tool_name_too_long_for_the_row_is_cut_and_a_failed_one_still_says_so() {
     for ok in [true, false] {
         let mut log = Log::default();
         log.apply(&AetherEvent::Tool { tool: "una herramienta con un nombre larguísimo de verdad".into(), ok, summary: String::new() });
-        let text = plain(&rows(&log, 30, 5));
+        log.toggle_newest_activity();
+        let text = plain(&rows(&log, 30, 5)).split_off(1);
         assert_eq!(text.len(), 1);
         assert!(text[0].starts_with(if ok { "   ✓  una herramienta" } else { "   ✕  una herram" }) && Line::from(text[0].as_str()).width() <= 29, "cut inside the right margin: {text:?}");
         assert_eq!(text[0].ends_with(" falló"), !ok, "{text:?}");
@@ -845,7 +960,7 @@ fn completed_answer_after_tool_activity_has_a_clear_synthesis_boundary() {
         let lines = rows(&log, width, 60);
         let text = plain(&lines).join("\n");
         assert!(text.contains("Respuesta"), "{text}");
-        assert!(text.contains("memory_search") && text.contains("memory_observation") && text.contains("Fuentes consultadas"));
+        assert!(text.contains("▸ 2 pasos · memoria") && !text.contains("memory_") && text.contains("Fuentes consultadas"), "{text}");
         let label = lines.iter().flat_map(|l| &l.spans).find(|s| s.content.contains("Respuesta")).unwrap();
         assert!(label.style.add_modifier.contains(Modifier::BOLD));
         assert!(lines.iter().all(|l| l.width() <= width));
@@ -1135,11 +1250,17 @@ fn a_tool_that_stopped_at_a_question_says_what_it_waits_for_and_never_that_it_fa
     log.apply(&AetherEvent::ToolWaiting { tool: "dispatch_mission".into(), summary: "esperando confirmación".into() });
     let lines = rows(&log, 60, 10);
     let text = plain(&lines);
-    assert_eq!(text, [format!("   ╰ ◆  dispatch_mission {}esperando confirmación", " ".repeat(12))]);
+    // It leads with what it waits for, in words; which call it is comes after, quietly.
+    assert_eq!(text, [" ◆ Esperando confirmación · dispatch_mission"]);
     assert!(!text[0].contains("falló") && !text[0].contains(" ok"), "{text:?}");
     // Amber, the colour of something pending: not the ruby of a failure nor the muted grey of a finished call.
-    let status = lines[0].spans.last().unwrap();
-    assert_eq!((status.content.as_ref(), status.style.fg, status.style.bg), ("esperando confirmación", Some(theme::AMBER), Some(NIGHT)));
+    let status = &lines[0].spans[2];
+    assert_eq!((status.content.as_ref(), status.style.fg, status.style.bg), ("Esperando confirmación", Some(theme::AMBER), Some(NIGHT)));
+    assert_eq!(lines[0].spans.last().map(|s| (s.content.as_ref(), s.style.fg)), Some(("dispatch_mission", Some(MUTED))));
+    for width in 6..60 {
+        let row = plain(&rows(&log, width, 3)).remove(0);
+        assert!(cells(&row) < width && (width < 28 || row.contains("Esperando confirmación")), "{width}: {row:?}");
+    }
 }
 
 #[test]
@@ -1265,7 +1386,7 @@ fn the_rows_kept_between_frames_are_the_rows_a_first_layout_draws() {
         Box::new(|log| { log.apply(&AetherEvent::SayDelta { text: "Está **ejecutando** ".into() }); }),
         Box::new(|log| { log.apply(&AetherEvent::SayDelta { text: "los tests con `cargo test`".into() }); }),
         Box::new(move |log| { log.apply(&tool(true)); }),
-        Box::new(|log| { log.toggle_tool_detail(); }),
+        Box::new(|log| { log.toggle_newest_activity(); }),
         Box::new(|log| { log.apply(&say("# Estado\nEstá **ejecutando** los tests:\n\n```rust\nlet n = 1;\n```\n\n- uno\n- dos", true)); }),
         Box::new(|log| { log.apply(&AetherEvent::Options { options: vec!["sí, sigue".into(), "no, para".into()] }); }),
         Box::new(|log| log.push(Entry::User("igual".into()))),
