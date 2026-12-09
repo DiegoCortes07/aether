@@ -193,7 +193,7 @@ real turn was never run for this task.
 
 ## Native tools (default transport)
 
-Native tools over the turn's MCP bridge are the default and sole transport for `claude`, `openai`, `agy`, `anthropic-api`, `openai-api`, `deepseek` and `local` (both when selected explicitly and when `auto` resolves to them; see [aether-native-tools.md](aether-native-tools.md)). There is no `/native` toggle; legacy saved state is ignored on startup. Every call still reaches `Aether::dispatch_call`, the only gate. Model and effort are the ones the envelope would use for that engine. There is no silent fallback to the JSON envelope: a native run that fails before its first tool call, or whose host never received `tools/list`, fails with a clear actionable error instead of retrying on the envelope.
+Native tools over the turn's MCP bridge are the default and sole transport for `claude`, `openai`, `agy`, `anthropic-api`, `openai-api`, `deepseek`, `local` and the compatible API rows (`openrouter`, `groq`, `kimi`, `zai`, `gemini`). The CLI engines and `deepseek` use it both when selected explicitly and when `auto` resolves to them; `local` and the compatible rows are explicit only, so `auto` never picks them (see [aether-native-tools.md](aether-native-tools.md)). There is no `/native` toggle; legacy saved state is ignored on startup. Every call still reaches `Aether::dispatch_call`, the only gate. Model and effort are the ones the envelope would use for that engine. There is no silent fallback to the JSON envelope: a native run that fails before its first tool call, or whose host never received `tools/list`, fails with a clear actionable error instead of retrying on the envelope.
 
 ### Claude Code (`assistant_claude_native.rs`)
 
