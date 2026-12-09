@@ -89,10 +89,23 @@ pub(super) fn from_text(text: &str) -> Option<String> {
     words(&clean(&unescaped(text), 400))
 }
 
+/// Use only leading prose. A path may contain spaces, so do not resume inside it.
+fn mission_prose(text: &str) -> Option<String> {
+    let safe = crate::assistant::clean(&unescaped(text), 480);
+    let prose = safe.split_whitespace().take_while(|w| !w.contains(['/', '\\']) && !w.contains("[redacted"))
+        .collect::<Vec<_>>().join(" ");
+    words(&prose)
+}
+
+pub(super) fn from_brief(brief: &crate::persistence::MissionBrief) -> Option<String> {
+    let objective = brief.objective.trim();
+    (!objective.starts_with(crate::aether::agents::HANDOFF_TASK)).then(|| mission_prose(objective)).flatten()
+        .or_else(|| from_slug(&brief.slug))
+}
+
 /// The nickname a mission slug (kebab case) gives.
-#[allow(dead_code)] // follow-up: the board has no mission brief to name a nickname from yet
 pub(super) fn from_slug(slug: &str) -> Option<String> {
-    words(&clean(slug, 400))
+    mission_prose(slug)
 }
 
 /// `nick`, or `nick·2`, `nick·3`… the first not in `taken` (the nicknames of the other sessions of the same project and

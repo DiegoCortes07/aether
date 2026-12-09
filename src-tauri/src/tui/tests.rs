@@ -1387,6 +1387,48 @@ mod board_tests {
         all
     }
 
+    #[test]
+    fn handoff_nicknames_follow_the_recorded_objective_then_slug() {
+        use crate::persistence::{Memory, MissionBrief};
+        use std::sync::Arc;
+        struct Missions(Arc<Memory>);
+        impl chat::Engine for Missions {
+            fn say(&self, _: &str, _: Option<&str>) -> Result<(), String> { unreachable!() }
+            fn cancel(&self) {}
+            fn live_memory(&self) -> Option<Arc<Memory>> { Some(self.0.clone()) }
+        }
+        let memory = Arc::new(Memory::open_in_memory().unwrap());
+        let (_, rx) = std::sync::mpsc::channel();
+        let panel = Panel::new(Arc::new(Missions(memory.clone())), rx);
+        let mut board = Board::default();
+        let prompts = [
+            ("a", r"Lee primero el handoff: C:\private\handoffs\abc123.md"),
+            ("b", "Lee primero el handoff: /private/handoffs/def456.md"),
+            ("c", "Ordenar panel"),
+            ("d", "Lee primero el handoff: /private/handoffs/123456.md"),
+        ];
+        let events = prompts.iter().map(|(id, text)| prompted(id, "/repo", NOW, Some(text))).collect();
+        board.sync(Some(feed(events, 1, Coverage::Live)), NOW);
+        let fallback = board.rows.iter().find(|r| r.id == "d").unwrap().nick.clone();
+        for (id, objective, slug) in [
+            ("abc123", "Pulir filtros /private/customer", "unused"),
+            ("def456", "", "reparar-chat"),
+        ] {
+            memory.mission_brief_save(&MissionBrief {
+                id: id.into(), created_ms: NOW, slug: slug.into(), branch: String::new(),
+                worktree: String::new(), objective: objective.into(), why: None,
+            }).unwrap();
+        }
+        assert!(board.sync_missions(Some(&panel), NOW), "new labels need a redraw even when project groups are unchanged");
+        let nick = |id: &str| board.rows.iter().find(|r| r.id == id).unwrap().nick.as_deref();
+        assert_eq!(nick("a"), Some("pulir filtros"));
+        assert_eq!(nick("b"), Some("reparar chat"));
+        assert_eq!(nick("c"), Some("ordenar panel"));
+        assert_eq!(nick("d"), fallback.as_deref());
+        assert_eq!(board.first_prompt("a"), Some(prompts[0].1));
+        assert!(!board.sync_missions(Some(&panel), NOW), "unchanged briefs keep the screen stable");
+    }
+
     /// panel-agentes-apodos S2, S4: the nickname is fixed by the first prompt with text and never changes after it.
     #[test]
     fn a_root_session_keeps_the_nickname_of_its_first_prompt_with_text() {

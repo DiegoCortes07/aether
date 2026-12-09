@@ -56,6 +56,13 @@ fn a_mission_slug_gives_its_first_two_parts() {
 }
 
 #[test]
+fn mission_labels_do_not_turn_paths_or_secrets_into_words() {
+    assert_eq!(mission_prose(r"Pulir C:\private customer\config").as_deref(), Some("pulir"));
+    assert_eq!(mission_prose("/private/customer/tests"), None);
+    assert_eq!(mission_prose(&format!("sk-{}", "x".repeat(20))), None);
+}
+
+#[test]
 fn a_repeated_nickname_gets_a_numeric_suffix() {
     assert_eq!(disambiguate("tests", &[]), "tests");
     assert_eq!(disambiguate("tests", &["docs"]), "tests");
