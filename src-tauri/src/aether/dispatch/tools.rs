@@ -1,5 +1,5 @@
 //! The dispatch tools AETHER's model can call: `recommend_agent` (read-only), `dispatch_mission` (one confirmation
-//! for worktree + agent + first instruction) and `mission_status` (read-only diff of each mission).
+//! for worktree + agent + first instruction) and `mission_status` (read-only mission history and current diff).
 //!
 //! A mission reuses what already exists: `worktree` for the isolated folder, the `term_spawn` gate and audit of
 //! `assistant::actions` for the agent (ConPTY host, Job Object, allowlist), `deliver_later` for the first
@@ -16,6 +16,8 @@ use crate::aether::{agents, record_turn, workspace, Aether, AetherEvent, Confirm
 use crate::assistant::actions::{launch, RawProposal};
 use crate::assistant::clean;
 use crate::terminal::protocol::LaunchOptions;
+
+mod history;
 
 /// Missions remembered by this run (settled ones go first).
 const MAX_KEPT: usize = 16;
@@ -916,22 +918,46 @@ impl Aether {
         });
     }
 
-    /// `mission_status`: every mission of this run (or the one named), newest first, with its diff read now. Read-only.
+    /// `mission_status`: missions of this run, newest first, each with a dated history and its diff read now. Read-only.
     pub(in crate::aether) fn mission_status(&self, call: &Call, budget: usize) -> ToolOutcome {
         const TOOL: &str = "mission_status";
         self.state("investigando");
         let wanted = call.text("mission");
         let missions: Vec<Mission> = self.missions.lock().unwrap().iter().rev()
             .filter(|m| wanted.is_empty() || m.request.id == wanted || m.request.plan.slug == wanted).take(5).cloned().collect();
+        if missions.is_empty() && !wanted.is_empty() {
+            // A retained brief is enough for a historical query, never to address a terminal or
+            // to read the current contents of a path which may since have been reused.
+            let saved = self.assistant.memory().map(|m| m.mission_briefs()).unwrap_or_default();
+            let mut matches = saved.iter().filter(|b| b.id == wanted || b.slug == wanted);
+            if let Some(brief) = matches.next() {
+                if matches.next().is_some() { return self.refuse(TOOL, "hay varias misiones con ese nombre; usa su id exacto"); }
+                let events = self.assistant.events();
+                let now = now_ms();
+                let session = agents::mission_session(&events, brief, "", None, now);
+                let mut history = history::present(self, brief, session.as_ref(), None, now);
+                loop {
+                    let answer = serde_json::json!({"state": "missions", "rows": [{"mission": brief.id, "slug": brief.slug,
+                        "objective": brief.objective, "startedMs": brief.created_ms, "history": history,
+                        "state": "registro histórico; terminal y diff actuales no verificados"}]}).to_string();
+                    if answer.chars().count() <= budget || !history::trim(&mut history) {
+                        self.emit(AetherEvent::Tool { tool: TOOL.into(), ok: true, summary: "historia conservada".into() });
+                        return ToolOutcome::Result(answer);
+                    }
+                }
+            }
+        }
         if missions.is_empty() {
             self.emit(AetherEvent::Tool { tool: TOOL.into(), ok: true, summary: "sin misiones".into() });
             return ToolOutcome::Result(serde_json::json!({ "state": "missions", "rows": [], "note": "no hay misiones despachadas en esta sesión" }).to_string());
         }
         let events = self.assistant.events();
+        let terminals = self.assistant.terminals().and_then(|host| host.list().ok()).unwrap_or_default();
         let now = now_ms();
         let mut rows: Vec<serde_json::Value> = missions.iter().map(|m| {
             let brief = brief_of(&m.request, m.started_ms);
-            let session = agents::mission_session(&events, &brief, now);
+            let linked = history::linked_session(&terminals, m);
+            let session = agents::mission_session(&events, &brief, &m.request.task, linked, now);
             // A discarded mission has no worktree left to read.
             let folder = m.request.plan.is_folder();
             let git = if m.discarded || folder { Err("descartada".to_owned()) } else { read_changes(&m.request.plan) };
@@ -943,6 +969,7 @@ impl Aether {
             } else {
                 (m.settled.clone().unwrap_or_else(|| "terminal iniciada; este estado no confirma entrega ni ejecución".into()), changes_said(&m.request.plan, &git).0)
             };
+            let history = history::present(self, &brief, session.as_ref(), git.as_ref().ok(), now_ms());
             let (resolves, resolution) = self.integrators.links(&m.request.id);
             let usage = mission_usage(self.assistant.memory().as_deref(), &m.request.id);
             let path = m.request.plan.path.to_string_lossy().into_owned();
@@ -957,19 +984,20 @@ impl Aether {
                 "resolves": resolves, "resolution": resolution,
                 "branch": branch, "worktree": worktree, "base": base,
                 "objective": Some(brief.objective).filter(|o| !o.is_empty()), "why": brief.why,
-                "session": session.as_ref().map(|(id, _, _)| id), "now": session.as_ref().map_or(NO_SESSION, |(_, _, doing)| doing.as_str()),
-                "phase": phase(m, session.as_ref().map(|(_, state, _)| *state), &git),
+                "session": session.as_ref().map(|s| &s.id), "now": session.as_ref().map_or(NO_SESSION, |s| s.now.as_str()),
+                "phase": phase(m, session.as_ref().map(|s| s.state), &git), "history": history,
                 "state": state, "diff": diff, "usage": usage, "startedMs": m.started_ms,
                 "merged": m.merged.as_deref().map(short), "into": m.request.plan.source_branch, "discarded": m.discarded,
             })
         }).collect();
         // Whole rows are dropped (oldest first) to fit the budget: a cut JSON object would not be an answer.
         let note = "usage resume lo que la misión gastó según el registro de uso (costo: «sin tarifa» o «al menos» cuando falta precio, nunca 0 inventado; «sin datos de uso» sin filas); diff leído ahora dentro de cada worktree; objective y why son lo que AETHER registró al lanzarla (null: sin datos; el handoff no se vuelve a leer); now y phase salen de la sesión observada de su agente y de su Git leído ahora, nunca de una suposición; AETHER no integra ni borra misiones por su cuenta: solo el /merge o el /discard que el usuario escribe y confirma (merged dice el commit de merge en la rama into; discarded, que se borró); arranque, texto enviado, salida e inactividad no prueban trabajo ni tarea completada";
+        let history_note = "history: fechas en milisegundos UTC; said es lo que el agente declaró, command_result solo el resultado observado del comando indicado, worktree_diff una lectura actual (no fecha ni autoría del cambio); gaps indica evidencia que falta, no que no ocurrió; la última actividad no acredita finalización. Una explicación posterior no prueba el motivo original.";
         let mut truncated = false;
         let answer = loop {
-            let answer = serde_json::json!({ "state": "missions", "rows": rows, "truncated": truncated, "note": note }).to_string();
-            if answer.chars().count() <= budget || rows.len() <= 1 { break answer; }
-            rows.pop();
+            let answer = serde_json::json!({ "state": "missions", "rows": rows, "truncated": truncated, "note": note, "historyNote": history_note }).to_string();
+            if answer.chars().count() <= budget { break answer; }
+            if rows.len() > 1 { rows.pop(); } else if !history::trim(&mut rows[0]["history"]) { break answer; }
             truncated = true;
         };
         self.emit(AetherEvent::Tool { tool: TOOL.into(), ok: true, summary: format!("{} misiones consultadas", rows.len()) });
