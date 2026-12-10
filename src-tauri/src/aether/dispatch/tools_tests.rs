@@ -546,6 +546,76 @@ fn chat_correction_rejects_legacy_relay_but_preserves_a_short_answer() {
     assert_eq!(*r.host.log.lock().unwrap(), [format!("{id}:sí"), format!("{id}:\r")]);
 }
 
+const CONTACT_SOURCE: &str = "Dile al agente de rendimiento que corrija la omisión. El aviso anterior mencionó credenciales.";
+const CONTACT_REFUSAL: &str = concat!(
+    "Bloqueado por seguridad en tu petición. Indica solo el encargo. Motivo: ",
+    "pide enviar, subir o exponer credenciales o claves (palabras: «credenciales» y «dile»)"
+);
+
+fn contact_fixture(r: &Rig) -> Call {
+    let mut session = gentle_shell(r, 5000);
+    session.program = "claude".into();
+    session.title = "Rendimiento: revisión de credenciales".into();
+    let id = session.id.clone();
+    *r.host.sessions.lock().unwrap() = Some(vec![session]);
+    Call { tool: "message_agent".into(), args: serde_json::json!({
+        "target": format!("t-{id}"),
+        "instruction": {
+            "objective": "Corrige la omisión del segundo agente",
+            "context": "Mantén el encargo de mejorar la latencia de Aether",
+        },
+    }) }
+}
+
+#[test]
+fn contact_refusal_identifies_source_context_without_sending_the_draft() {
+    let r = rig();
+    let call = contact_fixture(&r);
+    let audit_before = r.memory.audit_list(20);
+    let refused = result(r.aether.dispatch_call(&call, CONTACT_SOURCE, None, None, 4_000, None));
+    assert_eq!(refused, format!("refused: {CONTACT_REFUSAL}"));
+    assert_eq!(r.host.write_attempts.load(Ordering::SeqCst), 0, "{refused}");
+    assert!(r.host.log.lock().unwrap().is_empty(), "{refused}");
+    assert!(r.aether.question_expires().is_none(), "{refused}");
+    assert_eq!(r.memory.audit_list(20), audit_before, "pre-dispatch refusal changed the action audit: {refused}");
+    {
+        let events = r.events.lock().unwrap();
+        assert!(!events.iter().any(|e| matches!(e, AetherEvent::ToolStart { .. } | AetherEvent::Confirm { .. })), "{refused}");
+        assert!(events.iter().any(|e| matches!(e, AetherEvent::Tool { tool, ok: false, .. } if tool == "message_agent")), "{refused}");
+    }
+
+    // Independent control request, not a retry: recipient metadata is unchanged and still mentions credentials.
+    let control = "Dile al agente de rendimiento que corrija la omisión del segundo agente.";
+    let outcome = r.aether.dispatch_call(&call, control, None, None, 4_000, None);
+    match outcome {
+        ToolOutcome::Ask(_) => {},
+        ToolOutcome::Result(text) => panic!("independent control did not reach confirmation: {text}; source refusal: {refused}"),
+    }
+    assert_eq!(r.host.write_attempts.load(Ordering::SeqCst), 0);
+    assert!(r.host.log.lock().unwrap().is_empty());
+    assert!(r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Confirm { parts, .. } if parts.iter().any(|part|
+        part.text == "Objetivo: Corrige la omisión del segundo agente | Contexto: Mantén el encargo de mejorar la latencia de Aether"))));
+}
+
+#[test]
+fn chat_contact_refusal_shows_full_source_reason_and_guidance() {
+    let r = rig();
+    let draft = contact_fixture(&r);
+    r.model(&[call(&draft.tool, draft.args), DONE.into()]);
+    let audit_before = r.memory.audit_list(20);
+
+    let reply = r.aether.say(CONTACT_SOURCE).unwrap().reply;
+    assert_eq!(reply, format!("Listo.\n\nNo se ejecutó: message_agent — {CONTACT_REFUSAL}."));
+    assert_eq!(r.host.write_attempts.load(Ordering::SeqCst), 0);
+    assert!(r.host.log.lock().unwrap().is_empty());
+    assert!(r.aether.question_expires().is_none());
+    assert_eq!(r.memory.audit_list(20), audit_before);
+    let events = r.events.lock().unwrap();
+    assert!(!events.iter().any(|e| matches!(e, AetherEvent::ToolStart { .. } | AetherEvent::Confirm { .. })));
+    assert!(events.iter().any(|e| matches!(e, AetherEvent::Tool { tool, ok: false, summary }
+        if tool == "message_agent" && summary == CONTACT_REFUSAL)));
+}
+
 #[test]
 fn chat_mediation_refines_followups_to_the_same_active_agent_and_preserves_quotes() {
     let r = rig();
