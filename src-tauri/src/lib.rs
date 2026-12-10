@@ -37,6 +37,7 @@ pub mod codex_watcher;
 pub mod agy_statusline;
 pub mod agy_usage;
 pub mod backfill;
+pub mod opencode_go_usage;
 pub mod opencode_usage;
 pub mod claude_origin;
 pub mod claude_oauth_usage;
