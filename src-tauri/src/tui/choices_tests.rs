@@ -195,12 +195,28 @@ fn enter_on_a_value_runs_its_line_as_typed() {
 
 #[test]
 fn the_first_row_of_a_status_command_is_its_bare_form() {
-    for word in ["budget", "mcp", "roots", "autonomy"] {
+    // /roots answers from a worker, after the loop that ran it may have ended: its row is checked by what it lists.
+    let roots = settled(|| chat_screen([command("roots"), vec![enter()]].concat()));
+    assert!(no_selector(&roots) && roots.contains("Raíces de trabajo"), "/roots: the «lista» row lists the roots:\n{roots}");
+    for word in ["budget", "mcp", "autonomy"] {
         let chosen = chat_screen([command(word), vec![enter()]].concat());
         let typed = bare_note_of(word);
         assert!(no_selector(&chosen), "/{word}:\n{chosen}");
         assert_eq!(transcript_tail(&chosen), transcript_tail(&typed), "/{word}: the «estado» row is /{word}");
     }
+}
+
+/// A frame whose action had finished: `/roots` reads the disk on a worker, and a loaded machine can draw the last frame
+/// before its answer arrives; such a frame is taken again, a few times at most.
+fn settled(frame: impl Fn() -> String) -> String {
+    let mut last = frame();
+    for _ in 0..5 {
+        if !last.contains("Ejecutando la acción") {
+            break;
+        }
+        last = frame();
+    }
+    last
 }
 
 /// The last frame of a chat after the bare command `word` typed with its selector skipped: the text form.
