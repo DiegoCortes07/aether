@@ -257,9 +257,7 @@ fn grade_leg(leg: &mut Value, seen_threads: &mut HashSet<String>, product: bool)
 
 fn setting(key: &str) -> String { std::env::var(key).unwrap_or_else(|_| panic!("Set {key}; no implicit defaults")) }
 
-#[test]
-#[ignore = "real subscription turns; see docs/perf/grounded-followups.md"]
-fn grounded_followups_live() {
+fn live_cli(scratch: &Scratch) -> Arc<Cli> {
     assert_eq!(setting("AETHER_GROUNDED_LIVE"), "1", "explicit opt-in required");
     let isolated: PathBuf = setting("AGENT_RADAR_GENTLE_SHELL_DIR").into();
     assert!(isolated.is_absolute() && isolated.file_name().and_then(|s| s.to_str()).is_some_and(|s| s.starts_with("aether-grounded-discovery-"))
@@ -273,9 +271,16 @@ fn grounded_followups_live() {
     assert!(login.is_absolute() && login.is_dir(), "use a dedicated, pre-authenticated Codex home");
     assert!(crate::assistant::valid_model(&model) && model != "default", "pin a concrete subscription model");
     assert!(matches!(effort.as_str(), "none" | "minimal" | "low" | "medium" | "high" | "xhigh"), "pin a Codex reasoning effort");
-    let scratch = Scratch::new();
     let cli = Arc::new(Cli { executable, login, workspace: scratch.folder("empty-cli-workspace"), home: scratch.folder("isolated-home"), model, effort });
     cli.check_subscription();
+    cli
+}
+
+#[test]
+#[ignore = "real subscription turns; see docs/perf/grounded-followups.md"]
+fn grounded_followups_live() {
+    let scratch = Scratch::new();
+    let cli = live_cli(&scratch);
     let project = scratch.folder(PROJECT);
     let cut = crate::collector::now_ms();
     let (brief, events) = observed_fixture(&project, cut);
@@ -306,6 +311,44 @@ fn grounded_followups_live() {
             "session":SESSION, "mission":MISSION, "aether":a, "direct":d}));
     }
     assert!(!invalid, "One or more samples failed; inspect GROUNDED_BENCH rows (no provider fallback)");
+}
+
+/// Git-only replays: these are capture-time observations, not real agent messages.
+/// Never pass a merge hash, target's final commit/count/duration or a repository to the CLI.
+/// The optional five reference durations belong to *other* branches merged before each cut.
+#[test]
+#[ignore = "historical subscription replay; see docs/perf/grounded-followups.md"]
+fn grounded_historical_live() {
+    let scratch = Scratch::new();
+    let cli = live_cli(&scratch);
+    let project = scratch.folder(PROJECT);
+    let limits = Limits { timeout: Duration::from_secs(120), output_bytes: 1024 * 1024, ..Limits::default() };
+    let mut threads = HashSet::new();
+    let cases = [
+        ("8ab4fdc", "docs(chat): document task and plan UX with phased proposal", [23, 386, 76, 213, 238]),
+        ("a1f1905", "fix(opencode): launch the selected interactive model on a current host", [9, 9, 135, 1338, 62]),
+        ("1ffca3e", "feat(aether): support global multi-agent actions with aggregated confirmation", [531, 17, 179, 658, 662]),
+    ];
+    for (i, (key, subject, prior_minutes)) in cases.into_iter().enumerate() {
+        for references in [i % 2 != 0, i % 2 == 0] {
+            let cut = crate::collector::now_ms();
+            let (mut brief, mut events) = observed_fixture(&project, cut);
+            // Reuse only the identity pointer. No agent message or edit is fabricated.
+            events.truncate(1);
+            brief.objective = format!("Corte del ensayo: primer commit «{subject}». Objetivo a estimar: último commit de cambios, no integración ni pruebas. No hay plan restante ni telemetría.");
+            brief.why = None;
+            if references {
+                brief.objective.push_str(&format!(" Datos históricos de Git adjuntados por el ensayo, no por el agente: primer a último commit en cinco ramas anteriores del mismo tipo: {prior_minutes:?} min. Alcance incierto; incluyen posibles esperas."));
+            }
+            assert!(brief.objective.chars().count() <= 450, "do not clip the source or its caveats");
+            let provider = Arc::new(MeasuredProvider { cli: cli.clone(), calls: Mutex::new(vec![]) });
+            let aether = measured_aether(provider.clone(), limits.clone(), &project, &brief, &events, cut);
+            let answer = aether.say_scoped("¿Cuánto le falta para terminar? Intenta estimar el tiempo.", false, Some(SESSION)).unwrap();
+            let mut leg = json!({"reply": answer.reply, "error": null, "calls": *provider.calls.lock().unwrap()});
+            assert!(grade_leg(&mut leg, &mut threads, true), "invalid replay {key}: {}", leg["invalid_reasons"]);
+            println!("HISTORICAL_ETA {}", json!({"first_commit":key,"prior_examples":references,"reply":leg["reply"],"usage":leg["usage"],"prompt":leg["calls"][0]["prompt"]}));
+        }
+    }
 }
 
 #[test]
