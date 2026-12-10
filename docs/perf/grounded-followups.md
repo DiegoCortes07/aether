@@ -42,3 +42,19 @@ Each usable leg must have one successful call in a fresh thread. The product leg
 Score the replies blind to arm where practical. For each pair, check whether the answer comes first, whether it distinguishes an observed edit from successful verification, whether it separates recorded rationale from inferred rationale and proposed alternatives, and whether it qualifies any ETA rather than inventing a precise estimate or claiming completion. Then report pairwise quality, wall time, and token differences separately. Keep unknowns visible; a win on some questions is not general superiority.
 
 This measures S1 (time/quality/tokens) and S2 (the five follow-up intents) via the same public entry point an application uses. For S3, the evaluation does not assume T1's prompt format or implementation; only the measurement transport and direct comparison are Codex-specific. One provider and one fixture are not evidence that every Aether engine improves.
+
+## First product measurement (309d24a)
+
+All five pairs returned usable, model-authored answers, one fresh subscription CLI call per arm per question. Requested model: gpt-6.2-sol, low effort; the stream returned usage but did not independently identify the served model. This is a synthetic mission, one sample per question, with the source facts already provided to the direct arm. No production Engram or terminal data was accessed.
+
+| Question | Aether (s) | Direct (s) | Aether input + output | Direct input + output |
+|---|---:|---:|---:|---:|
+| Status | 5.658 | 5.656 | 13,631 | 13,769 |
+| Rationale | 5.177 | 6.874 | 13,617 | 13,832 |
+| Judgment | 5.524 | 6.485 | 13,617 | 13,795 |
+| Alternatives | 6.330 | 6.222 | 13,656 | 13,794 |
+| ETA | 7.012 | 6.678 | 13,683 | 13,805 |
+
+Across the five turns Aether used 29.701 s and 68,204 tokens versus 31.915 s and 68,995. Input/output separately: 67,570/634 versus 68,202/793. Cached input **is included** in input: 39,424 vs 49,280; consequently noncached input was **higher** for Aether (28,146 vs 18,922). These counts do not establish lower cost. One Aether turn reported zero cache reads; the experiment cannot attribute that cache difference to the feature.
+
+Qualitative inspection: the compact rationale distinguished the recorded problem from the inferred reason to batch updates. The judgment explained the trade-off (potentially slower intermediate updates). The direct status answer situated the last observed edit more precisely. Both proposed alternatives as suggestions rather than historical decisions. The direct ETA gave a conditional 1–3 minutes without evidence about verification duration; the Aether reply identified what remained to verify without inventing minutes, though it was wordier than needed. No completion-time ground truth, universal speed advantage or cross-provider quality result is implied.
