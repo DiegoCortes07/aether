@@ -275,10 +275,14 @@ pub fn status_error(status: u16) -> AssistantError {
     }
 }
 
+fn http_agent() -> &'static ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT.get_or_init(|| ureq::AgentBuilder::new().redirects(0).max_idle_connections_per_host(4).user_agent("aether-radar").build())
+}
+
 /// One blocking request. Redirects are not followed, so the key can only ever reach the host it was sent to.
 pub(crate) fn send_request(url: &str, key: &str, body: &str, timeout: Duration, accept: &str) -> Result<ureq::Response, AssistantError> {
-    let agent = ureq::AgentBuilder::new().redirects(0).timeout(timeout).user_agent("aether-radar").build();
-    let sent = agent.post(url)
+    let sent = http_agent().post(url).timeout(timeout)
         .set("Authorization", &format!("Bearer {key}"))
         .set("Content-Type", "application/json")
         .set("Accept", accept)

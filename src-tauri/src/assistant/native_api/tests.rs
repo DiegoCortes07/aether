@@ -201,13 +201,14 @@ fn a_scripted_model_calls_one_tool_then_answers_on_every_wire() {
         assert_eq!(first["model"], model(wire));
         match wire {
             Wire::Anthropic => {
-                assert_eq!(first["tools"], json!([{"name":"echo","description":"Echoes its message","input_schema":schema()}]));
+                assert_eq!(first["tools"], json!([{"name":"echo","description":"Echoes its message","input_schema":schema(),"cache_control":{"type":"ephemeral"}}]));
                 assert_eq!(first["system"][0]["text"], "SYSTEM");
+                assert_eq!(first["system"][0]["cache_control"], json!({"type":"ephemeral"}));
                 assert_eq!(first["messages"], json!([{"role":"user","content":"PROMPT"}]));
                 assert_eq!(second["messages"][1], json!({"role":"assistant","content":[
                     {"type":"text","text":"Voy a leer. "},{"type":"tool_use","id":"call_1","name":"echo","input":{"msg":"hola"}}]}));
                 assert_eq!(second["messages"][2], json!({"role":"user","content":[
-                    {"type":"tool_result","tool_use_id":"call_1","content":"eco: {\"msg\":\"hola\"}"}]}));
+                    {"type":"tool_result","tool_use_id":"call_1","content":"eco: {\"msg\":\"hola\"}","cache_control":{"type":"ephemeral"}}]}));
             }
             _ => {
                 assert_eq!(first["tools"], json!([{"type":"function","function":{"name":"echo","description":"Echoes its message","parameters":schema()}}]));
@@ -880,4 +881,26 @@ fn a_developer_role_row_sends_the_system_prompt_as_developer() {
     assert_eq!(r.result.as_ref().unwrap().text, "Listo.");
     assert_eq!(r.requests[0]["messages"][0], json!({"role":"developer","content":"SYSTEM"}));
     assert_eq!(r.requests[0]["messages"][1], json!({"role":"user","content":"PROMPT"}));
+}
+
+#[test]
+fn anthropic_multiturn_cache_control_marks_only_last_tool_system_and_latest_user_turn() {
+    let runner = ApiNativeRunner::new(Wire::Anthropic, Arc::new(|| Some("k".into())), "http://127.0.0.1:1", "claude-sonnet-4-6", None);
+    let tools = vec![
+        json!({"name": "a", "description": "first", "input_schema": {"type": "object"}}),
+        json!({"name": "b", "description": "last", "input_schema": {"type": "object"}}),
+    ];
+    let messages = vec![
+        json!({"role": "user", "content": "PROMPT"}),
+        json!({"role": "assistant", "content": [{"type": "tool_use", "id": "1", "name": "a", "input": {}}]}),
+        json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "1", "content": "r1"}]}),
+        json!({"role": "assistant", "content": [{"type": "tool_use", "id": "2", "name": "b", "input": {}}]}),
+        json!({"role": "user", "content": [{"type": "tool_result", "tool_use_id": "2", "content": "r2"}]}),
+    ];
+    let body = runner.body("claude-sonnet-4-6", None, "SYSTEM", &tools, &messages);
+    assert!(body["tools"][0].get("cache_control").is_none());
+    assert_eq!(body["tools"][1]["cache_control"], json!({"type": "ephemeral"}));
+    assert_eq!(body["system"][0]["cache_control"], json!({"type": "ephemeral"}));
+    assert!(body["messages"][2]["content"][0].get("cache_control").is_none(), "earlier tool_result must not accumulate breakpoints");
+    assert_eq!(body["messages"][4]["content"][0]["cache_control"], json!({"type": "ephemeral"}));
 }

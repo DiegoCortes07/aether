@@ -108,9 +108,13 @@ fn io_error(err: io::Error) -> AssistantError {
     })
 }
 
+fn http_agent() -> &'static ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT.get_or_init(|| ureq::AgentBuilder::new().redirects(0).max_idle_connections_per_host(4).user_agent("aether-radar").build())
+}
+
 pub(crate) fn send(url: &str, key: &str, body: &str, timeout: Duration) -> Result<ureq::Response, AssistantError> {
-    let agent = ureq::AgentBuilder::new().redirects(0).timeout_connect(timeout).timeout(timeout).user_agent("aether-radar").build();
-    match agent.post(url).set("x-api-key", key).set("anthropic-version", "2023-06-01")
+    match http_agent().post(url).timeout(timeout).set("x-api-key", key).set("anthropic-version", "2023-06-01")
         .set("content-type", "application/json").set("accept", "text/event-stream").send_string(body)
     {
         Ok(r) if r.status() == 200 => Ok(r),
