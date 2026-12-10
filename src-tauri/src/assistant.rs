@@ -19,6 +19,7 @@ pub(crate) mod native_api;
 use crate::model::{AgentEvent, Kind, Status as EventStatus};
 use crate::store::EventStore;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::{atomic::{AtomicBool, AtomicU64, Ordering}, Arc, Mutex};
@@ -189,33 +190,60 @@ pub(crate) const SECRET_PREFIXES: [(&str, usize); 14] = [
     ("sk-", 16), ("sk_", 16), ("pk_live", 12), ("AIza", 20), ("ghp_", 16), ("gho_", 16), ("ghs_", 16), ("ghu_", 16),
     ("github_pat_", 16), ("xox", 12), ("AKIA", 16), ("ASIA", 16), ("glpat-", 16), ("eyJ", 20),
 ];
-const SENSITIVE_KEYS: [&str; 11] = [
-    "password", "passwd", "pwd", "secret", "token", "apikey", "api_key", "api-key", "authorization", "credential", "private_key",
+const SENSITIVE_KEYS: [&str; 10] = [
+    "password", "passwd", "pwd", "secret", "token", "apikey", "api_key", "authorization", "credential", "private_key",
 ];
 
 fn is_delim(c: char) -> bool { c.is_whitespace() || matches!(c, ',' | ';' | '"' | '\'' | '`' | '(' | ')' | '<' | '>' | '{' | '}' | '[' | ']') }
 
-fn sensitive_key(key: &str) -> bool {
-    let k = key.trim_matches(|c: char| !c.is_alphanumeric()).to_ascii_lowercase().replace(['-', '.'], "_");
-    SENSITIVE_KEYS.iter().any(|w| k.contains(&w.replace('-', "_"))) || k.ends_with("_key")
+fn is_ascii_delim(b: u8) -> bool {
+    (b as char).is_whitespace() || matches!(b, b',' | b';' | b'"' | b'\'' | b'`' | b'(' | b')' | b'<' | b'>' | b'{' | b'}' | b'[' | b']')
 }
 
-fn has_secret_prefix(token: &str) -> bool { SECRET_PREFIXES.iter().any(|(p, min)| token.starts_with(p) && token.len() >= *min) }
+fn sensitive_key(key: &str) -> bool {
+    let trimmed = key.trim_matches(|c: char| !c.is_alphanumeric());
+    if trimmed.len() < 3 { return false; }
+    if trimmed.is_ascii() && trimmed.len() <= 128 {
+        let mut buf = [0u8; 128];
+        for (dst, &b) in buf.iter_mut().zip(trimmed.as_bytes()) {
+            *dst = match b {
+                b'-' | b'.' => b'_',
+                _ => b.to_ascii_lowercase(),
+            };
+        }
+        // SAFETY: every byte in `trimmed` is ASCII and mapped to ASCII.
+        let k = std::str::from_utf8(&buf[..trimmed.len()]).unwrap();
+        return SENSITIVE_KEYS.iter().any(|w| k.contains(w)) || k.ends_with("_key");
+    }
+    let k = trimmed.to_ascii_lowercase().replace(['-', '.'], "_");
+    SENSITIVE_KEYS.iter().any(|w| k.contains(w)) || k.ends_with("_key")
+}
+
+fn has_secret_prefix(token: &str) -> bool {
+    token.len() >= 12 && SECRET_PREFIXES.iter().any(|(p, min)| token.len() >= *min && token.starts_with(p))
+}
 
 fn looks_secret(token: &str) -> bool {
     if has_secret_prefix(token) { return true; }
-    let all = |extra: &[char]| token.chars().all(|c| c.is_ascii_alphanumeric() || extra.contains(&c));
-    let has = |f: fn(&char) -> bool| token.chars().any(|c| f(&c));
+    if token.len() < 32 { return false; }
+    let (mut has_digit, mut has_upper, mut has_lower, mut has_slash) = (false, false, false, false);
+    for &b in token.as_bytes() {
+        if b.is_ascii_digit() { has_digit = true; }
+        else if b.is_ascii_uppercase() { has_upper = true; }
+        else if b.is_ascii_lowercase() { has_lower = true; }
+        else if b == b'/' { has_slash = true; }
+        else if !matches!(b, b'_' | b'-' | b'+' | b'=') { return false; }
+    }
     // Hash-like tokens, and AWS-style secrets (mixed case, digits, may contain '/' and '+').
-    (token.len() >= 32 && all(&['_', '-', '+', '=']) && has(char::is_ascii_digit) && has(char::is_ascii_alphabetic))
-        || (token.len() >= 32 && all(&['/', '+', '=', '_', '-']) && !token.starts_with('/')
-            && has(char::is_ascii_uppercase) && has(char::is_ascii_lowercase) && has(char::is_ascii_digit))
+    (!has_slash && has_digit && (has_upper || has_lower))
+        || (!token.starts_with('/') && has_upper && has_lower && has_digit)
 }
 
 /// Words that may sit between a header name and its credential (`Authorization: token <x>`).
 const SCHEMES: [&str; 5] = ["bearer", "basic", "token", "digest", "negotiate"];
 
-fn strip_pem(input: &str) -> String {
+fn strip_pem(input: &str) -> Cow<'_, str> {
+    if !input.contains("-----BEGIN") { return Cow::Borrowed(input); }
     const MARK: &str = "[redacted private key]";
     let mut text = input.to_owned();
     let mut from = 0;
@@ -232,11 +260,12 @@ fn strip_pem(input: &str) -> String {
         text.replace_range(start..end, MARK);
         from = start + MARK.len();
     }
-    text
+    Cow::Owned(text)
 }
 
 /// `scheme://user:password@host`: the userinfo is masked, the host stays.
-fn mask_userinfo(text: &str) -> String {
+fn mask_userinfo(text: &str) -> Cow<'_, str> {
+    if !text.contains("://") { return Cow::Borrowed(text); }
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(i) = rest.find("://") {
@@ -251,40 +280,59 @@ fn mask_userinfo(text: &str) -> String {
         rest = after;
     }
     out.push_str(rest);
-    out
+    Cow::Owned(out)
 }
 
 /// A value is masked by a known credential format always, and by its shape unless `kept` (the caller vouched for the token).
-fn masks(value: &str, kept: bool) -> bool { has_secret_prefix(value) || (looks_secret(value) && !kept) }
+fn masks_with(value: &str, keep: impl FnOnce() -> bool) -> bool {
+    has_secret_prefix(value) || (looks_secret(value) && !keep())
+}
 
-fn redact_token(tok: &str, sep_follows: bool, mask_next: &mut bool, keep: &dyn Fn(&str) -> bool) -> String {
-    let lower = tok.to_ascii_lowercase();
+fn redact_token_into(tok: &str, sep_follows: bool, mask_next: &mut bool, keep: &dyn Fn(&str) -> bool, out: &mut String) {
     // `=`, `:`, `==`, `!=`: the operator between a name and its value, never masked itself.
-    let only_sep = tok.chars().all(|c| matches!(c, ':' | '=' | '!')) && tok.chars().any(|c| c != '!');
+    let only_sep = tok.bytes().all(|b| matches!(b, b':' | b'=' | b'!')) && tok.bytes().any(|b| b != b'!');
     if *mask_next {
-        if only_sep || SCHEMES.contains(&lower.as_str()) { return tok.into(); }
+        if only_sep || SCHEMES.iter().any(|s| tok.eq_ignore_ascii_case(s)) { out.push_str(tok); return; }
         *mask_next = false;
-        return REDACTED.into();
+        out.push_str(REDACTED);
+        return;
     }
-    if only_sep { return tok.into(); }
-    if lower == "bearer" || lower == "basic" || lower == "-u" || lower == "--user" { *mask_next = true; return tok.into(); }
-    let sep = tok.find('=').or_else(|| tok.match_indices(':').map(|(i, _)| i).find(|i| !tok[*i..].starts_with("://")));
-    // `e.key=='Escape'`, `e.key!=='x'`: a key pressed being compared, not a key being set. Only a name that is just `key`,
-    // and only when nothing follows the operator in the token (`key==abc123` is HTTPie setting a query parameter).
-    let comparison = |i: usize| (tok[i..].starts_with("==") || tok[..i].ends_with('!'))
-        && tok[i..].trim_start_matches('=').is_empty() && compares_a_key(tok[..i].trim_end_matches('!'));
-    if let Some(i) = sep.filter(|i| *i > 0 && !comparison(*i)) {
-        let (key, value) = (&tok[..i], &tok[i + 1..]);
-        if sensitive_key(key) {
-            if value.is_empty() { *mask_next = true; return tok.into(); }
-            return format!("{}{REDACTED}", &tok[..=i]);
+    if only_sep { out.push_str(tok); return; }
+    if tok.eq_ignore_ascii_case("bearer") || tok.eq_ignore_ascii_case("basic")
+        || tok.eq_ignore_ascii_case("-u") || tok.eq_ignore_ascii_case("--user") {
+        *mask_next = true;
+        out.push_str(tok);
+        return;
+    }
+    if tok.as_bytes().iter().any(|&b| b == b'=' || b == b':') {
+        let sep = tok.find('=').or_else(|| tok.match_indices(':').map(|(i, _)| i).find(|i| !tok[*i..].starts_with("://")));
+        // `e.key=='Escape'`, `e.key!=='x'`: a key pressed being compared, not a key being set. Only a name that is just `key`,
+        // and only when nothing follows the operator in the token (`key==abc123` is HTTPie setting a query parameter).
+        let comparison = |i: usize| (tok[i..].starts_with("==") || tok[..i].ends_with('!'))
+            && tok[i..].trim_start_matches('=').is_empty() && compares_a_key(tok[..i].trim_end_matches('!'));
+        if let Some(i) = sep.filter(|i| *i > 0 && !comparison(*i)) {
+            let (key, value) = (&tok[..i], &tok[i + 1..]);
+            if sensitive_key(key) {
+                if value.is_empty() { *mask_next = true; out.push_str(tok); return; }
+                out.push_str(&tok[..=i]);
+                out.push_str(REDACTED);
+                return;
+            }
+            // `source:id` (`pi:<id>`): `keep` judges the whole token, so only the forms it names pass; `key=<id>` does not.
+            if masks_with(value, || keep(tok)) {
+                out.push_str(&tok[..=i]);
+                out.push_str(REDACTED);
+                return;
+            }
         }
-        // `source:id` (`pi:<id>`): `keep` judges the whole token, so only the forms it names pass; `key=<id>` does not.
-        if masks(value, keep(tok)) { return format!("{}{REDACTED}", &tok[..=i]); }
     }
     // A sensitive word counts as a key when a separator follows it (`"password": x`, `KEY = x`) or it is a flag (`--password x`).
-    if sensitive_key(tok) && (sep_follows || tok.starts_with('-')) { *mask_next = true; return tok.into(); }
-    if masks(tok, keep(tok)) { REDACTED.into() } else { tok.into() }
+    if (sep_follows || tok.starts_with('-')) && sensitive_key(tok) {
+        *mask_next = true;
+        out.push_str(tok);
+        return;
+    }
+    if masks_with(tok, || keep(tok)) { out.push_str(REDACTED); } else { out.push_str(tok); }
 }
 
 /// `key`, `e.key`, `event.key`: the key a keyboard handler compares, never a credential's name (`api_key`, `token`).
@@ -298,24 +346,51 @@ pub fn redact(input: &str) -> String { redact_keeping(input, &|_| false) }
 /// own words may name a session by id. `keep` receives the whole token, exactly as typed. It never lifts a known credential
 /// format (`SECRET_PREFIXES`), a sensitive `key=value` or a masked header.
 pub(crate) fn redact_keeping(input: &str, keep: &dyn Fn(&str) -> bool) -> String {
-    let text = mask_userinfo(&strip_pem(input));
-    let chars: Vec<char> = text.chars().collect();
-    let n = chars.len();
-    let mut out = String::with_capacity(text.len());
+    let stripped = strip_pem(input);
+    let masked = mask_userinfo(&stripped);
+    let text = masked.as_ref();
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
     let mut mask_next = false;
     let mut i = 0;
-    while i < n {
-        if is_delim(chars[i]) { out.push(chars[i]); i += 1; continue; }
+    while i < len {
+        let b = bytes[i];
+        if b < 128 {
+            if is_ascii_delim(b) { out.push(b as char); i += 1; continue; }
+        } else {
+            let c = text[i..].chars().next().unwrap();
+            if is_delim(c) { out.push(c); i += c.len_utf8(); continue; }
+        }
         let start = i;
-        while i < n && !is_delim(chars[i]) { i += 1; }
-        let tok: String = chars[start..i].iter().collect();
+        while i < len {
+            let b = bytes[i];
+            if b < 128 {
+                if is_ascii_delim(b) { break; }
+                i += 1;
+            } else {
+                let c = text[i..].chars().next().unwrap();
+                if is_delim(c) { break; }
+                i += c.len_utf8();
+            }
+        }
+        let tok = &text[start..i];
         let mut j = i;
-        while j < n && (chars[j].is_whitespace() || chars[j] == '"' || chars[j] == '\'') { j += 1; }
+        while j < len {
+            let b = bytes[j];
+            if b < 128 {
+                if (b as char).is_whitespace() || b == b'"' || b == b'\'' { j += 1; } else { break; }
+            } else {
+                let c = text[j..].chars().next().unwrap();
+                if c.is_whitespace() { j += c.len_utf8(); } else { break; }
+            }
+        }
+        let rest = &text[j..];
         // `e.key === 'ArrowDown'` compares the key pressed, it does not set one: its value is code (S7). A credential
         // compared in code (`password == "hunter2"`) still masks.
-        let compares = chars[j..].starts_with(&['=', '=']) || chars[j..].starts_with(&['!', '=']);
-        let sets = j < n && (matches!(chars[j], ':' | '=') || compares) && !(compares && compares_a_key(&tok));
-        out.push_str(&redact_token(&tok, sets, &mut mask_next, keep));
+        let compares = rest.starts_with("==") || rest.starts_with("!=");
+        let sets = !rest.is_empty() && (rest.starts_with(':') || rest.starts_with('=') || compares) && !(compares && compares_a_key(tok));
+        redact_token_into(tok, sets, &mut mask_next, keep, &mut out);
     }
     out
 }
@@ -325,9 +400,37 @@ pub(crate) fn clean(s: &str, max: usize) -> String { clean_keeping(s, max, &|_| 
 
 /// `clean` with `redact_keeping`'s allowance.
 pub(crate) fn clean_keeping(s: &str, max: usize, keep: &dyn Fn(&str) -> bool) -> String {
-    let flat: String = redact_keeping(s, keep).chars().map(|c| if c.is_control() { ' ' } else if c == '"' { '\'' } else { c }).collect();
-    let flat = flat.split_whitespace().collect::<Vec<_>>().join(" ");
-    cap(&flat, max)
+    let redacted = redact_keeping(s, keep);
+    let mut out = String::with_capacity(redacted.len().min(max.saturating_add(4)));
+    let keep_prefix = max.saturating_sub(1);
+    let (mut count, mut cut_byte, mut pending_space) = (0usize, 0usize, false);
+    for raw in redacted.chars() {
+        let c = if raw.is_control() { ' ' } else if raw == '"' { '\'' } else { raw };
+        if c.is_whitespace() {
+            if count > 0 { pending_space = true; }
+            continue;
+        }
+        if pending_space {
+            pending_space = false;
+            if count == max {
+                out.truncate(cut_byte);
+                out.push('…');
+                return out;
+            }
+            out.push(' ');
+            count += 1;
+            if count == keep_prefix { cut_byte = out.len(); }
+        }
+        if count == max {
+            out.truncate(cut_byte);
+            out.push('…');
+            return out;
+        }
+        out.push(c);
+        count += 1;
+        if count == keep_prefix { cut_byte = out.len(); }
+    }
+    out
 }
 
 fn cap(s: &str, max: usize) -> String {
@@ -355,18 +458,24 @@ fn inference_sessions(events: &[AgentEvent]) -> HashSet<&str> {
 /// session -> its project; `None` when the session reports more than one project (never guessed).
 /// A session without an own project inherits its caller's, so nested agents stay with their orchestrator.
 fn session_projects(events: &[AgentEvent]) -> HashMap<&str, Option<String>> {
-    let mut map: HashMap<&str, Option<String>> = HashMap::new();
+    // `(normalized, last_raw)`: skips `norm(p)` when repeated events carry the exact same raw project path.
+    let mut seen: HashMap<&str, (Option<String>, &str)> = HashMap::new();
     let mut revoked_at = HashMap::new();
     for (index, e) in events.iter().enumerate() {
         if crate::pi_session::is_lineage_revocation(e) { revoked_at.insert(e.session_id.as_str(), index); }
-        let Some(p) = e.project.as_deref().filter(|p| !p.trim().is_empty()) else { continue };
-        let p = norm(p);
-        match map.get(e.session_id.as_str()) {
-            None => { map.insert(&e.session_id, Some(p)); }
-            Some(Some(old)) if *old != p => { map.insert(&e.session_id, None); }
-            _ => {}
+        let Some(raw) = e.project.as_deref().filter(|p| !p.trim().is_empty()) else { continue };
+        match seen.get_mut(e.session_id.as_str()) {
+            None => { seen.insert(e.session_id.as_str(), (Some(norm(raw)), raw)); }
+            Some((None, _)) => {}
+            Some((_, last_raw)) if *last_raw == raw => {}
+            Some((Some(old), last_raw)) => {
+                let p = norm(raw);
+                if *old != p { *old = String::new(); seen.insert(e.session_id.as_str(), (None, raw)); }
+                else { *last_raw = raw; }
+            }
         }
     }
+    let mut map: HashMap<&str, Option<String>> = seen.into_iter().map(|(k, (v, _))| (k, v)).collect();
     for _ in 0..4 {
         let mut changed = false;
         for (index, e) in events.iter().enumerate() {
@@ -716,8 +825,154 @@ pub(crate) struct SessionRow {
 /// the sub-agent's `actor_id`). A child that is a session of its own (Gentle Shell, Antigravity, Codex) names its parent
 /// instead and is not one of these.
 pub(crate) fn in_session_actor(e: &AgentEvent) -> Option<String> {
-    (e.agent == crate::model::Agent::Claude && e.parent_session_id.is_none()).then_some(())?;
-    e.actor_id.as_deref().filter(|id| !id.is_empty()).map(crate::model::normalize_agent_id)
+    in_session_actor_ref(e).map(str::to_owned)
+}
+
+pub(crate) fn in_session_actor_ref(e: &AgentEvent) -> Option<&str> {
+    if e.agent != crate::model::Agent::Claude || e.parent_session_id.is_some() { return None; }
+    e.actor_id.as_deref().filter(|id| !id.is_empty()).map(|id| id.strip_prefix("agent-").unwrap_or(id))
+}
+
+fn agent_slug(agent: crate::model::Agent) -> &'static str {
+    match agent {
+        crate::model::Agent::Claude => "claude",
+        crate::model::Agent::Codex => "codex",
+        crate::model::Agent::Opencode => "opencode",
+        crate::model::Agent::Agy => "agy",
+        crate::model::Agent::Deepseek => "deepseek",
+    }
+}
+
+/// Borrowed accumulator for `session_rows` and `session_rows_with_actors`: defers `String` clones until one
+/// final `SessionRow` per session is materialized.
+struct RowAcc<'a> {
+    agent: &'static str,
+    parent: Option<&'a str>,
+    source: Option<&'a str>,
+    project: Option<String>,
+    model: Option<&'a str>,
+    effort: Option<&'a str>,
+    first_ts: u64,
+    last_ts: u64,
+    ended: bool,
+    state: &'static str,
+    open_tools: Vec<(Option<&'a str>, &'a str, Option<&'a str>)>,
+    prompt: Option<&'a str>,
+    first_prompt: Option<&'a str>,
+    spawned: bool,
+    asked: Option<u64>,
+    asking: bool,
+}
+
+impl<'a> RowAcc<'a> {
+    fn new(agent: crate::model::Agent, project: Option<String>, ts: u64) -> Self {
+        Self {
+            agent: agent_slug(agent),
+            parent: None,
+            source: None,
+            project,
+            model: None,
+            effort: None,
+            first_ts: ts,
+            last_ts: ts,
+            ended: false,
+            state: "working",
+            open_tools: Vec::new(),
+            prompt: None,
+            first_prompt: None,
+            spawned: false,
+            asked: None,
+            asking: false,
+        }
+    }
+
+    fn rested(&self) -> bool {
+        matches!(self.state, "idle" | "waiting-answer" | "interrupted") && self.open_tools.is_empty()
+    }
+
+    fn open_state(&self) -> &'static str {
+        if self.open_tools.is_empty() {
+            "working"
+        } else if self.open_tools.iter().any(|(_, tool, _)| crate::model::asks_with_tool(tool)) {
+            "waiting-answer"
+        } else {
+            "running-tool"
+        }
+    }
+
+    fn apply_kind(&mut self, e: &'a AgentEvent, kind: Kind, call_id: Option<&'a str>, tool: Option<&'a str>) {
+        match kind {
+            Kind::SessionEnd => { self.ended = true; self.state = "ended"; self.open_tools.clear(); }
+            Kind::ToolStart => {
+                self.ended = false;
+                self.open_tools.push((call_id, tool.unwrap_or("tool"), e.detail.as_deref()));
+                self.state = self.open_state();
+                self.asking = false;
+            }
+            // The result of a tool the ended turn already closed (a late transcript line) is not new work.
+            Kind::ToolEnd if self.rested() => { self.ended = false; }
+            Kind::ToolEnd => {
+                match call_id.and_then(|c| self.open_tools.iter().rposition(|(id, _, _)| *id == Some(c))) {
+                    Some(i) => { self.open_tools.remove(i); }
+                    None => { self.open_tools.pop(); }
+                }
+                self.ended = false;
+                self.state = self.open_state();
+            }
+            Kind::PermissionRequest => { self.ended = false; self.state = "waiting-permission"; self.asked = Some(e.ts); }
+            Kind::PermissionResolved => { self.ended = false; self.state = self.open_state(); }
+            Kind::TurnEnd => {
+                self.ended = false;
+                self.state = turn_end_state(e, self.asking, self.parent.is_some());
+                self.open_tools.clear();
+                self.asking = false;
+            }
+            Kind::Error => { self.ended = false; self.state = "error"; }
+            Kind::Prompt => {
+                self.ended = false;
+                self.state = "working";
+                if self.first_prompt.is_none() { self.first_prompt = e.text.as_deref(); }
+                self.prompt = e.text.as_deref().or(e.detail.as_deref()).or(self.prompt);
+                self.asking = false;
+            }
+            // A turn that ended stays ended until something starts another one (a prompt, a tool, a permission): a late
+            // transcript line of the answer, a model call or a sub-agent's end mark arriving after the `Stop` is not new
+            // work. A late answer that asks still turns the rest into a question.
+            Kind::Message if self.rested() => {
+                self.ended = false;
+                if e.asks && self.state == "idle" && self.parent.is_none() { self.state = "waiting-answer"; }
+            }
+            Kind::Message => {
+                self.ended = false;
+                self.asking = e.asks;
+                if self.state != "waiting-permission" { self.state = self.open_state(); }
+            }
+            // A model call is a new turn even without a prompt: the wake-up after a background sub-agent or task ended.
+            Kind::ModelCall if self.rested() => { self.ended = false; self.state = "working"; }
+            _ if self.rested() => { self.ended = false; }
+            _ => { self.ended = false; if self.state != "waiting-permission" { self.state = self.open_state(); } }
+        }
+    }
+
+    fn into_row(self, id: String) -> SessionRow {
+        SessionRow {
+            id,
+            parent: self.parent.map(str::to_owned),
+            agent: self.agent.to_owned(),
+            source: self.source.map(str::to_owned),
+            project: self.project,
+            model: self.model.map(str::to_owned),
+            effort: self.effort.map(str::to_owned),
+            first_ts: self.first_ts,
+            last_ts: self.last_ts,
+            ended: self.ended,
+            state: self.state,
+            open_tools: self.open_tools.into_iter().map(|(c, t, d)| (c.map(str::to_owned), t.to_owned(), d.map(str::to_owned))).collect(),
+            prompt: self.prompt.map(str::to_owned),
+            first_prompt: self.first_prompt.map(str::to_owned),
+            spawned: self.spawned,
+        }
+    }
 }
 
 /// The `session_rows` state of a turn that ended: interrupted by the user, ended asking the user, or at rest. A
@@ -734,98 +989,43 @@ fn turn_end_state(e: &AgentEvent, asked_last: bool, child: bool) -> &'static str
 /// `ended`. What a sub-agent does inside its parent's session (`in_session_actor`) moves only the parent's clock and
 /// its permission waits, never its state, model or tools: the parent's own `Agent` call says it is busy.
 pub(crate) fn session_rows(events: &[AgentEvent]) -> Vec<SessionRow> {
-    let projects = session_projects(events);
+    let mut projects = session_projects(events);
     let mut order: Vec<&str> = Vec::new();
-    let mut by: HashMap<&str, SessionRow> = HashMap::new();
-    let mut asked: HashMap<&str, u64> = HashMap::new();
-    // Whether the session's last assistant message, since its last prompt or tool, asked the user something.
-    let mut asking: HashMap<&str, bool> = HashMap::new();
+    let mut by: HashMap<&str, RowAcc<'_>> = HashMap::new();
     for e in events {
-        // A tailed transcript line delivered after the live approval frame carries an older timestamp and must not cancel the wait.
-        let late = !matches!(e.kind, Kind::PermissionResolved | Kind::PermissionRequest | Kind::SessionEnd | Kind::Prompt)
-            && by.get(e.session_id.as_str()).is_some_and(|r| r.state == "waiting-permission")
-            && asked.get(e.session_id.as_str()).is_some_and(|t| e.ts < *t);
+        let sid = e.session_id.as_str();
         // Gentle Shell lineage announcements and retained transcript summaries contribute
         // identity/project metadata. They are not new work for a session we already know.
         let revoked = crate::pi_session::is_lineage_revocation(e);
-        let known_metadata = by.contains_key(e.session_id.as_str())
+        let existed = by.contains_key(sid);
+        let known_metadata = existed
             && e.source.as_deref() == Some(crate::pi_session::SOURCE)
             && (revoked || e.id.starts_with("pi-lineage:") || e.id.starts_with("pi-retained:"));
-        let row = by.entry(e.session_id.as_str()).or_insert_with(|| {
-            order.push(e.session_id.as_str());
-            SessionRow {
-                id: e.session_id.clone(), parent: None, agent: serde_json::to_value(e.agent).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default(),
-                source: None, project: projects.get(e.session_id.as_str()).cloned().flatten(), model: None, effort: None,
-                first_ts: e.ts, last_ts: e.ts, ended: false, state: "working", open_tools: vec![], prompt: None, first_prompt: None, spawned: false,
-            }
+        let row = by.entry(sid).or_insert_with(|| {
+            order.push(sid);
+            RowAcc::new(e.agent, projects.remove(sid).flatten(), e.ts)
         });
+        // A tailed transcript line delivered after the live approval frame carries an older timestamp and must not cancel the wait.
+        let late = !matches!(e.kind, Kind::PermissionResolved | Kind::PermissionRequest | Kind::SessionEnd | Kind::Prompt)
+            && row.state == "waiting-permission"
+            && row.asked.is_some_and(|t| e.ts < t);
         if !known_metadata {
             row.first_ts = row.first_ts.min(e.ts);
             row.last_ts = row.last_ts.max(e.ts);
         }
-        if in_session_actor(e).is_some() && !matches!(e.kind, Kind::PermissionRequest | Kind::PermissionResolved) {
+        if in_session_actor_ref(e).is_some() && !matches!(e.kind, Kind::PermissionRequest | Kind::PermissionResolved) {
             continue;
         }
-        if revoked || e.parent_session_id.is_some() { row.parent = e.parent_session_id.clone(); }
-        if e.source.is_some() { row.source = e.source.clone(); }
+        if revoked || e.parent_session_id.is_some() { row.parent = e.parent_session_id.as_deref(); }
+        if e.source.is_some() { row.source = e.source.as_deref(); }
         if e.actor.is_some() && e.source.as_deref() == Some(crate::pi_session::SOURCE) { row.spawned = true; }
-        if e.model.is_some() { row.model = e.model.clone(); }
-        if e.effort.is_some() { row.effort = e.effort.clone(); }
+        if e.model.is_some() { row.model = e.model.as_deref(); }
+        if e.effort.is_some() { row.effort = e.effort.as_deref(); }
         if known_metadata { continue; }
-        match e.kind {
-            Kind::SessionEnd => { row.ended = true; row.state = "ended"; row.open_tools.clear(); }
-            Kind::ToolStart => {
-                row.ended = false;
-                row.open_tools.push((e.call_id.clone(), e.tool.clone().unwrap_or_else(|| "tool".into()), e.detail.clone()));
-                row.state = open_state(&row.open_tools);
-                asking.insert(e.session_id.as_str(), false);
-            }
-            // The result of a tool the ended turn already closed (a late transcript line) is not new work.
-            Kind::ToolEnd if rested(row) => { row.ended = false; }
-            Kind::ToolEnd => {
-                match e.call_id.as_ref().and_then(|c| row.open_tools.iter().rposition(|(id, _, _)| id.as_ref() == Some(c))) {
-                    Some(i) => { row.open_tools.remove(i); }
-                    None => { row.open_tools.pop(); }
-                }
-                row.ended = false;
-                row.state = open_state(&row.open_tools);
-            }
-            Kind::PermissionRequest => { row.ended = false; row.state = "waiting-permission"; asked.insert(e.session_id.as_str(), e.ts); }
-            Kind::PermissionResolved => { row.ended = false; row.state = open_state(&row.open_tools); }
-            Kind::TurnEnd => {
-                row.ended = false;
-                row.state = turn_end_state(e, asking.get(e.session_id.as_str()).copied().unwrap_or(false), row.parent.is_some());
-                row.open_tools.clear();
-                asking.insert(e.session_id.as_str(), false);
-            }
-            Kind::Error => { row.ended = false; row.state = "error"; }
-            Kind::Prompt => {
-                row.ended = false;
-                row.state = "working";
-                if row.first_prompt.is_none() { row.first_prompt = e.text.clone(); }
-                row.prompt = e.text.clone().or_else(|| e.detail.clone()).or(row.prompt.take());
-                asking.insert(e.session_id.as_str(), false);
-            }
-            // A turn that ended stays ended until something starts another one (a prompt, a tool, a permission): a late
-            // transcript line of the answer, a model call or a sub-agent's end mark arriving after the `Stop` is not new
-            // work. A late answer that asks still turns the rest into a question.
-            Kind::Message if rested(row) => {
-                row.ended = false;
-                if e.asks && row.state == "idle" && row.parent.is_none() { row.state = "waiting-answer"; }
-            }
-            Kind::Message => {
-                row.ended = false;
-                asking.insert(e.session_id.as_str(), e.asks);
-                if row.state != "waiting-permission" { row.state = open_state(&row.open_tools); }
-            }
-            // A model call is a new turn even without a prompt: the wake-up after a background sub-agent or task ended.
-            Kind::ModelCall if rested(row) => { row.ended = false; row.state = "working"; }
-            _ if rested(row) => { row.ended = false; }
-            _ => { row.ended = false; if row.state != "waiting-permission" { row.state = open_state(&row.open_tools); } }
-        }
+        row.apply_kind(e, e.kind, e.call_id.as_deref(), e.tool.as_deref());
         if late { row.state = "waiting-permission"; }
     }
-    let mut rows: Vec<SessionRow> = order.into_iter().filter_map(|id| by.remove(id)).collect();
+    let mut rows: Vec<SessionRow> = order.into_iter().filter_map(|id| by.remove(id).map(|acc| acc.into_row(id.to_owned()))).collect();
     rows.sort_by(|a, b| b.last_ts.cmp(&a.last_ts).then_with(|| a.id.cmp(&b.id)));
     rows
 }
@@ -850,59 +1050,83 @@ pub(crate) fn actor_of_row_id(id: &str) -> Option<(&str, &str)> {
 /// listing such sub-agents inside their session.
 pub(crate) fn session_rows_with_actors(events: &[AgentEvent]) -> Vec<SessionRow> {
     let mut rows = session_rows(events);
-    let mut own: Vec<AgentEvent> = Vec::new();
+    enum ProjectTrack<'a> { Unset, One(String, &'a str), Conflict }
+    let mut order: Vec<(&str, &str)> = Vec::new();
+    let mut by: HashMap<(&str, &str), (RowAcc<'_>, ProjectTrack<'_>)> = HashMap::new();
     for e in events {
         let marked = (e.agent == crate::model::Agent::Claude && e.parent_session_id.is_none() && e.actor_id.is_none()
             && matches!(e.kind, Kind::SubagentStart | Kind::SubagentEnd))
-            .then(|| e.call_id.as_deref().filter(|id| !id.is_empty()).map(crate::model::normalize_agent_id))
+            .then(|| e.call_id.as_deref().filter(|id| !id.is_empty()).map(|id| id.strip_prefix("agent-").unwrap_or(id)))
             .flatten();
-        let Some(actor) = in_session_actor(e).or(marked.clone()) else { continue };
-        let mut child = e.clone();
-        child.session_id = actor_row_id(&e.session_id, &actor);
-        child.parent_session_id = Some(e.session_id.clone());
-        child.actor = None;
-        child.actor_id = None;
-        if marked.is_some() {
+        let Some(actor) = in_session_actor_ref(e).or(marked) else { continue };
+        let key = (e.session_id.as_str(), actor);
+        let (kind, call_id, tool) = if marked.is_some() {
             // The parent's marks: the start opens the sub-agent, the end is the end of its work.
-            child.kind = if e.kind == Kind::SubagentStart { Kind::SessionStart } else { Kind::TurnEnd };
-            child.call_id = None;
-            child.tool = None;
+            (if e.kind == Kind::SubagentStart { Kind::SessionStart } else { Kind::TurnEnd }, None, None)
+        } else {
+            (e.kind, e.call_id.as_deref(), e.tool.as_deref())
+        };
+        let revoked = marked.is_none() && crate::pi_session::is_lineage_revocation(e);
+        let existed = by.contains_key(&key);
+        let known_metadata = existed
+            && e.source.as_deref() == Some(crate::pi_session::SOURCE)
+            && (revoked || e.id.starts_with("pi-lineage:") || e.id.starts_with("pi-retained:"));
+        let (row, proj) = by.entry(key).or_insert_with(|| {
+            order.push(key);
+            (RowAcc::new(e.agent, None, e.ts), ProjectTrack::Unset)
+        });
+        if let Some(raw) = e.project.as_deref().filter(|p| !p.trim().is_empty()) {
+            match proj {
+                ProjectTrack::Unset => *proj = ProjectTrack::One(norm(raw), raw),
+                ProjectTrack::One(_, last_raw) if *last_raw == raw => {}
+                ProjectTrack::One(old, last_raw) => {
+                    let p = norm(raw);
+                    if *old != p { *proj = ProjectTrack::Conflict; } else { *last_raw = raw; }
+                }
+                ProjectTrack::Conflict => {}
+            }
         }
-        own.push(child);
+        let late = !matches!(kind, Kind::PermissionResolved | Kind::PermissionRequest | Kind::SessionEnd | Kind::Prompt)
+            && row.state == "waiting-permission"
+            && row.asked.is_some_and(|t| e.ts < t);
+        if !known_metadata {
+            row.first_ts = row.first_ts.min(e.ts);
+            row.last_ts = row.last_ts.max(e.ts);
+        }
+        row.parent = Some(e.session_id.as_str());
+        if e.source.is_some() { row.source = e.source.as_deref(); }
+        if e.model.is_some() { row.model = e.model.as_deref(); }
+        if e.effort.is_some() { row.effort = e.effort.as_deref(); }
+        if known_metadata { continue; }
+        row.apply_kind(e, kind, call_id, tool);
+        if late { row.state = "waiting-permission"; }
     }
-    if own.is_empty() {
+    if order.is_empty() {
         return rows;
     }
     let ended: HashSet<&str> = rows.iter().filter(|r| r.ended).map(|r| r.id.as_str()).collect();
     let parents: HashMap<&str, &SessionRow> = rows.iter().map(|r| (r.id.as_str(), r)).collect();
-    let mut children = session_rows(&own);
-    for child in &mut children {
+    let mut children: Vec<SessionRow> = order.into_iter().filter_map(|key| {
+        let (mut acc, proj) = by.remove(&key)?;
+        acc.project = match proj { ProjectTrack::One(p, _) => Some(p), _ => None };
+        let mut child = acc.into_row(actor_row_id(key.0, key.1));
         // It works in its parent's project and for the same harness.
-        if let Some(parent) = child.parent.as_deref().and_then(|p| parents.get(p)) {
+        if let Some(parent) = parents.get(key.0) {
             if child.project.is_none() { child.project = parent.project.clone(); }
             if child.source.is_none() { child.source = parent.source.clone(); }
         }
-        if child.parent.as_deref().is_some_and(|p| ended.contains(p)) {
+        if ended.contains(key.0) {
             child.ended = true;
             child.state = "ended";
             child.open_tools.clear();
         }
-    }
-    rows.extend(children);
+        Some(child)
+    }).collect();
+    rows.append(&mut children);
     rows.sort_by(|a, b| b.last_ts.cmp(&a.last_ts).then_with(|| a.id.cmp(&b.id)));
     rows
 }
 
-/// Whether the session's turn is over: at rest, asking the user or interrupted, with no tool open (a question tool that
-/// is still open is a turn waiting for its answer, and that answer goes on with the turn).
-fn rested(row: &SessionRow) -> bool {
-    matches!(row.state, "idle" | "waiting-answer" | "interrupted") && row.open_tools.is_empty()
-}
-
-/// The state of a session from its open tools: a question tool open waits for the user's answer.
-fn open_state(open: &[(Option<String>, String, Option<String>)]) -> &'static str {
-    if open.is_empty() { "working" } else if open.iter().any(|(_, tool, _)| crate::model::asks_with_tool(tool)) { "waiting-answer" } else { "running-tool" }
-}
 
 /// Pass 1 of the global context: who is alive and doing what, in at most `OVERVIEW_CHARS`.
 /// Sessions whose project is unknown (or ambiguous) get their own section instead of being guessed.
