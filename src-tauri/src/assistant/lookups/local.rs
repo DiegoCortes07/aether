@@ -75,18 +75,29 @@ impl Reader<'_> {
         if let Some(id)=id {self.memory.ok_or("auditoría no disponible")?.audit_update_status(&id,if ok {"ok"} else {"failed"}).map_err(|_|"auditoría no disponible")?;}
         Ok(())
     }
-    /// The text of the first `limit` bytes of the file, and its size on disk.
-    fn read(&mut self,path: &Path,limit: u64) -> Result<(String,u64),String> {
+    /// The text of the first `limit` bytes of the file, and its size on disk (0 for a document, whose text is whole
+    /// or says itself where it was cut). A document (PDF, Word, spreadsheet) is read whole, through the same validated
+    /// handle and audit, and extracted when `documents` holds; a search passes `false` and gets `DOCUMENT` instead.
+    fn read(&mut self,path: &Path,limit: u64,documents: bool) -> Result<(String,u64),String> {
         let mut options=OpenOptions::new();options.read(true);
         #[cfg(windows)] {use std::os::windows::fs::OpenOptionsExt;options.custom_flags(0x00200000).share_mode(3);}
-        let file=options.open(path).map_err(|_|REFUSED)?;
+        let mut file=options.open(path).map_err(|_|REFUSED)?;
         let Some(size)=file.metadata().ok().filter(|m|m.is_file()).map(|m|m.len()) else {return Err(REFUSED.into());};
         let real=opened_path(&file,path)?;
         if !permitted(&real,true) || !plain(&real) {return Err(REFUSED.into());}
         let audit=self.audit(&real,"local_file")?;let outside=self.outside(&real);
-        let mut bytes=Vec::new();let result=file.take(limit).read_to_end(&mut bytes);
+        let mut bytes=Vec::new();let mut result=file.by_ref().take(limit).read_to_end(&mut bytes).map(|_|());
+        let kind=if result.is_ok() {super::documents::sniff(&bytes,&real)} else {None};
+        if kind.is_some() && documents && size>limit && size<=super::documents::DOCUMENT_BYTES {
+            result=super::documents::read_rest(std::mem::take(&mut bytes),&mut file).map(|all|bytes=all);
+        }
         if outside && (result.is_ok() || !bytes.is_empty()) {self.outside_reads+=1;}
         self.finish(audit,result.is_ok())?;result.map_err(|_|REFUSED)?;
+        if let Some(kind)=kind {
+            if !documents {return Err(DOCUMENT.into());}
+            if size>super::documents::DOCUMENT_BYTES {return Err(super::documents::too_large(kind,size));}
+            return super::documents::extract(kind,bytes).map(|text|(text,0));
+        }
         if looks_binary(&bytes) {return Err(NOT_TEXT.into());}
         Ok((String::from_utf8_lossy(&bytes).into_owned(),size))
     }
@@ -112,7 +123,8 @@ impl Reader<'_> {
         let mut left=Vec::new();
         if walk.deep>0 {left.push(format!("{} carpeta(s) a más de {SEARCH_DEPTH} niveles",walk.deep));}
         for (paths,why) in [(&walk.large,format!("de más de {} MiB",SEARCH_FILE_BYTES/1024/1024)),
-            (&walk.not_text,"que no son texto".to_owned()),(&walk.unread,"que no se pudieron abrir".to_owned())] {
+            (&walk.not_text,"que no son texto".to_owned()),(&walk.unread,"que no se pudieron abrir".to_owned()),
+            (&walk.documents,"PDF, Word u hoja de cálculo, que la búsqueda no abre (léelos con read_file)".to_owned())] {
             if paths.is_empty() {continue;}
             let names=paths.iter().take(NAMED_FILES).map(|path|clean(path,60)).collect::<Vec<_>>().join(", ");
             left.push(format!("{} archivo(s) {why}: {names}{}",paths.len(),if paths.len()>NAMED_FILES {" y otros"} else {""}));
@@ -160,9 +172,9 @@ impl Reader<'_> {
             let text=match std::fs::metadata(&path) {
                 Ok(m) if m.len()>SEARCH_FILE_BYTES=>{walk.large.push(shown);None}
                 Err(_)=>{walk.unread.push(shown);None}
-                Ok(_)=>match self.read(&path,SEARCH_FILE_BYTES) {
+                Ok(_)=>match self.read(&path,SEARCH_FILE_BYTES,false) {
                     Ok((text,_))=>Some(text),Err(why) if why=="auditoría no disponible"=>return Err(why),
-                    Err(why)=>{if why==NOT_TEXT {walk.not_text.push(shown);} else {walk.unread.push(shown);}None}
+                    Err(why)=>{match why.as_str() {NOT_TEXT=>walk.not_text.push(shown),DOCUMENT=>walk.documents.push(shown),_=>walk.unread.push(shown)}None}
                 },
             };
             let Some(text)=text else {walk.last=Some((rel,usize::MAX));continue;};
@@ -193,6 +205,8 @@ struct Walk {
     room: usize, used: usize, hits: Vec<String>,
     entries: usize, files: usize, deep: usize,
     large: Vec<String>, not_text: Vec<String>, unread: Vec<String>,
+    /// PDF, Word and spreadsheet files: a search does not extract them, `read_file` does.
+    documents: Vec<String>,
     stopped: Option<String>,
     /// The last entry (and line) this page covered: the cursor of the next one.
     last: Option<(PathBuf,usize)>,
@@ -232,7 +246,7 @@ pub(crate) fn run(lookup: &RawLookup, known: &[String], memory: Option<&Memory>,
     let path=if raw.is_absolute() {raw.to_path_buf()} else {Path::new(&lookup.project).join(raw)};
     let result=resolve_local(&path).and_then(|path|{known_project=!reader.outside(&path);match lookup.kind.as_str() {
         // A file comes back masked and cut to its page, with the notice that continues it at the end.
-        "read_file"=>reader.read(&path,READ_BYTES).and_then(|(text,bytes)|super::page(&text,lookup.line,lookup.offset,bytes,room)),
+        "read_file"=>reader.read(&path,READ_BYTES,true).and_then(|(text,bytes)|super::page(&text,lookup.line,lookup.offset,bytes,room)),
         "list_dir"=>reader.list(&path).map(|paths|{
             let names:Vec<String>=paths.iter().map(|path|format!("{}{}",path.file_name().unwrap_or_default().to_string_lossy(),if path.is_dir(){"/"}else{""})).collect();
             let skip=usize::try_from(lookup.skip).unwrap_or(usize::MAX).min(names.len());
@@ -314,12 +328,14 @@ impl Cursors {
     }
 }
 
-enum Fail { Unauthorized, Denied, NotText, Io, Cursor, Stale, Budget }
+/// `Document`: a PDF, Word or spreadsheet file, which only the plain `read_file` (without a range) extracts.
+enum Fail { Unauthorized, Denied, NotText, Document, Io, Cursor, Stale, Budget }
 fn refusal(state: &str, reason: &str) -> String { format!(r#"{{"state":"{state}","reason":"{reason}"}}"#) }
 fn failure(fail: &Fail) -> String {
     match fail {
         Fail::Unauthorized | Fail::Denied => refusal("refused", "access_denied"),
         Fail::NotText => refusal("refused", "not_text"),
+        Fail::Document => refusal("refused", "document"),
         Fail::Io => refusal("unavailable", "io_error"),
         Fail::Cursor => refusal("refused", "invalid_cursor"),
         Fail::Stale => refusal("refused", "stale_cursor"),
@@ -630,6 +646,7 @@ pub(crate) fn run_ranged(args: &Value, known: &[String], budget: usize, cursors:
     if fingerprint(&located.file) != Some((located.size, located.mtime)) { return done(Err(if held.is_some() { Fail::Stale } else { Fail::Io }), "failed"); }
     let bind = |pos: Pos| cursors.issue(Entry { id: String::new(), root: located.root.clone(), file: located.real.clone(), size: located.size,
         mtime: located.mtime, start: range.0, end: range.1, pos, at: Instant::now() });
+    if pos.offset == 0 && super::documents::sniff(&data, &located.real).is_some() { return done(Err(Fail::Document), "refused"); }
     let result = page(range, pos, &behind, &data, budget, &bind);
     let status = if result.is_ok() { "ok" } else { "refused" };
     if result.is_ok() { audit_lookup(memory, &folder, &path, "ok"); }

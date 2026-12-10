@@ -142,6 +142,12 @@ World incluye un árbol de sesiones: cada sesión viva con su último prompt (en
 
 Si preguntas qué hace un agente, qué hizo, por qué o cuánto le falta, un campo vacío en World no cierra la consulta. AETHER debe contrastar las fuentes disponibles de ese agente y citar la que respalda cada conclusión: por ejemplo, el informe de sesión para el motivo declarado y el diff de Git para el cambio observado. Si puede verificar el cambio pero no el motivo, responde con el cambio y «motivo: sin datos». No convierte una lista de tareas en una estimación de tiempo.
 
+## Documentos: PDF, Word y hojas de cálculo
+
+`read_file` entrega el texto extraído de PDF, `.docx` y hojas de cálculo (`.xlsx`, `.xls`, `.ods`…) con los mismos
+controles, enmascarado y paginación que un archivo de texto; los escaneados, los cifrados y los dañados se rechazan con
+un motivo claro. Formatos, límites y bibliotecas: [aether-documents.md](aether-documents.md).
+
 ## Proyectos: `project_card`, `scan_projects` y `list_projects` (T5 de aether-full-visibility)
 
 Herramientas de solo lectura y a demanda; no hay indexador ni proceso periódico. Todas devuelven datos locales no confiables (`origin: local:project`).
