@@ -3581,16 +3581,11 @@ impl Aether {
         let id = call.text("sessionId");
         let actor = match call.args.get("actorId") { None | Some(serde_json::Value::Null) => None, Some(serde_json::Value::String(s)) => Some(s.as_str()), _ => return Err("invalid actorId".into()) };
         if source != "claude" && actor.is_some() { return Err("actorId is only valid for Claude subagents".into()); }
-        let (timeline, warnings) = if source == "pi" {
+        let (timeline, warnings, subagents) = if source == "pi" {
             let (timeline, warnings) = self.transcript_store().timeline(&id)?;
-            (Arc::new(timeline), warnings)
+            (timeline, warnings, Vec::new())
         } else {
-            match self.native_source_store().timeline(source, &id, actor)? { Ok(found) => found, Err(unavailable) => return Ok(unavailable.to_string()) }
-        };
-        let subagents = if source == "claude" && actor.is_none() {
-            self.native_source_store().subagents(source, &id)
-        } else {
-            Vec::new()
+            match self.native_source_store().timeline_with_subagents(source, &id, actor)? { Ok(found) => found, Err(unavailable) => return Ok(unavailable.to_string()) }
         };
         loop {
             let mut page = timeline.page(&request);

@@ -5,7 +5,7 @@ use crate::pi_transcript::{entry_is_link, is_stripped_content_key, meta_is_regul
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use crate::session_timeline::{Format, Timeline};
-use std::{collections::HashSet, fs, io::{BufRead, BufReader, Read, Seek, SeekFrom}, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::UNIX_EPOCH};
+use std::{collections::{HashMap, HashSet}, fs, io::{BufRead, BufReader, Read, Seek, SeekFrom}, path::{Path, PathBuf}, sync::{Arc, LazyLock, Mutex, Weak}, time::{SystemTime, UNIX_EPOCH}};
 
 mod feed;
 #[cfg(test)]
@@ -403,8 +403,8 @@ impl NativeTranscriptStore {
         if let Some((path, canonical)) = self.walked_path(source, session_id, actor_id) {
             if let Some((file, meta)) = fs::File::open(&path).ok().and_then(|f| f.metadata().ok().map(|m| (f, m))) {
                 if meta.len() > MAX_RAW_BYTES { return Ok(Opened::TooLarge); }
-                let modified_ms = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as u64);
-                return Ok(Opened::File(file, Version { path, len: meta.len(), modified_ms }, Some(canonical)));
+                let version = Version { path: canonical.clone(), len: meta.len(), modified: meta.modified().ok() };
+                return Ok(Opened::File(file, version, Some(canonical)));
             }
         }
         if let Some((path, canonical)) = self.claude_main_file(source, session_id, actor_id) {
@@ -412,7 +412,8 @@ impl NativeTranscriptStore {
             let meta = file.metadata().map_err(|_| "source unreadable")?;
             let len = meta.len();
             if len > MAX_RAW_BYTES { return Ok(Opened::TooLarge); }
-            return Ok(Opened::File(file, Version { modified_ms: modified_ms(&meta), path, len }, Some(canonical)));
+            let version = Version { path: canonical.clone(), len, modified: meta.modified().ok() };
+            return Ok(Opened::File(file, version, Some(canonical)));
         }
         let Some((entries, _)) = self.scan(source) else { return Ok(Opened::NoRoot) };
         // The id may be the full one or the short tag World prints (see `resolve_session`).
@@ -422,7 +423,8 @@ impl NativeTranscriptStore {
         let meta = file.metadata().map_err(|_| "source unreadable")?;
         let len = meta.len();
         if len > MAX_RAW_BYTES { return Ok(Opened::TooLarge); }
-        Ok(Opened::File(file, Version { path: found.path, len, modified_ms: modified_ms(&meta) }, Some(canonical)))
+        let version = Version { path: canonical.clone(), len, modified: meta.modified().ok() };
+        Ok(Opened::File(file, version, Some(canonical)))
     }
 
     /// The filtered text of an opened file. A feed-scoped store answers from what it kept for this exact version
@@ -475,6 +477,25 @@ impl NativeTranscriptStore {
     /// `Ok(Err(value))` is the store saying it has nothing to read (no directory, or a file over the limit), in the
     /// shape `read` gives. Antigravity records carry no typed tool calls, so that source has no timeline.
     pub fn timeline(&self, source: &str, session_id: &str, actor_id: Option<&str>) -> Result<Result<(Arc<Timeline>, Vec<String>), Value>, String> {
+        Ok(self.timeline_inner(source, session_id, actor_id)?.map(|(tl, warnings, _)| (tl, warnings)))
+    }
+
+    /// `timeline`, plus live Claude subagent listing from the already-resolved session folder so callers
+    /// never repeat `claude_main_file` or a full `scan` for short session IDs.
+    pub fn timeline_with_subagents(&self, source: &str, session_id: &str, actor_id: Option<&str>) -> Result<Result<(Arc<Timeline>, Vec<String>, Vec<Value>), Value>, String> {
+        let is_claude_main = source == "claude" && actor_id.is_none();
+        Ok(self.timeline_inner(source, session_id, actor_id)?.map(|(tl, warnings, canonical)| {
+            let subagents = if is_claude_main {
+                let full_id = stem(&canonical).unwrap_or(session_id);
+                self.subagents_in_main_dir(&canonical, full_id)
+            } else {
+                Vec::new()
+            };
+            (tl, warnings, subagents)
+        }))
+    }
+
+    fn timeline_inner(&self, source: &str, session_id: &str, actor_id: Option<&str>) -> Result<Result<(Arc<Timeline>, Vec<String>, PathBuf), Value>, String> {
         let source = NativeSource::parse(source)?;
         let format = match source {
             NativeSource::Claude => Format::Claude,
@@ -488,16 +509,42 @@ impl NativeTranscriptStore {
             Opened::NoRoot => return Ok(Err(unavailable(source, "no retained source directory for this agent"))),
             Opened::TooLarge => return Ok(Err(json!({"source":source.name(),"sessionId":session_id,"state":"limited","next":null,"eof":false,"warnings":[TOO_LARGE]}))),
         };
+        let canonical = version.path.clone();
         let mut warnings = vec![FILTER_NOTE.to_owned()];
-        // A follow-up reading of the same unchanged file reuses the parsed timeline without reading disk again.
-        {
-            let cache = TIMELINE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some((_, timeline, notes)) = cache.as_ref().filter(|(cached, ..)| *cached == version) {
-                warnings.extend(notes.iter().cloned());
-                return Ok(Ok((timeline.clone(), warnings)));
+        // Fast path: unchanged file hits the multi-slot LRU cache without acquiring the per-path single-flight lock.
+        if version.modified.is_some() {
+            let mut cache = TIMELINE_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some((timeline, notes)) = cache.get(source, &version) {
+                warnings.extend(notes);
+                return Ok(Ok((timeline, warnings, canonical)));
             }
         }
-        let (text, malformed, incomplete) = match filtered_jsonl_stream(source, file)? {
+        // Single-flight per canonical path: concurrent `index` + `tail` calls on the same session parse once.
+        let path_lock = timeline_single_flight(&version.path);
+        let _flight_guard = path_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let resumable = if version.modified.is_some() {
+            let mut cache = TIMELINE_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some((timeline, notes)) = cache.get(source, &version) {
+                warnings.extend(notes);
+                return Ok(Ok((timeline, warnings, canonical)));
+            }
+            cache.resumable(source, &version)
+        } else {
+            None
+        };
+        let (streamed, stopped) = match resumable.filter(|r| r.resume.matches(&file)) {
+            Some(res) if (&file).seek(SeekFrom::Start(res.resume.consumed)).is_ok() => {
+                stream(source, &file, Some(Resumed {
+                    consumed: res.resume.consumed,
+                    calls: res.resume.calls,
+                    hash: res.resume.hash,
+                    text: (*res.text).clone(),
+                    malformed: res.malformed,
+                }))?
+            }
+            _ => from_start(source, &file)?,
+        };
+        let (text, malformed, incomplete) = match streamed {
             Streamed::Ok(res) => res,
             Streamed::TooLarge => return Ok(Err(json!({"source":source.name(),"sessionId":session_id,"state":"limited","next":null,"eof":false,"warnings":[TOO_LARGE]}))),
         };
@@ -505,10 +552,42 @@ impl NativeTranscriptStore {
         if malformed > 0 { notes.push(format!("{malformed} malformed record{} omitted", if malformed == 1 { "" } else { "s" })); }
         if incomplete { notes.push("incomplete final record (still being written) not shown".into()); }
         let timeline = Arc::new(Timeline::parse(format, &text, None));
-        let mut cache = TIMELINE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        *cache = Some((version, timeline.clone(), notes.clone()));
+        let unchanged = version.modified.is_some()
+            && file.metadata().ok().map(|m| (m.len(), m.modified().ok())) == Some((version.len, version.modified));
+        if unchanged {
+            let resumable = (stopped.consumed > 0).then(|| ResumableText {
+                text: Arc::new(text),
+                malformed,
+                resume: feed::Resume { consumed: stopped.consumed, calls: stopped.calls, hash: stopped.hash },
+            });
+            TIMELINE_CACHE.lock().unwrap_or_else(|p| p.into_inner())
+                .insert(source, version, timeline.clone(), notes.clone(), resumable);
+        }
         warnings.extend(notes);
-        Ok(Ok((timeline, warnings)))
+        Ok(Ok((timeline, warnings, canonical)))
+    }
+
+    fn subagents_in_main_dir(&self, main_canonical: &Path, session_id: &str) -> Vec<Value> {
+        let base = self.roots.iter()
+            .filter(|(s, _)| *s == NativeSource::Claude)
+            .find_map(|(_, r)| r.canonicalize().ok().filter(|b| main_canonical.starts_with(b)));
+        let dir = main_canonical.with_extension("").join("subagents");
+        let mut children: Vec<Entry> = match (base, fs::read_dir(&dir)) {
+            (Some(base), Ok(read)) if regular(&dir) && dir.canonicalize().is_ok_and(|c| c.starts_with(&base)) => read.flatten()
+                .filter_map(|e| {
+                    let ft = e.file_type().ok()?;
+                    if entry_is_link(&ft) || !ft.is_file() { return None; }
+                    let name = e.file_name();
+                    let actor = name.to_str()?.strip_suffix(".jsonl")?.strip_prefix("agent-")?.to_owned();
+                    let meta = e.metadata().ok()?;
+                    if !meta_is_regular(&meta) { return None; }
+                    entry_with_ms(session_id, Some(&actor), dir.join(name), modified_ms(&meta))
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        children.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then_with(|| a.actor.cmp(&b.actor)));
+        children.into_iter().take(20).filter_map(|e| e.actor.map(|actor| json!({"actorId": actor, "updatedMs": e.updated_ms}))).collect()
     }
 
     /// Retained Claude subagent actor IDs belonging to `session_id` (full id or short prefix), newest first.
@@ -517,25 +596,8 @@ impl NativeTranscriptStore {
             return Vec::new();
         }
         // A full id found by name: its `<id>/subagents/` folder is listed alone, not every transcript (S6, as `open`).
-        if let Some((main, main_canonical)) = self.claude_main_file(NativeSource::Claude, session_id, None) {
-            let base = self.roots.iter().filter(|(s, _)| *s == NativeSource::Claude).find_map(|(_, r)| r.canonicalize().ok().filter(|b| main_canonical.starts_with(b)));
-            let dir = main.with_extension("").join("subagents");
-            let mut children: Vec<Entry> = match (base, fs::read_dir(&dir)) {
-                (Some(base), Ok(read)) if regular(&dir) && dir.canonicalize().is_ok_and(|c| c.starts_with(&base)) => read.flatten()
-                    .filter_map(|e| {
-                        let ft = e.file_type().ok()?;
-                        if entry_is_link(&ft) || !ft.is_file() { return None; }
-                        let name = e.file_name();
-                        let actor = name.to_str()?.strip_suffix(".jsonl")?.strip_prefix("agent-")?.to_owned();
-                        let meta = e.metadata().ok()?;
-                        if !meta_is_regular(&meta) { return None; }
-                        entry_with_ms(session_id, Some(&actor), dir.join(name), modified_ms(&meta))
-                    })
-                    .collect(),
-                _ => Vec::new(),
-            };
-            children.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then_with(|| a.actor.cmp(&b.actor)));
-            return children.into_iter().take(20).filter_map(|e| e.actor.map(|actor| json!({"actorId": actor, "updatedMs": e.updated_ms}))).collect();
+        if let Some((_, main_canonical)) = self.claude_main_file(NativeSource::Claude, session_id, None) {
+            return self.subagents_in_main_dir(&main_canonical, session_id);
         }
         let Some((entries, _)) = self.scan(NativeSource::Claude) else { return Vec::new() };
         let parent_id = resolve_session(
@@ -553,11 +615,106 @@ impl NativeTranscriptStore {
 /// `File` carries the canonical path when the lookup already resolved it.
 enum Opened { File(fs::File, Version, Option<PathBuf>), NoRoot, TooLarge }
 enum Streamed { Ok((String, usize, bool)), TooLarge }
-/// One version of a retained file: a write changes its length or its modification time.
-#[derive(PartialEq, Eq)]
-struct Version { path: PathBuf, len: u64, modified_ms: u64 }
-/// The last timeline built, with the file version it was built from and the notes of that read.
-static TIMELINE: Mutex<Option<(Version, Arc<Timeline>, Vec<String>)>> = Mutex::new(None);
+/// One version of a retained file: its canonical path, length, and full-resolution modification time.
+#[derive(Clone, PartialEq, Eq)]
+struct Version { path: PathBuf, len: u64, modified: Option<SystemTime> }
+
+const TIMELINE_CACHE_SLOTS: usize = 16;
+const TIMELINE_RESUME_BYTES: usize = 48 * 1024 * 1024;
+
+#[derive(Clone)]
+struct ResumableText {
+    text: Arc<String>,
+    malformed: usize,
+    resume: feed::Resume,
+}
+
+struct CachedTimeline {
+    source: NativeSource,
+    version: Version,
+    timeline: Arc<Timeline>,
+    notes: Vec<String>,
+    used: u64,
+    resumable: Option<ResumableText>,
+}
+
+#[derive(Default)]
+struct TimelineCache {
+    entries: HashMap<PathBuf, CachedTimeline>,
+    resume_bytes: usize,
+    clock: u64,
+}
+
+impl TimelineCache {
+    fn get(&mut self, source: NativeSource, version: &Version) -> Option<(Arc<Timeline>, Vec<String>)> {
+        let entry = self.entries.get_mut(&version.path)
+            .filter(|e| e.source == source && e.version == *version)?;
+        self.clock += 1;
+        entry.used = self.clock;
+        Some((entry.timeline.clone(), entry.notes.clone()))
+    }
+
+    fn resumable(&self, source: NativeSource, version: &Version) -> Option<ResumableText> {
+        let entry = self.entries.get(&version.path)
+            .filter(|e| e.source == source && e.version.len < version.len)?;
+        entry.resumable.clone()
+    }
+
+    fn insert(&mut self, source: NativeSource, version: Version, timeline: Arc<Timeline>, notes: Vec<String>, mut resumable: Option<ResumableText>) {
+        if let Some(old) = self.entries.remove(&version.path) {
+            if let Some(r) = old.resumable { self.resume_bytes = self.resume_bytes.saturating_sub(r.text.len()); }
+        }
+        if resumable.as_ref().is_some_and(|r| r.text.len() > TIMELINE_RESUME_BYTES) {
+            resumable = None;
+        }
+        let add_bytes = resumable.as_ref().map_or(0, |r| r.text.len());
+        while self.entries.len() >= TIMELINE_CACHE_SLOTS {
+            let Some(oldest) = self.entries.iter().min_by_key(|(_, e)| e.used).map(|(p, _)| p.clone()) else { break };
+            if let Some(old) = self.entries.remove(&oldest) {
+                if let Some(r) = old.resumable { self.resume_bytes = self.resume_bytes.saturating_sub(r.text.len()); }
+            }
+        }
+        while self.resume_bytes + add_bytes > TIMELINE_RESUME_BYTES {
+            let Some(oldest_res) = self.entries.iter()
+                .filter(|(_, e)| e.resumable.is_some())
+                .min_by_key(|(_, e)| e.used)
+                .map(|(p, _)| p.clone()) else { break };
+            if let Some(e) = self.entries.get_mut(&oldest_res) {
+                if let Some(r) = e.resumable.take() {
+                    self.resume_bytes = self.resume_bytes.saturating_sub(r.text.len());
+                }
+            }
+        }
+        self.clock += 1;
+        self.resume_bytes += add_bytes;
+        self.entries.insert(version.path.clone(), CachedTimeline {
+            source,
+            version,
+            timeline,
+            notes,
+            used: self.clock,
+            resumable,
+        });
+    }
+}
+
+/// Multi-slot LRU timeline cache with bounded incremental filtered-text resume state.
+static TIMELINE_CACHE: LazyLock<Mutex<TimelineCache>> = LazyLock::new(|| Mutex::new(TimelineCache::default()));
+/// Per-canonical-path single-flight locks so parallel reads of the same session coalesce to one parse.
+static TIMELINE_IN_FLIGHT: LazyLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn timeline_single_flight(path: &Path) -> Arc<Mutex<()>> {
+    let mut map = TIMELINE_IN_FLIGHT.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(lock) = map.get(path).and_then(Weak::upgrade) {
+        return lock;
+    }
+    if map.len() >= 64 {
+        map.retain(|_, w| w.strong_count() > 0);
+    }
+    let lock = Arc::new(Mutex::new(()));
+    map.insert(path.to_path_buf(), Arc::downgrade(&lock));
+    lock
+}
 
 // Test-only: bytes of non-blank lines this thread has passed through the filter.
 #[cfg(test)]
@@ -904,6 +1061,10 @@ mod fast_open_tests {
         assert_eq!(fast.iter().map(|v| v["actorId"].as_str().unwrap()).collect::<Vec<_>>(), ["b2", "a1"]);
         let walked = store.subagents("claude", &id[id.len() - 12..]);
         assert_eq!(walked, fast, "the walk (short id) lists the same");
+        let (_, _, via_full) = store.timeline_with_subagents("claude", id, None).unwrap().unwrap();
+        let (_, _, via_short) = store.timeline_with_subagents("claude", &id[id.len() - 12..], None).unwrap().unwrap();
+        assert_eq!(via_full, fast, "timeline_with_subagents matches subagents for full id");
+        assert_eq!(via_short, fast, "timeline_with_subagents matches subagents for short id");
         let _ = fs::remove_dir_all(root);
     }
 
@@ -1059,5 +1220,61 @@ mod fast_open_tests {
         let ox2 = codex(&x2, &mut ccalls);
         assert_eq!(ox2["payload"]["images"], json!(["[image omitted]", "[image omitted]"]));
         assert_eq!(ox2["payload"]["stdout"], WITHHELD);
+    }
+
+    #[test]
+    fn timeline_cache_holds_multiple_sessions_coalesces_parallel_reads_and_resumes_incrementally() {
+        use std::io::Write;
+        let root = std::env::temp_dir().join(format!("aether-native-tlcache-{}", uuid::Uuid::new_v4()));
+        let proj = root.join("C--proj");
+        fs::create_dir_all(&proj).unwrap();
+        let id_a = "aaaaaaaa-0000-4000-8000-000000000011";
+        let id_b = "bbbbbbbb-0000-4000-8000-000000000022";
+        let line = |n: usize| format!("{{\"type\":\"user\",\"timestamp\":\"2026-12-10T10:00:{:02}Z\",\"message\":{{\"role\":\"user\",\"content\":\"turn {n}\"}}}}\n", n % 60);
+        let initial_a: String = (0..40).map(line).collect();
+        let initial_b: String = (0..30).map(line).collect();
+        let path_a = proj.join(format!("{id_a}.jsonl"));
+        let path_b = proj.join(format!("{id_b}.jsonl"));
+        fs::write(&path_a, &initial_a).unwrap();
+        fs::write(&path_b, &initial_b).unwrap();
+
+        let store = Arc::new(NativeTranscriptStore::new(vec![(NativeSource::Claude, root.clone())]));
+        // 1. Concurrent reads of A + B coalesce per path and return identical Arc<Timeline> per session.
+        let (tl_a1, tl_a2, tl_b1, tl_b2) = std::thread::scope(|s| {
+            let h1 = s.spawn(|| store.timeline("claude", id_a, None).unwrap().unwrap().0);
+            let h2 = s.spawn(|| store.timeline("claude", id_a, None).unwrap().unwrap().0);
+            let h3 = s.spawn(|| store.timeline("claude", id_b, None).unwrap().unwrap().0);
+            let h4 = s.spawn(|| store.timeline("claude", id_b, None).unwrap().unwrap().0);
+            (h1.join().unwrap(), h2.join().unwrap(), h3.join().unwrap(), h4.join().unwrap())
+        });
+        assert!(Arc::ptr_eq(&tl_a1, &tl_a2), "parallel reads of session A must share the same cached Timeline");
+        assert!(Arc::ptr_eq(&tl_b1, &tl_b2), "parallel reads of session B must share the same cached Timeline");
+        // 2. Multi-slot LRU: reading A after B still hits cache without re-filtering.
+        FILTERED_BYTES.with(|c| c.set(0));
+        let tl_a_again = store.timeline("claude", id_a, None).unwrap().unwrap().0;
+        assert!(Arc::ptr_eq(&tl_a1, &tl_a_again), "session A must remain cached after reading session B");
+        assert_eq!(FILTERED_BYTES.with(|c| c.get()), 0, "cache hit must filter 0 bytes");
+
+        // 3. Incremental append: appending 1 line filters ONLY that 1 line!
+        let appended = line(40);
+        fs::OpenOptions::new().append(true).open(&path_a).unwrap().write_all(appended.as_bytes()).unwrap();
+        FILTERED_BYTES.with(|c| c.set(0));
+        let tl_a_grown = store.timeline("claude", id_a, None).unwrap().unwrap().0;
+        assert_eq!(FILTERED_BYTES.with(|c| c.get()), appended.len() - 1, "incremental append must filter only appended line");
+        assert_eq!(
+            tl_a_grown.page(&crate::session_timeline::Request::default())["entries"].as_u64(),
+            Some(41)
+        );
+
+        // 4. Mid-prefix rewrite + append: PrefixHash mismatch forces full re-filter from byte 0.
+        let rewritten = format!("{}{}{}", initial_a.replacen("turn 0", "turn X", 1), appended, line(41));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(&path_a, &rewritten).unwrap();
+        FILTERED_BYTES.with(|c| c.set(0));
+        let tl_a_rewritten = store.timeline("claude", id_a, None).unwrap().unwrap().0;
+        assert!(FILTERED_BYTES.with(|c| c.get()) >= initial_a.len() - 40, "prefix mismatch must re-filter entire file");
+        let text = tl_a_rewritten.page(&crate::session_timeline::Request { view: crate::session_timeline::View::Text, ..Default::default() });
+        assert!(text["content"].as_str().unwrap_or("").contains("turn X"));
+        let _ = fs::remove_dir_all(&root);
     }
 }

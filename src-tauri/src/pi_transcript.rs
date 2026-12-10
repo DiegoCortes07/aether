@@ -1,7 +1,7 @@
 //! Read-only, bounded access to persisted Pi JSONL transcripts.
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::{collections::HashSet, fs, io::{BufRead, BufReader, Read}, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::{SystemTime, UNIX_EPOCH}};
+use std::{collections::{HashMap, HashSet}, fs, io::{BufRead, BufReader, Read}, path::{Path, PathBuf}, sync::{Arc, LazyLock, Mutex, Weak}, time::{SystemTime, UNIX_EPOCH}};
 
 const MAX_FILES: usize = 4096;
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
@@ -124,6 +124,58 @@ fn parse_header(line: &[u8]) -> Result<Value, String> {
 }
 
 struct WalkedFile { path: PathBuf, canonical: PathBuf, len: u64, modified: Option<SystemTime> }
+
+const PI_TIMELINE_SLOTS: usize = 16;
+
+#[derive(Clone, PartialEq, Eq)]
+struct PiTimelineVersion { canonical: PathBuf, len: u64, modified: Option<SystemTime> }
+
+struct CachedPiTimeline {
+    version: PiTimelineVersion,
+    timeline: Arc<crate::session_timeline::Timeline>,
+    warnings: Vec<String>,
+    used: u64,
+}
+
+#[derive(Default)]
+struct PiTimelineCache {
+    entries: HashMap<PathBuf, CachedPiTimeline>,
+    clock: u64,
+}
+
+impl PiTimelineCache {
+    fn get(&mut self, version: &PiTimelineVersion) -> Option<(Arc<crate::session_timeline::Timeline>, Vec<String>)> {
+        let entry = self.entries.get_mut(&version.canonical).filter(|e| e.version == *version)?;
+        self.clock += 1;
+        entry.used = self.clock;
+        Some((entry.timeline.clone(), entry.warnings.clone()))
+    }
+    fn insert(&mut self, version: PiTimelineVersion, timeline: Arc<crate::session_timeline::Timeline>, warnings: Vec<String>) {
+        self.entries.remove(&version.canonical);
+        while self.entries.len() >= PI_TIMELINE_SLOTS {
+            let Some(oldest) = self.entries.iter().min_by_key(|(_, e)| e.used).map(|(p, _)| p.clone()) else { break };
+            self.entries.remove(&oldest);
+        }
+        self.clock += 1;
+        self.entries.insert(version.canonical.clone(), CachedPiTimeline { version, timeline, warnings, used: self.clock });
+    }
+}
+
+static PI_TIMELINE_CACHE: LazyLock<Mutex<PiTimelineCache>> = LazyLock::new(|| Mutex::new(PiTimelineCache::default()));
+static PI_TIMELINE_IN_FLIGHT: LazyLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn pi_timeline_single_flight(path: &Path) -> Arc<Mutex<()>> {
+    let mut map = PI_TIMELINE_IN_FLIGHT.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(lock) = map.get(path).and_then(Weak::upgrade) {
+        return lock;
+    }
+    if map.len() >= 64 {
+        map.retain(|_, w| w.strong_count() > 0);
+    }
+    let lock = Arc::new(Mutex::new(()));
+    map.insert(path.to_path_buf(), Arc::downgrade(&lock));
+    lock
+}
 fn optional(v: &Value, key: &str) -> Option<String> { v[key].as_str().map(crate::assistant::redact) }
 /// Normalize components without granting access outside a caller's known roots.
 pub fn lexical(path: &Path) -> PathBuf {
@@ -280,22 +332,44 @@ impl TranscriptStore {
     }
     /// The session as a navigable timeline (`session_timeline`), built from the same sanitized records `read` pages.
     /// The folder comes from the session header: Pi records do not repeat it.
-    pub fn timeline(&self, id: &str) -> Result<(crate::session_timeline::Timeline, Vec<String>), String> {
+    pub fn timeline(&self, id: &str) -> Result<(Arc<crate::session_timeline::Timeline>, Vec<String>), String> {
         if !safe_id(id) { return Err("invalid session id or page size".into()); }
-        let path = self.resolve(id)?;
-        let cwd = header(&path).ok().and_then(|v| v["cwd"].as_str().map(str::to_owned));
-        let (text, warnings) = self.sanitized_file(&path)?;
-        Ok((crate::session_timeline::Timeline::parse(crate::session_timeline::Format::Pi, &text, cwd.as_deref()), warnings))
+        let (path, canonical) = self.resolve_confined(id)?;
+        let file = fs::File::open(&path).map_err(|e| e.to_string())?;
+        let meta = file.metadata().map_err(|e| e.to_string())?;
+        if meta.len() > MAX_BYTES { return Err(READ_LIMIT_ERROR.into()); }
+        let version = PiTimelineVersion { canonical: canonical.clone(), len: meta.len(), modified: meta.modified().ok() };
+        if version.modified.is_some() {
+            let mut cache = PI_TIMELINE_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(hit) = cache.get(&version) { return Ok(hit); }
+        }
+        let path_lock = pi_timeline_single_flight(&canonical);
+        let _flight_guard = path_lock.lock().unwrap_or_else(|p| p.into_inner());
+        if version.modified.is_some() {
+            let mut cache = PI_TIMELINE_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(hit) = cache.get(&version) { return Ok(hit); }
+        }
+        let (text, warnings, cwd) = self.sanitized_open_file(&file)?;
+        let timeline = Arc::new(crate::session_timeline::Timeline::parse(crate::session_timeline::Format::Pi, &text, cwd.as_deref()));
+        let unchanged = version.modified.is_some()
+            && file.metadata().ok().map(|m| (m.len(), m.modified().ok())) == Some((version.len, version.modified));
+        if unchanged {
+            PI_TIMELINE_CACHE.lock().unwrap_or_else(|p| p.into_inner()).insert(version, timeline.clone(), warnings.clone());
+        }
+        Ok((timeline, warnings))
     }
-    /// The one session file `id` names (the full id or the short tag World prints).
-    fn resolve(&self, id: &str) -> Result<PathBuf, String> {
+    /// The one session file `id` names (the full id or the short tag World prints), with its confined canonical path.
+    fn resolve_confined(&self, id: &str) -> Result<(PathBuf, PathBuf), String> {
         let headers = self.walk_files()?.into_iter().filter_map(|file| {
             let id = header(&file.path).ok()?["id"].as_str()?.to_owned();
             Some((id, file.path))
         });
         let path = resolve_session(headers, id)?;
-        feed::still_confined(&self.roots, &path).ok_or_else(|| "session not found".to_owned())?;
-        Ok(path)
+        let canonical = feed::still_confined(&self.roots, &path).ok_or_else(|| "session not found".to_owned())?;
+        Ok((path, canonical))
+    }
+    fn resolve(&self, id: &str) -> Result<PathBuf, String> {
+        Ok(self.resolve_confined(id)?.0)
     }
     /// The whole session as sanitized JSONL, one filtered record per line.
     fn sanitized(&self, id: &str) -> Result<(String, Vec<String>), String> {
@@ -305,11 +379,17 @@ impl TranscriptStore {
     fn sanitized_file(&self, path: &Path) -> Result<(String, Vec<String>), String> {
         let file = fs::File::open(path).map_err(|e| e.to_string())?;
         if file.metadata().map_err(|e| e.to_string())?.len() > MAX_BYTES { return Err(READ_LIMIT_ERROR.into()); }
+        let (text, warnings, _) = self.sanitized_open_file(&file)?;
+        Ok((text, warnings))
+    }
+    fn sanitized_open_file(&self, file: &fs::File) -> Result<(String, Vec<String>, Option<String>), String> {
         let mut reader = BufReader::new(file.take(MAX_BYTES + 1));
         let mut line = Vec::new();
         let mut text = String::new();
         let mut warnings = Vec::new();
         let mut sensitive_calls = HashSet::new();
+        let mut cwd = None;
+        let mut first = true;
         loop {
             line.clear();
             if reader.read_until(b'\n', &mut line).map_err(|e| e.to_string())? == 0 { break; }
@@ -317,6 +397,12 @@ impl TranscriptStore {
             #[cfg(test)]
             self.parsed_records.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let v: Value = serde_json::from_slice(&line).map_err(|_| "malformed JSONL record")?;
+            if first {
+                first = false;
+                if line.len() <= 65537 && v["type"] == "session" && v["id"].as_str().is_some_and(safe_id) {
+                    cwd = v["cwd"].as_str().map(str::to_owned);
+                }
+            }
             if v["type"] == "session" { continue; }
             let msg = &v["message"];
             let mut item = Map::new();
@@ -344,7 +430,7 @@ impl TranscriptStore {
             text.push_str(&Value::Object(item).to_string());
             text.push('\n');
         }
-        Ok((text, warnings))
+        Ok((text, warnings, cwd))
     }
 }
 /// Best-effort sensitive tool-argument heuristic, not an access-control check.

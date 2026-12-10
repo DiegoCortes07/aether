@@ -505,3 +505,33 @@ fn fast_walk_lists_rewritten_headers_and_rejects_junctions() {
     }
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn pi_timeline_cache_coalesces_parallel_reads_and_invalidates_on_append() {
+    let (root, _) = fixture();
+    session_file(&root, "pi-cache-alpha", "alpha message");
+    session_file(&root, "pi-cache-beta", "beta message");
+    let store = Arc::new(TranscriptStore::new(vec![root.clone()]));
+    let (a1, a2, b1, b2) = std::thread::scope(|s| {
+        let h1 = s.spawn(|| store.timeline("pi-cache-alpha").unwrap().0);
+        let h2 = s.spawn(|| store.timeline("pi-cache-alpha").unwrap().0);
+        let h3 = s.spawn(|| store.timeline("pi-cache-beta").unwrap().0);
+        let h4 = s.spawn(|| store.timeline("pi-cache-beta").unwrap().0);
+        (h1.join().unwrap(), h2.join().unwrap(), h3.join().unwrap(), h4.join().unwrap())
+    });
+    assert!(Arc::ptr_eq(&a1, &a2), "parallel reads of alpha must share one parsed Timeline");
+    assert!(Arc::ptr_eq(&b1, &b2), "parallel reads of beta must share one parsed Timeline");
+    let parsed_before = store.parsed_records.load(std::sync::atomic::Ordering::Relaxed);
+    let a3 = store.timeline("pi-cache-alpha").unwrap().0;
+    assert!(Arc::ptr_eq(&a1, &a3), "alpha must remain cached after reading beta");
+    assert_eq!(store.parsed_records.load(std::sync::atomic::Ordering::Relaxed), parsed_before, "cache hit parses 0 records");
+
+    // Appending a line invalidates the cache immediately.
+    let mut f = std::fs::OpenOptions::new().append(true).open(root.join("pi-cache-alpha.jsonl")).unwrap();
+    writeln!(f, "{}", serde_json::json!({"type":"message","id":"m2","message":{"role":"user","content":"appended message"}})).unwrap();
+    drop(f);
+    let a4 = store.timeline("pi-cache-alpha").unwrap().0;
+    assert!(!Arc::ptr_eq(&a1, &a4), "appended file must produce a new Timeline");
+    assert_eq!(a4.page(&crate::session_timeline::Request::default())["entries"].as_u64(), Some(2));
+    let _ = std::fs::remove_dir_all(&root);
+}
