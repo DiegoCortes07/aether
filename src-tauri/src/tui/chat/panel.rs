@@ -136,7 +136,7 @@ const LOCAL_MODEL_HINT: &str = "Escribe /model <nombre> (por ejemplo qwen3:4b)."
 const PROVIDER_NOT_SAVED: &str = "No se pudo guardar el proveedor; no se cambió nada.";
 const PAIR_NOT_SAVED: &str = "No se pudo guardar el proveedor y el modelo; no se cambió nada.";
 const NO_PROVIDER_CHAT: &str = "Sin chat no hay ajustes que cambiar.";
-const KEY_USAGE: &str = "Uso: /key deepseek | /key anthropic | /key openai";
+const KEY_USAGE: &str = "Uso: /key deepseek | /key anthropic | /key openai | /key opencode-go";
 const KEY_REJECTED: &str = "La clave no tiene un formato válido; no se guardó nada.";
 const KEY_NOT_SAVED: &str = "No se pudo guardar la clave; no se guardó nada.";
 
@@ -748,6 +748,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             "theme" => self.note = Some(theme_note(arg)),
             "planet" => self.note = Some(planet_note(arg)),
             "interfaz" => self.note = Some(crate::tui::interface::command(arg)),
+            "cuotas" => self.note = Some(crate::tui::quota::shown::command(arg)),
             "plan" => self.plan_command(arg),
             "edits" => self.edits_command(arg),
             "autonomy" => self.autonomy_command(arg, session),
@@ -1539,6 +1540,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             SecretTarget::Anthropic => (crate::assistant::api::Engine::Anthropic.audit_kind().expect("a keyed engine"), "Anthropic"),
             SecretTarget::OpenAi => (crate::assistant::api::Engine::OpenAi.audit_kind().expect("a keyed engine"), "OpenAI"),
             SecretTarget::Compat(id) => (crate::assistant::api::Engine::Compat(id).audit_kind().expect("a keyed engine"), target.label()),
+            SecretTarget::OpenCodeGo => (crate::opencode_go_usage::AUDIT_KIND, target.label()),
         };
         if target == SecretTarget::DeepSeek && self.keys.is_none() {
             return (NO_KEY_CHAT.to_owned(), false);
@@ -1558,6 +1560,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                 SecretTarget::Anthropic => api_store(crate::assistant::api::Engine::Anthropic).set(&validated).map_err(key_not_saved),
                 SecretTarget::OpenAi => api_store(crate::assistant::api::Engine::OpenAi).set(&validated).map_err(key_not_saved),
                 SecretTarget::Compat(id) => api_store(crate::assistant::api::Engine::Compat(id)).set(&validated).map_err(key_not_saved),
+                SecretTarget::OpenCodeGo => opencode_go_store().set(&validated).map_err(key_not_saved),
             });
         let closed = memory.audit_update_status(&id, if outcome.is_ok() { "ok" } else { "error" });
         match (outcome, closed) {
@@ -2411,6 +2414,17 @@ fn default_store() -> Box<dyn KeyStore> {
 
 #[cfg(test)]
 fn api_store(_engine: crate::assistant::api::Engine) -> Box<dyn KeyStore> {
+    default_store()
+}
+
+/// Where `/key opencode-go` writes: the OS credential store (`opencode_go_usage::ACCOUNT`); the tests' refusing fake.
+#[cfg(not(test))]
+fn opencode_go_store() -> Box<dyn KeyStore> {
+    Box::new(crate::opencode_go_usage::os_store())
+}
+
+#[cfg(test)]
+fn opencode_go_store() -> Box<dyn KeyStore> {
     default_store()
 }
 

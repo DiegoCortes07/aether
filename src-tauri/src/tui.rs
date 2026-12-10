@@ -151,6 +151,8 @@ pub(crate) fn run() -> i32 {
     universe::load_saved();
     // The interface chosen last time (bandeja-riel-orbita S7): «Riel · Órbita» unless the settings file says «clásica».
     interface::load_saved();
+    // The quotas taken off the board last time (`/cuotas`); every one shows when the settings name none.
+    quota::shown::load_saved();
     // «Mientras no estabas» asks the observer of this data root (bandeja-riel-orbita S15).
     if let Ok(root) = root::data_root() {
         away::install(crate::observer::cli::label(&root));
@@ -2867,8 +2869,13 @@ where
             // The buffer goes straight from the key machine into the panel and is wiped there; it is in no `Action`.
             Action::SecretSubmit => {
                 if let (Some((target, secret)), Some(panel)) = (state.take_secret_with_target(), panel.as_mut()) {
-                    if panel.set_api_key(target, secret) && target == keys::SecretTarget::DeepSeek {
-                        key_saved();
+                    if panel.set_api_key(target, secret) {
+                        match target {
+                            keys::SecretTarget::DeepSeek => key_saved(),
+                            // The quota panel reads the new key at once instead of at the next poll.
+                            keys::SecretTarget::OpenCodeGo => balance::refresh_opencode_go(),
+                            _ => {}
+                        }
                     }
                 }
             }

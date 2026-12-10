@@ -103,6 +103,8 @@ pub(super) struct Session {
     usage_mirror: Option<UsageMirror>,
     /// The reader of what is left in DeepSeek (T20f). Only the real session has one: `start` never reads a credential.
     balance: Option<Balance>,
+    /// The reader of the OpenCode Go subscription's usage, like the balance: only the real session has one.
+    opencode_go: Option<Balance<crate::opencode_go_usage::Report>>,
     /// The database that keeps the hidden-agents flag; read-only, never created from here.
     memory_db: std::path::PathBuf,
     /// When the flag was last read, so the 250 ms tick does not open the database each time.
@@ -210,6 +212,7 @@ impl Observed for Live<'_> {
 pub(super) fn start_real(root: &DataRoot) -> Session {
     let mut session = start(root, |r| launch_current(r, BUILD_ID, startup::launch_real, &Live::new(r)));
     session.balance = Some(Balance::system());
+    session.opencode_go = Some(Balance::opencode_go());
     session
 }
 
@@ -255,7 +258,7 @@ pub(super) fn start(root: &DataRoot, launcher: impl FnOnce(&DataRoot) -> LaunchR
     let on_feed: FeedSink = Arc::new(move |coverage| *feed_slot.lock().unwrap_or_else(PoisonError::into_inner) = coverage);
     let usage_mirror = startup::start_usage_mirror_with_feed(root, usage_sink, usage.clone(), on_status, on_agy, on_facts, on_feed);
 
-    Session { events, usage, claude, agy, facts, feed, report, launch, mirror: Some(mirror), usage_mirror: Some(usage_mirror), balance: None, memory_db: root.memory_path(), hidden_polled: Mutex::new(None), hidden_seen: Mutex::default(), spend: Mutex::default(), clean: true }
+    Session { events, usage, claude, agy, facts, feed, report, launch, mirror: Some(mirror), usage_mirror: Some(usage_mirror), balance: None, opencode_go: None, memory_db: root.memory_path(), hidden_polled: Mutex::new(None), hidden_seen: Mutex::default(), spend: Mutex::default(), clean: true }
 }
 
 fn read<T: Clone>(slot: &Mutex<T>) -> T {
@@ -333,7 +336,16 @@ impl Session {
         };
         let facts = read(&self.facts);
         let balance = self.balance.as_ref().and_then(Balance::report);
-        hud_model(&word, &self.usage.all(), Some(&read(&self.claude)), now).with_agy(read(&self.agy)).with_build(facts.as_ref(), BUILD_ID).with_balance(balance.as_ref()).with_spend(&self.api_spend(now))
+        let hud = hud_model(&word, &self.usage.all(), Some(&read(&self.claude)), now).with_agy(read(&self.agy));
+        // Listed only where it is read (the real session); before its first reading it is the quiet «sin lectura».
+        let hud = match &self.opencode_go {
+            Some(reader) => hud.with_opencode_go(reader.report().as_ref(), now),
+            None => hud,
+        };
+        hud.with_build(facts.as_ref(), BUILD_ID)
+            .with_balance(balance.as_ref())
+            .with_spend(&self.api_spend(now))
+            .shown()
     }
 
     /// What the direct API keys spent today and this month, read from the database the chat writes to
@@ -353,6 +365,7 @@ impl Session {
     pub(super) fn stop(&mut self) -> bool {
         // The balance reader is not joined (see `balance`): dropping it ends it, and it never writes to the terminal.
         self.balance = None;
+        self.opencode_go = None;
         if let Some(mirror) = &self.mirror { mirror.stop(); }
         if let Some(usage) = &self.usage_mirror { usage.stop(); }
         let mirror_ok = self.mirror.take().is_none_or(|m| m.join().is_ok());

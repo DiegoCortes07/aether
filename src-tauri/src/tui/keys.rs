@@ -431,10 +431,15 @@ pub(crate) enum SecretTarget {
     OpenAi,
     /// A keyed OpenAI-compatible engine, by its registry id: its label, aliases and store come from its row.
     Compat(&'static str),
+    /// The OpenCode Go subscription's key: read only to show its quota (`opencode_go_usage`), never to answer.
+    OpenCodeGo,
 }
 
 impl SecretTarget {
     pub(crate) fn from_arg(arg: &str) -> Option<Self> {
+        if ["opencode-go", "opencodego"].iter().any(|a| arg.eq_ignore_ascii_case(a)) {
+            return Some(Self::OpenCodeGo);
+        }
         let engine = registry::ENGINES.iter().find(|e| e.key_aliases.iter().any(|a| arg.eq_ignore_ascii_case(a)))?;
         match engine.api {
             Some(api::Engine::Anthropic) => Some(Self::Anthropic),
@@ -451,6 +456,7 @@ impl SecretTarget {
             Self::Anthropic => "Anthropic",
             Self::OpenAi => "OpenAI",
             Self::Compat(id) => registry::get(id).map_or(id, |row| row.label),
+            Self::OpenCodeGo => "OpenCode Go",
         }
     }
 }

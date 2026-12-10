@@ -108,6 +108,27 @@ impl HudModel {
         self
     }
 
+    /// The same model with the OpenCode Go subscription in its quota panel (`Quota::with_opencode_go`).
+    pub(super) fn with_opencode_go(mut self, report: Option<&crate::opencode_go_usage::Report>, now_ms: u64) -> Self {
+        self.quota = self.quota.with_opencode_go(report, now_ms);
+        #[cfg(test)]
+        {
+            self.segments = self.quota.segments();
+        }
+        self
+    }
+
+    /// The same model without the quotas the user took off the board (`/cuotas`, `quota::shown`). Only the panel
+    /// changes: the low-quota alerts still read every provider.
+    pub(super) fn shown(mut self) -> Self {
+        self.quota = self.quota.without(&super::quota::shown::hidden());
+        #[cfg(test)]
+        {
+            self.segments = self.quota.segments();
+        }
+        self
+    }
+
     /// The quota windows under `LOW_SHARE` (bandeja S2).
     pub(super) fn lows(&self) -> &[Low] { &self.lows }
 

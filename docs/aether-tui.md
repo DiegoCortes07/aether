@@ -1623,6 +1623,27 @@ is the HUD row (`Sin confirmar`, `Conexión perdida`…); no extra age rule is i
 **DeepSeek's balance** is the one reading the terminal fetches itself (T20f, S27; see «After the redesign»): the observer's
 `Usage` reply holds plan windows, not money. With no key stored it is not shown at all, as on the desktop.
 
+## Choosing the quotas, and OpenCode Go (`odd/tasks/cuotas-configurables-opencode-go.md`; S1, S2)
+
+**Choosing (S1).** `/cuotas` lists the quotas on screen and the hidden ones; `/cuotas quitar <nombre>` (or `ocultar`)
+takes one off and `/cuotas agregar <nombre>` (or `mostrar`, `añadir`) brings it back; `todas` names every one. A name
+is a quota's drawn name or one of its other words (`antigravity`/`agy`, `opencode go`/`go`, a direct API's id or label),
+whatever the case, accents, hyphens and blanks. The choice applies from the next frame to the right column of
+«Riel · Órbita», its one-line form over the chat and the classic `Cuotas` panel, and is saved in `tui-settings.json`
+(`{"hidden_quotas": ["codex"]}`; an empty list removes the key, an id this build does not know is kept). A choice that
+cannot be saved holds for the session and the chat says so. Hiding only changes the board: readings, low-quota alerts
+and AETHER's quota brief are unchanged. `tui/quota/shown.rs` holds the set; the HUD applies it last (`HudModel::shown`).
+
+**OpenCode Go (S2).** The subscription documents one usage endpoint (https://opencode.ai/docs/go/):
+`GET https://opencode.ai/inference/go/v1/usage` with `Authorization: Bearer <oc_sk_ key>`, answering
+`usage.{rolling,weekly,monthly}.{status,percent,resetsAt}`. `opencode_go_usage.rs` asks it (no redirects, 64 KiB cap,
+10 s timeout, only that host) and turns the three meters into the batteries `5h`, `Sem` and `Mes`, each with its reset;
+a missing or malformed meter makes the whole answer «respuesta inesperada», never a zero. 401 reads «clave rechazada»,
+403 (`EntitlementError`) «la clave no tiene OpenCode Go», no key «sin clave: /key opencode-go». The key is saved with
+`/key opencode-go` in the OS credential store (account `opencode-go-api-key`, audit kind `opencode_go_key`), read by a
+background thread every minute (a good answer is reused for two minutes; a saved key forces a read), and never while
+`AETHER_OFFLINE=1`. OpenCode's own sign-in is not read: its `auth.json` holds no `oc_sk_` key for Go.
+
 ## Quota panel (T17a; S23, S13)
 
 `⚡ Cuotas` is its own rounded box (`tui/quota.rs`), one block per provider (Claude, Codex, Antigravity, the HUD's order and the
@@ -1846,7 +1867,8 @@ walks the table through the loop and fails when a listed command is answered by 
 | Command | Usage | What it does |
 | --- | --- | --- |
 | `provider` | `/provider <deepseek\|auto\|agy\|claude\|openai>` | abre el selector de proveedor (alone) or saves the choice |
-| `key` | `/key deepseek` | guarda la clave de DeepSeek (secret entry) |
+| `key` | `/key deepseek` | guarda la clave de DeepSeek (secret entry); `/key opencode-go` guarda la de OpenCode Go, solo para su cuota |
+| `cuotas` | `/cuotas [agregar\|quitar <nombre>]` | elige qué cuotas se muestran (se guarda) |
 | `login` | `/login openai` | inicia sesión con OpenAI (Codex): only says how, Radar never logs in |
 | `model` | `/model <nombre>` | elige la mente de AETHER: proveedor y modelo (alone: opens the two-step picker; with a name: sets the active provider's model) |
 | `effort` | `/effort <nivel>` | elige el esfuerzo de pensamiento del modelo (alone: opens the effort modal; with a level: sets it; `default`: forgets it) |

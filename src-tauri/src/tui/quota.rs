@@ -39,8 +39,12 @@ use ratatui::text::{Line, Span};
 
 #[cfg(test)]
 mod tests;
+pub(super) mod shown;
 
 pub(super) const TITLE: &str = "Cuotas";
+/// The panel id and name of the OpenCode Go subscription (`with_opencode_go`).
+pub(super) const OPENCODE_GO: &str = "opencode-go";
+pub(super) const OPENCODE_GO_NAME: &str = "OpenCode Go";
 
 const SIN_LECTURA: &str = "sin lectura";
 /// The agent key of the one provider that reports money instead of windows.
@@ -194,6 +198,14 @@ fn why(reason: &str) -> &'static str {
     }
 }
 
+/// Why OpenCode Go has no reading, in fixed words; any other reason is «respuesta inesperada».
+fn go_why(reason: &str) -> &'static str {
+    match reason {
+        "no_subscription" => "la clave no tiene OpenCode Go",
+        other => why(other),
+    }
+}
+
 /// An amount as text: dollars with two decimals (four under a cent), any other currency after its amount.
 fn money(total: f64, currency: &str) -> String {
     match currency {
@@ -275,7 +287,7 @@ pub(super) enum Level {
 impl Quota {
     /// Every provider without a reading: what the panel shows with no observer connection.
     pub(super) fn empty() -> Self {
-        quota_model(&[], None, 0)
+        quota_model(&[], None, 0).without(&shown::hidden())
     }
 
     /// One plain summary per provider, the shape the session tests read.
@@ -323,6 +335,32 @@ impl Quota {
         if let Some(Body::Missing { reason }) = self.entries.iter_mut().find(|e| e.id == AGY).map(|e| &mut e.body) {
             *reason = status.and_then(agy_copy);
         }
+        self
+    }
+
+    /// The same panel with the OpenCode Go subscription after the other subscriptions, replacing an earlier reading.
+    /// Its windows are exactly what OpenCode's usage endpoint answered (`opencode_go_usage`): the five-hour window, the
+    /// week and the month, each with its reset time. Without a key, or when the reading failed, it says why in fixed
+    /// words and draws no bar; before the first reading it is the quiet «sin lectura». Never an invented number (S13).
+    pub(super) fn with_opencode_go(mut self, report: Option<&crate::opencode_go_usage::Report>, now_ms: u64) -> Self {
+        use crate::opencode_go_usage::Report as Go;
+        self.entries.retain(|e| e.id != OPENCODE_GO);
+        let body = match report {
+            None => Body::Missing { reason: None },
+            Some(Go::NoKey) => Body::Missing { reason: Some("sin clave: /key opencode-go".into()) },
+            Some(Go::Error { reason }) => Body::Missing { reason: Some(go_why(reason).into()) },
+            Some(Go::Ok { windows, .. }) if windows.is_empty() => Body::Missing { reason: None },
+            Some(Go::Ok { windows, .. }) => Body::Windows(windows.iter().map(|w| Battery::new(w, now_ms)).collect()),
+        };
+        // After the last subscription (Claude, Codex, Antigravity), before any money row.
+        let at = self.entries.iter().rposition(|e| ["claude", "codex", AGY].contains(&e.id)).map_or(0, |i| i + 1);
+        self.entries.insert(at, Entry { id: OPENCODE_GO, name: OPENCODE_GO_NAME, plan: None, age: None, body });
+        self
+    }
+
+    /// The same panel without the quotas the user took off the board (`/cuotas quitar`, `shown`).
+    pub(super) fn without(mut self, hidden: &[String]) -> Self {
+        self.entries.retain(|e| !hidden.iter().any(|id| id == e.id));
         self
     }
 
@@ -1146,7 +1184,7 @@ impl Quota {
                 Body::Missing { reason } => {
                     out.extend(named(name, vec![Span::styled(SIN_LECTURA, Style::new().fg(theme::MUTED))], width));
                     // Why, under it, only when the column has room for the whole of it.
-                    if let Some(why) = reason.as_ref().map(|r| format!("({r})")).filter(|why| entry.id == AGY && cells(why) <= width) {
+                    if let Some(why) = reason.as_ref().map(|r| format!("({r})")).filter(|why| [AGY, OPENCODE_GO].contains(&entry.id) && cells(why) <= width) {
                         out.push(spread(Vec::new(), vec![Span::styled(why, Style::new().fg(theme::MUTED))], width));
                     }
                 }

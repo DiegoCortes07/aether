@@ -839,7 +839,7 @@ fn no_match_and_no_slash_mean_no_popup() {
 
 #[test]
 fn a_complete_word_shows_its_usage_as_one_row_or_nothing_for_a_word_that_is_no_command() {
-    for (line, usage) in [("/provider ", "/provider <motor>"), ("/PROVIDER au", "/provider <motor>"), ("/key deepseek", "/key deepseek|anthropic|openai"), ("/login ", "/login openai"), ("/model ", "/model <nombre>"), ("/model x", "/model <nombre>")] {
+    for (line, usage) in [("/provider ", "/provider <motor>"), ("/PROVIDER au", "/provider <motor>"), ("/key deepseek", "/key deepseek|anthropic|openai|opencode-go"), ("/login ", "/login openai"), ("/model ", "/model <nombre>"), ("/model x", "/model <nombre>")] {
         match slashing(line).preview() {
             Some(Preview::Usage(c)) => assert_eq!(c.usage, usage, "{line:?}"),
             other => panic!("{line:?}: {other:?}"),

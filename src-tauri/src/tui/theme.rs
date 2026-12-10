@@ -89,7 +89,7 @@ pub(super) fn identity(key: &str) -> Identity {
         "agy" | "gemini" => ("✦", Color::Rgb(188, 150, 255)),
         "codex" | "openai" => ("⬡", Color::Rgb(66, 214, 166)),
         "deepseek" => ("◈", Color::Rgb(77, 107, 254)),
-        "opencode" => ("ϟ", Color::Rgb(122, 166, 255)),
+        "opencode" | "opencode-go" => ("ϟ", Color::Rgb(122, 166, 255)),
         _ => ("◇", Color::Cyan),
     };
     Identity { icon, color }

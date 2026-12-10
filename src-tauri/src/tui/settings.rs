@@ -124,6 +124,29 @@ pub(super) fn save_ornament(name: &str, on: bool) -> io::Result<()> {
     .map(drop)
 }
 
+/// The key of the quotas taken off the board (`/cuotas`): `{"hidden_quotas": ["codex", "deepseek"]}`.
+const HIDDEN_QUOTAS: &str = "hidden_quotas";
+
+/// The ids of the quotas the settings hide, in their order; none when there is no file, no root, no such key or it is
+/// not a list (an entry that is not text, or blank, is left out).
+pub(super) fn saved_hidden_quotas() -> Vec<String> {
+    let settings = root().map(|root| read(&root.join(FILE))).unwrap_or_default();
+    let Some(Value::Array(ids)) = settings.get(HIDDEN_QUOTAS) else { return Vec::new() };
+    ids.iter().filter_map(Value::as_str).map(str::trim).filter(|id| !id.is_empty()).map(str::to_owned).collect()
+}
+
+/// Saves the hidden quotas (`/cuotas`), keeping every other key of the file; an empty list removes the key. Fails,
+/// changing nothing, when there is no data root or the file cannot be written.
+pub(super) fn save_hidden_quotas(ids: &[String]) -> io::Result<()> {
+    update(|settings| {
+        settings.remove(HIDDEN_QUOTAS);
+        if !ids.is_empty() {
+            settings.insert(HIDDEN_QUOTAS.to_owned(), Value::Array(ids.iter().cloned().map(Value::String).collect()));
+        }
+    })
+    .map(drop)
+}
+
 /// The names this computer gives the host's terminals (terminal-manager S8 `/alias`, `r` on the radar), by host id.
 pub(crate) type Aliases = std::collections::BTreeMap<String, String>;
 /// The key of the names: `{"aliases": {"<host id>": "<name>"}}`.

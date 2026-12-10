@@ -999,3 +999,59 @@ fn two_antigravity_families_keep_their_name_on_every_window_the_week_too() {
     }
     assert!(rail[name + 1].ends_with(" 90%") && rail[name + 4].ends_with(" 60%"), "{rail:#?}");
 }
+
+// ---- OpenCode Go (cuotas-configurables-opencode-go S2) ------------------------------------------------------------
+
+fn go_ok(windows: Vec<UsageWindow>) -> crate::opencode_go_usage::Report {
+    crate::opencode_go_usage::Report::Ok { windows, limited: vec![], updated_ms: NOW }
+}
+
+/// The three meters OpenCode answers are drawn as they came: five hours, week and month, what is LEFT of each and its
+/// reset, after the other subscriptions and before any money row.
+#[test]
+fn opencode_go_draws_its_three_windows_after_the_subscriptions() {
+    let go = go_ok(vec![window("5 hours", Some(300), 30.0, Some(60 * MIN)), window("Weekly", Some(10_080), 100.0, Some(2 * 1440 * MIN)), window("Mes", None, 50.0, Some(20 * 1440 * MIN))]);
+    let q = model(&[], None).with_opencode_go(Some(&go), NOW).with_balance(Some(&Report::Ok { available: true, currency: "USD".into(), total: 5.0, granted: 0.0, topped_up: 5.0, updated_ms: 1 }));
+    assert_eq!(q.entries.iter().map(|e| e.id).collect::<Vec<_>>(), ["claude", "codex", "agy", OPENCODE_GO, "deepseek"]);
+    let labels: Vec<_> = batteries(&q, OPENCODE_GO).iter().map(|b| b.label.clone()).collect();
+    assert_eq!(labels, ["5h", "Sem", "Mes"]);
+    let texts: Vec<_> = batteries(&q, OPENCODE_GO).iter().map(|b| b.text(true)).collect();
+    assert_eq!(texts, ["70% restante", "0% restante", "50% restante"]);
+    let rail: Vec<String> = q.rail_lines(40).iter().map(|l| l.to_string()).collect();
+    assert!(rail.iter().any(|l| l.contains("OpenCode Go")), "{rail:#?}");
+    assert!(rail.iter().any(|l| l.contains("5h") && l.contains("70%")), "{rail:#?}");
+}
+
+/// No key, a refused key, a key without Go or a failed reading say so in fixed words and never draw a bar; before the
+/// first reading the provider is the quiet «sin lectura». A second reading replaces the first.
+#[test]
+fn opencode_go_without_a_reading_says_why_and_invents_no_number() {
+    use crate::opencode_go_usage::Report as Go;
+    for (report, why) in [
+        (Some(Go::NoKey), Some("sin clave: /key opencode-go")),
+        (Some(Go::Error { reason: "unauthorized".into() }), Some("clave rechazada")),
+        (Some(Go::Error { reason: "no_subscription".into() }), Some("la clave no tiene OpenCode Go")),
+        (Some(Go::Error { reason: "network".into() }), Some("sin conexión")),
+        (Some(Go::Error { reason: "anything".into() }), Some("respuesta inesperada")),
+        (None, None),
+    ] {
+        let q = model(&[], None).with_opencode_go(Some(&go_ok(vec![window("5 hours", Some(300), 10.0, None)])), NOW).with_opencode_go(report.as_ref(), NOW);
+        let entry = q.entries.iter().filter(|e| e.id == OPENCODE_GO).collect::<Vec<_>>();
+        assert_eq!(entry.len(), 1, "one OpenCode Go row");
+        assert_eq!(entry[0].body, Body::Missing { reason: why.map(str::to_owned) }, "{report:?}");
+        let rail: String = q.rail_lines(40).iter().map(|l| l.to_string()).collect::<Vec<_>>().join("\n");
+        assert!(!rail.lines().any(|l| l.contains("OpenCode Go") && l.contains('%')), "{rail}");
+    }
+}
+
+/// A quota the user took off the board is not drawn anywhere: the right column, its one-line form and the classic panel.
+#[test]
+fn a_hidden_quota_leaves_every_form_of_the_panel() {
+    let usage = [plan(Agent::Codex, vec![window("5 hours", Some(300), 20.0, Some(60 * MIN))]), plan(Agent::Claude, vec![window("5 hours", Some(300), 40.0, Some(60 * MIN))])];
+    let q = model(&usage, None).without(&["codex".to_owned()]);
+    assert_eq!(q.entries.iter().map(|e| e.id).collect::<Vec<_>>(), ["claude", "agy"]);
+    let rail: String = q.rail_lines(40).iter().map(|l| l.to_string()).collect::<Vec<_>>().join("\n");
+    assert!(!rail.contains("Codex") && rail.contains("Claude"), "{rail}");
+    assert!(!q.rail_line(80).to_string().contains("80%"), "Codex's 80% left is not in the line over the chat");
+    assert!(text(&q, 50, 10).iter().all(|l| !l.contains("Codex")));
+}

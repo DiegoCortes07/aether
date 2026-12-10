@@ -59,9 +59,9 @@ pub(crate) const PROVIDER_USAGE: &str = "/provider <motor>: auto | deepseek | ag
 pub(crate) const API_HELP: &str = "anthropic-api y openai-api: facturación por clave API (no sesión CLI). Guarda tu clave con /key anthropic o /key openai y elige modelo con /model y /effort. /prompt guardar no guarda mensajes de API directa. local: un servidor en tu propio PC (Ollama), sin clave ni cobro; solo si lo eliges, nunca entra en auto ni en el respaldo. Elige su modelo con /model <nombre>. openrouter: API compatible con OpenAI, facturación en tu cuenta de OpenRouter (AETHER no estima el gasto); guarda tu clave con /key openrouter y elige el modelo con /model <proveedor/modelo>; solo si lo eliges, nunca entra en auto. groq, kimi, zai y gemini funcionan igual: /key groq, /key kimi (o moonshot), /key zai o /key gemini, y /model <nombre>.";
 
 /// `clear` stays the last row: the key machine's tests walk the table up to it.
-pub(crate) const COMMANDS: [Command; 69] = [
+pub(crate) const COMMANDS: [Command; 70] = [
     Command { name: "provider", usage: "/provider <motor>", about: "abre el selector de proveedor", takes_args: true },
-    Command { name: KEY, usage: "/key deepseek|anthropic|openai", about: "guarda API key (DeepSeek/Anthropic/OpenAI)", takes_args: true },
+    Command { name: KEY, usage: "/key deepseek|anthropic|openai|opencode-go", about: "guarda API key (DeepSeek/Anthropic/OpenAI; OpenCode Go para su cuota)", takes_args: true },
     Command { name: "login", usage: "/login openai", about: "inicia sesión con OpenAI (Codex)", takes_args: true },
     Command { name: "model", usage: "/model <nombre>", about: "elige la mente de AETHER: proveedor y modelo", takes_args: true },
     Command { name: "effort", usage: "/effort <nivel>", about: "elige el esfuerzo de pensamiento del modelo", takes_args: true },
@@ -128,6 +128,7 @@ pub(crate) const COMMANDS: [Command; 69] = [
     Command { name: "planet", usage: "/planet [corazón|nombre]", about: "enciende o apaga el corazón o el nombre del planeta (se guarda)", takes_args: true },
     Command { name: "prs", usage: "/prs", about: "PRs abiertos del proyecto con semáforo de CI: verde, rojo o pendiente (solo lectura)", takes_args: false },
     Command { name: "interfaz", usage: "/interfaz [riel|clásica]", about: "cambia entre la interfaz clásica y Riel · Órbita (se guarda)", takes_args: true },
+    Command { name: "cuotas", usage: "/cuotas [agregar|quitar <nombre>]", about: "elige qué cuotas se muestran en pantalla (se guarda)", takes_args: true },
     Command { name: "integrador", usage: "/integrador", about: "muestra la fase y la salida enmascarada del integrador", takes_args: false },
     Command { name: "stop-integrator", usage: "/stop-integrator <misión|id>", about: "detiene el integrador (pide confirmación)", takes_args: true },
     Command { name: "integrator-prompt", usage: "/integrator-prompt <id>", about: "abre el aviso del integrador si necesita tu respuesta", takes_args: true },
@@ -254,6 +255,22 @@ impl Preview {
                 let current = super::interface::current();
                 for (word, which) in [("riel", super::interface::Interface::Rail), ("clásica", super::interface::Interface::Classic)] {
                     add(word.to_owned(), if which == current { "en uso" } else { "cambia a esta" }.to_owned());
+                }
+            }
+            "cuotas" => {
+                // The verb first; after it, every quota with what the verb would do to it.
+                match typed.split_once(char::is_whitespace) {
+                    None => {
+                        add("quitar".to_owned(), "oculta una cuota".to_owned());
+                        add("agregar".to_owned(), "vuelve a mostrar una cuota".to_owned());
+                    }
+                    Some((verb, _)) => {
+                        if let Some(show) = super::quota::shown::shows(verb) {
+                            for (name, _) in super::quota::shown::choices().into_iter().filter(|(_, on)| *on != show) {
+                                add(format!("{verb} {name}"), if show { "oculta: la muestra" } else { "en pantalla: la oculta" }.to_owned());
+                            }
+                        }
+                    }
                 }
             }
             "profile" => for (name, active) in &context.profiles {
