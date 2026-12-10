@@ -327,7 +327,7 @@ impl TranscriptStore {
                 } else {
                     if let Some(blocks) = msg["content"].as_array() {
                         for b in blocks {
-                            if b["type"] == "toolCall" && sensitive(&b["arguments"].to_string()) {
+                            if b["type"] == "toolCall" && sensitive_value(&b["arguments"]) {
                                 if let Some(id) = b["id"].as_str() { sensitive_calls.insert(id.to_owned()); }
                             }
                         }
@@ -349,8 +349,33 @@ impl TranscriptStore {
 }
 /// Best-effort sensitive tool-argument heuristic, not an access-control check.
 pub fn sensitive(s: &str) -> bool {
-    let s = s.to_ascii_lowercase();
-    [".env", "credentials", "id_rsa", "private_key", ".npmrc", ".netrc"].iter().any(|p| s.contains(p))
+    let bytes = s.as_bytes();
+    if bytes.len() < 4 { return false; }
+    const PATTERNS: [&[u8]; 6] = [b".env", b"credentials", b"id_rsa", b"private_key", b".npmrc", b".netrc"];
+    PATTERNS.iter().any(|p| bytes.len() >= p.len() && bytes.windows(p.len()).any(|w| w.eq_ignore_ascii_case(p)))
+}
+/// Zero-allocation equivalent of `sensitive(&v.to_string())` for parsed JSON values.
+pub(crate) fn sensitive_value(v: &Value) -> bool {
+    match v {
+        Value::String(s) => sensitive(s),
+        Value::Array(items) => items.iter().any(sensitive_value),
+        Value::Object(map) => map.iter().any(|(k, val)| sensitive(k) || sensitive_value(val)),
+        _ => false,
+    }
+}
+fn is_stripped_message_key(k: &str) -> bool {
+    k.eq_ignore_ascii_case("signature")
+        || k.eq_ignore_ascii_case("thinkingsignature")
+        || k.eq_ignore_ascii_case("provider")
+        || k.eq_ignore_ascii_case("model")
+        || k.eq_ignore_ascii_case("usage")
+        || k.eq_ignore_ascii_case("headers")
+        || k.eq_ignore_ascii_case("authorization")
+        || k.eq_ignore_ascii_case("api_key")
+        || k.eq_ignore_ascii_case("token")
+}
+pub(crate) fn is_stripped_content_key(k: &str) -> bool {
+    k.eq_ignore_ascii_case("signature") || k.eq_ignore_ascii_case("thinkingsignature")
 }
 // Message transport fields and content-block replay metadata are not tool payloads.
 fn sanitize_message(v: &Value) -> Value {
@@ -359,7 +384,7 @@ fn sanitize_message(v: &Value) -> Value {
     if let Some(role @ ("system" | "developer")) = m.get("role").and_then(Value::as_str) {
         return serde_json::json!({"role": role, "content": "[system prompt omitted]"});
     }
-    Value::Object(m.iter().filter(|(k, _)| !matches!(k.to_ascii_lowercase().as_str(), "signature" | "thinkingsignature" | "provider" | "model" | "usage" | "headers" | "authorization" | "api_key" | "token"))
+    Value::Object(m.iter().filter(|(k, _)| !is_stripped_message_key(k))
         .map(|(k, v)| (k.clone(), if k == "content" { sanitize_content(v) } else { sanitize_field(k, v) })).collect())
 }
 /// Filter parsed content blocks; tool payload containers remain ordinary data.
@@ -368,14 +393,13 @@ pub fn sanitize_content(v: &Value) -> Value {
     Value::Array(blocks.iter().map(|block| {
         let Some(m) = block.as_object() else { return sanitize(block); };
         if m.get("type").and_then(Value::as_str) == Some("image") { return Value::String("[image omitted]".into()); }
-        Value::Object(m.iter().filter(|(k, _)| !matches!(k.to_ascii_lowercase().as_str(), "signature" | "thinkingsignature"))
+        Value::Object(m.iter().filter(|(k, _)| !is_stripped_content_key(k))
             .map(|(k, v)| (k.clone(), sanitize_field(k, v))).collect())
     }).collect())
 }
 // Ask the shared filter whether this key masks a value, without filtering serialized JSON.
 pub fn sanitize_field(key: &str, value: &Value) -> Value {
-    const PROBE: &str = "transcriptvalue";
-    if !crate::assistant::redact(&format!("{key}: {PROBE}")).contains(PROBE) {
+    if crate::assistant::field_key_is_sensitive(key) {
         mask_text_leaves(value)
     } else {
         sanitize(value)

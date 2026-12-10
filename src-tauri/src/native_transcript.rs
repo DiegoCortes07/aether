@@ -1,9 +1,9 @@
 //! Read-only, bounded access to retained Claude Code, Codex and Antigravity JSONL transcripts.
 //! Pi keeps its own reader (`pi_transcript`). Callers select a session by source, id and, for a
 //! Claude subagent, its actor id; they never pass filesystem paths, and none are returned.
-use crate::pi_transcript::{entry_is_link, meta_is_regular, modified_ms, network, regular, resolve_session, safe_id, sanitize, sanitize_content, sensitive};
+use crate::pi_transcript::{entry_is_link, is_stripped_content_key, meta_is_regular, modified_ms, network, regular, resolve_session, safe_id, sanitize, sanitize_content, sanitize_field, sensitive_value};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use crate::session_timeline::{Format, Timeline};
 use std::{collections::HashSet, fs, io::{BufRead, BufReader, Read, Seek, SeekFrom}, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::UNIX_EPOCH};
 
@@ -630,62 +630,242 @@ fn stream(source: NativeSource, file: impl Read, from: Option<Resumed>) -> Resul
 }
 
 
-fn claude(raw: &Value, calls: &mut HashSet<String>) -> Value {
-    let mut out = sanitize(raw);
-    // Subagent progress nests a whole record; filter it with the same call set.
-    if raw["type"] == "progress" && raw["data"]["message"].is_object() { out["data"]["message"] = claude(&raw["data"]["message"], calls); }
-    if out["toolUseResult"]["file"]["base64"].is_string() { out["toolUseResult"]["file"]["base64"] = json!("[image omitted]"); }
-    let Some(blocks) = raw["message"]["content"].as_array() else { return out };
-    let mut content = sanitize_content(&raw["message"]["content"]);
-    let mut withheld = false;
-    if let Some(parts) = content.as_array_mut() {
-        for (block, part) in blocks.iter().zip(parts.iter_mut()) {
-            match block["type"].as_str() {
-                Some("redacted_thinking") => *part = json!("[redacted thinking omitted]"),
-                Some("tool_use") => if sensitive(&block["input"].to_string()) { if let Some(id) = block["id"].as_str() { calls.insert(id.to_owned()); } },
-                Some("tool_result") => {
-                    if block["tool_use_id"].as_str().is_some_and(|id| calls.contains(id)) { part["content"] = json!(WITHHELD); withheld = true; }
-                    else if block["content"].is_array() { part["content"] = sanitize_content(&block["content"]); }
+fn sanitize_claude_tool_use_result(v: &Value) -> Value {
+    let Some(obj) = v.as_object() else { return sanitize(v); };
+    if !obj.get("file").and_then(|f| f.get("base64")).is_some_and(Value::is_string) {
+        return sanitize(v);
+    }
+    let mut out = Map::with_capacity(obj.len());
+    for (k, val) in obj {
+        if k == "file" {
+            if let Some(fobj) = val.as_object() {
+                let mut fout = Map::with_capacity(fobj.len());
+                for (fk, fval) in fobj {
+                    if fk == "base64" && fval.is_string() {
+                        fout.insert(fk.clone(), json!("[image omitted]"));
+                    } else {
+                        fout.insert(fk.clone(), sanitize_field(fk, fval));
+                    }
                 }
-                _ => {}
+                out.insert(k.clone(), Value::Object(fout));
+                continue;
             }
         }
+        out.insert(k.clone(), sanitize_field(k, val));
     }
-    out["message"]["content"] = content;
-    // Claude repeats the tool output in `toolUseResult`; never let it bypass the withheld block.
-    if withheld && out.get("toolUseResult").is_some() { out["toolUseResult"] = json!(WITHHELD); }
-    out
+    Value::Object(out)
 }
 
-fn codex(raw: &Value, calls: &mut HashSet<String>) -> Value {
-    let mut out = sanitize(raw);
-    let payload = &raw["payload"];
-    let call = payload["call_id"].as_str();
-    // Compaction repeats earlier items; run each through the same filter and call set.
-    let replaced = (raw["type"] == "compacted").then(|| payload["replacement_history"].as_array()).flatten()
-        .map(|items| items.iter().map(|item| codex(&json!({"type":"response_item","payload":item}), calls)["payload"].clone()).collect::<Vec<_>>());
-    let Some(fields) = out.get_mut("payload").and_then(Value::as_object_mut) else { return out };
-    if let Some(items) = replaced { fields.insert("replacement_history".into(), Value::Array(items)); }
-    if raw["type"] == "event_msg" && payload["type"] == "user_message" {
-        if let Some(images) = fields.get_mut("images").and_then(Value::as_array_mut) { for image in images { *image = json!("[image omitted]"); } }
-    }
-    match (raw["type"].as_str(), payload["type"].as_str()) {
-        (_, Some("reasoning")) => { fields.remove("encrypted_content"); }
-        (_, Some("function_call" | "custom_tool_call" | "local_shell_call")) => {
-            let args = [&payload["arguments"], &payload["input"], &payload["action"]].iter().map(|v| v.to_string()).collect::<String>();
-            if let (true, Some(id)) = (sensitive(&args), call) { calls.insert(id.to_owned()); }
+fn sanitize_claude_blocks(blocks: &[Value], calls: &mut HashSet<String>) -> (Value, bool) {
+    let mut parts = Vec::with_capacity(blocks.len());
+    let mut withheld = false;
+    for block in blocks {
+        let Some(m) = block.as_object() else {
+            parts.push(sanitize(block));
+            continue;
+        };
+        match m.get("type").and_then(Value::as_str) {
+            Some("image") => {
+                parts.push(Value::String("[image omitted]".into()));
+                continue;
+            }
+            Some("redacted_thinking") => {
+                parts.push(json!("[redacted thinking omitted]"));
+                continue;
+            }
+            Some("tool_use") => {
+                if m.get("input").is_some_and(sensitive_value) {
+                    if let Some(id) = m.get("id").and_then(Value::as_str) {
+                        calls.insert(id.to_owned());
+                    }
+                }
+            }
+            Some("tool_result") => {
+                let is_withheld = m.get("tool_use_id").and_then(Value::as_str).is_some_and(|id| calls.contains(id));
+                if is_withheld { withheld = true; }
+                let mut part = Map::with_capacity(m.len() + usize::from(is_withheld));
+                for (k, v) in m {
+                    if is_stripped_content_key(k) { continue; }
+                    if k == "content" {
+                        if is_withheld {
+                            part.insert(k.clone(), json!(WITHHELD));
+                        } else if v.is_array() {
+                            part.insert(k.clone(), sanitize_content(v));
+                        } else {
+                            part.insert(k.clone(), sanitize_field(k, v));
+                        }
+                    } else {
+                        part.insert(k.clone(), sanitize_field(k, v));
+                    }
+                }
+                if is_withheld && !part.contains_key("content") {
+                    part.insert("content".into(), json!(WITHHELD));
+                }
+                parts.push(Value::Object(part));
+                continue;
+            }
+            _ => {}
         }
-        (_, Some("function_call_output" | "custom_tool_call_output")) => if call.is_some_and(|id| calls.contains(id)) { fields.insert("output".into(), json!(WITHHELD)); },
-        (_, Some("message")) => if let (Some(raw), Some(parts)) = (payload["content"].as_array(), fields.get_mut("content").and_then(Value::as_array_mut)) {
-            for (block, part) in raw.iter().zip(parts.iter_mut()) { if block["type"] == "input_image" { *part = json!("[image omitted]"); } }
-        },
-        // Command events repeat a call's output; withhold them with the call.
-        (Some("event_msg"), _) => if call.is_some_and(|id| calls.contains(id)) {
-            for key in ["stdout", "stderr", "aggregated_output", "formatted_output", "output", "result"] { if fields.contains_key(key) { fields.insert(key.into(), json!(WITHHELD)); } }
-        },
-        _ => {}
+        let part = m.iter()
+            .filter(|(k, _)| !is_stripped_content_key(k))
+            .map(|(k, v)| (k.clone(), sanitize_field(k, v)))
+            .collect();
+        parts.push(Value::Object(part));
     }
-    out
+    (Value::Array(parts), withheld)
+}
+
+/// Single-pass Claude record filter: avoids sanitizing nested `progress.data.message`, `message.content`,
+/// `tool_result` arrays, `redacted_thinking`, `toolUseResult.file.base64`, or withheld results more than once.
+fn claude(raw: &Value, calls: &mut HashSet<String>) -> Value {
+    let Some(obj) = raw.as_object() else { return sanitize(raw); };
+    let is_progress_nested = obj.get("type").and_then(Value::as_str) == Some("progress")
+        && obj.get("data").and_then(|d| d.get("message")).is_some_and(Value::is_object);
+    // Preserve exact call-set update order: nested `progress.data.message` runs before `message.content`.
+    let nested_progress_msg = is_progress_nested.then(|| claude(&obj["data"]["message"], calls));
+    let message_blocks = obj.get("message").and_then(|m| m.get("content")).and_then(Value::as_array)
+        .map(|blocks| sanitize_claude_blocks(blocks, calls));
+    let withheld = message_blocks.as_ref().is_some_and(|(_, w)| *w);
+    let mut message_content = message_blocks.map(|(c, _)| c);
+    let mut nested_msg = nested_progress_msg;
+
+    let mut out = Map::with_capacity(obj.len());
+    for (k, v) in obj {
+        if k == "data" && nested_msg.is_some() {
+            if let Some(dobj) = v.as_object() {
+                let mut dout = Map::with_capacity(dobj.len());
+                for (dk, dv) in dobj {
+                    if dk == "message" {
+                        if let Some(mval) = nested_msg.take() {
+                            dout.insert(dk.clone(), mval);
+                            continue;
+                        }
+                    }
+                    dout.insert(dk.clone(), sanitize_field(dk, dv));
+                }
+                out.insert(k.clone(), Value::Object(dout));
+                continue;
+            }
+        }
+        if k == "message" && message_content.is_some() {
+            if let Some(mobj) = v.as_object() {
+                let mut mout = Map::with_capacity(mobj.len());
+                for (mk, mv) in mobj {
+                    if mk == "content" {
+                        if let Some(cval) = message_content.take() {
+                            mout.insert(mk.clone(), cval);
+                            continue;
+                        }
+                    }
+                    mout.insert(mk.clone(), sanitize_field(mk, mv));
+                }
+                out.insert(k.clone(), Value::Object(mout));
+                continue;
+            }
+        }
+        if k == "toolUseResult" {
+            // Claude repeats the tool output in `toolUseResult`; never let it bypass the withheld block.
+            if withheld {
+                out.insert(k.clone(), json!(WITHHELD));
+            } else {
+                out.insert(k.clone(), sanitize_claude_tool_use_result(v));
+            }
+            continue;
+        }
+        out.insert(k.clone(), sanitize_field(k, v));
+    }
+    Value::Object(out)
+}
+
+/// Single-pass Codex record filter: skips sanitizing fields that are omitted, replaced, or withheld
+/// (`replacement_history`, `encrypted_content`, `images`, `input_image`, withheld tool outputs).
+fn codex(raw: &Value, calls: &mut HashSet<String>) -> Value {
+    let Some(obj) = raw.as_object() else { return sanitize(raw); };
+    let Some(payload_obj) = obj.get("payload").and_then(Value::as_object) else { return sanitize(raw); };
+    let raw_type = obj.get("type").and_then(Value::as_str);
+    let payload_type = payload_obj.get("type").and_then(Value::as_str);
+    let call = payload_obj.get("call_id").and_then(Value::as_str);
+
+    // Compaction repeats earlier items; run each through the same filter and call set.
+    let replaced = (raw_type == Some("compacted"))
+        .then(|| payload_obj.get("replacement_history").and_then(Value::as_array))
+        .flatten()
+        .map(|items| items.iter().map(|item| codex(&json!({"type":"response_item","payload":item}), calls)["payload"].clone()).collect::<Vec<_>>());
+
+    if matches!(payload_type, Some("function_call" | "custom_tool_call" | "local_shell_call")) {
+        let is_sens = payload_obj.get("arguments").is_some_and(sensitive_value)
+            || payload_obj.get("input").is_some_and(sensitive_value)
+            || payload_obj.get("action").is_some_and(sensitive_value);
+        if let (true, Some(id)) = (is_sens, call) {
+            calls.insert(id.to_owned());
+        }
+    }
+
+    let is_withheld_call = call.is_some_and(|id| calls.contains(id));
+    let withhold_output = is_withheld_call && matches!(payload_type, Some("function_call_output" | "custom_tool_call_output"));
+    let withhold_event = raw_type == Some("event_msg") && is_withheld_call;
+    let is_user_msg_event = raw_type == Some("event_msg") && payload_type == Some("user_message");
+    let is_reasoning = payload_type == Some("reasoning");
+    let is_message = payload_type == Some("message");
+
+    let mut replaced_opt = replaced;
+    let mut fields = Map::with_capacity(payload_obj.len());
+    for (pk, pv) in payload_obj {
+        if pk == "replacement_history" {
+            if let Some(items) = replaced_opt.take() {
+                fields.insert(pk.clone(), Value::Array(items));
+                continue;
+            }
+        }
+        if is_reasoning && pk == "encrypted_content" { continue; }
+        if is_user_msg_event && pk == "images" {
+            if let Some(imgs) = pv.as_array() {
+                fields.insert(pk.clone(), Value::Array(vec![json!("[image omitted]"); imgs.len()]));
+                continue;
+            }
+        }
+        if withhold_output && pk == "output" {
+            fields.insert(pk.clone(), json!(WITHHELD));
+            continue;
+        }
+        if withhold_event && matches!(pk.as_str(), "stdout" | "stderr" | "aggregated_output" | "formatted_output" | "output" | "result") {
+            fields.insert(pk.clone(), json!(WITHHELD));
+            continue;
+        }
+        if is_message && pk == "content" {
+            if let Some(blocks) = pv.as_array() {
+                let parts = blocks.iter().map(|b| {
+                    if b.get("type").and_then(Value::as_str) == Some("input_image") {
+                        json!("[image omitted]")
+                    } else {
+                        sanitize(b)
+                    }
+                }).collect();
+                fields.insert(pk.clone(), Value::Array(parts));
+                continue;
+            }
+        }
+        fields.insert(pk.clone(), sanitize_field(pk, pv));
+    }
+    if withhold_output && !fields.contains_key("output") {
+        fields.insert("output".into(), json!(WITHHELD));
+    }
+    if let Some(items) = replaced_opt {
+        fields.insert("replacement_history".into(), Value::Array(items));
+    }
+
+    let mut fields = Some(fields);
+    let mut out = Map::with_capacity(obj.len());
+    for (k, v) in obj {
+        if k == "payload" {
+            if let Some(f) = fields.take() {
+                out.insert(k.clone(), Value::Object(f));
+                continue;
+            }
+        }
+        out.insert(k.clone(), sanitize_field(k, v));
+    }
+    Value::Object(out)
 }
 
 #[cfg(test)]
@@ -777,5 +957,107 @@ mod fast_open_tests {
         let _ = fs::remove_dir(&junction);
         let _ = fs::remove_dir_all(&outside);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn single_pass_claude_and_codex_filters_preserve_all_redaction_and_withholding_rules() {
+        let mut calls = HashSet::new();
+        // 1. Claude tool_use reading .env + thinking signature + redacted_thinking + image
+        let c1 = json!({
+            "type": "assistant",
+            "password": "topsecretvalue",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "check token=abc123", "signature": "sig-drop"},
+                    {"type": "redacted_thinking", "data": "opaque-secret-blob"},
+                    {"type": "image", "source": {"data": "raw-base64-img"}},
+                    {"type": "tool_use", "id": "tu_env", "name": "Read", "input": {"file_path": "/proj/.ENV"}},
+                    {"type": "tool_use", "id": "tu_ok", "name": "Read", "input": {"file_path": "/proj/lib.rs"}}
+                ]
+            }
+        });
+        let o1 = claude(&c1, &mut calls);
+        assert_eq!(o1["password"], "[redacted]");
+        let blk = o1["message"]["content"].as_array().unwrap();
+        assert!(blk[0].get("signature").is_none());
+        assert_eq!(blk[0]["thinking"], "check token=[redacted]");
+        assert_eq!(blk[1], "[redacted thinking omitted]");
+        assert_eq!(blk[2], "[image omitted]");
+        assert!(calls.contains("tu_env") && !calls.contains("tu_ok"));
+
+        // 2. Claude withheld tool_result + withheld toolUseResult
+        let c2 = json!({
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "tu_env", "content": [{"type": "text", "text": "DB_PASS=leaked"}]}
+                ]
+            },
+            "toolUseResult": {"file": {"content": "DB_PASS=leaked", "base64": "hugeimg"}}
+        });
+        let o2 = claude(&c2, &mut calls);
+        assert_eq!(o2["message"]["content"][0]["content"], WITHHELD);
+        assert_eq!(o2["toolUseResult"], WITHHELD);
+        assert!(!o2.to_string().contains("leaked"));
+
+        // 3. Claude non-withheld array tool_result with image + toolUseResult.file.base64 + nested progress
+        let c3 = json!({
+            "type": "progress",
+            "data": {
+                "message": {
+                    "type": "assistant",
+                    "message": {
+                        "role": "assistant",
+                        "content": [{"type": "tool_use", "id": "tu_nested", "name": "Read", "input": {"path": "id_rsa"}}]
+                    }
+                }
+            },
+            "message": {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "tu_ok", "content": [
+                        {"type": "image", "data": "imgbytes"},
+                        {"type": "text", "text": "password=inlinepass"}
+                    ]}
+                ]
+            },
+            "toolUseResult": {"file": {"base64": "HUGE_BASE64", "api_key": "ksecret"}}
+        });
+        let o3 = claude(&c3, &mut calls);
+        assert!(calls.contains("tu_nested"));
+        assert_eq!(o3["message"]["content"][0]["content"][0], "[image omitted]");
+        assert_eq!(o3["message"]["content"][0]["content"][1]["text"], "password=[redacted]");
+        assert_eq!(o3["toolUseResult"]["file"]["base64"], "[image omitted]");
+        assert_eq!(o3["toolUseResult"]["file"]["api_key"], "[redacted]");
+        assert!(!o3.to_string().contains("HUGE_BASE64") && !o3.to_string().contains("ksecret"));
+
+        // 4. Codex reasoning, images, input_image, compacted, and withheld event_msg
+        let mut ccalls = HashSet::new();
+        let x1 = json!({
+            "type": "compacted",
+            "payload": {
+                "replacement_history": [
+                    {"type": "function_call", "call_id": "cx1", "arguments": "{\"path\":\"/home/u/.netrc\"}"},
+                    {"type": "function_call_output", "call_id": "cx1", "output": "machine secret-login"},
+                    {"type": "reasoning", "summary": "safe", "encrypted_content": "ENCRYPTED_BLOB"},
+                    {"type": "message", "content": [{"type": "input_image", "url": "data:img"}, {"type": "text", "text": "token=xyz999"}]}
+                ]
+            }
+        });
+        let ox1 = codex(&x1, &mut ccalls);
+        let hist = ox1["payload"]["replacement_history"].as_array().unwrap();
+        assert!(ccalls.contains("cx1"));
+        assert_eq!(hist[1]["output"], WITHHELD);
+        assert!(hist[2].get("encrypted_content").is_none());
+        assert_eq!(hist[3]["content"][0], "[image omitted]");
+        assert_eq!(hist[3]["content"][1]["text"], "token=[redacted]");
+        assert!(!ox1.to_string().contains("secret-login") && !ox1.to_string().contains("ENCRYPTED_BLOB"));
+
+        let x2 = json!({"type": "event_msg", "payload": {"type": "user_message", "images": ["img1", "img2"], "call_id": "cx1", "stdout": "secret-stdout"}});
+        let ox2 = codex(&x2, &mut ccalls);
+        assert_eq!(ox2["payload"]["images"], json!(["[image omitted]", "[image omitted]"]));
+        assert_eq!(ox2["payload"]["stdout"], WITHHELD);
     }
 }

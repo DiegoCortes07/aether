@@ -342,6 +342,16 @@ fn compares_a_key(name: &str) -> bool { name.rsplit('.').next().is_some_and(|las
 /// commit ids) are masked too, because a hash cannot be told apart from a key by shape alone.
 pub fn redact(input: &str) -> String { redact_keeping(input, &|_| false) }
 
+/// Zero-allocation equivalent of `!redact(&format!("{key}: transcriptvalue")).contains("transcriptvalue")`
+/// used by transcript field sanitizers. Falls back to `redact` for keys containing delimiters, `:`, `=`, `!`, or non-ASCII.
+pub(crate) fn field_key_is_sensitive(key: &str) -> bool {
+    if !key.is_empty() && key.bytes().all(|b| b < 128 && !is_ascii_delim(b) && !matches!(b, b':' | b'=' | b'!')) {
+        return sensitive_key(key);
+    }
+    const PROBE: &str = "transcriptvalue";
+    !redact(&format!("{key}: {PROBE}")).contains(PROBE)
+}
+
 /// `redact`, except that a token `keep` accepts passes when only its shape (a long hash-like run) would mask it: the user's
 /// own words may name a session by id. `keep` receives the whole token, exactly as typed. It never lifts a known credential
 /// format (`SECRET_PREFIXES`), a sensitive `key=value` or a masked header.
