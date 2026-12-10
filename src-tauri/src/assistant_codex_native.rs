@@ -212,9 +212,16 @@ impl CodexNativeRunner {
         Self::new(program.into(), prefix.iter().map(|p| p.as_os_str().to_owned()).collect(), workspace.to_path_buf(), model.into(), None)
     }
 
-    /// The whole command line of one run, the prompt aside (it is on stdin). The isolation flags are the envelope provider's, in
-    /// its order; the bridge follows. `effort` and `model` were validated by the caller.
+    /// `command_with_images` for a turn without images.
+    #[cfg(test)]
     fn command(&self, model: &str, effort: Option<&str>, mcp: &Value, wall_clock: Duration) -> Result<Command, AssistantError> {
+        self.command_with_images(model, effort, mcp, wall_clock, &[])
+    }
+
+    /// The whole command line of one run, the prompt aside (it is on stdin). The isolation flags are the envelope provider's, in
+    /// its order; the bridge follows. `effort` and `model` were validated by the caller. Each attached image is one
+    /// `--image=<file>` (`codex exec --help`: `-i, --image <FILE>...`), in the `=` form so no value is ever read as the next one.
+    fn command_with_images(&self, model: &str, effort: Option<&str>, mcp: &Value, wall_clock: Duration, images: &[PathBuf]) -> Result<Command, AssistantError> {
         let (exe, args) = bridge(mcp).ok_or_else(|| provider("Radar no pudo preparar las herramientas de AETHER para Codex"))?;
         let list = args.iter().map(|a| format!("'{a}'")).collect::<Vec<_>>().join(",");
         let mut cmd = Command::new(&self.program);
@@ -233,6 +240,11 @@ impl CodexNativeRunner {
         // A bare word is not TOML, so Codex keeps it as the literal string (`codex exec --help`): no quote is needed.
         if let Some(effort) = effort { cmd.arg("-c").arg(format!("model_reasoning_effort={effort}")); }
         if model != DEFAULT_MODEL { cmd.args(["-m", model]); }
+        for image in images {
+            let mut arg = OsString::from("--image=");
+            arg.push(image);
+            cmd.arg(arg);
+        }
         cmd.arg("-").current_dir(&self.workspace);
         for var in SCRUBBED_ENV { cmd.env_remove(var); }
         Ok(cmd)
@@ -270,7 +282,15 @@ impl NativeRunner for CodexNativeRunner {
         let input = if req.system.is_empty() { req.prompt.to_owned() } else { format!("{}\n\n{}", req.system, req.prompt) };
         if input.len() > MAX_INPUT { return Err(AssistantError::new("oversize", "El contexto supera el límite de entrada")); }
         std::fs::create_dir_all(&self.workspace).map_err(|_| provider("Radar no pudo preparar su carpeta del asistente para Codex"))?;
-        let command = self.command(model, effort, &req.mcp_config, req.wall_clock)?;
+        // The turn's images as files in the workspace, written from the checked bytes (never the user's own path, which
+        // may hold a comma Codex splits on or have changed since). Dropped after the child, like Claude's config.
+        let mut images = Vec::with_capacity(req.images.len());
+        for image in req.images {
+            let path = self.workspace.join(format!("aether-image-{}.{}", uuid::Uuid::new_v4(), image.extension()));
+            images.push(crate::assistant_claude_native::TempFile::create(&path, &image.bytes).map_err(|_| provider("Radar no pudo preparar las imágenes para Codex"))?);
+        }
+        let paths: Vec<PathBuf> = images.iter().map(|file| file.path().to_path_buf()).collect();
+        let command = self.command_with_images(model, effort, &req.mcp_config, req.wall_clock, &paths)?;
         let mut child = PersistentChild::spawn(command).map_err(|failure| match failure {
             Failure::Unsupported => AssistantError::new("unsupported", "El asistente necesita compatibilidad con objetos de trabajo de Windows, que no está disponible aquí"),
             _ => provider("No se pudo iniciar Codex"),

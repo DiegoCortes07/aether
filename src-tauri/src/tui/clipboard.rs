@@ -98,6 +98,18 @@ pub(super) fn save_image() -> Result<Option<PathBuf>, ImageError> {
     std::path::absolute(&path).map(Some).map_err(|_| ImageError::Save)
 }
 
+/// The image file a paste names (keys rule 14): a paste that is nothing but one absolute path, quoted or not (a file
+/// dragged onto the terminal pastes its path), to an existing file named `.png`, `.jpg`, `.jpeg`, `.gif` or `.webp`.
+/// `None` for anything else, which pastes as text. Its bytes are checked when it is sent (`aether::images`).
+pub(super) fn image_path(paste: &str) -> Option<String> {
+    let trimmed = paste.trim();
+    let unquoted = ['"', '\''].iter().find_map(|q| trimmed.strip_prefix(*q).and_then(|t| t.strip_suffix(*q))).unwrap_or(trimmed);
+    if unquoted.is_empty() || unquoted.contains(['\n', '\r', '"']) { return None; }
+    let path = Path::new(unquoted);
+    let image = path.extension().and_then(|e| e.to_str()).is_some_and(|e| ["png", "jpg", "jpeg", "gif", "webp"].iter().any(|k| e.eq_ignore_ascii_case(k)));
+    (image && path.is_absolute() && path.is_file()).then(|| unquoted.to_owned())
+}
+
 /// The clipboard's image as PNG bytes: Unix tools print a PNG already (`unix::png`); Windows converts its DIB.
 #[cfg(all(unix, not(test)))]
 fn clipboard_png() -> Result<Option<Vec<u8>>, ImageError> {

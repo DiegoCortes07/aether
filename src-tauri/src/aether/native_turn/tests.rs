@@ -48,7 +48,7 @@ fn rig_with(attached: bool, provider: Arc<dyn Provider>) -> Rig {
 }
 
 fn input<'a>(user: &'a str, extra: &'a str) -> NativeInput<'a> {
-    NativeInput { user, profile: None, delegation_only: None, engine: "claude", model: Some("claude-test"), effort: Some("low"), system: "SYSTEM", prompt: "PROMPT", extra_catalogs: extra, save_transcript: true, meter: None, research: None, sources: Default::default() }
+    NativeInput { user, profile: None, delegation_only: None, engine: "claude", model: Some("claude-test"), effort: Some("low"), system: "SYSTEM", prompt: "PROMPT", images: &[], extra_catalogs: extra, save_transcript: true, meter: None, research: None, sources: Default::default() }
 }
 
 /// The CLI's side of the bridge, as the relay talks to it.
@@ -88,7 +88,7 @@ impl Mcp {
 }
 
 #[derive(Clone, Default)]
-struct Seen { label: String, token: String, max_turns: u32, wall_clock: Duration, system: String, prompt: String, model: Option<String>, effort: Option<String> }
+struct Seen { label: String, token: String, max_turns: u32, wall_clock: Duration, system: String, prompt: String, model: Option<String>, effort: Option<String>, images: Vec<&'static str> }
 
 type Script = Box<dyn Fn(&mut Mcp, &AtomicBool, &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError> + Send + Sync>;
 struct Fake { script: Script, seen: Mutex<Option<Seen>>, runs: std::sync::atomic::AtomicUsize, lists: bool }
@@ -108,7 +108,7 @@ impl NativeRunner for Fake {
         let args = req.mcp_config["mcpServers"]["aether"]["args"].as_array().unwrap();
         *self.seen.lock().unwrap() = Some(Seen {
             label: args[2].as_str().unwrap().into(), token: args[4].as_str().unwrap().into(), max_turns: req.max_turns, wall_clock: req.wall_clock,
-            system: req.system.into(), prompt: req.prompt.into(), model: req.model.map(Into::into), effort: req.effort.map(Into::into),
+            system: req.system.into(), prompt: req.prompt.into(), model: req.model.map(Into::into), effort: req.effort.map(Into::into), images: req.images.iter().map(|i| i.media_type).collect(),
         });
         let mut mcp = if self.lists { Mcp::open(&req.mcp_config) } else { Mcp::open_unlisted(&req.mcp_config) };
         (self.script)(&mut mcp, cancel, on_text)
@@ -1272,6 +1272,54 @@ fn auto_uses_native_when_resolved_to_deepseek_or_agy() {
         assert_eq!((fake.runs.load(Ordering::SeqCst), envelope.asked()), (1, 0));
         assert!(r.events().iter().any(|e| matches!(e, AetherEvent::Engine { engine, .. } if *engine == "agy")));
     }
+}
+
+/// A synthetic PNG in the rig's folder: its path.
+fn png_in(r: &Rig) -> String {
+    let path = r.folder.join("captura.png");
+    std::fs::write(&path, b"\x89PNG\r\n\x1a\nsynthetic").unwrap();
+    path.to_string_lossy().into_owned()
+}
+
+#[test]
+fn a_message_with_images_reaches_a_seeing_engine_as_images_and_the_turn_keeps_the_marker_and_the_path() {
+    let fake = Arc::new(Fake::new(|_, _, _| answer("Veo la captura.")));
+    let (r, envelope) = branch_rig(&[ENVELOPE_SAY], true, &fake);
+    let png = png_in(&r);
+    let missing = r.folder.join("falta.png").to_string_lossy().into_owned();
+    let reply = r.aether.say_with_images("mira [Imagen #1] y [Imagen #2]", &[png.clone(), missing.clone()], false, None, None).unwrap().reply;
+    assert!(reply.starts_with("Veo la captura."), "{reply}");
+    assert_eq!(envelope.asked(), 0);
+    let seen = fake.seen();
+    assert_eq!(seen.images, ["image/png"], "only the loaded image goes, once");
+    let lines = format!("mira [Imagen #1] y [Imagen #2]\n\n[Imagen #1]: {png}\n[Imagen #2]: {missing} (no se adjuntó: no encontré el archivo)");
+    assert!(seen.prompt.contains(&lines), "the model reads every file and why one is missing: {}", seen.prompt);
+    let user: Vec<String> = r.memory.aether_turns(10).into_iter().filter(|t| t.role == "user").map(|t| t.text).collect();
+    assert_eq!(user, [lines], "the conversation keeps the markers and the paths, never the bytes");
+    // The next turn carries no image: only the turn they came with sends them.
+    r.aether.say(QUESTION).unwrap();
+    assert!(fake.seen().images.is_empty());
+}
+
+#[test]
+fn an_engine_that_cannot_see_images_gets_none_and_reads_that_it_cannot() {
+    // DeepSeek (native) and the envelope path both get the note instead of image blocks.
+    let fake = Arc::new(Fake::new(|_, _, _| answer("No puedo ver imágenes.")));
+    let (r, envelope) = engine_rig("auto", every_id(&fake));
+    r.aether.assistant.set_deepseek(envelope.clone());
+    assert_eq!(r.aether.assistant.engine_snapshot().effective_engine(), "deepseek");
+    let png = png_in(&r);
+    r.aether.say_with_images("¿qué ves en [Imagen #1]?", &[png], false, None, None).unwrap();
+    let seen = fake.seen();
+    assert!(seen.images.is_empty(), "no image block to DeepSeek");
+    assert!(seen.prompt.contains(&crate::aether::images::unseen_note(1)), "{}", seen.prompt);
+
+    let fake = Arc::new(Fake::new(|_, _, _| answer("nunca")));
+    let (r, envelope) = branch_rig(&[ENVELOPE_SAY], false, &fake);
+    let png = png_in(&r);
+    r.aether.say_with_images("¿qué ves en [Imagen #1]?", &[png], false, None, None).unwrap();
+    assert_eq!(fake.runs.load(Ordering::SeqCst), 0);
+    assert!(envelope.prompts()[0].contains(&crate::aether::images::unseen_note(1)), "an envelope provider without image support says so");
 }
 
 #[test]

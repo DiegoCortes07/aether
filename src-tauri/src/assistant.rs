@@ -1453,6 +1453,13 @@ pub trait Provider: Send + Sync {
     fn run_streaming(&self, prompt: &str, stop: &AtomicBool, limits: &Limits, _on_delta: &mut dyn FnMut(&str)) -> Result<ProviderReply, AssistantError> {
         self.run(prompt, stop, limits)
     }
+    /// `run_streaming` with the images attached to the turn's message (aether-documents-and-images S4); their bytes never
+    /// count in `limits.input_bytes`. A provider that cannot carry them sends the prompt with a note that says so
+    /// (`images::with_unseen_note`), so the model tells the user instead of pretending to see them. The `anthropic-api`,
+    /// `openai-api` and compat providers send them as image blocks.
+    fn run_streaming_with_images(&self, prompt: &str, images: &[crate::aether::images::ImageInput], stop: &AtomicBool, limits: &Limits, on_delta: &mut dyn FnMut(&str)) -> Result<ProviderReply, AssistantError> {
+        self.run_streaming(&crate::aether::images::with_unseen_note(prompt, images.len()), stop, limits, on_delta)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]

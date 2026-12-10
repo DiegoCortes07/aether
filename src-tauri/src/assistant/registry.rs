@@ -49,6 +49,9 @@ pub(crate) struct EngineInfo {
     pub counts_calls: bool,
     /// Whether it serves a large-context model, so its input limit is raised whatever the configured one.
     pub large_context: bool,
+    /// Whether its native turn sends the images attached to a message as image blocks (aether-documents-and-images S4); without it
+    /// the model reads that it cannot see them (`images::unseen_note`). A compat row sends them: whether its model sees them is the model's.
+    pub vision: bool,
     /// Set for an OpenAI-compatible Chat Completions API (`assistant_compat`): everything its provider needs beyond the fields above.
     pub compat: Option<Compat>,
 }
@@ -118,12 +121,12 @@ const API_BILLED: &str = "cobro por clave API · ";
 const LOCAL_SERVER: &str = "servidor local · sin clave · ";
 
 const fn row(id: &'static str, kind: Kind, label: &'static str, models: Catalogue) -> EngineInfo {
-    EngineInfo { id, kind, label, models, prices: PriceList::None, key_env: None, key_aliases: &[], api: None, identity: id, spend_brand: id, transport: "", native: false, counts_calls: false, large_context: false, compat: None }
+    EngineInfo { id, kind, label, models, prices: PriceList::None, key_env: None, key_aliases: &[], api: None, identity: id, spend_brand: id, transport: "", native: false, counts_calls: false, large_context: false, vision: false, compat: None }
 }
 
 /// The row of a compat engine: `compat` and what follows from it (its key variable, label and billing text).
 pub(crate) const fn compat_row(id: &'static str, label: &'static str, key_env: &'static str, compat: Compat) -> EngineInfo {
-    EngineInfo { key_env: Some(key_env), api: Some(api::Engine::Compat(id)), transport: API_BILLED, native: true, compat: Some(compat), ..row(id, Kind::Api, label, Catalogue::Free) }
+    EngineInfo { key_env: Some(key_env), api: Some(api::Engine::Compat(id)), transport: API_BILLED, native: true, vision: true, compat: Some(compat), ..row(id, Kind::Api, label, Catalogue::Free) }
 }
 
 /// A keyed OpenAI-compatible API on a fixed https endpoint: one row is one call of this macro (id, label, full chat-completions
@@ -156,10 +159,10 @@ pub(crate) use compat_engine;
 /// In the order `/setup` lists them.
 const ROWS: [EngineInfo; 14] = [
     row("auto", Kind::Auto, "auto", Catalogue::None),
-    EngineInfo { transport: CLI_SESSION, native: true, large_context: true, ..row("claude", Kind::Cli, "Claude", Catalogue::Claude) },
-    EngineInfo { transport: CLI_SESSION, native: true, counts_calls: true, large_context: true, ..row("openai", Kind::Cli, "Codex", Catalogue::Codex) },
+    EngineInfo { transport: CLI_SESSION, native: true, large_context: true, vision: true, ..row("claude", Kind::Cli, "Claude", Catalogue::Claude) },
+    EngineInfo { transport: CLI_SESSION, native: true, counts_calls: true, large_context: true, vision: true, ..row("openai", Kind::Cli, "Codex", Catalogue::Codex) },
     EngineInfo { key_env: Some("DEEPSEEK_API_KEY"), key_aliases: &["deepseek"], native: true, large_context: true, ..row("deepseek", Kind::Api, "DeepSeek", Catalogue::Deepseek) },
-    EngineInfo { native: true, counts_calls: true, large_context: true, ..row("agy", Kind::Cli, "AGY", Catalogue::Agy) },
+    EngineInfo { native: true, counts_calls: true, large_context: true, vision: true, ..row("agy", Kind::Cli, "AGY", Catalogue::Agy) },
     // The OpenCode CLI engine (cerebro): a CLI row, not native (its turns go through the envelope loop), free-text model
     // (`provider/model`), never `auto` and never a fallback except the legacy target like claude/openai.
     EngineInfo { transport: CLI_SESSION, large_context: true, ..row("opencode", Kind::Cli, "OpenCode", Catalogue::Free) },
@@ -172,6 +175,7 @@ const ROWS: [EngineInfo; 14] = [
         spend_brand: "claude",
         transport: API_BILLED,
         native: true,
+        vision: true,
         ..row("anthropic-api", Kind::Api, "Anthropic API", Catalogue::Claude)
     },
     EngineInfo {
@@ -183,6 +187,7 @@ const ROWS: [EngineInfo; 14] = [
         spend_brand: "codex",
         transport: API_BILLED,
         native: true,
+        vision: true,
         ..row("openai-api", Kind::Api, "OpenAI API", Catalogue::OpenAiApi)
     },
     // Keyless and unpriced; small context windows keep the default input budget (`large_context: false`). Never `auto`, never a fallback.
@@ -190,6 +195,7 @@ const ROWS: [EngineInfo; 14] = [
         api: Some(api::Engine::Compat("local")),
         transport: LOCAL_SERVER,
         native: true,
+        vision: true,
         compat: Some(Compat {
             endpoint: Endpoint::Loopback { url_env: crate::assistant_local::URL_ENV, default: crate::assistant_local::DEFAULT_BASE, refused: crate::assistant_local::BAD_URL },
             key: CompatKey::None,

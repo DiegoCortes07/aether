@@ -498,6 +498,12 @@ impl AcpSession {
     }
 }
 
+/// Whether the agent's `initialize` answer says its prompts take image blocks (ACP `agentCapabilities.promptCapabilities.image`).
+fn takes_images(init: &Value) -> bool {
+    let result = &init["result"];
+    [&result["agentCapabilities"]["promptCapabilities"]["image"], &result["promptCapabilities"]["image"]].iter().any(|v| v.as_bool() == Some(true))
+}
+
 impl NativeRunner for AgyNativeRunner {
     fn run_native(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError> {
         if cancel.load(Ordering::SeqCst) {
@@ -538,9 +544,14 @@ impl NativeRunner for AgyNativeRunner {
             }
 
             let combined = format!("{}\n{}\n\n{}", req.system, AGY_MCP_NOTE, req.prompt);
+            // ACP image blocks only for an agent that says it takes them (aether-documents-and-images S4); otherwise its
+            // model reads that it cannot see the images.
+            let blocks = if req.images.is_empty() { vec![json!({"type": "text", "text": combined})] }
+                else if takes_images(&init_resp) { crate::aether::images::acp_blocks(&combined, req.images) }
+                else { vec![json!({"type": "text", "text": crate::aether::images::with_unseen_note(&combined, req.images.len())})] };
             let prompt_id = session.send("session/prompt", json!({
                 "sessionId": sid,
-                "prompt": [{"type": "text", "text": combined}],
+                "prompt": blocks,
             }))?;
             let mut text = String::new();
             let prompt_resp = session.wait_response(prompt_id, Some(&sid), Some(&mut text), Some(on_text), cancel, deadline, max_calls, &mut seen_calls)?;
@@ -665,6 +676,45 @@ mod tests {
         let _ = std::fs::remove_dir_all(&ws);
     }
 
+    #[test]
+    fn images_go_as_acp_blocks_only_to_an_agent_that_says_it_takes_them() {
+        let ws = std::env::temp_dir().join(format!("aether-agy-images-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        // The agent answers with what its prompt held: each image's type and data, and the text's last words.
+        let script = |name: &str, caps: &str| write_js(&ws, name, &r#"
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  const m = msg.method;
+  const i = msg.id;
+  if (m === "initialize") console.log(JSON.stringify({ jsonrpc: "2.0", id: i, result: { protocolVersion: 1, agentCapabilities: CAPS } }));
+  else if (m === "session/new") console.log(JSON.stringify({ jsonrpc: "2.0", id: i, result: { sessionId: "s-9" } }));
+  else if (m === "session/set_model") console.log(JSON.stringify({ jsonrpc: "2.0", id: i, result: {} }));
+  else if (m === "session/prompt") {
+    const seen = msg.params.prompt.map((b) => b.type === "image" ? b.mimeType + ":" + b.data : "text:" + b.text.slice(b.text.lastIndexOf("USER")));
+    console.log(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-9", update: {
+      sessionUpdate: "agent_message_chunk", content: { type: "text", text: JSON.stringify(seen) } }}}));
+    console.log(JSON.stringify({ jsonrpc: "2.0", id: i, result: { stopReason: "end_turn" } }));
+  } else if (m === "session/close") { console.log(JSON.stringify({ jsonrpc: "2.0", id: i, result: {} })); process.exit(0); }
+});
+"#.replace("CAPS", caps));
+        let images = [crate::aether::images::ImageInput { media_type: "image/gif", bytes: b"GIF89a".to_vec() }];
+        let ask = |script: &Path| {
+            let req = NativeRequest {
+                system: "SYS", prompt: "USER", mcp_config: json!({"mcpServers": {"aether": {"command": "x", "args": []}}}),
+                max_turns: 5, wall_clock: Duration::from_secs(10), model: Some("gemini-4-hydrogen-medium"), effort: None, images: &images,
+            };
+            let answer = fake_runner(&ws, script).with_gemini_source(ws.join("no-gemini")).run_native(&req, &AtomicBool::new(false), &|_| {}).unwrap();
+            serde_json::from_str::<Vec<String>>(&answer.text).unwrap()
+        };
+        let seeing = script("sees.mjs", r#"{ promptCapabilities: { image: true } }"#);
+        assert_eq!(ask(&seeing), ["image/gif:R0lGODlh", "text:USER"]);
+        let blind = script("blind.mjs", r#"{ promptCapabilities: { image: false } }"#);
+        assert_eq!(ask(&blind), [format!("text:{}", crate::aether::images::with_unseen_note("USER", 1))], "no image block, and the model is told");
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
     fn fake_runner(ws: &Path, script: &Path) -> AgyNativeRunner {
         AgyNativeRunner::new(PathBuf::from("node"), vec![script.as_os_str().to_owned()], ws.to_path_buf(), "gemini-4-hydrogen-medium".into())
     }
@@ -723,7 +773,7 @@ rl.on("line", (line) => {
             max_turns: 5,
             wall_clock: Duration::from_secs(10),
             model: Some("gemini-4-hydrogen-medium"),
-            effort: None,
+            effort: None, images: &[],
         };
         let cancel = AtomicBool::new(false);
         let streamed = std::sync::Mutex::new(String::new());
@@ -771,7 +821,7 @@ rl.on("line", (line) => {
             max_turns: 5,
             wall_clock: Duration::from_secs(10),
             model: Some("gemini-4-hydrogen-medium"),
-            effort: None,
+            effort: None, images: &[],
         };
         let err = match runner.run_native(&req, &AtomicBool::new(false), &|_| {}) {
             Err(e) => e,
@@ -808,7 +858,7 @@ rl.on("line", (line) => {
             max_turns: 1, // 1 * 3 = 3 calls allowed, 4th exceeds
             wall_clock: Duration::from_secs(10),
             model: Some("gemini-4-hydrogen-medium"),
-            effort: None,
+            effort: None, images: &[],
         };
         let err = match runner.run_native(&req, &AtomicBool::new(false), &|_| {}) {
             Err(e) => e,
@@ -899,7 +949,7 @@ rl.on("line", (line) => {
             system: "SYS", prompt: "USER",
             mcp_config: json!({"mcpServers": {"aether": {"command": "x", "args": []}}}),
             max_turns: 5, wall_clock: Duration::from_secs(10),
-            model: Some("gemini-4-hydrogen-medium"), effort: None,
+            model: Some("gemini-4-hydrogen-medium"), effort: None, images: &[],
         };
         let ans = fake_runner(&ws, &script).with_gemini_source(ws.join("no-gemini")).run_native(&req, &AtomicBool::new(false), &|_| {}).unwrap();
         assert_eq!(ans.text, "Listo");
@@ -997,7 +1047,7 @@ rl.on("line", (line) => {
             system: "SYS", prompt: "USER",
             mcp_config: json!({"mcpServers": {"aether": {"command": "x", "args": []}}}),
             max_turns: 1, wall_clock: Duration::from_secs(10),
-            model: Some("gemini-4-hydrogen-medium"), effort: None,
+            model: Some("gemini-4-hydrogen-medium"), effort: None, images: &[],
         };
         let err = match fake_runner(&ws, &script).with_gemini_source(ws.join("no-gemini")).run_native(&req, &AtomicBool::new(false), &|_| {}) {
             Err(e) => e,
@@ -1035,7 +1085,7 @@ rl.on("line", (line) => {
             max_turns: 4,
             wall_clock: Duration::from_secs(120),
             model: Some(crate::assistant_agy::DEFAULT_MODEL),
-            effort: None,
+            effort: None, images: &[],
         };
         let ans = runner.run_native(&req, &AtomicBool::new(false), &|_| {});
         let _ = std::fs::remove_dir_all(&dir);

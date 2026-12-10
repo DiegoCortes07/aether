@@ -4726,7 +4726,7 @@ fn alt_v() -> Option<Event> {
 }
 
 #[test]
-fn alt_v_saves_the_clipboard_image_as_a_png_and_enter_sends_its_absolute_path() {
+fn alt_v_saves_the_clipboard_image_as_a_png_and_enter_sends_its_marker_with_the_absolute_path_apart() {
     let root = PasteRoot::new();
     clipboard::set("").unwrap();
     clipboard::set_image(tiny_dib());
@@ -4737,12 +4737,34 @@ fn alt_v_saves_the_clipboard_image_as_a_png_and_enter_sends_its_absolute_path() 
     assert_eq!(saved.len(), 1, "{saved:?}");
     assert!(saved[0].starts_with(root.0.join(clipboard::PASTES)) && saved[0].is_absolute());
     assert_eq!(&std::fs::read(&saved[0]).unwrap()[..8], b"\x89PNG\r\n\x1a\n");
-    let (_, said) = said_run([script, vec![None, Some(press(KeyCode::Enter))]].concat());
+    let (frame, said, images) = said_images_run([script, vec![None, Some(press(KeyCode::Enter))]].concat());
     let second = root.saved().into_iter().find(|p| *p != saved[0]).expect("a second paste is a second file");
-    // A temp folder with a blank in its path is sent quoted (keys rule 14).
-    let path = second.to_string_lossy().into_owned();
-    let sent = if path.contains(char::is_whitespace) { format!("\"{path}\"") } else { path };
-    assert_eq!(said, [sent], "the chip goes out as the saved file's path");
+    // The words carry the marker; the engine gets the saved file's path apart (keys rule 14).
+    assert_eq!(said, ["[Imagen #1]"]);
+    assert_eq!(images, [vec![second.to_string_lossy().into_owned()]], "the chip's file goes to the engine");
+    assert!(!frame.contains("No adjunté"), "a good PNG is not refused:\n{frame}");
+}
+
+#[test]
+fn a_pasted_or_dropped_image_path_becomes_a_chip_and_other_paths_stay_text() {
+    let root = PasteRoot::new();
+    let dir = root.0.join("dropped");
+    std::fs::create_dir_all(&dir).unwrap();
+    let png = dir.join("captura de pantalla.png");
+    std::fs::write(&png, b"\x89PNG\r\n\x1a\nrest").unwrap();
+    let notes = dir.join("notas.txt");
+    std::fs::write(&notes, "hola").unwrap();
+    let path = png.to_string_lossy().into_owned();
+    // Windows Terminal quotes a dropped path that holds a blank.
+    let (frame, said, images) = said_images_run(vec![
+        Some(press(KeyCode::Char('i'))), None, Some(Event::Paste(format!("\"{path}\""))), None, Some(press(KeyCode::Enter)),
+    ]);
+    assert_eq!((said, images), (vec!["[Imagen #1]".to_owned()], vec![vec![path.clone()]]), "{frame}");
+    // A text file, a relative or missing path, or a path among other words is text.
+    for paste in [notes.to_string_lossy().into_owned(), "captura.png".to_owned(), dir.join("no-esta.png").to_string_lossy().into_owned(), format!("mira {path}")] {
+        let (_, said, images) = said_images_run(vec![Some(press(KeyCode::Char('i'))), None, Some(Event::Paste(paste.clone())), None, Some(press(KeyCode::Enter))]);
+        assert_eq!((said, images), (vec![paste.clone()], vec![Vec::<String>::new()]), "{paste}");
+    }
 }
 
 #[test]
@@ -4806,11 +4828,18 @@ fn an_image_that_cannot_be_pasted_inserts_nothing_and_the_note_says_why() {
 
 // ---------- terminal-manager S1, S2, S6: keystroke pastes, chips, the multiline bar and readline in the loop ----------
 
-/// An engine that keeps every line it is sent and answers at once.
-struct Said(std::sync::Mutex<Vec<String>>);
+/// An engine that keeps every line it is sent, and the image paths of each, and answers at once.
+#[derive(Default)]
+struct Said(std::sync::Mutex<Vec<String>>, std::sync::Mutex<Vec<Vec<String>>>);
 impl chat::Engine for Said {
     fn say(&self, text: &str, _: Option<&str>) -> Result<(), String> {
         self.0.lock().unwrap().push(text.to_owned());
+        self.1.lock().unwrap().push(Vec::new());
+        Ok(())
+    }
+    fn say_with_images(&self, text: &str, images: &[String], _: Option<&str>, _: Option<&std::sync::OnceLock<bool>>) -> Result<(), String> {
+        self.0.lock().unwrap().push(text.to_owned());
+        self.1.lock().unwrap().push(images.to_vec());
         Ok(())
     }
     fn cancel(&self) {}
@@ -4818,14 +4847,21 @@ impl chat::Engine for Said {
 
 /// `burst_run` with a chat that keeps what it is sent: the last frame and the lines AETHER got.
 fn said_run(script: Vec<Option<Event>>) -> (String, Vec<String>) {
-    let engine = Arc::new(Said(Default::default()));
+    let (frame, said, _) = said_images_run(script);
+    (frame, said)
+}
+
+/// `said_run` with the image paths each line carried.
+fn said_images_run(script: Vec<Option<Event>>) -> (String, Vec<String>, Vec<Vec<String>>) {
+    let engine = Arc::new(Said::default());
     let (_events, rx) = std::sync::mpsc::channel();
     let panel = Panel::new(engine.clone(), rx);
     let script = [script, vec![None, Some(scripted_quit())]].concat();
     let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
     run_loop_chat(&mut terminal, scripted(script), || None, |_| None, Some(panel), || {}, || {}).unwrap();
     let said = engine.0.lock().unwrap().clone();
-    (screen(&terminal), said)
+    let images = engine.1.lock().unwrap().clone();
+    (screen(&terminal), said, images)
 }
 
 /// The keys of a paste as Windows Terminal types it: every character pressed and released, a line break as Enter.

@@ -1,4 +1,5 @@
 //! Optional direct Anthropic Messages provider.
+use crate::aether::images::ImageInput;
 use crate::assistant::{usage::Usage, valid_model, AssistantError, Limits, Provider, ProviderReply};
 use crate::assistant_deepseek::KeySource;
 use serde_json::{json, Value};
@@ -45,11 +46,12 @@ impl AnthropicApiProvider {
         (self.key)().map(|k| k.trim().to_owned()).filter(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_graphic()))
     }
 
-    fn body(&self, prompt: &str) -> Value {
+    /// The request: the message's `content` is the plain prompt, or the turn's images then the prompt (`images::anthropic_content`).
+    fn body(&self, prompt: &str, images: &[ImageInput]) -> Value {
         let prefix = self.rules_prefix.as_ref();
         let rest = (!prefix.is_empty()).then(|| prompt.strip_prefix(prefix)).flatten();
         let mut body = json!({"model": self.model, "max_tokens": MAX_TOKENS, "stream": true,
-            "messages": [{"role": "user", "content": rest.unwrap_or(prompt)}]});
+            "messages": [{"role": "user", "content": crate::aether::images::anthropic_content(rest.unwrap_or(prompt), images)}]});
         if rest.is_some() {
             body["system"] = json!([{"type": "text", "text": prefix, "cache_control": {"type": "ephemeral"}}]);
         }
@@ -152,10 +154,13 @@ impl Provider for AnthropicApiProvider {
     }
     fn readiness(&self) -> Result<(), String> { self.stored_key().map(|_| ()).ok_or_else(|| fail("no_key").message) }
     fn run(&self, prompt: &str, stop: &AtomicBool, limits: &Limits) -> Result<ProviderReply, AssistantError> {
-        self.complete(prompt, stop, limits, None)
+        self.complete(prompt, &[], stop, limits, None)
     }
     fn run_streaming(&self, prompt: &str, stop: &AtomicBool, limits: &Limits, delta: &mut dyn FnMut(&str)) -> Result<ProviderReply, AssistantError> {
-        self.complete(prompt, stop, limits, Some(delta))
+        self.complete(prompt, &[], stop, limits, Some(delta))
+    }
+    fn run_streaming_with_images(&self, prompt: &str, images: &[ImageInput], stop: &AtomicBool, limits: &Limits, delta: &mut dyn FnMut(&str)) -> Result<ProviderReply, AssistantError> {
+        self.complete(prompt, images, stop, limits, Some(delta))
     }
 }
 
@@ -166,7 +171,7 @@ impl Drop for Abandon {
 enum Update { Text(String), Done(Result<(String, Usage), AssistantError>) }
 
 impl AnthropicApiProvider {
-    fn complete(&self, prompt: &str, stop: &AtomicBool, limits: &Limits, mut delta: Option<&mut dyn FnMut(&str)>) -> Result<ProviderReply, AssistantError> {
+    fn complete(&self, prompt: &str, images: &[ImageInput], stop: &AtomicBool, limits: &Limits, mut delta: Option<&mut dyn FnMut(&str)>) -> Result<ProviderReply, AssistantError> {
         let started = Instant::now();
         let (timeout, cap) = (limits.timeout, limits.output_bytes);
         let check = move |flag: &AtomicBool| {
@@ -177,7 +182,7 @@ impl AnthropicApiProvider {
         check(stop)?;
         if prompt.len() > limits.input_bytes { return Err(fail("oversize")); }
         let key = self.stored_key().ok_or_else(|| fail("no_key"))?;
-        let body = self.body(prompt).to_string();
+        let body = self.body(prompt, images).to_string();
         let url = self.endpoint().to_owned();
         let preview = delta.is_some();
         let (tx, rx) = mpsc::sync_channel(4);

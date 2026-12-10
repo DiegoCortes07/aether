@@ -211,6 +211,11 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
     fn say_with_origin(&self, text: &str, session: Option<&str>, _prompt_save: Option<&OnceLock<bool>>) -> Result<(), String> {
         self.say(text, session)
     }
+    /// A turn whose message carries images (aether-documents-and-images S4): `images` are the files' paths, in the order of
+    /// the `[Imagen #N]` markers in `text`. An engine that takes no images hears the words alone.
+    fn say_with_images(&self, text: &str, _images: &[String], session: Option<&str>, prompt_save: Option<&OnceLock<bool>>) -> Result<(), String> {
+        self.say_with_origin(text, session, prompt_save)
+    }
     fn cancel(&self);
     fn live_memory(&self) -> Option<Arc<crate::persistence::Memory>> { None }
     fn live_roots(&self) -> Vec<String> { Vec::new() }
@@ -305,6 +310,9 @@ impl Engine for aether::Aether {
     }
     fn say_with_origin(&self, text: &str, session: Option<&str>, prompt_save: Option<&OnceLock<bool>>) -> Result<(), String> {
         self.say_scoped_with_origin(text, false, session, prompt_save).map(drop).map_err(|e| e.message)
+    }
+    fn say_with_images(&self, text: &str, images: &[String], session: Option<&str>, prompt_save: Option<&OnceLock<bool>>) -> Result<(), String> {
+        aether::Aether::say_with_images(self, text, images, false, session, prompt_save).map(drop).map_err(|e| e.message)
     }
     fn message_chars(&self) -> Option<usize> {
         Some(aether::Aether::message_chars(self))
@@ -470,6 +478,8 @@ pub(in crate::tui) struct Activity {
 #[derive(Debug)]
 struct Queued {
     text: String,
+    /// The paths of the images the message carries (`Engine::say_with_images`).
+    images: Vec<String>,
     session: Option<String>,
     prompt_save: Option<Arc<OnceLock<bool>>>,
 }
@@ -566,6 +576,8 @@ pub(in crate::tui) struct Panel {
     /// The last message the user sent in the current conversation (`/retry`), never an answer to a question; forgotten
     /// when the conversation changes.
     last_submitted: Option<String>,
+    /// The paths of the images `last_submitted` carried, which `/retry` sends again with it.
+    last_images: Vec<String>,
     /// One receipt for the newest accepted input-history line. Queued lines start with no eligibility.
     last_input_origin: Option<Arc<OnceLock<bool>>>,
     /// Where `/export` writes by default (`exports` next to the database); `None` without a chat.
@@ -699,7 +711,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     pub(in crate::tui) fn new(engine: Arc<dyn Engine>, events: Receiver<AetherEvent>) -> Self {
         let log = Log::default();
         let edits = engine.edits_enabled();
-        Self { edits, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, arrivals: Vec::new(), live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: Some(engine), events: Some(Box::new(move || events.try_recv().map(PanelEvent::Plain))), tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), question: None, waiting: None, scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT }
+        Self { edits, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, arrivals: Vec::new(), live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: Some(engine), events: Some(Box::new(move || events.try_recv().map(PanelEvent::Plain))), tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), question: None, waiting: None, scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT }
     }
 
     /// `/provider <name>` (T10, S10, S11): saves the choice through the assistant (one audited, atomic write), reads it back, and
@@ -1615,7 +1627,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     pub(in crate::tui) fn unavailable(reason: &str) -> Self {
         let mut log = Log::default();
         log.push(Entry::Notice(reason.to_owned()));
-        Self { edits: false, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, arrivals: Vec::new(), live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: None, events: None, tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), question: None, waiting: None, scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT }
+        Self { edits: false, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, arrivals: Vec::new(), live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: None, events: None, tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), question: None, waiting: None, scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT }
     }
 
     /// First run: one non-blocking note suggesting `/setup`, only while `none_ready` and never after it was shown once. The offer
@@ -1859,13 +1871,20 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     /// `submit` with the Radar row the user has selected, so AETHER answers "esta sesión" about the right one. While a
     /// turn runs the message is queued with that row (S14) and sent by `poll` once the turns before it end.
     pub(in crate::tui) fn submit_scoped(&mut self, text: &str, session: Option<&str>) -> Submit {
-        self.submit_with_origin(text, session, None)
+        self.submit_with_origin(text, Vec::new(), session, None)
     }
 
     /// Plain input accepted by the key machine gets a unique receipt, even for duplicate lines.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::tui) fn submit_input(&mut self, text: &str, session: Option<&str>) -> Submit {
+        self.submit_input_with_images(text, Vec::new(), session)
+    }
+
+    /// `submit_input` of a message with images (aether-documents-and-images S4): `images` are the paths of its `[Imagen #N]`
+    /// markers, in order, sent or queued with it.
+    pub(in crate::tui) fn submit_input_with_images(&mut self, text: &str, images: Vec<String>, session: Option<&str>) -> Submit {
         let origin = Arc::new(OnceLock::new());
-        let submitted = self.submit_with_origin(text, session, Some(origin.clone()));
+        let submitted = self.submit_with_origin(text, images, session, Some(origin.clone()));
         if matches!(submitted, Submit::Sent | Submit::Queued) { self.last_input_origin = Some(origin); }
         submitted
     }
@@ -1875,7 +1894,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         self.last_input_origin = Some(Arc::new(OnceLock::from(true)));
     }
 
-    fn submit_with_origin(&mut self, text: &str, session: Option<&str>, prompt_save: Option<Arc<OnceLock<bool>>>) -> Submit {
+    fn submit_with_origin(&mut self, text: &str, images: Vec<String>, session: Option<&str>, prompt_save: Option<Arc<OnceLock<bool>>>) -> Submit {
         let Some(engine) = self.engine.clone() else {
             return Submit::Unavailable;
         };
@@ -1889,15 +1908,15 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             return Submit::Sent;
         }
         if self.turn.is_some() {
-            self.queue.push_back(Queued { text: text.to_owned(), session: session.map(str::to_owned), prompt_save });
+            self.queue.push_back(Queued { text: text.to_owned(), images, session: session.map(str::to_owned), prompt_save });
             return Submit::Queued;
         }
-        if self.send_now(engine, text, session, prompt_save) { Submit::Sent } else { Submit::Unavailable }
+        if self.send_now(engine, text, images, session, prompt_save) { Submit::Sent } else { Submit::Unavailable }
     }
 
     /// The one way a message reaches the engine, typed or queued: a turn on the background thread, the message in the
     /// log. False when the thread could not be started (said in the log).
-    fn send_now(&mut self, engine: Arc<dyn Engine>, text: &str, session: Option<&str>, prompt_save: Option<Arc<OnceLock<bool>>>) -> bool {
+    fn send_now(&mut self, engine: Arc<dyn Engine>, text: &str, images: Vec<String>, session: Option<&str>, prompt_save: Option<Arc<OnceLock<bool>>>) -> bool {
         // Read before the turn starts: the engine takes the question as soon as it hears the words.
         let answer = crate::aether::protocol::parse_answer(text);
         let answers = self.question_waits() && answer != crate::aether::protocol::Answer::Other;
@@ -1913,7 +1932,15 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         let length = outgoing.chars().count();
         let cut = engine.message_chars().filter(|max| length > *max);
         let (said, scope) = (outgoing.to_owned(), session.map(str::to_owned));
-        if !self.start(engine, STATE_HEARD, move |engine| engine.say_with_origin(&said, scope.as_deref(), prompt_save.as_deref()).map(|()| Finished::default())) {
+        // A refused image is said before the turn, read from the files' first bytes; the turn tells the model the same.
+        let refused = crate::aether::images::refusals(&images);
+        let attached = images.clone();
+        let started = if attached.is_empty() {
+            self.start(engine, STATE_HEARD, move |engine| engine.say_with_origin(&said, scope.as_deref(), prompt_save.as_deref()).map(|()| Finished::default()))
+        } else {
+            self.start(engine, STATE_HEARD, move |engine| engine.say_with_images(&said, &attached, scope.as_deref(), prompt_save.as_deref()).map(|()| Finished::default()))
+        };
+        if !started {
             return false;
         }
         self.asking = false;
@@ -1928,13 +1955,18 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         // An answer («sí», «no», the dangerous-action phrase) is no message of the user's: `/retry` never resends it.
         if !answers {
             self.last_submitted = Some(text.to_owned());
+            self.last_images = images;
             if let Some(turn) = &mut self.turn { turn.resendable = true; }
         }
         self.log.push(Entry::User(super::Sent::at(text, crate::collector::now_ms())));
         self.rendered.take();
+        let mut notes = refused;
         if let Some(max) = cut {
             let omitted = length.saturating_sub(max);
-            self.tell(format!("Tu mensaje tiene {length} caracteres; con este motor AETHER lee hasta {max}: recibió los primeros {max} (se omitieron {omitted})."));
+            notes.insert(0, format!("Tu mensaje tiene {length} caracteres; con este motor AETHER lee hasta {max}: recibió los primeros {max} (se omitieron {omitted})."));
+        }
+        if !notes.is_empty() {
+            self.tell(notes.join(" "));
         }
         true
     }
@@ -1964,7 +1996,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             return false;
         }
         let (Some(engine), Some(next)) = (self.engine.clone(), self.queue.pop_front()) else { return false };
-        self.send_now(engine, &next.text, next.session.as_deref(), next.prompt_save);
+        self.send_now(engine, &next.text, next.images, next.session.as_deref(), next.prompt_save);
         true
     }
 
@@ -2010,8 +2042,14 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     }
 
     /// Up on an empty input (S14, `keys` rule 19): the newest queued message leaves the queue, to be edited and sent again.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::tui) fn unqueue_last(&mut self) -> Option<String> {
-        self.queue.pop_back().map(|q| q.text)
+        self.unqueue_last_with_images().map(|(text, _)| text)
+    }
+
+    /// `unqueue_last` with the paths of the images the message carries, in the order of its `[Imagen #N]` markers.
+    pub(in crate::tui) fn unqueue_last_with_images(&mut self) -> Option<(String, Vec<String>)> {
+        self.queue.pop_back().map(|q| (q.text, q.images))
     }
 
     /// What the keys of the open question may answer now (S14, `keys` rule 18): only while no turn runs and the engine

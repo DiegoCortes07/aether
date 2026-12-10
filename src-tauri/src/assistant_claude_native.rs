@@ -234,7 +234,7 @@ impl TempFile {
         Ok(guard)
     }
 
-    fn path(&self) -> &Path { &self.0 }
+    pub(crate) fn path(&self) -> &Path { &self.0 }
 }
 
 impl Drop for TempFile {
@@ -344,7 +344,9 @@ impl NativeRunner for ClaudeNativeRunner {
         // The effort stays only while the model accepts it: an unvalidated token never reaches the command line.
         let effort = req.effort.or(self.effort.as_deref()).and_then(|e| crate::assistant::models::find_effort("claude", model, e));
         if req.prompt.len() > MAX_INPUT { return Err(AssistantError::new("oversize", "El contexto supera el límite de entrada")); }
-        let message = serde_json::json!({"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": req.prompt}]}});
+        // The turn's images ride in the same message, before the text (aether-documents-and-images S4).
+        let content = crate::aether::images::anthropic_blocks(req.prompt, req.images);
+        let message = serde_json::json!({"type": "user", "message": {"role": "user", "content": content}});
         std::fs::create_dir_all(&self.workspace).map_err(|_| provider("Radar no pudo preparar su carpeta del asistente para Claude Code"))?;
         sweep_stale_configs(&self.workspace, STALE_CONFIG);
         let system = shared_file(&self.workspace, req.system).ok_or_else(|| provider("Radar no pudo preparar las reglas para Claude Code"))?;

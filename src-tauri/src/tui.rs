@@ -1877,12 +1877,21 @@ fn tell(panel: Option<&mut Panel>, note: &str) -> Action {
     })
 }
 
+/// A text paste (`State::paste`), unless it is only the path of an image file (a file dragged onto the terminal,
+/// `clipboard::image_path`): then it is that image's chip, as Alt+V makes one (keys rule 14).
+fn paste_text(state: &mut State, text: &str) -> Action {
+    match clipboard::image_path(text).filter(|_| state.takes_image() && state.focus == Focus::Input) {
+        Some(path) => state.paste_image(&path),
+        None => state.paste(text),
+    }
+}
+
 /// Ctrl+V (tui-five-adjustments S5): the clipboard's text into the input or the secret entry, as a paste types it
 /// (`State::paste`); with no text, its image as a chip (`paste_image`, terminal-manager S3). A clipboard that cannot be
 /// read says so in the chat's note.
 fn paste_clipboard(state: &mut State, panel: Option<&mut Panel>) -> Action {
     match clipboard::get() {
-        Ok(Some(text)) => state.paste(&text),
+        Ok(Some(text)) => paste_text(state, &text),
         Ok(None) => paste_image(state, panel).unwrap_or(Action::None),
         Err(error) => tell(panel, paste_failed(&error)),
     }
@@ -1913,7 +1922,7 @@ fn paste_image_first(state: &mut State, mut panel: Option<&mut Panel>) -> Action
         return action;
     }
     match clipboard::get() {
-        Ok(Some(text)) if !text.trim().is_empty() => state.paste(&text),
+        Ok(Some(text)) if !text.trim().is_empty() => paste_text(state, &text),
         Ok(_) => tell(panel, NOTHING_TO_PASTE),
         Err(error) => tell(panel, paste_failed(&error)),
     }
@@ -1933,7 +1942,7 @@ fn right_click_paste(state: &mut State, panel: Option<&mut Panel>) -> Action {
         Err(_) => return paste_clipboard(state, panel),
     };
     state.focus = Focus::Input;
-    state.paste(&text);
+    paste_text(state, &text);
     Action::Redraw
 }
 
@@ -2777,7 +2786,7 @@ where
                 }
                 if unselected && action == Action::None { Action::Redraw } else { action }
             }
-            Some(Event::Paste(text)) => state.paste(&text),
+            Some(Event::Paste(text)) => paste_text(&mut state, &text),
             // The cells under a selection move with the layout, so a resize ends it.
             Some(Event::Resize(..)) => {
                 selection = None;
@@ -2981,12 +2990,14 @@ where
         }
         // Up on an empty input takes the newest queued message back to be edited (keys rule 19).
         if action == Action::Unqueue {
-            if let Some(text) = panel.as_mut().and_then(Panel::unqueue_last) {
-                state.take_back(&text);
+            if let Some((text, images)) = panel.as_mut().and_then(Panel::unqueue_last_with_images) {
+                state.take_back_with_images(&text, &images);
             }
         }
         if let Action::Submit(text) = &action {
-            match panel.as_mut().map(|p| p.submit_input(text, board.selected_session())) {
+            // The paths of the message's image chips, in the order of its `[Imagen #N]` markers (keys rule 14).
+            let images = state.take_images();
+            match panel.as_mut().map(|p| p.submit_input_with_images(text, images, board.selected_session())) {
                 Some(Submit::Sent | Submit::Queued) => state.accepted_message(text),
                 Some(Submit::Empty) | None => {},
                 // The line comes back as it was typed, chips included.

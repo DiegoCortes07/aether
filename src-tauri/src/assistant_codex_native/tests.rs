@@ -1,5 +1,6 @@
 use super::*;
 use crate::assistant::availability::tests::Tmp;
+use crate::aether::images::ImageInput;
 use serde_json::json;
 use std::sync::atomic::Ordering;
 use std::sync::Mutex;
@@ -208,7 +209,7 @@ fn mcp(exe: &str) -> Value { crate::aether::mcp_bridge::mcp_config(Path::new(exe
 fn config() -> Value { mcp("C:\\tools\\aether-tui.exe") }
 
 fn request<'a>(config: &Value, max_turns: u32, wall_clock: Duration) -> NativeRequest<'a> {
-    NativeRequest { system: "REGLAS DEL SISTEMA", prompt: "pregunta del usuario", mcp_config: config.clone(), max_turns, wall_clock, model: None, effort: None }
+    NativeRequest { system: "REGLAS DEL SISTEMA", prompt: "pregunta del usuario", mcp_config: config.clone(), max_turns, wall_clock, model: None, effort: None, images: &[] }
 }
 
 fn args_of(cmd: &Command) -> Vec<String> { cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect() }
@@ -406,6 +407,33 @@ fn a_scripted_stream_gives_the_answer_the_text_in_order_and_the_whole_prompt_on_
 }
 
 #[test]
+fn each_image_is_one_image_flag_to_a_workspace_file_with_its_bytes_that_is_gone_after_the_run() {
+    let (runner, dir) = fake(r#"
+      const files = argv.filter(a => a.startsWith('--image=')).map(a => a.slice('--image='.length));
+      const seen = files.map(f => ({name: require('path').basename(f), bytes: [...fs.readFileSync(f)]}));
+      msg('m', JSON.stringify({seen, last: argv[argv.length - 1], at: argv.indexOf('--image=' + files[0])})); done();
+    "#);
+    let images = [ImageInput { media_type: "image/png", bytes: b"\x89PNG\r\n\x1a\n".to_vec() }, ImageInput { media_type: "image/jpeg", bytes: vec![0xFF, 0xD8, 0xFF] }];
+    let req = NativeRequest { images: &images, ..request(&config(), 20, Duration::from_secs(20)) };
+    let (result, _) = run(&runner, &req, &AtomicBool::new(false));
+    let seen: Value = serde_json::from_str(&result.unwrap_or_else(|e| panic!("{}", show(&e))).text).unwrap();
+    assert_eq!(seen["last"], "-", "the prompt stays on stdin, last");
+    let files = seen["seen"].as_array().unwrap();
+    assert_eq!(files.len(), 2);
+    for (file, (ext, bytes)) in files.iter().zip([("png", vec![0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n']), ("jpg", vec![0xFF, 0xD8, 0xFF])]) {
+        assert!(file["name"].as_str().unwrap().starts_with("aether-image-") && file["name"].as_str().unwrap().ends_with(ext), "{file}");
+        assert_eq!(file["bytes"], json!(bytes));
+    }
+    assert_gone(&dir);
+    let left: Vec<_> = std::fs::read_dir(dir.0.join("workspace")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with("aether-image-")).collect();
+    assert!(left.is_empty(), "the image files go with the run: {left:?}");
+    // Without images the command line is exactly what it was.
+    let wall = Duration::from_secs(180);
+    assert_eq!(args_of(&runner.command_with_images("default", None, &config(), wall, &[]).unwrap()), args_of(&runner.command("default", None, &config(), wall).unwrap()));
+    assert!(!args_of(&runner.command("default", None, &config(), wall).unwrap()).iter().any(|a| a.starts_with("--image")));
+}
+
+#[test]
 fn no_file_with_the_token_is_left_in_the_workspace_and_an_error_never_carries_it() {
     let (runner, dir) = fake(r#"msg('m', 'ok'); done();"#);
     let (result, _) = run(&runner, &request(&config(), 20, Duration::from_secs(20)), &AtomicBool::new(false));
@@ -556,7 +584,7 @@ fn live_codex_native_answers_through_a_real_bridge() {
         system: "Eres un asistente breve. Solo puedes usar las herramientas MCP que ves.",
         prompt: "Llama a la herramienta echo del servidor aether una sola vez y luego responde en una frase corta que incluya la palabra que devolvió.",
         mcp_config: crate::aether::mcp_bridge::mcp_config(&exe, &label, &token),
-        max_turns: 6, wall_clock: Duration::from_secs(120), model: None, effort: None,
+        max_turns: 6, wall_clock: Duration::from_secs(120), model: None, effort: None, images: &[],
     };
     let (result, text) = run(&runner, &req, &AtomicBool::new(false));
     stop.store(true, Ordering::SeqCst);
@@ -586,7 +614,7 @@ fn live_codex_native_turn_shape_with_parallel_calls() {
         system: "Eres un asistente breve. Solo puedes usar las herramientas MCP que ves.",
         prompt: "Necesito la herramienta echo del servidor aether tres veces. Haz las tres llamadas a la vez, en paralelo, en un mismo paso. Cuando vuelvan, haz una cuarta llamada a echo sola. Luego responde en una frase.",
         mcp_config: crate::aether::mcp_bridge::mcp_config(&exe, &label, &token),
-        max_turns: 30, wall_clock: Duration::from_secs(180), model: None, effort: None,
+        max_turns: 30, wall_clock: Duration::from_secs(180), model: None, effort: None, images: &[],
     };
     let (result, _) = run(&runner, &req, &AtomicBool::new(false));
     stop.store(true, Ordering::SeqCst);

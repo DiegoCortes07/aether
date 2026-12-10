@@ -91,6 +91,9 @@ pub(crate) struct NativeRequest<'a> {
     pub wall_clock: Duration,
     pub model: Option<&'a str>,
     pub effort: Option<&'a str>,
+    /// The images attached to this turn's message (aether-documents-and-images S4), only for an engine that sees them
+    /// (`EngineInfo::vision`): empty on every other turn, whose request is then exactly what it always was.
+    pub images: &'a [super::images::ImageInput],
 }
 
 /// What a native run answers: the text, the model the CLI reports it used (empty when it did not say; the books use the
@@ -115,6 +118,8 @@ pub(super) struct NativeInput<'a> {
     pub effort: Option<&'a str>,
     pub system: &'a str,
     pub prompt: &'a str,
+    /// The images the runner sends with `prompt` (`NativeRequest::images`).
+    pub images: &'a [super::images::ImageInput],
     /// The turn's own prompt sections (`live_test_tools::prompt_for`, the pipeline, CI and MCP sections): their `{"tool":"` lines.
     pub extra_catalogs: &'a str,
     /// The typed request, only on a turn the envelope would offer `web_research_intent` on (step 1, nothing prefetched, not plan mode).
@@ -428,6 +433,7 @@ impl Aether {
             wall_clock,
             model: input.model,
             effort: input.effort,
+            images: input.images,
         };
         let (done, timed_out) = (AtomicBool::new(false), AtomicBool::new(false));
         // Once a call asked, what the model says is discarded: the turn ends on the question.
@@ -651,9 +657,14 @@ impl Aether {
         // The stable prefix as the envelope's Claude provider sends it: the marker, then the rules (fixed text only).
         let system = format!("{}\n{}", crate::assistant::INFERENCE_MARKER, native_tools::turn_rules());
         let research = t.research.filter(|_| !self.plan.load(Ordering::SeqCst));
+        // The attached images go to an engine that sees them; any other reads that it cannot (aether-documents-and-images S4).
+        let attached = t.engine.images();
+        let sees = crate::assistant::registry::get(native.id).is_some_and(|e| e.vision);
+        let (images, message) = if attached.is_empty() || sees { (attached, std::borrow::Cow::Borrowed(message)) }
+            else { (&[][..], std::borrow::Cow::Owned(super::images::with_unseen_note(message, attached.len()))) };
         let input = NativeInput {
             user: t.user, profile: t.profile, delegation_only: None, engine: native.id, model: Some(&native.model), effort: native.effort.as_deref(),
-            system: &system, prompt: message, extra_catalogs: &catalogs, save_transcript: !t.engine.is_direct_api(), meter: native.meter.clone(), research, sources: Mutex::new(sources),
+            system: &system, prompt: &message, images, extra_catalogs: &catalogs, save_transcript: !t.engine.is_direct_api(), meter: native.meter.clone(), research, sources: Mutex::new(sources),
         };
         Some(self.native_turn_with_origin(&input, native.runner.as_ref(), NATIVE_WALL_CLOCK, t.original))
     }

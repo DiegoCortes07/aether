@@ -97,6 +97,25 @@ fn request_and_reply_are_stateless_and_byte_preserving() {
     });
 }
 
+#[test]
+fn a_turn_with_images_sends_them_as_base64_blocks_before_the_text() {
+    let (server, provider) = mock();
+    let stop = AtomicBool::new(false);
+    let images = [ImageInput { media_type: "image/png", bytes: b"\x89PNG\r\n\x1a\n".to_vec() }, ImageInput { media_type: "image/jpeg", bytes: vec![0xFF, 0xD8, 0xFF] }];
+    std::thread::scope(|s| {
+        let server = &server;
+        let request = s.spawn(move || serve(server, start(Value::Null) + &content(ANSWER) + &finish("end_turn", Value::Null), 200, &[]));
+        let prompt = format!("{RULES}mira [Imagen #1] y [Imagen #2]");
+        let reply = provider.run_streaming_with_images(&prompt, &images, &stop, &limits(), &mut |_| {}).unwrap();
+        assert_eq!(reply.response, ANSWER);
+        assert_eq!(request.join().unwrap()["messages"], json!([{"role": "user", "content": [
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": "/9j/"}},
+            {"type": "text", "text": "mira [Imagen #1] y [Imagen #2]"},
+        ]}]));
+    });
+}
+
 fn turn(wire: String, status: u16, cap: usize, cancel_on_text: bool) -> Result<ProviderReply, AssistantError> {
     let (server, provider) = mock();
     let stop = AtomicBool::new(false);

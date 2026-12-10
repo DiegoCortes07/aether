@@ -376,7 +376,7 @@ impl Assistant {
         // `local` never falls back: a prompt meant to stay on this machine must not reach a cloud engine (D4).
         let api_fallback = (direct_api.as_ref().is_some_and(|(e, _)| e.keyed()) && settings.fallback).then_some(if deepseek_ready { "deepseek" } else { "agy" });
         let auto_cli = if settings.engine == "auto" && !deepseek_ready { auto_chain(&availability::Host::current(), claude.is_some(), openai.is_some()) } else { vec![] };
-        EngineSnapshot { settings, deepseek, deepseek_ready, claude, openai, opencode, direct_api, api_fallback, auto_cli, review_first, primary, limits: self.limits.clone(), #[cfg(test)] test_input_cap: self.test_input_cap.load(Ordering::SeqCst) }
+        EngineSnapshot { settings, deepseek, deepseek_ready, claude, openai, opencode, direct_api, api_fallback, auto_cli, review_first, primary, limits: self.limits.clone(), images: Vec::new(), #[cfg(test)] test_input_cap: self.test_input_cap.load(Ordering::SeqCst) }
     }
 
     /// Changes the engine, model and effort a file review asks first (default [`Reviewer::default`]); the live eval uses it
@@ -417,12 +417,23 @@ pub(crate) struct EngineSnapshot {
     /// The engine a file review tries first, ahead of the chosen one (`engine_snapshot_deeper`).
     review_first: Option<&'static str>,
     limits: Limits,
+    /// The images attached to the turn's message (aether-documents-and-images S4): sent with every call of this turn, never
+    /// counted in `limits.input_bytes`. Empty for any other snapshot.
+    images: Vec<crate::aether::images::ImageInput>,
     #[cfg(test)]
     test_input_cap: usize,
 }
 
 impl EngineSnapshot {
     pub(crate) fn is_direct_api(&self) -> bool { self.direct_api.is_some() }
+
+    /// This turn's snapshot carrying the images of its message.
+    pub(crate) fn with_images(mut self, images: Vec<crate::aether::images::ImageInput>) -> Self {
+        self.images = images;
+        self
+    }
+
+    pub(crate) fn images(&self) -> &[crate::aether::images::ImageInput] { &self.images }
 
     pub(crate) fn provider_for(&self, engine: &str) -> Option<Arc<dyn Provider>> {
         match engine {
@@ -532,7 +543,8 @@ impl EngineSnapshot {
             let limits = self.limits_for(engine);
             if i > 0 && prompt.len() > limits.input_bytes { break; } // the other engine would only say "too big"
             let result = match self.provider_for(engine) {
-                Some(provider) => provider.run_streaming(prompt, stop, &limits, on_delta),
+                Some(provider) if self.images.is_empty() => provider.run_streaming(prompt, stop, &limits, on_delta),
+                Some(provider) => provider.run_streaming_with_images(prompt, &self.images, stop, &limits, on_delta),
                 None => Err(match engine {
                     "deepseek" => AssistantError::new("no_key", "No hay una clave de DeepSeek guardada"),
                     "claude" | "openai" | "opencode" if stop.load(Ordering::SeqCst) => AssistantError::new("cancelled", "Cancelado"),

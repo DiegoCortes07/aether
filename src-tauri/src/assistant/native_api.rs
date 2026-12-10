@@ -13,6 +13,7 @@
 //! with `tool_use` before anything is called.
 mod stream;
 
+use crate::aether::images::{self, ImageInput};
 use crate::aether::mcp_bridge;
 use crate::aether::mcp_rpc::{PROTOCOL_VERSION, SERVER_NAME};
 use crate::aether::native_turn::{NativeAnswer, NativeRequest, NativeRunner};
@@ -111,6 +112,16 @@ impl ApiNativeRunner {
         let key = (self.key)()?;
         let key = key.trim();
         (!key.is_empty() && key.bytes().all(|b| b.is_ascii_graphic())).then(|| key.to_owned())
+    }
+
+    /// The first user message's `content`: the plain prompt, or with the turn's images in the wire's own blocks
+    /// (aether-documents-and-images S4). DeepSeek's chat API takes no image: its model reads that it cannot see them.
+    fn user_content(&self, prompt: &str, images: &[ImageInput]) -> Value {
+        match self.wire {
+            Wire::Anthropic => images::anthropic_content(prompt, images),
+            Wire::OpenAi | Wire::Compat(_) => images::openai_content(prompt, images),
+            Wire::Deepseek => json!(images::with_unseen_note(prompt, images.len())),
+        }
     }
 
     /// The body of one request: the same model and effort rules as the provider's envelope request, plus `tools`.
@@ -329,7 +340,7 @@ impl NativeRunner for ApiNativeRunner {
         let model = req.model.map(|m| models::canonical(wire.engine(), m)).filter(|m| valid_model(m)).unwrap_or(&self.model);
         let effort = req.effort.and_then(|e| models::find_effort(wire.engine(), model, e)).or(self.effort.as_deref());
         let mut bridge = Bridge::open(&req.mcp_config, deadline.saturating_duration_since(Instant::now()))?;
-        let mut messages = vec![json!({"role": "user", "content": req.prompt})];
+        let mut messages = vec![json!({"role": "user", "content": self.user_content(req.prompt, req.images)})];
         let (mut total, mut reported, mut tool_turns) = (Usage::default(), None, 0u32);
         let mut preserved_text = String::new();
         loop {

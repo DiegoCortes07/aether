@@ -256,6 +256,14 @@ Accounting lands where the envelope's calls of the same engine land, once per an
 - **OpenAI API**: the wire is not proven live; the stored key was rejected with HTTP 401, so only the scripted server tests cover it.
 - **DeepSeek**: thinking together with tools is not proven live.
 
+## Images in a message
+
+A chat message can carry images (aether-documents-and-images S4). Each engine row says whether its native turn sends
+them (`EngineInfo::vision`): Claude Code (stream-json image blocks), Codex (`--image=<file>` per image), AGY (ACP image
+blocks when its `initialize` advertises them), the Anthropic, OpenAI and compat APIs (their own image blocks) do; DeepSeek
+and OpenCode do not, and their model reads a fixed note that it cannot see them. Formats, limits and privacy:
+[docs/aether-images.md](aether-images.md).
+
 ## Usage and turn isolation
 
 Usage records successful, non-cancelled provider calls before AETHER validates the chat envelope. It keeps counts and time by configured model, never prompt text, answer text, or credentials. Unknown counts stay unknown; an explicit zero stays zero.
