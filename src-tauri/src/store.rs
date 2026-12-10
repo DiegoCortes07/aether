@@ -118,7 +118,8 @@ impl EventStore {
     /// Oldest-first snapshot of what is listed: events of hidden sessions are left out (they stay in the ring, so
     /// showing the agent again restores them). `read_page` is the raw transport and is not filtered.
     pub fn snapshot(&self) -> Vec<AgentEvent> {
-        self.state.lock().unwrap().events.iter().filter(|e| !self.hidden.hides(e)).cloned().collect()
+        let state = self.state.lock().unwrap();
+        self.hidden.snapshot_visible(&state.events)
     }
 
     pub fn clear(&self) {

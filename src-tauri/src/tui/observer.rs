@@ -281,6 +281,7 @@ impl Session {
 
     /// The observer view alone: reads only the report, facts and launch, never the event or usage
     /// stores (those are cloned by `snapshot`). This is what the 250 ms HUD tick uses.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn status(&self) -> ObserverView {
         let report = read(&self.report);
         let merging = self.usage_mirror.as_ref().is_some_and(|m| !m.is_finished());
@@ -313,14 +314,16 @@ impl Session {
     /// applied or the store was reset or lost history; it is read BEFORE the events, so at worst a later tick
     /// repeats a snapshot, never skips one.
     pub(super) fn mirror(&self, last: Option<&FeedKey>) -> Mirror {
-        let counters = read(&self.report).map(|r| r.counters);
-        let key = counters.map_or([0; 3], |c| [c.events_applied, c.epoch_resets, c.retention_losses]);
+        let report = read(&self.report);
+        let key = report.as_ref().map_or([0; 3], |r| {
+            let c = r.counters;
+            [c.events_applied, c.epoch_resets, c.retention_losses]
+        });
         let now = collector::now_ms();
-        let coverage = serde_json::to_value(self.status()).map_or(Coverage::Incomplete, |view| coverage(&view, now));
+        let coverage = coverage_from_report(report.as_ref(), now);
         self.refresh_hidden();
         // Whoever changed the set, another process through the database or this client through the shared set.
-        let hidden = self.events.hidden().ids();
-        let hidden_changed = std::mem::replace(&mut *self.hidden_seen.lock().unwrap_or_else(PoisonError::into_inner), hidden.clone()) != hidden;
+        let hidden_changed = self.events.hidden().sync_seen(&mut self.hidden_seen.lock().unwrap_or_else(PoisonError::into_inner));
         let events = (hidden_changed || last != Some(&key)).then(|| self.events.snapshot());
         Mirror { key, coverage, offset_min: local_offset_min(), events }
     }
@@ -330,10 +333,8 @@ impl Session {
     /// tick stays cheap.
     pub(super) fn hud(&self) -> HudModel {
         let now = collector::now_ms();
-        let word = match serde_json::to_value(self.status()) {
-            Ok(view) => hud_text(&view, now),
-            Err(_) => UNKNOWN.to_string(),
-        };
+        let report = read(&self.report);
+        let word = hud_word_from_report(report.as_ref(), self.launch, now);
         let facts = read(&self.facts);
         let balance = self.balance.as_ref().and_then(Balance::report);
         let hud = hud_model(&word, &self.usage.all(), Some(&read(&self.claude)), now).with_agy(read(&self.agy));
@@ -532,8 +533,57 @@ pub(super) fn badge(view: &Value, now_ms: u64) -> Option<Badge> {
     Some(Badge { text: text.to_string(), lines, warn: write_failures > 0 })
 }
 
+/// Direct typed equivalent of `coverage(&serde_json::to_value(ObserverView::client(report, ...)), now_ms)` for the
+/// 250 ms mirror tick, avoiding JSON serialization on every tick.
+fn coverage_from_report(report: Option<&Report>, now_ms: u64) -> Coverage {
+    let Some(r) = report else { return Coverage::Incomplete };
+    let stale = r.last_ok_at_ms.is_some_and(|ok| (now_ms as f64 - ok as f64).max(0.0) > STALE_MS);
+    if matches!(r.status, crate::observer::mirror::Status::Live { .. }) && r.ended.is_none() && !stale {
+        Coverage::Live
+    } else {
+        Coverage::Incomplete
+    }
+}
+
+/// Direct typed equivalent of `hud_text(&serde_json::to_value(ObserverView::client(report, ...).with_launch(launch)), now_ms)`.
+fn hud_word_from_report(report: Option<&Report>, launch: Option<Launch>, now_ms: u64) -> String {
+    use crate::observer::mirror::{End, Status};
+    use crate::observer::status_view::{LaunchOutcome, LaunchReason};
+    let status_word = match report.map(|r| r.status) {
+        None | Some(Status::NotConnected) => "notConnected",
+        Some(Status::Live { .. }) => "live",
+        Some(Status::Gap { .. }) => "gap",
+        Some(Status::ObserverBusy) => "busy",
+        Some(Status::ObserverUnavailable) => "unavailable",
+        Some(Status::Rejected) => "rejected",
+        Some(Status::Disconnected) => "disconnected",
+        Some(Status::ObserverError) => "observerError",
+    };
+    let ended = report.and_then(|r| r.ended);
+    let age_ms = report.and_then(|r| r.last_ok_at_ms).map(|ok| (now_ms as f64 - ok as f64).max(0.0));
+    let stale = ended.is_none() && matches!(status_word, "live" | "gap") && age_ms.is_some_and(|age| age > STALE_MS);
+    let text = if let Some(end) = ended {
+        let word = match end { End::Stopped => "stopped", End::Panicked => "panicked" };
+        ended_word(word).unwrap_or(UNKNOWN)
+    } else if stale {
+        "Sin confirmar"
+    } else {
+        mirror_word(status_word).unwrap_or(UNKNOWN)
+    };
+    if let Some(Launch { outcome: LaunchOutcome::Fallback, reason }) = launch {
+        let reason_word = reason.map(|r| match r {
+            LaunchReason::SpawnFailed => "spawnFailed",
+            LaunchReason::ExitedEarly => "exitedEarly",
+            LaunchReason::NotReady => "notReady",
+        });
+        return format!("{text} · Motivo: {}", launch_reason_word(reason_word));
+    }
+    text.to_string()
+}
+
 /// The HUD line for a view: the badge word, plus the fixed launch reason after a failed launch (the
 /// terminal has no hover for the badge details). No badge reads as unknown.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn hud_text(view: &Value, now_ms: u64) -> String {
     let Some(badge) = badge(view, now_ms) else { return UNKNOWN.to_string() };
     let launch = view.get("launch").and_then(Value::as_object);
@@ -549,6 +599,7 @@ pub(super) fn hud_text(view: &Value, now_ms: u64) -> String {
 
 /// Whether the mirror vouches for the events on screen (T8c, S4): only a live, recently confirmed link does. This
 /// is the badge's own reading (`badge`): live status, no ended reason, not stale; every other state is incomplete.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn coverage(view: &Value, now_ms: u64) -> Coverage {
     let Some(m) = view.get("mirror").and_then(Value::as_object) else { return Coverage::Incomplete };
     let age_ms = m.get("lastOkAtMs").and_then(Value::as_f64).filter(|n| n.is_finite()).map(|ok| (now_ms as f64 - ok).max(0.0));

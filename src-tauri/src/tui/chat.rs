@@ -366,6 +366,20 @@ struct Laid {
     renderings: usize,
     /// The live draft's bucket, so even a partial walk can forget its previous text.
     draft_key: Option<u64>,
+    /// Cached completed block prefix of the currently streaming draft, at one width.
+    draft_prefix: Option<DraftPrefix>,
+}
+
+/// Stable rendered prefix of the live streaming draft, split only at `\n\n` boundaries outside fenced code blocks.
+#[derive(Debug)]
+struct DraftPrefix {
+    width: usize,
+    /// Exact text prefix of `Entry::Aether.text` ending in `\n\n` with even fence count.
+    prefix: String,
+    /// Laid-out lines for `&prefix[..prefix.len() - 1]` with `mute_sources_footer` and `headed` already applied.
+    lines: Vec<Line<'static>>,
+    /// Whether `mute_sources_footer` already matched inside `prefix`.
+    in_footer: bool,
 }
 
 /// What the rows of an entry depend on besides the entry itself and the width: where it stands in the conversation and
@@ -481,15 +495,80 @@ impl Laid {
                 self.kept = 0;
                 self.renderings = 0;
                 self.draft_key = None;
+                self.draft_prefix = None;
             }
         }
-        let latest = Rendering::new(entry, width, place);
+        let latest = if place.draft {
+            if let Entry::Aether { text, is_final: false } = entry {
+                self.render_draft(entry, text, width)
+            } else {
+                Rendering::new(entry, width, place)
+            }
+        } else {
+            Rendering::new(entry, width, place)
+        };
         let lines = latest.draw(hits);
         self.slots.entry(key).or_default().push(Slot { entry: entry.clone(), place, latest, alternate: None, seen: pass });
         if place.draft { self.draft_key = Some(key); }
         self.kept += 1;
         self.renderings += 1;
         lines
+    }
+
+    /// Renders a live streaming draft incrementally by caching the laid-out lines of completed `\n\n` blocks
+    /// outside fenced code blocks, so each `SayDelta` only parses and wraps the active trailing block.
+    fn render_draft(&mut self, _entry: &Entry, text: &str, width: usize) -> Rendering {
+        let inner = width.saturating_sub(2 * MARGIN).max(1);
+        let aether = base().fg(LAVENDER).add_modifier(Modifier::BOLD);
+        let can_reuse = self.draft_prefix.as_ref().is_some_and(|dp| dp.width == width && text.starts_with(&dp.prefix));
+        if !can_reuse {
+            self.draft_prefix = safe_draft_split(text).map(|cut| {
+                let prefix_body = &text[..cut - 1];
+                let mut lines = markdown(prefix_body, inner, Paper::CHAT);
+                let in_footer = contains_ascii_ci(prefix_body, b"fuentes") && mute_sources_footer_checked(&mut lines);
+                let lines = headed(lines, aether);
+                DraftPrefix { width, prefix: text[..cut].to_owned(), lines, in_footer }
+            });
+        }
+        let lines = if let Some(dp) = self.draft_prefix.as_mut() {
+            let tail = &text[dp.prefix.len()..];
+            if let Some(rel_cut) = safe_draft_split(tail) {
+                let add_body = &tail[..rel_cut - 1];
+                let mut add_lines = markdown(add_body, inner, Paper::CHAT);
+                if dp.in_footer {
+                    mute_all(&mut add_lines);
+                } else if contains_ascii_ci(add_body, b"fuentes") && mute_sources_footer_checked(&mut add_lines) {
+                    dp.in_footer = true;
+                }
+                dp.prefix.push_str(&tail[..rel_cut]);
+                dp.lines.extend(add_lines);
+            }
+            let active = &text[dp.prefix.len()..];
+            let shown = provisional(active);
+            let mut tail_lines = markdown(&shown, inner, Paper::CHAT);
+            if dp.in_footer {
+                mute_all(&mut tail_lines);
+            } else if contains_ascii_ci(&shown, b"fuentes") {
+                mute_sources_footer(&mut tail_lines);
+            }
+            let mut out = Vec::with_capacity(dp.lines.len() + tail_lines.len());
+            out.extend(dp.lines.iter().cloned());
+            out.extend(tail_lines);
+            push_cursor(&mut out);
+            out
+        } else {
+            let shown = provisional(text);
+            let mut lines = markdown(&shown, inner, Paper::CHAT);
+            if contains_ascii_ci(&shown, b"fuentes") {
+                mute_sources_footer(&mut lines);
+            }
+            let mut lines = headed(lines, aether);
+            push_cursor(&mut lines);
+            lines
+        };
+        #[cfg(test)]
+        super::perf::layout_entry_miss(_entry, lines.len());
+        Rendering { width, lines, hits: Vec::new() }
     }
 
     fn forget_draft(&mut self) {
@@ -508,7 +587,10 @@ impl Laid {
     /// A walk over the log starts: the slots it uses carry its number, and no other walk's.
     fn begin(&mut self, has_draft: bool) {
         self.pass += 1;
-        if !has_draft { self.forget_draft(); }
+        if !has_draft {
+            self.forget_draft();
+            self.draft_prefix = None;
+        }
     }
 
     /// The end of a walk that asked for every entry of the log: a slot it did not use is of an entry that left the log
@@ -1047,8 +1129,35 @@ fn margin() -> Span<'static> {
     Span::styled(" ".repeat(MARGIN), base())
 }
 
+/// Last byte offset in `text` right after a `\n\n` boundary where fenced code block parity is even.
+fn safe_draft_split(text: &str) -> Option<usize> {
+    let mut in_fence = false;
+    let mut offset = 0usize;
+    let mut last_safe = None;
+    for chunk in text.split_inclusive('\n') {
+        let has_nl = chunk.ends_with('\n');
+        let line = if has_nl { &chunk[..chunk.len() - 1] } else { chunk };
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+        } else if !in_fence && has_nl && line.is_empty() && offset > 0 {
+            last_safe = Some(offset + chunk.len());
+        }
+        offset += chunk.len();
+    }
+    last_safe
+}
+
+fn contains_ascii_ci(haystack: &str, needle_lower: &[u8]) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.len();
+    h.len() >= n && h.windows(n).any(|w| w.iter().zip(needle_lower).all(|(&a, &b)| a.to_ascii_lowercase() == b))
+}
+
 fn cells(text: &str) -> usize {
-    Line::from(text).width()
+    if text.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
+        return text.len();
+    }
+    Span::raw(text).width()
 }
 
 /// `sent` as rows of the user's block: `❯` and the words beside it, the other rows hanging under the first one, and the
@@ -1112,10 +1221,16 @@ fn provisional(text: &str) -> std::borrow::Cow<'_, str> {
     }
     if words.chars().all(|c| "*_-+#>` ".contains(c)) { return text[..start].into(); }
     let half = last.chars().rev().take_while(|c| *c == '*').count() % 2;
-    let mut shown = text[..text.len() - half].to_owned();
-    for mark in ["`", "**"] {
-        if shown[start..].matches(mark).count() % 2 == 1 { shown.push_str(mark); }
+    let trimmed = &text[..text.len() - half];
+    let odd_code = trimmed[start..].matches('`').count() % 2 == 1;
+    let odd_bold = trimmed[start..].matches("**").count() % 2 == 1;
+    if !odd_code && !odd_bold {
+        return trimmed.into();
     }
+    let mut shown = String::with_capacity(trimmed.len() + 3);
+    shown.push_str(trimmed);
+    if odd_code { shown.push('`'); }
+    if odd_bold { shown.push_str("**"); }
     shown.into()
 }
 
@@ -1159,6 +1274,9 @@ fn inline(row: &str, style: Style, strong: Style, pairs: Marks, open: &mut Marks
         (false, true) => strong,
         (false, false) => style,
     };
+    if !pairs.code && !pairs.bold {
+        return if row.is_empty() { Vec::new() } else { vec![Span::styled(row.to_owned(), look(open))] };
+    }
     let mut spans = Vec::new();
     let mut text = String::new();
     let mut rest = row;
@@ -1290,7 +1408,7 @@ fn code_rows(line: &str, colours: &[Style], room: usize, plain: Style, paper: Pa
     let mut rows: Vec<Vec<(String, Style)>> = vec![Vec::new()];
     let mut used = 0;
     for (c, style) in line.chars().zip(colours) {
-        let w = cells(c.encode_utf8(&mut [0; 4]));
+        let w = last::cells(c);
         if used + w > room && used > 0 {
             rows.push(Vec::new());
             used = 0;
@@ -1338,26 +1456,37 @@ fn answer_body(text: &str, inner: usize) -> Vec<Line<'static>> {
     if text.chars().count() >= 180 && !text.starts_with("Para esto necesito tu OK:") {
         accent_prose(&mut lines);
     }
-    mute_sources_footer(&mut lines);
+    if contains_ascii_ci(text, b"fuentes") {
+        mute_sources_footer(&mut lines);
+    }
     lines
+}
+
+fn mute_all(lines: &mut [Line<'static>]) {
+    let quiet = base().fg(MUTED);
+    for line in lines {
+        for span in &mut line.spans {
+            span.style = quiet;
+        }
+    }
 }
 
 /// Visually recedes the provenance footer (`### Fuentes consultadas (este turno)`) into a muted footnote, with no bold
 /// and no colour of its own, so it never competes with AETHER's actual answer while keeping every source identifier
 /// intact for reading, copy and export. Muted and not `theme::FAINT`: these are words, and faint is for rules.
 fn mute_sources_footer(lines: &mut [Line<'static>]) {
+    mute_sources_footer_checked(lines);
+}
+
+fn mute_sources_footer_checked(lines: &mut [Line<'static>]) -> bool {
     let Some(start) = lines.iter().position(|line| {
         let plain: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
         plain.trim().to_ascii_lowercase().starts_with("fuentes consultadas")
     }) else {
-        return;
+        return false;
     };
-    let quiet = base().fg(MUTED);
-    for line in &mut lines[start..] {
-        for span in &mut line.spans {
-            span.style = quiet;
-        }
-    }
+    mute_all(&mut lines[start..]);
+    true
 }
 
 /// A few stable, single-letter star notes, not rainbow words. Work on existing spans, so Markdown,
@@ -1367,6 +1496,7 @@ pub(super) const PROSE_ACCENTS: [Color; 3] = [Color::Rgb(194, 177, 236), Color::
 fn accent_prose(lines: &mut [Line<'static>]) {
     let (mut words, mut painted) = (0, 0);
     for line in lines {
+        if painted >= 4 { break; }
         let plain: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
         if plain.trim().to_ascii_lowercase().starts_with("fuentes consultadas") { break; }
         // Conservatively leave technical rows alone, including wrapped URLs and identifiers.
@@ -2195,7 +2325,8 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, mut noted: Option<
     #[cfg(test)]
     let _full_layout = (height == usize::MAX).then(super::perf::FullLayout::start).flatten();
     let need = height.saturating_add(offset);
-    let mut out: Vec<Line<'static>> = Vec::new();
+    let mut chunks: Vec<Vec<Line<'static>>> = Vec::new();
+    let mut total_rows = 0usize;
     let mut newer: Option<&Entry> = None;
     // Only the newest card can still be open (one question at a time, S14); the ones before it were answered or replaced.
     let open_card = log.entries.iter().rposition(|e| matches!(e, Entry::Confirm { .. }));
@@ -2273,11 +2404,11 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, mut noted: Option<
         broke = match entry { Entry::Error(_) => true, Entry::User(_) => false, _ => broke };
         if let Some(noted) = noted.as_deref_mut() {
             if let Some(last) = summary {
-                noted.activity.push(Shown { up: out.len() + lines.len() - 1, first: index, last });
+                noted.activity.push(Shown { up: total_rows + lines.len() - 1, first: index, last });
             }
-            // Counted from the newest row: the last of these rows is `out.len()` rows above it. (Only a card and an
+            // Counted from the newest row: the last of these rows is `total_rows` rows above it. (Only a card and an
             // answer's options have buttons, and neither gets the «Respuesta» rows above.)
-            let below = out.len() + lines.len();
+            let below = total_rows + lines.len();
             let card = matches!(entry, Entry::Confirm { .. });
             noted.spots.extend(hits.iter().map(|hit| Spot { up: below.saturating_sub(1 + hit.row), x: hit.x, width: hit.width, button: hit.button, card }));
             let block = Some(Block { up: below.saturating_sub(1), rows: lines.len() });
@@ -2289,16 +2420,20 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, mut noted: Option<
                     .filter(|_| copies_named_code(text)).map(|row| below - 1 - row);
             }
         }
-        lines.append(&mut out);
-        out = lines;
+        total_rows += lines.len();
+        chunks.push(lines);
         newer = Some(entry);
-        if out.len() >= need {
+        if total_rows >= need {
             whole = index == 0;
             break;
         }
     }
     if whole {
         laid.sweep();
+    }
+    let mut out = Vec::with_capacity(total_rows);
+    for chunk in chunks.into_iter().rev() {
+        out.extend(chunk);
     }
     let end = out.len().saturating_sub(offset);
     out.drain(end..);

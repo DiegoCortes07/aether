@@ -101,18 +101,27 @@ struct Act {
     messages: Vec<Message>,
 }
 
+fn contains_ascii_ci(haystack: &str, needle_lower: &[u8]) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.len();
+    h.len() >= n && h.windows(n).any(|w| w.iter().zip(needle_lower).all(|(&a, &b)| a.to_ascii_lowercase() == b))
+}
+
 pub(super) fn is_shell(tool: &str) -> bool {
-    let t = tool.to_lowercase();
-    t.contains("bash") || matches!(t.as_str(), "shell" | "exec" | "exec_command" | "shell_command" | "local_shell" | "run_command" | "powershell" | "terminal" | "execute_command" | "run_terminal_cmd")
+    contains_ascii_ci(tool, b"bash")
+        || ["shell", "exec", "exec_command", "shell_command", "local_shell", "run_command", "powershell", "terminal", "execute_command", "run_terminal_cmd"]
+            .iter()
+            .any(|k| tool.eq_ignore_ascii_case(k))
 }
 
 pub(super) fn is_edit(tool: &str) -> bool {
-    matches!(tool.to_lowercase().as_str(), "edit" | "write" | "multiedit" | "notebookedit" | "apply_patch" | "str_replace" | "str_replace_editor" | "write_file" | "edit_file" | "create")
+    ["edit", "write", "multiedit", "notebookedit", "apply_patch", "str_replace", "str_replace_editor", "write_file", "edit_file", "create"]
+        .iter()
+        .any(|k| tool.eq_ignore_ascii_case(k))
 }
 
 fn launches_subagent(tool: &str) -> bool {
-    let t = tool.to_lowercase();
-    t == "task" || t == "agent" || t.contains("subagent")
+    tool.eq_ignore_ascii_case("task") || tool.eq_ignore_ascii_case("agent") || contains_ascii_ci(tool, b"subagent")
 }
 
 /// Native Codex captures function arguments in text, not detail. Extract only the shell command;
@@ -136,7 +145,9 @@ fn act(events: &[&AgentEvent]) -> Act {
     let mut open: Vec<&AgentEvent> = Vec::new();
     // The files of the edits as the events name them, each once, in the order they first appear.
     let (mut edited, mut edited_once): (Vec<&str>, HashSet<&str>) = (Vec::new(), HashSet::new());
-    // Where the newest shell command of each call id is in `a.cmds`: its end finds it without walking them all.
+    // Borrowed shell commands during the pass; only the newest `SEEN_COMMANDS` are materialized below.
+    let mut cmds: Vec<(Option<&str>, Option<&str>, Option<Status>)> = Vec::new();
+    // Where the newest shell command of each call id is in `cmds`: its end finds it without walking them all.
     let mut cmd_of: HashMap<&str, usize> = HashMap::new();
     // The model of the newest event that names one.
     let mut model: Option<&String> = None;
@@ -182,8 +193,8 @@ fn act(events: &[&AgentEvent]) -> Act {
                 let detail = e.detail.as_deref().unwrap_or("");
                 open.push(e);
                 if is_shell(tool) {
-                    if let Some(call) = e.call_id.as_deref() { cmd_of.insert(call, a.cmds.len()); }
-                    a.cmds.push(Cmd { call: e.call_id.clone(), raw: e.detail.clone(), status: None });
+                    if let Some(call) = e.call_id.as_deref() { cmd_of.insert(call, cmds.len()); }
+                    cmds.push((e.call_id.as_deref(), e.detail.as_deref(), None));
                 } else if is_edit(tool) && !detail.is_empty() && edited_once.insert(detail) {
                     edited.push(detail);
                 }
@@ -193,7 +204,7 @@ fn act(events: &[&AgentEvent]) -> Act {
                     Some(i) => { open.remove(i); }
                     None => { open.pop(); }
                 }
-                if let Some(at) = e.call_id.as_deref().and_then(|id| cmd_of.get(id)) { a.cmds[*at].status = e.status; }
+                if let Some(at) = e.call_id.as_deref().and_then(|id| cmd_of.get(id)) { cmds[*at].2 = e.status; }
             }
             Kind::TurnEnd => open.clear(),
             Kind::Error => a.errored = true,
@@ -201,6 +212,11 @@ fn act(events: &[&AgentEvent]) -> Act {
         }
     }
     a.model = model.cloned();
+    let keep_from = cmds.len().saturating_sub(SEEN_COMMANDS);
+    a.cmds = cmds[keep_from..]
+        .iter()
+        .map(|(call, raw, status)| Cmd { call: call.map(str::to_owned), raw: raw.map(str::to_owned), status: *status })
+        .collect();
     a.activity = activity.into_iter()
         .map(|e| Activity { ts: e.ts, tool: tool_of(e), detail: activity_detail(e), ended: e.kind == Kind::ToolEnd, ok: verdict(e.status) })
         .collect();
@@ -210,9 +226,13 @@ fn act(events: &[&AgentEvent]) -> Act {
     a.open = open.into_iter()
         .map(|e| Open { call: e.call_id.clone(), tool: tool_of(e), detail: clean(e.detail.as_deref().unwrap_or(""), 120) })
         .collect();
-    // Two names may clean to the same text: the list still holds each once.
-    for file in edited.into_iter().map(|detail| clean(detail, 140)) {
-        if !a.files.contains(&file) { a.files.push(file); }
+    // Two names may clean to the same text: the list still holds each once, capped at `FILES` (`files()` truncates there).
+    for detail in edited {
+        let file = clean(detail, 140);
+        if !a.files.contains(&file) {
+            a.files.push(file);
+            if a.files.len() == FILES { break; }
+        }
     }
     a
 }
@@ -339,11 +359,15 @@ fn motive(a: &Act, project: Option<&str>, missions: &[MissionBrief], absent: &'s
 /// order, in one pass: who they are, the events each produced, the start and end marks the parent's stream carries for
 /// each, and the parent's launch calls with the sub-agent each response names. Asked per sub-agent instead, the same
 /// answers walked the whole session, and parsed every launch response, once for each of them.
+fn normalize_agent_id_ref(id: &str) -> &str {
+    id.strip_prefix("agent-").unwrap_or(id)
+}
+
 struct Actors<'a> {
     /// Their ids, in the order they first appear.
-    ids: Vec<String>,
-    own: HashMap<String, Vec<&'a AgentEvent>>,
-    marks: HashMap<String, Vec<&'a AgentEvent>>,
+    ids: Vec<&'a str>,
+    own: HashMap<&'a str, Vec<&'a AgentEvent>>,
+    marks: HashMap<&'a str, Vec<&'a AgentEvent>>,
     /// The parent's own calls that launch a sub-agent, oldest first.
     launches: Vec<&'a AgentEvent>,
     /// The oldest launch response that names each sub-agent (`response_agent_id`).
@@ -360,12 +384,12 @@ impl<'a> Actors<'a> {
             // A separate child session's former task ID is not an actor inside that session.
             if e.parent_session_id.is_some() { continue; }
             let id = match (e.actor_id.as_deref(), e.kind) {
-                (Some(id), _) => Some(normalize_agent_id(id)),
-                (None, Kind::SubagentStart | Kind::SubagentEnd) => e.call_id.as_deref().map(normalize_agent_id),
+                (Some(id), _) => Some(normalize_agent_id_ref(id)),
+                (None, Kind::SubagentStart | Kind::SubagentEnd) => e.call_id.as_deref().map(normalize_agent_id_ref),
                 _ => None,
             };
             if let Some(id) = id {
-                if !actors.own.contains_key(&id) && !actors.marks.contains_key(&id) { actors.ids.push(id.clone()); }
+                if !actors.own.contains_key(id) && !actors.marks.contains_key(id) { actors.ids.push(id); }
                 // What a sub-agent produced carries its id; its marks are the parent's own events.
                 let stream = if e.actor_id.is_some() { &mut actors.own } else { &mut actors.marks };
                 stream.entry(id).or_default().push(e);
@@ -394,7 +418,7 @@ impl<'a> Actors<'a> {
 
     /// What the `Task` call that started a sub-agent said, linked only when its response names the actor.
     fn brief(&self, id: &str) -> Option<Brief> {
-        if let Some(end) = self.answers.get(&normalize_agent_id(id)) {
+        if let Some(end) = self.answers.get(normalize_agent_id_ref(id)) {
             let start = self.launches.iter().find(|s| s.call_id.is_some() && s.call_id == end.call_id);
             return Some(match start {
                 Some(s) if has_content(s) => Brief::Text(clean(&brief_text(s), BRIEF_CHARS)),
@@ -459,10 +483,16 @@ fn own_events<'a>(is_child: bool, evs: &[&'a AgentEvent]) -> Vec<&'a AgentEvent>
     if is_child { evs.to_vec() } else { evs.iter().copied().filter(|e| e.actor_id.is_none() || e.parent_session_id.is_some()).collect() }
 }
 
+fn sort_by_ts(v: &mut Vec<&AgentEvent>) {
+    if v.windows(2).any(|w| w[0].ts > w[1].ts) {
+        v.sort_by_key(|e| e.ts);
+    }
+}
+
 fn events_by_session(events: &[AgentEvent]) -> HashMap<&str, Vec<&AgentEvent>> {
     let mut by_session: HashMap<&str, Vec<&AgentEvent>> = HashMap::new();
     for e in events { by_session.entry(e.session_id.as_str()).or_default().push(e); }
-    for v in by_session.values_mut() { v.sort_by_key(|e| e.ts); }
+    for v in by_session.values_mut() { sort_by_ts(v); }
     by_session
 }
 
@@ -477,7 +507,7 @@ impl<'a> Ctx<'a> {
             // events, and its parent already lists it among its `actors`: it is not a child session as well.
             if let Some((session, actor)) = assistant::actor_of_row_id(&r.id) {
                 let own: Vec<&AgentEvent> = by_session.get(session).into_iter().flatten().copied()
-                    .filter(|e| assistant::in_session_actor(e).as_deref() == Some(actor)).collect();
+                    .filter(|e| assistant::in_session_actor_ref(e) == Some(actor)).collect();
                 by_session.insert(r.id.as_str(), own);
                 continue;
             }
@@ -487,13 +517,58 @@ impl<'a> Ctx<'a> {
         Ctx { by_session, rows: row_map, children, store, now, missions }
     }
 
+    /// Indexes only `session` and its reachable descendants, avoiding work for unrelated sessions on every TUI tick.
+    fn index_for_session(events: &'a [AgentEvent], rows: &'a [assistant::SessionRow], session: &'a str, store: &'a dyn Fn(&str) -> Vec<AgentDigestRow>, now: u64) -> Option<Self> {
+        let row_map: HashMap<&str, &assistant::SessionRow> = rows.iter().map(|r| (r.id.as_str(), r)).collect();
+        if !row_map.contains_key(session) { return None; }
+        let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
+        for r in rows {
+            if assistant::actor_of_row_id(&r.id).is_some() { continue; }
+            if let Some(p) = r.parent.as_deref().filter(|p| row_map.contains_key(p) && *p != r.id) {
+                children.entry(p).or_default().push(r.id.as_str());
+            }
+        }
+        let mut needed: HashSet<&str> = HashSet::new();
+        if let Some((parent, _)) = assistant::actor_of_row_id(session) {
+            needed.insert(parent);
+        } else {
+            let mut stack = vec![(session, 0usize)];
+            while let Some((cur, depth)) = stack.pop() {
+                if !needed.insert(cur) { continue; }
+                if depth <= MAX_DEPTH {
+                    for &child in children.get(cur).into_iter().flatten() {
+                        stack.push((child, depth + 1));
+                    }
+                }
+            }
+        }
+        let mut by_session: HashMap<&str, Vec<&AgentEvent>> = HashMap::with_capacity(needed.len());
+        for e in events {
+            let sid = e.session_id.as_str();
+            if needed.contains(sid) {
+                by_session.entry(sid).or_default().push(e);
+            }
+        }
+        for v in by_session.values_mut() { sort_by_ts(v); }
+        if let Some((parent, actor)) = assistant::actor_of_row_id(session) {
+            let own: Vec<&AgentEvent> = by_session.get(parent).into_iter().flatten().copied()
+                .filter(|e| assistant::in_session_actor_ref(e) == Some(actor)).collect();
+            by_session.insert(session, own);
+        }
+        Some(Ctx { by_session, rows: row_map, children, store, now, missions: &[] })
+    }
+
+    fn events_of(&self, id: &str) -> &[&'a AgentEvent] {
+        self.by_session.get(id).map_or(&[], Vec::as_slice)
+    }
+
     /// What a session did itself. A session that names a parent is a child even when that parent fell out of the
     /// window: it has no sub-agents of itself. Activity of its sub-agents is activity of the session: an orchestrator
     /// that only waits on them is not idle.
     fn session_act(&self, id: &str) -> Act {
         let row = self.rows[id];
-        let evs = self.by_session.get(id).cloned().unwrap_or_default();
-        let mut a = act(&own_events(row.parent.is_some(), &evs));
+        let evs = self.events_of(id);
+        let mut a = act(&own_events(row.parent.is_some(), evs));
         a.last_ts = a.last_ts.max(row.last_ts);
         a.first_ts = if a.first_ts == 0 { row.first_ts } else { a.first_ts.min(row.first_ts) };
         a
@@ -501,7 +576,7 @@ impl<'a> Ctx<'a> {
 
     fn session_view(&self, id: &str, depth: usize) -> Value {
         let row = self.rows[id];
-        let evs = self.by_session.get(id).cloned().unwrap_or_default();
+        let evs = self.events_of(id);
         let is_child = row.parent.is_some();
         let a = self.session_act(id);
         let motive = motive(&a, row.project.as_deref(), self.missions, NO_BRIEF);
@@ -510,7 +585,7 @@ impl<'a> Ctx<'a> {
         let st = state(&a, self.now);
         let (started, ended) = timing(&a, st);
         let mut subs: Vec<Value> = Vec::new();
-        if !is_child { subs.extend(self.actors(&evs, &stored)); }
+        if !is_child { subs.extend(self.actors(evs, &stored)); }
         for child in self.children.get(id).into_iter().flatten() {
             if depth < MAX_DEPTH { subs.push(self.child_view(child, depth + 1)); }
         }
@@ -534,8 +609,8 @@ impl<'a> Ctx<'a> {
     /// A child that is its own session (Pi, Antigravity, OpenCode, Claude children carried with a parent link).
     fn child_view(&self, id: &str, depth: usize) -> Value {
         let row = self.rows[id];
-        let evs = self.by_session.get(id).cloned().unwrap_or_default();
-        let a = act(&evs);
+        let evs = self.events_of(id);
+        let a = act(evs);
         let stored = (self.store)(store_key(id));
         let mine: Vec<&AgentDigestRow> = stored.iter().collect();
         let st = state(&a, self.now);
@@ -559,11 +634,11 @@ impl<'a> Ctx<'a> {
     /// Sub-agents that live inside their orchestrator's session (Claude hooks and transcripts).
     fn actors(&self, evs: &[&AgentEvent], stored: &[AgentDigestRow]) -> Vec<Value> {
         let actors = Actors::index(evs);
-        actors.ids.iter().map(|id| {
+        actors.ids.iter().map(|&id| {
             let a = actors.act(id);
             let linked = actors.brief(id);
             let (objective, status) = match &linked { Some(b) => brief_fields(Some(b), NO_LINK), None => (Value::Null, NO_LINK) };
-            let mine: Vec<&AgentDigestRow> = stored.iter().filter(|r| r.pointer.actor_id.as_deref().map(normalize_agent_id).as_deref() == Some(id.as_str())).collect();
+            let mine: Vec<&AgentDigestRow> = stored.iter().filter(|r| r.pointer.actor_id.as_deref().map(normalize_agent_id_ref) == Some(id)).collect();
             let st = state(&a, self.now);
             let (started, ended) = timing(&a, st);
             json!({
@@ -657,8 +732,8 @@ pub(crate) struct Observed {
 /// when the session is not in `rows`. Every sub-agent is listed (the terminal scrolls), nested ones down to `MAX_DEPTH`.
 pub(crate) fn observed(events: &[AgentEvent], rows: &[assistant::SessionRow], session: &str, now: u64) -> Option<Observed> {
     let no_store = |_: &str| Vec::new();
-    let ctx = Ctx::index(events, rows, &no_store, now, &[]);
-    ctx.rows.contains_key(session).then(|| ctx.observed(session))
+    let ctx = Ctx::index_for_session(events, rows, session, &no_store, now)?;
+    Some(ctx.observed(session))
 }
 
 pub(super) struct MissionSession<'a> {
@@ -761,18 +836,18 @@ fn seen(id: String, a: &Act, model: Option<&str>, task: Option<String>, now: u64
 impl Ctx<'_> {
     /// `session_view`, typed and without the store.
     fn observed(&self, id: &str) -> Observed {
-        let evs = self.by_session.get(id).cloned().unwrap_or_default();
+        let evs = self.events_of(id);
         let is_child = self.rows[id].parent.is_some();
-        let a = act(&own_events(is_child, &evs));
-        let mut subagents = if is_child { Vec::new() } else { self.actors_seen(&evs) };
+        let a = act(&own_events(is_child, evs));
+        let mut subagents = if is_child { Vec::new() } else { self.actors_seen(evs) };
         subagents.extend(self.children.get(id).into_iter().flatten().map(|child| self.child_seen(child, 1)));
         Observed { open: a.open.iter().map(Open::tool).collect(), commands: seen_commands(&a), subagents }
     }
 
     /// `child_view`, typed.
     fn child_seen(&self, id: &str, depth: usize) -> SubAgent {
-        let evs = self.by_session.get(id).cloned().unwrap_or_default();
-        let a = act(&evs);
+        let evs = self.events_of(id);
+        let a = act(evs);
         let nested = self.children.get(id).into_iter().flatten().filter(|_| depth < MAX_DEPTH).map(|c| self.child_seen(c, depth + 1)).collect();
         seen(ident(id), &a, a.model.as_deref().or(self.rows[id].model.as_deref()), captured(a.brief.as_ref()), self.now, nested)
     }
@@ -780,7 +855,7 @@ impl Ctx<'_> {
     /// `actors`, typed.
     fn actors_seen(&self, evs: &[&AgentEvent]) -> Vec<SubAgent> {
         let actors = Actors::index(evs);
-        actors.ids.iter().map(|id| {
+        actors.ids.iter().map(|&id| {
             let a = actors.act(id);
             let linked = actors.brief(id);
             seen(clean(id, 80), &a, a.model.as_deref(), captured(linked.as_ref()), self.now, Vec::new())

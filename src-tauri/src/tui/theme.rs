@@ -419,13 +419,14 @@ pub(super) fn themed(colour: Color) -> bool {
     SOURCE.contains(&colour) || derived(&PALETTES[0], colour).is_some()
 }
 
-/// Colours already worked out by `derived`, per palette: a frame repeats the same few.
-fn derived_cached(index: usize, colour: Color) -> Color {
+fn derived_cache() -> &'static std::sync::Mutex<std::collections::HashMap<(usize, Color), Color>> {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
     static CACHE: OnceLock<Mutex<HashMap<(usize, Color), Color>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(Default::default);
-    let mut cache = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    CACHE.get_or_init(Default::default)
+}
+
+fn derived_in(cache: &mut std::collections::HashMap<(usize, Color), Color>, index: usize, colour: Color) -> Color {
     if let Some(found) = cache.get(&(index, colour)) {
         return *found;
     }
@@ -439,8 +440,8 @@ fn derived_cached(index: usize, colour: Color) -> Color {
 
 /// `colour` in palette `index`: the table's colour at its place, a mix of two of them as that mix, anything else as it
 /// is. `exact_only` keeps every colour that is not in the table (inside an attached terminal's pane).
-fn remap_in(index: usize, colour: Color, exact_only: bool) -> Color {
-    if index == 0 {
+fn remap_with(cache: &mut std::collections::HashMap<(usize, Color), Color>, index: usize, colour: Color, exact_only: bool) -> Color {
+    if index == 0 || colour == Color::Reset {
         return colour;
     }
     if let Some(at) = SOURCE.iter().position(|source| *source == colour) {
@@ -449,7 +450,22 @@ fn remap_in(index: usize, colour: Color, exact_only: bool) -> Color {
     if exact_only {
         return colour;
     }
-    derived_cached(index, colour)
+    derived_in(cache, index, colour)
+}
+
+#[cfg(test)]
+fn remap_in(index: usize, colour: Color, exact_only: bool) -> Color {
+    if index == 0 || colour == Color::Reset {
+        return colour;
+    }
+    if let Some(at) = SOURCE.iter().position(|source| *source == colour) {
+        return PALETTES[index].colours[at];
+    }
+    if exact_only {
+        return colour;
+    }
+    let mut cache = derived_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    derived_in(&mut cache, index, colour)
 }
 
 /// Every cell of a drawn frame in the active palette (see above); inside `raw` (an attached terminal's pane, or nothing)
@@ -461,10 +477,33 @@ pub(super) fn repaint(buf: &mut ratatui::buffer::Buffer, raw: ratatui::layout::R
     }
     let area = buf.area;
     let width = usize::from(area.width.max(1));
+    let has_raw = !raw.is_empty();
+    let mut cache = derived_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Consecutive cells almost always repeat fg/bg; remember the last lookup per `(color, exact_only)`.
+    let mut last_fg = (Color::Reset, false, Color::Reset);
+    let mut last_bg = (Color::Reset, false, Color::Reset);
     for (i, cell) in buf.content.iter_mut().enumerate() {
-        let at = ratatui::layout::Position::new(area.x + (i % width) as u16, area.y + (i / width) as u16);
-        let exact_only = raw.contains(at);
-        cell.fg = remap_in(index, cell.fg, exact_only);
-        cell.bg = remap_in(index, cell.bg, exact_only);
+        let exact_only = has_raw && {
+            let at = ratatui::layout::Position::new(area.x + (i % width) as u16, area.y + (i / width) as u16);
+            raw.contains(at)
+        };
+        if cell.fg != Color::Reset {
+            if cell.fg == last_fg.0 && exact_only == last_fg.1 {
+                cell.fg = last_fg.2;
+            } else {
+                let mapped = remap_with(&mut cache, index, cell.fg, exact_only);
+                last_fg = (cell.fg, exact_only, mapped);
+                cell.fg = mapped;
+            }
+        }
+        if cell.bg != Color::Reset {
+            if cell.bg == last_bg.0 && exact_only == last_bg.1 {
+                cell.bg = last_bg.2;
+            } else {
+                let mapped = remap_with(&mut cache, index, cell.bg, exact_only);
+                last_bg = (cell.bg, exact_only, mapped);
+                cell.bg = mapped;
+            }
+        }
     }
 }

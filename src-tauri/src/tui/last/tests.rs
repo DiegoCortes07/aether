@@ -243,3 +243,11 @@ fn a_modified_file_keeps_the_lines_of_its_newest_event_and_nothing_when_none_was
     assert_eq!(named("C:\\work\\\u{1b}[31mred.rs (-3)"), file("red.rs", None, Some(3)));
     assert_eq!(named("Tool request: Edit"), file("Tool request: Edit", None, None));
 }
+
+#[test]
+fn cells_matches_ratatui_line_width_for_ascii_unicode_and_control_chars() {
+    let samples = (0u8..=127).map(char::from).chain(['á', 'ñ', 'ü', '界', '中', '✧', '▌', '🚀', '\u{0301}', '\u{200b}']);
+    for c in samples {
+        assert_eq!(cells(c), ratatui::text::Line::from(c.to_string()).width(), "char {c:?} (U+{:04X})", c as u32);
+    }
+}

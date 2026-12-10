@@ -18,7 +18,7 @@
 //! terminal, and a very long message keeps its end (the newest words), `MAX_CHARS`.
 use super::radar::age_text;
 use crate::model::{AgentEvent, Kind};
-use ratatui::text::Line;
+use ratatui::text::Span;
 
 #[cfg(test)]
 mod tests;
@@ -208,7 +208,14 @@ pub(super) fn shown(last: Option<&Last>, now: u64) -> Shown {
 
 /// The display cells of one character.
 pub(super) fn cells(c: char) -> usize {
-    Line::from(c.to_string()).width()
+    if (' '..='~').contains(&c) {
+        return 1;
+    }
+    if c == '\n' {
+        return 0;
+    }
+    let mut buf = [0u8; 4];
+    Span::raw(&*c.encode_utf8(&mut buf)).width()
 }
 
 /// `text` as rows of at most `width` display cells: newlines kept (blank lines too), breaks at spaces when there is one to
@@ -219,7 +226,8 @@ pub(super) fn wrap(text: &str, width: usize) -> Vec<String> {
     }
     let mut rows = Vec::new();
     for line in text.split('\n') {
-        let (mut cur, mut used, mut space) = (String::new(), 0, None);
+        // `space`: `(byte_index_of_last_space, display_width_including_that_space)`.
+        let (mut cur, mut used, mut space) = (String::with_capacity(line.len().min(width)), 0usize, None::<(usize, usize)>);
         for c in line.chars() {
             let w = cells(c);
             if w > width {
@@ -233,10 +241,10 @@ pub(super) fn wrap(text: &str, width: usize) -> Vec<String> {
             }
             if used + w > width {
                 match space.take() {
-                    Some(at) => {
+                    Some((at, after_space)) => {
                         let rest = cur[at + 1..].to_owned();
                         rows.push(cur[..at].trim_end().to_owned());
-                        used = rest.chars().map(cells).sum();
+                        used -= after_space;
                         cur = rest;
                     }
                     None => {
@@ -249,7 +257,7 @@ pub(super) fn wrap(text: &str, width: usize) -> Vec<String> {
                 continue;
             }
             if c == ' ' {
-                space = Some(cur.len());
+                space = Some((cur.len(), used + w));
             }
             cur.push(c);
             used += w;
@@ -335,18 +343,22 @@ pub(super) fn modified(events: &[AgentEvent], session: &str) -> Vec<Modified> {
             }
         }
     }
-    let name = |p: &str| super::radar::clean(base_name(p), 40);
+    let names: Vec<String> = paths.iter().map(|(p, _)| super::radar::clean(base_name(p), 40)).collect();
+    let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::with_capacity(names.len());
+    for own in &names {
+        *counts.entry(own.as_str()).or_insert(0) += 1;
+    }
     paths
         .iter()
-        .map(|(p, (added, removed))| {
-            let own = name(p);
+        .zip(names.iter())
+        .map(|((p, (added, removed)), own)| {
             let file = |name: String| Modified { name, added: *added, removed: *removed };
-            if paths.iter().filter(|(other, _)| name(other) == own).count() < 2 {
-                return file(own);
+            if counts.get(own.as_str()).copied().unwrap_or(0) < 2 {
+                return file(own.clone());
             }
             // Same name twice: say which folder each one is in.
             let folder = p.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).nth(1).filter(|f| !f.is_empty());
-            file(folder.map_or(own.clone(), |f| format!("{}/{own}", super::radar::clean(f, 20))))
+            file(folder.map_or_else(|| own.clone(), |f| format!("{}/{own}", super::radar::clean(f, 20))))
         })
         .collect()
 }
