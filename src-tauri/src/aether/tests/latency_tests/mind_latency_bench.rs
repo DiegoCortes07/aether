@@ -8,7 +8,10 @@ use crate::aether::native_turn::{NativeAnswer, NativeRequest, NativeRunner};
 use crate::aether::prefetch;
 use crate::aether::workspace::{Runner, SystemRunner};
 use crate::assistant::native_api::{ApiNativeRunner, Wire};
+use crate::native_transcript::{NativeSource, NativeTranscriptStore};
 use crate::persistence::{Memory, MissionBrief};
+use crate::pi_transcript::TranscriptStore as PiTranscriptStore;
+use crate::session_timeline::{Request as TimelineRequest, View as TimelineView};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
@@ -408,6 +411,344 @@ fn bench_pre_turn_setup_5k_events() -> Value {
     })
 }
 
+fn synthetic_claude_session_jsonl(session_id: &str, turns: usize) -> String {
+    let mut out = String::with_capacity(turns * 1800);
+    for i in 0..turns {
+        let tu_id = format!("toolu_{session_id}_{i:04}");
+        let ts = format!("2026-12-10T10:{:02}:{:02}.123Z", (i / 60) % 60, i % 60);
+        let user_line = json!({
+            "type": "user",
+            "uuid": format!("u-{i:04}"),
+            "parentUuid": format!("a-{:04}", i.saturating_sub(1)),
+            "sessionId": session_id,
+            "cwd": "C:\\Users\\diego\\Aether",
+            "timestamp": ts,
+            "version": "2.1.0",
+            "gitBranch": "main",
+            "message": {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": format!("Inspect module_{:02}.rs and verify call graph around step {i}. Make sure error paths and retries keep existing behavior.", i % 40)
+                    }
+                ]
+            }
+        });
+        out.push_str(&user_line.to_string());
+        out.push('\n');
+
+        let asst_line = json!({
+            "type": "assistant",
+            "uuid": format!("a-{i:04}"),
+            "parentUuid": format!("u-{i:04}"),
+            "sessionId": session_id,
+            "cwd": "C:\\Users\\diego\\Aether",
+            "timestamp": ts,
+            "message": {
+                "id": format!("msg_{i:04}"),
+                "role": "assistant",
+                "model": "claude-sonnet-4-6",
+                "content": [
+                    {
+                        "type": "thinking",
+                        "thinking": format!("Checking file structure and tracing handler_{:02} for turn {i}.", i % 25),
+                        "signature": "opaque-sig-abc123"
+                    },
+                    {
+                        "type": "tool_use",
+                        "id": tu_id,
+                        "name": "Read",
+                        "input": {
+                            "file_path": format!("src-tauri/src/module_{:02}.rs", i % 40),
+                            "offset": i * 10,
+                            "limit": 120
+                        }
+                    }
+                ]
+            }
+        });
+        out.push_str(&asst_line.to_string());
+        out.push('\n');
+
+        let tr_line = json!({
+            "type": "user",
+            "uuid": format!("r-{i:04}"),
+            "parentUuid": format!("a-{i:04}"),
+            "sessionId": session_id,
+            "timestamp": ts,
+            "message": {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": tu_id,
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": format!("fn handle_step_{i}(ctx: &Context) -> Result<Output, Error> {{ /* {} */ Ok(Output::default()) }}", "x".repeat(260))
+                            }
+                        ]
+                    }
+                ]
+            },
+            "toolUseResult": {
+                "type": "text",
+                "file": {
+                    "filePath": format!("src-tauri/src/module_{:02}.rs", i % 40),
+                    "content": format!("line 1: fn handle_step_{i}() {{ /* {} */ }}", "y".repeat(180))
+                }
+            }
+        });
+        out.push_str(&tr_line.to_string());
+        out.push('\n');
+
+        if i % 5 == 0 {
+            let prog_line = json!({
+                "type": "progress",
+                "uuid": format!("p-{i:04}"),
+                "sessionId": session_id,
+                "timestamp": ts,
+                "data": {
+                    "type": "agent_progress",
+                    "message": {
+                        "type": "assistant",
+                        "message": {
+                            "role": "assistant",
+                            "content": [
+                                {"type": "text", "text": format!("Subagent progress update for step {i}: checked 12 symbols with no regressions.")}
+                            ]
+                        }
+                    }
+                }
+            });
+            out.push_str(&prog_line.to_string());
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn synthetic_pi_session_jsonl(session_id: &str, turns: usize) -> String {
+    let mut out = String::with_capacity(turns * 900);
+    out.push_str(&json!({
+        "type": "session",
+        "id": session_id,
+        "cwd": "C:\\Users\\diego\\Aether",
+        "name": format!("Pi session {session_id}"),
+        "timestamp": "2026-12-10T10:00:00.000Z"
+    }).to_string());
+    out.push('\n');
+    for i in 0..turns {
+        let ts = format!("2026-12-10T10:{:02}:{:02}.000Z", (i / 60) % 60, i % 60);
+        out.push_str(&json!({
+            "type": "message",
+            "id": format!("m-u-{i:04}"),
+            "timestamp": ts,
+            "message": {
+                "role": "user",
+                "content": [{"type": "text", "text": format!("Check status of worker {i} and inspect diff in module_{:02}.rs", i % 30)}]
+            }
+        }).to_string());
+        out.push('\n');
+        out.push_str(&json!({
+            "type": "message",
+            "id": format!("m-a-{i:04}"),
+            "timestamp": ts,
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {"type": "toolCall", "id": format!("tc_{i:04}"), "name": "read", "arguments": {"path": format!("src/mod_{:02}.rs", i % 30)}},
+                    {"type": "text", "text": format!("Reviewed module_{:02}.rs at step {i}: {}", i % 30, "z".repeat(200))}
+                ]
+            }
+        }).to_string());
+        out.push('\n');
+    }
+    out
+}
+
+fn bench_session_list_and_read() -> Value {
+    let root = std::env::temp_dir().join(format!("aether-bench-sessions-{}", uuid::Uuid::new_v4()));
+    let claude_root = root.join("claude-projects");
+    let pi_root = root.join("pi-sessions");
+
+    // 1. Build realistic Claude projects tree: 15 projects x (20 jsonl + 10 non-jsonl + 10 subagent jsonl) = 600 files
+    let tiny_line = "{\"type\":\"user\",\"sessionId\":\"tiny\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n";
+    for p in 0..15 {
+        let proj = claude_root.join(format!("C--Users-diego-proj-{p:02}"));
+        std::fs::create_dir_all(&proj).unwrap();
+        for s in 0..20 {
+            let sid = format!("10000000-0000-4000-8000-{p:04}{s:08}");
+            std::fs::write(proj.join(format!("{sid}.jsonl")), tiny_line).unwrap();
+            if s < 10 {
+                std::fs::write(proj.join(format!("notes-{s:02}.txt")), "noise\n").unwrap();
+                let sub = proj.join(&sid).join("subagents");
+                std::fs::create_dir_all(&sub).unwrap();
+                std::fs::write(sub.join(format!("agent-a{s:02}.jsonl")), tiny_line).unwrap();
+            }
+        }
+    }
+
+    // 2. Two large ~1.8 MiB Claude sessions for parallel index+tail & incremental append benchmarks
+    let big_proj = claude_root.join("C--Users-diego-Aether");
+    std::fs::create_dir_all(&big_proj).unwrap();
+    let sess_a = "aaaaaaaa-1111-4000-8000-000000000001";
+    let sess_b = "bbbbbbbb-2222-4000-8000-000000000002";
+    let body_a = synthetic_claude_session_jsonl(sess_a, 450);
+    let body_b = synthetic_claude_session_jsonl(sess_b, 450);
+    let path_a = big_proj.join(format!("{sess_a}.jsonl"));
+    let path_b = big_proj.join(format!("{sess_b}.jsonl"));
+    std::fs::write(&path_a, &body_a).unwrap();
+    std::fs::write(&path_b, &body_b).unwrap();
+
+    // 3. Build realistic Pi sessions tree: 10 subdirs x 20 jsonl = 200 files + 2 larger ~350 KiB sessions
+    for p in 0..10 {
+        let sub = pi_root.join(format!("proj-{p:02}"));
+        std::fs::create_dir_all(&sub).unwrap();
+        for s in 0..20 {
+            let pid = format!("pi-sess-{p:02}-{s:02}");
+            let line = format!("{{\"type\":\"session\",\"id\":\"{pid}\",\"cwd\":\"C:\\\\Users\\\\diego\\\\proj-{p:02}\",\"name\":\"Task {s}\"}}\n");
+            std::fs::write(sub.join(format!("{pid}.jsonl")), line).unwrap();
+        }
+    }
+    let pi_big_dir = pi_root.join("aether");
+    std::fs::create_dir_all(&pi_big_dir).unwrap();
+    let pi_a = "pi-big-session-alpha";
+    let pi_b = "pi-big-session-beta";
+    std::fs::write(pi_big_dir.join(format!("{pi_a}.jsonl")), synthetic_pi_session_jsonl(pi_a, 350)).unwrap();
+    std::fs::write(pi_big_dir.join(format!("{pi_b}.jsonl")), synthetic_pi_session_jsonl(pi_b, 350)).unwrap();
+
+    let native_store = Arc::new(NativeTranscriptStore::new(vec![(NativeSource::Claude, claude_root.clone())]));
+    let pi_store = Arc::new(PiTranscriptStore::new(vec![pi_root.clone()]));
+
+    // Bench A: native session_list over 600+ files
+    let mut claude_list_samples = Vec::new();
+    for _ in 0..10 {
+        let t0 = Instant::now();
+        let res = native_store.list("claude", None, 50).unwrap();
+        assert_eq!(res["state"], "available");
+        assert!(res["sessions"].as_array().unwrap().len() >= 50);
+        claude_list_samples.push(ms(t0.elapsed()));
+    }
+
+    let idx_req = TimelineRequest { view: TimelineView::Index, page_chars: 4000, ..TimelineRequest::default() };
+    let tail_req = TimelineRequest { view: TimelineView::Text, tail: true, page_chars: 4000, ..TimelineRequest::default() };
+
+    // Bench B: cold single native timeline parse (unique file each run to bypass cache)
+    let mut claude_cold_samples = Vec::new();
+    for r in 0..3 {
+        let sid = format!("cccccccc-3333-4000-8000-00000000000{r}");
+        let p = big_proj.join(format!("{sid}.jsonl"));
+        std::fs::write(&p, &body_a).unwrap();
+        let t0 = Instant::now();
+        let (tl, _) = native_store.timeline("claude", &sid, None).unwrap().unwrap();
+        assert!(tl.page(&idx_req)["entries"].as_u64().unwrap_or(0) > 200);
+        claude_cold_samples.push(ms(t0.elapsed()));
+        let _ = std::fs::remove_file(&p);
+    }
+
+    // Bench C: 4x parallel native timeline calls (2x session A + 2x session B, as prefetch does for index+tail)
+    // Use unique files per run so each run measures cold parallel fan-out cleanly.
+    let mut claude_parallel4_samples = Vec::new();
+    let mut claude_revisit_a_samples = Vec::new();
+    for r in 0..5 {
+        let sa = format!("dddddddd-4444-4000-8000-0000000000a{r}");
+        let sb = format!("eeeeeeee-5555-4000-8000-0000000000b{r}");
+        let pa = big_proj.join(format!("{sa}.jsonl"));
+        let pb = big_proj.join(format!("{sb}.jsonl"));
+        std::fs::write(&pa, &body_a).unwrap();
+        std::fs::write(&pb, &body_b).unwrap();
+
+        let t0 = Instant::now();
+        std::thread::scope(|scope| {
+            let h1 = scope.spawn(|| native_store.timeline("claude", &sa, None).unwrap().unwrap().0.page(&idx_req));
+            let h2 = scope.spawn(|| native_store.timeline("claude", &sa, None).unwrap().unwrap().0.page(&tail_req));
+            let h3 = scope.spawn(|| native_store.timeline("claude", &sb, None).unwrap().unwrap().0.page(&idx_req));
+            let h4 = scope.spawn(|| native_store.timeline("claude", &sb, None).unwrap().unwrap().0.page(&tail_req));
+            assert!(h1.join().unwrap()["entries"].as_u64().unwrap_or(0) > 200);
+            assert!(h2.join().unwrap()["entries"].as_u64().unwrap_or(0) > 200);
+            assert!(h3.join().unwrap()["entries"].as_u64().unwrap_or(0) > 200);
+            assert!(h4.join().unwrap()["entries"].as_u64().unwrap_or(0) > 200);
+        });
+        claude_parallel4_samples.push(ms(t0.elapsed()));
+
+        // Follow-up read of Session A immediately after Session B (exposes 1-slot cache thrashing)
+        let t1 = Instant::now();
+        let (tl_a, _) = native_store.timeline("claude", &sa, None).unwrap().unwrap();
+        assert!(tl_a.page(&idx_req)["entries"].as_u64().unwrap_or(0) > 200);
+        claude_revisit_a_samples.push(ms(t1.elapsed()));
+
+        let _ = std::fs::remove_file(&pa);
+        let _ = std::fs::remove_file(&pb);
+    }
+
+    // Bench D: incremental append to live ~1.8 MiB Claude session
+    let _ = native_store.timeline("claude", sess_a, None).unwrap().unwrap();
+    let mut claude_append_samples = Vec::new();
+    let append_chunk = synthetic_claude_session_jsonl(sess_a, 3);
+    for _ in 0..5 {
+        let mut f = std::fs::OpenOptions::new().append(true).open(&path_a).unwrap();
+        f.write_all(append_chunk.as_bytes()).unwrap();
+        f.flush().unwrap();
+        drop(f);
+        let t0 = Instant::now();
+        let (tl, _) = native_store.timeline("claude", sess_a, None).unwrap().unwrap();
+        assert!(tl.page(&tail_req)["entries"].as_u64().unwrap_or(0) > 200);
+        claude_append_samples.push(ms(t0.elapsed()));
+    }
+
+    // Bench E: Pi list (202 files) and 4x parallel timeline read
+    let mut pi_list_samples = Vec::new();
+    for _ in 0..5 {
+        let t0 = Instant::now();
+        let sessions = pi_store.list().unwrap();
+        assert!(sessions.len() >= 202);
+        pi_list_samples.push(ms(t0.elapsed()));
+    }
+    let mut pi_parallel4_samples = Vec::new();
+    for _ in 0..5 {
+        let t0 = Instant::now();
+        std::thread::scope(|scope| {
+            let h1 = scope.spawn(|| pi_store.timeline(pi_a).unwrap().0.page(&idx_req));
+            let h2 = scope.spawn(|| pi_store.timeline(pi_a).unwrap().0.page(&tail_req));
+            let h3 = scope.spawn(|| pi_store.timeline(pi_b).unwrap().0.page(&idx_req));
+            let h4 = scope.spawn(|| pi_store.timeline(pi_b).unwrap().0.page(&tail_req));
+            assert!(h1.join().unwrap()["entries"].as_u64().unwrap_or(0) > 100);
+            assert!(h2.join().unwrap()["entries"].as_u64().unwrap_or(0) > 100);
+            assert!(h3.join().unwrap()["entries"].as_u64().unwrap_or(0) > 100);
+            assert!(h4.join().unwrap()["entries"].as_u64().unwrap_or(0) > 100);
+        });
+        pi_parallel4_samples.push(ms(t0.elapsed()));
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+    let cl = stats(claude_list_samples);
+    let cc = stats(claude_cold_samples);
+    let cp4 = stats(claude_parallel4_samples);
+    let cra = stats(claude_revisit_a_samples);
+    let ca = stats(claude_append_samples);
+    let pl = stats(pi_list_samples);
+    let pp4 = stats(pi_parallel4_samples);
+    json!({
+        "claude_session_bytes": body_a.len(),
+        "claude_list_600_files": { "runs": 10, "median_ms": cl.median_ms, "mean_ms": cl.mean_ms, "min_ms": cl.min_ms, "max_ms": cl.max_ms },
+        "claude_timeline_cold_single": { "runs": 3, "median_ms": cc.median_ms, "mean_ms": cc.mean_ms, "min_ms": cc.min_ms, "max_ms": cc.max_ms },
+        "claude_timeline_4x_parallel": { "runs": 5, "median_ms": cp4.median_ms, "mean_ms": cp4.mean_ms, "min_ms": cp4.min_ms, "max_ms": cp4.max_ms },
+        "claude_timeline_revisit_after_other": { "runs": 5, "median_ms": cra.median_ms, "mean_ms": cra.mean_ms, "min_ms": cra.min_ms, "max_ms": cra.max_ms },
+        "claude_timeline_incremental_append": { "runs": 5, "median_ms": ca.median_ms, "mean_ms": ca.mean_ms, "min_ms": ca.min_ms, "max_ms": ca.max_ms },
+        "pi_list_202_files": { "runs": 5, "median_ms": pl.median_ms, "mean_ms": pl.mean_ms, "min_ms": pl.min_ms, "max_ms": pl.max_ms },
+        "pi_timeline_4x_parallel": { "runs": 5, "median_ms": pp4.median_ms, "mean_ms": pp4.mean_ms, "min_ms": pp4.min_ms, "max_ms": pp4.max_ms },
+    })
+}
+
+#[test]
+#[ignore = "opt-in session latency benchmark"]
+fn session_latency_baseline_suite() {
+    let report = bench_session_list_and_read();
+    println!("SESSION_LATENCY_BENCH {}", serde_json::to_string_pretty(&report).unwrap());
+}
+
 #[test]
 #[ignore = "opt-in mind latency benchmark"]
 fn mind_latency_baseline_suite() {
@@ -417,6 +758,7 @@ fn mind_latency_baseline_suite() {
         "api_native_http_loop": bench_api_native_http_loop(),
         "prefetch_find_by_name": bench_prefetch_find_by_name(),
         "pre_turn_setup_5k_events": bench_pre_turn_setup_5k_events(),
+        "session_list_and_read": bench_session_list_and_read(),
     });
     println!("MIND_LATENCY_BENCH {}", serde_json::to_string_pretty(&report).unwrap());
 }
