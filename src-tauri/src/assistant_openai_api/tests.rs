@@ -122,6 +122,19 @@ fn both_modes_send_exactly_one_plain_streaming_request_and_keep_exact_text() {
 }
 
 #[test]
+fn a_turn_with_images_sends_the_text_then_one_data_url_part_per_image() {
+    let mock = Mock::new(vec![(200, format!("{}{DONE}", answer()))]);
+    let images = [ImageInput { media_type: "image/webp", bytes: b"RIFF".to_vec() }];
+    let reply = mock.provider().run_streaming_with_images(PROMPT, &images, &AtomicBool::new(false), &limits(), &mut |_| {}).unwrap();
+    assert_eq!(reply.response, ANSWER);
+    let seen = mock.seen.lock().unwrap();
+    assert_eq!(seen[0].3["messages"], json!([{"role": "user", "content": [
+        {"type": "text", "text": PROMPT},
+        {"type": "image_url", "image_url": {"url": "data:image/webp;base64,UklGRg=="}},
+    ]}]));
+}
+
+#[test]
 fn only_the_latest_reported_usage_snapshot_counts() {
     let previous = chunk(json!({}), Value::Null, json!({"prompt_tokens":999,"completion_tokens":999}));
     for (usage, expected) in [

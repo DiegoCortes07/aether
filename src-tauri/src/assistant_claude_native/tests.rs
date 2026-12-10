@@ -151,7 +151,7 @@ fn with(dir: &std::path::Path, script: &str) -> ClaudeNativeRunner {
 fn config() -> Value { json!({"mcpServers": {"aether": {"command": "aether-tui", "args": ["--mcp-bridge", "--pipe", "aether-mcp-abc", "--token", TOKEN]}}}) }
 
 fn request<'a>(config: &Value, max_turns: u32, wall_clock: Duration) -> NativeRequest<'a> {
-    NativeRequest { system: "REGLAS DEL SISTEMA", prompt: "pregunta del usuario", mcp_config: config.clone(), max_turns, wall_clock, model: None, effort: None }
+    NativeRequest { system: "REGLAS DEL SISTEMA", prompt: "pregunta del usuario", mcp_config: config.clone(), max_turns, wall_clock, model: None, effort: None, images: &[] }
 }
 
 fn args_of(cmd: &Command) -> Vec<String> { cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect() }
@@ -273,6 +273,20 @@ fn a_scripted_stream_gives_the_answer_the_deltas_in_order_and_the_one_user_messa
     assert_eq!(seen["message"]["content"][0]["text"], "pregunta del usuario");
     assert_eq!(answer.model, "fake-model");
     assert_eq!(answer.usage.map(|u| (u.input, u.output)), Some((Some(8), Some(2))));
+    assert_gone(&dir);
+}
+
+#[test]
+fn the_one_user_message_carries_the_turns_images_before_its_text() {
+    let (runner, dir) = fake(r#"init(); done(JSON.stringify(input.message.content));"#);
+    let images = [crate::aether::images::ImageInput { media_type: "image/webp", bytes: b"RIFF".to_vec() }];
+    let req = NativeRequest { images: &images, ..request(&config(), 20, Duration::from_secs(20)) };
+    let (result, _) = run(&runner, &req, &AtomicBool::new(false));
+    let content: Value = serde_json::from_str(result.unwrap_or_else(|e| panic!("{} {}", e.code, e.message)).text.trim()).unwrap();
+    assert_eq!(content, serde_json::json!([
+        {"type": "image", "source": {"type": "base64", "media_type": "image/webp", "data": "UklGRg=="}},
+        {"type": "text", "text": "pregunta del usuario"},
+    ]));
     assert_gone(&dir);
 }
 
@@ -428,7 +442,7 @@ fn live_claude_native_answers_through_a_real_bridge() {
         system: "Eres un asistente breve. Solo puedes usar las herramientas MCP que ves.",
         prompt: "Llama a la herramienta mcp__aether__echo una sola vez y luego responde en una frase corta que incluya la palabra que devolvió.",
         mcp_config: crate::aether::mcp_bridge::mcp_config(&exe, &label, &token),
-        max_turns: 6, wall_clock: Duration::from_secs(120), model: None, effort: None,
+        max_turns: 6, wall_clock: Duration::from_secs(120), model: None, effort: None, images: &[],
     };
     let (result, deltas) = run(&runner, &req, &AtomicBool::new(false));
     stop.store(true, Ordering::SeqCst);
@@ -568,7 +582,7 @@ fn live_claude_native_with_the_full_tool_list_offers_only_aether_tools_and_no_to
         system: "Eres un asistente breve.",
         prompt: "Responde con una sola palabra: hola. No uses herramientas.",
         mcp_config: crate::aether::mcp_bridge::mcp_config(&exe, &label, &token),
-        max_turns: 4, wall_clock: Duration::from_secs(120), model: None, effort: None,
+        max_turns: 4, wall_clock: Duration::from_secs(120), model: None, effort: None, images: &[],
     };
     let (result, _) = run(&runner, &req, &AtomicBool::new(false));
     stop.store(true, Ordering::SeqCst);

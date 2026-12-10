@@ -2987,7 +2987,8 @@ character (AltGr) still types it.
 ## Image paste (terminal-manager T4; S3)
 
 A copied picture (a screenshot, an image copied from a browser or an editor) can go into a message the way Claude Code
-takes one: as the path of a PNG file that the agent reading the message opens.
+takes one: as a chip that stands for a PNG file. Since aether-documents-and-images S4 the engine itself receives the
+image: formats, limits, which engines see it and the fallback are in [docs/aether-images.md](aether-images.md).
 
 - **Alt+V** in the input (the chord Claude Code uses on Windows, where Windows Terminal keeps Ctrl+V to itself and pastes
   only text) reads the clipboard's image first; with no image it pastes the clipboard's text exactly as Ctrl+V does, and
@@ -3003,8 +3004,14 @@ takes one: as the path of a PNG file that the agent reading the message opens.
   missing); never the working directory or the repository.
 - The input shows one `[Image #N]` chip: atomic like a text chip (one Backspace removes it, Ctrl+Z brings it back), and
   numbered apart from the text chips (`[Pasted text #1 …]`, `[Image #1]`, `[Pasted text #2 …]`); both count from 1
-  again after a message is sent. Enter sends the chip as the file's absolute path, quoted when it holds a blank, with a
-  space between it and a word that touches it. The secret entry, the history search and the modals take no image.
+  again after a message is sent. Enter sends the chip as the marker `[Imagen #N]` (N counts the message's images in the
+  order they stand, from 1; a space between it and a word that touches it) and the files' paths apart, in that order,
+  for the engine to attach (`keys::State::take_images`). A queued message taken back with Up gets its chips again. The
+  secret entry, the history search and the modals take no image.
+- **A dragged file or a pasted path**: a paste (bracketed, Ctrl+V, a right click or a keystroke paste) that is nothing
+  but one absolute path, quoted or not, to an existing `.png`, `.jpg`, `.jpeg`, `.gif` or `.webp` file becomes the same
+  `[Image #N]` chip (`clipboard::image_path`); dragging a file onto Windows Terminal pastes its path. Anything else pastes
+  as text.
 - Refused, with one sentence in the chat's note and nothing inserted or written: another layout (paletted, 16-bit,
   compressed, an embedded PNG or JPEG) «La imagen del portapapeles tiene un formato que no se puede pegar.»; more than
   50 MB of RGBA or 32 768 pixels on a side (a 4K screenshot is about 33 MB) «La imagen del portapapeles es demasiado

@@ -840,3 +840,102 @@ fn on_windows_the_aether_data_rule_adds_nothing_and_the_appdata_component_still_
     }
     assert!(denied_anywhere(Path::new(r"C:\Users\u\AppData\Roaming\dev.diegocortes.agentradar")));
 }
+
+// ---- Documents (odd/tasks/aether-documents-and-images.md S1-S3) -----------------------------------------------------
+use super::documents::tests as fixtures;
+
+fn put_documents(u: &U2) {
+    u.put("oferta.pdf", fixtures::pdf(&["Carta de oferta\nRenta bruta: 1.850.000 DOC_NEEDLE"], false));
+    u.put("carta.docx", fixtures::docx(&fixtures::para("Le ofrecemos el cargo DOC_NEEDLE"), None));
+    u.put("plan.xlsx", fixtures::xlsx(&[("Resumen", &[&["Concepto", "Monto"], &["Sueldo", "1850000"]])]));
+    u.put("escaneo.pdf", fixtures::pdf(&[""], false));
+    u.put("notas.txt", "DOC_NEEDLE en texto\n");
+}
+
+#[test]
+fn aether_read_file_hands_pdf_docx_and_xlsx_over_as_text_through_the_same_checks_and_audit() {
+    let u = U2::new();
+    put_documents(&u);
+    let project = u.root.to_string_lossy().into_owned();
+    let read = |path: &str| local::run(&lookup("read_file", &project, path), &u.known(), Some(&u.memory), RESULT_CHARS);
+    let pdf = read("oferta.pdf");
+    assert!(pdf.ok && pdf.text.contains("[PDF · 1 página(s)") && pdf.text.contains("Renta bruta: 1.850.000"), "{}", pdf.text);
+    assert!(!pdf.text.contains("%PDF") && !pdf.text.contains("[líneas"), "a short document comes whole: {}", pdf.text);
+    let docx = read("carta.docx");
+    assert!(docx.ok && docx.text.contains("Le ofrecemos el cargo DOC_NEEDLE"), "{}", docx.text);
+    let xlsx = read("plan.xlsx");
+    assert!(xlsx.ok && xlsx.text.contains("fila 2: Sueldo | 1850000"), "{}", xlsx.text);
+    let scan = read("escaneo.pdf");
+    assert!(!scan.ok && scan.text.contains("refused: el PDF (1 página(s)) no tiene texto extraíble") && scan.text.contains("OCR"), "{}", scan.text);
+    let rows = u.memory.audit_list(10);
+    assert_eq!(rows.len(), 4, "{rows:?}");
+    assert!(rows.iter().all(|r| r.action_kind == "lookup"), "{rows:?}");
+    assert!(rows.iter().any(|r| r.execution_status == "refused"), "{rows:?}");
+}
+
+#[test]
+fn a_document_holding_a_credential_is_masked_like_a_text_file() {
+    let u = U2::new();
+    u.put("config.pdf", fixtures::pdf(&["api_key=sk-abcdefghijklmnopqrstuvwx"], false));
+    let out = local::run(&lookup("read_file", &u.root.to_string_lossy(), "config.pdf"), &u.known(), Some(&u.memory), RESULT_CHARS);
+    assert!(out.ok && !out.text.contains("sk-abcdefghijklmnopqrstuvwx"), "{}", out.text);
+}
+
+#[test]
+fn a_document_named_like_a_secret_is_still_refused_before_it_is_opened() {
+    let u = U2::new();
+    u.put("my_secrets.pdf", fixtures::pdf(&["DOC_NEEDLE"], false));
+    let out = local::run(&lookup("read_file", &u.root.to_string_lossy(), "my_secrets.pdf"), &u.known(), Some(&u.memory), RESULT_CHARS);
+    assert!(!out.ok && !out.text.contains("DOC_NEEDLE"), "{}", out.text);
+}
+
+#[test]
+fn a_search_reads_text_files_and_names_the_documents_it_does_not_open() {
+    let u = U2::new();
+    put_documents(&u);
+    let mut search = lookup("search", &u.root.to_string_lossy(), "");
+    search.pattern = "DOC_NEEDLE".into();
+    let out = local::run(&search, &u.known(), Some(&u.memory), RESULT_CHARS);
+    assert!(out.ok && out.text.contains("notas.txt:1:"), "{}", out.text);
+    assert!(out.text.contains("4 archivo(s) PDF, Word u hoja de cálculo, que la búsqueda no abre (léelos con read_file)"), "{}", out.text);
+    assert!(!out.text.contains("oferta.pdf:"), "{}", out.text);
+}
+
+#[test]
+fn a_ranged_read_of_a_document_is_refused_as_a_document_and_a_plain_binary_stays_not_text() {
+    let u = U2::new();
+    put_documents(&u);
+    u.put("bin.dat", [b'a', 0, b'b', b'\n']);
+    for path in ["oferta.pdf", "carta.docx", "plan.xlsx"] {
+        assert_eq!(u.raw(json!({"folder": u.root, "path": path, "startLine": 1, "endLine": 5}), 8192), r#"{"state":"refused","reason":"document"}"#, "{path}");
+    }
+    assert_eq!(u.raw(json!({"folder": u.root, "path": "bin.dat", "startLine": 1, "endLine": 2}), 8192), r#"{"state":"refused","reason":"not_text"}"#);
+}
+
+#[test]
+fn the_legacy_read_file_lookup_also_reads_documents_and_its_search_skips_them() {
+    let p = Project::new();
+    std::fs::write(p.root.join("oferta.pdf"), fixtures::pdf(&["Carta de oferta NEEDLE_TOKEN"], false)).unwrap();
+    std::fs::write(p.root.join("libro.xlsx"), fixtures::xlsx(&[("Hoja1", &[&["NEEDLE_TOKEN", "1"]])])).unwrap();
+    let e = env(&p, None, None);
+    let (text, log) = one(&e, lookup("read_file", &p.name(), "oferta.pdf"));
+    assert!(log.ok && text.contains("Carta de oferta NEEDLE_TOKEN") && !text.contains("%PDF"), "{text}");
+    let (text, log) = one(&e, lookup("read_file", &p.name(), "libro.xlsx"));
+    assert!(log.ok && text.contains("fila 1: NEEDLE_TOKEN | 1"), "{text}");
+    let mut search = lookup("search", &p.name(), "");
+    search.pattern = "needle_token".into();
+    let (text, _) = one(&e, search);
+    assert!(!text.contains("oferta.pdf") && !text.contains("libro.xlsx") && text.contains("README.md"), "{text}");
+}
+
+#[test]
+fn a_text_file_that_mentions_the_pdf_header_is_still_read_as_text() {
+    let p = Project::new();
+    let notes = "# Notas\n\nUn PDF empieza por `%PDF-1.7` en sus primeros bytes.\nNEEDLE_TOKEN notas\n";
+    std::fs::write(p.root.join("notes.md"), notes).unwrap();
+    let e = env(&p, None, None);
+    let (text, log) = one(&e, lookup("read_file", &p.name(), "notes.md"));
+    assert!(log.ok && text.contains("Un PDF empieza por"), "{log:?} {text}");
+    let (text, _) = one(&e, RawLookup { kind: "search".into(), project: p.name(), pattern: "NEEDLE_TOKEN notas".into(), ..Default::default() });
+    assert!(text.contains("notes.md"), "{text}");
+}

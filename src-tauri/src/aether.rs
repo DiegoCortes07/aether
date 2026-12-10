@@ -55,6 +55,8 @@ pub mod mcp_bridge;
 pub mod native_tools;
 /// A turn answered with native tool calls over the MCP bridge (odd/tasks/aether-mcp-native.md T2/T4/T5); `think_with_seed` branches into it in T6.
 pub(crate) mod native_turn;
+/// The images a chat message carries (aether-documents-and-images S4): loaded, checked and shaped for each wire.
+pub mod images;
 /// Set only by the live evaluation (`eval_live`): session reads use the real native stores, as outside tests.
 #[cfg(test)]
 pub(crate) static REAL_NATIVE_ROOTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1025,7 +1027,7 @@ Tools:
 {\"tool\":\"add_root\",\"args\":{\"path\":\"absolute path\"}}   (a new working root)
 {\"tool\":\"list_workspaces\",\"args\":{}}
 {\"tool\":\"list_dir\",\"args\":{\"folder\":\"...\",\"path\":\"relative or empty\"}}   (a folder with more entries than one result holds names the \"skip\" to pass for the next ones)
-{\"tool\":\"read_file\",\"args\":{\"folder\":\"...\",\"path\":\"relative file\",\"line\":73}}   (line is optional: the read starts a few lines before it, so the line a search hit names comes with its whole paragraph; a result that ends with [recortado] names the \"offset\" to pass, with the same folder and path, to read the next page; for exact lines add \"startLine\" and \"endLine\" (both integers, at most 200 lines apart), or continue with only folder, path and the \"cursor\" from a previous \"next\" — the JSON result is partial until coverage is \"complete\"; a refused or unavailable result has no content)
+{\"tool\":\"read_file\",\"args\":{\"folder\":\"...\",\"path\":\"relative file\",\"line\":73}}   (line is optional: the read starts a few lines before it, so the line a search hit names comes with its whole paragraph; a result that ends with [recortado] names the \"offset\" to pass, with the same folder and path, to read the next page; for exact lines add \"startLine\" and \"endLine\" (both integers, at most 200 lines apart), or continue with only folder, path and the \"cursor\" from a previous \"next\" — the JSON result is partial until coverage is \"complete\"; a refused or unavailable result has no content; PDF, Word .docx and spreadsheets .xlsx/.xls/.ods come back as their extracted text through the plain read, never a range)
 {\"tool\":\"search\",\"args\":{\"folder\":\"...\",\"pattern\":\"text, 3+ characters\"}}   (each hit is file:line: a fragment of that line around the match; the last line says whether the search finished, which files it could not review and why, or the \"after\" to pass, with the same folder and pattern, when there is more to search)
 {\"tool\":\"terminal_tail\",\"args\":{\"target\":\"t-...\"}}
 {\"tool\":\"memory\",\"args\":{\"folder\":\"...\"}}
@@ -2182,17 +2184,28 @@ impl Aether {
 
     /// Reports the frozen turn's prompt-save policy to the TUI without changing the public reply.
     pub(crate) fn say_scoped_with_origin(&self, text: &str, voice: bool, session_id: Option<&str>, prompt_save: Option<&std::sync::OnceLock<bool>>) -> Result<TurnOutcome, AssistantError> {
+        self.say_with_images(text, &[], voice, session_id, prompt_save)
+    }
+
+    /// One turn whose message carries images (aether-documents-and-images S4): `images` are the files' paths, in the order
+    /// of the `[Imagen #N]` markers in `text`. Each is loaded once here (`images::attach`) and goes with every model call of
+    /// this turn only; the turn's text, the one the model reads and the conversation keeps, names every file under the
+    /// words and says why one was refused. With no image it is exactly `say_scoped_with_origin`.
+    pub(crate) fn say_with_images(&self, text: &str, paths: &[String], voice: bool, session_id: Option<&str>, prompt_save: Option<&std::sync::OnceLock<bool>>) -> Result<TurnOutcome, AssistantError> {
         let Ok(_turn) = self.turn.try_lock() else { return Err(AssistantError::new("busy", "Sigo con lo anterior")) };
         let user = text.trim();
         if user.is_empty() { return Err(AssistantError::new("no_context", "Escribe algo primero")); }
         let _latency = self.latency.start();
+        let mut attached = images::attach(paths);
         // A question reviewing a file thinks one effort level deeper (S7, L36): the quick level missed defects there.
         let engine = if prefetch::reviews_a_file(user) { self.assistant.engine_snapshot_deeper() } else { self.assistant.engine_snapshot() };
+        let engine = engine.with_images(std::mem::take(&mut attached.images));
         // What the turn's engine reads of it (`user_chars`): the TUI says so when a message is longer. Fixed for the whole
         // turn: a hop to a smaller engine mid-turn never cuts what the user was told was read (final verifier B1).
         let limit = user_chars(engine.input_limit(None));
         let total = user.chars().count();
-        let user: String = user.chars().take(limit).collect();
+        // The files' lines come after the cut: what the user was told was read is the words, never the paths.
+        let user: String = attached.turn_text(&user.chars().take(limit).collect::<String>());
         self.user_cut.store(if total > limit { total } else { 0 }, Ordering::SeqCst);
         self.stop.store(false, Ordering::SeqCst);
         let memory = self.assistant.memory();
@@ -2241,10 +2254,11 @@ impl Aether {
             self.thread.add_turn(key.as_ref(), "user", &user, crate::collector::now_ms());
         }
         self.state("escuchando");
-        // An unrelated reply can close a pending confirmation; it must still take the ordinary route.
+        // An unrelated reply can close a pending confirmation; it must still take the ordinary route. A message with images
+        // goes to the model, which alone can see them: no local answer takes it.
         let standalone = !voice && total <= limit && saved_options.as_ref().is_none_or(Vec::is_empty)
             && self.pending.lock().unwrap().is_none() && self.backlog.lock().unwrap().is_none()
-            && self.thread.continuation(key.as_ref()).is_none();
+            && self.thread.continuation(key.as_ref()).is_none() && attached.is_empty();
         let reply = match self.answer_pending(&user, text, voice, save_transcript, limit, &history, session_id, &engine) {
             Some(r) => r,
             None if !voice && research::topic(text.trim()).is_some() => {

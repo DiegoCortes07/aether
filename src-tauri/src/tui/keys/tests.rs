@@ -1688,17 +1688,35 @@ fn an_image_chip_numbers_apart_from_text_chips_and_both_start_over_after_a_send(
 }
 
 #[test]
-fn enter_sends_an_image_chip_as_its_path_apart_from_the_words_around_it() {
+fn enter_sends_an_image_chip_as_a_numbered_marker_and_its_path_apart() {
     let mut s = typing();
     type_str(&mut s, "mira");
     s.paste_image("C:\\datos\\pastes\\paste-7-1.png");
     type_str(&mut s, "y dime");
-    assert_eq!(s.handle(key(K::Enter)), Action::Submit("mira C:\\datos\\pastes\\paste-7-1.png y dime".into()));
-    // Blanks already around it are kept as they are; a path with a blank is quoted.
+    assert_eq!(s.handle(key(K::Enter)), Action::Submit("mira [Imagen #1] y dime".into()));
+    assert_eq!(s.take_images(), ["C:\\datos\\pastes\\paste-7-1.png"]);
+    assert!(s.take_images().is_empty(), "taken once");
+    // Blanks already around it are kept as they are; the markers count the images in the order they stand.
     type_str(&mut s, "ver ");
     s.paste_image("C:\\Users\\Ana Paz\\pastes\\paste-7-2.png");
     s.paste_image("C:\\p\\paste-7-3.png");
-    assert_eq!(s.handle(key(K::Enter)), Action::Submit("ver \"C:\\Users\\Ana Paz\\pastes\\paste-7-2.png\" C:\\p\\paste-7-3.png".into()));
+    s.handle(key(K::Home));
+    s.paste_image("C:\\p\\paste-7-4.png");
+    assert_eq!(s.handle(key(K::Enter)), Action::Submit("[Imagen #1] ver [Imagen #2] [Imagen #3]".into()));
+    assert_eq!(s.take_images(), ["C:\\p\\paste-7-4.png", "C:\\Users\\Ana Paz\\pastes\\paste-7-2.png", "C:\\p\\paste-7-3.png"]);
+    // A message without images, or a command, carries none.
+    type_str(&mut s, "hola");
+    assert_eq!(s.handle(key(K::Enter)), Action::Submit("hola".into()));
+    assert!(s.take_images().is_empty());
+}
+
+#[test]
+fn a_queued_message_taken_back_gets_its_image_chips_again() {
+    let mut s = typing();
+    s.take_back_with_images("compara [Imagen #1] con [Imagen #2]", &["C:\\p\\a.png".to_owned(), "C:\\p\\b.png".to_owned()]);
+    assert_eq!(s.input.chars().filter_map(|c| s.chip_label(c)).collect::<Vec<_>>(), ["[Image #1]", "[Image #2]"]);
+    assert_eq!(s.handle(key(K::Enter)), Action::Submit("compara [Imagen #1] con [Imagen #2]".into()));
+    assert_eq!(s.take_images(), ["C:\\p\\a.png", "C:\\p\\b.png"]);
 }
 
 #[test]
@@ -1710,7 +1728,7 @@ fn an_image_chip_is_one_character_that_backspace_removes_and_undo_brings_back() 
     assert_eq!(s.handle(key(K::Backspace)), Action::Redraw);
     assert_eq!((s.input.as_str(), s.text().as_str()), ("a", "a"), "one Backspace removes the whole chip");
     assert_eq!(s.handle(ev(K::Char('z'), M::CONTROL, Kind::Press)), Action::Redraw);
-    assert_eq!(s.text(), "a C:\\p\\paste-1-1.png", "Ctrl+Z brings it back, path and all");
+    assert_eq!(s.text(), "a [Imagen #1]", "Ctrl+Z brings it back");
     // A refused message comes back with it.
     let Action::Submit(text) = s.handle(key(K::Enter)) else { panic!("sent") };
     s.restore_submitted(&text);

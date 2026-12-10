@@ -38,6 +38,8 @@ struct Fake {
     plan_on: AtomicBool,
     /// The characters of a message its engine reads, as the test sets it; `None`: it says nothing of it.
     message_chars: Mutex<Option<usize>>,
+    /// The image paths of every turn said with images, in order.
+    images: Mutex<Vec<Vec<String>>>,
 }
 
 impl Engine for Fake {
@@ -66,6 +68,10 @@ impl Engine for Fake {
         let carril = if self.plan_on.load(Ordering::SeqCst) || session.is_none() { "T0 · solo lectura" } else { "T1 · micro in-place" };
         Some(format!("Autonomía (edits): {carril} · proyecto: {project} · agentes vivos: {} · motivo: {motivo}", terminals.len()))
     }
+    fn say_with_images(&self, text: &str, images: &[String], session: Option<&str>, _: Option<&OnceLock<bool>>) -> Result<(), String> {
+        self.images.lock().unwrap().push(images.to_vec());
+        self.say(text, session)
+    }
     fn say(&self, text: &str, session: Option<&str>) -> Result<(), String> {
         self.scopes.lock().unwrap().push(session.map(str::to_owned));
         self.said.lock().unwrap().push(text.to_owned());
@@ -93,7 +99,7 @@ fn turn(role: &str, text: &str) -> AetherTurn {
 
 fn fixture(history: Vec<AetherTurn>, cancel_ends_turn: bool) -> (Arc<Fake>, Sender<AetherEvent>, Panel) {
     let (release, gate) = channel();
-    let fake = Arc::new(Fake { said: Mutex::default(), scopes: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn, question: Mutex::default(), plans: Mutex::default(), edits: Mutex::default(), edits_on: AtomicBool::new(false), plan_on: AtomicBool::new(false), message_chars: Mutex::default() });
+    let fake = Arc::new(Fake { said: Mutex::default(), scopes: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn, question: Mutex::default(), plans: Mutex::default(), edits: Mutex::default(), edits_on: AtomicBool::new(false), plan_on: AtomicBool::new(false), message_chars: Mutex::default(), images: Mutex::default() });
     let (tx, rx) = channel();
     // The chat opens empty; `history` is what a test wants on screen from the start.
     let panel = Panel::new(fake.clone(), rx).seeded(&history);
@@ -177,7 +183,7 @@ fn a_header_only_event_keeps_the_laid_out_transcript_and_a_message_still_relays_
 fn a_new_chat_is_empty_and_says_so_with_one_quiet_line() {
     // S27: «cada vez que abra la sesión de aether, el chat se encuentre vacio».
     let (release, gate) = channel();
-    let fake = Arc::new(Fake { said: Mutex::default(), scopes: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn: false, question: Mutex::default(), plans: Mutex::default(), plan_on: std::sync::atomic::AtomicBool::new(false), edits: Mutex::default(), edits_on: std::sync::atomic::AtomicBool::new(false), message_chars: Mutex::default() });
+    let fake = Arc::new(Fake { said: Mutex::default(), scopes: Mutex::default(), cancels: AtomicUsize::new(0), gate: Mutex::new(gate), release, cancel_ends_turn: false, question: Mutex::default(), plans: Mutex::default(), plan_on: std::sync::atomic::AtomicBool::new(false), edits: Mutex::default(), edits_on: std::sync::atomic::AtomicBool::new(false), message_chars: Mutex::default(), images: Mutex::default() });
     let (_tx, rx) = channel();
     let panel = Panel::new(fake, rx);
     assert_eq!(panel.log().entries().count(), 0);
@@ -3269,6 +3275,35 @@ fn a_message_longer_than_the_engine_reads_says_how_much_aether_received() {
     fake.release.send(Ok(())).unwrap();
     wait_idle(&mut panel);
     assert_eq!(fake.said.lock().unwrap().last().map(String::len), Some(25), "the panel sends it whole; the engine cuts it");
+}
+
+#[test]
+fn a_message_with_images_carries_them_queued_and_on_retry_and_says_each_refused_one() {
+    let dir = std::env::temp_dir().join(format!("aether-panel-images-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let good = dir.join("a.png");
+    std::fs::write(&good, b"\x89PNG\r\n\x1a\nrest").unwrap();
+    let paths = vec![good.to_string_lossy().into_owned(), dir.join("falta.png").to_string_lossy().into_owned()];
+    let (fake, _tx, mut panel) = fixture(vec![], false);
+    assert_eq!(panel.submit_input_with_images("mira [Imagen #1] y [Imagen #2]", paths.clone(), None), Submit::Sent);
+    assert_eq!(panel.note(), Some("No adjunté la imagen #2: no encontré el archivo."), "said before the turn, never dropped in silence");
+    // One sent while the turn runs waits with its images, and Up takes both back.
+    assert_eq!(panel.submit_input_with_images("y [Imagen #1]", paths[..1].to_vec(), None), Submit::Queued);
+    assert_eq!(panel.unqueue_last_with_images(), Some(("y [Imagen #1]".to_owned(), paths[..1].to_vec())));
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    // `/retry` sends the words and the images again.
+    panel.run_command("retry");
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    assert_eq!(*fake.said.lock().unwrap(), ["mira [Imagen #1] y [Imagen #2]", "mira [Imagen #1] y [Imagen #2]"]);
+    assert_eq!(*fake.images.lock().unwrap(), [paths.clone(), paths]);
+    // A message without images is said exactly as before.
+    assert_eq!(panel.submit_input("hola", None), Submit::Sent);
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    assert_eq!(fake.images.lock().unwrap().len(), 2, "no image turn for it");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // ---------- chat-decision-selector: the selector in the panel ----------

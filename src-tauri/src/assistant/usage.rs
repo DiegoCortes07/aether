@@ -221,6 +221,12 @@ impl Provider for Metered {
         let started = Instant::now();
         self.account(started, stop, self.inner.run_streaming(prompt, stop, limits, on_delta))
     }
+
+    // Forwarded, or the trait default would send the text-only fallback even to a provider that sees images.
+    fn run_streaming_with_images(&self, prompt: &str, images: &[crate::aether::images::ImageInput], stop: &AtomicBool, limits: &super::Limits, on_delta: &mut dyn FnMut(&str)) -> Result<ProviderReply, super::AssistantError> {
+        let started = Instant::now();
+        self.account(started, stop, self.inner.run_streaming_with_images(prompt, images, stop, limits, on_delta))
+    }
 }
 
 #[cfg(test)]
@@ -413,6 +419,29 @@ mod tests {
             on_delta("two");
             Ok(ProviderReply { model: "untrusted reply model".into(), ..reply(None) })
         }
+    }
+
+    struct SeesImages;
+    impl Provider for SeesImages {
+        fn name(&self) -> &'static str { "fixture" }
+        fn model(&self) -> String { "m".into() }
+        fn readiness(&self) -> Result<(), String> { Ok(()) }
+        fn run(&self, _: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> { Ok(reply(None)) }
+        fn run_streaming_with_images(&self, prompt: &str, images: &[crate::aether::images::ImageInput], _: &AtomicBool, _: &Limits, on_delta: &mut dyn FnMut(&str)) -> Result<ProviderReply, AssistantError> {
+            on_delta(&format!("{prompt}|{}", images.len()));
+            Ok(reply(None))
+        }
+    }
+
+    #[test]
+    fn the_meter_hands_the_images_to_the_provider_it_wraps_and_counts_the_call() {
+        let log = Arc::new(UsageLog::default());
+        let p = Metered::wrap(Arc::new(SeesImages), log.clone());
+        let image = crate::aether::images::ImageInput { media_type: "image/png", bytes: vec![1, 2, 3] };
+        let mut seen = String::new();
+        p.run_streaming_with_images("mira", &[image], &AtomicBool::new(false), &Limits::default(), &mut |s| seen.push_str(s)).unwrap();
+        assert_eq!(seen, "mira|1", "the images reach the wrapped provider, not the text-only default");
+        assert_eq!(log.by_provider(0).len(), 1);
     }
 
     #[test]

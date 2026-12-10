@@ -37,6 +37,13 @@ png = "0.18"
 # The generic worktree status and integration tool (crates/aether-worktrees): a mission's report says whether its branch
 # is ready to integrate with the same facts `aether-worktrees status` reads.
 aether-worktrees = { path = "../crates/aether-worktrees" }
+# Documents a `read_file` hands to the engines as text (src/assistant/lookups/documents.rs): workbooks (xlsx, xlsm,
+# xlsb, xls, ods) in pure Rust, PDF text on lopdf without its default features, and DOCX through the zip and XML
+# readers calamine already brings (same versions, no new copies).
+calamine = "0.40"
+pdf-extract = "0.12"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+quick-xml = "0.42"
 
 [target."cfg(unix)".dependencies]
 # Process groups (`kill`, `setsid`), `getrandom` and `statfs` for the Unix process layer (src/terminal/sys/unix.rs).

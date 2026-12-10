@@ -8,6 +8,7 @@
 //! * files that hold secrets (`.env`, keys, credentials, `.git`, `.ssh`...) are never listed, read or searched,
 //! * everything is cut to a size, stripped of control characters and passed through the credential masker,
 //! * every lookup is reported to the user and written to the audit log.
+pub(crate) mod documents;
 pub(crate) mod local;
 
 use super::actions::{targets, Terminals, MAX_TARGETS_PUBLIC};
@@ -27,6 +28,8 @@ const PAGE_NOTICE_BYTES: usize = 400;
 const CONTEXT_LINES: usize = 3;
 const FRAGMENT_CHARS: usize = 240;
 const NOT_TEXT: &str = "no es un archivo de texto";
+/// A PDF, Word or spreadsheet file a search walks past: `read_file` extracts its text, a search does not.
+const DOCUMENT: &str = "es un documento (PDF, Word u hoja de cálculo)";
 const ROUND_CHARS: usize = 14_000;
 const LIST_ENTRIES: usize = 100;
 const SEARCH_HITS: usize = 20;
@@ -102,7 +105,7 @@ pub struct LookupEnv<'a> {
 /// The rules the model is given when investigation is on.
 pub const PROMPT_RULES: &str = "You may ALSO investigate before answering, read-only. Instead of the final answer you may reply with {\"lookups\":[...]} (at most 3 per round, at most 2 rounds); Radar runs them and sends the results back. Each lookup is one of:
 {\"kind\":\"list_dir\",\"project\":\"<folder>\",\"path\":\"<relative folder or empty>\"}
-{\"kind\":\"read_file\",\"project\":\"<folder>\",\"path\":\"<relative file>\"}   (optional \"line\": N reads around that line, the one a search hit names; optional \"offset\": N continues a result that ended with [recortado])
+{\"kind\":\"read_file\",\"project\":\"<folder>\",\"path\":\"<relative file>\"}   (optional \"line\": N reads around that line, the one a search hit names; optional \"offset\": N continues a result that ended with [recortado]; PDF, Word .docx and spreadsheets .xlsx/.xls/.ods come back as their extracted text)
 {\"kind\":\"search\",\"project\":\"<folder>\",\"pattern\":\"<text, at least 3 characters>\"}   (each hit is file:line: a fragment around the match; read the paragraph with read_file and that line)
 {\"kind\":\"terminal_tail\",\"target\":\"t-...\"}
 {\"kind\":\"memory\",\"project\":\"<folder>\"}
@@ -286,12 +289,23 @@ pub(crate) fn page(text: &str, line: u64, offset: u64, bytes: u64, max_bytes: us
 
 fn looks_binary(bytes: &[u8]) -> bool { bytes.iter().take(1024).any(|b| *b == 0) }
 
-fn read_text(path: &Path, limit: u64) -> Result<String, String> {
+/// The text of the first `limit` bytes of a file. A document (PDF, Word, spreadsheet) is extracted whole when
+/// `documents` holds, and refused with `DOCUMENT` when it does not (a search does not open every document it walks).
+/// The flag says whether the text came from a document.
+fn read_text(path: &Path, limit: u64, documents: bool) -> Result<(String, bool), String> {
     use std::io::Read;
+    let unread = || "no se pudo leer".to_owned();
+    let mut file = std::fs::File::open(path).map_err(|_| unread())?;
     let mut bytes = Vec::new();
-    std::fs::File::open(path).and_then(|f| f.take(limit).read_to_end(&mut bytes)).map_err(|_| "no se pudo leer".to_owned())?;
+    file.by_ref().take(limit).read_to_end(&mut bytes).map_err(|_| unread())?;
+    if let Some(kind) = documents::sniff(&bytes, path) {
+        if !documents { return Err(DOCUMENT.into()); }
+        let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+        if size > documents::DOCUMENT_BYTES { return Err(documents::too_large(kind, size)); }
+        return documents::extract(kind, documents::read_rest(bytes, &mut file).map_err(|_| unread())?).map(|text| (text, true));
+    }
     if looks_binary(&bytes) { return Err(NOT_TEXT.into()); }
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    Ok((String::from_utf8_lossy(&bytes).into_owned(), false))
 }
 
 fn list_dir(env: &LookupEnv, l: &RawLookup) -> Result<String, String> {
@@ -317,7 +331,9 @@ fn read_file(env: &LookupEnv, l: &RawLookup) -> Result<String, String> {
     let (_, file) = resolve(env, &l.project, &l.path)?;
     if !file.is_file() { return Err("no es un archivo".into()); }
     let bytes = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
-    page(&read_text(&file, READ_BYTES)?, l.line, l.offset, bytes, RESULT_CHARS)
+    let (text, document) = read_text(&file, READ_BYTES, true)?;
+    // A document's text is whole (or says itself where it was cut), whatever the file weighs on disk.
+    page(&text, l.line, l.offset, if document { 0 } else { bytes }, RESULT_CHARS)
 }
 
 fn search(env: &LookupEnv, l: &RawLookup) -> Result<String, String> {
@@ -342,7 +358,7 @@ fn search(env: &LookupEnv, l: &RawLookup) -> Result<String, String> {
             if files >= SEARCH_FILES { break 'walk; }
             if e.metadata().map(|m| m.len() > SEARCH_FILE_BYTES).unwrap_or(true) { continue; }
             files += 1;
-            let Ok(text) = read_text(&path, SEARCH_FILE_BYTES) else { continue };
+            let Ok((text, _)) = read_text(&path, SEARCH_FILE_BYTES, false) else { continue };
             for (i, line) in text.lines().enumerate() {
                 if line.to_lowercase().contains(&pattern) {
                     let rel = path.strip_prefix(&root).unwrap_or(&path).to_string_lossy().replace('\\', "/");

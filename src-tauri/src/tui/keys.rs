@@ -84,9 +84,12 @@
 //! 14. Image paste (terminal-manager S3), in input focus: Alt+V (`PasteImage`, the chord Claude Code uses on Windows,
 //!    where the terminal keeps Ctrl+V to itself) asks the loop for the clipboard's image. The loop saves it as a PNG and
 //!    hands its path to `State::paste_image`: one `[Image #N]` chip, numbered apart from the text chips (both count from
-//!    1 again after a message is sent), atomic like them, that Enter sends as the file's absolute path (quoted when it
-//!    holds a blank, a space between it and a word that touches it). No modal, secret entry or history search takes one
-//!    (`takes_image`).
+//!    1 again after a message is sent), atomic like them. A paste that is only the path of an image file (a file dragged
+//!    onto the terminal) becomes the same chip (`clipboard::image_path`). Enter sends the chip as the marker
+//!    `[Imagen #N]` (N counts the message's images in the order they stand; a space between it and a word that touches
+//!    it) and the files' paths apart, in that order (`take_images`), for the engine to attach (aether-documents-and-images
+//!    S4). A queued message taken back gets its chips again (`take_back_with_images`). No modal, secret entry or history
+//!    search takes one (`takes_image`).
 //!
 //! 15. Copy without the mouse (terminal-manager S5), in navigation focus: `y` is `CopyReply` (AETHER's last reply) and
 //!    `Y` is `CopyCode` (the last fenced code block of that reply, without its fences). The loop runs the chat's own
@@ -521,6 +524,8 @@ pub(crate) struct State {
     search: Option<Search>,
     /// The line as it was before the last plain message was sent, for `restore_submitted`.
     submitted: Option<Draft>,
+    /// The paths of the image chips of the plain message just sent, in marker order (`take_images`).
+    sent_images: Vec<String>,
     /// The first row of the help window in view (rule 10).
     help_scroll: usize,
     /// The document the help window shows instead of the help (`h` on the radar, rule 21: what AETHER sent the selected
@@ -614,6 +619,11 @@ pub(crate) fn chip_index(c: char) -> Option<usize> {
 
 fn chip_char(i: usize) -> Option<char> {
     u32::try_from(i).ok().and_then(|i| CHIP_BASE.checked_add(i)).filter(|code| *code <= CHIP_LAST).and_then(char::from_u32)
+}
+
+/// What the `n`th image (from 1) of a sent message reads in its text (rule 14).
+fn image_marker(n: usize) -> String {
+    format!("[Imagen #{n}]")
 }
 
 /// What text chip `n` (from 1) reads in the input: its lines after the first, or its characters when it is one line.
@@ -732,8 +742,26 @@ impl State {
     /// The loop took a queued message back (rule 19): it is the line now, as it would have been sent (chips expanded),
     /// the cursor at its end, one undo step.
     pub(crate) fn take_back(&mut self, text: &str) {
+        self.take_back_with_images(text, &[]);
+    }
+
+    /// `take_back` of a message with images: its `[Imagen #N]` markers, in order, are the chips of `images` again (rule 14),
+    /// so sending it again sends them.
+    pub(crate) fn take_back_with_images(&mut self, text: &str, images: &[String]) {
         self.checkpoint(false);
-        self.input = text.to_owned();
+        let mut input = String::new();
+        let mut rest = text;
+        for (n, path) in images.iter().enumerate() {
+            let marker = image_marker(n + 1);
+            let (Some(at), Some(sentinel)) = (rest.find(&marker), chip_char(self.chips.len())) else { break };
+            input.push_str(&rest[..at]);
+            input.push(sentinel);
+            let number = self.chips.iter().filter(|chip| chip.image).count() + 1;
+            self.chips.push(Chip { text: path.clone(), image: true, number });
+            rest = &rest[at + marker.len()..];
+        }
+        input.push_str(rest);
+        self.input = input;
         self.cursor = self.input.len();
         self.history_at = None;
         self.history_draft = None;
@@ -860,11 +888,12 @@ impl State {
         self.expand(&self.input)
     }
 
-    /// An image chip is its path (rule 14), quoted when it holds a blank and set apart by a space from a word that
-    /// touches it, so whoever reads the message finds where the path ends.
+    /// An image chip is the marker `[Imagen #N]` (rule 14), N counting the line's images from 1 in the order they stand
+    /// (`images_in` lists their paths in that order), set apart by a space from a word that touches it.
     fn expand(&self, line: &str) -> String {
         let mut out = String::new();
         let mut chars = line.chars().peekable();
+        let mut images = 0;
         while let Some(c) = chars.next() {
             let Some(i) = chip_index(c) else {
                 // The typed `!` of a shell line (rule 24) is a `!`.
@@ -876,11 +905,8 @@ impl State {
                     if out.chars().next_back().is_some_and(|before| !before.is_whitespace()) {
                         out.push(' ');
                     }
-                    if chip.text.contains(char::is_whitespace) {
-                        out.push_str(&format!("\"{}\"", chip.text));
-                    } else {
-                        out.push_str(&chip.text);
-                    }
+                    images += 1;
+                    out.push_str(&image_marker(images));
                     if chars.peek().is_some_and(|after| !after.is_whitespace()) {
                         out.push(' ');
                     }
@@ -890,6 +916,17 @@ impl State {
             }
         }
         out
+    }
+
+    /// The paths of the line's image chips, in the order they stand: the `[Imagen #N]` of `expand` is the Nth.
+    fn images_in(&self, line: &str) -> Vec<String> {
+        line.chars().filter_map(chip_index).filter_map(|i| self.chips.get(i)).filter(|chip| chip.image).map(|chip| chip.text.clone()).collect()
+    }
+
+    /// The paths of the images the message Enter just sent carries (rule 14), in the order of its `[Imagen #N]` markers;
+    /// empty after any other line. The loop takes them with the message it hands the chat.
+    pub(crate) fn take_images(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.sent_images)
     }
 
     /// What a chip's sentinel reads in the input bar (rules 11, 14); `None` for any other character.
@@ -2003,6 +2040,7 @@ impl State {
             return Action::ShellRefused(why);
         }
         let text = self.text();
+        self.sent_images.clear();
         let line = std::mem::take(&mut self.input);
         let cursor = std::mem::take(&mut self.cursor);
         self.typing_run = false;
@@ -2033,6 +2071,7 @@ impl State {
                 if text.trim().is_empty() {
                     return Action::None;
                 }
+                self.sent_images = self.images_in(&line);
                 self.submitted = Some(Draft { input: line, cursor, chips: std::mem::take(&mut self.chips) });
                 self.undo.clear();
                 Action::Submit(text)

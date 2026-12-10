@@ -1,4 +1,5 @@
 //! Optional direct OpenAI Chat Completions transport. The caller still owns the AETHER protocol and metering.
+use crate::aether::images::ImageInput;
 use crate::assistant::{usage::Usage, valid_model, AssistantError, Limits, Provider, ProviderReply};
 use crate::assistant_deepseek::KeySource;
 use serde_json::{json, Value};
@@ -32,14 +33,15 @@ impl OpenAiApiProvider {
         (!key.is_empty() && key.bytes().all(|b| b.is_ascii_graphic())).then(|| key.to_owned())
     }
 
-    fn complete(&self, prompt: &str, stop: &AtomicBool, limits: &Limits, delta: Option<&mut dyn FnMut(&str)>) -> Result<ProviderReply, AssistantError> {
+    /// One request; the message's `content` is the plain prompt, or the prompt then the turn's images (`images::openai_content`).
+    fn complete(&self, prompt: &str, images: &[ImageInput], stop: &AtomicBool, limits: &Limits, delta: Option<&mut dyn FnMut(&str)>) -> Result<ProviderReply, AssistantError> {
         #[cfg(not(test))]
         let endpoint = ENDPOINT.to_owned();
         #[cfg(test)]
         let endpoint = self.endpoint.clone();
         stream_complete(fail, endpoint, &self.model, prompt, stop, limits, delta, || {
             let key = self.key().ok_or_else(|| fail("no_key"))?;
-            let mut body = json!({"model":self.model,"messages":[{"role":"user","content":prompt}],
+            let mut body = json!({"model":self.model,"messages":[{"role":"user","content":crate::aether::images::openai_content(prompt, images)}],
                 "stream":true,"stream_options":{"include_usage":true},"max_completion_tokens":MAX_COMPLETION_TOKENS});
             if let Some(effort) = self.effort.as_deref() {
                 body["reasoning_effort"] = json!(effort);
@@ -127,10 +129,13 @@ impl Provider for OpenAiApiProvider {
         Some(Arc::new(Self { effort: Some(level.to_owned()), ..self.clone() }) as Arc<dyn Provider>)
     }
     fn run(&self, prompt: &str, stop: &AtomicBool, limits: &Limits) -> Result<ProviderReply, AssistantError> {
-        self.complete(prompt, stop, limits, None)
+        self.complete(prompt, &[], stop, limits, None)
     }
     fn run_streaming(&self, prompt: &str, stop: &AtomicBool, limits: &Limits, delta: &mut dyn FnMut(&str)) -> Result<ProviderReply, AssistantError> {
-        self.complete(prompt, stop, limits, Some(delta))
+        self.complete(prompt, &[], stop, limits, Some(delta))
+    }
+    fn run_streaming_with_images(&self, prompt: &str, images: &[ImageInput], stop: &AtomicBool, limits: &Limits, delta: &mut dyn FnMut(&str)) -> Result<ProviderReply, AssistantError> {
+        self.complete(prompt, images, stop, limits, Some(delta))
     }
 }
 

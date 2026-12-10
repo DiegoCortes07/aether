@@ -5,6 +5,7 @@
 //! messages, `stream` and `stream_options.include_usage` and nothing else: no token limit and no reasoning effort, unless the row's
 //! `Quirks` say otherwise (a token-cap field, no `stream_options`). The model is
 //! free text. Every failure is a fixed Spanish sentence that names the row's label; the server's own words are never passed through.
+use crate::aether::images::ImageInput;
 use crate::assistant::native_api::{ApiNativeRunner, Wire};
 use crate::assistant::registry::{Compat, CompatKey, Endpoint, EngineInfo, MaxTokensField};
 use crate::assistant::{valid_model, AssistantError, Limits, Provider, ProviderReply};
@@ -64,7 +65,8 @@ impl CompatProvider {
         Ok((url, model))
     }
 
-    fn complete(&self, prompt: &str, stop: &AtomicBool, limits: &Limits, delta: Option<&mut dyn FnMut(&str)>) -> Result<ProviderReply, AssistantError> {
+    /// One request; the message's `content` is the plain prompt, or the prompt then the turn's images (`images::openai_content`).
+    fn complete(&self, prompt: &str, images: &[ImageInput], stop: &AtomicBool, limits: &Limits, delta: Option<&mut dyn FnMut(&str)>) -> Result<ProviderReply, AssistantError> {
         let wording = compat(self.row);
         let (url, model) = self.target()?;
         stream_complete(wording.fail, url.to_owned(), model, prompt, stop, limits, delta, || {
@@ -72,7 +74,7 @@ impl CompatProvider {
                 CompatKey::None => None,
                 CompatKey::Store { .. } => Some(self.stored_key().ok_or_else(|| (wording.fail)("no_key"))?),
             };
-            let mut body = json!({"model": model, "messages": [{"role": "user", "content": prompt}], "stream": true});
+            let mut body = json!({"model": model, "messages": [{"role": "user", "content": crate::aether::images::openai_content(prompt, images)}], "stream": true});
             let quirks = wording.quirks;
             if quirks.usage_in_streaming { body["stream_options"] = json!({"include_usage": true}); }
             match quirks.max_tokens_field {
@@ -109,10 +111,13 @@ impl Provider for CompatProvider {
         Some(ApiNativeRunner::new(Wire::Compat(self.row.id), key, url, model, None))
     }
     fn run(&self, prompt: &str, stop: &AtomicBool, limits: &Limits) -> Result<ProviderReply, AssistantError> {
-        self.complete(prompt, stop, limits, None)
+        self.complete(prompt, &[], stop, limits, None)
     }
     fn run_streaming(&self, prompt: &str, stop: &AtomicBool, limits: &Limits, delta: &mut dyn FnMut(&str)) -> Result<ProviderReply, AssistantError> {
-        self.complete(prompt, stop, limits, Some(delta))
+        self.complete(prompt, &[], stop, limits, Some(delta))
+    }
+    fn run_streaming_with_images(&self, prompt: &str, images: &[ImageInput], stop: &AtomicBool, limits: &Limits, delta: &mut dyn FnMut(&str)) -> Result<ProviderReply, AssistantError> {
+        self.complete(prompt, images, stop, limits, Some(delta))
     }
 }
 

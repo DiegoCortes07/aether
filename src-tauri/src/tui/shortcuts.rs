@@ -106,6 +106,7 @@ pub(crate) const SHORTCUTS: &[Shortcut] = &[
     row("Ctrl+V", ENTRADA, "pegar el portapapeles"),
     row("Alt+V", ENTRADA, "pegar la imagen del portapapeles como [Image #N] (sin imagen, su texto)"),
     row("clic derecho", ENTRADA, "pegar el portapapeles (su texto; si no hay texto, la imagen)"),
+    row("arrastrar archivo", ENTRADA, "arrastrar o pegar la ruta de una imagen la adjunta como [Image #N]"),
     row("Home / End", ENTRADA, "inicio o final de la línea"),
     row("Ctrl+A / Ctrl+E", ENTRADA, "inicio o final de la línea"),
     row("Ctrl+W", ENTRADA, "borrar la palabra anterior"),
