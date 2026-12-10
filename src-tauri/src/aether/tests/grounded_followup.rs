@@ -138,6 +138,31 @@ fn a_newer_progress_note_does_not_displace_an_uncued_rationale() {
     assert!(prompts[0].contains("Opté por preservar el orden de reproducción"));
 }
 
+#[test]
+fn status_and_eta_anchor_recency_to_the_selected_action_not_foreign_activity() {
+    for (question, future) in [("¿En qué anda el agente?", false), ("¿Cuánto le falta para terminar?", false), ("¿En qué anda el agente?", true)] {
+        let seq = Arc::new(Seq { replies: Mutex::new([SCRIPT.to_owned()].into()), prompts: Mutex::new(vec![]) });
+        let r = rig_events(seq.clone(), seq, none(), |store, cwd| {
+            let now = crate::collector::now_ms();
+            for (id, ts) in [("selected-eta", if future { now + 86_400_000 } else { now - 95_000 }), ("not-selected", now)] {
+                let mut e = AgentEvent::new(Agent::Claude, id, ts, Kind::ToolEnd);
+                e.project = Some(cwd.into());
+                e.tool = Some("Edit".into());
+                e.detail = Some("ui/redraw.rs".into());
+                store.push(e);
+            }
+        });
+        assert_eq!(r.aether.say_scoped(question, false, Some("selected-eta")).unwrap().reply, ANSWER);
+        let prompts = r.prompts();
+        assert_eq!(prompts.len(), 1);
+        let input = followup_input(&prompts[0]);
+        let last = &input["observed_activity_newest_first"][0];
+        assert_eq!(last["edit_path"], "ui/redraw.rs");
+        let age = last.get("seconds_ago").and_then(serde_json::Value::as_u64);
+        if future { assert_eq!(age, None); } else { assert!(age.is_some_and(|s| (95..120).contains(&s)), "{last}"); }
+    }
+}
+
 fn followup_input(prompt: &str) -> serde_json::Value {
     let (_, input) = prompt.split_once("\n<input>").unwrap();
     serde_json::from_str(input.strip_suffix("</input>").unwrap()).unwrap()

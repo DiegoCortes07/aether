@@ -44,8 +44,8 @@ impl Question {
             Self::Why => "Explain the recorded launch rationale and the agent's stated approach separately, when available. Treat a captured claim as rationale only if its content explains the approach. Do not mistake the objective for a reason or give a status recap.",
             Self::Alternatives => "Distinguish recorded alternatives from options you suggest now. Compare relevant trade-offs; never claim a suggestion was considered.",
             Self::Judgment => "Give a qualified judgment on the observed approach against the objective and explain the main trade-off or missing verification.",
-            Self::Status => "Describe the latest observed activity, not assumed current state. Tool completion does not mean task completion or acceptance.",
-            Self::Estimate => "Estimate remaining effort as concrete steps or a conditional range only when evidence supports it. State uncertainty and unknown checks or blockers. Never extrapolate a deadline or invent a duration from edit counts, timestamps or tool activity.",
+            Self::Status => "Start with what the agent last did in plain language and roughly how long ago, when known. Say what this tells the user in 1–3 sentences. Last seen is not live status; tool success does not prove task completion or acceptance.",
+            Self::Estimate => "Answer in up to three short sentences. Give a conditional time range only with a defensible duration basis, not edit counts or elapsed time. Name the main unknown check or blocker and the next concrete signal that would narrow the estimate. Prior durations are context, not a deadline.",
             Self::MemoryDecision => unreachable!("memory clarification does not call the provider"),
         }
     }
@@ -172,8 +172,15 @@ impl Aether {
         } else { None };
         let recent_message = if question == Question::Why { None } else { captured().find_map(fact) };
         let activity: Vec<_> = if question.needs_activity() {
+            let now = crate::collector::now_ms();
             scoped().filter(|e| matches!(e.kind, Kind::ToolStart | Kind::ToolEnd | Kind::TurnEnd | Kind::SessionEnd | Kind::Error))
-                .take(MAX_ACTIVITY).map(|e| json!({"kind": e.kind, "at_ms": e.ts, "status": e.status, "edit_path": edit_path(e)})).collect()
+                .take(MAX_ACTIVITY).enumerate().map(|(index, e)| {
+                    let mut row = json!({"kind": e.kind, "at_ms": e.ts, "status": e.status, "edit_path": edit_path(e)});
+                    if index == 0 && e.ts != 0 {
+                        if let Some(age) = now.checked_sub(e.ts) { row["seconds_ago"] = json!(age / 1_000); }
+                    }
+                    row
+                }).collect()
         } else { Vec::new() };
         let reason = if question.needs_activity() { None } else { reason };
         let git = exact_git_key.as_deref().filter(|_| question.needs_activity()).and_then(|key| {
