@@ -74,6 +74,79 @@ fn model(engine: &str, name: &str, why: &str) -> Advice {
     Advice { model: Some(name.to_owned()), profile: None, reason: format!("modelo {shown} ({name}): {why}"), why: why.to_owned(), brief: String::new() }
 }
 
+/// An AGY id split into its family and its level suffix, when it ends in `-low|-medium|-high|-xhigh` (the same split
+/// `assistant::models` uses on its own AGY ids).
+fn agy_family_level(id: &str) -> Option<(&str, &'static str)> {
+    ["low", "medium", "high", "xhigh"].into_iter().find_map(|level| {
+        Some((id.strip_suffix(level)?.strip_suffix('-')?, level))
+    })
+}
+
+/// The family a model id names, grouped the way the catalog does (`assistant::models::family`, which needs the model
+/// listed; a retired preferred one is derived from its id the same way): Claude's word after `claude-`
+/// (`claude-opus-5-5` is `opus`), Codex's last word after `gpt-` (`gpt-6.2-astra` is `astra`) and AGY's id without its
+/// level suffix (`gemini-4-neon-high` is `gemini-4-neon`), which also carries that level back. `None` when the id names
+/// none (Codex's `default`).
+fn model_family(engine: &str, id: &str) -> Option<(String, Option<&'static str>)> {
+    match engine {
+        "claude" => Some((id.strip_prefix("claude-")?.split('-').next()?.to_owned(), None)),
+        "openai" => Some((id.strip_prefix("gpt-")?.rsplit('-').next()?.to_owned(), None)),
+        "agy" => agy_family_level(id).map(|(family, level)| (family.to_owned(), Some(level))),
+        _ => None,
+    }
+}
+
+/// The listed model that replaces a retired `preferred`, in catalog order: the first listed model of its family (for
+/// AGY, the same level suffix first, then any level of the family), else the catalog's default (its first listed name).
+/// `None` only when the catalog is empty.
+pub(super) fn replacement<'a>(engine: &str, preferred: &str, listed: &[&'a str]) -> Option<&'a str> {
+    let family = model_family(engine, preferred).map(|(f, _)| f);
+    // AGY's level rides in the id: the same family at the same level first, then any level of the family.
+    if let Some((family, level)) = model_family(engine, preferred) {
+        if let Some(level) = level {
+            if let Some(id) = listed.iter().copied().find(|id| model_family(engine, id) == Some((family.clone(), Some(level)))) {
+                return Some(id);
+            }
+        }
+    }
+    if let Some(family) = &family {
+        if let Some(id) = listed.iter().copied().find(|id| model_family(engine, id).map(|(f, _)| f).as_deref() == Some(family.as_str())) {
+            return Some(id);
+        }
+    }
+    listed.first().copied()
+}
+
+/// The curated preference for `engine` (`name`), replaced when the discovered catalog no longer lists it: the first
+/// listed model of the same family, else the catalog's default. Unchanged — byte for byte — while the id is listed, and
+/// the user's explicit model is never touched here: the launch keeps whatever it validated.
+fn curated(engine: &str, name: &str, why: &str) -> Advice {
+    let listed = models::names(engine);
+    if listed.iter().any(|m| *m == name) {
+        return model(engine, name, why);
+    }
+    let Some(picked) = replacement(engine, name, &listed) else {
+        return Advice::none(format!("el catálogo de {engine} está vacío: {name} ya no aparece y no hay modelo que recomendar"));
+    };
+    let same_family = match (model_family(engine, picked), model_family(engine, name)) {
+        (Some((pf, _)), Some((nf, _))) => pf == nf,
+        _ => false,
+    };
+    let note = if same_family {
+        format!("{name} ya no aparece en el catálogo; se recomienda {picked} de la misma familia")
+    } else {
+        format!("{name} ya no aparece en el catálogo; se recomienda el modelo por defecto del catálogo")
+    };
+    let shown = models::display_name(engine, picked).unwrap_or(picked);
+    Advice {
+        model: Some(picked.to_owned()),
+        profile: None,
+        reason: format!("modelo {shown} ({picked}): {why} ({note})"),
+        why: format!("{why}; {note}"),
+        brief: String::new(),
+    }
+}
+
 /// The kind of work a role is, in two or three words: what a recommendation is said to be for.
 fn work(role: Role) -> &'static str {
     match role {
@@ -279,21 +352,21 @@ pub fn advise_with_quota(program: &str, role: Role, profiles: &[ProfileInfo], qu
 fn pick(program: &str, role: Role, profiles: &[ProfileInfo], quota: &QuotaRemaining) -> Advice {
     match program {
         "claude" => match role {
-            Role::Explore => model("claude", "claude-haiku-5-5", "exploración y búsquedas rápidas baratas"),
+            Role::Explore => curated("claude", "claude-haiku-5-5", "exploración y búsquedas rápidas baratas"),
             Role::Design | Role::Review | Role::HighRisk | Role::LongSession | Role::Docs | Role::Code(_) => {
-                model("claude", "claude-opus-5-5", "diseño, código, revisión y documentación: Opus 5.5 siempre (decisión del usuario, 2026-11-23)")
+                curated("claude", "claude-opus-5-5", "diseño, código, revisión y documentación: Opus 5.5 siempre (decisión del usuario, 2026-11-23)")
             }
         },
         "codex" => match role {
-            Role::Design | Role::Review | Role::HighRisk | Role::LongSession | Role::Code(Kind::Backend) => model("openai", "gpt-6-astra", "backend riguroso, revisión y diseño"),
-            Role::Explore | Role::Docs => model("openai", "gpt-6-luna", "exploración barata"),
-            Role::Code(_) => model("openai", "gpt-6.1-terra", "escribir código barato"),
+            Role::Design | Role::Review | Role::HighRisk | Role::LongSession | Role::Code(Kind::Backend) => curated("openai", "gpt-6-astra", "backend riguroso, revisión y diseño"),
+            Role::Explore | Role::Docs => curated("openai", "gpt-6-luna", "exploración barata"),
+            Role::Code(_) => curated("openai", "gpt-6.1-terra", "escribir código barato"),
         },
         "agy" => match role {
-            Role::Docs => model("agy", "gemini-4-hydrogen-medium", "documentación y búsquedas rápidas"),
-            Role::Explore => model("agy", "gemini-4-hydrogen-low", "exploración rápida"),
-            Role::Review => model("agy", "gemini-4-neon-xhigh", "revisión de un diff con Gemini 4 Neon al máximo"),
-            Role::Design | Role::HighRisk | Role::LongSession | Role::Code(_) => model("agy", "gemini-4-neon-high", "trabajo de código con Gemini 4 Neon"),
+            Role::Docs => curated("agy", "gemini-4-hydrogen-medium", "documentación y búsquedas rápidas"),
+            Role::Explore => curated("agy", "gemini-4-hydrogen-low", "exploración rápida"),
+            Role::Review => curated("agy", "gemini-4-neon-xhigh", "revisión de un diff con Gemini 4 Neon al máximo"),
+            Role::Design | Role::HighRisk | Role::LongSession | Role::Code(_) => curated("agy", "gemini-4-neon-high", "trabajo de código con Gemini 4 Neon"),
         },
         "gentle-shell" => {
             if profiles.is_empty() {

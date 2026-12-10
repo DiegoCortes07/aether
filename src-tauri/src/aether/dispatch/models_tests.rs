@@ -313,3 +313,113 @@ fn choices_follow_the_discovered_launch_catalogs() {
     assert!(choices("codex").iter().any(|(m, e)| *m == "gpt-9-nova" && e == &["low", "high"]));
     assert!(choices("claude").iter().any(|(m, _)| *m == "claude-opus-9-1"));
 }
+
+/// A discovered model with no display or stated efforts: `models::merge` fills both from the family rules.
+fn discovered(id: &str) -> crate::assistant::discovery::Found {
+    crate::assistant::discovery::Found { id: id.into(), display: None, efforts: None, default_effort: None }
+}
+
+#[test]
+fn a_listed_preference_is_advice_unchanged_byte_for_byte() {
+    use super::models::Advice;
+    assert_eq!(
+        advise("claude", Role::Design, &[]),
+        Advice {
+            model: Some("claude-opus-5-5".into()),
+            profile: None,
+            reason: "modelo Claude Opus 5.5 (claude-opus-5-5): diseño, código, revisión y documentación: Opus 5.5 siempre (decisión del usuario, 2026-11-23)".into(),
+            why: "diseño, código, revisión y documentación: Opus 5.5 siempre (decisión del usuario, 2026-11-23)".into(),
+            brief: "para diseño y arquitectura".into(),
+        }
+    );
+    assert_eq!(
+        advise("codex", Role::Code(Kind::Backend), &[]),
+        Advice {
+            model: Some("gpt-6-astra".into()),
+            profile: None,
+            reason: "modelo GPT-6-Astra (gpt-6-astra): backend riguroso, revisión y diseño".into(),
+            why: "backend riguroso, revisión y diseño".into(),
+            brief: "para backend".into(),
+        }
+    );
+    assert_eq!(
+        advise("agy", Role::Docs, &[]),
+        Advice {
+            model: Some("gemini-4-hydrogen-medium".into()),
+            profile: None,
+            reason: "modelo Gemini 4 Hydrogen (Medium) (gemini-4-hydrogen-medium): documentación y búsquedas rápidas".into(),
+            why: "documentación y búsquedas rápidas".into(),
+            brief: "para documentación".into(),
+        }
+    );
+}
+
+#[test]
+fn a_retired_preference_falls_back_to_a_listed_model_of_the_same_family_and_says_so() {
+    use crate::assistant::discovery::{inject, Source};
+    let _claude = inject(Source::Claude, vec![discovered("claude-opus-5-6")]);
+    let a = advise("claude", Role::Design, &[]);
+    assert_eq!(a.model.as_deref(), Some("claude-opus-5-6"), "{a:?}");
+    assert!(a.reason.contains("claude-opus-5-5 ya no aparece en el catálogo") && a.reason.contains("claude-opus-5-6") && a.reason.contains("de la misma familia"), "{}", a.reason);
+    assert!(a.why.contains("claude-opus-5-5 ya no aparece en el catálogo") && a.why.contains("claude-opus-5-6"), "{}", a.why);
+}
+
+#[test]
+fn a_retired_preference_without_a_family_falls_back_to_the_catalog_default_and_says_so() {
+    use crate::assistant::discovery::{inject, Source};
+    let _claude = inject(Source::Claude, vec![discovered("claude-haiku-5-5")]);
+    let a = advise("claude", Role::Design, &[]);
+    assert_eq!(a.model.as_deref(), Some("claude-sonnet-5-5"), "{a:?}");
+    assert!(a.reason.contains("claude-opus-5-5 ya no aparece en el catálogo") && a.reason.contains("se recomienda el modelo por defecto del catálogo"), "{}", a.reason);
+    assert!(a.why.contains("se recomienda el modelo por defecto del catálogo"), "{}", a.why);
+}
+
+#[test]
+fn a_brand_new_codex_model_of_the_family_is_recommended() {
+    use crate::assistant::discovery::{inject, Source};
+    let _codex = inject(Source::Codex, vec![discovered("gpt-6.2-terra")]);
+    let a = advise("codex", Role::Code(Kind::Frontend), &[]);
+    assert_eq!(a.model.as_deref(), Some("gpt-6.2-terra"), "{a:?}");
+    assert!(a.reason.contains("gpt-6.1-terra ya no aparece en el catálogo") && a.reason.contains("gpt-6.2-terra") && a.reason.contains("de la misma familia"), "{}", a.reason);
+}
+
+#[test]
+fn agy_falls_back_to_the_same_family_at_a_different_level() {
+    use crate::assistant::discovery::{inject, Source};
+    let _agy = inject(Source::Agy, vec![discovered("gemini-4-neon-medium")]);
+    let a = advise("agy", Role::Design, &[]);
+    assert_eq!(a.model.as_deref(), Some("gemini-4-neon-medium"), "{a:?}");
+    assert!(a.reason.contains("gemini-4-neon-high ya no aparece en el catálogo") && a.reason.contains("gemini-4-neon-medium") && a.reason.contains("de la misma familia"), "{}", a.reason);
+}
+
+#[test]
+fn agy_replacement_prefers_the_same_level_then_any_level_of_the_family_then_the_default() {
+    use super::models::replacement;
+    // The same level of the family wins even when another level of that family is listed first.
+    let same_level = ["gemini-4-neon-medium", "gemini-4-neon-high"];
+    assert_eq!(replacement("agy", "gemini-4-neon-high", &same_level), Some("gemini-4-neon-high"));
+    // No same-level model: any level of the family, in catalog order.
+    let other_level = ["gemini-4-hydrogen-low", "gemini-4-neon-medium"];
+    assert_eq!(replacement("agy", "gemini-4-neon-high", &other_level), Some("gemini-4-neon-medium"));
+    // No family at all: the catalog default.
+    let none = ["gemini-4-hydrogen-low"];
+    assert_eq!(replacement("agy", "gemini-4-neon-high", &none), Some("gemini-4-hydrogen-low"));
+}
+
+#[test]
+fn every_recommended_model_is_listed_across_roles_and_programs_with_an_injected_catalog() {
+    use crate::assistant::discovery::{inject, Source};
+    // Each source lists same-family replacements, retiring every curated preference.
+    let _claude = inject(Source::Claude, vec![discovered("claude-opus-5-6"), discovered("claude-haiku-5-6")]);
+    let _codex = inject(Source::Codex, vec![discovered("gpt-6.2-astra"), discovered("gpt-6.2-terra"), discovered("gpt-6.2-luna")]);
+    let _agy = inject(Source::Agy, vec![discovered("gemini-4-neon-medium"), discovered("gemini-4-hydrogen-medium")]);
+    for program in ["claude", "codex", "agy"] {
+        let engine = engine_for(program).unwrap();
+        for r in roles() {
+            let a = advise(program, r, &[]);
+            if let Some(name) = &a.model {
+                assert!(models::names(engine).contains(&name.as_str()), "{program} {r:?} recommends unlisted {name}");
+            }
+        }
+    }
+}

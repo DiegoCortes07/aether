@@ -3937,3 +3937,22 @@ fn recommend_agent_lists_a_gentle_shell_model_the_source_just_added() {
     assert_eq!(review["program"], "gentle-shell", "{review}");
     assert!(review["validModels"].as_array().unwrap().iter().any(|m| m == "antigravity/gemini-5-xenon"), "{review}");
 }
+
+#[test]
+fn an_explicit_model_wins_over_the_fallback_the_catalog_would_recommend() {
+    use crate::assistant::discovery::{inject, Found, Source};
+    // The catalog retires `claude-opus-5-5`, so a recommendation falls back to the new same-family model...
+    let _guard = inject(Source::Claude, vec![Found { id: "claude-opus-5-6".into(), display: None, efforts: None, default_effort: None }]);
+    let r = rig();
+    let rec: serde_json::Value = serde_json::from_str(&result(r.aether.run_tool(&Call {
+        tool: "recommend_agent".into(), args: serde_json::json!({"task": "diseña la arquitectura del módulo", "program": "claude"}),
+    }, 4_000))).unwrap();
+    assert_eq!(rec["model"], "claude-opus-5-6", "{rec}");
+    // ...but the user's explicit model is kept verbatim, even though it is retired and the recommendation differs.
+    let q = ask(&r, "dispatch_mission", serde_json::json!({"repo": r.repo(), "task": "arregla el CSS", "program": "claude", "model": "claude-opus-5-5", "slug": "explicito"}));
+    assert!(q.contains("claude-opus-5-5"), "{q}");
+    let done = r.aether.say("sí").unwrap().reply;
+    assert!(done.contains("claude-opus-5-5") && !done.contains("claude-opus-5-6"), "{done}");
+    assert!(r.host.launches.lock().unwrap().iter().any(|l| l.contains("claude-opus-5-5")), "{:?}", r.host.launches.lock().unwrap());
+    r.aether.stop_all();
+}
