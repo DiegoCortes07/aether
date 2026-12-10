@@ -77,6 +77,7 @@ mod missing_sessions;
 mod page_brake;
 mod investigation_intent;
 mod direct_investigation;
+mod grounded_followup;
 mod prefetch;
 mod thread;
 mod research;
@@ -2225,6 +2226,10 @@ impl Aether {
             self.thread.add_turn(key.as_ref(), "user", &user, crate::collector::now_ms());
         }
         self.state("escuchando");
+        // An unrelated reply can close a pending confirmation; it must still take the ordinary route.
+        let standalone = !voice && total <= limit && saved_options.as_ref().is_none_or(Vec::is_empty)
+            && self.pending.lock().unwrap().is_none() && self.backlog.lock().unwrap().is_none()
+            && self.thread.continuation(key.as_ref()).is_none();
         let reply = match self.answer_pending(&user, text, voice, save_transcript, limit, &history, session_id, &engine) {
             Some(r) => r,
             None if !voice && research::topic(text.trim()).is_some() => {
@@ -2237,7 +2242,15 @@ impl Aether {
                 self.check_profile(profile.as_deref())?;
                 Ok(profile)
             }) {
-                Ok(profile) => self.think(&effective_user, limit, &history, session_id, &engine, profile.as_deref(), (!voice).then_some(text.trim()), text)?,
+                Ok(profile) => {
+                    let grounded = if standalone && profile.is_none() && !self.plan_mode() {
+                        self.grounded_followup(&user, session_id, &engine)
+                    } else { None };
+                    match grounded {
+                        Some(reply) => self.finish_turn(&reply, save_transcript),
+                        None => self.think(&effective_user, limit, &history, session_id, &engine, profile.as_deref(), (!voice).then_some(text.trim()), text)?,
+                    }
+                }
                 Err(why) => self.finish_turn(&why, save_transcript),
             },
         };

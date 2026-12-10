@@ -20,6 +20,22 @@ Para buscar en la web pública, indícalo por separado (por ejemplo, «Busca en 
 
 ---
 
+## Preguntas de seguimiento sobre la sesión seleccionada
+
+Cuando la sesión seleccionada tiene evidencia utilizable, las preguntas breves e independientes como «¿Por qué lo está haciendo así?», «¿Qué otras opciones había?», «¿Te parece una buena forma de resolverlo?», «¿En qué anda el agente?» o «¿Cuánto le falta para terminar?» pueden responderse sin rondas de herramientas. También se admiten formulaciones equivalentes en inglés. Aether envía al motor seleccionado un solo paquete breve y redactado; el respaldo del motor conserva su configuración habitual.
+
+La respuesta distingue lo registrado al iniciar la misión, lo que el agente dijo y la actividad observada. El vínculo se comprueba mediante el puntero al encargo registrado y su worktree, o mediante el vínculo explícito de la terminal con la sesión y la misión en ejecución. No se abre el archivo del encargo ni se consultan otras sesiones, archivos, terminales o memorias de proyecto en esta vía. Una actividad registrada no demuestra que el cambio funcione ni que el trabajo esté terminado. Si no se capturó el motivo, el plan o las comprobaciones, no deben presentarse como verificados. Una estimación expresa trabajo pendiente o, si hay base, un rango condicionado; no deduce una fecha de entrega contando ediciones.
+
+Para explicar el porqué, Aether separa el motivo de lanzamiento de lo que afirma el agente. Prioriza las explicaciones con señales de elección o justificación; si no encuentra ninguna, puede enviar hasta dos afirmaciones recientes y distintas sin credenciales. Así, una nota de progreso no desplaza inmediatamente a la explicación anterior. Una afirmación solo debe tratarse como justificación si su contenido explica el enfoque.
+
+Solo para estado y estimaciones, Aether puede incluir una observación Git de hasta diez segundos de antigüedad si la ruta exacta de la sesión coincide sin ambigüedad con una raíz guardada que sigue autorizada. Ese resumen incluye la hora de captura, el número de entradas de cambio observadas y si la cobertura fue limitada; no incluye rutas, ramas ni commits. No ejecuta Git ni inspecciona el proyecto para responder. Si la observación falta, caducó o la autorización se revocó, responde sin ella. El recuento no incluye el estado de los submódulos y no demuestra qué hizo el agente, cuánto le queda ni si pasaron las pruebas.
+
+«¿Qué dice Engram sobre esta decisión?» no busca por el nombre de la carpeta ni abre una conexión. Si existe un motivo registrado en la misión seleccionada, Aether lo distingue de Engram y pide el nombre exacto del proyecto de Engram y el tema para una consulta separada. Sin una misión vinculada, no reutiliza motivos de otra sesión.
+
+Las preguntas combinadas con acciones, continuaciones, confirmaciones, modo plan o selecciones sin un ámbito claro siguen el flujo habitual con sus permisos intactos. Si el agente sigue esperando una respuesta, el resultado de otra herramienta no cancela esa espera.
+
+---
+
 ## 1. Resumen ejecutivo
 
 AETHER no tiene un plan con estados. Tiene una **lista de textos que dice qué queda**, y la reemplaza entera cada vez que el modelo o el backlog la reescriben. Eso produce cuatro síntomas:

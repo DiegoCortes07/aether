@@ -34,6 +34,13 @@ pub(super) struct ProjectState {
     worker: Option<JoinHandle<()>>,
 }
 
+#[derive(serde::Serialize)]
+pub(super) struct CachedGitObservation {
+    observed_at_ms: u64,
+    observed_change_entries: usize,
+    status_limited: bool,
+}
+
 fn candidates(assistant: &Assistant) -> (Vec<String>, bool) {
     let mut entries = assistant.roots();
     entries.extend(assistant.events().into_iter().filter_map(|e| e.project));
@@ -191,7 +198,23 @@ impl ProjectState {
         false
     }
 
-    /// Test clock seam: keeps the real observation and exercises the public stale projection.
+    /// Seed a synthetic cache row for chat projection tests, without invoking the observer.
+    #[cfg(test)]
+    pub fn seed_observation_for_test(&self, key: &str, requires_root: bool) {
+        let mut data = self.shared.data.lock().unwrap_or_else(|e| e.into_inner());
+        data.retain(|r| r.key != key);
+        data.push(Observation {
+            key: key.into(), requires_root,
+            facts: Some(adapter::Facts {
+                branch: "fixture-branch".into(), commit: "fixture initial commit".into(),
+                changes: [" M verified.txt", "?? new.txt", "?? notes.md"].map(String::from).to_vec(),
+                limited: true, reasons: vec!["fixture limitation"],
+            }),
+            observed_at: crate::collector::now_ms(), observed: Instant::now(), fixture_source_generation: 0,
+        });
+    }
+
+    /// Test clock seam: keeps the observation and exercises the public stale projection.
     #[cfg(test)]
     pub fn age_observation_for_test(&self, key: &str, age: Duration) -> bool {
         let mut data = self.shared.data.lock().unwrap_or_else(|e| e.into_inner());
@@ -244,6 +267,22 @@ impl ProjectState {
             std::thread::sleep(Duration::from_millis(10));
         }
         false
+    }
+
+    /// Only the exact selected key, backed by a currently saved root and a fresh rooted capture.
+    /// Normalization is for detecting ambiguous permissions, never for selecting a cache row.
+    pub(super) fn cached_git_observation(&self, key: &str, saved_roots: &[String]) -> Option<CachedGitObservation> {
+        let normalized = crate::assistant::norm(key);
+        let mut roots = saved_roots.iter().filter(|root| crate::assistant::norm(root) == normalized);
+        if roots.next()?.as_str() != key || roots.next().is_some() { return None; }
+        let data = self.shared.data.lock().unwrap_or_else(|e| e.into_inner());
+        let row = data.iter().find(|row| row.key == key && row.requires_root && row.observed.elapsed() <= STALE)?;
+        let facts = row.facts.as_ref()?;
+        Some(CachedGitObservation {
+            observed_at_ms: row.observed_at,
+            observed_change_entries: facts.changes.len(),
+            status_limited: facts.limited,
+        })
     }
 
     pub fn context(&self, user: &str, roots: &[String], events: &[crate::model::AgentEvent]) -> String {
