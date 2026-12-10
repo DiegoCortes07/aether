@@ -17,16 +17,23 @@ const INTERNAL_SESSION: &str = "@aether-integrator-session:";
 fn internal_key(key: &str) -> bool { key.starts_with(INTERNAL_FOLDER) || key.starts_with(INTERNAL_SESSION) }
 
 fn hides_session(set: &HashMap<String, bool>, id: &str) -> bool {
-    set.contains_key(id) || set.contains_key(&format!("{INTERNAL_SESSION}{id}"))
+    set.contains_key(id)
+        || (set.keys().any(|k| k.starts_with(INTERNAL_SESSION)) && set.contains_key(&format!("{INTERNAL_SESSION}{id}")))
 }
 
 fn folder_key(raw: &str) -> String { crate::assistant::norm(raw.trim_start_matches(r"\\?\")) }
 
 fn contains_folder(set: &HashMap<String, bool>, raw: &str) -> bool {
+    let mut folders = set.keys().filter_map(|key| key.strip_prefix(INTERNAL_FOLDER)).peekable();
+    if folders.peek().is_none() { return false; }
     let folder = folder_key(raw);
-    set.keys().filter_map(|key| key.strip_prefix(INTERNAL_FOLDER)).any(|root| {
-        folder == root || folder.strip_prefix(root).is_some_and(|rest| rest.starts_with('/'))
-    })
+    folders.any(|root| folder == root || folder.strip_prefix(root).is_some_and(|rest| rest.starts_with('/')))
+}
+
+fn hides_in(set: &HashMap<String, bool>, event: &AgentEvent) -> bool {
+    hides_session(set, &event.session_id)
+        || event.parent_session_id.as_deref().is_some_and(|p| hides_session(set, p))
+        || event.project.as_deref().is_some_and(|path| contains_folder(set, path))
 }
 
 /// One flagged session, as `hidden_agents` lists it.
@@ -81,8 +88,29 @@ impl Hidden {
     /// Whether `event` belongs to a hidden session, or to a sub-agent of one.
     pub fn hides(&self, event: &AgentEvent) -> bool {
         let set = self.read();
-        !set.is_empty() && (hides_session(&set, &event.session_id) || event.parent_session_id.as_deref().is_some_and(|p| hides_session(&set, p))
-            || event.project.as_deref().is_some_and(|path| contains_folder(&set, path)))
+        !set.is_empty() && hides_in(&set, event)
+    }
+
+    /// Clones all visible events under a single read lock, taking a direct copy fast path when nothing is hidden.
+    pub(crate) fn snapshot_visible(&self, events: &std::collections::VecDeque<AgentEvent>) -> Vec<AgentEvent> {
+        let set = self.read();
+        if set.is_empty() {
+            let mut out = Vec::with_capacity(events.len());
+            out.extend(events.iter().cloned());
+            return out;
+        }
+        events.iter().filter(|e| !hides_in(&set, e)).cloned().collect()
+    }
+
+    /// Syncs `seen` with the current hidden id set under one read lock, returning true only if the set changed.
+    pub(crate) fn sync_seen(&self, seen: &mut HashSet<String>) -> bool {
+        let set = self.read();
+        if set.len() == seen.len() && seen.iter().all(|id| set.contains_key(id)) {
+            return false;
+        }
+        seen.clear();
+        seen.extend(set.keys().cloned());
+        true
     }
 
     /// Replaces the whole set with `ids` (all plainly hidden), for a reader that only mirrors the database.
