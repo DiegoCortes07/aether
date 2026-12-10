@@ -50,15 +50,16 @@ pub(crate) fn tools() -> Vec<Value> { tools_for(true, "") }
 /// those and every other tool of the catalog. `extra` holds the turn's own prompt sections: their `{"tool":"` lines
 /// describe the tools that only exist for some users or turns (live tests, pipelines, CI, MCP servers).
 pub(crate) fn tools_for(plan: bool, extra: &str) -> Vec<Value> {
-    if plan {
-        static PLAN_TOOLS: OnceLock<Vec<Value>> = OnceLock::new();
-        return PLAN_TOOLS.get_or_init(|| build_tools(true, "")).clone();
-    }
     if extra.is_empty() {
-        static NORMAL_TOOLS: OnceLock<Vec<Value>> = OnceLock::new();
-        return NORMAL_TOOLS.get_or_init(|| build_tools(false, "")).clone();
+        return if plan {
+            static PLAN_TOOLS: OnceLock<Vec<Value>> = OnceLock::new();
+            PLAN_TOOLS.get_or_init(|| build_tools(true, "")).clone()
+        } else {
+            static NORMAL_TOOLS: OnceLock<Vec<Value>> = OnceLock::new();
+            NORMAL_TOOLS.get_or_init(|| build_tools(false, "")).clone()
+        };
     }
-    build_tools(false, extra)
+    build_tools(plan, extra)
 }
 
 fn build_tools(plan: bool, extra: &str) -> Vec<Value> {
@@ -177,10 +178,14 @@ mod plan_tests {
 
     #[test]
     fn plan_mode_lists_the_read_only_tools_and_normal_mode_lists_those_and_the_rest_of_the_catalog_and_the_turns_own_lines() {
-        let extra = "preamble that is not a catalog line\n{\"tool\":\"zz_extra\",\"args\":{\"n\":1}}   (only this turn)\n";
+        let extra = "preamble that is not a catalog line\n{\"tool\":\"pr_status\",\"args\":{\"folder\":\"/repo\",\"pr\":42}}   (estado del PR)\n{\"tool\":\"zz_extra\",\"args\":{\"n\":1}}   (only this turn)\n";
         let plan = tools_for(true, extra);
-        assert_eq!(names(&plan), READ_ONLY_TOOLS.to_vec(), "extra lines never add a tool in plan mode");
-        assert_eq!(tools(), plan, "the old entry point is plan mode without extras");
+        assert_eq!(names(&plan), READ_ONLY_TOOLS.to_vec(), "extra lines never add a mutating tool in plan mode");
+        assert_eq!(names(&tools()), names(&plan), "the old entry point exposes the same read-only tool names");
+        let pr = plan.iter().find(|t| t["name"] == "pr_status").expect("pr_status in plan mode");
+        assert_eq!(pr["inputSchema"]["properties"]["pr"]["type"], "number", "plan mode keeps extra schemas for READ_ONLY_TOOLS");
+        assert!(pr["description"].as_str().unwrap().contains("estado del PR"), "plan mode keeps extra description for READ_ONLY_TOOLS: {pr}");
+        assert_eq!(tools(), tools_for(true, ""), "the old entry point is plan mode without extras");
         let normal = tools_for(false, extra);
         assert_eq!(&names(&normal)[..READ_ONLY_TOOLS.len()], READ_ONLY_TOOLS.as_slice());
         assert!(normal.len() > plan.len());
