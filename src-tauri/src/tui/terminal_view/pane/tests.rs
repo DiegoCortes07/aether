@@ -16,7 +16,7 @@ pub(in crate::tui) struct FakeHost {
     writes: Arc<Mutex<Vec<Vec<u8>>>>,
     /// Writes are answered with the host's `io` error and not recorded.
     refuse: Arc<AtomicBool>,
-    /// The writing half of every connection, behind one lock each: a pushed event never interleaves with a reply.
+    /// Writers of handshaken connections, behind one lock each: a pushed event never interleaves with a reply.
     streams: Arc<Mutex<Vec<Arc<Mutex<TcpStream>>>>>,
     stop: Arc<AtomicBool>,
     accept: Option<JoinHandle<()>>,
@@ -60,10 +60,8 @@ impl FakeHost {
                     stream.set_nonblocking(false).unwrap();
                     // As the real host does: with Nagle's delay a reply and the event behind it wait for the client's delayed ACK (40 ms on Linux).
                     let _ = stream.set_nodelay(true);
-                    let out = Arc::new(Mutex::new(stream.try_clone().unwrap()));
-                    streams.lock().unwrap().push(out.clone());
-                    let (ops, writes, refuse, sessions, snapshots) = (Arc::clone(&ops), Arc::clone(&writes), refuse.clone(), sessions.clone(), snapshots.clone());
-                    std::thread::spawn(move || serve(stream, &out, &sessions, &snapshots, &ops, &writes, &refuse));
+                    let (ops, writes, streams, refuse, sessions, snapshots) = (Arc::clone(&ops), Arc::clone(&writes), Arc::clone(&streams), refuse.clone(), sessions.clone(), snapshots.clone());
+                    std::thread::spawn(move || serve(stream, &streams, &sessions, &snapshots, &ops, &writes, &refuse));
                 }
             })
         };
@@ -79,7 +77,7 @@ impl FakeHost {
         ClientConfig { exe: self.dir.join("not-an-executable"), base_dir: self.dir.clone(), host_env: vec![] }
     }
 
-    /// Sends `event` to every connection, as the real host broadcasts.
+    /// Sends `event` to every handshaken connection, as the real host broadcasts.
     pub(in crate::tui) fn push(&self, event: Value) {
         for stream in self.streams.lock().unwrap().iter() {
             let _ = writeln!(stream.lock().unwrap(), "{event}");
@@ -130,9 +128,11 @@ impl Drop for FakeHost {
     }
 }
 
-fn serve(stream: TcpStream, out: &Mutex<TcpStream>, sessions: &[SessionInfo], snapshots: &HashMap<String, Vec<u8>>, ops: &Mutex<Vec<String>>, writes: &Mutex<Vec<Vec<u8>>>, refuse: &AtomicBool) {
+fn serve(stream: TcpStream, streams: &Mutex<Vec<Arc<Mutex<TcpStream>>>>, sessions: &[SessionInfo], snapshots: &HashMap<String, Vec<u8>>, ops: &Mutex<Vec<String>>, writes: &Mutex<Vec<Vec<u8>>>, refuse: &AtomicBool) {
+    let out = Arc::new(Mutex::new(stream.try_clone().unwrap()));
     let reader = BufReader::new(stream);
     let send = |line: Value| writeln!(out.lock().unwrap(), "{line}").is_ok();
+    let mut registered = false;
     for line in reader.lines() {
         let Ok(line) = line else { break };
         let request: Value = serde_json::from_str(&line).unwrap();
@@ -169,10 +169,51 @@ fn serve(stream: TcpStream, out: &Mutex<TcpStream>, sessions: &[SessionInfo], sn
             }
             _ => Value::Null,
         };
-        if !send(json!({"rid":request["rid"], "ok":true, "result":result})) {
+        let reply = json!({"rid":request["rid"], "ok":true, "result":result});
+        if op == "hello" && !registered {
+            // Match push's lock order and keep broadcasts out until both the reply and registration complete.
+            let mut streams = streams.lock().unwrap();
+            if !send(reply) {
+                break;
+            }
+            streams.push(Arc::clone(&out));
+            registered = true;
+        } else if !send(reply) {
             break;
         }
     }
+}
+
+#[test]
+fn fake_host_broadcasts_only_after_hello_and_registers_each_connection_once() {
+    let host = FakeHost::start(vec![session("one", "test-shell", true)], &[]);
+    let info = protocol::read_host_info(&crate::terminal::host_file(&host.dir)).unwrap();
+    let mut client = TcpStream::connect(("127.0.0.1", info.port)).unwrap();
+    client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut reader = BufReader::new(client.try_clone().unwrap());
+    let mut receive = || -> Value {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+    let listed = json!([session("one", "test-shell", true)]);
+    let hello = json!({"pid":42, "version":PROTOCOL_VERSION});
+
+    // A list reply proves accept and serve ran, but the fixture has not received hello yet.
+    writeln!(client, "{}", json!({"rid":1, "op":"list"})).unwrap();
+    assert_eq!(receive(), json!({"rid":1, "ok":true, "result":listed}));
+    host.output("one", b"before hello");
+    writeln!(client, "{}", json!({"rid":2, "op":"hello", "token":info.token})).unwrap();
+    assert_eq!(receive(), json!({"rid":2, "ok":true, "result":hello}));
+    host.output("one", b"after hello");
+    assert_eq!(receive(), json!({"ev":"output", "id":"one", "data":base64::encode(b"after hello")}));
+
+    writeln!(client, "{}", json!({"rid":3, "op":"hello", "token":info.token})).unwrap();
+    assert_eq!(receive(), json!({"rid":3, "ok":true, "result":hello}));
+    host.output("one", b"after repeated hello");
+    writeln!(client, "{}", json!({"rid":4, "op":"list"})).unwrap();
+    assert_eq!(receive(), json!({"ev":"output", "id":"one", "data":base64::encode(b"after repeated hello")}));
+    assert_eq!(receive(), json!({"rid":4, "ok":true, "result":listed}));
 }
 
 fn buffer(width: u16, height: u16) -> Buffer {
