@@ -80,11 +80,26 @@ fn hash(s: &str) -> u64 {
 }
 /// Reject symbolic links and Windows reparse points before reading a known root.
 pub fn regular(path: &Path) -> bool {
-    fs::symlink_metadata(path).map(|m| {
-        #[cfg(windows)]
-        { use std::os::windows::fs::MetadataExt; if m.file_attributes() & 0x400 != 0 { return false; } }
-        !m.file_type().is_symlink()
-    }).unwrap_or(false)
+    fs::symlink_metadata(path).map(|m| meta_is_regular(&m)).unwrap_or(false)
+}
+/// Fast zero-syscall check on a `DirEntry`'s cached `FileType` (rejects symlinks and Windows symlink/junction dir flags).
+pub(crate) fn entry_is_link(typ: &fs::FileType) -> bool {
+    if typ.is_symlink() { return true; }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTypeExt;
+        if typ.is_symlink_dir() || typ.is_symlink_file() { return true; }
+    }
+    false
+}
+/// Checks whether an already-fetched `Metadata` describes a plain local entry (no symlink or Windows reparse point).
+pub(crate) fn meta_is_regular(m: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    { use std::os::windows::fs::MetadataExt; if m.file_attributes() & 0x400 != 0 { return false; } }
+    !m.file_type().is_symlink()
+}
+pub(crate) fn modified_ms(m: &fs::Metadata) -> u64 {
+    m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as u64)
 }
 /// Detect network paths, including canonical Windows UNC paths.
 pub fn network(path: &Path) -> bool {
@@ -107,6 +122,8 @@ fn parse_header(line: &[u8]) -> Result<Value, String> {
     if v["type"] != "session" || !v["id"].as_str().is_some_and(safe_id) { return Err("invalid session header".into()); }
     Ok(v)
 }
+
+struct WalkedFile { path: PathBuf, canonical: PathBuf, len: u64, modified: Option<SystemTime> }
 fn optional(v: &Value, key: &str) -> Option<String> { v[key].as_str().map(crate::assistant::redact) }
 /// Normalize components without granting access outside a caller's known roots.
 pub fn lexical(path: &Path) -> PathBuf {
@@ -137,27 +154,41 @@ impl TranscriptStore {
     }
     pub fn default_roots() -> Self { Self::new(crate::pi_watcher::default_roots()) }
     fn files(&self) -> Result<Vec<PathBuf>, String> {
-        Ok(self.walk()?.into_iter().map(|(path, _)| path).collect())
+        Ok(self.walk_files()?.into_iter().map(|f| f.path).collect())
     }
-    /// Every session file under the roots, with its canonical path.
-    fn walk(&self) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+    /// Every session file under the roots, with its canonical path, byte length, and mtime.
+    /// Directories are checked with `regular` + `canonicalize` confinement; plain `.jsonl` files inside an
+    /// already-confined regular directory use `DirEntry` metadata directly (zero extra `CreateFileW` syscalls on Windows)
+    /// and are re-verified with `regular` + `canonicalize` before being opened.
+    fn walk_files(&self) -> Result<Vec<WalkedFile>, String> {
         let mut result = Vec::new();
         let mut seen = 0usize;
         for root in &self.roots {
             if network(root) || !regular(root) { continue; }
             let base = match root.canonicalize() { Ok(p) if !network(&p) => p, _ => continue };
-            let mut dirs = vec![(root.clone(), 0usize)];
-            while let Some((dir, depth)) = dirs.pop() {
+            let mut dirs = vec![(root.clone(), base.clone(), 0usize)];
+            while let Some((dir, canonical_dir, depth)) = dirs.pop() {
                 for entry in fs::read_dir(&dir).map_err(|e| e.to_string())? {
                     let entry = entry.map_err(|e| e.to_string())?;
                     seen += 1;
                     if seen > MAX_FILES { return Err("directory scan limit exceeded".into()); }
-                    let p = entry.path();
-                    if !regular(&p) { continue; }
-                    let Some(canonical) = p.canonicalize().ok().filter(|x| x.starts_with(&base)) else { continue };
                     let typ = entry.file_type().map_err(|e| e.to_string())?;
-                    if typ.is_dir() && depth < 3 { dirs.push((p, depth + 1)); }
-                    else if typ.is_file() && p.extension().is_some_and(|e| e == "jsonl") { result.push((p, canonical)); }
+                    if entry_is_link(&typ) { continue; }
+                    if typ.is_dir() {
+                        if depth >= 3 { continue; }
+                        let p = entry.path();
+                        if !regular(&p) { continue; }
+                        let Some(canonical) = p.canonicalize().ok().filter(|x| x.starts_with(&base)) else { continue };
+                        dirs.push((p, canonical, depth + 1));
+                    } else if typ.is_file() {
+                        let name = entry.file_name();
+                        if !Path::new(&name).extension().is_some_and(|e| e == "jsonl") { continue; }
+                        let Ok(meta) = entry.metadata() else { continue };
+                        if !meta_is_regular(&meta) { continue; }
+                        let canonical = canonical_dir.join(&name);
+                        if !canonical.starts_with(&base) { continue; }
+                        result.push(WalkedFile { path: dir.join(&name), canonical, len: meta.len(), modified: meta.modified().ok() });
+                    }
                 }
             }
         }
@@ -171,10 +202,10 @@ impl TranscriptStore {
             return Ok(Self::sessions(seen.iter().filter_map(|s| Some((s.path.clone(), s.head.clone()?, ms(s.stamp.modified))))));
         }
         let mut found = Vec::new();
-        for path in self.files()? {
-            let Ok(v) = header(&path) else { continue };
-            let updated_ms = fs::metadata(&path).ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|t| t.as_millis() as u64).unwrap_or(0);
-            found.push((path, Arc::new(v), updated_ms));
+        for file in self.walk_files()? {
+            let Ok(v) = header(&file.path) else { continue };
+            let updated_ms = file.modified.and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |t| t.as_millis() as u64);
+            found.push((file.path, Arc::new(v), updated_ms));
         }
         Ok(Self::sessions(found))
     }
@@ -204,10 +235,11 @@ impl TranscriptStore {
     /// version and header (a kept header is reused while its file is unchanged).
     fn walked(&self, cache: &Mutex<feed::FeedCache>) -> feed::Walked {
         if let Some(recent) = feed::lock(cache).recent_walk() { return recent; }
-        let walk = Arc::new(self.walk().map(|files| files.into_iter().filter_map(|(path, canonical)| {
-            let stamp = feed::Stamp::now(&path, canonical)?;
-            let head = feed::head_of(cache, &path, &stamp);
-            Some(feed::Seen { path, stamp, head })
+        let walk = Arc::new(self.walk_files().map(|files| files.into_iter().filter_map(|file| {
+            let modified = file.modified?;
+            let stamp = feed::Stamp { canonical: file.canonical, len: file.len, modified };
+            let head = feed::head_of(cache, &file.path, &stamp);
+            Some(feed::Seen { path: file.path, stamp, head })
         }).collect()));
         feed::lock(cache).keep_walk(walk.clone());
         walk
@@ -257,11 +289,13 @@ impl TranscriptStore {
     }
     /// The one session file `id` names (the full id or the short tag World prints).
     fn resolve(&self, id: &str) -> Result<PathBuf, String> {
-        let headers = self.files()?.into_iter().filter_map(|path| {
-            let id = header(&path).ok()?["id"].as_str()?.to_owned();
-            Some((id, path))
+        let headers = self.walk_files()?.into_iter().filter_map(|file| {
+            let id = header(&file.path).ok()?["id"].as_str()?.to_owned();
+            Some((id, file.path))
         });
-        resolve_session(headers, id)
+        let path = resolve_session(headers, id)?;
+        feed::still_confined(&self.roots, &path).ok_or_else(|| "session not found".to_owned())?;
+        Ok(path)
     }
     /// The whole session as sanitized JSONL, one filtered record per line.
     fn sanitized(&self, id: &str) -> Result<(String, Vec<String>), String> {

@@ -468,3 +468,40 @@ fn an_exact_id_wins_over_a_longer_id_that_ends_with_it() {
     let store = TranscriptStore::new(vec![root]);
     assert!(store.read("abcdef12", None, 100).unwrap().content.contains("exact"));
 }
+
+#[test]
+fn fast_walk_lists_rewritten_headers_and_rejects_junctions() {
+    let (root, path) = fixture();
+    std::fs::write(&path, "{\"type\":\"session\",\"id\":\"hdr-v1\",\"name\":\"First\"}\n").unwrap();
+    let store = TranscriptStore::new(vec![root.clone()]);
+    let s1 = store.list().unwrap();
+    assert_eq!(s1.len(), 1);
+    assert_eq!(s1[0].id, "hdr-v1");
+    assert_eq!(s1[0].label.as_deref(), Some("First"));
+
+    // Modify header: different length / mtime invalidates global header cache immediately.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(&path, "{\"type\":\"session\",\"id\":\"hdr-v2\",\"name\":\"SecondUpdated\"}\n").unwrap();
+    let s2 = store.list().unwrap();
+    assert_eq!(s2.len(), 1);
+    assert_eq!(s2[0].id, "hdr-v2");
+    assert_eq!(s2[0].label.as_deref(), Some("SecondUpdated"));
+
+    #[cfg(windows)]
+    {
+        let outside = std::env::temp_dir().join(format!("aether-pi-outside-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("escaped.jsonl"), "{\"type\":\"session\",\"id\":\"escaped-id\"}\n").unwrap();
+        let junction = root.join("linked-out");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J", &junction.to_string_lossy(), &outside.to_string_lossy()])
+            .status().unwrap();
+        assert!(status.success(), "mklink /J should succeed without elevation");
+        let listed = store.list().unwrap();
+        assert!(listed.iter().all(|s| s.id != "escaped-id"), "junction dir must never be listed");
+        assert!(store.read("escaped-id", None, 100).is_err(), "junction dir must never be read");
+        let _ = std::fs::remove_dir(&junction);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}

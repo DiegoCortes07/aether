@@ -1,7 +1,7 @@
 //! Read-only, bounded access to retained Claude Code, Codex and Antigravity JSONL transcripts.
 //! Pi keeps its own reader (`pi_transcript`). Callers select a session by source, id and, for a
 //! Claude subagent, its actor id; they never pass filesystem paths, and none are returned.
-use crate::pi_transcript::{network, regular, resolve_session, safe_id, sanitize, sanitize_content, sensitive};
+use crate::pi_transcript::{entry_is_link, meta_is_regular, modified_ms, network, regular, resolve_session, safe_id, sanitize, sanitize_content, sensitive};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use crate::session_timeline::{Format, Timeline};
@@ -125,18 +125,31 @@ fn unavailable(source: NativeSource, why: &str) -> Value {
 }
 
 /// Bounded directory walk: counts every entry, keeps only plain local entries inside `base`.
+/// Directories are always verified with `regular` + `canonicalize` confinement; plain files inside a confined
+/// regular directory avoid extra `CreateFileW` / `canonicalize` syscalls during listing and carry their `DirEntry`
+/// modification time directly (every file opened by `open()` is still verified via `still_confined`).
 struct Walk { base: PathBuf, seen: usize, limited: bool }
+struct WalkItem { path: PathBuf, is_dir: bool, updated_ms: u64 }
 impl Walk {
-    fn entries(&mut self, dir: &Path) -> Vec<(PathBuf, bool)> {
+    fn entries(&mut self, dir: &Path) -> Vec<WalkItem> {
         let mut out = Vec::new();
         let Ok(read) = fs::read_dir(dir) else { return out };
         for entry in read.flatten() {
             self.seen += 1;
             if self.seen > MAX_FILES { self.limited = true; break; }
-            let p = entry.path();
-            if !regular(&p) || !p.canonicalize().is_ok_and(|c| c.starts_with(&self.base)) { continue; }
             let Ok(kind) = entry.file_type() else { continue };
-            if kind.is_dir() || kind.is_file() { out.push((p, kind.is_dir())); }
+            if entry_is_link(&kind) { continue; }
+            if kind.is_dir() {
+                let p = entry.path();
+                if !regular(&p) || !p.canonicalize().is_ok_and(|c| c.starts_with(&self.base)) { continue; }
+                out.push(WalkItem { path: p, is_dir: true, updated_ms: 0 });
+            } else if kind.is_file() {
+                let name = entry.file_name();
+                if !name.to_str().is_some_and(|s| s.ends_with(".jsonl")) { continue; }
+                let Ok(meta) = entry.metadata() else { continue };
+                if !meta_is_regular(&meta) { continue; }
+                out.push(WalkItem { path: dir.join(name), is_dir: false, updated_ms: modified_ms(&meta) });
+            }
         }
         out
     }
@@ -151,11 +164,8 @@ fn rollout_uuid(stem: &str) -> Option<&str> {
     let shape = id.bytes().enumerate().all(|(i, b)| if matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() });
     shape.then_some(id)
 }
-fn modified(p: &Path) -> u64 {
-    fs::metadata(p).ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as u64)
-}
-fn entry(id: &str, actor: Option<&str>, path: PathBuf) -> Option<Entry> {
-    (safe_id(id) && actor.is_none_or(safe_id)).then(|| Entry { id: id.into(), actor: actor.map(str::to_owned), updated_ms: modified(&path), path, project: None })
+fn entry_with_ms(id: &str, actor: Option<&str>, path: PathBuf, updated_ms: u64) -> Option<Entry> {
+    (safe_id(id) && actor.is_none_or(safe_id)).then(|| Entry { id: id.into(), actor: actor.map(str::to_owned), updated_ms, path, project: None })
 }
 
 /// One walk of a source's tree: its entries and whether it stopped at `MAX_FILES`.
@@ -183,7 +193,7 @@ impl NativeTranscriptStore {
     /// name in each project folder instead of walking every transcript (`scan`: about 0.8 s over a busy profile, paid on
     /// every read; odd/tasks/aether-haiku-latency-live-detection.md S6). The same confinement as the walk: a plain local
     /// file inside the root. `None` (the walk decides, as before) for a sub-agent, a short id, no match or two.
-    fn claude_main_file(&self, source: NativeSource, session_id: &str, actor_id: Option<&str>) -> Option<PathBuf> {
+    fn claude_main_file(&self, source: NativeSource, session_id: &str, actor_id: Option<&str>) -> Option<(PathBuf, PathBuf)> {
         if source != NativeSource::Claude || actor_id.is_some() || !safe_id(session_id) { return None; }
         let name = format!("{session_id}.jsonl");
         let mut found = Vec::new();
@@ -193,8 +203,15 @@ impl NativeTranscriptStore {
             if network(&base) { continue; }
             let Ok(projects) = fs::read_dir(root) else { continue };
             for project in projects.flatten() {
-                let candidate = project.path().join(&name);
-                if candidate.is_file() && regular(&candidate) && candidate.canonicalize().is_ok_and(|c| c.starts_with(&base)) { found.push(candidate); }
+                let Ok(ft) = project.file_type() else { continue };
+                if entry_is_link(&ft) || !ft.is_dir() { continue; }
+                let proj_path = project.path();
+                let candidate = proj_path.join(&name);
+                let Ok(meta) = fs::symlink_metadata(&candidate) else { continue };
+                if !meta.is_file() || !meta_is_regular(&meta) || !regular(&proj_path) { continue; }
+                if let Some(canonical) = candidate.canonicalize().ok().filter(|c| c.starts_with(&base)) {
+                    found.push((candidate, canonical));
+                }
                 if found.len() > 1 { return None; }
             }
         }
@@ -212,40 +229,54 @@ impl NativeTranscriptStore {
             let mut walk = Walk { base, seen: 0, limited: false };
             match source {
                 // projects/<project>/<session>.jsonl and projects/<project>/<session>/subagents/agent-<actor>.jsonl
-                NativeSource::Claude => for (project, dir) in walk.entries(root) {
-                    if !dir { continue; }
+                NativeSource::Claude => for item in walk.entries(root) {
+                    if !item.is_dir { continue; }
+                    let project = item.path;
                     let (first, name) = (entries.len(), project.file_name().and_then(|s| s.to_str()).map(str::to_owned));
-                    for (p, dir) in walk.entries(&project) {
-                        if !dir { if let Some(id) = stem(&p) { entries.extend(entry(id, None, p.clone())); } continue; }
+                    for child_item in walk.entries(&project) {
+                        if !child_item.is_dir {
+                            if let Some(id) = stem(&child_item.path) {
+                                entries.extend(entry_with_ms(id, None, child_item.path.clone(), child_item.updated_ms));
+                            }
+                            continue;
+                        }
+                        let p = child_item.path;
                         let Some(session) = p.file_name().and_then(|s| s.to_str()).map(str::to_owned) else { continue };
                         let subagents = p.join("subagents");
-                        if !subagents.is_dir() || !regular(&subagents) { continue; }
-                        for (child, dir) in walk.entries(&subagents) {
-                            let actor = stem(&child).and_then(|s| s.strip_prefix("agent-")).map(str::to_owned);
-                            if let (false, Some(actor)) = (dir, actor) { entries.extend(entry(&session, Some(&actor), child.clone())); }
+                        if !subagents.is_dir() || !regular(&subagents) || !subagents.canonicalize().is_ok_and(|c| c.starts_with(&walk.base)) { continue; }
+                        for sub_item in walk.entries(&subagents) {
+                            let actor = stem(&sub_item.path).and_then(|s| s.strip_prefix("agent-")).map(str::to_owned);
+                            if let (false, Some(actor)) = (sub_item.is_dir, actor) {
+                                entries.extend(entry_with_ms(&session, Some(&actor), sub_item.path.clone(), sub_item.updated_ms));
+                            }
                         }
                     }
                     for found in &mut entries[first..] { found.project = name.clone(); }
                 },
                 // sessions/<year>/<month>/<day>/rollout-<timestamp>-<uuid>.jsonl
-                NativeSource::Codex => for (y, d1) in walk.entries(root) {
-                    if !d1 { continue; }
-                    for (m, d2) in walk.entries(&y) {
-                        if !d2 { continue; }
-                        for (d, d3) in walk.entries(&m) {
-                            if !d3 { continue; }
-                            for (p, dir) in walk.entries(&d) {
-                                if let (false, Some(id)) = (dir, stem(&p).and_then(rollout_uuid)) { entries.extend(entry(id, None, p.clone())); }
+                NativeSource::Codex => for y in walk.entries(root) {
+                    if !y.is_dir { continue; }
+                    for m in walk.entries(&y.path) {
+                        if !m.is_dir { continue; }
+                        for d in walk.entries(&m.path) {
+                            if !d.is_dir { continue; }
+                            for f in walk.entries(&d.path) {
+                                if let (false, Some(id)) = (f.is_dir, stem(&f.path).and_then(rollout_uuid)) {
+                                    entries.extend(entry_with_ms(id, None, f.path.clone(), f.updated_ms));
+                                }
                             }
                         }
                     }
                 },
                 // brain/<conversation>/.system_generated/logs/transcript.jsonl
-                NativeSource::Agy => for (conversation, dir) in walk.entries(root) {
-                    if !dir { continue; }
-                    let p = conversation.join(".system_generated").join("logs").join("transcript.jsonl");
+                NativeSource::Agy => for conv in walk.entries(root) {
+                    if !conv.is_dir { continue; }
+                    let p = conv.path.join(".system_generated").join("logs").join("transcript.jsonl");
                     let local = p.ancestors().take(3).all(regular) && p.is_file() && p.canonicalize().is_ok_and(|c| c.starts_with(&walk.base));
-                    if let (true, Some(id)) = (local, conversation.file_name().and_then(|s| s.to_str())) { entries.extend(entry(id, None, p.clone())); }
+                    if let (true, Some(id)) = (local, conv.path.file_name().and_then(|s| s.to_str())) {
+                        let updated_ms = fs::metadata(&p).ok().map_or(0, |m| modified_ms(&m));
+                        entries.extend(entry_with_ms(id, None, p, updated_ms));
+                    }
                 },
             }
             *limited |= walk.limited;
@@ -376,19 +407,22 @@ impl NativeTranscriptStore {
                 return Ok(Opened::File(file, Version { path, len: meta.len(), modified_ms }, Some(canonical)));
             }
         }
-        if let Some(path) = self.claude_main_file(source, session_id, actor_id) {
+        if let Some((path, canonical)) = self.claude_main_file(source, session_id, actor_id) {
             let file = fs::File::open(&path).map_err(|_| "source unreadable")?;
-            let len = file.metadata().map_err(|_| "source unreadable")?.len();
+            let meta = file.metadata().map_err(|_| "source unreadable")?;
+            let len = meta.len();
             if len > MAX_RAW_BYTES { return Ok(Opened::TooLarge); }
-            return Ok(Opened::File(file, Version { modified_ms: modified(&path), path, len }, None));
+            return Ok(Opened::File(file, Version { modified_ms: modified_ms(&meta), path, len }, Some(canonical)));
         }
         let Some((entries, _)) = self.scan(source) else { return Ok(Opened::NoRoot) };
         // The id may be the full one or the short tag World prints (see `resolve_session`).
         let found = resolve_session(entries.into_iter().filter(|e| e.actor.as_deref() == actor_id).map(|e| (e.id.clone(), e)), session_id)?;
+        let canonical = self.still_confined(source, &found.path).ok_or_else(|| "source unreadable".to_owned())?;
         let file = fs::File::open(&found.path).map_err(|_| "source unreadable")?;
-        let len = file.metadata().map_err(|_| "source unreadable")?.len();
+        let meta = file.metadata().map_err(|_| "source unreadable")?;
+        let len = meta.len();
         if len > MAX_RAW_BYTES { return Ok(Opened::TooLarge); }
-        Ok(Opened::File(file, Version { path: found.path, len, modified_ms: found.updated_ms }, None))
+        Ok(Opened::File(file, Version { path: found.path, len, modified_ms: modified_ms(&meta) }, Some(canonical)))
     }
 
     /// The filtered text of an opened file. A feed-scoped store answers from what it kept for this exact version
@@ -483,13 +517,20 @@ impl NativeTranscriptStore {
             return Vec::new();
         }
         // A full id found by name: its `<id>/subagents/` folder is listed alone, not every transcript (S6, as `open`).
-        if let Some(main) = self.claude_main_file(NativeSource::Claude, session_id, None) {
-            let base = self.roots.iter().filter(|(s, _)| *s == NativeSource::Claude).find_map(|(_, r)| r.canonicalize().ok().filter(|b| main.canonicalize().is_ok_and(|m| m.starts_with(b))));
+        if let Some((main, main_canonical)) = self.claude_main_file(NativeSource::Claude, session_id, None) {
+            let base = self.roots.iter().filter(|(s, _)| *s == NativeSource::Claude).find_map(|(_, r)| r.canonicalize().ok().filter(|b| main_canonical.starts_with(b)));
             let dir = main.with_extension("").join("subagents");
             let mut children: Vec<Entry> = match (base, fs::read_dir(&dir)) {
-                (Some(base), Ok(read)) if regular(&dir) => read.flatten().map(|e| e.path())
-                    .filter(|p| p.is_file() && regular(p) && p.canonicalize().is_ok_and(|c| c.starts_with(&base)))
-                    .filter_map(|p| { let actor = stem(&p)?.strip_prefix("agent-")?.to_owned(); entry(session_id, Some(&actor), p) })
+                (Some(base), Ok(read)) if regular(&dir) && dir.canonicalize().is_ok_and(|c| c.starts_with(&base)) => read.flatten()
+                    .filter_map(|e| {
+                        let ft = e.file_type().ok()?;
+                        if entry_is_link(&ft) || !ft.is_file() { return None; }
+                        let name = e.file_name();
+                        let actor = name.to_str()?.strip_suffix(".jsonl")?.strip_prefix("agent-")?.to_owned();
+                        let meta = e.metadata().ok()?;
+                        if !meta_is_regular(&meta) { return None; }
+                        entry_with_ms(session_id, Some(&actor), dir.join(name), modified_ms(&meta))
+                    })
                     .collect(),
                 _ => Vec::new(),
             };
@@ -661,7 +702,7 @@ mod fast_open_tests {
         let id = "0f8fad5b-d9cb-469f-a165-70867728950e";
         fs::write(root.join("C--a").join(format!("{id}.jsonl")), line).unwrap();
         let store = NativeTranscriptStore::new(vec![(NativeSource::Claude, root.clone())]);
-        let fast = store.claude_main_file(NativeSource::Claude, id, None).expect("found by name");
+        let (fast, _) = store.claude_main_file(NativeSource::Claude, id, None).expect("found by name");
         assert!(fast.ends_with(format!("C--a/{id}.jsonl").replace('/', std::path::MAIN_SEPARATOR_STR)));
         assert!(store.timeline("claude", id, None).unwrap().is_ok(), "read through the fast path");
         assert!(store.claude_main_file(NativeSource::Claude, &id[id.len() - 12..], None).is_none(), "a short id is the walk's");
@@ -708,5 +749,33 @@ mod fast_open_tests {
         fs::remove_file(root.join("C--a").join(format!("{old}.jsonl"))).unwrap();
         assert_eq!(store.read("claude", old, None, None, 100).err().as_deref(), Some("session not found"));
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn fast_walk_and_claude_main_file_reject_junction_directories() {
+        let root = std::env::temp_dir().join(format!("aether-native-junc-{}", uuid::Uuid::new_v4()));
+        let outside = std::env::temp_dir().join(format!("aether-native-out-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(root.join("C--real")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let real_id = "11111111-1111-4111-8111-111111111111";
+        let escaped_id = "22222222-2222-4222-8222-222222222222";
+        let line = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"ok\"}}\n";
+        fs::write(root.join("C--real").join(format!("{real_id}.jsonl")), line).unwrap();
+        fs::write(outside.join(format!("{escaped_id}.jsonl")), line).unwrap();
+        let junction = root.join("C--escaped");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J", &junction.to_string_lossy(), &outside.to_string_lossy()])
+            .status().unwrap();
+        assert!(status.success(), "mklink /J should succeed without elevation");
+        let store = NativeTranscriptStore::new(vec![(NativeSource::Claude, root.clone())]);
+        let listed = store.list("claude", None, 50).unwrap();
+        let ids: Vec<&str> = listed["sessions"].as_array().unwrap().iter().filter_map(|s| s["id"].as_str()).collect();
+        assert_eq!(ids, vec![real_id]);
+        assert!(store.claude_main_file(NativeSource::Claude, escaped_id, None).is_none());
+        assert_eq!(store.read("claude", escaped_id, None, None, 100).err().as_deref(), Some("session not found"));
+        let _ = fs::remove_dir(&junction);
+        let _ = fs::remove_dir_all(&outside);
+        let _ = fs::remove_dir_all(&root);
     }
 }
