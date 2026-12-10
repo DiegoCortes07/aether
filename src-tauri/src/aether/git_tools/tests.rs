@@ -169,3 +169,26 @@ fn the_default_branch_comes_from_origin_head_then_main_or_master() {
     let plain = temp_repo();
     assert_eq!(default_branch(&SystemRunner, &plain.repo), Some(("main".into(), "main".into())), "no remote: the local main");
 }
+
+#[test]
+fn parallel_unmerged_counts_preserve_branch_order_and_counted_cap() {
+    let (repo, _bare) = published();
+    let dir = &repo.repo;
+    for i in 0..14 {
+        git(dir, &["checkout", "-q", "-b", &format!("feat/b-{i:02}"), "main"]);
+        commit(dir, &format!("f{i}.txt"), "x\n");
+    }
+    git(dir, &["checkout", "-q", "main"]);
+    let v = status(&SystemRunner, dir, false, &AtomicBool::new(false));
+    assert_eq!(v["state"], "available", "{v}");
+    assert_eq!(v["unmergedBranches"]["count"], 14);
+    let rows = v["unmergedBranches"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 14);
+    for (i, row) in rows.iter().enumerate() {
+        if i < COUNTED_BRANCHES {
+            assert_eq!(row["aheadOfDefault"], 1, "branch #{i} should be counted: {row}");
+        } else {
+            assert_eq!(row["aheadOfDefault"], serde_json::Value::Null, "branch #{i} past cap should stay null: {row}");
+        }
+    }
+}

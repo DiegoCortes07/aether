@@ -132,7 +132,7 @@ impl SystemRunner {
     fn exec_up_to(&self, limit: usize, program: &str, args: &[String], cwd: &Path, gh_env: bool, keep_tail: Option<usize>) -> Result<(i32, String), String> {
         use std::io::Read;
         use std::process::{Command, Stdio};
-        use std::sync::{Arc, Mutex};
+        use std::sync::{Arc, Condvar, Mutex};
         let mut cmd = Command::new(program);
         cmd.args(args).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         pin_git_env(&mut cmd);
@@ -145,13 +145,16 @@ impl SystemRunner {
         let mut child = cmd.spawn().map_err(|_| format!("no se pudo ejecutar {program}: ¿está instalado?"))?;
         // Read both pipes while the program runs, or a chatty one would stall on a full pipe.
         let collected = Arc::new(Mutex::new((Vec::<u8>::new(), false)));
+        let pipes_done = Arc::new((Mutex::new(0usize), Condvar::new()));
         let mut readers = Vec::new();
         let pipes: Vec<Box<dyn Read + Send>> = [
             child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>),
             child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>),
         ].into_iter().flatten().collect();
+        let total_pipes = pipes.len();
         for mut pipe in pipes {
             let sink = collected.clone();
+            let done = pipes_done.clone();
             readers.push(std::thread::spawn(move || {
                 let mut buf = [0u8; 4096];
                 loop {
@@ -169,18 +172,34 @@ impl SystemRunner {
                         Err(_) => { sink.lock().unwrap().1 = true; break; }
                     }
                 }
+                let (lock, cv) = &*done;
+                *lock.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+                cv.notify_all();
             }));
         }
         let started = std::time::Instant::now();
+        let mut post_eof_wait = std::time::Duration::from_millis(1);
         let code = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status.code().unwrap_or(-1),
-                Ok(None) if started.elapsed() > TIME_LIMIT => {
-                    kill_tree(&mut child);
-                    for r in readers { let _ = r.join(); }
-                    return Err(format!("{program} tardó demasiado y se detuvo"));
+                Ok(None) => {
+                    let elapsed = started.elapsed();
+                    if elapsed >= TIME_LIMIT {
+                        kill_tree(&mut child);
+                        for r in readers { let _ = r.join(); }
+                        return Err(format!("{program} tardó demasiado y se detuvo"));
+                    }
+                    let remaining = TIME_LIMIT.saturating_sub(elapsed);
+                    let (lock, cv) = &*pipes_done;
+                    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if *guard < total_pipes {
+                        let _ = cv.wait_timeout(guard, remaining.min(std::time::Duration::from_millis(20)));
+                    } else {
+                        drop(guard);
+                        std::thread::sleep(remaining.min(post_eof_wait));
+                        post_eof_wait = (post_eof_wait * 2).min(std::time::Duration::from_millis(20));
+                    }
                 }
-                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(40)),
                 Err(_) => { kill_tree(&mut child); return Err(format!("no se pudo esperar a {program}")); }
             }
         };
