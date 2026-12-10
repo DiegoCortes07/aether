@@ -80,45 +80,78 @@ fn launches_subagent(tool: &str) -> bool {
 }
 
 fn trace(events: &[&AgentEvent]) -> Trace {
+    enum RecentRef<'a> {
+        ToolStart(&'a AgentEvent),
+        ToolFailed(&'a str),
+        Message(&'a str),
+        Error(&'a str),
+        Permission(&'a str),
+    }
+    let clean_tool_start = |e: &AgentEvent| {
+        let tool = e.tool.as_deref().unwrap_or("tool");
+        format!("{} {}", line(tool, 40), line(e.detail.as_deref().unwrap_or(""), 120)).trim().to_owned()
+    };
     let mut t = Trace::default();
-    for e in events {
+    let mut last_prompt: Option<&str> = None;
+    let mut last_thinking: Option<&str> = None;
+    let mut open_refs: Vec<(Option<&str>, &AgentEvent)> = Vec::new();
+    let mut launched_refs: Vec<&AgentEvent> = Vec::new();
+    let mut recent_refs: Vec<RecentRef<'_>> = Vec::new();
+    for &e in events {
         t.last_ts = t.last_ts.max(e.ts);
         let tool = e.tool.as_deref().unwrap_or("tool");
         match e.kind {
             Kind::SessionEnd | Kind::SubagentEnd => t.ended = true,
-            Kind::Reasoning => t.thinking = e.text.as_deref().filter(|m| !m.trim().is_empty()).map(|m| line(m, 240)),
+            Kind::Reasoning => last_thinking = e.text.as_deref().filter(|m| !m.trim().is_empty()),
             Kind::Prompt => {
                 t.ended = false;
-                t.thinking = None;
-                if let Some(p) = e.text.as_deref().or(e.detail.as_deref()) {
-                    // AETHER's pointer to a mission's handoff is no prompt to show, and its path is nobody's business.
-                    t.prompt = Some(match super::agents::handoff_mission(p) {
-                        Some(id) => format!("handoff de la misión {id} (su objetivo y su motivo: agent_tree y mission_status)"),
-                        None => line(p, 200),
-                    });
-                }
+                last_thinking = None;
+                if let Some(p) = e.text.as_deref().or(e.detail.as_deref()) { last_prompt = Some(p); }
             }
             Kind::ToolStart => {
                 t.ended = false;
-                let what = format!("{} {}", line(tool, 40), line(e.detail.as_deref().unwrap_or(""), 120)).trim().to_owned();
-                t.open.push((e.call_id.clone(), what.clone()));
-                if launches_subagent(tool) { t.launched.push(what.clone()); }
-                t.recent.push(what);
+                open_refs.push((e.call_id.as_deref(), e));
+                if launches_subagent(tool) { launched_refs.push(e); }
+                recent_refs.push(RecentRef::ToolStart(e));
             }
             Kind::ToolEnd => {
-                match e.call_id.as_ref().and_then(|c| t.open.iter().rposition(|(id, _)| id.as_ref() == Some(c))) {
-                    Some(i) => { t.open.remove(i); }
-                    None => { t.open.pop(); }
+                match e.call_id.as_deref().and_then(|c| open_refs.iter().rposition(|(id, _)| *id == Some(c))) {
+                    Some(i) => { open_refs.remove(i); }
+                    None => { open_refs.pop(); }
                 }
-                if e.status == Some(Status::Error) { t.recent.push(format!("{} failed", line(tool, 40))); }
+                if e.status == Some(Status::Error) { recent_refs.push(RecentRef::ToolFailed(tool)); }
             }
-            Kind::TurnEnd => t.open.clear(),
-            Kind::Message => if let Some(m) = e.text.as_deref().filter(|m| !m.trim().is_empty()) { t.recent.push(format!("said: {}", line(m, 80))); },
-            Kind::Error => t.recent.push(format!("error: {}", line(e.text.as_deref().or(e.detail.as_deref()).unwrap_or(""), 80))),
-            Kind::PermissionRequest => t.recent.push(format!("waiting permission: {}", line(tool, 40))),
+            Kind::TurnEnd => open_refs.clear(),
+            Kind::Message => if let Some(m) = e.text.as_deref().filter(|m| !m.trim().is_empty()) { recent_refs.push(RecentRef::Message(m)); },
+            Kind::Error => recent_refs.push(RecentRef::Error(e.text.as_deref().or(e.detail.as_deref()).unwrap_or(""))),
+            Kind::PermissionRequest => recent_refs.push(RecentRef::Permission(tool)),
             _ => {}
         }
     }
+    // Redact only the entries that `render` can actually display (at most 1 open, 4 launched, 5 recent, 1 prompt, 1 thinking).
+    if let Some(p) = last_prompt {
+        // AETHER's pointer to a mission's handoff is no prompt to show, and its path is nobody's business.
+        t.prompt = Some(match super::agents::handoff_mission(p) {
+            Some(id) => format!("handoff de la misión {id} (su objetivo y su motivo: agent_tree y mission_status)"),
+            None => line(p, 200),
+        });
+    }
+    t.thinking = last_thinking.map(|m| line(m, 240));
+    if let Some((call_id, e)) = open_refs.last() {
+        t.open.push((call_id.map(str::to_owned), clean_tool_start(e)));
+    }
+    let keep_launched = LEVELS[0].launched.0;
+    let skip_launched = launched_refs.len().saturating_sub(keep_launched);
+    t.launched = launched_refs[skip_launched..].iter().map(|e| clean_tool_start(e)).collect();
+    let keep_recent = LEVELS[0].recent.0;
+    let skip_recent = recent_refs.len().saturating_sub(keep_recent);
+    t.recent = recent_refs[skip_recent..].iter().map(|r| match r {
+        RecentRef::ToolStart(e) => clean_tool_start(e),
+        RecentRef::ToolFailed(tool) => format!("{} failed", line(tool, 40)),
+        RecentRef::Message(m) => format!("said: {}", line(m, 80)),
+        RecentRef::Error(d) => format!("error: {}", line(d, 80)),
+        RecentRef::Permission(tool) => format!("waiting permission: {}", line(tool, 40)),
+    }).collect();
     t
 }
 

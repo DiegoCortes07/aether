@@ -1,7 +1,7 @@
 //! Read-only, bounded access to persisted Pi JSONL transcripts.
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::{collections::HashSet, fs, io::{BufRead, BufReader, Read}, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::{SystemTime, UNIX_EPOCH}};
+use std::{collections::{HashMap, HashSet}, fs, io::{BufRead, BufReader, Read}, path::{Path, PathBuf}, sync::{Arc, LazyLock, Mutex, Weak}, time::{SystemTime, UNIX_EPOCH}};
 
 const MAX_FILES: usize = 4096;
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
@@ -80,11 +80,26 @@ fn hash(s: &str) -> u64 {
 }
 /// Reject symbolic links and Windows reparse points before reading a known root.
 pub fn regular(path: &Path) -> bool {
-    fs::symlink_metadata(path).map(|m| {
-        #[cfg(windows)]
-        { use std::os::windows::fs::MetadataExt; if m.file_attributes() & 0x400 != 0 { return false; } }
-        !m.file_type().is_symlink()
-    }).unwrap_or(false)
+    fs::symlink_metadata(path).map(|m| meta_is_regular(&m)).unwrap_or(false)
+}
+/// Fast zero-syscall check on a `DirEntry`'s cached `FileType` (rejects symlinks and Windows symlink/junction dir flags).
+pub(crate) fn entry_is_link(typ: &fs::FileType) -> bool {
+    if typ.is_symlink() { return true; }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTypeExt;
+        if typ.is_symlink_dir() || typ.is_symlink_file() { return true; }
+    }
+    false
+}
+/// Checks whether an already-fetched `Metadata` describes a plain local entry (no symlink or Windows reparse point).
+pub(crate) fn meta_is_regular(m: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    { use std::os::windows::fs::MetadataExt; if m.file_attributes() & 0x400 != 0 { return false; } }
+    !m.file_type().is_symlink()
+}
+pub(crate) fn modified_ms(m: &fs::Metadata) -> u64 {
+    m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as u64)
 }
 /// Detect network paths, including canonical Windows UNC paths.
 pub fn network(path: &Path) -> bool {
@@ -106,6 +121,60 @@ fn parse_header(line: &[u8]) -> Result<Value, String> {
     let v: Value = serde_json::from_slice(line).map_err(|_| "malformed header")?;
     if v["type"] != "session" || !v["id"].as_str().is_some_and(safe_id) { return Err("invalid session header".into()); }
     Ok(v)
+}
+
+struct WalkedFile { path: PathBuf, canonical: PathBuf, len: u64, modified: Option<SystemTime> }
+
+const PI_TIMELINE_SLOTS: usize = 16;
+
+#[derive(Clone, PartialEq, Eq)]
+struct PiTimelineVersion { canonical: PathBuf, len: u64, modified: Option<SystemTime> }
+
+struct CachedPiTimeline {
+    version: PiTimelineVersion,
+    timeline: Arc<crate::session_timeline::Timeline>,
+    warnings: Vec<String>,
+    used: u64,
+}
+
+#[derive(Default)]
+struct PiTimelineCache {
+    entries: HashMap<PathBuf, CachedPiTimeline>,
+    clock: u64,
+}
+
+impl PiTimelineCache {
+    fn get(&mut self, version: &PiTimelineVersion) -> Option<(Arc<crate::session_timeline::Timeline>, Vec<String>)> {
+        let entry = self.entries.get_mut(&version.canonical).filter(|e| e.version == *version)?;
+        self.clock += 1;
+        entry.used = self.clock;
+        Some((entry.timeline.clone(), entry.warnings.clone()))
+    }
+    fn insert(&mut self, version: PiTimelineVersion, timeline: Arc<crate::session_timeline::Timeline>, warnings: Vec<String>) {
+        self.entries.remove(&version.canonical);
+        while self.entries.len() >= PI_TIMELINE_SLOTS {
+            let Some(oldest) = self.entries.iter().min_by_key(|(_, e)| e.used).map(|(p, _)| p.clone()) else { break };
+            self.entries.remove(&oldest);
+        }
+        self.clock += 1;
+        self.entries.insert(version.canonical.clone(), CachedPiTimeline { version, timeline, warnings, used: self.clock });
+    }
+}
+
+static PI_TIMELINE_CACHE: LazyLock<Mutex<PiTimelineCache>> = LazyLock::new(|| Mutex::new(PiTimelineCache::default()));
+static PI_TIMELINE_IN_FLIGHT: LazyLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn pi_timeline_single_flight(path: &Path) -> Arc<Mutex<()>> {
+    let mut map = PI_TIMELINE_IN_FLIGHT.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(lock) = map.get(path).and_then(Weak::upgrade) {
+        return lock;
+    }
+    if map.len() >= 64 {
+        map.retain(|_, w| w.strong_count() > 0);
+    }
+    let lock = Arc::new(Mutex::new(()));
+    map.insert(path.to_path_buf(), Arc::downgrade(&lock));
+    lock
 }
 fn optional(v: &Value, key: &str) -> Option<String> { v[key].as_str().map(crate::assistant::redact) }
 /// Normalize components without granting access outside a caller's known roots.
@@ -137,27 +206,41 @@ impl TranscriptStore {
     }
     pub fn default_roots() -> Self { Self::new(crate::pi_watcher::default_roots()) }
     fn files(&self) -> Result<Vec<PathBuf>, String> {
-        Ok(self.walk()?.into_iter().map(|(path, _)| path).collect())
+        Ok(self.walk_files()?.into_iter().map(|f| f.path).collect())
     }
-    /// Every session file under the roots, with its canonical path.
-    fn walk(&self) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+    /// Every session file under the roots, with its canonical path, byte length, and mtime.
+    /// Directories are checked with `regular` + `canonicalize` confinement; plain `.jsonl` files inside an
+    /// already-confined regular directory use `DirEntry` metadata directly (zero extra `CreateFileW` syscalls on Windows)
+    /// and are re-verified with `regular` + `canonicalize` before being opened.
+    fn walk_files(&self) -> Result<Vec<WalkedFile>, String> {
         let mut result = Vec::new();
         let mut seen = 0usize;
         for root in &self.roots {
             if network(root) || !regular(root) { continue; }
             let base = match root.canonicalize() { Ok(p) if !network(&p) => p, _ => continue };
-            let mut dirs = vec![(root.clone(), 0usize)];
-            while let Some((dir, depth)) = dirs.pop() {
+            let mut dirs = vec![(root.clone(), base.clone(), 0usize)];
+            while let Some((dir, canonical_dir, depth)) = dirs.pop() {
                 for entry in fs::read_dir(&dir).map_err(|e| e.to_string())? {
                     let entry = entry.map_err(|e| e.to_string())?;
                     seen += 1;
                     if seen > MAX_FILES { return Err("directory scan limit exceeded".into()); }
-                    let p = entry.path();
-                    if !regular(&p) { continue; }
-                    let Some(canonical) = p.canonicalize().ok().filter(|x| x.starts_with(&base)) else { continue };
                     let typ = entry.file_type().map_err(|e| e.to_string())?;
-                    if typ.is_dir() && depth < 3 { dirs.push((p, depth + 1)); }
-                    else if typ.is_file() && p.extension().is_some_and(|e| e == "jsonl") { result.push((p, canonical)); }
+                    if entry_is_link(&typ) { continue; }
+                    if typ.is_dir() {
+                        if depth >= 3 { continue; }
+                        let p = entry.path();
+                        if !regular(&p) { continue; }
+                        let Some(canonical) = p.canonicalize().ok().filter(|x| x.starts_with(&base)) else { continue };
+                        dirs.push((p, canonical, depth + 1));
+                    } else if typ.is_file() {
+                        let name = entry.file_name();
+                        if !Path::new(&name).extension().is_some_and(|e| e == "jsonl") { continue; }
+                        let Ok(meta) = entry.metadata() else { continue };
+                        if !meta_is_regular(&meta) { continue; }
+                        let canonical = canonical_dir.join(&name);
+                        if !canonical.starts_with(&base) { continue; }
+                        result.push(WalkedFile { path: dir.join(&name), canonical, len: meta.len(), modified: meta.modified().ok() });
+                    }
                 }
             }
         }
@@ -171,10 +254,10 @@ impl TranscriptStore {
             return Ok(Self::sessions(seen.iter().filter_map(|s| Some((s.path.clone(), s.head.clone()?, ms(s.stamp.modified))))));
         }
         let mut found = Vec::new();
-        for path in self.files()? {
-            let Ok(v) = header(&path) else { continue };
-            let updated_ms = fs::metadata(&path).ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|t| t.as_millis() as u64).unwrap_or(0);
-            found.push((path, Arc::new(v), updated_ms));
+        for file in self.walk_files()? {
+            let Ok(v) = header(&file.path) else { continue };
+            let updated_ms = file.modified.and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |t| t.as_millis() as u64);
+            found.push((file.path, Arc::new(v), updated_ms));
         }
         Ok(Self::sessions(found))
     }
@@ -204,10 +287,11 @@ impl TranscriptStore {
     /// version and header (a kept header is reused while its file is unchanged).
     fn walked(&self, cache: &Mutex<feed::FeedCache>) -> feed::Walked {
         if let Some(recent) = feed::lock(cache).recent_walk() { return recent; }
-        let walk = Arc::new(self.walk().map(|files| files.into_iter().filter_map(|(path, canonical)| {
-            let stamp = feed::Stamp::now(&path, canonical)?;
-            let head = feed::head_of(cache, &path, &stamp);
-            Some(feed::Seen { path, stamp, head })
+        let walk = Arc::new(self.walk_files().map(|files| files.into_iter().filter_map(|file| {
+            let modified = file.modified?;
+            let stamp = feed::Stamp { canonical: file.canonical, len: file.len, modified };
+            let head = feed::head_of(cache, &file.path, &stamp);
+            Some(feed::Seen { path: file.path, stamp, head })
         }).collect()));
         feed::lock(cache).keep_walk(walk.clone());
         walk
@@ -248,20 +332,44 @@ impl TranscriptStore {
     }
     /// The session as a navigable timeline (`session_timeline`), built from the same sanitized records `read` pages.
     /// The folder comes from the session header: Pi records do not repeat it.
-    pub fn timeline(&self, id: &str) -> Result<(crate::session_timeline::Timeline, Vec<String>), String> {
+    pub fn timeline(&self, id: &str) -> Result<(Arc<crate::session_timeline::Timeline>, Vec<String>), String> {
         if !safe_id(id) { return Err("invalid session id or page size".into()); }
-        let path = self.resolve(id)?;
-        let cwd = header(&path).ok().and_then(|v| v["cwd"].as_str().map(str::to_owned));
-        let (text, warnings) = self.sanitized_file(&path)?;
-        Ok((crate::session_timeline::Timeline::parse(crate::session_timeline::Format::Pi, &text, cwd.as_deref()), warnings))
+        let (path, canonical) = self.resolve_confined(id)?;
+        let file = fs::File::open(&path).map_err(|e| e.to_string())?;
+        let meta = file.metadata().map_err(|e| e.to_string())?;
+        if meta.len() > MAX_BYTES { return Err(READ_LIMIT_ERROR.into()); }
+        let version = PiTimelineVersion { canonical: canonical.clone(), len: meta.len(), modified: meta.modified().ok() };
+        if version.modified.is_some() {
+            let mut cache = PI_TIMELINE_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(hit) = cache.get(&version) { return Ok(hit); }
+        }
+        let path_lock = pi_timeline_single_flight(&canonical);
+        let _flight_guard = path_lock.lock().unwrap_or_else(|p| p.into_inner());
+        if version.modified.is_some() {
+            let mut cache = PI_TIMELINE_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(hit) = cache.get(&version) { return Ok(hit); }
+        }
+        let (text, warnings, cwd) = self.sanitized_open_file(&file)?;
+        let timeline = Arc::new(crate::session_timeline::Timeline::parse(crate::session_timeline::Format::Pi, &text, cwd.as_deref()));
+        let unchanged = version.modified.is_some()
+            && file.metadata().ok().map(|m| (m.len(), m.modified().ok())) == Some((version.len, version.modified));
+        if unchanged {
+            PI_TIMELINE_CACHE.lock().unwrap_or_else(|p| p.into_inner()).insert(version, timeline.clone(), warnings.clone());
+        }
+        Ok((timeline, warnings))
     }
-    /// The one session file `id` names (the full id or the short tag World prints).
-    fn resolve(&self, id: &str) -> Result<PathBuf, String> {
-        let headers = self.files()?.into_iter().filter_map(|path| {
-            let id = header(&path).ok()?["id"].as_str()?.to_owned();
-            Some((id, path))
+    /// The one session file `id` names (the full id or the short tag World prints), with its confined canonical path.
+    fn resolve_confined(&self, id: &str) -> Result<(PathBuf, PathBuf), String> {
+        let headers = self.walk_files()?.into_iter().filter_map(|file| {
+            let id = header(&file.path).ok()?["id"].as_str()?.to_owned();
+            Some((id, file.path))
         });
-        resolve_session(headers, id)
+        let path = resolve_session(headers, id)?;
+        let canonical = feed::still_confined(&self.roots, &path).ok_or_else(|| "session not found".to_owned())?;
+        Ok((path, canonical))
+    }
+    fn resolve(&self, id: &str) -> Result<PathBuf, String> {
+        Ok(self.resolve_confined(id)?.0)
     }
     /// The whole session as sanitized JSONL, one filtered record per line.
     fn sanitized(&self, id: &str) -> Result<(String, Vec<String>), String> {
@@ -271,11 +379,17 @@ impl TranscriptStore {
     fn sanitized_file(&self, path: &Path) -> Result<(String, Vec<String>), String> {
         let file = fs::File::open(path).map_err(|e| e.to_string())?;
         if file.metadata().map_err(|e| e.to_string())?.len() > MAX_BYTES { return Err(READ_LIMIT_ERROR.into()); }
+        let (text, warnings, _) = self.sanitized_open_file(&file)?;
+        Ok((text, warnings))
+    }
+    fn sanitized_open_file(&self, file: &fs::File) -> Result<(String, Vec<String>, Option<String>), String> {
         let mut reader = BufReader::new(file.take(MAX_BYTES + 1));
         let mut line = Vec::new();
         let mut text = String::new();
         let mut warnings = Vec::new();
         let mut sensitive_calls = HashSet::new();
+        let mut cwd = None;
+        let mut first = true;
         loop {
             line.clear();
             if reader.read_until(b'\n', &mut line).map_err(|e| e.to_string())? == 0 { break; }
@@ -283,6 +397,12 @@ impl TranscriptStore {
             #[cfg(test)]
             self.parsed_records.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let v: Value = serde_json::from_slice(&line).map_err(|_| "malformed JSONL record")?;
+            if first {
+                first = false;
+                if line.len() <= 65537 && v["type"] == "session" && v["id"].as_str().is_some_and(safe_id) {
+                    cwd = v["cwd"].as_str().map(str::to_owned);
+                }
+            }
             if v["type"] == "session" { continue; }
             let msg = &v["message"];
             let mut item = Map::new();
@@ -293,7 +413,7 @@ impl TranscriptStore {
                 } else {
                     if let Some(blocks) = msg["content"].as_array() {
                         for b in blocks {
-                            if b["type"] == "toolCall" && sensitive(&b["arguments"].to_string()) {
+                            if b["type"] == "toolCall" && sensitive_value(&b["arguments"]) {
                                 if let Some(id) = b["id"].as_str() { sensitive_calls.insert(id.to_owned()); }
                             }
                         }
@@ -310,13 +430,38 @@ impl TranscriptStore {
             text.push_str(&Value::Object(item).to_string());
             text.push('\n');
         }
-        Ok((text, warnings))
+        Ok((text, warnings, cwd))
     }
 }
 /// Best-effort sensitive tool-argument heuristic, not an access-control check.
 pub fn sensitive(s: &str) -> bool {
-    let s = s.to_ascii_lowercase();
-    [".env", "credentials", "id_rsa", "private_key", ".npmrc", ".netrc"].iter().any(|p| s.contains(p))
+    let bytes = s.as_bytes();
+    if bytes.len() < 4 { return false; }
+    const PATTERNS: [&[u8]; 6] = [b".env", b"credentials", b"id_rsa", b"private_key", b".npmrc", b".netrc"];
+    PATTERNS.iter().any(|p| bytes.len() >= p.len() && bytes.windows(p.len()).any(|w| w.eq_ignore_ascii_case(p)))
+}
+/// Zero-allocation equivalent of `sensitive(&v.to_string())` for parsed JSON values.
+pub(crate) fn sensitive_value(v: &Value) -> bool {
+    match v {
+        Value::String(s) => sensitive(s),
+        Value::Array(items) => items.iter().any(sensitive_value),
+        Value::Object(map) => map.iter().any(|(k, val)| sensitive(k) || sensitive_value(val)),
+        _ => false,
+    }
+}
+fn is_stripped_message_key(k: &str) -> bool {
+    k.eq_ignore_ascii_case("signature")
+        || k.eq_ignore_ascii_case("thinkingsignature")
+        || k.eq_ignore_ascii_case("provider")
+        || k.eq_ignore_ascii_case("model")
+        || k.eq_ignore_ascii_case("usage")
+        || k.eq_ignore_ascii_case("headers")
+        || k.eq_ignore_ascii_case("authorization")
+        || k.eq_ignore_ascii_case("api_key")
+        || k.eq_ignore_ascii_case("token")
+}
+pub(crate) fn is_stripped_content_key(k: &str) -> bool {
+    k.eq_ignore_ascii_case("signature") || k.eq_ignore_ascii_case("thinkingsignature")
 }
 // Message transport fields and content-block replay metadata are not tool payloads.
 fn sanitize_message(v: &Value) -> Value {
@@ -325,7 +470,7 @@ fn sanitize_message(v: &Value) -> Value {
     if let Some(role @ ("system" | "developer")) = m.get("role").and_then(Value::as_str) {
         return serde_json::json!({"role": role, "content": "[system prompt omitted]"});
     }
-    Value::Object(m.iter().filter(|(k, _)| !matches!(k.to_ascii_lowercase().as_str(), "signature" | "thinkingsignature" | "provider" | "model" | "usage" | "headers" | "authorization" | "api_key" | "token"))
+    Value::Object(m.iter().filter(|(k, _)| !is_stripped_message_key(k))
         .map(|(k, v)| (k.clone(), if k == "content" { sanitize_content(v) } else { sanitize_field(k, v) })).collect())
 }
 /// Filter parsed content blocks; tool payload containers remain ordinary data.
@@ -334,14 +479,13 @@ pub fn sanitize_content(v: &Value) -> Value {
     Value::Array(blocks.iter().map(|block| {
         let Some(m) = block.as_object() else { return sanitize(block); };
         if m.get("type").and_then(Value::as_str) == Some("image") { return Value::String("[image omitted]".into()); }
-        Value::Object(m.iter().filter(|(k, _)| !matches!(k.to_ascii_lowercase().as_str(), "signature" | "thinkingsignature"))
+        Value::Object(m.iter().filter(|(k, _)| !is_stripped_content_key(k))
             .map(|(k, v)| (k.clone(), sanitize_field(k, v))).collect())
     }).collect())
 }
 // Ask the shared filter whether this key masks a value, without filtering serialized JSON.
 pub fn sanitize_field(key: &str, value: &Value) -> Value {
-    const PROBE: &str = "transcriptvalue";
-    if !crate::assistant::redact(&format!("{key}: {PROBE}")).contains(PROBE) {
+    if crate::assistant::field_key_is_sensitive(key) {
         mask_text_leaves(value)
     } else {
         sanitize(value)

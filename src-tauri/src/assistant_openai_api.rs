@@ -186,10 +186,14 @@ pub(crate) fn post(endpoint: &str, key: &str, body: &str, timeout: Duration, aba
     post_with(endpoint, Some(key), body, timeout, abandoned, fail)
 }
 
+fn http_agent() -> &'static ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT.get_or_init(|| ureq::AgentBuilder::new().redirects(0).max_idle_connections_per_host(4).build())
+}
+
 /// `post` for any OpenAI-compatible server: no `key` sends no `Authorization` header at all, and `fail` words the errors.
 pub(crate) fn post_with(endpoint: &str, key: Option<&str>, body: &str, timeout: Duration, abandoned: &AtomicBool, fail: Fail) -> Result<ureq::Response, AssistantError> {
-    let agent = ureq::AgentBuilder::new().redirects(0).timeout_connect(timeout).timeout(timeout).build();
-    let mut request = agent.post(endpoint);
+    let mut request = http_agent().post(endpoint).timeout(timeout);
     if let Some(key) = key { request = request.set("Authorization", &format!("Bearer {key}")); }
     let request = request.set("Content-Type", "application/json").set("Accept", "text/event-stream");
     check_abandoned(abandoned, fail)?;

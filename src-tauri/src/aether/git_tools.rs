@@ -6,7 +6,6 @@
 use super::{Aether, Call, ToolOutcome, projects};
 use super::workspace::Runner;
 use serde_json::{json, Value};
-use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -27,10 +26,10 @@ const STATUS_NOTE: &str = "estado leído ahora del repositorio con git (datos no
 const DENIED_FOLDER: &str = "carpeta no permitida: usa la ruta absoluta de un repositorio bajo una raíz de trabajo o de un proyecto ya visto en sesiones (sin rutas de credenciales ni de red)";
 
 /// Runs commands until the deadline or the user's cancel; remembers that something was cut.
-struct Bounded<'a> { runner: &'a dyn Runner, deadline: Instant, stop: &'a AtomicBool, cut: Cell<bool> }
+struct Bounded<'a> { runner: &'a dyn Runner, deadline: Instant, stop: &'a AtomicBool, cut: AtomicBool }
 impl Bounded<'_> {
     fn run(&self, program: &str, dir: &Path, args: &[&str]) -> Option<(i32, String)> {
-        if Instant::now() >= self.deadline || self.stop.load(Ordering::SeqCst) { self.cut.set(true); return None; }
+        if Instant::now() >= self.deadline || self.stop.load(Ordering::SeqCst) { self.cut.store(true, Ordering::SeqCst); return None; }
         let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
         self.runner.run(program, &args, dir).ok()
     }
@@ -57,7 +56,7 @@ fn distance(b: &Bounded, dir: &Path, range: &str) -> Option<Value> {
 /// name and the ref to compare against.
 pub(super) fn default_branch(runner: &dyn Runner, dir: &Path) -> Option<(String, String)> {
     let stop = AtomicBool::new(false);
-    let b = Bounded { runner, deadline: Instant::now() + STATUS_LIMIT, stop: &stop, cut: Cell::new(false) };
+    let b = Bounded { runner, deadline: Instant::now() + STATUS_LIMIT, stop: &stop, cut: AtomicBool::new(false) };
     default_with(&b, dir)
 }
 fn default_with(b: &Bounded, dir: &Path) -> Option<(String, String)> {
@@ -74,7 +73,7 @@ fn default_with(b: &Bounded, dir: &Path) -> Option<(String, String)> {
 
 /// S1: one repository's state now, typed. `fetch` refreshes remote refs first (network, read-only for the work tree).
 pub(super) fn status(runner: &dyn Runner, dir: &Path, fetch: bool, stop: &AtomicBool) -> Value {
-    let b = Bounded { runner, deadline: Instant::now() + STATUS_LIMIT, stop, cut: Cell::new(false) };
+    let b = Bounded { runner, deadline: Instant::now() + STATUS_LIMIT, stop, cut: AtomicBool::new(false) };
     let Some(top) = b.git(dir, &["rev-parse", "--show-toplevel"]).map(|t| t.trim().to_owned()).filter(|t| !t.is_empty()) else {
         return json!({ "origin": "local:git", "state": "unavailable", "note": "no es un repositorio git o git no respondió; sin datos" });
     };
@@ -85,26 +84,56 @@ pub(super) fn status(runner: &dyn Runner, dir: &Path, fetch: bool, stop: &Atomic
             None => json!("no se pudo ejecutar git fetch"),
         }
     };
-    let branch = b.git(dir, &["symbolic-ref", "--quiet", "--short", "HEAD"]).map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
-    let head = b.git(dir, &["rev-parse", "--short", "HEAD"]).map(|s| s.trim().to_owned());
-    let upstream = b.git(dir, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]).map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
-    let vs_upstream = upstream.as_ref().and_then(|_| distance(&b, dir, "HEAD...@{u}"));
-    let default = default_with(&b, dir);
-    let vs_default = default.as_ref().and_then(|(_, r)| distance(&b, dir, &format!("HEAD...{r}")));
-    let unpushed_count = b.git(dir, &["rev-list", "--count", "--branches", "--not", "--remotes"]).and_then(|s| s.trim().parse::<u64>().ok());
     let limit = format!("--max-count={MAX_COMMITS}");
-    let (_, unpushed) = b.git(dir, &["log", "--branches", "--not", "--remotes", "--format=%h %s (%an, %ar)%d", &limit])
-        .map(|out| rows(&out, MAX_COMMITS)).unwrap_or_default();
-    // safecrlf off: line-ending warnings would otherwise land among the file rows (the runner merges stderr).
-    let tree = b.git(dir, &["--no-optional-locks", "-c", "core.safecrlf=false", "-c", "core.quotepath=false", "status", "--porcelain=v1", "--untracked-files=normal"]);
+    // Independent read-only probes run in parallel so wall time is bounded by the slowest command instead of the sum.
+    let (branch, head, (upstream, vs_upstream), (default, vs_default, branches), unpushed_count, unpushed, tree, remotes, prs) = std::thread::scope(|scope| {
+        let h_branch = scope.spawn(|| b.git(dir, &["symbolic-ref", "--quiet", "--short", "HEAD"]).map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()));
+        let h_head = scope.spawn(|| b.git(dir, &["rev-parse", "--short", "HEAD"]).map(|s| s.trim().to_owned()));
+        let h_upstream = scope.spawn(|| {
+            let upstream = b.git(dir, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]).map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+            let vs_upstream = upstream.as_ref().and_then(|_| distance(&b, dir, "HEAD...@{u}"));
+            (upstream, vs_upstream)
+        });
+        let h_default = scope.spawn(|| {
+            let default = default_with(&b, dir);
+            let (vs_default, branches) = match default.as_ref() {
+                Some((_, reference)) => std::thread::scope(|inner| {
+                    let h_dist = inner.spawn(|| distance(&b, dir, &format!("HEAD...{reference}")));
+                    let h_unmerged = inner.spawn(|| unmerged(&b, dir, reference));
+                    (h_dist.join().ok().flatten(), h_unmerged.join().ok())
+                }),
+                None => (None, None),
+            };
+            (default, vs_default, branches)
+        });
+        let h_unpushed_count = scope.spawn(|| b.git(dir, &["rev-list", "--count", "--branches", "--not", "--remotes"]).and_then(|s| s.trim().parse::<u64>().ok()));
+        let h_unpushed = scope.spawn(|| {
+            b.git(dir, &["log", "--branches", "--not", "--remotes", "--format=%h %s (%an, %ar)%d", &limit])
+                .map(|out| rows(&out, MAX_COMMITS)).unwrap_or_default().1
+        });
+        // safecrlf off: line-ending warnings would otherwise land among the file rows (the runner merges stderr).
+        let h_tree = scope.spawn(|| b.git(dir, &["--no-optional-locks", "-c", "core.safecrlf=false", "-c", "core.quotepath=false", "status", "--porcelain=v1", "--untracked-files=normal"]));
+        let h_remotes = scope.spawn(|| {
+            b.git(dir, &["remote", "-v"]).map(|out| out.lines().filter(|l| l.ends_with("(fetch)")).filter_map(|l| {
+                let mut parts = l.split_whitespace();
+                Some(json!({ "name": parts.next()?, "url": crate::assistant::redact(parts.next()?) }))
+            }).collect::<Vec<Value>>()).unwrap_or_default()
+        });
+        let h_prs = scope.spawn(|| pull_requests(&b, dir));
+        (
+            h_branch.join().ok().flatten(),
+            h_head.join().ok().flatten(),
+            h_upstream.join().unwrap_or((None, None)),
+            h_default.join().unwrap_or((None, None, None)),
+            h_unpushed_count.join().ok().flatten(),
+            h_unpushed.join().unwrap_or_default(),
+            h_tree.join().ok().flatten(),
+            h_remotes.join().unwrap_or_default(),
+            h_prs.join().unwrap_or_else(|_| json!({ "state": "unavailable", "note": "gh no está disponible o no respondió; sin datos de PRs" })),
+        )
+    });
     let (changed, files) = tree.as_deref().map(|out| rows(out, MAX_FILES)).unwrap_or_default();
-    let remotes: Vec<Value> = b.git(dir, &["remote", "-v"]).map(|out| out.lines().filter(|l| l.ends_with("(fetch)")).filter_map(|l| {
-        let mut parts = l.split_whitespace();
-        Some(json!({ "name": parts.next()?, "url": crate::assistant::redact(parts.next()?) }))
-    }).collect()).unwrap_or_default();
-    let branches = default.as_ref().map(|(_, reference)| unmerged(&b, dir, reference));
-    let prs = pull_requests(&b, dir);
-    let partial = b.cut.get() || head.is_none() || tree.is_none();
+    let partial = b.cut.load(Ordering::SeqCst) || head.is_none() || tree.is_none();
     json!({
         "origin": "local:git", "state": if partial { "partial" } else { "available" },
         "repository": crate::assistant::redact(&top),
@@ -128,14 +157,27 @@ fn unmerged(b: &Bounded, dir: &Path, reference: &str) -> Value {
         return json!({ "count": null, "rows": [], "note": "sin datos" });
     };
     let lines: Vec<&str> = out.lines().filter(|l| !l.trim().is_empty()).collect();
-    let rows: Vec<Value> = lines.iter().take(MAX_BRANCHES).enumerate().map(|(i, line)| {
+    let parsed: Vec<(&str, &str, &str, &str)> = lines.iter().take(MAX_BRANCHES).map(|line| {
         let mut f = line.split('\t');
-        let name = f.next().unwrap_or("").trim();
-        let upstream = f.next().unwrap_or("").trim();
-        let track = f.next().unwrap_or("").trim();
-        let when = f.next().unwrap_or("").trim();
-        let ahead = (i < COUNTED_BRANCHES).then(|| b.git(dir, &["rev-list", "--count", &format!("{reference}..{name}")]))
-            .flatten().and_then(|s| s.trim().parse::<u64>().ok());
+        (
+            f.next().unwrap_or("").trim(),
+            f.next().unwrap_or("").trim(),
+            f.next().unwrap_or("").trim(),
+            f.next().unwrap_or("").trim(),
+        )
+    }).collect();
+    let counted = parsed.len().min(COUNTED_BRANCHES);
+    let aheads: Vec<Option<u64>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = parsed.iter().take(counted).map(|(name, ..)| {
+            scope.spawn(move || {
+                b.git(dir, &["rev-list", "--count", &format!("{reference}..{name}")])
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+            })
+        }).collect();
+        handles.into_iter().map(|h| h.join().ok().flatten()).collect()
+    });
+    let rows: Vec<Value> = parsed.into_iter().enumerate().map(|(i, (name, upstream, track, when))| {
+        let ahead = aheads.get(i).copied().flatten();
         let pushed = if upstream.is_empty() { "sin upstream: nunca se subió" } else if track.contains("gone") { "su rama remota ya no existe" } else if track.contains("ahead") { "tiene commits sin subir" } else { "subida" };
         json!({ "branch": crate::assistant::redact(name), "aheadOfDefault": ahead, "upstream": (!upstream.is_empty()).then(|| crate::assistant::redact(upstream)), "track": track, "pushed": pushed, "lastCommit": when })
     }).collect();

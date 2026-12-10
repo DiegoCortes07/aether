@@ -161,3 +161,4 @@ fn latency_cancel_errors_and_local_rejection_keep_existing_effects() {
 }
 
 mod grounded_followups;
+mod mind_latency_bench;

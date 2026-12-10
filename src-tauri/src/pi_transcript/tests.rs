@@ -468,3 +468,70 @@ fn an_exact_id_wins_over_a_longer_id_that_ends_with_it() {
     let store = TranscriptStore::new(vec![root]);
     assert!(store.read("abcdef12", None, 100).unwrap().content.contains("exact"));
 }
+
+#[test]
+fn fast_walk_lists_rewritten_headers_and_rejects_junctions() {
+    let (root, path) = fixture();
+    std::fs::write(&path, "{\"type\":\"session\",\"id\":\"hdr-v1\",\"name\":\"First\"}\n").unwrap();
+    let store = TranscriptStore::new(vec![root.clone()]);
+    let s1 = store.list().unwrap();
+    assert_eq!(s1.len(), 1);
+    assert_eq!(s1[0].id, "hdr-v1");
+    assert_eq!(s1[0].label.as_deref(), Some("First"));
+
+    // Modify header: different length / mtime invalidates global header cache immediately.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(&path, "{\"type\":\"session\",\"id\":\"hdr-v2\",\"name\":\"SecondUpdated\"}\n").unwrap();
+    let s2 = store.list().unwrap();
+    assert_eq!(s2.len(), 1);
+    assert_eq!(s2[0].id, "hdr-v2");
+    assert_eq!(s2[0].label.as_deref(), Some("SecondUpdated"));
+
+    #[cfg(windows)]
+    {
+        let outside = std::env::temp_dir().join(format!("aether-pi-outside-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("escaped.jsonl"), "{\"type\":\"session\",\"id\":\"escaped-id\"}\n").unwrap();
+        let junction = root.join("linked-out");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J", &junction.to_string_lossy(), &outside.to_string_lossy()])
+            .status().unwrap();
+        assert!(status.success(), "mklink /J should succeed without elevation");
+        let listed = store.list().unwrap();
+        assert!(listed.iter().all(|s| s.id != "escaped-id"), "junction dir must never be listed");
+        assert!(store.read("escaped-id", None, 100).is_err(), "junction dir must never be read");
+        let _ = std::fs::remove_dir(&junction);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn pi_timeline_cache_coalesces_parallel_reads_and_invalidates_on_append() {
+    let (root, _) = fixture();
+    session_file(&root, "pi-cache-alpha", "alpha message");
+    session_file(&root, "pi-cache-beta", "beta message");
+    let store = Arc::new(TranscriptStore::new(vec![root.clone()]));
+    let (a1, a2, b1, b2) = std::thread::scope(|s| {
+        let h1 = s.spawn(|| store.timeline("pi-cache-alpha").unwrap().0);
+        let h2 = s.spawn(|| store.timeline("pi-cache-alpha").unwrap().0);
+        let h3 = s.spawn(|| store.timeline("pi-cache-beta").unwrap().0);
+        let h4 = s.spawn(|| store.timeline("pi-cache-beta").unwrap().0);
+        (h1.join().unwrap(), h2.join().unwrap(), h3.join().unwrap(), h4.join().unwrap())
+    });
+    assert!(Arc::ptr_eq(&a1, &a2), "parallel reads of alpha must share one parsed Timeline");
+    assert!(Arc::ptr_eq(&b1, &b2), "parallel reads of beta must share one parsed Timeline");
+    let parsed_before = store.parsed_records.load(std::sync::atomic::Ordering::Relaxed);
+    let a3 = store.timeline("pi-cache-alpha").unwrap().0;
+    assert!(Arc::ptr_eq(&a1, &a3), "alpha must remain cached after reading beta");
+    assert_eq!(store.parsed_records.load(std::sync::atomic::Ordering::Relaxed), parsed_before, "cache hit parses 0 records");
+
+    // Appending a line invalidates the cache immediately.
+    let mut f = std::fs::OpenOptions::new().append(true).open(root.join("pi-cache-alpha.jsonl")).unwrap();
+    writeln!(f, "{}", serde_json::json!({"type":"message","id":"m2","message":{"role":"user","content":"appended message"}})).unwrap();
+    drop(f);
+    let a4 = store.timeline("pi-cache-alpha").unwrap().0;
+    assert!(!Arc::ptr_eq(&a1, &a4), "appended file must produce a new Timeline");
+    assert_eq!(a4.page(&crate::session_timeline::Request::default())["entries"].as_u64(), Some(2));
+    let _ = std::fs::remove_dir_all(&root);
+}

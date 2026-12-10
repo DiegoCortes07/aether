@@ -27,8 +27,8 @@ use std::time::{Duration, Instant};
 /// Helper-mode flag of `aether-tui`.
 pub const FLAG: &str = "--mcp-bridge";
 
-/// Accept deadline of the engine side: the longest `stop` waits to be noticed.
-const POLL: Duration = Duration::from_millis(250);
+/// Accept deadline of the engine side: bounded so an idle read notices `stop` quickly even without `wake`.
+const POLL: Duration = Duration::from_millis(50);
 /// Pause after a failed accept, so a persistent error cannot become a busy loop.
 const PACE: Duration = Duration::from_millis(10);
 const RESET_ATTEMPTS: u32 = 3;
@@ -113,7 +113,7 @@ impl Write for Patient {
 
 /// Binds `label` now (a bind error is the caller's) and serves the bridge on a thread until `stop` is set. One
 /// connection at a time; a connection that fails authentication is dropped without touching `host`. The label is
-/// released when the thread ends, within about one accept deadline of `stop`.
+/// released when the thread ends (immediately when [`wake`] follows setting `stop`).
 pub(crate) fn serve(label: &str, token: &str, host: Arc<dyn ToolHost + Send + Sync>, stop: Arc<AtomicBool>) -> io::Result<std::thread::JoinHandle<()>> {
     if token.is_empty() { return Err(io::Error::new(io::ErrorKind::InvalidInput, "the bridge needs a token")); }
     let mut endpoint = ipc::bind(label, None)?;
@@ -122,17 +122,24 @@ pub(crate) fn serve(label: &str, token: &str, host: Arc<dyn ToolHost + Send + Sy
         while !stop.load(Ordering::SeqCst) {
             match endpoint.accept(POLL) {
                 Ok(stream) => {
+                    if stop.load(Ordering::SeqCst) { break; }
                     converse(stream, &token, &*host, &stop);
-                    if reset(&mut endpoint).is_err() { break; }
+                    if stop.load(Ordering::SeqCst) || reset(&mut endpoint).is_err() { break; }
                 }
                 Err(e) if e.kind() == io::ErrorKind::TimedOut => {}
                 Err(_) => {
-                    if reset(&mut endpoint).is_err() { break; }
+                    if stop.load(Ordering::SeqCst) || reset(&mut endpoint).is_err() { break; }
                     std::thread::sleep(PACE);
                 }
             }
         }
     })
+}
+
+/// Wakes a bridge thread blocked in `accept(POLL)` after `stop` has been set so `join()` does not wait out `POLL`.
+/// Best-effort: if the server already exited or is unwinding a connection, the short connect returns harmlessly.
+pub(crate) fn wake(label: &str) {
+    let _ = IpcStream::connect(label, Duration::from_millis(10));
 }
 
 fn reset(endpoint: &mut LocalIpcEndpoint) -> io::Result<()> {

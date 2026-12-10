@@ -1,11 +1,11 @@
 //! Read-only, bounded access to retained Claude Code, Codex and Antigravity JSONL transcripts.
 //! Pi keeps its own reader (`pi_transcript`). Callers select a session by source, id and, for a
 //! Claude subagent, its actor id; they never pass filesystem paths, and none are returned.
-use crate::pi_transcript::{network, regular, resolve_session, safe_id, sanitize, sanitize_content, sensitive};
+use crate::pi_transcript::{entry_is_link, is_stripped_content_key, meta_is_regular, modified_ms, network, regular, resolve_session, safe_id, sanitize, sanitize_content, sanitize_field, sensitive_value};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use crate::session_timeline::{Format, Timeline};
-use std::{collections::HashSet, fs, io::{BufRead, BufReader, Read, Seek, SeekFrom}, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::UNIX_EPOCH};
+use std::{collections::{HashMap, HashSet}, fs, io::{BufRead, BufReader, Read, Seek, SeekFrom}, path::{Path, PathBuf}, sync::{Arc, LazyLock, Mutex, Weak}, time::{SystemTime, UNIX_EPOCH}};
 
 mod feed;
 #[cfg(test)]
@@ -125,18 +125,31 @@ fn unavailable(source: NativeSource, why: &str) -> Value {
 }
 
 /// Bounded directory walk: counts every entry, keeps only plain local entries inside `base`.
+/// Directories are always verified with `regular` + `canonicalize` confinement; plain files inside a confined
+/// regular directory avoid extra `CreateFileW` / `canonicalize` syscalls during listing and carry their `DirEntry`
+/// modification time directly (every file opened by `open()` is still verified via `still_confined`).
 struct Walk { base: PathBuf, seen: usize, limited: bool }
+struct WalkItem { path: PathBuf, is_dir: bool, updated_ms: u64 }
 impl Walk {
-    fn entries(&mut self, dir: &Path) -> Vec<(PathBuf, bool)> {
+    fn entries(&mut self, dir: &Path) -> Vec<WalkItem> {
         let mut out = Vec::new();
         let Ok(read) = fs::read_dir(dir) else { return out };
         for entry in read.flatten() {
             self.seen += 1;
             if self.seen > MAX_FILES { self.limited = true; break; }
-            let p = entry.path();
-            if !regular(&p) || !p.canonicalize().is_ok_and(|c| c.starts_with(&self.base)) { continue; }
             let Ok(kind) = entry.file_type() else { continue };
-            if kind.is_dir() || kind.is_file() { out.push((p, kind.is_dir())); }
+            if entry_is_link(&kind) { continue; }
+            if kind.is_dir() {
+                let p = entry.path();
+                if !regular(&p) || !p.canonicalize().is_ok_and(|c| c.starts_with(&self.base)) { continue; }
+                out.push(WalkItem { path: p, is_dir: true, updated_ms: 0 });
+            } else if kind.is_file() {
+                let name = entry.file_name();
+                if !name.to_str().is_some_and(|s| s.ends_with(".jsonl")) { continue; }
+                let Ok(meta) = entry.metadata() else { continue };
+                if !meta_is_regular(&meta) { continue; }
+                out.push(WalkItem { path: dir.join(name), is_dir: false, updated_ms: modified_ms(&meta) });
+            }
         }
         out
     }
@@ -151,11 +164,8 @@ fn rollout_uuid(stem: &str) -> Option<&str> {
     let shape = id.bytes().enumerate().all(|(i, b)| if matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() });
     shape.then_some(id)
 }
-fn modified(p: &Path) -> u64 {
-    fs::metadata(p).ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as u64)
-}
-fn entry(id: &str, actor: Option<&str>, path: PathBuf) -> Option<Entry> {
-    (safe_id(id) && actor.is_none_or(safe_id)).then(|| Entry { id: id.into(), actor: actor.map(str::to_owned), updated_ms: modified(&path), path, project: None })
+fn entry_with_ms(id: &str, actor: Option<&str>, path: PathBuf, updated_ms: u64) -> Option<Entry> {
+    (safe_id(id) && actor.is_none_or(safe_id)).then(|| Entry { id: id.into(), actor: actor.map(str::to_owned), updated_ms, path, project: None })
 }
 
 /// One walk of a source's tree: its entries and whether it stopped at `MAX_FILES`.
@@ -183,7 +193,7 @@ impl NativeTranscriptStore {
     /// name in each project folder instead of walking every transcript (`scan`: about 0.8 s over a busy profile, paid on
     /// every read; odd/tasks/aether-haiku-latency-live-detection.md S6). The same confinement as the walk: a plain local
     /// file inside the root. `None` (the walk decides, as before) for a sub-agent, a short id, no match or two.
-    fn claude_main_file(&self, source: NativeSource, session_id: &str, actor_id: Option<&str>) -> Option<PathBuf> {
+    fn claude_main_file(&self, source: NativeSource, session_id: &str, actor_id: Option<&str>) -> Option<(PathBuf, PathBuf)> {
         if source != NativeSource::Claude || actor_id.is_some() || !safe_id(session_id) { return None; }
         let name = format!("{session_id}.jsonl");
         let mut found = Vec::new();
@@ -193,8 +203,15 @@ impl NativeTranscriptStore {
             if network(&base) { continue; }
             let Ok(projects) = fs::read_dir(root) else { continue };
             for project in projects.flatten() {
-                let candidate = project.path().join(&name);
-                if candidate.is_file() && regular(&candidate) && candidate.canonicalize().is_ok_and(|c| c.starts_with(&base)) { found.push(candidate); }
+                let Ok(ft) = project.file_type() else { continue };
+                if entry_is_link(&ft) || !ft.is_dir() { continue; }
+                let proj_path = project.path();
+                let candidate = proj_path.join(&name);
+                let Ok(meta) = fs::symlink_metadata(&candidate) else { continue };
+                if !meta.is_file() || !meta_is_regular(&meta) || !regular(&proj_path) { continue; }
+                if let Some(canonical) = candidate.canonicalize().ok().filter(|c| c.starts_with(&base)) {
+                    found.push((candidate, canonical));
+                }
                 if found.len() > 1 { return None; }
             }
         }
@@ -212,40 +229,54 @@ impl NativeTranscriptStore {
             let mut walk = Walk { base, seen: 0, limited: false };
             match source {
                 // projects/<project>/<session>.jsonl and projects/<project>/<session>/subagents/agent-<actor>.jsonl
-                NativeSource::Claude => for (project, dir) in walk.entries(root) {
-                    if !dir { continue; }
+                NativeSource::Claude => for item in walk.entries(root) {
+                    if !item.is_dir { continue; }
+                    let project = item.path;
                     let (first, name) = (entries.len(), project.file_name().and_then(|s| s.to_str()).map(str::to_owned));
-                    for (p, dir) in walk.entries(&project) {
-                        if !dir { if let Some(id) = stem(&p) { entries.extend(entry(id, None, p.clone())); } continue; }
+                    for child_item in walk.entries(&project) {
+                        if !child_item.is_dir {
+                            if let Some(id) = stem(&child_item.path) {
+                                entries.extend(entry_with_ms(id, None, child_item.path.clone(), child_item.updated_ms));
+                            }
+                            continue;
+                        }
+                        let p = child_item.path;
                         let Some(session) = p.file_name().and_then(|s| s.to_str()).map(str::to_owned) else { continue };
                         let subagents = p.join("subagents");
-                        if !subagents.is_dir() || !regular(&subagents) { continue; }
-                        for (child, dir) in walk.entries(&subagents) {
-                            let actor = stem(&child).and_then(|s| s.strip_prefix("agent-")).map(str::to_owned);
-                            if let (false, Some(actor)) = (dir, actor) { entries.extend(entry(&session, Some(&actor), child.clone())); }
+                        if !subagents.is_dir() || !regular(&subagents) || !subagents.canonicalize().is_ok_and(|c| c.starts_with(&walk.base)) { continue; }
+                        for sub_item in walk.entries(&subagents) {
+                            let actor = stem(&sub_item.path).and_then(|s| s.strip_prefix("agent-")).map(str::to_owned);
+                            if let (false, Some(actor)) = (sub_item.is_dir, actor) {
+                                entries.extend(entry_with_ms(&session, Some(&actor), sub_item.path.clone(), sub_item.updated_ms));
+                            }
                         }
                     }
                     for found in &mut entries[first..] { found.project = name.clone(); }
                 },
                 // sessions/<year>/<month>/<day>/rollout-<timestamp>-<uuid>.jsonl
-                NativeSource::Codex => for (y, d1) in walk.entries(root) {
-                    if !d1 { continue; }
-                    for (m, d2) in walk.entries(&y) {
-                        if !d2 { continue; }
-                        for (d, d3) in walk.entries(&m) {
-                            if !d3 { continue; }
-                            for (p, dir) in walk.entries(&d) {
-                                if let (false, Some(id)) = (dir, stem(&p).and_then(rollout_uuid)) { entries.extend(entry(id, None, p.clone())); }
+                NativeSource::Codex => for y in walk.entries(root) {
+                    if !y.is_dir { continue; }
+                    for m in walk.entries(&y.path) {
+                        if !m.is_dir { continue; }
+                        for d in walk.entries(&m.path) {
+                            if !d.is_dir { continue; }
+                            for f in walk.entries(&d.path) {
+                                if let (false, Some(id)) = (f.is_dir, stem(&f.path).and_then(rollout_uuid)) {
+                                    entries.extend(entry_with_ms(id, None, f.path.clone(), f.updated_ms));
+                                }
                             }
                         }
                     }
                 },
                 // brain/<conversation>/.system_generated/logs/transcript.jsonl
-                NativeSource::Agy => for (conversation, dir) in walk.entries(root) {
-                    if !dir { continue; }
-                    let p = conversation.join(".system_generated").join("logs").join("transcript.jsonl");
+                NativeSource::Agy => for conv in walk.entries(root) {
+                    if !conv.is_dir { continue; }
+                    let p = conv.path.join(".system_generated").join("logs").join("transcript.jsonl");
                     let local = p.ancestors().take(3).all(regular) && p.is_file() && p.canonicalize().is_ok_and(|c| c.starts_with(&walk.base));
-                    if let (true, Some(id)) = (local, conversation.file_name().and_then(|s| s.to_str())) { entries.extend(entry(id, None, p.clone())); }
+                    if let (true, Some(id)) = (local, conv.path.file_name().and_then(|s| s.to_str())) {
+                        let updated_ms = fs::metadata(&p).ok().map_or(0, |m| modified_ms(&m));
+                        entries.extend(entry_with_ms(id, None, p, updated_ms));
+                    }
                 },
             }
             *limited |= walk.limited;
@@ -372,23 +403,28 @@ impl NativeTranscriptStore {
         if let Some((path, canonical)) = self.walked_path(source, session_id, actor_id) {
             if let Some((file, meta)) = fs::File::open(&path).ok().and_then(|f| f.metadata().ok().map(|m| (f, m))) {
                 if meta.len() > MAX_RAW_BYTES { return Ok(Opened::TooLarge); }
-                let modified_ms = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as u64);
-                return Ok(Opened::File(file, Version { path, len: meta.len(), modified_ms }, Some(canonical)));
+                let version = Version { path: canonical.clone(), len: meta.len(), modified: meta.modified().ok() };
+                return Ok(Opened::File(file, version, Some(canonical)));
             }
         }
-        if let Some(path) = self.claude_main_file(source, session_id, actor_id) {
+        if let Some((path, canonical)) = self.claude_main_file(source, session_id, actor_id) {
             let file = fs::File::open(&path).map_err(|_| "source unreadable")?;
-            let len = file.metadata().map_err(|_| "source unreadable")?.len();
+            let meta = file.metadata().map_err(|_| "source unreadable")?;
+            let len = meta.len();
             if len > MAX_RAW_BYTES { return Ok(Opened::TooLarge); }
-            return Ok(Opened::File(file, Version { modified_ms: modified(&path), path, len }, None));
+            let version = Version { path: canonical.clone(), len, modified: meta.modified().ok() };
+            return Ok(Opened::File(file, version, Some(canonical)));
         }
         let Some((entries, _)) = self.scan(source) else { return Ok(Opened::NoRoot) };
         // The id may be the full one or the short tag World prints (see `resolve_session`).
         let found = resolve_session(entries.into_iter().filter(|e| e.actor.as_deref() == actor_id).map(|e| (e.id.clone(), e)), session_id)?;
+        let canonical = self.still_confined(source, &found.path).ok_or_else(|| "source unreadable".to_owned())?;
         let file = fs::File::open(&found.path).map_err(|_| "source unreadable")?;
-        let len = file.metadata().map_err(|_| "source unreadable")?.len();
+        let meta = file.metadata().map_err(|_| "source unreadable")?;
+        let len = meta.len();
         if len > MAX_RAW_BYTES { return Ok(Opened::TooLarge); }
-        Ok(Opened::File(file, Version { path: found.path, len, modified_ms: found.updated_ms }, None))
+        let version = Version { path: canonical.clone(), len, modified: meta.modified().ok() };
+        Ok(Opened::File(file, version, Some(canonical)))
     }
 
     /// The filtered text of an opened file. A feed-scoped store answers from what it kept for this exact version
@@ -441,6 +477,25 @@ impl NativeTranscriptStore {
     /// `Ok(Err(value))` is the store saying it has nothing to read (no directory, or a file over the limit), in the
     /// shape `read` gives. Antigravity records carry no typed tool calls, so that source has no timeline.
     pub fn timeline(&self, source: &str, session_id: &str, actor_id: Option<&str>) -> Result<Result<(Arc<Timeline>, Vec<String>), Value>, String> {
+        Ok(self.timeline_inner(source, session_id, actor_id)?.map(|(tl, warnings, _)| (tl, warnings)))
+    }
+
+    /// `timeline`, plus live Claude subagent listing from the already-resolved session folder so callers
+    /// never repeat `claude_main_file` or a full `scan` for short session IDs.
+    pub fn timeline_with_subagents(&self, source: &str, session_id: &str, actor_id: Option<&str>) -> Result<Result<(Arc<Timeline>, Vec<String>, Vec<Value>), Value>, String> {
+        let is_claude_main = source == "claude" && actor_id.is_none();
+        Ok(self.timeline_inner(source, session_id, actor_id)?.map(|(tl, warnings, canonical)| {
+            let subagents = if is_claude_main {
+                let full_id = stem(&canonical).unwrap_or(session_id);
+                self.subagents_in_main_dir(&canonical, full_id)
+            } else {
+                Vec::new()
+            };
+            (tl, warnings, subagents)
+        }))
+    }
+
+    fn timeline_inner(&self, source: &str, session_id: &str, actor_id: Option<&str>) -> Result<Result<(Arc<Timeline>, Vec<String>, PathBuf), Value>, String> {
         let source = NativeSource::parse(source)?;
         let format = match source {
             NativeSource::Claude => Format::Claude,
@@ -454,16 +509,42 @@ impl NativeTranscriptStore {
             Opened::NoRoot => return Ok(Err(unavailable(source, "no retained source directory for this agent"))),
             Opened::TooLarge => return Ok(Err(json!({"source":source.name(),"sessionId":session_id,"state":"limited","next":null,"eof":false,"warnings":[TOO_LARGE]}))),
         };
+        let canonical = version.path.clone();
         let mut warnings = vec![FILTER_NOTE.to_owned()];
-        // A follow-up reading of the same unchanged file reuses the parsed timeline without reading disk again.
-        {
-            let cache = TIMELINE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some((_, timeline, notes)) = cache.as_ref().filter(|(cached, ..)| *cached == version) {
-                warnings.extend(notes.iter().cloned());
-                return Ok(Ok((timeline.clone(), warnings)));
+        // Fast path: unchanged file hits the multi-slot LRU cache without acquiring the per-path single-flight lock.
+        if version.modified.is_some() {
+            let mut cache = TIMELINE_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some((timeline, notes)) = cache.get(source, &version) {
+                warnings.extend(notes);
+                return Ok(Ok((timeline, warnings, canonical)));
             }
         }
-        let (text, malformed, incomplete) = match filtered_jsonl_stream(source, file)? {
+        // Single-flight per canonical path: concurrent `index` + `tail` calls on the same session parse once.
+        let path_lock = timeline_single_flight(&version.path);
+        let _flight_guard = path_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let resumable = if version.modified.is_some() {
+            let mut cache = TIMELINE_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some((timeline, notes)) = cache.get(source, &version) {
+                warnings.extend(notes);
+                return Ok(Ok((timeline, warnings, canonical)));
+            }
+            cache.resumable(source, &version)
+        } else {
+            None
+        };
+        let (streamed, stopped) = match resumable.filter(|r| r.resume.matches(&file)) {
+            Some(res) if (&file).seek(SeekFrom::Start(res.resume.consumed)).is_ok() => {
+                stream(source, &file, Some(Resumed {
+                    consumed: res.resume.consumed,
+                    calls: res.resume.calls,
+                    hash: res.resume.hash,
+                    text: (*res.text).clone(),
+                    malformed: res.malformed,
+                }))?
+            }
+            _ => from_start(source, &file)?,
+        };
+        let (text, malformed, incomplete) = match streamed {
             Streamed::Ok(res) => res,
             Streamed::TooLarge => return Ok(Err(json!({"source":source.name(),"sessionId":session_id,"state":"limited","next":null,"eof":false,"warnings":[TOO_LARGE]}))),
         };
@@ -471,10 +552,42 @@ impl NativeTranscriptStore {
         if malformed > 0 { notes.push(format!("{malformed} malformed record{} omitted", if malformed == 1 { "" } else { "s" })); }
         if incomplete { notes.push("incomplete final record (still being written) not shown".into()); }
         let timeline = Arc::new(Timeline::parse(format, &text, None));
-        let mut cache = TIMELINE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        *cache = Some((version, timeline.clone(), notes.clone()));
+        let unchanged = version.modified.is_some()
+            && file.metadata().ok().map(|m| (m.len(), m.modified().ok())) == Some((version.len, version.modified));
+        if unchanged {
+            let resumable = (stopped.consumed > 0).then(|| ResumableText {
+                text: Arc::new(text),
+                malformed,
+                resume: feed::Resume { consumed: stopped.consumed, calls: stopped.calls, hash: stopped.hash },
+            });
+            TIMELINE_CACHE.lock().unwrap_or_else(|p| p.into_inner())
+                .insert(source, version, timeline.clone(), notes.clone(), resumable);
+        }
         warnings.extend(notes);
-        Ok(Ok((timeline, warnings)))
+        Ok(Ok((timeline, warnings, canonical)))
+    }
+
+    fn subagents_in_main_dir(&self, main_canonical: &Path, session_id: &str) -> Vec<Value> {
+        let base = self.roots.iter()
+            .filter(|(s, _)| *s == NativeSource::Claude)
+            .find_map(|(_, r)| r.canonicalize().ok().filter(|b| main_canonical.starts_with(b)));
+        let dir = main_canonical.with_extension("").join("subagents");
+        let mut children: Vec<Entry> = match (base, fs::read_dir(&dir)) {
+            (Some(base), Ok(read)) if regular(&dir) && dir.canonicalize().is_ok_and(|c| c.starts_with(&base)) => read.flatten()
+                .filter_map(|e| {
+                    let ft = e.file_type().ok()?;
+                    if entry_is_link(&ft) || !ft.is_file() { return None; }
+                    let name = e.file_name();
+                    let actor = name.to_str()?.strip_suffix(".jsonl")?.strip_prefix("agent-")?.to_owned();
+                    let meta = e.metadata().ok()?;
+                    if !meta_is_regular(&meta) { return None; }
+                    entry_with_ms(session_id, Some(&actor), dir.join(name), modified_ms(&meta))
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        children.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then_with(|| a.actor.cmp(&b.actor)));
+        children.into_iter().take(20).filter_map(|e| e.actor.map(|actor| json!({"actorId": actor, "updatedMs": e.updated_ms}))).collect()
     }
 
     /// Retained Claude subagent actor IDs belonging to `session_id` (full id or short prefix), newest first.
@@ -483,18 +596,8 @@ impl NativeTranscriptStore {
             return Vec::new();
         }
         // A full id found by name: its `<id>/subagents/` folder is listed alone, not every transcript (S6, as `open`).
-        if let Some(main) = self.claude_main_file(NativeSource::Claude, session_id, None) {
-            let base = self.roots.iter().filter(|(s, _)| *s == NativeSource::Claude).find_map(|(_, r)| r.canonicalize().ok().filter(|b| main.canonicalize().is_ok_and(|m| m.starts_with(b))));
-            let dir = main.with_extension("").join("subagents");
-            let mut children: Vec<Entry> = match (base, fs::read_dir(&dir)) {
-                (Some(base), Ok(read)) if regular(&dir) => read.flatten().map(|e| e.path())
-                    .filter(|p| p.is_file() && regular(p) && p.canonicalize().is_ok_and(|c| c.starts_with(&base)))
-                    .filter_map(|p| { let actor = stem(&p)?.strip_prefix("agent-")?.to_owned(); entry(session_id, Some(&actor), p) })
-                    .collect(),
-                _ => Vec::new(),
-            };
-            children.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then_with(|| a.actor.cmp(&b.actor)));
-            return children.into_iter().take(20).filter_map(|e| e.actor.map(|actor| json!({"actorId": actor, "updatedMs": e.updated_ms}))).collect();
+        if let Some((_, main_canonical)) = self.claude_main_file(NativeSource::Claude, session_id, None) {
+            return self.subagents_in_main_dir(&main_canonical, session_id);
         }
         let Some((entries, _)) = self.scan(NativeSource::Claude) else { return Vec::new() };
         let parent_id = resolve_session(
@@ -512,11 +615,106 @@ impl NativeTranscriptStore {
 /// `File` carries the canonical path when the lookup already resolved it.
 enum Opened { File(fs::File, Version, Option<PathBuf>), NoRoot, TooLarge }
 enum Streamed { Ok((String, usize, bool)), TooLarge }
-/// One version of a retained file: a write changes its length or its modification time.
-#[derive(PartialEq, Eq)]
-struct Version { path: PathBuf, len: u64, modified_ms: u64 }
-/// The last timeline built, with the file version it was built from and the notes of that read.
-static TIMELINE: Mutex<Option<(Version, Arc<Timeline>, Vec<String>)>> = Mutex::new(None);
+/// One version of a retained file: its canonical path, length, and full-resolution modification time.
+#[derive(Clone, PartialEq, Eq)]
+struct Version { path: PathBuf, len: u64, modified: Option<SystemTime> }
+
+const TIMELINE_CACHE_SLOTS: usize = 16;
+const TIMELINE_RESUME_BYTES: usize = 48 * 1024 * 1024;
+
+#[derive(Clone)]
+struct ResumableText {
+    text: Arc<String>,
+    malformed: usize,
+    resume: feed::Resume,
+}
+
+struct CachedTimeline {
+    source: NativeSource,
+    version: Version,
+    timeline: Arc<Timeline>,
+    notes: Vec<String>,
+    used: u64,
+    resumable: Option<ResumableText>,
+}
+
+#[derive(Default)]
+struct TimelineCache {
+    entries: HashMap<PathBuf, CachedTimeline>,
+    resume_bytes: usize,
+    clock: u64,
+}
+
+impl TimelineCache {
+    fn get(&mut self, source: NativeSource, version: &Version) -> Option<(Arc<Timeline>, Vec<String>)> {
+        let entry = self.entries.get_mut(&version.path)
+            .filter(|e| e.source == source && e.version == *version)?;
+        self.clock += 1;
+        entry.used = self.clock;
+        Some((entry.timeline.clone(), entry.notes.clone()))
+    }
+
+    fn resumable(&self, source: NativeSource, version: &Version) -> Option<ResumableText> {
+        let entry = self.entries.get(&version.path)
+            .filter(|e| e.source == source && e.version.len < version.len)?;
+        entry.resumable.clone()
+    }
+
+    fn insert(&mut self, source: NativeSource, version: Version, timeline: Arc<Timeline>, notes: Vec<String>, mut resumable: Option<ResumableText>) {
+        if let Some(old) = self.entries.remove(&version.path) {
+            if let Some(r) = old.resumable { self.resume_bytes = self.resume_bytes.saturating_sub(r.text.len()); }
+        }
+        if resumable.as_ref().is_some_and(|r| r.text.len() > TIMELINE_RESUME_BYTES) {
+            resumable = None;
+        }
+        let add_bytes = resumable.as_ref().map_or(0, |r| r.text.len());
+        while self.entries.len() >= TIMELINE_CACHE_SLOTS {
+            let Some(oldest) = self.entries.iter().min_by_key(|(_, e)| e.used).map(|(p, _)| p.clone()) else { break };
+            if let Some(old) = self.entries.remove(&oldest) {
+                if let Some(r) = old.resumable { self.resume_bytes = self.resume_bytes.saturating_sub(r.text.len()); }
+            }
+        }
+        while self.resume_bytes + add_bytes > TIMELINE_RESUME_BYTES {
+            let Some(oldest_res) = self.entries.iter()
+                .filter(|(_, e)| e.resumable.is_some())
+                .min_by_key(|(_, e)| e.used)
+                .map(|(p, _)| p.clone()) else { break };
+            if let Some(e) = self.entries.get_mut(&oldest_res) {
+                if let Some(r) = e.resumable.take() {
+                    self.resume_bytes = self.resume_bytes.saturating_sub(r.text.len());
+                }
+            }
+        }
+        self.clock += 1;
+        self.resume_bytes += add_bytes;
+        self.entries.insert(version.path.clone(), CachedTimeline {
+            source,
+            version,
+            timeline,
+            notes,
+            used: self.clock,
+            resumable,
+        });
+    }
+}
+
+/// Multi-slot LRU timeline cache with bounded incremental filtered-text resume state.
+static TIMELINE_CACHE: LazyLock<Mutex<TimelineCache>> = LazyLock::new(|| Mutex::new(TimelineCache::default()));
+/// Per-canonical-path single-flight locks so parallel reads of the same session coalesce to one parse.
+static TIMELINE_IN_FLIGHT: LazyLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn timeline_single_flight(path: &Path) -> Arc<Mutex<()>> {
+    let mut map = TIMELINE_IN_FLIGHT.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(lock) = map.get(path).and_then(Weak::upgrade) {
+        return lock;
+    }
+    if map.len() >= 64 {
+        map.retain(|_, w| w.strong_count() > 0);
+    }
+    let lock = Arc::new(Mutex::new(()));
+    map.insert(path.to_path_buf(), Arc::downgrade(&lock));
+    lock
+}
 
 // Test-only: bytes of non-blank lines this thread has passed through the filter.
 #[cfg(test)]
@@ -589,62 +787,242 @@ fn stream(source: NativeSource, file: impl Read, from: Option<Resumed>) -> Resul
 }
 
 
-fn claude(raw: &Value, calls: &mut HashSet<String>) -> Value {
-    let mut out = sanitize(raw);
-    // Subagent progress nests a whole record; filter it with the same call set.
-    if raw["type"] == "progress" && raw["data"]["message"].is_object() { out["data"]["message"] = claude(&raw["data"]["message"], calls); }
-    if out["toolUseResult"]["file"]["base64"].is_string() { out["toolUseResult"]["file"]["base64"] = json!("[image omitted]"); }
-    let Some(blocks) = raw["message"]["content"].as_array() else { return out };
-    let mut content = sanitize_content(&raw["message"]["content"]);
-    let mut withheld = false;
-    if let Some(parts) = content.as_array_mut() {
-        for (block, part) in blocks.iter().zip(parts.iter_mut()) {
-            match block["type"].as_str() {
-                Some("redacted_thinking") => *part = json!("[redacted thinking omitted]"),
-                Some("tool_use") => if sensitive(&block["input"].to_string()) { if let Some(id) = block["id"].as_str() { calls.insert(id.to_owned()); } },
-                Some("tool_result") => {
-                    if block["tool_use_id"].as_str().is_some_and(|id| calls.contains(id)) { part["content"] = json!(WITHHELD); withheld = true; }
-                    else if block["content"].is_array() { part["content"] = sanitize_content(&block["content"]); }
+fn sanitize_claude_tool_use_result(v: &Value) -> Value {
+    let Some(obj) = v.as_object() else { return sanitize(v); };
+    if !obj.get("file").and_then(|f| f.get("base64")).is_some_and(Value::is_string) {
+        return sanitize(v);
+    }
+    let mut out = Map::with_capacity(obj.len());
+    for (k, val) in obj {
+        if k == "file" {
+            if let Some(fobj) = val.as_object() {
+                let mut fout = Map::with_capacity(fobj.len());
+                for (fk, fval) in fobj {
+                    if fk == "base64" && fval.is_string() {
+                        fout.insert(fk.clone(), json!("[image omitted]"));
+                    } else {
+                        fout.insert(fk.clone(), sanitize_field(fk, fval));
+                    }
                 }
-                _ => {}
+                out.insert(k.clone(), Value::Object(fout));
+                continue;
             }
         }
+        out.insert(k.clone(), sanitize_field(k, val));
     }
-    out["message"]["content"] = content;
-    // Claude repeats the tool output in `toolUseResult`; never let it bypass the withheld block.
-    if withheld && out.get("toolUseResult").is_some() { out["toolUseResult"] = json!(WITHHELD); }
-    out
+    Value::Object(out)
 }
 
-fn codex(raw: &Value, calls: &mut HashSet<String>) -> Value {
-    let mut out = sanitize(raw);
-    let payload = &raw["payload"];
-    let call = payload["call_id"].as_str();
-    // Compaction repeats earlier items; run each through the same filter and call set.
-    let replaced = (raw["type"] == "compacted").then(|| payload["replacement_history"].as_array()).flatten()
-        .map(|items| items.iter().map(|item| codex(&json!({"type":"response_item","payload":item}), calls)["payload"].clone()).collect::<Vec<_>>());
-    let Some(fields) = out.get_mut("payload").and_then(Value::as_object_mut) else { return out };
-    if let Some(items) = replaced { fields.insert("replacement_history".into(), Value::Array(items)); }
-    if raw["type"] == "event_msg" && payload["type"] == "user_message" {
-        if let Some(images) = fields.get_mut("images").and_then(Value::as_array_mut) { for image in images { *image = json!("[image omitted]"); } }
-    }
-    match (raw["type"].as_str(), payload["type"].as_str()) {
-        (_, Some("reasoning")) => { fields.remove("encrypted_content"); }
-        (_, Some("function_call" | "custom_tool_call" | "local_shell_call")) => {
-            let args = [&payload["arguments"], &payload["input"], &payload["action"]].iter().map(|v| v.to_string()).collect::<String>();
-            if let (true, Some(id)) = (sensitive(&args), call) { calls.insert(id.to_owned()); }
+fn sanitize_claude_blocks(blocks: &[Value], calls: &mut HashSet<String>) -> (Value, bool) {
+    let mut parts = Vec::with_capacity(blocks.len());
+    let mut withheld = false;
+    for block in blocks {
+        let Some(m) = block.as_object() else {
+            parts.push(sanitize(block));
+            continue;
+        };
+        match m.get("type").and_then(Value::as_str) {
+            Some("image") => {
+                parts.push(Value::String("[image omitted]".into()));
+                continue;
+            }
+            Some("redacted_thinking") => {
+                parts.push(json!("[redacted thinking omitted]"));
+                continue;
+            }
+            Some("tool_use") => {
+                if m.get("input").is_some_and(sensitive_value) {
+                    if let Some(id) = m.get("id").and_then(Value::as_str) {
+                        calls.insert(id.to_owned());
+                    }
+                }
+            }
+            Some("tool_result") => {
+                let is_withheld = m.get("tool_use_id").and_then(Value::as_str).is_some_and(|id| calls.contains(id));
+                if is_withheld { withheld = true; }
+                let mut part = Map::with_capacity(m.len() + usize::from(is_withheld));
+                for (k, v) in m {
+                    if is_stripped_content_key(k) { continue; }
+                    if k == "content" {
+                        if is_withheld {
+                            part.insert(k.clone(), json!(WITHHELD));
+                        } else if v.is_array() {
+                            part.insert(k.clone(), sanitize_content(v));
+                        } else {
+                            part.insert(k.clone(), sanitize_field(k, v));
+                        }
+                    } else {
+                        part.insert(k.clone(), sanitize_field(k, v));
+                    }
+                }
+                if is_withheld && !part.contains_key("content") {
+                    part.insert("content".into(), json!(WITHHELD));
+                }
+                parts.push(Value::Object(part));
+                continue;
+            }
+            _ => {}
         }
-        (_, Some("function_call_output" | "custom_tool_call_output")) => if call.is_some_and(|id| calls.contains(id)) { fields.insert("output".into(), json!(WITHHELD)); },
-        (_, Some("message")) => if let (Some(raw), Some(parts)) = (payload["content"].as_array(), fields.get_mut("content").and_then(Value::as_array_mut)) {
-            for (block, part) in raw.iter().zip(parts.iter_mut()) { if block["type"] == "input_image" { *part = json!("[image omitted]"); } }
-        },
-        // Command events repeat a call's output; withhold them with the call.
-        (Some("event_msg"), _) => if call.is_some_and(|id| calls.contains(id)) {
-            for key in ["stdout", "stderr", "aggregated_output", "formatted_output", "output", "result"] { if fields.contains_key(key) { fields.insert(key.into(), json!(WITHHELD)); } }
-        },
-        _ => {}
+        let part = m.iter()
+            .filter(|(k, _)| !is_stripped_content_key(k))
+            .map(|(k, v)| (k.clone(), sanitize_field(k, v)))
+            .collect();
+        parts.push(Value::Object(part));
     }
-    out
+    (Value::Array(parts), withheld)
+}
+
+/// Single-pass Claude record filter: avoids sanitizing nested `progress.data.message`, `message.content`,
+/// `tool_result` arrays, `redacted_thinking`, `toolUseResult.file.base64`, or withheld results more than once.
+fn claude(raw: &Value, calls: &mut HashSet<String>) -> Value {
+    let Some(obj) = raw.as_object() else { return sanitize(raw); };
+    let is_progress_nested = obj.get("type").and_then(Value::as_str) == Some("progress")
+        && obj.get("data").and_then(|d| d.get("message")).is_some_and(Value::is_object);
+    // Preserve exact call-set update order: nested `progress.data.message` runs before `message.content`.
+    let nested_progress_msg = is_progress_nested.then(|| claude(&obj["data"]["message"], calls));
+    let message_blocks = obj.get("message").and_then(|m| m.get("content")).and_then(Value::as_array)
+        .map(|blocks| sanitize_claude_blocks(blocks, calls));
+    let withheld = message_blocks.as_ref().is_some_and(|(_, w)| *w);
+    let mut message_content = message_blocks.map(|(c, _)| c);
+    let mut nested_msg = nested_progress_msg;
+
+    let mut out = Map::with_capacity(obj.len());
+    for (k, v) in obj {
+        if k == "data" && nested_msg.is_some() {
+            if let Some(dobj) = v.as_object() {
+                let mut dout = Map::with_capacity(dobj.len());
+                for (dk, dv) in dobj {
+                    if dk == "message" {
+                        if let Some(mval) = nested_msg.take() {
+                            dout.insert(dk.clone(), mval);
+                            continue;
+                        }
+                    }
+                    dout.insert(dk.clone(), sanitize_field(dk, dv));
+                }
+                out.insert(k.clone(), Value::Object(dout));
+                continue;
+            }
+        }
+        if k == "message" && message_content.is_some() {
+            if let Some(mobj) = v.as_object() {
+                let mut mout = Map::with_capacity(mobj.len());
+                for (mk, mv) in mobj {
+                    if mk == "content" {
+                        if let Some(cval) = message_content.take() {
+                            mout.insert(mk.clone(), cval);
+                            continue;
+                        }
+                    }
+                    mout.insert(mk.clone(), sanitize_field(mk, mv));
+                }
+                out.insert(k.clone(), Value::Object(mout));
+                continue;
+            }
+        }
+        if k == "toolUseResult" {
+            // Claude repeats the tool output in `toolUseResult`; never let it bypass the withheld block.
+            if withheld {
+                out.insert(k.clone(), json!(WITHHELD));
+            } else {
+                out.insert(k.clone(), sanitize_claude_tool_use_result(v));
+            }
+            continue;
+        }
+        out.insert(k.clone(), sanitize_field(k, v));
+    }
+    Value::Object(out)
+}
+
+/// Single-pass Codex record filter: skips sanitizing fields that are omitted, replaced, or withheld
+/// (`replacement_history`, `encrypted_content`, `images`, `input_image`, withheld tool outputs).
+fn codex(raw: &Value, calls: &mut HashSet<String>) -> Value {
+    let Some(obj) = raw.as_object() else { return sanitize(raw); };
+    let Some(payload_obj) = obj.get("payload").and_then(Value::as_object) else { return sanitize(raw); };
+    let raw_type = obj.get("type").and_then(Value::as_str);
+    let payload_type = payload_obj.get("type").and_then(Value::as_str);
+    let call = payload_obj.get("call_id").and_then(Value::as_str);
+
+    // Compaction repeats earlier items; run each through the same filter and call set.
+    let replaced = (raw_type == Some("compacted"))
+        .then(|| payload_obj.get("replacement_history").and_then(Value::as_array))
+        .flatten()
+        .map(|items| items.iter().map(|item| codex(&json!({"type":"response_item","payload":item}), calls)["payload"].clone()).collect::<Vec<_>>());
+
+    if matches!(payload_type, Some("function_call" | "custom_tool_call" | "local_shell_call")) {
+        let is_sens = payload_obj.get("arguments").is_some_and(sensitive_value)
+            || payload_obj.get("input").is_some_and(sensitive_value)
+            || payload_obj.get("action").is_some_and(sensitive_value);
+        if let (true, Some(id)) = (is_sens, call) {
+            calls.insert(id.to_owned());
+        }
+    }
+
+    let is_withheld_call = call.is_some_and(|id| calls.contains(id));
+    let withhold_output = is_withheld_call && matches!(payload_type, Some("function_call_output" | "custom_tool_call_output"));
+    let withhold_event = raw_type == Some("event_msg") && is_withheld_call;
+    let is_user_msg_event = raw_type == Some("event_msg") && payload_type == Some("user_message");
+    let is_reasoning = payload_type == Some("reasoning");
+    let is_message = payload_type == Some("message");
+
+    let mut replaced_opt = replaced;
+    let mut fields = Map::with_capacity(payload_obj.len());
+    for (pk, pv) in payload_obj {
+        if pk == "replacement_history" {
+            if let Some(items) = replaced_opt.take() {
+                fields.insert(pk.clone(), Value::Array(items));
+                continue;
+            }
+        }
+        if is_reasoning && pk == "encrypted_content" { continue; }
+        if is_user_msg_event && pk == "images" {
+            if let Some(imgs) = pv.as_array() {
+                fields.insert(pk.clone(), Value::Array(vec![json!("[image omitted]"); imgs.len()]));
+                continue;
+            }
+        }
+        if withhold_output && pk == "output" {
+            fields.insert(pk.clone(), json!(WITHHELD));
+            continue;
+        }
+        if withhold_event && matches!(pk.as_str(), "stdout" | "stderr" | "aggregated_output" | "formatted_output" | "output" | "result") {
+            fields.insert(pk.clone(), json!(WITHHELD));
+            continue;
+        }
+        if is_message && pk == "content" {
+            if let Some(blocks) = pv.as_array() {
+                let parts = blocks.iter().map(|b| {
+                    if b.get("type").and_then(Value::as_str) == Some("input_image") {
+                        json!("[image omitted]")
+                    } else {
+                        sanitize(b)
+                    }
+                }).collect();
+                fields.insert(pk.clone(), Value::Array(parts));
+                continue;
+            }
+        }
+        fields.insert(pk.clone(), sanitize_field(pk, pv));
+    }
+    if withhold_output && !fields.contains_key("output") {
+        fields.insert("output".into(), json!(WITHHELD));
+    }
+    if let Some(items) = replaced_opt {
+        fields.insert("replacement_history".into(), Value::Array(items));
+    }
+
+    let mut fields = Some(fields);
+    let mut out = Map::with_capacity(obj.len());
+    for (k, v) in obj {
+        if k == "payload" {
+            if let Some(f) = fields.take() {
+                out.insert(k.clone(), Value::Object(f));
+                continue;
+            }
+        }
+        out.insert(k.clone(), sanitize_field(k, v));
+    }
+    Value::Object(out)
 }
 
 #[cfg(test)]
@@ -661,7 +1039,7 @@ mod fast_open_tests {
         let id = "0f8fad5b-d9cb-469f-a165-70867728950e";
         fs::write(root.join("C--a").join(format!("{id}.jsonl")), line).unwrap();
         let store = NativeTranscriptStore::new(vec![(NativeSource::Claude, root.clone())]);
-        let fast = store.claude_main_file(NativeSource::Claude, id, None).expect("found by name");
+        let (fast, _) = store.claude_main_file(NativeSource::Claude, id, None).expect("found by name");
         assert!(fast.ends_with(format!("C--a/{id}.jsonl").replace('/', std::path::MAIN_SEPARATOR_STR)));
         assert!(store.timeline("claude", id, None).unwrap().is_ok(), "read through the fast path");
         assert!(store.claude_main_file(NativeSource::Claude, &id[id.len() - 12..], None).is_none(), "a short id is the walk's");
@@ -683,6 +1061,10 @@ mod fast_open_tests {
         assert_eq!(fast.iter().map(|v| v["actorId"].as_str().unwrap()).collect::<Vec<_>>(), ["b2", "a1"]);
         let walked = store.subagents("claude", &id[id.len() - 12..]);
         assert_eq!(walked, fast, "the walk (short id) lists the same");
+        let (_, _, via_full) = store.timeline_with_subagents("claude", id, None).unwrap().unwrap();
+        let (_, _, via_short) = store.timeline_with_subagents("claude", &id[id.len() - 12..], None).unwrap().unwrap();
+        assert_eq!(via_full, fast, "timeline_with_subagents matches subagents for full id");
+        assert_eq!(via_short, fast, "timeline_with_subagents matches subagents for short id");
         let _ = fs::remove_dir_all(root);
     }
 
@@ -708,5 +1090,191 @@ mod fast_open_tests {
         fs::remove_file(root.join("C--a").join(format!("{old}.jsonl"))).unwrap();
         assert_eq!(store.read("claude", old, None, None, 100).err().as_deref(), Some("session not found"));
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn fast_walk_and_claude_main_file_reject_junction_directories() {
+        let root = std::env::temp_dir().join(format!("aether-native-junc-{}", uuid::Uuid::new_v4()));
+        let outside = std::env::temp_dir().join(format!("aether-native-out-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(root.join("C--real")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let real_id = "11111111-1111-4111-8111-111111111111";
+        let escaped_id = "22222222-2222-4222-8222-222222222222";
+        let line = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"ok\"}}\n";
+        fs::write(root.join("C--real").join(format!("{real_id}.jsonl")), line).unwrap();
+        fs::write(outside.join(format!("{escaped_id}.jsonl")), line).unwrap();
+        let junction = root.join("C--escaped");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J", &junction.to_string_lossy(), &outside.to_string_lossy()])
+            .status().unwrap();
+        assert!(status.success(), "mklink /J should succeed without elevation");
+        let store = NativeTranscriptStore::new(vec![(NativeSource::Claude, root.clone())]);
+        let listed = store.list("claude", None, 50).unwrap();
+        let ids: Vec<&str> = listed["sessions"].as_array().unwrap().iter().filter_map(|s| s["id"].as_str()).collect();
+        assert_eq!(ids, vec![real_id]);
+        assert!(store.claude_main_file(NativeSource::Claude, escaped_id, None).is_none());
+        assert_eq!(store.read("claude", escaped_id, None, None, 100).err().as_deref(), Some("session not found"));
+        let _ = fs::remove_dir(&junction);
+        let _ = fs::remove_dir_all(&outside);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn single_pass_claude_and_codex_filters_preserve_all_redaction_and_withholding_rules() {
+        let mut calls = HashSet::new();
+        // 1. Claude tool_use reading .env + thinking signature + redacted_thinking + image
+        let c1 = json!({
+            "type": "assistant",
+            "password": "topsecretvalue",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "check token=abc123", "signature": "sig-drop"},
+                    {"type": "redacted_thinking", "data": "opaque-secret-blob"},
+                    {"type": "image", "source": {"data": "raw-base64-img"}},
+                    {"type": "tool_use", "id": "tu_env", "name": "Read", "input": {"file_path": "/proj/.ENV"}},
+                    {"type": "tool_use", "id": "tu_ok", "name": "Read", "input": {"file_path": "/proj/lib.rs"}}
+                ]
+            }
+        });
+        let o1 = claude(&c1, &mut calls);
+        assert_eq!(o1["password"], "[redacted]");
+        let blk = o1["message"]["content"].as_array().unwrap();
+        assert!(blk[0].get("signature").is_none());
+        assert_eq!(blk[0]["thinking"], "check token=[redacted]");
+        assert_eq!(blk[1], "[redacted thinking omitted]");
+        assert_eq!(blk[2], "[image omitted]");
+        assert!(calls.contains("tu_env") && !calls.contains("tu_ok"));
+
+        // 2. Claude withheld tool_result + withheld toolUseResult
+        let c2 = json!({
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "tu_env", "content": [{"type": "text", "text": "DB_PASS=leaked"}]}
+                ]
+            },
+            "toolUseResult": {"file": {"content": "DB_PASS=leaked", "base64": "hugeimg"}}
+        });
+        let o2 = claude(&c2, &mut calls);
+        assert_eq!(o2["message"]["content"][0]["content"], WITHHELD);
+        assert_eq!(o2["toolUseResult"], WITHHELD);
+        assert!(!o2.to_string().contains("leaked"));
+
+        // 3. Claude non-withheld array tool_result with image + toolUseResult.file.base64 + nested progress
+        let c3 = json!({
+            "type": "progress",
+            "data": {
+                "message": {
+                    "type": "assistant",
+                    "message": {
+                        "role": "assistant",
+                        "content": [{"type": "tool_use", "id": "tu_nested", "name": "Read", "input": {"path": "id_rsa"}}]
+                    }
+                }
+            },
+            "message": {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "tu_ok", "content": [
+                        {"type": "image", "data": "imgbytes"},
+                        {"type": "text", "text": "password=inlinepass"}
+                    ]}
+                ]
+            },
+            "toolUseResult": {"file": {"base64": "HUGE_BASE64", "api_key": "ksecret"}}
+        });
+        let o3 = claude(&c3, &mut calls);
+        assert!(calls.contains("tu_nested"));
+        assert_eq!(o3["message"]["content"][0]["content"][0], "[image omitted]");
+        assert_eq!(o3["message"]["content"][0]["content"][1]["text"], "password=[redacted]");
+        assert_eq!(o3["toolUseResult"]["file"]["base64"], "[image omitted]");
+        assert_eq!(o3["toolUseResult"]["file"]["api_key"], "[redacted]");
+        assert!(!o3.to_string().contains("HUGE_BASE64") && !o3.to_string().contains("ksecret"));
+
+        // 4. Codex reasoning, images, input_image, compacted, and withheld event_msg
+        let mut ccalls = HashSet::new();
+        let x1 = json!({
+            "type": "compacted",
+            "payload": {
+                "replacement_history": [
+                    {"type": "function_call", "call_id": "cx1", "arguments": "{\"path\":\"/home/u/.netrc\"}"},
+                    {"type": "function_call_output", "call_id": "cx1", "output": "machine secret-login"},
+                    {"type": "reasoning", "summary": "safe", "encrypted_content": "ENCRYPTED_BLOB"},
+                    {"type": "message", "content": [{"type": "input_image", "url": "data:img"}, {"type": "text", "text": "token=xyz999"}]}
+                ]
+            }
+        });
+        let ox1 = codex(&x1, &mut ccalls);
+        let hist = ox1["payload"]["replacement_history"].as_array().unwrap();
+        assert!(ccalls.contains("cx1"));
+        assert_eq!(hist[1]["output"], WITHHELD);
+        assert!(hist[2].get("encrypted_content").is_none());
+        assert_eq!(hist[3]["content"][0], "[image omitted]");
+        assert_eq!(hist[3]["content"][1]["text"], "token=[redacted]");
+        assert!(!ox1.to_string().contains("secret-login") && !ox1.to_string().contains("ENCRYPTED_BLOB"));
+
+        let x2 = json!({"type": "event_msg", "payload": {"type": "user_message", "images": ["img1", "img2"], "call_id": "cx1", "stdout": "secret-stdout"}});
+        let ox2 = codex(&x2, &mut ccalls);
+        assert_eq!(ox2["payload"]["images"], json!(["[image omitted]", "[image omitted]"]));
+        assert_eq!(ox2["payload"]["stdout"], WITHHELD);
+    }
+
+    #[test]
+    fn timeline_cache_holds_multiple_sessions_coalesces_parallel_reads_and_resumes_incrementally() {
+        use std::io::Write;
+        let root = std::env::temp_dir().join(format!("aether-native-tlcache-{}", uuid::Uuid::new_v4()));
+        let proj = root.join("C--proj");
+        fs::create_dir_all(&proj).unwrap();
+        let id_a = "aaaaaaaa-0000-4000-8000-000000000011";
+        let id_b = "bbbbbbbb-0000-4000-8000-000000000022";
+        let line = |n: usize| format!("{{\"type\":\"user\",\"timestamp\":\"2026-12-10T10:00:{:02}Z\",\"message\":{{\"role\":\"user\",\"content\":\"turn {n}\"}}}}\n", n % 60);
+        let initial_a: String = (0..40).map(line).collect();
+        let initial_b: String = (0..30).map(line).collect();
+        let path_a = proj.join(format!("{id_a}.jsonl"));
+        let path_b = proj.join(format!("{id_b}.jsonl"));
+        fs::write(&path_a, &initial_a).unwrap();
+        fs::write(&path_b, &initial_b).unwrap();
+
+        let store = Arc::new(NativeTranscriptStore::new(vec![(NativeSource::Claude, root.clone())]));
+        // 1. Concurrent reads of A + B coalesce per path and return identical Arc<Timeline> per session.
+        let (tl_a1, tl_a2, tl_b1, tl_b2) = std::thread::scope(|s| {
+            let h1 = s.spawn(|| store.timeline("claude", id_a, None).unwrap().unwrap().0);
+            let h2 = s.spawn(|| store.timeline("claude", id_a, None).unwrap().unwrap().0);
+            let h3 = s.spawn(|| store.timeline("claude", id_b, None).unwrap().unwrap().0);
+            let h4 = s.spawn(|| store.timeline("claude", id_b, None).unwrap().unwrap().0);
+            (h1.join().unwrap(), h2.join().unwrap(), h3.join().unwrap(), h4.join().unwrap())
+        });
+        assert!(Arc::ptr_eq(&tl_a1, &tl_a2), "parallel reads of session A must share the same cached Timeline");
+        assert!(Arc::ptr_eq(&tl_b1, &tl_b2), "parallel reads of session B must share the same cached Timeline");
+        // 2. Multi-slot LRU: reading A after B still hits cache without re-filtering.
+        FILTERED_BYTES.with(|c| c.set(0));
+        let tl_a_again = store.timeline("claude", id_a, None).unwrap().unwrap().0;
+        assert!(Arc::ptr_eq(&tl_a1, &tl_a_again), "session A must remain cached after reading session B");
+        assert_eq!(FILTERED_BYTES.with(|c| c.get()), 0, "cache hit must filter 0 bytes");
+
+        // 3. Incremental append: appending 1 line filters ONLY that 1 line!
+        let appended = line(40);
+        fs::OpenOptions::new().append(true).open(&path_a).unwrap().write_all(appended.as_bytes()).unwrap();
+        FILTERED_BYTES.with(|c| c.set(0));
+        let tl_a_grown = store.timeline("claude", id_a, None).unwrap().unwrap().0;
+        assert_eq!(FILTERED_BYTES.with(|c| c.get()), appended.len() - 1, "incremental append must filter only appended line");
+        assert_eq!(
+            tl_a_grown.page(&crate::session_timeline::Request::default())["entries"].as_u64(),
+            Some(41)
+        );
+
+        // 4. Mid-prefix rewrite + append: PrefixHash mismatch forces full re-filter from byte 0.
+        let rewritten = format!("{}{}{}", initial_a.replacen("turn 0", "turn X", 1), appended, line(41));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(&path_a, &rewritten).unwrap();
+        FILTERED_BYTES.with(|c| c.set(0));
+        let tl_a_rewritten = store.timeline("claude", id_a, None).unwrap().unwrap().0;
+        assert!(FILTERED_BYTES.with(|c| c.get()) >= initial_a.len() - 40, "prefix mismatch must re-filter entire file");
+        let text = tl_a_rewritten.page(&crate::session_timeline::Request { view: crate::session_timeline::View::Text, ..Default::default() });
+        assert!(text["content"].as_str().unwrap_or("").contains("turn X"));
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -1133,6 +1133,24 @@ fn a_private_key_after_another_pem_block_is_still_redacted() {
 }
 
 #[test]
+fn field_key_is_sensitive_matches_probe_redaction_for_all_key_shapes() {
+    let cases = [
+        "", "a", "id", "type", "role", "uuid", "parentUuid", "timestamp", "content", "text", "name",
+        "cwd", "sessionId", "key", "e.key", "message", "input", "output", "toolUseResult", "data",
+        "password", "PASSWORD", "passwd", "pwd", "secret", "my_secret_val", "token", "access_token",
+        "apikey", "api_key", "api-key", "api.key", "authorization", "Authorization", "credential",
+        "private_key", "ssh_key", "signing-key", "bearer", "basic", "-u", "--user", "-password",
+        "----", "bearer ", "basic ", "-u ", "password ", "a:b", "a=b", "password!", "key==",
+        "http://user:pass@host", "sk-1234567890abcdef1234", "0123456789abcdef0123456789abcdef01234567",
+        "\"password\"", "-----BEGIN PRIVATE KEY-----", "contraseña", "clave_key", "αβγ",
+    ];
+    for key in cases {
+        let expected = !redact(&format!("{key}: transcriptvalue")).contains("transcriptvalue");
+        assert_eq!(field_key_is_sensitive(key), expected, "mismatch for key {key:?}");
+    }
+}
+
+#[test]
 fn global_overview_routes_gentle_shell_sessions_to_the_pi_source() {
     let mut gs = agent_ev(Agent::Codex, "gs:eeee5555", Some("C:/w/gamma"), Kind::Prompt, NOW - 1_000);
     gs.source = Some("gentle-shell".into());

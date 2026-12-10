@@ -2206,6 +2206,28 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         true
     }
 
+    /// Drains only the running turn's streamed events and completion on animation frames so streamed chunks and final
+    /// replies reach the screen without waiting for the 250 ms idle tick.
+    pub(in crate::tui) fn poll_turn_events(&mut self) -> bool {
+        if self.turn.is_none() { return false; }
+        let (pushed, rows) = (self.log.pushed(), (self.scroll.get() > 0 || self.selection_held.get()).then(|| self.rendered_rows().len()));
+        let (mut changed, header) = self.poll_events();
+        if changed {
+            #[cfg(test)]
+            super::super::perf::layout_dirty_poll(self.rendered.get_mut().is_some());
+            self.rendered.take();
+        }
+        changed |= header;
+        if let Some(rows) = rows.filter(|_| self.log.pushed() > pushed) {
+            let grown = self.rendered_rows().len().saturating_sub(rows);
+            self.scroll.set(self.scroll.get() + grown);
+        }
+        if self.turn.is_none() {
+            changed |= self.sync_question();
+        }
+        changed
+    }
+
     /// Drains the engine's events (bounded) and notices a finished turn; true when anything on screen changed. A view that
     /// is scrolled up keeps its rows still while the new ones arrive below it.
     pub(in crate::tui) fn poll(&mut self) -> bool {

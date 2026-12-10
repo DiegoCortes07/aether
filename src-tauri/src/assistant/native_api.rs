@@ -128,7 +128,21 @@ impl ApiNativeRunner {
     fn body(&self, model: &str, effort: Option<&str>, system: &str, tools: &[Value], messages: &[Value]) -> Value {
         let mut body = match self.wire {
             Wire::Anthropic => {
-                let mut body = json!({"model": model, "max_tokens": crate::assistant_anthropic_api::MAX_TOKENS, "stream": true, "messages": messages});
+                // Mark the latest multi-turn tool_result block as an ephemeral cache breakpoint so steps 2..N reuse
+                // the accumulated conversation prefix (at most 3 breakpoints total: last tool, system, latest user turn).
+                let mut cached_messages = messages.to_vec();
+                if cached_messages.len() > 1 {
+                    if let Some(last_block) = cached_messages.last_mut()
+                        .filter(|m| m["role"] == "user")
+                        .and_then(|m| m.get_mut("content"))
+                        .and_then(Value::as_array_mut)
+                        .and_then(|blocks| blocks.last_mut())
+                        .and_then(Value::as_object_mut)
+                    {
+                        last_block.insert("cache_control".into(), json!({"type": "ephemeral"}));
+                    }
+                }
+                let mut body = json!({"model": model, "max_tokens": crate::assistant_anthropic_api::MAX_TOKENS, "stream": true, "messages": cached_messages});
                 if !system.is_empty() { body["system"] = json!([{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}]); }
                 if let Some(effort) = effort { body["output_config"] = json!({"effort": effort}); }
                 body
@@ -166,7 +180,15 @@ impl ApiNativeRunner {
                 body
             }
         };
-        if !tools.is_empty() { body["tools"] = json!(tools); }
+        if !tools.is_empty() {
+            let mut tools_out = tools.to_vec();
+            if self.wire == Wire::Anthropic {
+                if let Some(last) = tools_out.last_mut().and_then(Value::as_object_mut) {
+                    last.insert("cache_control".into(), json!({"type": "ephemeral"}));
+                }
+            }
+            body["tools"] = Value::Array(tools_out);
+        }
         body
     }
 
