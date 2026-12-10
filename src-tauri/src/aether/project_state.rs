@@ -287,7 +287,10 @@ impl ProjectState {
 
     pub fn context(&self, user: &str, roots: &[String], events: &[crate::model::AgentEvent]) -> String {
         let mut permitted = roots.to_vec();
-        permitted.extend(events.iter().filter_map(|e| e.project.clone()));
+        let mut seen_projects: std::collections::HashSet<&str> = roots.iter().map(String::as_str).collect();
+        for project in events.iter().filter_map(|e| e.project.as_deref()) {
+            if seen_projects.insert(project) { permitted.push(project.to_owned()); }
+        }
         let words: std::collections::HashSet<String> = user.to_lowercase()
             .split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_' && c != '.')
             .filter(|s| !s.is_empty()).map(str::to_owned).collect();

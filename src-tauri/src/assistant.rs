@@ -857,6 +857,8 @@ struct RowAcc<'a> {
     ended: bool,
     state: &'static str,
     open_tools: Vec<(Option<&'a str>, &'a str, Option<&'a str>)>,
+    /// Count of entries in `open_tools` matching `asks_with_tool`, keeping `open_state()` O(1) instead of O(K).
+    open_asks: usize,
     prompt: Option<&'a str>,
     first_prompt: Option<&'a str>,
     spawned: bool,
@@ -878,6 +880,7 @@ impl<'a> RowAcc<'a> {
             ended: false,
             state: "working",
             open_tools: Vec::new(),
+            open_asks: 0,
             prompt: None,
             first_prompt: None,
             spawned: false,
@@ -893,7 +896,7 @@ impl<'a> RowAcc<'a> {
     fn open_state(&self) -> &'static str {
         if self.open_tools.is_empty() {
             "working"
-        } else if self.open_tools.iter().any(|(_, tool, _)| crate::model::asks_with_tool(tool)) {
+        } else if self.open_asks > 0 {
             "waiting-answer"
         } else {
             "running-tool"
@@ -902,19 +905,24 @@ impl<'a> RowAcc<'a> {
 
     fn apply_kind(&mut self, e: &'a AgentEvent, kind: Kind, call_id: Option<&'a str>, tool: Option<&'a str>) {
         match kind {
-            Kind::SessionEnd => { self.ended = true; self.state = "ended"; self.open_tools.clear(); }
+            Kind::SessionEnd => { self.ended = true; self.state = "ended"; self.open_tools.clear(); self.open_asks = 0; }
             Kind::ToolStart => {
                 self.ended = false;
-                self.open_tools.push((call_id, tool.unwrap_or("tool"), e.detail.as_deref()));
+                let tool = tool.unwrap_or("tool");
+                if crate::model::asks_with_tool(tool) { self.open_asks += 1; }
+                self.open_tools.push((call_id, tool, e.detail.as_deref()));
                 self.state = self.open_state();
                 self.asking = false;
             }
             // The result of a tool the ended turn already closed (a late transcript line) is not new work.
             Kind::ToolEnd if self.rested() => { self.ended = false; }
             Kind::ToolEnd => {
-                match call_id.and_then(|c| self.open_tools.iter().rposition(|(id, _, _)| *id == Some(c))) {
-                    Some(i) => { self.open_tools.remove(i); }
-                    None => { self.open_tools.pop(); }
+                let removed = match call_id.and_then(|c| self.open_tools.iter().rposition(|(id, _, _)| *id == Some(c))) {
+                    Some(i) => Some(self.open_tools.remove(i)),
+                    None => self.open_tools.pop(),
+                };
+                if let Some((_, tool, _)) = removed {
+                    if crate::model::asks_with_tool(tool) { self.open_asks = self.open_asks.saturating_sub(1); }
                 }
                 self.ended = false;
                 self.state = self.open_state();
@@ -925,6 +933,7 @@ impl<'a> RowAcc<'a> {
                 self.ended = false;
                 self.state = turn_end_state(e, self.asking, self.parent.is_some());
                 self.open_tools.clear();
+                self.open_asks = 0;
                 self.asking = false;
             }
             Kind::Error => { self.ended = false; self.state = "error"; }

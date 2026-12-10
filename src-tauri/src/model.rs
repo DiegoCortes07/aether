@@ -127,8 +127,18 @@ pub const TURN_ABORTED: &str = "turn aborted";
 /// Tools whose call is a question to the user that waits for the answer (Claude Code `AskUserQuestion` and
 /// `ExitPlanMode`, Codex `request_user_input`, Gentle Shell `ask_user`/`ask_user_question`).
 pub fn asks_with_tool(tool: &str) -> bool {
-    let t = tool.rsplit([':', '.', '/']).next().unwrap_or(tool).to_ascii_lowercase().replace(['_', '-'], "");
-    matches!(t.as_str(), "askuserquestion" | "exitplanmode" | "requestuserinput" | "askuser" | "askquestion")
+    let tail = tool.rsplit([':', '.', '/']).next().unwrap_or(tool);
+    const TARGETS: &[&[u8]] = &[
+        b"askuserquestion",
+        b"exitplanmode",
+        b"requestuserinput",
+        b"askuser",
+        b"askquestion",
+    ];
+    TARGETS.iter().any(|&target| {
+        let mut it = tail.bytes().filter(|&b| b != b'_' && b != b'-').map(|b| b.to_ascii_lowercase());
+        target.iter().all(|&tb| it.next() == Some(tb)) && it.next().is_none()
+    })
 }
 
 /// Whether an assistant message ends by asking the user something: its last line is a question, or it is a question

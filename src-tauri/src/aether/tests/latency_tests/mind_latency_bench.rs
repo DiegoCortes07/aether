@@ -358,6 +358,31 @@ fn bench_pre_turn_setup_5k_events() -> Value {
     aether.set_prefetch(false);
 
     let mut samples = Vec::new();
+    let mut sub_events = Vec::new();
+    let mut sub_target = Vec::new();
+    let mut sub_world = Vec::new();
+    let mut sub_proj = Vec::new();
+    let mut sub_evidence = Vec::new();
+    let snap = aether.snapshot.get();
+    let missions_vec = aether.assistant.memory().map(|m| m.mission_briefs()).unwrap_or_default();
+    let roots_vec = aether.roots();
+    for _ in 0..3 {
+        let t0 = Instant::now();
+        let evs = aether.assistant.events();
+        sub_events.push(ms(t0.elapsed()));
+        let t1 = Instant::now();
+        let _ = aether.bind_code_target_with("hola", None, &evs, &snap, &missions_vec, &roots_vec);
+        sub_target.push(ms(t1.elapsed()));
+        let t2 = Instant::now();
+        let _ = aether.world_with_events(&snap, &evs, &roots_vec);
+        sub_world.push(ms(t2.elapsed()));
+        let t3 = Instant::now();
+        let _ = aether.project_state.context("hola", &roots_vec, &evs);
+        sub_proj.push(ms(t3.elapsed()));
+        let t4 = Instant::now();
+        let _ = context::evidence(&evs, &snap, None, "hola", now, &missions_vec);
+        sub_evidence.push(ms(t4.elapsed()));
+    }
     for _ in 0..10 {
         let t0 = Instant::now();
         let out = aether.say("hola").unwrap();
@@ -373,6 +398,13 @@ fn bench_pre_turn_setup_5k_events() -> Value {
         "mean_ms": s.mean_ms,
         "min_ms": s.min_ms,
         "max_ms": s.max_ms,
+        "breakdown_median_ms": {
+            "events_clone": stats(sub_events).median_ms,
+            "bind_code_target": stats(sub_target).median_ms,
+            "world_with_events": stats(sub_world).median_ms,
+            "project_state_context": stats(sub_proj).median_ms,
+            "context_evidence": stats(sub_evidence).median_ms,
+        }
     })
 }
 
