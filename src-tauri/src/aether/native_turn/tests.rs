@@ -709,6 +709,35 @@ fn branch_rig(replies: &[&str], native: bool, fake: &Arc<Fake>) -> (Rig, Arc<Env
     (r, envelope)
 }
 
+#[test]
+fn two_agent_accounting_keeps_the_mission_omitted_by_a_native_reply() {
+    use crate::aether::tests::{t9_mission, t9_spawn_count, two_agent_mission_rig, README_SCOPE, TESTS_SCOPE, TWO_AGENT_REQUEST};
+
+    let repo = crate::aether::dispatch::worktree_tests::temp_repo();
+    let first = t9_mission(&repo.repo, "review-readme", README_SCOPE)["args"].clone();
+    let fake = Arc::new(Fake::new(move |mcp, cancel, _| {
+        let (reply, _) = mcp.call("dispatch_mission", first.clone());
+        assert!(reply.contains("preguntó al usuario"), "{reply}");
+        Err(wait_for_cancel(cancel))
+    }));
+    let r = two_agent_mission_rig(&repo, &[r#"{"say":"Listo."}"#]);
+    r.on_the_claude_code_engine();
+    r.aether.attach();
+    let runner = fake.clone();
+    r.aether.set_native_runner_for(Arc::new(move |engine: &str| (engine == "claude").then(|| runner.clone() as Arc<dyn NativeRunner>)));
+
+    let first = r.aether.say(TWO_AGENT_REQUEST).unwrap().reply;
+    assert!(first.starts_with("Para esto necesito tu OK") && first.contains(README_SCOPE), "{first}");
+    assert_eq!(fake.runs.load(Ordering::SeqCst), 1);
+    assert_eq!(t9_spawn_count(&r), 0);
+    let reply = r.aether.say("sí").unwrap().reply;
+    assert!(reply.contains("Creé el worktree"), "{reply}");
+    assert_eq!(t9_spawn_count(&r), 1);
+    let worktrees = repo.root.join("proj-worktrees");
+    assert!(worktrees.join("review-readme").is_dir() && !worktrees.join("review-tests").exists());
+    assert!(reply.to_lowercase().contains("pendiente") && reply.contains(TESTS_SCOPE), "native dispatch lost the omitted scope: {reply}");
+}
+
 fn unused() -> Arc<Fake> { Arc::new(Fake::new(|_, _, _| panic!("the native runner must not run"))) }
 const ENVELOPE_SAY: &str = r#"{"say":"respuesta del sobre"}"#;
 const QUESTION: &str = "¿qué dicen las notas?";

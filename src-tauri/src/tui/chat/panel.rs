@@ -1751,6 +1751,8 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         let width = self.view.get().0;
         let mut cache = self.rendered.borrow_mut();
         if cache.as_ref().is_none_or(|(w, ..)| *w != width) {
+            #[cfg(test)]
+            super::super::perf::layout_panel_miss(cache.is_some());
             let (rows, noted) = super::laid_out(&self.log, width);
             *cache = Some((width, Rc::new(rows), noted));
         }
@@ -1773,6 +1775,8 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
 
     /// Called by the draw: the size of the text area.
     pub(super) fn set_view(&self, width: usize, height: usize) {
+        #[cfg(test)]
+        super::super::perf::layout_chat_frame(width);
         self.view.set((width, height));
         self.scroll.set(self.scroll.get().min(self.max_scroll()));
     }
@@ -2132,7 +2136,11 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         changed |= self.observe_watch();
         // A `!` line that ended (S14): its output, like a command's, at the bottom.
         changed |= self.poll_shell();
-        if changed { self.rendered.take(); }
+        if changed {
+            #[cfg(test)]
+            super::super::perf::layout_dirty_poll(self.rendered.get_mut().is_some());
+            self.rendered.take();
+        }
         // Tasks, state and the tool in use are drawn around the transcript: the frame redraws, its rows stay laid out.
         changed |= header;
         if self._backend.is_some() && self.view_cache.at.elapsed() >= ENGINE_VIEW_EVERY {
@@ -2270,6 +2278,10 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                                 self.tool_started = None;
                             }
                             let applied = self.log.apply(&event);
+                            #[cfg(test)]
+                            if applied && matches!(&event, AetherEvent::SayDelta { .. }) {
+                                super::super::perf::layout_stream_delta();
+                            }
                             changed |= applied;
                             match (&event, self.log.entries.back()) {
                                 (AetherEvent::Cleared, _) => arrived.push(None),

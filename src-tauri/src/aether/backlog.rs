@@ -152,6 +152,103 @@ pub(super) fn steps_seed(steps: &[String]) -> String {
     format!("[AETHER] Quedan tareas pendientes de la petición del usuario: {}. Continúa ahora con la siguiente en orden.\n", steps.join("; "))
 }
 
+/// Recover only a directly requested pair with two distinct, identifiable scopes. A bare count,
+/// a quoted command, and prose about an earlier launch are not enough to open another card.
+fn paired_agent_scopes(request: &str) -> Option<(String, String)> {
+    if request.contains(['«', '»', '“', '”', '"', '`']) { return None; }
+    let (head, scopes) = request.trim().split_once(':')?;
+    let head = head.to_lowercase();
+    let mut words = head.split_whitespace();
+    if !matches!(words.next(), Some("lanza" | "inicia" | "despacha" | "crea" | "arranca"))
+        || !matches!(words.next(), Some("2" | "dos")) || words.next() != Some("agentes") || words.next().is_some()
+    { return None; }
+    let scopes = scope_identity(scopes);
+    if scopes.contains(['?', '!', ';', ':']) || scopes.contains(". ") { return None; }
+    let scopes = scopes.strip_prefix("uno para ")?;
+    let (first, second) = scopes.split_once(" y otro para ")?;
+    let (first, second) = (scope_identity(first), scope_identity(second));
+    let valid = |scope: &str| !scope.is_empty() && scope.chars().count() <= FIRST_TASK_CHARS;
+    (valid(&first) && valid(&second) && first != second && !second.contains(" y otro para ")).then_some((first, second))
+}
+
+fn scope_identity(text: &str) -> String {
+    text.trim().trim_end_matches('.').split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+pub(super) fn paired_start_requires_confirmation(request: &str) -> bool { paired_agent_scopes(request).is_some() }
+
+#[derive(PartialEq, Eq)]
+enum PairRoute { Start, Worktree(String) }
+
+impl PairRoute {
+    fn of(call: &Call) -> Option<Self> {
+        if call.flag("no_task") || call.args.get("live_run_id").is_some() || call.args.get("handoff").is_some() { return None; }
+        match call.tool.as_str() {
+            "start_agent" => Some(Self::Start),
+            "dispatch_mission" if matches!(call.text("isolation").trim(), "" | "worktree") => {
+                let repo = call.args.get("repo")?.as_str()?;
+                crate::assistant::actions::is_literal_absolute_path(repo).then(|| Self::Worktree(repo.trim().to_owned()))
+            }
+            _ => None,
+        }
+    }
+}
+
+pub(super) struct MissingAgent { route: PairRoute, scope: String }
+
+impl MissingAgent {
+    pub(super) fn after_ask(request: &str, call: &Call) -> Option<Self> {
+        let (first, second) = paired_agent_scopes(request)?;
+        let route = PairRoute::of(call)?;
+        // Exact-request handoffs retain their independent scope/policy; never replay a full pair as one agent's brief.
+        if matches!(&route, PairRoute::Worktree(_)) && dispatch::tools::request_needs_handoff(request, &call.text("task")) { return None; }
+        let task = Self::task(call)?;
+        let scope = if task == first { second } else if task == second { first } else { return None };
+        Some(Self { route, scope })
+    }
+
+    fn task(call: &Call) -> Option<String> {
+        let task = match call.args.get("instruction") {
+            None => call.args.get("task"),
+            Some(instruction) if call.args.get("task").is_none() && instruction.as_object().is_some_and(|fields| fields.len() == 1) => instruction.get("objective"),
+            _ => None,
+        };
+        task?.as_str().map(scope_identity)
+    }
+
+    /// Match the other scope, the same launch tool, and (for a mission) the original literal repo.
+    pub(super) fn matches(&self, call: &Call) -> bool {
+        PairRoute::of(call).as_ref() == Some(&self.route) && Self::task(call).is_some_and(|task| task == self.scope)
+    }
+
+    pub(super) fn note(&self) -> String {
+        format!("Quedó pendiente iniciar el otro agente para {}.", crate::assistant::redact(&self.scope))
+    }
+
+    pub(super) fn seed(&self) -> String {
+        let route = match &self.route {
+            PairRoute::Start => "start_agent".to_owned(),
+            PairRoute::Worktree(repo) => format!("dispatch_mission in an isolated Git worktree for repo {}", crate::assistant::redact(repo)),
+        };
+        format!("[AETHER] One agent from the user's pair was already started. Do not repeat it. The only pending launch is {route} with this exact task: {}. It has not been started and requires its own approval. Do not propose other actions.\n", crate::assistant::redact(&self.scope))
+    }
+}
+
+pub(super) enum PairContinuation<'a> { Recover(&'a MissingAgent), NoMoreLaunches }
+
+impl<'a> PairContinuation<'a> {
+    pub(super) fn missing(&self) -> Option<&'a MissingAgent> {
+        match self { Self::Recover(agent) => Some(*agent), Self::NoMoreLaunches => None }
+    }
+
+    pub(super) fn blocks(&self, call: &Call) -> bool {
+        match self {
+            Self::Recover(agent) => !READ_ONLY_TOOLS.contains(&call.tool.as_str()) && !agent.matches(call),
+            Self::NoMoreLaunches => LAUNCH_TOOLS.contains(&call.tool.as_str()),
+        }
+    }
+}
+
 pub(super) struct Backlog {
     /// The question it waits behind.
     question: String,
@@ -165,6 +262,9 @@ pub(super) struct Backlog {
     /// The action calls of the reply past `MAX_QUEUED`.
     overflow: Vec<Call>,
     steps: VecDeque<String>,
+    missing_agent: Option<MissingAgent>,
+    /// The first approval is still open (`Some(true)`), or this paired backlog is already past it (`Some(false)`).
+    pair_waiting: Option<bool>,
     /// Action tools the turn left refused, with the reason (the loop's `unrun`), never a security block.
     pub(super) refused: Vec<(String, String)>,
     /// How many tasks of the reply were already put to the user or run, the call that asked included.
@@ -187,14 +287,52 @@ impl Backlog {
         let refused = unrun.iter().filter(|(_, why)| !why.starts_with("Bloqueado por seguridad")).cloned().collect();
         let total = calls.len() + 1;
         let steps = clean_steps(remaining_steps.iter().cloned()).into();
-        let mut backlog = Self { question: String::new(), request: request.to_owned(), original: None, profile: profile.map(str::to_owned), calls, overflow, steps, refused, attended: 1, total, transport: "envelope" };
+        let missing_agent = MissingAgent::after_ask(request, asking);
+        let pair_waiting = missing_agent.as_ref().map(|_| true);
+        let mut backlog = Self { question: String::new(), request: request.to_owned(), original: None, profile: profile.map(str::to_owned), calls, overflow, steps, missing_agent, pair_waiting, refused, attended: 1, total, transport: "envelope" };
         backlog.asked(&asking.tool);
         (backlog.has_calls() || backlog.unfinished()).then_some(backlog)
     }
 
     pub(super) fn with_original(mut self, original: Option<&str>) -> Self {
+        if self.missing_agent.is_some() && original.is_some_and(|text| paired_agent_scopes(text) != paired_agent_scopes(&self.request)) {
+            self.missing_agent = None;
+            self.pair_waiting = None;
+        }
+        if self.pair_waiting.is_some() { self.filter_pair_launches(); }
         self.original = original.map(str::to_owned);
         self
+    }
+
+    fn filter_pair_launches(&mut self) {
+        // Filter in place after applying the usual queue cap. Keep independent actions in their original order.
+        let mut retained = false;
+        let missing = self.missing_agent.as_ref();
+        self.calls.retain(|call| {
+            if !LAUNCH_TOOLS.contains(&call.tool.as_str()) { return true; }
+            let keep = !retained && missing.is_some_and(|agent| agent.matches(call));
+            retained |= keep;
+            keep
+        });
+        self.overflow.retain(|call| !LAUNCH_TOOLS.contains(&call.tool.as_str()));
+        self.refused.retain(|(tool, _)| !LAUNCH_TOOLS.contains(&tool.as_str()));
+        self.total = self.attended + self.calls.len();
+    }
+
+    pub(super) fn without_more_launches(mut self) -> Self {
+        self.missing_agent = None;
+        self.pair_waiting = Some(false);
+        self.filter_pair_launches();
+        self
+    }
+
+    fn track_queued_pair(&mut self, call: &Call) {
+        if self.pair_waiting.is_some() || !LAUNCH_TOOLS.contains(&call.tool.as_str()) { return; }
+        if let Some(agent) = MissingAgent::after_ask(self.original.as_deref().unwrap_or(&self.request), call) {
+            self.missing_agent = Some(agent);
+            self.pair_waiting = Some(true);
+            self.filter_pair_launches();
+        }
     }
 
     /// The backlog of a native turn: its queued calls came over the MCP bridge, so they read `mcp` when they run.
@@ -203,14 +341,17 @@ impl Backlog {
     pub(super) fn has_calls(&self) -> bool { !self.calls.is_empty() }
 
     /// Whether a continuation is needed for a refused action, an overflow call, or a remaining step.
-    pub(super) fn unfinished(&self) -> bool { self.has_steps() || !self.refused.is_empty() || !self.overflow.is_empty() }
+    pub(super) fn unfinished(&self) -> bool { self.has_steps() || self.missing_agent.is_some() || !self.refused.is_empty() || !self.overflow.is_empty() }
 
     pub(super) fn has_steps(&self) -> bool { !self.steps.is_empty() }
+
+    pub(super) fn tracks_pair(&self) -> bool { self.pair_waiting.is_some() }
 
     pub(super) fn pending_labels(&self) -> Vec<String> {
         bounded_labels(self.calls.iter().chain(&self.overflow).map(call_label)
             .chain(self.refused.iter().map(|(tool, why)| format!("{tool} ({why})")))
-            .chain(self.steps.iter().cloned()), 3 * MAX_QUEUED)
+            .chain(self.steps.iter().cloned()).chain(self.missing_agent.iter()
+                .filter(|agent| !self.calls.iter().any(|call| agent.matches(call))).map(MissingAgent::note)), 3 * MAX_QUEUED)
     }
 
     /// Edits hand concrete calls back to the model too. Count those ahead of the textual steps so reissuing
@@ -221,7 +362,7 @@ impl Backlog {
     }
 
     fn should_continue(&self, ran: bool) -> bool {
-        self.has_steps() || !self.overflow.is_empty() || (ran && !self.refused.is_empty())
+        self.has_steps() || !self.overflow.is_empty() || (ran && !self.refused.is_empty()) || self.missing_agent.is_some()
     }
 
     /// The next queued call, with its place among the tasks of its reply («N de M»).
@@ -272,6 +413,7 @@ impl Backlog {
         let mut items: Vec<String> = self.calls.iter().chain(&self.overflow).map(|call| call_text(call, each)).collect();
         items.extend(self.refused.iter().take(3).map(|(tool, why)| format!("{tool} (se rechazó: {})", clean(why, 120))));
         items.extend(self.steps.iter().cloned());
+        items.extend(self.missing_agent.iter().map(MissingAgent::note));
         Some(format!("quedaron sin hacer estos encargos de la petición «{}», en cola tras una pregunta que se cerró: {}", clean(&self.request, 200), items.join("; ")))
     }
 }
@@ -421,6 +563,13 @@ impl Aether {
         let stopped = || self.stop.load(Ordering::SeqCst);
         // The answer's own reply reaches the screen before the next card does.
         say_head();
+        if backlog.pair_waiting == Some(true) {
+            backlog.pair_waiting = Some(false);
+            if !ran {
+                backlog.missing_agent = None;
+                backlog.filter_pair_launches();
+            }
+        }
         if stopped() || !(backlog.has_calls() || backlog.should_continue(ran)) {
             self.publish_tasks(Vec::new());
             return head;
@@ -431,6 +580,10 @@ impl Aether {
         let mut asked_live_plan = false;
         while !stopped() {
             let Some((call, place, total)) = backlog.next() else { break };
+            if backlog.missing_agent.as_ref().is_some_and(|agent| agent.matches(&call)) {
+                // The concrete second call is being attended; do not send it back to the model as inferred work.
+                backlog.missing_agent = None;
+            }
             self.publish_tasks(backlog.pending_labels());
             // The rows and questions of a call read the transport it came over, not the thread of the user's answer.
             let _transport = crate::persistence::transport_scope(backlog.transport);
@@ -444,6 +597,7 @@ impl Aether {
                 ToolOutcome::Ask(question) => {
                     said.push(format!("Siguiente encargo ({place} de {total}): {question}"));
                     backlog.asked(&call.tool);
+                    backlog.track_queued_pair(&call);
                     asked = true;
                     asked_live_plan = call.tool == super::live_test_tools::PLAN_TOOL;
                     break;
@@ -473,9 +627,27 @@ impl Aether {
         let mut seeds = vec![format!("[AETHER] {status}: {} -> {}\n", clean(&confirmed, 300), answered)];
         seeds.extend(results);
         seeds.extend(backlog.unfinished_seed());
-        match self.think_with_origin(&backlog.request, user_limit, history, session_id, engine, backlog.profile.as_deref(), seeds, backlog.overflow.iter().take(MAX_QUEUED).map(call_label).chain(backlog.steps.iter().cloned()).collect(), CONTINUE_STEPS, false, None, None, backlog.original.as_deref()) {
+        let independent = backlog.has_steps() || !backlog.overflow.is_empty() || !backlog.refused.is_empty();
+        let missing = backlog.missing_agent.as_ref().filter(|_| !independent);
+        if independent {
+            if let Some(agent) = backlog.missing_agent.as_ref() {
+                // Let the existing continuation handle independent unfinished work in order, without more launches.
+                let note = self.finish_turn(&agent.note(), save_transcript);
+                reply = format!("{reply}\n\n{note}");
+            }
+        }
+        if let Some(agent) = missing { seeds.push(agent.seed()); }
+        let pair = missing.map(PairContinuation::Recover)
+            .or_else(|| backlog.pair_waiting.map(|_| PairContinuation::NoMoreLaunches));
+        match self.think_with_origin(&backlog.request, user_limit, history, session_id, engine, backlog.profile.as_deref(), seeds, backlog.overflow.iter().take(MAX_QUEUED).map(call_label).chain(backlog.steps.iter().cloned()).collect(), CONTINUE_STEPS, false, None, None, backlog.original.as_deref(), pair) {
             Ok(continued) if !continued.is_empty() => format!("{reply}\n\n{continued}"),
-            _ => reply,
+            _ => {
+                self.publish_tasks(Vec::new());
+                if let Some(agent) = missing.filter(|_| !stopped()) {
+                    let note = self.finish_turn(&agent.note(), save_transcript);
+                    format!("{reply}\n\n{note}")
+                } else { reply }
+            }
         }
     }
 }

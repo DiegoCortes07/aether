@@ -350,20 +350,22 @@ pub(super) struct Log {
 
 /// The rows of the entries as they were last laid out (`entry_lines`), kept between frames. An entry draws the same rows
 /// while its content, the width and the state of its card stay the same, and laying one out (Markdown, wrapping,
-/// colours) costs far more than finding it here: a conversation that receives text changes one entry per event, and
-/// the others are not laid out again. What a pass over the whole log did not ask for is forgotten at its end (`sweep`),
-/// so this never holds more than the log does.
+/// colours) costs far more than finding it here. One slot can remember the rows for two widths without duplicating
+/// its entry. A whole walk forgets the identities it did not ask for (`sweep`), and even partial walks cannot keep
+/// more than `LAID_MAX` renderings in total.
 #[derive(Debug, Default)]
 struct Laid {
-    /// The width every slot was laid out for; another width empties them.
-    width: usize,
     /// By `Laid::key` of the entry. A slot answers only for an entry equal to its own, so two entries that share a
     /// key never share rows.
     slots: HashMap<u64, Vec<Slot>>,
     /// The walk over the log in course (`lay`): a slot used in it carries its number.
     pass: u64,
-    /// How many slots there are.
+    /// How many entry/place identities there are.
     kept: usize,
+    /// How many width-specific renderings those identities hold.
+    renderings: usize,
+    /// The live draft's bucket, so even a partial walk can forget its previous text.
+    draft_key: Option<u64>,
 }
 
 /// What the rows of an entry depend on besides the entry itself and the width: where it stands in the conversation and
@@ -400,9 +402,31 @@ enum Fold {
 struct Slot {
     entry: Entry,
     place: Place,
+    latest: Rendering,
+    alternate: Option<Rendering>,
+    seen: u64,
+}
+
+#[derive(Debug)]
+struct Rendering {
+    width: usize,
     lines: Vec<Line<'static>>,
     hits: Vec<selector::Hit>,
-    seen: u64,
+}
+
+impl Rendering {
+    fn new(entry: &Entry, width: usize, place: Place) -> Self {
+        let mut hits = Vec::new();
+        let lines = entry_lines(entry, width, place, &mut hits);
+        #[cfg(test)]
+        super::perf::layout_entry_miss(entry, lines.len());
+        Self { width, lines, hits }
+    }
+
+    fn draw(&self, hits: &mut Vec<selector::Hit>) -> Vec<Line<'static>> {
+        hits.extend_from_slice(&self.hits);
+        self.lines.clone()
+    }
 }
 
 impl Laid {
@@ -426,34 +450,65 @@ impl Laid {
 
     /// `entry_lines`, laid out once for an entry, a width and a place.
     fn lines(&mut self, entry: &Entry, width: usize, place: Place, hits: &mut Vec<selector::Hit>) -> Vec<Line<'static>> {
-        if self.width != width {
-            self.slots.clear();
-            self.kept = 0;
-            self.width = width;
-        }
         let (pass, key) = (self.pass, Self::key(entry));
         if let Some(slot) = self.slots.get_mut(&key).and_then(|slots| slots.iter_mut().find(|slot| slot.place == place && slot.entry == *entry)) {
             slot.seen = pass;
-            hits.extend_from_slice(&slot.hits);
-            return slot.lines.clone();
+            if slot.latest.width != width {
+                if let Some(other) = slot.alternate.as_mut().filter(|other| other.width == width) {
+                    std::mem::swap(&mut slot.latest, other);
+                } else {
+                    let previous = std::mem::replace(&mut slot.latest, Rendering::new(entry, width, place));
+                    if slot.alternate.is_some() || self.renderings < LAID_MAX {
+                        self.renderings += usize::from(slot.alternate.replace(previous).is_none());
+                    }
+                }
+            }
+            return slot.latest.draw(hits);
         }
-        let mut own = Vec::new();
-        let lines = entry_lines(entry, width, place, &mut own);
-        hits.extend_from_slice(&own);
-        // The whole walks keep this within the log (`sweep`); should none come while the log changes, it starts again
-        // rather than grow.
-        if self.kept >= LAID_MAX {
-            self.slots.clear();
-            self.kept = 0;
+
+        // No exact entry/place match: this draft supersedes the previously cached one, even on a partial walk.
+        if place.draft { self.forget_draft(); }
+        if self.renderings == LAID_MAX {
+            // Prefer losing one second width to losing an identity's only rendering. If partial walks collected a
+            // full cache of single-width identities without sweeping, fall back to the same bounded reset as before.
+            if let Some(slot) = self.slots.values_mut().flatten().find(|slot| slot.alternate.is_some()) {
+                slot.alternate = None;
+                self.renderings -= 1;
+            } else {
+                #[cfg(test)]
+                super::perf::layout_capacity_reset();
+                self.slots.clear();
+                self.kept = 0;
+                self.renderings = 0;
+                self.draft_key = None;
+            }
         }
-        self.slots.entry(key).or_default().push(Slot { entry: entry.clone(), place, lines: lines.clone(), hits: own, seen: pass });
+        let latest = Rendering::new(entry, width, place);
+        let lines = latest.draw(hits);
+        self.slots.entry(key).or_default().push(Slot { entry: entry.clone(), place, latest, alternate: None, seen: pass });
+        if place.draft { self.draft_key = Some(key); }
         self.kept += 1;
+        self.renderings += 1;
         lines
     }
 
+    fn forget_draft(&mut self) {
+        let Some(key) = self.draft_key.take() else { return };
+        if let std::collections::hash_map::Entry::Occupied(mut bucket) = self.slots.entry(key) {
+            bucket.get_mut().retain(|slot| {
+                if !slot.place.draft { return true; }
+                self.kept -= 1;
+                self.renderings -= 1 + usize::from(slot.alternate.is_some());
+                false
+            });
+            if bucket.get().is_empty() { bucket.remove(); }
+        }
+    }
+
     /// A walk over the log starts: the slots it uses carry its number, and no other walk's.
-    fn begin(&mut self) {
+    fn begin(&mut self, has_draft: bool) {
         self.pass += 1;
+        if !has_draft { self.forget_draft(); }
     }
 
     /// The end of a walk that asked for every entry of the log: a slot it did not use is of an entry that left the log
@@ -461,14 +516,19 @@ impl Laid {
     fn sweep(&mut self) {
         let pass = self.pass;
         self.slots.retain(|_, slots| {
-            slots.retain(|slot| slot.seen == pass);
+            slots.retain(|slot| {
+                if slot.seen == pass { return true; }
+                self.kept -= 1;
+                self.renderings -= 1 + usize::from(slot.alternate.is_some());
+                false
+            });
             !slots.is_empty()
         });
-        self.kept = self.slots.values().map(Vec::len).sum();
     }
 }
 
-/// The most slots `Laid` holds whatever the walks do: twice a full log.
+/// The most retained width-specific row/hit lists (and therefore identities): twice a full log, as before.
+/// This bounds cached renderings, not terminal rows or bytes within one rendering.
 const LAID_MAX: usize = 2 * MAX_ENTRIES;
 
 /// Where a button of the open selector is in the drawn conversation (`drawn`): `width` cells from column `x` of the
@@ -2132,6 +2192,8 @@ struct Shown {
 
 /// `window`, which also notes in `noted` where it drew what a click or a frame looks for.
 fn lay(log: &Log, width: usize, height: usize, offset: usize, mut noted: Option<&mut Noted>) -> Vec<Line<'static>> {
+    #[cfg(test)]
+    let _full_layout = (height == usize::MAX).then(super::perf::FullLayout::start).flatten();
     let need = height.saturating_add(offset);
     let mut out: Vec<Line<'static>> = Vec::new();
     let mut newer: Option<&Entry> = None;
@@ -2140,8 +2202,9 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, mut noted: Option<
     let newest_error = log.entries.iter().rposition(|e| matches!(e, Entry::Error(_)));
     let newest_answer = log.entries.iter().rposition(|e| matches!(e, Entry::Aether { is_final: true, .. }));
     let newest_done = log.entries.iter().rposition(|e| matches!(e, Entry::Done { unchanged: None, .. }));
+    let has_draft = log.draft.is_some() && matches!(log.entries.back(), Some(Entry::Aether { is_final: false, .. }));
     let mut laid = log.laid.borrow_mut();
-    laid.begin();
+    laid.begin(has_draft);
     // Whether the walk reached the oldest entry: then every entry of the log was asked for.
     let mut whole = true;
     // The activity the walk is inside of, and whether the user said anything after the entry it is at.
@@ -2161,7 +2224,7 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, mut noted: Option<
             resend: log.resend && Some(index) == newest_error,
             joined: fold == Fold::Open && matches!((entry, newer), (Entry::Tool { .. }, Some(Entry::Tool { .. }))),
             card: if Some(index) == open_card { log.card } else { Card::Closed },
-            draft: log.draft.is_some() && index + 1 == log.entries.len() && matches!(entry, Entry::Aether { is_final: false, .. }),
+            draft: has_draft && index + 1 == log.entries.len(),
             fold,
         };
         let mut hits = Vec::new();

@@ -376,6 +376,21 @@ impl Op {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LaunchAuthorization { Proposal, Typed }
 
+thread_local! {
+    // Scoped to planning a paired chat mission. The normal mission planner still validates the repository;
+    // this suppresses only the saved-folder shortcut into unattended execution.
+    static PAIRED_MISSION_CONFIRMATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn with_paired_mission_confirmation<T>(plan: impl FnOnce() -> T) -> T {
+    struct Restore<'a>(&'a std::cell::Cell<bool>, bool);
+    impl Drop for Restore<'_> { fn drop(&mut self) { self.0.set(self.1); } }
+    PAIRED_MISSION_CONFIRMATION.with(|current| {
+        let _restore = Restore(current, current.replace(true));
+        plan()
+    })
+}
+
 /// What to say to a new agent once it is ready.
 #[derive(Debug, Clone)]
 struct Followup { task: String, /// Delivered without the user's yes in this chat (so the autonomy switches still apply when it goes out).
@@ -2408,7 +2423,9 @@ impl Aether {
                 resolved = Some((ran, confirmed));
                 let escalate_project = checked_project.filter(|checked| self.delegation_reason.lock().unwrap().as_ref()
                     .is_some_and(|(project, reason)| project == checked && *reason == edit::Reason::VerificationFailed));
-                if is_edit_op && initial_reply.starts_with("Hecho. ") {
+                // A paired backlog owns the remaining launch identity. Keep its concrete calls in order
+                // rather than asking the edit follow-up to reissue them without that identity.
+                if is_edit_op && initial_reply.starts_with("Hecho. ") && !backlog.as_ref().is_some_and(backlog::Backlog::tracks_pair) {
                     let seed = format!(
                         "tool: edit_file -> done: {}\n",
                         initial_reply.trim_start_matches("Hecho. ").trim()
@@ -2424,7 +2441,7 @@ impl Aether {
                     };
                     if let Ok(continued) = self.think_with_origin(
                         request, user_limit, history, session_id, engine, profile, seeds, remaining, steps, true, None, None,
-                        backlog.as_ref().and_then(|b| b.original.as_deref()),
+                        backlog.as_ref().and_then(|b| b.original.as_deref()), None,
                     ) {
                         already_spoken = true;
                         backlog = None;
@@ -2551,7 +2568,7 @@ impl Aether {
         let clauses = backlog::split_chained_request(user);
         let steps = backlog::clean_steps(clauses);
         let steps = if steps.len() > 1 { steps } else { Vec::new() };
-        self.think_with_origin(user, user_limit, history, session_id, engine, profile, Vec::new(), steps, MAX_STEPS, false, None, typed_research, Some(original))
+        self.think_with_origin(user, user_limit, history, session_id, engine, profile, Vec::new(), steps, MAX_STEPS, false, None, typed_research, Some(original), None)
     }
 
     fn think_with_seed(
@@ -2566,7 +2583,7 @@ impl Aether {
         append_unverified_if_plain_say: bool, delegation_only: Option<&Path>, typed_research: Option<&str>,
     ) -> Result<String, AssistantError> {
         self.think_with_origin(user, user_limit, history, session_id, engine, profile, initial_results, remaining_steps,
-            max_steps, append_unverified_if_plain_say, delegation_only, typed_research, None)
+            max_steps, append_unverified_if_plain_say, delegation_only, typed_research, None, None)
     }
 
     fn think_with_origin(
@@ -2578,12 +2595,18 @@ impl Aether {
         delegation_only: Option<&Path>,
         typed_research: Option<&str>,
         original: Option<&str>,
+        pair: Option<backlog::PairContinuation<'_>>,
     ) -> Result<String, AssistantError> {
+        let missing_agent = pair.as_ref().and_then(backlog::PairContinuation::missing);
         let save_transcript = !engine.is_direct_api();
         // The failed-check continuation belongs to its caller: it never publishes prose or changes the queue.
         let finish = |text: &str| if delegation_only.is_some() { String::new() } else {
             self.publish_tasks(Vec::new());
-            self.finish_turn(text, save_transcript)
+            if let Some(agent) = missing_agent.filter(|_| !self.stop.load(Ordering::SeqCst)) {
+                self.finish_turn(&format!("{text}\n\n{}", agent.note()), save_transcript)
+            } else {
+                self.finish_turn(text, save_transcript)
+            }
         };
         let continuing = !initial_results.is_empty();
         let (mut step_ran, mut chain_nudged) = (false, false);
@@ -2993,6 +3016,7 @@ impl Aether {
                 } else { said };
                 let named = unrun.iter().any(|(tool, _)| LAUNCH_TOOLS.contains(&tool.as_str()));
                 let said = if announced && !named { format!("{}\n\n{NOT_LAUNCHED}", said.trim_end()) } else { said };
+                let said = if let Some(agent) = missing_agent { format!("{said}\n\n{}", agent.note()) } else { said };
                 // The final message replaces the streamed draft. Use the same complete text for
                 // the API return, event and history; progress and approval cards keep their own limits.
                 let mut text = protocol::final_answer(&sources.finish(&said, omitted, shortened));
@@ -3049,7 +3073,9 @@ impl Aether {
                 new_calls = true;
                 let launch = LAUNCH_TOOLS.contains(&call.tool.as_str());
                 launch_called |= launch;
-                let outcome = if launch && chain_launch_limit.is_some_and(|limit| launched >= limit) {
+                let outcome = if pair.as_ref().is_some_and(|pair| pair.blocks(call)) {
+                    self.refuse_before_dispatch(&call.tool, "Esta continuación solo permite proponer el agente del encargo pendiente; no repitas el ya iniciado ni cambies su alcance.")
+                } else if launch && chain_launch_limit.is_some_and(|limit| launched >= limit) {
                     self.refuse(&call.tool, "Ya se inició un agente en este turno; la tarea pendiente no pide explícitamente otro lanzamiento.")
                 } else {
                     self.dispatch_call_with_origin(call, user, profile, delegation_only, per_result.saturating_sub(128), Some(&mut sources), original)
@@ -3115,7 +3141,14 @@ impl Aether {
                             let later = &reply.calls[i + 1..];
                             let covered = 1 + later.iter().filter(|c| !READ_ONLY_TOOLS.contains(&c.tool.as_str())).count();
                             let remaining = if !declared.is_empty() { declared } else { remaining_steps.into_iter().skip(covered).collect() };
-                            self.keep_backlog(backlog::Backlog::after_ask(user, profile, call, later, &unrun, &remaining).map(|b| b.with_original(original)));
+                            // The recovered call is the last authorized action. Do not queue calls from that reply
+                            // or rediscover the already attended scope as a new missing agent.
+                            self.keep_backlog(if missing_agent.is_some() { None } else {
+                                backlog::Backlog::after_ask(user, profile, call, later, &unrun, &remaining).map(|b| {
+                                    let b = b.with_original(original);
+                                    if pair.is_some() { b.without_more_launches() } else { b }
+                                })
+                            });
                         }
                         return Ok(if delegation_only.is_some() { question } else { self.finish_turn(&question, save_transcript) });
                     }
@@ -3224,13 +3257,25 @@ impl Aether {
         }) {
             return self.refuse_before_dispatch(&call.tool, "verification_failed: solo se admite delegar en el repositorio comprobado");
         }
+        let confirmation_input = original.unwrap_or(user);
+        let require_mission_confirmation = call.tool == "dispatch_mission"
+            && backlog::MissingAgent::after_ask(confirmation_input, call).is_some();
+        if require_mission_confirmation && self.turn_edits_frozen() {
+            return self.refuse_before_dispatch(&call.tool, "La delegación con handoff requiere una petición separada por agente.");
+        }
         let mut call = call.clone();
         let bound = profile.map_or(Ok(()), |name| profile_intent::bind(&mut call, name));
         match bound.and_then(|()| mediation::prepare(&mut call, user)) {
             Ok(()) => {
                 self.emit(AetherEvent::ToolStart { tool: clean(&call.tool, 40), summary: call_hint(&call) });
                 *self.call_in_flight.lock().unwrap() = Some(clean(&call.tool, 40));
-                let outcome = self.run_tool_with_origin(&call, budget, sources, original);
+                // Both scopes of a tracked pair require separate approval even under auto-spawn.
+                let require_start_confirmation = call.tool == "start_agent" && backlog::paired_start_requires_confirmation(confirmation_input);
+                let outcome = if require_mission_confirmation {
+                    with_paired_mission_confirmation(|| self.run_tool_with_origin(&call, budget, sources, original, false))
+                } else {
+                    self.run_tool_with_origin(&call, budget, sources, original, require_start_confirmation)
+                };
                 // A question that came without a card or a choice of its own still closes the call as waiting.
                 if matches!(outcome, ToolOutcome::Ask(_)) { self.waiting_row(WAITING_ANSWER); }
                 *self.call_in_flight.lock().unwrap() = None;
@@ -3741,10 +3786,10 @@ impl Aether {
     }
 
     fn run_tool_recorded(&self, call: &Call, budget: usize, sources: Option<&mut response::Sources>) -> ToolOutcome {
-        self.run_tool_with_origin(call, budget, sources, None)
+        self.run_tool_with_origin(call, budget, sources, None, false)
     }
 
-    fn run_tool_with_origin(&self, call: &Call, budget: usize, mut sources: Option<&mut response::Sources>, original: Option<&str>) -> ToolOutcome {
+    fn run_tool_with_origin(&self, call: &Call, budget: usize, mut sources: Option<&mut response::Sources>, original: Option<&str>, require_start_confirmation: bool) -> ToolOutcome {
         let bound;
         let call = if matches!(call.tool.as_str(), "recommend_agent" | "dispatch_mission" | "start_agent") && call.args.get("live_run_id").is_some() {
             bound = match self.bind_live_brief(call) { Ok(call) => call, Err(why) => return self.refuse(&call.tool, &why) };
@@ -3805,7 +3850,7 @@ impl Aether {
             live_test_tools::PLAN_TOOL => self.live_test_plan(call),
             live_test_tools::STATUS_TOOL => self.live_test_status(call, budget),
             "live_test_note" => self.live_test_note(call),
-            "start_agent" => self.start_agent(call),
+            "start_agent" => self.start_agent_impl(call, LaunchAuthorization::Proposal, require_start_confirmation),
             "recommend_agent" => self.recommend_agent(call),
             "dispatch_mission" => {
                 let exact = original.filter(|text| {
@@ -4035,10 +4080,9 @@ impl Aether {
         Ok(true)
     }
 
-    fn start_agent(&self, call: &Call) -> ToolOutcome { self.start_agent_with(call, LaunchAuthorization::Proposal) }
-
     // Only canonical saved roots authorize routine local work; event/model wording never does.
     fn saved_local_folder(&self, folder: &str) -> bool {
+        if PAIRED_MISSION_CONFIRMATION.with(std::cell::Cell::get) { return false; }
         projects::guarded(folder, &projects::Access { roots: self.roots(), seen: vec![] }, true)
             .is_ok_and(|path| self.mission_repo_allowed(&path).is_ok())
     }
@@ -4064,6 +4108,10 @@ impl Aether {
     /// in a guarded saved project reuses the audited single-use path without a second yes. Other scopes/tasks retain
     /// confirmation. Model calls and an explicitly empty task still get the task question (`first_task`).
     fn start_agent_with(&self, call: &Call, authorization: LaunchAuthorization) -> ToolOutcome {
+        self.start_agent_impl(call, authorization, false)
+    }
+
+    fn start_agent_impl(&self, call: &Call, authorization: LaunchAuthorization, require_confirmation: bool) -> ToolOutcome {
         let always_ask = authorization == LaunchAuthorization::Typed;
         let epoch = self.launch_epoch();
         let explicit = match self.explicit_no_task("start_agent", call) { Ok(explicit) => explicit, Err(refused) => return refused };
@@ -4121,7 +4169,7 @@ impl Aether {
         let notes = [budget.exceeded.clone(), budget.notes.clone()].into_iter().flatten().collect::<Vec<_>>().join("\n");
         match task {
             Some(task) => self.act_noted(raw, Some(followup(task)), danger,
-                confirm_only || always_ask || call.args.get("live_run_id").is_some() || budget.exceeded.is_some(), (!notes.is_empty()).then_some(notes.as_str())),
+                confirm_only || always_ask || require_confirmation || call.args.get("live_run_id").is_some() || budget.exceeded.is_some(), (!notes.is_empty()).then_some(notes.as_str())),
             None => self.act_noted(raw, None, danger, true, Some(NO_TASK)),
         }
     }

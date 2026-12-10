@@ -509,8 +509,19 @@ impl Board {
 
     fn sync_missions(&mut self, panel: Option<&Panel>, now: u64) -> bool {
         let mut hosted = match panel.and_then(Panel::hosted_snapshot) {
-            Some((at, Ok(s))) => {
-                let changed = self.sync_hosted(s, now);
+            Some((at, Ok(mut sessions))) => {
+                // The worker filtered this listing when it took it. A hide or /clear may have happened since then;
+                // do not let a queued pre-hide listing reinsert a row the user just removed.
+                if let Some(hidden) = panel.and_then(Panel::live_hidden) {
+                    let ids = hidden.ids();
+                    if !ids.is_empty() {
+                        sessions.retain(|s| !ids.contains(&s.id) && !ids.contains(&format!("t-{}", s.id))
+                            && !s.linked_session_id.as_ref().is_some_and(|id| ids.contains(id))
+                            && !s.agents.iter().rev().find(|a| a.running()).or_else(|| s.agents.last())
+                                .and_then(|a| a.session_id.as_ref()).is_some_and(|id| ids.contains(id)));
+                    }
+                }
+                let changed = self.sync_hosted(sessions, now);
                 self.host_seen = Some(at);
                 changed
             },
@@ -1589,8 +1600,8 @@ where
 
 /// What the chat's commands asked of the loop since the last poll (`chat::Request`, terminal-manager S11–S13), in
 /// order. `/open` attaches that exact host terminal in a pane as `o` does, with the keys (a typed `/open` left them in
-/// the input); one the radar does not list is looked for once more in the host's newest snapshot (`/open` right after
-/// `/new` names a terminal the radar has not taken yet), and only then said gone in the note. `/watch` rings the terminal's bell, between two frames:
+/// the input). Consult the newest available host snapshot before resolving that id: `/open` after `/new` may name a
+/// terminal the radar has not taken yet, and a cached row may have been removed. `/watch` rings the terminal's bell, between two frames:
 /// the loop calls this after a poll, never inside `draw`. `/copy` (and `y`, `Y`) puts its text on the clipboard and the
 /// note says how that went, as for a drag. True when the screen needs a new frame.
 #[allow(clippy::too_many_arguments)]
@@ -1612,9 +1623,7 @@ where
     for request in panel.take_requests() {
         match request {
             chat::Request::OpenTerminal(id) => {
-                if !board.hosted.iter().any(|session| session.id == id) {
-                    board.sync_missions(Some(&*panel), crate::collector::now_ms());
-                }
+                board.sync_missions(Some(&*panel), crate::collector::now_ms());
                 match board.hosted.iter().find(|session| session.id == id) {
                     Some(target) => {
                         open_pane(terminal, target, attached, leaving, host)?;
@@ -2045,11 +2054,13 @@ const PANE_TICK: Duration = Duration::from_millis(30);
 const PASTE_GRACE: Duration = Duration::from_millis(20);
 
 /// How long the loop rests from reading the mirror, in times what its last reading took (the copy of the agents' events
-/// and the panels rebuilt from them): the readings then take a fifth of the loop's time at most, however many events the
-/// agents produce and however often a frame is asked for (every key that changes the screen asks for one). What is on
-/// screen is that much older at worst; a reading under `MIRROR_CHEAP` (nothing new to copy) rests nothing.
+/// and the panels rebuilt from them): this caps the share of loop time spent on costly readings. The idle tick samples
+/// at or after that rest; a reading under `MIRROR_CHEAP` (nothing new to copy) adds no rest.
 const MIRROR_REST: u32 = 4;
 const MIRROR_CHEAP: Duration = Duration::from_millis(2);
+
+/// How many nonblocking reads a dirty batch may use before it must draw when the idle work is due.
+const DIRTY_DRAIN_LIMIT: usize = 8;
 
 /// When the mirror may be read again (`MIRROR_REST`).
 struct MirrorPace {
@@ -2061,13 +2072,18 @@ impl MirrorPace {
         Self { after: std::time::Instant::now() }
     }
 
-    /// `Board::sync` with what the mirror offers when a reading is due, and without a reading otherwise (the ages on
-    /// screen still move). True when what is on screen changed.
+    /// `Board::sync` with what the mirror offers when a periodic reading is due, and without a reading otherwise
+    /// (the ages on screen still move). True when what is on screen changed.
     fn sync(&mut self, board: &mut Board, mirror: &mut impl FnMut(Option<&FeedKey>) -> Option<Mirror>) -> bool {
-        let started = std::time::Instant::now();
-        if started < self.after {
+        if std::time::Instant::now() < self.after {
             return board.sync(None, crate::collector::now_ms());
         }
+        self.refresh(board, mirror)
+    }
+
+    /// Read now for an explicit change to the radar; only periodic reads wait for the rest interval.
+    fn refresh(&mut self, board: &mut Board, mirror: &mut impl FnMut(Option<&FeedKey>) -> Option<Mirror>) -> bool {
+        let started = std::time::Instant::now();
         let changed = board.sync(mirror(board.key()), crate::collector::now_ms());
         let cost = started.elapsed();
         self.after = std::time::Instant::now() + if cost < MIRROR_CHEAP { Duration::ZERO } else { cost * MIRROR_REST };
@@ -2167,12 +2183,13 @@ where
     // The line breaks a keystroke paste ended with, put back at the front of `ahead`: each is handled as the burst's,
     // never as an Enter the user pressed (`keys::State::burst_break`, final verifier B1).
     let mut burst_breaks = 0usize;
-    // Something changed the screen and its frame waits until the queued input is handled.
+    // Coalesce queued input into a frame, without letting a permanently ready queue block the idle work.
     let mut dirty = false;
+    let mut drain_reads = 0;
+    let mut refresh_radar = false;
     // When the loop last finished the work of an idle moment (the tick, the look at the attached pane's output). That
-    // work has a deadline of its own: input that changes nothing on screen (a key going up, the mouse moving, the keys
-    // typed into an attached terminal) does not restart the wait for it, so a steady stream of such input cannot keep
-    // the HUD, the radar, the chat and the pane's output off the screen (tui-performance-five-agents S1). The deadline
+    // work has a deadline of its own: input frames do not restart the wait for it, so steady input cannot keep the HUD,
+    // the radar, the chat and the pane's output off the screen (tui-performance-five-agents S1). The deadline
     // counts from the end of the work (`idled`), never from its start: however long a frame took, the input is waited
     // for before the work is due again, so slow frames cannot keep the keys from being read either.
     let mut idle_at = std::time::Instant::now();
@@ -2205,7 +2222,13 @@ where
                 let until_frame = if moving { board.motion.until_next() } else { None };
                 let frame_due = moving && board.motion.phase() != board.phase;
                 if dirty {
-                    next_event(Duration::ZERO)?
+                    if until_idle.is_zero() && drain_reads == DIRTY_DRAIN_LIMIT {
+                        // Show the pending input before the idle work. Unread events stay queued at the source.
+                        None
+                    } else {
+                        drain_reads = (drain_reads + 1).min(DIRTY_DRAIN_LIMIT);
+                        next_event(Duration::ZERO)?
+                    }
                 } else if until_idle.is_zero() {
                     // The idle work is due: it goes first, and the input waiting is read right after it.
                     None
@@ -2350,11 +2373,13 @@ where
             Some(ref event) if *event == scripted_quit() => Action::Quit,
             None if dirty => {
                 dirty = false;
-                last_tick = std::time::Instant::now();
-                idled = true;
-                shown = hud();
-                board.sync_missions(panel.as_ref(), crate::collector::now_ms());
-                pace.sync(&mut board, &mut mirror);
+                drain_reads = 0;
+                // Usually use the board and HUD already on screen. Explicit visibility commands may have changed
+                // the radar by now, so read it before acknowledging their input. Do not move the idle deadline.
+                if std::mem::take(&mut refresh_radar) {
+                    board.sync_missions(panel.as_ref(), crate::collector::now_ms());
+                    pace.refresh(&mut board, &mut mirror);
+                }
                 if let Some(panel) = panel.as_mut() {
                     panel.hold_selection(selection.as_ref().is_some_and(|s| s.dragging()));
                     panel.select_session(board.selected_session());
@@ -2768,6 +2793,10 @@ where
                 _ => {}
             }
         }
+        // `d` and the typed forms use the visibility commands, whose results enter the board through the mirror.
+        // `D` and `/clear` already apply their changes to the board directly via `drop_hidden`.
+        let visibility_action = matches!(&action, Action::Manage(keys::Manage::Remove))
+            || matches!(&action, Action::Command(text) if matches!(command_word(text).0, "hide" | "unhide"));
         // `n`, `x`, `R` on the radar (terminal-manager S8): the typed commands on the selected terminal, or the picker.
         let action = match action {
             Action::Manage(keys::Manage::Handoff) => if open_handoff(&mut state, &board, panel.as_mut()) { Action::Redraw } else { Action::None },
@@ -2982,8 +3011,11 @@ where
                 return Ok(());
             }
             Action::None => {}
-            // Drawn once the queue is empty (the `None if dirty` arm above).
-            _ => dirty = true,
+            // Drawn when the queue drains or the idle deadline caps the batch (the `None if dirty` arm above).
+            _ => {
+                dirty = true;
+                refresh_radar |= visibility_action;
+            }
         }
     }
 }

@@ -522,6 +522,79 @@ fn input_that_changes_nothing_does_not_postpone_the_idle_tick() {
     assert_eq!(draws, 1 + 1, "one frame for the one change; the ticks that found nothing new drew nothing");
 }
 
+#[test]
+fn interactive_refresh_shows_the_draft_before_reading_the_mirror() {
+    use std::cell::Cell;
+
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    let reads = Cell::new(0);
+    let mut reads_at_draw = Vec::new();
+    let mut script = [
+        Some(press(KeyCode::Char('i'))),
+        Some(Event::Paste("visible draft".into())),
+        None,
+        Some(scripted_quit()),
+    ].into_iter();
+    let mut first = true;
+    run_loop_chat(
+        &mut terminal,
+        |_| {
+            // Make the periodic refresh due as the first input arrives, not before the loop reads it.
+            if std::mem::take(&mut first) {
+                std::thread::sleep(TICK);
+            }
+            Ok(script.next().expect("read past the script"))
+        },
+        || None,
+        |_| {
+            reads.set(reads.get() + 1);
+            None
+        },
+        None,
+        || {},
+        || reads_at_draw.push(reads.get()),
+    ).unwrap();
+    let text = screen(&terminal);
+    assert!(text.contains("visible draft"), "the input frame must show the draft: {text}");
+    assert_eq!(reads_at_draw.get(..2), Some(&[1, 1][..]), "the initial and first input frames must use the same mirror read");
+}
+
+#[test]
+fn interactive_refresh_polls_during_a_continuously_ready_dirty_queue() {
+    use std::cell::Cell;
+
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    let mirror_reads = Cell::new(0);
+    let mut started = None::<std::time::Instant>;
+    let mut hud_reads = 0;
+    run_loop_chat(
+        &mut terminal,
+        |_| {
+            let start = *started.get_or_insert_with(std::time::Instant::now);
+            if mirror_reads.get() > 1 || start.elapsed() >= TICK * 3 {
+                return Ok(Some(scripted_quit()));
+            }
+            // Every event dirties the frame and the source never returns an empty queue.
+            std::thread::sleep(Duration::from_millis(10));
+            Ok(Some(Event::Resize(120, 30)))
+        },
+        || {
+            hud_reads += 1;
+            Some(hud_model(if hud_reads == 1 { "Conectando…" } else { "Observador conectado" }, &[], None, 0))
+        },
+        |_| {
+            mirror_reads.set(mirror_reads.get() + 1);
+            None
+        },
+        None,
+        || {},
+        || {},
+    ).unwrap();
+    assert!(mirror_reads.get() > 1, "the periodic mirror refresh must not wait for the queue to empty");
+    let text = screen(&terminal);
+    assert!(text.lines().next().unwrap().contains("● en línea"), "the refreshed HUD must reach the screen: {text}");
+}
+
 mod shutdown_tests {
     use super::super::guard::{Guard, Term};
     use super::super::{shutdown, Exit, Stop};
@@ -6208,6 +6281,15 @@ mod terminal_management {
         frame.split_whitespace().collect::<Vec<_>>().join(" ").contains(text)
     }
 
+    fn radar_rows(frame: &str) -> String {
+        let mut lines = frame.lines();
+        let top = lines.find(|line| line.starts_with("╭ Radar ")).expect("visible radar");
+        let right = top.chars().position(|ch| ch == '╮').expect("radar right border");
+        lines.take_while(|line| line.starts_with('│'))
+            .map(|line| line.chars().skip(1).take(right - 1).collect::<String>())
+            .collect::<Vec<_>>().join("\n")
+    }
+
     #[test]
     fn n_picks_a_program_and_the_selected_sessions_folder_and_aether_asks_before_starting_it() {
         let (rig, panel) = Rig::new(|folder| vec![agent("a1", "build", folder, true)]);
@@ -6341,6 +6423,80 @@ mod terminal_management {
         assert!(says(&aether_note(&frame), NOTHING_TO_REMOVE), "{frame}");
     }
 
+    #[test]
+    fn an_open_request_rechecks_a_cached_terminal_against_the_pending_host_snapshot() {
+        let (rig, mut panel) = Rig::new(|_| vec![]);
+        let target = hosted("removed-id");
+        let host = terminal_view::FakeHost::start(vec![target.clone()], &[]);
+        let mut board = Board::default();
+        board.sync_hosted(vec![target], crate::collector::now_ms());
+        assert_eq!(board.hosted[0].id, "removed-id");
+        // The observation publishes the empty first listing before starting its second. The board still holds the
+        // old row, and no one has drained the pending host snapshot.
+        let started = std::time::Instant::now();
+        while rig.listed() < 2 {
+            assert!(started.elapsed() < Duration::from_secs(5), "the observation never published");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panel.push_request(chat::Request::OpenTerminal("removed-id".into()));
+        let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
+        let (mut state, mut attached, mut leaving, mut selection) = (State::default(), None, Vec::new(), None);
+        let changed = answer_requests(&mut terminal, &mut panel, &mut board, &mut state, &mut attached, &mut leaving, &mut selection, &host.config()).unwrap();
+        let opened = attached.is_some();
+        leaving.extend(attached.take().map(terminal_view::Attached::close).unwrap_or_default());
+        for worker in leaving {
+            let _ = worker.join();
+        }
+        assert!(changed);
+        assert!(!opened, "a cached hit must not attach after the host removed it");
+        assert_eq!(panel.note(), Some("La terminal t-removed-id ya no está en el radar; no se abrió nada."));
+        assert_eq!(host.count("attach"), 0);
+    }
+
+    #[test]
+    fn d_shows_the_completed_hide_on_the_first_input_frame() {
+        use std::cell::Cell;
+
+        let (rig, panel) = Rig::new(|_| vec![]);
+        let mut event = AgentEvent::new(crate::model::Agent::Claude, "s-ajena", crate::collector::now_ms() - 1_000, crate::model::Kind::Prompt);
+        event.project = Some(r"C:\ajeno\first-frame-radar".into());
+        rig.store.push(event);
+        let mut terminal = Terminal::new(TestBackend::new(140, 60)).unwrap();
+        let frames = Cell::new(0);
+        let mut step = 0;
+        let source = |_| -> io::Result<Option<Event>> {
+            step += 1;
+            match step {
+                1 => Ok(Some(press(KeyCode::Char('d')))),
+                2 => {
+                    let started = std::time::Instant::now();
+                    while !rig.store.hidden().contains("s-ajena") {
+                        assert!(started.elapsed() < Duration::from_secs(5), "the hide command never completed");
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Ok(None)
+                }
+                3 => Ok(Some(scripted_quit())),
+                _ => panic!("read past the script"),
+            }
+        };
+        let mirror = |last: Option<&FeedKey>| {
+            // Make the changed visibility available for the first input frame only, so a later periodic read
+            // cannot mask a stale frame. Unchanged visibility does not produce another event snapshot.
+            (frames.get() < 2).then(|| {
+                let key = [u64::from(rig.store.hidden().contains("s-ajena")), 0, 0];
+                Mirror { key, coverage: Coverage::Live, offset_min: 0, events: (last != Some(&key)).then(|| rig.store.snapshot()) }
+            })
+        };
+        run_loop_hosted(&mut terminal, source, || None, mirror, Some(panel), || {}, || frames.set(frames.get() + 1), board(), crate::terminal::client::ClientConfig::for_app()).unwrap();
+        let frame = screen(&terminal);
+        assert!(frames.get() >= 2, "the action must draw a frame");
+        let rows = radar_rows(&frame);
+        assert!(rows.contains("sin sesiones activas"), "the first input frame must show an empty radar:\n{rows}");
+        assert!(rig.store.hidden().contains("s-ajena"));
+        assert!(rig.store.snapshot().is_empty() && rig.host.log().is_empty());
+    }
+
     /// A rig whose radar has a session Radar only observes (`s-ajena`) and a live hosted terminal (`t-a1`), and the
     /// board that lists the session.
     fn crowded_radar() -> (Rig, Panel, Board) {
@@ -6379,6 +6535,8 @@ mod terminal_management {
         assert!(rig.store.hidden().contains("s-ajena") && rig.store.hidden().contains("t-a1"), "{frame}");
         let note = aether_note(&frame);
         assert!(says(&note, "Oculté 2 filas del radar") && says(&note, "Conversación limpiada"), "{frame}");
+        let rows = radar_rows(&frame);
+        assert!(rows.contains("sin sesiones activas"), "no cleared row may reappear on the radar:\n{rows}");
         assert!(rig.host.log().is_empty() && rig.asked() == 0, "nothing stopped, nothing asked\n{frame}");
         assert_eq!(rig.model.load(Ordering::SeqCst), 0);
         let (rig, panel, board) = crowded_radar();

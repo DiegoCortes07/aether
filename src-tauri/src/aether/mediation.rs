@@ -58,6 +58,10 @@ pub(super) fn prepare(call: &mut Call, user: &str) -> Result<(), String> {
     match policy::danger(user) {
         // If the rendered payload is also denied, let the normal handler record its blocked audit.
         Danger::Deny(why) if !matches!(policy::danger(&rendered), Danger::Deny(_)) => {
+            if call.tool == "message_agent" {
+                // Keep the source and guidance visible in the short refusal shown in chat.
+                return Err(format!("Bloqueado por seguridad en tu petición. Indica solo el encargo. Motivo: {why}"));
+            }
             return Err(format!("Bloqueado por seguridad: {why}"));
         }
         Danger::Max(original) if !matches!(policy::danger(&rendered), Danger::Max(rendered) if original.iter().all(|why| rendered.contains(why))) => {

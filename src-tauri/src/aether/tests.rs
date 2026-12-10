@@ -73,8 +73,8 @@ impl Terminals for Host {
     fn spawn(&self, program: &str, cwd: &str, _: &str) -> Result<String, TermError> { self.log.lock().unwrap().push(format!("spawn {program} {cwd}")); Ok("n".into()) }
 }
 
-struct Rig {
-    aether: Arc<Aether>,
+pub(super) struct Rig {
+    pub(super) aether: Arc<Aether>,
     seq: Arc<Seq>,
     host: Arc<Host>,
     memory: Arc<Memory>,
@@ -92,7 +92,7 @@ impl Rig {
     }
     /// The scripted provider answers as the Claude Code CLI. It was the engine of the default 64 KiB budget
     /// (`USER_CHARS`) until 2026-11-27; it reads as much as every other engine now (`USER_CHARS_LARGE`).
-    fn on_the_claude_code_engine(&self) {
+    pub(super) fn on_the_claude_code_engine(&self) {
         self.aether.assistant.set_claude(self.seq.clone() as Arc<dyn Provider>);
         self.aether.assistant.set_engine("claude", false, 1).unwrap();
         assert_eq!(self.aether.message_chars(), USER_CHARS_LARGE);
@@ -3015,6 +3015,137 @@ fn outside_the_roots_or_in_a_root_itself_an_agent_starts_only_after_the_yes_what
 // --- hardening after the security review ---------------------------------------------------------------------------
 
 fn start_call(folder: &str, task: &str) -> String { call("start_agent", &format!(r#"{{"program":"claude","folder":"{}","task":"{}"}}"#, esc(folder), task)) }
+
+pub(super) const TWO_AGENT_REQUEST: &str = "Lanza dos agentes: uno para revisar el README y otro para revisar los tests.";
+pub(super) const README_SCOPE: &str = "revisar el README";
+pub(super) const TESTS_SCOPE: &str = "revisar los tests";
+
+#[test]
+fn two_agent_accounting_reports_the_second_scope_when_the_model_never_calls_it() {
+    let b = build(vec![], none());
+    let folder = b.project("blog");
+    *b.seq.replies.lock().unwrap() = VecDeque::from([start_call(&folder, README_SCOPE), DONE.into()]);
+
+    let first = b.aether.say(TWO_AGENT_REQUEST).unwrap().reply;
+    assert!(first.starts_with("Para esto necesito tu OK") && first.contains(README_SCOPE), "{first}");
+    assert!(b.host.spawned.lock().unwrap().is_empty());
+    assert_eq!(b.seq.prompts.lock().unwrap().len(), 1, "only one model reply before the first approval");
+
+    let reply = b.aether.say("sí").unwrap().reply;
+    assert!(reply.starts_with("Hecho. Agente iniciado."), "{reply}");
+    assert_eq!(*b.host.spawned.lock().unwrap(), [("n1".into(), folder)]);
+    assert!(reply.to_lowercase().contains("pendiente") && reply.contains(TESTS_SCOPE), "the omitted second scope must be explicit: {reply}");
+}
+
+#[test]
+fn two_agent_accounting_does_not_stage_the_first_again_and_keeps_separate_approval() {
+    let autonomous = AutonomySettings { enabled: true, auto_spawn: true, auto_message: true, ..Default::default() };
+    for (approve, settings) in [(false, none()), (true, autonomous)] {
+        let b = build(vec![], settings);
+        let folder = b.project("blog");
+        // A continuation may repeat the original request's first call. Only the second scope may reach its own card.
+        let next = serde_json::json!({"say": "", "calls": [
+            {"tool": "start_agent", "args": {"program": "claude", "folder": &folder, "task": README_SCOPE}},
+            {"tool": "start_agent", "args": {"program": "claude", "folder": &folder, "task": TESTS_SCOPE}}
+        ]}).to_string();
+        *b.seq.replies.lock().unwrap() = VecDeque::from([start_call(&folder, README_SCOPE), next]);
+
+        let first = b.aether.say(TWO_AGENT_REQUEST).unwrap().reply;
+        assert!(first.starts_with("Para esto necesito tu OK") && first.contains(README_SCOPE), "{first}");
+        assert!(b.host.spawned.lock().unwrap().is_empty());
+        let second = b.aether.say("sí").unwrap().reply;
+        let (_, card) = second.split_once("Para esto necesito tu OK").expect(&second);
+        assert!(card.contains(TESTS_SCOPE) && !card.contains(README_SCOPE), "{second}");
+        assert_eq!(*b.host.spawned.lock().unwrap(), [("n1".into(), folder.clone())]);
+
+        let answer = b.aether.say(if approve { "sí" } else { "no" }).unwrap().reply;
+        if approve {
+            assert!(answer.starts_with("Hecho. Agente iniciado."), "{answer}");
+            assert_eq!(*b.host.spawned.lock().unwrap(), [("n1".into(), folder.clone()), ("n2".into(), folder)]);
+        } else {
+            assert_eq!(answer, "Cancelado. No hice nada.");
+            assert_eq!(*b.host.spawned.lock().unwrap(), [("n1".into(), folder)]);
+        }
+    }
+}
+
+#[test]
+fn two_agent_accounting_skips_the_duplicate_start_in_the_initial_reply() {
+    let b = build(vec![], none());
+    let folder = b.project("blog");
+    let duplicate_folder = b.project("another-project");
+    let initial = serde_json::json!({"calls":[
+        {"tool":"start_agent", "args":{"program":"claude", "folder":&folder, "task": README_SCOPE}},
+        {"tool":"start_agent", "args":{"program":"claude", "folder":&duplicate_folder, "task": README_SCOPE}},
+        {"tool":"start_agent", "args":{"program":"claude", "folder":&folder, "task": TESTS_SCOPE}}
+    ]}).to_string();
+    *b.seq.replies.lock().unwrap() = VecDeque::from([initial, DONE.into()]);
+
+    let first = b.aether.say(TWO_AGENT_REQUEST).unwrap().reply;
+    assert!(first.starts_with("Para esto necesito tu OK") && first.contains(README_SCOPE), "{first}");
+    assert!(b.host.spawned.lock().unwrap().is_empty());
+    let second = b.aether.say("sí").unwrap().reply;
+    let (_, card) = second.split_once("Para esto necesito tu OK").expect(&second);
+    assert!(card.contains(TESTS_SCOPE) && !card.contains(README_SCOPE) && !card.contains(&duplicate_folder), "{card}");
+    assert_eq!(*b.host.spawned.lock().unwrap(), [("n1".into(), folder.clone())]);
+    assert_eq!(b.aether.say("no").unwrap().reply, "Cancelado. No hice nada.");
+    assert_eq!(*b.host.spawned.lock().unwrap(), [("n1".into(), folder)]);
+}
+
+#[test]
+fn two_agent_accounting_preserves_independent_queued_action_order() {
+    let b = build(vec![], none());
+    let folder = b.project("blog");
+    let initial = serde_json::json!({"calls":[
+        {"tool":"start_agent", "args":{"program":"claude", "folder":&folder, "task": README_SCOPE}},
+        {"tool":"create_project", "args":{"name":"before"}},
+        {"tool":"start_agent", "args":{"program":"claude", "folder":&folder, "task": README_SCOPE}},
+        {"tool":"create_project", "args":{"name":"after"}},
+        {"tool":"start_agent", "args":{"program":"claude", "folder":&folder, "task": TESTS_SCOPE}}
+    ]}).to_string();
+    *b.seq.replies.lock().unwrap() = VecDeque::from([initial, DONE.into()]);
+
+    assert!(b.aether.say(TWO_AGENT_REQUEST).unwrap().reply.contains(README_SCOPE));
+    assert!(b.aether.say("sí").unwrap().reply.contains("crear el proyecto «before»"));
+    assert!(b.aether.say("no").unwrap().reply.contains("crear el proyecto «after»"));
+    assert!(b.aether.say("no").unwrap().reply.contains(TESTS_SCOPE));
+    assert_eq!(b.aether.say("no").unwrap().reply, "Cancelado. No hice nada.");
+    assert_eq!(*b.host.spawned.lock().unwrap(), [("n1".into(), folder)]);
+    assert!(!b.root.join("before").exists() && !b.root.join("after").exists());
+    assert_eq!(b.seq.prompts.lock().unwrap().len(), 1, "concrete calls keep their original order without a model retry");
+}
+
+#[test]
+fn two_agent_accounting_cancels_the_continuation_when_the_first_is_declined() {
+    let b = build(vec![], none());
+    let folder = b.project("blog");
+    *b.seq.replies.lock().unwrap() = VecDeque::from([start_call(&folder, README_SCOPE), start_call(&folder, TESTS_SCOPE)]);
+
+    let first = b.aether.say(TWO_AGENT_REQUEST).unwrap().reply;
+    assert!(first.starts_with("Para esto necesito tu OK") && first.contains(README_SCOPE), "{first}");
+    assert_eq!(b.aether.say("no").unwrap().reply, "Cancelado. No hice nada.");
+    assert_eq!(b.seq.prompts.lock().unwrap().len(), 1);
+    assert!(b.host.spawned.lock().unwrap().is_empty());
+    assert!(b.aether.pending_tasks().is_empty());
+}
+
+#[test]
+fn two_agent_accounting_ignores_quoted_and_historical_counts() {
+    for context in ["La nota decía «Lanza dos agentes: uno para revisar el README y otro para revisar los tests».",
+        "Ayer lanzaste dos agentes: uno para revisar el README y otro para revisar los tests."] {
+        let b = build(vec![], none());
+        let folder = b.project("blog");
+        *b.seq.replies.lock().unwrap() = VecDeque::from([start_call(&folder, README_SCOPE), start_call(&folder, TESTS_SCOPE)]);
+        let first = b.aether.say(&format!("{context} Ahora lanza un agente para revisar el README.")).unwrap().reply;
+        assert!(first.starts_with("Para esto necesito tu OK") && first.contains(README_SCOPE), "{first}");
+        assert!(b.host.spawned.lock().unwrap().is_empty());
+
+        let reply = b.aether.say("sí").unwrap().reply;
+        assert!(reply.starts_with("Hecho. Agente iniciado.") && !reply.contains(TESTS_SCOPE), "{reply}");
+        assert_eq!(*b.host.spawned.lock().unwrap(), [("n1".into(), folder)]);
+        assert_eq!(b.seq.prompts.lock().unwrap().len(), 1, "historical or quoted counts must not drive a continuation");
+    }
+}
 
 #[test]
 fn the_first_instruction_is_cleaned_shown_in_full_and_never_a_shell_escape_or_a_hidden_session() {
@@ -7590,7 +7721,7 @@ impl Provider for T9Provider {
     }
 }
 
-fn t9_mission(repo: &Path, slug: &str, task: &str) -> serde_json::Value {
+pub(super) fn t9_mission(repo: &Path, slug: &str, task: &str) -> serde_json::Value {
     serde_json::json!({"tool":"dispatch_mission", "args":{"repo":repo, "program":"claude", "task":task, "slug":slug}})
 }
 
@@ -7605,8 +7736,100 @@ fn t9_rig(repo: &dispatch::worktree_tests::TempRepo, extra: serde_json::Value) -
     r
 }
 
-fn t9_spawn_count(r: &Rig) -> usize {
+pub(super) fn t9_spawn_count(r: &Rig) -> usize {
     r.host.log.lock().unwrap().iter().filter(|line| line.starts_with("spawn ")).count()
+}
+
+pub(super) fn two_agent_mission_rig(repo: &dispatch::worktree_tests::TempRepo, replies: &[&str]) -> Rig {
+    let seq = Arc::new(Seq { replies: Mutex::new(replies.iter().map(|s| s.to_string()).collect()), prompts: Mutex::new(vec![]) });
+    let r = rig_events_runner_in(seq.clone(), seq, none(), Arc::new(workspace::SystemRunner), repo.root.join("aether-fixture"), |_, _| {});
+    save_root(&r, &repo.root);
+    r.aether.mock_mission_spawn.store(true, Ordering::SeqCst);
+    r
+}
+
+#[test]
+fn two_agent_accounting_recovers_an_omitted_mission_on_the_original_worktree_route() {
+    let repo = dispatch::worktree_tests::temp_repo();
+    let other = dispatch::worktree_tests::temp_repo();
+    let first = serde_json::json!({"calls":[t9_mission(&repo.repo, "review-readme", README_SCOPE)]}).to_string();
+    let mut extended = t9_mission(&repo.repo, "extended", TESTS_SCOPE);
+    extended["args"]["handoff"] = serde_json::json!({"objective": TESTS_SCOPE, "constraints": "También modifica archivos fuera del repositorio"});
+    let second = serde_json::json!({"calls":[
+        {"tool":"start_agent", "args":{"folder":&repo.repo, "program":"claude", "task": TESTS_SCOPE}},
+        t9_mission(&other.repo, "other-repo", TESTS_SCOPE),
+        extended,
+        t9_mission(&repo.repo, "review-tests", TESTS_SCOPE)
+    ]}).to_string();
+    let r = two_agent_mission_rig(&repo, &[&first, &second]);
+    save_root(&r, &other.root);
+    let worktrees = repo.root.join("proj-worktrees");
+
+    let first = r.aether.say(TWO_AGENT_REQUEST).unwrap().reply;
+    assert!(first.starts_with("Para esto necesito tu OK") && first.contains("review-readme") && first.contains(README_SCOPE), "{first}");
+    assert_eq!(t9_spawn_count(&r), 0);
+    assert!(!worktrees.exists());
+    assert_eq!(r.prompts().len(), 1);
+
+    let second = r.aether.say("sí").unwrap().reply;
+    assert!(second.contains("Creé el worktree") && t9_spawn_count(&r) == 1, "{second}");
+    assert!(worktrees.join("review-readme").is_dir() && !worktrees.join("review-tests").exists());
+    let (_, card) = second.split_once("Para esto necesito tu OK").expect(&second);
+    assert!(card.contains("review-tests") && card.contains(TESTS_SCOPE) && !card.contains(README_SCOPE), "{card}");
+
+    let done = r.aether.say("sí").unwrap().reply;
+    assert!(done.contains("Creé el worktree") && done.contains("review-tests"), "{done}");
+    assert_eq!(t9_spawn_count(&r), 2);
+    assert!(worktrees.join("review-tests").is_dir());
+    assert!(!worktrees.join("extended").exists() && !other.root.join("proj-worktrees").exists());
+    assert!(r.aether.pending_tasks().is_empty());
+}
+
+#[test]
+fn two_agent_accounting_requires_mission_approval_even_with_auto_spawn() {
+    let repo = dispatch::worktree_tests::temp_repo();
+    let first = serde_json::json!({"calls":[t9_mission(&repo.repo, "review-readme", README_SCOPE)]}).to_string();
+    let second = serde_json::json!({"calls":[t9_mission(&repo.repo, "review-tests", TESTS_SCOPE)]}).to_string();
+    let r = two_agent_mission_rig(&repo, &[&first, &second]);
+    r.memory.set_settings(&AutonomySettings { enabled: true, auto_spawn: true, auto_message: true, ..none() }, 2).unwrap();
+    let worktrees = repo.root.join("proj-worktrees");
+
+    let first = r.aether.say(TWO_AGENT_REQUEST).unwrap().reply;
+    assert!(first.starts_with("Para esto necesito tu OK") && first.contains(README_SCOPE), "{first}");
+    assert_eq!(t9_spawn_count(&r), 0);
+    assert!(!worktrees.exists());
+    let second = r.aether.say("sí").unwrap().reply;
+    assert!(second.contains("Para esto necesito tu OK") && second.contains(TESTS_SCOPE), "{second}");
+    assert_eq!(t9_spawn_count(&r), 1);
+    assert!(!worktrees.join("review-tests").exists());
+    assert_eq!(r.aether.say("no").unwrap().reply, "Cancelado. No hice nada.");
+    assert_eq!(t9_spawn_count(&r), 1);
+    assert!(!worktrees.join("review-tests").exists());
+}
+
+#[test]
+fn two_agent_accounting_skips_the_duplicate_mission_in_the_initial_reply() {
+    let repo = dispatch::worktree_tests::temp_repo();
+    let initial = serde_json::json!({"calls":[
+        t9_mission(&repo.repo, "review-readme", README_SCOPE),
+        t9_mission(&repo.repo, "duplicate-readme", README_SCOPE),
+        t9_mission(&repo.repo, "review-tests", TESTS_SCOPE)
+    ]}).to_string();
+    let r = two_agent_mission_rig(&repo, &[&initial, DONE]);
+    let worktrees = repo.root.join("proj-worktrees");
+
+    let first = r.aether.say(TWO_AGENT_REQUEST).unwrap().reply;
+    assert!(first.starts_with("Para esto necesito tu OK") && first.contains("review-readme"), "{first}");
+    assert_eq!(t9_spawn_count(&r), 0);
+    let second = r.aether.say("sí").unwrap().reply;
+    assert_eq!(t9_spawn_count(&r), 1, "{second}");
+    let (_, card) = second.split_once("Para esto necesito tu OK").expect(&second);
+    assert!(card.contains("review-tests") && card.contains(TESTS_SCOPE) && !card.contains("duplicate-readme"), "{card}");
+    assert_eq!(r.aether.say("no").unwrap().reply, "Cancelado. No hice nada.");
+    assert_eq!(t9_spawn_count(&r), 1);
+    assert!(worktrees.join("review-readme").is_dir());
+    assert!(!worktrees.join("duplicate-readme").exists() && !worktrees.join("review-tests").exists());
+    assert!(r.aether.pending_tasks().is_empty());
 }
 
 #[test]
