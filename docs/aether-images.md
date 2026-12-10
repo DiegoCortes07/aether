@@ -91,3 +91,5 @@ in the data root's `pastes` folder; Codex's copy lives only for its run.
 - A provider may still refuse an image of its own accord (dimensions, a model without vision behind a compat row); the
   turn then fails with that provider's usual error.
 - A message recalled from the input history carries its markers as text only.
+- Codex reads images from files: each turn writes them as `aether-image-*` next to its working files and deletes them
+  when the turn ends; if AETHER dies mid-turn they stay behind.

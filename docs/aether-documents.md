@@ -9,7 +9,7 @@ process and hands it over like any text file. Code: `src-tauri/src/assistant/loo
 
 | Format | Recognized by | What the engine gets |
 |---|---|---|
-| PDF | `%PDF-` in the first KiB, whatever the name | `[PDF · N página(s) …]`, then `--- página i de N ---` and the page's text |
+| PDF | `%PDF-` at the first byte, whatever the name (or within the first KiB of a file named `.pdf`) | `[PDF · N página(s) …]`, then `--- página i de N ---` and the page's text |
 | Word `.docx` `.docm` `.dotx` `.dotm` | ZIP container + name | Paragraphs one per line, tabs and breaks kept, table cells joined by ` \| `, then headers, footers, footnotes and endnotes |
 | Spreadsheets `.xlsx` `.xlsm` `.xltx` `.xltm` `.xlsb` `.xlam` `.ods` `.xls` | ZIP or OLE container + name | One block per sheet `--- hoja i de N: «Nombre» (A1:D20, …) ---`, then `fila N: a \| b \| c` with the calculated values; empty rows are skipped |
 
@@ -40,7 +40,10 @@ Extraction sits behind the existing checks; nothing about access changed:
 | Cells of one sheet | calamine's own cap | The sheet says `(no se pudo leer esta hoja)` |
 | Time | 20 s per document | `extraer el texto del PDF tardó más de 20 s: se abandonó` |
 
-The extraction runs on its own thread. A parser that panics on a malformed file becomes a refusal ("está dañado o usa
+The extraction runs on its own thread. A thread that passes the time limit is abandoned, not stopped: it finishes on its
+own, bounded by the file size. A sheet whose cells sit far apart (A1 and XFD2000) is laid out densely by calamine up
+to its cap of 100 million cells, so such a crafted workbook can take seconds and a lot of memory before it is read or
+refused. A parser that panics on a malformed file becomes a refusal ("está dañado o usa
 algo que el lector no entiende"), and its panic message is not printed over the terminal UI.
 
 ## What cannot be read, and what the engine is told

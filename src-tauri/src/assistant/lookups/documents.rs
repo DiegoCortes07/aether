@@ -65,8 +65,10 @@ fn extension(path: &Path) -> String {
 /// is. `None`: not a document this module reads; the caller treats it as text or as binary, as before.
 pub(crate) fn sniff(head: &[u8], path: &Path) -> Option<Kind> {
     let ext = extension(path);
-    // PDF readers accept the header anywhere in the first KiB (some files carry a few bytes before it).
-    if head.iter().take(1024).position(|b| *b == b'%').is_some_and(|at| head[at..].starts_with(PDF_MAGIC)) {
+    // A PDF starts with its header. PDF readers also accept it later in the first KiB (some files carry a few bytes
+    // before it), but only a file named .pdf is taken that way: a text that merely mentions the header stays text.
+    let header_later = || head[..head.len().min(1024)].windows(PDF_MAGIC.len()).any(|w| w == PDF_MAGIC);
+    if head.starts_with(PDF_MAGIC) || (ext == "pdf" && header_later()) {
         return Some(Kind::Pdf);
     }
     let word = matches!(ext.as_str(), "docx" | "docm" | "dotx" | "dotm");

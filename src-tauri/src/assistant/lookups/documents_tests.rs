@@ -252,3 +252,10 @@ fn a_parser_panic_is_a_refusal_and_prints_nothing() {
 fn a_document_over_the_size_limit_is_named_with_its_size() {
     assert_eq!(too_large(Kind::Pdf, 40 * 1024 * 1024), "el PDF pesa 40 MiB y solo se leen documentos de hasta 32 MiB");
 }
+
+#[test]
+fn a_text_file_that_mentions_the_pdf_header_is_not_a_pdf() {
+    assert_eq!(sniff(b"# Notes\nA PDF starts with %PDF-1.7\n", Path::new("notes.md")), None);
+    assert_eq!(sniff(b"garbage before\n%PDF-1.4\n", Path::new("scan.pdf")), Some(Kind::Pdf), "a named PDF may carry bytes before its header");
+    assert_eq!(sniff(b"%PDF-1.4\n", Path::new("no-name")), Some(Kind::Pdf), "a header at the first byte is a PDF whatever the name");
+}

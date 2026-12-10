@@ -927,3 +927,15 @@ fn the_legacy_read_file_lookup_also_reads_documents_and_its_search_skips_them() 
     let (text, _) = one(&e, search);
     assert!(!text.contains("oferta.pdf") && !text.contains("libro.xlsx") && text.contains("README.md"), "{text}");
 }
+
+#[test]
+fn a_text_file_that_mentions_the_pdf_header_is_still_read_as_text() {
+    let p = Project::new();
+    let notes = "# Notas\n\nUn PDF empieza por `%PDF-1.7` en sus primeros bytes.\nNEEDLE_TOKEN notas\n";
+    std::fs::write(p.root.join("notes.md"), notes).unwrap();
+    let e = env(&p, None, None);
+    let (text, log) = one(&e, lookup("read_file", &p.name(), "notes.md"));
+    assert!(log.ok && text.contains("Un PDF empieza por"), "{log:?} {text}");
+    let (text, _) = one(&e, RawLookup { kind: "search".into(), project: p.name(), pattern: "NEEDLE_TOKEN notas".into(), ..Default::default() });
+    assert!(text.contains("notes.md"), "{text}");
+}
