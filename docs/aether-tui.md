@@ -1992,14 +1992,16 @@ cursor), the S13 classification, the key rules (S14) and the mouse geometry are 
   italic behind a bar, and a line of `---` a faint rule; `**bold**` is bold gold and `` `code` `` a cyan chip, inline,
   and a lone mark is left as text. Inside a fenced block strings, numbers and comments are coloured, and keywords too
   when the fence names a language (a light pass over common keywords, not a parser). Colour never changes the text.
-  The tool calls of a turn are a trail joined by a fine line, `├ ✓  read_file   src/tui/chat.rs   312 ms`: the state's
+  The tool calls of a turn are its activity: one quiet row above the answer, `▸ 14 pasos · agentes, sesiones, git y
+  más · 1 falló`, with no tool name and no time (see «Turn activity» below). Opened with Ctrl+O they are a trail joined
+  by a fine line, `├ ✓  read_file   src/tui/chat.rs   312 ms`: the state's
   glyph (`✓`, `✕` with «falló», `◆` with what it waits for), the name as a chip, the arguments in one column and the times
   at the right (`840 ms`, `4,2 s`, `1 min 05 s`). Too narrow, the argument goes first, then the line, then the time. A
   confirmation is a banner behind a `▌` bar: amber for an ordinary one, ruby between two hazard rules for a dangerous one,
   with the exact phrase as a badge; once answered or expired it is dim. An error is a card behind a ruby bar, its first
-  line loud, and the one of the last message says that `/retry` sends it again. The state is a pill beside the figure
-  (`○ en reposo` neutral, the phase of the running turn in its colour, `◆ esperando tu respuesta` amber while a question
-  waits); with no figure the live row alone says the phase. The footer keys are caps, and a thumb in the right margin
+  line loud, and the one of the last message says that `/retry` sends it again. The state of a running turn and of a question that waits is said
+  by the live row alone (2026-12-09); the pill of the header (the phase in its colour, `esperando tu respuesta` in amber)
+  is drawn only where that row has no room. The footer keys are caps, and a thumb in the right margin
   shows where the view is when the conversation does not fit.
 - **Live row (a running turn).** From Enter until the turn ends, the last row of the conversation says what AETHER is
   doing: `✧ ◐ Buscando información…  12 s  ·  Ctrl+X para cancelar`. The words are the engine's own state
@@ -2008,7 +2010,8 @@ cursor), the S13 classification, the key rules (S14) and the mouse geometry are 
   turns the row into «Cancelando…». The spinner and the seconds are the panel's own clock (`Panel::animate`, one frame
   per 100 ms, see «Animaciones»), so the row moves even when the engine is silent. The row stays in
   view while the conversation is scrolled; on a narrow panel the hint goes first, then the seconds, never the phase. The
-  tool in use is the last row of the trail, with a spinner for its state, and its finished row takes that same place.
+  tool in use is one row under the activity that says what it is about and what it acts on (`◓ sesiones · s2`); with
+  the activity open it is the last row of the trail, with a spinner for its state, and its finished row takes that place.
   While a question waits, that row counts down the time left to answer it, with a short bar beside the words.
 - **Provider modal (T19e).** A floating window: the backdrop keeps its text and loses most of its colour, the window casts
   a shadow to the right and below, wears the lavender halo and sits on the surface colour; the cursor row has a bright
@@ -2033,8 +2036,28 @@ cursor), the S13 classification, the key rules (S14) and the mouse geometry are 
   from the command table, so a renamed one is left out.
 - **Tool rows fold (2026-12-01).** Calls of the same tool in a row that went fine are one row of the trail
   (`✓  read_file ×3   c.rs   60 ms`): the newest argument beside it, every argument in its detail, the time of all of
-  them. A failed call, a call that waits for the user, another tool or a row whose detail is open keep a row of their
-  own.
+  them. A failed call, a call that waits for the user and another tool keep a row of their own.
+- **Turn activity (2026-12-09).** The calls a turn makes one after another are drawn as one row, folded from the first
+  call on, so nothing moves when the turn ends: `▸ 14 pasos · agentes, sesiones, git y más · 1 falló`. It counts the
+  calls, names up to three subjects in the user's words (`chat::topic`: agentes, sesiones, archivos, git, misiones,
+  memoria, MCP, worktrees, proyectos, terminales, verificación, auditoría, web; a tool it does not know is counted, not
+  named) and says how many failed. No tool name and no time. The answer follows under its own `✧`; the «✧ Respuesta»
+  label is kept only under an open trail or a step said on the way. **Ctrl+O** (input focus) opens the activity in
+  focus: `▾ 14 pasos · 1 falló · 2,4 s` over the trail above, one row per call with what it acted on and its time; a
+  row that stands for several calls, or whose argument did not fit, lists it whole under it, with no label. Ctrl+O
+  again closes it. **Focus:** the nearest activity at or above the bottom of the view, so scrolling chooses which one
+  the key opens; its mark is lavender, its count brighter, and it says `Ctrl+O` while that fits. Scrolled up, the
+  summary keeps its row while the trail opens under it; a summary out of the view is brought to its top. **Never
+  folded:** a call that stopped at a question the user has not answered keeps a row of its own, `◆ Esperando
+  confirmación · dispatch_mission C:/proj`, unless its question is an open card right below it: then the card says it
+  and the row is not repeated (the call is still not counted as done). Once answered or expired it is one more step.
+  **Failures:** «1 falló» is said in neutral words when the turn went on, and in ruby only when the turn itself
+  ended in an error; the row of the call, once opened, keeps its ruby `✕`. **One voice (2026-12-09):** the live row
+  says what a running turn does and that a question waits; the state pill of the header says it only where that row
+  has no room, with or without the figure. Errors and
+  confirmation cards are unchanged. Narrow, the summary gives up its subjects (or its time), never its count nor its
+  failures. Folding is only how the log is drawn: every call stays an `Entry::Tool`, so `/tools`, the audit and the
+  export read what they read before.
 - **Chat layout (T20c).** While the input writes to AETHER (input focus, not command mode) `layout::layout_for(area,
   true)` is on screen. Wide (≥ 100 columns): every panel stays where the everyday layout has it (AETHER is already the
   right column of the whole body, chat-libre-segundo-plano S3); the input bar becomes the foot of AETHER's column and the
@@ -2467,7 +2490,7 @@ a one-cell left margin (never under the figure), newest at the bottom, a blank r
 | user turn | block on a slightly lighter night colour: `❯` (Cyan, bold), the text beside it and the local time at the right |
 | answer (`Say` final) | lavender `✧` mark, plain light text, continuation rows indented under the text |
 | intermediate step (`Say` not final) | same mark, dim text |
-| tool | one row of the trail: `├` or `╰`, the state's glyph, the name, what it acts on and its time, hugging the entry before it |
+| tool | folded into the row of its activity (`▸ N pasos · …`); with the activity open (Ctrl+O), one row of the trail: `├` or `╰`, the state's glyph, the name, what it acts on and its time |
 | confirmation | amber `▌` marker on a dark amber block, yellow text: title, what, dangers in red, and how to answer |
 | notice / error | dim / red `✕` |
 
@@ -3006,7 +3029,7 @@ the real key over.
 
 ## Autonomía acotada en el chat (S4)
 
-Las filas de herramientas muestran el estado y, cuando el motor dispone de evidencia, un resumen seguro del argumento y la duración observada. Con foco en el chat, Ctrl+O abre o cierra el detalle de la última herramienta; `o` y `O` mantienen su función en navegación. `/tools` lista los metadatos acotados del turno actual con `/edits on`, sin guardar salidas crudas.
+Las llamadas de un turno se dibujan plegadas en una fila («▸ 14 pasos · agentes, sesiones, git y más»). Con foco en el chat, Ctrl+O despliega o pliega la actividad en foco: sus filas muestran el estado y, cuando el motor dispone de evidencia, un resumen seguro del argumento y la duración observada; `o` y `O` mantienen su función en navegación. `/tools` lista los metadatos acotados del turno actual con `/edits on`, sin guardar salidas crudas.
 
 El diff de una edición aplicada aparece en el transcript: adiciones en verde, eliminaciones en rojo y contexto y cabeceras atenuados. Se muestran hasta 200 filas, con aviso de truncado. El bloque de comprobación muestra comando, directorio, código de salida y duración si están disponibles, más una salida acotada. `/diff` sin argumento consulta el cambio respaldado por el checkpoint del proyecto seleccionado, aunque el usuario lo haya preparado en el índice; un cambio externo en el archivo impide atribuirlo a AETHER. `/diff <misión>` conserva su comportamiento.
 
@@ -3078,8 +3101,9 @@ question before it stores it, so nothing is decided while a turn runs):
 summary }` (additive: the desktop's `ui/aether.js` ignores a type it does not know). `summary` is one fixed argument that
 names what the call acts on (`target`, `mission`, `session`, `sessionId`, `path`, `folder`, `repo`, `base`, `project`,
 `pattern`, `query`, `program`, the first one present), passed through `clean` (one line, credentials redacted, 60
-characters): never a message's text, a task or contents. While the turn runs, the chat draws it as the last row of the
-turn's trail, above its live row: «╰ ◓ ` terminal_agents ` t-gs1», its spinner turning with that row's frame (the existing
+characters): never a message's text, a task or contents. While the turn runs, the chat draws it above its live row: under
+the activity's summary as «◓ agentes · t-gs1» (what the tool is about, in words), or, with the activity open, as the last
+row of the turn's trail: «╰ ◓ ` terminal_agents ` t-gs1», its spinner turning with that row's frame (the existing
 250 ms tick) and its text cleaned like every text of the log. The row goes when the tool's `Tool` event arrives (its
 finished row takes its place, with its time, and «falló» only when it failed), when a question or the final answer
 arrives, and when the turn ends. A short chat keeps the live row first, then the tool row, then the queue.

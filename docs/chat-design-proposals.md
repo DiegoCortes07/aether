@@ -53,7 +53,7 @@ La interfaz por defecto es «Riel · Órbita» (`DEFAULT` en `src-tauri/src/tui/
 - **Estados del turno:** `phase` traduce el estado del motor a «Escuchando», «Pensando», «Buscando información», «Ejecutando la acción» o «Escribiendo la respuesta», cada uno con su color.
 - **Movimiento:** los spinners de las filas vivas, la estrella de la tarea en curso, el punto de las sesiones que trabajan y las lunas de la órbita. En reposo no se pide ningún fotograma.
 - **Markdown:** títulos, listas, citas, reglas, negrita, código en línea y bloques con color básico.
-- **Herramientas:** las llamadas seguidas de la misma herramienta se pliegan en una fila («`read_file ×9`»), y el detalle se puede abrir.
+- **Herramientas:** las llamadas de un turno son una sola fila en palabras («▸ 14 pasos · agentes, sesiones, git y más»), plegada desde la primera llamada, así que nada se mueve al terminar el turno. Ctrl+O despliega la actividad en foco: una fila por llamada con su argumento y su tiempo, y las seguidas de la misma herramienta plegadas («`read_file ×9`»). Decisión del 2026-12-09, tras comparar tres prototipos.
 - **Confirmaciones:** tarjeta ámbar o rubí, partes separadas (acción, prompt, datos), botones numerados y estados abierta, vencida y cerrada.
 - **Navegación:** barra de posición, «↓ N nuevos», búsqueda con Ctrl+F y `/copy [n|código]`.
 - **Temas:** `constelación`, `alto-contraste` y `claro`, con pruebas de contraste en `src-tauri/src/tui/theme/tests.rs`.

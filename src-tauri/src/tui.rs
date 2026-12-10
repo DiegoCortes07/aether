@@ -2905,7 +2905,7 @@ where
             panel.scroll(*scroll);
         }
         if let (Action::ToggleToolDetail, Some(panel)) = (&action, panel.as_mut()) {
-            panel.toggle_tool_detail();
+            panel.toggle_activity();
         }
         // Plain text goes to AETHER, or waits in its queue while a turn runs (S14); a refused line (no chat) stays in the
         // input as a draft. Cancelling a turn keeps the queue.

@@ -840,8 +840,28 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         }
     }
 
-    pub(in crate::tui) fn toggle_tool_detail(&mut self) {
-        if self.log.toggle_tool_detail() { self.rendered.take(); }
+    /// The activity Ctrl+O acts on: the nearest one at or above the bottom of the view, so scrolling chooses it. Pinned
+    /// to the bottom, that is the newest one.
+    pub(super) fn focused_activity(&self) -> Option<super::Shown> {
+        self.rendered_rows();
+        let below = self.scroll.get();
+        self.rendered.borrow().as_ref().and_then(|(_, _, noted)| noted.activity.iter().copied().find(|shown| shown.up >= below))
+    }
+
+    /// Ctrl+O: opens the activity in focus (every call, what it acted on and how long it took), or closes it. A view
+    /// that is scrolled up keeps the summary on its row while the trail opens under it; a summary that is out of the
+    /// view comes back to its top, so the key always shows what it did.
+    pub(in crate::tui) fn toggle_activity(&mut self) {
+        let Some(shown) = self.focused_activity() else { return };
+        let (before, now) = (self.rendered_rows().len(), self.scroll.get());
+        if !self.log.toggle_activity(shown.first, shown.last) { return; }
+        self.rendered.take();
+        let after = self.rendered_rows().len();
+        let mut next = if now > 0 { (now + after).saturating_sub(before) } else { 0 };
+        let up = self.rendered.borrow().as_ref().and_then(|(_, _, noted)| noted.activity.iter().find(|a| a.first == shown.first).map(|a| a.up));
+        let height = self.view.get().1;
+        if let Some(up) = up.filter(|up| height > 0 && *up >= next + height) { next = up + 1 - height; }
+        self.scroll_by(next as isize - now as isize);
     }
 
     /// `/edits on|off`: enables or disables bounded micro-edits (off by default).

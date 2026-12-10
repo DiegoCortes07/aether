@@ -809,7 +809,7 @@ fn a_busy_panel_shows_the_state_and_the_queued_message() {
     let (terminal, area) = drawn(120, 40, &panel);
     let buf = terminal.backend().buffer();
     let all: String = (area.y..area.y + area.height).map(|y| (area.x..area.x + area.width).map(|x| buf[(x, y)].symbol()).collect::<String>() + "\n").collect();
-    assert!(all.contains("pensando…"), "{all}");
+    assert!(all.contains("✧ ◐ Pensando…") && !all.contains("pensando…"), "the live row says the state, and nothing repeats it: {all}");
     assert!(all.contains("Ctrl+X"), "{all}");
     assert!(all.contains("en cola (1)") && all.contains("› dos"), "S14: the queued message is in view: {all}");
     let _ = fake.release.send(Ok(()));
@@ -843,7 +843,7 @@ fn a_running_turn_says_what_it_is_doing_under_the_conversation_until_it_ends() {
     let later = all_text(120, 40, &panel);
     assert!(later.contains("✧ ◓ Escribiendo la respuesta…  1 min 05 s"), "{later}");
     assert!(all_text(200, 40, &panel).contains("…  1 min 05 s  ·  Ctrl+X para cancelar"), "with room, the hint stays beside the longer clock");
-    assert!(later.contains(" escribiendo la respuesta… ") && !later.contains("◓ escribiendo"), "the state pill says the same phase, in words alone\n{later}");
+    assert!(!later.contains("escribiendo la respuesta…"), "2026-12-09: the live row says the phase and no pill repeats it\n{later}");
     fake.release.send(Ok(())).unwrap();
     wait_idle(&mut panel);
     let all = all_text(120, 60, &panel); // tall enough for the whole card under the large figure
@@ -854,8 +854,9 @@ fn a_running_turn_says_what_it_is_doing_under_the_conversation_until_it_ends() {
 fn the_state_pill_says_its_words_in_its_colour_with_no_glyph() {
     use crate::tui::theme;
     // tui-constelacion S6: the pill is the first thing on the first row, one margin cell in: ` words ` on the tint of its colour.
+    // 2026-12-09: it is drawn only where the live row has no room to say the same, so here the panel is one row.
     let pill = |panel: &Panel| {
-        let (rows, _) = screen(120, 40, panel);
+        let (rows, _) = rail_rows(60, 1, panel);
         let cells: Vec<_> = rows[0][1..].iter().take_while(|c| c.bg != universe::NIGHT).collect();
         let first = cells.first().expect("a pill at the start of the header");
         (cells.iter().map(|c| c.symbol()).collect::<String>(), first.fg, first.bg)
@@ -876,6 +877,10 @@ fn the_state_pill_says_its_words_in_its_colour_with_no_glyph() {
     panel.poll();
     assert!(panel.asking());
     assert_eq!(pill(&panel), (" esperando tu respuesta ".to_owned(), theme::AMBER, theme::tint(theme::AMBER)));
+    // With room for the live row, with or without the figure, that row alone says it.
+    let roomy = all_text(120, 40, &panel);
+    assert_eq!(roomy.matches("sperando tu respuesta").count(), 1, "{roomy}");
+    assert!(roomy.contains("◆ Esperando tu respuesta"), "{roomy}");
 }
 
 /// `draw` with «Riel · Órbita» on, as the panel is drawn alone in `w`×`h` cells: no figure, a header of one row.
@@ -940,7 +945,7 @@ fn an_open_question_has_a_live_row_that_counts_down_and_its_buttons_stay_where_t
         let own: String = text[usize::from(rect.y)].chars().skip(usize::from(rect.x)).take(usize::from(rect.width)).collect();
         assert!(own.trim_end().ends_with(label), "{own:?}");
     }
-    // Scrolled up, the row stays. In the classic view the pill beside the figure still says it.
+    // Scrolled up, the row stays: it is the one place that says it, in the classic view too.
     panel.scroll_by(3);
     assert!(text_of(&rail_rows(100, 12, &panel).0[10]).contains("caduca en"));
     // It is redrawn when its second changes, and only then: the laid out conversation is not touched.
@@ -2230,7 +2235,8 @@ fn grounded_synthesis_fixture_survives_full_and_narrow_terminal_layouts() {
         let panel = context_conversation();
         let terminal = context_drawn(w, h, &panel);
         let text: String = terminal.backend().buffer().content.iter().map(|c| c.symbol()).collect();
-        for expected in ["Respuesta", "Resultado", "Fuentes consultadas", "observation_481", "memory_search", "memory_observation", "session_list"] {
+        // The calls are one row in words; their names are only where the answer itself cites them.
+        for expected in ["Respuesta", "Resultado", "Fuentes consultadas", "observation_481", "▸ 3 pasos · memoria y sesiones", "memory_search, memory_observation"] {
             assert!(text.contains(expected), "{w}x{h} missing {expected}: {text}");
         }
         let first = context_drawn(w, h, &panel);
@@ -2556,7 +2562,7 @@ fn a_press_that_opens_the_chat_layout_starts_no_selection() {
 // ---------- terminal-manager S14: the tool in use ----------
 
 #[test]
-fn the_tool_in_use_is_a_live_row_above_the_turn_that_turns_with_the_tick_and_its_finished_chip_stays_as_before() {
+fn the_tool_in_use_is_one_quiet_row_under_its_activity_that_says_what_the_turn_is_at_in_words() {
     let (fake, tx, mut panel) = fixture(vec![], false);
     panel.submit("¿qué hace el agente?");
     tx.send(AetherEvent::State { state: "investigando" }).unwrap();
@@ -2566,19 +2572,53 @@ fn the_tool_in_use_is_a_live_row_above_the_turn_that_turns_with_the_tick_and_its
     let (rows, _) = screen(120, 40, &panel);
     let text: Vec<String> = rows.iter().map(|r| text_of(r)).collect();
     let live = text.iter().position(|r| r.contains("Buscando información…")).expect("the live row");
-    // chat-design-proposals, proposal 6: the last place of the trail, where its finished row will stay, under what came
-    // before it and a blank row over the live one.
-    assert!(text[live - 2].contains("╰ ◓  terminal_agents   t-gs1") && text[live - 1].trim().is_empty(), "{text:#?}");
-    assert!(text[live - 3].contains("¿qué hace el agente?"), "it hugs what came before, as a finished one does: {text:#?}");
+    // What the tool is about and what it acts on, never its name; apart from the message above it, where the summary of
+    // the activity will be, and a blank row over the live one.
+    assert!(text[live - 2].contains("   ◓ agentes · t-gs1") && text[live - 1].trim().is_empty() && text[live - 3].trim_matches(['│', ' ']).is_empty(), "{text:#?}");
+    assert!(text[live - 4].contains("¿qué hace el agente?") && !text.iter().any(|row| row.contains("terminal_agents")), "{text:#?}");
     assert!(!texts(&panel).iter().any(|t| t.contains("t-gs1")), "a live row, not an entry of the log");
     // It turns with the tick of the live row.
     panel.set_frame(1);
-    assert!(all_text(120, 40, &panel).contains("◑  terminal_agents"));
+    assert!(all_text(120, 40, &panel).contains("◑ agentes"));
     // What it acts on is cleaned like every text of the log.
     tx.send(AetherEvent::ToolStart { tool: "read_file".into(), summary: "notas\u{1b}[31m.md".into() }).unwrap();
     panel.poll();
     let all = all_text(120, 60, &panel); // tall enough for the whole card under the large figure
-    assert!(all.contains("◑  read_file         notas.md") && !all.contains('\u{1b}'), "the escape sequence is dropped: {all}");
+    assert!(all.contains("◑ archivos · notas.md") && !all.contains('\u{1b}'), "the escape sequence is dropped: {all}");
+    // Its result ends it: the activity counts it, and says that it failed without a row for it.
+    tx.send(AetherEvent::Tool { tool: "read_file".into(), ok: false, summary: "sin acceso".into() }).unwrap();
+    panel.poll();
+    assert_eq!(panel.using(), None);
+    let all = all_text(120, 60, &panel);
+    assert!(all.contains("▸ 1 paso · archivos · 1 falló") && !all.contains("read_file") && !all.contains("sin acceso") && !all.contains('◑'), "{all}");
+    // The next tool hangs right under that summary.
+    tx.send(AetherEvent::ToolStart { tool: "terminal_agents".into(), summary: String::new() }).unwrap();
+    panel.poll();
+    let text: Vec<String> = all_text(120, 60, &panel).lines().map(str::to_owned).collect();
+    let summary = text.iter().position(|row| row.contains("▸ 1 paso")).expect("the summary");
+    assert!(text[summary + 1].contains("   ◑ agentes") && !text[summary + 1].contains('·'), "nothing to name: just what it is about: {text:#?}");
+    // The turn's end takes it away too.
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    assert_eq!(panel.using(), None);
+    let all = all_text(120, 60, &panel);
+    assert!(!all.contains("agentes") && all.contains("▸ 1 paso · archivos · 1 falló"), "{all}");
+}
+
+#[test]
+fn with_its_activity_open_the_tool_in_use_is_the_last_row_of_the_trail_and_its_finished_chip_takes_that_place() {
+    let (fake, tx, mut panel) = fixture(vec![], false);
+    panel.submit("¿qué hace el agente?");
+    tx.send(AetherEvent::State { state: "investigando" }).unwrap();
+    tx.send(AetherEvent::Tool { tool: "list_dir".into(), ok: true, summary: String::new() }).unwrap();
+    panel.poll();
+    panel.toggle_activity();
+    panel.set_frame(1);
+    // What it acts on is cleaned like every text of the log.
+    tx.send(AetherEvent::ToolStart { tool: "read_file".into(), summary: "notas\u{1b}[31m.md".into() }).unwrap();
+    panel.poll();
+    let all = all_text(120, 60, &panel); // tall enough for the whole card under the large figure
+    assert!(all.contains("├ ✓  list_dir ") && all.contains("╰ ◑  read_file         notas.md") && !all.contains('\u{1b}'), "the escape sequence is dropped: {all}");
     let row_of = |panel: &Panel| all_text(120, 60, panel).lines().position(|row| row.contains(" read_file ")).expect("its row");
     let running = row_of(&panel);
     // Its result ends it: the finished chip, as before (a failure says «falló», a success nothing).
@@ -2613,7 +2653,7 @@ fn a_short_panel_keeps_the_live_row_before_the_tool_and_the_queue() {
         let mut terminal = Terminal::new(TestBackend::new(60, h)).unwrap();
         terminal.draw(|f| crate::tui::chat::render(f, f.area(), &panel)).unwrap();
         let all: String = terminal.backend().buffer().content.iter().map(|c| c.symbol()).collect();
-        let (live, tool, queue) = (all.contains("Escuchando…"), all.contains(" terminal_agents "), all.contains("en cola (1)"));
+        let (live, tool, queue) = (all.contains("Escuchando…"), all.contains(" agentes · t-gs1"), all.contains("en cola (1)"));
         assert!((!tool || live) && (!queue || live) && (!queue || tool), "{h}: the live row first, then the tool, then the queue");
         full |= live && tool && queue && all.contains("› dos");
     }
@@ -3455,7 +3495,7 @@ fn options_that_arrive_while_a_card_is_open_take_no_key_and_no_click() {
 }
 
 #[test]
-fn s4_tool_buffer_shows_emitted_duration_and_toggles_only_the_latest_detail() {
+fn s4_tool_buffer_shows_emitted_duration_once_its_activity_is_open_and_closes_as_it_was() {
     let (_, _, mut panel) = fixture(vec![], false);
     let (tx, rx) = aether::console_queue::channel();
     panel.set_console_events(rx);
@@ -3467,13 +3507,16 @@ fn s4_tool_buffer_shows_emitted_duration_and_toggles_only_the_latest_detail() {
     panel.poll();
     let text = |panel: &Panel| screen(80, 24, panel).0.iter().map(|row| text_of(row)).collect::<Vec<_>>().join("\n");
     let collapsed = text(&panel);
-    let row = collapsed.lines().find(|row| row.contains("read_file")).unwrap().trim_end_matches(['│', ' ']);
-    assert!(row.contains("╰ ✓  read_file         src/latest.rs  ") && row.ends_with(" 37 ms"), "{collapsed}");
-    assert!(!collapsed.contains("Argumento:") && !collapsed.contains("raw output"));
-    panel.toggle_tool_detail();
+    // Closed: one row in words, lit as the one Ctrl+O opens, with no name, no argument and no time.
+    assert!(collapsed.contains(" ▸ 2 pasos · archivos  ·  Ctrl+O"), "{collapsed}");
+    for hidden in ["read_file", "list_dir", "latest.rs", " ms", "Argumento:", "raw output"] { assert!(!collapsed.contains(hidden), "{hidden}: {collapsed}"); }
+    panel.toggle_activity();
     let expanded = text(&panel);
-    assert!(expanded.contains("Argumento: src/latest.rs") && !expanded.contains("Argumento: docs"), "{expanded}");
-    panel.toggle_tool_detail();
+    assert!(expanded.contains(" ▾ 2 pasos · 42 ms  ·  Ctrl+O") && expanded.contains("├ ✓  list_dir          docs  "), "{expanded}");
+    let row = expanded.lines().find(|row| row.contains("read_file")).unwrap().trim_end_matches(['│', ' ']);
+    assert!(row.contains("╰ ✓  read_file         src/latest.rs  ") && row.ends_with(" 37 ms"), "{expanded}");
+    assert!(!expanded.contains("Argumento:") && !expanded.contains("raw output"), "a row that says what it acted on adds no detail: {expanded}");
+    panel.toggle_activity();
     assert_eq!(text(&panel), collapsed);
 }
 
@@ -3496,6 +3539,7 @@ fn calls_of_the_same_tool_in_a_row_are_one_row_that_counts_them_and_a_failure_ke
     send("read_file", true, "d.rs", 7);
     send("git", true, "status", 3);
     panel.poll();
+    panel.toggle_activity();
     let rows: Vec<String> = screen(100, 30, &panel).0.iter().map(|row| text_of(row)).filter(|r| !r.trim().is_empty()).collect();
     let text = rows.join("\n");
     let row = |start: &str, end: &str| rows.iter().any(|row| row.contains(start) && row.trim_end_matches(['│', ' ']).ends_with(end));
@@ -3504,10 +3548,62 @@ fn calls_of_the_same_tool_in_a_row_are_one_row_that_counts_them_and_a_failure_ke
     assert!(row("├ ✕  read_file         secret.rs  ", " falló · 5 ms"), "a failure has its own row: {text}");
     assert!(row("├ ✓  read_file         d.rs  ", " 7 ms") && row("╰ ✓  git               status  ", " 3 ms"), "{text}");
     assert_eq!(rows.iter().filter(|r| r.contains("read_file")).count(), 3, "{text}");
+    assert!(rows.iter().any(|r| r.contains(" ▾ 8 pasos · 1 falló · 105 ms")) && rows.iter().any(|r| r.contains("│   a.rs · b.rs · c.rs")), "{text}");
     // Every argument of the folded calls is in its detail.
     assert_eq!(panel.log().entries().count(), 5);
     let detail = panel.log().entries().find_map(|e| match e { Entry::Tool { tool, times: 3, detail, .. } if tool == "read_file" => Some(detail.clone()), _ => None }).unwrap();
     assert_eq!(detail, "Argumento: a.rs · b.rs · c.rs");
+}
+
+/// The summaries of the activities on screen: their row, their words and whether their mark is lit as the one in focus.
+fn activity_marks(panel: &Panel) -> Vec<(usize, String, bool)> {
+    screen(80, 40, panel).0.iter().enumerate().filter_map(|(at, row)| {
+        let mark = row.iter().find(|cell| ["▸", "▾"].contains(&cell.symbol()))?;
+        Some((at, text_of(row).trim_matches(['│', ' ']).to_owned(), mark.fg == crate::tui::theme::LAVENDER))
+    }).collect()
+}
+
+/// 2026-12-09: Ctrl+O acts on the activity in focus, the nearest one at or above the bottom of the view, so scrolling
+/// chooses it; its mark is lit and it says the key. Opening it never moves its summary under the reader's eyes.
+#[test]
+fn ctrl_o_opens_the_activity_in_focus_which_scrolling_chooses_and_its_summary_keeps_its_row() {
+    let (_, _, mut panel) = fixture(vec![], false);
+    panel.log.push(Entry::User("uno".into()));
+    panel.log.complete_tool("git_status", true, Some("C:/proj"), Some(5));
+    panel.log.apply(&AetherEvent::Say { text: (0..30).map(|i| format!("línea {i}")).collect::<Vec<_>>().join("\n\n"), is_final: true });
+    panel.log.push(Entry::User("dos".into()));
+    panel.log.complete_tool("session_read", true, Some("s1"), Some(7));
+    panel.log.complete_tool("read_file", true, Some("a.rs"), Some(9));
+    panel.log.apply(&AetherEvent::Say { text: "Listo.".into(), is_final: true });
+    panel.rendered.take();
+    // Pinned to the bottom: the newest activity, and only it, is lit.
+    let closed = activity_marks(&panel);
+    assert_eq!(closed.iter().map(|(_, words, lit)| (words.as_str(), *lit)).collect::<Vec<_>>(), [("▸ 2 pasos · sesiones y archivos  ·  Ctrl+O", true)]);
+    panel.toggle_activity();
+    let open = activity_marks(&panel);
+    assert_eq!((open[0].1.as_str(), open[0].2, panel.scroll_offset()), ("▾ 2 pasos · 16 ms  ·  Ctrl+O", true, 0));
+    let all = all_text(80, 40, &panel);
+    assert!(all.contains("├ ✓  session_read ") && all.contains("╰ ✓  read_file ") && !all.contains("git_status"), "only the one in focus opens: {all}");
+    panel.toggle_activity();
+    assert_eq!(activity_marks(&panel), closed, "closed again, the view is as it was");
+    // Scrolled to the first turn, its activity is the one in focus.
+    panel.scroll(Scroll::Top);
+    let first = activity_marks(&panel);
+    assert_eq!(first.iter().map(|(_, words, lit)| (words.as_str(), *lit)).collect::<Vec<_>>(), [("▸ 1 paso · git  ·  Ctrl+O", true)]);
+    panel.toggle_activity();
+    let all = all_text(80, 40, &panel);
+    assert_eq!(activity_marks(&panel), [(first[0].0, "▾ 1 paso · 5 ms  ·  Ctrl+O".to_owned(), true)], "its summary stays on its row: {all}");
+    assert!(all.contains("╰ ✓  git_status        C:/proj") && all.contains("5 ms") && !all.contains("session_read"), "{all}");
+    panel.toggle_activity();
+    assert_eq!(activity_marks(&panel), first);
+    // Back at the bottom, its summary is far above the view: the key brings it to the top of the view it opens in.
+    panel.scroll(Scroll::Bottom);
+    panel.log.drop_exchange("dos");
+    panel.rendered.take();
+    assert!(activity_marks(&panel).is_empty() && panel.scroll_offset() == 0);
+    panel.toggle_activity();
+    let shown = activity_marks(&panel);
+    assert!(shown.len() == 1 && shown[0].1.starts_with("▾ 1 paso") && shown[0].2 && panel.scroll_offset() > 0, "{shown:?}");
 }
 
 #[test]
@@ -3659,7 +3755,7 @@ fn a_tool_call_that_ends_at_a_confirmation_is_a_waiting_row_with_no_duration_tha
     panel.poll();
     let text = screen(80, 24, &panel).0.iter().map(|row| text_of(row)).collect::<Vec<_>>().join("\n");
     let row = text.lines().find(|row| row.contains("dispatch_mission")).unwrap().trim_end_matches(['│', ' ']);
-    assert!(row.contains("╰ ◆  dispatch_mission  C:/proj") && row.ends_with(" esperando confirmación"), "{text}");
+    assert!(row.ends_with(" ◆ Esperando confirmación · dispatch_mission C:/proj"), "{text}");
     assert!(!text.contains("falló") && !text.contains("361 ms") && text.matches("dispatch_mission").count() == 1, "{text}");
 }
 

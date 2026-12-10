@@ -93,6 +93,7 @@ pub(crate) const SHORTCUTS: &[Shortcut] = &[
     row("Ctrl+C", RADAR_Y_ENTRADA, "borrar la entrada; vacía, cancelar el turno de AETHER; si no, dos veces para salir"),
     row("Ctrl+D", RADAR_Y_ENTRADA, "con la entrada vacía, dos veces para salir"),
     row("Ctrl+F", RADAR_Y_ENTRADA, "buscar en la conversación (lo que se ve en el chat)"),
+    row("Ctrl+O", ENTRADA, "desplegar o plegar la actividad en foco del chat: cada llamada, sobre qué actuó y cuánto tardó"),
     row("clic", RADAR_Y_ENTRADA, "sobre un botón del selector abierto en el chat: elegirlo, como su número (también con una terminal abierta)"),
     row("Enter", ENTRADA, "enviar el mensaje o el comando; con AETHER ocupado, el mensaje queda en cola"),
     row("Esc", ENTRADA, "volver al radar (el borrador se guarda)"),
