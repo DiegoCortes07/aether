@@ -32,6 +32,7 @@
 //! a few words (`LaunchSelection::brief`: «para interfaz»), so the reason is always about the row it is written on; a
 //! modal too narrow to hold it there draws it on a line of its own under that row.
 
+use super::commands::choices::Choice;
 use super::keys::Dir;
 use super::theme;
 use crate::assistant::engine::{capabilities, EngineCapability};
@@ -55,6 +56,10 @@ pub(super) const TITLE: &str = "Proveedor";
 pub(super) const MODELS_HINT: &str = "Enter guarda · Esc vuelve";
 /// The keys of the effort modal, in its bottom border: Esc closes it (there is no step to go back to).
 pub(super) const EFFORT_HINT: &str = "Enter guarda · Esc cierra";
+/// The keys of a command's choices: Enter runs the row (or opens its next choices), Esc closes.
+pub(super) const CHOICE_HINT: &str = "Enter elige · Esc cierra";
+/// The same one level deeper: Esc goes back to the row that opened it.
+pub(super) const CHOICE_BACK_HINT: &str = "Enter elige · Esc vuelve";
 /// The last row of the effort modal: forget the saved level (`/effort default`).
 const DEFAULT_ROW: &str = "default";
 const AVAILABLE: &str = "Disponible";
@@ -69,6 +74,34 @@ const BASE_WIDTH: u16 = 64;
 pub(super) struct Row {
     pub(super) label: &'static str,
     pub(super) word: String,
+}
+
+/// What a one-list modal lists (`ModelStep::list`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ListKind {
+    /// The levels of the active model (a bare `/effort`).
+    Effort,
+    /// A command's choices (`commands::choices`); `nested` one level below the first, where Esc goes back.
+    Choice { nested: bool },
+}
+
+impl ListKind {
+    /// Its keys, in the bottom border.
+    fn hint(self) -> &'static str {
+        match self {
+            Self::Effort => EFFORT_HINT,
+            Self::Choice { nested: false } => CHOICE_HINT,
+            Self::Choice { nested: true } => CHOICE_BACK_HINT,
+        }
+    }
+}
+
+/// One level of a command's choices: its title, its rows and where the cursor was when a row opened the next level.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Level {
+    title: String,
+    items: Vec<Choice>,
+    cursor: usize,
 }
 
 /// One model of step 2.
@@ -382,7 +415,7 @@ impl Flow {
         let cursor = wanted.into_iter().flatten().filter(|w| !w.is_empty()).find_map(|w| rows.iter().position(|r| r.name == w))
             .unwrap_or(if last { rows.len() - 1 } else { 0 });
         ModelStep {
-            engine: "gentle-shell", rows, saved, cursor, top: Cell::new(0), query: None, effort: None,
+            engine: "gentle-shell", rows, saved, cursor, top: Cell::new(0), query: None, list: None,
             launch: Some((self.id.clone(), format!("{title} de inicio · {} ({n}/{STEPS})", self.label))),
             note: self.note.clone(), crumb: crumb(&self.label, passed, title), why, more: n < STEPS,
             filter: if n == 1 { self.providers_filter() } else { None },
@@ -427,7 +460,7 @@ impl EffortChoice {
         let asked = self.asked.clone().filter(|a| levels.contains(a));
         let cursor = asked.as_deref().and_then(|a| rows.iter().position(|r| r.name == a)).unwrap_or(rows.len() - 1);
         ModelStep {
-            engine: self.engine, rows, saved: asked, cursor, top: Cell::new(0), query: None, effort: None,
+            engine: self.engine, rows, saved: asked, cursor, top: Cell::new(0), query: None, list: None,
             launch: Some((self.id.clone(), format!("Esfuerzo de inicio · {} (2/2)", self.label))),
             note: self.note.clone(), crumb: crumb(&self.label, vec![model.to_owned()], "Esfuerzo"), why: String::new(), more: false, filter: None,
         }
@@ -452,9 +485,11 @@ struct ModelStep {
     top: Cell<usize>,
     /// The search typed after `/`, as typed; `None` without one. Only the rows it matches are drawn and reachable.
     query: Option<String>,
-    /// `Some` when this step is the effort modal (T6): its title. The rows are then the levels of one model (`name` is the level,
-    /// or `default`), not models: the same frame, window, cursor and click mapping, with its own title, keys and row text.
-    effort: Option<String>,
+    /// `Some` when this step is a one-list modal: what it lists and its title. The effort modal (T6): the levels of one model
+    /// (`name` is the level, or `default`). A command's choices (a bare `/theme`, `/key`, `/roots`…): `name` is the command
+    /// line the row runs. Not models: the same frame, window, cursor, search and click mapping, with their own title, keys
+    /// and row text.
+    list: Option<(ListKind, String)>,
     /// `Some` when this step is a launch choice: the pending request's id and the step's title.
     launch: Option<(String, String)>,
     /// A launch choice: why what the request chose was dropped, drawn above the rows.
@@ -537,6 +572,10 @@ pub(super) struct Picker {
     tab: usize,
     /// What the agent of a launch choice is for (`LaunchSelection::task`), said above its rows.
     purpose: String,
+    /// The levels of a command's choices, the open one last; empty for every other picker.
+    choices: Vec<Level>,
+    /// The command whose choices are open; empty for every other picker.
+    command: String,
 }
 
 /// One line above the rows: a launch choice's agent tabs and the rule under them, a warning, its path, the buttons of
@@ -566,7 +605,7 @@ impl Default for Picker {
 
 impl Picker {
     pub(super) fn new(caps: &[EngineCapability], current: Option<&str>) -> Self {
-        Self { rows: caps.iter().map(row).collect(), current: current.map(str::to_owned), cursor: 0, chose: false, notice: None, models: None, flow: None, effort_choice: None, tabs: Vec::new(), tab: 0, purpose: String::new() }
+        Self { rows: caps.iter().map(row).collect(), current: current.map(str::to_owned), cursor: 0, chose: false, notice: None, models: None, flow: None, effort_choice: None, tabs: Vec::new(), tab: 0, purpose: String::new(), choices: Vec::new(), command: String::new() }
     }
 
     /// A picker that is one list (`step`) from the start: the effort modal, a launch choice.
@@ -596,7 +635,7 @@ impl Picker {
         }
         let saved = current.filter(|c| levels.contains(c)).map(str::to_owned);
         let cursor = saved.as_deref().or(default).and_then(|l| rows.iter().position(|r| r.name == l)).unwrap_or(0);
-        let step = ModelStep { engine, rows, saved, cursor, top: Cell::new(0), query: None, effort: Some(title), launch: None, note: None, crumb: Vec::new(), why: String::new(), more: false, filter: None };
+        let step = ModelStep { engine, rows, saved, cursor, top: Cell::new(0), query: None, list: Some((ListKind::Effort, title)), launch: None, note: None, crumb: Vec::new(), why: String::new(), more: false, filter: None };
         Some(Self::of_step(step, None))
     }
 
@@ -672,7 +711,7 @@ impl Picker {
             efforts: view.efforts, asked: view.effort, note: view.note.clone(), model: None,
         });
         let title = if effort_choice.is_some() { format!("Modelo de inicio · {label} (1/2)") } else { format!("Modelo de inicio · {label}") };
-        let step = ModelStep { engine, rows, saved: view.preferred, cursor, top: Cell::new(0), query: None, effort: None,
+        let step = ModelStep { engine, rows, saved: view.preferred, cursor, top: Cell::new(0), query: None, list: None,
             launch: Some((view.id, title)), note: view.note, crumb: Vec::new(), why: view.brief, more: effort_choice.is_some(), filter };
         Self { effort_choice, ..Self::of_step(step, notice.map(str::to_owned)) }
     }
@@ -790,21 +829,69 @@ impl Picker {
         self.rows.get(self.cursor).map(|r| r.label)
     }
 
-    /// Whether step 2 of the `/model` picker is open (the effort modal is not a step: Esc closes it).
+    /// Whether Esc goes back a step: step 2 of the `/model` picker, or a selector's choices one level below the first
+    /// (the effort modal is not a step: Esc closes it).
     pub(super) fn in_models(&self) -> bool {
-        self.models.as_ref().is_some_and(|m| m.effort.is_none() && m.launch.is_none())
+        self.choices.len() > 1 || self.models.as_ref().is_some_and(|m| m.list.is_none() && m.launch.is_none())
     }
 
     /// The engine and the model under the cursor of step 2.
     pub(super) fn cursor_model(&self) -> Option<(&'static str, &str)> {
-        let step = self.models.as_ref().filter(|m| m.effort.is_none() && m.launch.is_none())?;
+        let step = self.models.as_ref().filter(|m| m.list.is_none() && m.launch.is_none())?;
         step.current().map(|m| (step.engine, m.name.as_ref()))
     }
 
     /// The level under the cursor of the effort modal (`default` for its last row); `None` in any other picker.
     pub(super) fn cursor_effort(&self) -> Option<&str> {
-        let step = self.models.as_ref().filter(|m| m.effort.is_some())?;
+        let step = self.models.as_ref().filter(|m| matches!(m.list, Some((ListKind::Effort, _))))?;
         step.current().map(|m| m.name.as_ref())
+    }
+
+    /// A command's choices (a bare `/theme`, `/key`, `/roots`…): one row per `items`, titled `title`, the cursor on the
+    /// first one marked `current` (else on the first). `command` is the word whose choices these are. It runs nothing: the
+    /// loop runs the line of the row Enter chose, as typed, or opens its next choices, or puts it in the input to finish.
+    pub(super) fn for_choices(command: &str, title: String, items: Vec<Choice>) -> Self {
+        let level = Level { title, items, cursor: 0 };
+        let mut picker = Self { choices: vec![level], command: command.to_owned(), ..Self::new(&[], None) };
+        let first = picker.choices[0].items.iter().position(|c| c.current).unwrap_or(0);
+        picker.choices[0].cursor = first;
+        picker.models = Some(picker.choice_step());
+        picker
+    }
+
+    /// The choices one level deeper (Enter on a `Then::Next` row): Esc comes back to the row that opened them.
+    pub(super) fn open_choices(&mut self, title: String, items: Vec<Choice>) {
+        if let (Some(level), Some(step)) = (self.choices.last_mut(), self.models.as_ref()) {
+            level.cursor = step.cursor;
+        }
+        let cursor = items.iter().position(|c| c.current).unwrap_or(0);
+        self.choices.push(Level { title, items, cursor });
+        self.models = Some(self.choice_step());
+        self.notice = None;
+    }
+
+    /// The command whose choices are open (`theme`, `key`…); `None` in any other picker.
+    pub(super) fn choice_command(&self) -> Option<&str> {
+        (!self.choices.is_empty()).then_some(self.command.as_str())
+    }
+
+    /// The choice under the cursor of the open level; `None` in any other picker and when the search hides every row.
+    pub(super) fn cursor_choice(&self) -> Option<&Choice> {
+        let step = self.models.as_ref().filter(|m| matches!(m.list, Some((ListKind::Choice { .. }, _))))?;
+        let row = step.current()?;
+        self.choices.last()?.items.iter().find(|c| c.line == row.name)
+    }
+
+    /// The step of the open level of choices: its rows, the current one marked, its cursor.
+    fn choice_step(&self) -> ModelStep {
+        let level = self.choices.last().expect("a level of choices is open");
+        let rows = level.items.iter().map(|c| ModelRow::plain(c.line.clone(), c.said())).collect();
+        let saved = level.items.iter().find(|c| c.current).map(|c| c.line.clone());
+        let kind = ListKind::Choice { nested: self.choices.len() > 1 };
+        ModelStep {
+            engine: "", rows, saved, cursor: level.cursor, top: Cell::new(0), query: None, list: Some((kind, level.title.clone())),
+            launch: None, note: None, crumb: Vec::new(), why: String::new(), more: false, filter: None,
+        }
     }
 
     /// Closes step 1 and opens step 2 for `engine`: every model of its table, the cursor on `saved` (else on the default).
@@ -818,7 +905,7 @@ impl Picker {
         }
         let saved = saved.filter(|s| rows.iter().any(|r| r.name == *s)).map(str::to_owned);
         let cursor = saved.as_deref().and_then(|s| rows.iter().position(|r| r.name == s)).unwrap_or(0);
-        self.models = Some(ModelStep { engine, rows, saved, cursor, top: Cell::new(0), query: None, effort: None, launch: None, note: None, crumb: Vec::new(), why: String::new(), more: false, filter: None });
+        self.models = Some(ModelStep { engine, rows, saved, cursor, top: Cell::new(0), query: None, list: None, launch: None, note: None, crumb: Vec::new(), why: String::new(), more: false, filter: None });
         self.chose = false;
         self.notice = None;
         true
@@ -826,7 +913,14 @@ impl Picker {
 
     /// Esc in step 2: back to step 1 (cursor on the provider that was opened, nothing saved). False in step 1: the caller closes.
     pub(super) fn back(&mut self) -> bool {
-        if self.models.as_ref().is_some_and(|m| m.effort.is_some() || m.launch.is_some()) {
+        // A level of choices opened by a row goes back to the level of that row, its cursor where it was.
+        if self.choices.len() > 1 {
+            self.choices.pop();
+            self.models = Some(self.choice_step());
+            self.notice = None;
+            return true;
+        }
+        if self.models.as_ref().is_some_and(|m| m.list.is_some() || m.launch.is_some()) {
             return false;
         }
         let was = self.models.take().is_some();
@@ -971,8 +1065,12 @@ impl Picker {
                 let best = if m.recommended && reason { format!("{BEST} {}", step.reason()) } else { String::new() };
                 return format!("{gutter}{}{mark}{best}", m.display);
             }
+            // A command's choice says it all itself (`Choice::said`): its words, what it does, its mark.
+            if matches!(step.list, Some((ListKind::Choice { .. }, _))) {
+                return format!("{gutter}{}", m.display);
+            }
             let mark = if step.saved.as_deref() == Some(m.name.as_ref()) { " (actual)" } else { "" };
-            if step.effort.is_some() {
+            if step.list.is_some() {
                 let about = if m.name == DEFAULT_ROW { " (vuelve al predeterminado del modelo)" } else { "" };
                 return format!("{gutter}{}{about}{default}{mark}", m.display);
             }
@@ -1083,13 +1181,13 @@ fn models_border(step: &ModelStep, top: usize, shown: usize, tabs: bool) -> Stri
     }
     let keys = if step.launch.is_some() {
         if step.rows.is_empty() { "Esc cancela" } else if step.more { LAUNCH_NEXT_HINT } else { "Enter elige · Esc cancela" }
-    } else if step.effort.is_some() { EFFORT_HINT } else { MODELS_HINT };
+    } else if let Some((kind, _)) = &step.list { kind.hint() } else { MODELS_HINT };
     parts.push(if tabs { format!("{TABS_HINT}{keys}") } else { keys.to_owned() });
     if step.filter.is_some() {
         parts.push(GROUP_HINT.to_owned());
     }
     // The rows of the effort modal are the efforts themselves: there is no list to add.
-    if let Some(row) = step.current().filter(|_| step.effort.is_none() && step.launch.is_none()) {
+    if let Some(row) = step.current().filter(|_| step.list.is_none() && step.launch.is_none()) {
         let efforts = efforts_text(step.engine, row.name.as_ref());
         if !efforts.is_empty() {
             parts.push(efforts);
@@ -1108,8 +1206,8 @@ fn widest_border(step: &ModelStep) -> usize {
         let group = if step.filter.is_some() { 3 + GROUP_HINT.chars().count() } else { 0 };
         return "Enter elige · Esc cancela".chars().count() + group + search;
     }
-    if step.effort.is_some() {
-        return EFFORT_HINT.chars().count() + search;
+    if let Some((kind, _)) = &step.list {
+        return kind.hint().chars().count().max(CHOICE_BACK_HINT.chars().count()) + search;
     }
     let efforts = step.rows.iter().map(|r| efforts_text(step.engine, r.name.as_ref()).chars().count()).max().unwrap_or(0);
     MODELS_HINT.chars().count() + search + if efforts > 0 { 3 + efforts } else { 0 }
@@ -1118,7 +1216,7 @@ fn widest_border(step: &ModelStep) -> usize {
 /// The title of the modal's frame: the step 1 word, the name of the provider whose models step 2 lists, or the effort modal's own.
 fn title(picker: &Picker) -> String {
     match picker.models.as_ref() {
-        Some(step) => step.launch.as_ref().map(|(_, title)| title.clone()).or_else(|| step.effort.clone()).unwrap_or_else(|| step.engine.to_owned()),
+        Some(step) => step.launch.as_ref().map(|(_, title)| title.clone()).or_else(|| step.list.as_ref().map(|(_, title)| title.clone())).unwrap_or_else(|| step.engine.to_owned()),
         None => TITLE.to_owned(),
     }
 }
@@ -1496,4 +1594,10 @@ mod registry_pins {
             assert!(text.ends_with(&format!("{engine}: {note}{AVAILABLE}")), "{text}");
         }
     }
+}
+
+/// What the provider picker says of an engine's state (`Disponible`, its reason, «Disponibilidad no comprobada.»): the
+/// words the key selector shows beside each engine.
+pub(super) fn state_word(c: &EngineCapability) -> String {
+    row(c).word
 }

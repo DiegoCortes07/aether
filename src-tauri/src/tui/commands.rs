@@ -4,7 +4,8 @@
 //!
 //! The table only describes. What a command does stays where it already lived: `keys::State::command` (`key`, and
 //! `keys` alone, which opens the help window as `?` and F1 do), the loop (`provider`, `model` and `effort` alone open
-//! their modals) and `chat::Panel::run_command_scoped` (the rest, `/theme` included); a test walks the table and fails
+//! their modals; every command `choices::SELECTORS` names opens its selector alone, whose rows are command lines run as
+//! typed) and `chat::Panel::run_command_scoped` (the rest, `/theme` included); a test walks the table and fails
 //! when a listed command is answered by none of them. The agent commands (S11: `/agents`, `/tail`, `/send`,
 //! `/stop`, `/new`, `/open`, `/mission`, `/missions`, `/diff`, `/recommend`) and the work-control commands (S13:
 //! `/merge`, `/discard`, `/deliver`, `/approve`, `/deny`, `/interrupt`, `/restart`, `/watch`, `/alerts`, `/worktrees`, `/project`,
@@ -28,6 +29,7 @@ use ratatui::Frame;
 
 pub(crate) mod conversation;
 pub(crate) mod direct;
+pub(crate) mod choices;
 pub(crate) mod setup_console;
 #[cfg(test)]
 mod tests;
@@ -61,7 +63,7 @@ pub(crate) const API_HELP: &str = "anthropic-api y openai-api: facturación por 
 /// `clear` stays the last row: the key machine's tests walk the table up to it.
 pub(crate) const COMMANDS: [Command; 70] = [
     Command { name: "provider", usage: "/provider <motor>", about: "abre el selector de proveedor", takes_args: true },
-    Command { name: KEY, usage: "/key deepseek|anthropic|openai|opencode-go", about: "guarda API key (DeepSeek/Anthropic/OpenAI; OpenCode Go para su cuota)", takes_args: true },
+    Command { name: KEY, usage: "/key deepseek|anthropic|openai|opencode-go", about: "guarda una API key con entrada oculta; sin motor, elige el proveedor en una lista", takes_args: true },
     Command { name: "login", usage: "/login openai", about: "inicia sesión con OpenAI (Codex)", takes_args: true },
     Command { name: "model", usage: "/model <nombre>", about: "elige la mente de AETHER: proveedor y modelo", takes_args: true },
     Command { name: "effort", usage: "/effort <nivel>", about: "elige el esfuerzo de pensamiento del modelo", takes_args: true },
@@ -134,7 +136,7 @@ pub(crate) const COMMANDS: [Command; 70] = [
     Command { name: "integrator-prompt", usage: "/integrator-prompt <id>", about: "abre el aviso del integrador si necesita tu respuesta", takes_args: true },
     // After login so /l keeps its existing first completion.
     Command { name: "live", usage: "/live [open|close|note|history|show|terminal]", about: "ver pruebas, historial y notas", takes_args: true },
-    Command { name: "theme", usage: "/theme [nombre]", about: "lista los temas o cambia al que nombres (se guarda para el próximo inicio)", takes_args: true },
+    Command { name: "theme", usage: "/theme [nombre]", about: "elige el tema en una lista con vista previa, o cambia al que nombres (se guarda)", takes_args: true },
     Command { name: KEYS, usage: "/keys", about: "abre la ayuda con todos los atajos de teclado (como ? o F1)", takes_args: false },
     Command { name: CHANGES, usage: "/changes", about: "los archivos que modificó cada agente, su diff y un editor de líneas (como c)", takes_args: false },
     Command { name: "clear", usage: "/clear", about: "limpia el chat y oculta el radar", takes_args: false },
@@ -301,7 +303,27 @@ impl Preview {
                     return (!items.is_empty()).then(|| Self::Arguments { command, cursor: choice.min(items.len() - 1), items, start: folder_start });
                 }
             }
-            _ => return None,
+            // Every other command with a selector suggests, after its word, what its selector lists at the level typed so
+            // far (`choices`): the same words, so the popup and the selector never disagree. What only the running
+            // program knows (agents, missions, roots…) is listed by the selector alone.
+            _ => {
+                let data = choices::Data { programs: context.programs.clone(), profiles: context.profiles.clone(), ..Default::default() };
+                let done = if typed.ends_with(char::is_whitespace) { typed } else { typed.rsplit_once(char::is_whitespace).map_or("", |(done, _)| done) };
+                let level = format!("{} {}", command.name, done.trim());
+                let items = choices::choices(level.trim(), &data)?;
+                // A value typed whole is the command as it runs: its usage, as before, not a list of one.
+                if !typed.trim().is_empty() && items.iter().any(|c| c.line.get(command.name.len()..).is_some_and(|rest| rest.trim().eq_ignore_ascii_case(typed.trim()))) {
+                    return None;
+                }
+                for choice in items {
+                    let rest = choice.line.get(command.name.len()..).unwrap_or_default().trim();
+                    if rest.is_empty() {
+                        continue;
+                    }
+                    let about = if choice.then == choices::Then::Type { format!("{} (escribe el resto)", choice.about) } else { choice.about.clone() };
+                    add(rest.to_owned(), about);
+                }
+            }
         }
         let typed = typed.to_lowercase();
         values.retain(|v| v.insert.to_lowercase().starts_with(&typed));

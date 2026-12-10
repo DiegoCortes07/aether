@@ -136,7 +136,9 @@ const LOCAL_MODEL_HINT: &str = "Escribe /model <nombre> (por ejemplo qwen3:4b)."
 const PROVIDER_NOT_SAVED: &str = "No se pudo guardar el proveedor; no se cambió nada.";
 const PAIR_NOT_SAVED: &str = "No se pudo guardar el proveedor y el modelo; no se cambió nada.";
 const NO_PROVIDER_CHAT: &str = "Sin chat no hay ajustes que cambiar.";
-const KEY_USAGE: &str = "Uso: /key deepseek | /key anthropic | /key openai | /key opencode-go";
+const KEY_USAGE: &str = "Uso: /key (elige el proveedor en una lista) o /key deepseek | /key anthropic | /key openai | /key opencode-go";
+/// Enter on an empty secret entry: it stays open, and says what it waits for.
+const KEY_EMPTY: &str = "Escribe o pega la clave antes de Enter; Esc cancela. No se guardó nada.";
 const KEY_REJECTED: &str = "La clave no tiene un formato válido; no se guardó nada.";
 const KEY_NOT_SAVED: &str = "No se pudo guardar la clave; no se guardó nada.";
 
@@ -639,6 +641,35 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     pub(in crate::tui) fn work_roots(&self) -> crate::tui::changes::Roots {
         let engine = self.engine.clone();
         Arc::new(move || engine.as_ref().map(|engine| engine.live_roots()).unwrap_or_default())
+    }
+
+    /// What the command selectors list that only the chat knows (`commands::choices::Data`): the state of each engine a
+    /// key can be saved for, edits and plan mode, the roots, the MCP servers, the approved folders, the watched agents,
+    /// the user's prompts, the hidden agents and, while no turn holds the database, the conversations. Read once, when a
+    /// selector opens (a key the user pressed), never while drawing. Never reads or returns a key: only whether an engine
+    /// is ready, as the provider picker says it.
+    pub(in crate::tui) fn choice_data(&self) -> commands::choices::Data {
+        let key_states = self.provider_state().map(|(caps, _)| caps.iter().map(|c| (c.engine, crate::tui::provider::state_word(c))).collect()).unwrap_or_default();
+        let engine = self.engine.as_ref();
+        let conversations = engine.filter(|_| !self.busy()).and_then(|e| e.conversations().ok()).unwrap_or_default();
+        let hidden = self.live_hidden().map(|h| {
+            let mut ids: Vec<String> = h.ids().into_iter().filter(|id| !id.starts_with("@aether-integrator-")).collect();
+            ids.sort();
+            ids
+        });
+        commands::choices::Data {
+            key_states,
+            edits: self._backend.is_some().then(|| self.edits_mode()),
+            plan: self._backend.is_some().then(|| self.plan_mode()),
+            roots: engine.map(|e| e.live_roots()).unwrap_or_default(),
+            mcp: engine.and_then(|e| e.mcp_overview()).map(|o| o.servers.into_iter().map(|s| (s.name, s.enabled)).collect()).unwrap_or_default(),
+            folders: self._backend.as_ref().map(|b| b.assistant.launch_folders()).unwrap_or_default(),
+            watched: self.watch.labels(),
+            prompts: self.data_root().map(|root| crate::tui::prompts::listing(&root.join(crate::tui::prompts::PROMPTS), |_| false).names).unwrap_or_default(),
+            hidden: hidden.unwrap_or_default(),
+            conversations: conversations.iter().map(|c| (c.id.clone(), format!("{} · {} líneas", c.title, c.turns), c.current)).collect(),
+            ..Default::default()
+        }
     }
 
     /// What AETHER sent an agent, for the help window (`h` on the radar): its handoff, else the task it typed.
@@ -1508,7 +1539,17 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         }
     }
 
-    /// `/key <other>` or `/key` alone: a fixed refusal; nothing is written.
+    /// The secret entry just opened for `target`: what it asks for and how it ends. Says nothing of a key (none is typed yet).
+    pub(in crate::tui) fn key_prompt(&mut self, target: crate::tui::keys::SecretTarget) {
+        self.tell(format!("Escribe o pega la clave de {}: no se muestra, se valida y se guarda en el almacén del sistema. Enter guarda · Esc cancela.", target.label()));
+    }
+
+    /// Enter on the secret entry with nothing typed: it stays open; nothing is checked, stored or audited.
+    pub(in crate::tui) fn key_empty(&mut self) {
+        self.tell(KEY_EMPTY.to_owned());
+    }
+
+    /// `/key <other>` or `/key` with more than one word: a fixed refusal; nothing is written.
     pub(in crate::tui) fn key_refused(&mut self) {
         self.note = Some(KEY_USAGE.to_owned());
         self.refresh_engine_view();

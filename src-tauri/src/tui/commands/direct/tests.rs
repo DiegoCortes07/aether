@@ -433,6 +433,17 @@ fn help_says_how_the_bang_prefix_runs_a_line() {
     assert!(body.ends_with("Atajos de teclado: pulsa ? en el radar."));
 }
 
+#[test]
+fn help_names_every_command_that_opens_a_selector_alone() {
+    // Command selectors: /help says which commands open a list alone, from the list that decides it.
+    let (_, body) = help_text();
+    let line = body.lines().find(|l| l.starts_with("Sin argumentos abren un selector")).unwrap_or_else(|| panic!("{body}"));
+    for word in super::super::choices::SELECTORS.iter().chain(["provider", "model", "effort"].iter()) {
+        assert!(line.contains(&format!("/{word},")) || line.ends_with(&format!("/{word}.")), "/{word}: {line}");
+    }
+    assert!(!line.contains("/plan,") && !line.contains("/help,") && !line.contains("/copy"), "{line}");
+}
+
 // ---------- tui-remodel S4: `/hide`, `/unhide`, `/hidden` ----------
 
 #[test]

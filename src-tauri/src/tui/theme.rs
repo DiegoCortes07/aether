@@ -352,6 +352,12 @@ pub(crate) fn set_theme(name: &str) -> Result<Applied, String> {
     Ok(Applied { name: PALETTES[index].name, saved })
 }
 
+/// The palette of `name` from the next frame on, saved nowhere: the theme selector shows the row under its cursor and
+/// goes back to the theme in use on Esc. False, and nothing changes, for a name no palette has.
+pub(crate) fn preview_theme(name: &str) -> bool {
+    find(name).map(activate).is_some()
+}
+
 /// At start: the theme the settings file names, or the default when there is none or it names no palette.
 pub(super) fn load_saved() {
     activate(super::settings::saved_theme().as_deref().and_then(find).unwrap_or(0));

@@ -2110,6 +2110,7 @@ where
 {
     let mut state = State::default();
     let mut picker = Picker::default();
+    let mut selector = Selector::default();
     // The mouse selection on screen (tui-five-adjustments S5), and whether its text goes to the clipboard once drawn.
     let mut selection: Option<selection::Selection> = None;
     let mut copy = false;
@@ -2620,7 +2621,7 @@ where
                 };
                 // Esc (or `q`) in the model step goes back to the providers instead of closing: the key machine closed the modal, so it is reopened.
                 let action = if action == Action::ModalClose && picker.back() {
-                    state.modal = Some(Modal::Provider);
+                    state.modal = Some(if picker.choice_command().is_some() { Modal::Choice } else { Modal::Provider });
                     Action::Redraw
                 } else {
                     action
@@ -2793,6 +2794,9 @@ where
                 _ => {}
             }
         }
+        // The command selectors: opening one, and Enter on one of its rows, become what the row's line typed is, so what
+        // follows answers them as it answers the text form.
+        let action = choice_action(action, &mut picker, &mut state, panel.as_ref(), &board, &mut selector);
         // `d` and the typed forms use the visibility commands, whose results enter the board through the mirror.
         // `D` and `/clear` already apply their changes to the board directly via `drop_hidden`.
         let visibility_action = matches!(&action, Action::Manage(keys::Manage::Remove))
@@ -2895,7 +2899,19 @@ where
                     panel.key_unavailable();
                 }
             }
+            // The secret entry opens with what it asks for and how it ends, in the note of this same redraw.
+            Action::SecretStart => {
+                if let (Some(target), Some(panel)) = (state.secret_target, panel.as_mut()) {
+                    panel.key_prompt(target);
+                }
+            }
             // The buffer goes straight from the key machine into the panel and is wiped there; it is in no `Action`.
+            // Enter on an empty secret entry keeps it open and says what it waits for: nothing is checked or audited.
+            Action::SecretSubmit if state.secret_is_empty() => {
+                if let Some(panel) = panel.as_mut() {
+                    panel.key_empty();
+                }
+            }
             Action::SecretSubmit => {
                 if let (Some((target, secret)), Some(panel)) = (state.take_secret_with_target(), panel.as_mut()) {
                     if panel.set_api_key(target, secret) {
@@ -2942,6 +2958,7 @@ where
             }
             _ => {}
         }
+        preview_choice(&picker, &state);
         // Chat scroll keys (keys rule 6) move the AETHER view; the redraw below shows it.
         if let (Action::ChatScroll(scroll), Some(panel)) = (&action, panel.as_mut()) {
             panel.scroll(*scroll);
@@ -3113,6 +3130,103 @@ fn choose_in_picker(picker: &mut Picker, state: &mut State, panel: Option<&mut P
     }
 }
 
+/// What the open command selector needs beyond the picker: the lists it was opened with (a `Then::Next` row reads them
+/// again one level deeper) and, for `/theme`, the theme in use when it opened, which Esc goes back to.
+#[derive(Default)]
+struct Selector {
+    data: commands::choices::Data,
+    theme_before: Option<&'static str>,
+}
+
+/// The lists of the command selectors: what the chat knows (`Panel::choice_data`) and what the radar holds (its hosted
+/// agents, their missions, the folders `n` offers, the programs it starts). Read once, as a selector opens.
+fn choice_data(board: &Board, panel: Option<&Panel>) -> commands::choices::Data {
+    let mut data = panel.map(Panel::choice_data).unwrap_or_default();
+    data.agents = board
+        .hosted
+        .iter()
+        .map(|s| {
+            let (program, folder) = radar::host_agent(s);
+            let name = board.aliases.get(&s.id).cloned().unwrap_or_else(|| program.to_owned());
+            let place = std::path::Path::new(folder).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+            let said = [name, place, if s.alive { String::new() } else { "terminó".to_owned() }].into_iter().filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" · ");
+            (format!("t-{}", s.id), said)
+        })
+        .collect();
+    data.missions = board.mission_briefs.iter().map(|m| (m.slug.clone(), commands::clip(&m.objective, 60))).collect();
+    data.projects = board.new_folders().into_iter().map(|f| f.path).collect();
+    data.programs = Some(board.startable_programs().into_iter().map(|p| p.id).collect());
+    data.profiles = crate::terminal::gentle_profiles::list(&|key| std::env::var(key).ok()).into_iter().map(|p| (p.name, p.active)).collect();
+    data
+}
+
+/// The command selectors in the loop, before anything answers the action: a bare `/theme`, `/key`, `/roots`… opens its
+/// selector (or, with nothing to list, goes on as the bare command it always was); Enter on a row becomes what the row's
+/// line typed is (`State::run_choice`), opens its next choices, or is put in the input to finish; Esc on the theme
+/// selector (or quitting with it open) goes back to the theme in use. `/key` where no key can be stored is refused before anything is listed.
+fn choice_action(action: Action, picker: &mut Picker, state: &mut State, panel: Option<&Panel>, board: &Board, selector: &mut Selector) -> Action {
+    match action {
+        Action::OpenChoice(word) => {
+            if word == commands::KEY && !panel.is_some_and(Panel::can_set_key) {
+                return Action::SecretStart;
+            }
+            selector.data = choice_data(board, panel);
+            match commands::choices::choices(&word, &selector.data).filter(|items| !items.is_empty()) {
+                Some(items) => {
+                    *picker = Picker::for_choices(&word, commands::choices::title(&word), items);
+                    state.modal = Some(Modal::Choice);
+                    selector.theme_before = (word == "theme").then(theme::active_theme);
+                    Action::Redraw
+                }
+                None => Action::Command(word),
+            }
+        }
+        Action::ModalChoose if picker.choice_command().is_some() => {
+            let Some(choice) = picker.cursor_choice().cloned() else { return Action::Redraw };
+            match choice.then {
+                commands::choices::Then::Run => {
+                    selector.theme_before = None;
+                    state.run_choice(&choice.line)
+                }
+                commands::choices::Then::Next => {
+                    match commands::choices::choices(&choice.line, &selector.data).filter(|items| !items.is_empty()) {
+                        Some(items) => picker.open_choices(commands::choices::title(&choice.line), items),
+                        None => return state.run_choice(&choice.line),
+                    }
+                    state.end_modal_search();
+                    Action::Redraw
+                }
+                commands::choices::Then::Type => {
+                    if let Some(before) = selector.theme_before.take() {
+                        theme::preview_theme(before);
+                    }
+                    state.type_choice(&choice.line);
+                    Action::Redraw
+                }
+            }
+        }
+        // Esc, or quitting with the theme selector open: the theme shown is only a preview, so the one in use comes back.
+        Action::ModalClose | Action::Quit => {
+            if let Some(before) = selector.theme_before.take() {
+                theme::preview_theme(before);
+            }
+            action
+        }
+        other => other,
+    }
+}
+
+/// The theme selector shows the theme under its cursor while it moves (as the agents' CLIs preview theirs); nothing is
+/// saved until Enter.
+fn preview_choice(picker: &Picker, state: &State) {
+    if state.modal != Some(Modal::Choice) || picker.choice_command() != Some("theme") {
+        return;
+    }
+    if let Some(name) = picker.cursor_choice().and_then(|c| c.line.strip_prefix("theme ")) {
+        theme::preview_theme(name);
+    }
+}
+
 /// The picker as the modal opens: at the first row, with the real capabilities and the saved engine when there is a chat
 /// (T21a), else the unchecked rows.
 fn open_picker(picker: &mut Picker, panel: Option<&Panel>) {
@@ -3224,7 +3338,7 @@ fn render_board_chat_in(frame: &mut Frame, area: Rect, state: &State, hud: Optio
             }
             match state.modal {
                 Some(Modal::Legend) => help::render(frame, modal_body(&p), state.help_scroll(), state.doc()),
-                Some(Modal::Provider | Modal::Effort) => provider::render(frame, modal_body(&p), picker),
+                Some(Modal::Provider | Modal::Effort | Modal::Choice) => provider::render(frame, modal_body(&p), picker),
                 None => {}
             }
         }
@@ -3857,7 +3971,7 @@ fn render_attached(frame: &mut Frame, state: &State, hud: Option<&HudModel>, boa
     }
     match state.modal {
         Some(Modal::Legend) => help::render(frame, modal_body(&p), state.help_scroll(), state.doc()),
-        Some(Modal::Provider | Modal::Effort) => provider::render(frame, modal_body(&p), picker),
+        Some(Modal::Provider | Modal::Effort | Modal::Choice) => provider::render(frame, modal_body(&p), picker),
         None => {}
     }
 }
@@ -4134,8 +4248,8 @@ fn detail_line(text: &str) -> Line<'static> {
 fn bar_for(state: &State, window: bool, models_step: bool) -> &'static [shortcuts::Hint] {
     match state.modal {
         Some(Modal::Legend) => shortcuts::BAR_AYUDA,
-        Some(Modal::Provider | Modal::Effort) if models_step => shortcuts::BAR_MODELOS,
-        Some(Modal::Provider | Modal::Effort) => shortcuts::BAR_SELECTOR,
+        Some(Modal::Provider | Modal::Effort | Modal::Choice) if models_step => shortcuts::BAR_MODELOS,
+        Some(Modal::Provider | Modal::Effort | Modal::Choice) => shortcuts::BAR_SELECTOR,
         None if state.secret.is_some() => &[],
         None if state.find_query().is_some() => shortcuts::BAR_BUSCAR_CHAT,
         None if state.search_view().is_some() => shortcuts::BAR_BUSQUEDA,
@@ -4189,6 +4303,7 @@ fn mode(state: &State) -> Span<'static> {
         Some(Modal::Legend) if state.doc().is_some() => return theme::badge("HANDOFF", theme::FOCUS),
         Some(Modal::Legend) => return theme::badge("AYUDA", theme::FOCUS),
         Some(Modal::Provider | Modal::Effort) => return theme::badge("PROVEEDOR", theme::FOCUS),
+        Some(Modal::Choice) => return theme::badge("SELECTOR", theme::FOCUS),
         None => {}
     }
     if state.secret.is_some() {

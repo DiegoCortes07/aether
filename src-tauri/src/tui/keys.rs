@@ -283,6 +283,9 @@ pub(crate) enum Modal {
     Provider,
     /// The effort modal (a bare `/effort`, T6): the levels of the active model, drawn by the same `tui::provider` picker; the loop applies the row.
     Effort,
+    /// A command's selector (a bare `/theme`, `/key`, `/roots`… `commands::choices`): its choices, drawn by the same
+    /// `tui::provider` picker, with the same keys; the loop runs the line of the row Enter chose.
+    Choice,
     /// The help window (`?` or F1, rule 10): the legend of the radar and the shortcuts, drawn by `tui::help`. It has nothing
     /// to choose: it scrolls, and Esc, `q`, `?` or F1 close it. (The name is the legend's, which the window began as.)
     Legend,
@@ -351,8 +354,11 @@ pub(crate) enum Action {
     SecretStart,
     /// Enter in secret entry: the owner takes the buffer with `State::take_secret`. Carries nothing either.
     SecretSubmit,
-    /// `/key` with anything but exactly `deepseek`: refused. The typed text is dropped, never carried.
+    /// `/key` with a word that names no engine, or more than one word: refused. The typed text is dropped, never carried.
     KeyRefused,
+    /// A bare command that has a selector (`commands::choices::SELECTORS`): the loop opens it. Carries the command's
+    /// word, in lower case, and nothing typed after it (there is nothing).
+    OpenChoice(String),
     OpenProviderModal,
     ModalMove(Dir),
     /// ←/→ (h/l) in a modal: the next (`true`) or previous tab of a launch choice with agent tabs; nothing anywhere else.
@@ -1162,7 +1168,7 @@ impl State {
         match self.modal {
             // The help window scrolls and closes, and nothing else happens under it (rule 10).
             Some(Modal::Legend) => return self.help_key(key),
-            Some(Modal::Provider | Modal::Effort) => return self.modal_key(key),
+            Some(Modal::Provider | Modal::Effort | Modal::Choice) => return self.modal_key(key),
             None => {}
         }
         // F1 opens the help from any focus, before anything could take the key as typing (rule 10).
@@ -2070,8 +2076,40 @@ impl State {
 
     /// A command line. `key` (T10b) never becomes an `Action::Command`: `key deepseek` starts the secret entry and any
     /// other `key ...` is refused, so a key typed after the command is dropped here instead of travelling. A bare
-    /// `keys` opens the help window here too.
+    /// `keys` opens the help window here too. A bare command with a selector (`/theme`, `/key`, `/roots`…) opens it.
     fn command(&mut self, command: &str) -> Action {
+        let mut words = command.split_whitespace();
+        if let Some(word) = words.next().filter(|w| commands::choices::has_selector(w)).filter(|_| words.next().is_none()) {
+            return Action::OpenChoice(word.to_lowercase());
+        }
+        self.command_line(command)
+    }
+
+    /// Enter on a row of a command's selector that runs its line: the line goes exactly where the same line typed goes
+    /// (`key deepseek` starts the secret entry, `theme claro` travels as a command), but a bare command never reopens
+    /// the selector it came from: the row «lista» or «estado» of a selector is that command's bare form.
+    pub(crate) fn run_choice(&mut self, line: &str) -> Action {
+        self.close_modal();
+        self.focus = Focus::Input;
+        self.command_line(line)
+    }
+
+    /// A row of a selector to be finished by hand: its line, a space after it, in the input (focused, the cursor at its
+    /// end), as a typed `/` line that Enter runs.
+    pub(crate) fn type_choice(&mut self, line: &str) {
+        self.close_modal();
+        self.end_command_mode();
+        self.take_back(&format!("/{} ", line.trim()));
+        self.focus = Focus::Input;
+    }
+
+    /// Whether the secret entry is open with nothing typed in it yet.
+    pub(crate) fn secret_is_empty(&self) -> bool {
+        self.secret.as_ref().is_some_and(Secret::is_empty)
+    }
+
+    /// `command` without the selector of a bare command.
+    fn command_line(&mut self, command: &str) -> Action {
         let mut words = command.split_whitespace();
         let word = words.next();
         if word.is_some_and(|w| w.eq_ignore_ascii_case(commands::KEY)) {

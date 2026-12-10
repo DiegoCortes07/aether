@@ -3304,7 +3304,7 @@ fn typed_screen(w: u16, h: u16, line: &str) -> String {
     last_screen(w, h, events)
 }
 
-const ABOUTS: [&str; 6] = ["abre el selector de proveedor", "guarda API key (DeepSeek/Anthropic/OpenAI)", "inicia sesión con OpenAI", "elige la mente de AETHER: proveedor y modelo", "elige el esfuerzo de pensamiento del modelo", "limpia el chat y oculta el radar"];
+const ABOUTS: [&str; 6] = ["abre el selector de proveedor", "guarda una API key con entrada oculta", "inicia sesión con OpenAI", "elige la mente de AETHER: proveedor y modelo", "elige el esfuerzo de pensamiento del modelo", "limpia el chat y oculta el radar"];
 
 /// The rows inside the command popup of `text` (a 24-row screen), between its top border and the one right above the
 /// input row.
@@ -3697,7 +3697,7 @@ fn clicking_a_suggestion_in_the_loop_fills_the_input() {
     events.extend([click, ctrl_c()]);
     let text = last_screen(80, 24, events);
     assert!(text.lines().last().map(input_part).unwrap().contains("/key "), "{text}");
-    assert!(text.contains("/key deepseek"), "the usage hint follows:\n{text}");
+    assert!(text.contains("deepseek") && text.contains("anthropic"), "the engines it takes follow:\n{text}");
 }
 
 
@@ -3725,7 +3725,8 @@ fn flow(line: &str, keys: &[KeyCode]) -> String {
 fn slash_down_tab_completes_key_and_shows_its_hint_in_the_loop() {
     let text = flow("/", &[KeyCode::Down, KeyCode::Tab]);
     assert!(text.lines().last().map(input_part).unwrap().contains("/key "), "{text}");
-    assert!(text.contains("/key deepseek") && !text.contains(ABOUTS[0]), "one hint row replaced the list:\n{text}");
+    // The engines /key takes replace the list of commands (command selectors: the preview lists the same words).
+    assert!(text.contains("deepseek") && text.contains("anthropic") && !text.contains(ABOUTS[0]), "the engines replaced the list:\n{text}");
 }
 
 #[test]
@@ -3767,7 +3768,7 @@ fn enter_on_a_complete_word_runs_it_and_the_loop_keeps_answering_afterwards() {
     events.extend(chars("/"));
     events.extend([press(KeyCode::Down), press(KeyCode::Tab)]);
     let text = bare_chat_screen(events);
-    assert!(text.lines().last().map(input_part).unwrap().contains("/key ") && text.contains("/key deepseek"), "{text}");
+    assert!(text.lines().last().map(input_part).unwrap().contains("/key ") && text.contains("deepseek"), "{text}");
 }
 
 #[test]
@@ -6605,7 +6606,7 @@ mod terminal_management {
         assert_eq!(settings::saved_aliases(), settings::Aliases::from([("a2".to_owned(), "escritor".to_owned())]), "{frame}");
         assert!(says(&aether_note(&frame), "t-a2 se llama ahora «escritor» en este equipo."), "{frame}");
         // An ambiguous word names no one; the usage; and its own name finds it, to take the name away.
-        for (line, note) in [("alias codex x", "puede ser varios agentes"), ("alias", "Uso: /alias <agente> [nombre]"), ("alias nadie x", "No encuentro ningún agente «nadie»")] {
+        for (line, note) in [("alias codex x", "puede ser varios agentes"), ("alias nadie x", "No encuentro ningún agente «nadie»")] {
             let (rig, panel) = Rig::new(|folder| vec![agent("a1", "build", folder, true), agent("a2", "docs", folder, true)]);
             let mut steps: Vec<Step> = vec![(Box::new(|| rig.listed() >= 2), press(KeyCode::Char('j')))];
             steps.extend(typed(line));
@@ -6613,6 +6614,12 @@ mod terminal_management {
             assert!(says(&aether_note(&frame), note), "{line}\n{frame}");
         }
         assert_eq!(settings::saved_aliases().len(), 1, "a refused /alias changes nothing");
+        // Alone, it opens the selector of the agents on the radar (command selectors); a row is finished by hand.
+        let (rig, panel) = Rig::new(|folder| vec![agent("a1", "build", folder, true), agent("a2", "docs", folder, true)]);
+        let mut steps: Vec<Step> = vec![(Box::new(|| rig.listed() >= 2), press(KeyCode::Char('j')))];
+        steps.extend(typed("alias"));
+        let frame = drive(panel, board(), steps);
+        assert!(frame.contains("/alias ") && frame.contains("t-a1") && frame.contains("t-a2"), "{frame}");
         let (rig, panel) = Rig::new(|folder| vec![agent("a1", "build", folder, true), agent("a2", "docs", folder, true)]);
         let mut steps: Vec<Step> = vec![(Box::new(|| rig.listed() >= 2), press(KeyCode::Char('j')))];
         steps.extend(typed("alias escritor"));
@@ -7476,3 +7483,6 @@ fn with_the_rail_enter_without_a_hosted_terminal_says_so() {
     let frame = screen(&terminal);
     assert!(frame.contains("Selecciona una terminal alojada") && frame.contains("(Enter)"), "{frame}");
 }
+
+#[path = "choices_tests.rs"]
+mod choices_tests;

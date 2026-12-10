@@ -872,6 +872,9 @@ pub(crate) fn help_text() -> (String, String) {
     lines.push(HELP_MENTIONS.into());
     lines.push(HELP_FIND.into());
     lines.push(HELP_SHELL.into());
+    // Command selectors: which commands open a list alone, read from the one list that decides it.
+    let selectors: Vec<String> = super::choices::SELECTORS.iter().map(|w| format!("/{w}")).collect();
+    lines.push(format!("Sin argumentos abren un selector (↑↓ o j k mueven, Enter elige, Esc cierra; con argumento se ejecutan igual que siempre): /provider, /model, /effort, {}.", selectors.join(", ")));
     lines.push("Atajos de teclado: pulsa ? en el radar.".into());
     ("Comandos".into(), lines.join("\n"))
 }

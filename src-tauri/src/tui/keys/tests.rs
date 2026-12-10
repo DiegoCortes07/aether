@@ -755,7 +755,11 @@ fn other_key_names_are_refused_before_any_text_is_kept() {
         assert_eq!(enter_key(&mut s, line), Action::SecretStart, "{line:?}");
         assert!(s.secret.is_some() && s.input.is_empty());
     }
-    for line in ["/key mistral", "/key", "/key deepseek extra", "/key sk-abc12345"] {
+    // Alone, /key opens the selector of the engines (command selectors): nothing is kept either.
+    let mut s = typing();
+    assert_eq!(enter_key(&mut s, "/key"), Action::OpenChoice("key".into()));
+    assert!(s.secret.is_none() && s.input.is_empty());
+    for line in ["/key mistral", "/key deepseek extra", "/key sk-abc12345"] {
         let mut s = typing();
         assert_eq!(enter_key(&mut s, line), Action::KeyRefused, "{line:?}");
         assert!(s.secret.is_none() && s.input.is_empty());
@@ -893,7 +897,7 @@ fn tab_completes_the_chosen_command_with_a_space_only_when_it_takes_arguments() 
     s.handle(key(K::Down));
     assert_eq!(s.handle(key(K::Tab)), Action::Redraw);
     assert_eq!((s.input.as_str(), s.cursor), ("/key ", 5));
-    assert!(matches!(s.preview(), Some(Preview::Usage(c)) if c.name == "key"), "the usage takes over");
+    assert!(matches!(s.preview(), Some(Preview::Arguments { command, .. }) if command.name == "key"), "the engines /key takes take over");
     let mut s = slashing("/mo");
     s.handle(key(K::Tab));
     assert_eq!((s.input.as_str(), s.cursor), ("/model ", 7), "T3: /model takes a name, so Tab leaves the space");
@@ -1068,8 +1072,9 @@ fn slash_down_tab_completes_key_with_a_space_and_shows_its_usage() {
     let mut s = slashing("/");
     assert_eq!(press_all(&mut s, &[K::Down, K::Tab]), Action::Redraw);
     assert_eq!((s.input.as_str(), s.cursor), ("/key ", 5));
-    assert!(matches!(s.preview(), Some(Preview::Usage(c)) if c.name == "key"));
+    assert!(matches!(s.preview(), Some(Preview::Arguments { command, .. }) if command.name == "key"), "the engines it takes");
     type_str(&mut s, "deepseek");
+    assert!(matches!(s.preview(), Some(Preview::Usage(c)) if c.name == "key"), "an engine typed whole: the usage");
     assert_eq!(s.handle(key(K::Enter)), Action::SecretStart, "the completed line still starts the secret entry");
     assert!(s.secret.is_some() && s.input.is_empty());
 }
@@ -2750,7 +2755,8 @@ fn plan_typed_whole_still_runs_on_enter_now_that_planet_shares_its_letters() {
     assert_eq!(s.handle(key(K::Enter)), Action::Command("plan".to_owned()));
     let mut s = typing();
     type_str(&mut s, "/planet");
-    assert_eq!(s.handle(key(K::Enter)), Action::Command("planet".to_owned()));
+    // Alone, /planet opens its selector (command selectors): the ornaments, each on or off.
+    assert_eq!(s.handle(key(K::Enter)), Action::OpenChoice("planet".to_owned()));
 }
 
 #[test]
