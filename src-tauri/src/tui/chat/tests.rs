@@ -1943,3 +1943,41 @@ fn note_paused_deduplicates_across_interleaved_agents_and_updates_when_wait_chan
         ("claude", "riel-izquierdo-cristalino", "espera 1 proceso en segundo plano"),
     ]);
 }
+
+#[test]
+fn incremental_draft_prefix_cache_matches_fresh_layout_across_blocks_fences_tables_and_footer() {
+    let full = concat!(
+        "# Resumen\nRevisé **tres archivos** y `chat.rs`.\n\n",
+        "```rust\nfn demo() {\n    // blank inside fence\n\n    let x = 1;\n}\n```\n\n",
+        "| Col | Val |\n|---|---|\n| a | 1 |\n\n",
+        "Último párrafo con **negrita** y `código`.\n\n",
+        "### Fuentes consultadas (este turno)\n- local:world\n",
+    );
+    let mut streamed = Log::default();
+    let mut built = String::new();
+    for chunk in full.as_bytes().chunks(7) {
+        let piece = std::str::from_utf8(chunk);
+        if let Ok(piece) = piece {
+            streamed.apply(&delta(piece));
+            built.push_str(piece);
+            let mut fresh = Log::default();
+            fresh.apply(&delta(&built));
+            assert_eq!(drawn(&streamed, 74).0, drawn(&fresh, 74).0, "diverged at len {}", built.len());
+        } else {
+            break;
+        }
+    }
+    // Also test char-boundary chunks over the entire UTF-8 string (including multi-byte chars and footer).
+    let mut streamed = Log::default();
+    let mut built = String::new();
+    let mut it = full.chars();
+    loop {
+        let piece: String = it.by_ref().take(5).collect();
+        if piece.is_empty() { break; }
+        streamed.apply(&delta(&piece));
+        built.push_str(&piece);
+        let mut fresh = Log::default();
+        fresh.apply(&delta(&built));
+        assert_eq!(drawn(&streamed, 74).0, drawn(&fresh, 74).0, "UTF-8 diverged at len {}", built.len());
+    }
+}

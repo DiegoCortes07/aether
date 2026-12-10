@@ -211,6 +211,9 @@ pub(super) fn cells(c: char) -> usize {
     if (' '..='~').contains(&c) {
         return 1;
     }
+    if c == '\n' {
+        return 0;
+    }
     let mut buf = [0u8; 4];
     Span::raw(&*c.encode_utf8(&mut buf)).width()
 }

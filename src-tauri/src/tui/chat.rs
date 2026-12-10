@@ -517,7 +517,7 @@ impl Laid {
 
     /// Renders a live streaming draft incrementally by caching the laid-out lines of completed `\n\n` blocks
     /// outside fenced code blocks, so each `SayDelta` only parses and wraps the active trailing block.
-    fn render_draft(&mut self, entry: &Entry, text: &str, width: usize) -> Rendering {
+    fn render_draft(&mut self, _entry: &Entry, text: &str, width: usize) -> Rendering {
         let inner = width.saturating_sub(2 * MARGIN).max(1);
         let aether = base().fg(LAVENDER).add_modifier(Modifier::BOLD);
         let can_reuse = self.draft_prefix.as_ref().is_some_and(|dp| dp.width == width && text.starts_with(&dp.prefix));
@@ -525,7 +525,7 @@ impl Laid {
             self.draft_prefix = safe_draft_split(text).map(|cut| {
                 let prefix_body = &text[..cut - 1];
                 let mut lines = markdown(prefix_body, inner, Paper::CHAT);
-                let in_footer = contains_ascii_ci(prefix_body, b"fuentes consultadas") && mute_sources_footer_checked(&mut lines);
+                let in_footer = contains_ascii_ci(prefix_body, b"fuentes") && mute_sources_footer_checked(&mut lines);
                 let lines = headed(lines, aether);
                 DraftPrefix { width, prefix: text[..cut].to_owned(), lines, in_footer }
             });
@@ -537,7 +537,7 @@ impl Laid {
                 let mut add_lines = markdown(add_body, inner, Paper::CHAT);
                 if dp.in_footer {
                     mute_all(&mut add_lines);
-                } else if contains_ascii_ci(add_body, b"fuentes consultadas") && mute_sources_footer_checked(&mut add_lines) {
+                } else if contains_ascii_ci(add_body, b"fuentes") && mute_sources_footer_checked(&mut add_lines) {
                     dp.in_footer = true;
                 }
                 dp.prefix.push_str(&tail[..rel_cut]);
@@ -548,7 +548,7 @@ impl Laid {
             let mut tail_lines = markdown(&shown, inner, Paper::CHAT);
             if dp.in_footer {
                 mute_all(&mut tail_lines);
-            } else if contains_ascii_ci(&shown, b"fuentes consultadas") {
+            } else if contains_ascii_ci(&shown, b"fuentes") {
                 mute_sources_footer(&mut tail_lines);
             }
             let mut out = Vec::with_capacity(dp.lines.len() + tail_lines.len());
@@ -559,7 +559,7 @@ impl Laid {
         } else {
             let shown = provisional(text);
             let mut lines = markdown(&shown, inner, Paper::CHAT);
-            if contains_ascii_ci(&shown, b"fuentes consultadas") {
+            if contains_ascii_ci(&shown, b"fuentes") {
                 mute_sources_footer(&mut lines);
             }
             let mut lines = headed(lines, aether);
@@ -567,7 +567,7 @@ impl Laid {
             lines
         };
         #[cfg(test)]
-        super::perf::layout_entry_miss(entry, lines.len());
+        super::perf::layout_entry_miss(_entry, lines.len());
         Rendering { width, lines, hits: Vec::new() }
     }
 
@@ -1456,7 +1456,7 @@ fn answer_body(text: &str, inner: usize) -> Vec<Line<'static>> {
     if text.chars().count() >= 180 && !text.starts_with("Para esto necesito tu OK:") {
         accent_prose(&mut lines);
     }
-    if contains_ascii_ci(text, b"fuentes consultadas") {
+    if contains_ascii_ci(text, b"fuentes") {
         mute_sources_footer(&mut lines);
     }
     lines

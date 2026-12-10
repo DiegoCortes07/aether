@@ -763,3 +763,45 @@ fn the_unix_offset_is_the_one_the_c_library_reports_for_the_same_instant() {
     if diff > 720 * 2 { diff -= 365 * 1440 } else if diff < -720 * 2 { diff += 365 * 1440 }
     assert_eq!(i64::from(offset_min_at(secs)), diff);
 }
+
+#[test]
+fn typed_tick_helpers_match_json_observer_view_contract() {
+    use crate::observer::mirror::{Counters, End, Report, Status};
+    use crate::observer::status_view::{Launch, LaunchReason, ObserverView};
+    let now = 50_000u64;
+    let statuses = [
+        Status::NotConnected,
+        Status::Live { at_ms: 49_000 },
+        Status::Gap { at_ms: 49_000, cause: crate::store::CursorGap::RetentionLoss },
+        Status::ObserverBusy,
+        Status::ObserverUnavailable,
+        Status::Rejected,
+        Status::Disconnected,
+        Status::ObserverError,
+    ];
+    let launches = [
+        None,
+        Some(Launch::LAUNCHED),
+        Some(Launch::JOINED),
+        Some(Launch::fallback(LaunchReason::SpawnFailed)),
+        Some(Launch::fallback(LaunchReason::ExitedEarly)),
+        Some(Launch::fallback(LaunchReason::NotReady)),
+    ];
+    for launch in launches {
+        let view = ObserverView::client(None, false, None).with_launch(launch);
+        let json = serde_json::to_value(&view).unwrap();
+        assert_eq!(coverage_from_report(None, now), coverage(&json, now));
+        assert_eq!(hud_word_from_report(None, launch, now), hud_text(&json, now));
+        for status in statuses {
+            for last_ok in [None, Some(49_000), Some(10_000)] {
+                for ended in [None, Some(End::Stopped), Some(End::Panicked)] {
+                    let report = Report { status, counters: Counters::default(), last_ok_at_ms: last_ok, consecutive_failures: 0, ended };
+                    let view = ObserverView::client(Some(&report), false, None).with_launch(launch);
+                    let json = serde_json::to_value(&view).unwrap();
+                    assert_eq!(coverage_from_report(Some(&report), now), coverage(&json, now), "{status:?} {last_ok:?} {ended:?}");
+                    assert_eq!(hud_word_from_report(Some(&report), launch, now), hud_text(&json, now), "{status:?} {last_ok:?} {ended:?} {launch:?}");
+                }
+            }
+        }
+    }
+}
