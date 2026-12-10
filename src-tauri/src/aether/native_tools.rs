@@ -1,11 +1,35 @@
 //! The tool registry served natively over MCP (odd/tasks/aether-mcp-native.md T0): the tool list and the rules for a
 //! model that calls the tools natively. Moved out of `mcp_serve` unchanged.
 use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use super::{READ_ONLY_TOOLS, RULES};
 
 /// The catalog lines of RULES (`{"tool":"name","args":{...}}`), unescaped, with what follows each on its line.
-fn catalog() -> Vec<(String, Value, String)> { catalog_of(RULES) }
+fn catalog() -> &'static [(String, Value, String)] {
+    static BASE: OnceLock<Vec<(String, Value, String)>> = OnceLock::new();
+    BASE.get_or_init(|| catalog_of(RULES)).as_slice()
+}
+
+/// RULES bullets grouped by the tool name they start with (`- <tool> ` or `- <tool>:`), built once.
+fn rules_bullets() -> &'static HashMap<String, String> {
+    static BULLETS: OnceLock<HashMap<String, String>> = OnceLock::new();
+    BULLETS.get_or_init(|| {
+        let mut by_tool: HashMap<String, String> = HashMap::new();
+        for bullet in RULES.lines().map(str::trim).filter_map(|l| l.strip_prefix("- ")) {
+            let name = bullet.split([' ', ':']).next().unwrap_or("");
+            if name.is_empty() { continue; }
+            let rest = &bullet[name.len()..];
+            if rest.starts_with(' ') || rest.starts_with(':') {
+                let entry = by_tool.entry(name.to_owned()).or_default();
+                entry.push_str(bullet);
+                entry.push('\n');
+            }
+        }
+        by_tool
+    })
+}
 
 fn catalog_of(text: &str) -> Vec<(String, Value, String)> {
     text.lines().filter_map(|line| {
@@ -26,18 +50,31 @@ pub(crate) fn tools() -> Vec<Value> { tools_for(true, "") }
 /// those and every other tool of the catalog. `extra` holds the turn's own prompt sections: their `{"tool":"` lines
 /// describe the tools that only exist for some users or turns (live tests, pipelines, CI, MCP servers).
 pub(crate) fn tools_for(plan: bool, extra: &str) -> Vec<Value> {
-    let mut catalog = catalog();
-    catalog.extend(catalog_of(extra));
+    if plan {
+        static PLAN_TOOLS: OnceLock<Vec<Value>> = OnceLock::new();
+        return PLAN_TOOLS.get_or_init(|| build_tools(true, "")).clone();
+    }
+    if extra.is_empty() {
+        static NORMAL_TOOLS: OnceLock<Vec<Value>> = OnceLock::new();
+        return NORMAL_TOOLS.get_or_init(|| build_tools(false, "")).clone();
+    }
+    build_tools(false, extra)
+}
+
+fn build_tools(plan: bool, extra: &str) -> Vec<Value> {
+    let base = catalog();
+    let extra_entries = if extra.is_empty() { Vec::new() } else { catalog_of(extra) };
+    let bullets = rules_bullets();
     let mut names: Vec<&str> = READ_ONLY_TOOLS.to_vec();
     if !plan {
-        for (tool, _, _) in &catalog {
-            if !names.contains(&tool.as_str()) { names.push(tool); }
+        for (tool, _, _) in base.iter().chain(extra_entries.iter()) {
+            if !names.contains(&tool.as_str()) { names.push(tool.as_str()); }
         }
     }
     names.into_iter().map(|name| {
         let mut description = String::new();
         let mut properties = serde_json::Map::new();
-        for (tool, args, rest) in catalog.iter().filter(|(tool, _, _)| tool == name) {
+        for (tool, args, rest) in base.iter().chain(extra_entries.iter()).filter(|(tool, _, _)| tool == name) {
             description.push_str(&format!("Ejemplo: {}{}\n", json!({"tool": tool, "args": args}).get("args").map(|a| a.to_string()).unwrap_or_default(), if rest.is_empty() { String::new() } else { format!(" {rest}") }));
             if let Value::Object(args) = args {
                 for (key, value) in args {
@@ -46,9 +83,8 @@ pub(crate) fn tools_for(plan: bool, extra: &str) -> Vec<Value> {
                 }
             }
         }
-        for bullet in RULES.lines().map(str::trim).filter(|l| l.starts_with(&format!("- {name} ")) || l.starts_with(&format!("- {name}:"))) {
-            description.push_str(bullet.trim_start_matches("- "));
-            description.push('\n');
+        if let Some(text) = bullets.get(name) {
+            description.push_str(text);
         }
         let read_only = READ_ONLY_TOOLS.contains(&name);
         if description.is_empty() { description = format!("{name} (herramienta {} de AETHER)", if read_only { "de solo lectura" } else { "con efectos" }); }

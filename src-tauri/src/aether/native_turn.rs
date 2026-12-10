@@ -8,7 +8,7 @@ use super::{
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// What replaces the envelope loop's reading budget: the longest the model may take, tools included (S5).
@@ -138,10 +138,20 @@ struct Asked {
     intent: bool,
 }
 
-/// Sets the flag when dropped, also while a panic unwinds: the watcher thread of a turn must never outlive the runner.
-struct SetOnDrop<'a>(&'a AtomicBool);
-impl Drop for SetOnDrop<'_> {
-    fn drop(&mut self) { self.0.store(true, Ordering::SeqCst); }
+/// Wakes the watcher thread as soon as the runner returns (including on panic unwind) instead of waiting out `WATCH_EVERY`.
+struct DoneSignal {
+    done: Mutex<bool>,
+    cv: Condvar,
+}
+impl DoneSignal {
+    fn new() -> Self { Self { done: Mutex::new(false), cv: Condvar::new() } }
+}
+struct NotifyOnDrop<'a>(&'a DoneSignal);
+impl Drop for NotifyOnDrop<'_> {
+    fn drop(&mut self) {
+        *self.0.done.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.0.cv.notify_all();
+    }
 }
 
 /// What the envelope loop remembers of a turn so it does not run the same thing twice (`think_with_seed`), kept per native turn
@@ -429,7 +439,7 @@ impl Aether {
             model: input.model,
             effort: input.effort,
         };
-        let (done, timed_out) = (AtomicBool::new(false), AtomicBool::new(false));
+        let (done, timed_out) = (DoneSignal::new(), AtomicBool::new(false));
         // Once a call asked, what the model says is discarded: the turn ends on the question.
         let streamed = |text: &str| {
             let asked = host.asked.lock().unwrap_or_else(|e| e.into_inner()).is_some();
@@ -438,17 +448,20 @@ impl Aether {
         let started = Instant::now();
         let result = std::thread::scope(|scope| {
             scope.spawn(|| {
-                while !done.load(Ordering::SeqCst) {
+                let mut guard = done.done.lock().unwrap_or_else(|e| e.into_inner());
+                while !*guard {
                     if self.stop.load(Ordering::SeqCst) { cancel.store(true, Ordering::SeqCst); }
                     else if started.elapsed() >= wall_clock { timed_out.store(true, Ordering::SeqCst); cancel.store(true, Ordering::SeqCst); }
-                    std::thread::sleep(WATCH_EVERY);
+                    let (g, _) = done.cv.wait_timeout(guard, WATCH_EVERY).unwrap_or_else(|e| e.into_inner());
+                    guard = g;
                 }
             });
-            let _done = SetOnDrop(&done);
+            let _done = NotifyOnDrop(&done);
             runner.run_native(&request, &cancel, &streamed)
         });
         // Whatever happened, the label is released before the turn answers.
         bridge_stop.store(true, Ordering::SeqCst);
+        mcp_bridge::wake(&label);
         let _ = bridge.join();
 
         let sources = std::mem::take(&mut *host.sources.lock().unwrap_or_else(|e| e.into_inner()));

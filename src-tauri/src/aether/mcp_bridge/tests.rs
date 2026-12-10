@@ -298,3 +298,17 @@ fn serve_refuses_an_empty_token() {
     let refused = serve(&new_label(), "", host, Arc::new(AtomicBool::new(false)));
     assert_eq!(refused.err().map(|e| e.kind()), Some(io::ErrorKind::InvalidInput));
 }
+
+#[test]
+fn stop_and_wake_releases_an_idle_bridge_without_waiting_out_poll() {
+    let mut engine = Engine::start();
+    // Let the bridge enter its accept loop.
+    std::thread::sleep(Duration::from_millis(5));
+    let started = Instant::now();
+    engine.stop.store(true, Ordering::SeqCst);
+    wake(&engine.label);
+    let thread = engine.thread.take().unwrap();
+    thread.join().unwrap();
+    assert!(started.elapsed() < Duration::from_millis(100), "bridge teardown took {:?}", started.elapsed());
+    assert_eq!(engine.calls(), 0, "wake must never invoke the host");
+}
