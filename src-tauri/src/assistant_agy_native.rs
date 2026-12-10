@@ -545,9 +545,9 @@ impl NativeRunner for AgyNativeRunner {
             let mut text = String::new();
             let prompt_resp = session.wait_response(prompt_id, Some(&sid), Some(&mut text), Some(on_text), cancel, deadline, max_calls, &mut seen_calls)?;
 
-            // Best-effort session/close before dropping the child.
+            // Best-effort session/close before dropping the ephemeral per-turn child.
             if let Ok(close_id) = session.send("session/close", json!({"sessionId": sid})) {
-                let close_deadline = Instant::now() + Duration::from_secs(2);
+                let close_deadline = Instant::now() + Duration::from_millis(250);
                 let _ = session.wait_response(close_id, None, None, None, cancel, close_deadline, max_calls, &mut seen_calls);
             }
 

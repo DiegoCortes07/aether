@@ -363,9 +363,9 @@ const NOT_SOURCE: [&str; 9] = ["node_modules", "target", "dist", "build", "out",
 /// Entries a search for a file by its name looks at, at most: a large tree is cut rather than walked whole.
 const MAX_WALK: usize = 20_000;
 
-/// Each source file of the project (hidden folders and those of [`NOT_SOURCE`] skipped, at most [`MAX_WALK`] entries)
-/// with its path relative to `folder` and when it last changed, in epoch milliseconds.
-fn source_files(folder: &Path, mut each: impl FnMut(&str, String, u64)) {
+/// Walks source entries of `folder` (skipping hidden and [`NOT_SOURCE`] dirs, capped at [`MAX_WALK`]) without calling
+/// `metadata()` on non-matching files unless the caller asks for it.
+fn walk_source_entries(folder: &Path, mut each: impl FnMut(&str, &std::fs::DirEntry)) {
     let mut stack = vec![folder.to_path_buf()];
     let mut walked = 0usize;
     while let Some(dir) = stack.pop() {
@@ -376,30 +376,62 @@ fn source_files(folder: &Path, mut each: impl FnMut(&str, String, u64)) {
             let file_name = entry.file_name().to_string_lossy().into_owned();
             let Ok(kind) = entry.file_type() else { continue };
             if kind.is_dir() {
+                if file_name.starts_with('.') || NOT_SOURCE.contains(&file_name.to_ascii_lowercase().as_str()) { continue; }
                 #[cfg(windows)]
                 {
                     use std::os::windows::fs::MetadataExt;
                     if !entry.metadata().is_ok_and(|m| m.file_attributes() & 0x400 == 0) { continue; }
                 }
-                if !file_name.starts_with('.') && !NOT_SOURCE.contains(&file_name.to_ascii_lowercase().as_str()) { stack.push(entry.path()); }
+                stack.push(entry.path());
             } else if kind.is_file() {
-                let modified = entry.metadata().and_then(|m| m.modified()).ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as u64);
-                let Ok(rel) = entry.path().strip_prefix(folder).map(|r| r.to_string_lossy().replace('\\', "/")) else { continue };
-                each(&file_name, rel, modified);
+                each(&file_name, &entry);
             }
         }
     }
 }
 
+fn entry_modified_ms(entry: &std::fs::DirEntry) -> u64 {
+    entry.metadata().and_then(|m| m.modified()).ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as u64)
+}
+
+fn entry_rel(folder: &Path, entry: &std::fs::DirEntry) -> Option<String> {
+    entry.path().strip_prefix(folder).ok().map(|r| r.to_string_lossy().replace('\\', "/"))
+}
+
+/// Each source file of the project (hidden folders and those of [`NOT_SOURCE`] skipped, at most [`MAX_WALK`] entries)
+/// with its path relative to `folder` and when it last changed, in epoch milliseconds.
+fn source_files(folder: &Path, mut each: impl FnMut(&str, String, u64)) {
+    walk_source_entries(folder, |file_name, entry| {
+        let Some(rel) = entry_rel(folder, entry) else { return };
+        each(file_name, rel, entry_modified_ms(entry));
+    });
+}
+
+/// Resolves one or more bare filenames in a single directory walk, calling `metadata()` only on matching filenames.
+fn find_by_names(folder: &Path, names: &[String]) -> Vec<Option<String>> {
+    if names.is_empty() { return Vec::new(); }
+    let mut best: Vec<Option<(u64, String)>> = vec![None; names.len()];
+    walk_source_entries(folder, |file_name, entry| {
+        let mut modified_cached: Option<u64> = None;
+        let mut rel_cached: Option<String> = None;
+        for (idx, target) in names.iter().enumerate() {
+            if file_name.eq_ignore_ascii_case(target) {
+                let modified = *modified_cached.get_or_insert_with(|| entry_modified_ms(entry));
+                if best[idx].as_ref().is_none_or(|(at, _)| modified > *at) {
+                    let rel = rel_cached.get_or_insert_with(|| entry_rel(folder, entry).unwrap_or_default());
+                    if !rel.is_empty() { best[idx] = Some((modified, rel.clone())); }
+                }
+            }
+        }
+    });
+    best.into_iter().map(|slot| slot.map(|(_, p)| p)).collect()
+}
+
 /// A file the question names without its folder (`prefetch.rs`, `game.js`), found in the project: the one changed last
 /// when several share the name.
 pub(super) fn find_by_name(folder: &Path, name: &str) -> Option<String> {
-    let mut best: Option<(u64, String)> = None;
-    source_files(folder, |file_name, rel, modified| {
-        if file_name.eq_ignore_ascii_case(name) && best.as_ref().is_none_or(|(at, _)| modified > *at) { best = Some((modified, rel)); }
-    });
-    best.map(|(_, p)| p)
+    find_by_names(folder, &[name.to_owned()]).into_iter().next().flatten()
 }
 
 /// The files of the project, by a name a question could give, changed at or after `since` (epoch milliseconds).
@@ -790,10 +822,29 @@ pub(super) fn seeds_in(user: &str, folder: &Path) -> Vec<Call> {
     let call = |tool: &str, args: serde_json::Value| Call { tool: tool.into(), args };
     let root = folder.to_string_lossy().into_owned();
     let mut files: Vec<String> = Vec::new();
-    for word in words(user).filter_map(file_word) {
-        // As written, or by its name alone anywhere in the project («¿qué hace prefetch.rs?»).
-        let path = if folder.join(&word).is_file() { Some(word.clone()) } else if word.contains('/') { None } else { find_by_name(folder, &word) };
-        if let Some(path) = path.filter(|p| files.len() < MAX_FILES && !files.contains(p)) { files.push(path); }
+    let candidates: Vec<String> = words(user).filter_map(file_word).collect();
+    // Resolve direct paths immediately and batch all bare filenames into one single directory walk.
+    let mut direct: Vec<Option<String>> = Vec::with_capacity(candidates.len());
+    let mut bare_names: Vec<String> = Vec::new();
+    let mut bare_slots: Vec<usize> = Vec::new();
+    for (idx, word) in candidates.iter().enumerate() {
+        if folder.join(word).is_file() {
+            direct.push(Some(word.clone()));
+        } else if word.contains('/') {
+            direct.push(None);
+        } else {
+            direct.push(None);
+            bare_slots.push(idx);
+            bare_names.push(word.clone());
+        }
+    }
+    if !bare_names.is_empty() {
+        for (slot, found) in bare_slots.into_iter().zip(find_by_names(folder, &bare_names)) {
+            direct[slot] = found;
+        }
+    }
+    for path in direct.into_iter().flatten() {
+        if files.len() < MAX_FILES && !files.contains(&path) { files.push(path); }
     }
     let mut out: Vec<Call> = files.iter().map(|path| call("read_file", json!({"folder": root, "path": path}))).collect();
     // A question about the project (not purely about an agent's work or Git status) starts from the project's overview.

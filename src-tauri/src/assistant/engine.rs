@@ -196,7 +196,7 @@ impl Assistant {
     /// The current choice and what it resolves to (not a readiness guarantee).
     pub fn engine_info(&self) -> EngineInfo {
         // One snapshot: DeepSeek's key (a credential-store read) is looked at once, not once per field.
-        let snapshot = self.engine_snapshot();
+        let snapshot = self.snapshot_with(false, true);
         let effective = snapshot.order(None).first().copied().unwrap_or("agy");
         EngineInfo { engine: snapshot.settings.engine.clone(), fallback: snapshot.settings.fallback, effective, deepseek_ready: snapshot.deepseek_ready }
     }
@@ -324,16 +324,16 @@ impl Assistant {
     /// Providers have immutable models: the snapshot holds the providers already configured with the model saved when the
     /// turn started (`Provider::with_model`), so a `/model` during the turn is for the next one and never mixes two models in it.
     /// The saved effort is applied the same way (`Provider::with_effort`), after the model, so a `/effort` is also for the next turn.
-    pub(crate) fn engine_snapshot(&self) -> EngineSnapshot { self.snapshot_with(false) }
+    pub(crate) fn engine_snapshot(&self) -> EngineSnapshot { self.snapshot_with(false, false) }
 
     /// The snapshot for a turn that reviews a file (S7). With an engine chosen, that engine and its model answer, one effort
     /// level deeper where the user did not choose an effort (`deeper_level`): a quick read missed defects and said false ones
     /// (user decision L36). With `auto`, Codex with [`REVIEW_MODEL`] at [`REVIEW_EFFORT`] answers first when Codex is there
     /// (see [`REVIEW_MODEL`] for what was measured), and what `auto` resolves to answers if it fails; a chosen model is never
     /// replaced (user decision L50).
-    pub(crate) fn engine_snapshot_deeper(&self) -> EngineSnapshot { self.snapshot_with(true) }
+    pub(crate) fn engine_snapshot_deeper(&self) -> EngineSnapshot { self.snapshot_with(true, false) }
 
-    fn snapshot_with(&self, deeper: bool) -> EngineSnapshot {
+    fn snapshot_with(&self, deeper: bool, always_probe_deepseek: bool) -> EngineSnapshot {
         let settings = self.engine_settings();
         let saved = self.memory.lock().unwrap().as_ref().map(|m| m.engine_models()).unwrap_or_default();
         let efforts = self.memory.lock().unwrap().as_ref().map(|m| m.engine_efforts()).unwrap_or_default();
@@ -352,8 +352,12 @@ impl Assistant {
                 _ => provider,
             }
         };
+        let direct_api = api::Engine::from_id(&settings.engine).map(|e| (e, self.api_provider(e).map(|p| configured(e.id(), p))));
+        let need_deepseek = always_probe_deepseek
+            || matches!(settings.engine.as_str(), "auto" | "deepseek")
+            || (settings.fallback && direct_api.as_ref().is_none_or(|(e, _)| e.keyed()));
         let deepseek = self.deepseek.lock().unwrap().clone().map(|p| configured("deepseek", p));
-        let deepseek_ready = deepseek.as_ref().is_some_and(|p| p.readiness().is_ok());
+        let deepseek_ready = need_deepseek && deepseek.as_ref().is_some_and(|p| p.readiness().is_ok());
         let mut claude = self.claude.lock().unwrap().clone().map(|p| configured("claude", p));
         let mut openai = self.openai.lock().unwrap().clone().map(|p| configured("openai", p));
         let opencode = self.opencode.lock().unwrap().clone().map(|p| configured("opencode", p));
@@ -372,7 +376,6 @@ impl Assistant {
             ("agy", Some(p)) => primary = p,
             _ => {}
         }
-        let direct_api = api::Engine::from_id(&settings.engine).map(|e| (e, self.api_provider(e).map(|p| configured(e.id(), p))));
         // `local` never falls back: a prompt meant to stay on this machine must not reach a cloud engine (D4).
         let api_fallback = (direct_api.as_ref().is_some_and(|(e, _)| e.keyed()) && settings.fallback).then_some(if deepseek_ready { "deepseek" } else { "agy" });
         let auto_cli = if settings.engine == "auto" && !deepseek_ready { auto_chain(&availability::Host::current(), claude.is_some(), openai.is_some()) } else { vec![] };

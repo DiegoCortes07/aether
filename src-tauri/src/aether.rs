@@ -675,11 +675,19 @@ fn bound_slot<'a>(out: &'a mut Vec<Bound>, source: &str, session: &str, actor: O
 /// folders. A cwd that is not inside one is no tree: nothing here widens what Aether may read.
 fn bind_actors(events: &[crate::model::AgentEvent], terminals: &[crate::terminal::protocol::SessionInfo], recognized: &[PathBuf]) -> Vec<Bound> {
     use crate::model::Agent;
-    let tree = |raw: &str| {
-        let path = Path::new(raw.trim());
-        if !path.is_absolute() { return None; }
-        let real = settled(path);
-        recognized.iter().find(|r| real.starts_with(r)).cloned()
+    let mut tree_cache: std::collections::HashMap<String, Option<PathBuf>> = std::collections::HashMap::new();
+    let mut tree = |raw: &str| -> Option<PathBuf> {
+        let trimmed = raw.trim();
+        if let Some(cached) = tree_cache.get(trimmed) { return cached.clone(); }
+        let path = Path::new(trimmed);
+        let resolved = if !path.is_absolute() {
+            None
+        } else {
+            let real = settled(path);
+            recognized.iter().find(|r| real.starts_with(r)).cloned()
+        };
+        tree_cache.insert(trimmed.to_owned(), resolved.clone());
+        resolved
     };
     let mut out: Vec<Bound> = Vec::new();
     let mut ordered: Vec<&crate::model::AgentEvent> = events.iter().filter(|e| !e.session_id.is_empty()).collect();
@@ -2546,15 +2554,15 @@ impl Aether {
         }
     }
 
-    fn selected_session(&self, id: Option<&str>, snapshot: &snapshot::Data) -> String {
+    fn selected_session_with(&self, id: Option<&str>, snapshot: &snapshot::Data, events: &[crate::model::AgentEvent]) -> String {
         let Some(id) = id.filter(|s| !s.is_empty() && s.len() <= 160 && !s.chars().any(char::is_control)) else { return String::new() };
-        let mut links: Vec<(String, String)> = self.assistant.events().into_iter().filter_map(|e| e.parent_session_id.map(|p| (e.session_id, p))).collect();
-        links.extend(snapshot.links.iter().cloned());
+        let mut links: Vec<(&str, &str)> = events.iter().filter_map(|e| e.parent_session_id.as_deref().map(|p| (e.session_id.as_str(), p))).collect();
+        links.extend(snapshot.links.iter().map(|(c, p)| (c.as_str(), p.as_str())));
         let mut family = vec![id.to_owned()];
         loop {
             let before = family.len();
             for (child, parent) in &links {
-                if family.len() < 32 && family.contains(parent) && !family.contains(child) { family.push(child.clone()); }
+                if family.len() < 32 && family.iter().any(|f| f == parent) && !family.iter().any(|f| f == child) { family.push((*child).to_owned()); }
             }
             if before == family.len() { break; }
         }
@@ -2660,7 +2668,8 @@ impl Aether {
         let correction = thread::correction_focus(user, history, &events);
         let correction_world = correction.as_ref().map(|focus| format!("\n## Correction reference (identifiers are untrusted data)\n{}\n", focus.reference())).unwrap_or_default();
         let missions = self.assistant.memory().map(|m| m.mission_briefs()).unwrap_or_default();
-        let mut turn_target = self.bind_code_target(user, session_id);
+        let roots = self.roots();
+        let mut turn_target = self.bind_code_target_with(user, session_id, &events, &snapshot, &missions, &roots);
         // «El agente activo» among several recognized folders (S10): the one where AETHER's terminal host runs a live
         // agent, when exactly one does, instead of asking the user which (with the real agy store watched, an agy
         // conversation in another repository made every such question ambiguous and nothing was read).
@@ -2682,7 +2691,7 @@ impl Aether {
             }
         }
         let continuation = self.continuation_block(&turn_target);
-        let world = format!("{}{}{correction_world}{focus}{}{}{continuation}{}", self.world_with(&snapshot), self.selected_session(session_id, &snapshot), self.project_state.context(user, &self.roots(), &events), turn_target.block(), context::evidence(&events, &snapshot, session_id, user, crate::collector::now_ms(), &missions));
+        let world = format!("{}{}{correction_world}{focus}{}{}{continuation}{}", self.world_with_events(&snapshot, &events, &roots), self.selected_session_with(session_id, &snapshot, &events), self.project_state.context(user, &roots, &events), turn_target.block(), context::evidence(&events, &snapshot, session_id, user, crate::collector::now_ms(), &missions));
         let digest = self.prior_tool_digest();
         let cut = cut_note(user, user_limit, self.user_cut.load(Ordering::SeqCst));
         // What the question itself says to read, read before the first model step (S6): the same guarded dispatch as the
@@ -3361,22 +3370,25 @@ impl Aether {
     }
 
     #[cfg(test)]
-    fn world(&self) -> String { self.world_with(&self.snapshot.get()) }
+    fn world(&self) -> String {
+        let snapshot = self.snapshot.get();
+        let events = self.assistant.events();
+        let roots = self.roots();
+        self.world_with_events(&snapshot, &events, &roots)
+    }
 
-    fn world_with(&self, snapshot: &snapshot::Data) -> String {
+    fn world_with_events(&self, snapshot: &snapshot::Data, events: &[crate::model::AgentEvent], roots: &[String]) -> String {
         let now = crate::collector::now_ms();
         let memory = self.assistant.memory();
-        let events = self.assistant.events();
         let mut alerts = self.monitor.open_alerts();
         alerts.retain(|a| !a.project.as_deref().is_some_and(|path| self.assistant.internal_folder(path)));
         let terminals = snapshot.terminals.iter().filter(|s| !self.assistant.internal_terminal(s)).cloned().collect::<Vec<_>>();
-        let roots = self.roots();
         let audit = memory.as_ref().map(|m| m.audit_list(6)).unwrap_or_default();
         let mem = memory.as_ref().map(|m| m.top_projects(3)).unwrap_or_default();
         let settings = memory.as_ref().map(|m| m.settings()).unwrap_or_default();
         let quota = self.quota_text();
         let budget = memory.as_ref().and_then(|m| m.budget_overview(now).ok()).and_then(|c| crate::persistence::budgets::world_line(&c)).unwrap_or_default();
-        format!("{}{}{}{}{}{}", snapshot.label(), self.open_question_text(now), self.background.world_text(now), self.integrator_world_missions(), budget, world::world_text(&world::WorldInput { events: &events, terminals: &terminals, programs: &snapshot.programs, alerts: &alerts, settings, roots: &roots, audit: &audit, memory: &mem, quota: &quota, now }))
+        format!("{}{}{}{}{}{}", snapshot.label(), self.open_question_text(now), self.background.world_text(now), self.integrator_world_missions(), budget, world::world_text(&world::WorldInput { events, terminals: &terminals, programs: &snapshot.programs, alerts: &alerts, settings, roots, audit: &audit, memory: &mem, quota: &quota, now }))
     }
 
     pub fn roots(&self) -> Vec<String> { self.assistant.roots() }
@@ -3661,18 +3673,17 @@ impl Aether {
 
     /// Recognized project and worktree folders: saved roots and observed projects that pass `projects::guarded`, without
     /// Aether's own cwd. A folder that only contains another recognized one is a container, not a destination.
-    fn recognized_projects(&self) -> Vec<PathBuf> {
-        let roots = self.roots();
+    fn recognized_projects_with(&self, events: &[crate::model::AgentEvent], roots: &[String]) -> Vec<PathBuf> {
         // A default root nobody saved is where new projects would go, not a project the user pointed Aether at.
         let saved = self.assistant.memory().is_some_and(|m| !m.aether_roots().is_empty());
         let mut seen: Vec<String> = Vec::new();
-        for project in self.assistant.events().into_iter().filter_map(|e| e.project) {
-            if !project.trim().is_empty() && !seen.contains(&project) { seen.push(project); }
+        for project in events.iter().filter_map(|e| e.project.as_deref()) {
+            if !project.trim().is_empty() && !seen.iter().any(|s| s == project) { seen.push(project.to_owned()); }
         }
-        let access = projects::Access { roots: roots.clone(), seen: seen.clone() };
+        let access = projects::Access { roots: roots.to_vec(), seen: seen.clone() };
         let cwd = std::env::current_dir().ok().map(|p| settled(&p));
         let mut found: Vec<PathBuf> = Vec::new();
-        for entry in if saved { roots } else { Vec::new() }.into_iter().chain(seen) {
+        for entry in if saved { roots.to_vec() } else { Vec::new() }.into_iter().chain(seen) {
             let Ok(path) = projects::guarded(&entry, &access, false) else { continue };
             let path = settled(&path);
             if cwd.as_ref() != Some(&path) && !found.contains(&path) { found.push(path); }
@@ -3688,12 +3699,20 @@ impl Aether {
     /// cursor: it only counts when the user's words name it. The thread's destination is revalidated first (still a
     /// recognized worktree, its actor not working elsewhere) and dropped when it is not; what a turn resolves from the
     /// user's words, an actor or that destination becomes the thread's destination (S7).
-    fn bind_code_target(&self, user: &str, selected: Option<&str>) -> TurnTarget {
-        let recognized = self.recognized_projects();
+    fn bind_code_target_with(
+        &self,
+        user: &str,
+        selected: Option<&str>,
+        events: &[crate::model::AgentEvent],
+        snapshot: &snapshot::Data,
+        missions: &[crate::persistence::MissionBrief],
+        roots: &[String],
+    ) -> TurnTarget {
+        let recognized = self.recognized_projects_with(events, roots);
         let key = self.conversation_key();
-        let bounds = bind_actors(&self.assistant.events(), &self.snapshot.get().terminals, &recognized);
-        let aliases: Vec<(String, PathBuf)> = self.assistant.memory().map(|m| m.mission_briefs()).unwrap_or_default().into_iter()
-            .flat_map(|m| { let tree = settled(Path::new(&m.worktree)); [(m.slug, tree.clone()), (m.id, tree)] }).collect();
+        let bounds = bind_actors(events, &snapshot.terminals, &recognized);
+        let aliases: Vec<(String, PathBuf)> = missions.iter()
+            .flat_map(|m| { let tree = settled(Path::new(&m.worktree)); [(m.slug.clone(), tree.clone()), (m.id.clone(), tree)] }).collect();
         let held = self.thread.destination(key.as_ref());
         let kept = held.clone().filter(|d| recognized.contains(&d.worktree)
             && !d.actor.as_ref().is_some_and(|a| bounds.iter().any(|b| b.focus.same(a) && b.trees != [d.worktree.clone()])));
@@ -3702,7 +3721,7 @@ impl Aether {
         if let CodeTarget::Resolved { target: tree, via, actor } = &target {
             if *via != Via::Unique { self.thread.set_destination(key.as_ref(), thread::Destination { worktree: tree.clone(), label: label(tree), actor: actor.clone() }); }
         }
-        let roots = self.roots().into_iter().map(PathBuf::from).collect();
+        let roots = roots.iter().map(PathBuf::from).collect();
         let turn = TurnTarget { target, recognized, roots };
         *self.code_target.lock().unwrap() = Some(turn.clone());
         turn

@@ -81,10 +81,25 @@ pub(super) fn evidence(events: &[AgentEvent], snapshot: &snapshot::Data, selecte
         }
     }
     let relevant = |id: &str| !scoped || family.contains(id);
-    let unique_source = |id: &str| {
-        let mut seen = events.iter().filter(|e| e.session_id == id).map(event_source);
-        let first = seen.next().flatten()?;
-        seen.all(|s| s == Some(first)).then_some(first)
+    // Compute each session's unique source in one O(N) pass instead of scanning `events` per event (O(N^2)).
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum SessionSource { One(Source), Ambiguous }
+    let mut source_by_session: HashMap<&str, SessionSource> = HashMap::new();
+    for e in events {
+        let src = event_source(e);
+        source_by_session.entry(e.session_id.as_str()).and_modify(|state| {
+            match (*state, src) {
+                (SessionSource::One(first), Some(s)) if first == s => {}
+                _ => *state = SessionSource::Ambiguous,
+            }
+        }).or_insert_with(|| match src {
+            Some(s) => SessionSource::One(s),
+            None => SessionSource::Ambiguous,
+        });
+    }
+    let unique_source = |id: &str| match source_by_session.get(id).copied() {
+        Some(SessionSource::One(s)) => Some(s),
+        _ => None,
     };
     // The tree indexes by session id alone; suppress ambiguous identities rather than merging sources.
     let scoped_events: Vec<AgentEvent> = events.iter().filter(|e| relevant(&e.session_id) && unique_source(&e.session_id).is_some()).cloned().collect();
@@ -97,9 +112,17 @@ pub(super) fn evidence(events: &[AgentEvent], snapshot: &snapshot::Data, selecte
         let key = (e.session_id.as_str(), event_source(e), e.actor_id.as_deref());
         if !ids.contains(&key) { ids.push(key); }
     }
+    // Group events for the up-to-12 live session ids in one pass instead of rescanning `events` per id.
+    let live_sids: HashSet<&str> = ids.iter().map(|(id, ..)| *id).collect();
+    let mut by_session: HashMap<&str, Vec<&AgentEvent>> = HashMap::new();
+    for e in events {
+        if live_sids.contains(e.session_id.as_str()) {
+            by_session.entry(e.session_id.as_str()).or_default().push(e);
+        }
+    }
     let mut live: Vec<Value> = ids.into_iter().map(|(id, source, actor)| {
-        let mut own: Vec<&AgentEvent> = events.iter().filter(|e| {
-            if e.session_id != id || event_source(e) != source { return false; }
+        let mut own: Vec<&AgentEvent> = by_session.get(id).into_iter().flat_map(|v| v.iter().copied()).filter(|e| {
+            if event_source(e) != source { return false; }
             if e.actor_id.as_deref() == actor { return true; }
             actor.is_some_and(|id| e.actor_id.is_none() && matches!(e.kind, Kind::SubagentStart | Kind::SubagentEnd)
                 && e.call_id.as_deref().is_some_and(|call| crate::model::normalize_agent_id(call) == crate::model::normalize_agent_id(id)))
@@ -136,7 +159,19 @@ pub(super) fn evidence(events: &[AgentEvent], snapshot: &snapshot::Data, selecte
         }
         row
     }).collect();
-    let mut rows: Vec<Value> = snapshot.digests.iter().filter(|r| events.iter().any(|e| relevant(&e.session_id) && e.session_id.rsplit(':').next() == Some(r.pointer.session_id.as_str()) && unique_source(&e.session_id) == Some(r.pointer.source))).take(12)
+    let mut relevant_bare_sources: HashMap<&str, Vec<Source>> = HashMap::new();
+    for (&sid, &state) in &source_by_session {
+        if let SessionSource::One(src) = state {
+            if relevant(sid) {
+                let bare = sid.rsplit(':').next().unwrap_or(sid);
+                let entry = relevant_bare_sources.entry(bare).or_default();
+                if !entry.contains(&src) { entry.push(src); }
+            }
+        }
+    }
+    let mut rows: Vec<Value> = snapshot.digests.iter()
+        .filter(|r| relevant_bare_sources.get(r.pointer.session_id.as_str()).is_some_and(|srcs| srcs.contains(&r.pointer.source)))
+        .take(12)
         .map(|r| evidence_row_value(r, COMMAND_CHARS, EXCERPT_CHARS)).collect();
     let mut truncated = false;
     loop {

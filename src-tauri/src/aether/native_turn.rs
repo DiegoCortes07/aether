@@ -617,10 +617,11 @@ impl Aether {
             #[cfg(not(test))]
             {
                 use crate::assistant::availability::{self, Availability, Host};
+                let host = Host::current();
                 match id {
-                    "claude" if availability::claude(&Host::current()) == Availability::Ready => Arc::new(crate::assistant_claude::ClaudeProvider::detect().native_runner()),
-                    "openai" if availability::openai(&Host::current()) == Availability::Ready => Arc::new(crate::assistant_codex::OpenAiProvider::detect().native_runner()),
-                    "agy" if availability::agy(&Host::current()) == Availability::Ready => Arc::new(crate::assistant_agy::AgyProvider::detect().native_runner()),
+                    "claude" if availability::claude(&host) == Availability::Ready => Arc::new(crate::assistant_claude::ClaudeProvider::detect_with(&host).native_runner()),
+                    "openai" if availability::openai(&host) == Availability::Ready => Arc::new(crate::assistant_codex::OpenAiProvider::detect_with(&host).native_runner()),
+                    "agy" if availability::agy(&host) == Availability::Ready => Arc::new(crate::assistant_agy::AgyProvider::detect().native_runner()),
                     // The API providers (every direct API row, compat ones included) the turn's snapshot built, with the model and effort applied (None: a CLI, or a disallowed DeepSeek base).
                     id if id == "deepseek" || crate::assistant::api::Engine::from_id(id).is_some() => Arc::new(snapshot.provider_for(id)?.native_runner()?),
                     _ => return None,
