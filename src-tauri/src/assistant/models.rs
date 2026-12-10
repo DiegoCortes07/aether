@@ -178,6 +178,8 @@ fn source_of(engine: &str) -> Option<Source> {
         Catalogue::Agy => Some(Source::Agy),
         Catalogue::OpenAiApi => Some(Source::Api("openai-api")),
         Catalogue::Deepseek => Some(Source::Api("deepseek")),
+        // `opencode` is a CLI row, not a direct API: its list comes from `opencode models`, never `api::fetch_engine`.
+        Catalogue::Free if row.id == "opencode" => Some(Source::OpenCode),
         Catalogue::Free => Some(Source::Api(row.id)),
         Catalogue::None => None,
     }
@@ -311,6 +313,8 @@ pub fn find(engine: &str, typed: &str) -> Option<&'static str> {
 
 /// Whether `model` is spelled exactly as one of `engine`'s models or aliases (what a stored value must be).
 pub fn is_valid(engine: &str, model: &str) -> bool {
+    // OpenCode is free-text but always `provider/model`: an id without a slash cannot name a model it can run.
+    if engine == "opencode" { return super::valid_model(model) && model.contains('/'); }
     if is_free(engine) { return super::valid_model(model); }
     accepted(engine).any(|name| name == model)
 }

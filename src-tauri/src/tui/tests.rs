@@ -1502,13 +1502,13 @@ fn last_screen(w: u16, h: u16, events: Vec<Event>) -> String {
 }
 
 fn cursor_row(screen: &str) -> Vec<&str> {
-    screen.lines().filter(|l| l.contains("❯ ") && ["auto", "claude", "openai", "deepseek", "agy"].iter().any(|e| l.contains(e))).collect()
+    screen.lines().filter(|l| l.contains("❯ ") && ["auto", "claude", "openai", "deepseek", "agy", "opencode"].iter().any(|e| l.contains(e))).collect()
 }
 
 #[test]
 fn m_opens_the_provider_modal_with_every_engine() {
     let text = last_screen(80, 24, vec![press(KeyCode::Char('m')), ctrl_c()]);
-    for engine in ["auto", "claude", "openai", "deepseek", "agy"] {
+    for engine in ["auto", "claude", "openai", "deepseek", "agy", "opencode"] {
         assert!(text.contains(engine), "{text}");
     }
     assert!(text.contains("Disponibilidad no comprobada.") && !text.contains("deshabilitado"), "{text}");
@@ -1543,7 +1543,9 @@ fn j_and_k_move_the_cursor_and_clamp() {
     let mut events = vec![press(KeyCode::Char('m'))];
     events.extend(std::iter::repeat_with(|| press(KeyCode::Char('j'))).take(9));
     events.push(ctrl_c());
-    assert_eq!(cursor_row(&last_screen(80, 24, events)).len(), 1);
+    let screen = last_screen(80, 24, events);
+    assert_eq!(cursor_row(&screen).len(), 1, "{screen}");
+    assert!(cursor_row(&screen)[0].contains("opencode"), "the cursor clamps on the last row\n{screen}");
     let down = last_screen(80, 24, vec![press(KeyCode::Char('m')), press(KeyCode::Down), press(KeyCode::Char('j')), ctrl_c()]);
     assert!(cursor_row(&down)[0].contains("openai"), "{down}");
     let up = last_screen(80, 24, vec![press(KeyCode::Char('m')), press(KeyCode::Up), press(KeyCode::Char('k')), ctrl_c()]);

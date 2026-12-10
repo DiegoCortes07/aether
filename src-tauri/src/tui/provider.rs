@@ -1488,7 +1488,7 @@ mod registry_pins {
 
     #[test]
     fn the_transport_note_of_every_row_is_what_it_was() {
-        let notes = [("auto", ""), ("claude", "sesión CLI · "), ("openai", "sesión CLI · "), ("deepseek", ""), ("agy", ""), ("anthropic-api", "cobro por clave API · "), ("openai-api", "cobro por clave API · "), ("opencode", ""), ("codex", ""), ("Claude", "")];
+        let notes = [("auto", ""), ("claude", "sesión CLI · "), ("openai", "sesión CLI · "), ("deepseek", ""), ("agy", ""), ("anthropic-api", "cobro por clave API · "), ("openai-api", "cobro por clave API · "), ("opencode", "sesión CLI · "), ("codex", ""), ("Claude", "")];
         let caps: Vec<EngineCapability> = notes.iter().map(|(engine, _)| EngineCapability { engine, supported: true, ready: Some(true), reason: None }).collect();
         let picker = Picker::new(&caps, None);
         for (i, (engine, note)) in notes.iter().enumerate() {

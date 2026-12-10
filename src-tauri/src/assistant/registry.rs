@@ -154,12 +154,15 @@ macro_rules! compat_engine {
 pub(crate) use compat_engine;
 
 /// In the order `/setup` lists them.
-const ROWS: [EngineInfo; 13] = [
+const ROWS: [EngineInfo; 14] = [
     row("auto", Kind::Auto, "auto", Catalogue::None),
     EngineInfo { transport: CLI_SESSION, native: true, large_context: true, ..row("claude", Kind::Cli, "Claude", Catalogue::Claude) },
     EngineInfo { transport: CLI_SESSION, native: true, counts_calls: true, large_context: true, ..row("openai", Kind::Cli, "Codex", Catalogue::Codex) },
     EngineInfo { key_env: Some("DEEPSEEK_API_KEY"), key_aliases: &["deepseek"], native: true, large_context: true, ..row("deepseek", Kind::Api, "DeepSeek", Catalogue::Deepseek) },
     EngineInfo { native: true, counts_calls: true, large_context: true, ..row("agy", Kind::Cli, "AGY", Catalogue::Agy) },
+    // The OpenCode CLI engine (cerebro): a CLI row, not native (its turns go through the envelope loop), free-text model
+    // (`provider/model`), never `auto` and never a fallback except the legacy target like claude/openai.
+    EngineInfo { transport: CLI_SESSION, large_context: true, ..row("opencode", Kind::Cli, "OpenCode", Catalogue::Free) },
     EngineInfo {
         prices: PriceList::Anthropic,
         key_env: Some("ANTHROPIC_API_KEY"),

@@ -462,4 +462,21 @@ mod discovered {
         let (a, b) = (models_for("openai"), models_for("openai"));
         assert!(std::ptr::eq(a, b));
     }
+
+    #[test]
+    fn opencode_lists_what_opencode_models_lists_and_takes_any_provider_model_but_picks_none() {
+        assert!(names("opencode").is_empty(), "nothing read yet: no seed, nothing listed");
+        assert!(has_models("opencode") && is_free("opencode"));
+        let _opencode = discovery::inject(Source::OpenCode, vec![found("opencode/big-pickle", None), found("opencode-go/kimi-k2", None)]);
+        // The API source of a free-text row must never stand in for `opencode models`.
+        let _api = discovery::inject(Source::Api("opencode"), vec![found("wrong/source", None)]);
+        assert_eq!(names("opencode"), ["opencode/big-pickle", "opencode-go/kimi-k2"]);
+        assert_eq!(models_for("opencode")[1].source, Source::OpenCode.label());
+        assert_eq!(default_model("opencode"), None, "AETHER never picks an OpenCode model");
+        assert!(is_valid("opencode", "anthropic/claude-sonnet-5-5"), "an unlisted provider/model is accepted");
+        assert!(!is_valid("opencode", "kimi-k2"), "OpenCode needs provider/model");
+        assert!(!is_valid("opencode", "--model"));
+        assert!(names("openrouter").is_empty(), "another free-text engine never sees OpenCode's list");
+        assert!(is_valid("local", "qwen3:4b"), "the slash rule is OpenCode's alone");
+    }
 }

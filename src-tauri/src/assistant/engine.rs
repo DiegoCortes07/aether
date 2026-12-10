@@ -2,8 +2,9 @@
 //!
 //! The model of each engine is chosen apart (`models`, `/model`) and frozen with the snapshot of the turn.
 //!
-//! Choices are `auto`, `claude`, `openai`, `deepseek` and `agy`, with fallback on or off. Claude and OpenAI (the
-//! Claude Code and Codex CLIs, T4) answer with the user's own session under the answer-only contract of their providers.
+//! Choices are `auto`, `claude`, `openai`, `deepseek`, `agy` and `opencode`, with fallback on or off. Claude, OpenAI and
+//! OpenCode (the Claude Code, Codex and OpenCode CLIs, T4) answer with the user's own session under the answer-only contract
+//! of their providers.
 //! `auto` means ready DeepSeek, otherwise AGY when its CLI is there, otherwise the ready one of Claude then OpenAI
 //! (`auto_chain`; AGY again when none is). A failing engine hands the same prompt to the legacy fallback target at most
 //! once per call, never on a cancel; `auto` on a CLI engine hops only to the next ready CLI engine. Direct APIs are explicit IDs; their fallback can only be the legacy auto target.
@@ -137,10 +138,18 @@ fn cli_state(state: Option<availability::Availability>) -> (Option<bool>, Option
     }
 }
 
+/// Passive: the OpenCode executable on the host's PATH (a stat, never a spawn). `availability` has no opencode probe,
+/// so the engine reuses `assistant_opencode`'s candidate paths.
+fn opencode_cli(host: &availability::Host) -> bool {
+    crate::assistant_opencode::executable_on(&host.path)
+}
+
 fn table(deepseek: Option<bool>, host: Option<&availability::Host>) -> Vec<EngineCapability> {
     let (agy_ready, agy_reason) = cli_state(host.map(availability::agy));
     let (claude_ready, claude_reason) = cli_state(host.map(availability::claude));
     let (openai_ready, openai_reason) = cli_state(host.map(availability::openai));
+    let opencode_avail = host.map(|h| if opencode_cli(h) { availability::Availability::Ready } else { availability::Availability::Missing(availability::CLI_MISSING) });
+    let (opencode_ready, opencode_reason) = cli_state(opencode_avail);
     let cli_ready = claude_ready == Some(true) || openai_ready == Some(true);
     let (auto, ds) = match deepseek {
         Some(true) => ((Some(true), None), (Some(true), None)),
@@ -154,6 +163,7 @@ fn table(deepseek: Option<bool>, host: Option<&availability::Host>) -> Vec<Engin
         EngineCapability { engine: "openai", supported: true, ready: openai_ready, reason: openai_reason },
         EngineCapability { engine: "deepseek", supported: true, ready: ds.0, reason: ds.1 },
         EngineCapability { engine: "agy", supported: true, ready: agy_ready, reason: agy_reason },
+        EngineCapability { engine: "opencode", supported: true, ready: opencode_ready, reason: opencode_reason },
     ]
 }
 
@@ -163,6 +173,13 @@ impl Assistant {
     /// DeepSeek uses its existing readiness contract; all displayed reasons are fixed.
     pub fn engine_capabilities(&self) -> Vec<EngineCapability> {
         let mut caps = capabilities_for(Some(self.deepseek_ready()), &availability::Host::current());
+        // OpenCode is ready only when its executable is there AND a `provider/model` is configured (AETHER never picks one).
+        if let Some(oc) = caps.iter_mut().find(|c| c.engine == "opencode") {
+            if oc.ready == Some(true) && self.engine_model("opencode").is_empty() {
+                oc.ready = Some(false);
+                oc.reason = Some(crate::assistant_opencode::NO_MODEL);
+            }
+        }
         caps.extend(api::ENGINES.map(|engine| {
             let reason = match (self.api_provider(engine), engine.key_required()) {
                 (None, _) => Some(engine.model_required()),
@@ -261,6 +278,7 @@ impl Assistant {
             "agy" => Some(self.primary.clone()),
             "claude" => self.claude.lock().unwrap().clone(),
             "openai" => self.openai.lock().unwrap().clone(),
+            "opencode" => self.opencode.lock().unwrap().clone(),
             other => api::Engine::from_id(other).and_then(|api| self.api_provider(api)),
         };
         provider.map(|p| p.model()).or_else(|| models::default_model(engine).map(str::to_owned)).unwrap_or_default()
@@ -280,6 +298,9 @@ impl Assistant {
 
     /// Wires the Codex provider in (T4), like `set_claude`.
     pub fn set_openai(&self, provider: Arc<dyn Provider>) { *self.openai.lock().unwrap() = Some(provider); }
+
+    /// Wires the OpenCode provider in (T4, S7), like `set_claude`/`set_openai`.
+    pub fn set_opencode(&self, provider: Arc<dyn Provider>) { *self.opencode.lock().unwrap() = Some(provider); }
 
     pub(crate) fn set_api(&self, engine: api::Engine, provider: Arc<dyn Provider>) {
         self.direct_api.lock().unwrap().insert(engine, provider);
@@ -335,6 +356,7 @@ impl Assistant {
         let deepseek_ready = deepseek.as_ref().is_some_and(|p| p.readiness().is_ok());
         let mut claude = self.claude.lock().unwrap().clone().map(|p| configured("claude", p));
         let mut openai = self.openai.lock().unwrap().clone().map(|p| configured("openai", p));
+        let opencode = self.opencode.lock().unwrap().clone().map(|p| configured("opencode", p));
         let mut primary = configured("agy", self.primary.clone());
         // A file review asks its reviewer first only when no engine is chosen (`auto`): a chosen engine and its model always
         // answer (user decision L50). The reviewer is that engine's own provider, on the reviewer's model and effort. AGY is
@@ -354,7 +376,7 @@ impl Assistant {
         // `local` never falls back: a prompt meant to stay on this machine must not reach a cloud engine (D4).
         let api_fallback = (direct_api.as_ref().is_some_and(|(e, _)| e.keyed()) && settings.fallback).then_some(if deepseek_ready { "deepseek" } else { "agy" });
         let auto_cli = if settings.engine == "auto" && !deepseek_ready { auto_chain(&availability::Host::current(), claude.is_some(), openai.is_some()) } else { vec![] };
-        EngineSnapshot { settings, deepseek, deepseek_ready, claude, openai, direct_api, api_fallback, auto_cli, review_first, primary, limits: self.limits.clone(), #[cfg(test)] test_input_cap: self.test_input_cap.load(Ordering::SeqCst) }
+        EngineSnapshot { settings, deepseek, deepseek_ready, claude, openai, opencode, direct_api, api_fallback, auto_cli, review_first, primary, limits: self.limits.clone(), #[cfg(test)] test_input_cap: self.test_input_cap.load(Ordering::SeqCst) }
     }
 
     /// Changes the engine, model and effort a file review asks first (default [`Reviewer::default`]); the live eval uses it
@@ -387,6 +409,7 @@ pub(crate) struct EngineSnapshot {
     deepseek_ready: bool,
     claude: Option<Arc<dyn Provider>>,
     openai: Option<Arc<dyn Provider>>,
+    opencode: Option<Arc<dyn Provider>>,
     direct_api: Option<(api::Engine, Option<Arc<dyn Provider>>)>,
     api_fallback: Option<&'static str>,
     /// The CLI engines `auto` answers with, in order, when neither DeepSeek nor AGY can (`auto_chain`); empty otherwise.
@@ -407,6 +430,7 @@ impl EngineSnapshot {
             "agy" => Some(self.primary.clone()),
             "claude" => self.claude.clone(),
             "openai" => self.openai.clone(),
+            "opencode" => self.opencode.clone(),
             _ => self.direct_api.as_ref().filter(|(api, _)| api.id() == engine).and_then(|(_, p)| p.clone()),
         }
     }
@@ -450,6 +474,7 @@ impl EngineSnapshot {
             None => match settings.engine.as_str() {
                 "claude" => "claude",
                 "openai" => "openai",
+                "opencode" => "opencode",
                 "deepseek" => "deepseek",
                 "agy" => "agy",
                 "auto" if deepseek => "deepseek",
@@ -464,8 +489,8 @@ impl EngineSnapshot {
         let other = match first {
             "deepseek" => "agy",
             "agy" => "deepseek",
-            "claude" | "openai" if deepseek => "deepseek",
-            "claude" | "openai" => "agy",
+            "claude" | "openai" | "opencode" if deepseek => "deepseek",
+            "claude" | "openai" | "opencode" => "agy",
             _ => return vec![first], // unknown and unselected API names never reach any provider
         };
         // The CLI engines hop only to the legacy auto target (ready DeepSeek, otherwise AGY), never to each other or back.
@@ -510,9 +535,9 @@ impl EngineSnapshot {
                 Some(provider) => provider.run_streaming(prompt, stop, &limits, on_delta),
                 None => Err(match engine {
                     "deepseek" => AssistantError::new("no_key", "No hay una clave de DeepSeek guardada"),
-                    "claude" | "openai" if stop.load(Ordering::SeqCst) => AssistantError::new("cancelled", "Cancelado"),
-                    "claude" | "openai" if prompt.len() > limits.input_bytes => AssistantError::new("oversize", "El contexto supera el límite de entrada configurado"),
-                    "claude" | "openai" => AssistantError::new("unsupported", NOT_WIRED),
+                    "claude" | "openai" | "opencode" if stop.load(Ordering::SeqCst) => AssistantError::new("cancelled", "Cancelado"),
+                    "claude" | "openai" | "opencode" if prompt.len() > limits.input_bytes => AssistantError::new("oversize", "El contexto supera el límite de entrada configurado"),
+                    "claude" | "openai" | "opencode" => AssistantError::new("unsupported", NOT_WIRED),
                     _ if self.direct_api.as_ref().is_some_and(|(api, _)| api.id() == engine) => {
                         let (api, _) = self.direct_api.as_ref().unwrap();
                         if stop.load(Ordering::SeqCst) { AssistantError::new("cancelled", "Cancelado") }
@@ -588,13 +613,13 @@ mod tests {
                 assert_eq!(snapshot.limits_for(id).input_bytes, want, "{id:?} with {large:?}");
             }
         };
-        cases(&snapshot, &["claude", "openai", "deepseek", "agy"]);
+        cases(&snapshot, &["claude", "openai", "deepseek", "agy", "opencode"]);
         snapshot.direct_api = Some((api::Engine::Anthropic, None));
-        cases(&snapshot, &["claude", "openai", "deepseek", "agy", "anthropic-api"]);
+        cases(&snapshot, &["claude", "openai", "deepseek", "agy", "opencode", "anthropic-api"]);
         snapshot.direct_api = Some((api::Engine::OpenAi, None));
-        cases(&snapshot, &["claude", "openai", "deepseek", "agy", "openai-api"]);
+        cases(&snapshot, &["claude", "openai", "deepseek", "agy", "opencode", "openai-api"]);
         snapshot.direct_api = Some((api::Engine::Local, None));
-        cases(&snapshot, &["claude", "openai", "deepseek", "agy"]); // a local context window is small: it keeps the default budget
+        cases(&snapshot, &["claude", "openai", "deepseek", "agy", "opencode"]); // a local context window is small: it keeps the default budget
     }
 
     #[test]
@@ -736,7 +761,7 @@ mod tests {
             let before = a.engine_settings();
             let audit_before = a.memory.lock().unwrap().as_ref().unwrap().audit_list(100).len();
             let capabilities = a.engine_capabilities();
-            assert_eq!(capabilities.iter().map(|c| c.engine).collect::<Vec<_>>(), ["auto", "claude", "openai", "deepseek", "agy", "anthropic-api", "openai-api", "local", "openrouter", "groq", "kimi", "zai", "gemini"]);
+            assert_eq!(capabilities.iter().map(|c| c.engine).collect::<Vec<_>>(), ["auto", "claude", "openai", "deepseek", "agy", "opencode", "anthropic-api", "openai-api", "local", "openrouter", "groq", "kimi", "zai", "gemini"]);
             for c in &capabilities[1..3] {
                 assert!(c.supported, "claude and openai are enabled (T4)");
                 assert_eq!((c.ready, c.reason), (Some(false), Some("CLI no encontrada.")));
@@ -746,6 +771,7 @@ mod tests {
             assert_eq!(capabilities[3].ready, Some(ready));
             assert_eq!(capabilities[3].reason, if ready { None } else { Some("Sin clave.") });
             assert_eq!((capabilities[4].ready, capabilities[4].reason), (Some(false), Some("CLI no encontrada.")));
+            assert_eq!((capabilities[5].engine, capabilities[5].ready, capabilities[5].reason), ("opencode", Some(false), Some("CLI no encontrada.")));
             assert_eq!(agy.readiness_checks.load(Ordering::SeqCst), 0);
             assert_eq!((agy.runs(), ds.runs()), (0, 0));
             assert_eq!(a.engine_settings(), before);
@@ -778,21 +804,21 @@ mod tests {
     #[test]
     fn capabilities_table_matches_the_method_and_its_pinned_serialized_output() {
         // Same shape as before; claude and openai are supported (T4) with their real passive readiness (empty host: nothing installed).
-        const NOT_READY: &str = r#"[{"engine":"auto","supported":true,"ready":false,"reason":"CLI no encontrada."},{"engine":"claude","supported":true,"ready":false,"reason":"CLI no encontrada."},{"engine":"openai","supported":true,"ready":false,"reason":"CLI no encontrada."},{"engine":"deepseek","supported":true,"ready":false,"reason":"Sin clave."},{"engine":"agy","supported":true,"ready":false,"reason":"CLI no encontrada."}]"#;
-        const READY: &str = r#"[{"engine":"auto","supported":true,"ready":true,"reason":null},{"engine":"claude","supported":true,"ready":false,"reason":"CLI no encontrada."},{"engine":"openai","supported":true,"ready":false,"reason":"CLI no encontrada."},{"engine":"deepseek","supported":true,"ready":true,"reason":null},{"engine":"agy","supported":true,"ready":false,"reason":"CLI no encontrada."}]"#;
+        const NOT_READY: &str = r#"[{"engine":"auto","supported":true,"ready":false,"reason":"CLI no encontrada."},{"engine":"claude","supported":true,"ready":false,"reason":"CLI no encontrada."},{"engine":"openai","supported":true,"ready":false,"reason":"CLI no encontrada."},{"engine":"deepseek","supported":true,"ready":false,"reason":"Sin clave."},{"engine":"agy","supported":true,"ready":false,"reason":"CLI no encontrada."},{"engine":"opencode","supported":true,"ready":false,"reason":"CLI no encontrada."}]"#;
+        const READY: &str = r#"[{"engine":"auto","supported":true,"ready":true,"reason":null},{"engine":"claude","supported":true,"ready":false,"reason":"CLI no encontrada."},{"engine":"openai","supported":true,"ready":false,"reason":"CLI no encontrada."},{"engine":"deepseek","supported":true,"ready":true,"reason":null},{"engine":"agy","supported":true,"ready":false,"reason":"CLI no encontrada."},{"engine":"opencode","supported":true,"ready":false,"reason":"CLI no encontrada."}]"#;
         for (ready, literal) in [(false, NOT_READY), (true, READY)] {
             let agy = Fake::new("agy", vec![]);
             let ds = if ready { Fake::new("deepseek", vec![]) } else { Fake::not_ready("deepseek") };
             let a = rig(&agy, Some(&ds), "auto", true);
             let caps = a.engine_capabilities();
-            assert_eq!(caps[..5], capabilities_for(Some(ready), &availability::Host::current()));
-            assert_eq!(serde_json::to_string(&caps[..5]).unwrap(), literal);
-            for (cap, api) in caps[5..].iter().zip(api::ENGINES) {
+            assert_eq!(caps[..6], capabilities_for(Some(ready), &availability::Host::current()));
+            assert_eq!(serde_json::to_string(&caps[..6]).unwrap(), literal);
+            for (cap, api) in caps[6..].iter().zip(api::ENGINES) {
                 assert_eq!((cap.engine, cap.supported, cap.ready, cap.reason), (api.id(), true, Some(false), Some(api.model_required())));
             }
         }
         let unchecked = capabilities(None);
-        for i in [0, 1, 2, 3] {
+        for i in [0, 1, 2, 3, 5] {
             assert_eq!((unchecked[i].ready, unchecked[i].reason), (None, Some("Disponibilidad no comprobada.")));
         }
     }
@@ -837,6 +863,96 @@ mod tests {
             a.set_engine(name, true, 10).unwrap();
             assert_eq!(a.engine_input_limit(None), DEEPSEEK_INPUT_BYTES, "a CLI engine reads as much as the others");
         }
+    }
+
+    fn opencode_rig(deepseek_ready: bool, fallback: bool, opencode: Option<Arc<Fake>>) -> (Assistant, Arc<Fake>, Arc<Fake>) {
+        let agy = Fake::new("agy", vec![]);
+        let ds = if deepseek_ready { Fake::new("deepseek", vec![]) } else { Fake::not_ready("deepseek") };
+        let a = rig(&agy, Some(&ds), "opencode", fallback);
+        if let Some(p) = opencode { a.set_opencode(p); }
+        (a, agy, ds)
+    }
+
+    #[test]
+    fn a_chosen_opencode_engine_answers_and_hops_once_to_the_legacy_target_like_the_cli_engines() {
+        let oc = Fake::new("opencode", vec![]);
+        let (a, agy, ds) = opencode_rig(true, true, Some(oc.clone()));
+        assert_eq!(a.engine_info().effective, "opencode");
+        assert_eq!(a.engine_order(None), ["opencode", "deepseek"]);
+        let (reply, used) = go(&a, None);
+        assert_eq!((reply.unwrap().model.as_str(), used), ("opencode", EngineUse { engine: "opencode", fell_back_from: None, reason: None }));
+        assert_eq!((oc.runs(), agy.runs(), ds.runs()), (1, 0, 0));
+        assert_eq!(a.engine_input_limit(None), DEEPSEEK_INPUT_BYTES, "OpenCode reads as much as the other CLI engines");
+
+        let bad = || Fake::new("opencode", vec![Err(("provider", "OpenCode informó un error"))]);
+        let (a, agy, ds) = opencode_rig(true, true, Some(bad()));
+        let (reply, used) = go(&a, None);
+        assert_eq!(reply.unwrap().model, "deepseek");
+        assert_eq!(used, EngineUse { engine: "deepseek", fell_back_from: Some("opencode"), reason: Some("OpenCode informó un error".into()) });
+        assert_eq!((agy.runs(), ds.runs()), (0, 1), "exactly one hop");
+
+        let (a, agy, ds) = opencode_rig(false, true, Some(bad()));
+        assert_eq!(a.engine_order(None), ["opencode", "agy"], "without a DeepSeek key the hop is AGY");
+        assert_eq!(go(&a, None).0.unwrap().model, "agy");
+        assert_eq!((agy.runs(), ds.runs()), (1, 0));
+
+        let (a, agy, ds) = opencode_rig(true, false, Some(bad()));
+        assert_eq!(a.engine_order(None), ["opencode"]);
+        assert_eq!(go(&a, None).0.unwrap_err().code, "provider", "fallback off: the failure stands");
+        assert_eq!((agy.runs(), ds.runs()), (0, 0));
+    }
+
+    #[test]
+    fn an_opencode_engine_the_client_did_not_wire_says_so_and_never_runs_as_another_engine() {
+        let (a, agy, ds) = opencode_rig(true, false, None);
+        let (reply, used) = go(&a, None);
+        let e = reply.unwrap_err();
+        assert_eq!((e.code, e.message.as_str(), used.engine), ("unsupported", NOT_WIRED, "opencode"));
+        assert_eq!((agy.runs(), ds.runs()), (0, 0));
+        let stop = AtomicBool::new(true);
+        assert_eq!(a.complete_engine("prompt", &stop, None).0.unwrap_err().code, "cancelled");
+    }
+
+    #[test]
+    fn auto_never_resolves_to_opencode_even_when_it_is_the_only_ready_engine() {
+        let _host = host_with(&["opencode"]);
+        for deepseek_ready in [true, false] {
+            let oc = Fake::new("opencode", vec![]);
+            let agy = Fake::new("agy", vec![]);
+            let ds = if deepseek_ready { Fake::new("deepseek", vec![]) } else { Fake::not_ready("deepseek") };
+            let a = rig(&agy, Some(&ds), "auto", true);
+            a.set_opencode(oc.clone());
+            a.set_model("opencode", "opencode-go/kimi-k2", 2).unwrap();
+            let order = a.engine_order(None);
+            assert!(!order.contains(&"opencode"), "auto is a fixed rule (S5): {order:?}");
+            assert_eq!(order, if deepseek_ready { vec!["deepseek", "agy"] } else { vec!["agy"] });
+            go(&a, None);
+            assert_eq!(oc.runs(), 0);
+        }
+    }
+
+    #[test]
+    fn opencode_is_ready_only_with_its_executable_and_a_saved_provider_model() {
+        let row = |caps: Vec<EngineCapability>| caps.into_iter().find(|c| c.engine == "opencode").expect("an opencode row");
+        let unprobed = row(capabilities(None));
+        assert_eq!((unprobed.supported, unprobed.ready, unprobed.reason), (true, None, Some(READINESS_UNCHECKED)));
+        let agy = Fake::new("agy", vec![]);
+        let a = rig(&agy, None, "opencode", false);
+        {
+            let _host = host_with(&[]);
+            let missing = row(a.engine_capabilities());
+            assert_eq!((missing.ready, missing.reason), (Some(false), Some(availability::CLI_MISSING)));
+        }
+        let _host = host_with(&["opencode"]);
+        let no_model = row(a.engine_capabilities());
+        assert_eq!((no_model.ready, no_model.reason), (Some(false), Some(crate::assistant_opencode::NO_MODEL)));
+        assert_eq!(a.set_model("opencode", "kimi-k2", 2).unwrap_err(), "Modelo desconocido", "OpenCode needs provider/model");
+        assert_eq!(a.engine_model("opencode"), "", "a refused name is not saved and AETHER picks none");
+        let (info, saved) = a.set_engine_and_model("opencode", "opencode-go/kimi-k2", 3).unwrap();
+        assert_eq!((info.engine.as_str(), info.effective, saved.as_str()), ("opencode", "opencode", "opencode-go/kimi-k2"));
+        assert_eq!(a.engine_model("opencode"), "opencode-go/kimi-k2");
+        let ready = row(a.engine_capabilities());
+        assert_eq!((ready.ready, ready.reason), (Some(true), None));
     }
 
     #[test]
@@ -900,6 +1016,7 @@ mod tests {
         if ready.contains(&"agy") { touch(&format!("bin/{}", exe("agy"))); }
         if ready.contains(&"claude") { touch(&format!("bin/{}", exe("claude"))); touch("home/.claude/.credentials.json"); }
         if ready.contains(&"openai") { touch(&format!("bin/{}", if cfg!(windows) { "codex.cmd" } else { "codex" })); touch("home/.codex/auth.json"); }
+        if ready.contains(&"opencode") { touch(&format!("bin/{}", exe("opencode"))); }
         tests_host::set(Host { path: vec![d.0.join("bin")], home: Some(d.0.join("home")), local_app_data: Some(d.0.join("local")), app_data: Some(d.0.join("roaming")), ..Host::default() });
         d
     }
