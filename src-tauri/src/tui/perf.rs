@@ -6,6 +6,8 @@
 //! cargo test --lib tui::perf -- --ignored --nocapture --test-threads=1
 //! ```
 //!
+//! For just the five-agent interactive measurement, filter on `tui::perf::interaction_latency`.
+//!
 //! The agents are simulated: an event store filled to its real capacity with sessions that keep working, a conversation
 //! that keeps receiving text, and a fake terminal host whose attached terminal keeps printing. The frames go to a
 //! `TestBackend`, so the cost of writing them to a real console is not in these numbers.
@@ -372,25 +374,20 @@ fn rail_frame() {
 /// that first shows it once more is the frame of that key's echo.
 const MARK: char = 'Ж';
 
-/// A `TestBackend` that notes when the frames it is sent show `MARK` once more: entry `n` is when the `n`-th typed mark
-/// was first on screen.
-struct Spy {
+/// A `TestBackend` that lets measurements inspect the screen after applying the frame's changed cells.
+struct Spy<F> {
     inner: TestBackend,
-    shown: std::rc::Rc<std::cell::RefCell<Vec<Instant>>>,
+    observe: F,
 }
 
-impl Backend for Spy {
+impl<F: FnMut(&ratatui::buffer::Buffer)> Backend for Spy<F> {
     type Error = <TestBackend as Backend>::Error;
     fn draw<'a, I>(&mut self, content: I) -> Result<(), Self::Error>
     where
         I: Iterator<Item = (u16, u16, &'a ratatui::buffer::Cell)>,
     {
         self.inner.draw(content)?;
-        let marks = self.inner.buffer().content().iter().filter(|cell| cell.symbol().starts_with(MARK)).count();
-        let mut shown = self.shown.borrow_mut();
-        while shown.len() < marks {
-            shown.push(Instant::now());
-        }
+        (self.observe)(self.inner.buffer());
         Ok(())
     }
     fn hide_cursor(&mut self) -> Result<(), Self::Error> { self.inner.hide_cursor() }
@@ -404,7 +401,7 @@ impl Backend for Spy {
     fn flush(&mut self) -> Result<(), Self::Error> { self.inner.flush() }
 }
 
-impl Ring for Spy {
+impl<F> Ring for Spy<F> {
     fn ring(&mut self) -> io::Result<()> {
         Ok(())
     }
@@ -442,8 +439,15 @@ fn pane_run(snapshot: &[u8], opening: Vec<Event>, key: impl Fn(usize) -> Event, 
     let (_tx, rx) = channel::<AetherEvent>();
     let panel = Panel::new(Arc::new(Quiet), rx).seeded(&conversation(100));
     let hud = hud_model("observador conectado", &[], None, now);
-    let shown = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-    let mut terminal = Terminal::new(Spy { inner: TestBackend::new(SCREEN.0, SCREEN.1), shown: shown.clone() }).unwrap();
+    let shown = std::cell::RefCell::new(Vec::new());
+    let observe = |buffer: &ratatui::buffer::Buffer| {
+        let marks = buffer.content().iter().filter(|cell| cell.symbol().starts_with(MARK)).count();
+        let mut shown = shown.borrow_mut();
+        while shown.len() < marks {
+            shown.push(Instant::now());
+        }
+    };
+    let mut terminal = Terminal::new(Spy { inner: TestBackend::new(SCREEN.0, SCREEN.1), observe }).unwrap();
     let frames = std::cell::RefCell::new(Vec::new());
     let mut keys = Vec::new();
     let started = Instant::now();
@@ -489,6 +493,185 @@ fn press(code: KeyCode, modifiers: KeyModifiers) -> Event {
 /// The keys that reveal terminal 1 on the radar and attach it in a pane.
 fn open_pane() -> Vec<Event> {
     vec![press(KeyCode::Char('1'), KeyModifiers::CONTROL), press(KeyCode::Char('o'), KeyModifiers::NONE)]
+}
+
+/// Visible outcomes, not just the first draw callback after a key. Each typed character is unique to its sample.
+#[derive(Clone, Copy, Debug)]
+enum Interaction {
+    Open,
+    Chat,
+    TypeAttached(char),
+    Terminal,
+    Detach,
+    TypeBoard(char),
+}
+
+impl Interaction {
+    fn visible(self, buffer: &ratatui::buffer::Buffer) -> bool {
+        let rows = || buffer.content().chunks_exact(usize::from(SCREEN.0));
+        let row_has = |row: &[ratatui::buffer::Cell], text: &str| {
+            row.windows(text.chars().count()).any(|cells| {
+                cells.iter().zip(text.chars()).all(|(cell, ch)| cell.symbol().starts_with(ch))
+            })
+        };
+        let contains = |text| rows().any(|row| row_has(row, text));
+        let terminal = || rows().next().is_some_and(|row| row_has(row, "1:") && row_has(row, AETHER_TITLE));
+        let screen = Rect::new(0, 0, SCREEN.0, SCREEN.1);
+        // The short draft fits on one line. Check the composer, not an arbitrary row elsewhere in the frame.
+        let typed = |input: Rect, ch| (input.x..input.right()).any(|x| buffer[(x, input.y)].symbol().starts_with(ch));
+        match self {
+            Self::Open => terminal() && contains("HOST-OUTPUT"),
+            Self::Chat => contains("foco: chat"),
+            Self::TypeAttached(ch) => typed(layout::attached(screen, 1, false).unwrap().input, ch),
+            Self::TypeBoard(ch) => typed(layout::rail(screen, 1).unwrap().input, ch),
+            Self::Terminal => terminal(),
+            Self::Detach => !terminal() && !contains("HOST-OUTPUT") && contains("Terminal separada"),
+        }
+    }
+
+    fn bucket(self) -> usize {
+        match self {
+            Self::Open => 0,
+            Self::Chat => 1,
+            Self::TypeAttached(_) => 2,
+            Self::Terminal => 3,
+            Self::Detach => 4,
+            Self::TypeBoard(_) => 5,
+        }
+    }
+}
+
+/// Five busy agents, the real hosted run loop, and one outstanding action at a time. Input gaps leave room for the
+/// normal poll/idle work. Open includes the host's async attach; focus switches measure an already attached pane.
+#[test]
+#[ignore = "measurement: checks visible outcomes, not latency thresholds"]
+fn interaction_latency() {
+    use std::cell::{Cell, RefCell};
+
+    const AGENTS: usize = 5;
+    const ROUNDS: usize = 8;
+    const GAP: Duration = Duration::from_millis(120);
+    interface::set(interface::Interface::Rail); // The shipped default; test threads otherwise start in Classic.
+    let now = crate::collector::now_ms();
+    let store = EventStore::new(STORE_CAP);
+    fleet(AGENTS, STORE_CAP, now).into_iter().for_each(|event| store.push(event));
+    let generation = AtomicU64::new(1);
+    let stop = AtomicBool::new(false);
+    let sessions: Vec<_> = (0..AGENTS).map(|n| hosted(&format!("host-{n}"))).collect();
+    let host = terminal_view::FakeHost::start(sessions.clone(), &[("host-0", b"HOST-OUTPUT\r\n")]);
+    let mut board = Board::default();
+    board.sync_hosted(sessions, now);
+    let (tx, rx) = channel();
+    let panel = Panel::new(Arc::new(Quiet), rx).seeded(&conversation(100));
+    let hud = hud_model("observador conectado", &[], None, now);
+
+    // Count real calls at the loop's input seams, without instrumenting product code. A mirror probe is not necessarily
+    // a 5,000-event copy; refreshes of the unchanged HUD fixture are counted, not timed as real HUD acquisition.
+    let hud_reads = Cell::new(0usize);
+    let mirror_probes = Cell::new(0usize);
+    let snapshots = Cell::new(0usize);
+    let work = || [hud_reads.get(), mirror_probes.get(), snapshots.get()];
+    let pending = Cell::new(None::<(Interaction, Instant, Instant, [usize; 3])>);
+    let samples = RefCell::new(Vec::new());
+    let observe = |buffer: &ratatui::buffer::Buffer| {
+        let shown = Instant::now(); // Stop the clock before inspecting the backend cells.
+        if let Some((action, ready, delivered, before)) = pending.get() {
+            if action.visible(buffer) {
+                let after = work();
+                samples.borrow_mut().push((action.bucket(), shown - ready, shown - delivered, std::array::from_fn::<_, 3, _>(|i| after[i] - before[i])));
+                pending.set(None);
+            }
+        }
+    };
+    let mut terminal = Terminal::new(Spy { inner: TestBackend::new(SCREEN.0, SCREEN.1), observe }).unwrap();
+    let plain = |ch| press(KeyCode::Char(ch), KeyModifiers::NONE);
+    let ctrl = |ch| press(KeyCode::Char(ch), KeyModifiers::CONTROL);
+    let mut script = VecDeque::new();
+    for round in 0..ROUNDS {
+        let mark = |offset: u32| char::from_u32('Ж' as u32 + 2 * round as u32 + offset).unwrap();
+        script.extend([
+            (ctrl('1'), None),
+            (press(KeyCode::Enter, KeyModifiers::NONE), Some(Interaction::Open)),
+            (ctrl('b'), None),
+            (plain('c'), Some(Interaction::Chat)),
+            (plain(mark(0)), Some(Interaction::TypeAttached(mark(0)))),
+            (ctrl('b'), Some(Interaction::Terminal)),
+            (ctrl(']'), Some(Interaction::Detach)),
+            (plain('i'), None),
+            (plain(mark(1)), Some(Interaction::TypeBoard(mark(1)))),
+            (press(KeyCode::Esc, KeyModifiers::NONE), None),
+        ]);
+    }
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut next_key = Instant::now() + Duration::from_millis(350);
+    let source = |wait: Duration| -> io::Result<Option<Event>> {
+        if Instant::now() >= deadline || (script.is_empty() && pending.get().is_none()) {
+            return Ok(Some(scripted_quit()));
+        }
+        // Neither drain polling nor the typing key's paste lookahead can deliver the next scripted action early.
+        if pending.get().is_some() {
+            std::thread::sleep(wait);
+            return Ok(None);
+        }
+        std::thread::sleep(wait.min(next_key.saturating_duration_since(Instant::now())));
+        let delivered = Instant::now();
+        if delivered < next_key {
+            return Ok(None);
+        }
+        let (event, action) = script.pop_front().unwrap();
+        pending.set(action.map(|action| (action, next_key, delivered, work())));
+        next_key = delivered + GAP;
+        Ok(Some(event))
+    };
+    let result = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut n = STORE_CAP / AGENTS;
+            while !stop.load(Ordering::Relaxed) && Instant::now() < deadline {
+                for agent in 0..AGENTS {
+                    store.push(step(agent, n, crate::collector::now_ms()));
+                }
+                generation.fetch_add(1, Ordering::SeqCst);
+                n += 1;
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        scope.spawn(|| {
+            let mut n = 0;
+            while !stop.load(Ordering::Relaxed) && Instant::now() < deadline {
+                host.output("host-0", format!("\x1b[32mHOST-OUTPUT paso {n}\x1b[0m\r\n").as_bytes());
+                let _ = tx.send(AetherEvent::SayDelta { text: format!("frase {n} de la respuesta ") });
+                n += 1;
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        });
+        let read_hud = || {
+            hud_reads.set(hud_reads.get() + 1);
+            Some(hud.clone())
+        };
+        let mirror = |last: Option<&FeedKey>| {
+            mirror_probes.set(mirror_probes.get() + 1);
+            let key = [generation.load(Ordering::SeqCst), 0, 0];
+            let events = (last != Some(&key)).then(|| {
+                snapshots.set(snapshots.get() + 1);
+                store.snapshot()
+            });
+            Some(Mirror { key, coverage: Coverage::Live, offset_min: 0, events })
+        };
+        let result = run_loop_hosted(&mut terminal, source, read_hud, mirror, Some(panel), || {}, || {}, board, host.config());
+        stop.store(true, Ordering::Relaxed);
+        result
+    });
+    result.unwrap();
+    assert!(pending.get().is_none(), "no visible frame for {:?}", pending.get().map(|p| p.0));
+    assert!(host.writes().is_empty(), "chat typing must not reach the terminal");
+    let samples = samples.borrow();
+    for (bucket, label) in ["abrir terminal con salida", "terminal→foco chat", "teclear en chat con terminal", "chat→foco terminal", "separar terminal", "teclear en chat sin terminal"].into_iter().enumerate() {
+        let rows: Vec<_> = samples.iter().filter(|s| s.0 == bucket).collect();
+        assert_eq!(rows.len(), ROUNDS, "missing visible outcomes: {label}");
+        let [hud, probes, copies] = rows.iter().fold([0; 3], |total, row| std::array::from_fn(|i| total[i] + row.3[i]));
+        println!("[interaction_latency] agentes={AGENTS} {label}: listo→visible {} · leído→visible {} · HUD={hud} consultas espejo={probes} copias={copies}",
+            summary(rows.iter().map(|row| row.1).collect()), summary(rows.iter().map(|row| row.2).collect()));
+    }
 }
 
 /// Typing into an attached terminal: from the key read to the frame that shows the child's echo of it. The fake host
