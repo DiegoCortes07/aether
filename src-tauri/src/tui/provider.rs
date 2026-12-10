@@ -810,7 +810,9 @@ impl Picker {
     /// Closes step 1 and opens step 2 for `engine`: every model of its table, the cursor on `saved` (else on the default).
     /// False, and nothing changes, for an engine without models (`auto`).
     pub(super) fn open_models(&mut self, engine: &'static str, saved: Option<&str>) -> bool {
-        let rows: Vec<ModelRow> = models::models_for(engine).iter().enumerate().map(|(i, m)| ModelRow { default: i == 0, ..ModelRow::plain(m.name, m.display) }).collect();
+        // A free-text engine has no default: AETHER never picks a model for it, so row 0 is not marked as such.
+        let free = models::is_free(engine);
+        let rows: Vec<ModelRow> = models::models_for(engine).iter().enumerate().map(|(i, m)| ModelRow { default: i == 0 && !free, ..ModelRow::plain(m.name, m.display) }).collect();
         if rows.is_empty() {
             return false;
         }

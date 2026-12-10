@@ -6,9 +6,11 @@
 //! - Codex: `$CODEX_HOME/models_cache.json` (`~/.codex`), the cache Codex refreshes itself, with each model's efforts.
 //! - Claude Code: the newest `$CLAUDE_CONFIG_DIR/cache/model-catalog/*-cc.json` (`~/.claude`), its model selector catalog.
 //! - Antigravity: `agy models`; Gentle Shell: `gentle-shell -- --list-models`; OpenCode: `opencode models`.
+//! - A direct API engine: its `GET /models` (https, or loopback for `local`), with the key read like a turn and sent
+//!   only as `Authorization: Bearer`.
 //!
-//! Nothing runs at rest: a source is read only when something asks for its catalog, at most once per `FILE_TTL` for the files
-//! and `COMMAND_TTL` for the commands. A command runs in a background thread, without a window and under `COMMAND_TIMEOUT`,
+//! Nothing runs at rest: a source is read only when something asks for its catalog, at most once per `FILE_TTL` for the files,
+//! `COMMAND_TTL` for the commands and `API_TTL` for the API engines. A command and an API request run in a background thread, without a window and under `COMMAND_TIMEOUT`,
 //! one at a time per source; whoever asked meanwhile gets the last known list. A failed read keeps that list (in memory,
 //! then the copy saved under AETHER's state folder) and is retried after `RETRY_AFTER`.
 use serde::{Deserialize, Serialize};
@@ -20,22 +22,32 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Where a catalog is read from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum Source { Codex, Claude, Agy, GentleShell, OpenCode }
+pub(crate) enum Source { Codex, Claude, Agy, GentleShell, OpenCode, Api(&'static str) }
 
 impl Source {
-    fn key(self) -> &'static str {
+    fn key(self) -> String {
         match self {
-            Source::Codex => "codex",
-            Source::Claude => "claude",
-            Source::Agy => "agy",
-            Source::GentleShell => "gentle-shell",
-            Source::OpenCode => "opencode",
+            Source::Codex => "codex".to_owned(),
+            Source::Claude => "claude".to_owned(),
+            Source::Agy => "agy".to_owned(),
+            Source::GentleShell => "gentle-shell".to_owned(),
+            Source::OpenCode => "opencode".to_owned(),
+            Source::Api(id) => format!("api-{id}"),
         }
     }
 
-    /// A file is cheap to read and is read where it is asked for; a command runs in the background.
+    /// A file is cheap to read and is read where it is asked for; a command and an API request run in the background.
     fn is_command(self) -> bool {
-        matches!(self, Source::Agy | Source::GentleShell | Source::OpenCode)
+        matches!(self, Source::Agy | Source::GentleShell | Source::OpenCode | Source::Api(_))
+    }
+
+    /// How often a source is asked when it has not just failed.
+    fn ttl(self) -> Duration {
+        match self {
+            Source::Codex | Source::Claude => FILE_TTL,
+            Source::Api(_) => API_TTL,
+            Source::Agy | Source::GentleShell | Source::OpenCode => COMMAND_TTL,
+        }
     }
 
     /// What `models::Model::source` says for a model only this source listed.
@@ -46,6 +58,7 @@ impl Source {
             Source::Agy => "discovered with `agy models`",
             Source::GentleShell => "discovered with `gentle-shell --list-models`",
             Source::OpenCode => "discovered with `opencode models`",
+            Source::Api(id) => intern(&format!("discovered with GET /models of {}", crate::assistant::registry::get(id).map_or(id, |row| row.label))),
         }
     }
 }
@@ -66,6 +79,7 @@ pub(crate) struct Found {
 
 pub(crate) const FILE_TTL: Duration = Duration::from_secs(5 * 60);
 pub(crate) const COMMAND_TTL: Duration = Duration::from_secs(12 * 60 * 60);
+pub(crate) const API_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 pub(crate) const RETRY_AFTER: Duration = Duration::from_secs(30 * 60);
 // Only the real machine path uses it; tests read no real catalog.
 #[cfg_attr(test, allow(dead_code))]
@@ -232,7 +246,7 @@ impl Catalogs {
                 entry.copy_read = true;
                 entry.list = self.read_copy(source);
             }
-            let wait = if entry.failed { RETRY_AFTER } else if source.is_command() { COMMAND_TTL } else { FILE_TTL };
+            let wait = if entry.failed { RETRY_AFTER } else { source.ttl() };
             let due = !entry.refreshing && entry.asked.is_none_or(|at| now.saturating_duration_since(at) >= wait);
             if due {
                 entry.refreshing = true;
@@ -384,6 +398,7 @@ fn fetch_real(source: Source) -> Option<Vec<Found>> {
         Source::Agy => parse_agy(&run_quietly(&protocol::query_argv(protocol::PROGRAM_AGY, &["models"], &lookup)?)?),
         Source::GentleShell => parse_gentle_shell(&run_quietly(&protocol::query_argv(protocol::PROGRAM_GENTLE_SHELL, &["--list-models"], &lookup)?)?),
         Source::OpenCode => parse_opencode(&run_quietly(&protocol::query_argv(protocol::PROGRAM_OPENCODE, &["models"], &lookup)?)?),
+        Source::Api(id) => api::fetch_engine(id),
     }
 }
 
@@ -480,6 +495,8 @@ pub(crate) fn display_from_id(id: &str) -> String {
     flush(&mut number, &mut out);
     if out.is_empty() { id.to_owned() } else { out.join(" ") }
 }
+
+mod api;
 
 #[cfg(test)]
 mod tests;

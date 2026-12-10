@@ -281,6 +281,72 @@ fn a_panicking_command_fetch_does_not_block_later_refreshes() {
     while calls.load(Ordering::SeqCst) < 2 { assert!(Instant::now() < deadline, "refreshing stayed set after the panic"); std::thread::sleep(Duration::from_millis(10)); }
 }
 
+// ---- api sources ---------------------------------------------------------------------------
+
+#[test]
+fn an_api_source_never_waits_and_keeps_the_last_list_when_a_later_fetch_fails() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let script: Script = Arc::new(Mutex::new(vec![Some(one("api-model")), None]));
+    let cat = Catalogs::new(scripted(script, calls.clone(), Duration::ZERO), None);
+    let now = Instant::now();
+    let started = Instant::now();
+    assert!(cat.current(Source::Api("openrouter"), now).is_none(), "the first ask never waits for the network");
+    assert!(started.elapsed() < Duration::from_secs(1), "current waited for the request");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(list) = cat.current(Source::Api("openrouter"), now) {
+            assert_eq!(ids(&list), ["api-model"]);
+            break;
+        }
+        assert!(Instant::now() < deadline, "the background refresh never filled the list");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Past the TTL the failing fetch keeps the last list and waits RETRY_AFTER before trying again.
+    let later = now + API_TTL;
+    assert_eq!(ids(&cat.current(Source::Api("openrouter"), later).unwrap()), ["api-model"]);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while calls.load(Ordering::SeqCst) < 2 { assert!(Instant::now() < deadline); std::thread::sleep(Duration::from_millis(20)); }
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(ids(&cat.current(Source::Api("openrouter"), later + RETRY_AFTER - Duration::from_secs(1)).unwrap()), ["api-model"]);
+}
+
+#[test]
+fn an_api_source_falls_back_to_its_saved_copy() {
+    let dir = Scratch::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let ok: Script = Arc::new(Mutex::new(vec![Some(one("saved-api-model"))]));
+    let first = Catalogs::new(scripted(ok, calls.clone(), Duration::ZERO), Some(dir.0.clone()));
+    first.current(Source::Api("groq"), Instant::now());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !dir.0.join("api-groq.json").exists() { assert!(Instant::now() < deadline); std::thread::sleep(Duration::from_millis(20)); }
+    let bad: Script = Arc::new(Mutex::new(vec![None]));
+    let second = Catalogs::new(scripted(bad, calls.clone(), Duration::ZERO), Some(dir.0.clone()));
+    assert_eq!(ids(&second.current(Source::Api("groq"), Instant::now()).unwrap()), ["saved-api-model"]);
+}
+
+#[test]
+fn api_sources_get_distinct_copy_files_that_never_hold_a_key() {
+    let dir = Scratch::new();
+    let fetch: Box<Fetch> = Box::new(|source| match source {
+        Source::Api("openrouter") => Some(one("nous-hermes-405b")),
+        Source::Api("groq") => Some(one("llama-3.3-70b-versatile")),
+        _ => None,
+    });
+    let cat = Catalogs::new(fetch, Some(dir.0.clone()));
+    let now = Instant::now();
+    cat.current(Source::Api("openrouter"), now);
+    cat.current(Source::Api("groq"), now);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    for file in ["api-openrouter.json", "api-groq.json"] {
+        while !dir.0.join(file).exists() { assert!(Instant::now() < deadline); std::thread::sleep(Duration::from_millis(20)); }
+    }
+    let openrouter = std::fs::read_to_string(dir.0.join("api-openrouter.json")).unwrap();
+    let groq = std::fs::read_to_string(dir.0.join("api-groq.json")).unwrap();
+    assert!(openrouter.contains("nous-hermes-405b") && !openrouter.contains("llama-3.3-70b-versatile"));
+    assert!(groq.contains("llama-3.3-70b-versatile") && !groq.contains("nous-hermes-405b"));
+    assert!(!openrouter.contains("sk-secret") && !groq.contains("sk-secret"), "a copy never holds a key");
+}
+
 /// Reads this machine's real catalogs (no authentication file, programs run with no window). Ignored by default: it depends
 /// on what is installed. Run with `node scripts/verify.mjs full -- --lib live_catalogs_of_this_machine -- --ignored --nocapture`.
 #[test]

@@ -358,6 +358,25 @@ fn auto_has_no_model_step() {
 }
 
 #[test]
+fn a_free_engine_lists_discovered_models_without_marking_a_default() {
+    use crate::assistant::discovery::{self, Found, Source};
+    let _guard = discovery::inject(Source::Api("openrouter"), vec![
+        Found { id: "nous-hermes-405b".into(), display: None, efforts: None, default_effort: None },
+        Found { id: "llama-3.3-70b".into(), display: None, efforts: None, default_effort: None },
+    ]);
+    let mut caps = capabilities(None);
+    caps.extend([cap("openrouter", true, Some(true), None)]);
+    let mut p = Picker::new(&caps, Some("openrouter"));
+    p.cursor = p.rows().iter().position(|r| r.label == "openrouter").unwrap();
+    assert!(p.open_models("openrouter", None));
+    assert_eq!(p.len(), 2);
+    for i in 0..p.len() {
+        assert!(!text(&p, i).contains("predeterminado"), "a free engine has no default row: {}", text(&p, i));
+    }
+    assert_eq!(crate::assistant::models::default_model("openrouter"), None);
+}
+
+#[test]
 fn going_back_returns_to_the_providers_on_the_one_that_was_opened_and_closes_nothing_else() {
     let mut p = models_step("deepseek", None);
     let from = p.cursor;
