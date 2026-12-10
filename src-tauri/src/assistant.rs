@@ -707,6 +707,9 @@ pub(crate) struct SessionRow {
     pub(crate) prompt: Option<String>,
     /// The text of the FIRST prompt event that carried captured text (never `detail`), kept for the session's life.
     pub(crate) first_prompt: Option<String>,
+    /// A Gentle Shell sub-agent: a session Gentle Agents started for a task (its events carry an actor). It is never an
+    /// agent of its own, with or without a known parent (`tui::radar::radar_rows`).
+    pub(crate) spawned: bool,
 }
 
 /// The id of the sub-agent that produced `e` inside its parent's own session (Claude Code: the parent's `session_id`,
@@ -753,7 +756,7 @@ pub(crate) fn session_rows(events: &[AgentEvent]) -> Vec<SessionRow> {
             SessionRow {
                 id: e.session_id.clone(), parent: None, agent: serde_json::to_value(e.agent).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default(),
                 source: None, project: projects.get(e.session_id.as_str()).cloned().flatten(), model: None, effort: None,
-                first_ts: e.ts, last_ts: e.ts, ended: false, state: "working", open_tools: vec![], prompt: None, first_prompt: None,
+                first_ts: e.ts, last_ts: e.ts, ended: false, state: "working", open_tools: vec![], prompt: None, first_prompt: None, spawned: false,
             }
         });
         if !known_metadata {
@@ -765,6 +768,7 @@ pub(crate) fn session_rows(events: &[AgentEvent]) -> Vec<SessionRow> {
         }
         if revoked || e.parent_session_id.is_some() { row.parent = e.parent_session_id.clone(); }
         if e.source.is_some() { row.source = e.source.clone(); }
+        if e.actor.is_some() && e.source.as_deref() == Some(crate::pi_session::SOURCE) { row.spawned = true; }
         if e.model.is_some() { row.model = e.model.clone(); }
         if e.effort.is_some() { row.effort = e.effort.clone(); }
         if known_metadata { continue; }

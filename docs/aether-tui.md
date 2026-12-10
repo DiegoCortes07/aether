@@ -2069,6 +2069,13 @@ cursor), the S13 classification, the key rules (S14) and the mouse geometry are 
   permission and an error all keep it, and any new event brings it back. Root sessions never leave this way. It is the
   radar's own view: `session_rows` is untouched and AETHER still sees every session. The desktop has no timed rule (its
   «Quitar» is manual and persisted); Claude's actor sub-agents have no row in either.
+- **A Gentle Shell sub-agent is never an agent of its own (`odd/tasks/cuotas-configurables-opencode-go.md` S3).** A
+  session Gentle Agents started for a task (`SessionRow::spawned`: a `gentle-shell` event with an actor) is listed only
+  under its parent. Until its task record names its session (a running task can still have `sessionPath: ""`) or while
+  its parent is not on the radar, it waits off the radar instead of showing up as a root with no terminal; AETHER still
+  sees it. Gentle Agents also reuses one worker session for several tasks of the same parent (observed: one worker file
+  named by six task records): `pi_watcher::task_lineage` keeps that one link, from the newest record, and only records
+  naming different parents still conflict.
 - **Files in the detail (T20e).** The files the selected session modified, newest first, each once, as base names (with
   the folder when two share a name). They were one row, `archivos: quota.rs, theme.rs +3`; they are now the Archivos window
   of the detail panel, each with the `+/−` its newest event carried (see «Detail windows»). `last::modified` reads them

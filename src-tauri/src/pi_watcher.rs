@@ -203,7 +203,10 @@ fn task_lineage(roots: &[PathBuf], cache: &mut HashMap<PathBuf, TaskRead>) -> Li
                 continue;
             }
             if let Some(prior) = out.get(&target) {
-                if prior.parent_session_id != task.parent_session_id { disputed.insert(target.clone()); }
+                // Gentle Agents reuses one worker session for several tasks of the same parent: that is one link,
+                // kept from the newest record (read first). Only records naming different parents conflict.
+                if prior.parent_session_id == task.parent_session_id { continue; }
+                disputed.insert(target.clone());
                 conflicts.insert(target.clone());
             }
             out.insert(target, task);
@@ -666,6 +669,37 @@ mod tests {
         assert_eq!(row.model.as_deref(), Some("gemini-fixture"));
         assert_eq!(row.state, "idle");
         assert!(events.iter().all(|e| e.text.is_none() && !matches!(e.kind, Kind::Prompt | Kind::Message | Kind::ModelCall | Kind::SessionEnd)));
+    }
+
+    /// Gentle Agents reuses one worker session for several tasks of the same parent (seen on 2026-12-10: one worker
+    /// file named by six task records). That is one link, not a conflict: the worker stays under its parent instead of
+    /// showing up as an agent of its own with no terminal. Records naming different parents still conflict.
+    #[test]
+    fn t2_lineage_a_worker_reused_by_tasks_of_the_same_parent_keeps_its_parent() {
+        let fx = Fx::new();
+        let sub = fx.root.join("gentle-agents/sessions");
+        let tasks = fx.root.join("gentle-agents/tasks");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&tasks).unwrap();
+        fx.append("main.jsonl", &format!("{}\n{MODEL}\n{USER}\n", SESSION.replace("s-1", "main")));
+        let worker = sub.join("worker.jsonl");
+        std::fs::write(&worker, format!("{}\n{MODEL}\n{USER}\n", SESSION.replace("s-1", "worker"))).unwrap();
+        for task in ["task-1", "task-2", "task-3"] {
+            t2_task(&tasks, task, "main", &worker, "openai-codex/gpt-fixture");
+        }
+        let w = PiWatcher::with_start(fx.sink.clone(), fx.capture.clone(), vec![fx.root.join("sessions"), sub], 0);
+        w.scan(); w.follow_once();
+        let events = fx.seen.lock().unwrap();
+        let rows = crate::assistant::session_rows_with_actors(&events);
+        let row = rows.iter().find(|r| r.id == "worker").expect("the worker is observed");
+        assert_eq!(row.parent.as_deref(), Some("main"));
+        // The fixture lines carry November timestamps and the lineage update the clock's: the radar is asked at one
+        // moment both are live in.
+        let mut rows = rows;
+        let now = rows.iter().map(|r| r.last_ts).max().unwrap();
+        rows.iter_mut().for_each(|r| r.last_ts = now);
+        let radar = crate::tui::radar_rows_for_test(&rows, now);
+        assert_eq!(radar, [("main".to_owned(), 0), ("worker".to_owned(), 1)], "the worker is nested under its parent");
     }
 
     #[test]

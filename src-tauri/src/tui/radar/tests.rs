@@ -716,3 +716,30 @@ fn a_row_carries_the_name_of_its_last_open_tool_and_no_nickname_yet() {
     let none = [ev("s", Kind::Prompt, NOW - 1)];
     assert_eq!(rows(&none)[0].tool, None);
 }
+
+/// cuotas-configurables-opencode-go S3: a session Gentle Agents started for a task is a sub-agent. Without its parent
+/// on the radar (its task record does not name it yet) it is not drawn as an agent of its own, with no terminal; once
+/// linked it nests under the original. Gentle Shell's own sessions and any other agent stay as they were.
+#[test]
+fn a_gentle_shell_sub_agent_without_its_parent_on_the_radar_is_not_an_agent_of_its_own() {
+    let gentle = |session: &str, kind: Kind, ts: u64, actor: Option<&str>| {
+        let mut e = AgentEvent::new(Agent::Codex, session, ts, kind);
+        e.source = Some(crate::pi_session::SOURCE.into());
+        e.actor = actor.map(str::to_owned);
+        e
+    };
+    let ids = |events: &[AgentEvent]| radar_rows(&session_rows(events), NOW, Coverage::Live).rows.into_iter().map(|r| (r.id, r.depth)).collect::<Vec<_>>();
+    let main = gentle("main", Kind::Prompt, NOW - 3, None);
+    let orphan = gentle("worker", Kind::Prompt, NOW - 2, Some("subagent"));
+    let other = ev("claude-solo", Kind::Prompt, NOW - 1);
+    let mut roots = ids(&[main.clone(), orphan.clone(), other.clone()]);
+    roots.sort();
+    assert_eq!(roots, [("claude-solo".to_owned(), 0), ("main".to_owned(), 0)], "the worker is not a root");
+    let linked = child(gentle("worker", Kind::ToolStart, NOW - 1, Some("explore")), "main");
+    assert_eq!(ids(&[main.clone(), orphan.clone(), linked.clone()]), [("main".to_owned(), 0), ("worker".to_owned(), 1)]);
+    // Its parent gone from the radar, it does not take the parent's place either; nor does a grandchild under it.
+    let grandchild = child(gentle("deeper", Kind::Prompt, NOW - 1, Some("explore")), "worker");
+    assert_eq!(ids(&[orphan, linked, grandchild]), Vec::<(String, usize)>::new());
+    // A Claude sub-agent that is a session of its own keeps the old rule: an unlisted parent makes it a root.
+    assert_eq!(ids(&[child(ev("claude-child", Kind::Prompt, NOW - 1), "nobody")]), [("claude-child".to_owned(), 0)]);
+}

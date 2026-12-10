@@ -108,6 +108,12 @@ const TICK: Duration = Duration::from_millis(250);
 
 /// `--observer-stop [--data-root <root>]` (dispatched by `dispatch_helper`): without `--data-root` it stops the observer of
 /// the shared data root, the one the TUI joins.
+/// The radar's rows for `rows` at `now`, as (id, depth): what other modules' tests check the radar draws.
+#[cfg(test)]
+pub(crate) fn radar_rows_for_test(rows: &[crate::assistant::SessionRow], now: u64) -> Vec<(String, usize)> {
+    radar::radar_rows(rows, now, radar::Coverage::Live).rows.into_iter().map(|r| (r.id, r.depth)).collect()
+}
+
 pub(crate) fn observer_stop(args: &[std::ffi::OsString]) -> i32 {
     crate::observer::cli::stop_main(args, || root::data_root().ok())
 }

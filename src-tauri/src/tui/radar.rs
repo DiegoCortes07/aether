@@ -215,7 +215,18 @@ pub(super) fn radar(events: &[crate::model::AgentEvent], now: u64, coverage: Cov
 /// radar's own view: `session_rows` is untouched, so AETHER still sees every session. This timed rule
 /// is the terminal's own.
 pub(super) fn radar_rows(rows: &[SessionRow], now: u64, coverage: Coverage) -> Radar {
-    let shown: Vec<&SessionRow> = rows.iter().filter(|r| !r.ended && now.saturating_sub(r.last_ts) <= LIVE_WINDOW_MS).collect();
+    let mut shown: Vec<&SessionRow> = rows.iter().filter(|r| !r.ended && now.saturating_sub(r.last_ts) <= LIVE_WINDOW_MS).collect();
+    // A Gentle Shell sub-agent is listed only under its parent. Without one on the radar (its task record does not
+    // name its session yet, or its parent is not listed) it would be drawn as an agent of its own that is neither the
+    // original nor has a terminal: it waits off the radar until the link arrives. AETHER still sees it.
+    loop {
+        let listed: HashSet<&str> = shown.iter().map(|r| r.id.as_str()).collect();
+        let before = shown.len();
+        shown.retain(|r| !r.spawned || r.parent.as_deref().is_some_and(|p| p != r.id && listed.contains(p)));
+        if shown.len() == before {
+            break;
+        }
+    }
     let listed: HashSet<&str> = shown.iter().map(|r| r.id.as_str()).collect();
     let mut kids: HashMap<&str, Vec<usize>> = HashMap::new();
     let mut roots = Vec::new();
