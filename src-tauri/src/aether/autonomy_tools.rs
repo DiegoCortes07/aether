@@ -14,6 +14,10 @@ pub(super) struct Delegation {
     lines: usize,
     diff_hash: Option<String>,
     pub keep: bool,
+    /// User-authored text for the confirmation card; never a model argument.
+    pub original: Option<String>,
+    /// This handoff does not inspect or change the user's checkpoint.
+    handoff_only: bool,
     /// The task the router classified, before `mission.task` became the pointer to the handoff: what the launch choice
     /// ranks its agent tabs and its recommendations by.
     pub routed: String,
@@ -92,17 +96,18 @@ impl Aether {
         }
     }
 
-    pub(super) fn ask_delegation(&self, mission: MissionRequest, brief: HandoffBrief, mut danger: Vec<String>) -> ToolOutcome {
+    pub(super) fn ask_delegation(&self, mission: MissionRequest, brief: HandoffBrief, mut danger: Vec<String>, original: Option<&str>) -> ToolOutcome {
         let epoch = self.launch_epoch();
         let prepare = || -> Result<Delegation, String> {
             // Starting the agent needs a repository, a program and the brief. The stored turn and the conversation only
             // add evidence (the files read, a pending AETHER change), so their absence never refuses the launch: a
             // direct-API engine stores no turn, and with edits on delegating is the only route the gate leaves.
             let conversation = self.conversation_key();
-            let turn = *self.current_turn_id.lock().unwrap();
+            let handoff_only = original.is_some() && !self.turn_edits_frozen();
+            let turn = if handoff_only { None } else { *self.current_turn_id.lock().unwrap() };
             let store = self.handoff_store.lock().unwrap().clone().ok_or("base de handoff no disponible")?;
             let project = mission.plan.repo.canonicalize().map_err(|_| "repositorio no disponible")?;
-            let checkpoint = self.pending_delegation_checkpoint(conversation.as_deref(), &project)?;
+            let checkpoint = if handoff_only { None } else { self.pending_delegation_checkpoint(conversation.as_deref(), &project)? };
             let diff = checkpoint.as_ref().map(|c| c.diff(&*self.runner, &project)).transpose()?;
             let partial = checkpoint.as_ref().zip(diff.as_ref()).map(|(c, (d, _))| (c.path.as_path(), d.as_str()));
             // The agent is typed only a pointer to the handoff, which is never read back: what it is asked and why are
@@ -117,19 +122,23 @@ impl Aether {
                 }
                 None => Handoff::build_unrecorded(brief, &project, partial)?,
             };
+            let handoff = match original { Some(text) => handoff.with_user_request(text)?, None => handoff };
             match crate::assistant::policy::danger(handoff.markdown()) {
                 crate::assistant::policy::Danger::Deny(why) => return Err(format!("Bloqueado por seguridad: {why}")),
                 crate::assistant::policy::Danger::Max(reasons) => danger.extend(reasons),
                 crate::assistant::policy::Danger::None => (),
             }
-            let origin = self.delegation_reason.lock().unwrap().as_ref().and_then(|(repo, reason)| {
-                super::edit::paths::same_rel_path(repo, &project).then_some(*reason)
-            });
-            let failed = conversation.as_deref().map_or(0, |c| self.get_failed_checks(c, &project));
-            let reason = origin.unwrap_or(if failed >= 2 { Reason::VerificationFailed } else { Reason::Category });
+            let reason = if handoff_only { Reason::Category } else {
+                let origin = self.delegation_reason.lock().unwrap().as_ref().and_then(|(repo, reason)| {
+                    super::edit::paths::same_rel_path(repo, &project).then_some(*reason)
+                });
+                let failed = conversation.as_deref().map_or(0, |c| self.get_failed_checks(c, &project));
+                origin.unwrap_or(if failed >= 2 { Reason::VerificationFailed } else { Reason::Category })
+            };
             let diff_hash = diff.as_ref().map(|(text, _)| super::edit::checkpoint::hash_bytes(&*self.runner, &project, text.as_bytes())).transpose()?;
             let mut op = Delegation { mission, reason, handoff, store, conversation, checkpoint,
-                lines: diff.map_or(0, |(_, lines)| lines), diff_hash, keep: false, routed: String::new() };
+                lines: diff.map_or(0, |(_, lines)| lines), diff_hash, keep: false, routed: String::new(),
+                original: original.map(str::to_owned), handoff_only };
             let path = op.store.path_for(&op.mission.id)?;
             let path = path.to_str().ok_or("ruta de handoff no válida")?;
             let task = format!("{} {path}", super::agents::HANDOFF_TASK);
@@ -156,10 +165,11 @@ impl Aether {
 
     pub(super) fn delegation_ready(&self, op: &Delegation, approved: bool) -> Result<(), String> {
         if !approved || self.stop.load(std::sync::atomic::Ordering::SeqCst) { return Err("delegación sin aprobación vigente".into()); }
-        if !self.edits_enabled() || !self.turn_edits_frozen() { return Err("switch_off".into()); }
+        if !op.handoff_only && (!self.edits_enabled() || !self.turn_edits_frozen()) { return Err("switch_off".into()); }
         if self.plan.load(std::sync::atomic::Ordering::SeqCst) { return Err("plan_mode".into()); }
         if self.conversation_key() != op.conversation { return Err("changed_since_proposal: cambió la conversación; pide la delegación de nuevo en esta".into()); }
         self.mission_repo_allowed(&op.mission.plan.repo)?;
+        if op.handoff_only { return Ok(()); }
         let current = self.pending_delegation_checkpoint(op.conversation.as_deref(), &op.mission.plan.repo)?;
         if current != op.checkpoint { return Err("changed_since_proposal: cambió el checkpoint".into()); }
         Ok(())

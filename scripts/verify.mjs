@@ -129,7 +129,15 @@ export function extractFailedTests(output) {
   return names;
 }
 
-export function writeVerifyReceipt(checkout, { level, passed, failedTests = [] }) {
+function cleanHead(checkout) {
+  const git = (args) => spawnSync('git', args, { cwd: checkout, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+  const status = git(['status', '--porcelain']);
+  if (status.status !== 0 || status.stdout.trim()) return null;
+  const head = git(['rev-parse', 'HEAD']);
+  return head.status === 0 ? head.stdout.trim() : null;
+}
+
+export function writeVerifyReceipt(checkout, { level, passed, failedTests = [], startHead, filtered = true }) {
   if (level !== 'quick' && level !== 'full') return null;
   const git = (args) => spawnSync('git', args, { cwd: checkout, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
   const dirRes = git(['rev-parse', '--git-dir']);
@@ -145,6 +153,7 @@ export function writeVerifyReceipt(checkout, { level, passed, failedTests = [] }
     dirty: statusRes.stdout.trim().length > 0,
     level,
     passed: Boolean(passed),
+    completeRun: !filtered && startHead === headRes.stdout.trim() && !statusRes.stdout.trim(),
     failedTests: Array.isArray(failedTests) ? failedTests : [],
     finishedAt: Math.floor(Date.now() / 1000),
   };
@@ -435,6 +444,7 @@ async function main() {
     fs.mkdirSync(temp, { recursive: true });
     const env = environment(process.env, temp, onPath, guard.heldEnvValue);
     if (env.RUSTC_WRAPPER === 'sccache' && !process.env.RUSTC_WRAPPER) console.error('caché de compilación: sccache');
+    const startHead = level === 'build' ? null : cleanHead(root);
     const report = [];
     const failedTests = [];
     let failed = false;
@@ -454,7 +464,7 @@ async function main() {
       }
       report.push(`${failed ? 'FALLÓ' : 'ok   '} ${seconds.padStart(7)} s  ${label}`);
     }
-    try { writeVerifyReceipt(root, { level, passed: !failed, failedTests }); } catch {}
+    try { writeVerifyReceipt(root, { level, passed: !failed, failedTests, startHead, filtered: extra.length > 0 }); } catch {}
     console.error(`\n${level === 'build' ? 'Compilación' : `Verificación ${level}`}:`);
     for (const line of report) console.error(`  ${line}`);
     if (failedTests.length > 0) console.error(`  Tests fallidos: ${failedTests.join(', ')}`);

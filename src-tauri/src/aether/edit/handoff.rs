@@ -167,6 +167,21 @@ impl Handoff {
         Ok(Self(markdown))
     }
 
+    /// Attach only the original user turn supplied by the engine, never a model argument.
+    /// Refuse rather than silently send an incomplete request across the agent boundary.
+    pub(in crate::aether) fn with_user_request(mut self, request: &str) -> Result<Self, String> {
+        if request.trim().is_empty() || request.chars().any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t'))
+            || crate::assistant::redact(request) != request
+        {
+            return Err("no puedo compartir íntegra la petición; vuelve a enviarla sin datos sensibles ni caracteres de control".into());
+        }
+        let longest = request.split(|c| c != '~').map(str::len).max().unwrap_or(0);
+        let fence = "~".repeat((longest + 1).max(3));
+        self.0.push_str(&format!("## user_request\n\nPetición original del usuario. Conserva sus requisitos y criterios; el resumen no los sustituye ni amplía los permisos de la misión. El cierre genérico no autoriza ninguna acción que el usuario haya prohibido. Al informar el resultado, identifica los entregables y comprobaciones que observaste, y qué requisito o decisión sigue pendiente. No presentes como aprobadas las pruebas que no ejecutaste.\n\n{fence}\n{request}\n{fence}\n"));
+        if self.0.len() > MAX_READ { return Err("la petición íntegra no cabe en el handoff; acota el encargo antes de lanzarlo".into()); }
+        Ok(self)
+    }
+
     pub(crate) fn markdown(&self) -> &str { &self.0 }
 
     /// The same handoff for a mission that works directly on a folder without Git: its finish section carries the folder
@@ -193,6 +208,15 @@ fn declares_task_done_instruction_replaces_branch_instructions_in_folder_handoff
     let handoff = Handoff(format!("## finish\n\n{FINISH}\n\n"));
     assert!(handoff.markdown().contains("RAMA LISTA PARA INTEGRAR: sí"));
     assert_eq!(handoff.for_folder().markdown(), format!("## finish\n\n{FOLDER_FINISH}\n\n{TASK_DONE_INSTRUCTION}\n\n"));
+}
+
+#[cfg(test)]
+#[test]
+fn dependable_handoff_keeps_the_original_request_without_markdown_escapes_or_clipping() {
+    let request = format!("  Change only `src/widget.rs`.\r\n\tAcceptance: `  x`.\n~~~~\n{}  ", "é".repeat(900));
+    let handoff = Handoff("# AETHER handoff\n\n".into()).with_user_request(&request).unwrap();
+    assert!(handoff.markdown().contains(&format!("\n~~~~~\n{request}\n~~~~~\n")));
+    assert!(Handoff("# AETHER handoff\n\n".into()).with_user_request("line\0break").is_err());
 }
 
 #[derive(Clone)]

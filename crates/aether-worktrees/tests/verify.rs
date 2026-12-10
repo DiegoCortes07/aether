@@ -598,6 +598,8 @@ fn failed_tests_are_extracted_into_json_summary_and_receipt() {
     let clean_run = verify(&sandbox, &repo, &["--json"]);
     assert_eq!(clean_run.code, 1);
     let clean_receipt = aether_worktrees::verify::read_receipt(&repo.dir).expect("clean receipt");
+    assert!(!receipt.complete_run);
+    assert!(clean_receipt.complete_run);
     assert!(!clean_receipt.dirty);
     assert!(!clean_receipt.passed);
     assert_eq!(clean_receipt.failed_tests, vec!["aether::tests::alpha", "aether::tests::beta"]);

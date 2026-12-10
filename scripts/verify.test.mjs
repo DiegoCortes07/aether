@@ -607,6 +607,10 @@ test('writeVerifyReceipt persists HEAD-bound verification status under git dir a
     assert.equal(data.passed, false);
     assert.deepEqual(data.failedTests, ['aether::tests::failing_one']);
     assert.equal(typeof data.finishedAt, 'number');
+    for (const [startHead, filtered, completeRun] of [[head, false, true], [head, true, false], [null, false, false], ['stale', false, false]]) {
+      const file = writeVerifyReceipt(repo, { level: 'full', passed: true, startHead, filtered });
+      assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).completeRun, completeRun);
+    }
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
   }

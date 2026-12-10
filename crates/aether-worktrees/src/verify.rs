@@ -153,6 +153,8 @@ pub struct VerifyReceipt {
     pub passed: bool,
     pub failed_tests: Vec<String>,
     pub finished_at: u64,
+    /// Unfiltered configured run observed on the same clean revision at start and finish.
+    pub complete_run: bool,
 }
 
 const RECEIPT_FILE: &str = "aether-last-verify.json";
@@ -194,10 +196,11 @@ pub fn read_receipt(checkout: &Path) -> Option<VerifyReceipt> {
         .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
         .unwrap_or_default();
     let finished_at = doc.get("finishedAt").and_then(|v| v.as_u64()).unwrap_or(0);
-    Some(VerifyReceipt { commit, dirty, level, passed, failed_tests, finished_at })
+    let complete_run = doc.get("completeRun").and_then(|v| v.as_bool()).unwrap_or(false);
+    Some(VerifyReceipt { commit, dirty, level, passed, failed_tests, finished_at, complete_run })
 }
 
-fn write_receipt(checkout: &Path, report: &Report) {
+fn write_receipt(checkout: &Path, report: &Report, start_head: Option<&str>) {
     if !matches!(report.level, Level::Quick | Level::Full) || report.steps.is_empty() {
         return;
     }
@@ -215,6 +218,7 @@ fn write_receipt(checkout: &Path, report: &Report) {
     }
     let finished_at = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let payload = serde_json::json!({
+        "completeRun": start_head == Some(commit.as_str()) && status.is_empty(),
         "commit": commit,
         "dirty": !status.is_empty(),
         "level": report.level.token(),
@@ -310,6 +314,8 @@ pub fn run(checkout: &Path, plan: &Plan, observer: &mut dyn FnMut(Event)) -> Rep
     };
     let held_slot = guard.as_ref().map(semaphore::Guard::held_env_value);
 
+    let start_head = (plan.level != Level::Build && git_output(checkout, &["status", "--porcelain"]).as_deref() == Some(""))
+        .then(|| git_output(checkout, &["rev-parse", "HEAD"])).flatten();
     for (index, step) in plan.steps.iter().enumerate() {
         let accelerator = accelerator_for_step(step, plan);
         let applied = accelerator.map(|accelerator| format!("{}={}", accelerator.variable, accelerator.value));
@@ -323,8 +329,8 @@ pub fn run(checkout: &Path, plan: &Plan, observer: &mut dyn FnMut(Event)) -> Rep
             break;
         }
     }
+    write_receipt(checkout, &report, start_head.as_deref());
     drop(guard);
-    write_receipt(checkout, &report);
     report
 }
 

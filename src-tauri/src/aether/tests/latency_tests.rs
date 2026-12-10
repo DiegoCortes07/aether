@@ -159,3 +159,5 @@ fn latency_cancel_errors_and_local_rejection_keep_existing_effects() {
     assert_eq!(r.aether.roots(), before);
     assert!(r.prompts().is_empty());
 }
+
+mod grounded_followups;
