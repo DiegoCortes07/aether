@@ -427,6 +427,8 @@ impl Laid {
     /// `entry_lines`, laid out once for an entry, a width and a place.
     fn lines(&mut self, entry: &Entry, width: usize, place: Place, hits: &mut Vec<selector::Hit>) -> Vec<Line<'static>> {
         if self.width != width {
+            #[cfg(test)]
+            super::perf::layout_width_reset(self.kept);
             self.slots.clear();
             self.kept = 0;
             self.width = width;
@@ -439,10 +441,14 @@ impl Laid {
         }
         let mut own = Vec::new();
         let lines = entry_lines(entry, width, place, &mut own);
+        #[cfg(test)]
+        super::perf::layout_entry_miss(entry, lines.len());
         hits.extend_from_slice(&own);
         // The whole walks keep this within the log (`sweep`); should none come while the log changes, it starts again
         // rather than grow.
         if self.kept >= LAID_MAX {
+            #[cfg(test)]
+            super::perf::layout_capacity_reset();
             self.slots.clear();
             self.kept = 0;
         }
@@ -2132,6 +2138,8 @@ struct Shown {
 
 /// `window`, which also notes in `noted` where it drew what a click or a frame looks for.
 fn lay(log: &Log, width: usize, height: usize, offset: usize, mut noted: Option<&mut Noted>) -> Vec<Line<'static>> {
+    #[cfg(test)]
+    let _full_layout = (height == usize::MAX).then(super::perf::FullLayout::start).flatten();
     let need = height.saturating_add(offset);
     let mut out: Vec<Line<'static>> = Vec::new();
     let mut newer: Option<&Entry> = None;

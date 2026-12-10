@@ -6,7 +6,9 @@
 //! cargo test --lib tui::perf -- --ignored --nocapture --test-threads=1
 //! ```
 //!
-//! For just the five-agent interactive measurement, filter on `tui::perf::interaction_latency`.
+//! For just the five-agent interactive measurement, filter on `tui::perf::interaction_latency`. Set
+//! `AETHER_TUI_LAYOUT_PROBE=1` for per-action layout work on that same executable and workload. Leave it unset for
+//! latency-only samples; only the opt-in run times whole-transcript walks and prints the extra counters.
 //!
 //! The agents are simulated: an event store filled to its real capacity with sessions that keep working, a conversation
 //! that keeps receiving text, and a fake terminal host whose attached terminal keeps printing. The frames go to a
@@ -20,6 +22,7 @@ use crate::persistence::AetherTurn;
 use crate::store::EventStore;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::backend::TestBackend;
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::Arc;
@@ -541,12 +544,129 @@ impl Interaction {
     }
 }
 
+#[derive(Debug, Default)]
+struct EntryWork {
+    misses: usize,
+    rows: usize,
+    final_md: usize,
+    nonfinal_md: usize,
+}
+
+#[derive(Debug, Default)]
+struct LayoutSample {
+    // Most recently rendered transcript width (including before the key); a zoomed frame does not set a width.
+    start_width: Option<usize>,
+    last_width: Option<usize>,
+    chat_frames: usize,
+    width_changes: usize,
+    panel_empty: usize,
+    panel_stale_width: usize,
+    dirty_polls: usize,
+    poll_evictions: usize,
+    stream_deltas: usize,
+    slot_width_resets: usize,
+    slots_lost_to_width: usize,
+    slot_capacity_resets: usize,
+    full_calls: usize,
+    full_time: Duration,
+    full: EntryWork,
+    bounded: EntryWork,
+    in_full: bool,
+}
+
+thread_local! {
+    // The loop and its backend observer are on the same thread. The producers never touch these counters.
+    static LAYOUT_SAMPLE: RefCell<Option<LayoutSample>> = const { RefCell::new(None) };
+}
+
+fn measure_layout(f: impl FnOnce(&mut LayoutSample)) {
+    LAYOUT_SAMPLE.with_borrow_mut(|sample| {
+        if let Some(sample) = sample { f(sample); }
+    });
+}
+
+fn take_layout_sample() -> Option<LayoutSample> {
+    LAYOUT_SAMPLE.with_borrow_mut(|sample| {
+        let prior = sample.take()?;
+        *sample = Some(LayoutSample { start_width: prior.last_width, last_width: prior.last_width, ..Default::default() });
+        Some(prior)
+    })
+}
+
+pub(super) fn layout_chat_frame(width: usize) {
+    measure_layout(|s| {
+        s.chat_frames += 1;
+        s.width_changes += usize::from(s.last_width.replace(width).is_some_and(|last| last != width));
+    });
+}
+
+pub(super) fn layout_panel_miss(stale_width: bool) {
+    measure_layout(|s| if stale_width { s.panel_stale_width += 1; } else { s.panel_empty += 1; });
+}
+
+pub(super) fn layout_dirty_poll(evicted: bool) {
+    measure_layout(|s| {
+        s.dirty_polls += 1;
+        s.poll_evictions += usize::from(evicted);
+    });
+}
+
+pub(super) fn layout_stream_delta() {
+    measure_layout(|s| s.stream_deltas += 1);
+}
+
+pub(super) fn layout_width_reset(slots: usize) {
+    measure_layout(|s| {
+        s.slot_width_resets += 1;
+        s.slots_lost_to_width += slots;
+    });
+}
+
+pub(super) fn layout_capacity_reset() {
+    measure_layout(|s| s.slot_capacity_resets += 1);
+}
+
+pub(super) fn layout_entry_miss(entry: &chat::Entry, rows: usize) {
+    measure_layout(|s| {
+        let work = if s.in_full { &mut s.full } else { &mut s.bounded };
+        work.misses += 1;
+        work.rows += rows;
+        // Each Aether entry_lines miss invokes Markdown once, whether final or streamed.
+        if let chat::Entry::Aether { is_final, .. } = entry {
+            if *is_final { work.final_md += 1; } else { work.nonfinal_md += 1; }
+        }
+    });
+}
+
+pub(super) struct FullLayout(Instant);
+
+impl FullLayout {
+    pub(super) fn start() -> Option<Self> {
+        LAYOUT_SAMPLE.with_borrow_mut(|sample| {
+            let sample = sample.as_mut()?;
+            sample.in_full = true;
+            sample.full_calls += 1;
+            Some(Self(Instant::now()))
+        })
+    }
+}
+
+impl Drop for FullLayout {
+    fn drop(&mut self) {
+        let elapsed = self.0.elapsed();
+        measure_layout(|s| {
+            s.in_full = false;
+            s.full_time += elapsed;
+        });
+    }
+}
+
 /// Five busy agents, the real hosted run loop, and one outstanding action at a time. Input gaps leave room for the
 /// normal poll/idle work. Open includes the host's async attach; focus switches measure an already attached pane.
 #[test]
 #[ignore = "measurement: checks visible outcomes, not latency thresholds"]
 fn interaction_latency() {
-    use std::cell::{Cell, RefCell};
+    use std::cell::Cell;
 
     const AGENTS: usize = 5;
     const ROUNDS: usize = 8;
@@ -565,6 +685,11 @@ fn interaction_latency() {
     let panel = Panel::new(Arc::new(Quiet), rx).seeded(&conversation(100));
     let hud = hud_model("observador conectado", &[], None, now);
 
+    let probe = matches!(std::env::var("AETHER_TUI_LAYOUT_PROBE").as_deref(), Ok("1"));
+    if probe {
+        LAYOUT_SAMPLE.with_borrow_mut(|sample| *sample = Some(LayoutSample::default()));
+    }
+
     // Count real calls at the loop's input seams, without instrumenting product code. A mirror probe is not necessarily
     // a 5,000-event copy; refreshes of the unchanged HUD fixture are counted, not timed as real HUD acquisition.
     let hud_reads = Cell::new(0usize);
@@ -578,7 +703,8 @@ fn interaction_latency() {
         if let Some((action, ready, delivered, before)) = pending.get() {
             if action.visible(buffer) {
                 let after = work();
-                samples.borrow_mut().push((action.bucket(), shown - ready, shown - delivered, std::array::from_fn::<_, 3, _>(|i| after[i] - before[i])));
+                let layout = if probe { take_layout_sample() } else { None };
+                samples.borrow_mut().push((action.bucket(), shown - ready, shown - delivered, std::array::from_fn::<_, 3, _>(|i| after[i] - before[i]), layout));
                 pending.set(None);
             }
         }
@@ -619,6 +745,10 @@ fn interaction_latency() {
             return Ok(None);
         }
         let (event, action) = script.pop_front().unwrap();
+        if probe && action.is_some() {
+            // Drop work between actions, but keep the most recent width for comparison with the next chat draw.
+            let _ = take_layout_sample();
+        }
         pending.set(action.map(|action| (action, next_key, delivered, work())));
         next_key = delivered + GAP;
         Ok(Some(event))
@@ -661,6 +791,9 @@ fn interaction_latency() {
         stop.store(true, Ordering::Relaxed);
         result
     });
+    if probe {
+        LAYOUT_SAMPLE.with_borrow_mut(|sample| *sample = None);
+    }
     result.unwrap();
     assert!(pending.get().is_none(), "no visible frame for {:?}", pending.get().map(|p| p.0));
     assert!(host.writes().is_empty(), "chat typing must not reach the terminal");
@@ -671,6 +804,15 @@ fn interaction_latency() {
         let [hud, probes, copies] = rows.iter().fold([0; 3], |total, row| std::array::from_fn(|i| total[i] + row.3[i]));
         println!("[interaction_latency] agentes={AGENTS} {label}: listo→visible {} · leído→visible {} · HUD={hud} consultas espejo={probes} copias={copies}",
             summary(rows.iter().map(|row| row.1).collect()), summary(rows.iter().map(|row| row.2).collect()));
+        if probe {
+            for (i, row) in rows.iter().enumerate() {
+                let s = row.4.as_ref().unwrap();
+                println!("[interaction_layout] {label} #{}: chat_frames={} width={:?}→{:?} changes={} panel_miss(empty/stale_width)={}/{} poll(dirty/evicted/deltas)={}/{}/{} slot_reset(width/lost_slots/capacity)={}/{}/{} full_calls={} full_us={} full={:?} bounded={:?}",
+                    i + 1, s.chat_frames, s.start_width, s.last_width, s.width_changes, s.panel_empty, s.panel_stale_width,
+                    s.dirty_polls, s.poll_evictions, s.stream_deltas, s.slot_width_resets, s.slots_lost_to_width,
+                    s.slot_capacity_resets, s.full_calls, s.full_time.as_micros(), s.full, s.bounded);
+            }
+        }
     }
 }
 
