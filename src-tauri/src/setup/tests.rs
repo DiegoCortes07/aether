@@ -281,13 +281,14 @@ fn the_menu_lists_the_eight_engines_with_their_state() {
     }
     provider::run(&m, &mut Spy(&mut p, &seen), &fx.env()).unwrap();
     let options = seen.borrow().clone();
-    assert_eq!(options.len(), 13);
+    assert_eq!(options.len(), 14);
     for (option, engine) in options.iter().zip(provider::ENGINES) { assert!(option.starts_with(engine), "{option}"); }
     assert!(options[1].contains("necesita login"), "{}", options[1]);
     assert!(options[3].contains("necesita clave"), "{}", options[3]);
     assert!(options[2].contains("falta la CLI"), "{}", options[2]);
     assert!(options[0].contains("recomendado"), "{}", options[0]);
-    assert!(options[7].starts_with("local") && options[7].contains("sin configurar") && !options[7].contains("clave"), "{}", options[7]);
+    assert!(options[5].starts_with("opencode") && options[5].contains("falta la CLI"), "{}", options[5]);
+    assert!(options[8].starts_with("local") && options[8].contains("sin configurar") && !options[8].contains("clave"), "{}", options[8]);
     assert!(options[1].contains("○") && options[2].contains("·"), "{options:?}");
     let column = |o: &str| o.chars().position(|c| matches!(c, '✓' | '○' | '·')).unwrap();
     assert!(options.iter().all(|o| column(o) == column(&options[0])), "the badges line up: {options:?}");
