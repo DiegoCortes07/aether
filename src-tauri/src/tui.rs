@@ -2417,14 +2417,22 @@ where
                 }
                 continue;
             }
-            // An animation frame (`motion.rs`): the state the loop already holds, drawn at the new phase. Nothing is
-            // read, fitted or built again, the idle work keeps its own deadline (`idled` stays false), and ratatui sends
-            // the console only the cells that moved. The same phase draws nothing.
+            // An animation frame (`motion.rs`): drain any live mind stream/completion events so streamed chunks and final
+            // answers appear on frame cadence (100 ms) instead of waiting for the 250 ms idle tick. Idle work keeps its
+            // own deadline (`idled` stays false), and an unchanged frame draws nothing.
             None if framed => {
-                if board.set_phase(board.motion.phase()) {
+                let mut streamed = false;
+                if let Some(panel) = panel.as_mut() {
+                    panel.hold_selection(selection.as_ref().is_some_and(|s| s.dragging()));
+                    streamed = panel.poll_turn_events();
+                }
+                let moved = board.set_phase(board.motion.phase());
+                if moved {
                     if let Some(panel) = panel.as_mut() {
                         panel.animate();
                     }
+                }
+                if moved || streamed {
                     draw(terminal, &state, shown.as_ref(), &board, &picker, panel.as_ref(), selection.as_mut(), attached.as_mut())?;
                     after_draw();
                 }
