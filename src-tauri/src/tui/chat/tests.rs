@@ -1465,6 +1465,157 @@ fn the_rows_kept_between_frames_are_bounded_without_a_walk_over_the_whole_log() 
     }
 }
 
+#[test]
+fn width_layout_reuses_finished_markdown_across_view_transitions() {
+    use crate::tui::perf::count_full_markdown;
+
+    let build = || {
+        let mut log = Log::default();
+        for n in 0..4 {
+            log.apply(&say(&format!("## Respuesta {n}\n\n**Estado:** {}\n\n```rust\nlet n = {n};\n```", "una palabra ".repeat(12)), true));
+        }
+        log.apply(&card_with_parts(&["revisar el resultado"], "¿continúo?"));
+        log.set_card(Card::Keys);
+        log.apply(&delta("Borrador **en curso** "));
+        log
+    };
+    let change = |log: &mut Log| {
+        log.set_card(Card::Expired);
+        log.apply(&delta("con `texto nuevo`"));
+    };
+    let mut warm = build();
+    for width in [141, 74] {
+        let (actual, misses) = count_full_markdown(|| drawn(&warm, width));
+        assert_eq!(misses, (4, 1), "first walk at width {width}");
+        assert!(!actual.1.is_empty(), "the open card has selector hits");
+        assert_eq!(actual, drawn(&build(), width));
+    }
+
+    let (actual, unchanged) = count_full_markdown(|| drawn(&warm, 141));
+    assert_eq!(actual, drawn(&build(), 141), "warmed rows and open selector hits");
+
+    change(&mut warm);
+    let mut changed = Vec::new();
+    for width in [74, 141] {
+        let mut cold = build();
+        change(&mut cold);
+        let (actual, misses) = count_full_markdown(|| drawn(&warm, width));
+        assert!(actual.1.is_empty(), "the expired card has no selector hits");
+        assert_eq!(actual, drawn(&cold, width), "styled rows and selector hits at {width}");
+        assert_eq!(window(&warm, width, 5, 3), window(&cold, width, 5, 3), "scrolled rows at {width}");
+        assert!(warm.laid.borrow().kept <= warm.entries.len(), "old draft and card slots were swept");
+        changed.push(misses);
+    }
+    assert_eq!((unchanged, changed), ((0, 0), vec![(0, 1), (0, 1)]), "returning to a warmed width must not reformat finished Markdown");
+}
+
+#[test]
+fn width_layout_does_not_retain_three_widths_for_one_entry() {
+    use crate::tui::perf::count_full_markdown;
+
+    let build = || {
+        let mut log = Log::default();
+        log.apply(&say(&format!("**Resultado:** {}", "texto largo ".repeat(20)), true));
+        log
+    };
+    let warm = build();
+    for width in [141, 74, 97] {
+        let (actual, misses) = count_full_markdown(|| drawn(&warm, width));
+        assert_eq!(actual, drawn(&build(), width));
+        assert_eq!(misses, (1, 0), "a new width needs its own layout");
+    }
+    let mut misses = 0;
+    for width in [141, 74, 97] {
+        let (actual, (final_md, _)) = count_full_markdown(|| drawn(&warm, width));
+        assert_eq!(actual, drawn(&build(), width));
+        assert!(warm.laid.borrow().kept <= 1, "one entry has at most one identity");
+        misses += final_md;
+    }
+    assert!(misses > 0, "three widths cannot all remain warm");
+}
+
+#[test]
+fn width_layout_evicts_renderings_not_identities_at_capacity_on_partial_walks() {
+    let mut log = Log::default();
+    for n in 0..MAX_ENTRIES {
+        log.push(Entry::Notice(format!("Notice {n}")));
+    }
+    for width in [141, 74] { drawn(&log, width); }
+    let check = |log: &Log, identities| {
+        let laid = log.laid.borrow();
+        let slots = || laid.slots.values().flatten();
+        assert_eq!(slots().count(), identities);
+        assert_eq!(laid.kept, identities);
+        assert_eq!(slots().map(|slot| 1 + usize::from(slot.alternate.is_some())).sum::<usize>(), LAID_MAX);
+        assert_eq!(laid.renderings, LAID_MAX);
+    };
+    check(&log, MAX_ENTRIES);
+
+    let previous = Laid::key(log.entries.back().unwrap());
+    assert_eq!(window(&log, 97, 1, 0).len(), 1);
+    check(&log, MAX_ENTRIES);
+    {
+        let laid = log.laid.borrow();
+        let slot = &laid.slots[&previous][0];
+        assert_eq!(slot.latest.width, 97);
+        assert_eq!(slot.alternate.as_ref().map(|r| r.width), Some(74), "third width evicts the least recently used one");
+    }
+
+    log.push(Entry::Notice("Newest notice".into()));
+    let newest = Laid::key(log.entries.back().unwrap());
+    for width in [97, 141] {
+        assert_eq!(window(&log, width, 1, 0).len(), 1);
+        check(&log, MAX_ENTRIES + 1);
+        let laid = log.laid.borrow();
+        let slot = &laid.slots[&newest][0];
+        assert_eq!(slot.latest.width, width);
+        assert!(slot.alternate.is_none(), "a slot cannot add a second width at capacity");
+    }
+}
+
+#[test]
+fn width_layout_forgets_only_the_live_draft_on_partial_walks() {
+    let build = || {
+        let mut log = Log::default();
+        log.apply(&say("Matching text", false));
+        log.apply(&delta("Matching text"));
+        log
+    };
+    let mut warm = build();
+    let shared = Laid::key(warm.entries.back().unwrap());
+    assert_eq!(Some(shared), warm.entries.front().map(Laid::key));
+    for width in [141, 74] { drawn(&warm, width); }
+    {
+        let laid = warm.laid.borrow();
+        assert_eq!(laid.slots[&shared].len(), 2);
+        assert_eq!(laid.renderings, 4);
+    }
+
+    let mut cold = build();
+    for log in [&mut warm, &mut cold] { log.apply(&delta(" with more words")); }
+    assert_eq!(window(&warm, 74, 1, 0), window(&cold, 74, 1, 0));
+    let changed = Laid::key(warm.entries.back().unwrap());
+    {
+        let laid = warm.laid.borrow();
+        let slots = &laid.slots[&shared];
+        assert_eq!(slots.len(), 1);
+        assert!(!slots[0].place.draft && slots[0].alternate.is_some());
+        assert_eq!(laid.draft_key, Some(changed));
+        assert_eq!(laid.renderings, 3);
+    }
+
+    for log in [&mut warm, &mut cold] {
+        log.push(Entry::Output { title: "Output".into(), body: "a trailing line".into() });
+        assert!(log.draft.is_some(), "the stream still exists, but is not the newest drawable entry");
+    }
+    assert_eq!(window(&warm, 74, 1, 0), window(&cold, 74, 1, 0));
+    let laid = warm.laid.borrow();
+    assert!(laid.draft_key.is_none());
+    assert!(!laid.slots.contains_key(&changed), "the bounded walk discarded an undrawable draft");
+    assert_eq!(laid.slots[&shared].len(), 1, "the closed step is still cached");
+    assert_eq!(laid.renderings, 3);
+}
+
 // ---- The answer while it arrives (chat-design-proposals, proposal 3) --------------------------------------------
 
 fn delta(text: &str) -> AetherEvent {

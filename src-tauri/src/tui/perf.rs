@@ -564,6 +564,7 @@ struct LayoutSample {
     dirty_polls: usize,
     poll_evictions: usize,
     stream_deltas: usize,
+    // Retain the baseline columns for comparison: width changes no longer reset the whole cache.
     slot_width_resets: usize,
     slots_lost_to_width: usize,
     slot_capacity_resets: usize,
@@ -593,6 +594,26 @@ fn take_layout_sample() -> Option<LayoutSample> {
     })
 }
 
+/// Opt in around one transcript draw; return its (final, nonfinal) full-walk Markdown misses.
+pub(super) fn count_full_markdown<T>(draw: impl FnOnce() -> T) -> (T, (usize, usize)) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            LAYOUT_SAMPLE.with_borrow_mut(|sample| *sample = None);
+        }
+    }
+
+    LAYOUT_SAMPLE.with_borrow_mut(|sample| {
+        assert!(sample.is_none(), "layout probe already active");
+        *sample = Some(LayoutSample::default());
+    });
+    let _reset = Reset;
+    let result = draw();
+    let sample = take_layout_sample().expect("layout probe active");
+    assert_eq!(sample.full_calls, 1, "expected one full walk");
+    (result, (sample.full.final_md, sample.full.nonfinal_md))
+}
+
 pub(super) fn layout_chat_frame(width: usize) {
     measure_layout(|s| {
         s.chat_frames += 1;
@@ -613,13 +634,6 @@ pub(super) fn layout_dirty_poll(evicted: bool) {
 
 pub(super) fn layout_stream_delta() {
     measure_layout(|s| s.stream_deltas += 1);
-}
-
-pub(super) fn layout_width_reset(slots: usize) {
-    measure_layout(|s| {
-        s.slot_width_resets += 1;
-        s.slots_lost_to_width += slots;
-    });
 }
 
 pub(super) fn layout_capacity_reset() {
@@ -795,9 +809,19 @@ fn interaction_latency() {
         LAYOUT_SAMPLE.with_borrow_mut(|sample| *sample = None);
     }
     result.unwrap();
-    assert!(pending.get().is_none(), "no visible frame for {:?}", pending.get().map(|p| p.0));
-    assert!(host.writes().is_empty(), "chat typing must not reach the terminal");
     let samples = samples.borrow();
+    if let Some((action, ..)) = pending.get() {
+        // Quit leaves the backend's last frame intact. Inspect it only here, not in the measured observer.
+        let round = 1 + samples.iter().filter(|sample| sample.0 == action.bucket()).count();
+        let text = terminal.backend().inner.buffer().content().chunks_exact(usize::from(SCREEN.0))
+            .enumerate().filter_map(|(y, cells)| {
+                let row: String = cells.iter().map(|cell| cell.symbol()).collect();
+                let row = row.trim_end();
+                (!row.is_empty()).then(|| format!("{y:02}: {row}"))
+            }).collect::<Vec<_>>().join("\n");
+        panic!("no visible frame for {:?} (round {round}/{ROUNDS}, fake host attach requests: {})\nlast synthetic frame:\n{text}", Some(action), host.count("attach"));
+    }
+    assert!(host.writes().is_empty(), "chat typing must not reach the terminal");
     for (bucket, label) in ["abrir terminal con salida", "terminal→foco chat", "teclear en chat con terminal", "chat→foco terminal", "separar terminal", "teclear en chat sin terminal"].into_iter().enumerate() {
         let rows: Vec<_> = samples.iter().filter(|s| s.0 == bucket).collect();
         assert_eq!(rows.len(), ROUNDS, "missing visible outcomes: {label}");
