@@ -398,7 +398,7 @@ mod discovered {
     }
 
     #[test]
-    fn deepseek_and_the_openai_api_have_no_source() {
+    fn other_sources_do_not_leak_into_deepseek_or_the_openai_api() {
         let deepseek = names("deepseek");
         let api = names("openai-api");
         let _codex = discovery::inject(Source::Codex, codex_source());
@@ -406,7 +406,54 @@ mod discovered {
         let _agy = discovery::inject(Source::Agy, vec![found("gemini-5-xenon-low", None)]);
         assert_eq!(names("deepseek"), deepseek);
         assert_eq!(names("openai-api"), api);
-        assert!(!is_valid("openai-api", "gpt-7-nova"));
+    }
+
+    #[test]
+    fn a_new_deepseek_model_is_listed_after_the_seed_with_deepseek_efforts() {
+        let _guard = discovery::inject(Source::Api("deepseek"), vec![
+            found("deepseek-v4-pro", None),
+            found("deepseek-reasoner", Some("DeepSeek Reasoner")),
+        ]);
+        assert_eq!(names("deepseek"), ["deepseek-flash", "deepseek-v4-pro", "deepseek-reasoner"]);
+        assert_eq!(default_model("deepseek"), Some("deepseek-flash"));
+        assert_eq!(efforts_for("deepseek", "deepseek-reasoner"), ["none", "low", "high", "max"]);
+        assert_eq!(default_effort("deepseek", "deepseek-reasoner"), Some("none"));
+        assert_eq!(display_name("deepseek", "deepseek-reasoner"), Some("DeepSeek Reasoner"));
+        assert_eq!(models_for("deepseek")[2].source, Source::Api("deepseek").label());
+    }
+
+    #[test]
+    fn a_new_openai_api_model_is_listed_with_codex_efforts() {
+        let _guard = discovery::inject(Source::Api("openai-api"), vec![
+            found("gpt-6.1-sol", None),
+            found("gpt-7-nova", Some("GPT-7 Nova")),
+        ]);
+        let listed = names("openai-api");
+        assert_eq!(listed.first(), Some(&"gpt-6.1-sol"));
+        assert!(listed.contains(&"gpt-7-nova"));
+        assert_eq!(default_model("openai-api"), Some("gpt-6.1-sol"));
+        assert_eq!(efforts_for("openai-api", "gpt-7-nova"), ["low", "medium", "high"]);
+        assert_eq!(default_effort("openai-api", "gpt-7-nova"), None);
+        assert_eq!(family("openai-api", "gpt-7-nova"), Some("nova"));
+    }
+
+    #[test]
+    fn two_free_engines_never_share_a_merged_table() {
+        let _openrouter = discovery::inject(Source::Api("openrouter"), vec![found("nous-hermes-405b", None)]);
+        let _groq = discovery::inject(Source::Api("groq"), vec![found("llama-3.3-70b-versatile", None)]);
+        assert_eq!(names("openrouter"), ["nous-hermes-405b"]);
+        assert_eq!(names("groq"), ["llama-3.3-70b-versatile"]);
+        assert!(!names("openrouter").contains(&"llama-3.3-70b-versatile"));
+        assert!(!names("groq").contains(&"nous-hermes-405b"));
+    }
+
+    #[test]
+    fn a_free_engine_has_no_default_and_still_accepts_any_valid_name() {
+        let _guard = discovery::inject(Source::Api("openrouter"), vec![found("nous-hermes-405b", None)]);
+        assert_eq!(names("openrouter"), ["nous-hermes-405b"]);
+        assert_eq!(default_model("openrouter"), None, "AETHER never picks a model for a free engine");
+        assert!(is_valid("openrouter", "some-unlisted-name"), "a free engine still accepts any valid name");
+        assert_eq!(models_for("openrouter")[0].source, Source::Api("openrouter").label());
     }
 
     #[test]
@@ -414,5 +461,22 @@ mod discovered {
         let _guard = discovery::inject(Source::Codex, codex_source());
         let (a, b) = (models_for("openai"), models_for("openai"));
         assert!(std::ptr::eq(a, b));
+    }
+
+    #[test]
+    fn opencode_lists_what_opencode_models_lists_and_takes_any_provider_model_but_picks_none() {
+        assert!(names("opencode").is_empty(), "nothing read yet: no seed, nothing listed");
+        assert!(has_models("opencode") && is_free("opencode"));
+        let _opencode = discovery::inject(Source::OpenCode, vec![found("opencode/big-pickle", None), found("opencode-go/kimi-k2", None)]);
+        // The API source of a free-text row must never stand in for `opencode models`.
+        let _api = discovery::inject(Source::Api("opencode"), vec![found("wrong/source", None)]);
+        assert_eq!(names("opencode"), ["opencode/big-pickle", "opencode-go/kimi-k2"]);
+        assert_eq!(models_for("opencode")[1].source, Source::OpenCode.label());
+        assert_eq!(default_model("opencode"), None, "AETHER never picks an OpenCode model");
+        assert!(is_valid("opencode", "anthropic/claude-sonnet-5-5"), "an unlisted provider/model is accepted");
+        assert!(!is_valid("opencode", "kimi-k2"), "OpenCode needs provider/model");
+        assert!(!is_valid("opencode", "--model"));
+        assert!(names("openrouter").is_empty(), "another free-text engine never sees OpenCode's list");
+        assert!(is_valid("local", "qwen3:4b"), "the slash rule is OpenCode's alone");
     }
 }

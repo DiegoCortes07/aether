@@ -1295,6 +1295,8 @@ pub struct Assistant {
     /// The Claude Code and Codex CLI engines (T4), when the client wired them in. A client that does not (tests, tools) has none.
     claude: Mutex<Option<Arc<dyn Provider>>>,
     openai: Mutex<Option<Arc<dyn Provider>>>,
+    /// The OpenCode CLI engine (cerebro, T4/S7), wired like Claude and Codex.
+    opencode: Mutex<Option<Arc<dyn Provider>>>,
     direct_api: Mutex<HashMap<api::Engine, Arc<dyn Provider>>>,
     /// Who answers a file review first (`engine::Reviewer`).
     review: Mutex<engine::Reviewer>,
@@ -1310,7 +1312,7 @@ impl Drop for Busy<'_> { fn drop(&mut self) { *self.0.lock().unwrap() = None; } 
 
 impl Assistant {
     pub fn new(store: Arc<EventStore>, primary: Arc<dyn Provider>, fallback: Option<Arc<dyn Provider>>, limits: Limits) -> Self {
-        Self { store, primary, fallback, limits, running: Mutex::new(None), seq: AtomicU64::new(0), cache: Mutex::new(VecDeque::new()), terminal_tail: Mutex::new(None), memory: Mutex::new(None), terminals: Mutex::new(None), actions: actions::Registry::new(), deepseek: Mutex::new(None), claude: Mutex::new(None), openai: Mutex::new(None), direct_api: Mutex::new(HashMap::new()), review: Mutex::new(engine::Reviewer::default()), #[cfg(test)] test_input_cap: std::sync::atomic::AtomicUsize::new(0) }
+        Self { store, primary, fallback, limits, running: Mutex::new(None), seq: AtomicU64::new(0), cache: Mutex::new(VecDeque::new()), terminal_tail: Mutex::new(None), memory: Mutex::new(None), terminals: Mutex::new(None), actions: actions::Registry::new(), deepseek: Mutex::new(None), claude: Mutex::new(None), openai: Mutex::new(None), opencode: Mutex::new(None), direct_api: Mutex::new(HashMap::new()), review: Mutex::new(engine::Reviewer::default()), #[cfg(test)] test_input_cap: std::sync::atomic::AtomicUsize::new(0) }
     }
 
     #[cfg(test)]

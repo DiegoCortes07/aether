@@ -11,9 +11,14 @@
 use crate::assistant::{valid_model, AssistantError, Limits, Provider, ProviderReply};
 use crate::opencode_process::{self, Failure};
 use serde_json::Value;
-use std::{ffi::OsString, path::{Path, PathBuf}, process::Command, sync::atomic::AtomicBool};
+use std::{ffi::OsString, path::{Path, PathBuf}, process::Command, sync::{atomic::AtomicBool, Arc}};
 
 pub const AGENT_NAME: &str = "radar-summarizer";
+
+/// What the engine provider says until a `provider/model` is saved (`/model` or the picker).
+pub(crate) const NO_MODEL: &str = "Configura el modelo de OpenCode con /model <proveedor/modelo>.";
+/// What `readiness` says when the executable is not on this machine.
+pub(crate) const NO_EXECUTABLE: &str = "No se encontró el ejecutable de OpenCode.";
 
 const CONFIG: &str = r#"{
   "$schema": "https://opencode.ai/config.json",
@@ -44,10 +49,21 @@ impl OpenCodeProvider {
         on.then(|| Self { program: find_opencode().unwrap_or_else(|| PathBuf::from(crate::platform_paths::exe("opencode"))), prefix: vec![], workspace: workspace(), model })
     }
 
+    /// The engine provider (cerebro): always wired, ready only once a model is configured (`/model <proveedor/modelo>`)
+    /// and the executable is found. The model is applied by the engine's snapshot from the saved row (`with_model`).
+    pub fn for_engine() -> Self {
+        Self { program: find_opencode().unwrap_or_else(|| PathBuf::from(crate::platform_paths::exe("opencode"))), prefix: vec![], workspace: workspace(), model: String::new() }
+    }
+
     #[cfg(test)]
     fn with(program: &str, prefix: &[&Path], workspace: &Path, model: &str) -> Self {
         Self { program: program.into(), prefix: prefix.iter().map(|p| p.as_os_str().to_owned()).collect(), workspace: workspace.to_path_buf(), model: model.into() }
     }
+}
+
+/// Passive: whether the OpenCode executable sits on any of `paths` (the engine's capability probe). Only stats files, never spawns.
+pub(crate) fn executable_on(paths: &[PathBuf]) -> bool {
+    paths.iter().flat_map(|d| opencode_candidates(d)).any(|p| p.is_file())
 }
 
 fn workspace() -> PathBuf {
@@ -107,13 +123,22 @@ impl Provider for OpenCodeProvider {
     fn name(&self) -> &'static str { "opencode" }
     fn model(&self) -> String { self.model.clone() }
 
+    fn with_model(&self, model: &str) -> Option<Arc<dyn Provider>> {
+        // OpenCode needs `provider/model`: a name without a slash is not a model it can run.
+        (valid_model(model) && model.contains('/')).then(|| {
+            Arc::new(Self { program: self.program.clone(), prefix: self.prefix.clone(), workspace: self.workspace.clone(), model: model.to_owned() }) as Arc<dyn Provider>
+        })
+    }
+
     fn readiness(&self) -> Result<(), String> {
+        if self.model.is_empty() { return Err(NO_MODEL.to_owned()); }
         let located = if self.program.parent().is_some_and(|p| !p.as_os_str().is_empty()) { self.program.is_file() } else { find_opencode().is_some() };
-        if !located { return Err("The opencode executable was not found".into()); }
+        if !located { return Err(NO_EXECUTABLE.to_owned()); }
         ensure_config(&self.workspace).map_err(|e| e.message)
     }
 
     fn run(&self, prompt: &str, stop: &AtomicBool, limits: &Limits) -> Result<ProviderReply, AssistantError> {
+        if self.model.is_empty() { return Err(AssistantError::new("provider", NO_MODEL)); }
         if prompt.len() > limits.input_bytes { return Err(AssistantError::new("oversize", "El contexto supera el límite de entrada configurado")); }
         ensure_config(&self.workspace)?;
         let mut cmd = Command::new(&self.program);
@@ -163,6 +188,32 @@ mod tests {
         assert_eq!(cfg["permissions"], deny);
         assert_eq!(cfg["agents"][AGENT_NAME]["permissions"], deny);
         assert!(cfg.get("permission").is_none() && cfg.get("agent").is_none(), "v1 spellings are not used");
+    }
+
+    #[test]
+    fn the_engine_provider_needs_a_provider_model_and_runs_nothing_without_one() {
+        let tmp = Tmp::new();
+        let p = OpenCodeProvider::with("node", &[], &tmp.0.join("w"), "");
+        assert_eq!(p.readiness().unwrap_err(), NO_MODEL);
+        let limits = Limits { input_bytes: 10_000, output_bytes: 100_000, timeout: Duration::from_secs(10) };
+        let e = p.run("hola", &AtomicBool::new(false), &limits).unwrap_err();
+        assert_eq!((e.code, e.message.as_str()), ("provider", NO_MODEL));
+        assert!(!tmp.0.join("w").exists(), "nothing is prepared without a model");
+        assert!(p.with_model("kimi-k2").is_none(), "no provider prefix");
+        assert!(p.with_model("--model").is_none() && p.with_model("a/b c").is_none());
+        let chosen = p.with_model("opencode-go/kimi-k2").expect("a provider/model");
+        assert_eq!((chosen.name(), chosen.model()), ("opencode", "opencode-go/kimi-k2".to_owned()));
+        assert_eq!(p.model(), "", "the base provider is unchanged");
+        let missing = OpenCodeProvider::with(&tmp.0.join("nope").join("opencode.exe").to_string_lossy(), &[], &tmp.0.join("w"), "opencode/x");
+        assert_eq!(missing.readiness().unwrap_err(), NO_EXECUTABLE);
+    }
+
+    #[test]
+    fn the_executable_probe_only_looks_for_files() {
+        let tmp = Tmp::new();
+        assert!(!executable_on(&[tmp.0.clone()]));
+        std::fs::write(tmp.0.join(crate::platform_paths::exe("opencode")), "x").unwrap();
+        assert!(executable_on(&[tmp.0.join("missing"), tmp.0.clone()]));
     }
 
     #[test]

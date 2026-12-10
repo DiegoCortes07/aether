@@ -17,7 +17,7 @@ fn cap(engine: &'static str, supported: bool, ready: Option<bool>, reason: Optio
 #[test]
 fn the_list_and_its_order_come_from_the_assistant_table() {
     let p = Picker::default();
-    assert_eq!(labels(&p), ["auto", "claude", "openai", "deepseek", "agy"]);
+    assert_eq!(labels(&p), ["auto", "claude", "openai", "deepseek", "agy", "opencode"]);
 }
 
 #[test]
@@ -70,10 +70,10 @@ fn the_cursor_moves_and_clamps_at_both_ends() {
     for _ in 0..10 {
         p.step(Dir::Down);
     }
-    assert_eq!(p.cursor, 4);
+    assert_eq!(p.cursor, 5);
     p.step(Dir::Up);
-    assert_eq!(p.cursor, 3);
-    assert!(text(&p, 3).starts_with("❯ ") && text(&p, 0).starts_with("  "));
+    assert_eq!(p.cursor, 4);
+    assert!(text(&p, 4).starts_with("❯ ") && text(&p, 0).starts_with("  "));
 }
 
 #[test]
@@ -150,7 +150,7 @@ fn direct_api_selector_distinguishes_key_billing_from_cli_sessions() {
         cap("openai-api", true, Some(true), None),
     ]);
     let mut p = Picker::new(&caps, Some("openai-api"));
-    p.pick(6);
+    p.pick(7);
     for (w, h) in [(80, 24), (139, 40), (180, 50)] {
         let (rows, _, area) = drawn(w, h, &p);
         assert_only_inside(&rows, area);
@@ -189,14 +189,15 @@ fn at_80x24_every_engine_and_the_selection_copy_are_visible() {
 }
 
 #[test]
-fn at_40x12_the_rows_and_the_whole_selection_copy_are_visible() {
-    let (rows, _, area) = drawn(40, 12, &Picker::default());
+fn at_40x13_the_rows_and_the_whole_selection_copy_are_visible() {
+    // 40x12 fitted the five CLI rows; the sixth (`opencode`) needs one more line for the whole copy.
+    let (rows, _, area) = drawn(40, 13, &Picker::default());
     let screen = rows.join("\n");
-    for label in ["auto", "claude", "openai", "deepseek", "agy"] {
+    for label in ["auto", "claude", "openai", "deepseek", "agy", "opencode"] {
         assert!(screen.contains(label), "{screen}");
     }
     assert!(screen.contains("Selección actual: no disponible en la") && screen.contains("terminal"), "{screen}");
-    assert_eq!(area.height, 9, "five rows, two copy lines, two borders");
+    assert_eq!(area.height, 10, "six rows, two copy lines, two borders");
 }
 
 #[test]
@@ -355,6 +356,25 @@ fn auto_has_no_model_step() {
     assert!(!p.open_models("auto", None));
     assert!(!p.in_models());
     assert_eq!(p.cursor_label(), Some("auto"));
+}
+
+#[test]
+fn a_free_engine_lists_discovered_models_without_marking_a_default() {
+    use crate::assistant::discovery::{self, Found, Source};
+    let _guard = discovery::inject(Source::Api("openrouter"), vec![
+        Found { id: "nous-hermes-405b".into(), display: None, efforts: None, default_effort: None },
+        Found { id: "llama-3.3-70b".into(), display: None, efforts: None, default_effort: None },
+    ]);
+    let mut caps = capabilities(None);
+    caps.extend([cap("openrouter", true, Some(true), None)]);
+    let mut p = Picker::new(&caps, Some("openrouter"));
+    p.cursor = p.rows().iter().position(|r| r.label == "openrouter").unwrap();
+    assert!(p.open_models("openrouter", None));
+    assert_eq!(p.len(), 2);
+    for i in 0..p.len() {
+        assert!(!text(&p, i).contains("predeterminado"), "a free engine has no default row: {}", text(&p, i));
+    }
+    assert_eq!(crate::assistant::models::default_model("openrouter"), None);
 }
 
 #[test]

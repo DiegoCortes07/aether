@@ -5,17 +5,20 @@
 //! Each model also records its reasoning efforts (lowest first) and the default one (T1; S3, S4). AGY has no such field: its effort is
 //! part of the model id, so its levels are derived from the `-low|-medium|-high|-xhigh` suffixes of its ids.
 //!
-//! The arrays below are the SEED and the fallback, not the whole truth: for Claude, Codex and AGY `models_for` merges them with what
-//! the provider's own catalogue lists now (`discovery`, read without a window, cached with a TTL and never at rest), so a model the
-//! provider adds appears without editing code. DeepSeek and the direct OpenAI API have no readable catalogue without a billed key
-//! call and stay as written. The seed was last checked by hand on 2026-12-06 (docs/aether-providers.md). `verified` says the name
-//! came from a real catalogue; `source` says which (the seed's note with its date, or what discovered it). A wrong name still fails
-//! that provider's turn with the provider's own fixed error, never silently. `auto` has no models: it resolves to an engine first.
+//! The arrays below are the SEED and the fallback, not the whole truth: `models_for` merges them with what the provider's own
+//! catalogue lists now (`discovery`, read without a window, cached with a TTL and never at rest), so a model the provider adds
+//! appears without editing code. That holds for Claude, Codex and AGY, and for the direct API engines (`deepseek`, `openai-api`
+//! and the compat rows, plus the keyless `local`), whose lists come from each provider's `GET /models` (https, or loopback for
+//! `local`) and merge with their seed. The seed was last checked by hand on 2026-12-06 (docs/aether-providers.md). `verified` says
+//! the name came from a real catalogue; `source` says which (the seed's note with its date, or what discovered it). A wrong name
+//! still fails that provider's turn with the provider's own fixed error, never silently. `auto` has no models: it resolves to an
+//! engine first.
 //!
 //! The merge (`merge`): the seed's first model (the engine's default) always leads, then the other seed models the source still
 //! lists in seed order, then the source's new models in its own order. A seed model the source no longer lists is not offered but
 //! stays ACCEPTED, so a stored row keeps loading. A new model takes its efforts from the source when it says them (Codex) and
-//! otherwise the family's safe default: `low, medium, high` with no default effort for Claude and Codex, the id suffixes for AGY.
+//! otherwise the family's safe default: `low, medium, high` with no default effort for Claude, Codex and the OpenAI API, DeepSeek's
+//! `none, low, high, max` with `none` as the default, the id suffixes for AGY, none for the free-text engines.
 //!
 //! Claude's old aliases (`sonnet`, `opus`, `fable`, T3) are not listed (the picker offers the full names), but they stay ACCEPTED: a
 //! stored row that holds one keeps loading and `/model sonnet` still works (`ALIASES`).
@@ -165,22 +168,31 @@ fn seed(catalogue: Catalogue) -> &'static [Model] {
     }
 }
 
-/// The source that lists a catalogue's models today; none for DeepSeek and the direct OpenAI API.
-fn source_of(catalogue: Catalogue) -> Option<Source> {
-    match catalogue {
+/// The source that lists an engine's models today: the file/CLI catalogs for Claude, Codex and AGY (`anthropic-api` shares
+/// Claude's), and each direct API engine's own `GET /models` (`local` included).
+fn source_of(engine: &str) -> Option<Source> {
+    let row = registry::get(engine)?;
+    match row.models {
         Catalogue::Claude => Some(Source::Claude),
         Catalogue::Codex => Some(Source::Codex),
         Catalogue::Agy => Some(Source::Agy),
-        Catalogue::OpenAiApi | Catalogue::Deepseek | Catalogue::Free | Catalogue::None => None,
+        Catalogue::OpenAiApi => Some(Source::Api("openai-api")),
+        Catalogue::Deepseek => Some(Source::Api("deepseek")),
+        // `opencode` is a CLI row, not a direct API: its list comes from `opencode models`, never `api::fetch_engine`.
+        Catalogue::Free if row.id == "opencode" => Some(Source::OpenCode),
+        Catalogue::Free => Some(Source::Api(row.id)),
+        Catalogue::None => None,
     }
 }
 
-/// The efforts a model new to the seed gets when its source says none: Claude and Codex `low, medium, high` (and no default, so no
-/// `--effort` is passed); AGY none, its levels come from its ids.
-fn safe_efforts(catalogue: Catalogue) -> &'static [&'static str] {
+/// The efforts and default a model new to the seed gets when its source says none: Claude, Codex and the OpenAI API
+/// `low, medium, high` (and no default, so no `--effort` is passed); DeepSeek its own levels with thinking off; AGY and the
+/// free-text engines none.
+fn safe_efforts(catalogue: Catalogue) -> (&'static [&'static str], Option<&'static str>) {
     match catalogue {
-        Catalogue::Claude | Catalogue::Codex => LOW_TO_HIGH,
-        _ => &[],
+        Catalogue::Claude | Catalogue::Codex | Catalogue::OpenAiApi => (LOW_TO_HIGH, None),
+        Catalogue::Deepseek => (DEEPSEEK_EFFORTS, Some("none")),
+        _ => (&[], None),
     }
 }
 
@@ -191,7 +203,7 @@ fn stated(f: &Found) -> Option<(&'static [&'static str], Option<&'static str>)> 
 }
 
 /// `seed` merged with what the source lists (see the module doc). Pure: the caller owns caching.
-fn merge(seed: &'static [Model], listed: &[Found], label: &'static str, safe: &'static [&'static str]) -> Vec<Model> {
+fn merge(seed: &'static [Model], listed: &[Found], label: &'static str, safe: &'static [&'static str], safe_default: Option<&'static str>) -> Vec<Model> {
     let mut out: Vec<Model> = Vec::with_capacity(seed.len() + listed.len());
     for (i, m) in seed.iter().enumerate() {
         let found = listed.iter().find(|f| f.id == m.name);
@@ -203,7 +215,7 @@ fn merge(seed: &'static [Model], listed: &[Found], label: &'static str, safe: &'
         out.push(Model { name: m.name, display, verified: m.verified, source: m.source, efforts, default_effort });
     }
     for f in listed.iter().filter(|f| !seed.iter().any(|m| m.name == f.id)) {
-        let (efforts, default_effort) = stated(f).unwrap_or((safe, None));
+        let (efforts, default_effort) = stated(f).unwrap_or((safe, safe_default));
         let display = f.display.clone().unwrap_or_else(|| discovery::display_from_id(&f.id));
         out.push(Model { name: discovery::intern(&f.id), display: discovery::intern(&display), verified: true, source: label, efforts, default_effort });
     }
@@ -216,17 +228,19 @@ fn merge(seed: &'static [Model], listed: &[Found], label: &'static str, safe: &'
 type Built = Vec<(Arc<[Found]>, &'static [Model])>;
 const KEPT_PER_CATALOGUE: usize = 32;
 
-fn listed(catalogue: Catalogue) -> &'static [Model] {
+fn listed(engine: &str) -> &'static [Model] {
+    let catalogue = catalogue(engine);
     let seed = seed(catalogue);
-    let Some(source) = source_of(catalogue) else { return seed };
+    let Some(source) = source_of(engine) else { return seed };
     let Some(found) = discovery::current(source) else { return seed };
-    static BUILT: OnceLock<Mutex<HashMap<Catalogue, Built>>> = OnceLock::new();
+    static BUILT: OnceLock<Mutex<HashMap<Source, Built>>> = OnceLock::new();
     let mut built = BUILT.get_or_init(Default::default).lock().unwrap();
-    let entries = built.entry(catalogue).or_default();
+    let entries = built.entry(source).or_default();
     if let Some((_, table)) = entries.iter().find(|(f, _)| Arc::ptr_eq(f, &found)) {
         return table;
     }
-    let table: &'static [Model] = Box::leak(merge(seed, &found, source.label(), safe_efforts(catalogue)).into_boxed_slice());
+    let (safe, safe_default) = safe_efforts(catalogue);
+    let table: &'static [Model] = Box::leak(merge(seed, &found, source.label(), safe, safe_default).into_boxed_slice());
     if entries.len() >= KEPT_PER_CATALOGUE {
         entries.remove(0);
     }
@@ -236,7 +250,7 @@ fn listed(catalogue: Catalogue) -> &'static [Model] {
 
 /// The models of `engine` as the picker lists them, the default first. Empty for `auto` and for anything unknown.
 pub fn models_for(engine: &str) -> &'static [Model] {
-    listed(catalogue(engine))
+    listed(engine)
 }
 
 /// Every model `engine` accepts: the listed ones, then the seed ones the source no longer lists (kept so stored rows still load).
@@ -252,6 +266,8 @@ pub fn names(engine: &str) -> Vec<&'static str> {
 
 /// The model the engine uses when none was chosen.
 pub fn default_model(engine: &str) -> Option<&'static str> {
+    // A free-text engine (`local`, the compat rows) has no model AETHER picks for it: discovery only fills the picker.
+    if is_free(engine) { return None; }
     models_for(engine).first().map(|m| m.name)
 }
 
@@ -297,6 +313,8 @@ pub fn find(engine: &str, typed: &str) -> Option<&'static str> {
 
 /// Whether `model` is spelled exactly as one of `engine`'s models or aliases (what a stored value must be).
 pub fn is_valid(engine: &str, model: &str) -> bool {
+    // OpenCode is free-text but always `provider/model`: an id without a slash cannot name a model it can run.
+    if engine == "opencode" { return super::valid_model(model) && model.contains('/'); }
     if is_free(engine) { return super::valid_model(model); }
     accepted(engine).any(|name| name == model)
 }

@@ -5,8 +5,8 @@ use crate::assistant::usage::Usage;
 use crate::assistant::{models, pricing};
 use crate::persistence::EngineSettings;
 
-const IDS: [&str; 13] = ["auto", "claude", "openai", "deepseek", "agy", "anthropic-api", "openai-api", "local", "openrouter", "groq", "kimi", "zai", "gemini"];
-const UNKNOWN: [&str; 7] = ["", "codex", "opencode", "AUTO", "Claude", "anthropic", "x"];
+const IDS: [&str; 14] = ["auto", "claude", "openai", "deepseek", "agy", "opencode", "anthropic-api", "openai-api", "local", "openrouter", "groq", "kimi", "zai", "gemini"];
+const UNKNOWN: [&str; 7] = ["", "codex", "OpenCode", "AUTO", "Claude", "anthropic", "x"];
 
 fn names(engine: &str) -> Vec<&'static str> {
     models::models_for(engine).iter().map(|m| m.name).collect()
@@ -131,7 +131,7 @@ fn the_setup_list_the_key_variables_and_the_saved_choice_are_what_they_were() {
 fn the_setup_guidance_names_every_engine_and_key_variable_in_order() {
     let fixture = crate::setup::tests::Fx::new();
     let text = crate::setup::guidance(&fixture.env());
-    assert!(text.contains("/provider <motor>  (auto, claude, openai, deepseek, agy, anthropic-api, openai-api, local, openrouter, groq, kimi, zai, gemini); luego /model y /effort."), "{text}");
+    assert!(text.contains("/provider <motor>  (auto, claude, openai, deepseek, agy, opencode, anthropic-api, openai-api, local, openrouter, groq, kimi, zai, gemini); luego /model y /effort."), "{text}");
     assert!(text.contains("o la variable DEEPSEEK_API_KEY / ANTHROPIC_API_KEY / OPENAI_API_KEY / OPENROUTER_API_KEY / GROQ_API_KEY / MOONSHOT_API_KEY / ZAI_API_KEY / GEMINI_API_KEY.\n"), "{text}");
     // The engines' states follow, in the same order, after the list.
     let mut at = text.find("luego /model y /effort.").unwrap();

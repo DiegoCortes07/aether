@@ -73,11 +73,12 @@ impl Backend {
                 None => meter(provider),
             });
         }
-        // The Claude Code and Codex CLI engines (T4). Unit tests never wire them: a test must not find a real CLI.
+        // The Claude Code, Codex and OpenCode CLI engines (T4). Unit tests never wire them: a test must not find a real CLI.
         #[cfg(not(test))]
         {
             assistant.set_claude(meter(Arc::new(crate::assistant_claude::ClaudeProvider::detect())));
             assistant.set_openai(meter(Arc::new(crate::assistant_codex::OpenAiProvider::detect())));
+            assistant.set_opencode(meter(Arc::new(crate::assistant_opencode::OpenCodeProvider::for_engine())));
         }
         let jarvis = jarvis::Jarvis::new(assistant.clone(), callbacks.note);
         let _ = input.jarvis_slot.set(jarvis.clone());
