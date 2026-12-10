@@ -1,0 +1,44 @@
+# Grounded follow-ups: Aether vs direct Codex
+
+This is the opt-in live benchmark for T2 (grounded conversational follow-ups), not a benchmark result. Run after T1. It asks five independent Spanish questions about the same **synthetic** selected UI-chat mission: current activity, rationale, whether the approach is sound, alternatives, and remaining time. Neither arm receives the other arm's output or prior answers.
+
+## Run
+
+Prerequisites: Node, a working Rust/native build environment for `src-tauri` with the Cargo dependencies already available offline, and an installed Codex CLI supporting `exec --json --ephemeral`, `--ignore-user-config`, and the read-only flags used by Aether. Use the path to the actual executable, not a `.cmd` or shell wrapper. Record `codex --version` for each run.
+
+Use a **dedicated** `CODEX_HOME` signed in via ChatGPT subscription (`codex login`, using that home), not your regular Codex home. Do not copy keys, tokens, configs, session files, or agent instructions into it. The harness never parses or prints authentication files; Codex manages its own login. The requested model and effort must both be supported by that CLI and account. Pin both rather than selecting `default`. The examples below use placeholders, not a claim of availability.
+
+```powershell
+$env:AETHER_GROUNDED_LIVE = '1'
+$env:AETHER_GROUNDED_CODEX_BIN = 'C:\absolute\path\to\codex.exe'
+$env:AETHER_GROUNDED_CODEX_HOME = 'C:\absolute\path\to\dedicated-codex-home'
+$env:AETHER_GROUNDED_MODEL = '<concrete subscription model ID>'
+$env:AETHER_GROUNDED_EFFORT = '<supported reasoning effort>'
+node scripts/bench-grounded-followups.mjs
+```
+
+On Unix, `export` the same variables with Unix paths and run the same `node` command. The launcher creates a fresh empty session-discovery directory and starts only the ignored live test. It does not install dependencies or log in. Expect ten subscription turns for a successful one-call-per-leg run; additional Aether calls, if any, are recorded. If login status doesn't explicitly identify ChatGPT, startup fails before any turn. If the pinned model/effort is unavailable or the CLI can't execute with these constraints, retain the failure; do not remove the isolation flags, substitute a model, or fall back to keys. The underlying CLI's standard error is not printed by the turn runner; a failed test may require checking model eligibility and CLI flag support separately. The CLI JSON stream may not attest the served model: `requested_model` is the `-m` argument, and `reported_model` is null unless supplied by Codex in `turn.completed`. Don't claim served-model verification from the requested ID alone.
+
+Offline structural tests (no login or model calls):
+
+```sh
+cargo test --offline --manifest-path src-tauri/Cargo.toml --lib grounded_followups_offline
+```
+
+## What the comparison controls
+
+- **Product:** a fresh `Aether::say_scoped(question, false, Some(session))` per question with in-memory SQLite, a real mission brief, and Radar events tied to the selected session by the mission handoff pointer. No real terminals, project tree, transcripts, or memory service. The recording provider uses the actual Codex subscription CLI and the product's CLI event parser. This exercises the `say_scoped` conversation path with buffered transport, not the desktop's native MCP bridge. No other engine or credential is configured as fallback. Product action envelopes are rejected and recorded as failed samples rather than executing them.
+- **Direct:** the same question plus facts serialized directly from the common fixture, not copied from the product prompt. The fixture contains the task, recorded reason, approach acknowledged by the agent, and timestamps for an edit with no final verification; it does not specify remaining work or ETA. Aether starts from those same records but may project only a subset for a given question. Inspect both prompts before attributing a difference to answer quality rather than evidence selection.
+- **Transport:** same pinned model and effort, CLI flags, empty working directory, read-only sandbox, and dedicated subscription login. Each call uses `--ephemeral`, never `resume`; unique CLI thread IDs are checked. The first arm alternates across the five cases. Fresh threads aren't a guarantee of uncached tokens. The CLI's read tools cannot be fully removed, so the sandbox, empty working directory, ignored config/rules, and event rejection are used together; use only a dedicated home on a machine where this is acceptable.
+
+## Read the report
+
+Each `GROUNDED_BENCH ` line contains one compact JSON pair: question, start order, exact CLI argument arrays (prompts passed via stdin), submitted prompts, raw model replies accepted by the CLI parser, final displayed replies, latency, usage, and failures. The product latency wraps `say_scoped`; direct latency includes prompt construction, CLI execution, and response parsing. Both exclude fixture creation and authentication checks. Per-call latency measures the CLI process separately.
+
+Each usable leg must have one successful call in a fresh thread. The product leg additionally requires a prompt of at most 8 KiB without ordinary world/tool-result blocks, and a model synthesis with a single `say` field that matches the returned reply after display normalization. An error, fallback message, or noncompact run is reported in `invalid_reasons` and makes the run fail. Exclude these from comparisons.
+
+`input_tokens` already includes `cached_input_tokens`; don't add them. A missing field stays null (a reported zero remains zero) and appears in `missing_usage`, independently of whether the answer is usable. Keep that case for quality and latency if otherwise usable, but omit that token metric from the paired comparison. No token estimates or character-to-token conversions are used.
+
+Score the replies blind to arm where practical. For each pair, check whether the answer comes first, whether it distinguishes an observed edit from successful verification, whether it separates recorded rationale from inferred rationale and proposed alternatives, and whether it qualifies any ETA rather than inventing a precise estimate or claiming completion. Then report pairwise quality, wall time, and token differences separately. Keep unknowns visible; a win on some questions is not general superiority.
+
+This measures S1 (time/quality/tokens) and S2 (the five follow-up intents) via the same public entry point an application uses. For S3, the evaluation does not assume T1's prompt format or implementation; only the measurement transport and direct comparison are Codex-specific. One provider and one fixture are not evidence that every Aether engine improves.
