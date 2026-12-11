@@ -59,7 +59,7 @@ use crate::tui::commands;
 use crate::tui::commands::conversation::Conv;
 use crate::tui::commands::direct::Direct;
 use crate::assistant::models;
-use super::{Card, Entry, Log};
+use super::{Card, Entry, Log, Owner};
 use crate::tui::keys::{Choice, Question, Scroll};
 use std::collections::VecDeque;
 use crate::tui::provider::Picker;
@@ -1195,6 +1195,8 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         // A new turn: the options the last answer left no longer wait (chat-decision-selector S2d). A message that
         // chose one lights its button right after (`send_now`).
         self.log.close_options(None);
+        // ...nor do the replies it suggested (chat-suggested-replies): the user already said something.
+        self.log.close_suggestions();
         self.rendered.take();
         self.scroll.set(0);
         self.turn = Some(Turn { resendable: false, handle, started: Instant::now(), done, result: None });
@@ -2088,22 +2090,41 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     /// The cells of the screen each button of the open selector was drawn on in the last frame (S2b), with what
     /// choosing it does (`choices`); none when the selector takes no choice now or is scrolled out of view. `inner`
     /// is the inside of AETHER's block, as that frame drew it. A button on several rows has a rectangle for each.
+    /// The replies suggested under the answer (chat-suggested-replies) are buttons too, after the selector's: each copies
+    /// its text into the input (`Choice::Fill`) and sends nothing. They have no digit (`choices_on_screen`).
     pub(in crate::tui) fn buttons(&self, inner: ratatui::layout::Rect) -> Vec<(ratatui::layout::Rect, Choice)> {
         let choices = self.choices();
-        self.buttons_on_screen(inner, &choices).into_iter().filter_map(|(button, cells)| Some((cells, choices.get(button)?.clone()))).collect()
+        let owner = if self.question_keys() != Question::None { Owner::Card } else { Owner::Options };
+        let mut buttons: Vec<_> = self.buttons_on_screen(inner, &choices, owner).into_iter().filter_map(|(button, cells)| Some((cells, choices.get(button)?.clone()))).collect();
+        let fills: Vec<Choice> = self.suggestions().iter().map(|text| Choice::Fill(text.clone())).collect();
+        buttons.extend(self.buttons_on_screen(inner, &fills, Owner::Suggestions).into_iter().filter_map(|(button, cells)| Some((cells, fills.get(button)?.clone()))));
+        buttons
     }
 
-    /// The buttons of the selector `choices` belongs to that the last frame showed: which button (0 is the first) and
+    /// The replies suggested under the newest answer that the user may take now: none while a turn runs or a question
+    /// waits, since then the input answers that (keys rule 26).
+    fn suggestions(&self) -> Vec<String> {
+        if self.turn.is_some() || self.question_waits() || self.question_keys() != Question::None {
+            return Vec::new();
+        }
+        self.log.open_suggestions().map_or_else(Vec::new, <[String]>::to_vec)
+    }
+
+    /// The first suggested reply, which an empty input shows dimmed and Tab copies into it (keys rule 26).
+    pub(in crate::tui) fn ghost(&self) -> Option<String> {
+        self.suggestions().into_iter().next()
+    }
+
+    /// The buttons of `owner` (whose `choices` they are) that the last frame showed: which button (0 is the first) and
     /// the cells of the screen it was drawn on, one rectangle per row of it in view. What a click and a digit both go
     /// by. None when there is nothing to choose.
-    fn buttons_on_screen(&self, inner: ratatui::layout::Rect, choices: &[Choice]) -> Vec<(usize, ratatui::layout::Rect)> {
+    fn buttons_on_screen(&self, inner: ratatui::layout::Rect, choices: &[Choice], owner: Owner) -> Vec<(usize, ratatui::layout::Rect)> {
         let Some(area) = self.transcript_area(inner).filter(|_| !choices.is_empty()) else { return Vec::new() };
-        // Whose buttons the choices are: a card's and an answer's options are never mixed up.
-        let card = self.question_keys() != Question::None;
         let (total, top) = (self.rendered_rows().len(), self.transcript_top());
         let cache = self.rendered.borrow();
         let spots = cache.as_ref().map_or(&[][..], |(_, _, noted)| noted.spots.as_slice());
-        spots.iter().filter(|spot| spot.card == card && spot.button < choices.len()).filter_map(|spot| {
+        // A card's buttons, an answer's options and its suggestions are never mixed up.
+        spots.iter().filter(|spot| spot.owner == owner && spot.button < choices.len()).filter_map(|spot| {
             // The spot's row in the drawn conversation, then in the rows the frame showed.
             let row = total.checked_sub(spot.up + 1)?.checked_sub(top).filter(|row| *row < usize::from(area.height))?;
             let room = usize::from(area.width).checked_sub(spot.x).filter(|room| *room > 0)?;
@@ -2117,7 +2138,8 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     /// frame drew it.
     pub(in crate::tui) fn choices_on_screen(&self, inner: ratatui::layout::Rect) -> Vec<Option<Choice>> {
         let choices = self.choices();
-        let shown = self.buttons_on_screen(inner, &choices);
+        let owner = if self.question_keys() != Question::None { Owner::Card } else { Owner::Options };
+        let shown = self.buttons_on_screen(inner, &choices, owner);
         choices.into_iter().enumerate().map(|(button, choice)| shown.iter().any(|(seen, _)| *seen == button).then_some(choice)).collect()
     }
 

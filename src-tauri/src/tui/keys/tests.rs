@@ -2957,6 +2957,48 @@ fn y_and_n_answer_an_open_question_from_the_radar_too_and_keep_their_other_meani
     assert_ne!(s.handle(ch('y')), Action::Submit("sí".into()));
 }
 
+// ---------- chat-suggested-replies: the suggested reply in the input (rule 26) ----------
+
+#[test]
+fn tab_on_an_empty_input_copies_the_suggested_reply_and_never_sends_it() {
+    let mut s = typing();
+    s.ghost = Some("Agrega pruebas para ese caso".into());
+    assert_eq!(s.handle(key(K::Tab)), Action::Redraw);
+    assert_eq!((s.input.as_str(), s.cursor, s.focus), ("Agrega pruebas para ese caso", "Agrega pruebas para ese caso".len(), Focus::Input));
+    // It is a draft: the user edits it, and only their own Enter sends what the input then holds.
+    assert_eq!(s.handle(ch('!')), Action::Redraw);
+    assert_eq!(s.handle(key(K::Enter)), Action::Submit("Agrega pruebas para ese caso!".into()));
+}
+
+#[test]
+fn tab_without_a_suggestion_or_with_text_typed_is_what_it_was() {
+    // No suggestion: nothing happens, as before.
+    let mut s = typing();
+    assert_eq!(s.handle(key(K::Tab)), Action::None);
+    assert!(s.input.is_empty());
+    // Something typed: the draft is the user's, never replaced or extended by the suggestion.
+    let mut s = typing();
+    s.ghost = Some("sugerencia".into());
+    s.handle(ch('h'));
+    assert_eq!(s.handle(key(K::Tab)), Action::None);
+    assert_eq!(s.input, "h");
+    // Command mode keeps its own keys.
+    let mut s = typing();
+    s.ghost = Some("sugerencia".into());
+    s.command_mode = true;
+    s.handle(key(K::Tab));
+    assert!(!s.input.contains("sugerencia"), "{:?}", s.input);
+}
+
+#[test]
+fn a_fill_button_chosen_by_digit_only_fills_the_input() {
+    // The panel gives suggestions no digit, but a `Choice::Fill` never sends however it is reached.
+    let mut s = typing();
+    s.choices = vec![Some(Choice::Fill("Explícalo".into()))];
+    assert_eq!(s.handle(ch('1')), Action::Redraw);
+    assert_eq!(s.input, "Explícalo");
+}
+
 // ---------- chat-decision-selector S2a: the digits of the chat's open selector (rule 25) ----------
 
 /// The buttons of an ordinary card: «Sí», «No», «Otra respuesta».

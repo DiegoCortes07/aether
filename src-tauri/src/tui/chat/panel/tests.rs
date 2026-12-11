@@ -3406,6 +3406,61 @@ fn an_option_of_the_models_is_chosen_by_sending_its_label_as_the_users_message()
     assert!(panel.buttons(inner).is_empty());
 }
 
+// ---------- chat-suggested-replies: in the panel ----------
+
+/// A final answer of the model that suggests `replies` the user could write next.
+fn suggest(tx: &Sender<AetherEvent>, answer: &str, replies: &[&str]) {
+    tx.send(AetherEvent::Say { text: answer.into(), is_final: true }).unwrap();
+    tx.send(AetherEvent::Suggestions { suggestions: replies.iter().map(|reply| reply.to_string()).collect() }).unwrap();
+}
+
+#[test]
+fn suggested_replies_are_buttons_that_only_fill_and_the_first_is_the_ghost() {
+    let (fake, tx, mut panel) = fixture(vec![], false);
+    suggest(&tx, "Listo, quedó hecho.", &["Agrega pruebas para ese caso", "¿Qué falta para cerrarlo?"]);
+    panel.poll();
+    assert_eq!(panel.ghost().as_deref(), Some("Agrega pruebas para ese caso"));
+    assert!(panel.choices().is_empty(), "suggestions take no digit: the digits stay the selector's");
+    let (rows, inner) = screen(120, 40, &panel);
+    let all: String = rows.iter().map(|row| text_of(row)).collect::<Vec<_>>().join("\n");
+    assert!(all.contains("↳ Agrega pruebas para ese caso") && all.contains("↳ ¿Qué falta para cerrarlo?"), "{all}");
+    let buttons = panel.buttons(inner);
+    assert_eq!(buttons.iter().map(|(_, choice)| choice.clone()).collect::<Vec<_>>(),
+        [Choice::Fill("Agrega pruebas para ese caso".into()), Choice::Fill("¿Qué falta para cerrarlo?".into())]);
+    // Each button is on the row that shows its text.
+    for (cells, choice) in &buttons {
+        let Choice::Fill(text) = choice else { unreachable!() };
+        let row = text_of(&rows[usize::from(cells.y - inner.y)]);
+        assert!(row.contains(text.as_str()), "{row:?} for {text:?}");
+    }
+    // Nothing of it was ever sent: only the user's own message reaches the engine.
+    assert!(said(&fake).is_empty());
+    assert_eq!(panel.log().entries().filter(|e| matches!(e, Entry::User(_))).count(), 0);
+}
+
+#[test]
+fn suggested_replies_close_when_the_user_sends_and_wait_while_a_turn_runs() {
+    let (fake, tx, mut panel) = fixture(vec![], false);
+    suggest(&tx, "Hecho.", &["Ahora el siguiente"]);
+    panel.poll();
+    assert_eq!(panel.ghost().as_deref(), Some("Ahora el siguiente"));
+    // The user writes something else: the suggestion goes, and only that message is sent.
+    assert_eq!(panel.submit("otra cosa"), Submit::Sent);
+    assert_eq!(panel.ghost(), None);
+    let (_, inner) = screen(120, 40, &panel);
+    assert!(panel.buttons(inner).is_empty());
+    wait_until(&mut panel, || said(&fake).len() == 1);
+    assert_eq!(said(&fake), ["otra cosa"]);
+    // Suggestions that arrive while a turn still runs wait until it ends.
+    suggest(&tx, "Más.", &["Sigue"]);
+    panel.poll();
+    assert_eq!(panel.ghost(), None, "a turn runs: the input is not offered anything");
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    assert_eq!(panel.ghost().as_deref(), Some("Sigue"));
+    assert_eq!(said(&fake), ["otra cosa"], "still nothing sent on its own");
+}
+
 #[test]
 fn options_close_when_the_user_says_something_else_when_a_turn_starts_and_on_clear() {
     // S2d. Something else: closed, none lit.

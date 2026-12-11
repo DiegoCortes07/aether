@@ -180,6 +180,13 @@
 //!    button on screen keeps rule 9 (the detail windows), which `1`, `2` and `3` get back once the selector closes.
 //!    Ctrl+digit is still the jump of rule 17, and rule 18's `y` and `n` are what they were.
 //!
+//! 26. The suggested reply (chat-suggested-replies): while the chat shows replies the model suggests the user could
+//!    write next, the loop sets `State::ghost` to the first one. In input focus with an EMPTY input, not in command
+//!    mode and with no command preview, the input bar shows it dimmed where the placeholder was, and Tab copies it
+//!    into the input (`fill`, like `/prompt`): it is a draft, one undo step, and only the user's own Enter sends it.
+//!    Nothing is ever sent by Tab or by the suggestion itself. With anything typed, Tab is what it was. A click on a
+//!    suggestion under the answer (`Choice::Fill`) copies that one the same way; suggestions have no digit.
+//!
 //! Alt/Ctrl combinations other than the actions above do nothing and never insert text. One exception is
 //! Ctrl+Alt on a character: Windows reports AltGr (needed for `@` on Spanish layouts) that way, so
 //! in input focus it types the character. Ctrl+V in the input or the secret entry is `PasteClipboard`
@@ -232,6 +239,9 @@ pub(crate) enum Choice {
     Send(String),
     /// Only gives the input the focus, for the user to type: «Otra respuesta».
     Focus,
+    /// Copies this text into the input as a draft (rule 26): a reply the model suggests the user could write next.
+    /// Nothing is sent; the user edits it or sends it with Enter.
+    Fill(String),
 }
 
 /// A window of the detail panel (detail windows, S1, S2): the four numbered ones and the «Sesión» sheet behind the header.
@@ -351,6 +361,8 @@ pub(crate) enum Action {
     CancelTurn,
     /// Enter in plain input: the typed text (the input is cleared, focus stays in the input).
     Submit(String),
+    /// A click on a suggested reply (rule 26): the loop copies the text into the input (`State::fill`); nothing is sent.
+    Fill(String),
     /// Enter in command mode, or on a plain line starting with `/`: the command text without its prefix.
     Command(String),
     /// `/key deepseek` (T10b): the input bar now takes a secret. Carries nothing: the text is in `State::secret`.
@@ -546,6 +558,9 @@ pub(crate) struct State {
     pub(crate) burst_break: bool,
     /// Messages waiting in the chat's queue (rule 19); the loop sets it before every key.
     pub(crate) queued: usize,
+    /// The reply the chat suggests the user could write next (rule 26), shown dimmed in an empty input and copied into
+    /// it by Tab; `None` when there is none. The loop sets it before every key.
+    pub(crate) ghost: Option<String>,
     /// The chat search (rule 22): its query, while it is open.
     find: Option<String>,
     /// Everything an `@` word may complete to (rule 23); the loop refreshes it while one is typed.
@@ -794,9 +809,13 @@ impl State {
             return None;
         }
         let button = c.to_digit(10).and_then(|digit| (digit as usize).checked_sub(1))?;
-        let action = match self.choices.get(button)?.as_ref()? {
-            Choice::Send(text) => Action::Submit(text.clone()),
+        let action = match self.choices.get(button)?.clone()? {
+            Choice::Send(text) => Action::Submit(text),
             Choice::Focus => Action::FocusInput,
+            Choice::Fill(text) => {
+                self.fill(&text);
+                Action::Redraw
+            }
         };
         self.history_at = None;
         self.history_draft = None;
@@ -810,11 +829,15 @@ impl State {
     fn radar_choice(&mut self, code: KeyCode) -> Option<Action> {
         let KeyCode::Char(c) = code else { return None };
         let button = c.to_digit(10).and_then(|digit| (digit as usize).checked_sub(1))?;
-        Some(match self.choices.get(button)?.as_ref()? {
-            Choice::Send(text) => Action::Submit(text.clone()),
+        Some(match self.choices.get(button)?.clone()? {
+            Choice::Send(text) => Action::Submit(text),
             Choice::Focus => {
                 self.focus = Focus::Input;
                 Action::FocusInput
+            }
+            Choice::Fill(text) => {
+                self.fill(&text);
+                Action::Redraw
             }
         })
     }
@@ -1739,6 +1762,14 @@ impl State {
             }
         }
         match key.code {
+            // Tab on an empty input copies the suggested reply into it (rule 26): a draft, never sent.
+            KeyCode::Tab if self.input.is_empty() && !self.command_mode => match self.ghost.clone() {
+                Some(text) => {
+                    self.fill(&text);
+                    Action::Redraw
+                }
+                None => Action::None,
+            },
             KeyCode::Esc => {
                 // A plain draft is kept for the next time; a half-typed command is dropped.
                 self.end_command_mode();

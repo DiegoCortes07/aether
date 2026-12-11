@@ -1103,6 +1103,87 @@ fn a_closed_card_keeps_the_button_it_was_answered_with_lit_and_draws_none_when_i
     assert!(!plain(&rows(&log, 100, 40))[6..].join("\n").contains('●'), "an answer that left it open lights nothing once it closes");
 }
 
+// ---------- chat-suggested-replies: what the user could write next ----------
+
+fn suggestions(texts: &[&str]) -> AetherEvent {
+    AetherEvent::Suggestions { suggestions: texts.iter().map(|text| text.to_string()).collect() }
+}
+
+#[test]
+fn suggested_replies_are_rows_under_the_answer_each_a_target_of_its_own() {
+    let mut log = Log::default();
+    log.apply(&say("Listo, quedó hecho.", true));
+    let before = plain(&rows(&log, 100, 20));
+    assert!(log.apply(&suggestions(&["Agrega pruebas para ese caso", "¿Qué falta para cerrarlo?"])));
+    let (lines, spots) = drawn(&log, 100);
+    let text = plain(&lines);
+    assert_eq!(text.len(), 3, "the answer and one row each, with no blank row between them: {text:?}");
+    assert_eq!(text[0], before[0], "the answer is drawn as it always was");
+    assert_eq!((text[1].trim_end(), text[2].trim_end()), ("   ↳ Agrega pruebas para ese caso", "   ↳ ¿Qué falta para cerrarlo?"));
+    assert_eq!(log.open_suggestions().map(<[String]>::to_vec), Some(vec!["Agrega pruebas para ese caso".to_owned(), "¿Qué falta para cerrarlo?".to_owned()]));
+    // Each row is a spot of its own, owned by the suggestions: never read as an option or a card's answer.
+    assert_eq!(spots.len(), 2, "{spots:?}");
+    assert!(spots.iter().all(|spot| spot.owner == Owner::Suggestions && spot.x == 3), "{spots:?}");
+    assert_eq!((spots[0].button, spots[0].up, spots[1].button, spots[1].up), (0, 1, 1, 0));
+    assert_eq!(spots[0].width, "↳ Agrega pruebas para ese caso".chars().count());
+}
+
+#[test]
+fn suggested_replies_follow_the_options_and_are_cleaned_like_every_text_of_the_log() {
+    let mut log = Log::default();
+    log.apply(&say("¿A o B?", true));
+    log.apply(&options(&["A", "B"]));
+    assert!(!log.apply(&suggestions(&["", "sí", "dale"])), "nothing to suggest changes nothing");
+    log.apply(&suggestions(&["\u{1b}[31mrojo\u{1b}[0m\ny\tverde", &"palabra ".repeat(30)]));
+    let labels = log.open_suggestions().unwrap().to_vec();
+    assert_eq!(labels[0], "rojo y verde");
+    assert!(labels[1].chars().count() <= crate::aether::protocol::SUGGESTION_CHARS && labels[1].ends_with('…'), "{:?}", labels[1]);
+    let (lines, spots) = drawn(&log, 60);
+    let text = plain(&lines);
+    assert!(text.iter().all(|row| row.chars().count() <= 60 && !row.chars().any(char::is_control)), "{text:?}");
+    assert!(text.iter().any(|row| row.contains("─●─  1  A")) && text.iter().any(|row| row.contains("↳ rojo y verde")), "{text:?}");
+    assert_eq!(spots.iter().filter(|spot| spot.owner == Owner::Options).count(), 2, "the options keep their own buttons");
+    assert_eq!(spots.iter().filter(|spot| spot.owner == Owner::Suggestions).count(), 2);
+}
+
+#[test]
+fn only_the_newest_suggestions_are_open_and_a_card_or_closing_them_leaves_no_trace() {
+    let mut log = Log::default();
+    log.apply(&say("uno", true));
+    log.apply(&suggestions(&["primera"]));
+    log.apply(&say("dos", true));
+    log.apply(&suggestions(&["segunda"]));
+    assert_eq!(log.open_suggestions().map(<[String]>::to_vec), Some(vec!["segunda".to_owned()]));
+    let text = plain(&rows(&log, 80, 40)).join("\n");
+    assert!(!text.contains("primera") && text.contains("↳ segunda"), "{text}");
+    // A question of Radar's closes them: the input answers the card now.
+    log.apply(&confirm(&[]));
+    assert_eq!(log.open_suggestions(), None);
+    let (lines, spots) = drawn(&log, 80);
+    assert!(!plain(&lines).join("\n").contains("segunda") && spots.iter().all(|spot| spot.owner != Owner::Suggestions));
+    // Closed ones leave the answer and what follows exactly as without them.
+    let mut alone = Log::default();
+    alone.apply(&say("tres", true));
+    alone.push(Entry::User("otra cosa".into()));
+    let mut closed = Log::default();
+    closed.apply(&say("tres", true));
+    closed.apply(&suggestions(&["cuarta"]));
+    assert!(closed.close_suggestions() && !closed.close_suggestions(), "closed once");
+    closed.push(Entry::User("otra cosa".into()));
+    assert_eq!(plain(&rows(&closed, 80, 20)), plain(&rows(&alone, 80, 20)));
+}
+
+#[test]
+fn suggestions_that_arrive_while_a_card_waits_are_never_open() {
+    let mut log = Log::default();
+    log.apply(&confirm(&[]));
+    log.set_card(Card::Keys);
+    log.apply(&say("mientras tanto", true));
+    log.apply(&suggestions(&["algo"]));
+    assert_eq!(log.open_suggestions(), None);
+    assert!(drawn(&log, 100).1.iter().all(|spot| spot.owner == Owner::Card));
+}
+
 #[test]
 fn the_options_of_an_answer_are_a_selector_that_hugs_it() {
     // S1b: the question stays in the answer; its options are numbered buttons right under it.
@@ -1186,7 +1267,7 @@ fn options_that_arrive_while_a_card_is_open_are_never_an_open_selector() {
         assert!(log.apply(&options(&["A", "B"])), "they are still shown, as what the answer offered");
         assert_eq!((picks(&log), log.open_options()), (vec![Pick::Closed], None), "{card:?}");
         let (lines, spots) = drawn(&log, 100);
-        assert!(spots.iter().all(|spot| spot.card) && spots.len() == if card == Card::Keys { 3 } else { 0 }, "{card:?}: only the card's buttons take a click: {spots:?}");
+        assert!(spots.iter().all(|spot| spot.owner == super::Owner::Card) && spots.len() == if card == Card::Keys { 3 } else { 0 }, "{card:?}: only the card's buttons take a click: {spots:?}");
         assert!(style_of(&lines, "A").fg == Some(MUTED) && style_of(&lines, "B").fg == Some(MUTED), "{card:?}: dim");
         // Once the card is closed they stay closed: an answer to the card never reopens them.
         log.set_card(Card::Closed);
