@@ -224,6 +224,45 @@ fn a_scripted_model_calls_one_tool_then_answers_on_every_wire() {
 }
 
 #[test]
+fn anthropic_empty_end_turn_after_tool_result_explains_the_missing_reply() {
+    let wire = Wire::Anthropic;
+    let no_blocks = sse(json!({"type":"message_start","message":{"role":"assistant","content":[]}}))
+        + &sse(json!({"type":"message_delta","delta":{"stop_reason":"end_turn"}}))
+        + &sse(json!({"type":"message_stop"}));
+    for (final_turn, deltas) in [(no_blocks, vec![]), (says(wire, "", 2, 1), vec![]), (says(wire, " \t", 2, 1), vec![" \t"])] {
+        let r = run(wire, vec![ok(calls(wire, "", "t1", "echo", &[r#"{"msg":"hola"}"#], 1, 1)), ok(final_turn)], setup());
+        let error = r.result.as_ref().err().expect("empty turn is not a successful answer");
+        assert_eq!(error.message, "Anthropic terminó el turno sin texto. Pide un resumen de los pasos realizados antes de repetir la acción.");
+        assert_eq!(error.code, "invalid");
+        assert_eq!(r.deltas, deltas);
+        assert_eq!(r.tool_calls, [("echo".to_owned(), json!({"msg":"hola"}))]);
+        assert_eq!(r.requests.len(), 2);
+    }
+}
+
+#[test]
+fn anthropic_missing_reply_hint_requires_a_complete_end_turn() {
+    let wire = Wire::Anthropic;
+    let full = says(wire, "", 2, 1);
+    let stop = sse(json!({"type":"message_stop"}));
+    let empty = sse(json!({"type":"message_start","message":{"role":"assistant","content":[]}}));
+    let invalid = "Anthropic no devolvió una respuesta válida";
+    for (body, expected_code, message) in [
+        (full.strip_suffix(stop.as_str()).unwrap().to_owned(), "truncated", "Anthropic no completó la respuesta"),
+        (full.replace("end_turn", "stop_sequence"), "invalid", invalid),
+        (full + &stop, "invalid", invalid),
+        (empty + &sse(json!({"type":"message_delta","delta":{"stop_reason":"stop_sequence"}})) + &stop, "invalid", invalid),
+    ] {
+        let r = run(wire, vec![ok(body)], setup());
+        let error = r.result.as_ref().err().expect("the response must be rejected");
+        assert_eq!((error.code, error.message.as_str()), (expected_code, message));
+        assert!(r.deltas.is_empty());
+        assert!(r.tool_calls.is_empty());
+        assert_eq!(r.requests.len(), 1);
+    }
+}
+
+#[test]
 fn the_requests_name_the_wires_own_path_and_limits() {
     let r = run(Wire::OpenAi, vec![ok(says(Wire::OpenAi, "ok", 1, 1))], Setup { effort: Some("high"), ..setup() });
     assert_eq!(r.paths, ["/v1/chat"]);
