@@ -28,16 +28,18 @@ const NATIVE_DEPTH_NOTE: &str = "\n[The user asked how this works: the documents
 /// The prefetch data line in a native turn's words: the model has functions, so it is told to use them for what the data lacks.
 const NATIVE_DATA_LINE: &str = "[0] Before your first step Radar already read what your question names. It is data for your answer, not calls you can make: call your tools for anything it does not hold.\n";
 
-/// The two tools that change nothing: the answer's choices and the plan the user sees (S5). They exist in plan mode too.
+/// The tools that change nothing: the answer's choices, the plan the user sees (S5) and the replies the user could write
+/// next. They exist in plan mode too.
 pub(crate) const OFFER_OPTIONS: &str = "offer_options";
 pub(crate) const PROPOSE_TASKS: &str = "propose_tasks";
+pub(crate) const SUGGEST_REPLIES: &str = "suggest_replies";
 
-/// Whether `name` is an effect-free presentation tool (`offer_options` / `propose_tasks`), with or without the
-/// `mcp__aether__` server prefix. Text emitted in the same assistant turn as ONLY these tools is part of the
+/// Whether `name` is an effect-free presentation tool (`offer_options` / `propose_tasks` / `suggest_replies`), with or
+/// without the `mcp__aether__` server prefix. Text emitted in the same assistant turn as ONLY these tools is part of the
 /// user-facing answer, not an intermediate tool-search note.
 pub(crate) fn is_presentation_tool(name: &str) -> bool {
     let bare = name.strip_prefix("mcp__aether__").unwrap_or(name);
-    matches!(bare, OFFER_OPTIONS | PROPOSE_TASKS)
+    matches!(bare, OFFER_OPTIONS | PROPOSE_TASKS | SUGGEST_REPLIES)
 }
 
 /// Combines substantive assistant text emitted alongside `offer_options`/`propose_tasks` (`preserved`) with the
@@ -216,6 +218,8 @@ struct TurnTools {
     sources: Mutex<response::Sources>,
     /// What `offer_options` collected: shown after the answer, never before.
     options: Mutex<Vec<String>>,
+    /// What `suggest_replies` collected: shown after the answer (and its options), never before.
+    suggestions: Mutex<Vec<String>>,
     /// The plan mode the last `tools/list` (or notification) was built for.
     listed_plan: AtomicBool,
     /// The turn's cancel flag, shared with the runner: set when a call asks, so the provider stops the CLI.
@@ -250,6 +254,16 @@ impl TurnTools {
                     "type": "object",
                     "properties": {"options": {"type": "array", "items": {"type": "string", "maxLength": protocol::OPTION_CHARS}, "maxItems": protocol::MAX_OPTIONS, "description": "Las alternativas, la recomendada primero"}},
                     "required": ["options"],
+                },
+                "annotations": {"readOnlyHint": true},
+            }),
+            json!({
+                "name": SUGGEST_REPLIES,
+                "description": format!("Sugiere hasta {} mensajes cortos (máximo {} caracteres cada uno, el más útil primero) que el usuario podría escribirte a continuación, en su voz y en su idioma (por ejemplo «Agrega pruebas para ese caso» o «¿Qué falta para cerrarlo?»). Se muestran debajo de tu respuesta final; elegir uno solo rellena el campo de mensaje del usuario, que decide si lo edita y lo envía. Úsala al terminar una respuesta cuando haya un siguiente paso natural. Nunca sugieras un «sí» ni una confirmación: eso lo escribe el usuario. Escribe siempre tu respuesta completa en tu mensaje final.", protocol::MAX_SUGGESTIONS, protocol::SUGGESTION_CHARS),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"replies": {"type": "array", "items": {"type": "string", "maxLength": protocol::SUGGESTION_CHARS}, "maxItems": protocol::MAX_SUGGESTIONS, "description": "Los mensajes sugeridos, el más útil primero"}},
+                    "required": ["replies"],
                 },
                 "annotations": {"readOnlyHint": true},
             }),
@@ -311,6 +325,22 @@ impl TurnTools {
         (text, false)
     }
 
+    fn suggest_replies(&self, args: &Value) -> (String, bool) {
+        let Some(items) = args.get("replies").and_then(Value::as_array) else {
+            return (format!("{SUGGEST_REPLIES}: «replies» debe ser una lista de textos"), true);
+        };
+        let Some(texts) = items.iter().map(|item| item.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>() else {
+            return (format!("{SUGGEST_REPLIES}: cada respuesta sugerida debe ser un texto"), true);
+        };
+        let replies = protocol::suggested(&texts);
+        if replies.is_empty() {
+            return (format!("{SUGGEST_REPLIES}: ninguna sugerencia sirve (vacías, o un «sí»/confirmación que solo escribe el usuario); no se sugirió nada"), true);
+        }
+        let text = format!("Sugerencias registradas ({}): el usuario las verá debajo de tu respuesta final y podrá copiarlas a su campo de mensaje; nada se envía solo. Escribe ahora tu respuesta completa.", replies.len());
+        *self.suggestions.lock().unwrap_or_else(|e| e.into_inner()) = replies;
+        (text, false)
+    }
+
     fn propose_tasks(&self, args: &Value) -> (String, bool) {
         let Some(items) = args.get("tasks").and_then(Value::as_array) else {
             return (format!("{PROPOSE_TASKS}: «tasks» debe ser una lista de textos"), true);
@@ -351,12 +381,13 @@ impl mcp_rpc::ToolHost for TurnTools {
         let before = self.calls.fetch_add(1, Ordering::SeqCst);
         // The turn ends on the question: what the model still calls is not run, only remembered for the backlog.
         if let Some(asked) = self.asked.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            if !matches!(name, OFFER_OPTIONS | PROPOSE_TASKS | research::INTENT) { asked.later.push(Call { tool: name.to_owned(), args }); }
+            if !matches!(name, OFFER_OPTIONS | PROPOSE_TASKS | SUGGEST_REPLIES | research::INTENT) { asked.later.push(Call { tool: name.to_owned(), args }); }
             return (WAITING_RESULT.to_owned(), true);
         }
         match name {
             research::INTENT => return self.research_intent(before == 0),
             OFFER_OPTIONS => return self.offer_options(&args),
+            SUGGEST_REPLIES => return self.suggest_replies(&args),
             PROPOSE_TASKS => return self.propose_tasks(&args),
             _ => {}
         }
@@ -413,6 +444,7 @@ impl Aether {
             research: input.research.map(str::to_owned),
             sources: Mutex::new(std::mem::take(&mut *input.sources.lock().unwrap_or_else(|e| e.into_inner()))),
             options: Mutex::new(Vec::new()),
+            suggestions: Mutex::new(Vec::new()),
             listed_plan: AtomicBool::new(self.plan.load(Ordering::SeqCst)),
             cancel: cancel.clone(),
             asked: Mutex::new(None),
@@ -472,6 +504,7 @@ impl Aether {
 
         let sources = std::mem::take(&mut *host.sources.lock().unwrap_or_else(|e| e.into_inner()));
         let options = std::mem::take(&mut *host.options.lock().unwrap_or_else(|e| e.into_inner()));
+        let suggestions = std::mem::take(&mut *host.suggestions.lock().unwrap_or_else(|e| e.into_inner()));
         let finish = |text: &str| if input.delegation_only.is_some() { String::new() } else {
             self.publish_tasks(Vec::new());
             self.finish_turn(text, input.save_transcript)
@@ -522,6 +555,8 @@ impl Aether {
                 } else {
                     self.clear_offered_options();
                 }
+                // What the user could write next, after the answer and its options: it only fills the user's input.
+                if !suggestions.is_empty() { self.emit(AetherEvent::Suggestions { suggestions }); }
                 Ok(text)
             }
             Err(_) if ran_out && !sources.is_empty() => Ok(finish(&self.stopped(&sources, false, false, "Me quedé sin tiempo antes de concluir.", "tiempo agotado"))),

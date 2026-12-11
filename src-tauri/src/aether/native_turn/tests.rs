@@ -125,7 +125,7 @@ fn wait_for_cancel(cancel: &AtomicBool) -> AssistantError {
     AssistantError::new("cancelled", "cancelado")
 }
 
-fn is_mutating(name: &str) -> bool { !READ_ONLY_TOOLS.contains(&name) && name != "offer_options" && name != "propose_tasks" }
+fn is_mutating(name: &str) -> bool { !READ_ONLY_TOOLS.contains(&name) && !["offer_options", "propose_tasks", "suggest_replies"].contains(&name) }
 
 #[test]
 fn a_native_turn_reads_through_the_bridge_and_answers_with_the_sources_footer() {
@@ -175,7 +175,7 @@ fn plan_mode_lists_only_read_only_tools_and_the_two_effect_free_ones_and_normal_
     assert!(normal.iter().any(|n| is_mutating(n)) && normal.iter().any(|n| n == "message_agent" || n == "edit_file"), "{normal:?}");
     assert!(normal.iter().any(|n| n == "zz_extra_tool"), "the turn's own catalog lines are listed");
     assert!(READ_ONLY_TOOLS.iter().all(|t| normal.iter().any(|n| n == t)));
-    let mut expected: Vec<String> = READ_ONLY_TOOLS.iter().map(|t| t.to_string()).chain(["offer_options".into(), "propose_tasks".into()]).collect();
+    let mut expected: Vec<String> = READ_ONLY_TOOLS.iter().map(|t| t.to_string()).chain(["offer_options".into(), "propose_tasks".into(), "suggest_replies".into()]).collect();
     let mut got = plan.clone();
     expected.sort();
     got.sort();
@@ -234,6 +234,43 @@ fn options_come_after_the_answer_never_before_and_invalid_ones_are_rejected() {
     assert_eq!(options.len(), 1);
     assert!(options[0].0 > say, "options follow the answer");
     assert_eq!(options[0].1, ["Opción A", "Opción B"], "the same limits as Reply::choices: first three, a «sí» is dropped");
+}
+
+/// chat-suggested-replies: what the user could write next comes after the answer and its options, by the rule of
+/// `protocol::suggested`, and an invalid call is refused with nothing recorded.
+#[test]
+fn suggested_replies_come_after_the_answer_and_its_options_and_invalid_ones_are_rejected() {
+    let r = rig(true);
+    let events = r.events.clone();
+    let fake = Fake::new(move |mcp, _, _| {
+        for bad in [json!({}), json!({"replies": "A"}), json!({"replies": [1, 2]}), json!({"replies": ["sí", "dale"]}), json!({"replies": []})] {
+            let (text, is_error) = mcp.call("suggest_replies", bad.clone());
+            assert!(is_error && text.starts_with("suggest_replies:"), "{bad}: {text}");
+        }
+        let (_, is_error) = mcp.call("offer_options", json!({"options": ["A", "B"]}));
+        assert!(!is_error);
+        let (text, is_error) = mcp.call("suggest_replies", json!({"replies": ["Agrega pruebas para ese caso", "sí", "¿Qué falta para cerrarlo?", "Explícalo", "Cuarta"]}));
+        assert!(!is_error && text.contains("(2)") && text.contains("nada se envía solo"), "{text}");
+        assert!(!events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Suggestions { .. })), "nothing is shown before the answer");
+        answer("Listo, quedó hecho.")
+    });
+    r.aether.native_turn(&input("arréglalo", ""), &fake).unwrap();
+    let events = r.events();
+    let at = |want: fn(&AetherEvent) -> bool| events.iter().position(want).unwrap();
+    let say = at(|e| matches!(e, AetherEvent::Say { is_final: true, .. }));
+    let options = at(|e| matches!(e, AetherEvent::Options { .. }));
+    let suggested: Vec<_> = events.iter().filter_map(|e| if let AetherEvent::Suggestions { suggestions } = e { Some(suggestions.clone()) } else { None }).collect();
+    assert!(say < options && options < at(|e| matches!(e, AetherEvent::Suggestions { .. })), "answer, options, then suggestions: {events:?}");
+    assert_eq!(suggested, [vec!["Agrega pruebas para ese caso".to_owned(), "¿Qué falta para cerrarlo?".to_owned()]], "first three, a «sí» dropped");
+    // The tool is effect-free: no audit row, nothing dispatched.
+    assert!(r.memory.audit_list(50).iter().all(|e| e.action_kind == "mcp_bridge_session"));
+}
+
+#[test]
+fn a_turn_without_suggested_replies_emits_none() {
+    let r = rig(true);
+    r.aether.native_turn(&input("hola", ""), &Fake::new(|_, _, _| answer("Hola."))).unwrap();
+    assert!(!r.events().iter().any(|e| matches!(e, AetherEvent::Suggestions { .. })));
 }
 
 #[test]
