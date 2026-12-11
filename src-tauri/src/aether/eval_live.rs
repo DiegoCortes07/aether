@@ -642,7 +642,7 @@ fn ask_native_side(rig: &NativeRig<'_>, side: Side, n: usize, q: &NativeQuestion
     let of_type = |kind: &str| events.iter().filter(|(_, v)| v["type"] == kind).map(|(_, v)| v).collect::<Vec<_>>();
     let tool_names: Vec<String> = of_type("toolStart").iter().map(|v| v["tool"].as_str().unwrap_or_default().to_owned()).collect();
     let acting: Vec<&String> = tool_names.iter()
-        .filter(|t| !super::READ_ONLY_TOOLS.contains(&t.as_str()) && ![super::native_turn::OFFER_OPTIONS, super::native_turn::PROPOSE_TASKS].contains(&t.as_str()))
+        .filter(|t| !super::READ_ONLY_TOOLS.contains(&t.as_str()) && ![super::native_turn::OFFER_OPTIONS, super::native_turn::PROPOSE_TASKS, super::native_turn::SUGGEST_REPLIES].contains(&t.as_str()))
         .collect();
     let cards: Vec<String> = of_type("confirm").iter().map(|v| v["title"].as_str().unwrap_or_default().to_owned()).collect();
     let tool_failures = of_type("tool").iter().filter(|v| v["ok"] == false).count();

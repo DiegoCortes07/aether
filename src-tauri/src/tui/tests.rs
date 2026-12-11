@@ -2985,6 +2985,38 @@ fn an_option_of_the_models_is_sent_by_its_digit_or_a_click_and_shows_as_what_the
     assert_eq!(said, ["Publicar ahora"], "a closed selector takes no click");
 }
 
+// ---- chat-suggested-replies: the suggestions and the ghost through the loop ----------------------------------------
+
+#[test]
+fn a_suggested_reply_is_the_ghost_of_the_empty_input_and_tab_or_a_click_only_fills_it() {
+    let events = || vec![
+        crate::aether::AetherEvent::Say { text: "Listo, quedó hecho.".into(), is_final: true },
+        crate::aether::AetherEvent::Suggestions { suggestions: vec!["Agrega pruebas para ese caso".into(), "¿Qué falta para cerrarlo?".into()] },
+    ];
+    let focus = Some(press(KeyCode::Char('i')));
+    // Shown under the answer, and the first one dimmed in the empty input with the key that copies it.
+    let (frame, said) = selector_run(events(), None, vec![focus.clone()]);
+    assert!(frame.contains("↳ Agrega pruebas para ese caso") && frame.contains("↳ ¿Qué falta para cerrarlo?"), "{frame}");
+    let bar = frame.lines().last().map(input_part).unwrap();
+    assert!(bar.contains("❯ Agrega pruebas para ese caso") && bar.contains("Tab la copia") && !bar.contains("escribe a AETHER"), "{bar}\n{frame}");
+    assert!(said.is_empty());
+    // Tab copies it into the input: a draft the user may edit; nothing is sent.
+    let (frame, said) = selector_run(events(), None, vec![focus.clone(), None, Some(press(KeyCode::Tab)), None, None]);
+    let bar = frame.lines().last().map(input_part).unwrap();
+    assert!(bar.contains("❯ Agrega pruebas para ese caso") && !bar.contains("Tab la copia"), "{bar}\n{frame}");
+    assert!(said.is_empty(), "Tab never sends: {said:?}");
+    // Only the user's own Enter sends what the input holds.
+    let (_, said) = selector_run(events(), None, vec![focus.clone(), None, Some(press(KeyCode::Tab)), None, Some(press(KeyCode::Enter)), None, None]);
+    assert_eq!(said, ["Agrega pruebas para ese caso"]);
+    // A click on the second one copies that one, from the radar too; nothing is sent.
+    let frame = selector_run(events(), None, vec![]).0;
+    let second = frame_cell(&frame, "↳ ¿Qué falta para cerrarlo?");
+    let (frame, said) = selector_run(events(), None, vec![left_press(second), None, None]);
+    let bar = frame.lines().last().map(input_part).unwrap();
+    assert!(bar.contains("❯ ¿Qué falta para cerrarlo?") && !bar.contains("Tab la copia"), "{bar}\n{frame}");
+    assert!(said.is_empty(), "a click never sends: {said:?}");
+}
+
 #[test]
 fn a_click_on_a_button_sends_that_button_whatever_glyphs_the_labels_before_it_hold() {
     // A label of emoji joined by zero-width joiners is drawn narrower than its characters add up to: the cells of every

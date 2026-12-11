@@ -130,6 +130,8 @@ pub(super) fn act_choosing(view: &View, screen: Screen, event: MouseEvent, butto
         // Rule 4 found the press in the chat (nothing drawn over it took it): on a button it chooses it.
         Action::FocusInput => match buttons.iter().find(|(cells, _)| cells.contains(at)) {
             Some((_, Choice::Send(text))) => Action::Submit(text.clone()),
+            // A suggested reply only becomes the draft (keys rule 26): nothing is sent.
+            Some((_, Choice::Fill(text))) => Action::Fill(text.clone()),
             Some((_, Choice::Focus)) | None => Action::FocusInput,
         },
         other => other,

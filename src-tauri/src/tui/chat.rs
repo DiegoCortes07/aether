@@ -165,6 +165,8 @@ const MUTED: Color = theme::MUTED;
 const MARGIN: usize = 1;
 /// Cells the body of an answer and a tool pill are indented: the width of AETHER's mark, which heads the first row.
 const INDENT: usize = 2;
+/// What heads each suggested reply under an answer (chat-suggested-replies).
+const SUGGESTION_MARK: &str = "↳ ";
 /// Widest line of an agent's message in the detail panel. AETHER's own chat has no such cap: its answers, options and
 /// cards wrap at the panel's width, so a wide screen is used whole.
 const READ_MAX: usize = 100;
@@ -269,6 +271,10 @@ pub(super) enum Entry {
     /// S1b): the labels of its buttons, and how they are lit. Drawn as a selector that hugs its answer. Never sent to
     /// the model nor stored with the conversation.
     Options { labels: Vec<String>, pick: Pick },
+    /// What the user could write next after the answer just before it (`AetherEvent::Suggestions`,
+    /// chat-suggested-replies): one row each under the answer while `open`; a click copies it into the input (keys rule
+    /// 26) and sends nothing. Closed ones are not drawn. Never sent to the model nor stored with the conversation.
+    Suggestions { labels: Vec<String>, open: bool },
     /// `waiting`: what the call stopped at when it ended in a question for the user (a card, a choice): neither done nor
     /// failed. Its words are the engine's (`AetherEvent::ToolWaiting`).
     /// `times`: how many calls in a row this row stands for (`Log::complete_tool` folds a call that went fine into the
@@ -455,6 +461,7 @@ impl Laid {
             Entry::Integrator { id, body, .. } => (id, body).hash(&mut hasher),
             Entry::Check { header, body, .. } => (header, body).hash(&mut hasher),
             Entry::Options { labels, .. } => labels.hash(&mut hasher),
+            Entry::Suggestions { labels, open } => (labels, open).hash(&mut hasher),
             Entry::Confirm { title, what, .. } => (title, what).hash(&mut hasher),
             Entry::Done { who, project, .. } | Entry::Paused { who, project, .. } => (who, project).hash(&mut hasher),
             Entry::Usage(_) | Entry::Choice(_) => {}
@@ -622,9 +629,20 @@ pub(super) struct Spot {
     pub(super) width: usize,
     /// Which button: 0 is the one numbered `1`.
     pub(super) button: usize,
-    /// Whose button: a confirmation card's (true) or an answer's options' (false). The panel never mixes them: a
-    /// label of the model's must not be read as an answer to a card.
-    pub(super) card: bool,
+    /// Whose button. The panel never mixes them: a label of the model's must not be read as an answer to a card, and
+    /// a suggested reply only fills the input.
+    pub(super) owner: Owner,
+}
+
+/// What a `Spot` belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Owner {
+    /// A confirmation card's buttons.
+    Card,
+    /// An answer's options: choosing one sends its label.
+    Options,
+    /// The replies suggested under an answer: choosing one copies it into the input, nothing is sent.
+    Suggestions,
 }
 
 impl Log {
@@ -717,6 +735,27 @@ impl Log {
         std::mem::replace(pick, next) != next
     }
 
+    /// The replies suggested under the newest answer that are still shown (chat-suggested-replies), if any: only the
+    /// newest ones are ever open.
+    pub(super) fn open_suggestions(&self) -> Option<&[String]> {
+        self.entries.iter().rev().find_map(|e| match e {
+            Entry::Suggestions { labels, open: true } => Some(labels.as_slice()),
+            _ => None,
+        })
+    }
+
+    /// Closes the suggested replies still shown: the user said something, a card of Radar's asks, newer ones arrived.
+    /// True when that changed what is drawn.
+    pub(super) fn close_suggestions(&mut self) -> bool {
+        let mut changed = false;
+        for entry in &mut self.entries {
+            if let Entry::Suggestions { open, .. } = entry {
+                changed |= std::mem::replace(open, false);
+            }
+        }
+        changed
+    }
+
     /// AETHER's answers on screen (final `Say`s, as shown), the last first: what `/copy` takes.
     pub(super) fn replies(&self) -> Vec<&str> {
         self.entries.iter().rev().filter_map(|e| match e { Entry::Aether { text, is_final: true } => Some(text.as_str()), _ => None }).collect()
@@ -766,6 +805,7 @@ impl Log {
             },
             // The model's words: only what the engine's rule offers, cleaned like every text of the log.
             Entry::Options { labels, pick } => Entry::Options { labels: option_labels(&labels), pick },
+            Entry::Suggestions { labels, open } => Entry::Suggestions { labels: suggestion_labels(&labels), open },
             Entry::Confirm { title, what, danger, parts, answered } => Entry::Confirm {
                 title: clean(title),
                 what: clean(what),
@@ -969,6 +1009,7 @@ impl Log {
                 // until the panel knows the engine holds it. Options that still waited are closed: only the newest
                 // selector is ever open (chat-decision-selector S2d).
                 self.close_options(None);
+                self.close_suggestions();
                 self.card = Card::Ask;
                 self.asked = (!question.is_empty()).then(|| question.clone());
                 let entry = Entry::Confirm { title: title.clone(), what: what.clone(), danger: danger.clone(), parts: parts.clone(), answered: None };
@@ -1002,6 +1043,17 @@ impl Log {
                 let pick = if self.card_waits() { Pick::Closed } else { Pick::Open };
                 self.push_clean(Entry::Options { labels, pick });
             }
+            AetherEvent::Suggestions { suggestions } => {
+                // What the user could write next (chat-suggested-replies), by the engine's own rule (`suggestion_labels`).
+                let labels = suggestion_labels(suggestions);
+                if labels.is_empty() {
+                    return false;
+                }
+                self.close_suggestions();
+                // While a card of Radar's waits, the input answers it: nothing is suggested over it.
+                let open = !self.card_waits();
+                self.push_clean(Entry::Suggestions { labels, open });
+            }
             AetherEvent::State { .. } | AetherEvent::OutsideRead { .. } | AetherEvent::Engine { .. } | AetherEvent::ToolStart { .. } => return false,
         }
         true
@@ -1019,6 +1071,19 @@ fn option_labels(options: &[String]) -> Vec<String> {
         .map(|label| {
             let flat = last::sanitize(label).split_whitespace().collect::<Vec<_>>().join(" ");
             super::commands::clip(&flat, crate::aether::protocol::OPTION_CHARS)
+        })
+        .filter(|label| !label.is_empty())
+        .collect()
+}
+
+/// The suggested replies as the chat shows them (and as choosing one copies it into the input): the engine's own rule
+/// applied again to whatever arrives (`protocol::suggested`), each cleaned like every text of the log, on one line and
+/// cut with «…» at `protocol::SUGGESTION_CHARS` characters.
+fn suggestion_labels(suggestions: &[String]) -> Vec<String> {
+    crate::aether::protocol::suggested(suggestions).iter()
+        .map(|label| {
+            let flat = last::sanitize(label).split_whitespace().collect::<Vec<_>>().join(" ");
+            super::commands::clip(&flat, crate::aether::protocol::SUGGESTION_CHARS)
         })
         .filter(|label| !label.is_empty())
         .collect()
@@ -2154,6 +2219,16 @@ fn entry_lines(entry: &Entry, width: usize, place: Place, hits: &mut Vec<selecto
                 Line::from(spans)
             }).collect()
         }
+        // Closed suggestions leave no trace: they were a draft for that moment only.
+        Entry::Suggestions { open: false, .. } => Vec::new(),
+        Entry::Suggestions { labels, open: true } => labels.iter().enumerate().map(|(button, label)| {
+            // One row each, under the answer and indented like its words; the whole row is the target of a click.
+            let room = inner.saturating_sub(INDENT + SUGGESTION_MARK.chars().count()).max(1);
+            let shown = Span::styled(super::commands::clip(label, room), base().fg(LAVENDER));
+            let mark = Span::styled(SUGGESTION_MARK, muted);
+            hits.push(selector::Hit { row: button, x: MARGIN + INDENT, width: mark.width() + shown.width(), button });
+            Line::from(vec![margin(), Span::styled(" ".repeat(INDENT), base()), mark, shown])
+        }).collect(),
         Entry::Tool { tool, ok, waiting, summary, detail, duration_ms, times, .. } => {
             let width = inner.saturating_sub(INDENT);
             if let (Fold::Pending, Some(words)) = (place.fold, waiting) {
@@ -2376,10 +2451,11 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, mut noted: Option<
             let label = Line::from(vec![margin(), Span::styled("✧ Respuesta", base().fg(LAVENDER).add_modifier(Modifier::BOLD))]);
             lines.splice(0..0, [label, Line::default()]);
         }
-        // A blank row under every entry but the calls inside one activity and the entry an answer's options hug.
-        // (Nor under a call with no row and no summary above it: it stands for nothing on the screen.)
-        let unseen = carded && !matches!(previous, Some(Entry::Tool { .. }));
-        if !unseen && newer.is_some_and(|n| !matches!((entry, n), (Entry::Tool { .. }, Entry::Tool { .. }) | (_, Entry::Options { .. }))) {
+        // A blank row under every entry but the calls inside one activity and the entry an answer's options or its open
+        // suggestions hug. (Nor under a call with no row and no summary above it, nor under closed suggestions: they
+        // stand for nothing on the screen.)
+        let unseen = (carded && !matches!(previous, Some(Entry::Tool { .. }))) || matches!(entry, Entry::Suggestions { open: false, .. });
+        if !unseen && newer.is_some_and(|n| !matches!((entry, n), (Entry::Tool { .. }, Entry::Tool { .. }) | (_, Entry::Options { .. } | Entry::Suggestions { open: true, .. }))) {
             lines.push(Line::default());
         }
         let mut summary = None;
@@ -2406,11 +2482,15 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, mut noted: Option<
             if let Some(last) = summary {
                 noted.activity.push(Shown { up: total_rows + lines.len() - 1, first: index, last });
             }
-            // Counted from the newest row: the last of these rows is `total_rows` rows above it. (Only a card and an
-            // answer's options have buttons, and neither gets the «Respuesta» rows above.)
+            // Counted from the newest row: the last of these rows is `total_rows` rows above it. (Only a card, an
+            // answer's options and its suggestions have buttons, and none gets the «Respuesta» rows above.)
             let below = total_rows + lines.len();
-            let card = matches!(entry, Entry::Confirm { .. });
-            noted.spots.extend(hits.iter().map(|hit| Spot { up: below.saturating_sub(1 + hit.row), x: hit.x, width: hit.width, button: hit.button, card }));
+            let owner = match entry {
+                Entry::Confirm { .. } => Owner::Card,
+                Entry::Suggestions { .. } => Owner::Suggestions,
+                _ => Owner::Options,
+            };
+            noted.spots.extend(hits.iter().map(|hit| Spot { up: below.saturating_sub(1 + hit.row), x: hit.x, width: hit.width, button: hit.button, owner }));
             let block = Some(Block { up: below.saturating_sub(1), rows: lines.len() });
             if Some(index) == open_card { noted.newest.card = block; }
             if Some(index) == newest_done { noted.newest.done = block; }

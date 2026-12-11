@@ -147,6 +147,11 @@ pub enum AetherEvent {
     /// answer of the model that carried `options`, never with a question Radar itself asks (`Confirm`). The desktop
     /// ignores it.
     Options { options: Vec<String> },
+    /// What the user could write next after the final `Say` just before it (and its `Options`): one to three short
+    /// messages, the most useful first, already cleaned (`protocol::suggested`). A screen may show them under the answer
+    /// and the first one in the empty input; choosing one only fills the user's input, it never sends anything. Never
+    /// stored with the conversation. The desktop ignores it.
+    Suggestions { suggestions: Vec<String> },
     /// Ordered work that remains behind the current action or confirmation.
     Tasks { tasks: Vec<String> },
     Tool { tool: String, ok: bool, summary: String },

@@ -2601,6 +2601,8 @@ where
                     None => Vec::new(),
                 };
                 state.queued = panel.as_ref().map_or(0, Panel::queue_len);
+                // ...and the reply the chat suggests the user could write next, which Tab copies into an empty input (keys rule 26).
+                state.ghost = panel.as_ref().and_then(Panel::ghost);
                 state.now_ms = crate::collector::now_ms();
                 // ...and how far the help window it draws scrolls (keys rule 10).
                 if state.modal == Some(Modal::Legend) {
@@ -2762,6 +2764,14 @@ where
                     Action::ModalPick(i) => if picker.pick(i) { Action::Redraw } else { Action::None },
                     // A click on a suggestion of the command preview fills the input like Tab (nothing is run).
                     Action::PreviewPick(i) => if state.complete(i) { Action::Redraw } else { Action::None },
+                    // A click on a suggested reply under the answer (keys rule 26): it becomes the draft, nothing is sent.
+                    Action::Fill(text) => {
+                        state.fill(&text);
+                        if let Some(view) = attached.as_mut() {
+                            view.focus_chat();
+                        }
+                        Action::Redraw
+                    }
                     Action::ModalClose => {
                         state.close_modal();
                         Action::ModalClose
@@ -3336,18 +3346,18 @@ fn render_board_chat_in(frame: &mut Frame, area: Rect, state: &State, hud: Optio
                         let top = layout::input_box(p.input).y;
                         live.live_test.render_full(frame, Rect::new(area.x, area.y, area.width, top.saturating_sub(area.y)));
                         render_input_box(frame, p.input, state.focus == Focus::Input && state.modal.is_none());
-                        render_input(frame, state, p.input, &[], panel.and_then(Panel::find_status), universe::NIGHT);
+                        render_input(frame, state, p.input, &[], panel.and_then(Panel::find_status), panel.and_then(Panel::ghost), universe::NIGHT);
                     }
                     None => {
                         render_rail(frame, &p, state, content, panel, quota, label.as_deref(), bar);
-                        render_input(frame, state, p.input, &[], panel.and_then(Panel::find_status), universe::NIGHT);
+                        render_input(frame, state, p.input, &[], panel.and_then(Panel::find_status), panel.and_then(Panel::ghost), universe::NIGHT);
                         render_sheet(frame, area, p.detail, content);
                     }
                 }
             } else {
                 render_hud(frame, hud, content, panel, p.hud);
                 render_panels(frame, &p, state, content, panel, quota, label.as_deref(), window);
-                render_input(frame, state, p.input, bar, panel.and_then(Panel::find_status), theme::SURFACE);
+                render_input(frame, state, p.input, bar, panel.and_then(Panel::find_status), panel.and_then(Panel::ghost), theme::SURFACE);
             }
             // The command preview floats immediately above the composer.
             if let Some(preview) = state.preview() {
@@ -3972,7 +3982,7 @@ fn render_attached(frame: &mut Frame, state: &State, hud: Option<&HudModel>, boa
         }
     }
     if chat || state.modal.is_some() {
-        render_input(frame, state, l.input, bar_for(state, false, picker.in_models()), panel.and_then(Panel::find_status), theme::SURFACE);
+        render_input(frame, state, l.input, bar_for(state, false, picker.in_models()), panel.and_then(Panel::find_status), panel.and_then(Panel::ghost), theme::SURFACE);
     } else {
         // The terminal has the keys: the row is the badge and the terminal's key bar (S10).
         frame.render_widget(Block::new().style(Style::new().fg(theme::TEXT).bg(theme::SURFACE)), l.input);
@@ -4304,6 +4314,8 @@ fn render_bar_right(frame: &mut Frame, area: Rect, used: u16, bar: &'static [sho
 
 /// Shown in the empty input while it has the focus; the key bar says how to send and leave beside it.
 const PLACEHOLDER: &str = "escribe a AETHER";
+/// After the suggested reply shown in an empty input (keys rule 26): the key that copies it; nothing sends it.
+const GHOST_HINT: &str = "  · Tab la copia";
 const PROMPT: &str = "❯ ";
 /// The Ctrl+R history search (terminal-manager S6): its prompt, and what it says when nothing matches the query.
 const SEARCH_PROMPT: &str = "historial ❯ ";
@@ -4349,7 +4361,7 @@ fn mode(state: &State) -> Span<'static> {
 /// is typed, or a draft is parked, it takes the free cells at the right of the row's bottom line (`render_bar_right`).
 /// The prompt is `❯ ` while typing and the command prefix (`/`, or the `:` alias) in command mode. The terminal cursor is
 /// shown only while the input has focus, and the line scrolls so it stays visible.
-fn render_input(frame: &mut Frame, state: &State, area: Rect, bar: &'static [shortcuts::Hint], found: Option<(usize, usize)>, bg: ratatui::style::Color) {
+fn render_input(frame: &mut Frame, state: &State, area: Rect, bar: &'static [shortcuts::Hint], found: Option<(usize, usize)>, ghost: Option<String>, bg: ratatui::style::Color) {
     frame.render_widget(Block::new().style(Style::new().fg(theme::TEXT).bg(bg)), area);
     let badge = mode(state);
     let badge_width = u16::try_from(badge.width() + 1).unwrap_or(u16::MAX).min(area.width);
@@ -4440,8 +4452,16 @@ fn render_input(frame: &mut Frame, state: &State, area: Rect, bar: &'static [sho
     let prompt = Span::styled(prefix, Style::new().fg(accent).add_modifier(Modifier::BOLD));
     if typing && state.input.is_empty() && !command {
         let before = spans_width(std::slice::from_ref(&prompt));
-        let line = Line::from(vec![prompt, Span::styled(PLACEHOLDER, Style::new().fg(theme::MUTED))]);
-        let used = spans_width(&line.spans);
+        // The reply the chat suggests (keys rule 26) stands where the placeholder was, dimmed, with the key that copies it.
+        // A long one is cut with «…» so the key's hint stays in view.
+        let line = match ghost {
+            Some(ghost) => {
+                let room = usize::from(area.width.saturating_sub(before)).saturating_sub(GHOST_HINT.chars().count()).max(1);
+                Line::from(vec![prompt, Span::styled(commands::clip(&ghost, room), Style::new().fg(theme::MUTED).add_modifier(Modifier::ITALIC)), Span::styled(GHOST_HINT, Style::new().fg(theme::MUTED))])
+            }
+            None => Line::from(vec![prompt, Span::styled(PLACEHOLDER, Style::new().fg(theme::MUTED))]),
+        };
+        let used = spans_width(&line.spans).min(area.width);
         frame.render_widget(Paragraph::new(line), area);
         render_bar_right(frame, area, used, bar);
         if area.width > 0 && area.height > 0 {

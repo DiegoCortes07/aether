@@ -24,6 +24,10 @@ fn tasks_list<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<S
 pub const MAX_OPTIONS: usize = 3;
 /// Characters one option keeps: it is a button's label, not a paragraph.
 pub const OPTION_CHARS: usize = 60;
+/// Most replies a final answer may suggest the user could write next (`suggested`).
+pub const MAX_SUGGESTIONS: usize = 3;
+/// Characters one suggested reply keeps: a short message the user may still edit, not a paragraph.
+pub const SUGGESTION_CHARS: usize = 100;
 
 /// `options` read leniently: the strings of an array. Anything else (not an array, an element that is not a string) is
 /// no option, never a reply that fails to parse and is then shown raw.
@@ -52,13 +56,25 @@ impl Reply {
 /// `parse_answer`) is dropped too: choosing an option sends its label as the user's message, and the model must never
 /// be able to write the user's yes. One that says no («Cancelar») is offered: a no authorizes nothing.
 pub fn offered(options: &[String]) -> Vec<String> {
-    options.iter()
-        .take(MAX_OPTIONS)
-        .map(|option| {
-            let visible: String = final_answer(option).chars().filter(|c| !invisible(*c)).collect();
-            crate::assistant::clean(&visible, OPTION_CHARS)
+    kept(options, MAX_OPTIONS, OPTION_CHARS)
+}
+
+/// The replies of `suggestions` a screen may offer as what the user could write next: the one rule for the engine that
+/// sends them (`AetherEvent::Suggestions`) and for a chat that receives them. The rule of `offered` with its own count
+/// and length: choosing one only fills the user's input and sends nothing, but the model still never writes the user's
+/// yes to a confirmation («sí», «dale», the max-permission phrase), not even as a draft.
+pub fn suggested(suggestions: &[String]) -> Vec<String> {
+    kept(suggestions, MAX_SUGGESTIONS, SUGGESTION_CHARS)
+}
+
+fn kept(labels: &[String], most: usize, chars: usize) -> Vec<String> {
+    labels.iter()
+        .take(most)
+        .map(|label| {
+            let visible: String = final_answer(label).chars().filter(|c| !invisible(*c)).collect();
+            crate::assistant::clean(&visible, chars)
         })
-        .filter(|option| !option.is_empty() && !matches!(parse_answer(option), Answer::Yes | Answer::Phrase))
+        .filter(|label| !label.is_empty() && !matches!(parse_answer(label), Answer::Yes | Answer::Phrase))
         .collect()
 }
 
@@ -992,6 +1008,20 @@ mod tests {
         assert_eq!(labels(&["", "uno", "  ", "dos"]), ["uno"]);
         assert_eq!(labels(&["uno", "AUTORIZO PELIGRO", "dos", "tres", "cuatro"]), ["uno", "dos"]);
         assert!(labels(&["ok", "dale", "", "esta sí cuenta"]).is_empty(), "none of the first three can be offered");
+    }
+
+    #[test]
+    fn suggested_replies_keep_the_first_three_cut_long_ones_and_never_a_yes() {
+        // chat-suggested-replies: a suggestion only fills the input, but the model still never drafts the user's yes.
+        let replies = |texts: &[&str]| suggested(&texts.iter().map(|text| text.to_string()).collect::<Vec<_>>());
+        assert_eq!(replies(&["Agrega pruebas", "sí", "¿Qué falta?", "cuatro"]), ["Agrega pruebas", "¿Qué falta?"]);
+        for yes in ["dale", "OK", "AUTORIZO PELIGRO"] {
+            assert!(replies(&[yes]).is_empty(), "{yes} is the user's to say");
+        }
+        let long = "palabra ".repeat(30);
+        let kept = replies(&[&long, "\u{1b}[31mrojo\u{1b}[0m\u{200B}"]);
+        assert!(kept[0].chars().count() <= SUGGESTION_CHARS && kept[0].chars().count() > OPTION_CHARS && kept[0].ends_with('…'), "{:?}", kept[0]);
+        assert_eq!(kept[1], "rojo", "cleaned like an option");
     }
 
     #[test]

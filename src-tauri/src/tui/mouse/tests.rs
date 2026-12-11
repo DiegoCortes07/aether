@@ -707,6 +707,18 @@ fn a_click_on_a_button_of_the_selector_chooses_it_and_the_rest_of_the_chat_still
 }
 
 #[test]
+fn a_click_on_a_suggested_reply_fills_the_input_and_never_submits() {
+    // chat-suggested-replies (keys rule 26): the click copies the text into the input; nothing is sent.
+    let picker = Picker::default();
+    let inner = theme::block("AETHER").inner(panels(120, 40).aether);
+    let (x, y) = (inner.x + 3, inner.y + 10);
+    let buttons = [(Rect::new(x, y, 30, 1), Choice::Fill("Agrega pruebas para ese caso".into()))];
+    let view = View { area: area(120, 40), content: None, modal: false, help: false, chat: false, picker: &picker, preview: None, input_rows: 1 };
+    assert_eq!(act_choosing(&view, layout(view.area), click(x + 5, y), &buttons), Action::Fill("Agrega pruebas para ese caso".into()));
+    assert_eq!(act_choosing(&view, layout(view.area), click(x, y + 1), &buttons), Action::FocusInput, "off the row it is the chat as before");
+}
+
+#[test]
 fn in_a_gentle_shell_launch_choice_a_click_lands_on_the_row_drawn_under_its_head_lines() {
     use crate::terminal::gentle_profiles::ProfileInfo;
     let profile = |name: &str| ProfileInfo { name: name.into(), orchestrator_model: None, orchestrator_thinking: None, worker_model: None, active: false };
