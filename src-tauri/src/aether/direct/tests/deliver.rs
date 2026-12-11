@@ -72,6 +72,92 @@ fn after_trust_clears_the_exact_approved_task_is_delivered_automatically() {
 }
 
 #[test]
+fn external_claude_submits_a_wrapped_task_after_manual_trust_clearance() {
+    const CWD: &str = r"C:\Synthetic\OneDrive - Example\Desarrollo Power Platform";
+    const ID: &str = "external-claude";
+    const TASK: &str = "Revisa el flujo de Power Platform y explica cómo validarlo sin cambiar las reglas de trust";
+    const DIALOG: [&str; 4] = [TRUST[0], "❯ 1. Yes, proceed", "  2. No, exit", "Enter to confirm · Esc to exit"];
+    const EMPTY: [&str; 5] = ["Claude Code", "╭─────────────────────────────────────────────╮", "│ ❯                                           │", "╰─────────────────────────────────────────────╯", "  ? for shortcuts"];
+    const WRAPPED: [&str; 7] = [EMPTY[0], EMPTY[1],
+        "│ ❯ Revisa el flujo de Power Platform y       │",
+        "│   explica cómo validarlo sin cambiar las    │",
+        "│   reglas de trust                           │",
+        EMPTY[3], EMPTY[4]];
+
+    #[derive(Default)]
+    struct State {
+        cleared: bool,
+        trust_reads: usize,
+        echo_read: bool,
+        writes: Vec<Vec<u8>>,
+    }
+    struct ClaudeHost {
+        launch: SessionInfo,
+        state: Mutex<State>,
+    }
+    impl Terminals for ClaudeHost {
+        fn list(&self) -> Result<Vec<SessionInfo>, TermError> { Ok(vec![self.launch.clone()]) }
+        fn programs(&self) -> Result<Vec<ProgramInfo>, TermError> { unreachable!("already launched") }
+        fn spawn(&self, _: &str, _: &str, _: &str) -> Result<String, TermError> { unreachable!("synthetic launch") }
+        fn kill(&self, _: &str) -> Result<(), TermError> { unreachable!("only observing delivery") }
+        fn write_guarded(&self, id: &str, bytes: &[u8], owner: &ExpectedOwner) -> Result<(), TermError> {
+            assert_eq!(id, ID);
+            assert!(crate::terminal::protocol::accepts_owner(&self.launch, owner));
+            let mut state = self.state.lock().unwrap();
+            assert!(state.cleared, "Aether wrote into the live trust dialog: {bytes:?}");
+            if bytes == b"\r" { assert!(state.echo_read, "Enter preceded observation of the wrapped echo"); }
+            state.writes.push(bytes.to_vec());
+            Ok(())
+        }
+        fn tail(&self, id: &str, _: usize) -> Result<Vec<String>, TermError> {
+            assert_eq!(id, ID);
+            let state = self.state.lock().unwrap();
+            let mut rows = DIALOG.map(String::from).to_vec();
+            // Cursor repaints leave history and fragments in the transcript, not the intact composer.
+            if state.cleared { rows.push(EMPTY[0].into()); }
+            if !state.writes.is_empty() {
+                rows.extend([WRAPPED[2], "explica cómo validarlo sincambiar las", "│ trust │"].map(String::from));
+            }
+            Ok(rows)
+        }
+        fn screen(&self, id: &str) -> Result<Vec<String>, TermError> {
+            assert_eq!(id, ID);
+            let mut state = self.state.lock().unwrap();
+            let rows: &[&str] = if !state.cleared {
+                state.trust_reads += 1;
+                &DIALOG
+            } else if state.writes.is_empty() || state.writes.last().is_some_and(|bytes| bytes.as_slice() == b"\r") {
+                &EMPTY
+            } else {
+                state.echo_read = true;
+                &WRAPPED
+            };
+            Ok(rows.iter().copied().map(String::from).collect())
+        }
+    }
+
+    let r = rig();
+    // The external path exists only as host metadata; no access to OneDrive or real Claude process.
+    let host = Arc::new(ClaudeHost { launch: agent(ID, "claude", "Power Platform", CWD, true), state: Mutex::default() });
+    r.aether.assistant.set_terminals(host.clone());
+    r.aether.deliver_later(ID.into(), TASK.into(), false);
+    assert!(wait_for(|| host.state.lock().unwrap().trust_reads >= 2), "delivery did not poll the trust dialog");
+    {
+        let mut state = host.state.lock().unwrap();
+        assert!(state.writes.is_empty(), "no text or Enter while trust is live");
+        assert!(r.audit("aether_task").is_empty());
+        state.cleared = true; // Simulate the user clearing trust, without an Aether write.
+    }
+    assert!(wait_for(|| said(&r, |s| s == "Ya le pasé la tarea al agente nuevo (claude). Texto enviado a la terminal; aún no hay prueba de ejecución o trabajo completado.")),
+        "delivery did not submit: writes {:?}; events {:?}", host.state.lock().unwrap().writes, r.events.lock().unwrap().iter().filter_map(|e| match e {
+            AetherEvent::Say { text, .. } => Some(text), _ => None,
+        }).collect::<Vec<_>>());
+    assert_eq!(host.state.lock().unwrap().writes, [TASK.as_bytes().to_vec(), b"\r".to_vec()]);
+    assert_eq!(r.audit("aether_task"), [(true, "ok".into())]);
+    assert_eq!(r.model_calls(), 0);
+}
+
+#[test]
 fn typed_delivery_after_give_up_uses_a_card_yes_and_the_original_bytes() {
     let (r, git) = dispatched(TRUST);
     assert!(wait_for(|| said(&r, |s| s.contains("parece estar preguntándote algo"))));

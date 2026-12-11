@@ -114,7 +114,7 @@ enum Block {
 }
 
 #[derive(PartialEq)]
-enum Stop { Tools, End }
+enum Stop { Tools, EndTurn, StopSequence }
 
 struct Messages {
     fail: Fail,
@@ -226,9 +226,13 @@ impl Parser for Messages {
                 }
             }
             "content_block_stop" if self.open && index == current.map(|i| i as u64) => self.open = false,
-            "message_delta" if self.started && !self.open && !self.blocks.is_empty() => {
-                match v["delta"]["stop_reason"].as_str() {
-                    Some("end_turn" | "stop_sequence") => self.stop = Some(Stop::End),
+            "message_delta" if self.started && !self.open => {
+                let reason = v["delta"]["stop_reason"].as_str();
+                // An empty message is only meaningful as an end_turn, and still needs message_stop.
+                if self.blocks.is_empty() && (reason != Some("end_turn") || self.stop.is_some()) { return Err(invalid()); }
+                match reason {
+                    Some("end_turn") => self.stop = Some(Stop::EndTurn),
+                    Some("stop_sequence") => self.stop = Some(Stop::StopSequence),
                     Some("tool_use") => self.stop = Some(Stop::Tools),
                     Some("max_tokens" | "model_context_window_exceeded") => return Err(fail("truncated")),
                     Some("pause_turn") => return Err(fail("tool_use")),
@@ -264,8 +268,14 @@ impl Parser for Messages {
         }
         match stop {
             Stop::Tools if calls.is_empty() => return Err(fail("invalid")),
-            Stop::End if !calls.is_empty() => return Err(fail("invalid")),
-            Stop::End if text.trim().is_empty() => return Err(fail("invalid")),
+            Stop::EndTurn | Stop::StopSequence if !calls.is_empty() => return Err(fail("invalid")),
+            Stop::EndTurn | Stop::StopSequence if text.trim().is_empty() => {
+                let mut error = fail("invalid");
+                if *stop == Stop::EndTurn && (self.blocks.is_empty() || self.blocks.iter().any(|b| matches!(b, Block::Text(_)))) {
+                    error.message = "Anthropic terminó el turno sin texto. Pide un resumen de los pasos realizados antes de repetir la acción.".to_owned();
+                }
+                return Err(error);
+            }
             _ => {}
         }
         Ok(Reply { text, calls, assistant: json!({"role":"assistant","content":content}), usage, model: self.model })
