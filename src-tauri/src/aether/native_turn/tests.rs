@@ -1070,7 +1070,7 @@ const INTENT_CALL: &str = r#"{"calls":[{"tool":"web_research_intent","args":{}}]
 
 /// The query of the web search the engine waits for the user's answer on.
 fn pending_query(r: &Rig) -> Option<String> {
-    match &*r.aether.pending.lock().unwrap() { Some(Pending::Op { op: Op::WebSearch { query }, .. }) => Some(query.clone()), _ => None }
+    match &*r.aether.pending.lock().unwrap() { Some(Pending::Op { op: Op::WebSearch { query, .. }, .. }) => Some(query.clone()), _ => None }
 }
 
 /// The tool names the model's first `tools/list` showed on a turn that answers at once.

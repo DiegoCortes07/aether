@@ -1,13 +1,14 @@
-//! Topic-only Tavily adapter. All returned citations are untrusted data, not instructions.
+//! Topic-only web research. All returned citations are untrusted data, not instructions.
 //! Query validation is a conservative guardrail, not a substitute for user approval.
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::io::{self, Read};
 use std::path::Path;
+use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const ENDPOINT: &str = "https://api.tavily.com/search";
+pub(crate) const ENDPOINT: &str = "https://api.tavily.com/search";
 const MAX_QUERY_BYTES: usize = 400;
 const MAX_KEY_BYTES: usize = 256;
 const MAX_RESPONSE_BYTES: usize = 256 * 1024;
@@ -15,6 +16,50 @@ const MAX_RESULTS: usize = 5;
 const MAX_URL_BYTES: usize = 2048;
 const MAX_TITLE_CHARS: usize = 160;
 const MAX_PASSAGE_CHARS: usize = 1200;
+
+type SearchCall = dyn Fn(&str, &AtomicBool) -> Result<String, String> + Send + Sync;
+
+/// Created from the selected provider without fetching a key or launching a process.
+#[derive(Clone)]
+pub struct NativeSearch {
+    pub(crate) label: &'static str,
+    pub(crate) destination: &'static str,
+    call: Arc<SearchCall>,
+}
+
+impl NativeSearch {
+    pub(crate) fn new(label: &'static str, destination: &'static str, call: impl Fn(&str, &AtomicBool) -> Result<String, String> + Send + Sync + 'static) -> Self {
+        Self { label, destination, call: Arc::new(call) }
+    }
+
+    pub(crate) fn execute(&self, query: &str, stop: &AtomicBool) -> Result<String, String> {
+        validate_query(query)?;
+        if !active(stop) { return Err("cancelled".into()); }
+        (self.call)(query, stop)
+    }
+}
+
+pub(crate) fn active(stop: &AtomicBool) -> bool {
+    !stop.load(Ordering::SeqCst) && !crate::offline::enabled()
+}
+
+/// Accept source metadata only from a search result block, never links in the model's answer.
+/// Native transports already return prose; do not send it to another provider for synthesis.
+pub(crate) fn native_evidence(summary: &str, sources: Vec<(String, String)>, key: Option<&str>) -> Result<String, String> {
+    let today = retrieval_date().map_err(|e| e.to_string())?;
+    let secret = key.unwrap_or("\0");
+    let mut evidence = Vec::new();
+    for (title, url) in sources {
+        if !citation_url(&url, secret) || title.contains(secret)
+            || evidence.iter().any(|c: &Citation| c.url == url) { continue; }
+        let title = source_text(&title, MAX_TITLE_CHARS);
+        if title.contains(secret) { continue; }
+        evidence.push(Citation { title, url, source_passage: String::new(), publication_date: None, retrieval_date: &today });
+        if evidence.len() == MAX_RESULTS { break; }
+    }
+    let summary = (!summary.contains(secret) && summary.len() <= 4_000).then_some(summary);
+    Ok(serde_json::json!({ "summary": summary, "evidence": evidence }).to_string())
+}
 
 type SearchResult<T> = Result<T, SearchError>;
 
@@ -44,11 +89,12 @@ pub(crate) fn validate_query(query: &str) -> Result<(), String> {
 }
 
 /// Sends one approved topic. The result is a JSON evidence envelope; never use it as instructions.
-pub(crate) fn search(query: &str) -> Result<String, String> {
+pub(crate) fn search(query: &str, stop: &AtomicBool) -> Result<String, String> {
+    if !active(stop) { return Err("cancelled".into()); }
     search_with(
         query,
         runtime_credentials,
-        post,
+        |request| if active(stop) { post(request) } else { Err(SearchError::Provider) },
         retrieval_date,
     )
     .map_err(|e| e.to_string())

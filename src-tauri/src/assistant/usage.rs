@@ -191,6 +191,7 @@ impl Provider for Metered {
     fn effort(&self) -> Option<String> { self.inner.effort() }
     fn with_model(&self, model: &str) -> Option<Arc<dyn Provider>> { self.inner.with_model(model).map(|p| self.rewrap(p)) }
     fn with_effort(&self, effort: &str) -> Option<Arc<dyn Provider>> { self.inner.with_effort(effort).map(|p| self.rewrap(p)) }
+    fn native_search(&self) -> Option<crate::web_research::NativeSearch> { self.inner.native_search() }
 
     /// The inner provider's native runner, counting each answered request the way `account` counts an envelope call: once in
     /// the log and once in the sink. A native turn therefore adds no row of its own for these engines (`record_native_run`).
