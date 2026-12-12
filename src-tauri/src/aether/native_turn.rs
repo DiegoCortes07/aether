@@ -698,7 +698,8 @@ impl Aether {
         // Only the engine's own prefetch data line says «no functions»; it is swapped as an element, never inside a text.
         for line in results.iter_mut().filter(|r| r.as_str() == super::PREFETCH_DATA_LINE) { *line = NATIVE_DATA_LINE.to_owned(); }
         let limit = t.engine.input_limit(None);
-        let (prompt, _) = super::fit_prompt(t.world, t.history, t.user, &mut results, &mut omitted, &mut shortened, false, t.user_limit, limit, &suffix, t.digest, t.guests);
+        let (prompt, _, kept) = super::fit_prompt(t.world, t.history, t.user, &mut results, &mut omitted, &mut shortened, false, t.user_limit, limit, &suffix, t.digest, t.guests);
+        self.show_history_window(t.history, kept);
         // The rules travel as the system prompt (`native_tools::turn_rules`), so the stable prefix leaves the message.
         let message = prompt.strip_prefix(super::stable_prompt_prefix())?;
         let mut sources = std::mem::take(t.sources);

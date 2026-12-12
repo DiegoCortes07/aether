@@ -106,6 +106,7 @@ use std::hash::{Hash, Hasher};
 
 mod panel;
 mod merge;
+mod context_window;
 mod mission_card;
 mod constellation;
 mod memory_confirmation;
@@ -268,6 +269,7 @@ impl Entry {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Entry {
     User(Sent),
+    Context(context_window::Divider),
     Aether { text: String, is_final: bool },
     /// What the answer just before it leaves to the user to choose (`AetherEvent::Options`, chat-decision-selector
     /// S1b): the labels of its buttons, and how they are lit. Drawn as a selector that hugs its answer. Never sent to
@@ -470,7 +472,7 @@ impl Laid {
             Entry::Suggestions { labels, open } => (labels, open).hash(&mut hasher),
             Entry::Confirm { title, what, .. } => (title, what).hash(&mut hasher),
             Entry::Done { who, project, .. } | Entry::Paused { who, project, .. } => (who, project).hash(&mut hasher),
-            Entry::Usage(_) | Entry::Choice(_) => {}
+            Entry::Context(_) | Entry::Usage(_) | Entry::Choice(_) => {}
         }
         hasher.finish()
     }
@@ -666,6 +668,7 @@ impl Log {
         for t in turns {
             self.push(if t.role == "user" { Entry::User(Sent::at(&t.text, t.ts)) } else { Entry::Aether { text: t.text.clone(), is_final: true } });
         }
+        self.resume_window();
     }
 
     #[cfg(test)]
@@ -775,6 +778,7 @@ impl Log {
         let Some(at) = self.entries.iter().rposition(|e| matches!(e, Entry::User(sent) if sent.text == user)) else { return false };
         let tail: Vec<Entry> = self.entries.drain(at..).skip(1).filter(|e| matches!(e, Entry::Output { .. } | Entry::Usage(_))).collect();
         self.entries.extend(tail);
+        self.entries.retain(|e| !matches!(e, Entry::Context(_)));
         self.draft = None;
         true
     }
@@ -837,7 +841,7 @@ impl Log {
                 })
             }
             Entry::MissionCard(card) => Entry::MissionCard(sanitize_mission_card(card)),
-            Entry::Diff(_) | Entry::Check { .. } => entry,
+            Entry::Context(_) | Entry::Diff(_) | Entry::Check { .. } => entry,
         };
         self.push_clean(entry);
     }
@@ -2244,6 +2248,7 @@ fn entry_lines(entry: &Entry, width: usize, place: Place, hits: &mut Vec<selecto
     let aether = base().fg(LAVENDER);
     match entry {
         Entry::User(sent) => user_lines(sent, inner),
+        Entry::Context(divider) => divider.lines(inner),
         Entry::Aether { text, is_final: true } => headed(answer_body(text, inner), aether.add_modifier(Modifier::BOLD)),
         Entry::Aether { text, is_final: false } if place.draft => {
             let mut lines = markdown(&provisional(text), inner, Paper::CHAT);

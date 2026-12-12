@@ -84,6 +84,7 @@ mod direct_investigation;
 mod grounded_followup;
 mod prefetch;
 mod thread;
+pub(crate) mod history_window;
 mod research;
 pub(crate) mod console_queue;
 
@@ -226,6 +227,7 @@ pub type EventSink = Arc<dyn Fn(&AetherEvent) + Send + Sync>;
 /// Local TUI delivery metadata, not part of the public or serialized event.
 pub(crate) enum ConsoleMessage {
     Merge(merge_activity::Update),
+    Context(history_window::Window),
     Event(ConsoleEvent),
     MissionCard { card: mission_card::MissionCard, launch: bool },
     LaunchEcho { id: String, text: String },
@@ -1252,7 +1254,7 @@ const WORLD_CLIP: &str = "\n[world truncated due to context limit]";
 
 /// Fits one step's prompt inside `limit` bytes: shortens then drops oldest tool results first, then drops oldest
 /// history turns, and finally truncates `world` on a char boundary if the base prompt still exceeds `limit`.
-/// Returns `(prompt, base_len)` where `base_len` reflects the effective history and world kept for `per_result`.
+/// Returns `(prompt, base_len, kept_turns)` after fitting both history and world. The TUI observes only this final window.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn fit_prompt(
     world: &str,
@@ -1267,7 +1269,7 @@ pub(crate) fn fit_prompt(
     suffix: &str,
     digest: &str,
     guests: &known_sessions::Guests,
-) -> (String, usize) {
+) -> (String, usize, usize) {
     const NOTICE: &str = "[tool results omitted due to context limit]\n";
     let recent = &history[history.len().saturating_sub(HISTORY_TURNS)..];
     let mut hist_skip = 0usize;
@@ -1312,7 +1314,7 @@ pub(crate) fn fit_prompt(
     let active_world = world_buf.as_deref().unwrap_or(world);
     let active_hist = &recent[hist_skip..];
     let base = build_prompt_sized(active_world, active_hist, user, NOTICE, true, user_limit, context::TOOL_RESULTS_BYTES, guests).len() + suffix.len();
-    (prompt, base)
+    (prompt, base, active_hist.len())
 }
 
 /// What the model is told when AETHER cut the user's message at the engine's limit (`user_chars`): the rest never reached
@@ -2881,10 +2883,11 @@ impl Aether {
             let research_request = typed_research.filter(|_| step == 1 && !seeded && results.is_empty() && !last && plan.is_empty());
             let research_tool = if research_request.is_some() { research::INTENT_CATALOGUE } else { "" };
             let suffix = format!("{cut}{live_test}{pipelines}{github}{mcp}{plan}{autonomy}{progress}{nudge}{chain}{depth}");
-            let (mut prompt, base) = fit_prompt(
+            let (mut prompt, base, kept) = fit_prompt(
                 &world, history, user, &mut results, &mut omitted, &mut shortened, last, user_limit,
                 limit.saturating_sub(research_tool.len()), &suffix, &digest, &guests,
             );
+            self.show_history_window(history, kept);
             // Reserve the exact bytes above; insert at the trusted boundary, not after the user.
             if !research_tool.is_empty() { prompt.insert_str(stable_prompt_prefix().len(), research_tool); }
             let base = base + research_tool.len();

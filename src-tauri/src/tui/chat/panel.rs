@@ -203,7 +203,7 @@ const STATE_HEARD: &str = "escuchando";
 /// (`motion.rs`, 10 fps). While one of them is on screen the loop wakes for every frame.
 const FRAME: Duration = crate::tui::motion::FRAME;
 /// What the log puts before a message the user spoke, so a transcription reads differently from typed text.
-const VOICE_MARK: &str = "🎙 ";
+pub(super) const VOICE_MARK: &str = "🎙 ";
 const CLIPBOARD_NOTE_TTL: Duration = Duration::from_secs(3);
 
 /// What the panel needs from AETHER; `aether::Aether` is the real one.
@@ -2385,6 +2385,10 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                     }
                     Ok(PanelEvent::Console(aether::ConsoleMessage::MissionCard { card, launch })) => {
                         changed |= self.log.apply_mission_card(card, launch);
+                        continue;
+                    }
+                    Ok(PanelEvent::Console(aether::ConsoleMessage::Context(window))) => {
+                        changed |= self.log.show_window(window);
                         continue;
                     }
                     Ok(PanelEvent::Console(aether::ConsoleMessage::Merge(update))) => {

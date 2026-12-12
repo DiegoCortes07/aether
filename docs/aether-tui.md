@@ -4365,3 +4365,14 @@ The footer counts observed child agents and commits when known. «sin datos» is
 launch. The local console updates the same mission ID without adding a message per refresh. Only an exact
 redundant success notice is folded into that card; warnings, independent answers and approvals stay visible.
 This does not rewrite stored turns or the reports sent to non-terminal clients.
+
+### Where context starts
+
+«↑ Fuera de contexto» separates older visible turns from the history included in the last model request.
+On resume it marks the hard maximum first. The next model request replaces that estimate using the history
+actually kept by `fit_prompt` in both transports. The current user request is separate. Tool rows and local
+notices do not count; a hidden options note can consume a slot. Turn text can still be shortened independently.
+
+«Hechos fijados» shows only available thread context, not guesses from the cursor or from a chat reply.
+With no facts it says «sin datos» at the boundary. `history_window::visible_facts` is the single display
+hook for future pinned facts. It does not store facts, summarize turns or change `/compact`.
