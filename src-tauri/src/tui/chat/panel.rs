@@ -229,6 +229,8 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
     fn live_roots(&self) -> Vec<String> { Vec::new() }
     /// Trusted run-local worktree/source pairs; empty for engines without mission metadata.
     fn mission_project_groups(&self) -> Vec<(String, String)> { Vec::new() }
+    /// Explicitly reserved mission pairs; text similarity never creates a comparison badge.
+    fn mission_comparisons(&self) -> Vec<crate::persistence::missions::MissionComparison> { Vec::new() }
     /// The missions of this run that wait for the user (bandeja S2): failed, or with a branch ready to integrate. Read
     /// from memory; empty for engines without missions.
     fn inbox_missions(&self) -> Vec<aether::dispatch::tools::MissionNote> { Vec::new() }
@@ -333,6 +335,9 @@ impl Engine for aether::Aether {
     }
     fn mission_project_groups(&self) -> Vec<(String, String)> {
         aether::Aether::mission_project_groups(self)
+    }
+    fn mission_comparisons(&self) -> Vec<crate::persistence::missions::MissionComparison> {
+        self.live_memory().map_or_else(Vec::new, |memory| memory.mission_comparisons())
     }
     fn inbox_missions(&self) -> Vec<aether::dispatch::tools::MissionNote> { aether::Aether::inbox_missions(self) }
     fn sent_request(&self, hosted: Option<&str>, prompt: Option<&str>) -> Result<aether::SentRequest, String> { aether::Aether::sent_request(self, hosted, prompt) }
@@ -729,6 +734,10 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
 
     pub(in crate::tui) fn mission_briefs(&self) -> Vec<crate::persistence::MissionBrief> {
         self.engine.as_ref().and_then(|e| e.live_memory()).map_or_else(Vec::new, |m| m.mission_briefs())
+    }
+
+    pub(in crate::tui) fn mission_comparisons(&self) -> Vec<crate::persistence::missions::MissionComparison> {
+        self.engine.as_ref().map_or_else(Vec::new, |engine| engine.mission_comparisons())
     }
 
     /// A chat over `engine`. It opens empty (S27): the turns of earlier sessions stay stored, and the engine still gives
