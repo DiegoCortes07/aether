@@ -2555,7 +2555,7 @@ impl Drop for KeyDir {
     fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
 }
 
-struct Silent;
+pub(super) struct Silent;
 impl crate::assistant::Provider for Silent {
     fn name(&self) -> &'static str { "agy" }
     fn model(&self) -> String { "silent".into() }

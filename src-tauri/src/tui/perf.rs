@@ -33,6 +33,8 @@ const STORE_CAP: usize = 5_000;
 /// The screen the measurements draw: a maximized console.
 const SCREEN: (u16, u16) = (200, 50);
 
+mod mission_latency;
+
 struct Quiet;
 
 impl chat::Engine for Quiet {
