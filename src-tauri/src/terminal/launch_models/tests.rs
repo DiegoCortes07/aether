@@ -56,11 +56,11 @@ fn gentle_shell_lists_what_the_source_lists_seed_first_and_drops_what_it_no_long
     let ids: Vec<&str> = actual.iter().map(|c| c.id.as_str()).collect();
     assert_eq!(ids, ["antigravity/gemini-4-neon", "antigravity/gemini-5-xenon", "antigravity/gemini-pro-orchestrator"]);
     assert_eq!(actual[0].efforts.as_deref(), Some(GENTLE_THINKING));
-    assert_eq!(actual[1].efforts.as_deref(), Some(GENTLE_THINKING));
+    assert_eq!(actual[1].efforts, None, "a new name is not evidence of compatible thinking levels");
     assert_eq!(actual[2].efforts.as_deref(), Some(&["off"][..]));
     assert_eq!(gentle_shell_names(), ids);
     assert_eq!(gentle_shell_efforts_for("antigravity/gemini-pro-orchestrator"), ["off"]);
-    assert_eq!(gentle_shell_efforts_for("antigravity/gemini-5-xenon"), GENTLE_THINKING);
+    assert!(gentle_shell_efforts_for("antigravity/gemini-5-xenon").is_empty());
 }
 
 #[test]

@@ -552,7 +552,7 @@ mod discovered {
             let _guard = discovery::inject_snapshot(source, Snapshot { refreshing: true, ..Default::default() });
             let (rows, note) = selection("local");
             assert!(rows.is_empty());
-            assert!(note.contains("Consulta pendiente") && note.contains("Actualización pendiente"), "{note}");
+            assert!(note.contains("Consulta pendiente") && !note.contains("Actualización pendiente"), "avoid duplicate pending notices: {note}");
             assert!(!note.contains("Última lista conocida"));
         }
     }

@@ -19,6 +19,8 @@ pub(crate) struct View {
     pub models: Vec<String>,
     pub preferred: Option<String>,
     pub catalog_available: bool,
+    /// Provenance of the frozen list, distinct from request warnings returned to the caller.
+    pub catalog_note: Option<String>,
     /// Why what the request chose was dropped (an unknown model, an effort the model does not take, a profile that is
     /// not saved): the choice opens instead of a refusal and says this above its list.
     pub note: Option<String>,
@@ -272,10 +274,10 @@ impl Aether {
         let fixture = self.launch_fixture.lock().unwrap().clone();
         #[cfg(not(test))]
         let fixture: Option<Vec<launch_models::Choice>> = None;
-        let catalog = match fixture {
-            Some(v) if v.is_empty() => None,
-            Some(v) => Some(v),
-            None => launch_models::for_program(program),
+        let (catalog, mut catalog_note) = match fixture {
+            Some(v) if v.is_empty() => (None, None),
+            Some(v) => (Some(v), None),
+            None => launch_models::selection(program),
         };
         let catalog_available = catalog.is_some();
         let mut catalog = catalog.unwrap_or_default();
@@ -285,6 +287,7 @@ impl Aether {
             if let Some(model) = preferred.as_deref().filter(|m| crate::terminal::protocol::validate_model(m).is_ok()) {
                 if !catalog.iter().any(|choice| choice.id == model) {
                     catalog.push(launch_models::Choice { id: model.to_owned(), efforts: None });
+                    if let Some(note) = &mut catalog_note { note.push_str(" · Modelo solicitado sin verificar"); }
                 }
             }
         }
@@ -334,7 +337,7 @@ impl Aether {
             None => request.agent_reason().filter(|_| own).unwrap_or_default().to_owned(),
         };
         let view = View {
-            id: id.to_owned(), program: program.to_owned(), preferred: preferred.filter(|p| models.contains(p)), models, catalog_available, note,
+            id: id.to_owned(), program: program.to_owned(), preferred: preferred.filter(|p| models.contains(p)), models, catalog_available, catalog_note, note,
             gentle, efforts, effort, brief, recommended, task: dispatch::router::brief(request.purpose(), PURPOSE_CHARS), reason, star, tabs: Vec::new(),
         };
         (view, catalog)

@@ -359,6 +359,63 @@ fn auto_has_no_model_step() {
 }
 
 #[test]
+fn model_picker_distinguishes_empty_stale_and_fallback_catalogs() {
+    use crate::assistant::discovery::{self, Found, Issue, Snapshot, Source};
+    let fallback = models_step("claude", None);
+    let screen = |picker: &Picker| drawn(135, 34, picker).0.join("\n");
+    assert!(screen(&fallback).contains("Semilla de respaldo"));
+    let _guard = discovery::inject(Source::Claude, vec![]);
+    let empty = models_step("claude", None);
+    assert!(empty.no_match());
+    assert!(empty.cursor_model().is_none());
+    let text = screen(&empty);
+    assert!(text.contains("La fuente no informa de modelos disponibles"), "{text}");
+    assert!(!text.contains("claude-sonnet-5-5"));
+    drop(_guard);
+    let stale = Snapshot {
+        issue: Some(Issue::Failed),
+        list: Some(vec![Found { id: "claude-next".into(), display: None, efforts: None, default_effort: None }].into()),
+        ..Default::default()
+    };
+    let _guard = discovery::inject_snapshot(Source::Claude, stale);
+    let picker = models_step("claude", None);
+    assert_eq!(picker.cursor_model(), Some(("claude", "claude-next")));
+    let text = screen(&picker);
+    assert!(text.contains("Claude Code") && text.contains("Última lista conocida · no se pudo actualizar"), "{text}");
+    assert!(!picker.row_text(0).contains("predeterminado"));
+}
+
+#[test]
+fn an_open_picker_updates_after_the_background_request_without_resetting_search() {
+    use crate::assistant::discovery::{self, Found, Snapshot, Source};
+    let _pending = discovery::inject_snapshot(Source::Agy, Snapshot { refreshing: true, ..Default::default() });
+    let mut picker = models_step("agy", None);
+    picker.set_filter(Some("xenon"));
+    assert!(!picker.refresh_pending());
+    assert!(picker.no_match());
+    drop(_pending);
+    let _ready = discovery::inject(Source::Agy, vec![Found {
+        id: "gemini-5-xenon".into(), display: None, efforts: None, default_effort: None,
+    }]);
+    assert!(picker.refresh_pending());
+    assert_eq!(picker.cursor_model(), Some(("agy", "gemini-5-xenon")));
+    assert_eq!(picker.models.as_ref().unwrap().query.as_deref(), Some("xenon"));
+    assert!(!picker.refresh_pending());
+}
+
+#[test]
+fn an_empty_free_catalog_offers_manual_entry_without_a_model_to_save() {
+    use crate::assistant::discovery::{self, Source};
+    let _guard = discovery::inject(Source::Api("local"), vec![]);
+    let mut p = Picker::new(&[cap("local", true, None, None)], Some("local"));
+    assert!(p.open_models("local", None));
+    assert_eq!(p.cursor_model(), None);
+    let rendered = drawn(140, 30, &p).0.join("\n");
+    assert!(rendered.contains("/model <nombre>") && rendered.contains("sin verificar"), "{rendered}");
+    assert!(rendered.contains("La fuente no informa de modelos disponibles"), "{rendered}");
+}
+
+#[test]
 fn a_free_engine_lists_discovered_models_without_marking_a_default() {
     use crate::assistant::discovery::{self, Found, Source};
     let _guard = discovery::inject(Source::Api("openrouter"), vec![
@@ -454,9 +511,10 @@ fn a_click_row_maps_through_the_scroll_offset() {
     }
     let (_, body, area) = drawn(80, 12, &p);
     let inner = theme::block("Proveedor").inner(area);
-    let last_visual = inner.height - 1;
-    assert_eq!(row_at(&p, area, ratatui::layout::Position::new(inner.x, inner.y + last_visual)), Some(17), "the bottom row is the last model");
-    assert_eq!(row_at(&p, area, ratatui::layout::Position::new(inner.x, inner.y)), Some(18 - usize::from(inner.height)));
+    let rows = inner.height - p.notice_lines(inner.width.into()).len() as u16;
+    assert_eq!(row_at(&p, area, ratatui::layout::Position::new(inner.x, inner.y + rows)), None, "the source status is not a model");
+    assert_eq!(row_at(&p, area, ratatui::layout::Position::new(inner.x, inner.y + rows - 1)), Some(17), "the bottom selectable row is the last model");
+    assert_eq!(row_at(&p, area, ratatui::layout::Position::new(inner.x, inner.y)), Some(18 - usize::from(rows)));
     assert_eq!(row_at(&p, area, ratatui::layout::Position::new(area.x, area.y)), None, "the border is not a row");
     let _ = body;
 }
