@@ -1,4 +1,5 @@
 use super::*;
+use crate::aether::native_turn::NativeSession;
 use crate::assistant::availability::tests::Tmp;
 use serde_json::json;
 use std::sync::atomic::Ordering;
@@ -179,6 +180,101 @@ fn the_command_has_every_guard_flag_native_tools_and_neither_safe_mode_nor_max_t
     // Without an effort the line is the one before efforts existed.
     let plain = args_of(&runner.command("test-model", None, std::path::Path::new("m.json"), std::path::Path::new("r.txt")));
     assert!(!plain.iter().any(|a| a == "--effort"));
+}
+
+#[test]
+fn saved_chat_resumes_only_the_explicit_provider_uuid_with_fresh_restricted_config_and_images() {
+    const UUID: &str = "123e4567-e89b-42d3-a456-426614174000";
+    let body = format!(
+        "fs.appendFileSync('calls.jsonl', JSON.stringify({{argv, input, config: JSON.parse(fs.readFileSync(flag('--mcp-config'), 'utf8'))}}) + '\\n'); init(); done('answer', {{session_id: '{UUID}'}});"
+    );
+    let (runner, dir) = fake(&body);
+    let cancel = AtomicBool::new(false);
+    let session = NativeSession::new(None);
+    let image = crate::aether::images::ImageInput { media_type: "image/png", bytes: vec![137, 80, 78, 71] };
+    let images = [image];
+    let first_config = json!({"mcpServers":{"aether":{"command":"aether-tui","args":["--mcp-bridge","--pipe","aether-mcp-one","--token","FIRST-TURN-TOKEN"]}}});
+    let first = NativeRequest { system: "SYSTEM", prompt: "first turn", mcp_config: first_config.clone(), max_turns: 2, wall_clock: Duration::from_secs(5), model: None, effort: None, images: &images };
+
+    let answer = runner.run_chat(&first, &cancel, &|_| {}, &session).unwrap();
+    assert_eq!(answer.text, "answer");
+    assert_eq!(session.observed().as_deref(), Some(UUID), "only the provider session metadata is saved");
+
+    let resumed = NativeSession::new(session.observed());
+    let second_config = json!({"mcpServers":{"aether":{"command":"aether-tui","args":["--mcp-bridge","--pipe","aether-mcp-two","--token","SECOND-TURN-TOKEN"]}}});
+    let second = NativeRequest { system: "SYSTEM", prompt: "second turn", mcp_config: second_config.clone(), max_turns: 2, wall_clock: Duration::from_secs(5), model: None, effort: None, images: &images };
+    runner.run_chat(&second, &cancel, &|_| {}, &resumed).unwrap();
+
+    let records: Vec<Value> = std::fs::read_to_string(dir.0.join("workspace").join("calls.jsonl")).unwrap()
+        .lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert_eq!(records.len(), 2);
+    for (record, expected_config) in records.iter().zip([first_config, second_config]) {
+        let args = record["argv"].as_array().unwrap();
+        assert!(!args.iter().any(|arg| arg == "--no-session-persistence"), "saved chat turns must allow Claude to persist: {args:?}");
+        for guard in ["--tools", "--restricted", "--strict-mcp-config", "--allowedTools", "mcp__aether", "--disable-slash-commands", "--no-chrome", "--permission-mode", "dontAsk", "--permission-prompts", "none"] {
+            assert!(args.iter().any(|arg| arg == guard), "guard {guard} remains enabled: {args:?}");
+        }
+        assert_eq!(record["config"], expected_config, "each turn gets its fresh MCP config");
+        assert_eq!(record["input"]["message"]["content"][0]["source"]["data"], "iVBORw==", "attached images remain on chat turns");
+    }
+    let first_args = records[0]["argv"].as_array().unwrap();
+    let second_args = records[1]["argv"].as_array().unwrap();
+    assert!(!first_args.iter().any(|arg| arg == "--resume"), "a new chat never attaches to an ambient session");
+    let resume_at = second_args.iter().position(|arg| arg == "--resume").expect("explicit provider UUID resume flag");
+    assert_eq!(second_args[resume_at + 1], UUID);
+    let config_paths: Vec<_> = records.iter().map(|record| {
+        let args = record["argv"].as_array().unwrap();
+        args[args.iter().position(|arg| arg == "--mcp-config").unwrap() + 1].as_str().unwrap()
+    }).collect();
+    assert_ne!(config_paths[0], config_paths[1], "each chat turn uses a newly written MCP config file");
+    assert_gone(&dir);
+}
+
+#[test]
+fn chat_does_not_accept_an_assistant_message_id_as_a_provider_session() {
+    const FAKE_ID: &str = "123e4567-e89b-42d3-a456-426614174000";
+    let body = format!(
+        "init(); emit({{type:'assistant', message:{{id:'{FAKE_ID}', role:'assistant', content:[{{type:'text', text:'ordinary assistant output'}}]}}}}); done('answer');"
+    );
+    let (runner, dir) = fake(&body);
+    let cancel = AtomicBool::new(false);
+    let session = NativeSession::new(None);
+    let config = config();
+    let req = request(&config, 2, Duration::from_secs(5));
+
+    assert!(runner.run_chat(&req, &cancel, &|_| {}, &session).is_ok());
+    assert_eq!(session.observed(), None, "assistant message IDs are not trusted session metadata");
+    assert_gone(&dir);
+}
+
+#[test]
+fn chat_accepts_a_strict_session_uuid_from_system_init_metadata() {
+    const UUID: &str = "123e4567-e89b-42d3-a456-426614174000";
+    let body = format!(
+        "emit({{type:'system', subtype:'init', session_id:'{UUID}', mcp_servers:[{{name:'aether',status:'connected'}}], tools:['mcp__aether__echo']}}); done('answer');"
+    );
+    let (runner, dir) = fake(&body);
+    let cancel = AtomicBool::new(false);
+    let session = NativeSession::new(None);
+    let config = config();
+    let req = request(&config, 2, Duration::from_secs(5));
+
+    assert!(runner.run_chat(&req, &cancel, &|_| {}, &session).is_ok());
+    assert_eq!(session.observed().as_deref(), Some(UUID), "system/init is trusted transport metadata");
+    assert_gone(&dir);
+}
+
+#[test]
+fn chat_ignores_non_uuid_session_metadata() {
+    let (runner, dir) = fake("init(); done('answer', {session_id:'assistant-session-not-a-uuid'});");
+    let cancel = AtomicBool::new(false);
+    let session = NativeSession::new(None);
+    let config = config();
+    let req = request(&config, 2, Duration::from_secs(5));
+
+    assert!(runner.run_chat(&req, &cancel, &|_| {}, &session).is_ok());
+    assert_eq!(session.observed(), None, "Claude session persistence accepts only strict UUID metadata");
+    assert_gone(&dir);
 }
 
 #[test]
