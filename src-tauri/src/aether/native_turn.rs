@@ -105,8 +105,8 @@ pub(crate) struct NativeAnswer { pub text: String, #[allow(dead_code)] pub model
 
 /// An explicit capability granted only to a saved chat turn. An ordinary invocation
 /// (including an independent review) must never attach to an ambient CLI conversation.
-pub(crate) struct NativeSession {
-    pub resume: Option<String>,
+pub struct NativeSession {
+    pub(crate) resume: Option<String>,
     reported: Mutex<Option<String>>,
     conflicting: AtomicBool,
 }
@@ -138,6 +138,8 @@ impl NativeSession {
         let reported = self.reported.lock().unwrap();
         if self.conflicting.load(Ordering::Relaxed) { None } else { reported.clone() }
     }
+
+    pub(crate) fn invalidate(&self) { self.conflicting.store(true, Ordering::Relaxed); }
 }
 
 /// The provider side of a native turn (implemented per engine: claude, codex, the APIs).
