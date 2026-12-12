@@ -16,6 +16,8 @@ use std::{ffi::OsString, path::PathBuf, process::Command, sync::{atomic::AtomicB
 pub const DEFAULT_MODEL: &str = "claude-sonnet-5-5";
 pub const TOOL_USE: &str = "Claude Code intentó usar herramientas; respuesta descartada.";
 
+mod web_search;
+
 /// Every flag but `--model`, in order. Sources are the `claude --help` lines quoted in docs/aether-providers.md.
 const ARGS: [&str; 15] = [
     "-p", "--output-format", "json",
@@ -154,6 +156,10 @@ pub(crate) fn parse_usage(value: &Value) -> Option<Usage> {
 impl Provider for ClaudeProvider {
     fn name(&self) -> &'static str { "claude" }
     fn model(&self) -> String { self.model.clone() }
+
+    fn native_search(&self) -> Option<crate::web_research::NativeSearch> {
+        Some(web_search::capability(self))
+    }
 
     fn with_model(&self, model: &str) -> Option<Arc<dyn Provider>> {
         if !valid_model(model) { return None; }

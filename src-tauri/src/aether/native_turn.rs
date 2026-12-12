@@ -302,7 +302,7 @@ impl TurnTools {
             return (format!("{}: el modo plan está activo, así que no se preguntó nada al usuario ni se ejecutó nada", research::INTENT), true);
         }
         let _transport = crate::persistence::transport_scope("mcp");
-        let question = self.aether.propose_web_search(research::intent_topic(request));
+        let question = self.aether.propose_web_search(research::intent_topic(request), &self.aether.assistant.engine_snapshot());
         let call = Call { tool: research::INTENT.to_owned(), args: json!({}) };
         self.asked.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(Asked { question, call, later: Vec::new(), intent: true });
         self.cancel.store(true, Ordering::SeqCst);
