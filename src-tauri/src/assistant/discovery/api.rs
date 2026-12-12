@@ -6,7 +6,7 @@
 //! Nothing is logged, written to disk or echoed: the key is a local variable, sent only as `Authorization: Bearer`,
 //! and a failed read is a `None` with no provider text in it.
 
-use super::{finish, found, safe_id, Found, MAX_BYTES};
+use super::{unique, found, safe_id, Found, MAX_BYTES, Issue, Outcome, Report};
 use crate::deepseek_balance::KeyStore;
 use std::io::Read;
 use std::time::Duration;
@@ -51,7 +51,7 @@ pub(crate) fn needs_key(id: &str) -> bool {
 }
 
 /// The engine's key, read like a turn: the OS credential store first, then the environment variable. `local` has none.
-fn key_of(id: &str) -> Option<String> {
+pub(super) fn key_of(id: &str) -> Option<String> {
     match id {
         "deepseek" => crate::deepseek_balance::deepseek_with_env().get().ok().flatten(),
         "local" => None,
@@ -64,14 +64,15 @@ fn key_of(id: &str) -> Option<String> {
     }
 }
 
-/// Production fetch of one API engine: build the URL, read the key, and, when a keyed engine has no key, return `None`
-/// before any request is made.
-pub(crate) fn fetch_engine(id: &str) -> Option<Vec<Found>> {
-    fetch_engine_with(id, || key_of(id), None)
+pub(super) fn fetch_report(id: &str, url: Option<&str>, key: Option<&str>) -> Outcome {
+    if needs_key(id) && key.is_none() { return Err(Issue::Failed); }
+    let models = fetch_models(url.ok_or(Issue::Failed)?, key, API_TIMEOUT).ok_or(Issue::Failed)?;
+    Ok(Report { models, source_updated_at: None })
 }
 
 /// The testable core of `fetch_engine`: `base` overrides the built URL (a test points it at a loopback mock server),
 /// `read_key` is the key source. A keyed engine with no key returns `None` without any network request.
+#[cfg(test)]
 fn fetch_engine_with(id: &str, read_key: impl Fn() -> Option<String>, base: Option<&str>) -> Option<Vec<Found>> {
     let url = match base {
         Some(base) => format!("{}/models", base.trim_end_matches('/')),
@@ -123,7 +124,7 @@ pub(crate) fn parse_openai_models(text: &str) -> Option<Vec<Found>> {
             .or_else(|| model.get("name").and_then(|v| v.as_str()));
         out.push(found(id, display));
     }
-    finish(out)
+    (!out.is_empty()).then(|| unique(out))
 }
 
 /// Whether `id` is an obvious non-chat model (case-insensitive substring).

@@ -84,18 +84,129 @@ fn opencode_reads_provider_slash_model_lines() {
 }
 
 #[test]
-fn garbage_and_empty_input_is_no_catalog() {
-    for text in ["", "garbage", "{}", "[]", "\n\n"] {
+fn unrecognized_input_is_not_a_catalog() {
+    for text in ["garbage", "{}", "[]"] {
         assert!(parse_codex(text).is_none(), "codex {text:?}");
         assert!(parse_claude(text).is_none(), "claude {text:?}");
         assert!(parse_agy(text).is_none(), "agy {text:?}");
         assert!(parse_gentle_shell(text).is_none(), "gentle-shell {text:?}");
         assert!(parse_opencode(text).is_none(), "opencode {text:?}");
     }
-    assert!(parse_codex(r#"{"models":[{"slug":"x","visibility":"hide"}]}"#).is_none());
+}
+
+#[test]
+fn a_valid_empty_catalog_is_not_an_unrecognized_format() {
+    assert_eq!(parse_codex(r#"{"models":[]}"#), Some(vec![]));
+    assert_eq!(parse_claude(r#"{"catalog":{"config":{"models":[]}}}"#), Some(vec![]));
+    assert_eq!(parse_codex(r#"{"models":[{"slug":"x","visibility":"hide"}]}"#), Some(vec![]));
+    assert!(parse_codex(r#"{"models":[{"new_key":"x"}]}"#).is_none());
+    assert_eq!(parse_opencode(""), Some(vec![]));
+    assert!(parse_opencode("unexpected output").is_none());
+}
+
+#[test]
+fn unchanged_success_and_failure_update_different_dates_on_disk() {
+    let dir = Scratch::new();
+    let script: Script = Arc::new(Mutex::new(vec![Some(one("fresh")), Some(one("fresh")), None, Some(vec![])]));
+    let cat = Catalogs::simulated(scripted(script, Arc::new(AtomicUsize::new(0)), Duration::ZERO), Some(dir.0.clone()));
+    let saved = || -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(dir.0.join(filename(Source::Codex))).unwrap()).unwrap()
+    };
+    let now = Instant::now();
+    cat.current(Source::Codex, now);
+    let first = saved();
+    assert!(first["last_change"].is_number());
+    std::thread::sleep(Duration::from_millis(25));
+    cat.current(Source::Codex, now + FILE_TTL);
+    let second = saved();
+    assert_eq!(first["last_change"], second["last_change"]);
+    assert!(second["last_success"].as_u64() > first["last_success"].as_u64());
+    std::thread::sleep(Duration::from_millis(25));
+    assert_eq!(ids(&cat.current(Source::Codex, now + FILE_TTL * 2).unwrap()), ["fresh"]);
+    let stale = saved();
+    assert_eq!(stale["last_success"], second["last_success"]);
+    assert!(stale["last_attempt"].as_u64() > second["last_attempt"].as_u64());
+    assert!(cat.current(Source::Codex, now + FILE_TTL * 2 + RETRY_AFTER).unwrap().is_empty());
+    assert_eq!(saved()["models"], json!([]));
+    assert_ne!(saved()["last_change"], first["last_change"]);
 }
 
 // ---- cache ---------------------------------------------------------------------------------
+
+fn request(source: Source) -> Request {
+    Request { source, url: None, key: None, path: None }
+}
+
+fn filename(source: Source) -> String {
+    format!("{}.json", request(source).scope())
+}
+
+type Fetch = dyn Fn(Source) -> Option<Vec<Found>> + Send + Sync;
+
+impl Catalogs {
+    fn simulated(fetch: Box<Fetch>, dir: Option<PathBuf>) -> Arc<Self> {
+        Self::new(Box::new(move |req| {
+            let models = fetch(req.source).ok_or(Issue::Failed)?;
+            Ok(Report { models, source_updated_at: None })
+        }), dir)
+    }
+
+    fn current(self: &Arc<Self>, source: Source, now: Instant) -> Option<Arc<[Found]>> {
+        self.snapshot(request(source), now).list
+    }
+}
+
+#[test]
+fn switching_connections_never_reuses_a_list_or_an_in_flight_refresh() {
+    let dir = Scratch::new();
+    let api = |port, key: &str| Request {
+        url: Some(format!("http://127.0.0.1:{port}/v1/models")),
+        key: Some(key.to_owned()), ..request(Source::Api("mock"))
+    };
+    let a = || api(8888, "sk-secret-a");
+    let b = || api(8889, "sk-secret-a");
+    let c = || api(8888, "sk-secret-b");
+    let cat = Catalogs::new(Box::new(|req| {
+        if req.url.as_ref().unwrap().contains("8888") && req.key.as_deref() == Some("sk-secret-a") {
+            Ok(Report { models: one("unseeded"), source_updated_at: Some("2026-01-01".into()) })
+        } else { Err(Issue::Failed) }
+    }), Some(dir.0.clone()));
+    let now = Instant::now();
+    let until_done = |req: &dyn Fn() -> Request| {
+        let deadline = now + Duration::from_secs(5);
+        loop {
+            let snapshot = cat.snapshot(req(), now);
+            if !snapshot.refreshing { break snapshot; }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    assert!(cat.snapshot(a(), now).list.is_none());
+    assert!(cat.snapshot(b(), now).list.is_none());
+    let first = until_done(&a);
+    assert_eq!(ids(&first.list.unwrap()), ["unseeded"]);
+    assert_eq!(first.dates.source_updated_at.as_deref(), Some("2026-01-01"));
+    for other in [&b as &dyn Fn() -> Request, &c] {
+        let snapshot = until_done(other);
+        assert!(snapshot.list.is_none());
+        assert_eq!(snapshot.issue, Some(Issue::Failed));
+    }
+    for item in std::fs::read_dir(&dir.0).unwrap().flatten() {
+        assert!(!item.file_name().to_string_lossy().contains("sk-secret"));
+        assert!(!std::fs::read_to_string(item.path()).unwrap().contains("sk-secret"));
+    }
+    let restart = Catalogs::new(Box::new(|_| Err(Issue::Failed)), Some(dir.0.clone()));
+    assert!(restart.snapshot(b(), now).list.is_none());
+    assert_eq!(ids(&restart.snapshot(a(), now).list.unwrap()), ["unseeded"]);
+}
+
+#[test]
+fn source_dates_are_independent_of_read_time_and_format_failures() {
+    let doc = json!({"fetched_at":"2026-12-10T00:00:00Z"});
+    assert_eq!(source_date(&doc).as_deref(), Some("2026-12-10T00:00:00Z"));
+    let cat = Catalogs::new(Box::new(|_| Err(Issue::Unrecognized)), None);
+    assert_eq!(cat.snapshot(request(Source::Codex), Instant::now()).issue, Some(Issue::Unrecognized));
+}
 
 type Script = Arc<Mutex<Vec<Option<Vec<Found>>>>>;
 
@@ -113,7 +224,7 @@ fn scripted(script: Script, calls: Arc<AtomicUsize>, delay: Duration) -> Box<Fet
 fn a_file_source_is_read_once_per_ttl() {
     let calls = Arc::new(AtomicUsize::new(0));
     let script: Script = Arc::new(Mutex::new(vec![Some(one("a"))]));
-    let cat = Catalogs::new(scripted(script, calls.clone(), Duration::ZERO), None);
+    let cat = Catalogs::simulated(scripted(script, calls.clone(), Duration::ZERO), None);
     let now = Instant::now();
     assert_eq!(ids(&cat.current(Source::Codex, now).unwrap()), ["a"]);
     cat.current(Source::Codex, now);
@@ -127,7 +238,7 @@ fn a_file_source_is_read_once_per_ttl() {
 fn a_failed_read_keeps_the_last_list_and_waits_before_retrying() {
     let calls = Arc::new(AtomicUsize::new(0));
     let script: Script = Arc::new(Mutex::new(vec![Some(one("a")), None]));
-    let cat = Catalogs::new(scripted(script, calls.clone(), Duration::ZERO), None);
+    let cat = Catalogs::simulated(scripted(script, calls.clone(), Duration::ZERO), None);
     let now = Instant::now();
     cat.current(Source::Codex, now);
     let t1 = now + FILE_TTL;
@@ -147,10 +258,10 @@ fn a_new_instance_falls_back_to_the_saved_copy() {
     let dir = Scratch::new();
     let calls = Arc::new(AtomicUsize::new(0));
     let ok: Script = Arc::new(Mutex::new(vec![Some(one("saved-model"))]));
-    let first = Catalogs::new(scripted(ok, calls.clone(), Duration::ZERO), Some(dir.0.clone()));
+    let first = Catalogs::simulated(scripted(ok, calls.clone(), Duration::ZERO), Some(dir.0.clone()));
     first.current(Source::Codex, Instant::now());
     let bad: Script = Arc::new(Mutex::new(vec![None]));
-    let second = Catalogs::new(scripted(bad, calls.clone(), Duration::ZERO), Some(dir.0.clone()));
+    let second = Catalogs::simulated(scripted(bad, calls.clone(), Duration::ZERO), Some(dir.0.clone()));
     assert_eq!(ids(&second.current(Source::Codex, Instant::now()).unwrap()), ["saved-model"]);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
@@ -159,7 +270,7 @@ fn a_new_instance_falls_back_to_the_saved_copy() {
 fn nothing_known_and_a_failing_source_is_no_list() {
     let dir = Scratch::new();
     let script: Script = Arc::new(Mutex::new(vec![None]));
-    let cat = Catalogs::new(scripted(script, Arc::new(AtomicUsize::new(0)), Duration::ZERO), Some(dir.0.clone()));
+    let cat = Catalogs::simulated(scripted(script, Arc::new(AtomicUsize::new(0)), Duration::ZERO), Some(dir.0.clone()));
     assert!(cat.current(Source::Codex, Instant::now()).is_none());
 }
 
@@ -167,7 +278,7 @@ fn nothing_known_and_a_failing_source_is_no_list() {
 fn a_command_source_never_waits_and_refreshes_once_in_the_background() {
     let calls = Arc::new(AtomicUsize::new(0));
     let script: Script = Arc::new(Mutex::new(vec![Some(one("agy-model"))]));
-    let cat = Catalogs::new(scripted(script, calls.clone(), Duration::from_millis(1500)), None);
+    let cat = Catalogs::simulated(scripted(script, calls.clone(), Duration::from_millis(1500)), None);
     let now = Instant::now();
     let started = Instant::now();
     assert!(cat.current(Source::Agy, now).is_none());
@@ -204,7 +315,7 @@ fn a_command_source_never_waits_and_refreshes_once_in_the_background() {
 #[test]
 fn an_equal_refetch_keeps_the_same_list() {
     let script: Script = Arc::new(Mutex::new(vec![Some(one("a")), Some(one("a")), Some(one("b"))]));
-    let cat = Catalogs::new(scripted(script, Arc::new(AtomicUsize::new(0)), Duration::ZERO), None);
+    let cat = Catalogs::simulated(scripted(script, Arc::new(AtomicUsize::new(0)), Duration::ZERO), None);
     let now = Instant::now();
     let first = cat.current(Source::Codex, now).unwrap();
     let second = cat.current(Source::Codex, now + FILE_TTL).unwrap();
@@ -250,11 +361,11 @@ fn injection_lasts_as_long_as_its_guard() {
 fn a_tampered_saved_copy_keeps_only_launchable_efforts_and_safe_ids() {
     let dir = Scratch::new();
     std::fs::create_dir_all(&dir.0).unwrap();
-    std::fs::write(dir.0.join("codex.json"), json!({"saved_at": 0, "models": [
+    std::fs::write(dir.0.join(filename(Source::Codex)), json!({"saved_at": 0, "models": [
         {"id": "gpt-x", "display": "x".repeat(500), "efforts": ["low", "high\" x", "high", "low"], "default_effort": "evil"},
         {"id": "-bad", "display": null, "efforts": null, "default_effort": null}
     ]}).to_string()).unwrap();
-    let cat = Catalogs::new(scripted(Arc::new(Mutex::new(vec![None])), Arc::new(AtomicUsize::new(0)), Duration::ZERO), Some(dir.0.clone()));
+    let cat = Catalogs::simulated(scripted(Arc::new(Mutex::new(vec![None])), Arc::new(AtomicUsize::new(0)), Duration::ZERO), Some(dir.0.clone()));
     let list = cat.current(Source::Codex, Instant::now()).unwrap();
     assert_eq!(ids(&list), ["gpt-x"]);
     assert_eq!(list[0].efforts.as_deref(), Some(&["low".to_owned(), "high".to_owned()][..]));
@@ -266,7 +377,7 @@ fn a_tampered_saved_copy_keeps_only_launchable_efforts_and_safe_ids() {
 fn a_panicking_command_fetch_does_not_block_later_refreshes() {
     let calls = Arc::new(AtomicUsize::new(0));
     let c = calls.clone();
-    let cat = Catalogs::new(Box::new(move |_| {
+    let cat = Catalogs::simulated(Box::new(move |_| {
         if c.fetch_add(1, Ordering::SeqCst) == 0 { panic!("a source that panics") }
         Some(one("ok"))
     }), None);
@@ -287,7 +398,7 @@ fn a_panicking_command_fetch_does_not_block_later_refreshes() {
 fn an_api_source_never_waits_and_keeps_the_last_list_when_a_later_fetch_fails() {
     let calls = Arc::new(AtomicUsize::new(0));
     let script: Script = Arc::new(Mutex::new(vec![Some(one("api-model")), None]));
-    let cat = Catalogs::new(scripted(script, calls.clone(), Duration::ZERO), None);
+    let cat = Catalogs::simulated(scripted(script, calls.clone(), Duration::ZERO), None);
     let now = Instant::now();
     let started = Instant::now();
     assert!(cat.current(Source::Api("openrouter"), now).is_none(), "the first ask never waits for the network");
@@ -315,12 +426,12 @@ fn an_api_source_falls_back_to_its_saved_copy() {
     let dir = Scratch::new();
     let calls = Arc::new(AtomicUsize::new(0));
     let ok: Script = Arc::new(Mutex::new(vec![Some(one("saved-api-model"))]));
-    let first = Catalogs::new(scripted(ok, calls.clone(), Duration::ZERO), Some(dir.0.clone()));
+    let first = Catalogs::simulated(scripted(ok, calls.clone(), Duration::ZERO), Some(dir.0.clone()));
     first.current(Source::Api("groq"), Instant::now());
     let deadline = Instant::now() + Duration::from_secs(5);
-    while !dir.0.join("api-groq.json").exists() { assert!(Instant::now() < deadline); std::thread::sleep(Duration::from_millis(20)); }
+    while !dir.0.join(filename(Source::Api("groq"))).exists() { assert!(Instant::now() < deadline); std::thread::sleep(Duration::from_millis(20)); }
     let bad: Script = Arc::new(Mutex::new(vec![None]));
-    let second = Catalogs::new(scripted(bad, calls.clone(), Duration::ZERO), Some(dir.0.clone()));
+    let second = Catalogs::simulated(scripted(bad, calls.clone(), Duration::ZERO), Some(dir.0.clone()));
     assert_eq!(ids(&second.current(Source::Api("groq"), Instant::now()).unwrap()), ["saved-api-model"]);
 }
 
@@ -332,16 +443,16 @@ fn api_sources_get_distinct_copy_files_that_never_hold_a_key() {
         Source::Api("groq") => Some(one("llama-3.3-70b-versatile")),
         _ => None,
     });
-    let cat = Catalogs::new(fetch, Some(dir.0.clone()));
+    let cat = Catalogs::simulated(fetch, Some(dir.0.clone()));
     let now = Instant::now();
     cat.current(Source::Api("openrouter"), now);
     cat.current(Source::Api("groq"), now);
     let deadline = Instant::now() + Duration::from_secs(5);
-    for file in ["api-openrouter.json", "api-groq.json"] {
-        while !dir.0.join(file).exists() { assert!(Instant::now() < deadline); std::thread::sleep(Duration::from_millis(20)); }
+    for file in [filename(Source::Api("openrouter")), filename(Source::Api("groq"))] {
+        while !dir.0.join(&file).exists() { assert!(Instant::now() < deadline); std::thread::sleep(Duration::from_millis(20)); }
     }
-    let openrouter = std::fs::read_to_string(dir.0.join("api-openrouter.json")).unwrap();
-    let groq = std::fs::read_to_string(dir.0.join("api-groq.json")).unwrap();
+    let openrouter = std::fs::read_to_string(dir.0.join(filename(Source::Api("openrouter")))).unwrap();
+    let groq = std::fs::read_to_string(dir.0.join(filename(Source::Api("groq")))).unwrap();
     assert!(openrouter.contains("nous-hermes-405b") && !openrouter.contains("llama-3.3-70b-versatile"));
     assert!(groq.contains("llama-3.3-70b-versatile") && !groq.contains("nous-hermes-405b"));
     assert!(!openrouter.contains("sk-secret") && !groq.contains("sk-secret"), "a copy never holds a key");
@@ -354,7 +465,7 @@ fn api_sources_get_distinct_copy_files_that_never_hold_a_key() {
 fn live_catalogs_of_this_machine() {
     for source in [Source::Codex, Source::Claude, Source::Agy, Source::GentleShell, Source::OpenCode] {
         let started = std::time::Instant::now();
-        let list = super::fetch_real(source);
+        let list = super::fetch_real(Request::new(source)).ok().map(|report| report.models);
         let ids: Vec<&str> = list.iter().flatten().map(|f| f.id.as_str()).collect();
         println!("{source:?}: {} models in {:?}: {}", ids.len(), started.elapsed(), ids.iter().take(40).copied().collect::<Vec<_>>().join(", "));
     }
