@@ -3714,6 +3714,63 @@ fn s4_tools_reports_empty_turn_and_rejects_arguments_without_transcript_changes(
 }
 
 #[test]
+fn merge_activity_groups_projects_and_keeps_attention_out_of_the_transcript() {
+    use aether::merge_activity::{Phase, Update};
+    let (_dir, _, mut panel) = real_panel();
+    let (tx, rx) = aether::console_queue::channel();
+    panel.set_console_events(rx);
+    let send = |project: &str, detail: &str, phase| tx.send(aether::ConsoleMessage::Merge(Update {
+        project: project.into(), title: "Integración → main · 1/2".into(), detail: detail.into(), phase,
+    })).unwrap();
+    send("C:/uno", "Preparando feat/a", Phase::Running);
+    send("C:/uno", "esperando turno de compilación", Phase::Running);
+    send("C:/dos", "Preparando feat/b", Phase::Running);
+    assert!(panel.poll());
+    let text = all_text(110, 28, &panel);
+    assert!(text.contains("uno · Integración") && text.contains("+1") && text.contains("esperando turno"), "{text}");
+    assert!(!text.contains("Preparando feat/a"));
+    panel.merges.toggle();
+    assert!(all_text(110, 28, &panel).contains("Preparando feat/a"));
+    send("C:/dos", "Conflicto en src/lib.rs", Phase::Failed);
+    panel.poll();
+    assert!(all_text(110, 28, &panel).contains("Alt+R"));
+    assert!(panel.merges.draft().unwrap().contains("dos"));
+    panel.merges.toggle();
+    assert!(all_text(60, 20, &panel).contains("Alt+M"));
+    send("C:/uno", "", Phase::Done);
+    panel.poll();
+    assert!(!all_text(110, 28, &panel).contains("Alt+M"));
+    assert_eq!(panel.log().entries().count(), 0);
+    send("C:/dos", "Resolución", Phase::Watching("vanished-resolution".into()));
+    assert!(panel.turn.is_none());
+    panel.poll();
+    assert!(panel.merges.draft().is_some(), "a lost resolver needs attention even while idle");
+}
+
+#[test]
+fn merge_activity_pins_the_resolver_and_surfaces_its_prompt_during_another_turn() {
+    let (_, tx, mut panel) = fixture(vec![], false);
+    let update = |phase: &'static str| tx.send(AetherEvent::Integrator {
+        id: "test-id".into(), title: "Integrador «beta»".into(), body: "src/lib.rs".into(), phase,
+    }).unwrap();
+    assert!(!all_text(80, 24, &panel).contains("Alt+M"));
+    update("resolviendo");
+    panel.poll();
+    let text = all_text(80, 24, &panel);
+    assert!(text.contains("Alt+M") && text.contains("resolviendo"), "{text}");
+    update("necesita tu respuesta");
+    tx.send(AetherEvent::SayDelta { text: "Otro turno".into() }).unwrap();
+    panel.poll();
+    let text = all_text(80, 24, &panel);
+    assert!(text.contains("/integrator-prompt test-id") && text.contains("Otro turno"), "{text}");
+    update("listo");
+    tx.send(AetherEvent::IntegratorResult { text: "Usa /merge resolve-beta.".into() }).unwrap();
+    panel.poll();
+    let text = all_text(80, 24, &panel);
+    assert!(!text.contains("Alt+M") && text.contains("/merge resolve-beta"), "{text}");
+}
+
+#[test]
 fn s4_check_renders_runtime_header_and_truncation() {
     let (_, _, mut panel) = fixture(vec![], false);
     let (tx, rx) = aether::console_queue::channel();

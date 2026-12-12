@@ -6,6 +6,8 @@ Tracker: `odd/tasks/aether-tui-terminal-manager.md` (S11, S12, S13, S14). How th
 
 ## Chat drafts and terminal history
 
+- Merge and conflict activity stays above the chat input while you type or scroll. **Alt+M** expands recent steps, cycles projects and folds the panel or dismisses a stopped operation. **Alt+R** fills an empty draft with the suggested next action without submitting it. A completed integration leaves its summary in chat. A resolver finishing is not a merge.
+
 - Chat drafts wrap at the available width and grow to six rows when there is room. Longer drafts scroll vertically to keep the cursor in view. Shift+Enter, Alt+Enter, or Ctrl+J inserts a line break; Enter sends. Large pastes still show as chips and expand when sent. User messages in the conversation keep their line breaks and indentation within the display limit.
 - Over the cells of an attached terminal, the wheel scrolls local history in the normal screen. A child that requests mouse reports still receives them. In an alternate screen without mouse reporting, a plain wheel sends Page Up or Page Down to the application, which owns that screen and may implement its own paging.
 - Live and final replies retain up to 2 MiB of terminal-safe UTF-8 text. Above that, the TUI keeps the beginning and appends a truncation warning. The on-screen log evicts its oldest entries once retained replies exceed 16 MiB; stored history is not changed. `/copy` takes the retained reply, subject to the terminal or system clipboard's own limits.

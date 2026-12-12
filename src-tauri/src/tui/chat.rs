@@ -105,6 +105,7 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 
 mod panel;
+mod merge;
 mod constellation;
 mod memory_confirmation;
 mod selector;
@@ -2850,8 +2851,10 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
     let live: Vec<Line<'static>> = live.into_iter().take(height).collect();
     let shell: Vec<Line<'static>> = shell.into_iter().take(height - live.len()).collect();
     let tool: Vec<Line<'static>> = tool.into_iter().take(height - live.len() - shell.len()).collect();
-    queue.truncate(height - live.len() - shell.len() - tool.len());
-    let rows = tool.len() + shell.len() + live.len() + queue.len();
+    let free = height - live.len() - shell.len() - tool.len();
+    let merges = panel.merges.lines(width, free.min((height / 2).clamp(1, 7)));
+    queue.truncate(free - merges.len());
+    let rows = tool.len() + shell.len() + live.len() + queue.len() + merges.len();
     // The tool in use hangs under the summary of its activity. Before the first call of one ends there is no summary
     // yet: a blank row sets it apart from what came before, where that summary will be.
     let apart = !tool.is_empty() && !trail_open && !panel.log().ends_in_tool() && panel.scroll_offset() == 0 && height >= rows + 4;
@@ -2880,7 +2883,7 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
         let end = (first + block.rows).min(lines.len());
         arrival.paint(&mut lines[first..end], at);
     }
-    let tail: Vec<Line<'static>> = shell.into_iter().chain(tool).chain(live).chain(queue).collect();
+    let tail: Vec<Line<'static>> = shell.into_iter().chain(tool).chain(live).chain(queue).chain(merges).collect();
     // The matches of the chat search on the rows in view (S14, Ctrl+F): these rows end `scroll_offset` rows above the
     // newest drawn row, so row `i` here is row `start + i` of the whole drawn conversation the matches were found in.
     if let Some((hits, current)) = panel.find_view() {

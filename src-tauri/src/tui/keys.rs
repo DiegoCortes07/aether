@@ -386,6 +386,8 @@ pub(crate) enum Action {
     /// A chat scroll key (rule 6).
     ChatScroll(Scroll),
     ToggleToolDetail,
+    ToggleMergeActivity,
+    DraftMergeAction,
     /// Mouse (T18b, S25): a click on tree line `line` of the radar selects it; `fold` (a click on a project header's own
     /// text) also folds or unfolds its group, like Space.
     Pick { line: usize, fold: bool },
@@ -1264,6 +1266,13 @@ impl State {
             && matches!(key.code, KeyCode::Char('x' | 'X'))
         {
             return Action::CancelTurn;
+        }
+        if self.focus == Focus::Input && self.search.is_none() && key.modifiers == KeyModifiers::ALT {
+            match key.code {
+                KeyCode::Char('m' | 'M') if key.kind == KeyEventKind::Press => return Action::ToggleMergeActivity,
+                KeyCode::Char('r' | 'R') if key.kind == KeyEventKind::Press => return Action::DraftMergeAction,
+                _ => {}
+            }
         }
         if self.focus == Focus::Input && self.search.is_none() && is_ctrl(key, 'o') {
             return if key.kind == KeyEventKind::Press { Action::ToggleToolDetail } else { Action::None };

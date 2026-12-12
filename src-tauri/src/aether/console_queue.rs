@@ -35,6 +35,7 @@ struct Shared {
 #[derive(Debug)]
 pub(crate) struct Closed;
 
+#[derive(Clone)]
 pub(crate) struct Sender(Arc<Shared>);
 pub(crate) struct Receiver(Arc<Shared>);
 

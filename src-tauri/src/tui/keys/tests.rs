@@ -8,6 +8,8 @@ fn s4_ctrl_o_is_chat_only_and_does_not_open_a_terminal() {
     assert_eq!(s.handle(kev(K::Char('o'), M::CONTROL)), Action::None);
     s.focus = Focus::Input;
     assert_eq!(format!("{:?}", s.handle(kev(K::Char('o'), M::CONTROL))), "ToggleToolDetail");
+    assert_eq!(s.handle(kev(K::Char('m'), M::ALT)), Action::ToggleMergeActivity);
+    assert_eq!(s.handle(kev(K::Char('r'), M::ALT)), Action::DraftMergeAction);
     assert_eq!(s.handle(ev(K::Char('o'), M::CONTROL, Kind::Repeat)), Action::None);
     s.modal = Some(Modal::Legend);
     assert_ne!(format!("{:?}", s.handle(kev(K::Char('o'), M::CONTROL))), "ToggleToolDetail");

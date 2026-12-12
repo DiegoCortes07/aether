@@ -275,7 +275,11 @@ impl Aether {
 
     /// After `merge_ready` and the audit row: the merge of the commit the card showed.
     pub(in crate::aether) fn run_merge(&self, op: &MergeOp) -> Result<String, String> {
-        let merged = integrate::merge(&*self.runner, &op.plan, &op.facts)?;
+        let feed = self.merge_feed(&op.plan.repo);
+        feed.send("Integrando", &format!("{} → {}", op.plan.branch, op.facts.source_branch), crate::aether::merge_activity::Phase::Running);
+        let result = integrate::merge(&*self.runner, &op.plan, &op.facts);
+        feed.finish(&result);
+        let merged = result?;
         if let Some(x) = self.missions.lock().unwrap().iter_mut().find(|x| x.request.id == op.id) {
             x.merged = Some(merged.commit.clone());
         }

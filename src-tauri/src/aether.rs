@@ -29,6 +29,7 @@ use workspace::Runner;
 pub(crate) mod project_card; // pure card builder (C-01a)
 mod git_tools;
 mod worktree_tools;
+pub(crate) mod merge_activity;
 mod live_test_tools;
 mod github_ci;
 mod mcp_tools;
@@ -223,6 +224,7 @@ pub type EventSink = Arc<dyn Fn(&AetherEvent) + Send + Sync>;
 
 /// Local TUI delivery metadata, not part of the public or serialized event.
 pub(crate) enum ConsoleMessage {
+    Merge(merge_activity::Update),
     Event(ConsoleEvent),
     Diff(String),
     Check { header: String, body: String, truncated: bool },
@@ -4661,14 +4663,19 @@ impl Aether {
             _ => clean(&summary, 200),
         };
         let said = label.clone();
+        let feed = match &op {
+            Op::IntegrateWorktrees(w) => Some(self.merge_feed(&w.repo)),
+            _ => None,
+        };
         let row = (memory.clone(), id.clone());
         let spawned = std::thread::Builder::new().name("aether-background".into()).spawn(move || {
             let result = match &op {
-                Op::IntegrateWorktrees(w) => worktree_tools::run_integrate_with(w, &mut |step| ticket.step(step)),
+                Op::IntegrateWorktrees(w) => worktree_tools::run_integrate_with(w, &mut |step| ticket.step(step), feed.as_ref()),
                 Op::Publish(p) => git_tools::publish::run(&*runner, p),
                 _ => Err("esta operación no corre en segundo plano".to_owned()),
             };
             let _ = memory.audit_update_status(&id, if result.is_ok() { "ok" } else { "failed" });
+            if let Some(feed) = &feed { feed.finish(&result); }
             // Off the list before it is said, so a question asked right after the outcome never reads it as running.
             drop(ticket);
             let text = match result {
@@ -4676,7 +4683,9 @@ impl Aether {
                 Err(why) => format!("Terminó {said} (en segundo plano). No pude hacerlo: {why}"),
             };
             let _ = record_turn(&memory, conversation.as_ref(), "aether", &text, crate::collector::now_ms());
-            sink(&AetherEvent::Say { text, is_final: true });
+            if !feed.as_ref().is_some_and(|f| f.summary(&text)) {
+                sink(&AetherEvent::Say { text, is_final: true });
+            }
         });
         if spawned.is_err() {
             // The closure, its ticket with it, is dropped: nothing ran and nothing is listed.

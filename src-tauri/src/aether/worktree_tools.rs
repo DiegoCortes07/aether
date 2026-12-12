@@ -4,6 +4,7 @@
 use super::dispatch::{router, tools as dispatch_tools, worktree as dispatch_worktree};
 use super::edit::handoff::{Handoff, HandoffBrief};
 use super::workspace::Runner;
+use super::merge_activity::{Feed, Phase};
 use super::{Aether, Call, ConfirmPart, Op, ToolOutcome};
 use crate::assistant::actions::launch;
 use crate::assistant::{clean, redact};
@@ -338,12 +339,16 @@ fn format_entry_result(base_branch: &str, r: &integrate::EntryResult, stopped_at
 }
 
 pub(in crate::aether) fn run_integrate(op: &IntegrateOp) -> Result<String, String> {
-    run_integrate_with(op, &mut |_| {})
+    run_integrate_with(op, &mut |_| {}, None)
 }
 
 /// `run_integrate`, telling `step` where it is in the user's words (chat-libre-segundo-plano S1): the branch being updated
 /// and verified, the verification step running, the waits for the machine's build slot and the rebuild.
-pub(in crate::aether) fn run_integrate_with(op: &IntegrateOp, step: &mut dyn FnMut(&str)) -> Result<String, String> {
+pub(in crate::aether) fn run_integrate_with(op: &IntegrateOp, step: &mut dyn FnMut(&str), feed: Option<&Feed>) -> Result<String, String> {
+    let show = |title: &str, detail: &str| {
+        if let Some(feed) = feed { feed.send(title, detail, Phase::Running); }
+    };
+    show("Integración", "Revisando el plan");
     let plan = integrate::plan(&op.repo, &op.request)?;
     if !plan.blockers.is_empty() {
         return Err(format!("la integración no puede comenzar: {}", plan.blockers.join("; ")));
@@ -357,13 +362,29 @@ pub(in crate::aether) fn run_integrate_with(op: &IntegrateOp, step: &mut dyn FnM
     }
 
     let mut branch = String::new();
+    let total = plan.entries.iter().filter(|e| e.action == integrate::Action::Integrate).count();
+    let mut index = 0;
+    let mut stage = format!("Integración → {}", plan.base.branch);
     let report = integrate::apply(&plan, &mut |progress| match progress {
         integrate::Progress::EntryStarted(entry) => {
             branch = entry.branch.clone().unwrap_or_else(|| "(detached)".into());
+            index += 1;
+            stage = format!("Integración → {} · {index}/{total}", plan.base.branch);
+            show(&stage, &format!("Preparando {branch}"));
             step(&format!("actualizando y verificando {branch}"));
         }
-        integrate::Progress::Verification(event) => verification_step(&branch, &event, step),
+        integrate::Progress::Verification(event) => verification_step(&branch, &event, &mut |s| {
+            step(s);
+            if let verify::Event::Waiting { waited, .. } = &event {
+                show(&stage, &format!("Esperando turno de compilación · {} s · {branch}", waited.as_secs()));
+            } else {
+                show(&stage, &format!("Verificación · {s}"));
+            }
+        }),
         integrate::Progress::EntryFinished(result) => {
+            if !matches!(result.outcome, integrate::Outcome::Skipped | integrate::Outcome::NotAttempted) {
+                show(&stage, &format_entry_result(&plan.base.branch, result, None));
+            }
             step(&format!("{}: {}", result.entry.branch.as_deref().unwrap_or("(detached)"), result.outcome.token()));
         }
     });
@@ -422,7 +443,10 @@ pub(in crate::aether) fn run_integrate_with(op: &IntegrateOp, step: &mut dyn FnM
         ));
     }
     step(&format!("recompilando {}", plan.base.branch));
-    let build_report = verify::run(base_wt, &build_plan, &mut |event| verification_step(&format!("recompilación de {}", plan.base.branch), &event, step));
+    let build_report = verify::run(base_wt, &build_plan, &mut |event| verification_step(&format!("recompilación de {}", plan.base.branch), &event, &mut |s| {
+        step(s);
+        show("Recompilación", s);
+    }));
     let step_lines: Vec<String> = build_report.steps.iter().map(step_summary).collect();
     match build_report.outcome() {
         verify::Outcome::Passed => Ok(format!(
@@ -740,6 +764,17 @@ impl Aether {
     }
 
     pub(in crate::aether) fn run_resolve_conflicts(&self, op: &ResolveConflictsOp) -> Result<String, String> {
+        let feed = self.merge_feed(&op.repo);
+        feed.send("Resolución", &format!("Preparando worktree aislado · {} → {}", op.branch, op.base), Phase::Running);
+        let result = self.launch_resolution(op, &feed);
+        match &result {
+            Ok(_) => feed.send("Resolución", &format!("{} · misión {} en curso", op.branch, op.mission.plan.slug), Phase::Watching(op.mission.id.clone())),
+            Err(_) => feed.finish(&result),
+        }
+        result
+    }
+
+    fn launch_resolution(&self, op: &ResolveConflictsOp, feed: &Feed) -> Result<String, String> {
         dispatch_worktree::create(&*self.runner, &op.mission.plan)?;
         let wt = &op.mission.plan.path;
         let base_ref = format!("refs/heads/{}", op.base);
@@ -787,6 +822,7 @@ impl Aether {
         // Write a structured HandoffBrief when a handoff store is configured; always keep concise task fallback.
         let mut mission = op.mission.clone();
         let files_joined = live_conflicts.join(", ");
+        feed.send("Resolución", &format!("{} en conflicto · {files_joined}", live_conflicts.len()), Phase::Running);
         let brief = conflict_handoff_brief(&op.branch, &op.base, &mission.plan.branch, &live_conflicts);
         let mut written_handoff: Option<PathBuf> = None;
         if let Some(store) = self.handoff_store.lock().unwrap().clone() {
@@ -1492,6 +1528,7 @@ pub(in crate::aether) mod tests {
 
     #[test]
     fn worktrees_integrate_rechecks_the_corrected_branch_after_a_failed_full_suite() {
+        use crate::aether::ConsoleMessage;
         let repo = temp_repo();
         write_project_config(&repo.repo, json!([{ "run": "node scripts/verify.mjs full" }]), json!([]));
         // Reproduce the libtest failure seen during integration without nesting the entire suite.
@@ -1522,7 +1559,22 @@ if (readFileSync('candidate.txt', 'utf8').trim() !== 'fixed') {
             }), "{plan}");
             assert_eq!(git_head(&repo.repo), before);
             h.aether.say("integra los cambios").unwrap();
-            integration_outcome(&h)
+            let rx = h.aether.console_events();
+            assert!(h.aether.say("sí").unwrap().reply.contains("en segundo plano"));
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
+            let (mut verifying, mut finished) = (false, false);
+            loop {
+                match rx.try_recv() {
+                    Ok(ConsoleMessage::Merge(u)) if matches!(u.phase, Phase::Done | Phase::Failed) => finished = verifying,
+                    Ok(ConsoleMessage::Merge(u)) => verifying |= u.title.contains("1/1") && u.detail.contains("feat/retry: paso"),
+                    Ok(ConsoleMessage::Event(e)) => if let AetherEvent::IntegratorResult { text } = e.event {
+                        assert!(finished, "verification and terminal state must precede the result");
+                        break text;
+                    },
+                    _ => std::thread::sleep(std::time::Duration::from_millis(10)),
+                }
+                assert!(std::time::Instant::now() < until, "missing console result");
+            }
         };
 
         let failure = attempt();
