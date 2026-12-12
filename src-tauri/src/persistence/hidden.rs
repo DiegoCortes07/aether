@@ -102,6 +102,20 @@ impl Hidden {
         events.iter().filter(|e| !hides_in(&set, e)).cloned().collect()
     }
 
+    /// The same visibility window as `snapshot_visible`, without copying message bodies or tool payloads.
+    /// Count project-bearing events before deduplicating: repeated paths still occupy the window.
+    pub(crate) fn recent_visible_projects(
+        &self, events: &std::collections::VecDeque<AgentEvent>, limit: usize,
+    ) -> std::collections::BTreeSet<String> {
+        let set = self.read();
+        events.iter().rev()
+            .filter_map(|event| {
+                let path = event.project.as_ref()?;
+                (set.is_empty() || !hides_in(&set, event)).then_some(path)
+            })
+            .take(limit).cloned().collect()
+    }
+
     /// Syncs `seen` with the current hidden id set under one read lock, returning true only if the set changed.
     pub(crate) fn sync_seen(&self, seen: &mut HashSet<String>) -> bool {
         let set = self.read();

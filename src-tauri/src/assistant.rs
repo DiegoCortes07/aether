@@ -1576,6 +1576,10 @@ impl Assistant {
     /// The events in memory, oldest first.
     pub fn events(&self) -> Vec<AgentEvent> { self.store.snapshot() }
 
+    pub(crate) fn recent_visible_projects(&self, limit: usize) -> std::collections::BTreeSet<String> {
+        self.store.recent_visible_projects(limit)
+    }
+
     /// Where AETHER may create things and start agents: the roots the user named, or the default one.
     pub fn roots(&self) -> Vec<String> {
         let saved = self.memory.lock().unwrap().as_ref().map(|m| m.aether_roots()).unwrap_or_default();

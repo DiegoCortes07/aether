@@ -122,6 +122,11 @@ impl EventStore {
         self.hidden.snapshot_visible(&state.events)
     }
 
+    pub(crate) fn recent_visible_projects(&self, limit: usize) -> std::collections::BTreeSet<String> {
+        let state = self.state.lock().unwrap();
+        self.hidden.recent_visible_projects(&state.events, limit)
+    }
+
     pub fn clear(&self) {
         let mut state = self.state.lock().unwrap();
         state.events.clear();
@@ -186,6 +191,25 @@ mod tests {
 
     fn ev(n: u64) -> AgentEvent {
         AgentEvent::new(Agent::Claude, "s", n, Kind::ToolStart)
+    }
+
+    #[test]
+    fn mission_latency_project_window_matches_the_visible_snapshot_before_deduplication() {
+        let store = EventStore::new(10);
+        store.hidden().replace_ids(["hidden".to_owned()].into_iter().collect());
+        for (n, (id, project)) in [
+            ("old", Some("old")), ("a", Some("a")), ("b", Some("b")), ("b", None),
+            ("hidden", Some("private")), ("child", Some("child")), ("unknown", None),
+        ].into_iter().enumerate() {
+            let mut event = AgentEvent::new(Agent::Claude, id, n as u64, Kind::ToolStart);
+            event.project = project.map(str::to_owned);
+            if id == "child" { event.parent_session_id = Some("hidden".into()); }
+            store.push(event);
+        }
+        let expected: std::collections::BTreeSet<_> =
+            store.snapshot().into_iter().rev().filter_map(|e| e.project).take(3).collect();
+        assert_eq!(expected.iter().map(String::as_str).collect::<Vec<_>>(), ["a", "b"]);
+        assert_eq!(store.recent_visible_projects(3), expected);
     }
 
     #[test]

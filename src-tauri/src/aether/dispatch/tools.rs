@@ -262,8 +262,7 @@ impl Aether {
             m.request.plan.path.to_string_lossy().into_owned(),
             m.request.plan.repo.to_string_lossy().into_owned(),
         )).collect();
-        let paths: std::collections::BTreeSet<_> = self.assistant.events().into_iter().rev().filter_map(|e| e.project).take(64).collect();
-        for path in paths {
+        for path in self.assistant.recent_visible_projects(64) {
             if groups.iter().any(|(p, _)| crate::assistant::norm(p) == crate::assistant::norm(&path)) { continue; }
             if let Some(tree) = workspace::worktree_project(Path::new(&path)) {
                 groups.push((path, tree.parent.to_string_lossy().into_owned()));
