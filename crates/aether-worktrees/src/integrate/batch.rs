@@ -51,8 +51,13 @@ pub fn apply_batch(plan: &Plan, observer: &mut dyn FnMut(Progress)) -> Report {
         // Hooks may return success after moving detached HEAD. The gate must see every
         // planned tip and the original target, not just whichever commit a hook left.
         for tip in std::iter::once(before.as_str()).chain(plan.entries.iter().filter(|e| e.action == Action::Integrate).filter_map(|e| e.head.as_deref())) {
-            if git::stdout_of(&path, &["rev-list", "--count", &format!("{candidate}..{tip}")])? != "0" {
-                return Err("el candidato ya no contiene todos los commits del lote; no se integró".to_owned());
+            // Ask about commits directly: a revision range can also be probed as a
+            // filename, which fails for deep but otherwise valid Windows checkouts.
+            let ancestry = git::run(&path, ["merge-base", "--is-ancestor", tip, &candidate])?;
+            match ancestry.code {
+                Some(0) => {}
+                Some(1) => return Err("el candidato ya no contiene todos los commits del lote; no se integró".to_owned()),
+                _ => return Err(format!("no se pudo verificar el historial del lote: {}", ancestry.stderr.trim())),
             }
         }
         run.batch_unchanged(&before)?;

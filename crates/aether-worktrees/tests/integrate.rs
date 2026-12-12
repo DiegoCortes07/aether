@@ -71,6 +71,29 @@ fn batch_keeps_the_candidate_next_to_the_checkout_for_project_test_roots() {
 }
 
 #[test]
+#[cfg(windows)]
+fn batch_checks_ancestry_in_deep_windows_worktrees() {
+    use aether_worktrees::integrate;
+    // The checkout is a legal path, but appending "<40 hex>..<40 hex>" as a
+    // filename in the detached worktree would exceed Git for Windows' limit.
+    let sandbox = Sandbox::new();
+    let padding = 144usize.saturating_sub(sandbox.root.as_os_str().len()).max(1);
+    let repo = sandbox.init_repo(&format!("{}/repo", "p".repeat(padding)), "trunk");
+    repo.config(PASSING);
+    repo.git(&["add", ".aether/project.json"]);
+    repo.commit_file("base.txt", "base", "initial");
+    for name in ["web", "voice"] {
+        let wt = repo.add_worktree(name, "trunk");
+        repo.commit_file_in(&wt, name, name, name);
+    }
+    let plan = integrate::plan(&repo.dir, &Default::default()).unwrap();
+    let report = integrate::apply_batch(&plan, &mut |_| {});
+    assert!(report.completed(), "{report:?}");
+    assert_eq!(report.results.iter().filter(|r| r.verification.is_some()).count(), 1);
+    assert!(repo.dir.join("web").exists() && repo.dir.join("voice").exists());
+}
+
+#[test]
 fn batch_keeps_full_and_quick_steps_from_the_base_plan() {
     use aether_worktrees::{integrate, verify};
     for choice in [integrate::VerifyChoice::Full, integrate::VerifyChoice::Quick] {
