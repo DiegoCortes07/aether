@@ -42,10 +42,8 @@ pub(super) fn corrects_reference(user: &str) -> bool {
     user.starts_with("me refiero ") || user.starts_with("i mean ")
 }
 
-/// Recover only one explicit, observed antecedent from the same bounded user history the model sees.
-/// Assistant replies, harness names, the cursor and a tool's choice of session do not select it.
-pub(super) fn correction_focus(user: &str, history: &[(String, String)], events: &[crate::model::AgentEvent]) -> Option<Focus> {
-    if !corrects_reference(user) { return None; }
+/// One entry per observed actor, with its most recent known project.
+fn observed_sessions(events: &[crate::model::AgentEvent]) -> HashMap<(&'static str, &str, Option<&str>), Option<&str>> {
     let mut observed = HashMap::new();
     for event in events.iter().rev() {
         let Some(source) = super::context::event_source(event) else { continue };
@@ -54,6 +52,65 @@ pub(super) fn correction_focus(user: &str, history: &[(String, String)], events:
         let slot = observed.entry((super::context::source_name(Some(source)), id, event.actor_id.as_deref())).or_insert(None);
         if slot.is_none() { *slot = event.project.as_deref(); }
     }
+    observed
+}
+
+fn names_project(text: &str, project: Option<&str>) -> bool {
+    let Some(name) = project.map(crate::assistant::base_name).filter(|s| s.len() >= MIN_FOLDER) else { return false };
+    text.split(|c: char| !c.is_alphanumeric() && !matches!(c, '-' | '_')).any(|word| word.eq_ignore_ascii_case(&name))
+}
+
+/// A short status follow-up can refer to the last exchange, not to whichever session just emitted an event.
+/// Aether's reply can identify an observed subject for a read, never correct the thread or authorize an action.
+pub(super) fn status_reference(user: &str, history: &[(String, String)], events: &[crate::model::AgentEvent]) -> Option<Focus> {
+    let ((role, text), earlier) = history.split_last()?;
+    if user.len() > 128 { return None; }
+    let lower = user.to_lowercase().replace(['¿', '?', ','], " ");
+    let normalized = lower.split_whitespace().collect::<Vec<_>>().join(" ");
+    let question = normalized.trim_end_matches(['.', '!']);
+    let question = question.strip_prefix("y ").unwrap_or(question);
+    let question = question.strip_suffix(" ahora").unwrap_or(question);
+    let question = [" ese agente", " el agente", " este agente", " él", " ese", " con eso"].iter()
+        .find_map(|suffix| question.strip_suffix(*suffix)).unwrap_or(question);
+    if !matches!(question, "cómo va" | "como va" | "cómo sigue" | "como sigue" | "qué está haciendo" | "que esta haciendo"
+        | "cuánto le falta" | "cuanto le falta" | "qué le falta" | "que le falta" | "qué hizo" | "que hizo" | "ya terminó" | "ya termino") {
+        return None;
+    }
+
+    let exchange = match role.as_str() {
+        "user" => [Some(text), None],
+        "aether" => [earlier.last().filter(|(role, _)| role == "user").map(|(_, text)| text), Some(text)],
+        _ => return None,
+    };
+    let observed = observed_sessions(events);
+    for message in exchange.into_iter().flatten() {
+        let mut explicit = Vec::new();
+        let mut harness = Vec::new();
+        for (&(source, id, actor), &project) in &observed {
+            let focus = Focus { source: source.into(), session_id: id.into(), actor: actor.map(str::to_owned) };
+            let named = focus.named_as_actor(message, None);
+            if named == Some(0) || names_project(message, project) {
+                explicit.push(focus);
+            } else if named == Some(2) {
+                harness.push(focus);
+            }
+        }
+        // A comparison is not permission to choose one of its subjects from a later answer.
+        let matches = if explicit.is_empty() { harness } else { explicit };
+        match matches.as_slice() {
+            [] => continue,
+            [only] => return Some(only.clone()),
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Recover only one explicit, observed antecedent from the same bounded user history the model sees.
+/// Assistant replies, harness names, the cursor and a tool's choice of session do not select it.
+pub(super) fn correction_focus(user: &str, history: &[(String, String)], events: &[crate::model::AgentEvent]) -> Option<Focus> {
+    if !corrects_reference(user) { return None; }
+    let observed = observed_sessions(events);
     let words = |text: &str| -> Vec<String> {
         text.to_lowercase().split(|c: char| !c.is_alphanumeric() && !matches!(c, '-' | '_')).filter(|s| !s.is_empty()).map(str::to_owned).collect()
     };
