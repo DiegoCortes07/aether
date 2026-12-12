@@ -22,6 +22,7 @@ pub mod autonomy;
 #[cfg(test)]
 mod autonomy_tests;
 pub(crate) mod conversations;
+pub(crate) mod conversation_memory;
 #[allow(dead_code)] // Dispatch and the TUI will consume this in later slices.
 pub(crate) mod autonomy_tools;
 #[cfg(test)]
@@ -150,6 +151,13 @@ CREATE TABLE IF NOT EXISTS aether_conversations (
   title TEXT,
   created_at INTEGER NOT NULL,
   opened_at INTEGER NOT NULL
+);
+-- Bounded local summary and user-pinned facts outlive turn pruning and compaction.
+CREATE TABLE IF NOT EXISTS aether_conversation_memory (
+  conversation TEXT PRIMARY KEY,
+  summary TEXT NOT NULL DEFAULT '',
+  pins TEXT NOT NULL DEFAULT '',
+  updated_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS aether_roots (
   path TEXT PRIMARY KEY,
@@ -1059,7 +1067,7 @@ impl Memory {
 
     pub fn aether_clear_turns(&self) -> Result<(), String> {
         let conn = self.conn.lock().unwrap();
-        conn.execute_batch("DELETE FROM aether_turns; VACUUM;").map_err(|e| e.to_string())
+        conn.execute_batch("DELETE FROM aether_turns; DELETE FROM aether_conversation_memory WHERE conversation = 'legacy'; VACUUM;").map_err(|e| e.to_string())
     }
 
     /// Same as `aether_add_turn` for a named conversation (never the legacy `aether_turns`). Two single statements, each its own
@@ -1083,7 +1091,8 @@ impl Memory {
     /// `secure_delete` already overwrites the deleted rows.
     pub fn conversation_clear_turns(&self, conversation: &str) -> Result<(), String> {
         let conn = self.conn.lock().unwrap();
-        conn.execute("DELETE FROM aether_conversation_turns WHERE conversation = ?1", [conversation]).map(|_| ()).map_err(|e| e.to_string())
+        conn.execute("DELETE FROM aether_conversation_turns WHERE conversation = ?1", [conversation]).map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM aether_conversation_memory WHERE conversation = ?1", [conversation]).map(|_| ()).map_err(|e| e.to_string())
     }
 
     /// Folders where AETHER may create things without asking again, oldest first.
@@ -1169,7 +1178,7 @@ impl Memory {
         self.acc.lock().unwrap().clear();
         let mut conn = self.conn.lock().unwrap();
         live_journal::clear(&mut conn)?;
-        conn.execute_batch("DELETE FROM project_memory; DELETE FROM session_records; DELETE FROM aether_turns; DELETE FROM aether_conversation_turns; DELETE FROM aether_conversations; DELETE FROM agent_digest; DELETE FROM agent_feed_cursor; DELETE FROM decision_ledger; DELETE FROM verify_receipts; DELETE FROM aether_mission_briefs; VACUUM;").map_err(|e| e.to_string())
+        conn.execute_batch("DELETE FROM project_memory; DELETE FROM session_records; DELETE FROM aether_turns; DELETE FROM aether_conversation_turns; DELETE FROM aether_conversations; DELETE FROM aether_conversation_memory; DELETE FROM agent_digest; DELETE FROM agent_feed_cursor; DELETE FROM decision_ledger; DELETE FROM verify_receipts; DELETE FROM aether_mission_briefs; VACUUM;").map_err(|e| e.to_string())
     }
 }
 
