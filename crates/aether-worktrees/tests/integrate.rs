@@ -74,10 +74,10 @@ fn batch_keeps_the_candidate_next_to_the_checkout_for_project_test_roots() {
 #[cfg(windows)]
 fn batch_checks_ancestry_in_deep_windows_worktrees() {
     use aether_worktrees::integrate;
-    // The checkout is a legal path, but appending "<40 hex>..<40 hex>" as a
-    // filename in the detached worktree would exceed Git for Windows' limit.
+    // Leave room both for the detached checkout and for Git's internal files
+    // below .git/worktrees/<checkout>. Neither may depend on a short TEMP.
     let sandbox = Sandbox::new();
-    let padding = 144usize.saturating_sub(sandbox.root.as_os_str().len()).max(1);
+    let padding = 154usize.saturating_sub(sandbox.root.as_os_str().len()).max(1);
     let repo = sandbox.init_repo(&format!("{}/repo", "p".repeat(padding)), "trunk");
     repo.config(PASSING);
     repo.git(&["add", ".aether/project.json"]);
@@ -222,7 +222,7 @@ fn batch_rechecks_tips_base_and_checked_checkout_after_the_gate() {
         // The refused dirty temporary checkout must survive with the gate's data. It is
         // inside the fixture's TEMP root; remove only this fixture-owned change safely.
         if dirty_candidate {
-            let leftover = w.worktree_paths().into_iter().map(PathBuf::from).find(|p| p.file_name().unwrap().to_string_lossy().starts_with("aether-worktrees-batch-")).unwrap();
+            let leftover = w.worktree_paths().into_iter().map(PathBuf::from).find(|p| p.file_name().unwrap().to_string_lossy().starts_with("aeb-")).unwrap();
             assert_eq!(fs::read_to_string(leftover.join("a.txt")).unwrap(), "gate mutation");
             w.repo.git_in(&leftover, &["restore", "--staged", "a.txt"]);
             w.repo.git_in(&leftover, &["restore", "a.txt"]);
@@ -275,7 +275,7 @@ fn batch_honors_checkout_hooks_and_preserves_ignored_temporary_files() {
         let report = integrate::apply_batch(&plan, &mut |_| {});
         if hook == "ignored-merge" {
             assert!(report.completed(), "{report:?}");
-            let leftover = w.worktree_paths().into_iter().map(PathBuf::from).find(|p| p.file_name().unwrap().to_string_lossy().starts_with("aether-worktrees-batch-")).unwrap();
+            let leftover = w.worktree_paths().into_iter().map(PathBuf::from).find(|p| p.file_name().unwrap().to_string_lossy().starts_with("aeb-")).unwrap();
             assert_eq!(fs::read_to_string(leftover.join("precious.local")).unwrap(), "precious");
             // Explicit fixture-owned cleanup only, never production forced removal.
             fs::remove_file(leftover.join("precious.local")).unwrap();

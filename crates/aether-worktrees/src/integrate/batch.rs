@@ -26,7 +26,9 @@ pub fn apply_batch(plan: &Plan, observer: &mut dyn FnMut(Progress)) -> Report {
         // The project runner creates its test roots beside the checkout. On Windows,
         // moving them under the system TEMP (AppData) can invalidate the entire suite.
         let parent = base_worktree.parent().ok_or("no se encontró dónde preparar el lote")?;
-        let path = parent.join(format!("aether-worktrees-batch-{}-{nanos}", std::process::id()));
+        // Git also embeds this name in .git/worktrees/<name> when merging.
+        // Reserve it atomically, keeping both Windows paths short.
+        let path = parent.join(format!("aeb-{:x}-{nanos:x}", std::process::id()));
         fs::create_dir(&path).map_err(|err| format!("no se pudo reservar {}: {err}", path.display()))?;
         temporary = Some(path.clone());
         run_git(base_worktree, &["worktree", "add", "--detach", &path.to_string_lossy(), &before])?;
