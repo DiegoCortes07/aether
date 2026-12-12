@@ -62,7 +62,9 @@ impl ChatBinding {
     /// Re-send only current facts and summary on consecutive turns. A new session
     /// or a gap (other engines, direct commands) needs the normal handoff as well.
     pub(super) fn history<'a>(&self, history: &'a [(String, String)]) -> &'a [(String, String)] {
-        if !self.caught_up { return history; }
+        // ACP can reject session/load before the prompt; AGY may then use this
+        // same request to start fresh, so keep the bounded handoff available.
+        if !self.caught_up || self.provider == "agy" { return history; }
         &history[..usize::from(history.first().is_some_and(|(role, _)| role == "memory"))]
     }
 
