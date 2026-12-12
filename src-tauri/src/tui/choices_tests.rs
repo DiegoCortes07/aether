@@ -196,7 +196,7 @@ fn enter_on_a_value_runs_its_line_as_typed() {
 #[test]
 fn the_first_row_of_a_status_command_is_its_bare_form() {
     // /roots answers from a worker, after the loop that ran it may have ended: its row is checked by what it lists.
-    let roots = settled(|| chat_screen([command("roots"), vec![enter()]].concat()));
+    let roots = chat_screen_until("Raíces de trabajo", [command("roots"), vec![enter()]].concat());
     assert!(no_selector(&roots) && roots.contains("Raíces de trabajo"), "/roots: the «lista» row lists the roots:\n{roots}");
     for word in ["budget", "mcp", "autonomy"] {
         let chosen = chat_screen([command(word), vec![enter()]].concat());
@@ -206,17 +206,64 @@ fn the_first_row_of_a_status_command_is_its_bare_form() {
     }
 }
 
-/// A frame whose action had finished: `/roots` reads the disk on a worker, and a loaded machine can draw the last frame
-/// before its answer arrives; such a frame is taken again, a few times at most.
-fn settled(frame: impl Fn() -> String) -> String {
-    let mut last = frame();
-    for _ in 0..5 {
-        if !last.contains("Ejecutando la acción") {
-            break;
-        }
-        last = frame();
+/// A `TestBackend` that keeps the text of the last frame it drew, for `chat_screen_until`.
+struct Watched {
+    inner: ratatui::backend::TestBackend,
+    last: std::rc::Rc<std::cell::RefCell<String>>,
+}
+
+impl ratatui::backend::Backend for Watched {
+    type Error = <ratatui::backend::TestBackend as ratatui::backend::Backend>::Error;
+    fn draw<'a, I>(&mut self, content: I) -> Result<(), Self::Error>
+    where
+        I: Iterator<Item = (u16, u16, &'a ratatui::buffer::Cell)>,
+    {
+        self.inner.draw(content)?;
+        let buf = self.inner.buffer();
+        *self.last.borrow_mut() = (0..buf.area.height).map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect::<String>()).collect::<Vec<_>>().join("\n");
+        Ok(())
     }
-    last
+    fn hide_cursor(&mut self) -> Result<(), Self::Error> { self.inner.hide_cursor() }
+    fn show_cursor(&mut self) -> Result<(), Self::Error> { self.inner.show_cursor() }
+    fn get_cursor_position(&mut self) -> Result<ratatui::layout::Position, Self::Error> { self.inner.get_cursor_position() }
+    fn set_cursor_position<P: Into<ratatui::layout::Position>>(&mut self, position: P) -> Result<(), Self::Error> { self.inner.set_cursor_position(position) }
+    fn clear(&mut self) -> Result<(), Self::Error> { self.inner.clear() }
+    fn clear_region(&mut self, clear_type: ratatui::backend::ClearType) -> Result<(), Self::Error> { self.inner.clear_region(clear_type) }
+    fn size(&self) -> Result<ratatui::layout::Size, Self::Error> { self.inner.size() }
+    fn window_size(&mut self) -> Result<ratatui::backend::WindowSize, Self::Error> { self.inner.window_size() }
+    fn flush(&mut self) -> Result<(), Self::Error> { self.inner.flush() }
+}
+
+impl Ring for Watched {
+    fn ring(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// `chat_screen` for a command that answers from a worker thread (`/roots` reads the disk): once `events` are spent the
+/// loop keeps ticking idle until a frame shows `answer`, and only then quits. The wait is bounded; on timeout the last
+/// frame is returned and the caller's assertion fails with it on screen.
+fn chat_screen_until(answer: &str, events: Vec<Event>) -> String {
+    const DEADLINE: Duration = Duration::from_secs(5);
+    let (_dir, _db, panel) = key_chat(&Arc::new(FakeStore::default()));
+    let last = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+    let mut terminal = Terminal::new(Watched { inner: ratatui::backend::TestBackend::new(120, 30), last: last.clone() }).unwrap();
+    let mut queue: std::collections::VecDeque<_> = events.into();
+    let started = std::time::Instant::now();
+    let seen = last.clone();
+    let source = || {
+        if let Some(event) = queue.pop_front() {
+            return Ok(Some(event));
+        }
+        if seen.borrow().contains(answer) || started.elapsed() > DEADLINE {
+            return Ok(Some(ctrl_c()));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+        Ok(None)
+    };
+    run_loop_chat(&mut terminal, one_at_a_time(source), || None, |_| None, Some(panel), || {}, || {}).unwrap();
+    let frame = last.borrow().clone();
+    frame
 }
 
 /// The last frame of a chat after the bare command `word` typed with its selector skipped: the text form.
