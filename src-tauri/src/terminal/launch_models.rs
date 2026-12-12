@@ -49,10 +49,13 @@ fn seed_offer() -> Offer {
 
 /// The seed ids the source still lists (seed order), then the ones it adds (source order). A seed id the source no longer
 /// lists is unavailable in Gentle Shell itself, so it is not offered. A model that says it has no thinking takes only `off`;
-/// anything else takes every level (the safe default for a model released tomorrow).
+/// only known seed models inherit the configured thinking levels.
 fn merge_offer(found: &[Found]) -> Offer {
-    const OFF: &[&str] = &["off"];
-    let levels = |f: &Found| if f.efforts.as_deref().is_some_and(|e| e.len() == 1 && e[0] == "off") { OFF } else { GENTLE_THINKING };
+    let levels = |f: &Found| match f.efforts.as_deref() {
+        Some(levels) => discovery::intern_list(&levels.iter().map(String::as_str).collect::<Vec<_>>()),
+        None if GENTLE_SHELL_MODELS.contains(&f.id.as_str()) => GENTLE_THINKING,
+        None => &[],
+    };
     let mut rows: Vec<(&str, &'static [&'static str])> = Vec::new();
     for seed in GENTLE_SHELL_MODELS {
         if let Some(f) = found.iter().find(|f| f.id == *seed) { rows.push((seed, levels(f))); }
@@ -68,7 +71,11 @@ const KEPT_OFFERS: usize = 8;
 
 /// The current offer, built once per list the source gave (it is the same `Arc` until the source is read again).
 fn offer() -> Offer {
-    let Some(found) = discovery::current(Source::GentleShell) else { return seed_offer() };
+    offer_for(discovery::snapshot(Source::GentleShell).list)
+}
+
+fn offer_for(list: Option<Arc<[Found]>>) -> Offer {
+    let Some(found) = list else { return seed_offer() };
     static BUILT: OnceLock<Mutex<Vec<(Arc<[Found]>, Offer)>>> = OnceLock::new();
     let mut built = BUILT.get_or_init(Default::default).lock().unwrap();
     if let Some((_, offer)) = built.iter().find(|(f, _)| Arc::ptr_eq(f, &found)) { return *offer; }
@@ -86,24 +93,38 @@ pub(crate) fn gentle_shell_names() -> &'static [&'static str] {
 /// The thinking levels Gentle Shell accepts for `model`, lowest first: every level, or only `off` for a model without thinking.
 pub(crate) fn gentle_shell_efforts_for(model: &str) -> &'static [&'static str] {
     let (names, efforts) = offer();
-    names.iter().position(|n| *n == model).map_or(GENTLE_THINKING, |i| efforts[i])
+    names.iter().position(|n| *n == model).map_or(&[], |i| efforts[i])
 }
 
-/// Called only after the host says the program can run. `None` is an unavailable catalog.
+#[cfg(test)]
 pub(crate) fn for_program(program: &str) -> Option<Vec<Choice>> {
+    selection(program).0
+}
+
+/// Keep the note with the frozen launch choices. A missing catalog differs from a successful empty one.
+pub(crate) fn selection(program: &str) -> (Option<Vec<Choice>>, Option<String>) {
     if program == super::protocol::PROGRAM_GENTLE_SHELL {
-        let (names, efforts) = offer();
-        return Some(names.iter().zip(efforts).map(|(m, e)| Choice { id: (*m).into(), efforts: Some(e.to_vec()) }).collect());
+        let snapshot = discovery::snapshot(Source::GentleShell);
+        let note = models::catalog_note(Some(Source::GentleShell), &snapshot, true);
+        let (names, efforts) = offer_for(snapshot.list);
+        let choices = names.iter().zip(efforts).map(|(m, e)| Choice {
+            id: (*m).into(), efforts: (!e.is_empty()).then(|| e.to_vec()),
+        }).collect();
+        return (Some(choices), Some(note));
     }
     if program == super::protocol::PROGRAM_OPENCODE {
-        // OpenCode takes any safe model name at launch; the list only offers what it knows, and which levels fit is unknown.
-        let found = discovery::current(Source::OpenCode)?;
-        return Some(found.iter().map(|f| Choice { id: f.id.clone(), efforts: None }).collect());
+        let snapshot = discovery::snapshot(Source::OpenCode);
+        let note = models::catalog_note(Some(Source::OpenCode), &snapshot, false);
+        let choices = snapshot.list.map(|found| found.iter().map(|f| Choice { id: f.id.clone(), efforts: None }).collect());
+        return (choices, Some(note));
     }
-    let engine = launch::engine_for(program)?;
-    Some(models::names(engine).into_iter()
-        .filter(|m| *m != "default") // Codex's default is not an exact model.
-        .map(|m| Choice { id: m.into(), efforts: Some(models::efforts_for(engine, m)) }).collect())
+    let Some(engine) = launch::engine_for(program) else { return (None, None) };
+    let (rows, note) = models::selection(engine);
+    let choices = rows.iter().filter(|m| m.name != "default").map(|m| {
+        let levels = models::efforts_for(engine, m.name);
+        Choice { id: m.name.into(), efforts: Some(levels) }
+    }).collect();
+    (Some(choices), Some(note))
 }
 
 #[cfg(test)]

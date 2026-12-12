@@ -304,7 +304,7 @@ fn choices_follow_the_discovered_launch_catalogs() {
     let _claude = inject(Source::Claude, vec![found("claude-opus-9-1", None)]);
     let gentle = choices("gentle-shell");
     let xenon = gentle.iter().find(|(m, _)| *m == "antigravity/gemini-5-xenon").expect("new Gentle Shell model");
-    assert!(xenon.1.contains(&"xhigh"));
+    assert!(xenon.1.is_empty(), "no declared thinking levels for this new model");
     let orchestrator = gentle.iter().find(|(m, _)| *m == "antigravity/gemini-pro-orchestrator").unwrap();
     // `off` is not a level the launch passes (`protocol::validate_effort`), so a model without thinking offers none.
     assert!(orchestrator.1.is_empty(), "{orchestrator:?}");
@@ -314,7 +314,7 @@ fn choices_follow_the_discovered_launch_catalogs() {
     assert!(choices("claude").iter().any(|(m, _)| *m == "claude-opus-9-1"));
 }
 
-/// A discovered model with no display or stated efforts: `models::merge` fills both from the family rules.
+/// A discovered model with no display or stated efforts.
 fn discovered(id: &str) -> crate::assistant::discovery::Found {
     crate::assistant::discovery::Found { id: id.into(), display: None, efforts: None, default_effort: None }
 }
@@ -369,7 +369,7 @@ fn a_retired_preference_without_a_family_falls_back_to_the_catalog_default_and_s
     use crate::assistant::discovery::{inject, Source};
     let _claude = inject(Source::Claude, vec![discovered("claude-haiku-5-5")]);
     let a = advise("claude", Role::Design, &[]);
-    assert_eq!(a.model.as_deref(), Some("claude-sonnet-5-5"), "{a:?}");
+    assert_eq!(a.model.as_deref(), Some("claude-haiku-5-5"), "do not recommend an unlisted seed: {a:?}");
     assert!(a.reason.contains("claude-opus-5-5 ya no aparece en el catálogo") && a.reason.contains("se recomienda el modelo por defecto del catálogo"), "{}", a.reason);
     assert!(a.why.contains("se recomienda el modelo por defecto del catálogo"), "{}", a.why);
 }

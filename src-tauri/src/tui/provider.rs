@@ -109,7 +109,9 @@ struct Level {
 struct ModelRow {
     name: Cow<'static, str>,
     display: Cow<'static, str>,
-    /// The first model of the table: what the provider uses when none is saved.
+    /// Use the same snapshot as the row, not a fresh credential lookup on each redraw.
+    efforts: &'static [&'static str],
+    /// The configured default, if the source still lists it.
     default: bool,
     /// A launch choice: what AETHER recommends for the task (« (recomendado)»).
     recommended: bool,
@@ -118,7 +120,7 @@ struct ModelRow {
 impl ModelRow {
     /// A row with nothing marked.
     fn plain(name: impl Into<Cow<'static, str>>, display: impl Into<Cow<'static, str>>) -> Self {
-        Self { name: name.into(), display: display.into(), default: false, recommended: false }
+        Self { name: name.into(), display: display.into(), efforts: &[], default: false, recommended: false }
     }
 }
 
@@ -561,6 +563,7 @@ pub(super) struct Picker {
     notice: Option<String>,
     /// `Some` while step 2 is open.
     models: Option<ModelStep>,
+    pending_models: bool,
     /// `Some` while a Gentle Shell launch choice is open: `models` is then the step it is on.
     flow: Option<Flow>,
     /// `Some` while a launch choice of another program whose catalog confirms efforts is open: the model step is
@@ -605,7 +608,7 @@ impl Default for Picker {
 
 impl Picker {
     pub(super) fn new(caps: &[EngineCapability], current: Option<&str>) -> Self {
-        Self { rows: caps.iter().map(row).collect(), current: current.map(str::to_owned), cursor: 0, chose: false, notice: None, models: None, flow: None, effort_choice: None, tabs: Vec::new(), tab: 0, purpose: String::new(), choices: Vec::new(), command: String::new() }
+        Self { rows: caps.iter().map(row).collect(), current: current.map(str::to_owned), cursor: 0, chose: false, notice: None, models: None, pending_models: false, flow: None, effort_choice: None, tabs: Vec::new(), tab: 0, purpose: String::new(), choices: Vec::new(), command: String::new() }
     }
 
     /// A picker that is one list (`step`) from the start: the effort modal, a launch choice.
@@ -676,7 +679,13 @@ impl Picker {
     }
 
     /// The choice of one agent, without tabs.
-    fn launch_choice(view: crate::aether::LaunchSelection) -> Self {
+    fn launch_choice(mut view: crate::aether::LaunchSelection) -> Self {
+        if let Some(catalog) = view.catalog_note.take() {
+            view.note = Some(match view.note {
+                Some(note) => format!("{note} · {catalog}"),
+                None => catalog,
+            });
+        }
         let label = crate::assistant::actions::launch::label(&view.program);
         if let Some(choice) = view.gentle {
             let flow = Flow { id: view.id, label: label.to_owned(), models: view.models, choice, note: view.note, brief: view.brief, profile: None, model: None };
@@ -805,7 +814,7 @@ impl Picker {
 
     /// Whether the search of the open list hides every row (Enter has nothing to choose).
     pub(super) fn no_match(&self) -> bool {
-        self.models.as_ref().is_some_and(|m| m.visible().is_empty())
+        !self.manual_only() && self.models.as_ref().is_some_and(|m| m.visible().is_empty())
     }
 
     /// Rows of the step that is open, hidden ones included (the modal keeps its size while a search narrows them).
@@ -894,21 +903,47 @@ impl Picker {
         }
     }
 
-    /// Closes step 1 and opens step 2 for `engine`: every model of its table, the cursor on `saved` (else on the default).
-    /// False, and nothing changes, for an engine without models (`auto`).
+    /// Open the provider's snapshot, even if it contains only a status and no selectable models.
     pub(super) fn open_models(&mut self, engine: &'static str, saved: Option<&str>) -> bool {
-        // A free-text engine has no default: AETHER never picks a model for it, so row 0 is not marked as such.
-        let free = models::is_free(engine);
-        let rows: Vec<ModelRow> = models::models_for(engine).iter().enumerate().map(|(i, m)| ModelRow { default: i == 0 && !free, ..ModelRow::plain(m.name, m.display) }).collect();
-        if rows.is_empty() {
-            return false;
-        }
-        let saved = saved.filter(|s| rows.iter().any(|r| r.name == *s)).map(str::to_owned);
-        let cursor = saved.as_deref().and_then(|s| rows.iter().position(|r| r.name == s)).unwrap_or(0);
-        self.models = Some(ModelStep { engine, rows, saved, cursor, top: Cell::new(0), query: None, list: None, launch: None, note: None, crumb: Vec::new(), why: String::new(), more: false, filter: None });
+        if engine == "auto" { return false; }
+        let (models, note, pending) = models::selection_state(engine);
+        self.install_models(engine, saved, models, note, pending);
+        true
+    }
+
+    fn install_models(&mut self, engine: &'static str, saved: Option<&str>, models: &[models::Model], note: String, pending: bool) {
+        let default = models::default_model(engine);
+        let rows = models.iter().map(|m| ModelRow {
+            default: Some(m.name) == default, efforts: m.efforts, ..ModelRow::plain(m.name, m.display)
+        }).collect::<Vec<_>>();
+        let cursor = saved.and_then(|s| rows.iter().position(|r| r.name == s)).unwrap_or(0);
+        self.models = Some(ModelStep {
+            engine, rows, saved: saved.map(str::to_owned), cursor, top: Cell::new(0), query: None,
+            list: None, launch: None, note: Some(note), crumb: Vec::new(), why: String::new(), more: false, filter: None,
+        });
+        self.pending_models = pending;
         self.chose = false;
         self.notice = None;
+    }
+
+    /// Only follow a request already started by this open picker. Preserve the user's search and cursor.
+    pub(super) fn refresh_pending(&mut self) -> bool {
+        if !self.pending_models { return false; }
+        let Some(step) = self.models.as_ref().filter(|m| m.launch.is_none() && m.list.is_none()) else { return false };
+        let (rows, note, pending) = models::selection_state(step.engine);
+        if pending { return false; }
+        let (engine, saved, query) = (step.engine, step.saved.clone(), step.query.clone());
+        let preferred = step.current().map(|r| r.name.clone());
+        self.install_models(engine, saved.as_deref(), rows, note, pending);
+        if let Some(step) = self.models.as_mut() {
+            if let Some(i) = step.rows.iter().position(|row| Some(&row.name) == preferred.as_ref()) { step.cursor = i; }
+        }
+        self.set_filter(query.as_deref());
         true
+    }
+
+    pub(super) fn manual_only(&self) -> bool {
+        self.models.as_ref().is_some_and(|s| s.list.is_none() && s.launch.is_none() && s.rows.is_empty() && models::is_free(s.engine))
     }
 
     /// Esc in step 2: back to step 1 (cursor on the provider that was opened, nothing saved). False in step 1: the caller closes.
@@ -983,7 +1018,10 @@ impl Picker {
     }
 
     fn notice_lines(&self, width: usize) -> Vec<String> {
-        self.notice.as_deref().map(|n| wrap(n, width)).unwrap_or_default()
+        let step = self.models.as_ref().filter(|s| s.launch.is_none() && s.list.is_none());
+        let note = step.and_then(|s| s.note.as_deref());
+        let manual = self.manual_only().then_some("Enter activa el proveedor · /model <nombre> (sin verificar)");
+        note.into_iter().chain(manual).chain(self.notice.as_deref()).flat_map(|n| wrap(n, width)).collect()
     }
 
     /// The recommended row of the open launch step whose reason does not fit beside it in `inner` cells. `None` when it
@@ -1144,6 +1182,9 @@ pub(super) fn modal_area(body: Rect, picker: &Picker) -> Rect {
     // The border text of step 2 (hint and efforts, a space on each side, the two corners) fits too, up to `MAX_WIDTH`.
     let tabs_hint = if picker.tabs.len() > 1 { TABS_HINT.chars().count() } else { 0 };
     let longest = longest.max(picker.models.as_ref().map_or(0, |m| widest_border(m) + tabs_hint + 4));
+    // Keep the source status on one line when the terminal has room for it.
+    let status = picker.models.as_ref().filter(|m| m.launch.is_none()).and_then(|m| m.note.as_ref());
+    let longest = longest.max(status.map_or(0, |text| text.chars().count() + 2));
     // And the tab strip and the path of a launch choice, whole when they can be.
     let longest = if picker.tabs.is_empty() { longest } else { longest.max(picker.tab_strip().0.chars().count() + 2) };
     let longest = longest.max(picker.models.as_ref().map_or(0, |m| m.crumb.join(CRUMB).chars().count() + 2));
@@ -1163,9 +1204,8 @@ pub(super) fn modal_area(body: Rect, picker: &Picker) -> Rect {
 
 /// The efforts of `name` as the border lists them: `esfuerzos low · medium`. Empty for AGY (each id already carries its level) and for a
 /// model without any.
-fn efforts_text(engine: &str, name: &str) -> String {
-    let levels = models::efforts_for(engine, name);
-    if models::effort_is_in_model(engine) || levels.is_empty() { String::new() } else { format!("esfuerzos {}", levels.join(" · ")) }
+fn efforts_text(engine: &str, row: &ModelRow) -> String {
+    if models::effort_is_in_model(engine) || row.efforts.is_empty() { String::new() } else { format!("esfuerzos {}", row.efforts.join(" · ")) }
 }
 
 /// The text of step 2's bottom border: the rows hidden above and below the window (only the parts that apply), the keys and the
@@ -1181,14 +1221,15 @@ fn models_border(step: &ModelStep, top: usize, shown: usize, tabs: bool) -> Stri
     }
     let keys = if step.launch.is_some() {
         if step.rows.is_empty() { "Esc cancela" } else if step.more { LAUNCH_NEXT_HINT } else { "Enter elige · Esc cancela" }
-    } else if let Some((kind, _)) = &step.list { kind.hint() } else { MODELS_HINT };
+    } else if let Some((kind, _)) = &step.list { kind.hint() }
+    else if step.rows.is_empty() { "Esc vuelve" } else { MODELS_HINT };
     parts.push(if tabs { format!("{TABS_HINT}{keys}") } else { keys.to_owned() });
     if step.filter.is_some() {
         parts.push(GROUP_HINT.to_owned());
     }
     // The rows of the effort modal are the efforts themselves: there is no list to add.
     if let Some(row) = step.current().filter(|_| step.list.is_none() && step.launch.is_none()) {
-        let efforts = efforts_text(step.engine, row.name.as_ref());
+        let efforts = efforts_text(step.engine, row);
         if !efforts.is_empty() {
             parts.push(efforts);
         }
@@ -1209,7 +1250,7 @@ fn widest_border(step: &ModelStep) -> usize {
     if let Some((kind, _)) = &step.list {
         return kind.hint().chars().count().max(CHOICE_BACK_HINT.chars().count()) + search;
     }
-    let efforts = step.rows.iter().map(|r| efforts_text(step.engine, r.name.as_ref()).chars().count()).max().unwrap_or(0);
+    let efforts = step.rows.iter().map(|r| efforts_text(step.engine, r).chars().count()).max().unwrap_or(0);
     MODELS_HINT.chars().count() + search + if efforts > 0 { 3 + efforts } else { 0 }
 }
 

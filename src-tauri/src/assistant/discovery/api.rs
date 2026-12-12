@@ -1,15 +1,17 @@
 //! The direct-API engines' `GET /models`: the URL built from each engine's constants or registry row, the key read
-//! exactly like a turn (the OS credential store first, then the environment variable), and one capped, redirect-free
-//! request. `local` is the only keyless one and the only one allowed to use a non-https (loopback) address; the
+//! exactly like a turn (the OS credential store first, then the environment variable), frozen before fetching.
+//! Requests are capped and redirect-free. `local` is the only keyless one and the only one allowed to use a non-https (loopback) address; the
 //! https/loopback restriction lives here in `models_url`, not in `fetch_models`, which a test points at a loopback mock.
 //!
-//! Nothing is logged, written to disk or echoed: the key is a local variable, sent only as `Authorization: Bearer`,
-//! and a failed read is a `None` with no provider text in it.
+//! Nothing is logged, written to disk or echoed: a key is sent only in the provider's authentication header,
+//! and failures contain no provider text. Anthropic pagination stays on the original URL and is all-or-nothing.
 
-use super::{finish, found, safe_id, Found, MAX_BYTES};
+use super::{unique, found, safe_id, Found, MAX_BYTES, Issue, Outcome, Report};
 use crate::deepseek_balance::KeyStore;
 use std::io::Read;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+const MAX_PAGES: usize = 16;
 
 /// How long one `GET /models` may take; the same value for connect and read.
 pub(crate) const API_TIMEOUT: Duration = Duration::from_secs(15);
@@ -20,6 +22,7 @@ pub(crate) fn models_url(id: &str) -> Option<String> {
     match id {
         "deepseek" => Some(format!("{}/models", crate::deepseek_balance::BASE)),
         "openai-api" => Some("https://api.openai.com/v1/models".to_owned()),
+        "anthropic-api" => Some("https://api.anthropic.com/v1/models".to_owned()),
         _ => {
             let row = crate::assistant::registry::get(id)?;
             let compat = row.compat?;
@@ -51,7 +54,7 @@ pub(crate) fn needs_key(id: &str) -> bool {
 }
 
 /// The engine's key, read like a turn: the OS credential store first, then the environment variable. `local` has none.
-fn key_of(id: &str) -> Option<String> {
+pub(super) fn key_of(id: &str) -> Option<String> {
     match id {
         "deepseek" => crate::deepseek_balance::deepseek_with_env().get().ok().flatten(),
         "local" => None,
@@ -64,14 +67,14 @@ fn key_of(id: &str) -> Option<String> {
     }
 }
 
-/// Production fetch of one API engine: build the URL, read the key, and, when a keyed engine has no key, return `None`
-/// before any request is made.
-pub(crate) fn fetch_engine(id: &str) -> Option<Vec<Found>> {
-    fetch_engine_with(id, || key_of(id), None)
+pub(super) fn fetch_report(id: &str, url: Option<&str>, key: Option<&str>) -> Outcome {
+    if needs_key(id) && key.is_none() { return Err(Issue::Failed); }
+    fetch_catalog(url.ok_or(Issue::Failed)?, key, id == "anthropic-api", API_TIMEOUT)
 }
 
 /// The testable core of `fetch_engine`: `base` overrides the built URL (a test points it at a loopback mock server),
 /// `read_key` is the key source. A keyed engine with no key returns `None` without any network request.
+#[cfg(test)]
 fn fetch_engine_with(id: &str, read_key: impl Fn() -> Option<String>, base: Option<&str>) -> Option<Vec<Found>> {
     let url = match base {
         Some(base) => format!("{}/models", base.trim_end_matches('/')),
@@ -85,45 +88,93 @@ fn fetch_engine_with(id: &str, read_key: impl Fn() -> Option<String>, base: Opti
 }
 
 /// One `GET /models`: redirects are never followed, the body is capped at `MAX_BYTES`, and any non-2xx, transport error,
-/// malformed body or empty list is `None`. `key` is sent only as `Authorization: Bearer <key>` and never otherwise.
-pub(crate) fn fetch_models(url: &str, key: Option<&str>, timeout: Duration) -> Option<Vec<Found>> {
-    let agent = ureq::AgentBuilder::new().redirects(0).timeout_connect(timeout).timeout(timeout).build();
-    let mut request = agent.get(url);
-    if let Some(key) = key {
-        request = request.set("Authorization", &format!("Bearer {key}"));
+/// or malformed body is `None`. A recognized empty list is `Some([])`.
+#[cfg(test)]
+fn fetch_models(url: &str, key: Option<&str>, timeout: Duration) -> Option<Vec<Found>> {
+    fetch_catalog(url, key, false, timeout).ok().map(|report| report.models)
+}
+
+fn fetch_catalog(url: &str, key: Option<&str>, anthropic: bool, timeout: Duration) -> Outcome {
+    let started = Instant::now();
+    let mut bytes_left = MAX_BYTES;
+    let mut cursor: Option<String> = None;
+    let mut cursors = std::collections::HashSet::new();
+    let mut models = Vec::new();
+    let mut source_updated_at = None;
+    for _ in 0..MAX_PAGES {
+        let remaining = timeout.checked_sub(started.elapsed()).filter(|d| !d.is_zero()).ok_or(Issue::Failed)?;
+        let agent = ureq::AgentBuilder::new().redirects(0).timeout_connect(remaining).timeout(remaining).build();
+        // The provider cannot redirect pagination or choose a URL to which we send the frozen key.
+        let mut request = agent.get(url);
+        if anthropic {
+            request = request.set("anthropic-version", "2023-06-01");
+            if let Some(key) = key { request = request.set("x-api-key", key); }
+            if let Some(cursor) = &cursor { request = request.query("after_id", cursor); }
+        } else if let Some(key) = key {
+            request = request.set("Authorization", &format!("Bearer {key}"));
+        }
+        let response = request.call().map_err(|_| Issue::Failed)?;
+        if response.status() != 200 { return Err(Issue::Failed); }
+        let mut body = Vec::new();
+        response.into_reader().take(bytes_left + 1).read_to_end(&mut body).map_err(|_| Issue::Failed)?;
+        if body.len() as u64 > bytes_left || started.elapsed() >= timeout { return Err(Issue::Failed); }
+        bytes_left -= body.len() as u64;
+        let doc: serde_json::Value = serde_json::from_slice(&body).map_err(|_| Issue::Unrecognized)?;
+        models.extend(parse_models(&doc, anthropic).ok_or(Issue::Unrecognized)?);
+        source_updated_at = source_updated_at.or_else(|| super::source_date(&doc));
+        if !anthropic { return Ok(Report { models: unique(models), source_updated_at }); }
+        match doc.get("has_more").and_then(|v| v.as_bool()) {
+            Some(false) => return Ok(Report { models: unique(models), source_updated_at }),
+            Some(true) => {
+                let next = doc.get("last_id").and_then(|v| v.as_str()).filter(|id| safe_id(id)).ok_or(Issue::Unrecognized)?;
+                let data = doc.get("data").and_then(|v| v.as_array()).ok_or(Issue::Unrecognized)?;
+                if data.is_empty() || !cursors.insert(next.to_owned()) { return Err(Issue::Unrecognized); }
+                cursor = Some(next.to_owned());
+            }
+            None => return Err(Issue::Unrecognized),
+        }
     }
-    let response = request.call().ok()?;
-    if response.status() != 200 {
-        return None;
-    }
-    let mut body = Vec::new();
-    if response.into_reader().take(MAX_BYTES + 1).read_to_end(&mut body).is_err() {
-        return None;
-    }
-    if body.len() as u64 > MAX_BYTES {
-        return None;
-    }
-    parse_openai_models(&String::from_utf8(body).ok()?)
+    Err(Issue::Failed)
 }
 
 /// The OpenAI-shaped body `{"data":[{"id":"…"}…]}`: a leading `models/` is stripped (Gemini's OpenAI-compatible list),
 /// only ids that pass `safe_id` and are not obvious non-chat models are kept, and the `display_name`/`name` field is used
-/// when present. Empty after all of that is `None`.
-pub(crate) fn parse_openai_models(text: &str) -> Option<Vec<Found>> {
+/// when present. Empty after filtering is a valid catalog, not a failed query.
+#[cfg(test)]
+fn parse_openai_models(text: &str) -> Option<Vec<Found>> {
     let doc: serde_json::Value = serde_json::from_str(text).ok()?;
+    parse_models(&doc, false)
+}
+
+fn parse_models(doc: &serde_json::Value, anthropic: bool) -> Option<Vec<Found>> {
     let data = doc.get("data")?.as_array()?;
+    // An unfamiliar row schema is not evidence that a previously populated catalog is empty.
+    if !data.is_empty() && !data.iter().any(|model| model["id"].is_string()) {
+        return None;
+    }
     let mut out = Vec::new();
     for model in data {
         let Some(id) = model.get("id").and_then(|v| v.as_str()) else { continue };
-        let id = id.strip_prefix("models/").unwrap_or(id);
-        if !safe_id(id) || non_chat(id) {
+        let id = if anthropic { id } else { id.strip_prefix("models/").unwrap_or(id) };
+        if !safe_id(id) || (!anthropic && non_chat(id)) {
             continue;
         }
         let display = model.get("display_name").and_then(|v| v.as_str())
             .or_else(|| model.get("name").and_then(|v| v.as_str()));
-        out.push(found(id, display));
+        let mut entry = found(id, display);
+        if anthropic {
+            if let Some(effort) = model.get("capabilities").and_then(|v| v.get("effort")) {
+                entry.efforts = match effort.get("supported").and_then(|v| v.as_bool()) {
+                    Some(false) => Some(Vec::new()),
+                    Some(true) => Some(super::safe_efforts(["low", "medium", "high", "xhigh", "max"].into_iter()
+                        .filter(|level| effort.get(*level).and_then(|v| v.get("supported")).and_then(|v| v.as_bool()) == Some(true)))),
+                    None => None,
+                };
+            }
+        }
+        out.push(entry);
     }
-    finish(out)
+    Some(unique(out))
 }
 
 /// Whether `id` is an obvious non-chat model (case-insensitive substring).
@@ -191,6 +242,29 @@ mod tests {
 
     fn ids(list: &[Found]) -> Vec<&str> {
         list.iter().map(|f| f.id.as_str()).collect()
+    }
+
+    fn pages(responses: Vec<(u16, String)>) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/models", listener.local_addr().unwrap());
+        let worker = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for (status, body) in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut header = Vec::new();
+                while !header.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    stream.read_exact(&mut byte).unwrap();
+                    header.push(byte[0]);
+                }
+                requests.push(String::from_utf8(header).unwrap());
+                let response = format!("HTTP/1.1 {status} Status\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                if stream.write_all(response.as_bytes()).is_err() { break; }
+            }
+            requests
+        });
+        (url, worker)
     }
 
     // ---- request -----------------------------------------------------------------------------
@@ -290,10 +364,144 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_or_non_openai_body_is_no_catalog() {
-        for text in ["", "garbage", "{}", "[]", r#"{"data":[]}"#, r#"{"data":[{"id":"embed"}]}"#] {
+    fn an_unrecognized_body_is_not_a_catalog() {
+        for text in ["", "garbage", "{}", "[]"] {
             assert!(parse_openai_models(text).is_none(), "{text:?}");
         }
+    }
+
+    #[test]
+    fn a_valid_empty_or_filtered_list_is_a_successful_report() {
+        for body in [br#"{"data":[]}"#.as_slice(), br#"{"data":[{"id":"embed"},{"id":"bad id"}]}"#] {
+            let (url, _) = serve(200, body, &[]);
+            assert!(fetch_report("openai-api", Some(&url), Some(KEY)).unwrap().models.is_empty());
+        }
+    }
+
+    #[test]
+    fn reports_distinguish_unrecognized_data_from_failed_requests() {
+        for body in [b"not json".as_slice(), b"{}", br#"{"data":{}}"#, br#"{"data":[{"new_key":"x"}]}"#] {
+            let (url, _) = serve(200, body, &[]);
+            assert!(matches!(fetch_report("openai-api", Some(&url), Some(KEY)), Err(Issue::Unrecognized)));
+        }
+        let (url, _) = serve(401, KEY.as_bytes(), &[]);
+        assert!(matches!(fetch_report("openai-api", Some(&url), Some(KEY)), Err(Issue::Failed)));
+        assert!(matches!(fetch_report("openai-api", None, None), Err(Issue::Failed)));
+    }
+
+    #[test]
+    fn reports_keep_source_dates_and_do_not_infer_capabilities() {
+        let (url, _) = serve(200, br#"{"updated_at":"catalog-date","data":[{"id":"future-model","created_at":"not-the-catalog-date"}]}"#, &[]);
+        let report = fetch_report("openai-api", Some(&url), Some(KEY)).unwrap();
+        assert_eq!(report.source_updated_at.as_deref(), Some("catalog-date"));
+        assert_eq!(ids(&report.models), ["future-model"]);
+        assert_eq!(report.models[0].efforts, None);
+        assert_eq!(report.models[0].default_effort, None);
+    }
+
+    #[test]
+    fn anthropic_uses_its_own_headers_and_explicit_effort_capabilities() {
+        let (url, recorded) = serve(200, br#"{"has_more":false,"data":[
+            {"id":"claude-future","display_name":"Future Claude","capabilities":{"effort":{"supported":true,"low":{"supported":true},"high":{"supported":false},"max":{"supported":true}}}},
+            {"id":"claude-unknown"},
+            {"id":"claude-no-effort","capabilities":{"effort":{"supported":false}}}
+        ]}"#, &[]);
+        let report = fetch_report("anthropic-api", Some(&url), Some(KEY)).unwrap();
+        let (header, body) = recorded.lock().unwrap().clone().unwrap();
+        let header = header.to_ascii_lowercase();
+        assert!(header.starts_with("get /models http/1.1"));
+        assert!(header.contains(&format!("x-api-key: {KEY}")));
+        assert!(header.contains("anthropic-version:"));
+        assert!(!header.contains("authorization:"));
+        assert!(body.is_empty());
+        assert_eq!(report.models[0].display.as_deref(), Some("Future Claude"));
+        assert_eq!(report.models[0].efforts, Some(vec!["low".to_owned(), "max".to_owned()]));
+        assert_eq!(report.models[0].default_effort, None);
+        assert_eq!(report.models[1].efforts, None);
+        assert_eq!(report.models[2].efforts, Some(vec![]));
+    }
+
+    #[test]
+    fn anthropic_requires_a_valid_pagination_envelope() {
+        for body in [br#"{"data":[]}"#.as_slice(), br#"{"data":[],"has_more":true,"last_id":"https://elsewhere.invalid"}"#] {
+            let (url, _) = serve(200, body, &[]);
+            assert!(matches!(fetch_report("anthropic-api", Some(&url), Some(KEY)), Err(Issue::Unrecognized)));
+        }
+        let (url, _) = serve(200, br#"{"data":[],"has_more":false}"#, &[]);
+        assert!(fetch_report("anthropic-api", Some(&url), Some(KEY)).unwrap().models.is_empty());
+    }
+
+    #[test]
+    fn anthropic_paginates_on_the_same_endpoint_with_the_frozen_key() {
+        let target = TcpListener::bind("127.0.0.1:0").unwrap();
+        target.set_nonblocking(true).unwrap();
+        let link = format!("http://{}/steal", target.local_addr().unwrap());
+        let first = serde_json::json!({"data":[{"id":"claude-first"}],"has_more":true,"last_id":"claude-first","next":link});
+        let second = serde_json::json!({"data":[{"id":"claude-new"},{"id":"claude-first"}],"has_more":false});
+        let (url, worker) = pages(vec![(200, first.to_string()), (200, second.to_string())]);
+        let report = fetch_report("anthropic-api", Some(&url), Some(KEY)).unwrap();
+        assert_eq!(ids(&report.models), ["claude-first", "claude-new"]);
+        let requests = worker.join().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1].starts_with("GET /models?after_id=claude-first HTTP/1.1"));
+        assert!(requests.iter().all(|request| request.to_ascii_lowercase().contains(&format!("x-api-key: {KEY}"))));
+        assert!(matches!(target.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+    }
+
+    #[test]
+    fn anthropic_never_publishes_a_partial_catalog() {
+        for (status, second) in [(500, "provider error"), (200, "not json"),
+            (200, r#"{"data":[{"id":"again"}],"has_more":true,"last_id":"cursor"}"#)] {
+            let first = r#"{"data":[{"id":"claude-first"}],"has_more":true,"last_id":"cursor"}"#;
+            let (url, worker) = pages(vec![(200, first.to_owned()), (status, second.to_owned())]);
+            let issue = match fetch_report("anthropic-api", Some(&url), Some(KEY)) {
+                Err(issue) => issue,
+                Ok(_) => panic!("an incomplete catalog must not succeed"),
+            };
+            assert_eq!(issue, if status == 500 { Issue::Failed } else { Issue::Unrecognized });
+            assert_eq!(worker.join().unwrap().len(), 2);
+        }
+    }
+
+    #[test]
+    fn anthropic_pagination_is_page_and_total_body_bounded() {
+        let responses = (0..MAX_PAGES).map(|i| (200,
+            serde_json::json!({"data":[{"id":format!("model-{i}")}],"has_more":true,"last_id":format!("model-{i}")}).to_string())).collect();
+        let (url, worker) = pages(responses);
+        assert!(matches!(fetch_report("anthropic-api", Some(&url), Some(KEY)), Err(Issue::Failed)));
+        assert_eq!(worker.join().unwrap().len(), MAX_PAGES);
+
+        let mut first = r#"{"data":[{"id":"first"}],"has_more":true,"last_id":"first"}"#.to_owned();
+        first.push_str(&" ".repeat(MAX_BYTES as usize / 2));
+        let mut second = r#"{"data":[],"has_more":false}"#.to_owned();
+        second.push_str(&" ".repeat(MAX_BYTES as usize / 2));
+        let (url, worker) = pages(vec![(200, first), (200, second)]);
+        assert!(matches!(fetch_report("anthropic-api", Some(&url), Some(KEY)), Err(Issue::Failed)));
+        // The client is allowed to close the connection as soon as its total byte budget is exhausted.
+        let _ = worker.join();
+    }
+
+    #[test]
+    fn anthropic_redirects_and_missing_keys_never_forward_credentials() {
+        let target = TcpListener::bind("127.0.0.1:0").unwrap();
+        target.set_nonblocking(true).unwrap();
+        let location = format!("http://{}", target.local_addr().unwrap());
+        let (url, _) = serve(302, b"", &[("Location", &location)]);
+        assert!(matches!(fetch_report("anthropic-api", Some(&url), Some(KEY)), Err(Issue::Failed)));
+        assert!(matches!(fetch_report("anthropic-api", Some(&location), None), Err(Issue::Failed)));
+        assert!(matches!(target.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+    }
+
+    #[test]
+    fn the_timeout_applies_to_the_entire_catalog_read() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/models", listener.local_addr().unwrap());
+        let worker = std::thread::spawn(move || {
+            let (_stream, _) = listener.accept().unwrap();
+            std::thread::sleep(Duration::from_millis(150));
+        });
+        assert!(matches!(fetch_catalog(&url, Some(KEY), true, Duration::from_millis(30)), Err(Issue::Failed)));
+        worker.join().unwrap();
     }
 
     // ---- url builder -------------------------------------------------------------------------
@@ -302,6 +510,7 @@ mod tests {
     fn the_urls_are_the_fixed_https_endpoints_of_each_engine() {
         assert_eq!(models_url("deepseek"), Some("https://api.deepseek.com/models".to_owned()));
         assert_eq!(models_url("openai-api"), Some("https://api.openai.com/v1/models".to_owned()));
+        assert_eq!(models_url("anthropic-api"), Some("https://api.anthropic.com/v1/models".to_owned()));
         assert_eq!(models_url("openrouter"), Some("https://openrouter.ai/api/v1/models".to_owned()));
         assert_eq!(models_url("groq"), Some("https://api.groq.com/openai/v1/models".to_owned()));
         assert_eq!(models_url("kimi"), Some("https://api.moonshot.ai/v1/models".to_owned()));
@@ -320,7 +529,6 @@ mod tests {
     #[test]
     fn an_unknown_engine_has_no_url_and_no_key() {
         assert_eq!(models_url("nope"), None);
-        assert_eq!(models_url("anthropic-api"), None, "anthropic-api shares Claude's catalog, not an API source");
         assert!(needs_key("deepseek") && needs_key("openrouter") && !needs_key("local"));
     }
 }

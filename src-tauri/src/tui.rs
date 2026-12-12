@@ -2119,6 +2119,7 @@ where
 {
     let mut state = State::default();
     let mut picker = Picker::default();
+    let mut last_model_poll = std::time::Instant::now();
     let mut selector = Selector::default();
     // The mouse selection on screen (tui-five-adjustments S5), and whether its text goes to the clipboard once drawn.
     let mut selection: Option<selection::Selection> = None;
@@ -2474,6 +2475,10 @@ where
                     let polled = panel.poll();
                     chat = panel.animate() || polled || told;
                     chat |= sync_launch_picker(&mut state, &mut picker, panel, board.manage.is_none());
+                    if matches!(state.modal, Some(Modal::Provider)) && last_model_poll.elapsed() >= std::time::Duration::from_secs(1) {
+                        last_model_poll = std::time::Instant::now();
+                        chat |= picker.refresh_pending();
+                    }
                     chat |= answer_requests(terminal, panel, &mut board, &mut state, &mut attached, &mut leaving, &mut selection, &host)?;
                 }
                 // An armed quit that got no second Ctrl+C in time takes its hint away (keys rule 2).
@@ -3152,7 +3157,7 @@ fn choose_in_picker(picker: &mut Picker, state: &mut State, panel: Option<&mut P
         return;
     }
     let Some(label) = picker.cursor_label() else { return picker.choose() };
-    if label != "auto" {
+    if label != "auto" && !picker.manual_only() {
         let saved = panel.saved_model(label);
         if picker.open_models(label, saved.as_deref()) {
             return;

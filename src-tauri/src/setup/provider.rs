@@ -116,10 +116,16 @@ pub(crate) fn run(memory: &Memory, p: &mut dyn Prompter, env: &Env) -> Ask<Strin
 }
 
 fn model_and_effort(memory: &Memory, p: &mut dyn Prompter, env: &Env, engine: &str) -> Ask<()> {
-    let names = models::names(engine);
-    if names.is_empty() { return Ok(()); }
+    if engine == "auto" { return Ok(()); }
+    let (rows, note) = models::selection(engine);
+    ui::info(p, &note);
+    if rows.is_empty() {
+        if models::is_free(engine) { ui::info(p, "Entrada manual: /model <nombre> (sin verificar)."); }
+        return Ok(());
+    }
+    let names: Vec<_> = rows.iter().map(|m| m.name).collect();
     if !p.yes_no(&format!("¿Elegir el modelo de {engine} ahora? (si no, el predeterminado)"), false)? { return Ok(()); }
-    let options: Vec<String> = names.iter().map(|n| format!("{n} ({})", models::display_name(engine, n).unwrap_or(n))).collect();
+    let options: Vec<String> = rows.iter().map(|m| format!("{} ({})", m.name, m.display)).collect();
     let saved = memory.engine_models().get(engine).cloned();
     let default = saved.as_deref().and_then(|s| names.iter().position(|n| *n == s)).unwrap_or(0);
     let model = names[p.choice("Modelo", &options, default)?];
