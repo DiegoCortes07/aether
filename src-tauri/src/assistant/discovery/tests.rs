@@ -158,46 +158,64 @@ impl Catalogs {
 
 #[test]
 fn switching_connections_never_reuses_a_list_or_an_in_flight_refresh() {
-    let dir = Scratch::new();
-    let api = |port, key: &str| Request {
-        url: Some(format!("http://127.0.0.1:{port}/v1/models")),
-        key: Some(key.to_owned()), ..request(Source::Api("mock"))
+    let scratch = Scratch::new();
+    let dir = scratch.0.clone();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let release = Mutex::new(release_rx);
+    let cat = Catalogs::new(Box::new(move |req| {
+        if req.url.as_deref() == Some("http://127.0.0.1:8888/models") {
+            entered_tx.send(()).unwrap();
+            release.lock().unwrap().recv_timeout(Duration::from_secs(10)).unwrap();
+            Ok(Report { models: one("server-a"), source_updated_at: Some("a-date".into()) })
+        } else if req.key.as_deref() == Some("synthetic-key-b") {
+            Ok(Report { models: one("server-b"), source_updated_at: Some("b-date".into()) })
+        } else { Err(Issue::Unrecognized) }
+    }), Some(dir.clone()));
+    let req = |which: &str, key: &str| Request {
+        source: Source::Api("mock"), url: Some(format!("http://127.0.0.1:{which}/models")),
+        key: Some(key.into()), path: None,
     };
-    let a = || api(8888, "sk-secret-a");
-    let b = || api(8889, "sk-secret-a");
-    let c = || api(8888, "sk-secret-b");
-    let cat = Catalogs::new(Box::new(|req| {
-        if req.url.as_ref().unwrap().contains("8888") && req.key.as_deref() == Some("sk-secret-a") {
-            Ok(Report { models: one("unseeded"), source_updated_at: Some("2026-01-01".into()) })
-        } else { Err(Issue::Failed) }
-    }), Some(dir.0.clone()));
     let now = Instant::now();
-    let until_done = |req: &dyn Fn() -> Request| {
-        let deadline = now + Duration::from_secs(5);
+    assert!(cat.snapshot(req("8888", "synthetic-key-a"), now).list.is_none());
+    entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(cat.snapshot(req("8889", "synthetic-key-b"), now).list.is_none());
+    let done = |catalogs: &Arc<Catalogs>, which: &str, key: &str, time| {
+        let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            let snapshot = cat.snapshot(req(), now);
+            let snapshot = catalogs.snapshot(req(which, key), time);
             if !snapshot.refreshing { break snapshot; }
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(5));
         }
     };
-    assert!(cat.snapshot(a(), now).list.is_none());
-    assert!(cat.snapshot(b(), now).list.is_none());
-    let first = until_done(&a);
-    assert_eq!(ids(&first.list.unwrap()), ["unseeded"]);
-    assert_eq!(first.dates.source_updated_at.as_deref(), Some("2026-01-01"));
-    for other in [&b as &dyn Fn() -> Request, &c] {
-        let snapshot = until_done(other);
-        assert!(snapshot.list.is_none());
-        assert_eq!(snapshot.issue, Some(Issue::Failed));
+    assert_eq!(ids(done(&cat, "8889", "synthetic-key-b", now).list.as_ref().unwrap()), ["server-b"]);
+    release_tx.send(()).unwrap();
+    assert_eq!(ids(done(&cat, "8888", "synthetic-key-a", now).list.as_ref().unwrap()), ["server-a"]);
+    assert_eq!(ids(done(&cat, "8889", "synthetic-key-b", now).list.as_ref().unwrap()), ["server-b"]);
+    let b_path = dir.join(format!("{}.json", req("8889", "synthetic-key-b").scope()));
+    let before = std::fs::read(&b_path).unwrap();
+    let rejected = done(&cat, "8889", "different-synthetic-key", now);
+    assert!(rejected.list.is_none());
+    assert_eq!(rejected.issue, Some(Issue::Unrecognized));
+    assert_eq!(std::fs::read(&b_path).unwrap(), before, "rejecting a different identity cannot alter the previous catalog");
+    for file in std::fs::read_dir(&dir).unwrap() {
+        let file = file.unwrap();
+        assert!(!file.file_name().to_string_lossy().contains("synthetic-key"));
+        let bytes = std::fs::read(file.path()).unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(!text.contains("synthetic-key") && !text.contains("127.0.0.1"));
     }
-    for item in std::fs::read_dir(&dir.0).unwrap().flatten() {
-        assert!(!item.file_name().to_string_lossy().contains("sk-secret"));
-        assert!(!std::fs::read_to_string(item.path()).unwrap().contains("sk-secret"));
-    }
-    let restart = Catalogs::new(Box::new(|_| Err(Issue::Failed)), Some(dir.0.clone()));
-    assert!(restart.snapshot(b(), now).list.is_none());
-    assert_eq!(ids(&restart.snapshot(a(), now).list.unwrap()), ["unseeded"]);
+    let restored = Catalogs::new(Box::new(|_| Err(Issue::Failed)), Some(dir.clone()));
+    assert!(done(&restored, "8890", "synthetic-key-b", now).list.is_none());
+    let stale = done(&restored, "8889", "synthetic-key-b", now);
+    assert_eq!(ids(stale.list.as_ref().unwrap()), ["server-b"]);
+    assert_eq!(stale.issue, Some(Issue::Failed));
+    assert_eq!(stale.dates.source_updated_at.as_deref(), Some("b-date"));
+    let empty = Catalogs::new(Box::new(|_| Ok(Report { models: vec![], source_updated_at: None })), Some(dir));
+    let empty_snapshot = done(&empty, "8889", "synthetic-key-b", now);
+    assert!(empty_snapshot.list.unwrap().is_empty());
+    assert_eq!(empty_snapshot.issue, None);
 }
 
 #[test]
