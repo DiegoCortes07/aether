@@ -228,6 +228,19 @@ fn a_working_session_wakes_the_loop_at_each_frame_and_draws_only_a_new_phase() {
 }
 
 #[test]
+fn mission_latency_shows_turn_progress_between_animation_frames_without_redrawing_empty_polls() {
+    let (clock, at) = Clock::fake();
+    let board = Board { motion: clock, ..Board::default() };
+    let (panel, tx) = running_panel();
+    tx.send(crate::aether::AetherEvent::ToolStart {
+        tool: "dispatch_mission".into(), summary: "Preparing worktree".into(),
+    }).unwrap();
+    let (waits, draws) = run(board, Some(panel), Some(at), vec![(Some(25), None), (Some(50), None)]);
+    assert!(waits.iter().all(|wait| *wait <= Duration::from_millis(25)), "{waits:?}");
+    assert_eq!(draws, 2, "initial frame and the tool update, but no empty redraw");
+}
+
+#[test]
 fn a_running_turn_wakes_the_loop_for_its_frames() {
     let (clock, at) = Clock::fake();
     at.store(40, Ordering::SeqCst);

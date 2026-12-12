@@ -2273,8 +2273,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         true
     }
 
-    /// Drains only the running turn's streamed events and completion on animation frames so streamed chunks and final
-    /// replies reach the screen without waiting for the 250 ms idle tick.
+    /// Drains only the running turn's events and completion, even between animation frames.
     pub(in crate::tui) fn poll_turn_events(&mut self) -> bool {
         if self.turn.is_none() { return false; }
         let (pushed, rows) = (self.log.pushed(), (self.scroll.get() > 0 || self.selection_held.get()).then(|| self.rendered_rows().len()));

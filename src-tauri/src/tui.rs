@@ -2057,6 +2057,10 @@ where
 /// are drawn as they arrive, not on the `TICK` that keeps the HUD and the radar current.
 const PANE_TICK: Duration = Duration::from_millis(30);
 
+/// A running turn can deliver progress or a question between spinner frames. Check just its queue,
+/// without advancing the animation, polling the radar or redrawing an unchanged screen.
+const TURN_POLL: Duration = Duration::from_millis(25);
+
 /// How long a paste typed as keys may leave the queue empty before it is over (`keystroke_paste`): Windows Terminal
 /// pauses after each line's Enter, 1 ms at most where it was measured. It stays under Windows' fastest key repeat
 /// (about 33 ms, reported as presses): a held key never chains its repeats into one endless paste (final verifier).
@@ -2209,7 +2213,7 @@ where
         if std::mem::take(&mut idled) {
             idle_at = std::time::Instant::now();
         }
-        // The wait ended for an animation frame (`motion.rs`), not for the idle work: a `None` then only draws.
+        // A turn poll or animation frame (`motion.rs`), not the idle work.
         let mut framed = false;
         let is_break = |event: &Event| matches!(event, Event::Key(key) if matches!(keys::paste_key(*key), Some(keys::PasteKey::Break(_))));
         let event = match ahead.pop_front() {
@@ -2231,6 +2235,11 @@ where
                 // wakes as it always did.
                 let moving = board.moving() || panel.as_ref().is_some_and(Panel::moving);
                 let until_frame = if moving { board.motion.until_next() } else { None };
+                let until_update = if panel.as_ref().is_some_and(Panel::busy) {
+                    until_frame.map(|wait| wait.min(TURN_POLL))
+                } else {
+                    until_frame
+                };
                 let frame_due = moving && board.motion.phase() != board.phase;
                 if dirty {
                     if until_idle.is_zero() && drain_reads == DIRTY_DRAIN_LIMIT {
@@ -2247,9 +2256,9 @@ where
                     // A frame the input kept from being drawn (a steady stream of mouse moves): drawn now.
                     framed = true;
                     None
-                } else if let Some(until_frame) = until_frame.filter(|until_frame| *until_frame < until_idle) {
+                } else if let Some(wait) = until_update.filter(|wait| *wait < until_idle) {
                     framed = true;
-                    next_event(until_frame)?
+                    next_event(wait)?
                 } else {
                     next_event(until_idle)?
                 }
@@ -2427,9 +2436,8 @@ where
                 }
                 continue;
             }
-            // An animation frame (`motion.rs`): drain any live mind stream/completion events so streamed chunks and final
-            // answers appear on frame cadence (100 ms) instead of waiting for the 250 ms idle tick. Idle work keeps its
-            // own deadline (`idled` stays false), and an unchanged frame draws nothing.
+            // A turn poll or animation frame. Idle work keeps its own deadline (`idled` stays false);
+            // only new content or a new animation phase needs a draw.
             None if framed => {
                 let mut streamed = false;
                 if let Some(panel) = panel.as_mut() {
