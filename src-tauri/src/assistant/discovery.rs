@@ -6,8 +6,8 @@
 //! - Codex: `$CODEX_HOME/models_cache.json` (`~/.codex`), the cache Codex refreshes itself, with each model's efforts.
 //! - Claude Code: the newest `$CLAUDE_CONFIG_DIR/cache/model-catalog/*-cc.json` (`~/.claude`), its model selector catalog.
 //! - Antigravity: `agy models`; Gentle Shell: `gentle-shell -- --list-models`; OpenCode: `opencode models`.
-//! - A direct API engine: its `GET /models` (https, or loopback for `local`), with the key read like a turn and sent
-//!   only as `Authorization: Bearer`.
+//! - A direct API engine: its own model endpoint (https, or loopback for `local`). The key is read like
+//!   a turn and sent in the provider's authentication header, never in the URL or the stored report.
 //!
 //! Nothing runs at rest: a source is read only when something asks for its catalog, at most once per `FILE_TTL` for the files,
 //! `COMMAND_TTL` for the commands and `API_TTL` for the API engines. A command and an API request run in a background thread, without a window and under `COMMAND_TIMEOUT`,
@@ -71,7 +71,7 @@ pub(crate) struct Found {
     /// What the source calls it, when it says.
     pub display: Option<String>,
     /// The efforts the source says the model accepts, lowest first, each one a launchable effort (`protocol::validate_effort`).
-    /// `None` when the source does not say: the caller's family rule decides.
+    /// `None` when the source does not say; a new name alone supplies no reasoning levels.
     pub efforts: Option<Vec<String>>,
     /// The effort the source says the model uses by default, one of `efforts`.
     pub default_effort: Option<String>,
@@ -354,6 +354,7 @@ pub(crate) fn inject_snapshot(source: Source, snapshot: Snapshot) -> impl Drop {
 }
 
 /// What `source` lists now, or `None` when it has never been read (the caller keeps its static seed).
+#[cfg(test)]
 pub(crate) fn current(source: Source) -> Option<Arc<[Found]>> {
     snapshot(source).list
 }
