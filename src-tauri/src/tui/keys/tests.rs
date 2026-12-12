@@ -1155,7 +1155,8 @@ fn the_flow_never_sticks_after_a_completion() {
     assert_eq!(press_all(&mut s, &vec![K::Down; COMMANDS.len()]), Action::None, "clamped at the last one");
     assert_eq!(chosen(&s), Some(COMMANDS.len() - 1));
     // Back up to the last argument command: /theme now offers contextual values after its completion.
-    let target = COMMANDS.iter().rposition(|c| c.takes_args).expect("a command with arguments");
+    // (`voz`, after it, takes arguments too but offers no values to complete.)
+    let target = COMMANDS.iter().position(|c| c.name == "theme").expect("the theme command");
     assert!(target < COMMANDS.len() - 1, "at least one Up");
     for _ in target..COMMANDS.len() - 1 {
         assert_eq!(s.handle(key(K::Up)), Action::Redraw);
@@ -3247,4 +3248,16 @@ fn a_document_opens_in_the_help_window_closes_like_it_and_never_outlives_it() {
     assert_eq!((s.modal, s.doc()), (None, None), "closed: no document is shown");
     assert_eq!(s.handle(ch('?')), Action::OpenHelp);
     assert_eq!((s.modal, s.doc(), s.help_scroll()), (Some(Modal::Legend), None, 0), "the help, at its top");
+}
+
+#[test]
+fn f2_and_esc_are_the_voice_keys_only_pressed_and_without_modifiers() {
+    let key = |code, modifiers, kind| KeyEvent { code, modifiers, kind, state: crossterm::event::KeyEventState::NONE };
+    let press = KeyEventKind::Press;
+    assert_eq!(voice_key(key(KeyCode::F(2), KeyModifiers::NONE, press)), Some(VoiceKey::Talk));
+    assert_eq!(voice_key(key(KeyCode::Esc, KeyModifiers::NONE, press)), Some(VoiceKey::Stop));
+    assert_eq!(voice_key(key(KeyCode::F(2), KeyModifiers::CONTROL, press)), None);
+    assert_eq!(voice_key(key(KeyCode::F(2), KeyModifiers::NONE, KeyEventKind::Repeat)), None, "a held key does not retrigger");
+    assert_eq!(voice_key(key(KeyCode::F(2), KeyModifiers::NONE, KeyEventKind::Release)), None);
+    assert_eq!(voice_key(key(KeyCode::F(1), KeyModifiers::NONE, press)), None, "F1 stays the help key");
 }

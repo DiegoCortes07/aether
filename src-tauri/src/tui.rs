@@ -2620,13 +2620,23 @@ where
                 // ...and what an `@` word may complete to, so Tab and Enter take the list that was drawn (keys rule 23).
                 sync_mentions(&mut state, &mut board);
                 sync_own_commands(&mut state, panel.as_ref(), &mut own_read, &board);
-                let action = match state.handle(key) {
+                // F2 talks and Esc silences the voice (voz-windows D4), before the key machine could give Esc any of its
+                // other meanings; Esc is the voice's only while it listens or speaks. A modal or the secret entry keeps its keys.
+                let voice_key = match (keys::voice_key(key), panel.as_mut()) {
+                    (Some(keys::VoiceKey::Talk), Some(panel)) if state.modal.is_none() && state.secret.is_none() => {
+                        panel.voice_talk(board.selected_session());
+                        true
+                    }
+                    (Some(keys::VoiceKey::Stop), Some(panel)) if state.modal.is_none() && state.secret.is_none() => panel.voice_escape(),
+                    _ => false,
+                };
+                let action = if voice_key { Action::Redraw } else { match state.handle(key) {
                     // Ctrl+V (tui-five-adjustments S5): the system clipboard, pasted where the key was pressed.
                     Action::PasteClipboard => paste_clipboard(&mut state, panel.as_mut()),
                     // Alt+V (terminal-manager S3): the clipboard's image as a chip, else its text.
                     Action::PasteImage => paste_image_first(&mut state, panel.as_mut()),
                     other => other,
-                };
+                } };
                 // «Riel · Órbita»: Enter on an agent opens its hosted terminal, by the route `o` takes in the classic
                 // interface (with none to open the chat says so, as it does for `o`); on a project it folds it, as before.
                 let action = if action == Action::Select && interface::rail() && !board.selection.selected_is_header() { Action::OpenTerminal } else { action };

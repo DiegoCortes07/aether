@@ -615,6 +615,25 @@ pub(crate) fn is_help_key(key: KeyEvent) -> bool {
     key.code == KeyCode::F(1) && key.kind == KeyEventKind::Press && plain(key.modifiers)
 }
 
+/// The two keys the voice owns (voz-windows D4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VoiceKey {
+    /// F2: listen, end the phrase, or interrupt the reply.
+    Talk,
+    /// Esc: the loop gives it to the voice only while the voice listens or speaks (`Panel::voice_escape`).
+    Stop,
+}
+
+/// F2 or Esc, pressed (never held) with no modifier but Shift: the key the voice may take before the key machine.
+pub(crate) fn voice_key(key: KeyEvent) -> Option<VoiceKey> {
+    if key.kind != KeyEventKind::Press || !plain(key.modifiers) { return None; }
+    match key.code {
+        KeyCode::F(2) => Some(VoiceKey::Talk),
+        KeyCode::Esc => Some(VoiceKey::Stop),
+        _ => None,
+    }
+}
+
 /// Ctrl+1 … Ctrl+9 (rule 17), pressed: the terminal it jumps to, from 1. Ctrl alone: Ctrl+Alt is AltGr, which types.
 pub(crate) fn jump_key(key: KeyEvent) -> Option<usize> {
     match key.code {

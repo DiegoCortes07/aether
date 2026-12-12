@@ -24,6 +24,14 @@ pub(super) struct Pending {
     origin: String,
 }
 
+#[cfg(test)]
+impl Pending {
+    /// A preset that waits, for the tests of other answers (the voice never gives one).
+    pub(super) fn for_test() -> Self {
+        Self { scope: Scope::Global, after: AutonomySettings::default(), origin: String::new() }
+    }
+}
+
 enum Parsed {
     Show,
     Preset(Preset, Scope),

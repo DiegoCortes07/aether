@@ -89,6 +89,7 @@ mod find;
 mod mcp;
 mod pipelines;
 mod prompt;
+mod voice;
 #[cfg(test)]
 mod autonomy_tests;
 #[cfg(test)]
@@ -201,6 +202,8 @@ const STATE_HEARD: &str = "escuchando";
 /// How long one frame of the live rows (a running turn, its tool row, a `!` line) lasts: the animations' frame
 /// (`motion.rs`, 10 fps). While one of them is on screen the loop wakes for every frame.
 const FRAME: Duration = crate::tui::motion::FRAME;
+/// What the log puts before a message the user spoke, so a transcription reads differently from typed text.
+const VOICE_MARK: &str = "🎙 ";
 const CLIPBOARD_NOTE_TTL: Duration = Duration::from_secs(3);
 
 /// What the panel needs from AETHER; `aether::Aether` is the real one.
@@ -208,6 +211,9 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
     /// One whole turn; the error is the text to show.
     /// `session` is the Radar row the user has selected (full id), given to the model as context, never as a command.
     fn say(&self, text: &str, session: Option<&str>) -> Result<(), String>;
+    /// A turn whose message was spoken (voice-windows D4): the engine then lets the voice answer only «no» to a question
+    /// (`Aether::say_scoped` with `voice`), so the voice can never approve a protected action. Other engines hear the words.
+    fn say_voice(&self, text: &str, session: Option<&str>) -> Result<(), String> { self.say(text, session) }
     fn say_with_origin(&self, text: &str, session: Option<&str>, _prompt_save: Option<&OnceLock<bool>>) -> Result<(), String> {
         self.say(text, session)
     }
@@ -307,6 +313,9 @@ impl Engine for aether::Aether {
     fn live_roots(&self) -> Vec<String> { self.roots() }
     fn say(&self, text: &str, session: Option<&str>) -> Result<(), String> {
         aether::Aether::say_scoped(self, text, false, session).map(drop).map_err(|e| e.message)
+    }
+    fn say_voice(&self, text: &str, session: Option<&str>) -> Result<(), String> {
+        aether::Aether::say_scoped(self, text, true, session).map(drop).map_err(|e| e.message)
     }
     fn say_with_origin(&self, text: &str, session: Option<&str>, prompt_save: Option<&OnceLock<bool>>) -> Result<(), String> {
         self.say_scoped_with_origin(text, false, session, prompt_save).map(drop).map_err(|e| e.message)
@@ -482,6 +491,8 @@ struct Queued {
     images: Vec<String>,
     session: Option<String>,
     prompt_save: Option<Arc<OnceLock<bool>>>,
+    /// The message was spoken: it goes to the engine as voice (`Engine::say_voice`).
+    voice: bool,
 }
 
 /// The newest question a `Confirm` announced (S14): whether it is dangerous, when it was asked and when it expires (ms
@@ -528,6 +539,8 @@ struct Turn {
     done: Receiver<Result<Finished, String>>,
     /// The result once read (`Some(None)`: the thread died without one); read before the events are drained.
     result: Option<Option<Result<Finished, String>>>,
+    /// The message was spoken: its final answer is read aloud and its end is told to the voice.
+    voice: bool,
 }
 
 pub(in crate::tui) struct Panel {
@@ -613,6 +626,12 @@ pub(in crate::tui) struct Panel {
     /// What runs a `!` line (the system shell; a test's fake), and how long it may.
     shell_runner: Arc<dyn crate::tui::shell::Runner>,
     shell_timeout: Duration,
+    /// The voice (voz-windows D4); `None` while it is off. Started from the saved settings when the chat opens, never in tests.
+    voice: Option<crate::voice::runtime::VoiceHandle>,
+    /// Where the voice settings live; `None`: `voice::dir()`. A test points it at a folder of its own.
+    voice_dir: Option<std::path::PathBuf>,
+    /// The radar row selected when F2 was pressed: the context of the message that follows.
+    voice_session: Option<String>,
 }
 
 impl EngineView {
@@ -712,7 +731,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     pub(in crate::tui) fn new(engine: Arc<dyn Engine>, events: Receiver<AetherEvent>) -> Self {
         let log = Log::default();
         let edits = engine.edits_enabled();
-        Self { edits, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: Some(engine), events: Some(Box::new(move || events.try_recv().map(PanelEvent::Plain))), tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), question: None, waiting: None, scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT }
+        Self { edits, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: Some(engine), events: Some(Box::new(move || events.try_recv().map(PanelEvent::Plain))), tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), question: None, waiting: None, scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None }
     }
 
     /// `/provider <name>` (T10, S10, S11): saves the choice through the assistant (one audited, atomic write), reads it back, and
@@ -806,6 +825,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             // `/keys` alone is the help window, which the key machine opens (`keys::State::command`); what reaches the
             // chat had something after the word.
             "keys" => self.note = Some(commands::direct::usage_note(commands::KEYS)),
+            "voz" => self.voice_command(arg),
             _ => match Conv::parse(word, arg) {
                 Some(Ok(command)) => self.conversation_command(command, session),
                 Some(Err(usage)) => self.note = Some(usage),
@@ -1200,7 +1220,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         self.log.close_suggestions();
         self.rendered.take();
         self.scroll.set(0);
-        self.turn = Some(Turn { resendable: false, handle, started: Instant::now(), done, result: None });
+        self.turn = Some(Turn { resendable: false, handle, started: Instant::now(), done, result: None, voice: false });
         true
     }
 
@@ -1476,7 +1496,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     /// The assembled chat of `assistant::open`.
     pub(in crate::tui) fn open(chat: assistant::Chat) -> Self {
         chat.backend.aether.enable_launch_selection();
-        Self::open_with_keys(chat, default_store())
+        Self::open_with_keys(chat, default_store()).with_saved_voice()
     }
 
     /// `open` with the store `/key deepseek` writes to (built like `Providers::from_env` does, over any `KeyStore`).
@@ -1630,7 +1650,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     pub(in crate::tui) fn unavailable(reason: &str) -> Self {
         let mut log = Log::default();
         log.push(Entry::Notice(reason.to_owned()));
-        Self { edits: false, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: None, events: None, tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), question: None, waiting: None, scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT }
+        Self { edits: false, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: None, events: None, tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), question: None, waiting: None, scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None }
     }
 
     /// First run: one non-blocking note suggesting `/setup`, only while `none_ready` and never after it was shown once. The offer
@@ -1898,6 +1918,11 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     }
 
     fn submit_with_origin(&mut self, text: &str, images: Vec<String>, session: Option<&str>, prompt_save: Option<Arc<OnceLock<bool>>>) -> Submit {
+        self.submit_as(text, images, session, prompt_save, false)
+    }
+
+    /// `submit_with_origin`, typed (`voice` false) or spoken (voz-windows D4).
+    fn submit_as(&mut self, text: &str, images: Vec<String>, session: Option<&str>, prompt_save: Option<Arc<OnceLock<bool>>>, voice: bool) -> Submit {
         let Some(engine) = self.engine.clone() else {
             return Submit::Unavailable;
         };
@@ -1907,19 +1932,24 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         }
         // The line that answers a `/autonomy preset` confirmation is never a message: it applies or cancels, and ends there.
         if self.autonomy_pending.is_some() {
+            // A spoken line never answers it: the preset changes what AETHER may do alone, so it is the keyboard's.
+            if voice {
+                self.note = Some("Una confirmación de autonomía se responde con el teclado, no por voz.".to_owned());
+                return Submit::Empty;
+            }
             self.answer_autonomy(text);
             return Submit::Sent;
         }
         if self.turn.is_some() {
-            self.queue.push_back(Queued { text: text.to_owned(), images, session: session.map(str::to_owned), prompt_save });
+            self.queue.push_back(Queued { text: text.to_owned(), images, session: session.map(str::to_owned), prompt_save, voice });
             return Submit::Queued;
         }
-        if self.send_now(engine, text, images, session, prompt_save) { Submit::Sent } else { Submit::Unavailable }
+        if self.send_now(engine, text, images, session, prompt_save, voice) { Submit::Sent } else { Submit::Unavailable }
     }
 
     /// The one way a message reaches the engine, typed or queued: a turn on the background thread, the message in the
     /// log. False when the thread could not be started (said in the log).
-    fn send_now(&mut self, engine: Arc<dyn Engine>, text: &str, images: Vec<String>, session: Option<&str>, prompt_save: Option<Arc<OnceLock<bool>>>) -> bool {
+    fn send_now(&mut self, engine: Arc<dyn Engine>, text: &str, images: Vec<String>, session: Option<&str>, prompt_save: Option<Arc<OnceLock<bool>>>, voice: bool) -> bool {
         // Read before the turn starts: the engine takes the question as soon as it hears the words.
         let answer = crate::aether::protocol::parse_answer(text);
         let answers = self.question_waits() && answer != crate::aether::protocol::Answer::Other;
@@ -1938,7 +1968,9 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         // A refused image is said before the turn, read from the files' first bytes; the turn tells the model the same.
         let refused = crate::aether::images::refusals(&images);
         let attached = images.clone();
-        let started = if attached.is_empty() {
+        let started = if voice {
+            self.start(engine, STATE_HEARD, move |engine| engine.say_voice(&said, scope.as_deref()).map(|()| Finished::default()))
+        } else if attached.is_empty() {
             self.start(engine, STATE_HEARD, move |engine| engine.say_with_origin(&said, scope.as_deref(), prompt_save.as_deref()).map(|()| Finished::default()))
         } else {
             self.start(engine, STATE_HEARD, move |engine| engine.say_with_images(&said, &attached, scope.as_deref(), prompt_save.as_deref()).map(|()| Finished::default()))
@@ -1956,12 +1988,15 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             self.log.close_options(chosen);
         }
         // An answer («sí», «no», the dangerous-action phrase) is no message of the user's: `/retry` never resends it.
-        if !answers {
+        // Nor is a spoken one: `/retry` would send what was heard as typed text.
+        if !answers && !voice {
             self.last_submitted = Some(text.to_owned());
             self.last_images = images;
             if let Some(turn) = &mut self.turn { turn.resendable = true; }
         }
-        self.log.push(Entry::User(super::Sent::at(text, crate::collector::now_ms())));
+        if let Some(turn) = &mut self.turn { turn.voice = voice; }
+        let shown = if voice { format!("{VOICE_MARK}{text}") } else { text.to_owned() };
+        self.log.push(Entry::User(super::Sent::at(&shown, crate::collector::now_ms())));
         self.rendered.take();
         let mut notes = refused;
         if let Some(max) = cut {
@@ -1999,7 +2034,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             return false;
         }
         let (Some(engine), Some(next)) = (self.engine.clone(), self.queue.pop_front()) else { return false };
-        self.send_now(engine, &next.text, next.images, next.session.as_deref(), next.prompt_save);
+        self.send_now(engine, &next.text, next.images, next.session.as_deref(), next.prompt_save, next.voice);
         true
     }
 
@@ -2255,7 +2290,10 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     /// is scrolled up keeps its rows still while the new ones arrive below it.
     pub(in crate::tui) fn poll(&mut self) -> bool {
         let (pushed, rows) = (self.log.pushed(), (self.scroll.get() > 0 || self.selection_held.get()).then(|| self.rendered_rows().len()));
-        let (mut changed, header) = self.poll_events();
+        // What the voice heard goes in first: it may start the turn whose events this tick then drains.
+        let (voice_log, voice_header) = self.poll_voice();
+        let (changed, header) = self.poll_events();
+        let (mut changed, header) = (changed | voice_log, header | voice_header);
         if let Some(backend) = &self._backend {
             changed |= self.merges.watch(&backend.aether, &mut self.log);
         }
@@ -2387,6 +2425,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                         header = true;
                     }
                     event => {
+                        self.speak_event(&event);
                         // A tool's result, the question it asked or the final answer: no tool is in use any more.
                         // A call that stopped at a question keeps what its live row said it acts on.
                         let acted_on = match (&event, &self.using) {
@@ -2453,15 +2492,16 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     /// Joins the turn if `poll` already read its result.
     fn finish_turn(&mut self) -> bool {
         let Some(result) = self.turn.as_mut().and_then(|t| t.result.take()) else { return false };
-        let mut resendable = false;
+        let (mut resendable, mut spoken) = (false, false);
         if let Some(turn) = self.turn.take() {
-            resendable = turn.resendable;
+            (resendable, spoken) = (turn.resendable, turn.voice);
             let _ = turn.handle.join();
         }
         self.note = None;
         self.note_expires = None;
         self.cancelling = false;
         self.using = None;
+        if spoken { self.voice_turn_ended(); }
         self.refresh_engine_view();
         match result {
             Some(Ok(Finished { output, request, note, effect, chosen })) => {
