@@ -689,6 +689,32 @@ fn the_panel_draws_the_heart_and_the_name_each_only_when_its_ornament_is_on() {
     set_ornaments(Ornaments::default());
 }
 
+
+#[test]
+fn live_step_plan_keeps_one_receipt_per_request_and_leaves_the_queue_out() {
+    let (fake, tx, mut panel) = fixture(vec![], false);
+    assert_eq!(panel.submit("Prepara el cambio"), Submit::Sent);
+    tx.send(AetherEvent::Tasks { tasks: vec!["read_file: notas".into(), "Probar".into()] }).unwrap();
+    tx.send(AetherEvent::ToolStart { tool: "read_file".into(), summary: "notas".into() }).unwrap();
+    assert!(panel.poll());
+    let text = |panel: &Panel| panel.rendered_rows().iter().map(|row| row.to_string()).collect::<Vec<_>>().join("\n");
+    assert!(text(&panel).contains("en curso · read_file: notas"), "{}", text(&panel));
+    tx.send(AetherEvent::Tool { tool: "read_file".into(), ok: true, summary: "leído".into() }).unwrap();
+    tx.send(AetherEvent::Tasks { tasks: vec!["Probar".into()] }).unwrap();
+    assert!(panel.poll());
+    let shown = text(&panel);
+    assert_eq!(shown.matches("✦ Plan ·").count(), 1, "{shown}");
+    assert!(shown.contains("hecho · read_file: notas") && shown.contains("pendiente · Probar"), "{shown}");
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    assert_eq!(panel.submit("Otra petición"), Submit::Sent);
+    tx.send(AetherEvent::Tasks { tasks: vec!["Otro paso".into()] }).unwrap();
+    assert!(panel.poll());
+    assert_eq!(text(&panel).matches("✦ Plan ·").count(), 2);
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+}
+
 #[test]
 fn engine_pending_tasks_stay_above_the_conversation_to_the_left_of_nikolsita() {
     let (_, tx, mut panel) = fixture(vec![turn("aether", "conversación visible")], false);

@@ -4376,3 +4376,13 @@ notices do not count; a hidden options note can consume a slot. Turn text can st
 «Hechos fijados» shows only available thread context, not guesses from the cursor or from a chat reply.
 With no facts it says «sin datos» at the boundary. `history_window::visible_facts` is the single display
 hook for future pinned facts. It does not store facts, summarize turns or change `/compact`.
+
+### Steps of a request
+
+«✦ Plan» stays in the thread while the engine reports its remaining steps. A queued message is not a step.
+The classic «Pendientes» header still lists what is waiting. The transcript keeps the steps together in
+both layouts. A new request starts a separate plan; answering a pending question continues the current one.
+
+A matched tool can show «en curso», «esperando», «hecho» or «falló». «atendido» means the engine consumed
+a step, not that the result passed a check. A missing or ambiguous match is never a reason to show a check
+mark. These are local visual receipts, not a persisted task database or a change to the tasks protocol.

@@ -44,6 +44,8 @@ use crate::tui::{commands, last, theme};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
+pub(in crate::tui::chat) mod plan;
+
 #[cfg(test)]
 mod tests;
 

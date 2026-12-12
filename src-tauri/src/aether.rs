@@ -228,6 +228,7 @@ pub type EventSink = Arc<dyn Fn(&AetherEvent) + Send + Sync>;
 pub(crate) enum ConsoleMessage {
     Merge(merge_activity::Update),
     Context(history_window::Window),
+    StepAttended(String),
     Event(ConsoleEvent),
     MissionCard { card: mission_card::MissionCard, launch: bool },
     LaunchEcho { id: String, text: String },
@@ -3138,9 +3139,13 @@ impl Aether {
                         if !text.starts_with("refused: ") {
                             step_ran = true;
                             if !read_only {
-                                if !remaining_steps.is_empty() { remaining_steps.remove(0); }
+                                if !remaining_steps.is_empty() {
+                                    let step = remaining_steps.remove(0);
+                                    self.emit_console_block(|| ConsoleMessage::StepAttended(step));
+                                }
                             } else if !read_consumed && remaining_steps.first().is_some_and(|clause| backlog::is_read_clause(clause)) {
-                                remaining_steps.remove(0);
+                                let step = remaining_steps.remove(0);
+                                self.emit_console_block(|| ConsoleMessage::StepAttended(step));
                                 read_consumed = true;
                             }
                         }

@@ -270,6 +270,7 @@ impl Entry {
 pub(super) enum Entry {
     User(Sent),
     Context(context_window::Divider),
+    Plan(constellation::plan::Plan),
     Aether { text: String, is_final: bool },
     /// What the answer just before it leaves to the user to choose (`AetherEvent::Options`, chat-decision-selector
     /// S1b): the labels of its buttons, and how they are lit. Drawn as a selector that hugs its answer. Never sent to
@@ -344,6 +345,7 @@ pub(super) struct Log {
     entries: VecDeque<Entry>,
     /// The exact redundant success message of an already visible launch, consumed once.
     launch_echo: Option<String>,
+    plan_open: bool,
     /// Entries ever pushed (not reduced when the oldest are dropped): the panel counts what is new with it.
     pushed: usize,
     /// The terminal text filter for a `SayDelta` draft awaiting `Say`.
@@ -472,6 +474,7 @@ impl Laid {
             Entry::Suggestions { labels, open } => (labels, open).hash(&mut hasher),
             Entry::Confirm { title, what, .. } => (title, what).hash(&mut hasher),
             Entry::Done { who, project, .. } | Entry::Paused { who, project, .. } => (who, project).hash(&mut hasher),
+            Entry::Plan(plan) => plan.hash(&mut hasher),
             Entry::Context(_) | Entry::Usage(_) | Entry::Choice(_) => {}
         }
         hasher.finish()
@@ -779,6 +782,7 @@ impl Log {
         let tail: Vec<Entry> = self.entries.drain(at..).skip(1).filter(|e| matches!(e, Entry::Output { .. } | Entry::Usage(_))).collect();
         self.entries.extend(tail);
         self.entries.retain(|e| !matches!(e, Entry::Context(_)));
+        self.plan_open = false;
         self.draft = None;
         true
     }
@@ -788,6 +792,7 @@ impl Log {
     pub(super) fn clear(&mut self) {
         self.entries.clear();
         self.launch_echo = None;
+        self.plan_open = false;
         self.draft = None;
         self.resend = false;
     }
@@ -841,7 +846,7 @@ impl Log {
                 })
             }
             Entry::MissionCard(card) => Entry::MissionCard(sanitize_mission_card(card)),
-            Entry::Context(_) | Entry::Diff(_) | Entry::Check { .. } => entry,
+            Entry::Plan(_) | Entry::Context(_) | Entry::Diff(_) | Entry::Check { .. } => entry,
         };
         self.push_clean(entry);
     }
@@ -1102,6 +1107,43 @@ impl Log {
             AetherEvent::State { .. } | AetherEvent::OutsideRead { .. } | AetherEvent::Engine { .. } | AetherEvent::ToolStart { .. } => return false,
         }
         true
+    }
+}
+
+impl Log {
+    /// One receipt per request; never turn queued user messages into steps.
+    fn update_plan(&mut self, event: &AetherEvent) -> bool {
+        if !matches!(event, AetherEvent::Tasks { .. } | AetherEvent::ToolStart { .. }
+            | AetherEvent::Tool { .. } | AetherEvent::ToolWaiting { .. }) { return false; }
+        // A retracted queue with no observed activity is not a completed plan.
+        if matches!(event, AetherEvent::Tasks { tasks } if tasks.is_empty())
+            && self.active_plan().is_some_and(|p| p.unstarted())
+        {
+            if let Some(i) = self.entries.iter().rposition(|e| matches!(e, Entry::Plan(_))) {
+                self.entries.remove(i);
+            }
+            self.plan_open = false;
+            return true;
+        }
+        if let Some(plan) = self.active_plan() {
+            let previous = plan.clone();
+            plan.update(event);
+            return *plan != previous;
+        }
+        if !matches!(event, AetherEvent::Tasks { tasks } if tasks.iter().any(|t| !t.trim().is_empty())) { return false; }
+        let mut plan = constellation::plan::Plan::default();
+        plan.update(event);
+        self.push_background(Entry::Plan(plan));
+        self.plan_open = true;
+        true
+    }
+
+    fn active_plan(&mut self) -> Option<&mut constellation::plan::Plan> {
+        if !self.plan_open { return None; }
+        self.entries.iter_mut().rev().find_map(|entry| match entry {
+            Entry::Plan(plan) => Some(plan),
+            _ => None,
+        })
     }
 }
 
@@ -2249,6 +2291,10 @@ fn entry_lines(entry: &Entry, width: usize, place: Place, hits: &mut Vec<selecto
     match entry {
         Entry::User(sent) => user_lines(sent, inner),
         Entry::Context(divider) => divider.lines(inner),
+        Entry::Plan(plan) => plan.lines(inner).into_iter().map(|mut line| {
+            line.spans.insert(0, margin());
+            line
+        }).collect(),
         Entry::Aether { text, is_final: true } => headed(answer_body(text, inner), aether.add_modifier(Modifier::BOLD)),
         Entry::Aether { text, is_final: false } if place.draft => {
             let mut lines = markdown(&provisional(text), inner, Paper::CHAT);
