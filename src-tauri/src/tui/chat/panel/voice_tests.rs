@@ -356,6 +356,19 @@ fn a_spoken_yes_never_reaches_the_engine_while_a_question_waits() {
     assert!(!rig.panel.busy(), "no turn started");
 }
 
+/// Every way the engine's own `parse_answer` reads as a yes is refused by voice, not only a plain «sí».
+#[test]
+fn no_spoken_form_of_yes_reaches_the_engine_while_a_question_waits() {
+    for word in ["vale", "ok", "hazlo", "adelante", "claro", "confirmo", "Sí, hazlo."] {
+        let mut rig = rig(Mode::Economico);
+        waiting_question(&rig);
+        rig.updates.send(Update::Heard(word.into())).unwrap();
+        rig.panel.poll();
+        assert!(said(&rig.fake).is_empty() && said_voice(&rig.fake).is_empty(), "{word}");
+        assert_eq!(sent(&rig), [Input::Speak(NOTE.into()), Input::TurnEnded], "{word}");
+    }
+}
+
 #[test]
 fn a_spoken_dangerous_phrase_never_reaches_the_engine_while_a_question_waits() {
     let mut rig = rig(Mode::Economico);
