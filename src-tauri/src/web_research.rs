@@ -8,6 +8,8 @@ use std::path::Path;
 use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+pub(crate) mod direct;
+
 pub(crate) const ENDPOINT: &str = "https://api.tavily.com/search";
 const MAX_QUERY_BYTES: usize = 400;
 const MAX_KEY_BYTES: usize = 256;

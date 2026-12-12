@@ -12,6 +12,15 @@ AETHER resolves `auto` first. When the selected provider offers an isolated sear
 
 If the engine lacks that capability, AETHER offers Tavily by name **before** sending anything. You can decline and change engines. A failure never triggers another search provider. The audit records the destination, approval and outcome, not the query, snippets or keys.
 
+### Direct APIs
+
+| Selected engine | What AETHER requests | Source of links |
+| --- | --- | --- |
+| OpenAI API (`openai-api`) | [Responses](https://developers.openai.com/api/docs/guides/tools-web-search) with only `web_search`, a one-call limit and `store: false` | Search action sources and URL citation annotations |
+| Anthropic API (`anthropic-api`) | [Messages](https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool) with only `web_search_20250305`, one use and no code execution | Matching server search result and web citations |
+
+The selected model and account must support the feature. AETHER uses the provider's existing key only after approval. If the provider rejects search, change engines or explicitly request Tavily; AETHER will not retry against a different model. The HTTP request has a 25-second deadline. If you cancel while it is in progress, its result is discarded once the call returns.
+
 ## Use Tavily explicitly
 
 Type **«Investiga con Tavily el calendario de eclipses»** (`Research with Tavily …` also works). The destination is [Tavily's search endpoint](https://docs.tavily.com/documentation/api-reference/endpoint/search), `https://api.tavily.com/search`. The prefix is not sent. Tavily receives the topic in basic search mode; AETHER asks the configured assistant to summarize excerpts of up to 1,200 characters, not full pages.
