@@ -9,6 +9,24 @@ service and its protocol). The later ones describe the standalone `aether-tui` c
 
 ## Chat memory and mission review
 
+In a saved text chat, AETHER asks the selected CLI to continue its own session. There is
+no extra command and no globally selected "last session". The CLI can keep its own
+transcript and compact its context according to its settings; AETHER does not force
+a provider compaction or guarantee verbatim recall.
+
+| Engine | Continuation for a saved conversation |
+| --- | --- |
+| Codex (OpenAI CLI) | `exec resume` with the UUID from `thread.started`, under the same read-only sandbox |
+| Claude Code | `--resume` with the UUID from initialization or result metadata, with a fresh restricted MCP configuration |
+| Antigravity | ACP `session/load` when advertised; if unavailable or rejected before prompting, start fresh with the bounded handoff |
+| OpenCode | `--session` with the ID from the JSON event stream, still using the text-only agent |
+| Direct API | No CLI session; the existing in-process context remains private to AETHER's running instance |
+
+Switching providers does not merge their transcripts. For example, on a Claude → Codex →
+Claude round trip, AETHER can return to Claude's session and include a bounded handoff
+of what Codex contributed. Image turns and chats containing volatile API context do not
+use the saved-session binding. Mission reviews remain separate from chat sessions.
+
 For durable context, send a line such as `Fijar: repo Aether, rama feature/chat; decisión: sin push`.
 Use `Desfijar:` with the same text to remove it. Saved conversations maintain a small local
 summary automatically, including excerpts from the ends of long replies. This is not a transcript:
