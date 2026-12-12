@@ -29,6 +29,7 @@ use ratatui::Frame;
 
 pub(crate) mod conversation;
 pub(crate) mod direct;
+pub(crate) mod comparison;
 pub(crate) mod choices;
 pub(crate) mod setup_console;
 #[cfg(test)]
@@ -61,7 +62,7 @@ pub(crate) const PROVIDER_USAGE: &str = "/provider <motor>: auto | deepseek | ag
 pub(crate) const API_HELP: &str = "anthropic-api y openai-api: facturación por clave API (no sesión CLI). Guarda tu clave con /key anthropic o /key openai y elige modelo con /model y /effort. /prompt guardar no guarda mensajes de API directa. local: un servidor en tu propio PC (Ollama), sin clave ni cobro; solo si lo eliges, nunca entra en auto ni en el respaldo. Elige su modelo con /model <nombre>. openrouter: API compatible con OpenAI, facturación en tu cuenta de OpenRouter (AETHER no estima el gasto); guarda tu clave con /key openrouter y elige el modelo con /model <proveedor/modelo>; solo si lo eliges, nunca entra en auto. groq, kimi, zai y gemini funcionan igual: /key groq, /key kimi (o moonshot), /key zai o /key gemini, y /model <nombre>.";
 
 /// `clear` stays the last row: the key machine's tests walk the table up to it.
-pub(crate) const COMMANDS: [Command; 71] = [
+pub(crate) const COMMANDS: [Command; 72] = [
     Command { name: "provider", usage: "/provider <motor>", about: "abre el selector de proveedor", takes_args: true },
     Command { name: KEY, usage: "/key deepseek|anthropic|openai|opencode-go", about: "guarda una API key con entrada oculta; sin motor, elige el proveedor en una lista", takes_args: true },
     Command { name: "login", usage: "/login openai", about: "inicia sesión con OpenAI (Codex)", takes_args: true },
@@ -78,6 +79,7 @@ pub(crate) const COMMANDS: [Command; 71] = [
     Command { name: "mission", usage: "/mission <repo> <tarea>", about: "despacha una misión en un worktree aislado (pide confirmación)", takes_args: true },
     Command { name: "missions", usage: "/missions", about: "lista las misiones de esta sesión", takes_args: false },
     Command { name: "diff", usage: "/diff <misión>", about: "muestra los cambios de una misión", takes_args: true },
+    Command { name: "compare", usage: "/compare <misión> | <repo> <modelo-A> <modelo-B> <tarea> [| <criterios>]", about: "compara dos misiones de la misma tarea (el lanzamiento pide confirmación); integración y descarte se confirman por separado", takes_args: true },
     Command { name: "merge", usage: "/merge <misión>", about: "integra los commits de una misión, sin push (pide confirmación)", takes_args: true },
     Command { name: "resolve", usage: "/resolve <misión>", about: "resuelve conflictos en segundo plano (pide confirmación)", takes_args: true },
     Command { name: "discard", usage: "/discard <misión>", about: "borra el worktree y la rama de una misión (pide confirmación)", takes_args: true },

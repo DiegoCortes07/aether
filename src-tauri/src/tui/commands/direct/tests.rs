@@ -48,7 +48,7 @@ fn arguments_that_do_not_fit_are_refused_with_the_usage_of_the_table() {
     for (line, name) in [
         ("agents x", "agents"), ("missions x", "missions"), ("tail", "tail"), ("tail a b", "tail"), ("tail a 0", "tail"), ("tail a 3 4", "tail"),
         ("send", "send"), ("send codex", "send"), ("send codex   ", "send"), ("stop", "stop"), ("stop a b", "stop"), ("open", "open"),
-        ("open a b", "open"), ("diff", "diff"), ("recommend", "recommend"), ("new", "new"),
+        ("open a b", "open"), ("diff", "diff"), ("compare", "compare"), ("compare C:/repo opus sonnet", "compare"), ("recommend", "recommend"), ("new", "new"),
         ("new codex @ tarea", "new"), ("mission", "mission"), ("mission C:\\repo", "mission"), ("mission @ tarea", "mission"),
     ] {
         let note = usage(line);
@@ -102,7 +102,7 @@ fn the_first_word_of_new_is_its_folder_when_it_is_an_existing_directory() {
 #[test]
 fn the_writes_are_exactly_the_commands_the_table_says_ask_for_confirmation() {
     let samples = [
-        "agents", "tail a", "send a b", "stop a", "new codex", "open a", "mission r t", "missions", "diff m", "merge m", "resolve m", "discard m",
+        "agents", "tail a", "send a b", "stop a", "new codex", "open a", "mission r t", "missions", "diff m", "compare r opus sonnet task", "merge m", "resolve m", "discard m",
         "recommend t", "approve a", "deny a", "deliver m", "interrupt a", "restart a", "forget a", "folders", "roots", "watch a", "alerts", "worktrees", "project", "memory", "profile p",
         "hide a", "unhide a", "hidden", "prs", "integrador", "stop-integrator m", "integrator-prompt id",
     ];
@@ -133,6 +133,52 @@ fn merge_and_discard_name_one_mission_and_call_their_typed_only_tools() {
     for name in ["merge", "discard"] {
         assert!(find(name).is_some_and(|c| c.takes_args && c.about.contains("pide confirmación")), "{name} is in the table and says it asks");
     }
+}
+
+#[test]
+fn comparison_view_parses_launch_or_mission_and_calls_only_the_direct_tool() {
+    assert_eq!(ok(r#"compare @C:\work\repo opus sonnet arregla el login"#), Direct::Compare {
+        repo: r"C:\work\repo".into(), model: "opus".into(), other_model: "sonnet".into(), task: "arregla el login".into(),
+    });
+    assert_eq!(ok("compare C:/repo opus sonnet arregla login | no rompe recuperación"), Direct::Compare {
+        repo: "C:/repo".into(), model: "opus".into(), other_model: "sonnet".into(), task: "arregla login | no rompe recuperación".into(),
+    });
+    assert_eq!(ok("compare m-123"), Direct::Comparison { mission: "m-123".into() });
+    for line in ["compare", "compare C:/repo opus", "compare C:/repo opus sonnet", "compare C:/repo opus sonnet   "] {
+        assert_eq!(usage(line), usage_note("compare"), "{line:?}");
+    }
+    let call = |line| ok(line).call(Some("C:/selected" )).map(|c| (c.tool, c.args));
+    assert_eq!(call(r#"compare @C:\work\repo opus sonnet arregla el login"#), Some(("compare_missions".into(), json!({
+        "repo": r"C:\work\repo", "model": "opus", "other_model": "sonnet", "task": "arregla el login"
+    }))));
+    assert_eq!(call("compare m-123"), Some(("mission_comparison".into(), json!({"mission": "m-123"}))));
+    assert!(ok("compare C:/repo opus sonnet task").is_write(), "launch requires its own confirmation");
+    assert!(!ok("compare m-123").is_write(), "viewing is read-only");
+}
+
+#[test]
+fn comparison_view_renders_two_fixed_patch_columns_and_evidence_without_actions() {
+    let comparison = json!({
+        "group": "abcdef", "objective": "fix the login", "acceptance": "two independent patches", "verdict": "A is preferable: both criteria pass",
+        "candidates": [
+            {"id": "m1", "slug": "fix-login-a", "model": "opus", "evidence": "tests: 4 passed", "patch": "-old\n+new A", "active": true, "state":"settled", "available":true},
+            {"id": "m2", "slug": "fix-login-b", "model": "sonnet", "evidence": "tests: not observed", "patch": "-old\n+new B", "active": false, "state":"settled", "available":true}
+        ]
+    }).to_string();
+    let (title, body) = ok("compare m1").present(&comparison).unwrap();
+    assert_eq!(title, "Comparación · misma tarea abcdef");
+    assert!(body.contains("A · opus") && body.contains("B · sonnet"), "{body}");
+    assert!(body.contains("tests: 4 passed") && body.contains("tests: not observed"), "{body}");
+    assert!(body.contains("A es preferible") || body.contains("A is preferable"), "{body}");
+    assert!(body.lines().any(|line| line.contains("+new A") && line.contains("+new B") && line.contains('\u{2502}')), "both patch cells share a row: {body}");
+    assert!(body.contains("/merge m1") && body.contains("/discard m2") && body.contains("/merge m2") && body.contains("/discard m1"), "{body}");
+    assert!(!ok("compare m1").is_write(), "inspection itself never merges or discards");
+    let unavailable = json!({"group":"old", "verdict":"sin evidencia", "candidates":[
+        {"id":"gone-a", "model":"opus", "slug":"gone-a", "evidence":"archivada", "patch":"", "active":false,"available":false},
+        {"id":"gone-b", "model":"sonnet", "slug":"gone-b", "evidence":"archivada", "patch":"", "active":false,"available":false}
+    ]}).to_string();
+    let (_, body) = ok("compare gone-a").present(&unavailable).unwrap();
+    assert!(body.contains("no están disponibles") && !body.contains("/merge") && !body.contains("/discard"), "{body}");
 }
 
 #[test]
@@ -230,6 +276,28 @@ fn missions_and_diff_read_the_mission_rows_and_never_claim_a_merge() {
     assert_eq!(missing, "No hay ninguna misión «otra» en esta sesión; /missions las lista. Uso: /diff <misión>");
     let (_, none) = Direct::Missions.present(&json!({"rows": []}).to_string()).unwrap();
     assert!(none.contains("No hay misiones despachadas"), "{none}");
+}
+
+#[test]
+fn comparison_view_marks_related_agents_missions_and_diffs_only_when_the_field_exists() {
+    let comparison = "misma tarea abcdef · A · opus";
+    let mission = json!({"mission":"m1", "slug":"fix-a", "agent":"Codex", "terminal":"t-n1", "branch":"aether/fix-a",
+        "worktree":"C:/proj-worktrees/fix-a", "base":"abc1234", "state":"terminó", "diff":"1 archivo cambiado", "comparison":comparison});
+    let (_, missions) = Direct::Missions.present(&json!({"rows":[mission.clone()]}).to_string()).unwrap();
+    assert!(missions.contains(&format!("rama aether/fix-a · {comparison}")), "{missions}");
+    let (_, diff) = ok("diff m1").present(&json!({"rows":[mission]}).to_string()).unwrap();
+    assert!(diff.contains(&format!("terminó · {comparison}")), "{diff}");
+
+    let agent = json!({"rows":[{"target":"t-a1", "id":"a1", "program":"codex", "title":"build", "cwd":"C:/repo", "alive":true,
+        "exitCode":null, "linkedSession":null, "waitingForAnswer":false,
+        "mission":{"id":"m1", "slug":"fix-a", "state":"terminó", "comparison":comparison}}]}).to_string();
+    let (_, agents) = Direct::Agents.present(&agent).unwrap();
+    assert!(agents.contains(&format!("misión fix-a (terminó) · {comparison}")), "{agents}");
+
+    let plain = json!({"rows":[{"mission":"m1", "slug":"fix-a", "agent":"Codex", "terminal":"t-n1", "branch":"aether/fix-a",
+        "worktree":"C:/proj-worktrees/fix-a", "base":"abc1234", "state":"terminó", "diff":"1 archivo cambiado"}]}).to_string();
+    let (_, plain) = Direct::Missions.present(&plain).unwrap();
+    assert!(!plain.contains("misma tarea"), "optional field leaves existing rows unchanged: {plain}");
 }
 
 #[test]
