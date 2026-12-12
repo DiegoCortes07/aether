@@ -21,6 +21,12 @@ If the engine lacks that capability, AETHER offers Tavily by name **before** sen
 
 The selected model and account must support the feature. AETHER uses the provider's existing key only after approval. If the provider rejects search, change engines or explicitly request Tavily; AETHER will not retry against a different model. The HTTP request has a 25-second deadline. If you cancel while it is in progress, its result is discarded once the call returns.
 
+### Claude Code
+
+The CLI (`claude`) uses its existing login and the chosen model in a separate, restricted print session. Only WebSearch is offered, with no MCP servers, user customizations or session persistence. AETHER requests [host permission checks](https://code.claude.com/docs/en/permissions) and grants exactly one WebSearch call with the confirmed query. An unexpected tool, a second request or a different topic stops the session. This does not enable web access in ordinary chat.
+
+The installed CLI must support the restricted flags, the SDK permission protocol and the [structured WebSearch result](https://code.claude.com/docs/en/agent-sdk/typescript). AETHER requires the authorization and result to match the tool call. It rejects unsupported streams rather than guessing from text. The CLI timeout is 60 seconds; the CLI and direct API response limits are 256 KiB.
+
 ## Use Tavily explicitly
 
 Type **«Investiga con Tavily el calendario de eclipses»** (`Research with Tavily …` also works). The destination is [Tavily's search endpoint](https://docs.tavily.com/documentation/api-reference/endpoint/search), `https://api.tavily.com/search`. The prefix is not sent. Tavily receives the topic in basic search mode; AETHER asks the configured assistant to summarize excerpts of up to 1,200 characters, not full pages.
