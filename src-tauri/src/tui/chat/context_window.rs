@@ -3,7 +3,7 @@ use super::*;
 use crate::aether::history_window::{turn_key, Window};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Divider {
+pub(in crate::tui) struct Divider {
     cut: bool,
     facts: Vec<String>,
 }

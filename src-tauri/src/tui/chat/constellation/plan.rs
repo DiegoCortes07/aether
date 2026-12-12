@@ -59,7 +59,7 @@ struct Step {
 
 /// The in-place transcript plan. Task snapshots describe only remaining work; disappearance never proves completion.
 #[derive(Clone, Debug, Default, Hash, PartialEq, Eq)]
-pub(in crate::tui::chat) struct Plan {
+pub(in crate::tui) struct Plan {
     steps: Vec<Step>,
     /// Event payloads have no call ID, so pair a start with the next result for that tool.
     active: Vec<(String, usize)>,
