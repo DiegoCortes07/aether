@@ -7,6 +7,118 @@ use serde_json::{json, Value};
 use std::time::Instant;
 
 struct Quiet;
+
+#[derive(Default)]
+struct SavedChat(Mutex<Vec<(Option<String>, String)>>);
+
+impl NativeRunner for SavedChat {
+    fn run_native(&self, req: &NativeRequest<'_>, _: &AtomicBool, _: &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError> {
+        let _client = Mcp::open(&req.mcp_config);
+        answer("isolated request")
+    }
+
+    fn run_chat(&self, req: &NativeRequest<'_>, _: &AtomicBool, _: &(dyn Fn(&str) + Sync), session: &super::NativeSession) -> Result<NativeAnswer, AssistantError> {
+        let _client = Mcp::open(&req.mcp_config);
+        let mut calls = self.0.lock().unwrap();
+        calls.push((session.resume.clone(), req.prompt.to_owned()));
+        if calls.len() == 2 && req.prompt.contains("simulate lost connection") {
+            return Err(AssistantError::new("provider", "session lost"));
+        }
+        let id = session.resume.clone().unwrap_or_else(|| uuid::Uuid::from_u128(calls.len() as u128).to_string());
+        session.observe(&id);
+        answer(&format!("provider answer {}", calls.len()))
+    }
+}
+
+fn saved_chat() -> (Rig, Arc<SavedChat>) {
+    let provider = Envelope::new(&[]);
+    let r = rig_with(true, provider.clone());
+    r.aether.bind_conversation("tui");
+    r.aether.assistant.set_openai(provider.clone());
+    r.aether.assistant.set_claude(provider);
+    r.aether.assistant.set_engine("claude", false, 1).unwrap();
+    let saved = Arc::new(SavedChat::default());
+    let runner = saved.clone();
+    r.aether.set_native_runner_for(Arc::new(move |_| Some(runner.clone() as Arc<dyn NativeRunner>)));
+    (r, saved)
+}
+
+#[test]
+fn native_session_follows_conversation_provider_and_undo() {
+    let (r, saved) = saved_chat();
+    let a = &r.aether;
+    assert_eq!(a.say("Fijar: conservar la rama azul").unwrap().reply, "provider answer 1");
+    a.say("continúa con la propuesta").unwrap();
+    a.assistant.set_engine("openai", false, 2).unwrap();
+    a.say("anota un cambio entre proveedores").unwrap();
+    a.assistant.set_engine("claude", false, 3).unwrap();
+    a.say("recoge el cambio").unwrap();
+    let other = a.new_conversation().unwrap();
+    a.say("un hilo distinto").unwrap();
+    a.resume_conversation("tui").unwrap();
+    a.say("retoma el primer hilo").unwrap();
+    a.undo_exchange().unwrap();
+    a.say("sigue tras deshacer").unwrap();
+    a.resume_conversation(&other.id).unwrap();
+    a.say("continúa el segundo hilo").unwrap();
+    let calls = saved.0.lock().unwrap();
+    let first = uuid::Uuid::from_u128(1).to_string();
+    let fifth = uuid::Uuid::from_u128(5).to_string();
+    let ids: Vec<_> = calls.iter().map(|(id, _)| id.as_deref()).collect();
+    assert_eq!(ids, [None, Some(first.as_str()), None, Some(&first), None, Some(&first), None, Some(&fifth)]);
+    assert!(calls[1].1.contains("conservar la rama azul"));
+    assert!(calls[1].1.contains("<history>\n</history>"), "do not replay a transcript already held by the provider");
+    assert!(calls[2].1.contains("provider answer 2"));
+    assert!(calls[3].1.contains("anota un cambio entre proveedores"));
+    assert!(!calls[4].1.contains("rama azul"));
+    assert!(!calls[6].1.contains("retoma el primer hilo"));
+}
+
+#[test]
+fn native_session_failed_resume_never_replays_and_rebuilds_next_turn() {
+    let (r, saved) = saved_chat();
+    r.aether.say("idea original").unwrap();
+    let error = r.aether.say("simulate lost connection").unwrap_err();
+    assert_eq!(error.code, NATIVE_UNAVAILABLE);
+    assert_eq!(saved.0.lock().unwrap().len(), 2, "no second attempt after a failed run");
+    r.aether.say("prueba otra vez").unwrap();
+    let calls = saved.0.lock().unwrap();
+    assert!(calls[1].0.is_some());
+    assert_eq!(calls[2].0, None);
+    assert!(calls[2].1.contains("provider answer 1"));
+}
+
+#[test]
+fn native_session_separates_project_selection_and_never_caches_volatile_context() {
+    let (r, saved) = saved_chat();
+    r.aether.say("idea inicial").unwrap();
+    r.aether.say_scoped("idea en otro proyecto", false, Some("radar-1")).unwrap();
+    r.aether.thread.add_turn(Some(&"tui".to_owned()), "user", "private API text", crate::collector::now_ms());
+    let answer = r.aether.say_scoped("continúa", false, Some("radar-1")).unwrap();
+    assert_eq!(answer.reply, "isolated request");
+    let calls = saved.0.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert!(calls.iter().all(|(session, _)| session.is_none()));
+}
+
+#[test]
+fn native_session_only_accepts_one_matching_transport_id() {
+    use super::NativeSession;
+    let first = uuid::Uuid::new_v4().to_string();
+    let other = uuid::Uuid::new_v4().to_string();
+    let session = NativeSession::new(None);
+    session.observe("--last");
+    session.observe("../unsafe");
+    assert_eq!(session.observed(), None);
+    session.observe(&first);
+    session.observe(&first);
+    assert_eq!(session.observed(), Some(first.clone()));
+    session.observe(&other);
+    assert_eq!(session.observed(), None);
+    let resume = NativeSession::new(Some(first));
+    resume.observe(&other);
+    assert_eq!(resume.observed(), None);
+}
 impl Provider for Quiet {
     fn name(&self) -> &'static str { "agy" }
     fn model(&self) -> String { "native-fixture".into() }

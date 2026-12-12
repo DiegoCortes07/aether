@@ -23,6 +23,7 @@ pub mod autonomy;
 mod autonomy_tests;
 pub(crate) mod conversations;
 pub(crate) mod conversation_memory;
+mod chat_sessions;
 #[allow(dead_code)] // Dispatch and the TUI will consume this in later slices.
 pub(crate) mod autonomy_tools;
 #[cfg(test)]
@@ -158,6 +159,16 @@ CREATE TABLE IF NOT EXISTS aether_conversation_memory (
   summary TEXT NOT NULL DEFAULT '',
   pins TEXT NOT NULL DEFAULT '',
   updated_at INTEGER NOT NULL DEFAULT 0
+);
+-- A cursor into the provider's own transcript, not another copy of its messages.
+CREATE TABLE IF NOT EXISTS aether_chat_sessions (
+  conversation TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  scope INTEGER NOT NULL,
+  session_id TEXT NOT NULL,
+  through_turn INTEGER NOT NULL,
+  PRIMARY KEY(conversation, provider),
+  UNIQUE(provider, session_id)
 );
 CREATE TABLE IF NOT EXISTS aether_roots (
   path TEXT PRIMARY KEY,
@@ -1091,6 +1102,7 @@ impl Memory {
     /// `secure_delete` already overwrites the deleted rows.
     pub fn conversation_clear_turns(&self, conversation: &str) -> Result<(), String> {
         let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM aether_chat_sessions WHERE conversation = ?1", [conversation]).map_err(|e| e.to_string())?;
         conn.execute("DELETE FROM aether_conversation_turns WHERE conversation = ?1", [conversation]).map_err(|e| e.to_string())?;
         conn.execute("DELETE FROM aether_conversation_memory WHERE conversation = ?1", [conversation]).map(|_| ()).map_err(|e| e.to_string())
     }
@@ -1178,7 +1190,7 @@ impl Memory {
         self.acc.lock().unwrap().clear();
         let mut conn = self.conn.lock().unwrap();
         live_journal::clear(&mut conn)?;
-        conn.execute_batch("DELETE FROM project_memory; DELETE FROM session_records; DELETE FROM aether_turns; DELETE FROM aether_conversation_turns; DELETE FROM aether_conversations; DELETE FROM aether_conversation_memory; DELETE FROM agent_digest; DELETE FROM agent_feed_cursor; DELETE FROM decision_ledger; DELETE FROM verify_receipts; DELETE FROM aether_mission_briefs; VACUUM;").map_err(|e| e.to_string())
+        conn.execute_batch("DELETE FROM project_memory; DELETE FROM session_records; DELETE FROM aether_turns; DELETE FROM aether_chat_sessions; DELETE FROM aether_conversation_turns; DELETE FROM aether_conversations; DELETE FROM aether_conversation_memory; DELETE FROM agent_digest; DELETE FROM agent_feed_cursor; DELETE FROM decision_ledger; DELETE FROM verify_receipts; DELETE FROM aether_mission_briefs; VACUUM;").map_err(|e| e.to_string())
     }
 }
 

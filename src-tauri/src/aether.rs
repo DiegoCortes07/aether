@@ -56,6 +56,7 @@ pub mod mcp_bridge;
 pub mod native_tools;
 /// A turn answered with native tool calls over the MCP bridge (odd/tasks/aether-mcp-native.md T2/T4/T5); `think_with_seed` branches into it in T6.
 pub(crate) mod native_turn;
+mod chat_session;
 /// The images a chat message carries (aether-documents-and-images S4): loaded, checked and shaped for each wire.
 pub mod images;
 /// Set only by the live evaluation (`eval_live`): session reads use the real native stores, as outside tests.
@@ -2287,7 +2288,7 @@ impl Aether {
             if let Some(m) = &memory {
                 let saved = record_turn(m, key.as_ref(), "user", &user, crate::collector::now_ms());
                 if let Some(conv) = key.as_deref() {
-                    let turn_id = m.conversation_last_user_turn_id(conv).ok().flatten();
+                    let turn_id = saved.as_ref().ok().and_then(|_| m.conversation_last_user_turn_id(conv).ok().flatten());
                     *self.current_turn_id.lock().unwrap() = turn_id;
                 }
                 if matches!(pin, continuous::PinResult::Saved | continuous::PinResult::Removed) {

@@ -118,6 +118,8 @@ impl Memory {
         };
         let deleted = tx.execute("DELETE FROM aether_conversation_turns WHERE conversation = ?1 AND id >= ?2", params![id, from]).map_err(|e| e.to_string())?;
         if deleted != removed.len() { return Err("the exchange changed while it was being removed".into()); }
+        // A provider cannot unsee an exchange; never attach to a transcript that may contain it.
+        tx.execute("DELETE FROM aether_chat_sessions WHERE conversation = ?1", [id]).map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
         Ok(removed)
     }

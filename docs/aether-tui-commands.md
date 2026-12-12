@@ -183,6 +183,12 @@ A command that does not fit its usage answers in the chat header with `Uso: <usa
 
 ## The conversation commands
 
+**Native chat sessions.** A saved TUI conversation can resume a separate session for each supported CLI. AETHER uses the exact session identifier returned by that CLI, never the last session on your machine. This is independent of the terminals used to run missions. Each turn still gets its own tool bridge and permission checks. Changing project selection, model, profile or plan/edit policy can start a new session.
+
+The local summary and pins remain available. A consecutive native turn need not repeat the recent transcript. A provider switch or a gap sends the usual bounded handoff; it does not copy the other CLI's entire private transcript. An interrupted or failed turn drops its binding instead of replaying the request. The next message can start fresh. Direct API calls do not use CLI session bindings.
+
+**Storage and undo.** The CLI can now keep its own transcript on disk under its own retention rules. AETHER stores the binding in `aether_chat_sessions`, separately from the redacted chat. `/resume` reopens the selected AETHER conversation; `/reset` and `/compact` start new ones without copying bindings. `/undo` invalidates all bindings for that conversation, so its deleted exchange is not reintroduced by resuming the old CLI session. Clearing AETHER history does not delete the provider's copy.
+
 The chat keeps several conversations, each with its own context. `tui` is the conversation of earlier builds and keeps its id and every turn; `/reset` starts new ones with ids `tui-<8 hex>`. AETHER sends the model a rolling extractive summary and user-pinned facts alongside up to 12 recent entries. Each assistant entry keeps up to 800 characters; earlier user messages keep up to 2,000 or 12,000 depending on the engine. The extractive summary includes excerpts from both ends of long replies.
 
 - **Where they are stored.** The turns stay in `aether_conversation_turns`, in the format they always had. A new table, `aether_conversations`, holds only a title and two dates per conversation (created, last made current); the turn count and the last activity are read from the turns. Opening an existing database writes nothing: `tui` is listed from its turns alone until it is renamed or resumed.
