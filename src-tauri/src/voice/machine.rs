@@ -130,8 +130,8 @@ pub(crate) enum Input {
     Engines { stt: Option<Stt>, tts: Option<Tts>, notice: Option<String> },
     /// What the speech-to-text engine made of `Effect::Transcribe`.
     Transcribed(Result<String, String>),
-    /// The WAV of one piece of `Effect::Synthesize`.
-    Synthesized(Result<Vec<u8>, String>),
+    /// The WAV of one piece of `Effect::Synthesize`, of the reply generation `gen` that asked for it.
+    Synthesized { gen: u64, result: Result<Vec<u8>, String> },
 }
 
 /// What the runtime does for the machine.
@@ -140,8 +140,8 @@ pub(crate) enum Effect {
     Host(HostCmd),
     /// Turn this phrase's WAV into text (`Input::Transcribed` comes back).
     Transcribe(Vec<u8>),
-    /// Make the WAV of this piece of a reply (`Input::Synthesized` comes back).
-    Synthesize(String),
+    /// Make the WAV of this piece of the reply of generation `gen` (`Input::Synthesized` comes back with the same `gen`).
+    Synthesize { gen: u64, text: String },
     Out(Update),
 }
 
@@ -180,6 +180,9 @@ pub(crate) struct Machine {
     /// Pieces of the reply still to synthesize (natural voices).
     pub(crate) pending: std::collections::VecDeque<String>,
     pub(crate) synthesizing: bool,
+    /// Which reply is the current one: bumped whenever a reply starts or is abandoned, so a piece of an older one that
+    /// arrives late is dropped.
+    pub(crate) generation: u64,
     /// Unclear phrases in a row during a conversation.
     pub(crate) misses: u8,
     /// The Windows voice for `Tts::Sapi`.
@@ -200,7 +203,7 @@ impl Machine {
         Self {
             mode, stt, tts, stt_ready: stt == Stt::Sapi, probe: None, phase: Phase::Idle,
             muted: settings.muted, wake: false, conversation: settings.conversation, conversing: false, awaiting: false,
-            speaking: String::new(), last_spoken: String::new(), pending: Default::default(), synthesizing: false, misses: 0,
+            speaking: String::new(), last_spoken: String::new(), pending: Default::default(), synthesizing: false, generation: 0, misses: 0,
             sapi_voice: settings.sapi_voice.clone(), unavailable: None,
         }
     }
@@ -261,7 +264,7 @@ impl Machine {
                     }
                 }
             }
-            Input::Synthesized(result) => self.synthesized(&mut out, result),
+            Input::Synthesized { gen, result } => self.synthesized(&mut out, gen, result),
         }
         out
     }
@@ -430,10 +433,16 @@ impl Machine {
     fn interrupt(&mut self, out: &mut Vec<Effect>) {
         out.push(Effect::Host(HostCmd::StopSpeaking));
         if self.mode.advanced() { out.push(Effect::Host(HostCmd::CancelListen)); }
-        self.pending.clear();
-        self.synthesizing = false;
+        self.abandon_reply();
         self.last_spoken = std::mem::take(&mut self.speaking);
         self.phase = Phase::Idle;
+    }
+
+    /// What was being made of the reply is no longer wanted: a new generation, so its late pieces are dropped.
+    fn abandon_reply(&mut self) {
+        self.generation += 1;
+        self.pending.clear();
+        self.synthesizing = false;
     }
 
     fn stop(&mut self, out: &mut Vec<Effect>) {
@@ -445,8 +454,7 @@ impl Machine {
             out.push(Effect::Host(HostCmd::StopSpeaking));
             self.last_spoken = std::mem::take(&mut self.speaking);
         }
-        self.pending.clear();
-        self.synthesizing = false;
+        self.abandon_reply();
         self.conversing = false;
         self.wake = false;
         self.awaiting = false;
@@ -461,11 +469,10 @@ impl Machine {
             Phase::Waking | Phase::Listening => out.push(Effect::Host(HostCmd::CancelListen)),
             Phase::Speaking => {
                 out.push(Effect::Host(HostCmd::StopSpeaking));
-                self.pending.clear();
-                self.synthesizing = false;
             }
             Phase::Idle | Phase::Transcribing => {}
         }
+        self.abandon_reply();
         self.phase = Phase::Speaking;
         self.speaking = spoken.clone();
         match self.tts {
@@ -473,7 +480,7 @@ impl Machine {
             Tts::Piper | Tts::Cloud => {
                 self.pending = text::pieces(&spoken).into();
                 if let Some(first) = self.pending.pop_front() {
-                    out.push(Effect::Synthesize(first));
+                    out.push(Effect::Synthesize { gen: self.generation, text: first });
                     self.synthesizing = true;
                 }
             }
@@ -484,14 +491,16 @@ impl Machine {
         }
     }
 
-    fn synthesized(&mut self, out: &mut Vec<Effect>, result: Result<Vec<u8>, String>) {
+    fn synthesized(&mut self, out: &mut Vec<Effect>, gen: u64, result: Result<Vec<u8>, String>) {
+        // A piece of a reply that was replaced or stopped: it neither plays nor ends the current one.
+        if gen != self.generation { return; }
         self.synthesizing = false;
         if self.phase != Phase::Speaking { return; }
         match result {
             Ok(wav) => {
                 out.push(Effect::Host(HostCmd::Play { wav }));
                 if let Some(next) = self.pending.pop_front() {
-                    out.push(Effect::Synthesize(next));
+                    out.push(Effect::Synthesize { gen: self.generation, text: next });
                     self.synthesizing = true;
                 }
             }
@@ -543,8 +552,7 @@ impl Machine {
     fn host_error(&mut self, out: &mut Vec<Effect>, kind: HostError, message: &str) {
         self.phase = Phase::Idle;
         self.conversing = false;
-        self.pending.clear();
-        self.synthesizing = false;
+        self.abandon_reply();
         self.speaking.clear();
         let text = match kind {
             HostError::NoDevice => "No encuentro un micrófono o una salida de audio disponibles. Puedes seguir escribiendo.".to_owned(),

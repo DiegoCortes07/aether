@@ -212,7 +212,9 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
     /// `session` is the Radar row the user has selected (full id), given to the model as context, never as a command.
     fn say(&self, text: &str, session: Option<&str>) -> Result<(), String>;
     /// A turn whose message was spoken (voice-windows D4): the engine then lets the voice answer only «no» to a question
-    /// (`Aether::say_scoped` with `voice`), so the voice can never approve a protected action. Other engines hear the words.
+    /// (`Aether::say_scoped` with `voice`). The panel itself never sends a spoken yes, phrase or option choice while a
+    /// question waits (`refuse_spoken_approval`), so by voice you can ask and answer «no»; approving any confirmation
+    /// needs the keyboard. Other engines hear the words.
     fn say_voice(&self, text: &str, session: Option<&str>) -> Result<(), String> { self.say(text, session) }
     fn say_with_origin(&self, text: &str, session: Option<&str>, _prompt_save: Option<&OnceLock<bool>>) -> Result<(), String> {
         self.say(text, session)
@@ -541,6 +543,9 @@ struct Turn {
     result: Option<Option<Result<Finished, String>>>,
     /// The message was spoken: its final answer is read aloud and its end is told to the voice.
     voice: bool,
+    /// The call to the keyboard of a confirmation this voice turn asked, held to open the final answer (or to be spoken
+    /// alone when the turn ends without one).
+    call: RefCell<Option<String>>,
 }
 
 pub(in crate::tui) struct Panel {
@@ -1220,7 +1225,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         self.log.close_suggestions();
         self.rendered.take();
         self.scroll.set(0);
-        self.turn = Some(Turn { resendable: false, handle, started: Instant::now(), done, result: None, voice: false });
+        self.turn = Some(Turn { resendable: false, handle, started: Instant::now(), done, result: None, voice: false, call: RefCell::new(None) });
         true
     }
 
@@ -1952,6 +1957,10 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     fn send_now(&mut self, engine: Arc<dyn Engine>, text: &str, images: Vec<String>, session: Option<&str>, prompt_save: Option<Arc<OnceLock<bool>>>, voice: bool) -> bool {
         // Read before the turn starts: the engine takes the question as soon as it hears the words.
         let answer = crate::aether::protocol::parse_answer(text);
+        // A spoken approval never reaches the engine, sent now or from the queue: only the keyboard approves.
+        if voice && self.refuse_spoken_approval(text, answer) {
+            return true;
+        }
         let answers = self.question_waits() && answer != crate::aether::protocol::Answer::Other;
         // The button of the open selector these words choose, typed or sent by the button itself (chat-decision-selector
         // S2c, S2d): it stays lit once the selector closes. If the user typed an unambiguous ordinal («la segunda opción»),
@@ -2492,16 +2501,16 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     /// Joins the turn if `poll` already read its result.
     fn finish_turn(&mut self) -> bool {
         let Some(result) = self.turn.as_mut().and_then(|t| t.result.take()) else { return false };
-        let (mut resendable, mut spoken) = (false, false);
+        let (mut resendable, mut spoken, mut call) = (false, false, None);
         if let Some(turn) = self.turn.take() {
-            (resendable, spoken) = (turn.resendable, turn.voice);
+            (resendable, spoken, call) = (turn.resendable, turn.voice, turn.call.take());
             let _ = turn.handle.join();
         }
         self.note = None;
         self.note_expires = None;
         self.cancelling = false;
         self.using = None;
-        if spoken { self.voice_turn_ended(); }
+        if spoken { self.voice_turn_ended(call); }
         self.refresh_engine_view();
         match result {
             Some(Ok(Finished { output, request, note, effect, chosen })) => {

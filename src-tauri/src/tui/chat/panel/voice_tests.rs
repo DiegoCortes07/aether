@@ -164,24 +164,6 @@ fn a_voice_turn_that_fails_still_tells_the_voice_it_ended() {
 }
 
 #[test]
-fn a_question_in_a_voice_turn_is_spoken_as_a_call_to_the_keyboard() {
-    let mut rig = rig(Mode::Economico);
-    hear(&mut rig, "crea el repo");
-    ask(&rig.fake, &rig.events, &[], crate::collector::now_ms() + 60_000);
-    let start = Instant::now();
-    while !texts(&rig.panel).iter().any(|t| t.contains("Crear repo")) {
-        rig.panel.poll();
-        assert!(start.elapsed() < Duration::from_secs(5), "the question never arrived");
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    let heard = sent(&rig);
-    assert_eq!(heard, [Input::Speak("Necesito tu confirmación con el teclado: Crear repo".into())]);
-    assert!(matches!(&heard[0], Input::Speak(text) if text.contains("teclado")));
-    rig.fake.release.send(Ok(())).unwrap();
-    wait_idle(&mut rig.panel);
-}
-
-#[test]
 fn a_notice_of_the_voice_lands_in_the_log() {
     let mut rig = rig(Mode::Economico);
     rig.updates.send(Update::Notice("No oí nada. Pulsa F2 e inténtalo otra vez, o escribe tu mensaje.".into())).unwrap();
@@ -305,7 +287,7 @@ fn voz_alone_reports_the_state_the_privacy_and_the_folder_and_an_unknown_word_gi
     let Some(Entry::Output { title, body }) = rig.panel.log().entries().last() else { panic!("{:?}", texts(&rig.panel)) };
     assert_eq!(title, "Voz");
     assert!(body.contains("Modo: apagada"), "the saved settings say so: {body}");
-    assert!(body.contains("El audio no se guarda; por voz solo puedes decir «no» a una confirmación."), "{body}");
+    assert!(body.contains("El audio no se guarda; por voz puedes preguntar y responder «no» a una confirmación, pero aprobar cualquiera exige el teclado."), "{body}");
     assert!(body.contains(&rig.dir.display().to_string()), "{body}");
     rig.panel.run_command("voz bailar");
     assert!(rig.panel.note().unwrap().starts_with("Uso: /voz"), "{:?}", rig.panel.note());
@@ -316,4 +298,121 @@ fn voz_alone_reports_the_state_the_privacy_and_the_folder_and_an_unknown_word_gi
 fn voz_is_a_command_of_the_table() {
     let command = crate::tui::commands::find("voz").expect("the table has /voz");
     assert!(command.takes_args && command.usage.starts_with("/voz"));
+}
+/// Asks the question and waits until the panel shows it.
+fn ask_and_wait(rig: &mut Rig) {
+    ask(&rig.fake, &rig.events, &[], crate::collector::now_ms() + 60_000);
+    let start = Instant::now();
+    while !texts(&rig.panel).iter().any(|t| t.contains("Crear repo")) {
+        rig.panel.poll();
+        assert!(start.elapsed() < Duration::from_secs(5), "the question never arrived");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+const CALL: &str = "Necesito tu confirmación con el teclado: Crear repo.";
+
+#[test]
+fn a_question_in_a_voice_turn_is_spoken_as_a_call_to_the_keyboard_when_the_turn_ends() {
+    let mut rig = rig(Mode::Economico);
+    hear(&mut rig, "crea el repo");
+    ask_and_wait(&mut rig);
+    assert!(sent(&rig).is_empty(), "nothing is spoken yet: a final answer may follow and would cut it");
+    rig.fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut rig.panel);
+    assert_eq!(sent(&rig), [Input::Speak(CALL.into()), Input::TurnEnded], "alone, when no answer came");
+}
+
+#[test]
+fn the_keyboard_call_opens_the_final_answer_of_its_turn_in_one_speech() {
+    let mut rig = rig(Mode::Economico);
+    hear(&mut rig, "crea el repo");
+    ask_and_wait(&mut rig);
+    rig.events.send(AetherEvent::Say { text: "Cuando confirmes lo creo.".into(), is_final: true }).unwrap();
+    rig.fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut rig.panel);
+    let heard = sent(&rig);
+    assert_eq!(heard.len(), 2, "one speech and the end: {heard:?}");
+    assert!(matches!(&heard[0], Input::Speak(text) if text.starts_with(CALL) && text.contains("Cuando confirmes lo creo.")), "{heard:?}");
+    assert_eq!(heard[1], Input::TurnEnded);
+}
+
+const NOTE: &str = "Las confirmaciones se aprueban con el teclado: escribe «sí». Por voz solo puedes decir «no».";
+
+/// A question waits for its answer and no turn runs.
+fn waiting_question(rig: &Rig) {
+    *rig.fake.question.lock().unwrap() = Some(crate::collector::now_ms() + 60_000);
+}
+
+#[test]
+fn a_spoken_yes_never_reaches_the_engine_while_a_question_waits() {
+    let mut rig = rig(Mode::Economico);
+    waiting_question(&rig);
+    rig.updates.send(Update::Heard("sí".into())).unwrap();
+    rig.panel.poll();
+    assert!(said(&rig.fake).is_empty() && said_voice(&rig.fake).is_empty(), "the engine heard nothing");
+    assert!(matches!(rig.panel.log().entries().last(), Some(Entry::Notice(text)) if text == NOTE), "{:?}", texts(&rig.panel));
+    assert_eq!(sent(&rig), [Input::Speak(NOTE.into()), Input::TurnEnded]);
+    assert!(!rig.panel.busy(), "no turn started");
+}
+
+#[test]
+fn a_spoken_dangerous_phrase_never_reaches_the_engine_while_a_question_waits() {
+    let mut rig = rig(Mode::Economico);
+    waiting_question(&rig);
+    rig.updates.send(Update::Heard(crate::assistant::policy::MAX_PHRASE.into())).unwrap();
+    rig.panel.poll();
+    assert!(said(&rig.fake).is_empty());
+    assert_eq!(sent(&rig), [Input::Speak(NOTE.into()), Input::TurnEnded]);
+}
+
+#[test]
+fn a_spoken_no_still_reaches_the_engine_as_voice_while_a_question_waits() {
+    let mut rig = rig(Mode::Economico);
+    waiting_question(&rig);
+    hear(&mut rig, "no");
+    assert_eq!(said_voice(&rig.fake), ["no"]);
+    assert!(!texts(&rig.panel).iter().any(|t| t.contains("teclado")), "no note for a «no»");
+    rig.fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut rig.panel);
+}
+
+#[test]
+fn a_spoken_yes_without_a_question_is_a_plain_voice_message() {
+    let mut rig = rig(Mode::Economico);
+    hear(&mut rig, "sí");
+    assert_eq!(said_voice(&rig.fake), ["sí"]);
+    rig.fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut rig.panel);
+}
+
+#[test]
+fn a_typed_yes_still_answers_the_question() {
+    let mut rig = rig(Mode::Economico);
+    waiting_question(&rig);
+    rig.panel.submit("sí");
+    wait_until(&mut rig.panel, || said(&rig.fake).len() == 1);
+    assert_eq!(said(&rig.fake), ["sí"]);
+    assert!(said_voice(&rig.fake).is_empty());
+    rig.fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut rig.panel);
+}
+
+#[test]
+fn a_heard_line_the_chat_cannot_send_tells_the_voice_the_turn_ended_and_says_what_to_do() {
+    let mut rig = rig(Mode::Economico);
+    rig.panel.engine = None;
+    rig.updates.send(Update::Heard("abre el proyecto".into())).unwrap();
+    rig.panel.poll();
+    assert_eq!(sent(&rig), [Input::TurnEnded]);
+    assert!(matches!(rig.panel.log().entries().last(), Some(Entry::Notice(text)) if text == "No pude enviar lo que dijiste: «abre el proyecto». Escríbelo, por favor."), "{:?}", texts(&rig.panel));
+}
+
+#[test]
+fn an_empty_heard_line_tells_the_voice_the_turn_ended_without_a_notice() {
+    let mut rig = rig(Mode::Economico);
+    rig.updates.send(Update::Heard("   ".into())).unwrap();
+    rig.panel.poll();
+    assert_eq!(sent(&rig), [Input::TurnEnded]);
+    assert!(texts(&rig.panel).is_empty(), "{:?}", texts(&rig.panel));
 }

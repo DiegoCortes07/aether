@@ -1,18 +1,20 @@
 //! The voice in the chat (voz-windows D4): F2 and Esc, the spoken message as a voice turn, the reply read aloud, and `/voz`.
 //! Voice is an adapter of the same text thread: a spoken message reaches the engine as voice (`Engine::say_voice`), so the
-//! engine itself lets it answer only «no» to a question; a confirmation is always answered with the keyboard.
+//! engine itself lets it answer only «no» to a question, and the chat stops a spoken yes before it gets there: a
+//! confirmation is always approved with the keyboard.
 use super::*;
 use crate::voice::runtime::VoiceHandle;
 use crate::voice::{self, text::normalize, Mode, Settings, Update};
 use std::path::{Path, PathBuf};
 
 const OFF_NOTICE: &str = "La voz está apagada. Actívala con /voz avanzado o /voz economico.";
-const PRIVACY: &str = "El audio no se guarda; por voz solo puedes decir «no» a una confirmación.";
+const PRIVACY: &str = "El audio no se guarda; por voz puedes preguntar y responder «no» a una confirmación, pero aprobar cualquiera exige el teclado.";
 const USAGE: &str = "Uso: /voz [economico|avanzado|nube|off] · /voz conversar si|no · /voz activacion si|no · /voz silencio · /voz detener · /voz probar · /voz nube acepto|retirar";
 const CLOUD_REFUSAL: &str = "La voz en la nube envía tu audio a Google (Gemini) y necesita tu clave en GEMINI_API_KEY. No la activé: si aceptas que tu audio salga de este PC, escribe /voz nube acepto y luego /voz nube.";
 const CLOUD_ACCEPTED: &str = "Anotado: con /voz nube tu audio y las respuestas irán a Google (Gemini) con tu GEMINI_API_KEY. Actívala con /voz nube; /voz nube retirar quita el permiso.";
 const TEST_PHRASE: &str = "Hola, soy Aether. Si me oyes, la voz funciona.";
 const CONFIRM_SPOKEN: &str = "Necesito tu confirmación con el teclado: ";
+const KEYBOARD_ONLY: &str = "Las confirmaciones se aprueban con el teclado: escribe «sí». Por voz solo puedes decir «no».";
 const NO_FOLDER: &str = "No encuentro dónde guardar la configuración de la voz en este equipo.";
 
 /// The voice of `settings` with its engines under `dir`. A test never starts the real one: it gets a handle with no thread.
@@ -109,7 +111,17 @@ impl Panel {
                 Update::Indicator(_) => header = true,
                 Update::Heard(text) => {
                     let session = self.voice_session.clone();
-                    self.submit_voice(&text, session.as_deref());
+                    match self.submit_voice(&text, session.as_deref()) {
+                        Submit::Sent | Submit::Queued => {}
+                        outcome => {
+                            // Nothing will answer it: the voice must not wait for a reply.
+                            if let Some(voice) = &self.voice { voice.turn_ended(); }
+                            if outcome == Submit::Unavailable {
+                                self.log.push(Entry::Notice(format!("No pude enviar lo que dijiste: «{}». Escríbelo, por favor.", text.trim())));
+                                self.rendered.take();
+                            }
+                        }
+                    }
                     log = true;
                 }
                 Update::Notice(text) => {
@@ -128,17 +140,42 @@ impl Panel {
 
     /// What a voice turn says is read aloud: its final answer, and the question that waits for the keyboard.
     pub(super) fn speak_event(&self, event: &AetherEvent) {
-        let (Some(voice), true) = (&self.voice, self.turn.as_ref().is_some_and(|t| t.voice)) else { return };
+        let (Some(voice), Some(turn)) = (&self.voice, self.turn.as_ref().filter(|t| t.voice)) else { return };
         match event {
-            AetherEvent::Say { text, is_final: true } => voice.speak(text),
-            AetherEvent::Confirm { title, .. } => voice.speak(&format!("{CONFIRM_SPOKEN}{title}")),
+            AetherEvent::Say { text, is_final: true } => match turn.call.take() {
+                Some(call) => voice.speak(&format!("{call} {text}")),
+                None => voice.speak(text),
+            },
+            // Held: a speech that starts while another is read cuts it, so the call opens the final answer.
+            AetherEvent::Confirm { title, .. } => *turn.call.borrow_mut() = Some(format!("{CONFIRM_SPOKEN}{title}.")),
             _ => {}
         }
     }
 
-    /// A voice turn ended, whatever its result: a conversation may listen again.
-    pub(super) fn voice_turn_ended(&self) {
-        if let Some(voice) = &self.voice { voice.turn_ended(); }
+    /// A voice turn ended, whatever its result: a call to the keyboard no answer carried is spoken alone, and a
+    /// conversation may listen again.
+    pub(super) fn voice_turn_ended(&self, call: Option<String>) {
+        let Some(voice) = &self.voice else { return };
+        if let Some(call) = call { voice.speak(&call); }
+        voice.turn_ended();
+    }
+
+    /// A spoken yes, the dangerous-action phrase or the choice of an option, while a question waits: the voice can only
+    /// say «no» there, so the words go no further than a note. True when they were stopped; the voice is told the turn
+    /// ended, so it does not wait for an answer that will not come.
+    pub(super) fn refuse_spoken_approval(&mut self, text: &str, answer: crate::aether::protocol::Answer) -> bool {
+        use crate::aether::protocol::Answer;
+        let approves = matches!(answer, Answer::Yes | Answer::Phrase) || (answer != Answer::No && self.chosen_button(text, answer).is_some());
+        if !approves || !self.question_waits() {
+            return false;
+        }
+        self.log.push(Entry::Notice(KEYBOARD_ONLY.to_owned()));
+        self.rendered.take();
+        if let Some(voice) = &self.voice {
+            voice.speak(KEYBOARD_ONLY);
+            voice.turn_ended();
+        }
+        true
     }
 
     /// `/voz`: status, mode, conversation, wake word, mute, stop, test and the cloud consent.

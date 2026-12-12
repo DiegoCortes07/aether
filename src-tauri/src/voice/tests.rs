@@ -36,6 +36,16 @@ fn probe(consent: &str, microphones: u32, recognizers: &[&str]) -> Probe {
     }
 }
 
+/// The piece of the current reply the voice made.
+fn synth(m: &Machine, result: Result<Vec<u8>, String>) -> Input {
+    Input::Synthesized { gen: m.generation, result }
+}
+
+/// The request for `text` of the current reply.
+fn synth_fx(m: &Machine, text: &str) -> Effect {
+    Effect::Synthesize { gen: m.generation, text: text.to_owned() }
+}
+
 fn good_probe() -> Probe { probe("Allow", 1, &["es-ES"]) }
 
 fn with(mode: Mode, conversation: bool) -> Machine {
@@ -340,7 +350,7 @@ fn economic_speak_reads_the_speakable_text_with_the_windows_voice() {
     let fx = m.step(Input::Speak("Hola **mundo**".into()));
     assert_eq!(fx, vec![cmd(HostCmd::Speak { text: "Hola mundo.".into(), voice: Some("Helena".into()) })]);
     assert_eq!(m.indicator().status, Status::Speaking);
-    assert!(m.step(Input::Speak("```\ncodigo\n```".into())).iter().all(|e| !matches!(e, Effect::Synthesize(_))));
+    assert!(m.step(Input::Speak("```\ncodigo\n```".into())).iter().all(|e| !matches!(e, Effect::Synthesize { .. })));
 }
 
 #[test]
@@ -407,12 +417,12 @@ fn advanced_conversation_synthesizes_by_pieces_and_listens_again_after_the_last(
     assert_eq!(host(&mut m, HostEvent::Audio(vec![9])), vec![Effect::Transcribe(vec![9])]);
     assert_eq!(m.step(Input::Transcribed(Ok("cuéntame algo".into()))), vec![Effect::Out(Update::Heard("cuéntame algo".into()))]);
     let fx = m.step(Input::Speak(format!("{A} {B}")));
-    assert_eq!(fx, vec![Effect::Synthesize(A.into()), barge_keywords()]);
+    assert_eq!(fx, vec![synth_fx(&m, A), barge_keywords()]);
     assert!(m.synthesizing);
-    assert_eq!(m.step(Input::Synthesized(Ok(vec![1]))), vec![cmd(HostCmd::Play { wav: vec![1] }), Effect::Synthesize(B.into())]);
+    assert_eq!(m.step(synth(&m, Ok(vec![1]))), vec![cmd(HostCmd::Play { wav: vec![1] }), synth_fx(&m, B)]);
     assert!(host(&mut m, spoke()).is_empty(), "a piece is still being made");
     assert_eq!(m.phase, Phase::Speaking);
-    assert_eq!(m.step(Input::Synthesized(Ok(vec![2]))), vec![cmd(HostCmd::Play { wav: vec![2] })]);
+    assert_eq!(m.step(synth(&m, Ok(vec![2]))), vec![cmd(HostCmd::Play { wav: vec![2] })]);
     assert_eq!(host(&mut m, spoke()), vec![cmd(HostCmd::CancelListen)], "only after the last piece, and the turn goes on");
     assert_eq!(m.phase, Phase::Idle);
     assert_eq!(m.step(Input::TurnEnded), vec![listen(true)]);
@@ -427,7 +437,7 @@ fn advanced_conversation_listens_when_the_turn_ended_before_the_voice_did() {
     host(&mut m, HostEvent::Audio(vec![9]));
     m.step(Input::Transcribed(Ok("hola qué tal".into())));
     m.step(Input::Speak(A.into()));
-    m.step(Input::Synthesized(Ok(vec![1])));
+    m.step(synth(&m, Ok(vec![1])));
     assert!(m.step(Input::TurnEnded).is_empty(), "still speaking");
     assert_eq!(host(&mut m, spoke()), vec![cmd(HostCmd::CancelListen), listen(true)]);
 }
@@ -440,7 +450,7 @@ fn advanced_without_conversation_does_not_listen_again() {
     host(&mut m, HostEvent::Audio(vec![9]));
     m.step(Input::Transcribed(Ok("hola qué tal".into())));
     m.step(Input::Speak(A.into()));
-    m.step(Input::Synthesized(Ok(vec![1])));
+    m.step(synth(&m, Ok(vec![1])));
     host(&mut m, spoke());
     assert!(m.step(Input::TurnEnded).is_empty());
     assert_eq!(m.phase, Phase::Idle);
@@ -555,7 +565,7 @@ fn stop_while_speaking_silences_the_voice() {
     m.step(Input::Speak(format!("{A} {B}")));
     assert_eq!(m.step(Input::Stop), vec![cmd(HostCmd::CancelListen), cmd(HostCmd::StopSpeaking)]);
     assert!(m.pending.is_empty() && !m.synthesizing);
-    assert!(m.step(Input::Synthesized(Ok(vec![1]))).is_empty(), "a late piece is dropped");
+    assert!(m.step(synth(&m, Ok(vec![1]))).is_empty(), "a late piece is dropped");
 }
 
 #[test]
@@ -595,7 +605,7 @@ fn barge_keyword_not_in_the_reply_interrupts_and_listens() {
     assert_eq!(fx, vec![cmd(HostCmd::StopSpeaking), cmd(HostCmd::CancelListen), listen(true)]);
     assert_eq!(m.phase, Phase::Listening);
     assert_eq!(m.last_spoken, A);
-    assert!(m.step(Input::Synthesized(Ok(vec![1]))).is_empty(), "a late piece is dropped");
+    assert!(m.step(synth(&m, Ok(vec![1]))).is_empty(), "a late piece is dropped");
 }
 
 #[test]
@@ -630,7 +640,7 @@ fn heard_text_echoing_the_last_reply_is_dropped_with_a_notice() {
 fn echo_ends_a_conversation_and_a_real_answer_clears_the_echo_memory() {
     let mut m = adv(true);
     m.step(Input::Speak("Claro, voy a abrir el archivo de configuración ahora mismo.".into()));
-    m.step(Input::Synthesized(Ok(vec![1])));
+    m.step(synth(&m, Ok(vec![1])));
     host(&mut m, spoke());
     m.step(Input::Talk);
     assert!(m.conversing);
@@ -697,8 +707,8 @@ fn wake_resumes_after_the_reply_and_not_while_a_turn_is_pending() {
     host(&mut m, HostEvent::Audio(vec![1]));
     m.step(Input::Transcribed(Ok("hola qué tal".into())));
     assert_eq!(m.phase, Phase::Idle);
-    assert!(m.step(Input::Speak(A.into())).contains(&Effect::Synthesize(A.into())));
-    m.step(Input::Synthesized(Ok(vec![1])));
+    assert!(m.step(Input::Speak(A.into())).contains(&synth_fx(&m, A)));
+    m.step(synth(&m, Ok(vec![1])));
     assert_eq!(host(&mut m, spoke()), vec![cmd(HostCmd::CancelListen)]);
     assert_eq!(m.step(Input::TurnEnded), vec![wake_keywords()]);
     assert_eq!(m.phase, Phase::Waking);
@@ -878,9 +888,9 @@ fn other_host_errors_end_the_listening_and_keep_the_text_fallback() {
 #[test]
 fn natural_voice_failure_falls_back_to_the_windows_voice_for_the_rest() {
     let mut m = adv(false);
-    assert_eq!(m.step(Input::Speak(format!("{A} {B} {C}"))), vec![Effect::Synthesize(A.into()), barge_keywords()]);
-    assert_eq!(m.step(Input::Synthesized(Ok(vec![1]))), vec![cmd(HostCmd::Play { wav: vec![1] }), Effect::Synthesize(B.into())]);
-    let fx = m.step(Input::Synthesized(Err("boom".into())));
+    assert_eq!(m.step(Input::Speak(format!("{A} {B} {C}"))), vec![synth_fx(&m, A), barge_keywords()]);
+    assert_eq!(m.step(synth(&m, Ok(vec![1]))), vec![cmd(HostCmd::Play { wav: vec![1] }), synth_fx(&m, B)]);
+    let fx = m.step(synth(&m, Err("boom".into())));
     assert_eq!(fx, vec![note("La voz natural falló (boom); sigo con la voz de Windows."), cmd(HostCmd::Speak { text: C.into(), voice: None })]);
     assert_eq!(m.tts, Tts::Sapi);
     assert_eq!(m.phase, Phase::Speaking);
@@ -893,7 +903,7 @@ fn natural_voice_failure_falls_back_to_the_windows_voice_for_the_rest() {
 fn natural_voice_failure_with_nothing_left_ends_the_reply() {
     let mut m = adv(false);
     m.step(Input::Speak(A.into()));
-    let fx = m.step(Input::Synthesized(Err("boom".into())));
+    let fx = m.step(synth(&m, Err("boom".into())));
     assert_eq!(fx, vec![note("La voz natural falló (boom); sigo con la voz de Windows."), cmd(HostCmd::CancelListen)]);
     assert_eq!(m.phase, Phase::Idle);
 }
@@ -908,4 +918,52 @@ fn conversation_toggle_and_engines_notice() {
     assert!(!m.conversing);
     let mut e = econ();
     assert_eq!(e.step(Input::Conversation(true)), vec![note("La conversación continua es del modo avanzado: /voz avanzado.")]);
+}
+
+// ---- machine: generations of a reply ----
+
+#[test]
+fn a_late_piece_of_a_replaced_reply_is_never_played() {
+    let mut m = adv(false);
+    m.step(Input::Speak(format!("{A} {B}")));
+    let old = m.generation;
+    m.step(Input::Speak(C.into()));
+    assert_ne!(m.generation, old, "the new reply is a new generation");
+    assert!(m.step(Input::Synthesized { gen: old, result: Ok(vec![1]) }).is_empty(), "the old reply's piece is dropped");
+    assert!(m.synthesizing, "the current piece is still being made");
+    assert_eq!(m.step(synth(&m, Ok(vec![2]))), vec![cmd(HostCmd::Play { wav: vec![2] })]);
+}
+
+#[test]
+fn spoke_does_not_finish_a_reply_while_its_current_piece_is_still_being_made() {
+    let mut m = adv(false);
+    m.step(Input::Speak(format!("{A} {B}")));
+    let old = m.generation;
+    let fx = m.step(Input::Speak(C.into()));
+    assert!(fx.contains(&synth_fx(&m, C)), "{fx:?}");
+    m.step(Input::Synthesized { gen: old, result: Ok(vec![1]) });
+    assert!(host(&mut m, HostEvent::Spoke { cancelled: true }).is_empty(), "the replaced reply's end is not this reply's end");
+    assert_eq!(m.phase, Phase::Speaking);
+    assert!(m.synthesizing);
+}
+
+#[test]
+fn a_failed_piece_of_an_abandoned_reply_changes_nothing() {
+    let mut m = adv(false);
+    m.step(Input::Speak(A.into()));
+    let old = m.generation;
+    m.step(Input::Stop);
+    m.step(Input::Speak(B.into()));
+    assert!(m.step(Input::Synthesized { gen: old, result: Err("boom".into()) }).is_empty());
+    assert_eq!(m.tts, Tts::Piper, "an old failure does not switch the voice");
+    assert!(m.synthesizing);
+}
+
+#[test]
+fn at_most_one_piece_of_a_reply_is_made_at_a_time() {
+    let mut m = adv(false);
+    let fx = m.step(Input::Speak(format!("{A} {B} {C}")));
+    assert_eq!(fx.iter().filter(|e| matches!(e, Effect::Synthesize { .. })).count(), 1);
+    let fx = m.step(synth(&m, Ok(vec![1])));
+    assert_eq!(fx.iter().filter(|e| matches!(e, Effect::Synthesize { .. })).count(), 1, "one more, only after the last came back");
 }

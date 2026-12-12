@@ -186,7 +186,7 @@ impl Runtime {
                         }
                     }
                     Effect::Transcribe(wav) => self.transcribe(wav),
-                    Effect::Synthesize(text) => self.synthesize(text),
+                    Effect::Synthesize { gen, text } => self.synthesize(gen, text),
                     Effect::Out(update) => { let _ = self.updates.send(update); }
                 }
             }
@@ -224,7 +224,7 @@ impl Runtime {
         });
     }
 
-    fn synthesize(&self, text: String) {
+    fn synthesize(&self, gen: u64, text: String) {
         let feedback = self.feedback.clone();
         let (tts, tools, gemini) = (self.machine.tts, self.tools.clone(), self.gemini.clone());
         std::thread::spawn(move || {
@@ -233,7 +233,7 @@ impl Runtime {
                 (Tts::Cloud, _, _, Some(gemini)) => gemini.synthesize(&text),
                 _ => Err("no hay una voz natural disponible".to_owned()),
             };
-            let _ = feedback.send(Input::Synthesized(result));
+            let _ = feedback.send(Input::Synthesized { gen, result });
         });
     }
 }
