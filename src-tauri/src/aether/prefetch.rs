@@ -585,6 +585,17 @@ fn session_read_calls(source: &str, id: &str) -> Vec<Call> {
     }
 }
 
+/// An identified follow-up needs that session's evidence, not the most recent sessions in the folder.
+pub(super) fn status_seeds(focus: &super::thread::Focus) -> Vec<Call> {
+    let mut calls = session_read_calls(&focus.source, &focus.session_id);
+    if let Some(actor) = &focus.actor {
+        for call in &mut calls { call.args["actorId"] = json!(actor); }
+    } else {
+        calls.push(Call { tool: "agent_tree".into(), args: json!({"sessionId": focus.session_id, "limit": 6}) });
+    }
+    calls
+}
+
 /// Tree + up to 2 newest sessions matching `harness` (or newest observed sessions when `harness` is `None`),
 /// so multi-worktree harness questions («que esta haciendo gentle shell ahora mismo») start with live evidence on step 0.
 pub(super) fn harness_seeds(events: &[AgentEvent], harness: Option<&str>) -> Vec<Call> {

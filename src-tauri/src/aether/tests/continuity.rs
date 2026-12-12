@@ -46,6 +46,10 @@ impl Drop for Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_sessions(false)
+    }
+
+    fn with_sessions(active: bool) -> Self {
         let root = std::env::temp_dir().join(format!("aether-continuity-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&root).unwrap();
         let store = Arc::new(EventStore::new(16));
@@ -59,7 +63,10 @@ impl Fixture {
                 json!({"type":"message", "id":"m1", "message":{"role":"user", "timestamp":1000, "content":[{"type":"text", "text":task}]}}),
             ];
             std::fs::write(root.join(file), format!("{}\n{}\n", records[0], records[1])).unwrap();
-            for (ts, kind) in [(1_000, Kind::Prompt), (2_000, Kind::SessionEnd)] {
+            let now = crate::collector::now_ms();
+            let start = if active { now - u64::from(id == RESEARCHER) * 1000 } else { 1_000 };
+            for (ts, kind) in [(start, Kind::Prompt), (2_000, Kind::SessionEnd)] {
+                if active && kind == Kind::SessionEnd { continue; }
                 let mut event = AgentEvent::new(Agent::Claude, id, ts, kind);
                 event.source = Some("gentle-shell".into());
                 event.project = Some(cwd.clone());
@@ -104,6 +111,38 @@ impl Fixture {
 fn world(prompt: &str) -> &str { super::section(prompt, "world") }
 fn history(prompt: &str) -> &str { super::section(prompt, "history") }
 fn rules(prompt: &str) -> &str { prompt.split_once("<history>\n").unwrap().0 }
+
+#[test]
+fn agent_progress_follows_the_last_mention_instead_of_the_newest_session_or_cursor() {
+    for (question, answer) in [
+        ("Háblame del agente de investigar-modelos-integrables.", "Está revisando opciones."),
+        ("¿Quién está revisando opciones?", "El agente de investigar-modelos-integrables."),
+    ] {
+        let f = Fixture::with_sessions(true);
+        f.turn("Háblame de propuestas-visuales.", Some(VISUAL), "Está diseñando el panel.", None);
+        f.turn(question, None, answer, Some(VISUAL));
+        f.aether.set_prefetch(true);
+        let prompts = f.turn("¿Y cómo va?", None, "Respuesta de prueba.", Some(VISUAL));
+        let evidence = super::section(&prompts[0], "tool_results");
+        assert!(evidence.contains(DOCUMENT), "missing the requested agent's task: {evidence}");
+        assert!(!evidence.contains("Propón diseños"), "unrelated agent was prefetched: {evidence}");
+        let reference = world(&prompts[0]).split_once("## Agent status reference").unwrap().1.lines().nth(1).unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(reference).unwrap(), json!({"source":"pi", "sessionId":RESEARCHER}));
+    }
+}
+
+#[test]
+fn agent_progress_does_not_inherit_a_comparison_or_override_a_new_subject() {
+    for (prior, current) in [
+        ("Compara investigar-modelos-integrables con propuestas-visuales.", "¿Cómo va ese agente?"),
+        ("Háblame del agente de investigar-modelos-integrables.", "¿Cómo va el agente de propuestas-visuales?"),
+    ] {
+        let f = Fixture::with_sessions(true);
+        f.turn(prior, None, "El de investigar-modelos-integrables investiga modelos.", None);
+        let prompts = f.turn(current, None, "Respuesta de prueba.", Some(VISUAL));
+        assert!(!world(&prompts[0]).contains("## Agent status reference"));
+    }
+}
 
 #[test]
 fn correction_preserves_the_research_and_pending_comparison() {

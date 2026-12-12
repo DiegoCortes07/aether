@@ -3482,6 +3482,21 @@ fn staff_engineer_reads_the_architecture_and_reports_a_delivery_phase() {
     }
 }
 
+#[test]
+fn agent_progress_recognizes_a_unique_harness_and_a_visible_session_tag() {
+    for name in ["Codex", "ab123456"] {
+        let seq = Arc::new(Seq { replies: Mutex::new([r#"{"say":"Está revisando el problema."}"#.to_owned(), r#"{"say":"Sigue trabajando."}"#.to_owned()].into()), prompts: Mutex::new(vec![]) });
+        let r = rig_events(seq.clone(), seq, none(), |store, cwd| {
+            store.push(ev(Agent::Codex, "session-ab123456", Kind::Prompt, crate::collector::now_ms(), Some(cwd), Some("Revisa el problema")));
+        });
+        r.aether.say(&format!("Háblame del agente {name}.")).unwrap();
+        r.aether.say("¿Y cuánto le falta?").unwrap();
+        let prompts = r.prompts();
+        let reference = prompts[1].split_once("## Agent status reference").expect("missing status reference").1.lines().nth(1).unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(reference).unwrap(), serde_json::json!({"sessionId":"session-ab123456","source":"codex"}));
+    }
+}
+
 /// S3: the answer goes from product to detail, in this order.
 #[test]
 fn staff_engineer_answer_goes_from_product_to_detail() {
