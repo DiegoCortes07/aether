@@ -31,6 +31,13 @@ const NO_PROGRAMS: &str = "no se pudo consultar los programas disponibles del ho
 /// What a folder mission's card and status say about it: nothing isolates it from the folder's contents.
 pub(crate) const FOLDER_NOTICE: &str = "Sin worktree Git: el agente trabaja directamente sobre esta carpeta (sin rama aislada)";
 
+pub(in crate::aether) struct PlannedMission {
+    pub request: MissionRequest,
+    pub danger: Vec<String>,
+    brief: Option<HandoffBrief>,
+    explicit: bool,
+}
+
 /// Everything the user is asked to approve, decided before anything exists.
 #[derive(Debug, Clone)]
 pub(crate) struct MissionRequest {
@@ -627,14 +634,14 @@ impl Aether {
         self.dispatch_mission_impl(call, crate::aether::LaunchAuthorization::Proposal, Some(user_request))
     }
 
-    fn dispatch_mission_impl(&self, call: &Call, authorization: crate::aether::LaunchAuthorization, user_request: Option<&str>) -> ToolOutcome {
+    /// Plan only: no pending approval, worktree or terminal. A comparison validates both candidates here.
+    pub(in crate::aether) fn prepare_mission(&self, call: &Call, authorization: crate::aether::LaunchAuthorization,
+        user_request: Option<&str>) -> Result<PlannedMission, ToolOutcome> {
         const TOOL: &str = "dispatch_mission";
-        let epoch = self.launch_epoch();
-
         // An explicit "no task" leaves the task empty: nothing is invented, nothing is typed, and it is always asked.
-        let explicit = match self.explicit_no_task(TOOL, call) { Ok(explicit) => explicit, Err(refused) => return refused };
+        let explicit = match self.explicit_no_task(TOOL, call) { Ok(explicit) => explicit, Err(refused) => return Err(refused) };
         if user_request.is_some() && !explicit && !matches!(call.text("isolation").trim(), "" | "worktree") {
-            return self.refuse(TOOL, "el handoff de la petición requiere un worktree Git aislado");
+            return Err(self.refuse(TOOL, "el handoff de la petición requiere un worktree Git aislado"));
         }
         let brief = if !explicit && authorization == crate::aether::LaunchAuthorization::Proposal && (user_request.is_some() || self.turn_edits_frozen()) {
             if user_request.is_some() && !self.turn_edits_frozen() && call.args.get("handoff").is_none() {
@@ -643,7 +650,7 @@ impl Aether {
             } else {
                 match HandoffBrief::from_args(&call.args) {
                     Ok(brief) => Some(brief),
-                    Err(why) => return self.refuse(TOOL, &why),
+                    Err(why) => return Err(self.refuse(TOOL, &why)),
                 }
             }
         } else { None };
@@ -662,24 +669,24 @@ impl Aether {
             };
             match self.first_task(TOOL, &first) {
                 Ok((task, danger, _)) => (task, danger),
-                Err(refused) => return refused,
+                Err(refused) => return Err(refused),
             }
         };
         let repo_arg = call.args.get("repo").and_then(|v| v.as_str()).unwrap_or_default();
         // Refuse before canonicalizing: it can otherwise turn `repo/../repo` into a valid root.
         if !crate::assistant::actions::is_literal_absolute_path(repo_arg) {
-            return self.refuse(TOOL, "Indica el repositorio por su ruta completa, sin «..», para despachar la misión ahí");
+            return Err(self.refuse(TOOL, "Indica el repositorio por su ruta completa, sin «..», para despachar la misión ahí"));
         }
         let repo = Path::new(repo_arg.trim());
-        if let Err(why) = self.mission_repo_allowed(repo) { return self.refuse(TOOL, &format!("{why}; elige un repositorio dentro de una raíz o añade la carpeta con add_root")); }
+        if let Err(why) = self.mission_repo_allowed(repo) { return Err(self.refuse(TOOL, &format!("{why}; elige un repositorio dentro de una raíz o añade la carpeta con add_root"))); }
         let folder = match call.text("isolation").trim() {
             "" | "worktree" => None,
-            "folder" => match self.folder_mission_folder(repo_arg) { Ok(path) => Some(path), Err(why) => return self.refuse(TOOL, &why) },
-            other => return self.refuse(TOOL, &format!("isolation «{}» no existe: usa \"folder\" (carpeta sin Git, sin worktree) o déjalo vacío para el worktree aislado", clean(other, 20))),
+            "folder" => match self.folder_mission_folder(repo_arg) { Ok(path) => Some(path), Err(why) => return Err(self.refuse(TOOL, &why)) },
+            other => return Err(self.refuse(TOOL, &format!("isolation «{}» no existe: usa \"folder\" (carpeta sin Git, sin worktree) o déjalo vacío para el worktree aislado", clean(other, 20)))),
         };
-        let Some(term) = self.assistant.terminals() else { return self.refuse(TOOL, NO_HOST) };
-        if let Some(why) = term.spawn_refusal() { return self.refuse(TOOL, &format!("{why}: reinicia aether-tui e inténtalo de nuevo")); }
-        let Ok(programs) = term.programs() else { return self.refuse(TOOL, NO_PROGRAMS) };
+        let Some(term) = self.assistant.terminals() else { return Err(self.refuse(TOOL, NO_HOST)) };
+        if let Some(why) = term.spawn_refusal() { return Err(self.refuse(TOOL, &format!("{why}: reinicia aether-tui e inténtalo de nuevo"))); }
+        let Ok(programs) = term.programs() else { return Err(self.refuse(TOOL, NO_PROGRAMS)) };
         let (mut model, effort, profile) = (call.text("model"), call.text("effort"), call.text("profile"));
         // Where the user chooses the model before confirming (the TUI), a model, effort or profile that cannot be used
         // as asked is not a failed launch: the choice opens with nothing preselected and says why.
@@ -691,21 +698,21 @@ impl Aether {
             (p, m) if p.trim().is_empty() && !m.is_empty() => match launch::program_for_model(m).map(|(program, _)| program.to_owned()).or_else(|why| gentle_shell_serves(m, &programs).ok_or(why)) {
                 Ok(program) => program,
                 Err(why) if choosing => { note = Some(why); model.clear(); String::new() }
-                Err(why) => return self.refuse(TOOL, &why),
+                Err(why) => return Err(self.refuse(TOOL, &why)),
             },
             (p, _) => p,
         };
-        let pick = match router::choose(&named, &task, &programs) { Ok(p) => p, Err(why) => return self.refuse(TOOL, &why) };
+        let pick = match router::choose(&named, &task, &programs) { Ok(p) => p, Err(why) => return Err(self.refuse(TOOL, &why)) };
         let validated = launch::validate(&pick.program, &model, &effort, &profile)
             .and_then(|launch| self.check_profile(launch.profile.as_deref()).map(|()| launch));
         let launch = match validated {
             Ok(launch) => launch,
             Err(why) if choosing => { note.get_or_insert(why); LaunchOptions::default() }
-            Err(why) => return self.refuse(TOOL, &why),
+            Err(why) => return Err(self.refuse(TOOL, &why)),
         };
         if !choosing {
             if let Err(err) = term.preflight_launch(&pick.program, &launch) {
-                return self.refuse(TOOL, &launch::spawn_error(&pick.program, &err));
+                return Err(self.refuse(TOOL, &launch::spawn_error(&pick.program, &err)));
             }
         }
         let requested_slug = call.text("slug");
@@ -716,7 +723,7 @@ impl Aether {
             Some(path) => worktree::valid_slug(&slug).map(|()| worktree::Plan::folder(path.clone(), &slug)),
             None => worktree::plan(&*self.runner, repo, &slug, &id),
         };
-        let plan = match planned { Ok(p) => p, Err(why) => return self.refuse(TOOL, &plan_refusal(&why, named_slug)) };
+        let plan = match planned { Ok(p) => p, Err(why) => return Err(self.refuse(TOOL, &plan_refusal(&why, named_slug))) };
         let recommended = self.recommended_launch(&pick.program, &task, pick.kind);
         // A mission typed straight into the agent ends with how to leave its branch ready to integrate (a handoff carries
         // the same in its own section). It is part of the task the card shows, so what is approved is what is typed.
@@ -726,13 +733,23 @@ impl Aether {
             (false, true) => crate::aether::edit::handoff::with_task_done_instruction(task),
         };
         let request = MissionRequest { id, plan, program: pick.program, label: pick.label, reason: pick.reason, task, launch, note, recommended, in_words: !choosing, motive: None };
+        Ok(PlannedMission { request, brief, danger, explicit })
+    }
+
+    fn dispatch_mission_impl(&self, call: &Call, authorization: crate::aether::LaunchAuthorization, user_request: Option<&str>) -> ToolOutcome {
+        const TOOL: &str = "dispatch_mission";
+        let epoch = self.launch_epoch();
+
+        let PlannedMission { request, brief, danger, explicit } = match self.prepare_mission(call, authorization, user_request) {
+            Ok(plan) => plan, Err(outcome) => return outcome,
+        };
         if let Some(brief) = brief { return self.ask_delegation(request, brief, danger, user_request); }
         // The mission's own repo decides: a project may be stricter than the global autonomy, never looser than its master switch.
         let settings_allow = self.assistant.memory().is_some_and(|m| {
             let s = m.effective_autonomy_for(Some(&request.plan.repo.to_string_lossy())); s.auto_spawn && s.auto_message
         });
         // A folder mission has no isolated branch to fall back on: it is never routine, whatever the switches say.
-        let routine = folder.is_none() && call.args.get("live_run_id").is_none() && !explicit && danger.is_empty() && crate::assistant::policy::is_task_text(&call.text("task"))
+        let routine = !request.plan.is_folder() && call.args.get("live_run_id").is_none() && !explicit && danger.is_empty() && crate::assistant::policy::is_task_text(&call.text("task"))
             && self.saved_local_folder(&call.text("repo"))
             && self.mission_repo_allowed(&request.plan.path).is_ok();
         if authorization == crate::aether::LaunchAuthorization::Proposal && self.select_launch_model.load(Ordering::SeqCst) {
