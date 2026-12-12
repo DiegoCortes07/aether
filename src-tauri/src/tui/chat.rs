@@ -2785,10 +2785,15 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
     // The live row says the state of the turn; the pill says it only where that row has no room (2026-12-09: one voice).
     let pill = state_pill(panel).filter(|_| !said_below);
     let sky = constellation::Pending { tasks: &pending, queued: panel.queue_len(), frame: panel.activity().map(|activity| activity.frame) };
+    // The voice line (voz-windows D4): one line like the state pill, only while the voice is on.
+    let voice = panel.voice_label();
     let mut head = Vec::new();
     if parts.figure.is_some() {
         if let Some(pill) = pill {
             head.push(Line::from(vec![margin(), pill]));
+        }
+        if let Some(label) = &voice {
+            head.push(Line::from(vec![margin(), Span::styled(label.clone(), quiet)]));
         }
         if let Some(text) = panel.note() {
             // Leave room for the heading and at least one task or overflow count when work is pending.
@@ -2805,6 +2810,12 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
         let mut spans = Vec::new();
         if let Some(pill) = pill {
             spans.push(pill);
+        }
+        if let Some(label) = &voice {
+            if !spans.is_empty() {
+                spans.push(Span::styled(" · ", quiet));
+            }
+            spans.push(Span::styled(label.clone(), quiet));
         }
         if !pending.is_empty() {
             if !spans.is_empty() {

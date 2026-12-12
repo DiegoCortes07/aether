@@ -50,6 +50,7 @@ pub mod monitor;
 pub mod notify;
 pub mod persistence;
 pub(crate) mod platform_paths;
+pub(crate) mod voice;
 pub mod pi_live;
 pub mod pty_wait;
 pub mod pi_session;

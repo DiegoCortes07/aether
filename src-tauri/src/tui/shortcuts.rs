@@ -50,6 +50,8 @@ const fn row(keys: &'static str, context: &'static str, about: &'static str) -> 
 /// Every shortcut, grouped by context in the order a help screen lists them.
 pub(crate) const SHORTCUTS: &[Shortcut] = &[
     row("F1", GLOBAL, "abrir o cerrar esta ayuda (también escribiendo y con una terminal abierta)"),
+    row("F2", RADAR_Y_ENTRADA, "con la voz activa (/voz), hablar: abre el micrófono; otra vez, envía lo dicho; durante la respuesta, la interrumpe"),
+    row("Esc", RADAR_Y_ENTRADA, "con el micrófono abierto o la voz hablando, cancelar y callar la voz (antes que cualquier otro uso de Esc)"),
     row("Ctrl+1 – 9", GLOBAL, "seleccionar la terminal alojada N: las vivas que lista el radar, numeradas sin huecos como sus pestañas; con una terminal abierta, cambiar el panel a ella"),
     row("q", RADAR, "salir"),
     row("o", RADAR, "abrir la terminal seleccionada en un panel; con Riel, abrir el detalle del agente seleccionado (Esc lo cierra)"),
