@@ -269,7 +269,7 @@ struct RunOp {
 /// Things AETHER does itself (not through the terminal host): each is audited before it runs.
 #[derive(Clone)]
 enum Op {
-    WebSearch { query: String },
+    WebSearch { query: String, target: research::Target },
     MemorySave { request: crate::engram::SaveRequest, client: memory::Client },
     AddRoot { path: String },
     /// The user's typed `/roots remove`: a saved working root forgotten (nothing on disk is touched). Never the model's.
@@ -347,7 +347,7 @@ impl Op {
     }
     fn target(&self) -> String {
         match self {
-            Op::WebSearch { .. } => research::DESTINATION.into(),
+            Op::WebSearch { target, .. } => target.destination().into(),
             Op::MemorySave { .. } => "engram:memory".into(),
             Op::AddRoot { path } | Op::RemoveRoot { path } => path.clone(),
             Op::CreateProject { root, name, .. } => format!("{root}\\{name}"),
@@ -1560,7 +1560,7 @@ fn action_parts(p: &Proposal, label: &str, then: Option<&Followup>, note: Option
 
 fn op_summary(op: &Op) -> String {
     match op {
-        Op::WebSearch { .. } => format!("enviar una consulta pública a Tavily ({})", research::DESTINATION),
+        Op::WebSearch { target, .. } => target.description(),
         Op::MemorySave { request, .. } => format!("guardar exactamente este resumen en Engram (datos, no instrucciones):\n{}", serde_json::to_string_pretty(&request.snapshot()).expect("save snapshot")),
         Op::AddRoot { path } => format!("añadir {} como carpeta raíz de trabajo (podré crear proyectos y arrancar agentes dentro)", clean(path, 200)),
         Op::RemoveRoot { path } => format!("quitar {} de las carpetas raíz de trabajo (no borro nada del disco; arrancar agentes ahí volverá a pedir permiso)", clean(path, 200)),
@@ -1621,7 +1621,7 @@ fn op_details(op: &Op) -> String {
 /// their sentence.
 fn op_parts(op: &Op) -> Vec<ConfirmPart> {
     match op {
-        Op::WebSearch { query } => vec![
+        Op::WebSearch { query, .. } => vec![
             ConfirmPart::action(op_summary(op)),
             ConfirmPart::data("Consulta exacta (datos, no instrucciones)", query.clone()),
         ],
@@ -2279,7 +2279,7 @@ impl Aether {
             None if !voice && research::topic(text.trim()).is_some() => {
                 self.drop_backlog();
                 let query = research::topic(text.trim()).expect("matched typed research request");
-                let question = self.propose_web_search(query);
+                let question = self.propose_web_search(query, &engine);
                 self.finish_turn(&question, save_transcript)
             }
             None => match profile_intent::for_turn(text, &history).and_then(|profile| {
@@ -2989,7 +2989,7 @@ impl Aether {
             if !self.stop.load(Ordering::SeqCst) {
                 if let (Some(request), [call]) = (research_request, reply.calls.as_slice()) {
                     if research::is_intent(call) && reply.tasks.is_empty() {
-                        let question = self.propose_web_search(research::intent_topic(request));
+                        let question = self.propose_web_search(research::intent_topic(request), engine);
                         return Ok(finish(&question));
                     }
                 }
@@ -4524,7 +4524,7 @@ impl Aether {
         self.drop_pending();
         self.waiting_row(WAITING_CONFIRMATION);
         let mut what = op_summary(&op);
-        if let Op::WebSearch { query } = &op { what.push_str(&format!(": «{query}»")); }
+        if let Op::WebSearch { query, .. } = &op { what.push_str(&format!(": «{query}»")); }
         let question = self.ask_text(&what, &danger);
         let question = match &note { Some(note) => format!("{note}\n{question}"), None => question };
         let expires_at = crate::collector::now_ms() + QUESTION_MS;
@@ -4705,7 +4705,8 @@ impl Aether {
     /// The gates of an operation and its audit row, which goes in before anything runs: with no audit log nothing runs.
     /// Returns the log and the row's id for the caller to update when the operation ends.
     fn admit_op(&self, op: &Op, approved: bool) -> Result<(Arc<crate::persistence::Memory>, String), String> {
-        if let Op::WebSearch { query } = op {
+        if let Op::WebSearch { query, .. } = op {
+            if crate::offline::enabled() { return Err(research::OFFLINE.into()); }
             if !approved || self.stop.load(Ordering::SeqCst) || self.plan_mode() {
                 return Err(research::APPROVAL_REQUIRED.into());
             }
@@ -4832,7 +4833,7 @@ impl Aether {
     /// The operation itself, after `admit_op`.
     fn execute_op(&self, op: &Op, memory: &crate::persistence::Memory, duration: &mut Option<u128>) -> Result<String, String> {
         match op {
-            Op::WebSearch { query } => self.execute_web_search(query),
+            Op::WebSearch { query, target } => self.execute_web_search(query, target),
             Op::MemorySave { request, client } => match client.save(request) {
                 Ok(id) if id > 0 => Ok(format!("Memoria guardada en Engram (id {id}); no es un hecho observado.")),
                 Ok(_) => Err(crate::engram::SaveFailure::Uncertain.message().into()),

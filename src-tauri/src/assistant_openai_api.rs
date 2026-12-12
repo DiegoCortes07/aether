@@ -8,6 +8,7 @@ use std::sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc};
 use std::time::{Duration, Instant};
 
 const ENDPOINT: &str = "https://api.openai.com/v1/chat/completions";
+mod web_search;
 /// Room for the reply and for the reasoning these models do before it, which counts against the same limit: 8192 cut
 /// turns short (`finish_reason: "length"`).
 pub(crate) const MAX_COMPLETION_TOKENS: u32 = 32_000;
@@ -104,6 +105,7 @@ pub(crate) fn stream_complete(fail: Fail, endpoint: String, model: &str, prompt:
 }
 
 impl Provider for OpenAiApiProvider {
+    fn native_search(&self) -> Option<crate::web_research::NativeSearch> { Some(web_search::capability(self)) }
     fn name(&self) -> &'static str { "openai-api" }
     fn model(&self) -> String { self.model.clone() }
     fn effort(&self) -> Option<String> { self.effort.clone() }

@@ -8,6 +8,7 @@ use std::sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc};
 use std::time::{Duration, Instant};
 
 mod sse;
+mod web_search;
 const ENDPOINT: &str = "https://api.anthropic.com/v1/messages";
 /// Room for the reply and for the thinking Claude 5.x does before it, which counts against the same limit: 8192 cut
 /// turns short. Every model of the table accepts this much.
@@ -136,6 +137,7 @@ pub(crate) fn send(url: &str, key: &str, body: &str, timeout: Duration) -> Resul
 }
 
 impl Provider for AnthropicApiProvider {
+    fn native_search(&self) -> Option<crate::web_research::NativeSearch> { Some(web_search::capability(self)) }
     fn name(&self) -> &'static str { "anthropic-api" }
     fn model(&self) -> String { self.model.clone() }
     fn effort(&self) -> Option<String> { self.effort.clone() }
