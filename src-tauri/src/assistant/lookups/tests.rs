@@ -62,7 +62,8 @@ fn files_and_folders_inside_the_project_can_be_listed_and_read() {
     }
     let (text, log) = one(&e, lookup("read_file", &p.name(), "src/lib.rs"));
     assert!(log.ok && text.contains("fn main()"));
-    assert_eq!(log.what, format!("{} › src/lib.rs", p.name()));
+    // The verification temp path includes the worktree name. Only the log label is bounded.
+    assert_eq!(log.what, clean(&format!("{} › src/lib.rs", p.name()), 160));
     assert!(log.chars > 10);
     let (text, _) = one(&e, lookup("read_file", &p.name(), "./README.md"));
     assert!(text.contains("# Demo"));
