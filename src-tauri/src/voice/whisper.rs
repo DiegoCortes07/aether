@@ -20,6 +20,10 @@ const START_TIMEOUT_SECS: u64 = 60;
 pub(crate) struct WhisperServer {
     base: String,
     child: Option<std::process::Child>,
+    /// Windows kills the server with this job when Aether's process ends, even abruptly: the voice thread is detached
+    /// on drop (`VoiceHandle`), so a quit right after could otherwise leave the model holding the GPU.
+    #[cfg(windows)]
+    _job: Option<kill_on_close::Job>,
 }
 
 impl WhisperServer {
@@ -40,7 +44,14 @@ impl WhisperServer {
         std::os::windows::process::CommandExt::creation_flags(&mut command, CREATE_NO_WINDOW);
         let child = command.spawn().map_err(|e| format!("no pude iniciar whisper-server ({}): {e}", exe.display()))?;
         // From here the server owns the child: any early return kills it on drop.
-        let mut server = Self { base: format!("http://127.0.0.1:{port}"), child: Some(child) };
+        #[cfg(windows)]
+        let _job = kill_on_close::Job::holding(&child);
+        let mut server = Self {
+            base: format!("http://127.0.0.1:{port}"),
+            child: Some(child),
+            #[cfg(windows)]
+            _job,
+        };
         let addr = SocketAddr::from(([127, 0, 0, 1], port));
         let deadline = Instant::now() + Duration::from_secs(START_TIMEOUT_SECS);
         loop {
@@ -56,8 +67,14 @@ impl WhisperServer {
     }
 
     /// A server that is already running at `base` (e.g. `http://127.0.0.1:8080`); no child. For tests.
+    #[cfg(test)]
     pub(crate) fn at(base: &str) -> Self {
-        Self { base: base.trim_end_matches('/').to_owned(), child: None }
+        Self {
+            base: base.trim_end_matches('/').to_owned(),
+            child: None,
+            #[cfg(windows)]
+            _job: None,
+        }
     }
 
     /// The Spanish text of `wav`, trimmed. The audio is converted to 16 kHz mono in memory first.
@@ -82,6 +99,52 @@ impl WhisperServer {
             Err(e) => return Err(format!("no pude hablar con Whisper: {e}")),
         };
         parse_text(&text)
+    }
+}
+
+/// A Windows job object that kills its processes when its last handle closes: when it is dropped, or when Aether's
+/// process ends and Windows closes the handle for it (the pattern of `opencode_process.rs`).
+#[cfg(windows)]
+mod kill_on_close {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+
+    type Handle = *mut c_void;
+    #[repr(C)]
+    #[derive(Default)]
+    struct BasicLimit { process_time: i64, job_time: i64, flags: u32, min: usize, max: usize, active: u32, affinity: usize, priority: u32, scheduling: u32 }
+    #[repr(C)]
+    #[derive(Default)]
+    struct Limits { basic: BasicLimit, io: [u64; 6], process_memory: usize, job_memory: usize, peak_process: usize, peak_job: usize }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(attributes: Handle, name: *const u16) -> Handle;
+        fn SetInformationJobObject(job: Handle, class: u32, info: *const c_void, size: u32) -> i32;
+        fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
+        fn CloseHandle(handle: Handle) -> i32;
+    }
+
+    pub(super) struct Job(Handle);
+    // The handle is only closed, from whichever thread drops the server.
+    unsafe impl Send for Job {}
+    unsafe impl Sync for Job {}
+
+    impl Job {
+        /// A job holding `child`; `None` when Windows refuses (the server still runs and is killed on drop).
+        pub(super) fn holding(child: &std::process::Child) -> Option<Self> {
+            let job = Self(unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) });
+            if job.0.is_null() { return None; }
+            let mut limits = Limits::default();
+            limits.basic.flags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            // 9: JobObjectExtendedLimitInformation.
+            let set = unsafe { SetInformationJobObject(job.0, 9, &limits as *const _ as _, std::mem::size_of::<Limits>() as u32) } != 0;
+            let assigned = set && unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle()) } != 0;
+            assigned.then_some(job)
+        }
+    }
+
+    impl Drop for Job {
+        fn drop(&mut self) { if !self.0.is_null() { unsafe { CloseHandle(self.0); } } }
     }
 }
 

@@ -12,9 +12,6 @@
 //! explicit act of the user (F2, or the wake word the user turned on this session), audio lives in memory only, and a
 //! voice turn reaches the engine as voice, so it can never approve a protected action (`Aether::say_with`).
 
-// Nothing outside this module uses the voice until the TUI wires it in (T4); remove this allow then.
-#![allow(dead_code)]
-
 pub(crate) mod gemini;
 pub(crate) mod host;
 pub(crate) mod machine;

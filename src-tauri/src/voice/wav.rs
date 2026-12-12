@@ -14,6 +14,7 @@ pub(crate) struct Pcm {
 
 impl Pcm {
     /// How long it plays, in milliseconds.
+    #[cfg(test)]
     pub(crate) fn duration_ms(&self) -> u64 {
         let frames = self.samples.len() as u64 / u64::from(self.channels.max(1));
         frames * 1000 / u64::from(self.rate.max(1))
