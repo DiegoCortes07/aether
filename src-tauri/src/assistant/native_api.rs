@@ -365,23 +365,39 @@ impl NativeRunner for ApiNativeRunner {
         let mut messages = vec![json!({"role": "user", "content": self.user_content(req.prompt, req.images)})];
         let (mut total, mut reported, mut tool_turns) = (Usage::default(), None, 0u32);
         let mut preserved_text = String::new();
+        let mut text_only = false;
         loop {
             check()?;
             // Listed again for every request: a plan-mode toggle changes what the model may see (S2).
             let (tools, names) = self.convert(&bridge.tools()?);
             check()?;
-            let reply = self.request(key.as_deref(), &self.body(model, effort, req.system, &tools, &messages), cancel, deadline, on_text)?;
+            let mut body = self.body(model, effort, req.system, &tools, &messages);
+            if text_only { body["tool_choice"] = json!({"type":"none"}); }
+            let reply = self.request(key.as_deref(), &body, cancel, deadline, on_text)?;
             sum(&mut total, &reply.usage);
             reported = reply.model.clone().or(reported);
             self.record_spend(model, &reply.usage);
             self.report_call(model, &reply.usage);
             if reply.calls.is_empty() {
-                total.elapsed_ms = Some(started.elapsed().as_millis() as u64);
                 let text = crate::aether::native_turn::merge_presentation_answer(&preserved_text, &reply.text);
+                if wire == Wire::Anthropic && text.is_empty() {
+                    if tool_turns == 0 {
+                        return Err(AssistantError::new("invalid", "Anthropic terminó el turno sin texto. Reformula tu pregunta e inténtalo de nuevo."));
+                    }
+                    if text_only {
+                        return Err(AssistantError::new("invalid", "Anthropic terminó el turno sin texto. Pide un resumen de los pasos realizados antes de repetir la acción."));
+                    }
+                    // Keep the tool results intact, not the silent assistant message. Ask once
+                    // for a final answer within the original deadline, never for another action.
+                    messages.push(json!({"role":"user","content":"Continúa con la respuesta final en texto para el usuario, basándote en los resultados disponibles. No repitas acciones ni inventes resultados."}));
+                    text_only = true;
+                    continue;
+                }
+                total.elapsed_ms = Some(started.elapsed().as_millis() as u64);
                 return Ok(NativeAnswer { text, model: reported.unwrap_or_else(|| model.to_owned()), usage: Some(total) });
             }
-            // Nothing is called unless every call names a tool the bridge listed.
-            if reply.calls.iter().any(|call| !names.contains(&call.name)) { return Err(wire.fail("tool_use")); }
+            // Enforce the text-only continuation locally even if the provider ignores tool_choice.
+            if text_only || reply.calls.iter().any(|call| !names.contains(&call.name)) { return Err(wire.fail("tool_use")); }
             if reply.calls.iter().all(|call| crate::aether::native_turn::is_presentation_tool(&call.name)) {
                 let text = reply.text.trim();
                 if !text.is_empty() { preserved_text = text.to_owned(); }

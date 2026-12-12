@@ -14,7 +14,9 @@ The request lists no native tools. `say`/`calls` are still enforced by the exist
 
 Claude 5.x models think before they answer, so the stream opens with `thinking` (or `redacted_thinking`) blocks. The transport reads past any block that is not text: it is never shown, kept, or sent back, and its tokens are still counted as output. A reply with no text block is still rejected. `max_tokens` is 32000, because thinking counts against it.
 
-In Aether's native tool loop, a complete `end_turn` with no content blocks or only blank visible text is still an `invalid` reply. Aether suggests asking for a summary of the steps already taken before repeating the action. It does not retry the request or replay any tools on that path; incomplete or malformed streams keep their normal validation.
+In Aether's native tool loop, Claude can [end a turn without visible text](https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons#empty-responses-with-end-turn) after a tool result. Aether uses the answer already written alongside a presentation tool if available. Otherwise it asks once for a final answer in a new user message, keeping the tool results and omitting the empty reply. This extra request counts toward usage and shares the original deadline. It disables tools (`tool_choice: none`), and Aether also rejects any attempted call locally.
+
+If the continuation is blank, Aether suggests asking for a summary before repeating an action. An empty first reply prompts the user to rephrase. Neither case starts another request. Incomplete or malformed streams are not continued.
 
 A refused request is reported with a fixed sentence chosen from the HTTP status: no balance (402, or a 400 whose error names the credit balance), rejected request (other 400), rejected key (401, 403), unknown model (404), rate limit (429), provider unavailable (5xx). The error body is read only to tell the two 400 cases apart. Cancellation rejects the turn and abandons its private channel; it cannot immediately interrupt a blocked socket, which is bounded by the request timeout.
 

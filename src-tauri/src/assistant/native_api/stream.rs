@@ -269,13 +269,9 @@ impl Parser for Messages {
         match stop {
             Stop::Tools if calls.is_empty() => return Err(fail("invalid")),
             Stop::EndTurn | Stop::StopSequence if !calls.is_empty() => return Err(fail("invalid")),
-            Stop::EndTurn | Stop::StopSequence if text.trim().is_empty() => {
-                let mut error = fail("invalid");
-                if *stop == Stop::EndTurn && (self.blocks.is_empty() || self.blocks.iter().any(|b| matches!(b, Block::Text(_)))) {
-                    error.message = "Anthropic terminó el turno sin texto. Pide un resumen de los pasos realizados antes de repetir la acción.".to_owned();
-                }
-                return Err(error);
-            }
+            // A complete but silent end_turn carries usage. Only the runner knows whether a
+            // presentation tool already supplied the answer or a continuation is needed.
+            Stop::StopSequence if text.trim().is_empty() => return Err(fail("invalid")),
             _ => {}
         }
         Ok(Reply { text, calls, assistant: json!({"role":"assistant","content":content}), usage, model: self.model })
