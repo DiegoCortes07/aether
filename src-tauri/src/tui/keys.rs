@@ -532,6 +532,8 @@ pub(crate) struct State {
     pub(crate) now_ms: u64,
     /// AETHER is running a turn that no Ctrl+C or Ctrl+X has cancelled yet (rule 2); the loop sets it before every key.
     pub(crate) busy: bool,
+    /// A pinned merge activity exists; refreshed by the loop before each key.
+    pub(crate) merge_activity: bool,
     /// Ctrl+C or Ctrl+D armed the quit at this time (rule 2); the key names the hint.
     quit_armed: Option<(u64, char)>,
     /// Ctrl+R (rule 13): the history search, while it is open.
@@ -1286,9 +1288,16 @@ impl State {
         {
             return Action::CancelTurn;
         }
+        // Only an empty, ordinary composer yields Left to its pinned activity. All
+        // earlier owners (modal, search, filter, secret) keep their arrows.
+        if self.merge_activity && self.focus == Focus::Input && self.input.is_empty()
+            && !self.command_mode && self.search.is_none()
+            && key.code == KeyCode::Left && key.modifiers.is_empty()
+        {
+            return if key.kind == KeyEventKind::Press { Action::ToggleMergeActivity } else { Action::None };
+        }
         if self.focus == Focus::Input && self.search.is_none() && key.modifiers == KeyModifiers::ALT {
             match key.code {
-                KeyCode::Char('m' | 'M') if key.kind == KeyEventKind::Press => return Action::ToggleMergeActivity,
                 KeyCode::Char('r' | 'R') if key.kind == KeyEventKind::Press => return Action::DraftMergeAction,
                 _ => {}
             }

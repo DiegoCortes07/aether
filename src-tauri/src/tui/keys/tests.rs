@@ -1,6 +1,22 @@
 use super::*;
 
 #[test]
+fn merge_activity_existing_left_editing_and_navigation_are_unchanged() {
+    let mut empty = typing();
+    assert_eq!(empty.handle(key(K::Left)), Action::None);
+    assert_eq!((empty.input.as_str(), empty.cursor), ("", 0));
+    let mut draft = typing();
+    type_str(&mut draft, "voz é");
+    assert_eq!(draft.handle(key(K::Left)), Action::Redraw);
+    assert_eq!((draft.input.as_str(), draft.cursor), ("voz é", 4));
+    assert_eq!(draft.handle(kev(K::Left, M::CONTROL)), Action::Redraw);
+    assert_eq!(draft.cursor, 0);
+    assert_eq!(State::default().handle(key(K::Left)), Action::None);
+    let mut picker = with_modal();
+    assert_eq!(picker.handle(key(K::Left)), Action::ModalTab(false));
+}
+
+#[test]
 fn s4_ctrl_o_is_chat_only_and_does_not_open_a_terminal() {
     let mut s = State::default();
     assert_eq!(s.handle(key(K::Char('o'))), Action::OpenTerminal);
@@ -8,7 +24,7 @@ fn s4_ctrl_o_is_chat_only_and_does_not_open_a_terminal() {
     assert_eq!(s.handle(kev(K::Char('o'), M::CONTROL)), Action::None);
     s.focus = Focus::Input;
     assert_eq!(format!("{:?}", s.handle(kev(K::Char('o'), M::CONTROL))), "ToggleToolDetail");
-    assert_eq!(s.handle(kev(K::Char('m'), M::ALT)), Action::ToggleMergeActivity);
+    assert_eq!(s.handle(kev(K::Char('m'), M::ALT)), Action::None);
     assert_eq!(s.handle(kev(K::Char('r'), M::ALT)), Action::DraftMergeAction);
     assert_eq!(s.handle(ev(K::Char('o'), M::CONTROL, Kind::Repeat)), Action::None);
     s.modal = Some(Modal::Legend);
@@ -3260,4 +3276,48 @@ fn f2_and_esc_are_the_voice_keys_only_pressed_and_without_modifiers() {
     assert_eq!(voice_key(key(KeyCode::F(2), KeyModifiers::NONE, KeyEventKind::Repeat)), None, "a held key does not retrigger");
     assert_eq!(voice_key(key(KeyCode::F(2), KeyModifiers::NONE, KeyEventKind::Release)), None);
     assert_eq!(voice_key(key(KeyCode::F(1), KeyModifiers::NONE, press)), None, "F1 stays the help key");
+}
+
+#[test]
+fn merge_activity_left_opens_only_the_empty_ordinary_composer() {
+    let mut state = typing();
+    state.merge_activity = true;
+    assert_eq!(state.handle(key(K::Left)), Action::ToggleMergeActivity);
+    for event in [ev(K::Left, M::NONE, Kind::Repeat), ev(K::Left, M::NONE, Kind::Release), kev(K::Left, M::SHIFT), kev(K::Left, M::ALT), kev(K::Left, M::CONTROL)] {
+        assert_ne!(state.handle(event), Action::ToggleMergeActivity, "{event:?}");
+    }
+    for text in ["voz é", " ", "/", "@"] {
+        let mut draft = typing();
+        draft.merge_activity = true;
+        type_str(&mut draft, text);
+        assert_eq!(draft.handle(key(K::Left)), Action::Redraw);
+        assert_eq!(draft.cursor, text.char_indices().last().unwrap().0);
+        assert_eq!(draft.input, text);
+    }
+    let mut command = commanding();
+    let mut picker = with_modal();
+    let mut help = with_help();
+    let mut find = typing();
+    find.handle(kev(K::Char('f'), M::CONTROL));
+    let mut history = typing();
+    history.handle(kev(K::Char('r'), M::CONTROL));
+    let mut secret = typing();
+    type_str(&mut secret, "/key deepseek");
+    assert_eq!(secret.handle(key(K::Enter)), Action::SecretStart);
+    let mut filter = State::default();
+    filter.handle(ch('f'));
+    for state in [&mut command, &mut picker, &mut help, &mut find, &mut history, &mut secret, &mut filter] {
+        state.merge_activity = true;
+        assert_ne!(state.handle(key(K::Left)), Action::ToggleMergeActivity);
+    }
+    let mut navigation = State::default();
+    navigation.merge_activity = true;
+    navigation.window = true;
+    assert_ne!(navigation.handle(key(K::Left)), Action::ToggleMergeActivity);
+    state.merge_activity = false;
+    assert_eq!(state.handle(key(K::Left)), Action::None, "settled activity gives Left back");
+    state.merge_activity = true;
+    assert_eq!(state.handle(kev(K::Char('o'), M::CONTROL)), Action::ToggleToolDetail);
+    assert_eq!(state.handle(kev(K::Char('r'), M::ALT)), Action::DraftMergeAction);
+    assert_eq!(state.handle(kev(K::Char('m'), M::ALT)), Action::None);
 }

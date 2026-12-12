@@ -3736,7 +3736,7 @@ fn merge_activity_groups_projects_and_keeps_attention_out_of_the_transcript() {
     send("C:/dos", "Preparando feat/b", Phase::Running);
     assert!(panel.poll());
     let text = all_text(110, 28, &panel);
-    assert!(text.contains("uno · Integración") && text.contains("+1") && text.contains("esperando turno"), "{text}");
+    assert!(text.contains("Integración → main · 1/2") && text.contains("+1") && text.contains("esperando turno"), "{text}");
     assert!(!text.contains("Preparando feat/a"));
     panel.merges.toggle();
     assert!(all_text(110, 28, &panel).contains("Preparando feat/a"));
@@ -3745,10 +3745,10 @@ fn merge_activity_groups_projects_and_keeps_attention_out_of_the_transcript() {
     assert!(all_text(110, 28, &panel).contains("Alt+R"));
     assert!(panel.merges.draft().unwrap().contains("dos"));
     panel.merges.toggle();
-    assert!(all_text(60, 20, &panel).contains("Alt+M"));
+    assert!(all_text(60, 20, &panel).contains("← abrir"));
     send("C:/uno", "", Phase::Done);
     panel.poll();
-    assert!(!all_text(110, 28, &panel).contains("Alt+M"));
+    assert!(!all_text(110, 28, &panel).contains("← abrir"));
     assert_eq!(panel.log().entries().count(), 0);
     send("C:/dos", "Resolución", Phase::Watching("vanished-resolution".into()));
     assert!(panel.turn.is_none());
@@ -3757,16 +3757,79 @@ fn merge_activity_groups_projects_and_keeps_attention_out_of_the_transcript() {
 }
 
 #[test]
+fn merge_activity_readable_current_stage_and_attention_fit_the_available_cells() {
+    use aether::merge_activity::{Phase, Update};
+    let mut strip = super::super::merge::Strip::default();
+    let update = |title: &str, detail: &str, phase| Update {
+        project: "C:/proyecto-largo".into(), title: title.into(), detail: detail.into(), phase,
+    };
+    strip.update(update("Integración → main · 2/2", "Verificación conjunta · full …", Phase::Running));
+    for width in [0, 1, 2, 3, 8, 24, 48, 64, 100] {
+        for room in 0..=7 {
+            let lines = strip.lines(width, room);
+            assert!(lines.len() <= room);
+            for line in &lines {
+                assert!(line.width() <= width, "width={width}, room={room}: {line:?}");
+            }
+            if width == 64 && room >= 2 {
+                let text = lines.iter().map(|line| line.to_string()).collect::<Vec<_>>().join("\n");
+                assert!(text.contains("Integración → main · 2/2"), "{text}");
+                assert!(text.contains("Verificación conjunta · full"), "{text}");
+                assert!(text.contains('←') && !text.contains("Alt+M"), "{text}");
+            }
+        }
+    }
+    strip.update(update("Resolución · Codex", "Conflicto en voz.rs", Phase::Prompt("id".into())));
+    let text = strip.lines(64, 4).iter().map(|line| line.to_string()).collect::<Vec<_>>().join("\n");
+    assert!(text.contains("Codex") && text.contains("Tu respuesta") && text.contains("Alt+R"), "{text}");
+    for phase in [Phase::Prompt("id".into()), Phase::Watching("id".into()), Phase::Failed] {
+        strip.update(update("Resolución · Codex", "Atención en 界/voz.rs", phase));
+        for width in [1, 2, 8, 24, 48, 64, 100] {
+            for room in 1..=7 {
+                let lines = strip.lines(width, room);
+                assert!(lines.len() <= room && lines.iter().all(|line| line.width() <= width));
+            }
+        }
+    }
+}
+
+#[test]
+fn merge_activity_left_cycles_projects_and_preserves_current_and_recent_stages() {
+    use aether::merge_activity::{Phase, Update};
+    let mut strip = super::super::merge::Strip::default();
+    let update = |project: &str, title: &str, detail: &str, phase| Update {
+        project: project.into(), title: title.into(), detail: detail.into(), phase,
+    };
+    strip.update(update("C:/uno", "Integración → main · 1/2", "Preparando voz", Phase::Running));
+    strip.update(update("C:/uno", "Integración → main · 2/2", "Verificación conjunta · full …", Phase::Running));
+    strip.update(update("C:/dos", "Resolución · Codex", "Agente pendiente · elige antes de iniciar", Phase::Running));
+    let text = |strip: &super::super::merge::Strip| strip.lines(64, 7).iter().map(|line| line.to_string()).collect::<Vec<_>>().join("\n");
+    assert!(!text(&strip).contains("Preparando voz"));
+    strip.toggle();
+    let expanded = text(&strip);
+    assert!(expanded.contains("Preparando voz") && expanded.contains("Verificación conjunta") && expanded.contains("← siguiente"), "{expanded}");
+    strip.toggle();
+    let next = text(&strip);
+    assert!(next.contains("Codex") && next.contains("Agente pendiente") && next.contains("← plegar"), "{next}");
+    strip.toggle();
+    assert!(text(&strip).contains("← abrir"));
+    strip.update(update("C:/uno", "", "", Phase::Done));
+    assert!(text(&strip).contains("Codex"));
+    strip.update(update("C:/dos", "", "", Phase::Done));
+    assert!(!strip.active() && strip.lines(64, 7).is_empty());
+}
+
+#[test]
 fn merge_activity_pins_the_resolver_and_surfaces_its_prompt_during_another_turn() {
     let (_, tx, mut panel) = fixture(vec![], false);
     let update = |phase: &'static str| tx.send(AetherEvent::Integrator {
         id: "test-id".into(), title: "Integrador «beta»".into(), body: "src/lib.rs".into(), phase,
     }).unwrap();
-    assert!(!all_text(80, 24, &panel).contains("Alt+M"));
+    assert!(!all_text(80, 24, &panel).contains("← abrir"));
     update("resolviendo");
     panel.poll();
     let text = all_text(80, 24, &panel);
-    assert!(text.contains("Alt+M") && text.contains("resolviendo"), "{text}");
+    assert!(text.contains("← abrir") && text.contains("resolviendo"), "{text}");
     update("necesita tu respuesta");
     tx.send(AetherEvent::SayDelta { text: "Otro turno".into() }).unwrap();
     panel.poll();
@@ -3776,7 +3839,7 @@ fn merge_activity_pins_the_resolver_and_surfaces_its_prompt_during_another_turn(
     tx.send(AetherEvent::IntegratorResult { text: "Usa /merge resolve-beta.".into() }).unwrap();
     panel.poll();
     let text = all_text(80, 24, &panel);
-    assert!(!text.contains("Alt+M") && text.contains("/merge resolve-beta"), "{text}");
+    assert!(!text.contains("← abrir") && text.contains("/merge resolve-beta"), "{text}");
 }
 
 #[test]
