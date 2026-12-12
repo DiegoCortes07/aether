@@ -1030,6 +1030,7 @@ impl Aether {
     pub(in crate::aether) fn mission_status(&self, call: &Call, budget: usize) -> ToolOutcome {
         const TOOL: &str = "mission_status";
         self.state("investigando");
+        let comparisons = self.comparisons();
         let wanted = call.text("mission");
         let missions: Vec<Mission> = self.missions.lock().unwrap().iter().rev()
             .filter(|m| wanted.is_empty() || m.request.id == wanted || m.request.plan.slug == wanted).take(5).cloned().collect();
@@ -1045,11 +1046,15 @@ impl Aether {
                 let session = agents::mission_session(&events, brief, "", None, now);
                 let mut history = history::present(self, brief, session.as_ref(), None, now);
                 loop {
-                    let answer = serde_json::json!({"state": "missions", "rows": [{"mission": brief.id, "slug": brief.slug,
+                    let mut answer = serde_json::json!({"state": "missions", "rows": [{"mission": brief.id, "slug": brief.slug,
                         "objective": brief.objective, "startedMs": brief.created_ms, "history": history,
                         "completion": {"deliverables": "unobserved", "verification": "unobserved", "acceptance": "not_assessed",
                             "next": "Consulta el entregable y la verificación desde una fuente autorizada; el registro histórico no comprueba el worktree actual."},
-                        "state": "registro histórico; terminal y diff actuales no verificados"}]}).to_string();
+                        "state": "registro histórico; terminal y diff actuales no verificados"}]});
+                    if let Some(label) = crate::aether::comparison::label(&comparisons, &brief.id) {
+                        answer["rows"][0]["comparison"] = label;
+                    }
+                    let answer = answer.to_string();
                     if answer.chars().count() <= budget || !history::trim(&mut history) {
                         self.emit(AetherEvent::Tool { tool: TOOL.into(), ok: true, summary: "historia conservada".into() });
                         return ToolOutcome::Result(answer);
@@ -1097,7 +1102,7 @@ impl Aether {
             let (branch, worktree, base) = if folder { (None, None, None) } else {
                 (Some(m.request.plan.branch.clone()), Some(path.clone()), Some(short(&m.request.plan.commit_base).to_owned()))
             };
-            serde_json::json!({
+            let mut row = serde_json::json!({
                 "isolation": if folder { "folder" } else { "worktree" },
                 "isolationNote": folder.then_some(FOLDER_NOTICE), "folder": folder.then_some(path),
                 "mission": m.request.id, "slug": m.request.plan.slug, "agent": m.request.label,
@@ -1109,7 +1114,11 @@ impl Aether {
                 "phase": phase(m, session.as_ref().map(|s| s.state), &git), "history": history, "completion": completion,
                 "state": state, "diff": diff, "usage": usage, "startedMs": m.started_ms,
                 "merged": m.merged.as_deref().map(short), "into": m.request.plan.source_branch, "discarded": m.discarded,
-            })
+            });
+            if let Some(label) = crate::aether::comparison::label(&comparisons, &m.request.id) {
+                row["comparison"] = label;
+            }
+            row
         }).collect();
         // Whole rows are dropped (oldest first) to fit the budget: a cut JSON object would not be an answer.
         let note = "usage resume lo que la misión gastó según el registro de uso (costo: «sin tarifa» o «al menos» cuando falta precio, nunca 0 inventado; «sin datos de uso» sin filas); diff leído ahora dentro de cada worktree; objective y why son lo que AETHER registró al lanzarla (null: sin datos; el handoff no se vuelve a leer); now y phase salen de la sesión observada de su agente y de su Git leído ahora, nunca de una suposición; AETHER no integra ni borra misiones por su cuenta: solo el /merge o el /discard que el usuario escribe y confirma (merged dice el commit de merge en la rama into; discarded, que se borró); arranque, texto enviado, salida e inactividad no prueban trabajo ni tarea completada";

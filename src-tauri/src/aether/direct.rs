@@ -34,8 +34,9 @@ mod work;
 /// The tools a command may run: the agent and mission tools of S11, the read-only `project_card`, and the work-control
 /// operations in `work`, `mission`, `deliver`, and `resolve`. Those operations exist only here: the model's
 /// tool table (`run_tool_recorded`, `RULES`) does not know them.
-const TOOLS: [&str; 33] = [
+const TOOLS: [&str; 35] = [
     super::mission_question::ASK, super::mission_question::READ,
+    super::comparison::LAUNCH, super::comparison::SHOW,
     "terminal_agents", "message_agent", "stop_agent", "start_agent", "dispatch_mission", "mission_status", "recommend_agent",
     "project_card", work::KEY, work::RESTART, work::FORGET, work::ALERTS, work::WORKTREES, work::MEMORY, work::PROFILES, mission::MERGE, mission::DISCARD,
     // tui-remodel S4 (`/hide`, `/unhide`, `/hidden`): the model's own tools, with their own audit; a view flag, never asked.
@@ -99,6 +100,8 @@ impl Aether {
             "stop_agent" => self.stop_agent_with(&call, true),
             "start_agent" => self.start_agent_with(&call, super::LaunchAuthorization::Typed),
             "dispatch_mission" => self.dispatch_mission_with(&call, super::LaunchAuthorization::Typed),
+            super::comparison::LAUNCH => self.propose_comparison(&call),
+            super::comparison::SHOW => self.show_comparison(&call),
             work::KEY => self.agent_key(&call),
             work::RESTART => self.restart_agent(&call),
             work::FORGET => self.forget_terminal(&call),

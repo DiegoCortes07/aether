@@ -4,6 +4,36 @@ AETHER can now suggest which CLI agent fits a task, and it can hand a task on an
 
 Tracker: `odd/tasks/aether-dispatch.md`. Plan context: `docs/aether-copilot-plan.md` (ADR-01, ADR-02, ADR-09, WKT-10, DSP-09).
 
+## Compare two agents on one assignment
+
+Choose two different models available on the terminal host. Type either of these in chat:
+
+```text
+/compare "C:\work\project" opus gpt-6.2-astra Fix the menu | Enter opens the menu
+compara agentes en "C:\work\project" opus gpt-6.2-astra Fix the menu | Enter opens the menu
+```
+
+The optional ` | ` separates acceptance criteria from the task. This is an explicit local
+request: AETHER does not pick a second model. Both choices must resolve to distinct,
+concrete models. Review **one** confirmation naming A and B, the common assignment and
+the two branches. Even a trusted folder never skips this question. Both worktrees start
+at the same committed revision, not from any uncommitted edits in your checkout.
+
+1. Ask **¿Qué agentes tienen la misma tarea?** or type **mis comparaciones**.
+   AETHER lists recorded pairs, never guessed matches between similar prompts. The group
+   key is A's mission ID. Both entries carry that key and an A/B label.
+2. Run `/compare <id-or-slug>` with **either** mission to see the
+   [patch excerpts and evidence](aether-comparison.md). Run it again to refresh.
+   Missing criteria, a missing receipt and an unobserved diff are not proof of success.
+3. Decide whether to keep one. For example, type `/merge <A-id>` and confirm.
+   Check the result before separately typing `/discard <B-id>` and confirming deletion.
+   Reverse the IDs to keep B. Comparing never integrates, discards or pushes anything.
+
+If B cannot start after A has launched, A stays intact. Check `/missions` rather than
+assuming both started. The assignment link survives restarts within the retained
+mission history. Historical entries do not grant access to the old worktree: their
+live status and patches remain unverified and they cannot be acted on from this view.
+
 ## Tools
 
 | Tool | What it does | Writes |

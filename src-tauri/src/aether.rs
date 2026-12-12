@@ -69,6 +69,7 @@ pub(crate) mod agents;
 mod mission_question;
 pub(crate) mod conversation;
 pub(crate) mod direct;
+mod comparison;
 pub(crate) mod dispatch;
 pub(crate) mod changes;
 pub(crate) mod edit;
@@ -291,6 +292,7 @@ enum Op {
     ScheduleIntegration(Box<deferred_integrate::DeferredIntegration>),
     /// A worktree of its own next to the repository, an agent started there and its first instruction.
     Dispatch(Box<dispatch::tools::MissionRequest>),
+    Compare(Box<comparison::Pair>),
     Delegate(Box<autonomy_tools::Delegation>),
     /// Forget an agent Radar stored (and stop it when a terminal of the host runs it). Never another tool's files.
     DeleteAgent(Box<visibility::Agent>),
@@ -332,6 +334,7 @@ impl Op {
             Op::StopIntegrator(_) => resolve::STOP_AUDIT,
             Op::ScheduleIntegration(_) => "aether_schedule_integration",
             Op::Dispatch(_) | Op::Delegate(_) => "aether_dispatch_mission",
+            Op::Compare(_) => "aether_compare_missions",
             Op::DeleteAgent(_) => "aether_delete_agent",
             Op::MergeMission(_) => "aether_merge_mission",
             Op::DiscardMission(_) => "aether_discard_mission",
@@ -361,6 +364,7 @@ impl Op {
             Op::Dispatch(m) if m.plan.is_folder() => format!("{} | isolation=folder | {}", m.plan.path.to_string_lossy(), m.program),
             Op::Dispatch(m) => format!("{} | {} | {}", m.plan.path.to_string_lossy(), m.plan.branch, m.program),
             Op::Delegate(m) => m.mission.id.clone(),
+            Op::Compare(pair) => pair.target(),
             Op::DeleteAgent(a) => format!("{} | {}", a.session.as_deref().unwrap_or("-"), a.hosted.as_deref().map(|h| format!("t-{h}")).unwrap_or_else(|| "-".into())),
             Op::MergeMission(m) => m.target(),
             Op::DiscardMission(d) => d.target(),
@@ -1576,6 +1580,7 @@ fn op_summary(op: &Op) -> String {
         Op::StopIntegrator(r) => r.summary(),
         Op::ScheduleIntegration(s) => s.confirm_summary(),
         Op::Dispatch(m) => m.summary(),
+        Op::Compare(pair) => pair.summary(),
         Op::Delegate(m) => {
             let restore = if m.checkpoint.is_some() { " Antes de delegar revertiré el cambio de AETHER. Para conservarlo, escribe «sí, conserva»." } else { "" };
             format!("Delegación con handoff ({}) para «{}»: {}.{restore}", m.reason.code(), clean(m.mission.purpose(), 200), m.mission.summary())
@@ -1627,6 +1632,7 @@ fn op_parts(op: &Op) -> Vec<ConfirmPart> {
             ConfirmPart::data("Consulta exacta (datos, no instrucciones)", query.clone()),
         ],
         Op::Dispatch(m) => m.parts(),
+        Op::Compare(pair) => pair.parts(),
         Op::Delegate(m) => {
             // The typed task only points to the handoff: what the agent is for is said above it.
             let mut parts = m.mission.parts();
@@ -2289,7 +2295,7 @@ impl Aether {
             }) {
                 Ok(profile) => {
                     let grounded = if standalone && profile.is_none() && !self.plan_mode() {
-                        self.grounded_followup(&user, session_id, &engine)
+                        self.comparison_chat(text).or_else(|| self.grounded_followup(&user, session_id, &engine))
                     } else { None };
                     match grounded {
                         Some(reply) => self.finish_turn(&reply, save_transcript),
@@ -4789,6 +4795,9 @@ impl Aether {
         let memory = self.assistant.memory().ok_or_else(|| "no hay registro de auditoría; no se ejecuta nada sin dejar constancia".to_owned())?;
         match op {
             Op::Delegate(m) => self.delegation_ready(m, approved)?,
+            Op::Compare(pair) => {
+                for candidate in &pair.candidates { self.delegation_ready(candidate, approved)?; }
+            }
             Op::MergeMission(m) => self.merge_ready(m)?,
             Op::DiscardMission(d) => self.discard_ready(d)?,
             Op::DeliverMission(d) => self.deliver_ready(d)?,
@@ -4859,6 +4868,7 @@ impl Aether {
             Op::ScheduleIntegration(s) => self.register_preauthorized_schedule(s),
             Op::Dispatch(m) => self.mission_repo_allowed(&m.plan.repo).and_then(|_| self.run_dispatch(m)),
             Op::Delegate(m) => self.run_delegation(m),
+            Op::Compare(pair) => self.run_comparison(pair, memory),
             Op::DeleteAgent(a) => self.run_delete_agent(a),
             Op::MergeMission(m) => self.run_merge(m),
             Op::DiscardMission(d) => self.run_discard(d),
