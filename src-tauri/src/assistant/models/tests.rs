@@ -331,6 +331,51 @@ mod discovered {
     }
 
     #[test]
+    fn successful_empty_catalogues_hide_seed_rows_without_changing_defaults_or_saved_names() {
+        for (engine, source, default) in [
+            ("claude", Source::Claude, "claude-sonnet-5-5"),
+            ("openai", Source::Codex, "default"),
+            ("deepseek", Source::Api("deepseek"), "deepseek-flash"),
+        ] {
+            let _guard = discovery::inject(source, vec![]);
+            assert!(names(engine).is_empty(), "{engine}: a successful empty list is authoritative");
+            assert!(has_models(engine), "an empty observation does not remove the model picker");
+            assert_eq!(default_model(engine), Some(default));
+            assert!(is_valid(engine, default));
+        }
+    }
+
+    #[test]
+    fn successful_catalogue_never_adds_an_absent_seed_default() {
+        let _guard = discovery::inject(Source::Api("deepseek"), vec![found("deepseek-unseeded", None)]);
+        assert_eq!(names("deepseek"), ["deepseek-unseeded"]);
+        assert_eq!(default_model("deepseek"), Some("deepseek-flash"));
+        assert!(is_valid("deepseek", "deepseek-flash"));
+    }
+
+    #[test]
+    fn unstated_capabilities_of_new_models_remain_unknown() {
+        for (engine, source, id) in [
+            ("claude", Source::Claude, "claude-future"),
+            ("openai", Source::Codex, "gpt-future"),
+            ("openai-api", Source::Api("openai-api"), "gpt-future"),
+            ("deepseek", Source::Api("deepseek"), "deepseek-future"),
+        ] {
+            let _guard = discovery::inject(source, vec![found(id, None)]);
+            assert!(efforts_for(engine, id).is_empty(), "{engine}: names do not imply reasoning support");
+            assert_eq!(default_effort(engine, id), None);
+        }
+    }
+
+    #[test]
+    fn anthropic_api_and_claude_code_have_independent_catalogues() {
+        let _cli = discovery::inject(Source::Claude, vec![found("claude-cli-only", None)]);
+        let _api = discovery::inject(Source::Api("anthropic-api"), vec![found("claude-api-only", None)]);
+        assert_eq!(names("claude"), ["claude-cli-only"]);
+        assert_eq!(names("anthropic-api"), ["claude-api-only"]);
+    }
+
+    #[test]
     fn a_new_codex_model_is_listed_after_the_seed_ones_with_the_efforts_its_source_gives() {
         let _guard = discovery::inject(Source::Codex, codex_source());
         let listed = names("openai");
@@ -359,14 +404,14 @@ mod discovered {
     }
 
     #[test]
-    fn a_new_claude_model_gets_the_safe_family_defaults() {
+    fn a_new_claude_model_keeps_unstated_efforts_unknown() {
         let _guard = discovery::inject(Source::Claude, vec![found("claude-opus-6", None), found("claude-sonnet-5-5", None)]);
         let listed = names("claude");
         assert_eq!(listed.first(), Some(&"claude-sonnet-5-5"));
         assert_eq!(listed.last(), Some(&"claude-opus-6"));
         assert_eq!(listed.len(), 2);
         assert_eq!(default_model("claude"), Some("claude-sonnet-5-5"));
-        assert_eq!(efforts_for("claude", "claude-opus-6"), ["low", "medium", "high"]);
+        assert!(efforts_for("claude", "claude-opus-6").is_empty());
         assert_eq!(default_effort("claude", "claude-opus-6"), None);
         assert_eq!(display_name("claude", "claude-opus-6"), Some("Claude Opus 6"));
         assert_eq!(family("claude", "claude-opus-6"), Some("opus"));
@@ -409,21 +454,21 @@ mod discovered {
     }
 
     #[test]
-    fn a_new_deepseek_model_is_listed_after_the_seed_with_deepseek_efforts() {
+    fn a_new_deepseek_model_is_listed_without_invented_efforts_or_an_absent_seed_default() {
         let _guard = discovery::inject(Source::Api("deepseek"), vec![
             found("deepseek-v4-pro", None),
             found("deepseek-reasoner", Some("DeepSeek Reasoner")),
         ]);
-        assert_eq!(names("deepseek"), ["deepseek-flash", "deepseek-v4-pro", "deepseek-reasoner"]);
+        assert_eq!(names("deepseek"), ["deepseek-v4-pro", "deepseek-reasoner"]);
         assert_eq!(default_model("deepseek"), Some("deepseek-flash"));
-        assert_eq!(efforts_for("deepseek", "deepseek-reasoner"), ["none", "low", "high", "max"]);
-        assert_eq!(default_effort("deepseek", "deepseek-reasoner"), Some("none"));
+        assert!(efforts_for("deepseek", "deepseek-reasoner").is_empty());
+        assert_eq!(default_effort("deepseek", "deepseek-reasoner"), None);
         assert_eq!(display_name("deepseek", "deepseek-reasoner"), Some("DeepSeek Reasoner"));
-        assert_eq!(models_for("deepseek")[2].source, Source::Api("deepseek").label());
+        assert_eq!(models_for("deepseek")[1].source, Source::Api("deepseek").label());
     }
 
     #[test]
-    fn a_new_openai_api_model_is_listed_with_codex_efforts() {
+    fn a_new_openai_api_model_is_listed_without_invented_efforts() {
         let _guard = discovery::inject(Source::Api("openai-api"), vec![
             found("gpt-6.1-sol", None),
             found("gpt-7-nova", Some("GPT-7 Nova")),
@@ -432,7 +477,7 @@ mod discovered {
         assert_eq!(listed.first(), Some(&"gpt-6.1-sol"));
         assert!(listed.contains(&"gpt-7-nova"));
         assert_eq!(default_model("openai-api"), Some("gpt-6.1-sol"));
-        assert_eq!(efforts_for("openai-api", "gpt-7-nova"), ["low", "medium", "high"]);
+        assert!(efforts_for("openai-api", "gpt-7-nova").is_empty());
         assert_eq!(default_effort("openai-api", "gpt-7-nova"), None);
         assert_eq!(family("openai-api", "gpt-7-nova"), Some("nova"));
     }
@@ -461,6 +506,90 @@ mod discovered {
         let _guard = discovery::inject(Source::Codex, codex_source());
         let (a, b) = (models_for("openai"), models_for("openai"));
         assert!(std::ptr::eq(a, b));
+    }
+
+    #[test]
+    fn a_compat_registration_uses_the_common_projection_without_seed_or_selector_changes() {
+        use crate::assistant::registry::{self, compat_engine};
+        static ROW: registry::EngineInfo = compat_engine!("discovery-fixture", "Fixture API", "https://fixture.example/v1/chat/completions", "fixture-api-key", "FIXTURE_API_KEY", "FIXTURE_MODEL");
+        registry::register_for_test(&ROW);
+        let source = Source::Api("discovery-fixture");
+        let _guard = discovery::inject(source, vec![Found {
+            efforts: Some(vec!["low".into(), "high".into()]), default_effort: Some("high".into()),
+            ..found("vendor/unseeded-model", Some("New model"))
+        }]);
+        let (rows, note) = selection(ROW.id);
+        assert_eq!(rows.iter().map(|m| m.name).collect::<Vec<_>>(), ["vendor/unseeded-model"]);
+        assert_eq!((rows[0].display, rows[0].source), ("New model", source.label()));
+        assert_eq!(efforts_for(ROW.id, rows[0].name), ["low", "high"]);
+        assert_eq!(default_effort(ROW.id, rows[0].name), Some("high"));
+        assert!(note.contains("Fixture API · API de modelos · Lista de la fuente"), "{note}");
+        assert!(!note.contains("Semilla"));
+        assert_eq!(default_model(ROW.id), None);
+    }
+
+    #[test]
+    fn selector_distinguishes_stale_empty_and_a_new_connection_without_a_list() {
+        use discovery::{Issue, Snapshot};
+        let source = Source::Api("local");
+        {
+            let _guard = discovery::inject_snapshot(source, Snapshot {
+                list: Some(vec![found("old-server-model", None)].into()), issue: Some(Issue::Failed), ..Default::default()
+            });
+            let (rows, note) = selection("local");
+            assert_eq!(rows[0].name, "old-server-model");
+            assert!(note.contains("Última lista conocida · no se pudo actualizar"), "{note}");
+            assert!(!note.contains("Semilla"));
+        }
+        {
+            let _guard = discovery::inject(source, vec![]);
+            let (rows, note) = selection("local");
+            assert!(rows.is_empty());
+            assert!(note.contains("La fuente no informa de modelos disponibles"), "{note}");
+            assert!(!note.contains("Última lista conocida") && !note.contains("Semilla"));
+        }
+        {
+            let _guard = discovery::inject_snapshot(source, Snapshot { refreshing: true, ..Default::default() });
+            let (rows, note) = selection("local");
+            assert!(rows.is_empty());
+            assert!(note.contains("Consulta pendiente") && note.contains("Actualización pendiente"), "{note}");
+            assert!(!note.contains("Última lista conocida"));
+        }
+    }
+
+    #[test]
+    fn selector_labels_seed_fallback_format_failure_and_non_enumerability_explicitly() {
+        use discovery::{Issue, Snapshot};
+        let source = Source::Claude;
+        for (issue, text) in [(None, "Consulta pendiente"), (Some(Issue::Failed), "No se pudo actualizar"),
+            (Some(Issue::Unrecognized), "Formato no reconocido"), (Some(Issue::NotEnumerable), "La fuente no permite enumerar modelos")] {
+            let _guard = discovery::inject_snapshot(source, Snapshot { issue, ..Default::default() });
+            let (rows, note) = selection("claude");
+            assert_eq!(rows, seed(Catalogue::Claude));
+            assert!(note.contains("Claude Code") && note.contains(text) && note.contains("Semilla de respaldo"), "{note}");
+        }
+        let _guard = discovery::inject_snapshot(source, Snapshot {
+            list: Some(vec![found("claude-observed", None)].into()), issue: Some(Issue::Unrecognized), refreshing: true, ..Default::default()
+        });
+        let (rows, note) = selection("claude");
+        assert_eq!(rows[0].name, "claude-observed");
+        assert!(note.contains("Última lista conocida · no se pudo actualizar · formato no reconocido"), "{note}");
+        assert!(note.contains("Actualización pendiente") && !note.contains("Semilla"));
+    }
+
+    #[test]
+    fn an_explicit_non_enumerable_row_uses_its_seed_and_auto_stays_empty() {
+        use crate::assistant::registry::{self, compat_engine};
+        static ROW: registry::EngineInfo = registry::EngineInfo {
+            models: Catalogue::Claude, model_source: None,
+            ..compat_engine!("not-enumerable-fixture", "Offline fixture", "https://fixture.example/v1/chat/completions", "offline-api-key", "OFFLINE_KEY", "OFFLINE_MODEL")
+        };
+        registry::register_for_test(&ROW);
+        let (rows, note) = selection(ROW.id);
+        assert_eq!(rows, seed(Catalogue::Claude));
+        assert!(note.contains("La fuente no permite enumerar modelos") && note.contains("Semilla de respaldo"), "{note}");
+        assert!(selection("auto").0.is_empty());
+        assert!(selection("unknown-fixture").0.is_empty());
     }
 
     #[test]

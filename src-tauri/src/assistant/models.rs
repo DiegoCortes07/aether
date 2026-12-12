@@ -5,20 +5,19 @@
 //! Each model also records its reasoning efforts (lowest first) and the default one (T1; S3, S4). AGY has no such field: its effort is
 //! part of the model id, so its levels are derived from the `-low|-medium|-high|-xhigh` suffixes of its ids.
 //!
-//! The arrays below are the SEED and the fallback, not the whole truth: `models_for` merges them with what the provider's own
+//! The arrays below are the SEED and the fallback, not the whole truth: `models_for` projects what the provider's own
 //! catalogue lists now (`discovery`, read without a window, cached with a TTL and never at rest), so a model the provider adds
 //! appears without editing code. That holds for Claude, Codex and AGY, and for the direct API engines (`deepseek`, `openai-api`
 //! and the compat rows, plus the keyless `local`), whose lists come from each provider's `GET /models` (https, or loopback for
-//! `local`) and merge with their seed. The seed was last checked by hand on 2026-12-06 (docs/aether-providers.md). `verified` says
+//! `local`). The seed was last checked by hand on 2026-12-06 (docs/aether-providers.md). `verified` says
 //! the name came from a real catalogue; `source` says which (the seed's note with its date, or what discovered it). A wrong name
 //! still fails that provider's turn with the provider's own fixed error, never silently. `auto` has no models: it resolves to an
 //! engine first.
 //!
-//! The merge (`merge`): the seed's first model (the engine's default) always leads, then the other seed models the source still
-//! lists in seed order, then the source's new models in its own order. A seed model the source no longer lists is not offered but
-//! stays ACCEPTED, so a stored row keeps loading. A new model takes its efforts from the source when it says them (Codex) and
-//! otherwise the family's safe default: `low, medium, high` with no default effort for Claude, Codex and the OpenAI API, DeepSeek's
-//! `none, low, high, max` with `none` as the default, the id suffixes for AGY, none for the free-text engines.
+//! A successful list offers only source rows (in seed order first, then new rows), plus Codex's virtual `default` on a nonempty
+//! list. A successful empty response offers no rows. Unlisted seed names stay ACCEPTED, so stored rows keep loading and configured
+//! defaults do not depend on listing order. A new model gets only explicitly stated efforts; AGY's levels remain part of its ids.
+//! A fallback seed is offered only when no usable list exists, and `selection` returns its provenance/status with the same snapshot.
 //!
 //! Claude's old aliases (`sonnet`, `opus`, `fable`, T3) are not listed (the picker offers the full names), but they stay ACCEPTED: a
 //! stored row that holds one keeps loading and `/model sonnet` still works (`ALIASES`).
@@ -35,7 +34,7 @@ pub struct Model {
     pub name: &'static str,
     /// What the picker shows next to the id.
     pub display: &'static str,
-    /// Confirmed by a real catalogue (see `source`), as opposed to named only in the task that asked for it.
+    /// The name appears in a catalogue (see `source`); this does not prove access or runtime capabilities.
     pub verified: bool,
     /// Where the name comes from, with the date it was read.
     pub source: &'static str,
@@ -151,9 +150,9 @@ pub fn is_free(engine: &str) -> bool {
     catalogue(engine) == Catalogue::Free
 }
 
-/// Whether `engine` has a model to choose: a listed one or, for the free-text engine, any valid name. False for `auto` and anything unknown.
+/// Whether `engine` exposes model selection, even when its latest list is empty. False for `auto` and anything unknown.
 pub fn has_models(engine: &str) -> bool {
-    is_free(engine) || !models_for(engine).is_empty()
+    catalogue(engine) != Catalogue::None
 }
 
 /// The seed table of a catalogue.
@@ -168,54 +167,26 @@ fn seed(catalogue: Catalogue) -> &'static [Model] {
     }
 }
 
-/// The source that lists an engine's models today: the file/CLI catalogs for Claude, Codex and AGY (`anthropic-api` shares
-/// Claude's), and each direct API engine's own `GET /models` (`local` included).
-fn source_of(engine: &str) -> Option<Source> {
-    let row = registry::get(engine)?;
-    match row.models {
-        Catalogue::Claude => Some(Source::Claude),
-        Catalogue::Codex => Some(Source::Codex),
-        Catalogue::Agy => Some(Source::Agy),
-        Catalogue::OpenAiApi => Some(Source::Api("openai-api")),
-        Catalogue::Deepseek => Some(Source::Api("deepseek")),
-        // `opencode` is a CLI row, not a direct API: its list comes from `opencode models`, never `api::fetch_engine`.
-        Catalogue::Free if row.id == "opencode" => Some(Source::OpenCode),
-        Catalogue::Free => Some(Source::Api(row.id)),
-        Catalogue::None => None,
-    }
-}
-
-/// The efforts and default a model new to the seed gets when its source says none: Claude, Codex and the OpenAI API
-/// `low, medium, high` (and no default, so no `--effort` is passed); DeepSeek its own levels with thinking off; AGY and the
-/// free-text engines none.
-fn safe_efforts(catalogue: Catalogue) -> (&'static [&'static str], Option<&'static str>) {
-    match catalogue {
-        Catalogue::Claude | Catalogue::Codex | Catalogue::OpenAiApi => (LOW_TO_HIGH, None),
-        Catalogue::Deepseek => (DEEPSEEK_EFFORTS, Some("none")),
-        _ => (&[], None),
-    }
-}
-
 /// The efforts and default a source states for a model, if it states any.
 fn stated(f: &Found) -> Option<(&'static [&'static str], Option<&'static str>)> {
     let levels: Vec<&str> = f.efforts.as_ref()?.iter().map(String::as_str).collect();
     Some((discovery::intern_list(&levels), f.default_effort.as_deref().map(discovery::intern)))
 }
 
-/// `seed` merged with what the source lists (see the module doc). Pure: the caller owns caching.
-fn merge(seed: &'static [Model], listed: &[Found], label: &'static str, safe: &'static [&'static str], safe_default: Option<&'static str>) -> Vec<Model> {
+/// Only source-listed seed rows and new rows, with the optional virtual Codex default. Pure: the caller owns caching.
+fn merge(seed: &'static [Model], listed: &[Found], label: &'static str, codex_default: bool) -> Vec<Model> {
     let mut out: Vec<Model> = Vec::with_capacity(seed.len() + listed.len());
     for (i, m) in seed.iter().enumerate() {
         let found = listed.iter().find(|f| f.id == m.name);
-        if i != 0 && found.is_none() {
+        if found.is_none() && !(codex_default && i == 0) {
             continue;
         }
         let (efforts, default_effort) = found.and_then(stated).unwrap_or((m.efforts, m.default_effort));
         let display = found.and_then(|f| f.display.as_deref()).map_or(m.display, discovery::intern);
-        out.push(Model { name: m.name, display, verified: m.verified, source: m.source, efforts, default_effort });
+        out.push(Model { name: m.name, display, verified: m.verified, source: label, efforts, default_effort });
     }
     for f in listed.iter().filter(|f| !seed.iter().any(|m| m.name == f.id)) {
-        let (efforts, default_effort) = stated(f).unwrap_or((safe, safe_default));
+        let (efforts, default_effort) = stated(f).unwrap_or((&[], None));
         let display = f.display.clone().unwrap_or_else(|| discovery::display_from_id(&f.id));
         out.push(Model { name: discovery::intern(&f.id), display: discovery::intern(&display), verified: true, source: label, efforts, default_effort });
     }
@@ -228,29 +199,73 @@ fn merge(seed: &'static [Model], listed: &[Found], label: &'static str, safe: &'
 type Built = Vec<(Arc<[Found]>, &'static [Model])>;
 const KEPT_PER_CATALOGUE: usize = 32;
 
-fn listed(engine: &str) -> &'static [Model] {
-    let catalogue = catalogue(engine);
+fn listed(catalogue: Catalogue, source: Option<Source>, snapshot: &discovery::Snapshot) -> &'static [Model] {
     let seed = seed(catalogue);
-    let Some(source) = source_of(engine) else { return seed };
-    let Some(found) = discovery::current(source) else { return seed };
-    static BUILT: OnceLock<Mutex<HashMap<Source, Built>>> = OnceLock::new();
+    let Some(source) = source else { return seed };
+    let Some(found) = snapshot.list.as_ref() else { return seed };
+    if found.is_empty() { return &[]; }
+    static BUILT: OnceLock<Mutex<HashMap<(Source, Catalogue), Built>>> = OnceLock::new();
     let mut built = BUILT.get_or_init(Default::default).lock().unwrap();
-    let entries = built.entry(source).or_default();
-    if let Some((_, table)) = entries.iter().find(|(f, _)| Arc::ptr_eq(f, &found)) {
+    let entries = built.entry((source, catalogue)).or_default();
+    if let Some((_, table)) = entries.iter().find(|(f, _)| Arc::ptr_eq(f, found)) {
         return table;
     }
-    let (safe, safe_default) = safe_efforts(catalogue);
-    let table: &'static [Model] = Box::leak(merge(seed, &found, source.label(), safe, safe_default).into_boxed_slice());
+    let table: &'static [Model] = Box::leak(merge(seed, found, source.label(), catalogue == Catalogue::Codex).into_boxed_slice());
     if entries.len() >= KEPT_PER_CATALOGUE {
         entries.remove(0);
     }
-    entries.push((found, table));
+    entries.push((found.clone(), table));
     table
 }
 
-/// The models of `engine` as the picker lists them, the default first. Empty for `auto` and for anything unknown.
+/// The rows and provenance/status of one observation. The seed never fills gaps in a successful list.
+pub(crate) fn selection(engine: &str) -> (&'static [Model], String) {
+    let (rows, note, _) = selection_state(engine);
+    (rows, note)
+}
+
+/// The picker can replace a pending snapshot once its background query completes.
+pub(crate) fn selection_state(engine: &str) -> (&'static [Model], String, bool) {
+    let catalogue = catalogue(engine);
+    let source = registry::get(engine).and_then(|row| row.model_source);
+    let snapshot = source.map_or_else(
+        || discovery::Snapshot { issue: Some(discovery::Issue::NotEnumerable), ..Default::default() },
+        discovery::snapshot,
+    );
+    (listed(catalogue, source, &snapshot), catalog_note(source, &snapshot, !seed(catalogue).is_empty()), snapshot.refreshing)
+}
+
+/// Shared presentation for assistant and launch catalogues. The note never exposes connection URLs or credentials.
+pub(crate) fn catalog_note(source: Option<Source>, snapshot: &discovery::Snapshot, has_seed: bool) -> String {
+    use discovery::Issue;
+    let provenance = match source {
+        Some(Source::Codex) => "Codex CLI · models_cache.json".to_owned(),
+        Some(Source::Claude) => "Claude Code · catálogo local".to_owned(),
+        Some(Source::Agy) => "AGY · agy models".to_owned(),
+        Some(Source::GentleShell) => "Gentle Shell · listado de modelos".to_owned(),
+        Some(Source::OpenCode) => "OpenCode · opencode models".to_owned(),
+        Some(Source::Api(id)) => format!("{} · API de modelos", registry::get(id).map_or(id, |row| row.label)),
+        None => "Sin fuente enumerable".to_owned(),
+    };
+    let state = match snapshot.issue {
+        Some(Issue::NotEnumerable) => "La fuente no permite enumerar modelos",
+        Some(Issue::Unrecognized) if snapshot.list.is_some() => "Última lista conocida · no se pudo actualizar · formato no reconocido",
+        Some(Issue::Failed) if snapshot.list.is_some() => "Última lista conocida · no se pudo actualizar",
+        Some(Issue::Unrecognized) => "Formato no reconocido",
+        Some(Issue::Failed) => "No se pudo actualizar",
+        None if snapshot.list.as_ref().is_some_and(|list| list.is_empty()) => "La fuente no informa de modelos disponibles",
+        None if snapshot.list.is_some() => "Lista de la fuente",
+        None => "Consulta pendiente",
+    };
+    let mut note = format!("{provenance} · {state}");
+    if snapshot.list.is_none() && has_seed { note.push_str(" · Semilla de respaldo"); }
+    if snapshot.refreshing && (snapshot.list.is_some() || snapshot.issue.is_some()) { note.push_str(" · Actualización pendiente"); }
+    note
+}
+
+/// The models of `engine` as the picker lists them. Empty for `auto`, unknown engines and successful empty observations.
 pub fn models_for(engine: &str) -> &'static [Model] {
-    listed(engine)
+    selection(engine).0
 }
 
 /// Every model `engine` accepts: the listed ones, then the seed ones the source no longer lists (kept so stored rows still load).
@@ -259,7 +274,7 @@ fn known(engine: &str) -> impl Iterator<Item = &'static Model> {
     listed.iter().chain(seed(catalogue(engine)).iter().filter(move |s| !listed.iter().any(|m| m.name == s.name)))
 }
 
-/// Just the listed names, default first.
+/// Only currently listed names, in picker order.
 pub fn names(engine: &str) -> Vec<&'static str> {
     models_for(engine).iter().map(|m| m.name).collect()
 }
@@ -268,7 +283,7 @@ pub fn names(engine: &str) -> Vec<&'static str> {
 pub fn default_model(engine: &str) -> Option<&'static str> {
     // A free-text engine (`local`, the compat rows) has no model AETHER picks for it: discovery only fills the picker.
     if is_free(engine) { return None; }
-    models_for(engine).first().map(|m| m.name)
+    seed(catalogue(engine)).first().map(|m| m.name)
 }
 
 /// The display name of a LISTED model (an alias has none).

@@ -213,3 +213,19 @@ fn a_keyed_compat_engine_is_addressed_by_its_row_for_keys_models_and_configurati
     let no_key = engine.configure(|name| (name == "AETHER_TESTCOMPAT_MODEL").then(|| "m".to_owned())).unwrap();
     assert_eq!(no_key.readiness(), Err("Sin API key de TestCloud. Usa /key testcompat o /setup.".to_owned()));
 }
+
+#[test]
+fn each_connection_declares_its_discovery_source_independently_of_its_seed() {
+    use crate::assistant::{discovery::Source, registry};
+    for (id, source) in [("auto", None), ("claude", Some(Source::Claude)), ("openai", Some(Source::Codex)),
+        ("agy", Some(Source::Agy)), ("opencode", Some(Source::OpenCode)),
+        ("anthropic-api", Some(Source::Api("anthropic-api"))), ("openai-api", Some(Source::Api("openai-api"))),
+        ("deepseek", Some(Source::Api("deepseek")))] {
+        assert_eq!(registry::get(id).unwrap().model_source, source, "{id}");
+    }
+    for row in registry::ENGINES.iter().filter(|row| row.compat.is_some()) {
+        assert_eq!(row.model_source, Some(Source::Api(row.id)), "{}", row.id);
+    }
+    assert_eq!(registry::get("claude").unwrap().models, registry::get("anthropic-api").unwrap().models);
+    assert_ne!(registry::get("claude").unwrap().model_source, registry::get("anthropic-api").unwrap().model_source);
+}
