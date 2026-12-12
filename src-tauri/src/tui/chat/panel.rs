@@ -2005,6 +2005,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         }
         if let Some(turn) = &mut self.turn { turn.voice = voice; }
         let shown = if voice { format!("{VOICE_MARK}{text}") } else { text.to_owned() };
+        self.log.launch_echo = None;
         self.log.push(Entry::User(super::Sent::at(&shown, crate::collector::now_ms())));
         self.rendered.take();
         let mut notes = refused;
@@ -2307,6 +2308,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         }
         changed |= self.sync_launch_approval();
         changed |= self.observe_watch();
+        changed |= self.log.refresh_mission_age(crate::collector::now_ms());
         // A `!` line that ended (S14): its output, like a command's, at the bottom.
         changed |= self.poll_shell();
         if changed {
@@ -2377,6 +2379,14 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                         continue;
                     }
                     Ok(PanelEvent::Console(aether::ConsoleMessage::Event(e))) => (e.event, Some(e.emitted_at), e.argument, e.duration_ms),
+                    Ok(PanelEvent::Console(aether::ConsoleMessage::LaunchEcho { id, text })) => {
+                        self.log.expect_launch_echo(&id, text);
+                        continue;
+                    }
+                    Ok(PanelEvent::Console(aether::ConsoleMessage::MissionCard { card, launch })) => {
+                        changed |= self.log.apply_mission_card(card, launch);
+                        continue;
+                    }
                     Ok(PanelEvent::Console(aether::ConsoleMessage::Merge(update))) => {
                         self.merges.update(update);
                         header = true;

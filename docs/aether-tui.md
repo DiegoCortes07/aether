@@ -4353,3 +4353,15 @@ its parent's session (`actor_id`): the radar lists it as a child row `<session>/
 and its events no longer move its parent's state or model. A Codex sub-agent whose parent was only seen at startup announces
 that parent first, so it is listed under it. A native `agy` terminal is tied to the conversation whose first request it
 started (`console_link`), so one AGY run is one session.
+
+## Live mission card (ideas-visuales-chat)
+
+A launch occupies one place in the conversation. The name, program, model and effort stay together; «elegido»
+is the requested setting, not proof of what ran. On narrow terminals the details move below the name.
+The dot, not colour alone, marks the observed phase. A running check can show «verificando»; idle by
+itself never proves «lista». A failed or interrupted watch leaves its warning on the card.
+
+The footer counts observed child agents and commits when known. «sin datos» is not zero. Age is time since
+launch. The local console updates the same mission ID without adding a message per refresh. Only an exact
+redundant success notice is folded into that card; warnings, independent answers and approvals stay visible.
+This does not rewrite stored turns or the reports sent to non-terminal clients.

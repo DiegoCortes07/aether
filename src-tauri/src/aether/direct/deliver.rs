@@ -30,6 +30,7 @@ impl Track {
     }
 
     pub fn set(&self, phase: Phase) { *self.phase.lock().unwrap() = phase; }
+    pub fn phase(&self) -> Phase { *self.phase.lock().unwrap() }
     pub fn sent(&self) -> bool { *self.phase.lock().unwrap() == Phase::Sent }
 
     /// Identity alone is for exit reporting, never permission to write.

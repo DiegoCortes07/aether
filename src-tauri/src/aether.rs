@@ -66,6 +66,7 @@ pub mod quota;
 pub mod workspace;
 pub mod world;
 pub(crate) mod agents;
+pub(crate) mod mission_card;
 mod mission_question;
 pub(crate) mod conversation;
 pub(crate) mod direct;
@@ -226,6 +227,8 @@ pub type EventSink = Arc<dyn Fn(&AetherEvent) + Send + Sync>;
 pub(crate) enum ConsoleMessage {
     Merge(merge_activity::Update),
     Event(ConsoleEvent),
+    MissionCard { card: mission_card::MissionCard, launch: bool },
+    LaunchEcho { id: String, text: String },
     Diff(String),
     Check { header: String, body: String, truncated: bool },
 }
@@ -2561,7 +2564,14 @@ impl Aether {
                     } else if matches!(op, Op::Run(_) | Op::LiveTest(_)) {
                         msg
                     } else {
-                        format!("Hecho. {msg}")
+                        let text = format!("Hecho. {msg}");
+                        if let Op::Dispatch(m) = &op {
+                            // Only the ordinary, task-bearing success is already covered by the card.
+                            if !m.task.is_empty() && !m.plan.is_folder() && !msg.contains(crate::assistant::actions::launch::WITHOUT_SHARED_CARGO) {
+                                self.emit_console_block(|| ConsoleMessage::LaunchEcho { id: m.id.clone(), text: text.clone() });
+                            }
+                        }
+                        text
                     }
                 }
                 Err(why) => {
