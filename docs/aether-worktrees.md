@@ -647,11 +647,40 @@ Desde el chat de AETHER (TUI `aether-tui`) se exponen las mismas operaciones sob
 cualquier proyecto permitido (bajo una raíz de trabajo o visto en sesiones), invocando
 `aether-worktrees` directamente como biblioteca Rust:
 
+### Verificación conjunta en el chat
+
+Con estrategia `merge` y al menos dos ramas **por integrar**, AETHER prepara los
+commits en un worktree temporal junto al destino. La vista previa indica
+`combinedVerification: true`. Tras la autorización, comprueba cada rama y ejecuta
+**una vez** todos los pasos del nivel solicitado sobre el resultado conjunto.
+El nivel predeterminado sigue siendo `full`: no se sustituye por `quick` ni se
+reutiliza una prueba hecha sobre otro commit. El contador de la tarjeta indica
+ramas en preparación, no pruebas aprobadas.
+
+- **Si pasa:** vuelve a comprobar las ramas y la base, avanza el destino al
+  commit verificado y aplica la política de limpieza. `rebuild` sigue siendo
+  independiente y posterior. Con `keep` conserva las ramas originales sin modificarlas.
+- **Si hay conflictos o falla la verificación:** no aplica ninguna rama del lote ni
+  recompila. El informe identifica el conflicto o el paso fallido del conjunto.
+  Un conflicto entre dos ramas puede no existir frente a la base por separado.
+- **Al resolver:** «Agente pendiente» significa que aún no se ha seleccionado uno.
+  La confirmación y la tarjeta de resolución muestran el agente elegido para
+  esa misión. Una recomendación no lo selecciona y abrir la tarjeta con **←**
+  desde el chat vacío no autoriza su ejecución.
+
+El worktree parte de los archivos versionados: no copia dependencias locales
+ignoradas. Si no puede ejecutar los pasos del proyecto, la integración se detiene.
+La integración diferida utiliza la misma verificación y conserva sus propias
+condiciones de autorización. Para una sola rama, `rebase`, `verify: none` explícito
+y la CLI `integrate --apply` se conserva el flujo anterior.
+
+### Herramientas disponibles
+
 | Herramienta | Tipo | Qué hace |
 |---|---|---|
 | `worktrees_status` | Solo lectura | Lista worktrees y ramas clasificadas frente a la base (`merged`, `ahead`, `diverged`, cambios sin commitear, notas). |
 | `worktrees_integrate_plan` | Solo lectura (`dry-run`) | Calcula el plan de integración/limpieza y, con `rebuild: true`, previsualiza los pasos de `build`, sin modificar git. |
-| `worktrees_integrate_apply` | Mutante (siempre con confirmación de Radar) | Ejecuta el plan aprobado y, si `rebuild: true` y la integración se completó sin detenerse, ejecuta `build` sobre el worktree base. Nunca hace push ni descarta cambios sin commitear; ante conflictos detiene, deja la base intacta y omite la recompilación. Tras el «sí» corre en segundo plano y el chat sigue libre; el resultado llega al chat al terminar (`docs/assistant.md`, «Operaciones largas en segundo plano»). Si se detiene, cada rama posterior dice que no se intentó porque la integración se detuvo en la rama que falló, y una verificación fallida nombra los tests que fallaron (o su última salida). |
+| `worktrees_integrate_apply` | Mutante (siempre con confirmación de Radar) | Ejecuta el plan aprobado en segundo plano. Si se completó y `rebuild: true`, ejecuta `build` sobre la base. No hace push ni descarta cambios sin commitear. El informe distingue ramas integradas y pendientes, y nombra las pruebas fallidas o su última salida. |
 | `resolve_worktree_conflicts` | Mutante (siempre con confirmación de Radar) | Verifica en memoria que existen conflictos reales (`git merge-tree`) entre una rama y la base; tras confirmación crea un worktree aislado (`aether/resolve-<slug>-<id>`) partiendo de la rama, deja los marcadores de conflicto solo ahí y lanza un agente aislado con handoff para resolverlos y verificar sin tocar la base ni la rama original. |
 
 ## Códigos de salida

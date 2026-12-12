@@ -59,6 +59,15 @@ pub(in crate::aether) struct IntegrateOp {
     pub skipped: usize,
     pub verify_steps: Vec<String>,
     pub build_steps: Vec<String>,
+    // Keep the approved candidate inputs, not a verification result. A fresh plan
+    // must still match when the background job starts, including for "only".
+    approved_batch: Option<(String, Box<integrate::Plan>)>,
+}
+
+fn batch_inputs(plan: &integrate::Plan) -> Result<Option<(String, Box<integrate::Plan>)>, String> {
+    if !plan.verifies_batch() { return Ok(None); }
+    let base = git::stdout_of(&plan.checkout, &["rev-parse", &format!("refs/heads/{}", plan.base.branch)])?;
+    Ok(Some((base, Box::new(plan.clone()))))
 }
 
 impl IntegrateOp {
@@ -88,6 +97,9 @@ impl IntegrateOp {
         };
         let verify_text = if self.request.verify == integrate::VerifyChoice::None {
             "sin verificación previa".into()
+        } else if self.approved_batch.is_some() {
+            format!("verificación conjunta {} una sola vez antes de actualizar la base ({})",
+                self.request.verify.token(), self.verify_steps.join(" && "))
         } else if self.verify_steps.is_empty() {
             format!("verificación {}", self.request.verify.token())
         } else {
@@ -299,7 +311,7 @@ fn verification_why(r: &integrate::EntryResult) -> String {
 
 /// One entry of an integration report. `stopped_at` is the branch the run stopped at, which every entry after it names
 /// as the reason it was not attempted (S2b).
-fn format_entry_result(base_branch: &str, r: &integrate::EntryResult, stopped_at: Option<&str>) -> String {
+fn format_entry_result(base_branch: &str, r: &integrate::EntryResult, stopped_at: Option<&str>, batch: Option<&str>) -> String {
     let name = r.entry.branch.as_deref().unwrap_or("(detached)");
     let cleanup = match &r.cleanup {
         integrate::Cleanup::DoneWithNote(n)
@@ -318,17 +330,21 @@ fn format_entry_result(base_branch: &str, r: &integrate::EntryResult, stopped_at
             } else {
                 r.conflicted_files.iter().map(|f| redact(f)).collect::<Vec<_>>().join(", ")
             };
-            format!(
-                "{name}: conflicto en [{files}] ({}); la rama base {base_branch} quedó intacta (puedes resolverlo en un worktree aislado con resolve_worktree_conflicts)",
-                redact(&r.detail)
-            )
+            // A conflict between sources will not reproduce against the unchanged base alone.
+            let next = match batch {
+                Some(branches) => format!("revisa el cruce de las ramas del lote [{branches}]"),
+                None => "puedes resolverlo en un worktree aislado con resolve_worktree_conflicts".to_owned(),
+            };
+            format!("{name}: conflicto en [{files}] ({}); la rama base {base_branch} quedó intacta; {next}", redact(&r.detail))
         }
         integrate::Outcome::VerificationFailed => format!(
-            "{name}: verificación falló ({}{}); la rama base {base_branch} quedó intacta",
+            "{}: verificación falló ({}{}); la rama base {base_branch} quedó intacta",
+            batch.map_or_else(|| name.to_owned(), |branches| format!("lote [{branches}]")),
             redact(&r.detail),
             verification_why(r)
         ),
         integrate::Outcome::Failed => format!("{name}: falló ({})", redact(&r.detail)),
+        integrate::Outcome::NotAttempted if batch.is_some() => format!("{name}: sin aplicar ({})", redact(&r.detail)),
         integrate::Outcome::NotAttempted if r.detail.trim().is_empty() => match stopped_at {
             Some(at) => format!("{name}: no intentada (la integración se detuvo antes, en {}; esta rama no se tocó)", redact(at)),
             None => format!("{name}: no intentada (la integración se detuvo antes de llegar a esta rama; no se tocó)"),
@@ -342,8 +358,7 @@ pub(in crate::aether) fn run_integrate(op: &IntegrateOp) -> Result<String, Strin
     run_integrate_with(op, &mut |_| {}, None)
 }
 
-/// `run_integrate`, telling `step` where it is in the user's words (chat-libre-segundo-plano S1): the branch being updated
-/// and verified, the verification step running, the waits for the machine's build slot and the rebuild.
+/// Report branch preparation separately from the per-branch or joint gate, build waits and rebuild.
 pub(in crate::aether) fn run_integrate_with(op: &IntegrateOp, step: &mut dyn FnMut(&str), feed: Option<&Feed>) -> Result<String, String> {
     let show = |title: &str, detail: &str| {
         if let Some(feed) = feed { feed.send(title, detail, Phase::Running); }
@@ -361,46 +376,67 @@ pub(in crate::aether) fn run_integrate_with(op: &IntegrateOp, step: &mut dyn FnM
         ));
     }
 
+    if batch_inputs(&plan)? != op.approved_batch {
+        return Err("el lote cambió desde la confirmación; vuelve a pedir la integración para revisar el nuevo plan".into());
+    }
+    let batch = plan.verifies_batch().then(|| op.to_integrate.join(", "));
     let mut branch = String::new();
     let total = plan.entries.iter().filter(|e| e.action == integrate::Action::Integrate).count();
     let mut index = 0;
     let mut stage = format!("Integración → {}", plan.base.branch);
-    let report = integrate::apply(&plan, &mut |progress| match progress {
+    let report = integrate::apply_batch(&plan, &mut |progress| match progress {
         integrate::Progress::EntryStarted(entry) => {
             branch = entry.branch.clone().unwrap_or_else(|| "(detached)".into());
             index += 1;
             stage = format!("Integración → {} · {index}/{total}", plan.base.branch);
             show(&stage, &format!("Preparando {branch}"));
-            step(&format!("actualizando y verificando {branch}"));
-        }
-        integrate::Progress::Verification(event) => verification_step(&branch, &event, &mut |s| {
-            step(s);
-            if let verify::Event::Waiting { waited, .. } = &event {
-                show(&stage, &format!("Esperando turno de compilación · {} s · {branch}", waited.as_secs()));
+            if batch.is_some() {
+                step(&format!("preparando {branch} en el lote ({index}/{total})"));
             } else {
-                show(&stage, &format!("Verificación · {s}"));
+                step(&format!("actualizando y verificando {branch}"));
             }
-        }),
+        }
+        integrate::Progress::Verification(event) => {
+            let scope = if batch.is_some() { plan.verify.token() } else { &branch };
+            verification_step(scope, &event, &mut |s| {
+                if batch.is_some() {
+                    let current = format!("Verificación conjunta · {s}");
+                    step(&current);
+                    show(&stage, &current);
+                } else {
+                    step(s);
+                    if let verify::Event::Waiting { waited, .. } = &event {
+                        show(&stage, &format!("Esperando turno de compilación · {} s · {branch}", waited.as_secs()));
+                    } else {
+                        show(&stage, &format!("Verificación · {s}"));
+                    }
+                }
+            });
+        }
         integrate::Progress::EntryFinished(result) => {
             if !matches!(result.outcome, integrate::Outcome::Skipped | integrate::Outcome::NotAttempted) {
-                show(&stage, &format_entry_result(&plan.base.branch, result, None));
+                show(&stage, &format_entry_result(&plan.base.branch, result, None, batch.as_deref()));
             }
-            step(&format!("{}: {}", result.entry.branch.as_deref().unwrap_or("(detached)"), result.outcome.token()));
+            let subject = match (result.outcome, batch.as_deref()) {
+                (integrate::Outcome::VerificationFailed, Some(_)) => "lote",
+                _ => result.entry.branch.as_deref().unwrap_or("(detached)"),
+            };
+            step(&format!("{subject}: {}", result.outcome.token()));
         }
     });
     if !report.refused.is_empty() {
         return Err(format!("integración rechazada: {}", report.refused.join("; ")));
     }
 
-    let stopped_at = report
+    let stopped = report
         .results
         .iter()
-        .find(|r| matches!(r.outcome, integrate::Outcome::Conflict | integrate::Outcome::VerificationFailed | integrate::Outcome::Failed))
-        .map(|r| r.entry.branch.as_deref().unwrap_or("(detached)"));
+        .find(|r| matches!(r.outcome, integrate::Outcome::Conflict | integrate::Outcome::VerificationFailed | integrate::Outcome::Failed));
+    let stopped_at = stopped.and_then(|r| r.entry.branch.as_deref());
     let mut lines: Vec<String> = report
         .results
         .iter()
-        .map(|r| format_entry_result(&plan.base.branch, r, stopped_at))
+        .map(|r| format_entry_result(&plan.base.branch, r, stopped_at, batch.as_deref()))
         .collect();
     if lines.is_empty() {
         lines.push("sin ramas pendientes de integrar ni limpiar".into());
@@ -413,11 +449,14 @@ pub(in crate::aether) fn run_integrate_with(op: &IntegrateOp, step: &mut dyn FnM
         } else {
             ""
         };
-        return Err(format!(
-            "Integración detenida en {} (base {}): {body}.{skipped_build}",
-            redact(&plan.checkout.to_string_lossy()),
-            plan.base.branch
-        ));
+        let reason = match stopped.map(|r| r.outcome) {
+            Some(integrate::Outcome::Conflict) => " · Agente pendiente · Conflicto",
+            Some(integrate::Outcome::VerificationFailed) if batch.is_some() => " · Falló la verificación conjunta",
+            _ => return Err(format!("Integración detenida en {} (base {}): {body}.{skipped_build}",
+                redact(&plan.checkout.to_string_lossy()), plan.base.branch)),
+        };
+        return Err(format!("Integración detenida en {}{reason}: {body}.{skipped_build} Repositorio: {}",
+            plan.base.branch, redact(&plan.checkout.to_string_lossy())));
     }
 
     if !op.rebuild {
@@ -602,6 +641,9 @@ impl Aether {
             "entries": entries,
             "note": UNTRUSTED_NOTE,
         });
+        if plan.verifies_batch() {
+            value["combinedVerification"] = json!(true);
+        }
         if rebuild {
             value["buildPlan"] = match build_plan.as_ref() {
                 Some(bp) => verify_plan_json(bp),
@@ -765,16 +807,17 @@ impl Aether {
 
     pub(in crate::aether) fn run_resolve_conflicts(&self, op: &ResolveConflictsOp) -> Result<String, String> {
         let feed = self.merge_feed(&op.repo);
-        feed.send("Resolución", &format!("Preparando worktree aislado · {} → {}", op.branch, op.base), Phase::Running);
-        let result = self.launch_resolution(op, &feed);
+        let title = format!("Resolución · {}", op.agent());
+        feed.send(&title, &format!("Preparando worktree aislado · {} → {}", op.branch, op.base), Phase::Running);
+        let result = self.launch_resolution(op, &feed, &title);
         match &result {
-            Ok(_) => feed.send("Resolución", &format!("{} · misión {} en curso", op.branch, op.mission.plan.slug), Phase::Watching(op.mission.id.clone())),
-            Err(_) => feed.finish(&result),
+            Ok(_) => feed.send(&title, &format!("{} · misión {} en curso", op.branch, op.mission.plan.slug), Phase::Watching(op.mission.id.clone())),
+            Err(why) => feed.send(&title, why, Phase::Failed),
         }
         result
     }
 
-    fn launch_resolution(&self, op: &ResolveConflictsOp, feed: &Feed) -> Result<String, String> {
+    fn launch_resolution(&self, op: &ResolveConflictsOp, feed: &Feed, title: &str) -> Result<String, String> {
         dispatch_worktree::create(&*self.runner, &op.mission.plan)?;
         let wt = &op.mission.plan.path;
         let base_ref = format!("refs/heads/{}", op.base);
@@ -822,7 +865,7 @@ impl Aether {
         // Write a structured HandoffBrief when a handoff store is configured; always keep concise task fallback.
         let mut mission = op.mission.clone();
         let files_joined = live_conflicts.join(", ");
-        feed.send("Resolución", &format!("{} en conflicto · {files_joined}", live_conflicts.len()), Phase::Running);
+        feed.send(title, &format!("{} en conflicto · {files_joined}", live_conflicts.len()), Phase::Running);
         let brief = conflict_handoff_brief(&op.branch, &op.base, &mission.plan.branch, &live_conflicts);
         let mut written_handoff: Option<PathBuf> = None;
         if let Some(store) = self.handoff_store.lock().unwrap().clone() {
@@ -876,6 +919,12 @@ pub(in crate::aether) struct ResolveConflictsOp {
 }
 
 impl ResolveConflictsOp {
+    // The confirmed mission is what will launch. A recommendation is not a selection.
+    fn agent(&self) -> String {
+        let label = self.mission.label.trim();
+        clean(if label.is_empty() { &self.mission.program } else { label }, 40)
+    }
+
     pub(in crate::aether) fn target(&self) -> String {
         format!("{} | {} <- {} | {}", self.repo.to_string_lossy(), self.branch, self.base, self.mission.program)
     }
@@ -888,13 +937,13 @@ impl ResolveConflictsOp {
             String::new()
         };
         format!(
-            "crear el worktree aislado {} (rama {}, partiendo de «{}»), ejecutar `git merge {}` solo ahí para exponer los conflictos en [{files}{more}] y lanzar {}{} para resolverlos y verificar. La rama base «{}» y tu rama/worktree original no se tocan; nunca haré push ni descartaré trabajo sin commitear.",
+            "Agente elegido: {}{}. Crear el worktree aislado {} (rama {}, partiendo de «{}»), ejecutar `git merge {}` solo ahí para exponer los conflictos en [{files}{more}] y lanzar el agente para resolverlos y verificar. La rama base «{}» y tu rama/worktree original no se tocan; nunca haré push ni descartaré trabajo sin commitear.",
+            self.agent(),
+            launch::describe(&self.mission.launch),
             clean(&redact(&self.mission.plan.path.to_string_lossy()), 160),
             self.mission.plan.branch,
             clean(&self.branch, 80),
             clean(&self.base, 80),
-            clean(&self.mission.label, 40),
-            launch::describe(&self.mission.launch),
             clean(&self.base, 80),
         )
     }
@@ -903,7 +952,7 @@ impl ResolveConflictsOp {
         vec![
             ConfirmPart::action(self.summary()),
             ConfirmPart::prompt(
-                format!("Tarea para {}", clean(&self.mission.label, 40)),
+                format!("Tarea para {}", self.agent()),
                 clean(&self.mission.task, crate::aether::FIRST_TASK_CHARS),
             ),
         ]
@@ -993,6 +1042,7 @@ pub(in crate::aether) fn prepare_integrate_op(
         skipped,
         verify_steps,
         build_steps,
+        approved_batch: batch_inputs(plan)?,
     };
     Ok((op, danger))
 }
@@ -1257,6 +1307,7 @@ pub(in crate::aether) mod tests {
             base: "main".into(),
             strategy: config::Strategy::Merge,
             to_integrate: vec!["feat/slow".into()],
+            approved_batch: None,
             to_cleanup: vec![],
             skipped: 0,
             verify_steps: vec![],
@@ -1469,6 +1520,7 @@ pub(in crate::aether) mod tests {
             base: "main".into(),
             strategy: config::Strategy::Merge,
             to_integrate: vec!["feat/a".into()],
+            approved_batch: None,
             to_cleanup: vec![],
             skipped: 0,
             verify_steps: vec![],
@@ -1496,6 +1548,85 @@ pub(in crate::aether) mod tests {
     /// verification. The branch that stopped the run says what its verification printed, and every branch after it says
     /// it was not attempted because the run stopped at that branch.
     #[test]
+    fn merge_batch_in_chat_checks_both_branches_once_and_shows_the_gate() {
+        use crate::aether::ConsoleMessage;
+        let repo = temp_repo();
+        write_project_config(&repo.repo, json!([{ "run": ["git", "ls-files", "--error-unmatch", "web.txt", "voice.txt"] }]), json!([]));
+        for name in ["web", "voice"] {
+            let wt = add_worktree(&repo, &format!("wt-{name}"), name);
+            commit_file(&wt, &format!("{name}.txt"), name);
+        }
+        let before = git_head(&repo.repo);
+        let args = json!({ "folder": repo.repo.to_string_lossy(), "keep": true });
+        let call = one_call("worktrees_integrate_apply", args.clone());
+        let h = harness(&[&call], &repo.root);
+        let preview = Call { tool: "worktrees_integrate_plan".into(), args };
+        let ToolOutcome::Result(raw) = h.aether.run_tool(&preview, 32_000) else { panic!("expected dry run"); };
+        assert_eq!(serde_json::from_str::<Value>(&raw).unwrap()["combinedVerification"], true);
+        let question = h.aether.say("integra ambas").unwrap().reply;
+        assert_eq!(git_head(&repo.repo), before);
+        let rx = h.aether.console_events();
+        assert!(h.aether.say("sí").unwrap().reply.contains("en segundo plano"));
+        let mut updates = Vec::new();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        let answer = loop {
+            match rx.try_recv() {
+                Ok(ConsoleMessage::Merge(u)) => updates.push((u.title, u.detail)),
+                Ok(ConsoleMessage::Event(e)) => if let AetherEvent::IntegratorResult { text } = e.event { break text; },
+                _ => std::thread::sleep(std::time::Duration::from_millis(10)),
+            }
+            assert!(std::time::Instant::now() < until, "missing batch outcome");
+        };
+        assert!(answer.contains("Integración completada"), "{answer}");
+        assert!(question.contains("verificación conjunta full") && question.contains("una sola vez"), "{question}");
+        for name in ["web", "voice"] {
+            assert_eq!(std::fs::read_to_string(repo.repo.join(format!("{name}.txt"))).unwrap(), name);
+            assert!(updates.iter().any(|(t, d)| t.contains("→ main") && d == &format!("Preparando {name}")), "{updates:?}");
+        }
+        let checks: Vec<_> = updates.iter().filter(|(_, d)| d.contains("paso 1/1")).collect();
+        assert_eq!(checks.len(), 1, "{updates:?}");
+        assert!(checks[0].0.contains("2/2") && checks[0].1.contains("Verificación conjunta · full"), "{updates:?}");
+    }
+
+    #[test]
+    fn merge_batch_rejects_a_changed_selection_after_confirmation() {
+        let repo = temp_repo();
+        write_project_config(&repo.repo, json!([{ "run": ["git", "rev-parse", "HEAD"] }]), json!([]));
+        let first = add_worktree(&repo, "wt-one", "one");
+        commit_file(&first, "one.txt", "one");
+        let second = add_worktree(&repo, "wt-two", "two");
+        commit_file(&second, "two.txt", "two");
+        let before = git_head(&repo.repo);
+        let call = one_call("worktrees_integrate_apply", json!({ "folder": repo.repo.to_string_lossy() }));
+        let h = harness(&[&call], &repo.root);
+        h.aether.say("integra").unwrap();
+        commit_file(&second, "later.txt", "after approval prompt");
+        let answer = integration_outcome(&h);
+        assert!(answer.contains("cambió") && answer.contains("confirmación"), "{answer}");
+        assert_eq!(git_head(&repo.repo), before);
+        assert!(first.join("one.txt").exists() && second.join("later.txt").exists());
+    }
+
+    #[test]
+    fn merge_batch_conflict_identifies_pending_agent_without_a_partial_merge() {
+        let repo = temp_repo();
+        write_project_config(&repo.repo, json!([{ "run": ["git", "rev-parse", "HEAD"] }]), json!([]));
+        for name in ["web", "voice"] {
+            let wt = add_worktree(&repo, &format!("wt-{name}"), name);
+            commit_file(&wt, "shared.txt", name);
+        }
+        let before = git_head(&repo.repo);
+        let call = one_call("worktrees_integrate_apply", json!({ "folder": repo.repo.to_string_lossy(), "rebuild": true }));
+        let h = harness(&[&call], &repo.root);
+        h.aether.say("integra y recompila").unwrap();
+        let answer = integration_outcome(&h);
+        assert!(answer.contains("Agente pendiente") && answer.contains("shared.txt"), "{answer}");
+        assert!(answer.contains("Recompilación omitida") && !answer.contains("resolve_worktree_conflicts"), "{answer}");
+        assert_eq!(git_head(&repo.repo), before);
+        assert!(!repo.repo.join("shared.txt").exists());
+    }
+
+    #[test]
     fn a_stopped_integration_says_why_each_later_branch_was_not_attempted_and_what_the_verification_printed() {
         let repo = temp_repo();
         write_project_config(
@@ -1517,13 +1648,19 @@ pub(in crate::aether) mod tests {
         assert!(!answer.contains("()"), "no empty reason: {answer}");
         assert_eq!(answer.matches("verificación falló (").count(), 1, "{answer}");
         assert!(answer.contains("(código 128") && answer.contains(" — última salida: "), "the verification says what it printed: {answer}");
-        let stopped = if answer.contains("feat/a: verificación falló") { "feat/a" } else { "feat/b" };
-        let other = if stopped == "feat/a" { "feat/b" } else { "feat/a" };
-        assert!(
-            answer.contains(&format!("{other}: no intentada (la integración se detuvo antes, en {stopped}; esta rama no se tocó)")),
-            "{answer}"
-        );
+        assert!(answer.contains("lote [feat/a, feat/b]: verificación falló"), "{answer}");
+        assert!(!answer.contains("feat/a: verificación falló") && !answer.contains("feat/b: verificación falló"), "{answer}");
+        assert!(first.join("a.txt").exists() && second.join("b.txt").exists());
         assert_eq!(git_head(&repo.repo), before, "the base did not move");
+
+        // Rebase still verifies per branch and must identify the untouched later branch.
+        let call = one_call("worktrees_integrate_apply", json!({ "folder": repo.repo.to_string_lossy(), "strategy": "rebase" }));
+        let h = harness(&[&call], &repo.root);
+        h.aether.say("integra con rebase").unwrap();
+        let answer = integration_outcome(&h);
+        assert!(answer.contains("feat/a: verificación falló (") && answer.contains("(código 128"), "{answer}");
+        assert!(answer.contains("feat/b: no intentada (la integración se detuvo antes, en feat/a; esta rama no se tocó)"), "{answer}");
+        assert_eq!(git_head(&repo.repo), before);
     }
 
     #[test]
@@ -1898,6 +2035,7 @@ if (readFileSync('candidate.txt', 'utf8').trim() !== 'fixed') {
 
         let q = h.aether.say("resuelve los conflictos de feat/conflict").unwrap().reply;
         assert!(q.contains("¿Lo hago?") && q.contains("shared.txt"), "{q}");
+        assert!(q.contains("Agente elegido: Claude Code"), "{q}");
         assert!(
             h.events.lock().unwrap().iter().any(|e| matches!(
                 e,
@@ -1907,9 +2045,23 @@ if (readFileSync('candidate.txt', 'utf8').trim() !== 'fixed') {
         );
         assert!(terms.spawned.lock().unwrap().is_empty(), "must not spawn before confirmation");
 
+        let rx = h.aether.console_events();
         let ans = h.aether.say("sí").unwrap().reply;
         assert!(ans.starts_with("Hecho."), "{ans}");
         assert!(ans.contains("shared.txt") && ans.contains("no se tocaron"), "{ans}");
+        let mut chosen = false;
+        let mut watching = false;
+        while let Ok(event) = rx.try_recv() {
+            if let crate::aether::ConsoleMessage::Merge(update) = event {
+                assert!(update.title.contains("Claude Code"), "{}", update.title);
+                if update.detail.contains("Preparando") { chosen = true; }
+                if matches!(update.phase, Phase::Watching(_)) {
+                    assert!(chosen, "must show the chosen resolver before watching its mission");
+                    watching = true;
+                }
+            }
+        }
+        assert!(watching);
 
         // Agent was spawned inside the isolated resolution worktree.
         let spawned = terms.spawned.lock().unwrap().clone();
