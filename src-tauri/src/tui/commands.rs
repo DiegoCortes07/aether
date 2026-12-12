@@ -13,7 +13,8 @@
 //! (`prompts` holds its files); the user's own commands, files of the data root's `commands` folder, follow every
 //! built-in of this table in the preview («comando propio») and never take a built-in's name or place
 //! (`Preview::for_line_full`).
-//! are parsed and worded in `direct`, and run AETHER's own tools without the model (`aether::direct`). `/alias` (S8) is
+//! are parsed and worded in `direct`, and run AETHER's own tools (`aether::direct`). Only `/merge` asks a
+//! separate reviewer for findings before opening its confirmation card. `/alias` (S8) is
 //! parsed there too (`direct::AliasCommand`) and answered by the loop, which keeps the names (`settings`). The
 //! conversation commands (S12: `/reset`, `/resume`, `/rename`, …) are parsed and worded in `conversation` and act on
 //! AETHER's conversations (`aether::conversation`). `docs/aether-tui-commands.md` lists them all.
@@ -78,7 +79,7 @@ pub(crate) const COMMANDS: [Command; 71] = [
     Command { name: "mission", usage: "/mission <repo> <tarea>", about: "despacha una misión en un worktree aislado (pide confirmación)", takes_args: true },
     Command { name: "missions", usage: "/missions", about: "lista las misiones de esta sesión", takes_args: false },
     Command { name: "diff", usage: "/diff <misión>", about: "muestra los cambios de una misión", takes_args: true },
-    Command { name: "merge", usage: "/merge <misión>", about: "integra los commits de una misión, sin push (pide confirmación)", takes_args: true },
+    Command { name: "merge", usage: "/merge <misión>", about: "muestra una revisión independiente y pide confirmación para integrar, sin push", takes_args: true },
     Command { name: "resolve", usage: "/resolve <misión>", about: "resuelve conflictos en segundo plano (pide confirmación)", takes_args: true },
     Command { name: "discard", usage: "/discard <misión>", about: "borra el worktree y la rama de una misión (pide confirmación)", takes_args: true },
     Command { name: "recommend", usage: "/recommend <tarea>", about: "recomienda agente, modelo, esfuerzo y perfil para una tarea", takes_args: true },
@@ -107,7 +108,7 @@ pub(crate) const COMMANDS: [Command; 71] = [
     Command { name: "resume", usage: "/resume [n|id]", about: "lista las conversaciones guardadas o vuelve a una", takes_args: true },
     Command { name: "rename", usage: "/rename <título>", about: "cambia el título de la conversación actual", takes_args: true },
     Command { name: "undo", usage: "/undo", about: "borra tu último mensaje y la respuesta de AETHER de la conversación guardada", takes_args: false },
-    Command { name: "compact", usage: "/compact", about: "resume la conversación con el modelo y sigue en una nueva con ese resumen", takes_args: false },
+    Command { name: "compact", usage: "/compact", about: "inicia otra conversación con el resumen del modelo y los hechos fijados (Fijar: …)", takes_args: false },
     Command { name: "export", usage: "/export [archivo]", about: "guarda la conversación en un archivo Markdown nuevo (carpeta exports)", takes_args: true },
     Command { name: "copy", usage: "/copy [n|código]", about: "copia la última respuesta de AETHER, la n-ésima o su último bloque de código", takes_args: true },
     Command { name: "retry", usage: "/retry", about: "vuelve a enviar tu último mensaje", takes_args: false },

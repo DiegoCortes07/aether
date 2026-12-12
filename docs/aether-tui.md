@@ -7,6 +7,18 @@ service and its protocol). The later ones describe the standalone `aether-tui` c
 **read-only observer client** with a HUD, radar, detail (with the agent's last message), an AETHER chat panel (T16c) and a provider modal. Its chat is wired through `tui/chat`
 (T9b, T16c) and changes no setting, login or key (T10). See "What the TUI shows today" at the end.
 
+## Chat memory and mission review
+
+For durable context, send a line such as `Fijar: repo Aether, rama feature/chat; decisión: sin push`.
+Use `Desfijar:` with the same text to remove it. Saved conversations maintain a small local
+summary automatically, including excerpts from the ends of long replies. This is not a transcript:
+use `/resume` to revisit the original. `/compact` starts a new conversation and carries the pins
+over. See [conversation commands](aether-tui-commands.md) for limits and privacy exceptions.
+
+Ask to integrate a mission in chat or type `/merge <misión>`. Read **Revisión independiente**
+on the confirmation card. This is a separate inference, not an approval. It can report missing
+or incomplete evidence; you still decide whether to go ahead. No `/review` command is needed.
+
 ## Hosted agents before telemetry
 
 Radar also reconciles the shared terminal host, independently of the launch route

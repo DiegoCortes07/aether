@@ -25,6 +25,18 @@ fn the_table_is_well_formed() {
 }
 
 #[test]
+fn mission_review_and_continuous_memory_are_discoverable_without_new_commands() {
+    let merge = find("merge").unwrap();
+    assert_eq!((merge.usage, merge.takes_args), ("/merge <misión>", true));
+    for notice in ["revisión", "confirmación", "sin push"] {
+        assert!(merge.about.contains(notice), "{}", merge.about);
+    }
+    let compact = find("compact").unwrap();
+    assert_eq!((compact.usage, compact.takes_args), ("/compact", false));
+    assert!(compact.about.contains("hechos fijados"), "{}", compact.about);
+}
+
+#[test]
 fn deliver_help_keeps_the_existing_deny_completion() {
     let help = find("deliver").unwrap();
     assert_eq!((help.usage, help.takes_args), ("/deliver <misión>", true));
