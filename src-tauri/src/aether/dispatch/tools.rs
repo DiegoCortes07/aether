@@ -18,6 +18,7 @@ use crate::assistant::clean;
 use crate::terminal::protocol::LaunchOptions;
 
 mod history;
+pub(crate) mod comparison;
 
 /// Missions remembered by this run (settled ones go first).
 const MAX_KEPT: usize = 16;
