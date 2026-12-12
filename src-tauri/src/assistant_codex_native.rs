@@ -12,7 +12,7 @@
 //! server stops the CLI. Codex has no `--max-turns` and its stream has no turn marker (see `CALLS_PER_TURN`): the runner counts the model's tool calls against
 //! `max_turns` x `CALLS_PER_TURN` and stops the CLI past that budget.
 use crate::aether::mcp_rpc::SERVER_NAME;
-use crate::aether::native_turn::{NativeAnswer, NativeRequest, NativeRunner};
+use crate::aether::native_turn::{NativeAnswer, NativeRequest, NativeRunner, NativeSession};
 use crate::assistant::{valid_model, AssistantError};
 use crate::assistant_codex::{parse_usage, provider_error, DEFAULT_MODEL, DISABLED_FEATURES, SCRUBBED_ENV, TOOL_USE};
 use crate::opencode_process::{Failure, PersistentChild, MAX_INPUT};
@@ -48,6 +48,8 @@ fn provider(message: &'static str) -> AssistantError { AssistantError::new("prov
 /// What one stream line means for the run.
 pub(crate) enum Event {
     Ignore,
+    /// A canonical UUID reported by the CLI's `thread.started` control frame.
+    Thread(String),
     /// A piece of the model's text, as it is written.
     Text(String),
     /// The run's final answer.
@@ -103,7 +105,8 @@ impl Stream {
             self.seen.push(shape);
         }
         match value["type"].as_str() {
-            Some("thread.started" | "turn.started") => Event::Ignore,
+            Some("thread.started") => value["thread_id"].as_str().and_then(strict_uuid).map_or(Event::Ignore, Event::Thread),
+            Some("turn.started") => Event::Ignore,
             // A reconnect or stream notice: it carries no tool. A turn that then fails says so itself.
             Some("error") => Event::Ignore,
             Some("turn.completed") => self.completed(&value["usage"]),
@@ -186,6 +189,14 @@ fn bridge(config: &Value) -> Option<(&str, Vec<&str>)> {
     Some((command, args))
 }
 
+/// Codex's persisted identity is an RFC UUID in its canonical 36-character form, never a thread name.
+fn strict_uuid(id: &str) -> Option<String> {
+    if id.len() != 36 { return None; }
+    let parsed = uuid::Uuid::parse_str(id).ok()?;
+    let canonical = parsed.hyphenated().to_string();
+    (canonical == id).then_some(canonical)
+}
+
 /// Runs `codex exec` for native turns: the same CLI, folder, model and effort as `OpenAiProvider`.
 pub(crate) struct CodexNativeRunner {
     program: PathBuf,
@@ -215,18 +226,19 @@ impl CodexNativeRunner {
     /// `command_with_images` for a turn without images.
     #[cfg(test)]
     fn command(&self, model: &str, effort: Option<&str>, mcp: &Value, wall_clock: Duration) -> Result<Command, AssistantError> {
-        self.command_with_images(model, effort, mcp, wall_clock, &[])
+        self.command_with_images(model, effort, mcp, wall_clock, &[], None, true)
     }
 
     /// The whole command line of one run, the prompt aside (it is on stdin). The isolation flags are the envelope provider's, in
     /// its order; the bridge follows. `effort` and `model` were validated by the caller. Each attached image is one
     /// `--image=<file>` (`codex exec --help`: `-i, --image <FILE>...`), in the `=` form so no value is ever read as the next one.
-    fn command_with_images(&self, model: &str, effort: Option<&str>, mcp: &Value, wall_clock: Duration, images: &[PathBuf]) -> Result<Command, AssistantError> {
+    fn command_with_images(&self, model: &str, effort: Option<&str>, mcp: &Value, wall_clock: Duration, images: &[PathBuf], resume: Option<&str>, ephemeral: bool) -> Result<Command, AssistantError> {
         let (exe, args) = bridge(mcp).ok_or_else(|| provider("Radar no pudo preparar las herramientas de AETHER para Codex"))?;
         let list = args.iter().map(|a| format!("'{a}'")).collect::<Vec<_>>().join(",");
         let mut cmd = Command::new(&self.program);
-        cmd.args(&self.prefix)
-            .args(["exec", "--sandbox", "read-only", "--ephemeral", "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check", "-C"])
+        cmd.args(&self.prefix).args(["exec", "--sandbox", "read-only"]);
+        if ephemeral { cmd.arg("--ephemeral"); }
+        cmd.args(["--ignore-user-config", "--ignore-rules", "--skip-git-repo-check", "-C"])
             .arg(&self.workspace)
             .arg("--json");
         for feature in DISABLED_FEATURES { cmd.args(["--disable", feature]); }
@@ -245,13 +257,14 @@ impl CodexNativeRunner {
             arg.push(image);
             cmd.arg(arg);
         }
+        if let Some(id) = resume { cmd.arg("resume").arg(id); }
         cmd.arg("-").current_dir(&self.workspace);
         for var in SCRUBBED_ENV { cmd.env_remove(var); }
         Ok(cmd)
     }
 
     /// Reads the CLI's stdout until the answer, a failure, the cancel flag or the deadline.
-    fn drive(child: &PersistentChild, stream: &mut Stream, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError> {
+    fn drive(child: &PersistentChild, stream: &mut Stream, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync), session: Option<&NativeSession>) -> Result<NativeAnswer, AssistantError> {
         let deadline = Instant::now() + req.wall_clock;
         loop {
             if cancel.load(Ordering::SeqCst) { return Err(AssistantError::new("cancelled", "cancelado")); }
@@ -260,6 +273,7 @@ impl CodexNativeRunner {
             match child.recv_line((deadline - now).min(POLL)) {
                 Ok(line) => match stream.feed(&line) {
                     Event::Ignore => {}
+                    Event::Thread(id) => if let Some(session) = session { session.observe(&id); },
                     Event::Text(text) => on_text(&text),
                     Event::Done(answer) => return Ok(answer),
                     Event::Fail(error) => return Err(error),
@@ -273,7 +287,21 @@ impl CodexNativeRunner {
 
 impl NativeRunner for CodexNativeRunner {
     fn run_native(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError> {
+        self.run_with_session(req, cancel, on_text, None)
+    }
+
+    fn run_chat(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync), session: &NativeSession) -> Result<NativeAnswer, AssistantError> {
+        self.run_with_session(req, cancel, on_text, Some(session))
+    }
+}
+
+impl CodexNativeRunner {
+    fn run_with_session(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync), session: Option<&NativeSession>) -> Result<NativeAnswer, AssistantError> {
         if cancel.load(Ordering::SeqCst) { return Err(AssistantError::new("cancelled", "cancelado")); }
+        let resume = match session.and_then(|session| session.resume.as_deref()) {
+            Some(id) => Some(strict_uuid(id).ok_or_else(|| provider("No se pudo reanudar la sesión guardada de Codex"))?),
+            None => None,
+        };
         let model = req.model.unwrap_or(&self.model);
         if !valid_model(model) { return Err(provider("El modelo pedido para Codex no es válido")); }
         // The effort stays only while the model accepts it: an unvalidated token never reaches the command line.
@@ -290,7 +318,7 @@ impl NativeRunner for CodexNativeRunner {
             images.push(crate::assistant_claude_native::TempFile::create(&path, &image.bytes).map_err(|_| provider("Radar no pudo preparar las imágenes para Codex"))?);
         }
         let paths: Vec<PathBuf> = images.iter().map(|file| file.path().to_path_buf()).collect();
-        let command = self.command_with_images(model, effort, &req.mcp_config, req.wall_clock, &paths)?;
+        let command = self.command_with_images(model, effort, &req.mcp_config, req.wall_clock, &paths, resume.as_deref(), session.is_none())?;
         let mut child = PersistentChild::spawn(command).map_err(|failure| match failure {
             Failure::Unsupported => AssistantError::new("unsupported", "El asistente necesita compatibilidad con objetos de trabajo de Windows, que no está disponible aquí"),
             _ => provider("No se pudo iniciar Codex"),
@@ -299,7 +327,7 @@ impl NativeRunner for CodexNativeRunner {
         child.write_line(input.as_bytes()).map_err(|_| provider("Codex terminó con un error"))?;
         child.close_stdin();
         let mut stream = Stream::new(req.max_turns, model);
-        let result = Self::drive(&child, &mut stream, req, cancel, on_text);
+        let result = Self::drive(&child, &mut stream, req, cancel, on_text, session);
         #[cfg(test)]
         { *self.trace.lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut stream.seen); }
         drop(child);
