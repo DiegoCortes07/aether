@@ -322,6 +322,7 @@ fn prepare_preauthorized_detects_pairwise_conflict_between_mission_branches_with
     assert!(err.contains("conflicto"), "{err}");
     assert!(err.contains("README.md"), "{err}");
     assert!(err.contains("resolve_worktree_conflicts"), "{err}");
+    assert!(err.contains("Agente pendiente"), "{err}");
 
     assert_eq!(git(&t.repo, &["rev-parse", "refs/heads/main"]), base_before);
     assert_eq!(git(&t.repo, &["rev-parse", "refs/heads/aether/rama1-1"]), b1_before);
@@ -380,6 +381,8 @@ fn rules_list_deferred_integration_tools_and_preserve_worktree_phrases() {
         "worktrees_status",
         "worktrees_integrate_plan",
         "worktrees_integrate_apply",
+        "one confirmed batch",
+        "A recommendation is not a selected resolver",
         "resolve_worktree_conflicts",
         "Never push and never discard uncommitted user work.",
         "cuando terminen",

@@ -341,7 +341,7 @@ fn undo(runner: &dyn Runner, plan: &Plan, facts: &MergeFacts, before: &[String],
     let what = if conflicts.is_empty() {
         format!("git merge falló ({})", if why.is_empty() { "sin detalle" } else { why.as_str() })
     } else {
-        format!("git merge encontró conflictos en {}", named(&conflicts))
+        format!("git merge encontró conflictos en {} · Agente pendiente", named(&conflicts))
     };
     let advice = if conflicts.is_empty() { String::new() } else {
         format!(": pídele al agente que integre {} en su rama y resuelva los conflictos, y vuelve a pedir /merge; o usa /resolve {} para lanzar un integrador de Aether", facts.source_branch, plan.slug)

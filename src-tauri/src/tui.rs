@@ -2596,6 +2596,7 @@ where
                 // has cancelled it, the next Ctrl+C arms the quit even if the turn has not ended. A queued message's turn
                 // that starts after it is a new one (terminal-manager S14).
                 state.busy = panel.as_ref().is_some_and(Panel::uncancelled);
+                state.merge_activity = panel.as_ref().is_some_and(|panel| panel.merges.active());
                 // ...and whether a `!` line runs, which Ctrl+C stops first (keys rule 24).
                 state.shell = panel.as_ref().is_some_and(Panel::shell_running);
                 // ...and what the keys of AETHER's open question may answer, read from the engine now, and how many

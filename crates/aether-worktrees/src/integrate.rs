@@ -20,6 +20,9 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+mod batch;
+pub use batch::apply_batch;
+
 /// Which verification runs before a branch reaches the base.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum VerifyChoice {
@@ -128,6 +131,16 @@ pub struct Plan {
 }
 
 impl Plan {
+    /// Whether the opt-in executor can check one combined merge candidate. Other plans
+    /// retain the per-branch executor, including explicit `none` and rebase requests.
+    pub fn verifies_batch(&self) -> bool {
+        self.strategy == Strategy::Merge
+            && self.verify != VerifyChoice::None
+            && !self.verification_missing()
+            && self.verification.as_ref().is_some_and(|plan| !plan.steps.is_empty())
+            && self.entries.iter().filter(|entry| entry.action == Action::Integrate).count() >= 2
+    }
+
     /// A verification was asked for but the base checkout neither configures nor detects one:
     /// nothing may be integrated.
     pub fn verification_missing(&self) -> bool {
@@ -744,24 +757,18 @@ impl Run<'_> {
         if let Some(steps) = &self.plan.verification {
             let report = verify::run(worktree, steps, &mut |event| observer(Progress::Verification(event)));
             let passed = report.outcome() == verify::Outcome::Passed;
-            let failed_step = report.steps.last().map(|step| (step.step.command_line(), step.status, step.exit_code));
-            verification = Some(report);
             if !passed {
-                let step = match failed_step {
-                    Some((command, verify::StepStatus::TimedOut, _)) => format!("{command} (tiempo agotado)"),
-                    Some((command, _, Some(code))) => format!("{command} (código {code})"),
-                    Some((command, _, None)) => format!("{command} (no se pudo ejecutar)"),
-                    None => "no había pasos que ejecutar".to_owned(),
-                };
+                let step = failed_step(&report);
                 let left = if updated {
                     format!("la rama conserva la actualización con {base} para que puedas corregirla; {base} no cambió")
                 } else {
                     format!("ni la rama ni {base} cambiaron")
                 };
                 let mut result = EntryResult::new(entry, Outcome::VerificationFailed, format!("{step}; {left}"));
-                result.verification = verification;
+                result.verification = Some(report);
                 return result;
             }
+            verification = Some(report);
         }
 
         // 5. Into the base, in the base's worktree. The branch already contains the base, so
@@ -820,7 +827,12 @@ impl Run<'_> {
     /// is untracked or ignored there: git refuses to overwrite the first kind and silently
     /// overwrites the second. Neither is allowed to happen.
     fn nothing_overwritten(&self, branch: &str) -> Result<(), String> {
-        let (base_ref, branch_ref) = (format!("refs/heads/{}", self.base()), format!("refs/heads/{branch}"));
+        self.nothing_overwritten_ref(&format!("refs/heads/{branch}"))
+    }
+
+    /// Also accepts the pinned detached candidate, without creating a temporary branch.
+    fn nothing_overwritten_ref(&self, branch_ref: &str) -> Result<(), String> {
+        let base_ref = format!("refs/heads/{}", self.base());
         let added = git::stdout_of(self.base_worktree, &["diff", "--name-only", "-z", "--no-renames", "--diff-filter=A", &base_ref, &branch_ref])?;
         let mut present = Vec::new();
         for path in added.split('\0').filter(|path| !path.is_empty()) {
@@ -950,6 +962,17 @@ fn merge_name(cwd: &Path, branch: &str) -> String {
     match git::run(cwd, ["rev-parse", "--symbolic-full-name", branch]) {
         Ok(output) if output.success() && output.stdout.trim() == full => branch.to_owned(),
         _ => full,
+    }
+}
+
+/// Same failure wording for per-branch and combined verification.
+fn failed_step(report: &verify::Report) -> String {
+    let Some(step) = report.steps.last() else { return "no había pasos que ejecutar".into() };
+    let command = step.step.command_line();
+    match (step.status, step.exit_code) {
+        (verify::StepStatus::TimedOut, _) => format!("{command} (tiempo agotado)"),
+        (_, Some(code)) => format!("{command} (código {code})"),
+        (_, None) => format!("{command} (no se pudo ejecutar)"),
     }
 }
 

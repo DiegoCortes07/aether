@@ -24,6 +24,271 @@ const PASSING: &str = r#"{ "verify": {
 const FAILING: &str = r#"{ "verify": { "full": [ { "run": "git rev-parse --verify refs/heads/no-such-branch" } ] } }"#;
 const FAILING_COMMAND: &str = "git rev-parse --verify refs/heads/no-such-branch";
 
+fn batch_world(config: &str) -> World {
+    let w = world(Some(config));
+    for name in ["first", "second"] {
+        let tree = w.repo.add_worktree(name, "trunk");
+        w.repo.commit_file_in(&tree, &format!("{name}.txt"), name, name);
+    }
+    w
+}
+
+#[test]
+fn batch_checks_the_exact_combined_commit_once() {
+    use aether_worktrees::{integrate, verify};
+    for batch in [false, true] {
+        let w = batch_world(r#"{"verify":{"full":[{"run":"git rev-parse HEAD"}]}}"#);
+        let plan = integrate::plan(&w.repo.dir, &integrate::Request { keep: true, ..Default::default() }).unwrap();
+        let mut starts = 0;
+        let mut observer = |event: integrate::Progress<'_>| if matches!(event, integrate::Progress::EntryStarted(_)) { starts += 1 };
+        let report = if batch { integrate::apply_batch(&plan, &mut observer) } else { integrate::apply(&plan, &mut observer) };
+        assert!(report.results.iter().filter(|r| r.entry.action == integrate::Action::Integrate).all(|r| r.outcome == integrate::Outcome::Integrated), "{report:?}");
+        let evidence: Vec<_> = report.results.iter().filter_map(|result| result.verification.as_ref()).collect();
+        assert_eq!(starts, 2);
+        assert_eq!(evidence.len(), if batch { 1 } else { 2 });
+        assert!(evidence.iter().all(|report| report.outcome() == verify::Outcome::Passed));
+        if batch {
+            assert_eq!(evidence[0].steps[0].output_tail.trim(), w.tip("trunk"));
+            for name in ["first", "second"] {
+                assert_eq!(fs::read_to_string(w.repo.dir.join(format!("{name}.txt"))).unwrap(), name);
+            }
+            assert_eq!(w.parents("trunk").len(), 3, "merge ancestry is preserved");
+        }
+    }
+}
+
+#[test]
+fn batch_keeps_the_candidate_next_to_the_checkout_for_project_test_roots() {
+    use aether_worktrees::integrate;
+    let w = batch_world(r#"{"verify":{"full":[{"run":"git rev-parse --show-toplevel"}]}}"#);
+    let plan = integrate::plan(&w.repo.dir, &Default::default()).unwrap();
+    let report = integrate::apply_batch(&plan, &mut |_| {});
+    assert!(report.completed(), "{report:?}");
+    let check = report.results.iter().find_map(|r| r.verification.as_ref()).unwrap();
+    let location = Path::new(check.steps[0].output_tail.trim());
+    assert_eq!(location.parent().unwrap().canonicalize().unwrap(), w.repo.dir.parent().unwrap().canonicalize().unwrap());
+    assert!(!location.exists());
+}
+
+#[test]
+#[cfg(windows)]
+fn batch_checks_ancestry_in_deep_windows_worktrees() {
+    use aether_worktrees::integrate;
+    // Leave room both for the detached checkout and for Git's internal files
+    // below .git/worktrees/<checkout>. Neither may depend on a short TEMP.
+    let sandbox = Sandbox::new();
+    let padding = 154usize.saturating_sub(sandbox.root.as_os_str().len()).max(1);
+    let repo = sandbox.init_repo(&format!("{}/repo", "p".repeat(padding)), "trunk");
+    repo.config(PASSING);
+    repo.git(&["add", ".aether/project.json"]);
+    repo.commit_file("base.txt", "base", "initial");
+    for name in ["web", "voice"] {
+        let wt = repo.add_worktree(name, "trunk");
+        repo.commit_file_in(&wt, name, name, name);
+    }
+    let plan = integrate::plan(&repo.dir, &Default::default()).unwrap();
+    let report = integrate::apply_batch(&plan, &mut |_| {});
+    assert!(report.completed(), "{report:?}");
+    assert_eq!(report.results.iter().filter(|r| r.verification.is_some()).count(), 1);
+    assert!(repo.dir.join("web").exists() && repo.dir.join("voice").exists());
+}
+
+#[test]
+fn batch_keeps_full_and_quick_steps_from_the_base_plan() {
+    use aether_worktrees::{integrate, verify};
+    for choice in [integrate::VerifyChoice::Full, integrate::VerifyChoice::Quick] {
+        let w = batch_world(r#"{"verify":{"quick":[{"run":"git show HEAD:first.txt"}],"full":[{"run":"git show HEAD:first.txt"},{"run":"git show HEAD:second.txt"}]}}"#);
+        let plan = integrate::plan(&w.repo.dir, &integrate::Request { verify: choice, ..Default::default() }).unwrap();
+        let original_steps = plan.verification.as_ref().unwrap().clone();
+        let mut sequence = Vec::new();
+        let report = integrate::apply_batch(&plan, &mut |event| match event {
+            integrate::Progress::EntryStarted(_) => sequence.push("prepare"),
+            integrate::Progress::Verification(verify::Event::StepStarted { .. }) => sequence.push("gate"),
+            integrate::Progress::EntryFinished(_) => sequence.push("finish"),
+            _ => {}
+        });
+        assert!(report.completed(), "{report:?}");
+        assert_eq!(plan.verification.as_ref().unwrap(), &original_steps);
+        let evidence: Vec<_> = report.results.iter().filter_map(|r| r.verification.as_ref()).collect();
+        assert_eq!(evidence.len(), 1);
+        let expected = if choice == integrate::VerifyChoice::Full { 2 } else { 1 };
+        assert_eq!(evidence[0].steps.len(), expected);
+        assert_eq!(evidence[0].steps[0].output_tail.trim(), "first");
+        if expected == 2 { assert_eq!(evidence[0].steps[1].output_tail.trim(), "second"); }
+        assert_eq!(&sequence[..2], &["prepare", "prepare"]);
+        assert!(sequence[2..2 + expected].iter().all(|stage| *stage == "gate"));
+        assert!(sequence[2 + expected..].iter().all(|stage| *stage == "finish"));
+        for branch in ["first", "second"] {
+            assert!(!w.repo.try_git_in(&w.repo.dir, &["show-ref", "--verify", &format!("refs/heads/{branch}")]).status.success());
+        }
+        assert_eq!(w.worktree_paths().len(), 1);
+    }
+}
+
+#[test]
+fn batch_failure_preserves_every_source_and_defers_all_cleanup() {
+    use aether_worktrees::integrate;
+    let w = batch_world(FAILING);
+    let done = w.repo.add_worktree("done", "trunk");
+    let plan = integrate::plan(&w.repo.dir, &Default::default()).unwrap();
+    let before = w.repo.snapshot(&[&w.repo.dir, &done]);
+    let report = integrate::apply_batch(&plan, &mut |_| {});
+    assert!(!report.completed());
+    let failures: Vec<_> = report.results.iter().filter(|r| r.outcome == integrate::Outcome::VerificationFailed).collect();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].entry.branch.as_deref(), Some("first"));
+    assert_eq!(failures[0].verification.as_ref().unwrap().steps[0].step.command_line(), FAILING_COMMAND);
+    assert!(failures[0].detail.contains("(código 128)"), "{:?}", failures[0]);
+    assert_eq!(report.results.iter().filter(|r| r.verification.is_some()).count(), 1);
+    assert!(report.results.iter().filter(|r| r.entry.action != integrate::Action::Skip && r.entry.branch.as_deref() != Some("first")).all(|r| r.outcome == integrate::Outcome::NotAttempted));
+    assert_eq!(before, w.repo.snapshot(&[&w.repo.dir, &done]));
+}
+
+#[test]
+fn batch_conflict_aborts_the_detached_merge_without_partial_target_update() {
+    use aether_worktrees::integrate;
+    let w = batch_world(PASSING);
+    for branch in ["first", "second"] {
+        let tree = w.sandbox.path(&format!("wt-{branch}"));
+        w.repo.commit_file_in(&tree, "a.txt", branch, "conflict");
+    }
+    let plan = integrate::plan(&w.repo.dir, &Default::default()).unwrap();
+    let before = w.repo.snapshot(&[&w.repo.dir]);
+    let report = integrate::apply_batch(&plan, &mut |_| {});
+    assert!(!report.completed());
+    let conflict = report.results.iter().find(|r| r.outcome == integrate::Outcome::Conflict).unwrap();
+    assert_eq!(conflict.conflicted_files, ["a.txt"]);
+    assert!(report.results.iter().all(|r| r.verification.is_none()));
+    assert_eq!(before, w.repo.snapshot(&[&w.repo.dir]));
+}
+
+#[test]
+fn batch_refuses_changed_sources_and_ignored_target_collisions() {
+    use aether_worktrees::integrate;
+    for changed in ["tip", "dirty", "ignored", "untracked"] {
+        let w = batch_world(PASSING);
+        let plan = integrate::plan(&w.repo.dir, &Default::default()).unwrap();
+        let tree = w.sandbox.path("wt-first");
+        match changed {
+            "tip" => w.repo.commit_file_in(&tree, "new.txt", "new", "new tip"),
+            "dirty" => common::write_file(&tree.join("a.txt"), "uncommitted"),
+            "ignored" => {
+                common::write_file(&w.repo.dir.join(".git/info/exclude"), "first.txt\n");
+                common::write_file(&w.repo.dir.join("first.txt"), "user data");
+            }
+            _ => common::write_file(&w.repo.dir.join("first.txt"), "user data"),
+        }
+        let before = w.repo.snapshot(&[&w.repo.dir, &tree]);
+        let report = integrate::apply_batch(&plan, &mut |_| {});
+        assert!(!report.completed(), "{changed}: {report:?}");
+        assert!(report.results.iter().all(|r| r.verification.is_none()));
+        assert_eq!(before, w.repo.snapshot(&[&w.repo.dir, &tree]), "{changed}");
+        if changed == "ignored" { assert_eq!(fs::read_to_string(w.repo.dir.join("first.txt")).unwrap(), "user data"); }
+    }
+}
+
+#[test]
+fn batch_rechecks_tips_base_and_checked_checkout_after_the_gate() {
+    use aether_worktrees::{integrate, verify};
+    for changed in ["source", "base", "base-head", "base-dirty", "collision", "candidate", "candidate-index", "candidate-head"] {
+        let w = batch_world(r#"{"verify":{"full":[{"run":"git rev-parse --show-toplevel"}]}}"#);
+        let plan = integrate::plan(&w.repo.dir, &Default::default()).unwrap();
+        let base_before = w.tip("trunk");
+        let first_before = w.tip("first");
+        let report = integrate::apply_batch(&plan, &mut |event| {
+            if let integrate::Progress::Verification(verify::Event::StepFinished { result }) = event {
+                match changed {
+                    "source" => w.repo.commit_file_in(&w.sandbox.path("wt-first"), "new.txt", "new", "new tip"),
+                    "base" => w.repo.commit_file("new.txt", "new", "base moved"),
+                    "base-head" => { w.repo.git(&["checkout", "--detach", &base_before]); }
+                    "base-dirty" => common::write_file(&w.repo.dir.join("a.txt"), "base dirty"),
+                    "collision" => common::write_file(&w.repo.dir.join("first.txt"), "user data"),
+                    "candidate" => common::write_file(&PathBuf::from(result.output_tail.trim()).join("a.txt"), "gate mutation"),
+                    "candidate-index" => {
+                        let path = Path::new(result.output_tail.trim());
+                        common::write_file(&path.join("a.txt"), "gate mutation");
+                        w.repo.git_in(path, &["add", "a.txt"]);
+                    }
+                    _ => { w.repo.git_in(Path::new(result.output_tail.trim()), &["checkout", "--detach", &first_before]); }
+                }
+            }
+        });
+        assert!(!report.completed(), "{changed}: {report:?}");
+        assert_eq!(report.results.iter().filter(|r| r.verification.is_some()).count(), 1);
+        let dirty_candidate = matches!(changed, "candidate" | "candidate-index");
+        assert_eq!(w.worktree_paths().len(), if dirty_candidate { 4 } else { 3 });
+        if changed != "base" { assert_eq!(w.tip("trunk"), base_before); }
+        assert!(w.sandbox.path("wt-first").exists() && w.sandbox.path("wt-second").exists());
+        // The refused dirty temporary checkout must survive with the gate's data. It is
+        // inside the fixture's TEMP root; remove only this fixture-owned change safely.
+        if dirty_candidate {
+            let leftover = w.worktree_paths().into_iter().map(PathBuf::from).find(|p| p.file_name().unwrap().to_string_lossy().starts_with("aeb-")).unwrap();
+            assert_eq!(fs::read_to_string(leftover.join("a.txt")).unwrap(), "gate mutation");
+            w.repo.git_in(&leftover, &["restore", "--staged", "a.txt"]);
+            w.repo.git_in(&leftover, &["restore", "a.txt"]);
+            w.repo.git(&["worktree", "remove", path_arg(&leftover)]);
+        }
+    }
+}
+
+#[test]
+fn batch_eligibility_keeps_existing_none_rebase_and_single_paths() {
+    use aether_worktrees::{config::Strategy, integrate};
+    let w = batch_world(PASSING);
+    let mut plan = integrate::plan(&w.repo.dir, &Default::default()).unwrap();
+    assert!(plan.verifies_batch());
+    plan.strategy = Strategy::Rebase;
+    assert!(!plan.verifies_batch());
+    plan.strategy = Strategy::Merge;
+    plan.verify = integrate::VerifyChoice::None;
+    assert!(!plan.verifies_batch());
+    plan.verify = integrate::VerifyChoice::Full;
+    plan.verification = None;
+    assert!(!plan.verifies_batch());
+    let single = integrate::plan(&w.repo.dir, &integrate::Request { only: vec!["first".into()], ..Default::default() }).unwrap();
+    assert!(!single.verifies_batch());
+    assert!(integrate::apply_batch(&single, &mut |_| {}).completed());
+}
+
+#[test]
+fn batch_honors_checkout_hooks_and_preserves_ignored_temporary_files() {
+    use aether_worktrees::integrate;
+    for hook in ["failing-checkout", "ignored-merge", "moving-merge"] {
+        let w = batch_world(PASSING);
+        let plan = integrate::plan(&w.repo.dir, &Default::default()).unwrap();
+        let before = w.tip("trunk");
+        let (name, content) = match hook {
+            "failing-checkout" => ("post-checkout", "#!/bin/sh\nexit 1\n".to_owned()),
+            "ignored-merge" => {
+                common::write_file(&w.repo.dir.join(".git/info/exclude"), "precious.local\n");
+                ("post-merge", "#!/bin/sh\nprintf 'precious' > precious.local\n".to_owned())
+            }
+            _ => ("post-merge", format!("#!/bin/sh\ngit checkout --detach {before}\n")),
+        };
+        let path = w.repo.dir.join(".git/hooks").join(name);
+        common::write_file(&path, &content);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let report = integrate::apply_batch(&plan, &mut |_| {});
+        if hook == "ignored-merge" {
+            assert!(report.completed(), "{report:?}");
+            let leftover = w.worktree_paths().into_iter().map(PathBuf::from).find(|p| p.file_name().unwrap().to_string_lossy().starts_with("aeb-")).unwrap();
+            assert_eq!(fs::read_to_string(leftover.join("precious.local")).unwrap(), "precious");
+            // Explicit fixture-owned cleanup only, never production forced removal.
+            fs::remove_file(leftover.join("precious.local")).unwrap();
+            w.repo.git(&["worktree", "remove", path_arg(&leftover)]);
+        } else {
+            assert!(!report.completed(), "{hook}: {report:?}");
+            assert!(report.results.iter().all(|r| r.verification.is_none()));
+            assert_eq!(w.tip("trunk"), before);
+            assert_eq!(w.worktree_paths().len(), 3);
+        }
+    }
+}
+
 static RUNS: AtomicU32 = AtomicU32::new(0);
 
 /// A repository whose base is `trunk`, with an optional committed `.aether/project.json`.

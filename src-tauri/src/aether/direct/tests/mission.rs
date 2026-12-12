@@ -850,7 +850,7 @@ fn a_conflicting_merge_is_aborted_and_leaves_the_repository_exactly_as_it_was() 
     assert!(matches!(merge(&r, "m5"), Direct::Asked(_)));
     let before = snapshot(&r.t.repo);
     let reply = r.aether.say("sí").unwrap().reply;
-    assert_eq!(reply, "No pude hacerlo: git merge encontró conflictos en README.md; lo aborté (git merge --abort), tu repositorio quedó exactamente como estaba y nada se integró: pídele al agente que integre main en su rama y resuelva los conflictos, y vuelve a pedir /merge; o usa /resolve m5 para lanzar un integrador de Aether");
+    assert_eq!(reply, "No pude hacerlo: git merge encontró conflictos en README.md · Agente pendiente; lo aborté (git merge --abort), tu repositorio quedó exactamente como estaba y nada se integró: pídele al agente que integre main en su rama y resuelva los conflictos, y vuelve a pedir /merge; o usa /resolve m5 para lanzar un integrador de Aether");
     assert_eq!(snapshot(&r.t.repo), before, "the same commit, status, branches and worktrees");
     assert!(!r.t.repo.join(".git").join("MERGE_HEAD").exists(), "no merge is left half done");
     assert_eq!(text(&r.t.repo.join("README.md")), "# del usuario\n");
