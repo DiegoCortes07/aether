@@ -157,8 +157,10 @@ impl Stream {
                 if event["subtype"] != "success" || event["is_error"] != false || event["num_turns"].as_u64() != Some(2)
                     || event["permission_denials"] != serde_json::json!([]) { return Err(()); }
                 let text = event["result"].as_str().ok_or(())?.trim();
-                if text.is_empty() || text.len() > 4_000 || text.contains("://") || text.contains("](") { return Err(()); }
-                self.summary = Some(text.to_owned());
+                // Unusable prose must not hide the authenticated tool result.
+                self.summary = Some(if text.len() > 4_000 || text.contains("://") || text.contains("](") {
+                    String::new()
+                } else { text.to_owned() });
             }
             Some("rate_limit_event") if self.initialized => {},
             _ => return Err(()),

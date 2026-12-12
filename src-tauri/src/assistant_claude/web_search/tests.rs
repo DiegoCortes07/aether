@@ -58,6 +58,16 @@ fn web_research_claude_only_uses_structured_search_sources() {
 }
 
 #[test]
+fn web_research_claude_keeps_the_verified_sources_when_prose_contains_a_link() {
+    let mut stream = events();
+    stream[4]["result"] = json!("https://invented.example");
+    let (provider, _dir) = scripted(&stream, "");
+    let result: Value = serde_json::from_str(&execute(&provider).unwrap()).unwrap();
+    assert_eq!(result["evidence"][0]["url"], "https://science.nasa.gov/mars/");
+    assert!(!result.to_string().contains("invented"));
+}
+
+#[test]
 fn web_research_claude_capability_is_passive_and_stop_prevents_spawn() {
     let (provider, dir) = fake("require('fs').writeFileSync('spawned','yes');");
     let search = provider.native_search().expect("native WebSearch capability");
@@ -143,7 +153,6 @@ fn web_research_claude_rejects_unbound_or_extra_tools_and_raw_errors() {
     let mut changed = events(); changed[2]["tool_use_result"]["results"] = json!(["https://invented.example"]); cases.push(changed);
     let mut changed = events(); changed[4]["permission_denials"] = json!([{"tool_name":"Read"}]); cases.push(changed);
     let mut changed = events(); changed[4]["is_error"] = json!(true); changed[4]["result"] = json!("SECRET raw diagnostic"); cases.push(changed);
-    let mut changed = events(); changed[4]["result"] = json!("https://invented.example"); cases.push(changed);
     let mut changed = events(); changed.remove(0); cases.push(changed);
     let mut changed = events(); changed.pop(); cases.push(changed);
     let mut changed = events(); changed.push(changed[4].clone()); cases.push(changed);

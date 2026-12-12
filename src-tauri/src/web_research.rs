@@ -50,14 +50,17 @@ pub(crate) fn active(stop: &AtomicBool) -> bool {
 pub(crate) fn native_evidence(summary: &str, sources: Vec<(String, String)>, key: Option<&str>) -> Result<String, String> {
     let today = retrieval_date().map_err(|e| e.to_string())?;
     let secret = key.unwrap_or("\0");
-    let mut evidence = Vec::new();
+    let mut evidence: Vec<Citation<'_>> = Vec::new();
     for (title, url) in sources {
-        if !citation_url(&url, secret) || title.contains(secret)
-            || evidence.iter().any(|c: &Citation| c.url == url) { continue; }
+        if !citation_url(&url, secret) || title.contains(secret) { continue; }
         let title = source_text(&title, MAX_TITLE_CHARS);
         if title.contains(secret) { continue; }
-        evidence.push(Citation { title, url, source_passage: String::new(), publication_date: None, retrieval_date: &today });
-        if evidence.len() == MAX_RESULTS { break; }
+        // Responses can list a bare source URL first and title it in a later citation.
+        if let Some(row) = evidence.iter_mut().find(|row| row.url == url) {
+            if row.title.is_empty() { row.title = title; }
+        } else if evidence.len() < MAX_RESULTS {
+            evidence.push(Citation { title, url, source_passage: String::new(), publication_date: None, retrieval_date: &today });
+        }
     }
     let summary = (!summary.contains(secret) && summary.len() <= 4_000).then_some(summary);
     Ok(serde_json::json!({ "summary": summary, "evidence": evidence }).to_string())

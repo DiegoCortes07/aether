@@ -313,6 +313,15 @@ mod tests {
     }
 
     #[test]
+    fn web_research_direct_preserves_titles_from_citations_for_url_only_sources() {
+        let mut response = fixture(Wire::OpenAi);
+        response["output"][0]["action"]["sources"] = json!([{"type":"url","url":"https://example.org/cited"}]);
+        let result = execute(Wire::OpenAi, response).unwrap();
+        assert_eq!(result["evidence"].as_array().unwrap().len(), 1);
+        assert_eq!(result["evidence"][0]["title"], "Citation");
+    }
+
+    #[test]
     fn web_research_direct_only_structured_urls_are_evidence_and_secrets_stay_out() {
         for wire in [Wire::OpenAi, Wire::Anthropic] {
             assert!(search_with(wire, MODEL, &format!("solar {KEY}"), &AtomicBool::new(false),
