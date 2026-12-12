@@ -2485,7 +2485,7 @@ where
                     chat |= sync_launch_picker(&mut state, &mut picker, panel, board.manage.is_none());
                     if matches!(state.modal, Some(Modal::Provider)) && last_model_poll.elapsed() >= std::time::Duration::from_secs(1) {
                         last_model_poll = std::time::Instant::now();
-                        chat |= picker.refresh_pending();
+                        chat |= picker.refresh_models();
                     }
                     chat |= answer_requests(terminal, panel, &mut board, &mut state, &mut attached, &mut leaving, &mut selection, &host)?;
                 }

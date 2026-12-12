@@ -9,8 +9,8 @@
 //! - A direct API engine: its own model endpoint (https, or loopback for `local`). The key is read like
 //!   a turn and sent in the provider's authentication header, never in the URL or the stored report.
 //!
-//! Nothing runs at rest: a source is read only when something asks for its catalog, at most once per `FILE_TTL` for the files,
-//! `COMMAND_TTL` for the commands and `API_TTL` for the API engines. A command and an API request run in a background thread, without a window and under `COMMAND_TIMEOUT`,
+//! Nothing runs at rest. Refresh on demand after `FILE_TTL`, `COMMAND_TTL` or `API_TTL`. Opening an engine picker
+//! also rechecks the CLI files, which can change outside AETHER. Picker queries, commands and API requests run in the background,
 //! one at a time per source; whoever asked meanwhile gets the last known list. A failed read keeps that list (in memory,
 //! then the copy saved under AETHER's state folder) and is retried after `RETRY_AFTER`.
 use serde::{Deserialize, Serialize};
@@ -36,9 +36,9 @@ impl Source {
         }
     }
 
-    /// A file is cheap to read and is read where it is asked for; a command and an API request run in the background.
-    fn is_command(self) -> bool {
-        matches!(self, Source::Agy | Source::GentleShell | Source::OpenCode | Source::Api(_))
+    /// Only these sources can be rechecked without a process or network request.
+    fn is_file(self) -> bool {
+        matches!(self, Source::Codex | Source::Claude)
     }
 
     /// How often a source is asked when it has not just failed.
@@ -188,7 +188,7 @@ pub(crate) fn parse_opencode(text: &str) -> Option<Vec<Found>> {
 }
 
 mod cache;
-pub(crate) use cache::{Issue, Snapshot};
+pub(crate) use cache::{Issue, Snapshot, Watch};
 use cache::{Catalogs, Outcome, Report, Request};
 
 fn read_capped(path: &Path) -> Option<String> {
@@ -359,6 +359,21 @@ pub(crate) fn current(source: Source) -> Option<Arc<[Found]>> {
     snapshot(source).list
 }
 
+#[cfg(not(test))]
+fn catalogs() -> &'static Arc<Catalogs> {
+    static CATALOGS: OnceLock<Arc<Catalogs>> = OnceLock::new();
+    CATALOGS.get_or_init(|| Catalogs::new(Box::new(fetch_real), copy_dir()))
+}
+
+impl Watch {
+    pub(crate) fn snapshot(&mut self, source: Source) -> Snapshot {
+        #[cfg(test)]
+        { snapshot(source) }
+        #[cfg(not(test))]
+        { catalogs().observe(self, source, Instant::now(), || Request::new(source)) }
+    }
+}
+
 pub(crate) fn snapshot(source: Source) -> Snapshot {
     #[cfg(test)]
     {
@@ -366,8 +381,7 @@ pub(crate) fn snapshot(source: Source) -> Snapshot {
     }
     #[cfg(not(test))]
     {
-        static CATALOGS: OnceLock<Arc<Catalogs>> = OnceLock::new();
-        CATALOGS.get_or_init(|| Catalogs::new(Box::new(fetch_real), copy_dir())).snapshot(Request::new(source), Instant::now())
+        catalogs().snapshot(Request::new(source), Instant::now())
     }
 }
 

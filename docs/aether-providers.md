@@ -95,7 +95,7 @@ Then: raise the `ROWS` length; update the pins that list engine ids (`registry/t
 claude -p --output-format json --tools "" --restricted --safe-mode --strict-mcp-config --disable-slash-commands
        --no-session-persistence --no-chrome --permission-mode dontAsk --permission-prompts none --model <m>
 ```
-cwd = the empty workspace; the prompt is on stdin. `<m>` is `claude-sonnet-5-5` (default), `claude-opus-5-5`, `claude-fable-5-1` or `claude-haiku-5-5` (the `/model` picker, T9); the old aliases `sonnet`, `opus`, `fable` are still accepted from a stored row or `/model <name>` but are no longer listed.
+cwd = the empty workspace; the prompt is on stdin. `<m>` is the chosen Claude Code model from the shared catalog (seed default: `claude-sonnet-5-5`); the old aliases `sonnet`, `opus`, `fable` are still accepted from a stored row or `/model <name>` but are no longer listed.
 
 | Flag | Source (`claude --help`) | Why |
 | --- | --- | --- |
@@ -146,9 +146,13 @@ codex exec --sandbox read-only --ephemeral --ignore-user-config --ignore-rules -
       --disable multi_agent --disable hooks --disable plugins --disable view_image --disable skill_search --disable tool_suggest
       -c web_search=disabled  [-m <m>]  -
 ```
-cwd = the same empty workspace; the prompt is on stdin (`-`). `-m` is omitted for the model `default` (Codex picks); a listed Codex model (`codex debug models`, visibility `list`: `gpt-6.2-sol`, `gpt-6.2-astra`, `gpt-6.1-sol`, `gpt-6-astra`, `gpt-6.1-terra`, `gpt-6-sol`, `gpt-6-luna`, `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-5.6-luna`) adds `-m <model>`. `o3` was dropped from the table (unverified).
+cwd = the same empty workspace; the prompt is on stdin (`-`). `-m` is omitted for the model `default` (Codex picks); an explicit model adds `-m <model>`. Use the exact visible ID, not a partial name.
 
-**Model discovery.** Open `/model` to see the source and state of a provider's catalog. A successful refresh replaces the list, including when it returns no usable models. Newly announced IDs need no seed edit. A listed name does not prove access, chat support or reasoning support.
+### Model discovery
+
+Open `/model` to see the source and state of a provider's catalog. Native Codex, Claude Code and AGY dispatch use the same lists as the `openai`, `claude` and `agy` engines respectively. DeepSeek uses its own API. Gentle Shell lists its own provider-qualified IDs: a model available through Codex is not necessarily available through Gentle Shell.
+
+Opening the model step rechecks local CLI files in the background, even inside the normal interval. An open picker follows the shared result and requests another check when due. This does not launch Codex or Claude, start a login, or poll APIs every second. A successful refresh replaces the list, including when it returns no usable models. Newly announced IDs need no seed edit. A listed name does not prove access, chat support or reasoning support.
 
 | Connection | Source | On-demand interval |
 | --- | --- | --- |
@@ -167,7 +171,7 @@ The registry declares each source independently of the seed. A compatible engine
 
 Commands and HTTP requests run in the background. Keyed APIs use the credential store then the environment and make no request without a key. Requests reject redirects and cap responses at 4 MiB; incomplete Anthropic pagination does not replace the last list. The OpenAI-compatible name filter is a heuristic, not a capability test. Only known configuration or declared levels supply reasoning choices; AGY encodes levels in its IDs.
 
-**The efforts are captured by the same refresh (T1–T4; S2–S4), last done 2026-11-14.** Each model records its reasoning levels (lowest first) and its default:
+**Seed effort reference (2026-11-14).** These examples describe the seed, not a fixed list of available models. Each model records its reasoning levels (lowest first) and its default:
 - OpenAI: `codex debug models` → `supported_reasoning_levels` and the default level of each `list` model (low … max, plus `ultra` on gpt-6.2-sol, gpt-6.2-astra (both default `low`), gpt-6.1-sol, gpt-6-astra, gpt-6.1-terra, gpt-6-sol, gpt-5.6-sol, gpt-5.6-terra). The hidden entries (`gpt-reserve`, `codex-auto-review`) are not listed: they are not offered by Codex itself. The `default` model (no `-m`) lists the levels every listed model has. Passed as `-c model_reasoning_effort=<level>`.
 - Anthropic: `claude --help` (2.1.325) `--effort low|medium|high|xhigh|max`, and the Anthropic effort page for which model takes which level (`xhigh` is not supported by Opus 4.6 and Sonnet 4.6; default `high`, `medium` on Opus 5.5 and Haiku 5.5). The Mythos models are NOT listed: they are limited availability, not selectable by every account. Passed as `--effort <level>`.
 - DeepSeek: the `thinking_mode` page. `reasoning_effort` is `low|high|max` and only counts with `thinking` enabled; AETHER's own level `none` is thinking off (what it always sent) and stays the default. With any level other than `none` the fixed `max_tokens` cap (4096) is not sent: the API default is 64K in thinking mode (128K with `max`) and the reasoning counts toward it, so the cap would cut the answer.

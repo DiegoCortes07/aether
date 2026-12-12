@@ -220,19 +220,18 @@ fn listed(catalogue: Catalogue, source: Option<Source>, snapshot: &discovery::Sn
 
 /// The rows and provenance/status of one observation. The seed never fills gaps in a successful list.
 pub(crate) fn selection(engine: &str) -> (&'static [Model], String) {
-    let (rows, note, _) = selection_state(engine);
-    (rows, note)
+    selection_with(engine, discovery::snapshot)
 }
 
-/// The picker can replace a pending snapshot once its background query completes.
-pub(crate) fn selection_state(engine: &str) -> (&'static [Model], String, bool) {
+/// A watched picker and a one-shot query project the same source, rows and status.
+pub(crate) fn selection_with(engine: &str, read: impl FnOnce(Source) -> discovery::Snapshot) -> (&'static [Model], String) {
     let catalogue = catalogue(engine);
     let source = registry::get(engine).and_then(|row| row.model_source);
     let snapshot = source.map_or_else(
         || discovery::Snapshot { issue: Some(discovery::Issue::NotEnumerable), ..Default::default() },
-        discovery::snapshot,
+        read,
     );
-    (listed(catalogue, source, &snapshot), catalog_note(source, &snapshot, !seed(catalogue).is_empty()), snapshot.refreshing)
+    (listed(catalogue, source, &snapshot), catalog_note(source, &snapshot, !seed(catalogue).is_empty()))
 }
 
 /// Shared presentation for assistant and launch catalogues. The note never exposes connection URLs or credentials.

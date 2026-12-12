@@ -37,7 +37,7 @@ use super::keys::Dir;
 use super::theme;
 use crate::assistant::engine::{capabilities, EngineCapability};
 use super::tree::CURSOR;
-use crate::assistant::{models, registry};
+use crate::assistant::{discovery, models, registry};
 use ratatui::buffer::Buffer;
 use std::{borrow::Cow, cell::Cell};
 use ratatui::layout::Rect;
@@ -563,7 +563,7 @@ pub(super) struct Picker {
     notice: Option<String>,
     /// `Some` while step 2 is open.
     models: Option<ModelStep>,
-    pending_models: bool,
+    model_watch: discovery::Watch,
     /// `Some` while a Gentle Shell launch choice is open: `models` is then the step it is on.
     flow: Option<Flow>,
     /// `Some` while a launch choice of another program whose catalog confirms efforts is open: the model step is
@@ -608,7 +608,7 @@ impl Default for Picker {
 
 impl Picker {
     pub(super) fn new(caps: &[EngineCapability], current: Option<&str>) -> Self {
-        Self { rows: caps.iter().map(row).collect(), current: current.map(str::to_owned), cursor: 0, chose: false, notice: None, models: None, pending_models: false, flow: None, effort_choice: None, tabs: Vec::new(), tab: 0, purpose: String::new(), choices: Vec::new(), command: String::new() }
+        Self { rows: caps.iter().map(row).collect(), current: current.map(str::to_owned), cursor: 0, chose: false, notice: None, models: None, model_watch: discovery::Watch::default(), flow: None, effort_choice: None, tabs: Vec::new(), tab: 0, purpose: String::new(), choices: Vec::new(), command: String::new() }
     }
 
     /// A picker that is one list (`step`) from the start: the effort modal, a launch choice.
@@ -906,38 +906,43 @@ impl Picker {
     /// Open the provider's snapshot, even if it contains only a status and no selectable models.
     pub(super) fn open_models(&mut self, engine: &'static str, saved: Option<&str>) -> bool {
         if engine == "auto" { return false; }
-        let (models, note, pending) = models::selection_state(engine);
-        self.install_models(engine, saved, models, note, pending);
-        true
-    }
-
-    fn install_models(&mut self, engine: &'static str, saved: Option<&str>, models: &[models::Model], note: String, pending: bool) {
-        let default = models::default_model(engine);
-        let rows = models.iter().map(|m| ModelRow {
-            default: Some(m.name) == default, efforts: m.efforts, ..ModelRow::plain(m.name, m.display)
-        }).collect::<Vec<_>>();
+        self.model_watch = discovery::Watch::default();
+        let (models, note) = models::selection_with(engine, |s| self.model_watch.snapshot(s));
+        let rows = Self::provider_rows(engine, models).collect::<Vec<_>>();
         let cursor = saved.and_then(|s| rows.iter().position(|r| r.name == s)).unwrap_or(0);
         self.models = Some(ModelStep {
             engine, rows, saved: saved.map(str::to_owned), cursor, top: Cell::new(0), query: None,
             list: None, launch: None, note: Some(note), crumb: Vec::new(), why: String::new(), more: false, filter: None,
         });
-        self.pending_models = pending;
         self.chose = false;
         self.notice = None;
+        true
     }
 
-    /// Only follow a request already started by this open picker. Preserve the user's search and cursor.
-    pub(super) fn refresh_pending(&mut self) -> bool {
-        if !self.pending_models { return false; }
-        let Some(step) = self.models.as_ref().filter(|m| m.launch.is_none() && m.list.is_none()) else { return false };
-        let (rows, note, pending) = models::selection_state(step.engine);
-        if pending { return false; }
-        let (engine, saved, query) = (step.engine, step.saved.clone(), step.query.clone());
-        let preferred = step.current().map(|r| r.name.clone());
-        self.install_models(engine, saved.as_deref(), rows, note, pending);
-        if let Some(step) = self.models.as_mut() {
-            if let Some(i) = step.rows.iter().position(|row| Some(&row.name) == preferred.as_ref()) { step.cursor = i; }
+    fn provider_rows(engine: &str, models: &'static [models::Model]) -> impl Iterator<Item = ModelRow> + Clone {
+        let default = models::default_model(engine);
+        models.iter().map(move |m| ModelRow {
+            default: Some(m.name) == default, efforts: m.efforts, ..ModelRow::plain(m.name, m.display)
+        })
+    }
+
+    /// A settled list can change while the picker stays open. Do not disturb the other modals.
+    pub(super) fn refresh_models(&mut self) -> bool {
+        let Some(step) = self.models.as_mut().filter(|m| m.launch.is_none() && m.list.is_none()) else { return false };
+        let (models, note) = models::selection_with(step.engine, |s| self.model_watch.snapshot(s));
+        let rows = Self::provider_rows(step.engine, models);
+        if rows.clone().eq(step.rows.iter().cloned()) {
+            if step.note.as_ref() == Some(&note) { return false; }
+            step.note = Some(note);
+            return true;
         }
+        let preferred = step.current().map(|r| r.name.clone());
+        let query = step.query.take();
+        step.rows = rows.collect();
+        step.note = Some(note);
+        let at = |id: &str| step.rows.iter().position(|r| r.name == id);
+        step.cursor = preferred.as_deref().and_then(at).or_else(|| step.saved.as_deref().and_then(at)).unwrap_or(0);
+        step.top.set(0);
         self.set_filter(query.as_deref());
         true
     }

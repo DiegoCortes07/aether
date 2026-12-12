@@ -1958,6 +1958,47 @@ fn audits(db: &std::path::Path) -> usize {
 }
 
 #[test]
+fn engine_picker_and_model_command_accept_the_native_dispatch_catalog() {
+    use crate::aether::dispatch::models::choices;
+    use crate::assistant::{actions::launch, discovery::{self, Found, Source}};
+
+    let (_dir, db, mut panel) = real_panel();
+    for (program, engine, source, id) in [
+        ("codex", "openai", Source::Codex, "gpt-6.3-astra"),
+        ("claude", "claude", Source::Claude, "claude-future"),
+    ] {
+        let _live = discovery::inject(source, [id, "next-release"].map(|name| Found {
+            id: name.into(), display: None, efforts: None, default_effort: None,
+        }).into());
+        let offered = choices(program);
+        assert!(offered.iter().any(|(model, _)| *model == id));
+        for (model, _) in offered {
+            launch::validate(program, model, "", "").unwrap();
+            let before = audits(&db);
+            assert!(panel.set_provider_model(engine, model), "{engine}/{model}");
+            let memory = Memory::open(&db).unwrap();
+            assert_eq!(memory.engine_settings().engine, engine);
+            assert_eq!(memory.engine_models()[engine], model);
+            assert_eq!(audits(&db), before + 1);
+            assert!(panel.engine_label().unwrap().contains(model));
+        }
+        panel.run_command("model");
+        assert!(panel.note().unwrap().contains(id));
+        let before = audits(&db);
+        panel.run_command(&format!("model {id}"));
+        assert_eq!(stored(&db).0[engine], id);
+        assert_eq!(audits(&db), before + 1);
+        assert!(panel.engine_label().unwrap().contains(id));
+
+        let saved = stored(&db);
+        assert!(!panel.set_provider_model(engine, "not-in-catalog"));
+        panel.run_command("model not-in-catalog");
+        assert_eq!(stored(&db), saved);
+        assert_eq!(Memory::open(&db).unwrap().engine_settings().engine, engine);
+    }
+}
+
+#[test]
 fn a_provider_and_its_model_are_saved_in_one_audited_change_and_the_header_and_note_agree() {
     let (_dir, db, mut panel) = real_panel();
     let before = audits(&db);
