@@ -123,10 +123,10 @@ impl Drop for Mock {
 
 // ---- the engine's side: a real bridge and a fake host ----
 
-struct Host { calls: Mutex<Vec<(String, Value)>>, cancel: Arc<AtomicBool>, cancel_on_call: bool }
+struct Host { tool: &'static str, calls: Mutex<Vec<(String, Value)>>, cancel: Arc<AtomicBool>, cancel_on_call: bool }
 impl ToolHost for Host {
     fn tools(&self) -> Vec<Value> {
-        vec![json!({"name":"echo","description":"Echoes its message","inputSchema":{"type":"object","properties":{"msg":{"type":"string"}},"required":["msg"]}})]
+        vec![json!({"name":self.tool,"description":"Echoes its message","inputSchema":schema()})]
     }
     fn call(&self, name: &str, args: Value) -> (String, bool) {
         self.calls.lock().unwrap().push((name.to_owned(), args.clone()));
@@ -138,8 +138,11 @@ impl ToolHost for Host {
 struct Bridge { label: String, token: String, stop: Arc<AtomicBool>, host: Arc<Host>, thread: Option<std::thread::JoinHandle<()>> }
 impl Bridge {
     fn start(cancel: Arc<AtomicBool>, cancel_on_call: bool) -> Self {
+        Self::with_tool(cancel, cancel_on_call, "echo")
+    }
+    fn with_tool(cancel: Arc<AtomicBool>, cancel_on_call: bool, tool: &'static str) -> Self {
         let (label, token) = (mcp_bridge::new_label(), mcp_bridge::new_token());
-        let host = Arc::new(Host { calls: Mutex::new(Vec::new()), cancel, cancel_on_call });
+        let host = Arc::new(Host { tool, calls: Mutex::new(Vec::new()), cancel, cancel_on_call });
         let dynamic: Arc<dyn ToolHost + Send + Sync> = host.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let thread = mcp_bridge::serve(&label, &token, dynamic, stop.clone()).expect("bind");
@@ -165,8 +168,12 @@ fn runner(wire: Wire, url: &str, effort: Option<&str>) -> ApiNativeRunner {
 }
 
 fn run(wire: Wire, steps: Vec<Step>, s: Setup) -> Run {
+    run_with_tool(wire, steps, s, "echo")
+}
+
+fn run_with_tool(wire: Wire, steps: Vec<Step>, s: Setup, tool: &'static str) -> Run {
     let cancel = Arc::new(AtomicBool::new(false));
-    let bridge = Bridge::start(cancel.clone(), s.cancel_on_call);
+    let bridge = Bridge::with_tool(cancel.clone(), s.cancel_on_call, tool);
     let mock = Mock::new(wire, steps);
     let deltas = Mutex::new(Vec::new());
     let req = NativeRequest { system: "SYSTEM", prompt: "PROMPT", mcp_config: bridge.config(), max_turns: s.max_turns, wall_clock: s.wall_clock, model: None, effort: s.effort, images: &s.images };
@@ -224,19 +231,63 @@ fn a_scripted_model_calls_one_tool_then_answers_on_every_wire() {
 }
 
 #[test]
-fn anthropic_empty_end_turn_after_tool_result_explains_the_missing_reply() {
+fn anthropic_empty_end_turn_after_tool_result_gets_one_text_only_continuation() {
     let wire = Wire::Anthropic;
-    let no_blocks = sse(json!({"type":"message_start","message":{"role":"assistant","content":[]}}))
-        + &sse(json!({"type":"message_delta","delta":{"stop_reason":"end_turn"}}))
+    let start = sse(json!({"type":"message_start","message":{"role":"assistant","content":[],
+        "usage":{"input_tokens":2,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}));
+    let end = sse(json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}))
         + &sse(json!({"type":"message_stop"}));
-    for (final_turn, deltas) in [(no_blocks, vec![]), (says(wire, "", 2, 1), vec![]), (says(wire, " \t", 2, 1), vec![" \t"])] {
-        let r = run(wire, vec![ok(calls(wire, "", "t1", "echo", &[r#"{"msg":"hola"}"#], 1, 1)), ok(final_turn)], setup());
-        let error = r.result.as_ref().err().expect("empty turn is not a successful answer");
-        assert_eq!(error.message, "Anthropic terminó el turno sin texto. Pide un resumen de los pasos realizados antes de repetir la acción.");
-        assert_eq!(error.code, "invalid");
-        assert_eq!(r.deltas, deltas);
+    let thinking = sse(json!({"type":"content_block_start","index":0,"content_block":{"type":"redacted_thinking","data":"opaque"}}))
+        + &sse(json!({"type":"content_block_stop","index":0}));
+    for empty in [start.clone() + &end, start + &thinking + &end, says(wire, "", 2, 1), says(wire, " \t", 2, 1)] {
+        let r = run(wire, vec![
+            ok(calls(wire, "Voy a leer.", "t1", "echo", &[r#"{"msg":"hola"}"#], 1, 1)),
+            ok(empty), ok(says(wire, "Leí hola.", 3, 2)),
+        ], Setup { max_turns: 1, ..setup() });
+        let answer = r.result.as_ref().unwrap_or_else(|e| panic!("{}", e.message));
+        assert_eq!(answer.text, "Leí hola.");
+        assert_eq!(r.deltas.last().unwrap(), "Leí hola.");
+        let usage = answer.usage.unwrap();
+        assert_eq!((usage.input, usage.output), (Some(6), Some(4)));
         assert_eq!(r.tool_calls, [("echo".to_owned(), json!({"msg":"hola"}))]);
-        assert_eq!(r.requests.len(), 2);
+        assert_eq!(r.requests.len(), 3);
+        let (normal, recovery) = (&r.requests[1], &r.requests[2]);
+        assert!(normal.get("tool_choice").is_none());
+        assert_eq!(recovery["tool_choice"], json!({"type":"none"}));
+        let messages = recovery["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 4);
+        assert_eq!(messages[0], normal["messages"][0]);
+        assert_eq!(messages[1], normal["messages"][1]);
+        assert_eq!(messages[2]["content"][0]["tool_use_id"], "t1");
+        assert_eq!(messages[2]["content"][0]["content"], normal["messages"][2]["content"][0]["content"]);
+        assert_eq!(messages[3]["role"], "user");
+        assert!(!messages[3]["content"].as_str().unwrap().trim().is_empty());
+    }
+}
+
+#[test]
+fn anthropic_empty_end_turn_keeps_the_answer_before_a_presentation_tool() {
+    let wire = Wire::Anthropic;
+    let r = run_with_tool(wire, vec![
+        ok(calls(wire, "Hay dos opciones.", "t1", "offer_options", &["{}"], 1, 1)),
+        ok(says(wire, "", 2, 1)),
+    ], setup(), "offer_options");
+    assert_eq!(r.result.as_ref().unwrap_or_else(|e| panic!("{}", e.message)).text, "Hay dos opciones.");
+    assert_eq!(r.requests.len(), 2);
+    assert_eq!(r.tool_calls.len(), 1);
+}
+
+#[test]
+fn anthropic_empty_end_turn_continuation_cannot_loop_or_run_another_tool() {
+    let wire = Wire::Anthropic;
+    for (last, expected) in [(says(wire, "", 3, 1), "invalid"), (calls(wire, "", "t2", "echo", &["{}"], 3, 1), "tool_use")] {
+        let r = run(wire, vec![ok(calls(wire, "", "t1", "echo", &["{}"], 1, 1)), ok(says(wire, "", 2, 1)), ok(last)], setup());
+        assert_eq!(code(&r), expected);
+        if expected == "invalid" {
+            assert!(r.result.as_ref().err().unwrap().message.contains("Pide un resumen"));
+        }
+        assert_eq!(r.requests.len(), 3);
+        assert_eq!(r.tool_calls, [("echo".to_owned(), json!({}))]);
     }
 }
 
@@ -248,6 +299,7 @@ fn anthropic_missing_reply_hint_requires_a_complete_end_turn() {
     let empty = sse(json!({"type":"message_start","message":{"role":"assistant","content":[]}}));
     let invalid = "Anthropic no devolvió una respuesta válida";
     for (body, expected_code, message) in [
+        (full.clone(), "invalid", "Anthropic terminó el turno sin texto. Reformula tu pregunta e inténtalo de nuevo."),
         (full.strip_suffix(stop.as_str()).unwrap().to_owned(), "truncated", "Anthropic no completó la respuesta"),
         (full.replace("end_turn", "stop_sequence"), "invalid", invalid),
         (full + &stop, "invalid", invalid),
@@ -260,6 +312,16 @@ fn anthropic_missing_reply_hint_requires_a_complete_end_turn() {
         assert!(r.tool_calls.is_empty());
         assert_eq!(r.requests.len(), 1);
     }
+}
+
+#[test]
+fn anthropic_incomplete_end_turn_after_a_tool_is_not_continued() {
+    let wire = Wire::Anthropic;
+    let truncated = says(wire, "", 2, 1).replace(&sse(json!({"type":"message_stop"})), "");
+    let r = run(wire, vec![ok(calls(wire, "", "t1", "echo", &["{}"], 1, 1)), ok(truncated)], setup());
+    assert_eq!(code(&r), "truncated");
+    assert_eq!(r.requests.len(), 2);
+    assert_eq!(r.tool_calls.len(), 1);
 }
 
 #[test]
