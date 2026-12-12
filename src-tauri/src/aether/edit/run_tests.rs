@@ -163,35 +163,53 @@ fn timeout_kills_process_tree_and_grandchild() {
 
     std::fs::write(
         project.join("grandchild.cjs"),
-        "const fs = require('node:fs'); setInterval(() => fs.appendFileSync('beat.txt', 'x'), 80);\n",
+        r#"const fs = require('node:fs');
+const beat = () => fs.appendFileSync('beat.txt', 'x');
+beat();
+const timer = setInterval(beat, 80);
+// Bound the fixture's lifetime even if process-tree cleanup regresses.
+setTimeout(() => clearInterval(timer), 60000);
+"#,
     )
     .unwrap();
     std::fs::write(
         project.join("hang.test.mjs"),
-        "import test from 'node:test';\nimport { spawn } from 'node:child_process';\nimport fs from 'node:fs';\ntest('hang', async () => {\n  spawn(process.execPath, ['grandchild.cjs'], { stdio: 'ignore' });\n  while (!fs.existsSync('beat.txt')) { await new Promise((r) => setTimeout(r, 30)); }\n  await new Promise((r) => setTimeout(r, 60000));\n});\n",
+        r#"import test from 'node:test';
+import { spawn } from 'node:child_process';
+import { setTimeout as delay } from 'node:timers/promises';
+
+test('hang', async () => {
+  // Simulate a busy test host taking longer than the former 2.5 s Windows deadline.
+  await delay(3000);
+  spawn(process.execPath, ['grandchild.cjs'], { stdio: 'ignore' });
+  await delay(60000);
+});
+"#,
     )
     .unwrap();
 
+    // The timeout also covers node --test starting its worker and the grandchild.
+    // Give Windows the same cold-start budget as other hosts during a full run.
+    let timeout = Duration::from_secs(10);
     let started = Instant::now();
     let run = run_allowed_with_scratch(
         &project,
         "node --test hang.test.mjs",
-        Some(Duration::from_millis(if cfg!(windows) { 2500 } else { 10_000 })), // a loaded Linux box may take seconds to start node
+        Some(timeout),
         scratch.clone(),
         &stop,
     )
     .unwrap();
     assert_eq!(run.outcome, RunOutcome::TimedOut, "{run:?}");
-    assert!(started.elapsed() < Duration::from_secs(15));
+    assert!(started.elapsed() < timeout + Duration::from_secs(5), "{run:?}");
 
-    let before = std::fs::metadata(project.join("beat.txt"))
-        .map(|m| m.len())
-        .unwrap_or(0);
-    assert!(before > 0, "grandchild should have written heartbeat");
+    let heartbeat = project.join("beat.txt");
+    let before = std::fs::metadata(&heartbeat)
+        .unwrap_or_else(|err| panic!("missing grandchild heartbeat: {err}; {run:?}"))
+        .len();
+    assert!(before > 0, "grandchild should have written heartbeat: {run:?}");
     std::thread::sleep(Duration::from_millis(500));
-    let after = std::fs::metadata(project.join("beat.txt"))
-        .map(|m| m.len())
-        .unwrap_or(0);
+    let after = std::fs::metadata(&heartbeat).unwrap().len();
     assert_eq!(before, after, "grandchild must be dead after timeout");
 
     let _ = std::fs::remove_dir_all(&project);
