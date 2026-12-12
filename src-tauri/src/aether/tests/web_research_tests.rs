@@ -95,6 +95,36 @@ fn web_research_explains_the_alternative_when_the_engine_has_no_search() {
 }
 
 #[test]
+fn web_research_codex_and_antigravity_offer_a_named_choice_not_a_cli_turn() {
+    // Neither native-chat runner proves both isolated search and structured sources.
+    assert!(crate::assistant_codex::OpenAiProvider::detect().native_search().is_none());
+    assert!(crate::assistant_agy::AgyProvider::detect().native_search().is_none());
+    let r = rig(&[], none());
+    let calls = fake(&r, Ok(EVIDENCE));
+    for (id, name) in [("openai", "Codex"), ("agy", "Antigravity")] {
+        r.aether.assistant.set_engine(id, false, 1).unwrap();
+        let card = r.aether.say(REQUEST).unwrap().reply;
+        for expected in [name, "/provider", "TAVILY_API_KEY_FILE", "https://api.tavily.com/search", QUERY] {
+            assert!(card.contains(expected), "{card}");
+        }
+        r.aether.say("no").unwrap();
+    }
+    assert!(calls.lock().unwrap().is_empty() && r.prompts().is_empty());
+}
+
+#[test]
+fn web_research_a_change_of_engine_invalidates_even_a_tavily_approval() {
+    let r = rig(&[], none());
+    let calls = fake(&r, Ok(EVIDENCE));
+    r.aether.assistant.set_engine("agy", false, 1).unwrap();
+    assert!(r.aether.say(REQUEST).unwrap().reply.contains(QUERY));
+    r.aether.assistant.set_engine("openai", false, 2).unwrap();
+    assert!(r.aether.say("sí").unwrap().reply.contains("cambió"));
+    assert!(calls.lock().unwrap().is_empty() && r.aether.question_expires().is_none());
+    assert!(!r.memory.audit_list(100).iter().any(|row| row.action_kind == "web_search"));
+}
+
+#[test]
 fn web_research_offline_never_opens_a_card_or_sends_a_query() {
     // Isolate this process-wide switch from every other test in the suite.
     if std::env::var_os("RADAR_OFFLINE_SEARCH_TEST").is_none() {

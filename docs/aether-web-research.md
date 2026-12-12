@@ -27,6 +27,14 @@ The CLI (`claude`) uses its existing login and the chosen model in a separate, r
 
 The installed CLI must support the restricted flags, the SDK permission protocol and the [structured WebSearch result](https://code.claude.com/docs/en/agent-sdk/typescript). AETHER requires the authorization and result to match the tool call. It rejects unsupported streams rather than guessing from text. The CLI timeout is 60 seconds; the CLI and direct API response limits are 256 KiB.
 
+### Other engines
+
+- **Codex CLI (`openai`)** is not the OpenAI API. Its own search switch is not enough: AETHER cannot restrict the CLI to a single approved tool and reliably bind source URLs to a search through this adapter. Regular Codex turns keep web search disabled.
+- **Antigravity (`agy`)** has a restricted agent for AETHER tools. The current ACP integration does not establish both a search-only permission boundary and a structured source contract for `search_web`. AETHER leaves that built-in disabled.
+- **OpenCode, DeepSeek, local and other compatible endpoints** do not inherit search just because they support tools or a compatible chat format.
+
+For these engines, respond **no** to decline Tavily, then use `/provider` to switch and ask again. AETHER never reuses an earlier approval.
+
 ## Use Tavily explicitly
 
 Type **«Investiga con Tavily el calendario de eclipses»** (`Research with Tavily …` also works). The destination is [Tavily's search endpoint](https://docs.tavily.com/documentation/api-reference/endpoint/search), `https://api.tavily.com/search`. The prefix is not sent. Tavily receives the topic in basic search mode; AETHER asks the configured assistant to summarize excerpts of up to 1,200 characters, not full pages.

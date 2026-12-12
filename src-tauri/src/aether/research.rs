@@ -45,11 +45,18 @@ impl Target {
         let destination = self.destination();
         if let Some(n) = &self.native {
             format!("enviar una consulta pública a {} ({destination}) para una búsqueda web", n.label)
-        } else if self.explicit_tavily {
-            format!("enviar una consulta pública a Tavily ({destination})")
         } else {
-            format!("consultar Tavily ({destination}; requiere TAVILY_API_KEY_FILE) como alternativa a {} (sin búsqueda nativa aislada)", self.engine)
+            format!("enviar una consulta pública a Tavily ({destination})")
         }
+    }
+
+    fn alternative(&self) -> Option<String> {
+        if self.native.is_some() || self.explicit_tavily { return None; }
+        let name = match self.engine {
+            "agy" => "Antigravity",
+            id => crate::assistant::registry::get(id).map_or(id, |engine| engine.label),
+        };
+        Some(format!("{name}: sin búsqueda nativa aislada en AETHER. Puedes usar Tavily con TAVILY_API_KEY_FILE o responder «no» y cambiar de motor con /provider."))
     }
 
     fn failure(&self) -> String {
@@ -240,7 +247,8 @@ impl Aether {
         let query = explicit.unwrap_or(query);
         if let Err(why) = validate_query(query) { return why; }
         let target = Target::resolve(engine, explicit.is_some());
-        match self.ask_op(Op::WebSearch { query: query.to_owned(), target }, vec![]) {
+        let note = target.alternative();
+        match self.ask_op_noted(Op::WebSearch { query: query.to_owned(), target }, vec![], note) {
             ToolOutcome::Ask(question) => question,
             ToolOutcome::Result(_) => unreachable!("ask_op always opens a confirmation"),
         }
