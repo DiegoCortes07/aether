@@ -1491,6 +1491,53 @@ pub(in crate::aether) mod tests {
     }
 
     #[test]
+    fn worktrees_integrate_rechecks_the_corrected_branch_after_a_failed_full_suite() {
+        let repo = temp_repo();
+        write_project_config(&repo.repo, json!([{ "run": "node scripts/verify.mjs full" }]), json!([]));
+        // Reproduce the libtest failure seen during integration without nesting the entire suite.
+        commit_file(&repo.repo, "scripts/verify.mjs", r#"import { readFileSync } from 'node:fs';
+if (process.argv[2] !== 'full') throw new Error('expected full verification');
+if (readFileSync('candidate.txt', 'utf8').trim() !== 'fixed') {
+  console.log('failures:\n    aether::edit::run_tests::timeout_kills_process_tree_and_grandchild\n');
+  console.log('test result: FAILED. 6286 passed; 1 failed; 0 ignored; 0 measured');
+  process.exitCode = 1;
+}
+"#);
+        let before = git_head(&repo.repo);
+        let wt = add_worktree(&repo, "wt-retry", "feat/retry");
+        commit_file(&wt, "candidate.txt", "broken");
+        let original = git_head(&wt);
+        let args = json!({ "folder": repo.repo.to_string_lossy() });
+        let apply = one_call("worktrees_integrate_apply", args.clone());
+        let attempt = || {
+            let h = harness(&[&apply], &repo.root);
+            let plan = Call { tool: "worktrees_integrate_plan".into(), args: args.clone() };
+            let ToolOutcome::Result(raw) = h.aether.run_tool(&plan, 32_000) else {
+                panic!("expected a dry run");
+            };
+            let plan: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(plan["mode"], "dry-run");
+            assert!(plan["entries"].as_array().unwrap().iter().any(|e| {
+                e["branch"] == "feat/retry" && e["action"] == "integrate"
+            }), "{plan}");
+            assert_eq!(git_head(&repo.repo), before);
+            h.aether.say("integra los cambios").unwrap();
+            integration_outcome(&h)
+        };
+
+        let failure = attempt();
+        assert!(failure.contains("verificación falló") && failure.contains("código 1"), "{failure}");
+        assert!(failure.contains("aether::edit::run_tests::timeout_kills_process_tree_and_grandchild"), "{failure}");
+        assert_eq!(git_head(&repo.repo), before);
+        assert_eq!(git_head(&wt), original);
+
+        commit_file(&wt, "candidate.txt", "fixed");
+        let success = attempt();
+        assert!(success.contains("feat/retry: integrada"), "{success}");
+        assert_eq!(std::fs::read_to_string(repo.repo.join("candidate.txt")).unwrap(), "fixed");
+    }
+
+    #[test]
     fn approving_worktrees_integrate_apply_integrates_cleans_up_never_pushes_and_preserves_dirty() {
         let repo = temp_repo();
         let bare = repo.root.join("origin.git");
