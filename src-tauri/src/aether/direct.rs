@@ -25,9 +25,12 @@ use crate::assistant::clean;
 use crate::terminal::protocol::SessionInfo;
 
 pub(in crate::aether) mod mission;
+pub(in crate::aether) mod mission_review;
 pub(in crate::aether) mod deliver;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod mission_review_tests;
 mod roots;
 mod work;
 

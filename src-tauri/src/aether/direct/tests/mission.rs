@@ -155,6 +155,42 @@ fn discard(r: &Rig, mission: &str) -> Direct { r.direct("discard_mission", serde
 fn resolve(r: &Rig, mission: &str) -> Direct { r.direct("resolve_mission", serde_json::json!({ "mission": mission })) }
 
 #[test]
+fn typed_merge_reviews_recorded_handoff_and_real_diff_before_asking_without_mutating() {
+    let r = rig();
+    let (tree, _, hosted) = dispatched(&r, "review-me");
+    stopped(&r, "review-me", &hosted);
+    std::fs::create_dir_all(tree.join("src")).unwrap();
+    commit_file(&tree, "src/lib.rs", "pub fn reviewed() -> bool { true }\n");
+
+    let id = r.aether.missions.lock().unwrap().iter().find(|m| m.hosted == hosted).unwrap().request.id.clone();
+    let handoff_root = r.t.root.join("mission-review-handoffs");
+    let handoff_path = handoff_root.join("aether").join("handoffs").join(format!("{id}.md"));
+    std::fs::create_dir_all(handoff_path.parent().unwrap()).unwrap();
+    std::fs::write(&handoff_path, format!("# Handoff\n\n## acceptance\n\nDo not expose token=supersecretvalue. Verify `src/lib.rs` returns true.\n\n## finish\n\nDone.\n")).unwrap();
+    *r.aether.handoff_store.lock().unwrap() = Some(crate::aether::edit::handoff::HandoffStore::new(handoff_root));
+    let pointer = format!("{} ", crate::aether::agents::HANDOFF_TASK)
+        + &handoff_path.to_string_lossy();
+    r.aether.missions.lock().unwrap().iter_mut().find(|m| m.request.id == id).unwrap().request.task = pointer;
+
+    let base_before = git(&r.t.repo, &["rev-parse", "HEAD"]);
+    let branch_before = git(&tree, &["rev-parse", "HEAD"]);
+    let prompt_count = r.model.1.lock().unwrap().len();
+    let result = merge(&r, "review-me");
+
+    let Direct::Asked(question) = result else { panic!("merge asks after review: {result:?}") };
+    let prompt = r.model.1.lock().unwrap().get(prompt_count).cloned().expect("a fresh reviewer inference");
+    assert_eq!(r.model_calls(), 1, "the direct `/merge` runs one separate review inference, not another chat/tool turn");
+    assert!(prompt.contains("Verify `src/lib.rs` returns true"), "recorded acceptance reaches the reviewer");
+    assert!(prompt.contains("pub fn reviewed() -> bool"), "the real mission diff reaches the reviewer");
+    assert!(!prompt.contains("supersecretvalue"), "handoff secrets are masked before inference");
+    assert!(prompt.contains("truncated") || prompt.contains("complete within the captured bounds"));
+    assert!(question.contains("Revisión independiente") && card(&r).contains("Revisión independiente"), "review is visible before the yes");
+    assert_eq!(git(&r.t.repo, &["rev-parse", "HEAD"]), base_before, "asking must not integrate");
+    assert_eq!(git(&tree, &["rev-parse", "HEAD"]), branch_before, "review must not modify the mission branch");
+    assert!(r.audit("aether_merge_mission").is_empty(), "asking is not an integration audit");
+}
+
+#[test]
 fn resolve_refuses_missing_and_nonconflicting_missions_without_a_card() {
     let r = rig();
     let (tree, _, host) = dispatched(&r, "clean");
@@ -255,7 +291,7 @@ fn resolve_case(case: ResolutionCase) {
         assert!(result.contains(reason) && !result.contains("/merge"), "{result}");
         assert!(matches!(merge(&r, "resolve-beta"), Direct::Refused(_)));
     }
-    assert_eq!(r.model_calls(), 0);
+    assert_eq!(r.model_calls(), 2 + usize::from(accepted), "review alpha, beta and only an accepted resolution");
 }
 
 #[test]
@@ -598,7 +634,7 @@ fn set_plan(r: &Rig, slug: &str, change: impl Fn(&mut crate::aether::dispatch::w
 }
 
 #[test]
-fn merge_says_what_it_will_do_then_merges_no_ff_only_after_the_yes_audited_and_without_the_model() {
+fn merge_says_what_it_will_do_then_merges_no_ff_only_after_the_yes_audited_and_with_one_review() {
     let r = rig();
     let (tree, branch, hosted) = dispatched(&r, "m1");
     stopped(&r, "m1", &hosted);
@@ -607,7 +643,7 @@ fn merge_says_what_it_will_do_then_merges_no_ff_only_after_the_yes_audited_and_w
     let before = snapshot(&r.t.repo);
     let head = before[0].clone();
     let Direct::Asked(question) = merge(&r, "m1") else { panic!("asks") };
-    assert!(question.starts_with(&format!("Para esto necesito tu OK: voy a integrar la rama {branch} de la misión «m1» (1 commit; 1 file changed, 1 insertion(+), hasta el commit {})", &tip[..7])), "{question}");
+    assert!(question.contains(&format!("Para esto necesito tu OK: voy a integrar la rama {branch} de la misión «m1» (1 commit; 1 file changed, 1 insertion(+), hasta el commit {})", &tip[..7])), "{question}");
     for part in [format!("en tu rama main de {} (commit {})", r.repo(), &head[..7]), "con git merge --no-ff --no-edit".into(), "si hay conflictos lo aborto".into(),
         "no subo nada (sin push), no toco otras ramas y conservo la rama y el worktree de la misión. ¿Lo hago?".into()] {
         assert!(question.contains(&part), "{part}: {question}");
@@ -641,7 +677,7 @@ fn merge_says_what_it_will_do_then_merges_no_ff_only_after_the_yes_audited_and_w
     // Merged once: the branch has nothing new for main any more.
     let why = refused(&r, || merge(&r, "m1"));
     assert_eq!(why, format!("la rama {branch} no tiene commits que no estén ya en main: no hay nada que integrar"));
-    assert_eq!(r.model_calls(), 0, "neither the command nor its yes reached the model");
+    assert_eq!(r.model_calls(), 1, "the typed merge requested exactly one independent review; its yes and the later refusal did not call the model");
 }
 
 #[test]
@@ -739,7 +775,7 @@ fn merge_refuses_a_source_with_tracked_changes_on_another_branch_or_mid_operatio
     std::fs::remove_dir(r.t.repo.join(".git").join("rebase-merge")).unwrap();
     assert!(matches!(merge(&r, "m3"), Direct::Asked(_)), "with all of that fixed it asks");
     assert!(r.audit("aether_merge_mission").is_empty());
-    assert_eq!(r.model_calls(), 0);
+    assert_eq!(r.model_calls(), 2, "only the two requests that reached confirmation are reviewed");
 }
 
 #[test]
@@ -773,7 +809,7 @@ fn a_merge_whose_branch_or_source_moved_after_the_question_merges_nothing_and_sa
     assert!(r.audit("aether_merge_mission").is_empty(), "no approved row for what never ran");
     let failed = r.events.lock().unwrap().iter().filter(|e| matches!(e, AetherEvent::Tool { tool, ok: false, .. } if tool == "aether_merge_mission")).count();
     assert_eq!(failed, 3);
-    assert_eq!(r.model_calls(), 0);
+    assert_eq!(r.model_calls(), 3, "one independent review per merge question");
 }
 
 #[test]
@@ -816,7 +852,7 @@ fn merge_integrates_exactly_the_commit_the_card_showed_even_when_the_branch_move
     assert_eq!(git(&r.t.repo, &["rev-list", "--parents", "-n", "1", "HEAD"]), format!("{again} {merged} {late}"));
     assert!(r.t.repo.join("late-1.txt").is_file() && !r.t.repo.join("late-2.txt").exists() && !r.t.repo.join("late-3.txt").exists());
     assert_eq!(git(&r.t.repo, &["rev-list", "--count", &format!("main..refs/heads/{branch}")]), "2");
-    assert_eq!(r.model_calls(), 0);
+    assert_eq!(r.model_calls(), 2, "one independent review per merge question");
 }
 
 #[test]
@@ -859,7 +895,7 @@ fn a_conflicting_merge_is_aborted_and_leaves_the_repository_exactly_as_it_was() 
     assert!(git(&r.t.repo, &["rev-parse", &format!("refs/heads/{branch}")]).len() == 40, "the mission's branch stays");
     assert_eq!(r.audit("aether_merge_mission"), [(true, "failed".to_owned())]);
     assert_eq!(row(&r, "m5")["merged"], serde_json::Value::Null);
-    assert_eq!(r.model_calls(), 0);
+    assert_eq!(r.model_calls(), 1, "one independent review per merge question");
 }
 
 #[test]
@@ -873,7 +909,7 @@ fn merge_warns_while_the_agent_runs_and_refuses_a_mission_that_did_not_record_it
     // Dispatched on a detached HEAD: there is no branch to integrate into.
     set_plan(&r, "m6", |p| p.source_branch = None);
     assert_eq!(refused(&r, || merge(&r, "m6")), "no sé de qué rama salió esta misión: tu repositorio no estaba en ninguna rama (HEAD suelto) cuando se despachó; intégrala tú con git");
-    assert_eq!(r.model_calls(), 0);
+    assert_eq!(r.model_calls(), 1, "one independent review per merge question");
 }
 
 #[test]
@@ -919,7 +955,7 @@ fn merge_and_discard_are_typed_commands_only_the_model_can_neither_run_nor_propo
     assert_eq!(snapshot(&r.t.repo), before);
     assert!(tree.join("feature.txt").is_file());
     assert!(r.audit("aether_merge_mission").is_empty() && r.audit("aether_discard_mission").is_empty(), "nothing ran, nothing is audited");
-    assert_eq!(r.model_calls(), 0);
+    assert_eq!(r.model_calls(), 1, "one independent review per merge question");
 }
 
 #[test]
@@ -1047,7 +1083,7 @@ fn discard_sees_the_agent_a_restart_started_in_the_missions_worktree() {
     assert!(question.contains(&format!("; ojo: su agente sigue activo (t-{new}) y solo se integra lo que ya está commiteado ahora. ¿Lo hago?")), "{question}");
     assert_eq!(r.aether.say("no").unwrap().reply, "Cancelado. No hice nada.");
     assert!(r.audit("aether_discard_mission").is_empty() && r.audit("aether_merge_mission").is_empty());
-    assert_eq!(r.model_calls(), 0);
+    assert_eq!(r.model_calls(), 1, "one independent review per merge question");
 }
 
 #[test]
@@ -1197,7 +1233,7 @@ fn a_spoken_yes_never_merges_or_discards_and_says_so_in_its_own_words() {
         assert_eq!(r.aether.say_with("no", true).unwrap().reply, "Cancelado. No hice nada.");
     }
     assert!(r.audit("aether_merge_mission").is_empty() && r.audit("aether_discard_mission").is_empty());
-    assert_eq!(r.model_calls(), 0);
+    assert_eq!(r.model_calls(), 1, "one independent review per merge question");
 }
 
 #[test]

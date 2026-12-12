@@ -4556,7 +4556,12 @@ impl Aether {
     }
 
     /// `ask_op`, with `note` (a budget reason or warning) on the card and in the question.
-    pub(in crate::aether) fn ask_op_noted(&self, op: Op, danger: Vec<String>, note: Option<String>) -> ToolOutcome {
+    pub(in crate::aether) fn ask_op_noted(&self, mut op: Op, danger: Vec<String>, note: Option<String>) -> ToolOutcome {
+        // No pending operation (or ticking question deadline) while a reviewer reads the patch.
+        let review = self.integration_review(&mut op);
+        if review.is_some() && self.stop.load(Ordering::SeqCst) {
+            return self.refuse(op.kind(), "revisión cancelada; no se pidió integrar nada");
+        }
         self.drop_pending();
         self.waiting_row(WAITING_CONFIRMATION);
         let mut what = op_summary(&op);
@@ -4564,8 +4569,16 @@ impl Aether {
         let question = self.ask_text(&what, &danger);
         let question = match &note { Some(note) => format!("{note}\n{question}"), None => question };
         let expires_at = crate::collector::now_ms() + QUESTION_MS;
-        let what = format!("{what}{}{}", op_details(&op), note.as_ref().map(|n| format!("\n{n}")).unwrap_or_default());
-        self.emit(AetherEvent::Confirm { title: op.kind().into(), what, danger: danger.clone(), parts: op_parts(&op), question: question.clone(), expires_at });
+        let mut what = format!("{what}{}{}", op_details(&op), note.as_ref().map(|n| format!("\n{n}")).unwrap_or_default());
+        let mut parts = op_parts(&op);
+        let question = if let Some(report) = review {
+            // The TUI draws structured parts instead of `what`. Quote findings as data, never as the action.
+            what.push_str(&format!("\n{report}"));
+            let question = format!("{report}\n\n{question}");
+            parts.push(ConfirmPart::data("Revisión independiente", report));
+            question
+        } else { question };
+        self.emit(AetherEvent::Confirm { title: op.kind().into(), what, danger: danger.clone(), parts, question: question.clone(), expires_at });
         self.state(if danger.is_empty() { "esperando" } else { "peligro" });
         *self.pending.lock().unwrap() = Some(Pending::Op { op, danger, expires_at, transport: crate::persistence::current_transport() });
         ToolOutcome::Ask(question)

@@ -62,6 +62,8 @@ pub(in crate::aether) struct IntegrateOp {
     // Keep the approved candidate inputs, not a verification result. A fresh plan
     // must still match when the background job starts, including for "only".
     approved_batch: Option<(String, Box<integrate::Plan>)>,
+    // Single-branch plans need the same protection against a post-review commit as batches.
+    pub(super) reviewed_tips: Vec<(String, String)>,
 }
 
 fn batch_inputs(plan: &integrate::Plan) -> Result<Option<(String, Box<integrate::Plan>)>, String> {
@@ -378,6 +380,15 @@ pub(in crate::aether) fn run_integrate_with(op: &IntegrateOp, step: &mut dyn FnM
 
     if batch_inputs(&plan)? != op.approved_batch {
         return Err("el lote cambió desde la confirmación; vuelve a pedir la integración para revisar el nuevo plan".into());
+    }
+    if !op.reviewed_tips.is_empty() {
+        let selected = plan.entries.iter().filter(|e| e.action == integrate::Action::Integrate);
+        let unchanged = selected.clone().filter_map(|e| e.branch.as_ref()).eq(&op.to_integrate)
+            && op.reviewed_tips.iter().all(|(branch, tip)| selected.clone().any(|e|
+                e.branch.as_ref() == Some(branch) && e.head.as_ref() == Some(tip)));
+        if !unchanged {
+            return Err("la selección o el commit revisado cambió desde la confirmación; vuelve a pedir la integración".into());
+        }
     }
     let batch = plan.verifies_batch().then(|| op.to_integrate.join(", "));
     let mut branch = String::new();
@@ -1043,6 +1054,7 @@ pub(in crate::aether) fn prepare_integrate_op(
         verify_steps,
         build_steps,
         approved_batch: batch_inputs(plan)?,
+        reviewed_tips: Vec::new(),
     };
     Ok((op, danger))
 }
@@ -1308,6 +1320,7 @@ pub(in crate::aether) mod tests {
             strategy: config::Strategy::Merge,
             to_integrate: vec!["feat/slow".into()],
             approved_batch: None,
+            reviewed_tips: Vec::new(),
             to_cleanup: vec![],
             skipped: 0,
             verify_steps: vec![],
@@ -1521,6 +1534,7 @@ pub(in crate::aether) mod tests {
             strategy: config::Strategy::Merge,
             to_integrate: vec!["feat/a".into()],
             approved_batch: None,
+            reviewed_tips: Vec::new(),
             to_cleanup: vec![],
             skipped: 0,
             verify_steps: vec![],

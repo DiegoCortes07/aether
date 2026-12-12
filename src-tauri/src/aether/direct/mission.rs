@@ -72,6 +72,10 @@ pub(in crate::aether) struct MergeOp {
 }
 
 impl MergeOp {
+    pub(in crate::aether) fn review_binding(&self) -> (&str, &str, &str, &str) {
+        (&self.id, &self.plan.branch, &self.facts.source_head, &self.facts.tip)
+    }
+
     pub(in crate::aether) fn target(&self) -> String {
         format!("{} | {} <- {} | {}", self.plan.repo.to_string_lossy(), self.facts.source_branch, self.plan.branch, short(&self.facts.tip))
     }
