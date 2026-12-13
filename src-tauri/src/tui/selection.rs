@@ -147,15 +147,18 @@ impl Selection {
         }
     }
 
-    /// The selected text of `buf`: each row's selected cells, the blank end of a row dropped, rows joined by `\n`. A wide
-    /// character counts once (the cell after it only holds its second half).
-    pub(crate) fn text(&self, buf: &Buffer) -> String {
-        if self.is_empty() {
-            return String::new();
-        }
+    /// Only a released, still-valid transcript range may become part of a message.
+    pub(super) fn transcript_range(&self) -> Option<(usize, usize)> {
+        let log = self.logical.as_ref()?;
+        if self.held || self.is_empty() { return None; }
+        Some((log.anchor.0.min(log.head.0), log.anchor.0.max(log.head.0)))
+    }
+
+    /// Reuse the exact copied cells; a quote need not materialize a multi-megabyte drag.
+    pub(super) fn transcript_text(&self, max_bytes: usize) -> Option<String> {
         if let (Some(log), Some(area)) = (&self.logical, self.bounds) {
             let (start, end) = (log.anchor.min(log.head), log.anchor.max(log.head));
-            let mut out = Vec::new();
+            let mut out = String::new();
             for y in start.0..=end.0.min(log.rows.len().saturating_sub(1)) {
                 let mut row = Buffer::empty(Rect::new(0, 0, area.width, 1));
                 row.set_line(0, 0, &log.rows[y], area.width);
@@ -168,10 +171,22 @@ impl Selection {
                     if (from..=to).contains(&x) { text.push_str(symbol); }
                     x = x.saturating_add(Span::raw(symbol).width().max(1) as u16);
                 }
-                out.push(text.trim_end().to_owned());
+                if y != start.0 { out.push('\n'); }
+                out.push_str(text.trim_end());
+                if out.len() >= max_bytes { break; }
             }
-            return out.join("\n");
+            return Some(out);
         }
+        None
+    }
+
+    /// The selected text of `buf`: each row's selected cells, the blank end of a row dropped, rows joined by `\n`. A wide
+    /// character counts once (the cell after it only holds its second half).
+    pub(crate) fn text(&self, buf: &Buffer) -> String {
+        if self.is_empty() {
+            return String::new();
+        }
+        if let Some(text) = self.transcript_text(usize::MAX) { return text; }
         let area = buf.area;
         let (start, end) = self.ordered();
         let mut rows = Vec::new();

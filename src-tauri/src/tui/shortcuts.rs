@@ -97,6 +97,7 @@ pub(crate) const SHORTCUTS: &[Shortcut] = &[
     row("Ctrl+D", RADAR_Y_ENTRADA, "con la entrada vacía, dos veces para salir"),
     row("Ctrl+F", RADAR_Y_ENTRADA, "buscar en la conversación, también en detalles plegados"),
     row("Alt+S / Alt+O", ENTRADA, "recorrer títulos / abrir o cerrar la sección marcada (también con clic)"),
+    row("Alt+C", ENTRADA, "citar la selección de una respuesta; sin selección, quitar la cita"),
     row("Ctrl+O", ENTRADA, "desplegar o plegar la actividad en foco del chat: cada llamada, sobre qué actuó y cuánto tardó"),
     row("←", ENTRADA, "con entrada vacía, abrir, recorrer o cerrar la actividad de integración"),
     row("Alt+R", ENTRADA, "preparar la respuesta de integración en la entrada vacía, sin enviarla"),

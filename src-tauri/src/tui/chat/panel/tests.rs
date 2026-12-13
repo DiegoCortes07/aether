@@ -2426,6 +2426,49 @@ fn reversed(terminal: &Terminal<TestBackend>) -> usize {
 }
 
 #[test]
+fn quote_selection_previews_removes_and_only_sends_with_a_question() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    let seed = || fixture(vec![turn("aether", "Puedes reanudarlo aquí.")], false);
+    let quote = || Event::Key(KeyEvent::new_with_kind(KeyCode::Char('c'), KeyModifiers::ALT, KeyEventKind::Press));
+    for (w, h) in [(80, 24), (120, 30)] {
+        let mut script = VecDeque::from([press(KeyCode::Char('i'))]);
+        let baseline = selection_script(script.clone(), seed().2, w, h);
+        let (first, last) = find(&baseline, "reanudarlo");
+        let at = |kind, (column, row)| Event::Mouse(MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE });
+        script.extend([at(MouseEventKind::Down(MouseButton::Left), first), at(MouseEventKind::Up(MouseButton::Left), last), quote()]);
+        let (fake, _, panel) = seed();
+        let preview = selection_script(script.clone(), panel, w, h);
+        find(&preview, "«reanudarlo»");
+        assert!(said(&fake).is_empty());
+        assert_eq!(crate::tui::clipboard::get().unwrap().as_deref(), Some("reanudarlo"));
+        let mut removed = script.clone();
+        removed.push_back(quote());
+        let cleared = selection_script(removed, seed().2, w, h);
+        assert!(!cleared.backend().buffer().content().iter().any(|c| c.symbol() == "«"));
+
+        let (fake, _, panel) = seed();
+        fake.release.send(Ok(())).unwrap();
+        script.extend(typed("¿Qué significa?"));
+        script.push_back(press(KeyCode::Enter));
+        let sent = selection_script(script, panel, w, h);
+        assert_eq!(said(&fake), ["> reanudarlo\n\n¿Qué significa?"]);
+        find(&sent, "> reanudarlo");
+    }
+}
+
+#[test]
+fn quote_selection_cannot_answer_a_pending_confirmation() {
+    let (fake, tx, mut panel) = fixture(vec![turn("aether", "sí")], false);
+    ask(&fake, &tx, &[], crate::collector::now_ms() + 60_000);
+    panel.poll();
+    assert_eq!(panel.question_keys(), Question::Plain);
+    assert_eq!(panel.submit_quoted("> sí\n\nsí", vec![], None), Submit::Unavailable);
+    assert!(said(&fake).is_empty());
+    assert_eq!(panel.question_keys(), Question::Plain);
+    assert_eq!(panel.queue_len(), 0);
+}
+
+#[test]
 fn a_drag_over_a_message_in_input_focus_copies_exactly_that_message() {
     let words = "respuesta para copiar";
     let seeded = || fixture(vec![turn("aether", words)], false).2;

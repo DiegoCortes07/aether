@@ -640,6 +640,22 @@ fn kev(code: K, mods: M) -> KeyEvent {
 }
 
 #[test]
+fn quote_selection_is_bounded_and_empty_enter_does_not_send_it() {
+    let mut s = State::default();
+    s.handle(ch('i'));
+    s.set_quote(&format!("\x1b[31mtexto\n/clear\n{}", "界".repeat(1000)));
+    assert_eq!(s.handle(key(K::Enter)), Action::None);
+    assert!(!s.quote.as_ref().unwrap().contains('\x1b'));
+    assert!(s.quote.as_ref().unwrap().chars().count() <= 512);
+    s.handle(ch('a'));
+    let Action::SubmitQuoted(text) = s.handle(key(K::Enter)) else { panic!("expected a quoted message") };
+    assert!(text.starts_with("> texto\n> /clear\n> ") && text.ends_with("\n\na"));
+    s.restore_submitted(&text);
+    assert_eq!(s.text(), "a");
+    assert!(s.quote.is_some());
+}
+
+#[test]
 fn layered_answers_use_only_plain_alt_in_the_composer() {
     let mut s = State::default();
     s.handle(ch('i'));

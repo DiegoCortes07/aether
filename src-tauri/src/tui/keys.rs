@@ -363,6 +363,9 @@ pub(crate) enum Action {
     CancelTurn,
     /// Enter in plain input: the typed text (the input is cleared, focus stays in the input).
     Submit(String),
+    /// Only a typed question may carry the quote, never a button or an approval shortcut.
+    SubmitQuoted(String),
+    QuoteSelection,
     /// A click on a suggested reply (rule 26): the loop copies the text into the input (`State::fill`); nothing is sent.
     Fill(String),
     /// Enter in command mode, or on a plain line starting with `/`: the command text without its prefix.
@@ -491,6 +494,7 @@ impl SecretTarget {
 #[derive(Debug, Default)]
 pub(crate) struct State {
     pub(crate) focus: Focus,
+    pub(crate) quote: Option<String>,
     /// What the radar and the quota panel showed in the last frame, in rows (chat-libre-segundo-plano S3): the layout every
     /// frame and every click goes through sizes them by it (`sync_fit`).
     pub(crate) fit: super::layout::Fit,
@@ -590,6 +594,7 @@ struct Filter {
 
 /// A chip's sentinel lives in Supplementary Private Use Area-A: nothing types it, and pastes have it removed.
 const CHIP_BASE: u32 = 0xF0000;
+pub(super) const QUOTE_LIMIT: usize = 512;
 const CHIP_LAST: u32 = 0xFFFFD;
 /// The `!` the user typed with a key at the start of a message line (rule 24), in Supplementary Private Use Area-B: no
 /// key types it and every paste has it removed, so only `input_key` puts it there. Drawn and sent as `!`.
@@ -754,6 +759,17 @@ fn types_text(mods: KeyModifiers) -> bool {
 }
 
 impl State {
+    pub(super) fn set_quote(&mut self, selected: &str) {
+        let clean = super::last::sanitize_head(selected, QUOTE_LIMIT);
+        let mut chars = clean.chars().filter(|&c| chip_index(c).is_none() && c != SHELL_BANG);
+        let mut text: String = chars.by_ref().take(QUOTE_LIMIT).collect();
+        if chars.next().is_some() {
+            text.pop();
+            text.push('…');
+        }
+        self.quote = (!text.trim().is_empty()).then_some(text);
+    }
+
     /// Called only after the panel accepts a plain message, never on a raw Enter.
     pub(crate) fn accepted_message(&mut self, text: &str) {
         const HISTORY_LIMIT: usize = 100;
@@ -814,7 +830,7 @@ impl State {
     /// Rule 18: `y` alone on an empty line answers AETHER's open question with «sí», `n` with «no», as typing the
     /// word and Enter would; a dangerous question takes only `n`. `None`: the character is typed.
     fn answer_key(&mut self, c: char, mods: KeyModifiers) -> Option<Action> {
-        if !self.input.is_empty() || self.command_mode || !plain(mods) {
+        if self.quote.is_some() || !self.input.is_empty() || self.command_mode || !plain(mods) {
             return None;
         }
         let answer = match (self.question, c.to_ascii_lowercase()) {
@@ -832,7 +848,7 @@ impl State {
     /// button that sends is `Submit` of its text, as typing it and Enter would; one that only focuses the input is
     /// `FocusInput` and types nothing. `None`: there is no such button, or it is not on screen, so the digit is typed.
     fn choice_key(&mut self, c: char, mods: KeyModifiers) -> Option<Action> {
-        if !self.input.is_empty() || self.command_mode || !plain(mods) {
+        if self.quote.is_some() || !self.input.is_empty() || self.command_mode || !plain(mods) {
             return None;
         }
         let button = c.to_digit(10).and_then(|digit| (digit as usize).checked_sub(1))?;
@@ -1304,6 +1320,7 @@ impl State {
             match key.code {
                 KeyCode::Char('r' | 'R') if key.kind == KeyEventKind::Press => return Action::DraftMergeAction,
                 KeyCode::Char('s' | 'S') if !self.command_mode && key.kind == KeyEventKind::Press => return Action::NextDetail,
+                KeyCode::Char('c' | 'C') if !self.command_mode && key.kind == KeyEventKind::Press => return Action::QuoteSelection,
                 KeyCode::Char('o' | 'O') if !self.command_mode && key.kind == KeyEventKind::Press => return Action::ToggleDetail,
                 _ => {}
             }
@@ -2152,6 +2169,10 @@ impl State {
                 self.sent_images = self.images_in(&line);
                 self.submitted = Some(Draft { input: line, cursor, chips: std::mem::take(&mut self.chips) });
                 self.undo.clear();
+                if let Some(quote) = &self.quote {
+                    let quoted = quote.replace('\n', "\n> ");
+                    return Action::SubmitQuoted(format!("> {quoted}\n\n{text}"));
+                }
                 Action::Submit(text)
             },
         }

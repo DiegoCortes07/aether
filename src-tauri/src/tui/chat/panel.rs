@@ -1934,6 +1934,30 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         self.submit_input_with_images(text, Vec::new(), session)
     }
 
+    /// Do not quote the radar, a card, or a selection spanning multiple turns.
+    pub(in crate::tui) fn selected_answer(&self, selection: &mut crate::tui::selection::Selection) -> Option<String> {
+        let rows = self.rendered_rows();
+        let count = rows.len();
+        selection.refresh(rows);
+        let (first, last) = selection.transcript_range()?;
+        let cache = self.rendered.borrow();
+        let inside = cache.as_ref()?.2.answers.iter().any(|block| {
+            let start = count.saturating_sub(block.up + 1);
+            first >= start && last < start + block.rows
+        });
+        if !inside { return None; }
+        selection.transcript_text(4 * (crate::tui::keys::QUOTE_LIMIT + 1))
+    }
+
+    /// Check again on Enter: a question may have arrived after the selection.
+    pub(in crate::tui) fn submit_quoted(&mut self, text: &str, images: Vec<String>, session: Option<&str>) -> Submit {
+        if self.question_waits() || self.autonomy_pending.is_some() {
+            self.note = Some("Hay una confirmación pendiente. Alt+C quita la cita antes de responder.".to_owned());
+            return Submit::Unavailable;
+        }
+        self.submit_input_with_images(text, images, session)
+    }
+
     /// `submit_input` of a message with images (aether-documents-and-images S4): `images` are the paths of its `[Imagen #N]`
     /// markers, in order, sent or queued with it.
     pub(in crate::tui) fn submit_input_with_images(&mut self, text: &str, images: Vec<String>, session: Option<&str>) -> Submit {

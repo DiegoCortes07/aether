@@ -2508,6 +2508,8 @@ struct Newest {
 /// What a walk over the whole log notes besides its rows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Noted {
+    /// Final reply bounds for quoting, excluding the separator below each reply.
+    answers: Vec<Block>,
     draft_rows: usize,
     titles: Vec<details::Title>,
     /// First row of each user message, counting from the bottom, newest first.
@@ -2591,6 +2593,7 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, mut noted: Option<
         // A blank row under every entry but the calls inside one activity and the entry an answer's options or its open
         // suggestions hug. (Nor under a call with no row and no summary above it, nor under closed suggestions: they
         // stand for nothing on the screen.)
+        let content_rows = lines.len();
         let unseen = (carded && !matches!(previous, Some(Entry::Tool { .. }))) || matches!(entry, Entry::Suggestions { open: false, .. });
         if !unseen && newer.is_some_and(|n| !matches!((entry, n), (Entry::Tool { .. }, Entry::Tool { .. }) | (_, Entry::Options { .. } | Entry::Suggestions { open: true, .. }))) {
             lines.push(Line::default());
@@ -2623,6 +2626,9 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, mut noted: Option<
             // answer's options and its suggestions have buttons, and none gets the «Respuesta» rows above.)
             let below = total_rows + lines.len();
             if place.draft { noted.draft_rows = lines.len(); }
+            if matches!(entry, Entry::Aether { is_final: true, .. }) {
+                noted.answers.push(Block { up: below.saturating_sub(1), rows: content_rows });
+            }
             for mut title in view.titles.into_iter().rev() {
                 title.up = below - 1 - title.up;
                 noted.titles.push(title);

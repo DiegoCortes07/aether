@@ -2617,7 +2617,8 @@ where
             }
             Some(Event::Key(key)) => {
                 // Any key ends a selection on screen (tui-five-adjustments S5); it then needs a frame without it.
-                let unselected = key.kind != KeyEventKind::Release && selection.take().is_some_and(|s| !s.is_empty());
+                let mut previous = if key.kind == KeyEventKind::Release { None } else { selection.take() };
+                let unselected = previous.as_ref().is_some_and(|s| !s.is_empty());
                 // The key machine is told whether a detail window is on screen: its keys then go to the window (keys rule 9).
                 state.window = board.window_open();
                 // ...and the clock and whether a turn runs that nobody cancelled yet (keys rule 2): once a Ctrl+C or Ctrl+X
@@ -2668,6 +2669,16 @@ where
                     _ => false,
                 };
                 let action = if voice_key { Action::Redraw } else { match state.handle(key) {
+                    Action::QuoteSelection => {
+                        if let Some(s) = previous.as_mut().filter(|s| !s.is_empty()) {
+                            if let Some(text) = panel.as_ref().and_then(|p| p.selected_answer(s)) {
+                                state.set_quote(&text);
+                            }
+                        } else {
+                            state.quote = None;
+                        }
+                        Action::Redraw
+                    }
                     // Ctrl+V (tui-five-adjustments S5): the system clipboard, pasted where the key was pressed.
                     Action::PasteClipboard => paste_clipboard(&mut state, panel.as_mut()),
                     // Alt+V (terminal-manager S3): the clipboard's image as a chip, else its text.
@@ -3016,6 +3027,7 @@ where
             // `/clear` hides every row of the radar (the reversible `/hide` flag) and clears the conversation on screen;
             // the loop hands the radar's rows over, since only the board knows them.
             Action::Command(text) if command_word(text).0 == CLEAR_COMMAND => {
+                state.quote = None;
                 if let Some(panel) = panel.as_mut() {
                     let gone = panel.clear_all(command_word(text).1, &board.radar_ids());
                     board.drop_hidden(&gone, crate::collector::now_ms());
@@ -3080,11 +3092,20 @@ where
                 state.take_back_with_images(&text, &images);
             }
         }
-        if let Action::Submit(text) = &action {
+        if let Action::Submit(text) | Action::SubmitQuoted(text) = &action {
             // The paths of the message's image chips, in the order of its `[Imagen #N]` markers (keys rule 14).
             let images = state.take_images();
-            match panel.as_mut().map(|p| p.submit_input_with_images(text, images, board.selected_session())) {
-                Some(Submit::Sent | Submit::Queued) => state.accepted_message(text),
+            let quoted = matches!(action, Action::SubmitQuoted(_));
+            let result = panel.as_mut().map(|p| if quoted {
+                p.submit_quoted(text, images, board.selected_session())
+            } else {
+                p.submit_input_with_images(text, images, board.selected_session())
+            });
+            match result {
+                Some(Submit::Sent | Submit::Queued) => {
+                    if quoted { state.quote = None; }
+                    state.accepted_message(text);
+                }
                 Some(Submit::Empty) | None => {},
                 // The line comes back as it was typed, chips included.
                 Some(Submit::Unavailable) => state.restore_submitted(text),
@@ -4132,7 +4153,7 @@ fn input_rows(state: &State, area: Rect, attached: Option<bool>) -> u16 {
     let width = width.saturating_sub(mode(state).width() as u16 + 1);
     if width == 0 { return 1; }
     let (rows, _, _) = wrapped_draft(state, width, Span::raw(PROMPT), Style::default());
-    rows.len().min(usize::from(layout::INPUT_MAX_ROWS)) as u16
+    (rows.len() + usize::from(state.quote.is_some())).min(usize::from(layout::INPUT_MAX_ROWS)) as u16
 }
 
 /// The screen of `area` for what `state` shows: the layout the frame is drawn with and every click is tested against.
@@ -4431,6 +4452,20 @@ fn mode(state: &State) -> Span<'static> {
 /// shown only while the input has focus, and the line scrolls so it stays visible.
 fn render_input(frame: &mut Frame, state: &State, area: Rect, bar: &'static [shortcuts::Hint], found: Option<(usize, usize)>, ghost: Option<String>, bg: ratatui::style::Color) {
     frame.render_widget(Block::new().style(Style::new().fg(theme::TEXT).bg(bg)), area);
+    let mut area = area;
+    if let Some(quote) = state.quote.as_deref().filter(|_| wraps_draft(state) && area.height > 1
+        && state.secret.is_none() && state.modal.is_none() && state.search_view().is_none() && state.find_query().is_none()) {
+        let hint = if area.width >= 30 { "  Alt+C quitar" } else { "" };
+        let preview = commands::clip(&quote.replace('\n', " "), usize::from(area.width).saturating_sub(5 + hint.len()));
+        let line = Line::from(vec![
+            Span::styled("▎ ", Style::new().fg(theme::LAVENDER)),
+            Span::styled(format!("«{preview}»"), Style::new().fg(theme::TEXT)),
+            Span::styled(hint, Style::new().fg(theme::NEUTRAL)),
+        ]);
+        frame.render_widget(Paragraph::new(line), Rect::new(area.x, area.y, area.width, 1));
+        area.y += 1;
+        area.height -= 1;
+    }
     let badge = mode(state);
     let badge_width = u16::try_from(badge.width() + 1).unwrap_or(u16::MAX).min(area.width);
     frame.render_widget(Paragraph::new(Line::from(badge)), Rect::new(area.x, area.y, badge_width, area.height));

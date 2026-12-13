@@ -26,3 +26,23 @@ you were already reading stays expanded when it finishes.
 **Ctrl+F** temporarily opens the details while there is a search term.
 Close search to restore your open sections. Folding never edits the answer:
 `/copy`, `/export`, conversation history and the model keep the full text.
+
+## Ask about a passage
+
+1. In chat input focus, drag across text in one completed reply and release.
+   This still copies the selection as before.
+2. Press **Alt+C**. A preview appears above the input. Press **Alt+C** again
+   without selecting anything to remove it, or select another passage to replace it.
+3. Type your question and press **Enter**. The quote is ordinary user text,
+   not a command or a separate request. For example:
+
+   ```text
+   > Reanudarlo
+
+   ¿Repite las misiones que ya terminaron?
+   ```
+
+The preview can be shorter than the quote. The quote is cleaned like other chat
+text and capped at 512 characters. Enter with an empty draft sends nothing.
+If a confirmation is waiting, the quoted message stays in the input instead of
+answering it. Remove the quote before responding to the confirmation.
