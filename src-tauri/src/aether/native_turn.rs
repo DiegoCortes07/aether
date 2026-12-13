@@ -757,7 +757,7 @@ impl Aether {
         // Only the engine's own prefetch data line says «no functions»; it is swapped as an element, never inside a text.
         for line in results.iter_mut().filter(|r| r.as_str() == super::PREFETCH_DATA_LINE) { *line = NATIVE_DATA_LINE.to_owned(); }
         let limit = t.engine.input_limit(None);
-        let binding = if t.engine.is_direct_api() || !t.engine.images().is_empty() { None }
+        let binding = if t.engine.is_direct_api() || !t.engine.images().is_empty() || self.thread.portable.attachment() { None }
             else { self.chat_binding(native.id, &native.model, t.profile, t.session_id, t.terminals) };
         let history = binding.as_ref().map_or(t.history, |chat| chat.history(t.history));
         let (prompt, _, kept) = super::fit_prompt(t.world, history, t.user, &mut results, &mut omitted, &mut shortened, false, t.user_limit, limit, &suffix, t.digest, t.guests);
@@ -786,7 +786,8 @@ impl Aether {
             else { (&[][..], std::borrow::Cow::Owned(super::images::with_unseen_note(message, attached.len()))) };
         let input = NativeInput {
             user: t.user, profile: t.profile, delegation_only: None, engine: native.id, model: Some(&native.model), effort: native.effort.as_deref(),
-            system: &system, prompt: &message, images, extra_catalogs: &catalogs, save_transcript: !t.engine.is_direct_api(), meter: native.meter.clone(), research, sources: Mutex::new(sources),
+            system: &system, prompt: &message, images, extra_catalogs: &catalogs,
+            save_transcript: !t.engine.is_direct_api() && !self.thread.portable.attachment(), meter: native.meter.clone(), research, sources: Mutex::new(sources),
         };
         let result = self.native_turn_with_origin(&input, native.runner.as_ref(), NATIVE_WALL_CLOCK, t.original, binding.as_ref());
         if let Some(session) = replay {

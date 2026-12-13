@@ -91,7 +91,12 @@ impl ContinuousMemory {
         let mut parts = Vec::new();
         let pins = self.pins_text();
         if !pins.is_empty() { parts.push(format!("Pinned facts (user-saved):\n{}", clean(&pins, PINS_CHARS))); }
-        if !self.summary.is_empty() { parts.push(format!("Extractive conversation summary:\n{}", clean(&self.summary, SUMMARY_CHARS))); }
+        if !self.summary.is_empty() {
+            let excerpts = self.summary.lines().count();
+            let facts = self.summary.lines().filter(|l| l.starts_with("Memory: ")).count();
+            parts.push(format!("Extractive conversation summary: {excerpts} retained excerpts including {facts} candidates; partial coverage, not an original quotation.\n{}",
+                clean(&self.summary, SUMMARY_CHARS)));
+        }
         parts.join("\n")
     }
 }

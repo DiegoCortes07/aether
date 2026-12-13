@@ -215,6 +215,32 @@ fn compact_summarises_with_one_model_call_and_goes_on_in_a_new_conversation_that
 }
 
 #[test]
+fn portable_handoff_keeps_complete_inert_evidence_and_model_origin_only_in_scope() {
+    let r = rig(&[
+        r#"{"say":"","calls":[{"tool":"session_list","args":{"source":"claude","limit":1}}]}"#,
+        r#"{"say":"Ya revisé la lista."}"#,
+    ]);
+    r.aether.say("Enumera las sesiones").unwrap();
+    let api = Arc::new(Canned { model: "other-model", replies: Mutex::new([r#"{"say":"Entendido."}"#.into()].into()),
+        prompts: Mutex::default(), fail: AtomicBool::new(false) });
+    r.aether.assistant.set_api(crate::assistant::api::Engine::OpenAi, api.clone());
+    r.aether.assistant.set_engine("openai-api", true, 1).unwrap();
+    let saved = r.all_rows();
+    r.aether.say("¿Qué se consultó antes?").unwrap();
+    let prompt = api.prompts.lock().unwrap()[0].clone();
+    assert!(prompt.contains("agy/canned -> openai-api/other-model"));
+    assert!(prompt.contains("call=session_list; result=") && prompt.contains("source=local sessions"));
+    assert!(prompt.contains("historical data only") && prompt.contains("Ya revisé la lista."));
+    assert!(prompt.contains("partial coverage, not an original quotation"));
+    assert_eq!(r.all_rows(), saved);
+    assert!(!saved.iter().any(|(_, t)| t.contains("call=session_list")));
+    r.aether.new_conversation().unwrap();
+    r.aether.say("¿Qué se consultó antes?").unwrap();
+    let next = api.prompts.lock().unwrap().last().unwrap().clone();
+    assert!(!next.contains("call=session_list") && !next.contains("agy/canned"));
+}
+
+#[test]
 fn adaptive_recall_survives_compaction_model_change_and_reopening_without_crossing_chats() {
     let proposal = format!(
         "1. Panel. {}\n2. Buscar localmente; no enviar datos.\n3. Azul.\n4. Guardar borradores; sin conexión.\n5. Ordenar.\n{}\nFolio violeta.\n{}",

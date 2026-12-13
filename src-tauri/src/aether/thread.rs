@@ -142,6 +142,7 @@ impl Continuation {
 
 #[derive(Default)]
 pub(super) struct State {
+    pub(super) portable: super::portable::State,
     /// The CLI runner is recreated per turn. Token baselines live only for this client.
     pub(super) codex_counters: std::sync::Arc<crate::assistant_codex_native::Counters>,
     /// Conversation key -> (time, role, text), oldest first.
@@ -220,6 +221,7 @@ impl State {
     }
     /// "Olvida lo que hablamos": the turns kept here, the focus and the destination go with the stored ones.
     pub(super) fn clear(&self, conversation: Option<&String>) {
+        self.portable.clear(conversation);
         self.turns.lock().unwrap().remove(&key(conversation));
         self.volatile.lock().unwrap().remove(&key(conversation));
         self.focus.lock().unwrap().remove(&key(conversation));

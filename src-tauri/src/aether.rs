@@ -72,6 +72,7 @@ mod mission_question;
 pub(crate) mod conversation;
 mod continuous;
 mod recall;
+mod portable;
 pub(crate) mod direct;
 pub(crate) mod comparison;
 pub(crate) mod dispatch;
@@ -1970,7 +1971,9 @@ impl Aether {
     }
 
     fn publish_turn_say(&self, text: String, is_final: bool, save_transcript: bool) {
-        if save_transcript { self.publish_say(text, is_final); }
+        if self.thread.portable.attachment() {
+            if !text.is_empty() { self.emit(AetherEvent::Say { text, is_final }); }
+        } else if save_transcript { self.publish_say(text, is_final); }
         else if !text.is_empty() {
             // Never on disk (docs/aether-providers.md); in memory, so the next turn knows what this one answered.
             if is_final { self.thread.add_turn(self.conversation_key().as_ref(), "aether", &text, crate::collector::now_ms()); }
@@ -2323,17 +2326,19 @@ impl Aether {
         *self.delegation_reason.lock().unwrap() = None;
         // One read of the key for the whole turn: a switch waits for the turn lock, so it cannot land in the middle.
         let key = self.conversation_key();
+        let project = session_id.and_then(|id| self.console_project_folder(id, &self.snapshot.get().terminals));
+        let target = self.thread.destination(key.as_ref()).map(|d| d.worktree);
+        let portable = self.thread.portable.begin(key.as_ref(), (session_id, project, target), &engine, !paths.is_empty());
         // The stored turns and the ones a direct-API engine left in memory, in the order they were said.
         let request = recall::Request::parse(&user);
         let load = if request.is_some() { crate::persistence::CONVERSATION_TURNS_KEPT } else { MAX_HISTORY_TURNS };
         let mut turns: Vec<(u64, String, String)> = memory.as_ref().map(|m| recent_turns(m, key.as_ref(), load)).unwrap_or_default()
             .into_iter().map(|t| (t.ts, t.role, t.text)).collect();
-        turns.extend(self.thread.turns(key.as_ref()));
-        turns.sort_by_key(|(ts, ..)| *ts);
-        let original = request.and_then(|q| q.find(&turns));
-        let skip = turns.len().saturating_sub(MAX_HISTORY_TURNS);
-        let mut history: Vec<(String, String)> = turns.into_iter().skip(skip).map(|(_, role, text)| (role, text)).collect();
-        let mut context = memory.as_ref().map(|m| continuous::prompt_text(m, key.as_deref())).unwrap_or_default();
+        // A durable answer must not echo a private API exchange into a saved chat.
+        if engine.is_direct_api() { turns.extend(self.thread.turns(key.as_ref())); }
+        let context = memory.as_ref().map(|m| continuous::prompt_text(m, key.as_deref())).unwrap_or_default();
+        let mut projected = portable::Context::assemble(turns, request, context);
+        let history = &mut projected.messages;
         let saved_options = self.last_options.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned();
         let mut effective_user = user.clone();
         if let Some(opts) = saved_options.as_deref().filter(|o| !o.is_empty()) {
@@ -2352,12 +2357,12 @@ impl Aether {
             }
         }
         // Freeze transcript policy with the engine, even if a fallback answers or settings change mid-turn.
-        let save_transcript = !engine.is_direct_api();
+        let save_transcript = !engine.is_direct_api() && paths.is_empty();
         if let Some(eligibility) = prompt_save { let _ = eligibility.set(save_transcript); }
-        let pin = if save_transcript {
+        let pin = if !paths.is_empty() { continuous::PinResult::NotPin } else if save_transcript {
             memory.as_ref().map(|m| continuous::pin_status(m, key.as_deref(), text.trim())).unwrap_or(continuous::PinResult::NotPin)
         } else { self.thread.volatile_pin(key.as_ref(), text.trim()) };
-        let volatile = self.thread.volatile_memory(key.as_ref());
+        let volatile = if engine.is_direct_api() { self.thread.volatile_memory(key.as_ref()) } else { String::new() };
         if pin == continuous::PinResult::Full {
             return Err(AssistantError::new("memory_full", "No se fijó el dato: se guardan hasta 10 hechos de 220 caracteres. Usa «Desfijar: <hecho>» para quitar uno o acórtalo."));
         }
@@ -2374,15 +2379,14 @@ impl Aether {
                     let id = if key.is_some() { self.current_turn_id.lock().unwrap().ok_or_else(failed)? } else { 0 };
                     continuous::pin_message(m, key.as_deref(), text.trim(), id).map_err(|_| failed())?;
                     // The current turn must not see a fact as pinned after an explicit removal.
-                    context = continuous::prompt_text(m, key.as_deref());
+                    projected.memory = continuous::prompt_text(m, key.as_deref());
                 }
             }
-        } else {
+        } else if paths.is_empty() {
             self.thread.add_turn(key.as_ref(), "user", &user, crate::collector::now_ms());
         }
-        if !volatile.is_empty() { context.push_str(&format!("\nVolatile session context:\n{volatile}")); }
-        if !context.is_empty() { history.insert(0, ("memory".to_owned(), context)); }
-        if let Some(text) = original { history.insert(0, ("recall".to_owned(), text)); }
+        if !volatile.is_empty() { projected.memory.push_str(&format!("\nVolatile session context:\n{volatile}")); }
+        let history = projected.history(&portable.handoff);
         self.state("escuchando");
         // An unrelated reply can close a pending confirmation; it must still take the ordinary route. A message with images
         // goes to the model, which alone can see them: no local answer takes it.
@@ -2430,6 +2434,7 @@ impl Aether {
                 Err(why) => self.finish_turn(&why, save_transcript),
             },
         };
+        if !self.stop.load(Ordering::SeqCst) && self.question_expires().is_none() { portable.complete(); }
         self.state("reposo");
         Ok(TurnOutcome { reply })
     }
@@ -2778,7 +2783,7 @@ impl Aether {
         pair: Option<backlog::PairContinuation<'_>>,
     ) -> Result<String, AssistantError> {
         let missing_agent = pair.as_ref().and_then(backlog::PairContinuation::missing);
-        let save_transcript = !engine.is_direct_api();
+        let save_transcript = !engine.is_direct_api() && !self.thread.portable.attachment();
         // The failed-check continuation belongs to its caller: it never publishes prose or changes the queue.
         let finish = |text: &str| if delegation_only.is_some() { String::new() } else {
             self.publish_tasks(Vec::new());
@@ -3470,6 +3475,7 @@ impl Aether {
                 };
                 // A question that came without a card or a choice of its own still closes the call as waiting.
                 if matches!(outcome, ToolOutcome::Ask(_)) { self.waiting_row(WAITING_ANSWER); }
+                if let ToolOutcome::Result(text) = &outcome { self.thread.portable.read(&call, text); }
                 *self.call_in_flight.lock().unwrap() = None;
                 outcome
             }

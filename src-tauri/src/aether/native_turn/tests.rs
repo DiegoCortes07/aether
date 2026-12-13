@@ -1431,7 +1431,7 @@ fn png_in(r: &Rig) -> String {
 }
 
 #[test]
-fn a_message_with_images_reaches_a_seeing_engine_as_images_and_the_turn_keeps_the_marker_and_the_path() {
+fn a_message_with_images_reaches_a_seeing_engine_but_is_not_saved_or_recalled() {
     let fake = Arc::new(Fake::new(|_, _, _| answer("Veo la captura.")));
     let (r, envelope) = branch_rig(&[ENVELOPE_SAY], true, &fake);
     let png = png_in(&r);
@@ -1444,10 +1444,13 @@ fn a_message_with_images_reaches_a_seeing_engine_as_images_and_the_turn_keeps_th
     let lines = format!("mira [Imagen #1] y [Imagen #2]\n\n[Imagen #1]: {png}\n[Imagen #2]: {missing} (no se adjuntó: no encontré el archivo)");
     assert!(seen.prompt.contains(&lines), "the model reads every file and why one is missing: {}", seen.prompt);
     let user: Vec<String> = r.memory.aether_turns(10).into_iter().filter(|t| t.role == "user").map(|t| t.text).collect();
-    assert_eq!(user, [lines], "the conversation keeps the markers and the paths, never the bytes");
+    assert!(user.is_empty(), "the attachment must not be recorded");
+    assert!(r.memory.aether_turns(10).is_empty());
     // The next turn carries no image: only the turn they came with sends them.
     r.aether.say(QUESTION).unwrap();
     assert!(fake.seen().images.is_empty());
+    assert!(!fake.seen().prompt.contains(&png));
+    assert!(!fake.seen().prompt.contains("Veo la captura."));
 }
 
 #[test]

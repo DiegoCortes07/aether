@@ -73,6 +73,9 @@ Then: raise the `ROWS` length; update the pins that list engine ids (`registry/t
 
 ### Local conversation memory
 
+Both native and envelope requests start from one [portable conversation projection](portable-conversation.md).
+It is local to Aether and does not require a provider thread or a Pi installation.
+
 Continuous memory is maintained locally with no model call or additional dependency. Before extracting excerpts or semantic candidates, AETHER redacts the complete turn. When a turn contains a numbered list item or a short English/Spanish goal, decision, agreement, constraint, or next-step cue, the bounded summary can retain up to eight verbatim candidates per turn (190 characters each) alongside the opening exchange and recent excerpts. Candidate scanning is capped at the first 16,000 characters; the complete stored summary remains capped at 2,400 characters and 12 lines. This is conservative keyword-based extraction, not a general-purpose summarizer: paraphrases without recognized cues may fall back to ordinary excerpts, and a very large turn may have important content beyond the scan limit.
 
 **Credential boundary.** Claude Code, Codex, AGY and OpenCode inference children do not inherit `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`, regardless of how the provider was selected. A CLI that relies on one of these environment variables for authentication may stop working. AETHER's direct API engines still read their keys from the parent process. Existing provider-specific scrubs are unchanged; all other variables continue to be inherited.
