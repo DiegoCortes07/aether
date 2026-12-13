@@ -253,6 +253,7 @@ impl Guardrails {
 
 /// The tools of one turn, served over the bridge. Calls arrive on the bridge thread, one at a time.
 struct TurnTools {
+    ticket: Option<super::lease::Ticket>,
     aether: Arc<Aether>,
     user: String,
     original: Option<String>,
@@ -423,6 +424,8 @@ impl mcp_rpc::ToolHost for TurnTools {
     }
 
     fn call(&self, name: &str, args: Value) -> (String, bool) {
+        // Revoked generations are inert, including for the new turn's budget.
+        if self.ticket.as_ref().is_some_and(|t| !t.active()) { return (STOPPED_RESULT.to_owned(), true); }
         // The user stopped the turn: nothing the model still calls runs, asks or is remembered (the envelope loop checks before every call).
         if self.aether.stop.load(Ordering::SeqCst) { return (STOPPED_RESULT.to_owned(), true); }
         let before = self.calls.fetch_add(1, Ordering::SeqCst);
@@ -481,6 +484,7 @@ impl Aether {
         let (label, token) = (mcp_bridge::new_label(), mcp_bridge::new_token());
         let cancel = Arc::new(AtomicBool::new(false));
         let host = Arc::new(TurnTools {
+            ticket: binding.map(|chat| chat.lease.ticket.clone()),
             aether: engine,
             user: input.user.to_owned(),
             original: original.map(str::to_owned),
@@ -548,6 +552,7 @@ impl Aether {
             }
         });
         // Whatever happened, the label is released before the turn answers.
+        if let Some(chat) = binding { chat.lease.ticket.revoke(); }
         bridge_stop.store(true, Ordering::SeqCst);
         mcp_bridge::wake(&label);
         let _ = bridge.join();

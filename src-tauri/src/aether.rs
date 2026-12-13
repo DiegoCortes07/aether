@@ -73,6 +73,7 @@ pub(crate) mod conversation;
 mod continuous;
 mod recall;
 mod portable;
+mod lease;
 pub(crate) mod direct;
 pub(crate) mod comparison;
 pub(crate) mod dispatch;
@@ -2358,6 +2359,7 @@ impl Aether {
         }
         // Freeze transcript policy with the engine, even if a fallback answers or settings change mid-turn.
         let save_transcript = !engine.is_direct_api() && paths.is_empty();
+        if !save_transcript { self.thread.leases.invalidate(); }
         if let Some(eligibility) = prompt_save { let _ = eligibility.set(save_transcript); }
         let pin = if !paths.is_empty() { continuous::PinResult::NotPin } else if save_transcript {
             memory.as_ref().map(|m| continuous::pin_status(m, key.as_deref(), text.trim())).unwrap_or(continuous::PinResult::NotPin)

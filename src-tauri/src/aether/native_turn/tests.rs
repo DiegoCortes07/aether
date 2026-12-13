@@ -102,6 +102,24 @@ fn native_session_separates_project_selection_and_never_caches_volatile_context(
 }
 
 #[test]
+fn native_session_refreshes_on_effective_authority_changes_beyond_edits() {
+    let (r, saved) = saved_chat();
+    r.aether.say("first scope").unwrap();
+    r.memory.set_settings(&crate::persistence::AutonomySettings {
+        enabled: true, auto_message: true, ..Default::default()
+    }, 1).unwrap();
+    r.aether.say("different permissions").unwrap();
+    r.aether.say("same permissions").unwrap();
+    r.aether.set_plan_mode(true);
+    r.aether.say("plan only").unwrap();
+    let calls = saved.0.lock().unwrap();
+    assert_eq!(calls.len(), 4);
+    assert!(calls[1].0.is_none() && calls[1].1.contains("provider answer 1"));
+    assert!(calls[2].0.is_some());
+    assert!(calls[3].0.is_none() && calls[3].1.contains("provider answer 3"));
+}
+
+#[test]
 fn native_session_only_accepts_one_matching_transport_id() {
     use super::NativeSession;
     let first = uuid::Uuid::new_v4().to_string();

@@ -31,3 +31,19 @@ event schema requires a separate decision.
 Privacy boundaries here describe Aether's local memory, not a provider's
 retention policies. Existing confirmation and plan-mode gates apply to each
 new action, including requests that refer to old results.
+
+## Lease boundary
+
+A single client admits one chat turn. A scoped runner receives a fresh
+revocable ticket and a new bridge, never a prior permission or approval.
+The key covers chat, provider, model, profile, selected target, working
+directory, roots, plan mode and effective autonomy settings. Only saved
+chats without private input qualify. A changed policy fingerprint causes a
+cold handoff, not a migration. The old ticket expires before bridge teardown.
+
+The database cursor is consumed before use. If another provider intervened,
+the old cursor is not evidence that history is current: send the local
+handoff. OpenCode always keeps it; AGY can shorten it only after a verified
+replay. A worker must match both key and current cursor, have been idle less
+than 60 seconds, and support fresh authority. Production CLIs remain
+per-turn here. Only the isolated pilots can park a worker.

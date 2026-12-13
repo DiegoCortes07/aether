@@ -6,6 +6,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 pub(super) struct ChatBinding {
+    pub lease: super::lease::Lease<()>,
     memory: Arc<Memory>,
     conversation: String,
     provider: String,
@@ -34,6 +35,13 @@ impl Aether {
         let destination = self.thread.destination(key).map(|d| d.worktree);
         // A cache key, not an authorization token. Do not store paths or prompt data.
         let mut fingerprint = DefaultHasher::new();
+        // Chat eligibility already excludes volatile and attached inputs. Include
+        // every effective permission, not just the edit bit. A changed contract
+        // fails closed on the first resume without rewriting the stored schema.
+        let permissions = memory.settings().effective();
+        (permissions.enabled, permissions.investigate, permissions.proactive,
+            permissions.auto_message, permissions.auto_spawn, permissions.auto_kill,
+            permissions.auto_create, permissions.auto_verify, self.roots()).hash(&mut fingerprint);
         (model, profile, selected, project, destination, std::env::current_dir().ok()?,
             self.plan.load(std::sync::atomic::Ordering::SeqCst), self.turn_edits_frozen()).hash(&mut fingerprint);
         let scope = fingerprint.finish() as i64;
@@ -44,10 +52,15 @@ impl Aether {
         };
         // Metering is per conversation as well as per binding. Do not change the
         // persisted scope above or include a conversation ID in measurements.
+        let lease = self.thread.leases.checkout(
+            super::lease::Key { chat: conversation.clone(), provider: provider.to_owned(), scope },
+            resume.as_deref().filter(|_| caught_up), std::time::Instant::now(),
+        )?;
         let mut session = NativeSession::new(resume);
         conversation.hash(&mut fingerprint);
         session.meter_scope = fingerprint.finish();
         Some(ChatBinding {
+            lease,
             memory, conversation, provider: provider.to_owned(), scope, turn, caught_up,
             session: Arc::new(session),
         })
@@ -69,7 +82,7 @@ impl ChatBinding {
     pub(super) fn history<'a>(&self, history: &'a [(String, String)]) -> &'a [(String, String)] {
         // ACP can reject session/load before the prompt; AGY may then use this
         // same request to start fresh, so keep the bounded handoff available.
-        if !self.caught_up || self.provider == "agy" { return history; }
+        if !self.caught_up || matches!(self.provider.as_str(), "agy" | "opencode") { return history; }
         Self::memory_only(history)
     }
 
