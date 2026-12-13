@@ -2483,6 +2483,8 @@ struct Newest {
 /// What a walk over the whole log notes besides its rows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Noted {
+    /// First row of each user message, counting from the bottom, newest first.
+    questions: Vec<usize>,
     /// The buttons of every open selector.
     spots: Vec<Spot>,
     newest: Newest,
@@ -2589,6 +2591,9 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, mut noted: Option<
             // Counted from the newest row: the last of these rows is `total_rows` rows above it. (Only a card, an
             // answer's options and its suggestions have buttons, and none gets the «Respuesta» rows above.)
             let below = total_rows + lines.len();
+            if matches!(entry, Entry::User(_)) && !lines.is_empty() {
+                noted.questions.push(below - 1);
+            }
             let owner = match entry {
                 Entry::Confirm { .. } => Owner::Card,
                 Entry::Suggestions { .. } => Owner::Suggestions,

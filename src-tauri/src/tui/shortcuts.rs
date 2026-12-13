@@ -91,6 +91,7 @@ pub(crate) const SHORTCUTS: &[Shortcut] = &[
     row("PageUp / PageDown", RADAR_Y_ENTRADA, "desplazar el chat una página"),
     row("Ctrl+↑ / Ctrl+↓", RADAR_Y_ENTRADA, "desplazar el chat unas líneas"),
     row("Ctrl+Home / Ctrl+End", RADAR_Y_ENTRADA, "mensaje más antiguo o más reciente"),
+    row("Alt+K / Alt+J", RADAR_Y_ENTRADA, "saltar a tu pregunta anterior o siguiente sin cambiar el borrador"),
     row("Ctrl+X", RADAR_Y_ENTRADA, "cancelar el turno de AETHER (los mensajes en cola se quedan y siguen)"),
     row("Ctrl+C", RADAR_Y_ENTRADA, "borrar la entrada; vacía, cancelar el turno de AETHER; si no, dos veces para salir"),
     row("Ctrl+D", RADAR_Y_ENTRADA, "con la entrada vacía, dos veces para salir"),

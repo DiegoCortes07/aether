@@ -334,6 +334,8 @@ pub(crate) enum Scroll {
     PageDown,
     LineUp,
     LineDown,
+    PreviousQuestion,
+    NextQuestion,
     /// The oldest message.
     Top,
     /// The newest message (pinned view).
@@ -1384,7 +1386,11 @@ impl State {
     /// The chat scroll keys of rule 6.
     fn scroll_key(&self, key: KeyEvent) -> Option<Scroll> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL) && !key.modifiers.contains(KeyModifiers::ALT);
+        let question = key.modifiers == KeyModifiers::ALT && self.secret.is_none() && self.search.is_none()
+            && self.find.is_none() && !self.command_mode && key.kind == KeyEventKind::Press;
         match key.code {
+            KeyCode::Char('k' | 'K') if question => Some(Scroll::PreviousQuestion),
+            KeyCode::Char('j' | 'J') if question => Some(Scroll::NextQuestion),
             KeyCode::PageUp if plain(key.modifiers) => Some(Scroll::PageUp),
             KeyCode::PageDown if plain(key.modifiers) => Some(Scroll::PageDown),
             KeyCode::Up if ctrl => Some(Scroll::LineUp),

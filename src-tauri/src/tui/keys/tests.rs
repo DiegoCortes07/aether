@@ -657,6 +657,8 @@ fn page_keys_and_ctrl_arrows_scroll_the_chat_in_both_focuses_and_never_type() {
             (kev(K::Down, M::CONTROL), Scroll::LineDown),
             (kev(K::Home, M::CONTROL), Scroll::Top),
             (kev(K::End, M::CONTROL), Scroll::Bottom),
+            (kev(K::Char('k'), M::ALT), Scroll::PreviousQuestion),
+            (kev(K::Char('j'), M::ALT), Scroll::NextQuestion),
         ] {
             assert_eq!(s.handle(k), Action::ChatScroll(scroll), "input focus: {focus_input}, {k:?}");
         }

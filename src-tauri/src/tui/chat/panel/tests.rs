@@ -1560,6 +1560,40 @@ fn the_message_text_never_goes_under_the_figure() {
 }
 
 #[test]
+fn question_jumps_follow_wrapped_user_blocks_without_wrapping_at_the_ends() {
+    for width in [14, 72] {
+        let mut empty = fixture(Vec::new(), false).2;
+        empty.set_view(width, 4);
+        empty.scroll(Scroll::PreviousQuestion);
+        empty.scroll(Scroll::NextQuestion);
+        assert_eq!(empty.scroll_offset(), 0);
+
+        let mut panel = fixture(vec![
+            turn("user", "primera pregunta con varias palabras"),
+            turn("aether", "uno\ndos\ntres\ncuatro\ncinco"),
+            turn("user", "segunda pregunta"),
+            turn("aether", "seis\nsiete\nocho\nnueve\ndiez"),
+        ], false).2;
+        panel.set_view(width, 4);
+        let rows = panel.rendered_rows();
+        panel.scroll(Scroll::NextQuestion);
+        assert_eq!(panel.scroll_offset(), 0);
+        for (key, expected) in [
+            (Scroll::PreviousQuestion, "segunda"),
+            (Scroll::PreviousQuestion, "primera"),
+            (Scroll::PreviousQuestion, "primera"),
+            (Scroll::NextQuestion, "segunda"),
+            (Scroll::NextQuestion, "segunda"),
+        ] {
+            panel.scroll(key);
+            let top = panel.transcript_top();
+            assert!(rows[top..top + 2].iter().any(|row| row.to_string().contains(expected)), "{key:?}: {top}");
+            assert!(std::rc::Rc::ptr_eq(&rows, &panel.rendered_rows()));
+        }
+    }
+}
+
+#[test]
 fn scroll_offset_clamps_and_pages_follow_the_view() {
     let mut panel = long_chat();
     let _ = screen(100, 30, &panel); // the first draw tells the panel its view

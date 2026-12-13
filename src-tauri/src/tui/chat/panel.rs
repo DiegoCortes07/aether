@@ -1895,6 +1895,22 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             Scroll::PageDown => self.scroll_by(-page),
             Scroll::LineUp => self.scroll_by(LINE_STEP as isize),
             Scroll::LineDown => self.scroll_by(-(LINE_STEP as isize)),
+            Scroll::PreviousQuestion | Scroll::NextQuestion => {
+                self.rendered_rows();
+                let now = self.scroll.get();
+                let top = now + self.view.get().1.saturating_sub(1);
+                let target = self.rendered.borrow().as_ref().and_then(|(_, _, noted)| {
+                    let mut starts = noted.questions.iter().copied();
+                    if key == Scroll::PreviousQuestion {
+                        starts.find(|&up| up > top)
+                    } else {
+                        starts.rfind(|&up| up < top)
+                    }
+                });
+                if let Some(up) = target {
+                    self.scroll_by(up as isize - top as isize);
+                }
+            }
             Scroll::Top => self.scroll_by(isize::MAX),
             Scroll::Bottom => self.scroll_by(isize::MIN),
         }
