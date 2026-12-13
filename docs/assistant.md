@@ -49,8 +49,7 @@ Dos fuentes, ambas visibles en **Vista previa del contexto compartido** antes de
 - El permiso de compartir es independiente de la captura de texto local, que solo controla lo que Radar muestra en
   este equipo.
 - Radar guarda 5.000 eventos en memoria, así que la vista previa indica que **no es el historial completo**.
-- Las conversaciones del propio asistente de Radar empiezan con una línea marcadora y las descartan los vigilantes de AGY y OpenCode
-  y el constructor de contexto, así que nunca se resume a sí mismo.
+- Las sesiones del propio motor del asistente de Radar (identificadas por la línea marcadora `[agent-radar-assistant-inference]` y/o por ejecutarse dentro de los directorios propios del asistente) se descartan en la captura en vivo, hooks, backfill, almacenes retenidos y constructor de filas/contexto en todos los motores locales (Claude Code, Codex, AGY y OpenCode), así que el motor de AETHER nunca aparece como agente independiente en el radar, World, `agent_tree`, `session_list` ni `agent_status`, y nunca se resume a sí mismo. Las sesiones reales del usuario en cualquier otra carpeta siguen mostrándose con normalidad.
 
 ## Respuestas
 

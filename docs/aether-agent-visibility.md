@@ -62,6 +62,10 @@ no existing table changes.
 Another tool's files (transcripts, configuration), any process, the feed cursors, project memory, the
 audit log and the AETHER conversation. Delete is not a wipe.
 
+## AETHER's own engine sessions
+
+Sessions executed by AETHER's own assistant engine (Claude Code, Codex, AGY, or OpenCode) are excluded automatically rather than stored in `hidden_agents`. They are identified by the `[agent-radar-assistant-inference]` marker and/or Radar's own assistant workspace directories (`assistant/`, `assistant/claude`, `assistant/codex`, `assistant-opencode`) and dropped across live watchers, hooks, backfill, retained transcript stores, `session_rows`, World, `agent_tree`, `session_list`, `agent_status`, and TUI Radar. Real user sessions (including sessions opened directly or launched via `start_agent` / `dispatch_mission`) remain visible.
+
 ## Chat tools (AETHER in `aether-tui`)
 
 The user can do everything from the AETHER chat ("oculta el agente X", "ya no quiero ver Y", "borra Z",
