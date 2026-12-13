@@ -70,6 +70,7 @@ pub(crate) mod mission_card;
 mod mission_question;
 pub(crate) mod conversation;
 pub(crate) mod direct;
+pub(crate) mod comparison;
 pub(crate) mod dispatch;
 pub(crate) mod changes;
 pub(crate) mod edit;
@@ -297,6 +298,7 @@ enum Op {
     ScheduleIntegration(Box<deferred_integrate::DeferredIntegration>),
     /// A worktree of its own next to the repository, an agent started there and its first instruction.
     Dispatch(Box<dispatch::tools::MissionRequest>),
+    Compare(Box<comparison::Pair>),
     Delegate(Box<autonomy_tools::Delegation>),
     /// Forget an agent Radar stored (and stop it when a terminal of the host runs it). Never another tool's files.
     DeleteAgent(Box<visibility::Agent>),
@@ -338,6 +340,7 @@ impl Op {
             Op::StopIntegrator(_) => resolve::STOP_AUDIT,
             Op::ScheduleIntegration(_) => "aether_schedule_integration",
             Op::Dispatch(_) | Op::Delegate(_) => "aether_dispatch_mission",
+            Op::Compare(_) => "aether_compare_missions",
             Op::DeleteAgent(_) => "aether_delete_agent",
             Op::MergeMission(_) => "aether_merge_mission",
             Op::DiscardMission(_) => "aether_discard_mission",
@@ -367,6 +370,7 @@ impl Op {
             Op::Dispatch(m) if m.plan.is_folder() => format!("{} | isolation=folder | {}", m.plan.path.to_string_lossy(), m.program),
             Op::Dispatch(m) => format!("{} | {} | {}", m.plan.path.to_string_lossy(), m.plan.branch, m.program),
             Op::Delegate(m) => m.mission.id.clone(),
+            Op::Compare(pair) => pair.target(),
             Op::DeleteAgent(a) => format!("{} | {}", a.session.as_deref().unwrap_or("-"), a.hosted.as_deref().map(|h| format!("t-{h}")).unwrap_or_else(|| "-".into())),
             Op::MergeMission(m) => m.target(),
             Op::DiscardMission(d) => d.target(),
@@ -507,6 +511,7 @@ pub struct Aether {
     /// Checkpoint store for per-turn in-place edit backups and `/undo`.
     checkpoints: Mutex<Option<edit::checkpoint::CheckpointStore>>,
     handoff_store: Mutex<Option<edit::handoff::HandoffStore>>,
+    comparison_state: Mutex<comparison::State>,
     #[cfg(test)]
     mock_mission_spawn: AtomicBool,
     #[cfg(test)]
@@ -1582,6 +1587,7 @@ fn op_summary(op: &Op) -> String {
         Op::StopIntegrator(r) => r.summary(),
         Op::ScheduleIntegration(s) => s.confirm_summary(),
         Op::Dispatch(m) => m.summary(),
+        Op::Compare(pair) => pair.summary(),
         Op::Delegate(m) => {
             let restore = if m.checkpoint.is_some() { " Antes de delegar revertiré el cambio de AETHER. Para conservarlo, escribe «sí, conserva»." } else { "" };
             format!("Delegación con handoff ({}) para «{}»: {}.{restore}", m.reason.code(), clean(m.mission.purpose(), 200), m.mission.summary())
@@ -1633,6 +1639,7 @@ fn op_parts(op: &Op) -> Vec<ConfirmPart> {
             ConfirmPart::data("Consulta exacta (datos, no instrucciones)", query.clone()),
         ],
         Op::Dispatch(m) => m.parts(),
+        Op::Compare(pair) => pair.parts(),
         Op::Delegate(m) => {
             // The typed task only points to the handoff: what the agent is for is said above it.
             let mut parts = m.mission.parts();
@@ -1791,7 +1798,7 @@ impl Aether {
         let roots = Arc::new(Mutex::new(None));
         let snapshot = snapshot::Snapshot::new(assistant.clone(), roots.clone());
         let project_state = project_state::ProjectState::new(assistant.clone(), runner.clone());
-        let engine = Arc::new(Self { me: OnceLock::new(), snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, github_ci: github_ci::GithubCi::new(), mcp: mcp_tools::State::default(), task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), prefetch: AtomicBool::new(!cfg!(test)), turn_edits: AtomicBool::new(false), user_cut: AtomicUsize::new(0), code_target: Mutex::new(None), read_cursors: Default::default(), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), global_ops: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), backlog: Mutex::new(None), live_tasks: Mutex::new(Vec::new()), ledger: open_question::Ledger::default(), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), thread: thread::State::default(), last_options: Mutex::new(HashMap::new()), memory_client: Mutex::new(None), #[cfg(test)] web_search_fake: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), mission_stops: Default::default(), mission_deliveries: Mutex::new(HashMap::new()), scheduled: deferred_integrate::Schedules::default(), pipelines: pipeline::State::default(), background: background::Jobs::default(), integrators: resolve::Integrators::default(), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), launch_ack: Mutex::new(Arc::new(dispatch::effective::system_ack)), call_in_flight: Mutex::new(None), skips: Mutex::new(SkipTally::default()), launch_note: Mutex::new(None), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None), #[cfg(test)] native_runner_for: Mutex::new(None), #[cfg(test)] force_envelope: AtomicBool::new(false) });
+        let engine = Arc::new(Self { me: OnceLock::new(), snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, github_ci: github_ci::GithubCi::new(), mcp: mcp_tools::State::default(), task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), prefetch: AtomicBool::new(!cfg!(test)), turn_edits: AtomicBool::new(false), user_cut: AtomicUsize::new(0), code_target: Mutex::new(None), read_cursors: Default::default(), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), comparison_state: Mutex::default(), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), global_ops: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), backlog: Mutex::new(None), live_tasks: Mutex::new(Vec::new()), ledger: open_question::Ledger::default(), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), thread: thread::State::default(), last_options: Mutex::new(HashMap::new()), memory_client: Mutex::new(None), #[cfg(test)] web_search_fake: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), mission_stops: Default::default(), mission_deliveries: Mutex::new(HashMap::new()), scheduled: deferred_integrate::Schedules::default(), pipelines: pipeline::State::default(), background: background::Jobs::default(), integrators: resolve::Integrators::default(), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), launch_ack: Mutex::new(Arc::new(dispatch::effective::system_ack)), call_in_flight: Mutex::new(None), skips: Mutex::new(SkipTally::default()), launch_note: Mutex::new(None), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None), #[cfg(test)] native_runner_for: Mutex::new(None), #[cfg(test)] force_envelope: AtomicBool::new(false) });
         // C4 S8: a pipeline that had a step in flight when the app stopped is paused; nothing is launched by loading it.
         engine.recover_pipelines();
         engine
@@ -1927,6 +1934,7 @@ impl Aether {
         self.drop_pending();
         self.drop_backlog();
         self.ledger.clear();
+        *self.comparison_state.lock().unwrap() = comparison::State::default();
         self.clear_offered_options();
         if let Some(m) = self.assistant.memory() { let _ = clear_turns(&m, self.conversation_key().as_ref()); }
         self.thread.clear(self.conversation_key().as_ref());
@@ -2294,12 +2302,17 @@ impl Aether {
                 Ok(profile)
             }) {
                 Ok(profile) => {
-                    let grounded = if standalone && profile.is_none() && !self.plan_mode() {
-                        self.grounded_followup(&user, session_id, &engine)
-                    } else { None };
-                    match grounded {
-                        Some(reply) => self.finish_turn(&reply, save_transcript),
-                        None => self.think(&effective_user, limit, &history, session_id, &engine, profile.as_deref(), (!voice).then_some(text.trim()), text)?,
+                    let local = standalone && profile.is_none() && !self.plan_mode();
+                    if let Some(reply) = local.then(|| self.comparison_chat(text)).flatten() {
+                        // A bounded pair of fenced previews and patches can exceed the ordinary
+                        // speech excerpt. Keep the closing fence and the action choices visible.
+                        self.state("hablando");
+                        self.publish_turn_say(reply.clone(), true, save_transcript);
+                        reply
+                    } else if let Some(reply) = local.then(|| self.grounded_followup(&user, session_id, &engine)).flatten() {
+                        self.finish_turn(&reply, save_transcript)
+                    } else {
+                        self.think(&effective_user, limit, &history, session_id, &engine, profile.as_deref(), (!voice).then_some(text.trim()), text)?
                     }
                 }
                 Err(why) => self.finish_turn(&why, save_transcript),
@@ -2328,7 +2341,11 @@ impl Aether {
         let mut pending = slot.take()?;
         self.clear_offered_options();
         let operation = match &mut pending { Pending::LaunchApproval(_, inner) => inner.as_mut(), other => other };
-        let answer = if matches!(operation, Pending::Op { op: Op::WebSearch { .. }, .. }) {
+        let answer = if matches!(operation, Pending::Op { op: Op::Compare(_), .. }) {
+            // Never convert a question, a truncated turn, or an image caption into pair authorization.
+            if raw_user.contains(['?', '¿']) || user != raw_user.trim() { Answer::Other }
+            else { parse_answer(user) }
+        } else if matches!(operation, Pending::Op { op: Op::WebSearch { .. }, .. }) {
             let answer = parse_answer(raw_user);
             if (raw_user.contains(['¿', '?']) || matches!(answer, Answer::Yes | Answer::Phrase))
                 && (voice || !research::explicit_yes(raw_user))
@@ -2411,6 +2428,14 @@ impl Aether {
                 self.note_closed("se descartó porque el usuario escribió otra cosa en vez de «sí» o «no»", &pending);
                 // What waited behind the question goes with it: nothing queued runs, and the model reads what was left.
                 self.close_backlog();
+                // Rebuild both plans, including their guards. The old question is no longer actionable.
+                if let Pending::Op { op: Op::Compare(pair), expires_at, .. } = &pending {
+                    if !voice && now <= *expires_at && user == raw_user.trim() && !self.plan_mode() {
+                        if let Some(reply) = self.comparison_revision(pair, user) {
+                            return Some(self.finish_turn(&reply, save_transcript));
+                        }
+                    }
+                }
                 return None;
             }
             Answer::No => {
@@ -4807,6 +4832,9 @@ impl Aether {
         let memory = self.assistant.memory().ok_or_else(|| "no hay registro de auditoría; no se ejecuta nada sin dejar constancia".to_owned())?;
         match op {
             Op::Delegate(m) => self.delegation_ready(m, approved)?,
+            Op::Compare(pair) => {
+                for candidate in &pair.candidates { self.delegation_ready(candidate, approved)?; }
+            }
             Op::MergeMission(m) => self.merge_ready(m)?,
             Op::DiscardMission(d) => self.discard_ready(d)?,
             Op::DeliverMission(d) => self.deliver_ready(d)?,
@@ -4877,6 +4905,7 @@ impl Aether {
             Op::ScheduleIntegration(s) => self.register_preauthorized_schedule(s),
             Op::Dispatch(m) => self.mission_repo_allowed(&m.plan.repo).and_then(|_| self.run_dispatch(m)),
             Op::Delegate(m) => self.run_delegation(m),
+            Op::Compare(pair) => self.run_comparison(pair, memory),
             Op::DeleteAgent(a) => self.run_delete_agent(a),
             Op::MergeMission(m) => self.run_merge(m),
             Op::DiscardMission(d) => self.run_discard(d),

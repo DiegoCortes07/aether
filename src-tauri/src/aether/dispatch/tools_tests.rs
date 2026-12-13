@@ -137,6 +137,82 @@ impl Rig {
 
 fn rig() -> Rig { rig_with_project_root(false) }
 
+#[path = "natural_comparison_tests.rs"]
+mod natural_comparison_tests;
+
+#[test]
+fn comparison_launch_asks_once_for_two_models_and_records_the_same_assignment() {
+    use crate::aether::{direct::Direct, edit::handoff::HandoffStore};
+    let r = rig();
+    let store = HandoffStore::new(r.t.root.join("runtime"));
+    *r.aether.handoff_store.lock().unwrap() = Some(store.clone());
+    r.aether.select_launch_model.store(true, Ordering::SeqCst);
+    let task = "Corrige el menú | El menú abre con Enter";
+    let call = Call { tool: "compare_missions".into(), args: serde_json::json!({
+        "repo": r.repo(), "model": "opus", "other_model": "gpt-6.2-astra", "task": task
+    }) };
+    let Direct::Asked(question) = r.aether.run_direct(&call).unwrap() else { panic!("expected one confirmation") };
+    for word in ["opus", "gpt-6.2-astra", "Corrige el menú", "El menú abre con Enter"] {
+        assert!(question.contains(word), "{word}: {question}");
+    }
+    assert!(!r.t.root.join("proj-worktrees").exists());
+    assert!(r.host.spawned.lock().unwrap().is_empty());
+    assert!(r.memory.mission_briefs().is_empty());
+    let reply = r.aether.say("sí").unwrap().reply;
+    let saved = r.memory.mission_briefs();
+    assert_eq!(saved.len(), 2, "{reply}");
+    assert_ne!(saved[0].worktree, saved[1].worktree);
+    assert_ne!(saved[0].branch, saved[1].branch);
+    assert_eq!(saved[0].objective, "Corrige el menú");
+    let handoff = |i: usize| std::fs::read_to_string(store.path_for(&saved[i].id).unwrap()).unwrap();
+    assert_eq!(handoff(0), handoff(1));
+    assert!(handoff(0).contains("El menú abre con Enter"));
+    for brief in &saved {
+        assert_eq!(git(std::path::Path::new(&brief.worktree), &["rev-parse", "HEAD"]), git(&r.t.repo, &["rev-parse", "HEAD"]));
+        std::fs::write(std::path::Path::new(&brief.worktree).join("README.md"), format!("# {}\n", brief.id)).unwrap();
+    }
+    let launches = r.host.launches.lock().unwrap().clone();
+    assert!(launches.len() == 2 && launches[0].contains("opus") && launches[1].contains("gpt-6.2-astra"), "{launches:?}");
+    let read = Call { tool: "mission_comparison".into(), args: serde_json::json!({"mission": saved[1].slug}) };
+    let Direct::Answer(result) = r.aether.run_direct(&read).unwrap() else { panic!("missing comparison") };
+    let group: serde_json::Value = serde_json::from_str(&result).unwrap();
+    assert_eq!(group["candidates"].as_array().unwrap().len(), 2);
+    assert_eq!(group["acceptance"], "El menú abre con Enter");
+    for candidate in group["candidates"].as_array().unwrap() {
+        let id = candidate["id"].as_str().unwrap();
+        assert!(candidate["patch"].as_str().unwrap().contains(&format!("+# {id}")), "{candidate}");
+    }
+    assert!(group["verdict"].as_str().unwrap().contains("No hay evidencia suficiente"));
+    let status = Call { tool: "mission_status".into(), args: serde_json::json!({"mission": saved[0].id}) };
+    let Direct::Answer(status) = r.aether.run_direct(&status).unwrap() else { panic!("missing status") };
+    assert!(status.contains("misma tarea") && status.contains(&saved[1].id), "{status}");
+    // A restart leaves the assignment link, not authority to reread the two old paths.
+    r.aether.missions.lock().unwrap().clear();
+    let Direct::Answer(history) = r.aether.run_direct(&read).unwrap() else { panic!("missing history") };
+    let history: serde_json::Value = serde_json::from_str(&history).unwrap();
+    assert_eq!(history["group"], group["group"]);
+    for row in history["candidates"].as_array().unwrap() {
+        assert_eq!(row["available"], false);
+        assert_eq!(row["patch"], "Sin diff observado.");
+    }
+    let answer = r.aether.say("¿Qué agentes tienen la misma tarea?").unwrap().reply;
+    for brief in &saved { assert!(answer.contains(&brief.id), "{answer}"); }
+    assert_eq!(r.memory.audit_list(30).iter().filter(|a| a.action_kind == "aether_compare_missions" && a.approved_by_user).count(), 1);
+}
+
+#[test]
+fn comparison_launch_chat_honors_denial_and_rejects_identical_models() {
+    let r = rig();
+    let request = |other: &str| format!("compara agentes en \"{}\" opus {other} corrige el menú", r.repo());
+    let denied = r.aether.say(&request("opus")).unwrap().reply;
+    assert!(denied.contains("distintos"), "{denied}");
+    let question = r.aether.say(&request("gpt-6.2-astra")).unwrap().reply;
+    assert!(question.contains("opus") && question.contains("gpt-6.2-astra"), "{question}");
+    r.aether.say("no").unwrap();
+    assert!(r.host.spawned.lock().unwrap().is_empty());
+    assert!(!r.t.root.join("proj-worktrees").exists());
+}
+
 fn rig_with_project_root(project_root: bool) -> Rig { rig_with_sink(project_root, |_| {}) }
 
 fn rig_with_sink(project_root: bool, observe: impl Fn(&AetherEvent) + Send + Sync + 'static) -> Rig {

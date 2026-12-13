@@ -232,6 +232,7 @@ impl Aether {
         let waiting = crate::assistant::waiting_sessions(&self.assistant.events());
         let missions = self.missions.lock().unwrap().clone();
         let active_targets = targets(&list);
+        let comparisons = self.comparisons();
         let can_receive: Vec<String> = active_targets.iter().filter(|t| t.owner.is_some()).map(|t| t.hosted_id.clone()).collect();
         let mut sorted: Vec<&SessionInfo> = list.iter().collect();
         sorted.sort_by(|a, b| b.alive.cmp(&a.alive).then(b.started_ms.cmp(&a.started_ms)));
@@ -257,6 +258,9 @@ impl Aether {
                     "repository": m.request.plan.repo.to_string_lossy(), "worktree": m.request.plan.path.to_string_lossy(),
                 })),
             });
+            if let Some(label) = mission.and_then(|m| super::super::comparison::label(&comparisons, &m.request.id)) {
+                row["mission"]["comparison"] = label;
+            }
             if merged == Some(true) {
                 row["branchMerged"] = serde_json::json!(true);
             }

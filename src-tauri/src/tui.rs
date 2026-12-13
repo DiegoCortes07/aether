@@ -413,6 +413,7 @@ struct Board {
     /// Bounded, trusted display associations from this chat engine's remembered missions.
     mission_groups: Vec<(String, String)>,
     mission_briefs: Vec<crate::persistence::MissionBrief>,
+    mission_comparisons: Vec<crate::persistence::missions::MissionComparison>,
     hosted: Vec<crate::terminal::protocol::SessionInfo>,
     host_current: bool,
     host_known: bool,
@@ -534,11 +535,29 @@ impl Board {
         }
         let groups = panel.map_or_else(Vec::new, Panel::mission_project_groups);
         let briefs = panel.map_or_else(Vec::new, Panel::mission_briefs);
-        if self.mission_groups == groups && self.mission_briefs == briefs { return hosted; }
+        let comparisons = panel.map_or_else(Vec::new, Panel::mission_comparisons);
+        if self.mission_groups == groups && self.mission_briefs == briefs && self.mission_comparisons == comparisons { return hosted; }
         self.nicks.retain(|_, nick| !nick.awaiting_brief.as_ref().is_some_and(|id| briefs.iter().any(|b| b.id == *id)));
         self.mission_briefs = briefs;
+        self.mission_comparisons = comparisons;
         self.mission_groups = groups;
         self.rebuild(now)
+    }
+
+    /// A comparison is bound only through the recorded mission worktree, never a shared project or matching task text.
+    fn comparison_badge(&self, row: &radar::RadarRow) -> Option<String> {
+        if row.depth != 0 { return None; }
+        fn identity(path: &str) -> String {
+            let normalized = crate::assistant::norm(path);
+            normalized.strip_prefix("//?/").unwrap_or(&normalized).to_owned()
+        }
+        let project = identity(row.project.as_deref()?);
+        let mission = self.mission_briefs.iter().find(|brief| identity(&brief.worktree) == project)?;
+        self.mission_comparisons.iter().find_map(|pair| {
+            let side = if pair.ids[0] == mission.id { "A" } else if pair.ids[1] == mission.id { "B" } else { return None };
+            let group = radar::clean(&pair.ids[0], 6);
+            Some(format!("≋{group} · {side}"))
+        })
     }
 
     fn key(&self) -> Option<&FeedKey> {
@@ -1001,6 +1020,15 @@ impl Board {
                 row.done = self.finished.marked(&row.id);
                 let host = self.hosted.iter().find(|s| radar::host_row_id(s) == row.id);
                 row.alias = host.and_then(|s| self.aliases.get(&s.id)).map(|name| radar::clean(name, settings::ALIAS_CHARS)).filter(|name| !name.is_empty());
+                if let Some(badge) = self.comparison_badge(row) {
+                    if let Some(alias) = row.alias.as_mut() {
+                        *alias = format!("{badge} · {alias}");
+                    } else if let Some(nick) = row.nick.as_mut() {
+                        *nick = format!("{badge} · {nick}");
+                    } else {
+                        row.nick = Some(badge);
+                    }
+                }
             }
         }
         // A project header selected shows the project summary; a session its own facts.

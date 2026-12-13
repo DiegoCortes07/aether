@@ -1,8 +1,48 @@
 # AETHER dispatch: agent recommendation and worktree missions
 
-AETHER can now suggest which CLI agent fits a task, and it can hand a task on an existing repository to an agent in a worktree of its own. The agent works on its own branch, next to the repository, and AETHER reports what it changed. AETHER itself never touches the user's tree, checked-out branch or terminals, and never merges or deletes a mission's work: only the user's own typed `/merge` integrates a mission's committed branch (into the clean branch it started from, never pushed), and only the user's typed `/discard` deletes its worktree and branch, each after the user's confirmation (see "Merging and discarding a mission").
+AETHER can now suggest which CLI agent fits a task, and it can hand a task on an existing repository to an agent in a worktree of its own. The agent works on its own branch, next to the repository, and AETHER reports what it changed. AETHER itself never touches the user's tree, checked-out branch or terminals, and never merges or deletes a mission's work: only the user's own typed merge request (`/merge` or a comparison choice) integrates a mission's committed branch (into the clean branch it started from, never pushed), and only the user's typed discard request (`/discard` or **descarta la otra**) deletes its worktree and branch, each after the user's confirmation (see "Merging and discarding a mission").
 
 Tracker: `odd/tasks/aether-dispatch.md`. Plan context: `docs/aether-copilot-plan.md` (ADR-01, ADR-02, ADR-09, WKT-10, DSP-09).
+
+## Compare two agents on one assignment
+
+Try a direct typed request: **Quiero hacer un diseño visual de la pantalla de inicio.
+Manda dos agentes para ver quién lo hace mejor.** Aether separates the task from
+the comparison instruction. If the project is unclear, reply with its full Git
+repository path. No agent starts until you see both models and approve the pair.
+
+Reply **Ver modelos**, **Cambia el segundo por sonnet** or **Usa opus y gpt-6.2-astra**
+to revise the proposal. The previous approval is withdrawn; the new pair is checked
+again. Reply **Dale** to a normal proposal, or **no** to cancel. Danger warnings
+still require the exact phrase shown. Questions expire after a minute.
+
+To specify the repository, models and acceptance criteria up front, use either form:
+
+```text
+/compare "C:\work\project" opus gpt-6.2-astra Fix the menu | Enter opens the menu
+compara agentes en "C:\work\project" opus gpt-6.2-astra Fix the menu | Enter opens the menu
+```
+
+The optional ` | ` separates acceptance criteria from the task. This is an explicit local
+request: AETHER does not pick a second model. Both choices must resolve to distinct,
+concrete models. Review **one** confirmation naming A and B, the common assignment and
+the two branches. Even a trusted folder never skips this question. Both worktrees start
+at the same committed revision, not from any uncommitted edits in your checkout.
+
+1. Ask **¿Qué agentes tienen la misma tarea?** or type **mis comparaciones**.
+   AETHER lists recorded pairs, never guessed matches between similar prompts. The group
+   key is A's mission ID. Both entries carry that key and an A/B label.
+2. Ask **Muéstrame la comparación** in the same conversation, or run `/compare <id-or-slug>` with **either** mission to see the
+   [patch excerpts and evidence](aether-comparison.md). Run it again to refresh.
+   Missing criteria, a missing receipt and an unobserved diff are not proof of success.
+3. Decide whether to keep one. For example, type **Elegir A** or `/merge <A-id>` and confirm.
+   Check the result before separately typing `/discard <B-id>` and confirming deletion.
+   Reverse the IDs to keep B. Comparing never integrates, discards or pushes anything.
+
+If B cannot start after A has launched, A stays intact. Check `/missions` rather than
+assuming both started. The assignment link survives restarts within the retained
+mission history. Historical entries do not grant access to the old worktree: their
+live status and patches remain unverified and they cannot be acted on from this view.
 
 ## Tools
 

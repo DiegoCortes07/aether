@@ -96,61 +96,63 @@ impl Aether {
         }
     }
 
+    pub(super) fn prepare_delegation(&self, mission: MissionRequest, brief: HandoffBrief, danger: &mut Vec<String>,
+        original: Option<&str>, handoff_only: bool) -> Result<Delegation, String> {
+        // Starting the agent needs a repository, a program and the brief. The stored turn and the conversation only
+        // add evidence (the files read, a pending AETHER change), so their absence never refuses the launch: a
+        // direct-API engine stores no turn, and with edits on delegating is the only route the gate leaves.
+        let conversation = self.conversation_key();
+        let turn = if handoff_only { None } else { *self.current_turn_id.lock().unwrap() };
+        let store = self.handoff_store.lock().unwrap().clone().ok_or("base de handoff no disponible")?;
+        let project = mission.plan.repo.canonicalize().map_err(|_| "repositorio no disponible")?;
+        let checkpoint = if handoff_only { None } else { self.pending_delegation_checkpoint(conversation.as_deref(), &project)? };
+        let diff = checkpoint.as_ref().map(|c| c.diff(&*self.runner, &project)).transpose()?;
+        let partial = checkpoint.as_ref().zip(diff.as_ref()).map(|(c, (d, _))| (c.path.as_path(), d.as_str()));
+        // The agent is typed only a pointer to the handoff, which is never read back: what it is asked and why are
+        // kept with the mission, so AETHER can say them later (handoff dc46ac).
+        let motive = super::dispatch::tools::Motive { objective: brief.objective.clone(), why: brief.context.clone() };
+        let handoff = match turn {
+            Some(turn) => {
+                let memory = self.assistant.memory().ok_or("memoria no disponible")?;
+                let reads = self.delegation_reads.lock().unwrap();
+                Handoff::build_scoped(brief, &memory, turn, &project, partial,
+                    |path| reads.iter().any(|(root, name)| root == &project && name == path))?
+            }
+            None => Handoff::build_unrecorded(brief, &project, partial)?,
+        };
+        let handoff = match original { Some(text) => handoff.with_user_request(text)?, None => handoff };
+        match crate::assistant::policy::danger(handoff.markdown()) {
+            crate::assistant::policy::Danger::Deny(why) => return Err(format!("Bloqueado por seguridad: {why}")),
+            crate::assistant::policy::Danger::Max(reasons) => danger.extend(reasons),
+            crate::assistant::policy::Danger::None => (),
+        }
+        let reason = if handoff_only { Reason::Category } else {
+            let origin = self.delegation_reason.lock().unwrap().as_ref().and_then(|(repo, reason)| {
+                super::edit::paths::same_rel_path(repo, &project).then_some(*reason)
+            });
+            let failed = conversation.as_deref().map_or(0, |c| self.get_failed_checks(c, &project));
+            origin.unwrap_or(if failed >= 2 { Reason::VerificationFailed } else { Reason::Category })
+        };
+        let diff_hash = diff.as_ref().map(|(text, _)| super::edit::checkpoint::hash_bytes(&*self.runner, &project, text.as_bytes())).transpose()?;
+        let mut op = Delegation { mission, reason, handoff, store, conversation, checkpoint,
+            lines: diff.map_or(0, |(_, lines)| lines), diff_hash, keep: false, routed: String::new(),
+            original: original.map(str::to_owned), handoff_only };
+        let path = op.store.path_for(&op.mission.id)?;
+        let path = path.to_str().ok_or("ruta de handoff no válida")?;
+        let task = format!("{} {path}", super::agents::HANDOFF_TASK);
+        if task.chars().count() > 800 || crate::assistant::actions::clean_message(&task) != task {
+            return Err("ruta de handoff no válida para la tarea".into());
+        }
+        op.routed = std::mem::replace(&mut op.mission.task, task);
+        op.mission.motive = Some(motive);
+        self.delegation_ready(&op, true)?;
+        Ok(op)
+    }
+
     pub(super) fn ask_delegation(&self, mission: MissionRequest, brief: HandoffBrief, mut danger: Vec<String>, original: Option<&str>) -> ToolOutcome {
         let epoch = self.launch_epoch();
-        let prepare = || -> Result<Delegation, String> {
-            // Starting the agent needs a repository, a program and the brief. The stored turn and the conversation only
-            // add evidence (the files read, a pending AETHER change), so their absence never refuses the launch: a
-            // direct-API engine stores no turn, and with edits on delegating is the only route the gate leaves.
-            let conversation = self.conversation_key();
-            let handoff_only = original.is_some() && !self.turn_edits_frozen();
-            let turn = if handoff_only { None } else { *self.current_turn_id.lock().unwrap() };
-            let store = self.handoff_store.lock().unwrap().clone().ok_or("base de handoff no disponible")?;
-            let project = mission.plan.repo.canonicalize().map_err(|_| "repositorio no disponible")?;
-            let checkpoint = if handoff_only { None } else { self.pending_delegation_checkpoint(conversation.as_deref(), &project)? };
-            let diff = checkpoint.as_ref().map(|c| c.diff(&*self.runner, &project)).transpose()?;
-            let partial = checkpoint.as_ref().zip(diff.as_ref()).map(|(c, (d, _))| (c.path.as_path(), d.as_str()));
-            // The agent is typed only a pointer to the handoff, which is never read back: what it is asked and why are
-            // kept with the mission, so AETHER can say them later (handoff dc46ac).
-            let motive = super::dispatch::tools::Motive { objective: brief.objective.clone(), why: brief.context.clone() };
-            let handoff = match turn {
-                Some(turn) => {
-                    let memory = self.assistant.memory().ok_or("memoria no disponible")?;
-                    let reads = self.delegation_reads.lock().unwrap();
-                    Handoff::build_scoped(brief, &memory, turn, &project, partial,
-                        |path| reads.iter().any(|(root, name)| root == &project && name == path))?
-                }
-                None => Handoff::build_unrecorded(brief, &project, partial)?,
-            };
-            let handoff = match original { Some(text) => handoff.with_user_request(text)?, None => handoff };
-            match crate::assistant::policy::danger(handoff.markdown()) {
-                crate::assistant::policy::Danger::Deny(why) => return Err(format!("Bloqueado por seguridad: {why}")),
-                crate::assistant::policy::Danger::Max(reasons) => danger.extend(reasons),
-                crate::assistant::policy::Danger::None => (),
-            }
-            let reason = if handoff_only { Reason::Category } else {
-                let origin = self.delegation_reason.lock().unwrap().as_ref().and_then(|(repo, reason)| {
-                    super::edit::paths::same_rel_path(repo, &project).then_some(*reason)
-                });
-                let failed = conversation.as_deref().map_or(0, |c| self.get_failed_checks(c, &project));
-                origin.unwrap_or(if failed >= 2 { Reason::VerificationFailed } else { Reason::Category })
-            };
-            let diff_hash = diff.as_ref().map(|(text, _)| super::edit::checkpoint::hash_bytes(&*self.runner, &project, text.as_bytes())).transpose()?;
-            let mut op = Delegation { mission, reason, handoff, store, conversation, checkpoint,
-                lines: diff.map_or(0, |(_, lines)| lines), diff_hash, keep: false, routed: String::new(),
-                original: original.map(str::to_owned), handoff_only };
-            let path = op.store.path_for(&op.mission.id)?;
-            let path = path.to_str().ok_or("ruta de handoff no válida")?;
-            let task = format!("{} {path}", super::agents::HANDOFF_TASK);
-            if task.chars().count() > 800 || crate::assistant::actions::clean_message(&task) != task {
-                return Err("ruta de handoff no válida para la tarea".into());
-            }
-            op.routed = std::mem::replace(&mut op.mission.task, task);
-            op.mission.motive = Some(motive);
-            self.delegation_ready(&op, true)?;
-            Ok(op)
-        };
-        match prepare() {
+        let handoff_only = original.is_some() && !self.turn_edits_frozen();
+        match self.prepare_delegation(mission, brief, &mut danger, original, handoff_only) {
             Ok(op) if self.select_launch_model.load(std::sync::atomic::Ordering::SeqCst) => {
                 self.stage_launch(super::launch_selection::Request::Delegation(Box::new(op)), danger, epoch)
             }

@@ -2,6 +2,7 @@
 //! next to the repository, never in the user's tree (`worktree`), then watches until it settles (`watch`) and
 //! reports what changed (`diff`). The user's typed `/merge` and `/discard` act on a mission's work (`integrate`); AETHER
 //! never does on its own. See docs/aether-dispatch.md and odd/tasks/aether-dispatch.md.
+pub(crate) mod comparison_verdict;
 pub(crate) mod control;
 pub(crate) mod diff;
 pub(crate) mod effective;

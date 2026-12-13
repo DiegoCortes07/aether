@@ -168,6 +168,17 @@ CREATE TABLE IF NOT EXISTS aether_mission_briefs (
   objective TEXT NOT NULL,
   why TEXT
 );
+CREATE TABLE IF NOT EXISTS aether_mission_comparisons (
+  comparison_id TEXT PRIMARY KEY,
+  mission_a TEXT NOT NULL,
+  mission_b TEXT NOT NULL,
+  model_a TEXT NOT NULL,
+  model_b TEXT NOT NULL,
+  acceptance TEXT NOT NULL,
+  base TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS aether_mission_comparisons_recent ON aether_mission_comparisons(created_at DESC, comparison_id DESC);
 CREATE TABLE IF NOT EXISTS decision_ledger (
   reference TEXT PRIMARY KEY,
   kind TEXT NOT NULL,
@@ -1169,7 +1180,7 @@ impl Memory {
         self.acc.lock().unwrap().clear();
         let mut conn = self.conn.lock().unwrap();
         live_journal::clear(&mut conn)?;
-        conn.execute_batch("DELETE FROM project_memory; DELETE FROM session_records; DELETE FROM aether_turns; DELETE FROM aether_conversation_turns; DELETE FROM aether_conversations; DELETE FROM agent_digest; DELETE FROM agent_feed_cursor; DELETE FROM decision_ledger; DELETE FROM verify_receipts; DELETE FROM aether_mission_briefs; VACUUM;").map_err(|e| e.to_string())
+        conn.execute_batch("DELETE FROM project_memory; DELETE FROM session_records; DELETE FROM aether_turns; DELETE FROM aether_conversation_turns; DELETE FROM aether_conversations; DELETE FROM agent_digest; DELETE FROM agent_feed_cursor; DELETE FROM decision_ledger; DELETE FROM verify_receipts; DELETE FROM aether_mission_comparisons; DELETE FROM aether_mission_briefs; VACUUM;").map_err(|e| e.to_string())
     }
 }
 

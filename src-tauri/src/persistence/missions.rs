@@ -8,6 +8,12 @@ use super::*;
 
 /// Missions kept: the newest ones, more than any view names at once.
 pub(crate) const MAX_MISSIONS: usize = 64;
+/// Comparison groups kept: bounded independently from the mission summaries that make them visible.
+pub(crate) const MAX_MISSION_COMPARISONS: usize = 64;
+const MAX_COMPARISON_ID_CHARS: usize = 128;
+const MAX_COMPARISON_MODEL_CHARS: usize = 256;
+const MAX_COMPARISON_ACCEPTANCE_CHARS: usize = 16_384;
+const MAX_COMPARISON_BASE_CHARS: usize = 128;
 
 /// One launched mission, as AETHER recorded it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,7 +31,72 @@ pub struct MissionBrief {
     pub why: Option<String>,
 }
 
+/// Explicitly reserved pair of missions comparing the same assignment. `ids[0]` is the stable group key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MissionComparison {
+    pub ids: [String; 2],
+    pub models: [String; 2],
+    pub acceptance: String,
+    /// The shared base commit hash captured before either mission was dispatched.
+    pub base: String,
+}
+
 impl Memory {
+    /// Reserves a comparison before dispatch. Mission ids are globally unique across retained briefs and pairs.
+    pub(crate) fn reserve_comparison(&self, pair: &MissionComparison) -> Result<(), String> {
+        for id in &pair.ids {
+            if id.trim().is_empty() || id.chars().count() > MAX_COMPARISON_ID_CHARS {
+                return Err("invalid comparison mission id".into());
+            }
+        }
+        if pair.ids[0] == pair.ids[1] { return Err("comparison needs two distinct mission ids".into()); }
+        if pair.models.iter().any(|model| model.trim().is_empty() || model.chars().count() > MAX_COMPARISON_MODEL_CHARS) {
+            return Err("invalid comparison model".into());
+        }
+        if pair.acceptance.chars().count() > MAX_COMPARISON_ACCEPTANCE_CHARS {
+            return Err("invalid comparison acceptance criteria".into());
+        }
+        if pair.base.trim().is_empty() || pair.base.chars().count() > MAX_COMPARISON_BASE_CHARS {
+            return Err("invalid comparison base commit".into());
+        }
+
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+        let used: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM aether_mission_briefs WHERE mission_id IN (?1, ?2))
+             OR EXISTS(SELECT 1 FROM aether_mission_comparisons WHERE mission_a IN (?1, ?2) OR mission_b IN (?1, ?2))",
+            params![pair.ids[0], pair.ids[1]], |r| r.get(0),
+        ).map_err(|e| e.to_string())?;
+        if used { return Err("comparison mission id is already reserved".into()); }
+        let created = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| e.to_string())?.as_millis().min(i64::MAX as u128) as i64;
+        tx.execute(
+            "INSERT INTO aether_mission_comparisons (comparison_id, mission_a, mission_b, model_a, model_b, acceptance, base, created_at)
+             VALUES (?1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![pair.ids[0], pair.ids[1], pair.models[0], pair.models[1], pair.acceptance, pair.base, created],
+        ).map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM aether_mission_comparisons WHERE comparison_id NOT IN
+             (SELECT comparison_id FROM aether_mission_comparisons ORDER BY created_at DESC, comparison_id DESC LIMIT ?1)",
+            params![MAX_MISSION_COMPARISONS as i64],
+        ).map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    /// Explicit comparison reservations with at least one corresponding retained successful mission brief.
+    pub(crate) fn mission_comparisons(&self) -> Vec<MissionComparison> {
+        let conn = self.conn.lock().unwrap();
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT c.mission_a, c.mission_b, c.model_a, c.model_b, c.acceptance, c.base
+             FROM aether_mission_comparisons c
+             WHERE EXISTS (SELECT 1 FROM aether_mission_briefs b WHERE b.mission_id IN (c.mission_a, c.mission_b))
+             ORDER BY c.created_at DESC, c.comparison_id DESC LIMIT ?1",
+        ) else { return Vec::new() };
+        stmt.query_map(params![MAX_MISSION_COMPARISONS as i64], |r| Ok(MissionComparison {
+            ids: [r.get(0)?, r.get(1)?], models: [r.get(2)?, r.get(3)?], acceptance: r.get(4)?, base: r.get(5)?,
+        })).map(|rows| rows.flatten().collect()).unwrap_or_default()
+    }
+
     /// Records a launched mission. A mission id already recorded keeps its first row; the oldest rows past
     /// `MAX_MISSIONS` go in the same step.
     pub fn mission_brief_save(&self, brief: &MissionBrief) -> Result<(), String> {

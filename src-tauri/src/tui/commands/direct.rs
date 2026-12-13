@@ -39,6 +39,10 @@ pub(crate) enum Direct {
     Mission { repo: String, task: String },
     Missions,
     Diff { mission: String },
+    /// Launch two isolated missions with the same task and separate model choices.
+    Compare { repo: String, model: String, other_model: String, task: String },
+    /// Read the paired diff and evidence for either member of a comparison group.
+    Comparison { mission: String },
     /// S13 `/merge` and `/discard`: one mission by id or slug, through AETHER's typed-only operations.
     Merge { mission: String },
     Resolve { mission: String },
@@ -180,6 +184,13 @@ impl Direct {
             "stop" => only_word(arg).map(|agent| Direct::Stop { agent }),
             "open" => only_word(arg).map(|agent| Direct::Open { agent }),
             "diff" => only_word(arg).map(|mission| Direct::Diff { mission }),
+            "compare" => match word(arg) {
+                Some((mission, after)) if after.trim().is_empty() => Some(Direct::Comparison { mission }),
+                Some((repo, after)) => word(after).and_then(|(model, after)| word(after).and_then(|(other_model, task)| {
+                    rest(task).map(|task| Direct::Compare { repo: repo.strip_prefix('@').unwrap_or(&repo).to_owned(), model, other_model, task })
+                })),
+                None => None,
+            },
             "merge" => only_word(arg).map(|mission| Direct::Merge { mission }),
             "resolve" => only_word(arg).map(|mission| Direct::Resolve { mission }),
             "integrador" => arg.trim().is_empty().then_some(Direct::Integrator),
@@ -276,7 +287,7 @@ impl Direct {
     pub(crate) fn is_write(&self) -> bool {
         matches!(
             self,
-            Direct::Send { .. } | Direct::Stop { .. } | Direct::New { .. } | Direct::Mission { .. } | Direct::Merge { .. } | Direct::Resolve { .. } | Direct::StopIntegrator { .. } | Direct::Discard { .. } | Direct::Key { .. } | Direct::Restart { .. }
+            Direct::Send { .. } | Direct::Stop { .. } | Direct::New { .. } | Direct::Mission { .. } | Direct::Compare { .. } | Direct::Merge { .. } | Direct::Resolve { .. } | Direct::StopIntegrator { .. } | Direct::Discard { .. } | Direct::Key { .. } | Direct::Restart { .. }
                 | Direct::Forget { .. } | Direct::Deliver { .. } | Direct::AddRoot { .. } | Direct::RemoveRoot { .. }
         )
     }
@@ -303,6 +314,7 @@ impl Direct {
             Direct::Mission { .. } => "mission",
             Direct::Missions => "missions",
             Direct::Diff { .. } => "diff",
+            Direct::Compare { .. } | Direct::Comparison { .. } => "compare",
             Direct::Merge { .. } => "merge",
             Direct::Resolve { .. } => "resolve",
             Direct::Integrator => "integrador",
@@ -374,6 +386,8 @@ impl Direct {
             Direct::Mission { repo, task } => ("dispatch_mission", json!({ "repo": repo, "task": task })),
             Direct::Missions => ("mission_status", json!({})),
             Direct::Diff { mission } => ("mission_status", json!({ "mission": mission })),
+            Direct::Compare { repo, model, other_model, task } => ("compare_missions", json!({ "repo": repo, "model": model, "other_model": other_model, "task": task })),
+            Direct::Comparison { mission } => ("mission_comparison", json!({ "mission": mission })),
             Direct::Merge { mission } => ("merge_mission", json!({ "mission": mission })),
             Direct::Resolve { mission } => ("resolve_mission", json!({ "mission": mission })),
             Direct::Integrator => ("integrator_status", json!({})),
@@ -414,6 +428,7 @@ impl Direct {
             Direct::Tail { .. } => tail_text(&value, aliases).ok_or_else(|| refusal("el host no devolvió la salida de ese agente", "tail")),
             Direct::Missions => Ok(missions_text(&value)),
             Direct::Diff { mission } => diff_text(&value).ok_or_else(|| refusal(&format!("no hay ninguna misión «{}» en esta sesión; /missions las lista", text(mission, 40)), "diff")),
+            Direct::Comparison { mission } => crate::aether::comparison::display::present(&value, mission),
             Direct::Recommend { .. } => Ok(recommend_text(&value)),
             Direct::Alerts => Ok(alerts_text(&value)),
             Direct::Worktrees { .. } => Ok(worktrees_text(&value)),
@@ -701,7 +716,8 @@ fn agent_line(row: &Value, aliases: &Aliases) -> String {
         line.push_str(&format!(" · sesión {}", text(session, 60)));
     }
     if let Some(mission) = row.get("mission").filter(|m| m.is_object()) {
-        line.push_str(&format!(" · misión {} ({})", field(mission, "slug"), field(mission, "state")));
+        let comparison = comparison_suffix(mission);
+        line.push_str(&format!(" · misión {} ({}){comparison}", field(mission, "slug"), field(mission, "state")));
     }
     line
 }
@@ -735,12 +751,18 @@ fn merged(row: &Value) -> Option<(String, String)> {
     row["merged"].as_str().map(|commit| (text(commit, 12), field(row, "into")))
 }
 
+fn comparison_suffix(row: &Value) -> String {
+    let comparison = field(row, "comparison");
+    if comparison.is_empty() { String::new() } else { format!(" · {comparison}") }
+}
+
 fn mission_line(row: &Value) -> String {
     let integrated = merged(row).map(|(commit, into)| format!(" · integrada en {into} (merge {commit})")).unwrap_or_default();
     let links = row["resolves"].as_str().map(|slug| format!(" · resolución de {}", text(slug, 60)))
         .or_else(|| row["resolution"].as_str().map(|slug| format!(" · resolución: {}", text(slug, 60)))).unwrap_or_default();
+    let comparison = comparison_suffix(row);
     format!(
-        "{} ({}) · {} · {} · rama {}{integrated}{links}\n  {}\n  {}",
+        "{} ({}) · {} · {} · rama {}{integrated}{links}{comparison}\n  {}\n  {}",
         field(row, "slug"), field(row, "mission"), field(row, "agent"), field(row, "terminal"), field(row, "branch"), field(row, "state"), field(row, "diff"),
     )
 }
@@ -767,8 +789,9 @@ fn diff_text(value: &Value) -> Option<(String, String)> {
         Some((commit, into)) => format!("Integrada en tu árbol con tu /merge: commit {commit} en {into}."),
         None => "Nada se integró en tu árbol.".to_owned(),
     };
+    let comparison = comparison_suffix(row);
     let body = format!(
-        "{}\nRama {} en {} (desde {}); {}.\n{integrated}",
+        "{}\nRama {} en {} (desde {}); {}{comparison}.\n{integrated}",
         field(row, "diff"), field(row, "branch"), field(row, "worktree"), field(row, "base"), field(row, "state"),
     );
     Some((format!("Cambios de la misión {}", field(row, "slug")), body))

@@ -4051,6 +4051,11 @@ colour of the agent it stands on. The rail shows no model, no state word and no 
 carried by exactly one row, so `j`/`k`, Space, Tab, the filter, the scroll and a click work as on the radar. Standing on
 a session or on one of its sub-agents lists the sub-agents under it (each its own line, as on the radar) and its dots go.
 
+**Same-task comparisons.** A root mission row gets a distinct `≋<group> · A` or `≋<group> · B` mark when an explicit
+comparison reservation names that mission and its recorded worktree exactly matches the row. The mark travels with the
+agent row in both interfaces; shared project folders or similar task text never create a badge. `ids[0]` is the persisted
+group key, so both sides keep the same short label across restarts.
+
 **Nickname and activity chip (`odd/tasks/panel-agentes-apodos.md`; proposal B of `docs/aether-panel-agentes-propuestas.md`).**
 Still one line per agent and 24 cells wide: `<programa>·<apodo>` and, at the right, a one-cell chip of what the agent does
 now, before its sub-agent dots.

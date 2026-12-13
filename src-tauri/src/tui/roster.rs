@@ -604,6 +604,22 @@ pub(super) fn roster(tree: &[TreeLine], selected: Option<usize>, width: usize) -
     out
 }
 
+#[cfg(test)]
+#[test]
+fn comparison_badge_is_drawn_on_the_real_session_row_without_replacing_its_agent_name() {
+    let row = RadarRow {
+        id: "session-a".into(), depth: 0, agent: "claude".into(), source: None,
+        project: Some("C:/repo-worktrees/one".into()), model: Some("claude-sonnet".into()),
+        state: "working", word: "ejecutando", age_ms: 1_000, open_tools: 0, role: None,
+        unread: false, alias: None, done: false, tool: None, nick: Some("≋pair001 · A · tests".into()),
+    };
+    let tree = [TreeLine::Session { row, last: false }];
+    let listed = roster(&tree, None, 80);
+    let text: String = listed.marks[0].spans.iter().map(|span| span.content.as_ref()).collect();
+    assert!(text.contains("claude"), "the real agent name remains visible: {text}");
+    assert!(text.contains("≋pair001 · A"), "the exact comparison side is drawn on the live session row: {text}");
+}
+
 /// A sub-agent as a dot of the rail (bandeja-riel-orbita S9): ruby when it failed, amber while it waits for the user,
 /// cyan while it works, quiet otherwise.
 fn dot(kid: &RadarRow) -> Span<'static> {
