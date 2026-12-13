@@ -4404,9 +4404,12 @@ This does not rewrite stored turns or the reports sent to non-terminal clients.
 ### Where context starts
 
 «↑ Fuera de contexto» separates older visible turns from the history included in the last model request.
-On resume it marks the hard maximum first. The next model request replaces that estimate using the history
-actually kept by `fit_prompt` in both transports. The current user request is separate. Tool rows and local
-notices do not count; a hidden options note can consume a slot. Turn text can still be shortened independently.
+On resume it marks the bounded source maximum (48 turns) as an estimate. The next model request replaces that
+estimate using the history actually kept by `fit_prompt` in both transports. That window grows with the engine's
+input budget, while a small or unknown budget keeps the 12-turn, 800-character fallback; the fitter measures the
+complete UTF-8 prompt and drops older turns before cutting the world. The current user request is separate. Tool
+rows and local notices do not count; a hidden options note can consume a slot. Per-turn text is sanitized once and
+may be longer for larger budgets, but is still bounded.
 
 «Hechos fijados» shows only available thread context, not guesses from the cursor or from a chat reply.
 With no facts it says «sin datos» at the boundary. `history_window::visible_facts` is the single display

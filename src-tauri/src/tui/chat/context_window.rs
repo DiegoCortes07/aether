@@ -17,10 +17,10 @@ fn key(entry: &Entry) -> Option<u64> {
 }
 
 impl Log {
-    /// On resume only the hard maximum is known. The next actual prompt
+    /// On resume only the bounded source maximum is known. The next actual prompt
     /// replaces it, including any extra turns dropped to fit that engine.
     pub(super) fn resume_window(&mut self) {
-        let n = crate::aether::HISTORY_TURNS;
+        let n = crate::aether::MAX_HISTORY_TURNS;
         if self.entries.len() > n {
             self.entries.insert(self.entries.len() - n, Entry::Context(Divider { cut: true, facts: Vec::new() }));
             self.trim();
@@ -91,15 +91,14 @@ mod tests {
     }
 
     #[test]
-    fn resumed_history_marks_only_the_turns_outside_the_maximum_window() {
-        let n = crate::aether::HISTORY_TURNS;
+    fn resumed_history_marks_only_turns_outside_the_bounded_estimate() {
+        let n = crate::aether::MAX_HISTORY_TURNS;
         let mut log = Log::from_history(&turns(n));
         assert!(!screen(&log).contains("Fuera de contexto"));
         log.show_history(&turns(n + 1));
+        assert!(matches!(log.entries.get(1), Some(Entry::Context(_))), "one older turn is outside the estimate");
         let text = screen(&log);
-        let at = text.find("Fuera de contexto").expect("history divider");
-        assert!(text[..at].contains("turno-00") && text[at..].contains("turno-01"), "{text}");
-        assert!(text.contains("Hechos fijados · sin datos"));
+        assert!(text.contains("Fuera de contexto") && text.contains("Hechos fijados · sin datos"));
         log.clear();
         assert!(screen(&log).is_empty());
     }
