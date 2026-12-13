@@ -656,6 +656,10 @@ impl Board {
 
     /// Takes what the mirror offered; true when what is on screen changed.
     fn sync(&mut self, mirror: Option<Mirror>, now: u64) -> bool {
+        self.apply_mirror(mirror, now, None)
+    }
+
+    fn apply_mirror(&mut self, mirror: Option<Mirror>, now: u64, prepared: Option<Vec<crate::assistant::SessionRow>>) -> bool {
         let mut dirty = now / AGE_BUCKET_MS != self.bucket && self.content.is_some();
         if let Some(m) = mirror {
             if let Some(events) = m.events {
@@ -667,7 +671,10 @@ impl Board {
             self.coverage = Some(m.coverage);
             self.offset_min = m.offset_min;
         }
-        dirty && self.rebuild(now)
+        dirty && match prepared {
+            Some(rows) => self.rebuild_from(now, rows),
+            None => self.rebuild(now),
+        }
     }
 
     /// A selection key: Move/Select/ToggleGroup act (the key machine emits them in navigation focus alone).
@@ -967,9 +974,13 @@ impl Board {
     }
 
     fn rebuild(&mut self, now: u64) -> bool {
-        let coverage = self.coverage.unwrap_or(Coverage::Incomplete);
         // A sub-agent that lives inside its parent's session (Claude Code) is a row of its own under it, as every other one.
         let rows = crate::assistant::session_rows_with_actors(&self.events);
+        self.rebuild_from(now, rows)
+    }
+
+    fn rebuild_from(&mut self, now: u64, rows: Vec<crate::assistant::SessionRow>) -> bool {
+        let coverage = self.coverage.unwrap_or(Coverage::Incomplete);
         let mut radar = radar::radar_rows(&rows, now, coverage);
         radar::reconcile_hosted(&mut radar, &self.hosted, now);
         if !self.host_current {
@@ -2118,29 +2129,79 @@ fn pane_tick_due(last: &mut std::time::Instant, now: std::time::Instant, just_se
 /// When the mirror may be read again (`MIRROR_REST`).
 struct MirrorPace {
     after: std::time::Instant,
+    // One owned snapshot at a time. Only pure row derivation leaves the UI thread; selection,
+    // visibility changes and completion tracking are always applied against current board state.
+    pending: Option<std::thread::JoinHandle<(Mirror, Vec<crate::assistant::SessionRow>)>>,
+    discard: bool,
 }
 
 impl MirrorPace {
     fn new() -> Self {
-        Self { after: std::time::Instant::now() }
+        Self { after: std::time::Instant::now(), pending: None, discard: false }
     }
 
-    /// `Board::sync` with what the mirror offers when a periodic reading is due, and without a reading otherwise
-    /// (the ages on screen still move). True when what is on screen changed.
+    fn ready(&self) -> bool {
+        self.pending.as_ref().is_some_and(|job| job.is_finished())
+    }
+
+    fn finish(&mut self, board: &mut Board, mirror: &mut impl FnMut(Option<&FeedKey>) -> Option<Mirror>) -> bool {
+        let Some(job) = self.pending.take() else { return false };
+        let result = job.join();
+        if std::mem::take(&mut self.discard) { return false; }
+        match result {
+            Ok((snapshot, rows)) => board.apply_mirror(Some(snapshot), crate::collector::now_ms(), Some(rows)),
+            Err(_) => board.sync(mirror(None), crate::collector::now_ms()),
+        }
+    }
+
+    /// Periodic attached-view refresh. Large snapshots take several echo intervals to group.
+    /// Keep polling input and output until the rows and the exact snapshot they describe are ready.
     fn sync(&mut self, board: &mut Board, mirror: &mut impl FnMut(Option<&FeedKey>) -> Option<Mirror>) -> bool {
+        if self.ready() { return self.finish(board, mirror); }
+        if self.pending.is_some() { return false; }
         if std::time::Instant::now() < self.after {
             return board.sync(None, crate::collector::now_ms());
         }
-        self.refresh(board, mirror)
+        let started = std::time::Instant::now();
+        let Some(snapshot) = mirror(board.key()) else { return board.sync(None, crate::collector::now_ms()) };
+        // A visibility-only change can supply new events under the same key. Apply it immediately.
+        if board.key() != Some(&snapshot.key) && snapshot.events.as_ref().is_some_and(|events| events.len() >= 1024) {
+            let job = std::thread::Builder::new().name("radar-rows".into()).spawn(move || {
+                let rows = crate::assistant::session_rows_with_actors(snapshot.events.as_deref().unwrap());
+                (snapshot, rows)
+            });
+            if let Ok(job) = job {
+                self.pending = Some(job);
+                self.rest(started.elapsed());
+                return false;
+            }
+            // Thread creation failed: force a full read, even if the observer already marked a
+            // visibility change as seen in the snapshot that could not be dispatched.
+            return board.sync(mirror(None), crate::collector::now_ms());
+        }
+        let changed = board.sync(Some(snapshot), crate::collector::now_ms());
+        self.rest(started.elapsed());
+        changed
     }
 
     /// Read now for an explicit change to the radar; only periodic reads wait for the rest interval.
     fn refresh(&mut self, board: &mut Board, mirror: &mut impl FnMut(Option<&FeedKey>) -> Option<Mirror>) -> bool {
         let started = std::time::Instant::now();
-        let changed = board.sync(mirror(board.key()), crate::collector::now_ms());
-        let cost = started.elapsed();
-        self.after = std::time::Instant::now() + if cost < MIRROR_CHEAP { Duration::ZERO } else { cost * MIRROR_REST };
+        self.discard = self.pending.is_some();
+        let key = if self.discard { None } else { board.key() };
+        let changed = board.sync(mirror(key), crate::collector::now_ms());
+        self.rest(started.elapsed());
         changed
+    }
+
+    fn rest(&mut self, cost: Duration) {
+        self.after = std::time::Instant::now() + if cost < MIRROR_CHEAP { Duration::ZERO } else { cost * MIRROR_REST };
+    }
+}
+
+impl Drop for MirrorPace {
+    fn drop(&mut self) {
+        if let Some(job) = self.pending.take() { let _ = job.join(); }
     }
 }
 
@@ -2229,7 +2290,7 @@ where
     let mut shown = hud();
     let mut pace = MirrorPace::new();
     board.sync_missions(panel.as_ref(), crate::collector::now_ms());
-    pace.sync(&mut board, &mut mirror);
+    pace.refresh(&mut board, &mut mirror);
     let size = terminal.size().map_err(io::Error::other)?;
     sync_fit(&mut state, Rect::new(0, 0, size.width, size.height), board.content(), shown.as_ref().map(|hud| &hud.quota));
     board.set_phase(board.motion.phase());
@@ -2511,7 +2572,7 @@ where
                     Some(view) => pane_tick_due(&mut last_tick, now, view.current().sent_within(PANE_TICK)),
                     None => { last_tick = now; true }
                 };
-                if !due {
+                if !due && !pace.ready() {
                     if output || hint_expired {
                         board.set_phase(board.motion.phase());
                         draw(terminal, &state, shown.as_ref(), &board, &picker, panel.as_ref(), selection.as_mut(), attached.as_mut())?;
@@ -2521,9 +2582,15 @@ where
                 }
                 #[cfg(all(test, windows))]
                 let tick = perf::hosted_latency::timer("periodic");
-                let now = hud();
+                let now = if due { hud() } else { shown.clone() };
                 let groups = board.sync_missions(panel.as_ref(), crate::collector::now_ms());
-                let panels = pace.sync(&mut board, &mut mirror) || groups;
+                let panels = if attached.is_some() || pace.pending.is_some() {
+                    pace.sync(&mut board, &mut mirror)
+                } else if std::time::Instant::now() < pace.after {
+                    board.sync(None, crate::collector::now_ms())
+                } else {
+                    pace.refresh(&mut board, &mut mirror)
+                } || groups;
                 // A running turn also moves its live row (spinner, seconds): that alone is worth a frame.
                 let mut chat = false;
                 if let Some(panel) = panel.as_mut() {
