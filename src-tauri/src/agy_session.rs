@@ -67,6 +67,10 @@ impl AgyParser {
     }
 
     pub fn set_defaults(&mut self, project: Option<&str>, model_spec: Option<&str>) {
+        if project.is_some_and(crate::assistant::is_assistant_workspace) {
+            self.hidden = true;
+            return;
+        }
         if self.project.is_none() {
             if let Some(p) = project.map(str::trim).filter(|p| !p.is_empty() && !p.chars().any(char::is_control)) {
                 self.project = Some(p.to_owned());
@@ -211,7 +215,7 @@ impl AgyParser {
 
         let user = (v["source"] == "USER_EXPLICIT" && v["type"] == "USER_INPUT") || subagent_prompt.is_some();
         if let Some((sender, prompt_body)) = subagent_prompt {
-            if prompt_body.trim_start().starts_with(crate::assistant::INFERENCE_MARKER) {
+            if crate::assistant::starts_with_inference_marker(prompt_body) {
                 self.hidden = true;
                 return vec![];
             }
@@ -226,7 +230,7 @@ impl AgyParser {
             }
         } else if user {
             if let Some(s) = v["content"].as_str() {
-                if user_request(s).trim_start().starts_with(crate::assistant::INFERENCE_MARKER) {
+                if crate::assistant::starts_with_inference_marker(user_request(s)) {
                     // Radar's assistant starts its prompt with a marker; its sessions must not summarise themselves.
                     self.hidden = true;
                     return vec![];
@@ -544,6 +548,21 @@ fn cap(s: &str, max: usize) -> String {
     else { format!("{}…", s.chars().take(max - 1).collect::<String>()) }
 }
 
+/// Whether one AGY JSONL transcript record carries Radar's own-inference prompt marker.
+pub(crate) fn is_own_inference_line(line: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<Value>(line) else { return false };
+    let Some(content) = v["content"].as_str() else { return false };
+    if v["source"] == "USER_EXPLICIT" && v["type"] == "USER_INPUT" {
+        return crate::assistant::starts_with_inference_marker(user_request(content));
+    }
+    if v["source"] == "SYSTEM" && v["type"] == "SYSTEM_MESSAGE" {
+        if let Some((_, prompt_body)) = parse_subagent_prompt(content) {
+            return crate::assistant::starts_with_inference_marker(prompt_body);
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -665,6 +684,13 @@ mod tests {
             assert_eq!(plain.parse_line(&record(0, &format!("please explain {mark} to me")), 1, capture).len(), 1, "only a prompt that starts with the marker is Radar's own");
             assert_eq!(plain.parse_line(RESPONSE, 2, capture).len(), 3);
         }
+        let ws = crate::assistant_agy::default_workspace().to_string_lossy().into_owned();
+        let mut by_ws = AgyParser::new("radar-ws");
+        by_ws.set_defaults(Some(&ws), None);
+        assert!(by_ws.is_hidden());
+        assert!(by_ws.parse_line(&record(0, "hello"), 1, true).is_empty());
+        assert!(is_own_inference_line(&record(0, &format!("<USER_REQUEST>\n{mark}\nhi\n</USER_REQUEST>"))));
+        assert!(!is_own_inference_line(&record(0, &format!("explain {mark}"))));
     }
     /// The pi Antigravity bridge backs every pi session that runs a Gemini model with one native conversation. That
     /// conversation is the pi session's engine, not another agent: the pi session is the record of that work.

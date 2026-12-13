@@ -21,6 +21,8 @@ struct Followed {
     parent: Option<String>,
     /// The folder the session works in (its `directory`), so every event says which project it belongs to.
     project: Option<String>,
+    /// Deferred `SessionStart` timestamp until the first context check confirms this is not Radar's own inference.
+    pending_start: Option<u64>,
 }
 
 /// A usable directory from the session list: one line of text, not empty and not absurdly long.
@@ -75,23 +77,19 @@ impl OpenCodeWatcher {
             let parent = v["parentID"].as_str().filter(|p| valid_id(p)).map(|p| format!("opencode:{p}"));
             // v2.4.2 nests the working directory under location; retain support for older listings.
             let project = clean_directory(&v["location"]["directory"]).or_else(|| clean_directory(&v["directory"]));
+            if project.as_deref().is_some_and(crate::assistant::is_assistant_workspace) {
+                continue;
+            }
             if !state.sessions.contains_key(id) && state.sessions.len() < TRACK_CAP {
                 let created = v["time"]["created"].as_u64();
                 let baseline = reconnect || !created.is_some_and(|t| t >= self.started);
                 state.sessions.insert(id.into(), Followed {
-                    parser: Session::default(), baseline, parent: parent.clone(), project: project.clone(),
+                    parser: Session::default(),
+                    baseline,
+                    parent: parent.clone(),
+                    project: project.clone(),
+                    pending_start: (!baseline).then(|| created.unwrap_or(self.started)),
                 });
-                if !baseline {
-                    let mut event = AgentEvent::new(
-                        Agent::Opencode, format!("opencode:{id}"),
-                        created.unwrap_or(self.started), Kind::SessionStart,
-                    );
-                    event.id = format!("opencode:{id}:start");
-                    event.source = Some("OpenCode CLI".into());
-                    event.parent_session_id = parent.clone();
-                    event.project = project.clone();
-                    if !self.stop.load(Ordering::SeqCst) { (self.sink)(event); }
-                }
             }
             if let Some(s) = state.sessions.get_mut(id) {
                 s.parent = parent;
@@ -128,6 +126,20 @@ impl OpenCodeWatcher {
                 id, data, s.baseline, self.capture.load(Ordering::SeqCst), now_ms(),
             );
             s.baseline = false;
+            if s.parser.is_own_inference() {
+                s.pending_start = None;
+                continue;
+            }
+            if let Some(ts) = s.pending_start.take() {
+                let mut event = AgentEvent::new(
+                    Agent::Opencode, format!("opencode:{id}"), ts, Kind::SessionStart,
+                );
+                event.id = format!("opencode:{id}:start");
+                event.source = Some("OpenCode CLI".into());
+                event.parent_session_id = s.parent.clone();
+                event.project = s.project.clone();
+                if !self.stop.load(Ordering::SeqCst) { (self.sink)(event); }
+            }
             for mut e in events {
                 if self.stop.load(Ordering::SeqCst) { return; }
                 if !self.capture.load(Ordering::SeqCst) { e.text = None; }
@@ -558,5 +570,36 @@ mod project_tests {
         let end = got.iter().find(|e| e.kind == Kind::TurnEnd).expect("a turn end");
         assert_eq!(end.project.as_deref(), Some("C:/second"));
         assert!(!w.stop.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn own_engine_opencode_sessions_emit_nothing_including_no_ghost_session_start() {
+        let (w, events) = watcher();
+        w.poll_with(&mut |path| Ok(if path == "/api/session" { json!({"data":[]}) } else { unreachable!() }));
+
+        let ws = crate::platform_paths::local_state_dir_or_temp().join("assistant-opencode").to_string_lossy().into_owned();
+        let mark = crate::assistant::INFERENCE_MARKER;
+        let mut fetched_contexts = Vec::new();
+        w.poll_with(&mut |path| {
+            if path == "/api/session" {
+                Ok(json!({"data":[
+                    {"id":"ses_ws","directory":ws,"time":{"created":u64::MAX}},
+                    {"id":"ses_mark","directory":"C:/work/proj","time":{"created":u64::MAX}},
+                    {"id":"ses_real","directory":"C:/work/proj","time":{"created":u64::MAX}},
+                ]}))
+            } else {
+                fetched_contexts.push(path.to_owned());
+                if path.contains("ses_mark") {
+                    Ok(context(json!([{"id":"m1","type":"user","text":format!("{mark}\nsummarise"),"time":{"created":1000}}])))
+                } else {
+                    Ok(turn())
+                }
+            }
+        });
+        assert!(!fetched_contexts.iter().any(|p| p.contains("ses_ws")), "assistant-opencode session should be skipped before context fetch");
+        let got = events.lock().unwrap();
+        assert!(!got.iter().any(|e| e.session_id == "opencode:ses_ws" || e.session_id == "opencode:ses_mark"), "{got:?}");
+        assert!(got.iter().any(|e| e.session_id == "opencode:ses_real" && e.kind == Kind::SessionStart));
+        assert!(got.iter().any(|e| e.session_id == "opencode:ses_real" && e.kind == Kind::Prompt));
     }
 }

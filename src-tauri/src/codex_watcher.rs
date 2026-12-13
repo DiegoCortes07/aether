@@ -1,12 +1,14 @@
 //! Passive, bounded follower for native Codex rollout JSONL files.
 use crate::{collector::{now_ms, Sink}, linefeed::Cursor, model::{Agent, AgentEvent, Kind}, timeutil::parse_iso_ms};
 use serde_json::Value;
-use std::{collections::{HashMap, HashSet}, ffi::OsString, fs::FileType, path::{Path, PathBuf}, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant, SystemTime}};
+use std::{collections::{HashMap, HashSet}, ffi::OsString, fs::FileType, io::Read, path::{Path, PathBuf}, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant, SystemTime}};
 
 const MAX_ENTRIES: usize = 8192;
 const MAX_FILES: usize = 512;
 const MAX_DEPTH: usize = 4;
 const MAX_LINE: usize = 1024 * 1024;
+const HEAD_BYTES: u64 = 64 * 1024;
+const HEAD_LINES: usize = 50;
 
 pub fn default_roots() -> Vec<PathBuf> {
     if let Some(dir) = std::env::var_os("AGENT_RADAR_CODEX_DIR").filter(|v| !v.is_empty()) {
@@ -41,6 +43,8 @@ struct Session {
     effort: Option<String>,
     parent: Option<String>,
     announced: bool,
+    /// Radar's own assistant/engine session (assistant workspace or marker prompt): emits nothing.
+    own_inference: bool,
     /// Whether the last turn record read said the turn was over (`task_complete`, `turn_aborted`) or open
     /// (`task_started`); read from history too, so a parent seen only at startup can be announced as it is.
     rested: Option<bool>,
@@ -48,6 +52,7 @@ struct Session {
 }
 impl Session {
     fn event(&self, kind: Kind, ts: u64, text: Option<String>) -> Option<AgentEvent> {
+        if self.own_inference { return None; }
         let mut event = AgentEvent::new(Agent::Codex, self.id.as_ref()?.clone(), ts, kind);
         event.project = self.project.clone();
         event.model = self.model.clone();
@@ -57,7 +62,7 @@ impl Session {
         Some(event)
     }
     fn parse(&mut self, line: &str, live: bool) -> Vec<AgentEvent> {
-        if line.len() > MAX_LINE { return Vec::new(); }
+        if self.own_inference || line.len() > MAX_LINE { return Vec::new(); }
         let Ok(record) = serde_json::from_str::<Value>(line) else { return Vec::new(); };
         let Some(payload) = record.get("payload") else { return Vec::new(); };
         let field = |name: &str| payload.get(name).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
@@ -76,6 +81,10 @@ impl Session {
                     self.id = Some(id);
                     self.project = field("cwd");
                     self.parent = spawn_parent(payload);
+                    if self.project.as_deref().is_some_and(crate::assistant::is_assistant_workspace) {
+                        self.own_inference = true;
+                        return events;
+                    }
                     if live { self.announce(ts, &mut events); }
                 }
             }
@@ -83,17 +92,22 @@ impl Session {
                 self.model = field("model");
                 self.effort = field("effort");
             }
-            Some("response_item") if live && payload.get("type").and_then(Value::as_str) == Some("message") => {
+            Some("response_item") if payload.get("type").and_then(Value::as_str) == Some("message") => {
                 let role = payload.get("role").and_then(Value::as_str);
                 let (kind, content_type) = match role {
                     Some("user") => (Kind::Prompt, "input_text"),
-                    Some("assistant") => (Kind::Message, "output_text"),
+                    Some("assistant") if live => (Kind::Message, "output_text"),
                     _ => return events,
                 };
                 let Some(parts) = payload.get("content").and_then(Value::as_array) else { return events; };
                 let text = parts.iter().filter(|part| part.get("type").and_then(Value::as_str) == Some(content_type))
                     .filter_map(|part| part.get("text").and_then(Value::as_str))
                     .collect::<Vec<_>>().join("\n");
+                if kind == Kind::Prompt && crate::assistant::starts_with_inference_marker(&text) {
+                    self.own_inference = true;
+                    return events;
+                }
+                if !live { return events; }
                 // Codex may serialize injected context as a user message. Do not forward it
                 // as a prompt, even when a record also contains ordinary text.
                 let context = ["<environment_context>", "<user_context>", "<user_instructions>", "<permissions instructions>", "<system_reminder>"];
@@ -155,13 +169,33 @@ impl Session {
         events
     }
     fn announce(&mut self, ts: u64, events: &mut Vec<AgentEvent>) {
-        if !self.announced {
+        if !self.announced && !self.own_inference {
             if let Some(event) = self.event(Kind::SessionStart, ts, None) {
                 self.announced = true;
                 events.push(event);
             }
         }
     }
+}
+
+/// Bounded head inspection of a Codex rollout JSONL file: whether it belongs to Radar's own assistant/engine.
+pub(crate) fn is_own_inference_rollout(path: &Path) -> bool {
+    let mut head = Vec::new();
+    if let Ok(file) = std::fs::File::open(path) {
+        let _ = file.take(HEAD_BYTES).read_to_end(&mut head);
+    }
+    let mut session = Session::default();
+    let mut saw_user = false;
+    for raw in head.split(|b| *b == b'\n').take(HEAD_LINES) {
+        let Ok(line) = std::str::from_utf8(raw) else { continue };
+        session.parse(line, false);
+        if session.own_inference { return true; }
+        if line.contains("\"role\":\"user\"") || line.contains("\"role\": \"user\"") {
+            saw_user = true;
+        }
+        if session.id.is_some() && saw_user { break; }
+    }
+    session.own_inference
 }
 
 // Limits apply to characters, not bytes, so UTF-8 boundaries remain intact.
@@ -320,8 +354,12 @@ impl CodexWatcher {
                     followed.cursor = Cursor::at_end(path);
                 }
                 followed.last_len = meta.len();
+                let mut file_events = Vec::new();
                 for line in followed.cursor.poll(path).lines {
-                    pending.extend(followed.session.parse(&line, true));
+                    file_events.extend(followed.session.parse(&line, true));
+                }
+                if !followed.session.own_inference {
+                    pending.extend(file_events);
                 }
             }
         }
@@ -333,7 +371,7 @@ impl CodexWatcher {
             let mut first = Vec::new();
             for followed in files.values_mut() {
                 let session = &mut followed.session;
-                if session.announced || !session.id.as_ref().is_some_and(|id| wanted.contains(id)) { continue; }
+                if session.announced || session.own_inference || !session.id.as_ref().is_some_and(|id| wanted.contains(id)) { continue; }
                 let at = pending.iter().filter(|e| e.parent_session_id == session.id).map(|e| e.ts).min().unwrap_or_else(now_ms);
                 session.announce(at, &mut first);
                 if session.rested == Some(true) {
@@ -510,5 +548,45 @@ mod attention_tests {
         assert!(message.iter().any(|e| e.kind == Kind::Message && e.asks));
         let aborted = s.parse(r#"{"timestamp":"2026-12-05T10:00:04Z","type":"event_msg","payload":{"type":"turn_aborted"}}"#, true);
         assert!(aborted.iter().any(|e| e.kind == Kind::TurnEnd && e.detail.as_deref() == Some(crate::model::TURN_ABORTED)));
+    }
+
+    #[test]
+    fn aether_own_codex_sessions_emit_nothing_while_user_sessions_stay_visible() {
+        let root = std::env::temp_dir().join(format!("codex-own-{}", uuid::Uuid::new_v4()));
+        let day = root.join("2026/12/13");
+        std::fs::create_dir_all(&day).unwrap();
+        let events = Arc::new(Mutex::new(Vec::<AgentEvent>::new()));
+        let copy = events.clone();
+        let w = CodexWatcher::new(Arc::new(move |e| copy.lock().unwrap().push(e)), Arc::new(AtomicBool::new(true)), vec![root.clone()]);
+
+        let ws = crate::assistant::provider_workspace("codex").to_string_lossy().into_owned();
+        let ws_json = serde_json::to_string(&ws).unwrap();
+        let motor_ws = [
+            format!(r#"{{"timestamp":"2026-12-13T01:00:00Z","type":"session_meta","payload":{{"id":"motor-ws","cwd":{ws_json}}}}}"#),
+            r#"{"timestamp":"2026-12-13T01:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hola"}]}}"#.to_owned(),
+            r#"{"timestamp":"2026-12-13T01:00:02Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"listo"}]}}"#.to_owned(),
+        ].join("\n") + "\n";
+        std::fs::write(day.join("rollout-2026-12-13T01-00-00-00000000-0000-0000-0000-000000000001.jsonl"), motor_ws).unwrap();
+
+        let mark = crate::assistant::INFERENCE_MARKER;
+        let motor_mark = [
+            r#"{"timestamp":"2026-12-13T01:01:00Z","type":"session_meta","payload":{"id":"motor-mark","cwd":"C:/work/app"}}"#.to_owned(),
+            format!(r#"{{"timestamp":"2026-12-13T01:01:01Z","type":"response_item","payload":{{"type":"message","role":"user","content":[{{"type":"input_text","text":"{mark}\nrules"}}]}}}}"#),
+        ].join("\n") + "\n";
+        std::fs::write(day.join("rollout-2026-12-13T01-01-00-00000000-0000-0000-0000-000000000002.jsonl"), motor_mark).unwrap();
+
+        let real_user = [
+            r#"{"timestamp":"2026-12-13T01:02:00Z","type":"session_meta","payload":{"id":"user-codex","cwd":"C:/work/app"}}"#.to_owned(),
+            format!(r#"{{"timestamp":"2026-12-13T01:02:01Z","type":"response_item","payload":{{"type":"message","role":"user","content":[{{"type":"input_text","text":"explain {mark}"}}]}}}}"#),
+        ].join("\n") + "\n";
+        std::fs::write(day.join("rollout-2026-12-13T01-02-00-00000000-0000-0000-0000-000000000003.jsonl"), real_user).unwrap();
+
+        w.scan();
+        w.follow_once();
+        let seen = events.lock().unwrap().clone();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(!seen.iter().any(|e| e.session_id == "motor-ws" || e.session_id == "motor-mark"), "{seen:?}");
+        assert!(seen.iter().any(|e| e.session_id == "user-codex" && e.kind == Kind::SessionStart));
+        assert!(seen.iter().any(|e| e.session_id == "user-codex" && e.kind == Kind::Prompt));
     }
 }

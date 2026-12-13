@@ -15,6 +15,10 @@ pub struct Session {
     own_inference: bool,
 }
 impl Session {
+    pub fn is_own_inference(&self) -> bool {
+        self.own_inference
+    }
+
     pub fn apply(&mut self, id: &str, records: &[Value], baseline: bool, capture: bool, now: u64) -> Vec<AgentEvent> {
         let mut out = Vec::new();
         if !valid_id(id) || self.own_inference { return out; }
@@ -22,7 +26,7 @@ impl Session {
             let Some(message) = v["id"].as_str().filter(|s| valid_id(s)) else { continue; };
             let kind = v["type"].as_str().unwrap_or("");
             if !matches!(kind, "user" | "assistant" | "idle") { continue; }
-            if kind == "user" && v["text"].as_str().is_some_and(|s| s.trim_start().starts_with(crate::assistant::INFERENCE_MARKER)) {
+            if kind == "user" && v["text"].as_str().is_some_and(crate::assistant::starts_with_inference_marker) {
                 self.own_inference = true;
                 return Vec::new();
             }
