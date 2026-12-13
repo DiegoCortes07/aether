@@ -37,6 +37,30 @@ price or token savings. The [exec fixture](codex-continuity.md) is a different
 protocol and run, not a matched control. No idle RSS or real authorization
 refresh was measured. No deployment is justified.
 
+## AGY second
+
+The [AGY ACP interface](https://antigravity.google/docs/cli/acp/) is an
+agent connection, not a raw inference API. Follow the [official access
+boundaries](https://antigravity.google/docs/faq/) and [terms](https://antigravity.google/terms/).
+The earlier local inventory reported 1.5.30, not a live test.
+The [ACP prompt protocol](https://agentclientprotocol.com/protocol/v1/prompt-turn)
+correlates updates with a session. A session ID alone cannot disambiguate
+late updates from an earlier prompt in the same session.
+
+The isolated client therefore tries **process reuse, not authority reuse**:
+each warm prompt uses a unique new session with a local handoff. It rejects
+reissued IDs, drops the connection after 16 sessions, offers no client
+filesystem or terminal, and answers permission requests with cancellation.
+A load requires advertisement, a successful reply and matching nonblank
+assistant replay. Historical tools are inert. Loaded sessions use a separate
+connection, never returned to the warm slot. The production scoped MCP bridge
+cannot currently prove that its authority can rotate on a warm connection;
+it continues to start per turn.
+
+Run `cargo test --offline --lib aether::pilots::agy` in `src-tauri`. These
+are functional probes only, not a latency or memory comparison. No account
+access, billing, quality or retention test was run.
+
 ## Failure boundary
 
 The client admits one lease, at most 128 frames, 32 KiB per frame, 8 KiB

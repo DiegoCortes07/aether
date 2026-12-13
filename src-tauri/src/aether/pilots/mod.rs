@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 mod codex;
+mod agy;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Failure {
@@ -39,6 +40,7 @@ struct Pilot {
 }
 
 struct Peer {
+    used_sessions: Vec<String>,
     totals: Usage,
     child: PersistentChild,
     session: String,
@@ -95,7 +97,7 @@ impl Peer {
         // Windows needs SystemRoot to load system libraries. No provider home.
         if let Some(root) = std::env::var_os("SystemRoot") { command.env("SystemRoot", root); }
         let child = PersistentChild::spawn(command).map_err(|_| Failure::LocalHandoff)?;
-        Ok(Self { child, totals: Usage::default(), session: String::new(), next_id: 0 })
+        Ok(Self { child, used_sessions: Vec::new(), totals: Usage::default(), session: String::new(), next_id: 0 })
     }
 
     fn send(&mut self, mut message: Value, x: &Exchange) -> Result<()> {
