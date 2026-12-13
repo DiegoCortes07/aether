@@ -71,6 +71,10 @@ Then: raise the `ROWS` length; update the pins that list engine ids (`registry/t
    `timeout` (120 s), the stop flag honoured. The process runs in a job object (`opencode_process::run_with_input`): a timeout, a
    cancel or an oversize output kills the whole process tree.
 4. **Isolated cwd.** The CLI starts in an empty Radar-owned folder (`<AGENT_RADAR_ASSISTANT_DIR or %LOCALAPPDATA%\agent-radar\assistant>\claude`
+### Local conversation memory
+
+Continuous memory is maintained locally with no model call or additional dependency. Before extracting excerpts or semantic candidates, AETHER redacts the complete turn. When a turn contains a numbered list item or a short English/Spanish goal, decision, agreement, constraint, or next-step cue, the bounded summary can retain up to eight verbatim candidates per turn (190 characters each) alongside the opening exchange and recent excerpts. Candidate scanning is capped at the first 16,000 characters; the complete stored summary remains capped at 2,400 characters and 12 lines. This is conservative keyword-based extraction, not a general-purpose summarizer: paraphrases without recognized cues may fall back to ordinary excerpts, and a very large turn may have important content beyond the scan limit.
+
    or `\codex`), never in a project.
 5. **Fixed errors.** CLI diagnostics (stdout text of an error, stderr) are never passed through: they are mapped to short fixed
    Spanish sentences (quota, no session, generic error, timeout, oversize).

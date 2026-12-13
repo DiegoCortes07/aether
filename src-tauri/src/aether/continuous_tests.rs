@@ -31,6 +31,50 @@ fn continuous_memory_redacts_whole_inputs_before_extracting_excerpts() {
 }
 
 #[test]
+fn semantic_compaction_keeps_late_numbered_proposals_and_their_constraints_under_pressure() {
+    let mut memory = ContinuousMemory::default();
+    let proposal = format!(
+        "{}\nPropuesta:\n1. Mantener el panel actual; token sk_live_12345678901234567890.\n2. Agregar búsqueda local, pero no enviar consultas a proveedores externos.\n3. Cambiar el color del botón.\n4. Conservar los borradores al cambiar de modelo; debe funcionar sin conexión.\n5. Reordenar el menú.",
+        "Contexto previo sin decisiones. ".repeat(35),
+    );
+    assert!(semantic_facts(&proposal).iter().any(|item| item.starts_with("2.")), "choice two is extracted");
+    assert!(semantic_facts(&proposal).iter().any(|item| item.starts_with("4.")), "choice four is extracted");
+    memory.update("user", &proposal);
+    assert!(memory.summary.contains("Memory: 2."), "semantic capture before pressure: {}", memory.summary);
+    assert!(memory.summary.contains("Memory: 4."), "semantic capture before pressure: {}", memory.summary);
+    for n in 0..16 {
+        memory.update("user", &format!("Intercambio sin relación {n}: {}", "relleno ordinario ".repeat(22)));
+    }
+
+    assert!(memory.summary.contains("2. Agregar búsqueda local"), "the second proposal should survive: {}", memory.summary);
+    assert!(memory.summary.contains("no enviar consultas a proveedores externos"), "proposal restrictions should survive");
+    assert!(memory.summary.contains("4. Conservar los borradores"), "the fourth proposal should survive: {}", memory.summary);
+    assert!(memory.summary.contains("debe funcionar sin conexión"), "proposal constraints should survive");
+    assert!(!memory.summary.contains("sk_live_"), "semantic candidates are redacted before extraction");
+    assert!(memory.summary.contains("Intercambio sin relación 15"), "the newest exchange remains available");
+    assert!(memory.summary.chars().count() <= SUMMARY_CHARS);
+}
+
+#[test]
+fn semantic_compaction_retains_goals_decisions_agreements_constraints_and_next_steps() {
+    let mut memory = ContinuousMemory::default();
+    for fact in [
+        "Goal: keep this conversation useful across model changes.",
+        "Decisión: conservar el historial original disponible.",
+        "Agreed: redact secrets before any summary extraction.",
+        "Restriction: no new provider calls or dependencies.",
+        "Next step: run the focused continuous memory tests.",
+    ] {
+        memory.update("user", fact);
+    }
+    for n in 0..14 { memory.update("aether", &format!("unrelated filler {n} {}", "ordinary text ".repeat(20))); }
+
+    for fact in ["keep this conversation useful", "conservar el historial original", "redact secrets before", "no new provider calls", "run the focused continuous memory tests"] {
+        assert!(memory.summary.contains(fact), "semantic fact was lost: {fact}\n{}", memory.summary);
+    }
+}
+
+#[test]
 fn continuous_pins_parse_chat_syntax_and_survive_summary_refreshes() {
     let mut memory = ContinuousMemory::default();
     assert_eq!(memory.pin_from_message("Fijar: repo Aether; branch feature/memory; decision: keep pins outside the sliding window.", 9), PinResult::Saved);
