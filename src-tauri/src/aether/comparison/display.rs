@@ -1,4 +1,4 @@
-//! Bounded, read-only presentation of the two candidates returned by `mission_comparison`.
+//! One bounded view for the watch, typed chat and the explicit /compare command.
 use ratatui::text::Line;
 use serde_json::Value;
 
@@ -36,6 +36,10 @@ pub(crate) fn present(value: &Value, requested: &str) -> Result<(String, String)
         String::new(),
     ];
 
+    if let Some(preview) = value.get("preview").and_then(Value::as_str) {
+        body.push(preview.to_owned());
+        body.push("Las capturas son orientativas. El veredicto no puntúa el diseño visual.".into());
+    }
     let rows = patch_rows(left, right);
     // Chat treats any leading triple backtick as a fence, regardless of Markdown's declared fence length.
     body.push("```".into());
@@ -46,6 +50,9 @@ pub(crate) fn present(value: &Value, requested: &str) -> Result<(String, String)
     let available_b = right.get("available").and_then(Value::as_bool) == Some(true);
     match (available_a, available_b) {
         (true, true) => {
+            if [left, right].iter().all(|row| row["active"] == false) {
+                body.push("Por chat: «Elegir A» · «Elegir B» · «Pedir mejoras». La integración requiere tu confirmación.".into());
+            }
             body.push(format!("Si eliges A: /merge {id_a}; después, si decides descartar B: /discard {id_b}. Cada comando pide su propia confirmación."));
             body.push(format!("Si eliges B: /merge {id_b}; después, si decides descartar A: /discard {id_a}. Cada comando pide su propia confirmación."));
         }

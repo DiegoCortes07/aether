@@ -18,4 +18,10 @@ For tasks identified as visual design work, the handoff asks each agent to save 
 
 ## Choosing a branch
 
-The comparison itself has no selection action. The user chooses which mission to keep; existing merge and discard flows retain their usual confirmations. Inspect the full diffs and acceptance review before choosing.
+After both agents stop, Aether shows the focused pair in the same conversation. Say **Muéstrame la comparación** to refresh. To focus a different pair, ask **Mis comparaciones**, then **Ver comparación <id>**. The view uses the stored pair IDs; it never groups similar task titles. Opening historical results does not restore access to a worktree.
+
+Inspect the diffs, previews and evidence before deciding:
+
+- **Elegir A**, **Elegir B** or **Me gusta más el segundo, quédate con ese** opens the normal merge confirmation for a settled candidate. No merge runs until you confirm. The other worktree stays intact.
+- **Pedir mejoras** shows how to address a specific live agent. For example, **Pide mejoras a B: aumenta el contraste del menú** proposes a supervised message. Refresh the comparison to inspect new work.
+- After integrating one candidate, **Descarta la otra** asks for a separate discard confirmation. Running agents and unsafe deletions still trigger the normal guards. No step pushes changes.

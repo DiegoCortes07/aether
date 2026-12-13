@@ -44,6 +44,54 @@ fn comparison_natural_asks_for_repo_and_preserves_brief_without_launch() {
 }
 
 #[test]
+fn comparison_natural_visual_completion_prompts_only_the_selected_merge() {
+    let r = rig_with_project_root(true);
+    let store = HandoffStore::new(r.t.root.join("runtime"));
+    *r.aether.handoff_store.lock().unwrap() = Some(store.clone());
+    // Production calls attach in observer::backend so the terminal watches can report back.
+    r.aether.attach();
+    r.host.idle.store(0, Ordering::SeqCst);
+    let base = git(&r.t.repo, &["rev-parse", "HEAD"]);
+    r.aether.say(REQUEST).unwrap();
+    r.aether.say("dale").unwrap();
+    let pair = r.memory.mission_comparisons().remove(0);
+    let briefs = r.memory.mission_briefs();
+    for id in &pair.ids {
+        let brief = briefs.iter().find(|b| &b.id == id).unwrap();
+        let tree = std::path::Path::new(&brief.worktree);
+        let handoff = std::fs::read_to_string(store.path_for(id).unwrap()).unwrap();
+        assert!(handoff.contains(".preview.png"), "{handoff}");
+        std::fs::write(tree.join("README.md"), id).unwrap();
+        git(tree, &["commit", "-qam", id]);
+    }
+    r.host.alive.store(false, Ordering::SeqCst);
+    let reports = || r.says().into_iter().filter(|s| s.contains("Veredicto:") && s.contains("Elegir B")).count();
+    assert!(wait_for(|| reports() > 0), "{:?}", r.says());
+    assert_eq!(reports(), 1);
+    let read = r.aether.say("Muéstrame la comparación").unwrap().reply;
+    assert!(read.contains("sin captura"), "{read}");
+    let improve = r.aether.say("Pedir mejoras").unwrap().reply;
+    assert!(improve.contains("Pide mejoras a B:"), "{improve}");
+    assert!(read.contains("Veredicto:") && read.contains("Pedir mejoras"), "{read}");
+    let proposal = r.aether.say("Me gusta más el segundo, quédate con ese.").unwrap().reply;
+    let b = briefs.iter().find(|b| b.id == pair.ids[1]).unwrap();
+    assert!(proposal.contains(&b.slug) && proposal.contains("integrar"), "{proposal}");
+    assert_eq!(git(&r.t.repo, &["rev-parse", "HEAD"]), base);
+    r.aether.say("no").unwrap();
+    assert_eq!(git(&r.t.repo, &["rev-parse", "HEAD"]), base);
+    for brief in &briefs { assert!(std::path::Path::new(&brief.worktree).exists()); }
+    // Only this synthetic Git repository is touched. Choosing B cannot remove A.
+    r.aether.say("Elegir B").unwrap();
+    let merged = r.aether.say("sí").unwrap().reply;
+    assert_eq!(std::fs::read_to_string(r.t.repo.join("README.md")).unwrap(), b.id, "{merged}");
+    let discard = r.aether.say("Descarta la otra").unwrap().reply;
+    let a = briefs.iter().find(|a| a.id == pair.ids[0]).unwrap();
+    assert!(discard.contains(&a.slug), "{discard}");
+    r.aether.say("no").unwrap();
+    assert!(std::path::Path::new(&a.worktree).exists());
+}
+
+#[test]
 fn comparison_natural_invalid_revision_revokes_old_approval() {
     let r = rig_with_project_root(true);
     let ask = r.aether.say(REQUEST).unwrap().reply;

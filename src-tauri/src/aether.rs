@@ -69,7 +69,7 @@ pub(crate) mod agents;
 mod mission_question;
 pub(crate) mod conversation;
 pub(crate) mod direct;
-mod comparison;
+pub(crate) mod comparison;
 pub(crate) mod dispatch;
 pub(crate) mod changes;
 pub(crate) mod edit;
@@ -2296,12 +2296,17 @@ impl Aether {
                 Ok(profile)
             }) {
                 Ok(profile) => {
-                    let grounded = if standalone && profile.is_none() && !self.plan_mode() {
-                        self.comparison_chat(text).or_else(|| self.grounded_followup(&user, session_id, &engine))
-                    } else { None };
-                    match grounded {
-                        Some(reply) => self.finish_turn(&reply, save_transcript),
-                        None => self.think(&effective_user, limit, &history, session_id, &engine, profile.as_deref(), (!voice).then_some(text.trim()), text)?,
+                    let local = standalone && profile.is_none() && !self.plan_mode();
+                    if let Some(reply) = local.then(|| self.comparison_chat(text)).flatten() {
+                        // A bounded pair of fenced previews and patches can exceed the ordinary
+                        // speech excerpt. Keep the closing fence and the action choices visible.
+                        self.state("hablando");
+                        self.publish_turn_say(reply.clone(), true, save_transcript);
+                        reply
+                    } else if let Some(reply) = local.then(|| self.grounded_followup(&user, session_id, &engine)).flatten() {
+                        self.finish_turn(&reply, save_transcript)
+                    } else {
+                        self.think(&effective_user, limit, &history, session_id, &engine, profile.as_deref(), (!voice).then_some(text.trim()), text)?
                     }
                 }
                 Err(why) => self.finish_turn(&why, save_transcript),

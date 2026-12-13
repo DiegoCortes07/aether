@@ -6,6 +6,7 @@ use crate::{assistant::clean, persistence::{missions::MissionComparison, Memory}
 use serde_json::{json, Value};
 
 mod dialogue;
+pub(crate) mod display;
 mod preview;
 mod request;
 pub(super) use dialogue::State;
@@ -110,7 +111,10 @@ impl Aether {
         if !pair.record.ids.iter().all(|id| saved.iter().any(|brief| &brief.id == id)) {
             return Err("Ambos agentes se lanzaron, pero no se pudo conservar todo el vínculo. Revisa /missions.".into());
         }
-        Ok(format!("Misma tarea {id} · /compare {id}\nA · {first}\nB · {second}"))
+        self.focus_pair(&pair.record, true);
+        self.comparison_settled(id);
+        Ok(format!("Misma tarea {id} · {}\nA · {first}\nB · {second}\nDi «muéstrame la comparación» o usa /compare {id}.",
+            clean(a.original.as_deref().unwrap_or_default(), 160)))
     }
 
     pub(super) fn comparisons(&self) -> Vec<MissionComparison> {
@@ -118,6 +122,10 @@ impl Aether {
     }
 
     pub(super) fn show_comparison(&self, call: &Call) -> ToolOutcome {
+        self.read_comparison(call, true)
+    }
+
+    fn read_comparison(&self, call: &Call, select: bool) -> ToolOutcome {
         let wanted = call.text("mission");
         let saved = self.assistant.memory().map(|m| m.mission_briefs()).unwrap_or_default();
         let matched: Vec<_> = saved.iter().filter(|m| m.id == wanted || m.slug == wanted).collect();
@@ -127,6 +135,7 @@ impl Aether {
         let Some(pair) = self.comparisons().into_iter().find(|p| p.ids.contains(&found.id)) else {
             return self.refuse(SHOW, "esa misión no pertenece a una comparación registrada");
         };
+        if select { self.focus_pair(&pair, false); }
         // Never reacquire authority to read a folder by trusting a historical path.
         let live = self.missions.lock().unwrap().clone();
         let missions = pair.ids.each_ref().map(|id| live.iter().find(|m| &m.request.id == id
@@ -162,7 +171,7 @@ impl Aether {
     /// A literal local chat request, not an instruction inferred from agent output or a model response.
     pub(super) fn comparison_chat(&self, text: &str) -> Option<String> {
         let text = text.trim();
-        if let Some(answer) = self.natural_request(text) { return Some(answer); }
+        if let Some(answer) = self.natural_request(text).or_else(|| self.follow_comparison(text)) { return Some(answer); }
         let folded = router::fold(text);
         if matches!(folded.trim_start_matches('¿').trim_end_matches('?'), "que agentes tienen la misma tarea" | "cuales agentes tienen la misma tarea"
             | "que misiones comparten tarea" | "que agentes comparten tarea" | "mis comparaciones") {

@@ -930,6 +930,9 @@ impl Aether {
             };
             let tick = || {
                 if let Some(aether) = engine.upgrade() {
+                    if epoch.load(Ordering::SeqCst) == born {
+                        aether.comparison_settled(&m.id);
+                    }
                     aether.scheduled_tick();
                 }
             };

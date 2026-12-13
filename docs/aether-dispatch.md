@@ -1,6 +1,6 @@
 # AETHER dispatch: agent recommendation and worktree missions
 
-AETHER can now suggest which CLI agent fits a task, and it can hand a task on an existing repository to an agent in a worktree of its own. The agent works on its own branch, next to the repository, and AETHER reports what it changed. AETHER itself never touches the user's tree, checked-out branch or terminals, and never merges or deletes a mission's work: only the user's own typed `/merge` integrates a mission's committed branch (into the clean branch it started from, never pushed), and only the user's typed `/discard` deletes its worktree and branch, each after the user's confirmation (see "Merging and discarding a mission").
+AETHER can now suggest which CLI agent fits a task, and it can hand a task on an existing repository to an agent in a worktree of its own. The agent works on its own branch, next to the repository, and AETHER reports what it changed. AETHER itself never touches the user's tree, checked-out branch or terminals, and never merges or deletes a mission's work: only the user's own typed merge request (`/merge` or a comparison choice) integrates a mission's committed branch (into the clean branch it started from, never pushed), and only the user's typed discard request (`/discard` or **descarta la otra**) deletes its worktree and branch, each after the user's confirmation (see "Merging and discarding a mission").
 
 Tracker: `odd/tasks/aether-dispatch.md`. Plan context: `docs/aether-copilot-plan.md` (ADR-01, ADR-02, ADR-09, WKT-10, DSP-09).
 
@@ -32,10 +32,10 @@ at the same committed revision, not from any uncommitted edits in your checkout.
 1. Ask **¿Qué agentes tienen la misma tarea?** or type **mis comparaciones**.
    AETHER lists recorded pairs, never guessed matches between similar prompts. The group
    key is A's mission ID. Both entries carry that key and an A/B label.
-2. Run `/compare <id-or-slug>` with **either** mission to see the
+2. Ask **Muéstrame la comparación** in the same conversation, or run `/compare <id-or-slug>` with **either** mission to see the
    [patch excerpts and evidence](aether-comparison.md). Run it again to refresh.
    Missing criteria, a missing receipt and an unobserved diff are not proof of success.
-3. Decide whether to keep one. For example, type `/merge <A-id>` and confirm.
+3. Decide whether to keep one. For example, type **Elegir A** or `/merge <A-id>` and confirm.
    Check the result before separately typing `/discard <B-id>` and confirming deletion.
    Reverse the IDs to keep B. Comparing never integrates, discards or pushes anything.
 

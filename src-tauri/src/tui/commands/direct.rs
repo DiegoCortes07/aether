@@ -428,7 +428,7 @@ impl Direct {
             Direct::Tail { .. } => tail_text(&value, aliases).ok_or_else(|| refusal("el host no devolvió la salida de ese agente", "tail")),
             Direct::Missions => Ok(missions_text(&value)),
             Direct::Diff { mission } => diff_text(&value).ok_or_else(|| refusal(&format!("no hay ninguna misión «{}» en esta sesión; /missions las lista", text(mission, 40)), "diff")),
-            Direct::Comparison { mission } => super::comparison::present(&value, mission),
+            Direct::Comparison { mission } => crate::aether::comparison::display::present(&value, mission),
             Direct::Recommend { .. } => Ok(recommend_text(&value)),
             Direct::Alerts => Ok(alerts_text(&value)),
             Direct::Worktrees { .. } => Ok(worktrees_text(&value)),

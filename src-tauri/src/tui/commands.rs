@@ -29,7 +29,6 @@ use ratatui::Frame;
 
 pub(crate) mod conversation;
 pub(crate) mod direct;
-pub(crate) mod comparison;
 pub(crate) mod choices;
 pub(crate) mod setup_console;
 #[cfg(test)]
