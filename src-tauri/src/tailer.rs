@@ -121,7 +121,10 @@ fn head_info(path: &Path) -> HeadInfo {
             own_inference = true;
             break;
         }
-        if v.get("type").and_then(|x| x.as_str()) == Some("user") {
+        if v.get("type").and_then(|x| x.as_str()) == Some("user")
+            && v.get("isMeta").and_then(|x| x.as_bool()) != Some(true)
+            && v.get("isCompactSummary").and_then(|x| x.as_bool()) != Some(true)
+        {
             saw_user = true;
         }
         if entry.is_some() && session.is_some() && cwd.is_some() && saw_user { break; }

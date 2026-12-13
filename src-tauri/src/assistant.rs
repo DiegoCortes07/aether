@@ -459,7 +459,7 @@ pub fn norm(p: &str) -> String {
 }
 
 /// Whether text starts with Radar's own-inference marker (ignoring leading whitespace).
-pub(crate) fn starts_with_inference_marker(text: &str) -> bool {
+pub fn starts_with_inference_marker(text: &str) -> bool {
     text.trim_start().starts_with(INFERENCE_MARKER)
 }
 
@@ -509,8 +509,16 @@ pub(crate) fn path_under_roots(path: &str, roots: &[std::path::PathBuf]) -> bool
     })
 }
 
+/// The Radar-owned folder OpenCode runs in as an assistant provider: never a user project.
+pub fn opencode_assistant_workspace() -> std::path::PathBuf {
+    if let Some(dir) = std::env::var_os("AGENT_RADAR_ASSISTANT_OPENCODE_DIR").filter(|d| !d.is_empty()) {
+        return std::path::PathBuf::from(dir);
+    }
+    crate::platform_paths::local_state_dir_or_temp().join("assistant-opencode")
+}
+
 /// Whether `path` is one of Radar's own assistant workspaces (exact match or a subfolder inside it).
-pub(crate) fn is_assistant_workspace(path: &str) -> bool {
+pub fn is_assistant_workspace(path: &str) -> bool {
     path_under_roots(path, &assistant_workspace_roots())
 }
 

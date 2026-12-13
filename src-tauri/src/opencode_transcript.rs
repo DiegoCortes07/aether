@@ -91,7 +91,7 @@ impl OpenCodeTranscriptStore {
             }
             if sessions.is_empty() && following.is_some() && fetched<MAX_LIST_FETCHES && (!filter.is_empty() || skipped_own) {page=following;continue;}
             // Out of fetches with provider pages still ahead: not "nothing matches", only "not found yet".
-            let unfinished=sessions.is_empty() && following.is_some() && !filter.is_empty();
+            let unfinished=sessions.is_empty() && following.is_some() && (!filter.is_empty() || skipped_own);
             let continuation=following.map(|page|json!(ListCursor{source:"opencode".into(),kind:"list".into(),page}));
             let warnings:Vec<String>=if unfinished {vec![format!("scanned {MAX_LIST_FETCHES} provider pages without a match; continue with next or narrow the filter")]} else {Vec::new()};
             return Ok(json!({"source":"opencode","state":if sessions.is_empty(){"empty"}else{"available"},"sessions":sessions,"next":continuation,"warnings":warnings}));
@@ -206,7 +206,7 @@ mod own_inference_tests {
 
     #[test]
     fn opencode_retained_store_hides_assistant_workspace_sessions_and_marker_reads() {
-        let ws = crate::platform_paths::local_state_dir_or_temp().join("assistant-opencode").to_string_lossy().into_owned();
+        let ws = crate::assistant::opencode_assistant_workspace().to_string_lossy().into_owned();
         let mark = crate::assistant::INFERENCE_MARKER;
         let ws_copy = ws.clone();
         let store = OpenCodeTranscriptStore::with_get(move |uri| match uri {

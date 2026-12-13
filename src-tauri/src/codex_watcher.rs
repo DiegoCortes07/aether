@@ -185,15 +185,10 @@ pub(crate) fn is_own_inference_rollout(path: &Path) -> bool {
         let _ = file.take(HEAD_BYTES).read_to_end(&mut head);
     }
     let mut session = Session::default();
-    let mut saw_user = false;
     for raw in head.split(|b| *b == b'\n').take(HEAD_LINES) {
         let Ok(line) = std::str::from_utf8(raw) else { continue };
         session.parse(line, false);
         if session.own_inference { return true; }
-        if line.contains("\"role\":\"user\"") || line.contains("\"role\": \"user\"") {
-            saw_user = true;
-        }
-        if session.id.is_some() && saw_user { break; }
     }
     session.own_inference
 }

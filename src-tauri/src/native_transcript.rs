@@ -191,7 +191,7 @@ fn is_own_inference_file(source: NativeSource, path: &Path) -> bool {
 }
 
 fn id_candidate(id: &str, target: &str) -> bool {
-    id == target || (target.len() >= 8 && id.ends_with(target))
+    id == target || (target.len() >= 6 && id.ends_with(target))
 }
 
 /// One walk of a source's tree: its entries and whether it stopped at `MAX_FILES`.
@@ -669,10 +669,15 @@ impl NativeTranscriptStore {
         }
         let Some((entries, _)) = self.scan(NativeSource::Claude) else { return Vec::new() };
         let parent_id = resolve_session(
-            entries.iter().filter(|e| e.actor.is_none()).map(|e| (e.id.clone(), e.id.clone())),
+            entries.iter().filter(|e| e.actor.is_none() && id_candidate(&e.id, session_id)).map(|e| (e.id.clone(), e.id.clone())),
             session_id,
         ).unwrap_or_else(|_| session_id.to_owned());
-        let mut children: Vec<&Entry> = entries.iter().filter(|e| e.id == parent_id && e.actor.is_some()).collect();
+        if entries.iter().any(|e| e.actor.is_none() && e.id == parent_id && is_own_inference_file(NativeSource::Claude, &e.path)) {
+            return Vec::new();
+        }
+        let mut children: Vec<&Entry> = entries.iter()
+            .filter(|e| e.id == parent_id && e.actor.is_some() && !is_own_inference_file(NativeSource::Claude, &e.path))
+            .collect();
         children.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then_with(|| a.actor.cmp(&b.actor)));
         children.into_iter().take(20).filter_map(|e| {
             e.actor.as_deref().map(|actor| json!({"actorId": actor, "updatedMs": e.updated_ms}))
