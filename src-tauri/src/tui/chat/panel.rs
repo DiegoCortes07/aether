@@ -266,6 +266,8 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
     /// The characters of a message the engine reads now (`aether::user_chars`): a longer one is cut there, and the chat
     /// says so when it is sent. Reads the engine settings: called on the UI thread. `None`: the engine never cuts.
     fn message_chars(&self) -> Option<usize> { None }
+    fn context_limits(&self) -> Option<(usize, usize, usize)> { None }
+    fn last_chat_run(&self) -> Option<String> { None }
     /// Plan mode on or off (S14): while on, the model may only use AETHER's read-only tools (`Aether::set_plan_mode`).
     /// The default engine has no tools to limit.
     fn set_plan_mode(&self, _on: bool) {}
@@ -330,6 +332,10 @@ impl Engine for aether::Aether {
     fn message_chars(&self) -> Option<usize> {
         Some(aether::Aether::message_chars(self))
     }
+    fn context_limits(&self) -> Option<(usize, usize, usize)> {
+        Some(aether::Aether::context_limits(self))
+    }
+    fn last_chat_run(&self) -> Option<String> { aether::Aether::last_chat_run(self) }
     fn cancel(&self) {
         let _ = self.cancel_turn();
     }

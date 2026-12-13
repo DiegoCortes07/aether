@@ -3124,6 +3124,9 @@ cut and with no line breaks. Now:
 - A longer message is cut there, never silently: the chat's note says «Tu mensaje tiene N caracteres; con este motor
   AETHER lee hasta M: recibió los primeros M.» (`Engine::message_chars`, read when the message is sent). `/context`
   says the current limit.
+- `/context` also reports the last successful answer's adapter-reported model, token-count availability and continuity
+  mode for this chat. This summary is bounded RAM metadata, not a provider capability claim; it excludes prompts,
+  attachments, session identifiers and stored history.
 - The chat draws a long message of the user's from its beginning, at most 4,000 characters, then «… +N caracteres
   más» (`last::sanitize_head`); AETHER's own long text still keeps its end. What is sent is the whole message.
 

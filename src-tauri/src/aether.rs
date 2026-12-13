@@ -1996,6 +1996,17 @@ impl Aether {
     /// keeps that many.
     pub fn message_chars(&self) -> usize { user_chars(self.assistant.engine_snapshot().input_limit(None)) }
 
+    /// The same local model profile as a normal (non-review) chat turn.
+    pub(crate) fn context_limits(&self) -> (usize, usize, usize) {
+        let snapshot = self.assistant.chat_snapshot(false, self.thread.chat_models(self.conversation_key().as_ref()));
+        let id = snapshot.effective_engine();
+        let model = snapshot.provider_for(id).map(|p| p.model()).unwrap_or_default();
+        let limit = snapshot.input_limit(None);
+        let budget = context::Budget::for_model(limit, id, &model, 0);
+        let (turns, chars) = adaptive_history_window(budget.history_scale);
+        (user_chars(limit), turns, chars)
+    }
+
     pub fn history(&self) -> Vec<crate::persistence::AetherTurn> {
         self.assistant.memory().map(|m| recent_turns(&m, self.conversation_key().as_ref(), 50)).unwrap_or_default()
     }
@@ -3118,7 +3129,10 @@ impl Aether {
                 fell_back |= used.fell_back_from.is_some();
             }
             self.note_engine(&used);
-            if attempt.is_ok() { sticky = Some(used.engine); }
+            if let Ok(r) = &attempt {
+                sticky = Some(used.engine);
+                self.thread.portable.answered(used.engine, &r.model, r.usage.as_ref(), portable::Route::Envelope);
+            }
             let reply = match attempt {
                 Ok(r) => parse_reply(&r.response),
                 Err(e) if e.code == "cancelled" => return Ok(finish(&self.stopped(&sources, omitted, shortened, "Me detuve.", "cancelado"))),

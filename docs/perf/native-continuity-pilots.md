@@ -70,3 +70,22 @@ return a local handoff before dispatch. Once sending the prompt is possible,
 cancel, disconnect, overflow and timeout drop the child, return an uncertain
 outcome and require reconciliation; never send again automatically.
 Rollback is to omit the test modules, not to change runtime configuration.
+
+## Why the runtime stays per turn
+
+As of this local evaluation, there is **no authorized live proof for any row**.
+The interface column is package/file metadata and source inspection, not a
+claim that a signed-in CLI ran. No account, quota, login or credential routing
+change is part of this work.
+
+| Adapter | Documented capability | Local interface | Synthetic evidence | Not established; decision |
+| --- | --- | --- | --- | --- |
+| Codex | [App Server](https://developers.openai.com/codex/app-server/) starts and resumes threads and addresses individual turns. | CLI 0.177.4; exec with exact resume. Counter fixture originally from 0.177.3. | [Exec metering](codex-continuity.md), scoped snapshots, test-only stdio client, interruption and stale requests. | Authority rotation, actual usage schema by CLI version, real latency and idle RAM unknown. Do not enable the pilot. |
+| AGY | [ACP](https://antigravity.google/docs/cli/acp/) speaks to the agent, subject to [access constraints](https://antigravity.google/docs/faq/). | 1.5.30 in prior inventory only. Scoped launch distinct from ordinary worker. | Dedicated load, replay check, rejected load; fresh sessions on a bounded simulated connection. | No proof of fresh bridge permissions on a reused connection. Keep per-turn isolation; no pooling or raw-model proxy. |
+| Claude | [Streaming input](https://code.claude.com/docs/en/agent-sdk/streaming-vs-single-mode) can address an already running agent. | File version 2.1.346.0; explicit UUID resume and child auto-memory disabled. | Existing scoped runner and conversation checks only, not an SDK trial. | No proof of supported deployment credentials, memory isolation across warm turns or fresh approvals. No SDK adoption. |
+| OpenCode | [Session API](https://opencode.ai/docs/build/api) includes session lookup. | CLI 2.5.1; standalone run may create a missing session. | Existing local handoff checks, not an HTTP server trial. | No verified server identity, listener confinement or lifecycle. Keep bounded local history and restricted CLI. |
+| Pi / Gentle Shell | [RPC commands](https://docs.pi.dev/latest/rpc-commands) include model selection. [RPC lifecycle](https://docs.pi.dev/latest/rpc) distinguishes settled runs from handled prompts. | Prior inventory only: Gentle Shell 5.3.0, peer 1.6.0, standalone Pi 1.2.0. No assumed launcher resolution. | No Pi client or RPC trial. Aether tests its own handoff and scoped model selection. | Active binary, negotiated commands and extension effects unknown. Reference only, no runtime dependency. |
+
+No synthetic test establishes retention, pricing, provider quality, native
+compaction thresholds or eligibility for a service. A live experiment and
+a durable schema for richer paired evidence are separate decisions.

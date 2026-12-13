@@ -601,6 +601,16 @@ impl Aether {
             Ok(answer) => {
                 self.record_native_run(input, &answer, started.elapsed());
                 if input.delegation_only.is_some() { return Ok(String::new()); }
+                use super::portable::Route;
+                let mode = match binding {
+                    None => Route::Native,
+                    Some(chat) => match chat.session.resume.as_deref() {
+                        Some(requested) if chat.session.observed().as_deref() == Some(requested) => Route::CursorMatched,
+                        Some(_) => Route::ResumeRequested,
+                        None => Route::New,
+                    },
+                };
+                self.thread.portable.answered(input.engine, &answer.model, answer.usage.as_ref(), mode);
                 let said = if answer.text.trim().is_empty() { "No tengo nada que decir sobre eso.".to_owned() } else { answer.text };
                 let text = protocol::final_answer(&sources.finish(&said, false, false));
                 self.publish_tasks(Vec::new());

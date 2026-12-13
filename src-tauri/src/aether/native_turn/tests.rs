@@ -48,7 +48,9 @@ fn native_session_follows_conversation_provider_and_undo() {
     let (r, saved) = saved_chat();
     let a = &r.aether;
     assert_eq!(a.say("Fijar: conservar la rama azul").unwrap().reply, "provider answer 1");
+    assert!(a.last_chat_run().unwrap().contains("sesión nueva"));
     a.say("continúa con la propuesta").unwrap();
+    assert!(a.last_chat_run().unwrap().contains("cursor coincidente"));
     a.assistant.set_engine("openai", false, 2).unwrap();
     a.say("anota un cambio entre proveedores").unwrap();
     a.assistant.set_engine("claude", false, 3).unwrap();
@@ -117,6 +119,24 @@ fn native_session_refreshes_on_effective_authority_changes_beyond_edits() {
     assert!(calls[1].0.is_none() && calls[1].1.contains("provider answer 1"));
     assert!(calls[2].0.is_some());
     assert!(calls[3].0.is_none() && calls[3].1.contains("provider answer 3"));
+}
+
+#[test]
+fn native_session_cannot_outlive_a_change_of_requested_profile() {
+    let (r, saved) = saved_chat();
+    r.aether.set_profile_source(Arc::new(|| ["blue", "green"].map(|name| {
+        crate::terminal::gentle_profiles::ProfileInfo {
+            name: name.into(), orchestrator_model: None, orchestrator_thinking: None,
+            worker_model: None, active: false,
+        }
+    }).to_vec()));
+    for profile in ["blue", "blue", "green"] {
+        r.aether.say(&format!("abre gentle-shell con perfil {profile}")).unwrap();
+    }
+    let calls = saved.0.lock().unwrap();
+    assert_eq!(calls.len(), 3);
+    assert!(calls[1].0.is_some(), "the exact same scope may resume");
+    assert!(calls[2].0.is_none() && calls[2].1.contains("provider answer 2"));
 }
 
 #[test]

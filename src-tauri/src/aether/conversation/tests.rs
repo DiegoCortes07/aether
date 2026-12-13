@@ -215,6 +215,18 @@ fn compact_summarises_with_one_model_call_and_goes_on_in_a_new_conversation_that
 }
 
 #[test]
+fn last_chat_run_reports_the_actual_adapter_without_sharing_between_chats() {
+    let r = rig(&[r#"{"say":"Entendido."}"#]);
+    assert!(r.aether.last_chat_run().is_none());
+    r.aether.say("¿Qué ves?").unwrap();
+    let run = r.aether.last_chat_run().unwrap();
+    assert!(run.contains("agy") && run.contains("canned"), "{run}");
+    assert!(run.contains("uso no disponible") && run.contains("local"), "{run}");
+    r.aether.new_conversation().unwrap();
+    assert!(r.aether.last_chat_run().is_none());
+}
+
+#[test]
 fn portable_handoff_keeps_complete_inert_evidence_and_model_origin_only_in_scope() {
     let r = rig(&[
         r#"{"say":"","calls":[{"tool":"session_list","args":{"source":"claude","limit":1}}]}"#,

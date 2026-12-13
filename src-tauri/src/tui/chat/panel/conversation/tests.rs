@@ -459,6 +459,7 @@ fn context_says_what_the_model_sees_now() {
         "Sesión seleccionada en el radar: sess-1 (va como contexto, nunca como orden)",
         "Pregunta pendiente: no",
         "Modo plan: desactivado",
+        "Última respuesta según el adaptador: agy · modelo script · transporte CLI con protocolo de Aether · uso no disponible · continuidad: contexto local",
     ]);
     r.run("context");
     assert!(r.last_output().1.contains("Sesión seleccionada en el radar: ninguna"));
