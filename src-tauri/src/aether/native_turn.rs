@@ -103,10 +103,53 @@ pub(crate) struct NativeRequest<'a> {
 #[derive(Default)]
 pub(crate) struct NativeAnswer { pub text: String, #[allow(dead_code)] pub model: String, pub usage: Option<crate::assistant::usage::Usage> }
 
+/// An explicit capability granted only to a saved chat turn. An ordinary invocation
+/// (including an independent review) must never attach to an ambient CLI conversation.
+pub struct NativeSession {
+    pub(crate) resume: Option<String>,
+    reported: Mutex<Option<String>>,
+    conflicting: AtomicBool,
+}
+
+impl NativeSession {
+    pub(crate) fn new(resume: Option<String>) -> Self {
+        Self { resume, reported: Mutex::new(None), conflicting: AtomicBool::new(false) }
+    }
+
+    /// Only transport control frames may report identity, never assistant/tool text.
+    pub(crate) fn observe(&self, id: &str) {
+        if !Self::valid(id) { return; }
+        let mut reported = self.reported.lock().unwrap();
+        if self.resume.as_deref().is_some_and(|expected| expected != id)
+            || reported.as_deref().is_some_and(|previous| previous != id)
+        {
+            self.conflicting.store(true, Ordering::Relaxed);
+        } else {
+            *reported = Some(id.to_owned());
+        }
+    }
+
+    pub(crate) fn valid(id: &str) -> bool {
+        (8..=128).contains(&id.len()) && id.as_bytes()[0].is_ascii_alphanumeric()
+            && id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+    }
+
+    pub(crate) fn observed(&self) -> Option<String> {
+        let reported = self.reported.lock().unwrap();
+        if self.conflicting.load(Ordering::Relaxed) { None } else { reported.clone() }
+    }
+
+    pub(crate) fn invalidate(&self) { self.conflicting.store(true, Ordering::Relaxed); }
+}
+
 /// The provider side of a native turn (implemented per engine: claude, codex, the APIs).
 pub(crate) trait NativeRunner: Send + Sync {
     /// Runs the model with its tools served over the bridge described by `req.mcp_config`. Returns promptly after `cancel` is set.
     fn run_native(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError>;
+
+    fn run_chat(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync), _session: &NativeSession) -> Result<NativeAnswer, AssistantError> {
+        self.run_native(req, cancel, on_text)
+    }
 }
 
 /// What a native turn needs from the turn that starts it.
@@ -424,10 +467,10 @@ impl Aether {
     }
 
     fn native_turn_within(&self, input: &NativeInput<'_>, runner: &dyn NativeRunner, wall_clock: Duration) -> Result<String, AssistantError> {
-        self.native_turn_with_origin(input, runner, wall_clock, None)
+        self.native_turn_with_origin(input, runner, wall_clock, None, None)
     }
 
-    fn native_turn_with_origin(&self, input: &NativeInput<'_>, runner: &dyn NativeRunner, wall_clock: Duration, original: Option<&str>) -> Result<String, AssistantError> {
+    fn native_turn_with_origin(&self, input: &NativeInput<'_>, runner: &dyn NativeRunner, wall_clock: Duration, original: Option<&str>, binding: Option<&super::chat_session::ChatBinding>) -> Result<String, AssistantError> {
         let unavailable = |why: String| AssistantError::new(NATIVE_UNAVAILABLE, why);
         let Some(engine) = self.engine() else { return Err(unavailable("No pude iniciar el turno nativo por MCP: el motor no está listo. Reinicia el chat e inténtalo de nuevo.".into())) };
         let exe = bridge_exe().map_err(|e| unavailable(format!("No pude iniciar el turno nativo por MCP: no encontré el ejecutable de AETHER ({e}). Reinstala o recompila aether-tui e inténtalo de nuevo.")))?;
@@ -495,7 +538,10 @@ impl Aether {
                 }
             });
             let _done = NotifyOnDrop(&done);
-            runner.run_native(&request, &cancel, &streamed)
+            match binding {
+                Some(chat) => runner.run_chat(&request, &cancel, &streamed, &chat.session),
+                None => runner.run_native(&request, &cancel, &streamed),
+            }
         });
         // Whatever happened, the label is released before the turn answers.
         bridge_stop.store(true, Ordering::SeqCst);
@@ -548,6 +594,9 @@ impl Aether {
                 self.publish_tasks(Vec::new());
                 self.state("hablando");
                 self.publish_turn_say(text.clone(), true, input.save_transcript);
+                if !ran_out && input.save_transcript {
+                    if let Some(chat) = binding { chat.completed(); }
+                }
                 // What the answer leaves to the user to choose, right after the words it belongs to (chat-decision-selector S1b).
                 if !options.is_empty() {
                     self.record_offered_options(&options);
@@ -698,8 +747,11 @@ impl Aether {
         // Only the engine's own prefetch data line says «no functions»; it is swapped as an element, never inside a text.
         for line in results.iter_mut().filter(|r| r.as_str() == super::PREFETCH_DATA_LINE) { *line = NATIVE_DATA_LINE.to_owned(); }
         let limit = t.engine.input_limit(None);
-        let (prompt, _, kept) = super::fit_prompt(t.world, t.history, t.user, &mut results, &mut omitted, &mut shortened, false, t.user_limit, limit, &suffix, t.digest, t.guests);
-        self.show_history_window(t.history, kept);
+        let binding = if t.engine.is_direct_api() || !t.engine.images().is_empty() { None }
+            else { self.chat_binding(native.id, &native.model, t.profile, t.session_id, t.terminals) };
+        let history = binding.as_ref().map_or(t.history, |chat| chat.history(t.history));
+        let (prompt, _, kept) = super::fit_prompt(t.world, history, t.user, &mut results, &mut omitted, &mut shortened, false, t.user_limit, limit, &suffix, t.digest, t.guests);
+        self.show_history_window(history, kept);
         // The rules travel as the system prompt (`native_tools::turn_rules`), so the stable prefix leaves the message.
         let message = prompt.strip_prefix(super::stable_prompt_prefix())?;
         let mut sources = std::mem::take(t.sources);
@@ -716,7 +768,7 @@ impl Aether {
             user: t.user, profile: t.profile, delegation_only: None, engine: native.id, model: Some(&native.model), effort: native.effort.as_deref(),
             system: &system, prompt: &message, images, extra_catalogs: &catalogs, save_transcript: !t.engine.is_direct_api(), meter: native.meter.clone(), research, sources: Mutex::new(sources),
         };
-        Some(self.native_turn_with_origin(&input, native.runner.as_ref(), NATIVE_WALL_CLOCK, t.original))
+        Some(self.native_turn_with_origin(&input, native.runner.as_ref(), NATIVE_WALL_CLOCK, t.original, binding.as_ref()))
     }
 
     /// One call of this turn in the books, like the envelope's steps: who answered, and (CLI engines) the entry in the usage

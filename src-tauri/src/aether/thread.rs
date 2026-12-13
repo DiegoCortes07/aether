@@ -144,6 +144,8 @@ impl Continuation {
 pub(super) struct State {
     /// Conversation key -> (time, role, text), oldest first.
     turns: Mutex<HashMap<String, Vec<(u64, String, String)>>>,
+    /// Direct API text, including its derived context, must never reach a SQLite write.
+    volatile: Mutex<HashMap<String, super::continuous::ContinuousMemory>>,
     focus: Mutex<HashMap<String, Focus>>,
     destination: Mutex<HashMap<String, Destination>>,
     /// At most one per conversation, only while the destination it belongs to is the thread's. Never persisted.
@@ -164,7 +166,18 @@ pub(super) fn harness_words(source: &str) -> &'static [&'static str] {
 }
 
 impl State {
+    pub(super) fn volatile_memory(&self, conversation: Option<&String>) -> String {
+        self.volatile.lock().unwrap().get(&key(conversation)).map(|m| m.prompt_text()).unwrap_or_default()
+    }
+
+    pub(super) fn volatile_pin(&self, conversation: Option<&String>, text: &str) -> super::continuous::PinResult {
+        let mut memory = self.volatile.lock().unwrap();
+        let state = memory.entry(key(conversation)).or_default();
+        state.edit_pin(text, 0)
+    }
+
     pub(super) fn add_turn(&self, conversation: Option<&String>, role: &str, text: &str, ts: u64) {
+        self.volatile.lock().unwrap().entry(key(conversation)).or_default().update(role, text);
         let mut turns = self.turns.lock().unwrap();
         let list = turns.entry(key(conversation)).or_default();
         list.push((ts, role.to_owned(), text.chars().take(TURN_CHARS).collect()));
@@ -206,6 +219,7 @@ impl State {
     /// "Olvida lo que hablamos": the turns kept here, the focus and the destination go with the stored ones.
     pub(super) fn clear(&self, conversation: Option<&String>) {
         self.turns.lock().unwrap().remove(&key(conversation));
+        self.volatile.lock().unwrap().remove(&key(conversation));
         self.focus.lock().unwrap().remove(&key(conversation));
         self.drop_destination(conversation);
     }

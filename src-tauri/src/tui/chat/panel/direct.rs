@@ -1,5 +1,5 @@
 //! One agent command on the panel's turn thread (aether-tui-terminal-manager S11, S13): the tool call, made through
-//! `Engine::direct` (AETHER's own tools, no model call), and its answer as what the log shows.
+//! `Engine::direct` (AETHER's own tools, with a separate review for `/merge`), and its answer as what the log shows.
 use super::{Effect, Engine, Finished, Request};
 use crate::aether::direct::Direct as Ran;
 use crate::tui::commands::direct::{profiles_text, refusal, Direct};

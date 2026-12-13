@@ -1453,6 +1453,8 @@ pub trait Provider: Send + Sync {
     /// The same provider configured for `model` (a new value: the one a turn already holds never changes), or `None`
     /// when it has a single fixed model or the name is not a safe argument. Models are validated by `models` before this.
     fn with_model(&self, _model: &str) -> Option<Arc<dyn Provider>> { None }
+    /// Configure one chat snapshot, never a shared provider or an independent review.
+    fn with_chat_session(&self, _session: Arc<crate::aether::native_turn::NativeSession>) -> Option<Arc<dyn Provider>> { None }
     /// The reasoning effort this provider asks for, when one was chosen (`/effort`); `None` means the provider's own default.
     fn effort(&self) -> Option<String> { None }
     /// The same provider asking for `effort` (a new value, like `with_model`), or `None` when it has no separate effort setting:

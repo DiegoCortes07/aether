@@ -215,6 +215,67 @@ fn compact_summarises_with_one_model_call_and_goes_on_in_a_new_conversation_that
 }
 
 #[test]
+fn continuous_direct_api_context_is_volatile_even_after_the_history_window() {
+    let r = rig(&[r#"{"say":"Revisado."}"#]);
+    r.aether.assistant.set_api(crate::assistant::api::Engine::OpenAi, r.model.clone());
+    r.aether.assistant.set_engine("openai-api", true, 1).unwrap();
+    r.aether.say("Fijar: rama efímera").unwrap();
+    for i in 0..14 { r.aether.say(&format!("Siguiente intercambio {i}.")).unwrap(); }
+    let last = r.prompts().pop().unwrap();
+    assert!(last.contains("rama efímera") && last.contains("<conversation_memory>"));
+    assert_eq!(r.memory.conversation_memory("tui"), Default::default());
+    assert!(r.rows("tui").is_empty());
+    r.aether.forget();
+    r.aether.say("Otra conversación.").unwrap();
+    assert!(!r.prompts().last().unwrap().contains("rama efímera"));
+}
+
+#[test]
+fn continuous_pins_follow_the_conversation_and_explicit_removal() {
+    let r = rig(&[r#"{"say":"Entendido."}"#]);
+    r.aether.say("Fijar: rama estable").unwrap();
+    let other = r.aether.new_conversation().unwrap();
+    r.aether.say("Fijar: otra rama").unwrap();
+    r.aether.undo_exchange().unwrap();
+    assert!(!r.memory.conversation_memory(&other.id).pins.contains("otra rama"));
+    r.aether.resume_conversation("tui").unwrap();
+    r.aether.say("¿Cuál era la rama?").unwrap();
+    assert!(r.prompts().last().unwrap().contains("Pinned facts (user-saved): rama estable"));
+    r.aether.say("Desfijar: rama estable").unwrap();
+    assert!(!r.memory.conversation_memory("tui").pins.contains("rama estable"));
+}
+
+#[test]
+fn continuous_memory_reaches_real_prompts_after_old_turns_and_compaction_without_leaking_secrets() {
+    let long = format!(
+        "The answer started with a credential sk_live_12345678901234567890. {} The useful ending is to keep branch feature/memory and run the tests next.",
+        "An older explanation point remains in this answer. ".repeat(40),
+    );
+    let canned = serde_json::json!({"say": long}).to_string();
+    let r = rig(&[&canned, r#"{"say":"Acknowledged."}"#, r#"{"say":"Compacted summary."}"#]);
+    r.aether.say("Fijar: repository Aether; branch feature/memory; decision keep the summary durable.").unwrap();
+    for n in 0..18 { r.aether.say(&format!("Recent exchange {n}: discuss unrelated detail and continue.")).unwrap(); }
+
+    let before_compact = r.prompts().last().cloned().unwrap();
+    assert!(before_compact.contains("<conversation_memory>"), "{before_compact}");
+    assert!(before_compact.contains("repository Aether"), "older pinned repository fact remains: {before_compact}");
+    assert!(before_compact.contains("feature/memory"), "older branch and useful answer ending remain: {before_compact}");
+    assert!(before_compact.contains("run the tests next"), "long assistant answer tail remains: {before_compact}");
+    assert!(!before_compact.contains("sk_live_"), "whole inputs are redacted before summary excerpting");
+    let old_state = r.memory.conversation_memory("tui");
+    assert!(!old_state.summary.contains("sk_live_") && !old_state.pins.contains("sk_live_"));
+
+    let compacted = r.aether.compact_conversation().unwrap();
+    let new_state = r.memory.conversation_memory(&compacted.new.id);
+    assert_eq!(new_state.pins, old_state.pins, "compaction carries durable pins");
+    r.aether.say("¿Qué quedó acordado?").unwrap();
+    let after_compact = r.prompts().last().cloned().unwrap();
+    assert!(after_compact.contains("<conversation_memory>"));
+    assert!(after_compact.contains("repository Aether") && after_compact.contains("feature/memory"), "pins survive compaction: {after_compact}");
+    assert!(!after_compact.contains("sk_live_"));
+}
+
+#[test]
 fn a_failed_or_empty_summary_changes_nothing_and_compact_is_refused_when_it_cannot_run() {
     let r = rig(&[r#"{"say":"Hola."}"#]);
     assert_eq!(r.aether.compact_conversation(), Err(NOTHING_TO_COMPACT.to_owned()), "nothing said yet: no model call");

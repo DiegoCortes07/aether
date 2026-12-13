@@ -428,6 +428,12 @@ pub(crate) struct EngineSnapshot {
 }
 
 impl EngineSnapshot {
+    pub(crate) fn bind_opencode_chat(&mut self, session: Arc<crate::aether::native_turn::NativeSession>) {
+        if let Some(bound) = self.opencode.as_ref().and_then(|provider| provider.with_chat_session(session)) {
+            self.opencode = Some(bound);
+        }
+    }
+
     pub(crate) fn is_direct_api(&self) -> bool { self.direct_api.is_some() }
 
     /// This turn's snapshot carrying the images of its message.
@@ -463,7 +469,7 @@ impl EngineSnapshot {
 
     /// A file review starts with its reviewer and hops once, to the engine chosen (or to that one's own fallback when the
     /// chosen one is the reviewer's engine). Once another engine answered, the turn keeps the ordinary order from it.
-    fn order(&self, sticky: Option<&'static str>) -> Vec<&'static str> {
+    pub(crate) fn order(&self, sticky: Option<&'static str>) -> Vec<&'static str> {
         match self.review_first {
             Some(review) if sticky.is_none_or(|s| s == review) => {
                 let chosen = self.chosen_order(None);

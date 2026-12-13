@@ -11,7 +11,7 @@
 //!   strict fail-closed allowlist: only `call_mcp_tool` targeting `ServerName == "aether"` (or `mcp_aether_<tool>`) with
 //!   a valid lowercase ASCII tool name and a JSON object `Arguments` is permitted. Anything else cancels the session and
 //!   fails closed with `tool_use`.
-use crate::aether::native_turn::{NativeAnswer, NativeRequest, NativeRunner};
+use crate::aether::native_turn::{NativeAnswer, NativeRequest, NativeRunner, NativeSession};
 use crate::assistant::{valid_model, AssistantError};
 use crate::assistant_agy::{parse_usage, provider_error, unknown_model};
 use crate::opencode_process::{Failure, PersistentChild};
@@ -339,6 +339,7 @@ fn pick_option<'a>(options: &'a [Value], kind_prefix: &str) -> Option<&'a str> {
 struct AcpSession {
     child: PersistentChild,
     next_id: u64,
+    loading_history: bool,
     /// Allowed permission requests that carried no `toolCallId`, counted against the same budget.
     anonymous_permissions: usize,
 }
@@ -363,7 +364,7 @@ impl AcpSession {
             Failure::Unsupported => AssistantError::new("unsupported", "AGY necesita compatibilidad con objetos de trabajo de Windows"),
             _ => AssistantError::new("provider", "No se pudo iniciar AGY en modo nativo"),
         })?;
-        Ok(Self { child, next_id: 1, anonymous_permissions: 0 })
+        Ok(Self { child, next_id: 1, anonymous_permissions: 0, loading_history: false })
     }
 
     fn send(&mut self, method: &str, params: Value) -> Result<u64, AssistantError> {
@@ -424,7 +425,7 @@ impl AcpSession {
 
             // Server-to-client RPC request
             if let (Some(method), Some(req_id)) = (v["method"].as_str(), v.get("id").filter(|id| !id.is_null())) {
-                if method == "session/request_permission" {
+                if !self.loading_history && method == "session/request_permission" {
                     let options = v["params"]["options"].as_array().map(Vec::as_slice).unwrap_or(&[]);
                     if cancel.load(Ordering::SeqCst) {
                         let _ = self.send_raw(&json!({"jsonrpc": "2.0", "id": req_id, "result": {"outcome": {"outcome": "cancelled"}}}));
@@ -470,6 +471,9 @@ impl AcpSession {
 
             // Session updates
             if v["method"].as_str() == Some("session/update") {
+                // session/load replays historical notifications, not new actions. Never
+                // authorize a request during that replay or consume the new turn's budget.
+                if self.loading_history { continue; }
                 let update = &v["params"]["update"];
                 match update["sessionUpdate"].as_str() {
                     Some(kind @ ("tool_call" | "tool_call_update")) => {
@@ -506,6 +510,16 @@ fn takes_images(init: &Value) -> bool {
 
 impl NativeRunner for AgyNativeRunner {
     fn run_native(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError> {
+        self.run_turn(req, cancel, on_text, None)
+    }
+
+    fn run_chat(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync), session_state: &NativeSession) -> Result<NativeAnswer, AssistantError> {
+        self.run_turn(req, cancel, on_text, Some(session_state))
+    }
+}
+
+impl AgyNativeRunner {
+    fn run_turn(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync), session_state: Option<&NativeSession>) -> Result<NativeAnswer, AssistantError> {
         if cancel.load(Ordering::SeqCst) {
             return Err(AssistantError::new("cancelled", "Cancelado"));
         }
@@ -527,13 +541,39 @@ impl NativeRunner for AgyNativeRunner {
                 return Err(AssistantError::new("provider", "AGY terminó sin confirmar la inicialización ACP"));
             }
 
-            let new_id = session.send("session/new", json!({"cwd": self.workspace.to_string_lossy(), "mcpServers": []}))?;
-            let new_resp = session.wait_response(new_id, None, None, None, cancel, deadline, max_calls, &mut seen_calls)?;
-            if let Some(err) = new_resp.get("error") {
-                return Err(provider_error(err["message"].as_str().unwrap_or("")));
-            }
-            let Some(sid) = new_resp["result"]["sessionId"].as_str().map(str::to_owned) else {
-                return Err(AssistantError::new("provider", "AGY no devolvió un sessionId válido"));
+            let resumable = session_state.filter(|_| init_resp["result"]["agentCapabilities"]["loadSession"].as_bool() == Some(true));
+            let load_id = resumable.and_then(|state| state.resume.as_deref()).filter(|sid| NativeSession::valid(sid));
+            let loaded = if let Some(saved_id) = load_id {
+                let load_request = session.send("session/load", json!({
+                    "sessionId": saved_id,
+                    "cwd": self.workspace.to_string_lossy(),
+                    "mcpServers": []
+                }))?;
+                session.loading_history = true;
+                let response = session.wait_response(load_request, Some(saved_id), None, None, cancel, deadline, max_calls, &mut seen_calls)?;
+                session.loading_history = false;
+                if response.get("error").is_none() && response["result"].is_object() {
+                    if let Some(state) = resumable { state.observe(saved_id); }
+                    Some(saved_id.to_owned())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let sid = if let Some(sid) = loaded {
+                sid
+            } else {
+                let new_id = session.send("session/new", json!({"cwd": self.workspace.to_string_lossy(), "mcpServers": []}))?;
+                let new_resp = session.wait_response(new_id, None, None, None, cancel, deadline, max_calls, &mut seen_calls)?;
+                if let Some(err) = new_resp.get("error") {
+                    return Err(provider_error(err["message"].as_str().unwrap_or("")));
+                }
+                let Some(sid) = new_resp["result"]["sessionId"].as_str().map(str::to_owned) else {
+                    return Err(AssistantError::new("provider", "AGY no devolvió un sessionId válido"));
+                };
+                if let Some(state) = resumable { state.observe(&sid); }
+                sid
             };
 
             let model = req.model.filter(|m| valid_model(m)).unwrap_or(&self.model);
@@ -556,10 +596,13 @@ impl NativeRunner for AgyNativeRunner {
             let mut text = String::new();
             let prompt_resp = session.wait_response(prompt_id, Some(&sid), Some(&mut text), Some(on_text), cancel, deadline, max_calls, &mut seen_calls)?;
 
-            // Best-effort session/close before dropping the ephemeral per-turn child.
-            if let Ok(close_id) = session.send("session/close", json!({"sessionId": sid})) {
-                let close_deadline = Instant::now() + Duration::from_millis(250);
-                let _ = session.wait_response(close_id, None, None, None, cancel, close_deadline, max_calls, &mut seen_calls);
+            // The ordinary one-shot native tool keeps its historical close behavior. A chat session
+            // must remain loadable by the next fresh ACP bridge, so do not close it here.
+            if resumable.is_none() {
+                if let Ok(close_id) = session.send("session/close", json!({"sessionId": sid})) {
+                    let close_deadline = Instant::now() + Duration::from_millis(250);
+                    let _ = session.wait_response(close_id, None, None, None, cancel, close_deadline, max_calls, &mut seen_calls);
+                }
             }
 
             if let Some(err) = prompt_resp.get("error") {
@@ -578,6 +621,7 @@ impl NativeRunner for AgyNativeRunner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::aether::native_turn::NativeSession;
 
     #[test]
     fn allowlist_accepts_only_clean_aether_mcp_calls_and_rejects_builtins_and_tricks() {
@@ -781,6 +825,80 @@ rl.on("line", (line) => {
         assert_eq!(ans.text, "Hola nativo");
         assert_eq!(*streamed.lock().unwrap(), "Hola nativo");
         assert_eq!(ans.usage.unwrap().output, Some(42));
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn run_chat_resumes_a_saved_acp_session_when_load_is_supported() {
+        let ws = std::env::temp_dir().join(format!("aether-agy-resume-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let script = write_js(&ws, "fake_resume.mjs", r#"
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const out = (v) => console.log(JSON.stringify(v));
+rl.on("line", (line) => {
+  const msg = JSON.parse(line), i = msg.id, m = msg.method;
+  if (m === "initialize") out({ jsonrpc: "2.0", id: i, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+  else if (m === "session/load") {
+    if (msg.params.sessionId !== "saved-session-1") process.exit(3);
+    // ACP replays historical updates on load. They are not this turn's calls or answer.
+    for (let n=0; n<20; n++) out({ jsonrpc: "2.0", method: "session/update", params: {
+      sessionId: msg.params.sessionId, update: { sessionUpdate: "tool_call", toolCallId: "past-"+n,
+      name: "call_mcp_tool", args: {ServerName:"aether",ToolName:"session_list",Arguments:{}} }
+    } });
+    out({jsonrpc:"2.0",method:"session/update",params:{sessionId:msg.params.sessionId,
+      update:{sessionUpdate:"agent_message_chunk",content:{type:"text",text:"old answer"}}}});
+    out({ jsonrpc: "2.0", id: i, result: {} });
+  } else if (m === "session/set_model") out({ jsonrpc: "2.0", id: i, result: {} });
+  else if (m === "session/prompt") {
+    if (msg.params.sessionId !== "saved-session-1") process.exit(4);
+    out({ jsonrpc: "2.0", method: "session/update", params: { sessionId: msg.params.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "resumed" } } } });
+    out({ jsonrpc: "2.0", id: i, result: { stopReason: "end_turn" } });
+  } else if (m === "session/close") { out({ jsonrpc: "2.0", id: i, result: {} }); process.exit(0); }
+});
+"#);
+        let runner = fake_runner(&ws, &script).with_gemini_source(ws.join("no-gemini"));
+        let req = NativeRequest {
+            system: "SYS", prompt: "USER", mcp_config: json!({"mcpServers": {"aether": {"command": "x", "args": []}}}),
+            max_turns: 5, wall_clock: Duration::from_secs(10), model: Some("gemini-4-hydrogen-medium"), effort: None, images: &[],
+        };
+        let saved = NativeSession::new(Some("saved-session-1".into()));
+        let answer = runner.run_chat(&req, &AtomicBool::new(false), &|_| {}, &saved).unwrap();
+        assert_eq!(answer.text, "resumed");
+        assert_eq!(saved.observed().as_deref(), Some("saved-session-1"));
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn run_chat_falls_back_to_a_new_acp_session_when_load_is_rejected() {
+        let ws = std::env::temp_dir().join(format!("aether-agy-resume-fallback-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let script = write_js(&ws, "fake_resume_fallback.mjs", r#"
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const out = (v) => console.log(JSON.stringify(v));
+rl.on("line", (line) => {
+  const msg = JSON.parse(line), i = msg.id, m = msg.method;
+  if (m === "initialize") out({ jsonrpc: "2.0", id: i, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+  else if (m === "session/load") out({ jsonrpc: "2.0", id: i, error: { code: -32601, message: "unsupported" } });
+  else if (m === "session/new") out({ jsonrpc: "2.0", id: i, result: { sessionId: "fresh-session-2" } });
+  else if (m === "session/set_model") out({ jsonrpc: "2.0", id: i, result: {} });
+  else if (m === "session/prompt") {
+    if (msg.params.sessionId !== "fresh-session-2" || !msg.params.prompt[0].text.includes("USER")) process.exit(4);
+    out({ jsonrpc: "2.0", method: "session/update", params: { sessionId: msg.params.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "fresh" } } } });
+    out({ jsonrpc: "2.0", id: i, result: { stopReason: "end_turn" } });
+  }
+});
+"#);
+        let runner = fake_runner(&ws, &script).with_gemini_source(ws.join("no-gemini"));
+        let req = NativeRequest {
+            system: "SYS", prompt: "USER", mcp_config: json!({"mcpServers": {"aether": {"command": "x", "args": []}}}),
+            max_turns: 5, wall_clock: Duration::from_secs(10), model: Some("gemini-4-hydrogen-medium"), effort: None, images: &[],
+        };
+        let saved = NativeSession::new(Some("saved-session-1".into()));
+        let answer = runner.run_chat(&req, &AtomicBool::new(false), &|_| {}, &saved).unwrap();
+        assert_eq!(answer.text, "fresh");
+        assert_eq!(saved.observed(), None, "a different fresh id cannot replace the rejected saved id");
         let _ = std::fs::remove_dir_all(&ws);
     }
 

@@ -7,6 +7,36 @@ service and its protocol). The later ones describe the standalone `aether-tui` c
 **read-only observer client** with a HUD, radar, detail (with the agent's last message), an AETHER chat panel (T16c) and a provider modal. Its chat is wired through `tui/chat`
 (T9b, T16c) and changes no setting, login or key (T10). See "What the TUI shows today" at the end.
 
+## Chat memory and mission review
+
+In a saved text chat, AETHER asks the selected CLI to continue its own session. There is
+no extra command and no globally selected "last session". The CLI can keep its own
+transcript and compact its context according to its settings; AETHER does not force
+a provider compaction or guarantee verbatim recall.
+
+| Engine | Continuation for a saved conversation |
+| --- | --- |
+| Codex (OpenAI CLI) | `exec resume` with the UUID from `thread.started`, under the same read-only sandbox |
+| Claude Code | `--resume` with the UUID from initialization or result metadata, with a fresh restricted MCP configuration |
+| Antigravity | ACP `session/load` when advertised; if unavailable or rejected before prompting, start fresh with the bounded handoff |
+| OpenCode | `--session` with the ID from the JSON event stream, still using the text-only agent |
+| Direct API | No CLI session; the existing in-process context remains private to AETHER's running instance |
+
+Switching providers does not merge their transcripts. For example, on a Claude → Codex →
+Claude round trip, AETHER can return to Claude's session and include a bounded handoff
+of what Codex contributed. Image turns and chats containing volatile API context do not
+use the saved-session binding. Mission reviews remain separate from chat sessions.
+
+For durable context, send a line such as `Fijar: repo Aether, rama feature/chat; decisión: sin push`.
+Use `Desfijar:` with the same text to remove it. Saved conversations maintain a small local
+summary automatically, including excerpts from the ends of long replies. This is not a transcript:
+use `/resume` to revisit the original. `/compact` starts a new conversation and carries the pins
+over. See [conversation commands](aether-tui-commands.md) for limits and privacy exceptions.
+
+Ask to integrate a mission in chat or type `/merge <misión>`. Read **Revisión independiente**
+on the confirmation card. This is a separate inference, not an approval. It can report missing
+or incomplete evidence; you still decide whether to go ahead. No `/review` command is needed.
+
 ## Hosted agents before telemetry
 
 Radar also reconciles the shared terminal host, independently of the launch route

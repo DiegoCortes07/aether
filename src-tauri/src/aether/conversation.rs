@@ -265,6 +265,10 @@ impl Aether {
                 return Err("no se pudo deshacer; no se borró nada".to_owned());
             }
         };
+        let removed_ids: Vec<i64> = removed.iter().map(|turn| turn.id).collect();
+        super::continuous::remove_undone_pins(&memory, &bound.current, &removed_ids);
+        let remaining = memory.conversation_turns(&bound.current, crate::persistence::CONVERSATION_TURNS_KEPT);
+        super::continuous::rebuild(&memory, &bound.current, &remaining);
 
         if let Some(id) = undo_audit_id.as_deref() {
             let _ = memory.audit_update_status(id, "ok");
@@ -306,6 +310,8 @@ impl Aether {
         let first = clean(&format!("{SUMMARY_PREFIX} {} ({}): {summary}", old.title_quoted(), old.id), TURN_CHARS);
         let id = fresh_id(&memory, &bound.family);
         memory.conversation_create(&id, Some(("aether", &first)), crate::collector::now_ms()).map_err(|_| NOT_SAVED.to_owned())?;
+        memory.conversation_memory_copy(&bound.current, &id, crate::collector::now_ms()).map_err(|_| NOT_SAVED.to_owned())?;
+        super::continuous::record(&memory, Some(&id), "aether", &first);
         self.drop_pending();
         self.drop_backlog();
         self.set_current(&id);

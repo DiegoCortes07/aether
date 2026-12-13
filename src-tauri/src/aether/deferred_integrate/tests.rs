@@ -738,6 +738,43 @@ fn wait_background_outcome(
 }
 
 #[test]
+fn mission_review_in_chat_shows_findings_then_rejects_a_changed_tip() {
+    use crate::aether::worktree_tools::tests::{add_worktree, commit_file, git_head, harness, one_call, write_project_config};
+
+    let repo = temp_repo();
+    write_project_config(&repo.repo, json!([{ "run": ["git", "rev-parse", "HEAD"] }]), json!([]));
+    let base = git_head(&repo.repo);
+    let branch = "aether/uno-1";
+    let wt = add_worktree(&repo, "wt-one", branch);
+    commit_file(&wt, "feature.txt", "first version");
+    let reviewed = git_head(&wt);
+    let call = one_call("worktrees_integrate_apply", json!({ "folder": repo.repo.to_string_lossy(), "keep": true }));
+    let finding = "Falta cubrir el caso vacío en feature.txt";
+    let h = harness(&[&call, finding], &repo.root);
+    let mut m = mission("abc123", "uno", branch, &repo.repo, &wt);
+    m.request.plan.commit_base = base.clone();
+    m.request.task = "Cover empty input".into();
+    h.aether.missions.lock().unwrap().push(m);
+
+    let question = h.aether.say("integra la misión uno").unwrap().reply;
+    assert!(question.contains(finding), "{question}");
+    assert!(h.events.lock().unwrap().iter().any(|event| matches!(event,
+        AetherEvent::Confirm { parts, .. } if parts.iter().any(|p|
+            p.label == "Revisión independiente" && p.text.contains(finding))
+    )), "the structured TUI card must show the actual finding");
+    assert_eq!(git_head(&repo.repo), base);
+    assert_eq!(git_head(&wt), reviewed);
+
+    commit_file(&wt, "later.txt", "not reviewed");
+    let started = h.aether.say("sí").unwrap().reply;
+    assert!(started.contains("en segundo plano"), "{started}");
+    let result = wait_background_outcome(&h, std::time::Duration::from_secs(60));
+    assert!(result.contains("cambió") && result.contains("confirmación"), "{result}");
+    assert_eq!(git_head(&repo.repo), base);
+    assert!(wt.join("later.txt").exists());
+}
+
+#[test]
 fn e2e_s4_1_wait_for_two_missions_does_not_fire_with_one_and_fires_with_two() {
     use crate::aether::worktree_tools::tests::{add_worktree, commit_file, harness, one_call};
 

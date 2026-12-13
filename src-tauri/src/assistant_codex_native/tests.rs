@@ -1,6 +1,7 @@
 use super::*;
 use crate::assistant::availability::tests::Tmp;
 use crate::aether::images::ImageInput;
+use crate::aether::native_turn::NativeSession;
 use serde_json::json;
 use std::sync::atomic::Ordering;
 use std::sync::Mutex;
@@ -384,6 +385,99 @@ fn run(runner: &CodexNativeRunner, req: &NativeRequest<'_>, cancel: &AtomicBool)
 
 fn show(e: &AssistantError) -> String { format!("{} {}", e.code, e.message) }
 
+const THREAD_ID: &str = "3f6d1e5a-4b72-4e31-9c8a-1d0f7b6c5a43";
+const ASSISTANT_ID: &str = "a19c2d3e-4f50-4a61-b728-9c0d1e2f3a45";
+
+fn logged_args(dir: &Tmp) -> Vec<Vec<String>> {
+    std::fs::read_to_string(dir.0.join("argv.log")).unwrap().lines()
+        .map(|line| serde_json::from_str(line).unwrap()).collect()
+}
+
+fn assert_read_only_isolation(args: &[String], ephemeral: bool) {
+    assert!(args.windows(2).any(|a| a[0] == "--sandbox" && a[1] == "read-only")
+        || args.windows(2).any(|a| a[0] == "-c" && a[1] == "sandbox_mode='read-only'"), "{args:?}");
+    for flag in ["--ignore-user-config", "--ignore-rules", "--skip-git-repo-check", "--json"] {
+        assert!(args.iter().any(|arg| arg == flag), "missing {flag}: {args:?}");
+    }
+    for feature in DISABLED_FEATURES {
+        assert!(args.windows(2).any(|a| a[0] == "--disable" && a[1] == *feature), "missing disabled feature {feature}: {args:?}");
+    }
+    assert!(!args.iter().any(|arg| matches!(arg.as_str(), "--cloud" | "--worktree" | "--dangerously-bypass-approvals-and-sandbox")));
+    assert_eq!(args.iter().any(|arg| arg == "--ephemeral"), ephemeral, "only run_native stays ephemeral: {args:?}");
+}
+
+#[test]
+fn chat_session_resumes_the_exact_thread_and_only_trusts_thread_started_uuid() {
+    let body = format!(
+        "fs.appendFileSync(__dirname + '/argv.log', JSON.stringify(argv) + '\\n'); fs.appendFileSync(__dirname + '/cwd.log', process.cwd() + '\\n'); emit({{type:'thread.started',thread_id:'{THREAD_ID}'}}); msg('{ASSISTANT_ID}','assistant id is not the thread id'); done();"
+    );
+    let (runner, dir) = fake(&body);
+    let image = [ImageInput { media_type: "image/png", bytes: vec![0x89, b'P', b'N', b'G'] }];
+    let mut first_config = mcp("C:\\tools\\aether-first.exe");
+    first_config["mcpServers"]["aether"]["args"][4] = "first-bridge-token".into();
+    let mut first = request(&first_config, 20, Duration::from_secs(20));
+    first.model = Some("gpt-6.2-sol");
+    first.effort = Some("high");
+    first.images = &image;
+
+    let first_session = NativeSession::new(None);
+    runner.run_chat(&first, &AtomicBool::new(false), &|_| {}, &first_session).unwrap();
+    assert_eq!(first_session.observed().as_deref(), Some(THREAD_ID), "identity comes from the thread.started transport frame, not the assistant item");
+
+    let mut second_config = mcp("C:\\tools\\aether-second.exe");
+    second_config["mcpServers"]["aether"]["args"][4] = "second-bridge-token".into();
+    let mut second = request(&second_config, 20, Duration::from_secs(20));
+    second.model = Some("gpt-6.2-sol");
+    second.effort = Some("high");
+    second.images = &image;
+    let resumed = NativeSession::new(first_session.observed());
+    runner.run_chat(&second, &AtomicBool::new(false), &|_| {}, &resumed).unwrap();
+    assert_eq!(resumed.observed().as_deref(), Some(THREAD_ID));
+
+    let runs = logged_args(&dir);
+    assert_eq!(runs.len(), 2, "a follow-up starts exactly one CLI invocation");
+    assert_read_only_isolation(&runs[0], false);
+    assert_read_only_isolation(&runs[1], false);
+    assert!(!runs[0].iter().any(|a| a == "resume"));
+    assert!(runs[1].windows(2).any(|a| a[0] == "resume" && a[1] == THREAD_ID), "resume is bound to the explicit UUID: {:?}", runs[1]);
+    assert!(!runs[1].iter().any(|a| a == "--last" || a == ASSISTANT_ID));
+    assert!(runs[0].iter().any(|a| a.contains("first-bridge-token")));
+    assert!(runs[1].iter().any(|a| a.contains("second-bridge-token")), "the resumed invocation uses its fresh MCP config: {:?}", runs[1]);
+    assert!(runs[0].iter().any(|a| a == "model_reasoning_effort=high") && runs[1].iter().any(|a| a == "model_reasoning_effort=high"));
+    assert!(runs[0].iter().any(|a| a.starts_with("--image=")) && runs[1].iter().any(|a| a.starts_with("--image=")));
+    let expected_cwd = runner.workspace.canonicalize().unwrap();
+    let actual_cwds: Vec<_> = std::fs::read_to_string(dir.0.join("cwd.log")).unwrap().lines()
+        .map(|cwd| std::path::PathBuf::from(cwd).canonicalize().unwrap()).collect();
+    assert_eq!(actual_cwds, vec![expected_cwd.clone(), expected_cwd], "resume stays scoped to the runner workspace");
+}
+
+#[test]
+fn non_uuid_thread_started_and_uuid_assistant_ids_do_not_create_a_saved_session() {
+    let body = format!(
+        "emit({{type:'thread.started',thread_id:'thread-name-not-a-uuid'}}); msg('{ASSISTANT_ID}','not a transport id'); done();"
+    );
+    let (runner, _dir) = fake(&body);
+    let req = request(&config(), 20, Duration::from_secs(20));
+    let session = NativeSession::new(None);
+    runner.run_chat(&req, &AtomicBool::new(false), &|_| {}, &session).unwrap();
+    assert_eq!(session.observed(), None, "only canonical UUIDs from thread.started may be stored");
+}
+
+#[test]
+fn a_resume_name_is_refused_without_spawning_codex_and_failed_prompts_are_not_retried() {
+    let (runner, dir) = fake("fs.appendFileSync(__dirname + '/argv.log', JSON.stringify(argv) + '\\n'); process.exit(1);");
+    let req = request(&config(), 20, Duration::from_secs(20));
+    let named = NativeSession::new(Some("thread-name-is-not-a-uuid".to_owned()));
+    let rejected = runner.run_chat(&req, &AtomicBool::new(false), &|_| {}, &named).err().unwrap();
+    assert_eq!((rejected.code, rejected.message.as_str()), ("provider", "No se pudo reanudar la sesión guardada de Codex"));
+    assert!(!dir.0.join("beat").exists(), "a name must not reach Codex");
+    assert!(!dir.0.join("argv.log").exists());
+
+    let failed = NativeSession::new(Some(THREAD_ID.to_owned()));
+    assert_eq!(runner.run_chat(&req, &AtomicBool::new(false), &|_| {}, &failed).err().unwrap().code, "provider");
+    assert_eq!(std::fs::read_to_string(dir.0.join("argv.log")).unwrap().lines().count(), 1, "one failed prompt gets one CLI attempt");
+}
+
 #[test]
 fn a_scripted_stream_gives_the_answer_the_text_in_order_and_the_whole_prompt_on_a_closed_stdin() {
     let (runner, dir) = fake(r#"
@@ -429,7 +523,7 @@ fn each_image_is_one_image_flag_to_a_workspace_file_with_its_bytes_that_is_gone_
     assert!(left.is_empty(), "the image files go with the run: {left:?}");
     // Without images the command line is exactly what it was.
     let wall = Duration::from_secs(180);
-    assert_eq!(args_of(&runner.command_with_images("default", None, &config(), wall, &[]).unwrap()), args_of(&runner.command("default", None, &config(), wall).unwrap()));
+    assert_eq!(args_of(&runner.command_with_images("default", None, &config(), wall, &[], None, true).unwrap()), args_of(&runner.command("default", None, &config(), wall).unwrap()));
     assert!(!args_of(&runner.command("default", None, &config(), wall).unwrap()).iter().any(|a| a.starts_with("--image")));
 }
 

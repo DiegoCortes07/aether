@@ -8,7 +8,7 @@
 //!
 //! The stream is read by `Stream`, a pure state machine fed line by line; the process code only moves bytes.
 use crate::aether::mcp_rpc::SERVER_NAME;
-use crate::aether::native_turn::{NativeAnswer, NativeRequest, NativeRunner};
+use crate::aether::native_turn::{NativeAnswer, NativeRequest, NativeRunner, NativeSession};
 use crate::assistant::{valid_model, AssistantError};
 use crate::assistant_claude::{parse_usage, provider_error, SCRUBBED_ENV, TOOL_USE};
 use crate::opencode_process::{Failure, PersistentChild, MAX_INPUT};
@@ -92,11 +92,21 @@ impl Stream {
     fn prefix() -> String { format!("mcp__{SERVER_NAME}__") }
 
     /// One line of the CLI's stdout. Unknown events, and lines that are not JSON, are ignored.
-    pub(crate) fn feed(&mut self, raw: &[u8]) -> Event {
+    #[cfg(test)]
+    pub(crate) fn feed(&mut self, raw: &[u8]) -> Event { self.feed_chat(raw, None) }
+
+    fn feed_chat(&mut self, raw: &[u8], session: Option<&NativeSession>) -> Event {
         let mut raw = raw;
         while let [rest @ .., b'\n' | b'\r'] = raw { raw = rest; }
         if raw.len() > MAX_LINE { return Event::Fail(provider("Claude Code envió una línea demasiado larga")); }
         let Ok(value) = serde_json::from_slice::<Value>(raw) else { return Event::Ignore };
+        if let Some(session) = session {
+            if value["type"] == "result" || (value["type"] == "system" && value["subtype"] == "init") {
+                if let Some(id) = value["session_id"].as_str().filter(|id| strict_session_uuid(id)) {
+                    session.observe(id);
+                }
+            }
+        }
         #[cfg(test)]
         self.seen.push(format!("{}/{}", value["type"].as_str().unwrap_or("?"), value["subtype"].as_str().or(value["event"]["type"].as_str()).unwrap_or("")));
         match value["type"].as_str() {
@@ -307,40 +317,27 @@ impl ClaudeNativeRunner {
     /// The whole command line of one run. `--mcp-config` and `--system-prompt-file` take FILES (inline JSON breaks on
     /// Windows quoting, and the config holds the token).
     fn command(&self, model: &str, effort: Option<&str>, config: &Path, system: &Path) -> Command {
+        self.command_with_session(model, effort, config, system, false, None)
+    }
+
+    fn command_with_session(&self, model: &str, effort: Option<&str>, config: &Path, system: &Path, persistent: bool, resume: Option<&str>) -> Command {
         let mut cmd = Command::new(&self.program);
-        cmd.args(&self.prefix).args(ARGS).arg("--mcp-config").arg(config).args(["--model", model]);
+        cmd.args(&self.prefix).args(ARGS.iter().copied().filter(|arg| !persistent || *arg != "--no-session-persistence"));
+        if let Some(session) = resume { cmd.args(["--resume", session]); }
+        cmd.arg("--mcp-config").arg(config).args(["--model", model]);
         if let Some(effort) = effort { cmd.args(["--effort", effort]); }
         cmd.arg("--system-prompt-file").arg(system).current_dir(&self.workspace);
         for var in SCRUBBED_ENV { cmd.env_remove(var); }
         cmd
     }
 
-    /// Reads the CLI's stdout until the answer, a failure, the cancel flag or the deadline.
-    fn drive(child: &PersistentChild, stream: &mut Stream, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError> {
-        let deadline = Instant::now() + req.wall_clock;
-        loop {
-            if cancel.load(Ordering::SeqCst) { return Err(AssistantError::new("cancelled", "cancelado")); }
-            let now = Instant::now();
-            if now >= deadline { return Err(AssistantError::new("timeout", "Claude Code no terminó a tiempo")); }
-            match child.recv_line((deadline - now).min(POLL)) {
-                Ok(line) => match stream.feed(&line) {
-                    Event::Ignore => {}
-                    Event::Text(text) => on_text(&text),
-                    Event::Done(answer) => return Ok(answer),
-                    Event::Fail(error) => return Err(error),
-                },
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return Err(provider("Claude Code terminó sin dar un resultado")),
-            }
-        }
-    }
-}
-
-impl NativeRunner for ClaudeNativeRunner {
-    fn run_native(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError> {
+    fn run_turn(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync), session: Option<&NativeSession>) -> Result<NativeAnswer, AssistantError> {
         if cancel.load(Ordering::SeqCst) { return Err(AssistantError::new("cancelled", "cancelado")); }
         let model = req.model.unwrap_or(&self.model);
         if !valid_model(model) { return Err(provider("El modelo pedido para Claude Code no es válido")); }
+        if session.and_then(|s| s.resume.as_deref()).is_some_and(|id| !strict_session_uuid(id)) {
+            return Err(provider("El identificador de sesión de Claude Code no es un UUID válido"));
+        }
         // The effort stays only while the model accepts it: an unvalidated token never reaches the command line.
         let effort = req.effort.or(self.effort.as_deref()).and_then(|e| crate::assistant::models::find_effort("claude", model, e));
         if req.prompt.len() > MAX_INPUT { return Err(AssistantError::new("oversize", "El contexto supera el límite de entrada")); }
@@ -353,19 +350,59 @@ impl NativeRunner for ClaudeNativeRunner {
         // Dropped after the child (declared first): the config, which holds the turn's token, outlives the process by nothing.
         let config = TempFile::create(&self.workspace.join(format!("aether-mcp-{}.json", uuid::Uuid::new_v4())), req.mcp_config.to_string().as_bytes())
             .map_err(|_| provider("Radar no pudo preparar la configuración de herramientas para Claude Code"))?;
-        let mut child = PersistentChild::spawn(self.command(model, effort, config.path(), &system)).map_err(|failure| match failure {
+        let command = match session {
+            Some(session) => self.command_with_session(model, effort, config.path(), &system, true, session.resume.as_deref()),
+            None => self.command(model, effort, config.path(), &system),
+        };
+        let mut child = PersistentChild::spawn(command).map_err(|failure| match failure {
             Failure::Unsupported => AssistantError::new("unsupported", "El asistente necesita compatibilidad con objetos de trabajo de Windows, que no está disponible aquí"),
             _ => provider("No se pudo iniciar Claude Code"),
         })?;
         // One user message; stdin stays open until the result (the CLI waits for more input), then dropping the child ends it.
         child.write_line(message.to_string().as_bytes()).map_err(|_| provider("Claude Code terminó con un error"))?;
         let mut stream = Stream::new(req.max_turns, model);
-        let result = Self::drive(&child, &mut stream, req, cancel, on_text);
+        let result = Self::drive(&child, &mut stream, req, cancel, on_text, session);
         #[cfg(test)]
         { *self.trace.lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut stream.seen); }
         drop(child);
         result
     }
+
+    /// Reads the CLI's stdout until the answer, a failure, the cancel flag or the deadline.
+    fn drive(child: &PersistentChild, stream: &mut Stream, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync), session: Option<&NativeSession>) -> Result<NativeAnswer, AssistantError> {
+        let deadline = Instant::now() + req.wall_clock;
+        loop {
+            if cancel.load(Ordering::SeqCst) { return Err(AssistantError::new("cancelled", "cancelado")); }
+            let now = Instant::now();
+            if now >= deadline { return Err(AssistantError::new("timeout", "Claude Code no terminó a tiempo")); }
+            match child.recv_line((deadline - now).min(POLL)) {
+                Ok(line) => {
+                    match stream.feed_chat(&line, session) {
+                        Event::Ignore => {}
+                        Event::Text(text) => on_text(&text),
+                        Event::Done(answer) => return Ok(answer),
+                        Event::Fail(error) => return Err(error),
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Err(provider("Claude Code terminó sin dar un resultado")),
+            }
+        }
+    }
+}
+
+impl NativeRunner for ClaudeNativeRunner {
+    fn run_native(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError> {
+        self.run_turn(req, cancel, on_text, None)
+    }
+
+    fn run_chat(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync), session: &NativeSession) -> Result<NativeAnswer, AssistantError> {
+        self.run_turn(req, cancel, on_text, Some(session))
+    }
+}
+
+fn strict_session_uuid(value: &str) -> bool {
+    value.len() == 36 && uuid::Uuid::parse_str(value).is_ok_and(|parsed| parsed.hyphenated().to_string() == value)
 }
 
 #[cfg(test)]
