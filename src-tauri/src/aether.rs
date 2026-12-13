@@ -505,6 +505,7 @@ pub struct Aether {
     /// Checkpoint store for per-turn in-place edit backups and `/undo`.
     checkpoints: Mutex<Option<edit::checkpoint::CheckpointStore>>,
     handoff_store: Mutex<Option<edit::handoff::HandoffStore>>,
+    comparison_state: Mutex<comparison::State>,
     #[cfg(test)]
     mock_mission_spawn: AtomicBool,
     #[cfg(test)]
@@ -1791,7 +1792,7 @@ impl Aether {
         let roots = Arc::new(Mutex::new(None));
         let snapshot = snapshot::Snapshot::new(assistant.clone(), roots.clone());
         let project_state = project_state::ProjectState::new(assistant.clone(), runner.clone());
-        let engine = Arc::new(Self { me: OnceLock::new(), snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, github_ci: github_ci::GithubCi::new(), mcp: mcp_tools::State::default(), task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), prefetch: AtomicBool::new(!cfg!(test)), turn_edits: AtomicBool::new(false), user_cut: AtomicUsize::new(0), code_target: Mutex::new(None), read_cursors: Default::default(), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), global_ops: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), backlog: Mutex::new(None), live_tasks: Mutex::new(Vec::new()), ledger: open_question::Ledger::default(), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), thread: thread::State::default(), last_options: Mutex::new(HashMap::new()), memory_client: Mutex::new(None), #[cfg(test)] web_search_fake: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), mission_stops: Default::default(), mission_deliveries: Mutex::new(HashMap::new()), scheduled: deferred_integrate::Schedules::default(), pipelines: pipeline::State::default(), background: background::Jobs::default(), integrators: resolve::Integrators::default(), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), launch_ack: Mutex::new(Arc::new(dispatch::effective::system_ack)), call_in_flight: Mutex::new(None), skips: Mutex::new(SkipTally::default()), launch_note: Mutex::new(None), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None), #[cfg(test)] native_runner_for: Mutex::new(None), #[cfg(test)] force_envelope: AtomicBool::new(false) });
+        let engine = Arc::new(Self { me: OnceLock::new(), snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, github_ci: github_ci::GithubCi::new(), mcp: mcp_tools::State::default(), task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), prefetch: AtomicBool::new(!cfg!(test)), turn_edits: AtomicBool::new(false), user_cut: AtomicUsize::new(0), code_target: Mutex::new(None), read_cursors: Default::default(), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), comparison_state: Mutex::default(), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), global_ops: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), backlog: Mutex::new(None), live_tasks: Mutex::new(Vec::new()), ledger: open_question::Ledger::default(), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), thread: thread::State::default(), last_options: Mutex::new(HashMap::new()), memory_client: Mutex::new(None), #[cfg(test)] web_search_fake: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), mission_stops: Default::default(), mission_deliveries: Mutex::new(HashMap::new()), scheduled: deferred_integrate::Schedules::default(), pipelines: pipeline::State::default(), background: background::Jobs::default(), integrators: resolve::Integrators::default(), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), launch_ack: Mutex::new(Arc::new(dispatch::effective::system_ack)), call_in_flight: Mutex::new(None), skips: Mutex::new(SkipTally::default()), launch_note: Mutex::new(None), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None), #[cfg(test)] native_runner_for: Mutex::new(None), #[cfg(test)] force_envelope: AtomicBool::new(false) });
         // C4 S8: a pipeline that had a step in flight when the app stopped is paused; nothing is launched by loading it.
         engine.recover_pipelines();
         engine
@@ -1927,6 +1928,7 @@ impl Aether {
         self.drop_pending();
         self.drop_backlog();
         self.ledger.clear();
+        *self.comparison_state.lock().unwrap() = comparison::State::default();
         self.clear_offered_options();
         if let Some(m) = self.assistant.memory() { let _ = clear_turns(&m, self.conversation_key().as_ref()); }
         self.thread.clear(self.conversation_key().as_ref());
@@ -2328,7 +2330,11 @@ impl Aether {
         let mut pending = slot.take()?;
         self.clear_offered_options();
         let operation = match &mut pending { Pending::LaunchApproval(_, inner) => inner.as_mut(), other => other };
-        let answer = if matches!(operation, Pending::Op { op: Op::WebSearch { .. }, .. }) {
+        let answer = if matches!(operation, Pending::Op { op: Op::Compare(_), .. }) {
+            // Never convert a question, a truncated turn, or an image caption into pair authorization.
+            if raw_user.contains(['?', '¿']) || user != raw_user.trim() { Answer::Other }
+            else { parse_answer(user) }
+        } else if matches!(operation, Pending::Op { op: Op::WebSearch { .. }, .. }) {
             let answer = parse_answer(raw_user);
             if (raw_user.contains(['¿', '?']) || matches!(answer, Answer::Yes | Answer::Phrase))
                 && (voice || !research::explicit_yes(raw_user))
@@ -2411,6 +2417,14 @@ impl Aether {
                 self.note_closed("se descartó porque el usuario escribió otra cosa en vez de «sí» o «no»", &pending);
                 // What waited behind the question goes with it: nothing queued runs, and the model reads what was left.
                 self.close_backlog();
+                // Rebuild both plans, including their guards. The old question is no longer actionable.
+                if let Pending::Op { op: Op::Compare(pair), expires_at, .. } = &pending {
+                    if !voice && now <= *expires_at && user == raw_user.trim() && !self.plan_mode() {
+                        if let Some(reply) = self.comparison_revision(pair, user) {
+                            return Some(self.finish_turn(&reply, save_transcript));
+                        }
+                    }
+                }
                 return None;
             }
             Answer::No => {

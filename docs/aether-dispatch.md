@@ -6,7 +6,17 @@ Tracker: `odd/tasks/aether-dispatch.md`. Plan context: `docs/aether-copilot-plan
 
 ## Compare two agents on one assignment
 
-Choose two different models available on the terminal host. Type either of these in chat:
+Try a direct typed request: **Quiero hacer un diseño visual de la pantalla de inicio.
+Manda dos agentes para ver quién lo hace mejor.** Aether separates the task from
+the comparison instruction. If the project is unclear, reply with its full Git
+repository path. No agent starts until you see both models and approve the pair.
+
+Reply **Ver modelos**, **Cambia el segundo por sonnet** or **Usa opus y gpt-6.2-astra**
+to revise the proposal. The previous approval is withdrawn; the new pair is checked
+again. Reply **Dale** to a normal proposal, or **no** to cancel. Danger warnings
+still require the exact phrase shown. Questions expire after a minute.
+
+To specify the repository, models and acceptance criteria up front, use either form:
 
 ```text
 /compare "C:\work\project" opus gpt-6.2-astra Fix the menu | Enter opens the menu

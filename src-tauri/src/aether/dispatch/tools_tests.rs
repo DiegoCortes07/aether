@@ -137,6 +137,9 @@ impl Rig {
 
 fn rig() -> Rig { rig_with_project_root(false) }
 
+#[path = "natural_comparison_tests.rs"]
+mod natural_comparison_tests;
+
 #[test]
 fn comparison_launch_asks_once_for_two_models_and_records_the_same_assignment() {
     use crate::aether::{direct::Direct, edit::handoff::HandoffStore};

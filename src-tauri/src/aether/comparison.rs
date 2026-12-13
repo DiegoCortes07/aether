@@ -5,6 +5,10 @@ use super::{autonomy_tools::Delegation, dispatch::{router, tools, worktree}, edi
 use crate::{assistant::clean, persistence::{missions::MissionComparison, Memory}};
 use serde_json::{json, Value};
 
+mod dialogue;
+mod request;
+pub(super) use dialogue::State;
+
 pub(super) const LAUNCH: &str = "compare_missions";
 pub(super) const SHOW: &str = "mission_comparison";
 
@@ -79,8 +83,10 @@ impl Aether {
         danger.dedup();
         let budget = self.budget_gate(&a.mission.plan.repo, true);
         let note = [budget.exceeded, budget.notes].into_iter().flatten().collect::<Vec<_>>().join("\n");
+        let help = dialogue::EDIT;
+        let note = if note.is_empty() { help.to_owned() } else { format!("{note}\n{help}") };
         let op = Pair { candidates: [a, b], record };
-        self.ask_op_noted(Op::Compare(Box::new(op)), danger, (!note.is_empty()).then_some(note))
+        self.ask_op_noted(Op::Compare(Box::new(op)), danger, Some(note))
     }
 
     pub(super) fn run_comparison(&self, pair: &Pair, memory: &Memory) -> Result<String, String> {
@@ -152,6 +158,7 @@ impl Aether {
     /// A literal local chat request, not an instruction inferred from agent output or a model response.
     pub(super) fn comparison_chat(&self, text: &str) -> Option<String> {
         let text = text.trim();
+        if let Some(answer) = self.natural_request(text) { return Some(answer); }
         let folded = router::fold(text);
         if matches!(folded.trim_start_matches('¿').trim_end_matches('?'), "que agentes tienen la misma tarea" | "cuales agentes tienen la misma tarea"
             | "que misiones comparten tarea" | "que agentes comparten tarea" | "mis comparaciones") {
