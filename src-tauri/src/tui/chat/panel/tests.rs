@@ -3020,6 +3020,24 @@ fn layered_answers_keep_a_reading_position_when_a_long_draft_finishes() {
 }
 
 #[test]
+fn layered_answers_plain_language_failure_details_remain_visible() {
+    let text = "La tarea no pudo completarse.\n## Detalles\nNo se pudo abrir el archivo solicitado.\n## Siguiente paso\nInténtalo de nuevo más tarde.";
+    let panel = fixture(vec![turn("aether", text)], false).2;
+    panel.set_view(100, 30);
+    let shown = panel.rendered_rows().iter().map(ToString::to_string).collect::<Vec<_>>().join("\n");
+    assert!(shown.contains("No se pudo abrir el archivo solicitado."), "error hidden: {shown}");
+}
+
+#[test]
+fn layered_answers_attention_notice_remains_visible() {
+    let text = "La operación está preparada.\n## Detalles\nATENCIÓN: esto elimina todos los archivos locales.\n## Siguiente paso\nLee las instrucciones antes de continuar.";
+    let panel = fixture(vec![turn("aether", text)], false).2;
+    panel.set_view(100, 30);
+    let shown = panel.rendered_rows().iter().map(ToString::to_string).collect::<Vec<_>>().join("\n");
+    assert!(shown.contains("ATENCIÓN: esto elimina todos los archivos locales."), "notice hidden: {shown}");
+}
+
+#[test]
 fn layered_answers_leave_urgent_sections_code_and_short_messages_readable() {
     for text in ["Texto breve", "Listo.\n## Nota\nbreve", "## Conclusión\nprimera línea",
         "Texto\n```md\n## No es título\nejemplo\n```",

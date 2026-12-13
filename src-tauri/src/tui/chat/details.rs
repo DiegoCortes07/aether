@@ -24,6 +24,21 @@ pub(super) struct Heading {
     pub end: usize,
 }
 
+// Errors and confirmation cards never enter this projection. In free-form replies,
+// keep the whole section visible for failure prose as well as explicit warning labels.
+fn needs_attention(line: &str) -> bool {
+    let lower = line.to_lowercase().replace(['*', '`', '_'], "");
+    [
+        "?", "¿", "⚠", "error", "fall", "fracaso", "sin éxito", "no se pudo", "no se puede",
+        "no pud", "no pued", "no fue posible", "no se logró", "no logré", "imposible", "denegad",
+        "sin permiso", "no autorizado", "failed", "failure", "could not", "cannot", "unable to",
+        "peligro", "riesgo", "aviso", "atención", "atencion", "advertencia", "precaución",
+        "cuidado", "alerta", "danger", "warning", "caution", "attention", "confirm", "aproba",
+        "autoriza", "necesito tu", "requiere tu", "irreversible", "destructiv", "truncad",
+        "elimina", "borra", "perderás", "se perder", "delete ",
+    ].iter().any(|word| lower.contains(word))
+}
+
 // Called only for final answers, after the Markdown parser ruled out code and tables.
 pub(super) fn eligible(text: &str, rows: usize, headings: &mut Vec<Heading>) {
     if headings.is_empty() { return; }
@@ -32,16 +47,10 @@ pub(super) fn eligible(text: &str, rows: usize, headings: &mut Vec<Heading>) {
     let short = headings.len() == 1 && text.chars().take(80).count() < 80 && source.len() <= 3;
     for heading in headings.iter_mut().rev() {
         let lines = &source[heading.source..next];
-        let title = lines[0].trim_start_matches([' ', '#']).to_lowercase();
+        let title = lines[0].trim_start_matches([' ', '\t', '#', '*', '_', '`']).to_lowercase();
         let protected = ["conclusi", "resumen", "conclusion", "summary", "respuesta", "fuentes", "resultado"]
             .iter().any(|word| title.starts_with(word));
-        let urgent = lines.iter().any(|line| {
-            let lower = line.to_lowercase();
-            ["?", "¿", "⚠", "error", "falló", "fallo", "failed", "failure", "peligro", "riesgo", "aviso",
-             "advertencia", "precaución", "cuidado", "alerta", "danger", "warning", "confirm", "aproba",
-             "autoriza", "necesito tu", "requiere tu", "irreversible", "destructiv", "truncad"]
-                .iter().any(|word| lower.contains(word))
-        });
+        let urgent = lines.iter().any(|line| needs_attention(line));
         if !short && !protected && !urgent && !title.is_empty() && lines[1..].iter().any(|s| !s.trim().is_empty()) {
             heading.end = end;
         }
