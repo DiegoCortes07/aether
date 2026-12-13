@@ -4398,9 +4398,10 @@ fn on_agy_the_rows_are_the_levels_without_a_default_row_and_enter_switches_the_m
     let run = effort_run(&setup, command("effort"));
     assert!(run.frame.contains("Esfuerzo · agy · Gemini 4 Hydrogen (Medium)"), "{}", run.frame);
     for text in ["  low", "❯ medium (actual)", "  high", "  xhigh"] {
-        modal_row(&run.frame, text);
+        let row = modal_row(&run.frame, text);
+        assert!(row.split('│').any(|cell| cell.trim_end() == text), "unexpected effort label:\n{row}");
     }
-    assert!(!run.frame.contains("predeterminado") && !run.frame.lines().any(|l| l.contains("│  default")), "AGY has no default row:\n{}", run.frame);
+    assert!(!run.frame.contains("│  default") && !run.frame.contains("│❯ default"), "AGY has no default row:\n{}", run.frame);
     let run = effort_run(&setup, [command("effort"), downs(1), vec![press(KeyCode::Enter)]].concat());
     the_modal_is_closed(&run.frame);
     assert_eq!(run.models.get("agy").map(String::as_str), Some("gemini-4-hydrogen-high"));

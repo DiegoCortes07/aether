@@ -4353,7 +4353,7 @@ fn local_is_a_keyless_direct_api_whose_model_is_free_text_and_has_no_efforts() {
     assert!(!panel.note().unwrap().contains("two words"));
     assert_eq!(efforts_stored(&db), before);
     panel.run_command("model qwen3:4b");
-    assert_eq!(panel.note(), Some("Modelo de local: qwen3:4b (desde el próximo turno)"));
+    assert_eq!(panel.note(), Some("Modelo de local: qwen3:4b (predeterminado guardado, desde el próximo turno)"));
     assert_eq!(efforts_stored(&db).0.get("local").map(String::as_str), Some("qwen3:4b"));
     assert_eq!(panel.engine_label().as_deref(), Some("local · qwen3:4b"));
     panel.run_command("effort high");
