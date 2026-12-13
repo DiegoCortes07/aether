@@ -248,6 +248,23 @@ fn paint_draws_the_cells_their_colours_and_attributes_and_the_cursor_inside_the_
 }
 
 #[test]
+fn clipped_paint_replaces_stale_symbols_and_styles_including_coloured_blanks() {
+    let mut term = Term::new(8, 3);
+    term.feed(b"skip\r\n12\x1b[44m\x1b[K\x1b[1;4mA\x1b[0mB\r\n34cd", false);
+    let mut buf = Buffer::empty(Rect::new(4, 3, 5, 2));
+    for cell in &mut buf.content {
+        cell.set_symbol("X").set_style(ratatui::style::Style::new().add_modifier(Modifier::ITALIC));
+    }
+    paint(&mut term, 0, &mut buf, Rect::new(2, 2, 6, 3));
+    assert_eq!(row(&buf, 3), "AB  X");
+    assert_eq!(row(&buf, 4), "cd  X");
+    assert_eq!(buf[(4, 3)].modifier, Modifier::BOLD | Modifier::UNDERLINED);
+    assert_eq!(buf[(6, 3)].bg, Color::Indexed(4));
+    assert_eq!(buf[(6, 3)].modifier, Modifier::empty());
+    assert_eq!(buf[(8, 3)].modifier, Modifier::ITALIC);
+}
+
+#[test]
 fn a_wide_character_takes_two_cells_and_the_second_draws_nothing() {
     let mut term = Term::new(6, 1);
     term.feed("日x".as_bytes(), false);

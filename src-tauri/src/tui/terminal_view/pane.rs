@@ -11,7 +11,7 @@ use crate::terminal::{base64, client::{ClientConfig, EventSink, TermEvent, Termi
 use crossterm::event::Event;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Color, Modifier};
 use std::num::NonZeroU16;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
@@ -435,65 +435,40 @@ fn colour(colour: vt100::Color, default: Color) -> Color {
     }
 }
 
-/// What decides a cell's style (`style`): its two colours and its attributes as bits, cheap to compare.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Attributes(vt100::Color, vt100::Color, u8);
-
-impl Attributes {
-    fn of(cell: &vt100::Cell) -> Self {
-        let bits = [cell.bold(), cell.dim(), cell.italic(), cell.underline(), cell.inverse()]
-            .iter()
-            .enumerate()
-            .fold(0u8, |bits, (i, on)| bits | (u8::from(*on) << i));
-        Self(cell.fgcolor(), cell.bgcolor(), bits)
-    }
-}
-
-/// The style of one cell of the child's screen: its colours (the terminal's default ones are the app's text and canvas)
-/// and its bold, dim, italic, underline and inverse attributes.
-fn style(cell: &vt100::Cell) -> Style {
-    let mut style = Style::new().fg(colour(cell.fgcolor(), super::super::theme::TEXT)).bg(colour(cell.bgcolor(), super::super::theme::CANVAS));
-    for (on, modifier) in [(cell.bold(), Modifier::BOLD), (cell.dim(), Modifier::DIM), (cell.italic(), Modifier::ITALIC),
-        (cell.underline(), Modifier::UNDERLINED), (cell.inverse(), Modifier::REVERSED)] {
-        if on {
-            style = style.add_modifier(modifier);
-        }
-    }
-    style
-}
-
 /// Paints the screen of `term` into `area` of `buf`, `scroll` rows back in its history (0 is the live screen). Returns
 /// the scroll it showed (clamped to the history it holds) and, on the live screen, the child's cursor when it shows it.
 pub(crate) fn paint(term: &mut Term, scroll: usize, buf: &mut Buffer, area: Rect) -> (usize, Option<(u16, u16)>) {
     term.parser.screen_mut().set_scrollback(scroll);
     let screen = term.parser.screen();
     let shown = screen.scrollback();
-    let blank = Style::new().fg(super::super::theme::TEXT).bg(super::super::theme::CANVAS);
-    // Neighbouring cells mostly share their colours and attributes: the style of the last one is kept for the next.
-    let mut last: Option<(Attributes, Style)> = None;
-    for row in 0..area.height {
-        for col in 0..area.width {
-            let Some(target) = buf.cell_mut((area.x + col, area.y + row)) else { continue };
-            // An empty cell is a space: only a cell with text needs a symbol of its own.
-            target.reset();
-            let Some(cell) = screen.cell(row, col) else {
-                target.set_style(blank);
-                continue;
-            };
-            let attributes = Attributes::of(cell);
-            let style = match last {
-                Some((seen, style)) if seen == attributes => style,
-                _ => {
-                    let style = style(cell);
-                    last = Some((attributes, style));
-                    style
+    // Clip once per pane instead of doing a coordinate lookup and patching a general-purpose
+    // Style for every cell. The source offsets still refer to the original, unclipped screen.
+    let clipped = area.intersection(buf.area);
+    if !clipped.is_empty() {
+        let stride = usize::from(buf.area.width);
+        let left = usize::from(clipped.x - buf.area.x);
+        for y in clipped.y..clipped.bottom() {
+            let start = usize::from(y - buf.area.y) * stride + left;
+            let targets = &mut buf.content[start..start + usize::from(clipped.width)];
+            for (x, target) in (clipped.x..clipped.right()).zip(targets) {
+                target.reset();
+                let Some(cell) = screen.cell(y - area.y, x - area.x) else {
+                    target.fg = super::super::theme::TEXT;
+                    target.bg = super::super::theme::CANVAS;
+                    continue;
+                };
+                target.fg = colour(cell.fgcolor(), super::super::theme::TEXT);
+                target.bg = colour(cell.bgcolor(), super::super::theme::CANVAS);
+                if cell.bold() { target.modifier.insert(Modifier::BOLD); }
+                if cell.dim() { target.modifier.insert(Modifier::DIM); }
+                if cell.italic() { target.modifier.insert(Modifier::ITALIC); }
+                if cell.underline() { target.modifier.insert(Modifier::UNDERLINED); }
+                if cell.inverse() { target.modifier.insert(Modifier::REVERSED); }
+                // The first cell paints a wide character. The continuation keeps only its style.
+                if cell.has_contents() && !cell.is_wide_continuation() {
+                    target.set_symbol(cell.contents());
                 }
-            };
-            // The second cell of a wide character: the first one draws it, this one only keeps the colours.
-            if cell.has_contents() && !cell.is_wide_continuation() {
-                target.set_symbol(cell.contents());
             }
-            target.set_style(style);
         }
     }
     let cursor = (shown == 0 && !screen.hide_cursor())
