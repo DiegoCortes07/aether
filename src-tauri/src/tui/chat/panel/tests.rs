@@ -1560,6 +1560,40 @@ fn the_message_text_never_goes_under_the_figure() {
 }
 
 #[test]
+fn question_jumps_follow_wrapped_user_blocks_without_wrapping_at_the_ends() {
+    for width in [14, 72] {
+        let mut empty = fixture(Vec::new(), false).2;
+        empty.set_view(width, 4);
+        empty.scroll(Scroll::PreviousQuestion);
+        empty.scroll(Scroll::NextQuestion);
+        assert_eq!(empty.scroll_offset(), 0);
+
+        let mut panel = fixture(vec![
+            turn("user", "primera pregunta con varias palabras"),
+            turn("aether", "uno\ndos\ntres\ncuatro\ncinco"),
+            turn("user", "segunda pregunta"),
+            turn("aether", "seis\nsiete\nocho\nnueve\ndiez"),
+        ], false).2;
+        panel.set_view(width, 4);
+        let rows = panel.rendered_rows();
+        panel.scroll(Scroll::NextQuestion);
+        assert_eq!(panel.scroll_offset(), 0);
+        for (key, expected) in [
+            (Scroll::PreviousQuestion, "segunda"),
+            (Scroll::PreviousQuestion, "primera"),
+            (Scroll::PreviousQuestion, "primera"),
+            (Scroll::NextQuestion, "segunda"),
+            (Scroll::NextQuestion, "segunda"),
+        ] {
+            panel.scroll(key);
+            let top = panel.transcript_top();
+            assert!(rows[top..top + 2].iter().any(|row| row.to_string().contains(expected)), "{key:?}: {top}");
+            assert!(std::rc::Rc::ptr_eq(&rows, &panel.rendered_rows()));
+        }
+    }
+}
+
+#[test]
 fn scroll_offset_clamps_and_pages_follow_the_view() {
     let mut panel = long_chat();
     let _ = screen(100, 30, &panel); // the first draw tells the panel its view
@@ -2430,6 +2464,69 @@ fn reversed(terminal: &Terminal<TestBackend>) -> usize {
 }
 
 #[test]
+fn layered_answers_click_and_keyboard_share_the_same_title_in_the_loop() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    let seed = || fixture(vec![turn("aether", "Listo.\n## Informe\ngirasoles\n## Pasos\nleer")], false);
+    let mut script = VecDeque::from([press(KeyCode::Char('i'))]);
+    let closed = selection_script(script.clone(), seed().2, 120, 30);
+    let ((column, row), _) = find(&closed, "Informe");
+    for kind in [MouseEventKind::Down(MouseButton::Left), MouseEventKind::Up(MouseButton::Left)] {
+        script.push_back(Event::Mouse(MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE }));
+    }
+    let (fake, _, panel) = seed();
+    let open = selection_script(script.clone(), panel, 120, 30);
+    find(&open, "girasoles");
+    assert!(said(&fake).is_empty());
+    script.push_back(Event::Key(KeyEvent::new_with_kind(KeyCode::Char('o'), KeyModifiers::ALT, KeyEventKind::Press)));
+    let again = selection_script(script, seed().2, 120, 30);
+    assert_eq!(find(&again, "Informe"), find(&closed, "Informe"));
+    assert!(!again.backend().buffer().content().iter().any(|c| c.symbol() == "▾"));
+}
+
+#[test]
+fn quote_selection_previews_removes_and_only_sends_with_a_question() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    let seed = || fixture(vec![turn("aether", "Puedes reanudarlo aquí.")], false);
+    let quote = || Event::Key(KeyEvent::new_with_kind(KeyCode::Char('c'), KeyModifiers::ALT, KeyEventKind::Press));
+    for (w, h) in [(80, 24), (120, 30)] {
+        let mut script = VecDeque::from([press(KeyCode::Char('i'))]);
+        let baseline = selection_script(script.clone(), seed().2, w, h);
+        let (first, last) = find(&baseline, "reanudarlo");
+        let at = |kind, (column, row)| Event::Mouse(MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE });
+        script.extend([at(MouseEventKind::Down(MouseButton::Left), first), at(MouseEventKind::Up(MouseButton::Left), last), quote()]);
+        let (fake, _, panel) = seed();
+        let preview = selection_script(script.clone(), panel, w, h);
+        find(&preview, "«reanudarlo»");
+        assert!(said(&fake).is_empty());
+        assert_eq!(crate::tui::clipboard::get().unwrap().as_deref(), Some("reanudarlo"));
+        let mut removed = script.clone();
+        removed.push_back(quote());
+        let cleared = selection_script(removed, seed().2, w, h);
+        assert!(!cleared.backend().buffer().content().iter().any(|c| c.symbol() == "«"));
+
+        let (fake, _, panel) = seed();
+        fake.release.send(Ok(())).unwrap();
+        script.extend(typed("¿Qué significa?"));
+        script.push_back(press(KeyCode::Enter));
+        let sent = selection_script(script, panel, w, h);
+        assert_eq!(said(&fake), ["> reanudarlo\n\n¿Qué significa?"]);
+        find(&sent, "> reanudarlo");
+    }
+}
+
+#[test]
+fn quote_selection_cannot_answer_a_pending_confirmation() {
+    let (fake, tx, mut panel) = fixture(vec![turn("aether", "sí")], false);
+    ask(&fake, &tx, &[], crate::collector::now_ms() + 60_000);
+    panel.poll();
+    assert_eq!(panel.question_keys(), Question::Plain);
+    assert_eq!(panel.submit_quoted("> sí\n\nsí", vec![], None), Submit::Unavailable);
+    assert!(said(&fake).is_empty());
+    assert_eq!(panel.question_keys(), Question::Plain);
+    assert_eq!(panel.queue_len(), 0);
+}
+
+#[test]
 fn a_drag_over_a_message_in_input_focus_copies_exactly_that_message() {
     let words = "respuesta para copiar";
     let seeded = || fixture(vec![turn("aether", words)], false).2;
@@ -2913,6 +3010,82 @@ fn a_query_with_no_match_says_zero_and_steps_nowhere() {
     assert_eq!(panel.scroll_offset(), 0, "the view did not move");
     panel.set_find(Some(""));
     assert_eq!(panel.find_status(), Some((0, 0)), "an empty query matches nothing");
+}
+
+#[test]
+fn layered_answers_keep_the_conclusion_and_reveal_search_hits_without_losing_state() {
+    let text = "Listo.\n## Qué hizo\nregistró orquídeas\n## Qué falta\nrevisar el jardín";
+    for width in [16, 76] {
+        let (_, _, mut panel) = fixture(vec![turn("aether", text), turn("aether", text)], false);
+        panel.set_view(width, 20);
+        let shown = |p: &Panel| p.rendered_rows().iter().map(ToString::to_string).collect::<Vec<_>>().join("\n");
+        let closed = shown(&panel);
+        assert_eq!(closed.matches("Listo.").count(), 2);
+        assert_eq!(closed.matches("▸").count(), 4);
+        assert!(!closed.contains("registró") && !closed.contains("jardín"));
+        assert_eq!(panel.log().replies(), [text, text]);
+        panel.detail_key(false);
+        assert_eq!(shown(&panel).matches("registró").count(), 1);
+        panel.detail_key(true);
+        panel.detail_key(false);
+        assert_eq!(shown(&panel).matches("jardín").count(), 1);
+        panel.detail_key(false);
+        panel.set_find(Some("jardín"));
+        assert_eq!(panel.find_status(), Some((2, 2)));
+        assert_eq!(shown(&panel).matches("jardín").count(), 2);
+        panel.set_find(None);
+        assert!(!shown(&panel).contains("jardín"));
+        let row = panel.rendered_rows().iter().position(|l| l.to_string().contains('▾')).unwrap();
+        assert!(panel.click_detail(row));
+        assert_eq!(shown(&panel), closed);
+        assert!(!panel.click_detail(0));
+    }
+}
+
+#[test]
+fn layered_answers_keep_a_reading_position_when_a_long_draft_finishes() {
+    let text = "Ya está.\n## Acciones\nuno\ndos\ntres\ncuatro\n## Pasos\ncinco\nseis";
+    let (_, tx, mut panel) = fixture(Vec::new(), false);
+    panel.set_view(36, 4);
+    tx.send(AetherEvent::SayDelta { text: text.into() }).unwrap();
+    assert!(panel.poll());
+    panel.scroll_by(3);
+    let top = panel.transcript_top();
+    tx.send(AetherEvent::Say { text: text.into(), is_final: true }).unwrap();
+    assert!(panel.poll());
+    assert_eq!(panel.transcript_top(), top);
+    assert!(panel.rendered_rows().iter().any(|l| l.to_string().contains("cuatro")));
+}
+
+#[test]
+fn layered_answers_plain_language_failure_details_remain_visible() {
+    let text = "La tarea no pudo completarse.\n## Detalles\nNo se pudo abrir el archivo solicitado.\n## Siguiente paso\nInténtalo de nuevo más tarde.";
+    let panel = fixture(vec![turn("aether", text)], false).2;
+    panel.set_view(100, 30);
+    let shown = panel.rendered_rows().iter().map(ToString::to_string).collect::<Vec<_>>().join("\n");
+    assert!(shown.contains("No se pudo abrir el archivo solicitado."), "error hidden: {shown}");
+}
+
+#[test]
+fn layered_answers_attention_notice_remains_visible() {
+    let text = "La operación está preparada.\n## Detalles\nATENCIÓN: esto elimina todos los archivos locales.\n## Siguiente paso\nLee las instrucciones antes de continuar.";
+    let panel = fixture(vec![turn("aether", text)], false).2;
+    panel.set_view(100, 30);
+    let shown = panel.rendered_rows().iter().map(ToString::to_string).collect::<Vec<_>>().join("\n");
+    assert!(shown.contains("ATENCIÓN: esto elimina todos los archivos locales."), "notice hidden: {shown}");
+}
+
+#[test]
+fn layered_answers_leave_urgent_sections_code_and_short_messages_readable() {
+    for text in ["Texto breve", "Listo.\n## Nota\nbreve", "## Conclusión\nprimera línea",
+        "Texto\n```md\n## No es título\nejemplo\n```",
+        "Listo.\n## Error\nsin conexión\n## Peligro\nborra datos\n## Confirmación\nEscribe sí\n## Paso\n¿Continuamos?"] {
+        let panel = fixture(vec![turn("aether", text)], false).2;
+        panel.set_view(70, 20);
+        let rows = panel.rendered_rows();
+        assert!(!rows.iter().any(|line| line.to_string().contains('▸')), "{text}");
+        assert!(rows.iter().any(|line| line.to_string().contains(text.lines().filter(|s| *s != "```").last().unwrap())), "{text}");
+    }
 }
 
 #[test]

@@ -1,0 +1,63 @@
+use super::super::details::Title;
+use super::Panel;
+
+impl Panel {
+    /// An underline belongs to the frame, never to the rows owned by a selection.
+    pub(in crate::tui::chat) fn focused_detail(&self) -> Option<usize> {
+        let id = self.log.details.focus?;
+        self.rendered.borrow().as_ref()?.2.titles.iter().find(|t| t.id == id).map(|t| t.up)
+    }
+
+    /// Alt+S walks titles in reading order; Alt+O also works without first selecting one.
+    pub(in crate::tui) fn detail_key(&mut self, advance: bool) {
+        if self.find.is_some() { return; }
+        self.rendered_rows();
+        let below = self.scroll.get();
+        let above = below + self.view.get().1;
+        let title = {
+            let cache = self.rendered.borrow();
+            let Some((_, _, noted)) = cache.as_ref() else { return };
+            let titles = &noted.titles;
+            let visible = |t: &Title| (below..above).contains(&t.up);
+            let focused = titles.iter().position(|t| Some(t.id) == self.log.details.focus && visible(t));
+            match focused {
+                Some(i) if advance => titles.get(i.wrapping_sub(1)).or_else(|| titles.last()),
+                Some(i) => titles.get(i),
+                None => titles.iter().rev().find(|t| visible(t)).or_else(|| titles.iter().rev().find(|t| t.up < above)).or_else(|| titles.first()),
+            }.copied()
+        };
+        if let Some(title) = title { self.select_detail(title, !advance); }
+    }
+
+    /// The same logical row used by selection, even after wrapping or scrolling.
+    pub(in crate::tui) fn click_detail(&mut self, row: usize) -> bool {
+        if self.find.is_some() { return false; }
+        let Some(up) = self.rendered_rows().len().checked_sub(row + 1) else { return false };
+        let title = self.rendered.borrow().as_ref().and_then(|(_, _, noted)| {
+            noted.titles.iter().find(|t| up <= t.up && t.up - up < t.height).copied()
+        });
+        if let Some(title) = title { self.select_detail(title, true); }
+        title.is_some()
+    }
+
+    fn select_detail(&mut self, title: Title, toggle: bool) {
+        let before = self.rendered_rows().len();
+        let row = before - 1 - title.up;
+        let top = self.transcript_top();
+        let height = self.view.get().1.max(1);
+        self.log.details.focus = Some(title.id);
+        if toggle {
+            let (reply, source) = title.id;
+            let toggles = &mut self.log.details.replies[reply].toggles;
+            if !toggles.remove(&source) { toggles.insert(source); }
+            self.rendered.take();
+        }
+        // Everything above the title is unchanged. Keep it in place, unless it
+        // would be off screen or there would be no room for its first detail.
+        let wanted = if row < top || row >= top + height { row }
+            else if toggle { top.max((row + title.height + 1).saturating_sub(height).min(row)) }
+            else { top };
+        let next = self.rendered_rows().len().saturating_sub(wanted + height);
+        self.scroll_by(next as isize - self.scroll.get() as isize);
+    }
+}

@@ -1943,6 +1943,11 @@ fn every_word_of_the_chat_is_readable_in_the_three_themes_and_no_mark_has_an_emo
         }
     };
     check("the conversation", &rows(&log, 100, usize::MAX));
+    let mut layers = Log::default();
+    layers.apply(&say("Listo.\n## Qué hizo\nGuardó la lista\n## Qué falta\nRevisar la lista", true));
+    check("folded sections", &rows(&layers, 18, usize::MAX));
+    layers.details.replies.back_mut().unwrap().keep_reading = true;
+    check("expanded sections", &rows(&layers, 18, usize::MAX));
     for danger in [&[][..], &["borra archivos"]] {
         let mut log = Log::default();
         log.apply(&card_with_parts(danger, ""));

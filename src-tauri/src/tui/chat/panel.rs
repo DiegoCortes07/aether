@@ -86,6 +86,7 @@ mod conversation;
 mod direct;
 mod export;
 mod find;
+mod details;
 mod mcp;
 mod pipelines;
 mod prompt;
@@ -1933,6 +1934,22 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             Scroll::PageDown => self.scroll_by(-page),
             Scroll::LineUp => self.scroll_by(LINE_STEP as isize),
             Scroll::LineDown => self.scroll_by(-(LINE_STEP as isize)),
+            Scroll::PreviousQuestion | Scroll::NextQuestion => {
+                self.rendered_rows();
+                let now = self.scroll.get();
+                let top = now + self.view.get().1.saturating_sub(1);
+                let target = self.rendered.borrow().as_ref().and_then(|(_, _, noted)| {
+                    let mut starts = noted.questions.iter().copied();
+                    if key == Scroll::PreviousQuestion {
+                        starts.find(|&up| up > top)
+                    } else {
+                        starts.rfind(|&up| up < top)
+                    }
+                });
+                if let Some(up) = target {
+                    self.scroll_by(up as isize - top as isize);
+                }
+            }
             Scroll::Top => self.scroll_by(isize::MAX),
             Scroll::Bottom => self.scroll_by(isize::MIN),
         }
@@ -1953,6 +1970,30 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::tui) fn submit_input(&mut self, text: &str, session: Option<&str>) -> Submit {
         self.submit_input_with_images(text, Vec::new(), session)
+    }
+
+    /// Do not quote the radar, a card, or a selection spanning multiple turns.
+    pub(in crate::tui) fn selected_answer(&self, selection: &mut crate::tui::selection::Selection) -> Option<String> {
+        let rows = self.rendered_rows();
+        let count = rows.len();
+        selection.refresh(rows);
+        let (first, last) = selection.transcript_range()?;
+        let cache = self.rendered.borrow();
+        let inside = cache.as_ref()?.2.answers.iter().any(|block| {
+            let start = count.saturating_sub(block.up + 1);
+            first >= start && last < start + block.rows
+        });
+        if !inside { return None; }
+        selection.transcript_text(4 * (crate::tui::keys::QUOTE_LIMIT + 1))
+    }
+
+    /// Check again on Enter: a question may have arrived after the selection.
+    pub(in crate::tui) fn submit_quoted(&mut self, text: &str, images: Vec<String>, session: Option<&str>) -> Submit {
+        if self.question_waits() || self.autonomy_pending.is_some() {
+            self.note = Some("Hay una confirmación pendiente. Alt+C quita la cita antes de responder.".to_owned());
+            return Submit::Unavailable;
+        }
+        self.submit_input_with_images(text, images, session)
     }
 
     /// `submit_input` of a message with images (aether-documents-and-images S4): `images` are the paths of its `[Imagen #N]`
@@ -2542,7 +2583,16 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                             if matches!(event, AetherEvent::Confirm { .. } | AetherEvent::Say { is_final: true, .. } | AetherEvent::Cleared) {
                                 self.tool_started = None;
                             }
+                            // Do not collapse text someone is already reading in a long live draft.
+                            let reading = matches!(event, AetherEvent::Say { is_final: true, .. })
+                                && self.log.draft.is_some()
+                                && (self.selection_held.get() || self.scroll.get() > 0 ||
+                                    self.rendered.get_mut().as_ref().is_some_and(|(_, _, noted)| noted.draft_rows > self.view.get().1));
+                            let replies = self.log.details.replies.len();
                             let applied = self.log.apply(&event);
+                            if reading && self.log.details.replies.len() > replies {
+                                if let Some(last) = self.log.details.replies.back_mut() { last.keep_reading = true; }
+                            }
                             #[cfg(test)]
                             if applied && matches!(&event, AetherEvent::SayDelta { .. }) {
                                 super::super::perf::layout_stream_delta();

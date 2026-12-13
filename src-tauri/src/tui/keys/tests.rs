@@ -313,10 +313,11 @@ fn repeat_types_and_edits_in_input_but_enter_and_esc_do_not_repeat() {
 }
 
 #[test]
-fn alt_and_ctrl_combos_do_nothing_in_navigation() {
+fn alt_and_ctrl_combos_do_nothing_in_navigation_except_the_question_jump() {
     for mods in [M::ALT, M::CONTROL, M::ALT | M::SHIFT] {
         for c in ['q', 'j', 'm', 'i', ':'] {
-            assert_eq!(State::default().handle(ev(K::Char(c), mods, Kind::Press)), Action::None, "{c} {mods:?}");
+            let expected = if (c, mods) == ('j', M::ALT) { Action::ChatScroll(Scroll::NextQuestion) } else { Action::None };
+            assert_eq!(State::default().handle(ev(K::Char(c), mods, Kind::Press)), expected, "{c} {mods:?}");
         }
     }
 }
@@ -640,6 +641,33 @@ fn kev(code: K, mods: M) -> KeyEvent {
 }
 
 #[test]
+fn quote_selection_is_bounded_and_empty_enter_does_not_send_it() {
+    let mut s = State::default();
+    s.handle(ch('i'));
+    s.set_quote(&format!("\x1b[31mtexto\n/clear\n{}", "界".repeat(1000)));
+    assert_eq!(s.handle(key(K::Enter)), Action::None);
+    assert!(!s.quote.as_ref().unwrap().contains('\x1b'));
+    assert!(s.quote.as_ref().unwrap().chars().count() <= 512);
+    s.handle(ch('a'));
+    let Action::SubmitQuoted(text) = s.handle(key(K::Enter)) else { panic!("expected a quoted message") };
+    assert!(text.starts_with("> texto\n> /clear\n> ") && text.ends_with("\n\na"));
+    s.restore_submitted(&text);
+    assert_eq!(s.text(), "a");
+    assert!(s.quote.is_some());
+}
+
+#[test]
+fn layered_answers_use_only_plain_alt_in_the_composer() {
+    let mut s = State::default();
+    s.handle(ch('i'));
+    s.handle(ch('a'));
+    assert_eq!(s.handle(kev(K::Char('s'), M::ALT)), Action::NextDetail);
+    assert_eq!(s.handle(kev(K::Char('o'), M::ALT)), Action::ToggleDetail);
+    assert_eq!(s.handle(kev(K::Char('o'), M::CONTROL)), Action::ToggleToolDetail);
+    assert_eq!(s.text(), "a");
+}
+
+#[test]
 fn page_keys_and_ctrl_arrows_scroll_the_chat_in_both_focuses_and_never_type() {
     for focus_input in [false, true] {
         let mut s = State::default();
@@ -657,6 +685,8 @@ fn page_keys_and_ctrl_arrows_scroll_the_chat_in_both_focuses_and_never_type() {
             (kev(K::Down, M::CONTROL), Scroll::LineDown),
             (kev(K::Home, M::CONTROL), Scroll::Top),
             (kev(K::End, M::CONTROL), Scroll::Bottom),
+            (kev(K::Char('k'), M::ALT), Scroll::PreviousQuestion),
+            (kev(K::Char('j'), M::ALT), Scroll::NextQuestion),
         ] {
             assert_eq!(s.handle(k), Action::ChatScroll(scroll), "input focus: {focus_input}, {k:?}");
         }
