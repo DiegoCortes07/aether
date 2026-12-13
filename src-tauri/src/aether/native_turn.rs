@@ -212,6 +212,7 @@ impl Drop for NotifyOnDrop<'_> {
 /// with the same helpers: pages already read, git calls that failed, sessions no store has, and the skips in a row.
 #[derive(Default)]
 struct Guardrails {
+    plan: backlog::NativePlan,
     reads: read_progress::ReadProgress,
     failed_git: failed_git::FailedGit,
     missing_sessions: missing_sessions::MissingSessions,
@@ -244,6 +245,7 @@ impl Guardrails {
 
     /// What a dispatched call returned, remembered the way the envelope loop remembers it.
     fn record(&mut self, call: &Call, text: &str) {
+        if !text.starts_with("refused: ") { self.plan.attend(call); }
         self.reads.record(call, text);
         self.failed_git.record(call, text);
         self.missing_sessions.record(call, text);
@@ -402,7 +404,10 @@ impl TurnTools {
         }
         let text = format!("Pasos registrados ({}).", tasks.len());
         // A failed-check continuation never changes the queue (the envelope loop's own rule).
-        if self.delegation_only.is_none() { self.aether.publish_tasks(tasks); }
+        if self.delegation_only.is_none() {
+            self.guards.lock().unwrap_or_else(|e| e.into_inner()).plan.replace(&tasks);
+            self.aether.publish_tasks(tasks);
+        }
         (text, false)
     }
 }
@@ -501,7 +506,7 @@ impl Aether {
             asked: Mutex::new(None),
             calls: AtomicUsize::new(0),
             listed: AtomicBool::new(false),
-            guards: Mutex::new(Guardrails::default()),
+            guards: Mutex::new(Guardrails { plan: backlog::NativePlan::new(input.user), ..Default::default() }),
             call_budget: calls_budget(input.engine),
         });
         let bridge_stop = Arc::new(AtomicBool::new(false));
@@ -584,7 +589,12 @@ impl Aether {
             if input.delegation_only.is_some() { return Ok(asked.question); }
             // What the model called after the question, and what the turn left, wait behind it instead of being dropped
             // (the research card keeps nothing behind it, as in the envelope loop).
-            if !asked.intent { self.keep_backlog(backlog::Backlog::after_ask(input.user, input.profile, &asked.call, &asked.later, &[], &[]).map(|b| b.with_original(original).from_native_turn())); }
+            if !asked.intent {
+                let plan = std::mem::take(&mut host.guards.lock().unwrap_or_else(|e| e.into_inner()).plan);
+                let remaining = plan.after_ask(&asked.call, &asked.later);
+                self.keep_backlog(backlog::Backlog::after_ask(input.user, input.profile, &asked.call, &asked.later, &[], &remaining)
+                    .map(|b| b.with_original(original).from_native_turn()));
+            }
             return Ok(self.finish_turn(&asked.question, input.save_transcript));
         }
         let ran_out = timed_out.load(Ordering::SeqCst) || matches!(&result, Err(e) if e.code == "timeout");

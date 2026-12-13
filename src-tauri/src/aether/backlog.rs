@@ -21,14 +21,10 @@ const LEFT_CHARS: usize = 700;
 const MAX_STEPS_QUEUED: usize = 8;
 const TASK_CHARS: usize = 160;
 
-/// Only explicit sequence markers divide a request; numbers elsewhere (such as «crea 2 agentes») do not.
-pub(super) fn split_chained_request(request: &str) -> Vec<String> {
-    fn clause(text: &str) -> &str {
-        text.trim_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ':' | '.'))
-    }
-    // Sequence words inside quoted instructions or code are content of the enclosing step.
+/// Sequence words inside quoted instructions or code are content of the enclosing step.
+fn request_words(request: &str) -> Vec<(usize, &str, bool)> {
     let mut quote = None;
-    let words: Vec<_> = request.split_whitespace().map(|word| {
+    request.split_whitespace().map(|word| {
         let outside = quote.is_none();
         for c in word.chars() {
             if quote == Some(c) { quote = None; }
@@ -37,7 +33,15 @@ pub(super) fn split_chained_request(request: &str) -> Vec<String> {
             }
         }
         (word.as_ptr() as usize - request.as_ptr() as usize, word, outside)
-    }).collect();
+    }).collect()
+}
+
+/// Only explicit sequence markers divide a request; numbers elsewhere (such as «crea 2 agentes») do not.
+pub(super) fn split_chained_request(request: &str) -> Vec<String> {
+    fn clause(text: &str) -> &str {
+        text.trim_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ':' | '.'))
+    }
+    let words = request_words(request);
     let mut numbered = Vec::new();
     let mut expected = 1;
     for &(start, word, outside) in &words {
@@ -122,6 +126,63 @@ pub(super) fn clean_steps(items: impl IntoIterator<Item = String>) -> Vec<String
 }
 
 fn step_label(item: &str) -> String { clean(item, TASK_CHARS).trim().to_owned() }
+
+/// A request for prose is not an action slot. In particular a queued tool cannot
+/// satisfy it, and answering it must not let the model repeat the approved call.
+fn reply_step(step: &str) -> bool {
+    let first = step.split_whitespace().next().unwrap_or_default().to_lowercase();
+    first.starts_with('¿') || matches!(first.as_str(),
+        "dame" | "dime" | "cuéntame" | "cuentame" | "explícame" | "explicame" | "explica" | "explicar"
+        | "propón" | "propon" | "proponer" | "sugiere" | "sugerir" | "recomiéndame" | "recomiendame"
+        | "responde" | "responder" | "resume" | "resumir" | "resúmeme" | "resumeme"
+        | "explain" | "suggest" | "recommend" | "summarize" | "answer" | "tell" | "give")
+}
+
+/// Recover an independent question or request for text, not every conjunction
+/// («revisa el menú y la barra»). Never use this heuristic to infer permission
+/// for a second action or to count launches in an explicit chain.
+fn requested_reply(request: &str) -> Option<String> {
+    let mut boundary = false;
+    for (offset, word, outside) in request_words(request) {
+        if outside && boundary && reply_step(word) {
+            return Some(step_label(&request[offset..]));
+        }
+        boundary = word.ends_with([',', ';', '.', '!', '?'])
+            || (outside && matches!(word.to_lowercase().as_str(), "y" | "and" | "también" | "tambien" | "además" | "ademas" | "also"));
+    }
+    None
+}
+
+/// Native calls are sequential. A proposal replaces the plan, and only an
+/// attended step (not a helper read or refusal) advances it.
+#[derive(Default)]
+pub(super) struct NativePlan(VecDeque<String>);
+
+impl NativePlan {
+    pub(super) fn new(request: &str) -> Self {
+        let steps = split_chained_request(request);
+        if steps.len() > 1 { Self(clean_steps(steps).into()) } else { Self::default() }
+    }
+
+    pub(super) fn replace(&mut self, steps: &[String]) {
+        self.0 = steps.iter().cloned().collect();
+    }
+
+    pub(super) fn attend(&mut self, call: &Call) {
+        if self.0.front().is_some_and(|step| !reply_step(step)
+            && (!READ_ONLY_TOOLS.contains(&call.tool.as_str()) || is_read_clause(step))) {
+            self.0.pop_front();
+        }
+    }
+
+    pub(super) fn after_ask(mut self, asking: &Call, later: &[Call]) -> Vec<String> {
+        self.attend(asking);
+        for call in later.iter().filter(|c| !READ_ONLY_TOOLS.contains(&c.tool.as_str())) {
+            self.attend(call);
+        }
+        self.0.into()
+    }
+}
 
 /// Leading inspection verbs identify read-only clauses so helper reads do not consume action steps.
 pub(super) fn is_read_clause(clause: &str) -> bool {
@@ -286,8 +347,11 @@ impl Backlog {
         let overflow: Vec<Call> = actions.collect();
         let refused = unrun.iter().filter(|(_, why)| !why.starts_with("Bloqueado por seguridad")).cloned().collect();
         let total = calls.len() + 1;
-        let steps = clean_steps(remaining_steps.iter().cloned()).into();
+        let mut steps: VecDeque<_> = clean_steps(remaining_steps.iter().cloned()).into();
         let missing_agent = MissingAgent::after_ask(request, asking);
+        if missing_agent.is_none() && steps.is_empty() {
+            steps.extend(requested_reply(request));
+        }
         let pair_waiting = missing_agent.as_ref().map(|_| true);
         let mut backlog = Self { question: String::new(), request: request.to_owned(), original: None, profile: profile.map(str::to_owned), calls, overflow, steps, missing_agent, pair_waiting, refused, attended: 1, total, transport: "envelope" };
         backlog.asked(&asking.tool);
@@ -639,7 +703,17 @@ impl Aether {
         if let Some(agent) = missing { seeds.push(agent.seed()); }
         let pair = missing.map(PairContinuation::Recover)
             .or_else(|| backlog.pair_waiting.map(|_| PairContinuation::NoMoreLaunches));
-        match self.think_with_origin(&backlog.request, user_limit, history, session_id, engine, backlog.profile.as_deref(), seeds, backlog.overflow.iter().take(MAX_QUEUED).map(call_label).chain(backlog.steps.iter().cloned()).collect(), CONTINUE_STEPS, false, None, None, backlog.original.as_deref(), pair) {
+        let mut remaining: Vec<_> = backlog.overflow.iter().take(MAX_QUEUED).map(call_label).chain(backlog.steps).collect();
+        // The last envelope step never dispatches calls. Move prose into the
+        // prompt, not the action counter: the final answer itself completes it.
+        let answer_only = !remaining.is_empty() && remaining.iter().all(|s| reply_step(s))
+            && backlog.overflow.is_empty() && (!ran || backlog.refused.is_empty()) && missing.is_none();
+        let limit = if answer_only {
+            seeds.push(format!("[AETHER] Answer only the remaining request(s) in text: {}. Do not repeat any action or call tools.\n", remaining.join("; ")));
+            remaining.clear();
+            1
+        } else { CONTINUE_STEPS };
+        match self.think_with_origin(&backlog.request, user_limit, history, session_id, engine, backlog.profile.as_deref(), seeds, remaining, limit, false, None, None, backlog.original.as_deref(), pair) {
             Ok(continued) if !continued.is_empty() => format!("{reply}\n\n{continued}"),
             _ => {
                 self.publish_tasks(Vec::new());
