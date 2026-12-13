@@ -65,7 +65,15 @@ impl ChatBinding {
         // ACP can reject session/load before the prompt; AGY may then use this
         // same request to start fresh, so keep the bounded handoff available.
         if !self.caught_up || self.provider == "agy" { return history; }
-        &history[..usize::from(history.first().is_some_and(|(role, _)| role == "memory"))]
+        Self::memory_only(history)
+    }
+
+    pub(super) fn after_replay<'a>(&self, history: &'a [(String, String)]) -> Option<&'a [(String, String)]> {
+        (self.caught_up && self.provider == "agy").then(|| Self::memory_only(history))
+    }
+
+    fn memory_only(history: &[(String, String)]) -> &[(String, String)] {
+        &history[..history.iter().take_while(|(role, _)| matches!(role.as_str(), "recall" | "memory")).count()]
     }
 
     pub(super) fn completed(&self) {

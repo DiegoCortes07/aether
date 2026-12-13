@@ -10,7 +10,7 @@
 use crate::aether::mcp_rpc::SERVER_NAME;
 use crate::aether::native_turn::{NativeAnswer, NativeRequest, NativeRunner, NativeSession};
 use crate::assistant::{valid_model, AssistantError};
-use crate::assistant_claude::{parse_usage, provider_error, SCRUBBED_ENV, TOOL_USE};
+use crate::assistant_claude::{parse_usage, provider_error, TOOL_USE};
 use crate::opencode_process::{Failure, PersistentChild, MAX_INPUT};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -327,7 +327,7 @@ impl ClaudeNativeRunner {
         cmd.arg("--mcp-config").arg(config).args(["--model", model]);
         if let Some(effort) = effort { cmd.args(["--effort", effort]); }
         cmd.arg("--system-prompt-file").arg(system).current_dir(&self.workspace);
-        for var in SCRUBBED_ENV { cmd.env_remove(var); }
+        crate::assistant_claude::isolate_chat(&mut cmd);
         cmd
     }
 

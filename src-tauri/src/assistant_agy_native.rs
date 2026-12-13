@@ -340,6 +340,7 @@ struct AcpSession {
     child: PersistentChild,
     next_id: u64,
     loading_history: bool,
+    replayed_answer: bool,
     /// Allowed permission requests that carried no `toolCallId`, counted against the same budget.
     anonymous_permissions: usize,
 }
@@ -364,7 +365,7 @@ impl AcpSession {
             Failure::Unsupported => AssistantError::new("unsupported", "AGY necesita compatibilidad con objetos de trabajo de Windows"),
             _ => AssistantError::new("provider", "No se pudo iniciar AGY en modo nativo"),
         })?;
-        Ok(Self { child, next_id: 1, anonymous_permissions: 0, loading_history: false })
+        Ok(Self { child, next_id: 1, anonymous_permissions: 0, loading_history: false, replayed_answer: false })
     }
 
     fn send(&mut self, method: &str, params: Value) -> Result<u64, AssistantError> {
@@ -473,8 +474,14 @@ impl AcpSession {
             if v["method"].as_str() == Some("session/update") {
                 // session/load replays historical notifications, not new actions. Never
                 // authorize a request during that replay or consume the new turn's budget.
-                if self.loading_history { continue; }
                 let update = &v["params"]["update"];
+                if self.loading_history {
+                    // Evidence of history only. Never forward a past reply or execute a past call.
+                    self.replayed_answer |= session_id.is_some() && v["params"]["sessionId"].as_str() == session_id
+                        && update["sessionUpdate"] == "agent_message_chunk" && update["content"]["type"] == "text"
+                        && update["content"]["text"].as_str().is_some_and(|s| !s.trim().is_empty());
+                    continue;
+                }
                 match update["sessionUpdate"].as_str() {
                     Some(kind @ ("tool_call" | "tool_call_update")) => {
                         if let Err(err) = check_tool_update(kind, update, seen_calls, max_calls) {
@@ -561,6 +568,7 @@ impl AgyNativeRunner {
             } else {
                 None
             };
+            let recovered = loaded.is_some() && session.replayed_answer;
             let sid = if let Some(sid) = loaded {
                 sid
             } else {
@@ -583,7 +591,8 @@ impl AgyNativeRunner {
                 return Err(unknown_model(err, model).unwrap_or_else(|| provider_error(err["message"].as_str().unwrap_or(""))));
             }
 
-            let combined = format!("{}\n{}\n\n{}", req.system, AGY_MCP_NOTE, req.prompt);
+            let short = resumable.filter(|_| recovered).and_then(|s| s.after_replay.lock().unwrap().take());
+            let combined = format!("{}\n{}\n\n{}", req.system, AGY_MCP_NOTE, short.as_deref().unwrap_or(req.prompt));
             // ACP image blocks only for an agent that says it takes them (aether-documents-and-images S4); otherwise its
             // model reads that it cannot see the images.
             let blocks = if req.images.is_empty() { vec![json!({"type": "text", "text": combined})] }
@@ -852,6 +861,7 @@ rl.on("line", (line) => {
   } else if (m === "session/set_model") out({ jsonrpc: "2.0", id: i, result: {} });
   else if (m === "session/prompt") {
     if (msg.params.sessionId !== "saved-session-1") process.exit(4);
+    if (!msg.params.prompt[0].text.includes("AFTER-REPLAY") || msg.params.prompt[0].text.includes("USER")) process.exit(5);
     out({ jsonrpc: "2.0", method: "session/update", params: { sessionId: msg.params.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "resumed" } } } });
     out({ jsonrpc: "2.0", id: i, result: { stopReason: "end_turn" } });
   } else if (m === "session/close") { out({ jsonrpc: "2.0", id: i, result: {} }); process.exit(0); }
@@ -863,6 +873,7 @@ rl.on("line", (line) => {
             max_turns: 5, wall_clock: Duration::from_secs(10), model: Some("gemini-4-hydrogen-medium"), effort: None, images: &[],
         };
         let saved = NativeSession::new(Some("saved-session-1".into()));
+        *saved.after_replay.lock().unwrap() = Some("AFTER-REPLAY".into());
         let answer = runner.run_chat(&req, &AtomicBool::new(false), &|_| {}, &saved).unwrap();
         assert_eq!(answer.text, "resumed");
         assert_eq!(saved.observed().as_deref(), Some("saved-session-1"));
@@ -896,6 +907,7 @@ rl.on("line", (line) => {
             max_turns: 5, wall_clock: Duration::from_secs(10), model: Some("gemini-4-hydrogen-medium"), effort: None, images: &[],
         };
         let saved = NativeSession::new(Some("saved-session-1".into()));
+        *saved.after_replay.lock().unwrap() = Some("AFTER-REPLAY".into());
         let answer = runner.run_chat(&req, &AtomicBool::new(false), &|_| {}, &saved).unwrap();
         assert_eq!(answer.text, "fresh");
         assert_eq!(saved.observed(), None, "a different fresh id cannot replace the rejected saved id");

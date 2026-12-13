@@ -23,6 +23,7 @@ pub(crate) const NO_EXECUTABLE: &str = "No se encontró el ejecutable de OpenCod
 
 const CONFIG: &str = r#"{
   "$schema": "https://opencode.ai/config.json",
+  "compaction": { "auto": true },
   "permissions": [{ "action": "*", "resource": "*", "effect": "deny" }],
   "agents": {
     "radar-summarizer": {
@@ -212,6 +213,7 @@ mod tests {
     #[test]
     fn the_declared_agent_is_v2_shaped_and_denies_every_action_on_every_resource() {
         let cfg: Value = serde_json::from_str(CONFIG).unwrap();
+        assert_eq!(cfg["compaction"]["auto"], true);
         let deny = serde_json::json!([{"action":"*","resource":"*","effect":"deny"}]);
         assert_eq!(cfg["permissions"], deny);
         assert_eq!(cfg["agents"][AGENT_NAME]["permissions"], deny);

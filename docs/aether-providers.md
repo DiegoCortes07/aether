@@ -5,6 +5,19 @@ engine `openai`) answer AETHER's turns through the user's own installed CLIs and
 starts a login and never calls an API of its own for them. `auto` chooses DeepSeek when configured, otherwise AGY when its CLI is
 installed, otherwise the ready one of Claude then OpenAI (see rule 7).
 
+## Conversation continuity by provider
+
+Resuming a chat reuses one provider session. It does **not** grant access to a provider's other chats, nor does it prove that the provider retained the exact words after compaction. AETHER sends its local summary, pins and requested original even on consecutive native turns. A gap or model change gets a bounded local handoff. The provider session ID must come from the transport and match the chat scope. A failed run is not retried automatically: the next turn can rebuild from local history without replaying actions.
+
+| CLI inspected | Resume and recall | Context compaction and limits |
+| --- | --- | --- |
+| Claude Code 2.1.346 | Explicit UUID only. Project [auto memory](https://code.claude.com/docs/en/memory) spans chats, so the child disables it. [Message lookup](https://code.claude.com/docs/en/agent-sdk/sessions) uses the Agent SDK, not the restricted print transport. | Leave [automatic compaction](https://code.claude.com/docs/en/context-window) to the CLI and its settings. No slash-command injection. |
+| Codex 0.177.3 | `exec resume` with the bound UUID. Child configuration disables [cross-thread memories](https://developers.openai.com/codex/memories/). Paged retrieval and explicit compaction belong to the [App Server](https://developers.openai.com/codex/app-server/), not this transport. | Preserve [model-specific automatic thresholds](https://developers.openai.com/codex/config-reference/); no additional server or access to the user's session files. |
+| Antigravity CLI 1.5.30 | Use [ACP](https://antigravity.google/docs/ide/extensions/acp/) load only when advertised. For a consecutive turn, omit duplicate history only after successful load and matching answer replay. Historical text and tools are never treated as live responses or calls. A rejected load gets the local handoff before the first prompt. | [Automatic checkpointing](https://antigravity.google/docs/commands/compact/) belongs to AGY. Do not invoke interactive commands or confuse these checkpoints with database maintenance. |
+| OpenCode 2.5.1 | Standalone `run --session` can create a missing ID, so keep the local handoff. [Session export](https://opencode.ai/docs/cli/commands/) is a transcript/file export, not an isolated message query; do not import it into another prompt. | Enable [automatic session compaction](https://opencode.ai/docs/compaction/) in AETHER's private v2 configuration. Actual timing depends on model limits. Tool permissions remain denied. |
+
+**Evidence and limits.** Versions and CLI help were checked locally. Tests use synthetic transports and captured prompts, not live accounts. No real provider compaction threshold, provider-side retention, or answer quality was verified. Direct API turns use only in-process conversational memory. They do not create a saved CLI binding. See [local recall and manual compaction](aether-tui-commands.md#the-conversation-commands).
+
 ## Direct APIs (opt-in)
 
 Save your API key in Windows Credential Manager (via `/key anthropic` or `/key openai` — the same secure OS store DeepSeek uses), or set `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` in AETHER's process environment as a fallback. DeepSeek reads `DEEPSEEK_API_KEY` the same way when its store has no key; the value is never written anywhere. Select the API engine with `/provider <id>` in the TUI; `m` opens the model picker. API calls are billed to the key, not your CLI session. Having a key never changes the selected engine or `auto`.
@@ -58,6 +71,10 @@ Then: raise the `ROWS` length; update the pins that list engine ids (`registry/t
 
 ## CLI contract
 
+### Local conversation memory
+
+Continuous memory is maintained locally with no model call or additional dependency. Before extracting excerpts or semantic candidates, AETHER redacts the complete turn. When a turn contains a numbered list item or a short English/Spanish goal, decision, agreement, constraint, or next-step cue, the bounded summary can retain up to eight verbatim candidates per turn (190 characters each) alongside the opening exchange and recent excerpts. Candidate scanning is capped at the first 16,000 characters; the complete stored summary remains capped at 2,400 characters and 12 lines. This is conservative keyword-based extraction, not a general-purpose summarizer: paraphrases without recognized cues may fall back to ordinary excerpts, and a very large turn may have important content beyond the scan limit.
+
 **Credential boundary.** Claude Code, Codex, AGY and OpenCode inference children do not inherit `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`, regardless of how the provider was selected. A CLI that relies on one of these environment variables for authentication may stop working. AETHER's direct API engines still read their keys from the parent process. Existing provider-specific scrubs are unchanged; all other variables continue to be inherited.
 
 **Terminal hosts require the updated binary.** The updated launcher also removes both keys from the detached host environment, and the updated host removes them again before each PTY child starts. Already-running older hosts are not upgraded in place: reopening Radar may reconnect to one, and it may still pass inherited keys to new terminals. Let active sessions finish, close connected clients, allow the old host to exit when idle, then launch from the updated binary. The current handshake does not enforce this host-build change; do not assume reopening the window applies it. These tests validate environment construction, not a live ConPTY session or an upgrade of running hosts.
@@ -71,10 +88,6 @@ Then: raise the `ROWS` length; update the pins that list engine ids (`registry/t
    `timeout` (120 s), the stop flag honoured. The process runs in a job object (`opencode_process::run_with_input`): a timeout, a
    cancel or an oversize output kills the whole process tree.
 4. **Isolated cwd.** The CLI starts in an empty Radar-owned folder (`<AGENT_RADAR_ASSISTANT_DIR or %LOCALAPPDATA%\agent-radar\assistant>\claude`
-### Local conversation memory
-
-Continuous memory is maintained locally with no model call or additional dependency. Before extracting excerpts or semantic candidates, AETHER redacts the complete turn. When a turn contains a numbered list item or a short English/Spanish goal, decision, agreement, constraint, or next-step cue, the bounded summary can retain up to eight verbatim candidates per turn (190 characters each) alongside the opening exchange and recent excerpts. Candidate scanning is capped at the first 16,000 characters; the complete stored summary remains capped at 2,400 characters and 12 lines. This is conservative keyword-based extraction, not a general-purpose summarizer: paraphrases without recognized cues may fall back to ordinary excerpts, and a very large turn may have important content beyond the scan limit.
-
    or `\codex`), never in a project.
 5. **Fixed errors.** CLI diagnostics (stdout text of an error, stderr) are never passed through: they are mapped to short fixed
    Spanish sentences (quota, no session, generic error, timeout, oversize).

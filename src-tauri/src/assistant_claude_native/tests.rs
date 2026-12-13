@@ -162,6 +162,7 @@ fn the_command_has_every_guard_flag_native_tools_and_neither_safe_mode_nor_max_t
     let dir = Tmp::new();
     let runner = with(&dir.0, "script.js");
     let cmd = runner.command("test-model", Some("high"), std::path::Path::new("C:/ws/mcp.json"), std::path::Path::new("C:/ws/rules.txt"));
+    assert!(cmd.get_envs().any(|(k, v)| k == "CLAUDE_CODE_DISABLE_AUTO_MEMORY" && v == Some("1".as_ref())));
     let args = args_of(&cmd);
     let tail: Vec<&str> = args.iter().skip(1).map(String::as_str).collect(); // [0] is the fake's script
     assert_eq!(tail, [

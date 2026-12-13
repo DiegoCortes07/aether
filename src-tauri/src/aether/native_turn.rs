@@ -107,13 +107,15 @@ pub(crate) struct NativeAnswer { pub text: String, #[allow(dead_code)] pub model
 /// (including an independent review) must never attach to an ambient CLI conversation.
 pub struct NativeSession {
     pub(crate) resume: Option<String>,
+    /// Consumed only after ACP recovered this exact, up-to-date conversation.
+    pub(crate) after_replay: Mutex<Option<String>>,
     reported: Mutex<Option<String>>,
     conflicting: AtomicBool,
 }
 
 impl NativeSession {
     pub(crate) fn new(resume: Option<String>) -> Self {
-        Self { resume, reported: Mutex::new(None), conflicting: AtomicBool::new(false) }
+        Self { resume, after_replay: Mutex::new(None), reported: Mutex::new(None), conflicting: AtomicBool::new(false) }
     }
 
     /// Only transport control frames may report identity, never assistant/tool text.
@@ -751,7 +753,17 @@ impl Aether {
             else { self.chat_binding(native.id, &native.model, t.profile, t.session_id, t.terminals) };
         let history = binding.as_ref().map_or(t.history, |chat| chat.history(t.history));
         let (prompt, _, kept) = super::fit_prompt(t.world, history, t.user, &mut results, &mut omitted, &mut shortened, false, t.user_limit, limit, &suffix, t.digest, t.guests);
-        self.show_history_window(history, kept);
+        // AGY can start fresh before sending the prompt. Fit both versions locally;
+        // neither the provider nor replayed text edits the new prompt.
+        let replay = binding.as_ref().filter(|_| kept > 0).and_then(|chat| {
+            let memory = chat.after_replay(history)?;
+            let (short, _, _) = super::fit_prompt(t.world, memory, t.user, &mut results.clone(), &mut omitted,
+                &mut shortened, false, t.user_limit, limit, &suffix, t.digest, t.guests);
+            let short = short.strip_prefix(super::stable_prompt_prefix())?;
+            *chat.session.after_replay.lock().unwrap() = Some(short.to_owned());
+            Some(&chat.session)
+        });
+        if replay.is_none() { self.show_history_window(history, kept); }
         // The rules travel as the system prompt (`native_tools::turn_rules`), so the stable prefix leaves the message.
         let message = prompt.strip_prefix(super::stable_prompt_prefix())?;
         let mut sources = std::mem::take(t.sources);
@@ -768,7 +780,12 @@ impl Aether {
             user: t.user, profile: t.profile, delegation_only: None, engine: native.id, model: Some(&native.model), effort: native.effort.as_deref(),
             system: &system, prompt: &message, images, extra_catalogs: &catalogs, save_transcript: !t.engine.is_direct_api(), meter: native.meter.clone(), research, sources: Mutex::new(sources),
         };
-        Some(self.native_turn_with_origin(&input, native.runner.as_ref(), NATIVE_WALL_CLOCK, t.original, binding.as_ref()))
+        let result = self.native_turn_with_origin(&input, native.runner.as_ref(), NATIVE_WALL_CLOCK, t.original, binding.as_ref());
+        if let Some(session) = replay {
+            let recovered = session.after_replay.lock().unwrap().is_none();
+            self.show_history_window(history, if recovered { 0 } else { kept });
+        }
+        Some(result)
     }
 
     /// One call of this turn in the books, like the envelope's steps: who answered, and (CLI engines) the entry in the usage

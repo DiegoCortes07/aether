@@ -242,7 +242,9 @@ impl CodexNativeRunner {
             .arg(&self.workspace)
             .arg("--json");
         for feature in DISABLED_FEATURES { cmd.args(["--disable", feature]); }
-        cmd.args(["-c", "web_search=disabled"]);
+        // Cross-thread memory is not the thread's automatic compaction. Leave
+        // the model-specific compaction thresholds to Codex.
+        cmd.args(["-c", "features.memories=false", "-c", "web_search=disabled"]);
         cmd.arg("-c").arg(format!("mcp_servers.{SERVER_NAME}.command='{exe}'"));
         cmd.arg("-c").arg(format!("mcp_servers.{SERVER_NAME}.args=[{list}]"));
         cmd.arg("-c").arg(format!("mcp_servers.{SERVER_NAME}.startup_timeout_sec={STARTUP_TIMEOUT_SECS}"));
