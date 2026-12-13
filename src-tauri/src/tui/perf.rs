@@ -34,6 +34,8 @@ const STORE_CAP: usize = 5_000;
 const SCREEN: (u16, u16) = (200, 50);
 
 mod mission_latency;
+#[cfg(windows)]
+pub(super) mod hosted_latency;
 
 struct Quiet;
 

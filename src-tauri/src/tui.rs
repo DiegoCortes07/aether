@@ -656,6 +656,10 @@ impl Board {
 
     /// Takes what the mirror offered; true when what is on screen changed.
     fn sync(&mut self, mirror: Option<Mirror>, now: u64) -> bool {
+        self.apply_mirror(mirror, now, None)
+    }
+
+    fn apply_mirror(&mut self, mirror: Option<Mirror>, now: u64, prepared: Option<Vec<crate::assistant::SessionRow>>) -> bool {
         let mut dirty = now / AGE_BUCKET_MS != self.bucket && self.content.is_some();
         if let Some(m) = mirror {
             if let Some(events) = m.events {
@@ -667,7 +671,10 @@ impl Board {
             self.coverage = Some(m.coverage);
             self.offset_min = m.offset_min;
         }
-        dirty && self.rebuild(now)
+        dirty && match prepared {
+            Some(rows) => self.rebuild_from(now, rows),
+            None => self.rebuild(now),
+        }
     }
 
     /// A selection key: Move/Select/ToggleGroup act (the key machine emits them in navigation focus alone).
@@ -967,9 +974,13 @@ impl Board {
     }
 
     fn rebuild(&mut self, now: u64) -> bool {
-        let coverage = self.coverage.unwrap_or(Coverage::Incomplete);
         // A sub-agent that lives inside its parent's session (Claude Code) is a row of its own under it, as every other one.
         let rows = crate::assistant::session_rows_with_actors(&self.events);
+        self.rebuild_from(now, rows)
+    }
+
+    fn rebuild_from(&mut self, now: u64, rows: Vec<crate::assistant::SessionRow>) -> bool {
+        let coverage = self.coverage.unwrap_or(Coverage::Incomplete);
         let mut radar = radar::radar_rows(&rows, now, coverage);
         radar::reconcile_hosted(&mut radar, &self.hosted, now);
         if !self.host_current {
@@ -2103,32 +2114,94 @@ const MIRROR_CHEAP: Duration = Duration::from_millis(2);
 /// How many nonblocking reads a dirty batch may use before it must draw when the idle work is due.
 const DIRTY_DRAIN_LIMIT: usize = 8;
 
+/// Give a newly sent key one pane interval for its echo before doing a full radar refresh.
+/// Keep the original cadence, cap the deferral even under continuous typing, and never catch
+/// up a long pause with a burst of ticks.
+fn pane_tick_due(last: &mut std::time::Instant, now: std::time::Instant, just_sent: bool) -> bool {
+    let elapsed = now.duration_since(*last);
+    if elapsed < TICK || (just_sent && elapsed < TICK + PANE_TICK) {
+        return false;
+    }
+    *last = (*last + TICK).max(now - PANE_TICK);
+    true
+}
+
 /// When the mirror may be read again (`MIRROR_REST`).
 struct MirrorPace {
     after: std::time::Instant,
+    // One owned snapshot at a time. Only pure row derivation leaves the UI thread; selection,
+    // visibility changes and completion tracking are always applied against current board state.
+    pending: Option<std::thread::JoinHandle<(Mirror, Vec<crate::assistant::SessionRow>)>>,
+    discard: bool,
 }
 
 impl MirrorPace {
     fn new() -> Self {
-        Self { after: std::time::Instant::now() }
+        Self { after: std::time::Instant::now(), pending: None, discard: false }
     }
 
-    /// `Board::sync` with what the mirror offers when a periodic reading is due, and without a reading otherwise
-    /// (the ages on screen still move). True when what is on screen changed.
+    fn ready(&self) -> bool {
+        self.pending.as_ref().is_some_and(|job| job.is_finished())
+    }
+
+    fn finish(&mut self, board: &mut Board, mirror: &mut impl FnMut(Option<&FeedKey>) -> Option<Mirror>) -> bool {
+        let Some(job) = self.pending.take() else { return false };
+        let result = job.join();
+        if std::mem::take(&mut self.discard) { return false; }
+        match result {
+            Ok((snapshot, rows)) => board.apply_mirror(Some(snapshot), crate::collector::now_ms(), Some(rows)),
+            Err(_) => board.sync(mirror(None), crate::collector::now_ms()),
+        }
+    }
+
+    /// Periodic attached-view refresh. Large snapshots take several echo intervals to group.
+    /// Keep polling input and output until the rows and the exact snapshot they describe are ready.
     fn sync(&mut self, board: &mut Board, mirror: &mut impl FnMut(Option<&FeedKey>) -> Option<Mirror>) -> bool {
+        if self.ready() { return self.finish(board, mirror); }
+        if self.pending.is_some() { return false; }
         if std::time::Instant::now() < self.after {
             return board.sync(None, crate::collector::now_ms());
         }
-        self.refresh(board, mirror)
+        let started = std::time::Instant::now();
+        let Some(snapshot) = mirror(board.key()) else { return board.sync(None, crate::collector::now_ms()) };
+        // A visibility-only change can supply new events under the same key. Apply it immediately.
+        if board.key() != Some(&snapshot.key) && snapshot.events.as_ref().is_some_and(|events| events.len() >= 1024) {
+            let job = std::thread::Builder::new().name("radar-rows".into()).spawn(move || {
+                let rows = crate::assistant::session_rows_with_actors(snapshot.events.as_deref().unwrap());
+                (snapshot, rows)
+            });
+            if let Ok(job) = job {
+                self.pending = Some(job);
+                self.rest(started.elapsed());
+                return false;
+            }
+            // Thread creation failed: force a full read, even if the observer already marked a
+            // visibility change as seen in the snapshot that could not be dispatched.
+            return board.sync(mirror(None), crate::collector::now_ms());
+        }
+        let changed = board.sync(Some(snapshot), crate::collector::now_ms());
+        self.rest(started.elapsed());
+        changed
     }
 
     /// Read now for an explicit change to the radar; only periodic reads wait for the rest interval.
     fn refresh(&mut self, board: &mut Board, mirror: &mut impl FnMut(Option<&FeedKey>) -> Option<Mirror>) -> bool {
         let started = std::time::Instant::now();
-        let changed = board.sync(mirror(board.key()), crate::collector::now_ms());
-        let cost = started.elapsed();
-        self.after = std::time::Instant::now() + if cost < MIRROR_CHEAP { Duration::ZERO } else { cost * MIRROR_REST };
+        self.discard = self.pending.is_some();
+        let key = if self.discard { None } else { board.key() };
+        let changed = board.sync(mirror(key), crate::collector::now_ms());
+        self.rest(started.elapsed());
         changed
+    }
+
+    fn rest(&mut self, cost: Duration) {
+        self.after = std::time::Instant::now() + if cost < MIRROR_CHEAP { Duration::ZERO } else { cost * MIRROR_REST };
+    }
+}
+
+impl Drop for MirrorPace {
+    fn drop(&mut self) {
+        if let Some(job) = self.pending.take() { let _ = job.join(); }
     }
 }
 
@@ -2168,6 +2241,8 @@ where
     let mut own_read: Option<std::time::Instant> = None;
     // Draws a frame with the selection painted over it and returns the selection's text, read from that same frame.
     let draw = |terminal: &mut Terminal<B>, state: &State, hud: Option<&HudModel>, board: &Board, picker: &Picker, panel: Option<&Panel>, selection: Option<&mut selection::Selection>, attached: Option<&mut terminal_view::Attached>| {
+        #[cfg(all(test, windows))]
+        let _draw = perf::hosted_latency::timer("draw");
         let mut text = String::new();
         terminal
             .draw(|frame| {
@@ -2215,7 +2290,7 @@ where
     let mut shown = hud();
     let mut pace = MirrorPace::new();
     board.sync_missions(panel.as_ref(), crate::collector::now_ms());
-    pace.sync(&mut board, &mut mirror);
+    pace.refresh(&mut board, &mut mirror);
     let size = terminal.size().map_err(io::Error::other)?;
     sync_fit(&mut state, Rect::new(0, 0, size.width, size.height), board.content(), shown.as_ref().map(|hud| &hud.quota));
     board.set_phase(board.motion.phase());
@@ -2237,9 +2312,11 @@ where
     // for before the work is due again, so slow frames cannot keep the keys from being read either.
     let mut idle_at = std::time::Instant::now();
     let mut idled = false;
+    let mut checked_input = false;
     loop {
         if std::mem::take(&mut idled) {
             idle_at = std::time::Instant::now();
+            checked_input = false;
         }
         // A turn poll or animation frame (`motion.rs`), not the idle work.
         let mut framed = false;
@@ -2278,8 +2355,9 @@ where
                         next_event(Duration::ZERO)?
                     }
                 } else if until_idle.is_zero() {
-                    // The idle work is due: it goes first, and the input waiting is read right after it.
-                    None
+                    // One nonblocking chance for input already waiting at the deadline. The dirty
+                    // drain is bounded too, so neither a typing burst nor mouse motion can starve idle.
+                    if std::mem::replace(&mut checked_input, true) { None } else { next_event(Duration::ZERO)? }
                 } else if frame_due {
                     // A frame the input kept from being drawn (a steady stream of mouse moves): drawn now.
                     framed = true;
@@ -2489,7 +2567,12 @@ where
                 // An attached terminal's output is drawn as it comes; the HUD, the radar and the chat keep their tick.
                 let output = attached.as_ref().is_some_and(terminal_view::Attached::take_dirty);
                 let hint_expired = attached.as_mut().is_some_and(terminal_view::Attached::expire_hint);
-                if attached.is_some() && last_tick.elapsed() < TICK {
+                let now = std::time::Instant::now();
+                let due = match attached.as_ref() {
+                    Some(view) => pane_tick_due(&mut last_tick, now, view.current().sent_within(PANE_TICK)),
+                    None => { last_tick = now; true }
+                };
+                if !due && !pace.ready() {
                     if output || hint_expired {
                         board.set_phase(board.motion.phase());
                         draw(terminal, &state, shown.as_ref(), &board, &picker, panel.as_ref(), selection.as_mut(), attached.as_mut())?;
@@ -2497,10 +2580,17 @@ where
                     }
                     continue;
                 }
-                last_tick = std::time::Instant::now();
-                let now = hud();
+                #[cfg(all(test, windows))]
+                let tick = perf::hosted_latency::timer("periodic");
+                let now = if due { hud() } else { shown.clone() };
                 let groups = board.sync_missions(panel.as_ref(), crate::collector::now_ms());
-                let panels = pace.sync(&mut board, &mut mirror) || groups;
+                let panels = if attached.is_some() || pace.pending.is_some() {
+                    pace.sync(&mut board, &mut mirror)
+                } else if std::time::Instant::now() < pace.after {
+                    board.sync(None, crate::collector::now_ms())
+                } else {
+                    pace.refresh(&mut board, &mut mirror)
+                } || groups;
                 // A running turn also moves its live row (spinner, seconds): that alone is worth a frame.
                 let mut chat = false;
                 if let Some(panel) = panel.as_mut() {
@@ -2530,6 +2620,8 @@ where
                 let fit = state.fit;
                 sync_fit(&mut state, Rect::new(0, 0, size.width, size.height), board.content(), now.as_ref().map(|hud| &hud.quota));
                 let refit = state.fit != fit;
+                #[cfg(all(test, windows))]
+                drop(tick);
                 if now != shown || panels || chat || disarmed || output || hint_expired || mentioned || refit || screened || changed {
                     shown = now;
                     sync_model_names(&mut state, panel.as_ref());
@@ -2727,13 +2819,7 @@ where
                         let size = terminal.size().map_err(io::Error::other)?;
                         let (zoom, chat) = (view.zoom, view.focus == terminal_view::Focus::Chat);
                         let area = layout::attached(Rect::new(0, 0, size.width, size.height), 1, zoom && !chat).map_or(Rect::default(), |l| l.pane);
-                        let mut next = terminal_view::Attached::open(target, area, host.clone());
-                        if chat {
-                            next.focus_chat();
-                        } else {
-                            next.zoom = zoom;
-                        }
-                        leaving.extend(std::mem::replace(view, next).close());
+                        view.jump(target, area);
                         selection = None;
                         true
                     }

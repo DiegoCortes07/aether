@@ -82,6 +82,9 @@ pub(crate) enum Pointer {
 /// The view of the attached terminals.
 pub(crate) struct Attached {
     panes: Vec<Pane>,
+    /// Recently visited terminals, oldest first. Their workers keep the VT state current; only
+    /// visible panes drive frames and receive input. An explicit detach closes all of them.
+    recent: Vec<Pane>,
     focused: usize,
     pub(crate) focus: Focus,
     /// The pane takes the whole body; the chat is hidden.
@@ -210,7 +213,7 @@ impl Attached {
         let rail = super::super::interface::rail();
         let pane = attach(session, screen_at(area, 1, 0, rail), config.clone());
         Self {
-            panes: vec![pane], focused: 0, focus: Focus::Terminal, zoom: rail, hint: None, hint_expires: None, prefix: false,
+            panes: vec![pane], recent: Vec::new(), focused: 0, focus: Focus::Terminal, zoom: rail, hint: None, hint_expires: None, prefix: false,
             history_mode: false, search: None, query: None, config, leaving: Vec::new(), area, aliases: Default::default(),
         }
     }
@@ -320,7 +323,7 @@ impl Attached {
     /// Detaches every pane. The workers are handed back so Aether can wait for them when it quits.
     pub(crate) fn close(self) -> Vec<JoinHandle<()>> {
         let mut workers = self.leaving;
-        workers.extend(self.panes.into_iter().filter_map(Pane::detach));
+        workers.extend(self.panes.into_iter().chain(self.recent).filter_map(Pane::detach));
         workers
     }
 
@@ -557,13 +560,57 @@ impl Attached {
         choices.get(next as usize).filter(|s| &s.id != current).map(|s| (*s).clone())
     }
 
-    /// `Ctrl+B n` / `p`: the focused pane detaches its terminal and attaches the next (or previous) hosted one.
+    fn park(&mut self, pane: Pane) {
+        // Each parser already bounds its history and dimensions. Keep at most four off-screen
+        // workers (five terminals in rotation), and avoid retaining exceptionally wide screens.
+        const MAX_RECENT: usize = 4;
+        if pane.size.0 > 240 {
+            self.leaving.extend(pane.detach());
+            return;
+        }
+        self.recent.push(pane);
+        if self.recent.len() > MAX_RECENT {
+            self.leaving.extend(self.recent.remove(0).detach());
+        }
+    }
+
+    fn visit(&mut self, target: &SessionInfo, size: (u16, u16)) -> Pane {
+        if let Some(at) = self.recent.iter().position(|p| p.id == target.id) {
+            let mut pane = self.recent.remove(at);
+            if pane.matches_live(target) {
+                pane.title.clone_from(&target.title);
+                if roomy(size) { pane.fit(size.0, size.1); }
+                return pane;
+            }
+            self.leaving.extend(pane.detach());
+        }
+        attach(target, size, self.config.clone())
+    }
+
+    /// A numbered jump returns to one pane, retaining focus and zoom but not the old pane's commands.
+    pub(crate) fn jump(&mut self, target: &SessionInfo, area: Rect) {
+        self.area = area;
+        let size = screen_at(area, 1, 0, self.bare());
+        let pane = match self.panes.iter().position(|p| p.matches_live(target)) {
+            Some(at) => self.panes.remove(at),
+            None => self.visit(target, size),
+        };
+        for old in std::mem::replace(&mut self.panes, vec![pane]) { self.park(old); }
+        self.focused = 0;
+        self.prefix = false;
+        self.history_mode = false;
+        self.search = None;
+        self.query = None;
+        self.clear_hint();
+    }
+
+    /// `Ctrl+B n` / `p`: replace only the focused pane, keeping the other split pane in place.
     fn cycle(&mut self, step: isize, hosted: &[SessionInfo]) -> Outcome {
         let Some(next) = self.neighbour(step, hosted) else { return self.say(NO_OTHER) };
         // The size of the focused pane's frame in the last frame: none on a screen without room for it.
-        let pane = attach(&next, screen_at(self.area, self.panes.len(), self.focused, self.bare()), self.config.clone());
+        let pane = self.visit(&next, screen_at(self.area, self.panes.len(), self.focused, self.bare()));
         let old = std::mem::replace(&mut self.panes[self.focused], pane);
-        self.leaving.extend(old.detach());
+        self.park(old);
         Outcome::Redraw
     }
 
@@ -574,7 +621,8 @@ impl Attached {
         }
         let Some(next) = self.neighbour(1, hosted) else { return self.say(NO_OTHER) };
         // The right half of the last frame; the next frame fits the left pane to its half.
-        self.panes.push(attach(&next, screen_at(self.area, 2, 1, self.bare()), self.config.clone()));
+        let pane = self.visit(&next, screen_at(self.area, 2, 1, self.bare()));
+        self.panes.push(pane);
         self.focused = 1;
         Outcome::Redraw
     }
@@ -583,6 +631,12 @@ impl Attached {
     /// of its frame first, so the child redraws for what is shown; a frame without room for `MIN_SCREEN` resizes nothing
     /// and says `TOO_SMALL`. While the terminal has the focus the cursor is the child's.
     pub(crate) fn render(&mut self, frame: &mut Frame, area: Rect, hosted: &[SessionInfo]) {
+        // A session that left the switchable list must not retain a background subscription.
+        for i in (0..self.recent.len()).rev() {
+            if !hosted.iter().any(|s| self.recent[i].matches_live(s)) {
+                self.leaving.extend(self.recent.remove(i).detach());
+            }
+        }
         self.area = area;
         let bare = self.bare();
         if area.height <= CHROME_ROWS + 2 || area.width < 4 {

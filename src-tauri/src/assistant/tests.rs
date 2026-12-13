@@ -1194,6 +1194,29 @@ fn the_first_prompt_with_captured_text_is_kept_and_never_overwritten() {
     assert_eq!(rows.iter().find(|r| r.id == "blank").unwrap().prompt.as_deref(), Some("solo detalle"));
 }
 
+thread_local! {
+    pub(super) static ROOT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn one_radar_scan_resolves_workspace_roots_once_without_hiding_sibling_projects() {
+    let root = provider_workspace("claude").to_string_lossy().into_owned();
+    let mut events = vec![agent_ev(Agent::Claude, "work", Some("C:/work"), Kind::Prompt, 0); 64];
+    events.push(agent_ev(Agent::Claude, "own", Some(&root), Kind::Prompt, 1));
+    let mut marked = agent_ev(Agent::Codex, "marked", Some("C:/work"), Kind::Prompt, 2);
+    marked.detail = Some(INFERENCE_MARKER.into());
+    events.push(marked);
+    let mut child = agent_ev(Agent::Claude, "child", None, Kind::Prompt, 3);
+    child.parent_session_id = Some("own".into());
+    events.push(child);
+    ROOT_READS.set(0);
+    let rows = session_rows_with_actors(&events);
+    assert_eq!(rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(), ["work"]);
+    assert_eq!(ROOT_READS.get(), 1, "filesystem probes depend on scans, not on event count");
+    assert_eq!(inference_sessions(&events), HashSet::from(["own", "child", "marked"]));
+    assert_eq!(ROOT_READS.get(), 2, "the next scan must use fresh roots");
+}
+
 #[test]
 fn assistant_workspace_matching_is_exact_and_ignores_sibling_user_folders() {
     let claude_ws = provider_workspace("claude");

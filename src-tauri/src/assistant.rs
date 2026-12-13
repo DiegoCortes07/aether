@@ -475,6 +475,8 @@ fn norm_workspace(path: &str) -> String {
 /// Radar-owned assistant workspace roots (AGY, Claude, Codex, OpenCode and their subfolders).
 /// Never a user project folder.
 pub(crate) fn assistant_workspace_roots() -> Vec<std::path::PathBuf> {
+    #[cfg(test)]
+    tests::ROOT_READS.with(|n| n.set(n.get() + 1));
     use std::path::PathBuf;
     let mut raw = Vec::with_capacity(4);
     let default_base = crate::platform_paths::local_state_dir_or_temp();
@@ -562,18 +564,27 @@ pub(crate) fn maybe_assistant_claude_project_dir(dir_name: &str) -> bool {
     })
 }
 
-/// Whether an event belongs to Radar's own assistant/engine inference (by marker or assistant workspace).
-pub(crate) fn is_own_inference_event(e: &AgentEvent) -> bool {
+fn has_inference_marker(e: &AgentEvent) -> bool {
     [e.text.as_deref(), e.detail.as_deref()]
         .into_iter()
         .flatten()
         .any(starts_with_inference_marker)
-        || e.project.as_deref().is_some_and(is_assistant_workspace)
+}
+
+/// Whether an event belongs to Radar's own assistant/engine inference (by marker or assistant workspace).
+pub(crate) fn is_own_inference_event(e: &AgentEvent) -> bool {
+    has_inference_marker(e) || e.project.as_deref().is_some_and(is_assistant_workspace)
 }
 
 pub(crate) fn inference_sessions(events: &[AgentEvent]) -> HashSet<&str> {
+    // Canonicalizing roots can touch the filesystem. Resolve them lazily once per snapshot, never
+    // across snapshots: environment overrides and symlink targets can change between readings.
+    let mut roots = None;
+    let mut projects = HashMap::new();
     let mut own: HashSet<&str> = events.iter()
-        .filter(|e| is_own_inference_event(e))
+        .filter(|e| has_inference_marker(e) || e.project.as_deref().is_some_and(|path| {
+            *projects.entry(path).or_insert_with(|| path_under_roots(path, roots.get_or_insert_with(assistant_workspace_roots)))
+        }))
         .map(|e| e.session_id.as_str())
         .collect();
     if own.is_empty() { return own; }
@@ -1132,7 +1143,10 @@ fn turn_end_state(e: &AgentEvent, asked_last: bool, child: bool) -> &'static str
 /// `ended`. What a sub-agent does inside its parent's session (`in_session_actor`) moves only the parent's clock and
 /// its permission waits, never its state, model or tools: the parent's own `Agent` call says it is busy.
 pub(crate) fn session_rows(events: &[AgentEvent]) -> Vec<SessionRow> {
-    let own = inference_sessions(events);
+    visible_session_rows(events, &inference_sessions(events))
+}
+
+fn visible_session_rows(events: &[AgentEvent], own: &HashSet<&str>) -> Vec<SessionRow> {
     let mut projects = session_projects(events);
     let mut order: Vec<&str> = Vec::new();
     let mut by: HashMap<&str, RowAcc<'_>> = HashMap::new();
@@ -1195,7 +1209,7 @@ pub(crate) fn actor_of_row_id(id: &str) -> Option<(&str, &str)> {
 /// listing such sub-agents inside their session.
 pub(crate) fn session_rows_with_actors(events: &[AgentEvent]) -> Vec<SessionRow> {
     let own = inference_sessions(events);
-    let mut rows = session_rows(events);
+    let mut rows = visible_session_rows(events, &own);
     enum ProjectTrack<'a> { Unset, One(String, &'a str), Conflict }
     let mut order: Vec<(&str, &str)> = Vec::new();
     let mut by: HashMap<(&str, &str), (RowAcc<'_>, ProjectTrack<'_>)> = HashMap::new();

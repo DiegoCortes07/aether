@@ -176,7 +176,7 @@ fn the_prefix_sends_a_literal_ctrl_b_detaches_explains_itself_and_drops_other_ke
 }
 
 #[test]
-fn n_and_p_move_the_pane_to_the_next_or_previous_hosted_terminal_detaching_the_one_it_showed() {
+fn n_and_p_reuse_visited_live_terminals_and_detach_each_on_close() {
     let sessions = vec![session("t1", "test-shell", true), session("t2", "codex", true), session("t3", "claude", true)];
     let host = FakeHost::start(sessions.clone(), &[]);
     let mut view = attached(&host, "t1", &sessions);
@@ -185,14 +185,78 @@ fn n_and_p_move_the_pane_to_the_next_or_previous_hosted_terminal_detaching_the_o
     assert_eq!(prefixed(&mut view, key_of('p'), &sessions), Outcome::Redraw);
     assert_eq!(prefixed(&mut view, key_of('p'), &sessions), Outcome::Redraw);
     assert_eq!(ids(&view), ["t3"], "previous from the first wraps to the last");
-    assert!(host.wait(|h| h.count("attach") == 4 && h.count("detach") == 3), "{:?}", host.ops());
     let (rows, _) = drawn(&mut view, &sessions, 60, 8);
     assert!(rows[0].contains("1:test-shell") && rows[0].contains("3:claude"), "{}", rows[0]);
     let alone = vec![session("t3", "claude", true)];
     assert_eq!(prefixed(&mut view, key_of('n'), &alone), Outcome::Redraw);
     assert_eq!(ids(&view), ["t3"]);
     assert!(text(&view.status()).contains("No hay otra terminal alojada"), "{}", text(&view.status()));
+    for worker in view.close() { worker.join().unwrap(); }
+    assert_eq!(host.count("attach"), 3, "{:?}", host.ops());
+    assert_eq!(host.count("detach"), 3, "{:?}", host.ops());
     assert!(host.only_views(), "{:?}", host.ops());
+}
+
+#[test]
+fn cycling_preserves_background_output_modes_and_queued_keys_and_pastes_in_order() {
+    let sessions = vec![session("one", "test-shell", true), session("two", "codex", true)];
+    let host = FakeHost::start(sessions.clone(), &[("one", b"first "), ("two", b"second ")]);
+    let mut view = attached(&host, "one", &sessions);
+    assert!(host.wait(|_| view.current().term().parser.screen().contents().contains("first")));
+    let mut expected = Vec::new();
+    for c in 'a'..='z' {
+        view.key(key_of(c), &sessions);
+        view.paste("!1");
+        expected.extend([vec![c as u8], b"!1".to_vec()]);
+    }
+    assert_eq!(prefixed(&mut view, key_of('n'), &sessions), Outcome::Redraw);
+    assert!(host.wait(|_| view.current().term().parser.screen().contents().contains("second")));
+    assert!(host.wait(|h| h.writes() == expected), "queued bytes must drain in FIFO order");
+    for i in 0..32 {
+        host.output("one", format!("\r\nrow{i:02}").as_bytes());
+    }
+    host.output("one", b"\x1b[?2004h");
+    assert_eq!(prefixed(&mut view, key_of('p'), &sessions), Outcome::Redraw);
+    assert!(host.wait(|_| view.current().term().parser.screen().bracketed_paste()));
+    let mut term = view.current().term();
+    let history = term.history();
+    assert!(history > 0);
+    let mut transcript = String::new();
+    for back in (0..=history).rev() {
+        term.parser.screen_mut().set_scrollback(back);
+        transcript.push_str(&term.parser.screen().rows(0, 58).next().unwrap());
+    }
+    transcript.push_str(&term.parser.screen().rows(0, 58).skip(1).collect::<String>());
+    assert!(transcript.contains(&(0..32).map(|i| format!("row{i:02}")).collect::<String>()), "{transcript}");
+    drop(term);
+    view.paste("last");
+    expected.push(b"\x1b[200~last\x1b[201~".to_vec());
+    assert!(host.wait(|h| h.writes() == expected));
+    assert_eq!(host.count("attach"), 2);
+}
+
+#[test]
+fn numbered_jumps_bound_the_idle_set_and_close_drains_accepted_input() {
+    let sessions: Vec<_> = (0..6).map(|n| session(&format!("s{n}"), "test-shell", true)).collect();
+    let host = FakeHost::start(sessions.clone(), &[]);
+    let mut view = attached(&host, "s0", &sessions);
+    let area = Rect::new(0, 0, 60, 12);
+    view.focus_chat();
+    for target in &sessions[1..] {
+        view.jump(target, area);
+        assert_eq!(view.focus, Focus::Chat);
+        assert_eq!(view.current().id, target.id);
+    }
+    assert_eq!(view.recent.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["s1", "s2", "s3", "s4"]);
+    assert!(host.wait(|h| h.count("detach") == 1));
+    view.jump(&sessions[1], area);
+    view.focus_terminal();
+    let expected: Vec<_> = (0..32).map(|n| format!("paste-{n}")).collect();
+    for text in &expected { assert_eq!(view.paste(text), Outcome::Redraw); }
+    for worker in view.close() { worker.join().unwrap(); }
+    assert_eq!(host.writes(), expected.into_iter().map(String::into_bytes).collect::<Vec<_>>());
+    assert_eq!((host.count("attach"), host.count("detach")), (6, 6));
+    assert!(host.only_views());
 }
 
 /// chat-decision-selector S4–S5: the strip numbers the list it is given (the terminals one can switch to); a terminal on

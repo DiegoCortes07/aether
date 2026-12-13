@@ -523,6 +523,72 @@ fn input_that_changes_nothing_does_not_postpone_the_idle_tick() {
 }
 
 #[test]
+fn periodic_rows_are_prepared_off_loop_and_cannot_undo_an_explicit_visibility_refresh() {
+    let now = crate::collector::now_ms();
+    let mut board = Board::default();
+    let mut pace = MirrorPace::new();
+    let mirror = |n, events| Some(Mirror { key: [n, 0, 0], coverage: Coverage::Live, offset_min: 0, events: Some(events) });
+    board.sync(mirror(1, vec![]), now);
+    let event = AgentEvent::new(crate::model::Agent::Claude, "private", now, crate::model::Kind::Prompt);
+    pace.sync(&mut board, &mut |_| mirror(2, vec![event.clone(); 5000]));
+    assert_eq!(board.key(), Some(&[1, 0, 0]), "the input loop must not build all rows before returning");
+    pace.refresh(&mut board, &mut |last| {
+        assert!(last.is_none(), "visibility changes require a fresh read");
+        mirror(2, vec![])
+    });
+    assert_eq!(board.key(), Some(&[2, 0, 0]));
+    assert!(board.events.is_empty());
+    assert!(!pace.finish(&mut board, &mut |_| unreachable!()));
+    assert!(board.events.is_empty() && board.rows.is_empty(), "old rows cannot reappear after hiding a session");
+    pace.after = std::time::Instant::now();
+    pace.sync(&mut board, &mut |_| mirror(3, vec![event.clone(); 5000]));
+    assert!(pace.finish(&mut board, &mut |_| unreachable!()));
+    assert_eq!(board.key(), Some(&[3, 0, 0]));
+    assert_eq!(board.events.len(), 5000);
+    assert!(board.rows.iter().any(|row| row.id == "private"));
+}
+
+#[test]
+fn a_fresh_echo_can_defer_one_pane_interval_but_not_move_the_next_deadline() {
+    let start = std::time::Instant::now();
+    let mut last = start;
+    assert!(!pane_tick_due(&mut last, start + TICK, true));
+    assert!(pane_tick_due(&mut last, start + TICK + PANE_TICK, true));
+    assert!(pane_tick_due(&mut last, start + TICK * 2, false));
+    assert!(pane_tick_due(&mut last, start + TICK * 20, true));
+    assert!(!pane_tick_due(&mut last, start + TICK * 20, false));
+}
+
+#[test]
+fn an_already_waiting_key_gets_one_turn_before_overdue_idle_work() {
+    use std::cell::Cell;
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    let hud_reads = Cell::new(0);
+    let mut calls = 0;
+    let mut draws = Vec::new();
+    run_loop_chat(
+        &mut terminal,
+        |_| {
+            calls += 1;
+            Ok(match calls {
+                1 => {
+                    // A release leaves no pending redraw. The following key is already queued.
+                    std::thread::sleep(TICK);
+                    Some(Event::Key(key(KeyCode::Char('x'), KeyModifiers::NONE, KeyEventKind::Release)))
+                }
+                2 => Some(press(KeyCode::Char('i'))),
+                3 => None,
+                _ => Some(scripted_quit()),
+            })
+        },
+        || { hud_reads.set(hud_reads.get() + 1); None },
+        |_| None, None, || {}, || draws.push(hud_reads.get()),
+    ).unwrap();
+    assert_eq!(draws.get(1), Some(&1), "draw the input before the next HUD poll");
+    assert!(hud_reads.get() >= 2, "the overdue tick still ran");
+}
+
+#[test]
 fn interactive_refresh_shows_the_draft_before_reading_the_mirror() {
     use std::cell::Cell;
 

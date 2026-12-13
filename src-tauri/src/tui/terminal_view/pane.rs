@@ -11,7 +11,7 @@ use crate::terminal::{base64, client::{ClientConfig, EventSink, TermEvent, Termi
 use crossterm::event::Event;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Color, Modifier};
 use std::num::NonZeroU16;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
@@ -188,6 +188,8 @@ impl Term {
 }
 
 pub(crate) fn lock(term: &Mutex<Term>) -> MutexGuard<'_, Term> {
+    #[cfg(all(test, windows))]
+    let _wait = crate::tui::perf::hosted_latency::timer("lock");
     term.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -200,8 +202,14 @@ fn sink(id: String, term: Arc<Mutex<Term>>, dirty: Arc<AtomicBool>, commands: Sy
         }
         let mut term = lock(&term);
         match event {
-            TermEvent::Output { data, snapshot, .. } => match base64::decode(&data) {
+            TermEvent::Output { data, snapshot, .. } => match {
+                #[cfg(all(test, windows))]
+                let _decode = snapshot.then(|| crate::tui::perf::hosted_latency::timer("decode"));
+                base64::decode(&data)
+            } {
                 Some(bytes) => {
+                    #[cfg(all(test, windows))]
+                    let _feed = snapshot.then(|| crate::tui::perf::hosted_latency::timer("replay"));
                     term.feed(&bytes, snapshot);
                     let answers = term.answers();
                     if !answers.is_empty() && commands.try_send(Command::Input(answers)).is_err() {
@@ -237,8 +245,19 @@ fn worker(client: TerminalClient, id: String, size: Option<(u16, u16)>, commands
         // An ended terminal still attaches: its snapshot is what it left on screen.
         client.attach(&id)?;
         let mut check = Instant::now() + ALIVE_EVERY;
-        while !stop.load(Ordering::SeqCst) {
-            match commands.recv_timeout(Duration::from_millis(50)) {
+        // A switch can retire this view just after it accepted a paste. Finish the FIFO already
+        // admitted, without waiting for new input or letting cursor replies prolong shutdown.
+        let mut remaining = QUEUE;
+        loop {
+            let command = if stop.load(Ordering::SeqCst) {
+                if remaining == 0 { break; }
+                remaining -= 1;
+                let Ok(command) = commands.try_recv() else { break };
+                Ok(command)
+            } else {
+                commands.recv_timeout(Duration::from_millis(50))
+            };
+            match command {
                 // A write the host refuses is said, and the attachment goes on: the alive check right after it tells
                 // an ended terminal or a lost host (that one ends the worker) from a refusal the terminal lives through.
                 Ok(Command::Input(bytes)) if alive => {
@@ -280,6 +299,7 @@ fn worker(client: TerminalClient, id: String, size: Option<(u16, u16)>, commands
 /// One attached terminal, as the loop holds it: its screen, its worker and where the user is in its history.
 pub(crate) struct Pane {
     pub(crate) id: String,
+    started_ms: u64,
     pub(crate) program: String,
     pub(crate) title: String,
     term: Arc<Mutex<Term>>,
@@ -325,13 +345,19 @@ impl Pane {
             std::thread::spawn(move || worker(TerminalClient::existing(config, events), id, hosted, receiver, term, dirty, stop))
         };
         Self {
-            id: session.id.clone(), program: session.program.clone(), title: session.title.clone(),
+            id: session.id.clone(), started_ms: session.started_ms, program: session.program.clone(), title: session.title.clone(),
             term, dirty, stop, commands: Some(commands), worker: Some(worker), size, hosted, scroll: 0, seen: 0, sent: std::cell::Cell::new(None),
         }
     }
 
     pub(crate) fn term(&self) -> MutexGuard<'_, Term> {
         lock(&self.term)
+    }
+
+    /// Never reuse a dead connection or an id that now belongs to another process.
+    pub(super) fn matches_live(&self, session: &SessionInfo) -> bool {
+        self.id == session.id && self.started_ms == session.started_ms && session.alive
+            && self.worker.as_ref().is_some_and(|worker| !worker.is_finished())
     }
 
     /// Rows its history holds above the screen.
@@ -354,7 +380,11 @@ impl Pane {
     /// Input was queued for the child less than `ECHO_WINDOW` ago: what it answers (the echo of a key, the page a wheel
     /// notch asked for) is due, and the loop looks for it more often than at rest (`Attached::awaiting_echo`).
     pub(crate) fn awaiting_echo(&self) -> bool {
-        self.sent.get().is_some_and(|sent| sent.elapsed() < ECHO_WINDOW)
+        self.sent_within(ECHO_WINDOW)
+    }
+
+    pub(crate) fn sent_within(&self, window: Duration) -> bool {
+        self.sent.get().is_some_and(|sent| sent.elapsed() < window)
     }
 
     /// Queues `bytes` for the child; what cannot be queued is said, never dropped silently.
@@ -409,65 +439,40 @@ fn colour(colour: vt100::Color, default: Color) -> Color {
     }
 }
 
-/// What decides a cell's style (`style`): its two colours and its attributes as bits, cheap to compare.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Attributes(vt100::Color, vt100::Color, u8);
-
-impl Attributes {
-    fn of(cell: &vt100::Cell) -> Self {
-        let bits = [cell.bold(), cell.dim(), cell.italic(), cell.underline(), cell.inverse()]
-            .iter()
-            .enumerate()
-            .fold(0u8, |bits, (i, on)| bits | (u8::from(*on) << i));
-        Self(cell.fgcolor(), cell.bgcolor(), bits)
-    }
-}
-
-/// The style of one cell of the child's screen: its colours (the terminal's default ones are the app's text and canvas)
-/// and its bold, dim, italic, underline and inverse attributes.
-fn style(cell: &vt100::Cell) -> Style {
-    let mut style = Style::new().fg(colour(cell.fgcolor(), super::super::theme::TEXT)).bg(colour(cell.bgcolor(), super::super::theme::CANVAS));
-    for (on, modifier) in [(cell.bold(), Modifier::BOLD), (cell.dim(), Modifier::DIM), (cell.italic(), Modifier::ITALIC),
-        (cell.underline(), Modifier::UNDERLINED), (cell.inverse(), Modifier::REVERSED)] {
-        if on {
-            style = style.add_modifier(modifier);
-        }
-    }
-    style
-}
-
 /// Paints the screen of `term` into `area` of `buf`, `scroll` rows back in its history (0 is the live screen). Returns
 /// the scroll it showed (clamped to the history it holds) and, on the live screen, the child's cursor when it shows it.
 pub(crate) fn paint(term: &mut Term, scroll: usize, buf: &mut Buffer, area: Rect) -> (usize, Option<(u16, u16)>) {
     term.parser.screen_mut().set_scrollback(scroll);
     let screen = term.parser.screen();
     let shown = screen.scrollback();
-    let blank = Style::new().fg(super::super::theme::TEXT).bg(super::super::theme::CANVAS);
-    // Neighbouring cells mostly share their colours and attributes: the style of the last one is kept for the next.
-    let mut last: Option<(Attributes, Style)> = None;
-    for row in 0..area.height {
-        for col in 0..area.width {
-            let Some(target) = buf.cell_mut((area.x + col, area.y + row)) else { continue };
-            // An empty cell is a space: only a cell with text needs a symbol of its own.
-            target.reset();
-            let Some(cell) = screen.cell(row, col) else {
-                target.set_style(blank);
-                continue;
-            };
-            let attributes = Attributes::of(cell);
-            let style = match last {
-                Some((seen, style)) if seen == attributes => style,
-                _ => {
-                    let style = style(cell);
-                    last = Some((attributes, style));
-                    style
+    // Clip once per pane instead of doing a coordinate lookup and patching a general-purpose
+    // Style for every cell. The source offsets still refer to the original, unclipped screen.
+    let clipped = area.intersection(buf.area);
+    if !clipped.is_empty() {
+        let stride = usize::from(buf.area.width);
+        let left = usize::from(clipped.x - buf.area.x);
+        for y in clipped.y..clipped.bottom() {
+            let start = usize::from(y - buf.area.y) * stride + left;
+            let targets = &mut buf.content[start..start + usize::from(clipped.width)];
+            for (x, target) in (clipped.x..clipped.right()).zip(targets) {
+                target.reset();
+                let Some(cell) = screen.cell(y - area.y, x - area.x) else {
+                    target.fg = super::super::theme::TEXT;
+                    target.bg = super::super::theme::CANVAS;
+                    continue;
+                };
+                target.fg = colour(cell.fgcolor(), super::super::theme::TEXT);
+                target.bg = colour(cell.bgcolor(), super::super::theme::CANVAS);
+                if cell.bold() { target.modifier.insert(Modifier::BOLD); }
+                if cell.dim() { target.modifier.insert(Modifier::DIM); }
+                if cell.italic() { target.modifier.insert(Modifier::ITALIC); }
+                if cell.underline() { target.modifier.insert(Modifier::UNDERLINED); }
+                if cell.inverse() { target.modifier.insert(Modifier::REVERSED); }
+                // The first cell paints a wide character. The continuation keeps only its style.
+                if cell.has_contents() && !cell.is_wide_continuation() {
+                    target.set_symbol(cell.contents());
                 }
-            };
-            // The second cell of a wide character: the first one draws it, this one only keeps the colours.
-            if cell.has_contents() && !cell.is_wide_continuation() {
-                target.set_symbol(cell.contents());
             }
-            target.set_style(style);
         }
     }
     let cursor = (shown == 0 && !screen.hide_cursor())
