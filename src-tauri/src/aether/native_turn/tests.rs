@@ -858,6 +858,57 @@ fn branch_rig(replies: &[&str], native: bool, fake: &Arc<Fake>) -> (Rig, Arc<Env
     (r, envelope)
 }
 
+fn mission_and_ideas(native: bool, declared: bool) {
+    use crate::aether::tests::{t9_mission, t9_spawn_count, two_agent_mission_rig};
+    let repo = crate::aether::dispatch::worktree_tests::temp_repo();
+    let mission = t9_mission(&repo.repo, "menu", "revisa el .env del menú");
+    let first = json!({"calls":[mission]}).to_string();
+    let ideas = r#"{"say":"Ideas: agrupa los filtros y permite fijar favoritos."}"#;
+    let replies = if native { vec![ideas] } else { vec![first.as_str(), ideas] };
+    let r = two_agent_mission_rig(&repo, &replies);
+    r.on_the_claude_code_engine();
+    r.aether.attach();
+    r.aether.set_force_envelope(!native);
+    let fake = Arc::new(Fake::new(move |mcp, cancel, _| {
+        if declared {
+            mcp.call("propose_tasks", json!({"tasks":["Crear la misión", "Sugerir variantes del menú"]}));
+        }
+        let (result, _) = mcp.call("dispatch_mission", mission["args"].clone());
+        assert!(result.contains("preguntó al usuario"), "{result}");
+        Err(wait_for_cancel(cancel))
+    }));
+    let runner = fake.clone();
+    r.aether.set_native_runner_for(Arc::new(move |_| Some(runner.clone() as Arc<dyn NativeRunner>)));
+    r.aether.enable_launch_selection();
+    let (request, pending) = if declared {
+        ("encárgale el menú; necesito alternativas", "Sugerir variantes del menú")
+    } else {
+        ("dale, deja a un agente desarrollando eso, me gusta!, y dame mas ideas de diseño", "dame mas ideas de diseño")
+    };
+    let first = r.aether.say(request).unwrap().reply;
+    let view = r.aether.launch_selection().expect(&first);
+    let chosen = r.aether.choose_launch(&view.id, "claude-opus-5-5", Some("high"), Some("")).unwrap();
+    assert_eq!(chosen.effort.as_deref(), Some("high"));
+    assert!(r.aether.say("sí").unwrap().reply.contains("AUTORIZO PELIGRO"));
+    assert_eq!(t9_spawn_count(&r), 0);
+    let before = r.aether.pending_tasks();
+    let reply = r.aether.say("AUTORIZO PELIGRO").unwrap().reply;
+    assert_eq!(fake.runs.load(Ordering::SeqCst), usize::from(native));
+    assert_eq!(t9_spawn_count(&r), 1);
+    assert!(reply.contains("Creé el worktree") && reply.ends_with("Ideas: agrupa los filtros y permite fijar favoritos."), "{reply}");
+    assert_eq!(before, [pending]);
+    assert!(r.aether.pending_tasks().is_empty() && r.aether.question_expires().is_none());
+}
+
+#[test]
+fn after_action_native_answers_undeclared_request() { mission_and_ideas(true, false); }
+
+#[test]
+fn after_action_envelope_answers_undeclared_request() { mission_and_ideas(false, false); }
+
+#[test]
+fn after_action_native_keeps_uncovered_plan() { mission_and_ideas(true, true); }
+
 #[test]
 fn two_agent_accounting_keeps_the_mission_omitted_by_a_native_reply() {
     use crate::aether::tests::{t9_mission, t9_spawn_count, two_agent_mission_rig, README_SCOPE, TESTS_SCOPE, TWO_AGENT_REQUEST};
