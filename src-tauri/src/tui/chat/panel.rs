@@ -86,6 +86,7 @@ mod conversation;
 mod direct;
 mod export;
 mod find;
+mod details;
 mod mcp;
 mod pipelines;
 mod prompt;
@@ -2520,7 +2521,16 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                             if matches!(event, AetherEvent::Confirm { .. } | AetherEvent::Say { is_final: true, .. } | AetherEvent::Cleared) {
                                 self.tool_started = None;
                             }
+                            // Do not collapse text someone is already reading in a long live draft.
+                            let reading = matches!(event, AetherEvent::Say { is_final: true, .. })
+                                && self.log.draft.is_some()
+                                && (self.selection_held.get() || self.scroll.get() > 0 ||
+                                    self.rendered.get_mut().as_ref().is_some_and(|(_, _, noted)| noted.draft_rows > self.view.get().1));
+                            let replies = self.log.details.replies.len();
                             let applied = self.log.apply(&event);
+                            if reading && self.log.details.replies.len() > replies {
+                                if let Some(last) = self.log.details.replies.back_mut() { last.keep_reading = true; }
+                            }
                             #[cfg(test)]
                             if applied && matches!(&event, AetherEvent::SayDelta { .. }) {
                                 super::super::perf::layout_stream_delta();

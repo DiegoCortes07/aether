@@ -2912,6 +2912,64 @@ fn a_query_with_no_match_says_zero_and_steps_nowhere() {
 }
 
 #[test]
+fn layered_answers_keep_the_conclusion_and_reveal_search_hits_without_losing_state() {
+    let text = "Listo.\n## Qué hizo\nregistró orquídeas\n## Qué falta\nrevisar el jardín";
+    for width in [16, 76] {
+        let (_, _, mut panel) = fixture(vec![turn("aether", text), turn("aether", text)], false);
+        panel.set_view(width, 20);
+        let shown = |p: &Panel| p.rendered_rows().iter().map(ToString::to_string).collect::<Vec<_>>().join("\n");
+        let closed = shown(&panel);
+        assert_eq!(closed.matches("Listo.").count(), 2);
+        assert_eq!(closed.matches("▸").count(), 4);
+        assert!(!closed.contains("registró") && !closed.contains("jardín"));
+        assert_eq!(panel.log().replies(), [text, text]);
+        panel.detail_key(false);
+        assert_eq!(shown(&panel).matches("registró").count(), 1);
+        panel.detail_key(true);
+        panel.detail_key(false);
+        assert_eq!(shown(&panel).matches("jardín").count(), 1);
+        panel.detail_key(false);
+        panel.set_find(Some("jardín"));
+        assert_eq!(panel.find_status(), Some((2, 2)));
+        assert_eq!(shown(&panel).matches("jardín").count(), 2);
+        panel.set_find(None);
+        assert!(!shown(&panel).contains("jardín"));
+        let row = panel.rendered_rows().iter().position(|l| l.to_string().contains('▾')).unwrap();
+        assert!(panel.click_detail(row));
+        assert_eq!(shown(&panel), closed);
+        assert!(!panel.click_detail(0));
+    }
+}
+
+#[test]
+fn layered_answers_keep_a_reading_position_when_a_long_draft_finishes() {
+    let text = "Ya está.\n## Acciones\nuno\ndos\ntres\ncuatro\n## Pasos\ncinco\nseis";
+    let (_, tx, mut panel) = fixture(Vec::new(), false);
+    panel.set_view(36, 4);
+    tx.send(AetherEvent::SayDelta { text: text.into() }).unwrap();
+    assert!(panel.poll());
+    panel.scroll_by(3);
+    let top = panel.transcript_top();
+    tx.send(AetherEvent::Say { text: text.into(), is_final: true }).unwrap();
+    assert!(panel.poll());
+    assert_eq!(panel.transcript_top(), top);
+    assert!(panel.rendered_rows().iter().any(|l| l.to_string().contains("cuatro")));
+}
+
+#[test]
+fn layered_answers_leave_urgent_sections_code_and_short_messages_readable() {
+    for text in ["Texto breve", "Listo.\n## Nota\nbreve", "## Conclusión\nprimera línea",
+        "Texto\n```md\n## No es título\nejemplo\n```",
+        "Listo.\n## Error\nsin conexión\n## Peligro\nborra datos\n## Confirmación\nEscribe sí\n## Paso\n¿Continuamos?"] {
+        let panel = fixture(vec![turn("aether", text)], false).2;
+        panel.set_view(70, 20);
+        let rows = panel.rendered_rows();
+        assert!(!rows.iter().any(|line| line.to_string().contains('▸')), "{text}");
+        assert!(rows.iter().any(|line| line.to_string().contains(text.lines().filter(|s| *s != "```").last().unwrap())), "{text}");
+    }
+}
+
+#[test]
 fn the_chat_search_only_matches_what_the_log_draws() {
     // An escape sequence is cleaned out of the log and the Markdown marks of an answer are drawn, not shown: neither can be
     // found. The words they surrounded are.

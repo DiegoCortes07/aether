@@ -105,6 +105,7 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 
 mod panel;
+mod details;
 mod merge;
 mod context_window;
 mod mission_card;
@@ -343,6 +344,7 @@ fn tool_cell_clip(text: &str, width: usize) -> String {
 #[derive(Debug, Default)]
 pub(super) struct Log {
     entries: VecDeque<Entry>,
+    details: details::Details,
     /// The exact redundant success message of an already visible launch, consumed once.
     launch_echo: Option<String>,
     plan_open: bool,
@@ -440,21 +442,23 @@ struct Slot {
 struct Rendering {
     width: usize,
     lines: Vec<Line<'static>>,
+    headings: Vec<details::Heading>,
     hits: Vec<selector::Hit>,
 }
 
 impl Rendering {
     fn new(entry: &Entry, width: usize, place: Place) -> Self {
         let mut hits = Vec::new();
-        let lines = entry_lines(entry, width, place, &mut hits);
+        let mut headings = Vec::new();
+        let lines = entry_lines(entry, width, place, &mut hits, &mut headings);
         #[cfg(test)]
         super::perf::layout_entry_miss(entry, lines.len());
-        Self { width, lines, hits }
+        Self { width, lines, hits, headings }
     }
 
-    fn draw(&self, hits: &mut Vec<selector::Hit>) -> Vec<Line<'static>> {
+    fn draw(&self, hits: &mut Vec<selector::Hit>, view: &mut details::View<'_>) -> Vec<Line<'static>> {
         hits.extend_from_slice(&self.hits);
-        self.lines.clone()
+        if self.headings.is_empty() { self.lines.clone() } else { view.project(&self.lines, &self.headings) }
     }
 }
 
@@ -481,7 +485,7 @@ impl Laid {
     }
 
     /// `entry_lines`, laid out once for an entry, a width and a place.
-    fn lines(&mut self, entry: &Entry, width: usize, place: Place, hits: &mut Vec<selector::Hit>) -> Vec<Line<'static>> {
+    fn lines(&mut self, entry: &Entry, width: usize, place: Place, hits: &mut Vec<selector::Hit>, view: &mut details::View<'_>) -> Vec<Line<'static>> {
         let (pass, key) = (self.pass, Self::key(entry));
         if let Some(slot) = self.slots.get_mut(&key).and_then(|slots| slots.iter_mut().find(|slot| slot.place == place && slot.entry == *entry)) {
             slot.seen = pass;
@@ -495,7 +499,7 @@ impl Laid {
                     }
                 }
             }
-            return slot.latest.draw(hits);
+            return slot.latest.draw(hits, view);
         }
 
         // No exact entry/place match: this draft supersedes the previously cached one, even on a partial walk.
@@ -525,7 +529,7 @@ impl Laid {
         } else {
             Rendering::new(entry, width, place)
         };
-        let lines = latest.draw(hits);
+        let lines = latest.draw(hits, view);
         self.slots.entry(key).or_default().push(Slot { entry: entry.clone(), place, latest, alternate: None, seen: pass });
         if place.draft { self.draft_key = Some(key); }
         self.kept += 1;
@@ -586,7 +590,7 @@ impl Laid {
         };
         #[cfg(test)]
         super::perf::layout_entry_miss(_entry, lines.len());
-        Rendering { width, lines, hits: Vec::new() }
+        Rendering { width, lines, hits: Vec::new(), headings: Vec::new() }
     }
 
     fn forget_draft(&mut self) {
@@ -782,6 +786,8 @@ impl Log {
         let tail: Vec<Entry> = self.entries.drain(at..).skip(1).filter(|e| matches!(e, Entry::Output { .. } | Entry::Usage(_))).collect();
         self.entries.extend(tail);
         self.entries.retain(|e| !matches!(e, Entry::Context(_)));
+        self.details.replies.truncate(self.replies().len());
+        self.details.focus = None;
         self.plan_open = false;
         self.draft = None;
         true
@@ -791,6 +797,8 @@ impl Log {
     /// counting so «nuevos» stays right.
     pub(super) fn clear(&mut self) {
         self.entries.clear();
+        self.details.replies.clear();
+        self.details.focus = None;
         self.launch_echo = None;
         self.plan_open = false;
         self.draft = None;
@@ -875,6 +883,7 @@ impl Log {
         // These live rows must not become the last entry over a streaming draft or a confirmation awaiting its Say.
         if matches!(self.entries.back(), Some(Entry::Aether { is_final: false, .. })) ||
             (self.asked.is_some() && matches!(self.entries.back(), Some(Entry::Confirm { .. }))) {
+            if matches!(entry, Entry::Aether { is_final: true, .. }) { self.details.replies.push_back(Default::default()); }
             self.entries.insert(self.entries.len() - 1, entry);
             self.pushed += 1;
             self.trim();
@@ -914,6 +923,7 @@ impl Log {
     }
 
     fn push_clean(&mut self, entry: Entry) {
+        if matches!(entry, Entry::Aether { is_final: true, .. }) { self.details.replies.push_back(Default::default()); }
         self.entries.push_back(entry);
         self.pushed += 1;
         self.trim();
@@ -925,7 +935,13 @@ impl Log {
         let bytes = |entry: &Entry| match entry { Entry::Aether { text, .. } => text.len(), _ => 0 };
         let mut total = self.entries.iter().map(bytes).sum::<usize>();
         while self.entries.len() > MAX_ENTRIES || total > ANSWER_BUDGET {
-            if let Some(entry) = self.entries.pop_front() { total -= bytes(&entry); }
+            if let Some(entry) = self.entries.pop_front() {
+                total -= bytes(&entry);
+                if matches!(entry, Entry::Aether { is_final: true, .. }) {
+                    self.details.replies.pop_front();
+                    self.details.focus = None;
+                }
+            }
         }
     }
 
@@ -1613,8 +1629,9 @@ fn numbered(body: &str) -> Option<(&str, &str)> {
 ///   number, in bold cyan.
 /// - `> ` is a quote: italic behind a bar. A line of only `---`, `***` or `___` is a faint rule.
 /// - `**bold**` is bold gold and `` `code` `` a cyan chip, inline. Anything else is plain text.
-fn answer_body(text: &str, inner: usize) -> Vec<Line<'static>> {
-    let mut lines = markdown(text, inner, Paper::CHAT);
+fn answer_body(text: &str, inner: usize, headings: &mut Vec<details::Heading>) -> Vec<Line<'static>> {
+    let mut lines = markdown_tracked(text, inner, Paper::CHAT, Some(headings));
+    details::eligible(text, lines.len(), headings);
     // Decoration belongs only to final prose, never to the shared detail/approval renderer.
     if text.chars().count() >= 180 && !text.starts_with("Para esto necesito tu OK:") {
         accent_prose(&mut lines);
@@ -1699,6 +1716,10 @@ fn accent_prose(lines: &mut [Line<'static>]) {
 /// `answer_body` on any `paper`: the same Markdown look for `inner` columns, on the paper's ground and behind its lead.
 /// The detail panel draws an agent's last message with it (`Paper::flush`), so an agent's words and AETHER's read alike.
 pub(super) fn markdown(text: &str, inner: usize, paper: Paper) -> Vec<Line<'static>> {
+    markdown_tracked(text, inner, paper, None)
+}
+
+fn markdown_tracked(text: &str, inner: usize, paper: Paper, mut headings: Option<&mut Vec<details::Heading>>) -> Vec<Line<'static>> {
     let room = inner.saturating_sub(paper.indent).clamp(1, paper.widest);
     let code_room = inner.saturating_sub(paper.indent + 3).max(1);
     let code = Style::new().fg(CODE).bg(CODE_BG);
@@ -1737,12 +1758,16 @@ pub(super) fn markdown(text: &str, inner: usize, paper: Paper) -> Vec<Line<'stat
         let heading = body.trim_start_matches('#');
         let level = body.len() - heading.len();
         if (1..=6).contains(&level) && heading.starts_with(' ') {
+            let first = out.len();
             let style = base().fg(level_colour(level - 1)).add_modifier(Modifier::BOLD);
             let (pairs, mut open) = (pairs_of(heading), Marks::default());
             for row in last::wrap(heading.trim(), room) {
                 let mut spans = paper.lead();
                 spans.extend(inline(&row, style, style, pairs, &mut open));
                 out.push(Line::from(spans));
+            }
+            if let Some(sections) = headings.as_deref_mut() {
+                sections.push(details::Heading { source: at - 1, first, body: out.len(), end: 0 });
             }
             continue;
         }
@@ -2284,7 +2309,7 @@ fn extend_trail(lines: &mut [Line<'static>]) {
 
 /// The lines of one entry for `width` columns (margin included), in its `place`. An entry whose selector is open adds
 /// the cells of its buttons to `hits`, in its own rows and columns.
-fn entry_lines(entry: &Entry, width: usize, place: Place, hits: &mut Vec<selector::Hit>) -> Vec<Line<'static>> {
+fn entry_lines(entry: &Entry, width: usize, place: Place, hits: &mut Vec<selector::Hit>, headings: &mut Vec<details::Heading>) -> Vec<Line<'static>> {
     let inner = width.saturating_sub(2 * MARGIN).max(1);
     let muted = Style::new().fg(MUTED).bg(NIGHT);
     let aether = base().fg(LAVENDER);
@@ -2295,7 +2320,7 @@ fn entry_lines(entry: &Entry, width: usize, place: Place, hits: &mut Vec<selecto
             line.spans.insert(0, margin());
             line
         }).collect(),
-        Entry::Aether { text, is_final: true } => headed(answer_body(text, inner), aether.add_modifier(Modifier::BOLD)),
+        Entry::Aether { text, is_final: true } => headed(answer_body(text, inner, headings), aether.add_modifier(Modifier::BOLD)),
         Entry::Aether { text, is_final: false } if place.draft => {
             let mut lines = markdown(&provisional(text), inner, Paper::CHAT);
             mute_sources_footer(&mut lines);
@@ -2483,6 +2508,8 @@ struct Newest {
 /// What a walk over the whole log notes besides its rows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Noted {
+    draft_rows: usize,
+    titles: Vec<details::Title>,
     /// First row of each user message, counting from the bottom, newest first.
     questions: Vec<usize>,
     /// The buttons of every open selector.
@@ -2524,6 +2551,7 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, mut noted: Option<
     let mut answered = false;
     // Whether the turn of the entry the walk is at ended in an error.
     let mut broke = false;
+    let mut reply = log.details.replies.len();
     for (index, entry) in log.entries.iter().enumerate().rev() {
         let fold = match entry {
             Entry::Tool { expanded: true, .. } => Fold::Open,
@@ -2542,7 +2570,9 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, mut noted: Option<
         let mut hits = Vec::new();
         // A call that waits says so on its row, unless its question is an open card below it: then the card says it.
         let carded = fold == Fold::Pending && open_card.is_some_and(|card| card > index);
-        let mut lines = if fold == Fold::Hidden || carded { Vec::new() } else { laid.lines(entry, width, place, &mut hits) };
+        if matches!(entry, Entry::Aether { is_final: true, .. }) { reply = reply.saturating_sub(1); }
+        let mut view = details::View { reply, state: &log.details, titles: Vec::new() };
+        let mut lines = if fold == Fold::Hidden || carded { Vec::new() } else { laid.lines(entry, width, place, &mut hits, &mut view) };
         let previous = index.checked_sub(1).and_then(|i| log.entries.get(i));
         // What stands above the answer and could be read as part of it: an open trail, or a step said on the way (right
         // above it, or above the activity that followed). Under a closed activity alone the answer's own mark is enough.
@@ -2556,6 +2586,7 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, mut noted: Option<
             }
             let label = Line::from(vec![margin(), Span::styled("✧ Respuesta", base().fg(LAVENDER).add_modifier(Modifier::BOLD))]);
             lines.splice(0..0, [label, Line::default()]);
+            for title in &mut view.titles { title.up += 2; }
         }
         // A blank row under every entry but the calls inside one activity and the entry an answer's options or its open
         // suggestions hug. (Nor under a call with no row and no summary above it, nor under closed suggestions: they
@@ -2591,6 +2622,11 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, mut noted: Option<
             // Counted from the newest row: the last of these rows is `total_rows` rows above it. (Only a card, an
             // answer's options and its suggestions have buttons, and none gets the «Respuesta» rows above.)
             let below = total_rows + lines.len();
+            if place.draft { noted.draft_rows = lines.len(); }
+            for mut title in view.titles.into_iter().rev() {
+                title.up = below - 1 - title.up;
+                noted.titles.push(title);
+            }
             if matches!(entry, Entry::User(_)) && !lines.is_empty() {
                 noted.questions.push(below - 1);
             }
@@ -2993,6 +3029,9 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
     let (shown, below) = (lines.len(), panel.scroll_offset());
     let seen = |up: usize| (below + shown).checked_sub(up + 1).filter(|row| *row < shown);
     if let Some(row) = panel.focused_activity().and_then(|activity| seen(activity.up)) { focus_activity(&mut lines[row], width); }
+    if let Some(row) = panel.focused_detail().and_then(seen) {
+        lines[row].style = lines[row].style.add_modifier(Modifier::UNDERLINED);
+    }
     let newest = panel.newest();
     if let Some(row) = newest.code.and_then(seen) { remind_copy(&mut lines[row]); }
     for (arrival, at) in panel.arriving() {

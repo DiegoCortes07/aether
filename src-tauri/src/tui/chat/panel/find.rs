@@ -27,6 +27,13 @@ impl Panel {
     /// The query of the open chat search (`None`: closed), as the key machine holds it. A new query goes to its newest
     /// match; the same one changes nothing. True when what is drawn changed.
     pub(in crate::tui) fn set_find(&mut self, query: Option<&str>) -> bool {
+        // Search the original projection, without changing any manually opened section.
+        let searching = query.is_some_and(|text| !text.is_empty());
+        if self.log.details.searching != searching {
+            self.log.details.searching = searching;
+            self.rendered.take();
+            self.scroll.set(self.scroll.get().min(self.max_scroll()));
+        }
         match (query, self.find.as_ref()) {
             (None, None) => false,
             (None, Some(_)) => {

@@ -2783,6 +2783,11 @@ where
                 let view = mouse::View { area: Rect::new(0, 0, size.width, size.height), content: board.content(), modal: state.modal.is_some(), help: state.modal == Some(Modal::Legend), chat: chatting(&state), picker: &picker, preview: preview.as_ref(), input_rows: input_rows(&state, Rect::new(0, 0, size.width, size.height), None) };
                 let now = crate::collector::now_ms();
                 let action = match mouse::act_choosing(&view, screen, event, &buttons) {
+                    Action::FocusInput if transcript.is_some_and(|area| area.contains(Position::new(event.column, event.row))
+                        && panel.as_mut().is_some_and(|p| p.click_detail(p.transcript_top() + usize::from(event.row - area.y)))) => {
+                        selection = None;
+                        Action::Redraw
+                    }
                     // The same effect as `i`: only the focus moves, nothing is typed (S14).
                     Action::FocusInput if state.focus == Focus::Input => Action::None,
                     Action::FocusInput => {
@@ -3048,6 +3053,8 @@ where
         if let Some(panel) = panel.as_mut() {
             match action {
                 Action::ToggleMergeActivity => panel.merges.toggle(),
+                Action::NextDetail => panel.detail_key(true),
+                Action::ToggleDetail => panel.detail_key(false),
                 Action::DraftMergeAction if state.text().is_empty() => {
                     if let Some(draft) = panel.merges.draft() { state.fill(&draft); }
                 }

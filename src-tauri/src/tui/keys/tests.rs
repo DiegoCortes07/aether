@@ -640,6 +640,17 @@ fn kev(code: K, mods: M) -> KeyEvent {
 }
 
 #[test]
+fn layered_answers_use_only_plain_alt_in_the_composer() {
+    let mut s = State::default();
+    s.handle(ch('i'));
+    s.handle(ch('a'));
+    assert_eq!(s.handle(kev(K::Char('s'), M::ALT)), Action::NextDetail);
+    assert_eq!(s.handle(kev(K::Char('o'), M::ALT)), Action::ToggleDetail);
+    assert_eq!(s.handle(kev(K::Char('o'), M::CONTROL)), Action::ToggleToolDetail);
+    assert_eq!(s.text(), "a");
+}
+
+#[test]
 fn page_keys_and_ctrl_arrows_scroll_the_chat_in_both_focuses_and_never_type() {
     for focus_input in [false, true] {
         let mut s = State::default();

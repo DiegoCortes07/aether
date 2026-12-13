@@ -388,6 +388,8 @@ pub(crate) enum Action {
     /// A chat scroll key (rule 6).
     ChatScroll(Scroll),
     ToggleToolDetail,
+    NextDetail,
+    ToggleDetail,
     ToggleMergeActivity,
     DraftMergeAction,
     /// Mouse (T18b, S25): a click on tree line `line` of the radar selects it; `fold` (a click on a project header's own
@@ -1301,6 +1303,8 @@ impl State {
         if self.focus == Focus::Input && self.search.is_none() && key.modifiers == KeyModifiers::ALT {
             match key.code {
                 KeyCode::Char('r' | 'R') if key.kind == KeyEventKind::Press => return Action::DraftMergeAction,
+                KeyCode::Char('s' | 'S') if !self.command_mode && key.kind == KeyEventKind::Press => return Action::NextDetail,
+                KeyCode::Char('o' | 'O') if !self.command_mode && key.kind == KeyEventKind::Press => return Action::ToggleDetail,
                 _ => {}
             }
         }
