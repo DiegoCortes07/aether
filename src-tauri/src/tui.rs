@@ -2168,6 +2168,8 @@ where
     let mut own_read: Option<std::time::Instant> = None;
     // Draws a frame with the selection painted over it and returns the selection's text, read from that same frame.
     let draw = |terminal: &mut Terminal<B>, state: &State, hud: Option<&HudModel>, board: &Board, picker: &Picker, panel: Option<&Panel>, selection: Option<&mut selection::Selection>, attached: Option<&mut terminal_view::Attached>| {
+        #[cfg(all(test, windows))]
+        let _draw = perf::hosted_latency::timer("draw");
         let mut text = String::new();
         terminal
             .draw(|frame| {
@@ -2498,6 +2500,8 @@ where
                     continue;
                 }
                 last_tick = std::time::Instant::now();
+                #[cfg(all(test, windows))]
+                let tick = perf::hosted_latency::timer("periodic");
                 let now = hud();
                 let groups = board.sync_missions(panel.as_ref(), crate::collector::now_ms());
                 let panels = pace.sync(&mut board, &mut mirror) || groups;
@@ -2530,6 +2534,8 @@ where
                 let fit = state.fit;
                 sync_fit(&mut state, Rect::new(0, 0, size.width, size.height), board.content(), now.as_ref().map(|hud| &hud.quota));
                 let refit = state.fit != fit;
+                #[cfg(all(test, windows))]
+                drop(tick);
                 if now != shown || panels || chat || disarmed || output || hint_expired || mentioned || refit || screened || changed {
                     shown = now;
                     sync_model_names(&mut state, panel.as_ref());

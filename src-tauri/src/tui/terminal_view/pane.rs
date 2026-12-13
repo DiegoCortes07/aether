@@ -188,6 +188,8 @@ impl Term {
 }
 
 pub(crate) fn lock(term: &Mutex<Term>) -> MutexGuard<'_, Term> {
+    #[cfg(all(test, windows))]
+    let _wait = crate::tui::perf::hosted_latency::timer("lock");
     term.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -200,8 +202,14 @@ fn sink(id: String, term: Arc<Mutex<Term>>, dirty: Arc<AtomicBool>, commands: Sy
         }
         let mut term = lock(&term);
         match event {
-            TermEvent::Output { data, snapshot, .. } => match base64::decode(&data) {
+            TermEvent::Output { data, snapshot, .. } => match {
+                #[cfg(all(test, windows))]
+                let _decode = snapshot.then(|| crate::tui::perf::hosted_latency::timer("decode"));
+                base64::decode(&data)
+            } {
                 Some(bytes) => {
+                    #[cfg(all(test, windows))]
+                    let _feed = snapshot.then(|| crate::tui::perf::hosted_latency::timer("replay"));
                     term.feed(&bytes, snapshot);
                     let answers = term.answers();
                     if !answers.is_empty() && commands.try_send(Command::Input(answers)).is_err() {
