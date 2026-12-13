@@ -65,7 +65,9 @@ impl Aether {
         let opencode = self.opencode_source_store();
         jobs.push(Box::new(move || listed(|cursor| opencode.list(cursor, 50), 1)));
         let mut ids = gather(jobs, BUILD_CAP, &self.stop);
-        ids.extend(self.assistant.events().into_iter().map(|e| e.session_id));
+        let live = self.assistant.events();
+        let own = crate::assistant::inference_sessions(&live);
+        ids.extend(live.iter().filter(|e| !own.contains(e.session_id.as_str())).map(|e| e.session_id.clone()));
         let hidden: HashSet<String> = self.hidden_session_ids().into_iter().map(|h| h.to_ascii_lowercase()).collect();
         ids.into_iter().map(|id| id.rsplit(':').next().unwrap_or(&id).to_ascii_lowercase()).filter(|id| !hidden.contains(id)).collect()
     }

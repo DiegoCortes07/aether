@@ -5,7 +5,9 @@
 //! AETHER's own conversation is stored separately in `aether_turns` until cleared.
 //! Live observation is best effort: a database failure must never stop the event path, so `observe`
 //! swallows its own failures (counted by `write_failures`, kept pending and retried); explicit store operations return fixed errors.
-use crate::assistant::{classify_file_tool, clean, fmt_utc, norm, short_session, split_detail_path, INFERENCE_MARKER};
+use crate::assistant::{classify_file_tool, clean, fmt_utc, norm, short_session, split_detail_path};
+#[cfg(test)]
+use crate::assistant::INFERENCE_MARKER;
 use crate::model::{AgentEvent, Kind, Status};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -588,7 +590,7 @@ impl Memory {
             if e.model.is_some() { acc.model = e.model.clone(); }
             if let Some(p) = e.project.as_deref().filter(|p| !p.trim().is_empty()) { acc.project = Some(norm(p)); }
             else if acc.project.is_none() { acc.project = inherited; }
-            if [e.text.as_deref(), e.detail.as_deref()].into_iter().flatten().any(|t| t.trim_start().starts_with(INFERENCE_MARKER)) {
+            if crate::assistant::is_own_inference_event(e) {
                 acc.inference = true;
             }
             if let (Some(tool), Some(detail)) = (e.tool.as_deref(), e.detail.as_deref()) {

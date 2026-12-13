@@ -458,11 +458,127 @@ pub fn norm(p: &str) -> String {
     if cfg!(windows) { s.to_lowercase() } else { s }
 }
 
-fn inference_sessions(events: &[AgentEvent]) -> HashSet<&str> {
-    events.iter()
-        .filter(|e| [e.text.as_deref(), e.detail.as_deref()].into_iter().flatten().any(|t| t.trim_start().starts_with(INFERENCE_MARKER)))
+/// Whether text starts with Radar's own-inference marker (ignoring leading whitespace).
+pub(crate) fn starts_with_inference_marker(text: &str) -> bool {
+    text.trim_start().starts_with(INFERENCE_MARKER)
+}
+
+fn norm_workspace(path: &str) -> String {
+    let stripped = path.strip_prefix(r"\\?\UNC\").map(|rest| format!("//{rest}"))
+        .or_else(|| path.strip_prefix(r"\\?\").map(str::to_owned))
+        .or_else(|| path.strip_prefix("//?/UNC/").map(|rest| format!("//{rest}")))
+        .or_else(|| path.strip_prefix("//?/").map(str::to_owned))
+        .unwrap_or_else(|| path.to_owned());
+    norm(&stripped)
+}
+
+/// Radar-owned assistant workspace roots (AGY, Claude, Codex, OpenCode and their subfolders).
+/// Never a user project folder.
+pub(crate) fn assistant_workspace_roots() -> Vec<std::path::PathBuf> {
+    use std::path::PathBuf;
+    let mut raw = Vec::with_capacity(4);
+    let default_base = crate::platform_paths::local_state_dir_or_temp();
+    raw.push(default_base.join("assistant"));
+    if let Some(dir) = std::env::var_os("AGENT_RADAR_ASSISTANT_DIR").filter(|d| !d.is_empty()) {
+        raw.push(PathBuf::from(dir));
+    }
+    raw.push(default_base.join("assistant-opencode"));
+    if let Some(dir) = std::env::var_os("AGENT_RADAR_ASSISTANT_OPENCODE_DIR").filter(|d| !d.is_empty()) {
+        raw.push(PathBuf::from(dir));
+    }
+    let mut out = Vec::with_capacity(raw.len() * 2);
+    let mut seen = HashSet::new();
+    for root in raw {
+        for candidate in [Some(root.clone()), root.canonicalize().ok()].into_iter().flatten() {
+            let key = norm_workspace(&candidate.to_string_lossy());
+            if !key.is_empty() && seen.insert(key) {
+                out.push(candidate);
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn path_under_roots(path: &str, roots: &[std::path::PathBuf]) -> bool {
+    let candidate = norm_workspace(path);
+    if candidate.is_empty() { return false; }
+    roots.iter().any(|root| {
+        let base = norm_workspace(&root.to_string_lossy());
+        !base.is_empty()
+            && (candidate == base || candidate.strip_prefix(&base).is_some_and(|rest| rest.starts_with('/')))
+    })
+}
+
+/// Whether `path` is one of Radar's own assistant workspaces (exact match or a subfolder inside it).
+pub(crate) fn is_assistant_workspace(path: &str) -> bool {
+    path_under_roots(path, &assistant_workspace_roots())
+}
+
+/// How Claude Code encodes a working directory into a folder name under `~/.claude/projects/`.
+pub(crate) fn claude_encoded_dir(path: &str) -> String {
+    let stripped = path.strip_prefix(r"\\?\UNC\").map(|rest| format!("//{rest}"))
+        .or_else(|| path.strip_prefix(r"\\?\").map(str::to_owned))
+        .or_else(|| path.strip_prefix("//?/UNC/").map(|rest| format!("//{rest}")))
+        .or_else(|| path.strip_prefix("//?/").map(str::to_owned))
+        .unwrap_or_else(|| path.to_owned());
+    let trimmed = stripped.trim_end_matches(['/', '\\']);
+    trimmed.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
+}
+
+fn norm_encoded(name: &str) -> String {
+    if cfg!(windows) { name.to_ascii_lowercase() } else { name.to_owned() }
+}
+
+/// Whether a `~/.claude/projects/<dir>` folder name is an exact Radar-owned assistant workspace folder.
+pub(crate) fn is_assistant_claude_project_dir(dir_name: &str) -> bool {
+    let wanted = norm_encoded(dir_name);
+    if wanted.is_empty() { return false; }
+    assistant_workspace_roots().into_iter().any(|root| {
+        [
+            root.clone(),
+            root.join("claude"),
+            root.join("claude").join("web-search"),
+            root.join("codex"),
+        ].into_iter().any(|p| norm_encoded(&claude_encoded_dir(&p.to_string_lossy())) == wanted)
+    })
+}
+
+/// Whether a `~/.claude/projects/<dir>` folder name could belong to a Radar-owned assistant subfolder,
+/// so its transcript head should be inspected.
+pub(crate) fn maybe_assistant_claude_project_dir(dir_name: &str) -> bool {
+    let wanted = norm_encoded(dir_name);
+    if wanted.is_empty() { return false; }
+    assistant_workspace_roots().into_iter().any(|root| {
+        let base = norm_encoded(&claude_encoded_dir(&root.to_string_lossy()));
+        !base.is_empty() && (wanted == base || wanted.strip_prefix(&base).is_some_and(|r| r.starts_with('-')))
+    })
+}
+
+/// Whether an event belongs to Radar's own assistant/engine inference (by marker or assistant workspace).
+pub(crate) fn is_own_inference_event(e: &AgentEvent) -> bool {
+    [e.text.as_deref(), e.detail.as_deref()]
+        .into_iter()
+        .flatten()
+        .any(starts_with_inference_marker)
+        || e.project.as_deref().is_some_and(is_assistant_workspace)
+}
+
+pub(crate) fn inference_sessions(events: &[AgentEvent]) -> HashSet<&str> {
+    let mut own: HashSet<&str> = events.iter()
+        .filter(|e| is_own_inference_event(e))
         .map(|e| e.session_id.as_str())
-        .collect()
+        .collect();
+    if own.is_empty() { return own; }
+    for _ in 0..4 {
+        let before = own.len();
+        for e in events {
+            if e.parent_session_id.as_deref().is_some_and(|p| own.contains(p)) {
+                own.insert(e.session_id.as_str());
+            }
+        }
+        if own.len() == before { break; }
+    }
+    own
 }
 
 /// session -> its project; `None` when the session reports more than one project (never guessed).
@@ -1008,11 +1124,13 @@ fn turn_end_state(e: &AgentEvent, asked_last: bool, child: bool) -> &'static str
 /// `ended`. What a sub-agent does inside its parent's session (`in_session_actor`) moves only the parent's clock and
 /// its permission waits, never its state, model or tools: the parent's own `Agent` call says it is busy.
 pub(crate) fn session_rows(events: &[AgentEvent]) -> Vec<SessionRow> {
+    let own = inference_sessions(events);
     let mut projects = session_projects(events);
     let mut order: Vec<&str> = Vec::new();
     let mut by: HashMap<&str, RowAcc<'_>> = HashMap::new();
     for e in events {
         let sid = e.session_id.as_str();
+        if own.contains(sid) { continue; }
         // Gentle Shell lineage announcements and retained transcript summaries contribute
         // identity/project metadata. They are not new work for a session we already know.
         let revoked = crate::pi_session::is_lineage_revocation(e);
@@ -1068,11 +1186,13 @@ pub(crate) fn actor_of_row_id(id: &str) -> Option<(&str, &str)> {
 /// mark is seen, and ends with its parent. Only the terminal's radar asks for these rows; AETHER's own readings keep
 /// listing such sub-agents inside their session.
 pub(crate) fn session_rows_with_actors(events: &[AgentEvent]) -> Vec<SessionRow> {
+    let own = inference_sessions(events);
     let mut rows = session_rows(events);
     enum ProjectTrack<'a> { Unset, One(String, &'a str), Conflict }
     let mut order: Vec<(&str, &str)> = Vec::new();
     let mut by: HashMap<(&str, &str), (RowAcc<'_>, ProjectTrack<'_>)> = HashMap::new();
     for e in events {
+        if own.contains(e.session_id.as_str()) { continue; }
         let marked = (e.agent == crate::model::Agent::Claude && e.parent_session_id.is_none() && e.actor_id.is_none()
             && matches!(e.kind, Kind::SubagentStart | Kind::SubagentEnd))
             .then(|| e.call_id.as_deref().filter(|id| !id.is_empty()).map(|id| id.strip_prefix("agent-").unwrap_or(id)))
@@ -2027,8 +2147,10 @@ mod states_tests;
 /// Sessions whose most recent event is a permission request nobody has answered yet: their agent is
 /// waiting at its own prompt. (Conservative: it stays so until the session emits something else.)
 pub fn waiting_sessions(events: &[AgentEvent]) -> Vec<String> {
+    let own = inference_sessions(events);
     let mut last: HashMap<&str, (u64, Kind)> = HashMap::new();
     for e in events {
+        if own.contains(e.session_id.as_str()) { continue; }
         let entry = last.entry(e.session_id.as_str()).or_insert((e.ts, e.kind));
         if e.ts >= entry.0 { *entry = (e.ts, e.kind); }
     }

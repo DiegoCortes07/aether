@@ -9,7 +9,9 @@
 //! Only fresh events count: replayed history is never news, so it cannot raise or keep an alert.
 //! An alert opens once, is announced through the sink, and is announced again as `resolved` when
 //! its condition clears. State is bounded: sessions are evicted when idle and touches are pruned.
-use crate::assistant::{classify_file_tool, clean, norm, split_detail_path, INFERENCE_MARKER};
+use crate::assistant::{classify_file_tool, clean, norm, split_detail_path};
+#[cfg(test)]
+use crate::assistant::INFERENCE_MARKER;
 use crate::model::{AgentEvent, Confidence, Kind, Status};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -197,7 +199,7 @@ impl Monitor {
 
     fn apply(st: &mut State, out: &mut Vec<Alert>, e: &AgentEvent, now: u64) {
         let sid = e.session_id.clone();
-        if [e.text.as_deref(), e.detail.as_deref()].into_iter().flatten().any(|t| t.trim_start().starts_with(INFERENCE_MARKER)) {
+        if crate::assistant::is_own_inference_event(e) {
             st.sessions.entry(sid.clone()).or_default().ignored = true;
         }
         let replayed = e.id.starts_with("bf-") || now.saturating_sub(e.ts) > FRESH_MS;

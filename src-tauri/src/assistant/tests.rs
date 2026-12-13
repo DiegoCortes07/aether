@@ -1193,3 +1193,47 @@ fn the_first_prompt_with_captured_text_is_kept_and_never_overwritten() {
     assert_eq!(first("blank"), None, "detail is not prompt text");
     assert_eq!(rows.iter().find(|r| r.id == "blank").unwrap().prompt.as_deref(), Some("solo detalle"));
 }
+
+#[test]
+fn assistant_workspace_matching_is_exact_and_ignores_sibling_user_folders() {
+    let claude_ws = provider_workspace("claude");
+    let codex_ws = provider_workspace("codex");
+    let web_search_ws = claude_ws.join("web-search");
+    let opencode_ws = crate::platform_paths::local_state_dir_or_temp().join("assistant-opencode");
+    assert!(is_assistant_workspace(&claude_ws.to_string_lossy()));
+    assert!(is_assistant_workspace(&codex_ws.to_string_lossy()));
+    assert!(is_assistant_workspace(&web_search_ws.to_string_lossy()));
+    assert!(is_assistant_workspace(&opencode_ws.to_string_lossy()));
+    assert!(is_assistant_claude_project_dir(&claude_encoded_dir(&claude_ws.to_string_lossy())));
+    assert!(is_assistant_claude_project_dir(&claude_encoded_dir(&codex_ws.to_string_lossy())));
+
+    let roots = vec![std::path::PathBuf::from("C:/Users/dev/AppData/Local/agent-radar/assistant")];
+    assert!(path_under_roots(r"C:\Users\dev\AppData\Local\agent-radar\assistant\claude", &roots));
+    assert!(path_under_roots(r"\\?\C:\Users\dev\AppData\Local\agent-radar\assistant\claude\", &roots));
+    assert!(!path_under_roots(r"C:\Users\dev\AppData\Local\agent-radar\assistant-user-project", &roots), "sibling prefix must never match");
+    assert!(!path_under_roots(r"C:\Users\dev\claude", &roots), "unrelated folder named claude must never match");
+}
+
+#[test]
+fn session_rows_and_actors_exclude_own_engine_sessions_by_workspace_or_marker_and_keep_real_sessions() {
+    let claude_ws = provider_workspace("claude").to_string_lossy().into_owned();
+    let mut own_ws = agent_ev(Agent::Claude, "motor-claude", Some(&claude_ws), Kind::Prompt, 10);
+    own_ws.text = Some("hola".into());
+    let mut own_sub = agent_ev(Agent::Claude, "motor-claude", Some(&claude_ws), Kind::ToolStart, 11);
+    own_sub.actor_id = Some("a1".into());
+    own_sub.actor = Some("subagent".into());
+    let mut own_child = agent_ev(Agent::Claude, "motor-child", None, Kind::Prompt, 12);
+    own_child.parent_session_id = Some("motor-claude".into());
+
+    let mut own_mark = agent_ev(Agent::Codex, "motor-codex", Some("C:/other"), Kind::Prompt, 20);
+    own_mark.text = Some(format!("{INFERENCE_MARKER}\nsummarise"));
+
+    let mut real_claude = agent_ev(Agent::Claude, "real-claude", Some("C:/work/claude"), Kind::Prompt, 30);
+    real_claude.text = Some(format!("mentions {INFERENCE_MARKER} mid-text"));
+
+    let events = vec![own_ws, own_sub, own_child, own_mark, real_claude];
+    let rows = session_rows(&events);
+    assert_eq!(rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), vec!["real-claude"]);
+    let actor_rows = session_rows_with_actors(&events);
+    assert_eq!(actor_rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), vec!["real-claude"]);
+}
