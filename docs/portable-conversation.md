@@ -47,3 +47,21 @@ handoff. OpenCode always keeps it; AGY can shorten it only after a verified
 replay. A worker must match both key and current cursor, have been idle less
 than 60 seconds, and support fresh authority. Production CLIs remain
 per-turn here. Only the isolated pilots can park a worker.
+
+## Local context budget
+
+The transport's input cap is in UTF-8 bytes, not tokens. Recompute the
+history allowance for the selected provider and model at each step.
+Local, Claude Haiku and the two named Luna profiles use at most the
+64 KiB history profile (12 entries, 800 characters of assistant text);
+other models scale with the transport up to 48 entries and 3,200 characters.
+These are conservative Aether policies, not advertised model windows.
+
+Charge policy, current request, summary, world, suffix, digest and native
+catalog before assembling a larger window. Reserve the current results
+(at least 1/16), reply (1/32, or 1/16 for compact profiles) and margin
+(1/32). These are history allowances, not provider output guarantees.
+Under pressure remove older turns before cutting the world or shortening
+tool envelopes. Never offer a clipped original as a quotation. A bare
+small prompt without results keeps the legacy fit. No new native
+compaction is assumed: keep the last valid local summary on failure.

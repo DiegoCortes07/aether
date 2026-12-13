@@ -762,16 +762,17 @@ impl Aether {
         // Only the engine's own prefetch data line says «no functions»; it is swapped as an element, never inside a text.
         for line in results.iter_mut().filter(|r| r.as_str() == super::PREFETCH_DATA_LINE) { *line = NATIVE_DATA_LINE.to_owned(); }
         let limit = t.engine.input_limit(None);
+        let budget = context::Budget::for_model(limit, native.id, &native.model, catalogs.len());
         let binding = if t.engine.is_direct_api() || !t.engine.images().is_empty() || self.thread.portable.attachment() { None }
             else { self.chat_binding(native.id, &native.model, t.profile, t.session_id, t.terminals) };
         let history = binding.as_ref().map_or(t.history, |chat| chat.history(t.history));
-        let (prompt, _, kept) = super::fit_prompt(t.world, history, t.user, &mut results, &mut omitted, &mut shortened, false, t.user_limit, limit, &suffix, t.digest, t.guests);
+        let (prompt, _, kept) = super::fit_prompt(t.world, history, t.user, &mut results, &mut omitted, &mut shortened, false, t.user_limit, budget, &suffix, t.digest, t.guests);
         // AGY can start fresh before sending the prompt. Fit both versions locally;
         // neither the provider nor replayed text edits the new prompt.
         let replay = binding.as_ref().filter(|_| kept > 0).and_then(|chat| {
             let memory = chat.after_replay(history)?;
             let (short, _, _) = super::fit_prompt(t.world, memory, t.user, &mut results.clone(), &mut omitted,
-                &mut shortened, false, t.user_limit, limit, &suffix, t.digest, t.guests);
+                &mut shortened, false, t.user_limit, budget, &suffix, t.digest, t.guests);
             let short = short.strip_prefix(super::stable_prompt_prefix())?;
             *chat.session.after_replay.lock().unwrap() = Some(short.to_owned());
             Some(&chat.session)

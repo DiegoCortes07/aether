@@ -152,6 +152,37 @@ fn fit_prompt_drops_oldest_history_and_truncates_world_when_base_exceeds_limit()
 }
 
 #[test]
+fn small_model_protects_current_tool_pair_before_fitting_history() {
+    use crate::aether::{fit_prompt, known_sessions::Guests, USER_CHARS};
+    let limit = crate::assistant::Limits::default().input_bytes;
+    let history = vec![("user".to_owned(), "x".repeat(USER_CHARS)); 12];
+    let pair = format!("[1.1] read_file -> evidence {} END\n", "y".repeat(1100));
+    let mut results = vec![pair.clone()];
+    let (mut omitted, mut shortened) = (false, false);
+    let (prompt, _, kept) = fit_prompt("state", &history, "now", &mut results, &mut omitted,
+        &mut shortened, false, USER_CHARS, limit, "policy", "", &Guests::none());
+    assert!(prompt.contains(&pair) && !omitted && !shortened);
+    assert!(prompt.len() + limit / 16 <= limit, "room for response and margin");
+    assert!(kept < 12 && prompt.ends_with("policy"));
+}
+
+#[test]
+fn model_profile_changes_history_on_the_same_transport_without_losing_evidence() {
+    use crate::aether::{context::Budget, fit_prompt, known_sessions::Guests, USER_CHARS_LARGE};
+    let limit = crate::assistant::engine::DEEPSEEK_INPUT_BYTES;
+    let history = vec![("user".to_owned(), "short".to_owned()); 30];
+    for (model, expected) in [("gpt-6-luna", 12), ("generic", 30)] {
+        let budget = Budget::for_model(limit, "openai", model, 1024);
+        let mut results = vec!["[1.1] read_file -> newest evidence\n".to_owned()];
+        let (prompt, _, kept) = fit_prompt("world", &history, "now", &mut results,
+            &mut false, &mut false, false, USER_CHARS_LARGE, budget, "policy", "digest", &Guests::none());
+        assert_eq!(kept, expected);
+        assert!(prompt.contains(&results[0]) && prompt.ends_with("policydigest"));
+        assert!(prompt.len() + budget.reply + budget.margin + budget.catalog <= limit);
+    }
+}
+
+#[test]
 fn adaptive_history_reserves_live_tool_evidence_before_older_turns() {
     use crate::aether::{fit_prompt, known_sessions::Guests, USER_CHARS_LARGE};
     let limit = crate::assistant::engine::DEEPSEEK_INPUT_BYTES;

@@ -1306,8 +1306,7 @@ fn build_prompt_formatted(world: &str, hist: &str, user: &str, results: &str, la
 
 const WORLD_CLIP: &str = "\n[world truncated due to context limit]";
 
-/// Fits one step's prompt inside `limit` bytes: shortens then drops oldest tool results first, then drops oldest
-/// history turns, and finally truncates `world` on a char boundary if the base prompt still exceeds `limit`.
+/// Fit complete messages after reserving fixed policy, evidence, tools and response space.
 /// Returns `(prompt, base_len, kept_turns)` after fitting both history and world. The TUI observes only this final window.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn fit_prompt(
@@ -1319,38 +1318,40 @@ pub(crate) fn fit_prompt(
     shortened: &mut bool,
     last: bool,
     user_limit: usize,
-    limit: usize,
+    budget: impl Into<context::Budget>,
     suffix: &str,
     digest: &str,
     guests: &known_sessions::Guests,
 ) -> (String, usize, usize) {
     const NOTICE: &str = "[tool results omitted due to context limit]\n";
+    let budget = budget.into();
+    let limit = budget.limit;
     let (original, history) = match history.split_first() {
         Some(((role, text), rest)) if role == "recall" => (Some(text), rest),
         _ => (None, history),
     };
-    let (history_turns, history_chars) = adaptive_history_window(limit);
+    let (history_turns, history_chars) = adaptive_history_window(budget.history_scale);
     let (memory, recent) = prompt_history_window(history, history_turns);
     // Sanitize each candidate once; fit retries only join the surviving suffix.
     let history_lines = formatted_history(recent, user_limit, history_chars, guests);
     let mut memory = clean(memory, 9_600);
+    let tools = results.iter().map(String::len).sum::<usize>().min(context::results_budget(limit));
+    let reserve = budget.reply + budget.margin + budget.catalog + suffix.len() + digest.len()
+        + tools.max(limit / 16) + if *omitted { NOTICE.len() } else { 0 };
     if let Some(text) = original {
         // Re-evaluate on each engine hop. Never describe a clipped fragment as an original.
         let fixed = build_prompt_formatted(world, "", user, "", true, user_limit, 0, guests, &memory);
-        let tools = results.iter().map(String::len).sum::<usize>().min(context::results_budget(limit));
-        let room = limit.saturating_sub(fixed.len() + suffix.len() + digest.len() + tools + limit / 8 + 128);
+        let room = limit.saturating_sub(fixed.len() + reserve + 128);
         if block(text, "conversation_memory").len() <= room {
             memory.push_str(text);
         }
     }
     let mut hist_skip = 0usize;
-    if history_turns > HISTORY_TURNS {
-        // Don't let the expanded window crowd out current observations. Charge the actual
-        // fixed prompt, reserve at least 1/16 for tools and another 1/16 for reply overhead.
+    if history_turns > HISTORY_TURNS || !results.is_empty() || budget.catalog > 0 || limit > crate::assistant::Limits::default().input_bytes {
+        // Preserve the reference 12-turn fallback for a bare small prompt. Even
+        // that window must yield when this turn has evidence or a tool catalog.
         let fixed = build_prompt_formatted(world, "", user, "", true, user_limit, 0, guests, &memory);
-        let tools = results.iter().map(String::len).sum::<usize>().min(context::results_budget(limit));
-        let mut room = limit.saturating_sub(fixed.len() + suffix.len() + digest.len()
-            + tools.max(limit / 16) + limit / 16);
+        let mut room = limit.saturating_sub(fixed.len() + reserve);
         for (i, line) in history_lines.iter().enumerate().rev() {
             let Some(left) = room.checked_sub(line.len() + line.matches("</history").count()) else {
                 hist_skip = i + 1;
@@ -1375,23 +1376,21 @@ pub(crate) fn fit_prompt(
                 if prompt.len().saturating_add(digest.len()) <= limit { prompt.push_str(digest); }
                 break prompt;
             }
-            if results.is_empty() {
-                if hist_skip < recent.len() {
-                    hist_skip += 1;
-                    continue;
-                }
-                if !active_world.is_empty() {
-                    let excess = prompt.len() - limit;
-                    if active_world.len() > excess + WORLD_CLIP.len() {
-                        let keep = active_world.floor_char_boundary(active_world.len() - excess - WORLD_CLIP.len());
-                        world_buf = Some(format!("{}{WORLD_CLIP}", &active_world[..keep]));
-                    } else {
-                        world_buf = Some(String::new());
-                    }
-                    continue;
-                }
-                break prompt;
+            if hist_skip < recent.len() {
+                hist_skip += 1;
+                continue;
             }
+            if !active_world.is_empty() {
+                let excess = prompt.len() - limit;
+                if active_world.len() > excess + WORLD_CLIP.len() {
+                    let keep = active_world.floor_char_boundary(active_world.len() - excess - WORLD_CLIP.len());
+                    world_buf = Some(format!("{}{WORLD_CLIP}", &active_world[..keep]));
+                } else {
+                    world_buf = Some(String::new());
+                }
+                continue;
+            }
+            if results.is_empty() { break prompt; }
         }
         if context::shorten_oldest(results) { *shortened = true; continue; }
         results.remove(0);
@@ -3029,10 +3028,13 @@ impl Aether {
             let mcp = self.mcp_prompt();
             let research_request = typed_research.filter(|_| step == 1 && !seeded && results.is_empty() && !last && plan.is_empty());
             let research_tool = if research_request.is_some() { research::INTENT_CATALOGUE } else { "" };
+            let id = sticky.unwrap_or_else(|| engine.effective_engine());
+            let model = engine.provider_for(id).map(|p| p.model()).unwrap_or_default();
+            let budget = context::Budget::for_model(limit.saturating_sub(research_tool.len()), id, &model, 0);
             let suffix = format!("{cut}{live_test}{pipelines}{github}{mcp}{plan}{autonomy}{progress}{nudge}{chain}{depth}");
             let (mut prompt, base, kept) = fit_prompt(
                 &world, history, user, &mut results, &mut omitted, &mut shortened, last, user_limit,
-                limit.saturating_sub(research_tool.len()), &suffix, &digest, &guests,
+                budget, &suffix, &digest, &guests,
             );
             self.show_history_window(history, kept);
             // Reserve the exact bytes above; insert at the trusted boundary, not after the user.
