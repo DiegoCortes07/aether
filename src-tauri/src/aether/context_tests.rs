@@ -152,6 +152,87 @@ fn fit_prompt_drops_oldest_history_and_truncates_world_when_base_exceeds_limit()
 }
 
 #[test]
+fn small_model_protects_current_tool_pair_before_fitting_history() {
+    use crate::aether::{fit_prompt, known_sessions::Guests, USER_CHARS};
+    let limit = crate::assistant::Limits::default().input_bytes;
+    let history = vec![("user".to_owned(), "x".repeat(USER_CHARS)); 12];
+    let pair = format!("[1.1] read_file -> evidence {} END\n", "y".repeat(1100));
+    let mut results = vec![pair.clone()];
+    let (mut omitted, mut shortened) = (false, false);
+    let (prompt, _, kept) = fit_prompt("state", &history, "now", &mut results, &mut omitted,
+        &mut shortened, false, USER_CHARS, limit, "policy", "", &Guests::none());
+    assert!(prompt.contains(&pair) && !omitted && !shortened);
+    assert!(prompt.len() + limit / 16 <= limit, "room for response and margin");
+    assert!(kept < 12 && prompt.ends_with("policy"));
+}
+
+#[test]
+fn model_profile_changes_history_on_the_same_transport_without_losing_evidence() {
+    use crate::aether::{context::Budget, fit_prompt, known_sessions::Guests, USER_CHARS_LARGE};
+    let limit = crate::assistant::engine::DEEPSEEK_INPUT_BYTES;
+    let history = vec![("user".to_owned(), "short".to_owned()); 30];
+    for (model, expected) in [("gpt-6-luna", 12), ("generic", 30)] {
+        let budget = Budget::for_model(limit, "openai", model, 1024);
+        let mut results = vec!["[1.1] read_file -> newest evidence\n".to_owned()];
+        let (prompt, _, kept) = fit_prompt("world", &history, "now", &mut results,
+            &mut false, &mut false, false, USER_CHARS_LARGE, budget, "policy", "digest", &Guests::none());
+        assert_eq!(kept, expected);
+        assert!(prompt.contains(&results[0]) && prompt.ends_with("policydigest"));
+        assert!(prompt.len() + budget.reply + budget.margin + budget.catalog <= limit);
+    }
+}
+
+#[test]
+fn adaptive_history_reserves_live_tool_evidence_before_older_turns() {
+    use crate::aether::{fit_prompt, known_sessions::Guests, USER_CHARS_LARGE};
+    let limit = crate::assistant::engine::DEEPSEEK_INPUT_BYTES;
+    let history = vec![("user".to_owned(), "🦀".repeat(12_000)); 48];
+    let mut results = vec![format!("fresh evidence {}", "z".repeat(20_000))];
+    let (mut omitted, mut shortened) = (false, false);
+    let (prompt, _, kept) = fit_prompt("state", &history, "now", &mut results, &mut omitted,
+        &mut shortened, false, USER_CHARS_LARGE, limit, "rules", "digest", &Guests::none());
+    assert!(prompt.len() <= limit && kept > 0 && kept < history.len());
+    assert!(prompt.contains("fresh evidence") && !omitted && !shortened);
+    assert!(prompt.ends_with("rulesdigest"));
+}
+
+#[test]
+fn fit_prompt_uses_larger_engine_budget_for_older_turns_and_long_options() {
+    use crate::aether::{fit_prompt, USER_CHARS, USER_CHARS_LARGE};
+
+    let proposal = format!(
+        "{}\n1. Primera opción breve.\n{}\n2. SEGUNDA-OPCION-COMPLETA\n{}\n3. Tercera opción breve.\n{}\n4. CUARTA-OPCION-COMPLETA\n5. Quinta opción breve.",
+        "contexto ".repeat(90), "detalle ".repeat(20), "detalle ".repeat(20), "detalle ".repeat(20),
+    );
+    assert!(proposal.find("2. SEGUNDA").unwrap() > 800);
+    assert!(proposal.find("4. CUARTA").unwrap() > 800);
+    let history: Vec<(String, String)> = (0..16)
+        .map(|i| if i == 15 { ("aether".into(), proposal.clone()) }
+            else if i % 2 == 0 { ("user".into(), format!("user-turn-{i:02}")) }
+            else { ("aether".into(), format!("assistant-turn-{i:02}")) })
+        .collect();
+
+    let (mut small_results, mut small_omitted, mut small_shortened) = (Vec::new(), false, false);
+    let (small, _, small_kept) = fit_prompt(
+        "", &history, "pregunta", &mut small_results, &mut small_omitted, &mut small_shortened,
+        false, USER_CHARS, crate::assistant::Limits::default().input_bytes, "", "", &crate::aether::known_sessions::Guests::none(),
+    );
+    assert!(!small.contains("2. SEGUNDA-OPCION-COMPLETA"));
+    assert!(!small.contains("4. CUARTA-OPCION-COMPLETA"));
+    assert_eq!(small_kept, crate::aether::HISTORY_TURNS);
+
+    let (mut large_results, mut large_omitted, mut large_shortened) = (Vec::new(), false, false);
+    let (large, _, large_kept) = fit_prompt(
+        "", &history, "pregunta", &mut large_results, &mut large_omitted, &mut large_shortened,
+        false, USER_CHARS_LARGE, crate::assistant::engine::DEEPSEEK_INPUT_BYTES, "", "", &crate::aether::known_sessions::Guests::none(),
+    );
+    assert!(large.contains("2. SEGUNDA-OPCION-COMPLETA"));
+    assert!(large.contains("4. CUARTA-OPCION-COMPLETA"));
+    assert!(large_kept > crate::aether::HISTORY_TURNS);
+    assert!(large.len() <= crate::assistant::engine::DEEPSEEK_INPUT_BYTES);
+}
+
+#[test]
 fn u5_tool_text_reports_a_clip_only_when_the_middle_was_cut() {
     use crate::aether::context::{tool_text, tool_text_flagged, TOOL_RESULT_BYTES};
     let (text, clipped) = tool_text_flagged("[1.1] read_file -> short\n", TOOL_RESULT_BYTES);

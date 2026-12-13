@@ -266,6 +266,8 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
     /// The characters of a message the engine reads now (`aether::user_chars`): a longer one is cut there, and the chat
     /// says so when it is sent. Reads the engine settings: called on the UI thread. `None`: the engine never cuts.
     fn message_chars(&self) -> Option<usize> { None }
+    fn context_limits(&self) -> Option<(usize, usize, usize)> { None }
+    fn last_chat_run(&self) -> Option<String> { None }
     /// Plan mode on or off (S14): while on, the model may only use AETHER's read-only tools (`Aether::set_plan_mode`).
     /// The default engine has no tools to limit.
     fn set_plan_mode(&self, _on: bool) {}
@@ -330,6 +332,10 @@ impl Engine for aether::Aether {
     fn message_chars(&self) -> Option<usize> {
         Some(aether::Aether::message_chars(self))
     }
+    fn context_limits(&self) -> Option<(usize, usize, usize)> {
+        Some(aether::Aether::context_limits(self))
+    }
+    fn last_chat_run(&self) -> Option<String> { aether::Aether::last_chat_run(self) }
     fn cancel(&self) {
         let _ = self.cancel_turn();
     }
@@ -782,6 +788,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         if info.engine != engine || backend.assistant.engine_model(engine) != saved {
             return Err(PAIR_NOT_SAVED.to_owned());
         }
+        backend.aether.set_chat_model_override(engine, None);
         let key = if engine == "deepseek" && !info.deepseek_ready { " (sin clave: usa /key deepseek)" } else { "" };
         Ok(format!("Proveedor: {} · modelo: {saved} · responde: {} (desde el próximo turno){key}", info.engine, info.effective))
     }
@@ -1057,7 +1064,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         if self.engine.as_ref().is_some_and(|e| e.edits_enabled()) {
             body.push_str("\n/diff — sin argumentos, muestra los cambios pendientes de AETHER en el proyecto seleccionado.");
         }
-        self.print((title, format!("{body}\n\n{}\n{}", commands::PROVIDER_USAGE, commands::API_HELP)));
+        self.print((title, format!("{body}\n\n{}\n{}\n/model <nombre> guarda el modelo predeterminado; /model --chat <nombre> lo cambia solo en esta conversación (RAM, no se guarda). /model --chat default quita ese cambio.", commands::PROVIDER_USAGE, commands::API_HELP)));
     }
 
     /// `/status` (S12): provider, model and effort, the terminal host and its terminals, the missions and an open
@@ -1116,7 +1123,8 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                 let info = assistant.engine_info();
                 let engine = info.effective;
                 let provider = if info.engine == "auto" { format!("auto (responde {engine})") } else { info.engine.clone() };
-                let model = assistant.engine_model(engine);
+                let chat_model = backend.aether.chat_model_override(engine);
+                let model = chat_model.clone().unwrap_or_else(|| assistant.engine_model(engine));
                 let model = models::canonical(engine, &model);
                 let name = models::display_name(engine, model).filter(|n| *n != model).map(|n| format!("{n} ({model})")).unwrap_or_else(|| model.to_owned());
                 let effort = if models::effort_is_in_model(engine) {
@@ -1129,7 +1137,8 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                         None => "predeterminado".to_owned(),
                     })
                 };
-                format!("Proveedor: {provider} · modelo: {name} · esfuerzo: {effort}")
+                let scope = if chat_model.is_some() { " · solo este chat" } else { "" };
+                format!("Proveedor: {provider} · modelo: {name} · esfuerzo: {effort}{scope}")
             }
             None => "Proveedor: sin chat (no hay base de datos de Aether con la que armarlo)".to_owned(),
         }
@@ -1287,7 +1296,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         (radar_note(&done), gone)
     }
     /// `/model [name]` (T3, S10): with a name, saves the model of the ACTIVE provider (what `auto` resolves to) through the
-    /// assistant (one audited, atomic write) and reads it back; without one, says the current model and the valid names. An unknown
+    /// assistant (one audited, atomic write) and reads it back; `--chat <name>` is a RAM-only override for this conversation. Without one, says the current model and the valid names. An unknown
     /// name, or more than one word, is refused with the valid names before anything is written, and what was typed is never
     /// echoed. The models of claude and openai come from the same table (T4: both engines are enabled).
     fn model_command(&self, arg: &str) -> String {
@@ -1299,14 +1308,37 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         let valid = if free { LOCAL_MODEL_HINT.to_owned() } else { models::listing(engine) };
         let target = if info.engine == "auto" { format!("{engine} (auto)") } else { engine.to_owned() };
         let arg = arg.trim();
+        let mut words = arg.split_whitespace();
+        let chat_only = words.next() == Some("--chat");
+        let model_arg = if chat_only { words.next() } else { Some(arg) };
+        if chat_only && (model_arg.is_none() || words.next().is_some()) {
+            return format!("Uso: /model --chat <nombre> (o /model --chat default). Válidos para {engine}: {valid}");
+        }
         if arg.is_empty() {
-            let model = assistant.engine_model(engine);
-            if free { return format!("Modelo de {target}: {} · {valid}", if model.is_empty() { "sin configurar" } else { &model }); }
-            return format!("Modelo de {target}: {model} · válidos: {valid} · uso: /model <nombre>");
+            let chat_model = backend.aether.chat_model_override(engine);
+            let temporary = chat_model.is_some();
+            let model = chat_model.unwrap_or_else(|| assistant.engine_model(engine));
+            let scope = if temporary { " · solo este chat" } else { "" };
+            if free { return format!("Modelo de {target}: {}{scope} · {valid}", if model.is_empty() { "sin configurar" } else { &model }); }
+            return format!("Modelo de {target}: {model}{scope} · válidos: {valid} · uso: /model <nombre> o /model --chat <nombre>");
+        }
+        if chat_only {
+            let requested = model_arg.unwrap_or_default();
+            if requested == "default" {
+                if !backend.aether.set_chat_model_override(engine, None) { return NO_MODEL_CHAT.to_owned(); }
+                return format!("Modelo de {target}: {} (este chat vuelve al predeterminado)", assistant.engine_model(engine));
+            }
+            let model = if free { models::is_valid(engine, requested).then_some(requested) } else { models::find(engine, requested) };
+            let Some(model) = model else { return if free { format!("Nombre de modelo no válido para {engine}. {valid}") } else { format!("Modelo desconocido para {engine}; válidos: {valid}. Uso: /model --chat <nombre>") } };
+            if !backend.aether.set_chat_model_override(engine, Some(model)) { return NO_MODEL_CHAT.to_owned(); }
+            return format!("Modelo de {target}: {model} (solo este chat, desde el próximo turno)");
         }
         if matches!(arg, "default" | "-") {
             return match assistant.clear_model(engine, crate::collector::now_ms()) {
-                Ok(()) => format!("Modelo de {target}: {} (predeterminado, desde el próximo turno)", assistant.engine_model(engine)),
+                Ok(()) => {
+                    backend.aether.set_chat_model_override(engine, None);
+                    format!("Modelo de {target}: {} (predeterminado, desde el próximo turno)", assistant.engine_model(engine))
+                }
                 Err(_) => MODEL_NOT_SAVED.to_owned(),
             };
         }
@@ -1314,7 +1346,10 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         let model = if free { models::is_valid(engine, arg).then_some(arg) } else { models::find(engine, arg) };
         let Some(model) = model else { return if free { format!("Nombre de modelo no válido para {engine}. {valid}") } else { refusal() } };
         match assistant.set_model(engine, model, crate::collector::now_ms()) {
-            Ok(saved) if assistant.engine_model(engine) == saved => format!("Modelo de {target}: {saved} (desde el próximo turno)"),
+            Ok(saved) if assistant.engine_model(engine) == saved => {
+                backend.aether.set_chat_model_override(engine, None);
+                format!("Modelo de {target}: {saved} (predeterminado guardado, desde el próximo turno)")
+            }
             Ok(_) | Err(_) => MODEL_NOT_SAVED.to_owned(),
         }
     }
@@ -1420,7 +1455,8 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         let fresh = match self._backend.as_ref() {
             Some(backend) => {
                 let info = backend.assistant.engine_info();
-                let model = backend.assistant.engine_model(info.effective);
+                let chat_model = backend.aether.chat_model_override(info.effective);
+                let model = chat_model.clone().unwrap_or_else(|| backend.assistant.engine_model(info.effective));
                 let direct_api = crate::assistant::api::Engine::from_id(info.effective).is_some();
                 let model = if direct_api && model.is_empty() { "sin configurar" } else { models::canonical(info.effective, &model) };
                 let engine = if info.engine == "auto" { format!("auto→{}", info.effective) } else { info.engine };
@@ -1431,7 +1467,9 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                     efforts.push("default");
                 }
                 let label = match applied {
+                    Some(effort) if chat_model.is_some() => format!("{engine} · {model} · {effort} · solo este chat"),
                     Some(effort) => format!("{engine} · {model} · {effort}"),
+                    None if chat_model.is_some() => format!("{engine} · {model} · solo este chat"),
                     None => format!("{engine} · {model}"),
                 };
                 EngineView { label: Some(label), choices: models::names(info.effective), efforts, direct_api, at: Instant::now() }

@@ -133,7 +133,7 @@ fn expected_argv(workspace: &str, model: Option<&str>) -> Vec<String> {
         v.push("--disable".into());
         v.push(f.into());
     }
-    v.extend(["-c", "web_search=disabled"].map(String::from));
+    v.extend(["-c", "features.memories=false", "-c", "web_search=disabled"].map(String::from));
     if let Some(m) = model { v.extend(["-m".to_owned(), m.to_owned()]); }
     v.push("-".into());
     v

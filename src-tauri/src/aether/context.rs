@@ -5,6 +5,43 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 
 pub(super) const TOOL_RESULT_BYTES: usize = 12_000;
+
+/// Byte policy, not an advertised model window or a token conversion. The
+/// transport cap is still authoritative even when a model has a larger context.
+#[derive(Clone, Copy)]
+pub(crate) struct Budget {
+    pub limit: usize,
+    pub history_scale: usize,
+    pub reply: usize,
+    pub margin: usize,
+    pub catalog: usize,
+}
+
+impl From<usize> for Budget {
+    fn from(limit: usize) -> Self {
+        Self { limit, history_scale: limit, reply: limit / 32, margin: limit / 32, catalog: 0 }
+    }
+}
+
+impl Budget {
+    pub(super) fn for_model(limit: usize, provider: &str, model: &str, catalog: usize) -> Self {
+        let mut budget = Self::from(limit);
+        budget.catalog = catalog;
+        // Local conservative profiles constrain history only. Never clip this
+        // turn's user message on a model hop or enlarge a transport's limit.
+        let compact = match provider {
+            "openai" | "openai-api" => matches!(model, "gpt-6-luna" | "gpt-5.6-luna"),
+            "claude" | "anthropic-api" => model.starts_with("claude-haiku-"),
+            "local" => true,
+            _ => false,
+        };
+        if compact {
+            budget.history_scale = limit.min(crate::assistant::Limits::default().input_bytes);
+            budget.reply = limit / 16;
+        }
+        budget
+    }
+}
 pub(super) const TOOL_RESULTS_BYTES: usize = BUDGETED_CALLS_PER_STEP * TOOL_RESULT_BYTES;
 const TOOL_CLIP: &str = "\n[tool output truncated: middle omitted]\n";
 

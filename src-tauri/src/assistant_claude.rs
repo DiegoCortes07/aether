@@ -197,7 +197,7 @@ impl Provider for ClaudeProvider {
             None => prompt,
         };
         cmd.current_dir(&self.workspace);
-        for var in SCRUBBED_ENV { cmd.env_remove(var); }
+        isolate_chat(&mut cmd);
         match opencode_process::run_with_input(cmd, input.as_bytes(), stop, limits.timeout, limits.output_bytes) {
             Ok(out) => parse_output(&out.bytes, &self.model).map_err(|e| {
                 // A failing exit with no usable output still needs a plain explanation.
@@ -206,6 +206,13 @@ impl Provider for ClaudeProvider {
             Err(failure) => Err(crate::assistant::process_failure("Claude Code", failure)),
         }
     }
+}
+
+/// Project auto-memory is shared across unrelated chats. This child-only setting
+/// leaves session-local context compaction and the user's own CLI settings alone.
+pub(crate) fn isolate_chat(cmd: &mut Command) {
+    for var in SCRUBBED_ENV { cmd.env_remove(var); }
+    cmd.env("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1");
 }
 
 #[cfg(test)]

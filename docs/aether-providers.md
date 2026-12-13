@@ -5,6 +5,19 @@ engine `openai`) answer AETHER's turns through the user's own installed CLIs and
 starts a login and never calls an API of its own for them. `auto` chooses DeepSeek when configured, otherwise AGY when its CLI is
 installed, otherwise the ready one of Claude then OpenAI (see rule 7).
 
+## Conversation continuity by provider
+
+Resuming a chat reuses one provider session. It does **not** grant access to a provider's other chats, nor does it prove that the provider retained the exact words after compaction. AETHER sends its local summary, pins and requested original even on consecutive native turns. A gap or model change gets a bounded local handoff. The provider session ID must come from the transport and match the chat scope. A failed run is not retried automatically: the next turn can rebuild from local history without replaying actions.
+
+| CLI inspected | Resume and recall | Context compaction and limits |
+| --- | --- | --- |
+| Claude Code 2.1.346 | Explicit UUID only. Project [auto memory](https://code.claude.com/docs/en/memory) spans chats, so the child disables it. [Message lookup](https://code.claude.com/docs/en/agent-sdk/sessions) uses the Agent SDK, not the restricted print transport. | Leave [automatic compaction](https://code.claude.com/docs/en/context-window) to the CLI and its settings. No slash-command injection. |
+| Codex 0.177.3 | `exec resume` with the bound UUID. Child configuration disables [cross-thread memories](https://developers.openai.com/codex/memories/). Paged retrieval and explicit compaction belong to the [App Server](https://developers.openai.com/codex/app-server/), not this transport. | Preserve [model-specific automatic thresholds](https://developers.openai.com/codex/config-reference/); no additional server or access to the user's session files. |
+| Antigravity CLI 1.5.30 | Use [ACP](https://antigravity.google/docs/ide/extensions/acp/) load only when advertised. For a consecutive turn, omit duplicate history only after successful load and matching answer replay. Historical text and tools are never treated as live responses or calls. A rejected load gets the local handoff before the first prompt. | [Automatic checkpointing](https://antigravity.google/docs/commands/compact/) belongs to AGY. Do not invoke interactive commands or confuse these checkpoints with database maintenance. |
+| OpenCode 2.5.1 | Standalone `run --session` can create a missing ID, so keep the local handoff. [Session export](https://opencode.ai/docs/cli/commands/) is a transcript/file export, not an isolated message query; do not import it into another prompt. | Enable [automatic session compaction](https://opencode.ai/docs/compaction/) in AETHER's private v2 configuration. Actual timing depends on model limits. Tool permissions remain denied. |
+
+**Evidence and limits.** Versions and CLI help were checked locally. Tests use synthetic transports and captured prompts, not live accounts. No real provider compaction threshold, provider-side retention, or answer quality was verified. Direct API turns use only in-process conversational memory. They do not create a saved CLI binding. See [local recall and manual compaction](aether-tui-commands.md#the-conversation-commands).
+
 ## Direct APIs (opt-in)
 
 Save your API key in Windows Credential Manager (via `/key anthropic` or `/key openai` — the same secure OS store DeepSeek uses), or set `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` in AETHER's process environment as a fallback. DeepSeek reads `DEEPSEEK_API_KEY` the same way when its store has no key; the value is never written anywhere. Select the API engine with `/provider <id>` in the TUI; `m` opens the model picker. API calls are billed to the key, not your CLI session. Having a key never changes the selected engine or `auto`.
@@ -57,6 +70,13 @@ Then: raise the `ROWS` length; update the pins that list engine ids (`registry/t
 - **Local retention:** AETHER saves the explicit engine ID, not the key or API model, in provider settings. API-selected chat turns do not add transcript entries or show provisional streaming text, even on fallback. They stay in the running client's memory (the last 60 lines of each conversation), so a follow-up knows what the turn before asked and answered; closing the client or clearing the conversation drops them, and nothing of them is written to disk. `/compact` is refused in API mode. `/prompt guardar` refuses a message handled in API mode even after switching providers; a new legacy turn can be saved. Existing history remains unchanged and can still be sent as context. The usage log holds counts and elapsed time grouped by provider/model; intentional tool actions keep their existing confirmation and audit rules. Remote retention is governed by the API provider.
 
 ## CLI contract
+
+### Local conversation memory
+
+Both native and envelope requests start from one [portable conversation projection](portable-conversation.md).
+It is local to Aether and does not require a provider thread or a Pi installation.
+
+Continuous memory is maintained locally with no model call or additional dependency. Before extracting excerpts or semantic candidates, AETHER redacts the complete turn. When a turn contains a numbered list item or a short English/Spanish goal, decision, agreement, constraint, or next-step cue, the bounded summary can retain up to eight verbatim candidates per turn (190 characters each) alongside the opening exchange and recent excerpts. Candidate scanning is capped at the first 16,000 characters; the complete stored summary remains capped at 2,400 characters and 12 lines. This is conservative keyword-based extraction, not a general-purpose summarizer: paraphrases without recognized cues may fall back to ordinary excerpts, and a very large turn may have important content beyond the scan limit.
 
 **Credential boundary.** Claude Code, Codex, AGY and OpenCode inference children do not inherit `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`, regardless of how the provider was selected. A CLI that relies on one of these environment variables for authentication may stop working. AETHER's direct API engines still read their keys from the parent process. Existing provider-specific scrubs are unchanged; all other variables continue to be inherited.
 
@@ -291,7 +311,7 @@ Usage records successful, non-cancelled provider calls before AETHER validates t
 | --- | --- |
 | DeepSeek | Whole prompt, output, cache hits and misses when known. A miss is not a cache write. |
 | Claude Code | Whole input requires uncached input, cache reads, and cache writes. Misses require uncached input plus writes. Output, reads, and writes are retained independently. |
-| Codex | Input already includes cached tokens. Radar reads input, cached input, and output and derives misses only from a valid pair. |
+| Codex | Input includes cached tokens. Fresh runs count the turn once; [scoped exec metering](perf/codex-continuity.md) differences thread snapshots per metric. A resume without a trusted baseline cannot charge the thread's history as new usage. |
 | AGY/ACP | Output, cached reads, and cached writes when reported. Radar leaves whole input and misses unknown because the inclusion of cached tokens in `inputTokens` is not established. |
 | OpenCode | Radar reads no token counts from its stream. |
 

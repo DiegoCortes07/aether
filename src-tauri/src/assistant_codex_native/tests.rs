@@ -224,7 +224,7 @@ fn expected_argv(workspace: &str, exe: &str, wall_secs: u64, effort: Option<&str
         v.push("--disable".into());
         v.push(f.into());
     }
-    v.extend(["-c", "web_search=disabled"].map(String::from));
+    v.extend(["-c", "features.memories=false", "-c", "web_search=disabled"].map(String::from));
     v.extend(["-c".to_owned(), format!("mcp_servers.aether.command='{exe}'")]);
     v.extend(["-c".to_owned(), format!("mcp_servers.aether.args=['--mcp-bridge','--pipe','{LABEL}','--token','{TOKEN}']")]);
     v.extend(["-c".to_owned(), "mcp_servers.aether.startup_timeout_sec=30".to_owned()]);
@@ -342,6 +342,8 @@ fn through_a_cmd_shim_an_exe_path_with_spaces_accents_or_brackets_arrives_identi
 
 // --- process behaviour through a fake `codex` ---------------------------------------------------
 
+mod metering;
+
 /// A node script standing in for `codex`: it beats into `beat` while alive (so a test can prove it is gone), reads stdin to
 /// the END (the real `codex exec -` does: no EOF, no turn), then runs `body`. The helpers print `--json` events.
 fn fake(body: &str) -> (CodexNativeRunner, Tmp) {
@@ -394,6 +396,7 @@ fn logged_args(dir: &Tmp) -> Vec<Vec<String>> {
 }
 
 fn assert_read_only_isolation(args: &[String], ephemeral: bool) {
+    assert!(args.windows(2).any(|a| a == ["-c", "features.memories=false"]));
     assert!(args.windows(2).any(|a| a[0] == "--sandbox" && a[1] == "read-only")
         || args.windows(2).any(|a| a[0] == "-c" && a[1] == "sandbox_mode='read-only'"), "{args:?}");
     for flag in ["--ignore-user-config", "--ignore-rules", "--skip-git-repo-check", "--json"] {

@@ -107,13 +107,17 @@ pub(crate) struct NativeAnswer { pub text: String, #[allow(dead_code)] pub model
 /// (including an independent review) must never attach to an ambient CLI conversation.
 pub struct NativeSession {
     pub(crate) resume: Option<String>,
+    pub(crate) meter_scope: u64,
+    pub(crate) timing: Mutex<Option<super::latency::NativeTiming>>,
+    /// Consumed only after ACP recovered this exact, up-to-date conversation.
+    pub(crate) after_replay: Mutex<Option<String>>,
     reported: Mutex<Option<String>>,
     conflicting: AtomicBool,
 }
 
 impl NativeSession {
     pub(crate) fn new(resume: Option<String>) -> Self {
-        Self { resume, reported: Mutex::new(None), conflicting: AtomicBool::new(false) }
+        Self { resume, meter_scope: 0, timing: Mutex::new(None), after_replay: Mutex::new(None), reported: Mutex::new(None), conflicting: AtomicBool::new(false) }
     }
 
     /// Only transport control frames may report identity, never assistant/tool text.
@@ -249,6 +253,7 @@ impl Guardrails {
 
 /// The tools of one turn, served over the bridge. Calls arrive on the bridge thread, one at a time.
 struct TurnTools {
+    ticket: Option<super::lease::Ticket>,
     aether: Arc<Aether>,
     user: String,
     original: Option<String>,
@@ -419,6 +424,8 @@ impl mcp_rpc::ToolHost for TurnTools {
     }
 
     fn call(&self, name: &str, args: Value) -> (String, bool) {
+        // Revoked generations are inert, including for the new turn's budget.
+        if self.ticket.as_ref().is_some_and(|t| !t.active()) { return (STOPPED_RESULT.to_owned(), true); }
         // The user stopped the turn: nothing the model still calls runs, asks or is remembered (the envelope loop checks before every call).
         if self.aether.stop.load(Ordering::SeqCst) { return (STOPPED_RESULT.to_owned(), true); }
         let before = self.calls.fetch_add(1, Ordering::SeqCst);
@@ -477,6 +484,7 @@ impl Aether {
         let (label, token) = (mcp_bridge::new_label(), mcp_bridge::new_token());
         let cancel = Arc::new(AtomicBool::new(false));
         let host = Arc::new(TurnTools {
+            ticket: binding.map(|chat| chat.lease.ticket.clone()),
             aether: engine,
             user: input.user.to_owned(),
             original: original.map(str::to_owned),
@@ -544,9 +552,13 @@ impl Aether {
             }
         });
         // Whatever happened, the label is released before the turn answers.
+        if let Some(chat) = binding { chat.lease.ticket.revoke(); }
         bridge_stop.store(true, Ordering::SeqCst);
         mcp_bridge::wake(&label);
         let _ = bridge.join();
+        if let Some(timing) = binding.and_then(|chat| chat.session.timing.lock().unwrap().take()) {
+            self.latency.native(timing);
+        }
 
         let sources = std::mem::take(&mut *host.sources.lock().unwrap_or_else(|e| e.into_inner()));
         let options = std::mem::take(&mut *host.options.lock().unwrap_or_else(|e| e.into_inner()));
@@ -589,6 +601,16 @@ impl Aether {
             Ok(answer) => {
                 self.record_native_run(input, &answer, started.elapsed());
                 if input.delegation_only.is_some() { return Ok(String::new()); }
+                use super::portable::Route;
+                let mode = match binding {
+                    None => Route::Native,
+                    Some(chat) => match chat.session.resume.as_deref() {
+                        Some(requested) if chat.session.observed().as_deref() == Some(requested) => Route::CursorMatched,
+                        Some(_) => Route::ResumeRequested,
+                        None => Route::New,
+                    },
+                };
+                self.thread.portable.answered(input.engine, &answer.model, answer.usage.as_ref(), mode);
                 let said = if answer.text.trim().is_empty() { "No tengo nada que decir sobre eso.".to_owned() } else { answer.text };
                 let text = protocol::final_answer(&sources.finish(&said, false, false));
                 self.publish_tasks(Vec::new());
@@ -710,7 +732,10 @@ impl Aether {
                 let host = Host::current();
                 match id {
                     "claude" if availability::claude(&host) == Availability::Ready => Arc::new(crate::assistant_claude::ClaudeProvider::detect_with(&host).native_runner()),
-                    "openai" if availability::openai(&host) == Availability::Ready => Arc::new(crate::assistant_codex::OpenAiProvider::detect_with(&host).native_runner()),
+                    "openai" if availability::openai(&host) == Availability::Ready => Arc::new(
+                        crate::assistant_codex::OpenAiProvider::detect_with(&host).native_runner()
+                            .with_counters(self.thread.codex_counters.clone())
+                    ),
                     "agy" if availability::agy(&host) == Availability::Ready => Arc::new(crate::assistant_agy::AgyProvider::detect().native_runner()),
                     // The API providers (every direct API row, compat ones included) the turn's snapshot built, with the model and effort applied (None: a CLI, or a disallowed DeepSeek base).
                     id if id == "deepseek" || crate::assistant::api::Engine::from_id(id).is_some() => Arc::new(snapshot.provider_for(id)?.native_runner()?),
@@ -747,11 +772,22 @@ impl Aether {
         // Only the engine's own prefetch data line says «no functions»; it is swapped as an element, never inside a text.
         for line in results.iter_mut().filter(|r| r.as_str() == super::PREFETCH_DATA_LINE) { *line = NATIVE_DATA_LINE.to_owned(); }
         let limit = t.engine.input_limit(None);
-        let binding = if t.engine.is_direct_api() || !t.engine.images().is_empty() { None }
+        let budget = context::Budget::for_model(limit, native.id, &native.model, catalogs.len());
+        let binding = if t.engine.is_direct_api() || !t.engine.images().is_empty() || self.thread.portable.attachment() { None }
             else { self.chat_binding(native.id, &native.model, t.profile, t.session_id, t.terminals) };
         let history = binding.as_ref().map_or(t.history, |chat| chat.history(t.history));
-        let (prompt, _, kept) = super::fit_prompt(t.world, history, t.user, &mut results, &mut omitted, &mut shortened, false, t.user_limit, limit, &suffix, t.digest, t.guests);
-        self.show_history_window(history, kept);
+        let (prompt, _, kept) = super::fit_prompt(t.world, history, t.user, &mut results, &mut omitted, &mut shortened, false, t.user_limit, budget, &suffix, t.digest, t.guests);
+        // AGY can start fresh before sending the prompt. Fit both versions locally;
+        // neither the provider nor replayed text edits the new prompt.
+        let replay = binding.as_ref().filter(|_| kept > 0).and_then(|chat| {
+            let memory = chat.after_replay(history)?;
+            let (short, _, _) = super::fit_prompt(t.world, memory, t.user, &mut results.clone(), &mut omitted,
+                &mut shortened, false, t.user_limit, budget, &suffix, t.digest, t.guests);
+            let short = short.strip_prefix(super::stable_prompt_prefix())?;
+            *chat.session.after_replay.lock().unwrap() = Some(short.to_owned());
+            Some(&chat.session)
+        });
+        if replay.is_none() { self.show_history_window(history, kept); }
         // The rules travel as the system prompt (`native_tools::turn_rules`), so the stable prefix leaves the message.
         let message = prompt.strip_prefix(super::stable_prompt_prefix())?;
         let mut sources = std::mem::take(t.sources);
@@ -766,9 +802,15 @@ impl Aether {
             else { (&[][..], std::borrow::Cow::Owned(super::images::with_unseen_note(message, attached.len()))) };
         let input = NativeInput {
             user: t.user, profile: t.profile, delegation_only: None, engine: native.id, model: Some(&native.model), effort: native.effort.as_deref(),
-            system: &system, prompt: &message, images, extra_catalogs: &catalogs, save_transcript: !t.engine.is_direct_api(), meter: native.meter.clone(), research, sources: Mutex::new(sources),
+            system: &system, prompt: &message, images, extra_catalogs: &catalogs,
+            save_transcript: !t.engine.is_direct_api() && !self.thread.portable.attachment(), meter: native.meter.clone(), research, sources: Mutex::new(sources),
         };
-        Some(self.native_turn_with_origin(&input, native.runner.as_ref(), NATIVE_WALL_CLOCK, t.original, binding.as_ref()))
+        let result = self.native_turn_with_origin(&input, native.runner.as_ref(), NATIVE_WALL_CLOCK, t.original, binding.as_ref());
+        if let Some(session) = replay {
+            let recovered = session.after_replay.lock().unwrap().is_none();
+            self.show_history_window(history, if recovered { 0 } else { kept });
+        }
+        Some(result)
     }
 
     /// One call of this turn in the books, like the envelope's steps: who answered, and (CLI engines) the entry in the usage

@@ -169,7 +169,7 @@ impl Provider for OpenAiProvider {
             .arg(&self.workspace)
             .arg("--json");
         for feature in DISABLED_FEATURES { cmd.args(["--disable", feature]); }
-        cmd.args(["-c", "web_search=disabled"]);
+        cmd.args(["-c", "features.memories=false", "-c", "web_search=disabled"]);
         // A TOML string, so the value keeps its double quotes inside the one argument. `effort` was validated against the model's table.
         if let Some(effort) = &self.effort { cmd.arg("-c").arg(format!("model_reasoning_effort=\"{effort}\"")); }
         if self.model != DEFAULT_MODEL { cmd.args(["-m", &self.model]); }

@@ -7,6 +7,9 @@ pub(crate) const PINS_CHARS: usize = 2_400;
 const PIN_CHARS: usize = 220;
 const MAX_PINS: usize = 10;
 const SUMMARY_LINES: usize = 12;
+const SEMANTIC_ITEMS: usize = 8;
+const SEMANTIC_ITEM_CHARS: usize = 190;
+const SEMANTIC_SCAN_CHARS: usize = 16_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct PinnedFact { text: String, turn_id: i64 }
@@ -31,19 +34,25 @@ impl ContinuousMemory {
     /// Keep the thread's opening exchange and roll the remaining excerpts forward.
     /// Take both ends: the conclusion of a long reply often falls outside ordinary history.
     pub(crate) fn update(&mut self, role: &str, input: &str) {
-        let safe = clean(input, usize::MAX);
+        // Redact the complete turn before either clipping excerpts or splitting semantic candidates.
+        let redacted = redact(input);
+        let safe = clean(&redacted, usize::MAX);
         if safe.is_empty() { return; }
+        let semantic_input: String = redacted.chars().take(SEMANTIC_SCAN_CHARS).collect();
+        let semantic = semantic_facts(&semantic_input);
         let excerpt = if safe.chars().count() > 300 {
             let start: String = safe.chars().take(110).collect();
             let tail = safe.char_indices().rev().nth(179).map_or(0, |(i, _)| i);
             format!("{start} … {}", &safe[tail..])
         } else { safe };
         let newest = format!("{role}: {excerpt}");
-        let mut lines: Vec<_> = self.summary.lines().filter(|s| *s != newest).collect();
-        lines.push(&newest);
-        while lines.len() > SUMMARY_LINES || lines.iter().map(|s| s.chars().count() + 1).sum::<usize>() > SUMMARY_CHARS {
-            lines.remove(2);
+        let mut lines: Vec<String> = self.summary.lines().filter(|s| *s != newest).map(str::to_owned).collect();
+        for fact in semantic {
+            let line = format!("Memory: {fact}");
+            if !lines.iter().any(|existing| existing.eq_ignore_ascii_case(&line)) { lines.push(line); }
         }
+        lines.push(newest);
+        trim_summary(&mut lines);
         self.summary = lines.join("\n");
     }
 
@@ -82,9 +91,97 @@ impl ContinuousMemory {
         let mut parts = Vec::new();
         let pins = self.pins_text();
         if !pins.is_empty() { parts.push(format!("Pinned facts (user-saved):\n{}", clean(&pins, PINS_CHARS))); }
-        if !self.summary.is_empty() { parts.push(format!("Extractive conversation summary:\n{}", clean(&self.summary, SUMMARY_CHARS))); }
+        if !self.summary.is_empty() {
+            let excerpts = self.summary.lines().count();
+            let facts = self.summary.lines().filter(|l| l.starts_with("Memory: ")).count();
+            parts.push(format!("Extractive conversation summary: {excerpts} retained excerpts including {facts} candidates; partial coverage, not an original quotation.\n{}",
+                clean(&self.summary, SUMMARY_CHARS)));
+        }
         parts.join("\n")
     }
+}
+
+/// Keep short, extractive statements that signal durable intent. This deliberately uses
+/// language-neutral list markers and English/Spanish cues rather than a domain taxonomy.
+fn semantic_facts(input: &str) -> Vec<String> {
+    let mut facts = Vec::new();
+    for line in input.lines() {
+        let line = line.trim();
+        if line.is_empty() { continue; }
+        if numbered_item(line) {
+            push_semantic_fact(&mut facts, line);
+        } else {
+            for part in line.split(['.', '?', '!', ';']).map(str::trim).filter(|s| !s.is_empty()) {
+                if semantic_signal(part) { push_semantic_fact(&mut facts, part); }
+            }
+        }
+        if facts.len() == SEMANTIC_ITEMS { return facts; }
+    }
+    facts
+}
+
+fn push_semantic_fact(facts: &mut Vec<String>, input: &str) {
+    if facts.len() < SEMANTIC_ITEMS {
+        let fact = clean(input, SEMANTIC_ITEM_CHARS);
+        if !fact.is_empty() && !facts.iter().any(|old| old.eq_ignore_ascii_case(&fact)) {
+            facts.push(fact);
+        }
+    }
+}
+
+fn numbered_item(line: &str) -> bool {
+    let trimmed = line.trim_start_matches(['-', '*', '•', '+', ' ']);
+    let trimmed = trimmed.strip_prefix('(').unwrap_or(trimmed);
+    let digits = trimmed.chars().take_while(char::is_ascii_digit).count();
+    digits > 0 && trimmed.chars().nth(digits).is_some_and(|c| matches!(c, '.' | ')' | ':' | ' '))
+}
+
+fn semantic_signal(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    [
+        "goal", "objective", "purpose", "aim", "objetivo", "meta", "propósito", "proposito",
+        "decision", "decisión", "decidimos", "decidí", "decidi", "decided", "we chose", "elegimos",
+        "agreement", "agreed", "acuerdo", "acordamos", "quedamos en",
+        "constraint", "restriction", "must", "cannot", "can't", "should not", "do not", "never", "without", "only",
+        "restricción", "restriccion", "límite", "limite", "debe", "no debe", "no usar", "sin conexión", "sin conexion",
+        "sin proveedores", "sin dependencias", "sin permisos", "sin acceso", "sin cambios", "sin alterar", "sin modificar",
+        "únicamente", "unicamente", "nunca",
+        "next step", "pending", "to do", "todo:", "siguiente paso", "pendiente", "queda por", "falta ",
+    ].iter().any(|cue| lower.contains(cue))
+}
+
+fn trim_summary(lines: &mut Vec<String>) {
+    // Older excerpts keep both ends but yield space to semantic candidates and the newest turn.
+    let rolling = lines.len().saturating_sub(3);
+    for line in lines.iter_mut().skip(2).take(rolling) {
+        let chars = line.chars().count();
+        if chars > 180 && !line.starts_with("Memory: ") {
+            let head: String = line.chars().take(78).collect();
+            let tail = line.char_indices().rev().nth(74).map_or(0, |(i, _)| i);
+            *line = format!("{head} … {}", &line[tail..]);
+        }
+    }
+    while lines.len() > SUMMARY_LINES || lines.iter().map(|s| s.chars().count() + 1).sum::<usize>() > SUMMARY_CHARS {
+        // Keep the opening exchange, semantic facts, and newest turn. Roll excerpts first.
+        if let Some(index) = (2..lines.len().saturating_sub(1)).find(|&i| !lines[i].starts_with("Memory: ")) {
+            lines.remove(index);
+            continue;
+        }
+        if let Some(index) = (2..lines.len().saturating_sub(1))
+            .filter(|&i| lines[i].starts_with("Memory: "))
+            .min_by_key(|&i| semantic_priority(&lines[i]))
+        {
+            lines.remove(index);
+            continue;
+        }
+        break;
+    }
+}
+
+fn semantic_priority(line: &str) -> u8 {
+    let fact = line.strip_prefix("Memory: ").unwrap_or(line).to_lowercase();
+    if ["must", "cannot", "can't", "no ", "never", "without", "debe", "no debe", "no usar", "sin conexión", "sin conexion", "sin proveedores", "sin dependencias", "nunca"]
+        .iter().any(|cue| fact.contains(cue)) { 1 } else { 0 }
 }
 
 fn key(key: Option<&str>) -> &str { key.unwrap_or("legacy") }
