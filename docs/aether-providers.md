@@ -308,7 +308,7 @@ Usage records successful, non-cancelled provider calls before AETHER validates t
 | --- | --- |
 | DeepSeek | Whole prompt, output, cache hits and misses when known. A miss is not a cache write. |
 | Claude Code | Whole input requires uncached input, cache reads, and cache writes. Misses require uncached input plus writes. Output, reads, and writes are retained independently. |
-| Codex | Input already includes cached tokens. Radar reads input, cached input, and output and derives misses only from a valid pair. |
+| Codex | Input includes cached tokens. Fresh runs count the turn once; [scoped exec metering](perf/codex-continuity.md) differences thread snapshots per metric. A resume without a trusted baseline cannot charge the thread's history as new usage. |
 | AGY/ACP | Output, cached reads, and cached writes when reported. Radar leaves whole input and misses unknown because the inclusion of cached tokens in `inputTokens` is not established. |
 | OpenCode | Radar reads no token counts from its stream. |
 

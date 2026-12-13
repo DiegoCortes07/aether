@@ -142,6 +142,8 @@ impl Continuation {
 
 #[derive(Default)]
 pub(super) struct State {
+    /// The CLI runner is recreated per turn. Token baselines live only for this client.
+    pub(super) codex_counters: std::sync::Arc<crate::assistant_codex_native::Counters>,
     /// Conversation key -> (time, role, text), oldest first.
     turns: Mutex<HashMap<String, Vec<(u64, String, String)>>>,
     /// Direct API text, including its derived context, must never reach a SQLite write.

@@ -342,6 +342,8 @@ fn through_a_cmd_shim_an_exe_path_with_spaces_accents_or_brackets_arrives_identi
 
 // --- process behaviour through a fake `codex` ---------------------------------------------------
 
+mod metering;
+
 /// A node script standing in for `codex`: it beats into `beat` while alive (so a test can prove it is gone), reads stdin to
 /// the END (the real `codex exec -` does: no EOF, no turn), then runs `body`. The helpers print `--json` events.
 fn fake(body: &str) -> (CodexNativeRunner, Tmp) {

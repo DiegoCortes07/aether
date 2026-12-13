@@ -13,7 +13,23 @@ pub struct TurnLatency {
     pub elapsed_ms: u64,
     pub first_chunk_ms: Option<u64>,
     pub first_visible_event_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native: Option<NativeTiming>,
     pub call_chains: Vec<CallChain>,
+}
+
+/// Backend measurements for a scoped native invocation, never provider content.
+/// Setup, first text and total are offsets from entry. Resume is an interval
+/// from sending the prompt to the matching thread acknowledgement, not UI time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeTiming {
+    pub resumed: bool,
+    pub setup_us: Option<u64>,
+    pub resume_us: Option<u64>,
+    pub first_text_us: Option<u64>,
+    pub total_us: u64,
+    pub failed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -45,7 +61,7 @@ impl State {
             started: Instant::now(),
             owner: std::thread::current().id(),
             timing: TurnLatency { in_progress: true, elapsed_ms: 0, first_chunk_ms: None,
-                first_visible_event_ms: None, call_chains: Vec::new() },
+                first_visible_event_ms: None, native: None, call_chains: Vec::new() },
         });
         TurnGuard(self)
     }
@@ -56,6 +72,14 @@ impl State {
         let mut timing = active.timing.clone();
         if timing.in_progress { timing.elapsed_ms = elapsed(active.started); }
         Some(timing)
+    }
+
+    pub(super) fn native(&self, timing: NativeTiming) {
+        if let Some(active) = self.0.lock().unwrap().as_mut() {
+            if active.timing.in_progress && active.owner == std::thread::current().id() {
+                active.timing.native = Some(timing);
+            }
+        }
     }
 
     pub(super) fn observe(&self, chunk: bool) {

@@ -42,9 +42,14 @@ impl Aether {
             Some((id, current)) if valid_for(provider, &id) => (Some(id), current),
             _ => (None, false),
         };
+        // Metering is per conversation as well as per binding. Do not change the
+        // persisted scope above or include a conversation ID in measurements.
+        let mut session = NativeSession::new(resume);
+        conversation.hash(&mut fingerprint);
+        session.meter_scope = fingerprint.finish();
         Some(ChatBinding {
             memory, conversation, provider: provider.to_owned(), scope, turn, caught_up,
-            session: Arc::new(NativeSession::new(resume)),
+            session: Arc::new(session),
         })
     }
 }

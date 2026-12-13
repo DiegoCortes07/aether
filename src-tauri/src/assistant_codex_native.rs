@@ -23,9 +23,14 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 #[cfg(test)]
 use std::{path::Path, sync::Mutex};
+
+mod metering;
+pub(crate) use metering::Counters;
+use metering::Clock;
 
 /// A stream line longer than this is a protocol error, not something to keep reading.
 pub(crate) const MAX_LINE: usize = 1 << 20;
@@ -70,6 +75,9 @@ pub(crate) struct Stream {
     emitted: bool,
     /// The last completed message.
     answer: Option<String>,
+    /// Optional explicitly turn-scoped metrics. The observed exec stream
+    /// has only thread totals; never treat a last model call as a whole turn.
+    turn_usage: Option<crate::assistant::usage::Usage>,
     /// Substantive message emitted immediately before presentation-only calls (`offer_options`, `propose_tasks`).
     preserved_text: String,
     /// Whether a non-presentation tool ran since the last completed message.
@@ -85,7 +93,7 @@ impl Stream {
     pub(crate) fn new(max_turns: u32, requested: &str) -> Self {
         Self {
             max_turns, requested: requested.to_owned(), calls: HashSet::new(), shown: HashMap::new(), emitted: false,
-            answer: None, preserved_text: String::new(), non_presentation_after_msg: false, errored: false,
+            answer: None, turn_usage: None, preserved_text: String::new(), non_presentation_after_msg: false, errored: false,
             #[cfg(test)]
             seen: Vec::new(),
         }
@@ -109,7 +117,10 @@ impl Stream {
             Some("turn.started") => Event::Ignore,
             // A reconnect or stream notice: it carries no tool. A turn that then fails says so itself.
             Some("error") => Event::Ignore,
-            Some("turn.completed") => self.completed(&value["usage"]),
+            Some("turn.completed") => {
+                self.turn_usage = parse_usage(&value["turn_usage"]);
+                self.completed(&value["usage"])
+            }
             Some("turn.failed") => Event::Fail(provider_error(value["error"]["message"].as_str().unwrap_or(""))),
             Some(kind @ ("item.started" | "item.updated" | "item.completed")) => self.item(kind == "item.completed", &value["item"]),
             _ => Event::Fail(tool_use()),
@@ -204,6 +215,7 @@ pub(crate) struct CodexNativeRunner {
     workspace: PathBuf,
     model: String,
     effort: Option<String>,
+    counters: Arc<Counters>,
     /// What the last run's stream showed, by type (the live test reports it).
     #[cfg(test)]
     pub(crate) trace: Mutex<Vec<String>>,
@@ -212,10 +224,15 @@ pub(crate) struct CodexNativeRunner {
 impl CodexNativeRunner {
     pub(crate) fn new(program: PathBuf, prefix: Vec<OsString>, workspace: PathBuf, model: String, effort: Option<String>) -> Self {
         Self {
-            program, prefix, workspace, model, effort,
+            program, prefix, workspace, model, effort, counters: Arc::default(),
             #[cfg(test)]
             trace: Mutex::new(Vec::new()),
         }
+    }
+
+    pub(crate) fn with_counters(mut self, counters: Arc<Counters>) -> Self {
+        self.counters = counters;
+        self
     }
 
     #[cfg(test)]
@@ -266,7 +283,7 @@ impl CodexNativeRunner {
     }
 
     /// Reads the CLI's stdout until the answer, a failure, the cancel flag or the deadline.
-    fn drive(child: &PersistentChild, stream: &mut Stream, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync), session: Option<&NativeSession>) -> Result<NativeAnswer, AssistantError> {
+    fn drive(child: &PersistentChild, stream: &mut Stream, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync), session: Option<&NativeSession>, clock: &mut Clock) -> Result<NativeAnswer, AssistantError> {
         let deadline = Instant::now() + req.wall_clock;
         loop {
             if cancel.load(Ordering::SeqCst) { return Err(AssistantError::new("cancelled", "cancelado")); }
@@ -275,8 +292,11 @@ impl CodexNativeRunner {
             match child.recv_line((deadline - now).min(POLL)) {
                 Ok(line) => match stream.feed(&line) {
                     Event::Ignore => {}
-                    Event::Thread(id) => if let Some(session) = session { session.observe(&id); },
-                    Event::Text(text) => on_text(&text),
+                    Event::Thread(id) => if let Some(session) = session {
+                        session.observe(&id);
+                        if session.resume.as_deref() == Some(id.as_str()) { clock.acknowledged(); }
+                    },
+                    Event::Text(text) => { clock.text(&text); on_text(&text); }
                     Event::Done(answer) => return Ok(answer),
                     Event::Fail(error) => return Err(error),
                 },
@@ -289,16 +309,21 @@ impl CodexNativeRunner {
 
 impl NativeRunner for CodexNativeRunner {
     fn run_native(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError> {
-        self.run_with_session(req, cancel, on_text, None)
+        self.run_with_session(req, cancel, on_text, None, &mut Clock::start(false))
     }
 
     fn run_chat(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync), session: &NativeSession) -> Result<NativeAnswer, AssistantError> {
-        self.run_with_session(req, cancel, on_text, Some(session))
+        let mut clock = Clock::start(session.resume.is_some());
+        let result = self.run_with_session(req, cancel, on_text, Some(session), &mut clock);
+        let mut timing = clock.finish(result.is_err());
+        if session.observed().is_none() { timing.resume_us = None; }
+        *session.timing.lock().unwrap() = Some(timing);
+        result
     }
 }
 
 impl CodexNativeRunner {
-    fn run_with_session(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync), session: Option<&NativeSession>) -> Result<NativeAnswer, AssistantError> {
+    fn run_with_session(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync), session: Option<&NativeSession>, clock: &mut Clock) -> Result<NativeAnswer, AssistantError> {
         if cancel.load(Ordering::SeqCst) { return Err(AssistantError::new("cancelled", "cancelado")); }
         let resume = match session.and_then(|session| session.resume.as_deref()) {
             Some(id) => Some(strict_uuid(id).ok_or_else(|| provider("No se pudo reanudar la sesión guardada de Codex"))?),
@@ -321,6 +346,7 @@ impl CodexNativeRunner {
         }
         let paths: Vec<PathBuf> = images.iter().map(|file| file.path().to_path_buf()).collect();
         let command = self.command_with_images(model, effort, &req.mcp_config, req.wall_clock, &paths, resume.as_deref(), session.is_none())?;
+        let previous = session.and_then(|s| self.counters.take(resume.as_deref()?, s.meter_scope, model));
         let mut child = PersistentChild::spawn(command).map_err(|failure| match failure {
             Failure::Unsupported => AssistantError::new("unsupported", "El asistente necesita compatibilidad con objetos de trabajo de Windows, que no está disponible aquí"),
             _ => provider("No se pudo iniciar Codex"),
@@ -328,12 +354,28 @@ impl CodexNativeRunner {
         // `codex exec -` reads its prompt to the end: stdin is closed after it. Dropping the child kills it and what it started.
         child.write_line(input.as_bytes()).map_err(|_| provider("Codex terminó con un error"))?;
         child.close_stdin();
+        clock.sent();
         let mut stream = Stream::new(req.max_turns, model);
-        let result = Self::drive(&child, &mut stream, req, cancel, on_text, session);
+        let result = Self::drive(&child, &mut stream, req, cancel, on_text, session, clock);
         #[cfg(test)]
         { *self.trace.lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut stream.seen); }
         drop(child);
-        result
+        let mut answer = result?;
+        // The driver returns on the first terminal event. Keep the raw book
+        // independent of the usage row, including when only a subset is known.
+        let mut totals = answer.usage.map(metering::checked);
+        if let Some(session) = session {
+            if let (Some(id), Some(snapshot)) = (session.observed(), totals) {
+                self.counters.remember(id, session.meter_scope, model, snapshot);
+            } else if resume.is_some() {
+                totals = None;
+            }
+        }
+        let inferred = if resume.is_none() { totals } else {
+            totals.zip(previous).map(|(now, old)| metering::difference(now, old))
+        };
+        answer.usage = metering::prefer_turn(stream.turn_usage, inferred);
+        Ok(answer)
     }
 }
 

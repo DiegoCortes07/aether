@@ -107,6 +107,8 @@ pub(crate) struct NativeAnswer { pub text: String, #[allow(dead_code)] pub model
 /// (including an independent review) must never attach to an ambient CLI conversation.
 pub struct NativeSession {
     pub(crate) resume: Option<String>,
+    pub(crate) meter_scope: u64,
+    pub(crate) timing: Mutex<Option<super::latency::NativeTiming>>,
     /// Consumed only after ACP recovered this exact, up-to-date conversation.
     pub(crate) after_replay: Mutex<Option<String>>,
     reported: Mutex<Option<String>>,
@@ -115,7 +117,7 @@ pub struct NativeSession {
 
 impl NativeSession {
     pub(crate) fn new(resume: Option<String>) -> Self {
-        Self { resume, after_replay: Mutex::new(None), reported: Mutex::new(None), conflicting: AtomicBool::new(false) }
+        Self { resume, meter_scope: 0, timing: Mutex::new(None), after_replay: Mutex::new(None), reported: Mutex::new(None), conflicting: AtomicBool::new(false) }
     }
 
     /// Only transport control frames may report identity, never assistant/tool text.
@@ -549,6 +551,9 @@ impl Aether {
         bridge_stop.store(true, Ordering::SeqCst);
         mcp_bridge::wake(&label);
         let _ = bridge.join();
+        if let Some(timing) = binding.and_then(|chat| chat.session.timing.lock().unwrap().take()) {
+            self.latency.native(timing);
+        }
 
         let sources = std::mem::take(&mut *host.sources.lock().unwrap_or_else(|e| e.into_inner()));
         let options = std::mem::take(&mut *host.options.lock().unwrap_or_else(|e| e.into_inner()));
@@ -712,7 +717,10 @@ impl Aether {
                 let host = Host::current();
                 match id {
                     "claude" if availability::claude(&host) == Availability::Ready => Arc::new(crate::assistant_claude::ClaudeProvider::detect_with(&host).native_runner()),
-                    "openai" if availability::openai(&host) == Availability::Ready => Arc::new(crate::assistant_codex::OpenAiProvider::detect_with(&host).native_runner()),
+                    "openai" if availability::openai(&host) == Availability::Ready => Arc::new(
+                        crate::assistant_codex::OpenAiProvider::detect_with(&host).native_runner()
+                            .with_counters(self.thread.codex_counters.clone())
+                    ),
                     "agy" if availability::agy(&host) == Availability::Ready => Arc::new(crate::assistant_agy::AgyProvider::detect().native_runner()),
                     // The API providers (every direct API row, compat ones included) the turn's snapshot built, with the model and effort applied (None: a CLI, or a disallowed DeepSeek base).
                     id if id == "deepseek" || crate::assistant::api::Engine::from_id(id).is_some() => Arc::new(snapshot.provider_for(id)?.native_runner()?),
