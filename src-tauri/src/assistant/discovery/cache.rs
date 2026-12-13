@@ -89,6 +89,17 @@ struct Entry {
     asked: Option<Instant>,
 }
 
+impl Entry {
+    fn reuse(&self, source: Source, now: Instant, recheck: bool) -> bool {
+        let wait = if self.snapshot.issue.is_some() { RETRY_AFTER } else { source.ttl() };
+        self.snapshot.refreshing || (!recheck && self.asked.is_some_and(|at| now.saturating_duration_since(at) < wait))
+    }
+}
+
+/// One open picker follows its connection by opaque scope, never by retaining a request or key.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Watch(Option<(Source, String)>);
+
 pub(super) struct Catalogs {
     fetch: Box<Fetch>,
     dir: Option<PathBuf>,
@@ -133,17 +144,39 @@ impl Catalogs {
         let _ = std::fs::remove_file(&tmp);
     }
 
+    /// Polling an open view is a cache read, not a credential lookup. Resolve the connection
+    /// again only when opening the view or when the normal refresh/retry interval expires.
+    pub fn observe(self: &Arc<Self>, watch: &mut Watch, source: Source, now: Instant, request: impl FnOnce() -> Request) -> Snapshot {
+        if let Some((_, scope)) = watch.0.as_ref().filter(|(s, _)| *s == source) {
+            let entries = self.entries.lock().unwrap();
+            if let Some(entry) = entries.get(scope).filter(|e| e.reuse(source, now, false)) {
+                return entry.snapshot.clone();
+            }
+        }
+        self.read(request(), now, Some(watch))
+    }
+
     pub fn snapshot(self: &Arc<Self>, req: Request, now: Instant) -> Snapshot {
+        self.read(req, now, None)
+    }
+
+    fn read(self: &Arc<Self>, req: Request, now: Instant, watch: Option<&mut Watch>) -> Snapshot {
         let source = req.source;
         let scope = req.scope();
+        let background = watch.is_some() || !source.is_file();
+        // A native CLI may have replaced its file since the last lookup. Recheck once on
+        // opening, never on every poll, and never supersede a refresh already in flight.
+        let recheck = source.is_file() && watch.as_ref().is_some_and(|w| w.0.is_none());
+        if let Some(watch) = watch {
+            watch.0 = Some((source, scope.clone()));
+        }
         let pending = {
             let mut entries = self.entries.lock().unwrap();
             let entry = entries.entry(scope.clone()).or_insert_with(|| Entry {
                 snapshot: self.read_copy(&scope).unwrap_or_default(),
                 asked: None,
             });
-            let wait = if entry.snapshot.issue.is_some() { RETRY_AFTER } else { source.ttl() };
-            if entry.snapshot.refreshing || entry.asked.is_some_and(|at| now.saturating_duration_since(at) < wait) {
+            if entry.reuse(source, now, recheck) {
                 return entry.snapshot.clone();
             }
             entry.asked = Some(now);
@@ -151,7 +184,7 @@ impl Catalogs {
             entry.snapshot.dates.last_attempt = Some(timestamp());
             entry.snapshot.clone()
         };
-        if source.is_command() {
+        if background {
             let me = Arc::clone(self);
             let target = scope.clone();
             let spawned = std::thread::Builder::new().name(format!("model-catalog-{}", source.key()))

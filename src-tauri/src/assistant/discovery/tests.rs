@@ -238,6 +238,69 @@ fn scripted(script: Script, calls: Arc<AtomicUsize>, delay: Duration) -> Box<Fet
     })
 }
 
+fn settled(cat: &Arc<Catalogs>, watch: &mut Watch, source: Source, now: Instant) -> Arc<[Found]> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let seen = cat.observe(watch, source, now, || panic!("a poll must not rebuild the request"));
+        if !seen.refreshing { return seen.list.unwrap(); }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn opening_an_engine_picker_notices_a_local_cli_catalog_replaced_before_ttl() {
+    let dir = Scratch::new();
+    std::fs::create_dir_all(&dir.0).unwrap();
+    for (source, filename, id) in [
+        (Source::Codex, "models_cache.json", "gpt-6.3-astra"),
+        (Source::Claude, "models-cc.json", "claude-future"),
+    ] {
+        let file = dir.0.join(filename);
+        let catalog = |model: &str| match source {
+            Source::Codex => json!({"models": [{"slug": model, "visibility": "list"}]}),
+            _ => json!({"catalog": {"config": {"models": [{"id": model}]}}}),
+        };
+        let req = || Request {
+            path: Some(if source == Source::Codex { file.clone() } else { dir.0.clone() }),
+            ..request(source)
+        };
+        let cat = Catalogs::new(Box::new(fetch_real), None);
+        let now = Instant::now();
+        std::fs::write(&file, catalog("earlier").to_string()).unwrap();
+        assert_eq!(ids(&cat.snapshot(req(), now).list.unwrap()), ["earlier"]);
+        std::fs::write(&file, catalog(id).to_string()).unwrap();
+        let mut watch = Watch::default();
+        let first = cat.observe(&mut watch, source, now, req);
+        assert!(first.refreshing, "the picker reused the old {source:?} list without checking the CLI file");
+        assert_eq!(ids(&first.list.unwrap()), ["earlier"]);
+        assert_eq!(ids(&settled(&cat, &mut watch, source, now)), [id]);
+        assert_eq!(ids(&cat.snapshot(req(), now).list.unwrap()), [id]);
+    }
+}
+
+#[test]
+fn engine_picker_observes_the_shared_connection_until_its_refresh_is_due() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let script = Arc::new(Mutex::new(vec![Some(one("before")), Some(one("after"))]));
+    let cat = Catalogs::simulated(scripted(script, calls.clone(), Duration::ZERO), None);
+    let mut watch = Watch::default();
+    let source = Source::Api("deepseek");
+    let now = Instant::now();
+    let read = || request(source);
+    assert!(cat.observe(&mut watch, source, now, read).refreshing);
+    assert_eq!(ids(&settled(&cat, &mut watch, source, now)), ["before"]);
+    assert!(!cat.observe(&mut Watch::default(), source, now, read).refreshing, "opening must respect the API interval");
+    assert_eq!(ids(&settled(&cat, &mut watch, source, now + API_TTL / 2)), ["before"]);
+    let later = now + API_TTL;
+    let pending = cat.observe(&mut watch, source, later, read);
+    assert!(pending.refreshing);
+    assert_eq!(ids(&pending.list.unwrap()), ["before"]);
+    assert_eq!(ids(&settled(&cat, &mut watch, source, later)), ["after"]);
+    assert_eq!(ids(&cat.current(source, later).unwrap()), ["after"]);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
 #[test]
 fn a_file_source_is_read_once_per_ttl() {
     let calls = Arc::new(AtomicUsize::new(0));

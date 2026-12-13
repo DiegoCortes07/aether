@@ -386,21 +386,53 @@ fn model_picker_distinguishes_empty_stale_and_fallback_catalogs() {
 }
 
 #[test]
+fn settled_engine_picker_follows_dispatch_and_keeps_the_active_search() {
+    use crate::aether::dispatch::models::choices;
+    use crate::assistant::discovery::{self, Found, Source};
+
+    for (engine, source, program, new_id) in [
+        ("openai", Source::Codex, Some("codex"), "gpt-6.3-astra"),
+        ("claude", Source::Claude, Some("claude"), "claude-future"),
+        ("agy", Source::Agy, Some("agy"), "gemini-future-high"),
+        ("deepseek", Source::Api("deepseek"), None, "deepseek-future"),
+    ] {
+        let earlier = discovery::inject(source, vec![Found {
+            id: "earlier".into(), display: None, efforts: None, default_effort: None,
+        }]);
+        let mut picker = models_step(engine, None);
+        picker.set_filter(Some(new_id));
+        assert!(picker.no_match());
+        drop(earlier);
+        let _live = discovery::inject(source, vec![Found {
+            id: new_id.into(), display: None, efforts: None, default_effort: None,
+        }]);
+        if let Some(program) = program {
+            assert!(choices(program).iter().any(|(name, _)| *name == new_id));
+        }
+        assert!(picker.refresh_models(), "{engine} still shows the previous list after discovery");
+        assert_eq!(picker.cursor_model(), Some((engine, new_id)));
+        assert!(drawn(130, 28, &picker).0.join("\n").contains(new_id));
+        assert_eq!(picker.models.as_ref().unwrap().query.as_deref(), Some(new_id));
+        assert!(!picker.refresh_models(), "unchanged lists must not trigger redraws");
+    }
+}
+
+#[test]
 fn an_open_picker_updates_after_the_background_request_without_resetting_search() {
     use crate::assistant::discovery::{self, Found, Snapshot, Source};
     let _pending = discovery::inject_snapshot(Source::Agy, Snapshot { refreshing: true, ..Default::default() });
     let mut picker = models_step("agy", None);
     picker.set_filter(Some("xenon"));
-    assert!(!picker.refresh_pending());
+    assert!(!picker.refresh_models());
     assert!(picker.no_match());
     drop(_pending);
     let _ready = discovery::inject(Source::Agy, vec![Found {
         id: "gemini-5-xenon".into(), display: None, efforts: None, default_effort: None,
     }]);
-    assert!(picker.refresh_pending());
+    assert!(picker.refresh_models());
     assert_eq!(picker.cursor_model(), Some(("agy", "gemini-5-xenon")));
     assert_eq!(picker.models.as_ref().unwrap().query.as_deref(), Some("xenon"));
-    assert!(!picker.refresh_pending());
+    assert!(!picker.refresh_models());
 }
 
 #[test]
