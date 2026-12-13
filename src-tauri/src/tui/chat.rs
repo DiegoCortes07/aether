@@ -106,6 +106,8 @@ use std::hash::{Hash, Hasher};
 
 mod panel;
 mod merge;
+mod context_window;
+mod mission_card;
 mod constellation;
 mod memory_confirmation;
 mod selector;
@@ -267,6 +269,8 @@ impl Entry {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Entry {
     User(Sent),
+    Context(context_window::Divider),
+    Plan(constellation::plan::Plan),
     Aether { text: String, is_final: bool },
     /// What the answer just before it leaves to the user to choose (`AetherEvent::Options`, chat-decision-selector
     /// S1b): the labels of its buttons, and how they are lit. Drawn as a selector that hugs its answer. Never sent to
@@ -283,6 +287,7 @@ pub(super) enum Entry {
     /// `expanded`: the activity it belongs to is open (Ctrl+O), so its row is drawn. The calls of one activity share it.
     Tool { tool: String, ok: bool, waiting: Option<String>, summary: String, detail: String, duration_ms: Option<u128>, expanded: bool, times: u32 },
     Diff(String),
+    MissionCard(crate::aether::mission_card::MissionCard),
     Check { header: String, body: String, truncated: bool },
     /// `parts` is the card said apart (what will be done, the prompt that will be sent, the agent's data); empty when
     /// the engine gave only `what`, which is then all the card says. `answered` is the button of its selector the
@@ -338,6 +343,9 @@ fn tool_cell_clip(text: &str, width: usize) -> String {
 #[derive(Debug, Default)]
 pub(super) struct Log {
     entries: VecDeque<Entry>,
+    /// The exact redundant success message of an already visible launch, consumed once.
+    launch_echo: Option<String>,
+    plan_open: bool,
     /// Entries ever pushed (not reduced when the oldest are dropped): the panel counts what is new with it.
     pushed: usize,
     /// The terminal text filter for a `SayDelta` draft awaiting `Say`.
@@ -461,11 +469,13 @@ impl Laid {
             Entry::Output { title, body } => (title, body).hash(&mut hasher),
             Entry::Integrator { id, body, .. } => (id, body).hash(&mut hasher),
             Entry::Check { header, body, .. } => (header, body).hash(&mut hasher),
+            Entry::MissionCard(card) => card.hash(&mut hasher),
             Entry::Options { labels, .. } => labels.hash(&mut hasher),
             Entry::Suggestions { labels, open } => (labels, open).hash(&mut hasher),
             Entry::Confirm { title, what, .. } => (title, what).hash(&mut hasher),
             Entry::Done { who, project, .. } | Entry::Paused { who, project, .. } => (who, project).hash(&mut hasher),
-            Entry::Usage(_) | Entry::Choice(_) => {}
+            Entry::Plan(plan) => plan.hash(&mut hasher),
+            Entry::Context(_) | Entry::Usage(_) | Entry::Choice(_) => {}
         }
         hasher.finish()
     }
@@ -661,6 +671,7 @@ impl Log {
         for t in turns {
             self.push(if t.role == "user" { Entry::User(Sent::at(&t.text, t.ts)) } else { Entry::Aether { text: t.text.clone(), is_final: true } });
         }
+        self.resume_window();
     }
 
     #[cfg(test)]
@@ -770,6 +781,8 @@ impl Log {
         let Some(at) = self.entries.iter().rposition(|e| matches!(e, Entry::User(sent) if sent.text == user)) else { return false };
         let tail: Vec<Entry> = self.entries.drain(at..).skip(1).filter(|e| matches!(e, Entry::Output { .. } | Entry::Usage(_))).collect();
         self.entries.extend(tail);
+        self.entries.retain(|e| !matches!(e, Entry::Context(_)));
+        self.plan_open = false;
         self.draft = None;
         true
     }
@@ -778,6 +791,8 @@ impl Log {
     /// counting so «nuevos» stays right.
     pub(super) fn clear(&mut self) {
         self.entries.clear();
+        self.launch_echo = None;
+        self.plan_open = false;
         self.draft = None;
         self.resend = false;
     }
@@ -830,7 +845,8 @@ impl Log {
                     purpose: line(c.purpose),
                 })
             }
-            Entry::Diff(_) | Entry::Check { .. } => entry,
+            Entry::MissionCard(card) => Entry::MissionCard(sanitize_mission_card(card)),
+            Entry::Plan(_) | Entry::Context(_) | Entry::Diff(_) | Entry::Check { .. } => entry,
         };
         self.push_clean(entry);
     }
@@ -863,6 +879,38 @@ impl Log {
             self.pushed += 1;
             self.trim();
         } else { self.push_clean(entry); }
+    }
+
+    fn expect_launch_echo(&mut self, id: &str, text: String) {
+        self.launch_echo = self.entries.iter().any(|e| matches!(e, Entry::MissionCard(c) if c.id == id)).then_some(text);
+    }
+
+    /// A delayed watch update must not resurrect a card after /clear or a conversation switch.
+    pub(super) fn apply_mission_card(&mut self, card: crate::aether::mission_card::MissionCard, launch: bool) -> bool {
+        let card = sanitize_mission_card(card);
+        if let Some(slot) = self.entries.iter_mut().find(|e| matches!(e, Entry::MissionCard(current) if current.id == card.id)) {
+            if matches!(slot, Entry::MissionCard(current) if current == &card) { return false; }
+            *slot = Entry::MissionCard(card);
+            true
+        } else {
+            if !launch { return false; }
+            self.push_background(Entry::MissionCard(card));
+            true
+        }
+    }
+
+    /// Refreshes the coarse age once a second so the normal laid-row cache remains useful between ticks.
+    pub(super) fn refresh_mission_age(&mut self, now_ms: u64) -> bool {
+        let mut changed = false;
+        for entry in &mut self.entries {
+            if let Entry::MissionCard(card) = entry {
+                let age = now_ms.saturating_sub(card.started_ms);
+                let unit = if age < 60_000 { 1_000 } else if age < 3_600_000 { 60_000 } else { 3_600_000 };
+                let at = card.started_ms + age / unit * unit;
+                if card.age_at_ms != at { card.age_at_ms = at; changed = true; }
+            }
+        }
+        changed
     }
 
     fn push_clean(&mut self, entry: Entry) {
@@ -987,6 +1035,7 @@ impl Log {
                 if *is_final {
                     // The question of the card just above says the card again: the card is enough (S2).
                     let repeats = self.asked.take().is_some_and(|asked| asked == *text);
+                    if self.launch_echo.take().as_deref() == Some(text.as_str()) { return draft; }
                     if repeats && matches!(self.entries.back(), Some(Entry::Confirm { .. })) { return draft; }
                 }
                 let entry = Entry::Aether { text: text.clone(), is_final: *is_final };
@@ -1021,7 +1070,7 @@ impl Log {
             AetherEvent::Cleared => {
                 self.draft = None;
                 self.asked = None;
-                self.entries.clear();
+                self.clear();
                 self.push(Entry::Notice("conversación borrada".into()));
             }
             AetherEvent::Engine { engine, fell_back_from: Some(from), reason } => {
@@ -1059,6 +1108,54 @@ impl Log {
         }
         true
     }
+}
+
+impl Log {
+    /// One receipt per request; never turn queued user messages into steps.
+    fn update_plan(&mut self, event: &AetherEvent) -> bool {
+        if !matches!(event, AetherEvent::Tasks { .. } | AetherEvent::ToolStart { .. }
+            | AetherEvent::Tool { .. } | AetherEvent::ToolWaiting { .. }) { return false; }
+        // A retracted queue with no observed activity is not a completed plan.
+        if matches!(event, AetherEvent::Tasks { tasks } if tasks.is_empty())
+            && self.active_plan().is_some_and(|p| p.unstarted())
+        {
+            if let Some(i) = self.entries.iter().rposition(|e| matches!(e, Entry::Plan(_))) {
+                self.entries.remove(i);
+            }
+            self.plan_open = false;
+            return true;
+        }
+        if let Some(plan) = self.active_plan() {
+            let previous = plan.clone();
+            plan.update(event);
+            return *plan != previous;
+        }
+        if !matches!(event, AetherEvent::Tasks { tasks } if tasks.iter().any(|t| !t.trim().is_empty())) { return false; }
+        let mut plan = constellation::plan::Plan::default();
+        plan.update(event);
+        self.push_background(Entry::Plan(plan));
+        self.plan_open = true;
+        true
+    }
+
+    fn active_plan(&mut self) -> Option<&mut constellation::plan::Plan> {
+        if !self.plan_open { return None; }
+        self.entries.iter_mut().rev().find_map(|entry| match entry {
+            Entry::Plan(plan) => Some(plan),
+            _ => None,
+        })
+    }
+}
+
+fn sanitize_mission_card(mut card: crate::aether::mission_card::MissionCard) -> crate::aether::mission_card::MissionCard {
+    card.name = tool_ui_text(&card.name, 120);
+    card.program = tool_ui_text(&card.program, 40);
+    card.chosen_model = card.chosen_model.map(|s| tool_ui_text(&s, 80));
+    card.chosen_effort = card.chosen_effort.map(|s| tool_ui_text(&s, 40));
+    card.observed_model = card.observed_model.map(|s| tool_ui_text(&s, 80));
+    card.observed_effort = card.observed_effort.map(|s| tool_ui_text(&s, 40));
+    card.warning = card.warning.map(|s| tool_ui_text(&s, 180));
+    card
 }
 
 /// The labels of an answer's options as buttons show them (and as choosing one sends it). Which ones are offered is
@@ -2193,6 +2290,11 @@ fn entry_lines(entry: &Entry, width: usize, place: Place, hits: &mut Vec<selecto
     let aether = base().fg(LAVENDER);
     match entry {
         Entry::User(sent) => user_lines(sent, inner),
+        Entry::Context(divider) => divider.lines(inner),
+        Entry::Plan(plan) => plan.lines(inner).into_iter().map(|mut line| {
+            line.spans.insert(0, margin());
+            line
+        }).collect(),
         Entry::Aether { text, is_final: true } => headed(answer_body(text, inner), aether.add_modifier(Modifier::BOLD)),
         Entry::Aether { text, is_final: false } if place.draft => {
             let mut lines = markdown(&provisional(text), inner, Paper::CHAT);
@@ -2273,6 +2375,7 @@ fn entry_lines(entry: &Entry, width: usize, place: Place, hits: &mut Vec<selecto
             }
             rows.into_iter().map(|(text, color)| Line::from(vec![margin(), Span::styled(" ".repeat(INDENT), base()), Span::styled(text, base().fg(color))])).collect()
         }
+        Entry::MissionCard(card) => card.lines(inner),
         Entry::Check { header, body, truncated } => {
             let mut lines: Vec<_> = last::wrap(header, inner).into_iter().map(|text| Line::from(vec![margin(), Span::styled(text, aether)])).collect();
             let width = inner.saturating_sub(INDENT).max(1);

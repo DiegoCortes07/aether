@@ -4353,3 +4353,36 @@ its parent's session (`actor_id`): the radar lists it as a child row `<session>/
 and its events no longer move its parent's state or model. A Codex sub-agent whose parent was only seen at startup announces
 that parent first, so it is listed under it. A native `agy` terminal is tied to the conversation whose first request it
 started (`console_link`), so one AGY run is one session.
+
+## Live mission card (ideas-visuales-chat)
+
+A launch occupies one place in the conversation. The name, program, model and effort stay together; «elegido»
+is the requested setting, not proof of what ran. On narrow terminals the details move below the name.
+The dot, not colour alone, marks the observed phase. A running check can show «verificando»; idle by
+itself never proves «lista». A failed or interrupted watch leaves its warning on the card.
+
+The footer counts observed child agents and commits when known. «sin datos» is not zero. Age is time since
+launch. The local console updates the same mission ID without adding a message per refresh. Only an exact
+redundant success notice is folded into that card; warnings, independent answers and approvals stay visible.
+This does not rewrite stored turns or the reports sent to non-terminal clients.
+
+### Where context starts
+
+«↑ Fuera de contexto» separates older visible turns from the history included in the last model request.
+On resume it marks the hard maximum first. The next model request replaces that estimate using the history
+actually kept by `fit_prompt` in both transports. The current user request is separate. Tool rows and local
+notices do not count; a hidden options note can consume a slot. Turn text can still be shortened independently.
+
+«Hechos fijados» shows only available thread context, not guesses from the cursor or from a chat reply.
+With no facts it says «sin datos» at the boundary. `history_window::visible_facts` is the single display
+hook for future pinned facts. It does not store facts, summarize turns or change `/compact`.
+
+### Steps of a request
+
+«✦ Plan» stays in the thread while the engine reports its remaining steps. A queued message is not a step.
+The classic «Pendientes» header still lists what is waiting. The transcript keeps the steps together in
+both layouts. A new request starts a separate plan; answering a pending question continues the current one.
+
+A matched tool can show «en curso», «esperando», «hecho» or «falló». «atendido» means the engine consumed
+a step, not that the result passed a check. A missing or ambiguous match is never a reason to show a check
+mark. These are local visual receipts, not a persisted task database or a change to the tasks protocol.

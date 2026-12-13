@@ -12,7 +12,7 @@ use std::time::Duration;
 use super::{diff, effective, models, router, watch, worktree};
 use crate::aether::edit::handoff::HandoffBrief;
 use crate::aether::protocol::Call;
-use crate::aether::{agents, record_turn, workspace, Aether, AetherEvent, ConfirmPart, Op, ToolOutcome};
+use crate::aether::{agents, record_turn, workspace, Aether, AetherEvent, ConsoleMessage, ConfirmPart, Op, ToolOutcome};
 use crate::assistant::actions::{launch, RawProposal};
 use crate::assistant::clean;
 use crate::terminal::protocol::LaunchOptions;
@@ -373,7 +373,7 @@ impl Readiness {
     }
 }
 
-fn readiness_of(plan: &worktree::Plan) -> Readiness {
+fn readiness_of(plan: &worktree::Plan, observed_commits: &mut Option<usize>) -> Readiness {
     use aether_worktrees::{base, status};
     let facts = base::resolve(&plan.repo, plan.source_branch.as_deref(), None)
         .and_then(|base| status::of_branch(&plan.repo, &base, &plan.branch).map(|entry| (base, entry)));
@@ -382,6 +382,8 @@ fn readiness_of(plan: &worktree::Plan) -> Readiness {
         Ok((_, None)) => return Readiness::Not("No pude leer el estado de la rama: ya no existe.".to_owned()),
         Err(why) => return Readiness::Not(format!("No pude leer si la rama está lista para integrar: {}.", clean(&why, 160))),
     };
+    // Even a branch that is not ready can have a known number of commits.
+    *observed_commits = usize::try_from(entry.ahead).ok();
     let pending = entry.uncommitted.unwrap_or(0);
     if entry.operation.is_some() {
         Readiness::Not("No está lista para integrar: tiene una operación de git a medias en su worktree.".to_owned())
@@ -841,7 +843,7 @@ impl Aether {
         if let Some(memory) = self.assistant.memory() { let _ = memory.mission_brief_save(&brief_of(m, started_ms)); }
         // The watch starts now, so an exit, a closed terminal or the cap is always reported, even when the task is
         // held back (a trust prompt in the new folder); silence only counts once the task was actually typed.
-        self.spawn_mission_watch(m.clone(), hosted.clone(), delivery.clone());
+        self.spawn_mission_watch(m.clone(), hosted.clone(), delivery.clone(), started_ms);
         let cargo = if degraded { format!(" {}", launch::WITHOUT_SHARED_CARGO) } else { String::new() };
         // No task: the agent stays idle for the user to write to; there is nothing to deliver and no delivery row.
         let folder = m.plan.is_folder();
@@ -871,9 +873,11 @@ impl Aether {
 
     /// Polls the mission's terminal on its own thread until the mission settles, then says the diff. Only "parar
     /// todo" (`mission_epoch`, bumped by `stop_all` alone) ends it early: cancelling an unrelated turn does not.
-    fn spawn_mission_watch(&self, m: MissionRequest, hosted: String, delivery: Option<Arc<crate::aether::direct::deliver::Track>>) {
+    fn spawn_mission_watch(&self, m: MissionRequest, hosted: String, delivery: Option<Arc<crate::aether::direct::deliver::Track>>, started_ms: u64) {
+        use crate::aether::mission_card::Phase;
         let assistant = self.assistant.clone();
         let sink = self.sink.clone();
+        let console = self.console_events.lock().unwrap().clone();
         let epoch = self.mission_epoch.clone();
         let born = epoch.load(Ordering::SeqCst);
         let conversation = self.conversation_key();
@@ -882,8 +886,22 @@ impl Aether {
         let settle = *self.settle.lock().unwrap();
         let ack = self.launch_ack.lock().unwrap().clone();
         let approved = effective::Approved::of(&m.launch, &self.profiles());
+        let mut card = crate::aether::mission_card::MissionCard {
+            id: m.id.clone(), name: m.plan.slug.clone(), program: m.label.clone(),
+            chosen_model: approved.model.clone(), chosen_effort: approved.effort.clone(),
+            observed_model: None, observed_effort: None, phase: crate::aether::mission_card::Phase::Launched,
+            started_ms, age_at_ms: started_ms, subagents: None, commits: None, warning: None,
+        };
+        self.emit_console_block(|| ConsoleMessage::MissionCard { card: card.clone(), launch: true });
         let engine = self.me.get().cloned().unwrap_or_default();
         std::thread::spawn(move || {
+            let publish_card = |card: &crate::aether::mission_card::MissionCard, last: &mut crate::aether::mission_card::MissionCard| {
+                if last != card {
+                    if let Some(console) = &console { let _ = console.send(ConsoleMessage::MissionCard { card: card.clone(), launch: false }); }
+                    *last = card.clone();
+                }
+            };
+            let mut last_card = card.clone();
             // What the session itself says it runs on: the model its events name, else what the extension acknowledged.
             let observe = |list: &[crate::terminal::protocol::SessionInfo]| -> Option<effective::Observed> {
                 let session = list.iter().find(|s| s.id == hosted)?;
@@ -922,6 +940,8 @@ impl Aether {
                 // "parar todo" ends the watch; the mission stays on disk and mission_status still reads it.
                 if epoch.load(Ordering::SeqCst) != born {
                     let why = "vigilancia detenida por «parar todo»";
+                    card.warning = Some(why.into());
+                    publish_card(&card, &mut last_card);
                     settle_as(why.into(), true, None);
                     tick();
                     return;
@@ -929,6 +949,8 @@ impl Aether {
                 std::thread::sleep(poll);
                 let Some(term) = assistant.terminals() else {
                     let why = "vigilancia interrumpida: sin conexión con las terminales";
+                    card.warning = Some(why.into());
+                    publish_card(&card, &mut last_card);
                     settle_as(why.into(), true, None);
                     tick();
                     return;
@@ -943,10 +965,30 @@ impl Aether {
                         let changed = running.as_ref().map(|seen| effective::differs(&approved, seen)) != Some(effective::differs(&approved, &now));
                         let line = effective::sentence(&approved, Some(&now));
                         if changed && !line.is_empty() { say(format!("Misión «{}» con {}: {line}", m.plan.slug, clean(&m.label, 40))); }
+                        card.observed_model = now.model.clone();
+                        card.observed_effort = now.effort.clone();
+                        card.warning = (effective::differs(&approved, &now) == Some(true)).then_some(line);
+                        card.phase = if now.answered { Phase::Working } else { Phase::Started };
                         running = Some(now);
                     }
                 }
                 let mut seen = list.iter().find(|s| s.id == hosted).cloned();
+                if console.is_some() {
+                    if let Some(session) = seen.as_ref().filter(|s| s.alive) {
+                        card.phase = card.phase.max(Phase::Started);
+                        if let Some(linked) = session.linked_session_id.as_deref() {
+                            let events = assistant.events();
+                            let rows = crate::assistant::session_rows(&events);
+                            if let Some(activity) = agents::observed(&events, &rows, linked, now_ms()) {
+                                card.observe(&activity);
+                            }
+                        }
+                    }
+                    if delivery.as_ref().is_some_and(|d| d.phase() == crate::aether::direct::deliver::Phase::Retryable) {
+                        card.warning = Some("No se pudo confirmar el envío de la tarea.".into());
+                    }
+                    publish_card(&card, &mut last_card);
+                }
                 // Before the task was typed, silence means nothing (the agent may be waiting at its trust prompt).
                 if !delivery.as_ref().is_some_and(|d| d.sent()) { if let Some(s) = seen.as_mut() { s.idle_ms = None; } }
                 let Some(v) = watch.observe(seen.as_ref(), now_ms()) else { continue };
@@ -960,7 +1002,10 @@ impl Aether {
                 }
             };
             let why = settle_as(verdict.describe(), crate::aether::deferred_integrate::failure_of(&verdict).is_some(), Some(&verdict));
+            if card.phase == Phase::Verifying { card.phase = Phase::Working; }
             if m.plan.is_folder() {
+                card.warning = Some(why.clone());
+                publish_card(&card, &mut last_card);
                 let used = mission_usage(assistant.memory().as_deref(), &m.id).filter(|u| u != NO_USAGE).map_or_else(String::new, |u| format!(" Uso: {u}."));
                 say(format!(
                     "Misión «{}» con {}: {why}. Trabajó directamente sobre la carpeta {} (sin worktree Git ni rama): sus cambios están ahí, no hay nada que integrar ni descartar.{used}",
@@ -972,6 +1017,8 @@ impl Aether {
             // What the user's typed /merge or /discard already did to it, so the announcement stays true.
             let (merged, discarded) = missions.lock().unwrap().iter().find(|x| x.request.id == m.id).map(|x| (x.merged.clone(), x.discarded)).unwrap_or_default();
             if discarded {
+                card.warning = Some("Descartada con /discard.".into());
+                publish_card(&card, &mut last_card);
                 say(format!("Misión «{}» con {}: {why}. La descartaste con /discard: su worktree y su rama ya no existen.", m.plan.slug, clean(&m.label, 40)));
                 tick();
                 return;
@@ -985,7 +1032,7 @@ impl Aether {
             let read = read_changes(&m.plan);
             let (changes, unchanged) = changes_said(&m.plan, &read);
             // A mission with no change has nothing to integrate and already said so; one the user merged is past this.
-            let facts = (!unchanged && !merged_already).then(|| readiness_of(&m.plan));
+            let facts = (!unchanged && !merged_already).then(|| readiness_of(&m.plan, &mut card.commits));
             let ready = facts.as_ref().map_or_else(String::new, |facts| format!(" {}", facts.sentence()));
             let next = if unchanged || merged_already { String::new() } else {
                 completion_evidence(&m.plan, read.as_ref().ok(), false)["next"].as_str()
@@ -997,7 +1044,16 @@ impl Aether {
                 if let Some(x) = missions.lock().unwrap().iter_mut().find(|x| x.request.id == m.id) {
                     x.ready = Some(Ready { base, ahead, behind, files });
                 }
+                if crate::aether::deferred_integrate::failure_of(&verdict).is_none() && !why.starts_with(watch::STOPPED_BY_USER) {
+                    card.phase = Phase::Ready;
+                } else { card.warning = Some(why.clone()); }
+            } else {
+                if card.commits.is_none() && read.as_ref().is_ok_and(|diff| diff.head.as_deref() == Some(m.plan.commit_base.as_str())) {
+                    card.commits = Some(0);
+                }
+                card.warning = Some(format!("{why}{ready}"));
             }
+            publish_card(&card, &mut last_card);
             // Only when the ledger has rows for it: a mission with no usage says nothing here (mission_status says «sin datos de uso»).
             let used = mission_usage(assistant.memory().as_deref(), &m.id).filter(|u| u != NO_USAGE).map_or_else(String::new, |u| format!(" Uso: {u}."));
             say(format!(

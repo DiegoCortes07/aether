@@ -203,7 +203,7 @@ const STATE_HEARD: &str = "escuchando";
 /// (`motion.rs`, 10 fps). While one of them is on screen the loop wakes for every frame.
 const FRAME: Duration = crate::tui::motion::FRAME;
 /// What the log puts before a message the user spoke, so a transcription reads differently from typed text.
-const VOICE_MARK: &str = "🎙 ";
+pub(super) const VOICE_MARK: &str = "🎙 ";
 const CLIPBOARD_NOTE_TTL: Duration = Duration::from_secs(3);
 
 /// What the panel needs from AETHER; `aether::Aether` is the real one.
@@ -2005,6 +2005,8 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         }
         if let Some(turn) = &mut self.turn { turn.voice = voice; }
         let shown = if voice { format!("{VOICE_MARK}{text}") } else { text.to_owned() };
+        self.log.launch_echo = None;
+        if !answers { self.log.plan_open = false; }
         self.log.push(Entry::User(super::Sent::at(&shown, crate::collector::now_ms())));
         self.rendered.take();
         let mut notes = refused;
@@ -2307,6 +2309,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         }
         changed |= self.sync_launch_approval();
         changed |= self.observe_watch();
+        changed |= self.log.refresh_mission_age(crate::collector::now_ms());
         // A `!` line that ended (S14): its output, like a command's, at the bottom.
         changed |= self.poll_shell();
         if changed {
@@ -2314,7 +2317,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             super::super::perf::layout_dirty_poll(self.rendered.get_mut().is_some());
             self.rendered.take();
         }
-        // Tasks, state and the tool in use are drawn around the transcript: the frame redraws, its rows stay laid out.
+        // Header-only changes do not invalidate the laid-out transcript.
         changed |= header;
         if self._backend.is_some() && self.view_cache.at.elapsed() >= ENGINE_VIEW_EVERY {
             changed |= self.refresh_engine_view();
@@ -2377,6 +2380,25 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                         continue;
                     }
                     Ok(PanelEvent::Console(aether::ConsoleMessage::Event(e))) => (e.event, Some(e.emitted_at), e.argument, e.duration_ms),
+                    Ok(PanelEvent::Console(aether::ConsoleMessage::LaunchEcho { id, text })) => {
+                        self.log.expect_launch_echo(&id, text);
+                        continue;
+                    }
+                    Ok(PanelEvent::Console(aether::ConsoleMessage::MissionCard { card, launch })) => {
+                        changed |= self.log.apply_mission_card(card, launch);
+                        continue;
+                    }
+                    Ok(PanelEvent::Console(aether::ConsoleMessage::StepAttended(label))) => {
+                        if let Some(plan) = self.log.active_plan() {
+                            plan.attended(&label);
+                            changed = true;
+                        }
+                        continue;
+                    }
+                    Ok(PanelEvent::Console(aether::ConsoleMessage::Context(window))) => {
+                        changed |= self.log.show_window(window);
+                        continue;
+                    }
                     Ok(PanelEvent::Console(aether::ConsoleMessage::Merge(update))) => {
                         self.merges.update(update);
                         header = true;
@@ -2407,6 +2429,9 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                         detail: crate::assistant::clean(body.lines().next().unwrap_or_default(), 240), phase: state,
                     });
                     header = true;
+                }
+                if self.turn.is_some() || self.log.plan_open {
+                    changed |= self.log.update_plan(&event);
                 }
                 match event {
                     AetherEvent::Tasks { tasks } => {
