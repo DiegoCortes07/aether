@@ -196,7 +196,7 @@ impl Assistant {
     /// The current choice and what it resolves to (not a readiness guarantee).
     pub fn engine_info(&self) -> EngineInfo {
         // One snapshot: DeepSeek's key (a credential-store read) is looked at once, not once per field.
-        let snapshot = self.snapshot_with(false, true);
+        let snapshot = self.snapshot_with(false, true, Vec::new());
         let effective = snapshot.order(None).first().copied().unwrap_or("agy");
         EngineInfo { engine: snapshot.settings.engine.clone(), fallback: snapshot.settings.fallback, effective, deepseek_ready: snapshot.deepseek_ready }
     }
@@ -321,21 +321,31 @@ impl Assistant {
     }
 
     /// Freeze selection/readiness, not secrets. Provider runs still use the live KeyStore.
-    /// Providers have immutable models: the snapshot holds the providers already configured with the model saved when the
-    /// turn started (`Provider::with_model`), so a `/model` during the turn is for the next one and never mixes two models in it.
+    /// Providers have immutable models: the snapshot holds the providers already configured with the model saved or chosen
+    /// for this chat when the turn started (`Provider::with_model`), so `/model` during the turn affects only the next one.
     /// The saved effort is applied the same way (`Provider::with_effort`), after the model, so a `/effort` is also for the next turn.
-    pub(crate) fn engine_snapshot(&self) -> EngineSnapshot { self.snapshot_with(false, false) }
+    pub(crate) fn engine_snapshot(&self) -> EngineSnapshot { self.snapshot_with(false, false, Vec::new()) }
 
     /// The snapshot for a turn that reviews a file (S7). With an engine chosen, that engine and its model answer, one effort
     /// level deeper where the user did not choose an effort (`deeper_level`): a quick read missed defects and said false ones
     /// (user decision L36). With `auto`, Codex with [`REVIEW_MODEL`] at [`REVIEW_EFFORT`] answers first when Codex is there
     /// (see [`REVIEW_MODEL`] for what was measured), and what `auto` resolves to answers if it fails; a chosen model is never
     /// replaced (user decision L50).
-    pub(crate) fn engine_snapshot_deeper(&self) -> EngineSnapshot { self.snapshot_with(true, false) }
+    pub(crate) fn engine_snapshot_deeper(&self) -> EngineSnapshot { self.snapshot_with(true, false, Vec::new()) }
 
-    fn snapshot_with(&self, deeper: bool, always_probe_deepseek: bool) -> EngineSnapshot {
+    /// Freeze an optional chat-only model into this turn's snapshot, before effort is applied. It does not alter routing,
+    /// readiness, fallback or the persisted model settings.
+    pub(crate) fn chat_snapshot(&self, deeper: bool, models: Vec<(String, String)>) -> EngineSnapshot {
+        if models.is_empty() {
+            return if deeper { self.engine_snapshot_deeper() } else { self.engine_snapshot() };
+        }
+        self.snapshot_with(deeper, false, models)
+    }
+
+    fn snapshot_with(&self, deeper: bool, always_probe_deepseek: bool, overrides: Vec<(String, String)>) -> EngineSnapshot {
         let settings = self.engine_settings();
-        let saved = self.memory.lock().unwrap().as_ref().map(|m| m.engine_models()).unwrap_or_default();
+        let mut saved = self.memory.lock().unwrap().as_ref().map(|m| m.engine_models()).unwrap_or_default();
+        saved.extend(overrides);
         let efforts = self.memory.lock().unwrap().as_ref().map(|m| m.engine_efforts()).unwrap_or_default();
         let configured = |engine: &str, provider: Arc<dyn Provider>| {
             let provider = match saved.get(engine) {
@@ -1328,6 +1338,18 @@ mod tests {
         let (reply, used) = a.engine_snapshot().complete("prompt", &AtomicBool::new(false), None);
         assert_eq!((reply.unwrap().model.as_str(), used.engine), ("deepseek-v4-pro", "deepseek"));
         assert_eq!(*ds_used.lock().unwrap(), ["deepseek-flash", "deepseek-flash", "deepseek-v4-pro"]);
+    }
+
+    #[test]
+    fn chat_model_is_frozen_in_its_snapshot_without_changing_the_saved_default() {
+        let (a, _, ds_used) = swap_rig("deepseek");
+        a.set_model("deepseek", "deepseek-v4-pro", 7).unwrap();
+        let temporary = a.chat_snapshot(false, vec![("deepseek".into(), "chat-only-model".into())]);
+        let (reply, used) = temporary.complete("prompt", &AtomicBool::new(false), None);
+        assert_eq!((reply.unwrap().model.as_str(), used.engine), ("chat-only-model", "deepseek"));
+        assert_eq!(a.engine_model("deepseek"), "deepseek-v4-pro");
+        assert_eq!(a.memory.lock().unwrap().as_ref().unwrap().engine_models()["deepseek"], "deepseek-v4-pro");
+        assert_eq!(*ds_used.lock().unwrap(), ["chat-only-model"]);
     }
 
     #[test]

@@ -2000,6 +2000,16 @@ impl Aether {
         self.assistant.memory().map(|m| recent_turns(&m, self.conversation_key().as_ref(), 50)).unwrap_or_default()
     }
 
+    pub(crate) fn chat_model_override(&self, engine: &str) -> Option<String> {
+        self.thread.model_override(self.conversation_key().as_ref(), engine)
+    }
+
+    pub(crate) fn set_chat_model_override(&self, engine: &str, model: Option<&str>) -> bool {
+        let Some(conversation) = self.conversation_key() else { return false };
+        self.thread.set_model_override(Some(&conversation), engine, model);
+        true
+    }
+
     pub(super) fn record_offered_options(&self, options: &[String]) {
         if options.is_empty() { return; }
         self.last_options.lock().unwrap_or_else(|e| e.into_inner()).insert(self.conversation_key(), options.to_vec());
@@ -2308,8 +2318,10 @@ impl Aether {
         if user.is_empty() { return Err(AssistantError::new("no_context", "Escribe algo primero")); }
         let _latency = self.latency.start();
         let mut attached = images::attach(paths);
+        // Pin the conversation key and its temporary model for the complete turn.
+        let key = self.conversation_key();
         // A question reviewing a file thinks one effort level deeper (S7, L36): the quick level missed defects there.
-        let engine = if prefetch::reviews_a_file(user) { self.assistant.engine_snapshot_deeper() } else { self.assistant.engine_snapshot() };
+        let engine = self.assistant.chat_snapshot(prefetch::reviews_a_file(user), self.thread.chat_models(key.as_ref()));
         let mut engine = engine.with_images(std::mem::take(&mut attached.images));
         // What the turn's engine reads of it (`user_chars`): the TUI says so when a message is longer. Fixed for the whole
         // turn: a hop to a smaller engine mid-turn never cuts what the user was told was read (final verifier B1).
@@ -2327,7 +2339,6 @@ impl Aether {
         self.delegation_reads.lock().unwrap().clear();
         *self.delegation_reason.lock().unwrap() = None;
         // One read of the key for the whole turn: a switch waits for the turn lock, so it cannot land in the middle.
-        let key = self.conversation_key();
         let project = session_id.and_then(|id| self.console_project_folder(id, &self.snapshot.get().terminals));
         let target = self.thread.destination(key.as_ref()).map(|d| d.worktree);
         let portable = self.thread.portable.begin(key.as_ref(), (session_id, project, target), &engine, !paths.is_empty());

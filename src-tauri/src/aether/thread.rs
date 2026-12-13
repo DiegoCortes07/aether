@@ -154,7 +154,11 @@ pub(super) struct State {
     destination: Mutex<HashMap<String, Destination>>,
     /// At most one per conversation, only while the destination it belongs to is the thread's. Never persisted.
     continuation: Mutex<HashMap<String, Continuation>>,
+    /// Short-lived chat-only model choices keyed by conversation and provider; bounded, evictable and never persisted.
+    model_overrides: Mutex<HashMap<(String, String), String>>,
 }
+
+const MAX_MODEL_OVERRIDES: usize = 128;
 
 /// The unbound legacy conversation (`aether_turns`) has no key.
 fn key(conversation: Option<&String>) -> String { conversation.cloned().unwrap_or_default() }
@@ -170,6 +174,39 @@ pub(super) fn harness_words(source: &str) -> &'static [&'static str] {
 }
 
 impl State {
+    /// Copy the chat's choices together. Do not resolve auto or probe credentials
+    /// a second time just to discover which provider will use an override.
+    pub(super) fn chat_models(&self, conversation: Option<&String>) -> Vec<(String, String)> {
+        let Some(chat) = conversation else { return Vec::new() };
+        self.model_overrides.lock().unwrap().iter()
+            .filter(|((id, _), _)| id == chat)
+            .map(|((_, engine), model)| (engine.clone(), model.clone()))
+            .collect()
+    }
+
+    pub(super) fn model_override(&self, conversation: Option<&String>, engine: &str) -> Option<String> {
+        self.model_overrides.lock().unwrap().get(&(key(conversation), engine.to_owned())).cloned()
+    }
+
+    pub(super) fn set_model_override(&self, conversation: Option<&String>, engine: &str, model: Option<&str>) {
+        let mut overrides = self.model_overrides.lock().unwrap();
+        let slot = (key(conversation), engine.to_owned());
+        match model {
+            Some(model) => {
+                if !overrides.contains_key(&slot) && overrides.len() >= MAX_MODEL_OVERRIDES {
+                    if let Some(evicted) = overrides.keys().next().cloned() { overrides.remove(&evicted); }
+                }
+                overrides.insert(slot, model.to_owned());
+            }
+            None => { overrides.remove(&slot); }
+        }
+    }
+
+    pub(super) fn clear_model_overrides(&self, conversation: Option<&String>) {
+        let chat = key(conversation);
+        self.model_overrides.lock().unwrap().retain(|(key, _), _| key != &chat);
+    }
+
     pub(super) fn volatile_memory(&self, conversation: Option<&String>) -> String {
         self.volatile.lock().unwrap().get(&key(conversation)).map(|m| m.prompt_text()).unwrap_or_default()
     }
@@ -224,10 +261,29 @@ impl State {
     pub(super) fn clear(&self, conversation: Option<&String>) {
         self.portable.clear(conversation);
         self.leases.invalidate();
+        self.clear_model_overrides(conversation);
         self.turns.lock().unwrap().remove(&key(conversation));
         self.volatile.lock().unwrap().remove(&key(conversation));
         self.focus.lock().unwrap().remove(&key(conversation));
         self.drop_destination(conversation);
+    }
+}
+
+#[cfg(test)]
+mod model_override_tests {
+    use super::State;
+
+    #[test]
+    fn model_override_is_isolated_by_conversation_and_provider() {
+        let state = State::default();
+        let first = Some("first-chat".to_owned());
+        let second = Some("second-chat".to_owned());
+        state.set_model_override(first.as_ref(), "deepseek", Some("temporary"));
+        assert_eq!(state.model_override(first.as_ref(), "deepseek").as_deref(), Some("temporary"));
+        assert_eq!(state.model_override(first.as_ref(), "agy"), None);
+        assert_eq!(state.model_override(second.as_ref(), "deepseek"), None);
+        state.set_model_override(first.as_ref(), "deepseek", None);
+        assert_eq!(state.model_override(first.as_ref(), "deepseek"), None);
     }
 }
 

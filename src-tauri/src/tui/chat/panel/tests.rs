@@ -1902,6 +1902,44 @@ fn an_unknown_model_writes_nothing_lists_the_valid_ones_and_never_echoes_the_tex
 }
 
 #[test]
+fn chat_only_model_leaves_defaults_untouched_and_can_be_cleared() {
+    let (_dir, db, mut panel) = real_panel();
+    // The empty legacy "tui" binding isn't in /resume until its first save.
+    let aether = panel._backend.as_ref().unwrap().aether.clone();
+    let id = aether.new_conversation().unwrap().id;
+    panel.run_command("provider deepseek");
+    let before = stored(&db);
+    panel.run_command("model --chat deepseek-v4-pro");
+    assert!(panel.note().unwrap().contains("solo este chat"), "{:?}", panel.note());
+    assert!(panel.engine_label().unwrap().contains("deepseek-v4-pro"));
+    assert_eq!(stored(&db), before);
+    panel.run_command("model --chat deepseek-flash extra-private-word");
+    assert!(!panel.note().unwrap().contains("extra-private-word"));
+    assert!(panel.engine_label().unwrap().contains("deepseek-v4-pro"));
+    aether.new_conversation().unwrap();
+    panel.run_command("model");
+    assert!(!panel.engine_label().unwrap().contains("solo este chat"));
+    aether.resume_conversation(&id).unwrap();
+    panel.run_command("model");
+    assert!(panel.engine_label().unwrap().contains("solo este chat"));
+    panel.run_command("model --chat default");
+    assert!(panel.engine_label().unwrap().contains("deepseek-flash"));
+    assert_eq!(stored(&db), before);
+}
+
+#[test]
+fn saving_a_model_replaces_the_temporary_choice_for_that_provider() {
+    let (_dir, db, mut panel) = real_panel();
+    panel.run_command("provider deepseek");
+    panel.run_command("model --chat deepseek-v4-pro");
+    assert!(panel.engine_label().unwrap().contains("solo este chat"));
+    panel.run_command("model deepseek-flash");
+    let label = panel.engine_label().unwrap();
+    assert!(label.contains("deepseek-flash") && !label.contains("solo este chat"), "{label}");
+    assert_eq!(stored(&db).0["deepseek"], "deepseek-flash");
+}
+
+#[test]
 fn model_alone_shows_the_current_model_and_the_valid_names_and_writes_nothing() {
     let (_dir, db, mut panel) = real_panel();
     panel.run_command("provider deepseek");
