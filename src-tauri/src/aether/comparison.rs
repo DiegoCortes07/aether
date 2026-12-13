@@ -25,8 +25,10 @@ impl Pair {
 
     pub fn summary(&self) -> String {
         let [a, b] = &self.candidates;
-        format!("comparar la misma tarea en dos ramas: A · {} y B · {}. Encargo: {}",
-            a.mission.summary(), b.mission.summary(), a.original.as_deref().unwrap_or_default())
+        let [left, right] = &self.record.models;
+        format!("crear dos propuestas independientes para el mismo encargo: {}\nA · {} ({left})\nB · {} ({right})\nRepositorio: {} · base {}. Cada agente trabajará en su propia rama, sin los cambios locales sin commit",
+            a.original.as_deref().unwrap_or_default(), a.mission.label, b.mission.label,
+            clean(&a.mission.plan.repo.to_string_lossy(), 240), self.record.base.chars().take(10).collect::<String>())
     }
 
     pub fn parts(&self) -> Vec<ConfirmPart> {

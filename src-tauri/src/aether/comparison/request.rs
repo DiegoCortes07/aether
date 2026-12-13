@@ -2,8 +2,8 @@
 //! the assignment from normalized text: accents, casing and literal identifiers matter.
 use super::router::fold;
 
-pub(super) struct Request<'a> {
-    pub task: &'a str,
+pub(super) struct Request {
+    pub task: String,
     pub models: Option<[String; 2]>,
 }
 
@@ -11,54 +11,68 @@ fn trim(text: &str) -> &str {
     text.trim_matches(|c: char| c.is_whitespace() || ".;,:!".contains(c))
 }
 
-/// Keep the same task on both sides. Two agents doing separate jobs are not a comparison.
-pub(super) fn request(text: &str) -> Option<Request<'_>> {
+/// Match an actual direction to two agents, not a discussion of how that
+/// direction would work. Preserve user criteria that follow the orchestration.
+pub(super) fn request(text: &str) -> Option<Request> {
     let text = trim(text);
-    // A model id itself may contain dots (e.g. gpt-6.2-astra).
-    let (text, models) = text.rmatch_indices(['.', ';', '\n', ',']).find_map(|(i, _)| {
-        both(&text[i + 1..]).map(|models| (trim(&text[..i]), Some(models)))
-    }).unwrap_or((text, None));
-    let tokens: Vec<_> = text.split_whitespace().collect();
-    let words: Vec<_> = tokens.iter().map(|w| fold(trim(w))).collect();
-    let i = words.windows(2).position(|w| matches!(w[0].as_str(), "dos" | "2") && w[1] == "agentes")?;
-    let verb = i.checked_sub(1)?;
-    if !matches!(words[verb].as_str(), "manda" | "mandame" | "mandar" | "envia" | "enviame" | "enviar" | "lanza" | "lanzar" | "pon" | "usa" | "despacha" | "compara" | "trabajen" | "quiero") {
-        return None;
-    }
+    if !text.split_whitespace().any(|w| trim(w).eq_ignore_ascii_case("agentes")) { return None; }
+    if text.contains(['?', '¿', '«', '»', '`']) { return None; }
+
+    // Only consider a trailing clause as a model choice. Decimal points in
+    // model ids (e.g. gpt-6.2-astra) aren't statement boundaries.
+    let (text, models) = text.rmatch_indices(['.', ';', '\n', ','])
+        .filter(|(i, _)| text[*i + 1..].starts_with(char::is_whitespace))
+        .take(1).find_map(|(i, _)| both(&text[i + 1..]).map(|m| (trim(&text[..i]), Some(m))))
+        .unwrap_or((text, None));
     let starts: Vec<_> = text.char_indices().filter_map(|(j, ch)| {
         (!ch.is_whitespace() && (j == 0 || text[..j].ends_with(char::is_whitespace))).then_some(j)
     }).collect();
-    let at = |j: usize| starts[j];
-    let prefix = trim(&text[..at(verb)]);
+    let words: Vec<_> = text.split_whitespace().map(|w| fold(trim(w))).collect();
+    let i = words.windows(2).position(|w| matches!(w[0].as_str(), "dos" | "2") && w[1] == "agentes")?;
+    let mut verb = i.checked_sub(1)?;
+    if matches!(words[verb].as_str(), "a" | "que") { verb = verb.checked_sub(1)?; }
+    if !matches!(words[verb].as_str(), "manda" | "mandame" | "mandar" | "envia" | "enviame" | "enviar" |
+        "lanza" | "lanzar" | "pon" | "usa" | "despacha" | "compara" | "quiero") {
+        return None;
+    }
+
+    let prefix = trim(&text[..starts[verb]]);
     let before = fold(prefix);
-    if text.contains(['?', '¿', '"', '«', '»', '`']) ||
-        before.split_whitespace().any(|w| matches!(trim(w), "no" | "nunca" | "como" | "podria" | "ejemplo" | "si" | "explica")) {
+    if prefix.matches('"').count() % 2 != 0 || before.split_whitespace().any(|w|
+        matches!(trim(w), "no" | "nunca" | "como" | "podria" | "ejemplo" | "si" | "explica")) {
         return None;
     }
     let after = words[i + 2..].join(" ");
     if after.contains("no comp") || after.contains("por separado") { return None; }
-    let competing = ["quien lo hace mejor", "quien lo hace mas", "cual lo hace mejor", "quien gana",
-        "cual queda mejor", "cual es mejor", "comparar", "compara", "misma tarea", "mismo encargo",
-        "compitan", "competir", "dos propuestas"];
+    let competing = ["quien lo hace mejor", "cual lo hace mejor", "quien gana", "cual gana", "cual queda mejor",
+        "cual es mejor", "comparar", "compara", "misma tarea", "mismo encargo", "compitan", "competir", "dos propuestas"];
     if words[verb] != "compara" && !competing.iter().any(|p| after.contains(p)) { return None; }
-    let task = if !matches!(before.as_str(), "" | "quiero" | "por favor" | "puedes" | "quiero que") {
-        prefix
+
+    let agent = text[starts[i + 1]..].split_whitespace().next()?;
+    let start = starts[i + 1] + agent.trim_end_matches(['.', ';', ':', ',', '!']).len();
+    let rest = &text[start..];
+    let (brief, directive) = if !matches!(before.as_str(), "" | "quiero" | "por favor" | "puedes" | "quiero que") {
+        (prefix, rest)
+    } else if let Some((_, brief)) = rest.split_once(':') {
+        (trim(brief), "")
     } else {
-        // Also accept the reverse order, with a task introduced by a colon or a trailing comparison clause.
-        let rest = text.get(at(i + 1) + tokens[i + 1].len()..)?.trim();
-        if let Some((_, task)) = rest.split_once(':') {
-            trim(task)
-        } else {
-            let end = (i + 2..words.len()).find(|&j| {
-                let clause = words[j..words.len().min(j + 4)].join(" ");
-                ["para ver quien", "para ver cual", "y compara", "para comparar", "y que compitan"]
-                    .iter().any(|s| clause.starts_with(s))
-            }).map_or(text.len(), at);
-            let task = trim(&text[at(i + 1) + tokens[i + 1].len()..end]);
-            task.strip_prefix("a ").unwrap_or(task)
-        }
+        // Reverse order: "Lanza dos agentes a diseñar X y compara los resultados".
+        let end = (i + 2..words.len()).find(|&j| {
+            let clause = words[j..words.len().min(j + 4)].join(" ");
+            ["para ver quien", "para ver cual", "y compara", "para comparar", "y que compitan"]
+                .iter().any(|s| clause.starts_with(s))
+        }).map_or(text.len(), |j| starts[j]);
+        let brief = trim(&text[start..end]);
+        (brief.strip_prefix("a ").unwrap_or(brief), &text[end..])
     };
-    let task = task.strip_prefix("quiero hacer ").or_else(|| task.strip_prefix("Quiero hacer ")).unwrap_or(task);
+    let mut task = brief.strip_prefix("quiero hacer ").or_else(|| brief.strip_prefix("Quiero hacer "))
+        .unwrap_or(brief).to_owned();
+    if let Some((i, _)) = directive.match_indices(['.', ';', '\n', '|']).find(|(j, _)|
+        directive[*j..].starts_with(['\n', '|']) || directive[*j + 1..].starts_with(char::is_whitespace)) {
+        let suffix = &directive[i..];
+        if suffix.starts_with('|') { task.push(' '); }
+        task.push_str(suffix);
+    }
     Some(Request { task, models })
 }
 
@@ -99,6 +113,10 @@ mod tests {
         ] {
             assert_eq!(request(message).unwrap().task, expected);
         }
+        let precise = request("Diseña X. Manda 2 agentes para comparar. Conserva el logo | Funciona en móvil").unwrap();
+        assert_eq!(precise.task, "Diseña X. Conserva el logo | Funciona en móvil");
+        let reverse = request("Quiero que dos agentes compitan en la misma tarea: diseñar el inicio").unwrap();
+        assert_eq!(reverse.task, "diseñar el inicio");
         let explicit = request("Diseña X. Manda dos agentes para comparar. Usa opus y gpt-6.2-astra").unwrap();
         assert_eq!(explicit.models.unwrap(), ["opus", "gpt-6.2-astra"]);
         for other in ["No mandes 2 agentes para comparar", "No, manda dos agentes para comparar",

@@ -104,7 +104,6 @@ impl Aether {
             }
         }
     }
-
 }
 
 // A focused pair belongs to the conversation that launched or explicitly opened it.
@@ -214,7 +213,7 @@ impl Aether {
         if let Some(request) = request::request(text) {
             return Some(self.offer_comparison(Draft {
                 conversation, expires: now_ms() + QUESTION_MS,
-                task: request.task.to_owned(), repo: self.comparison_repo(request.task),
+                repo: self.comparison_repo(&request.task), task: request.task,
                 models: request.models,
             }));
         }
