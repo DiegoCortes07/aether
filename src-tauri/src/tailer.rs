@@ -46,6 +46,8 @@ struct Watch {
     actor: Option<ActorHint>,
     /// Found by the scan, never named by a hook: the transcript is the only source of its prompt and tool calls.
     hookless: bool,
+    /// Belongs to Radar's own assistant/engine inference: drop every line and never discover sub-agents.
+    own_inference: bool,
 }
 
 /// What the scan of the projects directory remembers between passes.
@@ -62,20 +64,77 @@ struct Discovery {
     adopt_after_ms: u64,
 }
 
-/// The first `entrypoint`, `sessionId` and `cwd` a transcript's bounded head names.
-fn head_of(path: &Path) -> (Option<String>, Option<String>, Option<String>) {
+/// Whether one parsed Claude Code JSONL record identifies Radar's own assistant/engine inference
+/// (its `cwd` sits inside an assistant workspace, or its user prompt starts with `INFERENCE_MARKER`).
+fn claude_line_is_own_inference(v: &serde_json::Value) -> bool {
+    if v.get("cwd").and_then(|x| x.as_str()).is_some_and(crate::assistant::is_assistant_workspace) {
+        return true;
+    }
+    if v.get("type").and_then(|x| x.as_str()) != Some("user") {
+        return false;
+    }
+    match v.pointer("/message/content") {
+        Some(serde_json::Value::String(s)) => crate::assistant::starts_with_inference_marker(s),
+        Some(serde_json::Value::Array(blocks)) => blocks.iter().any(|b| {
+            b.get("type").and_then(|t| t.as_str()) == Some("text")
+                && b.get("text").and_then(|t| t.as_str()).is_some_and(crate::assistant::starts_with_inference_marker)
+        }),
+        _ => false,
+    }
+}
+
+/// Whether `path` sits inside a `~/.claude/projects/<encoded-assistant-dir>` folder (main or subagent file).
+fn parent_dir_is_assistant(path: &Path) -> bool {
+    let parent = path.parent();
+    let project_dir = match parent.and_then(|p| p.file_name()).and_then(|n| n.to_str()) {
+        Some("subagents") => parent.and_then(|p| p.parent()).and_then(|p| p.parent()),
+        _ => parent,
+    };
+    project_dir
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .is_some_and(crate::assistant::is_assistant_claude_project_dir)
+}
+
+struct HeadInfo {
+    entry: Option<String>,
+    session: Option<String>,
+    cwd: Option<String>,
+    own_inference: bool,
+}
+
+/// Bounded head inspection of a Claude transcript: first `entrypoint`, `sessionId`, `cwd`, and whether
+/// it belongs to Radar's own assistant/engine inference.
+fn head_info(path: &Path) -> HeadInfo {
     let mut head = Vec::new();
     if let Ok(file) = std::fs::File::open(path) { let _ = file.take(HEAD_BYTES).read_to_end(&mut head); }
     let (mut entry, mut session, mut cwd) = (None, None, None);
+    let mut own_inference = false;
+    let mut saw_user = false;
     for line in head.split(|b| *b == b'\n').take(HEAD_LINES) {
         let Ok(v) = serde_json::from_slice::<serde_json::Value>(line) else { continue };
         let field = |key: &str| v.get(key).and_then(|x| x.as_str()).map(str::to_owned);
         entry = entry.or_else(|| field("entrypoint"));
         session = session.or_else(|| field("sessionId"));
         cwd = cwd.or_else(|| field("cwd"));
-        if entry.is_some() && session.is_some() && cwd.is_some() { break; }
+        if claude_line_is_own_inference(&v) {
+            own_inference = true;
+            break;
+        }
+        if v.get("type").and_then(|x| x.as_str()) == Some("user") {
+            saw_user = true;
+        }
+        if entry.is_some() && session.is_some() && cwd.is_some() && saw_user { break; }
     }
-    (entry, session, cwd)
+    if !own_inference && cwd.is_none() && parent_dir_is_assistant(path) {
+        own_inference = true;
+    }
+    HeadInfo { entry, session, cwd, own_inference }
+}
+
+/// Whether a Claude Code transcript file belongs to Radar's own assistant/engine inference.
+pub(crate) fn is_own_inference_transcript(path: &Path) -> bool {
+    head_info(path).own_inference
 }
 
 /// An entrypoint the scan follows: the interactive CLI and `claude -p` (`sdk-cli`). Another SDK host's session (Gentle
@@ -164,6 +223,10 @@ impl Tailer {
         if !self.is_allowed(path) {
             return false;
         }
+        if is_own_inference_transcript(path) {
+            self.discovery.lock().unwrap().known.insert(path.to_path_buf());
+            return false;
+        }
         let mut watched = self.watched.lock().unwrap();
         let now = now_ms();
         let watch = watched.entry(path.to_path_buf()).or_insert_with(|| Watch {
@@ -172,6 +235,7 @@ impl Tailer {
             started_ms: now,
             actor: None,
             hookless: false,
+            own_inference: false,
         });
         // A hook named it: from now on the hooks say its prompt and tools, the transcript only its messages.
         watch.hookless = false;
@@ -229,7 +293,7 @@ impl Tailer {
         // Pick up the ones that appeared; a file created after we began watching is read from the top.
         let mains: Vec<(PathBuf, u64, bool)> = watched
             .iter()
-            .filter(|(_, w)| w.actor.is_none())
+            .filter(|(_, w)| w.actor.is_none() && !w.own_inference)
             .map(|(p, w)| (p.clone(), w.started_ms, w.hookless))
             .collect();
         for (main, started, hookless) in mains {
@@ -251,6 +315,7 @@ impl Tailer {
                         started_ms: now,
                         actor: Some(ActorHint { id: normalize_agent_id(&stem), label: "subagent".to_owned() }),
                         hookless,
+                        own_inference: false,
                     },
                 );
             }
@@ -262,7 +327,16 @@ impl Tailer {
             if poll.grew {
                 w.last_growth_ms = now;
             }
+            if w.own_inference {
+                continue;
+            }
             for text in &poll.lines {
+                if (w.hookless || text.contains(crate::assistant::INFERENCE_MARKER) || text.contains("\"cwd\""))
+                    && serde_json::from_str::<serde_json::Value>(text).ok().is_some_and(|v| claude_line_is_own_inference(&v))
+                {
+                    w.own_inference = true;
+                    break;
+                }
                 if w.hookless {
                     // No hook reports this session: the user lines (its prompt, its tool results) count too.
                     for ev in hookless_events(text, now, capture, w.actor.as_ref(), &self.adapter, &mut names) {
@@ -313,12 +387,17 @@ impl Tailer {
             let Some(created) = created_ms(&path) else { continue };
             if created + FRESH_GRACE_MS < since { discovery.known.insert(path); continue; }
             if now < created + adopt_after { discovery.pending.insert(path); continue; }
-            match head_of(&path) {
+            let head = head_info(&path);
+            if head.own_inference {
+                discovery.known.insert(path);
+                continue;
+            }
+            match (head.entry, head.session, head.cwd) {
                 (Some(entry), Some(session), cwd) if followed_entrypoint(&entry) => {
                     discovery.known.insert(path.clone());
                     let mut watched = self.watched.lock().unwrap();
                     if watched.contains_key(&path) { continue; }
-                    watched.insert(path.clone(), Watch { cursor: Cursor::at_start(), last_growth_ms: now, started_ms: now, actor: None, hookless: true });
+                    watched.insert(path.clone(), Watch { cursor: Cursor::at_start(), last_growth_ms: now, started_ms: now, actor: None, hookless: true, own_inference: false });
                     let mut start = AgentEvent::new(Agent::Claude, &session, now, Kind::SessionStart);
                     start.project = cwd;
                     (self.sink)(start);
@@ -723,5 +802,66 @@ mod tests {
         assert!(f.tailer.watch(&f.path("ok.jsonl")));
         assert!(f.tailer.is_watching(&f.path("ok.jsonl")));
         assert!(!f.tailer.is_watching(&outside));
+    }
+
+    #[test]
+    fn aether_own_claude_native_session_in_assistant_workspace_emits_nothing_while_user_session_still_appears() {
+        let f = Fixture::new();
+        f.tailer.discovery_clock(now_ms().saturating_sub(5_000), 0);
+        let ws = crate::assistant::provider_workspace("claude").to_string_lossy().into_owned();
+        let ws_json = serde_json::to_string(&ws).unwrap();
+        let motor_dir = f.root.join(crate::assistant::claude_encoded_dir(&ws));
+        std::fs::create_dir_all(&motor_dir).unwrap();
+        let motor_file = motor_dir.join("motor-uuid.jsonl");
+        let motor_lines = [
+            format!(r#"{{"type":"user","entrypoint":"sdk-cli","sessionId":"motor-uuid","cwd":{ws_json},"message":{{"role":"user","content":"¿cómo van mis agentes?"}}}}"#),
+            format!(r#"{{"type":"assistant","sessionId":"motor-uuid","cwd":{ws_json},"message":{{"model":"claude-fable-5-2","content":[{{"type":"tool_use","id":"t1","name":"mcp__aether__git","input":{{"op":"status"}}}}]}}}}"#),
+            format!(r#"{{"type":"assistant","sessionId":"motor-uuid","cwd":{ws_json},"message":{{"model":"claude-fable-5-2","content":[{{"type":"text","text":"Todo en orden."}}]}}}}"#),
+        ].map(|l| l + "\n").concat();
+        std::fs::write(&motor_file, motor_lines).unwrap();
+
+        let real_file = project(&f).join("real-user.jsonl");
+        std::fs::write(&real_file, claude_p_lines("sdk-cli").replace("\"live\"", "\"real-user\"")).unwrap();
+
+        f.tailer.discover_once();
+        f.tailer.poll_once();
+
+        assert!(!f.tailer.is_watching(&motor_file), "AETHER's own Claude motor session must never be watched");
+        assert!(f.tailer.is_watching(&real_file), "a real user Claude -p session must still be watched");
+        let seen = f.seen.lock().unwrap();
+        assert!(!seen.iter().any(|e| e.session_id == "motor-uuid"), "motor session must emit nothing: {seen:?}");
+        assert!(seen.iter().any(|e| e.session_id == "real-user" && e.kind == Kind::SessionStart));
+        assert!(seen.iter().any(|e| e.session_id == "real-user" && e.kind == Kind::Prompt));
+    }
+
+    #[test]
+    fn claude_session_with_inference_marker_prompt_is_dropped_while_mid_prompt_mention_stays_visible() {
+        let f = Fixture::new();
+        f.tailer.discovery_clock(now_ms().saturating_sub(5_000), 0);
+        let mark = crate::assistant::INFERENCE_MARKER;
+        let own_file = project(&f).join("marked.jsonl");
+        std::fs::write(
+            &own_file,
+            format!(
+                "{{\"type\":\"user\",\"entrypoint\":\"sdk-cli\",\"sessionId\":\"marked\",\"cwd\":\"C:\\\\Users\\\\u\\\\Aether\",\"message\":{{\"role\":\"user\",\"content\":\"{mark}\\nsummarise\"}}}}\n\
+                 {{\"type\":\"assistant\",\"sessionId\":\"marked\",\"cwd\":\"C:\\\\Users\\\\u\\\\Aether\",\"message\":{{\"model\":\"claude-fable-5-2\",\"content\":[{{\"type\":\"text\",\"text\":\"ok\"}}]}}}}\n"
+            ),
+        ).unwrap();
+        let mention_file = project(&f).join("mention.jsonl");
+        std::fs::write(
+            &mention_file,
+            format!(
+                "{{\"type\":\"user\",\"entrypoint\":\"cli\",\"sessionId\":\"mention\",\"cwd\":\"C:\\\\Users\\\\u\\\\Aether\",\"message\":{{\"role\":\"user\",\"content\":\"explain {mark} please\"}}}}\n"
+            ),
+        ).unwrap();
+
+        f.tailer.discover_once();
+        f.tailer.poll_once();
+
+        assert!(!f.tailer.is_watching(&own_file));
+        assert!(f.tailer.is_watching(&mention_file));
+        let seen = f.seen.lock().unwrap();
+        assert!(!seen.iter().any(|e| e.session_id == "marked"));
+        assert!(seen.iter().any(|e| e.session_id == "mention" && e.kind == Kind::Prompt));
     }
 }

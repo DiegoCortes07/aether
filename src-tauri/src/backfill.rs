@@ -370,6 +370,9 @@ fn rank(e: &AgentEvent) -> u8 {
 /// Reads the transcript of `session_id` (and its sub-agents) under `main`, bounded by `limits`.
 /// `upto` stops the main file at that byte length (what the tailer will not deliver again).
 pub fn replay_session(main: &Path, session_id: &str, capture: bool, limits: &Limits, upto: Option<u64>) -> std::io::Result<Replay> {
+    if crate::tailer::is_own_inference_transcript(main) {
+        return Ok(Replay::default());
+    }
     let mut truncated = false;
     let mut events: Vec<AgentEvent> = Vec::new();
 
@@ -421,7 +424,7 @@ pub fn locate(tailer: &Tailer, session_id: &str) -> Option<PathBuf> {
         }
         let path = entry.path().join(&file);
         let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
-        if !meta.is_file() || !tailer.is_allowed(&path) {
+        if !meta.is_file() || !tailer.is_allowed(&path) || crate::tailer::is_own_inference_transcript(&path) {
             continue;
         }
         let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
@@ -858,5 +861,22 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(30));
         fx.write_main(&basic_turn());
         assert_eq!(locate(&fx.tailer, SID), Some(fx.main_path()));
+    }
+
+    #[test]
+    fn own_engine_claude_transcript_is_neither_located_nor_replayed() {
+        let fx = Fx::new();
+        let ws = crate::assistant::provider_workspace("claude").to_string_lossy().into_owned();
+        let ws_json = serde_json::to_string(&ws).unwrap();
+        let motor_dir = fx.root.join(crate::assistant::claude_encoded_dir(&ws));
+        std::fs::create_dir_all(&motor_dir).unwrap();
+        let motor_file = motor_dir.join(format!("{SID}.jsonl"));
+        std::fs::write(
+            &motor_file,
+            format!("{{\"type\":\"user\",\"uuid\":\"u1\",\"timestamp\":\"2026-06-01T10:00:00.000Z\",\"sessionId\":\"{SID}\",\"cwd\":{ws_json},\"message\":{{\"role\":\"user\",\"content\":\"hola\"}}}}\n"),
+        ).unwrap();
+        assert_eq!(locate(&fx.tailer, SID), None);
+        let replay = replay_session(&motor_file, SID, true, &Limits::default(), None).unwrap();
+        assert!(replay.events.is_empty());
     }
 }

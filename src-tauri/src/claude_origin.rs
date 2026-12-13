@@ -114,6 +114,7 @@ pub struct Release {
 enum Route {
     Native,
     Gentle,
+    OwnInference,
 }
 
 struct Held {
@@ -195,8 +196,17 @@ impl ClaudeOrigin {
     }
 
     fn route_inner(&mut self, session: &str, cwd: Option<&str>, transcript: Option<PathBuf>, event: Option<AgentEvent>, now: u64) -> Vec<Release> {
+        let own_inference = cwd.is_some_and(crate::assistant::is_assistant_workspace)
+            || event.as_ref().is_some_and(crate::assistant::is_own_inference_event)
+            || transcript.as_deref().is_some_and(crate::tailer::is_own_inference_transcript);
+        if own_inference {
+            self.decide(session, Route::OwnInference);
+            self.take_held(session);
+            self.emitted.remove(session);
+            return transcript.map(|p| Release { events: Vec::new(), watch: None, unwatch: Some(p) }).into_iter().collect();
+        }
         match self.decided.get(session) {
-            Some(Route::Gentle) => return Vec::new(),
+            Some(Route::Gentle | Route::OwnInference) => return Vec::new(),
             Some(Route::Native) => return vec![Release { events: event.into_iter().collect(), watch: transcript, unwatch: None }],
             None => {}
         }
@@ -487,5 +497,24 @@ mod tests {
         std::fs::write(&file, format!("{QUEUE}{{\"entrypoint\":\"sdk-ts\"}}\n")).unwrap();
         let end = o.route("new", Some("/gs"), Some(file.clone()), hook_event(Kind::ToolStart, 3), 3);
         assert!(emitted(&end).is_empty(), "new emitted nothing: no closing event");
+    }
+
+    #[test]
+    fn own_engine_claude_hooks_are_dropped_even_when_gentle_detection_is_disabled() {
+        use crate::model::Kind;
+        let mut o = ClaudeOrigin::disabled();
+        let ws = crate::assistant::provider_workspace("claude").to_string_lossy().into_owned();
+        let ws_json = serde_json::to_string(&ws).unwrap();
+        let file = temp("own-claude.jsonl", &format!("{{\"type\":\"user\",\"entrypoint\":\"sdk-cli\",\"sessionId\":\"s-own\",\"cwd\":{ws_json},\"message\":{{\"role\":\"user\",\"content\":\"hola\"}}}}\n"));
+        let r1 = o.route("s-own", Some(&ws), Some(file.clone()), hook_event(Kind::SessionStart, 1), 1);
+        assert!(emitted(&r1).is_empty());
+        assert!(r1.iter().all(|r| r.watch.is_none()));
+        let r2 = o.route("s-own", None, None, hook_event(Kind::TurnEnd, 2), 2);
+        assert!(emitted(&r2).is_empty(), "later hooks without cwd stay dropped");
+
+        let user_file = temp("user-claude.jsonl", "{\"type\":\"user\",\"entrypoint\":\"cli\",\"sessionId\":\"s-user\",\"cwd\":\"C:/work/app\",\"message\":{\"role\":\"user\",\"content\":\"hola\"}}\n");
+        let u = o.route("s-user", Some("C:/work/app"), Some(user_file.clone()), hook_event(Kind::SessionStart, 3), 3);
+        assert_eq!(emitted(&u).len(), 1);
+        assert_eq!(u[0].watch.as_deref(), Some(user_file.as_path()));
     }
 }
