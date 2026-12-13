@@ -2103,6 +2103,18 @@ const MIRROR_CHEAP: Duration = Duration::from_millis(2);
 /// How many nonblocking reads a dirty batch may use before it must draw when the idle work is due.
 const DIRTY_DRAIN_LIMIT: usize = 8;
 
+/// Give a newly sent key one pane interval for its echo before doing a full radar refresh.
+/// Keep the original cadence, cap the deferral even under continuous typing, and never catch
+/// up a long pause with a burst of ticks.
+fn pane_tick_due(last: &mut std::time::Instant, now: std::time::Instant, just_sent: bool) -> bool {
+    let elapsed = now.duration_since(*last);
+    if elapsed < TICK || (just_sent && elapsed < TICK + PANE_TICK) {
+        return false;
+    }
+    *last = (*last + TICK).max(now - PANE_TICK);
+    true
+}
+
 /// When the mirror may be read again (`MIRROR_REST`).
 struct MirrorPace {
     after: std::time::Instant,
@@ -2239,9 +2251,11 @@ where
     // for before the work is due again, so slow frames cannot keep the keys from being read either.
     let mut idle_at = std::time::Instant::now();
     let mut idled = false;
+    let mut checked_input = false;
     loop {
         if std::mem::take(&mut idled) {
             idle_at = std::time::Instant::now();
+            checked_input = false;
         }
         // A turn poll or animation frame (`motion.rs`), not the idle work.
         let mut framed = false;
@@ -2280,8 +2294,9 @@ where
                         next_event(Duration::ZERO)?
                     }
                 } else if until_idle.is_zero() {
-                    // The idle work is due: it goes first, and the input waiting is read right after it.
-                    None
+                    // One nonblocking chance for input already waiting at the deadline. The dirty
+                    // drain is bounded too, so neither a typing burst nor mouse motion can starve idle.
+                    if std::mem::replace(&mut checked_input, true) { None } else { next_event(Duration::ZERO)? }
                 } else if frame_due {
                     // A frame the input kept from being drawn (a steady stream of mouse moves): drawn now.
                     framed = true;
@@ -2491,7 +2506,12 @@ where
                 // An attached terminal's output is drawn as it comes; the HUD, the radar and the chat keep their tick.
                 let output = attached.as_ref().is_some_and(terminal_view::Attached::take_dirty);
                 let hint_expired = attached.as_mut().is_some_and(terminal_view::Attached::expire_hint);
-                if attached.is_some() && last_tick.elapsed() < TICK {
+                let now = std::time::Instant::now();
+                let due = match attached.as_ref() {
+                    Some(view) => pane_tick_due(&mut last_tick, now, view.current().sent_within(PANE_TICK)),
+                    None => { last_tick = now; true }
+                };
+                if !due {
                     if output || hint_expired {
                         board.set_phase(board.motion.phase());
                         draw(terminal, &state, shown.as_ref(), &board, &picker, panel.as_ref(), selection.as_mut(), attached.as_mut())?;
@@ -2499,7 +2519,6 @@ where
                     }
                     continue;
                 }
-                last_tick = std::time::Instant::now();
                 #[cfg(all(test, windows))]
                 let tick = perf::hosted_latency::timer("periodic");
                 let now = hud();

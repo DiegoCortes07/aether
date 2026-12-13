@@ -380,7 +380,11 @@ impl Pane {
     /// Input was queued for the child less than `ECHO_WINDOW` ago: what it answers (the echo of a key, the page a wheel
     /// notch asked for) is due, and the loop looks for it more often than at rest (`Attached::awaiting_echo`).
     pub(crate) fn awaiting_echo(&self) -> bool {
-        self.sent.get().is_some_and(|sent| sent.elapsed() < ECHO_WINDOW)
+        self.sent_within(ECHO_WINDOW)
+    }
+
+    pub(crate) fn sent_within(&self, window: Duration) -> bool {
+        self.sent.get().is_some_and(|sent| sent.elapsed() < window)
     }
 
     /// Queues `bytes` for the child; what cannot be queued is said, never dropped silently.

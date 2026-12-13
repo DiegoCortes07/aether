@@ -523,6 +523,46 @@ fn input_that_changes_nothing_does_not_postpone_the_idle_tick() {
 }
 
 #[test]
+fn a_fresh_echo_can_defer_one_pane_interval_but_not_move_the_next_deadline() {
+    let start = std::time::Instant::now();
+    let mut last = start;
+    assert!(!pane_tick_due(&mut last, start + TICK, true));
+    assert!(pane_tick_due(&mut last, start + TICK + PANE_TICK, true));
+    assert!(pane_tick_due(&mut last, start + TICK * 2, false));
+    assert!(pane_tick_due(&mut last, start + TICK * 20, true));
+    assert!(!pane_tick_due(&mut last, start + TICK * 20, false));
+}
+
+#[test]
+fn an_already_waiting_key_gets_one_turn_before_overdue_idle_work() {
+    use std::cell::Cell;
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    let hud_reads = Cell::new(0);
+    let mut calls = 0;
+    let mut draws = Vec::new();
+    run_loop_chat(
+        &mut terminal,
+        |_| {
+            calls += 1;
+            Ok(match calls {
+                1 => {
+                    // A release leaves no pending redraw. The following key is already queued.
+                    std::thread::sleep(TICK);
+                    Some(Event::Key(key(KeyCode::Char('x'), KeyModifiers::NONE, KeyEventKind::Release)))
+                }
+                2 => Some(press(KeyCode::Char('i'))),
+                3 => None,
+                _ => Some(scripted_quit()),
+            })
+        },
+        || { hud_reads.set(hud_reads.get() + 1); None },
+        |_| None, None, || {}, || draws.push(hud_reads.get()),
+    ).unwrap();
+    assert_eq!(draws.get(1), Some(&1), "draw the input before the next HUD poll");
+    assert!(hud_reads.get() >= 2, "the overdue tick still ran");
+}
+
+#[test]
 fn interactive_refresh_shows_the_draft_before_reading_the_mirror() {
     use std::cell::Cell;
 
