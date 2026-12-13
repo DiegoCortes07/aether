@@ -58,7 +58,7 @@ pub(super) fn prefer_turn(turn: Option<Usage>, inferred: Option<Usage>) -> Optio
 
 /// Each counter has its own epoch. A decrease starts a new baseline, never a
 /// negative charge or a silent zero. A missing sample breaks only that series.
-pub(super) fn difference(now: Usage, previous: Usage) -> Usage {
+pub(crate) fn difference(now: Usage, previous: Usage) -> Usage {
     let delta = |value: Option<u64>, before: Option<u64>| value?.checked_sub(before?);
     checked(Usage {
         input: delta(now.input, previous.input),

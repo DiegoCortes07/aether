@@ -74,6 +74,8 @@ mod continuous;
 mod recall;
 mod portable;
 mod lease;
+#[cfg(test)]
+mod pilots;
 pub(crate) mod direct;
 pub(crate) mod comparison;
 pub(crate) mod dispatch;

@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 #[cfg(test)]
 use std::{path::Path, sync::Mutex};
 
-mod metering;
+pub(crate) mod metering;
 pub(crate) use metering::Counters;
 use metering::Clock;
 
