@@ -313,10 +313,11 @@ fn repeat_types_and_edits_in_input_but_enter_and_esc_do_not_repeat() {
 }
 
 #[test]
-fn alt_and_ctrl_combos_do_nothing_in_navigation() {
+fn alt_and_ctrl_combos_do_nothing_in_navigation_except_the_question_jump() {
     for mods in [M::ALT, M::CONTROL, M::ALT | M::SHIFT] {
         for c in ['q', 'j', 'm', 'i', ':'] {
-            assert_eq!(State::default().handle(ev(K::Char(c), mods, Kind::Press)), Action::None, "{c} {mods:?}");
+            let expected = if (c, mods) == ('j', M::ALT) { Action::ChatScroll(Scroll::NextQuestion) } else { Action::None };
+            assert_eq!(State::default().handle(ev(K::Char(c), mods, Kind::Press)), expected, "{c} {mods:?}");
         }
     }
 }

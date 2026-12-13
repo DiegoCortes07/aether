@@ -2426,6 +2426,26 @@ fn reversed(terminal: &Terminal<TestBackend>) -> usize {
 }
 
 #[test]
+fn layered_answers_click_and_keyboard_share_the_same_title_in_the_loop() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    let seed = || fixture(vec![turn("aether", "Listo.\n## Informe\ngirasoles\n## Pasos\nleer")], false);
+    let mut script = VecDeque::from([press(KeyCode::Char('i'))]);
+    let closed = selection_script(script.clone(), seed().2, 120, 30);
+    let ((column, row), _) = find(&closed, "Informe");
+    for kind in [MouseEventKind::Down(MouseButton::Left), MouseEventKind::Up(MouseButton::Left)] {
+        script.push_back(Event::Mouse(MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE }));
+    }
+    let (fake, _, panel) = seed();
+    let open = selection_script(script.clone(), panel, 120, 30);
+    find(&open, "girasoles");
+    assert!(said(&fake).is_empty());
+    script.push_back(Event::Key(KeyEvent::new_with_kind(KeyCode::Char('o'), KeyModifiers::ALT, KeyEventKind::Press)));
+    let again = selection_script(script, seed().2, 120, 30);
+    assert_eq!(find(&again, "Informe"), find(&closed, "Informe"));
+    assert!(!again.backend().buffer().content().iter().any(|c| c.symbol() == "▾"));
+}
+
+#[test]
 fn quote_selection_previews_removes_and_only_sends_with_a_question() {
     use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
     let seed = || fixture(vec![turn("aether", "Puedes reanudarlo aquí.")], false);
