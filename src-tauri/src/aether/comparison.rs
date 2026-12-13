@@ -6,6 +6,7 @@ use crate::{assistant::clean, persistence::{missions::MissionComparison, Memory}
 use serde_json::{json, Value};
 
 mod dialogue;
+mod preview;
 mod request;
 pub(super) use dialogue::State;
 
@@ -75,7 +76,7 @@ impl Aether {
         danger.extend(right.danger);
         let mut handoff = |mission| self.prepare_delegation(mission, HandoffBrief {
             objective: task.to_owned(), acceptance: criteria.to_owned(), context: String::new(),
-            constraints: String::new(), format: String::new(), plan: String::new(),
+            constraints: String::new(), format: if preview::visual(task) { preview::INSTRUCTION.into() } else { String::new() }, plan: String::new(),
         }, &mut danger, Some(&original), true);
         let a = match handoff(a) { Ok(m) => m, Err(why) => return self.refuse(LAUNCH, &why) };
         let b = match handoff(b) { Ok(m) => m, Err(why) => return self.refuse(LAUNCH, &why) };
@@ -133,6 +134,9 @@ impl Aether {
         let mut result = tools::comparison::compare(self, missions, &pair.acceptance);
         result["group"] = json!(pair.ids[0]);
         result["objective"] = json!(found.objective);
+        if preview::visual(&found.objective) {
+            result["preview"] = json!(preview::render(self, missions));
+        }
         result["acceptance"] = json!(pair.acceptance);
         for (i, id) in pair.ids.iter().enumerate() {
             let row = &mut result["candidates"][i];

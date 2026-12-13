@@ -12,6 +12,10 @@ The verdict may state a relative preference only for a settled, clean candidate 
 
 Verification receipts do not establish that the original acceptance criteria were met. The comparison labels criteria as unassessed and includes a typed extension point for an independent review keyed to the exact HEAD and acceptance text. A finding for another commit or request is ignored; the comparison does not launch a reviewer itself. If evidence is incomplete or does not distinguish the candidates, Aether abstains and says why.
 
+## Visual previews
+
+For tasks identified as visual design work, the handoff asks each agent to save a real final rendered screenshot as `<mission-id>.preview.png` beside its `<mission-id>.md` handoff. Aether never generates or executes the preview. The paired terminal view reads only those fixed, mission-derived paths, requires the handoff to exist, and rejects old captures, redirected/reparse paths, multiply-linked files, invalid PNGs, and images beyond conservative byte, dimension, pixel, or decoded-memory limits. It renders a small Unicode luminance thumbnail; missing, stale, invalid, and unsafe files are labeled rather than replaced with illustrative pixels. The preview is informational and does not choose an aesthetic winner.
+
 ## Choosing a branch
 
 The comparison itself has no selection action. The user chooses which mission to keep; existing merge and discard flows retain their usual confirmations. Inspect the full diffs and acceptance review before choosing.
