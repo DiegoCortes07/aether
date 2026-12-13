@@ -152,3 +152,86 @@ fn a_single_byte_changed_anywhere_in_the_kept_prefix_is_filtered_again() {
         grows_like_a_fresh_read(&before, |fx| { fx.write(&changed); fx.append(&user(4000)); });
     }
 }
+
+#[test]
+fn own_engine_retained_sessions_are_excluded_from_list_and_read_across_claude_codex_and_agy() {
+    let root = std::env::temp_dir().join(format!("native-own-{}", uuid::Uuid::new_v4()));
+    let (claude_root, codex_root, agy_root) = (root.join("claude"), root.join("codex"), root.join("agy"));
+    let write = |path: PathBuf, lines: &[Value]| {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, lines.iter().map(|l| format!("{l}\n")).collect::<String>()).unwrap();
+    };
+
+    let mark = crate::assistant::INFERENCE_MARKER;
+    let claude_ws = crate::assistant::provider_workspace("claude").to_string_lossy().into_owned();
+    let claude_motor_dir = crate::assistant::claude_encoded_dir(&claude_ws);
+    let motor_c1 = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1";
+    let motor_c2 = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2";
+    let real_c = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb1";
+    write(claude_root.join(&claude_motor_dir).join(format!("{motor_c1}.jsonl")), &[
+        json!({"type":"user","entrypoint":"sdk-cli","sessionId":motor_c1,"cwd":claude_ws,"message":{"role":"user","content":"hola"}}),
+    ]);
+    write(claude_root.join("C--work-app").join(format!("{motor_c2}.jsonl")), &[
+        json!({"type":"user","entrypoint":"sdk-cli","sessionId":motor_c2,"cwd":"C:/work/app","message":{"role":"user","content":format!("{mark}\nsummarise")}}),
+    ]);
+    write(claude_root.join("C--work-app").join(format!("{real_c}.jsonl")), &[
+        json!({"type":"user","entrypoint":"cli","sessionId":real_c,"cwd":"C:/work/app","message":{"role":"user","content":format!("explain {mark}")}}),
+    ]);
+
+    let codex_ws = crate::assistant::provider_workspace("codex").to_string_lossy().into_owned();
+    let motor_x1 = "cccccccc-cccc-4ccc-8ccc-ccccccccccc1";
+    let motor_x2 = "cccccccc-cccc-4ccc-8ccc-ccccccccccc2";
+    let real_x = "dddddddd-dddd-4ddd-8ddd-ddddddddddd1";
+    write(codex_root.join("2026/12/13").join(format!("rollout-2026-12-13T01-00-00-{motor_x1}.jsonl")), &[
+        json!({"type":"session_meta","payload":{"id":motor_x1,"cwd":codex_ws}}),
+        json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hola"}]}}),
+    ]);
+    write(codex_root.join("2026/12/13").join(format!("rollout-2026-12-13T01-01-00-{motor_x2}.jsonl")), &[
+        json!({"type":"session_meta","payload":{"id":motor_x2,"cwd":"C:/work/app"}}),
+        json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":format!("{mark}\nrules")}]}}),
+    ]);
+    write(codex_root.join("2026/12/13").join(format!("rollout-2026-12-13T01-02-00-{real_x}.jsonl")), &[
+        json!({"type":"session_meta","payload":{"id":real_x,"cwd":"C:/work/app"}}),
+        json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"fix bug"}]}}),
+    ]);
+
+    write(agy_root.join("motor-agy/.system_generated/logs/transcript.jsonl"), &[
+        json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":format!("<USER_REQUEST>\n{mark}\nsummarise\n</USER_REQUEST>")}),
+    ]);
+    write(agy_root.join("real-agy/.system_generated/logs/transcript.jsonl"), &[
+        json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nhello\n</USER_REQUEST>"}),
+    ]);
+
+    for store in [
+        NativeTranscriptStore::new(vec![
+            (NativeSource::Claude, claude_root.clone()),
+            (NativeSource::Codex, codex_root.clone()),
+            (NativeSource::Agy, agy_root.clone()),
+        ]),
+        NativeTranscriptStore::new(vec![
+            (NativeSource::Claude, claude_root.clone()),
+            (NativeSource::Codex, codex_root.clone()),
+            (NativeSource::Agy, agy_root.clone()),
+        ]).feed_scoped(),
+    ] {
+        let ids = |src: &str| -> Vec<String> {
+            store.list(src, None, 50).unwrap()["sessions"].as_array().unwrap()
+                .iter().map(|r| r["id"].as_str().unwrap().to_owned()).collect()
+        };
+        assert_eq!(ids("claude"), vec![real_c]);
+        assert_eq!(ids("codex"), vec![real_x]);
+        assert_eq!(ids("agy"), vec!["real-agy"]);
+
+        assert!(store.read("claude", motor_c1, None, None, 1000).is_err());
+        assert!(store.read("claude", motor_c2, None, None, 1000).is_err());
+        assert!(store.read("claude", real_c, None, None, 1000).is_ok());
+
+        assert!(store.read("codex", motor_x1, None, None, 1000).is_err());
+        assert!(store.read("codex", motor_x2, None, None, 1000).is_err());
+        assert!(store.read("codex", real_x, None, None, 1000).is_ok());
+
+        assert!(store.read("agy", "motor-agy", None, None, 1000).is_err());
+        assert!(store.read("agy", "real-agy", None, None, 1000).is_ok());
+    }
+    let _ = fs::remove_dir_all(&root);
+}

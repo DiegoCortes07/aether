@@ -77,17 +77,19 @@ impl OpenCodeTranscriptStore {
             let records=rows(&v)?;let following=next(&v)?;
             if records.len()>limit || (records.is_empty() && following.is_some()) || (following.is_some() && following==page) {return Err("nonprogressing provider pagination".into());}
             let mut sessions=Vec::new();
+            let mut skipped_own=false;
             for r in records {
                 let id=r["id"].as_str().filter(|s|token(s,128)).ok_or("invalid provider session")?;
+                let dir=r["location"]["directory"].as_str().or_else(|| r["directory"].as_str());
+                if dir.is_some_and(crate::assistant::is_assistant_workspace) { skipped_own=true; continue; }
                 let mut row=json!({"source":"opencode","id":id});
-                for (from,to) in [("title","title"),("directory","cwd")] {
-                    if let Some(s)=r[from].as_str() {row[to]=pi_transcript::sanitize(&json!(s.chars().take(500).collect::<String>()));}
-                }
+                if let Some(s)=r["title"].as_str() {row["title"]=pi_transcript::sanitize(&json!(s.chars().take(500).collect::<String>()));}
+                if let Some(s)=dir {row["cwd"]=pi_transcript::sanitize(&json!(s.chars().take(500).collect::<String>()));}
                 if let Some(parent)=r["parentID"].as_str().filter(|s|token(s,128)) {row["parentSessionId"]=json!(parent);}
                 if let Some(updated) = r["time"]["updated"].as_u64() { row["updatedMs"] = json!(updated); }
                 if filter.matches(id,row["title"].as_str(),row["cwd"].as_str(),None,row["updatedMs"].as_u64()) {sessions.push(row);}
             }
-            if sessions.is_empty() && following.is_some() && fetched<MAX_LIST_FETCHES && !filter.is_empty() {page=following;continue;}
+            if sessions.is_empty() && following.is_some() && fetched<MAX_LIST_FETCHES && (!filter.is_empty() || skipped_own) {page=following;continue;}
             // Out of fetches with provider pages still ahead: not "nothing matches", only "not found yet".
             let unfinished=sessions.is_empty() && following.is_some() && !filter.is_empty();
             let continuation=following.map(|page|json!(ListCursor{source:"opencode".into(),kind:"list".into(),page}));
@@ -120,6 +122,9 @@ impl OpenCodeTranscriptStore {
         }
         let record=&records[0];
         let id=record["id"].as_str().filter(|s|token(s,128)).ok_or("invalid provider message")?;
+        if c.pages == 0 && c.offset == 0 && is_own_inference_message(record) {
+            return Err("session not found".into());
+        }
         if !c.message_id.is_empty() && c.message_id!=id {return Err("stale provider message".into());}
         if c.recent.contains(&hash(id)) {return Err("repeated provider message".into());}
         let text=format!("{}\n",filter_message(record));
@@ -136,6 +141,18 @@ impl OpenCodeTranscriptStore {
     }
 }
 // Only known envelope replay/image fields are removed; ordinary tool data is not metadata.
+fn is_own_inference_message(record: &Value) -> bool {
+    let kind = record["type"].as_str().or_else(|| record["role"].as_str());
+    if kind.is_some_and(|k| k != "user") { return false; }
+    if record["text"].as_str().is_some_and(crate::assistant::starts_with_inference_marker) {
+        return true;
+    }
+    record["content"].as_array().into_iter().flatten().any(|part| {
+        part["type"].as_str().is_none_or(|t| t == "text" || t == "input_text")
+            && part["text"].as_str().is_some_and(crate::assistant::starts_with_inference_marker)
+    })
+}
+
 fn filter_message(record: &Value) -> Value {
     let mut out=pi_transcript::sanitize(record);
     if let (Some(original),Some(parts))=(record["content"].as_array(),out.get_mut("content").and_then(Value::as_array_mut)) {
@@ -181,4 +198,44 @@ pub fn command(uri: &str) -> Result<Command,String> {
         let mut cmd=Command::new("cmd.exe");cmd.args(["/d","/s","/c"]).raw_arg(format!("\"opencode.cmd api GET \"{uri}\"\""));Ok(cmd)
     }
     #[cfg(not(windows))] {let mut cmd=Command::new("opencode");cmd.args(["api","GET",uri]);Ok(cmd)}
+}
+
+#[cfg(test)]
+mod own_inference_tests {
+    use super::*;
+
+    #[test]
+    fn opencode_retained_store_hides_assistant_workspace_sessions_and_marker_reads() {
+        let ws = crate::platform_paths::local_state_dir_or_temp().join("assistant-opencode").to_string_lossy().into_owned();
+        let mark = crate::assistant::INFERENCE_MARKER;
+        let ws_copy = ws.clone();
+        let store = OpenCodeTranscriptStore::with_get(move |uri| match uri {
+            "/api/session?limit=2" => Ok(json!({
+                "data": [
+                    {"id": "ses_motor_1", "directory": ws_copy},
+                    {"id": "ses_motor_2", "location": {"directory": ws_copy}},
+                ],
+                "cursor": {"next": "p2"}
+            })),
+            "/api/session?limit=2&cursor=p2" => Ok(json!({
+                "data": [{"id": "ses_real", "location": {"directory": "C:/work/proj"}}],
+                "cursor": {"next": null}
+            })),
+            "/api/session/ses_motor_mark/message?limit=1&order=asc" => Ok(json!({
+                "data": [{"id": "m1", "type": "user", "text": format!("{mark}\nsummarise")}],
+                "cursor": {"next": null}
+            })),
+            "/api/session/ses_real/message?limit=1&order=asc" => Ok(json!({
+                "data": [{"id": "m1", "type": "user", "text": format!("explain {mark}")}],
+                "cursor": {"next": null}
+            })),
+            other => Err(format!("unexpected {other}")),
+        });
+
+        let listed = store.list(None, 2).unwrap();
+        let ids: Vec<&str> = listed["sessions"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, vec!["ses_real"]);
+        assert!(store.read("ses_motor_mark", None, 4000).is_err());
+        assert!(store.read("ses_real", None, 4000).is_ok());
+    }
 }

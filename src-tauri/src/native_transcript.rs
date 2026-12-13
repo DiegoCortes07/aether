@@ -168,6 +168,32 @@ fn entry_with_ms(id: &str, actor: Option<&str>, path: PathBuf, updated_ms: u64) 
     (safe_id(id) && actor.is_none_or(safe_id)).then(|| Entry { id: id.into(), actor: actor.map(str::to_owned), updated_ms, path, project: None })
 }
 
+/// Bounded head inspection of an AGY JSONL transcript for Radar's own-inference marker.
+fn agy_is_own_inference(path: &Path) -> bool {
+    let mut head = Vec::new();
+    if let Ok(file) = fs::File::open(path) {
+        let _ = file.take(64 * 1024).read_to_end(&mut head);
+    }
+    for raw in head.split(|b| *b == b'\n').take(50) {
+        let Ok(line) = std::str::from_utf8(raw) else { continue };
+        if crate::agy_session::is_own_inference_line(line) { return true; }
+        if line.contains("\"USER_INPUT\"") { break; }
+    }
+    false
+}
+
+fn is_own_inference_file(source: NativeSource, path: &Path) -> bool {
+    match source {
+        NativeSource::Claude => crate::tailer::is_own_inference_transcript(path),
+        NativeSource::Codex => crate::codex_watcher::is_own_inference_rollout(path),
+        NativeSource::Agy => agy_is_own_inference(path),
+    }
+}
+
+fn id_candidate(id: &str, target: &str) -> bool {
+    id == target || (target.len() >= 8 && id.ends_with(target))
+}
+
 /// One walk of a source's tree: its entries and whether it stopped at `MAX_FILES`.
 type Walked = Arc<(Vec<Entry>, bool)>;
 
@@ -206,11 +232,16 @@ impl NativeTranscriptStore {
                 let Ok(ft) = project.file_type() else { continue };
                 if entry_is_link(&ft) || !ft.is_dir() { continue; }
                 let proj_path = project.path();
+                if proj_path.file_name().and_then(|s| s.to_str()).is_some_and(crate::assistant::is_assistant_claude_project_dir) {
+                    continue;
+                }
                 let candidate = proj_path.join(&name);
                 let Ok(meta) = fs::symlink_metadata(&candidate) else { continue };
                 if !meta.is_file() || !meta_is_regular(&meta) || !regular(&proj_path) { continue; }
                 if let Some(canonical) = candidate.canonicalize().ok().filter(|c| c.starts_with(&base)) {
-                    found.push((candidate, canonical));
+                    if !crate::tailer::is_own_inference_transcript(&candidate) {
+                        found.push((candidate, canonical));
+                    }
                 }
                 if found.len() > 1 { return None; }
             }
@@ -233,10 +264,16 @@ impl NativeTranscriptStore {
                     if !item.is_dir { continue; }
                     let project = item.path;
                     let (first, name) = (entries.len(), project.file_name().and_then(|s| s.to_str()).map(str::to_owned));
+                    if name.as_deref().is_some_and(crate::assistant::is_assistant_claude_project_dir) {
+                        continue;
+                    }
+                    let check_head = name.as_deref().is_some_and(crate::assistant::maybe_assistant_claude_project_dir);
                     for child_item in walk.entries(&project) {
                         if !child_item.is_dir {
                             if let Some(id) = stem(&child_item.path) {
-                                entries.extend(entry_with_ms(id, None, child_item.path.clone(), child_item.updated_ms));
+                                if !check_head || !crate::tailer::is_own_inference_transcript(&child_item.path) {
+                                    entries.extend(entry_with_ms(id, None, child_item.path.clone(), child_item.updated_ms));
+                                }
                             }
                             continue;
                         }
@@ -247,7 +284,9 @@ impl NativeTranscriptStore {
                         for sub_item in walk.entries(&subagents) {
                             let actor = stem(&sub_item.path).and_then(|s| s.strip_prefix("agent-")).map(str::to_owned);
                             if let (false, Some(actor)) = (sub_item.is_dir, actor) {
-                                entries.extend(entry_with_ms(&session, Some(&actor), sub_item.path.clone(), sub_item.updated_ms));
+                                if !check_head || !crate::tailer::is_own_inference_transcript(&sub_item.path) {
+                                    entries.extend(entry_with_ms(&session, Some(&actor), sub_item.path.clone(), sub_item.updated_ms));
+                                }
                             }
                         }
                     }
@@ -301,7 +340,13 @@ impl NativeTranscriptStore {
         let walk = self.walked(source)?;
         let (entries, limited) = &*walk;
         if *limited { return None; }
-        let found = resolve_session(entries.iter().filter(|e| e.actor.as_deref() == actor_id).map(|e| (e.id.clone(), e)), session_id).ok()?;
+        let found = resolve_session(
+            entries.iter()
+                .filter(|e| e.actor.as_deref() == actor_id && id_candidate(&e.id, session_id))
+                .filter(|e| !is_own_inference_file(source, &e.path))
+                .map(|e| (e.id.clone(), e)),
+            session_id,
+        ).ok()?;
         let canonical = self.still_confined(source, &found.path)?;
         Some((found.path.clone(), canonical))
     }
@@ -340,15 +385,32 @@ impl NativeTranscriptStore {
         let limited = walk.1;
         let mut entries: Vec<&Entry> = walk.0.iter().filter(|e| filter.matches(&e.id, e.actor.as_deref(), None, e.project.as_deref(), Some(e.updated_ms))).collect();
         entries.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then_with(|| a.id.cmp(&b.id)).then_with(|| a.actor.cmp(&b.actor)));
-        if skip > entries.len() { return Err("invalid list cursor".into()); }
-        let end = skip.saturating_add(limit).min(entries.len());
-        let sessions: Vec<Value> = entries[skip..end].iter().map(|e| {
+        let mut page: Vec<&Entry> = Vec::with_capacity(limit);
+        let mut visible = 0usize;
+        let mut has_more = false;
+        for e in entries {
+            if is_own_inference_file(source, &e.path) { continue; }
+            if visible < skip {
+                visible += 1;
+                continue;
+            }
+            if page.len() < limit {
+                page.push(e);
+                visible += 1;
+            } else {
+                has_more = true;
+                break;
+            }
+        }
+        if skip > visible { return Err("invalid list cursor".into()); }
+        let end = skip.saturating_add(page.len());
+        let sessions: Vec<Value> = page.iter().map(|e| {
             let mut row = json!({"source":source.name(),"id":e.id,"updatedMs":e.updated_ms});
             if let Some(actor) = &e.actor { row["actorId"] = json!(actor); row["parentSessionId"] = json!(e.id); }
             row
         }).collect();
-        let next = (end < entries.len()).then(|| json!(ListCursor { source: source.name().into(), kind: "list".into(), skip: end, filter: filter.fingerprint() }));
-        let state = if limited { "limited" } else if entries.is_empty() { "empty" } else { "available" };
+        let next = has_more.then(|| json!(ListCursor { source: source.name().into(), kind: "list".into(), skip: end, filter: filter.fingerprint() }));
+        let state = if limited { "limited" } else if visible == 0 { "empty" } else { "available" };
         let mut warnings: Vec<String> = if limited { vec![format!("sin datos: scan stopped after {MAX_FILES} entries; other sessions are not listed")] } else { vec![] };
         if filter.has_folder() && source != NativeSource::Claude { warnings.push(NO_FOLDERS.into()); }
         Ok(json!({"source":source.name(),"state":state,"sessions":sessions,"next":next,"warnings":warnings}))
@@ -417,7 +479,13 @@ impl NativeTranscriptStore {
         }
         let Some((entries, _)) = self.scan(source) else { return Ok(Opened::NoRoot) };
         // The id may be the full one or the short tag World prints (see `resolve_session`).
-        let found = resolve_session(entries.into_iter().filter(|e| e.actor.as_deref() == actor_id).map(|e| (e.id.clone(), e)), session_id)?;
+        let found = resolve_session(
+            entries.into_iter()
+                .filter(|e| e.actor.as_deref() == actor_id && id_candidate(&e.id, session_id))
+                .filter(|e| !is_own_inference_file(source, &e.path))
+                .map(|e| (e.id.clone(), e)),
+            session_id,
+        )?;
         let canonical = self.still_confined(source, &found.path).ok_or_else(|| "source unreadable".to_owned())?;
         let file = fs::File::open(&found.path).map_err(|_| "source unreadable")?;
         let meta = file.metadata().map_err(|_| "source unreadable")?;
