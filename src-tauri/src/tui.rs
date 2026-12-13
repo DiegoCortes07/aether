@@ -2722,13 +2722,7 @@ where
                         let size = terminal.size().map_err(io::Error::other)?;
                         let (zoom, chat) = (view.zoom, view.focus == terminal_view::Focus::Chat);
                         let area = layout::attached(Rect::new(0, 0, size.width, size.height), 1, zoom && !chat).map_or(Rect::default(), |l| l.pane);
-                        let mut next = terminal_view::Attached::open(target, area, host.clone());
-                        if chat {
-                            next.focus_chat();
-                        } else {
-                            next.zoom = zoom;
-                        }
-                        leaving.extend(std::mem::replace(view, next).close());
+                        view.jump(target, area);
                         selection = None;
                         true
                     }

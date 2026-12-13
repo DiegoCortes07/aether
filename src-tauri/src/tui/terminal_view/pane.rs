@@ -245,8 +245,19 @@ fn worker(client: TerminalClient, id: String, size: Option<(u16, u16)>, commands
         // An ended terminal still attaches: its snapshot is what it left on screen.
         client.attach(&id)?;
         let mut check = Instant::now() + ALIVE_EVERY;
-        while !stop.load(Ordering::SeqCst) {
-            match commands.recv_timeout(Duration::from_millis(50)) {
+        // A switch can retire this view just after it accepted a paste. Finish the FIFO already
+        // admitted, without waiting for new input or letting cursor replies prolong shutdown.
+        let mut remaining = QUEUE;
+        loop {
+            let command = if stop.load(Ordering::SeqCst) {
+                if remaining == 0 { break; }
+                remaining -= 1;
+                let Ok(command) = commands.try_recv() else { break };
+                Ok(command)
+            } else {
+                commands.recv_timeout(Duration::from_millis(50))
+            };
+            match command {
                 // A write the host refuses is said, and the attachment goes on: the alive check right after it tells
                 // an ended terminal or a lost host (that one ends the worker) from a refusal the terminal lives through.
                 Ok(Command::Input(bytes)) if alive => {
@@ -288,6 +299,7 @@ fn worker(client: TerminalClient, id: String, size: Option<(u16, u16)>, commands
 /// One attached terminal, as the loop holds it: its screen, its worker and where the user is in its history.
 pub(crate) struct Pane {
     pub(crate) id: String,
+    started_ms: u64,
     pub(crate) program: String,
     pub(crate) title: String,
     term: Arc<Mutex<Term>>,
@@ -333,13 +345,19 @@ impl Pane {
             std::thread::spawn(move || worker(TerminalClient::existing(config, events), id, hosted, receiver, term, dirty, stop))
         };
         Self {
-            id: session.id.clone(), program: session.program.clone(), title: session.title.clone(),
+            id: session.id.clone(), started_ms: session.started_ms, program: session.program.clone(), title: session.title.clone(),
             term, dirty, stop, commands: Some(commands), worker: Some(worker), size, hosted, scroll: 0, seen: 0, sent: std::cell::Cell::new(None),
         }
     }
 
     pub(crate) fn term(&self) -> MutexGuard<'_, Term> {
         lock(&self.term)
+    }
+
+    /// Never reuse a dead connection or an id that now belongs to another process.
+    pub(super) fn matches_live(&self, session: &SessionInfo) -> bool {
+        self.id == session.id && self.started_ms == session.started_ms && session.alive
+            && self.worker.as_ref().is_some_and(|worker| !worker.is_finished())
     }
 
     /// Rows its history holds above the screen.

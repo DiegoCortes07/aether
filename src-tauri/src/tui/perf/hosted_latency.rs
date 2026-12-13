@@ -253,16 +253,26 @@ fn run(count: usize) {
     let events: Vec<_> = output.try_iter().collect();
     let mut trips = Vec::new();
     let mut rest = Vec::new();
-    for &(action, ready, _, end) in &samples {
+    let mut overhead = Vec::new();
+    let mut seen = HashSet::new();
+    let mut revisits = Vec::new();
+    for &(action, ready, read, end) in &samples {
+        if let Action::Open(node) | Action::Cycle(node) = action {
+            if !seen.insert(node) { revisits.push(end - ready); }
+        }
         if let Action::Echo(ch) = action {
             let marker = format!("@{ch}@");
             let when = events.iter().find(|(at, _, bytes)| *at >= ready && bytes.windows(3).any(|w| w == marker.as_bytes())).unwrap().0;
             trips.push(when - ready);
             rest.push(end.saturating_duration_since(when));
+            // Per sample, not a sum or difference of percentiles. The independent tap can lag the UI.
+            overhead.push((read - ready) + end.saturating_duration_since(when));
         }
     }
     report(count, "host-tap", trips);
     report(count, "after-tap", rest);
+    report(count, "queue+paint", overhead);
+    report(count, "revisit", revisits);
     for label in ["open", "echo", "to-chat", "type", "to-pane", "cycle"] {
         let matching = samples.iter().filter(|(a, ..)| a.name() == label);
         report(count, label, matching.clone().map(|(_, start, _, end)| *end - *start).collect());
