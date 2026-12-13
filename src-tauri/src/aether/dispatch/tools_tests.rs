@@ -3675,6 +3675,101 @@ fn the_queue_follows_a_launch_from_its_model_choice_to_its_approval() {
 }
 
 #[test]
+fn after_action_cancellation_and_failure_still_answer_without_replaying() {
+    for answer in ["no", "sí"] {
+        let r = rig();
+        r.host.fail_spawn.store(true, Ordering::SeqCst);
+        let mission = call("dispatch_mission", serde_json::json!({"repo": r.repo(), "program": "codex", "task": "implementa el menú", "slug": "menu"}));
+        r.model(&[mission, r#"{"say":"Usa pestañas."}"#.into()]);
+        let request = "deja a un agente desarrollando eso, y dame más ideas de diseño";
+        r.aether.say(request).unwrap();
+        let reply = r.aether.say(answer).unwrap().reply;
+        assert!(reply.starts_with(if answer == "no" { "Cancelado." } else { "No pude hacerlo:" }), "{reply}");
+        assert!(reply.ends_with("Usa pestañas."), "{reply}");
+        assert!(spawns(&r).is_empty() && r.aether.pending_tasks().is_empty());
+        assert_eq!(confirmation_count(&r), 1);
+        let prompts = r.script.prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 2);
+        assert!(prompts[1].contains(request) && prompts[1].contains("do not retry"));
+    }
+}
+
+#[test]
+fn after_action_keeps_text_behind_two_separate_confirmations() {
+    let r = rig();
+    r.model(&[two_agents(&r), r#"{"say":"Usa pestañas."}"#.into()]);
+    r.aether.say("crea dos agentes con sus tareas y dame ideas de diseño").unwrap();
+    assert!(spawns(&r).is_empty());
+    assert_eq!(r.aether.pending_tasks().len(), 2);
+    assert!(r.aether.say("sí").unwrap().reply.contains("Siguiente encargo"));
+    assert_eq!(spawns(&r).len(), 1);
+    assert_eq!(r.aether.pending_tasks(), ["dame ideas de diseño"]);
+    assert_eq!(r.script.prompts.lock().unwrap().len(), 1);
+    assert!(r.aether.say("sí").unwrap().reply.ends_with("Usa pestañas."));
+    assert_eq!(spawns(&r).len(), 2);
+    assert_eq!(confirmation_count(&r), 2);
+    assert!(r.aether.pending_tasks().is_empty());
+    r.aether.stop_all();
+}
+
+#[test]
+fn after_action_answer_cannot_reopen_the_launch_even_when_the_model_repeats_it() {
+    let r = rig();
+    let start = serde_json::json!({"tool":"start_agent","args":{"program":"claude","folder":r.repo(),"task":"revisa el menú"}});
+    r.model(&[
+        serde_json::json!({"calls":[start]}).to_string(),
+        serde_json::json!({"say":"Prueba un menú lateral.", "calls":[start]}).to_string(),
+    ]);
+    r.aether.say("lanza un agente para revisar el menú. ¿Qué diseño sugieres?").unwrap();
+    let reply = r.aether.say("sí").unwrap().reply;
+    assert!(reply.contains("Prueba un menú lateral.") && !reply.contains("Quedó pendiente"), "{reply}");
+    assert!(r.aether.question_expires().is_none() && r.aether.pending_tasks().is_empty());
+    assert_eq!(spawns(&r).len(), 1);
+    assert_eq!(confirmation_count(&r), 1);
+    assert_eq!(r.script.prompts.lock().unwrap().len(), 2);
+    r.aether.stop_all();
+}
+
+#[test]
+fn after_action_one_brief_is_not_a_second_request() {
+    for request in ["crea un agente para revisar el menú y la barra", "crea un agente con la tarea «lee el menú y dame ideas»"] {
+        let r = rig();
+        r.model(&[chained_start(&r, "claude", "revisa el menú"), DONE.into()]);
+        r.aether.say(request).unwrap();
+        assert!(r.aether.pending_tasks().is_empty());
+        assert_eq!(r.aether.say("sí").unwrap().reply, STARTED);
+        assert_eq!(spawns(&r).len(), 1);
+        assert_eq!(r.script.prompts.lock().unwrap().len(), 1);
+        r.aether.stop_all();
+    }
+}
+
+#[test]
+fn after_action_withdrawn_questions_do_not_resume() {
+    for reason in ["stop", "plan", "expired", "new"] {
+        let r = rig();
+        r.aether.bind_last_conversation("ideas");
+        r.model(&[chained_start(&r, "claude", "revisa el menú"), DONE.into()]);
+        r.aether.say("lanza un agente y explícame las alternativas").unwrap();
+        assert_eq!(r.aether.pending_tasks(), ["explícame las alternativas"]);
+        match reason {
+            "stop" => r.aether.stop_all(),
+            "plan" => r.aether.set_plan_mode(true),
+            "new" => { r.aether.new_conversation().unwrap(); }
+            _ => {
+                if let Some(crate::aether::Pending::Action { expires_at, .. }) = r.aether.pending.lock().unwrap().as_mut() {
+                    *expires_at = 1;
+                }
+                assert!(r.aether.say("sí").unwrap().reply.starts_with("Pasó más de un minuto"));
+            }
+        }
+        assert!(r.aether.pending_tasks().is_empty() && r.aether.question_expires().is_none(), "{reason}");
+        assert!(spawns(&r).is_empty());
+        assert_eq!(r.script.prompts.lock().unwrap().len(), 1);
+    }
+}
+
+#[test]
 fn a_single_confirmed_start_replies_as_before_and_calls_the_model_no_more() {
     let r = rig();
     r.model(&[call("start_agent", serde_json::json!({"program": "claude", "folder": r.repo(), "task": "revisa el README"})), DONE.into()]);
