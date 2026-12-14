@@ -916,7 +916,10 @@ impl Aether {
         std::thread::spawn(move || {
             let publish_card = |card: &crate::aether::mission_card::MissionCard, last: &mut crate::aether::mission_card::MissionCard| {
                 if last != card {
-                    if let Some(console) = &console { let _ = console.send(ConsoleMessage::MissionCard { card: card.clone(), launch: false }); }
+                    let same_chat = engine.upgrade().is_none_or(|a| a.conversation_key() == conversation);
+                    if same_chat {
+                        if let Some(console) = &console { let _ = console.send(ConsoleMessage::MissionCard { card: card.clone(), launch: false }); }
+                    }
                     *last = card.clone();
                 }
             };
@@ -931,7 +934,7 @@ impl Aether {
             let mut running: Option<effective::Observed> = None;
             let say = |text: String| {
                 if let Some(mem) = assistant.memory() { let _ = record_turn(&mem, conversation.as_ref(), "aether", &text, now_ms()); }
-                sink(&AetherEvent::Say { text, is_final: true });
+                Aether::emit_background_notice(&engine, &sink, conversation.as_deref(), text);
             };
             let settle_as = |why: String, failed: bool, verdict: Option<&watch::Settled>| {
                 // Keep the stop lock through the status update so a concurrent approved kill either owns

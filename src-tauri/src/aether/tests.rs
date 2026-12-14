@@ -90,6 +90,7 @@ impl Rig {
     fn says(&self) -> Vec<String> {
         self.events.lock().unwrap().iter().filter_map(|e| if let AetherEvent::Say { text, .. } = e { Some(text.clone()) } else { None }).collect()
     }
+    pub(super) fn events(&self) -> Vec<AetherEvent> { self.events.lock().unwrap().clone() }
     /// The scripted provider answers as the Claude Code CLI. It was the engine of the default 64 KiB budget
     /// (`USER_CHARS`) until 2026-11-27; it reads as much as every other engine now (`USER_CHARS_LARGE`).
     pub(super) fn on_the_claude_code_engine(&self) {

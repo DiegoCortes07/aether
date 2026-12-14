@@ -4412,3 +4412,80 @@ fn local_is_a_keyless_direct_api_whose_model_is_free_text_and_has_no_efforts() {
     panel.run_command("model qwen3:4b");
     assert!(panel.note().unwrap().starts_with("Modelo desconocido para deepseek"), "other engines stay strict: {:?}", panel.note());
 }
+
+#[test]
+fn late_background_notice_preserves_streaming_draft_and_launch_echo_in_visible_chat() {
+    let (_, _, mut panel) = fixture(vec![], false);
+    let (tx, rx) = aether::console_queue::channel();
+    panel.set_console_events(rx);
+    let card = aether::mission_card::MissionCard {
+        id: "m-conv".into(),
+        hosted: "test-session".into(),
+        branch: None,
+        clean: None,
+        files: None,
+        waiting: false,
+        name: "conversacion-universal".into(),
+        program: "Claude Code".into(),
+        chosen_model: Some("claude-opus-5-5".into()),
+        chosen_effort: Some("high".into()),
+        observed_model: None,
+        observed_effort: None,
+        phase: aether::mission_card::Phase::Launched,
+        started_ms: 1_000,
+        age_at_ms: 1_000,
+        subagents: None,
+        commits: None,
+        warning: None,
+    };
+    let echo = "Hecho. Creé el worktree y arranqué el agente.";
+    tx.send(aether::ConsoleMessage::MissionCard { card, launch: true }).unwrap();
+    tx.send(aether::ConsoleMessage::LaunchEcho { id: "m-conv".into(), text: echo.into() }).unwrap();
+    // Continuation begins streaming the answer to the pending capacity question.
+    tx.send(console_event(AetherEvent::SayDelta { text: "Cuando Aether crea una misión, ".into() })).unwrap();
+    // A late async model/delivery notice arrives mid-stream!
+    tx.send(aether::ConsoleMessage::BackgroundSay("Misión «conversacion-universal» con Claude Code: usando claude-opus-5-5.".into())).unwrap();
+    // The suppressed launch echo lands, followed by the rest of the streamed answer and final Say.
+    tx.send(console_event(AetherEvent::SayDelta { text: "pasa el handoff completo sin perder contexto.".into() })).unwrap();
+    tx.send(console_event(AetherEvent::Say {
+        text: "Cuando Aether crea una misión, pasa el handoff completo sin perder contexto.".into(),
+        is_final: true,
+    })).unwrap();
+    panel.poll();
+
+    let rendered = all_text(120, 40, &panel);
+    let compact: String = rendered.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(compact.contains("Misión «conversacion-universal»") && compact.contains("usando claude-opus-5-5"), "late model notice stays visible: {rendered}");
+    assert!(compact.contains("pasa el handoff completo sin perder contexto"), "capacity answer must survive late notice: {rendered}");
+    // Verify draft was NOT wiped mid-stream when BackgroundSay arrived: final entry has the complete answer.
+    let final_answers: Vec<&str> = panel.log().entries().filter_map(|e| match e {
+        Entry::Aether { text, is_final: true } => Some(text.as_str()),
+        _ => None,
+    }).collect();
+    assert!(final_answers.iter().any(|t| t.contains("pasa el handoff completo sin perder contexto")), "{final_answers:?}");
+}
+
+#[test]
+fn pre_ask_answer_remains_visible_above_confirmation_card_in_tui() {
+    let (_, _, mut panel) = fixture(vec![], false);
+    let (tx, rx) = aether::console_queue::channel();
+    panel.set_console_events(rx);
+    let answer = "X cosa es 42 y se configura en el módulo principal.";
+    let question = "Para esto necesito tu OK: voy a crear el agente. ¿Lo hago? (responde sí o no)";
+    tx.send(console_event(AetherEvent::Say { text: answer.into(), is_final: true })).unwrap();
+    tx.send(console_event(AetherEvent::Confirm {
+        title: "dispatch_mission".into(),
+        what: "crear el agente".into(),
+        danger: Vec::new(),
+        parts: Vec::new(),
+        question: question.into(),
+        expires_at: u64::MAX,
+    })).unwrap();
+    tx.send(console_event(AetherEvent::Say { text: question.into(), is_final: true })).unwrap();
+    panel.poll();
+
+    let rendered = all_text(120, 40, &panel);
+    let answer_pos = rendered.find(answer).unwrap_or_else(|| panic!("answer missing from rendered chat: {rendered}"));
+    let confirm_pos = rendered.find("crear el agente").unwrap_or_else(|| panic!("confirm card missing: {rendered}"));
+    assert!(answer_pos < confirm_pos, "answer must render above confirmation card: {rendered}");
+}
