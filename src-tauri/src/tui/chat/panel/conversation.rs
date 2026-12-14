@@ -7,9 +7,7 @@
 //! `/retry` (the panel's own last message, through `submit`), `/context` (reads like `/status`) and `/cost` / `/usage`
 //! (the shared spend log and quota brief, memory only) answer at once.
 //!
-//! The chat still opens empty (S27 of the earlier feature: «cada vez que abra la sesión de aether, el chat se encuentre
-//! vacio»): a conversation's turns are drawn when the user goes back to it with `/resume`, or when the loop calls
-//! `show_current`.
+//! Startup and `/resume` draw the saved conversation without dispatching another turn.
 use super::super::UsageCard;
 use super::{export, AetherTurn, Effect, Engine, Finished, Panel, Request, Submit, BUSY_NOTE};
 use crate::aether::{HISTORY_TURNS, HISTORY_USER_CHARS_LARGE, TURN_CHARS, USER_CHARS, USER_CHARS_LARGE};
@@ -152,8 +150,7 @@ impl Panel {
         match engine.conversation() {
             Ok(c) => {
                 lines.push(format!("Conversación: {} · {} turnos guardados", label(&c), c.turns));
-                // The next prompt adapts its bounded history window to this engine's input budget. The public builder's
-                // small/unknown fallback remains 12 turns and 800 characters per assistant turn.
+                // The base window is model-specific. A complete reply can also fit in spare space.
                 let (chars, history_turns, turn_chars) = engine.context_limits().unwrap_or_else(|| {
                     let chars = engine.message_chars().unwrap_or(USER_CHARS);
                     if chars >= USER_CHARS_LARGE {
@@ -164,9 +161,10 @@ impl Panel {
                 });
                 let history_chars = chars.min(HISTORY_USER_CHARS_LARGE);
                 lines.push(format!(
-                    "Al modelo van, en cada paso de un turno: los últimos {} de esos turnos (hasta {history_turns}; los tuyos hasta {history_chars} caracteres, los de AETHER hasta {turn_chars}, según el presupuesto del motor), tu mensaje (hasta {chars} caracteres con este motor, con sus saltos de línea) y lo que Radar observa en ese momento (agentes, alertas, proyectos y cuota)",
+                    "Al modelo van, en cada paso de un turno: los últimos {} de esos turnos (hasta {history_turns}; los tuyos hasta {history_chars} caracteres, los de AETHER hasta {turn_chars} o completos si queda espacio), tu mensaje (hasta {chars} caracteres con este motor, con sus saltos de línea) y lo que Radar observa en ese momento (agentes, alertas, proyectos y cuota)",
                     c.turns.min(history_turns),
                 ));
+                lines.push("Historial local automático entre proveedores, incluidas las API de OpenAI, Anthropic y DeepSeek. Otras API compatibles solo conservan sus mensajes en memoria. Los turnos con adjuntos no se guardan.".to_owned());
             }
             Err(why) => lines.push(format!("Conversación: {why}")),
         }
@@ -221,7 +219,7 @@ impl Panel {
     }
 
     /// Draws the last turns of the current conversation, so the chat shows where the user left off. Reads the database
-    /// on the calling thread. Nothing calls it at start: the chat opens empty (S27) unless the loop chooses otherwise.
+    /// on the calling thread, once when the terminal opens. Never resubmits a message or pending action.
     pub(in crate::tui) fn show_current(&mut self) {
         let Some(engine) = self.engine.clone() else { return };
         if self.turn.is_some() {

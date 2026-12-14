@@ -136,7 +136,7 @@ pub(super) fn dump(db: &Path) -> (Vec<(i64, String, i64, String, String)>, Vec<(
 }
 
 #[test]
-fn an_existing_database_with_only_tui_turns_opens_unchanged_and_empty_and_resume_shows_those_turns() {
+fn an_existing_database_with_only_tui_turns_reopens_visible_without_rewriting_the_turns() {
     let dir = scratch();
     let db = dir.join(crate::persistence::DB_FILE);
     {
@@ -150,7 +150,7 @@ fn an_existing_database_with_only_tui_turns_opens_unchanged_and_empty_and_resume
     let (turns, meta) = dump(&r.db);
     assert_eq!(turns.len(), 2);
     assert!(meta.is_empty(), "opening writes no metadata row");
-    assert!(r.entries().is_empty(), "the chat still opens empty (S27)");
+    assert_eq!(r.entries(), [user("¿cómo va el build?"), aether("Va bien: 3 tests pasan.")]);
 
     r.run("resume tui");
     assert_eq!(r.entries(), [user("¿cómo va el build?"), aether("Va bien: 3 tests pasan.")], "/resume shows where the user left off");
@@ -165,9 +165,25 @@ fn show_current_draws_the_last_turns_of_the_current_conversation() {
     let mut r = rig(&[r#"{"say":"Hola."}"#]);
     r.say("hola");
     let mut again = rig_in(r.dir.clone(), &[r#"{"say":"Hola."}"#]);
-    assert!(again.entries().is_empty(), "a new start opens empty");
+    assert_eq!(again.entries(), [user("hola"), aether("Hola.")]);
     again.panel.show_current();
     assert_eq!(again.entries(), [user("hola"), aether("Hola.")]);
+}
+
+#[test]
+fn persistent_chat_ui_reset_and_resume_restore_the_selected_chat_without_activation() {
+    let mut r = rig(&[r#"{"say":"Respuesta."}"#]);
+    let original = r.current();
+    r.say("conservar esto");
+    r.run("reset");
+    assert_ne!(r.current(), original);
+    r.say("otro hilo");
+    let mut next = rig_in(r.dir.clone(), &[r#"{"say":"Respuesta."}"#]);
+    assert_eq!(next.entries(), [user("otro hilo"), aether("Respuesta.")]);
+    next.run(&format!("resume {original}"));
+    let restarted = rig_in(r.dir.clone(), &[r#"{"say":"Respuesta."}"#]);
+    assert_eq!(restarted.current(), original);
+    assert_eq!(restarted.entries(), [user("conservar esto"), aether("Respuesta.")]);
 }
 
 #[test]
@@ -456,8 +472,9 @@ fn context_says_what_the_model_sees_now() {
     assert!(lines[0].starts_with("Proveedor: auto (responde agy) · modelo: "), "{body}");
     assert_eq!(lines[1], "Conversación: «hola» (tui) · 2 turnos guardados");
     // AGY reads as much as DeepSeek since 7f4d163; its prompt history can use the bounded large-budget window.
-    assert_eq!(lines[2], format!("Al modelo van, en cada paso de un turno: los últimos 2 de esos turnos (hasta {MAX_HISTORY_TURNS}; los tuyos hasta {HISTORY_USER_CHARS_LARGE} caracteres, los de AETHER hasta {MAX_HISTORY_TURN_CHARS}, según el presupuesto del motor), tu mensaje (hasta {USER_CHARS_LARGE} caracteres con este motor, con sus saltos de línea) y lo que Radar observa en ese momento (agentes, alertas, proyectos y cuota)"));
+    assert_eq!(lines[2], format!("Al modelo van, en cada paso de un turno: los últimos 2 de esos turnos (hasta {MAX_HISTORY_TURNS}; los tuyos hasta {HISTORY_USER_CHARS_LARGE} caracteres, los de AETHER hasta {MAX_HISTORY_TURN_CHARS} o completos si queda espacio), tu mensaje (hasta {USER_CHARS_LARGE} caracteres con este motor, con sus saltos de línea) y lo que Radar observa en ese momento (agentes, alertas, proyectos y cuota)"));
     assert_eq!(lines[3..], [
+        "Historial local automático entre proveedores, incluidas las API de OpenAI, Anthropic y DeepSeek. Otras API compatibles solo conservan sus mensajes en memoria. Los turnos con adjuntos no se guardan.",
         "Sesión seleccionada en el radar: sess-1 (va como contexto, nunca como orden)",
         "Pregunta pendiente: no",
         "Modo plan: desactivado",

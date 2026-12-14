@@ -22,7 +22,8 @@ a provider compaction or guarantee verbatim recall.
 | Claude Code | `--resume` with the UUID from initialization or result metadata, with a fresh restricted MCP configuration |
 | Antigravity | ACP `session/load` when advertised; if unavailable or rejected before prompting, start fresh with the bounded handoff |
 | OpenCode | `--session` with the ID from the JSON event stream, still using the text-only agent |
-| Direct API | No CLI session; the existing in-process context remains private to AETHER's running instance |
+| Anthropic API, OpenAI API and DeepSeek | No CLI session; Aether restores the same saved chat and builds context for the selected API |
+| Other compatible APIs | Private messages stay in the running instance |
 
 Switching providers does not merge their transcripts. For example, on a Claude → Codex →
 Claude round trip, AETHER can return to Claude's session and include a bounded handoff
@@ -2105,9 +2106,8 @@ cursor), the S13 classification, the key rules (S14) and the mouse geometry are 
 
 - **Claude's icon (T20a).** `✻` (U+273B) replaced `✳` (U+2733): the latter has an emoji form that Windows Terminal draws
   as a green tile whatever colour is asked. U+273B has none and wears the brand's terracotta.
-- **The chat opens empty (T20b).** `Panel::new` starts with an empty log: the turns of earlier sessions are not drawn
-  again. Nothing is deleted: they stay in the `tui` conversation and the engine still hands the recent ones to the model
-  as context (`aether.rs`, `recent_turns`). An empty chat shows one quiet line, `✦ sesión nueva · pulsa i y pregunta por
+- **The terminal restores the last chat.** `Panel::open_with_keys` fills the log with up to 50 saved messages
+  from the selected conversation. An empty chat shows one quiet line, `✦ sesión nueva · pulsa i y pregunta por
   tus agentes`, which goes with the first message. Under it, when the panel has room (2026-12-01, `chat/welcome.rs`),
   a short guide of what AETHER can do: one line saying that it asks before acting, then five sections (`Agentes`,
   `Seguimiento`, `Misiones`, `Proyecto`, `Esta charla`), each with an example of asking in words and the commands that do

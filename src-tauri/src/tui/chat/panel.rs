@@ -761,8 +761,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         self.engine.as_ref().map_or_else(Vec::new, |engine| engine.mission_comparisons())
     }
 
-    /// A chat over `engine`. It opens empty (S27): the turns of earlier sessions stay stored, and the engine still gives
-    /// them to the model as context, but they are not drawn again; only what is said from now on is.
+    /// Construct the panel. The terminal assembly restores its saved history in `open_with_keys`.
     pub(in crate::tui) fn new(engine: Arc<dyn Engine>, events: Receiver<AetherEvent>) -> Self {
         let log = Log::default();
         let edits = engine.edits_enabled();
@@ -1572,6 +1571,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     pub(in crate::tui) fn open_with_keys(chat: assistant::Chat, store: Box<dyn KeyStore>) -> Self {
         let assistant::Chat { backend, events, exports, spend, quota } = chat;
         let mut panel = Self::new(backend.aether.clone(), events);
+        panel.show_current();
         panel.set_console_events(backend.aether.console_events());
         (panel.exports, panel.spend, panel.quota) = (Some(exports), Some(spend), Some(quota));
         // The first frame already says «comprobando» instead of a «no disponible» nobody measured (this starts the probe).
