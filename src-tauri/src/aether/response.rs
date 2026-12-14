@@ -112,6 +112,7 @@ impl Sources {
                 self.push(format!("Recibos de verificación ({}): {detail}", state_label(state)));
                 return;
             },
+            super::chat_history::TOOL => ("Historial de este chat", "turnos guardados y fallos del motor registrados"),
             "session_list" => ("Índice de sesiones", "índice de sesiones; no páginas leídas"),
             "source_coverage" => ("Cobertura de fuentes", "capacidades/cobertura; no actividad nueva consultada"),
             super::live_test_tools::STATUS_TOOL => ("Bitácora de prueba en vivo", if v["state"] == "idle" { "sin prueba registrada" } else { "bitácora de pasos y notas; no incluye pantallas ni contenido bruto" }),

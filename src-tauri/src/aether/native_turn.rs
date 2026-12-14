@@ -852,6 +852,7 @@ impl Aether {
                 NativeOutcome::Done(Err(unavailable(format!("El turno nativo de {} falló antes de llamar a las herramientas de AETHER: {}. Revisa la configuración o versión de esa CLI/API, o cambia de motor con /provider.", engine_label(input.engine), e.message))))
             }
             Err(e) => {
+                self.record_engine_failure(input.engine, input.model.unwrap_or(""), &e);
                 // Never just an apology: say why in plain words and what is visible right now.
                 let why = if ran_out { "se agotó el tiempo sin que el modelo concluyera".to_owned() } else { e.message };
                 let msg = super::fallback_say(&why, &self.assistant.events(), crate::collector::now_ms());
@@ -1076,6 +1077,7 @@ impl Aether {
             }
             match outcome {
                 NativeOutcome::Done(result) => {
+                    if let Err(e) = &result { self.record_engine_failure(native.id, &native.model, e); }
                     return Some(result.map(|reply| {
                         if prior_committed.is_empty() { reply }
                         else if reply.is_empty() { prior_committed.join("\n\n") }
