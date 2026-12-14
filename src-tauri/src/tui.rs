@@ -3656,8 +3656,8 @@ fn render_board_chat(frame: &mut Frame, state: &State, hud: Option<&HudModel>, c
 
 /// Shared board renderer; the isolated target reserves a single line outside it for its readiness marker.
 fn render_board_chat_in(frame: &mut Frame, area: Rect, state: &State, hud: Option<&HudModel>, content: Option<&Content>, picker: &Picker, panel: Option<&Panel>) {
-    // The obsidian canvas (S26) under everything: a cell nobody styles keeps this text colour and this background.
-    frame.render_widget(Block::new().style(Style::new().fg(theme::TEXT).bg(theme::CANVAS)), area);
+    // One base coat for both layouts: the rail's universe::NIGHT is theme::CANVAS.
+    paint_canvas(frame, area);
     match screen_for(area, state) {
         Screen::TooSmall(area) => {
             frame.render_widget(Paragraph::new("terminal demasiado pequeño").style(Style::new().fg(theme::AMBER)).wrap(Wrap { trim: true }), area);
@@ -3680,8 +3680,6 @@ fn render_board_chat_in(frame: &mut Frame, area: Rect, state: &State, hud: Optio
             let window = content.window_open();
             let bar = bar_for(state, window, picker.in_models());
             if layout::is_rail(&p) {
-                // One sheet of night, the chat's (S8): no panel has a colour of its own.
-                frame.render_widget(Block::new().style(Style::new().bg(universe::NIGHT)), area);
                 match panel.filter(|panel| panel.live_test.is_open()) {
                     // A live run opened (S13): the whole screen over the input box is the run.
                     Some(live) => {
@@ -3816,12 +3814,10 @@ fn render_rail(frame: &mut Frame, p: &layout::Panels, state: &State, content: &C
     if !alone {
         render_constellation(frame.buffer_mut(), p, lit);
     }
-    if !p.radar.is_empty() {
-        render_radar(frame, p.radar, content, theme::Halo::Idle, false);
-    }
+    let used = if p.radar.is_empty() { 0 } else {
+        render_radar(frame, p.radar, content, theme::Halo::Idle, false)
+    };
     // Standing on a session of the rail shows what one needs to know of it, under the rows (S9).
-    let view = radar_view(content, usize::from(list.width), usize::from(list.height), true);
-    let used = view.header_rows + view.list.height.saturating_sub(view.scroll).min(view.room);
     let mut top = list.y + u16::try_from(used).unwrap_or(u16::MAX).saturating_add(1);
     // The live run in course, a row under the agents (S13), when there is room for it.
     if let Some(progress) = panel.and_then(|panel| panel.live_test.progress()) {
@@ -4006,8 +4002,7 @@ fn render_right(frame: &mut Frame, area: Rect, quota: &Quota, content: &Content,
     let orbit = universe::orbit::lines(universe::ornaments(), &moons, content.phase, steps);
     let home = orbit_box(area);
     frame.render_widget(Paragraph::new(orbit), home);
-    for (rect, id) in orbit_hit_map(area, &content.tree, content.selected, &content.travel, content.phase) {
-        let Some(tree::TreeLine::Session { row, .. }) = content.tree.iter().find(|line| line.id() == id) else { continue };
+    for (rect, row) in orbit_positions(area, &content.tree, &moons, content.phase) {
         let (symbol, color) = roster::rail_state(row);
         frame.render_widget(Paragraph::new(symbol).style(Style::new().fg(color).add_modifier(Modifier::BOLD)), rect);
     }
@@ -4090,21 +4085,25 @@ fn selected_project(content: &Content) -> Option<String> {
     }
 }
 
-/// Screen-cell targets for the orbit's actual satellite positions in the right column `area` (`orbit_box`). The
-/// returned IDs follow `roster::travellers`, the same root-session order used to build `moons`; a caller can map a hit
-/// back to the existing radar selection path.
+/// Only mouse input needs owned IDs. Drawing reuses the moons it just painted and the rows they came from.
 pub(super) fn orbit_hit_map(area: Rect, tree: &[tree::TreeLine], selected: Option<usize>, travel: &universe::orbit::Travel, frame: Option<u64>) -> Vec<(Rect, String)> {
     let moons = roster::moons(tree, selected, travel);
+    orbit_positions(area, tree, &moons, frame).map(|(hit, row)| (hit, row.id.clone())).collect()
+}
+
+/// The same visible cell for a satellite's state mark and its click target, in `roster::moons` order.
+fn orbit_positions<'a>(
+    area: Rect,
+    tree: &'a [tree::TreeLine],
+    moons: &'a [universe::orbit::Moon],
+    frame: Option<u64>,
+) -> impl Iterator<Item = (Rect, &'a radar::RadarRow)> {
     let home = orbit_box(area);
-    roster::travellers(tree)
-        .into_iter()
-        .zip(moons)
-        .filter_map(|((id, _), moon)| {
-            let (x, y) = moon.leg.position(frame);
-            let hit = Rect::new(home.x.saturating_add(u16::try_from(x).ok()?), home.y.saturating_add(u16::try_from(y / 2).ok()?), 1, 1);
-            (hit.x < home.right() && hit.y < area.bottom().min(home.y.saturating_add(universe::orbit::ROWS))).then_some((hit, id))
-        })
-        .collect()
+    roster::orbit_families(tree).zip(moons).filter_map(move |((row, _), moon)| {
+        let (x, y) = moon.leg.position(frame);
+        let hit = Rect::new(home.x.saturating_add(u16::try_from(x).ok()?), home.y.saturating_add(u16::try_from(y / 2).ok()?), 1, 1);
+        (hit.x < home.right() && hit.y < area.bottom().min(home.y.saturating_add(universe::orbit::ROWS))).then_some((hit, row))
+    })
 }
 
 #[cfg(test)]
@@ -4515,12 +4514,25 @@ fn no_terminal() -> String {
     format!("Selecciona una terminal alojada en Radar para abrirla ({}).", if interface::rail() { "Enter" } else { "o" })
 }
 
+/// Only the two base colours change. Keep symbols and modifiers intact, including on embedded boards.
+fn paint_canvas(frame: &mut Frame, area: Rect) {
+    let buf = frame.buffer_mut();
+    if area == buf.area {
+        for cell in &mut buf.content {
+            cell.fg = theme::TEXT;
+            cell.bg = theme::CANVAS;
+        }
+    } else {
+        buf.set_style(area, Style::new().fg(theme::TEXT).bg(theme::CANVAS));
+    }
+}
+
 /// The screen with a hosted terminal attached (terminal-manager S9): the HUD, the view (`Attached::render`: tabs, panes,
 /// status bar) where the radar and the detail were, AETHER beside it, and the input bar, which says the keys go to the
 /// terminal while it has the focus. The command preview and the modals float over it as on the board.
 fn render_attached(frame: &mut Frame, state: &State, hud: Option<&HudModel>, board: &Board, picker: &Picker, panel: Option<&Panel>, view: &mut terminal_view::Attached) {
     let area = frame.area();
-    frame.render_widget(Block::new().style(Style::new().fg(theme::TEXT).bg(theme::CANVAS)), area);
+    paint_canvas(frame, area);
     // No room for the layout: the view is not drawn, so its terminal is not resized either (it fits once there is room).
     let Some(l) = layout::attached(area, input_rows(state, area, Some(view.zoom)), view.zoom) else {
         frame.render_widget(Paragraph::new(terminal_view::TOO_SMALL).style(Style::new().fg(theme::AMBER)).wrap(Wrap { trim: true }), area);
@@ -4654,6 +4666,10 @@ fn screen_of(area: Rect, state: &State, attached: Option<bool>) -> Screen {
 /// the layout gives them (`layout::room`), the quota panel as tall as its full layout when that fits its cap. Called
 /// right before each frame, so the frame and the clicks on it use the same sizes.
 fn sync_fit(state: &mut State, area: Rect, content: Option<&Content>, quota: Option<&Quota>) {
+    // The rail never reads Fit. A resize or interface switch back to classic measures it here again.
+    if interface::rail() && layout::rail_fits(area) {
+        return;
+    }
     let Some(room) = layout::room(area, input_rows(state, area, None)) else { return };
     let radar = content.map_or(1, |content| {
         let list = if content.tree.is_empty() { 1 } else { roster::roster(&content.tree, content.selected, usize::from(room.radar_width)).height };
@@ -4759,10 +4775,12 @@ fn radar_count(content: &Content) -> Option<String> {
 /// quietly: «sin lectura» with no board behind it, «sin sesiones activas» when the board lists none (S5).
 /// The radar in `area`: in its box (`bordered`), or, for the rail (bandeja-riel-orbita S8), its rows alone inside where
 /// the box would be, the filter on the row over them and «más» on the row under them, both at the right.
-fn render_radar(frame: &mut Frame, area: Rect, content: &Content, halo: theme::Halo, bordered: bool) {
+/// Return the visible height so the rail can place the peek without laying the same list out again.
+fn render_radar(frame: &mut Frame, area: Rect, content: &Content, halo: theme::Halo, bordered: bool) -> usize {
     let mut block = theme::panel("Radar", halo);
     let inner = block.inner(area);
     let view = radar_view(content, usize::from(inner.width), usize::from(inner.height), !bordered);
+    let used = view.header_rows + view.list.height.saturating_sub(view.scroll).min(view.room);
     let quiet = Style::new().fg(theme::MUTED);
     if let Some(count) = radar_count(content) {
         block = block.title_bottom(Line::from(Span::styled(format!(" {count} "), quiet)));
@@ -4807,14 +4825,14 @@ fn render_radar(frame: &mut Frame, area: Rect, content: &Content, halo: theme::H
         for (y, part) in (top..inner.y + inner.height).zip(parts) {
             buf.set_line(inner.x + 1, y, &Line::styled(part, quiet), inner.width.saturating_sub(1));
         }
-        return;
+        return used;
     }
-    for mark in &view.list.marks {
+    for mark in view.list.marks {
         let (Some(row), Ok(x)) = (mark.y.checked_sub(view.scroll).filter(|row| *row < view.room), u16::try_from(mark.x)) else { continue };
         if x >= inner.width {
             continue;
         }
-        buf.set_line(inner.x + x, top + row as u16, &Line::from(mark.spans.clone()), inner.width - x);
+        buf.set_line(inner.x + x, top + row as u16, &Line::from(mark.spans), inner.width - x);
         // A working session's dot turns with the animations' frame (`motion.rs`): one cell, its style kept.
         if let (true, Some(phase)) = (mark.turning, content.phase) {
             if let Some(cell) = (x + 2 < inner.width).then(|| buf.cell_mut((inner.x + x + 2, top + row as u16))).flatten() {
@@ -4822,6 +4840,7 @@ fn render_radar(frame: &mut Frame, area: Rect, content: &Content, halo: theme::H
             }
         }
     }
+    used
 }
 
 /// The visible rows of one panel for `height` rows: the detail shows the facts of the selected line (the project summary;

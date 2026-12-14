@@ -603,19 +603,36 @@ fn turns(row: &RadarRow) -> bool {
     row.state == "working"
 }
 
+/// The family heads and their line ranges, without building labels, columns or child lists for animation.
+/// As in `projects`, a header or section breaks the family: even an orphan just after it starts a new one.
+fn animation_families(tree: &[TreeLine]) -> impl Iterator<Item = (&RadarRow, Range<usize>)> {
+    let same_family = |prev: &TreeLine, next: &TreeLine| {
+        !prev.is_header() && session(next).is_some_and(|(row, _)| row.depth > 0)
+    };
+    let mut at = 0;
+    tree.chunk_by(same_family).filter_map(move |lines| {
+        let start = at;
+        at += lines.len();
+        let (row, _) = session(&lines[0])?;
+        Some((row, start..at))
+    })
+}
+
+/// Drawing and hit testing must see the same sessions in the same order.
+pub(super) fn orbit_families(tree: &[TreeLine]) -> impl Iterator<Item = (&RadarRow, Range<usize>)> {
+    animation_families(tree).filter(|(row, _)| !row.done)
+}
+
 /// The moons of the orbit (bandeja-riel-orbita S12): one per root session of `tree` the rail lists, in its order, with
 /// what its agent does, its brand's colour and whether the cursor stands on it or on one of its sub-agents. A folded
 /// project lists no session, so its sessions have no moon either. How far round each one is comes from `travel`.
 pub(super) fn moons(tree: &[TreeLine], selected: Option<usize>, travel: &Travel) -> Vec<Moon> {
-    projects(tree, selected)
-        .iter()
-        .flat_map(|project| project.families.iter())
-        .filter(|family| !family.row.done)
-        .map(|family| Moon {
-            doing: doing(family.row),
-            colour: theme::identity_of(&family.row.agent, family.row.source.as_deref()).color,
-            selected: family.open,
-            leg: travel.leg(&family.row.id),
+    orbit_families(tree)
+        .map(|(row, lines)| Moon {
+            doing: doing(row),
+            colour: theme::identity_of(&row.agent, row.source.as_deref()).color,
+            selected: selected.is_some_and(|at| lines.contains(&at)),
+            leg: travel.leg(&row.id),
         })
         .collect()
 }
@@ -633,17 +650,12 @@ fn doing(row: &RadarRow) -> Doing {
 /// The sessions that have a moon (`moons`), in the rail's order: the id of each and whether its moon goes round. What
 /// the board notes in its `Travel` at every reading, and what keeps the loop waking for the orbit's frames.
 pub(super) fn travellers(tree: &[TreeLine]) -> Vec<(String, bool)> {
-    projects(tree, None)
-        .iter()
-        .flat_map(|project| project.families.iter())
-        .filter(|family| !family.row.done)
-        .map(|family| (family.row.id.clone(), doing(family.row) == Doing::Working))
-        .collect()
+    orbit_families(tree).map(|(row, _)| (row.id.clone(), doing(row) == Doing::Working)).collect()
 }
 
 /// Whether the list of `tree` has a row whose glyph turns: what keeps the loop waking for the animations' frames.
 pub(super) fn moving(tree: &[TreeLine]) -> bool {
-    projects(tree, None).iter().any(|project| project.families.iter().any(|family| turns(family.row)))
+    animation_families(tree).any(|(row, _)| turns(row))
 }
 
 /// The narrowest inner width that shows every column of `tree` whole, nothing cut and nothing stretched.

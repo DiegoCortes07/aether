@@ -7279,6 +7279,58 @@ fn the_rail_interface_draws_no_hud_row_and_no_box_but_the_inputs_and_says_nothin
     assert_eq!(classic, screen(&drawn(140, 44, &State::default())), "switching back draws today's screen again");
 }
 
+#[test]
+fn orbit_marks_and_clicks_agree_when_children_and_finished_sessions_are_skipped() {
+    let session = |id: &str, state, depth, done| {
+        let mut line = orbit_session(state);
+        if let tree::TreeLine::Session { row, .. } = &mut line {
+            row.id = id.to_owned();
+            row.depth = depth;
+            row.done = done;
+        }
+        line
+    };
+    let mut content = Content {
+        tree: vec![
+            session("busy", "working", 0, false),
+            session("child", "idle", 1, false),
+            session("finished", "idle", 0, true),
+            session("waiting", "waiting-answer", 0, false),
+        ],
+        selected: Some(1),
+        phase: Some(7),
+        ..Content::default()
+    };
+    content.travel.note([("busy", true), ("waiting", false)], Some(0));
+    let area = Rect::new(0, 0, 44, 50);
+    let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+    terminal.draw(|frame| render_right(frame, area, &Quota::empty(), &content, None)).unwrap();
+    let hits = orbit_hit_map(area, &content.tree, content.selected, &content.travel, content.phase);
+    assert_eq!(hits.iter().map(|(_, id)| id.as_str()).collect::<Vec<_>>(), ["busy", "waiting"]);
+    for ((rect, _), expected) in hits.iter().zip(["●", "◆"]) {
+        assert_eq!(terminal.backend().buffer()[(rect.x, rect.y)].symbol(), expected);
+    }
+}
+
+#[test]
+fn rail_skips_classic_panel_measurement_until_the_screen_needs_it_again() {
+    let mut state = State::default();
+    let previous = layout::Fit { radar: 7, quota: 4 };
+    let wide = Rect::new(0, 0, 140, 44);
+    for small in [Rect::new(0, 0, 96, 40), Rect::new(0, 0, 140, 12)] {
+        state.fit = previous;
+        interface::set(interface::Interface::Rail);
+        sync_fit(&mut state, wide, None, None);
+        assert_eq!(state.fit, previous, "the rail does not consume classic panel heights");
+        sync_fit(&mut state, small, None, None);
+        assert_eq!(state.fit.radar, 1, "the narrow or short fallback needs a fresh measurement");
+    }
+    interface::set(interface::Interface::Classic);
+    state.fit = previous;
+    sync_fit(&mut state, wide, None, None);
+    assert_eq!(state.fit.radar, 1);
+}
+
 /// Over the chat «Riel · Órbita» names the engine AETHER runs on and the mode the user turned on, nothing else: with no
 /// observer and Engram not available (what the classic bar says with a chip each), the row says only PLAN.
 #[test]

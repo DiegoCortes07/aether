@@ -486,6 +486,31 @@ fn the_orbit_has_one_moon_per_root_session_with_what_its_agent_does_and_its_bran
 }
 
 #[test]
+fn animation_keeps_the_first_session_of_a_section_even_when_its_parent_is_absent() {
+    let session = |id: &str, depth, state| TreeLine::Session {
+        row: row(id, depth, "codex", "aether", state, 0),
+        last: depth > 0,
+    };
+    let project_id = header_id(Some("aether"));
+    let kind = SectionKind::Recent;
+    let lines = [
+        session("root", 0, "running-tool"),
+        session("child", 1, "working"),
+        TreeLine::Section { id: section_id(&project_id, kind), project_id, kind, collapsed: false, sessions: 2 },
+        session("orphan", 1, "idle"),
+        session("nested", 2, "working"),
+        session("next", 0, "working"),
+    ];
+
+    assert!(!moving(&lines[..5]), "neither tools nor children turn the session glyph");
+    assert!(moving(&lines));
+    assert_eq!(travellers(&lines), [("root".into(), true), ("orphan".into(), false), ("next".into(), true)]);
+    let selected = |at| moons(&lines, Some(at), &Travel::default()).into_iter().map(|moon| moon.selected).collect::<Vec<_>>();
+    assert_eq!(selected(2), [false, false, false]);
+    assert_eq!(selected(4), [false, true, false]);
+}
+
+#[test]
 fn the_orbit_and_travel_exclude_finished_families_in_the_same_order() {
     let active = row("active", 0, "claude", "aether", "working", 0);
     let mut finished = row("finished", 0, "codex", "aether", "idle", 1);

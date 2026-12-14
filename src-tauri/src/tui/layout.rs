@@ -285,6 +285,11 @@ pub(crate) fn is_rail(p: &Panels) -> bool {
     p.hud.height == 0 && !p.aether.is_empty()
 }
 
+/// The rail has fixed panel heights independent of the classic layout's measured `Fit`.
+pub(super) fn rail_fits(area: Rect) -> bool {
+    area.width >= RAIL_FROM && area.height >= RAIL_MIN_HEIGHT
+}
+
 /// «Riel · Órbita» (bandeja-riel-orbita S8, S14) for `area`, `None` under `RAIL_FROM` columns or `RAIL_MIN_HEIGHT`
 /// rows. One sheet with no HUD row (`hud` is empty at the top, so `modal_body` starts at the top): left, the rail
 /// (`RAIL_W`); right, from `RIGHT_FROM`, a column of `RIGHT_W` (the planet and the quotas), and under that width one
@@ -302,7 +307,7 @@ pub(crate) fn is_rail(p: &Panels) -> bool {
 /// text row(s) inside the box. No two of the others overlap.
 pub(crate) fn rail(area: Rect, input_rows: u16) -> Option<Panels> {
     let Rect { x, y, width, height } = area;
-    if width < RAIL_FROM || height < RAIL_MIN_HEIGHT {
+    if !rail_fits(area) {
         return None;
     }
     let preference = columns::current();
