@@ -4,8 +4,8 @@ use crate::aether::history_window::{turn_key, Window};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::tui) struct Divider {
-    cut: bool,
-    facts: Vec<String>,
+    pub(super) cut: bool,
+    pub(super) facts: Vec<String>,
 }
 
 fn key(entry: &Entry) -> Option<u64> {
@@ -22,14 +22,19 @@ impl Log {
     pub(super) fn resume_window(&mut self) {
         let n = crate::aether::MAX_HISTORY_TURNS;
         if self.entries.len() > n {
-            self.entries.insert(self.entries.len() - n, Entry::Context(Divider { cut: true, facts: Vec::new() }));
+            let index = self.entries.len() - n;
+            self.details.entry_shift(index, true);
+            self.entries.insert(index, Entry::Context(Divider { cut: true, facts: Vec::new() }));
             self.trim();
         }
     }
 
     pub(super) fn show_window(&mut self, window: Window) -> bool {
         let previous = self.entries.iter().position(|e| matches!(e, Entry::Context(_)));
-        let old = previous.and_then(|i| self.entries.remove(i));
+        let old = previous.and_then(|i| {
+            self.details.entry_shift(i, false);
+            self.entries.remove(i)
+        });
         // The current question is sent separately. Walk back in order: a
         // repeated 'sí' must bind to its own exchange, not the first one.
         let Some(current) = self.entries.iter().rposition(|e| matches!(e, Entry::User(_))) else {
@@ -52,6 +57,7 @@ impl Log {
         if !cut && facts.is_empty() { return old.is_some(); }
         let entry = Entry::Context(Divider { cut, facts });
         let changed = previous != Some(first) || old.as_ref() != Some(&entry);
+        self.details.entry_shift(first, true);
         self.entries.insert(first, entry);
         self.trim();
         changed
@@ -86,7 +92,9 @@ mod tests {
     }
 
     fn screen(log: &Log) -> String {
-        rows(log, 80, 100).iter().map(|line| line.spans.iter()
+        // This helper inspects log content, not a 100-row terminal viewport; the new
+        // speaker bubbles can legitimately push the history divider above that viewport.
+        rows(log, 80, total_rows(log, 80)).iter().map(|line| line.spans.iter()
             .map(|span| span.content.as_ref()).collect::<String>()).collect::<Vec<_>>().join("\n")
     }
 
@@ -101,6 +109,22 @@ mod tests {
         assert!(text.contains("Fuera de contexto") && text.contains("Hechos fijados · sin datos"));
         log.clear();
         assert!(screen(&log).is_empty());
+    }
+
+    #[test]
+    fn moving_the_window_keeps_the_receipt_on_its_own_answer() {
+        use crate::aether::history_window::{turn_key, Window};
+        let mut log = Log::from_history(&turns(4));
+        assert!(log.annotate_answer(3, Some("observed-model".into()), None, Some(23)));
+        log.push(Entry::User("siguiente".into()));
+        log.show_window(Window { turns: vec![turn_key(false, "turno-03")], facts: vec![] });
+        assert_eq!(log.details.answer_meta[&4].elapsed_ms, Some(23));
+        log.show_window(Window { turns: vec![], facts: vec![] });
+        assert_eq!(log.details.answer_meta[&3].model.as_deref(), Some("observed-model"));
+        for _ in 0..super::super::MAX_ENTRIES {
+            log.push(Entry::Notice("otra".into()));
+        }
+        assert!(log.details.answer_meta.is_empty());
     }
 
     #[test]

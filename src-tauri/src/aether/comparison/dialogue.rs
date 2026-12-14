@@ -177,7 +177,9 @@ impl Aether {
         }
         let text = self.comparison_report(&ids[0], false);
         if self.focused_pair().as_ref() == Some(&ids) {
-            self.emit(crate::aether::AetherEvent::Say { text, is_final: true });
+            let weak = self.me.get().cloned().unwrap_or_default();
+            let conv = self.conversation_key();
+            Aether::emit_background_notice(&weak, &self.sink, conv.as_deref(), text);
         }
     }
 }

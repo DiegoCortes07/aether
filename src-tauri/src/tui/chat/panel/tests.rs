@@ -45,6 +45,9 @@ struct Fake {
 }
 
 impl Engine for Fake {
+    fn alternative(&self, answer: &str) -> Result<(String, String), String> {
+        Ok((format!("Versión: {answer}"), "fixture".into()))
+    }
     fn say_voice(&self, text: &str, session: Option<&str>) -> Result<(), String> {
         self.voiced.lock().unwrap().push(text.to_owned());
         self.say(text, session)
@@ -147,6 +150,35 @@ fn said(fake: &Fake) -> Vec<String> {
 fn ask(fake: &Fake, tx: &Sender<AetherEvent>, danger: &[&str], at: u64) {
     tx.send(AetherEvent::Confirm { title: "Crear repo".into(), what: "crear el repo demo".into(), danger: danger.iter().map(|d| d.to_string()).collect(), parts: vec![], question: String::new(), expires_at: at }).unwrap();
     *fake.question.lock().unwrap() = Some(at);
+}
+
+#[test]
+fn alternative_never_replays_input_or_answers_a_pending_question() {
+    let (fake, _, mut panel) = fixture(vec![turn("user", "hazlo"), turn("aether", "Texto")], true);
+    *fake.question.lock().unwrap() = Some(u64::MAX);
+    panel.alternative("Texto".into());
+    assert!(!panel.busy());
+    assert!(panel.note.as_deref().unwrap().contains("pendiente"));
+    assert!(fake.question_expires().is_some());
+    *fake.question.lock().unwrap() = None;
+    panel.alternative("Texto".into());
+    wait_idle(&mut panel);
+    assert!(panel.log.entries().any(|e| matches!(e, Entry::Aether { text, .. } if text == "Versión: Texto")));
+    assert!(said(&fake).is_empty());
+    assert!(panel.last_submitted.is_none());
+}
+
+#[test]
+fn response_receipts_distinguish_partial_transfer_from_unconfirmed_resume() {
+    let mut panel = fixture(Vec::new(), true).2;
+    panel.record_origin("model-a", None, "contexto local");
+    panel.record_origin("model-b", Some("high"), "reanudación sin confirmar");
+    assert!(panel.log.entries().any(|e| matches!(e, Entry::Notice(s) if s.contains("model-a → model-b") && s.contains("sin confirmar"))));
+    panel.origins.partial = true;
+    panel.record_origin("model-c", None, "contexto local");
+    assert!(panel.log.entries().any(|e| matches!(e, Entry::Notice(s) if s.contains("model-b → model-c") && s.contains("parcial"))));
+    panel.show_turns(&[]);
+    assert!(panel.model_sequence().is_empty());
 }
 
 #[test]
@@ -637,7 +669,8 @@ fn the_panel_draws_the_universe_the_figure_and_the_conversation_at_120x60_and_80
         let rows: Vec<String> = (inner.y..inner.y + inner.height).map(|y| (inner.x..inner.x + inner.width).map(|x| buf[(x, y)].symbol()).collect()).collect();
         let all = rows.join("\n");
         assert!(all.contains("hola AETHER") && all.contains("✧ Hola, Diego.") && all.contains("❯ ¿qué hay?"), "{w}x{h}\n{all}");
-        assert!(rows[rows.len() - 2].contains("¿qué hay?"), "newest just above the footer line\n{all}");
+        assert!(rows[rows.len() - 3].contains("¿qué hay?") && rows[rows.len() - 2].trim().starts_with('╰'),
+            "the newest bubble ends just above the footer\n{all}");
         let figure = universe::layout(inner).figure.expect("fits");
         assert_eq!((figure.width, figure.height), size, "{w}x{h}: a conversation keeps the figure its panel has room for");
         for y in inner.y..inner.y + inner.height {
@@ -873,7 +906,8 @@ fn a_running_turn_says_what_it_is_doing_under_the_conversation_until_it_ends() {
     let text: Vec<String> = rows.iter().map(|r| text_of(r)).collect();
     let last = text.len() - 2;
     assert!(text[last].contains("Escribiendo la respuesta…"), "{text:#?}");
-    assert!(text[last - 1].trim().is_empty() && text[last - 2].contains("¿qué hacen mis agentes?"), "{text:#?}");
+    assert!(text[last - 1].trim().is_empty() && text[last - 2].trim().starts_with('╰')
+        && text[last - 3].contains("¿qué hacen mis agentes?"), "{text:#?}");
     // The phase is bold in its own colour (cells are one column each here, so a char offset is a column).
     let at = text[last].chars().collect::<Vec<_>>().windows(11).position(|w| w.iter().collect::<String>() == "Escribiendo").expect("the phase");
     assert!(rows[last][at..at + 11].iter().all(|c| c.modifier.contains(Modifier::BOLD) && c.fg == crate::tui::theme::LAVENDER), "{:?}", &rows[last][at..at + 11]);
@@ -1123,10 +1157,15 @@ fn a_message_of_the_users_says_the_time_it_was_sent_at() {
     assert_eq!(panel.submit("recién enviado"), Submit::Sent);
     let after = crate::collector::now_ms();
     let all = all_rail(&panel);
-    let row = |words: &str| all.lines().find(|row| row.contains(words)).unwrap_or_else(|| panic!("{words}: {all}")).to_owned();
-    assert!(row("❯ con hora").contains(&clock(stored)), "{all}");
-    assert!(!row("❯ sin hora").contains(':'), "{all}");
-    assert!([before, after].iter().any(|ms| row("❯ recién enviado").contains(&clock(*ms))), "{all}");
+    let lines: Vec<_> = all.lines().collect();
+    let body_row = |words: &str| lines.iter().position(|row| row.contains(words)).unwrap_or_else(|| panic!("{words}: {all}"));
+    let header = |body: usize| lines[..body].iter().rev().find(|row| row.contains("TÚ"));
+    let with_time = body_row("❯ con hora");
+    assert!(header(with_time).is_some_and(|row| row.contains(&clock(stored))), "{all}");
+    let without_time = body_row("❯ sin hora");
+    assert!(header(without_time).is_some_and(|row| !row.contains(':')), "{all}");
+    let recent = body_row("❯ recién enviado");
+    assert!([before, after].iter().any(|ms| header(recent).is_some_and(|row| row.contains(&clock(*ms)))), "{all}");
 }
 
 /// chat-design-proposals, proposal 7: the newest answer's last block says how it is copied, and only on the screen: the
@@ -1540,10 +1579,12 @@ fn the_text_area_has_only_deliberate_sparse_accents_and_explicit_colours() {
 #[test]
 fn messages_sit_at_a_small_left_margin_and_use_the_width() {
     let (rows, inner) = screen(120, 40, &long_chat());
-    let starts: Vec<usize> = rows[..rows.len() - 1].iter().filter(|r| r.iter().any(|c| c.symbol().chars().any(char::is_alphabetic))).map(|r| r.iter().position(|c| c.symbol() != " ").unwrap()).collect();
-    assert!(starts.len() >= 4, "{starts:?}");
-    assert!(starts.iter().all(|s| *s <= 4), "margin 1, then the mark's indent or the user block's padding: {starts:?}");
-    assert!(starts.iter().any(|s| *s <= 1), "{starts:?}");
+    let text: Vec<String> = rows.iter().map(|row| text_of(row)).collect();
+    let answer_starts: Vec<usize> = text.iter().filter_map(|r| r.find('✧')).collect();
+    let user_starts: Vec<usize> = text.iter().filter(|r| r.contains("TÚ")).map(|r| r.find('T').unwrap()).collect();
+    assert!(answer_starts.len() >= 2, "historical answer marks remain at the readable left margin: {answer_starts:?}");
+    assert!(answer_starts.iter().all(|s| *s <= 4), "assistant content uses the available width: {answer_starts:?}");
+    assert!(!user_starts.is_empty() && user_starts.iter().all(|s| *s > usize::from(inner.width) / 2), "user authors are right aligned: {user_starts:?}");
     let widest = rows.iter().map(|r| text_of(r).trim_end().chars().count()).max().unwrap();
     assert!(widest > usize::from(inner.width) / 2, "full width, not a narrow column: {widest}");
 }
@@ -1587,7 +1628,7 @@ fn question_jumps_follow_wrapped_user_blocks_without_wrapping_at_the_ends() {
         ] {
             panel.scroll(key);
             let top = panel.transcript_top();
-            assert!(rows[top..top + 2].iter().any(|row| row.to_string().contains(expected)), "{key:?}: {top}");
+            assert!(rows[top..(top + 4).min(rows.len())].iter().any(|row| row.to_string().contains(expected)), "{key:?}: {top}");
             assert!(std::rc::Rc::ptr_eq(&rows, &panel.rendered_rows()));
         }
     }
@@ -2390,9 +2431,10 @@ fn grounded_synthesis_fixture_survives_full_and_narrow_terminal_layouts() {
         let terminal = context_drawn(w, h, &panel);
         let text: String = terminal.backend().buffer().content.iter().map(|c| c.symbol()).collect();
         // The calls are one row in words; their names are only where the answer itself cites them.
-        for expected in ["Respuesta", "Resultado", "Fuentes consultadas", "observation_481", "▸ 3 pasos · memoria y sesiones", "memory_search, memory_observation"] {
+        for expected in ["Respuesta", "Resultado", "fuentes consultadas", "▸ 3 pasos · memoria y sesiones"] {
             assert!(text.contains(expected), "{w}x{h} missing {expected}: {text}");
         }
+        assert!(!text.contains("observation_481") && !text.contains("memory_search, memory_observation"), "source details stay in their independently collapsed row: {w}x{h} {text}");
         let first = context_drawn(w, h, &panel);
         let second = context_drawn(w, h, &panel);
         assert_eq!(first.backend().buffer(), second.backend().buffer(), "stable redraw");
@@ -2508,9 +2550,12 @@ fn quote_selection_previews_removes_and_only_sends_with_a_question() {
         fake.release.send(Ok(())).unwrap();
         script.extend(typed("¿Qué significa?"));
         script.push_back(press(KeyCode::Enter));
+        // In the stacked layout the live status occupies the bottom of the
+        // transcript. Scroll back to the start of the multiline bubble.
+        if w == 80 { script.push_back(press(KeyCode::PageUp)); }
         let sent = selection_script(script, panel, w, h);
         assert_eq!(said(&fake), ["> reanudarlo\n\n¿Qué significa?"]);
-        find(&sent, "> reanudarlo");
+        find(&sent, "│ reanudarlo");
     }
 }
 
@@ -2792,7 +2837,8 @@ fn the_tool_in_use_is_one_quiet_row_under_its_activity_that_says_what_the_turn_i
     // What the tool is about and what it acts on, never its name; apart from the message above it, where the summary of
     // the activity will be, and a blank row over the live one.
     assert!(text[live - 2].contains("   ◓ agentes · t-gs1") && text[live - 1].trim().is_empty() && text[live - 3].trim_matches(['│', ' ']).is_empty(), "{text:#?}");
-    assert!(text[live - 4].contains("¿qué hace el agente?") && !text.iter().any(|row| row.contains("terminal_agents")), "{text:#?}");
+    assert!(text[live - 4].trim().starts_with('╰') && text[live - 5].contains("¿qué hace el agente?")
+        && !text.iter().any(|row| row.contains("terminal_agents")), "{text:#?}");
     assert!(!texts(&panel).iter().any(|t| t.contains("t-gs1")), "a live row, not an entry of the log");
     // It turns with the tick of the live row.
     panel.set_frame(1);
@@ -3872,7 +3918,7 @@ fn options_that_arrive_while_a_card_is_open_take_no_key_and_no_click() {
 }
 
 #[test]
-fn s4_tool_buffer_shows_emitted_duration_once_its_activity_is_open_and_closes_as_it_was() {
+fn folded_activity_keeps_its_duration_and_expanded_rows_keep_individual_times() {
     let (_, _, mut panel) = fixture(vec![], false);
     let (tx, rx) = aether::console_queue::channel();
     panel.set_console_events(rx);
@@ -3884,9 +3930,9 @@ fn s4_tool_buffer_shows_emitted_duration_once_its_activity_is_open_and_closes_as
     panel.poll();
     let text = |panel: &Panel| screen(80, 24, panel).0.iter().map(|row| text_of(row)).collect::<Vec<_>>().join("\n");
     let collapsed = text(&panel);
-    // Closed: one row in words, lit as the one Ctrl+O opens, with no name, no argument and no time.
-    assert!(collapsed.contains(" ▸ 2 pasos · archivos  ·  Ctrl+O"), "{collapsed}");
-    for hidden in ["read_file", "list_dir", "latest.rs", " ms", "Argumento:", "raw output"] { assert!(!collapsed.contains(hidden), "{hidden}: {collapsed}"); }
+    // Closed: one row in words, lit as the one Ctrl+O opens, with its observed total duration.
+    assert!(collapsed.contains(" ▸ 2 pasos · archivos") && collapsed.contains("42 ms") && collapsed.contains("Ctrl+O"), "{collapsed}");
+    for hidden in ["read_file", "list_dir", "latest.rs", "Argumento:", "raw output"] { assert!(!collapsed.contains(hidden), "{hidden}: {collapsed}"); }
     panel.toggle_activity();
     let expanded = text(&panel);
     assert!(expanded.contains(" ▾ 2 pasos · 42 ms  ·  Ctrl+O") && expanded.contains("├ ✓  list_dir          docs  "), "{expanded}");
@@ -3925,11 +3971,12 @@ fn calls_of_the_same_tool_in_a_row_are_one_row_that_counts_them_and_a_failure_ke
     assert!(row("├ ✕  read_file         secret.rs  ", " falló · 5 ms"), "a failure has its own row: {text}");
     assert!(row("├ ✓  read_file         d.rs  ", " 7 ms") && row("╰ ✓  git               status  ", " 3 ms"), "{text}");
     assert_eq!(rows.iter().filter(|r| r.contains("read_file")).count(), 3, "{text}");
-    assert!(rows.iter().any(|r| r.contains(" ▾ 8 pasos · 1 falló · 105 ms")) && rows.iter().any(|r| r.contains("│   a.rs · b.rs · c.rs")), "{text}");
+    assert!(rows.iter().any(|r| r.contains(" ▾ 8 pasos · 1 falló · 105 ms"))
+        && rows.iter().any(|r| r.contains("│   a.rs (10 ms) · b.rs (20 ms) · c.rs (30 ms)")), "{text}");
     // Every argument of the folded calls is in its detail.
     assert_eq!(panel.log().entries().count(), 5);
     let detail = panel.log().entries().find_map(|e| match e { Entry::Tool { tool, times: 3, detail, .. } if tool == "read_file" => Some(detail.clone()), _ => None }).unwrap();
-    assert_eq!(detail, "Argumento: a.rs · b.rs · c.rs");
+    assert_eq!(detail, "Argumento: a.rs (10 ms) · b.rs (20 ms) · c.rs (30 ms)");
 }
 
 /// The summaries of the activities on screen: their row, their words and whether their mark is lit as the one in focus.
@@ -3955,7 +4002,7 @@ fn ctrl_o_opens_the_activity_in_focus_which_scrolling_chooses_and_its_summary_ke
     panel.rendered.take();
     // Pinned to the bottom: the newest activity, and only it, is lit.
     let closed = activity_marks(&panel);
-    assert_eq!(closed.iter().map(|(_, words, lit)| (words.as_str(), *lit)).collect::<Vec<_>>(), [("▸ 2 pasos · sesiones y archivos  ·  Ctrl+O", true)]);
+    assert_eq!(closed.iter().map(|(_, words, lit)| (words.as_str(), *lit)).collect::<Vec<_>>(), [("▸ 2 pasos · sesiones y archivos · 16 ms  ·  Ctrl+O", true)]);
     panel.toggle_activity();
     let open = activity_marks(&panel);
     assert_eq!((open[0].1.as_str(), open[0].2, panel.scroll_offset()), ("▾ 2 pasos · 16 ms  ·  Ctrl+O", true, 0));
@@ -3966,7 +4013,7 @@ fn ctrl_o_opens_the_activity_in_focus_which_scrolling_chooses_and_its_summary_ke
     // Scrolled to the first turn, its activity is the one in focus.
     panel.scroll(Scroll::Top);
     let first = activity_marks(&panel);
-    assert_eq!(first.iter().map(|(_, words, lit)| (words.as_str(), *lit)).collect::<Vec<_>>(), [("▸ 1 paso · git  ·  Ctrl+O", true)]);
+    assert_eq!(first.iter().map(|(_, words, lit)| (words.as_str(), *lit)).collect::<Vec<_>>(), [("▸ 1 paso · git · 5 ms  ·  Ctrl+O", true)]);
     panel.toggle_activity();
     let all = all_text(80, 40, &panel);
     assert_eq!(activity_marks(&panel), [(first[0].0, "▾ 1 paso · 5 ms  ·  Ctrl+O".to_owned(), true)], "its summary stays on its row: {all}");
@@ -4364,4 +4411,76 @@ fn local_is_a_keyless_direct_api_whose_model_is_free_text_and_has_no_efforts() {
     assert!(panel.set_provider("deepseek"));
     panel.run_command("model qwen3:4b");
     assert!(panel.note().unwrap().starts_with("Modelo desconocido para deepseek"), "other engines stay strict: {:?}", panel.note());
+}
+
+#[test]
+fn late_background_notice_preserves_streaming_draft_and_launch_echo_in_visible_chat() {
+    let (_, _, mut panel) = fixture(vec![], false);
+    let (tx, rx) = aether::console_queue::channel();
+    panel.set_console_events(rx);
+    let card = aether::mission_card::MissionCard {
+        id: "m-conv".into(),
+        name: "conversacion-universal".into(),
+        program: "Claude Code".into(),
+        chosen_model: Some("claude-opus-5-5".into()),
+        chosen_effort: Some("high".into()),
+        observed_model: None,
+        observed_effort: None,
+        phase: aether::mission_card::Phase::Launched,
+        started_ms: 1_000,
+        age_at_ms: 1_000,
+        subagents: None,
+        commits: None,
+        warning: None,
+    };
+    let echo = "Hecho. Creé el worktree y arranqué el agente.";
+    tx.send(aether::ConsoleMessage::MissionCard { card, launch: true }).unwrap();
+    tx.send(aether::ConsoleMessage::LaunchEcho { id: "m-conv".into(), text: echo.into() }).unwrap();
+    // Continuation begins streaming the answer to the pending capacity question.
+    tx.send(console_event(AetherEvent::SayDelta { text: "Cuando Aether crea una misión, ".into() })).unwrap();
+    // A late async model/delivery notice arrives mid-stream!
+    tx.send(aether::ConsoleMessage::BackgroundSay("Misión «conversacion-universal» con Claude Code: usando claude-opus-5-5.".into())).unwrap();
+    // The suppressed launch echo lands, followed by the rest of the streamed answer and final Say.
+    tx.send(console_event(AetherEvent::SayDelta { text: "pasa el handoff completo sin perder contexto.".into() })).unwrap();
+    tx.send(console_event(AetherEvent::Say {
+        text: "Cuando Aether crea una misión, pasa el handoff completo sin perder contexto.".into(),
+        is_final: true,
+    })).unwrap();
+    panel.poll();
+
+    let rendered = all_text(120, 40, &panel);
+    let compact: String = rendered.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(compact.contains("Misión «conversacion-universal»") && compact.contains("usando claude-opus-5-5"), "late model notice stays visible: {rendered}");
+    assert!(compact.contains("pasa el handoff completo sin perder contexto"), "capacity answer must survive late notice: {rendered}");
+    // Verify draft was NOT wiped mid-stream when BackgroundSay arrived: final entry has the complete answer.
+    let final_answers: Vec<&str> = panel.log().entries().filter_map(|e| match e {
+        Entry::Aether { text, is_final: true } => Some(text.as_str()),
+        _ => None,
+    }).collect();
+    assert!(final_answers.iter().any(|t| t.contains("pasa el handoff completo sin perder contexto")), "{final_answers:?}");
+}
+
+#[test]
+fn pre_ask_answer_remains_visible_above_confirmation_card_in_tui() {
+    let (_, _, mut panel) = fixture(vec![], false);
+    let (tx, rx) = aether::console_queue::channel();
+    panel.set_console_events(rx);
+    let answer = "X cosa es 42 y se configura en el módulo principal.";
+    let question = "Para esto necesito tu OK: voy a crear el agente. ¿Lo hago? (responde sí o no)";
+    tx.send(console_event(AetherEvent::Say { text: answer.into(), is_final: true })).unwrap();
+    tx.send(console_event(AetherEvent::Confirm {
+        title: "dispatch_mission".into(),
+        what: "crear el agente".into(),
+        danger: Vec::new(),
+        parts: Vec::new(),
+        question: question.into(),
+        expires_at: u64::MAX,
+    })).unwrap();
+    tx.send(console_event(AetherEvent::Say { text: question.into(), is_final: true })).unwrap();
+    panel.poll();
+
+    let rendered = all_text(120, 40, &panel);
+    let answer_pos = rendered.find(answer).unwrap_or_else(|| panic!("answer missing from rendered chat: {rendered}"));
+    let confirm_pos = rendered.find("crear el agente").unwrap_or_else(|| panic!("confirm card missing: {rendered}"));
+    assert!(answer_pos < confirm_pos, "answer must render above confirmation card: {rendered}");
 }

@@ -90,6 +90,7 @@ impl Rig {
     fn says(&self) -> Vec<String> {
         self.events.lock().unwrap().iter().filter_map(|e| if let AetherEvent::Say { text, .. } = e { Some(text.clone()) } else { None }).collect()
     }
+    pub(super) fn events(&self) -> Vec<AetherEvent> { self.events.lock().unwrap().clone() }
     /// The scripted provider answers as the Claude Code CLI. It was the engine of the default 64 KiB budget
     /// (`USER_CHARS`) until 2026-11-27; it reads as much as every other engine now (`USER_CHARS_LARGE`).
     pub(super) fn on_the_claude_code_engine(&self) {
@@ -239,6 +240,20 @@ impl Provider for Halt {
 fn rig(replies: &[&str], settings: AutonomySettings) -> Rig {
     let seq = Arc::new(Seq { replies: Mutex::new(replies.iter().map(|s| s.to_string()).collect()), prompts: Mutex::new(vec![]) });
     rig_with(seq.clone() as Arc<dyn Provider>, seq, settings)
+}
+
+#[test]
+fn regenerate_is_one_text_only_completion_without_history_or_dispatch() {
+    let r = rig(&[r#"{"say":"Versión nueva"}"#, r#"{"say":"Hecho","calls":[{"tool":"send","args":{}}]}"#], none());
+    let history = r.aether.history().len();
+    let (text, model) = r.aether.regenerate_text("Respuesta anterior").unwrap();
+    assert_eq!((text.as_str(), model.as_str()), ("Versión nueva", "seq"));
+    assert_eq!(r.prompts().len(), 1);
+    assert!(r.prompts()[0].contains("Respuesta anterior"));
+    assert!(r.aether.regenerate_text("No ejecutar").is_err());
+    assert_eq!(r.prompts().len(), 2);
+    assert_eq!(r.aether.history().len(), history);
+    assert!(r.events.lock().unwrap().iter().all(|e| !matches!(e, AetherEvent::Tool { .. } | AetherEvent::Confirm { .. })));
 }
 
 #[test]

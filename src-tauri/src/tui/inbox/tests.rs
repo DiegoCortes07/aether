@@ -57,6 +57,26 @@ fn ids(items: &[Item]) -> Vec<&str> {
 }
 
 #[test]
+fn a_mission_link_opens_only_one_exact_pending_question_without_answering_it() {
+    let rows = [row("s1", 0, "waiting-permission"), row("s2", 0, "waiting-answer")];
+    let terminals = [hosted("a", "s1", true), hosted("b", "s2", true)];
+    let list = items(&sources(&rows, &[], &terminals, &[], &[], None));
+    let mut inbox = Inbox::default();
+    assert!(!inbox.open_question_for(&list, "missing"));
+    assert!(!inbox.is_open());
+    assert!(inbox.open_question_for(&list, "b"));
+    let entries = inbox.entries(list.clone());
+    let selected = &entries[inbox.selected(&entries).unwrap()];
+    assert_eq!(selected.item.hosted.as_deref(), Some("b"));
+    assert!(entries.iter().all(|entry| entry.done.is_none()));
+    inbox.close();
+    let mut ambiguous = list.clone();
+    ambiguous.extend(list);
+    assert!(!inbox.open_question_for(&ambiguous, "b"));
+    assert!(!inbox.is_open());
+}
+
+#[test]
 fn what_waits_is_listed_most_urgent_first_whatever_order_it_comes_in() {
     let rows = [row("a", 0, "working"), row("err", 0, "error"), row("perm", 0, "waiting-permission")];
     let events = [event("err", EventKind::Error, NOW - 12 * 60_000), permission("perm", NOW - 3 * 60_000, "npm test")];

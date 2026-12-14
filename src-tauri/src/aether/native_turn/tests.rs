@@ -225,7 +225,12 @@ fn rig_with(attached: bool, provider: Arc<dyn Provider>) -> Rig {
 }
 
 fn input<'a>(user: &'a str, extra: &'a str) -> NativeInput<'a> {
-    NativeInput { user, profile: None, delegation_only: None, engine: "claude", model: Some("claude-test"), effort: Some("low"), system: "SYSTEM", prompt: "PROMPT", images: &[], extra_catalogs: extra, save_transcript: true, meter: None, research: None, sources: Default::default() }
+    NativeInput {
+        user, profile: None, delegation_only: None, engine: "claude", model: Some("claude-test"), effort: Some("low"),
+        system: "SYSTEM", prompt: "PROMPT", images: &[], extra_catalogs: extra, save_transcript: true, meter: None,
+        research: None, sources: Default::default(), remaining_steps: Vec::new(), gate: backlog::OwnedToolGate::Normal,
+        continuing: false, max_turns: NATIVE_MAX_TURNS,
+    }
 }
 
 /// The CLI's side of the bridge, as the relay talks to it.
@@ -928,19 +933,30 @@ fn mission_and_ideas(native: bool, declared: bool) {
     let repo = crate::aether::dispatch::worktree_tests::temp_repo();
     let mission = t9_mission(&repo.repo, "menu", "revisa el .env del menú");
     let first = json!({"calls":[mission]}).to_string();
-    let ideas = r#"{"say":"Ideas: agrupa los filtros y permite fijar favoritos."}"#;
-    let replies = if native { vec![ideas] } else { vec![first.as_str(), ideas] };
+    let ideas_text = "Ideas: agrupa los filtros y permite fijar favoritos.";
+    let ideas = json!({"say": ideas_text}).to_string();
+    let replies = if native { vec![] } else { vec![first.as_str(), ideas.as_str()] };
     let r = two_agent_mission_rig(&repo, &replies);
     r.on_the_claude_code_engine();
     r.aether.attach();
     r.aether.set_force_envelope(!native);
+    let call_num = Arc::new(AtomicUsize::new(0));
+    let call_num_clone = call_num.clone();
     let fake = Arc::new(Fake::new(move |mcp, cancel, _| {
-        if declared {
-            mcp.call("propose_tasks", json!({"tasks":["Crear la misión", "Sugerir variantes del menú"]}));
+        let turn = call_num_clone.fetch_add(1, Ordering::SeqCst);
+        if turn == 0 {
+            if declared {
+                mcp.call("propose_tasks", json!({"tasks":["Crear la misión", "Sugerir variantes del menú"]}));
+            }
+            let (result, _) = mcp.call("dispatch_mission", mission["args"].clone());
+            assert!(result.contains("preguntó al usuario"), "{result}");
+            Err(wait_for_cancel(cancel))
+        } else {
+            let names = mcp.names();
+            assert!(names.iter().any(|n| n == "read_file"), "read-only tools must stay available on continuation: {names:?}");
+            assert!(!names.iter().any(|n| n == "dispatch_mission"), "mutating launch tools must be gated on read-only continuation: {names:?}");
+            answer(ideas_text)
         }
-        let (result, _) = mcp.call("dispatch_mission", mission["args"].clone());
-        assert!(result.contains("preguntó al usuario"), "{result}");
-        Err(wait_for_cancel(cancel))
     }));
     let runner = fake.clone();
     r.aether.set_native_runner_for(Arc::new(move |_| Some(runner.clone() as Arc<dyn NativeRunner>)));
@@ -958,9 +974,9 @@ fn mission_and_ideas(native: bool, declared: bool) {
     assert_eq!(t9_spawn_count(&r), 0);
     let before = r.aether.pending_tasks();
     let reply = r.aether.say("AUTORIZO PELIGRO").unwrap().reply;
-    assert_eq!(fake.runs.load(Ordering::SeqCst), usize::from(native));
+    assert_eq!(fake.runs.load(Ordering::SeqCst), if native { 2 } else { 0 });
     assert_eq!(t9_spawn_count(&r), 1);
-    assert!(reply.contains("Creé el worktree") && reply.ends_with("Ideas: agrupa los filtros y permite fijar favoritos."), "{reply}");
+    assert!(reply.contains("Creé el worktree") && reply.ends_with(ideas_text), "{reply}");
     assert_eq!(before, [pending]);
     assert!(r.aether.pending_tasks().is_empty() && r.aether.question_expires().is_none());
 }
@@ -980,10 +996,16 @@ fn two_agent_accounting_keeps_the_mission_omitted_by_a_native_reply() {
 
     let repo = crate::aether::dispatch::worktree_tests::temp_repo();
     let first = t9_mission(&repo.repo, "review-readme", README_SCOPE)["args"].clone();
+    let turn = Arc::new(AtomicUsize::new(0));
+    let turn_clone = turn.clone();
     let fake = Arc::new(Fake::new(move |mcp, cancel, _| {
-        let (reply, _) = mcp.call("dispatch_mission", first.clone());
-        assert!(reply.contains("preguntó al usuario"), "{reply}");
-        Err(wait_for_cancel(cancel))
+        if turn_clone.fetch_add(1, Ordering::SeqCst) == 0 {
+            let (reply, _) = mcp.call("dispatch_mission", first.clone());
+            assert!(reply.contains("preguntó al usuario"), "{reply}");
+            Err(wait_for_cancel(cancel))
+        } else {
+            answer("Listo.")
+        }
     }));
     let r = two_agent_mission_rig(&repo, &[r#"{"say":"Listo."}"#]);
     r.on_the_claude_code_engine();
@@ -1066,7 +1088,7 @@ fn every_condition_that_keeps_the_envelope_does_and_the_runner_is_never_called()
     type Case = (&'static str, Box<dyn Fn(&Rig) -> Result<String, AssistantError>>);
     let cases: Vec<Case> = vec![
         ("delegation_only", Box::new(|r| r.aether.think_with_seed(QUESTION, 1000, &[], None, &r.aether.assistant.engine_snapshot(), None, Vec::new(), Vec::new(), MAX_STEPS, false, Some(r.folder.as_path()), None))),
-        ("continuing", Box::new(|r| r.aether.think_with_seed(QUESTION, 1000, &[], None, &r.aether.assistant.engine_snapshot(), None, vec!["[1] algo ya leído\n".to_owned()], Vec::new(), MAX_STEPS, false, None, None))),
+        ("append_unverified", Box::new(|r| r.aether.think_with_seed(QUESTION, 1000, &[], None, &r.aether.assistant.engine_snapshot(), None, vec!["[1] edit_file -> done\n".to_owned()], Vec::new(), MAX_STEPS, true, None, None))),
         ("typed_research", Box::new(|r| r.aether.think_with_seed(QUESTION, 1000, &[], None, &r.aether.assistant.engine_snapshot(), None, Vec::new(), Vec::new(), MAX_STEPS, false, None, Some("busca en la web el clima de Roma")))),
     ];
     for (name, run) in cases {
@@ -1083,12 +1105,12 @@ fn a_question_the_prefetch_answers_an_unsupported_engine_and_an_unattached_engin
     let fake = unused();
     let (r, _) = branch_rig(&[ENVELOPE_SAY], true, &fake);
     let snap = r.aether.assistant.engine_snapshot();
-    assert!(r.aether.native_applies(&snap, None, false, None, false) && r.aether.native_applies(&snap, None, false, Some(QUESTION), false), "an ordinary typed question is native: `typed_research` is every typed message");
+    assert!(r.aether.native_applies(&snap, None, None, false, false) && r.aether.native_applies(&snap, None, Some(QUESTION), false, false), "an ordinary typed question is native: `typed_research` is every typed message");
     for (what, applies) in [
-        ("delegation_only", r.aether.native_applies(&snap, Some(r.folder.as_path()), false, None, false)),
-        ("continuing", r.aether.native_applies(&snap, None, true, None, false)),
-        ("typed_research", r.aether.native_applies(&snap, None, false, Some("investiga sobre Rust"), false)),
-        ("synthesis_only", r.aether.native_applies(&snap, None, false, None, true)),
+        ("delegation_only", r.aether.native_applies(&snap, Some(r.folder.as_path()), None, false, false)),
+        ("append_unverified", r.aether.native_applies(&snap, None, None, false, true)),
+        ("typed_research", r.aether.native_applies(&snap, None, Some("investiga sobre Rust"), false, false)),
+        ("synthesis_only", r.aether.native_applies(&snap, None, None, true, false)),
     ] {
         assert!(!applies, "{what}");
     }
@@ -1110,7 +1132,7 @@ fn a_question_the_prefetch_answers_an_unsupported_engine_and_an_unattached_engin
     let runner = fake.clone();
     r.aether.set_native_runner_for(Arc::new(move |_: &str| Some(runner.clone() as Arc<dyn NativeRunner>)));
     let snap = r.aether.assistant.engine_snapshot();
-    assert!(!r.aether.native_applies(&snap, None, false, None, false));
+    assert!(!r.aether.native_applies(&snap, None, None, false, false));
     assert_eq!(r.aether.say("hola").unwrap().reply, "respuesta del sobre");
     assert_eq!(fake.runs.load(Ordering::SeqCst), 0);
     // The engine is claude, but nothing gives claude a runner (as a client without the CLI).
@@ -2269,6 +2291,215 @@ fn registry_pins_native_covers_only_the_twelve_engines_with_native_tools() {
     let (r, _) = engine_rig("claude", every_id(&fake));
     for id in ["claude", "openai", "agy", "anthropic-api", "openai-api", "deepseek", "local", "openrouter", "groq", "kimi", "zai", "gemini"] { assert!(r.aether.native_covers(id), "{id}"); }
     for id in ["auto"].into_iter().chain(NOT_ENGINES) { assert!(!r.aether.native_covers(id), "{id}"); }
+}
+
+#[test]
+fn literal_mission_and_capacity_consultation_completes_across_providers() {
+    use crate::aether::tests::{t9_mission, t9_spawn_count, two_agent_mission_rig};
+
+    let request = "me gusta, genera un agente para que haga todo lo que dices, pero solo UNA CONSULTA, cuando aether crea una mision, que tanto texto le puede pasar? por que siento que es poquisimo";
+    let capacity_answer = "Aether pasa el handoff completo (y el primer mensaje acotado apunta al archivo del handoff para no truncar el contexto).";
+
+    for (engine_id, native) in [("claude", true), ("openai", true), ("agy", true), ("deepseek", true), ("claude", false)] {
+        let repo = crate::aether::dispatch::worktree_tests::temp_repo();
+        std::fs::write(repo.repo.join("limits.txt"), "FIRST_TASK_CHARS = 4000\n").unwrap();
+        let mission = t9_mission(&repo.repo, "universal", "implementa conversación universal");
+        let first_env = json!({"calls": [mission]}).to_string();
+        let read_env = json!({"calls": [{"tool": "read_file", "args": {"path": repo.repo.join("limits.txt").to_string_lossy()}}]}).to_string();
+        let answer_env = json!({"say": capacity_answer}).to_string();
+        let replies = if native { vec![] } else { vec![first_env.as_str(), read_env.as_str(), answer_env.as_str()] };
+        let r = two_agent_mission_rig(&repo, &replies);
+        r.on_the_claude_code_engine();
+        if engine_id != "claude" {
+            r.aether.assistant.set_engine(engine_id, false, 1).unwrap();
+        }
+        r.aether.attach();
+        r.aether.set_force_envelope(!native);
+
+        let limits_path = repo.repo.join("limits.txt").to_string_lossy().into_owned();
+        let turn_num = Arc::new(AtomicUsize::new(0));
+        let turn_num_clone = turn_num.clone();
+        let read_called = Arc::new(AtomicBool::new(false));
+        let read_called_clone = read_called.clone();
+        let mission_args = mission["args"].clone();
+        let fake = Arc::new(Fake::new(move |mcp, cancel, _| {
+            let n = turn_num_clone.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                let (res, _) = mcp.call("dispatch_mission", mission_args.clone());
+                assert!(res.contains("preguntó al usuario"), "{engine_id}: {res}");
+                Err(wait_for_cancel(cancel))
+            } else {
+                // On continuation, read-only tools MUST work so Aether can inspect code/docs,
+                // while mutating/launch tools MUST be blocked so the launch never repeats.
+                let (read_res, read_err) = mcp.call("read_file", json!({"path": limits_path}));
+                assert!(!read_err && read_res.contains("FIRST_TASK_CHARS"), "{engine_id}: {read_res}");
+                read_called_clone.store(true, Ordering::SeqCst);
+                let (blocked, is_err) = mcp.call("dispatch_mission", mission_args.clone());
+                assert!(is_err && blocked.contains("refused"), "{engine_id}: {blocked}");
+                answer(capacity_answer)
+            }
+        }));
+        let runner = fake.clone();
+        r.aether.set_native_runner_for(Arc::new(move |id: &str| (id == engine_id).then(|| runner.clone() as Arc<dyn NativeRunner>)));
+        r.aether.enable_launch_selection();
+
+        let first = r.aether.say(request).unwrap().reply;
+        let view = r.aether.launch_selection().unwrap_or_else(|| panic!("{engine_id}: expected launch selection, got: {first}"));
+        let _ = r.aether.choose_launch(&view.id, "claude-opus-5-5", Some("high"), Some("")).unwrap();
+        assert_eq!(t9_spawn_count(&r), 0, "{engine_id}");
+        assert!(!r.aether.pending_tasks().is_empty(), "{engine_id}: consultation must be pending");
+
+        let reply = r.aether.say("sí").unwrap().reply;
+        assert_eq!(t9_spawn_count(&r), 1, "{engine_id}: mission must launch once");
+        assert!(reply.contains("Creé el worktree") && reply.contains(capacity_answer), "{engine_id}: {reply}");
+        assert!(r.aether.pending_tasks().is_empty() && r.aether.question_expires().is_none(), "{engine_id}");
+        if native {
+            assert_eq!(fake.runs.load(Ordering::SeqCst), 2, "{engine_id}: continuation must stay native");
+            assert!(read_called.load(Ordering::SeqCst), "{engine_id}: read_file must run during native continuation");
+        }
+        let final_says: Vec<String> = r.events().into_iter().filter_map(|e| match e {
+            AetherEvent::Say { text, is_final: true } => Some(text),
+            _ => None,
+        }).collect();
+        assert!(final_says.iter().any(|s| s.contains(capacity_answer)), "{engine_id}: visible final_says missing answer: {final_says:?}");
+        r.aether.stop_all();
+    }
+}
+
+#[test]
+fn explicit_order_answer_lands_before_launch_proposal_in_native_and_envelope() {
+    use crate::aether::tests::{t9_mission, t9_spawn_count, two_agent_mission_rig};
+
+    let request = "dime x cosa, y luego crea un agente para hacer el cambio";
+    let x_answer = "X cosa es 42 y se configura en el módulo principal.";
+
+    for (native, out_of_order) in [(true, true), (true, false), (false, true), (false, false)] {
+        let repo = crate::aether::dispatch::worktree_tests::temp_repo();
+        let mission = t9_mission(&repo.repo, "cambio", "hacer el cambio");
+        let env_bad = json!({"say": "", "calls": [mission]}).to_string();
+        let env_good = json!({"say": x_answer, "calls": [mission]}).to_string();
+        let replies = if native {
+            vec![]
+        } else if out_of_order {
+            vec![env_bad.as_str(), env_good.as_str()]
+        } else {
+            vec![env_good.as_str()]
+        };
+        let r = two_agent_mission_rig(&repo, &replies);
+        r.on_the_claude_code_engine();
+        r.aether.attach();
+        r.aether.set_force_envelope(!native);
+
+        let mission_args = mission["args"].clone();
+        let fake = Arc::new(Fake::new(move |mcp, cancel, on_text| {
+            if out_of_order {
+                let (refused, is_err) = mcp.call("dispatch_mission", mission_args.clone());
+                assert!(is_err && refused.contains("responder primero"), "expected order guard refusal, got: {refused}");
+            }
+            on_text(x_answer);
+            let (asked, _) = mcp.call("dispatch_mission", mission_args.clone());
+            assert!(asked.contains("preguntó al usuario"), "{asked}");
+            Err(wait_for_cancel(cancel))
+        }));
+        let runner = fake.clone();
+        r.aether.set_native_runner_for(Arc::new(move |_| Some(runner.clone() as Arc<dyn NativeRunner>)));
+
+        let first = r.aether.say(request).unwrap().reply;
+        assert!(first.contains(x_answer) && first.contains("Para esto necesito tu OK"), "native={native} ooo={out_of_order}: {first}");
+        let answer_pos = first.find(x_answer).unwrap();
+        let confirm_pos = first.find("Para esto necesito tu OK").unwrap();
+        assert!(answer_pos < confirm_pos, "answer must appear before launch proposal: {first}");
+
+        // Verify visible event order: final Say with x_answer lands BEFORE Confirm card.
+        let events = r.events();
+        let ev_say = events.iter().position(|e| matches!(e, AetherEvent::Say { text, is_final: true } if text.contains(x_answer)));
+        let ev_confirm = events.iter().position(|e| matches!(e, AetherEvent::Confirm { .. }));
+        assert!(matches!((ev_say, ev_confirm), (Some(s), Some(c)) if s < c), "native={native} ooo={out_of_order}: say={ev_say:?} confirm={ev_confirm:?}");
+        assert_eq!(t9_spawn_count(&r), 0, "must not launch before confirmation");
+        assert!(r.aether.pending_tasks().is_empty(), "answered leading step must not remain pending");
+
+        let second = r.aether.say("sí").unwrap().reply;
+        assert!(second.contains("Creé el worktree") && !second.contains(x_answer), "must launch once without repeating answer: {second}");
+        assert_eq!(t9_spawn_count(&r), 1, "must launch exactly once");
+        if native {
+            assert_eq!(fake.runs.load(Ordering::SeqCst), 1, "no extra model run after confirming last step");
+        }
+        r.aether.stop_all();
+    }
+}
+
+#[test]
+fn native_tool_without_confirmation_continues_remaining_steps_automatically() {
+    let r = rig(true);
+    add_root(&r);
+    r.memory.set_settings(&crate::persistence::AutonomySettings { enabled: true, auto_create: true, ..Default::default() }, 3).unwrap();
+    let envelope = Envelope::new(&[]);
+    r.aether.assistant.set_claude(envelope);
+    r.aether.assistant.set_engine("claude", false, 1).unwrap();
+    let args = new_project(&r, "auto-proj");
+    let run_count = Arc::new(AtomicUsize::new(0));
+    let run_count_clone = run_count.clone();
+    let fake = Arc::new(Fake::new(move |mcp, _, _| {
+        let n = run_count_clone.fetch_add(1, Ordering::SeqCst);
+        if n == 0 {
+            let (res, err) = mcp.call("create_project", args.clone());
+            assert!(!err && res.starts_with("done: Creé el proyecto"), "{res}");
+            // Simulate a model that stops right after the tool with only a stub note.
+            answer("Listo.")
+        } else {
+            // Second run (one-shot native continuation): completes the remaining step without re-creating.
+            answer("Siguiente paso: agrega pruebas y verifica la compilación.")
+        }
+    }));
+    let runner = fake.clone();
+    r.aether.set_native_runner_for(Arc::new(move |_| Some(runner.clone() as Arc<dyn NativeRunner>)));
+
+    let reply = r.aether.say("crea el proyecto auto-proj, y luego dime qué sigue").unwrap().reply;
+    assert!(project(&r, "auto-proj").is_dir());
+    assert_eq!(run_count.load(Ordering::SeqCst), 2, "must automatically continue once after tool without confirmation");
+    assert!(reply.contains("Siguiente paso: agrega pruebas"), "{reply}");
+    assert!(r.aether.pending_tasks().is_empty());
+}
+
+#[test]
+fn expired_launch_selection_still_answers_independent_consultation_without_spawning() {
+    use crate::aether::tests::{t9_mission, t9_spawn_count, two_agent_mission_rig};
+
+    let request = "me gusta, genera un agente para que haga todo lo que dices, pero solo UNA CONSULTA, cuando aether crea una mision, que tanto texto le puede pasar? por que siento que es poquisimo";
+    let capacity_answer = "El handoff completo se pasa por archivo sin truncarlo.";
+    let repo = crate::aether::dispatch::worktree_tests::temp_repo();
+    let mission = t9_mission(&repo.repo, "universal", "implementa conversación universal");
+    let r = two_agent_mission_rig(&repo, &[]);
+    r.on_the_claude_code_engine();
+    r.aether.attach();
+
+    let mission_args = mission["args"].clone();
+    let turn_num = Arc::new(AtomicUsize::new(0));
+    let turn_num_clone = turn_num.clone();
+    let fake = Arc::new(Fake::new(move |mcp, cancel, _| {
+        if turn_num_clone.fetch_add(1, Ordering::SeqCst) == 0 {
+            let (res, _) = mcp.call("dispatch_mission", mission_args.clone());
+            assert!(res.contains("preguntó al usuario"), "{res}");
+            Err(wait_for_cancel(cancel))
+        } else {
+            answer(capacity_answer)
+        }
+    }));
+    let runner = fake.clone();
+    r.aether.set_native_runner_for(Arc::new(move |_| Some(runner.clone() as Arc<dyn NativeRunner>)));
+    r.aether.enable_launch_selection();
+
+    let _ = r.aether.say(request).unwrap();
+    assert!(r.aether.launch_selection().is_some());
+    // Expire the Pending::Selection slot before the user answers.
+    if let Some(crate::aether::Pending::Selection(s)) = r.aether.pending.lock().unwrap().as_mut() {
+        s.expires_at = 1;
+    }
+    let reply = r.aether.say("sí").unwrap().reply;
+    assert!(reply.starts_with("Pasó más de un minuto"), "{reply}");
+    assert!(reply.contains(capacity_answer), "expired Pending::Selection must still answer independent consultation: {reply}");
+    assert_eq!(t9_spawn_count(&r), 0, "expired launch must never spawn");
+    assert_eq!(fake.runs.load(Ordering::SeqCst), 2);
 }
 
 #[test]

@@ -106,6 +106,8 @@ use std::hash::{Hash, Hasher};
 
 mod panel;
 mod details;
+pub(super) mod code_view;
+mod speakers;
 mod merge;
 mod context_window;
 mod mission_card;
@@ -119,6 +121,7 @@ pub(super) mod usage_card;
 mod tests;
 
 pub(super) use panel::{Panel, Request, Submit, QUIT_WAIT};
+pub(super) use panel::InspectorMemory;
 pub(super) use selector::Pick;
 pub(super) use usage_card::UsageCard;
 use panel::{Activity, Waiting};
@@ -175,10 +178,6 @@ const SUGGESTION_MARK: &str = "↳ ";
 /// cards wrap at the panel's width, so a wide screen is used whole.
 const READ_MAX: usize = 100;
 const AETHER_MARK: &str = "✧ ";
-/// What heads the user's turn, and the cells the other rows of it hang by.
-const USER_MARK: &str = " ❯ ";
-/// Fewest cells of words beside the time of a turn; with less the time is not drawn.
-const USER_MIN: usize = 24;
 /// What the empty chat says: every session starts without the earlier conversation on screen.
 const EMPTY_HINT: &str = "sesión nueva · pulsa i y pregunta por tus agentes";
 /// The rule above a dangerous confirmation.
@@ -414,6 +413,9 @@ struct Place {
     joined: bool,
     /// How a tool call is drawn.
     fold: Fold,
+    /// Entry position for presentation-only folds and annotations.
+    index: usize,
+    user_expanded: bool,
 }
 
 /// How a tool call is drawn inside its activity. A call of an activity that is closed, and waits for nothing, has no
@@ -447,10 +449,10 @@ struct Rendering {
 }
 
 impl Rendering {
-    fn new(entry: &Entry, width: usize, place: Place) -> Self {
+    fn new(entry: &Entry, width: usize, place: Place, meta: Option<&details::AnswerMeta>) -> Self {
         let mut hits = Vec::new();
         let mut headings = Vec::new();
-        let lines = entry_lines(entry, width, place, &mut hits, &mut headings);
+        let lines = entry_lines(entry, width, place, meta, &mut hits, &mut headings);
         #[cfg(test)]
         super::perf::layout_entry_miss(entry, lines.len());
         Self { width, lines, hits, headings }
@@ -485,7 +487,7 @@ impl Laid {
     }
 
     /// `entry_lines`, laid out once for an entry, a width and a place.
-    fn lines(&mut self, entry: &Entry, width: usize, place: Place, hits: &mut Vec<selector::Hit>, view: &mut details::View<'_>) -> Vec<Line<'static>> {
+    fn lines(&mut self, entry: &Entry, width: usize, place: Place, meta: Option<&details::AnswerMeta>, hits: &mut Vec<selector::Hit>, view: &mut details::View<'_>) -> Vec<Line<'static>> {
         let (pass, key) = (self.pass, Self::key(entry));
         if let Some(slot) = self.slots.get_mut(&key).and_then(|slots| slots.iter_mut().find(|slot| slot.place == place && slot.entry == *entry)) {
             slot.seen = pass;
@@ -493,7 +495,7 @@ impl Laid {
                 if let Some(other) = slot.alternate.as_mut().filter(|other| other.width == width) {
                     std::mem::swap(&mut slot.latest, other);
                 } else {
-                    let previous = std::mem::replace(&mut slot.latest, Rendering::new(entry, width, place));
+                    let previous = std::mem::replace(&mut slot.latest, Rendering::new(entry, width, place, meta));
                     if slot.alternate.is_some() || self.renderings < LAID_MAX {
                         self.renderings += usize::from(slot.alternate.replace(previous).is_none());
                     }
@@ -524,10 +526,10 @@ impl Laid {
             if let Entry::Aether { text, is_final: false } = entry {
                 self.render_draft(entry, text, width)
             } else {
-                Rendering::new(entry, width, place)
+                Rendering::new(entry, width, place, meta)
             }
         } else {
-            Rendering::new(entry, width, place)
+            Rendering::new(entry, width, place, meta)
         };
         let lines = latest.draw(hits, view);
         self.slots.entry(key).or_default().push(Slot { entry: entry.clone(), place, latest, alternate: None, seen: pass });
@@ -788,6 +790,8 @@ impl Log {
         self.entries.retain(|e| !matches!(e, Entry::Context(_)));
         self.details.replies.truncate(self.replies().len());
         self.details.focus = None;
+        self.details.answer_meta.clear();
+        self.details.user_expanded.clear();
         self.plan_open = false;
         self.draft = None;
         true
@@ -799,6 +803,9 @@ impl Log {
         self.entries.clear();
         self.details.replies.clear();
         self.details.focus = None;
+        self.asked = None;
+        self.details.answer_meta.clear();
+        self.details.user_expanded.clear();
         self.launch_echo = None;
         self.plan_open = false;
         self.draft = None;
@@ -874,6 +881,7 @@ impl Log {
                     return;
                 }
             }
+            self.details.entry_shift(pos, false);
             self.entries.remove(pos);
         }
         self.push_clean(Entry::Paused { who: c_who, project: c_project, what: c_what });
@@ -892,6 +900,11 @@ impl Log {
 
     fn expect_launch_echo(&mut self, id: &str, text: String) {
         self.launch_echo = self.entries.iter().any(|e| matches!(e, Entry::MissionCard(c) if c.id == id)).then_some(text);
+    }
+
+    /// Late asynchronous status/delivery/background notice: inserted without dropping an active draft or stealing confirmation state.
+    pub(super) fn push_background_say(&mut self, text: &str) {
+        self.push_background(Entry::Aether { text: last::sanitize_reply(&say_text(text)), is_final: true });
     }
 
     /// A delayed watch update must not resurrect a card after /clear or a conversation switch.
@@ -936,6 +949,7 @@ impl Log {
         let mut total = self.entries.iter().map(bytes).sum::<usize>();
         while self.entries.len() > MAX_ENTRIES || total > ANSWER_BUDGET {
             if let Some(entry) = self.entries.pop_front() {
+                self.details.entry_shift(0, false);
                 total -= bytes(&entry);
                 if matches!(entry, Entry::Aether { is_final: true, .. }) {
                     self.details.replies.pop_front();
@@ -978,13 +992,21 @@ impl Log {
         if ok && self.draft.is_none() {
             if let Some(Entry::Tool { tool: last, ok: true, waiting: None, summary, detail, duration_ms: spent, times, .. }) = self.entries.back_mut() {
                 if last == tool {
-                    *times += 1;
-                    if let Some(argument) = argument {
-                        *summary = tool_ui_text(argument, 80);
-                        let joined = if detail.is_empty() { format!("{ARGUMENT}{argument}") } else { format!("{detail} · {argument}") };
-                        *detail = tool_ui_text(&joined, 240);
+                    if let Some(ms) = spent.filter(|_| *times == 1) {
+                        detail.push_str(&format!(" ({})", self::spent(ms)));
                     }
-                    *spent = match (*spent, duration_ms) { (Some(a), Some(b)) => Some(a + b), (a, b) => a.or(b) };
+                    let label = argument.map_or_else(|| format!("#{}", *times + 1), |s| tool_ui_text(s, 80));
+                    let time = duration_ms.map_or_else(String::new, |ms| format!(" ({})", self::spent(ms)));
+                    let joined = format!("{detail} · {label}{time}");
+                    // Start another group instead of silently truncating older calls.
+                    if joined.chars().count() > 2_048 {
+                        self.push_tool(tool, ok, argument, duration_ms);
+                        return;
+                    }
+                    *times += 1;
+                    *summary = label;
+                    *detail = joined;
+                    *spent = spent.zip(duration_ms).map(|(a, b)| a.saturating_add(b));
                     return;
                 }
             }
@@ -1023,6 +1045,28 @@ impl Log {
         changed
     }
 
+    /// Attach facts reported for one finished assistant entry. Missing values stay unknown.
+    pub(super) fn annotate_answer(&mut self, index: usize, model: Option<String>, effort: Option<String>, elapsed_ms: Option<u64>) -> bool {
+        if !matches!(self.entries.get(index), Some(Entry::Aether { is_final: true, .. })) { return false; }
+        let meta = details::AnswerMeta { model, effort, elapsed_ms };
+        if self.details.answer_meta.get(&index) == Some(&meta) { return false; }
+        self.details.answer_meta.insert(index, meta);
+        self.laid.borrow_mut().slots.clear();
+        self.laid.borrow_mut().kept = 0;
+        self.laid.borrow_mut().renderings = 0;
+        true
+    }
+
+    /// Toggle a long user message using its position in the currently shown log.
+    pub(super) fn toggle_user_fold(&mut self, index: usize) -> bool {
+        if !matches!(self.entries.get(index), Some(Entry::User(_))) { return false; }
+        if !self.details.user_expanded.insert(index) { self.details.user_expanded.remove(&index); }
+        self.laid.borrow_mut().slots.clear();
+        self.laid.borrow_mut().kept = 0;
+        self.laid.borrow_mut().renderings = 0;
+        true
+    }
+
     /// `toggle_activity` on the newest activity of the conversation.
     #[cfg(test)]
     pub(super) fn toggle_newest_activity(&mut self) -> bool {
@@ -1049,10 +1093,17 @@ impl Log {
             AetherEvent::Say { text, is_final } => {
                 let draft = self.drop_draft();
                 if *is_final {
+                    if self.launch_echo.as_deref() == Some(text.as_str()) {
+                        self.launch_echo = None;
+                        return draft;
+                    }
                     // The question of the card just above says the card again: the card is enough (S2).
-                    let repeats = self.asked.take().is_some_and(|asked| asked == *text);
-                    if self.launch_echo.take().as_deref() == Some(text.as_str()) { return draft; }
-                    if repeats && matches!(self.entries.back(), Some(Entry::Confirm { .. })) { return draft; }
+                    let repeats = self.asked.as_deref() == Some(text.as_str());
+                    if repeats && matches!(self.entries.back(), Some(Entry::Confirm { .. })) {
+                        self.asked = None;
+                        return draft;
+                    }
+                    self.asked = None;
                 }
                 let entry = Entry::Aether { text: text.clone(), is_final: *is_final };
                 if memory_confirmation::question(self.entries.back(), text, *is_final) {
@@ -1081,11 +1132,15 @@ impl Log {
                 let entry = Entry::Confirm { title: title.clone(), what: what.clone(), danger: danger.clone(), parts: parts.clone(), answered: None };
                 if memory_confirmation::approval(title, what, danger) {
                     self.push_bounded(entry, memory_confirmation::MAX_CHARS);
+                } else if launch_parts(parts) {
+                    // Preserve the complete bounded handoff rather than only its last 4k characters.
+                    self.push_bounded(entry, 128 * 1024);
                 } else { self.push(entry); }
             },
             AetherEvent::Cleared => {
                 self.draft = None;
                 self.asked = None;
+                self.launch_echo = None;
                 self.clear();
                 self.push(Entry::Notice("conversación borrada".into()));
             }
@@ -1136,6 +1191,7 @@ impl Log {
             && self.active_plan().is_some_and(|p| p.unstarted())
         {
             if let Some(i) = self.entries.iter().rposition(|e| matches!(e, Entry::Plan(_))) {
+                self.details.entry_shift(i, false);
                 self.entries.remove(i);
             }
             self.plan_open = false;
@@ -1342,25 +1398,6 @@ fn cells(text: &str) -> usize {
 /// `sent` as rows of the user's block: `❯` and the words beside it, the other rows hanging under the first one, and the
 /// time at the right of the first; every row padded to `inner` columns on the lighter background. No row of words
 /// reaches the column of the time, so it stands alone; where that leaves too little for them there is no time.
-fn user_lines(sent: &Sent, inner: usize) -> Vec<Line<'static>> {
-    let block = base().bg(USER_BG);
-    let (lead, room) = (cells(USER_MARK), inner.saturating_sub(cells(USER_MARK) + 1).max(1));
-    let time = sent.at.map(|(hour, minute)| format!("  {hour:02}:{minute:02}")).filter(|time| room >= USER_MIN + cells(time)).unwrap_or_default();
-    let words = sent.text.split('\n').flat_map(|logical| super::layout::wrap_editable(&Line::from(Span::styled(logical, block)), room - cells(&time)));
-    words.enumerate().map(|(n, (_, row))| {
-        let first = n == 0;
-        let mark = if first { Span::styled(USER_MARK, block.fg(theme::CYAN).add_modifier(Modifier::BOLD)) } else { Span::styled(" ".repeat(lead), block) };
-        // With the blank cell the block ends in.
-        let right = if first && !time.is_empty() { format!("{time} ") } else { String::new() };
-        let pad = inner.saturating_sub(lead + row.width() + cells(&right));
-        let mut spans = vec![margin(), mark];
-        spans.extend(row.spans);
-        spans.push(Span::styled(" ".repeat(pad), block));
-        if !right.is_empty() { spans.push(Span::styled(right, block.fg(theme::NEUTRAL))); }
-        Line::from(spans)
-    }).collect()
-}
-
 /// `lines` (the Markdown of a message) with AETHER's mark on the first row, in the place of its indent: both are
 /// `INDENT` cells. The name itself stays in the panel title alone: S25 asked that it never appear twice, so the answers
 /// carry the mark, not the word.
@@ -1767,7 +1804,7 @@ fn markdown_tracked(text: &str, inner: usize, paper: Paper, mut headings: Option
                 out.push(Line::from(spans));
             }
             if let Some(sections) = headings.as_deref_mut() {
-                sections.push(details::Heading { source: at - 1, first, body: out.len(), end: 0 });
+                sections.push(details::Heading { source: at - 1, first, body: out.len(), end: 0, source_count: None });
             }
             continue;
         }
@@ -1828,6 +1865,10 @@ fn markdown_tracked(text: &str, inner: usize, paper: Paper, mut headings: Option
 /// and its words in the neutral tone, with the button it was answered with still lit; one that expired swaps the waiting
 /// glyph for `○`. How long an open one still waits is not here but in the live row (`waiting_line`): rows that changed
 /// every second would be laid out again and would break a selection.
+fn launch_parts(parts: &[ConfirmPart]) -> bool {
+    parts.iter().any(|part| part.kind == PartKind::Prompt && part.label.starts_with("Tarea para "))
+}
+
 fn confirm_lines(title: &str, what: &str, danger: &[String], parts: &[ConfirmPart], inner: usize, card: Card, answered: Option<usize>, hits: &mut Vec<selector::Hit>) -> Vec<Line<'static>> {
     let accent = if danger.is_empty() { theme::AMBER } else { theme::RUBY };
     let over = matches!(card, Card::Closed | Card::Expired);
@@ -1873,7 +1914,9 @@ fn confirm_lines(title: &str, what: &str, danger: &[String], parts: &[ConfirmPar
         _ => None,
     };
     if let Some(pick) = pick {
-        let labels: &[&str] = if danger.is_empty() { &selector::CARD_PLAIN } else { &selector::CARD_DANGER };
+        let labels: &[&str] = if !danger.is_empty() { &selector::CARD_DANGER }
+            else if launch_parts(parts) { &selector::LAUNCH }
+            else { &selector::CARD_PLAIN };
         let drawn = selector::draw(labels, pick, room, bg);
         if pick == Pick::Open {
             // In the entry's rows: after the hazard rule, past the margin and the bar.
@@ -2236,7 +2279,12 @@ impl Run {
             1 => Some(format!("1 {TOOL_FAILED}")),
             more => Some(format!("{more} fallaron")),
         }.map(|words| (words, base().fg(if self.broke { theme::RUBY } else { theme::NEUTRAL })));
-        let extra = if self.open { self.spent.map(spent) } else { Some(self.subjects()).filter(|words| !words.is_empty()) }.map(|words| (words, quiet));
+        let mut detail = if self.open { String::new() } else { self.subjects() };
+        if let Some(ms) = self.spent {
+            if !detail.is_empty() { detail.push_str(" · "); }
+            detail.push_str(&spent(ms));
+        }
+        let extra = (!detail.is_empty()).then_some((detail, quiet));
         let parts = |extra: Option<(String, Style)>| -> Vec<(String, Style)> {
             let head = std::iter::once((count.clone(), quiet));
             if self.open { head.chain(failed.clone()).chain(extra).collect() } else { head.chain(extra).chain(failed.clone()).collect() }
@@ -2309,18 +2357,34 @@ fn extend_trail(lines: &mut [Line<'static>]) {
 
 /// The lines of one entry for `width` columns (margin included), in its `place`. An entry whose selector is open adds
 /// the cells of its buttons to `hits`, in its own rows and columns.
-fn entry_lines(entry: &Entry, width: usize, place: Place, hits: &mut Vec<selector::Hit>, headings: &mut Vec<details::Heading>) -> Vec<Line<'static>> {
+fn entry_lines(entry: &Entry, width: usize, place: Place, meta: Option<&details::AnswerMeta>, hits: &mut Vec<selector::Hit>, headings: &mut Vec<details::Heading>) -> Vec<Line<'static>> {
     let inner = width.saturating_sub(2 * MARGIN).max(1);
     let muted = Style::new().fg(MUTED).bg(NIGHT);
     let aether = base().fg(LAVENDER);
     match entry {
-        Entry::User(sent) => user_lines(sent, inner),
+        Entry::User(sent) => speakers::user_lines(sent, inner, place.user_expanded).0,
         Entry::Context(divider) => divider.lines(inner),
         Entry::Plan(plan) => plan.lines(inner).into_iter().map(|mut line| {
             line.spans.insert(0, margin());
             line
         }).collect(),
-        Entry::Aether { text, is_final: true } => headed(answer_body(text, inner, headings), aether.add_modifier(Modifier::BOLD)),
+        Entry::Aether { text, is_final: true } => {
+            let mut lines = headed(answer_body(text, inner, headings), aether.add_modifier(Modifier::BOLD));
+            if let Some(meta) = meta {
+                if meta.model.is_some() || meta.effort.is_some() {
+                    // Detail ranges refer to body rows, so the two inserted header rows
+                    // must also move the fold targets and their click locations.
+                    for heading in headings.iter_mut() {
+                        heading.first += 2;
+                        heading.body += 2;
+                        heading.end += 2;
+                    }
+                    lines.splice(0..0, [speakers::answer_header(meta.model.as_deref(), meta.effort.as_deref()), Line::default()]);
+                }
+                if let Some(elapsed) = meta.elapsed_ms { lines.push(speakers::response_time(elapsed)); }
+            }
+            lines
+        }
         Entry::Aether { text, is_final: false } if place.draft => {
             let mut lines = markdown(&provisional(text), inner, Paper::CHAT);
             mute_sources_footer(&mut lines);
@@ -2438,10 +2502,12 @@ pub(super) fn window(log: &Log, width: usize, height: usize, offset: usize) -> V
 
 /// The rows of the conversation an entry was drawn on, counted from the newest one back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Block {
+pub(super) struct Block {
+    /// The entry this block belongs to, for actions that must target what was actually drawn.
+    pub(super) index: usize,
     /// How many rows above the newest one its first row is.
-    up: usize,
-    rows: usize,
+    pub(super) up: usize,
+    pub(super) rows: usize,
 }
 
 /// What just arrived in the conversation and settles into its look (chat-design-proposals, proposal 10): one short pass
@@ -2508,6 +2574,8 @@ struct Newest {
 /// What a walk over the whole log notes besides its rows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Noted {
+    /// Visible question links as (rows above bottom, stable entry index).
+    mission_links: Vec<(usize, usize)>,
     /// Final reply bounds for quoting, excluding the separator below each reply.
     answers: Vec<Block>,
     draft_rows: usize,
@@ -2519,6 +2587,16 @@ struct Noted {
     newest: Newest,
     /// The summary of every activity, the newest first.
     activity: Vec<Shown>,
+    /// Clickable long-user-message fold labels, positioned in rows from the bottom.
+    user_folds: Vec<UserFold>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct UserFold {
+    pub(super) index: usize,
+    pub(super) up: usize,
+    pub(super) x: usize,
+    pub(super) width: usize,
 }
 
 /// Where the summary of an activity is in the drawn conversation, and which entries are its calls.
@@ -2568,13 +2646,16 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, mut noted: Option<
             card: if Some(index) == open_card { log.card } else { Card::Closed },
             draft: has_draft && index + 1 == log.entries.len(),
             fold,
+            index,
+            user_expanded: log.details.user_expanded.contains(&index),
         };
         let mut hits = Vec::new();
         // A call that waits says so on its row, unless its question is an open card below it: then the card says it.
         let carded = fold == Fold::Pending && open_card.is_some_and(|card| card > index);
         if matches!(entry, Entry::Aether { is_final: true, .. }) { reply = reply.saturating_sub(1); }
         let mut view = details::View { reply, state: &log.details, titles: Vec::new() };
-        let mut lines = if fold == Fold::Hidden || carded { Vec::new() } else { laid.lines(entry, width, place, &mut hits, &mut view) };
+        let meta = log.details.answer_meta.get(&index);
+        let mut lines = if fold == Fold::Hidden || carded { Vec::new() } else { laid.lines(entry, width, place, meta, &mut hits, &mut view) };
         let previous = index.checked_sub(1).and_then(|i| log.entries.get(i));
         // What stands above the answer and could be read as part of it: an open trail, or a step said on the way (right
         // above it, or above the activity that followed). Under a closed activity alone the answer's own mark is enough.
@@ -2603,9 +2684,11 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, mut noted: Option<
             let run = run.get_or_insert(Run { last: index, open: *expanded, steps: 0, failed: 0, spent: None, broke, topics: Vec::new() });
             // A call that still waits for the user says so on its own row: the summary is of what was done.
             if fold != Fold::Pending {
+                run.spent = if run.steps == 0 { *duration_ms } else {
+                    run.spent.zip(*duration_ms).map(|(a, b)| a.saturating_add(b))
+                };
                 run.steps += *times;
                 run.failed += u32::from(!*ok);
-                run.spent = match (run.spent, *duration_ms) { (Some(a), Some(b)) => Some(a + b), (a, b) => a.or(b) };
                 run.topics.push(topic(tool));
             }
         }
@@ -2625,9 +2708,14 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, mut noted: Option<
             // Counted from the newest row: the last of these rows is `total_rows` rows above it. (Only a card, an
             // answer's options and its suggestions have buttons, and none gets the «Respuesta» rows above.)
             let below = total_rows + lines.len();
+            if matches!(entry, Entry::MissionCard(card) if card.waiting) {
+                if let Some(row) = mission_card::question_row(&lines) {
+                    noted.mission_links.push((below - row - 1, index));
+                }
+            }
             if place.draft { noted.draft_rows = lines.len(); }
             if matches!(entry, Entry::Aether { is_final: true, .. }) {
-                noted.answers.push(Block { up: below.saturating_sub(1), rows: content_rows });
+                noted.answers.push(Block { index, up: below.saturating_sub(1), rows: content_rows });
             }
             for mut title in view.titles.into_iter().rev() {
                 title.up = below - 1 - title.up;
@@ -2635,6 +2723,19 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, mut noted: Option<
             }
             if matches!(entry, Entry::User(_)) && !lines.is_empty() {
                 noted.questions.push(below - 1);
+                if let Entry::User(sent) = entry {
+                    let expanded = log.details.user_expanded.contains(&index);
+                    let (_, hidden) = speakers::user_lines(sent, width.saturating_sub(2 * MARGIN).max(1), expanded);
+                    if hidden > 0 {
+                        let label = if expanded { "▾ Mostrar menos".to_owned() } else { format!("▸ Mostrar {hidden} líneas más") };
+                        noted.user_folds.push(UserFold {
+                            index,
+                            up: below.saturating_sub(1 + lines.len().saturating_sub(2)),
+                            x: MARGIN + width.saturating_sub(2 * MARGIN).saturating_sub(cells(&label)),
+                            width: cells(&label),
+                        });
+                    }
+                }
             }
             let owner = match entry {
                 Entry::Confirm { .. } => Owner::Card,
@@ -2642,7 +2743,7 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, mut noted: Option<
                 _ => Owner::Options,
             };
             noted.spots.extend(hits.iter().map(|hit| Spot { up: below.saturating_sub(1 + hit.row), x: hit.x, width: hit.width, button: hit.button, owner }));
-            let block = Some(Block { up: below.saturating_sub(1), rows: lines.len() });
+            let block = Some(Block { index, up: below.saturating_sub(1), rows: lines.len() });
             if Some(index) == open_card { noted.newest.card = block; }
             if Some(index) == newest_done { noted.newest.done = block; }
             if let (true, Entry::Aether { text, .. }) = (Some(index) == newest_answer, entry) {
@@ -2684,6 +2785,10 @@ fn laid_out(log: &Log, width: usize) -> (Vec<Line<'static>>, Noted) {
 pub(super) fn drawn(log: &Log, width: usize) -> (Vec<Line<'static>>, Vec<Spot>) {
     let (lines, noted) = laid_out(log, width);
     (lines, noted.spots)
+}
+
+pub(super) fn user_fold_spots(log: &Log, width: usize) -> Vec<UserFold> {
+    laid_out(log, width).1.user_folds
 }
 
 /// The last `height` rows of the log (see `window`).

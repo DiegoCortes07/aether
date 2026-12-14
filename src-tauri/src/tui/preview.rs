@@ -557,6 +557,37 @@ fn rail(scene: impl FnOnce() -> String) -> String {
     page
 }
 
+/// Drive the same wrapping and folding path as the live transcript. The preview never opens a provider.
+fn quoted_preview(view: super::inspector::View, expanded: bool) -> String {
+    let mut state = State::default();
+    state.focus = Focus::Input;
+    state.inspector = view;
+    let mut history = turns();
+    history[2].text = "> No ha pedido ningún permiso todavía.\n\nAntes de continuar:\n1. Revisa la salida.\n2. Explica los errores.\n3. No cambies los permisos.".into();
+    let (_tx, rx) = channel();
+    let mut panel = Panel::new(Arc::new(Sample), rx).seeded(&history);
+    rail(|| {
+        let draw = |panel: &Panel| scene_of(168, 52, &state, true, panel, |_| {});
+        let folded = draw(&panel);
+        if !expanded { return folded; }
+        assert!(panel.fold_user(None));
+        draw(&panel)
+    })
+}
+
+fn reader_preview() -> String {
+    let blocks = super::chat::code_view::code_blocks(chat().log());
+    let mut reader = super::chat::code_view::Viewer::with_blocks(blocks, 0).expect("sample Rust block");
+    reader.toggle_fullscreen();
+    reader.toggle_line_numbers();
+    let mut terminal = Terminal::new(TestBackend::new(96, 24)).unwrap();
+    terminal.draw(|frame| {
+        let area = frame.area();
+        reader.render(frame, area);
+    }).unwrap();
+    html(terminal.backend().buffer())
+}
+
 #[test]
 #[ignore = "design preview: writes an HTML page when AETHER_TUI_PREVIEW names a file"]
 fn write_the_preview_page() {
@@ -635,6 +666,11 @@ fn write_the_preview_page() {
         ("140×44 · Riel · pruebas en vivo: una fila del riel, el arco cian de los pasos hechos", rail(|| scene_with(140, 44, &State::default(), true, running(chat())))),
         ("140×44 · Riel · /live abierta: los pasos a la izquierda, la pantalla que se prueba de protagonista", rail(|| scene_with(140, 44, &State::default(), true, live_open(chat())))),
         ("140×44 · Riel · «Mientras no estabas»: lo que falló, quién te espera y lo que terminó", rail(|| scene_with(140, 44, &State::default(), true, away_told(chat())))),
+        ("168×52 · Riel · cita y mensaje plegado", quoted_preview(super::inspector::View::General, false)),
+        ("168×52 · Riel · mensaje desplegado (Alt+U)", quoted_preview(super::inspector::View::General, true)),
+        ("168×52 · Riel · agente (F4)", quoted_preview(super::inspector::View::Agent, false)),
+        ("168×52 · Riel · memoria (F4)", quoted_preview(super::inspector::View::Memory, false)),
+        ("96×24 · código · numeración y pantalla completa (F6, F2, F11)", reader_preview()),
     ];
     let mut page = String::from(
         "<!doctype html><meta charset=\"utf-8\"><title>AETHER TUI</title><style>body{background:#05060b;color:#99a;font:13px system-ui;margin:24px}\

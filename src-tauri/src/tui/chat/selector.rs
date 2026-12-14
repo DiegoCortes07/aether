@@ -43,6 +43,9 @@ pub(super) const MAX_BUTTONS: usize = crate::aether::protocol::MAX_OPTIONS;
 /// The answers of an ordinary confirmation card (chat-decision-selector S1a). The first two answer it as typing «sí»
 /// and «no» does; the third only gives the input the focus.
 pub(super) const CARD_PLAIN: [&str; 3] = ["Sí", "No", "Otra respuesta"];
+/// Keep the existing numeric answers (1 yes, 2 no, 3 focus). A launch can be
+/// amended in the input; focusing it does not itself answer the question.
+pub(super) const LAUNCH: [&str; 3] = ["Confirmar", "Cancelar", "Modificar"];
 /// The answers of a dangerous card: «Autorizar» sends the phrase the engine requires, as typing it would (only the
 /// user's own press of that button or the typed phrase authorizes a dangerous action, never «sí» or `y`), and «No».
 pub(super) const CARD_DANGER: [&str; 2] = ["Autorizar", "No"];

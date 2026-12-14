@@ -1,5 +1,7 @@
 # AETHER terminal: staged shared groundwork
 
+Current Riel controls, the eleven redesign requirements, terminal captures and check status: [Aether conversation redesign](aether-redesign.md).
+
 > **Nota de lectura:** Este archivo es el registro cronológico de ingeniería de la TUI (fases T5–T22). Algunas secciones tempranas (T6–T8) describen etapas intermedias cuando todavía existía la aplicación de escritorio o antes de conectar el chat de AETHER. Para el uso y la arquitectura vigentes consulta [README.md](../README.md), [docs/aether-tui-commands.md](aether-tui-commands.md) y [docs/ARCHITECTURE.md](ARCHITECTURE.md).
 
 The first sections are the shared groundwork (T5a/T5b engine, T6 observation extraction and ownership, the observer
@@ -4231,13 +4233,25 @@ recolour.
 
 ## Riel · Órbita: the right column (`odd/tasks/bandeja-riel-orbita.md` T6; S10, S14)
 
+The wide layout follows the conversation-first 18/64/18 split where the minimum rail, 28-cell orbit and 60-cell chat
+allow it. The right stack collapses to the quota line when the terminal is short, keeping the chat and quota summary
+available without squeezing the transcript. The shared dark palette uses canvas `#0B0E14`, side surfaces `#10141D`,
+selection `#1B2638`, text `#E6EDF3`, secondary text `#94A3B8`, Aether `#A78BFA`, activity `#56D4DD`, success
+`#73DACA`, warning `#F5C26B` and error `#F7768E`. Orbit pixels retain their distinct, deeper night background so the
+satellite and planet pixels stay legible; theme remapping still follows `/theme`.
+
 **The planet in its orbit (`universe::orbit`).** At the top of the column is a box 28 cells by 13 rows, in half-block
 pixels on the night. A faint ellipse (`orbit::TRACK`, centre 13,12 and half axes 12 and 11 pixels) clears the medium
 planet, which sits inside it without its sparkles. Under it is the row of the planet's ornaments, the same one the
 classic figure draws: `/planet nombre` and `/planet corazón`, both off by default, so the row is blank. Nothing in it
-moves; the agents' moons and their motion are T8's.
+moves. The centered `✦ Aether` caption names the orbit's host while preserving that configured ornament row.
 
-**The quotas (`Quota::rail_lines`).** From row 16 of the column, three cells in on each side (22 cells wide):
+**Project and activity.** The column shows the selected project name from observed radar data. Branch and working-tree
+state remain `sin datos` until the TUI has an observed source for them; the renderer does not run Git or filesystem
+queries per frame. Activity reports the observed session total, working sessions and attention count, plus a small
+symbol-and-word legend so the satellite colors are never the only state cue.
+
+**The quotas (`Quota::rail_lines`).** From row 22 of the column, three cells in on each side:
 - **Providers.** Each provider is its icon and name, with a blank row between providers.
 - **Windows.** Each window is one row: its label, a hairline bar of what is left (`━` in its colour over a faint `─`)
   and the percent. A future provider-reported reset is shown as `↻ 14:05` or `↻ 23/01 14:05` when it fits, shortening the bar.
@@ -4249,7 +4263,8 @@ moves; the agents' moons and their motion are T8's.
   the name. A provider without a reading says «sin lectura» there and draws no bar. When that does not fit beside the
   name, it goes on the row under it.
 
-**Under 139 columns (`Quota::rail_line`).** The quotas are one line over the chat, at its right: each provider is its
+**Compact fallback (`Quota::rail_line`).** Under 139 columns, or when the terminal is too short for the full side stack,
+the quotas are one line over the chat, at its right: each provider is its
 icon and what is left of each window (`58% · 22%`, the low ones in colour), or its money. Providers with no reading are
 left out of that line. The remaining space holds as many whole clocks as possible, shortest first. If the percentages
 alone do not fit, the line is cut from the left.

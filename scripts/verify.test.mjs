@@ -17,7 +17,7 @@ test('quick type-checks both crates and runs the script tests; full runs every t
   assert.equal(quick.length, 3);
   assert.equal(full.length, 3);
   // Quick runs the script tests with node; full runs them through `npm test`, as CI does.
-  assert.deepEqual(quick[2], ['node', ['--test', 'scripts/aether-profile-extension.test.cjs', 'scripts/verify.test.mjs', 'scripts/aether-compare.test.mjs', 'scripts/capture-fixtures.test.mjs', 'scripts/live-browser.test.cjs', 'scripts/npm-wrapper.test.mjs'], '.']);
+  assert.deepEqual(quick[2], ['node', ['--test', 'scripts/aether-profile-extension.test.cjs', 'scripts/verify.test.mjs', 'scripts/aether-compare.test.mjs', 'scripts/capture-fixtures.test.mjs', 'scripts/live-browser.test.cjs', 'scripts/npm-wrapper.test.mjs', 'scripts/focused-verification.test.mjs'], '.']);
   assert.deepEqual(full[2][1], ['test']);
   const build = steps('build');
   assert.deepEqual(build, [
@@ -25,6 +25,19 @@ test('quick type-checks both crates and runs the script tests; full runs every t
     ['cargo', ['build', '--manifest-path', 'crates/aether-worktrees/Cargo.toml'], '.'],
   ]);
   assert.equal(steps('other'), null);
+});
+
+test('coordinator wraps the original argv only outside a live lease', async (t) => {
+  const { coordinationCommand } = await import('./verify.mjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aether-coordinate-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const env = { AETHER_BUILD_SEMAPHORE_DIR: dir, AETHER_WORKTREES_BIN: 'tool' };
+  const args = ['verify.mjs', 'full', '--', 'literal & filter'];
+  assert.deepEqual(coordinationCommand(env, args), ['tool', 'coordinate', 'run', '--', process.execPath, ...args]);
+  const guard = acquireBuildSlot({ env });
+  try {
+    assert.equal(coordinationCommand({ ...env, AETHER_BUILD_SEMAPHORE_HELD: guard.heldEnvValue }, args), null);
+  } finally { guard.release(); }
 });
 
 test('the main crate runs from src-tauri, where cargo reads the fast linker config', () => {
