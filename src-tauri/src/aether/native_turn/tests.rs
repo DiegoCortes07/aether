@@ -1168,6 +1168,62 @@ fn a_provider_failure_after_a_dispatched_call_is_not_replayed_by_the_envelope() 
     assert_eq!(ledger_rows(&r), 0);
 }
 
+fn codex_discard_after_reads(count: usize, recovery: &str) -> (Rig, Arc<Fake>, Arc<Envelope>) {
+    use crate::assistant_codex_native::{Event, Stream};
+
+    let envelope = Envelope::new(&[recovery]);
+    let r = rig_with(true, envelope.clone());
+    r.aether.assistant.set_openai(envelope.clone());
+    r.aether.assistant.set_engine("openai", false, 1).unwrap();
+    let folder = r.folder();
+    // The answer is beyond the short notes used for a normal continuation.
+    for i in 1..=count {
+        std::fs::write(r.folder.join(format!("notes-{i}.md")), format!("{}Source {i}: local index.", "intro ".repeat(100))).unwrap();
+    }
+    let fake = Arc::new(Fake::new(move |mcp, _, on_text| {
+        for i in 1..=count {
+            let (text, error) = mcp.call("read_file", json!({"folder": folder, "path": format!("notes-{i}.md")}));
+            assert!(!error && text.contains("local index"), "{text}");
+        }
+        on_text("DISCARDED_DRAFT");
+        let mut stream = Stream::new(NATIVE_MAX_TURNS, "codex");
+        match stream.feed(br#"{"type":"item.started","item":{"type":"command_execution","id":"blocked"}}"#) {
+            Event::Fail(error) => Err(error),
+            _ => panic!("a command must still reject the native run"),
+        }
+    }));
+    r.aether.set_native_runner_for(every_id(&fake));
+    (r, fake, envelope)
+}
+
+#[test]
+fn codex_discard_answers_from_the_read_in_the_same_turn_without_replaying_it() {
+    let (r, fake, envelope) = codex_discard_after_reads(18, r#"{"say":"La memoria usa un índice local."}"#);
+    let question = "sobre lo la memoria de aether, como funciona actualmente?";
+    let reply = r.aether.say(question).unwrap().reply;
+    assert!(reply.starts_with("La memoria usa un índice local."), "{reply}");
+    assert!(reply.contains("Fuentes consultadas") && reply.contains("Lectura de archivos"), "{reply}");
+    assert_eq!(r.final_says(), [reply.clone()]);
+    assert_eq!(r.aether.history().last().unwrap().text, reply);
+    assert_eq!((fake.runs.load(Ordering::SeqCst), envelope.asked()), (1, 1));
+    assert_eq!(tool_starts(&r), 18);
+    let prompt = &envelope.prompts()[0];
+    assert!(prompt.contains(question) && prompt.contains("no calls"));
+    for i in 1..=18 { assert!(prompt.contains(&format!("Source {i}: local index."))); }
+    assert!(!prompt.contains("DISCARDED_DRAFT") && !prompt.contains(&fake.seen().token));
+}
+
+#[test]
+fn codex_discard_never_dispatches_a_call_from_the_last_ask() {
+    let (r, fake, envelope) = codex_discard_after_reads(1, r#"{"say":"NOT_AN_ANSWER","calls":[{"tool":"list_workspaces","args":{}}]}"#);
+    let reply = r.aether.say("¿Cómo funciona la memoria?").unwrap().reply;
+    assert_eq!((fake.runs.load(Ordering::SeqCst), envelope.asked()), (1, 1));
+    assert!(!r.events().iter().any(|e| matches!(e, AetherEvent::ToolStart { tool, .. } if tool == "list_workspaces")));
+    assert!(reply.contains("Lectura de archivos") && !reply.contains("NOT_AN_ANSWER"), "{reply}");
+    assert!(!reply.contains("No pude pensar ahora") && !reply.contains("Vuelve a preguntarme"), "{reply}");
+    assert_eq!(r.final_says(), [reply]);
+}
+
 #[test]
 fn a_stop_a_timeout_and_the_turn_limit_are_answers_never_a_fallback() {
     // Stop.

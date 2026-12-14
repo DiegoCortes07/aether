@@ -262,6 +262,13 @@ impl Guardrails {
     }
 }
 
+struct ToolLog {
+    /// Short notes for the normal post-tool continuation.
+    notes: Vec<String>,
+    /// Only for a read-only Codex turn. Keep the bounded evidence, not just the first 400 characters.
+    codex_reads: Option<Vec<String>>,
+}
+
 /// The tools of one turn, served over the bridge. Calls arrive on the bridge thread, one at a time.
 struct TurnTools {
     ticket: Option<super::lease::Ticket>,
@@ -304,8 +311,7 @@ struct TurnTools {
     gate: backlog::OwnedToolGate,
     /// Non-security action refusals observed during this turn, kept for `Backlog::after_ask`.
     unrun: Mutex<Vec<(String, String)>>,
-    /// Compact record of executed tool outcomes in this turn (for one-shot post-tool continuation if steps remain).
-    tool_log: Mutex<Vec<String>>,
+    tool_log: Mutex<ToolLog>,
 }
 
 impl TurnTools {
@@ -523,8 +529,15 @@ impl mcp_rpc::ToolHost for TurnTools {
                         }
                     }
                 }
-                self.tool_log.lock().unwrap_or_else(|e| e.into_inner())
-                    .push(format!("tool: {} -> {}\n", super::clean(&call.tool, 30), super::clean(&text, 400)));
+                let mut log = self.tool_log.lock().unwrap_or_else(|e| e.into_inner());
+                let tool = super::clean(&call.tool, 30);
+                log.notes.push(format!("tool: {tool} -> {}\n", super::clean(&text, 400)));
+                if !read_only {
+                    log.codex_reads = None;
+                } else if let Some(reads) = log.codex_reads.as_mut().filter(|_| !refused) {
+                    reads.push(context::tool_text(&format!("tool: {tool} -> {text}\n"), context::TOOL_RESULT_BYTES));
+                }
+                drop(log);
                 (self.with_calls_left(text, before + 1), refused)
             }
             ToolOutcome::Ask(question) => {
@@ -567,10 +580,11 @@ impl Aether {
         input: &NativeInput<'_>,
         runner: &dyn NativeRunner,
         wall_clock: Duration,
-        original: Option<&str>,
+        turn: Option<&NativeTurn<'_>>,
         binding: Option<&super::chat_session::ChatBinding>,
         allow_nudge: bool,
     ) -> NativeOutcome {
+        let original = turn.and_then(|t| t.original);
         let unavailable = |why: String| AssistantError::new(NATIVE_UNAVAILABLE, why);
         let Some(engine) = self.engine() else { return NativeOutcome::Done(Err(unavailable("No pude iniciar el turno nativo por MCP: el motor no está listo. Reinicia el chat e inténtalo de nuevo.".into()))) };
         let exe = match bridge_exe() {
@@ -612,7 +626,10 @@ impl Aether {
             order_nudged: AtomicBool::new(false),
             gate: input.gate.clone(),
             unrun: Mutex::new(Vec::new()),
-            tool_log: Mutex::new(Vec::new()),
+            tool_log: Mutex::new(ToolLog {
+                notes: Vec::new(),
+                codex_reads: (input.engine == "openai" && input.delegation_only.is_none() && input.images.is_empty()).then(Vec::new),
+            }),
         });
         let bridge_stop = Arc::new(AtomicBool::new(false));
         let bridge = match mcp_bridge::serve(&label, &token, host.clone(), bridge_stop.clone()) {
@@ -731,6 +748,26 @@ impl Aether {
         let ran_out = timed_out.load(Ordering::SeqCst) || matches!(&result, Err(e) if e.code == "timeout");
         // The envelope counts the step that asked, timed out or failed; so does a native turn that called something and did not answer.
         if host.calls.load(Ordering::SeqCst) > 0 && !stopped_by_user && matches!(&result, Err(e) if ran_out || e.code != "cancelled") { self.record_unanswered(input, started.elapsed()); }
+        // Only a rejected Codex stream can use these reads. Take them after bridge shutdown,
+        // outside the provider call, and only once confirmations and cancellation have won.
+        if !stopped_by_user && !ran_out && !sources.is_empty() && matches!(&result, Err(e) if e.code == "tool_use") {
+            let reads = host.tool_log.lock().unwrap_or_else(|e| e.into_inner()).codex_reads.take();
+            if let Some((turn, reads)) = turn.zip(reads) {
+                let answer = self.codex_read_answer(turn, reads, wall_clock.saturating_sub(started.elapsed()));
+                if self.stop.load(Ordering::SeqCst) {
+                    return NativeOutcome::Done(Ok(finish(&self.stopped(&sources, false, false, "Me detuve.", "cancelado"))));
+                }
+                let (said, omitted, shortened) = answer.unwrap_or_else(|| (
+                    "No pude completar una respuesta verificable con estas fuentes.".to_owned(), false, false,
+                ));
+                let text = protocol::final_answer(&sources.finish(&said, omitted, shortened));
+                self.clear_offered_options();
+                self.publish_tasks(Vec::new());
+                self.state("hablando");
+                self.publish_turn_say(text.clone(), true, input.save_transcript);
+                return NativeOutcome::Done(Ok(text));
+            }
+        }
         match result {
             _ if stopped_by_user => NativeOutcome::Done(Ok(finish(&self.stopped(&sources, false, false, "Me detuve.", "cancelado")))),
             // The model answered but its host never listed the tools (CLI without MCP, failed bridge startup, or invalid token):
@@ -750,7 +787,7 @@ impl Aether {
                     && !answer.text.contains('?') && !remaining.is_empty()
                     && (remaining.has_unattended_action_or_read() || !backlog::is_substantive_pre_ask_answer(&answer.text))
                 {
-                    let mut tool_results = std::mem::take(&mut *host.tool_log.lock().unwrap_or_else(|e| e.into_inner()));
+                    let mut tool_results = std::mem::take(&mut host.tool_log.lock().unwrap_or_else(|e| e.into_inner()).notes);
                     if !answer.text.trim().is_empty() {
                         tool_results.push(format!("[AETHER] Partial note before remaining steps: {}\n", super::clean(&answer.text, 300)));
                     }
@@ -821,6 +858,30 @@ impl Aether {
                 NativeOutcome::Done(Ok(finish(&sources.finish(&msg, false, false))))
             }
         }
+    }
+
+    /// A fresh, ephemeral Codex request: no bridge, native session, streamed draft or dispatch loop.
+    /// Use the frozen provider directly so a failed synthesis cannot hop to a different engine.
+    fn codex_read_answer(&self, turn: &NativeTurn<'_>, reads: Vec<String>, remaining: Duration) -> Option<(String, bool, bool)> {
+        if remaining.is_zero() || self.stop.load(Ordering::SeqCst) || (reads.is_empty() && turn.results.is_empty()) { return None; }
+        let provider = turn.engine.provider_for("openai")?;
+        let mut limits = turn.engine.limits_for("openai");
+        limits.timeout = limits.timeout.min(remaining);
+        let budget = context::Budget::for_model(limits.input_bytes, "openai", &provider.model(), 0);
+        let mut results = turn.results.to_vec();
+        results.extend(reads);
+        let (mut omitted, mut shortened) = (turn.omitted, turn.shortened);
+        let (prompt, _, _) = super::fit_prompt(
+            "", turn.history, turn.user, &mut results, &mut omitted, &mut shortened, true, turn.user_limit,
+            budget, super::ANSWER_NOW, turn.digest, turn.guests,
+        );
+        let answer = provider.run(&prompt, &self.stop, &limits).ok()?;
+        if self.stop.load(Ordering::SeqCst) || protocol::leaked_native_tools(&answer.response) { return None; }
+        let reply = protocol::parse_reply(&answer.response);
+        if !reply.calls.is_empty() || reply.say.trim().is_empty() || super::progress_note(&reply) { return None; }
+        self.note_engine(&crate::assistant::engine::EngineUse { engine: "openai", fell_back_from: None, reason: None });
+        self.thread.portable.answered("openai", &answer.model, answer.usage.as_ref(), super::portable::Route::Envelope);
+        Some((reply.say, omitted, shortened))
     }
 }
 
@@ -1008,7 +1069,7 @@ impl Aether {
                 continuing,
                 max_turns,
             };
-            let outcome = self.native_turn_with_origin(&input, native.runner.as_ref(), NATIVE_WALL_CLOCK, t.original, binding.as_ref(), allow_nudge);
+            let outcome = self.native_turn_with_origin(&input, native.runner.as_ref(), NATIVE_WALL_CLOCK, Some(&t), binding.as_ref(), allow_nudge);
             if let Some(session) = replay {
                 let recovered = session.after_replay.lock().unwrap().is_none();
                 self.show_history_window(history, if recovered { 0 } else { kept });
