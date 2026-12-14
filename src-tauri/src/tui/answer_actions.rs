@@ -26,7 +26,7 @@ impl Choice {
 
 /// The row of the actions on a screen: the last one of the conversation's block, on the column the composer under it
 /// stands on.
-pub(super) fn row(p: &Panels) -> Rect {
+pub(super) fn row(p: &layout::Panels) -> Rect {
     if !layout::is_rail(p) { return p.aether; }
     let composer = layout::input_box(p.input);
     Rect { x: composer.x + 2, width: composer.width.saturating_sub(4), ..p.aether }

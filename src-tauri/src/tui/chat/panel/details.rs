@@ -62,7 +62,7 @@ impl Panel {
 
     /// Runs `change` (when `toggle`), which opens or closes what the row `up` rows above the newest one heads, and keeps
     /// that row where it was read; `height` is how many rows it is.
-    fn keep_row(&mut self, up: usize, height: usize, toggle: bool, change: impl FnOnce(&mut Self)) {
+    pub(super) fn keep_row(&mut self, up: usize, height: usize, toggle: bool, change: impl FnOnce(&mut Self)) {
         let title_height = height;
         let row = self.rendered_rows().len() - 1 - up;
         let top = self.transcript_top();
