@@ -3776,10 +3776,6 @@ fn chat_pane(p: &layout::Panels) -> Rect {
 /// is drawn inside the rects `layout::rail` gives, which every click is tested against.
 #[allow(clippy::too_many_arguments)]
 fn render_rail(frame: &mut Frame, p: &layout::Panels, state: &State, content: &Content, panel: Option<&Panel>, quota: &Quota, label: Option<&str>, bar: &'static [shortcuts::Hint]) {
-    frame.buffer_mut().set_style(p.radar, Style::new().bg(theme::SURFACE));
-    if p.quota.height > 1 {
-        frame.buffer_mut().set_style(p.quota, Style::new().bg(theme::SURFACE));
-    }
     let list = theme::block("Radar").inner(p.radar);
     let chat_area = theme::block(RAIL_AETHER_TITLE).inner(p.aether);
     let focus = state.focus == Focus::Input && state.modal.is_none();
@@ -3957,16 +3953,27 @@ fn live_screen(screen: Screen, panel: Option<&Panel>) -> Screen {
     }
 }
 
-/// Rows from the top of the right column to its quotas: the orbit, the ornaments' row and a row of air.
-const RIGHT_QUOTAS_AT: u16 = universe::orbit::ROWS + 10;
+/// Rows from the top of the right column to its quotas: the orbit, the row of its ornaments, the two rows of what the
+/// selection says (`orbit_caption`), a row of air and the quotas' title.
+const RIGHT_QUOTAS_AT: u16 = universe::orbit::ROWS + 5;
 /// Cells the quotas keep clear on each side of the right column.
-const RIGHT_INSET: u16 = 3;
+const RIGHT_INSET: u16 = 2;
 
-/// The right column of «Riel · Órbita» (bandeja-riel-orbita S10): the planet in its orbit at the top, the row of its
-/// ornaments under it (`/planet`; blank by default) and the quotas as thin bars (`Quota::rail_lines`). On a screen
-/// without that column (`area` one row high, over the chat, S14) the quotas are one line of numbers instead. The moons
-/// of the orbit (S12) are the rail's sessions: one goes round, at the animations' frames, only while its agent works,
-/// and is still wherever that left it otherwise (`Content::travel`).
+/// Where the orbit's box is in the right column `area`: its ellipse over the middle of the column, whatever the
+/// column's width (the box is one cell wider at the right of the ellipse than at its left). What draws the orbit and
+/// what tests a click on a moon both take it from here.
+fn orbit_box(area: Rect) -> Rect {
+    let width = area.width.min(universe::orbit::COLS);
+    let spare = area.width - width;
+    Rect::new(area.x + ((spare + 1) / 2).min(spare), area.y, width, area.height.min(universe::orbit::ROWS + 1))
+}
+
+/// The right column of «Riel · Órbita» (bandeja-riel-orbita S10): the planet in its orbit at the top, centred
+/// (`orbit_box`), the row of its ornaments under it (`/planet`; blank by default), what the selection says
+/// (`orbit_caption`) and the quotas as thin bars (`Quota::rail_lines`). On a screen without that column (`area` one
+/// row high, over the chat, S14) the quotas are one line of numbers instead. The moons of the orbit (S12) are the
+/// rail's sessions: one goes round, at the animations' frames, only while its agent works, and is still wherever that
+/// left it otherwise (`Content::travel`).
 fn render_right(frame: &mut Frame, area: Rect, quota: &Quota, content: &Content, panel: Option<&Panel>) {
     let live = panel.and_then(|p| p.live_test.progress());
     if area.is_empty() {
@@ -3979,70 +3986,22 @@ fn render_right(frame: &mut Frame, area: Rect, quota: &Quota, content: &Content,
     let moons = roster::moons(&content.tree, content.selected, &content.travel);
     let steps = live.map(|progress| (progress.done, progress.total));
     let orbit = universe::orbit::lines(universe::ornaments(), &moons, content.phase, steps);
-    let rows = u16::try_from(orbit.len()).unwrap_or(u16::MAX).min(area.height);
-    frame.render_widget(Paragraph::new(orbit), Rect::new(area.x, area.y, area.width.min(universe::orbit::COLS), rows));
-    if rows >= universe::orbit::ROWS && area.width >= universe::orbit::COLS {
-        let core = Rect::new(area.x + universe::orbit::COLS / 2 - 5, area.y + universe::orbit::ROWS / 2, 10, 1);
-        let label = Style::new().fg(theme::LAVENDER).bg(theme::SURFACE).add_modifier(Modifier::BOLD);
-        frame.render_widget(Paragraph::new(" ✦ Aether ").style(label), core);
-    }
+    let home = orbit_box(area);
+    frame.render_widget(Paragraph::new(orbit), home);
     for (rect, id) in orbit_hit_map(area, &content.tree, content.selected, &content.travel, content.phase) {
         let Some(tree::TreeLine::Session { row, .. }) = content.tree.iter().find(|line| line.id() == id) else { continue };
         let (symbol, color) = roster::rail_state(row);
         frame.render_widget(Paragraph::new(symbol).style(Style::new().fg(color).add_modifier(Modifier::BOLD)), rect);
     }
-    if area.height > rows {
-        let badge = Line::from(Span::styled("ÓRBITA", Style::new().fg(theme::LAVENDER).add_modifier(Modifier::BOLD)));
-        frame.render_widget(Paragraph::new(badge).alignment(Alignment::Center), Rect::new(area.x, area.y + rows, area.width, 1));
-    }
-    if area.height > RIGHT_QUOTAS_AT.saturating_sub(1) {
-        let project = selected_project(content).unwrap_or_else(|| "sin proyecto seleccionado".to_owned());
-        let project_top = area.y + rows + 2;
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled("PROYECTO", Style::new().fg(theme::MUTED).add_modifier(Modifier::BOLD)))),
-            Rect::new(area.x + 1, project_top, area.width.saturating_sub(2), 1),
-        );
-        frame.render_widget(Paragraph::new(project).style(Style::new().fg(theme::TEXT)), Rect::new(area.x + 1, project_top + 1, area.width.saturating_sub(2), 1));
-        let mission = panel.and_then(|p| p.mission_for_host(content.selected_host.as_deref()?));
-        let git = match mission.and_then(|m| m.branch.as_deref()) {
-            Some(branch) => {
-                let status = match mission.and_then(|m| m.clean) {
-                    Some(true) => "limpia",
-                    Some(false) => "cambios",
-                    None => "sin datos",
-                };
-                let available = usize::from(area.width).saturating_sub(status.len() + 5);
-                format!("{} · {status}", commands::clip(branch, available))
-            }
-            None => "rama/cambios: sin datos".to_owned(),
-        };
-        frame.render_widget(Paragraph::new(git).style(Style::new().fg(theme::MUTED)), Rect::new(area.x + 1, project_top + 2, area.width.saturating_sub(2), 1));
-        let activity_top = project_top + 3;
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled("ACTIVIDAD", Style::new().fg(theme::MUTED).add_modifier(Modifier::BOLD)))),
-            Rect::new(area.x + 1, activity_top, area.width.saturating_sub(2), 1),
-        );
-        frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled(
-                    if content.observed { format!("{}/{} activas", content.stats.working, content.stats.sessions) } else { "sin lectura".to_owned() },
-                    Style::new().fg(theme::TEXT),
-                ),
-                if content.observed { Span::styled(format!(" · {} atención", content.stats.alerts), Style::new().fg(theme::AMBER)) } else { Span::raw("") },
-            ])),
-            Rect::new(area.x + 1, activity_top + 1, area.width.saturating_sub(2), 1),
-        );
-        let legend = Line::from(vec![
-            Span::styled("●", Style::new().fg(theme::CYAN)), Span::styled(" activa ", Style::new().fg(theme::MUTED)),
-            Span::styled("◆", Style::new().fg(theme::AMBER)), Span::styled(" atención ", Style::new().fg(theme::MUTED)),
-            Span::styled("×", Style::new().fg(theme::RUBY)), Span::styled(" error", Style::new().fg(theme::MUTED)),
-        ]);
-        frame.render_widget(Paragraph::new(legend), Rect::new(area.x + 1, activity_top + 2, area.width.saturating_sub(2), 1));
+    let caption = orbit_caption(content, panel, usize::from(area.width.saturating_sub(2 * RIGHT_INSET)));
+    let caption_rows = area.y + home.height..(area.y + RIGHT_QUOTAS_AT.saturating_sub(2)).min(area.bottom());
+    for (y, line) in caption_rows.zip(caption) {
+        frame.render_widget(Paragraph::new(line).alignment(Alignment::Center), Rect::new(area.x, y, area.width, 1));
     }
     if area.height > RIGHT_QUOTAS_AT {
         let width = area.width.saturating_sub(2 * RIGHT_INSET);
         frame.render_widget(Paragraph::new("CUOTAS").style(Style::new().fg(theme::MUTED).add_modifier(Modifier::BOLD)),
-            Rect::new(area.x + 1, area.y + RIGHT_QUOTAS_AT - 1, area.width.saturating_sub(2), 1));
+            Rect::new(area.x + RIGHT_INSET, area.y + RIGHT_QUOTAS_AT - 1, width, 1));
         let lines = quota.rail_lines(usize::from(width));
         let quota_rows = u16::try_from(lines.len()).unwrap_or(u16::MAX);
         frame.render_widget(Paragraph::new(lines), Rect::new(area.x + RIGHT_INSET, area.y + RIGHT_QUOTAS_AT, width, area.height - RIGHT_QUOTAS_AT));
@@ -4059,6 +4018,52 @@ fn render_right(frame: &mut Frame, area: Rect, quota: &Quota, content: &Content,
     }
 }
 
+/// What the right column says under the planet, at most `width` cells a row: only what was observed, and never a
+/// word for what is missing. First the project the selection is in, with the branch of the mission linked to it and
+/// whether that branch is clean when the mission says so. Then how many agents work and how many need the user, each
+/// with the mark its row of the rail wears, so the marks need no legend. With nothing selected and nobody at work it is
+/// empty: the rail already counts the agents and says when there is none.
+fn orbit_caption(content: &Content, panel: Option<&Panel>, width: usize) -> Vec<Line<'static>> {
+    let quiet = Style::new().fg(theme::MUTED);
+    let mut lines = Vec::new();
+    if let Some(project) = selected_project(content) {
+        let name = commands::clip(&project, width);
+        let mission = panel.and_then(|p| p.mission_for_host(content.selected_host.as_deref()?));
+        let mut spans = Vec::new();
+        if let Some(branch) = mission.and_then(|m| m.branch.as_deref()) {
+            let state = match mission.and_then(|m| m.clean) {
+                Some(true) => " · limpia",
+                Some(false) => " · cambios",
+                None => "",
+            };
+            // The branch only where the name leaves it a readable stretch.
+            let room = width.saturating_sub(Line::from(name.as_str()).width() + 3 + Line::from(state).width());
+            if room >= 8 {
+                spans.push(Span::styled(format!(" · {}{state}", commands::clip(branch, room)), quiet));
+            }
+        }
+        spans.insert(0, Span::styled(name, Style::new().fg(theme::TEXT).add_modifier(Modifier::BOLD)));
+        lines.push(Line::from(spans));
+    }
+    if content.observed {
+        let mut spans = Vec::new();
+        for (count, mark, colour, one, many) in [(content.stats.working, "●", theme::CYAN, "activa", "activas"), (content.stats.alerts, "◆", theme::AMBER, "atención", "atención")] {
+            if count == 0 {
+                continue;
+            }
+            if !spans.is_empty() {
+                spans.push(Span::raw("   "));
+            }
+            spans.push(Span::styled(format!("{mark} "), Style::new().fg(colour)));
+            spans.push(Span::styled(format!("{count} {}", if count == 1 { one } else { many }), quiet));
+        }
+        if !spans.is_empty() {
+            lines.push(Line::from(spans));
+        }
+    }
+    lines
+}
+
 fn selected_project(content: &Content) -> Option<String> {
     match content.selected.and_then(|at| content.tree.get(at))? {
         tree::TreeLine::Header { name, .. } => Some(name.clone()),
@@ -4067,52 +4072,95 @@ fn selected_project(content: &Content) -> Option<String> {
     }
 }
 
-/// Screen-cell targets for the orbit's actual satellite positions. The returned IDs follow `roster::travellers`, the
-/// same root-session order used to build `moons`; a caller can map a hit back to the existing radar selection path.
+/// Screen-cell targets for the orbit's actual satellite positions in the right column `area` (`orbit_box`). The
+/// returned IDs follow `roster::travellers`, the same root-session order used to build `moons`; a caller can map a hit
+/// back to the existing radar selection path.
 pub(super) fn orbit_hit_map(area: Rect, tree: &[tree::TreeLine], selected: Option<usize>, travel: &universe::orbit::Travel, frame: Option<u64>) -> Vec<(Rect, String)> {
     let moons = roster::moons(tree, selected, travel);
+    let home = orbit_box(area);
     roster::travellers(tree)
         .into_iter()
         .zip(moons)
         .filter_map(|((id, _), moon)| {
             let (x, y) = moon.leg.position(frame);
-            let hit = Rect::new(area.x.saturating_add(u16::try_from(x).ok()?), area.y.saturating_add(u16::try_from(y / 2).ok()?), 1, 1);
-            (hit.x < area.x.saturating_add(area.width.min(universe::orbit::COLS)) && hit.y < area.bottom().min(area.y.saturating_add(universe::orbit::ROWS))).then_some((hit, id))
+            let hit = Rect::new(home.x.saturating_add(u16::try_from(x).ok()?), home.y.saturating_add(u16::try_from(y / 2).ok()?), 1, 1);
+            (hit.x < home.right() && hit.y < area.bottom().min(home.y.saturating_add(universe::orbit::ROWS))).then_some((hit, id))
         })
         .collect()
 }
 
 #[cfg(test)]
-#[test]
-fn orbit_hit_map_uses_each_observed_root_sessions_satellite_position() {
-    let tree = vec![tree::TreeLine::Session {
+fn orbit_session(state: &'static str) -> tree::TreeLine {
+    tree::TreeLine::Session {
         row: radar::RadarRow {
             id: "session-1".into(), depth: 0, agent: "codex".into(), source: None,
-            project: Some("C:/work/agent-radar".into()), model: None, state: "working", word: "trabajando",
+            project: Some("C:/work/agent-radar".into()), model: None, state, word: "trabajando",
             age_ms: 0, open_tools: 0, role: None, unread: false, alias: None, done: false, tool: None, nick: None,
         },
         last: true,
-    }];
-    let travel = universe::orbit::Travel::default();
-    let area = Rect::new(40, 5, universe::orbit::COLS, universe::orbit::ROWS);
-    let hits = orbit_hit_map(area, &tree, Some(0), &travel, None);
-    assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].1, "session-1");
-    let (x, y) = travel.leg("session-1").position(None);
-    assert_eq!(hits[0].0, Rect::new(area.x + x as u16, area.y + (y / 2) as u16, 1, 1));
+    }
 }
 
 #[cfg(test)]
 #[test]
-fn the_orbit_column_labels_real_sections_and_marks_unavailable_git_state() {
-    let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(32, 50)).unwrap();
-    terminal.draw(|frame| render_right(frame, Rect::new(0, 0, 32, 50), &Quota::empty(), &Content::default(), None)).unwrap();
-    let visible = terminal.backend().buffer().content.iter().map(|cell| cell.symbol()).collect::<String>();
-    let center = (0..universe::orbit::COLS).map(|x| terminal.backend().buffer()[(x, universe::orbit::ROWS / 2)].symbol()).collect::<String>();
-    assert!(center.contains("✦ Aether"), "{center}");
-    for label in ["ÓRBITA", "PROYECTO", "sin proyecto seleccionado", "rama/cambios: sin datos", "ACTIVIDAD", "sin lectura", "●", "◆", "×"] {
-        assert!(visible.contains(label), "missing {label}: {visible}");
+fn orbit_hit_map_uses_each_observed_root_sessions_satellite_position() {
+    let tree = vec![orbit_session("working")];
+    let travel = universe::orbit::Travel::default();
+    let (x, y) = travel.leg("session-1").position(None);
+    // In a column as wide as the orbit the box starts at the column's first cell; in a wider one it is centred, and
+    // the moon is hit where it is drawn.
+    for (width, left) in [(universe::orbit::COLS, 0), (44, 8)] {
+        let area = Rect::new(40, 5, width, universe::orbit::ROWS);
+        let hits = orbit_hit_map(area, &tree, Some(0), &travel, None);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].1, "session-1");
+        assert_eq!(hits[0].0, Rect::new(area.x + left + x as u16, area.y + (y / 2) as u16, 1, 1), "{width} columns");
     }
+}
+
+/// The right column as text, one string a row, and the first and last lit cell of the orbit's rows.
+#[cfg(test)]
+fn right_column(width: u16, content: &Content) -> (Vec<String>, u16, u16) {
+    let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(width, 50)).unwrap();
+    terminal.draw(|frame| render_right(frame, Rect::new(0, 0, width, 50), &Quota::empty(), content, None)).unwrap();
+    let buffer = terminal.backend().buffer();
+    let rows = (0..50).map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect::<String>()).collect();
+    let lit = |x: &u16| (0..universe::orbit::ROWS).any(|y| buffer[(*x, y)].symbol() != " ");
+    ((rows), (0..width).find(lit).unwrap(), (0..width).rev().find(lit).unwrap())
+}
+
+#[cfg(test)]
+#[test]
+fn the_orbit_is_centred_in_its_column_whatever_the_columns_width() {
+    for width in [28, 29, 32, 37, 44, 45] {
+        let (_, first, last) = right_column(width, &Content::default());
+        let (left, right) = (first, width - 1 - last);
+        assert!(left.abs_diff(right) <= 1, "{width} columns: {left} free cells at the left of the orbit, {right} at its right");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn the_orbit_column_says_only_what_was_observed_and_never_a_placeholder() {
+    // Nothing selected and nobody at work: the planet and the quotas, and not a word about what is missing.
+    let (rows, ..) = right_column(44, &Content { observed: true, ..Content::default() });
+    let visible = rows.join("\n");
+    for gone in ["ÓRBITA", "PROYECTO", "ACTIVIDAD", "sin proyecto", "sin datos", "activa", "atención", "Aether"] {
+        assert!(!visible.contains(gone), "{gone} is on screen:\n{visible}");
+    }
+    assert_eq!(rows[usize::from(RIGHT_QUOTAS_AT) - 1].trim(), "CUOTAS");
+    assert!(rows[usize::from(universe::orbit::ROWS)..usize::from(RIGHT_QUOTAS_AT) - 1].iter().all(|row| row.trim().is_empty()), "{visible}");
+    // A session selected, at work, and another that waits: its project, and the counts with the marks of the rail.
+    let content = Content { tree: vec![orbit_session("working")], selected: Some(0), observed: true, stats: hud::Stats { sessions: 2, working: 1, alerts: 1, unread: 0 }, ..Content::default() };
+    let (rows, ..) = right_column(44, &content);
+    let caption = usize::from(universe::orbit::ROWS) + 1;
+    assert_eq!(rows[caption].trim(), "agent-radar");
+    assert_eq!(rows[caption + 1].trim(), "● 1 activa   ◆ 1 atención");
+    let centred = |row: &str| (row.len() - row.trim_start().len()).abs_diff(row.len() - row.trim_end().len());
+    assert!(centred(&rows[caption].replace(|c: char| !c.is_ascii(), "x")) <= 1, "{:?}", rows[caption]);
+    // Nobody needs the user: that count is left out, not said as a zero.
+    let calm = Content { stats: hud::Stats { sessions: 2, working: 2, alerts: 0, unread: 0 }, ..content };
+    assert_eq!(right_column(44, &calm).0[caption + 1].trim(), "● 2 activas");
 }
 
 /// The pixel letters of the wordmark, three pixels wide and five tall (`#` lit).
@@ -4735,8 +4783,11 @@ fn render_radar(frame: &mut Frame, area: Rect, content: &Content, halo: theme::H
     let top = inner.y + u16::try_from(view.header_rows).unwrap_or(u16::MAX);
     if content.tree.is_empty() {
         let empty = if content.filter.is_some() { NO_MATCH } else if content.observed { NO_SESSIONS } else { SIN_LECTURA };
-        if top < inner.y + inner.height {
-            buf.set_line(inner.x + 1, top, &Line::styled(empty, quiet), inner.width.saturating_sub(1));
+        // Whole on one row where it fits; in a narrower panel each of its parts on a row of its own, never cut.
+        let room = usize::from(inner.width.saturating_sub(1));
+        let parts: Vec<&str> = if Line::from(empty).width() <= room { vec![empty] } else { empty.split(" · ").collect() };
+        for (y, part) in (top..inner.y + inner.height).zip(parts) {
+            buf.set_line(inner.x + 1, y, &Line::styled(part, quiet), inner.width.saturating_sub(1));
         }
         return;
     }
