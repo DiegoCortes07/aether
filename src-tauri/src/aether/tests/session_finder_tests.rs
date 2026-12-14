@@ -228,6 +228,21 @@ fn the_rules_stay_within_their_byte_budget() {
     assert!(RULES.len() <= RULES_BYTES_BUDGET, "RULES is {} bytes, {} over its budget of {RULES_BYTES_BUDGET}: the u6 prompt test has about 130 bytes of room under 64 KiB, so shorten some existing sentence before adding one", RULES.len(), RULES.len() - RULES_BYTES_BUDGET);
 }
 
+// handoffs-con-contexto D11: what the orchestrator is told a handoff is for. The budget above leaves no room, so the
+// next trim would take these sentences first if nothing held them.
+#[test]
+fn the_rules_say_what_a_handoff_is_for() {
+    for sentence in [
+        "Its handoff says what is wanted, why and what helps (the project, where things live, decisions), never how.",
+        "Add constraints, format, plan or acceptance only if the user explicitly asked.",
+        "Name another agent only in related_agents, only if its work overlaps this task.",
+        "A suggestion, example or assumption is never a requirement.",
+        r#""related_agents":[{"agent":"id or slug","relation":"the overlap, not just the same project"}]"#,
+    ] {
+        assert!(RULES.contains(sentence), "missing from RULES: {sentence}");
+    }
+}
+
 #[test]
 fn the_plain_session_list_example_comes_first_and_the_native_schema_still_lists_every_filter() {
     let at = |needle: &str| RULES.find(needle).unwrap_or_else(|| panic!("RULES lacks {needle}"));

@@ -1139,6 +1139,7 @@ fn conflict_handoff_brief(branch: &str, base: &str, resolve_branch: &str, files:
         format: "Commit de resolución de merge limpio en esta rama aislada y resumen de cómo se resolvió cada archivo más el comando de verificación ejecutado y su salida real.".into(),
         plan: "1) Revisar los marcadores de conflicto en los archivos listados y el contexto de ambas ramas. 2) Resolver cada conflicto y comprobar que no quedan marcadores (`git diff --check`). 3) Completar `git add` y `git commit` del merge. 4) Ejecutar la verificación configurada en `.aether/project.json` (o las pruebas del proyecto).".into(),
         acceptance: "Cero marcadores de conflicto, `git status` limpio, sin `MERGE_HEAD`, commit de merge en esta rama y verificación en verde.".into(),
+        ..Default::default()
     }
 }
 
@@ -1158,6 +1159,20 @@ pub(in crate::aether) mod tests {
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
+
+    // handoffs-con-contexto S3: the handoff of a conflict resolution is AETHER's own. What binds is in its constraints
+    // and its acceptance; its procedure is no user's, so it reads as ideas, and nothing says where the mission works
+    // or quotes a request.
+    #[test]
+    fn conflict_resolution_handoff_keeps_its_conditions_and_reads_its_procedure_as_ideas() {
+        use crate::aether::edit::handoff::{FRAME, PLAN_IDEAS, PROTECTIONS};
+        let brief = conflict_handoff_brief("feat/a", "main", "aether/resolver-a-1a2b3c", &["src/lib.rs".to_owned()]);
+        let md = Handoff::build_unrecorded(brief, Path::new("."), None).unwrap().markdown().to_owned();
+        assert!(md.starts_with(&format!("# AETHER handoff\n\n{FRAME}\n\n## objective\n\nResolver los conflictos reales de merge")), "{md}");
+        assert!(md.contains(&format!("preserva la intención de ambos lados.\n\n{PROTECTIONS}\n\n## format\n\n")), "{md}");
+        assert!(md.contains(&format!("\n\n## plan\n\n{PLAN_IDEAS}\n\n1) Revisar los marcadores de conflicto")), "{md}");
+        assert!(md.contains("\n\n## acceptance\n\nCero marcadores de conflicto") && !md.contains("## project") && !md.contains("## related_agents") && !md.contains("## user_request"), "{md}");
+    }
 
     struct Script {
         replies: Mutex<VecDeque<String>>,

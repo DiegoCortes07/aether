@@ -233,7 +233,7 @@ Guías técnicas:
 - [Proveedores](docs/aether-providers.md), [API Anthropic](docs/aether-anthropic-api.md), [API OpenAI](docs/aether-openai-api.md), [motor local](docs/aether-local-engine.md) y [OpenRouter](docs/aether-openrouter.md).
 - [Autonomía acotada](docs/aether-autonomy.md), [MCP](docs/aether-mcp.md), [PRs y CI de GitHub](docs/aether-github-ci.md), [investigación web](docs/aether-web-research.md) y [pruebas `/live`](docs/aether-live-test.md).
 - [Visibilidad de agentes](docs/aether-agent-visibility.md) y [archivos modificados y editor de líneas](docs/aether-changes.md) (`c` o `/changes`).
-- [Despacho y pipelines](docs/aether-dispatch.md), [worktrees](docs/aether-worktrees.md) e [historial](docs/history-cli.md).
+- [Despacho y pipelines](docs/aether-dispatch.md), [encargos a los agentes](docs/aether-handoffs.md), [worktrees](docs/aether-worktrees.md) e [historial](docs/history-cli.md).
 - [Arquitectura](docs/ARCHITECTURE.md), [host de terminal](docs/terminal-host.md) y [cobertura de observación](docs/adapters.md).
 - [Rutas de agentes](docs/aether-agent-routing-decisions.md), [perfiles de Gentle Shell](docs/aether-gentle-shell-profiles.md) y [comparación con y sin Aether](docs/aether-compare.md).
 

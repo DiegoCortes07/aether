@@ -167,6 +167,9 @@ fn comparison_launch_asks_once_for_two_models_and_records_the_same_assignment() 
     let handoff = |i: usize| std::fs::read_to_string(store.path_for(&saved[i].id).unwrap()).unwrap();
     assert_eq!(handoff(0), handoff(1));
     assert!(handoff(0).contains("El menú abre con Enter"));
+    // handoffs-con-contexto S1: both are told where the work starts from, and nothing that tells one from the other.
+    assert!(handoff(0).contains("## project\n\n- Repositorio: proj (`") && handoff(0).contains("`).\n- Tu rama parte de `main` en el commit `"), "{}", handoff(0));
+    for brief in &saved { assert!(!handoff(0).contains(&brief.branch) && !handoff(0).contains(&brief.worktree), "{}", handoff(0)); }
     for brief in &saved {
         assert_eq!(git(std::path::Path::new(&brief.worktree), &["rev-parse", "HEAD"]), git(&r.t.repo, &["rev-parse", "HEAD"]));
         std::fs::write(std::path::Path::new(&brief.worktree).join("README.md"), format!("# {}\n", brief.id)).unwrap();
@@ -4264,6 +4267,10 @@ fn an_explicit_model_wins_over_the_fallback_the_catalog_would_recommend() {
     assert!(r.host.launches.lock().unwrap().iter().any(|l| l.contains("claude-opus-5-5")), "{:?}", r.host.launches.lock().unwrap());
     r.aether.stop_all();
 }
+
+// The other agents a handoff mentions (handoffs-con-contexto S1, S2), with this file's rig.
+#[path = "related_tests.rs"]
+mod related_tests;
 
 #[test]
 fn consecutive_tools_without_and_with_confirmation_complete_in_order() {

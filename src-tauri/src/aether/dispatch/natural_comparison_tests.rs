@@ -102,3 +102,21 @@ fn comparison_natural_invalid_revision_revokes_old_approval() {
     assert!(r.host.spawned.lock().unwrap().is_empty());
     assert!(r.memory.mission_comparisons().is_empty());
 }
+
+// handoffs-con-contexto D10: the screenshot AETHER needs from a visual comparison is a condition of the mission, so it
+// sits with the constraints, where the handoff's frame says the conditions are. The brief has no format of its own.
+#[test]
+fn comparison_visual_handoff_asks_for_the_capture_as_a_constraint() {
+    let r = rig_with_project_root(true);
+    let store = HandoffStore::new(r.t.root.join("runtime"));
+    *r.aether.handoff_store.lock().unwrap() = Some(store.clone());
+    r.aether.say(REQUEST).unwrap();
+    r.aether.say("dale").unwrap();
+    let pair = r.memory.mission_comparisons().remove(0);
+    for id in &pair.ids {
+        let handoff = std::fs::read_to_string(store.path_for(id).unwrap()).unwrap();
+        let constraints = handoff.split_once("## constraints\n\n").expect("the constraints section").1.split_once("\n\n## ").unwrap().0;
+        assert!(constraints.contains("<mission-id>.preview.png"), "{handoff}");
+        assert!(!handoff.contains("## format\n"), "{handoff}");
+    }
+}

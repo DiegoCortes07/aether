@@ -9,6 +9,7 @@ pub(crate) mod effective;
 pub(crate) mod global;
 pub(crate) mod integrate;
 pub(crate) mod models;
+mod related;
 pub(crate) mod router;
 pub(crate) mod tools;
 pub(crate) mod watch;

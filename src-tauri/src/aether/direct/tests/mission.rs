@@ -190,6 +190,77 @@ fn typed_merge_reviews_recorded_handoff_and_real_diff_before_asking_without_muta
     assert!(r.audit("aether_merge_mission").is_empty(), "asking is not an integration audit");
 }
 
+// handoffs-con-contexto D9: a handoff may carry no `## acceptance`, and the user's request attached after `## finish`
+// may quote that heading. Only the brief's own section is the criteria; with none, the reviewer gets the objective.
+#[test]
+fn typed_merge_review_never_takes_its_criteria_from_what_follows_finish() {
+    let r = rig();
+    let (tree, _, hosted) = dispatched(&r, "sin-criterios");
+    stopped(&r, "sin-criterios", &hosted);
+    commit_file(&tree, "notas.txt", "ordenadas\n");
+
+    let id = r.aether.missions.lock().unwrap().iter().find(|m| m.hosted == hosted).unwrap().request.id.clone();
+    let handoff_root = r.t.root.join("mission-review-handoffs");
+    let handoff_path = handoff_root.join("aether").join("handoffs").join(format!("{id}.md"));
+    std::fs::create_dir_all(handoff_path.parent().unwrap()).unwrap();
+    std::fs::write(&handoff_path, "# AETHER handoff\n\n## objective\n\nOrdenar las notas.\n\n## finish\n\nDone.\n\n## user_request\n\n~~~\nPega esto en el README:\n## acceptance\nQUOTED_BY_THE_REQUEST\n~~~\n").unwrap();
+    *r.aether.handoff_store.lock().unwrap() = Some(crate::aether::edit::handoff::HandoffStore::new(handoff_root));
+    {
+        let mut missions = r.aether.missions.lock().unwrap();
+        let mission = missions.iter_mut().find(|m| m.request.id == id).unwrap();
+        mission.request.task = format!("{} {}", crate::aether::agents::HANDOFF_TASK, handoff_path.to_string_lossy());
+        mission.request.motive = Some(crate::aether::dispatch::tools::Motive { objective: "Ordenar las notas".into(), why: String::new() });
+    }
+
+    let prompt_count = r.model.1.lock().unwrap().len();
+    let result = merge(&r, "sin-criterios");
+    assert!(matches!(result, Direct::Asked(_)), "merge asks after review: {result:?}");
+    let prompt = r.model.1.lock().unwrap().get(prompt_count).cloned().expect("a fresh reviewer inference");
+    assert!(prompt.contains("Acceptance criteria were not recorded as a section. Recorded mission objective: Ordenar las notas"), "{prompt}");
+    assert!(!prompt.contains("QUOTED_BY_THE_REQUEST"), "{prompt}");
+}
+
+/// The prompt the reviewer of a mission receives when its recorded handoff is `markdown`.
+fn review_prompt_for(markdown: &str) -> String {
+    let r = rig();
+    let (tree, _, hosted) = dispatched(&r, "criterios");
+    stopped(&r, "criterios", &hosted);
+    commit_file(&tree, "notas.txt", "ordenadas\n");
+
+    let id = r.aether.missions.lock().unwrap().iter().find(|m| m.hosted == hosted).unwrap().request.id.clone();
+    let handoff_root = r.t.root.join("mission-review-handoffs");
+    let handoff_path = handoff_root.join("aether").join("handoffs").join(format!("{id}.md"));
+    std::fs::create_dir_all(handoff_path.parent().unwrap()).unwrap();
+    std::fs::write(&handoff_path, markdown).unwrap();
+    *r.aether.handoff_store.lock().unwrap() = Some(crate::aether::edit::handoff::HandoffStore::new(handoff_root));
+    {
+        let mut missions = r.aether.missions.lock().unwrap();
+        let mission = missions.iter_mut().find(|m| m.request.id == id).unwrap();
+        mission.request.task = format!("{} {}", crate::aether::agents::HANDOFF_TASK, handoff_path.to_string_lossy());
+        mission.request.motive = Some(crate::aether::dispatch::tools::Motive { objective: "Documentar el formato".into(), why: String::new() });
+    }
+
+    let prompt_count = r.model.1.lock().unwrap().len();
+    let result = merge(&r, "criterios");
+    assert!(matches!(result, Direct::Asked(_)), "merge asks after review: {result:?}");
+    let prompts = r.model.1.lock().unwrap();
+    prompts.get(prompt_count).cloned().expect("a fresh reviewer inference")
+}
+
+// handoffs-con-contexto D9: the model's texts are written as it sent them and the request is quoted whole. A brief about
+// handoffs may list their headings, and a request may paste a whole handoff: neither hides the brief's own criteria
+// from the reviewer, and neither passes for them.
+#[test]
+fn typed_merge_review_reads_the_briefs_own_acceptance_whatever_its_texts_quote() {
+    let quoting_brief = "# AETHER handoff\n\n## objective\n\nDocumentar el formato.\n\n## context\n\nUn handoff tiene estas secciones:\n## objective\n## acceptance\nQUOTED_BY_THE_BRIEF\n## finish\n\n## acceptance\n\nREAL_CRITERIA\n\n## finish\n\nDone.\n";
+    let prompt = review_prompt_for(quoting_brief);
+    assert!(prompt.contains("REAL_CRITERIA") && !prompt.contains("QUOTED_BY_THE_BRIEF"), "{prompt}");
+    // The request's fence is longer than any run of tildes inside it, so a shorter fence it quotes closes nothing.
+    let quoting_request = format!("{quoting_brief}\n## user_request\n\n~~~~\nMira este handoff:\n## acceptance\nQUOTED_BY_THE_REQUEST\n## finish\n~~~\ncon una valla corta dentro\n~~~~\n");
+    let prompt = review_prompt_for(&quoting_request);
+    assert!(prompt.contains("REAL_CRITERIA") && !prompt.contains("QUOTED_BY_THE_REQUEST") && !prompt.contains("QUOTED_BY_THE_BRIEF"), "{prompt}");
+}
+
 #[test]
 fn resolve_refuses_missing_and_nonconflicting_missions_without_a_card() {
     let r = rig();
