@@ -77,6 +77,33 @@ fn native_session_follows_conversation_provider_and_undo() {
 }
 
 #[test]
+fn universal_history_roundtrip_across_three_adapters_and_two_claude_models() {
+    let (r, saved) = saved_chat();
+    let a = &r.aether;
+    a.say("Decisión: conservar los cinco borradores").unwrap();
+    a.assistant.set_engine("openai", false, 2).unwrap();
+    a.say("segunda: sólo búsqueda local").unwrap();
+    a.assistant.set_engine("agy", false, 3).unwrap();
+    a.say("cuarta: sin conexión. Pendiente: probar.").unwrap();
+    a.assistant.set_engine("claude", false, 4).unwrap();
+    a.say("Corrección: conservar sólo cuatro").unwrap();
+    a.assistant.set_claude(Arc::new(Quiet));
+    a.say("Usa el otro modelo").unwrap();
+    a.assistant.set_claude(Envelope::new(&[]));
+    a.say("Vuelve al primero").unwrap();
+    let calls = saved.0.lock().unwrap();
+    assert_eq!(calls.len(), 6);
+    let first = uuid::Uuid::from_u128(1).to_string();
+    assert_eq!(calls[3].0.as_deref(), Some(first.as_str()));
+    let history = |i: usize| calls[i].1.split_once("<history>").unwrap().1.split_once("</history>").unwrap().0;
+    assert!(history(3).contains("segunda:") && history(3).contains("cuarta:"));
+    assert!(!history(3).contains("cinco borradores"));
+    assert!(calls[4].0.is_none());
+    assert_eq!(calls[5].0.as_deref(), Some(first.as_str()));
+    assert!(history(5).contains("otro modelo") && !history(5).contains("cuarta:"));
+}
+
+#[test]
 fn native_session_failed_resume_never_replays_and_rebuilds_next_turn() {
     let (r, saved) = saved_chat();
     r.aether.say("idea original").unwrap();
