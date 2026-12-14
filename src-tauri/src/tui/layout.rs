@@ -7,6 +7,8 @@
 
 use ratatui::{layout::Rect, style::Style, text::{Line, Span}};
 
+pub(crate) mod columns;
+
 #[cfg(test)]
 mod tests;
 
@@ -231,33 +233,36 @@ pub(crate) fn layout_with(area: Rect, chat: bool, input_rows: u16, fit: Fit) -> 
 
 /// From this width «Riel · Órbita» draws its own layout; under it, the classic narrow one (S14).
 pub(crate) const RAIL_FROM: u16 = 100;
-/// The rail's width, inside its margins (S8).
+/// Minimum rail width before the wide conversation-first split can grow it.
 pub(crate) const RAIL_W: u16 = 24;
-/// The right column's width (S8).
+/// Minimum orbit width; the sprite and its satellite markers use 28 columns.
 pub(crate) const RIGHT_W: u16 = 28;
+const RAIL_SHARE: u16 = 18;
+const CHAT_SHARE: u16 = 64;
+const RIGHT_SHARE: u16 = 18;
 /// Cells a trail takes between the chat and its neighbour: the line and a cell of air on the chat's side.
 const TRAIL_SIDE: u16 = 2;
-/// Cells at the left of the chat: a margin of 1, the rail, a cell of air and the trail that parts them.
-const RAIL_SIDE: u16 = 1 + RAIL_W + 1 + TRAIL_SIDE;
-/// Cells at the right of the chat while the right column is on screen: the trail that parts them, the column and a
-/// margin of 1.
-const RIGHT_SIDE: u16 = TRAIL_SIDE + RIGHT_W + 1;
+/// Cells around each side panel apart from the side panel itself.
+const RAIL_GUTTER: u16 = 1 + 1 + TRAIL_SIDE;
+const RIGHT_GUTTER: u16 = TRAIL_SIDE + 1;
 /// The chat's width from which the right column is beside it: the planet and the quotas never leave it narrower.
 pub(crate) const CHAT_BESIDE: u16 = 80;
 /// From this width the right column (the planet and the quotas) is on screen; under it the quotas are one line over
 /// the chat (S14), which keeps their columns.
-pub(crate) const RIGHT_FROM: u16 = RAIL_SIDE + CHAT_BESIDE + RIGHT_SIDE;
+pub(crate) const RIGHT_FROM: u16 = RAIL_W + RAIL_GUTTER + CHAT_BESIDE + RIGHT_W + RIGHT_GUTTER;
 /// The layout never gives the chat fewer columns than this (S14).
 pub(crate) const CHAT_MIN: u16 = 60;
 /// The fewest rows the rail layout is drawn in; under it, the classic one.
 const RAIL_MIN_HEIGHT: u16 = 16;
+/// The full orbit + project/activity + quota stack needs enough vertical room to keep each section distinct.
+const RIGHT_MIN_HEIGHT: u16 = 28;
 /// Rows from the top to the rail's list: a margin, the three rows of the pixel wordmark and a row of air.
 const RAIL_TOP: u16 = 5;
 
-/// Whether `p` is the rail layout's (it has no HUD row: the screen is one sheet, S8). A terminal full screen has no HUD
-/// row either (S11), but no rail.
+/// Riel keeps its conversation without a HUD even with both side panels hidden.
+/// Full-screen terminal and live panes have no visible conversation.
 pub(crate) fn is_rail(p: &Panels) -> bool {
-    p.hud.height == 0 && !p.radar.is_empty()
+    p.hud.height == 0 && !p.aether.is_empty()
 }
 
 /// «Riel · Órbita» (bandeja-riel-orbita S8, S14) for `area`, `None` under `RAIL_FROM` columns or `RAIL_MIN_HEIGHT`
@@ -280,32 +285,61 @@ pub(crate) fn rail(area: Rect, input_rows: u16) -> Option<Panels> {
     if width < RAIL_FROM || height < RAIL_MIN_HEIGHT {
         return None;
     }
-    let right = width >= RIGHT_FROM;
+    let preference = columns::current();
+    let (rail_w, right_w) = column_widths(width, preference.left, preference.right);
+    let candidate_right_side = if right_w == 0 { 0 } else { right_w.saturating_add(RIGHT_GUTTER) };
+    let rail_cap = width.saturating_sub(candidate_right_side.saturating_add(RAIL_GUTTER).saturating_add(CHAT_MIN));
+    let rail_w = rail_w.min(rail_cap.max(RAIL_W));
+    let left_side = if rail_w == 0 { 0 } else { rail_w.saturating_add(RAIL_GUTTER) };
+    let right = right_w > 0 && width >= RIGHT_FROM && height >= RIGHT_MIN_HEIGHT
+        && width.saturating_sub(left_side.saturating_add(candidate_right_side)) >= CHAT_BESIDE;
+    let right_side = if right { candidate_right_side } else { 0 };
     // The chat is every column between the rail's side and the right column's (or the right margin, 1, without one).
-    let chat_x = x + RAIL_SIDE;
-    let chat_w = width - RAIL_SIDE - if right { RIGHT_SIDE } else { 1 };
+    let chat_x = x.saturating_add(left_side);
+    let chat_w = width.saturating_sub(left_side).saturating_sub(if right { right_side } else { 1 }).max(CHAT_MIN);
     debug_assert!(chat_w >= CHAT_MIN, "{width} columns leave the chat {chat_w}");
     // From the bottom: a margin row, the hints, the input box (its text rows and two borders), a row of air.
-    let rows = input_rows.clamp(1, INPUT_MAX_ROWS).min(height - RAIL_MIN_HEIGHT + 1);
-    let hints_y = y + height - 2;
-    let box_y = hints_y - rows - 2;
+    let rows = input_rows.clamp(1, INPUT_MAX_ROWS).min(height.saturating_sub(RAIL_MIN_HEIGHT).saturating_add(1));
+    let hints_y = y.saturating_add(height.saturating_sub(2));
+    let box_y = hints_y.saturating_sub(rows).saturating_sub(2);
     // From the top: a margin row, the quota line (without the right column), the row over the chat and its rule.
-    let top = if right { y + 3 } else { y + 4 };
-    let chat = Rect::new(chat_x, top, chat_w, box_y - 1 - top);
+    let top = y.saturating_add(if right { 3 } else { 4 });
+    let chat = Rect::new(chat_x, top, chat_w, box_y.saturating_sub(1).saturating_sub(top));
     let quota = if right {
-        Rect::new(x + width - 1 - RIGHT_W, y + 1, RIGHT_W, hints_y - y - 1)
+        Rect::new(x.saturating_add(width.saturating_sub(1).saturating_sub(right_w)), y.saturating_add(1), right_w, hints_y.saturating_sub(y).saturating_sub(1))
+    } else if preference.right == 0 {
+        Rect::new(chat_x, y.saturating_add(1), 0, 0)
     } else {
-        Rect::new(chat_x, y + 1, chat_w, 1)
+        Rect::new(chat_x, y.saturating_add(1), chat_w, 1)
     };
-    let list = Rect::new(x + 1, y + RAIL_TOP, RAIL_W, hints_y - y - RAIL_TOP);
+    let list = Rect::new(x.saturating_add(1), y.saturating_add(RAIL_TOP), rail_w, hints_y.saturating_sub(y).saturating_sub(RAIL_TOP));
     Some(Panels {
         hud: Rect::new(x, y, width, 0),
-        radar: Rect::new(list.x - 1, list.y - 1, list.width + 2, list.height + 2),
+        radar: if rail_w == 0 { Rect::new(x, y, 0, 0) } else { Rect::new(list.x.saturating_sub(1), list.y.saturating_sub(1), list.width.saturating_add(2), list.height.saturating_add(2)) },
         quota,
         detail: sheet(area),
-        aether: Rect::new(chat.x - 1, chat.y - 1, chat.width + 2, chat.height + 2),
-        input: Rect::new(chat_x + 2, box_y + 1, chat_w.saturating_sub(4), rows),
+        aether: {
+            let left_border = u16::from(rail_w > 0);
+            let right_edge = chat.right().saturating_add(1).min(x.saturating_add(width));
+            let left_edge = chat.x.saturating_sub(left_border);
+            Rect::new(left_edge, chat.y.saturating_sub(1), right_edge.saturating_sub(left_edge), chat.height.saturating_add(2))
+        },
+        input: Rect::new(chat_x.saturating_add(2), box_y.saturating_add(1), chat_w.saturating_sub(4), rows),
     })
+}
+
+/// The side columns track the user's wide-layout 18/64/18 split while preserving readable minimum widths.
+fn column_widths(width: u16, left_share: u8, right_share: u8) -> (u16, u16) {
+    let content = width.saturating_sub(RAIL_GUTTER + RIGHT_GUTTER);
+    let left = (u32::from(content) * u32::from(left_share) / 100) as u16;
+    // Give the right side the balance of the two rails' target share. This
+    // leaves any fractional cell with the center instead of shrinking chat.
+    let side_total = (u32::from(content) * u32::from(left_share.saturating_add(right_share)) / 100) as u16;
+    let right = side_total.saturating_sub(left);
+    (
+        if left_share == 0 { 0 } else { left.max(RAIL_W) },
+        if right_share == 0 { 0 } else { right.max(RIGHT_W) },
+    )
 }
 
 /// The floating detail of the rail layout (S9): `SHEET_W`×`SHEET_H` at most, centred, two cells clear of every edge.

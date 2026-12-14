@@ -151,6 +151,7 @@ pub(crate) fn run() -> i32 {
     universe::load_saved();
     // The interface chosen last time (bandeja-riel-orbita S7): «Riel · Órbita» unless the settings file says «clásica».
     interface::load_saved();
+    layout::columns::load_saved();
     // The quotas taken off the board last time (`/cuotas`); every one shows when the settings name none.
     quota::shown::load_saved();
     // «Mientras no estabas» asks the observer of this data root (bandeja-riel-orbita S15).

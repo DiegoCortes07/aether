@@ -81,6 +81,23 @@ pub(super) fn save_interface(name: &str) -> io::Result<()> {
     .map(drop)
 }
 
+/// The optional wide-Riel column preference; the layout module owns its schema and validation.
+const COLUMNS: &str = "columns";
+
+/// The saved column preference as raw JSON, left for the layout module to validate.
+pub(super) fn saved_columns() -> Option<Value> {
+    let root = root()?;
+    read(&root.join(FILE)).get(COLUMNS).cloned()
+}
+
+/// Saves the optional column preference while retaining every unrelated setting.
+pub(super) fn save_columns(value: &Value) -> io::Result<()> {
+    update(|settings| {
+        settings.insert(COLUMNS.to_owned(), value.clone());
+    })
+    .map(drop)
+}
+
 /// The key of the user's last look at the screen (`tui::away`, bandeja-riel-orbita S15): epoch ms, `{"last_look": 1800000000000}`.
 const LAST_LOOK: &str = "last_look";
 
