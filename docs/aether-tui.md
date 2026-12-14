@@ -2076,6 +2076,10 @@ cursor), the S13 classification, the key rules (S14) and the mouse geometry are 
   `❯` and the active background across the whole row. Outside the window only colours change, never a symbol.
 - **Preview.** `AETHER_TUI_PREVIEW=<file.html> cargo test --lib tui::preview -- --ignored` writes sample scenes of the
   whole terminal as an HTML page (`tui/preview.rs`; sample data, not readings), to judge the look in a browser.
+- **Frames for a real terminal.** `AETHER_TUI_FRAMES=<folder> cargo test --lib tui::preview::write_the_frames -- --ignored`
+  writes scenes of «Riel · Órbita» as ANSI frames (`<scene>-<columns>x<rows>.ans`; `AETHER_TUI_FRAME_SIZES=210x57,140x44`
+  names the sizes). `type` one in a terminal at least that large to see it with that terminal's own font, half blocks
+  and colours, which the HTML page only approximates.
 - **Without truecolor.** Pills, key caps and bar tracks are background colours: a console that ignores 24-bit colour
   loses them (the words stay). A real console run is still the user's.
 
@@ -4235,27 +4239,39 @@ recolour.
 
 The wide layout follows the conversation-first 18/64/18 split where the minimum rail, 28-cell orbit and 60-cell chat
 allow it. The right stack collapses to the quota line when the terminal is short, keeping the chat and quota summary
-available without squeezing the transcript. The shared dark palette uses canvas `#0B0E14`, side surfaces `#10141D`,
-selection `#1B2638`, text `#E6EDF3`, secondary text `#94A3B8`, Aether `#A78BFA`, activity `#56D4DD`, success
-`#73DACA`, warning `#F5C26B` and error `#F7768E`. Orbit pixels retain their distinct, deeper night background so the
-satellite and planet pixels stay legible; theme remapping still follows `/theme`.
+available without squeezing the transcript. The shared dark palette uses canvas `#0B0E14`, selection `#1B2638`, text
+`#E6EDF3`, secondary text `#94A3B8`, Aether `#A78BFA`, activity `#56D4DD`, success `#73DACA`, warning `#F5C26B`
+and error `#F7768E`. The rail, the chat and the right column are one sheet of night: no column has a background of
+its own, so the pixel wordmark and the orbit never sit in a box of another tone, and only the constellation's lines
+part the zones. Theme remapping still follows `/theme`.
 
 **The planet in its orbit (`universe::orbit`).** At the top of the column is a box 28 cells by 13 rows, in half-block
-pixels on the night. A faint ellipse (`orbit::TRACK`, centre 13,12 and half axes 12 and 11 pixels) clears the medium
-planet, which sits inside it without its sparkles. Under it is the row of the planet's ornaments, the same one the
-classic figure draws: `/planet nombre` and `/planet corazón`, both off by default, so the row is blank. Nothing in it
-moves. The centered `✦ Aether` caption names the orbit's host while preserving that configured ornament row.
+pixels on the night, centred in the column whatever its width (`orbit_box`, which the clicks on a moon share): the
+ellipse sits over the middle of the quotas under it. A faint ellipse (`orbit::TRACK`, centre 13,12 and half axes 12
+and 11 pixels) clears the medium planet, which sits inside it without its sparkles. Under it is the row of the planet's
+ornaments, the same one the classic figure draws: `/planet nombre` and `/planet corazón`, both off by default, so the
+row is blank. Nothing in it moves, and no word is written over the planet.
 
-**Project and activity.** The column shows the selected project name from observed radar data. Branch and working-tree
-state remain `sin datos` until the TUI has an observed source for them; the renderer does not run Git or filesystem
-queries per frame. Activity reports the observed session total, working sessions and attention count, plus a small
-symbol-and-word legend so the satellite colors are never the only state cue.
+**What the selection says (`orbit_caption`).** Under the ornaments' row there are two rows, centred, that hold only
+what was observed and never a word for what is missing. The first is the project the selection is in, in bold, with
+the branch of the mission linked to it and `limpia` or `cambios` when the mission says so (the renderer runs no Git or
+filesystem query per frame). The second counts the agents at work and the ones that need the user, each with the mark
+its row of the rail wears (`● 3 activas   ◆ 2 atención`), so the marks need no legend; a count of zero is left out.
+With nothing selected and nobody at work both rows are blank: the rail already counts the agents and says when there
+is none.
 
-**The quotas (`Quota::rail_lines`).** From row 22 of the column, three cells in on each side:
+**The quotas (`Quota::rail_lines`).** Under the title `CUOTAS` on row 17 of the column, two cells in on each side:
 - **Providers.** Each provider is its icon and name, with a blank row between providers.
-- **Windows.** Each window is one row: its label, a hairline bar of what is left (`━` in its colour over a faint `─`)
-  and the percent. A future provider-reported reset is shown as `↻ 14:05` or `↻ 23/01 14:05` when it fits, shortening the bar.
-  Anything left shows at least one cell when there is room for the bar.
+- **Windows.** Each window is one row: its label, a hairline bar of what is left (`━` in its colour over a faint `─`),
+  the percent and, when the provider reported a future reset, `↻ 14:05` or `↻ 23/01 14:05`. Anything left shows at
+  least one cell of bar.
+- **Shared columns (`Quota::rail_clock`).** Every window row of the panel has the same columns: a cell after the
+  label, the percent in five cells and the resets in one column as wide as the longest of them, kept clear on a row
+  that has none. The bars end and the numbers start at the same cell on every row. Where writing the resets whole
+  would leave some provider a bar under six cells (the narrowest column, 24 cells of quotas), a reset on another day
+  says only its day (`↻ 30/04`, `Reset::Day`), which is as wide as a clock, so the columns still line up. Only a
+  column narrower than any the layout makes lays each row out alone, as before: the reset shortens only its own bar
+  and is left out where it does not fit.
 - **Colours.** What is left is calm, amber under 25 % and ruby under 10 % (`RAIL_LOW`, `RAIL_CRITICAL`, as the
   prototype says). The percent is quiet while there is enough and bold in its colour when it runs low. The classic
   quota panel keeps its own marks (amber up to 30 %).
