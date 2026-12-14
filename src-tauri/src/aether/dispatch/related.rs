@@ -14,10 +14,13 @@ use crate::terminal::protocol::SessionInfo;
 
 /// Characters kept of what another agent was asked.
 const OBJECTIVE_CHARS: usize = 300;
+/// Other agents one handoff mentions. A claim past them is said on the confirmation card with its reason (`TOO_MANY`).
+const MAX_MENTIONS: usize = 5;
 /// Why a claim is not mentioned, as the confirmation card says it.
 const NO_RELATION: &str = "sin relación declarada";
 const DISCARDED: &str = "descartada";
 const UNKNOWN: &str = "no lo identifico entre los agentes que conozco";
+const TOO_MANY: &str = "el encargo menciona hasta cinco agentes";
 
 /// An agent AETHER found in its own records.
 struct Known {
@@ -30,8 +33,9 @@ struct Known {
 
 impl Aether {
     /// Fills what only AETHER may say in a brief (`project`, `agents`, `unresolved`), from the mission's own plan and
-    /// from the claims its model wrote (`related`). A claim with no relation, about a discarded mission or about an
-    /// agent AETHER cannot find is kept apart with its reason, for the confirmation card: the handoff never mentions it.
+    /// from the claims its model wrote (`related`). A claim with no relation, about a discarded mission, about an
+    /// agent AETHER cannot find, or past the `MAX_MENTIONS` a handoff mentions is kept apart with its reason, for the
+    /// confirmation card: the handoff never mentions it. Only an agent that is mentioned counts towards that bound.
     pub(in crate::aether) fn ground_brief(&self, mut brief: HandoffBrief, plan: &worktree::Plan) -> HandoffBrief {
         brief.project = Some(project_facts(plan));
         let (mut agents, mut unresolved, mut seen) = (Vec::new(), Vec::new(), Vec::new());
@@ -40,6 +44,10 @@ impl Aether {
         for claim in &brief.related {
             let (said, relation) = (claim.agent.trim(), claim.relation.trim());
             let found = if relation.is_empty() { Err(NO_RELATION) } else { self.known_agent(said, &mut terminals) };
+            let found = match found {
+                Ok(known) if !seen.contains(&known.key) && agents.len() == MAX_MENTIONS => Err(TOO_MANY),
+                found => found,
+            };
             match found {
                 Ok(known) if seen.contains(&known.key) => {}
                 Ok(known) => {
@@ -85,19 +93,22 @@ impl Aether {
             let branch = (!saved.branch.is_empty()).then(|| format!("rama `{}`", saved.branch));
             return Ok(Known {
                 key: format!("m:{}", saved.id),
-                record: branch.into_iter().chain([format!("carpeta `{}`", saved.worktree)]).collect(),
+                // AETHER does not know how far it got: only that it is not a mission of this run.
+                record: branch.into_iter().chain([format!("carpeta `{}`", saved.worktree), "de una ejecución anterior de AETHER".to_owned()]).collect(),
                 objective: asked(&saved.objective),
                 name: saved.slug,
             });
         }
         let list = terminals.get_or_insert_with(|| self.assistant.terminals().and_then(|host| host.list().ok()).unwrap_or_default());
         let agent = self.resolve_any(said, list).map_err(|_| UNKNOWN)?;
-        let running = agent.hosted.as_ref().is_some_and(|id| list.iter().any(|terminal| &terminal.id == id && terminal.alive));
+        // A terminal says whether its agent still runs; of a session with no terminal AETHER cannot tell.
+        let state = agent.hosted.as_ref().and_then(|id| list.iter().find(|terminal| &terminal.id == id))
+            .map(|terminal| if terminal.alive { "en curso" } else { "su terminal ya cerró" });
         let key = match (&agent.hosted, &agent.session) {
             (Some(terminal), _) => format!("t:{terminal}"),
             (None, session) => format!("s:{}", session.as_deref().unwrap_or(said)),
         };
-        Ok(Known { key, name: agent.label, record: running.then(|| "en curso".to_owned()).into_iter().collect(), objective: None })
+        Ok(Known { key, name: agent.label, record: state.map(str::to_owned).into_iter().collect(), objective: None })
     }
 }
 

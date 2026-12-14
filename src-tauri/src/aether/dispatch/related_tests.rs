@@ -110,8 +110,9 @@ fn a_claim_about_a_saved_mission_counts_only_while_its_folder_still_exists() {
     save("4e5f6a", "indice-viejo", &r.t.repo);
     save("5f6a7b", "borrada", &r.t.root.join("ya-no-existe"));
     let brief = grounded(&r, vec![claim("indice-viejo", "Parte de su índice"), claim("5f6a7b", "Mismo módulo")]);
+    // AETHER does not know how far a mission of an earlier run got, and says only that.
     assert_eq!(brief.agents, [RelatedAgent { said: "indice-viejo".into(), name: "indice-viejo".into(),
-        record: vec!["rama `aether/indice-viejo-4e5f6a`".to_owned(), format!("carpeta `{}`", r.t.repo.to_string_lossy())],
+        record: vec!["rama `aether/indice-viejo-4e5f6a`".to_owned(), format!("carpeta `{}`", r.t.repo.to_string_lossy()), "de una ejecución anterior de AETHER".to_owned()],
         objective: Some("Reconstruir el índice".into()), relation: "Parte de su índice".into() }]);
     assert_eq!(brief.unresolved, [("5f6a7b".to_owned(), UNKNOWN.to_owned())]);
 }
@@ -119,12 +120,34 @@ fn a_claim_about_a_saved_mission_counts_only_while_its_folder_still_exists() {
 #[test]
 fn a_claim_about_a_terminal_of_the_host_is_named_as_aether_lists_it() {
     let r = rig();
-    *r.host.sessions.lock().unwrap() = Some(vec![SessionInfo { id: "n7".into(), program: "codex".into(), title: "t".into(), cwd: "otro-proyecto".into(),
-        linked_session_id: None, started_ms: 2, alive: true, exit_code: None, idle_ms: Some(0), agents: vec![] }]);
+    let terminal = |alive: bool| Some(vec![SessionInfo { id: "n7".into(), program: "codex".into(), title: "t".into(), cwd: "otro-proyecto".into(),
+        linked_session_id: None, started_ms: 2, alive, exit_code: None, idle_ms: Some(0), agents: vec![] }]);
+    *r.host.sessions.lock().unwrap() = terminal(true);
     let brief = grounded(&r, vec![claim("t-n7", "Espera este cambio")]);
     assert_eq!(brief.agents, [RelatedAgent { said: "t-n7".into(), name: "«terminal t-n7 · codex · otro-proyecto»".into(), record: vec!["en curso".to_owned()],
         objective: None, relation: "Espera este cambio".into() }]);
     assert!(brief.unresolved.is_empty());
+    // A terminal that already closed is not an agent at work: named by its ref or by its bare id, the handoff says so.
+    *r.host.sessions.lock().unwrap() = terminal(false);
+    for said in ["t-n7", "n7"] {
+        let brief = grounded(&r, vec![claim(said, "Espera este cambio")]);
+        assert_eq!(brief.agents.iter().map(|agent| agent.record.clone()).collect::<Vec<_>>(), [vec!["su terminal ya cerró".to_owned()]], "{said}: {:?}", brief.unresolved);
+    }
+}
+
+// At most five agents are mentioned. A claim AETHER cannot ground does not use up one of the five, and one past them is
+// said on the card with its reason, never dropped in silence.
+#[test]
+fn only_mentioned_agents_count_towards_the_five_and_the_rest_are_said_on_the_card() {
+    let r = rig();
+    let slugs = ["cache", "indice", "menu", "avisos", "pagos", "informes"];
+    r.aether.missions.lock().unwrap().extend(slugs.iter().enumerate().map(|(at, slug)| mission(&r, &format!("0a1b2{at}"), slug, "Otra misión")));
+    let mut claims: Vec<RelatedClaim> = (0..5).map(|i| claim(&format!("fantasma-{i}"), "Dice que existe")).collect();
+    claims.extend(slugs.iter().map(|slug| claim(slug, "Mismo módulo")));
+    let brief = grounded(&r, claims);
+    assert_eq!(brief.agents.iter().map(|agent| agent.name.as_str()).collect::<Vec<_>>(), &slugs[..5], "the five AETHER knows, after five it does not");
+    assert_eq!(brief.unresolved.len(), 6, "{:?}", brief.unresolved);
+    assert_eq!(brief.unresolved.last(), Some(&("informes".to_owned(), "el encargo menciona hasta cinco agentes".to_owned())));
 }
 
 // A mission's agent is also listed as a terminal of the host (`t-…`): named that way it is still the mission, with what
@@ -192,4 +215,17 @@ fn related_agents_written_next_to_a_bare_task_reach_the_card_too() {
     let proposal = r.aether.say("Encarga a un agente arreglar el login").unwrap().reply;
     assert!(proposal.starts_with("Para esto necesito tu OK"), "{proposal}");
     assert_eq!(card_part(&r, CARD_LABEL), Some(format!("No mencionaré a «fantasma»: {UNKNOWN}")));
+}
+
+// The same call with the task in the user's own words: nothing else would send it through the handoff, and the claim
+// would be dropped with nothing said.
+#[test]
+fn related_agents_next_to_a_task_that_repeats_the_request_still_reach_the_card() {
+    use serde_json::json;
+    let r = rig();
+    *r.aether.handoff_store.lock().unwrap() = Some(HandoffStore::new(r.t.root.join(".handoffs")));
+    r.model(&[call("dispatch_mission", json!({"repo": r.repo(), "program": "claude", "task": "arreglar el login", "slug": "login",
+        "related_agents": [{"agent": "fantasma", "relation": "Dice que existe"}]}))]);
+    r.aether.say("Encarga a un agente arreglar el login").unwrap();
+    assert_eq!(card_part(&r, CARD_LABEL), Some(format!("No mencionaré a «fantasma»: {UNKNOWN}")), "the claim was dropped with nothing said");
 }

@@ -4095,7 +4095,9 @@ impl Aether {
                     let has_brief = call.args.get("handoff").is_some();
                     let handoff_needed = self.turn_edits_frozen() || (call.args.get("live_run_id").is_none()
                         && (has_brief || dispatch::tools::request_needs_handoff(text, &call.text("task"))));
-                    isolated && !call.flag("no_task") && call.args.pointer("/instruction/verbatim").is_none() && handoff_needed
+                    // Other agents named next to a bare task are part of a brief too: only the handoff can mention them, or say on the card why it will not.
+                    let names_agents = call.args.get("live_run_id").is_none() && !edit::handoff::HandoffBrief::claims(&call.args).is_empty();
+                    isolated && !call.flag("no_task") && call.args.pointer("/instruction/verbatim").is_none() && (handoff_needed || names_agents)
                 });
                 match exact {
                     Some(text) => self.dispatch_chat_handoff(call, text),
