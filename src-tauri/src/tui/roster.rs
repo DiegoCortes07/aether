@@ -498,8 +498,9 @@ pub(super) fn rail_state(row: &RadarRow) -> (&'static str, Color) {
     }
 }
 
-/// Three-line rail card: identity/model, the stable observed mission title, then readable state and age.
-fn rail_card(family: &Family, width: usize, reserved: usize, selected: bool) -> [Vec<Span<'static>>; 3] {
+/// The rail card of a session: identity/model, the stable observed mission title when one was observed (a session
+/// without one has no row for it: the rail never says what it did not see), then readable state and age.
+fn rail_card(family: &Family, width: usize, reserved: usize, selected: bool) -> (Vec<Span<'static>>, Option<Vec<Span<'static>>>, Vec<Span<'static>>) {
     let row = family.row;
     let who = theme::identity_of(&row.agent, row.source.as_deref());
     let brand = Style::new().fg(if is_active(row.state) { who.color } else { theme::MUTED });
@@ -519,9 +520,10 @@ fn rail_card(family: &Family, width: usize, reserved: usize, selected: bool) -> 
     }
     let top = cut_spans(top, width);
 
-    let title = row.nick.as_deref().map(|nick| clean(nick, MAX_FIELD)).unwrap_or_else(|| "tarea no observada".into());
-    let label = if row.nick.is_some() { Style::new().fg(theme::TEXT).add_modifier(Modifier::BOLD) } else { quiet(selected) };
-    let second = pane(vec![blank(4), Span::styled("· ", quiet(selected)), Span::styled(cut(&title, width.saturating_sub(6 + END)), label)], selected, width);
+    let second = row.nick.as_deref().map(|nick| {
+        let title = Span::styled(cut(&clean(nick, MAX_FIELD), width.saturating_sub(6 + END)), Style::new().fg(theme::TEXT).add_modifier(Modifier::BOLD));
+        pane(vec![blank(4), Span::styled("· ", quiet(selected)), title], selected, width)
+    });
 
     let mut status = vec![blank(4), Span::styled(symbol, Style::new().fg(colour)), Span::raw(" ")];
     let mut activity = if row.done { "finalizada" } else { word(row.state) }.to_owned();
@@ -542,7 +544,7 @@ fn rail_card(family: &Family, width: usize, reserved: usize, selected: bool) -> 
     }
     status.push(Span::styled(cut(&activity, room), quiet(selected)));
     let third = pane(status, selected, width);
-    [top, second, third]
+    (top, second, third)
 }
 
 fn cut_spans(spans: Vec<Span<'static>>, width: usize) -> Vec<Span<'static>> {
@@ -821,14 +823,14 @@ pub(super) fn rail(tree: &[TreeLine], selected: Option<usize>, width: usize) -> 
                 marks.extend([Span::raw(" "), unread()]);
             }
             let reserved = cells(&marks) + dots.len() + usize::from(!dots.is_empty());
-            let [top, title, status] = rail_card(family, width, reserved, picked);
+            let (top, title, status) = rail_card(family, width, reserved, picked);
             let mut top = top;
             let dots_room = width.saturating_sub(cells(&top) + cells(&marks) + END).min(dots.len());
             top.extend(marks);
             if dots_room > 0 { top.push(Span::raw(" ")); }
             top.extend(dots.into_iter().take(dots_room));
             rows.push((pane(top, picked, width), family.at, turns(row)));
-            rows.push((title, family.at, false));
+            rows.extend(title.map(|title| (title, family.at, false)));
             rows.push((status, family.at, false));
             if family.open {
                 for (at, kid, last) in &family.kids {
@@ -844,9 +846,10 @@ pub(super) fn rail(tree: &[TreeLine], selected: Option<usize>, width: usize) -> 
             }
         }
         for (row, (spans, line, turning)) in rows.into_iter().enumerate() {
-            if selected == Some(line) && out.selected.is_none() {
-                let end = if session(&tree[line]).is_some_and(|(row, _)| row.depth == 0) { row + 3 } else { row + 1 };
-                out.selected = Some(y + row..y + end);
+            // A card is as many rows as it has something to say: every one of them is the selected line.
+            if selected == Some(line) {
+                let start = out.selected.as_ref().map_or(y + row, |rows| rows.start);
+                out.selected = Some(start..y + row + 1);
             }
             out.marks.push(Mark { x: 0, y: y + row, spans, line: Some(line), turning });
         }

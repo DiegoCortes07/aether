@@ -6,7 +6,7 @@ Orbit's right-side inspector cycles through **General**, **Agente**, and **Memor
 
 | View | Observed content | Missing data |
 |---|---|---|
-| General | Selected project, activity, active-session count and the linked mission's branch and last complete Git observation | No branch or cleanliness inference for an unlinked session, a folder mission or a truncated diff |
+| General | Selected project with the linked mission's branch and last complete Git observation, and the counts of working sessions and of sessions that need the user | Nothing is written for what was not observed: no placeholder row, and no branch or cleanliness inference for an unlinked session, a folder mission or a truncated diff |
 | Agente | Selected session's observed prompt, model, effort, state, age, open tools, modified files and deltas, details, subagents and recorded commits | Only one exact hosted terminal match can supply mission counts; missing observations stay unknown |
 | Memoria | Conversation message count, observed context cuts, successful local `/compact` operations, fixed context facts, model sequence, and pending tasks | Empty model, compaction and task sections report no observation. A provider's internal compactions are not inferred. |
 

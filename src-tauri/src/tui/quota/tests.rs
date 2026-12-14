@@ -1055,3 +1055,43 @@ fn a_hidden_quota_leaves_every_form_of_the_panel() {
     assert!(!q.rail_line(80).to_string().contains("80%"), "Codex's 80% left is not in the line over the chat");
     assert!(text(&q, 50, 10).iter().all(|l| !l.contains("Codex")));
 }
+
+/// Where the column has room, every window row of the rail has the same columns: the bars end at one cell, the
+/// percents under one another and the resets in one column, kept clear on a row that has none. A column too narrow
+/// for that lays each row out alone, so that a reset shortens only its own bar.
+#[test]
+fn the_rails_window_rows_share_their_columns_where_the_column_has_room() {
+    let q = model(
+        &[
+            plan(Agent::Claude, vec![window("5h", Some(300), 42.0, Some(60 * MIN)), window("sem", Some(10_080), 78.0, Some(3 * 24 * 60 * MIN))]),
+            plan(Agent::Codex, vec![window("5h", Some(300), 0.0, None), window("sem", Some(10_080), 12.0, Some(2 * 24 * 60 * MIN))]),
+        ],
+        None,
+    );
+    let windows = |width: usize| -> Vec<String> { q.rail_lines(width).iter().map(line_text).filter(|row| row.contains('%')).collect() };
+    let at = |row: &str, wanted: fn(char) -> bool| row.chars().position(wanted);
+    let wide = windows(33);
+    assert_eq!(wide.len(), 4, "{wide:#?}");
+    for row in &wide {
+        assert_eq!(at(row, |c| c == '%'), at(&wide[0], |c| c == '%'), "the percents are under one another: {wide:#?}");
+        assert_eq!(at(row, |c| c == '━' || c == '─'), Some(4), "a cell of air after the label: {wide:#?}");
+        assert!(row.chars().count() <= 33, "{wide:#?}");
+    }
+    let (short, weekly) = (short_reset(60 * MIN), short_reset(3 * 24 * 60 * MIN));
+    assert!(wide[0].ends_with(&format!(" 58% {short}")) && wide[1].ends_with(&format!(" 22% {weekly}")), "{wide:#?}");
+    assert_eq!(at(&wide[0], |c| c == '↻'), at(&wide[1], |c| c == '↻'), "the resets start at one cell: {wide:#?}");
+    assert!(wide[2].ends_with("100%"), "a window without a reset leaves that column clear: {wide:#?}");
+    // 24 cells, the narrowest column the layout makes: a reset on another day says only its day, which is as wide as
+    // a clock, so the columns still line up and every bar keeps its cells.
+    let day = |clock: &str| { let parts: Vec<_> = clock.split(' ').collect(); if parts.len() == 3 { parts[..2].join(" ") } else { clock.to_owned() } };
+    let tight = windows(24);
+    assert!(tight.iter().all(|row| at(row, |c| c == '%') == at(&tight[0], |c| c == '%') && row.chars().count() <= 24), "{tight:#?}");
+    assert!(tight[0].ends_with(&format!(" 58% {}", day(&short))) && tight[1].ends_with(&format!(" 22% {}", day(&weekly))), "{tight:#?}");
+    assert!(tight[1].matches(['━', '─']).count() >= 6 && !tight[1].contains(':'), "{tight:#?}");
+    // 22 cells cannot give every bar six of them beside the week's date: each row alone, as before, so the window
+    // without a reset keeps the whole row for its bar.
+    let narrow = windows(22);
+    assert_ne!(at(&narrow[0], |c| c == '%'), at(&narrow[2], |c| c == '%'), "{narrow:#?}");
+    assert!(narrow[2].ends_with("100%") && narrow[2].chars().count() == 22, "{narrow:#?}");
+    assert!(narrow.iter().all(|row| row.chars().count() <= 22), "{narrow:#?}");
+}

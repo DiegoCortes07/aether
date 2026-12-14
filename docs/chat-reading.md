@@ -21,7 +21,8 @@ Only final replies with Markdown headings are candidates. The introduction
 stays visible, as does the first section if the answer starts with a heading.
 Short notes, code fences, confirmation cards, errors, and sections marked
 as conclusions, questions or warnings are not folded. A long streamed reply
-you were already reading stays expanded when it finishes.
+you were already reading stays expanded when it finishes, except for its
+sources, which are always closed until you open them.
 
 **Ctrl+F** temporarily opens the details while there is a search term.
 Close search to restore your open sections. Folding never edits the answer:
@@ -49,16 +50,28 @@ answering it. Remove the quote before responding to the confirmation.
 
 ## Read each speaker at a glance
 
+The conversation shows what was said and little else. Two blank rows part one
+turn from the next; inside a turn, one row parts your message, the summary of
+the tools it used and the answer.
+
 Your messages are right-aligned, compact bubbles. When a local send time is available,
-the header shows `TÚ · HH:MM`; it never substitutes a guessed time. Long messages
+it is part of the bubble's upper edge (`╭──── 21:15 ─╮`); it never substitutes a
+guessed time, and a bubble too narrow for it has a plain edge. Long messages
 show their first three wrapped rows and an exact `Mostrar N líneas más` count. Expanding
 the fold does not change the message sent to Aether.
 
-Finished answers keep readable Markdown. A response header includes its model and
-effort only when the turn actually reported them, and a response duration only when
-it was measured. A `Fuentes consultadas` section is an independent fold whose label
-counts the references; open it to read the full citations. A source fold stays separate
-from tool activity, so opening it never opens tool details.
+Finished answers keep readable Markdown under Aether's mark, with no header row and no
+row for how long they took.
+
+A `Fuentes consultadas` section is always a fold of its own, closed until you open it:
+one quiet row that counts the sources (`▸ 3 fuentes consultadas`). Click it, or use
+**Alt+S** and **Alt+O**, to read the full list. Once open, the same row also says what the
+turn reported about the answer and nothing it did not report: the model, the effort and
+how long the answer took (`▾ 3 fuentes consultadas · deepseek-v4-flash · high · 8,4 s`).
+The one fact said unasked is a change of model: an answer that came from another model
+than the answer before it names that model on the closed row, or on a quiet row of its own
+when it has no sources. A source fold stays separate from tool activity, so opening it
+never opens tool details.
 
 Quoted context appears inside the user bubble behind a violet rail. The raw quoted
 text remains part of the sent message, so copying, history, search and citation use

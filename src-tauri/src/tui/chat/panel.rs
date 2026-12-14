@@ -1857,6 +1857,19 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
 
     /// The Engram state the bar shows, for the preview scenes (a real panel reads it in `poll`).
     #[cfg(test)]
+    /// A sample conversation whose answers carry what an engine reports about them: `model` and `effort` on every
+    /// finished answer, and the times of `elapsed_ms` in order, oldest answer first.
+    #[cfg(test)]
+    pub(in crate::tui) fn answered_by(mut self, model: &str, effort: Option<&str>, elapsed_ms: &[u64]) -> Self {
+        let answers: Vec<usize> = self.log.entries.iter().enumerate()
+            .filter(|(_, entry)| matches!(entry, Entry::Aether { is_final: true, .. })).map(|(index, _)| index).collect();
+        for (nth, index) in answers.into_iter().enumerate() {
+            self.log.annotate_answer(index, Some(model.to_owned()), effort.map(str::to_owned), elapsed_ms.get(nth).copied());
+        }
+        self.rendered.take();
+        self
+    }
+
     pub(in crate::tui) fn with_memory_state(mut self, state: &'static str) -> Self {
         self.memory_state = state;
         self
