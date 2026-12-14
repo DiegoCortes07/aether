@@ -195,19 +195,29 @@ fn decompose_and_plan_tracker_respect_explicit_order_and_keep_simple_requests_si
     assert_eq!(super::backlog::classify_step("Dar ideas de diseño"), StepKind::Reply);
     assert_eq!(super::backlog::classify_step("Contestar consulta"), StepKind::Reply);
 
-    // Simple single-action requests must never split or create spurious backlog.
+    // Simple single-action and single-investigation requests must never split or create spurious backlog.
     for simple in [
         "crea un agente que revise el README",
         "crea un agente para revisar el menú y la barra",
         "crea un agente con la tarea «lee el menú y dame ideas»",
         "¿puedes crear un agente para revisar el README?",
         "crea un agente que arregle el bug y revise los tests",
+        "Busca en la documentación local dónde aparece Nimbus y qué dice",
         super::tests::T9_REQUEST,
     ] {
         let steps = decompose_request(simple);
         assert_eq!(steps.len(), 1, "simple request must not split: {simple} -> {steps:?}");
         assert!(Backlog::after_ask(simple, None, &call("start_agent", "tarea"), &[], &[], &[]).is_none(), "{simple}");
     }
+
+    // Verification via `run_command` attends a remaining Read («verifica») step without leaving a duplicate backlog.
+    let mut tracker = PlanTracker::from_request("cambia x a 42 y verifica");
+    assert_eq!(tracker.steps().len(), 2);
+    let after_edit = tracker.after_ask_steps(&Call { tool: "edit_file".into(), args: json!({}) }, &[]);
+    assert_eq!(after_edit.len(), 1);
+    let after_run = PlanTracker::from_steps(after_edit)
+        .after_ask_steps(&Call { tool: "run_command".into(), args: json!({"command": "node --test"}) }, &[]);
+    assert!(after_run.is_empty(), "run_command must consume the pending verifica step: {after_run:?}");
 }
 
 #[test]

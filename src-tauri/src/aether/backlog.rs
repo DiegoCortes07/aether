@@ -375,7 +375,7 @@ fn split_compound_chunk(chunk: &str) -> Vec<String> {
                 if !before.is_empty() && !suffix.is_empty() {
                     let before_kind = classify_step(before);
                     let suffix_is_reply = reply_step(suffix);
-                    let split_reply_after = !matches!(before_kind, StepKind::Reply) && suffix_is_reply;
+                    let split_reply_after = matches!(before_kind, StepKind::Action) && suffix_is_reply;
                     let split_action_after = matches!(before_kind, StepKind::Reply | StepKind::Read) && is_action_imperative(suffix);
                     let split_read_after = matches!(before_kind, StepKind::Action)
                         && (pivot_width > 0 || prev_ended_sent)
@@ -464,6 +464,7 @@ impl PlanTracker {
     }
 
     /// Attends the matching step for `call`: read-only calls attend a leading Read step;
+    /// verification commands (`run_command`) may also attend a leading or remaining Read step («verifica»);
     /// action calls attend the first Action step (never silently deleting an unanswered Reply step).
     pub(super) fn attend_call(&mut self, call: &Call) -> Option<String> {
         if READ_ONLY_TOOLS.contains(&call.tool.as_str()) {
@@ -472,7 +473,11 @@ impl PlanTracker {
             }
             return None;
         }
-        let pos = self.steps.iter().position(|s| s.kind == StepKind::Action)?;
+        if call.tool == "run_command" && self.steps.first().is_some_and(|s| s.kind == StepKind::Read) {
+            return Some(self.steps.remove(0).label());
+        }
+        let pos = self.steps.iter().position(|s| s.kind == StepKind::Action)
+            .or_else(|| (call.tool == "run_command").then(|| self.steps.iter().position(|s| s.kind == StepKind::Read)).flatten())?;
         Some(self.steps.remove(pos).label())
     }
 
