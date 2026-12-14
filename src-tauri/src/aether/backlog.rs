@@ -171,16 +171,19 @@ fn has_unquoted_question_mark(text: &str) -> bool {
     request_words(text).into_iter().any(|(_, word, outside)| outside && word.contains('?'))
 }
 
-/// Strip leading discourse fillers («solo», «aparte», «también», «por cierto», …) when classifying intent.
+/// Strip leading discourse and conversational openers («hola», «por favor», «solo», «aparte», «también», …) when classifying intent.
 fn strip_discourse_openers(text: &str) -> &str {
     let mut cur = clean_clause(text);
     loop {
         let lower = cur.to_lowercase();
         let mut stripped = None;
         for prefix in [
-            "por cierto", "otra cosa", "by the way", "before that", "antes de eso",
+            "antes de nada", "antes que nada", "antes de eso", "first of all", "by the way", "before that",
+            "por cierto", "otra cosa", "por favor", "me gusta", "qué bien", "que bien",
             "solo", "sólo", "antes", "aparte", "también", "tambien", "además", "ademas",
-            "primero", "just", "also", "besides", "btw", "first",
+            "primero", "hola", "buenas", "oye", "hey", "hi", "hello", "please",
+            "genial", "perfecto", "bueno", "vale", "dale", "okay", "ok", "claro", "bien", "listo",
+            "just", "also", "besides", "btw", "first",
         ] {
             if let Some(rest) = lower.strip_prefix(prefix) {
                 if rest.is_empty() || rest.starts_with(|c: char| !c.is_alphabetic()) {
@@ -239,11 +242,15 @@ fn is_imperative_read(text: &str) -> bool {
     )
 }
 
-/// A single polite question asking to perform one action («¿puedes crear un agente para X?») is not a separate consultation.
+/// A polite or chained question asking to perform one action («¿puedes crear un agente para X?»,
+/// «creas un agente para arreglarlo?») is an Action step, not a separate consultation.
 fn is_polite_action_question(clause: &str) -> bool {
     let lower = strip_discourse_openers(clause).trim_start_matches('¿').trim().to_lowercase();
     let mut words = lower.split(|c: char| !c.is_alphabetic() && c != '\'').filter(|w| !w.is_empty());
     let Some(first) = words.next() else { return false };
+    if is_action_verb_word(first) {
+        return true;
+    }
     match first {
         "puedes" | "podrías" | "podrias" | "pueden" | "me" => {
             words.next().is_some_and(is_action_verb_word)
@@ -268,7 +275,9 @@ fn reply_step(step: &str) -> bool {
         "otra consulta", "otra pregunta", "one question", "quick question", "a question",
         "quiero saber", "necesito saber", "me gustaría saber", "me gustaria saber",
         "necesito alternativas", "necesito ideas", "want to know", "need to know", "let me know",
-        "can you tell", "could you tell", "do you know",
+        "puedes decirme", "puedes explicarme", "podrías decirme", "podrías explicarme",
+        "podrias decirme", "podrias explicarme", "can you tell", "could you tell",
+        "can you explain", "could you explain", "do you know",
     ] {
         if let Some(rest) = lower.strip_prefix(phrase) {
             if rest.is_empty() || rest.starts_with(|c: char| !c.is_alphabetic()) { return true; }
@@ -278,13 +287,15 @@ fn reply_step(step: &str) -> bool {
     let Some(first) = words.next() else { return false };
     let second = words.next().unwrap_or("");
     matches!(first,
-        "dame" | "dime" | "cuéntame" | "cuentame" | "explícame" | "explicame" | "explica" | "explicar"
+        "dame" | "dime" | "dar" | "decir" | "decirme" | "cuéntame" | "cuentame" | "explícame" | "explicame" | "explica" | "explicar"
         | "propón" | "propon" | "proponer" | "sugiere" | "sugerir" | "recomiéndame" | "recomiendame"
-        | "responde" | "responder" | "resume" | "resumir" | "resúmeme" | "resumeme"
+        | "responde" | "responder" | "contesta" | "contestar" | "resume" | "resumir" | "resúmeme" | "resumeme"
         | "describe" | "describir" | "compara" | "comparar" | "analiza" | "analizar"
-        | "evalúa" | "evalua" | "evaluar" | "opina" | "opinar"
+        | "evalúa" | "evalua" | "evaluar" | "opina" | "opinar" | "piensa" | "pensar"
+        | "comenta" | "comentar" | "coméntame" | "comentame" | "detalla" | "detallar" | "detállame" | "detallame"
+        | "indica" | "indicar" | "indícame" | "indicame"
         | "contéstame" | "contestame" | "aclárame" | "aclarame" | "aclara" | "confírmame" | "confirmame"
-        | "explain" | "suggest" | "recommend" | "summarize" | "answer" | "tell" | "give" | "compare" | "analyze" | "clarify"
+        | "explain" | "suggest" | "recommend" | "summarize" | "answer" | "reply" | "tell" | "give" | "share" | "brainstorm" | "compare" | "analyze" | "clarify"
         | "qué" | "cuál" | "cual" | "cuáles" | "cuales" | "cómo" | "cuánto" | "cuanto" | "cuánta" | "cuanta" | "cuántos" | "cuantos"
         | "dónde" | "donde" | "what" | "which" | "how" | "why" | "where" | "when" | "who"
     ) || matches!((first, second),
@@ -955,14 +966,14 @@ pub(super) struct Resume<'a> {
 pub(super) const CONTINUE_STEPS: usize = 6;
 
 impl Aether {
-    /// What stays the same while a question is the same one: a launch keeps its id from the picker to its approval
-    /// card, an action its single-use token, an operation what it would do. A picker that ran out has no identity left.
+    /// What stays the same while a question is the same one: a launch keeps its id from the picker (even after
+    /// expiry, so `take_backlog_on_expiry` still recognizes it) to its approval card, an action its single-use token,
+    /// an operation what it would do.
     pub(super) fn question_identity(&self) -> Option<String> {
-        if let Some(view) = self.launch_selection() { return Some(format!("launch:{}", view.id)); }
         let slot = self.pending.lock().unwrap();
         Some(match slot.as_ref()? {
             Pending::LaunchApproval(approval, _) => format!("launch:{}", approval.id),
-            Pending::Selection(s) => format!("picker:{}", s.expires_at),
+            Pending::Selection(s) => format!("launch:{}", s.view.id),
             Pending::Action { token, .. } => format!("action:{token}"),
             Pending::Op { op, .. } => format!("{}:{}", op.kind(), clean(&op_summary(op), 300)),
         })

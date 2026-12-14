@@ -2435,6 +2435,47 @@ fn native_tool_without_confirmation_continues_remaining_steps_automatically() {
 }
 
 #[test]
+fn expired_launch_selection_still_answers_independent_consultation_without_spawning() {
+    use crate::aether::tests::{t9_mission, t9_spawn_count, two_agent_mission_rig};
+
+    let request = "me gusta, genera un agente para que haga todo lo que dices, pero solo UNA CONSULTA, cuando aether crea una mision, que tanto texto le puede pasar? por que siento que es poquisimo";
+    let capacity_answer = "El handoff completo se pasa por archivo sin truncarlo.";
+    let repo = crate::aether::dispatch::worktree_tests::temp_repo();
+    let mission = t9_mission(&repo.repo, "universal", "implementa conversación universal");
+    let r = two_agent_mission_rig(&repo, &[]);
+    r.on_the_claude_code_engine();
+    r.aether.attach();
+
+    let mission_args = mission["args"].clone();
+    let turn_num = Arc::new(AtomicUsize::new(0));
+    let turn_num_clone = turn_num.clone();
+    let fake = Arc::new(Fake::new(move |mcp, cancel, _| {
+        if turn_num_clone.fetch_add(1, Ordering::SeqCst) == 0 {
+            let (res, _) = mcp.call("dispatch_mission", mission_args.clone());
+            assert!(res.contains("preguntó al usuario"), "{res}");
+            Err(wait_for_cancel(cancel))
+        } else {
+            answer(capacity_answer)
+        }
+    }));
+    let runner = fake.clone();
+    r.aether.set_native_runner_for(Arc::new(move |_| Some(runner.clone() as Arc<dyn NativeRunner>)));
+    r.aether.enable_launch_selection();
+
+    let _ = r.aether.say(request).unwrap();
+    assert!(r.aether.launch_selection().is_some());
+    // Expire the Pending::Selection slot before the user answers.
+    if let Some(crate::aether::Pending::Selection(s)) = r.aether.pending.lock().unwrap().as_mut() {
+        s.expires_at = 1;
+    }
+    let reply = r.aether.say("sí").unwrap().reply;
+    assert!(reply.starts_with("Pasó más de un minuto"), "{reply}");
+    assert!(reply.contains(capacity_answer), "expired Pending::Selection must still answer independent consultation: {reply}");
+    assert_eq!(t9_spawn_count(&r), 0, "expired launch must never spawn");
+    assert_eq!(fake.runs.load(Ordering::SeqCst), 2);
+}
+
+#[test]
 fn registry_pins_the_host_counts_calls_only_for_codex_and_agy() {
     let budget = NATIVE_MAX_TURNS as usize * crate::assistant_codex_native::CALLS_PER_TURN as usize;
     for id in ["openai", "agy"] { assert_eq!(super::calls_budget(id), Some(budget), "{id}"); }

@@ -799,6 +799,7 @@ impl Log {
         self.entries.clear();
         self.details.replies.clear();
         self.details.focus = None;
+        self.asked = None;
         self.launch_echo = None;
         self.plan_open = false;
         self.draft = None;

@@ -152,7 +152,10 @@ fn decompose_and_plan_tracker_respect_explicit_order_and_keep_simple_requests_si
     for request in [
         "dime x cosa, y luego crea un agente para hacer algo",
         "dime x cosa y crea un agente para hacer algo",
+        "hola, dime x cosa, y luego crea un agente para hacer algo",
+        "por favor dime x cosa, y luego crea un agente para hacer algo",
         "¿cuánto texto cabe en una misión? y crea un agente para arreglarlo",
+        "¿cuál es el límite y luego creas un agente para arreglarlo?",
     ] {
         let steps = decompose_request(request);
         assert_eq!(steps.len(), 2, "{request} -> {steps:?}");
@@ -179,12 +182,16 @@ fn decompose_and_plan_tracker_respect_explicit_order_and_keep_simple_requests_si
         "lanza un agente para esto, pero antes quiero saber cuánto cuesta",
         "crea un agente para el bug. Aparte, qué opinas de usar SQLite?",
         "lanza un agente para X y revisa el estado de los tests",
+        "crea un agente y aparte piensa ideas de diseño",
+        "crea un agente y contesta cuánto cuesta",
     ] {
         let steps = decompose_request(request);
         assert_eq!(steps.len(), 2, "{request} -> {steps:?}");
         assert_eq!(steps[0].kind, StepKind::Action, "{request} -> {steps:?}");
         assert!(matches!(steps[1].kind, StepKind::Reply | StepKind::Read), "{request} -> {steps:?}");
     }
+    assert_eq!(super::backlog::classify_step("Dar ideas de diseño"), StepKind::Reply);
+    assert_eq!(super::backlog::classify_step("Contestar consulta"), StepKind::Reply);
 
     // Simple single-action requests must never split or create spurious backlog.
     for simple in [
