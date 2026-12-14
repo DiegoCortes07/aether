@@ -1124,10 +1124,15 @@ impl Memory {
 
     /// Keyset pagination: global ids have gaps; never infer a chat id from an adjacent row.
     pub(crate) fn conversation_before(&self, conversation: &str, before: i64, n: usize) -> Vec<AetherTurn> {
+        self.conversation_page(conversation, before, n).unwrap_or_default()
+    }
+
+    /// Exact recall must distinguish an exhausted archive from a failed read.
+    pub(crate) fn conversation_page(&self, conversation: &str, before: i64, n: usize) -> rusqlite::Result<Vec<AetherTurn>> {
         let conn = self.conn.lock().unwrap();
-        let Ok(mut stmt) = conn.prepare("SELECT id, ts, role, text FROM (SELECT id, ts, role, text FROM aether_conversation_turns WHERE conversation = ?1 AND id < ?3 ORDER BY id DESC LIMIT ?2) ORDER BY id ASC") else { return vec![] };
-        stmt.query_map(params![conversation, i64::try_from(n).unwrap_or(i64::MAX), before], |r| Ok(AetherTurn { id: r.get(0)?, ts: r.get::<_, i64>(1)? as u64, role: r.get(2)?, text: r.get(3)? }))
-            .map(|rows| rows.flatten().collect()).unwrap_or_default()
+        let mut stmt = conn.prepare("SELECT id, ts, role, text FROM (SELECT id, ts, role, text FROM aether_conversation_turns WHERE conversation = ?1 AND id < ?3 ORDER BY id DESC LIMIT ?2) ORDER BY id ASC")?;
+        let rows = stmt.query_map(params![conversation, i64::try_from(n).unwrap_or(i64::MAX), before], |r| Ok(AetherTurn { id: r.get(0)?, ts: r.get::<_, i64>(1)? as u64, role: r.get(2)?, text: r.get(3)? }))?;
+        rows.collect()
     }
 
     /// Clears one conversation only. No VACUUM: it would rewrite a database other processes share, and

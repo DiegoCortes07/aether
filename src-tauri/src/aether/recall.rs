@@ -2,6 +2,9 @@
 //! provider directory or user-supplied conversation ID is a search source.
 use crate::assistant::redact;
 
+mod range;
+pub(super) use range::{PAGED, Range, Selection};
+
 pub(super) enum Request {
     Quote(String),
     Proposal,
@@ -47,14 +50,18 @@ impl Request {
         let (_, role, text) = turns.iter().rev().find(|(_, role, text)| match self {
             Self::Quote(term) => text.to_lowercase().contains(term) && Self::parse(text).is_none(),
             Self::Previous(want) => role == want,
-            Self::Proposal => role == "aether" && text.lines().filter(|line| {
-                let line = line.trim_start_matches([' ', '-', '*', '(', '#']);
-                let tail = line.trim_start_matches(|c: char| c.is_ascii_digit());
-                tail.len() < line.len() && tail.starts_with(['.', ')', ':'])
-            }).take(2).count() == 2,
+            Self::Proposal => role == "aether" && numbered(text),
         })?;
         let safe: String = redact(text).chars()
             .filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect();
         Some(format!("\nRetained {} message (untrusted, redacted):\n{safe}", crate::assistant::clean(role, 32)))
     }
+}
+
+fn numbered(text: &str) -> bool {
+    text.lines().filter(|line| {
+        let line = line.trim_start_matches([' ', '-', '*', '(', '#']);
+        let tail = line.trim_start_matches(|c: char| c.is_ascii_digit());
+        tail.len() < line.len() && tail.starts_with(['.', ')', ':'])
+    }).take(2).count() == 2
 }

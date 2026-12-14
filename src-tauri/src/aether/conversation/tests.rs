@@ -309,6 +309,22 @@ fn universal_history_masks_secrets_before_durable_storage() {
 }
 
 #[test]
+fn universal_history_resolves_original_ranges_before_model_projection() {
+    for (query, count) in [("lo anterior", 1), ("las últimas tres propuestas", 3), ("todo lo que hablamos", 4)] {
+        let r = rig(&[r#"{"say":"OK"}"#]);
+        let messages: Vec<_> = (1..=4).map(|i| format!("Propuesta {i}: {}\nREGLA-{i}", "detalle ".repeat(150))).collect();
+        for (i, message) in messages.iter().enumerate() {
+            r.memory.conversation_add_turn("tui", "aether", message, i as u64 + 1).unwrap();
+        }
+        r.aether.say(query).unwrap();
+        let prompt = r.prompts().pop().unwrap();
+        for (i, message) in messages.iter().enumerate() {
+            assert_eq!(prompt.contains(message), i >= 4 - count, "{query}: {i}");
+        }
+    }
+}
+
+#[test]
 fn universal_history_reopens_and_recalls_a_distant_original_without_an_unbounded_prompt() {
     let r = rig(&[r#"{"say":"OK"}"#]);
     let proposal = format!("1. {}\n2. Local.\n3. Azul.\n4. Sin conexión.\n5. Folio violeta.", "Detalle. ".repeat(107));
