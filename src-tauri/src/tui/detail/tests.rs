@@ -166,6 +166,34 @@ fn subagent_unavailable_evidence_does_not_claim_no_work() {
     }
 }
 
+#[test]
+fn coordinator_monitor_shows_observed_headroom_and_queue_without_paths() {
+    let snapshot = crate::tui::coordinator::Snapshot::parse(serde_json::json!({
+        "profile": "Equilibrado", "capacity": 2, "jobs": 4, "cpu": 35,
+        "availableMb": 5500, "diskFreeMb": 12345, "active": false,
+        "queue": [
+            {"agent": "alpha", "project": "C:/private/repo", "kind": "heavy", "state": "waiting", "waitMs": 350},
+            {"agent": "worker-2", "project": "example", "kind": "light", "state": "running", "waitMs": null},
+            {"agent": "C:/secret/token", "project": "hidden", "kind": "light", "state": "running"}
+        ]
+    }));
+    let lines = coordinator::lines(&snapshot, 60, 6).into_iter().map(|line| line.to_string()).collect::<Vec<_>>().join("\n");
+    for observed in ["Equilibrado", "1/2 trabajos", "CPU 35%", "RAM libre 5 GiB", "alpha · en espera · pesada", "worker-2 · ejecutando · ligera"] {
+        assert!(lines.contains(observed), "missing {observed}: {lines}");
+    }
+    assert!(!lines.contains("private"));
+    assert!(!lines.contains("secret"));
+    assert!(!lines.contains("C:/"));
+}
+
+#[test]
+fn coordinator_monitor_is_quiet_when_inactive_and_fits_small_rects() {
+    let inactive = crate::tui::coordinator::Snapshot::default();
+    let lines = coordinator::lines(&inactive, 20, 2);
+    assert_eq!(lines.iter().map(|line| line.to_string()).collect::<Vec<_>>(), vec!["Sin actividad".to_owned()]);
+    assert!(coordinator::lines(&inactive, 0, 4).is_empty());
+}
+
 // ---------- T1: the typed data of the selected session ----------
 
 #[test]

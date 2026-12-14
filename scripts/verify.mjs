@@ -44,7 +44,7 @@ export function steps(level, extra = []) {
   const worktrees = ['cargo', ['test', '--manifest-path', 'crates/aether-worktrees/Cargo.toml'], '.'];
   const npmTest = [process.platform === 'win32' ? 'npm.cmd' : 'npm', ['test'], '.'];
   // `npm test` is what CI runs; quick runs the same script tests directly with node.
-  const scripts = ['node', ['--test', 'scripts/aether-profile-extension.test.cjs', 'scripts/verify.test.mjs', 'scripts/aether-compare.test.mjs', 'scripts/capture-fixtures.test.mjs', 'scripts/live-browser.test.cjs', 'scripts/npm-wrapper.test.mjs'], '.'];
+  const scripts = ['node', ['--test', 'scripts/aether-profile-extension.test.cjs', 'scripts/verify.test.mjs', 'scripts/aether-compare.test.mjs', 'scripts/capture-fixtures.test.mjs', 'scripts/live-browser.test.cjs', 'scripts/npm-wrapper.test.mjs', 'scripts/focused-verification.test.mjs'], '.'];
   // Quick type-checks both crates; the small crate's own suite drives git for over a minute, so it runs in full only.
   const worktreesCheck = ['cargo', ['check', '--manifest-path', 'crates/aether-worktrees/Cargo.toml', '--all-targets'], '.'];
   if (level === 'quick') return [['cargo', ['check', '--lib', '--tests'], 'src-tauri'], worktreesCheck, scripts];
@@ -421,6 +421,15 @@ function runStep(program, args, cwd, env) {
   });
 }
 
+// An explicit binary or a configured global profile opts standalone Node runs
+// into native scheduling. A nested runner already owns a validated lease.
+export function coordinationCommand(env, argv) {
+  const dir = semaphoreDir(env);
+  if (hasLiveLease(dir, env[SEMAPHORE_HELD_ENV])) return null;
+  if (!env.AETHER_WORKTREES_BIN && !fs.existsSync(path.join(dir, 'profile.json'))) return null;
+  return [env.AETHER_WORKTREES_BIN || 'aether-worktrees', 'coordinate', 'run', '--', process.execPath, ...argv];
+}
+
 async function main() {
   const plan = steps(level, extra);
   if (!plan) {
@@ -428,6 +437,12 @@ async function main() {
     return 2;
   }
 
+  const wrapped = coordinationCommand(process.env, process.argv.slice(1));
+  if (wrapped) {
+    const result = spawnSync(wrapped[0], wrapped.slice(1), { stdio: 'inherit', shell: false });
+    if (result.error) console.error('No se pudo iniciar el coordinador; comprueba AETHER_WORKTREES_BIN:', result.error.message);
+    return result.status ?? 1;
+  }
   const guard = acquireBuildSlot({ label: `verify.mjs ${level} (${path.basename(root)})` });
   const release = () => {
     try { guard.release(); } catch {}

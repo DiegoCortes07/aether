@@ -1,9 +1,11 @@
 # Ver, verificar e integrar worktrees y ramas, en cualquier repositorio git
 
-`aether-worktrees` hace cuatro cosas: dice **qué ramas y worktrees hay y cómo están
-respecto de la rama base** (`status`), comprueba **si un checkout pasa su
-verificación** (`verify`, rápida o completa), **compila el proyecto** (`build`) e
-**integra en la base las ramas pendientes, en orden seguro, limpiando después**
+`aether-worktrees` también permite [coordinar pruebas y compilaciones entre agentes](global-test-coordinator.md) con `coordinate`.
+
+Sus comandos de worktrees indican **qué ramas y worktrees hay y cómo están
+respecto de la rama base** (`status`), comprueban **si un checkout pasa su
+verificación** (`verify`, rápida o completa), **compilan el proyecto** (`build`) e
+**integran en la base las ramas pendientes, en orden seguro, limpiando después**
 (`integrate`). No asume `main`, ni prefijos `aether/`, ni Rust: la rama base se
 detecta o se configura, y los pasos de verificación y compilación salen de un archivo
 del repositorio o del tipo de proyecto detectado.

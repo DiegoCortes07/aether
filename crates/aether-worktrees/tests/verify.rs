@@ -431,7 +431,8 @@ fn verify_waits_visibly_when_build_semaphore_slot_is_held_and_propagates_held_en
     let repo = repo_with_config(&sandbox, r#"{ "verify": { "full": [ { "run": "git --version" } ] } }"#);
     let sem_dir = sandbox.path("sem-verify");
 
-    // Hold slot-0 in the test process, launch `aether-worktrees verify`, then release after 300ms.
+    // Release only after the child has actually seen contention. Git startup on
+    // a loaded host can exceed a fixed delay before verify even tries the slot.
     let holder_opts = aether_worktrees::semaphore::Options {
         dir: sem_dir.clone(),
         slots: 1,
@@ -450,12 +451,25 @@ fn verify_waits_visibly_when_build_semaphore_slot_is_held_and_propagates_held_en
         .env_remove("AETHER_BUILD_SEMAPHORE_HELD")
         .args(["verify", "--repo", path_arg(&repo.dir)]);
 
-    let child = command.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
-    std::thread::sleep(Duration::from_millis(300));
+    let mut child = command.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    let mut reader = std::io::BufReader::new(child.stderr.take().unwrap());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let capture = std::thread::spawn(move || {
+        use std::io::BufRead;
+        let mut text = String::new();
+        loop {
+            let start = text.len();
+            if reader.read_line(&mut text).unwrap() == 0 { break; }
+            if text[start..].contains("Esperando turno") { let _ = tx.send(()); }
+        }
+        text
+    });
+    let observed = rx.recv_timeout(Duration::from_secs(30));
     drop(guard);
 
     let output = child.wait_with_output().unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = capture.join().unwrap();
+    assert!(observed.is_ok(), "no contention observed: {stderr}");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success(), "stdout:\n{stdout}\nstderr:\n{stderr}");
     assert!(

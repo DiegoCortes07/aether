@@ -152,7 +152,7 @@ fn run(tool: &str, args: &[OsString]) -> i32 {
             crate::test_threads::apply(&mut command, args);
         }
         let options = semaphore::Options::from_env(tool);
-        match semaphore::acquire(&options, &mut |event| {
+        match semaphore::coordinator::heavy(&options, &env::current_dir().unwrap_or_default(), &mut |event| {
             if let WaitEvent::Waiting { holder_pid, .. } = event {
                 match holder_pid {
                     Some(pid) => eprintln!("aether-worktrees: {tool} is waiting for build slot held by PID {pid}"),

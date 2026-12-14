@@ -21,6 +21,7 @@ pub mod detect;
 pub mod git;
 pub mod ignored;
 pub mod integrate;
+pub mod resources;
 pub mod semaphore;
 pub mod shim;
 mod test_threads;
