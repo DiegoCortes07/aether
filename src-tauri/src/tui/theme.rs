@@ -42,31 +42,31 @@ pub(super) struct Identity {
 }
 
 /// The obsidian canvas under every panel.
-pub(super) const CANVAS: Color = Color::Rgb(0x0b, 0x0e, 0x14);
+pub(super) const CANVAS: Color = Color::Rgb(0x0b, 0x0d, 0x12);
 /// The HUD and input bars: one step above the canvas.
-pub(super) const SURFACE: Color = Color::Rgb(0x10, 0x14, 0x1d);
+pub(super) const SURFACE: Color = Color::Rgb(0x14, 0x17, 0x20);
 /// A panel border at rest.
 pub(super) const BORDER: Color = Color::Rgb(48, 54, 74);
 /// The lavender halo: AETHER while it has the input, the provider modal.
 pub(super) const FOCUS: Color = Color::Rgb(188, 150, 255);
 /// The bright cyan: the radar's halo in navigation, keys, the selection cursor, «ejecutando herramienta».
 pub(super) const CYAN: Color = Color::Rgb(0x56, 0xd4, 0xdd);
-pub(super) const EMERALD: Color = Color::Rgb(0x73, 0xda, 0xca);
-pub(super) const AMBER: Color = Color::Rgb(0xf5, 0xc2, 0x6b);
+pub(super) const EMERALD: Color = Color::Rgb(0x70, 0xd6, 0xa4);
+pub(super) const AMBER: Color = Color::Rgb(0xe9, 0xb8, 0x72);
 /// A root session that just finished its task: nothing else on the radar is this pale gold (amber is «waiting»).
 pub(super) const GOLD: Color = Color::Rgb(255, 214, 120);
-pub(super) const RUBY: Color = Color::Rgb(0xf7, 0x76, 0x8e);
+pub(super) const RUBY: Color = Color::Rgb(0xf0, 0x80, 0x80);
 /// AETHER's own hue.
-pub(super) const LAVENDER: Color = Color::Rgb(0xa7, 0x8b, 0xfa);
-pub(super) const TEXT: Color = Color::Rgb(0xe6, 0xed, 0xf3);
+pub(super) const LAVENDER: Color = Color::Rgb(0xa8, 0x9b, 0xff);
+pub(super) const TEXT: Color = Color::Rgb(0xe8, 0xea, 0xf0);
 /// Secondary text: labels, ages, hints.
-pub(super) const MUTED: Color = Color::Rgb(0x94, 0xa3, 0xb8);
+pub(super) const MUTED: Color = Color::Rgb(0x92, 0x9b, 0xad);
 /// Rules and dividers; too dark for words.
 pub(super) const FAINT: Color = Color::Rgb(64, 72, 98);
 /// The selected row.
 pub(super) const SELECTED_BG: Color = Color::Rgb(0x1b, 0x26, 0x38);
 /// The user's block in the chat.
-pub(super) const USER_BG: Color = Color::Rgb(22, 28, 52);
+pub(super) const USER_BG: Color = Color::Rgb(0x19, 0x23, 0x33);
 /// Key caps and neutral pills.
 pub(super) const PILL_BG: Color = Color::Rgb(30, 36, 60);
 /// The empty part of a bar.
@@ -260,7 +260,7 @@ const PALETTES: [Palette; 3] = [
         name: "alto-contraste",
         colours: [
             rgb(0, 0, 0), rgb(14, 14, 18), rgb(150, 150, 170), rgb(215, 185, 255), rgb(0, 230, 255), rgb(0, 240, 160), rgb(255, 214, 0), rgb(255, 110, 110),
-            rgb(220, 195, 255), rgb(255, 255, 255), rgb(190, 190, 200), rgb(110, 110, 125), rgb(30, 40, 90), rgb(22, 28, 64), rgb(40, 40, 52), rgb(45, 45, 55),
+            rgb(220, 195, 255), rgb(255, 255, 255), rgb(190, 190, 200), rgb(110, 110, 125), rgb(30, 40, 90), rgb(34, 42, 96), rgb(40, 40, 52), rgb(45, 45, 55),
             rgb(0, 0, 0), rgb(225, 225, 235), rgb(160, 140, 220),
             rgb(10, 10, 12), rgb(205, 232, 255), rgb(36, 36, 72), rgb(255, 228, 160), rgb(150, 232, 255), rgb(175, 245, 195), rgb(255, 210, 150), rgb(215, 200, 250),
             rgb(175, 220, 235), rgb(240, 210, 185),
@@ -273,7 +273,7 @@ const PALETTES: [Palette; 3] = [
         name: "claro",
         colours: [
             rgb(250, 250, 252), rgb(242, 243, 248), rgb(176, 180, 198), rgb(88, 40, 180), rgb(0, 76, 116), rgb(0, 88, 58), rgb(112, 60, 0), rgb(160, 16, 34),
-            rgb(84, 40, 172), rgb(18, 20, 32), rgb(84, 90, 110), rgb(204, 208, 220), rgb(230, 235, 250), rgb(230, 234, 248), rgb(232, 235, 244), rgb(225, 228, 236),
+            rgb(84, 40, 172), rgb(18, 20, 32), rgb(84, 90, 110), rgb(204, 208, 220), rgb(230, 235, 250), rgb(221, 228, 247), rgb(232, 235, 244), rgb(225, 228, 236),
             rgb(196, 200, 210), rgb(48, 52, 72), rgb(150, 135, 200),
             rgb(238, 240, 246), rgb(25, 60, 120), rgb(225, 229, 245), rgb(120, 70, 0), rgb(0, 85, 130), rgb(20, 105, 50), rgb(150, 70, 0), rgb(90, 70, 150),
             rgb(30, 95, 120), rgb(130, 80, 40),

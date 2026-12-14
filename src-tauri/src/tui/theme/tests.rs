@@ -2,16 +2,16 @@ use super::*;
 
 #[test]
 fn aether_palette_matches_the_hex_theme_specification() {
-    assert_eq!(CANVAS, Color::Rgb(0x0b, 0x0e, 0x14));
-    assert_eq!(SURFACE, Color::Rgb(0x10, 0x14, 0x1d));
+    assert_eq!(CANVAS, Color::Rgb(0x0b, 0x0d, 0x12));
+    assert_eq!(SURFACE, Color::Rgb(0x14, 0x17, 0x20));
     assert_eq!(SELECTED_BG, Color::Rgb(0x1b, 0x26, 0x38));
-    assert_eq!(TEXT, Color::Rgb(0xe6, 0xed, 0xf3));
-    assert_eq!(MUTED, Color::Rgb(0x94, 0xa3, 0xb8));
-    assert_eq!(LAVENDER, Color::Rgb(0xa7, 0x8b, 0xfa));
+    assert_eq!(TEXT, Color::Rgb(0xe8, 0xea, 0xf0));
+    assert_eq!(MUTED, Color::Rgb(0x92, 0x9b, 0xad));
+    assert_eq!(LAVENDER, Color::Rgb(0xa8, 0x9b, 0xff));
     assert_eq!(CYAN, Color::Rgb(0x56, 0xd4, 0xdd));
-    assert_eq!(EMERALD, Color::Rgb(0x73, 0xda, 0xca));
-    assert_eq!(AMBER, Color::Rgb(0xf5, 0xc2, 0x6b));
-    assert_eq!(RUBY, Color::Rgb(0xf7, 0x76, 0x8e));
+    assert_eq!(EMERALD, Color::Rgb(0x70, 0xd6, 0xa4));
+    assert_eq!(AMBER, Color::Rgb(0xe9, 0xb8, 0x72));
+    assert_eq!(RUBY, Color::Rgb(0xf0, 0x80, 0x80));
 }
 
 #[test]
@@ -60,11 +60,11 @@ fn every_state_has_its_glyph_and_semantic_colour() {
 
 #[test]
 fn the_palette_is_the_one_s26_names() {
-    assert_eq!([CANVAS, SURFACE], [Color::Rgb(0x0b, 0x0e, 0x14), Color::Rgb(0x10, 0x14, 0x1d)]);
+    assert_eq!([CANVAS, SURFACE], [Color::Rgb(0x0b, 0x0d, 0x12), Color::Rgb(0x14, 0x17, 0x20)]);
     assert_eq!([BORDER, FOCUS, CYAN], [Color::Rgb(48, 54, 74), Color::Rgb(188, 150, 255), Color::Rgb(0x56, 0xd4, 0xdd)]);
-    assert_eq!([EMERALD, AMBER, RUBY, LAVENDER], [Color::Rgb(0x73, 0xda, 0xca), Color::Rgb(0xf5, 0xc2, 0x6b), Color::Rgb(0xf7, 0x76, 0x8e), Color::Rgb(0xa7, 0x8b, 0xfa)]);
-    assert_eq!([TEXT, MUTED], [Color::Rgb(0xe6, 0xed, 0xf3), Color::Rgb(0x94, 0xa3, 0xb8)]);
-    assert_eq!([SELECTED_BG, USER_BG], [Color::Rgb(0x1b, 0x26, 0x38), Color::Rgb(22, 28, 52)]);
+    assert_eq!([EMERALD, AMBER, RUBY, LAVENDER], [Color::Rgb(0x70, 0xd6, 0xa4), Color::Rgb(0xe9, 0xb8, 0x72), Color::Rgb(0xf0, 0x80, 0x80), Color::Rgb(0xa8, 0x9b, 0xff)]);
+    assert_eq!([TEXT, MUTED], [Color::Rgb(0xe8, 0xea, 0xf0), Color::Rgb(0x92, 0x9b, 0xad)]);
+    assert_eq!([SELECTED_BG, USER_BG], [Color::Rgb(0x1b, 0x26, 0x38), Color::Rgb(0x19, 0x23, 0x33)]);
     assert_eq!(NIGHT, CANVAS, "the orbit shares the conversation canvas");
 }
 

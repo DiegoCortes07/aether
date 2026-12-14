@@ -252,6 +252,26 @@ pub(crate) const CHAT_BESIDE: u16 = 80;
 pub(crate) const RIGHT_FROM: u16 = RAIL_W + RAIL_GUTTER + CHAT_BESIDE + RIGHT_W + RIGHT_GUTTER;
 /// The layout never gives the chat fewer columns than this (S14).
 pub(crate) const CHAT_MIN: u16 = 60;
+/// The widest column the conversation and its composer are read in, the conversation's own margins included: past it
+/// the spare columns are margins at both sides, so a line never runs the width of a large screen.
+pub(crate) const READING_MAX: u16 = 100;
+/// The margins of a conversation narrower than that column: generous from the first width, none under the second, where
+/// every cell is needed for words.
+const READING_GUTTERS: [(u16, u16); 2] = [(84, 4), (64, 2)];
+
+/// The column `area` is read in: its middle `READING_MAX` columns at most, with the same margin at both sides
+/// (`READING_GUTTERS`). What draws the conversation, what tests a click on it and the composer under it all take it from
+/// here, so the words and the box share their edges. The classic interface keeps every column: its panel is a box that
+/// is already narrow, with its bar under the whole screen.
+pub(crate) fn reading(area: Rect) -> Rect {
+    if !super::interface::rail() {
+        return area;
+    }
+    let gutter = READING_GUTTERS.iter().find(|(from, _)| area.width >= *from).map_or(0, |(_, gutter)| *gutter);
+    let width = area.width.saturating_sub(2 * gutter).min(READING_MAX);
+    Rect::new(area.x + (area.width - width) / 2, area.y, width, area.height)
+}
+
 /// The fewest rows the rail layout is drawn in; under it, the classic one.
 const RAIL_MIN_HEIGHT: u16 = 16;
 /// The full orbit + project/activity + quota stack needs enough vertical room to keep each section distinct.
@@ -269,8 +289,8 @@ pub(crate) fn is_rail(p: &Panels) -> bool {
 /// rows. One sheet with no HUD row (`hud` is empty at the top, so `modal_body` starts at the top): left, the rail
 /// (`RAIL_W`); right, from `RIGHT_FROM`, a column of `RIGHT_W` (the planet and the quotas), and under that width one
 /// line over the chat for the quotas instead; between them the chat, which takes every column they leave (it grows
-/// with the screen and is never under `CHAT_MIN`), its input box under it (the only box on the screen) and a row of
-/// quiet hints under that.
+/// with the screen and is never under `CHAT_MIN`), its input box under it (the only box on the screen), as wide as the
+/// column the conversation is read in (`reading`), and a row of quiet hints under that.
 ///
 /// The chat and the rail are drawn without boxes, but `aether` and `radar` are given one cell larger on every side
 /// than what is drawn, as if they had one: every hit-test that takes the inside of the panel's block (the chat's
@@ -303,7 +323,8 @@ pub(crate) fn rail(area: Rect, input_rows: u16) -> Option<Panels> {
     let hints_y = y.saturating_add(height.saturating_sub(2));
     let box_y = hints_y.saturating_sub(rows).saturating_sub(2);
     // From the top: a margin row, the quota line (without the right column), the row over the chat and its rule.
-    let top = y.saturating_add(if right { 3 } else { 4 });
+    // In concentration (`columns::focused`) there is neither that row nor its rule: the conversation starts at once.
+    let top = y.saturating_add(if columns::focused() { 2 } else if right { 3 } else { 4 });
     let chat = Rect::new(chat_x, top, chat_w, box_y.saturating_sub(1).saturating_sub(top));
     let quota = if right {
         Rect::new(x.saturating_add(width.saturating_sub(1).saturating_sub(right_w)), y.saturating_add(1), right_w, hints_y.saturating_sub(y).saturating_sub(1))
@@ -313,18 +334,21 @@ pub(crate) fn rail(area: Rect, input_rows: u16) -> Option<Panels> {
         Rect::new(chat_x, y.saturating_add(1), chat_w, 1)
     };
     let list = Rect::new(x.saturating_add(1), y.saturating_add(RAIL_TOP), rail_w, hints_y.saturating_sub(y).saturating_sub(RAIL_TOP));
+    let aether = {
+        let left_border = u16::from(rail_w > 0);
+        let right_edge = chat.right().saturating_add(1).min(x.saturating_add(width));
+        let left_edge = chat.x.saturating_sub(left_border);
+        Rect::new(left_edge, chat.y.saturating_sub(1), right_edge.saturating_sub(left_edge), chat.height.saturating_add(2))
+    };
+    // The composer stands on the column the conversation above it is read in: the inside of `aether`, as it is drawn.
+    let column = reading(Rect::new(aether.x.saturating_add(1), chat.y, aether.width.saturating_sub(2), chat.height));
     Some(Panels {
         hud: Rect::new(x, y, width, 0),
         radar: if rail_w == 0 { Rect::new(x, y, 0, 0) } else { Rect::new(list.x.saturating_sub(1), list.y.saturating_sub(1), list.width.saturating_add(2), list.height.saturating_add(2)) },
         quota,
         detail: sheet(area),
-        aether: {
-            let left_border = u16::from(rail_w > 0);
-            let right_edge = chat.right().saturating_add(1).min(x.saturating_add(width));
-            let left_edge = chat.x.saturating_sub(left_border);
-            Rect::new(left_edge, chat.y.saturating_sub(1), right_edge.saturating_sub(left_edge), chat.height.saturating_add(2))
-        },
-        input: Rect::new(chat_x.saturating_add(2), box_y.saturating_add(1), chat_w.saturating_sub(4), rows),
+        aether,
+        input: Rect::new(column.x.saturating_add(2), box_y.saturating_add(1), column.width.saturating_sub(4), rows),
     })
 }
 

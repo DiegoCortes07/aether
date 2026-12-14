@@ -2281,21 +2281,19 @@ where
                     let screen = inbox_screen_of(board, &entries);
                     inbox::render(frame, &board.inbox, &entries, screen.as_deref(), crate::collector::now_ms());
                 }
-                if let Some(selection) = selection {
-                    if let (Screen::Panels(p), Some(panel)) = (screen_of(frame.area(), state, body), panel) {
-                        if let Some(area) = panel.transcript_area(theme::block(AETHER_TITLE).inner(chat_pane(&p))) {
-                            if selection.logical_bound() {
-                                selection.refresh(panel.rendered_rows());
-                                selection.viewport(area, panel.transcript_top(), None);
-                                if !selection.held() && !selection.is_empty() && state.modal.is_none()
-                                    && state.secret.is_none() && !state.command_mode && state.search_view().is_none()
-                                    && state.find_query().is_none() && !board.inbox.is_open() && !board.window_open()
-                                    && panel.selected_response(selection).is_some() {
-                                    answer_actions::render(frame, p.aether);
-                                }
-                            }
-                        }
+                let mut selection = selection;
+                if let (Screen::Panels(p), Some(panel)) = (screen_of(frame.area(), state, body), panel) {
+                    let area = panel.transcript_area(theme::block(AETHER_TITLE).inner(chat_pane(&p)));
+                    if let (Some(area), Some(selection)) = (area, selection.as_deref_mut().filter(|selection| selection.logical_bound())) {
+                        selection.refresh(panel.rendered_rows());
+                        selection.viewport(area, panel.transcript_top(), None);
                     }
+                    // What can be done with the passage selected, or with the message chosen.
+                    if area.is_some() && answer_actions::free(state) && !board.inbox.is_open() && !board.window_open() {
+                        answer_actions::render(frame, answer_actions::row(&p), &answer_actions::offered(selection.as_deref_mut(), panel));
+                    }
+                }
+                if let Some(selection) = selection {
                     text = selection.text(frame.buffer_mut());
                     selection.paint(frame.buffer_mut());
                 }
@@ -2758,8 +2756,7 @@ where
                 selection = None;
                 Action::Redraw
             }
-            Some(Event::Key(key)) if key.kind == KeyEventKind::Press && key.modifiers == event::KeyModifiers::ALT
-                && matches!(key.code, KeyCode::Char('1'..='5' | '[' | ']')) && interface::rail()
+            Some(Event::Key(key)) if key.kind == KeyEventKind::Press && layout::columns::is_key(key) && interface::rail()
                 && state.modal.is_none() && state.secret.is_none() && !board.window_open() && attached.is_none() => {
                 if let (Some(Err(err)), Some(panel)) = (layout::columns::handle_key(key), panel.as_mut()) {
                     panel.tell_transient(format!("No se guardaron las columnas: {err}"));
@@ -2864,14 +2861,16 @@ where
                     (Some(keys::VoiceKey::Stop), Some(panel)) if state.modal.is_none() && state.secret.is_none() => panel.voice_escape(),
                     _ => false,
                 };
-                let special = if state.modal.is_none() && state.secret.is_none() && !state.command_mode
-                    && !state.window && state.search_view().is_none() && state.find_query().is_none()
-                    && key.kind == KeyEventKind::Press && key.modifiers == crossterm::event::KeyModifiers::ALT {
+                let special = if answer_actions::free(&state) && !state.window && key.kind == KeyEventKind::Press {
                     panel.as_mut().is_some_and(|p| {
-                        if let (Some(choice), Some(s)) = (answer_actions::key(key), previous.as_mut().filter(|s| !s.is_empty())) {
-                            if answer_actions::apply(choice, s, p, &mut state) { return true; }
+                        if let Some(choice) = answer_actions::key(key) {
+                            if answer_actions::apply(choice, previous.as_mut().filter(|s| !s.is_empty()), p, &mut state) { return true; }
                         }
+                        // Esc only lets go of the message chosen: it has nothing else to leave while there is one.
+                        if key.code == crossterm::event::KeyCode::Esc { return p.unpick(); }
+                        if key.modifiers != crossterm::event::KeyModifiers::ALT { return false; }
                         match key.code {
+                            crossterm::event::KeyCode::Char('m' | 'M') => p.pick_previous(),
                             crossterm::event::KeyCode::Char('u' | 'U') => p.fold_user(None),
                             crossterm::event::KeyCode::Char('g' | 'G') => { p.jump_quote(state.quote.as_deref()); true }
                             _ => false,
@@ -2895,6 +2894,10 @@ where
                     Action::PasteImage => paste_image_first(&mut state, panel.as_mut()),
                     other => other,
                 } };
+                // Any other key lets go of the message chosen, as it ends a selection: what is typed now is not about it.
+                // Only reading on keeps it.
+                let unselected = unselected || (!special && key.kind != KeyEventKind::Release && !matches!(action, Action::ChatScroll(_))
+                    && panel.as_mut().is_some_and(|panel| panel.unpick()));
                 // «Riel · Órbita»: Enter on an agent opens its hosted terminal, by the route `o` takes in the classic
                 // interface (with none to open the chat says so, as it does for `o`); on a project it folds it, as before.
                 let action = if action == Action::Select && interface::rail() && !board.selection.selected_is_header() { Action::OpenTerminal } else { action };
@@ -2959,7 +2962,10 @@ where
                     selection.extend(Position::new(event.column, event.row));
                     selection.release();
                     copy = !selection.is_empty();
-                    if copy { Action::Redraw } else { Action::None }
+                    // A click chooses the message under it; a passage takes the place of the one chosen.
+                    let clicked = selection.clicked_row().filter(|_| answer_actions::free(&state));
+                    let chosen = panel.as_mut().is_some_and(|panel| match clicked { Some(row) => panel.pick(row), None => copy && panel.unpick() });
+                    if copy || chosen { Action::Redraw } else { Action::None }
                 }
                 None => Action::None,
             },
@@ -2981,13 +2987,16 @@ where
                         _ => None,
                     }
                 } else { None };
+                // A press anywhere but on the conversation or on its actions lets go of the message chosen.
+                let mut dropped = false;
                 let control = if matches!(event.kind, MouseEventKind::Down(MouseButton::Left))
                     && state.modal.is_none() && state.secret.is_none() && !board.window_open() {
                     let at = Position::new(event.column, event.row);
                     if let (Screen::Panels(p), Some(panel)) = (screen, panel.as_mut()) {
-                        let clicked = selection.as_mut().filter(|s| !s.held() && !s.is_empty()).is_some_and(|s| {
-                            answer_actions::hit(p.aether, at).is_some_and(|c| answer_actions::apply(c, s, panel, &mut state))
-                        });
+                        let mut passage = selection.as_mut().filter(|s| !s.held() && !s.is_empty());
+                        let offered = answer_actions::offered(passage.as_deref_mut(), panel);
+                        let clicked = answer_actions::hit(answer_actions::row(&p), &offered, at).is_some_and(|choice| answer_actions::apply(choice, passage, panel, &mut state));
+                        dropped = !clicked && !transcript.is_some_and(|area| area.contains(at)) && panel.unpick();
                         let satellite = board.content().filter(|_| !clicked && state.inspector == inspector::View::General
                             && p.quota.height > 1 && p.quota.contains(at))
                             .and_then(|c| orbit_hit_map(p.quota, &c.tree, c.selected, &c.travel, c.phase)
@@ -3017,6 +3026,7 @@ where
                 } else { None };
                 let unselected = matches!(event.kind, MouseEventKind::Down(MouseButton::Left))
                     && selection.replace(selection::Selection::in_transcript(Position::new(event.column, event.row), transcript)).is_some_and(|s| !s.is_empty());
+                let unselected = unselected || dropped;
                 if matches!(event.kind, MouseEventKind::Down(MouseButton::Left)) {
                     if let (Some(selection), Some(panel)) = (selection.as_mut(), panel.as_ref()) {
                         selection.bind(panel.rendered_rows(), panel.transcript_top());
@@ -3597,7 +3607,6 @@ fn open_picker(picker: &mut Picker, panel: Option<&Panel>) {
 
 const SIN_LECTURA: &str = "sin lectura";
 const AETHER_TITLE: &str = "✦ AETHER";
-const RAIL_AETHER_TITLE: &str = "✦ Aether";
 
 /// The AETHER panel with its engine and model in the title (T3, S11): `✦ AETHER · <engine> · <model>`. `AETHER_TITLE` stays the
 /// key every match arm uses; only this drawing adds the label. Cut with «…» when the panel is too narrow for it (the two border
@@ -3777,7 +3786,7 @@ fn chat_pane(p: &layout::Panels) -> Rect {
 #[allow(clippy::too_many_arguments)]
 fn render_rail(frame: &mut Frame, p: &layout::Panels, state: &State, content: &Content, panel: Option<&Panel>, quota: &Quota, label: Option<&str>, bar: &'static [shortcuts::Hint]) {
     let list = theme::block("Radar").inner(p.radar);
-    let chat_area = theme::block(RAIL_AETHER_TITLE).inner(p.aether);
+    let chat_area = theme::block(AETHER_TITLE).inner(p.aether);
     let focus = state.focus == Focus::Input && state.modal.is_none();
     let quiet = Style::new().fg(theme::MUTED);
     // AETHER in pixels over the rail (S9), as lit glass, and its reflection on the row of air under it unless the
@@ -3799,7 +3808,12 @@ fn render_rail(frame: &mut Frame, p: &layout::Panels, state: &State, content: &C
         (None, Focus::Navigation) => Lit::Rail,
         (None, Focus::Input) => Lit::Chat,
     };
-    render_constellation(frame.buffer_mut(), p, lit);
+    // Concentration (`layout::columns::focused`) is the conversation and its composer: no line parts them from anything,
+    // nothing is named over them, and the only hint is the way out. A mode in force is still said: it is what AETHER may do.
+    let alone = layout::columns::focused();
+    if !alone {
+        render_constellation(frame.buffer_mut(), p, lit);
+    }
     if !p.radar.is_empty() {
         render_radar(frame, p.radar, content, theme::Halo::Idle, false);
     }
@@ -3819,11 +3833,12 @@ fn render_rail(frame: &mut Frame, p: &layout::Panels, state: &State, content: &C
             render_peek(frame, Rect::new(list.x, top, list.width, list.y + list.height - top), session);
         }
     }
-    // Over the chat and its rule: the engine at the left and, at the right, the mode in force. Nothing else.
+    // Over the chat and its rule: the engine at the left and, at the right, the mode in force. Nothing else: AETHER's name
+    // is over the rail and signs each answer, and the model and its effort are the composer's, where they are changed.
     let top = Rect::new(chat_area.x, p.aether.y.saturating_sub(1), chat_area.width, 1);
-    let brand = Span::styled(RAIL_AETHER_TITLE, Style::new().fg(theme::LAVENDER).add_modifier(Modifier::BOLD));
-    let configured = label.map(|name| format!("  ·  {name}")).unwrap_or_default();
-    frame.render_widget(Paragraph::new(Line::from(vec![brand, Span::styled(configured, quiet)])), top);
+    if let Some(engine) = label.filter(|_| !alone).and_then(|label| label.split(" · ").next()).filter(|name| !name.is_empty()) {
+        frame.render_widget(Paragraph::new(format!(" {engine}")).style(quiet), top);
+    }
     let chat = hud::Chat { plan: panel.is_some_and(Panel::plan_mode), auto: panel.and_then(Panel::autonomy_badge).map(str::to_owned) };
     let mut modes = Vec::new();
     for pill in hud::modes(&chat, panel.is_some_and(Panel::edits_mode)) {
@@ -3842,6 +3857,7 @@ fn render_rail(frame: &mut Frame, p: &layout::Panels, state: &State, content: &C
     // The key hints under it, quiet: the key a little brighter than its word, no caps.
     let hints_y = input_box.y + input_box.height;
     if hints_y < frame.area().y + frame.area().height {
+        let bar = if alone && bar == shortcuts::BAR_ENTRADA { shortcuts::BAR_CONCENTRACION } else { bar };
         let mut spans = Vec::new();
         for hint in bar {
             if !spans.is_empty() {
@@ -4610,7 +4626,7 @@ fn input_rows(state: &State, area: Rect, attached: Option<bool>) -> u16 {
             Screen::TooSmall(_) => 0,
         },
     };
-    let width = width.saturating_sub(mode(state).width() as u16 + 1);
+    let width = width.saturating_sub(mode_cells(state));
     if width == 0 { return 1; }
     let (rows, _, _) = wrapped_draft(state, width, Span::raw(PROMPT), Style::default());
     (rows.len() + usize::from(state.quote.is_some())).min(usize::from(layout::INPUT_MAX_ROWS)) as u16
@@ -4884,7 +4900,9 @@ const SEARCH_NONE: &str = "sin coincidencias";
 /// Cells a tab of the draft is drawn with.
 const TAB_CELLS: usize = 4;
 
-/// The mode badge of the input row (S26), like a modal editor's: what the keys do right now.
+/// The mode badge of the input row (S26), like a modal editor's: what the keys do right now. In «Riel · Órbita» plain
+/// typing has none (an empty span): the lit box, the prompt and the cursor say it, and a badge only speaks when the keys
+/// do something else.
 fn mode(state: &State) -> Span<'static> {
     match state.modal {
         // The help window wears the halo of a floating window, like the picker.
@@ -4909,8 +4927,14 @@ fn mode(state: &State) -> Span<'static> {
         Focus::Input if state.command_mode || state.input.starts_with('/') => theme::badge("CMD", theme::AMBER),
         // A typed `!` (terminal-manager S14, keys rule 24): Enter runs the line as a shell command.
         Focus::Input if state.input.starts_with(keys::SHELL_BANG) => theme::badge("SHELL", theme::RUBY),
+        Focus::Input if interface::rail() => Span::raw(""),
         Focus::Input => theme::badge("INPUT", theme::LAVENDER),
     }
+}
+
+/// The cells `mode` takes at the left of the input row: its badge and a blank, or none at all.
+fn mode_cells(state: &State) -> u16 {
+    match u16::try_from(mode(state).width()).unwrap_or(u16::MAX) { 0 => 0, width => width.saturating_add(1) }
 }
 
 /// Input row: the mode badge, then the key bar of the context (`bar`, terminal-manager S10) or the prompt. With nothing
@@ -4935,7 +4959,7 @@ fn render_input(frame: &mut Frame, state: &State, area: Rect, bar: &'static [sho
         area.height -= 1;
     }
     let badge = mode(state);
-    let badge_width = u16::try_from(badge.width() + 1).unwrap_or(u16::MAX).min(area.width);
+    let badge_width = mode_cells(state).min(area.width);
     frame.render_widget(Paragraph::new(Line::from(badge)), Rect::new(area.x, area.y, badge_width, area.height));
     let area = Rect::new(area.x + badge_width, area.y, area.width - badge_width, area.height);
     // An armed quit (keys rule 2) says so in every mode, over whatever the bar showed.

@@ -14,15 +14,15 @@ Ctrl+End returns to the live end. Jumping never replaces or sends your draft.
 Click a **▸** title to read the detail below it. Click **▾** to close it.
 With the input focused, **Alt+S** moves the underline from title to title.
 **Alt+O** toggles the underlined section, or the first visible title if none
-is selected. **Ctrl+O** still controls tool activity. None of these asks the
+is selected. **Ctrl+O** opens the line of work of the turn. None of these asks the
 model to regenerate text.
 
 Only final replies with Markdown headings are candidates. The introduction
 stays visible, as does the first section if the answer starts with a heading.
 Short notes, code fences, confirmation cards, errors, and sections marked
 as conclusions, questions or warnings are not folded. A long streamed reply
-you were already reading stays expanded when it finishes, except for its
-sources, which are always closed until you open them.
+you were already reading stays expanded when it finishes. Its sources are counted in
+the line of the turn and listed once you open it.
 
 **Ctrl+F** temporarily opens the details while there is a search term.
 Close search to restore your open sections. Folding never edits the answer:
@@ -54,25 +54,57 @@ The conversation shows what was said and little else. Two blank rows part one
 turn from the next; inside a turn, one row parts your message, the summary of
 the tools it used and the answer.
 
-Your messages are right-aligned, compact bubbles. When a local send time is available,
-it is part of the bubble's upper edge (`╭──── 21:15 ─╮`); it never substitutes a
-guessed time, and a bubble too narrow for it has a plain edge. Long messages
+Text is read in a centred column, 100 cells wide at most, and the composer stands on the same column.
+On a large screen the rest is margin. **F7** leaves only that column on the screen; press it again to
+get the other columns back.
+
+Your messages are at the right on a surface of their own, with no border. When a local send time is available
+it stands beside the first row; it never substitutes a guessed time, and a narrow panel leaves it out. Long messages
 show their first three wrapped rows and an exact `Mostrar N líneas más` count. Expanding
 the fold does not change the message sent to Aether.
 
-Finished answers keep readable Markdown under Aether's mark, with no header row and no
-row for how long they took.
+Each turn of Aether's is signed once:
 
-A `Fuentes consultadas` section is always a fold of its own, closed until you open it:
-one quiet row that counts the sources (`▸ 3 fuentes consultadas`). Click it, or use
-**Alt+S** and **Alt+O**, to read the full list. Once open, the same row also says what the
-turn reported about the answer and nothing it did not report: the model, the effort and
-how long the answer took (`▾ 3 fuentes consultadas · deepseek-v4-flash · high · 8,4 s`).
-The one fact said unasked is a change of model: an answer that came from another model
-than the answer before it names that model on the closed row, or on a quiet row of its own
-when it has no sources. A source fold stays separate from tool activity, so opening it
-never opens tool details.
+```text
+ ✦ Aether  deepseek-v4-flash
+ ▸ 3 pasos · agentes, sesiones y git · 3 fuentes · 8,4 s
 
-Quoted context appears inside the user bubble behind a violet rail. The raw quoted
+   Sigue en curso: falta la última prueba.
+```
+
+- **The model** is the one the engine reported for that answer. With no report there is only the name.
+- **The line under it** is everything that led to the answer: how many calls and about what, how many sources
+  the answer cites, how long the turn took and whether a call failed. It says only what was measured or
+  reported, and a turn with none of it has no line.
+- **Ctrl+O, or a click on the line,** opens it: every call with what it acted on and its time, what Aether
+  said on the way, the list of sources and the effort. The same again closes it.
+- While Aether works, the last row says what it is doing behind a star that slowly breathes.
+
+## Act on a message
+
+Click a message, or press **Alt+M** to take the newest one in view and then the one before it each time. A lavender
+rail marks it and the row over the composer says what can be done with it:
+
+| Action | Key | On |
+| --- | --- | --- |
+| Copiar | **Alt+Y** | any message, whole |
+| Citar | **Alt+C** | an answer: the composer shows the quote |
+| Regenerar | **Alt+R** | an answer: new wording, text only, no tools |
+| Código | **Alt+Shift+Y** | an answer with a code block: copies the last one |
+| Detalles | **Alt+O** | an answer whose turn has a line to open |
+| Editar y reenviar | **Alt+E** | your message: back to the composer, which must be empty |
+
+**Esc** or a click elsewhere lets go of it, and so does typing. Dragging over part of an answer still works
+on that passage alone.
+
+## Decide with the consequences in view
+
+A card that waits for you says **necesita tu autorización** beside its title and ends with **Si autorizas**:
+what really follows from a yes, such as whether code leaves your machine, whether an agent works in its own folder or in
+yours, and what `/undo` can or cannot take back. These are facts of the operation, not a guess about what the
+agent will do. They change nothing about how you answer or what a yes authorizes. An operation whose own
+sentence already says everything has no such block.
+
+Quoted context appears inside your message behind a violet rail. The raw quoted
 text remains part of the sent message, so copying, history, search and citation use
 the original content.

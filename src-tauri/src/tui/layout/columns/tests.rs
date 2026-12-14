@@ -84,6 +84,98 @@ fn collapsed_presets_keep_the_chat_in_bounds_and_remove_the_collapsed_panel() {
     }
 }
 
+/// The rail interface for the length of a test.
+struct Rail;
+impl Rail {
+    fn on() -> Self {
+        crate::tui::interface::set(crate::tui::interface::Interface::Rail);
+        Self
+    }
+}
+impl Drop for Rail {
+    fn drop(&mut self) {
+        crate::tui::interface::set(crate::tui::interface::Interface::Classic);
+        replace(Preference::default());
+    }
+}
+
+/// The conversation is read in a centred column, never wider than `READING_MAX`, whatever the columns beside it, and the
+/// composer's box stands on that very column.
+#[test]
+fn the_conversation_is_read_in_a_centred_column_and_the_composer_stands_on_it() {
+    let _rail = Rail::on();
+    for preset in Preset::ALL {
+        replace(Preference::preset(preset));
+        for width in 100..=320 {
+            let panels = super::super::rail(Rect::new(0, 0, width, 48), 1).unwrap();
+            let inner = Rect::new(panels.aether.x + 1, panels.aether.y + 1, panels.aether.width - 2, panels.aether.height - 2);
+            let body = crate::tui::universe::layout(inner).body;
+            let composer = super::super::input_box(panels.input);
+            let name = format!("{preset:?} at {width}");
+            assert_eq!((composer.x, composer.width), (body.x, body.width), "{name}");
+            assert!(body.width <= super::super::READING_MAX, "{name}: {body:?}");
+            assert!((body.x - inner.x).abs_diff(inner.right() - body.right()) <= 1, "{name}: centred, {body:?} in {inner:?}");
+            assert!(inner.width < 108 || body.width == super::super::READING_MAX, "{name}: no column is wasted, {body:?} in {inner:?}");
+        }
+    }
+}
+
+#[test]
+fn the_classic_interface_keeps_every_column_of_its_panel() {
+    let panel = Rect::new(3, 2, 180, 30);
+    assert_eq!(super::super::reading(panel), panel);
+}
+
+/// Concentration is the conversation alone, and the key that enters it gives back the columns it hid: a preset under its
+/// own name, a split set by hand as it was. F7 and Alt+2 do the same.
+#[test]
+fn concentration_is_left_with_its_own_key_for_the_columns_it_hid() {
+    let _rail = Rail::on();
+    let f7 = KeyEvent::new(KeyCode::F(7), KeyModifiers::NONE);
+    let alt2 = KeyEvent::new(KeyCode::Char('2'), KeyModifiers::ALT);
+    let by_hand = Preference { preset: Preset::Custom, left: 22, right: 31, restore_left: 22, restore_right: 31 };
+    let half = Preference { preset: Preset::Custom, left: 0, right: 31, restore_left: 18, restore_right: 31 };
+    for before in [Preference::preset(Preset::Conversation), Preference::preset(Preset::Supervision), Preference::preset(Preset::Reading), by_hand, half] {
+        for (enter, leave) in [(f7, f7), (alt2, f7), (f7, alt2), (alt2, alt2)] {
+            replace(before);
+            assert!(is_key(enter) && handle_key(enter).is_some());
+            assert!(focused(), "{before:?}");
+            assert_eq!(current().ratios(), (0, 100, 0));
+            // Saved and read back by the next start, it still knows the way out.
+            let read = Preference::from_value(&current().to_value()).expect("a saved concentration is valid");
+            assert_eq!(read, current());
+            handle_key(leave);
+            assert_eq!((current().preset, current().ratios()), (before.preset, before.ratios()), "back from concentration");
+        }
+    }
+    // One saved before it remembered anything leaves for the conversation's own columns.
+    replace(Preference::from_value(&json!({"preset":"focus","left":0,"right":0,"restore_left":18,"restore_right":18})).unwrap());
+    handle_key(f7);
+    assert_eq!(current(), Preference::default());
+}
+
+/// Concentration entered with a side already hidden remembers no width for it: opening that side gives it its usual one.
+#[test]
+fn a_side_hidden_before_concentration_still_opens_with_its_key() {
+    replace(Preference::preset(Preset::Reading));
+    let _ = toggle_focus();
+    let _ = toggle(Side::Left);
+    assert_eq!(current().left, DEFAULT.left);
+    assert!(!focused(), "a column beside the chat is not concentration");
+    replace(Preference::default());
+}
+
+/// Only its own keys are taken from the chat: a letter with Alt, or F7 with a modifier, goes where it went.
+#[test]
+fn the_column_keys_are_f7_and_alt_with_a_digit_or_a_bracket() {
+    for key in ['1', '2', '3', '4', '5', '[', ']'] {
+        assert!(is_key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::ALT)), "{key}");
+        assert!(!is_key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE)), "{key}");
+    }
+    assert!(!is_key(KeyEvent::new(KeyCode::Char('6'), KeyModifiers::ALT)));
+    assert!(!is_key(KeyEvent::new(KeyCode::F(7), KeyModifiers::SHIFT)));
+}
+
 #[test]
 fn wide_layout_width_arithmetic_handles_the_largest_terminal_dimension() {
     replace(Preference::default());

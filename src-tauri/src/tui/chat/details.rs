@@ -1,6 +1,6 @@
 //! Only the projection is folded. The cache still owns the complete Markdown rows;
 //! identical answers share those rows but do not share their open sections.
-use super::{base, Line, Modifier, Span, LAVENDER, MUTED};
+use super::{base, Line, Modifier, Span, LAVENDER};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 #[derive(Default, Debug)]
@@ -12,6 +12,8 @@ pub(super) struct Details {
     pub answer_meta: HashMap<usize, AnswerMeta>,
     /// Long user entries expanded by the existing detail-toggle input path.
     pub user_expanded: HashSet<usize>,
+    /// The message chosen to act on (`panel::pick`), by its current log entry index.
+    pub picked: Option<usize>,
 }
 
 impl Details {
@@ -27,6 +29,7 @@ impl Details {
             .filter_map(|(index, meta)| remap(index).map(|i| (i, meta))).collect();
         self.user_expanded = std::mem::take(&mut self.user_expanded).into_iter()
             .filter_map(remap).collect();
+        self.picked = self.picked.and_then(remap);
     }
 }
 
@@ -118,13 +121,23 @@ pub(super) struct View<'a> {
     pub reply: usize,
     pub state: &'a Details,
     pub titles: Vec<Title>,
-    /// Cells a row of the answer has after its margin and its indent: what the footnote may take.
-    pub room: usize,
-    /// What the engine reported about this answer (`speakers::answer_facts`). Read on demand: beside the sources once
-    /// they are open.
-    pub facts: Option<String>,
-    /// The model of this answer when it is not the one that gave the answer before it: the one fact said unasked.
-    pub switched: Option<String>,
+    /// The sources of the answer, taken out of its rows: the line of the turn counts them and opens them (`lay`).
+    pub sources: Option<Sources>,
+}
+
+/// The sources an answer ends with.
+pub(super) struct Sources {
+    /// The fold they are, as a `Title` has it.
+    pub id: (usize, usize),
+    pub count: usize,
+    pub open: bool,
+    /// Every row of them, without their heading.
+    pub rows: Vec<Line<'static>>,
+}
+
+/// Drops the blank rows `rows` ends with.
+fn trim_end(rows: &mut Vec<Line<'static>>) {
+    while rows.last().is_some_and(|row| row.spans.iter().all(|span| span.content.trim().is_empty())) { rows.pop(); }
 }
 
 impl View<'_> {
@@ -136,46 +149,25 @@ impl View<'_> {
             let toggled = open.toggles.contains(&h.source);
             out.extend_from_slice(&rows[from..h.first]);
             let first = out.len();
-            // The sources are closed until asked for, even under a reply that was being read while it arrived.
-            let expanded = self.state.searching || if h.source_count.is_some() { toggled } else { open.keep_reading ^ toggled };
             if let Some(count) = h.source_count {
-                // One quiet row, whatever the heading said and however many rows it took.
-                let mut title = rows[h.first].clone();
-                title.spans.truncate(2);
-                title.spans.extend(self.footnote(count, expanded));
-                out.push(title);
-            } else {
-                out.extend_from_slice(&rows[h.first..h.body]);
-                // The mark replaces the two-cell indent, never the title's text.
-                out[first].spans[1] = Span::styled(if expanded { "▾ " } else { "▸ " }, base().fg(LAVENDER).add_modifier(Modifier::BOLD));
+                // Not a section of the answer: closed until asked for, even under a reply that was being read while it
+                // arrived, and no row of it stays here.
+                let mut sources = rows[h.body..h.end].to_vec();
+                trim_end(&mut sources);
+                trim_end(&mut out);
+                self.sources = Some(Sources { id: (self.reply, h.source), count, open: toggled, rows: sources });
+                from = h.end;
+                continue;
             }
+            let expanded = self.state.searching || (open.keep_reading ^ toggled);
+            out.extend_from_slice(&rows[h.first..h.body]);
+            // The mark replaces the two-cell indent, never the title's text.
+            out[first].spans[1] = Span::styled(if expanded { "▾ " } else { "▸ " }, base().fg(LAVENDER).add_modifier(Modifier::BOLD));
             // Relative row here. The log converts it to a bottom-relative offset.
             self.titles.push(Title { id: (self.reply, h.source), up: first, height: out.len() - first });
             from = if expanded { h.body } else { h.end };
         }
         out.extend_from_slice(&rows[from..]);
         out
-    }
-
-    /// The row the sources of a turn fold into: how many there are and, once open, what the engine reported about the
-    /// answer. Closed it names the model only when the answer came from another one than the answer before it.
-    fn footnote(&mut self, count: usize, expanded: bool) -> Vec<Span<'static>> {
-        let quiet = base().fg(MUTED);
-        let mut words = if count == 1 { "1 fuente consultada".to_owned() } else { format!("{count} fuentes consultadas") };
-        let said = if expanded { self.facts.clone().or_else(|| self.switched.clone()) } else { self.switched.clone() };
-        // Said here, or part of what the open sources say: never a row of its own as well.
-        self.switched = None;
-        if let Some(said) = said { words = format!("{words} · {said}"); }
-        vec![
-            Span::styled(if expanded { "▾ " } else { "▸ " }, base().fg(LAVENDER)),
-            Span::styled(super::tool_cell_clip(&words, self.room.saturating_sub(2)), quiet),
-        ]
-    }
-
-    /// Under an answer with no sources to fold, a change of model is a quiet row of its own.
-    pub fn close(&mut self, rows: &mut Vec<Line<'static>>) {
-        let Some(model) = self.switched.take() else { return };
-        let Some(lead) = rows.first().and_then(|row| row.spans.first()).cloned() else { return };
-        rows.push(Line::from(vec![lead, Span::styled("  ", base()), Span::styled(super::tool_cell_clip(&model, self.room), base().fg(MUTED))]));
     }
 }

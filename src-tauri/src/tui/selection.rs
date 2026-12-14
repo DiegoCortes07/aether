@@ -106,6 +106,11 @@ impl Selection {
         self.logical.as_ref().map_or(self.anchor == self.head, |log| !log.valid || log.anchor == log.head)
     }
 
+    /// The row of the conversation a press and its release were both on: a click, which selects nothing.
+    pub(crate) fn clicked_row(&self) -> Option<usize> {
+        self.logical.as_ref().filter(|log| log.valid && log.anchor == log.head).map(|log| log.anchor.0)
+    }
+
     /// The two ends in reading order (top to bottom, then left to right).
     fn ordered(&self) -> (Position, Position) {
         let key = |p: Position| (p.y, p.x);

@@ -2037,10 +2037,11 @@ cursor), the S13 classification, the key rules (S14) and the mouse geometry are 
 - **Quota batteries (T19b).** See «Quota panel».
 - **Radar (T19c).** Sub-agents hang under their parent's icon with `├─`, and `└─` for the last one of that parent. The
   project's active count is emerald; connectors, separators and ages are muted.
-- **AETHER chat (T19d; docs/chat-design-proposals.md).** The user's turn is a block: `❯`, the words beside it and, at the
-  right of its first row, the local time it was sent at (left out on a narrow panel). An answer starts with a bold
-  lavender `✧` and its body is indented to it. S26's brief names a `✧ AETHER` label per answer; the name stays in the
-  panel title alone because S25 asked that it never appear twice. The usual Markdown of an answer is drawn, not shown
+- **AETHER chat (T19d; docs/chat-design-proposals.md; signed since 2026-12-14).** The user's turn is a surface at the
+  right with no border and no mark, and the local time it was sent at stands quietly beside its first row (left out on a
+  narrow panel). Everything AETHER does in a turn is under one signature, `✦ Aether` in bold lavender and the model that
+  answered in grey (only a model the engine reported), and its words are indented to it with no mark of their own: until
+  then each answer, step and draft started with a `✧`. The usual Markdown of an answer is drawn, not shown
   raw, also while the answer arrives (a `▌` follows its last word): a fenced block is a darker slot behind a bar, with its
   language and how many lines it has on the first row and its lines never re-flowed (`↳` in the place of the bar marks a
   row that goes on with the line before it), and the last block of the newest answer reminds of `/copy código`; a table
@@ -2050,8 +2051,8 @@ cursor), the S13 classification, the key rules (S14) and the mouse geometry are 
   italic behind a bar, and a line of `---` a faint rule; `**bold**` is bold gold and `` `code` `` a cyan chip, inline,
   and a lone mark is left as text. Inside a fenced block strings, numbers and comments are coloured, and keywords too
   when the fence names a language (a light pass over common keywords, not a parser). Colour never changes the text.
-  The tool calls of a turn are its activity: one quiet row above the answer, `▸ 14 pasos · agentes, sesiones, git y
-  más · 1 falló`, with no tool name and no time (see «Turn activity» below). Opened with Ctrl+O they are a trail joined
+  The work of a turn is one quiet line above the answer, `▸ 14 pasos · agentes, sesiones, git y más · 3 fuentes · 8,4 s ·
+  1 falló`, with no tool name (see «Turn activity» below). Opened with Ctrl+O they are a trail joined
   by a fine line, `├ ✓  read_file   src/tui/chat.rs   312 ms`: the state's
   glyph (`✓`, `✕` with «falló», `◆` with what it waits for), the name as a chip, the arguments in one column and the times
   at the right (`840 ms`, `4,2 s`, `1 min 05 s`). Too narrow, the argument goes first, then the line, then the time. A
@@ -2062,10 +2063,11 @@ cursor), the S13 classification, the key rules (S14) and the mouse geometry are 
   is drawn only where that row has no room. The footer keys are caps, and a thumb in the right margin
   shows where the view is when the conversation does not fit.
 - **Live row (a running turn).** From Enter until the turn ends, the last row of the conversation says what AETHER is
-  doing: `✧ ◐ Buscando información…  12 s  ·  Ctrl+X para cancelar`. The words are the engine's own state
+  doing: `✦ Buscando información…  12 s  ·  Ctrl+X para cancelar`. The words are the engine's own state
   (`AetherEvent::State`): escuchando → «Escuchando» (shown at once, before any event), pensando → «Pensando»,
   investigando → «Buscando información», actuando → «Ejecutando la acción», hablando → «Escribiendo la respuesta»; Ctrl+X
-  turns the row into «Cancelando…». The spinner and the seconds are the panel's own clock (`Panel::animate`, one frame
+  turns the row into «Cancelando…». Its star breathes between lavender and grey, once every 1,6 s; the star and the seconds
+  are the panel's own clock (`Panel::animate`, one frame
   per 100 ms, see «Animaciones»), so the row moves even when the engine is silent. The row stays in
   view while the conversation is scrolled; on a narrow panel the hint goes first, then the seconds, never the phase. The
   tool in use is one row under the activity that says what it is about and what it acts on (`◓ sesiones · s2`); with
@@ -2089,7 +2091,7 @@ cursor), the S13 classification, the key rules (S14) and the mouse geometry are 
   as a green tile whatever colour is asked. U+273B has none and wears the brand's terracotta.
 - **The chat opens empty (T20b).** `Panel::new` starts with an empty log: the turns of earlier sessions are not drawn
   again. Nothing is deleted: they stay in the `tui` conversation and the engine still hands the recent ones to the model
-  as context (`aether.rs`, `recent_turns`). An empty chat shows one quiet line, `✧ sesión nueva · pulsa i y pregunta por
+  as context (`aether.rs`, `recent_turns`). An empty chat shows one quiet line, `✦ sesión nueva · pulsa i y pregunta por
   tus agentes`, which goes with the first message. Under it, when the panel has room (2026-12-01, `chat/welcome.rs`),
   a short guide of what AETHER can do: one line saying that it asks before acting, then five sections (`Agentes`,
   `Seguimiento`, `Misiones`, `Proyecto`, `Esta charla`), each with an example of asking in words and the commands that do
@@ -2103,9 +2105,13 @@ cursor), the S13 classification, the key rules (S14) and the mouse geometry are 
   call on, so nothing moves when the turn ends: `▸ 14 pasos · agentes, sesiones, git y más · 1 falló`. It counts the
   calls, names up to three subjects in the user's words (`chat::topic`: agentes, sesiones, archivos, git, misiones,
   memoria, MCP, worktrees, proyectos, terminales, verificación, auditoría, web; a tool it does not know is counted, not
-  named) and says how many failed. No tool name and no time. The answer follows under its own `✧`; the «✧ Respuesta»
-  label is kept only under an open trail or a step said on the way. **Ctrl+O** (input focus) opens the activity in
-  focus: `▾ 14 pasos · 1 falló · 2,4 s` over the trail above, one row per call with what it acted on and its time; a
+  named) and says how many failed. No tool name. **One line per turn (2026-12-14):** once the turn is answered, the
+  steps said on the way, every run of calls, the sources of the answer and the time of the whole turn are that one line,
+  `▸ 3 pasos · agentes, sesiones y git · 3 fuentes · 8,4 s · 1 falló`, right under the signature; it shows only what was
+  measured or reported, and a narrow panel drops the effort, the subjects, the time and the sources in that order, never
+  the count or a failure. A turn with sources and no calls says only those; one with neither has no line. **Ctrl+O**
+  (input focus) opens the line in focus: `▾ 14 pasos · 1 falló · 3 fuentes · 2,4 s · esfuerzo high` over the trail above,
+  what was said on the way and the list of sources, one row per call with what it acted on and its time; a
   row that stands for several calls, or whose argument did not fit, lists it whole under it, with no label. Ctrl+O
   again closes it. **Focus:** the nearest activity at or above the bottom of the view, so scrolling chooses which one
   the key opens; its mark is lavender, its count brighter, and it says `Ctrl+O` while that fits. Scrolled up, the
@@ -2557,9 +2563,9 @@ a one-cell left margin (never under the figure), newest at the bottom, a blank r
 
 | Entry | Look |
 |---|---|
-| user turn | block on a slightly lighter night colour: `❯` (Cyan, bold), the text beside it and the local time at the right |
-| answer (`Say` final) | lavender `✧` mark, plain light text, continuation rows indented under the text |
-| intermediate step (`Say` not final) | same mark, dim text |
+| user turn | borderless surface at the right on a slightly lighter night colour, with the local time beside its first row |
+| answer (`Say` final) | under the turn's signature (`✦ Aether` and the model), plain light text indented to it |
+| intermediate step (`Say` not final) | same place, dim text; folded into the turn's line once the answer arrives |
 | tool | folded into the row of its activity (`▸ N pasos · …`); with the activity open (Ctrl+O), one row of the trail: `├` or `╰`, the state's glyph, the name, what it acts on and its time |
 | confirmation | amber `▌` marker on a dark amber block, yellow text: title, what, dangers in red, and how to answer |
 | notice / error | dim / red `✕` |
@@ -3216,7 +3222,9 @@ never a floating window. It is a strip of sky and, under it, at most three butto
 behind a planet of its own colour (`tui/chat/selector.rs`):
 
 ```text
- ✧ La rama tiene 3 commits sin publicar y las pruebas siguen corriendo. ¿Qué prefieres?
+ ✦ Aether
+
+   La rama tiene 3 commits sin publicar y las pruebas siguen corriendo. ¿Qué prefieres?
     ·     ✦   ·      ⋆      ·   ⋆    ·      ·   ✦     ·     ⋆   ·
    ─●─  1  Esperar a las pruebas   ─●─  2  Publicar ahora   ─●─  3  Cancelar
 ```
@@ -3896,7 +3904,7 @@ La TUI tiene pocas animaciones, pequeñas y acotadas, todas con un mismo reloj (
   segundo) con el reloj de ese mismo turno: no tiene reloj propio, así que en reposo queda quieta y nunca despierta el
   bucle por sí sola; entre dos fotogramas cambia esa única celda. Un mensaje en cola nunca titila.
 - **Llegadas al chat (2026-12-07).** Tres entradas cambian de color una sola vez al llegar, sin moverse y con su texto
-  legible desde el primer fotograma: la `✧` de la respuesta final va de blanco a lavanda (400 ms), la barra de una
+  legible desde el primer fotograma: la `✦` de la firma de la respuesta final va de blanco a lavanda (400 ms), la barra de una
   confirmación de tenue a su color (300 ms) y el fondo de «terminó su tarea» de un dorado más vivo al habitual (600 ms).
   Se pintan sobre las filas del fotograma, nunca sobre las guardadas (`chat::Arrival`). No hay ninguna con la vista
   desplazada hacia arriba, durante una selección ni al mostrar una conversación anterior, y al acabar el bucle reposa.
@@ -4035,8 +4043,8 @@ thread under test, where it starts classic). The Bandeja (`!`) is the same in bo
 **The geometry (S8, S14; `layout::rail`).** From 100 columns and 16 rows, «Riel · Órbita» replaces the classic layout;
 under that, the classic narrow layout is drawn. There is no HUD row. At 140 columns: a margin of 1, the rail (24), 1 of
 air, a trail and its cell of air, the chat (81), a cell of air and a trail, the right column (28), 1. The chat is what
-the screen is for, so it takes every column the rail, the right column and the two trails leave: it is not capped, and
-a wider screen is a wider chat (101 at 160 columns, 181 at 240). The right column is on screen only where the chat
+the screen is for, so it takes every column the rail, the right column and the two trails leave (101 at 160 columns, 181
+at 240); what is written in it is read in a centred column (see «The reading column»). The right column is on screen only where the chat
 keeps 80 columns beside it, from 139; from 138 down to 100 it goes and the quotas are one line over the chat, which
 takes its columns (109 at 138, 71 at 100). The chat has more than half the screen at every width and is never narrower
 than 60. From the top: a margin row, the quota line (without the right column), the row over the chat and its rule.
@@ -4053,8 +4061,16 @@ while typing; with a window open all are at rest. Every colour is one of the the
 so `/theme` recolours the lines (`theme::repaint`). The trails are the column right before `Panels::aether` and the one
 right after it; the rule is its top row.
 
-Until 2026-12-04 the chat was 80 columns at most, centred in what the two columns left (4 of air after the rail, the
-right column from 120), which on a wide screen left it small between two bands of empty night.
+**The reading column (`layout::reading`, 2026-12-14).** The conversation and the composer under it share one centred
+column of the chat, 100 cells at most (`READING_MAX`), with 4 cells of margin at each side from 84 columns on, 2 from 64
+and none under that. What draws the conversation, what tests a click on it and the composer all take it from that one
+function. The classic interface keeps the whole panel. Until 2026-12-04 the chat was 80 columns at most; from then until
+this change it took the whole width, and on a wide screen a paragraph ran the width of the screen.
+
+**Concentration (`F7`, or `Alt+2`).** The conversation and its composer alone, on the reading column: no rail, no quotas,
+no rule, no trails and no row over the chat, and one hint while typing, `F7 columnas`. A mode in force (PLAN, /btw…) is
+still said at the top, because it changes what AETHER may do. The same key again goes back to the columns there were. It
+is saved like any other choice of columns, with the ones to go back to.
 
 The chat and the rail are drawn without borders, but `Panels::aether` and `Panels::radar` are given one cell larger on
 every side than what is drawn, as if they had one. Every hit-test that takes the inside of a panel's block (the chat's
@@ -4239,9 +4255,9 @@ recolour.
 
 The wide layout follows the conversation-first 18/64/18 split where the minimum rail, 28-cell orbit and 60-cell chat
 allow it. The right stack collapses to the quota line when the terminal is short, keeping the chat and quota summary
-available without squeezing the transcript. The shared dark palette uses canvas `#0B0E14`, selection `#1B2638`, text
-`#E6EDF3`, secondary text `#94A3B8`, Aether `#A78BFA`, activity `#56D4DD`, success `#73DACA`, warning `#F5C26B`
-and error `#F7768E`. The rail, the chat and the right column are one sheet of night: no column has a background of
+available without squeezing the transcript. The shared dark palette uses canvas `#0B0D12`, surface `#141720`, the user's
+messages `#192333`, selection `#1B2638`, text `#E8EAF0`, secondary text `#929BAD`, Aether `#A89BFF`, activity `#56D4DD`,
+success `#70D6A4`, warning `#E9B872` and error `#F08080`. The rail, the chat and the right column are one sheet of night: no column has a background of
 its own, so the pixel wordmark and the orbit never sit in a box of another tone, and only the constellation's lines
 part the zones. Theme remapping still follows `/theme`.
 

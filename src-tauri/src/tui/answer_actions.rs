@@ -1,61 +1,128 @@
-//! Contextual controls use the same cell geometry for drawing and hit testing.
+//! What can be done with a message of the conversation, on the row over the composer: with the passage dragged over an
+//! answer, or with the message chosen whole (`chat::panel::pick`). The same cell geometry draws it and hit-tests it.
 use super::*;
 use crossterm::event::{KeyCode, KeyModifiers};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Choice { Copy, Quote, Regenerate }
+pub(super) enum Choice { Copy, Quote, Regenerate, Code, Details, Edit }
 
-fn actions(area: Rect) -> impl Iterator<Item = (Rect, &'static str, Choice)> {
-    let labels = if area.width >= 48 {
-        [" ⧉ Copiar ", " ❝ Citar ", " ↻ Regenerar · solo texto "]
-    } else if area.width >= 32 {
-        [" ⧉ Copiar ", " ❝ Citar ", " ↻ Regenerar "]
-    } else {
-        [" ⧉ ", " ❝ ", " ↻ "]
-    };
-    let mut x = area.x;
-    labels.into_iter().zip([Choice::Copy, Choice::Quote, Choice::Regenerate]).filter_map(move |(label, choice)| {
-        let width = Line::from(label).width() as u16;
-        let button = Rect::new(x, area.bottom().saturating_sub(1), width, 1);
-        x = x.saturating_add(width);
-        (area.height != 0 && x <= area.right()).then_some((button, label, choice))
-    })
-}
+/// What a passage dragged over an answer offers: the three that make sense of part of one.
+const PASSAGE: [Choice; 3] = [Choice::Copy, Choice::Quote, Choice::Regenerate];
 
-pub(super) fn render(frame: &mut Frame, area: Rect) {
-    for (button, text, _) in actions(area) {
-        let style = Style::new().fg(theme::CYAN).bg(theme::USER_BG).add_modifier(Modifier::BOLD);
-        frame.render_widget(Paragraph::new(text).style(style), button);
+impl Choice {
+    /// Its glyph and its words, with what it does not do when there is room to say it.
+    fn words(self, full: bool) -> (&'static str, &'static str) {
+        match self {
+            Choice::Copy => ("⧉", "Copiar"),
+            Choice::Quote => ("❝", "Citar"),
+            Choice::Regenerate if full => ("↻", "Regenerar · solo texto"),
+            Choice::Regenerate => ("↻", "Regenerar"),
+            Choice::Code => ("≡", "Código"),
+            Choice::Details => ("▸", "Detalles"),
+            Choice::Edit => ("✎", "Editar y reenviar"),
+        }
     }
 }
 
-pub(super) fn hit(area: Rect, at: Position) -> Option<Choice> {
-    actions(area).find(|(button, _, _)| button.contains(at)).map(|(_, _, choice)| choice)
+/// The row of the actions on a screen: the last one of the conversation's block, on the column the composer under it
+/// stands on.
+pub(super) fn row(p: &Panels) -> Rect {
+    if !layout::is_rail(p) { return p.aether; }
+    let composer = layout::input_box(p.input);
+    Rect { x: composer.x + 2, width: composer.width.saturating_sub(4), ..p.aether }
+}
+
+/// The cells of each action in `area`, its words and whether they are only the glyph: the longest words that all fit.
+fn actions(area: Rect, offered: &[Choice]) -> Vec<(Rect, String, Choice)> {
+    let labels = |full: bool, words: bool| -> Vec<(String, Choice)> {
+        offered.iter().map(|choice| {
+            let (glyph, said) = choice.words(full);
+            (if words { format!(" {glyph} {said} ") } else { format!(" {glyph} ") }, *choice)
+        }).collect()
+    };
+    let wide = |labels: &[(String, Choice)]| labels.iter().map(|(label, _)| Line::from(label.as_str()).width()).sum::<usize>() <= usize::from(area.width);
+    let labels = [labels(true, true), labels(false, true)].into_iter().find(|labels| wide(labels)).unwrap_or_else(|| labels(false, false));
+    let mut x = area.x;
+    labels.into_iter().filter_map(|(label, choice)| {
+        let width = Line::from(label.as_str()).width() as u16;
+        let button = Rect::new(x, area.bottom().saturating_sub(1), width, 1);
+        x = x.saturating_add(width);
+        (area.height != 0 && x <= area.right()).then_some((button, label, choice))
+    }).collect()
+}
+
+pub(super) fn render(frame: &mut Frame, area: Rect, offered: &[Choice]) {
+    let plain = Style::new().fg(theme::TEXT).bg(theme::SURFACE);
+    for (button, label, _) in actions(area, offered) {
+        // The glyph is what the eye looks for; the words only say it.
+        let (glyph, words) = label.split_at(label.char_indices().nth(2).map_or(label.len(), |(at, _)| at));
+        let line = Line::from(vec![Span::styled(glyph.to_owned(), plain.fg(theme::LAVENDER)), Span::styled(words.to_owned(), plain)]);
+        frame.render_widget(Paragraph::new(line).style(plain), button);
+    }
+}
+
+pub(super) fn hit(area: Rect, offered: &[Choice], at: Position) -> Option<Choice> {
+    actions(area, offered).into_iter().find(|(button, _, _)| button.contains(at)).map(|(_, _, choice)| choice)
+}
+
+/// What is offered now: for the passage dragged over an answer, else for the message chosen.
+pub(super) fn offered(selected: Option<&mut selection::Selection>, panel: &Panel) -> Vec<Choice> {
+    if selected.is_some_and(|selected| panel.selected_response(selected).is_some()) { return PASSAGE.to_vec(); }
+    panel.picked().map(|picked| picked.offers()).unwrap_or_default()
+}
+
+/// Whether the screen is the conversation's: nothing over it and no other use of the input.
+pub(super) fn free(state: &State) -> bool {
+    state.secret.is_none() && state.modal.is_none() && !state.command_mode && state.search_view().is_none() && state.find_query().is_none()
 }
 
 pub(super) fn key(key: crossterm::event::KeyEvent) -> Option<Choice> {
-    if key.kind != KeyEventKind::Press || key.modifiers != KeyModifiers::ALT { return None; }
-    match key.code {
-        KeyCode::Char('y' | 'Y') => Some(Choice::Copy),
-        KeyCode::Char('c' | 'C') => Some(Choice::Quote),
-        KeyCode::Char('r' | 'R') => Some(Choice::Regenerate),
+    if key.kind != KeyEventKind::Press { return None; }
+    match (key.code, key.modifiers) {
+        (KeyCode::Char('y' | 'Y'), KeyModifiers::ALT) => Some(Choice::Copy),
+        (KeyCode::Char('c' | 'C'), KeyModifiers::ALT) => Some(Choice::Quote),
+        (KeyCode::Char('r' | 'R'), KeyModifiers::ALT) => Some(Choice::Regenerate),
+        (KeyCode::Char('o' | 'O'), KeyModifiers::ALT) => Some(Choice::Details),
+        (KeyCode::Char('e' | 'E'), KeyModifiers::ALT) => Some(Choice::Edit),
+        (KeyCode::Char('y' | 'Y'), modifiers) if modifiers == KeyModifiers::ALT | KeyModifiers::SHIFT => Some(Choice::Code),
         _ => None,
     }
 }
 
-pub(super) fn apply(action: Choice, selected: &mut selection::Selection, panel: &mut Panel, state: &mut State) -> bool {
-    if state.secret.is_some() || state.modal.is_some() || state.command_mode || state.search_view().is_some() || state.find_query().is_some() { return false; }
-    let Some(response) = panel.selected_response(selected) else { return false };
+/// Does `action` with the passage selected, else with the message chosen; false when neither offers it.
+pub(super) fn apply(action: Choice, selected: Option<&mut selection::Selection>, panel: &mut Panel, state: &mut State) -> bool {
+    if !free(state) { return false; }
+    let passage = selected.and_then(|selected| Some((panel.selected_response(selected)?, panel.selected_answer(selected))));
+    let (text, quote) = match passage {
+        Some((response, passage)) if PASSAGE.contains(&action) => (response, passage),
+        Some(_) => return false,
+        None => match panel.picked() {
+            Some(picked) if picked.offers().contains(&action) => (picked.text.clone(), Some(picked.text)),
+            _ => return false,
+        },
+    };
     match action {
-        Choice::Copy => tell_copy(panel, copy_text(&response, COPY_EMPTY)),
+        Choice::Copy => tell_copy(panel, copy_text(&text, COPY_EMPTY)),
+        Choice::Code => tell_copy(panel, copy_text(&commands::conversation::last_code_block(&text).unwrap_or_default(), COPY_EMPTY)),
         Choice::Quote => {
-            if let Some(text) = panel.selected_answer(selected) {
-                state.set_quote(&text);
-                if let Some(quote) = &state.quote { panel.remember_quote(quote, &response); }
+            if let Some(quote) = quote {
+                state.set_quote(&quote);
+                if let Some(quote) = &state.quote { panel.remember_quote(quote, &text); }
                 state.focus = Focus::Input;
+                panel.unpick();
             }
         }
-        Choice::Regenerate => panel.alternative(response),
+        Choice::Regenerate => {
+            panel.unpick();
+            panel.alternative(text);
+        }
+        Choice::Details => panel.toggle_picked(),
+        // A draft is never written over, nor mixed with another message.
+        Choice::Edit if !state.text().trim().is_empty() => panel.tell_transient("Vacía el borrador antes de editar un mensaje anterior.".into()),
+        Choice::Edit => {
+            state.fill(&text);
+            panel.unpick();
+        }
     }
     true
 }
@@ -66,17 +133,29 @@ mod tests {
 
     #[test]
     fn answer_actions_fit_and_only_visible_cells_are_interactive() {
-        for width in [0, 3, 16, 34, 50, 100] {
-            let area = Rect::new(7, 4, width, 10);
-            assert_eq!(actions(area).count(), if width >= 9 { 3 } else { (width / 3) as usize });
-            for (rect, label, action) in actions(area) {
-                assert_eq!(usize::from(rect.width), Line::from(label).width());
-                assert!(rect.right() <= area.right());
-                for x in rect.x..rect.right() {
-                    assert_eq!(hit(area, Position::new(x, rect.y)), Some(action));
-                    assert_eq!(hit(area, Position::new(x, rect.y - 1)), None);
+        let all = [Choice::Copy, Choice::Quote, Choice::Regenerate, Choice::Code, Choice::Details];
+        for offered in [&all[..], &PASSAGE[..], &[Choice::Copy, Choice::Edit][..], &[]] {
+            for width in [0, 3, 16, 34, 50, 100] {
+                let area = Rect::new(7, 4, width, 10);
+                let drawn = actions(area, offered);
+                assert_eq!(drawn.len(), offered.len().min(usize::from(width / 3)), "{offered:?} {width}");
+                for (rect, label, action) in drawn {
+                    assert_eq!(usize::from(rect.width), Line::from(label.as_str()).width());
+                    assert!(rect.right() <= area.right());
+                    for x in rect.x..rect.right() {
+                        assert_eq!(hit(area, offered, Position::new(x, rect.y)), Some(action));
+                        assert_eq!(hit(area, offered, Position::new(x, rect.y - 1)), None);
+                    }
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_words_shorten_before_any_action_is_left_out() {
+        let said = |width| actions(Rect::new(0, 0, width, 1), &PASSAGE).into_iter().map(|(_, label, _)| label).collect::<String>();
+        assert_eq!(said(60), " ⧉ Copiar  ❝ Citar  ↻ Regenerar · solo texto ");
+        assert_eq!(said(40), " ⧉ Copiar  ❝ Citar  ↻ Regenerar ");
+        assert_eq!(said(20), " ⧉  ❝  ↻ ");
     }
 }

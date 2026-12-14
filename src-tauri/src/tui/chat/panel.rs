@@ -90,6 +90,7 @@ mod direct;
 mod export;
 mod find;
 mod details;
+mod pick;
 mod mcp;
 mod pipelines;
 mod prompt;
@@ -948,13 +949,14 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         self.rendered.borrow().as_ref().and_then(|(_, _, noted)| noted.activity.iter().copied().find(|shown| shown.up >= below))
     }
 
-    /// Ctrl+O: opens the activity in focus (every call, what it acted on and how long it took), or closes it. A view
+    /// Ctrl+O: opens the activity in focus (every call, what it acted on and how long it took; of a finished turn, also
+    /// what AETHER said on the way and the sources of its answer), or closes it. A view
     /// that is scrolled up keeps the summary on its row while the trail opens under it; a summary that is out of the
     /// view comes back to its top, so the key always shows what it did.
     pub(in crate::tui) fn toggle_activity(&mut self) {
         let Some(shown) = self.focused_activity() else { return };
         let (before, now) = (self.rendered_rows().len(), self.scroll.get());
-        if !self.log.toggle_activity(shown.first, shown.last) { return; }
+        if !self.log.toggle_activity(&shown) { return; }
         self.rendered.take();
         let after = self.rendered_rows().len();
         let mut next = if now > 0 { (now + after).saturating_sub(before) } else { 0 };

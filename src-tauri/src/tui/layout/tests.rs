@@ -448,8 +448,8 @@ fn the_rail_at_140_columns_is_a_rail_of_24_a_right_column_of_28_and_the_chat_bet
     assert_eq!(drawn_in(p.aether), Rect::new(28, 3, 81, 35), "the chat: a trail and its air past the rail, the same before the right column, under its rule and down to the input box");
     assert_eq!((p.radar.right(), p.aether.x, p.aether.right(), p.quota.x), (26, 27, 110, 111), "a free column on each side of the chat's rect: the trails'");
     assert_eq!(p.quota, Rect::new(111, 1, 28, 41), "the right column");
-    assert_eq!(p.input, Rect::new(30, 40, 77, 1), "one row of text inside the box");
-    assert_eq!(input_box(p.input), Rect::new(28, 39, 81, 3), "the box is as wide as the chat");
+    assert_eq!(p.input, Rect::new(32, 40, 73, 1), "one row of text inside the box");
+    assert_eq!(input_box(p.input), Rect::new(30, 39, 77, 3), "the box is as wide as the column the chat is read in");
     assert_eq!(p.detail, Rect::new(20, 7, 100, 30), "the detail is a sheet floating in the middle");
 }
 
@@ -549,9 +549,9 @@ fn a_wider_screen_widens_the_chat_and_a_draft_of_several_lines_grows_the_box_upw
     let p = panels(160, 44);
     assert_eq!(drawn_in(p.aether), Rect::new(31, 3, 98, 35), "the conversation-focused split leaves most width to chat");
     assert_eq!(p.quota.x, 131, "the right column keeps the right edge");
-    assert_eq!(input_box(p.input), Rect::new(31, 39, 98, 3), "and the input box follows the chat");
+    assert_eq!(input_box(p.input), Rect::new(35, 39, 90, 3), "and the input box follows the column it is read in");
     let Screen::Panels(p) = layout_with(area(140, 44), true, 3, Fit::default()) else { panic!() };
-    assert_eq!(p.input, Rect::new(30, 38, 77, 3));
-    assert_eq!(input_box(p.input), Rect::new(28, 37, 81, 5));
+    assert_eq!(p.input, Rect::new(32, 38, 73, 3));
+    assert_eq!(input_box(p.input), Rect::new(30, 37, 77, 5));
     assert_eq!(drawn_in(p.aether).height, 33);
 }
