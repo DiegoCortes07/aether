@@ -36,6 +36,12 @@ opposite: one line under `objective` and five empty headings.
 
 A section with nothing to say is left out: there are no empty headings. The order above is the order in the file.
 
+Three flows write these files. A delegation from the chat, or from the edit autonomy, is the case above. A comparison
+(`/compare`) writes one file for each of its two candidates, with `project` and no `related_agents`: the two proposals
+are meant to be independent, so neither is told of the other. The agent that resolves merge conflicts gets a brief
+AETHER writes itself; its steps open with the «ideas» line like any plan nobody asked for, and its `constraints` and
+`acceptance` are what bind.
+
 ## What binds the agent
 
 The file says it itself, in its opening paragraph:
@@ -287,9 +293,9 @@ añade exportar a CSV en el listado de informes; ojo que informes-filtros está 
 In the chat prompt (`RULES` in `src-tauri/src/aether.rs`):
 
 > dispatch_mission is for complex work (read simple requests directly). Its handoff says what is wanted, why and what
-> helps (the project, where things live, decisions), never how. Add constraints, format, plan or acceptance only when
-> the user explicitly asked, and related_agents only for work that overlaps this task; a suggestion, example or
-> assumption is never a requirement.
+> helps (the project, where things live, decisions), never how. Add constraints, format, plan or acceptance only if
+> the user explicitly asked. Name another agent only in related_agents, only if its work overlaps this task. A
+> suggestion, example or assumption is never a requirement.
 
 The tool's example shows only what every handoff can fill:
 `"handoff":{"objective":"what and why","context":"what helps","related_agents":[{"agent":"id or slug","relation":"the overlap, not just the same project"}]}`.
@@ -309,3 +315,8 @@ The edit-autonomy prompt (`T3_CALL`) says the same for a delegation that starts 
 - A `plan` under «Pasos del usuario según AETHER» is still the model's wording of those steps. When it differs from
   `user_request`, the request wins, and the file says so.
 - Without an `## acceptance` section, the reviewer before `/merge` is given the mission's recorded objective instead.
+- What the model writes is carried as written, headings included: a `## …` line inside a field is not escaped. The
+  gate reads every byte either way, and the reviewer looks for `## acceptance` only before `## finish`, so a request
+  that quotes that heading never becomes the criteria.
+- The model can still name another agent in the prose of `context`. Only `related_agents` is checked against
+  AETHER's records and shown on the card, which is why the prompt sends mentions there.
