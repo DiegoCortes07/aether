@@ -253,6 +253,97 @@ fn portable_handoff_keeps_complete_inert_evidence_and_model_origin_only_in_scope
 }
 
 #[test]
+fn universal_history_never_substitutes_an_unsupported_chat_override() {
+    let r = rig(&[r#"{"say":"No debería ejecutarse."}"#]);
+    r.aether.assistant.set_engine("agy", false, 1).unwrap();
+    assert!(r.aether.set_chat_model_override("agy", Some("unavailable-model")));
+    let result = r.aether.say("Usa el modelo seleccionado");
+    assert!(matches!(result, Err(e) if e.code == "unknown_model"));
+    assert!(r.prompts().is_empty());
+    assert!(r.all_rows().is_empty());
+}
+
+#[test]
+fn universal_history_tool_pages_only_the_requested_original_in_plan_mode() {
+    let r = rig(&[
+        r#"{"say":"","calls":[{"tool":"conversation_recall","args":{"offset":0}}]}"#,
+        r#"{"say":"Entendido."}"#,
+    ]);
+    let original = format!("Folio coral: {} / final", "detalle ".repeat(120));
+    r.memory.conversation_add_turn("tui", "aether", &original, 1).unwrap();
+    r.aether.set_plan_mode(true);
+    r.aether.say("Recupera el mensaje original con «Folio coral»").unwrap();
+    let prompts = r.prompts();
+    assert!(prompts.last().unwrap().contains("historical_excerpt"));
+    assert!(super::super::native_tools::tools_for(true, "").iter().any(|t| t["name"] == "conversation_recall"));
+    let call = Call { tool: "conversation_recall".into(), args: serde_json::json!({"conversation":"another"}) };
+    let result = r.aether.dispatch_call(&call, "Hola", None, None, 2000, None);
+    assert!(matches!(result, ToolOutcome::Result(ref s) if !s.contains("Folio coral") && !s.contains("detalle")));
+}
+
+#[test]
+fn universal_history_read_evidence_survives_restart_not_undo_or_private_turns() {
+    let r = rig(&[
+        r#"{"say":"","calls":[{"tool":"session_list","args":{"source":"claude","limit":1}}]}"#,
+        r#"{"say":"Consultado."}"#,
+    ]);
+    r.aether.say("Enumera las sesiones").unwrap();
+    let a = r.restart();
+    a.say("¿Qué se consultó antes?").unwrap();
+    let prompt = r.prompts().pop().unwrap();
+    assert_eq!(prompt.matches("call=session_list; result=").count(), 1);
+    assert!(prompt.contains("historical data only"));
+    a.undo_exchange().unwrap();
+    a.undo_exchange().unwrap();
+    a.say("¿Qué se consultó antes?").unwrap();
+    assert!(!r.prompts().pop().unwrap().contains("call=session_list; result="));
+}
+
+#[test]
+fn universal_history_masks_secrets_before_durable_storage() {
+    let r = rig(&[r#"{"say":"Aquí: api_key=hidden-reply-val"}"#]);
+    r.aether.say("Toma nota: api_key=hidden-input-val").unwrap();
+    let rows = r.aether.conversation_export().unwrap().1;
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|t| !t.text.contains("hidden-")));
+}
+
+#[test]
+fn universal_history_resolves_original_ranges_before_model_projection() {
+    for (query, count) in [("lo anterior", 1), ("las últimas tres propuestas", 3), ("todo lo que hablamos", 4)] {
+        let r = rig(&[r#"{"say":"OK"}"#]);
+        let messages: Vec<_> = (1..=4).map(|i| format!("Propuesta {i}: {}\nREGLA-{i}", "detalle ".repeat(150))).collect();
+        for (i, message) in messages.iter().enumerate() {
+            r.memory.conversation_add_turn("tui", "aether", message, i as u64 + 1).unwrap();
+        }
+        r.aether.say(query).unwrap();
+        let prompt = r.prompts().pop().unwrap();
+        for (i, message) in messages.iter().enumerate() {
+            assert_eq!(prompt.contains(message), i >= 4 - count, "{query}: {i}");
+        }
+    }
+}
+
+#[test]
+fn universal_history_reopens_and_recalls_a_distant_original_without_an_unbounded_prompt() {
+    let r = rig(&[r#"{"say":"OK"}"#]);
+    let proposal = format!("1. {}\n2. Local.\n3. Azul.\n4. Sin conexión.\n5. Folio violeta.", "Detalle. ".repeat(107));
+    r.memory.conversation_add_turn("tui", "aether", &proposal, 1).unwrap();
+    for i in 2..532 {
+        r.memory.conversation_add_turn("tui", "user", &format!("Inciso {i}"), i).unwrap();
+    }
+    let a = r.restart();
+    assert_eq!(a.conversation_export().unwrap().1.len(), 531);
+    a.say("Recupera el mensaje original con «Folio violeta»").unwrap();
+    let prompt = r.prompts().pop().unwrap();
+    assert!(prompt.contains(&proposal));
+    assert!(!prompt.contains("Inciso 150"));
+    a.new_conversation().unwrap();
+    a.say("Recupera el mensaje original con «Folio violeta»").unwrap();
+    assert!(!r.prompts().pop().unwrap().contains("4. Sin conexión."));
+}
+
+#[test]
 fn adaptive_recall_survives_compaction_model_change_and_reopening_without_crossing_chats() {
     let proposal = format!(
         "1. Panel. {}\n2. Buscar localmente; no enviar datos.\n3. Azul.\n4. Guardar borradores; sin conexión.\n5. Ordenar.\n{}\nFolio violeta.\n{}",

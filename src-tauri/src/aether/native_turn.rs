@@ -666,7 +666,10 @@ impl Aether {
             }
         });
         // Whatever happened, the label is released before the turn answers.
-        if let Some(chat) = binding { chat.lease.ticket.revoke(); }
+        if let Some(chat) = binding {
+            if !chat.lease.ticket.active() { chat.session.invalidate(); }
+            chat.lease.ticket.revoke();
+        }
         bridge_stop.store(true, Ordering::SeqCst);
         mcp_bridge::wake(&label);
         let _ = bridge.join();
@@ -978,11 +981,12 @@ impl Aether {
             let suffix = format!("{}{prose}{plan}{autonomy}{chain}{depth}", t.cut);
             let binding = if t.engine.is_direct_api() || !t.engine.images().is_empty() || self.thread.portable.attachment() || attempt > 0 { None }
                 else { self.chat_binding(native.id, &native.model, t.profile, t.session_id, t.terminals) };
-            let history = binding.as_ref().map_or(t.history, |chat| chat.history(t.history));
+            let history = binding.as_ref().map_or(std::borrow::Cow::Borrowed(t.history), |chat| chat.history_with_delta(t.history));
+            let history = history.as_ref();
             let (prompt, _, kept) = super::fit_prompt(t.world, history, t.user, &mut results, &mut omitted, &mut shortened, false, t.user_limit, budget, &suffix, t.digest, t.guests);
             let replay = binding.as_ref().filter(|_| kept > 0).and_then(|chat| {
                 let memory = chat.after_replay(history)?;
-                let (short, _, _) = super::fit_prompt(t.world, memory, t.user, &mut results.clone(), &mut omitted,
+                let (short, _, _) = super::fit_prompt(t.world, memory.as_ref(), t.user, &mut results.clone(), &mut omitted,
                     &mut shortened, false, t.user_limit, budget, &suffix, t.digest, t.guests);
                 let short = short.strip_prefix(super::stable_prompt_prefix())?;
                 *chat.session.after_replay.lock().unwrap() = Some(short.to_owned());

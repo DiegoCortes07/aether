@@ -81,6 +81,9 @@ impl Aether {
             return Err(format!("«{}» no se puede ejecutar como comando", clean(&call.tool, 40)));
         }
         let Ok(_turn) = self.turn.try_lock() else { return Err(BUSY.to_owned()) };
+        if matches!(call.tool.as_str(), "dispatch_mission" | "start_agent") && super::recall::Range::parse(&call.text("task")).is_some() {
+            return Err("Pide la delegación desde el chat para recuperar y confirmar los mensajes originales.".into());
+        }
         // A new command is a new request, as a new message is (`say_scoped`): a cancel before it does not stop it.
         self.stop.store(false, std::sync::atomic::Ordering::SeqCst);
         let mut call = call.clone();

@@ -2227,6 +2227,62 @@ fn dependable_quoted_instruction_and_later_launch_keep_the_inline_route() {
     assert_eq!(r.host.spawned.lock().unwrap().len(), 1);
 }
 
+#[test]
+fn universal_history_delegation_keeps_both_complete_proposals_and_later_corrections_before_approval() {
+    let request = "Implementa todo lo que me mencionaste en tus dos respuestas anteriores";
+    let first = format!("Propuesta A: {}\nRequisito final: navegación por teclado.", "Detalle del diseño. ".repeat(130));
+    let second = format!("Propuesta B: {}\nRequisito final: contraste alto. Usa azul.", "Otra sección. ".repeat(150));
+    let correction = "Corrección: en vez de azul usa verde.";
+    for native in [false, true] {
+        let r = rig();
+        r.aether.bind_conversation("design");
+        *r.aether.handoff_store.lock().unwrap() = Some(crate::aether::edit::handoff::HandoffStore::new(r.t.root.join(".handoffs")));
+        for (i, (role, text)) in [("aether", first.as_str()), ("user", "Dame otra"), ("aether", &second), ("user", correction)].iter().enumerate() {
+            r.memory.conversation_add_turn("design", role, text, i as u64 + 1).unwrap();
+        }
+        r.memory.conversation_add_turn("other", "aether", "OTRA-CONVERSACION", 5).unwrap();
+        let args = serde_json::json!({"repo":r.repo(), "task":"Rediseña el panel en azul", "slug":"redesign"});
+        if native {
+            r.aether.attach();
+            r.aether.assistant.set_claude(r.script.clone());
+            r.aether.assistant.set_engine("claude", false, 1).unwrap();
+            let mock = Arc::new(MissionNative(args, Mutex::new(Vec::new())));
+            r.aether.set_native_runner_for(Arc::new(move |_| Some(mock.clone() as Arc<dyn crate::aether::native_turn::NativeRunner>)));
+        } else {
+            r.model(&[call("dispatch_mission", args)]);
+        }
+        let reply = r.aether.say(request).unwrap().reply;
+        assert!(reply.starts_with("Para esto necesito tu OK"), "{reply}");
+        let events = r.events.lock().unwrap();
+        let document = events.iter().find_map(|e| match e {
+            AetherEvent::Confirm { parts, .. } => parts.iter().find(|p| p.label == "Encargo con historial").map(|p| p.text.as_str()),
+            _ => None,
+        }).expect("the approval must show the generated handoff, not the model summary");
+        let context = document.split_once("## context\n").unwrap().1.split_once("## constraints\n").unwrap().0;
+        let objective = document.split_once("## objective\n").unwrap().1.split_once("## context\n").unwrap().0;
+        assert!(!objective.contains("en azul"), "a stale model paraphrase must not become the objective");
+        assert!(context.contains(&first) && context.contains(&second));
+        assert!(context.find(&second).unwrap() < context.find(correction).unwrap());
+        assert!(context.contains("prevalecen las correcciones posteriores"));
+        assert!(document.contains(request) && !document.contains("OTRA-CONVERSACION"));
+        assert!(r.host.spawned.lock().unwrap().is_empty() && r.memory.mission_briefs().is_empty());
+        assert!(!r.t.root.join(".handoffs").exists());
+    }
+}
+
+#[test]
+fn universal_history_incomplete_delegation_reports_missing_original_before_confirmation() {
+    let r = rig();
+    r.aether.bind_conversation("incomplete");
+    r.memory.conversation_add_turn("incomplete", "aether", "Una sola propuesta", 1).unwrap();
+    *r.aether.handoff_store.lock().unwrap() = Some(crate::aether::edit::handoff::HandoffStore::new(r.t.root.join(".handoffs")));
+    r.model(&[call("dispatch_mission", serde_json::json!({"repo":r.repo(), "task":"resumen", "slug":"missing"})), DONE.into()]);
+    let reply = r.aether.say("Implementa todo lo que me mencionaste en tus dos respuestas anteriores").unwrap().reply;
+    assert!(reply.contains("1 de 2"), "{reply}");
+    assert!(r.aether.pending.lock().unwrap().is_none());
+    assert!(r.host.spawned.lock().unwrap().is_empty() && !r.t.root.join(".handoffs").exists());
+}
+
 fn exact_chat_handoff(native: bool, request: &str) {
     use serde_json::json;
     let r = rig();
