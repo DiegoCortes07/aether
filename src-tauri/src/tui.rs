@@ -19,6 +19,7 @@ mod away;
 mod balance;
 mod changes;
 mod chat;
+mod inspector;
 mod clipboard;
 mod commands;
 mod detail;
@@ -70,7 +71,7 @@ mod tests;
 use crate::model::AgentEvent;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, MouseButton, MouseEventKind};
 use ratatui::backend::{Backend, CrosstermBackend};
-use ratatui::layout::{Position, Rect};
+use ratatui::layout::{Alignment, Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph, Wrap};
@@ -327,6 +328,8 @@ struct Mirror {
 /// The text of the panels, ready to draw.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Content {
+    /// Source identity of the selected terminal, not a title or a project-name guess.
+    selected_host: Option<String>,
     header: Option<String>,
     radar: Vec<String>,
     selected: Option<usize>,
@@ -1102,7 +1105,8 @@ impl Board {
         let travellers = roster::travellers(&tree);
         self.travel.note(travellers.iter().map(|(id, going)| (id.as_str(), *going)), self.motion.phase());
         let moving = roster::moving(&tree) || (interface::rail() && travellers.iter().any(|(_, going)| *going));
-        let content = Content { header, radar: radar_text, selected: self.selection.index(), detail, session, nav: self.nav.clone(), stats, tree, filter, observed: true, moving, travel: self.travel.clone(), phase: self.phase };
+        let selected_host = self.selected_terminal().filter(|_| self.host_current).map(|terminal| terminal.id.clone());
+        let content = Content { selected_host, header, radar: radar_text, selected: self.selection.index(), detail, session, nav: self.nav.clone(), stats, tree, filter, observed: true, moving, travel: self.travel.clone(), phase: self.phase };
         self.bucket = now / AGE_BUCKET_MS;
         let changed = !self.content.as_ref().is_some_and(|old| old.same_screen(&content));
         self.content = Some(content);
@@ -3535,6 +3539,11 @@ fn render_board_chat_in(frame: &mut Frame, area: Rect, state: &State, hud: Optio
                 render_panels(frame, &p, state, content, panel, quota, label.as_deref(), window);
                 render_input(frame, state, p.input, bar, panel.and_then(Panel::find_status), panel.and_then(Panel::ghost), theme::SURFACE);
             }
+            if let Some(panel) = panel.filter(|_| state.inspector != inspector::View::General && !content.window_open()) {
+                let side = if layout::is_rail(&p) && p.quota.height > 1 { p.quota } else { p.aether };
+                frame.render_widget(ratatui::widgets::Clear, side);
+                inspector::render(frame, side, state.inspector, content.selected.and_then(|i| content.tree.get(i)), content.session.as_ref(), panel, content.selected_host.as_deref());
+            }
             // The command preview floats immediately above the composer.
             if let Some(preview) = state.preview() {
                 if let Some(area) = layout::preview_area(&p, preview.rows()) {
@@ -3662,7 +3671,7 @@ fn render_rail(frame: &mut Frame, p: &layout::Panels, state: &State, content: &C
         }
         frame.render_widget(Paragraph::new(Line::from(spans)), Rect::new(input_box.x + 2, hints_y, input_box.width.saturating_sub(2), 1));
     }
-    render_right(frame, p.quota, quota, content, panel.and_then(|panel| panel.live_test.progress()));
+    render_right(frame, p.quota, quota, content, panel);
 }
 
 /// Which zone of «Riel · Órbita» the keys are in: the lines beside it wear its colour.
@@ -3764,7 +3773,7 @@ fn live_screen(screen: Screen, panel: Option<&Panel>) -> Screen {
 }
 
 /// Rows from the top of the right column to its quotas: the orbit, the ornaments' row and a row of air.
-const RIGHT_QUOTAS_AT: u16 = universe::orbit::ROWS + 2;
+const RIGHT_QUOTAS_AT: u16 = universe::orbit::ROWS + 10;
 /// Cells the quotas keep clear on each side of the right column.
 const RIGHT_INSET: u16 = 3;
 
@@ -3773,7 +3782,11 @@ const RIGHT_INSET: u16 = 3;
 /// without that column (`area` one row high, over the chat, S14) the quotas are one line of numbers instead. The moons
 /// of the orbit (S12) are the rail's sessions: one goes round, at the animations' frames, only while its agent works,
 /// and is still wherever that left it otherwise (`Content::travel`).
-fn render_right(frame: &mut Frame, area: Rect, quota: &Quota, content: &Content, live: Option<crate::live_test::Progress>) {
+fn render_right(frame: &mut Frame, area: Rect, quota: &Quota, content: &Content, panel: Option<&Panel>) {
+    let live = panel.and_then(|p| p.live_test.progress());
+    if area.is_empty() {
+        return;
+    }
     if area.height <= 1 {
         frame.render_widget(Paragraph::new(quota.rail_line(usize::from(area.width))), area);
         return;
@@ -3783,10 +3796,126 @@ fn render_right(frame: &mut Frame, area: Rect, quota: &Quota, content: &Content,
     let orbit = universe::orbit::lines(universe::ornaments(), &moons, content.phase, steps);
     let rows = u16::try_from(orbit.len()).unwrap_or(u16::MAX).min(area.height);
     frame.render_widget(Paragraph::new(orbit), Rect::new(area.x, area.y, area.width.min(universe::orbit::COLS), rows));
+    if rows >= universe::orbit::ROWS && area.width >= universe::orbit::COLS {
+        let core = Rect::new(area.x + universe::orbit::COLS / 2 - 5, area.y + universe::orbit::ROWS / 2, 10, 1);
+        let label = Style::new().fg(theme::LAVENDER).bg(theme::SURFACE).add_modifier(Modifier::BOLD);
+        frame.render_widget(Paragraph::new(" ✦ Aether ").style(label), core);
+    }
+    for (rect, id) in orbit_hit_map(area, &content.tree, content.selected, &content.travel, content.phase) {
+        let Some(tree::TreeLine::Session { row, .. }) = content.tree.iter().find(|line| line.id() == id) else { continue };
+        let (symbol, color) = roster::rail_state(row);
+        frame.render_widget(Paragraph::new(symbol).style(Style::new().fg(color).add_modifier(Modifier::BOLD)), rect);
+    }
+    if area.height > rows {
+        let badge = Line::from(Span::styled("ÓRBITA", Style::new().fg(theme::LAVENDER).add_modifier(Modifier::BOLD)));
+        frame.render_widget(Paragraph::new(badge).alignment(Alignment::Center), Rect::new(area.x, area.y + rows, area.width, 1));
+    }
+    if area.height > RIGHT_QUOTAS_AT.saturating_sub(1) {
+        let project = selected_project(content).unwrap_or_else(|| "sin proyecto seleccionado".to_owned());
+        let project_top = area.y + rows + 2;
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled("PROYECTO", Style::new().fg(theme::MUTED).add_modifier(Modifier::BOLD)))),
+            Rect::new(area.x + 1, project_top, area.width.saturating_sub(2), 1),
+        );
+        frame.render_widget(Paragraph::new(project).style(Style::new().fg(theme::TEXT)), Rect::new(area.x + 1, project_top + 1, area.width.saturating_sub(2), 1));
+        let mission = panel.and_then(|p| p.mission_for_host(content.selected_host.as_deref()?));
+        let git = match mission.and_then(|m| m.branch.as_deref()) {
+            Some(branch) => {
+                let status = match mission.and_then(|m| m.clean) {
+                    Some(true) => "limpia",
+                    Some(false) => "cambios",
+                    None => "sin datos",
+                };
+                let available = usize::from(area.width).saturating_sub(status.len() + 5);
+                format!("{} · {status}", commands::clip(branch, available))
+            }
+            None => "rama/cambios: sin datos".to_owned(),
+        };
+        frame.render_widget(Paragraph::new(git).style(Style::new().fg(theme::MUTED)), Rect::new(area.x + 1, project_top + 2, area.width.saturating_sub(2), 1));
+        let activity_top = project_top + 3;
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled("ACTIVIDAD", Style::new().fg(theme::MUTED).add_modifier(Modifier::BOLD)))),
+            Rect::new(area.x + 1, activity_top, area.width.saturating_sub(2), 1),
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(
+                    if content.observed { format!("{}/{} activas", content.stats.working, content.stats.sessions) } else { "sin lectura".to_owned() },
+                    Style::new().fg(theme::TEXT),
+                ),
+                if content.observed { Span::styled(format!(" · {} atención", content.stats.alerts), Style::new().fg(theme::AMBER)) } else { Span::raw("") },
+            ])),
+            Rect::new(area.x + 1, activity_top + 1, area.width.saturating_sub(2), 1),
+        );
+        let legend = Line::from(vec![
+            Span::styled("●", Style::new().fg(theme::CYAN)), Span::styled(" activa ", Style::new().fg(theme::MUTED)),
+            Span::styled("◆", Style::new().fg(theme::AMBER)), Span::styled(" atención ", Style::new().fg(theme::MUTED)),
+            Span::styled("×", Style::new().fg(theme::RUBY)), Span::styled(" error", Style::new().fg(theme::MUTED)),
+        ]);
+        frame.render_widget(Paragraph::new(legend), Rect::new(area.x + 1, activity_top + 2, area.width.saturating_sub(2), 1));
+    }
     if area.height > RIGHT_QUOTAS_AT {
         let width = area.width.saturating_sub(2 * RIGHT_INSET);
+        frame.render_widget(Paragraph::new("CUOTAS").style(Style::new().fg(theme::MUTED).add_modifier(Modifier::BOLD)),
+            Rect::new(area.x + 1, area.y + RIGHT_QUOTAS_AT - 1, area.width.saturating_sub(2), 1));
         let lines = quota.rail_lines(usize::from(width));
         frame.render_widget(Paragraph::new(lines), Rect::new(area.x + RIGHT_INSET, area.y + RIGHT_QUOTAS_AT, width, area.height - RIGHT_QUOTAS_AT));
+    }
+}
+
+fn selected_project(content: &Content) -> Option<String> {
+    match content.selected.and_then(|at| content.tree.get(at))? {
+        tree::TreeLine::Header { name, .. } => Some(name.clone()),
+        tree::TreeLine::Section { .. } => None,
+        tree::TreeLine::Session { row, .. } => row.project.as_deref().map(crate::assistant::base_name).map(str::to_owned),
+    }
+}
+
+/// Screen-cell targets for the orbit's actual satellite positions. The returned IDs follow `roster::travellers`, the
+/// same root-session order used to build `moons`; a caller can map a hit back to the existing radar selection path.
+pub(super) fn orbit_hit_map(area: Rect, tree: &[tree::TreeLine], selected: Option<usize>, travel: &universe::orbit::Travel, frame: Option<u64>) -> Vec<(Rect, String)> {
+    let moons = roster::moons(tree, selected, travel);
+    roster::travellers(tree)
+        .into_iter()
+        .zip(moons)
+        .filter_map(|((id, _), moon)| {
+            let (x, y) = moon.leg.position(frame);
+            let hit = Rect::new(area.x.saturating_add(u16::try_from(x).ok()?), area.y.saturating_add(u16::try_from(y / 2).ok()?), 1, 1);
+            (hit.x < area.x.saturating_add(area.width.min(universe::orbit::COLS)) && hit.y < area.bottom().min(area.y.saturating_add(universe::orbit::ROWS))).then_some((hit, id))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+#[test]
+fn orbit_hit_map_uses_each_observed_root_sessions_satellite_position() {
+    let tree = vec![tree::TreeLine::Session {
+        row: radar::RadarRow {
+            id: "session-1".into(), depth: 0, agent: "codex".into(), source: None,
+            project: Some("C:/work/agent-radar".into()), model: None, state: "working", word: "trabajando",
+            age_ms: 0, open_tools: 0, role: None, unread: false, alias: None, done: false, tool: None, nick: None,
+        },
+        last: true,
+    }];
+    let travel = universe::orbit::Travel::default();
+    let area = Rect::new(40, 5, universe::orbit::COLS, universe::orbit::ROWS);
+    let hits = orbit_hit_map(area, &tree, Some(0), &travel, None);
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].1, "session-1");
+    let (x, y) = travel.leg("session-1").position(None);
+    assert_eq!(hits[0].0, Rect::new(area.x + x as u16, area.y + (y / 2) as u16, 1, 1));
+}
+
+#[cfg(test)]
+#[test]
+fn the_orbit_column_labels_real_sections_and_marks_unavailable_git_state() {
+    let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(32, 50)).unwrap();
+    terminal.draw(|frame| render_right(frame, Rect::new(0, 0, 32, 50), &Quota::empty(), &Content::default(), None)).unwrap();
+    let visible = terminal.backend().buffer().content.iter().map(|cell| cell.symbol()).collect::<String>();
+    let center = (0..universe::orbit::COLS).map(|x| terminal.backend().buffer()[(x, universe::orbit::ROWS / 2)].symbol()).collect::<String>();
+    assert!(center.contains("✦ Aether"), "{center}");
+    for label in ["ÓRBITA", "PROYECTO", "sin proyecto seleccionado", "rama/cambios: sin datos", "ACTIVIDAD", "sin lectura", "●", "◆", "×"] {
+        assert!(visible.contains(label), "missing {label}: {visible}");
     }
 }
 
