@@ -65,6 +65,8 @@ can stay warm for up to 60 seconds, with separate ACP sessions.
   A large selection can be read through `conversation_recall` with `offset: 0`,
   then each returned `nextOffset` until null. Offsets count Unicode scalars.
   The tool accepts no chat ID, search text or path. It expires with the turn.
+  To look around the current chat without a requested range, the model uses
+  `chat_history` (see `docs/aether-native-tools.md`).
   A step or context budget can require a follow-up or a narrower question.
 - For a chat delegation, Aether places the original range in the actual
   handoff context, fenced as data, and shows that document for approval.

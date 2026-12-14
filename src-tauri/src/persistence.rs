@@ -27,6 +27,7 @@ pub(crate) mod conversations;
 pub(crate) mod conversation_memory;
 mod chat_sessions;
 pub(crate) mod chat_events;
+pub(crate) mod engine_failures;
 #[allow(dead_code)] // Dispatch and the TUI will consume this in later slices.
 pub(crate) mod autonomy_tools;
 #[cfg(test)]
@@ -573,6 +574,7 @@ impl Memory {
         // Deleted rows are overwritten, so "clear" really removes what was stored.
         conn.execute_batch("PRAGMA secure_delete = ON; PRAGMA busy_timeout = 2000;").map_err(|e| e.to_string())?;
         conn.execute_batch(SCHEMA).map_err(|e| e.to_string())?;
+        conn.execute_batch(engine_failures::SCHEMA).map_err(|e| e.to_string())?;
         migrate_audit_transport(&conn)?;
         live_journal::init(&conn)?;
         usage_ledger::init(&conn)?;
@@ -1106,7 +1108,7 @@ impl Memory {
 
     pub fn aether_clear_turns(&self) -> Result<(), String> {
         let conn = self.conn.lock().unwrap();
-        conn.execute_batch("DELETE FROM aether_turns; DELETE FROM aether_conversation_memory WHERE conversation = 'legacy'; VACUUM;").map_err(|e| e.to_string())
+        conn.execute_batch("DELETE FROM aether_turns; DELETE FROM aether_conversation_memory WHERE conversation = 'legacy'; DELETE FROM aether_engine_failures WHERE conversation = ''; VACUUM;").map_err(|e| e.to_string())
     }
 
     /// Named chats keep authorized originals until undo/forget, independently of the prompt window.
@@ -1140,6 +1142,7 @@ impl Memory {
     pub fn conversation_clear_turns(&self, conversation: &str) -> Result<(), String> {
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM aether_chat_sessions WHERE conversation = ?1", [conversation]).map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM aether_engine_failures WHERE conversation = ?1", [conversation]).map_err(|e| e.to_string())?;
         conn.execute("DELETE FROM aether_conversation_turns WHERE conversation = ?1", [conversation]).map_err(|e| e.to_string())?;
         conn.execute("DELETE FROM aether_conversation_memory WHERE conversation = ?1", [conversation]).map(|_| ()).map_err(|e| e.to_string())
     }
@@ -1227,7 +1230,7 @@ impl Memory {
         self.acc.lock().unwrap().clear();
         let mut conn = self.conn.lock().unwrap();
         live_journal::clear(&mut conn)?;
-        conn.execute_batch("DELETE FROM project_memory; DELETE FROM session_records; DELETE FROM aether_turns; DELETE FROM aether_chat_sessions; DELETE FROM aether_conversation_turns; DELETE FROM aether_conversations; DELETE FROM aether_conversation_memory; DELETE FROM agent_digest; DELETE FROM agent_feed_cursor; DELETE FROM decision_ledger; DELETE FROM verify_receipts; DELETE FROM aether_mission_comparisons; DELETE FROM aether_mission_briefs; VACUUM;").map_err(|e| e.to_string())
+        conn.execute_batch("DELETE FROM project_memory; DELETE FROM session_records; DELETE FROM aether_turns; DELETE FROM aether_chat_sessions; DELETE FROM aether_engine_failures; DELETE FROM aether_conversation_turns; DELETE FROM aether_conversations; DELETE FROM aether_conversation_memory; DELETE FROM agent_digest; DELETE FROM agent_feed_cursor; DELETE FROM decision_ledger; DELETE FROM verify_receipts; DELETE FROM aether_mission_comparisons; DELETE FROM aether_mission_briefs; VACUUM;").map_err(|e| e.to_string())
     }
 }
 

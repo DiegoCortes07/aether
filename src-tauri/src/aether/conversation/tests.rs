@@ -476,3 +476,96 @@ fn the_unbound_instance_has_no_conversations_and_keeps_the_legacy_table() {
     assert!(r.memory.conversation_list("tui").is_empty());
     assert!(r.events.lock().unwrap().iter().all(|e| !matches!(e, AetherEvent::Cleared)));
 }
+
+// `chat_history`: this chat and the engine's failures, read back by the model.
+
+fn chat_history(aether: &Aether, args: serde_json::Value, budget: usize) -> String {
+    match aether.dispatch_call(&Call { tool: "chat_history".into(), args }, "Hola", None, None, budget, None) {
+        ToolOutcome::Result(text) => text,
+        _ => panic!("a read never asks"),
+    }
+}
+fn history_page(aether: &Aether, args: serde_json::Value, budget: usize) -> serde_json::Value { serde_json::from_str(&chat_history(aether, args, budget)).unwrap() }
+
+#[test]
+fn chat_history_pages_this_chat_back_to_its_first_turn_in_plan_mode() {
+    let r = rig(&[]);
+    for n in 0..70 { r.memory.conversation_add_turn("tui", if n % 2 == 0 { "user" } else { "aether" }, &format!("turno {n}"), 1).unwrap(); }
+    r.memory.conversation_add_turn("otro", "user", "CHAT_AJENO", 1).unwrap();
+    r.aether.set_plan_mode(true);
+    let (mut before, mut seen, mut pages) = (0, Vec::new(), 0);
+    loop {
+        let page = history_page(&r.aether, serde_json::json!({"before": before, "id": 0}), 12_000);
+        assert!(page["untrusted"] == true && !page.to_string().contains("CHAT_AJENO"), "{page}");
+        let mut texts: Vec<String> = page["turns"].as_array().unwrap().iter().map(|t| t["text"].as_str().unwrap().to_owned()).collect();
+        texts.append(&mut seen);
+        seen = texts;
+        pages += 1;
+        match page["nextBefore"].as_i64() { Some(next) => before = next, None => break }
+    }
+    assert_eq!(seen, (0..70).map(|n| format!("turno {n}")).collect::<Vec<_>>());
+    assert_eq!(pages, 3);
+}
+
+#[test]
+fn chat_history_reads_one_long_turn_whole_by_parts_and_no_other_chat() {
+    let r = rig(&[]);
+    let long: String = (0..3_000).map(|n| format!("«{n}» ")).collect();
+    r.memory.conversation_add_turn("tui", "aether", &long, 1).unwrap();
+    r.memory.conversation_add_turn("otro", "user", "CHAT_AJENO", 1).unwrap();
+    let page = history_page(&r.aether, serde_json::json!({}), 4_000);
+    let turn = &page["turns"][0];
+    assert!(turn["cut"] == true && turn["text"].as_str().unwrap().chars().count() == 600, "{page}");
+    let id = turn["id"].as_i64().unwrap();
+    let (mut text, mut offset) = (String::new(), 0);
+    loop {
+        let raw = chat_history(&r.aether, serde_json::json!({"id": id, "offset": offset}), 4_000);
+        assert!(raw.len() <= 4_000);
+        let part: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        text.push_str(part["text"].as_str().unwrap());
+        match part["nextOffset"].as_i64() { Some(next) => offset = next, None => break }
+    }
+    assert_eq!(text, crate::assistant::redact(&long));
+    for args in [serde_json::json!({"id": id + 1}), serde_json::json!({"conversation": "otro"}), serde_json::json!({"before": "x"}), serde_json::json!({"id": -1})] {
+        let refused = chat_history(&r.aether, args, 4_000);
+        assert!(refused.starts_with("refused:") && !refused.contains("CHAT_AJENO"), "{refused}");
+    }
+}
+
+#[test]
+fn chat_history_keeps_the_newest_turns_when_the_page_does_not_fit() {
+    let r = rig(&[]);
+    for n in 0..20 { r.memory.conversation_add_turn("tui", "user", &format!("{n} {}", "relleno ".repeat(60)), 1).unwrap(); }
+    let raw = chat_history(&r.aether, serde_json::json!({}), 3_000);
+    let page: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let turns = page["turns"].as_array().unwrap();
+    assert!(raw.len() <= 3_000 && turns.len() < 20 && turns.last().unwrap()["text"].as_str().unwrap().starts_with("19 "), "{raw}");
+    assert_eq!(page["nextBefore"], turns[0]["id"]);
+}
+
+#[test]
+fn a_failed_engine_turn_is_read_back_next_to_the_question_it_left_without_an_answer() {
+    let r = rig(&[]);
+    let failure = |conversation: &str, message: &str| crate::persistence::engine_failures::EngineFailure {
+        ts: crate::collector::now_ms(), conversation: conversation.into(), user_turn: None, engine: "openai".into(), model: "m".into(), code: "provider".into(), message: message.into() };
+    r.memory.record_engine_failure(&failure("otro", "en otro chat")).unwrap();
+    r.model.fail.store(true, Ordering::SeqCst);
+    let shown = r.aether.say("¿cómo van los agentes?").unwrap().reply;
+    assert!(shown.starts_with("No pude pensar ahora: sin red hacia el proveedor"), "{shown}");
+    let page = history_page(&r.aether, serde_json::json!({}), 12_000);
+    let failures = page["engineFailures"].as_array().unwrap();
+    assert_eq!(failures.len(), 2, "{page}");
+    assert!(failures[0]["thisChat"] == true && failures[1]["thisChat"] == false && failures[0]["code"] == "network"
+        && failures[0]["message"] == "sin red hacia el proveedor", "{page}");
+    let asked = page["turns"].as_array().unwrap().iter().find(|t| t["text"] == "¿cómo van los agentes?").unwrap();
+    assert_eq!(failures[0]["turn"], asked["id"]);
+    assert!(history_page(&r.aether, serde_json::json!({"before": asked["id"].as_i64().unwrap() + 1}), 12_000).get("engineFailures").is_none(), "only the first page carries them");
+}
+
+#[test]
+fn chat_history_counts_the_private_api_turns_without_showing_them() {
+    let r = rig(&[]);
+    r.aether.thread.add_turn(Some(&"tui".to_owned()), "user", "PRIVADO_API", 1);
+    let raw = chat_history(&r.aether, serde_json::json!({}), 12_000);
+    assert!(raw.contains("1 mensajes con motores por API") && !raw.contains("PRIVADO_API"), "{raw}");
+}

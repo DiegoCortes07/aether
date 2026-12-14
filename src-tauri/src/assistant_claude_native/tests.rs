@@ -46,6 +46,23 @@ fn init_must_list_aether_as_connected_with_nothing_but_aether_tools() {
 }
 
 #[test]
+fn a_server_that_is_not_connected_is_reported_with_the_state_the_cli_gave() {
+    let listed = |status: &str| json!([{"name": "other", "status": "connected"}, {"name": "aether", "status": status}]);
+    for (servers, said, detail) in [
+        (listed("failed"), "falló al arrancar o al conectar (estado «failed»)", "bridge_status=failed"),
+        (listed("pending"), "seguía conectando", "bridge_status=pending"),
+        (listed("needs-auth"), "quedó en estado «needs-auth»", "bridge_status=needs-auth"),
+        (listed("x»\n<b>"), "quedó en estado «xb»", "bridge_status=xb"),
+        (json!([{"name": "aether"}]), "no dio el estado", "bridge_status=unknown"),
+        (json!([]), "no incluyó el servidor «aether»", "bridge_status=absent"),
+    ] {
+        let e = fail(stream().feed(&init(servers, json!([]))));
+        assert!(e.message.starts_with("Claude Code no pudo conectar las herramientas de AETHER: ") && e.message.contains(said), "{}", e.message);
+        assert_eq!(e.detail.as_deref(), Some(detail));
+    }
+}
+
+#[test]
 fn text_deltas_come_out_in_order_and_other_events_are_ignored() {
     let mut s = started();
     assert!(matches!(s.feed(&delta("Ho")), Event::Text(t) if t == "Ho"));

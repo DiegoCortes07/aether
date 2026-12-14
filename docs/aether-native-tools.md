@@ -66,6 +66,34 @@ El motor se elige explícitamente en `/provider`. El modelo y el esfuerzo son lo
 
 **Un anfitrión que nunca recibió `tools/list` falla explícitamente.** Todo cliente MCP lista las herramientas al arrancar. Si el turno termina sin que el puente haya recibido esa petición (por ejemplo, una CLI sin soporte MCP, un puente que no arrancó o un token inválido), el turno falla con un error claro y accionable en vez de volver en silencio al sobre JSON.
 
+## Cuando la CLI no recibe las herramientas
+
+Claude Code, Codex y AGY lanzan el propio ejecutable de AETHER como puente (`aether-tui --mcp-bridge`). Los motores por API no lo necesitan: hablan con el puente desde el mismo proceso. Por eso un fallo del ejecutable deja sin respuesta a las CLI y no a las API.
+
+- **Si la compilación desaparece del disco.** En Windows, AETHER sigue abierto aunque alguien borre `target`, pero ninguna CLI puede volver a lanzar ese archivo. Al arrancar se guarda una copia por compilación en la carpeta de datos (`bin/agent-radar-observer-<hash>`, la misma del observador) y el turno la usa solo si el ejecutable en marcha ya no está. Sin copia, el turno lo dice con la ruta antes de lanzar la CLI.
+- **Qué dice el error.** Claude Code solo informa un estado del servidor (`failed`, `pending`…), nunca el motivo. El mensaje une ese estado con lo que AETHER sabe de su lado:
+
+| Lo que vio AETHER | Lo que significa |
+| --- | --- |
+| El ejecutable ya no está en «ruta» | La compilación se borró o se movió: recompila y reinicia |
+| El proceso del puente no llegó a conectar | No arrancó o terminó antes |
+| Llegó pero no completó la autenticación | El token o el protocolo no coinciden |
+| El puente sí conectó | El fallo vino después, en la CLI |
+
+Todo fallo del motor que deja el turno sin respuesta se guarda en `aether_engine_failures`: fecha, chat, pregunta, motor, modelo, código y el motivo que se mostró, sin credenciales. No guarda el prompt ni la salida del proveedor. Se conservan los 200 últimos; borrar un chat borra los suyos.
+
+## Leer el propio chat: `chat_history`
+
+Herramienta de solo lectura, también en modo plan. Lee el chat en el que corre el turno y los últimos fallos del motor. No acepta el nombre de otro chat.
+
+| Argumento | Qué devuelve |
+| --- | --- |
+| ninguno | Los 30 turnos más recientes (600 caracteres de cada uno; `cut` avisa del recorte) y `engineFailures`, los 10 últimos fallos de todos los chats, con `turn` (la pregunta que quedó sin respuesta) y `thisChat` |
+| `before` | La página anterior; se pasa el `nextBefore` recibido hasta que sea `null` |
+| `id` | Un turno entero; si no cabe, `nextOffset` da el `offset` de la parte siguiente |
+
+Los mensajes con motores por API solo están en memoria: `notSaved` dice cuántos hay y no muestra su texto. `conversation_recall` sigue siendo la vía para un intervalo que el usuario pide de forma explícita.
+
 ## Límites
 
 - Todos los motores de la tabla de arriba (`claude`, `openai`, `agy`, `anthropic-api`, `openai-api` y `deepseek`) usan herramientas nativas siempre, tanto si se eligen explícitamente en `/provider` como cuando `auto` se resuelve a ellos. Las filas compatibles con OpenAI (`local`, `openrouter`, `groq`, `kimi`, `zai` y `gemini`) usan el mismo transporte nativo de API a través de `CompatProvider`/`ApiNativeRunner`; solo se usan si se eligen, nunca desde `auto`.

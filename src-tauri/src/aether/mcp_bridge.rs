@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 use std::ffi::OsString;
 use std::io::{self, BufRead, Read, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -111,10 +111,29 @@ impl Write for Patient {
     fn flush(&mut self) -> io::Result<()> { self.inner.flush() }
 }
 
+/// How far the relay process got with the engine: what tells a relay that never ran from one that ran and was refused.
+#[derive(Default)]
+pub(crate) struct Reach(AtomicU8);
+impl Reach {
+    const CONNECTED: u8 = 1;
+    const AUTHENTICATED: u8 = 2;
+    fn mark(&self, step: u8) { self.0.fetch_max(step, Ordering::SeqCst); }
+    /// Some process opened the turn's endpoint.
+    pub(crate) fn connected(&self) -> bool { self.0.load(Ordering::SeqCst) >= Self::CONNECTED }
+    /// That process also proved it holds the turn's token.
+    pub(crate) fn authenticated(&self) -> bool { self.0.load(Ordering::SeqCst) >= Self::AUTHENTICATED }
+}
+
+/// [`serve_watched`] for a caller that does not ask how far the relay got.
+#[cfg(test)]
+pub(crate) fn serve(label: &str, token: &str, host: Arc<dyn ToolHost + Send + Sync>, stop: Arc<AtomicBool>) -> io::Result<std::thread::JoinHandle<()>> {
+    serve_watched(label, token, host, stop, Arc::default())
+}
+
 /// Binds `label` now (a bind error is the caller's) and serves the bridge on a thread until `stop` is set. One
 /// connection at a time; a connection that fails authentication is dropped without touching `host`. The label is
-/// released when the thread ends (immediately when [`wake`] follows setting `stop`).
-pub(crate) fn serve(label: &str, token: &str, host: Arc<dyn ToolHost + Send + Sync>, stop: Arc<AtomicBool>) -> io::Result<std::thread::JoinHandle<()>> {
+/// released when the thread ends (immediately when [`wake`] follows setting `stop`). `reach` keeps the furthest step.
+pub(crate) fn serve_watched(label: &str, token: &str, host: Arc<dyn ToolHost + Send + Sync>, stop: Arc<AtomicBool>, reach: Arc<Reach>) -> io::Result<std::thread::JoinHandle<()>> {
     if token.is_empty() { return Err(io::Error::new(io::ErrorKind::InvalidInput, "the bridge needs a token")); }
     let mut endpoint = ipc::bind(label, None)?;
     let token = token.to_owned();
@@ -123,7 +142,8 @@ pub(crate) fn serve(label: &str, token: &str, host: Arc<dyn ToolHost + Send + Sy
             match endpoint.accept(POLL) {
                 Ok(stream) => {
                     if stop.load(Ordering::SeqCst) { break; }
-                    converse(stream, &token, &*host, &stop);
+                    reach.mark(Reach::CONNECTED);
+                    converse(stream, &token, &*host, &stop, &reach);
                     if stop.load(Ordering::SeqCst) || reset(&mut endpoint).is_err() { break; }
                 }
                 Err(e) if e.kind() == io::ErrorKind::TimedOut => {}
@@ -153,7 +173,7 @@ fn reset(endpoint: &mut LocalIpcEndpoint) -> io::Result<()> {
 }
 
 /// One connection, from handshake to the end of the stream. Every failure just ends it.
-fn converse(stream: IpcStream, token: &str, host: &dyn ToolHost, stop: &Arc<AtomicBool>) {
+fn converse(stream: IpcStream, token: &str, host: &dyn ToolHost, stop: &Arc<AtomicBool>, reach: &Reach) {
     let authed = Arc::new(AtomicBool::new(false));
     let patient = Patient { inner: stream, stop: stop.clone(), authed: authed.clone(), patience: Duration::from_secs(24 * 3600), started: Instant::now() };
     let Ok(mut session) = Session::accept(patient, |p: &Patient| p.inner.verify_peer_user()) else { return };
@@ -162,6 +182,7 @@ fn converse(stream: IpcStream, token: &str, host: &dyn ToolHost, stop: &Arc<Atom
         _ => return, // wrong token or a line before auth: nothing is echoed and the host is never called
     }
     authed.store(true, Ordering::SeqCst);
+    reach.mark(Reach::AUTHENTICATED);
     if session.write(&ServerMsg::AuthOk).is_err() { return; }
     while !stop.load(Ordering::SeqCst) {
         let Ok(ClientMsg::Line { text }) = session.read::<ClientMsg>() else { return };
