@@ -656,15 +656,16 @@ fn autonomy_t3_handoff_is_read_from_the_shapes_models_send() {
 
 #[test]
 fn autonomy_t3_refused_handoff_names_what_is_missing_and_the_turn_does_not_end_on_it() {
-    let partial = serde_json::json!({"task":"Fix it","handoff":{"objective":"Fix the retry","context":"Dispatch is refused","constraints":"Keep the API","format":"Report"}});
+    // Only the objective is required (the task stands in for it): a call with neither is the one still refused.
+    let partial = serde_json::json!({"handoff":{"context":"Dispatch is refused","constraints":"Keep the API","format":"Report"}});
     let mut whole = partial.clone();
-    whole["handoff"]["plan"] = "Diagnose".into();
-    whole["handoff"]["acceptance"] = "Tests pass".into();
+    whole["task"] = "Fix it".into();
+    whole["handoff"]["objective"] = "Fix the retry".into();
     let (rig, base) = t3_rig(&[partial, serde_json::json!({"say":"No se pudo lanzar la misión."}), whole]);
     let proposed = rig.aether.say("Arregla el reintento").unwrap().reply;
     let prompts = rig.prompts();
     assert_eq!(prompts.len(), 3, "the refused call, the answer that gives up, and the call again");
-    assert!(prompts[1].contains("refused: al handoff le falta plan, acceptance"), "the refusal names the fields: {}", prompts[1]);
+    assert!(prompts[1].contains("refused: al handoff le falta objective: "), "the refusal names the field: {}", prompts[1]);
     assert!(prompts[1].contains(r#""handoff":{"objective":"…""#), "and shows the call to send: {}", prompts[1]);
     assert!(!prompts[1].contains("stands refused") && prompts[2].contains("dispatch_mission stands refused"), "{}", prompts[2]);
     assert!(matches!(rig.confirms().as_slice(), [AetherEvent::Confirm { what, .. }] if what.contains("handoff")), "{proposed}");

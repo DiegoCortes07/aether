@@ -78,8 +78,10 @@ impl Aether {
         danger.extend(left.danger);
         danger.extend(right.danger);
         let mut handoff = |mission| self.prepare_delegation(mission, HandoffBrief {
-            objective: task.to_owned(), acceptance: criteria.to_owned(), context: String::new(),
-            constraints: String::new(), format: if preview::visual(task) { preview::INSTRUCTION.into() } else { String::new() }, plan: String::new(),
+            objective: task.to_owned(), acceptance: criteria.to_owned(),
+            // The capture AETHER needs is a condition of the mission, not a format: the handoff's frame puts those in `constraints`.
+            constraints: if preview::visual(task) { preview::INSTRUCTION.into() } else { String::new() },
+            ..Default::default()
         }, &mut danger, Some(&original), true);
         let a = match handoff(a) { Ok(m) => m, Err(why) => return self.refuse(LAUNCH, &why) };
         let b = match handoff(b) { Ok(m) => m, Err(why) => return self.refuse(LAUNCH, &why) };

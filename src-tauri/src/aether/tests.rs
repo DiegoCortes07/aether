@@ -7960,8 +7960,7 @@ fn t8_fixture() -> (Rig, std::path::PathBuf) {
     let store = HandoffStore::new(parent.join("agent-radar"));
     let project = r.folder.join("fixture-project");
     std::fs::create_dir(&project).unwrap();
-    let brief = HandoffBrief { objective: T8_OBJECTIVE.into(), context: "Fixture context".into(),
-        constraints: String::new(), format: String::new(), plan: String::new(), acceptance: String::new() };
+    let brief = HandoffBrief { objective: T8_OBJECTIVE.into(), context: "Fixture context".into(), ..Default::default() };
     r.memory.conversation_add_turn("t8-fixture", "user", "Dispatch inventory mission", 1).unwrap();
     let turn = r.memory.conversation_last_user_turn_id("t8-fixture").unwrap().unwrap();
     let handoff = Handoff::build(brief, &r.memory, turn, &project, None).unwrap();

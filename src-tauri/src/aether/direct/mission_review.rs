@@ -202,10 +202,12 @@ pub(super) fn failure_report(reason: &str) -> String {
     format!("No se completó la revisión independiente: {}. No se verificó la aceptación ni se emite una aprobación.", assistant::clean(&assistant::redact(reason), 240))
 }
 
+/// A section of a recorded handoff's brief. The brief ends where `## finish` begins: after it come Rust's evidence and
+/// the user's own request, which may quote any heading and is never the brief.
 fn section(markdown: &str, wanted: &str) -> Option<String> {
-    let lines: Vec<&str> = markdown.lines().collect();
-    let start = lines.iter().position(|line| line.trim_start().starts_with("## ")
-        && line.trim_start()[3..].trim().eq_ignore_ascii_case(wanted))? + 1;
+    let heading = |line: &str, name: &str| line.trim_start().strip_prefix("## ").is_some_and(|rest| rest.trim().eq_ignore_ascii_case(name));
+    let lines: Vec<&str> = markdown.lines().take_while(|line| !heading(line, "finish")).collect();
+    let start = lines.iter().position(|line| heading(line, wanted))? + 1;
     let end = lines.iter().enumerate().skip(start).find(|(_, line)| line.trim_start().starts_with("## ")).map_or(lines.len(), |(at, _)| at);
     let text = lines[start..end].join("\n").trim().to_owned();
     (!text.is_empty()).then_some(text)

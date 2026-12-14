@@ -648,7 +648,7 @@ impl Aether {
         let brief = if !explicit && authorization == crate::aether::LaunchAuthorization::Proposal && (user_request.is_some() || self.turn_edits_frozen()) {
             if user_request.is_some() && !self.turn_edits_frozen() && call.args.get("handoff").is_none() {
                 let task = call.text("task");
-                Some(HandoffBrief { objective: task, context: String::new(), constraints: String::new(), format: String::new(), plan: String::new(), acceptance: String::new() })
+                Some(HandoffBrief { objective: task, related: HandoffBrief::claims(&call.args), ..Default::default() })
             } else {
                 match HandoffBrief::from_args(&call.args) {
                     Ok(brief) => Some(brief),

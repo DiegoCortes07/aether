@@ -1,4 +1,5 @@
 use super::handoff::*;
+use crate::assistant::policy::{danger, Danger};
 use crate::persistence::{autonomy_tools::ToolMetadata, Memory};
 use std::{fs, path::{Path, PathBuf}};
 
@@ -7,7 +8,7 @@ fn fixture() -> PathBuf {
 }
 
 fn brief(text: &str) -> HandoffBrief {
-    HandoffBrief { objective: text.into(), context: text.into(), constraints: text.into(), format: text.into(), plan: text.into(), acceptance: text.into() }
+    HandoffBrief { objective: text.into(), context: text.into(), constraints: text.into(), format: text.into(), plan: text.into(), acceptance: text.into(), ..Default::default() }
 }
 
 fn memory() -> (Memory, i64) {
@@ -15,6 +16,25 @@ fn memory() -> (Memory, i64) {
     m.conversation_add_turn("test", "user", "start", 1).unwrap();
     let id = m.conversation_last_user_turn_id("test").unwrap().unwrap();
     (m, id)
+}
+
+/// How `## user_request` opens, written out here so the section stays byte for byte what it has always been.
+const REQUEST_WORDS: &str = "Petición original del usuario. Conserva sus requisitos y criterios; el resumen no los sustituye ni amplía los permisos de la misión. El cierre genérico no autoriza ninguna acción que el usuario haya prohibido. Al informar el resultado, identifica los entregables y comprobaciones que observaste, y qué requisito o decisión sigue pendiente. No presentes como aprobadas las pruebas que no ejecutaste.";
+
+/// A handoff with no recorded turn: the brief and AETHER's own words are the whole document.
+fn handoff(brief: HandoffBrief) -> Handoff { Handoff::build_unrecorded(brief, Path::new("."), None).unwrap() }
+
+/// Where a mission works, with nothing in it the launch gate reads as risky.
+fn facts(slug: &str) -> ProjectFacts {
+    ProjectFacts::Worktree {
+        name: "Aether".into(), repo: r"C:\Work\Aether".into(), branch: format!("aether/{slug}-1a2b3c"), source_branch: Some("main".into()),
+        base: "55f6310".into(), worktree: format!(r"C:\Work\Aether-worktrees\{slug}"),
+    }
+}
+
+/// Another agent as `Aether::ground_brief` leaves it: `said` by the model, the rest from AETHER's records.
+fn related(said: &str, name: &str, record: &[&str], objective: Option<&str>, relation: &str) -> RelatedAgent {
+    RelatedAgent { said: said.into(), name: name.into(), record: record.iter().map(|part| (*part).to_owned()).collect(), objective: objective.map(str::to_owned), relation: relation.into() }
 }
 
 #[test]
@@ -55,14 +75,22 @@ fn autonomy_slice_handoff_has_bounded_rust_fields() {
 #[test]
 fn autonomy_slice_brief_says_what_is_missing_instead_of_one_same_refusal() {
     let missing = |args: serde_json::Value| HandoffBrief::from_args(&args).err().expect("refused");
-    let why = missing(serde_json::json!({"task":"Fix it","handoff":{"context":"b","format":"d"}}));
-    assert!(why.starts_with("al handoff le falta constraints, plan, acceptance: "), "the task is the objective: {why}");
-    // A field written empty is accepted as before; only one that was never written is missing.
+    let six = |brief: &HandoffBrief| [brief.objective.clone(), brief.context.clone(), brief.constraints.clone(), brief.format.clone(), brief.plan.clone(), brief.acceptance.clone()];
+    // Only the objective is required, and the call's task stands in for it: a field never written is empty, not refused.
+    let partial = HandoffBrief::from_args(&serde_json::json!({"task":"Fix it","handoff":{"context":"b","format":"d"}})).unwrap();
+    assert_eq!(six(&partial), ["Fix it", "b", "", "d", "", ""], "the task is the objective");
+    // A field written empty is accepted as before.
     let empty = HandoffBrief::from_args(&serde_json::json!({"handoff":{"objective":"a","context":"","constraints":"","format":"","plan":"","acceptance":""}})).unwrap();
     assert_eq!((empty.objective.as_str(), empty.constraints.as_str(), empty.acceptance.as_str()), ("a", "", ""));
-    assert!(why.contains(r#""handoff":{"objective":"…","context":"…","constraints":"…","format":"…","plan":"…","acceptance":"…"}"#) && why.ends_with("no se lanzó nada"), "{why}");
-    assert!(missing(serde_json::json!({"task":"Fix it","handoff":"just prose"})).starts_with("al handoff le falta context, constraints, format, plan, acceptance: "));
-    assert!(missing(serde_json::json!({})).starts_with("al handoff le falta objective, context, "));
+    // A handoff that is not an object says nothing, and the task is still the objective.
+    assert_eq!(six(&HandoffBrief::from_args(&serde_json::json!({"task":"Fix it","handoff":"just prose"})).unwrap()), ["Fix it", "", "", "", "", ""]);
+    // With no objective and no task nothing can be launched: the refusal names the one field and shows the call.
+    let why = missing(serde_json::json!({"handoff":{"context":"b","format":"d"}}));
+    assert_eq!(why, concat!(
+        "al handoff le falta objective: vuelve a llamar a dispatch_mission ahora con los mismos repo y task y con handoff como objeto dentro de args; solo objective es obligatorio: ",
+        r#""handoff":{"objective":"…","context":"…","constraints":"…","format":"…","plan":"…","acceptance":"…"}"#,
+        "; no se lanzó nada"));
+    assert_eq!(missing(serde_json::json!({})), why);
     // A list or a nested object is its lines; a number is its digits.
     let read = HandoffBrief::from_args(&serde_json::json!({"handoff":{"objective":"a","context":7,"constraints":["c1"," c2 ",""],"format":"d","plan":{"first":"x","then":["y","z"]},"acceptance":true}})).unwrap();
     assert_eq!((read.context.as_str(), read.constraints.as_str(), read.plan.as_str(), read.acceptance.as_str()), ("7", "c1\nc2", "first: x\nthen: y\nz", "true"));
@@ -101,18 +129,24 @@ fn autonomy_slice_store_preserves_every_long_brief_section() {
     let [objective, context, constraints, format, plan, acceptance] = names.map(|name| {
         format!("Campo {name}\n{body}Detalle\r\u{0000} final. password=synthetic-value\n{tail}")
     });
-    let brief = HandoffBrief { objective, context, constraints, format, plan, acceptance };
+    let brief = HandoffBrief { objective, context, constraints, format, plan, acceptance, ..Default::default() };
     let handoff = Handoff::build_unrecorded(brief, &project, None).unwrap();
     let store = HandoffStore::new(root.join("agent-radar"));
     let path = store.write(&project, "abc123", &handoff).unwrap();
     let saved = fs::read_to_string(path).unwrap();
-    let mut sections = saved.strip_prefix("# AETHER handoff\n\n").unwrap();
+    let mut sections = saved.strip_prefix(format!("# AETHER handoff\n\n{FRAME}\n\n").as_str()).unwrap();
     for name in names {
         let heading = format!("## {name}\n\n");
         let text = sections.strip_prefix(heading.as_str()).unwrap();
         let (section, _) = text.split_once("\n\n## ").unwrap();
-        let expected = format!("Campo {name}\n{body}Detalle final. password=[redacted]\n{tail}");
-        assert!(section.ends_with(tail), "missing trailing sentence in {name}");
+        let written = format!("Campo {name}\n{body}Detalle final. password=[redacted]\n{tail}");
+        // AETHER's own words go around what the model wrote, never inside it: after the constraints, before the plan.
+        let expected = match name {
+            "constraints" => format!("{written}\n\n{PROTECTIONS}"),
+            "plan" => format!("{PLAN_IDEAS}\n\n{written}"),
+            _ => written,
+        };
+        assert!(section.contains(tail), "missing trailing sentence in {name}");
         assert!(section == expected, "unexpected saved content in {name}");
         sections = &text[section.len() + 2..];
     }
@@ -123,7 +157,11 @@ fn autonomy_slice_store_preserves_every_long_brief_section() {
 fn every_handoff_tells_the_agent_how_to_leave_its_branch_ready_to_integrate() {
     let project = fixture();
     fs::create_dir_all(&project).unwrap();
-    let md = Handoff::build_unrecorded(brief("arregla el menú"), &project, None).unwrap().markdown().to_owned();
+    // A turn that read one file: a section with nothing to say is left out, and this one checks where the evidence goes.
+    fs::write(project.join("menu.rs"), "synthetic").unwrap();
+    let (m, id) = memory();
+    m.record_turn_tool(id, 1, true, ToolMetadata::Read { project: &project, path: Path::new("menu.rs") }).unwrap();
+    let md = Handoff::build(brief("arregla el menú"), &m, id, &project, None).unwrap().markdown().to_owned();
     // AETHER's own section, after what the model wrote and before the turn's evidence.
     let (before, rest) = md.split_once("## finish\n\n").expect("the finish section");
     assert!(before.contains("## acceptance\n") && rest.contains("## files_read\n"), "{md}");
@@ -140,4 +178,275 @@ fn every_handoff_tells_the_agent_how_to_leave_its_branch_ready_to_integrate() {
     assert!(matches!(crate::assistant::policy::danger(&md), crate::assistant::policy::Danger::None), "the handoff must not ask for the danger phrase");
     assert!(matches!(crate::assistant::policy::danger(FINISH_LINE), crate::assistant::policy::Danger::None));
     fs::remove_dir_all(&project).unwrap();
+}
+
+// handoffs-con-contexto S3: an open request is a goal, not a recipe. The frame, the objective, where the mission works and
+// AETHER's own closing words are the whole document: a section with nothing to say is left out.
+#[test]
+fn an_open_request_gets_the_frame_and_only_the_sections_that_say_something() {
+    let request = "Encarga a un agente mejorar el arranque del TUI";
+    let open = handoff(HandoffBrief { objective: "Mejorar el arranque del TUI".into(), project: Some(facts("arranque-tui")), ..Default::default() });
+    assert!(open.related_note().is_none(), "no other agent: the card has nothing to add");
+    let md = open.with_user_request(request).unwrap().markdown().to_owned();
+    assert_eq!(md, format!("# AETHER handoff\n\n{FRAME}{FRAME_REQUEST}\n\n\
+## objective\n\nMejorar el arranque del TUI\n\n\
+## project\n\n- Repositorio: Aether (`C:\\Work\\Aether`).\n- Tu rama `aether/arranque-tui-1a2b3c` parte de `main` en el commit `55f6310`; trabajas en `C:\\Work\\Aether-worktrees\\arranque-tui`.\n\n\
+## constraints\n\n{PROTECTIONS}\n\n\
+## finish\n\n{FINISH}\n\n\
+## user_request\n\n{REQUEST_WORDS}\n\n~~~\n{request}\n~~~\n"));
+    assert_eq!(danger(&md), Danger::None);
+}
+
+// S5: the frame's last words sit right before the objective, and the launch gate reads «tokens» by the three words
+// before it. No ending of the frame may turn a count of model tokens into somebody's credential.
+#[test]
+fn the_frame_never_changes_how_the_launch_gate_reads_the_objective() {
+    let steps = "Encarga esto a un agente:\n1. Mide el gasto\n2. Recórtalo";
+    for objective in ["Tokens de salida: medir cuántos gasta cada turno y recortarlos", "Contar tokens de entrada y de salida por turno"] {
+        assert_eq!(danger(&format!("## objective\n\n{objective}")), Danger::None, "{objective}");
+        let built = handoff(HandoffBrief { objective: objective.into(), ..Default::default() });
+        let open = built.clone().with_user_request("Encarga a un agente recortar el gasto").unwrap();
+        let stepped = built.clone().with_user_request(steps).unwrap();
+        assert!(stepped.markdown().contains(FRAME_STEPS) && !open.markdown().contains(FRAME_STEPS));
+        for md in [built.markdown(), open.markdown(), stepped.markdown()] {
+            assert_eq!(danger(md), Danger::None, "{md}");
+        }
+    }
+}
+
+// S4: only a request that spells out steps makes the plan the user's; any other plan is AETHER's own ideas.
+#[test]
+fn explicit_steps_in_the_request_make_the_plan_the_users() {
+    let brief = || HandoffBrief {
+        objective: "Reducir el tiempo de arranque del TUI".into(),
+        context: "El usuario nota el arranque más lento desde ayer".into(),
+        plan: "1. Medir el arranque actual\n2. Quitar la carga duplicada del catálogo\n3. Volver a medir".into(),
+        acceptance: "El arranque medido baja".into(),
+        ..Default::default()
+    };
+    let request = "Encarga esto a un agente:\n1. Mide el arranque actual\n2. Quita la carga duplicada del catálogo\n3. Vuelve a medir";
+    let md = handoff(brief()).with_user_request(request).unwrap().markdown().to_owned();
+    assert_eq!(md, format!("# AETHER handoff\n\n{FRAME}{FRAME_REQUEST}{FRAME_STEPS}\n\n\
+## objective\n\nReducir el tiempo de arranque del TUI\n\n\
+## context\n\nEl usuario nota el arranque más lento desde ayer\n\n\
+## constraints\n\n{PROTECTIONS}\n\n\
+## plan\n\n{PLAN_USER}\n\n1. Medir el arranque actual\n2. Quitar la carga duplicada del catálogo\n3. Volver a medir\n\n\
+## acceptance\n\nEl arranque medido baja\n\n\
+## finish\n\n{FINISH}\n\n\
+## user_request\n\n{REQUEST_WORDS}\n\n~~~\n{request}\n~~~\n"));
+    // A request that names no steps, and a handoff with no request attached: the same plan is an idea of AETHER's.
+    let open = handoff(brief()).with_user_request("Encarga a un agente que el TUI arranque más rápido").unwrap().markdown().to_owned();
+    assert!(open.contains(&format!("\n\n## plan\n\n{PLAN_IDEAS}\n\n1. Medir el arranque actual\n")), "{open}");
+    assert!(open.contains(FRAME_REQUEST) && !open.contains(FRAME_STEPS) && !open.contains(PLAN_USER), "{open}");
+    let alone = handoff(brief()).markdown().to_owned();
+    assert!(alone.starts_with(&format!("# AETHER handoff\n\n{FRAME}\n\n## objective\n\n")), "{alone}");
+    assert!(alone.contains(&format!("\n\n## plan\n\n{PLAN_IDEAS}\n\n1. Medir el arranque actual\n")) && !alone.contains("## user_request"), "{alone}");
+}
+
+// The branch that makes the chat history the context (`aether/conversacion-universal-nativa`) splits the document on
+// these three headings and looks for its history unchanged.
+#[test]
+fn objective_context_and_constraints_keep_their_order_and_the_context_is_carried_as_written() {
+    let history = "Usuario: quiero el menú   más claro\n\tAETHER: propuse `nav  > a`\n- una lista\n  - anidada\n> una cita";
+    let built = handoff(HandoffBrief { objective: "Aclarar el menú".into(), context: history.into(), ..Default::default() });
+    for md in [built.markdown().to_owned(), built.clone().with_user_request("Aclara el menú").unwrap().markdown().to_owned()] {
+        let at = |heading: &str| md.find(heading).unwrap_or_else(|| panic!("{heading} is missing in {md}"));
+        assert!(at("## objective\n") < at("## context\n") && at("## context\n") < at("## constraints\n"), "{md}");
+        assert!(md.contains(history), "{md}");
+    }
+}
+
+// The call models have always sent is still accepted, and each of its six texts reaches its own section.
+#[test]
+fn the_six_field_call_is_still_accepted_and_every_text_reaches_its_section() {
+    let brief = HandoffBrief::from_args(&serde_json::json!({"task":"Fix it","handoff":{
+        "objective":"Fix the retry","context":"Dispatch is refused","constraints":"Keep the API","format":"Report","plan":"Diagnose","acceptance":"Tests pass"}})).unwrap();
+    let md = handoff(brief).markdown().to_owned();
+    for (name, text) in [("objective", "Fix the retry".to_owned()), ("context", "Dispatch is refused".to_owned()),
+        // Whatever the model asks, the protections stand; whatever it plans, with no steps from the user it is an idea.
+        ("constraints", format!("Keep the API\n\n{PROTECTIONS}")), ("format", "Report".to_owned()),
+        ("plan", format!("{PLAN_IDEAS}\n\nDiagnose")), ("acceptance", "Tests pass".to_owned())] {
+        assert!(md.contains(&format!("## {name}\n\n{text}\n\n## ")), "{name}: {md}");
+    }
+}
+
+// S1: the model only names another agent and says how its work crosses this one; nothing else about it is read.
+#[test]
+fn related_agents_are_read_as_claims_from_the_handoff_or_from_the_call() {
+    let claims = |args: serde_json::Value| HandoffBrief::from_args(&args).unwrap().related;
+    let claim = |agent: &str, relation: &str| RelatedClaim { agent: agent.into(), relation: relation.into() };
+    // A list of {agent, relation} inside handoff, under any of the accepted keys; an entry that names no agent is ignored.
+    let read = claims(serde_json::json!({"task":"Fix it","handoff":{"related_agents":[
+        {"agent":"abc123","relation":"toca src/session.rs"}, {"mission":"cache","why":"mismo módulo"},
+        {"target":"t-3","reason":"espera este cambio"}, {"session":"s-9"}, {"relation":"de nadie"}]}}));
+    assert_eq!(read, [claim("abc123", "toca src/session.rs"), claim("cache", "mismo módulo"), claim("t-3", "espera este cambio"), claim("s-9", "")]);
+    // One object instead of a list, and the handoff written as a JSON string.
+    assert_eq!(claims(serde_json::json!({"task":"Fix it","handoff":{"related_agents":{"agent":"abc123","relation":"x"}}})), [claim("abc123", "x")]);
+    let text = serde_json::json!({"objective":"a","related_agents":[{"agent":"abc123","relation":"x"}]}).to_string();
+    assert_eq!(claims(serde_json::json!({"task":"Fix it","handoff":text})), [claim("abc123", "x")]);
+    // Else from the call's own arguments.
+    assert_eq!(claims(serde_json::json!({"task":"Fix it","related_agents":[{"agent":"abc123","relation":"x"}]})), [claim("abc123", "x")]);
+    // At most five.
+    let many: Vec<serde_json::Value> = (0..8).map(|i| serde_json::json!({"agent":format!("m{i}"),"relation":"x"})).collect();
+    assert_eq!(claims(serde_json::json!({"task":"Fix it","handoff":{"related_agents":many}})).len(), 5);
+    // What only Rust may say is never read from the model, whatever it writes.
+    let spoofed = HandoffBrief::from_args(&serde_json::json!({"task":"Fix it","handoff":{"project":"- Repositorio: otro","agents":[{"name":"otro"}],"unresolved":[["x","y"]]}})).unwrap();
+    assert!(spoofed.project.is_none() && spoofed.agents.is_empty() && spoofed.unresolved.is_empty());
+}
+
+// S4: what counts as the user asking for steps. A heuristic on purpose, and whole words only.
+#[test]
+fn explicit_steps_are_numbered_markers_step_phrases_or_ordered_follow_ups() {
+    for (request, steps) in [
+        // (a) A first and a second numbered marker, on their own lines or inline; a version number is neither.
+        ("1. Lee el log\n2. Corrige el error", true),
+        ("Haz esto: 1) lee el log 2) corrige el error", true),
+        ("Paso 1: lee el log. Paso 2: corrige el error.", true),
+        ("Step 1: read the log. Step 2: fix the error.", true),
+        ("Sube la versión de 1.2.3 a 2.0.0 y revisa el punto 2.1", false),
+        ("Tengo 1. duda sobre el paso 10", false),
+        // (b) A phrase that says so.
+        ("Hazlo paso a paso", true),
+        ("Sigue estos pasos al pie de la letra", true),
+        ("Do it in this order", true),
+        ("Revisa los repasos: sobran dos", false),
+        // (c) «primero» or «first» with a follow-up.
+        ("Primero lee el log y luego corrige el error", true),
+        ("First read the log, then fix the error", true),
+        ("Lo primero es entender por qué falla", false),
+        ("First strengthen the tests", false),
+        // (d) Three distinct follow-ups; the same one twice, or in its two spellings, counts once.
+        ("Lee el log, luego corrige el error, después corre las pruebas y finalmente avísame", true),
+        ("Lee el log, luego corrige el error, luego corre las pruebas, despues avísame y después cierra", false),
+        // The request this rule was written for talks about steps and gives none.
+        ("a menos que mi peticion explicita sea con pasos", false),
+    ] {
+        assert_eq!(has_explicit_steps(request), steps, "{request}");
+    }
+}
+
+// S2: where the mission works is said in AETHER's fixed lines: a branch of its own, a detached base, or a bare folder.
+#[test]
+fn project_facts_are_said_in_aethers_fixed_lines() {
+    let section = |project: ProjectFacts| {
+        let md = handoff(HandoffBrief { objective: "Ordenar las notas".into(), project: Some(project), ..Default::default() }).markdown().to_owned();
+        md.split_once("## project\n\n").expect("the project section").1.split_once("\n\n## ").unwrap().0.to_owned()
+    };
+    assert_eq!(section(facts("notas")), "- Repositorio: Aether (`C:\\Work\\Aether`).\n- Tu rama `aether/notas-1a2b3c` parte de `main` en el commit `55f6310`; trabajas en `C:\\Work\\Aether-worktrees\\notas`.");
+    let ProjectFacts::Worktree { name, repo, branch, base, worktree, .. } = facts("notas") else { unreachable!() };
+    assert_eq!(section(ProjectFacts::Worktree { name, repo, branch, source_branch: None, base, worktree }),
+        "- Repositorio: Aether (`C:\\Work\\Aether`).\n- Tu rama `aether/notas-1a2b3c` parte del commit `55f6310`; trabajas en `C:\\Work\\Aether-worktrees\\notas`.");
+    assert_eq!(section(ProjectFacts::Folder { name: "notas".into(), path: r"C:\Work\notas".into() }), "- Carpeta de trabajo: notas (`C:\\Work\\notas`), sin Git.");
+}
+
+/// A handoff with a plan and with what AETHER knows of where it works and of one other agent.
+fn grounded(objective: &str, project: Option<ProjectFacts>, agent: RelatedAgent) -> Handoff {
+    handoff(HandoffBrief { objective: objective.into(), plan: "Revisar src/session.rs antes de tocar nada".into(), project, agents: vec![agent], ..Default::default() })
+}
+
+// S1, S2: the handoff says where it works and which agent AETHER knows crosses it, and the launch gate reads nothing
+// risky in any of it. The confirmation card adds who is mentioned and who is not.
+#[test]
+fn a_brief_with_aethers_facts_and_a_related_agent_passes_the_launch_gate() {
+    let request = "Encarga a un agente arreglar el login; ojo con la caché de sesión";
+    let built = handoff(HandoffBrief {
+        objective: "Arreglar el login".into(),
+        context: "El login falla cuando la sesión expira".into(),
+        plan: "Revisar src/session.rs antes de cambiar el login".into(),
+        project: Some(facts("login")),
+        agents: vec![related("cache", "cache-de-sesion", &["Claude Code", "rama `aether/cache-de-sesion-0a1b2c`", r"carpeta `C:\Work\Aether-worktrees\cache-de-sesion`", "en curso"],
+            Some("Ordenar la caché de sesión"), "Ambos tocan src/session.rs")],
+        unresolved: vec![("fantasma".into(), "no lo identifico entre los agentes que conozco".into())],
+        ..Default::default()
+    }).with_user_request(request).unwrap();
+    assert_eq!(built.markdown(), format!("# AETHER handoff\n\n{FRAME}{FRAME_REQUEST}\n\n\
+## objective\n\nArreglar el login\n\n\
+## context\n\nEl login falla cuando la sesión expira\n\n\
+## project\n\n- Repositorio: Aether (`C:\\Work\\Aether`).\n- Tu rama `aether/login-1a2b3c` parte de `main` en el commit `55f6310`; trabajas en `C:\\Work\\Aether-worktrees\\login`.\n\n\
+## related_agents\n\n{RELATED_INTRO}\n\n- cache-de-sesion (Claude Code; rama `aether/cache-de-sesion-0a1b2c`; carpeta `C:\\Work\\Aether-worktrees\\cache-de-sesion`; en curso)\n  Su encargo: Ordenar la caché de sesión\n  Cruce con este encargo: Ambos tocan src/session.rs\n\n\
+## constraints\n\n{PROTECTIONS}\n\n\
+## plan\n\n{PLAN_IDEAS}\n\nRevisar src/session.rs antes de cambiar el login\n\n\
+## finish\n\n{FINISH}\n\n\
+## user_request\n\n{REQUEST_WORDS}\n\n~~~\n{request}\n~~~\n"));
+    assert_eq!(danger(built.markdown()), Danger::None);
+    assert_eq!(built.related_note().as_deref(), Some("cache-de-sesion: Ambos tocan src/session.rs\nNo mencionaré a «fantasma»: no lo identifico entre los agentes que conozco"));
+}
+
+// A credential word in what the model wrote asks for the danger phrase, as it always did. None of AETHER's own words may
+// turn that confirmation into a refusal: a sending word beside a credential word is refused outright.
+#[test]
+fn a_credential_word_still_asks_for_the_danger_phrase_with_every_fixed_text_present() {
+    let build = |request: &str| grounded("Rotar el token de la API de pagos", Some(facts("pagos")),
+        related("0a1b2c", "cache-de-sesion", &["Claude Code", "rama `aether/cache-de-sesion-0a1b2c`", "en curso"], Some("Ordenar la caché de sesión"), "Ambos tocan src/session.rs"))
+        .with_user_request(request).unwrap().markdown().to_owned();
+    let steps = build("Encarga esto a un agente.\n1. Revisa dónde se guarda\n2. Cámbialo por uno nuevo");
+    let open = build("Encarga a un agente ponerse con lo de pagos");
+    let lines = ["- Repositorio: Aether (`C:\\Work\\Aether`).", "- Tu rama `aether/pagos-1a2b3c` parte de `main` en el commit `55f6310`; trabajas en `",
+        "- cache-de-sesion (Claude Code; rama `aether/cache-de-sesion-0a1b2c`; en curso)", "  Su encargo: Ordenar la caché de sesión", "  Cruce con este encargo: Ambos tocan src/session.rs"];
+    for (md, words) in [(&steps, vec![FRAME, FRAME_REQUEST, FRAME_STEPS, PROTECTIONS, PLAN_USER, RELATED_INTRO]), (&open, vec![FRAME, FRAME_REQUEST, PROTECTIONS, PLAN_IDEAS, RELATED_INTRO])] {
+        for text in words.iter().chain(&lines) { assert!(md.contains(text), "«{text}» is missing in {md}"); }
+        assert!(matches!(danger(md), Danger::Max(_)), "{:?}: {md}", danger(md));
+    }
+}
+
+// AETHER's own facts never decide the gate: a folder or a branch whose name reads as risky is left out (the project) or
+// said as the model named it (the agent), and the document is the one without them.
+#[test]
+fn aethers_facts_that_read_as_risky_are_left_out_and_the_verdict_is_the_one_without_them() {
+    let risky = || ProjectFacts::Worktree { name: "secret-share".into(), repo: r"C:\Work\secret-share".into(), branch: "aether/avisos-1a2b3c".into(),
+        source_branch: Some("main".into()), base: "55f6310".into(), worktree: r"C:\Work\secret-share-worktrees\avisos".into() };
+    let relation = "Ambos tocan el módulo de avisos";
+    for (objective, credential) in [("Arreglar los avisos", false), ("Rotar el token de la API de pagos", true)] {
+        let with = grounded(objective, Some(risky()), related("0a1b2c", "avisos-nuevos", &["Claude Code", "rama `aether/push-notifications-0a1b2c`"], None, relation));
+        let without = grounded(objective, None, related("0a1b2c", "0a1b2c", &[], None, relation));
+        let md = with.markdown();
+        assert_eq!(md, without.markdown());
+        assert!(!md.contains("## project") && !md.contains("secret-share") && !md.contains("push-notifications"), "{md}");
+        assert!(md.contains(&format!("{RELATED_INTRO}\n\n- 0a1b2c\n  Cruce con este encargo: {relation}\n\n## constraints\n")), "{md}");
+        // Neither a new confirmation nor a refusal: what the model wrote alone decides.
+        assert_eq!(matches!(danger(md), Danger::None), !credential, "{objective}: {:?}", danger(md));
+        assert_eq!(matches!(danger(md), Danger::Max(_)), credential, "{objective}: {:?}", danger(md));
+        // The card still names the agent as AETHER knows it.
+        assert_eq!(with.related_note(), Some(format!("avisos-nuevos: {relation}")));
+    }
+}
+
+// The document is rendered again when the user's request is attached: a fact that was harmless alone is left out once
+// the request names a credential beside it.
+#[test]
+fn facts_are_decided_again_once_a_request_that_names_a_credential_is_attached() {
+    let project = ProjectFacts::Worktree { name: "share-notes".into(), repo: r"C:\Work\share-notes".into(), branch: "aether/orden-1a2b3c".into(),
+        source_branch: Some("main".into()), base: "55f6310".into(), worktree: r"C:\Work\share-notes-worktrees\orden".into() };
+    let relation = "Ambos tocan el módulo de enlaces";
+    let built = grounded("Ordenar las notas", Some(project), related("0a1b2c", "enlaces", &["Claude Code", "rama `aether/share-links-0a1b2c`"], None, relation));
+    // Nothing names a credential yet: a folder called «share-notes» changes no verdict, so it is said.
+    assert!(built.markdown().contains("- Repositorio: share-notes (`") && built.markdown().contains("- enlaces (Claude Code; rama `aether/share-links-0a1b2c`)"), "{}", built.markdown());
+    assert_eq!(danger(built.markdown()), Danger::None);
+    let request = "Encarga a un agente ordenar las notas y revisar el token de sesión";
+    let attached = built.with_user_request(request).unwrap();
+    let without = grounded("Ordenar las notas", None, related("0a1b2c", "0a1b2c", &[], None, relation)).with_user_request(request).unwrap();
+    assert_eq!(attached.markdown(), without.markdown());
+    assert!(!attached.markdown().contains("share-"), "{}", attached.markdown());
+    assert!(matches!(danger(attached.markdown()), Danger::Max(_)), "a confirmation with the danger phrase, never a refusal: {:?}", danger(attached.markdown()));
+}
+
+// A relation is one line of at most 600 bytes: what does not fit is cut and said so, in the handoff and on the card.
+#[test]
+fn a_long_relation_is_clipped_and_stays_one_line_on_the_card() {
+    let built = grounded("Arreglar los avisos", None, related("0a1b2c", "avisos-nuevos", &[], None, &"cruce\nlargo ".repeat(400)));
+    let relation = built.markdown().split_once("  Cruce con este encargo: ").expect("the entry").1.split_once("\n\n## ").unwrap().0.to_owned();
+    assert!(relation.len() <= 600 && relation.starts_with("cruce largo cruce largo") && relation.ends_with("\n[truncado]"), "{} bytes: {relation}", relation.len());
+    let note = built.related_note().unwrap();
+    assert!(note.starts_with("avisos-nuevos: cruce largo") && note.ends_with(" [truncado]") && note.lines().count() == 1, "{note}");
+}
+
+// Where the mission works is a few lines of at most 1024 bytes, however long its paths are.
+#[test]
+fn long_project_facts_are_clipped() {
+    let long = |name: &str| format!(r"C:\Work\{}", format!("{name} ").repeat(60));
+    let project = ProjectFacts::Worktree { name: "Aether".into(), repo: long("carpeta"), branch: format!("aether/{}", "rama-".repeat(80)),
+        source_branch: Some("fuente-".repeat(60)), base: "55f6310".into(), worktree: long("worktree") };
+    let md = handoff(HandoffBrief { objective: "Ordenar las notas".into(), project: Some(project), ..Default::default() }).markdown().to_owned();
+    let section = md.split_once("## project\n\n").expect("the project section").1.split_once("\n\n## ").unwrap().0;
+    assert!(section.len() <= 1024 && section.starts_with("- Repositorio: Aether (`C:\\Work\\carpeta carpeta") && section.ends_with("\n[truncado]"), "{} bytes: {section}", section.len());
 }

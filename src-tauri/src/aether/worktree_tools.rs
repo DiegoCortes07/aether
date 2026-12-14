@@ -1139,6 +1139,7 @@ fn conflict_handoff_brief(branch: &str, base: &str, resolve_branch: &str, files:
         format: "Commit de resolución de merge limpio en esta rama aislada y resumen de cómo se resolvió cada archivo más el comando de verificación ejecutado y su salida real.".into(),
         plan: "1) Revisar los marcadores de conflicto en los archivos listados y el contexto de ambas ramas. 2) Resolver cada conflicto y comprobar que no quedan marcadores (`git diff --check`). 3) Completar `git add` y `git commit` del merge. 4) Ejecutar la verificación configurada en `.aether/project.json` (o las pruebas del proyecto).".into(),
         acceptance: "Cero marcadores de conflicto, `git status` limpio, sin `MERGE_HEAD`, commit de merge en esta rama y verificación en verde.".into(),
+        ..Default::default()
     }
 }
 
