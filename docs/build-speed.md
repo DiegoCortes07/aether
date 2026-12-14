@@ -1,5 +1,7 @@
 # Velocidad de compilación y pruebas
 
+Para coordinar trabajo entre proyectos y dejar pasar pruebas puntuales sin omitir el cierre, consulta el [coordinador global](global-test-coordinator.md). Las cifras históricas siguientes no miden esa cola.
+
 Qué se midió, qué se cambió y cuánto se ahorra. Todas las cifras son ejecuciones reales del 2026-11-23/24 en la misma
 máquina (Windows 11, 12 hilos, 16 GB, `jobs = 3` en `~/.cargo/config.toml`) y en el mismo worktree recién creado,
 con otros agentes abiertos pero sin otra compilación de Aether en marcha.

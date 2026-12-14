@@ -25,6 +25,7 @@ mod inspector;
 mod clipboard;
 mod commands;
 mod detail;
+mod coordinator;
 mod finished;
 mod guard;
 mod help;
@@ -178,6 +179,7 @@ pub(crate) fn run() -> i32 {
         // First run: one quiet note suggesting `/setup` while no engine can answer; it never blocks the radar or quitting.
         panel.offer_setup_once();
         let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+        coordinator::start();
         // The panel is dropped (a running turn cancelled and joined, bounded) before `shutdown` restores the terminal.
         run_loop_chat(&mut terminal, next_event, || Stop::hud(&*session), |last| Stop::mirror(&*session, last), Some(panel), key_saved, || {})
     };
@@ -2254,6 +2256,7 @@ where
     let draw = |terminal: &mut Terminal<B>, state: &State, hud: Option<&HudModel>, board: &Board, picker: &Picker, panel: Option<&Panel>, selection: Option<&mut selection::Selection>, attached: Option<&mut terminal_view::Attached>| {
         #[cfg(all(test, windows))]
         let _draw = perf::hosted_latency::timer("draw");
+        coordinator::begin_frame();
         let mut text = String::new();
         terminal
             .draw(|frame| {
@@ -2280,7 +2283,7 @@ where
                 }
                 if let Some(selection) = selection {
                     if let (Screen::Panels(p), Some(panel)) = (screen_of(frame.area(), state, body), panel) {
-                        if let Some(area) = panel.transcript_area(theme::block(AETHER_TITLE).inner(p.aether)) {
+                        if let Some(area) = panel.transcript_area(theme::block(AETHER_TITLE).inner(chat_pane(&p))) {
                             if selection.logical_bound() {
                                 selection.refresh(panel.rendered_rows());
                                 selection.viewport(area, panel.transcript_top(), None);
@@ -2341,6 +2344,7 @@ where
         }
         // A turn poll or animation frame (`motion.rs`), not the idle work.
         let mut framed = false;
+        dirty |= coordinator::changed();
         let is_break = |event: &Event| matches!(event, Event::Key(key) if matches!(keys::paste_key(*key), Some(keys::PasteKey::Break(_))));
         let event = match ahead.pop_front() {
             Some(event) => {
@@ -2399,6 +2403,12 @@ where
             Some(Event::Mouse(mouse)) if mouse.kind == MouseEventKind::Moved => {}
             Some(Event::Key(_) | Event::Mouse(_) | Event::Paste(_) | Event::FocusGained) => watch.look(crate::collector::now_ms()),
             _ => {}
+        }
+        if matches!(&event, Some(Event::Key(key)) if key.kind != KeyEventKind::Release)
+            || matches!(&event, Some(Event::Paste(_)))
+            || matches!(&event, Some(Event::Mouse(mouse)) if mouse.kind != MouseEventKind::Moved)
+        {
+            coordinator::user_activity();
         }
         // Keys typed for an attached terminal go to it one by one, as the child would get them from a terminal (S9). The
         // help window takes them while it is open, and F1 opens it from the terminal too (S10): no program gets an F1
@@ -2823,7 +2833,7 @@ where
                     Some(panel) => {
                         let size = terminal.size().map_err(io::Error::other)?;
                         match screen_of(Rect::new(0, 0, size.width, size.height), &state, attached.as_ref().map(|view| view.zoom)) {
-                            Screen::Panels(p) => panel.choices_on_screen(theme::block(AETHER_TITLE).inner(p.aether)),
+                            Screen::Panels(p) => panel.choices_on_screen(theme::block(AETHER_TITLE).inner(chat_pane(&p))),
                             _ => Vec::new(),
                         }
                     }
@@ -2967,7 +2977,7 @@ where
                 let screen = live_screen(screen_of(Rect::new(0, 0, size.width, size.height), &state, attached.as_ref().map(|view| view.zoom)), panel.as_ref());
                 let transcript = if state.modal.is_none() {
                     match (screen, panel.as_ref()) {
-                        (Screen::Panels(p), Some(panel)) => panel.transcript_area(theme::block(AETHER_TITLE).inner(p.aether)),
+                        (Screen::Panels(p), Some(panel)) => panel.transcript_area(theme::block(AETHER_TITLE).inner(chat_pane(&p))),
                         _ => None,
                     }
                 } else { None };
@@ -3016,7 +3026,7 @@ where
                 // The buttons of the chat's open selector, where that frame drew them (chat-decision-selector S2b): a
                 // click on one chooses it whatever the focus, read from the engine now like the question's keys.
                 let buttons = match (screen, panel.as_ref()) {
-                    (Screen::Panels(p), Some(panel)) => panel.buttons(theme::block(AETHER_TITLE).inner(p.aether)),
+                    (Screen::Panels(p), Some(panel)) => panel.buttons(theme::block(AETHER_TITLE).inner(chat_pane(&p))),
                     _ => Vec::new(),
                 };
                 let view = mouse::View { area: Rect::new(0, 0, size.width, size.height), content: board.content(), modal: state.modal.is_some(), help: state.modal == Some(Modal::Legend), chat: chatting(&state), picker: &picker, preview: preview.as_ref(), input_rows: input_rows(&state, Rect::new(0, 0, size.width, size.height), None) };
@@ -3093,7 +3103,7 @@ where
                 // the ones it was pressed on. Selecting a radar line moves no text, so it keeps the anchor. A press on
                 // the chat's text that only gave the chat the keys (from an attached terminal) keeps it too, as long as
                 // AETHER's panel is where the press found it: its rows did not move (staff-dsml-tui-selection S9).
-                let aether = |screen: Screen| match screen { Screen::Panels(p) => Some(p.aether), _ => None };
+                let aether = |screen: Screen| match screen { Screen::Panels(p) => Some(chat_pane(&p)), _ => None };
                 let kept = action == Action::FocusInput
                     && selection.as_ref().is_some_and(selection::Selection::logical_bound)
                     && aether(screen) == aether(screen_of(Rect::new(0, 0, size.width, size.height), &state, attached.as_ref().map(|view| view.zoom)));
@@ -3707,7 +3717,12 @@ fn render_board_chat_in(frame: &mut Frame, area: Rect, state: &State, hud: Optio
 /// The classic screen's four panels (radar, quota panel, detail, AETHER), each in its rounded box.
 #[allow(clippy::too_many_arguments)]
 fn render_panels(frame: &mut Frame, p: &layout::Panels, state: &State, content: &Content, panel: Option<&Panel>, quota: &Quota, label: Option<&str>, window: bool) {
-    for (title, area) in [("Radar", p.radar), (quota::TITLE, p.quota), ("Detalle", p.detail), (AETHER_TITLE, p.aether)] {
+    let chat = chat_pane(p);
+    if chat.y > p.aether.y {
+        let monitor = Rect::new(chat.x, p.aether.y, chat.width, chat.y - p.aether.y);
+        detail::coordinator::render(frame, monitor, &coordinator::latest());
+    }
+    for (title, area) in [("Radar", p.radar), (quota::TITLE, p.quota), ("Detalle", p.detail), (AETHER_TITLE, chat)] {
         let halo = halo(title, state, window);
         if title == "Radar" {
             render_radar(frame, area, content, halo, true);
@@ -3742,6 +3757,16 @@ fn render_panels(frame: &mut Frame, p: &layout::Panels, state: &State, content: 
         };
         frame.render_widget(paragraph.block(block), area);
     }
+}
+
+/// Keep a compact monitor in the classic layout's right/Aether column only when the chat retains
+/// enough rows to remain useful. Smaller screens keep the existing full-height chat.
+fn chat_pane(p: &layout::Panels) -> Rect {
+    let area = p.aether;
+    if p.radar.is_empty() || layout::is_rail(p) || area.x == p.radar.x || area.width < 24 || area.height < 14 || !coordinator::latest().active {
+        return area;
+    }
+    Rect::new(area.x, area.y + 6, area.width, area.height - 6)
 }
 
 /// «Riel · Órbita» (bandeja-riel-orbita S8): one sheet of night with no boxes but the input's. The rail on the left (the
@@ -4019,7 +4044,18 @@ fn render_right(frame: &mut Frame, area: Rect, quota: &Quota, content: &Content,
         frame.render_widget(Paragraph::new("CUOTAS").style(Style::new().fg(theme::MUTED).add_modifier(Modifier::BOLD)),
             Rect::new(area.x + 1, area.y + RIGHT_QUOTAS_AT - 1, area.width.saturating_sub(2), 1));
         let lines = quota.rail_lines(usize::from(width));
+        let quota_rows = u16::try_from(lines.len()).unwrap_or(u16::MAX);
         frame.render_widget(Paragraph::new(lines), Rect::new(area.x + RIGHT_INSET, area.y + RIGHT_QUOTAS_AT, width, area.height - RIGHT_QUOTAS_AT));
+        // Leave the orbit and quota bars intact, and only occupy unused rows.
+        let spare = area.height.saturating_sub(RIGHT_QUOTAS_AT).saturating_sub(quota_rows);
+        if area.width >= 22 && spare >= 6 {
+            let snapshot = coordinator::latest();
+            if snapshot.active {
+                let height = spare.min(10);
+                let monitor = Rect::new(area.x, area.bottom().saturating_sub(height), area.width, height);
+                detail::coordinator::render(frame, monitor, &snapshot);
+            }
+        }
     }
 }
 

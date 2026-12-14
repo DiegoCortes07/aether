@@ -13,6 +13,7 @@
 //! - Reentry: `AETHER_BUILD_SEMAPHORE_HELD` carries `{"slot": <index>, "lease": "<id>"}`.
 //!   Only a matching lease in the configured directory with a live owner grants reentry.
 mod admission;
+pub mod coordinator;
 
 use admission::Admission;
 use serde_json::json;
@@ -71,6 +72,7 @@ pub enum WaitEvent<'a> {
 
 /// RAII guard that releases the acquired slot file on drop.
 pub struct Guard {
+    _ticket: Option<coordinator::Ticket>,
     slot: Option<usize>,
     slot_path: Option<PathBuf>,
     held_env_value: String,
@@ -206,8 +208,13 @@ pub fn is_pid_alive(_pid: u32) -> bool {
 /// Acquires a cross-process build/verify slot, blocking while all slots are busy and emitting
 /// [`WaitEvent`] updates to `on_event`.
 pub fn acquire(options: &Options, on_event: &mut dyn FnMut(WaitEvent<'_>)) -> io::Result<Guard> {
+    acquire_for(options, None, on_event)
+}
+
+fn acquire_for(options: &Options, job: Option<coordinator::Job>, on_event: &mut dyn FnMut(WaitEvent<'_>)) -> io::Result<Guard> {
     if let Some(held) = options.already_held.as_deref().filter(|value| has_live_lease(&options.dir, value)) {
         return Ok(Guard {
+            _ticket: None,
             slot: None,
             slot_path: None,
             held_env_value: held.to_owned(),
@@ -218,18 +225,29 @@ pub fn acquire(options: &Options, on_event: &mut dyn FnMut(WaitEvent<'_>)) -> io
     fs::create_dir_all(&options.dir)?;
     let slots = options.slots.max(1);
     let lease = unique_id();
+    let mut ticket = job.map(|job| coordinator::Ticket::register(options, &lease, job)).transpose()?;
     let started = Instant::now();
     let mut waited_once = false;
     let mut last_notified = Instant::now();
 
     loop {
         let mut first_holder: Option<(u32, Option<String>)> = None;
+        if let Some(waiter) = &mut ticket {
+            waiter.refresh();
+        }
         let admission = Admission::enter(&options.dir, options.poll_interval)?;
         let claim = (|| {
-            for slot in 0..slots {
+            let range = if let Some(waiter) = &ticket {
+                let Some(range) = waiter.turn(options, &mut first_holder)? else { return Ok(None) };
+                range
+            } else {
+                0..slots
+            };
+            for slot in range {
                 let slot_path = options.dir.join(format!("slot-{slot}.lock"));
                 match try_claim_slot(&slot_path, &options.label, &lease, options.corrupt_grace)? {
                     Claim::Acquired => return Ok(Some(Guard {
+                        _ticket: ticket.take(),
                         slot: Some(slot),
                         slot_path: Some(slot_path),
                         held_env_value: json!({ "slot": slot, "lease": lease }).to_string(),
