@@ -217,14 +217,20 @@ fn is_action_verb_word(word: &str) -> bool {
     )
 }
 
-/// Strictly imperative action opener (never infinitive or subjunctive inside a single task brief).
+/// Strictly imperative action opener (never infinitive or subjunctive inside a single task brief,
+/// and never the Spanish preposition «para qué / para hacer»).
 fn is_action_imperative(text: &str) -> bool {
     let trimmed = strip_discourse_openers(text);
-    let first = first_word_lower(trimmed);
-    matches!(first.as_str(),
+    let lower = trimmed.to_lowercase();
+    let mut words = lower.split(|c: char| !c.is_alphabetic() && c != '\'').filter(|w| !w.is_empty());
+    let Some(first) = words.next() else { return false };
+    if first == "para" {
+        return matches!(words.next(), Some("el" | "la" | "los" | "las" | "todo" | "al" | "ese" | "esa" | "este" | "esta"));
+    }
+    matches!(first,
         "crea" | "lanza" | "inicia" | "despacha" | "arranca" | "abre" | "genera"
         | "borra" | "elimina" | "oculta" | "edita" | "modifica" | "corrige"
-        | "ejecuta" | "corre" | "detén" | "deten" | "para" | "envía" | "envia" | "dile"
+        | "ejecuta" | "corre" | "detén" | "deten" | "envía" | "envia" | "dile"
         | "pon" | "deja" | "encarga" | "encárgale" | "encargale" | "mergea" | "integra" | "publica"
         | "start" | "launch" | "create" | "spawn" | "dispatch" | "open"
         | "delete" | "hide" | "edit" | "fix" | "run" | "stop" | "send" | "merge" | "push"
@@ -249,7 +255,9 @@ fn is_polite_action_question(clause: &str) -> bool {
     let mut words = lower.split(|c: char| !c.is_alphabetic() && c != '\'').filter(|w| !w.is_empty());
     let Some(first) = words.next() else { return false };
     if is_action_verb_word(first) {
-        return true;
+        // Spanish preposition «para» («¿para qué sirve X?») is not imperative «para» (stop).
+        return first != "para"
+            || matches!(words.next(), Some("el" | "la" | "los" | "las" | "todo" | "al" | "ese" | "esa" | "este" | "esta"));
     }
     match first {
         "puedes" | "podrías" | "podrias" | "pueden" | "me" => {

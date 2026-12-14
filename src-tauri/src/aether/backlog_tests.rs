@@ -156,6 +156,7 @@ fn decompose_and_plan_tracker_respect_explicit_order_and_keep_simple_requests_si
         "por favor dime x cosa, y luego crea un agente para hacer algo",
         "¿cuánto texto cabe en una misión? y crea un agente para arreglarlo",
         "¿cuál es el límite y luego creas un agente para arreglarlo?",
+        "¿para qué sirve X, y luego crea un agente para arreglarlo?",
     ] {
         let steps = decompose_request(request);
         assert_eq!(steps.len(), 2, "{request} -> {steps:?}");
@@ -184,6 +185,7 @@ fn decompose_and_plan_tracker_respect_explicit_order_and_keep_simple_requests_si
         "lanza un agente para X y revisa el estado de los tests",
         "crea un agente y aparte piensa ideas de diseño",
         "crea un agente y contesta cuánto cuesta",
+        "crea un agente para X, y aparte ¿para qué sirve Y?",
     ] {
         let steps = decompose_request(request);
         assert_eq!(steps.len(), 2, "{request} -> {steps:?}");
