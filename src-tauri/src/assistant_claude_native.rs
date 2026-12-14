@@ -127,6 +127,12 @@ impl Stream {
         self.seen.push(format!("{}/{}", value["type"].as_str().unwrap_or("?"), value["subtype"].as_str().or(value["event"]["type"].as_str()).unwrap_or("")));
         match value["type"].as_str() {
             Some("system") if value["subtype"] == "init" => self.init(&value),
+            Some("error") => {
+                let message = value["error"]["message"].as_str().or(value["error"].as_str())
+                    .or(value["message"].as_str()).or(value["error_description"].as_str()).unwrap_or("");
+                let kind = value["error"]["type"].as_str().unwrap_or("");
+                Event::Fail(transport_error(&format!("{kind} {message}")))
+            }
             Some("stream_event") => match (value["event"]["type"].as_str(), value["event"]["delta"]["type"].as_str(), value["event"]["delta"]["text"].as_str()) {
                 (Some("content_block_delta"), Some("text_delta"), Some(text)) if !text.is_empty() => Event::Text(text.to_owned()),
                 _ => Event::Ignore,
@@ -224,7 +230,10 @@ impl Stream {
         self.flush_current_message();
         // Provider diagnostics can carry private text: only the fixed wording of `provider_error` ever leaves.
         if result["is_error"].as_bool() != Some(false) || result["subtype"].as_str() != Some("success") {
-            return Event::Fail(provider_error(result["result"].as_str().unwrap_or("")));
+            let diagnostic = result["result"].as_str().filter(|s| !s.is_empty())
+                .or_else(|| result["errors"].as_array()?.first()?.as_str())
+                .or_else(|| result["error"]["message"].as_str()).unwrap_or("");
+            return Event::Fail(transport_error(diagnostic));
         }
         // Any denial, of any shape, means a tool outside the allowed ones was asked for.
         if !matches!(&result["permission_denials"], Value::Null) && result["permission_denials"].as_array().is_none_or(|d| !d.is_empty()) {
@@ -240,6 +249,21 @@ impl Stream {
         let text = crate::aether::native_turn::merge_presentation_answer(&self.preserved_text, raw);
         Event::Done(NativeAnswer { text, model, usage: parse_usage(&result["usage"]) })
     }
+}
+
+/// Recognize only clear transport failures from Claude's CLI frames. Authentication and quota errors stay provider errors,
+/// while arbitrary diagnostics are reduced to fixed text and never reach the UI.
+fn transport_error(raw: &str) -> AssistantError {
+    let text = raw.to_ascii_lowercase();
+    let auth_or_quota = ["authentication", "unauthorized", "invalid api key", "oauth", "login", "log in", "logged in", "sign in",
+        "quota", "usage limit", "rate limit", "rate_limit", "too many", "401", "403", "429", "overloaded"]
+        .iter().any(|needle| text.contains(needle));
+    let transport = !auth_or_quota && [
+        "econnreset", "connection reset", "connection refused", "connection error", "connection lost", "connection closed",
+        "socket hang up", "socket error", "network error", "network connection", "fetch failed", "failed to fetch",
+        "timed out while connecting", "connect timeout", "econnrefused", "unable to connect to api", "api_connection_error",
+    ].iter().any(|needle| text.contains(needle));
+    if transport { AssistantError::new("network", "Claude Code perdió la conexión") } else { provider_error(raw) }
 }
 
 /// A file made for one run: created exclusively (never over a file that exists), private to the user where the platform has

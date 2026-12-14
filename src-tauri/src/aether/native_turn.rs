@@ -553,6 +553,8 @@ impl mcp_rpc::ToolHost for TurnTools {
 
 enum NativeOutcome {
     Done(Result<String, AssistantError>),
+    /// Claude lost transport before any answer or tool call; the outer turn loop rebuilds its prompt from local history.
+    Retry { sources: response::Sources, deadline: Instant },
     Continue {
         tool_results: Vec<String>,
         remaining: Vec<backlog::PlanStep>,
@@ -569,8 +571,9 @@ impl Aether {
     }
 
     fn native_turn_within(&self, input: &NativeInput<'_>, runner: &dyn NativeRunner, wall_clock: Duration) -> Result<String, AssistantError> {
-        match self.native_turn_with_origin(input, runner, wall_clock, None, None, false) {
+        match self.native_turn_with_origin(input, runner, wall_clock, None, None, false, false) {
             NativeOutcome::Done(result) => result,
+            NativeOutcome::Retry { .. } => unreachable!("native retry requires the chat history turn"),
             NativeOutcome::Continue { .. } => unreachable!("nudge disabled for direct native_turn_within"),
         }
     }
@@ -583,6 +586,7 @@ impl Aether {
         turn: Option<&NativeTurn<'_>>,
         binding: Option<&super::chat_session::ChatBinding>,
         allow_nudge: bool,
+        allow_network_retry: bool,
     ) -> NativeOutcome {
         let original = turn.and_then(|t| t.original);
         let unavailable = |why: String| AssistantError::new(NATIVE_UNAVAILABLE, why);
@@ -753,6 +757,18 @@ impl Aether {
             return NativeOutcome::Done(Ok(combined));
         }
         let ran_out = timed_out.load(Ordering::SeqCst) || matches!(&result, Err(e) if e.code == "timeout");
+        // Check only after the bridge has drained and any pending question has won. The failed
+        // session may already contain the input, so the next attempt must rebuild from local history.
+        let claude_disconnect = input.engine == "claude" && matches!(&result, Err(e) if e.code == "network");
+        let partial = claude_disconnect && !host.pre_tool_text.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+        if claude_disconnect && allow_network_retry && !partial && !stopped_by_user && !ran_out
+            && host.calls.load(Ordering::SeqCst) == 0 && started.elapsed() < wall_clock
+        {
+            if let Some(chat) = binding { chat.session.invalidate(); }
+            return NativeOutcome::Retry { sources, deadline: started + wall_clock };
+        }
+        let api_disconnect = matches!(input.engine, "anthropic-api" | "deepseek")
+            && matches!(&result, Err(e) if e.code == "network" || e.detail.as_deref() == Some("interrupted_stream"));
         // The envelope counts the step that asked, timed out or failed; so does a native turn that called something and did not answer.
         if host.calls.load(Ordering::SeqCst) > 0 && !stopped_by_user && matches!(&result, Err(e) if ran_out || e.code != "cancelled") { self.record_unanswered(input, started.elapsed()); }
         // Only a rejected Codex stream can use these reads. Take them after bridge shutdown,
@@ -855,6 +871,16 @@ impl Aether {
             Err(e) if e.code == "cancelled" && !ran_out => NativeOutcome::Done(Ok(finish(&self.stopped(&sources, false, false, "Me detuve.", "cancelado")))),
             // The provider failed before the model made any call: fail clearly and actionably instead of silently falling back
             // to the JSON envelope. (A timeout, the turn limit and a stop are answers, above.)
+            Err(e) if !ran_out && (claude_disconnect || api_disconnect) && host.calls.load(Ordering::SeqCst) == 0 => {
+                *input.sources.lock().unwrap_or_else(|e| e.into_inner()) = sources;
+                let cause = if api_disconnect { e.message }
+                    else if partial { "La respuesta de Claude Code quedó incompleta al perder la conexión. No se repitió el texto ya recibido.".into() }
+                    else if !allow_network_retry && !input.continuing && turn.is_some() { "Claude Code perdió la conexión. AETHER reintentó el turno sin éxito.".into() }
+                    else { "Claude Code perdió la conexión.".into() };
+                let next = if input.continuing { "Revisa los pasos ya realizados antes de volver a intentarlo." }
+                    else { "Comprueba tu conexión y vuelve a enviar el mensaje." };
+                NativeOutcome::Done(Err(unavailable(format!("{cause} {next}"))))
+            }
             Err(e) if !ran_out && host.calls.load(Ordering::SeqCst) == 0 && !matches!(e.code, "cancelled" | "timeout" | "max_turns") => {
                 *input.sources.lock().unwrap_or_else(|e| e.into_inner()) = sources;
                 NativeOutcome::Done(Err(unavailable(format!("El turno nativo de {} falló antes de llamar a las herramientas de AETHER: {}{}. Revisa la configuración o versión de esa CLI/API, o cambia de motor con /provider.", engine_label(input.engine), e.message.trim_end_matches('.'),
@@ -863,6 +889,11 @@ impl Aether {
             Err(e) => {
                 self.record_engine_failure(input.engine, input.model.unwrap_or(""), &e);
                 // Never just an apology: say why in plain words and what is visible right now.
+                if !ran_out && (claude_disconnect || api_disconnect) {
+                    let cause = if claude_disconnect { "Claude Code perdió la conexión." } else { &e.message };
+                    let msg = format!("{cause} Ya se llamaron herramientas; revisa los resultados antes de repetir una acción.");
+                    return NativeOutcome::Done(Ok(finish(&sources.finish(&msg, false, false))));
+                }
                 let why = if ran_out { "se agotó el tiempo sin que el modelo concluyera".to_owned() } else { e.message };
                 let msg = super::fallback_say(&why, &self.assistant.events(), crate::collector::now_ms());
                 NativeOutcome::Done(Ok(finish(&sources.finish(&msg, false, false))))
@@ -1085,14 +1116,18 @@ impl Aether {
         let mut sources = std::mem::take(t.sources);
         let mut prior_committed: Vec<String> = Vec::new();
         let mut allow_nudge = !t.continuing;
+        let mut retry_deadline: Option<Instant> = None;
+        let mut attempt = 0;
 
-        for attempt in 0..2 {
+        // At most one reconnect on the initial step and one continuation after tools.
+        // Neither failure may fall through into the envelope, which would replay the input.
+        loop {
             let chain = if continuing && !remaining_steps.is_empty() {
                 let texts: Vec<String> = remaining_steps.iter().map(|s| s.text.clone()).collect();
                 backlog::steps_seed(&texts)
             } else { String::new() };
             let suffix = format!("{}{prose}{plan}{autonomy}{chain}{depth}", t.cut);
-            let binding = if t.engine.is_direct_api() || !t.engine.images().is_empty() || self.thread.portable.attachment() || attempt > 0 { None }
+            let binding = if t.engine.is_direct_api() || !t.engine.images().is_empty() || self.thread.portable.attachment() || attempt > 0 || retry_deadline.is_some() { None }
                 else { self.chat_binding(native.id, &native.model, t.profile, t.session_id, t.terminals) };
             let history = binding.as_ref().map_or(std::borrow::Cow::Borrowed(t.history), |chat| chat.history_with_delta(t.history));
             let history = history.as_ref();
@@ -1121,7 +1156,11 @@ impl Aether {
                 continuing,
                 max_turns,
             };
-            let outcome = self.native_turn_with_origin(&input, native.runner.as_ref(), NATIVE_WALL_CLOCK, Some(&t), binding.as_ref(), allow_nudge);
+            let wall_clock = retry_deadline.map_or(NATIVE_WALL_CLOCK, |end| end.saturating_duration_since(Instant::now()));
+            if wall_clock.is_zero() {
+                return Some(Err(AssistantError::new(NATIVE_UNAVAILABLE, format!("Se perdió la conexión con {} y se agotó el tiempo disponible antes de reintentar.", engine_label(native.id)))));
+            }
+            let outcome = self.native_turn_with_origin(&input, native.runner.as_ref(), wall_clock, Some(&t), binding.as_ref(), allow_nudge, !continuing && retry_deadline.is_none());
             if let Some(session) = replay {
                 let recovered = session.after_replay.lock().unwrap().is_none();
                 self.show_history_window(history, if recovered { 0 } else { kept });
@@ -1134,6 +1173,13 @@ impl Aether {
                         else if reply.is_empty() { prior_committed.join("\n\n") }
                         else { format!("{}\n\n{reply}", prior_committed.join("\n\n")) }
                     }));
+                }
+                NativeOutcome::Retry { sources: carried, deadline } => {
+                    if self.stop.load(Ordering::SeqCst) {
+                        return Some(Ok(protocol::final_answer(&carried.finish("Me detuve.", false, false))));
+                    }
+                    sources = carried;
+                    retry_deadline = Some(deadline);
                 }
                 NativeOutcome::Continue { tool_results, remaining, sources: carried, committed } => {
                     prior_committed.extend(committed);
@@ -1148,10 +1194,11 @@ impl Aether {
                     remaining_steps = remaining;
                     continuing = true;
                     allow_nudge = false;
+                    retry_deadline = None;
+                    attempt += 1;
                 }
             }
         }
-        None
     }
 
     /// One call of this turn in the books, like the envelope's steps: who answered, and (CLI engines) the entry in the usage

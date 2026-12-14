@@ -66,6 +66,8 @@ El motor se elige explícitamente en `/provider`. El modelo y el esfuerzo son lo
 
 **Un anfitrión que nunca recibió `tools/list` falla explícitamente.** Todo cliente MCP lista las herramientas al arrancar. Si el turno termina sin que el puente haya recibido esa petición (por ejemplo, una CLI sin soporte MCP, un puente que no arrancó o un token inválido), el turno falla con un error claro y accionable en vez de volver en silencio al sobre JSON.
 
+Claude Code distingue los fallos de transporte reconocibles (por ejemplo, `ECONNRESET` o `socket hang up`) de los errores de autenticación y cuota. Si falla una sesión guardada antes de mostrar texto o llamar herramientas, AETHER prueba una sola vez con un puente nuevo, sin reanudar esa sesión y reconstruyendo el prompt con el historial local. Si ya hubo texto, una herramienta, una pregunta o una detención, no se repite el turno. El diagnóstico final de conexión indica el motor y un siguiente paso; el texto privado del CLI no se muestra ni se confunde con un fallo de configuración del puente.
+
 ## Cuando la CLI no recibe las herramientas
 
 Claude Code, Codex y AGY lanzan el propio ejecutable de AETHER como puente (`aether-tui --mcp-bridge`). Los motores por API no lo necesitan: hablan con el puente desde el mismo proceso. Por eso un fallo del ejecutable deja sin respuesta a las CLI y no a las API.
