@@ -123,7 +123,7 @@ impl Aether {
         }
         self.focus_pair(&pair.record, true);
         self.comparison_settled(id);
-        Ok(format!("Misma tarea {id} · {}\nA · {first}\nB · {second}\nDi «muéstrame la comparación» o usa /compare {id}.",
+        Ok(format!("Misma tarea {id} · {}\n\nA · {first}\n\nB · {second}\n\nDi «muéstrame la comparación» o usa /compare {id}.",
             clean(a.original.as_deref().unwrap_or_default(), 160)))
     }
 

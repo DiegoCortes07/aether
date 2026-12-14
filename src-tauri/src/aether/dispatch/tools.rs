@@ -134,16 +134,32 @@ impl MissionRequest {
         if self.plan.is_folder() { format!("{}. {FOLDER_NOTICE}", self.plan_text()) } else { self.plan_text() }
     }
 
-    /// The worktree and the agent started in it, without the task. A Gentle Shell launch always says its model, effort
-    /// and profile against the recommended ones; every other program says only what was chosen, as before.
-    fn plan_text(&self) -> String {
-        let (launch, why) = match &self.recommended {
+    /// `action_text` for the card: the decision on its first line, then one line for each fact of the worktree.
+    fn card_text(&self) -> String {
+        if self.plan.is_folder() { return self.action_text(); }
+        let (launch, why) = self.launch_words();
+        format!(
+            "Crear un worktree aislado y lanzar {}{launch} ({why})\nCarpeta: {}\nRama: {}, desde el commit {} de {}\nLos cambios sin commitear de tu árbol no entran",
+            clean(&self.label, 40), clean(&self.plan.path.to_string_lossy(), 200), self.plan.branch,
+            short(&self.plan.commit_base), clean(&self.plan.repo.to_string_lossy(), 200),
+        )
+    }
+
+    /// What was chosen for the agent, and why this one: the words both forms of the plan share.
+    fn launch_words(&self) -> (String, String) {
+        match &self.recommended {
             Some(rec) => (launch::describe_gentle(&self.launch, rec), match launch::recommendation_note(rec, self.in_words) {
                 note if note.is_empty() => clean(&self.reason, 160),
                 note => format!("{}; {note}", clean(&self.reason, 160)),
             }),
             None => (launch::describe(&self.launch), clean(&self.reason, 160)),
-        };
+        }
+    }
+
+    /// The worktree and the agent started in it, without the task. A Gentle Shell launch always says its model, effort
+    /// and profile against the recommended ones; every other program says only what was chosen, as before.
+    fn plan_text(&self) -> String {
+        let (launch, why) = self.launch_words();
         if self.plan.is_folder() {
             return format!("lanzar {}{launch} directamente en la carpeta {} ({why})", clean(&self.label, 40), clean(&self.plan.path.to_string_lossy(), 200));
         }
@@ -157,9 +173,9 @@ impl MissionRequest {
     /// The same said apart for the card (chat-prompts-y-estado S1a): the plan, then the task under who receives it.
     pub fn parts(&self) -> Vec<ConfirmPart> {
         if self.task.is_empty() {
-            return vec![ConfirmPart::action(format!("{} {}", self.action_text(), crate::aether::NO_TASK))];
+            return vec![ConfirmPart::action(format!("{}\n{}", self.card_text(), crate::aether::NO_TASK))];
         }
-        vec![ConfirmPart::action(self.action_text()), ConfirmPart::prompt(format!("Tarea para {}", clean(&self.label, 40)), clean(&self.task, crate::aether::FIRST_TASK_CHARS))]
+        vec![ConfirmPart::action(self.card_text()), ConfirmPart::prompt(format!("Tarea para {}", clean(&self.label, 40)), clean(&self.task, crate::aether::FIRST_TASK_CHARS))]
     }
 }
 
@@ -867,31 +883,23 @@ impl Aether {
         // The watch starts now, so an exit, a closed terminal or the cap is always reported, even when the task is
         // held back (a trust prompt in the new folder); silence only counts once the task was actually typed.
         self.spawn_mission_watch(m.clone(), hosted.clone(), delivery.clone(), started_ms);
-        let cargo = if degraded { format!(" {}", launch::WITHOUT_SHARED_CARGO) } else { String::new() };
+        let cargo = if degraded { format!("\n- **Aviso:** {}", launch::WITHOUT_SHARED_CARGO) } else { String::new() };
         // No task: the agent stays idle for the user to write to; there is nothing to deliver and no delivery row.
         let folder = m.plan.is_folder();
+        // One sentence for what was done and a line for each fact: a paragraph with paths in it is not read.
+        let path = m.plan.path.to_string_lossy();
         let placed = if folder {
-            format!("Lancé {}{} directamente en la carpeta {} ({FOLDER_NOTICE}; comprobando arranque)", m.label, launch::describe(&m.launch), m.plan.path.to_string_lossy())
+            format!("Lancé {}{} directamente en la carpeta `{path}`.\n\n- {FOLDER_NOTICE}.", m.label, launch::describe(&m.launch))
         } else {
-            format!("Creé el worktree {} (rama {}) y lancé {}{} allí (comprobando arranque)", m.plan.path.to_string_lossy(), m.plan.branch, m.label, launch::describe(&m.launch))
+            format!("Creé el worktree «{}» y lancé {}{}.\n\n- **Carpeta:** `{path}`\n- **Rama:** `{}`; tu árbol y tus terminales no se tocan.", m.plan.slug, m.label, launch::describe(&m.launch), m.plan.branch)
         };
         let Some(delivery) = delivery else {
-            if folder {
-                return Ok(format!("{placed}. No le escribí nada: la tarea se la envías tú. {}", crate::aether::NO_TASK) + &cargo);
-            }
-            return Ok(format!(
-                "Creé el worktree {} (rama {}) y lancé {}{} allí {}. No le escribí nada: la tarea se la envías tú; tu árbol y tus terminales no se tocan.",
-                m.plan.path.to_string_lossy(), m.plan.branch, m.label, launch::describe(&m.launch), crate::aether::NO_TASK,
-            ) + &cargo);
+            return Ok(format!("{placed}\n- **Tarea:** {}. No le escribí nada.{cargo}", crate::aether::NO_TASK));
         };
         self.deliver_first(hosted, m.task.clone(), false, None, Some(delivery));
-        let after = if folder { "te aviso del estado observado" } else { "te aviso del estado observado y el diff; tu árbol y tus terminales no se tocan" };
-        Ok(format!(
-            "{placed}. {}La tarea queda pendiente hasta comprobar que la sesión responda; {after}.{}",
-            // What was asked for is not what runs: the session's own word comes later, from the watch.
-            if m.launch.is_empty() { "" } else { "Eso es lo aprobado, todavía no una comprobación. En cuanto la sesión arranque te digo en qué modelo corre de verdad. " },
-            cargo,
-        ))
+        // What was asked for is not what runs: the session's own word comes later, from the watch.
+        let check = if m.launch.is_empty() { "que la sesión responda" } else { "que la sesión responda y en qué modelo corre de verdad" };
+        Ok(format!("{placed}\n- **Por comprobar:** {check}. La tarea queda pendiente hasta entonces; te aviso.{cargo}"))
     }
 
     /// Polls the mission's terminal on its own thread until the mission settles, then says the diff. Only "parar
@@ -1095,10 +1103,10 @@ impl Aether {
             publish_card(&card, &mut last_card);
             // Only when the ledger has rows for it: a mission with no usage says nothing here (mission_status says «sin datos de uso»).
             let used = mission_usage(assistant.memory().as_deref(), &m.id).filter(|u| u != NO_USAGE).map_or_else(String::new, |u| format!(" Uso: {u}."));
-            say(format!(
-                "Misión «{}» con {}: {}{ran}{ready}{used}{next} Rama {} en {}; {integrated}.",
-                m.plan.slug, clean(&m.label, 40), settle_headline(&why, &changes, unchanged), m.plan.branch, m.plan.path.to_string_lossy(),
-            ));
+            // The result, then a line for each fact that follows from it.
+            let place = format!("Rama `{}` en `{}`; {integrated}.", m.plan.branch, m.plan.path.to_string_lossy());
+            let facts: String = [ran.as_str(), &ready, &used, &next, &place].iter().map(|fact| fact.trim()).filter(|fact| !fact.is_empty()).map(|fact| format!("\n- {fact}")).collect();
+            say(format!("Misión «{}» con {}: {}\n{facts}", m.plan.slug, clean(&m.label, 40), settle_headline(&why, &changes, unchanged)));
             tick();
         });
     }

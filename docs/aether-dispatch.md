@@ -226,7 +226,9 @@ and idle time as observations, not execution evidence.
 
 What a launch was approved with is not what the session runs on: Gentle Shell 4.9.0 and later switches a new
 session to its default profile's orchestrator at start (`docs/aether-gentle-shell-profiles.md`). So the reply to a
-mission launch that chose a model, effort or profile says «Eso es lo aprobado, no una comprobación», and the
+mission launch is one sentence and a line for each fact (folder, branch, and «Por comprobar: que la sesión responda y en
+qué modelo corre de verdad» when a model, effort or profile was chosen). The terminal chat leaves the reply out when the
+mission's live card already says it; it stays when the agent runs without the shared Cargo directory. The
 mission watch then reports what the session itself says:
 
 | Evidence, in order | Where it comes from |

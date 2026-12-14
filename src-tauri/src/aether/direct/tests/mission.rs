@@ -690,7 +690,7 @@ fn lab_small_dispatch_reports_an_approved_stop_as_the_users_action_but_not_a_fai
         let report = settlement(&r, slug);
         let state = row(&r, slug);
         let agent = state["agent"].as_str().unwrap();
-        assert_eq!(report, format!("Misión «{slug}» con {agent}: sin cambios. Lo observado: {why}; el worktree no tiene commits ni diff, así que no hay resultado que revisar ni integrar. La misión está sin cambios respecto a {base}. Rama {branch} en {}; nada se integró en tu árbol.", tree.display()));
+        assert_eq!(report, format!("Misión «{slug}» con {agent}: sin cambios. Lo observado: {why}; el worktree no tiene commits ni diff, así que no hay resultado que revisar ni integrar. La misión está sin cambios respecto a {base}.\n\n- Rama `{branch}` en `{}`; nada se integró en tu árbol.", tree.display()));
         assert_eq!(state["state"], why);
         assert_eq!(r.audit("term_kill"), [(true, audit_status.to_owned())]);
         assert_eq!(r.writes(), [writes, vec![format!("kill {hosted}")]].concat());
