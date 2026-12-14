@@ -196,6 +196,7 @@ pub(crate) const SHORTCUTS: &[Shortcut] = &[
     row("PageUp / PageDown", AYUDA, "desplazar una página"),
     row("Home / End", AYUDA, "el principio o el final"),
     row("rueda", AYUDA, "desplazar"),
+    row("Tab / Shift+Tab", AYUDA, "en un handoff: ir a la sección siguiente o a la anterior (también con un clic en el índice)"),
     row("Esc / q / ?", AYUDA, "cerrar (cualquier otra tecla no hace nada)"),
     row("clic fuera", AYUDA, "cerrar"),
 ];
@@ -304,6 +305,13 @@ pub(crate) const BAR_AYUDA: &[Hint] = &[
     hint(AYUDA, "PageUp / PageDown", "PgUp PgDn", "página"),
     hint(AYUDA, "Esc / q / ?", "Esc", "cerrar"),
 ];
+/// The sheet of what AETHER sent an agent, in the place of the help.
+pub(crate) const BAR_HANDOFF: &[Hint] = &[
+    hint(AYUDA, "↑ / ↓", "↑ ↓", "desplazar"),
+    hint(AYUDA, "Tab / Shift+Tab", "Tab", "sección"),
+    hint(AYUDA, "PageUp / PageDown", "PgUp PgDn", "página"),
+    hint(AYUDA, "Esc / q / ?", "Esc", "cerrar"),
+];
 /// An attached terminal has the keys (its own status bar says the rest).
 pub(crate) const BAR_TERMINAL: &[Hint] = &[
     hint(TERMINAL, "Ctrl+B c / Ctrl+B Tab", "Ctrl+B c", "chat"),
@@ -315,4 +323,4 @@ pub(crate) const BAR_TERMINAL: &[Hint] = &[
 
 /// Every bar, for the tests that pin them to the table.
 #[cfg(test)]
-pub(crate) const BARS: &[&[Hint]] = &[BAR_RADAR, BAR_RIEL, BAR_FILTRADO, BAR_FILTRO, BAR_VENTANA, BAR_ENTRADA, BAR_COMANDO, BAR_MENCION, BAR_BUSQUEDA, BAR_BUSCAR_CHAT, BAR_SELECTOR, BAR_MODELOS, BAR_AYUDA, BAR_TERMINAL];
+pub(crate) const BARS: &[&[Hint]] = &[BAR_RADAR, BAR_RIEL, BAR_FILTRADO, BAR_FILTRO, BAR_VENTANA, BAR_ENTRADA, BAR_COMANDO, BAR_MENCION, BAR_BUSQUEDA, BAR_BUSCAR_CHAT, BAR_SELECTOR, BAR_MODELOS, BAR_AYUDA, BAR_HANDOFF, BAR_TERMINAL];

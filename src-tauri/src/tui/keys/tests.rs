@@ -3285,7 +3285,7 @@ fn with_the_rail_o_in_either_case_opens_the_detail_enter_selects_and_esc_closes_
 #[test]
 fn a_document_opens_in_the_help_window_closes_like_it_and_never_outlives_it() {
     let mut s = State::default();
-    s.open_doc(super::super::help::Doc { title: "Handoff · x (abc123)".into(), text: "hola".into() });
+    s.open_doc(super::super::handoff::Doc::new("Handoff · x (abc123)".into(), "hola".into(), None));
     assert_eq!((s.modal, s.doc().map(|d| d.text.as_str())), (Some(Modal::Legend), Some("hola")));
     s.help_bounds = (5, 2);
     assert_eq!(s.handle(key(K::Down)), Action::Redraw);

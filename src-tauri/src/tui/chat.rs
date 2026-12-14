@@ -176,7 +176,7 @@ const INDENT: usize = 2;
 const SUGGESTION_MARK: &str = "↳ ";
 /// Widest line of an agent's message in the detail panel. AETHER's own chat has no such cap: its answers, options and
 /// cards wrap at the panel's width, so a wide screen is used whole.
-const READ_MAX: usize = 100;
+pub(super) const READ_MAX: usize = 100;
 const AETHER_MARK: &str = "✧ ";
 /// What the empty chat says: every session starts without the earlier conversation on screen.
 const EMPTY_HINT: &str = "sesión nueva · pulsa i y pregunta por tus agentes";

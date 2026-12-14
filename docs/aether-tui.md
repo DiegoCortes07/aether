@@ -227,14 +227,30 @@ Closing the view or Aether only detaches/disconnects, never kills hosted process
 
 ### See what AETHER sent an agent (`h`, 2026-12-04)
 
-`h` on the radar, with the agent selected, opens the request AETHER sent it in the help window (same size, keys and
-scroll; the input row badge says `HANDOFF`; Esc or `q` closes it). `Aether::sent_request` finds the mission by the
+`h` on the radar, with the agent selected, opens the request AETHER sent it on a sheet of its own (`tui/handoff.rs`), in
+the place of the help window and with its keys (the input row badge says `HANDOFF`; Esc or `q` closes it). `Aether::sent_request` finds the mission by the
 host terminal it started (`Mission::hosted`) or by the handoff the session's first prompt points to
 (`agents::handoff_mission`), never by a guess. It shows the mission's handoff
 (`%LOCALAPPDATA%agent-radaraetherhandoffs<id>.md`), read with the same guards and redaction as the agents' own
 reads (`HandoffStore::read`, at most 128 KiB, then `[truncado]`), titled `Handoff · <slug> (<id>)`; a handoff of an
 earlier run is titled by its id. A mission without a handoff shows the task it typed, titled
 `Petición enviada · <slug> (<id>)`. A session AETHER did not launch says why in the chat instead.
+
+How the sheet is laid out:
+
+- **First row.** The agent in its colour, its model and its project.
+- **Index**, at the left: the sections the handoff has, by their Spanish names («Objetivo», «Contexto», «Condiciones»…).
+  The one on screen is lit. Tab and Shift+Tab go by sections and a click on one goes to it. Without 88 cells inside the
+  sheet there is no index and the first row says the section and its number instead.
+- **Text.** Each section under its name on a rule, its Markdown drawn as in the chat's answers. The two that bind the
+  agent whatever it decides (`constraints`, `finish`) say «obligatorio».
+- **«Petición original»** shows the user's words exactly as they were sent, on the ground the chat gives them; nothing in
+  them is read as Markdown.
+- **What AETHER writes in every handoff** recedes: the closing instructions, the note under the user's request and the
+  opening paragraph, which comes last («Encabezado»). It is the only section out of the order of the file. Headings with
+  nothing under them, which older handoffs have, are left out.
+
+A request that is not a handoff is one body without an index.
 
 ## Preparatory observation seam
 

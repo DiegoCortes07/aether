@@ -52,7 +52,7 @@
 //!    under the picker modal it does nothing. The command `/keys` (or `:keys`), with nothing after it, opens it too. The
 //!    help window is a modal with nothing to choose: Up/Down, `j`/`k`,
 //!    PageUp/PageDown and Home/End scroll it (a held one keeps scrolling, bounded by `State::help_bounds`, which the loop
-//!    sets from the window it draws), Esc, `q`, `?` and F1 close it (`Action::CloseHelp`) on a press only, so a held key
+//!    sets from the window it draws), Tab and Shift+Tab go by the sections of a document shown in its place (`h`), Esc, `q`, `?` and F1 close it (`Action::CloseHelp`) on a press only, so a held key
 //!    never closes it, and every other key does nothing at all: no shortcut under it can fire by accident. Ctrl+C keeps
 //!    rule 2 (it arms the quit and leaves the window open). In input focus, command mode and the secret entry `!` and `?`
 //!    are text (rule 5), and under the picker modal or with a detail window on screen they do nothing.
@@ -322,7 +322,7 @@ pub(crate) enum Manage {
     ClearRadar,
     /// `r`: the prompt that names the selected hosted terminal on this computer (`/alias`).
     Rename,
-    /// `h`: the help window shows what AETHER sent the selected agent (its mission's handoff, else the task it typed).
+    /// `h`: a sheet shows what AETHER sent the selected agent (its mission's handoff, else the task it typed).
     Handoff,
 }
 
@@ -420,6 +420,8 @@ pub(crate) enum Action {
     CloseHelp,
     /// Mouse: a wheel notch over the help window scrolls it (the loop applies it with `State::scroll_help`).
     HelpWheel(Dir),
+    /// Mouse: a click on a section in the index of the document shown in its place (`State::go_to_section`).
+    HelpSection(usize),
     /// Ctrl+1 … Ctrl+9 (rule 17): select the n-th hosted terminal of the radar (from 1); an attached pane switches to it.
     Jump(usize),
     /// `>` / `<` in navigation (rule 17): the next (`Down`) or previous (`Up`) hosted terminal of the radar, wrapping.
@@ -555,7 +557,11 @@ pub(crate) struct State {
     help_scroll: usize,
     /// The document the help window shows instead of the help (`h` on the radar, rule 21: what AETHER sent the selected
     /// agent); `None` while it shows the help.
-    doc: Option<super::help::Doc>,
+    doc: Option<super::handoff::Doc>,
+    /// The row each section of `doc` starts at, as the loop measured the sheet it draws (with `help_bounds`).
+    pub(crate) doc_sections: Vec<usize>,
+    /// The section of `doc` the user went to, until the sheet is scrolled: near the end it cannot reach the top.
+    doc_at: Option<usize>,
     /// How far the help window scrolls and how many rows a page is, as the loop measured the window it draws (rule 10);
     /// before the first measure nothing scrolls.
     pub(crate) help_bounds: (usize, usize),
@@ -1428,7 +1434,7 @@ impl State {
     fn repeatable(&self, code: KeyCode) -> bool {
         // A held key scrolls the help window, but never closes it nor opens it again (rule 10).
         if self.modal == Some(Modal::Legend) {
-            return matches!(code, KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown | KeyCode::Char('j' | 'k'));
+            return matches!(code, KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown | KeyCode::Tab | KeyCode::BackTab | KeyCode::Char('j' | 'k'));
         }
         if matches!(code, KeyCode::PageUp | KeyCode::PageDown | KeyCode::Up | KeyCode::Down) {
             return true;
@@ -1498,17 +1504,32 @@ impl State {
         Action::OpenHelp
     }
 
-    /// The help window opens on `doc` instead of the help, at its top: the same keys scroll and close it.
-    pub(crate) fn open_doc(&mut self, doc: super::help::Doc) {
+    /// `doc` opens in the place of the help, at its top: the same keys scroll and close it, and Tab goes by sections.
+    pub(crate) fn open_doc(&mut self, doc: super::handoff::Doc) {
         self.modal = Some(Modal::Legend);
         self.help_scroll = 0;
         self.help_bounds = (0, 1);
+        (self.doc_sections, self.doc_at) = (Vec::new(), None);
         self.doc = Some(doc);
     }
 
     /// The document the open help window shows instead of the help; `None` for the help itself.
-    pub(crate) fn doc(&self) -> Option<&super::help::Doc> {
+    pub(crate) fn doc(&self) -> Option<&super::handoff::Doc> {
         self.doc.as_ref().filter(|_| self.modal == Some(Modal::Legend))
+    }
+
+    /// The section of the open document the reader is in: the one they went to, else the one at the top of the view.
+    pub(crate) fn doc_section(&self) -> usize {
+        self.doc_at.unwrap_or_else(|| super::handoff::section_at(&self.doc_sections, self.help_scroll(), self.help_bounds.0))
+    }
+
+    /// Shows section `at` of the open document; true when that changed the sheet.
+    pub(crate) fn go_to_section(&mut self, at: usize) -> bool {
+        let Some(start) = self.doc_sections.get(at).copied() else { return false };
+        let was = (self.doc_section(), self.help_scroll());
+        self.help_scroll = start.min(self.help_bounds.0);
+        self.doc_at = Some(at);
+        (at, self.help_scroll) != was
     }
 
     /// The first row of the help window in view, never past `help_bounds` (a smaller screen since the last key).
@@ -1520,6 +1541,9 @@ impl State {
     pub(crate) fn scroll_help(&mut self, rows: isize) -> bool {
         let at = self.help_scroll();
         self.help_scroll = at.saturating_add_signed(rows).min(self.help_bounds.0);
+        if self.help_scroll != at {
+            self.doc_at = None;
+        }
         self.help_scroll != at
     }
 
@@ -1532,6 +1556,12 @@ impl State {
         }
         if !plain(key.modifiers) {
             return Action::None;
+        }
+        if self.doc.is_some() && matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
+            let back = key.code == KeyCode::BackTab || key.modifiers.contains(KeyModifiers::SHIFT);
+            let here = self.doc_section();
+            let to = if back { here.saturating_sub(1) } else { here + 1 };
+            return if self.go_to_section(to) { Action::Redraw } else { Action::None };
         }
         let page = isize::try_from(self.help_bounds.1.max(1)).unwrap_or(isize::MAX);
         let rows = match key.code {

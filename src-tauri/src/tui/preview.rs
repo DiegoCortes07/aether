@@ -674,6 +674,17 @@ fn changes_scene(w: u16, h: u16, keys: &str, conflict: bool) -> String {
     html(&super::changes::tests::scene(w, h, &keys, conflict))
 }
 
+/// What AETHER sent an agent (`h`), after `tabs` times Tab.
+fn handoff_scene(w: u16, h: u16, tabs: usize) -> String {
+    let mut state = State::default();
+    state.open_doc(super::handoff::tests::sample());
+    super::measure_help(Rect::new(0, 0, w, h), &mut state, None);
+    for _ in 0..tabs {
+        state.handle(crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Tab));
+    }
+    scene(w, h, &state, true)
+}
+
 /// A scene drawn with «Riel · Órbita» on (bandeja-riel-orbita S8), the classic interface back afterwards.
 fn rail(scene: impl FnOnce() -> String) -> String {
     super::interface::set(super::interface::Interface::Rail);
@@ -773,6 +784,10 @@ fn write_the_preview_page() {
         ("200×50 · Riel · pantalla ancha: el chat toma todo lo que dejan el riel y la columna derecha", rail(|| scene(200, 50, &typing, true))),
         ("110×40 · Riel · sin columna derecha (bajo 138): las cuotas en una línea sobre el chat", rail(|| scene(110, 40, &typing, true))),
         ("96×40 · Riel · bajo 100 columnas: el layout estrecho de hoy", rail(|| scene(96, 40, &typing, true))),
+        // What AETHER sent an agent (`h`): its first section, its last ones, and without room for the index.
+        ("140×44 · Handoff (h)", rail(|| handoff_scene(140, 44, 0))),
+        ("140×44 · Handoff · petición original", rail(|| handoff_scene(140, 44, 8))),
+        ("80×24 · Handoff · sin índice", handoff_scene(80, 24, 3)),
         // «Cambios» (`c`): by agent, by project, the diff with the keys, the editor, its two questions, and a narrow screen.
         ("140×40 · Cambios (c) · por agente", changes_scene(140, 40, "", false)),
         ("140×40 · Cambios · por proyecto", changes_scene(140, 40, "t", false)),

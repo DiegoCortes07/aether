@@ -28,6 +28,7 @@ mod detail;
 mod coordinator;
 mod finished;
 mod guard;
+mod handoff;
 mod help;
 mod inbox;
 mod interface;
@@ -1782,7 +1783,7 @@ fn manage_terminal(manage: keys::Manage, board: &mut Board, panel: Option<&mut P
     true
 }
 
-/// `h` on the radar (rule 21): the help window shows what AETHER sent the selected agent (`Aether::sent_request`: its
+/// `h` on the radar (rule 21): a sheet (`handoff`) shows what AETHER sent the selected agent (`Aether::sent_request`: its
 /// mission's handoff, else the task it typed), found by its host terminal or by the handoff its first prompt points to;
 /// otherwise the chat says why there is nothing to show.
 fn open_handoff(state: &mut State, board: &Board, panel: Option<&mut Panel>) -> bool {
@@ -1793,7 +1794,15 @@ fn open_handoff(state: &mut State, board: &Board, panel: Option<&mut Panel>) -> 
     };
     let hosted = board.selected_terminal().map(|s| s.id.clone());
     match panel.sent_request(hosted.as_deref(), board.first_prompt(session)) {
-        Ok(sent) => state.open_doc(help::Doc { title: sent.title, text: sent.text }),
+        Ok(sent) => {
+            let who = board.rows.iter().find(|row| row.id == session).map(|row| handoff::Who {
+                agent: row.agent.clone(),
+                source: row.source.clone(),
+                model: row.model.clone(),
+                project: row.project.as_deref().map(|project| crate::assistant::base_name(project).to_owned()),
+            });
+            state.open_doc(handoff::Doc::new(sent.title, sent.text, who));
+        }
         Err(why) => panel.tell(why),
     }
     true
@@ -2846,7 +2855,7 @@ where
                 // ...and how far the help window it draws scrolls (keys rule 10).
                 if state.modal == Some(Modal::Legend) {
                     let size = terminal.size().map_err(io::Error::other)?;
-                    state.help_bounds = help_bounds(Rect::new(0, 0, size.width, size.height), &state, attached.as_ref());
+                    measure_help(Rect::new(0, 0, size.width, size.height), &mut state, attached.as_ref());
                 }
                 // Esc never discards a live proposal nor cancels a running response: it only leaves focus, closes
                 // modals/search/filter/windows (the key machine owns all of that). Ctrl+X (or Ctrl+C on an empty input)
@@ -3031,7 +3040,7 @@ where
                 };
                 let view = mouse::View { area: Rect::new(0, 0, size.width, size.height), content: board.content(), modal: state.modal.is_some(), help: state.modal == Some(Modal::Legend), chat: chatting(&state), picker: &picker, preview: preview.as_ref(), input_rows: input_rows(&state, Rect::new(0, 0, size.width, size.height), None) };
                 let now = crate::collector::now_ms();
-                let action = match control.unwrap_or_else(|| mouse::act_choosing(&view, screen, event, &buttons)) {
+                let action = match control.or_else(|| document_click(&state, screen, event)).unwrap_or_else(|| mouse::act_choosing(&view, screen, event, &buttons)) {
                     Action::FocusInput if transcript.is_some_and(|area| area.contains(Position::new(event.column, event.row))
                         && panel.as_mut().is_some_and(|p| {
                             let row = p.transcript_top() + usize::from(event.row - area.y);
@@ -3092,9 +3101,13 @@ where
                     }
                     // A wheel notch over the open help window scrolls it.
                     Action::HelpWheel(dir) => {
-                        state.help_bounds = help_bounds(view.area, &state, attached.as_ref());
+                        measure_help(view.area, &mut state, attached.as_ref());
                         let rows = if dir == keys::Dir::Up { -mouse::WHEEL_LINES } else { mouse::WHEEL_LINES };
                         if state.scroll_help(rows) { Action::Redraw } else { Action::None }
+                    }
+                    Action::HelpSection(at) => {
+                        measure_help(view.area, &mut state, attached.as_ref());
+                        if state.go_to_section(at) { Action::Redraw } else { Action::None }
                     }
                     other => other,
                 };
@@ -3706,7 +3719,7 @@ fn render_board_chat_in(frame: &mut Frame, area: Rect, state: &State, hud: Optio
                 }
             }
             match state.modal {
-                Some(Modal::Legend) => help::render(frame, modal_body(&p), state.help_scroll(), state.doc()),
+                Some(Modal::Legend) => render_help(frame, modal_body(&p), state),
                 Some(Modal::Provider | Modal::Effort | Modal::Choice) => provider::render(frame, modal_body(&p), picker),
                 None => {}
             }
@@ -4548,7 +4561,7 @@ fn render_attached(frame: &mut Frame, state: &State, hud: Option<&HudModel>, boa
         }
     }
     match state.modal {
-        Some(Modal::Legend) => help::render(frame, modal_body(&p), state.help_scroll(), state.doc()),
+        Some(Modal::Legend) => render_help(frame, modal_body(&p), state),
         Some(Modal::Provider | Modal::Effort | Modal::Choice) => provider::render(frame, modal_body(&p), picker),
         None => {}
     }
@@ -4693,13 +4706,35 @@ fn modal_body(p: &layout::Panels) -> Rect {
     Rect::new(p.hud.x, top, p.hud.width, p.input.y - top)
 }
 
-/// How far the help window scrolls in a terminal of `area` and how many rows one page is (keys rule 10), by the screen
-/// the frame is drawn with (the attached one while a terminal is attached).
-fn help_bounds(area: Rect, state: &State, attached: Option<&terminal_view::Attached>) -> (usize, usize) {
-    match screen_of(area, state, attached.map(|view| view.zoom)) {
-        Screen::Panels(p) => help::bounds(modal_body(&p), state.doc()),
-        Screen::TooSmall(_) => (0, 1),
+/// The help window, or the document that takes its place (`h`: what AETHER sent an agent).
+fn render_help(frame: &mut Frame, body: Rect, state: &State) {
+    match state.doc() {
+        Some(doc) => handoff::render(frame, body, doc, state.help_scroll(), state.doc_section()),
+        None => help::render(frame, body, state.help_scroll()),
     }
+}
+
+/// How far the help window scrolls in a terminal of `area`, how many rows one page is and where the sections of the
+/// document in its place start (keys rule 10), by the screen the frame is drawn with (the attached one while a terminal
+/// is attached).
+fn measure_help(area: Rect, state: &mut State, attached: Option<&terminal_view::Attached>) {
+    let measure = match (screen_of(area, state, attached.map(|view| view.zoom)), state.doc()) {
+        (Screen::Panels(p), Some(doc)) => handoff::measure(modal_body(&p), doc),
+        (Screen::Panels(p), None) => handoff::Measure { bounds: help::bounds(modal_body(&p)), sections: Vec::new() },
+        (Screen::TooSmall(_), _) => handoff::Measure { bounds: (0, 1), sections: Vec::new() },
+    };
+    (state.help_bounds, state.doc_sections) = (measure.bounds, measure.sections);
+}
+
+/// A left click on the open document: a section of its index, or nothing. `None` when the click is not on it.
+fn document_click(state: &State, screen: Screen, event: crossterm::event::MouseEvent) -> Option<Action> {
+    let (Screen::Panels(p), Some(doc)) = (screen, state.doc()) else { return None };
+    let at = Position::new(event.column, event.row);
+    let body = modal_body(&p);
+    if event.kind != MouseEventKind::Down(MouseButton::Left) || !handoff::area(body).contains(at) {
+        return None;
+    }
+    Some(handoff::index_at(body, doc, state.doc_section(), at).map_or(Action::None, Action::HelpSection))
 }
 
 /// What the radar shows in an inner `width`×`height`: `header_rows` of the incomplete-data notice, then `room` rows of the
@@ -4828,6 +4863,7 @@ fn detail_line(text: &str) -> Line<'static> {
 /// `window` on screen, or the radar. The secret entry offers nothing: every key there is the key's own.
 fn bar_for(state: &State, window: bool, models_step: bool) -> &'static [shortcuts::Hint] {
     match state.modal {
+        Some(Modal::Legend) if state.doc().is_some() => shortcuts::BAR_HANDOFF,
         Some(Modal::Legend) => shortcuts::BAR_AYUDA,
         Some(Modal::Provider | Modal::Effort | Modal::Choice) if models_step => shortcuts::BAR_MODELOS,
         Some(Modal::Provider | Modal::Effort | Modal::Choice) => shortcuts::BAR_SELECTOR,
