@@ -271,6 +271,40 @@ impl ApiNativeRunner {
         }
     }
 
+    fn request_with_retry(&self, key: Option<&str>, body: &Value, cancel: &AtomicBool, deadline: Instant, on_text: &(dyn Fn(&str) + Sync)) -> Result<Reply> {
+        let provider = match self.wire {
+            Wire::Anthropic => "Anthropic API",
+            Wire::Deepseek => "DeepSeek",
+            _ => return self.request(key, body, cancel, deadline, on_text),
+        };
+        let exposed = AtomicBool::new(false);
+        let mut retried = false;
+        let check = || {
+            if cancel.load(Ordering::SeqCst) { Err(self.wire.fail("cancelled")) }
+            else if Instant::now() >= deadline { Err(self.wire.fail("timeout")) }
+            else { Ok(()) }
+        };
+        loop {
+            match self.request(key, body, cancel, deadline, &|text| {
+                if !text.is_empty() { exposed.store(true, Ordering::SeqCst); }
+                on_text(text);
+            }) {
+                Ok(reply) => return Ok(reply),
+                Err(error) if !matches!(error.code, "network" | "truncated") || error.detail.as_deref() == Some("generation_limit") => return Err(error),
+                Err(mut error) if exposed.load(Ordering::SeqCst) => {
+                    error.detail = Some("interrupted_stream".into());
+                    error.message = format!("La respuesta de {provider} quedó incompleta al perder la conexión. No se repitió el texto ya recibido.");
+                    return Err(error);
+                }
+                Err(_) if retried => return Err(AssistantError::new("network", format!("Se interrumpió la conexión con {provider}. AETHER reintentó la petición sin éxito."))),
+                Err(_) => {
+                    wait_retry(&check)?;
+                    retried = true;
+                }
+            }
+        }
+    }
+
     fn record_spend(&self, model: &str, usage: &Usage) {
         let Some(spend) = &self.spend else { return };
         let hit = usage.cache_read.unwrap_or(0);
@@ -279,6 +313,16 @@ impl ApiNativeRunner {
         // The unified usage log the envelope's DeepSeek calls also feed.
         spend.usage_log().record("deepseek", model, crate::deepseek_balance::now_ms(), *usage);
     }
+}
+
+fn wait_retry(check: &dyn Fn() -> Result<()>) -> Result<()> {
+    let until = Instant::now() + Duration::from_millis(150);
+    while Instant::now() < until {
+        check()?;
+        std::thread::sleep(WATCH_EVERY.min(until.saturating_duration_since(Instant::now())));
+    }
+    check()?;
+    Ok(())
 }
 
 struct AbandonOnExit(Arc<AtomicBool>);
@@ -373,7 +417,7 @@ impl NativeRunner for ApiNativeRunner {
             check()?;
             let mut body = self.body(model, effort, req.system, &tools, &messages);
             if text_only { body["tool_choice"] = json!({"type":"none"}); }
-            let reply = self.request(key.as_deref(), &body, cancel, deadline, on_text)?;
+            let reply = self.request_with_retry(key.as_deref(), &body, cancel, deadline, on_text)?;
             sum(&mut total, &reply.usage);
             reported = reply.model.clone().or(reported);
             self.record_spend(model, &reply.usage);
