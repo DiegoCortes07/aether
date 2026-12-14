@@ -4420,6 +4420,11 @@ fn late_background_notice_preserves_streaming_draft_and_launch_echo_in_visible_c
     panel.set_console_events(rx);
     let card = aether::mission_card::MissionCard {
         id: "m-conv".into(),
+        hosted: "test-session".into(),
+        branch: None,
+        clean: None,
+        files: None,
+        waiting: false,
         name: "conversacion-universal".into(),
         program: "Claude Code".into(),
         chosen_model: Some("claude-opus-5-5".into()),
