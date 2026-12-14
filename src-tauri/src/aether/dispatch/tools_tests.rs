@@ -4197,3 +4197,7 @@ fn an_explicit_model_wins_over_the_fallback_the_catalog_would_recommend() {
     assert!(r.host.launches.lock().unwrap().iter().any(|l| l.contains("claude-opus-5-5")), "{:?}", r.host.launches.lock().unwrap());
     r.aether.stop_all();
 }
+
+// The other agents a handoff mentions (handoffs-con-contexto S1, S2), with this file's rig.
+#[path = "related_tests.rs"]
+mod related_tests;

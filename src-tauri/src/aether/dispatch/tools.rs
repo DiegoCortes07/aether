@@ -745,7 +745,12 @@ impl Aether {
         let PlannedMission { request, brief, danger, explicit } = match self.prepare_mission(call, authorization, user_request) {
             Ok(plan) => plan, Err(outcome) => return outcome,
         };
-        if let Some(brief) = brief { return self.ask_delegation(request, brief, danger, user_request); }
+        if let Some(brief) = brief {
+            // What only AETHER may say goes in here, from its own records: where the mission works and which of the
+            // agents the model related to it exist.
+            let brief = self.ground_brief(brief, &request.plan);
+            return self.ask_delegation(request, brief, danger, user_request);
+        }
         // The mission's own repo decides: a project may be stricter than the global autonomy, never looser than its master switch.
         let settings_allow = self.assistant.memory().is_some_and(|m| {
             let s = m.effective_autonomy_for(Some(&request.plan.repo.to_string_lossy())); s.auto_spawn && s.auto_message

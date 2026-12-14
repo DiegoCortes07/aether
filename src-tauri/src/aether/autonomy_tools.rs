@@ -29,6 +29,9 @@ impl Delegation {
         serde_json::json!({"reason": self.reason.code(), "files": files, "lines": self.lines,
             "diff_hash": self.diff_hash, "handoff_path": format!("…/handoffs/{}.md", self.mission.id)}).to_string()
     }
+
+    /// What the confirmation card says of the other agents the handoff mentions, and of the ones it leaves out and why.
+    pub(super) fn related_note(&self) -> Option<String> { self.handoff.related_note() }
 }
 use std::path::Path;
 

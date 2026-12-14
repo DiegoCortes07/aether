@@ -1722,6 +1722,8 @@ fn op_parts(op: &Op) -> Vec<ConfirmPart> {
         Op::Delegate(m) => {
             // The typed task only points to the handoff: what the agent is for is said above it.
             let mut parts = m.mission.parts();
+            // Which other agents the handoff will mention, and why: the user approves that with the launch.
+            if let Some(related) = m.related_note() { parts.push(ConfirmPart::data("Otros agentes que mencionará el encargo", related)); }
             parts.insert(1.min(parts.len()), ConfirmPart::data(format!("Para qué ({})", clean(&m.mission.label, 40)), clean(m.mission.purpose(), FIRST_TASK_CHARS)));
             if let Some(original) = &m.original { parts.push(ConfirmPart::data("Petición original del usuario", original.clone())); }
             parts
