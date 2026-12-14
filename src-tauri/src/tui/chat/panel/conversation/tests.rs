@@ -346,6 +346,7 @@ fn compact_summarises_with_the_model_and_the_screen_shows_the_new_conversation_s
     r.run("compact");
     let summary = "Resumen de la conversación anterior «arregla el login» (tui): Hablamos del login; falta probarlo.";
     assert_eq!(r.entries(), [aether(summary)], "the screen shows the new conversation: its summary");
+    assert_eq!(r.panel.inspector_memory().compactions, 1);
     let new = r.current();
     assert_eq!(r.panel.note().map(str::to_owned), Some(format!(
         "Resumida con el modelo (agy): sigues en «sin título» ({new}), que empieza con ese resumen; «arregla el login» (tui) sigue guardada (/resume).")));
@@ -364,6 +365,7 @@ fn a_compact_whose_summary_fails_changes_nothing_on_screen_or_in_storage() {
     let before = dump(&r.db);
     r.run("compact");
     assert_eq!(r.last_error(), "El modelo no devolvió ningún resumen; no se cambió nada. Uso: /compact");
+    assert_eq!(r.panel.inspector_memory().compactions, 0);
     assert_eq!(r.entries()[..2], [user("hola"), aether("Hola.")], "the conversation stays on screen");
     assert_eq!(dump(&r.db), before);
     assert_eq!(r.current(), "tui");

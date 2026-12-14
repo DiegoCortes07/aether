@@ -453,6 +453,30 @@ fn the_rail_at_140_columns_is_a_rail_of_24_a_right_column_of_28_and_the_chat_bet
     assert_eq!(p.detail, Rect::new(20, 7, 100, 30), "the detail is a sheet floating in the middle");
 }
 
+#[test]
+fn the_wide_rail_uses_the_conversation_focused_18_64_18_column_balance() {
+    let _rail = Rail::on();
+    let p = panels(240, 48);
+    let inner_radar = drawn_in(p.radar).width;
+    let chat = drawn_in(p.aether).width;
+    let right = p.quota.width;
+    let total = u32::from(inner_radar + chat + right);
+    let share = |part: u16| u32::from(part) * 100 / total;
+    assert!((14..=22).contains(&share(inner_radar)), "left share: {}% ({p:?})", share(inner_radar));
+    assert!((58..=70).contains(&share(chat)), "chat share: {}% ({p:?})", share(chat));
+    assert!((14..=22).contains(&share(right)), "right share: {}% ({p:?})", share(right));
+}
+
+#[test]
+fn a_short_rail_keeps_quotas_as_a_compact_line_instead_of_crushing_the_orbit_stack() {
+    let _rail = Rail::on();
+    for height in 16..28 {
+        let p = panels(180, height);
+        assert_eq!(p.quota.height, 1, "{height} rows: {:?}", p.quota);
+        assert!(drawn_in(p.aether).width >= CHAT_MIN, "{height} rows: {:?}", p.aether);
+    }
+}
+
 /// S14, as it is since the chat takes the room: the right column is on screen only where the chat keeps 80 columns
 /// beside it (from 138); under that the quotas are one line over the chat; under 100, the classic narrow layout; the
 /// chat is never under 60.
@@ -474,7 +498,10 @@ fn under_138_the_quotas_are_a_line_over_the_chat_under_100_the_classic_narrow_la
         let p = panels(width, 40);
         let chat = drawn_in(p.aether);
         assert!(chat.width >= CHAT_MIN, "{width}: {chat:?}");
-        assert_eq!(p.quota.width == RIGHT_W, width >= RIGHT_FROM, "{width}");
+        assert_eq!(p.quota.height > 1, width >= RIGHT_FROM, "{width}: the right panel replaces the quota line");
+        if width >= RIGHT_FROM {
+            assert!(p.quota.width >= RIGHT_W, "{width}: the right panel keeps its readable minimum");
+        }
         // Nothing overlaps and everything is on screen.
         let parts = [p.radar, p.aether, input_box(p.input), p.quota];
         for (i, a) in parts.iter().enumerate() {
@@ -486,23 +513,32 @@ fn under_138_the_quotas_are_a_line_over_the_chat_under_100_the_classic_narrow_la
     }
 }
 
-/// The chat is what the screen is for: at every width of the rail layout it has more than half the columns, it starts
-/// right after the rail (no air is left at its sides) and every column the screen gains is the chat's, but where the
-/// right column comes in.
+/// The chat is what the screen is for: it keeps most of the width, grows monotonically, and the five-share split keeps
+/// the side rails on their respective edges.
 #[test]
 fn the_chat_has_most_of_the_width_at_every_size_and_grows_with_the_screen() {
     let _rail = Rail::on();
+    let mut previous = 0;
     for width in RAIL_FROM..=320 {
-        let chat = drawn_in(panels(width, 40).aether);
+        let p = panels(width, 40);
+        let chat = drawn_in(p.aether);
         assert!(u32::from(chat.width) * 2 > u32::from(width), "{width}: the chat has {}", chat.width);
-        assert_eq!(chat.x, 28, "{width}: right after the rail");
-        let right = if width >= RIGHT_FROM { 2 + RIGHT_W + 1 } else { 1 };
-        assert_eq!(chat.x + chat.width + right, width, "{width}: up to the right column, or the margin");
-        if width + 1 != RIGHT_FROM {
-            assert_eq!(drawn_in(panels(width + 1, 40).aether).width, chat.width + 1, "{width}: one more column, one more for the chat");
+        assert!(chat.x >= drawn_in(p.radar).right(), "{width}: the center follows the rail");
+        assert!(chat.x - drawn_in(p.radar).right() < RAIL_GUTTER, "{width}: the gutter stays compact");
+        if width == RIGHT_FROM {
+            assert_eq!(chat.width, CHAT_BESIDE, "the orbit becomes visible without squeezing the chat");
+        } else {
+            assert!(chat.width >= previous, "{width}: center width does not shrink within a layout");
+        }
+        previous = chat.width;
+        if p.quota.height > 1 {
+            assert_eq!(chat.right() + RIGHT_GUTTER - 1, p.quota.x, "{width}: the right panel stays on its edge");
+        } else {
+            assert_eq!(chat.right() + 1, width, "{width}: the chat keeps the right margin");
         }
     }
-    assert_eq!(drawn_in(panels(240, 40).aether).width, 181, "a wide screen: three quarters of it");
+    let wide = drawn_in(panels(240, 40).aether).width;
+    assert!(wide >= 140 && wide <= 160, "18/64/18 leaves the center the largest share: {wide}");
 }
 
 /// A wider screen widens the chat and the right column keeps the right edge; a draft of several lines grows the box
@@ -511,9 +547,9 @@ fn the_chat_has_most_of_the_width_at_every_size_and_grows_with_the_screen() {
 fn a_wider_screen_widens_the_chat_and_a_draft_of_several_lines_grows_the_box_upwards() {
     let _rail = Rail::on();
     let p = panels(160, 44);
-    assert_eq!(drawn_in(p.aether), Rect::new(28, 3, 101, 35), "the 20 columns more are the chat's");
+    assert_eq!(drawn_in(p.aether), Rect::new(31, 3, 98, 35), "the conversation-focused split leaves most width to chat");
     assert_eq!(p.quota.x, 131, "the right column keeps the right edge");
-    assert_eq!(input_box(p.input), Rect::new(28, 39, 101, 3), "and the input box follows the chat");
+    assert_eq!(input_box(p.input), Rect::new(31, 39, 98, 3), "and the input box follows the chat");
     let Screen::Panels(p) = layout_with(area(140, 44), true, 3, Fit::default()) else { panic!() };
     assert_eq!(p.input, Rect::new(30, 38, 77, 3));
     assert_eq!(input_box(p.input), Rect::new(28, 37, 81, 5));

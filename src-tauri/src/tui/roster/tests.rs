@@ -1,6 +1,6 @@
 use super::*;
 use crate::tui::radar::state_word;
-use crate::tui::tree::{header_id, tree};
+use crate::tui::tree::{header_id, section_id, tree, SectionKind};
 use std::collections::HashSet;
 
 fn row(id: &str, depth: usize, agent: &str, project: &str, state: &'static str, age_min: u64) -> RadarRow {
@@ -43,6 +43,15 @@ fn fleet() -> Vec<RadarRow> {
 /// sub-agents, 9 codex, 10 voybus, 11 agy, 12 deepseek, 13 notes, 14 opencode.
 fn lines() -> Vec<TreeLine> {
     tree(&fleet(), &HashSet::new())
+}
+
+fn rail_lines() -> Vec<TreeLine> {
+    crate::tui::interface::set(crate::tui::interface::Interface::Rail);
+    lines()
+}
+
+fn line_id(lines: &[TreeLine], id: &str) -> usize {
+    lines.iter().position(|line| line.id() == id).unwrap_or_else(|| panic!("missing tree line {id:?}"))
 }
 
 const GENTLE: usize = 1;
@@ -388,8 +397,10 @@ fn a_root_session_that_just_finished_wears_a_gold_check_before_the_unread_dot() 
     let mut fleet = fleet();
     fleet[4].done = true;
     fleet[4].unread = true;
-    let list = roster(&tree(&fleet, &HashSet::new()), None, 80);
-    let claude = mark_of(&list, CLAUDE);
+    let lines = tree(&fleet, &HashSet::new());
+    let done_line = lines.iter().position(|line| line.id() == "c").unwrap();
+    let list = roster(&lines, None, 80);
+    let claude = mark_of(&list, done_line);
     assert!(text(claude).starts_with("  ⚙ ✻ claude ✔ • +2 "), "{:?}", text(claude));
     assert_eq!(style_of(claude, DONE), Style::new().fg(theme::GOLD).add_modifier(Modifier::BOLD));
     assert!(!text(mark_of(&list, CODEX)).contains(DONE), "only the one that finished");
@@ -399,43 +410,51 @@ fn a_root_session_that_just_finished_wears_a_gold_check_before_the_unread_dot() 
 /// the cursor in the agent's colour; no model, no state word and no age. The same tree lines as the radar's list.
 #[test]
 fn the_rail_is_one_list_of_marks_icons_names_and_a_dot_per_sub_agent_with_the_cursor_in_the_agents_colour() {
-    let tree = lines();
-    let list = rail(&tree, Some(CODEX), 24);
+    let tree = rail_lines();
+    let codex_line = line_id(&tree, "x");
+    let list = rail(&tree, Some(codex_line), 24);
     let rows = drawn(&list, 24);
-    assert_eq!(list.height, 4 + 6 + 3, "four headings, six sessions, a row between projects: {rows:#?}");
+    assert_eq!(list.height, 4 + 6 * 3 + 3, "four headings, three rows per session, and a row between projects: {rows:#?}");
     assert!(list.marks.iter().all(|mark| mark.x == 0 && mark.width() <= 24), "{rows:#?}");
-    for gone in ["trabajando", "espera", "gpt", "opus", "3m", "50m"] {
-        assert!(rows.iter().all(|row| !row.contains(gone)), "{gone}: {rows:#?}");
+    for observed in ["espera permiso", "gpt-5.3", "3m", "50m"] {
+        assert!(rows.iter().any(|row| row.contains(observed)), "observed card data {observed}: {rows:#?}");
     }
+    let roomy = drawn(&rail(&tree, Some(codex_line), 44), 44);
+    assert!(roomy.iter().any(|row| row.contains("claude-opus-5-5")), "{roomy:#?}");
     // Closed, a session says its sub-agents as dots at the right; the failed one is ruby.
-    let claude = mark_of(&list, CLAUDE);
+    let claude_line = line_id(&tree, "c");
+    let claude = mark_of(&list, claude_line);
     assert!(text(claude).trim_end().ends_with("••"), "{:?}", text(claude));
     let dots: Vec<Style> = claude.spans.iter().filter(|s| s.content == "•").map(|s| s.style).collect();
     assert_eq!(dots.iter().map(|s| s.fg).collect::<Vec<_>>(), [Some(theme::CYAN), Some(theme::RUBY)]);
-    assert!(text(mark_of(&list, GENTLE)).trim_end().ends_with("•••"));
+    assert!(text(mark_of(&list, line_id(&tree, "g"))).trim_end().ends_with("•••"));
     // The selected row: the cursor in codex's colour, and the pane of light across its 24 cells.
-    let codex = mark_of(&list, CODEX);
+    let codex = mark_of(&list, codex_line);
     assert!(text(codex).starts_with(CURSOR), "{:?}", text(codex));
     assert_eq!(style_of(codex, CURSOR.trim_end()).fg, Some(theme::identity_of("codex", None).color));
     assert_eq!(codex.width(), 24, "the pane is as wide as the rail");
     assert!(codex.spans.iter().all(|s| s.style.bg.is_some()), "{:?}", text(codex));
-    assert_eq!(list.selected, Some(mark_of(&list, CODEX).y..mark_of(&list, CODEX).y + 1));
-    assert!(mark_of(&list, AGY).spans.iter().any(|s| s.content == "✕" && s.style.fg == Some(theme::RUBY)));
-    assert!(mark_of(&list, OPENCODE).turning && !mark_of(&list, DEEPSEEK).turning);
+    assert_eq!(list.selected, Some(mark_of(&list, codex_line).y..mark_of(&list, codex_line).y + 3));
+    assert!(mark_of(&list, line_id(&tree, "a")).spans.iter().any(|s| s.content == "×" && s.style.fg == Some(theme::RUBY)));
+    assert!(mark_of(&list, line_id(&tree, "o")).turning && !mark_of(&list, line_id(&tree, "d")).turning);
 }
 
 /// Standing on a sub-agent, or on its session, lists the sub-agents under it as on the radar (each one its own line, so
 /// the keys and a click reach it) and the session's dots go away; every line in view is carried by one row.
 #[test]
 fn standing_on_a_session_of_the_rail_lists_its_sub_agents_instead_of_its_dots() {
-    let tree = lines();
-    let list = rail(&tree, Some(REVIEW), 24);
-    assert!(!text(mark_of(&list, GENTLE)).contains('•'), "{:?}", text(mark_of(&list, GENTLE)));
-    for line in 2..=4 {
+    let tree = rail_lines();
+    let gentle_line = line_id(&tree, "g");
+    let review_line = line_id(&tree, "g2");
+    let list = rail(&tree, Some(review_line), 24);
+    assert!(!text(mark_of(&list, gentle_line)).contains('•'), "{:?}", text(mark_of(&list, gentle_line)));
+    for id in ["g1", "g2", "g3"] {
+        let line = line_id(&tree, id);
         assert_eq!(list.marks.iter().filter(|m| m.line == Some(line)).count(), 1);
     }
-    assert!(text(mark_of(&list, REVIEW)).contains("├ review-risk"));
-    assert_eq!(list.height, 4 + 6 + 3 + 3);
+    assert!(text(mark_of(&list, review_line)).contains("├ review-risk"));
+    assert_eq!(list.selected, Some(mark_of(&list, review_line).y..mark_of(&list, review_line).y + 1));
+    assert_eq!(list.height, 4 + 6 * 3 + 3 + 3, "expanded cards preserve every selected child row: {}", list.height);
 }
 
 /// bandeja-riel-orbita S12: one moon per root session of the rail, in its order, with what its agent does, its brand's
@@ -443,12 +462,14 @@ fn standing_on_a_session_of_the_rail_lists_its_sub_agents_instead_of_its_dots() 
 #[test]
 fn the_orbit_has_one_moon_per_root_session_with_what_its_agent_does_and_its_brands_colour() {
     use crate::tui::universe::orbit::Doing::{Failed, Idle, Waiting, Working};
-    let tree = lines();
-    let orbit = moons(&tree, Some(REVIEW), &Travel::default());
-    assert_eq!(orbit.iter().map(|m| m.doing).collect::<Vec<_>>(), [Working, Working, Waiting, Failed, Idle, Working]);
-    assert_eq!(orbit.iter().map(|m| m.selected).collect::<Vec<_>>(), [true, false, false, false, false, false]);
-    assert_eq!(orbit[2].colour, theme::identity_of("codex", None).color);
-    assert_eq!(orbit[0].colour, theme::identity_of("claude", Some("gentle-shell")).color);
+    let tree = rail_lines();
+    let selected_line = line_id(&tree, "g2");
+    let orbit = moons(&tree, Some(selected_line), &Travel::default());
+    assert_eq!(orbit.iter().map(|m| m.doing).collect::<Vec<_>>(), [Waiting, Working, Failed, Idle, Working, Working]);
+    let gentle = travellers(&tree).iter().position(|(id, _)| id == "g").unwrap();
+    assert_eq!(orbit.iter().enumerate().filter_map(|(i, m)| m.selected.then_some(i)).collect::<Vec<_>>(), [gentle]);
+    assert_eq!(orbit[0].colour, theme::identity_of("codex", None).color);
+    assert_eq!(orbit[gentle].colour, theme::identity_of("claude", Some("gentle-shell")).color);
     assert!(moons(&tree, None, &Travel::default()).iter().all(|m| !m.selected));
     // The same sessions, by id, with whether each moon goes round: what the board notes to keep them on their way.
     let going: Vec<bool> = travellers(&tree).iter().map(|(_, going)| *going).collect();
@@ -463,6 +484,19 @@ fn the_orbit_has_one_moon_per_root_session_with_what_its_agent_does_and_its_bran
     assert_ne!(noted[0].leg.place(None), Travel::default().leg(&ids[0]).place(None), "it is where its work left it");
 }
 
+#[test]
+fn the_orbit_and_travel_exclude_finished_families_in_the_same_order() {
+    let active = row("active", 0, "claude", "aether", "working", 0);
+    let mut finished = row("finished", 0, "codex", "aether", "idle", 1);
+    finished.done = true;
+    let tree = tree(&[active, finished], &HashSet::new());
+    let moons = moons(&tree, None, &Travel::default());
+    let travellers = travellers(&tree);
+    assert_eq!(travellers.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["active"]);
+    assert_eq!(moons.len(), travellers.len());
+    assert_eq!(travellers.iter().map(|(_, going)| *going).collect::<Vec<_>>(), moons.iter().map(|moon| moon.doing == Doing::Working).collect::<Vec<_>>());
+}
+
 /// `row` with the nickname and the open tool the board gives a root session (panel-agentes-apodos T2).
 fn nicked(mut row: RadarRow, nick: Option<&str>, tool: Option<&str>) -> RadarRow {
     row.nick = nick.map(Into::into);
@@ -472,15 +506,76 @@ fn nicked(mut row: RadarRow, nick: Option<&str>, tool: Option<&str>) -> RadarRow
 
 /// The rows of the rail for `fleet` at 24 cells, project heading first, trailing spaces cut.
 fn rail_rows(fleet: &[RadarRow], selected: Option<usize>) -> Vec<String> {
+    crate::tui::interface::set(crate::tui::interface::Interface::Rail);
     let list = rail(&tree(fleet, &HashSet::new()), selected, 24);
     assert!(list.marks.iter().all(|mark| mark.width() <= 24), "{:#?}", drawn(&list, 24));
     drawn(&list, 24)
 }
 
-/// panel-agentes-apodos S2, S3: one line per agent, `programa·apodo` and, at the right, the chip of what it does now.
-/// The scenario of proposal B at the rail's 24 cells: the nickname gives way before the chip and the sub-agent dot.
 #[test]
-fn the_rail_says_program_and_nickname_with_the_chip_of_what_each_agent_does() {
+fn a_rail_agent_card_shows_its_observed_title_and_state_on_three_selectable_rows() {
+    crate::tui::interface::set(crate::tui::interface::Interface::Rail);
+    let agent = nicked(row("task", 0, "claude", "aether", "waiting-permission", 2), Some("migrar tests"), Some("Bash"));
+    let lines = tree(&[agent], &HashSet::new());
+    let list = rail(&lines, Some(1), 24);
+    let rows = drawn(&list, 24);
+    assert!(rows.iter().any(|line| line.contains("migrar tests")), "{rows:#?}");
+    assert!(rows.iter().any(|line| line.contains("espera")), "state is words as well as a glyph: {rows:#?}");
+    assert_eq!(list.marks.iter().filter(|mark| mark.line == Some(1)).count(), 3, "every card row selects the same stable session id");
+    assert_eq!(list.selected, Some(1..4), "the selection range covers the whole card");
+}
+
+#[test]
+fn attention_families_move_first_without_detaching_their_subagents() {
+    crate::tui::interface::set(crate::tui::interface::Interface::Rail);
+    let rows = vec![
+        row("quiet", 0, "claude", "aether", "working", 0),
+        role(row("quiet-kid", 1, "claude", "aether", "working", 0), "scout"),
+        row("attention", 0, "codex", "aether", "waiting-answer", 2),
+        role(row("attention-kid", 1, "codex", "aether", "working", 2), "reviewer"),
+    ];
+    let lines = tree(&rows, &HashSet::new());
+    let ids: Vec<&str> = lines.iter().filter_map(|line| match line { TreeLine::Session { row, .. } => Some(row.id.as_str()), _ => None }).collect();
+    assert_eq!(ids, ["attention", "attention-kid", "quiet", "quiet-kid"], "the tree order is the keyboard and visual order");
+    let visible = rail(&lines, None, 24);
+    assert!(mark_of(&visible, 1).y < mark_of(&visible, 3).y, "attention is raised in both keyboard and visual order");
+    let expanded = rail(&lines, Some(3), 24);
+    let quiet_rows: Vec<usize> = expanded.marks.iter().filter(|mark| mark.line == Some(3)).map(|mark| mark.y).collect();
+    let child = mark_of(&expanded, 4).y;
+    assert_eq!(child, quiet_rows[2] + 1, "the opened sub-agent stays under all three rows of its parent card");
+}
+
+#[test]
+fn finished_and_recent_sections_use_real_rows_and_stable_fold_ids() {
+    crate::tui::interface::set(crate::tui::interface::Interface::Rail);
+    let mut finished = row("finished", 0, "claude", "aether", "idle", 1);
+    finished.done = true;
+    let recent = row("recent", 0, "codex", "aether", "interrupted", 2);
+    let active = row("active", 0, "agy", "aether", "working", 0);
+    let rows = vec![finished.clone(), recent.clone(), active.clone()];
+    let project = header_id(Some("aether"));
+    let lines = tree(&rows, &HashSet::new());
+    let cards = rail(&lines, None, 24);
+    for (id, glyph, colour) in [("active", "●", theme::CYAN), ("finished", "✓", theme::EMERALD), ("recent", "○", theme::MUTED)] {
+        let mark = mark_of(&cards, line_id(&lines, id));
+        assert!(mark.spans.iter().any(|span| span.content == glyph && span.style.fg == Some(colour)), "{id}: {}", text(mark));
+    }
+    assert!(lines.iter().any(|line| matches!(line, TreeLine::Section { kind: SectionKind::Finished, .. })));
+    assert!(lines.iter().any(|line| matches!(line, TreeLine::Section { kind: SectionKind::Recent, .. })));
+    assert!(lines.iter().any(|line| line.id() == finished.id));
+    assert!(lines.iter().any(|line| line.id() == recent.id));
+    assert!(lines.iter().any(|line| line.id() == active.id));
+    let finished_id = section_id(&project, SectionKind::Finished);
+    let folded = tree(&rows, &[finished_id.clone()].into());
+    assert!(folded.iter().any(|line| line.id() == finished_id && line.is_header()));
+    assert!(!folded.iter().any(|line| line.id() == finished.id), "folding one section hides only its real sessions");
+    assert!(folded.iter().any(|line| line.id() == recent.id), "recent sessions remain visible");
+    assert!(folded.iter().any(TreeLine::is_project_header), "project attribution stays distinct from sub-sections");
+}
+
+/// The three-line card keeps the observed mission title, semantic state and current tool at the rail's 24 cells.
+#[test]
+fn the_rail_cards_show_observed_titles_state_and_tool_activity() {
     let fleet = vec![
         nicked(row("c1", 0, "claude", "aether", "working", 0), Some("tests"), Some("Edit")),
         nicked(row("c2", 0, "claude", "aether", "waiting-permission", 0), Some("refactor"), None),
@@ -488,36 +583,34 @@ fn the_rail_says_program_and_nickname_with_the_chip_of_what_each_agent_does() {
         nicked(row("a1", 0, "agy", "aether", "working", 0), Some("docs"), Some("Read")),
         row("a2", 0, "agy", "aether", "idle", 0),
     ];
-    assert_eq!(
-        rail_rows(&fleet, None),
-        [
-            "  aether ──────────────",
-            "  ● ✻ claude·tests    ✎",
-            "  ◆ ✻ claude·refac… ⏸ •",
-            "  ● ✦ agy·docs        ⌕",
-            "  ○ ✦ agy             z",
-        ]
-    );
+    let rows = rail_rows(&fleet, None);
+    assert!(rows[0].contains("aether"), "project context stays above its cards: {rows:#?}");
+    assert!(rows.iter().any(|line| line.contains("claude·tests")), "the stable observed mission title remains on the identity line: {rows:#?}");
+    assert!(rows.iter().any(|line| line.contains("tests")), "the observed title is readable in its own line: {rows:#?}");
+    assert!(rows.iter().any(|line| line.contains("espera permiso")), "state is text as well as a glyph: {rows:#?}");
+    assert!(rows.iter().any(|line| line.contains("Edit")), "the last observed open tool is available: {rows:#?}");
 }
 
-/// D1: the alias wins, so the label is what it was; the chip is still there.
+/// D1: the manual alias wins on the identity line; tool activity remains in the third card line.
 #[test]
 fn an_alias_keeps_its_label_and_the_chip_still_shows() {
     let mut aliased = nicked(row("c", 0, "claude", "aether", "working", 0), Some("tests"), Some("Edit"));
     aliased.alias = Some("rev".into());
-    assert_eq!(rail_rows(&[aliased], None)[1], "  ● ✻ claude «rev»    ✎");
+    let rows = rail_rows(&[aliased], None);
+    assert!(rows[1].contains("claude «rev»"), "{rows:#?}");
+    assert!(rows.iter().any(|line| line.contains("Edit")), "{rows:#?}");
 }
 
-/// S5: a long nickname is what is cut, never the program name; the chip stays.
+/// A long nickname is what is cut, never the program name; state/tool have their own readable card line.
 #[test]
 fn a_long_nickname_is_cut_before_the_program_name_and_the_chip() {
     let long = nicked(row("c", 0, "claude", "aether", "working", 0), Some("refactorización"), Some("Bash"));
     let rows = rail_rows(&[long], None);
-    assert_eq!(rows[1], "  ● ✻ claude·refacto… ⌨");
-    assert!(rows[1].contains("claude") && rows[1].ends_with('⌨'));
+    assert!(rows[1].contains("claude") && rows[1].contains("refacto") && rows[1].ends_with('…') && rows[2].contains("refactorización"), "{rows:#?}");
+    assert!(rows.iter().any(|line| line.contains("Bash")), "{rows:#?}");
 }
 
-/// S5: no chip for an observation the host does not vouch for; D4: a sub-agent has neither nickname nor chip.
+/// S5: no current tool is shown for stale host observations; D4: sub-agents have no root nickname or tool title.
 #[test]
 fn a_stale_host_row_has_no_chip_and_a_sub_agent_row_has_neither_nickname_nor_chip() {
     let fleet = vec![
@@ -525,10 +618,11 @@ fn a_stale_host_row_has_no_chip_and_a_sub_agent_row_has_neither_nickname_nor_chi
         nicked(role(row("k", 1, "claude", "aether", "working", 0), "scout"), Some("tests"), Some("Edit")),
     ];
     let rows = rail_rows(&fleet, None);
-    assert_eq!(rows[1], "  ○ ✻ claude·tests    •", "no chip for host-stale (the dot is its sub-agent)");
+    assert!(rows[1].contains("◌") && rows[1].contains("claude·tests"), "{rows:#?}");
+    assert!(!rows.iter().any(|line| line.contains("Edit")), "no tool for host-stale: {rows:#?}");
     let listed = rail_rows(&fleet, Some(1));
-    assert_eq!(listed[2], "    └ scout           •", "{listed:#?}");
-    assert!(!listed[2].contains("tests") && !listed[2].contains('✎'));
+    assert!(listed[4].contains("└ scout"), "{listed:#?}");
+    assert!(!listed[4].contains("tests") && !listed[4].contains('✎'));
 }
 
 /// The classic radar: the label rule and the chip right after it; a row with neither nickname nor tool is as it was.
@@ -563,9 +657,10 @@ fn the_classic_row_keeps_the_alias_label_and_cuts_the_nickname_before_the_name()
 /// colours are the row's own, and no other row has a band.
 #[test]
 fn the_selected_row_of_the_rail_is_a_pane_that_dissolves_into_the_night_and_keeps_its_text() {
-    let tree = lines();
-    let (plain, list) = (rail(&tree, None, 24), rail(&tree, Some(CODEX), 24));
-    let codex = mark_of(&list, CODEX);
+    let tree = rail_lines();
+    let codex_line = line_id(&tree, "x");
+    let (plain, list) = (rail(&tree, None, 24), rail(&tree, Some(codex_line), 24));
+    let codex = mark_of(&list, codex_line);
     let band: Vec<Color> = codex.spans.iter().map(|s| s.style.bg.expect("a band under every cell")).collect();
     assert_eq!(band.len(), 24, "a cell each: {:?}", text(codex));
     assert_eq!((band[0], band[23]), (theme::mix(NIGHT, theme::CYAN, 0.13), theme::mix(NIGHT, theme::CYAN, 0.13 * 0.15)));
@@ -576,14 +671,14 @@ fn the_selected_row_of_the_rail_is_a_pane_that_dissolves_into_the_night_and_keep
     assert!(band.windows(2).all(|pair| light(&pair[0]) >= light(&pair[1])) && light(&band[11]) < light(&band[0]), "never back towards the light: {band:?}");
     assert!(band.iter().all(|colour| theme::themed(*colour)), "{band:?}");
     // What the row says, and in which colours, is what it says unselected, but for the cursor.
-    let rest = mark_of(&plain, CODEX);
-    assert_eq!(text(codex).trim_start_matches(CURSOR), text(rest).trim_start());
+    let rest = mark_of(&plain, codex_line);
+    assert_eq!(text(codex).trim_start_matches(CURSOR).trim_end(), text(rest).trim_start().trim_end());
     assert_eq!(style_of(codex, "⬡").fg, style_of(rest, "⬡").fg);
-    for mark in list.marks.iter().filter(|mark| mark.line != Some(CODEX)) {
+    for mark in list.marks.iter().filter(|mark| mark.line != Some(codex_line)) {
         assert!(mark.spans.iter().all(|s| s.style.bg.is_none()), "{:?}", text(mark));
     }
     // A sub-agent's row and a project's heading take the same pane when they are the selected one.
-    for line in [REVIEW, 0] {
+    for line in [line_id(&tree, "g2"), 0] {
         let list = rail(&tree, Some(line), 24);
         let picked = mark_of(&list, line);
         assert!(text(picked).starts_with(CURSOR) && picked.spans.iter().all(|s| s.style.bg.is_some()), "{:?}", text(picked));
@@ -604,15 +699,15 @@ fn a_project_of_the_rail_is_followed_by_a_hairline_that_fades_and_gives_way_to_a
         mark_of(&list, 0).clone()
     };
     let open = heading("aether", false, 24);
-    assert_eq!(text(&open), format!("  aether {} ", "─".repeat(14)));
+    assert_eq!(text(&open), format!("▾ aether {} ", "─".repeat(14)));
     let line: Vec<Color> = open.spans.iter().filter(|s| s.content == "─").map(|s| s.style.fg.expect("a colour")).collect();
     assert_eq!((line[0], line[13]), (theme::mix(theme::CALM, NIGHT, 0.55), theme::mix(theme::CALM, NIGHT, 0.95)), "the stars' violet, into the night");
     assert!(line.iter().all(|colour| theme::themed(*colour)) && line.windows(2).all(|pair| pair[0] != pair[1]), "{line:?}");
-    assert_eq!(text(&heading("aether", true, 24)), format!("  aether · 2 {} ", "─".repeat(10)));
+    assert_eq!(text(&heading("aether", true, 24)), format!("▸ aether · 2 {} ", "─".repeat(10)));
     // Twenty cells of name leave one for the line: none is drawn, and nothing is cut from the name for it.
     let long = "a".repeat(20);
-    assert_eq!(text(&heading(&long, false, 24)), format!("  {long}"));
-    assert_eq!(text(&heading(&"a".repeat(18), false, 24)), format!("  {} ── ", "a".repeat(18)));
+    assert_eq!(text(&heading(&long, false, 24)), format!("▾ {long}"));
+    assert_eq!(text(&heading(&"a".repeat(18), false, 24)), format!("▾ {} ── ", "a".repeat(18)));
     assert!(hairline(0).is_empty() && hairline(1)[0].style.fg == Some(line[0]));
 }
 

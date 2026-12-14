@@ -186,6 +186,9 @@ impl View {
 }
 
 impl Selection {
+    /// Stable launch identity shared from selection through approval (and across expiry).
+    pub(super) fn id(&self) -> &str { &self.view.id }
+
     /// What the user is told while the choice is open: what is still to be chosen before the confirmation.
     pub(super) fn choose_text(&self) -> &'static str { self.view.choose_text() }
 

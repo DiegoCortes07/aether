@@ -4,15 +4,17 @@ use super::{native_turn::NativeSession, Aether};
 use crate::persistence::Memory;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
+use std::borrow::Cow;
 
 pub(super) struct ChatBinding {
     pub lease: super::lease::Lease<()>,
     memory: Arc<Memory>,
     conversation: String,
     provider: String,
+    slot: String,
     scope: i64,
     turn: i64,
-    caught_up: bool,
+    delta: Vec<(String, String)>,
     pub session: Arc<NativeSession>,
 }
 
@@ -25,11 +27,16 @@ impl Aether {
     ) -> Option<ChatBinding> {
         if !matches!(provider, "openai" | "claude" | "agy" | "opencode") { return None; }
         let conversation = self.conversation_key()?;
+        let memory = self.assistant.memory()?;
+        if !scoped_memory(std::env::var_os("AETHER_NATIVE_CHAT_MEMORY").as_deref()) {
+            self.thread.leases.invalidate();
+            let _ = memory.drop_chat_sessions(&conversation);
+            return None;
+        }
         let key = Some(&conversation);
         // Direct-API turns and pins stay in RAM. Never let a CLI session serialize
         // them as part of its bootstrap prompt, even after the visible window moves.
         if !self.thread.turns(key).is_empty() || !self.thread.volatile_memory(key).is_empty() { return None; }
-        let memory = self.assistant.memory()?;
         let turn = (*self.current_turn_id.lock().unwrap())?;
         let project = selected.and_then(|row| self.console_project_folder(row, terminals));
         let destination = self.thread.destination(key).map(|d| d.worktree);
@@ -42,29 +49,40 @@ impl Aether {
         (permissions.enabled, permissions.investigate, permissions.proactive,
             permissions.auto_message, permissions.auto_spawn, permissions.auto_kill,
             permissions.auto_create, permissions.auto_verify, self.roots()).hash(&mut fingerprint);
-        (model, profile, selected, project, destination, std::env::current_dir().ok()?,
+        (profile, selected, project, destination, std::env::current_dir().ok()?,
             self.plan.load(std::sync::atomic::Ordering::SeqCst), self.turn_edits_frozen()).hash(&mut fingerprint);
+        // A model switch keeps other compatible cursors. A changed authority
+        // invalidates every parked variant, including a model we just left.
         let scope = fingerprint.finish() as i64;
-        let previous = memory.take_chat_session(&conversation, provider, scope, turn).ok()?;
-        let (resume, caught_up) = match previous {
-            Some((id, current)) if valid_for(provider, &id) => (Some(id), current),
-            _ => (None, false),
+        model.hash(&mut fingerprint);
+        let slot = format!("{provider}:{:016x}", fingerprint.finish());
+        let previous = memory.take_chat_session_delta(
+            &conversation, &slot, scope, turn, crate::aether::MAX_HISTORY_TURNS,
+        ).ok()?;
+        let (resume, delta) = match previous {
+            Some(cursor) if valid_for(provider, &cursor.session_id) =>
+                (Some(cursor.session_id), cursor.delta),
+            _ => (None, Vec::new()),
         };
         // Metering is per conversation as well as per binding. Do not change the
         // persisted scope above or include a conversation ID in measurements.
         let lease = self.thread.leases.checkout(
-            super::lease::Key { chat: conversation.clone(), provider: provider.to_owned(), scope },
-            resume.as_deref().filter(|_| caught_up), std::time::Instant::now(),
+            super::lease::Key { chat: conversation.clone(), provider: slot.clone(), scope },
+            resume.as_deref().filter(|_| delta.is_empty()), std::time::Instant::now(),
         )?;
         let mut session = NativeSession::new(resume);
         conversation.hash(&mut fingerprint);
         session.meter_scope = fingerprint.finish();
         Some(ChatBinding {
             lease,
-            memory, conversation, provider: provider.to_owned(), scope, turn, caught_up,
+            memory, conversation, provider: provider.to_owned(), slot, scope, turn, delta,
             session: Arc::new(session),
         })
     }
+}
+
+fn scoped_memory(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none_or(|v| v == "scoped")
 }
 
 fn valid_for(provider: &str, id: &str) -> bool {
@@ -77,17 +95,33 @@ fn valid_for(provider: &str, id: &str) -> bool {
 }
 
 impl ChatBinding {
-    /// Re-send only current facts and summary on consecutive turns. A new session
-    /// or a gap (other engines, direct commands) needs the normal handoff as well.
-    pub(super) fn history<'a>(&self, history: &'a [(String, String)]) -> &'a [(String, String)] {
-        // ACP can reject session/load before the prompt; AGY may then use this
-        // same request to start fresh, so keep the bounded handoff available.
-        if !self.caught_up || matches!(self.provider.as_str(), "agy" | "opencode") { return history; }
-        Self::memory_only(history)
+    /// Build a caught-up handoff without replaying the session's existing transcript.
+    /// A mismatch returns the original bounded handoff unchanged.
+    pub(super) fn history_with_delta<'a>(&self, history: &'a [(String, String)]) -> Cow<'a, [(String, String)]> {
+        if self.session.resume.is_none() || matches!(self.provider.as_str(), "agy" | "opencode") {
+            return Cow::Borrowed(history);
+        }
+        Self::verified_history_delta(history, &self.delta)
     }
 
-    pub(super) fn after_replay<'a>(&self, history: &'a [(String, String)]) -> Option<&'a [(String, String)]> {
-        (self.caught_up && self.provider == "agy").then(|| Self::memory_only(history))
+    fn verified_history_delta<'a>(history: &'a [(String, String)], delta: &[(String, String)]) -> Cow<'a, [(String, String)]> {
+        let prefix = Self::memory_only(history).len();
+        let conversation = &history[prefix..];
+        if delta.is_empty() { return Cow::Borrowed(&history[..prefix]); }
+        if conversation.len() < delta.len()
+            || conversation[conversation.len() - delta.len()..] != delta[..]
+        {
+            return Cow::Borrowed(history);
+        }
+        let delta_start = history.len() - delta.len();
+        if delta_start == prefix { return Cow::Borrowed(history); }
+        let mut result = history[..prefix].to_vec();
+        result.extend_from_slice(&history[delta_start..]);
+        Cow::Owned(result)
+    }
+
+    pub(super) fn after_replay<'a>(&self, history: &'a [(String, String)]) -> Option<Cow<'a, [(String, String)]>> {
+        (self.session.resume.is_some() && self.provider == "agy").then(|| Self::verified_history_delta(history, &self.delta))
     }
 
     fn memory_only(history: &[(String, String)]) -> &[(String, String)] {
@@ -97,7 +131,40 @@ impl ChatBinding {
     pub(super) fn completed(&self) {
         if let Some(id) = self.session.observed().filter(|id| valid_for(&self.provider, id)) {
             // Caching is best effort; a failed save only costs the next turn its cursor.
-            let _ = self.memory.save_chat_session(&self.conversation, &self.provider, self.scope, self.turn, &id);
+            let _ = self.memory.save_chat_session(&self.conversation, &self.slot, self.scope, self.turn, &id);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ChatBinding;
+
+    #[test]
+    fn native_session_memory_is_scoped_by_default_and_unknown_modes_fail_closed() {
+        assert!(super::scoped_memory(None));
+        assert!(super::scoped_memory(Some("scoped".as_ref())));
+        assert!(!super::scoped_memory(Some("off".as_ref())));
+        assert!(!super::scoped_memory(Some("global".as_ref())));
+    }
+
+    #[test]
+    fn native_session_catch_up_keeps_facts_and_only_an_exact_ordered_delta_suffix() {
+        let history = vec![
+            ("recall".into(), "remember this".into()),
+            ("memory".into(), "current safeguards".into()),
+            ("user".into(), "already in A".into()),
+            ("assistant".into(), "already answered".into()),
+            ("user".into(), "message from B".into()),
+            ("assistant".into(), "answer from B".into()),
+        ];
+        let delta = history[4..].to_vec();
+        assert_eq!(&*ChatBinding::verified_history_delta(&history, &delta), &history[..2].iter().chain(history[4..].iter()).cloned().collect::<Vec<_>>());
+        let mut reordered = delta.clone();
+        reordered.swap(0, 1);
+        assert_eq!(&*ChatBinding::verified_history_delta(&history, &reordered), &history,
+            "a mismatch gets the full bounded handoff, never a partial or reordered suffix");
+        assert_eq!(&*ChatBinding::verified_history_delta(&history, &[]), &history[..2],
+            "recall and volatile safety facts survive an empty delta");
     }
 }

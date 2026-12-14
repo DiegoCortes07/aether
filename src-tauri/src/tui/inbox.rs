@@ -332,6 +332,20 @@ impl Inbox {
         self.sheet = Some(sheet);
     }
 
+    /// Navigate only: never answer, dismiss, or silently select an unrelated pending item.
+    pub(super) fn open_question_for(&mut self, items: &[Item], hosted: &str) -> bool {
+        if hosted.is_empty() { return false; }
+        let mut targets = items.iter().filter(|item| {
+            item.hosted.as_deref() == Some(hosted)
+                && matches!(item.need, Need::Permission { .. } | Need::Asks { .. })
+                && !self.dismissed.contains(&item.id)
+        });
+        let Some(question) = targets.next() else { return false };
+        if targets.next().is_some() { return false; }
+        self.sheet = Some(Sheet { selected: Some(question.id.clone()), ..Sheet::default() });
+        true
+    }
+
     pub(super) fn close(&mut self) {
         self.sheet = None;
     }

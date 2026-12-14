@@ -206,6 +206,36 @@ fn assert_fresh_worker(before: &Value, after: &Value, prompt: &str) {
 }
 
 #[test]
+fn universal_history_idle_acp_process_expires_even_without_another_prompt() {
+    let (p, dir) = fake_acp(ISOLATION_FAKE);
+    let _cleanup = Cleanup(dir);
+    let before = isolation_state(&p, "first");
+    {
+        let mut slot = p.worker.lock().unwrap();
+        let worker = slot.as_mut().unwrap();
+        worker.timer = None;
+        assert!(worker.arm(&p.worker, Duration::from_millis(30)));
+    }
+    let start = Instant::now();
+    while p.worker.lock().unwrap().is_some() {
+        assert!(start.elapsed() < Duration::from_secs(5), "idle process was not evicted");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_fresh_worker(&before, &isolation_state(&p, "after idle"), "after idle");
+}
+
+#[test]
+fn universal_history_rejects_reissued_acp_sessions_before_sending_another_prompt() {
+    // A peer with a reset counter can label late chunks as belonging to a different turn.
+    let (p, dir) = fake_acp(&format!("seq = 0; {ISOLATION_FAKE}"));
+    let _cleanup = Cleanup(dir);
+    let before = isolation_state(&p, "first");
+    let refused = p.run("not for an old session", &AtomicBool::new(false), &limits());
+    assert!(refused.is_err());
+    assert_fresh_worker(&before, &isolation_state(&p, "after refusal"), "after refusal");
+}
+
+#[test]
 fn cancellation_during_a_prompt_does_not_leak_into_the_next_session() {
     let (provider, dir) = fake_acp(ISOLATION_FAKE);
     let _cleanup = Cleanup(dir);

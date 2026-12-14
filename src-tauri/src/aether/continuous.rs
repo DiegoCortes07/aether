@@ -48,7 +48,7 @@ impl ContinuousMemory {
         let newest = format!("{role}: {excerpt}");
         let mut lines: Vec<String> = self.summary.lines().filter(|s| *s != newest).map(str::to_owned).collect();
         for fact in semantic {
-            let line = format!("Memory: {fact}");
+            let line = format!("Memory: {}", attributed_candidate(role, &fact));
             if !lines.iter().any(|existing| existing.eq_ignore_ascii_case(&line)) { lines.push(line); }
         }
         lines.push(newest);
@@ -94,7 +94,7 @@ impl ContinuousMemory {
         if !self.summary.is_empty() {
             let excerpts = self.summary.lines().count();
             let facts = self.summary.lines().filter(|l| l.starts_with("Memory: ")).count();
-            parts.push(format!("Extractive conversation summary: {excerpts} retained excerpts including {facts} candidates; partial coverage, not an original quotation.\n{}",
+            parts.push(format!("Extractive conversation summary: {excerpts} retained excerpts including {facts} candidates; partial coverage, not an original quotation. Later user corrections supersede conflicting claims. Examples, assistant statements and unattributed candidates are not user preferences.\n{}",
                 clean(&self.summary, SUMMARY_CHARS)));
         }
         parts.join("\n")
@@ -107,7 +107,7 @@ fn semantic_facts(input: &str) -> Vec<String> {
     let mut facts = Vec::new();
     for line in input.lines() {
         let line = line.trim();
-        if line.is_empty() { continue; }
+        if line.is_empty() || hypothetical_example(line) { continue; }
         if numbered_item(line) {
             push_semantic_fact(&mut facts, line);
         } else {
@@ -118,6 +118,33 @@ fn semantic_facts(input: &str) -> Vec<String> {
         if facts.len() == SEMANTIC_ITEMS { return facts; }
     }
     facts
+}
+
+/// A local, conservative screen: examples and hypotheticals are still retained as excerpts,
+/// but never promoted to the bounded semantic-candidate list.
+fn hypothetical_example(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    ["for example", "example:", "hypothetical", "might say", "imagine that", "sample user", "por ejemplo", "ejemplo:", "hipotético", "hipotetico", "podría decir", "podria decir", "usuario imaginario"]
+        .iter().any(|cue| lower.contains(cue))
+}
+
+fn attributed_candidate(role: &str, text: &str) -> String {
+    let lower = text.to_lowercase();
+    let starts = |cues: &[&str]| cues.iter().any(|cue| lower.starts_with(cue));
+    if numbered_item(text) || starts(&["propuesta:", "proposal:"]) {
+        return format!("{text} [{role} proposal]");
+    }
+    if role != "user" { return format!("Assistant statement (not user intent): {text}"); }
+    if starts(&["correction:", "corrección:", "correccion:"]) {
+        return format!("User correction: {text}");
+    }
+    if starts(&["pending:", "pendiente:", "next step:", "siguiente paso:"]) {
+        return format!("User follow-up: {text}");
+    }
+    if starts(&["decision:", "decisión:", "preference:", "preferencia:", "decided:", "decidí:", "decidi:"]) {
+        return format!("User decision: {text}");
+    }
+    format!("{text} [user statement]")
 }
 
 fn push_semantic_fact(facts: &mut Vec<String>, input: &str) {
@@ -141,6 +168,7 @@ fn semantic_signal(text: &str) -> bool {
     [
         "goal", "objective", "purpose", "aim", "objetivo", "meta", "propósito", "proposito",
         "decision", "decisión", "decidimos", "decidí", "decidi", "decided", "we chose", "elegimos",
+        "correction:", "corrección:", "correccion:",
         "agreement", "agreed", "acuerdo", "acordamos", "quedamos en",
         "constraint", "restriction", "must", "cannot", "can't", "should not", "do not", "never", "without", "only",
         "restricción", "restriccion", "límite", "limite", "debe", "no debe", "no usar", "sin conexión", "sin conexion",
@@ -180,7 +208,8 @@ fn trim_summary(lines: &mut Vec<String>) {
 
 fn semantic_priority(line: &str) -> u8 {
     let fact = line.strip_prefix("Memory: ").unwrap_or(line).to_lowercase();
-    if ["must", "cannot", "can't", "no ", "never", "without", "debe", "no debe", "no usar", "sin conexión", "sin conexion", "sin proveedores", "sin dependencias", "nunca"]
+    if fact.contains("correction:") || fact.contains("corrección:") || fact.contains("correccion:") { return 2; }
+    if ["must", "cannot", "can't", "no ", "never", "without", "debe", "no debe", "no usar", "sin conexión", "sin conexion", "sin proveedores", "sin dependencias", "nunca", "pending", "pendiente", "decision:", "decisión:"]
         .iter().any(|cue| fact.contains(cue)) { 1 } else { 0 }
 }
 

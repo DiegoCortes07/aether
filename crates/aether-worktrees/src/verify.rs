@@ -295,7 +295,7 @@ pub fn run(checkout: &Path, plan: &Plan, observer: &mut dyn FnMut(Event)) -> Rep
     } else {
         format!("aether-worktrees verify {} ({checkout_name})", plan.level.token())
     };
-    let guard = match semaphore::acquire(&semaphore::Options::from_env(label), &mut |event| match event {
+    let guard = match semaphore::coordinator::heavy(&semaphore::Options::from_env(label), checkout, &mut |event| match event {
         WaitEvent::Waiting { holder_pid, holder_label, waited } => {
             observer(Event::Waiting { holder_pid, holder_label, waited });
         }
@@ -305,11 +305,14 @@ pub fn run(checkout: &Path, plan: &Plan, observer: &mut dyn FnMut(Event)) -> Rep
     }) {
         Ok(guard) => Some(guard),
         Err(error) => {
-            observer(Event::Output {
-                line: &format!("aviso: no se pudo adquirir el semáforo de compilación: {error}"),
-                from_stderr: true,
+            let line = format!("no se pudo adquirir el semáforo de compilación: {error}");
+            observer(Event::Output { line: &line, from_stderr: true });
+            report.steps.push(StepResult {
+                step: plan.steps[0].clone(), status: StepStatus::Failed, exit_code: None,
+                duration: Duration::ZERO, accelerator: None, output_tail: line, failed_tests: Vec::new(),
             });
-            None
+            report.not_run = plan.steps[1..].to_vec();
+            return report;
         }
     };
     let held_slot = guard.as_ref().map(semaphore::Guard::held_env_value);

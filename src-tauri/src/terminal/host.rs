@@ -131,10 +131,7 @@ fn apply_shared_cargo_target(cmd: &mut CommandBuilder, cwd: &Path, enabled: bool
     }
 }
 
-fn install_build_shims(base: &Path) -> Option<PathBuf> {
-    if env_lookup(DISABLE_SHIM_ENV).as_deref() == Some("1") {
-        return None;
-    }
+fn worktrees_companion() -> Option<PathBuf> {
     let bin = std::env::var_os(ORIGINAL_BIN_ENV).map(PathBuf::from).filter(|dir| dir.is_absolute())
         .or_else(|| std::env::current_exe().ok()?.parent().map(Path::to_path_buf))?;
     let companion = bin.join(crate::platform_paths::exe("aether-worktrees"));
@@ -142,7 +139,14 @@ fn install_build_shims(base: &Path) -> Option<PathBuf> {
     if !std::fs::symlink_metadata(&companion).is_ok_and(|meta| meta.is_file()) {
         return None;
     }
-    match aether_worktrees::shim::install(&companion, base) {
+    Some(companion)
+}
+
+fn install_build_shims(base: &Path) -> Option<PathBuf> {
+    if env_lookup(DISABLE_SHIM_ENV).as_deref() == Some("1") {
+        return None;
+    }
+    match aether_worktrees::shim::install(&worktrees_companion()?, base) {
         Ok(path) => Some(path),
         Err(error) => {
             eprintln!("Could not install terminal build shims: {error}");
@@ -151,8 +155,15 @@ fn install_build_shims(base: &Path) -> Option<PathBuf> {
     }
 }
 
-fn apply_resource_environment(cmd: &mut CommandBuilder, shim_path: Option<&Path>) {
+fn apply_resource_environment(cmd: &mut CommandBuilder, shim_path: Option<&Path>, launch_id: &str) {
     if let Some(shim) = shim_path {
+        // Use the terminal's existing identity, never titles, prompts or command lines.
+        cmd.env("AETHER_AGENT_ID", launch_id);
+        if cmd.get_env("AETHER_WORKTREES_BIN").is_none() {
+            if let Some(companion) = worktrees_companion() {
+                cmd.env("AETHER_WORKTREES_BIN", companion);
+            }
+        }
         let path = cmd.get_env("PATH").into_iter().flat_map(std::env::split_paths);
         if let Ok(path) = std::env::join_paths(std::iter::once(shim.to_owned()).chain(path.filter(|p| p != shim))) {
             cmd.env("PATH", path);
@@ -667,7 +678,7 @@ impl Host {
             cmd.env(key, value);
         }
         apply_shared_cargo_target(&mut cmd, &cwd, chosen && request.get("sharedCargoTarget").and_then(Value::as_bool) == Some(true));
-        apply_resource_environment(&mut cmd, self.shim_path.as_deref());
+        apply_resource_environment(&mut cmd, self.shim_path.as_deref(), &launch_id);
 
         // Serialize shutdown acceptance with the entire spawn transaction.
         let mut life = self.lifecycle.lock().unwrap();
@@ -1110,6 +1121,18 @@ mod tests {
         ] {
             assert!(cmd.get_env(key) == Some(OsStr::new(expected)), "unexpected {key}");
         }
+    }
+
+    #[test]
+    fn coordinator_identity_follows_an_opted_in_terminal_and_preserves_the_binary_override() {
+        let mut cmd = CommandBuilder::from_argv(vec!["fixture.exe".into()]);
+        cmd.env_remove("AETHER_AGENT_ID");
+        cmd.env("AETHER_WORKTREES_BIN", "explicit");
+        apply_resource_environment(&mut cmd, None, "disabled");
+        assert!(cmd.get_env("AETHER_AGENT_ID").is_none());
+        apply_resource_environment(&mut cmd, Some(Path::new("shims")), "agent-a");
+        assert_eq!(cmd.get_env("AETHER_AGENT_ID"), Some(OsStr::new("agent-a")));
+        assert_eq!(cmd.get_env("AETHER_WORKTREES_BIN"), Some(OsStr::new("explicit")));
     }
 
     #[test]

@@ -2230,6 +2230,62 @@ fn dependable_quoted_instruction_and_later_launch_keep_the_inline_route() {
     assert_eq!(r.host.spawned.lock().unwrap().len(), 1);
 }
 
+#[test]
+fn universal_history_delegation_keeps_both_complete_proposals_and_later_corrections_before_approval() {
+    let request = "Implementa todo lo que me mencionaste en tus dos respuestas anteriores";
+    let first = format!("Propuesta A: {}\nRequisito final: navegación por teclado.", "Detalle del diseño. ".repeat(130));
+    let second = format!("Propuesta B: {}\nRequisito final: contraste alto. Usa azul.", "Otra sección. ".repeat(150));
+    let correction = "Corrección: en vez de azul usa verde.";
+    for native in [false, true] {
+        let r = rig();
+        r.aether.bind_conversation("design");
+        *r.aether.handoff_store.lock().unwrap() = Some(crate::aether::edit::handoff::HandoffStore::new(r.t.root.join(".handoffs")));
+        for (i, (role, text)) in [("aether", first.as_str()), ("user", "Dame otra"), ("aether", &second), ("user", correction)].iter().enumerate() {
+            r.memory.conversation_add_turn("design", role, text, i as u64 + 1).unwrap();
+        }
+        r.memory.conversation_add_turn("other", "aether", "OTRA-CONVERSACION", 5).unwrap();
+        let args = serde_json::json!({"repo":r.repo(), "task":"Rediseña el panel en azul", "slug":"redesign"});
+        if native {
+            r.aether.attach();
+            r.aether.assistant.set_claude(r.script.clone());
+            r.aether.assistant.set_engine("claude", false, 1).unwrap();
+            let mock = Arc::new(MissionNative(args, Mutex::new(Vec::new())));
+            r.aether.set_native_runner_for(Arc::new(move |_| Some(mock.clone() as Arc<dyn crate::aether::native_turn::NativeRunner>)));
+        } else {
+            r.model(&[call("dispatch_mission", args)]);
+        }
+        let reply = r.aether.say(request).unwrap().reply;
+        assert!(reply.starts_with("Para esto necesito tu OK"), "{reply}");
+        let events = r.events.lock().unwrap();
+        let document = events.iter().find_map(|e| match e {
+            AetherEvent::Confirm { parts, .. } => parts.iter().find(|p| p.label == "Encargo con historial").map(|p| p.text.as_str()),
+            _ => None,
+        }).expect("the approval must show the generated handoff, not the model summary");
+        let context = document.split_once("## context\n").unwrap().1.split_once("## constraints\n").unwrap().0;
+        let objective = document.split_once("## objective\n").unwrap().1.split_once("## context\n").unwrap().0;
+        assert!(!objective.contains("en azul"), "a stale model paraphrase must not become the objective");
+        assert!(context.contains(&first) && context.contains(&second));
+        assert!(context.find(&second).unwrap() < context.find(correction).unwrap());
+        assert!(context.contains("prevalecen las correcciones posteriores"));
+        assert!(document.contains(request) && !document.contains("OTRA-CONVERSACION"));
+        assert!(r.host.spawned.lock().unwrap().is_empty() && r.memory.mission_briefs().is_empty());
+        assert!(!r.t.root.join(".handoffs").exists());
+    }
+}
+
+#[test]
+fn universal_history_incomplete_delegation_reports_missing_original_before_confirmation() {
+    let r = rig();
+    r.aether.bind_conversation("incomplete");
+    r.memory.conversation_add_turn("incomplete", "aether", "Una sola propuesta", 1).unwrap();
+    *r.aether.handoff_store.lock().unwrap() = Some(crate::aether::edit::handoff::HandoffStore::new(r.t.root.join(".handoffs")));
+    r.model(&[call("dispatch_mission", serde_json::json!({"repo":r.repo(), "task":"resumen", "slug":"missing"})), DONE.into()]);
+    let reply = r.aether.say("Implementa todo lo que me mencionaste en tus dos respuestas anteriores").unwrap().reply;
+    assert!(reply.contains("1 de 2"), "{reply}");
+    assert!(r.aether.pending.lock().unwrap().is_none());
+    assert!(r.host.spawned.lock().unwrap().is_empty() && !r.t.root.join(".handoffs").exists());
+}
+
 fn exact_chat_handoff(native: bool, request: &str) {
     use serde_json::json;
     let r = rig();
@@ -3749,7 +3805,7 @@ fn after_action_one_brief_is_not_a_second_request() {
 
 #[test]
 fn after_action_withdrawn_questions_do_not_resume() {
-    for reason in ["stop", "plan", "expired", "new"] {
+    for reason in ["stop", "plan", "new"] {
         let r = rig();
         r.aether.bind_last_conversation("ideas");
         r.model(&[chained_start(&r, "claude", "revisa el menú"), DONE.into()]);
@@ -3758,18 +3814,29 @@ fn after_action_withdrawn_questions_do_not_resume() {
         match reason {
             "stop" => r.aether.stop_all(),
             "plan" => r.aether.set_plan_mode(true),
-            "new" => { r.aether.new_conversation().unwrap(); }
-            _ => {
-                if let Some(crate::aether::Pending::Action { expires_at, .. }) = r.aether.pending.lock().unwrap().as_mut() {
-                    *expires_at = 1;
-                }
-                assert!(r.aether.say("sí").unwrap().reply.starts_with("Pasó más de un minuto"));
-            }
+            _ => { r.aether.new_conversation().unwrap(); }
         }
         assert!(r.aether.pending_tasks().is_empty() && r.aether.question_expires().is_none(), "{reason}");
         assert!(spawns(&r).is_empty());
         assert_eq!(r.script.prompts.lock().unwrap().len(), 1);
     }
+
+    // Expiry blocks the expired launch (never spawns) while preserving and answering the independent consultation.
+    let r = rig();
+    r.model(&[chained_start(&r, "claude", "revisa el menú"), r#"{"say":"Alternativas: pestañas o panel lateral."}"#.into()]);
+    r.aether.say("lanza un agente y explícame las alternativas").unwrap();
+    assert_eq!(r.aether.pending_tasks(), ["explícame las alternativas"]);
+    if let Some(crate::aether::Pending::Action { expires_at, .. }) = r.aether.pending.lock().unwrap().as_mut() {
+        *expires_at = 1;
+    }
+    let reply = r.aether.say("sí").unwrap().reply;
+    assert!(reply.starts_with("Pasó más de un minuto"), "{reply}");
+    assert!(reply.ends_with("Alternativas: pestañas o panel lateral."), "{reply}");
+    assert!(r.aether.pending_tasks().is_empty() && r.aether.question_expires().is_none());
+    assert!(spawns(&r).is_empty(), "expired launch must never execute");
+    let prompts = r.script.prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 2);
+    assert!(prompts[1].contains("expired") && prompts[1].contains("explícame las alternativas"), "{}", prompts[1]);
 }
 
 #[test]
@@ -4204,3 +4271,53 @@ fn an_explicit_model_wins_over_the_fallback_the_catalog_would_recommend() {
 // The other agents a handoff mentions (handoffs-con-contexto S1, S2), with this file's rig.
 #[path = "related_tests.rs"]
 mod related_tests;
+
+#[test]
+fn consecutive_tools_without_and_with_confirmation_complete_in_order() {
+    let r = rig();
+    r.store.push(crate::model::AgentEvent::new(crate::model::Agent::Claude, "sess-ocultar", 5, crate::model::Kind::Prompt));
+    let hide = serde_json::json!({"tool": "hide_agent", "args": {"target": "sess-ocultar"}});
+    let start1 = serde_json::json!({"tool": "start_agent", "args": {"program": "claude", "folder": r.repo(), "task": "revisa el README"}});
+    let start2 = serde_json::json!({"tool": "start_agent", "args": {"program": "codex", "folder": r.repo(), "task": "ordena los imports"}});
+    r.model(&[
+        serde_json::json!({"say": "", "calls": [hide, start1, start2]}).to_string(),
+        r#"{"say":"Resumen final: oculté la sesión y quedaron los dos agentes en marcha."}"#.into(),
+    ]);
+    let first = r.aether.say("oculta el agente sess-ocultar, luego crea dos agentes y dime un resumen").unwrap().reply;
+    assert!(first.contains("iniciar claude en "), "{first}");
+    assert!(result(r.aether.hidden_agents(4_000)).contains("sess-ocultar"), "tool without confirmation already ran");
+    assert!(spawns(&r).is_empty(), "neither agent starts before its own confirmation");
+
+    let second = r.aether.say("sí").unwrap().reply;
+    assert!(second.contains("Siguiente encargo") && second.contains("iniciar codex en "), "{second}");
+    assert_eq!(spawns(&r), [format!("spawn claude {}", r.repo())], "first approval authorizes only first agent");
+
+    let third = r.aether.say("sí").unwrap().reply;
+    assert!(third.contains("Resumen final: oculté la sesión"), "{third}");
+    assert_eq!(spawns(&r).len(), 2, "both agents launched after separate approvals");
+    assert_eq!(confirmation_count(&r), 2);
+    assert!(r.aether.pending_tasks().is_empty());
+    r.aether.stop_all();
+}
+
+#[test]
+fn background_notice_is_conversation_isolated_and_uses_background_console_channel() {
+    let r = rig();
+    r.aether.attach();
+    r.aether.bind_conversation("chat-a");
+    let rx = r.aether.console_events();
+    let weak = Arc::downgrade(&r.aether);
+    let sink = r.aether.sink.clone();
+
+    // Same conversation: delivered via ConsoleMessage::BackgroundSay (never clobbering active draft).
+    Aether::emit_background_notice(&weak, &sink, Some("chat-a"), "Misión «conv» con claude: usando claude-opus-5-5".into());
+    let msg = rx.try_recv().expect("same conversation receives BackgroundSay");
+    assert!(matches!(msg, crate::aether::ConsoleMessage::BackgroundSay(ref t) if t.contains("claude-opus-5-5")));
+
+    // Switched conversation: create/switch via `new_conversation()`, then verify late notice from chat-a does NOT leak.
+    let switched = r.aether.new_conversation().unwrap();
+    assert_ne!(switched.id, "chat-a");
+    while rx.try_recv().is_ok() {}
+    Aether::emit_background_notice(&weak, &sink, Some("chat-a"), "Aviso tardío de chat-a".into());
+    assert!(rx.try_recv().is_err(), "late notice from another conversation must be suppressed on live UI");
+}

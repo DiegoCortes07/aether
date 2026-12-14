@@ -7,7 +7,10 @@ mod label;
 
 fn main() {
     // Any source change gives the observer and its clients a different build id.
-    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    // A shared target can reuse a build-script binary compiled in a sibling
+    // worktree. Hash the checkout Cargo is building now, not the binary's origin.
+    let src = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR")
+        .expect("Cargo must identify the current package directory")).join("src");
     let id = digest::of_tree(&src).expect("hash src/ for the build id");
     println!("cargo:rerun-if-changed=src");
     println!("cargo:rustc-env=AETHER_BUILD_ID={id}");

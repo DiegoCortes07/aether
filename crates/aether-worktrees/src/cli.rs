@@ -21,6 +21,8 @@ const USAGE: &str = "\
 Uso:
   aether-worktrees status [--repo <dir>] [--base <rama>] [--json]
   aether-worktrees verify [--repo <dir>] [--quick | --full] [--list] [--json]
+  aether-worktrees coordinate status | profile <nombre> [jobs cpu ram_mb disk_mb]
+  aether-worktrees coordinate run [--light] [--replace <grupo>] -- <programa> [argumentos...]
   aether-worktrees build [--repo <dir>] [--list] [--json]
   aether-worktrees integrate [--repo <dir>] [--base <rama>] [--strategy merge|rebase]
                              [--verify quick|full|none] [--only <rama>]... [--all-branches]
@@ -291,6 +293,15 @@ enum Request {
 
 /// Runs the command line (`args` without the program name) and returns the exit code.
 pub fn run(args: &[String]) -> i32 {
+    if args == ["help", "coordinate"] {
+        return crate::semaphore::coordinator::command(&[]).unwrap_or(2);
+    }
+    if args.first().is_some_and(|arg| arg == "coordinate") {
+        return crate::semaphore::coordinator::command(&args[1..]).unwrap_or_else(|error| {
+            eprintln!("aether-worktrees: {error}");
+            if error.kind() == std::io::ErrorKind::Interrupted { 75 } else { 2 }
+        });
+    }
     let request = match parse(args) {
         Ok(request) => request,
         Err(problem) => return usage_error(&problem),

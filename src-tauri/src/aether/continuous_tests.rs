@@ -75,6 +75,36 @@ fn semantic_compaction_retains_goals_decisions_agreements_constraints_and_next_s
 }
 
 #[test]
+fn semantic_compaction_does_not_promote_hypothetical_assistant_examples_to_user_facts() {
+    let mut memory = ContinuousMemory::default();
+    memory.update("aether", "Ejemplo hipotético: «Nunca quiero utilizar Electron». Esta es solo una situación de ejemplo.");
+
+    assert!(!memory.summary.lines().any(|l| l.starts_with("Memory: ")), "hypothetical examples must not become candidates: {}", memory.summary);
+    assert!(memory.summary.contains("aether:"));
+}
+
+#[test]
+fn semantic_compaction_keeps_decisions_pending_work_and_later_corrections_distinct() {
+    let mut memory = ContinuousMemory::default();
+    memory.update("user", "Decision: keep the local archive. Pending: verify restart recovery.");
+    memory.update("user", "Correction: do not delete the archive; retain it for recovery.");
+
+    assert!(memory.summary.contains("User decision: Decision: keep the local archive"));
+    assert!(memory.summary.contains("User follow-up: Pending: verify restart recovery"));
+    assert!(memory.summary.contains("User correction: Correction: do not delete the archive"));
+}
+
+#[test]
+fn legacy_unattributed_memory_stays_a_candidate_not_a_user_preference_in_prompt_context() {
+    let memory = ContinuousMemory { summary: "Memory: Nunca quiero utilizar Electron".into(), pins: Vec::new() };
+    let prompt = memory.prompt_text();
+
+    assert!(prompt.contains("candidates"), "legacy summary is still presented as partial candidates");
+    assert!(prompt.contains("unattributed candidates are not user preferences"));
+    assert!(!prompt.contains("Pinned facts (user-saved)"), "legacy summaries do not become explicit user preferences");
+}
+
+#[test]
 fn continuous_pins_parse_chat_syntax_and_survive_summary_refreshes() {
     let mut memory = ContinuousMemory::default();
     assert_eq!(memory.pin_from_message("Fijar: repo Aether; branch feature/memory; decision: keep pins outside the sliding window.", 9), PinResult::Saved);
@@ -98,7 +128,7 @@ fn pin_limit_refuses_instead_of_forgetting_an_older_fact_and_undo_removes_its_pi
 }
 
 #[test]
-fn continuous_memory_is_keyed_and_outlives_turn_pruning_but_forget_clears_it() {
+fn continuous_memory_is_keyed_and_outlives_the_active_window_but_forget_clears_it() {
     let store = crate::persistence::Memory::open_in_memory().unwrap();
     let saved = crate::persistence::conversation_memory::ConversationMemory {
         summary: "older exchange still matters".into(),
@@ -109,7 +139,7 @@ fn continuous_memory_is_keyed_and_outlives_turn_pruning_but_forget_clears_it() {
     assert_eq!(store.conversation_memory("compacted"), saved, "compact carries pins and summary into the replacement conversation");
     for n in 0..510 { store.conversation_add_turn("one", "user", &format!("turn {n}"), n).unwrap(); }
     store.conversation_add_turn("two", "user", "different conversation", 600).unwrap();
-    assert_eq!(store.conversation_turns("one", usize::MAX).len(), crate::persistence::CONVERSATION_TURNS_KEPT);
+    assert_eq!(store.conversation_turns("one", usize::MAX).len(), 510);
     assert_eq!(store.conversation_memory("one"), saved);
     assert!(store.conversation_memory("two").summary.is_empty());
     store.conversation_clear_turns("one").unwrap();

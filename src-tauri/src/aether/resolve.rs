@@ -158,7 +158,9 @@ impl Aether {
                 engine.integrators.remove(&active.id);
                 drop(ticket);
                 let _ = record_turn(&memory, conversation.as_ref(), "aether", &text, now_ms());
-                engine.emit(AetherEvent::IntegratorResult { text });
+                if engine.conversation_key() == conversation {
+                    engine.emit(AetherEvent::IntegratorResult { text });
+                }
             }).map_err(|_| {
                 self.integrators.remove(&id);
                 let _ = row.0.audit_update_status(&row.1, "failed");

@@ -28,6 +28,8 @@ use ratatui::widgets::{Block, BorderType, Paragraph};
 use ratatui::Frame;
 use std::ops::Range;
 
+pub(super) mod coordinator;
+
 #[cfg(test)]
 pub(in crate::tui) mod tests; // its sample fleet is shared with the mouse and loop tests
 

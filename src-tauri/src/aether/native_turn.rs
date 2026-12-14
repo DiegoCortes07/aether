@@ -180,6 +180,14 @@ pub(super) struct NativeInput<'a> {
     /// What the turn's prefetch already read: the answer's sources footer includes it. Moved into the turn; given back
     /// here when the turn did not run (`NATIVE_UNAVAILABLE`), so the envelope loop starts from the same sources.
     pub sources: Mutex<response::Sources>,
+    /// Initial ordered steps for this turn (empty -> derived from `user` when multi-part).
+    pub remaining_steps: Vec<backlog::PlanStep>,
+    /// Tool gate for continuations (`Normal`, `ReadOnlyOnly`, `Pair`).
+    pub gate: backlog::OwnedToolGate,
+    /// Whether this turn is already a continuation (disables automatic post-tool nudge loops).
+    pub continuing: bool,
+    /// Turn cap passed to the provider (`NATIVE_MAX_TURNS` normally, smaller for bounded continuations).
+    pub max_turns: u32,
 }
 
 /// The call that made the engine ask the user: the turn ends on its question (the envelope loop's `ToolOutcome::Ask` arm).
@@ -244,12 +252,13 @@ impl Guardrails {
     }
 
     /// What a dispatched call returned, remembered the way the envelope loop remembers it.
-    fn record(&mut self, call: &Call, text: &str) {
-        if !text.starts_with("refused: ") { self.plan.attend(call); }
+    fn record(&mut self, call: &Call, text: &str) -> Option<String> {
+        let attended = if !text.starts_with("refused: ") { self.plan.attend_call(call) } else { None };
         self.reads.record(call, text);
         self.failed_git.record(call, text);
         self.missing_sessions.record(call, text);
         self.page_brake.record(call, text);
+        attended
     }
 }
 
@@ -261,6 +270,7 @@ struct TurnTools {
     original: Option<String>,
     profile: Option<String>,
     delegation_only: Option<PathBuf>,
+    save_transcript: bool,
     budget: usize,
     extra_catalogs: String,
     /// The typed request `web_research_intent` builds its question from; `None` when that tool does not exist this turn.
@@ -284,6 +294,18 @@ struct TurnTools {
     guards: Mutex<Guardrails>,
     /// How many tool calls the engine lets this turn make, only when the host knows it in the unit it counts (`calls_budget`).
     call_budget: Option<usize>,
+    /// Streamed assistant text accumulated before a tool call (used to commit pre-Ask answers before confirmation cards).
+    pre_tool_text: Mutex<String>,
+    /// Substantive pre-Ask answers already published visibly before an action confirmation card.
+    committed_answers: Mutex<Vec<String>>,
+    /// At most one order refusal when the model tries to jump to an action before answering an explicit preceding question.
+    order_nudged: AtomicBool,
+    /// Continuation gate (`Normal`, `ReadOnlyOnly`, `Pair`).
+    gate: backlog::OwnedToolGate,
+    /// Non-security action refusals observed during this turn, kept for `Backlog::after_ask`.
+    unrun: Mutex<Vec<(String, String)>>,
+    /// Compact record of executed tool outcomes in this turn (for one-shot post-tool continuation if steps remain).
+    tool_log: Mutex<Vec<String>>,
 }
 
 impl TurnTools {
@@ -415,7 +437,7 @@ impl TurnTools {
 impl mcp_rpc::ToolHost for TurnTools {
     fn tools(&self) -> Vec<Value> {
         self.listed.store(true, Ordering::SeqCst);
-        let plan = self.aether.plan.load(Ordering::SeqCst);
+        let plan = self.gate.is_read_only_only() || self.aether.plan.load(Ordering::SeqCst);
         self.listed_plan.store(plan, Ordering::SeqCst);
         let mut tools = native_tools::tools_for(plan, &self.extra_catalogs);
         tools.extend(Self::effect_free_tools());
@@ -424,7 +446,7 @@ impl mcp_rpc::ToolHost for TurnTools {
     }
 
     fn take_list_changed(&self) -> bool {
-        let plan = self.aether.plan.load(Ordering::SeqCst);
+        let plan = self.gate.is_read_only_only() || self.aether.plan.load(Ordering::SeqCst);
         self.listed_plan.swap(plan, Ordering::SeqCst) != plan
     }
 
@@ -448,6 +470,37 @@ impl mcp_rpc::ToolHost for TurnTools {
         }
         // `dispatch_call` is the only gate (S8): plan mode, the delegation rule, mediation, the policy and the question.
         let call = Call { tool: name.to_owned(), args };
+        if let Some(why) = self.gate.block_reason(&call) {
+            return (self.with_calls_left(format!("refused: {why}"), before + 1), true);
+        }
+        let read_only = super::READ_ONLY_TOOLS.contains(&call.tool.as_str());
+        if read_only {
+            self.pre_tool_text.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        } else if self.delegation_only.is_none() {
+            let preceding = self.guards.lock().unwrap_or_else(|e| e.into_inner()).plan.preceding_reply().cloned();
+            if let Some(step) = preceding {
+                let draft = std::mem::take(&mut *self.pre_tool_text.lock().unwrap_or_else(|e| e.into_inner()));
+                if backlog::is_substantive_pre_ask_answer(&draft) {
+                    let answer = protocol::final_answer(&draft);
+                    self.aether.state("hablando");
+                    self.aether.publish_turn_say(answer.clone(), true, self.save_transcript);
+                    self.committed_answers.lock().unwrap_or_else(|e| e.into_inner()).push(answer);
+                    let attended = self.guards.lock().unwrap_or_else(|e| e.into_inner()).plan.mark_leading_replies_answered();
+                    for label in attended {
+                        self.aether.emit_console_block(|| super::ConsoleMessage::StepAttended(label));
+                    }
+                } else if !self.order_nudged.swap(true, Ordering::SeqCst) {
+                    let tool = super::clean(name, 40);
+                    let msg = format!(
+                        "refused: El usuario pidió responder primero («{}») antes de proponer {tool}. Escribe primero tu respuesta completa para el usuario (usa herramientas de solo lectura si necesitas consultar datos) y luego vuelve a llamar a {tool}.",
+                        step.label(),
+                    );
+                    return (self.with_calls_left(msg, before + 1), true);
+                }
+            } else {
+                self.pre_tool_text.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            }
+        }
         // What the envelope loop would skip is not dispatched (no audit row, no card). A skipped read is no effect, and a skip
         // can only follow a dispatched call, which already counted in `calls`: the fallback rule (never replay) is unchanged.
         if let Some(skipped) = self.guards.lock().unwrap_or_else(|e| e.into_inner()).skip(&call, &self.aether) { return (self.with_calls_left(skipped, before + 1), false); }
@@ -456,8 +509,22 @@ impl mcp_rpc::ToolHost for TurnTools {
         let mut sources = self.sources.lock().unwrap_or_else(|e| e.into_inner());
         match self.aether.dispatch_call_with_origin(&call, &self.user, self.profile.as_deref(), self.delegation_only.as_deref(), self.budget, Some(&mut sources), self.original.as_deref()) {
             ToolOutcome::Result(text) => {
-                self.guards.lock().unwrap_or_else(|e| e.into_inner()).record(&call, &text);
+                if let Some(label) = self.guards.lock().unwrap_or_else(|e| e.into_inner()).record(&call, &text) {
+                    self.aether.emit_console_block(|| super::ConsoleMessage::StepAttended(label));
+                }
                 let refused = text.starts_with("refused: ");
+                if !read_only {
+                    let tool = super::clean(&call.tool, 40);
+                    let mut unrun = self.unrun.lock().unwrap_or_else(|e| e.into_inner());
+                    unrun.retain(|(t, _)| *t != tool);
+                    if let Some(why) = text.strip_prefix("refused: ").map(|w| super::clean(w, 160)) {
+                        if !why.starts_with("Bloqueado por seguridad") {
+                            unrun.push((tool, why));
+                        }
+                    }
+                }
+                self.tool_log.lock().unwrap_or_else(|e| e.into_inner())
+                    .push(format!("tool: {} -> {}\n", super::clean(&call.tool, 30), super::clean(&text, 400)));
                 (self.with_calls_left(text, before + 1), refused)
             }
             ToolOutcome::Ask(question) => {
@@ -471,6 +538,16 @@ impl mcp_rpc::ToolHost for TurnTools {
     }
 }
 
+enum NativeOutcome {
+    Done(Result<String, AssistantError>),
+    Continue {
+        tool_results: Vec<String>,
+        remaining: Vec<backlog::PlanStep>,
+        sources: response::Sources,
+        committed: Vec<String>,
+    },
+}
+
 impl Aether {
     /// One turn answered with native tool calls (`NATIVE_WALL_CLOCK` to finish). A failure before any tool call returns
     /// `Err` with code `native_unavailable` and a clear actionable message (no silent fallback to the JSON envelope).
@@ -479,15 +556,36 @@ impl Aether {
     }
 
     fn native_turn_within(&self, input: &NativeInput<'_>, runner: &dyn NativeRunner, wall_clock: Duration) -> Result<String, AssistantError> {
-        self.native_turn_with_origin(input, runner, wall_clock, None, None)
+        match self.native_turn_with_origin(input, runner, wall_clock, None, None, false) {
+            NativeOutcome::Done(result) => result,
+            NativeOutcome::Continue { .. } => unreachable!("nudge disabled for direct native_turn_within"),
+        }
     }
 
-    fn native_turn_with_origin(&self, input: &NativeInput<'_>, runner: &dyn NativeRunner, wall_clock: Duration, original: Option<&str>, binding: Option<&super::chat_session::ChatBinding>) -> Result<String, AssistantError> {
+    fn native_turn_with_origin(
+        &self,
+        input: &NativeInput<'_>,
+        runner: &dyn NativeRunner,
+        wall_clock: Duration,
+        original: Option<&str>,
+        binding: Option<&super::chat_session::ChatBinding>,
+        allow_nudge: bool,
+    ) -> NativeOutcome {
         let unavailable = |why: String| AssistantError::new(NATIVE_UNAVAILABLE, why);
-        let Some(engine) = self.engine() else { return Err(unavailable("No pude iniciar el turno nativo por MCP: el motor no está listo. Reinicia el chat e inténtalo de nuevo.".into())) };
-        let exe = bridge_exe().map_err(|e| unavailable(format!("No pude iniciar el turno nativo por MCP: no encontré el ejecutable de AETHER ({e}). Reinstala o recompila aether-tui e inténtalo de nuevo.")))?;
+        let Some(engine) = self.engine() else { return NativeOutcome::Done(Err(unavailable("No pude iniciar el turno nativo por MCP: el motor no está listo. Reinicia el chat e inténtalo de nuevo.".into()))) };
+        let exe = match bridge_exe() {
+            Ok(exe) => exe,
+            Err(e) => return NativeOutcome::Done(Err(unavailable(format!("No pude iniciar el turno nativo por MCP: no encontré el ejecutable de AETHER ({e}). Reinstala o recompila aether-tui e inténtalo de nuevo.")))),
+        };
         let (label, token) = (mcp_bridge::new_label(), mcp_bridge::new_token());
         let cancel = Arc::new(AtomicBool::new(false));
+        let initial_plan = if !input.remaining_steps.is_empty() {
+            backlog::PlanTracker::from_steps(input.remaining_steps.clone())
+        } else if input.continuing {
+            backlog::PlanTracker::default()
+        } else {
+            backlog::PlanTracker::from_request(input.user)
+        };
         let host = Arc::new(TurnTools {
             ticket: binding.map(|chat| chat.lease.ticket.clone()),
             aether: engine,
@@ -495,26 +593,33 @@ impl Aether {
             original: original.map(str::to_owned),
             profile: input.profile.map(str::to_owned),
             delegation_only: input.delegation_only.map(Path::to_path_buf),
+            save_transcript: input.save_transcript,
             budget: context::TOOL_RESULT_BYTES.saturating_sub(128),
             extra_catalogs: input.extra_catalogs.to_owned(),
             research: input.research.map(str::to_owned),
             sources: Mutex::new(std::mem::take(&mut *input.sources.lock().unwrap_or_else(|e| e.into_inner()))),
             options: Mutex::new(Vec::new()),
             suggestions: Mutex::new(Vec::new()),
-            listed_plan: AtomicBool::new(self.plan.load(Ordering::SeqCst)),
+            listed_plan: AtomicBool::new(input.gate.is_read_only_only() || self.plan.load(Ordering::SeqCst)),
             cancel: cancel.clone(),
             asked: Mutex::new(None),
             calls: AtomicUsize::new(0),
             listed: AtomicBool::new(false),
-            guards: Mutex::new(Guardrails { plan: backlog::NativePlan::new(input.user), ..Default::default() }),
+            guards: Mutex::new(Guardrails { plan: initial_plan, ..Default::default() }),
             call_budget: calls_budget(input.engine),
+            pre_tool_text: Mutex::new(String::new()),
+            committed_answers: Mutex::new(Vec::new()),
+            order_nudged: AtomicBool::new(false),
+            gate: input.gate.clone(),
+            unrun: Mutex::new(Vec::new()),
+            tool_log: Mutex::new(Vec::new()),
         });
         let bridge_stop = Arc::new(AtomicBool::new(false));
         let bridge = match mcp_bridge::serve(&label, &token, host.clone(), bridge_stop.clone()) {
             Ok(bridge) => bridge,
             Err(e) => {
                 *input.sources.lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut *host.sources.lock().unwrap_or_else(|e| e.into_inner()));
-                return Err(unavailable(format!("No pude abrir el puente MCP para el turno nativo: {e}. Comprueba permisos locales o reinicia AETHER e inténtalo de nuevo.")));
+                return NativeOutcome::Done(Err(unavailable(format!("No pude abrir el puente MCP para el turno nativo: {e}. Comprueba permisos locales o reinicia AETHER e inténtalo de nuevo."))));
             }
         };
         // One row per bridge session (S4). A failed write does not end the turn, but it is shown: the log is incomplete.
@@ -523,11 +628,12 @@ impl Aether {
                 self.emit(AetherEvent::Tool { tool: "mcp_bridge".into(), ok: false, summary: "no pude dejar constancia de la sesión del puente en el registro".into() });
             }
         }
+        let max_turns = if input.max_turns == 0 { NATIVE_MAX_TURNS } else { input.max_turns };
         let request = NativeRequest {
             system: input.system,
             prompt: input.prompt,
             mcp_config: mcp_bridge::mcp_config(&exe, &label, &token),
-            max_turns: NATIVE_MAX_TURNS,
+            max_turns,
             wall_clock,
             model: input.model,
             effort: input.effort,
@@ -537,7 +643,10 @@ impl Aether {
         // Once a call asked, what the model says is discarded: the turn ends on the question.
         let streamed = |text: &str| {
             let asked = host.asked.lock().unwrap_or_else(|e| e.into_inner()).is_some();
-            if input.save_transcript && !text.is_empty() && !asked { self.emit(AetherEvent::SayDelta { text: text.to_owned() }) }
+            if !text.is_empty() && !asked {
+                host.pre_tool_text.lock().unwrap_or_else(|e| e.into_inner()).push_str(text);
+                if input.save_transcript { self.emit(AetherEvent::SayDelta { text: text.to_owned() }); }
+            }
         };
         let started = Instant::now();
         let result = std::thread::scope(|scope| {
@@ -557,7 +666,10 @@ impl Aether {
             }
         });
         // Whatever happened, the label is released before the turn answers.
-        if let Some(chat) = binding { chat.lease.ticket.revoke(); }
+        if let Some(chat) = binding {
+            if !chat.lease.ticket.active() { chat.session.invalidate(); }
+            chat.lease.ticket.revoke();
+        }
         bridge_stop.store(true, Ordering::SeqCst);
         mcp_bridge::wake(&label);
         let _ = bridge.join();
@@ -568,9 +680,18 @@ impl Aether {
         let sources = std::mem::take(&mut *host.sources.lock().unwrap_or_else(|e| e.into_inner()));
         let options = std::mem::take(&mut *host.options.lock().unwrap_or_else(|e| e.into_inner()));
         let suggestions = std::mem::take(&mut *host.suggestions.lock().unwrap_or_else(|e| e.into_inner()));
+        let committed = std::mem::take(&mut *host.committed_answers.lock().unwrap_or_else(|e| e.into_inner()));
+        let missing_agent = match &input.gate {
+            backlog::OwnedToolGate::PairRecover(agent) => Some(agent),
+            _ => None,
+        };
         let finish = |text: &str| if input.delegation_only.is_some() { String::new() } else {
             self.publish_tasks(Vec::new());
-            self.finish_turn(text, input.save_transcript)
+            if let Some(agent) = missing_agent.filter(|_| !self.stop.load(Ordering::SeqCst)) {
+                self.finish_turn(&format!("{text}\n\n{}", agent.note()), input.save_transcript)
+            } else {
+                self.finish_turn(text, input.save_transcript)
+            }
         };
         let stopped_by_user = self.stop.load(Ordering::SeqCst);
         // The turn ends on the question exactly like the envelope loop's `Ask` arm. It wins over the runner's result (an
@@ -586,31 +707,61 @@ impl Aether {
         if let Some(asked) = asked {
             self.clear_offered_options();
             self.record_unanswered(input, started.elapsed());
-            if input.delegation_only.is_some() { return Ok(asked.question); }
+            if input.delegation_only.is_some() { return NativeOutcome::Done(Ok(asked.question)); }
             // What the model called after the question, and what the turn left, wait behind it instead of being dropped
             // (the research card keeps nothing behind it, as in the envelope loop).
             if !asked.intent {
                 let plan = std::mem::take(&mut host.guards.lock().unwrap_or_else(|e| e.into_inner()).plan);
-                let remaining = plan.after_ask(&asked.call, &asked.later);
-                self.keep_backlog(backlog::Backlog::after_ask(input.user, input.profile, &asked.call, &asked.later, &[], &remaining)
-                    .map(|b| b.with_original(original).from_native_turn()));
+                let remaining = plan.after_ask_steps(&asked.call, &asked.later);
+                let unrun = std::mem::take(&mut *host.unrun.lock().unwrap_or_else(|e| e.into_inner()));
+                let is_pair_gate = matches!(input.gate, backlog::OwnedToolGate::PairRecover(_) | backlog::OwnedToolGate::PairNoMoreLaunches);
+                self.keep_backlog(if missing_agent.is_some() {
+                    None
+                } else {
+                    backlog::Backlog::after_ask_steps(input.user, input.profile, &asked.call, &asked.later, &unrun, &remaining, true).map(|b| {
+                        let b = b.with_original(original).from_native_turn();
+                        if is_pair_gate { b.without_more_launches() } else { b }
+                    })
+                });
             }
-            return Ok(self.finish_turn(&asked.question, input.save_transcript));
+            let shown = self.finish_turn(&asked.question, input.save_transcript);
+            let combined = if committed.is_empty() { shown } else { format!("{}\n\n{shown}", committed.join("\n\n")) };
+            return NativeOutcome::Done(Ok(combined));
         }
         let ran_out = timed_out.load(Ordering::SeqCst) || matches!(&result, Err(e) if e.code == "timeout");
         // The envelope counts the step that asked, timed out or failed; so does a native turn that called something and did not answer.
         if host.calls.load(Ordering::SeqCst) > 0 && !stopped_by_user && matches!(&result, Err(e) if ran_out || e.code != "cancelled") { self.record_unanswered(input, started.elapsed()); }
         match result {
-            _ if stopped_by_user => Ok(finish(&self.stopped(&sources, false, false, "Me detuve.", "cancelado"))),
+            _ if stopped_by_user => NativeOutcome::Done(Ok(finish(&self.stopped(&sources, false, false, "Me detuve.", "cancelado")))),
             // The model answered but its host never listed the tools (CLI without MCP, failed bridge startup, or invalid token):
             // fail clearly instead of silently falling back to the JSON envelope.
             Ok(_) if !ran_out && !host.listed.load(Ordering::SeqCst) && host.calls.load(Ordering::SeqCst) == 0 => {
                 *input.sources.lock().unwrap_or_else(|e| e.into_inner()) = sources;
-                Err(unavailable(format!("El turno nativo de {} terminó sin conectar con el puente MCP de AETHER (no recibió las herramientas). Comprueba que la CLI soporte MCP y pueda lanzar aether-tui, o cambia de motor con /provider.", engine_label(input.engine))))
+                NativeOutcome::Done(Err(unavailable(format!("El turno nativo de {} terminó sin conectar con el puente MCP de AETHER (no recibió las herramientas). Comprueba que la CLI soporte MCP y pueda lanzar aether-tui, o cambia de motor con /provider.", engine_label(input.engine)))))
             }
             Ok(answer) => {
                 self.record_native_run(input, &answer, started.elapsed());
-                if input.delegation_only.is_some() { return Ok(String::new()); }
+                if input.delegation_only.is_some() { return NativeOutcome::Done(Ok(String::new())); }
+                // One-shot continuation when tools ran without confirmation (e.g. hide_agent / auto_create / reads)
+                // and unattended steps remain from the user's request or propose_tasks.
+                let remaining = std::mem::take(&mut host.guards.lock().unwrap_or_else(|e| e.into_inner()).plan);
+                if allow_nudge && !input.continuing && !ran_out && !self.plan.load(Ordering::SeqCst)
+                    && host.calls.load(Ordering::SeqCst) > 0 && options.is_empty()
+                    && !answer.text.contains('?') && !remaining.is_empty()
+                    && (remaining.has_unattended_action_or_read() || !backlog::is_substantive_pre_ask_answer(&answer.text))
+                {
+                    let mut tool_results = std::mem::take(&mut *host.tool_log.lock().unwrap_or_else(|e| e.into_inner()));
+                    if !answer.text.trim().is_empty() {
+                        tool_results.push(format!("[AETHER] Partial note before remaining steps: {}\n", super::clean(&answer.text, 300)));
+                    }
+                    self.publish_tasks(remaining.labels());
+                    return NativeOutcome::Continue {
+                        tool_results,
+                        remaining: remaining.into_steps(),
+                        sources,
+                        committed,
+                    };
+                }
                 use super::portable::Route;
                 let mode = match binding {
                     None => Route::Native,
@@ -621,7 +772,20 @@ impl Aether {
                     },
                 };
                 self.thread.portable.answered(input.engine, &answer.model, answer.usage.as_ref(), mode);
-                let said = if answer.text.trim().is_empty() { "No tengo nada que decir sobre eso.".to_owned() } else { answer.text };
+                self.emit_console_block(|| super::ConsoleMessage::ResponseOrigin {
+                    model: answer.model.clone(),
+                    effort: input.effort.filter(|_| input.model == Some(answer.model.as_str())).map(str::to_owned),
+                    continuity: match mode {
+                        Route::CursorMatched => "cursor coincidente",
+                        Route::ResumeRequested => "reanudación sin confirmar",
+                        Route::New => "sesión nueva",
+                        _ => "contexto local por turno",
+                    },
+                });
+                let mut said = if answer.text.trim().is_empty() { "No tengo nada que decir sobre eso.".to_owned() } else { answer.text };
+                if let Some(agent) = missing_agent {
+                    said = format!("{said}\n\n{}", agent.note());
+                }
                 let text = protocol::final_answer(&sources.finish(&said, false, false));
                 self.publish_tasks(Vec::new());
                 self.state("hablando");
@@ -638,22 +802,23 @@ impl Aether {
                 }
                 // What the user could write next, after the answer and its options: it only fills the user's input.
                 if !suggestions.is_empty() { self.emit(AetherEvent::Suggestions { suggestions }); }
-                Ok(text)
+                let combined = if committed.is_empty() { text } else { format!("{}\n\n{text}", committed.join("\n\n")) };
+                NativeOutcome::Done(Ok(combined))
             }
-            Err(_) if ran_out && !sources.is_empty() => Ok(finish(&self.stopped(&sources, false, false, "Me quedé sin tiempo antes de concluir.", "tiempo agotado"))),
-            Err(e) if e.code == "max_turns" && !sources.is_empty() => Ok(finish(&self.stopped(&sources, false, false, "Llegué al límite de pasos antes de concluir.", "límite de pasos"))),
-            Err(e) if e.code == "cancelled" && !ran_out => Ok(finish(&self.stopped(&sources, false, false, "Me detuve.", "cancelado"))),
+            Err(_) if ran_out && !sources.is_empty() => NativeOutcome::Done(Ok(finish(&self.stopped(&sources, false, false, "Me quedé sin tiempo antes de concluir.", "tiempo agotado")))),
+            Err(e) if e.code == "max_turns" && !sources.is_empty() => NativeOutcome::Done(Ok(finish(&self.stopped(&sources, false, false, "Llegué al límite de pasos antes de concluir.", "límite de pasos")))),
+            Err(e) if e.code == "cancelled" && !ran_out => NativeOutcome::Done(Ok(finish(&self.stopped(&sources, false, false, "Me detuve.", "cancelado")))),
             // The provider failed before the model made any call: fail clearly and actionably instead of silently falling back
             // to the JSON envelope. (A timeout, the turn limit and a stop are answers, above.)
             Err(e) if !ran_out && host.calls.load(Ordering::SeqCst) == 0 && !matches!(e.code, "cancelled" | "timeout" | "max_turns") => {
                 *input.sources.lock().unwrap_or_else(|e| e.into_inner()) = sources;
-                Err(unavailable(format!("El turno nativo de {} falló antes de llamar a las herramientas de AETHER: {}. Revisa la configuración o versión de esa CLI/API, o cambia de motor con /provider.", engine_label(input.engine), e.message)))
+                NativeOutcome::Done(Err(unavailable(format!("El turno nativo de {} falló antes de llamar a las herramientas de AETHER: {}. Revisa la configuración o versión de esa CLI/API, o cambia de motor con /provider.", engine_label(input.engine), e.message))))
             }
             Err(e) => {
                 // Never just an apology: say why in plain words and what is visible right now.
                 let why = if ran_out { "se agotó el tiempo sin que el modelo concluyera".to_owned() } else { e.message };
                 let msg = super::fallback_say(&why, &self.assistant.events(), crate::collector::now_ms());
-                Ok(finish(&sources.finish(&msg, false, false)))
+                NativeOutcome::Done(Ok(finish(&sources.finish(&msg, false, false))))
             }
         }
     }
@@ -705,11 +870,19 @@ pub(super) struct NativeTurn<'a> {
     pub sources: &'a mut response::Sources,
     /// The turn's guest list: the ids of known sessions the user's own words may carry (`known_sessions`).
     pub guests: &'a super::known_sessions::Guests<'a>,
+    /// Whether this turn is continuing after a resolved confirmation/action.
+    pub continuing: bool,
+    /// Remaining steps for this turn or continuation.
+    pub remaining_steps: &'a [backlog::PlanStep],
+    /// Tool gate for continuations (`Normal`, `ReadOnlyOnly`, `Pair`).
+    pub gate: backlog::ToolGate<'a>,
+    /// Turn cap (`MAX_STEPS` or `CONTINUE_STEPS`).
+    pub max_steps: usize,
 }
 
 impl Aether {
     /// Whether this resolved engine supports native tools over the MCP bridge.
-    /// Always covers every supported engine (`claude`, `openai`, `agy`, `anthropic-api`, `openai-api`, `deepseek`, `local`).
+    /// Always covers every supported engine (`claude`, `openai`, `agy`, `anthropic-api`, `openai-api`, `deepseek`, `local`, compat).
     fn native_covers(&self, engine: &str) -> bool {
         #[cfg(test)]
         if self.force_envelope.load(Ordering::SeqCst) { return false; }
@@ -717,17 +890,24 @@ impl Aether {
     }
 
     /// Whether the turn is answered natively: the resolved engine has native tools and nothing makes this a turn the envelope
-    /// must keep. A failed-check continuation (`delegation_only`), a seeded follow-up (`continuing`), an explicit web-research
-    /// request (its confirmation card is opened by the envelope loop) and a question the prefetch already answers
-    /// (`synthesis_only`, one call) never are. `typed_research` is every typed message, not only research ones
-    /// (`say_scoped`), so only a request that names a public topic (`research::topic`) keeps the envelope.
-    pub(super) fn native_applies(&self, snapshot: &crate::assistant::engine::EngineSnapshot, delegation_only: Option<&Path>, continuing: bool, typed_research: Option<&str>, synthesis_only: bool) -> bool {
+    /// must keep. A failed-check continuation (`delegation_only`), a post-edit verification suffix (`append_unverified`),
+    /// an explicit web-research request (its confirmation card is opened by the envelope loop), and a question the prefetch
+    /// already answers (`synthesis_only`, one call) keep the envelope. Continuations after confirmations stay native on
+    /// native engines so every provider keeps its native tools and capabilities.
+    pub(super) fn native_applies(
+        &self,
+        snapshot: &crate::assistant::engine::EngineSnapshot,
+        delegation_only: Option<&Path>,
+        typed_research: Option<&str>,
+        synthesis_only: bool,
+        append_unverified: bool,
+    ) -> bool {
         let research = typed_research.is_some_and(|typed| super::research::topic(typed.trim().trim_matches(['¿', '?', '¡', '!']).trim()).is_some());
-        delegation_only.is_none() && !continuing && !research && !synthesis_only && self.engine().is_some() && self.native_covers(snapshot.effective_engine())
+        delegation_only.is_none() && !append_unverified && !research && !synthesis_only && self.engine().is_some() && self.native_covers(snapshot.effective_engine())
     }
 
     /// The runner of the engine this turn resolves to (`auto` included), when that engine has native tools: the Claude and
-    /// Codex CLIs, AGY (`agy acp`), and the `anthropic-api`, `openai-api`, `deepseek` and `local` APIs. An engine without a ready runner
+    /// Codex CLIs, AGY (`agy acp`), and the `anthropic-api`, `openai-api`, `deepseek`, `local` and compat APIs. An engine without a ready runner
     /// keeps the envelope. Model and effort are the ones the envelope would use for that engine.
     fn native_engine(&self, snapshot: &crate::assistant::engine::EngineSnapshot) -> Option<NativeEngine> {
         let id = snapshot.effective_engine();
@@ -775,52 +955,89 @@ impl Aether {
         let sections = [super::live_test_tools::prompt_for(t.user).to_owned(), self.pipeline_prompt(t.user).to_owned(), super::github_ci::prompt_for(t.user).to_owned(), self.mcp_prompt()];
         let catalogs = sections.concat();
         let prose: String = sections.iter().map(|s| native_tools::strip_catalog_lines(s)).collect();
-        let suffix = format!("{}{prose}{plan}{autonomy}{depth}", t.cut);
-        // The same message the first envelope step builds (history, world, prefetch results, the user's words), on copies:
-        // a turn that falls back to the envelope starts from what it was given.
-        let (mut results, mut omitted, mut shortened) = (t.results.to_vec(), t.omitted, t.shortened);
-        // Only the engine's own prefetch data line says «no functions»; it is swapped as an element, never inside a text.
-        for line in results.iter_mut().filter(|r| r.as_str() == super::PREFETCH_DATA_LINE) { *line = NATIVE_DATA_LINE.to_owned(); }
         let limit = t.engine.input_limit(None);
         let budget = context::Budget::for_model(limit, native.id, &native.model, catalogs.len());
-        let binding = if t.engine.is_direct_api() || !t.engine.images().is_empty() || self.thread.portable.attachment() { None }
-            else { self.chat_binding(native.id, &native.model, t.profile, t.session_id, t.terminals) };
-        let history = binding.as_ref().map_or(t.history, |chat| chat.history(t.history));
-        let (prompt, _, kept) = super::fit_prompt(t.world, history, t.user, &mut results, &mut omitted, &mut shortened, false, t.user_limit, budget, &suffix, t.digest, t.guests);
-        // AGY can start fresh before sending the prompt. Fit both versions locally;
-        // neither the provider nor replayed text edits the new prompt.
-        let replay = binding.as_ref().filter(|_| kept > 0).and_then(|chat| {
-            let memory = chat.after_replay(history)?;
-            let (short, _, _) = super::fit_prompt(t.world, memory, t.user, &mut results.clone(), &mut omitted,
-                &mut shortened, false, t.user_limit, budget, &suffix, t.digest, t.guests);
-            let short = short.strip_prefix(super::stable_prompt_prefix())?;
-            *chat.session.after_replay.lock().unwrap() = Some(short.to_owned());
-            Some(&chat.session)
-        });
-        if replay.is_none() { self.show_history_window(history, kept); }
-        // The rules travel as the system prompt (`native_tools::turn_rules`), so the stable prefix leaves the message.
-        let message = prompt.strip_prefix(super::stable_prompt_prefix())?;
-        let mut sources = std::mem::take(t.sources);
-        if results.len() == 1 && results[0].len() > context::results_budget(limit) { sources.clipped(); }
-        // The stable prefix as the envelope's Claude provider sends it: the marker, then the rules (fixed text only).
         let system = format!("{}\n{}", crate::assistant::INFERENCE_MARKER, native_tools::turn_rules());
         let research = t.research.filter(|_| !self.plan.load(Ordering::SeqCst));
-        // The attached images go to an engine that sees them; any other reads that it cannot (aether-documents-and-images S4).
         let attached = t.engine.images();
         let sees = crate::assistant::registry::get(native.id).is_some_and(|e| e.vision);
-        let (images, message) = if attached.is_empty() || sees { (attached, std::borrow::Cow::Borrowed(message)) }
-            else { (&[][..], std::borrow::Cow::Owned(super::images::with_unseen_note(message, attached.len()))) };
-        let input = NativeInput {
-            user: t.user, profile: t.profile, delegation_only: None, engine: native.id, model: Some(&native.model), effort: native.effort.as_deref(),
-            system: &system, prompt: &message, images, extra_catalogs: &catalogs,
-            save_transcript: !t.engine.is_direct_api() && !self.thread.portable.attachment(), meter: native.meter.clone(), research, sources: Mutex::new(sources),
-        };
-        let result = self.native_turn_with_origin(&input, native.runner.as_ref(), NATIVE_WALL_CLOCK, t.original, binding.as_ref());
-        if let Some(session) = replay {
-            let recovered = session.after_replay.lock().unwrap().is_none();
-            self.show_history_window(history, if recovered { 0 } else { kept });
+        let save_transcript = !t.engine.is_direct_api() && !self.thread.portable.attachment();
+
+        let mut results = t.results.to_vec();
+        for line in results.iter_mut().filter(|r| r.as_str() == super::PREFETCH_DATA_LINE) { *line = NATIVE_DATA_LINE.to_owned(); }
+        let (mut omitted, mut shortened) = (t.omitted, t.shortened);
+        let mut remaining_steps = t.remaining_steps.to_vec();
+        let mut continuing = t.continuing;
+        let mut gate = t.gate.to_owned();
+        let mut sources = std::mem::take(t.sources);
+        let mut prior_committed: Vec<String> = Vec::new();
+        let mut allow_nudge = !t.continuing;
+
+        for attempt in 0..2 {
+            let chain = if continuing && !remaining_steps.is_empty() {
+                let texts: Vec<String> = remaining_steps.iter().map(|s| s.text.clone()).collect();
+                backlog::steps_seed(&texts)
+            } else { String::new() };
+            let suffix = format!("{}{prose}{plan}{autonomy}{chain}{depth}", t.cut);
+            let binding = if t.engine.is_direct_api() || !t.engine.images().is_empty() || self.thread.portable.attachment() || attempt > 0 { None }
+                else { self.chat_binding(native.id, &native.model, t.profile, t.session_id, t.terminals) };
+            let history = binding.as_ref().map_or(std::borrow::Cow::Borrowed(t.history), |chat| chat.history_with_delta(t.history));
+            let history = history.as_ref();
+            let (prompt, _, kept) = super::fit_prompt(t.world, history, t.user, &mut results, &mut omitted, &mut shortened, false, t.user_limit, budget, &suffix, t.digest, t.guests);
+            let replay = binding.as_ref().filter(|_| kept > 0).and_then(|chat| {
+                let memory = chat.after_replay(history)?;
+                let (short, _, _) = super::fit_prompt(t.world, memory.as_ref(), t.user, &mut results.clone(), &mut omitted,
+                    &mut shortened, false, t.user_limit, budget, &suffix, t.digest, t.guests);
+                let short = short.strip_prefix(super::stable_prompt_prefix())?;
+                *chat.session.after_replay.lock().unwrap() = Some(short.to_owned());
+                Some(&chat.session)
+            });
+            if replay.is_none() { self.show_history_window(history, kept); }
+            let message = prompt.strip_prefix(super::stable_prompt_prefix())?;
+            if results.len() == 1 && results[0].len() > context::results_budget(limit) { sources.clipped(); }
+            let (images, message) = if attached.is_empty() || sees { (attached, std::borrow::Cow::Borrowed(message)) }
+                else { (&[][..], std::borrow::Cow::Owned(super::images::with_unseen_note(message, attached.len()))) };
+            let max_turns = if attempt > 0 { backlog::CONTINUE_STEPS as u32 } else { (t.max_steps as u32).clamp(1, NATIVE_MAX_TURNS) };
+            let input = NativeInput {
+                user: t.user, profile: t.profile, delegation_only: None, engine: native.id, model: Some(&native.model), effort: native.effort.as_deref(),
+                system: &system, prompt: &message, images, extra_catalogs: &catalogs,
+                save_transcript, meter: native.meter.clone(), research: if attempt == 0 { research } else { None },
+                sources: Mutex::new(sources),
+                remaining_steps: remaining_steps.clone(),
+                gate: gate.clone(),
+                continuing,
+                max_turns,
+            };
+            let outcome = self.native_turn_with_origin(&input, native.runner.as_ref(), NATIVE_WALL_CLOCK, t.original, binding.as_ref(), allow_nudge);
+            if let Some(session) = replay {
+                let recovered = session.after_replay.lock().unwrap().is_none();
+                self.show_history_window(history, if recovered { 0 } else { kept });
+            }
+            match outcome {
+                NativeOutcome::Done(result) => {
+                    return Some(result.map(|reply| {
+                        if prior_committed.is_empty() { reply }
+                        else if reply.is_empty() { prior_committed.join("\n\n") }
+                        else { format!("{}\n\n{reply}", prior_committed.join("\n\n")) }
+                    }));
+                }
+                NativeOutcome::Continue { tool_results, remaining, sources: carried, committed } => {
+                    prior_committed.extend(committed);
+                    sources = carried;
+                    results.extend(tool_results);
+                    results.push("[AETHER] You already ran the tool(s) above. Continue now and complete the remaining part(s) of the user's request without repeating what already ran.\n".to_owned());
+                    let read_or_reply_only = !remaining.is_empty()
+                        && remaining.iter().all(|s| matches!(s.kind, backlog::StepKind::Reply | backlog::StepKind::Read));
+                    if read_or_reply_only {
+                        gate = backlog::OwnedToolGate::ReadOnlyOnly;
+                    }
+                    remaining_steps = remaining;
+                    continuing = true;
+                    allow_nudge = false;
+                }
+            }
         }
-        Some(result)
+        None
     }
 
     /// One call of this turn in the books, like the envelope's steps: who answered, and (CLI engines) the entry in the usage

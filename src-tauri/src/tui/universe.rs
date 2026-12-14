@@ -35,7 +35,7 @@ use ratatui::style::{Color, Style};
 #[cfg(test)]
 mod tests;
 
-pub(super) const NIGHT: Color = Color::Rgb(12, 14, 32);
+pub(super) const NIGHT: Color = super::theme::CANVAS;
 /// Dim lavender, cyan and pink: stars never compete with the text.
 pub(super) const STAR_COLORS: [Color; 3] = [Color::Rgb(124, 106, 178), Color::Rgb(78, 138, 170), Color::Rgb(176, 104, 146)];
 /// The heart of a bright star.

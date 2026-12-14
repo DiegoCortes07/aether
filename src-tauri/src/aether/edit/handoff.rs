@@ -130,6 +130,19 @@ pub(crate) struct HandoffBrief {
 }
 
 impl HandoffBrief {
+    /// The exact redacted instructions used both in the handoff and on the approval card.
+    /// Build from typed fields, not Markdown delimiters supplied by the model.
+    pub(in crate::aether) fn instruction_text(&self) -> String {
+        let mut out = String::new();
+        for (name, text) in [
+            ("objective", &self.objective), ("context", &self.context), ("constraints", &self.constraints),
+            ("format", &self.format), ("plan", &self.plan), ("acceptance", &self.acceptance),
+        ] {
+            section(&mut out, name, text, usize::MAX);
+        }
+        out
+    }
+
     /// The brief of a `dispatch_mission` call, read from the shapes models really send. 2026-11-23: five calls in a row
     /// were refused with one same sentence that named no cause, so the model changed the shape blindly and gave up.
     ///

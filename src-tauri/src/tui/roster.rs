@@ -320,7 +320,15 @@ struct Project<'a> {
 fn session(line: &TreeLine) -> Option<(&RadarRow, bool)> {
     match line {
         TreeLine::Session { row, last } => Some((row, *last)),
-        TreeLine::Header { .. } => None,
+        TreeLine::Header { .. } | TreeLine::Section { .. } => None,
+    }
+}
+
+fn heading(line: &TreeLine) -> Option<(&str, bool, usize)> {
+    match line {
+        TreeLine::Header { name, collapsed, sessions, .. } => Some((name, *collapsed, *sessions)),
+        TreeLine::Section { kind, collapsed, sessions, .. } => Some((kind.label(), *collapsed, *sessions)),
+        TreeLine::Session { .. } => None,
     }
 }
 
@@ -477,6 +485,84 @@ fn kid_row(kid: &RadarRow, last: bool, columns: Columns, width: usize, selected:
     joined(spans, right, width, selected)
 }
 
+/// A terminal going quiet is not a successful completion. The mission's
+/// completion flag and the observer's session state have different meanings.
+pub(super) fn rail_state(row: &RadarRow) -> (&'static str, Color) {
+    if row.done { return ("✓", theme::EMERALD); }
+    match row.state {
+        "working" | "running-tool" => ("●", theme::CYAN),
+        "waiting-permission" | "waiting-answer" => ("◆", theme::AMBER),
+        "error" => ("×", theme::RUBY),
+        "idle" | "interrupted" | "host-alive" | "host-exited" | "ended" => ("○", theme::MUTED),
+        _ => ("◌", theme::MUTED),
+    }
+}
+
+/// Three-line rail card: identity/model, the stable observed mission title, then readable state and age.
+fn rail_card(family: &Family, width: usize, reserved: usize, selected: bool) -> [Vec<Span<'static>>; 3] {
+    let row = family.row;
+    let who = theme::identity_of(&row.agent, row.source.as_deref());
+    let brand = Style::new().fg(if is_active(row.state) { who.color } else { theme::MUTED });
+    let title_style = if is_active(row.state) { brand.add_modifier(Modifier::BOLD) } else { quiet(selected) };
+    let cursor = if selected { Span::styled(CURSOR, Style::new().fg(who.color).add_modifier(Modifier::BOLD)) } else { gutter(false) };
+    let (symbol, colour) = rail_state(row);
+    let state = Span::styled(symbol, Style::new().fg(colour).add_modifier(Modifier::BOLD));
+    let mut top = vec![cursor, state, Span::raw(" "), Span::styled(who.icon, brand)];
+    // Keep a readable program label and one gap even when the full model
+    // identifier is longer than the rail. Never discard the child markers.
+    let available = width.saturating_sub(cells(&top) + 1 + END + reserved);
+    let label = family.label_in(available);
+    top.push(Span::styled(format!(" {label}"), title_style));
+    let room = available.saturating_sub(wide(&label) + 1);
+    if !family.model.is_empty() && room >= 3 {
+        top.push(Span::styled(format!(" {}", cut(&family.model, room)), quiet(selected)));
+    }
+    let top = cut_spans(top, width);
+
+    let title = row.nick.as_deref().map(|nick| clean(nick, MAX_FIELD)).unwrap_or_else(|| "tarea no observada".into());
+    let label = if row.nick.is_some() { Style::new().fg(theme::TEXT).add_modifier(Modifier::BOLD) } else { quiet(selected) };
+    let second = pane(vec![blank(4), Span::styled("· ", quiet(selected)), Span::styled(cut(&title, width.saturating_sub(6 + END)), label)], selected, width);
+
+    let mut status = vec![blank(4), Span::styled(symbol, Style::new().fg(colour)), Span::raw(" ")];
+    let mut activity = if row.done { "finalizada" } else { word(row.state) }.to_owned();
+    let room = width.saturating_sub(cells(&status) + END);
+    if let Some(tool) = row.tool.as_deref().filter(|_| !row.done && is_active(row.state)) {
+        let extra = wide(" · ");
+        if wide(&activity) + extra < room {
+            activity.push_str(&format!(" · {}", cut(tool, room - wide(&activity) - extra)));
+        }
+    }
+    if !family.age.is_empty() {
+        for gap in [" · ", " "] {
+            if wide(&activity) + wide(gap) + wide(&family.age) <= room {
+                activity.push_str(&format!("{gap}{}", family.age));
+                break;
+            }
+        }
+    }
+    status.push(Span::styled(cut(&activity, room), quiet(selected)));
+    let third = pane(status, selected, width);
+    [top, second, third]
+}
+
+fn cut_spans(spans: Vec<Span<'static>>, width: usize) -> Vec<Span<'static>> {
+    let mut out = Vec::new();
+    let mut remaining = width;
+    for span in spans {
+        if remaining == 0 { break; }
+        let content = span.content.as_ref();
+        if span.width() <= remaining {
+            remaining -= span.width();
+            out.push(span);
+        } else {
+            let clipped = cut(content, remaining);
+            remaining = remaining.saturating_sub(wide(&clipped));
+            out.push(Span::styled(clipped, span.style));
+        }
+    }
+    out
+}
+
 /// One project, before it is placed: its rows, the tree line each one carries, whether its dot turns, and the rows
 /// the selection takes.
 struct Block {
@@ -492,9 +578,11 @@ fn block(group: &Project, columns: Columns, width: usize, selected: Option<usize
         }
         out.rows.push((spans, line, turning));
     };
-    if let Some((at, TreeLine::Header { name, collapsed, sessions, .. })) = group.header {
+    if let Some((at, line)) = group.header {
+        if let Some((name, collapsed, sessions)) = heading(line) {
         let picked = selected == Some(at);
-        push(banded(project(name, collapsed.then_some(*sessions), group.inside, picked), picked), at, false, &mut out);
+        push(banded(project(name, collapsed.then_some(sessions), group.inside, picked), picked), at, false, &mut out);
+        }
     }
     for family in &group.families {
         push(session_row(family, columns, width, selected == Some(family.at)), family.at, turns(family.row), &mut out);
@@ -520,6 +608,7 @@ pub(super) fn moons(tree: &[TreeLine], selected: Option<usize>, travel: &Travel)
     projects(tree, selected)
         .iter()
         .flat_map(|project| project.families.iter())
+        .filter(|family| !family.row.done)
         .map(|family| Moon {
             doing: doing(family.row),
             colour: theme::identity_of(&family.row.agent, family.row.source.as_deref()).color,
@@ -545,6 +634,7 @@ pub(super) fn travellers(tree: &[TreeLine]) -> Vec<(String, bool)> {
     projects(tree, None)
         .iter()
         .flat_map(|project| project.families.iter())
+        .filter(|family| !family.row.done)
         .map(|family| (family.row.id.clone(), doing(family.row) == Doing::Working))
         .collect()
 }
@@ -569,10 +659,7 @@ pub(super) fn roster(tree: &[TreeLine], selected: Option<usize>, width: usize) -
     // As many lists side by side as show every column whole, never more than there are projects. How many, and which
     // projects each one takes, is decided with nothing selected: moving the selection opens and closes sessions, and
     // a project must not change lists because of it.
-    let headings = tree.iter().filter_map(|line| match line {
-        TreeLine::Header { name, collapsed, sessions, .. } => Some(cells(&project(name, collapsed.then_some(*sessions), false, false)) + END),
-        TreeLine::Session { .. } => None,
-    });
+    let headings = tree.iter().filter_map(|line| heading(line).map(|(name, collapsed, sessions)| cells(&project(name, collapsed.then_some(sessions), false, false)) + END));
     let whole = headings.chain([Columns::natural(&self::projects(tree, None)).total()]).max().unwrap_or(0);
     let lists = ((room + GAP_X) / (whole + GAP_X)).clamp(1, projects.len());
     let list_width = (room.saturating_sub(GAP_X * (lists - 1))) / lists;
@@ -675,6 +762,11 @@ fn pane(spans: Vec<Span<'static>>, selected: bool, width: usize) -> Vec<Span<'st
     if !selected {
         return spans;
     }
+    let mut spans = spans;
+    let used = cells(&spans);
+    if used < width {
+        spans.push(blank(width - used));
+    }
     let last = width.saturating_sub(1).max(1) as f32;
     let mut out = Vec::new();
     let mut x = 0;
@@ -700,13 +792,16 @@ pub(super) fn rail(tree: &[TreeLine], selected: Option<usize>, width: usize) -> 
     let mut y = 0;
     for group in projects(tree, selected) {
         let mut rows: Vec<(Vec<Span<'static>>, usize, bool)> = Vec::new();
-        if let Some((at, TreeLine::Header { name, collapsed, sessions, .. })) = group.header {
+        if let Some((at, line)) = group.header {
+            if let Some((name, collapsed, sessions)) = heading(line) {
             let picked = selected == Some(at);
             let style = Style::new().fg(if group.inside || picked { theme::NEUTRAL } else { theme::MUTED });
-            let mut spans = vec![gutter(picked), Span::styled(cut(name, width.saturating_sub(2)), style)];
-            if *collapsed {
-                spans.push(Span::styled(format!(" · {sessions}"), quiet(picked)));
-            }
+            let disclosure = if collapsed { "▸ " } else { "▾ " };
+            let suffix = if collapsed { format!(" · {sessions}") } else { String::new() };
+            let mark = Span::styled(disclosure, if picked { Style::new().fg(theme::CYAN) } else { style });
+            let mut spans = if picked { vec![gutter(true), mark] } else { vec![mark] };
+            spans.push(Span::styled(cut(name, width.saturating_sub(cells(&spans) + wide(&suffix))), style));
+            if collapsed { spans.push(Span::styled(suffix, quiet(picked))); }
             // The hairline after the name: a cell of air, at least two of line, and the row's free last cell.
             let line = width.saturating_sub(cells(&spans) + 1 + END);
             if line >= 2 {
@@ -715,58 +810,43 @@ pub(super) fn rail(tree: &[TreeLine], selected: Option<usize>, width: usize) -> 
                 spans.push(blank(END));
             }
             rows.push((pane(spans, picked, width), at, false));
+            }
         }
         for family in &group.families {
             let row = family.row;
             let picked = selected == Some(family.at);
-            let who = theme::identity_of(&row.agent, row.source.as_deref());
-            let active = is_active(row.state);
-            let brand = Style::new().fg(if active { who.color } else { theme::MUTED });
-            let name = if active { Style::new().fg(who.color).add_modifier(Modifier::BOLD) } else { quiet(picked) };
             let dots: Vec<Span<'static>> = if family.open { Vec::new() } else { family.kids.iter().map(|(_, kid, _)| dot(kid)).collect() };
             let mut marks = Vec::new();
-            if row.done {
-                marks.extend([Span::raw(" "), done()]);
-            }
             if row.unread {
                 marks.extend([Span::raw(" "), unread()]);
             }
-            // At the right, the chip and then the dots, a cell free after them and at least one between them and the name:
-            // when the row is short of room the nickname gives way first, then the dots, never the chip.
-            let chip = family.chip();
-            let chip_cells = if chip.is_some() { 2 } else { 0 };
-            let dots_room = width.saturating_sub(LEFT + 2 + 4 + cells(&marks) + chip_cells).min(dots.len());
-            let mut right: Vec<Span<'static>> = Vec::new();
-            if let Some(glyph) = chip {
-                right.push(chip_span(glyph, row.state, picked));
-            }
-            if chip.is_some() && dots_room > 0 {
-                right.push(Span::raw(" "));
-            }
-            right.extend(dots.into_iter().take(dots_room));
-            let room = width.saturating_sub(LEFT + 2 + cells(&marks) + cells(&right) + usize::from(!right.is_empty()) + END);
-            let mut left = vec![rail_gutter(picked, who.color), glyph(row.state, picked), Span::raw(" "), Span::styled(who.icon, brand), Span::styled(format!(" {}", family.label_in(room)), name)];
-            left.extend(marks);
-            right.push(blank(END));
-            // One cell between the name and what is at the right is enough here: the nickname already gave way for it.
-            left.push(blank(width.saturating_sub(cells(&left) + cells(&right)).max(usize::from(cells(&right) > END))));
-            left.extend(right);
-            rows.push((pane(left, picked, width), family.at, turns(row)));
+            let reserved = cells(&marks) + dots.len() + usize::from(!dots.is_empty());
+            let [top, title, status] = rail_card(family, width, reserved, picked);
+            let mut top = top;
+            let dots_room = width.saturating_sub(cells(&top) + cells(&marks) + END).min(dots.len());
+            top.extend(marks);
+            if dots_room > 0 { top.push(Span::raw(" ")); }
+            top.extend(dots.into_iter().take(dots_room));
+            rows.push((pane(top, picked, width), family.at, turns(row)));
+            rows.push((title, family.at, false));
+            rows.push((status, family.at, false));
             if family.open {
                 for (at, kid, last) in &family.kids {
                     let picked = selected == Some(*at);
                     let branch = alert_colour(kid.state).map_or(quiet(picked), |colour| Style::new().fg(colour));
                     let text = if kid.state == "idle" && !picked { quiet(picked) } else { Style::new().fg(if picked { theme::TEXT } else { theme::NEUTRAL }) };
                     let indent = 2 * kid.depth;
-                    let room = width.saturating_sub(2 + indent + 2 + 2 + END);
-                    let left = vec![gutter(picked), blank(indent), Span::styled(if *last { "└ " } else { "├ " }, branch), Span::styled(cut(kid.role.as_deref().unwrap_or(NO_ROLE), room), text)];
+                    let room = width.saturating_sub(2 + indent + 2 + GAP + 1 + END);
+                    let label = format!("{} · {}", kid.role.as_deref().unwrap_or(NO_ROLE), kid.word);
+                    let left = vec![gutter(picked), blank(indent), Span::styled(if *last { "└ " } else { "├ " }, branch), Span::styled(cut(&label, room), text)];
                     rows.push((pane(joined(left, vec![dot(kid), blank(END)], width, false), picked, width), *at, false));
                 }
             }
         }
         for (row, (spans, line, turning)) in rows.into_iter().enumerate() {
-            if selected == Some(line) {
-                out.selected = Some(y + row..y + row + 1);
+            if selected == Some(line) && out.selected.is_none() {
+                let end = if session(&tree[line]).is_some_and(|(row, _)| row.depth == 0) { row + 3 } else { row + 1 };
+                out.selected = Some(y + row..y + end);
             }
             out.marks.push(Mark { x: 0, y: y + row, spans, line: Some(line), turning });
         }
