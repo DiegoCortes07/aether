@@ -425,6 +425,30 @@ fn conversation() -> Panel {
     panel.answered_by("deepseek-v4-flash", Some("high"), &[2_300, 1_250, 8_400]).with_memory_state("available")
 }
 
+/// An agent being launched: the card of the mission with its brief and, once `launched`, what AETHER says it did.
+fn launch(launched: bool, open: bool) -> Panel {
+    use crate::aether::ConfirmPart;
+    let (tx, rx) = channel();
+    let mut panel = Panel::new(Arc::new(Sample), rx).seeded(&[AetherTurn { id: 0, ts: NOW, role: "user".into(), text: "lanza un agente que refine el chat".into() }]);
+    tx.send(AetherEvent::Confirm {
+        title: "aether_dispatch_mission".into(), what: "lanzar".into(), danger: Vec::new(), question: String::new(), expires_at: NOW + 60_000,
+        parts: vec![
+            ConfirmPart::action("Crear un worktree aislado y lanzar Claude Code con modelo claude-opus-5-5, esfuerzo xhigh (Claude Code: lo elegiste tú)\nCarpeta: C:\\work\\Aether-worktrees\\refinar-el-chat\nRama: aether/refinar-el-chat-7fbebc, desde el commit 1a8fd71 de C:\\work\\Aether\nLos cambios sin commitear de tu árbol no entran"),
+            ConfirmPart::data("Para qué (Claude Code)", "Implementar la propuesta de refinamiento visual del chat de Aether en la terminal, con mejor jerarquía de lectura y una identidad espacial propia."),
+            ConfirmPart::prompt("Tarea para Claude Code", "Lee primero el handoff: C:\\work\\handoffs\\7fbebc.md"),
+            ConfirmPart::data("Otros agentes que mencionará el encargo", "rediseno-chat-y-columnas: El encargo existente abarca la composición de tres columnas y el cuadro de escritura de la misma TUI."),
+            ConfirmPart::document("Instrucciones de la misión", "## objective\n\nImplementar la propuesta de refinamiento visual del chat de Aether en la terminal, con mejor jerarquía de lectura y una identidad espacial propia.\n\n## context\n\nLa propuesta busca una estética sobria y editorial, con la claridad de Claude Code y Linear. Referencias de diseño, abiertas a criterio visual: ancho de lectura cómodo y márgenes generosos, más separación entre intervenciones, menos bordes, metadatos discretos, mensajes del usuario diferenciados y respuestas abiertas con firma, modelo secundario y animación sutil al trabajar. La experiencia propuesta incluye acciones contextuales al seleccionar un mensaje, actividad técnica legible durante la respuesta, cuadro de escritura cuidado con modelo y esfuerzo, y una vista de concentración con solo la conversación centrada.\n\n## constraints\n\nNo cambies los atajos existentes.\nCoordina con rediseno-chat-y-columnas.\n\n## acceptance\n\nLas respuestas largas se leen sin esfuerzo a 140 y a 255 columnas."),
+        ],
+    }).unwrap();
+    if launched {
+        tx.send(AetherEvent::Say { is_final: true, text: format!("Hecho. Creé el worktree «refinar-el-chat» y lancé Claude Code con modelo claude-opus-5-5, esfuerzo xhigh.\n\n- **Carpeta:** `C:\\work\\Aether-worktrees\\refinar-el-chat`\n- **Rama:** `aether/refinar-el-chat-7fbebc`; tu árbol y tus terminales no se tocan.\n- **Por comprobar:** que la sesión responda y en qué modelo corre de verdad. La tarea queda pendiente hasta entonces; te aviso.\n- **Aviso:** {}", crate::assistant::actions::launch::WITHOUT_SHARED_CARGO) }).unwrap();
+    }
+    panel.poll();
+    std::mem::forget(tx);
+    if open { assert!(panel.fold_user(None)); }
+    panel.with_memory_state("available")
+}
+
 fn rail_frame(w: u16, h: u16, state: &State, quiet: bool, panel: &Panel) -> Buffer {
     let window = |label: &str, mins: u64, used: f64, resets: u64| UsageWindow { label: label.into(), used_percent: used, window_mins: Some(mins), resets_at: Some(NOW + resets) };
     let mut plans = usage();
@@ -468,10 +492,11 @@ fn write_the_frames() {
     std::fs::create_dir_all(&dir).unwrap();
     for (w, h) in sizes {
         let (short, long, mut opened) = (greeting(), conversation(), conversation());
+        let (asked, read, launched) = (launch(false, false), launch(false, true), launch(true, false));
         // The sources of an answer in view, opened as Alt+O opens them: a frame first, so the panel knows its rows.
         rail(|| { rail_frame(w, h, &typing, false, &opened); String::new() });
         opened.detail_key(false);
-        for (name, state, quiet, panel) in [("sin-agentes", &typing, true, &short), ("escribiendo", &typing, false, &short), ("navegando", &State::default(), false, &short), ("conversacion", &typing, false, &long), ("fuentes-abiertas", &typing, false, &opened)] {
+        for (name, state, quiet, panel) in [("sin-agentes", &typing, true, &short), ("escribiendo", &typing, false, &short), ("navegando", &State::default(), false, &short), ("conversacion", &typing, false, &long), ("fuentes-abiertas", &typing, false, &opened), ("lanzar", &typing, false, &asked), ("lanzar-abierto", &typing, false, &read), ("lanzado", &typing, false, &launched)] {
             let frame = rail(|| ansi(&rail_frame(w, h, state, quiet, panel)));
             std::fs::write(dir.join(format!("{name}-{w}x{h}.ans")), frame).unwrap();
         }

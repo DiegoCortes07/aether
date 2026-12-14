@@ -217,6 +217,9 @@ pub enum PartKind {
     Data,
     /// What follows from a yes, one per line (`consequences`).
     Consequence,
+    /// A long text the agent will read (the brief of a mission, the user's request): whole here, and the one kind of
+    /// block a screen may fold behind a row that opens it.
+    Document,
 }
 
 /// One block of a confirmation card (`AetherEvent::Confirm`).
@@ -234,6 +237,7 @@ impl ConfirmPart {
     pub(crate) fn action(text: impl Into<String>) -> Self { ConfirmPart { kind: PartKind::Action, label: String::new(), text: text.into() } }
     pub(crate) fn prompt(label: impl Into<String>, text: impl Into<String>) -> Self { ConfirmPart { kind: PartKind::Prompt, label: label.into(), text: text.into() } }
     pub(crate) fn data(label: impl Into<String>, text: impl Into<String>) -> Self { ConfirmPart { kind: PartKind::Data, label: label.into(), text: text.into() } }
+    pub(crate) fn document(label: impl Into<String>, text: impl Into<String>) -> Self { ConfirmPart { kind: PartKind::Document, label: label.into(), text: text.into() } }
 }
 
 pub type EventSink = Arc<dyn Fn(&AetherEvent) + Send + Sync>;
@@ -1748,9 +1752,9 @@ fn op_parts(op: &Op) -> Vec<ConfirmPart> {
             // Which other agents the handoff will mention, and why: the user approves that with the launch.
             if let Some(related) = m.related_note() { parts.push(ConfirmPart::data("Otros agentes que mencionará el encargo", related)); }
             parts.insert(1.min(parts.len()), ConfirmPart::data(format!("Para qué ({})", clean(&m.mission.label, 40)), clean(m.mission.purpose(), FIRST_TASK_CHARS)));
-            parts.push(ConfirmPart::data("Instrucciones de la misión", m.instructions.clone()));
-            if let Some(original) = &m.original { parts.push(ConfirmPart::data("Petición original del usuario", original.clone())); }
-            if let Some(document) = m.history_preview() { parts.push(ConfirmPart::data("Encargo con historial", document)); }
+            parts.push(ConfirmPart::document("Instrucciones de la misión", m.instructions.clone()));
+            if let Some(original) = &m.original { parts.push(ConfirmPart::document("Petición original del usuario", original.clone())); }
+            if let Some(document) = m.history_preview() { parts.push(ConfirmPart::document("Encargo con historial", document)); }
             parts
         }
         Op::MergeMission(m) => m.parts(),
@@ -2857,7 +2861,8 @@ impl Aether {
                         msg
                     } else {
                         let text = format!("Hecho. {msg}");
-                        if let Op::Dispatch(m) = &op {
+                        let launched = match &op { Op::Dispatch(m) => Some(&**m), Op::Delegate(m) => Some(&m.mission), _ => None };
+                        if let Some(m) = launched {
                             // Only the ordinary, task-bearing success is already covered by the card.
                             if !m.task.is_empty() && !m.plan.is_folder() && !msg.contains(crate::assistant::actions::launch::WITHOUT_SHARED_CARGO) {
                                 self.emit_console_block(|| ConsoleMessage::LaunchEcho { id: m.id.clone(), text: text.clone() });

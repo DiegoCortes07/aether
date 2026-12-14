@@ -557,6 +557,7 @@ fn a_delegation_launch_choice_ranks_its_agent_tabs_by_the_delegated_task_not_by_
     for field in ["SYNTHETIC_CONTEXT", "No edites", "Lista", "Leer el diff", "Hallazgos con evidencia"] {
         assert!(instructions.text.contains(field), "missing {field}");
     }
+    assert_eq!(instructions.kind, crate::aether::PartKind::Document, "the one kind of block the card may fold");
     assert!(!instructions.text.contains("## partial_diff") && !instructions.text.contains("## files_read"));
     let _ = std::fs::remove_dir_all(&root);
 }

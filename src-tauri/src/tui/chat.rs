@@ -107,6 +107,7 @@ use std::hash::{Hash, Hasher};
 
 mod panel;
 mod details;
+mod brief;
 pub(super) mod code_view;
 mod speakers;
 mod merge;
@@ -198,6 +199,9 @@ const ACTIVITY_KEY: &str = "Ctrl+O";
 const ACTIVITY_TOPICS: usize = 3;
 /// What an open dangerous card says above its selector, before its phrase: its first button sends it, or it is typed.
 const CARD_PHRASE: &str = "pulsa 1 para autorizar, o escribe";
+/// The engine's name for the question that launches an agent on a mission, and what its card is called.
+const LAUNCH_KIND: &str = "aether_dispatch_mission";
+const LAUNCH_TITLE: &str = "Lanzar un agente";
 /// What a question says of itself while it waits: its live row, and a turn that stopped at it.
 const WAITING: &str = "Esperando tu respuesta";
 /// What an expired card says instead of how to answer it.
@@ -1084,9 +1088,9 @@ impl Log {
         true
     }
 
-    /// Toggle a long user message using its position in the currently shown log.
+    /// Toggle a long user message, or the documents of a card, using its position in the currently shown log.
     pub(super) fn toggle_user_fold(&mut self, index: usize) -> bool {
-        if !matches!(self.entries.get(index), Some(Entry::User(_))) { return false; }
+        if !matches!(self.entries.get(index), Some(Entry::User(_) | Entry::Confirm { .. })) { return false; }
         if !self.details.user_expanded.insert(index) { self.details.user_expanded.remove(&index); }
         self.laid.borrow_mut().slots.clear();
         self.laid.borrow_mut().kept = 0;
@@ -1920,7 +1924,7 @@ fn card_title(title: &str) -> &str {
         "aether_worktrees_integrate" => "Integrar ramas",
         "aether_resolve_conflicts" => "Resolver conflictos",
         "aether_schedule_integration" => "Programar una integración",
-        "aether_dispatch_mission" => "Lanzar un agente",
+        LAUNCH_KIND => LAUNCH_TITLE,
         "aether_compare_missions" => "Comparar dos agentes",
         "aether_delete_agent" => "Borrar un agente",
         "aether_merge_mission" => "Integrar una misión",
@@ -1942,7 +1946,8 @@ fn card_title(title: &str) -> &str {
     }
 }
 
-fn confirm_lines(title: &str, what: &str, danger: &[String], parts: &[ConfirmPart], inner: usize, card: Card, answered: Option<usize>, hits: &mut Vec<selector::Hit>) -> Vec<Line<'static>> {
+#[allow(clippy::too_many_arguments)]
+fn confirm_lines(title: &str, what: &str, danger: &[String], parts: &[ConfirmPart], inner: usize, card: Card, answered: Option<usize>, opened: bool, hits: &mut Vec<selector::Hit>) -> Vec<Line<'static>> {
     let accent = if danger.is_empty() { theme::AMBER } else { theme::RUBY };
     let over = matches!(card, Card::Closed | Card::Expired);
     let bg = theme::mix(NIGHT, accent, if over { 0.07 } else { 0.14 });
@@ -1950,17 +1955,20 @@ fn confirm_lines(title: &str, what: &str, danger: &[String], parts: &[ConfirmPar
     let loud = on.fg(if over { theme::NEUTRAL } else { accent }).add_modifier(Modifier::BOLD);
     let room = inner.saturating_sub(3).max(1);
     let glyph = if card == Card::Expired { "○" } else { "◆" };
-    let mut head = vec![Span::styled(format!("{glyph} {}", card_title(title)), loud)];
+    let mut rows: Vec<Vec<Span<'static>>> = last::wrap(&format!("{glyph} {}", card_title(title)), room).into_iter().map(|row| vec![Span::styled(row, loud)]).collect();
     if !over {
-        if let Some(gap) = room.checked_sub(head[0].width() + cells(NEEDS_YOU)).filter(|gap| *gap >= 2) {
-            head.extend([Span::styled(" ".repeat(gap), on), Span::styled(NEEDS_YOU, loud)]);
+        if let Some(first) = rows.first_mut() {
+            if let Some(gap) = room.checked_sub(first[0].width() + cells(NEEDS_YOU)).filter(|gap| *gap >= 2) {
+                first.extend([Span::styled(" ".repeat(gap), on), Span::styled(NEEDS_YOU, loud)]);
+            }
         }
     }
-    let mut rows: Vec<Vec<Span<'static>>> = vec![head, Vec::new()];
+    rows.push(Vec::new());
     if parts.is_empty() {
         rows.extend(last::wrap(what, room).into_iter().map(|l| vec![Span::styled(l, on)]));
     } else {
-        rows.extend(part_rows(parts, room, on));
+        // What makes a dangerous card dangerous may be in its documents: there they are never folded.
+        rows.extend(part_rows(parts, room, on, danger.is_empty().then_some(opened)));
     }
     rows.extend(danger.iter().flat_map(|d| last::wrap(&format!("peligro: {d}"), room)).map(|l| vec![Span::styled(l, loud)]));
     let answer = match (card, danger.is_empty()) {
@@ -2053,35 +2061,44 @@ fn notice_lines(text: &str, inner: usize) -> Vec<Line<'static>> {
         .map(|(i, row)| Line::from(vec![margin(), Span::styled(if i == 0 { "· " } else { "  " }, quiet), Span::styled(row, quiet)])).collect()
 }
 
+/// `line` as rows of at most `width` cells that, put end to end, read exactly as `line`: a break goes after the last
+/// space that fits and keeps it, so a card never makes "ab cd" and "ab   cd" look the same.
+fn wrap_keeping_spaces(line: &str, width: usize) -> Vec<String> {
+    let (mut rows, mut cur, mut used, mut space) = (Vec::new(), String::new(), 0, None);
+    for c in line.chars() {
+        let w = last::cells(c);
+        if w > width { continue; }
+        if used + w > width {
+            let (head, rest) = match space.take() {
+                Some(at) => { let (h, r) = cur.split_at(at + 1); (h.to_owned(), r.to_owned()) }
+                None => (std::mem::take(&mut cur), String::new()),
+            };
+            used = rest.chars().map(last::cells).sum();
+            cur = rest;
+            rows.push(head);
+        }
+        if c == ' ' { space = Some(cur.len()); }
+        cur.push(c);
+        used += w;
+    }
+    rows.push(cur);
+    rows
+}
+
 /// The parts of a card as rows `room` cells wide, on the card's own style `on` (an empty row is a blank one). An action
 /// is plain words. A prompt and the agent's data are quoted blocks: a blank row, the label, then every row behind a bar;
 /// the prompt on `PROMPT_BG`, so the text that leaves for an agent is the one block that looks like no other.
-fn part_rows(parts: &[ConfirmPart], room: usize, on: Style) -> Vec<Vec<Span<'static>>> {
-    /// `line` as rows of at most `width` cells that, put end to end, read exactly as `line`: a break goes after the last
-    /// space that fits and keeps it, so a card never makes "ab cd" and "ab   cd" look the same.
-    fn wrap_keeping_spaces(line: &str, width: usize) -> Vec<String> {
-        let (mut rows, mut cur, mut used, mut space) = (Vec::new(), String::new(), 0, None);
-        for c in line.chars() {
-            let w = last::cells(c);
-            if w > width { continue; }
-            if used + w > width {
-                let (head, rest) = match space.take() {
-                    Some(at) => { let (h, r) = cur.split_at(at + 1); (h.to_owned(), r.to_owned()) }
-                    None => (std::mem::take(&mut cur), String::new()),
-                };
-                used = rest.chars().map(last::cells).sum();
-                cur = rest;
-                rows.push(head);
-            }
-            if c == ' ' { space = Some(cur.len()); }
-            cur.push(c);
-            used += w;
-        }
-        rows.push(cur);
-        rows
-    }
+///
+/// A long document (`PartKind::Document`) is quoted the same way, as its outline until the user opens it (`brief`):
+/// `open` is whether they did, or `None` in a card that never folds one.
+fn part_rows(parts: &[ConfirmPart], room: usize, on: Style, open: Option<bool>) -> Vec<Vec<Span<'static>>> {
+    let launch = launch_parts(parts);
     let mut rows: Vec<Vec<Span<'static>>> = Vec::new();
-    for part in parts {
+    for (at, part) in parts.iter().enumerate() {
+        if part.kind == PartKind::Action && launch {
+            rows.extend(brief::action(&part.text, room, on));
+            continue;
+        }
         if part.kind == PartKind::Action {
             rows.extend(last::wrap(&part.text, room).into_iter().map(|l| vec![Span::styled(l, on)]));
             continue;
@@ -2103,6 +2120,11 @@ fn part_rows(parts: &[ConfirmPart], room: usize, on: Style) -> Vec<Vec<Span<'sta
         // One blank row before the block and one after it; two blocks in a row share theirs.
         if rows.last().is_some_and(|row| !row.is_empty()) { rows.push(Vec::new()); }
         rows.extend(last::wrap(&part.label, room).into_iter().map(|l| vec![Span::styled(l, label.add_modifier(Modifier::BOLD))]));
+        if part.kind == PartKind::Document {
+            rows.extend(brief::rows(part, &parts[..at], &bar, room, on, open));
+            rows.push(Vec::new());
+            continue;
+        }
         let text_room = room.saturating_sub(bar.width()).max(1);
         for row in part.text.split('\n').flat_map(|line| if line.is_empty() { vec![String::new()] } else { wrap_keeping_spaces(line, text_room) }) {
             let pad = " ".repeat(text_room.saturating_sub(cells(&row)));
@@ -2565,7 +2587,7 @@ fn entry_lines(entry: &Entry, width: usize, place: Place, hits: &mut Vec<selecto
             }
             lines
         }
-        Entry::Confirm { title, what, danger, parts, answered } => confirm_lines(title, what, danger, parts, inner, place.card, *answered, hits),
+        Entry::Confirm { title, what, danger, parts, answered } => confirm_lines(title, what, danger, parts, inner, place.card, *answered, place.user_expanded, hits),
         Entry::Notice(text) => notice_lines(text, inner),
         Entry::Done { who, project, unchanged } => done_lines(who, project, unchanged.as_deref(), inner),
         Entry::Paused { who, project, what } => paused_lines(who, project, what, inner),
@@ -2874,6 +2896,9 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, mut noted: Option<
                 let up = below - 1 - signed;
                 noted.activity.push(Shown { up, ..summary });
                 if let Some(id) = summary.sources { noted.titles.push(details::Title { id, up, height: 1 }); }
+            }
+            if matches!(entry, Entry::Confirm { .. }) {
+                noted.user_folds.extend(brief::folds(&lines).into_iter().map(|(row, x, width)| UserFold { index, up: below - 1 - row, x, width }));
             }
             if matches!(entry, Entry::User(_)) && !lines.is_empty() {
                 // The first row of the bubble, under the row that parts the turns.

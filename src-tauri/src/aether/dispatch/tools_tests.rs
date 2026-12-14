@@ -532,7 +532,7 @@ fn launch_selection_mission_preserves_task_and_never_creates_worktree_before_app
     let AetherEvent::Confirm { parts, .. } = r.aether.launch_approval().unwrap().card else { unreachable!() };
     let [plan, sent, after] = parts.as_slice() else { panic!("{parts:?}") };
     assert!(after.kind == crate::aether::PartKind::Consequence && after.text.contains("una carpeta y una rama nuevas") && after.text.contains("/discard"), "{after:?}");
-    assert!(plan.kind == crate::aether::PartKind::Action && plan.text.starts_with("crear un worktree aislado en ") && plan.text.contains("gpt-6.2-astra") && !plan.text.contains(task), "{plan:?}");
+    assert!(plan.kind == crate::aether::PartKind::Action && plan.text.starts_with("Crear un worktree aislado y lanzar Codex") && plan.text.contains("\nCarpeta: ") && plan.text.contains("\nRama: aether/picker-") && plan.text.contains("gpt-6.2-astra") && !plan.text.contains(task), "{plan:?}");
     assert!(sent.kind == crate::aether::PartKind::Prompt && sent.text == format!("{task} {}", crate::aether::edit::handoff::FINISH_LINE) && sent.label.starts_with("Tarea para "), "{sent:?}");
     assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho."));
     assert!(r.t.root.join("proj-worktrees").exists());
@@ -1370,6 +1370,8 @@ fn a_mission_asks_once_then_works_in_its_own_worktree_and_reports_its_diff() {
 
     let done = r.aether.say("sí").unwrap().reply;
     assert!(done.starts_with("Hecho. Creé el worktree ") && done.contains("tu árbol y tus terminales no se tocan"), "{done}");
+    // One sentence for what was done, then a line for each fact, never a paragraph.
+    assert!(done.contains(&format!("\n\n- **Carpeta:** `{}`\n- **Rama:** `aether/menu-css-", worktree.to_string_lossy())) && done.contains("\n- **Por comprobar:** que la sesión responda. La tarea queda pendiente"), "{done}");
     assert!(worktree.join("README.md").is_file());
     assert!(git(&worktree, &["branch", "--show-current"]).starts_with("aether/menu-css-"));
     // Wait for every expected entry, the Enter included: it is typed after the task, on its own.
@@ -1811,7 +1813,7 @@ fn a_mission_on_a_host_of_another_build_runs_without_the_shared_cargo_directory_
         let r = rig();
         *r.host.shared_refusal.lock().unwrap() = Some(error);
         let done = dispatch(&r, "otra-build");
-        assert!(done.starts_with("Hecho.") && done.contains(NO_SHARED_CARGO) && done.contains("otra compilación") && done.contains("no compartirán la caché"), "{done}");
+        assert!(done.starts_with("Hecho.") && done.contains(NO_SHARED_CARGO) && done.contains("otra compilación") && done.contains("su propio target"), "{done}");
         assert!(r.t.root.join("proj-worktrees").join("otra-build").exists(), "the worktree is kept");
         assert_eq!(r.host.spawned.lock().unwrap().len(), 1);
         assert!(r.host.log.lock().unwrap().iter().all(|l| !l.starts_with("shared Cargo target ")), "{:?}", r.host.log.lock().unwrap());
@@ -2907,7 +2909,7 @@ fn a_mission_whose_session_runs_another_model_than_the_approved_one_is_warned_on
     let done = dispatch_gentle(&r, "neon", "antigravity/gemini-4-neon");
     assert!(done.contains("lancé Gentle Shell con modelo antigravity/gemini-4-neon"), "{done}");
     assert!(!done.contains("El perfil indicado es el solicitado"), "the launch reply no longer passes the request off as a check: {done}");
-    assert!(done.contains("En cuanto la sesión arranque te digo en qué modelo corre de verdad"), "{done}");
+    assert!(done.contains("**Por comprobar:** que la sesión responda y en qué modelo corre de verdad"), "{done}");
     const WARNING: &str = "⚠ La sesión NO corre en lo aprobado: aprobaste antigravity/gemini-4-neon y corre en claude-bridge/claude-sonnet-5-5 · esfuerzo high. Motivo: su proveedor no tiene credenciales configuradas en Gentle Shell.";
     assert!(wait_for(|| r.says().iter().any(|s| s == &format!("Misión «neon» con Gentle Shell: {WARNING}"))), "{:?}", r.says());
     r.host.alive.store(false, Ordering::SeqCst);

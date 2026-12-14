@@ -260,7 +260,7 @@ pub fn spawn_error(program: &str, err: &TermError) -> String {
 }
 
 /// What follows a start that ran without the shared Cargo directory: the host of the terminals is of another AETHER build.
-pub const WITHOUT_SHARED_CARGO: &str = "Corre sin el directorio de Cargo compartido porque el host de terminales es de otra compilación de AETHER: las compilaciones de este agente usarán su propio directorio target y no compartirán la caché (cerrar las terminales abiertas permite iniciar un host actualizado).";
+pub const WITHOUT_SHARED_CARGO: &str = "Corre sin el directorio de Cargo compartido: el host de terminales es de otra compilación de AETHER. Compilará en su propio target; para actualizar el host, cierra las terminales abiertas.";
 
 /// Starts `program` through the host: plain `spawn` when nothing was chosen, `spawn_launch` otherwise.
 pub fn start(term: &dyn Terminals, program: &str, cwd: &str, title: &str, launch: &LaunchOptions) -> Result<String, String> {
