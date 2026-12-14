@@ -106,6 +106,7 @@ use std::hash::{Hash, Hasher};
 
 mod panel;
 mod details;
+pub(super) mod code_view;
 mod merge;
 mod context_window;
 mod mission_card;
