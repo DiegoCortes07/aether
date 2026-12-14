@@ -300,7 +300,6 @@ fn anthropic_missing_reply_hint_requires_a_complete_end_turn() {
     let invalid = "Anthropic no devolvió una respuesta válida";
     for (body, expected_code, message) in [
         (full.clone(), "invalid", "Anthropic terminó el turno sin texto. Reformula tu pregunta e inténtalo de nuevo."),
-        (full.strip_suffix(stop.as_str()).unwrap().to_owned(), "truncated", "Anthropic no completó la respuesta"),
         (full.replace("end_turn", "stop_sequence"), "invalid", invalid),
         (full + &stop, "invalid", invalid),
         (empty + &sse(json!({"type":"message_delta","delta":{"stop_reason":"stop_sequence"}})) + &stop, "invalid", invalid),
@@ -312,15 +311,21 @@ fn anthropic_missing_reply_hint_requires_a_complete_end_turn() {
         assert!(r.tool_calls.is_empty());
         assert_eq!(r.requests.len(), 1);
     }
+    let cut = says(wire, "", 2, 1).strip_suffix(stop.as_str()).unwrap().to_owned();
+    let r = run(wire, vec![ok(cut), ok(says(wire, "recovered", 2, 1))], setup());
+    assert_eq!(r.result.as_ref().map(|answer| answer.text.as_str()).ok(), Some("recovered"));
+    assert_eq!(r.requests.len(), 2);
+    assert_eq!(r.requests[0], r.requests[1]);
 }
 
 #[test]
-fn anthropic_incomplete_end_turn_after_a_tool_is_not_continued() {
+fn anthropic_incomplete_end_turn_after_a_tool_retries_without_repeating_the_tool() {
     let wire = Wire::Anthropic;
     let truncated = says(wire, "", 2, 1).replace(&sse(json!({"type":"message_stop"})), "");
-    let r = run(wire, vec![ok(calls(wire, "", "t1", "echo", &["{}"], 1, 1)), ok(truncated)], setup());
-    assert_eq!(code(&r), "truncated");
-    assert_eq!(r.requests.len(), 2);
+    let r = run(wire, vec![ok(calls(wire, "", "t1", "echo", &["{}"], 1, 1)), ok(truncated), ok(says(wire, "finished", 2, 1))], setup());
+    assert_eq!(r.result.as_ref().map(|answer| answer.text.as_str()).ok(), Some("finished"));
+    assert_eq!(r.requests.len(), 3);
+    assert_eq!(r.requests[1], r.requests[2]);
     assert_eq!(r.tool_calls.len(), 1);
 }
 
@@ -762,6 +767,73 @@ fn a_reply_that_ends_without_its_terminator_is_truncated_not_an_answer() {
         let cut = full[..full.len() - if wire == Wire::Anthropic { 40 } else { 80 }].to_owned();
         let r = run(wire, vec![ok(cut)], setup());
         assert!(matches!(code(&r), "truncated" | "invalid"), "{wire:?}: {}", code(&r));
+    }
+}
+
+#[test]
+fn anthropic_and_deepseek_retry_a_silent_cut_request_once() {
+    for wire in [Wire::Anthropic, Wire::Deepseek] {
+        let r = run(wire, vec![ok(String::new()), ok(says(wire, "recovered", 2, 1))], setup());
+        assert_eq!(r.result.as_ref().map(|a| a.text.as_str()).ok(), Some("recovered"), "{wire:?}");
+        assert_eq!(r.requests.len(), 2, "{wire:?}");
+        assert_eq!(r.requests[0], r.requests[1], "retry must preserve the original request body");
+        assert_eq!(r.deltas, ["recovered"], "failed attempts must not expose text");
+    }
+}
+
+#[test]
+fn a_silent_cut_after_a_tool_retries_only_that_request_with_its_results() {
+    for wire in [Wire::Anthropic, Wire::Deepseek] {
+        let r = run(wire, vec![
+            ok(calls(wire, "", "t1", "echo", &["{}"], 1, 1)),
+            ok(String::new()),
+            ok(says(wire, "finished", 2, 1)),
+        ], setup());
+        assert_eq!(r.result.as_ref().map(|a| a.text.as_str()).ok(), Some("finished"), "{wire:?}");
+        assert_eq!(r.requests.len(), 3, "{wire:?}");
+        assert_eq!(r.requests[1], r.requests[2], "retry must preserve the tool result request body");
+        assert_eq!(r.tool_calls, [("echo".to_owned(), json!({}))], "{wire:?}");
+    }
+}
+
+#[test]
+fn a_cut_after_visible_text_is_not_retried() {
+    for wire in [Wire::Anthropic, Wire::Deepseek] {
+        let full = says(wire, "visible", 1, 1);
+        let cut = full[..full.len() - if wire == Wire::Anthropic { 40 } else { 80 }].to_owned();
+        let r = run(wire, vec![ok(cut), ok(says(wire, "must not repeat", 1, 1))], setup());
+        assert_eq!(code(&r), "truncated", "{wire:?}");
+        assert!(r.result.as_ref().err().unwrap().message.contains("quedó incompleta"), "{wire:?}");
+        assert_eq!(r.requests.len(), 1, "{wire:?}");
+        assert_eq!(r.deltas.concat(), "visible", "{wire:?}");
+    }
+}
+
+#[test]
+fn exhausted_transport_retry_has_a_fixed_provider_message_and_unrelated_wires_do_not_retry() {
+    for (wire, provider) in [(Wire::Anthropic, "Anthropic API"), (Wire::Deepseek, "DeepSeek")] {
+        let r = run(wire, vec![ok(String::new()), ok(String::new())], setup());
+        let error = match r.result { Err(error) => error, Ok(_) => panic!("transport failure unexpectedly succeeded") };
+        assert_eq!(error.code, "network", "{wire:?}");
+        assert!(error.message.contains(provider) && error.message.contains("reintentó"), "{}", error.message);
+        assert_eq!(r.requests.len(), 2, "{wire:?}");
+    }
+    let r = run(Wire::OpenAi, vec![ok(String::new()), ok(says(Wire::OpenAi, "ignored", 1, 1))], setup());
+    assert_eq!(code(&r), "truncated");
+    assert_eq!(r.requests.len(), 1, "OpenAI behavior is outside this retry scope");
+}
+
+#[test]
+fn explicit_generation_limits_are_not_retried() {
+    let anthropic = sse(json!({"type":"message_start","message":{"type":"message","role":"assistant","content":[],"model":"server-model","usage":{}}}))
+        + &sse(json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}))
+        + &sse(json!({"type":"content_block_stop","index":0}))
+        + &sse(json!({"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":1}}));
+    let deepseek = chunk(json!({"role":"assistant","content":""}), json!("length"));
+    for (wire, limited) in [(Wire::Anthropic, anthropic), (Wire::Deepseek, deepseek)] {
+        let r = run(wire, vec![ok(limited), ok(says(wire, "ignored", 1, 1))], setup());
+        assert_eq!(code(&r), "truncated", "{wire:?}");
+        assert_eq!(r.requests.len(), 1, "{wire:?}");
     }
 }
 

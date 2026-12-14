@@ -54,6 +54,12 @@ fn io_failure(fail: Fail, err: &io::Error) -> AssistantError {
     })
 }
 
+fn generation_limit(fail: Fail) -> AssistantError {
+    let mut error = fail("truncated");
+    error.detail = Some("generation_limit".into());
+    error
+}
+
 /// Reads `reader` as server-sent events and hands each frame's data to `parser`; `check` runs before every line so a
 /// cancel or the deadline is seen between lines. The body must end on a blank line (a cut frame is `truncated`).
 pub(super) fn read(reader: impl Read, wire: Wire, check: &dyn Fn() -> Result<()>, parser: &mut dyn Parser, emit: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
@@ -234,7 +240,7 @@ impl Parser for Messages {
                     Some("end_turn") => self.stop = Some(Stop::EndTurn),
                     Some("stop_sequence") => self.stop = Some(Stop::StopSequence),
                     Some("tool_use") => self.stop = Some(Stop::Tools),
-                    Some("max_tokens" | "model_context_window_exceeded") => return Err(fail("truncated")),
+                    Some("max_tokens" | "model_context_window_exceeded") => return Err(generation_limit(fail)),
                     Some("pause_turn") => return Err(fail("tool_use")),
                     None if v["delta"]["stop_reason"].is_null() => {}
                     _ => return Err(invalid()),
@@ -359,7 +365,7 @@ impl Parser for Chat {
         match choice["finish_reason"].as_str() {
             None if choice["finish_reason"].is_null() => {}
             Some("stop" | "tool_calls") => self.finish = choice["finish_reason"].as_str().map(str::to_owned),
-            Some("length") => return Err(fail("truncated")),
+            Some("length") => return Err(generation_limit(fail)),
             Some("function_call") => return Err(fail("tool_use")),
             _ => return Err(invalid()),
         }

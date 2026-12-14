@@ -391,6 +391,17 @@ fn a_scripted_stream_gives_the_answer_the_deltas_in_order_and_the_one_user_messa
 }
 
 #[test]
+fn local_cli_runner_returns_a_sanitized_transport_error() {
+    let (runner, dir) = fake(r#"init(); emit({type: 'error', error: {type: 'api_error', message: 'socket hang up ECONNRESET private-token'}});"#);
+    let (result, _) = run(&runner, &request(&config(), 20, Duration::from_secs(20)), &AtomicBool::new(false));
+    let error = result.err().expect("transport error frame must fail the local CLI turn");
+    assert_eq!(error.code, "network");
+    assert!(error.message.contains("conexión"));
+    assert!(!error.message.contains("private-token"));
+    assert_gone(&dir);
+}
+
+#[test]
 fn the_one_user_message_carries_the_turns_images_before_its_text() {
     let (runner, dir) = fake(r#"init(); done(JSON.stringify(input.message.content));"#);
     let images = [crate::aether::images::ImageInput { media_type: "image/webp", bytes: b"RIFF".to_vec() }];
@@ -748,4 +759,29 @@ fn preserves_substantive_answer_written_alongside_offer_options_when_final_turn_
     assert!(matches!(s2.feed(&msg_opt), Event::Ignore));
     let Event::Done(ans2) = s2.feed(&result(json!({"result": "Elige una de las tres opciones de abajo."}))) else { panic!("expected Done") };
     assert!(ans2.text.contains("Resumen de los 3 agentes"), "lost multi-message answer: {}", ans2.text);
+}
+
+#[test]
+fn claude_transport_failures_are_distinguished_without_exposing_provider_text() {
+    let mut s = started();
+    let e = fail(s.feed(&result(json!({"is_error": true, "subtype": "error_during_execution", "result": "socket hang up ECONNRESET private-token"}))));
+    assert_eq!(e.code, "network");
+    assert!(!e.message.contains("private-token"));
+
+    let e = fail(started().feed(&result(json!({"is_error": true, "result": "", "errors": ["API Error: Unable to connect to API"]}))));
+    assert_eq!(e.code, "network");
+    let mut frame = started();
+    let e = fail(frame.feed(&line(json!({"type": "error", "error": {"message": "socket hang up ECONNRESET private-token"}}))));
+    assert_eq!(e.code, "network");
+    assert!(!e.message.contains("private-token"));
+
+    let mut auth = started();
+    let e = fail(auth.feed(&result(json!({"is_error": true, "subtype": "error_during_execution", "result": "authentication failed"}))));
+    assert_eq!(e.code, "provider");
+    assert!(e.message.contains("sesión iniciada"));
+
+    let mut quota = started();
+    let e = fail(quota.feed(&result(json!({"is_error": true, "subtype": "error_during_execution", "result": "usage limit exceeded"}))));
+    assert_eq!(e.code, "provider");
+    assert!(e.message.contains("límite"));
 }

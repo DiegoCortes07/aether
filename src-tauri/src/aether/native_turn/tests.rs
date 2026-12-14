@@ -43,6 +43,17 @@ fn saved_chat() -> (Rig, Arc<SavedChat>) {
     (r, saved)
 }
 
+fn chat_retry_rig(runner: Arc<dyn NativeRunner>) -> Rig {
+    let provider = Envelope::new(&[]);
+    let r = rig_with(true, provider.clone());
+    r.aether.bind_conversation("tui");
+    r.aether.assistant.set_openai(provider.clone());
+    r.aether.assistant.set_claude(provider);
+    r.aether.assistant.set_engine("claude", false, 1).unwrap();
+    r.aether.set_native_runner_for(Arc::new(move |_| Some(runner.clone())));
+    r
+}
+
 #[test]
 fn native_session_follows_conversation_provider_and_undo() {
     let (r, saved) = saved_chat();
@@ -115,6 +126,98 @@ fn native_session_failed_resume_never_replays_and_rebuilds_next_turn() {
     assert!(calls[1].0.is_some());
     assert_eq!(calls[2].0, None);
     assert!(calls[2].1.contains("provider answer 1"));
+}
+
+#[derive(Default)]
+struct RetryChat { calls: Mutex<Vec<(Option<String>, String)>>, fail_retry: bool }
+
+impl NativeRunner for RetryChat {
+    fn run_native(&self, req: &NativeRequest<'_>, _: &AtomicBool, _: &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError> {
+        let _client = Mcp::open(&req.mcp_config);
+        self.calls.lock().unwrap().push((None, req.prompt.to_owned()));
+        if self.fail_retry { return Err(AssistantError::new("network", "connection reset")); }
+        answer("recovered answer")
+    }
+
+    fn run_chat(&self, req: &NativeRequest<'_>, _: &AtomicBool, _: &(dyn Fn(&str) + Sync), session: &super::NativeSession) -> Result<NativeAnswer, AssistantError> {
+        let _client = Mcp::open(&req.mcp_config);
+        let mut calls = self.calls.lock().unwrap();
+        calls.push((session.resume.clone(), req.prompt.to_owned()));
+        if req.prompt.contains("interrupt before response") || req.prompt.contains("network failure twice") {
+            return Err(AssistantError::new("network", "Claude Code perdió la conexión"));
+        }
+        session.observe(&uuid::Uuid::from_u128(calls.len() as u128).to_string());
+        answer("saved answer")
+    }
+}
+
+#[test]
+fn claude_network_failure_retries_chat_once_without_resuming_and_keeps_local_history() {
+    let runner = Arc::new(RetryChat::default());
+    let r = chat_retry_rig(runner.clone());
+
+    r.aether.say("remember the project detail").unwrap();
+    assert_eq!(r.aether.say("interrupt before response").unwrap().reply, "recovered answer");
+
+    let calls = runner.calls.lock().unwrap();
+    assert_eq!(calls.len(), 3, "only one retry follows the failed resumed call");
+    assert!(calls[1].0.is_some(), "the original chat attempt should use the saved session");
+    assert!(calls[2].0.is_none(), "retry must not resume the session whose request failed");
+    assert!(calls[2].1.contains("remember the project detail"), "retry should rebuild from local chat history");
+}
+
+#[test]
+fn claude_network_retry_is_not_repeated_when_the_fresh_attempt_also_fails() {
+    let runner = Arc::new(RetryChat { calls: Mutex::new(Vec::new()), fail_retry: true });
+    let r = chat_retry_rig(runner.clone());
+    r.aether.say("saved detail").unwrap();
+
+    let error = r.aether.say("network failure twice").unwrap_err();
+    assert_eq!(error.code, NATIVE_UNAVAILABLE);
+    assert!(error.message.contains("conexión") && error.message.contains("reintentó"), "{error:?}");
+    let calls = runner.calls.lock().unwrap();
+    assert_eq!(calls.len(), 3, "initial chat, one failed resume, and exactly one fresh attempt");
+    assert!(calls[2].0.is_none());
+}
+
+#[test]
+fn claude_network_failure_does_not_replay_partial_visible_text() {
+    let fake = Arc::new(Fake::new(|_, _, emit| {
+        emit("partial text");
+        Err(AssistantError::new("network", "connection reset"))
+    }));
+    let (r, envelope) = branch_rig(&[], true, &fake);
+    let error = r.aether.say("hola").unwrap_err();
+    assert_eq!(error.code, NATIVE_UNAVAILABLE);
+    assert!(error.message.contains("incompleta"), "{error:?}");
+    assert_eq!((fake.runs.load(Ordering::SeqCst), envelope.asked()), (1, 0));
+}
+
+#[test]
+fn claude_network_failure_after_a_tool_call_is_never_replayed() {
+    let fake = Arc::new(Fake::new(|mcp, _, _| {
+        assert!(!mcp.call("list_workspaces", json!({})).1);
+        Err(AssistantError::new("network", "connection reset"))
+    }));
+    let (r, envelope) = branch_rig(&[], true, &fake);
+    let reply = r.aether.say("lista los espacios").unwrap().reply;
+    assert!(reply.contains("conexión") && reply.contains("revisa"), "{reply}");
+    assert_eq!((fake.runs.load(Ordering::SeqCst), envelope.asked()), (1, 0));
+}
+
+#[test]
+fn claude_network_failure_during_a_continuation_cannot_restart_the_turn() {
+    let n = AtomicUsize::new(0);
+    let fake = Arc::new(Fake::new(move |mcp, _, _| {
+        if n.fetch_add(1, Ordering::SeqCst) == 0 {
+            assert!(!mcp.call("list_workspaces", json!({})).1);
+            return answer("Listo.");
+        }
+        Err(AssistantError::new("network", "connection reset"))
+    }));
+    let (r, envelope) = branch_rig(&[], true, &fake);
+    let _ = r.aether.say("lista los espacios, y luego dime qué sigue");
+    assert_eq!((fake.runs.load(Ordering::SeqCst), envelope.asked()), (2, 0));
 }
 
 #[test]
