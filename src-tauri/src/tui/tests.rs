@@ -1737,7 +1737,7 @@ mod visual {
     const NOW: u64 = 10_000_000_000;
     const ROSE: Color = Color::Rgb(255, 46, 136);
     const TERRACOTTA: Color = Color::Rgb(244, 140, 95);
-    const SELECTED: Color = Color::Rgb(26, 32, 54);
+    const SELECTED: Color = theme::SELECTED_BG;
 
     fn session(agent: Agent, source: Option<&str>, id: &str, kind: Kind, age_ms: u64, project: &str) -> AgentEvent {
         let mut e = AgentEvent::new(agent, id, NOW - age_ms, kind);

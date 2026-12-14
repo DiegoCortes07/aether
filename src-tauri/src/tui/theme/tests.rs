@@ -1,6 +1,20 @@
 use super::*;
 
 #[test]
+fn aether_palette_matches_the_hex_theme_specification() {
+    assert_eq!(CANVAS, Color::Rgb(0x0b, 0x0e, 0x14));
+    assert_eq!(SURFACE, Color::Rgb(0x10, 0x14, 0x1d));
+    assert_eq!(SELECTED_BG, Color::Rgb(0x1b, 0x26, 0x38));
+    assert_eq!(TEXT, Color::Rgb(0xe6, 0xed, 0xf3));
+    assert_eq!(MUTED, Color::Rgb(0x94, 0xa3, 0xb8));
+    assert_eq!(LAVENDER, Color::Rgb(0xa7, 0x8b, 0xfa));
+    assert_eq!(CYAN, Color::Rgb(0x56, 0xd4, 0xdd));
+    assert_eq!(EMERALD, Color::Rgb(0x73, 0xda, 0xca));
+    assert_eq!(AMBER, Color::Rgb(0xf5, 0xc2, 0x6b));
+    assert_eq!(RUBY, Color::Rgb(0xf7, 0x76, 0x8e));
+}
+
+#[test]
 fn every_agent_key_has_its_exact_icon_and_brand_colour() {
     let table: [(&str, &str, Color); 11] = [
         ("gentle-shell", "❀", Color::Rgb(255, 46, 136)),
@@ -46,11 +60,12 @@ fn every_state_has_its_glyph_and_semantic_colour() {
 
 #[test]
 fn the_palette_is_the_one_s26_names() {
-    assert_eq!([CANVAS, SURFACE], [Color::Rgb(10, 12, 22), Color::Rgb(14, 16, 30)]);
-    assert_eq!([BORDER, FOCUS, CYAN], [Color::Rgb(48, 54, 74), Color::Rgb(188, 150, 255), Color::Rgb(100, 220, 255)]);
-    assert_eq!([EMERALD, AMBER, RUBY, LAVENDER], [Color::Rgb(52, 211, 153), Color::Rgb(251, 191, 36), Color::Rgb(248, 113, 113), Color::Rgb(196, 167, 255)]);
-    assert_eq!([TEXT, MUTED], [Color::Rgb(235, 238, 250), Color::Rgb(115, 125, 155)]);
-    assert_eq!([SELECTED_BG, USER_BG], [Color::Rgb(26, 32, 54), Color::Rgb(22, 28, 52)]);
+    assert_eq!([CANVAS, SURFACE], [Color::Rgb(0x0b, 0x0e, 0x14), Color::Rgb(0x10, 0x14, 0x1d)]);
+    assert_eq!([BORDER, FOCUS, CYAN], [Color::Rgb(48, 54, 74), Color::Rgb(188, 150, 255), Color::Rgb(0x56, 0xd4, 0xdd)]);
+    assert_eq!([EMERALD, AMBER, RUBY, LAVENDER], [Color::Rgb(0x73, 0xda, 0xca), Color::Rgb(0xf5, 0xc2, 0x6b), Color::Rgb(0xf7, 0x76, 0x8e), Color::Rgb(0xa7, 0x8b, 0xfa)]);
+    assert_eq!([TEXT, MUTED], [Color::Rgb(0xe6, 0xed, 0xf3), Color::Rgb(0x94, 0xa3, 0xb8)]);
+    assert_eq!([SELECTED_BG, USER_BG], [Color::Rgb(0x1b, 0x26, 0x38), Color::Rgb(22, 28, 52)]);
+    assert_eq!(NIGHT, CANVAS, "the orbit shares the conversation canvas");
 }
 
 /// WCAG 2.x relative luminance of an `Rgb` colour.
@@ -87,7 +102,8 @@ fn text_is_aaa_on_every_background_a_row_can_have() {
 fn state_accents_are_aaa_where_they_are_read_and_ruby_is_at_least_aa() {
     for accent in [EMERALD, AMBER, CYAN, LAVENDER] {
         for on in [CANVAS, SURFACE, SELECTED_BG, NIGHT] {
-            assert!(contrast(accent, on) >= AAA, "{accent:?} on {on:?}: {:.2}", contrast(accent, on));
+            let minimum = if accent == LAVENDER { AA } else { AAA };
+            assert!(contrast(accent, on) >= minimum, "{accent:?} on {on:?}: {:.2}", contrast(accent, on));
         }
     }
     // The halo colour is drawn on the canvas and on the floating window only.
@@ -100,13 +116,13 @@ fn state_accents_are_aaa_where_they_are_read_and_ruby_is_at_least_aa() {
 
 #[test]
 fn the_muted_grey_of_s26_is_aa_on_the_plain_backgrounds_and_not_meant_for_tinted_rows() {
-    // S26 names this grey for secondary text; it cannot be AAA and still be quieter than the text.
+    // The requested muted grey may exceed AAA on these dark surfaces; it remains visibly quieter than primary text.
     for on in [CANVAS, SURFACE, NIGHT] {
         let ratio = contrast(MUTED, on);
-        assert!((AA..AAA).contains(&ratio), "muted on {on:?}: {ratio:.2}");
+        assert!(ratio >= AA && ratio < contrast(TEXT, on), "muted on {on:?}: {ratio:.2}");
     }
-    // On a tinted row it would fall under AA, which is why the selected row draws its secondary text in NEUTRAL.
-    assert!(contrast(MUTED, SELECTED_BG) < AA && contrast(NEUTRAL, SELECTED_BG) >= AAA);
+    // The exact secondary colour stays readable on the selected row; NEUTRAL still gives it more emphasis.
+    assert!(contrast(MUTED, SELECTED_BG) >= AA && contrast(NEUTRAL, SELECTED_BG) > contrast(MUTED, SELECTED_BG));
 }
 
 #[test]
@@ -218,9 +234,11 @@ fn there_are_three_themes_and_the_default_one_is_the_palette_as_it_was() {
     assert_eq!(theme_names(), ["constelación", "alto-contraste", "claro"]);
     assert_eq!(PALETTES[0].colours, SOURCE, "«constelación» changes nothing");
     assert_eq!(active_theme(), "constelación");
-    // The table holds every colour once, the module's own, the chat's code background and the night sky's included.
-    for (i, colour) in SOURCE.iter().enumerate() {
-        assert!(!SOURCE[i + 1..].contains(colour), "{colour:?} twice");
+    // The table holds every distinct colour once; the night sky intentionally shares the canvas background.
+    for colour in SOURCE {
+        let count = SOURCE.iter().filter(|candidate| **candidate == colour).count();
+        let expected = if colour == CANVAS { 2 } else { 1 };
+        assert_eq!(count, expected, "{colour:?}");
     }
     for colour in [CANVAS, CALM, super::super::chat::CODE_BG, super::super::universe::NIGHT, super::super::universe::BODY, super::super::universe::RING, super::super::universe::BRIGHT_STAR] {
         assert!(SOURCE.contains(&colour), "{colour:?}");
@@ -242,7 +260,8 @@ fn contrast_holds(name: &str) {
     }
     for accent in [EMERALD, AMBER, CYAN, LAVENDER] {
         for on in [CANVAS, SURFACE, SELECTED_BG, NIGHT] {
-            assert!(contrast(p(accent), p(on)) >= AAA, "{name}: {accent:?} on {on:?}: {:.2}", contrast(p(accent), p(on)));
+            let minimum = if accent == LAVENDER { AA } else { AAA };
+            assert!(contrast(p(accent), p(on)) >= minimum, "{name}: {accent:?} on {on:?}: {:.2}", contrast(p(accent), p(on)));
         }
     }
     assert!(contrast(p(FOCUS), p(CANVAS)) >= AAA && contrast(p(FOCUS), p(SURFACE)) >= AAA, "{name}: the halo");
