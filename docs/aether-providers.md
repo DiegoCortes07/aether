@@ -273,6 +273,8 @@ Values are single-quoted TOML literals because the `codex.cmd` shim of Windows c
 
 Fail-closed stream rules (the envelope's deny-by-default): only thread/turn events, reasoning, error notices, agent messages and `mcp_tool_call` items of the `aether` server are allowed; any other item type, any other server or an unknown event stops the CLI with `tool_use`. A turn with no answer is an error, never an empty reply.
 
+**Answering after a rejected Codex stream.** If a text question already has read-only evidence, AETHER discards the rejected output, closes the bridge and gives the same Codex provider one chance to answer from those readings within the remaining time. This fresh request has no MCP bridge or session resume. It cannot dispatch calls, switch providers or repeat an action. A pending confirmation or a stop takes priority. If the second response is also unusable, the chat reports the limitation with the sources consulted, not unrelated agent activity.
+
 ### AGY (`assistant_agy_native.rs`)
 
 ```

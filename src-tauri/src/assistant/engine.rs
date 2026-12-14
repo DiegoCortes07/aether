@@ -465,7 +465,7 @@ impl EngineSnapshot {
         }
     }
 
-    fn limits_for(&self, engine: &str) -> Limits {
+    pub(crate) fn limits_for(&self, engine: &str) -> Limits {
         let mut limits = self.limits.clone();
         // Every engine serves a large-context model: with 64 KiB the rules and the world leave room for only one or two
         // tool results, forcing many extra round-trips during a session audit or the reading of a project. A name that is
