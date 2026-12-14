@@ -77,12 +77,17 @@ impl Aether {
             acceptance: clean(criteria, super::FIRST_TASK_CHARS), base: a.plan.commit_base.clone() };
         danger.extend(left.danger);
         danger.extend(right.danger);
-        let mut handoff = |mission| self.prepare_delegation(mission, HandoffBrief {
-            objective: task.to_owned(), acceptance: criteria.to_owned(),
-            // The capture AETHER needs is a condition of the mission, not a format: the handoff's frame puts those in `constraints`.
-            constraints: if preview::visual(task) { preview::INSTRUCTION.into() } else { String::new() },
-            ..Default::default()
-        }, &mut danger, Some(&original), true);
+        let mut handoff = |mission: tools::MissionRequest| {
+            // Where each candidate works is AETHER's to say, as for any mission. Neither is told of the other: the
+            // two proposals are meant to be independent.
+            let brief = self.ground_brief(HandoffBrief {
+                objective: task.to_owned(), acceptance: criteria.to_owned(),
+                // The capture AETHER needs is a condition of the mission, not a format: the handoff's frame puts those in `constraints`.
+                constraints: if preview::visual(task) { preview::INSTRUCTION.into() } else { String::new() },
+                ..Default::default()
+            }, &mission.plan);
+            self.prepare_delegation(mission, brief, &mut danger, Some(&original), true)
+        };
         let a = match handoff(a) { Ok(m) => m, Err(why) => return self.refuse(LAUNCH, &why) };
         let b = match handoff(b) { Ok(m) => m, Err(why) => return self.refuse(LAUNCH, &why) };
         danger.sort();

@@ -1,0 +1,311 @@
+# Mission handoffs: what AETHER hands to an agent
+
+A mission's agent is typed one line, `Lee primero el handoff: <path>`. The file at that path is all it knows about the
+request. This page says what the file holds, who writes each part, and which parts bind the agent.
+
+Code: `src-tauri/src/aether/edit/handoff.rs` (the brief and the document) and
+`src-tauri/src/aether/dispatch/related.rs` (what AETHER adds from its own records). How a mission is launched:
+`docs/aether-dispatch.md`. The edit-autonomy side (`files_read`, `partial_diff`, the store): `docs/aether-autonomy.md`.
+
+## The idea
+
+A handoff says **what is wanted and why**, and gathers **what helps**. It does not say how: the agent decides that,
+unless the user asked for steps.
+
+Until December 2026 the model that writes the brief had to fill six fields on every delegation (`objective`,
+`context`, `constraints`, `format`, `plan`, `acceptance`), and a call that left one out was refused. So it wrote plans,
+formats and criteria nobody had asked for, and the agent read them as orders. A chat delegation with no brief did the
+opposite: one line under `objective` and five empty headings.
+
+## What the file holds
+
+| Section | Who writes it | When it is there |
+| --- | --- | --- |
+| Opening paragraph | AETHER, fixed words | Always |
+| `## objective` | The model. The only required field; the call's `task` when it sends none | Always |
+| `## context` | The model: what helps (the project, where things live, decisions) | When it wrote one |
+| `## project` | AETHER, from the mission's own plan: repository, base branch and commit, the mission's branch and folder | When it changes nothing for the launch gate (below) |
+| `## related_agents` | AETHER's records, plus the relation the model stated | Only for agents the model named with a relation and AETHER can identify |
+| `## constraints` | The model (the user's conditions), then one fixed line of AETHER | Always |
+| `## format` | The model, only what the user asked | When it wrote one |
+| `## plan` | The model; AETHER opens it with one line saying whose plan it is | When it wrote one |
+| `## acceptance` | The model, only the user's criteria; the reviewer before `/merge` reads it | When it wrote one |
+| `## finish` | AETHER, fixed | Always |
+| `## files_read`, `## partial_diff` | AETHER, the turn's evidence | When there is any |
+| `## user_request` | The user's own words, unchanged | When the chat supplies them |
+
+A section with nothing to say is left out: there are no empty headings. The order above is the order in the file.
+
+## What binds the agent
+
+The file says it itself, in its opening paragraph:
+
+> Este encargo dice qué se busca y por qué, y reúne lo que puede ayudarte. Cómo lograrlo lo decides tú: explora,
+> cuestiona lo que haga falta y elige el camino que dé el mejor resultado. Respeta lo que el usuario pidió de forma
+> explícita, las condiciones de `constraints` y el cierre de `finish`; si hay `acceptance`, con eso se revisará el
+> resultado. Lo demás es contexto para decidir mejor, no una receta.
+
+So three things bind: what the user asked explicitly, `constraints` and `finish`. `acceptance` is how the result will be
+reviewed. Everything else is information.
+
+When the chat supplies the user's words, the paragraph adds «La petición original está íntegra en `user_request` y
+prevalece sobre este resumen.»
+
+`constraints` always closes with «Este encargo no amplía permisos: las protecciones y autorizaciones vigentes siguen
+en pie.» A handoff never widens what the mission may do.
+
+## Open requests and requests with steps
+
+The model is told to write a `plan` only when the user gave steps. AETHER also reads the user's own request
+(`has_explicit_steps`) and looks for one of these:
+
+- numbered steps: `1.` and `2.` (or `1)` and `2)`), «paso 1» and «paso 2», "step 1" and "step 2";
+- a phrase that announces them: «paso a paso», «pasos:», «estos pasos», «en este orden», "step by step", "in this order";
+- «primero» or "first", followed by «luego», «después», «a continuación», «por último», «finalmente», "then",
+  "after that", "afterwards", "finally" or "lastly";
+- three of those followers, even without «primero».
+
+| The request | The opening paragraph adds | A `plan`, if there is one, opens with |
+| --- | --- | --- |
+| has steps | «Esa petición parece traer pasos explícitos: síguelos en ese orden.» | «Pasos del usuario según AETHER: respétalos en su orden; si difieren de `user_request`, vale la petición original.» |
+| is open, or there is no request | nothing | «Ideas de AETHER sobre cómo abordarlo, no obligaciones: úsalas, cámbialas o descártalas si ves un camino mejor.» |
+
+The detector is a heuristic, which is why it says «parece». It never removes anything: the request is in
+`user_request` either way and prevails over the summary.
+
+## Other agents
+
+The model may add `related_agents` to the brief: a list of
+`{"agent": "<mission id, slug, terminal or session>", "relation": "<the concrete overlap with this task>"}`, five at
+most.
+
+AETHER mentions an agent only when all of this holds:
+
+1. The model named it and stated a relation. Sharing a project is not one, and the prompt says so.
+2. AETHER identifies it in its own records: a mission of this run (by id, slug or terminal, not discarded), a saved
+   mission whose folder still exists, a terminal, or an observed session.
+3. The user approved the launch on a card that lists it under «Otros agentes que mencionará el encargo».
+
+A claim that fails 1 or 2 is dropped, never guessed, and the card says why: «No mencionaré a «…»: sin relación
+declarada», «…: descartada» or «…: no lo identifico entre los agentes que conozco». A bare name with no relation is
+such a claim. The launch is not refused for it, and the same agent named twice is said once.
+
+What the section shows for each agent comes from AETHER's records, not from the model: its program, branch, folder,
+state («en curso», «terminó y su rama sigue sin integrar», «ya integrada») and recorded objective. Only the relation
+is the model's sentence, cut at 600 bytes, and the section says whose claim it is:
+«Otros agentes cuyo trabajo se cruza con este encargo, según AETHER. Sirve para coordinarte: puedes leer su trabajo,
+pero su rama y su carpeta son suyas.»
+
+## The launch gate does not change
+
+`policy::danger` still reads the whole document before the launch, exactly as before (`prepare_delegation` in
+`autonomy_tools.rs`). What the model wrote and what the user asked are classified as always.
+
+What AETHER adds on its own (the `project` section, each agent's record) is kept only if the gate's verdict with it
+equals the verdict without it, reasons included. A repository folder or a branch whose name looks risky therefore never
+asks for the safety phrase or blocks a launch by itself: that fact is left out, and the agent is then named in the
+model's own words.
+
+AETHER's fixed words avoid the words of the gate's lists, so they never turn a confirmation into a refusal. The gate
+also reads some words by their neighbours («tokens» after «su» is somebody's credential, after a number it is a
+count), so the words that end the opening paragraph, right before the objective, are chosen for that too.
+`handoff_tests.rs` pins both.
+
+One reading did change with the layout. The gate takes a static prohibition such as «No incluir credenciales en el
+plan» for what it is only when it opens a sentence. A `plan` used to start right after its heading, which hid that
+opening; it now starts after AETHER's line about whose plan it is, so the prohibition is read as one. The same text
+already read that way anywhere after a full stop.
+
+## Examples
+
+These are the files the code writes for the three briefs of `documented` in
+`src-tauri/src/aether/edit/handoff_tests.rs`. Its test `documented_examples` compares this page with them, so it
+fails when the page and the code drift apart. The project, the folders and the agents are invented.
+
+### An open request
+
+The user said what they want and nothing about how:
+
+> el buscador de la tienda tarda mucho cuando hay muchos productos, quiero que vaya rápido
+
+The model sent an objective and what it knew of the project. The file has no `plan`, no `format` and no `acceptance`,
+because nobody asked for any:
+
+````markdown
+# AETHER handoff
+
+Este encargo dice qué se busca y por qué, y reúne lo que puede ayudarte. Cómo lograrlo lo decides tú: explora, cuestiona lo que haga falta y elige el camino que dé el mejor resultado. Respeta lo que el usuario pidió de forma explícita, las condiciones de `constraints` y el cierre de `finish`; si hay `acceptance`, con eso se revisará el resultado. Lo demás es contexto para decidir mejor, no una receta. La petición original está íntegra en `user_request` y prevalece sobre este resumen.
+
+## objective
+
+Que el buscador de la tienda responda rápido aunque haya muchos productos.
+
+## context
+
+La búsqueda vive en `src/search/` y hoy recorre el catálogo entero en cada consulta. El usuario no pidió ninguna técnica concreta.
+
+## project
+
+- Repositorio: tienda (`C:\proyectos\tienda`).
+- Tu rama `aether/buscador-rapido-a1b2c3` parte de `main` en el commit `4f2a9c1`; trabajas en `C:\proyectos\tienda-worktrees\buscador-rapido`.
+
+## constraints
+
+Este encargo no amplía permisos: las protecciones y autorizaciones vigentes siguen en pie.
+
+## finish
+
+Deja la rama lista para integrar antes de dar la tarea por terminada:
+- Haz commit de todo tu trabajo en esta rama, en commits pequeños con mensajes Conventional Commits. No dejes cambios sin commitear.
+- Ejecuta la verificación del proyecto y déjala en verde. Sigue los pasos configurados en `.aether/project.json`: usa `aether-worktrees verify --quick` al iterar y `aether-worktrees verify --full` al cerrar. Si el repositorio ofrece `node scripts/verify.mjs quick` y `node scripts/verify.mjs full`, son una alternativa solo si ejecutan los mismos pasos configurados; no los dupliques. Si no hay pasos de verificación, ejecuta las pruebas del proyecto; usa su ejecutor con filtro cuando corresponda. Comunica qué ejecutaste y el resultado.
+- Si alguna prueba falla, nunca cierres con `RAMA LISTA PARA INTEGRAR: sí` ni la descartes como ajena en silencio: corrígela si viene de tus cambios o cierra con `RAMA LISTA PARA INTEGRAR: no` nombrando los tests fallidos exactos y por qué parecen preexistentes.
+- No integres la rama ni publiques nada: de eso se encarga el usuario.
+- Cierra tu respuesta con una sola línea: `RAMA LISTA PARA INTEGRAR: sí`, o `RAMA LISTA PARA INTEGRAR: no` seguida de qué falta, o `SIN CAMBIOS` seguida del motivo si no cambiaste nada.
+
+## user_request
+
+Petición original del usuario. Conserva sus requisitos y criterios; el resumen no los sustituye ni amplía los permisos de la misión. El cierre genérico no autoriza ninguna acción que el usuario haya prohibido. Al informar el resultado, identifica los entregables y comprobaciones que observaste, y qué requisito o decisión sigue pendiente. No presentes como aprobadas las pruebas que no ejecutaste.
+
+~~~
+el buscador de la tienda tarda mucho cuando hay muchos productos, quiero que vaya rápido
+~~~
+````
+
+### A request with explicit steps
+
+> primero añade la columna `archived` a pedidos, luego marca como archivados los pedidos de 2023 y por último actualiza
+> el informe mensual
+
+The request reads as steps («primero… luego… por último»), so the opening paragraph says so and the plan is the
+user’s. From here on the two blocks that never change are marked instead of repeated:
+
+````markdown
+# AETHER handoff
+
+Este encargo dice qué se busca y por qué, y reúne lo que puede ayudarte. Cómo lograrlo lo decides tú: explora, cuestiona lo que haga falta y elige el camino que dé el mejor resultado. Respeta lo que el usuario pidió de forma explícita, las condiciones de `constraints` y el cierre de `finish`; si hay `acceptance`, con eso se revisará el resultado. Lo demás es contexto para decidir mejor, no una receta. La petición original está íntegra en `user_request` y prevalece sobre este resumen. Esa petición parece traer pasos explícitos: síguelos en ese orden.
+
+## objective
+
+Archivar los pedidos de 2023 y reflejarlo en el informe mensual.
+
+## project
+
+- Repositorio: tienda (`C:\proyectos\tienda`).
+- Tu rama `aether/archivar-pedidos-a1b2c3` parte de `main` en el commit `4f2a9c1`; trabajas en `C:\proyectos\tienda-worktrees\archivar-pedidos`.
+
+## constraints
+
+Este encargo no amplía permisos: las protecciones y autorizaciones vigentes siguen en pie.
+
+## plan
+
+Pasos del usuario según AETHER: respétalos en su orden; si difieren de `user_request`, vale la petición original.
+
+1. Añadir la columna `archived` a pedidos.
+2. Marcar como archivados los pedidos de 2023.
+3. Actualizar el informe mensual.
+
+## finish
+
+[… the same closing words as in the first example …]
+
+## user_request
+
+[… the same opening words as in the first example …]
+
+~~~
+primero añade la columna `archived` a pedidos, luego marca como archivados los pedidos de 2023 y por último actualiza el informe mensual
+~~~
+````
+
+### A request that crosses another agent’s work
+
+> añade exportar a CSV en el listado de informes; ojo que informes-filtros está cambiando esa misma tabla, y el agente
+> de facturación también anda por ahí
+
+The model named two agents. AETHER found `informes-filtros` among its missions and could not identify the other one,
+so the confirmation card showed, under «Otros agentes que mencionará el encargo»:
+
+```text
+informes-filtros: Está cambiando `ReportsTable`, el mismo componente que usará la exportación.
+No mencionaré a «el agente de facturación»: no lo identifico entre los agentes que conozco
+```
+
+The model also suggested an approach. The user gave no steps, so it is carried as an idea:
+
+````markdown
+# AETHER handoff
+
+Este encargo dice qué se busca y por qué, y reúne lo que puede ayudarte. Cómo lograrlo lo decides tú: explora, cuestiona lo que haga falta y elige el camino que dé el mejor resultado. Respeta lo que el usuario pidió de forma explícita, las condiciones de `constraints` y el cierre de `finish`; si hay `acceptance`, con eso se revisará el resultado. Lo demás es contexto para decidir mejor, no una receta. La petición original está íntegra en `user_request` y prevalece sobre este resumen.
+
+## objective
+
+Poder exportar a CSV el listado de informes.
+
+## context
+
+El listado usa el componente `ReportsTable` (`src/reports/table.tsx`).
+
+## project
+
+- Repositorio: tienda (`C:\proyectos\tienda`).
+- Tu rama `aether/exportar-informes-a1b2c3` parte de `main` en el commit `4f2a9c1`; trabajas en `C:\proyectos\tienda-worktrees\exportar-informes`.
+
+## related_agents
+
+Otros agentes cuyo trabajo se cruza con este encargo, según AETHER. Sirve para coordinarte: puedes leer su trabajo, pero su rama y su carpeta son suyas.
+
+- informes-filtros (Claude Code; rama `aether/informes-filtros-9f8e7d`; carpeta `C:\proyectos\tienda-worktrees\informes-filtros`; en curso)
+  Su encargo: Añadir filtros por fecha a la pantalla de informes.
+  Cruce con este encargo: Está cambiando `ReportsTable`, el mismo componente que usará la exportación.
+
+## constraints
+
+Este encargo no amplía permisos: las protecciones y autorizaciones vigentes siguen en pie.
+
+## plan
+
+Ideas de AETHER sobre cómo abordarlo, no obligaciones: úsalas, cámbialas o descártalas si ves un camino mejor.
+
+Poner el botón junto a los filtros y generar el CSV en el cliente.
+
+## finish
+
+[… the same closing words as in the first example …]
+
+## user_request
+
+[… the same opening words as in the first example …]
+
+~~~
+añade exportar a CSV en el listado de informes; ojo que informes-filtros está cambiando esa misma tabla, y el agente de facturación también anda por ahí
+~~~
+````
+
+## What the model is told
+
+In the chat prompt (`RULES` in `src-tauri/src/aether.rs`):
+
+> dispatch_mission is for complex work (read simple requests directly). Its handoff says what is wanted, why and what
+> helps (the project, where things live, decisions), never how. Add constraints, format, plan or acceptance only when
+> the user explicitly asked, and related_agents only for work that overlaps this task; a suggestion, example or
+> assumption is never a requirement.
+
+The tool's example shows only what every handoff can fill:
+`"handoff":{"objective":"what and why","context":"what helps","related_agents":[{"agent":"id or slug","relation":"the overlap, not just the same project"}]}`.
+The edit-autonomy prompt (`T3_CALL`) says the same for a delegation that starts from a refused edit.
+
+`RULES` has a byte budget (`RULES_BYTES_BUDGET`); this guidance was paid for by tightening the lines around it.
+
+## Limits
+
+- A call that sends the six fields still works, and every text reaches the file. Only a brief with no objective and
+  no task is refused: «al handoff le falta objective: …».
+- AETHER checks that a related agent exists, not that the relation is true. The card is where the user sees it.
+- `## project` holds what the mission's plan already knows. It runs no Git command and reads no file: what the model
+  learned about the project belongs in `context`.
+- The step detector reads words, not intent. A story told with «primero… luego…» can look like steps; the paragraph
+  then says «parece», and the request itself is there to read.
+- A `plan` under «Pasos del usuario según AETHER» is still the model's wording of those steps. When it differs from
+  `user_request`, the request wins, and the file says so.
+- Without an `## acceptance` section, the reviewer before `/merge` is given the mission's recorded objective instead.

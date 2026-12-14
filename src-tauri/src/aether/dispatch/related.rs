@@ -60,7 +60,11 @@ impl Aether {
     /// folder still exists, else a terminal of the host or a session AETHER has observed.
     fn known_agent(&self, said: &str, terminals: &mut Option<Vec<SessionInfo>>) -> Result<Known, &'static str> {
         let named = |id: &str, slug: &str| id == said || slug == said;
-        let mission = self.missions.lock().unwrap().iter().rev().find(|m| named(&m.request.id, &m.request.plan.slug)).cloned();
+        // Its terminal names a mission too (`t-…`, as the host lists it): what AETHER recorded of the mission says more
+        // than the terminal's label does.
+        let hosts = |terminal: &str| !terminal.is_empty() && said.strip_prefix("t-").is_some_and(|id| id == terminal);
+        let mission = self.missions.lock().unwrap().iter().rev()
+            .find(|m| named(&m.request.id, &m.request.plan.slug) || hosts(&m.hosted)).cloned();
         if let Some(mission) = mission {
             // A discarded mission has no branch or folder left to coordinate with.
             return if mission.discarded { Err(DISCARDED) } else { Ok(run_mission(&mission)) };
@@ -97,7 +101,8 @@ fn run_mission(mission: &Mission) -> Known {
         // A folder mission has no branch to integrate: once it settled there is no state to say.
         None
     } else {
-        Some("terminó; su rama sigue sin integrar")
+        // No semicolon: the parts of a record are joined with one.
+        Some("terminó y su rama sigue sin integrar")
     };
     let record = [
         (!request.label.is_empty()).then(|| request.label.clone()),

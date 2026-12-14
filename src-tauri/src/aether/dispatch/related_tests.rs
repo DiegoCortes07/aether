@@ -75,7 +75,7 @@ fn a_claim_about_a_mission_of_this_run_is_grounded_in_what_aether_recorded_of_it
     assert_eq!(brief.agents, [
         RelatedAgent { said: "cache-de-sesion".into(), name: "cache-de-sesion".into(), record: record(&running, "en curso"),
             objective: Some("Ordenar la caché de sesión".into()), relation: "Ambos tocan src/session.rs".into() },
-        RelatedAgent { said: "1b2c3d".into(), name: "indice".into(), record: record(&settled, "terminó; su rama sigue sin integrar"),
+        RelatedAgent { said: "1b2c3d".into(), name: "indice".into(), record: record(&settled, "terminó y su rama sigue sin integrar"),
             objective: Some(crate::assistant::clean(&settled.request.task, 300)), relation: "Usa su índice".into() },
         RelatedAgent { said: "menu".into(), name: "menu".into(), record: record(&merged, "ya integrada"),
             objective: Some("Aclarar el menú".into()), relation: "Mismo módulo".into() },
@@ -107,6 +107,22 @@ fn a_claim_about_a_terminal_of_the_host_is_named_as_aether_lists_it() {
     let brief = grounded(&r, vec![claim("t-n7", "Espera este cambio")]);
     assert_eq!(brief.agents, [RelatedAgent { said: "t-n7".into(), name: "«terminal t-n7 · codex · otro-proyecto»".into(), record: vec!["en curso".to_owned()],
         objective: None, relation: "Espera este cambio".into() }]);
+    assert!(brief.unresolved.is_empty());
+}
+
+// A mission's agent is also listed as a terminal of the host (`t-…`): named that way it is still the mission, with what
+// AETHER recorded of it, and the same agent named again by its slug is not said twice.
+#[test]
+fn a_mission_named_by_its_terminal_is_grounded_in_the_missions_own_record() {
+    let r = rig();
+    let mut hosted = mission(&r, "0a1b2c", "cache-de-sesion", "Ordenar la caché de sesión");
+    hosted.hosted = "n7".into();
+    r.aether.missions.lock().unwrap().push(hosted.clone());
+    let brief = grounded(&r, vec![claim("t-n7", "Ambos tocan src/session.rs"), claim("cache-de-sesion", "La misma, por su nombre")]);
+    assert_eq!(brief.agents, [RelatedAgent { said: "t-n7".into(), name: "cache-de-sesion".into(),
+        record: vec!["Claude Code".to_owned(), format!("rama `{}`", hosted.request.plan.branch),
+            format!("carpeta `{}`", hosted.request.plan.path.to_string_lossy()), "en curso".to_owned()],
+        objective: Some("Ordenar la caché de sesión".into()), relation: "Ambos tocan src/session.rs".into() }]);
     assert!(brief.unresolved.is_empty());
 }
 

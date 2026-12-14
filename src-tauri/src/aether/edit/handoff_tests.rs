@@ -214,6 +214,22 @@ fn the_frame_never_changes_how_the_launch_gate_reads_the_objective() {
     }
 }
 
+// S5, the one reading the layout changed. The gate takes a static prohibition for what it is only when «No» opens a
+// sentence. Right under its heading a plan hid that opening; after AETHER's line about whose plan it is, the same
+// words read as they already did anywhere after a full stop.
+#[test]
+fn a_plan_that_opens_with_a_static_prohibition_is_read_as_one() {
+    let plan = "No incluir credenciales en el plan";
+    assert!(matches!(danger(&format!("## plan\n\n{plan}")), Danger::Max(_)), "under the bare heading it asked for the danger phrase");
+    assert_eq!(danger(&format!("Otra frase. {plan}")), Danger::None, "after a full stop it never did");
+    let md = handoff(HandoffBrief { objective: "Ordenar las notas".into(), plan: plan.into(), ..Default::default() }).markdown().to_owned();
+    assert!(md.contains(&format!("{PLAN_IDEAS}\n\n{plan}\n\n")), "{md}");
+    assert_eq!(danger(&md), Danger::None, "{md}");
+    // Naming a credential anywhere else in the plan still asks for it.
+    let naming = handoff(HandoffBrief { objective: "Ordenar las notas".into(), plan: "Revisar las credenciales del servicio".into(), ..Default::default() });
+    assert!(matches!(danger(naming.markdown()), Danger::Max(_)), "{}", naming.markdown());
+}
+
 // S4: only a request that spells out steps makes the plan the user's; any other plan is AETHER's own ideas.
 #[test]
 fn explicit_steps_in_the_request_make_the_plan_the_users() {
@@ -286,6 +302,10 @@ fn related_agents_are_read_as_claims_from_the_handoff_or_from_the_call() {
     assert_eq!(claims(serde_json::json!({"task":"Fix it","handoff":text})), [claim("abc123", "x")]);
     // Else from the call's own arguments.
     assert_eq!(claims(serde_json::json!({"task":"Fix it","related_agents":[{"agent":"abc123","relation":"x"}]})), [claim("abc123", "x")]);
+    // A bare name claims an agent and says nothing of how its work crosses the mission: kept, so the card can say why
+    // the handoff will not mention it.
+    assert_eq!(claims(serde_json::json!({"task":"Fix it","handoff":{"related_agents":["cache", " ", {"agent":"abc123","relation":"x"}]}})), [claim("cache", ""), claim("abc123", "x")]);
+    assert_eq!(claims(serde_json::json!({"task":"Fix it","related_agents":"cache"})), [claim("cache", "")]);
     // At most five.
     let many: Vec<serde_json::Value> = (0..8).map(|i| serde_json::json!({"agent":format!("m{i}"),"relation":"x"})).collect();
     assert_eq!(claims(serde_json::json!({"task":"Fix it","handoff":{"related_agents":many}})).len(), 5);
@@ -449,4 +469,65 @@ fn long_project_facts_are_clipped() {
     let md = handoff(HandoffBrief { objective: "Ordenar las notas".into(), project: Some(project), ..Default::default() }).markdown().to_owned();
     let section = md.split_once("## project\n\n").expect("the project section").1.split_once("\n\n## ").unwrap().0;
     assert!(section.len() <= 1024 && section.starts_with("- Repositorio: Aether (`C:\\Work\\carpeta carpeta") && section.ends_with("\n[truncado]"), "{} bytes: {section}", section.len());
+}
+
+/// The three handoffs `docs/aether-handoffs.md` shows, each with the user's own request attached: an open request, one
+/// that spells out steps, and one whose work crosses another agent's.
+fn documented() -> [(&'static str, Handoff); 3] {
+    let works = |slug: &str| ProjectFacts::Worktree {
+        name: "tienda".into(), repo: r"C:\proyectos\tienda".into(), branch: format!("aether/{slug}-a1b2c3"), source_branch: Some("main".into()),
+        base: "4f2a9c1".into(), worktree: format!(r"C:\proyectos\tienda-worktrees\{slug}"),
+    };
+    let open = handoff(HandoffBrief {
+        objective: "Que el buscador de la tienda responda rápido aunque haya muchos productos.".into(),
+        context: "La búsqueda vive en `src/search/` y hoy recorre el catálogo entero en cada consulta. El usuario no pidió ninguna técnica concreta.".into(),
+        project: Some(works("buscador-rapido")),
+        ..Default::default()
+    }).with_user_request("el buscador de la tienda tarda mucho cuando hay muchos productos, quiero que vaya rápido").unwrap();
+    let steps = handoff(HandoffBrief {
+        objective: "Archivar los pedidos de 2023 y reflejarlo en el informe mensual.".into(),
+        plan: "1. Añadir la columna `archived` a pedidos.\n2. Marcar como archivados los pedidos de 2023.\n3. Actualizar el informe mensual.".into(),
+        project: Some(works("archivar-pedidos")),
+        ..Default::default()
+    }).with_user_request("primero añade la columna `archived` a pedidos, luego marca como archivados los pedidos de 2023 y por último actualiza el informe mensual").unwrap();
+    let crossing = handoff(HandoffBrief {
+        objective: "Poder exportar a CSV el listado de informes.".into(),
+        context: "El listado usa el componente `ReportsTable` (`src/reports/table.tsx`).".into(),
+        plan: "Poner el botón junto a los filtros y generar el CSV en el cliente.".into(),
+        project: Some(works("exportar-informes")),
+        agents: vec![related("informes-filtros", "informes-filtros",
+            &["Claude Code", "rama `aether/informes-filtros-9f8e7d`", r"carpeta `C:\proyectos\tienda-worktrees\informes-filtros`", "en curso"],
+            Some("Añadir filtros por fecha a la pantalla de informes."), "Está cambiando `ReportsTable`, el mismo componente que usará la exportación.")],
+        unresolved: vec![("el agente de facturación".into(), "no lo identifico entre los agentes que conozco".into())],
+        ..Default::default()
+    }).with_user_request("añade exportar a CSV en el listado de informes; ojo que informes-filtros está cambiando esa misma tabla, y el agente de facturación también anda por ahí").unwrap();
+    [("open request", open), ("request with steps", steps), ("related agent", crossing)]
+}
+
+// S6: the page that shows how handoffs look quotes what this code writes, so the two cannot drift apart. Each example is
+// an ordinary launch for the gate, and the third one's card lines are on the page too.
+#[test]
+fn documented_examples() {
+    let page = include_str!("../../../../docs/aether-handoffs.md").replace("\r\n", "\n");
+    // `finish` and the words that open `user_request` are the same in every handoff: the page prints them whole in the
+    // first example and marks where they go in the others.
+    let abridged = |md: &str| md.replace(FINISH, "[… the same closing words as in the first example …]")
+        .replace(REQUEST_WORDS, "[… the same opening words as in the first example …]");
+    for (name, example) in documented() {
+        let md = example.markdown();
+        assert_eq!(danger(md), Danger::None, "the {name} example: {md}");
+        let shown = if name == "open request" { md.to_owned() } else { abridged(md) };
+        assert!(page.contains(&format!("````markdown\n{shown}````\n")), "docs/aether-handoffs.md no longer shows the {name} handoff as the code writes it:\n{shown}");
+        for line in example.related_note().unwrap_or_default().lines() {
+            assert!(page.contains(line), "docs/aether-handoffs.md no longer shows the card line of the {name} example: {line}");
+        }
+    }
+    let [(_, open), (_, steps), (_, crossing)] = documented();
+    assert!(!open.markdown().contains("## plan") && !open.markdown().contains(FRAME_STEPS), "{}", open.markdown());
+    assert!(steps.markdown().contains(FRAME_STEPS) && steps.markdown().contains(PLAN_USER), "{}", steps.markdown());
+    assert!(crossing.markdown().contains(PLAN_IDEAS) && crossing.markdown().contains("- informes-filtros (Claude Code; "), "{}", crossing.markdown());
+    // The agent AETHER could not identify is named by the user's own request and by nothing AETHER wrote.
+    let (written, request) = crossing.markdown().split_once("## user_request").expect("the request is attached");
+    assert!(!written.contains("facturación") && request.contains("el agente de facturación"), "{}", crossing.markdown());
+    assert_eq!(crossing.related_note().map(|note| note.lines().count()), Some(2));
 }

@@ -163,6 +163,8 @@ fn handoff_of(args: &serde_json::Value) -> Option<serde_json::Value> {
 }
 
 /// The claims `source` writes under `related_agents`, at most `MAX_CLAIMS`. An entry that names no agent says nothing.
+/// A bare name is a claim with no relation: it is not dropped in silence, so the confirmation card can say that the
+/// handoff will not mention that agent and why.
 fn claims_in(source: &serde_json::Value) -> Vec<RelatedClaim> {
     let entries: Vec<&serde_json::Value> = match source.get("related_agents") {
         Some(serde_json::Value::Array(entries)) => entries.iter().collect(),
@@ -171,7 +173,10 @@ fn claims_in(source: &serde_json::Value) -> Vec<RelatedClaim> {
     };
     let said = |entry: &serde_json::Value, keys: &[&str]| keys.iter().find_map(|key| entry.get(*key).and_then(text_of)).unwrap_or_default();
     entries.into_iter().filter_map(|entry| {
-        let agent = said(entry, &["agent", "mission", "target", "session"]);
+        let agent = match entry {
+            serde_json::Value::String(name) => name.trim().to_owned(),
+            _ => said(entry, &["agent", "mission", "target", "session"]),
+        };
         (!agent.is_empty()).then(|| RelatedClaim { agent, relation: said(entry, &["relation", "why", "reason"]) })
     }).take(MAX_CLAIMS).collect()
 }
