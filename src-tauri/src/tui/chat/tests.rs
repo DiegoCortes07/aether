@@ -239,7 +239,7 @@ fn user_turns_are_compact_right_aligned_bubbles_with_a_reversible_long_message_f
     let mut log = Log::default();
     log.push(Entry::User(Sent { text: "una instrucción muy larga\nsegunda línea\ntercera línea\ncuarta línea\nquinta línea".into(), at: Some((21, 15)) }));
     let rendered = plain(&rows(&log, 80, 30));
-    assert!(rendered.iter().any(|line| line.contains("TÚ · 21:15")), "the available author and local time are explicit: {rendered:?}");
+    assert!(rendered[0].ends_with("─ 21:15 ─╮") && rendered.iter().all(|line| !line.contains("TÚ")), "the local time, when known, is part of the bubble's upper edge: {rendered:?}");
     assert!(rendered.iter().any(|line| line.contains("Mostrar 2 líneas más")), "only the first lines are shown with the exact remainder count: {rendered:?}");
     assert!(rendered.iter().all(|line| Line::from(line.as_str()).width() <= 80));
 }
@@ -260,29 +260,78 @@ fn a_single_long_user_line_folds_by_the_actual_wrapped_row_count() {
 }
 
 #[test]
-fn answer_annotations_render_only_reported_model_effort_and_elapsed_without_changing_reply_text() {
+fn an_answer_is_its_words_alone_and_what_was_reported_about_it_is_no_row_of_the_conversation() {
     let mut log = Log::from_history(&[turn("aether", "respuesta literal")]);
     assert!(log.annotate_answer(0, Some("modelo observado".into()), Some("high".into()), Some(1_250)));
     assert!(!log.annotate_answer(1, Some("otro".into()), None, None), "a non-answer index is rejected");
-    let visible = plain(&rows(&log, 80, 20)).join("\n");
-    assert!(visible.contains("AETHER") && visible.contains("modelo observado") && visible.contains("high") && visible.contains("1.3 s"), "{visible}");
+    let visible = plain(&rows(&log, 80, 20));
+    let said: Vec<_> = visible.iter().filter(|row| !row.trim().is_empty()).collect();
+    assert_eq!(said.len(), 1, "no header row above the answer and no row for its time under it: {visible:?}");
+    assert!(said[0].contains("✧ respuesta literal"), "{visible:?}");
+    let all = visible.join("\n");
+    assert!(!all.contains("AETHER") && !all.contains("modelo observado") && !all.contains("high") && !all.contains("1,2 s"), "{all}");
     assert_eq!(log.replies(), ["respuesta literal"], "presentation metadata never rewrites the answer");
 }
 
 #[test]
-fn source_footer_is_its_own_counted_fold_and_keeps_full_reference_text() {
-    let raw = "Fuentes de la respuesta\n\n## Fuentes consultadas (este turno)\n- [Guía](https://example.test/guide)\n- [API](https://example.test/api)";
+fn the_sources_of_a_turn_are_one_quiet_closed_row_until_they_are_opened() {
+    let raw = "Fuentes de la respuesta\n\n## Fuentes consultadas (este turno)\n- Guía (disponible): https://example.test/guide\n- Alertas (disponible): ¿error?";
     let mut log = Log::from_history(&[turn("aether", raw)]);
-    log.details.replies.push_back(details::Expansion::default());
-    assert!(log.annotate_answer(0, Some("observed".into()), None, Some(800)));
-    let collapsed = plain(&rows(&log, 90, 30)).join("\n");
-    assert!(collapsed.contains("▸ 2 fuentes consultadas"), "{collapsed}");
-    assert!(!collapsed.contains("example.test"), "the source body starts collapsed: {collapsed}");
+    assert!(log.annotate_answer(0, Some("observed".into()), Some("high".into()), Some(800)));
+    // Closed even under a reply that was being read while it arrived, which keeps every other section open, and
+    // whatever its rows say: a source that names an alert or an error is still a source.
     log.details.replies.back_mut().unwrap().keep_reading = true;
+    let lines = rows(&log, 90, 30);
+    let collapsed = plain(&lines).join("\n");
+    assert!(collapsed.contains("▸ 2 fuentes consultadas"), "{collapsed}");
+    assert!(!collapsed.contains("example.test") && !collapsed.contains("Alertas"), "the source body starts collapsed: {collapsed}");
+    assert!(!collapsed.contains("este turno") && !collapsed.contains("observed") && !collapsed.contains("800 ms"), "nothing about the answer is said unasked: {collapsed}");
+    let label = lines.iter().flat_map(|line| &line.spans).find(|span| span.content.contains("fuentes consultadas")).unwrap();
+    assert_eq!(label.style.fg, Some(MUTED), "a footnote, not a heading");
+    assert!(!label.style.add_modifier.contains(Modifier::BOLD));
+    // Opened (its title is the third line of the reply), it lists every source and says what the turn reported.
+    log.details.replies.back_mut().unwrap().toggles.insert(2);
     let expanded = plain(&rows(&log, 90, 30)).join("\n");
-    assert!(expanded.contains("▾ 2 fuentes consultadas") && expanded.contains("https://example.test/guide") && expanded.contains("https://example.test/api"), "{expanded}");
+    assert!(expanded.contains("▾ 2 fuentes consultadas · observed · high · 800 ms"), "{expanded}");
+    assert!(expanded.contains("https://example.test/guide") && expanded.contains("Alertas (disponible): ¿error?"), "{expanded}");
+    assert!(rows(&log, 24, 60).iter().all(|line| line.width() <= 24), "the open title is cut to the width");
     assert_eq!(log.replies(), [raw], "the fold is presentation-only");
+    // One source is counted in the singular.
+    let one = Log::from_history(&[turn("aether", "Listo.\n\n### Fuentes consultadas (este turno)\n- Cuotas (disponible): lectura de hace 2 min")]);
+    let text = plain(&rows(&one, 90, 30)).join("\n");
+    assert!(text.contains("▸ 1 fuente consultada") && !text.contains("fuentes") && !text.contains("Cuotas"), "{text}");
 }
+
+#[test]
+fn an_answer_from_another_model_than_the_one_before_it_names_it_and_no_other_answer_does() {
+    let sourced = "Hecho.\n\n### Fuentes consultadas (este turno)\n- Cuotas (disponible): lectura";
+    let mut log = Log::from_history(&[turn("user", "uno"), turn("aether", "primera"), turn("user", "dos"), turn("aether", "segunda"), turn("user", "tres"), turn("aether", sourced), turn("user", "cuatro"), turn("aether", "cuarta")]);
+    for (index, model) in [(1, "modelo-a"), (3, "modelo-a"), (5, "modelo-b"), (7, "modelo-c")] {
+        assert!(log.annotate_answer(index, Some(model.into()), Some("high".into()), Some(900)));
+    }
+    let text = plain(&rows(&log, 80, 80));
+    let all = text.join("\n");
+    assert!(!all.contains("modelo-a"), "the first answer and one from the same model say nothing: {all}");
+    assert!(text.iter().any(|row| row.trim() == "▸ 1 fuente consultada · modelo-b"), "beside the closed sources: {all}");
+    let own = text.iter().position(|row| row.trim() == "modelo-c").unwrap_or_else(|| panic!("a quiet row of its own: {all}"));
+    assert!(text[own - 1].contains("cuarta"), "right under the answer it is about: {all}");
+    assert!(!all.contains("high") && !all.contains("900 ms"), "{all}");
+}
+
+#[test]
+fn two_blank_rows_part_one_turn_from_the_next_and_one_parts_the_question_from_its_answer() {
+    let log = Log::from_history(&[turn("user", "primera pregunta"), turn("aether", "primera respuesta"), turn("user", "segunda pregunta"), turn("aether", "segunda respuesta")]);
+    let text = plain(&rows(&log, 60, 40));
+    let blank = |from: usize| text[from..].iter().take_while(|row| row.trim().is_empty()).count();
+    let row = |words: &str| text.iter().position(|row| row.contains(words)).unwrap_or_else(|| panic!("{words}: {text:#?}"));
+    assert!(!text[0].trim().is_empty(), "nothing parts the first question from the top: {text:#?}");
+    assert_eq!(blank(row("primera respuesta") + 1), 2, "between two turns: {text:#?}");
+    // A bubble is its upper edge, its words and its lower edge.
+    assert_eq!(blank(row("primera pregunta") + 2), 1, "inside a turn: {text:#?}");
+    assert_eq!(blank(row("segunda pregunta") + 2), 1, "{text:#?}");
+    assert!(text.iter().all(|row| !row.contains("TÚ")), "the bubble says whose the message is: {text:#?}");
+}
+
 
 #[test]
 fn quoted_user_context_gets_a_violet_rail_without_changing_the_stored_quote() {
@@ -436,13 +485,13 @@ fn the_calls_of_a_turn_fold_to_one_quiet_row_with_total_time() {
     log.apply(&say("Sigue en curso.", true));
     let lines = rows(&log, 80, 20);
     let text = plain(&lines);
-    assert_eq!(text[4..], ["", " ▸ 10 pasos · agentes, sesiones, MCP y más · 2,3 s · 1 falló", "", " ✧ Sigue en curso."], "{text:#?}");
+    assert_eq!(text[3..], ["", " ▸ 10 pasos · agentes, sesiones, MCP y más · 2,3 s · 1 falló", "", " ✧ Sigue en curso."], "{text:#?}");
     let all = text.join("\n");
     for hidden in ["agent_tree", "session_read", "mcp_list", "git_status", "mission_status", "terminal_agents", "read_file", " ms", "×", "Respuesta"] {
         assert!(!all.contains(hidden), "{hidden}: {all}");
     }
     // Quiet: muted words, a faint separator and a failure the turn got over that is said, not shouted. Nothing bold.
-    let summary = &lines[5].spans;
+    let summary = &lines[4].spans;
     assert_eq!(summary.iter().map(|s| s.content.as_ref()).collect::<Vec<_>>(), [" ", "▸ ", "10 pasos", " · ", "agentes, sesiones, MCP y más · 2,3 s", " · ", "1 falló"]);
     assert_eq!([summary[1].style.fg, summary[2].style.fg, summary[3].style.fg, summary[4].style.fg], [Some(MUTED), Some(MUTED), Some(theme::FAINT), Some(MUTED)]);
     assert!(summary[6].style.fg == Some(theme::NEUTRAL) && summary.iter().all(|s| !s.style.add_modifier.contains(Modifier::BOLD) && s.style.bg == Some(NIGHT)), "{summary:?}");
@@ -451,8 +500,8 @@ fn the_calls_of_a_turn_fold_to_one_quiet_row_with_total_time() {
     // Opened, it says how many, how many failed and the time of all of them, over every call with its own.
     assert!(log.toggle_newest_activity());
     let open = plain(&rows(&log, 80, 30));
-    assert_eq!(open[5], " ▾ 10 pasos · 1 falló · 2,3 s");
-    assert!(open[6].starts_with("   ├ ✓  agent_tree ") && open[6].ends_with(" 12 ms"), "{open:#?}");
+    assert_eq!(open[4], " ▾ 10 pasos · 1 falló · 2,3 s");
+    assert!(open[5].starts_with("   ├ ✓  agent_tree ") && open[5].ends_with(" 12 ms"), "{open:#?}");
     assert!(open.iter().any(|row| row.starts_with("   ├ ✓  session_read ×2 ") && row.ends_with(" 18 ms")), "{open:#?}");
     assert!(open.iter().any(|row| row.starts_with("   ╰ ✕  read_file ") && row.ends_with("falló · 1 ms")), "{open:#?}");
     // An open trail stands apart from the answer under it.
@@ -515,12 +564,12 @@ fn a_call_that_waits_for_an_answer_is_never_folded_away_until_it_is_answered() {
     for card in [Card::Ask, Card::Keys] {
         log.set_card(card);
         let text = plain(&rows(&log, 70, 30));
-        assert!(text[5] == " ▸ 1 paso · proyectos · 3 ms" && text[6].is_empty() && text[7].contains("Iniciar agente") && !text.contains(&pending.to_owned()), "{card:?}: {text:#?}");
+        assert!(text[4] == " ▸ 1 paso · proyectos · 3 ms" && text[5].is_empty() && text[6].contains("Iniciar agente") && !text.contains(&pending.to_owned()), "{card:?}: {text:#?}");
     }
     // The question expired, or the user answered: it is one more step of the activity.
     log.set_card(Card::Expired);
     let text = plain(&rows(&log, 70, 30));
-    assert!(text[5].starts_with(" ▸ 2 pasos · proyectos y misiones") && !text.contains(&pending.to_owned()), "{text:#?}");
+    assert!(text[4].starts_with(" ▸ 2 pasos · proyectos y misiones") && !text.contains(&pending.to_owned()), "{text:#?}");
     log.set_card(Card::Keys);
     log.push(Entry::User("sí".into()));
     assert!(!plain(&rows(&log, 70, 30)).contains(&pending.to_owned()));
@@ -534,7 +583,7 @@ fn a_call_that_waits_for_an_answer_is_never_folded_away_until_it_is_answered() {
     log.wait_tool("dispatch_mission", "esperando confirmación", Some("C:/proj"));
     log.apply(&card_with_parts(&[], "¿lo hago?"));
     let text = plain(&rows(&log, 70, 30));
-    assert!(text[4].is_empty() && text[5].contains("Iniciar agente"), "{text:#?}");
+    assert!(text[3].is_empty() && text[4].contains("Iniciar agente"), "{text:#?}");
 }
 
 /// 2026-12-09: a call that failed inside a turn that went on is no alarm: its count is said in plain words. It is said
@@ -774,7 +823,7 @@ fn rows_have_a_small_margin_a_hanging_mark_and_a_blank_line_between_turns() {
     let text = plain(&lines);
     assert!(text.iter().all(|l| Line::from(l.as_str()).width() <= 30), "{text:?}");
     assert_eq!(text.iter().filter(|l| l.trim().is_empty()).count(), 1, "one blank line between the two turns: {text:?}");
-    assert!(text.iter().any(|l| l.contains("TÚ")), "user bubble has a discreet author label: {text:?}");
+    assert!(text.iter().all(|l| !l.contains("TÚ")), "the bubble itself says whose the message is: {text:?}");
     assert!(text.iter().any(|l| l.contains("❯ una pregunta")), "short message remains legible inside its bubble: {text:?}");
     // The answer: the mark heads the first row and the body hangs under the words («sangría de lectura cuidada»).
     let first = text.iter().position(|l| l.trim_start().starts_with('✧')).expect("mark");
@@ -1064,7 +1113,7 @@ fn completed_answer_after_tool_activity_has_a_clear_synthesis_boundary() {
         let lines = rows(&log, width, 60);
         let text = plain(&lines).join("\n");
         assert!(text.contains("Respuesta"), "{text}");
-        assert!(text.contains("▸ 2 pasos · memoria") && !text.contains("memory_") && text.to_lowercase().contains("fuentes consultadas"), "{text}");
+        assert!(text.contains("▸ 2 pasos · memoria") && !text.contains("memory_") && text.contains("▸ 1 fuente consultada"), "{text}");
         let label = lines.iter().flat_map(|l| &l.spans).find(|s| s.content.contains("Respuesta")).unwrap();
         assert!(label.style.add_modifier.contains(Modifier::BOLD));
         assert!(lines.iter().all(|l| l.width() <= width));
@@ -1270,10 +1319,10 @@ fn the_options_of_an_answer_are_a_selector_that_hugs_it() {
     assert_eq!(text[2], "   ─●─  1  Publicar ahora   ─●─  2  Esperar a las pruebas   ─●─  3  Cancelar");
     assert!(lines.iter().flat_map(|line| &line.spans).all(|span| span.style.bg == Some(NIGHT) || span.content.trim().len() == 1), "on the night, but for the key caps");
     assert_eq!(log.open_options().map(<[String]>::to_vec), Some(vec!["Publicar ahora".to_owned(), "Esperar a las pruebas".to_owned(), "Cancelar".to_owned()]));
-    // The next turn stands apart from it by the usual blank row.
+    // The next turn stands apart from it by the two blank rows that part turns.
     log.push(Entry::User("otra cosa".into()));
     let text = plain(&rows(&log, 100, 20));
-    assert!(text[3].trim().is_empty() && text[4].contains("TÚ") && text[6].contains("❯ otra cosa"), "{text:?}");
+    assert!(text[3].trim().is_empty() && text[4].trim().is_empty() && text[5].trim() == "╭─────────╮" && text[6].contains("❯ otra cosa"), "{text:?}");
 }
 
 #[test]
@@ -1834,29 +1883,35 @@ fn a_step_that_closed_keeps_the_rows_of_its_draft_in_grey() {
 // ---- The user's turn (chat-design-proposals, proposal 5) --------------------------------------------------------
 
 #[test]
-fn the_time_of_the_users_turn_stands_alone_at_the_right_of_its_first_row() {
+fn the_time_of_the_users_turn_is_part_of_the_upper_edge_of_its_bubble() {
     let sent = |text: &str, at| { let mut log = Log::default(); log.push(Entry::User(Sent { text: text.into(), at })); log };
     let long = "revisa el módulo del selector y dime si conserva el contraste\n  y el resto";
     let lines = rows(&sent(long, Some((9, 5))), 50, 20);
     let text = plain(&lines);
-    assert!(text[0].contains("TÚ · 09:05"), "time belongs to the discreet author label: {text:?}");
-    assert!(text.iter().any(|row| row.contains("❯ revisa el módulo del selector")), "message remains independently readable: {text:?}");
+    assert!(text[0].trim_start().starts_with('╭') && text[0].ends_with("─ 09:05 ─╮"), "the time costs no row of its own: {text:?}");
+    assert!(text[1].contains("❯ revisa el módulo del selector"), "the message is the row under the edge: {text:?}");
+    assert!(text.iter().all(|row| !row.contains("TÚ")), "{text:?}");
     let time = lines[0].spans.iter().find(|s| s.content.contains("09:05")).unwrap();
-    assert_eq!((time.style.fg, time.style.bg), (Some(theme::MUTED), Some(NIGHT)));
+    assert_eq!((time.style.fg, time.style.bg), (Some(theme::MUTED), Some(USER_BG)));
+    assert_eq!(lines[0].width(), lines.last().unwrap().width(), "both edges are one width, time or not: {text:#?}");
     for width in 6..80 {
         for at in [None, Some((23, 59))] {
             let lines = rows(&sent(long, at), width, 60);
             assert!(lines.iter().all(|line| line.width() <= width), "{width}: {:#?}", plain(&lines));
-            assert_eq!(plain(&lines).concat().contains("23:59"), at.is_some() && width >= cells("TÚ · 23:59") + 2 * MARGIN,
-                "{width}: time is retained only when the header fits");
+            // A bubble takes up to four fifths of the row; the time needs eleven cells of it to keep its corners.
+            assert_eq!(plain(&lines).concat().contains("23:59"), at.is_some() && ((width - 2 * MARGIN) * 4 / 5).max(1) >= 11,
+                "{width}: time is retained only when the edge has room for it");
         }
     }
+    // A message shorter than its time is as wide as the time needs; one with no time keeps a plain edge.
+    assert_eq!(plain(&rows(&sent("ok", Some((7, 3))), 60, 20))[0].trim(), "╭─ 07:03 ─╮");
+    assert_eq!(plain(&rows(&sent("ok", None), 60, 20))[0].trim(), "╭──╮");
     // Two messages that say the same at two times are not the same rows.
     let mut log = sent("igual", Some((10, 0)));
     log.push(Entry::User(Sent { text: "igual".into(), at: Some((10, 1)) }));
     let text = plain(&rows(&log, 60, 20));
-    let labels: Vec<_> = text.iter().filter(|line| line.contains("TÚ ·")).map(|line| line.trim()).collect();
-    assert_eq!(labels, ["TÚ · 10:00", "TÚ · 10:01"]);
+    let edges: Vec<_> = text.iter().filter(|line| line.contains('╭')).map(|line| line.trim()).collect();
+    assert_eq!(edges, ["╭─ 10:00 ─╮", "╭─ 10:01 ─╮"]);
 }
 
 // ---- Code and tables (chat-design-proposals, proposal 7) --------------------------------------------------------

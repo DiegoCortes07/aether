@@ -1159,13 +1159,15 @@ fn a_message_of_the_users_says_the_time_it_was_sent_at() {
     let all = all_rail(&panel);
     let lines: Vec<_> = all.lines().collect();
     let body_row = |words: &str| lines.iter().position(|row| row.contains(words)).unwrap_or_else(|| panic!("{words}: {all}"));
-    let header = |body: usize| lines[..body].iter().rev().find(|row| row.contains("TÚ"));
+    // The time is in the upper edge of the bubble, the row above its words.
+    let edge = |body: usize| lines[body - 1];
     let with_time = body_row("❯ con hora");
-    assert!(header(with_time).is_some_and(|row| row.contains(&clock(stored))), "{all}");
+    assert!(edge(with_time).contains('╭') && edge(with_time).contains(&clock(stored)), "{all}");
     let without_time = body_row("❯ sin hora");
-    assert!(header(without_time).is_some_and(|row| !row.contains(':')), "{all}");
+    assert!(edge(without_time).contains('╭') && !edge(without_time).contains(':'), "{all}");
     let recent = body_row("❯ recién enviado");
-    assert!([before, after].iter().any(|ms| header(recent).is_some_and(|row| row.contains(&clock(*ms)))), "{all}");
+    assert!([before, after].iter().any(|ms| edge(recent).contains(&clock(*ms))), "{all}");
+    assert!(!all.contains("TÚ"), "{all}");
 }
 
 /// chat-design-proposals, proposal 7: the newest answer's last block says how it is copied, and only on the screen: the
@@ -1581,10 +1583,10 @@ fn messages_sit_at_a_small_left_margin_and_use_the_width() {
     let (rows, inner) = screen(120, 40, &long_chat());
     let text: Vec<String> = rows.iter().map(|row| text_of(row)).collect();
     let answer_starts: Vec<usize> = text.iter().filter_map(|r| r.find('✧')).collect();
-    let user_starts: Vec<usize> = text.iter().filter(|r| r.contains("TÚ")).map(|r| r.find('T').unwrap()).collect();
+    let user_ends: Vec<usize> = text.iter().filter(|r| r.contains("❯ mensaje número")).map(|r| r.trim_end().chars().count()).collect();
     assert!(answer_starts.len() >= 2, "historical answer marks remain at the readable left margin: {answer_starts:?}");
     assert!(answer_starts.iter().all(|s| *s <= 4), "assistant content uses the available width: {answer_starts:?}");
-    assert!(!user_starts.is_empty() && user_starts.iter().all(|s| *s > usize::from(inner.width) / 2), "user authors are right aligned: {user_starts:?}");
+    assert!(!user_ends.is_empty() && user_ends.iter().all(|end| *end + 4 >= usize::from(inner.width)), "the user's messages are right aligned: {user_ends:?} of {}", inner.width);
     let widest = rows.iter().map(|r| text_of(r).trim_end().chars().count()).max().unwrap();
     assert!(widest > usize::from(inner.width) / 2, "full width, not a narrow column: {widest}");
 }

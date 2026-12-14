@@ -449,10 +449,10 @@ struct Rendering {
 }
 
 impl Rendering {
-    fn new(entry: &Entry, width: usize, place: Place, meta: Option<&details::AnswerMeta>) -> Self {
+    fn new(entry: &Entry, width: usize, place: Place) -> Self {
         let mut hits = Vec::new();
         let mut headings = Vec::new();
-        let lines = entry_lines(entry, width, place, meta, &mut hits, &mut headings);
+        let lines = entry_lines(entry, width, place, &mut hits, &mut headings);
         #[cfg(test)]
         super::perf::layout_entry_miss(entry, lines.len());
         Self { width, lines, hits, headings }
@@ -460,7 +460,9 @@ impl Rendering {
 
     fn draw(&self, hits: &mut Vec<selector::Hit>, view: &mut details::View<'_>) -> Vec<Line<'static>> {
         hits.extend_from_slice(&self.hits);
-        if self.headings.is_empty() { self.lines.clone() } else { view.project(&self.lines, &self.headings) }
+        let mut lines = if self.headings.is_empty() { self.lines.clone() } else { view.project(&self.lines, &self.headings) };
+        view.close(&mut lines);
+        lines
     }
 }
 
@@ -487,7 +489,7 @@ impl Laid {
     }
 
     /// `entry_lines`, laid out once for an entry, a width and a place.
-    fn lines(&mut self, entry: &Entry, width: usize, place: Place, meta: Option<&details::AnswerMeta>, hits: &mut Vec<selector::Hit>, view: &mut details::View<'_>) -> Vec<Line<'static>> {
+    fn lines(&mut self, entry: &Entry, width: usize, place: Place, hits: &mut Vec<selector::Hit>, view: &mut details::View<'_>) -> Vec<Line<'static>> {
         let (pass, key) = (self.pass, Self::key(entry));
         if let Some(slot) = self.slots.get_mut(&key).and_then(|slots| slots.iter_mut().find(|slot| slot.place == place && slot.entry == *entry)) {
             slot.seen = pass;
@@ -495,7 +497,7 @@ impl Laid {
                 if let Some(other) = slot.alternate.as_mut().filter(|other| other.width == width) {
                     std::mem::swap(&mut slot.latest, other);
                 } else {
-                    let previous = std::mem::replace(&mut slot.latest, Rendering::new(entry, width, place, meta));
+                    let previous = std::mem::replace(&mut slot.latest, Rendering::new(entry, width, place));
                     if slot.alternate.is_some() || self.renderings < LAID_MAX {
                         self.renderings += usize::from(slot.alternate.replace(previous).is_none());
                     }
@@ -526,10 +528,10 @@ impl Laid {
             if let Entry::Aether { text, is_final: false } = entry {
                 self.render_draft(entry, text, width)
             } else {
-                Rendering::new(entry, width, place, meta)
+                Rendering::new(entry, width, place)
             }
         } else {
-            Rendering::new(entry, width, place, meta)
+            Rendering::new(entry, width, place)
         };
         let lines = latest.draw(hits, view);
         self.slots.entry(key).or_default().push(Slot { entry: entry.clone(), place, latest, alternate: None, seen: pass });
@@ -1043,6 +1045,12 @@ impl Log {
             }
         }
         changed
+    }
+
+    /// The model that gave the newest answer before the entry `index`, when one was reported.
+    fn answered_before(&self, index: usize) -> Option<&str> {
+        self.details.answer_meta.iter().filter(|(at, meta)| **at < index && meta.model.is_some())
+            .max_by_key(|(at, _)| **at).and_then(|(_, meta)| meta.model.as_deref())
     }
 
     /// Attach facts reported for one finished assistant entry. Missing values stay unknown.
@@ -2357,7 +2365,7 @@ fn extend_trail(lines: &mut [Line<'static>]) {
 
 /// The lines of one entry for `width` columns (margin included), in its `place`. An entry whose selector is open adds
 /// the cells of its buttons to `hits`, in its own rows and columns.
-fn entry_lines(entry: &Entry, width: usize, place: Place, meta: Option<&details::AnswerMeta>, hits: &mut Vec<selector::Hit>, headings: &mut Vec<details::Heading>) -> Vec<Line<'static>> {
+fn entry_lines(entry: &Entry, width: usize, place: Place, hits: &mut Vec<selector::Hit>, headings: &mut Vec<details::Heading>) -> Vec<Line<'static>> {
     let inner = width.saturating_sub(2 * MARGIN).max(1);
     let muted = Style::new().fg(MUTED).bg(NIGHT);
     let aether = base().fg(LAVENDER);
@@ -2368,23 +2376,9 @@ fn entry_lines(entry: &Entry, width: usize, place: Place, meta: Option<&details:
             line.spans.insert(0, margin());
             line
         }).collect(),
-        Entry::Aether { text, is_final: true } => {
-            let mut lines = headed(answer_body(text, inner, headings), aether.add_modifier(Modifier::BOLD));
-            if let Some(meta) = meta {
-                if meta.model.is_some() || meta.effort.is_some() {
-                    // Detail ranges refer to body rows, so the two inserted header rows
-                    // must also move the fold targets and their click locations.
-                    for heading in headings.iter_mut() {
-                        heading.first += 2;
-                        heading.body += 2;
-                        heading.end += 2;
-                    }
-                    lines.splice(0..0, [speakers::answer_header(meta.model.as_deref(), meta.effort.as_deref()), Line::default()]);
-                }
-                if let Some(elapsed) = meta.elapsed_ms { lines.push(speakers::response_time(elapsed)); }
-            }
-            lines
-        }
+        // An answer is its words under AETHER's mark. What the engine reported about it is not a row of the
+        // conversation: `details::View` says it beside the sources, once they are opened.
+        Entry::Aether { text, is_final: true } => headed(answer_body(text, inner, headings), aether.add_modifier(Modifier::BOLD)),
         Entry::Aether { text, is_final: false } if place.draft => {
             let mut lines = markdown(&provisional(text), inner, Paper::CHAT);
             mute_sources_footer(&mut lines);
@@ -2653,9 +2647,16 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, mut noted: Option<
         // A call that waits says so on its row, unless its question is an open card below it: then the card says it.
         let carded = fold == Fold::Pending && open_card.is_some_and(|card| card > index);
         if matches!(entry, Entry::Aether { is_final: true, .. }) { reply = reply.saturating_sub(1); }
-        let mut view = details::View { reply, state: &log.details, titles: Vec::new() };
         let meta = log.details.answer_meta.get(&index);
-        let mut lines = if fold == Fold::Hidden || carded { Vec::new() } else { laid.lines(entry, width, place, meta, &mut hits, &mut view) };
+        let mut view = details::View {
+            reply,
+            state: &log.details,
+            titles: Vec::new(),
+            room: width.saturating_sub(2 * MARGIN + INDENT),
+            facts: meta.and_then(speakers::answer_facts),
+            switched: meta.and_then(|meta| meta.model.as_deref()).filter(|model| log.answered_before(index).is_some_and(|before| before != *model)).map(str::to_owned),
+        };
+        let mut lines = if fold == Fold::Hidden || carded { Vec::new() } else { laid.lines(entry, width, place, &mut hits, &mut view) };
         let previous = index.checked_sub(1).and_then(|i| log.entries.get(i));
         // What stands above the answer and could be read as part of it: an open trail, or a step said on the way (right
         // above it, or above the activity that followed). Under a closed activity alone the answer's own mark is enough.
@@ -2675,6 +2676,10 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, mut noted: Option<
         // suggestions hug. (Nor under a call with no row and no summary above it, nor under closed suggestions: they
         // stand for nothing on the screen.)
         let content_rows = lines.len();
+        // A question opens a turn: a second blank row above it parts it from the turn before, which the single row
+        // between the parts of one turn does not. Above the question, so the rows of every other entry stay its own.
+        let lead = usize::from(matches!(entry, Entry::User(_)) && index > 0 && !lines.is_empty());
+        if lead > 0 { lines.insert(0, Line::default()); }
         let unseen = (carded && !matches!(previous, Some(Entry::Tool { .. }))) || matches!(entry, Entry::Suggestions { open: false, .. });
         if !unseen && newer.is_some_and(|n| !matches!((entry, n), (Entry::Tool { .. }, Entry::Tool { .. }) | (_, Entry::Options { .. } | Entry::Suggestions { open: true, .. }))) {
             lines.push(Line::default());
@@ -2722,7 +2727,8 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, mut noted: Option<
                 noted.titles.push(title);
             }
             if matches!(entry, Entry::User(_)) && !lines.is_empty() {
-                noted.questions.push(below - 1);
+                // The first row of the bubble, under the row that parts the turns.
+                noted.questions.push(below - 1 - lead);
                 if let Entry::User(sent) = entry {
                     let expanded = log.details.user_expanded.contains(&index);
                     let (_, hidden) = speakers::user_lines(sent, width.saturating_sub(2 * MARGIN).max(1), expanded);
