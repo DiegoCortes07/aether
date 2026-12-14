@@ -242,6 +242,20 @@ fn rig(replies: &[&str], settings: AutonomySettings) -> Rig {
 }
 
 #[test]
+fn regenerate_is_one_text_only_completion_without_history_or_dispatch() {
+    let r = rig(&[r#"{"say":"Versión nueva"}"#, r#"{"say":"Hecho","calls":[{"tool":"send","args":{}}]}"#], none());
+    let history = r.aether.history().len();
+    let (text, model) = r.aether.regenerate_text("Respuesta anterior").unwrap();
+    assert_eq!((text.as_str(), model.as_str()), ("Versión nueva", "seq"));
+    assert_eq!(r.prompts().len(), 1);
+    assert!(r.prompts()[0].contains("Respuesta anterior"));
+    assert!(r.aether.regenerate_text("No ejecutar").is_err());
+    assert_eq!(r.prompts().len(), 2);
+    assert_eq!(r.aether.history().len(), history);
+    assert!(r.events.lock().unwrap().iter().all(|e| !matches!(e, AetherEvent::Tool { .. } | AetherEvent::Confirm { .. })));
+}
+
+#[test]
 fn long_model_reply_survives_final_event_and_persistence() {
     let mut expected = String::from("START_REPLY\n");
     for n in 1..=250 {
