@@ -414,7 +414,7 @@ fn the_rail_is_one_list_of_marks_icons_names_and_a_dot_per_sub_agent_with_the_cu
     let codex_line = line_id(&tree, "x");
     let list = rail(&tree, Some(codex_line), 24);
     let rows = drawn(&list, 24);
-    assert_eq!(list.height, 4 + 6 * 3 + 3, "four headings, three rows per session, and a row between projects: {rows:#?}");
+    assert_eq!(list.height, 4 + 6 * 2 + 3, "four headings, two rows per session with no observed title, and a row between projects: {rows:#?}");
     assert!(list.marks.iter().all(|mark| mark.x == 0 && mark.width() <= 24), "{rows:#?}");
     for observed in ["espera permiso", "gpt-5.3", "3m", "50m"] {
         assert!(rows.iter().any(|row| row.contains(observed)), "observed card data {observed}: {rows:#?}");
@@ -434,7 +434,8 @@ fn the_rail_is_one_list_of_marks_icons_names_and_a_dot_per_sub_agent_with_the_cu
     assert_eq!(style_of(codex, CURSOR.trim_end()).fg, Some(theme::identity_of("codex", None).color));
     assert_eq!(codex.width(), 24, "the pane is as wide as the rail");
     assert!(codex.spans.iter().all(|s| s.style.bg.is_some()), "{:?}", text(codex));
-    assert_eq!(list.selected, Some(mark_of(&list, codex_line).y..mark_of(&list, codex_line).y + 3));
+    // Its card is two rows: nobody observed a title for it, so it has no row for one.
+    assert_eq!(list.selected, Some(mark_of(&list, codex_line).y..mark_of(&list, codex_line).y + 2));
     assert!(mark_of(&list, line_id(&tree, "a")).spans.iter().any(|s| s.content == "×" && s.style.fg == Some(theme::RUBY)));
     assert!(mark_of(&list, line_id(&tree, "o")).turning && !mark_of(&list, line_id(&tree, "d")).turning);
 }
@@ -454,7 +455,7 @@ fn standing_on_a_session_of_the_rail_lists_its_sub_agents_instead_of_its_dots() 
     }
     assert!(text(mark_of(&list, review_line)).contains("├ review-risk"));
     assert_eq!(list.selected, Some(mark_of(&list, review_line).y..mark_of(&list, review_line).y + 1));
-    assert_eq!(list.height, 4 + 6 * 3 + 3 + 3, "expanded cards preserve every selected child row: {}", list.height);
+    assert_eq!(list.height, 4 + 6 * 2 + 3 + 3, "expanded cards preserve every selected child row: {}", list.height);
 }
 
 /// bandeja-riel-orbita S12: one moon per root session of the rail, in its order, with what its agent does, its brand's
@@ -513,7 +514,7 @@ fn rail_rows(fleet: &[RadarRow], selected: Option<usize>) -> Vec<String> {
 }
 
 #[test]
-fn a_rail_agent_card_shows_its_observed_title_and_state_on_three_selectable_rows() {
+fn a_rail_agent_card_shows_its_observed_title_and_state_and_every_row_of_it_selects_the_session() {
     crate::tui::interface::set(crate::tui::interface::Interface::Rail);
     let agent = nicked(row("task", 0, "claude", "aether", "waiting-permission", 2), Some("migrar tests"), Some("Bash"));
     let lines = tree(&[agent], &HashSet::new());
@@ -523,6 +524,13 @@ fn a_rail_agent_card_shows_its_observed_title_and_state_on_three_selectable_rows
     assert!(rows.iter().any(|line| line.contains("espera")), "state is words as well as a glyph: {rows:#?}");
     assert_eq!(list.marks.iter().filter(|mark| mark.line == Some(1)).count(), 3, "every card row selects the same stable session id");
     assert_eq!(list.selected, Some(1..4), "the selection range covers the whole card");
+    // A session whose title was not observed has no row for it: its card is the two rows that say something.
+    let untitled = tree(&[row("task", 0, "claude", "aether", "waiting-permission", 2)], &HashSet::new());
+    let list = rail(&untitled, Some(1), 24);
+    let rows = drawn(&list, 24);
+    assert!(rows.iter().all(|line| !line.contains("no observada")), "{rows:#?}");
+    assert_eq!(list.marks.iter().filter(|mark| mark.line == Some(1)).count(), 2, "{rows:#?}");
+    assert_eq!(list.selected, Some(1..3), "the selection range covers the whole card");
 }
 
 #[test]
@@ -542,7 +550,7 @@ fn attention_families_move_first_without_detaching_their_subagents() {
     let expanded = rail(&lines, Some(3), 24);
     let quiet_rows: Vec<usize> = expanded.marks.iter().filter(|mark| mark.line == Some(3)).map(|mark| mark.y).collect();
     let child = mark_of(&expanded, 4).y;
-    assert_eq!(child, quiet_rows[2] + 1, "the opened sub-agent stays under all three rows of its parent card");
+    assert_eq!(Some(child), quiet_rows.last().map(|row| row + 1), "the opened sub-agent stays under every row of its parent card");
 }
 
 #[test]
