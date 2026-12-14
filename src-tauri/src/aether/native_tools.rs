@@ -126,7 +126,7 @@ fn rules_with(intro: &str) -> String {
         if trimmed.starts_with("Reply with ONE JSON object") {
             in_envelope = true;
             out.push_str(intro);
-            out.push_str("- Every model turn costs time: call every read you already know you need in the same turn, in parallel, never one call per turn. When you have what you need, answer in plain prose for the user (no JSON).\n");
+            out.push_str("- Every model turn costs time: call every read you already know you need in the same turn, in parallel, never one call per turn. When you have what you need, answer the user directly in the AETHER voice (no JSON).\n");
             out.push_str("- Complete EVERY part of the user's request: a tool call, confirmation, or launch notice never finishes a request that still has pending questions, explanations, or authorized actions. Respect explicit order: when the user asks for an explanation or answer BEFORE an action or agent launch (for example «dime X, y luego crea un agente...»), write the complete answer to X before calling the action tool so the user sees it before any confirmation card. When an action comes first and more steps or questions remain, list the remaining steps with propose_tasks and continue once the action resolves. Launching an agent only starts it; it never finishes independent questions or steps.\n");
             continue;
         }
