@@ -117,48 +117,109 @@ fn safe_agent(text: &str) -> Option<String> {
 }
 
 struct Worker {
-    latest: Arc<RwLock<Snapshot>>,
-    activity_pending: Arc<AtomicBool>,
+    latest: RwLock<Arc<Snapshot>>,
+    activity_pending: AtomicBool,
+    changed: AtomicBool,
 }
 
-static WORKER: OnceLock<Worker> = OnceLock::new();
+static WORKER: OnceLock<Arc<Worker>> = OnceLock::new();
 
-fn worker() -> &'static Worker {
+// Clicks and selection must use the same geometry as the last drawn frame,
+// even when the sampler finishes between a draw and a mouse event.
+thread_local! {
+    static FRAME: std::cell::RefCell<Arc<Snapshot>> = Default::default();
+}
+
+/// Only a live interactive session may observe the machine's queue.
+pub(super) fn start() {
     WORKER.get_or_init(|| {
-        let latest = Arc::new(RwLock::new(Snapshot::default()));
-        let activity_pending = Arc::new(AtomicBool::new(false));
-        let latest_thread = Arc::clone(&latest);
-        let activity_thread = Arc::clone(&activity_pending);
+        let worker = Arc::new(Worker {
+            latest: RwLock::default(),
+            activity_pending: AtomicBool::new(false),
+            changed: AtomicBool::new(false),
+        });
+        let sampler = Arc::clone(&worker);
         let _ = std::thread::Builder::new()
             .name("aether-coordinator-view".into())
             .spawn(move || loop {
                 let sample = aether_worktrees::semaphore::coordinator::snapshot()
-                    .map(Snapshot::parse).unwrap_or_default();
-                if let Ok(mut cached) = latest_thread.write() {
-                    *cached = sample;
+                    .map(Snapshot::parse)
+                    .unwrap_or_default();
+                if let Ok(mut cached) = sampler.latest.write() {
+                    if (cached.active || sample.active) && **cached != sample {
+                        *cached = Arc::new(sample);
+                        sampler.changed.store(true, Ordering::Release);
+                    }
                 }
-                if activity_thread.swap(false, Ordering::AcqRel) {
+                if sampler.activity_pending.swap(false, Ordering::AcqRel) {
                     aether_worktrees::semaphore::coordinator::mark_activity();
                 }
                 std::thread::sleep(SAMPLE_EVERY);
             });
-        Worker {
-            latest,
-            activity_pending,
-        }
-    })
+        worker
+    });
 }
 
-/// Latest observed state; the first call starts the single background sampler.
-pub(in crate::tui) fn latest() -> Snapshot {
-    worker()
-        .latest
-        .read()
-        .map(|snapshot| snapshot.clone())
-        .unwrap_or_default()
+pub(super) fn changed() -> bool {
+    WORKER
+        .get()
+        .is_some_and(|worker| worker.changed.load(Ordering::Acquire))
+}
+
+pub(super) fn begin_frame() {
+    if let Some(worker) = WORKER.get() {
+        if worker.changed.swap(false, Ordering::AcqRel) {
+            if let Ok(snapshot) = worker.latest.read() {
+                FRAME.set(Arc::clone(&snapshot));
+            }
+        }
+    }
+}
+
+pub(super) fn latest() -> Arc<Snapshot> {
+    FRAME.with_borrow(Arc::clone)
 }
 
 /// Signal actual keyboard, paste, or deliberate pointer input without doing I/O on the TUI thread.
 pub(in crate::tui) fn user_activity() {
-    worker().activity_pending.store(true, Ordering::Release);
+    if let Some(worker) = WORKER.get() {
+        worker.activity_pending.store(true, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn standalone_frames_and_synthetic_input_never_start_a_host_sampler() {
+        user_activity();
+        begin_frame();
+        assert_eq!(*latest(), Snapshot::default());
+        assert!(WORKER.get().is_none());
+    }
+
+    #[test]
+    fn a_visible_queue_reserves_chat_rows_only_in_the_classic_right_column() {
+        use crate::tui::{
+            chat_pane,
+            layout::{self, Screen},
+        };
+        use ratatui::layout::Rect;
+        let area = Rect::new(0, 0, 120, 40);
+        let Screen::Panels(p) = layout::layout_for(area, false) else {
+            panic!("classic layout")
+        };
+        let attached = layout::attached(area, 1, false).unwrap().panels();
+        let current = Snapshot::parse(serde_json::json!({"queue":[
+            {"agent":"alpha", "kind":"light", "state":"waiting"}
+        ]}));
+        let previous = FRAME.replace(Arc::new(current));
+        let chat = chat_pane(&p);
+        assert_eq!(chat.y, p.aether.y + 6);
+        assert_eq!(chat.bottom(), p.aether.bottom());
+        assert_eq!(chat_pane(&attached), attached.aether);
+        FRAME.set(previous);
+        assert_eq!(chat_pane(&p), p.aether);
+    }
 }

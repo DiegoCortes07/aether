@@ -175,6 +175,7 @@ pub(crate) fn run() -> i32 {
         // First run: one quiet note suggesting `/setup` while no engine can answer; it never blocks the radar or quitting.
         panel.offer_setup_once();
         let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+        coordinator::start();
         // The panel is dropped (a running turn cancelled and joined, bounded) before `shutdown` restores the terminal.
         run_loop_chat(&mut terminal, next_event, || Stop::hud(&*session), |last| Stop::mirror(&*session, last), Some(panel), key_saved, || {})
     };
@@ -2244,6 +2245,7 @@ where
     let draw = |terminal: &mut Terminal<B>, state: &State, hud: Option<&HudModel>, board: &Board, picker: &Picker, panel: Option<&Panel>, selection: Option<&mut selection::Selection>, attached: Option<&mut terminal_view::Attached>| {
         #[cfg(all(test, windows))]
         let _draw = perf::hosted_latency::timer("draw");
+        coordinator::begin_frame();
         let mut text = String::new();
         terminal
             .draw(|frame| {
@@ -2321,6 +2323,7 @@ where
         }
         // A turn poll or animation frame (`motion.rs`), not the idle work.
         let mut framed = false;
+        dirty |= coordinator::changed();
         let is_break = |event: &Event| matches!(event, Event::Key(key) if matches!(keys::paste_key(*key), Some(keys::PasteKey::Break(_))));
         let event = match ahead.pop_front() {
             Some(event) => {
@@ -3605,7 +3608,7 @@ fn render_panels(frame: &mut Frame, p: &layout::Panels, state: &State, content: 
 /// enough rows to remain useful. Smaller screens keep the existing full-height chat.
 fn chat_pane(p: &layout::Panels) -> Rect {
     let area = p.aether;
-    if layout::is_rail(p) || area.x == p.radar.x || area.width < 24 || area.height < 14 || !coordinator::latest().active {
+    if p.radar.is_empty() || layout::is_rail(p) || area.x == p.radar.x || area.width < 24 || area.height < 14 || !coordinator::latest().active {
         return area;
     }
     Rect::new(area.x, area.y + 6, area.width, area.height - 6)
