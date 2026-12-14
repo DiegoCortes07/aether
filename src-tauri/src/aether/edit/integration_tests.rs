@@ -654,6 +654,20 @@ fn autonomy_t3_handoff_is_read_from_the_shapes_models_send() {
     }
 }
 
+// handoffs-con-contexto S1, S3: a delegation with edits on opens with the frame and says where the mission works, and
+// carries no section the model did not write.
+#[test]
+fn autonomy_t3_delegation_handoff_opens_with_the_frame_and_says_where_the_mission_works() {
+    let (rig, base) = t3_rig(&[serde_json::json!({"task":"Fix it","handoff":{"objective":"Fix the retry"}})]);
+    rig.aether.say("Arregla el reintento").unwrap();
+    assert!(rig.aether.say("sí").unwrap().reply.starts_with("Hecho."));
+    let entry = std::fs::read_dir(base.join("aether/handoffs")).unwrap().next().unwrap().unwrap();
+    let md = std::fs::read_to_string(entry.path()).unwrap();
+    assert!(md.starts_with(&format!("# AETHER handoff\n\n{}", super::handoff::FRAME)), "{md}");
+    assert!(md.contains("\n\n## project\n\n- Repositorio: ") && md.contains(&format!("\n\n## constraints\n\n{}\n\n", super::handoff::PROTECTIONS)), "{md}");
+    assert!(!md.contains("## context\n") && !md.contains("## plan\n") && !md.contains("## acceptance\n"), "nothing the model did not write: {md}");
+}
+
 #[test]
 fn autonomy_t3_refused_handoff_names_what_is_missing_and_the_turn_does_not_end_on_it() {
     // Only the objective is required (the task stands in for it): a call with neither is the one still refused.

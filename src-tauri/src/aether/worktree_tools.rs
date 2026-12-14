@@ -1160,6 +1160,20 @@ pub(in crate::aether) mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
+    // handoffs-con-contexto S3: the handoff of a conflict resolution is AETHER's own. What binds is in its constraints
+    // and its acceptance; its procedure is no user's, so it reads as ideas, and nothing says where the mission works
+    // or quotes a request.
+    #[test]
+    fn conflict_resolution_handoff_keeps_its_conditions_and_reads_its_procedure_as_ideas() {
+        use crate::aether::edit::handoff::{FRAME, PLAN_IDEAS, PROTECTIONS};
+        let brief = conflict_handoff_brief("feat/a", "main", "aether/resolver-a-1a2b3c", &["src/lib.rs".to_owned()]);
+        let md = Handoff::build_unrecorded(brief, Path::new("."), None).unwrap().markdown().to_owned();
+        assert!(md.starts_with(&format!("# AETHER handoff\n\n{FRAME}\n\n## objective\n\nResolver los conflictos reales de merge")), "{md}");
+        assert!(md.contains(&format!("preserva la intención de ambos lados.\n\n{PROTECTIONS}\n\n## format\n\n")), "{md}");
+        assert!(md.contains(&format!("\n\n## plan\n\n{PLAN_IDEAS}\n\n1) Revisar los marcadores de conflicto")), "{md}");
+        assert!(md.contains("\n\n## acceptance\n\nCero marcadores de conflicto") && !md.contains("## project") && !md.contains("## related_agents") && !md.contains("## user_request"), "{md}");
+    }
+
     struct Script {
         replies: Mutex<VecDeque<String>>,
     }
