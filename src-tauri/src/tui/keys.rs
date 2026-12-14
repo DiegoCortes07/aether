@@ -6,8 +6,9 @@
 //!    while typing. A repeated `q`, `Enter`, `Esc`... never fires an action twice.
 //! 2. Ctrl+C (terminal-manager S7), before every other rule: a second press within `QUIT_WINDOW_MS` of an armed one is
 //!    `Quit`. Otherwise, under a modal or in the secret entry it arms the quit (`QuitArmed`: the bar reads «Pulsa Ctrl+C
-//!    otra vez para salir»); in the history search it leaves the search; in input focus with text it clears the input
-//!    (Ctrl+Z brings it back); with a running turn (`State::busy`, set by the loop) it cancels it (`CancelTurn`, as Ctrl+X);
+//!    otra vez para salir»); in the history search it leaves the search; in chat it dismisses a pending quote first,
+//!    keeping the draft; otherwise in input focus it clears typed text (Ctrl+Z brings it back); with a running turn
+//!    (`State::busy`, set by the loop) it cancels it (`CancelTurn`, as Ctrl+X);
 //!    else it arms the quit. Ctrl+D with an empty input arms or confirms the quit the same way. Any other key press disarms;
 //!    releases and held repeats do not. The loop tells the time (`State::now_ms`) and clears an expired arm
 //!    (`expire_quit`). `q` in navigation still quits at once.
@@ -910,6 +911,10 @@ impl State {
         // The radar filter being typed is cleared, as a typed line is (rule 16).
         if self.filter_typing() {
             self.filter = None;
+            return Action::Redraw;
+        }
+        // Only the chat composer shows the quote, not the slash or shell command editor.
+        if super::wraps_draft(self) && self.quote.take().is_some() {
             return Action::Redraw;
         }
         if self.focus == Focus::Input && !self.input.is_empty() {
