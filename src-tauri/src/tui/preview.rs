@@ -353,6 +353,131 @@ fn scene_of(w: u16, h: u16, state: &State, with_data: bool, panel: &Panel, prepa
     html(terminal.backend().buffer())
 }
 
+/// The cells of `buf` as the bytes a terminal draws them with (24-bit colours, bold, dim, reversed), one row a line:
+/// what `write_the_frames` saves, to look at a scene in a real terminal, with that terminal's own font and glyphs.
+fn ansi(buf: &Buffer) -> String {
+    let paint = |color: Color, ground: u8| match color {
+        Color::Rgb(r, g, b) => format!("{ground};2;{r};{g};{b}"),
+        _ => (ground + 1).to_string(),
+    };
+    let mut out = String::new();
+    for y in 0..buf.area.height {
+        let mut skip = false;
+        for x in 0..buf.area.width {
+            if std::mem::take(&mut skip) {
+                continue;
+            }
+            let cell = &buf[(x, y)];
+            skip = ratatui::text::Span::raw(cell.symbol()).width() > 1;
+            let mut codes = vec!["0".to_owned(), paint(cell.fg, 38), paint(cell.bg, 48)];
+            for (modifier, code) in [(Modifier::BOLD, "1"), (Modifier::DIM, "2"), (Modifier::ITALIC, "3"), (Modifier::UNDERLINED, "4"), (Modifier::REVERSED, "7")] {
+                if cell.modifier.contains(modifier) {
+                    codes.push(code.to_owned());
+                }
+            }
+            let _ = write!(out, "\x1b[{}m{}", codes.join(";"), cell.symbol());
+        }
+        out.push_str("\x1b[0m");
+        if y + 1 < buf.area.height {
+            out.push_str("\r\n");
+        }
+    }
+    out
+}
+
+/// «Riel · Órbita» as a start with every provider read draws it, `w`×`h`: the six quota rows of a full account, the
+/// sample `fleet` in the rail or nobody (`quiet`), and a conversation of one question and its answer.
+/// The short conversation of the frames: a greeting and its answer.
+fn greeting() -> Panel {
+    let turn = |role: &str, text: &str| AetherTurn { id: 0, ts: 0, role: role.into(), text: text.into() };
+    let (_tx, rx) = channel();
+    Panel::new(Arc::new(Sample), rx)
+        .seeded(&[turn("user", "hola aether, como vas?"), turn("aether", "¡Hola, Diego! Todo bien por acá.\n\nLas cinco grandes mejoras de Aether ya están integradas en `main`, sin cambios pendientes y sin alertas abiertas.\n\n¿Cómo vas tú?")])
+        .with_memory_state("available")
+}
+
+/// A conversation of three turns, as a session leaves it: answers of several paragraphs with the sources they read, a
+/// turn that used tools, and what the engine reported about each answer (model, effort and how long it took).
+fn conversation() -> Panel {
+    let turn = |role: &str, minute: u64, text: &str| AetherTurn { id: 0, ts: NOW + minute * MIN, role: role.into(), text: text.into() };
+    let (_, plain) = channel();
+    let (tx, rx) = crate::aether::console_queue::channel();
+    let mut panel = Panel::new(Arc::new(Sample), plain).seeded(&[
+        turn("user", 0, "¿en qué quedó la misión del chat?"),
+        turn("aether", 1, "La misión **mejorar-chat** terminó ayer y su rama ya está integrada en `main`.\n\nQuedaron tres cambios: el árbol de herramientas plegado en una fila, las respuestas con su marca y el aviso de contexto. La verificación completa pasó antes de integrar.\n\n### Fuentes consultadas (este turno)\n- Misiones (disponible): estado de mejorar-chat\n- Estado de Git (disponible): rama y último commit de C:/work/aether\n- Verificación (disponible): último resultado guardado"),
+        turn("user", 4, "¿y cómo van las cuotas?"),
+        turn("aether", 5, "Vas bien: a Claude le queda el 58 % de la ventana de cinco horas y a Codex toda. La única baja es la semanal de Claude, con 22 %.\n\n### Fuentes consultadas (este turno)\n- Cuotas (disponible): lectura de hace 2 min"),
+        turn("user", 9, "revisa qué está haciendo el agente de hackamine y dime si necesita algo de mí"),
+    ]);
+    panel.set_console_events(rx);
+    let mut at = std::time::Instant::now();
+    let mut send = |event: AetherEvent, after_ms: u64, argument: Option<&str>| {
+        at += std::time::Duration::from_millis(after_ms);
+        tx.send(crate::aether::ConsoleMessage::Event(crate::aether::ConsoleEvent { event, emitted_at: at, argument: argument.map(str::to_owned), duration_ms: None })).unwrap();
+    };
+    for (tool, took, argument) in [("agent_tree", 12, None), ("session_read", 140, Some("s1")), ("git_status", 900, Some("C:/work/hackamine2026"))] {
+        send(AetherEvent::ToolStart { tool: tool.into(), summary: String::new() }, 0, None);
+        send(AetherEvent::Tool { tool: tool.into(), ok: true, summary: String::new() }, took, argument);
+    }
+    send(AetherEvent::Say { text: "El agente de **hackamine2026** está esperando tu permiso para ejecutar un comando.\n\n- Quiere correr `npm run build` en la rama `feat/mapa`\n- Lleva 4 minutos detenido en esa pregunta\n- No hay conflictos ni cambios sin guardar\n\nSi le das el permiso, sigue solo; no necesita nada más de ti.\n\n### Fuentes consultadas (este turno)\n- Árbol de agentes (disponible): 3 sesiones observadas\n- Historial de sesión (Claude, disponible): página original acotada; no sesión completa\n- Estado de Git (disponible): rama feat/mapa de C:/work/hackamine2026".into(), is_final: true }, 60, None);
+    panel.poll();
+    std::mem::forget(tx);
+    panel.answered_by("deepseek-v4-flash", Some("high"), &[2_300, 1_250, 8_400]).with_memory_state("available")
+}
+
+fn rail_frame(w: u16, h: u16, state: &State, quiet: bool, panel: &Panel) -> Buffer {
+    let window = |label: &str, mins: u64, used: f64, resets: u64| UsageWindow { label: label.into(), used_percent: used, window_mins: Some(mins), resets_at: Some(NOW + resets) };
+    let mut plans = usage();
+    plans.push(PlanUsage {
+        agent: Agent::Agy,
+        plan: None,
+        windows: vec![window("Gem 5h", 300, 0.0, 0), window("Gem Sem", 10_080, 9.0, 7_000 * MIN), window("3P 5h", 300, 0.0, 0), window("3P Sem", 10_080, 16.0, 8_000 * MIN)],
+        updated_ms: NOW - 1_467 * MIN,
+        source: "t".into(),
+    });
+    let go = crate::opencode_go_usage::Report::Ok { windows: vec![window("5 hours", 300, 0.0, 200 * MIN), window("Weekly", 10_080, 0.0, 9_000 * MIN), window("Monthly", 43_200, 22.0, 36_000 * MIN)], limited: Vec::new(), updated_ms: NOW };
+    let balance = crate::deepseek_balance::Report::Ok { available: true, currency: "USD".into(), total: 0.09, granted: 0.0, topped_up: 0.09, updated_ms: NOW };
+    let spend = [crate::persistence::ApiSpend { provider: "anthropic-api".into(), today_micro_usd: 0, month_micro_usd: 22_040_000, month_unpriced: 0 }];
+    let hud = hud_model("Observador conectado", &plans, None, NOW).with_balance(Some(&balance)).with_opencode_go(Some(&go), NOW).with_spend(&spend);
+    let mut board = Board::default();
+    board.sync(Some(Mirror { key: [1, 0, 0], coverage: Coverage::Live, offset_min: -180, events: Some(if quiet { Vec::new() } else { fleet() }) }), NOW);
+    let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+    terminal.draw(|f| render_board_chat(f, state, Some(&hud), board.content(), &Picker::default(), Some(panel))).unwrap();
+    terminal.backend().buffer().clone()
+}
+
+/// Frames of «Riel · Órbita» for a real terminal, where the font, the half blocks and the colours are the ones the
+/// user sees (the HTML page approximates them). It is an ignored test and writes only where it is told:
+///
+/// ```text
+/// AETHER_TUI_FRAMES=<folder> cargo test --lib tui::preview::write_the_frames -- --ignored
+/// ```
+///
+/// One `<name>-<columns>x<rows>.ans` a scene and size (`AETHER_TUI_FRAME_SIZES`, as `255x62,140x44`, names other
+/// sizes); `type` one in a terminal at least that large to see it.
+#[test]
+#[ignore = "design preview: writes ANSI frames when AETHER_TUI_FRAMES names a folder"]
+fn write_the_frames() {
+    let Some(dir) = std::env::var_os("AETHER_TUI_FRAMES").map(std::path::PathBuf::from) else { return };
+    let sizes = std::env::var("AETHER_TUI_FRAME_SIZES").unwrap_or_else(|_| "255x62,200x50,140x44,110x40".into());
+    let sizes: Vec<(u16, u16)> = sizes.split(',').filter_map(|size| size.trim().split_once('x')).filter_map(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))).collect();
+    let mut typing = State::default();
+    typing.focus = Focus::Input;
+    typing.input = "quisiera mejorar la interfaz".into();
+    typing.cursor = typing.input.len();
+    std::fs::create_dir_all(&dir).unwrap();
+    for (w, h) in sizes {
+        let (short, long, mut opened) = (greeting(), conversation(), conversation());
+        // The sources of an answer in view, opened as Alt+O opens them: a frame first, so the panel knows its rows.
+        rail(|| { rail_frame(w, h, &typing, false, &opened); String::new() });
+        opened.detail_key(false);
+        for (name, state, quiet, panel) in [("sin-agentes", &typing, true, &short), ("escribiendo", &typing, false, &short), ("navegando", &State::default(), false, &short), ("conversacion", &typing, false, &long), ("fuentes-abiertas", &typing, false, &opened)] {
+            let frame = rail(|| ansi(&rail_frame(w, h, state, quiet, panel)));
+            std::fs::write(dir.join(format!("{name}-{w}x{h}.ans")), frame).unwrap();
+        }
+    }
+}
+
 /// The turn of `activity` opened the way the key opens it: drawn folded first, so the panel knows its view, then Ctrl+O.
 fn activity_opened(w: u16, h: u16, state: &State) -> String {
     let mut panel = activity(false);
