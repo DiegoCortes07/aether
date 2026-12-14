@@ -20,6 +20,8 @@ pub(super) const MAX_QUEUED: usize = 8;
 const LEFT_CHARS: usize = 700;
 const MAX_STEPS_QUEUED: usize = 8;
 const TASK_CHARS: usize = 160;
+/// Full clause budget kept for continuation prompts so long questions are not cut before the model reads them.
+const STEP_FULL_CHARS: usize = 600;
 
 /// Sequence words inside quoted instructions or code are content of the enclosing step.
 fn request_words(request: &str) -> Vec<(usize, &str, bool)> {
@@ -127,62 +129,359 @@ pub(super) fn clean_steps(items: impl IntoIterator<Item = String>) -> Vec<String
 
 fn step_label(item: &str) -> String { clean(item, TASK_CHARS).trim().to_owned() }
 
-/// A request for prose is not an action slot. In particular a queued tool cannot
+fn step_full(item: &str) -> String { clean(item, STEP_FULL_CHARS).trim().to_owned() }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StepKind {
+    Action,
+    Read,
+    Reply,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PlanStep {
+    pub(super) text: String,
+    pub(super) kind: StepKind,
+}
+
+impl PlanStep {
+    pub(super) fn new(item: &str) -> Option<Self> {
+        let text = step_full(item);
+        if text.is_empty() { return None; }
+        let kind = classify_step(&text);
+        Some(Self { text, kind })
+    }
+
+    pub(super) fn label(&self) -> String { step_label(&self.text) }
+}
+
+fn clean_clause(text: &str) -> &str {
+    text.trim_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ':' | '.'))
+}
+
+fn first_word_lower(text: &str) -> String {
+    text.trim_start_matches(|c: char| !c.is_alphabetic())
+        .split(|c: char| !c.is_alphabetic())
+        .next()
+        .unwrap_or("")
+        .to_lowercase()
+}
+
+fn has_unquoted_question_mark(text: &str) -> bool {
+    request_words(text).into_iter().any(|(_, word, outside)| outside && word.contains('?'))
+}
+
+/// Strip leading discourse fillers («solo», «aparte», «también», «por cierto», …) when classifying intent.
+fn strip_discourse_openers(text: &str) -> &str {
+    let mut cur = clean_clause(text);
+    loop {
+        let lower = cur.to_lowercase();
+        let mut stripped = None;
+        for prefix in [
+            "por cierto", "otra cosa", "by the way", "before that", "antes de eso",
+            "solo", "sólo", "antes", "aparte", "también", "tambien", "además", "ademas",
+            "primero", "just", "also", "besides", "btw", "first",
+        ] {
+            if let Some(rest) = lower.strip_prefix(prefix) {
+                if rest.is_empty() || rest.starts_with(|c: char| !c.is_alphabetic()) {
+                    let next = clean_clause(&cur[prefix.len()..]);
+                    if !next.is_empty() {
+                        stripped = Some(next);
+                        break;
+                    }
+                }
+            }
+        }
+        match stripped {
+            Some(next) => cur = next,
+            None => return cur,
+        }
+    }
+}
+
+fn is_action_verb_word(word: &str) -> bool {
+    matches!(word,
+        "crea" | "crear" | "creas" | "lanza" | "lanzar" | "lanzas"
+        | "inicia" | "iniciar" | "inicias" | "despacha" | "despachar"
+        | "arranca" | "arrancar" | "abre" | "abrir" | "genera" | "generar" | "generas"
+        | "borra" | "borrar" | "elimina" | "eliminar" | "oculta" | "ocultar"
+        | "edita" | "editar" | "modifica" | "modificar" | "corrige" | "corregir"
+        | "ejecuta" | "ejecutar" | "corre" | "correr" | "detén" | "deten" | "detener"
+        | "para" | "parar" | "envía" | "envia" | "enviar" | "dile" | "pon" | "deja"
+        | "encarga" | "encárgale" | "encargale" | "mergea" | "integra" | "publica"
+        | "start" | "launch" | "create" | "spawn" | "dispatch" | "open"
+        | "delete" | "hide" | "edit" | "fix" | "run" | "stop" | "send" | "merge" | "push"
+    )
+}
+
+/// Strictly imperative action opener (never infinitive or subjunctive inside a single task brief).
+fn is_action_imperative(text: &str) -> bool {
+    let trimmed = strip_discourse_openers(text);
+    let first = first_word_lower(trimmed);
+    matches!(first.as_str(),
+        "crea" | "lanza" | "inicia" | "despacha" | "arranca" | "abre" | "genera"
+        | "borra" | "elimina" | "oculta" | "edita" | "modifica" | "corrige"
+        | "ejecuta" | "corre" | "detén" | "deten" | "para" | "envía" | "envia" | "dile"
+        | "pon" | "deja" | "encarga" | "encárgale" | "encargale" | "mergea" | "integra" | "publica"
+        | "start" | "launch" | "create" | "spawn" | "dispatch" | "open"
+        | "delete" | "hide" | "edit" | "fix" | "run" | "stop" | "send" | "merge" | "push"
+    )
+}
+
+/// Strictly imperative read verb (excludes infinitives «revisar» and subjunctives «revise» that belong to an agent brief).
+fn is_imperative_read(text: &str) -> bool {
+    let trimmed = strip_discourse_openers(text);
+    let first = first_word_lower(trimmed);
+    matches!(first.as_str(),
+        "revisa" | "lee" | "mira" | "comprueba" | "verifica" | "busca"
+        | "lista" | "muestra" | "inspecciona" | "checa" | "chequea"
+        | "check" | "read" | "inspect" | "list" | "show" | "search" | "find" | "review" | "view"
+    )
+}
+
+/// A single polite question asking to perform one action («¿puedes crear un agente para X?») is not a separate consultation.
+fn is_polite_action_question(clause: &str) -> bool {
+    let lower = strip_discourse_openers(clause).trim_start_matches('¿').trim().to_lowercase();
+    let mut words = lower.split(|c: char| !c.is_alphabetic() && c != '\'').filter(|w| !w.is_empty());
+    let Some(first) = words.next() else { return false };
+    match first {
+        "puedes" | "podrías" | "podrias" | "pueden" | "me" => {
+            words.next().is_some_and(is_action_verb_word)
+        }
+        "can" | "could" | "would" => {
+            matches!(words.next(), Some("you")) && words.next().is_some_and(is_action_verb_word)
+        }
+        _ => false,
+    }
+}
+
+/// A request for prose/consultation is not an action slot. In particular a queued tool cannot
 /// satisfy it, and answering it must not let the model repeat the approved call.
 fn reply_step(step: &str) -> bool {
-    let first = step.split_whitespace().next().unwrap_or_default().to_lowercase();
-    first.starts_with('¿') || matches!(first.as_str(),
+    if is_polite_action_question(step) { return false; }
+    if has_unquoted_question_mark(step) { return true; }
+    let trimmed = strip_discourse_openers(step);
+    let lower = trimmed.to_lowercase();
+    if lower.starts_with('¿') { return true; }
+    for phrase in [
+        "una consulta", "una pregunta", "una duda", "mi duda", "tengo una duda", "tengo una pregunta",
+        "otra consulta", "otra pregunta", "one question", "quick question", "a question",
+        "quiero saber", "necesito saber", "me gustaría saber", "me gustaria saber",
+        "necesito alternativas", "necesito ideas", "want to know", "need to know", "let me know",
+        "can you tell", "could you tell", "do you know",
+    ] {
+        if let Some(rest) = lower.strip_prefix(phrase) {
+            if rest.is_empty() || rest.starts_with(|c: char| !c.is_alphabetic()) { return true; }
+        }
+    }
+    let mut words = lower.split(|c: char| !c.is_alphabetic()).filter(|w| !w.is_empty());
+    let Some(first) = words.next() else { return false };
+    let second = words.next().unwrap_or("");
+    matches!(first,
         "dame" | "dime" | "cuéntame" | "cuentame" | "explícame" | "explicame" | "explica" | "explicar"
         | "propón" | "propon" | "proponer" | "sugiere" | "sugerir" | "recomiéndame" | "recomiendame"
         | "responde" | "responder" | "resume" | "resumir" | "resúmeme" | "resumeme"
-        | "explain" | "suggest" | "recommend" | "summarize" | "answer" | "tell" | "give")
+        | "describe" | "describir" | "compara" | "comparar" | "analiza" | "analizar"
+        | "evalúa" | "evalua" | "evaluar" | "opina" | "opinar"
+        | "contéstame" | "contestame" | "aclárame" | "aclarame" | "aclara" | "confírmame" | "confirmame"
+        | "explain" | "suggest" | "recommend" | "summarize" | "answer" | "tell" | "give" | "compare" | "analyze" | "clarify"
+        | "qué" | "cuál" | "cual" | "cuáles" | "cuales" | "cómo" | "cuánto" | "cuanto" | "cuánta" | "cuanta" | "cuántos" | "cuantos"
+        | "dónde" | "donde" | "what" | "which" | "how" | "why" | "where" | "when" | "who"
+    ) || matches!((first, second),
+        ("por", "qué" | "que")
+        | ("que", "tanto" | "tanta" | "opinas" | "pasa" | "riesgos" | "alternativas" | "opciones" | "significa" | "limite" | "límite" | "diferencia")
+        | ("como", "funciona" | "hace" | "va" | "ves")
+    )
 }
 
-/// Recover an independent question or request for text, not every conjunction
-/// («revisa el menú y la barra»). Never use this heuristic to infer permission
-/// for a second action or to count launches in an explicit chain.
-fn requested_reply(request: &str) -> Option<String> {
-    let mut boundary = false;
-    for (offset, word, outside) in request_words(request) {
-        if outside && boundary && reply_step(word) {
-            return Some(step_label(&request[offset..]));
-        }
-        boundary = word.ends_with([',', ';', '.', '!', '?'])
-            || (outside && matches!(word.to_lowercase().as_str(), "y" | "and" | "también" | "tambien" | "además" | "ademas" | "also"));
+pub(super) fn classify_step(clause: &str) -> StepKind {
+    if reply_step(clause) { StepKind::Reply }
+    else if is_read_clause(clause) { StepKind::Read }
+    else { StepKind::Action }
+}
+
+/// Split a single non-sequenced chunk only at genuine unquoted multi-intent boundaries
+/// (never inside quotes, never noun coordinations like «el menú y la barra», never feature descriptions like T9).
+fn split_compound_chunk(chunk: &str) -> Vec<String> {
+    let words = request_words(chunk);
+    if words.len() < 3 {
+        let trimmed = clean_clause(chunk);
+        return if trimmed.is_empty() { Vec::new() } else { vec![trimmed.to_owned()] };
     }
-    None
+    let word_lower = |i: usize| words.get(i).filter(|&&(_, _, outside)| outside)
+        .map_or_else(String::new, |&(_, w, _)| clean_clause(w).to_lowercase());
+    let mut parts = Vec::new();
+    let mut from = 0usize;
+    let mut i = 1usize;
+    while i < words.len() {
+        let (start, _, outside) = words[i];
+        if !outside {
+            i += 1;
+            continue;
+        }
+        let prev = words[i - 1];
+        let prev_ended_q = prev.2 && prev.1.ends_with('?');
+        let prev_ended_sent = prev.2 && prev.1.ends_with(['.', ';', '!', '?']);
+        let w = word_lower(i);
+        let next = word_lower(i + 1);
+
+        // Case 1: Question followed by an independent action or read imperative.
+        // Trailing explanation after '?' (e.g. "por que siento que es poquisimo") stays attached to the question.
+        if prev_ended_q {
+            let skip_conj = matches!(w.as_str(), "y" | "and" | "pero" | "but") && i + 1 < words.len() && words[i + 1].2;
+            let tail_idx = if skip_conj { i + 1 } else { i };
+            let tail = clean_clause(&chunk[words[tail_idx].0..]);
+            let before = clean_clause(&chunk[from..start]);
+            if !before.is_empty() && !tail.is_empty() && (is_action_imperative(tail) || is_imperative_read(tail)) {
+                parts.push(before.to_owned());
+                from = words[tail_idx].0;
+                i = tail_idx + 1;
+                continue;
+            }
+        }
+
+        // Case 2: Unquoted discourse/conjunction pivot or sentence boundary.
+        let (pivot_width, drop_pivot) = match (w.as_str(), next.as_str()) {
+            ("sin", "embargo") => (2, true),
+            ("por", "cierto") | ("otra", "cosa") | ("by", "the") => (2, false),
+            ("y" | "and" | "pero" | "but" | "however" | "aunque", _) => (1, true),
+            ("también" | "tambien" | "además" | "ademas" | "aparte" | "also" | "besides" | "btw", _) => (1, false),
+            _ => (0, false),
+        };
+        if pivot_width > 0 || prev_ended_sent {
+            let suffix_idx = if pivot_width > 0 && drop_pivot { i + pivot_width } else { i };
+            if suffix_idx < words.len() && words[suffix_idx].2 {
+                let before = clean_clause(&chunk[from..start]);
+                let suffix = clean_clause(&chunk[words[suffix_idx].0..]);
+                if !before.is_empty() && !suffix.is_empty() {
+                    let before_kind = classify_step(before);
+                    let suffix_is_reply = reply_step(suffix);
+                    let split_reply_after = !matches!(before_kind, StepKind::Reply) && suffix_is_reply;
+                    let split_action_after = matches!(before_kind, StepKind::Reply | StepKind::Read) && is_action_imperative(suffix);
+                    let split_read_after = matches!(before_kind, StepKind::Action)
+                        && (pivot_width > 0 || prev_ended_sent)
+                        && is_imperative_read(suffix);
+                    if split_reply_after || split_action_after || split_read_after {
+                        parts.push(before.to_owned());
+                        from = words[suffix_idx].0;
+                        i = suffix_idx + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    let tail = clean_clause(&chunk[from..]);
+    if !tail.is_empty() { parts.push(tail.to_owned()); }
+    parts
 }
 
-/// Native calls are sequential. A proposal replaces the plan, and only an
-/// attended step (not a helper read or refusal) advances it.
-#[derive(Default)]
-pub(super) struct NativePlan(VecDeque<String>);
+/// Decompose a user request into ordered steps, honoring quotes, explicit sequence markers,
+/// consultations/questions with or without «¿», and preserving simple single-action requests intact.
+pub(super) fn decompose_request(request: &str) -> Vec<PlanStep> {
+    if paired_agent_scopes(request).is_some() {
+        return PlanStep::new(request).into_iter().collect();
+    }
+    let mut steps = Vec::new();
+    for chunk in split_chained_request(request) {
+        for part in split_compound_chunk(&chunk) {
+            if let Some(step) = PlanStep::new(&part) {
+                steps.push(step);
+            }
+        }
+    }
+    steps.truncate(MAX_STEPS_QUEUED);
+    steps
+}
 
-impl NativePlan {
-    pub(super) fn new(request: &str) -> Self {
-        let steps = split_chained_request(request);
-        if steps.len() > 1 { Self(clean_steps(steps).into()) } else { Self::default() }
+/// Ordered plan tracker shared by native and envelope turns. A proposal replaces the plan;
+/// calling an action attends the first Action step without deleting an earlier Reply step.
+#[derive(Clone, Default)]
+pub(super) struct PlanTracker {
+    steps: Vec<PlanStep>,
+}
+
+impl PlanTracker {
+    pub(super) fn new(request: &str) -> Self { Self::from_request(request) }
+
+    pub(super) fn from_request(request: &str) -> Self {
+        let steps = decompose_request(request);
+        if steps.len() > 1 { Self { steps } } else { Self::default() }
+    }
+
+    pub(super) fn from_steps(steps: Vec<PlanStep>) -> Self {
+        Self { steps: steps.into_iter().take(MAX_STEPS_QUEUED).collect() }
+    }
+
+    pub(super) fn from_strings(items: impl IntoIterator<Item = String>) -> Self {
+        let steps = items.into_iter().filter_map(|s| PlanStep::new(&s)).take(MAX_STEPS_QUEUED).collect();
+        Self { steps }
     }
 
     pub(super) fn replace(&mut self, steps: &[String]) {
-        self.0 = steps.iter().cloned().collect();
+        self.steps = steps.iter().filter_map(|s| PlanStep::new(s)).take(MAX_STEPS_QUEUED).collect();
     }
 
-    pub(super) fn attend(&mut self, call: &Call) {
-        if self.0.front().is_some_and(|step| !reply_step(step)
-            && (!READ_ONLY_TOOLS.contains(&call.tool.as_str()) || is_read_clause(step))) {
-            self.0.pop_front();
+    pub(super) fn is_empty(&self) -> bool { self.steps.is_empty() }
+
+    pub(super) fn steps(&self) -> &[PlanStep] { &self.steps }
+
+    pub(super) fn labels(&self) -> Vec<String> { self.steps.iter().map(PlanStep::label).collect() }
+
+    pub(super) fn full_texts(&self) -> Vec<String> { self.steps.iter().map(|s| s.text.clone()).collect() }
+
+    /// A prose/answer step explicitly requested BEFORE a subsequent action step («dime X, y luego crea un agente»).
+    pub(super) fn preceding_reply(&self) -> Option<&PlanStep> {
+        let first = self.steps.first()?;
+        (first.kind == StepKind::Reply && self.steps.iter().skip(1).any(|s| s.kind == StepKind::Action)).then_some(first)
+    }
+
+    /// Marks leading Reply steps as answered once substantive prose has been delivered before an action.
+    pub(super) fn mark_leading_replies_answered(&mut self) -> Vec<String> {
+        let mut attended = Vec::new();
+        while self.steps.first().is_some_and(|s| s.kind == StepKind::Reply) {
+            attended.push(self.steps.remove(0).label());
         }
+        attended
     }
 
-    pub(super) fn after_ask(mut self, asking: &Call, later: &[Call]) -> Vec<String> {
-        self.attend(asking);
+    pub(super) fn attend(&mut self, call: &Call) { let _ = self.attend_call(call); }
+
+    /// Attends the matching step for `call`: read-only calls attend a leading Read step;
+    /// action calls attend the first Action step (never silently deleting an unanswered Reply step).
+    pub(super) fn attend_call(&mut self, call: &Call) -> Option<String> {
+        if READ_ONLY_TOOLS.contains(&call.tool.as_str()) {
+            if self.steps.first().is_some_and(|s| s.kind == StepKind::Read) {
+                return Some(self.steps.remove(0).label());
+            }
+            return None;
+        }
+        let pos = self.steps.iter().position(|s| s.kind == StepKind::Action)?;
+        Some(self.steps.remove(pos).label())
+    }
+
+    pub(super) fn after_ask(self, asking: &Call, later: &[Call]) -> Vec<String> {
+        self.after_ask_steps(asking, later).into_iter().map(|s| s.text).collect()
+    }
+
+    pub(super) fn after_ask_steps(mut self, asking: &Call, later: &[Call]) -> Vec<PlanStep> {
+        self.attend_call(asking);
         for call in later.iter().filter(|c| !READ_ONLY_TOOLS.contains(&c.tool.as_str())) {
-            self.attend(call);
+            self.attend_call(call);
         }
-        self.0.into()
+        self.steps
     }
+
+    pub(super) fn has_unattended_action_or_read(&self) -> bool {
+        self.steps.iter().any(|s| matches!(s.kind, StepKind::Action | StepKind::Read))
+    }
+
+    pub(super) fn into_steps(self) -> Vec<PlanStep> { self.steps }
 }
+
+/// Backward-compatible alias for native turns while migrating callers.
+pub(super) type NativePlan = PlanTracker;
 
 /// Leading inspection verbs identify read-only clauses so helper reads do not consume action steps.
 pub(super) fn is_read_clause(clause: &str) -> bool {
@@ -295,6 +594,7 @@ impl MissingAgent {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum PairContinuation<'a> { Recover(&'a MissingAgent), NoMoreLaunches }
 
 impl<'a> PairContinuation<'a> {
@@ -306,6 +606,39 @@ impl<'a> PairContinuation<'a> {
         match self {
             Self::Recover(agent) => !READ_ONLY_TOOLS.contains(&call.tool.as_str()) && !agent.matches(call),
             Self::NoMoreLaunches => LAUNCH_TOOLS.contains(&call.tool.as_str()),
+        }
+    }
+}
+
+/// Gate applied to a continuation turn across both native MCP and envelope transports.
+#[derive(Clone, Copy, Default)]
+pub(super) enum ToolGate<'a> {
+    #[default]
+    Normal,
+    /// Only read-only and presentation tools may run; mutating/launch tools are blocked so resolved actions never repeat.
+    ReadOnlyOnly,
+    Pair(PairContinuation<'a>),
+}
+
+impl<'a> ToolGate<'a> {
+    pub(super) fn missing(&self) -> Option<&'a MissingAgent> {
+        match self {
+            Self::Pair(pair) => pair.missing(),
+            _ => None,
+        }
+    }
+
+    pub(super) fn is_read_only_only(&self) -> bool { matches!(self, Self::ReadOnlyOnly) }
+
+    pub(super) fn is_pair(&self) -> bool { matches!(self, Self::Pair(_)) }
+
+    pub(super) fn block_reason(&self, call: &Call) -> Option<&'static str> {
+        match self {
+            Self::Normal => None,
+            Self::ReadOnlyOnly => (!READ_ONLY_TOOLS.contains(&call.tool.as_str()))
+                .then_some("La acción anterior ya se resolvió; esta continuación solo responde o consulta lo pendiente sin repetir ni iniciar acciones."),
+            Self::Pair(pair) => pair.blocks(call)
+                .then_some("Esta continuación solo permite proponer el agente del encargo pendiente; no repitas el ya iniciado ni cambies su alcance."),
         }
     }
 }
@@ -322,7 +655,7 @@ pub(super) struct Backlog {
     calls: VecDeque<Call>,
     /// The action calls of the reply past `MAX_QUEUED`.
     overflow: Vec<Call>,
-    steps: VecDeque<String>,
+    steps: VecDeque<PlanStep>,
     missing_agent: Option<MissingAgent>,
     /// The first approval is still open (`Some(true)`), or this paired backlog is already past it (`Some(false)`).
     pair_waiting: Option<bool>,
@@ -340,6 +673,14 @@ impl Backlog {
     /// What the turn of `request` leaves when its call `asking` asks: `later` are the calls of the same reply after that
     /// one, `unrun` the actions the turn had left refused. `None` when it leaves nothing.
     pub(super) fn after_ask(request: &str, profile: Option<&str>, asking: &Call, later: &[Call], unrun: &[(String, String)], remaining_steps: &[String]) -> Option<Self> {
+        let steps: Vec<PlanStep> = remaining_steps.iter().filter_map(|s| PlanStep::new(s)).take(MAX_STEPS_QUEUED).collect();
+        Self::after_ask_steps(request, profile, asking, later, unrun, &steps, !remaining_steps.is_empty())
+    }
+
+    pub(super) fn after_ask_steps(
+        request: &str, profile: Option<&str>, asking: &Call, later: &[Call], unrun: &[(String, String)],
+        remaining_steps: &[PlanStep], explicit_plan: bool,
+    ) -> Option<Self> {
         // A live test is a single independently approved plan, not a backlog of model actions.
         if asking.tool == super::live_test_tools::PLAN_TOOL { return None; }
         let mut actions = later.iter().filter(|call| !READ_ONLY_TOOLS.contains(&call.tool.as_str())).cloned();
@@ -347,15 +688,44 @@ impl Backlog {
         let overflow: Vec<Call> = actions.collect();
         let refused = unrun.iter().filter(|(_, why)| !why.starts_with("Bloqueado por seguridad")).cloned().collect();
         let total = calls.len() + 1;
-        let mut steps: VecDeque<_> = clean_steps(remaining_steps.iter().cloned()).into();
+        let mut steps: VecDeque<PlanStep> = remaining_steps.iter().take(MAX_STEPS_QUEUED).cloned().collect();
         let missing_agent = MissingAgent::after_ask(request, asking);
-        if missing_agent.is_none() && steps.is_empty() {
-            steps.extend(requested_reply(request));
+        if missing_agent.is_none() && steps.is_empty() && !explicit_plan {
+            let inferred = PlanTracker::from_request(request).after_ask_steps(asking, later);
+            steps.extend(inferred);
         }
         let pair_waiting = missing_agent.as_ref().map(|_| true);
         let mut backlog = Self { question: String::new(), request: request.to_owned(), original: None, profile: profile.map(str::to_owned), calls, overflow, steps, missing_agent, pair_waiting, refused, attended: 1, total, transport: "envelope" };
         backlog.asked(&asking.tool);
         (backlog.has_calls() || backlog.unfinished()).then_some(backlog)
+    }
+
+    /// When a confirmation expires, queued or dependent actions must never auto-run; preserve only
+    /// independent prose/consultation/read steps while noting any dropped actions for the ledger.
+    pub(super) fn independent_after_expiry(mut self) -> (Option<Self>, Option<String>) {
+        let mut independent = VecDeque::new();
+        let mut dropped_steps = VecDeque::new();
+        for step in self.steps.drain(..) {
+            if matches!(step.kind, StepKind::Reply | StepKind::Read) {
+                independent.push_back(step);
+            } else {
+                dropped_steps.push_back(step);
+            }
+        }
+        self.steps = dropped_steps;
+        let dropped_note = self.left_note();
+        if independent.is_empty() {
+            return (None, dropped_note);
+        }
+        self.calls.clear();
+        self.overflow.clear();
+        self.refused.clear();
+        self.missing_agent = None;
+        self.pair_waiting = None;
+        self.steps = independent;
+        self.attended = 1;
+        self.total = 1;
+        (Some(self), dropped_note)
     }
 
     pub(super) fn with_original(mut self, original: Option<&str>) -> Self {
@@ -414,7 +784,7 @@ impl Backlog {
     pub(super) fn pending_labels(&self) -> Vec<String> {
         bounded_labels(self.calls.iter().chain(&self.overflow).map(call_label)
             .chain(self.refused.iter().map(|(tool, why)| format!("{tool} ({why})")))
-            .chain(self.steps.iter().cloned()).chain(self.missing_agent.iter()
+            .chain(self.steps.iter().map(PlanStep::label)).chain(self.missing_agent.iter()
                 .filter(|agent| !self.calls.iter().any(|call| agent.matches(call))).map(MissingAgent::note)), 3 * MAX_QUEUED)
     }
 
@@ -422,7 +792,7 @@ impl Backlog {
     /// one of them does not consume a later clause that has yet to get a call of its own.
     pub(super) fn edit_remaining_steps(&self) -> Vec<String> {
         if !self.has_steps() { return Vec::new(); }
-        self.calls.iter().chain(&self.overflow).take(MAX_QUEUED).map(call_label).chain(self.steps.iter().cloned()).collect()
+        self.calls.iter().chain(&self.overflow).take(MAX_QUEUED).map(call_label).chain(self.steps.iter().map(|s| s.text.clone())).collect()
     }
 
     fn should_continue(&self, ran: bool) -> bool {
@@ -476,7 +846,7 @@ impl Backlog {
         let each = (LEFT_CHARS / (self.calls.len() + self.overflow.len()).max(1)).max(80);
         let mut items: Vec<String> = self.calls.iter().chain(&self.overflow).map(|call| call_text(call, each)).collect();
         items.extend(self.refused.iter().take(3).map(|(tool, why)| format!("{tool} (se rechazó: {})", clean(why, 120))));
-        items.extend(self.steps.iter().cloned());
+        items.extend(self.steps.iter().map(PlanStep::label));
         items.extend(self.missing_agent.iter().map(MissingAgent::note));
         Some(format!("quedaron sin hacer estos encargos de la petición «{}», en cola tras una pregunta que se cerró: {}", clean(&self.request, 200), items.join("; ")))
     }
@@ -576,6 +946,21 @@ impl Aether {
         None
     }
 
+    /// The backlog that waits behind `question`, taken out when the question expired: queued/dependent actions
+    /// are dropped and noted for the ledger, while independent prose/consultation/read steps are preserved.
+    pub(super) fn take_backlog_on_expiry(&self, question: Option<&str>) -> Option<Backlog> {
+        let backlog = self.backlog.lock().unwrap().take()?;
+        if question != Some(backlog.question.as_str()) {
+            self.publish_tasks(Vec::new());
+            self.note_left(&backlog);
+            return None;
+        }
+        let (independent, dropped_note) = backlog.independent_after_expiry();
+        if let Some(note) = dropped_note { self.ledger.note(&note); }
+        if independent.is_none() { self.publish_tasks(Vec::new()); }
+        independent
+    }
+
     /// Drops what waits, in silence: «parar todo», `forget`, a new conversation, a new model turn.
     pub(super) fn drop_backlog(&self) {
         *self.backlog.lock().unwrap() = None;
@@ -583,10 +968,23 @@ impl Aether {
     }
 
     /// Pending work excludes the call currently running or waiting for confirmation.
-    /// An expired question clears its waiting backlog so no stale tasks remain visible.
+    /// An expired question hides stale waiting tasks from the UI; if the expired confirmation is still in `pending`
+    /// awaiting a late answer, independent prose/read steps stay ready to answer on that reply while queued actions close.
     pub fn pending_tasks(&self) -> Vec<String> {
         if self.backlog.lock().unwrap().is_some() && self.question_expires().is_none() {
-            self.close_backlog();
+            let still_pending = self.pending.lock().unwrap().is_some();
+            if still_pending {
+                let mut slot = self.backlog.lock().unwrap();
+                if let Some(backlog) = slot.take() {
+                    let (independent, dropped_note) = backlog.independent_after_expiry();
+                    *slot = independent;
+                    drop(slot);
+                    if let Some(note) = dropped_note { self.ledger.note(&note); }
+                }
+                self.publish_tasks(Vec::new());
+            } else {
+                self.close_backlog();
+            }
         }
         self.live_tasks.lock().unwrap().clone()
     }
@@ -703,13 +1101,13 @@ impl Aether {
         if let Some(agent) = missing { seeds.push(agent.seed()); }
         let pair = missing.map(PairContinuation::Recover)
             .or_else(|| backlog.pair_waiting.map(|_| PairContinuation::NoMoreLaunches));
-        let mut remaining: Vec<_> = backlog.overflow.iter().take(MAX_QUEUED).map(call_label).chain(backlog.steps).collect();
-        // The last envelope step never dispatches calls. Move prose into the
-        // prompt, not the action counter: the final answer itself completes it.
-        let answer_only = !remaining.is_empty() && remaining.iter().all(|s| reply_step(s))
+        let mut remaining: Vec<String> = backlog.overflow.iter().take(MAX_QUEUED).map(call_label)
+            .chain(backlog.steps.iter().map(|s| s.text.clone())).collect();
+        let read_or_reply_only = !backlog.steps.is_empty()
+            && backlog.steps.iter().all(|s| matches!(s.kind, StepKind::Reply | StepKind::Read))
             && backlog.overflow.is_empty() && (!ran || backlog.refused.is_empty()) && missing.is_none();
-        let limit = if answer_only {
-            seeds.push(format!("[AETHER] Answer only the remaining request(s) in text: {}. Do not repeat any action or call tools.\n", remaining.join("; ")));
+        let limit = if read_or_reply_only {
+            seeds.push(format!("[AETHER] Answer only the remaining request(s): {}. Do not repeat any action or launch.\n", remaining.join("; ")));
             remaining.clear();
             1
         } else { CONTINUE_STEPS };

@@ -127,3 +127,95 @@ fn the_notes_for_the_model_name_every_task_left_and_why_one_was_refused() {
     let seed = backlog.unfinished_seed().concat();
     assert!(seed.contains("still not done: dispatch_mission (esa carpeta no está dentro de tus raíces de trabajo)") && seed.contains("call dispatch_mission again now"), "{seed}");
 }
+
+#[test]
+fn literal_mission_and_capacity_consultation_keeps_pending_question_in_backlog() {
+    let request = "me gusta, genera un agente para que haga todo lo que dices, pero solo UNA CONSULTA, cuando aether crea una mision, que tanto texto le puede pasar? por que siento que es poquisimo";
+    let asking = call("dispatch_mission", "implementa lo acordado");
+    let backlog = Backlog::after_ask(request, None, &asking, &[], &[], &[])
+        .expect("the capacity consultation after 'pero solo UNA CONSULTA' must not be dropped");
+    assert!(backlog.has_steps(), "must retain the pending consultation step");
+    let labels = backlog.pending_labels();
+    assert!(!labels.is_empty(), "pending labels should expose the consultation");
+    assert!(labels[0].to_lowercase().contains("cuando aether crea una mision"), "{labels:?}");
+    let steps = super::backlog::decompose_request(request);
+    assert_eq!(steps.len(), 2, "{steps:?}");
+    assert_eq!(steps[0].kind, super::backlog::StepKind::Action);
+    assert_eq!(steps[1].kind, super::backlog::StepKind::Reply);
+    assert!(steps[1].text.contains("por que siento que es poquisimo"), "full question must not be truncated: {:?}", steps[1].text);
+}
+
+#[test]
+fn decompose_and_plan_tracker_respect_explicit_order_and_keep_simple_requests_single() {
+    use super::backlog::{decompose_request, PlanTracker, StepKind};
+
+    for request in [
+        "dime x cosa, y luego crea un agente para hacer algo",
+        "dime x cosa y crea un agente para hacer algo",
+        "¿cuánto texto cabe en una misión? y crea un agente para arreglarlo",
+    ] {
+        let steps = decompose_request(request);
+        assert_eq!(steps.len(), 2, "{request} -> {steps:?}");
+        assert_eq!((steps[0].kind, steps[1].kind), (StepKind::Reply, StepKind::Action), "{request} -> {steps:?}");
+
+        let mut tracker = PlanTracker::from_request(request);
+        assert!(tracker.preceding_reply().is_some(), "{request}");
+        // Answering first + attending the launch leaves nothing pending.
+        assert_eq!(tracker.mark_leading_replies_answered().len(), 1);
+        assert!(tracker.preceding_reply().is_none());
+        let remaining = tracker.after_ask_steps(&call("dispatch_mission", "algo"), &[]);
+        assert!(remaining.is_empty(), "{request} -> {remaining:?}");
+
+        // Attending the launch out of order never deletes the unanswered leading Reply step.
+        let out_of_order = PlanTracker::from_request(request).after_ask_steps(&call("dispatch_mission", "algo"), &[]);
+        assert_eq!(out_of_order.len(), 1, "{request} -> {out_of_order:?}");
+        assert_eq!(out_of_order[0].kind, StepKind::Reply, "{request} -> {out_of_order:?}");
+    }
+
+    // Reverse order and non-keyword consultations split cleanly.
+    for request in [
+        "deja a un agente desarrollando eso, y dame más ideas de diseño",
+        "encárgale el menú; necesito alternativas",
+        "lanza un agente para esto, pero antes quiero saber cuánto cuesta",
+        "crea un agente para el bug. Aparte, qué opinas de usar SQLite?",
+        "lanza un agente para X y revisa el estado de los tests",
+    ] {
+        let steps = decompose_request(request);
+        assert_eq!(steps.len(), 2, "{request} -> {steps:?}");
+        assert_eq!(steps[0].kind, StepKind::Action, "{request} -> {steps:?}");
+        assert!(matches!(steps[1].kind, StepKind::Reply | StepKind::Read), "{request} -> {steps:?}");
+    }
+
+    // Simple single-action requests must never split or create spurious backlog.
+    for simple in [
+        "crea un agente que revise el README",
+        "crea un agente para revisar el menú y la barra",
+        "crea un agente con la tarea «lee el menú y dame ideas»",
+        "¿puedes crear un agente para revisar el README?",
+        "crea un agente que arregle el bug y revise los tests",
+        super::tests::T9_REQUEST,
+    ] {
+        let steps = decompose_request(simple);
+        assert_eq!(steps.len(), 1, "simple request must not split: {simple} -> {steps:?}");
+        assert!(Backlog::after_ask(simple, None, &call("start_agent", "tarea"), &[], &[], &[]).is_none(), "{simple}");
+    }
+}
+
+#[test]
+fn independent_after_expiry_drops_actions_but_preserves_consultations() {
+    let refused = [("dispatch_mission".to_owned(), "fuera de las raíces".to_owned())];
+    let backlog = Backlog::after_ask(
+        "lanza un agente para eso, pero solo UNA CONSULTA, cuánto texto cabe?",
+        None,
+        &asking(),
+        &[call("start_agent", "otra tarea")],
+        &refused,
+        &[],
+    ).unwrap();
+    let (independent, dropped_note) = backlog.independent_after_expiry();
+    let note = dropped_note.expect("dropped queued/refused actions must be noted");
+    assert!(note.contains("start_agent") && note.contains("dispatch_mission"), "{note}");
+    let independent = independent.expect("independent consultation must survive expiry");
+    assert!(!independent.has_calls() && independent.refused.is_empty() && independent.has_steps());
+    assert!(independent.pending_labels()[0].contains("cuánto texto cabe"), "{:?}", independent.pending_labels());
+}
