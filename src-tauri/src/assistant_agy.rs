@@ -231,9 +231,44 @@ pub(crate) fn parse_usage(value: &Value) -> Option<Usage> {
 struct AcpWorker {
     child: PersistentChild,
     next_id: u64,
+    sessions: std::collections::HashSet<String>,
+    idle_since: Instant,
+    // Dropping the child disconnects this worker's timer, even after replacement.
+    timer: Option<std::sync::mpsc::Sender<()>>,
 }
 
+const IDLE_LIMIT: Duration = Duration::from_secs(60);
+const MAX_SESSIONS: usize = 64;
+
 impl AcpWorker {
+    /// Called under the same lock that serializes requests. The timer holds no
+    /// strong reference to the provider and can never reap a busy or newer worker.
+    fn arm(&mut self, slot: &Arc<Mutex<Option<Self>>>, idle: Duration) -> bool {
+        self.idle_since = Instant::now();
+        if self.timer.is_some() { return true; }
+        let slot = Arc::downgrade(slot);
+        let (tx, rx) = std::sync::mpsc::channel();
+        if std::thread::Builder::new().name("agy-idle".into()).spawn(move || {
+            let mut wait = idle;
+            while let Err(RecvTimeoutError::Timeout) = rx.recv_timeout(wait) {
+                let Some(slot) = slot.upgrade() else { break };
+                let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                // Replacement disconnects the old sender under the lock.
+                if rx.try_recv() != Err(std::sync::mpsc::TryRecvError::Empty) { break; }
+                let Some(worker) = guard.as_ref() else { break };
+                wait = idle.saturating_sub(worker.idle_since.elapsed());
+                if wait.is_zero() {
+                    let expired = guard.take();
+                    drop(guard);
+                    drop(expired);
+                    break;
+                }
+            }
+        }).is_err() { return false; }
+        self.timer = Some(tx);
+        true
+    }
+
     fn spawn(program: &Path, prefix: &[OsString], workspace: &Path, stop: &AtomicBool, limits: &Limits) -> Result<Self, AssistantError> {
         let mut cmd = Command::new(program);
         cmd.args(prefix)
@@ -246,7 +281,7 @@ impl AcpWorker {
             Failure::Unsupported => AssistantError::new("unsupported", "El asistente necesita compatibilidad con objetos de trabajo de Windows, que no está disponible aquí"),
             _ => AssistantError::new("provider", "No se pudo iniciar AGY"),
         })?;
-        let mut worker = Self { child, next_id: 1 };
+        let mut worker = Self { child, next_id: 1, sessions: Default::default(), idle_since: Instant::now(), timer: None };
         let start = Instant::now();
         let mut used = 0usize;
         let id = worker.send("initialize", serde_json::json!({"protocolVersion": 1, "clientCapabilities": {}}))
@@ -361,12 +396,15 @@ impl AcpWorker {
             return Err((AssistantError::new("provider", "AGY no devolvió una sesión válida"), false));
         };
 
+        if sid.trim().is_empty() || sid.len() > 256 || sid.chars().any(char::is_control) || !self.sessions.insert(sid.clone()) {
+            return Err((AssistantError::new("invalid_response", "AGY no confirmó una sesión nueva"), false));
+        }
         let model_id = self.send("session/set_model", serde_json::json!({"sessionId": sid, "modelId": model}))?;
         let model_resp = self.wait_response(model_id, Some(&sid), None, None, stop, limits, start, &mut used)?;
         if let Some(err) = model_resp.get("error") {
-            let _ = self.close_session(&sid, stop, limits, &mut used);
-            if let Some(e) = unknown_model(err, model) { return Err((e, true)); }
-            return Err((provider_error(err["message"].as_str().unwrap_or("")), true));
+            let closed = self.close_session(&sid, stop, limits, &mut used);
+            if let Some(e) = unknown_model(err, model) { return Err((e, closed)); }
+            return Err((provider_error(err["message"].as_str().unwrap_or("")), closed));
         }
 
         let mut text = String::new();
@@ -402,7 +440,8 @@ impl AcpWorker {
     fn close_session(&mut self, sid: &str, stop: &AtomicBool, limits: &Limits, used: &mut usize) -> bool {
         let Ok(close_id) = self.send("session/close", serde_json::json!({"sessionId": sid})) else { return false };
         let close_limits = Limits { timeout: Duration::from_secs(2), ..limits.clone() };
-        self.wait_response(close_id, None, None, None, stop, &close_limits, Instant::now(), used).is_ok()
+        self.wait_response(close_id, None, None, None, stop, &close_limits, Instant::now(), used)
+            .is_ok_and(|r| r.get("error").is_none() && r.get("result").is_some())
     }
 }
 
@@ -436,19 +475,19 @@ impl Provider for AgyProvider {
         if stop.load(Ordering::SeqCst) { return Err(AssistantError::new("cancelled", "Cancelado")); }
         ensure_agent_file(&self.workspace)?;
         let mut guard = self.worker.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.as_mut().is_some_and(|w| !w.child.is_alive()) {
+        if guard.as_mut().is_some_and(|w| w.idle_since.elapsed() >= IDLE_LIMIT
+            || w.sessions.len() >= MAX_SESSIONS || !w.child.is_alive()) {
             *guard = None;
         }
         if guard.is_none() {
             *guard = Some(AcpWorker::spawn(&self.program, &self.prefix, &self.workspace, stop, limits)?);
         }
-        match guard.as_mut().expect("worker spawned").ask(&self.workspace, &self.model, prompt, stop, limits, on_delta) {
-            Ok(reply) => Ok(reply),
-            Err((err, keep_worker)) => {
-                if !keep_worker { *guard = None; }
-                Err(err)
-            }
+        let worker = guard.as_mut().expect("worker spawned");
+        let result = worker.ask(&self.workspace, &self.model, prompt, stop, limits, on_delta);
+        if matches!(&result, Err((_, false))) || !worker.arm(&self.worker, IDLE_LIMIT) {
+            *guard = None;
         }
+        result.map_err(|(err, _)| err)
     }
 }
 
