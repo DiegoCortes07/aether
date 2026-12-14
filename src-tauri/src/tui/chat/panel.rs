@@ -2472,6 +2472,11 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                         self.log.expect_launch_echo(&id, text);
                         continue;
                     }
+                    Ok(PanelEvent::Console(aether::ConsoleMessage::BackgroundSay(text))) => {
+                        self.log.push_background_say(&text);
+                        changed = true;
+                        continue;
+                    }
                     Ok(PanelEvent::Console(aether::ConsoleMessage::MissionCard { card, launch })) => {
                         changed |= self.log.apply_mission_card(card, launch);
                         continue;

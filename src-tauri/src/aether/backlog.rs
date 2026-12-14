@@ -403,8 +403,6 @@ pub(super) struct PlanTracker {
 }
 
 impl PlanTracker {
-    pub(super) fn new(request: &str) -> Self { Self::from_request(request) }
-
     pub(super) fn from_request(request: &str) -> Self {
         let steps = decompose_request(request);
         if steps.len() > 1 { Self { steps } } else { Self::default() }
@@ -446,8 +444,6 @@ impl PlanTracker {
         attended
     }
 
-    pub(super) fn attend(&mut self, call: &Call) { let _ = self.attend_call(call); }
-
     /// Attends the matching step for `call`: read-only calls attend a leading Read step;
     /// action calls attend the first Action step (never silently deleting an unanswered Reply step).
     pub(super) fn attend_call(&mut self, call: &Call) -> Option<String> {
@@ -459,10 +455,6 @@ impl PlanTracker {
         }
         let pos = self.steps.iter().position(|s| s.kind == StepKind::Action)?;
         Some(self.steps.remove(pos).label())
-    }
-
-    pub(super) fn after_ask(self, asking: &Call, later: &[Call]) -> Vec<String> {
-        self.after_ask_steps(asking, later).into_iter().map(|s| s.text).collect()
     }
 
     pub(super) fn after_ask_steps(mut self, asking: &Call, later: &[Call]) -> Vec<PlanStep> {
@@ -537,7 +529,7 @@ fn scope_identity(text: &str) -> String {
 
 pub(super) fn paired_start_requires_confirmation(request: &str) -> bool { paired_agent_scopes(request).is_some() }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum PairRoute { Start, Worktree(String) }
 
 impl PairRoute {
@@ -554,6 +546,7 @@ impl PairRoute {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct MissingAgent { route: PairRoute, scope: String }
 
 impl MissingAgent {
@@ -641,6 +634,64 @@ impl<'a> ToolGate<'a> {
                 .then_some("Esta continuación solo permite proponer el agente del encargo pendiente; no repitas el ya iniciado ni cambies su alcance."),
         }
     }
+
+    pub(super) fn to_owned(&self) -> OwnedToolGate {
+        match self {
+            Self::Normal => OwnedToolGate::Normal,
+            Self::ReadOnlyOnly => OwnedToolGate::ReadOnlyOnly,
+            Self::Pair(PairContinuation::Recover(agent)) => OwnedToolGate::PairRecover((*agent).clone()),
+            Self::Pair(PairContinuation::NoMoreLaunches) => OwnedToolGate::PairNoMoreLaunches,
+        }
+    }
+}
+
+/// Owned mirror of `ToolGate` for bridge threads inside native turns.
+#[derive(Clone, Default)]
+pub(super) enum OwnedToolGate {
+    #[default]
+    Normal,
+    ReadOnlyOnly,
+    PairRecover(MissingAgent),
+    PairNoMoreLaunches,
+}
+
+impl OwnedToolGate {
+    pub(super) fn is_read_only_only(&self) -> bool { matches!(self, Self::ReadOnlyOnly) }
+
+    pub(super) fn block_reason(&self, call: &Call) -> Option<&'static str> {
+        match self {
+            Self::Normal => None,
+            Self::ReadOnlyOnly => (!READ_ONLY_TOOLS.contains(&call.tool.as_str()))
+                .then_some("La acción anterior ya se resolvió; esta continuación solo responde o consulta lo pendiente sin repetir ni iniciar acciones."),
+            Self::PairRecover(agent) => (!READ_ONLY_TOOLS.contains(&call.tool.as_str()) && !agent.matches(call))
+                .then_some("Esta continuación solo permite proponer el agente del encargo pendiente; no repitas el ya iniciado ni cambies su alcance."),
+            Self::PairNoMoreLaunches => LAUNCH_TOOLS.contains(&call.tool.as_str())
+                .then_some("Esta continuación solo permite proponer el agente del encargo pendiente; no repitas el ya iniciado ni cambies su alcance."),
+        }
+    }
+}
+
+/// True when text written before an action call is a substantive answer to a preceding question/request,
+/// rather than a short filler or progress announcement («Voy a crear el agente...»).
+pub(super) fn is_substantive_pre_ask_answer(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() { return false; }
+    let short_single_line = !trimmed.contains('\n') && trimmed.chars().count() <= 140;
+    if short_single_line && (super::announces_launch(trimmed) || super::announces_work(trimmed)) {
+        return false;
+    }
+    if short_single_line {
+        let lower = trimmed.to_lowercase();
+        let filler_prefixes = [
+            "un momento", "enseguida", "voy a ", "ahora voy", "creando ", "lanzando ",
+            "iniciando ", "proponiendo ", "déjame ", "dejame ", "claro, voy", "dale, voy",
+            "ok, voy", "perfecto, voy", "listo, voy", "perfecto.", "claro.", "dale.", "listo.", "ok.",
+        ];
+        if filler_prefixes.iter().any(|p| lower.starts_with(p)) && !trimmed.contains(':') {
+            return false;
+        }
+    }
+    true
 }
 
 pub(super) struct Backlog {
@@ -672,6 +723,7 @@ pub(super) struct Backlog {
 impl Backlog {
     /// What the turn of `request` leaves when its call `asking` asks: `later` are the calls of the same reply after that
     /// one, `unrun` the actions the turn had left refused. `None` when it leaves nothing.
+    #[cfg(test)]
     pub(super) fn after_ask(request: &str, profile: Option<&str>, asking: &Call, later: &[Call], unrun: &[(String, String)], remaining_steps: &[String]) -> Option<Self> {
         let steps: Vec<PlanStep> = remaining_steps.iter().filter_map(|s| PlanStep::new(s)).take(MAX_STEPS_QUEUED).collect();
         Self::after_ask_steps(request, profile, asking, later, unrun, &steps, !remaining_steps.is_empty())
@@ -888,6 +940,8 @@ pub(super) struct Resume<'a> {
     pub head_spoken: bool,
     /// The answer was a yes and what it confirmed ran.
     pub ran: bool,
+    /// The confirmation had already expired before the user answered it.
+    pub expired: bool,
     /// What was confirmed (`Pending::summary`).
     pub confirmed: String,
     pub user_limit: usize,
@@ -1014,7 +1068,7 @@ impl Aether {
     /// cancellation or failure; refused-only work still requires an action that ran.
     /// Nothing runs after a stop, and with nothing to go on with the reply is the answer's own, said once.
     pub(super) fn resume_backlog(&self, mut backlog: Backlog, resume: Resume) -> String {
-        let Resume { head, head_spoken, ran, confirmed, user_limit, history, session_id, engine, save_transcript } = resume;
+        let Resume { head, head_spoken, ran, expired, confirmed, user_limit, history, session_id, engine, save_transcript } = resume;
         let say_head = || if !head_spoken { self.speak_turn(&head, true, save_transcript); };
         // A question the answered task opened itself (the delegation after a failed check) is the one open now.
         if self.pending.lock().unwrap().is_some() {
@@ -1085,7 +1139,13 @@ impl Aether {
             self.publish_tasks(Vec::new());
             return reply;
         }
-        let status = if ran { "the user confirmed, and it was done" } else { "the preceding action failed or was cancelled; do not retry it" };
+        let status = if ran {
+            "the user confirmed, and it was done"
+        } else if expired {
+            "the preceding confirmation expired and was NOT executed; do not retry or launch it"
+        } else {
+            "the preceding action failed or was cancelled; do not retry it"
+        };
         let mut seeds = vec![format!("[AETHER] {status}: {} -> {}\n", clean(&confirmed, 300), answered)];
         seeds.extend(results);
         seeds.extend(backlog.unfinished_seed());
@@ -1099,19 +1159,28 @@ impl Aether {
             }
         }
         if let Some(agent) = missing { seeds.push(agent.seed()); }
-        let pair = missing.map(PairContinuation::Recover)
-            .or_else(|| backlog.pair_waiting.map(|_| PairContinuation::NoMoreLaunches));
-        let mut remaining: Vec<String> = backlog.overflow.iter().take(MAX_QUEUED).map(call_label)
-            .chain(backlog.steps.iter().map(|s| s.text.clone())).collect();
+        let mut remaining_steps: Vec<PlanStep> = backlog.overflow.iter().take(MAX_QUEUED)
+            .filter_map(|call| PlanStep::new(&call_label(call)))
+            .chain(backlog.steps.iter().cloned())
+            .collect();
         let read_or_reply_only = !backlog.steps.is_empty()
             && backlog.steps.iter().all(|s| matches!(s.kind, StepKind::Reply | StepKind::Read))
             && backlog.overflow.is_empty() && (!ran || backlog.refused.is_empty()) && missing.is_none();
-        let limit = if read_or_reply_only {
-            seeds.push(format!("[AETHER] Answer only the remaining request(s): {}. Do not repeat any action or launch.\n", remaining.join("; ")));
-            remaining.clear();
-            1
-        } else { CONTINUE_STEPS };
-        match self.think_with_origin(&backlog.request, user_limit, history, session_id, engine, backlog.profile.as_deref(), seeds, remaining, limit, false, None, None, backlog.original.as_deref(), pair) {
+        let gate = if read_or_reply_only {
+            let texts: Vec<&str> = remaining_steps.iter().map(|s| s.text.as_str()).collect();
+            seeds.push(format!(
+                "[AETHER] The preceding action is already resolved. Complete ONLY the remaining independent part(s) of the user's request: {}. You may use read-only tools if you need to inspect code, docs, or state to answer accurately, but DO NOT repeat the previous action or start/propose any mutating action or agent launch.\n",
+                texts.join("; "),
+            ));
+            remaining_steps.clear();
+            ToolGate::ReadOnlyOnly
+        } else {
+            missing.map(PairContinuation::Recover)
+                .or_else(|| backlog.pair_waiting.map(|_| PairContinuation::NoMoreLaunches))
+                .map_or(ToolGate::Normal, ToolGate::Pair)
+        };
+        let limit = CONTINUE_STEPS;
+        match self.think_with_origin(&backlog.request, user_limit, history, session_id, engine, backlog.profile.as_deref(), seeds, remaining_steps, limit, false, None, None, backlog.original.as_deref(), gate) {
             Ok(continued) if !continued.is_empty() => format!("{reply}\n\n{continued}"),
             _ => {
                 self.publish_tasks(Vec::new());

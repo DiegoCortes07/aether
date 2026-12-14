@@ -894,6 +894,11 @@ impl Log {
         self.launch_echo = self.entries.iter().any(|e| matches!(e, Entry::MissionCard(c) if c.id == id)).then_some(text);
     }
 
+    /// Late asynchronous status/delivery/background notice: inserted without dropping an active draft or stealing confirmation state.
+    pub(super) fn push_background_say(&mut self, text: &str) {
+        self.push_background(Entry::Aether { text: last::sanitize_reply(&say_text(text)), is_final: true });
+    }
+
     /// A delayed watch update must not resurrect a card after /clear or a conversation switch.
     pub(super) fn apply_mission_card(&mut self, card: crate::aether::mission_card::MissionCard, launch: bool) -> bool {
         let card = sanitize_mission_card(card);
@@ -1049,10 +1054,17 @@ impl Log {
             AetherEvent::Say { text, is_final } => {
                 let draft = self.drop_draft();
                 if *is_final {
+                    if self.launch_echo.as_deref() == Some(text.as_str()) {
+                        self.launch_echo = None;
+                        return draft;
+                    }
                     // The question of the card just above says the card again: the card is enough (S2).
-                    let repeats = self.asked.take().is_some_and(|asked| asked == *text);
-                    if self.launch_echo.take().as_deref() == Some(text.as_str()) { return draft; }
-                    if repeats && matches!(self.entries.back(), Some(Entry::Confirm { .. })) { return draft; }
+                    let repeats = self.asked.as_deref() == Some(text.as_str());
+                    if repeats && matches!(self.entries.back(), Some(Entry::Confirm { .. })) {
+                        self.asked = None;
+                        return draft;
+                    }
+                    self.asked = None;
                 }
                 let entry = Entry::Aether { text: text.clone(), is_final: *is_final };
                 if memory_confirmation::question(self.entries.back(), text, *is_final) {
@@ -1086,6 +1098,7 @@ impl Log {
             AetherEvent::Cleared => {
                 self.draft = None;
                 self.asked = None;
+                self.launch_echo = None;
                 self.clear();
                 self.push(Entry::Notice("conversación borrada".into()));
             }
