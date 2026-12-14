@@ -99,13 +99,60 @@ The terminal's initial task is capped at 2,000 characters. With a handoff
 it points to a Markdown file. The six sanitized brief sections have no
 per-field clipping. Attaching the exact user request checks **128 KiB for
 the entire file**, rejecting overflow rather than sending a partial request.
-Machine-supplied file and diff evidence has separate limits. A handoff is
-not an automatic transcript transfer. See `aether/edit/handoff.rs` and
-`assistant/actions.rs` in `src-tauri/src`.
+Machine-supplied file and diff evidence has separate limits. An explicit
+chat reference selects originals before model projection. The exact range
+goes into the confirmation and the handoff, not the short terminal line.
+See `aether/recall/range.rs`, `aether/autonomy_tools.rs`, `aether/edit/handoff.rs`
+and `assistant/actions.rs` in `src-tauri/src`.
+
+## Same-host comparison (offline, Windows, 2026-12-13)
+
+Each column is the median of three fresh invocations of the same isolated
+Rust library test, at base `55f6310` and after the conversation changes.
+Values are test-process elapsed milliseconds / sampled peak working set
+in MiB. They include fixture setup and teardown, not just model transport.
+The machine was shared with other builds, so these are observations, not
+speedup claims. No provider token cost, remote RSS or live latency was measured.
+
+| Fixture | Before ms / MiB | After ms / MiB | Fidelity asserted in both runs |
+| --- | ---: | ---: | --- |
+| Claude | 806.5 / 14.1 | 741.8 / 14.0 | Explicit UUID, fresh restricted configuration and images |
+| Codex | 301.6 / 13.4 | 287.3 / 13.5 | Exact thread, transport UUID only |
+| Gemini via AGY | 195.1 / 12.3 | 172.7 / 12.1 | ACP session load when supported |
+| OpenCode | 1309.9 / 10.4 | 887.2 / 10.4 | Only the session ID from transport metadata |
+| Direct API simulation | 415.9 / 30.8 | 479.3 / 30.7 | Five choices, switch to mock Anthropic, reopen, exact quote, privacy and chat isolation |
+
+Reproduce from `src-tauri` with the test binary built by `cargo test --lib --no-run`.
+Use the repository's isolated test temp location, start the binary with
+`--exact <test>` three times, time each process, sample its working set
+every 2 ms excluding child processes, require one passing test and report
+medians. The tests, in table order:
+
+- `assistant_claude_native::tests::saved_chat_resumes_only_the_explicit_provider_uuid_with_fresh_restricted_config_and_images`
+- `assistant_codex_native::tests::chat_session_resumes_the_exact_thread_and_only_trusts_thread_started_uuid`
+- `assistant_agy_native::tests::run_chat_resumes_a_saved_acp_session_when_load_is_supported`
+- `assistant_opencode::tests::opencode_saved_chat_resumes_only_the_id_in_transport_metadata`
+- `aether::conversation::tests::adaptive_recall_survives_compaction_model_change_and_reopening_without_crossing_chats`
+
+## Original-range regression
+
+The two-reply confirmation and incomplete-archive checks initially failed,
+as did the range prompt check. Five focused checks subsequently passed:
+the complete confirmation, missing source refusal, three reference forms,
+oversized paging, and protected or volatile text refusal. The dispatch
+fixture calls `Implementa todo lo que me mencionaste en tus dos respuestas anteriores`
+through both a scripted envelope and a synthetic native runner. It reads
+the generated Markdown **before** approval, checks both full proposals
+(keyboard navigation and high contrast at their ends), the later correction
+from blue to green and its precedence, and verifies no other chat, launched
+agent, mission record or handoff file. It never answers the approval.
+The paging fixture rejoins 515 Unicode messages across multiple pages,
+rejects a caller-supplied chat ID, excludes a later insert, and cannot
+read the deleted chat. These tests verify the input to a future worker,
+not the behavior of a real model asked to implement it.
 
 ## Pending evidence
 
-- Parent-owned Aether integration and persistence tests remain pending.
 - Real-provider latency, consumption, RSS, fidelity, restart, context limits,
   and authority renewal require provider-specific authorization and are not
   performed by this offline work.

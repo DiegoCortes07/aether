@@ -2379,9 +2379,10 @@ desktop-bound and a `tui`-bound instance and asserts the two strings are byte-id
 (`conversation, id, ts, role, text` plus an index), created with `CREATE TABLE IF NOT EXISTS` when any build opens the
 database. `aether_turns` is not altered, so an older desktop build never sees TUI turns and a database opened by the
 TUI keeps every existing row (tested with a checksum of the rows before and after). `forget` in the TUI deletes only
-the `tui` rows (no `VACUUM`: `secure_delete` is on and a full rewrite of a shared file is not worth it). Writes are two
-single statements, as for the desktop; there is no read-then-write inside a deferred transaction. Each
-conversation keeps its latest 500 lines. The desktop's full wipe (`Memory::clear`, «Memoria local borrada.») now
+the bound chat's rows (no `VACUUM`: `secure_delete` is on and a full rewrite of a shared file is not worth it).
+Named conversations retain authorized turns independently of the 500-line summary rebuild window.
+See [portable conversation](portable-conversation.md) for scoped receipts, paging and private exceptions.
+The desktop's full wipe (`Memory::clear`, «Memoria local borrada.») now
 also deletes every conversation, so the TUI text does not survive it. An older desktop build's wipe cannot know the new
 table and leaves those rows in a database this build has touched; that is unavoidable. The per-conversation `forget`
 stays separate (D10): the desktop's forgets only the desktop conversation, the TUI's only the TUI one.

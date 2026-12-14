@@ -9,10 +9,10 @@ references, not installed requirements.
 
 | Source | Projection | Lifetime |
 | --- | --- | --- |
-| Visible exchanges | User and assistant text in time order; at most one requested, redacted original if it fits | Existing chat storage; direct API text stays in RAM |
+| Visible exchanges | Redacted user and assistant text in order. Fetch requested ranges before truncating the ordinary prompt. | Named chats retain originals beyond 500 turns until undo or deletion; direct API text stays in RAM |
 | Facts and decisions | Pins plus bounded extracts with a count of retained excerpts and candidates, not a claim of complete coverage | Existing chat summary, or the private in-memory equivalent |
-| Read evidence | A call name paired with its result category or row count and a source category; never a runnable tool message | In memory, most recent four read pairs in eight frames, maximum 64 frames per client |
-| Model change | Previous and selected provider/model labels on a scoped switch | Same bounded in-memory journal |
+| Read evidence | Allowlisted call, result category or row count and source category; never a runnable tool message | At most four pairs from eight compatible exchanges in a prompt |
+| Model change | Requested and answering provider/model plus selected effort when known | Completed saved exchanges in `aether_chat_events`; private frames stay in RAM |
 | Attachment | The current request only, including a failed attachment and the response | Not eligible for local history, pinning, recall or a reusable cursor |
 
 The read journal accepts only known read tool names. It never copies tool
@@ -22,11 +22,14 @@ for substantive results. The journal is partitioned by chat and selected
 target. Undo and forget invalidate it. Cancellation and errors discard the
 pending frame. A private API answer is not fed back through a durable turn.
 
-After a restart the database supplies saved visible messages, pins and
-extracts, not inferred tool data. After manual compaction the new chat has
+After a restart the database supplies saved visible messages, pins, extracts
+and scoped receipts. Each event references both transcript rows; deleting
+either deletes the receipt. File audit entries use the user turn ID, not
+the copied contents of files. Old chats require no guessed backfill.
+After manual compaction the new chat has
 the summary and pins, not permission to quote another chat. Resume the
-source chat for an original. A summary is not a quotation. A future durable
-event schema requires a separate decision.
+source chat for an original. A summary is not a quotation. See the
+[compaction rules](semantic-compact.md) and [provider matrix](perf/universal-conversation.md).
 
 Privacy boundaries here describe Aether's local memory, not a provider's
 retention policies. Existing confirmation and plan-mode gates apply to each
@@ -41,12 +44,38 @@ directory, roots, plan mode and effective autonomy settings. Only saved
 chats without private input qualify. A changed policy fingerprint causes a
 cold handoff, not a migration. The old ticket expires before bridge teardown.
 
-The database cursor is consumed before use. If another provider intervened,
-the old cursor is not evidence that history is current: send the local
-handoff. OpenCode always keeps it; AGY can shorten it only after a verified
-replay. A worker must match both key and current cursor, have been idle less
-than 60 seconds, and support fresh authority. Production CLIs remain
-per-turn here. Only the isolated pilots can park a worker.
+The database cursor is consumed before use. On a compatible return, Codex
+and Claude can use an [exact ordered suffix](native-catch-up.md); a mismatch
+gets a bounded cold handoff. OpenCode keeps the full local projection; AGY
+requires a verified replay. Set `AETHER_NATIVE_CHAT_MEMORY=off` before starting
+to opt out of scoped native resume. The default is scoped; unknown values
+fail closed. This does not enable account-wide memory or erase provider files.
+Privileged processes remain per-turn. Only the [tool-free AGY worker](perf/agy-worker-lifetime.md)
+can stay warm for up to 60 seconds, with separate ACP sessions.
+
+## Asking for originals, including in a mission
+
+- `lo anterior` selects the preceding reply, its adjacent question when
+  available and later user messages. `tus dos respuestas anteriores` selects
+  two replies, not two screen excerpts. `las últimas tres propuestas` searches
+  for three proposal messages (explicit proposal wording or numbered items).
+  Intervening messages and subsequent corrections remain in order.
+- `todo lo que hablamos` selects the current chat before this turn. The
+  selection holds row IDs and character offsets; it is not a new transcript.
+  A large selection can be read through `conversation_recall` with `offset: 0`,
+  then each returned `nextOffset` until null. Offsets count Unicode scalars.
+  The tool accepts no chat ID, search text or path. It expires with the turn.
+  A step or context budget can require a follow-up or a narrower question.
+- For a chat delegation, Aether places the original range in the actual
+  handoff context, fenced as data, and shows that document for approval.
+  Later user corrections override conflicting proposals; the current request
+  takes priority. The model's brief cannot supply the originals. No historical
+  command, permission or confirmation is reusable. Use the chat, not a typed
+  terminal launch, for contextual delegation.
+- Missing, detectably clipped, protected or private originals block delegation.
+  If the whole handoff exceeds 128 KiB, narrow the request. Pages are not an
+  authorization to launch from a partial brief. Aether cannot reconstruct
+  previously pruned rows, lost API memory, or unmarked truncation by a provider.
 
 ## Local context budget
 

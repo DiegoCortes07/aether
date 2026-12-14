@@ -7,7 +7,7 @@ installed, otherwise the ready one of Claude then OpenAI (see rule 7).
 
 ## Conversation continuity by provider
 
-Resuming a chat reuses one provider session. It does **not** grant access to a provider's other chats, nor does it prove that the provider retained the exact words after compaction. AETHER sends its local summary, pins and requested original even on consecutive native turns. A gap or model change gets a bounded local handoff. The provider session ID must come from the transport and match the chat scope. A failed run is not retried automatically: the next turn can rebuild from local history without replaying actions.
+Resuming a chat can reuse a provider and model-specific session. It does **not** grant access to a provider's other chats, nor does it prove that the provider retained the exact words after compaction. AETHER can supply local summaries, pins, requested originals or a paging notice even on consecutive native turns. Compatible cursors receive a checked delta; otherwise a bounded local handoff is available. The session ID must come from the transport and match the chat scope. Set `AETHER_NATIVE_CHAT_MEMORY=off` to disable scoped resume. A failed run is not retried automatically: the next turn can rebuild from local history without replaying actions. See [portable conversation](portable-conversation.md) for privacy, paging and worker limits.
 
 | CLI inspected | Resume and recall | Context compaction and limits |
 | --- | --- | --- |
