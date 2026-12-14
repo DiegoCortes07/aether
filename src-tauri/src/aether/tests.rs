@@ -3412,9 +3412,16 @@ fn first_request_guidance_explains_observed_failure_impact() {
 }
 
 #[test]
-fn first_request_guidance_structures_technical_evidence() {
-    let rules = delivered_status_guidance();
-    assert!(rules.contains("Use short prose and crisp bullets, never a raw log."));
+fn chat_transports_share_one_writing_style_without_emojis() {
+    let regular = delivered_status_guidance();
+    let native = native_tools::turn_rules();
+    let voice = regular.lines().find(|line| line.starts_with("AETHER voice:")).expect("shared chat voice");
+    for cue in ["No emojis", "**bold**", "short paragraphs", "**Tema · dato**", "## headings", "never a raw log"] {
+        assert!(voice.contains(cue), "missing style guidance: {cue}");
+    }
+    assert!(native.lines().any(|line| line == voice), "native turns must keep the same voice");
+    assert!(native.contains("no JSON"));
+    assert!(!native.contains("answer in plain prose"));
 }
 
 /// odd/tasks/aether-staff-dsml-tui-selection.md S1: answering from World alone is only for greetings, presence or a
@@ -3525,6 +3532,7 @@ fn agent_progress_is_explained_in_prose_in_both_chat_transports() {
             assert!(rules.contains(phrase), "missing agent progress guidance: {phrase}");
         }
         assert!(!rules.contains("delivered milestones and their value in short plain bullets"));
+        assert!(!rules.contains("not headings, bullets or tables"));
     }
 }
 
@@ -3557,7 +3565,8 @@ fn staff_engineer_answer_avoids_plumbing_and_defensive_templates() {
 #[test]
 fn concise_by_default_and_expands_clearly_when_user_asks_for_explanation() {
     let rules = delivered_status_guidance();
-    assert!(rules.contains("Default to concise, concrete answers: give the direct conclusion and the key verified facts in a few crisp lines or bullets"));
+    assert!(rules.contains("Default to concise, concrete answers"));
+    assert!(rules.contains("key verified facts"));
     assert!(rules.contains("Only expand into a fuller explanation when the user asks you to explain, break down, compare, or go deep on something"));
     assert!(rules.contains("structure it clearly so it is genuinely easy to understand rather than dumping raw detail"));
 }

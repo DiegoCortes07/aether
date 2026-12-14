@@ -11,6 +11,17 @@ Ctrl+End returns to the live end. Jumping never replaces or sends your draft.
 
 ## Read the conclusion first
 
+Every chat model gets the same writing instructions: answer in warm, direct
+Spanish without emojis. A greeting can stay short. When there’s more to explain,
+the conclusion comes first in bold, followed by short paragraphs.
+
+For example, if you ask “¿Cómo van todos?”, the first line should tell you
+whether anyone needs your attention. Each agent can then have a short label
+like **Rendimiento · Codex**. A recommendation belongs at the end only if it
+helps you decide what to do next.
+
+## Expand a section
+
 Click a **▸** title to read the detail below it. Click **▾** to close it.
 With the input focused, **Alt+S** moves the underline from title to title.
 **Alt+O** toggles the underlined section, or the first visible title if none
