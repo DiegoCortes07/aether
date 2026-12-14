@@ -27,6 +27,19 @@ test('quick type-checks both crates and runs the script tests; full runs every t
   assert.equal(steps('other'), null);
 });
 
+test('coordinator wraps the original argv only outside a live lease', async (t) => {
+  const { coordinationCommand } = await import('./verify.mjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aether-coordinate-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const env = { AETHER_BUILD_SEMAPHORE_DIR: dir, AETHER_WORKTREES_BIN: 'tool' };
+  const args = ['verify.mjs', 'full', '--', 'literal & filter'];
+  assert.deepEqual(coordinationCommand(env, args), ['tool', 'coordinate', 'run', '--', process.execPath, ...args]);
+  const guard = acquireBuildSlot({ env });
+  try {
+    assert.equal(coordinationCommand({ ...env, AETHER_BUILD_SEMAPHORE_HELD: guard.heldEnvValue }, args), null);
+  } finally { guard.release(); }
+});
+
 test('the main crate runs from src-tauri, where cargo reads the fast linker config', () => {
   for (const level of ['quick', 'full', 'build']) assert.equal(steps(level)[0][2], 'src-tauri');
 });
