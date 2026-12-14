@@ -82,8 +82,10 @@ fn autonomy_slice_brief_says_what_is_missing_instead_of_one_same_refusal() {
     // A field written empty is accepted as before.
     let empty = HandoffBrief::from_args(&serde_json::json!({"handoff":{"objective":"a","context":"","constraints":"","format":"","plan":"","acceptance":""}})).unwrap();
     assert_eq!((empty.objective.as_str(), empty.constraints.as_str(), empty.acceptance.as_str()), ("a", "", ""));
-    // A handoff that is not an object says nothing, and the task is still the objective.
-    assert_eq!(six(&HandoffBrief::from_args(&serde_json::json!({"task":"Fix it","handoff":"just prose"})).unwrap()), ["Fix it", "", "", "", "", ""]);
+    // A handoff that says nothing drops nothing: the task is still the objective.
+    for empty in [serde_json::json!(""), serde_json::json!({}), serde_json::Value::Null, serde_json::json!({"context":""})] {
+        assert_eq!(six(&HandoffBrief::from_args(&serde_json::json!({"task":"Fix it","handoff":empty})).unwrap()), ["Fix it", "", "", "", "", ""]);
+    }
     // With no objective and no task nothing can be launched: the refusal names the one field and shows the call.
     let why = missing(serde_json::json!({"handoff":{"context":"b","format":"d"}}));
     assert_eq!(why, concat!(
@@ -94,6 +96,25 @@ fn autonomy_slice_brief_says_what_is_missing_instead_of_one_same_refusal() {
     // A list or a nested object is its lines; a number is its digits.
     let read = HandoffBrief::from_args(&serde_json::json!({"handoff":{"objective":"a","context":7,"constraints":["c1"," c2 ",""],"format":"d","plan":{"first":"x","then":["y","z"]},"acceptance":true}})).unwrap();
     assert_eq!((read.context.as_str(), read.constraints.as_str(), read.plan.as_str(), read.acceptance.as_str()), ("7", "c1\nc2", "first: x\nthen: y\nz", "true"));
+}
+
+// D1: a `handoff` that says something under none of the names AETHER reads (prose, other names) is refused with the call
+// to send. Launching with the task alone would drop what the model wrote without a word.
+#[test]
+fn a_handoff_written_in_another_shape_is_refused_and_not_dropped_in_silence() {
+    let shown = r#""handoff":{"objective":"…""#;
+    for args in [
+        serde_json::json!({"task":"Fix it","handoff":"Objetivo: arreglar el reintento. Restricción del usuario: no tocar la API pública."}),
+        serde_json::json!({"task":"Fix it","handoff":{"goal":"Arreglar el reintento","requirements":"no tocar la API pública"}}),
+        serde_json::json!({"task":"Fix it","handoff":{"objective":"","goal":"Arreglar el reintento"}}),
+        serde_json::json!({"task":"Fix it","handoff":"\"solo un texto\""}),
+    ] {
+        let why = HandoffBrief::from_args(&args).err().unwrap_or_else(|| panic!("launched without what the model wrote: {args}"));
+        assert!(why.starts_with("no pude leer handoff") && why.contains(shown) && why.ends_with("no se lanzó nada"), "{why}");
+    }
+    // One of its names is enough, and other agents alone count.
+    let named = HandoffBrief::from_args(&serde_json::json!({"task":"Fix it","handoff":{"related_agents":[{"agent":"cache","relation":"x"}]}})).unwrap();
+    assert_eq!((named.objective.as_str(), named.related.len()), ("Fix it", 1));
 }
 
 #[test]
@@ -214,20 +235,81 @@ fn the_frame_never_changes_how_the_launch_gate_reads_the_objective() {
     }
 }
 
-// S5, the one reading the layout changed. The gate takes a static prohibition for what it is only when «No» opens a
-// sentence. Right under its heading a plan hid that opening; after AETHER's line about whose plan it is, the same
-// words read as they already did anywhere after a full stop.
+// S5: what AETHER adds next to the model's words never changes what the launch gate decides. The gate reads the document
+// as one line of text and takes a static prohibition for what it is only when «No» opens a sentence: right under its
+// heading a plan hides that opening, and after AETHER's line about whose plan it is the same words would read as a
+// prohibition. So that line is left out wherever the verdict would change, and the launch is decided as it always was.
 #[test]
-fn a_plan_that_opens_with_a_static_prohibition_is_read_as_one() {
-    let plan = "No incluir credenciales en el plan";
-    assert!(matches!(danger(&format!("## plan\n\n{plan}")), Danger::Max(_)), "under the bare heading it asked for the danger phrase");
-    assert_eq!(danger(&format!("Otra frase. {plan}")), Danger::None, "after a full stop it never did");
-    let md = handoff(HandoffBrief { objective: "Ordenar las notas".into(), plan: plan.into(), ..Default::default() }).markdown().to_owned();
-    assert!(md.contains(&format!("{PLAN_IDEAS}\n\n{plan}\n\n")), "{md}");
-    assert_eq!(danger(&md), Danger::None, "{md}");
-    // Naming a credential anywhere else in the plan still asks for it.
-    let naming = handoff(HandoffBrief { objective: "Ordenar las notas".into(), plan: "Revisar las credenciales del servicio".into(), ..Default::default() });
-    assert!(matches!(danger(naming.markdown()), Danger::Max(_)), "{}", naming.markdown());
+fn aethers_line_before_the_plan_never_changes_the_gates_verdict() {
+    for (plan, refused) in [
+        ("No uses la contraseña del usuario en los scripts. Después sube el informe al canal.", true),
+        ("No incluir credenciales en el plan", false),
+    ] {
+        let alone = danger(&format!("## plan\n\n{plan}"));
+        assert_eq!((matches!(alone, Danger::Deny(_)), matches!(alone, Danger::Max(_))), (refused, !refused), "{plan}: {alone:?}");
+        assert_eq!(danger(&format!("{PLAN_IDEAS}\n\n{plan}")), Danger::None, "after AETHER's line the same words would be an ordinary launch");
+        let built = handoff(HandoffBrief { objective: "Ordenar los scripts".into(), plan: plan.into(), ..Default::default() });
+        for md in [built.markdown().to_owned(), built.clone().with_user_request("Encarga a un agente ordenar los scripts").unwrap().markdown().to_owned()] {
+            assert!(md.contains(&format!("\n\n## plan\n\n{plan}\n\n")) && !md.contains(PLAN_IDEAS), "{md}");
+            assert_eq!(danger(&md), alone, "{md}");
+        }
+    }
+    // A plan whose reading the line does not change keeps it, and naming a credential still asks for the danger phrase.
+    let kept = handoff(HandoffBrief { objective: "Ordenar las notas".into(), plan: "Revisar las credenciales del servicio".into(), ..Default::default() });
+    assert!(kept.markdown().contains(&format!("{PLAN_IDEAS}\n\nRevisar las credenciales del servicio\n\n")), "{}", kept.markdown());
+    assert!(matches!(danger(kept.markdown()), Danger::Max(_)), "{}", kept.markdown());
+}
+
+// S5: the line that closes `constraints` is AETHER's too. Here it would stand between the model's two texts and push
+// «usuario» out of the three words the gate reads before «tokens»: it is left out, and the launch asks what it asked.
+#[test]
+fn the_line_that_closes_constraints_never_changes_the_gates_verdict() {
+    let (constraints, format) = ("No toques la configuración del usuario", "Tokens de entrada y de salida en una tabla");
+    let before = danger(&format!("## constraints\n\n{constraints}\n\n## format\n\n{format}\n\n"));
+    assert!(matches!(before, Danger::Max(_)), "one section right after the other asks for the danger phrase: {before:?}");
+    assert_eq!(danger(&format!("## constraints\n\n{constraints}\n\n{PROTECTIONS}\n\n## format\n\n{format}\n\n")), Danger::None, "with AETHER's line between them it would not");
+    let md = handoff(HandoffBrief { objective: "Medir el gasto por turno".into(), constraints: constraints.into(), format: format.into(), ..Default::default() }).markdown().to_owned();
+    assert!(md.contains(&format!("## constraints\n\n{constraints}\n\n## format\n\n")) && !md.contains(PROTECTIONS), "{md}");
+    assert_eq!(danger(&md), before, "{md}");
+}
+
+// S4: `has_explicit_steps` is a heuristic, and the line that opens the plan holds whichever way it errs. Steps it does
+// not see in the request are still the user's, and a plan it takes for the user's binds only where the request gives it.
+#[test]
+fn the_line_before_the_plan_holds_whichever_way_the_step_heuristic_errs() {
+    let plan = "1. Correr la migración\n2. Actualizar los seeds";
+    let built = |objective: &str| handoff(HandoffBrief { objective: objective.into(), plan: plan.into(), ..Default::default() });
+    // Two steps joined by one «luego»: the heuristic does not see them, and the line says they still bind.
+    let missed = "Corre la migración y luego actualiza los seeds";
+    assert!(!has_explicit_steps(missed));
+    let md = built("Migrar la base").with_user_request(missed).unwrap().markdown().to_owned();
+    assert!(md.contains(&format!("\n\n## plan\n\n{PLAN_IDEAS}{PLAN_IDEAS_REQUEST}\n\n{plan}\n\n")) && !md.contains(FRAME_STEPS), "{md}");
+    assert_eq!(PLAN_IDEAS_REQUEST, " Los pasos que pida `user_request` de forma explícita sí obligan.");
+    // A request that tells what happens in the words of a sequence: the heuristic takes it for steps, and the line binds
+    // the agent only to what that request gives.
+    let narrated = "Al guardar, la página se recarga, luego se queda en blanco y después se cierra; arréglalo";
+    assert!(has_explicit_steps(narrated));
+    let md = built("Arreglar el guardado").with_user_request(narrated).unwrap().markdown().to_owned();
+    assert!(md.contains(&format!("\n\n## plan\n\n{PLAN_USER}\n\n{plan}\n\n")) && md.contains(FRAME_STEPS), "{md}");
+    assert_eq!(PLAN_USER, "Pasos que AETHER leyó en `user_request`: respétalos en su orden. Lo que no venga de esa petición es idea de AETHER, no obligación.");
+    // With no request attached there is nothing to defer to: the plan is AETHER's ideas.
+    assert!(built("Migrar la base").markdown().contains(&format!("\n\n## plan\n\n{PLAN_IDEAS}\n\n{plan}\n\n")));
+}
+
+// D7: the whole document fits what a reader takes of it (128 KiB) once the request is attached, AETHER's own words
+// included; a request that does not fit is refused, never cut.
+#[test]
+fn a_document_past_128_kib_is_refused_once_the_request_is_attached() {
+    const MAX_READ: usize = 128 * 1024;
+    let too_long = "la petición íntegra no cabe en el handoff; acota el encargo antes de lanzarlo";
+    let small = || handoff(HandoffBrief { objective: "Ordenar las notas".into(), ..Default::default() });
+    // The request alone does not fit.
+    assert_eq!(small().with_user_request(&"palabra ".repeat(MAX_READ / 8 + 1)).err().as_deref(), Some(too_long));
+    // The request fits and the document written again around it does not.
+    let big = handoff(HandoffBrief { objective: "Ordenar las notas".into(), context: "nota ".repeat((MAX_READ - 4096) / 5), ..Default::default() });
+    assert!(big.markdown().len() < MAX_READ, "the brief alone still fits: {}", big.markdown().len());
+    assert_eq!(big.with_user_request(&"palabra ".repeat(256)).err().as_deref(), Some(too_long));
+    assert!(small().with_user_request("Ordena las notas").is_ok());
 }
 
 // S4: only a request that spells out steps makes the plan the user's; any other plan is AETHER's own ideas.
@@ -252,7 +334,7 @@ fn explicit_steps_in_the_request_make_the_plan_the_users() {
 ## user_request\n\n{REQUEST_WORDS}\n\n~~~\n{request}\n~~~\n"));
     // A request that names no steps, and a handoff with no request attached: the same plan is an idea of AETHER's.
     let open = handoff(brief()).with_user_request("Encarga a un agente que el TUI arranque más rápido").unwrap().markdown().to_owned();
-    assert!(open.contains(&format!("\n\n## plan\n\n{PLAN_IDEAS}\n\n1. Medir el arranque actual\n")), "{open}");
+    assert!(open.contains(&format!("\n\n## plan\n\n{PLAN_IDEAS}{PLAN_IDEAS_REQUEST}\n\n1. Medir el arranque actual\n")), "{open}");
     assert!(open.contains(FRAME_REQUEST) && !open.contains(FRAME_STEPS) && !open.contains(PLAN_USER), "{open}");
     let alone = handoff(brief()).markdown().to_owned();
     assert!(alone.starts_with(&format!("# AETHER handoff\n\n{FRAME}\n\n## objective\n\n")), "{alone}");
@@ -306,11 +388,13 @@ fn related_agents_are_read_as_claims_from_the_handoff_or_from_the_call() {
     // the handoff will not mention it.
     assert_eq!(claims(serde_json::json!({"task":"Fix it","handoff":{"related_agents":["cache", " ", {"agent":"abc123","relation":"x"}]}})), [claim("cache", ""), claim("abc123", "x")]);
     assert_eq!(claims(serde_json::json!({"task":"Fix it","related_agents":"cache"})), [claim("cache", "")]);
-    // At most five.
-    let many: Vec<serde_json::Value> = (0..8).map(|i| serde_json::json!({"agent":format!("m{i}"),"relation":"x"})).collect();
-    assert_eq!(claims(serde_json::json!({"task":"Fix it","handoff":{"related_agents":many}})).len(), 5);
+    // At most twenty are read: far more than the five a handoff mentions, so the card can say which ones it leaves out
+    // (`only_mentioned_agents_count_towards_the_five_and_the_rest_are_said_on_the_card`).
+    let many = |count: usize| (0..count).map(|i| serde_json::json!({"agent":format!("m{i}"),"relation":"x"})).collect::<Vec<_>>();
+    assert_eq!(claims(serde_json::json!({"task":"Fix it","handoff":{"related_agents":many(8)}})).len(), 8);
+    assert_eq!(claims(serde_json::json!({"task":"Fix it","handoff":{"related_agents":many(30)}})).len(), 20);
     // What only Rust may say is never read from the model, whatever it writes.
-    let spoofed = HandoffBrief::from_args(&serde_json::json!({"task":"Fix it","handoff":{"project":"- Repositorio: otro","agents":[{"name":"otro"}],"unresolved":[["x","y"]]}})).unwrap();
+    let spoofed = HandoffBrief::from_args(&serde_json::json!({"task":"Fix it","handoff":{"objective":"a","project":"- Repositorio: otro","agents":[{"name":"otro"}],"unresolved":[["x","y"]]}})).unwrap();
     assert!(spoofed.project.is_none() && spoofed.agents.is_empty() && spoofed.unresolved.is_empty());
 }
 
@@ -318,26 +402,38 @@ fn related_agents_are_read_as_claims_from_the_handoff_or_from_the_call() {
 #[test]
 fn explicit_steps_are_numbered_markers_step_phrases_or_ordered_follow_ups() {
     for (request, steps) in [
-        // (a) A first and a second numbered marker, on their own lines or inline; a version number is neither.
+        // (a) A first and a second numbered marker, on their own lines or inline; a version number is neither, and a
+        // numbered list of things is not a sequence of steps.
         ("1. Lee el log\n2. Corrige el error", true),
         ("Haz esto: 1) lee el log 2) corrige el error", true),
+        ("Haz lo siguiente:\n1- Mide el arranque\n2- Quita la carga duplicada\n3- Vuelve a medir", true),
         ("Paso 1: lee el log. Paso 2: corrige el error.", true),
         ("Step 1: read the log. Step 2: fix the error.", true),
         ("Sube la versión de 1.2.3 a 2.0.0 y revisa el punto 2.1", false),
         ("Tengo 1. duda sobre el paso 10", false),
-        // (b) A phrase that says so.
+        ("Arregla estos fallos:\n1. El menú no abre\n2. El atajo Ctrl+K no responde", false),
+        // (b) A phrase that says so; asking what the next steps are gives none.
         ("Hazlo paso a paso", true),
         ("Sigue estos pasos al pie de la letra", true),
+        ("Pasos a seguir:\n- Mide el arranque\n- Quita la carga duplicada\n- Vuelve a medir", true),
+        ("Sigue este orden: mide el arranque, quita la carga duplicada, vuelve a medir", true),
         ("Do it in this order", true),
         ("Revisa los repasos: sobran dos", false),
-        // (c) «primero» or «first» with a follow-up.
+        ("¿Cuáles son los siguientes pasos para cerrar el épico? Encarga a un agente que lo investigue", false),
+        // (c) «primero» or «first» standing by itself, with a follow-up or an ordinal after it; never one that names a thing.
         ("Primero lee el log y luego corrige el error", true),
         ("First read the log, then fix the error", true),
+        ("Primero revisa el log, segundo corrige el error, tercero corre las pruebas", true),
         ("Lo primero es entender por qué falla", false),
         ("First strengthen the tests", false),
-        // (d) Three distinct follow-ups; the same one twice, or in its two spellings, counts once.
+        ("Primero dame un segundo para pensarlo", false),
+        ("El primero de los tests falla y luego el build se cuelga; arréglalo", false),
+        ("The first screen flickers and then freezes: find out why", false),
+        // (d) Two follow-ups, the same one twice included; one alone is not enough.
+        ("Corre la migración, luego actualiza los seeds y por último corre los tests", true),
+        ("Run the migration, then update the seeds, then run the tests", true),
         ("Lee el log, luego corrige el error, después corre las pruebas y finalmente avísame", true),
-        ("Lee el log, luego corrige el error, luego corre las pruebas, despues avísame y después cierra", false),
+        ("Corre los tests y luego haz commit", false),
         // The request this rule was written for talks about steps and gives none.
         ("a menos que mi peticion explicita sea con pasos", false),
     ] {
@@ -390,7 +486,7 @@ fn a_brief_with_aethers_facts_and_a_related_agent_passes_the_launch_gate() {
 ## project\n\n- Repositorio: Aether (`C:\\Work\\Aether`).\n- Tu rama `aether/login-1a2b3c` parte de `main` en el commit `55f6310`; trabajas en `C:\\Work\\Aether-worktrees\\login`.\n\n\
 ## related_agents\n\n{RELATED_INTRO}\n\n- cache-de-sesion (Claude Code; rama `aether/cache-de-sesion-0a1b2c`; carpeta `C:\\Work\\Aether-worktrees\\cache-de-sesion`; en curso)\n  Su encargo: Ordenar la caché de sesión\n  Cruce con este encargo: Ambos tocan src/session.rs\n\n\
 ## constraints\n\n{PROTECTIONS}\n\n\
-## plan\n\n{PLAN_IDEAS}\n\nRevisar src/session.rs antes de cambiar el login\n\n\
+## plan\n\n{PLAN_IDEAS}{PLAN_IDEAS_REQUEST}\n\nRevisar src/session.rs antes de cambiar el login\n\n\
 ## finish\n\n{FINISH}\n\n\
 ## user_request\n\n{REQUEST_WORDS}\n\n~~~\n{request}\n~~~\n"));
     assert_eq!(danger(built.markdown()), Danger::None);

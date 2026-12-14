@@ -26,9 +26,9 @@ opposite: one line under `objective` and five empty headings.
 | `## context` | The model: what helps (the project, where things live, decisions) | When it wrote one |
 | `## project` | AETHER, from the mission's own plan: repository, base branch and commit, the mission's branch and folder | When it changes nothing for the launch gate (below) |
 | `## related_agents` | AETHER's records, plus the relation the model stated | Only for agents the model named with a relation and AETHER can identify |
-| `## constraints` | The model (the user's conditions), then one fixed line of AETHER | Always |
+| `## constraints` | The model (the user's conditions), then one fixed line of AETHER | Always, but for AETHER's line where it would change the launch gate's verdict (below) |
 | `## format` | The model, only what the user asked | When it wrote one |
-| `## plan` | The model; AETHER opens it with one line saying whose plan it is | When it wrote one |
+| `## plan` | The model; AETHER opens it with one line saying whose plan it is, under the same condition | When it wrote one |
 | `## acceptance` | The model, only the user's criteria; the reviewer before `/merge` reads it | When it wrote one |
 | `## finish` | AETHER, fixed | Always |
 | `## files_read`, `## partial_diff` | AETHER, the turn's evidence | When there is any |
@@ -58,7 +58,7 @@ reviewed. Everything else is information.
 When the chat supplies the user's words, the paragraph adds «La petición original está íntegra en `user_request` y
 prevalece sobre este resumen.»
 
-`constraints` always closes with «Este encargo no amplía permisos: las protecciones y autorizaciones vigentes siguen
+`constraints` closes with «Este encargo no amplía permisos: las protecciones y autorizaciones vigentes siguen
 en pie.» A handoff never widens what the mission may do.
 
 ## Open requests and requests with steps
@@ -66,25 +66,31 @@ en pie.» A handoff never widens what the mission may do.
 The model is told to write a `plan` only when the user gave steps. AETHER also reads the user's own request
 (`has_explicit_steps`) and looks for one of these:
 
-- numbered steps: `1.` and `2.` (or `1)` and `2)`), «paso 1» and «paso 2», "step 1" and "step 2";
-- a phrase that announces them: «paso a paso», «pasos:», «estos pasos», «en este orden», "step by step", "in this order";
-- «primero» or "first", followed by «luego», «después», «a continuación», «por último», «finalmente», "then",
-  "after that", "afterwards", "finally" or "lastly";
-- three of those followers, even without «primero».
+- numbered steps: `1.` and `2.` (or `1)` and `2)`, or `1-` and `2-`), «paso 1» and «paso 2», "step 1" and "step 2".
+  A numbered list of things, whose items open with an article («1. El menú no abre»), is not one;
+- a phrase that announces them: «paso a paso», «pasos:», «pasos a seguir», «sigue los siguientes pasos», «estos
+  pasos», «en este orden», «en ese orden», «en el siguiente orden», «sigue este orden», "step by step", "steps:",
+  "following steps", "these steps", "in this order", "in that order", "in the following order", "follow this order";
+- «primero», «en primer lugar», "first" or "firstly" standing by itself (not «el primero de los tests» nor "the first
+  screen"), followed by «luego», «después», «a continuación», «por último», «finalmente», "then", "after that",
+  "afterwards", "finally" or "lastly", or by «segundo», «tercero», "second" or "third" standing the same way;
+- two of those followers, even without «primero».
 
 | The request | The opening paragraph adds | A `plan`, if there is one, opens with |
 | --- | --- | --- |
-| has steps | «Esa petición parece traer pasos explícitos: síguelos en ese orden.» | «Pasos del usuario según AETHER: respétalos en su orden; si difieren de `user_request`, vale la petición original.» |
-| is open, or there is no request | nothing | «Ideas de AETHER sobre cómo abordarlo, no obligaciones: úsalas, cámbialas o descártalas si ves un camino mejor.» |
+| reads as steps | «Esa petición parece traer pasos explícitos: síguelos en ese orden.» | «Pasos que AETHER leyó en `user_request`: respétalos en su orden. Lo que no venga de esa petición es idea de AETHER, no obligación.» |
+| does not | nothing | «Ideas de AETHER sobre cómo abordarlo, no obligaciones: úsalas, cámbialas o descártalas si ves un camino mejor. Los pasos que pida `user_request` de forma explícita sí obligan.» |
+| is not attached | nothing | «Ideas de AETHER sobre cómo abordarlo, no obligaciones: úsalas, cámbialas o descártalas si ves un camino mejor.» |
 
-The detector is a heuristic, which is why it says «parece». It never removes anything: the request is in
-`user_request` either way and prevails over the summary.
+The detector is a heuristic, which is why the paragraph says «parece» and why both lines hold whichever way it errs:
+steps it did not see in the request still bind, and a plan it took for the user's binds only where the request gives
+it. It never removes anything: the request is in `user_request` either way and prevails over the summary.
 
 ## Other agents
 
 The model may add `related_agents` to the brief: a list of
-`{"agent": "<mission id, slug, terminal or session>", "relation": "<the concrete overlap with this task>"}`, five at
-most.
+`{"agent": "<mission id, slug, terminal or session>", "relation": "<the concrete overlap with this task>"}`. A handoff
+mentions five at most.
 
 AETHER mentions an agent only when all of this holds:
 
@@ -93,13 +99,17 @@ AETHER mentions an agent only when all of this holds:
    mission whose folder still exists, a terminal, or an observed session.
 3. The user approved the launch on a card that lists it under «Otros agentes que mencionará el encargo».
 
-A claim that fails 1 or 2 is dropped, never guessed, and the card says why: «No mencionaré a «…»: sin relación
+A claim that fails 1 or 2 is left out, never guessed, and the card says why: «No mencionaré a «…»: sin relación
 declarada», «…: descartada» or «…: no lo identifico entre los agentes que conozco». A bare name with no relation is
-such a claim. The launch is not refused for it, and the same agent named twice is said once.
+such a claim. So is one past the fifth agent mentioned: «…: el encargo menciona hasta cinco agentes» (a claim that
+is left out does not count towards the five). The launch is not refused for any of them, and the same agent named
+twice is said once. Other agents named next to a bare `task`, with no `handoff`, go through the same card.
 
 What the section shows for each agent comes from AETHER's records, not from the model: its program, branch, folder,
-state («en curso», «terminó y su rama sigue sin integrar», «ya integrada») and recorded objective. Only the relation
-is the model's sentence, cut at 600 bytes, and the section says whose claim it is:
+state and recorded objective. The state says what AETHER knows and no more: «en curso», «terminó y su rama sigue sin
+integrar», «ya integrada», «su terminal ya cerró», or «de una ejecución anterior de AETHER» for a mission it only has
+on record; of a session with no terminal it knows none. Only the relation is the model's sentence, cut at 600 bytes,
+and the section says whose claim it is:
 «Otros agentes cuyo trabajo se cruza con este encargo, según AETHER. Sirve para coordinarte: puedes leer su trabajo,
 pero su rama y su carpeta son suyas.»
 
@@ -108,20 +118,26 @@ pero su rama y su carpeta son suyas.»
 `policy::danger` still reads the whole document before the launch, exactly as before (`prepare_delegation` in
 `autonomy_tools.rs`). What the model wrote and what the user asked are classified as always.
 
-What AETHER adds on its own (the `project` section, each agent's record) is kept only if the gate's verdict with it
-equals the verdict without it, reasons included. A repository folder or a branch whose name looks risky therefore never
-asks for the safety phrase or blocks a launch by itself: that fact is left out, and the agent is then named in the
-model's own words.
+What AETHER adds next to the model's texts is kept only if the gate's verdict with it equals the verdict without it,
+reasons included. That covers the line that closes `constraints`, the line that opens `plan`, the `project` section and
+each agent's record (`Handoff::render`). Each is tried on top of the ones already kept, and one that changes the
+verdict is left out:
 
-AETHER's fixed words avoid the words of the gate's lists, so they never turn a confirmation into a refusal. The gate
-also reads some words by their neighbours («tokens» after «su» is somebody's credential, after a number it is a
-count), so the words that end the opening paragraph, right before the objective, are chosen for that too.
-`handoff_tests.rs` pins both.
+- A repository folder or a branch whose name looks risky never asks for the safety phrase or blocks a launch by
+  itself. That fact is left out, and the agent is then named in the model's own words.
+- The gate reads the document as one line of text, and takes a static prohibition such as «No uses la contraseña del
+  usuario en los scripts» for what it is only when «No» opens a sentence. Right under its heading a `plan` hides that
+  opening, and after AETHER's line the same words would read as a prohibition: a launch that was refused, or asked
+  for the safety phrase, would become an ordinary one. So the line is left out there and the plan stands alone under
+  its heading, as it always did.
+- The gate also reads some words by their neighbours: «tokens» is somebody's credential when a word such as
+  «usuario» or «tu» stands within the three words before it, and with none there «tokens de entrada» is a count.
+  AETHER's line at the end of `constraints` can push such a neighbour away from the next section's first words; where
+  that changes the verdict, the line is left out too.
 
-One reading did change with the layout. The gate takes a static prohibition such as «No incluir credenciales en el
-plan» for what it is only when it opens a sentence. A `plan` used to start right after its heading, which hid that
-opening; it now starts after AETHER's line about whose plan it is, so the prohibition is read as one. The same text
-already read that way anywhere after a full stop.
+AETHER's fixed words avoid the words of the gate's lists, so they never turn a confirmation into a refusal, and the
+words that end the opening paragraph, right before the objective, are chosen for the same neighbour reading.
+`handoff_tests.rs` pins all of it.
 
 ## Examples
 
@@ -183,8 +199,8 @@ el buscador de la tienda tarda mucho cuando hay muchos productos, quiero que vay
 > primero añade la columna `archived` a pedidos, luego marca como archivados los pedidos de 2023 y por último actualiza
 > el informe mensual
 
-The request reads as steps («primero… luego… por último»), so the opening paragraph says so and the plan is the
-user’s. From here on the two blocks that never change are marked instead of repeated:
+The request reads as steps («primero… luego… por último»), so the opening paragraph says so and the plan opens as
+the steps AETHER read in it. From here on the two blocks that never change are marked instead of repeated:
 
 ````markdown
 # AETHER handoff
@@ -206,7 +222,7 @@ Este encargo no amplía permisos: las protecciones y autorizaciones vigentes sig
 
 ## plan
 
-Pasos del usuario según AETHER: respétalos en su orden; si difieren de `user_request`, vale la petición original.
+Pasos que AETHER leyó en `user_request`: respétalos en su orden. Lo que no venga de esa petición es idea de AETHER, no obligación.
 
 1. Añadir la columna `archived` a pedidos.
 2. Marcar como archivados los pedidos de 2023.
@@ -272,7 +288,7 @@ Este encargo no amplía permisos: las protecciones y autorizaciones vigentes sig
 
 ## plan
 
-Ideas de AETHER sobre cómo abordarlo, no obligaciones: úsalas, cámbialas o descártalas si ves un camino mejor.
+Ideas de AETHER sobre cómo abordarlo, no obligaciones: úsalas, cámbialas o descártalas si ves un camino mejor. Los pasos que pida `user_request` de forma explícita sí obligan.
 
 Poner el botón junto a los filtros y generar el CSV en el cliente.
 
@@ -306,18 +322,27 @@ The edit-autonomy prompt (`T3_CALL`) says the same for a delegation that starts 
 
 ## Limits
 
-- A call that sends the six fields still works, and every text reaches the file. Only a brief with no objective and
-  no task is refused: «al handoff le falta objective: …».
+- A call that sends the six fields still works, and every text reaches the file. Two briefs are refused, each with
+  the call to send: one with no objective and no task («al handoff le falta objective: …»), and a `handoff` that
+  says something under none of its names, prose or an object with other names («no pude leer handoff, …»).
+  Launching with the task alone would drop what the model wrote. Names AETHER does not read are still ignored when
+  they come next to one it reads, as before.
 - AETHER checks that a related agent exists, not that the relation is true. The card is where the user sees it.
 - `## project` holds what the mission's plan already knows. It runs no Git command and reads no file: what the model
   learned about the project belongs in `context`.
-- The step detector reads words, not intent. A story told with «primero… luego…» can look like steps; the paragraph
-  then says «parece», and the request itself is there to read.
-- A `plan` under «Pasos del usuario según AETHER» is still the model's wording of those steps. When it differs from
-  `user_request`, the request wins, and the file says so.
+- The step detector reads words, not intent. Two steps joined by one «luego» go unseen, and a story told with «luego…
+  después…» looks like steps. The paragraph says «parece», the line that opens the plan defers to the request both
+  ways, and the request itself is there to read.
+- A `plan` under «Pasos que AETHER leyó en `user_request`» is still the model's wording of those steps. What is not in
+  the request binds nobody, and the file says so.
 - Without an `## acceptance` section, the reviewer before `/merge` is given the mission's recorded objective instead.
-- What the model writes is carried as written, headings included: a `## …` line inside a field is not escaped. The
-  gate reads every byte either way, and the reviewer looks for `## acceptance` only before `## finish`, so a request
-  that quotes that heading never becomes the criteria.
+- What the model writes is carried as written, headings included: a `## …` line inside a field is not escaped, so a
+  field can show a heading of its own. The gate reads every byte either way. The reviewer finds the criteria by
+  AETHER's own layout (`recorded_criteria` in `mission_review.rs`): the request is the fenced block that closes the
+  file, `## finish` is the last such line before it, and `acceptance` runs from its last heading up to there. A
+  heading quoted by another field or by the request neither hides the criteria nor passes for them.
+- The gate reads the file as one line of text, so which sections exist changes which words sit next to each other. A
+  brief that leaves a section out can ask for the safety phrase where six filled sections did not («…en tu informe»
+  right before «Tokens de entrada…»). AETHER's own lines are checked for this; what the model leaves out cannot be.
 - The model can still name another agent in the prose of `context`. Only `related_agents` is checked against
   AETHER's records and shown on the card, which is why the prompt sends mentions there.

@@ -17,8 +17,9 @@ const CLIPPED: &str = "\n[truncado]";
 /// Bytes kept of how another agent's work crosses the mission, and of the lines that say where the mission works.
 const MAX_RELATION: usize = 600;
 const MAX_PROJECT: usize = 1024;
-/// Other agents one call may relate to its mission.
-const MAX_CLAIMS: usize = 5;
+/// Other agents one call may name. Far more than a handoff mentions (`dispatch::related::MAX_MENTIONS`), so the
+/// confirmation card can say which ones are left out and none is dropped in silence.
+const MAX_CLAIMS: usize = 20;
 /// Characters kept of one thing said of another agent: its name, a line of its record, what it was asked.
 const FACT_CHARS: usize = 300;
 /// How every mission must leave its work, in AETHER's own fixed words (the model writes none of it): committed, verified
@@ -64,10 +65,14 @@ pub(crate) const FRAME_REQUEST: &str = " La petición original está íntegra en
 pub(crate) const FRAME_STEPS: &str = " Esa petición parece traer pasos explícitos: síguelos en ese orden.";
 /// What always closes `constraints`: a handoff never grants anything.
 pub(crate) const PROTECTIONS: &str = "Este encargo no amplía permisos: las protecciones y autorizaciones vigentes siguen en pie.";
-/// How `plan` opens when the user's request reads as explicit steps.
-pub(crate) const PLAN_USER: &str = "Pasos del usuario según AETHER: respétalos en su orden; si difieren de `user_request`, vale la petición original.";
+/// How `plan` opens when the user's request reads as explicit steps. `has_explicit_steps` is a heuristic, so the line
+/// holds either way it errs: a step the request does not give binds nobody.
+pub(crate) const PLAN_USER: &str = "Pasos que AETHER leyó en `user_request`: respétalos en su orden. Lo que no venga de esa petición es idea de AETHER, no obligación.";
 /// How `plan` opens otherwise: the model's ideas bind nobody.
 pub(crate) const PLAN_IDEAS: &str = "Ideas de AETHER sobre cómo abordarlo, no obligaciones: úsalas, cámbialas o descártalas si ves un camino mejor.";
+/// Added to it when the user's request is attached, for the steps the heuristic did not see in it: they are still the
+/// user's.
+pub(crate) const PLAN_IDEAS_REQUEST: &str = " Los pasos que pida `user_request` de forma explícita sí obligan.";
 /// How `related_agents` opens.
 pub(crate) const RELATED_INTRO: &str = "Otros agentes cuyo trabajo se cruza con este encargo, según AETHER. Sirve para coordinarte: puedes leer su trabajo, pero su rama y su carpeta son suyas.";
 
@@ -133,9 +138,18 @@ impl HandoffBrief {
     /// Only the objective is required, and the call's task stands in for it: a field the model did not write is empty,
     /// since a section with nothing real to say is better left out than filled, and nothing is refused for it. Nothing
     /// else is read, so neither evidence the model writes (`files_read`, `partial_diff`) nor what only AETHER may say
-    /// (`project`, `agents`) can reach the handoff from a call. The one refusal shows the call.
+    /// (`project`, `agents`) can reach the handoff from a call. Each refusal shows the call.
+    ///
+    /// A `handoff` that says something under none of the names AETHER reads (prose, or an object with other names) is
+    /// refused: launching with the task alone would drop what the model wrote without a word.
     pub(crate) fn from_args(args: &serde_json::Value) -> Result<Self, String> {
         let handoff = handoff_of(args);
+        let read = |name: &&str| handoff.as_ref().and_then(|handoff| handoff.get(*name)).and_then(text_of).is_some();
+        if args.get("handoff").and_then(text_of).is_some() && !FIELDS.iter().chain(&["related_agents"]).any(read) {
+            return Err(format!(
+                "no pude leer handoff, no trae ninguno de sus campos por nombre: vuelve a llamar a dispatch_mission ahora con los mismos repo y task y con handoff como objeto dentro de args; solo objective es obligatorio: {SHAPE}; no se lanzó nada"
+            ));
+        }
         let sources = [handoff.as_ref(), Some(args), args.get("instruction")];
         let [mut objective, context, constraints, format, plan, acceptance] =
             FIELDS.map(|name| sources.iter().flatten().filter_map(|source| source.get(name)).find_map(text_of).unwrap_or_default());
@@ -184,46 +198,65 @@ fn claims_in(source: &serde_json::Value) -> Vec<RelatedClaim> {
     }).take(MAX_CLAIMS).collect()
 }
 
-/// Phrases with which a request says its steps are to be followed.
-const STEP_PHRASES: [&str; 11] = ["paso a paso", "pasos:", "siguientes pasos", "estos pasos", "en este orden", "en ese orden",
-    "step by step", "following steps", "these steps", "in this order", "in that order"];
-/// Words that put one thing after another; the spellings of one share a row. «segundo», «tercero», «second», «third»
-/// and «next» are left out on purpose: ordinary text is full of them.
-const FOLLOW_UPS: [&[&str]; 10] = [&["luego"], &["después", "despues"], &["a continuación", "a continuacion"], &["por último", "por ultimo"],
-    &["finalmente"], &["then"], &["afterwards"], &["after that"], &["finally"], &["lastly"]];
+/// Phrases with which a request says its steps are to be followed. «siguientes pasos» alone is not one: a request that
+/// asks what the next steps are gives none.
+const STEP_PHRASES: [&str; 17] = ["paso a paso", "pasos:", "pasos a seguir", "sigue los siguientes pasos", "estos pasos", "en este orden",
+    "en ese orden", "en el siguiente orden", "sigue este orden", "step by step", "steps:", "following steps", "these steps",
+    "in this order", "in that order", "in the following order", "follow this order"];
+/// Words that put one thing after another, in each of their spellings.
+const FOLLOW_UPS: [&str; 13] = ["luego", "después", "despues", "a continuación", "a continuacion", "por último", "por ultimo",
+    "finalmente", "then", "afterwards", "after that", "finally", "lastly"];
+/// Words that open a sequence, and the ordinals that carry one on. Ordinary text is full of them, so each counts only
+/// where it stands by itself («primero haz…», "first, run…", «segundo corrige…») and not after a word that makes it
+/// name a thing (`NAMES_A_THING`).
+const OPENERS: [&str; 3] = ["primero", "first", "firstly"];
+const ORDINALS: [&str; 6] = ["segundo", "tercero", "second", "secondly", "third", "thirdly"];
+/// Before an ordinal, a word that makes it name a thing or a time: «el primero de los tests», "the first screen",
+/// "at first", «un segundo», «por segundo». A number does the same («5 segundos» has its plural, «1 segundo» has not).
+/// Opening a numbered item, one says the item is a thing and not a step: «1. El menú no abre».
+const NAMES_A_THING: [&str; 33] = ["el", "la", "lo", "los", "las", "al", "del", "de", "un", "una", "mi", "tu", "su", "este", "ese", "cada", "por",
+    "medio", "the", "a", "an", "my", "your", "its", "our", "this", "that", "at", "every", "each", "one", "per", "on"];
 
 /// Whether the user's request spells out steps to follow, which makes a plan theirs and not an idea of AETHER's
-/// (handoffs-con-contexto S4). A heuristic, which is why the frame says «parece»: when it misses, the frame still says
-/// that what the user asked explicitly holds and that `user_request` prevails.
+/// (handoffs-con-contexto S4). A heuristic, which is why the frame says «parece» and why the line that opens `plan`
+/// holds whichever way it errs (`PLAN_USER`, `PLAN_IDEAS_REQUEST`).
 ///
-/// True for numbered steps (a first and a second marker: «1.» or «1)» and «2.» or «2)» opening a line or after a space,
-/// each followed by a space, so never «1.2.3»; or «paso 1» and «paso 2»; or «step 1» and «step 2»), for a phrase that
-/// says so (`STEP_PHRASES`), for «primero» or «first» with a follow-up, and for three different follow-ups
-/// (`FOLLOW_UPS`). Every word is matched whole.
+/// True for numbered steps (a first and a second marker, «1.», «1)» or «1-» and the same with 2, opening a line or
+/// after a space and each followed by a space, so never «1.2.3», unless both items open by naming a thing; or «paso 1»
+/// and «paso 2»; or «step 1» and «step 2»), for a phrase that says so (`STEP_PHRASES`), for an opener (`OPENERS`, or «en
+/// primer lugar») with a follow-up or an ordinal after it, and for two follow-ups (`FOLLOW_UPS`). Every word is
+/// matched whole.
 pub(crate) fn has_explicit_steps(request: &str) -> bool {
     let lower = request.to_lowercase();
     let marks: Vec<char> = lower.chars().collect();
-    let numbered = |digit: char| marks.iter().enumerate().any(|(at, mark)| {
-        *mark == digit && (at == 0 || marks[at - 1].is_whitespace())
-            && matches!(marks.get(at + 1), Some('.' | ')')) && marks.get(at + 2).is_some_and(|next| next.is_whitespace())
-    });
+    let first_word = |text: &str| text.split(|c: char| !c.is_alphanumeric()).find(|word| !word.is_empty()).unwrap_or_default().to_owned();
+    // The word that opens the item a numbered marker introduces.
+    let item = |digit: char| marks.iter().enumerate().find(|(at, mark)| {
+        **mark == digit && (*at == 0 || marks[at - 1].is_whitespace())
+            && matches!(marks.get(at + 1), Some('.' | ')' | '-')) && marks.get(at + 2).is_some_and(|next| next.is_whitespace())
+    }).map(|(at, _)| first_word(&marks[at + 2..].iter().collect::<String>()));
+    let numbered = matches!((item('1'), item('2')), (Some(first), Some(second))
+        if !(NAMES_A_THING.contains(&first.as_str()) && NAMES_A_THING.contains(&second.as_str())));
     // One space between words, so a phrase a line break splits still reads as its words.
     let text = lower.split_whitespace().collect::<Vec<_>>().join(" ");
-    let said = |phrase: &str| has_words(&text, phrase);
-    let follow_ups = FOLLOW_UPS.iter().filter(|spellings| spellings.iter().any(|spelling| said(spelling))).count();
-    (numbered('1') && numbered('2')) || (said("paso 1") && said("paso 2")) || (said("step 1") && said("step 2"))
+    let said = |phrase: &str| occurrences(&text, phrase) > 0;
+    let words: Vec<&str> = text.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).collect();
+    let stands = |ordinals: &[&str]| words.iter().enumerate().any(|(at, word)| ordinals.contains(word) && !at.checked_sub(1)
+        .is_some_and(|before| NAMES_A_THING.contains(&words[before]) || words[before].chars().all(|c| c.is_ascii_digit())));
+    let follow_ups: usize = FOLLOW_UPS.iter().map(|spelling| occurrences(&text, spelling)).sum();
+    numbered || (said("paso 1") && said("paso 2")) || (said("step 1") && said("step 2"))
         || STEP_PHRASES.iter().any(|phrase| said(phrase))
-        || ((said("primero") || said("first")) && follow_ups >= 1)
-        || follow_ups >= 3
+        || ((stands(&OPENERS) || said("en primer lugar")) && (follow_ups >= 1 || stands(&ORDINALS)))
+        || follow_ups >= 2
 }
 
-/// Whether `text` holds `phrase` as whole words: «then» is not in «strengthen», nor «pasos:» in «repasos:».
-fn has_words(text: &str, phrase: &str) -> bool {
+/// How many times `text` holds `phrase` as whole words: «then» is not in «strengthen», nor «pasos:» in «repasos:».
+fn occurrences(text: &str, phrase: &str) -> usize {
     let in_a_word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
-    text.match_indices(phrase).any(|(at, found)| {
-        let (before, after) = (text[..at].chars().next_back(), text[at + found.len()..].chars().next());
+    text.match_indices(phrase).filter(|(at, found)| {
+        let (before, after) = (text[..*at].chars().next_back(), text[at + found.len()..].chars().next());
         !in_a_word(before) && !(in_a_word(phrase.chars().next_back()) && in_a_word(after))
-    })
+    }).count()
 }
 
 /// What a field says, whatever JSON the model wrote it in: a text, a scalar, or the lines of a list or an object. None
@@ -258,6 +291,15 @@ pub(crate) struct Handoff {
     request: Option<String>,
     steps: bool,
     markdown: String,
+}
+
+/// Which of AETHER's own additions a writing of the document carries: the line that closes `constraints`, the line that
+/// opens `plan`, and the section that says where the mission works.
+#[derive(Clone, Copy, Default)]
+struct Own {
+    protections: bool,
+    plan_line: bool,
+    project: bool,
 }
 
 /// Another agent the handoff mentions, in the two ways of saying it.
@@ -371,27 +413,32 @@ impl Handoff {
         Ok(handoff)
     }
 
-    /// Writes the document. What AETHER adds from its own records never decides the launch (handoffs-con-contexto D6):
-    /// the baseline says nothing of where the mission works and names each other agent only as the model did; then the
-    /// project section, and each agent's record in turn, stays only while the launch gate reads the document exactly
-    /// as it read it without that fact. A folder or a branch whose name reads as risky is so left out, not refused.
+    /// Writes the document. What AETHER adds next to the model's texts never decides the launch (handoffs-con-contexto
+    /// D6): the baseline carries none of it and names each other agent only as the model did; then the line that
+    /// closes `constraints`, the line that opens `plan`, the project section and each agent's record, in turn, stay
+    /// only while the launch gate reads the document exactly as it read it without them. The gate reads the document
+    /// as one line of text, so a fixed sentence before the model's words can change how it takes them (a plan that
+    /// opens with «No uses la contraseña…» is a prohibition only at the start of a sentence), and a folder or a branch
+    /// can be named like a risk: either is left out, and the verdict is the one the model's own words earn.
     fn render(&mut self) {
         let mut full = vec![false; self.mentions.len()];
-        let mut project = false;
-        if self.project.is_some() || !full.is_empty() {
-            let verdict = policy::danger(&self.document(false, &full));
-            project = self.project.is_some() && policy::danger(&self.document(true, &full)) == verdict;
-            for at in 0..full.len() {
-                full[at] = true;
-                full[at] = policy::danger(&self.document(project, &full)) == verdict;
-            }
+        let verdict = policy::danger(&self.document(Own::default(), &full));
+        let same = |own: Own, full: &[bool]| policy::danger(&self.document(own, full)) == verdict;
+        // Each one is tried on top of the ones already kept.
+        let protections = same(Own { protections: true, ..Own::default() }, &full);
+        let plan_line = !self.brief[4].trim().is_empty() && same(Own { protections, plan_line: true, project: false }, &full);
+        let project = self.project.is_some() && same(Own { protections, plan_line, project: true }, &full);
+        let own = Own { protections, plan_line, project };
+        for at in 0..full.len() {
+            full[at] = true;
+            full[at] = same(own, &full);
         }
-        self.markdown = self.document(project, &full);
+        self.markdown = self.document(own, &full);
     }
 
-    /// The whole document, with or without `## project` and with each mentioned agent in its full or its plain form.
-    /// A section with nothing to say is left out.
-    fn document(&self, project: bool, full: &[bool]) -> String {
+    /// The whole document, with the fixed lines and facts of AETHER's that `own` names and with each mentioned agent in
+    /// its full or its plain form. A section with nothing to say is left out.
+    fn document(&self, own: Own, full: &[bool]) -> String {
         let [objective, context, constraints, format, plan, acceptance] = &self.brief;
         let mut markdown = format!("# AETHER handoff\n\n{FRAME}");
         if self.request.is_some() {
@@ -402,17 +449,28 @@ impl Handoff {
         let mut say = |name: &str, body: &str| if !body.trim().is_empty() { markdown.push_str(&format!("## {name}\n\n{body}\n\n")); };
         say("objective", objective);
         say("context", context);
-        if let Some(lines) = self.project.as_deref().filter(|_| project) { say("project", lines); }
+        if let Some(lines) = self.project.as_deref().filter(|_| own.project) { say("project", lines); }
         if !self.mentions.is_empty() {
             let entries: Vec<&str> = self.mentions.iter().zip(full)
                 .map(|(mention, full)| if *full { mention.full.as_str() } else { mention.plain.as_str() }).collect();
             say("related_agents", &format!("{RELATED_INTRO}\n\n{}", entries.join("\n")));
         }
-        // Always there: whatever the model asks for, a handoff grants nothing.
-        say("constraints", &if constraints.trim().is_empty() { PROTECTIONS.to_owned() } else { format!("{constraints}\n\n{PROTECTIONS}") });
+        // Whatever the model asks for, a handoff grants nothing: said after its constraints, or alone.
+        say("constraints", &match (constraints.trim().is_empty(), own.protections) {
+            (true, true) => PROTECTIONS.to_owned(),
+            (false, true) => format!("{constraints}\n\n{PROTECTIONS}"),
+            (_, false) => constraints.clone(),
+        });
         say("format", format);
-        // Whose plan it is: the user's only when their own request spells out steps.
-        if !plan.trim().is_empty() { say("plan", &format!("{}\n\n{plan}", if self.steps { PLAN_USER } else { PLAN_IDEAS })); }
+        if !plan.trim().is_empty() {
+            // Whose plan it is: the user's only when their own request reads as explicit steps.
+            let whose = match (self.steps, self.request.is_some()) {
+                (true, _) => PLAN_USER.to_owned(),
+                (false, true) => format!("{PLAN_IDEAS}{PLAN_IDEAS_REQUEST}"),
+                (false, false) => PLAN_IDEAS.to_owned(),
+            };
+            say("plan", &if own.plan_line { format!("{whose}\n\n{plan}") } else { plan.clone() });
+        }
         say("acceptance", acceptance);
         // AETHER's own words, the same for every mission: how the work must be left so its branch can be integrated.
         say("finish", FINISH);
