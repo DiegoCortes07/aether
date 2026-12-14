@@ -129,11 +129,24 @@ impl Aether {
     /// a pending question is dropped (its token can never run afterwards), with the tasks queued behind it. Refused
     /// while a turn runs.
     pub fn new_conversation(&self) -> Result<Conversation, String> {
+        self.start_chat(false)
+    }
+
+    /// Start clean: never promote a private transcript, including in-memory turns or pins.
+    pub(crate) fn new_persistent_conversation(&self) -> Result<Conversation, String> {
+        self.start_chat(true)
+    }
+
+    pub(crate) fn persistent_chat(&self) -> bool {
+        self.conversation_key().zip(self.assistant.memory()).is_some_and(|(id, db)| db.persistent_chat(&id))
+    }
+
+    fn start_chat(&self, persistent: bool) -> Result<Conversation, String> {
         let Ok(_turn) = self.turn.try_lock() else { return Err(BUSY.to_owned()) };
         let bound = self.bound()?;
         let memory = self.conversation_memory()?;
         let id = fresh_id(&memory, &bound.family);
-        memory.conversation_create(&id, None, crate::collector::now_ms()).map_err(|_| NOT_SAVED.to_owned())?;
+        memory.create_chat(&id, None, crate::collector::now_ms(), persistent).map_err(|_| NOT_SAVED.to_owned())?;
         self.drop_pending();
         self.drop_backlog();
         self.set_current(&id);
@@ -288,7 +301,8 @@ impl Aether {
         let Ok(_turn) = self.turn.try_lock() else { return Err(BUSY.to_owned()) };
         if self.question_expires().is_some() { return Err(QUESTION.to_owned()); }
         let engine = self.assistant.engine_snapshot();
-        if engine.is_direct_api() {
+        let persistent = self.persistent_chat();
+        if !engine.saves_chat_text(persistent) {
             return Err("/compact no está disponible con proveedores API: sus respuestas no se guardan.".into());
         }
         let bound = self.bound()?;
@@ -311,7 +325,7 @@ impl Aether {
         if summary.is_empty() { return Err(EMPTY_SUMMARY.to_owned()); }
         let first = clean(&format!("{SUMMARY_PREFIX} {} ({}): {summary}", old.title_quoted(), old.id), TURN_CHARS);
         let id = fresh_id(&memory, &bound.family);
-        memory.conversation_create(&id, Some(("aether", &first)), crate::collector::now_ms()).map_err(|_| NOT_SAVED.to_owned())?;
+        memory.create_chat(&id, Some(("aether", &first)), crate::collector::now_ms(), persistent).map_err(|_| NOT_SAVED.to_owned())?;
         memory.conversation_memory_copy(&bound.current, &id, crate::collector::now_ms()).map_err(|_| NOT_SAVED.to_owned())?;
         super::continuous::record(&memory, Some(&id), "aether", &first);
         self.drop_pending();

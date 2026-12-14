@@ -673,7 +673,9 @@ impl Aether {
             let asked = host.asked.lock().unwrap_or_else(|e| e.into_inner()).is_some();
             if !text.is_empty() && !asked {
                 host.pre_tool_text.lock().unwrap_or_else(|e| e.into_inner()).push_str(text);
-                if input.save_transcript { self.emit(AetherEvent::SayDelta { text: text.to_owned() }); }
+                if input.save_transcript && crate::assistant::api::Engine::from_id(input.engine).is_none() {
+                    self.emit(AetherEvent::SayDelta { text: text.to_owned() });
+                }
             }
         };
         let started = Instant::now();
@@ -1105,7 +1107,7 @@ impl Aether {
         let research = t.research.filter(|_| !self.plan.load(Ordering::SeqCst));
         let attached = t.engine.images();
         let sees = crate::assistant::registry::get(native.id).is_some_and(|e| e.vision);
-        let save_transcript = !t.engine.is_direct_api() && !self.thread.portable.attachment();
+        let save_transcript = self.thread.portable.saves_transcript(t.engine);
 
         let mut results = t.results.to_vec();
         for line in results.iter_mut().filter(|r| r.as_str() == super::PREFETCH_DATA_LINE) { *line = NATIVE_DATA_LINE.to_owned(); }

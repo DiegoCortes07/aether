@@ -2448,6 +2448,8 @@ impl Aether {
             .or_else(|| engine.provider_for(engine.effective_engine()).and_then(|p| p.effort()));
         let portable = self.thread.portable.begin(key.as_ref(), evidence_scope, &engine,
             !paths.is_empty(), memory.as_deref(), effort);
+        let save_transcript = self.thread.portable.saves_transcript(&engine);
+        let private_api = engine.is_direct_api() && !save_transcript;
         // The stored turns and the ones a direct-API engine left in memory, in the order they were said.
         let range = recall::Range::parse(text);
         let request = if range.is_none() { recall::Request::parse(&user) } else { None };
@@ -2461,12 +2463,12 @@ impl Aether {
             if !paths.is_empty() || total > limit {
                 return Err("No puedo recuperar el intervalo con adjuntos o una petición recortada. Pídelo en un mensaje de texto más corto.".into());
             }
-            if !engine.is_direct_api() && !private.is_empty() {
+            if !private_api && !private.is_empty() {
                 return Err("Hay mensajes privados de API en este chat. No puedo asegurar el intervalo íntegro con este modelo.".into());
             }
             recall::Selection::select(range, memory.as_ref(), key.as_ref(), &turns, &private)
         });
-        if engine.is_direct_api() { turns.extend(private); }
+        if private_api { turns.extend(private); }
         let context = memory.as_ref().map(|m| continuous::prompt_text(m, key.as_deref())).unwrap_or_default();
         let mut projected = portable::Context::assemble(turns, request.as_ref(), context);
         if projected.original.is_none() {
@@ -2495,14 +2497,13 @@ impl Aether {
                 }
             }
         }
-        // Freeze transcript policy with the engine, even if a fallback answers or settings change mid-turn.
-        let save_transcript = !engine.is_direct_api() && paths.is_empty();
         if !save_transcript { self.thread.leases.invalidate(); }
-        if let Some(eligibility) = prompt_save { let _ = eligibility.set(save_transcript); }
+        // Saving in the local transcript does not opt into reusable prompt files.
+        if let Some(eligibility) = prompt_save { let _ = eligibility.set(save_transcript && !engine.is_direct_api()); }
         let pin = if !paths.is_empty() { continuous::PinResult::NotPin } else if save_transcript {
             memory.as_ref().map(|m| continuous::pin_status(m, key.as_deref(), text.trim())).unwrap_or(continuous::PinResult::NotPin)
         } else { self.thread.volatile_pin(key.as_ref(), text.trim()) };
-        let volatile = if engine.is_direct_api() { self.thread.volatile_memory(key.as_ref()) } else { String::new() };
+        let volatile = if private_api { self.thread.volatile_memory(key.as_ref()) } else { String::new() };
         if pin == continuous::PinResult::Full {
             return Err(AssistantError::new("memory_full", "No se fijó el dato: se guardan hasta 10 hechos de 220 caracteres. Usa «Desfijar: <hecho>» para quitar uno o acórtalo."));
         }
@@ -2937,7 +2938,7 @@ impl Aether {
         let mut plan_tracker = backlog::PlanTracker::from_steps(remaining_steps);
         let mut pre_ask_answers: Vec<String> = Vec::new();
         let mut order_nudged = false;
-        let save_transcript = !engine.is_direct_api() && !self.thread.portable.attachment();
+        let save_transcript = self.thread.portable.saves_transcript(engine);
         // The failed-check continuation belongs to its caller: it never publishes prose or changes the queue.
         let finish = |text: &str| if delegation_only.is_some() { String::new() } else {
             self.publish_tasks(Vec::new());

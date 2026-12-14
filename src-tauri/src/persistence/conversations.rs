@@ -83,6 +83,18 @@ impl Memory {
     /// A new conversation `id`, opened now, with `first` (role, text) as its first turn when given. One transaction:
     /// the metadata row and the turn are written together or not at all. Refused when `id` already exists.
     pub fn conversation_create(&self, id: &str, first: Option<(&str, &str)>, now: u64) -> Result<(), String> {
+        self.create_chat(id, first, now, false)
+    }
+
+    /// A local retention choice, never a property of a model or its credentials.
+    pub(crate) fn persistent_chat(&self, id: &str) -> bool {
+        self.conn.lock().unwrap().query_row(
+            "SELECT EXISTS(SELECT 1 FROM aether_persistent_chats WHERE conversation = ?1)",
+            [id], |row| row.get(0),
+        ).unwrap_or(false)
+    }
+
+    pub(crate) fn create_chat(&self, id: &str, first: Option<(&str, &str)>, now: u64, persistent: bool) -> Result<(), String> {
         let mut conn = self.conn.lock().unwrap();
         // IMMEDIATE: the existence check and the writes hold the write lock together.
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
@@ -92,6 +104,9 @@ impl Memory {
         ).map_err(|e| e.to_string())?;
         if taken { return Err(format!("conversation {id} already exists")); }
         tx.execute("INSERT INTO aether_conversations (conversation, title, created_at, opened_at) VALUES (?1, NULL, ?2, ?2)", params![id, now as i64]).map_err(|e| e.to_string())?;
+        if persistent {
+            tx.execute("INSERT INTO aether_persistent_chats (conversation) VALUES (?1)", [id]).map_err(|e| e.to_string())?;
+        }
         if let Some((role, text)) = first {
             tx.execute("INSERT INTO aether_conversation_turns (conversation, ts, role, text) VALUES (?1, ?2, ?3, ?4)", params![id, now as i64, role, text]).map_err(|e| e.to_string())?;
         }

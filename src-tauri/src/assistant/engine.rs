@@ -446,6 +446,16 @@ impl EngineSnapshot {
 
     pub(crate) fn is_direct_api(&self) -> bool { self.direct_api.is_some() }
 
+    /// DeepSeek already uses the ordinary named-chat path. Only the two
+    /// explicitly supported direct APIs may join an opted-in transcript.
+    pub(crate) fn saves_chat_text(&self, persistent: bool) -> bool {
+        match &self.direct_api {
+            None => true,
+            Some((api::Engine::Anthropic | api::Engine::OpenAi, _)) => persistent,
+            Some((api::Engine::Compat(_), _)) => false,
+        }
+    }
+
     /// This turn's snapshot carrying the images of its message.
     pub(crate) fn with_images(mut self, images: Vec<crate::aether::images::ImageInput>) -> Self {
         self.images = images;

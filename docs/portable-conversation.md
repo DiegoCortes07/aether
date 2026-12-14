@@ -5,11 +5,26 @@ that prompt; it cannot grant access to another chat or approve an action.
 Pi's session history and Gentle Shell's separation of roles are design
 references, not installed requirements.
 
+## Persistent chats
+
+`/persistent` starts a separate, empty conversation. Its visible text is stored
+locally after Aether's usual redaction and can be sent as context to the next
+selected provider. This includes `anthropic-api` and `openai-api` as well as
+Codex (`openai`), Claude Code (`claude`), Antigravity (`agy`), `opencode` and
+`deepseek`. The APIs do not need a native cursor. Switching models changes how
+the history is projected, not who owns it. A provider's credentials are
+never part of this transcript. Do not paste secrets into messages.
+
+The opt-in belongs to this chat and its compacted successor. Opening, renaming
+or switching a regular chat never opts it in. `/reset` starts a regular chat;
+`/resume` returns to a saved one. Existing RAM-only exchanges are not imported.
+Other compatible API rows keep their existing private policy.
+
 ## What can cross a turn?
 
 | Source | Projection | Lifetime |
 | --- | --- | --- |
-| Visible exchanges | Redacted user and assistant text in order. Fetch requested ranges before truncating the ordinary prompt. | Named chats retain originals beyond 500 turns until undo or deletion; direct API text stays in RAM |
+| Visible exchanges | Redacted user and assistant text in order. Fetch requested ranges before truncating the ordinary prompt. | Named chats retain originals beyond 500 turns until undo or deletion; private API text stays in RAM |
 | Facts and decisions | Pins plus bounded extracts with a count of retained excerpts and candidates, not a claim of complete coverage | Existing chat summary, or the private in-memory equivalent |
 | Read evidence | Allowlisted call, result category or row count and source category; never a runnable tool message | At most four pairs from eight compatible exchanges in a prompt |
 | Model change | Requested and answering provider/model plus selected effort when known | Completed saved exchanges in `aether_chat_events`; private frames stay in RAM |

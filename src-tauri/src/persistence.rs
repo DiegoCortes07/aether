@@ -171,6 +171,15 @@ CREATE TABLE IF NOT EXISTS aether_conversations (
   created_at INTEGER NOT NULL,
   opened_at INTEGER NOT NULL
 );
+-- Explicit opt-in for a new shared transcript. Existing conversations never
+-- acquire this marker on open, rename, first API use or a provider switch.
+CREATE TABLE IF NOT EXISTS aether_persistent_chats (
+  conversation TEXT PRIMARY KEY
+);
+CREATE TRIGGER IF NOT EXISTS aether_persistent_chats_remove
+AFTER DELETE ON aether_conversations BEGIN
+  DELETE FROM aether_persistent_chats WHERE conversation = OLD.conversation;
+END;
 -- Bounded local summary and user-pinned facts outlive turn pruning and compaction.
 CREATE TABLE IF NOT EXISTS aether_conversation_memory (
   conversation TEXT PRIMARY KEY,

@@ -74,6 +74,7 @@ struct Journal {
     recent: VecDeque<Frame>,
     pending: Option<Frame>,
     attachment: bool,
+    persistent: bool,
     original: Option<String>,
     selection: Option<Result<recall::Selection, String>>,
 }
@@ -144,12 +145,14 @@ impl State {
         target.hash(&mut hash);
         let target = hash.finish();
         let brain = label(engine, engine.effective_engine());
-        let volatile = engine.is_direct_api();
+        let persistent = chat.zip(db).is_some_and(|(id, db)| db.persistent_chat(id));
+        let volatile = !engine.saves_chat_text(persistent);
         let saved = if attachment { None } else {
             chat.zip(db).and_then(|(chat, db)| db.exchanges(chat, target).ok())
         };
         let mut journal = self.0.lock().unwrap();
         journal.attachment = attachment;
+        journal.persistent = persistent;
         let mut handoff = String::new();
         if !attachment {
             // Pick one source for saved receipts, not both the hot copy and its disk mirror.
@@ -179,6 +182,12 @@ impl State {
     }
 
     pub fn attachment(&self) -> bool { self.0.lock().unwrap().attachment }
+
+    /// Use the policy sampled under the turn lock, including for retries.
+    pub fn saves_transcript(&self, engine: &EngineSnapshot) -> bool {
+        let active = self.0.lock().unwrap();
+        !active.attachment && engine.saves_chat_text(active.persistent)
+    }
 
     /// The model cannot name a chat, run a search or change scope.
     pub fn offer_original(&self, original: Option<&str>) {
@@ -286,5 +295,6 @@ impl Drop for Turn<'_> {
         journal.original = None;
         journal.selection = None;
         journal.attachment = false;
+        journal.persistent = false;
     }
 }
