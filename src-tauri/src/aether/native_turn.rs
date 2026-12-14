@@ -587,10 +587,16 @@ impl Aether {
         let original = turn.and_then(|t| t.original);
         let unavailable = |why: String| AssistantError::new(NATIVE_UNAVAILABLE, why);
         let Some(engine) = self.engine() else { return NativeOutcome::Done(Err(unavailable("No pude iniciar el turno nativo por MCP: el motor no está listo. Reinicia el chat e inténtalo de nuevo.".into()))) };
+        // Only a CLI starts the relay: the API engines speak to the bridge from this process and need no file on disk.
+        let spawns_relay = crate::assistant::registry::get(input.engine).is_some_and(|e| e.kind == crate::assistant::registry::Kind::Cli);
         let exe = match bridge_exe() {
             Ok(exe) => exe,
             Err(e) => return NativeOutcome::Done(Err(unavailable(format!("No pude iniciar el turno nativo por MCP: no encontré el ejecutable de AETHER ({e}). Reinstala o recompila aether-tui e inténtalo de nuevo.")))),
         };
+        // Said before the CLI starts: it would only answer that the server «failed», a second later and without a reason.
+        if spawns_relay && !exe.is_file() {
+            return NativeOutcome::Done(Err(unavailable(format!("No pude iniciar el turno nativo de {}: {}. Recompila aether-tui y reinicia AETHER; mientras tanto puedes usar un motor por API con /provider.", engine_label(input.engine), missing_exe(&exe)))));
+        }
         let (label, token) = (mcp_bridge::new_label(), mcp_bridge::new_token());
         let cancel = Arc::new(AtomicBool::new(false));
         let initial_plan = if !input.remaining_steps.is_empty() {
@@ -632,7 +638,8 @@ impl Aether {
             }),
         });
         let bridge_stop = Arc::new(AtomicBool::new(false));
-        let bridge = match mcp_bridge::serve(&label, &token, host.clone(), bridge_stop.clone()) {
+        let reach = Arc::new(mcp_bridge::Reach::default());
+        let bridge = match mcp_bridge::serve_watched(&label, &token, host.clone(), bridge_stop.clone(), reach.clone()) {
             Ok(bridge) => bridge,
             Err(e) => {
                 *input.sources.lock().unwrap_or_else(|e| e.into_inner()) = std::mem::take(&mut *host.sources.lock().unwrap_or_else(|e| e.into_inner()));
@@ -774,7 +781,8 @@ impl Aether {
             // fail clearly instead of silently falling back to the JSON envelope.
             Ok(_) if !ran_out && !host.listed.load(Ordering::SeqCst) && host.calls.load(Ordering::SeqCst) == 0 => {
                 *input.sources.lock().unwrap_or_else(|e| e.into_inner()) = sources;
-                NativeOutcome::Done(Err(unavailable(format!("El turno nativo de {} terminó sin conectar con el puente MCP de AETHER (no recibió las herramientas). Comprueba que la CLI soporte MCP y pueda lanzar aether-tui, o cambia de motor con /provider.", engine_label(input.engine)))))
+                NativeOutcome::Done(Err(unavailable(format!("El turno nativo de {} terminó sin conectar con el puente MCP de AETHER (no recibió las herramientas{}). Comprueba que la CLI soporte MCP y pueda lanzar aether-tui, o cambia de motor con /provider.", engine_label(input.engine),
+                    if spawns_relay { format!("; {}", bridge_cause(&exe, &reach)) } else { String::new() }))))
             }
             Ok(answer) => {
                 self.record_native_run(input, &answer, started.elapsed());
@@ -849,7 +857,8 @@ impl Aether {
             // to the JSON envelope. (A timeout, the turn limit and a stop are answers, above.)
             Err(e) if !ran_out && host.calls.load(Ordering::SeqCst) == 0 && !matches!(e.code, "cancelled" | "timeout" | "max_turns") => {
                 *input.sources.lock().unwrap_or_else(|e| e.into_inner()) = sources;
-                NativeOutcome::Done(Err(unavailable(format!("El turno nativo de {} falló antes de llamar a las herramientas de AETHER: {}. Revisa la configuración o versión de esa CLI/API, o cambia de motor con /provider.", engine_label(input.engine), e.message))))
+                NativeOutcome::Done(Err(unavailable(format!("El turno nativo de {} falló antes de llamar a las herramientas de AETHER: {}{}. Revisa la configuración o versión de esa CLI/API, o cambia de motor con /provider.", engine_label(input.engine), e.message.trim_end_matches('.'),
+                    if e.detail.as_deref().is_some_and(|d| d.starts_with(BRIDGE_STATUS)) { format!("; {}", bridge_cause(&exe, &reach)) } else { String::new() }))))
             }
             Err(e) => {
                 self.record_engine_failure(input.engine, input.model.unwrap_or(""), &e);
@@ -886,12 +895,54 @@ impl Aether {
     }
 }
 
-/// The executable the CLI spawns as the bridge relay: this one, which serves `--mcp-bridge` in the app. In a test build
-/// `current_exe()` is the test binary, which does not: a live evaluation names the built `aether-tui` in `AETHER_EVAL_BRIDGE_EXE`.
+/// How `AssistantError::detail` starts when a CLI reported that AETHER's MCP server was not connected: then, and only then,
+/// the message also says what the engine knows of its own bridge.
+pub(crate) const BRIDGE_STATUS: &str = "bridge_status=";
+
+/// The copy of this build made at startup (`keep_bridge_copy`), for when the running executable leaves the disk.
+static BRIDGE_COPY: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+thread_local! {
+    /// The executable the turns of this thread find, in place of the test binary.
+    static TEST_EXE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Keeps a copy of the running executable under `data_root` (the observer's own per-build copy: nothing is copied when it is
+/// there). On Windows a running build can lose its name on disk (`cargo clean`, a deleted `target`) and goes on running, but
+/// from then on no CLI could start the relay from it. Best effort: without a copy the turn says what is missing.
+pub(crate) fn keep_bridge_copy(data_root: &Path) {
+    let copy = std::env::current_exe().and_then(|exe| crate::observer::exe_copy::ensure_copy(&exe, data_root));
+    if let Ok(copy) = copy { let _ = BRIDGE_COPY.set(copy); }
+}
+
+/// `current` while it is on disk, else the startup copy while that one is; with neither, `current`, so the error names it.
+fn pick_bridge_exe(current: PathBuf, copy: Option<&Path>) -> PathBuf {
+    if current.is_file() { return current; }
+    copy.filter(|c| c.is_file()).map(Path::to_path_buf).unwrap_or(current)
+}
+
+fn missing_exe(exe: &Path) -> String {
+    format!("el ejecutable de AETHER que sirve sus herramientas ya no está en «{}» (la compilación se borró o se movió con AETHER abierto)", exe.display())
+}
+
+/// Why the CLI did not get the tools, from this side: what is on disk and how far the relay process got.
+fn bridge_cause(exe: &Path, reach: &mcp_bridge::Reach) -> String {
+    if !exe.is_file() { missing_exe(exe) }
+    else if reach.authenticated() { "el puente sí conectó con AETHER, así que el fallo vino después, en la CLI".into() }
+    else if reach.connected() { "el proceso del puente llegó a AETHER pero no completó la autenticación del turno".into() }
+    else { format!("el proceso del puente («{} {}») no llegó a conectar con AETHER: no arrancó o terminó antes", exe.display(), mcp_bridge::FLAG) }
+}
+
+/// The executable the CLI spawns as the bridge relay: this one, which serves `--mcp-bridge` in the app (or its startup copy,
+/// see `pick_bridge_exe`). In a test build `current_exe()` is the test binary, which does not: a live evaluation names the
+/// built `aether-tui` in `AETHER_EVAL_BRIDGE_EXE`.
 fn bridge_exe() -> std::io::Result<PathBuf> {
     #[cfg(test)]
+    if let Some(exe) = TEST_EXE.with(|e| e.borrow().clone()) { return Ok(exe); }
+    #[cfg(test)]
     if let Some(exe) = std::env::var_os("AETHER_EVAL_BRIDGE_EXE").filter(|v| !v.is_empty()) { return Ok(PathBuf::from(exe)); }
-    std::env::current_exe()
+    Ok(pick_bridge_exe(std::env::current_exe()?, BRIDGE_COPY.get().map(PathBuf::as_path)))
 }
 
 /// The calls the host knows an engine allows a turn, in the unit the host counts (one per `tools/call`): Codex and AGY,

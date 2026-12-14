@@ -8,7 +8,7 @@
 //!
 //! The stream is read by `Stream`, a pure state machine fed line by line; the process code only moves bytes.
 use crate::aether::mcp_rpc::SERVER_NAME;
-use crate::aether::native_turn::{NativeAnswer, NativeRequest, NativeRunner, NativeSession};
+use crate::aether::native_turn::{NativeAnswer, NativeRequest, NativeRunner, NativeSession, BRIDGE_STATUS};
 use crate::assistant::{valid_model, AssistantError};
 use crate::assistant_claude::{parse_usage, provider_error, TOOL_USE};
 use crate::opencode_process::{Failure, PersistentChild, MAX_INPUT};
@@ -41,6 +41,22 @@ const ARGS: [&str; 20] = [
 
 fn tool_use() -> AssistantError { AssistantError::new("tool_use", TOOL_USE) }
 fn provider(message: &'static str) -> AssistantError { AssistantError::new("provider", message) }
+
+/// The CLI started without AETHER's tools. `status` is what its `init` says of the `aether` server (`None`: not listed): the
+/// CLI gives no reason, so the status is kept in `detail` and the engine adds what it knows of its own bridge.
+fn unconnected(status: Option<&str>) -> AssistantError {
+    let word: String = status.unwrap_or("").chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).take(24).collect();
+    let why = match (status, word.as_str()) {
+        (None, _) => "no incluyó el servidor «aether» en su lista".to_owned(),
+        (_, "failed") => "el servidor del puente falló al arrancar o al conectar (estado «failed»)".to_owned(),
+        (_, "pending") => "el servidor del puente seguía conectando cuando empezó el turno (estado «pending»)".to_owned(),
+        (_, "") => "no dio el estado del servidor del puente".to_owned(),
+        (_, other) => format!("el servidor del puente quedó en estado «{other}»"),
+    };
+    let mut error = AssistantError::new("provider", format!("Claude Code no pudo conectar las herramientas de AETHER: {why}"));
+    error.detail = Some(format!("{BRIDGE_STATUS}{}", if status.is_none() { "absent" } else if word.is_empty() { "unknown" } else { &word }));
+    error
+}
 
 /// What one stream line means for the run.
 pub(crate) enum Event {
@@ -125,9 +141,9 @@ impl Stream {
         // What the live probe reports, kept before any check so a run that fails closed still shows what the CLI listed.
         #[cfg(test)]
         self.seen.push(format!("init: {}", serde_json::json!({"mcp_servers": init["mcp_servers"], "tools": init["tools"], "plugins": init["plugins"], "skills": init["skills"], "slash_commands": init["slash_commands"]})));
-        let connected = init["mcp_servers"].as_array()
-            .is_some_and(|servers| servers.iter().any(|s| s["name"] == SERVER_NAME && s["status"] == "connected"));
-        if !connected { return Event::Fail(provider("Claude Code no pudo conectar las herramientas de AETHER")); }
+        let aether = init["mcp_servers"].as_array().and_then(|servers| servers.iter().find(|s| s["name"] == SERVER_NAME));
+        let status = aether.map(|s| s["status"].as_str().unwrap_or(""));
+        if status != Some("connected") { return Event::Fail(unconnected(status)); }
         // The tools the model sees: AETHER's and nothing else. A list that cannot be read cannot be trusted either.
         let prefix = Self::prefix();
         let Some(tools) = init["tools"].as_array() else { return Event::Fail(tool_use()) };

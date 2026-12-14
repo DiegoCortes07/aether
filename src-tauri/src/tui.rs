@@ -161,6 +161,8 @@ pub(crate) fn run() -> i32 {
     // «Mientras no estabas» asks the observer of this data root (bandeja-riel-orbita S15).
     if let Ok(root) = root::data_root() {
         away::install(crate::observer::cli::label(&root));
+        // The CLI engines start this executable as their tool relay: a copy outlives a build folder someone deletes meanwhile.
+        std::thread::spawn(move || crate::aether::native_turn::keep_bridge_copy(root.as_path()));
     }
     let guard = match Guard::enter(Console) {
         Ok(g) => g,

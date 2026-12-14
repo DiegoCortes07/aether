@@ -1,6 +1,6 @@
 //! Native turns through a REAL bridge: the fake runner is a client of the same authenticated IPC the CLI's relay uses.
 use super::super::*;
-use super::{NativeAnswer, NativeInput, NativeRequest, NativeRunner, NATIVE_MAX_TURNS, NATIVE_UNAVAILABLE, NATIVE_WALL_CLOCK};
+use super::{pick_bridge_exe, TEST_EXE, NativeAnswer, NativeInput, NativeRequest, NativeRunner, NATIVE_MAX_TURNS, NATIVE_UNAVAILABLE, NATIVE_WALL_CLOCK};
 use crate::assistant::{Limits, Provider, ProviderReply};
 use crate::persistence::Memory;
 use serde_json::{json, Value};
@@ -2581,4 +2581,80 @@ fn registry_pins_only_the_cli_engines_carry_the_provider_that_counts_their_nativ
         let expected = match id { "claude" | "openai" | "agy" => Some(true), "deepseek" | "anthropic-api" | "openai-api" | "local" | "openrouter" | "groq" | "kimi" | "zai" | "gemini" => Some(false), _ => unreachable!() };
         assert_eq!(metered, expected, "{id}");
     }
+}
+
+// The relay executable and what the error says when the CLI gets no tools.
+
+/// The executable the turns of this test's thread find; the test binary again when dropped.
+struct Exe;
+impl Exe { fn at(path: PathBuf) -> Self { TEST_EXE.with(|e| *e.borrow_mut() = Some(path)); Self } }
+impl Drop for Exe { fn drop(&mut self) { TEST_EXE.with(|e| *e.borrow_mut() = None); } }
+
+/// What Claude Code answers when its `aether` server did not connect.
+fn claude_unconnected() -> AssistantError {
+    use crate::assistant_claude_native::{Event, Stream};
+    match Stream::new(1, "m").feed(br#"{"type":"system","subtype":"init","tools":[],"mcp_servers":[{"name":"aether","status":"failed"}]}"#) {
+        Event::Fail(e) => e,
+        _ => panic!("a failed server must fail the run"),
+    }
+}
+
+/// A CLI that never gets to start the relay.
+struct NeverConnects;
+impl NativeRunner for NeverConnects {
+    fn run_native(&self, _: &NativeRequest<'_>, _: &AtomicBool, _: &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError> { Err(claude_unconnected()) }
+}
+
+#[test]
+fn a_deleted_executable_is_named_before_the_cli_starts_and_kept_as_evidence() {
+    let fake = Arc::new(Fake::new(|_, _, _| answer("no debería ejecutarse")));
+    let (r, envelope) = branch_rig(&[ENVELOPE_SAY], true, &fake);
+    let gone = r.folder.join("target").join("aether-tui.exe");
+    let _exe = Exe::at(gone.clone());
+    let err = r.aether.say(QUESTION).unwrap_err();
+    assert_eq!(err.code, NATIVE_UNAVAILABLE);
+    assert!(err.message.contains("turno nativo de claude") && err.message.contains("ya no está en") && err.message.contains(&gone.display().to_string())
+        && err.message.contains("reinicia AETHER"), "{}", err.message);
+    assert_eq!((fake.runs.load(Ordering::SeqCst), envelope.asked()), (0, 0));
+    let kept = r.aether.assistant.memory().unwrap().engine_failures(9).unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!((kept[0].engine.as_str(), kept[0].code.as_str()), ("claude", NATIVE_UNAVAILABLE));
+    assert!(kept[0].message.contains("ya no está en"), "{}", kept[0].message);
+}
+
+#[test]
+fn an_api_engine_needs_no_executable_on_disk() {
+    let fake = Arc::new(Fake::new(|_, _, _| answer("Respuesta por API.")));
+    let (r, envelope) = branch_rig(&[], true, &fake);
+    r.aether.assistant.set_api(crate::assistant::api::Engine::from_id("anthropic-api").unwrap(), envelope);
+    r.aether.assistant.set_engine("anthropic-api", false, 1).unwrap();
+    r.aether.set_native_runner_for(every_id(&fake));
+    let _exe = Exe::at(r.folder.join("gone.exe"));
+    assert!(r.aether.say(QUESTION).unwrap().reply.starts_with("Respuesta por API."));
+}
+
+#[test]
+fn a_cli_without_tools_says_how_far_the_relay_got() {
+    let (r, _) = branch_rig(&[], true, &Arc::new(Fake::new(|_, _, _| Err(claude_unconnected()))));
+    let connected = r.aether.say(QUESTION).unwrap_err().message;
+    assert!(connected.contains("estado «failed»") && connected.contains("el puente sí conectó con AETHER"), "{connected}");
+    r.aether.set_native_runner_for(Arc::new(|_: &str| Some(Arc::new(NeverConnects) as Arc<dyn NativeRunner>)));
+    let never = r.aether.say(QUESTION).unwrap_err().message;
+    assert!(never.contains("estado «failed»") && never.contains("no llegó a conectar con AETHER") && never.contains("--mcp-bridge"), "{never}");
+    assert!(!never.contains("--token"), "the turn's token is never shown: {never}");
+}
+
+#[test]
+fn the_startup_copy_serves_the_relay_only_when_the_running_executable_is_gone() {
+    let dir = std::env::temp_dir().join(format!("aether-bridge-exe-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (exe, copy) = (dir.join("exe"), dir.join("copy"));
+    for p in [&exe, &copy] { std::fs::write(p, b"x").unwrap(); }
+    assert_eq!(pick_bridge_exe(exe.clone(), Some(&copy)), exe);
+    std::fs::remove_file(&exe).unwrap();
+    assert_eq!(pick_bridge_exe(exe.clone(), Some(&copy)), copy);
+    std::fs::remove_file(&copy).unwrap();
+    assert_eq!(pick_bridge_exe(exe.clone(), Some(&copy)), exe, "with neither, the error names the one that is missing");
+    assert_eq!(pick_bridge_exe(exe.clone(), None), exe);
+    let _ = std::fs::remove_dir_all(&dir);
 }
