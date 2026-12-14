@@ -3945,6 +3945,16 @@ this is how it behaves.
 
 A click selects a file, a line or a grouping, puts the caret, or does what a hint says; the wheel scrolls.
 
+**Reading the list.** Its frame says how many files there are and what they add and take away. Each file has what happened
+to it (`~`, `+`, `−`), its name, its folder, and in columns a bar of up to five cells with the share of added and removed
+lines, then their counts. A list under 40 cells has no bar.
+
+**Reading a file.** The numbers stand on a margin of their own. When as many lines were added as removed in one place,
+they are compared one by one and the part that differs stands on a deeper ground, unless the two lines have little in
+common. The right border is a map of the whole file: green where lines were added, red where they were removed, amber
+where both, and the part on screen lit. Inside the file the bottom border says which change the cursor is on
+(«cambio 2 de 5»).
+
 **Threads.** Git and the disk are asked on threads of their own and their answers are taken in on the loop's tick. One diff
 is read at a time, the one selected when the last one ended. Git is read again after a save, on `r`, and at most every 15
 seconds while the agents keep doing things. An open file is compared with the disk every 2 seconds: if nobody typed, the

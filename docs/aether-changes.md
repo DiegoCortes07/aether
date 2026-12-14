@@ -105,22 +105,24 @@ posible, con el temporal ya escrito en disco.
 ## La pantalla
 
 Ocupa toda la pantalla, con la misma franja superior que las pruebas en vivo. A la izquierda, la lista; a la derecha, el
-archivo seleccionado. Enter entra en él a todo el ancho y Esc vuelve a la lista. Siempre se ve el archivo completo, con las
+archivo seleccionado. Cada parte tiene su marco y el encendido es el que recibe las teclas. Enter entra en él a todo el ancho y Esc vuelve a la lista. Siempre se ve el archivo completo, con las
 líneas añadidas y quitadas marcadas en su sitio, y se abre en el primer cambio. Si no hay con qué comparar (sin
 diferencias, con filtro o sin git), se ve igual, sin marcas. Con menos de 90 columnas la lista ocupa toda la pantalla. Las teclas están en
 [aether-tui.md](aether-tui.md#cambios).
 
 ```
-  ± cambios    por agente   por proyecto                                     Esc vuelve   ✦ AETHER
+  ± cambios    por agente   por proyecto                                          Esc cierra   ✦ AETHER
 
-  ✻ claude · Aether            ● 3        ╭ src/tui/theme.rs ─────────────────────── +12 −3 ╮
-    ~ theme.rs      src/tui    +12 −3     │ ✻ claude · desde main   ● claude lo está editando │
-  ❯ + changes.rs    src/tui       +240    │                                                   │
-    − viejo.rs      src            −40    │  41   let a = 1;                                  │
-                                          │  42 − let b = 2;                                  │
-  sin agente atribuible                   │  42 + let b = 3;                                  │
-    ~ README.md                 +1 −1     ╰───────────────────────────────────────────────────╯
-  j k moverte   Enter abrir   e editar   Tab por proyecto   r releer
+ ╭ 4 archivos ─────────────────── +253 −44 ╮ ╭ src/tui/theme.rs ─────────────────── ━━━━━  +12 −3 ╮
+ │ ✻ claude  Aether         ● trabajando 3 │ │ ✻ claude   desde main   ● claude lo está editando  │
+ │❯ ~ theme.rs    src/tui   ━━━━━  +12  −3 │ ├────────────────────────────────────────────────────┤
+ │  + changes.rs  src/tui   ━━━━━ +240     │ │  41   let a = 1;                                   ┃
+ │  − viejo.rs    src       ━━━━━      −40 │ │  42 − let b = 2;                                   ┃
+ │                                         │ │  42 + let b = 3;                                   │
+ │ sin agente atribuible                 1 │ │                                                    │
+ │  ~ README.md             ━━━━━   +1  −1 │ │                                                    │
+ ╰─────────────────────────────────────────╯ ╰────────────────────────────────────────────────────╯
+   j k  moverte    Enter  abrir    e  editar    Tab  por proyecto    r  releer
 ```
 
 ## Dónde está el código

@@ -1,5 +1,7 @@
-//! How «Cambios» looks: the strip of the full-screen views on top, the files at the left, the diff or the text at the
-//! right in a quiet frame, the keys at the bottom. Drawing and clicking read the same `geometry` and the same `hints`.
+//! How «Cambios» looks: the strip of the full-screen views on top, the files at the left and the diff or the text at the
+//! right, each in its frame (the lit one has the keys), the keys at the bottom. The files are a table: what happened to
+//! each, its name and folder, the weight of what was added and removed. The right border of a file is a map of its
+//! changes. Drawing and clicking read the same `geometry` and the same `hints`.
 use super::editor::{self, Editor};
 use super::{Ask, By, Changes, DiffRow, Item, Pane, Shown, Target, View};
 use crate::aether::changes::{Author, Evidence, Head, Row, State, Who};
@@ -20,6 +22,8 @@ const COLOURED: usize = 2_000;
 
 /// Where each part is drawn, and where a click finds it. A part that is not on screen is empty.
 pub(super) struct Geometry {
+    /// The frame of the list, and its lines inside.
+    side: Rect,
     pub(super) list: Rect,
     /// The frame of the file, and its lines inside.
     pub(super) file: Rect,
@@ -34,15 +38,16 @@ pub(super) fn geometry(area: Rect, view: &View) -> Geometry {
     let hints = Rect::new(area.x + 2, area.bottom().saturating_sub(1), area.width.saturating_sub(4), area.height.min(1));
     let none = Rect::new(body.x, body.y, 0, 0);
     // The file the user went into has the whole width: it is what they came for.
-    let (list, file) = if view.editor.is_some() || view.pane == Pane::File {
+    let (side, file) = if view.editor.is_some() || view.pane == Pane::File {
         (none, body)
     } else if area.width >= SPLIT {
-        let w = (body.width * 2 / 5).min(54);
-        (Rect { width: w, ..body }, Rect::new(body.x + w + 2, body.y, body.width - w - 2, body.height))
+        let w = (body.width * 2 / 5).min(60);
+        (Rect { width: w, ..body }, Rect::new(body.x + w + 1, body.y, body.width - w - 1, body.height))
     } else {
         (body, none)
     };
-    // Inside the frame: a row that says whose the file is, a row of air, the lines.
+    let list = if side.width < 4 || side.height < 3 { side } else { Rect::new(side.x + 1, side.y + 1, side.width - 2, side.height - 2) };
+    // Inside the frame: a row that says whose the file is, a rule, the lines.
     let mut text = if file.width < 4 || file.height < 5 { none } else { Rect::new(file.x + 2, file.y + 3, file.width - 4, file.height - 4) };
     let ask = match view.ask {
         Some(_) if file.width >= 4 && file.height >= 6 => Rect::new(file.x + 1, file.bottom() - 4, file.width - 2, 3),
@@ -50,7 +55,7 @@ pub(super) fn geometry(area: Rect, view: &View) -> Geometry {
     };
     // The caret is never under the question: a conflict leaves the text alive.
     text.height = text.height.saturating_sub(ask.height);
-    Geometry { list, file, text, ask, hints }
+    Geometry { side, list, file, text, ask, hints }
 }
 
 /// Cells of the line numbers of a file of `lines` lines and the gap after them.
@@ -104,12 +109,13 @@ fn question(ask: &Ask) -> (String, &'static str, Vec<Hint>) {
     }
 }
 
-const GAP: u16 = 3;
+const GAP: u16 = 2;
 
-fn hint_under(hints: Vec<Hint>, row: Rect, at: Position) -> Option<KeyEvent> {
+/// `pad`: the cells a key cap has at each side of its key.
+fn hint_under(hints: Vec<Hint>, pad: usize, row: Rect, at: Position) -> Option<KeyEvent> {
     let mut x = row.x;
     for (key, word, press) in hints {
-        let w = (key.chars().count() + 1 + word.chars().count()) as u16;
+        let w = (key.chars().count() + 2 * pad + 1 + word.chars().count()) as u16;
         if row.contains(at) && (x..x + w).contains(&at.x) {
             return press;
         }
@@ -120,19 +126,21 @@ fn hint_under(hints: Vec<Hint>, row: Rect, at: Position) -> Option<KeyEvent> {
 
 pub(super) fn hint_at(view: &View, g: &Geometry, at: Position) -> Option<KeyEvent> {
     match &view.ask {
-        Some(ask) => hint_under(question(ask).2, Rect::new(g.ask.x + 1, g.ask.bottom().saturating_sub(1), g.ask.width.saturating_sub(1), g.ask.height.min(1)), at),
-        None => hint_under(hints(view), g.hints, at),
+        Some(ask) => hint_under(question(ask).2, 0, Rect::new(g.ask.x + 1, g.ask.bottom().saturating_sub(1), g.ask.width.saturating_sub(1), g.ask.height.min(1)), at),
+        None => hint_under(hints(view), 1, g.hints, at),
     }
 }
 
-fn hint_spans(hints: &[Hint], word: Color) -> Vec<Span<'static>> {
+/// The hints with their keys in caps, as the key bar of the other screens; on the ground of a question, which is the
+/// one of the caps, as bare words.
+fn hint_spans(hints: &[Hint], caps: bool) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
     for (i, (key, about, _)) in hints.iter().enumerate() {
         if i > 0 {
             spans.push(Span::raw(" ".repeat(usize::from(GAP))));
         }
-        spans.push(Span::styled(*key, Style::new().fg(theme::NEUTRAL)));
-        spans.push(Span::styled(format!(" {about}"), Style::new().fg(word)));
+        spans.push(if caps { theme::key(*key) } else { Span::styled(*key, Style::new().fg(theme::CYAN).add_modifier(Modifier::BOLD)) });
+        spans.push(Span::styled(format!(" {about}"), Style::new().fg(if caps { theme::MUTED } else { theme::TEXT })));
     }
     spans
 }
@@ -217,6 +225,34 @@ fn counts(added: Option<u32>, removed: Option<u32>) -> Vec<Span<'static>> {
     spans
 }
 
+/// The most cells the bar of a file takes.
+const BAR: usize = 5;
+
+/// What was added and removed as a bar of up to `BAR` cells, its share of each in its colour: a line or two are a short
+/// one, and neither side is ever left out.
+fn bar(added: Option<u32>, removed: Option<u32>) -> Vec<Span<'static>> {
+    let (a, r) = (added.unwrap_or(0) as usize, removed.unwrap_or(0) as usize);
+    let full = (a + r).min(BAR);
+    let green = match (a, r) {
+        (_, 0) => full,
+        (0, _) => 0,
+        _ => (full * a).div_ceil(a + r).clamp(1, full - 1),
+    };
+    let run = |n: usize, colour| Span::styled("━".repeat(n), Style::new().fg(colour));
+    vec![run(green, theme::EMERALD), run(full - green, theme::RUBY), run(BAR - full, theme::FAINT)]
+}
+
+fn digits(n: Option<u32>) -> usize {
+    n.filter(|n| *n > 0).map_or(0, |n| n.ilog10() as usize + 2)
+}
+
+/// `counts` in two columns of `wide` cells, so the files of a list line up.
+fn counts_in(added: Option<u32>, removed: Option<u32>, wide: (usize, usize)) -> Vec<Span<'static>> {
+    let cell = |sign: &str, n: Option<u32>, w: usize, colour| Span::styled(format!("{:>w$}", n.filter(|n| *n > 0).map_or(String::new(), |n| format!("{sign}{n}"))), Style::new().fg(colour));
+    let gap = if wide.0 > 0 && wide.1 > 0 { " " } else { "" };
+    vec![cell("+", added, wide.0, theme::EMERALD), Span::raw(gap), cell("−", removed, wide.1, theme::RUBY)]
+}
+
 fn mark(state: State) -> (&'static str, Color) {
     match state {
         State::Modified => ("~", theme::AMBER),
@@ -259,7 +295,7 @@ pub(in crate::tui) fn render(frame: &mut Frame, changes: &Changes, quit: Option<
         lines.push(Line::from(Span::styled("Lo que cambien tus agentes aparece aquí.", Style::new().fg(theme::MUTED))));
         centred(frame, area, lines);
     } else {
-        list(frame.buffer_mut(), g.list, view);
+        listed(frame, &g, view);
         match &view.editor {
             Some((target, editor)) => edited(frame, &g, view, target, editor),
             None if g.file.width > 0 => shown(frame, &g, view),
@@ -313,7 +349,7 @@ fn bottom(frame: &mut Frame, g: &Geometry, view: &View, quit: Option<&str>) {
         None => None,
     };
     // While a question waits its answers are the only keys.
-    let keys = if view.ask.is_some() { Vec::new() } else { hint_spans(&hints(view), theme::MUTED) };
+    let keys = if view.ask.is_some() { Vec::new() } else { hint_spans(&hints(view), true) };
     let end = put(buf, g.hints.x, g.hints.y, g.hints.right(), keys);
     if let Some((text, colour)) = note {
         // A sentence the keys leave no room for takes their place: it says what just happened.
@@ -327,7 +363,48 @@ fn bottom(frame: &mut Frame, g: &Geometry, view: &View, quit: Option<&str>) {
     }
 }
 
+/// The list in its frame, whose title says how much there is.
+fn listed(frame: &mut Frame, g: &Geometry, view: &View) {
+    if g.list.width == 0 || g.list.height == 0 {
+        return;
+    }
+    if g.list != g.side {
+        let rows = &view.snapshot.rows;
+        let sum = |of: fn(&Row) -> Option<u32>| Some(rows.iter().filter_map(of).fold(0u32, u32::saturating_add));
+        let n = rows.len();
+        let mut block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(Style::new().fg(theme::FOCUS))
+            .title_top(Line::from(Span::styled(if n == 1 { " 1 archivo ".into() } else { format!(" {n} archivos ") }, Style::new().fg(theme::TEXT).add_modifier(Modifier::BOLD))));
+        let total = counts(sum(|row| row.added), sum(|row| row.removed));
+        if !total.is_empty() {
+            block = block.title_top(Line::from([vec![Span::raw(" ")], total, vec![Span::raw(" ")]].concat()).right_aligned());
+        }
+        frame.render_widget(block, g.side);
+        map(frame.buffer_mut(), Rect { x: g.side.right() - 1, width: 1, ..g.list }, view.items.len(), view.top, |_| None);
+    }
+    list(frame.buffer_mut(), g.list, view);
+}
+
+/// The border at `column` as a map of `rows` rows seen from `top` on: the colour `of` gives some of them, and where the
+/// view is. Nothing when they all fit.
+fn map(buf: &mut Buffer, column: Rect, rows: usize, top: usize, of: impl Fn(std::ops::Range<usize>) -> Option<Color>) {
+    let height = usize::from(column.height);
+    if height == 0 || rows <= height {
+        return;
+    }
+    for y in 0..height {
+        let part = y * rows / height..((y + 1) * rows / height).max(y * rows / height + 1);
+        let seen = part.start < top + height && part.end > top;
+        if let Some(colour) = of(part).or(seen.then_some(theme::NEUTRAL)) {
+            buf[(column.x, column.y + y as u16)].set_symbol("┃").set_fg(colour);
+        }
+    }
+}
+
 fn list(buf: &mut Buffer, area: Rect, view: &View) {
+    let most = |of: fn(&Row) -> Option<u32>| view.snapshot.rows.iter().map(|row| digits(of(row))).max().unwrap_or(0);
+    let wide = (most(|row| row.added), most(|row| row.removed));
     for (i, item) in view.items.iter().enumerate().skip(view.top).take(usize::from(area.height)) {
         let row = Rect::new(area.x, area.y + (i - view.top) as u16, area.width, 1);
         match item {
@@ -340,7 +417,7 @@ fn list(buf: &mut Buffer, area: Rect, view: &View) {
                 let (x, note) = if view.by == By::Agent { (row.x + 1, format!("{}: {note}", folder_name(&tree.root))) } else { (row.x + 4, note.to_owned()) };
                 put(buf, x, row.y, row.right(), vec![Span::styled(head(&note, usize::from(row.right().saturating_sub(x))), Style::new().fg(theme::MUTED))]);
             }
-            Item::File(file) => list_file(buf, row, view, &view.snapshot.rows[*file], i == view.at),
+            Item::File(file) => list_file(buf, row, view, &view.snapshot.rows[*file], i == view.at, wide),
         }
     }
 }
@@ -348,8 +425,10 @@ fn list(buf: &mut Buffer, area: Rect, view: &View) {
 fn list_head(buf: &mut Buffer, row: Rect, view: &View, heading: Head, at: usize) {
     let files = view.items[at + 1..].iter().take_while(|item| matches!(item, Item::File(_))).count();
     let bold = |colour| Style::new().fg(colour).add_modifier(Modifier::BOLD);
-    let quiet = Style::new().fg(theme::MUTED);
-    let mut right = vec![Span::styled(files.to_string(), quiet)];
+    // A heading has a ground of its own: the files under it are its.
+    buf.set_style(row, Style::new().bg(theme::PILL_BG));
+    let quiet = Style::new().fg(theme::NEUTRAL);
+    let mut right = vec![Span::styled(format!("{files} "), quiet)];
     let spans = match heading {
         Head::Author(a) => {
             let author = &view.snapshot.authors[a];
@@ -373,9 +452,9 @@ fn list_head(buf: &mut Buffer, row: Rect, view: &View, heading: Head, at: usize)
                 spans.push(Span::styled(folder_name(&tree.project), bold(theme::CYAN)));
                 spans.push(Span::raw("  "));
             } else {
-                spans.push(Span::styled("└ ", Style::new().fg(theme::FAINT)));
+                spans.push(Span::styled("└ ", quiet));
             }
-            spans.push(Span::styled(branch, if tree.linked { Style::new().fg(theme::NEUTRAL) } else { quiet }));
+            spans.push(Span::styled(branch, quiet));
             spans
         }
     };
@@ -383,7 +462,10 @@ fn list_head(buf: &mut Buffer, row: Rect, view: &View, heading: Head, at: usize)
     put(buf, row.x + 1, row.y, edge.saturating_sub(1), spans);
 }
 
-fn list_file(buf: &mut Buffer, row: Rect, view: &View, file: &Row, selected: bool) {
+/// Under this width a file of the list has no bar.
+const BARRED: u16 = 40;
+
+fn list_file(buf: &mut Buffer, row: Rect, view: &View, file: &Row, selected: bool, wide: (usize, usize)) {
     if selected {
         buf.set_style(row, Style::new().bg(theme::SELECTED_BG));
         let lit = if view.pane == Pane::List { theme::FOCUS } else { theme::MUTED };
@@ -396,7 +478,14 @@ fn list_file(buf: &mut Buffer, row: Rect, view: &View, file: &Row, selected: boo
             right.push(Span::raw(" "));
         }
     }
-    right.extend(counts(file.added, file.removed));
+    if wide != (0, 0) {
+        if row.width >= BARRED {
+            // What git could not count has no bar either.
+            right.extend(if digits(file.added) + digits(file.removed) > 0 { bar(file.added, file.removed) } else { vec![Span::raw(" ".repeat(BAR))] });
+            right.push(Span::raw("  "));
+        }
+        right.extend(counts_in(file.added, file.removed, wide));
+    }
     let edge = put_right(buf, row.x, row.y, row.right().saturating_sub(1), right);
     let (glyph, colour) = mark(file.state);
     let live = view.snapshot.live_on(file).first().is_some_and(|(_, editing)| *editing);
@@ -422,10 +511,13 @@ fn list_file(buf: &mut Buffer, row: Rect, view: &View, file: &Row, selected: boo
 /// The frame of the file on screen: its path, what it adds and takes away, and under them whose it is.
 fn frame_of(frame: &mut Frame, g: &Geometry, view: &View, target: &Target, lit: bool, right: Vec<Span<'static>>) {
     let w = right.iter().map(Span::width).sum::<usize>() + 8;
-    let mut block = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(if lit { theme::FOCUS } else { theme::FAINT }))
-        .title_top(Line::from(Span::styled(format!(" {} ", tail(&clean(&target.rel), usize::from(g.file.width).saturating_sub(w))), Style::new().fg(theme::TEXT).add_modifier(Modifier::BOLD))));
+    let border = Style::new().fg(if lit { theme::FOCUS } else { theme::FAINT });
+    let path = tail(&clean(&target.rel), usize::from(g.file.width).saturating_sub(w));
+    let (dir, name) = path.split_at(path.rfind('/').map_or(0, |at| at + 1));
+    let mut block = Block::bordered().border_type(BorderType::Rounded).border_style(border).title_top(Line::from(vec![
+        Span::styled(format!(" {dir}"), Style::new().fg(theme::MUTED)),
+        Span::styled(format!("{name} "), Style::new().fg(theme::TEXT).add_modifier(Modifier::BOLD)),
+    ]));
     if !right.is_empty() {
         let mut spans = vec![Span::raw(" ")];
         spans.extend(right);
@@ -433,6 +525,10 @@ fn frame_of(frame: &mut Frame, g: &Geometry, view: &View, target: &Target, lit: 
         block = block.title_top(Line::from(spans).right_aligned());
     }
     frame.render_widget(block, g.file);
+    if g.text.height > 0 {
+        let rule = format!("├{}┤", "─".repeat(usize::from(g.file.width - 2)));
+        put(frame.buffer_mut(), g.file.x, g.file.y + 2, g.file.right(), vec![Span::styled(rule, border)]);
+    }
     let Some(row) = view.row_of(target) else { return };
     let buf = frame.buffer_mut();
     let (x, y, edge) = (g.file.x + 2, g.file.y + 1, g.file.right().saturating_sub(2));
@@ -466,8 +562,9 @@ fn frame_of(frame: &mut Frame, g: &Geometry, view: &View, target: &Target, lit: 
     put(buf, x, y, edge, spans);
 }
 
-/// `text` from cell `left` on in `room` cells: tabs opened, control characters made visible, each run in its colour.
-fn code(text: &str, left: usize, room: usize, plain: Style, comment: Color) -> Vec<Span<'static>> {
+/// `text` from cell `left` on in `room` cells: tabs opened, control characters made visible, each run in its colour and
+/// the characters of `hot` on its ground.
+fn code(text: &str, left: usize, room: usize, plain: Style, comment: Color, hot: Option<((usize, usize), Color)>) -> Vec<Span<'static>> {
     let short = text.len() <= COLOURED;
     let colours = if short { chat::code_colours(text, plain, true) } else { Vec::new() };
     let mut spans: Vec<Span<'static>> = Vec::new();
@@ -487,6 +584,9 @@ fn code(text: &str, left: usize, room: usize, plain: Style, comment: Color) -> V
         let mut own = colours.get(i).copied().unwrap_or(plain);
         if own.fg == Some(theme::MUTED) {
             own = own.fg(comment);
+        }
+        if let Some((_, ground)) = hot.filter(|((from, to), _)| (*from..*to).contains(&i)) {
+            own = own.bg(ground);
         }
         if own != style && !run.is_empty() {
             spans.push(Span::styled(std::mem::take(&mut run), style));
@@ -518,13 +618,48 @@ fn shown(frame: &mut Frame, g: &Geometry, view: &View) {
         _ => (of_row.added, of_row.removed),
     };
     let lit = view.pane == Pane::File;
-    frame_of(frame, g, view, &target, lit, counts(added, removed));
+    let mut weight = counts(added, removed);
+    if !weight.is_empty() {
+        weight.splice(0..0, bar(added, removed).into_iter().chain([Span::raw("  ")]));
+    }
+    frame_of(frame, g, view, &target, lit, weight);
     let buf = frame.buffer_mut();
     match shown {
-        Some(shown) if shown.answer.is_some() => diff(buf, g.text, shown, lit),
+        Some(shown) if shown.answer.is_some() => {
+            diff(buf, g.text, shown, lit);
+            map(buf, Rect { x: g.file.right() - 1, width: 1, ..g.text }, shown.rows.len(), shown.top, |part| change_in(&shown.rows[part]));
+            if lit && g.text.height > 0 {
+                let place = place(shown);
+                put_right(buf, g.file.x + 2, g.file.bottom() - 1, g.file.right().saturating_sub(2), vec![Span::styled(place, Style::new().fg(theme::NEUTRAL))]);
+            }
+        }
         _ => {
             put(buf, g.text.x, g.text.y, g.text.right(), vec![Span::styled("Leyendo…", Style::new().fg(theme::MUTED))]);
         }
+    }
+}
+
+/// The colour of what `rows` change: amber when they both add and remove.
+fn change_in(rows: &[DiffRow]) -> Option<Color> {
+    let has = |of: &str| rows.iter().any(|row| matches!(row, DiffRow::Line { kind, .. } if *kind == of));
+    match (has("add"), has("del")) {
+        (true, true) => Some(theme::AMBER),
+        (true, false) => Some(theme::EMERALD),
+        (false, true) => Some(theme::RUBY),
+        (false, false) => None,
+    }
+}
+
+/// Which change of the file the cursor is on, or was the last one above it; nothing in a file without changes.
+fn place(shown: &Shown) -> String {
+    let starts = |i: &usize| super::changes_something(&shown.rows[*i]) && (*i == 0 || !super::changes_something(&shown.rows[*i - 1]));
+    let all: Vec<usize> = (0..shown.rows.len()).filter(starts).collect();
+    let passed = all.iter().filter(|start| **start <= shown.at).count();
+    match (passed, all.len()) {
+        (_, 0) => String::new(),
+        (0, 1) => " 1 cambio ".into(),
+        (0, n) => format!(" {n} cambios "),
+        (i, n) => format!(" cambio {i} de {n} "),
     }
 }
 
@@ -543,7 +678,7 @@ fn diff(buf: &mut Buffer, area: Rect, shown: &Shown, lit: bool) {
             DiffRow::Note(text) => {
                 put(buf, area.x, y, area.right(), vec![Span::styled(head(&clean(text), usize::from(area.width)), Style::new().fg(theme::MUTED))]);
             }
-            DiffRow::Line { kind, old, new, text } => {
+            DiffRow::Line { kind, old, new, text, hot } => {
                 let (sign, colour) = match *kind {
                     "add" => ("+", theme::EMERALD),
                     "del" => ("−", theme::RUBY),
@@ -553,17 +688,19 @@ fn diff(buf: &mut Buffer, area: Rect, shown: &Shown, lit: bool) {
                 let ground = if changed { theme::mix(universe::NIGHT, colour, 0.14) } else { universe::NIGHT };
                 buf.set_style(line, Style::new().bg(ground));
                 let number = new.or(*old).map(|n| n.to_string()).unwrap_or_default();
-                let of_number = if changed { theme::mix(ground, colour, 0.6) } else { theme::FAINT };
+                // The numbers stand on a margin of their own, deeper where the line changed.
+                let margin = if changed { theme::mix(universe::NIGHT, colour, 0.24) } else { theme::SURFACE };
+                let of_number = if changed { theme::mix(universe::NIGHT, colour, 0.75) } else { theme::FAINT };
                 let x = put(
                     buf,
                     area.x,
                     y,
                     area.right(),
-                    vec![Span::styled(format!("{number:>digits$} "), Style::new().fg(of_number)), Span::styled(sign, Style::new().fg(colour).add_modifier(Modifier::BOLD)), Span::raw(" ")],
+                    vec![Span::styled(format!("{number:>digits$} "), Style::new().fg(of_number).bg(margin)), Span::styled(sign, Style::new().fg(colour).add_modifier(Modifier::BOLD)), Span::raw(" ")],
                 );
                 let plain = Style::new().fg(if changed { theme::TEXT } else { theme::NEUTRAL });
                 let comment = if changed { theme::NEUTRAL } else { theme::MUTED };
-                put(buf, x, y, area.right(), code(text, shown.left, usize::from(area.right().saturating_sub(x)), plain, comment));
+                put(buf, x, y, area.right(), code(text, shown.left, usize::from(area.right().saturating_sub(x)), plain, comment, hot.map(|hot| (hot, theme::mix(universe::NIGHT, colour, 0.3)))));
             }
         }
         if here {
@@ -597,9 +734,9 @@ fn edited(frame: &mut Frame, g: &Geometry, view: &View, target: &Target, editor:
             buf.set_style(Rect::new(area.x, y, area.width, 1), Style::new().bg(theme::SELECTED_BG));
         }
         let number = Style::new().fg(if here { theme::NEUTRAL } else { theme::FAINT });
-        let x = put(buf, area.x, y, area.right(), vec![Span::styled(format!("{:>digits$}   ", i + 1), number)]);
+        let x = put(buf, area.x, y, area.right(), vec![Span::styled(format!("{:>digits$} ", i + 1), if here { number } else { number.bg(theme::SURFACE) }), Span::raw("  ")]);
         let comment = if here { theme::NEUTRAL } else { theme::MUTED };
-        put(buf, x, y, area.right(), code(&line.text, editor.left, usize::from(area.right().saturating_sub(x)), Style::new().fg(theme::TEXT), comment));
+        put(buf, x, y, area.right(), code(&line.text, editor.left, usize::from(area.right().saturating_sub(x)), Style::new().fg(theme::TEXT), comment, None));
     }
     if matches!(view.ask, Some(Ask::Live(..) | Ask::Discard)) || area.width == 0 {
         return;
@@ -619,5 +756,5 @@ fn asked(frame: &mut Frame, g: &Geometry, view: &View) {
     let buf = frame.buffer_mut();
     let (x, right) = (g.ask.x + 1, g.ask.right());
     put(buf, x, g.ask.y, right, vec![Span::styled(what, Style::new().fg(theme::AMBER).add_modifier(Modifier::BOLD)), Span::styled(format!("  {so}"), Style::new().fg(theme::NEUTRAL))]);
-    put(buf, x, g.ask.bottom() - 1, right, hint_spans(&answers, theme::TEXT));
+    put(buf, x, g.ask.bottom() - 1, right, hint_spans(&answers, false));
 }

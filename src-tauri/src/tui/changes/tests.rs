@@ -152,7 +152,7 @@ fn enter_goes_into_the_whole_file_and_esc_comes_back_to_the_list() {
     lab.write("app/a.txt", text.replace("line 30\n", "changed\n").as_bytes());
     let app = lab.path("app");
     let mut rig = Rig::open(lab, vec![edit("a", &app, 1, &format!("{app}/a.txt")), event("a", &app, 2, "turn.end", json!({}))]);
-    assert!(rig.screen().contains("Enter abrir"), "{}", rig.screen());
+    assert!(rig.screen().contains("Enter  abrir"), "{}", rig.screen());
     rig.key(K::Enter);
     let screen = rig.screen();
     assert!(screen.contains("30 − line 30") && screen.contains("30 + changed"), "on the first change\n{screen}");
@@ -463,10 +463,92 @@ fn a_click_puts_the_caret_and_moves_the_cursor_of_the_diff() {
     let mut rig = rested();
     rig.click("one");
     assert_eq!((rig.view().pane, rig.view().shown.as_ref().unwrap().at), (Pane::File, 0));
-    rig.click("e editar aquí");
+    rig.click("editar aquí");
     assert_eq!(rig.editor().line, 0);
     rig.click("ree");
     assert_eq!((rig.editor().line, rig.editor().col), (2, 2));
+}
+
+#[test]
+fn the_list_is_a_table_with_the_weight_of_every_file_and_the_total_on_its_frame() {
+    let lab = Lab::new();
+    lab.write("app/a.txt", b"one\ntwo\nthree\n");
+    lab.write("app/src/long.rs", "x\n".repeat(12).as_bytes());
+    let app = lab.path("app");
+    let mut rig = Rig::open(lab, vec![edit("a", &app, 1, &format!("{app}/a.txt")), edit("a", &app, 2, &format!("{app}/src/long.rs")), event("a", &app, 3, "turn.end", json!({}))]);
+    let screen = rig.screen();
+    assert!(screen.contains("╭ 2 archivos ─") && screen.contains("─ +13 ╮"), "{screen}");
+    // The counts end in the same column and each bar starts in the same one.
+    let of = |name: &str, word: &str| screen.lines().find(|row| row.contains(name)).and_then(|row| row.find(word).map(|at| row[..at].chars().count())).unwrap_or_else(|| panic!("{name} {word}\n{screen}"));
+    assert_eq!(of("~ a.txt", "━"), of("+ long.rs", "━"));
+    assert_eq!(of("~ a.txt", "+1") + 2, of("+ long.rs", "+12") + 3);
+    // The frame with the keys is the lit one.
+    let lit = |rig: &Rig| {
+        let mut terminal = Terminal::new(TestBackend::new(AREA.width, AREA.height)).unwrap();
+        terminal.draw(|f| render(f, &rig.changes, None)).unwrap();
+        let g = draw::geometry(AREA, rig.view());
+        terminal.backend().buffer()[(g.file.x, g.file.y)].fg == crate::tui::theme::FOCUS
+    };
+    assert!(!lit(&rig));
+    rig.key(K::Enter);
+    assert!(lit(&rig));
+}
+
+#[test]
+fn a_changed_line_says_which_part_of_it_changed_and_the_file_which_change_it_is_on() {
+    let lab = Lab::new();
+    let text: String = (1..=90).map(|n| format!("let value_{n} = wait(2);\n")).collect();
+    lab.write("app/a.txt", text.as_bytes());
+    lab.commit("app");
+    lab.write("app/a.txt", text.replace("value_5 = wait(2)", "value_5 = wait(250)").replace("let value_80 = wait(2);\n", "other\n").as_bytes());
+    let app = lab.path("app");
+    let mut rig = Rig::open(lab, vec![edit("a", &app, 1, &format!("{app}/a.txt")), event("a", &app, 2, "turn.end", json!({}))]);
+    let hot: Vec<_> = rig.view().shown.as_ref().unwrap().rows.iter().filter_map(|row| if let DiffRow::Line { kind, hot, .. } = row { (*kind != "ctx").then_some(*hot) } else { None }).collect();
+    assert_eq!(hot, [Some((20, 20)), Some((20, 22)), None, None], "what differs; two lines with nothing in common are just two lines");
+    assert!(!rig.screen().contains("cambio 1 de 2"), "only inside the file\n{}", rig.screen());
+    rig.key(K::Enter);
+    assert!(rig.screen().contains(" cambio 1 de 2 ╯") || rig.screen().contains(" cambio 1 de 2 ─╯"), "{}", rig.screen());
+    rig.key(K::Char('n'));
+    assert!(rig.screen().contains(" cambio 2 de 2 "), "{}", rig.screen());
+    rig.key(K::Home);
+    assert!(rig.screen().contains(" 2 cambios "), "above the first one\n{}", rig.screen());
+    // The border is a map of the file: a mark near its start and another near its end.
+    let mut terminal = Terminal::new(TestBackend::new(AREA.width, AREA.height)).unwrap();
+    terminal.draw(|f| render(f, &rig.changes, None)).unwrap();
+    let g = draw::geometry(AREA, rig.view());
+    let marks: Vec<u16> = (0..g.text.height).filter(|y| terminal.backend().buffer()[(g.file.right() - 1, g.text.y + y)].fg == crate::tui::theme::AMBER).collect();
+    assert_eq!(marks.len(), 2, "{marks:?}");
+    assert!(marks[0] < 3 && marks[1] > g.text.height * 3 / 4, "{marks:?}");
+}
+
+#[test]
+fn only_lines_that_took_the_place_of_another_are_compared() {
+    assert_eq!(apart("a = 1;", "a = 22;"), Some(((4, 5), (4, 6))));
+    assert_eq!(apart("aa", "aaa"), Some(((2, 2), (2, 3))), "the shared start and end never overlap");
+    assert_eq!(apart("día uno", "día dos"), Some(((4, 7), (4, 7))), "by characters, not bytes");
+    assert_eq!(apart("    uno", "    dos"), None, "the same indent says nothing");
+    assert_eq!(apart("", "x"), None);
+    let line = |kind, text: &str| DiffRow::Line { kind, old: None, new: None, text: text.into(), hot: None };
+    let mut rows = vec![line("del", "a = 1"), line("add", "a = 2"), line("add", "b = 3"), line("ctx", "c"), line("add", "a = 1")];
+    mark_pairs(&mut rows);
+    assert!(rows.iter().all(|row| matches!(row, DiffRow::Line { hot: None, .. })), "one line became two: {rows:?}");
+}
+
+#[test]
+fn the_words_of_a_change_are_readable_on_every_theme() {
+    use crate::tui::theme::{under, EMERALD, NEUTRAL, RUBY, TEXT};
+    for colour in [EMERALD, RUBY] {
+        for t in [0.14, 0.3] {
+            let ground = crate::tui::theme::mix(crate::tui::universe::NIGHT, colour, t);
+            let words = [TEXT, NEUTRAL];
+            for name in ["constelación", "alto-contraste", "claro"] {
+                for word in words {
+                    let contrast = crate::tui::theme::contrast_under(name, word, ground);
+                    assert!(contrast >= 4.5, "{name} {colour:?} {t}: {contrast:.2} on {:?}", under(name, ground));
+                }
+            }
+        }
+    }
 }
 
 #[test]
