@@ -4075,8 +4075,9 @@ thread under test, where it starts classic). The Bandeja (`!`) is the same in bo
 **The geometry (S8, S14; `layout::rail`).** From 100 columns and 16 rows, «Riel · Órbita» replaces the classic layout;
 under that, the classic narrow layout is drawn. There is no HUD row. At 140 columns: a margin of 1, the rail (24), 1 of
 air, a trail and its cell of air, the chat (81), a cell of air and a trail, the right column (28), 1. The chat is what
-the screen is for, so it takes every column the rail, the right column and the two trails leave (101 at 160 columns, 181
-at 240); what is written in it is read in a centred column (see «The reading column»). The right column is on screen only where the chat
+the screen is for, so it takes every column the rail, the right column and the two trails leave (98 at 160 columns, 150
+at 240, with the usual 18/64/18 split), and the conversation and the composer use all of them (see «The width of the
+chat»). The right column is on screen only where the chat
 keeps 80 columns beside it, from 139; from 138 down to 100 it goes and the quotas are one line over the chat, which
 takes its columns (109 at 138, 71 at 100). The chat has more than half the screen at every width and is never narrower
 than 60. From the top: a margin row, the quota line (without the right column), the row over the chat and its rule.
@@ -4093,13 +4094,15 @@ while typing; with a window open all are at rest. Every colour is one of the the
 so `/theme` recolours the lines (`theme::repaint`). The trails are the column right before `Panels::aether` and the one
 right after it; the rule is its top row.
 
-**The reading column (`layout::reading`, 2026-12-14).** The conversation and the composer under it share one centred
-column of the chat, 100 cells at most (`READING_MAX`), with 4 cells of margin at each side from 84 columns on, 2 from 64
-and none under that. What draws the conversation, what tests a click on it and the composer all take it from that one
-function. The classic interface keeps the whole panel. Until 2026-12-04 the chat was 80 columns at most; from then until
-this change it took the whole width, and on a wide screen a paragraph ran the width of the screen.
+**The width of the chat (2026-12-14).** The conversation and the composer under it are as wide as the chat, whatever
+that is: no width of reading caps them and no margin is added beyond the one cell each row starts and ends with. They
+follow the screen and the columns beside them, so a wider terminal, a divider dragged or a side hidden is more room for
+words. A fixed column has been tried twice (80 cells until 2026-12-04, a centred 100 for part of 2026-12-14) and both
+times the user asked for the space back: do not cap it again. The one row that stays within 100 cells (`READ_MAX`) is
+that of a tool call, so its time is near it; what the call acted on, when it does not fit there, is written whole under
+it at the width of the chat.
 
-**Concentration (`F7`, or `Alt+2`).** The conversation and its composer alone, on the reading column: no rail, no quotas,
+**Concentration (`F7`, or `Alt+2`).** The conversation and its composer alone, on the whole screen: no rail, no quotas,
 no rule, no trails and no row over the chat, and one hint while typing, `F7 columnas`. A mode in force (PLAN, /btw…) is
 still said at the top, because it changes what AETHER may do. The same key again goes back to the columns there were. It
 is saved like any other choice of columns, with the ones to go back to.

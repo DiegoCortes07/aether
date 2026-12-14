@@ -1012,7 +1012,6 @@ fn an_open_question_has_a_live_row_that_counts_down_and_its_buttons_stay_where_t
     let all = text.join("\n");
     let live = text.iter().position(|r| r.contains("caduca en")).unwrap_or_else(|| panic!("{all}"));
     assert_eq!(live, 28, "the last row over the footer: {all}");
-    // In the column the conversation is read in (`layout::reading`).
     assert!(text[live].trim_start().starts_with("◆ Esperando tu respuesta  ·  caduca en 42 s  ━━━━━━━━━━"), "{:?}", text[live]);
     assert!(text[live - 1].trim().is_empty() && text[live - 2].contains("─●─  1  Sí"), "{all}");
     assert_eq!(all.matches("sperando tu respuesta").count(), 1, "said once, with no pill in the header: {all}");

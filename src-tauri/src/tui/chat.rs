@@ -3198,8 +3198,7 @@ fn picked_rail(buf: &mut Buffer, area: Rect, ys: std::ops::Range<u16>, user: boo
 }
 
 /// Draws the panel into `inner` (the block's inside): the universe and, when it fits, the figure; the state pill beside the
-/// figure; the conversation below it, in the column it is read in (`layout::reading`), over a star-free text area, with its
-/// scroll thumb at the panel's right edge; and the footer
+/// figure; the conversation below it, over a star-free text area, with its scroll thumb at the right edge; and the footer
 /// (what the conversation itself has to say: content below the view, or that the view is scrolled). The keys are the
 /// input row's alone (tui-remodel S3: one row of key hints on the screen, not two). The name is the block's title, not
 /// repeated here.
@@ -3382,8 +3381,7 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
         let y = |row: usize| text_area.y + row.saturating_sub(start).min(shown) as u16;
         picked_rail(frame.buffer_mut(), text_area, y(rows.start)..y(rows.end), user);
     }
-    // At the panel's own edge, not at the column's: a bar beside the words would read as part of them.
-    scroll_thumb(frame.buffer_mut(), Rect { x: inner.x, width: inner.width, height: talk as u16, ..body }, panel);
+    scroll_thumb(frame.buffer_mut(), Rect { height: talk as u16, ..body }, panel);
 
     if let Some(footer) = footer {
         clear(frame.buffer_mut(), footer);

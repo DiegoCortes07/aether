@@ -105,7 +105,7 @@ pub(crate) const SHORTCUTS: &[Shortcut] = &[
     row("Alt+G", ENTRADA, "saltar al original de la cita en curso o de la última cita enviada"),
     row("Alt+Y", ENTRADA, "copiar entera la respuesta de la selección, o el mensaje elegido; con Mayús, el último código de la respuesta elegida"),
     row("Alt+1…5", RADAR_Y_ENTRADA, "Riel: Conversación, Concentración, Supervisión, Lectura o Desarrollo"),
-    row("F7", RADAR_Y_ENTRADA, "Riel: Concentración, solo la conversación centrada; otra vez (o Alt+2), vuelve a las columnas que tenías"),
+    row("F7", RADAR_Y_ENTRADA, "Riel: Concentración, solo la conversación, a toda la pantalla; otra vez (o Alt+2), vuelve a las columnas que tenías"),
     row("Alt+[ / Alt+]", RADAR_Y_ENTRADA, "Riel: plegar o restaurar izquierda / derecha; arrastra los separadores para ajustar"),
     row("F4", ENTRADA, "alternar Órbita: general, agente y memoria"),
     row("F6", ENTRADA, "leer código; Tab cambia de bloque, F2 numera, z pliega, F11 amplía, Ctrl+C copia y Esc cierra"),

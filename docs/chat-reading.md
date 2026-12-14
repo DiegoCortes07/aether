@@ -65,9 +65,10 @@ The conversation shows what was said and little else. Two blank rows part one
 turn from the next; inside a turn, one row parts your message, the summary of
 the tools it used and the answer.
 
-Text is read in a centred column, 100 cells wide at most, and the composer stands on the same column.
-On a large screen the rest is margin. **F7** leaves only that column on the screen; press it again to
-get the other columns back.
+The conversation and the composer use the whole width of the chat and follow it: widen the terminal, drag a
+divider or hide a side column and the text wraps again in the new room. **F7** gives the chat the whole screen;
+press it again to get the other columns back. For shorter lines, give the side columns more room
+(**Alt+3**, or drag a divider).
 
 Your messages are at the right on a surface of their own, with no border. When a local send time is available
 it stands beside the first row; it never substitutes a guessed time, and a narrow panel leaves it out. Long messages

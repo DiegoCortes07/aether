@@ -3457,8 +3457,8 @@ fn slash_popup_shares_the_composers_left_edge_and_ends_above_it() {
     for (mode, w, h, x, composer_y) in [
         (Classic, 120, 30, BAR_X, 29),
         (Classic, 80, 24, 0, 23),
-        (Rail, 120, 30, 32, 25),
-        (Rail, 140, 30, 30, 25),
+        (Rail, 120, 30, 28, 25),
+        (Rail, 140, 30, 28, 25),
     ] {
         interface::set(mode);
         let terminal = drawn(w, h, &state);
@@ -7367,7 +7367,7 @@ fn the_rail_composer_has_no_badge_while_typing_and_says_any_other_mode() {
     assert!(shown(&state).contains(" NORMAL "), "with the keys elsewhere the composer says so");
 }
 
-/// Concentration (F7, `layout::columns::focused`) is the conversation and its composer, centred: no rail, no quotas, no
+/// Concentration (F7, `layout::columns::focused`) is the conversation and its composer on the whole screen: no rail, no quotas, no
 /// line and no name over them, and one hint, the way out. A mode in force is still said over the chat.
 #[test]
 fn concentration_draws_the_conversation_and_its_composer_and_nothing_else() {
@@ -7398,9 +7398,38 @@ fn concentration_draws_the_conversation_and_its_composer_and_nothing_else() {
     assert!(typing.contains("F7 columnas"), "{typing}");
     let top = typing.lines().find(|row| row.contains('╭')).unwrap();
     let (left, right) = (top.chars().take_while(|c| *c != '╭').count(), top.chars().skip_while(|c| *c != '╮').skip(1).count());
-    assert!(left.abs_diff(right) <= 1 && left > 20, "the composer is centred: {left} and {right} columns beside it");
+    assert_eq!((left, right), (1, 1), "the composer takes the screen: {left} and {right} columns beside it");
     assert!(plan.lines().next().unwrap().contains("PLAN"), "what AETHER may do is never hidden: {plan}");
     assert!(navigating.contains("i escribir"), "with the keys out of the composer, their hints are there: {navigating}");
+}
+
+/// 2026-12-14: «el aspecto del chat ahora mismo esta fijo, aether no utiliza todo el espacio que se le da para el chat».
+/// On the screen, what is said and the composer's box reach both edges of the chat, and one panel follows the terminal
+/// as it is resized: every size wraps its words again in the room it has.
+#[test]
+fn the_chat_fills_its_width_and_follows_the_terminal_when_it_is_resized() {
+    let panel = Panel::unavailable(&vec!["palabra"; 600].join(" "));
+    let mut state = State::default();
+    state.focus = Focus::Input;
+    let mut terminal = Terminal::new(TestBackend::new(255, 62)).unwrap();
+    let mut widths = Vec::new();
+    for (w, h) in [(255, 62), (156, 41), (110, 40), (210, 57), (320, 70)] {
+        terminal.backend_mut().resize(w, h);
+        interface::set(interface::Interface::Rail);
+        terminal.draw(|f| render_board_chat(f, &state, None, None, &Picker::default(), Some(&panel))).unwrap();
+        let Screen::Panels(p) = layout_for(Rect::new(0, 0, w, h), true) else { panic!("panels") };
+        interface::set(interface::Interface::Classic);
+        let (left, right) = (p.aether.x + 1, p.aether.right() - 2);
+        let buf = terminal.backend().buffer();
+        let said = |x: u16| (p.aether.y + 1..p.aether.bottom() - 1).any(|y| buf[(x, y)].symbol().chars().all(char::is_alphabetic));
+        let (first, last) = ((left..=right).find(|x| said(*x)).unwrap(), (left..=right).rev().find(|x| said(*x)).unwrap());
+        assert!(first - left <= 4, "{w}x{h}: the words start {} columns into the chat", first - left);
+        assert!(right - last <= "palabra ".len() as u16, "{w}x{h}: {} columns at the right of the widest row are not used", right - last);
+        let top = p.input.y - 1;
+        assert_eq!((buf[(left, top)].symbol(), buf[(right, top)].symbol()), ("╭", "╮"), "{w}x{h}: the composer's box is as wide as the chat");
+        widths.push(last - first);
+    }
+    assert!(widths[2] < widths[1] && widths[1] < widths[3] && widths[3] < widths[0] && widths[0] < widths[4], "a wider terminal is wider rows: {widths:?}");
 }
 
 /// «Riel · Órbita» marks its three zones with a constellation, not with boxes: under the row over the chat a rule joins

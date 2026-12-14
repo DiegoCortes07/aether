@@ -99,31 +99,24 @@ impl Drop for Rail {
     }
 }
 
-/// The conversation is read in a centred column, never wider than `READING_MAX`, whatever the columns beside it, and the
-/// composer's box stands on that very column.
+/// The conversation and the composer's box take every column of the chat, whatever the columns beside it and however wide
+/// the screen: the user asked for the space back each time a fixed column was tried (2026-12-02, 12-04 and 12-14).
 #[test]
-fn the_conversation_is_read_in_a_centred_column_and_the_composer_stands_on_it() {
+fn the_conversation_and_its_composer_take_every_column_of_the_chat() {
     let _rail = Rail::on();
     for preset in Preset::ALL {
         replace(Preference::preset(preset));
         for width in 100..=320 {
             let panels = super::super::rail(Rect::new(0, 0, width, 48), 1).unwrap();
             let inner = Rect::new(panels.aether.x + 1, panels.aether.y + 1, panels.aether.width - 2, panels.aether.height - 2);
-            let body = crate::tui::universe::layout(inner).body;
+            let parts = crate::tui::universe::layout(inner);
             let composer = super::super::input_box(panels.input);
             let name = format!("{preset:?} at {width}");
-            assert_eq!((composer.x, composer.width), (body.x, body.width), "{name}");
-            assert!(body.width <= super::super::READING_MAX, "{name}: {body:?}");
-            assert!((body.x - inner.x).abs_diff(inner.right() - body.right()) <= 1, "{name}: centred, {body:?} in {inner:?}");
-            assert!(inner.width < 108 || body.width == super::super::READING_MAX, "{name}: no column is wasted, {body:?} in {inner:?}");
+            assert_eq!((parts.head.x, parts.head.width), (inner.x, inner.width), "{name}: the row over the conversation");
+            assert_eq!((parts.body.x, parts.body.width), (inner.x, inner.width), "{name}: the conversation");
+            assert_eq!((composer.x, composer.width), (inner.x, inner.width), "{name}: the composer");
         }
     }
-}
-
-#[test]
-fn the_classic_interface_keeps_every_column_of_its_panel() {
-    let panel = Rect::new(3, 2, 180, 30);
-    assert_eq!(super::super::reading(panel), panel);
 }
 
 /// Concentration is the conversation alone, and the key that enters it gives back the columns it hid: a preset under its
