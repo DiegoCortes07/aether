@@ -981,7 +981,7 @@ impl Aether {
         let slot = self.pending.lock().unwrap();
         Some(match slot.as_ref()? {
             Pending::LaunchApproval(approval, _) => format!("launch:{}", approval.id),
-            Pending::Selection(s) => format!("launch:{}", s.view.id),
+            Pending::Selection(s) => format!("launch:{}", s.id()),
             Pending::Action { token, .. } => format!("action:{token}"),
             Pending::Op { op, .. } => format!("{}:{}", op.kind(), clean(&op_summary(op), 300)),
         })
