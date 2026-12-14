@@ -906,9 +906,10 @@ impl Aether {
         let approved = effective::Approved::of(&m.launch, &self.profiles());
         let mut card = crate::aether::mission_card::MissionCard {
             id: m.id.clone(), name: m.plan.slug.clone(), program: m.label.clone(),
+            hosted: hosted.clone(), branch: (!m.plan.is_folder()).then(|| clean(&m.plan.branch, 120)), clean: None,
             chosen_model: approved.model.clone(), chosen_effort: approved.effort.clone(),
             observed_model: None, observed_effort: None, phase: crate::aether::mission_card::Phase::Launched,
-            started_ms, age_at_ms: started_ms, subagents: None, commits: None, warning: None,
+            started_ms, age_at_ms: started_ms, subagents: None, commits: None, files: None, waiting: false, warning: None,
         };
         self.emit_console_block(|| ConsoleMessage::MissionCard { card: card.clone(), launch: true });
         let engine = self.me.get().cloned().unwrap_or_default();
@@ -997,6 +998,9 @@ impl Aether {
                     }
                 }
                 let mut seen = list.iter().find(|s| s.id == hosted).cloned();
+                if card.waiting && seen.as_ref().is_none_or(|s| !s.alive || s.idle_ms.is_some_and(|ms| ms < 1_000)) {
+                    card.waiting = false;
+                }
                 if console.is_some() {
                     if let Some(session) = seen.as_ref().filter(|s| s.alive) {
                         card.phase = card.phase.max(Phase::Started);
@@ -1020,12 +1024,15 @@ impl Aether {
                 // Quiet at a question (a permission prompt) is not finished: say so once and keep watching.
                 let waiting = host_waiting(term.as_ref(), &list, &hosted, &m.program, &crate::assistant::waiting_sessions(&assistant.events()));
                 if !waiting { break v; }
+                card.waiting = true;
+                publish_card(&card, &mut last_card);
                 watch.rearm();
                 if !std::mem::replace(&mut told_waiting, true) {
                     say(format!("La misión «{}» con {} parece esperar una respuesta tuya en su terminal; sigo vigilando.", m.plan.slug, clean(&m.label, 40)));
                 }
             };
             let why = settle_as(verdict.describe(), crate::aether::deferred_integrate::failure_of(&verdict).is_some(), Some(&verdict));
+            card.waiting = false;
             if card.phase == Phase::Verifying { card.phase = Phase::Working; }
             if m.plan.is_folder() {
                 card.warning = Some(why.clone());
@@ -1054,6 +1061,9 @@ impl Aether {
             };
             let ran = match effective::sentence(&approved, running.as_ref()) { line if line.is_empty() => line, line => format!(" {line}") };
             let read = read_changes(&m.plan);
+            card.files = read.as_ref().ok().filter(|diff| !diff.truncated).map(|diff| diff.file_count());
+            card.clean = read.as_ref().ok().filter(|diff| !m.plan.is_folder() && !diff.truncated && diff.head.is_some())
+                .map(|diff| diff.uncommitted.is_empty());
             let (changes, unchanged) = changes_said(&m.plan, &read);
             // A mission with no change has nothing to integrate and already said so; one the user merged is past this.
             let facts = (!unchanged && !merged_already).then(|| readiness_of(&m.plan, &mut card.commits));

@@ -50,6 +50,19 @@ pub(crate) struct HandoffBrief {
 }
 
 impl HandoffBrief {
+    /// The exact redacted instructions used both in the handoff and on the approval card.
+    /// Build from typed fields, not Markdown delimiters supplied by the model.
+    pub(in crate::aether) fn instruction_text(&self) -> String {
+        let mut out = String::new();
+        for (name, text) in [
+            ("objective", &self.objective), ("context", &self.context), ("constraints", &self.constraints),
+            ("format", &self.format), ("plan", &self.plan), ("acceptance", &self.acceptance),
+        ] {
+            section(&mut out, name, text, usize::MAX);
+        }
+        out
+    }
+
     /// The brief of a `dispatch_mission` call, read from the shapes models really send. 2026-11-23: five calls in a row
     /// were refused with one same sentence that named no cause, so the model changed the shape blindly and gave up.
     ///
@@ -145,13 +158,7 @@ impl Handoff {
 
     fn compose(brief: HandoffBrief, paths: BTreeSet<String>, project: &Path, partial_diff: Option<(&Path, &str)>) -> Result<Self, String> {
         let mut markdown = String::from("# AETHER handoff\n\n");
-        for (name, text) in [
-            ("objective", brief.objective), ("context", brief.context), ("constraints", brief.constraints),
-            ("format", brief.format), ("plan", brief.plan), ("acceptance", brief.acceptance),
-        ] {
-            // Sanitize and redact each brief section without clipping its instructions.
-            section(&mut markdown, name, &text, usize::MAX);
-        }
+        markdown.push_str(&brief.instruction_text());
         // AETHER's own words, the same for every mission: how the work must be left so its branch can be integrated.
         section(&mut markdown, "finish", FINISH, FINISH.len());
         let evidence_start = markdown.len();

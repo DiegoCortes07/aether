@@ -10,7 +10,7 @@ fn snapshots_keep_all_steps_and_do_not_guess_that_removed_steps_are_done() {
     let mut plan = Plan::default();
     plan.update(&AetherEvent::Tasks { tasks: vec!["Leer".into(), "Probar".into()] });
     plan.update(&AetherEvent::Tasks { tasks: vec!["Probar".into()] });
-    assert_eq!(text(&plan.lines(60)), ["✦ Plan · 2", "· pendiente · Leer", "· pendiente · Probar"]);
+    assert_eq!(text(&plan.lines(60)), ["✦ Plan · 2", "○ pendiente · Leer", "○ pendiente · Probar"]);
 }
 
 #[test]
@@ -18,7 +18,7 @@ fn only_an_exact_unique_tool_summary_can_advance_a_step() {
     let mut plan = Plan::default();
     plan.update(&AetherEvent::Tasks { tasks: vec!["Leer".into()] });
     plan.update(&AetherEvent::ToolStart { tool: "read_file".into(), summary: "Leer".into() });
-    assert!(text(&plan.lines(60))[1].contains("en curso"));
+    assert!(text(&plan.lines(60))[1].starts_with("◉ en curso"));
     plan.update(&AetherEvent::Tool { tool: "read_file".into(), ok: true, summary: "Leer".into() });
     assert!(text(&plan.lines(60))[1].contains("hecho"));
 }
@@ -28,7 +28,7 @@ fn ambiguous_duplicate_labels_and_unmatched_events_do_not_change_states() {
     let mut plan = Plan::default();
     plan.update(&AetherEvent::Tasks { tasks: vec!["Revisar".into(), "Revisar".into()] });
     plan.update(&AetherEvent::ToolStart { tool: "review".into(), summary: "Revisar".into() });
-    assert_eq!(text(&plan.lines(60)), ["✦ Plan · 2", "· pendiente · Revisar", "· pendiente · Revisar"]);
+    assert_eq!(text(&plan.lines(60)), ["✦ Plan · 2", "○ pendiente · Revisar", "○ pendiente · Revisar"]);
     plan.update(&AetherEvent::Tool { tool: "review".into(), ok: false, summary: "Revisar".into() });
     assert!(text(&plan.lines(60)).iter().all(|line| !line.contains("falló")));
 }

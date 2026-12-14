@@ -493,6 +493,7 @@ impl SecretTarget {
 
 #[derive(Debug, Default)]
 pub(crate) struct State {
+    pub(super) inspector: super::inspector::View,
     pub(crate) focus: Focus,
     pub(crate) quote: Option<String>,
     /// What the radar and the quota panel showed in the last frame, in rows (chat-libre-segundo-plano S3): the layout every

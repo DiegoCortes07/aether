@@ -55,6 +55,19 @@ fn the_orbit_is_one_thin_closed_line_and_the_way_the_moons_go_is_the_line_that_i
     assert!(len - track.len() <= 4, "{} of {len}", track.len());
 }
 
+#[test]
+fn a_satellite_position_is_the_half_block_pixel_used_by_the_orbit_path() {
+    let ring = path();
+    for home in [0, 1, ring.len() / 2, ring.len() - 1] {
+        let leg = Leg { home, ..Leg::default() };
+        assert_eq!(leg.position(None), ring[home], "resting satellite at {home}");
+        let moving = Leg { since: Some(0), ..leg };
+        let frame = 21;
+        let place = moving.place(Some(frame));
+        assert_eq!(moving.position(Some(frame)), ring[place], "moving satellite at {place}");
+    }
+}
+
 /// A moon at work since `since`, resting until then at the pixel `home` of the way.
 fn working(home: usize, since: u64) -> Moon {
     let mut travel = Travel::default();

@@ -30,9 +30,9 @@ impl Status {
 
     fn glyph(self) -> &'static str {
         match self {
-            Self::Pending => "·",
+            Self::Pending => "○",
             Self::Attended => "›",
-            Self::Running => "✦",
+            Self::Running => "◉",
             Self::Waiting => "◌",
             Self::Done => "✓",
             Self::Failed => "×",
@@ -43,7 +43,7 @@ impl Status {
         match self {
             Self::Pending => theme::MUTED,
             Self::Attended => theme::CYAN,
-            Self::Running => theme::LAVENDER,
+            Self::Running => theme::CYAN,
             Self::Waiting => theme::AMBER,
             Self::Done => theme::EMERALD,
             Self::Failed => theme::RUBY,

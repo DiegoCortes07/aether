@@ -119,6 +119,31 @@ fn sessions_are_grouped_under_their_project_with_the_counters_of_the_spec() {
 }
 
 #[test]
+fn classic_tree_keeps_project_and_radar_order_without_riel_sections() {
+    let mut rows = rows_of(vec![
+        claude("finished", Some(PROJECT), Kind::TurnEnd, 60_000),
+        claude("recent", Some(PROJECT), Kind::TurnEnd, 120_000),
+        claude("active", Some(PROJECT), Kind::Prompt, 1_000),
+    ]);
+    rows[0].done = true;
+    let lines = tree(&rows, &HashSet::new());
+    assert!(lines.iter().all(|line| !matches!(line, TreeLine::Section { .. })));
+    let sessions: Vec<_> = lines.iter().filter_map(|line| match line {
+        TreeLine::Session { row, .. } => Some(row.id.as_str()),
+        _ => None,
+    }).collect();
+    assert_eq!(sessions, rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(), "the classic tree preserves radar order");
+
+    let projects = rows_of(vec![
+        claude("old-attention", Some("older"), Kind::PermissionRequest, 90_000),
+        claude("new-active", Some("newer"), Kind::Prompt, 1_000),
+    ]);
+    let grouped = tree(&projects, &HashSet::new());
+    let headers: Vec<_> = grouped.iter().filter(|line| line.is_project_header()).map(TreeLine::id).collect();
+    assert_eq!(headers, [header_id(Some("newer")).as_str(), header_id(Some("older")).as_str()]);
+}
+
+#[test]
 fn counters_are_singular_or_plural_and_a_zero_part_is_omitted() {
     let header = |events: Vec<AgentEvent>| tree_of(events)[0].line();
     assert_eq!(header(vec![claude("a", Some("p"), Kind::Prompt, 1_000)]), "▼ p (1 activo)");

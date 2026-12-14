@@ -3,6 +3,11 @@
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub(crate) struct MissionCard {
     pub id: String,
+    /// Local terminal identity for navigation only; never rendered as user text.
+    pub hosted: String,
+    pub branch: Option<String>,
+    /// The last complete worktree observation, not the cumulative mission diff.
+    pub clean: Option<bool>,
     pub name: String,
     pub program: String,
     pub chosen_model: Option<String>,
@@ -14,6 +19,8 @@ pub(crate) struct MissionCard {
     pub age_at_ms: u64,
     pub subagents: Option<usize>,
     pub commits: Option<usize>,
+    pub files: Option<usize>,
+    pub waiting: bool,
     pub warning: Option<String>,
 }
 
@@ -50,9 +57,10 @@ mod tests {
     fn verification_requires_an_observed_running_check() {
         use crate::aether::agents::{Command, Observed};
         let mut card = MissionCard {
-            id: "id".into(), name: "pruebas".into(), program: "codex".into(), chosen_model: None,
+            id: "id".into(), hosted: "host".into(), branch: None, clean: None,
+            name: "pruebas".into(), program: "codex".into(), chosen_model: None,
             chosen_effort: None, observed_model: None, observed_effort: None, phase: Phase::Working,
-            started_ms: 0, age_at_ms: 0, subagents: None, commits: None, warning: None,
+            started_ms: 0, age_at_ms: 0, subagents: None, commits: None, files: None, waiting: false, warning: None,
         };
         let mut activity = Observed { open: vec![], subagents: vec![], commands: vec![
             Command { command: Some("node scripts/verify.mjs quick".into()), ok: None, running: true },

@@ -46,3 +46,20 @@ The preview can be shorter than the quote. The quote is cleaned like other chat
 text and capped at 512 characters. Enter with an empty draft sends nothing.
 If a confirmation is waiting, the quoted message stays in the input instead of
 answering it. Remove the quote before responding to the confirmation.
+
+## Read each speaker at a glance
+
+Your messages are right-aligned, compact bubbles. When a local send time is available,
+the header shows `TÚ · HH:MM`; it never substitutes a guessed time. Long messages
+show their first three wrapped rows and an exact `Mostrar N líneas más` count. Expanding
+the fold does not change the message sent to Aether.
+
+Finished answers keep readable Markdown. A response header includes its model and
+effort only when the turn actually reported them, and a response duration only when
+it was measured. A `Fuentes consultadas` section is an independent fold whose label
+counts the references; open it to read the full citations. A source fold stays separate
+from tool activity, so opening it never opens tool details.
+
+Quoted context appears inside the user bubble behind a violet rail. The raw quoted
+text remains part of the sent message, so copying, history, search and citation use
+the original content.

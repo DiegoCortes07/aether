@@ -769,6 +769,16 @@ impl Aether {
                     },
                 };
                 self.thread.portable.answered(input.engine, &answer.model, answer.usage.as_ref(), mode);
+                self.emit_console_block(|| super::ConsoleMessage::ResponseOrigin {
+                    model: answer.model.clone(),
+                    effort: input.effort.filter(|_| input.model == Some(answer.model.as_str())).map(str::to_owned),
+                    continuity: match mode {
+                        Route::CursorMatched => "cursor coincidente",
+                        Route::ResumeRequested => "reanudación sin confirmar",
+                        Route::New => "sesión nueva",
+                        _ => "contexto local por turno",
+                    },
+                });
                 let mut said = if answer.text.trim().is_empty() { "No tengo nada que decir sobre eso.".to_owned() } else { answer.text };
                 if let Some(agent) = missing_agent {
                     said = format!("{said}\n\n{}", agent.note());

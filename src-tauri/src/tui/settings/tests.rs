@@ -33,6 +33,35 @@ fn saving_keeps_the_other_keys_of_the_file() {
 }
 
 #[test]
+fn column_preferences_round_trip_without_replacing_other_settings() {
+    let dir = scratch();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(FILE), r#"{"theme":"noche","interface":"riel","future":{"keep":true}}"#).unwrap();
+
+    let preference = serde_json::json!({"preset":"reading","left":0,"right":25});
+    save_columns(&preference).unwrap();
+    assert_eq!(saved_columns(), Some(preference.clone()));
+    let written: Value = serde_json::from_str(&std::fs::read_to_string(dir.join(FILE)).unwrap()).unwrap();
+    assert_eq!(written, serde_json::json!({
+        "theme":"noche", "interface":"riel", "future":{"keep":true},
+        "columns":{"preset":"reading","left":0,"right":25}
+    }));
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn missing_column_preference_remains_optional_and_does_not_change_existing_settings() {
+    let dir = scratch();
+    std::fs::create_dir_all(&dir).unwrap();
+    let original = serde_json::json!({"theme":"claro","unknown":[1,2]});
+    std::fs::write(dir.join(FILE), original.to_string()).unwrap();
+    assert_eq!(saved_columns(), None);
+    assert_eq!(serde_json::from_str::<Value>(&std::fs::read_to_string(dir.join(FILE)).unwrap()).unwrap(), original);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn a_corrupt_or_odd_file_reads_as_no_setting_and_is_replaced_on_the_next_save() {
     let dir = scratch();
     std::fs::create_dir_all(&dir).unwrap();

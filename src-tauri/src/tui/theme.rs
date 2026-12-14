@@ -42,29 +42,29 @@ pub(super) struct Identity {
 }
 
 /// The obsidian canvas under every panel.
-pub(super) const CANVAS: Color = Color::Rgb(10, 12, 22);
+pub(super) const CANVAS: Color = Color::Rgb(0x0b, 0x0e, 0x14);
 /// The HUD and input bars: one step above the canvas.
-pub(super) const SURFACE: Color = Color::Rgb(14, 16, 30);
+pub(super) const SURFACE: Color = Color::Rgb(0x10, 0x14, 0x1d);
 /// A panel border at rest.
 pub(super) const BORDER: Color = Color::Rgb(48, 54, 74);
 /// The lavender halo: AETHER while it has the input, the provider modal.
 pub(super) const FOCUS: Color = Color::Rgb(188, 150, 255);
 /// The bright cyan: the radar's halo in navigation, keys, the selection cursor, «ejecutando herramienta».
-pub(super) const CYAN: Color = Color::Rgb(100, 220, 255);
-pub(super) const EMERALD: Color = Color::Rgb(52, 211, 153);
-pub(super) const AMBER: Color = Color::Rgb(251, 191, 36);
+pub(super) const CYAN: Color = Color::Rgb(0x56, 0xd4, 0xdd);
+pub(super) const EMERALD: Color = Color::Rgb(0x73, 0xda, 0xca);
+pub(super) const AMBER: Color = Color::Rgb(0xf5, 0xc2, 0x6b);
 /// A root session that just finished its task: nothing else on the radar is this pale gold (amber is «waiting»).
 pub(super) const GOLD: Color = Color::Rgb(255, 214, 120);
-pub(super) const RUBY: Color = Color::Rgb(248, 113, 113);
+pub(super) const RUBY: Color = Color::Rgb(0xf7, 0x76, 0x8e);
 /// AETHER's own hue.
-pub(super) const LAVENDER: Color = Color::Rgb(196, 167, 255);
-pub(super) const TEXT: Color = Color::Rgb(235, 238, 250);
+pub(super) const LAVENDER: Color = Color::Rgb(0xa7, 0x8b, 0xfa);
+pub(super) const TEXT: Color = Color::Rgb(0xe6, 0xed, 0xf3);
 /// Secondary text: labels, ages, hints.
-pub(super) const MUTED: Color = Color::Rgb(115, 125, 155);
+pub(super) const MUTED: Color = Color::Rgb(0x94, 0xa3, 0xb8);
 /// Rules and dividers; too dark for words.
 pub(super) const FAINT: Color = Color::Rgb(64, 72, 98);
 /// The selected row.
-pub(super) const SELECTED_BG: Color = Color::Rgb(26, 32, 54);
+pub(super) const SELECTED_BG: Color = Color::Rgb(0x1b, 0x26, 0x38);
 /// The user's block in the chat.
 pub(super) const USER_BG: Color = Color::Rgb(22, 28, 52);
 /// Key caps and neutral pills.
@@ -376,7 +376,40 @@ fn channels(colour: Color) -> Option<[f32; 3]> {
 /// canvas sit so close together that a dark mix may be found between another dark pair than the one it was made from;
 /// those pairs are dark neighbours in every palette too, so the colour it gets is of the same kind (light on «claro»).
 fn derived(palette: &Palette, colour: Color) -> Option<Color> {
+    // Tints are semantic palette blends. Resolve them from their exact source pair
+    // before the approximate pair search, where nearby colors can otherwise win.
+    for (base, accent, amount) in [
+        (CANVAS, EMERALD, 0.2),
+        (CANVAS, AMBER, 0.2),
+        (CANVAS, CYAN, 0.2),
+        (CANVAS, RUBY, 0.2),
+        (CANVAS, LAVENDER, 0.2),
+        (CANVAS, NEUTRAL, 0.2),
+        (CYAN, CANVAS, 0.5),
+    ] {
+        if colour == mix(base, accent, amount) {
+            let base = SOURCE.iter().position(|source| *source == base)?;
+            let accent = SOURCE.iter().position(|source| *source == accent)?;
+            return Some(mix(palette.colours[base], palette.colours[accent], amount));
+        }
+    }
+    // The confirmation prompt uses the user-message surface in alternate themes.
+    if colour == super::chat::PROMPT_BG {
+        return Some(palette.colours[SOURCE.iter().position(|c| *c == USER_BG)?]);
+    }
     let c = channels(colour)?;
+    // Recognize rail gradients before the nearest-pair fallback. Close to the
+    // canvas many gray blends overlap; choosing a different pair causes bands.
+    for (accent, limit) in [(CYAN, 0.14), (CALM, 0.46)] {
+        let a = channels(CANVAS)?;
+        let b = channels(accent)?;
+        let t = (c[2] - a[2]) / (b[2] - a[2]);
+        if (0.0..=limit).contains(&t) && (0..3).all(|i| (a[i] + (b[i] - a[i]) * t - c[i]).abs() <= 1.0) {
+            let start = SOURCE.iter().position(|source| *source == CANVAS)?;
+            let end = SOURCE.iter().position(|source| *source == accent)?;
+            return Some(mix(palette.colours[start], palette.colours[end], t));
+        }
+    }
     let mut best: Option<(f32, usize, usize, f32)> = None;
     for i in 0..SOURCE.len() {
         for j in i + 1..SOURCE.len() {
