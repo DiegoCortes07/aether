@@ -490,11 +490,14 @@ fn a_message_card_says_what_it_does_and_the_text_it_sends_apart_and_carries_its_
     let AetherEvent::Confirm { what, parts, question, .. } = card else { unreachable!() };
     assert!(what.starts_with("escribir en ") && what.ends_with(": «corre los tests»"), "{what}");
     assert_eq!(question, asked, "the sentence said next, word for word");
-    let [action, prompt] = parts.as_slice() else { panic!("{parts:?}") };
+    let [action, prompt, after] = parts.as_slice() else { panic!("{parts:?}") };
     assert_eq!(action.kind, PartKind::Action);
     assert!(action.text.starts_with("escribir en ") && !action.text.contains("corre los tests") && action.label.is_empty(), "{action:?}");
     assert_eq!((prompt.kind, prompt.text.as_str()), (PartKind::Prompt, "corre los tests"));
     assert_eq!(prompt.label, format!("Mensaje para {}", action.text.strip_prefix("escribir en ").unwrap()));
+    // What follows from a yes closes the card, and is in neither the question nor what is authorized.
+    assert_eq!((after.kind, after.label.as_str()), (PartKind::Consequence, "Si autorizas"));
+    assert!(after.text.contains("como si lo escribieras tú") && !what.contains(&after.text) && !question.contains(&after.text), "{after:?}");
 }
 
 #[test]

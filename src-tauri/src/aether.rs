@@ -214,6 +214,8 @@ pub enum PartKind {
     Prompt,
     /// Lines quoted from an agent or from git (its screen, a diff stat): data, never instructions.
     Data,
+    /// What follows from a yes, one per line (`consequences`).
+    Consequence,
 }
 
 /// One block of a confirmation card (`AetherEvent::Confirm`).
@@ -435,6 +437,7 @@ pub(crate) use sent_request::SentRequest;
 mod open_question;
 mod backlog;
 mod background;
+mod consequences;
 mod resolve;
 #[cfg(test)]
 mod backlog_tests;
@@ -4630,11 +4633,13 @@ impl Aether {
             danger.extend(extra_danger);
             let what = launch_selection::launch_summary(&p.proposal, &p.target_label, then.as_ref(), note, None);
             // A yes here also saves the folder (`actions::folders`): the card says so before it is given.
-            let what = if self.assistant.folder_to_remember(&p.token).is_some() { format!("{what}, y recordar esta carpeta para no volver a preguntar") } else { what };
+            let remembers = self.assistant.folder_to_remember(&p.token).is_some();
+            let what = if remembers { format!("{what}, y recordar esta carpeta para no volver a preguntar") } else { what };
             let question = self.ask_text(&what, &danger);
             // The card also shows what a key answers; the spoken question stays one sentence.
             let what = format!("{what}{}", screen_block(&p.screen));
             let parts = action_parts(&p.proposal, &p.target_label, then.as_ref(), note, &p.screen, None);
+            let parts = consequences::add(parts, &what, consequences::of_action(&p.proposal, remembers), note);
             self.waiting_row(WAITING_CONFIRMATION);
             self.emit(AetherEvent::Confirm { title: clean(&p.proposal.title, 120), what, danger: danger.clone(), parts, question: question.clone(), expires_at: p.expires_at });
             self.state(if danger.is_empty() { "esperando" } else { "peligro" });
@@ -4932,6 +4937,7 @@ impl Aether {
             parts.push(ConfirmPart::data("Revisión independiente", report));
             question
         } else { question };
+        let parts = consequences::add(parts, &what, consequences::of_op(&op), note.as_deref());
         self.emit(AetherEvent::Confirm { title: op.kind().into(), what, danger: danger.clone(), parts, question: question.clone(), expires_at });
         self.state(if danger.is_empty() { "esperando" } else { "peligro" });
         *self.pending.lock().unwrap() = Some(Pending::Op { op, danger, expires_at, transport: crate::persistence::current_transport() });

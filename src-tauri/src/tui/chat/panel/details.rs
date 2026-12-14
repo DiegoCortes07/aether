@@ -29,33 +29,52 @@ impl Panel {
         if let Some(title) = title { self.select_detail(title, !advance); }
     }
 
-    /// The same logical row used by selection, even after wrapping or scrolling.
+    /// The same logical row used by selection, even after wrapping or scrolling: a title of an answer, or the line of a
+    /// turn, which opens what Ctrl+O opens.
     pub(in crate::tui) fn click_detail(&mut self, row: usize) -> bool {
         if self.find.is_some() { return false; }
         let Some(up) = self.rendered_rows().len().checked_sub(row + 1) else { return false };
-        let title = self.rendered.borrow().as_ref().and_then(|(_, _, noted)| {
-            noted.titles.iter().find(|t| up <= t.up && t.up - up < t.height).copied()
-        });
-        if let Some(title) = title { self.select_detail(title, true); }
-        title.is_some()
+        let (title, line) = self.rendered.borrow().as_ref().map(|(_, _, noted)| (
+            noted.titles.iter().find(|t| up <= t.up && t.up - up < t.height).copied(),
+            noted.activity.iter().find(|shown| shown.up == up).copied(),
+        )).unwrap_or_default();
+        match (title, line) {
+            (Some(title), _) => self.select_detail(title, true),
+            (None, Some(line)) => self.keep_row(line.up, 1, true, |panel| { panel.log.toggle_activity(&line); }),
+            (None, None) => return false,
+        }
+        true
     }
 
     fn select_detail(&mut self, title: Title, toggle: bool) {
-        let before = self.rendered_rows().len();
-        let row = before - 1 - title.up;
+        self.log.details.focus = Some(title.id);
+        // The sources of an answer open and close with the rest of the line of their turn.
+        let line = self.rendered.borrow().as_ref().and_then(|(_, _, noted)| noted.activity.iter().find(|shown| shown.sources == Some(title.id)).copied());
+        self.keep_row(title.up, title.height, toggle, |panel| match line {
+            Some(line) => { panel.log.toggle_activity(&line); }
+            None => {
+                let (reply, source) = title.id;
+                let toggles = &mut panel.log.details.replies[reply].toggles;
+                if !toggles.remove(&source) { toggles.insert(source); }
+            }
+        });
+    }
+
+    /// Runs `change` (when `toggle`), which opens or closes what the row `up` rows above the newest one heads, and keeps
+    /// that row where it was read; `height` is how many rows it is.
+    fn keep_row(&mut self, up: usize, height: usize, toggle: bool, change: impl FnOnce(&mut Self)) {
+        let title_height = height;
+        let row = self.rendered_rows().len() - 1 - up;
         let top = self.transcript_top();
         let height = self.view.get().1.max(1);
-        self.log.details.focus = Some(title.id);
         if toggle {
-            let (reply, source) = title.id;
-            let toggles = &mut self.log.details.replies[reply].toggles;
-            if !toggles.remove(&source) { toggles.insert(source); }
+            change(self);
             self.rendered.take();
         }
         // Everything above the title is unchanged. Keep it in place, unless it
         // would be off screen or there would be no room for its first detail.
         let wanted = if row < top || row >= top + height { row }
-            else if toggle { top.max((row + title.height + 1).saturating_sub(height).min(row)) }
+            else if toggle { top.max((row + title_height + 1).saturating_sub(height).min(row)) }
             else { top };
         let next = self.rendered_rows().len().saturating_sub(wanted + height);
         self.scroll_by(next as isize - self.scroll.get() as isize);

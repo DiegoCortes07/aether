@@ -230,7 +230,7 @@ fn a_new_chat_is_empty_and_says_so_with_one_quiet_line() {
     assert_eq!(panel.log().entries().count(), 0);
     assert!(!panel.busy());
     let all = all_text(120, 60, &panel); // tall enough for the whole card under the large figure
-    assert!(all.contains("✧ sesión nueva · pulsa i y pregunta por tus agentes"), "{all}");
+    assert!(all.contains("✦ sesión nueva · pulsa i y pregunta por tus agentes"), "{all}");
     assert_eq!(all.matches("sesión nueva").count(), 1);
     // The line goes as soon as something is said.
     let (_, _, talking) = fixture(vec![turn("user", "hola")], false);
@@ -668,9 +668,9 @@ fn the_panel_draws_the_universe_the_figure_and_the_conversation_at_120x60_and_80
         let inner = crate::tui::theme::block(crate::tui::AETHER_TITLE).inner(area);
         let rows: Vec<String> = (inner.y..inner.y + inner.height).map(|y| (inner.x..inner.x + inner.width).map(|x| buf[(x, y)].symbol()).collect()).collect();
         let all = rows.join("\n");
-        assert!(all.contains("hola AETHER") && all.contains("✧ Hola, Diego.") && all.contains("❯ ¿qué hay?"), "{w}x{h}\n{all}");
-        assert!(rows[rows.len() - 3].contains("¿qué hay?") && rows[rows.len() - 2].trim().starts_with('╰'),
-            "the newest bubble ends just above the footer\n{all}");
+        assert!(all.contains("hola AETHER") && all.contains(" ✦ Aether") && all.contains("   Hola, Diego.") && all.contains("  ¿qué hay?  "), "{w}x{h}\n{all}");
+        assert!(rows[rows.len() - 3].contains("¿qué hay?") && rows[rows.len() - 2].trim().starts_with('▀'),
+            "the newest message ends just above the footer\n{all}");
         let figure = universe::layout(inner).figure.expect("fits");
         assert_eq!((figure.width, figure.height), size, "{w}x{h}: a conversation keeps the figure its panel has room for");
         for y in inner.y..inner.y + inner.height {
@@ -883,7 +883,7 @@ fn a_busy_panel_shows_the_state_and_the_queued_message() {
     let (terminal, area) = drawn(120, 40, &panel);
     let buf = terminal.backend().buffer();
     let all: String = (area.y..area.y + area.height).map(|y| (area.x..area.x + area.width).map(|x| buf[(x, y)].symbol()).collect::<String>() + "\n").collect();
-    assert!(all.contains("✧ ◐ Pensando…") && !all.contains("pensando…"), "the live row says the state, and nothing repeats it: {all}");
+    assert!(all.contains(" ✦ Pensando…") && !all.contains("pensando…"), "the live row says the state, and nothing repeats it: {all}");
     assert!(all.contains("Ctrl+X"), "{all}");
     assert!(all.contains("en cola (1)") && all.contains("› dos"), "S14: the queued message is in view: {all}");
     let _ = fake.release.send(Ok(()));
@@ -894,29 +894,34 @@ fn a_running_turn_says_what_it_is_doing_under_the_conversation_until_it_ends() {
     let (fake, tx, mut panel) = fixture(vec![], false);
     panel.submit("¿qué hacen mis agentes?");
     // At once, before the engine has said anything: the user is heard.
-    assert!(all_text(120, 40, &panel).contains("✧ ◐ Escuchando…"), "{}", all_text(120, 40, &panel));
+    assert!(all_text(120, 40, &panel).contains(" ✦ Escuchando…"), "{}", all_text(120, 40, &panel));
     for (state, words) in [("pensando", "Pensando…"), ("investigando", "Buscando información…"), ("actuando", "Ejecutando la acción…"), ("hablando", "Escribiendo la respuesta…")] {
         tx.send(AetherEvent::State { state }).unwrap();
         panel.poll();
         let all = all_text(120, 60, &panel); // tall enough for the whole card under the large figure
-        assert!(all.contains(&format!("✧ ◐ {words}")) && all.contains("Ctrl+X para cancelar"), "{state}\n{all}");
+        assert!(all.contains(&format!(" ✦ {words}")) && all.contains("Ctrl+X para cancelar"), "{state}\n{all}");
     }
     // The row is the last one above the footer, a blank row under the conversation.
     let (rows, _) = screen(120, 40, &panel);
     let text: Vec<String> = rows.iter().map(|r| text_of(r)).collect();
     let last = text.len() - 2;
     assert!(text[last].contains("Escribiendo la respuesta…"), "{text:#?}");
-    assert!(text[last - 1].trim().is_empty() && text[last - 2].trim().starts_with('╰')
+    assert!(text[last - 1].trim().is_empty() && text[last - 2].trim().starts_with('▀')
         && text[last - 3].contains("¿qué hacen mis agentes?"), "{text:#?}");
-    // The phase is bold in its own colour (cells are one column each here, so a char offset is a column).
+    // The phase is in its own colour (cells are one column each here, so a char offset is a column), with no weight: what
+    // moves on the row is the star.
     let at = text[last].chars().collect::<Vec<_>>().windows(11).position(|w| w.iter().collect::<String>() == "Escribiendo").expect("the phase");
-    assert!(rows[last][at..at + 11].iter().all(|c| c.modifier.contains(Modifier::BOLD) && c.fg == crate::tui::theme::LAVENDER), "{:?}", &rows[last][at..at + 11]);
-    // Its clock is the panel's own: a frame is a tenth of a second (`motion::FRAME`), the spinner turns with it and the
+    assert!(rows[last][at..at + 11].iter().all(|c| !c.modifier.contains(Modifier::BOLD) && c.fg == crate::tui::theme::LAVENDER), "{:?}", &rows[last][at..at + 11]);
+    // Its clock is the panel's own: a frame is a tenth of a second (`motion::FRAME`), the star breathes with it and the
     // seconds follow.
     assert!(text[last].contains("  0 s  ·  Ctrl+X para cancelar"), "{text:#?}");
+    let star = |panel: &Panel| screen(120, 40, panel).0[last].iter().find(|c| c.symbol() == "✦").expect("the star of the live row").fg;
+    let breath: Vec<_> = [0, 4, 8, 12, 16].map(|frame| { panel.set_frame(frame); star(&panel) }).into();
+    assert_eq!((breath[0], breath[1], breath[2]), (crate::tui::theme::LAVENDER, breath[3], crate::tui::theme::CALM), "down and back: {breath:?}");
+    assert!(breath[4] == breath[0] && breath[1] != breath[0] && breath[1] != breath[2], "{breath:?}");
     panel.set_frame(653);
     let later = all_text(120, 40, &panel);
-    assert!(later.contains("✧ ◓ Escribiendo la respuesta…  1 min 05 s"), "{later}");
+    assert!(later.contains(" ✦ Escribiendo la respuesta…  1 min 05 s"), "{later}");
     assert!(all_text(200, 40, &panel).contains("…  1 min 05 s  ·  Ctrl+X para cancelar"), "with room, the hint stays beside the longer clock");
     assert!(!later.contains("escribiendo la respuesta…"), "2026-12-09: the live row says the phase and no pill repeats it\n{later}");
     fake.release.send(Ok(())).unwrap();
@@ -982,7 +987,7 @@ fn without_the_figure_the_phase_is_said_once_by_the_live_row_and_the_header_keep
     let text: Vec<String> = rows.iter().map(|r| text_of(r)).collect();
     let all = text.join("\n");
     assert_eq!(all.to_lowercase().matches("pensando…").count(), 1, "{all}");
-    assert!(all.contains("✧ ◐ Pensando…") && text[0].trim_start().starts_with("✦ Pendientes · 2"), "{all}");
+    assert!(all.contains(" ✦ Pensando…") && text[0].trim_start().starts_with("✦ Pendientes · 2"), "{all}");
     // No room for a conversation, so no live row: the header says it, or nobody would.
     let (rows, _) = rail_rows(60, 1, &panel);
     assert!(text_of(&rows[0]).contains("pensando…"), "{:?}", text_of(&rows[0]));
@@ -1007,10 +1012,11 @@ fn an_open_question_has_a_live_row_that_counts_down_and_its_buttons_stay_where_t
     let all = text.join("\n");
     let live = text.iter().position(|r| r.contains("caduca en")).unwrap_or_else(|| panic!("{all}"));
     assert_eq!(live, 28, "the last row over the footer: {all}");
-    assert!(text[live].starts_with(" ✧ ◆ Esperando tu respuesta  ·  caduca en 42 s  ━━━━━━━━━━"), "{:?}", text[live]);
+    // In the column the conversation is read in (`layout::reading`).
+    assert!(text[live].trim_start().starts_with("◆ Esperando tu respuesta  ·  caduca en 42 s  ━━━━━━━━━━"), "{:?}", text[live]);
     assert!(text[live - 1].trim().is_empty() && text[live - 2].contains("─●─  1  Sí"), "{all}");
     assert_eq!(all.matches("sperando tu respuesta").count(), 1, "said once, with no pill in the header: {all}");
-    assert!(rows[live].iter().all(|c| !c.modifier.contains(Modifier::BOLD) || matches!(c.symbol(), "✧" | " ")), "quiet while there is time");
+    assert!(rows[live].iter().all(|c| !c.modifier.contains(Modifier::BOLD)), "quiet while there is time");
     // The buttons are clicked where the frame drew them, the new row counted.
     crate::tui::interface::set(crate::tui::interface::Interface::Rail);
     let buttons = panel.buttons(inner);
@@ -1092,7 +1098,7 @@ fn what_arrives_settles_in_colour_once_and_then_the_loop_rests() {
     let done: fn(&mut Panel, &Sender<AetherEvent>) = |panel, _| panel.note_done("Claude", "voybus");
     let tint = theme::mix(super::super::NIGHT, theme::GOLD, 0.14);
     for (name, arrive, words, glyph, frames, rest, from) in [
-        ("answer", answer, "Listo, Diego.", "✧", 4, (Some(super::super::LAVENDER), None), (Some(super::super::TEXT), None)),
+        ("answer", answer, "✦ Aether", "✦", 4, (Some(super::super::LAVENDER), None), (Some(super::super::TEXT), None)),
         ("card", card, "Crear repo", "▌", 3, (Some(theme::AMBER), None), (None, None)),
         ("done", done, "Claude terminó su tarea", "▌", 6, (Some(theme::GOLD), Some(tint)), (Some(theme::GOLD), None)),
     ] {
@@ -1134,7 +1140,7 @@ fn nothing_settles_out_of_view_nor_in_a_conversation_that_was_there_already() {
     assert!(panel.moving());
     panel.show_turns(&[turn("user", "antes"), turn("aether", "una respuesta de antes")]);
     assert!(!panel.moving());
-    assert_eq!(colours(&panel, "una respuesta de antes", "✧").0, super::super::LAVENDER);
+    assert_eq!(colours(&panel, "✦ Aether", "✦").0, super::super::LAVENDER);
     // So does deleting it.
     tx.send(say("Otra.")).unwrap();
     tx.send(AetherEvent::Cleared).unwrap();
@@ -1159,14 +1165,11 @@ fn a_message_of_the_users_says_the_time_it_was_sent_at() {
     let all = all_rail(&panel);
     let lines: Vec<_> = all.lines().collect();
     let body_row = |words: &str| lines.iter().position(|row| row.contains(words)).unwrap_or_else(|| panic!("{words}: {all}"));
-    // The time is in the upper edge of the bubble, the row above its words.
-    let edge = |body: usize| lines[body - 1];
-    let with_time = body_row("❯ con hora");
-    assert!(edge(with_time).contains('╭') && edge(with_time).contains(&clock(stored)), "{all}");
-    let without_time = body_row("❯ sin hora");
-    assert!(edge(without_time).contains('╭') && !edge(without_time).contains(':'), "{all}");
-    let recent = body_row("❯ recién enviado");
-    assert!([before, after].iter().any(|ms| edge(recent).contains(&clock(*ms))), "{all}");
+    // The time is at the left of its words, on their own row.
+    assert!(lines[body_row("con hora")].contains(&clock(stored)), "{all}");
+    assert!(!lines[body_row("sin hora")].contains(':'), "{all}");
+    let recent = body_row("recién enviado");
+    assert!([before, after].iter().any(|ms| lines[recent].contains(&clock(*ms))), "{all}");
     assert!(!all.contains("TÚ"), "{all}");
 }
 
@@ -1336,7 +1339,7 @@ fn explicit_cancel_updates_the_live_row_and_a_narrow_panel_keeps_the_phase() {
     assert!(narrow.contains("Buscando información…") && !narrow.contains("Ctrl+X para cancelar"), "{narrow}");
     assert!(panel.escape());
     let all = all_text(120, 60, &panel); // tall enough for the whole card under the large figure
-    assert!(all.contains("✧ ◐ Cancelando…") && !all.contains("Ctrl+X para cancelar") && !all.contains("Buscando"), "{all}");
+    assert!(all.contains(" ✦ Cancelando…") && !all.contains("Ctrl+X para cancelar") && !all.contains("Buscando"), "{all}");
     let _ = fake.release.send(Ok(()));
 }
 
@@ -1582,9 +1585,9 @@ fn the_text_area_has_only_deliberate_sparse_accents_and_explicit_colours() {
 fn messages_sit_at_a_small_left_margin_and_use_the_width() {
     let (rows, inner) = screen(120, 40, &long_chat());
     let text: Vec<String> = rows.iter().map(|row| text_of(row)).collect();
-    let answer_starts: Vec<usize> = text.iter().filter_map(|r| r.find('✧')).collect();
-    let user_ends: Vec<usize> = text.iter().filter(|r| r.contains("❯ mensaje número")).map(|r| r.trim_end().chars().count()).collect();
-    assert!(answer_starts.len() >= 2, "historical answer marks remain at the readable left margin: {answer_starts:?}");
+    let answer_starts: Vec<usize> = text.iter().filter_map(|r| r.find("✦ Aether")).collect();
+    let user_ends: Vec<usize> = text.iter().filter(|r| r.contains("  mensaje número")).map(|r| r.trim_end().chars().count()).collect();
+    assert!(answer_starts.len() >= 2, "every answer is signed at the readable left margin: {answer_starts:?}");
     assert!(answer_starts.iter().all(|s| *s <= 4), "assistant content uses the available width: {answer_starts:?}");
     assert!(!user_ends.is_empty() && user_ends.iter().all(|end| *end + 4 >= usize::from(inner.width)), "the user's messages are right aligned: {user_ends:?} of {}", inner.width);
     let widest = rows.iter().map(|r| text_of(r).trim_end().chars().count()).max().unwrap();
@@ -2433,10 +2436,10 @@ fn grounded_synthesis_fixture_survives_full_and_narrow_terminal_layouts() {
         let terminal = context_drawn(w, h, &panel);
         let text: String = terminal.backend().buffer().content.iter().map(|c| c.symbol()).collect();
         // The calls are one row in words; their names are only where the answer itself cites them.
-        for expected in ["Respuesta", "Resultado", "fuentes consultadas", "▸ 3 pasos · memoria y sesiones"] {
+        for expected in ["✦ Aether", "Resultado", "▸ 3 pasos · memoria y sesiones · "] {
             assert!(text.contains(expected), "{w}x{h} missing {expected}: {text}");
         }
-        assert!(!text.contains("observation_481") && !text.contains("memory_search, memory_observation"), "source details stay in their independently collapsed row: {w}x{h} {text}");
+        assert!(!text.contains("observation_481") && !text.contains("memory_search, memory_observation"), "source details stay in the collapsed line of the turn: {w}x{h} {text}");
         let first = context_drawn(w, h, &panel);
         let second = context_drawn(w, h, &panel);
         assert_eq!(first.backend().buffer(), second.backend().buffer(), "stable redraw");
@@ -2594,7 +2597,7 @@ fn chat_drag_stays_inside_the_transcript_in_both_directions() {
     let (_, last) = find(&baseline, "tercera línea");
     for (from, to, expected) in [
         (first, (119, 29), "primera línea\n   segunda línea\n   tercera línea"),
-        (last, (0, 0), " ✧ primera línea\n   segunda línea\n   tercera línea"),
+        (last, (0, 0), " ✦ Aether\n\n   primera línea\n   segunda línea\n   tercera línea"),
     ] {
         crate::tui::clipboard::set("antes").unwrap();
         let terminal = drag_run(before(), Some((from, to)), seeded());
@@ -2603,7 +2606,7 @@ fn chat_drag_stays_inside_the_transcript_in_both_directions() {
         for y in 0..buf.area.height {
             for x in 0..buf.area.width {
                 if buf[(x, y)].modifier.contains(ratatui::style::Modifier::REVERSED) {
-                    assert!((first.1..=last.1).contains(&y), "selected non-transcript row ({x}, {y})");
+                    assert!((first.1 - 2..=last.1).contains(&y), "selected non-transcript row ({x}, {y})");
                     assert!((first.0 - 3..118).contains(&x), "selected outside transcript column ({x}, {y})");
                 }
             }
@@ -4490,4 +4493,119 @@ fn pre_ask_answer_remains_visible_above_confirmation_card_in_tui() {
     let answer_pos = rendered.find(answer).unwrap_or_else(|| panic!("answer missing from rendered chat: {rendered}"));
     let confirm_pos = rendered.find("crear el agente").unwrap_or_else(|| panic!("confirm card missing: {rendered}"));
     assert!(answer_pos < confirm_pos, "answer must render above confirmation card: {rendered}");
+}
+
+// ---- Choosing a message to act on (`pick`) ----------------------------------------------------------------------------
+
+/// A question, an answer that cites, one with code and the answer of another turn.
+fn choosable() -> Panel {
+    let sourced = "Va bien.\n\n### Fuentes consultadas (este turno)\n- Git (disponible): estado";
+    fixture(vec![turn("user", "¿cómo va?"), turn("aether", sourced), turn("user", "dame la función"), turn("aether", "Toma:\n```rust\nfn f() {}\n```")], false).2
+}
+
+#[test]
+fn a_click_chooses_the_message_under_it_and_offers_only_what_it_can_do() {
+    use crate::tui::answer_actions::Choice;
+    let mut panel = choosable();
+    panel.set_view(80, 40);
+    let row = |panel: &Panel, words: &str| panel.rendered_rows().iter().position(|l| l.to_string().contains(words)).unwrap_or_else(|| panic!("{words}"));
+    for (words, offers) in [
+        ("dame la función", vec![Choice::Copy, Choice::Edit]),
+        ("Va bien.", vec![Choice::Copy, Choice::Quote, Choice::Regenerate, Choice::Details]),
+        ("fn f() {}", vec![Choice::Copy, Choice::Quote, Choice::Regenerate, Choice::Code]),
+    ] {
+        let at = row(&panel, words);
+        assert!(panel.pick(at), "{words}");
+        assert_eq!(panel.picked().expect("chosen").offers(), offers, "{words}");
+        assert!(panel.picked_rows().unwrap().0.contains(&at), "{words}");
+    }
+    // The same click lets go of it, and one on no message too.
+    let at = row(&panel, "fn f() {}");
+    assert!(panel.pick(at) && panel.picked().is_none());
+    assert!(panel.pick(at));
+    let signature = row(&panel, "✦ Aether");
+    assert!(panel.pick(signature) && panel.picked().is_none(), "the signature is of the turn, not of the message");
+    assert!(!panel.pick(signature));
+    // Its details are the line of its turn, kept where it was read.
+    let at = row(&panel, "Va bien.");
+    panel.pick(at);
+    panel.toggle_picked();
+    assert!(panel.rendered_rows().iter().any(|l| l.to_string().contains("Git (disponible): estado")));
+    panel.toggle_picked();
+    assert!(!panel.rendered_rows().iter().any(|l| l.to_string().contains("Git (disponible): estado")));
+    // What is said next leaves it chosen; another conversation does not.
+    panel.log.push(Entry::User("otra".into()));
+    panel.rendered.take();
+    assert_eq!(panel.picked().unwrap().text.split('\n').next(), Some("Va bien."));
+    panel.log.clear();
+    assert!(panel.picked().is_none());
+}
+
+#[test]
+fn alt_m_walks_the_messages_from_the_newest_in_view_back_and_brings_each_into_view() {
+    let mut panel = choosable();
+    panel.set_view(80, 8);
+    let mut said = Vec::new();
+    for _ in 0..5 {
+        assert!(panel.pick_previous());
+        let rows = panel.picked_rows().unwrap().0;
+        let top = panel.transcript_top();
+        assert!((top..top + 8).contains(&rows.start), "its first row is in view: {rows:?} from {top}");
+        said.push(panel.picked().unwrap().text.split('\n').next().unwrap().to_owned());
+    }
+    assert_eq!(said, ["Toma:", "dame la función", "Va bien.", "¿cómo va?", "¿cómo va?"], "at the oldest it stays");
+    assert!(!fixture(vec![], false).2.pick_previous(), "nothing to choose");
+}
+
+#[test]
+fn a_chosen_message_shows_its_rail_and_its_actions_in_the_loop_and_its_keys_act_on_it() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    let click = |(column, row)| [MouseEventKind::Down(MouseButton::Left), MouseEventKind::Up(MouseButton::Left)].map(|kind| Event::Mouse(MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE }));
+    let alt = |c| Event::Key(KeyEvent::new_with_kind(KeyCode::Char(c), KeyModifiers::ALT, KeyEventKind::Press));
+    let run = |script: &VecDeque<Event>| selection_script(script.clone(), choosable(), 120, 40);
+    let shows = |terminal: &Terminal<TestBackend>, words: &str| terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect::<String>().contains(words);
+    let mut script = VecDeque::from([press(KeyCode::Char('i'))]);
+    let plain = run(&script);
+    assert!(!shows(&plain, "⧉ Copiar"));
+    let (answer, _) = find(&plain, "Va bien.");
+    script.extend(click(answer));
+    let chosen = run(&script);
+    find(&chosen, " ⧉ Copiar  ❝ Citar  ↻ Regenerar");
+    let rail = chosen.backend().buffer().content().iter().filter(|c| c.symbol() == "▎" && c.fg == super::super::LAVENDER).count();
+    assert_eq!(rail, 1, "one row of answer, one cell of rail");
+    assert_eq!(reversed(&chosen), 0, "nothing is selected");
+    // Its keys act on the whole message.
+    let mut quoted = script.clone();
+    quoted.push_back(alt('c'));
+    let quoted = run(&quoted);
+    assert!(shows(&quoted, "«Va bien.") && !shows(&quoted, "⧉ Copiar"), "the composer takes over");
+    crate::tui::clipboard::set("antes").unwrap();
+    let mut copied = script.clone();
+    copied.push_back(alt('y'));
+    run(&copied);
+    assert!(crate::tui::clipboard::get().unwrap().unwrap().starts_with("Va bien.\n"), "the message, not its rows");
+    // So does a click on one of them.
+    let mut clicked = script.clone();
+    clicked.extend(click(find(&chosen, "▸ Detalles").0));
+    assert!(shows(&run(&clicked), "Git (disponible): estado"));
+    // Esc lets go of it and does nothing else; typing does too, and types.
+    let mut left = script.clone();
+    left.push_back(press(KeyCode::Esc));
+    let left = run(&left);
+    assert!(!shows(&left, "⧉ Copiar") && shows(&left, " INPUT "), "the input keeps the keys");
+    let mut typing = script.clone();
+    typing.extend(typed("hola"));
+    let typing = run(&typing);
+    assert!(!shows(&typing, "⧉ Copiar") && shows(&typing, "❯ hola"));
+    // A message of the user's goes back to the input, and never over a draft.
+    let mut edited = VecDeque::from([press(KeyCode::Char('i'))]);
+    edited.extend(click(find(&plain, "dame la función").0));
+    edited.push_back(alt('e'));
+    assert!(shows(&run(&edited), "❯ dame la función"));
+    let mut kept = VecDeque::from([press(KeyCode::Char('i'))]);
+    kept.extend(typed("borrador"));
+    kept.extend(click(find(&plain, "dame la función").0));
+    kept.push_back(alt('e'));
+    let kept = run(&kept);
+    assert!(shows(&kept, "❯ borrador") && shows(&kept, "Vacía el borrador"));
 }

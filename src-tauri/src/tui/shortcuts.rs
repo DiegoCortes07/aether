@@ -96,18 +96,21 @@ pub(crate) const SHORTCUTS: &[Shortcut] = &[
     row("Ctrl+C", RADAR_Y_ENTRADA, "borrar la entrada; vacía, cancelar el turno de AETHER; si no, dos veces para salir"),
     row("Ctrl+D", RADAR_Y_ENTRADA, "con la entrada vacía, dos veces para salir"),
     row("Ctrl+F", RADAR_Y_ENTRADA, "buscar en la conversación, también en detalles plegados"),
-    row("Alt+S / Alt+O", ENTRADA, "recorrer títulos / abrir o cerrar la sección marcada (también con clic)"),
-    row("Alt+C", ENTRADA, "citar la selección de una respuesta; sin selección, quitar la cita"),
+    row("Alt+S / Alt+O", ENTRADA, "recorrer títulos / abrir o cerrar la sección marcada (también con clic) o los detalles de la respuesta elegida"),
+    row("Alt+M", ENTRADA, "elegir un mensaje, y cada vez el anterior (también con un clic en él); Esc lo suelta"),
+    row("Alt+C", ENTRADA, "citar lo seleccionado de una respuesta, o la respuesta elegida; sin ninguna, quitar la cita"),
+    row("Alt+E", ENTRADA, "con un mensaje tuyo elegido y la entrada vacía, traerlo para editarlo y reenviarlo"),
     row("Ctrl+O", ENTRADA, "desplegar o plegar la actividad en foco del chat: cada llamada, sobre qué actuó y cuánto tardó"),
     row("Alt+U", ENTRADA, "desplegar o plegar un mensaje largo tuyo; también puedes pulsar Mostrar más"),
     row("Alt+G", ENTRADA, "saltar al original de la cita en curso o de la última cita enviada"),
-    row("Alt+Y", ENTRADA, "con una selección en una respuesta, copiar la respuesta completa"),
+    row("Alt+Y", ENTRADA, "copiar entera la respuesta de la selección, o el mensaje elegido; con Mayús, el último código de la respuesta elegida"),
     row("Alt+1…5", RADAR_Y_ENTRADA, "Riel: Conversación, Concentración, Supervisión, Lectura o Desarrollo"),
+    row("F7", RADAR_Y_ENTRADA, "Riel: Concentración, solo la conversación centrada; otra vez (o Alt+2), vuelve a las columnas que tenías"),
     row("Alt+[ / Alt+]", RADAR_Y_ENTRADA, "Riel: plegar o restaurar izquierda / derecha; arrastra los separadores para ajustar"),
     row("F4", ENTRADA, "alternar Órbita: general, agente y memoria"),
     row("F6", ENTRADA, "leer código; Tab cambia de bloque, F2 numera, z pliega, F11 amplía, Ctrl+C copia y Esc cierra"),
     row("←", ENTRADA, "con entrada vacía, abrir, recorrer o cerrar la actividad de integración"),
-    row("Alt+R", ENTRADA, "con selección, regenerar solo el texto sin herramientas; sin selección, preparar la respuesta de integración en la entrada vacía, sin enviarla"),
+    row("Alt+R", ENTRADA, "con selección o una respuesta elegida, regenerar solo el texto sin herramientas; sin selección, preparar la respuesta de integración en la entrada vacía, sin enviarla"),
     row("clic", RADAR_Y_ENTRADA, "sobre un botón del selector abierto en el chat: elegirlo, como su número (también con una terminal abierta)"),
     row("Enter", ENTRADA, "enviar el mensaje o el comando; con AETHER ocupado, el mensaje queda en cola"),
     row("Esc", ENTRADA, "volver al radar (el borrador se guarda)"),
@@ -267,6 +270,8 @@ pub(crate) const BAR_ENTRADA: &[Hint] = &[
     hint(ENTRADA, "Esc", "Esc", "radar"),
     hint(GLOBAL, "F1", "F1", "ayuda"),
 ];
+/// Typing to AETHER in concentration: only the way back to the other columns.
+pub(crate) const BAR_CONCENTRACION: &[Hint] = &[hint(RADAR_Y_ENTRADA, "F7", "F7", "columnas")];
 /// A command with the preview of its suggestions.
 pub(crate) const BAR_COMANDO: &[Hint] = &[
     hint(COMANDO, "↑ / ↓", "↑ ↓", "elegir"),
@@ -315,4 +320,4 @@ pub(crate) const BAR_TERMINAL: &[Hint] = &[
 
 /// Every bar, for the tests that pin them to the table.
 #[cfg(test)]
-pub(crate) const BARS: &[&[Hint]] = &[BAR_RADAR, BAR_RIEL, BAR_FILTRADO, BAR_FILTRO, BAR_VENTANA, BAR_ENTRADA, BAR_COMANDO, BAR_MENCION, BAR_BUSQUEDA, BAR_BUSCAR_CHAT, BAR_SELECTOR, BAR_MODELOS, BAR_AYUDA, BAR_TERMINAL];
+pub(crate) const BARS: &[&[Hint]] = &[BAR_RADAR, BAR_RIEL, BAR_FILTRADO, BAR_FILTRO, BAR_VENTANA, BAR_ENTRADA, BAR_CONCENTRACION, BAR_COMANDO, BAR_MENCION, BAR_BUSQUEDA, BAR_BUSCAR_CHAT, BAR_SELECTOR, BAR_MODELOS, BAR_AYUDA, BAR_TERMINAL];

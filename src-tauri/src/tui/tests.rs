@@ -3457,8 +3457,8 @@ fn slash_popup_shares_the_composers_left_edge_and_ends_above_it() {
     for (mode, w, h, x, composer_y) in [
         (Classic, 120, 30, BAR_X, 29),
         (Classic, 80, 24, 0, 23),
-        (Rail, 120, 30, 28, 25),
-        (Rail, 140, 30, 28, 25),
+        (Rail, 120, 30, 32, 25),
+        (Rail, 140, 30, 30, 25),
     ] {
         interface::set(mode);
         let terminal = drawn(w, h, &state);
@@ -7297,9 +7297,58 @@ fn over_the_chat_the_rail_says_the_mode_in_force_and_nothing_of_the_observer_or_
         interface::set(interface::Interface::Classic);
         screen(&terminal).lines().nth(1).unwrap().chars().skip(27).take(83).collect::<String>()
     };
-    assert_eq!(draw(&panel).trim(), "✦ Aether", "the brand alone when no engine is configured");
+    assert_eq!(draw(&panel).trim(), "", "nothing to say when no engine is configured: each answer is signed, the row is not");
     panel.run_command_scoped("plan on", None);
-    assert_eq!(draw(&panel).split_whitespace().collect::<Vec<_>>(), ["✦", "Aether", "PLAN"]);
+    assert_eq!(draw(&panel).split_whitespace().collect::<Vec<_>>(), ["PLAN"]);
+}
+
+/// Plain typing has no badge in «Riel · Órbita»: the prompt starts the row. One is drawn when the keys do something else.
+#[test]
+fn the_rail_composer_has_no_badge_while_typing_and_says_any_other_mode() {
+    let mut state = State::default();
+    state.focus = Focus::Input;
+    let shown = |state: &State| { interface::set(interface::Interface::Rail); let text = screen(&drawn(140, 44, state)); interface::set(interface::Interface::Classic); text };
+    let typing = shown(&state);
+    let row = typing.lines().find(|row| row.contains("escribe a AETHER")).unwrap_or_else(|| panic!("{typing}"));
+    assert!(!typing.contains("INPUT") && row.contains("│ ❯ escribe a AETHER"), "{row:?}");
+    state.focus = Focus::Navigation;
+    assert!(shown(&state).contains(" NORMAL "), "with the keys elsewhere the composer says so");
+}
+
+/// Concentration (F7, `layout::columns::focused`) is the conversation and its composer, centred: no rail, no quotas, no
+/// line and no name over them, and one hint, the way out. A mode in force is still said over the chat.
+#[test]
+fn concentration_draws_the_conversation_and_its_composer_and_nothing_else() {
+    struct Plain;
+    impl chat::Engine for Plain {
+        fn say(&self, _: &str, _: Option<&str>) -> Result<(), String> { unreachable!() }
+        fn cancel(&self) {}
+    }
+    let (_tx, rx) = std::sync::mpsc::channel();
+    let mut panel = Panel::new(std::sync::Arc::new(Plain), rx).with_memory_state("offline");
+    interface::set(interface::Interface::Rail);
+    let _ = layout::columns::select(layout::columns::Preset::Focus);
+    let mut draw = |focus: Focus, plan: bool| {
+        panel.run_command_scoped(if plan { "plan on" } else { "plan off" }, None);
+        let mut state = State::default();
+        state.focus = focus;
+        let mut terminal = Terminal::new(TestBackend::new(156, 41)).unwrap();
+        terminal.draw(|f| render_board_chat(f, &state, None, None, &Picker::default(), Some(&panel))).unwrap();
+        screen(&terminal)
+    };
+    let (typing, plan, navigating) = (draw(Focus::Input, false), draw(Focus::Input, true), draw(Focus::Navigation, false));
+    let _ = layout::columns::select(layout::columns::Preset::Conversation);
+    interface::set(interface::Interface::Classic);
+    for hidden in ["AGENTES", "CUOTAS", "✦ Aether", "Enter envía"] {
+        assert!(!typing.contains(hidden), "{hidden} is hidden: {typing}");
+    }
+    assert!(!typing.lines().take(30).any(|row| row.contains('│') || row.contains('─')), "no line but the composer's: {typing}");
+    assert!(typing.contains("F7 columnas"), "{typing}");
+    let top = typing.lines().find(|row| row.contains('╭')).unwrap();
+    let (left, right) = (top.chars().take_while(|c| *c != '╭').count(), top.chars().skip_while(|c| *c != '╮').skip(1).count());
+    assert!(left.abs_diff(right) <= 1 && left > 20, "the composer is centred: {left} and {right} columns beside it");
+    assert!(plan.lines().next().unwrap().contains("PLAN"), "what AETHER may do is never hidden: {plan}");
+    assert!(navigating.contains("i escribir"), "with the keys out of the composer, their hints are there: {navigating}");
 }
 
 /// «Riel · Órbita» marks its three zones with a constellation, not with boxes: under the row over the chat a rule joins

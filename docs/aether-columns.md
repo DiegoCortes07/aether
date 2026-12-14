@@ -7,7 +7,7 @@ Riel keeps the conversation central and can save a named three-column preset or 
 | Control | Result |
 | --- | --- |
 | Alt+1 | Conversación · 18/64/18 |
-| Alt+2 | Concentración · 0/100/0 |
+| Alt+2 or F7 | Concentración · 0/100/0: only the conversation and its composer, centred. Again: the columns you had |
 | Alt+3 | Supervisión · 28/44/28 |
 | Alt+4 | Lectura · 0/75/25 |
 | Alt+5 | Desarrollo · 20/55/25 |

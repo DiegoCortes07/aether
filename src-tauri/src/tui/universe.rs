@@ -255,7 +255,8 @@ pub(super) struct Parts {
     pub(super) figure: Option<Rect>,
     /// Name and state, beside the figure.
     pub(super) head: Rect,
-    /// The conversation, below the header and the figure.
+    /// The conversation, below the header and the figure: the column it is read in (`layout::reading`), not every
+    /// column of the panel.
     pub(super) body: Rect,
 }
 
@@ -277,9 +278,9 @@ pub(super) fn layout(area: Rect) -> Parts {
         return Parts {
             figure: Some(figure),
             head: Rect::new(area.x, area.y, figure.x - area.x, rows),
-            body: Rect::new(area.x, area.y + rows, area.width, area.height - rows),
+            body: super::layout::reading(Rect::new(area.x, area.y + rows, area.width, area.height - rows)),
         };
     }
-    let head = Rect::new(area.x, area.y, area.width, area.height.min(1));
-    Parts { figure: None, head, body: Rect::new(area.x, area.y + head.height, area.width, area.height - head.height) }
+    let head = super::layout::reading(Rect::new(area.x, area.y, area.width, area.height.min(1)));
+    Parts { figure: None, head, body: super::layout::reading(Rect::new(area.x, area.y + head.height, area.width, area.height - head.height)) }
 }

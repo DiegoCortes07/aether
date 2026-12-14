@@ -192,22 +192,67 @@ pub(crate) fn load_saved() {
     replace(saved);
 }
 
-/// Selects one of the named presets and persists it.
+/// Selects one of the named presets and persists it. Concentration keeps what it hid, so leaving it brings that back.
 pub(crate) fn select(preset: Preset) -> io::Result<()> {
-    let value = Preference::preset(preset);
+    let value = if preset == Preset::Focus { concentrated(current()) } else { Preference::preset(preset) };
     replace(value);
     super::super::settings::save_columns(&value.to_value())
 }
 
-/// Keyboard shortcuts: Alt+1…5 select presets; Alt+[ and Alt+] toggle the side columns.
+/// Whether only the conversation is on screen: the concentration preset, not a pair of columns folded by hand, which
+/// keeps the row over the chat and the key hints.
+pub(crate) fn focused() -> bool {
+    current().preset == Preset::Focus
+}
+
+/// Enters concentration, or leaves it for the columns that were there. Saved like any other choice of columns.
+pub(crate) fn toggle_focus() -> io::Result<()> {
+    let now = current();
+    let value = if now.preset == Preset::Focus { restored(now) } else { concentrated(now) };
+    replace(value);
+    super::super::settings::save_columns(&value.to_value())
+}
+
+/// Concentration over `from`, whose columns it remembers; over itself it changes nothing.
+fn concentrated(from: Preference) -> Preference {
+    if from.preset == Preset::Focus {
+        return from;
+    }
+    Preference { restore_left: from.left, restore_right: from.right, ..Preference::preset(Preset::Focus) }
+}
+
+/// The columns concentration was entered from, under the name they have; the conversation's own when it hid none.
+fn restored(focus: Preference) -> Preference {
+    let sides = (focus.restore_left, focus.restore_right);
+    if sides == (0, 0) {
+        return DEFAULT;
+    }
+    Preset::ALL.into_iter().map(Preference::preset).find(|known| (known.left, known.right) == sides)
+        .unwrap_or(Preference { preset: Preset::Custom, left: sides.0, right: sides.1, restore_left: sides.0.max(18), restore_right: sides.1.max(18) })
+}
+
+/// Whether `handle_key` has something to do with `key`: what the loop asks before it takes the key from the chat.
+pub(crate) fn is_key(key: KeyEvent) -> bool {
+    match key.code {
+        KeyCode::F(7) => key.modifiers.is_empty(),
+        KeyCode::Char('1'..='5' | '[' | ']') => key.modifiers == KeyModifiers::ALT,
+        _ => false,
+    }
+}
+
+/// Keyboard shortcuts: Alt+1…5 select presets; Alt+[ and Alt+] toggle the side columns. Alt+2 and F7 enter and leave
+/// concentration with the same key (F7 for a terminal that keeps Alt and the digits for itself).
 /// Returns None for an unrelated key, or the persistence result for a handled key.
 pub(crate) fn handle_key(key: KeyEvent) -> Option<io::Result<()>> {
+    if key.code == KeyCode::F(7) && key.modifiers.is_empty() {
+        return Some(toggle_focus());
+    }
     if !key.modifiers.contains(KeyModifiers::ALT) {
         return None;
     }
     let preset = match key.code {
         KeyCode::Char('1') => Some(Preset::Conversation),
-        KeyCode::Char('2') => Some(Preset::Focus),
+        KeyCode::Char('2') => return Some(toggle_focus()),
         KeyCode::Char('3') => Some(Preset::Supervision),
         KeyCode::Char('4') => Some(Preset::Reading),
         KeyCode::Char('5') => Some(Preset::Development),
@@ -236,12 +281,13 @@ fn toggled(mut value: Preference, side: Side) -> Preference {
             value.restore_left = value.left;
             value.left = 0;
         }
-        Side::Left => value.left = value.restore_left,
+        // Concentration entered from a hidden column remembers none to give back: its usual share, then.
+        Side::Left => value.left = if value.restore_left == 0 { DEFAULT.left } else { value.restore_left },
         Side::Right if value.right > 0 => {
             value.restore_right = value.right;
             value.right = 0;
         }
-        Side::Right => value.right = value.restore_right,
+        Side::Right => value.right = if value.restore_right == 0 { DEFAULT.right } else { value.restore_right },
     }
     value.preset = Preset::Custom;
     normalize(value, side)

@@ -458,8 +458,10 @@ impl Aether {
                 let title = clean(&proposal.title, 120);
                 let what = launch_summary(&proposal, &target_label, then.as_ref(), (*no_task).then_some(NO_TASK), recommended);
                 // As in `act_noted`: a yes here also saves a folder outside the roots (`actions::folders`).
-                let what = if self.assistant.folder_to_remember(&token).is_some() { format!("{what}, y recordar esta carpeta para no volver a preguntar") } else { what };
+                let remembers = self.assistant.folder_to_remember(&token).is_some();
+                let what = if remembers { format!("{what}, y recordar esta carpeta para no volver a preguntar") } else { what };
                 let parts = action_parts(&proposal, &target_label, then.as_ref(), (*no_task).then_some(NO_TASK), &[], recommended);
+                let parts = consequences::add(parts, &what, consequences::of_action(&proposal, remembers), None);
                 (Pending::Action { token, proposal, danger: danger.clone(), expires_at, then: then.take() }, title, what, parts, expires_at)
             }
             Request::Mission(_) | Request::Delegation(_) => {
@@ -479,7 +481,7 @@ impl Aether {
                 let what = format!("{}{}", op_summary(&op), op_details(&op));
                 let expires_at = crate::collector::now_ms() + QUESTION_MS;
                 let title = op.kind().into();
-                let parts = op_parts(&op);
+                let parts = consequences::add(op_parts(&op), &what, consequences::of_op(&op), None);
                 (Pending::Op { op, danger: danger.clone(), expires_at, transport: crate::persistence::current_transport() }, title, what, parts, expires_at)
             }
         };

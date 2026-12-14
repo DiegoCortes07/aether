@@ -35,7 +35,7 @@ const PLANET_AT: (usize, usize) = (1, 6);
 /// The orbit's line: barely lighter than the night.
 pub(in crate::tui) const TRACK: Color = Color::Rgb(27, 29, 64);
 /// The stretch of the orbit a live run has done: cyan, half into the night.
-pub(in crate::tui) const ARC: Color = Color::Rgb(49, 113, 121);
+pub(in crate::tui) const ARC: Color = Color::Rgb(49, 113, 120);
 /// Animation frames (`motion::FRAME`, 100 ms) a working moon stays on one pixel of the orbit: 0.7 s, so it goes round
 /// in about three quarters of a minute.
 pub(in crate::tui) const FRAMES_PER_STEP: u64 = 7;
