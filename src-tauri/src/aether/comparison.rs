@@ -78,9 +78,10 @@ impl Aether {
         danger.extend(left.danger);
         danger.extend(right.danger);
         let mut handoff = |mission: tools::MissionRequest| {
-            // Where each candidate works is AETHER's to say, as for any mission. Neither is told of the other: the
-            // two proposals are meant to be independent.
-            let brief = self.ground_brief(HandoffBrief {
+            // Where the work starts from is AETHER's to say, as for any mission, in the same words for both: each
+            // candidate's own branch and folder stay out, so the two receive the same assignment. Neither is told of
+            // the other: the two proposals are meant to be independent.
+            let brief = Self::ground_shared_brief(HandoffBrief {
                 objective: task.to_owned(), acceptance: criteria.to_owned(),
                 // The capture AETHER needs is a condition of the mission, not a format: the handoff's frame puts those in `constraints`.
                 constraints: if preview::visual(task) { preview::INSTRUCTION.into() } else { String::new() },

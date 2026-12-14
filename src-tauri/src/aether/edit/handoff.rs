@@ -84,6 +84,9 @@ pub(crate) struct RelatedClaim {
 pub(crate) enum ProjectFacts {
     /// A mission in a worktree and a branch of its own: `base` is the first characters of the commit it starts from.
     Worktree { name: String, repo: String, branch: String, source_branch: Option<String>, base: String, worktree: String },
+    /// What the candidates of one comparison have in common: the repository and where each one's branch starts from.
+    /// Their branches and folders are left out, so both receive the same assignment.
+    Shared { name: String, repo: String, source_branch: Option<String>, base: String },
     /// A mission that works directly on a folder with no Git.
     Folder { name: String, path: String },
 }
@@ -289,14 +292,15 @@ fn section(markdown: &mut String, name: &str, text: &str, limit: usize) {
 fn project_lines(facts: &ProjectFacts) -> String {
     // One line each and redacted; the bound of the whole section is what cuts them.
     let one = |text: &str| clean(text, usize::MAX);
+    // Where a branch starts from: its source branch when the plan knows it, and the commit either way.
+    let from = |source_branch: &Option<String>, base: &str| match source_branch.as_deref().map(|source| one(source)).filter(|source| !source.is_empty()) {
+        Some(source) => format!("parte de `{source}` en el commit `{}`", one(base)),
+        None => format!("parte del commit `{}`", one(base)),
+    };
     let lines = match facts {
-        ProjectFacts::Worktree { name, repo, branch, source_branch, base, worktree } => {
-            let from = match source_branch.as_deref().map(|source| one(source)).filter(|source| !source.is_empty()) {
-                Some(source) => format!("parte de `{source}` en el commit `{}`", one(base)),
-                None => format!("parte del commit `{}`", one(base)),
-            };
-            format!("- Repositorio: {} (`{}`).\n- Tu rama `{}` {from}; trabajas en `{}`.", one(name), one(repo), one(branch), one(worktree))
-        }
+        ProjectFacts::Worktree { name, repo, branch, source_branch, base, worktree } => format!(
+            "- Repositorio: {} (`{}`).\n- Tu rama `{}` {}; trabajas en `{}`.", one(name), one(repo), one(branch), from(source_branch, base), one(worktree)),
+        ProjectFacts::Shared { name, repo, source_branch, base } => format!("- Repositorio: {} (`{}`).\n- Tu rama {}.", one(name), one(repo), from(source_branch, base)),
         ProjectFacts::Folder { name, path } => format!("- Carpeta de trabajo: {} (`{}`), sin Git.", one(name), one(path)),
     };
     clipped(&lines, MAX_PROJECT)

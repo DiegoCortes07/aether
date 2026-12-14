@@ -56,6 +56,17 @@ impl Aether {
         brief
     }
 
+    /// The same for the candidates of one comparison, in the same words for both: the repository and where each one's
+    /// branch starts from, and nothing that tells them apart (their branches and folders), so both receive the same
+    /// assignment. No claim is read: neither candidate is told of the other.
+    pub(in crate::aether) fn ground_shared_brief(mut brief: HandoffBrief, plan: &worktree::Plan) -> HandoffBrief {
+        brief.project = Some(match project_facts(plan) {
+            ProjectFacts::Worktree { name, repo, source_branch, base, .. } => ProjectFacts::Shared { name, repo, source_branch, base },
+            facts => facts,
+        });
+        brief
+    }
+
     /// The agent a claim names, as AETHER's records know it: a mission of this run, else a recorded mission whose
     /// folder still exists, else a terminal of the host or a session AETHER has observed.
     fn known_agent(&self, said: &str, terminals: &mut Option<Vec<SessionInfo>>) -> Result<Known, &'static str> {

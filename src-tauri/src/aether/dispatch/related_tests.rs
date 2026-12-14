@@ -56,6 +56,23 @@ fn grounding_says_where_the_mission_works_from_its_own_plan() {
     assert_eq!(brief.project, Some(ProjectFacts::Folder { name: "notas".into(), path: text(&folder) }));
 }
 
+// The two candidates of a comparison receive the same assignment: what is said of the project is what they share,
+// never the branch or the folder of one of them.
+#[test]
+fn the_candidates_of_a_comparison_are_grounded_in_what_they_share() {
+    let text = |path: &Path| path.to_string_lossy().into_owned();
+    let repo = Path::new("work").join("Aether");
+    let shared = |slug: &str| {
+        let plan = Plan { repo: repo.clone(), path: Path::new("work").join("Aether-worktrees").join(slug), branch: format!("aether/{slug}-1a2b3c"), slug: slug.into(),
+            commit_base: "55f6310a1b2c3d4e5f60718293a4b5c6d7e8f901".into(), source_branch: Some("main".into()) };
+        Aether::ground_shared_brief(HandoffBrief { objective: "Corrige el menú".into(), ..Default::default() }, &plan)
+    };
+    let (a, b) = (shared("menu-a"), shared("menu-b"));
+    assert_eq!(a.project, Some(ProjectFacts::Shared { name: "Aether".into(), repo: text(&repo), source_branch: Some("main".into()), base: "55f6310".into() }));
+    assert_eq!(a.project, b.project);
+    assert!(a.agents.is_empty() && a.unresolved.is_empty());
+}
+
 #[test]
 fn a_claim_about_a_mission_of_this_run_is_grounded_in_what_aether_recorded_of_it() {
     let r = rig();

@@ -37,10 +37,11 @@ opposite: one line under `objective` and five empty headings.
 A section with nothing to say is left out: there are no empty headings. The order above is the order in the file.
 
 Three flows write these files. A delegation from the chat, or from the edit autonomy, is the case above. A comparison
-(`/compare`) writes one file for each of its two candidates, with `project` and no `related_agents`: the two proposals
-are meant to be independent, so neither is told of the other. The agent that resolves merge conflicts gets a brief
-AETHER writes itself; its steps open with the «ideas» line like any plan nobody asked for, and its `constraints` and
-`acceptance` are what bind.
+(`/compare`) writes the same file for its two candidates. Its `project` says only what they share, the repository and
+where each one's branch starts from («- Tu rama parte de `main` en el commit `…`.»), never one candidate's branch or
+folder, and it has no `related_agents`: the two proposals are meant to be independent, so neither is told of the
+other. The agent that resolves merge conflicts gets a brief AETHER writes itself; its steps open with the «ideas» line
+like any plan nobody asked for, and its `constraints` and `acceptance` are what bind.
 
 ## What binds the agent
 

@@ -345,7 +345,8 @@ fn explicit_steps_are_numbered_markers_step_phrases_or_ordered_follow_ups() {
     }
 }
 
-// S2: where the mission works is said in AETHER's fixed lines: a branch of its own, a detached base, or a bare folder.
+// S2: where the mission works is said in AETHER's fixed lines: a branch of its own, a detached base, a bare folder, or
+// what the two candidates of a comparison share.
 #[test]
 fn project_facts_are_said_in_aethers_fixed_lines() {
     let section = |project: ProjectFacts| {
@@ -357,6 +358,10 @@ fn project_facts_are_said_in_aethers_fixed_lines() {
     assert_eq!(section(ProjectFacts::Worktree { name, repo, branch, source_branch: None, base, worktree }),
         "- Repositorio: Aether (`C:\\Work\\Aether`).\n- Tu rama `aether/notas-1a2b3c` parte del commit `55f6310`; trabajas en `C:\\Work\\Aether-worktrees\\notas`.");
     assert_eq!(section(ProjectFacts::Folder { name: "notas".into(), path: r"C:\Work\notas".into() }), "- Carpeta de trabajo: notas (`C:\\Work\\notas`), sin Git.");
+    // The candidates of one comparison read the same lines: no branch and no folder of their own.
+    let shared = |source_branch: Option<&str>| ProjectFacts::Shared { name: "Aether".into(), repo: r"C:\Work\Aether".into(), source_branch: source_branch.map(str::to_owned), base: "55f6310".into() };
+    assert_eq!(section(shared(Some("main"))), "- Repositorio: Aether (`C:\\Work\\Aether`).\n- Tu rama parte de `main` en el commit `55f6310`.");
+    assert_eq!(section(shared(None)), "- Repositorio: Aether (`C:\\Work\\Aether`).\n- Tu rama parte del commit `55f6310`.");
 }
 
 /// A handoff with a plan and with what AETHER knows of where it works and of one other agent.
