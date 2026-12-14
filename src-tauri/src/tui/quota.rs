@@ -499,6 +499,8 @@ pub(super) enum Reset {
     Words,
     /// `↻ 14:05` or `↻ 23/01 14:05`; a date and its clock are always kept together.
     Short,
+    /// `↻ 14:05` or `↻ 23/01`: a reset on another day says only which day, in the cells a clock takes.
+    Day,
     Hidden,
 }
 
@@ -585,6 +587,7 @@ impl Battery {
             Reset::Words if clock.later_day => Some(format!("reinicia el {time}")),
             Reset::Words => Some(format!("reinicia a las {time}")),
             Reset::Short => Some(format!("↻ {time}")),
+            Reset::Day => Some(format!("↻ {}", if clock.later_day { time.split(' ').next().unwrap_or(time.as_str()) } else { time.as_str() })),
             Reset::Hidden => None,
         }
     }
@@ -1125,20 +1128,30 @@ impl Battery {
         }
     }
 
-    /// One row of the rail's right column: the label in `label` cells, a hairline bar of what is left (`━` in its
+    /// One row of the rail's right column: the label in `label_cells` cells, a hairline bar of what is left (`━` in its
     /// colour over a faint `─`; anything left shows at least one cell) and the percent; «sin lectura» without a number.
-    fn rail_row(&self, width: usize, label_cells: usize) -> Line<'static> {
-        let label = Span::styled(pad(&clip(&self.label, label_cells), label_cells + 1), Style::new().fg(theme::MUTED));
+    ///
+    /// With `clock` the row is laid out in the columns every window row of the panel shares (`Quota::rail_clock`): a
+    /// cell of air after the label, the percent in five cells and the reset, written in the form the panel chose, in
+    /// a column that many cells wide, kept clear on a row that has none, so the bars end and the numbers start at the
+    /// same cell on every row. Without it (a column too narrow for that) each row is laid out alone and gives its bar
+    /// every cell it can.
+    fn rail_row(&self, width: usize, label_cells: usize, clock: Option<(usize, Reset)>) -> Line<'static> {
+        let muted = Style::new().fg(theme::MUTED);
+        let spaced = Span::styled(pad(&clip(&self.label, label_cells), label_cells + 1), muted);
         let Some(left) = self.left() else {
-            return spread(vec![label], vec![Span::styled(SIN_LECTURA, Style::new().fg(theme::MUTED))], width);
+            return spread(vec![spaced], vec![Span::styled(SIN_LECTURA, muted)], width);
         };
-        let reset = self.reset(Reset::Short).filter(|time| label_cells + 1 + 4 + 1 + cells(time) <= width);
-        let (label, percent) = if reset.is_some() {
-            (Span::styled(pad(&clip(&self.label, label_cells), label_cells), Style::new().fg(theme::MUTED)), 4)
-        } else {
-            (label, 5)
+        let reset = match clock {
+            Some((_, form)) => self.reset(form),
+            None => self.reset(Reset::Short).filter(|time| label_cells + 1 + 4 + 1 + cells(time) <= width),
         };
-        let bar = width.saturating_sub(label.width() + percent + reset.as_ref().map_or(0, |time| 1 + cells(time)));
+        let (label, percent, after) = match (clock, &reset) {
+            (Some((clock, _)), _) => (spaced, RAIL_PERCENT, if clock > 0 { 1 + clock } else { 0 }),
+            (None, Some(time)) => (Span::styled(pad(&clip(&self.label, label_cells), label_cells), muted), RAIL_PERCENT - 1, 1 + cells(time)),
+            (None, None) => (spaced, RAIL_PERCENT, 0),
+        };
+        let bar = width.saturating_sub(label.width() + percent + after);
         let filled = ((usize::from(left) * bar + 50) / 100).max(usize::from(left > 0)).min(bar);
         let colour = rail_colour(left);
         let mut spans = vec![
@@ -1148,18 +1161,59 @@ impl Battery {
             rail_percent(left, percent),
         ];
         if let Some(reset) = reset {
-            spans.push(Span::styled(format!(" {reset}"), Style::new().fg(theme::MUTED)));
+            spans.push(Span::styled(format!(" {reset}"), muted));
         }
         clip_line(spans, width)
     }
 }
 
+/// Cells of the percent of a rail row laid out in shared columns: a cell of air and `100%`.
+const RAIL_PERCENT: usize = 5;
+/// The shortest bar the shared columns of the rail leave; a column that cannot give it lays each row out alone.
+const RAIL_BAR_MIN: usize = 6;
+/// The shortest bar of the provider with the widest labels once the resets are cut to their day.
+const RAIL_BAR_LEAST: usize = 2;
+
+impl Entry {
+    /// Cells of the window labels of this provider in the rail's column. Labels that name a family («Gem Sem», only
+    /// Antigravity's) keep their cells; anything longer is cut to three, as every other provider's.
+    fn rail_label(&self, windows: &[Battery]) -> usize {
+        let widest = windows.iter().map(|battery| cells(&battery.label)).max().unwrap_or(0);
+        if self.id == AGY && widest <= RAIL_LABEL_MAX { widest.max(RAIL_LABEL) } else { RAIL_LABEL }
+    }
+}
+
 impl Quota {
+    /// The reset column the window rows of the rail share at `width`: its cells (0 when no window has a reset) and
+    /// how a reset is written in it. Whole (`↻ 23/01 14:05`) where that leaves every provider a bar of
+    /// `RAIL_BAR_MIN`; in a narrower column a reset on another day says only its day (`Reset::Day`), which is as wide
+    /// as a clock, while the usual three-cell label keeps that bar and the widest label one of `RAIL_BAR_LEAST`.
+    /// `None` when not even that fits: each row is then laid out alone.
+    fn rail_clock(&self, width: usize) -> Option<(usize, Reset)> {
+        [Reset::Short, Reset::Day].into_iter().find_map(|form| {
+            let (mut label, mut clock) = (0, 0);
+            for entry in &self.entries {
+                let Body::Windows(windows) = &entry.body else { continue };
+                label = label.max(entry.rail_label(windows));
+                let clocks = windows.iter().filter(|battery| battery.left().is_some()).filter_map(|battery| battery.reset(form));
+                clock = clocks.map(|time| cells(&time)).fold(clock, usize::max);
+            }
+            let taken = 1 + RAIL_PERCENT + if clock > 0 { 1 + clock } else { 0 };
+            let fits = match form {
+                Reset::Day => width >= RAIL_LABEL + taken + RAIL_BAR_MIN && width >= label + taken + RAIL_BAR_LEAST,
+                _ => width >= label + taken + RAIL_BAR_MIN,
+            };
+            fits.then_some((clock, form))
+        })
+    }
+
     /// The quotas of the rail's right column (bandeja-riel-orbita S10), `width` cells wide: each provider its icon and
-    /// name, then one row per window (`Battery::rail_row`), a blank row between providers. Money is a number at the
-    /// right of the name (a balance, or what a direct key spent today / this month); a provider with no reading says
-    /// «sin lectura» there. Nothing is invented: what has no number draws no bar.
+    /// name, then one row per window (`Battery::rail_row`, in shared columns where the column has room for them), a
+    /// blank row between providers. Money is a number at the right of the name (a balance, or what a direct key spent
+    /// today / this month); a provider with no reading says «sin lectura» there. Nothing is invented: what has no
+    /// number draws no bar.
     pub(super) fn rail_lines(&self, width: usize) -> Vec<Line<'static>> {
+        let clock = self.rail_clock(width);
         let mut out = Vec::new();
         for entry in &self.entries {
             if !out.is_empty() {
@@ -1173,11 +1227,8 @@ impl Quota {
                         Some(age) => out.extend(named(name, vec![age.span()], width)),
                         None => out.push(Line::from(name)),
                     }
-                    // Labels that name a family («Gem Sem») keep their cells; anything longer is cut to three as before.
-                    let widest = windows.iter().map(|battery| cells(&battery.label)).max().unwrap_or(0);
-                    // Only Antigravity's: every other provider's rows stay as they were.
-                    let label_cells = if entry.id == AGY && widest <= RAIL_LABEL_MAX { widest.max(RAIL_LABEL) } else { RAIL_LABEL };
-                    out.extend(windows.iter().map(|battery| battery.rail_row(width, label_cells)));
+                    let label_cells = entry.rail_label(windows);
+                    out.extend(windows.iter().map(|battery| battery.rail_row(width, label_cells, clock)));
                 }
                 Body::Balance(balance) => out.extend(named(name, vec![Span::styled(balance.text().to_owned(), balance.style())], width)),
                 Body::Spend(spend) => out.extend(named(name, spend.sums(false), width)),
