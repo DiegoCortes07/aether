@@ -7,7 +7,7 @@ references, not installed requirements.
 
 ## Persistent chats
 
-`/persistent` starts a separate, empty conversation. Its visible text is stored
+Every terminal chat is persistent from its first message. Its text is stored
 locally after Aether's usual redaction and can be sent as context to the next
 selected provider. This includes `anthropic-api` and `openai-api` as well as
 Codex (`openai`), Claude Code (`claude`), Antigravity (`agy`), `opencode` and
@@ -15,8 +15,9 @@ Codex (`openai`), Claude Code (`claude`), Antigravity (`agy`), `opencode` and
 the history is projected, not who owns it. A provider's credentials are
 never part of this transcript. Do not paste secrets into messages.
 
-The opt-in belongs to this chat and its compacted successor. Opening, renaming
-or switching a regular chat never opts it in. `/reset` starts a regular chat;
+No command or flag is needed. Change the model or provider in place. At
+startup the terminal restores the last selected conversation and shows its
+most recent 50 saved messages. `/reset` starts a separate persistent chat;
 `/resume` returns to a saved one. Existing RAM-only exchanges are not imported.
 Other compatible API rows keep their existing private policy.
 
@@ -35,7 +36,7 @@ arguments, result bodies, credentials, provider session IDs, hidden reasoning,
 approval cards or action permissions. The visible answer remains the source
 for substantive results. The journal is partitioned by chat and selected
 target. Undo and forget invalidate it. Cancellation and errors discard the
-pending frame. A private API answer is not fed back through a durable turn.
+pending frame. A private compatible-API answer is not fed back through a durable turn.
 
 After a restart the database supplies saved visible messages, pins, extracts
 and scoped receipts. Each event references both transcript rows; deleting
@@ -102,6 +103,14 @@ Local, Claude Haiku and the two named Luna profiles use at most the
 64 KiB history profile (12 entries, 800 characters of assistant text);
 other models scale with the transport up to 48 entries and 3,200 characters.
 These are conservative Aether policies, not advertised model windows.
+
+A persistent chat may also carry complete recent visible replies up
+to 8,000 additional UTF-8 bytes when that space remains after the ordinary
+history, current request, world, tools, response reserve and provider catalog
+fit. This bounded extension never evicts context the normal fit already kept;
+oversized replies stay under the normal per-model history cap. This
+changes neither the normal turn-count policy nor explicit recall, and it does
+not create a provider-side memory capability.
 
 Charge policy, current request, summary, world, suffix, digest and native
 catalog before assembling a larger window. Reserve the current results

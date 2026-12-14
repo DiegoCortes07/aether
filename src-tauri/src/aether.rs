@@ -1321,6 +1321,8 @@ fn build_prompt_formatted(world: &str, hist: &str, user: &str, results: &str, la
 }
 
 const WORLD_CLIP: &str = "\n[world truncated due to context limit]";
+/// Persistent chat may spend only this much additional prompt space on complete recent replies.
+const PERSISTENT_REPLY_EXTRA_BYTES: usize = 8_000;
 
 /// Fit complete messages after reserving fixed policy, evidence, tools and response space.
 /// Returns `(prompt, base_len, kept_turns)` after fitting both history and world. The TUI observes only this final window.
@@ -1374,17 +1376,35 @@ pub(crate) fn fit_prompt(
         }
     }
     let mut hist_skip = 0usize;
-    if history_turns > HISTORY_TURNS || !results.is_empty() || budget.catalog > 0 || limit > crate::assistant::Limits::default().input_bytes {
+    let fit_window = history_turns > HISTORY_TURNS || !results.is_empty() || budget.catalog > 0
+        || limit > crate::assistant::Limits::default().input_bytes;
+    if fit_window || budget.persistent_chat {
         // Preserve the reference 12-turn fallback for a bare small prompt. Even
         // that window must yield when this turn has evidence or a tool catalog.
         let fixed = build_prompt_formatted(world, "", user, "", true, user_limit, 0, guests, &memory);
         let mut room = limit.saturating_sub(fixed.len() + reserve);
+        let bytes = |line: &str| line.len() + line.matches("</history").count();
         for (i, line) in history_lines.iter().enumerate().rev() {
-            let Some(left) = room.checked_sub(line.len() + line.matches("</history").count()) else {
-                hist_skip = i + 1;
+            let Some(left) = room.checked_sub(bytes(line)) else {
+                if fit_window { hist_skip = i + 1; } else { room = 0; }
                 break;
             };
             room = left;
+        }
+        // Spend only spare bytes, newest first. Never displace another turn
+        // or reinsert a reply already included by explicit original recall.
+        if budget.persistent_chat {
+            let mut spare = room.min(PERSISTENT_REPLY_EXTRA_BYTES);
+            for (line, (role, text)) in history_lines.iter_mut().zip(recent).skip(hist_skip).rev() {
+                if spare == 0 { break; }
+                if role != "aether" || text.len() <= history_chars || text.len() > PERSISTENT_REPLY_EXTRA_BYTES { continue; }
+                let full = format!("aether: {}\n", clean(text, PERSISTENT_REPLY_EXTRA_BYTES));
+                let extra = bytes(&full).saturating_sub(bytes(line));
+                if extra > 0 && extra <= spare {
+                    *line = full;
+                    spare -= extra;
+                }
+            }
         }
     }
     let mut world_buf: Option<String> = None;
@@ -2449,8 +2469,8 @@ impl Aether {
         let portable = self.thread.portable.begin(key.as_ref(), evidence_scope, &engine,
             !paths.is_empty(), memory.as_deref(), effort);
         let save_transcript = self.thread.portable.saves_transcript(&engine);
-        let private_api = engine.is_direct_api() && !save_transcript;
-        // The stored turns and the ones a direct-API engine left in memory, in the order they were said.
+        let private_api = portable.private_api;
+        // Only a private engine can read the turns and pins left in RAM.
         let range = recall::Range::parse(text);
         let request = if range.is_none() { recall::Request::parse(&user) } else { None };
         let load = if key.is_none() && (request.is_some() || range.is_some()) { 500 } else { MAX_HISTORY_TURNS };
@@ -3189,7 +3209,8 @@ impl Aether {
             let research_tool = if research_request.is_some() { research::INTENT_CATALOGUE } else { "" };
             let id = sticky.unwrap_or_else(|| engine.effective_engine());
             let model = engine.provider_for(id).map(|p| p.model()).unwrap_or_default();
-            let budget = context::Budget::for_model(limit.saturating_sub(research_tool.len()), id, &model, 0);
+            let budget = context::Budget::for_model(limit.saturating_sub(research_tool.len()), id, &model, 0)
+                .with_persistent_chat(self.thread.portable.persistent_chat());
             let suffix = format!("{cut}{live_test}{pipelines}{github}{mcp}{plan}{autonomy}{progress}{nudge}{chain}{depth}");
             let (mut prompt, base, kept) = fit_prompt(
                 &world, history, user, &mut results, &mut omitted, &mut shortened, last, user_limit,

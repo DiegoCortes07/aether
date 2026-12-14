@@ -197,6 +197,29 @@ fn adaptive_history_reserves_live_tool_evidence_before_older_turns() {
 }
 
 #[test]
+fn persistent_chat_keeps_a_complete_recent_reply_when_prompt_space_is_available() {
+    use crate::aether::{context::Budget, fit_prompt, known_sessions::Guests, USER_CHARS};
+    let reply = format!("{}END-OF-LONG-REPLY", "visible answer ".repeat(350));
+    let mut history = vec![];
+    for n in 0..4 {
+        history.push(("user".to_owned(), format!("earlier question {n}")));
+        history.push(("aether".to_owned(), format!("earlier answer {n}")));
+    }
+    history.push(("user".to_owned(), "question".to_owned()));
+    history.push(("aether".to_owned(), reply.clone()));
+    let limit = crate::assistant::engine::DEEPSEEK_INPUT_BYTES;
+    let budget = Budget::from(limit).with_persistent_chat(true);
+    let (prompt, _, _) = fit_prompt("world", &history, "follow up", &mut vec![], &mut false,
+        &mut false, false, USER_CHARS, budget, "", "", &Guests::none());
+    assert!(prompt.contains(&reply), "the full visible reply tail must reach a persistent follow-up");
+    assert!(prompt.contains("earlier question 0"), "the extension must not evict history that already fit");
+    let (ordinary, _, _) = fit_prompt("world", &history, "follow up", &mut vec![], &mut false,
+        &mut false, false, USER_CHARS, Budget::from(limit), "", "", &Guests::none());
+    assert!(!ordinary.contains("END-OF-LONG-REPLY"), "the normal prompt cap stays unchanged");
+    assert!(prompt.len() + limit / 16 <= limit, "the bounded extension leaves the normal byte reserve");
+}
+
+#[test]
 fn fit_prompt_uses_larger_engine_budget_for_older_turns_and_long_options() {
     use crate::aether::{fit_prompt, USER_CHARS, USER_CHARS_LARGE};
 

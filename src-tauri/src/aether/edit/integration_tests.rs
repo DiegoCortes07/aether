@@ -692,7 +692,7 @@ fn autonomy_t3_refused_handoff_names_what_is_missing_and_the_turn_does_not_end_o
     assert!(!proposed.contains("No se pudo") && !base.exists());
 }
 
-/// The scripted model behind a direct-API engine: the turns it answers are never stored.
+/// The same scripted direct API can run with or without a saved chat.
 struct DirectApi(Arc<Seq>);
 impl Provider for DirectApi {
     fn name(&self) -> &'static str { "anthropic-api" }
@@ -702,23 +702,24 @@ impl Provider for DirectApi {
 }
 
 // 2026-11-23: with a direct-API engine and edits on, four `dispatch_mission` calls of one turn were refused with
-// «no_conversation». The turn is not stored there, the handoff asked for a stored turn, and delegating was the only
-// route the gate left: no mission could ever start.
+// «no_conversation». The handoff required a stored turn. Named API turns now have one,
+// but unbound turns must still be able to delegate with the same confirmation.
 #[test]
 fn autonomy_t3_delegates_when_the_turn_has_no_stored_row() {
     let call = serde_json::json!({"task":"Fix it","handoff":{
         "objective":"Fix the retry","context":"Dispatch is refused","constraints":"Keep the API","format":"Report","plan":"Diagnose","acceptance":"Tests pass"
     }});
-    for case in ["a direct-API engine", "no conversation bound"] {
+    for case in ["named Anthropic API", "unbound Anthropic API", "no conversation bound"] {
         let (rig, base) = t3_rig(&[call.clone()]);
-        if case == "a direct-API engine" {
+        if case != "no conversation bound" {
             rig.aether.assistant.set_api(crate::assistant::api::Engine::Anthropic, Arc::new(DirectApi(rig.seq.clone())));
             rig.aether.assistant.set_engine("anthropic-api", true, 1).unwrap();
-        } else {
+        }
+        if case != "named Anthropic API" {
             *rig.aether.conversation.lock().unwrap() = None;
         }
         let proposed = rig.aether.say("Arregla el reintento").unwrap().reply;
-        assert!(rig.aether.current_turn_id.lock().unwrap().is_none(), "{case}: the turn has no stored row");
+        assert_eq!(rig.aether.current_turn_id.lock().unwrap().is_some(), case == "named Anthropic API", "{case}");
         let told = rig.prompts().last().and_then(|prompt| prompt.split_once("dispatch_mission -> ").map(|(_, result)| result.chars().take(300).collect::<String>())).unwrap_or_default();
         assert!(matches!(rig.confirms().as_slice(), [AetherEvent::Confirm { what, .. }] if what.contains("handoff")), "{case}: {proposed} ({told})");
         assert!(!base.exists(), "{case}: nothing is written before the user's yes");

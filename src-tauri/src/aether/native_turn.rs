@@ -1102,7 +1102,8 @@ impl Aether {
         let catalogs = sections.concat();
         let prose: String = sections.iter().map(|s| native_tools::strip_catalog_lines(s)).collect();
         let limit = t.engine.input_limit(None);
-        let budget = context::Budget::for_model(limit, native.id, &native.model, catalogs.len());
+        let budget = context::Budget::for_model(limit, native.id, &native.model, catalogs.len())
+            .with_persistent_chat(self.thread.portable.persistent_chat());
         let system = format!("{}\n{}", crate::assistant::INFERENCE_MARKER, native_tools::turn_rules());
         let research = t.research.filter(|_| !self.plan.load(Ordering::SeqCst));
         let attached = t.engine.images();

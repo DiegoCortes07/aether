@@ -7016,7 +7016,7 @@ fn direct_api_prompt_policy_preserves_saved_shell_lines() {
         let mut script = vec![None, Some(press(KeyCode::Char('i'))), None];
         if after_api {
             script.extend(typed_line("/provider openai-api"));
-            script.extend(typed_line("private synthetic input"));
+            script.extend(typed_line("saved synthetic input"));
         }
         script.extend(typed_bang("echo fixture"));
         script.extend(typed_line("/prompt guardar local"));
@@ -7026,7 +7026,7 @@ fn direct_api_prompt_policy_preserves_saved_shell_lines() {
             Some(panel), || {}, || {}).unwrap();
         assert_eq!(std::fs::read_to_string(root.0.join("prompts/local.md")).unwrap(), "!echo fixture");
         assert_eq!(runner.calls.lock().unwrap().len(), 1);
-        assert_eq!(stored_turns(&db), (0, 0));
+        assert_eq!(stored_turns(&db), (0, if after_api { 2 } else { 0 }));
     }
 }
 
@@ -7048,7 +7048,7 @@ fn direct_api_prompt_save_cannot_be_enabled_by_switching_to_agy() {
     // Each next phase waits for actual dispatch, after the turn's origin receipt is set.
     // Fixed sleeps can race a queued turn under the full parallel suite.
     let mut phases: Vec<std::collections::VecDeque<Option<Event>>> = vec![
-        [vec![Some(press(KeyCode::Char('i'))), None], typed_line("/provider openai-api"), typed_line("private fixture message")].concat().into(),
+        [vec![Some(press(KeyCode::Char('i'))), None], typed_line("/provider openai-api"), typed_line("saved API fixture message")].concat().into(),
         [typed_line("/provider agy"), typed_line("/prompt guardar privado"), typed_line("fresh legacy fixture message")].concat().into(),
         [typed_line("/prompt guardar publico"), vec![Some(scripted_quit())]].concat().into(),
     ];
@@ -7078,7 +7078,7 @@ fn direct_api_prompt_save_cannot_be_enabled_by_switching_to_agy() {
     let memory = crate::persistence::Memory::open(&db).unwrap();
     assert_eq!(memory.audit_list(100).iter().map(|entry| entry.action_kind.as_str()).collect::<Vec<_>>(), ["engine_settings", "engine_settings"]);
     let turns = memory.conversation_turns("tui", 20);
-    assert!(!turns.iter().any(|turn| turn.text.contains("private fixture message")));
+    assert_eq!(turns.iter().filter(|turn| turn.text == "saved API fixture message").count(), 1);
     assert!(turns.iter().any(|turn| turn.text == "fresh legacy fixture message"));
 }
 

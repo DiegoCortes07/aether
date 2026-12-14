@@ -74,7 +74,6 @@ struct Journal {
     recent: VecDeque<Frame>,
     pending: Option<Frame>,
     attachment: bool,
-    persistent: bool,
     original: Option<String>,
     selection: Option<Result<recall::Selection, String>>,
 }
@@ -85,6 +84,9 @@ pub(super) struct State(Mutex<Journal>);
 pub(super) struct Turn<'a> {
     state: &'a State,
     pub handoff: String,
+    /// Reading private context is a property of the engine, not of whether
+    /// this particular message (for example, an attachment) will be saved.
+    pub private_api: bool,
 }
 
 fn label(engine: &EngineSnapshot, id: &str) -> String {
@@ -145,14 +147,12 @@ impl State {
         target.hash(&mut hash);
         let target = hash.finish();
         let brain = label(engine, engine.effective_engine());
-        let persistent = chat.zip(db).is_some_and(|(id, db)| db.persistent_chat(id));
-        let volatile = !engine.saves_chat_text(persistent);
+        let volatile = !engine.saves_chat_text(chat.is_some() && db.is_some());
         let saved = if attachment { None } else {
             chat.zip(db).and_then(|(chat, db)| db.exchanges(chat, target).ok())
         };
         let mut journal = self.0.lock().unwrap();
         journal.attachment = attachment;
-        journal.persistent = persistent;
         let mut handoff = String::new();
         if !attachment {
             // Pick one source for saved receipts, not both the hot copy and its disk mirror.
@@ -178,15 +178,20 @@ impl State {
             let event = Exchange { requested: brain.clone(), answered: brain, effort, reads: Vec::new() };
             journal.pending = Some(Frame { chat: chat.cloned(), target, event, volatile, last_run: None });
         }
-        Turn { state: self, handoff }
+        Turn { state: self, handoff, private_api: volatile }
     }
 
     pub fn attachment(&self) -> bool { self.0.lock().unwrap().attachment }
 
+    /// Only named, saved exchanges get the shared conversation window.
+    pub fn persistent_chat(&self) -> bool {
+        self.0.lock().unwrap().pending.as_ref().is_some_and(|f| f.chat.is_some() && !f.volatile)
+    }
+
     /// Use the policy sampled under the turn lock, including for retries.
     pub fn saves_transcript(&self, engine: &EngineSnapshot) -> bool {
         let active = self.0.lock().unwrap();
-        !active.attachment && engine.saves_chat_text(active.persistent)
+        !active.attachment && active.pending.as_ref().map_or_else(|| !engine.is_direct_api(), |f| !f.volatile)
     }
 
     /// The model cannot name a chat, run a search or change scope.
@@ -295,6 +300,5 @@ impl Drop for Turn<'_> {
         journal.original = None;
         journal.selection = None;
         journal.attachment = false;
-        journal.persistent = false;
     }
 }

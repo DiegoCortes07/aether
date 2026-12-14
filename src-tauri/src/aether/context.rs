@@ -15,15 +15,21 @@ pub(crate) struct Budget {
     pub reply: usize,
     pub margin: usize,
     pub catalog: usize,
+    pub persistent_chat: bool,
 }
 
 impl From<usize> for Budget {
     fn from(limit: usize) -> Self {
-        Self { limit, history_scale: limit, reply: limit / 32, margin: limit / 32, catalog: 0 }
+        Self { limit, history_scale: limit, reply: limit / 32, margin: limit / 32, catalog: 0, persistent_chat: false }
     }
 }
 
 impl Budget {
+    pub(super) fn with_persistent_chat(mut self, enabled: bool) -> Self {
+        self.persistent_chat = enabled;
+        self
+    }
+
     pub(super) fn for_model(limit: usize, provider: &str, model: &str, catalog: usize) -> Self {
         let mut budget = Self::from(limit);
         budget.catalog = catalog;

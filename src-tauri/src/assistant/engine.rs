@@ -446,12 +446,12 @@ impl EngineSnapshot {
 
     pub(crate) fn is_direct_api(&self) -> bool { self.direct_api.is_some() }
 
-    /// DeepSeek already uses the ordinary named-chat path. Only the two
-    /// explicitly supported direct APIs may join an opted-in transcript.
-    pub(crate) fn saves_chat_text(&self, persistent: bool) -> bool {
+    /// DeepSeek already uses the ordinary named-chat path. The terminal's
+    /// Anthropic and OpenAI APIs now share it, not a provider session ID.
+    pub(crate) fn saves_chat_text(&self, named: bool) -> bool {
         match &self.direct_api {
             None => true,
-            Some((api::Engine::Anthropic | api::Engine::OpenAi, _)) => persistent,
+            Some((api::Engine::Anthropic | api::Engine::OpenAi, _)) => named,
             Some((api::Engine::Compat(_), _)) => false,
         }
     }

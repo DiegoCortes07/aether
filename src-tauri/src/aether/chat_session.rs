@@ -34,7 +34,7 @@ impl Aether {
             return None;
         }
         let key = Some(&conversation);
-        // Direct-API turns and pins stay in RAM. Never let a CLI session serialize
+        // Private API turns and pins stay in RAM. Never let a CLI session serialize
         // them as part of its bootstrap prompt, even after the visible window moves.
         if !self.thread.turns(key).is_empty() || !self.thread.volatile_memory(key).is_empty() { return None; }
         let turn = (*self.current_turn_id.lock().unwrap())?;

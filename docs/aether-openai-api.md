@@ -2,6 +2,10 @@
 
 `openai-api` is an opt-in Chat Completions engine billed to your OpenAI API key, not to your Codex session. Save your key in Windows Credential Manager with `/key openai` (or set `OPENAI_API_KEY` in the process environment as fallback), then select it with `/provider openai-api`. Default model is `gpt-6.1-sol`; change model or effort live with `/model` and `/effort`. See [provider selection and privacy](aether-providers.md#direct-apis-opt-in).
 
+The transport is stateless. The terminal automatically saves redacted chat
+text locally and uses it when you reopen the chat or switch to another model.
+See [persistent chats](portable-conversation.md#persistent-chats) for limits.
+
 ## Request and reply
 
 - Each turn makes one streaming POST to `https://api.openai.com/v1/chat/completions`. Redirects are disabled; there is no release URL override. The caller supplies a `KeySource`; the provider does not discover or persist keys, prompts, or replies.

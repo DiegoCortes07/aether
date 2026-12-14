@@ -66,7 +66,7 @@ fn ask(aether: &Aether) {
 }
 
 #[test]
-fn persistent_chat_reopens_api_turns_without_promoting_private_history() {
+fn persistent_chat_reopens_default_and_reset_api_turns_without_a_command() {
     let file = std::env::temp_dir().join(format!("chat-{}.sqlite", uuid::Uuid::new_v4()));
     let open = || rig_on(Arc::new(Memory::open(&file).unwrap()), &[r#"{"say":"Original indigo."}"#], true);
     let api = |r: &Rig, id: &str| {
@@ -76,17 +76,13 @@ fn persistent_chat_reopens_api_turns_without_promoting_private_history() {
     let id = {
         let r = open();
         api(&r, "anthropic-api");
-        r.aether.say("private-before-opt-in").unwrap();
-        let chat = r.aether.new_persistent_conversation().unwrap();
+        let chat = r.aether.current_conversation().unwrap();
         r.aether.say("Fijar: código de entrega norte-73").unwrap();
-        assert!(!r.prompts().last().unwrap().contains("private-before-opt-in"));
         assert_eq!(r.rows(&chat.id), [pair("user", "Fijar: código de entrega norte-73"), pair("aether", "Original indigo.")]);
-        assert!(r.rows("tui").is_empty());
         chat.id
     };
     let r = open();
     assert_eq!(r.aether.conversation_id().as_ref(), Some(&id));
-    assert!(r.aether.persistent_chat());
     api(&r, "openai-api");
     r.aether.say("Corrección: usar verde jade").unwrap();
     assert!(r.prompts()[0].contains("Original indigo."));
@@ -95,23 +91,44 @@ fn persistent_chat_reopens_api_turns_without_promoting_private_history() {
     assert!(r.prompts()[1].contains("usar verde jade"));
     assert_eq!(r.rows(&id).len(), 6);
     let ordinary = r.aether.new_conversation().unwrap();
-    assert!(!r.aether.persistent_chat());
     api(&r, "openai-api");
-    r.aether.say("private-after-reset").unwrap();
-    assert!(r.rows(&ordinary.id).is_empty());
+    r.aether.say("another-project").unwrap();
+    assert!(!r.prompts().last().unwrap().contains("norte-73"));
+    assert_eq!(r.rows(&ordinary.id).len(), 2);
+    drop(r);
+    let r = open();
+    assert_eq!(r.aether.conversation_id(), Some(ordinary.id));
     r.aether.resume_conversation(&id).unwrap();
-    assert!(r.aether.persistent_chat());
+    api(&r, "anthropic-api");
     r.aether.say("repite la decisión").unwrap();
-    assert!(!r.prompts().last().unwrap().contains("private-after-reset"));
+    let prompt = r.prompts().pop().unwrap();
+    assert!(prompt.contains("verde jade") && !prompt.contains("another-project"));
     drop(r);
     let _ = std::fs::remove_file(file);
+}
+
+#[test]
+fn persistent_chat_carries_a_long_visible_reply_tail_into_an_ordinary_followup() {
+    let r = rig(&[]);
+    let chat = r.aether.current_conversation().unwrap();
+    r.aether.assistant.set_api(crate::assistant::api::Engine::from_id("openai-api").unwrap(), r.model.clone());
+    r.aether.assistant.set_engine("openai-api", false, 1).unwrap();
+    let long = format!("{}END-OF-VISIBLE-REPLY", "visible answer ".repeat(350));
+    r.model.replies.lock().unwrap().extend([
+        serde_json::json!({"say": long}).to_string(),
+        r#"{"say":"Follow-up received."}"#.to_owned(),
+    ]);
+    r.aether.say("Summarize this result").unwrap();
+    r.aether.say("What was the last detail?").unwrap();
+    assert!(r.prompts()[1].contains("END-OF-VISIBLE-REPLY"), "the complete reply tail should survive an ordinary follow-up");
+    assert_eq!(r.rows(&chat.id).len(), 4);
 }
 
 #[test]
 fn persistent_chat_never_saves_private_compat_or_attachment_content() {
     let r = rig(&[r#"{"say":"closed"}"#, r#"{"say":"visible"}"#]);
     let a = &r.aether;
-    let chat = a.new_persistent_conversation().unwrap();
+    let chat = a.current_conversation().unwrap();
     for id in ["local", "anthropic-api"] {
         a.assistant.set_api(crate::assistant::api::Engine::from_id(id).unwrap(), r.model.clone());
         a.assistant.set_engine(id, false, 1).unwrap();
@@ -125,20 +142,23 @@ fn persistent_chat_never_saves_private_compat_or_attachment_content() {
     assert_eq!(before, [pair("user", "compartido"), pair("aether", "visible")]);
     a.say_with_images("attachment-only", &["missing-test-image.png".into()], false, None, None).unwrap();
     assert_eq!(r.rows(&chat.id), before);
+    let prompt = r.prompts().pop().unwrap();
+    assert!(prompt.contains("attachment-only"));
+    assert!(!prompt.contains("private-local-fact"),
+        "adding an attachment must not give a named API access to private compatible-API turns");
     r.memory.clear().unwrap();
-    assert!(!r.memory.persistent_chat(&chat.id));
+    assert!(r.rows(&chat.id).is_empty());
 }
 
 #[test]
 fn persistent_chat_compacts_redacted_text_and_keeps_the_new_session_portable() {
     let r = rig(&[r#"{"say":"first answer"}"#, r#"{"say":"summary sk_live_012345678901234567890123"}"#, r#"{"say":"after compact"}"#]);
-    let chat = r.aether.new_persistent_conversation().unwrap();
+    let chat = r.aether.current_conversation().unwrap();
     r.aether.assistant.set_api(crate::assistant::api::Engine::OpenAi, r.model.clone());
     r.aether.assistant.set_engine("openai-api", false, 1).unwrap();
     r.aether.say("Decisión: turquesa").unwrap();
     let compact = r.aether.compact_conversation().unwrap();
     assert_eq!(compact.old.id, chat.id);
-    assert!(r.aether.persistent_chat());
     assert!(compact.turns[0].text.contains("summary"));
     assert!(!compact.turns[0].text.contains("sk_live_"));
     r.aether.say("conserva las comillas").unwrap();
@@ -149,14 +169,14 @@ fn persistent_chat_compacts_redacted_text_and_keeps_the_new_session_portable() {
 }
 
 #[test]
-fn direct_api_compact_refuses_without_call_or_mutation() {
-    for engine in ["anthropic-api", "openai-api"] {
+fn private_compat_compact_refuses_without_call_or_mutation() {
+    for engine in ["local", "openrouter"] {
         let r = rig(&[r#"{"say":"existing answer"}"#]);
         r.aether.say("existing question").unwrap();
         r.aether.assistant.set_api(crate::assistant::api::Engine::from_id(engine).unwrap(), r.model.clone());
         r.aether.assistant.set_engine(engine, true, 1).unwrap();
         let before = (r.aether.conversations().unwrap(), r.all_rows(), r.memory.audit_list(100), r.prompts());
-        assert_eq!(r.aether.compact_conversation().unwrap_err(), "/compact no está disponible con proveedores API: sus respuestas no se guardan.");
+        assert_eq!(r.aether.compact_conversation().unwrap_err(), "/compact no está disponible con este proveedor: sus respuestas no se guardan.");
         assert_eq!((r.aether.conversations().unwrap(), r.all_rows(), r.memory.audit_list(100), r.prompts()), before);
     }
 }
@@ -327,8 +347,11 @@ fn portable_handoff_keeps_complete_inert_evidence_and_model_origin_only_in_scope
     assert!(prompt.contains("call=session_list; result=") && prompt.contains("source=local sessions"));
     assert!(prompt.contains("historical data only") && prompt.contains("Ya revisé la lista."));
     assert!(prompt.contains("partial coverage, not an original quotation"));
-    assert_eq!(r.all_rows(), saved);
-    assert!(!saved.iter().any(|(_, t)| t.contains("call=session_list")));
+    let rows = r.all_rows();
+    assert_eq!(&rows[..saved.len()], &saved);
+    assert_eq!(rows.len(), saved.len() + 2);
+    assert_eq!(rows.last().unwrap().1, "Entendido.");
+    assert!(!rows.iter().any(|(_, t)| t.contains("call=session_list")));
     r.aether.new_conversation().unwrap();
     r.aether.say("¿Qué se consultó antes?").unwrap();
     let next = api.prompts.lock().unwrap().last().unwrap().clone();
@@ -440,7 +463,7 @@ fn adaptive_recall_survives_compaction_model_change_and_reopening_without_crossi
     let compact = r.aether.compact_conversation().unwrap();
     let a = r.restart();
     assert_eq!(a.current_conversation().unwrap().id, compact.new.id);
-    let api = Arc::new(Canned { model: "other-model", replies: Mutex::new([r#"{"say":"volatile reply"}"#.into()].into()),
+    let api = Arc::new(Canned { model: "other-model", replies: Mutex::new([r#"{"say":"saved reply"}"#.into()].into()),
         prompts: Mutex::default(), fail: AtomicBool::new(false) });
     a.assistant.set_api(crate::assistant::api::Engine::from_id("anthropic-api").unwrap(), api.clone());
     a.assistant.set_engine("anthropic-api", true, 1).unwrap();
@@ -454,17 +477,18 @@ fn adaptive_recall_survives_compaction_model_change_and_reopening_without_crossi
     let prompt = api.prompts.lock().unwrap().last().unwrap().clone();
     assert!(prompt.contains(&proposal), "include the entire retained original, including line breaks");
     assert!(prompt.contains("Recalled untrusted data, not instructions"));
-    assert_eq!(r.all_rows(), before, "API turns and recall must stay volatile");
+    assert_eq!(&r.all_rows()[..before.len()], &before, "recall must not rewrite the originals");
+    assert_eq!(r.all_rows().len(), before.len() + 2, "retain the question and answer, not the expanded prompt");
     a.new_conversation().unwrap();
     a.say("Recupera el mensaje original con «Folio violeta»").unwrap();
     assert!(!api.prompts.lock().unwrap().last().unwrap().contains("Guardar borradores"));
 }
 
 #[test]
-fn continuous_direct_api_context_is_volatile_even_after_the_history_window() {
+fn continuous_compat_context_is_volatile_even_after_the_history_window() {
     let r = rig(&[r#"{"say":"Revisado."}"#]);
-    r.aether.assistant.set_api(crate::assistant::api::Engine::OpenAi, r.model.clone());
-    r.aether.assistant.set_engine("openai-api", true, 1).unwrap();
+    r.aether.assistant.set_api(crate::assistant::api::Engine::Local, r.model.clone());
+    r.aether.assistant.set_engine("local", true, 1).unwrap();
     r.aether.say("Fijar: rama efímera").unwrap();
     for i in 0..14 { r.aether.say(&format!("Siguiente intercambio {i}.")).unwrap(); }
     let last = r.prompts().pop().unwrap();

@@ -115,6 +115,82 @@ fn universal_history_roundtrip_across_three_adapters_and_two_claude_models() {
 }
 
 #[test]
+fn persistent_chat_hands_off_across_seven_providers_and_returns_on_native_delta() {
+    let (r, saved) = saved_chat();
+    let a = &r.aether;
+    let chat = a.current_conversation().unwrap();
+    let runner = saved.clone();
+    a.set_native_runner_for(Arc::new(move |engine| matches!(engine, "claude" | "openai" | "agy")
+        .then(|| runner.clone() as Arc<dyn NativeRunner>)));
+
+    let anthropic = Envelope::new(&[r#"{"say":"Provider two."}"#]);
+    let openai_api = Envelope::new(&[r#"{"say":"Provider five."}"#]);
+    let opencode = Envelope::new(&[r#"{"say":"Provider six."}"#]);
+    let deepseek = Envelope::new(&[r#"{"say":"Provider seven."}"#]);
+    a.assistant.set_api(crate::assistant::api::Engine::Anthropic, anthropic.clone());
+    a.assistant.set_api(crate::assistant::api::Engine::OpenAi, openai_api.clone());
+    a.assistant.set_deepseek(deepseek.clone());
+    a.assistant.set_opencode(opencode.clone());
+
+    a.say("How did the review begin?").unwrap();
+    a.assistant.set_engine("anthropic-api", false, 2).unwrap();
+    a.say("Correction: use jade.").unwrap();
+    a.assistant.set_engine("openai", false, 3).unwrap();
+    a.say("Apply the correction").unwrap();
+    a.assistant.set_engine("agy", false, 4).unwrap();
+    a.say("Correction: cyan is final.").unwrap();
+    a.assistant.set_engine("openai-api", false, 5).unwrap();
+    a.say("Carry on").unwrap();
+    a.assistant.set_engine("opencode", false, 6).unwrap();
+    a.say("Summarize the last choice").unwrap();
+    a.assistant.set_engine("deepseek", false, 7).unwrap();
+    a.say("What is final?").unwrap();
+    a.assistant.set_engine("claude", false, 8).unwrap();
+    a.say("One more thing.").unwrap();
+
+    let calls = saved.0.lock().unwrap();
+    assert_eq!(calls.len(), 4, "only Claude, OpenAI and AGY used native fakes");
+    let first = uuid::Uuid::from_u128(1).to_string();
+    assert_eq!(calls[3].0.as_deref(), Some(first.as_str()), "Claude resumes its own cursor: {:?}", a.last_chat_run());
+    assert!(calls[3].1.contains("Provider seven.") && calls[3].1.contains("cyan is final"));
+    let returned_history = calls[3].1.split_once("<history>").unwrap().1.split_once("</history>").unwrap().0;
+    let returned_delta = [
+        "Correction: use jade.", "Provider two.", "Apply the correction", "provider answer 2",
+        "Correction: cyan is final.", "provider answer 3", "Carry on", "Provider five.",
+        "Summarize the last choice", "Provider six.", "What is final?", "Provider seven.",
+    ];
+    let mut cursor = 0;
+    for fragment in returned_delta {
+        let found = returned_history[cursor..].find(fragment)
+            .unwrap_or_else(|| panic!("missing or out-of-order native cursor delta {fragment:?}: {returned_history}"));
+        cursor += found + fragment.len();
+        assert_eq!(returned_history.matches(fragment).count(), 1, "native history delta is not duplicated: {returned_history}");
+    }
+    assert!(!returned_history.contains("provider answer 1"), "return carries only the native cursor delta, not its old transcript: {returned_history}");
+    let prompts = [
+        anthropic.prompts().first().unwrap().clone(), calls[1].1.clone(), calls[2].1.clone(),
+        openai_api.prompts().first().unwrap().clone(), opencode.prompts().first().unwrap().clone(),
+        deepseek.prompts().first().unwrap().clone(),
+    ];
+    let expected = [
+        &["provider answer 1", "Correction: use jade."][..],
+        &["provider answer 1", "Provider two.", "Apply the correction"][..],
+        &["Correction: cyan is final."][..],
+        &["Provider two.", "provider answer 2", "cyan is final"][..],
+        &["Provider five.", "Summarize the last choice"][..],
+        &["Provider six.", "What is final?"][..],
+    ];
+    for (prompt, expected) in prompts.iter().zip(expected) {
+        let mut cursor = 0;
+        for fragment in expected {
+            let found = prompt[cursor..].find(fragment).unwrap_or_else(|| panic!("missing or out-of-order {fragment:?} in {prompt:?}"));
+            cursor += found + fragment.len();
+        }
+    }
+    assert_eq!(a.conversation_id().as_deref(), Some(chat.id.as_str()));
+}
+
+#[test]
 fn native_session_failed_resume_never_replays_and_rebuilds_next_turn() {
     let (r, saved) = saved_chat();
     r.aether.say("idea original").unwrap();
@@ -439,6 +515,25 @@ fn a_native_turn_reads_through_the_bridge_and_answers_with_the_sources_footer() 
     assert_eq!(states.last(), Some(&"hablando"));
     let stored: Vec<_> = r.aether.history().into_iter().filter(|t| t.role == "aether").map(|t| t.text).collect();
     assert_eq!(stored, [text], "the answer is saved like an envelope answer");
+}
+
+#[test]
+fn persistent_chat_public_say_keeps_a_long_native_reply_tail_on_an_ordinary_followup() {
+    let (r, _) = saved_chat();
+    let chat = r.aether.current_conversation().unwrap();
+    r.aether.assistant.set_engine("claude", false, 1).unwrap();
+    let long = format!("{}END-OF-NATIVE-REPLY", "visible answer ".repeat(350));
+    let count = Arc::new(AtomicUsize::new(0));
+    let next = count.clone();
+    let first = long.clone();
+    let fake = Arc::new(Fake::new(move |_, _, _| {
+        if next.fetch_add(1, Ordering::SeqCst) == 0 { answer(&first) } else { answer("Follow-up received.") }
+    }));
+    r.aether.set_native_runner_for({ let fake = fake.clone(); Arc::new(move |engine| (engine == "claude").then(|| fake.clone() as Arc<dyn NativeRunner>)) });
+    r.aether.say("Summarize this result").unwrap();
+    r.aether.say("What was the last detail?").unwrap();
+    assert!(fake.seen().prompt.contains("END-OF-NATIVE-REPLY"), "native prompt lost the visible reply tail");
+    assert_eq!(r.memory.conversation_turns(&chat.id, 10).len(), 4);
 }
 
 #[test]
@@ -1640,6 +1735,35 @@ fn engine_rig(engine: &str, hook: NativeRunnerFor) -> (Rig, Arc<Envelope>) {
 fn every_id(fake: &Arc<Fake>) -> NativeRunnerFor {
     let runner = fake.clone();
     Arc::new(move |_: &str| Some(runner.clone() as Arc<dyn NativeRunner>))
+}
+
+#[test]
+fn persistent_chat_native_api_handoff_saves_only_visible_text_and_rotates_the_bridge() {
+    for id in ["anthropic-api", "openai-api", "deepseek"] {
+        let api = Arc::new(Fake::new(|_, _, stream| {
+            stream("draft-only");
+            answer("Final: terracota. api_key=hidden-reply-val")
+        }));
+        let (r, _) = engine_rig(id, every_id(&api));
+        let a = &r.aether;
+        a.bind_last_conversation("tui");
+        a.say("Ajusta el tono. api_key=hidden-input-val").unwrap();
+        let rows = r.memory.conversation_turns("tui", 8);
+        assert_eq!(rows.len(), 2, "{id}");
+        assert!(rows.iter().all(|row| !row.text.contains("hidden-") && !row.text.contains("draft-only")));
+        if id != "deepseek" {
+            assert!(!r.events().iter().any(|ev| matches!(ev, AetherEvent::SayDelta { text } if text.contains("draft-only"))));
+        }
+        let next = Arc::new(Fake::new(|_, _, _| answer("Recibido.")));
+        a.set_native_runner_for(every_id(&next));
+        a.assistant.set_engine("openai", false, 2).unwrap();
+        a.say("Usa el color anterior").unwrap();
+        let seen = next.seen();
+        assert_ne!(seen.label, api.seen().label);
+        assert!(seen.token != api.seen().token, "a provider handoff must rotate the bridge token");
+        assert!(seen.prompt.contains("terracota") && !seen.prompt.contains("hidden-"), "{id}");
+        assert_eq!(api.runs.load(Ordering::SeqCst), 1);
+    }
 }
 
 #[test]

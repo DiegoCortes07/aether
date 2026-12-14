@@ -2,7 +2,7 @@
 //!
 //! Two things a thread needs and the stored turns do not give:
 //!
-//! - **The turns of a direct-API engine.** They are never written to disk (docs/aether-providers.md), so before this the
+//! - **Private API turns.** They are never written to disk (docs/aether-providers.md), so before this the
 //!   next turn's history held only older stored turns: the user's follow-up ("en esa misma sesión") arrived with no
 //!   memory of the question it followed. They are kept here, in the process, and lost when the client closes.
 //! - **The session the thread is reading.** A follow-up means the session the conversation was already investigating,
@@ -148,7 +148,7 @@ pub(super) struct State {
     pub(super) codex_counters: std::sync::Arc<crate::assistant_codex_native::Counters>,
     /// Conversation key -> (time, role, text), oldest first.
     turns: Mutex<HashMap<String, Vec<(u64, String, String)>>>,
-    /// Direct API text, including its derived context, must never reach a SQLite write.
+    /// Private API text, including its derived context, must never reach a SQLite write.
     volatile: Mutex<HashMap<String, super::continuous::ContinuousMemory>>,
     focus: Mutex<HashMap<String, Focus>>,
     destination: Mutex<HashMap<String, Destination>>,

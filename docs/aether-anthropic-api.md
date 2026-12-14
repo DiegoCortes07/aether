@@ -2,6 +2,10 @@
 
 `anthropic-api` is an opt-in Messages API engine billed to your Anthropic API key, not to your Claude Code session. Save your key in Windows Credential Manager with `/key anthropic` (or set `ANTHROPIC_API_KEY` in the process environment as fallback), then select it with `/provider anthropic-api`. Default model is `claude-sonnet-5-5` (default effort `high`); change model or effort live with `/model` and `/effort`. See [provider selection and privacy](aether-providers.md#direct-apis-opt-in).
 
+The transport is stateless. The terminal automatically saves redacted chat
+text locally and uses it when you reopen the chat or switch to another model.
+See [persistent chats](portable-conversation.md#persistent-chats) for limits.
+
 ## Request and cache boundary
 
 - Each call makes one streaming POST to `https://api.anthropic.com/v1/messages`, with redirects disabled. The [Messages API](https://platform.claude.com/docs/en/api/messages/create) takes `x-api-key` and `anthropic-version: 2023-06-01`.
