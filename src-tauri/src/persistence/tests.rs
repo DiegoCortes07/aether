@@ -844,13 +844,15 @@ fn memory_clear_also_wipes_every_conversation() {
 
 // Designed by the independent verifier.
 #[test]
-fn trimming_one_conversation_never_touches_a_sparse_one_with_interleaved_ids() {
+fn windowing_one_conversation_keeps_its_archive_and_the_sparse_interleaved_chat() {
     let m = Memory::open_in_memory().unwrap();
     for i in 0..700u64 {
         m.conversation_add_turn("tui", "user", &format!("a{i}"), i).unwrap();
         if i % 3 == 0 { m.conversation_add_turn("rare", "user", &format!("r{i}"), i).unwrap(); }
     }
-    let t = m.conversation_turns("tui", 10_000);
+    let archive = m.conversation_turns("tui", 10_000);
+    assert_eq!((archive.len(), archive[0].text.as_str(), archive[699].text.as_str()), (700, "a0", "a699"));
+    let t = m.conversation_turns("tui", 500);
     assert_eq!((t.len(), t[0].text.as_str(), t[499].text.as_str()), (500, "a200", "a699"));
     assert_eq!(m.conversation_turns("rare", 10_000).len(), 234);
 }

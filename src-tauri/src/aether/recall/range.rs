@@ -71,8 +71,20 @@ impl Range {
                 });
             }
         }
+        // A message addressed to an existing agent can refer to that agent's
+        // previous work, not this chat. Do not inject our conversation there.
+        let relay = [
+            "dile al agente",
+            "pídele al agente",
+            "pidele al agente",
+            "tell the agent",
+        ]
+        .iter()
+        .any(|s| phrase(s));
+        if !relay && phrase("lo anterior") {
+            return Some(Self::Previous);
+        }
         [
-            "lo anterior",
             "tu respuesta anterior",
             "tu ultima respuesta",
             "the previous reply",
