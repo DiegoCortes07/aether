@@ -2,7 +2,7 @@
 //! a queue entry without a matching slot is waiting, never proof of execution.
 use super::{
     acquire_for, default_dir, inspect_slot, is_pid_alive, owner_pid, unique_id, Admission, Guard,
-    LockState, Options, WaitEvent, DEFAULT_CORRUPT_GRACE,
+    LockState, Options, WaitEvent, DEFAULT_CORRUPT_GRACE, DEFAULT_POLL_INTERVAL,
 };
 use crate::resources::{capacity, profile, sample, Profile, Sample};
 use serde_json::{json, Value};
@@ -12,6 +12,9 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+mod cli;
+pub use cli::command;
 
 // Separate from normal build indexes; inherited markers still use the v2 lease protocol.
 const LIGHT: usize = 1_000_000;

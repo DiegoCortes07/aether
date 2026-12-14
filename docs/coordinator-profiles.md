@@ -2,6 +2,21 @@
 
 Los perfiles limitan cuántas tareas el coordinador admite a la vez según una muestra aproximada del equipo. Ayudan a evitar que las verificaciones compitan con el trabajo interactivo sin impedir que avance al menos una tarea; no limitan ni pausan procesos del sistema o verificaciones iniciadas fuera del coordinador.
 
+## Uso
+
+```text
+aether-worktrees coordinate profile <nombre> [jobs cpu ram_mb disk_mb]
+```
+
+Los nombres válidos distinguen mayúsculas y acentos exactamente: `Silencioso`, `Equilibrado`, `Rendimiento`, `Nocturno` y `Personalizado`. `Personalizado` requiere los cuatro valores en el orden mostrado. Por ejemplo:
+
+```text
+aether-worktrees coordinate profile Equilibrado
+aether-worktrees coordinate profile Personalizado 3 20 4096 8192
+```
+
+`jobs` es el máximo de tareas coordinadas simultáneas; `cpu` son puntos porcentuales libres reservados por tarea; `ram_mb` y `disk_mb` son presupuestos aproximados por tarea. El perfil es una política de admisión, no una cuota del sistema operativo.
+
 ## Presupuestos
 
 | Perfil | Máximo de tareas | CPU libre por tarea | RAM por tarea | Disco libre por tarea |
@@ -33,3 +48,12 @@ La captura de CPU bloquea brevemente durante su intervalo de 80 ms; no lanza pro
 - `disk_free_mb` mide espacio disponible para el usuario en el volumen que contiene `<dir>`, no el tamaño estimado de la siguiente prueba.
 - Un valor desconocido reduce concurrencia a uno, en vez de bloquear la cola. Si todas las métricas conocidas indican poco margen, una tarea aún puede avanzar; el coordinador no convierte la política aproximada en una garantía de seguridad del sistema.
 - `Personalizado` acepta `jobs` de 1 a 64, `cpu` de 1 a 100 y RAM/disco de 128 a 1 048 576 MiB. Valores inválidos o perfiles con nombre incorrecto se rechazan.
+
+## Comprobación local
+
+Las reglas puras de perfiles y capacidad tienen pruebas autónomas sin Cargo:
+
+```text
+rustc --edition 2021 --test crates/aether-worktrees/src/resources.rs -o <temporal>/resources-tests
+<temporal>/resources-tests
+```
