@@ -16,6 +16,8 @@ pub(super) struct Delegation {
     pub keep: bool,
     /// User-authored text for the confirmation card; never a model argument.
     pub original: Option<String>,
+    /// Only the redacted brief, never checkpoint evidence or file contents.
+    pub instructions: String,
     /// This handoff does not inspect or change the user's checkpoint.
     handoff_only: bool,
     /// The task the router classified, before `mission.task` became the pointer to the handoff: what the launch choice
@@ -111,6 +113,7 @@ impl Aether {
         // The agent is typed only a pointer to the handoff, which is never read back: what it is asked and why are
         // kept with the mission, so AETHER can say them later (handoff dc46ac).
         let motive = super::dispatch::tools::Motive { objective: brief.objective.clone(), why: brief.context.clone() };
+        let instructions = brief.instruction_text();
         let handoff = match turn {
             Some(turn) => {
                 let memory = self.assistant.memory().ok_or("memoria no disponible")?;
@@ -136,7 +139,7 @@ impl Aether {
         let diff_hash = diff.as_ref().map(|(text, _)| super::edit::checkpoint::hash_bytes(&*self.runner, &project, text.as_bytes())).transpose()?;
         let mut op = Delegation { mission, reason, handoff, store, conversation, checkpoint,
             lines: diff.map_or(0, |(_, lines)| lines), diff_hash, keep: false, routed: String::new(),
-            original: original.map(str::to_owned), handoff_only };
+            original: original.map(str::to_owned), instructions, handoff_only };
         let path = op.store.path_for(&op.mission.id)?;
         let path = path.to_str().ok_or("ruta de handoff no válida")?;
         let task = format!("{} {path}", super::agents::HANDOFF_TASK);

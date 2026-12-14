@@ -1723,6 +1723,7 @@ fn op_parts(op: &Op) -> Vec<ConfirmPart> {
             // The typed task only points to the handoff: what the agent is for is said above it.
             let mut parts = m.mission.parts();
             parts.insert(1.min(parts.len()), ConfirmPart::data(format!("Para qué ({})", clean(&m.mission.label, 40)), clean(m.mission.purpose(), FIRST_TASK_CHARS)));
+            parts.push(ConfirmPart::data("Instrucciones de la misión", m.instructions.clone()));
             if let Some(original) = &m.original { parts.push(ConfirmPart::data("Petición original del usuario", original.clone())); }
             parts
         }

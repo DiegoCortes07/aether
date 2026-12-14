@@ -1081,6 +1081,9 @@ impl Log {
                 let entry = Entry::Confirm { title: title.clone(), what: what.clone(), danger: danger.clone(), parts: parts.clone(), answered: None };
                 if memory_confirmation::approval(title, what, danger) {
                     self.push_bounded(entry, memory_confirmation::MAX_CHARS);
+                } else if launch_parts(parts) {
+                    // Preserve the complete bounded handoff rather than only its last 4k characters.
+                    self.push_bounded(entry, 128 * 1024);
                 } else { self.push(entry); }
             },
             AetherEvent::Cleared => {
@@ -1828,6 +1831,10 @@ fn markdown_tracked(text: &str, inner: usize, paper: Paper, mut headings: Option
 /// and its words in the neutral tone, with the button it was answered with still lit; one that expired swaps the waiting
 /// glyph for `○`. How long an open one still waits is not here but in the live row (`waiting_line`): rows that changed
 /// every second would be laid out again and would break a selection.
+fn launch_parts(parts: &[ConfirmPart]) -> bool {
+    parts.iter().any(|part| part.kind == PartKind::Prompt && part.label.starts_with("Tarea para "))
+}
+
 fn confirm_lines(title: &str, what: &str, danger: &[String], parts: &[ConfirmPart], inner: usize, card: Card, answered: Option<usize>, hits: &mut Vec<selector::Hit>) -> Vec<Line<'static>> {
     let accent = if danger.is_empty() { theme::AMBER } else { theme::RUBY };
     let over = matches!(card, Card::Closed | Card::Expired);
@@ -1873,7 +1880,9 @@ fn confirm_lines(title: &str, what: &str, danger: &[String], parts: &[ConfirmPar
         _ => None,
     };
     if let Some(pick) = pick {
-        let labels: &[&str] = if danger.is_empty() { &selector::CARD_PLAIN } else { &selector::CARD_DANGER };
+        let labels: &[&str] = if !danger.is_empty() { &selector::CARD_DANGER }
+            else if launch_parts(parts) { &selector::LAUNCH }
+            else { &selector::CARD_PLAIN };
         let drawn = selector::draw(labels, pick, room, bg);
         if pick == Pick::Open {
             // In the entry's rows: after the hazard rule, past the margin and the bar.
