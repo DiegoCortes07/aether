@@ -382,7 +382,7 @@ impl Content {
     fn same_screen(&self, other: &Content) -> bool {
         let identity = |c: &Content| c.tree.iter().map(|l| match l {
             tree::TreeLine::Session { row, .. } => (row.source.clone(), row.depth, row.role.clone(), row.unread, row.alias.clone(), row.nick.clone()),
-            tree::TreeLine::Header { .. } => (None, 0, None, false, None, None),
+            tree::TreeLine::Header { .. } | tree::TreeLine::Section { .. } => (None, 0, None, false, None, None),
         }).collect::<Vec<_>>();
         self.header == other.header
             && self.filter == other.filter
@@ -920,7 +920,7 @@ impl Board {
         let Some(at) = self.selection.index().filter(|at| *at < tree.len()) else { return };
         let depth = |line: &tree::TreeLine| match line {
             tree::TreeLine::Session { row, .. } => Some(row.depth),
-            tree::TreeLine::Header { .. } => None,
+            tree::TreeLine::Header { .. } | tree::TreeLine::Section { .. } => None,
         };
         // The star above the selection; a project header in between means the selection is that header.
         let Some(star) = (0..=at).rev().take_while(|&i| depth(&tree[i]).is_some()).find(|&i| depth(&tree[i]) == Some(0)) else { return };
@@ -4355,7 +4355,7 @@ const NO_SESSIONS: &str = "sin sesiones activas · n inicia un agente";
 
 /// What the bottom border of the radar counts: the projects and the sessions on it (a sub-agent is part of its session).
 fn radar_count(content: &Content) -> Option<String> {
-    let projects = content.tree.iter().filter(|line| line.is_header()).count();
+    let projects = content.tree.iter().filter(|line| line.is_project_header()).count();
     let plural = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
     // Under a filter it counts what the filter leaves on the radar.
     let sessions = content.filter.as_ref().map_or(content.stats.sessions, |filter| filter.shown);
