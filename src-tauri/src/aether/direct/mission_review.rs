@@ -111,7 +111,7 @@ impl Aether {
                 return Err("no está disponible el handoff registrado de la misión; no puedo verificar su aceptación".into());
             }
             let text = record["text"].as_str().unwrap_or_default();
-            let acceptance = section(text, "acceptance").unwrap_or_else(|| {
+            let acceptance = recorded_criteria(text, state == "available").unwrap_or_else(|| {
                 format!("Acceptance criteria were not recorded as a section. Recorded mission objective: {}", mission.request.purpose())
             });
             let clipped = state == "partial" || acceptance.chars().count() > MAX_CRITERIA_CHARS;
@@ -202,14 +202,29 @@ pub(super) fn failure_report(reason: &str) -> String {
     format!("No se completó la revisión independiente: {}. No se verificó la aceptación ni se emite una aprobación.", assistant::clean(&assistant::redact(reason), 240))
 }
 
-/// A section of a recorded handoff's brief. The brief ends where `## finish` begins: after it come Rust's evidence and
-/// the user's own request, which may quote any heading and is never the brief.
-fn section(markdown: &str, wanted: &str) -> Option<String> {
-    let heading = |line: &str, name: &str| line.trim_start().strip_prefix("## ").is_some_and(|rest| rest.trim().eq_ignore_ascii_case(name));
-    let lines: Vec<&str> = markdown.lines().take_while(|line| !heading(line, "finish")).collect();
-    let start = lines.iter().position(|line| heading(line, wanted))? + 1;
-    let end = lines.iter().enumerate().skip(start).find(|(_, line)| line.trim_start().starts_with("## ")).map_or(lines.len(), |(at, _)| at);
-    let text = lines[start..end].join("\n").trim().to_owned();
+/// The acceptance criteria of a recorded handoff's brief. The model's texts are written as it sent them and the user's
+/// request is quoted whole, so either may hold a line that reads as a heading; only AETHER's own layout tells them
+/// apart. The request is the fenced block that closes the document, and its fence is longer than any run of tildes
+/// in it. Before it, the last `## finish` is AETHER's: all that follows it there is fixed words, a list of paths and a
+/// diff whose lines open with their mark. And `acceptance` is the model's last text, so it runs from its last heading
+/// up to that `## finish`.
+///
+/// `whole` is false for a document read only in part: its end is missing, so the brief ends at the first line that
+/// reads as the request's heading. That can leave the criteria out, never take them from the request.
+fn recorded_criteria(markdown: &str, whole: bool) -> Option<String> {
+    let heading = |line: &&str, name: &str| line.strip_prefix("## ").is_some_and(|rest| rest.trim().eq_ignore_ascii_case(name));
+    let lines: Vec<&str> = markdown.lines().collect();
+    let request = if whole {
+        let close = lines.iter().rposition(|line| !line.trim().is_empty()).filter(|at| lines[*at].len() >= 3 && lines[*at].chars().all(|c| c == '~'));
+        close.and_then(|close| lines[..close].iter().rposition(|line| *line == lines[close]))
+            .and_then(|open| lines[..open].iter().rposition(|line| heading(line, "user_request")))
+    } else {
+        lines.iter().position(|line| heading(line, "user_request"))
+    };
+    let own = &lines[..request.unwrap_or(lines.len())];
+    let brief = &own[..own.iter().rposition(|line| heading(line, "finish")).unwrap_or(own.len())];
+    let start = brief.iter().rposition(|line| heading(line, "acceptance"))? + 1;
+    let text = brief[start..].join("\n").trim().to_owned();
     (!text.is_empty()).then_some(text)
 }
 
