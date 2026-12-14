@@ -2447,10 +2447,12 @@ pub(super) fn window(log: &Log, width: usize, height: usize, offset: usize) -> V
 
 /// The rows of the conversation an entry was drawn on, counted from the newest one back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Block {
+pub(super) struct Block {
+    /// The entry this block belongs to, for actions that must target what was actually drawn.
+    pub(super) index: usize,
     /// How many rows above the newest one its first row is.
-    up: usize,
-    rows: usize,
+    pub(super) up: usize,
+    pub(super) rows: usize,
 }
 
 /// What just arrived in the conversation and settles into its look (chat-design-proposals, proposal 10): one short pass
@@ -2517,6 +2519,8 @@ struct Newest {
 /// What a walk over the whole log notes besides its rows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Noted {
+    /// Visible question links as (rows above bottom, stable entry index).
+    mission_links: Vec<(usize, usize)>,
     /// Final reply bounds for quoting, excluding the separator below each reply.
     answers: Vec<Block>,
     draft_rows: usize,
@@ -2634,9 +2638,14 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, mut noted: Option<
             // Counted from the newest row: the last of these rows is `total_rows` rows above it. (Only a card, an
             // answer's options and its suggestions have buttons, and none gets the «Respuesta» rows above.)
             let below = total_rows + lines.len();
+            if matches!(entry, Entry::MissionCard(card) if card.waiting) {
+                if let Some(row) = mission_card::question_row(&lines) {
+                    noted.mission_links.push((below - row - 1, index));
+                }
+            }
             if place.draft { noted.draft_rows = lines.len(); }
             if matches!(entry, Entry::Aether { is_final: true, .. }) {
-                noted.answers.push(Block { up: below.saturating_sub(1), rows: content_rows });
+                noted.answers.push(Block { index, up: below.saturating_sub(1), rows: content_rows });
             }
             for mut title in view.titles.into_iter().rev() {
                 title.up = below - 1 - title.up;
@@ -2651,7 +2660,7 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, mut noted: Option<
                 _ => Owner::Options,
             };
             noted.spots.extend(hits.iter().map(|hit| Spot { up: below.saturating_sub(1 + hit.row), x: hit.x, width: hit.width, button: hit.button, owner }));
-            let block = Some(Block { up: below.saturating_sub(1), rows: lines.len() });
+            let block = Some(Block { index, up: below.saturating_sub(1), rows: lines.len() });
             if Some(index) == open_card { noted.newest.card = block; }
             if Some(index) == newest_done { noted.newest.done = block; }
             if let (true, Entry::Aether { text, .. }) = (Some(index) == newest_answer, entry) {
