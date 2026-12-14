@@ -30,6 +30,19 @@ impl Request {
         mentions(&["tu respuesta", "respuesta anterior", "your answer", "your reply"]).then_some(Self::Previous("aether"))
     }
 
+    /// Only an explicit request pays for a backwards archive scan. Release the database
+    /// lock after each page; never materialize a whole chat or scan a different chat.
+    pub(super) fn older(&self, db: &crate::persistence::Memory, chat: &str, mut before: i64) -> Option<String> {
+        loop {
+            let page = db.conversation_before(chat, before, 64);
+            before = page.first()?.id;
+            let turns: Vec<_> = page.into_iter()
+                .filter(|t| matches!(t.role.as_str(), "user" | "aether"))
+                .map(|t| (t.ts, t.role, t.text)).collect();
+            if let Some(found) = self.find(&turns) { return Some(found); }
+        }
+    }
+
     pub(super) fn find(&self, turns: &[(u64, String, String)]) -> Option<String> {
         let (_, role, text) = turns.iter().rev().find(|(_, role, text)| match self {
             Self::Quote(term) => text.to_lowercase().contains(term) && Self::parse(text).is_none(),

@@ -781,15 +781,17 @@ fn conversations_are_isolated_from_each_other_and_from_the_legacy_table() {
 }
 
 #[test]
-fn a_conversation_lists_the_last_n_oldest_first_and_keeps_only_the_latest_five_hundred() {
+fn universal_history_keeps_originals_beyond_the_recent_window() {
     let m = Memory::open_in_memory().unwrap();
     for i in 0..510u64 { m.conversation_add_turn("tui", "user", &format!("t{i}"), i).unwrap(); }
     m.conversation_add_turn("other", "user", "keep me", 1).unwrap();
     let all = m.conversation_turns("tui", 1_000);
-    assert_eq!((all.len(), all[0].text.as_str(), all[499].text.as_str()), (500, "t10", "t509"));
+    assert_eq!((all.len(), all[0].text.as_str(), all[509].text.as_str()), (510, "t0", "t509"));
     let last = m.conversation_turns("tui", 2);
     assert_eq!(last.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(), ["t508", "t509"]);
-    assert_eq!(m.conversation_turns("other", 10).len(), 1, "trimming one conversation never reaches another");
+    m.conversation_clear_turns("tui").unwrap();
+    assert!(m.conversation_turns("tui", usize::MAX).is_empty());
+    assert_eq!(m.conversation_turns("other", 10).len(), 1, "clearing one conversation never reaches another");
 }
 
 #[test]

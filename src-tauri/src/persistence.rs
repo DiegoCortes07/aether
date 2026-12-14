@@ -26,6 +26,7 @@ mod autonomy_tests;
 pub(crate) mod conversations;
 pub(crate) mod conversation_memory;
 mod chat_sessions;
+pub(crate) mod chat_events;
 #[allow(dead_code)] // Dispatch and the TUI will consume this in later slices.
 pub(crate) mod autonomy_tools;
 #[cfg(test)]
@@ -72,8 +73,8 @@ pub(crate) mod verify_receipts;
 mod verify_receipts_tests;
 
 pub const DB_FILE: &str = "radar_memory.db";
-/// Lines one named conversation keeps (`conversation_add_turn` drops the oldest beyond this).
-pub const CONVERSATION_TURNS_KEPT: usize = 500;
+/// Bound the work of rebuilding a rolling summary, not the lifetime of its originals.
+pub const CONVERSATION_SUMMARY_WINDOW: usize = 500;
 /// Sessions tracked in memory at once; the least recently active one is flushed and dropped beyond this.
 const MAX_TRACKED: usize = 400;
 const MAX_FILES: usize = 50;
@@ -133,6 +134,20 @@ CREATE TABLE IF NOT EXISTS aether_conversation_turns (
   text TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS aether_conversation_turns_by_conversation ON aether_conversation_turns(conversation, id);
+-- Metadata for committed exchanges, never a replacement for the visible rows.
+CREATE TABLE IF NOT EXISTS aether_chat_events (
+  user_turn INTEGER PRIMARY KEY,
+  answer_turn INTEGER NOT NULL,
+  scope INTEGER NOT NULL,
+  requested TEXT NOT NULL,
+  answered TEXT NOT NULL,
+  effort TEXT,
+  reads TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS aether_chat_events_answer ON aether_chat_events(answer_turn);
+CREATE TRIGGER IF NOT EXISTS aether_chat_events_forget AFTER DELETE ON aether_conversation_turns BEGIN
+  DELETE FROM aether_chat_events WHERE user_turn = OLD.id OR answer_turn = OLD.id;
+END;
 CREATE TABLE IF NOT EXISTS aether_turn_tools (
   turn_id INTEGER NOT NULL,
   ts INTEGER NOT NULL,
@@ -1094,20 +1109,24 @@ impl Memory {
         conn.execute_batch("DELETE FROM aether_turns; DELETE FROM aether_conversation_memory WHERE conversation = 'legacy'; VACUUM;").map_err(|e| e.to_string())
     }
 
-    /// Same as `aether_add_turn` for a named conversation (never the legacy `aether_turns`). Two single statements, each its own
-    /// implicit transaction: no read-then-write inside a deferred transaction, so no upgrade to SQLITE_BUSY.
+    /// Named chats keep authorized originals until undo/forget, independently of the prompt window.
     pub fn conversation_add_turn(&self, conversation: &str, role: &str, text: &str, ts: u64) -> Result<(), String> {
+        let text = crate::assistant::redact(text);
         let conn = self.conn.lock().unwrap();
-        conn.execute("INSERT INTO aether_conversation_turns (conversation, ts, role, text) VALUES (?1, ?2, ?3, ?4)", params![conversation, ts as i64, role, text]).map_err(|e| e.to_string())?;
-        // Only the latest lines of this conversation are kept (ids are shared by all conversations, so count per key).
-        conn.execute("DELETE FROM aether_conversation_turns WHERE conversation = ?1 AND id NOT IN (SELECT id FROM aether_conversation_turns WHERE conversation = ?1 ORDER BY id DESC LIMIT ?2)", params![conversation, CONVERSATION_TURNS_KEPT as i64]).map(|_| ()).map_err(|e| e.to_string())
+        conn.execute("INSERT INTO aether_conversation_turns (conversation, ts, role, text) VALUES (?1, ?2, ?3, ?4)",
+            params![conversation, ts as i64, role, text]).map(|_| ()).map_err(|e| e.to_string())
     }
 
     /// The last `n` lines of a named conversation, oldest first.
     pub fn conversation_turns(&self, conversation: &str, n: usize) -> Vec<AetherTurn> {
+        self.conversation_before(conversation, i64::MAX, n)
+    }
+
+    /// Keyset pagination: global ids have gaps; never infer a chat id from an adjacent row.
+    pub(crate) fn conversation_before(&self, conversation: &str, before: i64, n: usize) -> Vec<AetherTurn> {
         let conn = self.conn.lock().unwrap();
-        let Ok(mut stmt) = conn.prepare("SELECT id, ts, role, text FROM (SELECT id, ts, role, text FROM aether_conversation_turns WHERE conversation = ?1 ORDER BY id DESC LIMIT ?2) ORDER BY id ASC") else { return vec![] };
-        stmt.query_map(params![conversation, n as i64], |r| Ok(AetherTurn { id: r.get(0)?, ts: r.get::<_, i64>(1)? as u64, role: r.get(2)?, text: r.get(3)? }))
+        let Ok(mut stmt) = conn.prepare("SELECT id, ts, role, text FROM (SELECT id, ts, role, text FROM aether_conversation_turns WHERE conversation = ?1 AND id < ?3 ORDER BY id DESC LIMIT ?2) ORDER BY id ASC") else { return vec![] };
+        stmt.query_map(params![conversation, i64::try_from(n).unwrap_or(i64::MAX), before], |r| Ok(AetherTurn { id: r.get(0)?, ts: r.get::<_, i64>(1)? as u64, role: r.get(2)?, text: r.get(3)? }))
             .map(|rows| rows.flatten().collect()).unwrap_or_default()
     }
 

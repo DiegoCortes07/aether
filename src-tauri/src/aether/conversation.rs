@@ -268,7 +268,7 @@ impl Aether {
         let removed_ids: Vec<i64> = removed.iter().map(|turn| turn.id).collect();
         super::continuous::remove_undone_pins(&memory, &bound.current, &removed_ids);
         self.thread.portable.clear(Some(&bound.current));
-        let remaining = memory.conversation_turns(&bound.current, crate::persistence::CONVERSATION_TURNS_KEPT);
+        let remaining = memory.conversation_turns(&bound.current, crate::persistence::CONVERSATION_SUMMARY_WINDOW);
         super::continuous::rebuild(&memory, &bound.current, &remaining);
 
         if let Some(id) = undo_audit_id.as_deref() {
@@ -292,7 +292,7 @@ impl Aether {
         }
         let bound = self.bound()?;
         let memory = self.conversation_memory()?;
-        let turns = memory.conversation_turns(&bound.current, crate::persistence::CONVERSATION_TURNS_KEPT);
+        let turns = memory.conversation_turns(&bound.current, crate::persistence::CONVERSATION_SUMMARY_WINDOW);
         if !turns.iter().any(|t| t.role == "user") { return Err(NOTHING_TO_COMPACT.to_owned()); }
         let old = self.current_conversation()?;
         let prompt = compact_prompt(&turns, engine.input_limit(None));
@@ -321,12 +321,12 @@ impl Aether {
         Ok(Compacted { old, new: self.current_conversation()?, engine: used.engine, turns })
     }
 
-    /// `/export`: the current conversation and every turn it keeps (at most `CONVERSATION_TURNS_KEPT`), oldest first.
+    /// `/export`: every saved turn of the current conversation, oldest first.
     /// Reads only.
     pub fn conversation_export(&self) -> Result<(Conversation, Vec<AetherTurn>), String> {
         let bound = self.bound()?;
         let memory = self.conversation_memory()?;
-        let turns = memory.conversation_turns(&bound.current, crate::persistence::CONVERSATION_TURNS_KEPT);
+        let turns = memory.conversation_turns(&bound.current, usize::MAX);
         Ok((self.current_conversation()?, turns))
     }
 
