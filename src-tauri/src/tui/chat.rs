@@ -121,6 +121,7 @@ pub(super) mod usage_card;
 mod tests;
 
 pub(super) use panel::{Panel, Request, Submit, QUIT_WAIT};
+pub(super) use panel::InspectorMemory;
 pub(super) use selector::Pick;
 pub(super) use usage_card::UsageCard;
 use panel::{Activity, Waiting};

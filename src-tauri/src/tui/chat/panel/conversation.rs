@@ -189,6 +189,7 @@ impl Panel {
     /// waiting (a switch drops it, or refuses while one waits) and nothing for `/retry` (that message was another
     /// conversation's).
     pub(super) fn show_turns(&mut self, turns: &[AetherTurn]) {
+        self.origins = Default::default();
         self.log.show_history(turns);
         self.arrivals.clear();
         self.last_submitted = None;
@@ -204,6 +205,7 @@ impl Panel {
     pub(super) fn drop_exchange(&mut self, removed: &[AetherTurn], restored_files: &[PathBuf]) {
         let user = removed.iter().find(|t| t.role == "user").map(|t| t.text.as_str()).unwrap_or_default();
         let on_screen = self.log.drop_exchange(user);
+        self.origins = Default::default();
         self.arrivals.clear();
         self.rendered.take();
         self.scroll.set(0);
@@ -264,7 +266,7 @@ fn run(engine: &dyn Engine, command: Conv, export: Option<ExportJob>) -> Result<
                 "Resumida con el modelo ({}): sigues en {}, que empieza con ese resumen; {} sigue guardada (/resume).",
                 done.engine, label(&done.new), label(&done.old),
             );
-            Ok(Finished { note: Some(note), effect: Some(Effect::Switched(done.turns)), ..Finished::default() })
+            Ok(Finished { note: Some(note), effect: Some(Effect::Compacted(done.turns)), ..Finished::default() })
         }
         Conv::Export(typed) => {
             let job = export.ok_or_else(|| refusal(NO_EXPORTS, name))?;

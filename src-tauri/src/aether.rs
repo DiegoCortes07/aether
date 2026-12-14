@@ -239,6 +239,8 @@ pub type EventSink = Arc<dyn Fn(&AetherEvent) + Send + Sync>;
 pub(crate) enum ConsoleMessage {
     Merge(merge_activity::Update),
     Context(history_window::Window),
+    /// Ephemeral display receipt. Not persisted, parsed from prose or shared with a provider.
+    ResponseOrigin { model: String, effort: Option<String>, continuity: &'static str },
     StepAttended(String),
     Event(ConsoleEvent),
     MissionCard { card: mission_card::MissionCard, launch: bool },
@@ -3164,6 +3166,7 @@ impl Aether {
                 sticky = Some(used.engine);
                 self.thread.portable.answered(used.engine, &r.model, r.usage.as_ref(), portable::Route::Envelope);
             }
+            let reported_model = attempt.as_ref().ok().map(|response| response.model.clone());
             let reply = match attempt {
                 Ok(r) => parse_reply(&r.response),
                 Err(e) if e.code == "cancelled" => return Ok(finish(&self.stopped(&sources, omitted, shortened, "Me detuve.", "cancelado"))),
@@ -3280,6 +3283,13 @@ impl Aether {
                 }
                 self.publish_tasks(Vec::new());
                 self.state("hablando");
+                if let Some(model) = reported_model.filter(|_| !reply.say.trim().is_empty()) {
+                    self.emit_console_block(|| ConsoleMessage::ResponseOrigin {
+                        effort: engine.provider_for(used.engine).filter(|p| p.model() == model).and_then(|p| p.effort()),
+                        model,
+                        continuity: if kept < history.len() { "contexto local parcial" } else { "contexto local enviado" },
+                    });
+                }
                 self.publish_turn_say(text.clone(), true, save_transcript);
                 // What the answer leaves to the user to choose (chat-decision-selector S1b), right after the words it
                 // belongs to. Never stored and never part of the returned reply: an offer of this moment only.
