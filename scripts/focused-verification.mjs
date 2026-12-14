@@ -1,6 +1,7 @@
+import { createHash, randomBytes } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import {
-  lstat, readFile, realpath,
+  lstat, mkdir, open, readFile, readdir, realpath, rename, unlink,
 } from 'node:fs/promises';
 import path from 'node:path';
 
@@ -12,6 +13,11 @@ function safeRelative(value) {
   if (path.posix.isAbsolute(value) || /^[A-Za-z]:/.test(value)) return false;
   const parts = value.split('/');
   return parts.every(part => part && part !== '.' && part !== '..') && path.posix.normalize(value) === value;
+}
+
+function inside(root, candidate) {
+  const relative = path.relative(root, candidate);
+  return relative === '' || (!relative.startsWith(`..${path.sep}`) && relative !== '..' && !path.isAbsolute(relative));
 }
 
 async function regularFile(root, relative, allowMissing = false) {
@@ -162,4 +168,162 @@ export async function selectTests(root, base) {
   }
   for (const file of selected) if (!(await regularFile(projectRoot, file))) return null;
   return [...selected].sort((a, b) => a < b ? -1 : a > b ? 1 : 0);
+}
+
+function stable(value) {
+  if (Array.isArray(value)) return `[${value.map(stable).join(',')}]`;
+  if (value && typeof value === 'object') return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${stable(value[key])}`).join(',')}}`;
+  return JSON.stringify(value);
+}
+
+function hashParts(parts) {
+  const hash = createHash('sha256');
+  for (const part of parts) {
+    const bytes = Buffer.isBuffer(part) ? part : Buffer.from(String(part));
+    hash.update(String(bytes.length)); hash.update(':'); hash.update(bytes);
+  }
+  return hash.digest('hex');
+}
+
+async function projectDigest(root) {
+  const parts = [`project:${process.platform}:${process.arch}`];
+  let remaining = 256 * 1024 * 1024;
+  async function visit(directory, relative) {
+    const children = await readdir(directory, { withFileTypes: true });
+    children.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+    for (const child of children) {
+      if (!relative && child.name === '.git') continue;
+      const name = relative ? `${relative}/${child.name}` : child.name;
+      if (child.isSymbolicLink() || parts.length > 50000) throw new Error('unsafe or oversized tree');
+      const full = path.join(directory, child.name);
+      const before = await lstat(full);
+      if (child.isDirectory() && before.isDirectory()) {
+        parts.push(`dir:${name}:${before.mode & 0o7777}`);
+        await visit(full, name);
+      }
+      else if (child.isFile() && before.isFile()) {
+        remaining -= before.size;
+        if (remaining < 0 || before.size > 32 * 1024 * 1024) throw new Error('oversized inputs');
+        const bytes = await readFile(full);
+        const after = await lstat(full);
+        if (before.dev !== after.dev || before.ino !== after.ino || before.size !== after.size ||
+            before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs || before.mode !== after.mode) throw new Error('file changed while hashing');
+        parts.push(`file:${name}:${before.mode & 0o7777}`, hashParts([bytes]));
+      }
+      else throw new Error('unsupported filesystem entry');
+    }
+  }
+  await visit(root, '');
+  return hashParts(parts);
+}
+
+async function outsideCache(projectRoot, cacheDir) {
+  if (typeof cacheDir !== 'string' || !path.isAbsolute(cacheDir) || inside(projectRoot, cacheDir)) return null;
+  try {
+    await mkdir(cacheDir, { recursive: true, mode: 0o700 });
+    const canonical = await realpath(cacheDir);
+    const stat = await lstat(cacheDir);
+    if (!stat.isDirectory() || stat.isSymbolicLink() || canonical !== path.resolve(cacheDir) || inside(projectRoot, canonical)) return null;
+    if (process.platform !== 'win32' && (stat.mode & 0o077) !== 0) return null;
+    return canonical;
+  } catch { return null; }
+}
+
+async function executableDigest(command) {
+  if (typeof command !== 'string' || !path.isAbsolute(command)) return null;
+  try {
+    const stat = await lstat(command);
+    if (!stat.isFile() || stat.isSymbolicLink()) return null;
+    const canonical = await realpath(command);
+    if (canonical !== path.resolve(command)) return null;
+    return hashParts([canonical, await readFile(canonical)]);
+  } catch { return null; }
+}
+
+async function cacheRead(cacheDir, digest) {
+  const file = path.join(cacheDir, `${digest}.json`);
+  try {
+    const stat = await lstat(file);
+    if (!stat.isFile() || stat.isSymbolicLink() || (process.platform !== 'win32' && (stat.mode & 0o077) !== 0)) return false;
+    const entry = JSON.parse(await readFile(file, 'utf8'));
+    return entry.version === 1 && entry.digest === digest && entry.status === 0;
+  } catch { return false; }
+}
+
+async function cacheWrite(cacheDir, digest) {
+  const destination = path.join(cacheDir, `${digest}.json`);
+  const temporary = path.join(cacheDir, `.${randomBytes(16).toString('hex')}.tmp`);
+  let handle;
+  try {
+    handle = await open(temporary, 'wx', 0o600);
+    await handle.writeFile(JSON.stringify({ version: 1, digest, status: 0 }));
+    await handle.sync();
+    await handle.close(); handle = null;
+    await rename(temporary, destination);
+  } catch {
+    if (handle) await handle.close().catch(() => {});
+    await unlink(temporary).catch(() => {});
+  }
+}
+
+function commandDeclaration(map, command, args) {
+  if (!Array.isArray(map.reusableCommands)) return null;
+  const testPaths = new Set(Object.values(map.files).flatMap(value => value.tests));
+  return map.reusableCommands.find(entry => entry && entry.pure === true &&
+    typeof entry.id === 'string' && entry.id.length > 0 && entry.command === command &&
+    Array.isArray(entry.args) && entry.args.every(value => typeof value === 'string') &&
+    (stable(entry.args) === stable(args) || (entry.appendTests === true && args.length > entry.args.length &&
+      stable(args.slice(0, entry.args.length)) === stable(entry.args) &&
+      args.slice(entry.args.length).every(test => testPaths.has(test)) &&
+      new Set(args.slice(entry.args.length)).size === args.length - entry.args.length)) &&
+    Array.isArray(entry.inputs) && entry.inputs.length > 0 && entry.inputs.every(safeRelative) &&
+    Array.isArray(entry.dependencies) && entry.dependencies.every(safeRelative));
+}
+
+/** Run an explicitly approved command, reusing only a demonstrated project-wide pure result. */
+export async function runFocused({ root, command, args, env, cacheDir, execute } = {}) {
+  const run = async () => {
+    try {
+      const status = await execute();
+      return { status: Number.isInteger(status) ? status : 1, reused: false };
+    } catch { return { status: 1, reused: false }; }
+  };
+  if (typeof execute !== 'function' || !Array.isArray(args) || !args.every(value => typeof value === 'string') ||
+      !env || typeof env !== 'object' || Array.isArray(env) || Object.values(env).some(value => typeof value !== 'string')) return run();
+  const projectRoot = await verifiedRoot(root);
+  if (!projectRoot) return run();
+  const map = await loadMap(projectRoot);
+  const declaration = map && commandDeclaration(map, command, args);
+  if (!declaration || declaration.dependencies.some(file => !Object.hasOwn(map.files, file))) return run();
+  for (const file of declaration.inputs) if (!(await regularFile(projectRoot, file))) return run();
+  for (const file of declaration.dependencies) if (!(await regularFile(projectRoot, file))) return run();
+  const toolHash = await executableDigest(command);
+  const cacheRoot = await outsideCache(projectRoot, cacheDir);
+  if (!toolHash || !cacheRoot) return run();
+  let before;
+  try { before = await projectDigest(projectRoot); } catch { return run(); }
+  const environment = () => {
+    const all = { ...process.env, ...env };
+    delete all.AETHER_BUILD_SEMAPHORE_HELD;
+    return stable(all);
+  };
+  const completeEnvironment = environment();
+  const unchanged = async () => before === await projectDigest(projectRoot) &&
+    toolHash === await executableDigest(command) && completeEnvironment === environment() &&
+    stable(map) === stable(await loadMap(projectRoot));
+  const identity = hashParts([
+    'focused-result-v1', path.resolve(projectRoot), process.platform, process.arch,
+    toolHash, stable(args), completeEnvironment, before,
+    stable(declaration.inputs), stable(declaration.dependencies),
+  ]);
+  if (await cacheRead(cacheRoot, identity)) {
+    try {
+      if (await unchanged()) return { status: 0, reused: true };
+    } catch { /* Run normally when the second snapshot cannot be proven. */ }
+  }
+  const result = await run();
+  try {
+    if (result.status === 0 && await unchanged()) await cacheWrite(cacheRoot, identity);
+  } catch { /* No reuse without a stable snapshot. */ }
+  return result;
 }
