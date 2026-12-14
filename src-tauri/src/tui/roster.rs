@@ -619,7 +619,7 @@ fn animation_families(tree: &[TreeLine]) -> impl Iterator<Item = (&RadarRow, Ran
 }
 
 /// Drawing and hit testing must see the same sessions in the same order.
-fn orbit_families(tree: &[TreeLine]) -> impl Iterator<Item = (&RadarRow, Range<usize>)> {
+pub(super) fn orbit_families(tree: &[TreeLine]) -> impl Iterator<Item = (&RadarRow, Range<usize>)> {
     animation_families(tree).filter(|(row, _)| !row.done)
 }
 
