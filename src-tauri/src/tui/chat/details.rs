@@ -1,13 +1,40 @@
 //! Only the projection is folded. The cache still owns the complete Markdown rows;
 //! identical answers share those rows but do not share their open sections.
 use super::{base, Line, Modifier, Span, LAVENDER};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 #[derive(Default, Debug)]
 pub(super) struct Details {
     pub replies: VecDeque<Expansion>,
     pub focus: Option<(usize, usize)>,
     pub searching: bool,
+    /// Presentation-only answer annotations keyed by their current log entry index.
+    pub answer_meta: HashMap<usize, AnswerMeta>,
+    /// Long user entries expanded by the existing detail-toggle input path.
+    pub user_expanded: HashSet<usize>,
+}
+
+impl Details {
+    /// Metadata follows its entry when an earlier divider or temporary row moves.
+    pub(super) fn entry_shift(&mut self, at: usize, inserted: bool) {
+        let remap = |index: usize| {
+            if index < at { Some(index) }
+            else if inserted { Some(index + 1) }
+            else if index == at { None }
+            else { Some(index - 1) }
+        };
+        self.answer_meta = std::mem::take(&mut self.answer_meta).into_iter()
+            .filter_map(|(index, meta)| remap(index).map(|i| (i, meta))).collect();
+        self.user_expanded = std::mem::take(&mut self.user_expanded).into_iter()
+            .filter_map(remap).collect();
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct AnswerMeta {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub elapsed_ms: Option<u64>,
 }
 
 #[derive(Default, Debug)]
@@ -22,6 +49,8 @@ pub(super) struct Heading {
     pub first: usize,
     pub body: usize,
     pub end: usize,
+    /// Number of citation links in a source footer; `None` when the body has no countable references.
+    pub source_count: Option<usize>,
 }
 
 // Errors and confirmation cards never enter this projection. In free-form replies,
@@ -49,9 +78,12 @@ pub(super) fn eligible(text: &str, rows: usize, headings: &mut Vec<Heading>) {
         let lines = &source[heading.source..next];
         let title = lines[0].trim_start_matches([' ', '\t', '#', '*', '_', '`']).to_lowercase();
         let protected = ["conclusi", "resumen", "conclusion", "summary", "respuesta", "fuentes", "resultado"]
-            .iter().any(|word| title.starts_with(word));
+            .iter().any(|word| title.starts_with(word) && *word != "fuentes");
         let urgent = lines.iter().any(|line| needs_attention(line));
-        if !short && !protected && !urgent && !title.is_empty() && lines[1..].iter().any(|s| !s.trim().is_empty()) {
+        let sources = title.starts_with("fuentes").then(|| count_sources(&lines[1..])).flatten();
+        heading.source_count = sources;
+        let source_footer = sources.is_some_and(|count| count > 0);
+        if (!short || source_footer) && (!protected || source_footer) && !urgent && !title.is_empty() && lines[1..].iter().any(|s| !s.trim().is_empty()) {
             heading.end = end;
         }
         next = heading.source;
@@ -61,6 +93,17 @@ pub(super) fn eligible(text: &str, rows: usize, headings: &mut Vec<Heading>) {
         if source[..first.source].iter().all(|line| line.trim().is_empty()) { first.end = 0; }
     }
     headings.retain(|h| h.first > 0 && h.body < h.end);
+}
+
+fn count_sources(lines: &[&str]) -> Option<usize> {
+    let links: usize = lines.iter().map(|line| line.match_indices("](").count()).sum();
+    if links > 0 { return Some(links); }
+    let items = lines.iter().filter(|line| {
+        let line = line.trim();
+        line.starts_with("- ") || line.starts_with("* ") || line.starts_with("+ ")
+            || line.starts_with("[1]") || line.starts_with("[2]") || line.starts_with("[3]")
+    }).count();
+    (items > 0).then_some(items)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,7 +130,12 @@ impl View<'_> {
             let first = out.len();
             out.extend_from_slice(&rows[h.first..h.body]);
             // The mark replaces the two-cell indent, never the title's text.
-            out[first].spans[1] = Span::styled(if expanded { "▾ " } else { "▸ " }, base().fg(LAVENDER).add_modifier(Modifier::BOLD));
+            if let Some(count) = h.source_count {
+                out[first].spans.truncate(2);
+                out[first].spans.push(Span::styled(format!("{} {count} fuentes consultadas", if expanded { "▾" } else { "▸" }), base().fg(LAVENDER).add_modifier(Modifier::BOLD)));
+            } else {
+                out[first].spans[1] = Span::styled(if expanded { "▾ " } else { "▸ " }, base().fg(LAVENDER).add_modifier(Modifier::BOLD));
+            }
             // Relative row here. The log converts it to a bottom-relative offset.
             self.titles.push(Title { id: (self.reply, h.source), up: first, height: h.body - h.first });
             from = if expanded { h.body } else { h.end };

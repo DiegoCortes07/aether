@@ -1,6 +1,6 @@
 # Panel izquierdo de agentes: propuestas para distinguir «qué hace cada uno»
 
-> **Estado: solo diseño.** No hay cambios de código ni de interfaz. Origen: `odd/tasks/modelos-auto-y-panel-agentes.md` (S6, tarea T5).
+> **Estado: implementado en T2.** El riel usa tarjetas de tres líneas con identidad/modelo disponibles, el apodo estable derivado de la primera tarea observada, y estado/antigüedad legibles; las familias que requieren atención suben sin separar sus subagentes. `Terminados` solo contiene sesiones marcadas como completadas; `Recientes` contiene sesiones realmente observadas en reposo/interrumpidas dentro de la ventana existente. Ambas secciones son plegables por ID estable; el radar clásico conserva su fila. Origen: `odd/tasks/modelos-auto-y-panel-agentes.md` (S6, tarea T5).
 
 ## 1. El problema
 

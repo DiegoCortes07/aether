@@ -80,6 +80,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 mod autonomy;
+mod answers;
+mod inspector;
+pub(in crate::tui) use inspector::InspectorMemory;
 mod budget;
 mod bang;
 mod conversation;
@@ -209,6 +212,9 @@ const CLIPBOARD_NOTE_TTL: Duration = Duration::from_secs(3);
 
 /// What the panel needs from AETHER; `aether::Aether` is the real one.
 pub(in crate::tui) trait Engine: Send + Sync + 'static {
+    fn alternative(&self, _answer: &str) -> Result<(String, String), String> {
+        Err("Este motor no admite alternativas de texto.".into())
+    }
     /// One whole turn; the error is the text to show.
     /// `session` is the Radar row the user has selected (full id), given to the model as context, never as a command.
     fn say(&self, text: &str, session: Option<&str>) -> Result<(), String>;
@@ -316,6 +322,9 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
 }
 
 impl Engine for aether::Aether {
+    fn alternative(&self, answer: &str) -> Result<(String, String), String> {
+        self.regenerate_text(answer)
+    }
     fn live_memory(&self) -> Option<Arc<crate::persistence::Memory>> { self.live_memory() }
     fn live_roots(&self) -> Vec<String> { self.roots() }
     fn say(&self, text: &str, session: Option<&str>) -> Result<(), String> {
@@ -448,12 +457,15 @@ pub(in crate::tui) enum Request {
 /// What a finished job changes in the panel itself (S13).
 #[derive(Debug)]
 enum Effect {
+    Alternative(String, String),
     /// `/watch <agente>`: watch this host terminal (its exact id, without `t-`).
     Watch(String),
     /// `/profile <perfil>`: the Gentle Shell profile of `/new gentle-shell` for the rest of this run.
     Profile(String),
     /// S12 `/reset`, `/resume`: the current conversation changed; the screen shows these turns of it instead.
     Switched(Vec<AetherTurn>),
+    /// Only a successful /compact creates a new conversation from a summary.
+    Compacted(Vec<AetherTurn>),
     /// S12 `/undo`: these stored lines were deleted (the user's first) and any restored files; the screen drops them too.
     Undone(Vec<AetherTurn>, Vec<std::path::PathBuf>),
 }
@@ -561,6 +573,7 @@ struct Turn {
 }
 
 pub(in crate::tui) struct Panel {
+    origins: answers::Origins,
     pub(in crate::tui) merges: super::merge::Strip,
     log: Log,
     /// What arrived while it was looked at and still settles: since when, and the frame it is drawn at. One of a kind.
@@ -752,7 +765,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     pub(in crate::tui) fn new(engine: Arc<dyn Engine>, events: Receiver<AetherEvent>) -> Self {
         let log = Log::default();
         let edits = engine.edits_enabled();
-        Self { edits, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: Some(engine), events: Some(Box::new(move || events.try_recv().map(PanelEvent::Plain))), tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), question: None, waiting: None, scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None }
+        Self { origins: Default::default(), edits, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: Some(engine), events: Some(Box::new(move || events.try_recv().map(PanelEvent::Plain))), tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), question: None, waiting: None, scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None }
     }
 
     /// `/provider <name>` (T10, S10, S11): saves the choice through the assistant (one audited, atomic write), reads it back, and
@@ -1236,6 +1249,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         };
         self.note = None;
         self.state = state;
+        self.origins.reset_turn();
         (self.frame, self.cancelling, self.using) = (0, false, None);
         // A new turn: the options the last answer left no longer wait (chat-decision-selector S2d). A message that
         // chose one lights its button right after (`send_now`).
@@ -1703,7 +1717,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     pub(in crate::tui) fn unavailable(reason: &str) -> Self {
         let mut log = Log::default();
         log.push(Entry::Notice(reason.to_owned()));
-        Self { edits: false, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: None, events: None, tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), question: None, waiting: None, scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None }
+        Self { origins: Default::default(), edits: false, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: None, events: None, tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), question: None, waiting: None, scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None }
     }
 
     /// First run: one non-blocking note suggesting `/setup`, only while `none_ready` and never after it was shown once. The offer
@@ -2454,12 +2468,13 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         let mut drained = true;
         // What these events brought into view (`arrive`); `None`: everything before it left the screen.
         let mut arrived: Vec<Option<super::Arrival>> = Vec::new();
-        if let Some(events) = &self.events {
+        if self.events.is_some() {
             for taken in 0..=MAX_PER_TICK {
                 if taken == MAX_PER_TICK {
                     drained = false;
                     break;
                 }
+                let Some(events) = &self.events else { break };
                 let (event, at, argument, measured) = match events() {
                     Ok(PanelEvent::Plain(event)) => (event, None, None, None),
                     Ok(PanelEvent::Omitted(omitted)) => {
@@ -2485,6 +2500,12 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                     }
                     Ok(PanelEvent::Console(aether::ConsoleMessage::Context(window))) => {
                         changed |= self.log.show_window(window);
+                        self.origins.partial = self.log.entries.iter().any(|entry| matches!(entry, Entry::Context(d) if d.cut));
+                        continue;
+                    }
+                    Ok(PanelEvent::Console(aether::ConsoleMessage::ResponseOrigin { model, effort, continuity })) => {
+                        self.record_origin(&model, effort.as_deref(), continuity);
+                        changed = true;
                         continue;
                     }
                     Ok(PanelEvent::Console(aether::ConsoleMessage::Merge(update))) => {
@@ -2590,6 +2611,11 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                                     self.rendered.get_mut().as_ref().is_some_and(|(_, _, noted)| noted.draft_rows > self.view.get().1));
                             let replies = self.log.details.replies.len();
                             let applied = self.log.apply(&event);
+                            if applied && matches!(event, AetherEvent::Say { is_final: true, .. })
+                                && matches!(self.log.entries.back(), Some(Entry::Aether { is_final: true, .. })) {
+                                let elapsed = self.turn.as_ref().map(|t| t.started.elapsed().as_millis() as u64);
+                                self.mark_response(elapsed);
+                            }
                             if reading && self.log.details.replies.len() > replies {
                                 if let Some(last) = self.log.details.replies.back_mut() { last.keep_reading = true; }
                             }
@@ -2622,6 +2648,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     /// Joins the turn if `poll` already read its result.
     fn finish_turn(&mut self) -> bool {
         let Some(result) = self.turn.as_mut().and_then(|t| t.result.take()) else { return false };
+        let elapsed = self.turn.as_ref().map(|t| t.started.elapsed().as_millis() as u64);
         let (mut resendable, mut spoken, mut call) = (false, false, None);
         if let Some(turn) = self.turn.take() {
             (resendable, spoken, call) = (turn.resendable, turn.voice, turn.call.take());
@@ -2644,6 +2671,13 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                 self.requests.extend(request);
                 self.note = note;
                 match effect {
+                    Some(Effect::Alternative(text, model)) => {
+                        self.log.push(Entry::Notice("↻ Alternativa · solo texto · no se guardó en el historial".into()));
+                        self.log.push(Entry::Aether { text, is_final: true });
+                        let index = self.log.entries.len() - 1;
+                        self.log.annotate_answer(index, crate::assistant::valid_model(&model).then_some(model), None, elapsed);
+                        self.rendered.take();
+                    }
                     Some(Effect::Watch(id)) => {
                         let list = self.host.as_ref().and_then(|h| h.latest_after(None)).map(|(_, list)| list);
                         if !self.watch.add(id.clone(), list.as_deref()) { self.note = Some(format!("Ya vigilas t-{id}.")); }
@@ -2652,6 +2686,12 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                     Some(Effect::Switched(turns)) => {
                         self.pending_tasks.clear();
                         self.show_turns(&turns);
+                    }
+                    Some(Effect::Compacted(turns)) => {
+                        let count = self.origins.compactions.saturating_add(1);
+                        self.pending_tasks.clear();
+                        self.show_turns(&turns);
+                        self.origins.compactions = count;
                     }
                     Some(Effect::Undone(removed, restored)) => self.drop_exchange(&removed, &restored),
                     None => {}

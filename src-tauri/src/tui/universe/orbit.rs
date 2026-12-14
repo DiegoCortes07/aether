@@ -35,7 +35,7 @@ const PLANET_AT: (usize, usize) = (1, 6);
 /// The orbit's line: barely lighter than the night.
 pub(in crate::tui) const TRACK: Color = Color::Rgb(27, 29, 64);
 /// The stretch of the orbit a live run has done: cyan, half into the night.
-pub(in crate::tui) const ARC: Color = Color::Rgb(56, 117, 144);
+pub(in crate::tui) const ARC: Color = Color::Rgb(49, 113, 121);
 /// Animation frames (`motion::FRAME`, 100 ms) a working moon stays on one pixel of the orbit: 0.7 s, so it goes round
 /// in about three quarters of a minute.
 pub(in crate::tui) const FRAMES_PER_STEP: u64 = 7;
@@ -132,6 +132,11 @@ impl Leg {
     pub(in crate::tui) fn place(self, frame: Option<u64>) -> usize {
         let len = path().len() as u64;
         ((self.home as u64 % len + self.frames(frame) / FRAMES_PER_STEP % len) % len) as usize
+    }
+
+    /// The exact half-block pixel occupied by this satellite at `frame`, shared by drawing and mouse hit-testing.
+    pub(in crate::tui) fn position(self, frame: Option<u64>) -> (usize, usize) {
+        path()[self.place(frame)]
     }
 }
 

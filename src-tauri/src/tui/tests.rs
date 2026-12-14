@@ -1737,7 +1737,7 @@ mod visual {
     const NOW: u64 = 10_000_000_000;
     const ROSE: Color = Color::Rgb(255, 46, 136);
     const TERRACOTTA: Color = Color::Rgb(244, 140, 95);
-    const SELECTED: Color = Color::Rgb(26, 32, 54);
+    const SELECTED: Color = theme::SELECTED_BG;
 
     fn session(agent: Agent, source: Option<&str>, id: &str, kind: Kind, age_ms: u64, project: &str) -> AgentEvent {
         let mut e = AgentEvent::new(agent, id, NOW - age_ms, kind);
@@ -7265,6 +7265,7 @@ fn the_rail_interface_draws_no_hud_row_and_no_box_but_the_inputs_and_says_nothin
     assert!(rows[39].contains('╭') && rows[41].contains('╰'), "the input box sits over the hints: {rail}");
     assert!(rows[1].starts_with("  ▀▀▀ ▀▀▀ ▀▀▀"), "AETHER in pixels over the rail: {rail}");
     assert!(!rail.contains(crate::version::VERSION), "no status bar: {rail}");
+    assert!(rows[0].contains("AGENTES · sin lectura"), "a missing observation is not a count of zero: {rail}");
     // The right column (S10): the planet in its orbit at the top, the quotas from row 16 on.
     let right = |row: &str| row.chars().skip(111).collect::<String>();
     assert!(rows[1..14].iter().filter(|row| right(row).contains('▀') || right(row).contains('▄')).count() >= 10, "{rail}");
@@ -7296,9 +7297,9 @@ fn over_the_chat_the_rail_says_the_mode_in_force_and_nothing_of_the_observer_or_
         interface::set(interface::Interface::Classic);
         screen(&terminal).lines().nth(1).unwrap().chars().skip(27).take(83).collect::<String>()
     };
-    assert_eq!(draw(&panel).trim(), "", "nothing but the engine, which this panel has none of");
+    assert_eq!(draw(&panel).trim(), "✦ Aether", "the brand alone when no engine is configured");
     panel.run_command_scoped("plan on", None);
-    assert_eq!(draw(&panel).trim(), "PLAN");
+    assert_eq!(draw(&panel).split_whitespace().collect::<Vec<_>>(), ["✦", "Aether", "PLAN"]);
 }
 
 /// «Riel · Órbita» marks its three zones with a constellation, not with boxes: under the row over the chat a rule joins

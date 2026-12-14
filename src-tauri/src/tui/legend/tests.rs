@@ -74,12 +74,17 @@ fn every_sample_is_a_piece_of_a_real_list_with_the_style_the_list_gives_it() {
         RadarRow { nick: Some("tests".into()), tool: Some("Edit".into()), ..session("n", 0, "claude", "p", "working", 0) },
         RadarRow { tool: Some("Read".into()), ..session("n2", 0, "claude", "p", "working", 0) },
         RadarRow { tool: Some("Bash".into()), ..session("n3", 0, "claude", "p", "working", 0) },
+        RadarRow { nick: Some("permission".into()), ..session("p1", 0, "claude", "p", "waiting-permission", 3) },
+        RadarRow { nick: Some("question".into()), ..session("p2", 0, "claude", "p", "waiting-answer", 2) },
+        RadarRow { nick: Some("rest".into()), ..session("p3", 0, "claude", "p", "idle", 50) },
+        RadarRow { nick: Some("failed".into()), ..session("p4", 0, "claude", "p", "error", 4) },
+        RadarRow { nick: Some("tool".into()), ..session("p5", 0, "claude", "p", "running-tool", 0) },
         session("f1", 0, "claude", "proyecto", "working", 5),
         session("f2", 0, "claude", "proyecto", "working", 6),
     ];
     let folded: HashSet<String> = [header_id(Some("proyecto"))].into();
     let list = roster::roster(&tree(&fleet, &folded), None, 200);
-    // The chips are drawn by both lists; the radar names them only on a row with a nickname or a tool.
+    // The classic radar still draws chips for named sessions; Riel spells out the activity.
     let rail = roster::rail(&tree(&fleet, &folded), None, 24);
     let on_the_radar: Vec<&Span> = list.marks.iter().chain(&rail.marks).flat_map(|mark| &mark.spans).collect();
     for (sample, what) in rows() {

@@ -553,6 +553,11 @@ fn a_delegation_launch_choice_ranks_its_agent_tabs_by_the_delegated_task_not_by_
     let purpose = parts.iter().position(|p| p.label == "Para qué (Claude Code)" && p.text == "revisa el diff de la rama").expect("the card says what the agent is for");
     let pointer = parts.iter().position(|p| p.label.starts_with("Tarea para ") && p.text.starts_with("Lee primero el handoff: ")).expect("and what it is typed");
     assert!(purpose < pointer, "{parts:?}");
+    let instructions = parts.iter().find(|p| p.label == "Instrucciones de la misión").expect("the full brief is visible before approval");
+    for field in ["SYNTHETIC_CONTEXT", "No edites", "Lista", "Leer el diff", "Hallazgos con evidencia"] {
+        assert!(instructions.text.contains(field), "missing {field}");
+    }
+    assert!(!instructions.text.contains("## partial_diff") && !instructions.text.contains("## files_read"));
     let _ = std::fs::remove_dir_all(&root);
 }
 
