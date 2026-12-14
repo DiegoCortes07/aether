@@ -657,6 +657,20 @@ fn quote_selection_is_bounded_and_empty_enter_does_not_send_it() {
 }
 
 #[test]
+fn ctrl_c_dismisses_the_quote_without_losing_the_draft_or_quoting_the_next_message() {
+    for draft in ["", "Sobre esto: "] {
+        let mut s = typing();
+        type_str(&mut s, draft);
+        s.set_quote("Puedes reanudarlo aquí.");
+        assert_eq!(s.handle(ctrl_c()), Action::Redraw);
+        assert_eq!(s.quote, None);
+        assert_eq!(s.text(), draft);
+        type_str(&mut s, "¿Cómo?");
+        assert_eq!(s.handle(key(K::Enter)), Action::Submit(format!("{draft}¿Cómo?")));
+    }
+}
+
+#[test]
 fn layered_answers_use_only_plain_alt_in_the_composer() {
     let mut s = State::default();
     s.handle(ch('i'));

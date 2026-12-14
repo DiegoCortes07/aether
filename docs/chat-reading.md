@@ -43,8 +43,9 @@ Close search to restore your open sections. Folding never edits the answer:
 
 1. In chat input focus, drag across text in one completed reply and release.
    This still copies the selection as before.
-2. Press **Alt+C**. A preview appears above the input. Press **Alt+C** again
-   without selecting anything to remove it, or select another passage to replace it.
+2. Press **Alt+C**. A preview appears above the input. Press **Ctrl+C** to
+   remove the quote without losing your draft. **Alt+C** with nothing selected
+   also removes it. To replace it, select another passage and press **Alt+C**.
 3. Type your question and press **Enter**. The quote is ordinary user text,
    not a command or a separate request. For example:
 

@@ -5004,7 +5004,7 @@ fn render_input(frame: &mut Frame, state: &State, area: Rect, bar: &'static [sho
     let mut area = area;
     if let Some(quote) = state.quote.as_deref().filter(|_| wraps_draft(state) && area.height > 1
         && state.secret.is_none() && state.modal.is_none() && state.search_view().is_none() && state.find_query().is_none()) {
-        let hint = if area.width >= 46 { "  Alt+G original · Alt+C quitar" } else if area.width >= 30 { "  Alt+C quitar" } else { "" };
+        let hint = if area.width >= 46 { "  Alt+G original · Ctrl+C quitar" } else if area.width >= 30 { "  Ctrl+C quitar" } else { "" };
         let preview = commands::clip(&quote.replace('\n', " "), usize::from(area.width).saturating_sub(5 + hint.len()));
         let line = Line::from(vec![
             Span::styled("▎ ", Style::new().fg(theme::LAVENDER)),
