@@ -227,14 +227,30 @@ Closing the view or Aether only detaches/disconnects, never kills hosted process
 
 ### See what AETHER sent an agent (`h`, 2026-12-04)
 
-`h` on the radar, with the agent selected, opens the request AETHER sent it in the help window (same size, keys and
-scroll; the input row badge says `HANDOFF`; Esc or `q` closes it). `Aether::sent_request` finds the mission by the
+`h` on the radar, with the agent selected, opens the request AETHER sent it on a sheet of its own (`tui/handoff.rs`), in
+the place of the help window and with its keys (the input row badge says `HANDOFF`; Esc or `q` closes it). `Aether::sent_request` finds the mission by the
 host terminal it started (`Mission::hosted`) or by the handoff the session's first prompt points to
 (`agents::handoff_mission`), never by a guess. It shows the mission's handoff
 (`%LOCALAPPDATA%agent-radaraetherhandoffs<id>.md`), read with the same guards and redaction as the agents' own
 reads (`HandoffStore::read`, at most 128 KiB, then `[truncado]`), titled `Handoff · <slug> (<id>)`; a handoff of an
 earlier run is titled by its id. A mission without a handoff shows the task it typed, titled
 `Petición enviada · <slug> (<id>)`. A session AETHER did not launch says why in the chat instead.
+
+How the sheet is laid out:
+
+- **First row.** The agent in its colour, its model and its project.
+- **Index**, at the left: the sections the handoff has, by their Spanish names («Objetivo», «Contexto», «Condiciones»…).
+  The one on screen is lit. Tab and Shift+Tab go by sections and a click on one goes to it. Without 88 cells inside the
+  sheet there is no index and the first row says the section and its number instead.
+- **Text.** Each section under its name on a rule, its Markdown drawn as in the chat's answers. The two that bind the
+  agent whatever it decides (`constraints`, `finish`) say «obligatorio».
+- **«Petición original»** shows the user's words exactly as they were sent, on the ground the chat gives them; nothing in
+  them is read as Markdown.
+- **What AETHER writes in every handoff** recedes: the closing instructions, the note under the user's request and the
+  opening paragraph, which comes last («Encabezado»). It is the only section out of the order of the file. Headings with
+  nothing under them, which older handoffs have, are left out.
+
+A request that is not a handoff is one body without an index.
 
 ## Preparatory observation seam
 
@@ -3936,6 +3952,16 @@ this is how it behaves.
 | Editor | typing, pasting, Ctrl+Z, Ctrl+Y, Ctrl+K (takes the line out), Ctrl+S saves, Esc goes back to the file |
 
 A click selects a file, a line or a grouping, puts the caret, or does what a hint says; the wheel scrolls.
+
+**Reading the list.** Its frame says how many files there are and what they add and take away. Each file has what happened
+to it (`~`, `+`, `−`), its name, its folder, and in columns a bar of up to five cells with the share of added and removed
+lines, then their counts. A list under 40 cells has no bar.
+
+**Reading a file.** The numbers stand on a margin of their own. When as many lines were added as removed in one place,
+they are compared one by one and the part that differs stands on a deeper ground, unless the two lines have little in
+common. The right border is a map of the whole file: green where lines were added, red where they were removed, amber
+where both, and the part on screen lit. Inside the file the bottom border says which change the cursor is on
+(«cambio 2 de 5»).
 
 **Threads.** Git and the disk are asked on threads of their own and their answers are taken in on the loop's tick. One diff
 is read at a time, the one selected when the last one ended. Git is read again after a save, on `r`, and at most every 15

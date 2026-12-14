@@ -388,7 +388,7 @@ impl Target {
             return false;
         }
         self.state.window = self.board.window_open();
-        self.state.help_bounds = super::help_bounds(area, &self.state, None);
+        super::measure_help(area, &mut self.state, None);
         match self.state.handle(key) {
             action @ (super::Action::Move(_) | super::Action::ToggleGroup) => {
                 self.board.act(&action, self.now)

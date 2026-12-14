@@ -91,7 +91,8 @@ struct Target {
 enum DiffRow {
     /// Lines left out between two changes, with what git says they are in.
     Gap(String),
-    Line { kind: &'static str, old: Option<u32>, new: Option<u32>, text: String },
+    /// `hot`: the characters that tell a changed line from the one it took the place of.
+    Line { kind: &'static str, old: Option<u32>, new: Option<u32>, text: String, hot: Option<(usize, usize)> },
     Note(String),
 }
 
@@ -874,6 +875,45 @@ fn changes_something(row: &DiffRow) -> bool {
     matches!(row, DiffRow::Line { kind: "add" | "del", .. })
 }
 
+/// A line longer than this is not compared with its pair: no one reads them there.
+const COMPARED: usize = 2_000;
+
+/// Finds what changed inside the lines of every run of removed lines followed by as many added ones: line by line, one
+/// took the place of the other.
+fn mark_pairs(rows: &mut [DiffRow]) {
+    let kind = |row: Option<&DiffRow>| if let Some(DiffRow::Line { kind, .. }) = row { *kind } else { "" };
+    let mut at = 0;
+    while at < rows.len() {
+        let count = |from: usize, of: &str| rows[from..].iter().take_while(|row| kind(Some(row)) == of).count();
+        let (removed, added) = (count(at, "del"), count(at + count(at, "del"), "add"));
+        if removed == added {
+            for i in at..at + removed {
+                let (a, b) = rows.split_at_mut(i + removed);
+                if let (DiffRow::Line { text: old, hot: of_old, .. }, DiffRow::Line { text: new, hot: of_new, .. }) = (&mut a[i], &mut b[0]) {
+                    if let Some((was, is)) = apart(old, new) {
+                        (*of_old, *of_new) = (Some(was), Some(is));
+                    }
+                }
+            }
+        }
+        at += (removed + added).max(1);
+    }
+}
+
+/// The run of characters each of two lines has between the start and the end they share; `None` when they share too
+/// little for that to say anything.
+fn apart(old: &str, new: &str) -> Option<((usize, usize), (usize, usize))> {
+    if old.len().max(new.len()) > COMPARED {
+        return None;
+    }
+    let (a, b): (Vec<char>, Vec<char>) = (old.chars().collect(), new.chars().collect());
+    let start = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let end = a[start..].iter().rev().zip(b[start..].iter().rev()).take_while(|(x, y)| x == y).count();
+    let shared = a[..start].iter().chain(&a[a.len() - end..]).filter(|c| !c.is_whitespace()).count();
+    let whole = a.iter().filter(|c| !c.is_whitespace()).count().min(b.iter().filter(|c| !c.is_whitespace()).count());
+    (shared * 3 >= whole && shared > 0).then_some(((start, a.len() - end), (start, b.len() - end)))
+}
+
 /// The rows of an answer: its changes, or a sentence that says why there are none to show.
 fn diff_rows(answer: &Result<FileDiff, String>) -> Vec<DiffRow> {
     let diff = match answer {
@@ -891,9 +931,10 @@ fn diff_rows(answer: &Result<FileDiff, String>) -> Vec<DiffRow> {
         }
         rows.extend(hunk.lines.iter().map(|l| match l.kind {
             "meta" => DiffRow::Note("sin salto de línea al final".into()),
-            kind => DiffRow::Line { kind, old: l.old, new: l.new, text: l.text.clone() },
+            kind => DiffRow::Line { kind, old: l.old, new: l.new, text: l.text.clone(), hot: None },
         }));
     }
+    mark_pairs(&mut rows);
     if diff.truncated {
         rows.push(DiffRow::Note("El archivo sigue: es demasiado largo para mostrarlo entero.".into()));
     }

@@ -177,7 +177,7 @@ const INDENT: usize = 2;
 const SUGGESTION_MARK: &str = "↳ ";
 /// Widest line of an agent's message in the detail panel. AETHER's own chat has no such cap: its answers, options and
 /// cards wrap at the panel's width, so a wide screen is used whole.
-const READ_MAX: usize = 100;
+pub(super) const READ_MAX: usize = 100;
 const AETHER_MARK: &str = "✦ ";
 /// AETHER's signature: once over everything it says and does in a turn (`signature`).
 const SIGNATURE: &str = "✦ Aether";
