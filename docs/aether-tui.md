@@ -3174,6 +3174,12 @@ question before it stores it, so nothing is decided while a turn runs):
   queue goes on.
 - Answered with «sí», «no» or the phrase: the card keeps what it asked and its selector, the button of that answer lit
   and the others dim. Cancelled (Ctrl+X), moved past or replaced: only what it asked.
+- The card that launches an agent is called «Lanzar un agente» and says the decision first, then one line for each fact
+  (folder, branch, what stays out). Its long documents (`PartKind::Document`: the brief, the user's request, the handoff
+  with its history) are folded to one row a section, its title and first words, over «▸ Leer completo (N líneas)»;
+  **Alt+U** or a click opens them whole and closes them (`chat/brief.rs`). Empty sections and a section an earlier block
+  already shows are left out; the text of the others is drawn as it will be sent. A document of eight rows or less, and
+  every document of a dangerous card, is always whole.
 - An engine that does not say whether it holds its question (a test fake) keeps the card's old wording («responde «sí» o
   «no»»), and its keys stay text.
 

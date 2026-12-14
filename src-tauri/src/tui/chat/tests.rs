@@ -2132,7 +2132,7 @@ fn a_new_chat_in_a_small_panel_keeps_its_quiet_line_and_only_the_sections_that_f
 
 #[test]
 fn a_data_part_keeps_every_space_across_a_wrap() {
-    let rows = part_rows(&[ConfirmPart::data("A", "ab   cd")], 6, Style::new());
+    let rows = part_rows(&[ConfirmPart::data("A", "ab   cd")], 6, Style::new(), None);
     let text: String = rows.iter().flatten().map(|s| s.content.to_string()).collect();
     assert!(text.matches(' ').count() >= 3 || text.contains("ab   cd"), "{text:?}");
 }
@@ -2192,4 +2192,80 @@ fn incremental_draft_prefix_cache_matches_fresh_layout_across_blocks_fences_tabl
         fresh.apply(&delta(&built));
         assert_eq!(drawn(&streamed, 74).0, drawn(&fresh, 74).0, "UTF-8 diverged at len {}", built.len());
     }
+}
+
+/// A launch as the engine asks for it: the plan with its facts, what the agent is for, the task it is typed and the brief.
+fn launch_card(danger: &[&str]) -> AetherEvent {
+    use crate::aether::ConfirmPart;
+    let long = "La propuesta busca una estética sobria y editorial, con un ancho de lectura cómodo. ".repeat(12);
+    AetherEvent::Confirm {
+        title: "aether_dispatch_mission".into(),
+        what: "TODO-EN-UN-TEXTO".into(),
+        danger: danger.iter().map(|d| d.to_string()).collect(),
+        parts: vec![
+            ConfirmPart::action("Crear un worktree aislado y lanzar Claude Code (lo elegiste tú)\nCarpeta: C:\\w\\chat\nRama: aether/chat-1, desde el commit 1a8fd71 de C:\\r"),
+            ConfirmPart::data("Para qué (Claude Code)", "Mejorar el \"chat\""),
+            ConfirmPart::prompt("Tarea para Claude Code", "Lee primero el handoff: C:\\h.md"),
+            ConfirmPart::document("Instrucciones de la misión", format!("## objective\n\nMejorar el 'chat'\n\n## context\n\n{long}\n\n\n\nÚLTIMA LÍNEA\n\n## constraints\n\n\n\n## acceptance\n\nSe lee  mejor\n\n")),
+        ],
+        question: String::new(),
+        expires_at: 1,
+    }
+}
+
+#[test]
+fn a_launch_card_folds_its_brief_into_one_row_a_section_and_opens_it_whole() {
+    let mut log = Log::default();
+    log.apply(&launch_card(&[]));
+    let lines = rows(&log, 90, 200);
+    let folded = plain(&lines);
+    let all = folded.join("\n");
+    assert!(folded[0].contains("◆ Lanzar un agente") && !all.contains("aether_dispatch_mission"), "{all}");
+    assert!(folded.iter().any(|row| row.contains("│ Contexto") && row.contains("La propuesta busca") && row.trim_end().ends_with('…')), "{all}");
+    assert!(folded.iter().any(|row| row.contains("│ Aceptación  Se lee mejor")), "{all}");
+    // Nothing empty, nothing raw, and what «Para qué» already says is not said again.
+    for gone in ["##", "Condiciones", "Objetivo", "ÚLTIMA LÍNEA"] { assert!(!all.contains(gone), "{gone}: {all}"); }
+    assert!(all.contains("▸ Leer completo (") && all.contains("Alt+U"), "{all}");
+    assert!(folded.len() < 22, "the decision stays in view: {all}");
+    assert!(folded.iter().all(|row| Line::from(row.as_str()).width() <= 90), "{all}");
+
+    let fold = user_fold_spots(&log, 90)[0];
+    assert!(folded[folded.len() - 1 - fold.up].contains("▸ Leer completo"), "a click finds the row: {fold:?}");
+    let painted = &folded[folded.len() - 1 - fold.up];
+    assert_eq!(painted.chars().skip(fold.x).take(1).collect::<String>(), "▸", "{fold:?}");
+    assert!(log.toggle_user_fold(fold.index));
+    let open = plain(&rows(&log, 90, 200)).join("\n");
+    assert!(open.contains("ÚLTIMA LÍNEA") && open.contains("│ Se lee  mejor") && open.contains("▾ Plegar"), "every line, as it will be sent: {open}");
+    assert_eq!(open.matches("cómodo.").count(), 12, "{open}");
+    assert!(log.toggle_user_fold(fold.index));
+    assert_eq!(plain(&rows(&log, 90, 200)), folded, "and it closes again");
+}
+
+#[test]
+fn a_dangerous_launch_card_never_folds_its_brief_and_a_short_one_has_nothing_to_fold() {
+    let mut log = Log::default();
+    log.apply(&launch_card(&["borra archivos"]));
+    let text = plain(&rows(&log, 90, 200)).join("\n");
+    assert!(text.contains("ÚLTIMA LÍNEA") && !text.contains("Leer completo") && user_fold_spots(&log, 90).is_empty(), "{text}");
+
+    let mut log = Log::default();
+    log.apply(&AetherEvent::Confirm { title: "x".into(), what: "y".into(), danger: vec![], question: String::new(), expires_at: 1,
+        parts: vec![crate::aether::ConfirmPart::document("Petición original del usuario", "haz ▸ Leer completo esto\n## objective\n\n## otra")] });
+    let text = plain(&rows(&log, 60, 30)).join("\n");
+    assert!(text.contains("haz ▸ Leer completo esto") && text.contains("## otra") && user_fold_spots(&log, 60).is_empty(), "{text}");
+}
+
+#[test]
+fn a_folded_brief_fits_any_width_and_a_document_without_sections_shows_its_beginning() {
+    for width in [12, 20, 33, 48, 140] {
+        let mut log = Log::default();
+        log.apply(&launch_card(&[]));
+        assert!(plain(&rows(&log, width, 400)).iter().all(|row| Line::from(row.as_str()).width() <= width), "{width}");
+    }
+    let mut log = Log::default();
+    let request = (1..=20).map(|n| format!("línea {n}")).collect::<Vec<_>>().join("\n");
+    log.apply(&AetherEvent::Confirm { title: "x".into(), what: "y".into(), danger: vec![], question: String::new(), expires_at: 1,
+        parts: vec![crate::aether::ConfirmPart::document("Petición original del usuario", request)] });
+    let text = plain(&rows(&log, 60, 60)).join("\n");
+    assert!(text.contains("│ línea 3") && !text.contains("línea 4") && text.contains("▸ Leer completo (20 líneas)"), "{text}");
 }

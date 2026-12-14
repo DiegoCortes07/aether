@@ -193,8 +193,11 @@ fn a_chat_mission_mentions_the_related_agent_aether_knows_and_the_card_says_who(
     assert!(proposal.starts_with("Para esto necesito tu OK"), "{proposal}");
     // Before the yes: who the handoff will mention and how, and who it will not and why.
     assert_eq!(card_part(&r, CARD_LABEL), Some(format!("cache-de-sesion: Ambos tocan src/session.rs\nNo mencionaré a «fantasma»: {UNKNOWN}")));
+    let console = r.aether.console_events();
     let approved = r.aether.say("sí").unwrap().reply;
     assert!(approved.starts_with("Hecho. Creé el worktree"), "{approved}");
+    // The card of the mission already says an ordinary launch, with a handoff or without one: the chat is told which reply repeats it.
+    assert!(console.try_iter().any(|message| matches!(message, crate::aether::ConsoleMessage::LaunchEcho { text, .. } if text == approved)), "{approved}");
     let launched = r.memory.mission_briefs().into_iter().find(|brief| brief.slug == "login").expect("the mission was recorded");
     let md = std::fs::read_to_string(store.path_for(&launched.id).unwrap()).unwrap();
     let base = git(&r.t.repo, &["rev-parse", "HEAD"]);

@@ -138,7 +138,8 @@ impl HandoffBrief {
             ("objective", &self.objective), ("context", &self.context), ("constraints", &self.constraints),
             ("format", &self.format), ("plan", &self.plan), ("acceptance", &self.acceptance),
         ] {
-            section(&mut out, name, text, usize::MAX);
+            // Left out empty, as the handoff itself leaves it.
+            if !text.trim().is_empty() { section(&mut out, name, text, usize::MAX); }
         }
         out
     }

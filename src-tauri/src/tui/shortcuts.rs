@@ -99,7 +99,7 @@ pub(crate) const SHORTCUTS: &[Shortcut] = &[
     row("Alt+S / Alt+O", ENTRADA, "recorrer títulos / abrir o cerrar la sección marcada (también con clic)"),
     row("Alt+C", ENTRADA, "citar la selección de una respuesta; sin selección, quitar la cita"),
     row("Ctrl+O", ENTRADA, "desplegar o plegar la actividad en foco del chat: cada llamada, sobre qué actuó y cuánto tardó"),
-    row("Alt+U", ENTRADA, "desplegar o plegar un mensaje largo tuyo; también puedes pulsar Mostrar más"),
+    row("Alt+U", ENTRADA, "desplegar o plegar un mensaje largo tuyo o el encargo de una tarjeta; también puedes pulsar su fila"),
     row("Alt+G", ENTRADA, "saltar al original de la cita en curso o de la última cita enviada"),
     row("Alt+Y", ENTRADA, "con una selección en una respuesta, copiar la respuesta completa"),
     row("Alt+1…5", RADAR_Y_ENTRADA, "Riel: Conversación, Concentración, Supervisión, Lectura o Desarrollo"),
