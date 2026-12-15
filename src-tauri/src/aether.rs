@@ -1365,7 +1365,8 @@ pub(crate) fn fit_prompt(
     // Sanitize each candidate once; fit retries only join the surviving suffix.
     let mut history_lines = formatted_history(recent, user_limit, history_chars, guests);
     let mut memory = clean(memory, 9_600);
-    let tools = results.iter().map(String::len).sum::<usize>().min(context::results_budget(limit));
+    let results_budget = context::results_budget(limit);
+    let tools = results.iter().map(String::len).sum::<usize>().min(results_budget);
     let reserve = budget.reply + budget.margin + budget.catalog + suffix.len() + digest.len()
         + tools.max(limit / 16) + if *omitted { NOTICE.len() } else { 0 };
     if let Some(text) = original {
@@ -1421,16 +1422,19 @@ pub(crate) fn fit_prompt(
     }
     let mut world_buf: Option<String> = None;
     let prompt = loop {
-        let active_world = world_buf.as_deref().unwrap_or(world);
-        let active_hist = history_lines[hist_skip..].concat();
-        let text = format!("{}{}", if *omitted { NOTICE } else { "" }, results.concat());
         // Keep complete recent envelopes ahead of older ones. The public builder's
         // head/tail fallback also accepts arbitrary text with no envelope boundaries.
-        if text.len() <= context::results_budget(limit) || results.len() <= 1 {
-            let mut prompt = format!(
-                "{}{suffix}",
-                build_prompt_formatted(active_world, &active_hist, user, &text, last, user_limit, context::results_budget(limit), guests, &memory),
-            );
+        // Check byte lengths before copying history or payloads: a rejected set may be retried once per result.
+        let notice = if *omitted { NOTICE } else { "" };
+        let bytes = notice.len() + results.iter().map(String::len).sum::<usize>();
+        if bytes <= results_budget || results.len() <= 1 {
+            let active_world = world_buf.as_deref().unwrap_or(world);
+            let active_hist = history_lines[hist_skip..].concat();
+            let mut text = String::with_capacity(bytes);
+            text.push_str(notice);
+            for result in results.iter() { text.push_str(result); }
+            let mut prompt = build_prompt_formatted(active_world, &active_hist, user, &text, last, user_limit, results_budget, guests, &memory);
+            prompt.push_str(suffix);
             if prompt.len() <= limit {
                 if prompt.len().saturating_add(digest.len()) <= limit { prompt.push_str(digest); }
                 break prompt;
