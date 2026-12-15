@@ -6,7 +6,7 @@ use crate::model::{Agent, AgentEvent, Kind};
 use crate::store::EventStore;
 use std::collections::VecDeque;
 
-struct Canned { replies: Mutex<VecDeque<String>>, prompts: Mutex<Vec<String>>, fail: AtomicBool, model: &'static str }
+struct Canned { replies: Mutex<VecDeque<String>>, prompts: Mutex<Vec<String>>, image_calls: Mutex<Vec<Vec<crate::aether::images::ImageInput>>>, fail: AtomicBool, model: &'static str }
 impl Provider for Canned {
     fn name(&self) -> &'static str { "agy" }
     fn model(&self) -> String { self.model.into() }
@@ -17,6 +17,10 @@ impl Provider for Canned {
         let mut q = self.replies.lock().unwrap();
         let r = if q.len() > 1 { q.pop_front().unwrap() } else { q.front().cloned().unwrap_or_default() };
         Ok(ProviderReply { response: r, model: self.model(), usage: None })
+    }
+    fn run_streaming_with_images(&self, prompt: &str, images: &[crate::aether::images::ImageInput], stop: &AtomicBool, limits: &Limits, _: &mut dyn FnMut(&str)) -> Result<ProviderReply, AssistantError> {
+        self.image_calls.lock().unwrap().push(images.to_vec());
+        self.run(prompt, stop, limits)
     }
 }
 
@@ -45,7 +49,7 @@ impl Rig {
 fn pair(role: &str, text: &str) -> (String, String) { (role.to_owned(), text.to_owned()) }
 
 fn rig_on(memory: Arc<Memory>, replies: &[&str], bind: bool) -> Rig {
-    let model = Arc::new(Canned { replies: Mutex::new(replies.iter().map(|s| s.to_string()).collect()), prompts: Mutex::new(vec![]), fail: AtomicBool::new(false), model: "canned" });
+    let model = Arc::new(Canned { replies: Mutex::new(replies.iter().map(|s| s.to_string()).collect()), prompts: Mutex::new(vec![]), image_calls: Mutex::new(vec![]), fail: AtomicBool::new(false), model: "canned" });
     let store = Arc::new(EventStore::new(100));
     store.push(AgentEvent::new(Agent::Claude, "radar-1", crate::collector::now_ms(), Kind::Prompt));
     let assistant = Arc::new(Assistant::new(store, model.clone() as Arc<dyn Provider>, None, Limits::default()));
@@ -148,6 +152,45 @@ fn persistent_chat_never_saves_private_compat_or_attachment_content() {
         "adding an attachment must not give a named API access to private compatible-API turns");
     r.memory.clear().unwrap();
     assert!(r.rows(&chat.id).is_empty());
+}
+
+#[test]
+fn accepted_image_bytes_follow_the_named_user_row_across_restart_and_undo() {
+    let r = rig(&[r#"{"say":"Vista."}"#, r#"{"say":"Sigo."}"#]);
+    let dir = std::env::temp_dir().join(format!("aether-chat-media-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("synthetic.png");
+    let mut png_bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png_bytes, 1, 1);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.write_header().unwrap().write_image_data(&[255, 0, 0, 255]).unwrap();
+    }
+    std::fs::write(&path, &png_bytes).unwrap();
+    let chat = r.aether.current_conversation().unwrap().id;
+    r.aether.say_with_images("Mira esta imagen", &[path.to_string_lossy().into_owned()], false, None, None).unwrap();
+    let original = r.memory.conversation_turns(&chat, 10).into_iter().find(|t| t.role == "user").unwrap();
+    assert_eq!(r.rows(&chat).last(), Some(&pair("aether", "Vista.")), "the image reply must survive too");
+    assert!(!original.text.contains(path.to_string_lossy().as_ref()));
+    assert!(original.text.contains("[Imagen #1]: adjunta"));
+    assert_eq!(r.memory.chat_images(&chat, original.id).unwrap()[0].bytes, png_bytes);
+    assert!(!r.prompts().last().unwrap().contains(path.to_string_lossy().as_ref()));
+    std::fs::remove_file(&path).unwrap();
+    let restarted = r.restart();
+    restarted.say("Continúa con la imagen anterior").unwrap();
+    assert_eq!(r.memory.chat_images(&chat, original.id).unwrap()[0].bytes, png_bytes);
+    assert!(r.prompts().last().unwrap().contains(&format!("Historical image block from user turn {}", original.id)));
+    r.aether.assistant.set_api(crate::assistant::api::Engine::from_id("anthropic-api").unwrap(), r.model.clone());
+    r.aether.assistant.set_engine("anthropic-api", false, 1).unwrap();
+    restarted.say("Vuelve a mirar esa imagen").unwrap();
+    assert_eq!(r.model.image_calls.lock().unwrap().last().unwrap().len(), 1, "historical bytes must be dispatched on a model switch");
+    restarted.undo_exchange().unwrap();
+    restarted.undo_exchange().unwrap();
+    restarted.undo_exchange().unwrap();
+    assert!(r.memory.chat_images(&chat, original.id).unwrap().is_empty());
+    drop(restarted);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -337,7 +380,7 @@ fn portable_handoff_keeps_complete_inert_evidence_and_model_origin_only_in_scope
     ]);
     r.aether.say("Enumera las sesiones").unwrap();
     let api = Arc::new(Canned { model: "other-model", replies: Mutex::new([r#"{"say":"Entendido."}"#.into()].into()),
-        prompts: Mutex::default(), fail: AtomicBool::new(false) });
+        prompts: Mutex::default(), image_calls: Mutex::default(), fail: AtomicBool::new(false) });
     r.aether.assistant.set_api(crate::assistant::api::Engine::OpenAi, api.clone());
     r.aether.assistant.set_engine("openai-api", true, 1).unwrap();
     let saved = r.all_rows();
@@ -485,7 +528,7 @@ fn adaptive_recall_survives_compaction_model_change_and_reopening_without_crossi
     let a = r.restart();
     assert_eq!(a.current_conversation().unwrap().id, compact.new.id);
     let api = Arc::new(Canned { model: "other-model", replies: Mutex::new([r#"{"say":"saved reply"}"#.into()].into()),
-        prompts: Mutex::default(), fail: AtomicBool::new(false) });
+        prompts: Mutex::default(), image_calls: Mutex::default(), fail: AtomicBool::new(false) });
     a.assistant.set_api(crate::assistant::api::Engine::from_id("anthropic-api").unwrap(), api.clone());
     a.assistant.set_engine("anthropic-api", true, 1).unwrap();
     a.say("¿Qué propusiste en la segunda y la cuarta?").unwrap();

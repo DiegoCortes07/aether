@@ -36,12 +36,24 @@ JPEG, GIF ni WebP.»), and the model reads the same under the user's words:
 ```text
 mira [Imagen #1] y [Imagen #2]
 
-[Imagen #1]: C:\Users\…\pastes\paste-1765400000000-1.png
-[Imagen #2]: C:\Users\…\informe.bmp (no se adjuntó: no es una imagen PNG, JPEG, GIF ni WebP)
+[Imagen #1]: adjunta
+[Imagen #2]: no se adjuntó: no es una imagen PNG, JPEG, GIF ni WebP
 ```
 
-Only the turn the message starts sends the image bytes (every model call of that turn). The conversation stores the text
-above, markers and paths, never the bytes, so later turns still know what was attached and where it is.
+In a named chat Aether loads validated image bytes once. Moving or deleting the
+source file does not remove the chat's copy. Do not attach sensitive images:
+image bytes, including any embedded metadata, are not text-redacted or encrypted by Aether.
+
+## Local retention
+
+For an accepted image in a supported, persistent named chat, AETHER stores the checked media type and bytes in SQLite,
+keyed by the exact saved user-turn ID. The visible transcript keeps a path-free `[Imagen #N]: adjunta` marker; rejected
+attachments keep their existing refusal in the live turn but are not retained as image data. The existing per-image,
+per-message count, and total-byte limits apply to each saved message and to each outgoing request, not the entire database. `/undo` and clearing the conversation remove media through
+the user-turn deletion trigger. Unbound turns and private API turns do not save image rows. On follow-ups, new selections take priority. Recent historical images fit in the remaining budget, newest turn first.
+They can therefore reach the next selected model. Vision-enabled native APIs
+receive them with the original message; CLI transports label earlier blocks as
+history. A fork or clone receives only the selected transcript prefix.
 
 ## Which engines see the images
 

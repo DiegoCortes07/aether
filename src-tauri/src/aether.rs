@@ -2045,7 +2045,7 @@ impl Aether {
     }
 
     fn publish_turn_say(&self, text: String, is_final: bool, save_transcript: bool) {
-        if self.thread.portable.attachment() {
+        if self.thread.portable.attachment() && !save_transcript {
             if !text.is_empty() { self.emit(AetherEvent::Say { text, is_final }); }
         } else if save_transcript { self.publish_say(text, is_final); }
         else if !text.is_empty() {
@@ -2444,13 +2444,14 @@ impl Aether {
                     "El modelo elegido para este chat no está disponible. Elige otro o usa /model --chat default."));
             }
         }
-        let mut engine = engine.with_images(std::mem::take(&mut attached.images));
+        let current_images = attached.images.len();
         // What the turn's engine reads of it (`user_chars`): the TUI says so when a message is longer. Fixed for the whole
         // turn: a hop to a smaller engine mid-turn never cuts what the user was told was read (final verifier B1).
         let limit = user_chars(engine.input_limit(None));
         let total = user.chars().count();
         // The files' lines come after the cut: what the user was told was read is the words, never the paths.
-        let user: String = attached.turn_text(&user.chars().take(limit).collect::<String>());
+        let user_words: String = user.chars().take(limit).collect();
+        let user: String = if key.is_some() { attached.history_text(&user_words) } else { attached.turn_text(&user_words) };
         self.user_cut.store(if total > limit { total } else { 0 }, Ordering::SeqCst);
         self.stop.store(false, Ordering::SeqCst);
         let memory = self.assistant.memory();
@@ -2471,7 +2472,7 @@ impl Aether {
         let effort = self.assistant.engine_effort(engine.effective_engine())
             .or_else(|| engine.provider_for(engine.effective_engine()).and_then(|p| p.effort()));
         let portable = self.thread.portable.begin(key.as_ref(), evidence_scope, &engine,
-            !paths.is_empty(), memory.as_deref(), effort);
+            !paths.is_empty(), current_images > 0, memory.as_deref(), effort);
         let save_transcript = self.thread.portable.saves_transcript(&engine);
         let private_api = portable.private_api;
         // Only a private engine can read the turns and pins left in RAM.
@@ -2479,7 +2480,25 @@ impl Aether {
         let request = if range.is_none() { recall::Request::parse(&user) } else { None };
         let load = if key.is_none() && (request.is_some() || range.is_some()) { 500 } else { MAX_HISTORY_TURNS };
         let recent = memory.as_ref().map(|m| recent_turns(m, key.as_ref(), load)).unwrap_or_default();
-        self.thread.portable.index(&recent);
+        // A stored image belongs to its original user message. Load at most
+        // one bounded suffix, after reserving all of this turn's selections.
+        let mut replay = std::mem::take(&mut attached.images);
+        let mut historical = Vec::new();
+        let window = adaptive_history_window(engine.input_limit(None)).0;
+        let eligible = &recent[recent.len().saturating_sub(window)..];
+        if save_transcript && range.is_none() && request.is_none() {
+            if let (Some(db), Some(chat), Some(first), Some(last)) = (&memory, &key, eligible.first(), eligible.last()) {
+                let used = replay.iter().map(|image| image.bytes.len() as u64).sum::<u64>();
+                let rows = db.chat_media_between(chat, first.id, last.id, images::MAX_IMAGES.saturating_sub(current_images),
+                    images::MAX_TOTAL_BYTES.saturating_sub(used)).unwrap_or_default();
+                for row in rows {
+                    historical.push((row.user_turn, row.ordinal));
+                    replay.push(row.image);
+                }
+            }
+        }
+        let mut engine = engine.with_images(replay);
+        self.thread.portable.index(&recent, historical);
         let before = recent.first().map(|t| t.id);
         let mut turns: Vec<_> = recent.into_iter().map(|t| (t.ts, t.role, t.text)).collect();
         // A durable answer must not echo a private API exchange into a saved chat.
@@ -2524,7 +2543,7 @@ impl Aether {
         }
         if !save_transcript { self.thread.leases.invalidate(); }
         // Saving in the local transcript does not opt into reusable prompt files.
-        if let Some(eligibility) = prompt_save { let _ = eligibility.set(save_transcript && !engine.is_direct_api()); }
+        if let Some(eligibility) = prompt_save { let _ = eligibility.set(save_transcript && paths.is_empty() && !engine.is_direct_api()); }
         let pin = if !paths.is_empty() { continuous::PinResult::NotPin } else if save_transcript {
             memory.as_ref().map(|m| continuous::pin_status(m, key.as_deref(), text.trim())).unwrap_or(continuous::PinResult::NotPin)
         } else { self.thread.volatile_pin(key.as_ref(), text.trim()) };
@@ -2539,7 +2558,12 @@ impl Aether {
                     marked = format!("{user}\n[Mensaje recortado: {limit} de {total} caracteres.]");
                     &marked
                 } else { &user };
-                let saved = record_turn(m, key.as_ref(), "user", stored, crate::collector::now_ms());
+                let saved = if let Some(chat) = key.as_ref().filter(|_| current_images > 0) {
+                    let id = m.insert_chat_turn_with_images(chat, stored, crate::collector::now_ms(), &engine.images()[..current_images], &attached.ordinals)
+                        .map_err(|_| AssistantError::new("memory_write", "No se pudo guardar el mensaje con sus imágenes."))?;
+                    continuous::record(m, Some(chat), "user", stored);
+                    Ok(Some(id))
+                } else { record_turn(m, key.as_ref(), "user", stored, crate::collector::now_ms()) };
                 *self.current_turn_id.lock().unwrap() = saved.as_ref().ok().copied().flatten();
                 if matches!(pin, continuous::PinResult::Saved | continuous::PinResult::Removed) {
                     let failed = || AssistantError::new("memory_write", "No se pudo guardar el cambio de hechos fijados.");

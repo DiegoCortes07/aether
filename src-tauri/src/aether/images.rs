@@ -4,8 +4,8 @@
 //! file once (`attach`): a regular file, never a link, at most `MAX_IMAGE_BYTES`, at most `MAX_IMAGES` per message, and
 //! PNG, JPEG, GIF or WebP by its own first bytes (the name's extension decides nothing). A refused image is never dropped
 //! in silence: the turn's text names it and says why, for the model, and the chat says the same to the user
-//! (`refusals`, read before the turn starts). Only the current turn carries image bytes; the stored turn keeps the markers
-//! and the paths (`Attached::turn_text`), so the conversation still reads later.
+//! (`refusals`, read before the turn starts). Named chats store bounded accepted bytes by user-row ID and path-free markers;
+//! unbound requests keep their existing one-turn behavior (`Attached::turn_text`).
 //!
 //! The wire helpers below are the one shape of each provider family's image blocks; an engine that cannot see images
 //! gets `with_unseen_note` instead, so its model tells the user rather than pretending to see them.
@@ -134,17 +134,27 @@ pub(crate) fn refusals(paths: &[String]) -> Vec<String> {
 #[derive(Debug, Default)]
 pub(crate) struct Attached {
     pub images: Vec<ImageInput>,
+    /// Original positions, including gaps when an earlier selection failed.
+    pub ordinals: Vec<usize>,
     /// `[Imagen #N]: <path>`, with why when it was refused, one per file, in order.
     lines: Vec<String>,
+    /// Path-free text for the durable conversation row.
+    history_lines: Vec<String>,
 }
 
 impl Attached {
     pub(crate) fn is_empty(&self) -> bool { self.lines.is_empty() }
 
-    /// The user's words with the attached files under them: what the model reads and the conversation keeps.
+    /// The user's words with the attached files under them: the ephemeral model text for an unbound request.
     pub(crate) fn turn_text(&self, words: &str) -> String {
         if self.lines.is_empty() { return words.to_owned(); }
         format!("{words}\n\n{}", self.lines.join("\n"))
+    }
+
+    /// Durable transcript text never keeps a local path, while preserving which images were accepted or refused.
+    pub(crate) fn history_text(&self, words: &str) -> String {
+        if self.history_lines.is_empty() { return words.to_owned(); }
+        format!("{words}\n\n{}", self.history_lines.join("\n"))
     }
 }
 
@@ -159,9 +169,11 @@ pub(crate) fn attach(paths: &[String]) -> Attached {
         match loaded {
             Ok(image) => {
                 attached.images.push(image);
+                attached.ordinals.push(i);
                 attached.lines.push(format!("[Imagen #{n}]: {path}"));
+                attached.history_lines.push(format!("[Imagen #{n}]: adjunta"));
             }
-            Err(why) => attached.lines.push(format!("[Imagen #{n}]: {path} (no se adjuntó: {why})")),
+            Err(why) => { attached.history_lines.push(format!("[Imagen #{n}]: no se adjuntó: {why}")); attached.lines.push(format!("[Imagen #{n}]: {path} (no se adjuntó: {why})")); }
         }
     }
     attached

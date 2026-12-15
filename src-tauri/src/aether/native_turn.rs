@@ -1146,7 +1146,7 @@ impl Aether {
             let history = history.as_ref();
             let mut typed = None;
             if binding.is_none() && native.runner.accepts_history(native.effort.as_deref()) {
-                if let Some(mut projection) = self.thread.portable.api_history(history, budget, t.user_limit, t.guests) {
+                if let Some(mut projection) = self.thread.portable.api_history(history, budget, t.user_limit, t.guests, if sees { attached } else { &[] }) {
                     // A failed fit must not mutate the normal fallback's tool results.
                     let (mut trial, mut om, mut sh) = (results.clone(), omitted, shortened);
                     let (prompt, _, _) = super::fit_prompt(t.world, &projection.context, t.user, &mut trial, &mut om, &mut sh, false, t.user_limit, budget, &suffix, t.digest, t.guests);
@@ -1154,13 +1154,13 @@ impl Aether {
                     projection.fit(budget.limit.saturating_sub(fixed));
                     if !projection.turns.is_empty() {
                         (results, omitted, shortened) = (trial, om, sh);
-                        typed = Some((prompt, projection.turns.len() * 2, projection.turns));
+                        typed = Some((prompt, projection.turns.len() * 2, projection.turns, projection.current_images));
                     }
                 }
             }
-            let (prompt, kept, prior) = typed.unwrap_or_else(|| {
+            let (prompt, kept, prior, image_count) = typed.unwrap_or_else(|| {
                 let (prompt, _, kept) = super::fit_prompt(t.world, history, t.user, &mut results, &mut omitted, &mut shortened, false, t.user_limit, budget, &suffix, t.digest, t.guests);
-                (prompt, kept, Vec::new())
+                (prompt, kept, Vec::new(), attached.len())
             });
             let replay = binding.as_ref().filter(|_| kept > 0).and_then(|chat| {
                 let memory = chat.after_replay(history)?;
@@ -1173,7 +1173,7 @@ impl Aether {
             if replay.is_none() { self.show_history_window(history, kept); }
             let message = prompt.strip_prefix(super::stable_prompt_prefix())?;
             if results.len() == 1 && results[0].len() > context::results_budget(limit) { sources.clipped(); }
-            let (images, message) = if attached.is_empty() || sees { (attached, std::borrow::Cow::Borrowed(message)) }
+            let (images, message) = if attached.is_empty() || sees { (&attached[..image_count], std::borrow::Cow::Borrowed(message)) }
                 else { (&[][..], std::borrow::Cow::Owned(super::images::with_unseen_note(message, attached.len()))) };
             let max_turns = if attempt > 0 { backlog::CONTINUE_STEPS as u32 } else { (t.max_steps as u32).clamp(1, NATIVE_MAX_TURNS) };
             let input = NativeInput {

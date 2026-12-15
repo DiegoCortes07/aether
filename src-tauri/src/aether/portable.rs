@@ -151,7 +151,6 @@ impl State {
         };
         let line = format!("{engine} · modelo {model} · transporte {transport} · uso {tokens} · continuidad: {continuity}");
         let mut journal = self.0.lock().unwrap();
-        if journal.attachment { return; }
         let Some(frame) = &mut journal.pending else { return };
         // The answer may have come from a fallback adapter rather than the selected brain.
         // Use only sanitized, adapter-reported labels for the next handoff.
@@ -160,12 +159,14 @@ impl State {
         frame.last_run = Some(line);
     }
 
-    pub fn begin(&self, chat: Option<&String>, scope: Scope, engine: &EngineSnapshot, attachment: bool,
+    pub fn begin(&self, chat: Option<&String>, scope: Scope, engine: &EngineSnapshot, attachment: bool, persist_attachment: bool,
         db: Option<&Memory>, effort: Option<String>) -> Turn<'_> {
         let volatile = !engine.saves_chat_text(chat.is_some() && db.is_some());
         let mut journal = self.0.lock().unwrap();
         journal.attachment = attachment;
-        if !attachment {
+        journal.pending = None;
+        journal.scope = None;
+        if !attachment || (persist_attachment && chat.is_some() && db.is_some() && !volatile) {
             let brain = label(engine, engine.effective_engine());
             let target = scope.key(None);
             journal.scope = Some(scope);
@@ -220,6 +221,9 @@ impl State {
         if !volatile {
             journal.index.saved = saved.unwrap_or_default();
             journal.index.inline = journal::render(&journal.index.saved, 4096);
+            for (id, ordinal) in journal.index.media.clone() {
+                journal.index.inline.push_str(&format!("\n[Historical image block from user turn {id} (image #{}); not a current attachment.]", ordinal + 1));
+            }
             handoff.push_str(&journal.index.inline);
         }
         if handoff.is_empty() { return Cow::Borrowed(history); }
@@ -245,7 +249,7 @@ impl State {
     /// Use the policy sampled under the turn lock, including for retries.
     pub fn saves_transcript(&self, engine: &EngineSnapshot) -> bool {
         let active = self.0.lock().unwrap();
-        !active.attachment && active.pending.as_ref().map_or_else(|| !engine.is_direct_api(), |f| !f.volatile)
+        active.pending.as_ref().map_or_else(|| !active.attachment && !engine.is_direct_api(), |f| !f.volatile)
     }
 
     /// The model cannot name a chat, run a search or change scope.

@@ -82,6 +82,9 @@ fn a_message_carries_five_images_and_the_turn_text_names_every_file_and_each_ref
     let attached = attach(&paths);
     assert_eq!(attached.images.len(), 4, "the second is no image and the sixth is one too many");
     let text = attached.turn_text("compara [Imagen #1] y [Imagen #3]");
+    let durable = attached.history_text("compara [Imagen #1] y [Imagen #3]");
+    assert!(durable.contains("[Imagen #1]: adjunta") && durable.contains("no se adjuntó"));
+    assert!(paths.iter().all(|path| !durable.contains(path)), "durable image markers must not retain source paths");
     let expected = format!(
         "compara [Imagen #1] y [Imagen #3]\n\n[Imagen #1]: {}\n[Imagen #2]: {} (no se adjuntó: no es una imagen PNG, JPEG, GIF ni WebP)\n[Imagen #3]: {}\n[Imagen #4]: {}\n[Imagen #5]: {}\n[Imagen #6]: {} (no se adjuntó: un mensaje lleva como máximo 5 imágenes)",
         paths[0], paths[1], paths[2], paths[3], paths[4], paths[5]

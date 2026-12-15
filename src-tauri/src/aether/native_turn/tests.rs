@@ -1934,6 +1934,32 @@ fn png_in(r: &Rig) -> String {
 }
 
 #[test]
+fn persistent_media_returns_to_the_original_user_role_and_never_becomes_the_current_image() {
+    for id in ["anthropic-api", "openai-api"] {
+        let (r, _) = saved_chat();
+        let first = Arc::new(Fake::new(|_, _, _| answer("Red pixels.")));
+        r.aether.set_native_runner_for(every_id(&first));
+        let file = png_in(&r);
+        r.aether.say_with_images("Check this picture", &[file.clone()], false, None, None).unwrap();
+        assert!(!first.seen().prompt.contains(&file));
+        let (api, requests) = crate::assistant::native_api::tests::transcript_probe(id);
+        r.aether.set_native_runner_for(Arc::new(move |_| Some(api.clone())));
+        r.aether.assistant.set_engine(id, false, 2).unwrap();
+        r.aether.say("What color was it?").unwrap();
+        let bodies = requests();
+        assert_eq!(bodies.len(), 1);
+        let messages = bodies[0]["messages"].as_array().unwrap();
+        let messages = &messages[usize::from(id != "anthropic-api")..];
+        assert_eq!(messages.len(), 3, "{id}");
+        let first = messages[0]["content"].to_string();
+        assert!(first.contains("image/png") && first.contains("Check this picture"));
+        assert!(messages[1]["content"].to_string().contains("Red pixels."));
+        let last = messages[2]["content"].to_string();
+        assert!(!last.contains("image/png") && last.contains("What color was it?"));
+    }
+}
+
+#[test]
 fn a_message_with_images_reaches_a_seeing_engine_but_is_not_saved_or_recalled() {
     let fake = Arc::new(Fake::new(|_, _, _| answer("Veo la captura.")));
     let (r, envelope) = branch_rig(&[ENVELOPE_SAY], true, &fake);

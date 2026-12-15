@@ -24,6 +24,7 @@ pub mod autonomy;
 #[cfg(test)]
 mod autonomy_tests;
 pub(crate) mod conversations;
+pub(crate) mod chat_media;
 pub(crate) mod conversation_memory;
 mod chat_sessions;
 pub(crate) mod chat_events;
@@ -135,6 +136,16 @@ CREATE TABLE IF NOT EXISTS aether_conversation_turns (
   text TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS aether_conversation_turns_by_conversation ON aether_conversation_turns(conversation, id);
+CREATE TABLE IF NOT EXISTS aether_chat_media (
+  user_turn INTEGER NOT NULL,
+  ordinal INTEGER NOT NULL,
+  media_type TEXT NOT NULL,
+  bytes BLOB NOT NULL,
+  PRIMARY KEY(user_turn, ordinal)
+);
+CREATE TRIGGER IF NOT EXISTS aether_chat_media_forget AFTER DELETE ON aether_conversation_turns BEGIN
+  DELETE FROM aether_chat_media WHERE user_turn = OLD.id;
+END;
 -- Metadata for committed exchanges, never a replacement for the visible rows.
 CREATE TABLE IF NOT EXISTS aether_chat_events (
   user_turn INTEGER PRIMARY KEY,

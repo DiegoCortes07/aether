@@ -46,7 +46,7 @@ is unchanged whichever projection fits.
 | Read evidence | Allowlisted call, result category or row count and source category; never a runnable tool message | At most four pairs from eight compatible exchanges in a prompt |
 | Tool journal | Pairs of selected arguments and a filtered result, bound to the user and answer rows | Up to 32 pairs and 16 KiB per completed exchange; only within the same chat and policy scope |
 | Model change | Requested and answering provider/model plus selected effort when known | Completed saved exchanges in `aether_chat_events`; private frames stay in RAM |
-| Attachment | The current request only, including a failed attachment and the response | Not eligible for local history, pinning, recall or a reusable cursor |
+| Attachment | [Accepted image bytes and a path-free marker](aether-images.md) on the original saved user row | Bounded follow-up context; never restores a cursor or a permission. Failed-only, unbound and private attachment turns are not retained |
 
 The journal keeps bounded excerpts from eligible local reads and structural
 results from protected sources. It selects fields, not entire argument maps:

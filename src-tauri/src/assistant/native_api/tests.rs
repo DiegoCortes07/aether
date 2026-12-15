@@ -207,7 +207,7 @@ fn universal_history_avoids_private_reasoning_and_never_reintroduces_a_missing_t
     assert!(runner.accepts_history(Some("none")));
     assert!(!runner.accepts_history(Some("high")));
     let turn = HistoryTurn {
-        user_id: 1, user: "What returned?".into(), assistant: "Done.".into(),
+        user_id: 1, user: "What returned?".into(), assistant: "Done.".into(), images: Vec::new(),
         steps: vec![crate::persistence::chat_events::HistoricalTool {
             name: "read_file".into(), arguments: json!({"path": "a.rs"}), result: "example".into(), is_error: false,
         }],

@@ -213,7 +213,7 @@ impl ApiNativeRunner {
     fn prior_messages(&self, history: &[HistoryTurn], names: &HashSet<String>) -> Vec<Value> {
         let mut messages = Vec::new();
         for turn in history {
-            messages.push(json!({"role":"user", "content":turn.user}));
+            messages.push(json!({"role":"user", "content":self.user_content(&turn.user, &turn.images)}));
             let mut answer = String::new();
             for (n, step) in turn.steps.iter().enumerate() {
                 if !names.contains(&step.name) {
