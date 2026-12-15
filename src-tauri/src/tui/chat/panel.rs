@@ -2485,7 +2485,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     /// Drains only the running turn's events and completion, even between animation frames.
     pub(in crate::tui) fn poll_turn_events(&mut self) -> bool {
         if self.turn.is_none() { return false; }
-        let (pushed, rows) = (self.log.pushed(), (self.scroll.get() > 0 || self.selection_held.get()).then(|| self.rendered_rows().len()));
+        let rows = (self.scroll.get() > 0 || self.selection_held.get()).then(|| self.rendered_rows().len());
         let (mut changed, header) = self.poll_events();
         if changed {
             #[cfg(test)]
@@ -2493,20 +2493,30 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             self.rendered.take();
         }
         changed |= header;
-        if let Some(rows) = rows.filter(|_| self.log.pushed() > pushed) {
-            let grown = self.rendered_rows().len().saturating_sub(rows);
-            self.scroll.set(self.scroll.get() + grown);
-        }
+        self.keep_scrolled_rows(rows);
         if self.turn.is_none() {
             changed |= self.sync_question();
         }
         changed
     }
 
+    /// Keeps the rows in view where they were when the transcript changed size during a poll. A streaming
+    /// `SayDelta` appends to the existing draft, so `Log::pushed` does not change even though its rows do.
+    fn keep_scrolled_rows(&self, before: Option<usize>) {
+        let Some(before) = before else { return };
+        let now = self.rendered_rows().len();
+        let scroll = self.scroll.get();
+        self.scroll.set(if now >= before {
+            scroll.saturating_add(now - before)
+        } else {
+            scroll.saturating_sub(before - now)
+        });
+    }
+
     /// Drains the engine's events (bounded) and notices a finished turn; true when anything on screen changed. A view that
     /// is scrolled up keeps its rows still while the new ones arrive below it.
     pub(in crate::tui) fn poll(&mut self) -> bool {
-        let (pushed, rows) = (self.log.pushed(), (self.scroll.get() > 0 || self.selection_held.get()).then(|| self.rendered_rows().len()));
+        let rows = (self.scroll.get() > 0 || self.selection_held.get()).then(|| self.rendered_rows().len());
         // What the voice heard goes in first: it may start the turn whose events this tick then drains.
         let (voice_log, voice_header) = self.poll_voice();
         let (changed, header) = self.poll_events();
@@ -2535,10 +2545,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         let memory_changed = memory_state != self.memory_state;
         self.memory_state = memory_state;
         changed |= memory_changed;
-        if let Some(rows) = rows.filter(|_| self.log.pushed() > pushed) {
-            let grown = self.rendered_rows().len().saturating_sub(rows);
-            self.scroll.set(self.scroll.get() + grown);
-        }
+        self.keep_scrolled_rows(rows);
         // The open question first (S14): it decides whether the queue may go on.
         changed |= self.sync_question();
         changed |= self.send_queued();
