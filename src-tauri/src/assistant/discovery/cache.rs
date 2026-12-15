@@ -11,6 +11,8 @@ pub(crate) enum Issue {
 pub(super) struct Report {
     pub models: Vec<Found>,
     pub source_updated_at: Option<String>,
+    /// Which of them take images, as far as the source says.
+    pub vision: Sights,
 }
 
 pub(super) type Outcome = Result<Report, Issue>;
@@ -22,6 +24,8 @@ pub(crate) struct Snapshot {
     pub issue: Option<Issue>,
     pub refreshing: bool,
     pub dates: Dates,
+    /// Which models take images, as far as the source says (`sight`).
+    pub vision: Arc<Sights>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -112,6 +116,9 @@ struct Saved {
     dates: Dates,
     issue: Option<Issue>,
     models: Option<Vec<Found>>,
+    /// Absent in a copy saved before AETHER read it.
+    #[serde(default)]
+    vision: Sights,
 }
 
 impl Catalogs {
@@ -131,13 +138,13 @@ impl Catalogs {
             }).collect();
             Arc::from(unique(models))
         });
-        Some(Snapshot { list, dates: saved.dates, issue: saved.issue, refreshing: false })
+        Some(Snapshot { list, dates: saved.dates, issue: saved.issue, refreshing: false, vision: Arc::new(sight::checked(saved.vision)) })
     }
 
     fn write_copy(&self, scope: &str, snapshot: &Snapshot) {
         let Some(dir) = self.dir.as_ref() else { return };
         let path = dir.join(format!("{scope}.json"));
-        let saved = Saved { dates: snapshot.dates.clone(), issue: snapshot.issue, models: snapshot.list.as_deref().map(<[_]>::to_vec) };
+        let saved = Saved { dates: snapshot.dates.clone(), issue: snapshot.issue, models: snapshot.list.as_deref().map(<[_]>::to_vec), vision: (*snapshot.vision).clone() };
         let Ok(json) = serde_json::to_vec(&saved) else { return };
         let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
         let _ = std::fs::create_dir_all(dir).and_then(|_| std::fs::write(&tmp, json)).and_then(|_| std::fs::rename(&tmp, &path));
@@ -212,6 +219,7 @@ impl Catalogs {
                 snapshot.issue = None;
                 snapshot.dates.last_success = Some(now);
                 snapshot.dates.source_updated_at = report.source_updated_at;
+                snapshot.vision = Arc::new(report.vision);
                 if snapshot.list.as_deref() != Some(&report.models) {
                     snapshot.list = Some(report.models.into());
                     snapshot.dates.last_change = Some(now);

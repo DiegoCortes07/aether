@@ -52,8 +52,8 @@ pub(crate) struct EngineInfo {
     pub counts_calls: bool,
     /// Whether it serves a large-context model, so its input limit is raised whatever the configured one.
     pub large_context: bool,
-    /// Whether its native turn sends the images attached to a message as image blocks (aether-documents-and-images S4); without it
-    /// the model reads that it cannot see them (`images::unseen_note`). A compat row sends them: whether its model sees them is the model's.
+    /// Whether a message to it can carry images (aether-documents-and-images S4). Whether its model sees them is the model's:
+    /// `vision::sight` says it, and a blind one gets them in words (`aether::image_reading`).
     pub vision: bool,
     /// Set for an OpenAI-compatible Chat Completions API (`assistant_compat`): everything its provider needs beyond the fields above.
     pub compat: Option<Compat>,
@@ -164,10 +164,10 @@ const ROWS: [EngineInfo; 14] = [
     row("auto", Kind::Auto, "auto", Catalogue::None, None),
     EngineInfo { transport: CLI_SESSION, native: true, large_context: true, vision: true, ..row("claude", Kind::Cli, "Claude", Catalogue::Claude, Some(Source::Claude)) },
     EngineInfo { transport: CLI_SESSION, native: true, counts_calls: true, large_context: true, vision: true, ..row("openai", Kind::Cli, "Codex", Catalogue::Codex, Some(Source::Codex)) },
-    EngineInfo { key_env: Some("DEEPSEEK_API_KEY"), key_aliases: &["deepseek"], native: true, large_context: true, ..row("deepseek", Kind::Api, "DeepSeek", Catalogue::Deepseek, Some(Source::Api("deepseek"))) },
+    EngineInfo { key_env: Some("DEEPSEEK_API_KEY"), key_aliases: &["deepseek"], native: true, large_context: true, vision: true, ..row("deepseek", Kind::Api, "DeepSeek", Catalogue::Deepseek, Some(Source::Api("deepseek"))) },
     EngineInfo { native: true, counts_calls: true, large_context: true, vision: true, ..row("agy", Kind::Cli, "AGY", Catalogue::Agy, Some(Source::Agy)) },
     // The OpenCode CLI engine (cerebro): native over `opencode acp`, free-text model (`provider/model`), never `auto` and never a fallback except the legacy target like claude/openai.
-    EngineInfo { transport: CLI_SESSION, native: true, counts_calls: true, large_context: true, ..row("opencode", Kind::Cli, "OpenCode", Catalogue::Free, Some(Source::OpenCode)) },
+    EngineInfo { transport: CLI_SESSION, native: true, counts_calls: true, large_context: true, vision: true, ..row("opencode", Kind::Cli, "OpenCode", Catalogue::Free, Some(Source::OpenCode)) },
     EngineInfo {
         prices: PriceList::Anthropic,
         key_env: Some("ANTHROPIC_API_KEY"),
