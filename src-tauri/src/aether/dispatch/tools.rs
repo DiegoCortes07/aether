@@ -190,19 +190,16 @@ fn gentle_shell_serves(model: &str, programs: &[crate::terminal::protocol::Progr
 
 fn task_without_closing_instruction(task: &str) -> &str {
     use crate::aether::edit::handoff::{FINISH_LINE, SHORT_FINISH_LINE, TASK_DONE_INSTRUCTION};
-    [FINISH_LINE, SHORT_FINISH_LINE, TASK_DONE_INSTRUCTION].into_iter()
-        .find_map(|instruction| task.strip_suffix(instruction)).map_or(task, str::trim_end)
+    let body = [FINISH_LINE, SHORT_FINISH_LINE, TASK_DONE_INSTRUCTION].into_iter()
+        .find_map(|instruction| task.strip_suffix(instruction)).map_or(task, str::trim_end);
+    body.strip_suffix(crate::aether::edit::handoff::WEB_RESEARCH_GUIDANCE).map_or(body, str::trim_end)
 }
 
 /// `task` followed by AETHER's closing line, when there is a task and the two fit in what a terminal is sent at once.
 pub(in crate::aether) fn with_finish(task: String) -> String {
-    use crate::aether::edit::handoff::{FINISH_LINE, SHORT_FINISH_LINE};
-    if task.is_empty() || task.contains(FINISH_LINE) || task.contains(SHORT_FINISH_LINE) { return task; }
-    let remaining = crate::aether::FIRST_TASK_CHARS.saturating_sub(task.chars().count() + 1);
-    match [FINISH_LINE, SHORT_FINISH_LINE].into_iter().find(|line| line.chars().count() <= remaining) {
-        Some(line) => format!("{task} {line}"),
-        None => task,
-    }
+    use crate::aether::edit::handoff::{with_closing_instruction, FINISH_LINE, SHORT_FINISH_LINE};
+    if [FINISH_LINE, SHORT_FINISH_LINE].iter().any(|line| task.contains(line) && !task.ends_with(line)) { return task; }
+    with_closing_instruction(task, &[FINISH_LINE, SHORT_FINISH_LINE])
 }
 
 fn plan_refusal(why: &str, named_slug: bool) -> String {

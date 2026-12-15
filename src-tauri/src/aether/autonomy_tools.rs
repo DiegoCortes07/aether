@@ -137,7 +137,7 @@ impl Aether {
         let checkpoint = if handoff_only { None } else { self.pending_delegation_checkpoint(conversation.as_deref(), &project)? };
         let diff = checkpoint.as_ref().map(|c| c.diff(&*self.runner, &project)).transpose()?;
         let partial = checkpoint.as_ref().zip(diff.as_ref()).map(|(c, (d, _))| (c.path.as_path(), d.as_str()));
-        let instructions = brief.instruction_text();
+        let instructions = brief.instruction_text(original);
         let handoff = match turn {
             Some(turn) => {
                 let memory = self.assistant.memory().ok_or("memoria no disponible")?;

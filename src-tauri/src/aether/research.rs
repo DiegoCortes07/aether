@@ -17,22 +17,35 @@ const NO_SUMMARY: &str = "Tavily respondió, pero no pude resumir la evidencia."
 pub(super) struct Target {
     engine: &'static str,
     model: Option<String>,
-    explicit_tavily: bool,
+    choice: Choice,
+    search_model: Option<String>,
     native: Option<NativeSearch>,
 }
 
+#[derive(Clone, Copy)]
+enum Choice { Selected, Tavily, Named(&'static str) }
+
 impl Target {
-    fn resolve(snapshot: &EngineSnapshot, explicit_tavily: bool) -> Self {
+    fn resolve(snapshot: &EngineSnapshot, choice: Choice) -> Option<Self> {
         let engine = snapshot.effective_engine();
-        let provider = snapshot.provider_for(engine);
-        let model = provider.as_ref().map(|p| p.model());
-        let native = if explicit_tavily { None } else { provider.and_then(|p| p.native_search()) };
-        Self { engine, model, explicit_tavily, native }
+        let chat = snapshot.provider_for(engine);
+        let model = chat.as_ref().map(|p| p.model());
+        let (native, search_model) = match choice {
+            Choice::Selected => (chat.and_then(|p| p.native_search()), None),
+            Choice::Tavily => (None, None),
+            Choice::Named(id) => {
+                let provider = snapshot.search_provider_for(id)?;
+                (Some(provider.native_search()?), Some(provider.model()))
+            }
+        };
+        Some(Self { engine, model, choice, search_model, native })
     }
 
     fn still_selected(&self, engine: &EngineSnapshot) -> bool {
-        let current = Self::resolve(engine, self.explicit_tavily);
-        self.engine == current.engine && self.model == current.model && self.destination() == current.destination()
+        Self::resolve(engine, self.choice).is_some_and(|current| {
+            self.engine == current.engine && self.model == current.model
+                && self.search_model == current.search_model && self.destination() == current.destination()
+        })
     }
 
     pub(super) fn destination(&self) -> &'static str {
@@ -51,12 +64,12 @@ impl Target {
     }
 
     fn alternative(&self) -> Option<String> {
-        if self.native.is_some() || self.explicit_tavily { return None; }
+        if self.native.is_some() || matches!(self.choice, Choice::Tavily) { return None; }
         let name = match self.engine {
             "agy" => "Antigravity",
             id => crate::assistant::registry::get(id).map_or(id, |engine| engine.label),
         };
-        Some(format!("{name}: sin búsqueda nativa aislada en AETHER. Puedes usar Tavily con TAVILY_API_KEY_FILE o responder «no» y cambiar de motor con /provider."))
+        Some(format!("{name}: sin búsqueda nativa aislada en AETHER. Para usar Tavily necesitas TAVILY_API_KEY_FILE. También puedes responder «no» y pedir «Investiga con Claude Code …», «Investiga con OpenAI API …» o «Investiga con Anthropic API …» sin cambiar de motor con /provider."))
     }
 
     fn failure(&self) -> String {
@@ -89,6 +102,26 @@ pub(super) fn topic(user: &str) -> Option<&str> {
     let query = prefix.filter(|p| rest.get(..p.len()).is_some_and(|s| s.eq_ignore_ascii_case(p)))
         .map_or(rest, |p| rest[p.len()..].trim());
     Some(query)
+}
+
+fn search_choice(text: &str) -> (Choice, &str) {
+    if let Some(query) = strip_prefix_folded(text, "con tavily ").or_else(|| strip_prefix_folded(text, "with tavily ")) {
+        return (Choice::Tavily, query);
+    }
+    let Some(rest) = strip_prefix_folded(text, "con ").or_else(|| strip_prefix_folded(text, "with ")) else {
+        return (Choice::Selected, text);
+    };
+    for (name, choice) in [
+        ("Claude Code", Choice::Named("claude")),
+        ("OpenAI API", Choice::Named("openai-api")), ("Anthropic API", Choice::Named("anthropic-api")),
+    ] {
+        if rest.eq_ignore_ascii_case(name) { return (choice, ""); }
+        if let Some(query) = strip_prefix_folded(rest, &format!("{name} ")) {
+            let topic = strip_prefix_folded(query, "sobre ").or_else(|| strip_prefix_folded(query, "about "));
+            return (choice, topic.unwrap_or(query));
+        }
+    }
+    (Choice::Selected, text)
 }
 
 pub(super) fn is_intent(call: &Call) -> bool {
@@ -243,10 +276,13 @@ impl Aether {
     pub(super) fn propose_web_search(&self, query: &str, engine: &EngineSnapshot) -> String {
         if crate::offline::enabled() { return OFFLINE.into(); }
         if self.plan_mode() { return APPROVAL_REQUIRED.into(); }
-        let explicit = strip_prefix_folded(query, "con tavily ").or_else(|| strip_prefix_folded(query, "with tavily "));
-        let query = explicit.unwrap_or(query);
+        let (choice, query) = search_choice(query);
         if let Err(why) = validate_query(query) { return why; }
-        let target = Target::resolve(engine, explicit.is_some());
+        let Some(target) = Target::resolve(engine, choice) else {
+            let Choice::Named(id) = choice else { unreachable!() };
+            let label = crate::assistant::registry::get(id).map_or(id, |e| e.label);
+            return format!("La búsqueda web con {label} no está configurada. No envié nada. Configura el proveedor o elige otro destino.");
+        };
         let note = target.alternative();
         match self.ask_op_noted(Op::WebSearch { query: query.to_owned(), target }, vec![], note) {
             ToolOutcome::Ask(question) => question,

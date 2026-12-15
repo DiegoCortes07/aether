@@ -10,7 +10,13 @@ Try **«Investiga sobre Node.js»** or **«¿Puedes averiguar qué cambió en No
 
 AETHER resolves `auto` first. When the selected provider offers an isolated search transport, that provider handles the search with its own credentials, **without Tavily**. Only the approved topic is supplied as user content, with fixed search instructions. The provider can formulate its own search terms from that topic. AETHER does not add history, project data, attachments or other tools to the search. The provider's account limits and charges may apply.
 
-If the engine lacks that capability, AETHER offers Tavily by name **before** sending anything. You can decline and change engines. A failure never triggers another search provider. The audit records the destination, approval and outcome, not the query, snippets or keys.
+If the engine lacks that capability, AETHER offers Tavily by name **before** sending anything. You can also name an already-configured isolated adapter directly, without changing the chat engine:
+
+- `Investiga con Claude Code sobre <tema>` / `Research with Claude Code about <topic>`
+- `Investiga con OpenAI API sobre <tema>` / `Research with OpenAI API about <topic>`
+- `Investiga con Anthropic API sobre <tema>` / `Research with Anthropic API about <topic>`
+
+The confirmation identifies the search destination. An unavailable or unconfigured named adapter is refused; AETHER does not silently substitute Tavily or another provider. Approval is bound to the chat engine and model and the named search adapter, model and destination. Declining sends nothing. A failure never triggers another search provider. The audit records the destination, approval and outcome, not the query, snippets or keys. See [agent web-search guidance](aether-agent-web-search.md) for launched-agent search.
 
 ### Direct APIs
 
