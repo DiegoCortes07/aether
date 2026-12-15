@@ -13,6 +13,8 @@ pub(crate) mod work_state;
 mod work_state_tests;
 #[cfg(test)]
 mod memory_context_tests;
+#[cfg(test)]
+mod memory_eval_tests;
 
 /// One emergency window after an actual input rejection. Keep a complete recent
 /// exchange when there is an older one to shed. Never split a saved tool pair,

@@ -13,3 +13,5 @@ Aether maintains a bounded, extractive conversation summary locally. It does not
 ## Limits and recovery
 
 This is a portable heuristic, not model-based semantic understanding. It can miss paraphrases or misclassify unrecognized wording. Older unqualified `Memory:` entries are legacy candidates with no trustworthy role provenance; do not treat them as an explicit user preference. If a summary update cannot be persisted, the prior stored conversation-memory row remains the recovery source; Aether does not replace it with a generated fallback. Rebuild remains possible from the retained authorized turns.
+
+See also: [verifiable-memory.md](verifiable-memory.md).
