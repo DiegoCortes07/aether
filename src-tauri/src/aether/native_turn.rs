@@ -143,6 +143,12 @@ impl NativeSession {
         if self.conflicting.load(Ordering::Relaxed) { None } else { reported.clone() }
     }
 
+    /// A failed attempt must not fall back to the original cursor on a reduced replay.
+    pub(crate) fn resumable_id(&self) -> Option<String> {
+        let reported = self.reported.lock().unwrap();
+        if self.conflicting.load(Ordering::Relaxed) { None } else { reported.clone().or_else(|| self.resume.clone()) }
+    }
+
     pub(crate) fn invalidate(&self) { self.conflicting.store(true, Ordering::Relaxed); }
 }
 
@@ -562,8 +568,8 @@ impl mcp_rpc::ToolHost for TurnTools {
 
 enum NativeOutcome {
     Done(Result<String, AssistantError>),
-    /// Claude lost transport before any answer or tool call; the outer turn loop rebuilds its prompt from local history.
-    Retry { sources: response::Sources, deadline: Instant },
+    /// One fresh attempt before any output or call. A rejected window must be reduced too.
+    Retry { sources: response::Sources, deadline: Instant, reduced: Option<Vec<(String, String)>> },
     Continue {
         tool_results: Vec<String>,
         remaining: Vec<backlog::PlanStep>,
@@ -595,7 +601,7 @@ impl Aether {
         turn: Option<&NativeTurn<'_>>,
         binding: Option<&super::chat_session::ChatBinding>,
         allow_nudge: bool,
-        allow_network_retry: bool,
+        allow_retry: bool,
     ) -> NativeOutcome {
         let original = turn.and_then(|t| t.original);
         let unavailable = |why: String| AssistantError::new(NATIVE_UNAVAILABLE, why);
@@ -772,12 +778,19 @@ impl Aether {
         // Check only after the bridge has drained and any pending question has won. The failed
         // session may already contain the input, so the next attempt must rebuild from local history.
         let claude_disconnect = input.engine == "claude" && matches!(&result, Err(e) if e.code == "network");
-        let partial = claude_disconnect && !host.pre_tool_text.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
-        if claude_disconnect && allow_network_retry && !partial && !stopped_by_user && !ran_out
-            && host.calls.load(Ordering::SeqCst) == 0 && started.elapsed() < wall_clock
+        let overflow = matches!(&result, Err(e) if e.code == "context_overflow" && e.detail.is_none());
+        let partial = (claude_disconnect || overflow) && !host.pre_tool_text.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+        if (claude_disconnect || overflow) && allow_retry && !stopped_by_user && !ran_out
+            && !cancel.load(Ordering::SeqCst) && host.calls.load(Ordering::SeqCst) == 0 && committed.is_empty()
+            && !partial && started.elapsed() < wall_clock
         {
-            if let Some(chat) = binding { chat.session.invalidate(); }
-            return NativeOutcome::Retry { sources, deadline: started + wall_clock };
+            let reduced = turn.filter(|t| overflow && t.results.is_empty()
+                && (!t.history.is_empty() || binding.is_some_and(|chat| chat.session.resume.is_some())))
+                .and_then(|t| context::recovery_history(t.history));
+            if claude_disconnect || reduced.is_some() {
+                if let Some(chat) = binding { chat.session.invalidate(); }
+                return NativeOutcome::Retry { sources, deadline: started + wall_clock, reduced };
+            }
         }
         let api_disconnect = matches!(input.engine, "anthropic-api" | "deepseek")
             && matches!(&result, Err(e) if e.code == "network" || e.detail.as_deref() == Some("interrupted_stream"));
@@ -887,7 +900,7 @@ impl Aether {
                 *input.sources.lock().unwrap_or_else(|e| e.into_inner()) = sources;
                 let cause = if api_disconnect { e.message }
                     else if partial { "La respuesta de Claude Code quedó incompleta al perder la conexión. No se repitió el texto ya recibido.".into() }
-                    else if !allow_network_retry && !input.continuing && turn.is_some() { "Claude Code perdió la conexión. AETHER reintentó el turno sin éxito.".into() }
+                    else if !allow_retry && !input.continuing && turn.is_some() { "Claude Code perdió la conexión. AETHER reintentó el turno sin éxito.".into() }
                     else { "Claude Code perdió la conexión.".into() };
                 let next = if input.continuing { "Revisa los pasos ya realizados antes de volver a intentarlo." }
                     else { "Comprueba tu conexión y vuelve a enviar el mensaje." };
@@ -1130,6 +1143,7 @@ impl Aether {
         let mut prior_committed: Vec<String> = Vec::new();
         let mut allow_nudge = !t.continuing;
         let mut retry_deadline: Option<Instant> = None;
+        let mut reduced_history = None;
         let mut attempt = 0;
 
         // At most one reconnect on the initial step and one continuation after tools.
@@ -1142,10 +1156,14 @@ impl Aether {
             let suffix = format!("{}{prose}{plan}{autonomy}{chain}{depth}", t.cut);
             let binding = if t.engine.is_direct_api() || !t.engine.images().is_empty() || self.thread.portable.attachment() || attempt > 0 || retry_deadline.is_some() { None }
                 else { self.chat_binding(native.id, &native.model, t.profile, t.session_id, t.terminals) };
-            let history = binding.as_ref().map_or(std::borrow::Cow::Borrowed(t.history), |chat| chat.history_with_delta(t.history));
+            let local = reduced_history.as_deref().unwrap_or(t.history);
+            let attached = if reduced_history.is_some() {
+                &attached[..self.thread.portable.current_image_count(attached.len())]
+            } else { attached };
+            let history = binding.as_ref().map_or(std::borrow::Cow::Borrowed(local), |chat| chat.history_with_delta(local));
             let history = history.as_ref();
             let mut typed = None;
-            if binding.is_none() && native.runner.accepts_history(native.effort.as_deref()) {
+            if reduced_history.is_none() && binding.is_none() && native.runner.accepts_history(native.effort.as_deref()) {
                 if let Some(mut projection) = self.thread.portable.api_history(history, budget, t.user_limit, t.guests, if sees { attached } else { &[] }) {
                     // A failed fit must not mutate the normal fallback's tool results.
                     let (mut trial, mut om, mut sh) = (results.clone(), omitted, shortened);
@@ -1204,12 +1222,13 @@ impl Aether {
                         else { format!("{}\n\n{reply}", prior_committed.join("\n\n")) }
                     }));
                 }
-                NativeOutcome::Retry { sources: carried, deadline } => {
+                NativeOutcome::Retry { sources: carried, deadline, reduced } => {
                     if self.stop.load(Ordering::SeqCst) {
                         return Some(Ok(protocol::final_answer(&carried.finish("Me detuve.", false, false))));
                     }
                     sources = carried;
                     retry_deadline = Some(deadline);
+                    reduced_history = reduced;
                 }
                 NativeOutcome::Continue { tool_results, remaining, sources: carried, committed } => {
                     prior_committed.extend(committed);

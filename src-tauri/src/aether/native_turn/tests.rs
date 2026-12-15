@@ -228,6 +228,58 @@ impl NativeRunner for RetryChat {
 }
 
 #[test]
+fn context_overflow_on_http_rebuilds_one_smaller_request_without_duplicating_the_turn() {
+    for id in ["anthropic-api", "openai-api", "deepseek"] {
+        let (api, requests) = crate::assistant::native_api::tests::overflow_probe(id);
+        let (r, _) = engine_rig(id, Arc::new(move |_| Some(api.clone())));
+        r.aether.bind_conversation("tui");
+        for n in 0..6 {
+            r.memory.conversation_add_turn("tui", "user", &format!("original-{n} {}", "x ".repeat(360)), 1 + 2*n).unwrap();
+            r.memory.conversation_add_turn("tui", "aether", &format!("answer {n}"), 2 + 2*n).unwrap();
+        }
+        let reply = r.aether.say("Respond to the current request.");
+        let bodies = requests();
+        assert_eq!(bodies.len(), 2, "{id}");
+        assert!(bodies[0].to_string().len() > bodies[1].to_string().len());
+        assert!(bodies[1].to_string().contains("Respond to the current request."));
+        assert!(!bodies[1].to_string().contains("hidden-context-data"));
+        assert!(reply.unwrap().reply.contains("Recovered."));
+        assert_eq!(r.memory.conversation_turns("tui", 50).len(), 14);
+    }
+}
+
+#[test]
+fn context_overflow_never_replays_a_call_or_output_or_loops_on_a_second_error() {
+    for mode in ["clean", "twice", "stream", "call", "cancel", "ordinary"] {
+        let (r, _) = saved_chat();
+        for n in 0..4 {
+            r.memory.conversation_add_turn("tui", "user", &format!("obsolete-{n}"), 1+2*n).unwrap();
+            r.memory.conversation_add_turn("tui", "aether", &format!("prior-{n}"), 2+2*n).unwrap();
+        }
+        let counter = AtomicUsize::new(0);
+        let fake = Arc::new(Fake::new(move |mcp, cancel, stream| {
+            let n = counter.fetch_add(1, Ordering::SeqCst);
+            if n == 1 && mode == "clean" { return answer("Recovered once."); }
+            match mode {
+                "stream" => stream("Partial text"),
+                "call" => { mcp.call("session_list", json!({"source":"claude","limit":1})); }
+                "cancel" => cancel.store(true, Ordering::SeqCst),
+                "ordinary" => return Err(AssistantError::new("provider", "Arbitrary error")),
+                _ => {}
+            }
+            Err(AssistantError::new("context_overflow", "Declared input rejection"))
+        }));
+        r.aether.set_native_runner_for(every_id(&fake));
+        let reply = r.aether.say("Continue with the recent answer.");
+        assert_eq!(fake.runs.load(Ordering::SeqCst), if matches!(mode, "clean" | "twice") { 2 } else { 1 }, "{mode}");
+        if mode == "clean" {
+            assert_eq!(reply.unwrap().reply, "Recovered once.");
+            assert!(!fake.seen().prompt.contains("obsolete-0") && fake.seen().prompt.contains("prior-3"));
+        }
+    }
+}
+
+#[test]
 fn claude_network_failure_retries_chat_once_without_resuming_and_keeps_local_history() {
     let runner = Arc::new(RetryChat::default());
     let r = chat_retry_rig(runner.clone());
@@ -1931,6 +1983,23 @@ fn png_in(r: &Rig) -> String {
     let path = r.folder.join("captura.png");
     std::fs::write(&path, b"\x89PNG\r\n\x1a\nsynthetic").unwrap();
     path.to_string_lossy().into_owned()
+}
+
+#[test]
+fn context_overflow_never_moves_a_historical_image_into_the_current_request() {
+    let (r, _) = saved_chat();
+    let first = Arc::new(Fake::new(|_, _, _| answer("Red pixels.")));
+    r.aether.set_native_runner_for(every_id(&first));
+    r.aether.say_with_images("Check this picture", &[png_in(&r)], false, None, None).unwrap();
+    let (api, requests) = crate::assistant::native_api::tests::overflow_probe("anthropic-api");
+    r.aether.set_native_runner_for(Arc::new(move |_| Some(api.clone())));
+    r.aether.assistant.set_engine("anthropic-api", false, 2).unwrap();
+    assert!(r.aether.say("Reply with the same text").unwrap().reply.contains("Recovered."));
+    let bodies = requests();
+    assert_eq!(bodies.len(), 2);
+    assert!(bodies[0].to_string().contains("image/png"));
+    assert!(!bodies[1].to_string().contains("image/png"));
+    assert!(bodies[1].to_string().contains("Reply with the same text"));
 }
 
 #[test]

@@ -3213,6 +3213,7 @@ impl Aether {
             };
             if let Some(done) = self.native_branch(turn) { return done; }
         }
+        let mut reduced_history = None;
         for step in 1..=max_steps {
             if self.stop.load(Ordering::SeqCst) { return Ok(finish(&self.stopped(&sources, omitted, shortened, "Me detuve.", "cancelado"))); }
             self.state("pensando");
@@ -3250,11 +3251,12 @@ impl Aether {
             let budget = context::Budget::for_model(limit.saturating_sub(research_tool.len()), id, &model, 0)
                 .with_persistent_chat(self.thread.portable.persistent_chat());
             let suffix = format!("{cut}{live_test}{pipelines}{github}{mcp}{plan}{autonomy}{progress}{nudge}{chain}{depth}");
+            let window = reduced_history.as_deref().unwrap_or(history);
             let (mut prompt, base, kept) = fit_prompt(
-                &world, history, user, &mut results, &mut omitted, &mut shortened, last, user_limit,
+                &world, window, user, &mut results, &mut omitted, &mut shortened, last, user_limit,
                 budget, &suffix, &digest, &guests,
             );
-            self.show_history_window(history, kept);
+            self.show_history_window(window, kept);
             // Reserve the exact bytes above; insert at the trusted boundary, not after the user.
             if !research_tool.is_empty() { prompt.insert_str(stable_prompt_prefix().len(), research_tool); }
             let base = base + research_tool.len();
@@ -3264,6 +3266,23 @@ impl Aether {
             let per_result = per_result.min(context::TOOL_RESULT_BYTES);
             let (mut attempt, mut used) = self.measured_call(engine, &prompt, sticky, step, false);
             fell_back |= used.fell_back_from.is_some();
+            let mut recovered = false;
+            if matches!(&attempt, Err(e) if e.code == "context_overflow" && e.detail.is_none())
+                && step == 1 && !continuing && !seeded && !acted && results.is_empty() && !self.stop.load(Ordering::SeqCst)
+            {
+                if let Some(short) = context::recovery_history(history) {
+                    let (mut smaller, _, kept) = fit_prompt(&world, &short, user, &mut results, &mut omitted,
+                        &mut shortened, last, user_limit, budget, &suffix, &digest, &guests);
+                    if !research_tool.is_empty() { smaller.insert_str(stable_prompt_prefix().len(), research_tool); }
+                    if smaller.len() < prompt.len() {
+                        self.show_history_window(&short, kept);
+                        prompt = smaller;
+                        reduced_history = Some(short);
+                        recovered = true;
+                        (attempt, used) = self.measured_call(engine, &prompt, Some(used.engine), step, true);
+                    }
+                }
+            }
             // A native call of a catalogue tool with its arguments is that envelope call (see `native_attempt_as_envelope`).
             let sections = format!("{live_test}{pipelines}{github}{mcp}");
             if let Some(reply) = attempt.as_ref().err().filter(|_| !last).and_then(|e| native_attempt_as_envelope(e, &sections)) { attempt = Ok(reply); }
@@ -3275,7 +3294,12 @@ impl Aether {
                 Err(e) => e.code == "tool_use",
                 Ok(r) => protocol::leaked_native_tools(&r.response),
             };
-            if native(&attempt) && !self.stop.load(Ordering::SeqCst) {
+            if recovered {
+                // Do not chain the malformed-output or timeout retries onto context recovery.
+                if matches!(&attempt, Ok(r) if protocol::leaked_native_tools(&r.response)) {
+                    attempt = Err(AssistantError::new(NATIVE_MARKUP, "markup de herramientas nativas en la respuesta"));
+                }
+            } else if native(&attempt) && !self.stop.load(Ordering::SeqCst) {
                 // The model reached for a function of its own, which makes the provider drop the whole answer. It is
                 // chance more than a trend: say plainly, once, that it has none, and ask again.
                 // When the provider says which tool it was (agy tries Aether's own catalogue tools), the reminder names it.

@@ -197,6 +197,50 @@ fn run_with_tool(wire: Wire, steps: Vec<Step>, s: Setup, tool: &'static str) -> 
 
 fn code(r: &Run) -> &'static str { r.result.as_ref().err().map(|e| e.code).unwrap_or("ok") }
 
+pub(crate) fn overflow_probe(id: &str) -> (Arc<dyn NativeRunner>, impl FnOnce() -> Vec<Value>) {
+    let (wire, error) = match id {
+        "anthropic-api" => (Wire::Anthropic, json!({"type":"invalid_request_error","message":"prompt is too long: 9000 tokens > 8000 maximum"})),
+        "openai-api" => (Wire::OpenAi, json!({"code":"context_length_exceeded","message":"hidden-context-data"})),
+        "deepseek" => (Wire::Deepseek, json!({"type":"invalid_request_error","message":"This model's maximum context length is 8000 tokens. However, you requested 9000 tokens."})),
+        _ => panic!("unsupported test provider"),
+    };
+    let mock = Mock::new(wire, vec![Step { status:400, body:json!({"error":error}).to_string(), delay:Duration::ZERO },
+        ok(says(wire, "Recovered.", 10, 5))]);
+    (Arc::new(runner(wire, &mock.url, None)), move || mock.requests())
+}
+
+#[test]
+fn context_overflow_is_a_specific_input_rejection_never_a_generic_http_failure() {
+    for wire in [Wire::OpenAi, Wire::Anthropic, Wire::Deepseek] {
+        for (status, error, matched) in [
+            (400, json!({"code":"context_length_exceeded","message":"private-error-body"}), true),
+            (400, json!({"message":"output limit exceeded; private-error-body"}), false),
+            (429, json!({"code":"context_length_exceeded","message":"private-error-body"}), false),
+        ] {
+            let r = run(wire, vec![Step { status, body: json!({"error":error}).to_string(), delay:Duration::ZERO }], setup());
+            assert_eq!(code(&r) == "context_overflow", matched, "{wire:?}");
+            assert_eq!(r.requests.len(), 1);
+            let err = r.result.as_ref().err().unwrap();
+            assert!(!err.message.contains("private-error-body") && err.detail.is_none());
+        }
+    }
+}
+
+#[test]
+fn context_overflow_cli_failures_are_normalized_before_quota_heuristics() {
+    let a = crate::assistant_codex::parse_stream(br#"{"type":"turn.failed","error":{"code":"context_length_exceeded","message":"hidden-data"}}"#, "model").err().unwrap();
+    let b = crate::assistant_claude::parse_output(br#"{"type":"result","is_error":true,"result":"Prompt is too long: hidden-data"}"#, "model").err().unwrap();
+    let c = crate::assistant_opencode::parse_stream(br#"{"type":"error","error":{"name":"ContextOverflowError","data":{"message":"hidden-data"}}}"#).err().unwrap();
+    let d = crate::assistant_agy::provider_error("The input token count (9000) exceeds the maximum number of tokens allowed (8000). hidden-data");
+    for err in [a,b,c,d] {
+        assert_eq!(err.code, "context_overflow");
+        assert!(!err.message.contains("hidden-data"));
+    }
+    for reason in ["429: usage limit exceeded", "unknown model", "maximum output reached", "tool failed", "network"] {
+        assert_ne!(crate::assistant_codex::provider_error(reason).code, "context_overflow");
+    }
+}
+
 fn schema() -> Value { json!({"type":"object","properties":{"msg":{"type":"string"}},"required":["msg"]}) }
 
 // ---- (a) a tool, then the answer ----

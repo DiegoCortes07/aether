@@ -66,6 +66,7 @@ fn has_status_429(text: &str) -> bool {
 
 /// Short, fixed wording: provider diagnostics can carry private text and are never passed through.
 pub(crate) fn provider_error(raw: &str) -> AssistantError {
+    if crate::assistant::overflow::is_message(raw) { return crate::assistant::overflow::error(); }
     let r = raw.to_ascii_lowercase();
     let msg = if has_status_429(&r) || ["quota", "rate limit", "usage limit", "too many", "exceeded"].iter().any(|k| r.contains(k)) {
         "Codex informó un límite de cuota o de frecuencia; inténtalo de nuevo más tarde"
@@ -85,7 +86,7 @@ pub(crate) fn provider_error(raw: &str) -> AssistantError {
 pub fn parse_stream(bytes: &[u8], model: &str) -> Result<ProviderReply, AssistantError> {
     let mut answer: Option<String> = None;
     let mut usage = None;
-    let (mut completed, mut failed, mut errored, mut any) = (false, None::<String>, false, false);
+    let (mut completed, mut failed, mut errored, mut any) = (false, None, false, false);
     for line in String::from_utf8_lossy(bytes).lines() {
         let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
         any = true;
@@ -95,7 +96,9 @@ pub fn parse_stream(bytes: &[u8], model: &str) -> Result<ProviderReply, Assistan
                 completed = true;
                 if let Some(reported) = parse_usage(&v["usage"]) { usage = Some(reported); }
             }
-            Some("turn.failed") => failed = Some(v["error"]["message"].as_str().unwrap_or("").to_owned()),
+            Some("turn.failed") => failed = Some(if crate::assistant::overflow::is_error(&v["error"]) {
+                crate::assistant::overflow::error()
+            } else { provider_error(v["error"]["message"].as_str().unwrap_or("")) }),
             Some(kind @ ("item.started" | "item.updated" | "item.completed")) => {
                 let item = &v["item"];
                 match item["type"].as_str() {
@@ -111,7 +114,10 @@ pub fn parse_stream(bytes: &[u8], model: &str) -> Result<ProviderReply, Assistan
         }
     }
     if !any { return Err(AssistantError::new("unsupported", "Codex no devolvió eventos que se puedan verificar, así que no se aceptó la respuesta")); }
-    if let Some(raw) = failed { return Err(provider_error(&raw)); }
+    if let Some(error) = failed {
+        if answer.is_some() && error.code == "context_overflow" { return Err(provider_error("")); }
+        return Err(error);
+    }
     if !completed { return Err(AssistantError::new("provider", if errored { "Codex informó un error" } else { "Codex terminó sin completar el turno" })); }
     let response = answer.unwrap_or_default().trim().to_owned();
     // Codex reports warnings (the user's global instructions over `project_doc_max_bytes`, say) as an `error` item before the turn. A turn

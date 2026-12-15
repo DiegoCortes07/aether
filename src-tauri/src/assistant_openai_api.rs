@@ -228,6 +228,7 @@ pub(crate) fn post_with(endpoint: &str, key: Option<&str>, body: &str, timeout: 
         402 => "payment_required",
         404 => "no_model",
         400 if reason == "model_not_found" => "no_model",
+        400 if crate::assistant::overflow::is_error(&error) => return Err(crate::assistant::overflow::error()),
         400 => "rejected",
         500..=599 => "server",
         _ => "invalid",
@@ -295,7 +296,10 @@ fn consume_with(reader: impl Read, cap: usize, abandoned: &AtomicBool, fail: Fai
         }
         let event: Value = serde_json::from_str(&frame).map_err(|_| invalid())?;
         frame.clear();
-        if !event["error"].is_null() || event["type"] == "error" { return Err(invalid()); }
+        if !event["error"].is_null() || event["type"] == "error" {
+            if text.is_empty() && crate::assistant::overflow::is_error(&event["error"]) { return Err(crate::assistant::overflow::error()); }
+            return Err(invalid());
+        }
         let counts = &event["usage"];
         if counts.is_object() {
             usage = Usage {

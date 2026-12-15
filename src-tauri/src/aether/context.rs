@@ -6,6 +6,24 @@ use std::collections::HashSet;
 
 mod compaction;
 
+/// One emergency window after an actual input rejection. Keep a complete recent
+/// exchange when there is an older one to shed. Never split a saved tool pair,
+/// replace explicit recall with fragments, or change the original transcript.
+pub(super) fn recovery_history(history: &[(String, String)]) -> Option<Vec<(String, String)>> {
+    if history.iter().any(|(role, _)| role == "recall") { return None; }
+    let (memory, recent) = super::prompt_history_window(history, usize::MAX);
+    let memory = memory.split_once("\n[Historical image block from user turn ").map_or(memory, |(prefix, _)| prefix);
+    let mut reduced = Vec::new();
+    if !recent.is_empty() && !memory.is_empty() && memory.len() <= 2048 {
+        reduced.push(("memory".into(), memory.to_owned()));
+    }
+    if recent.len() > 2 {
+        let tail = &recent[recent.len() - 2..];
+        if tail[0].0 == "user" && tail[1].0 == "aether" { reduced.extend_from_slice(tail); }
+    }
+    Some(reduced)
+}
+
 pub(super) const TOOL_RESULT_BYTES: usize = 12_000;
 
 /// Byte policy, not an advertised model window or a token conversion. The

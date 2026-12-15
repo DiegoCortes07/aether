@@ -116,6 +116,7 @@ fn parse_chat_stream(bytes: &[u8], session: Option<&NativeSession>) -> Result<St
             return Err(AssistantError::new("tool_use", "OpenCode ejecutó una herramienta aunque el asistente no tiene ninguna; se descartó la respuesta"));
         }
         match kind {
+            "error" if text.is_empty() && crate::assistant::overflow::is_error(&v["error"]) => return Err(crate::assistant::overflow::error()),
             "error" => {
                 let raw = format!("{} {}", v["error"]["type"].as_str().unwrap_or(""), v["error"]["message"].as_str().unwrap_or("")).to_ascii_lowercase();
                 let msg = if ["quota", "limit", "429", "rate"].iter().any(|k| raw.contains(k)) { "OpenCode informó un límite de uso" } else { "OpenCode informó un error" };
@@ -164,7 +165,7 @@ impl Provider for OpenCodeProvider {
             .current_dir(&self.workspace)
             .env_remove("ANTHROPIC_API_KEY").env_remove("OPENAI_API_KEY");
         if let Some(chat) = &self.session {
-            if let Some(id) = chat.observed().or_else(|| chat.resume.clone()) {
+            if let Some(id) = chat.resumable_id() {
                 if !id.starts_with("ses_") || !NativeSession::valid(&id) {
                     return Err(AssistantError::new("provider", "Identificador de sesión de OpenCode inválido."));
                 }

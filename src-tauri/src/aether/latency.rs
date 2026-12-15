@@ -118,7 +118,7 @@ impl Aether {
         let mut extractor = super::protocol::SayStreamExtractor::new();
         let started = Instant::now();
         let mut first_chunk_ms = None;
-        let (result, used) = engine.complete_streaming(prompt, &self.stop, sticky, &mut |chunk| {
+        let (mut result, used) = engine.complete_streaming(prompt, &self.stop, sticky, &mut |chunk| {
             if !chunk.is_empty() && first_chunk_ms.is_none() {
                 first_chunk_ms = Some(elapsed(started));
                 self.latency.observe(true);
@@ -128,6 +128,9 @@ impl Aether {
                 extractor.push(chunk, &mut |text| self.emit(AetherEvent::SayDelta { text: text.to_owned() }));
             }
         });
+        if let Err(error) = &mut result {
+            if first_chunk_ms.is_some() && error.code == "context_overflow" { error.detail = Some("interrupted_stream".into()); }
+        }
         self.latency.record(CallChain {
             step, retry, prompt_bytes: prompt.len(), elapsed_ms: elapsed(started), first_chunk_ms,
             engine: used.engine, fell_back_from: used.fell_back_from,

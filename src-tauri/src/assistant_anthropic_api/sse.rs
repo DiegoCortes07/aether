@@ -55,6 +55,7 @@ impl Message {
         if self.terminal { return Err(invalid()); }
         let index = v["index"].as_u64() == Some(self.blocks);
         match kind {
+            "error" if self.text.is_empty() && crate::assistant::overflow::is_error(&v["error"]) => return Err(crate::assistant::overflow::error()),
             "error" => return Err(fail(match v["error"]["type"].as_str() {
                 Some("authentication_error" | "permission_error") => "unauthorized",
                 Some("rate_limit_error") => "rate_limited",

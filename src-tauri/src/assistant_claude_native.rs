@@ -230,6 +230,7 @@ impl Stream {
         self.flush_current_message();
         // Provider diagnostics can carry private text: only the fixed wording of `provider_error` ever leaves.
         if result["is_error"].as_bool() != Some(false) || result["subtype"].as_str() != Some("success") {
+            if crate::assistant::overflow::is_error(&result["error"]) { return Event::Fail(crate::assistant::overflow::error()); }
             let diagnostic = result["result"].as_str().filter(|s| !s.is_empty())
                 .or_else(|| result["errors"].as_array()?.first()?.as_str())
                 .or_else(|| result["error"]["message"].as_str()).unwrap_or("");

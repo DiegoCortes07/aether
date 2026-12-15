@@ -615,6 +615,7 @@ impl AgyNativeRunner {
             }
 
             if let Some(err) = prompt_resp.get("error") {
+                if crate::assistant::overflow::is_error(err) { return Err(crate::assistant::overflow::error()); }
                 return Err(provider_error(err["message"].as_str().unwrap_or("")));
             }
             let result = &prompt_resp["result"];

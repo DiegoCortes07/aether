@@ -137,5 +137,19 @@ catalog before assembling a larger window. Reserve the current results
 (1/32). These are history allowances, not provider output guarantees.
 Under pressure remove older turns before cutting the world or shortening
 tool envelopes. Never offer a clipped original as a quotation. A bare
-small prompt without results keeps the legacy fit. No new native
-compaction is assumed: keep the last valid local summary on failure.
+small prompt without results keeps the legacy fit. The local automatic
+projection does not depend on the provider compacting its own session.
+
+### If the model refuses the input
+
+A specific context-window rejection can trigger one fresh, smaller request
+in the same turn, not a switch of account or provider. Aether keeps the
+current request and policy, discards an unusable native cursor and reduces
+older conversation context. The emergency window can omit prior images,
+tools and earlier replies. It does not rewrite the saved transcript.
+
+An ordinary bad request, a quota response or truncated output is not a
+context rejection. Aether does not start this recovery after output, a
+tool call, cancellation, an explicit request for original messages or
+a prior recovery. If reducing the history is insufficient, shorten the
+current message or select a model with more context.

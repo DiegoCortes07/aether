@@ -121,6 +121,7 @@ impl Stream {
                 self.turn_usage = parse_usage(&value["turn_usage"]);
                 self.completed(&value["usage"])
             }
+            Some("turn.failed") if crate::assistant::overflow::is_error(&value["error"]) => Event::Fail(crate::assistant::overflow::error()),
             Some("turn.failed") => Event::Fail(provider_error(value["error"]["message"].as_str().unwrap_or(""))),
             Some(kind @ ("item.started" | "item.updated" | "item.completed")) => self.item(kind == "item.completed", &value["item"]),
             _ => Event::Fail(tool_use()),

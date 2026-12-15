@@ -16,6 +16,7 @@ impl Provider for Canned {
         if self.fail.load(Ordering::SeqCst) { return Err(AssistantError::new("network", "sin red hacia el proveedor")); }
         let mut q = self.replies.lock().unwrap();
         let r = if q.len() > 1 { q.pop_front().unwrap() } else { q.front().cloned().unwrap_or_default() };
+        if r == "!context-overflow" { return Err(AssistantError::new("context_overflow", "Synthetic overflow")); }
         Ok(ProviderReply { response: r, model: self.model(), usage: None })
     }
     fn run_streaming_with_images(&self, prompt: &str, images: &[crate::aether::images::ImageInput], stop: &AtomicBool, limits: &Limits, _: &mut dyn FnMut(&str)) -> Result<ProviderReply, AssistantError> {
@@ -152,6 +153,26 @@ fn persistent_chat_never_saves_private_compat_or_attachment_content() {
         "adding an attachment must not give a named API access to private compatible-API turns");
     r.memory.clear().unwrap();
     assert!(r.rows(&chat.id).is_empty());
+}
+
+#[test]
+fn context_overflow_in_envelope_reduces_the_first_step_once_and_never_after_a_tool() {
+    for (first, success) in [("!context-overflow", true),
+        (r#"{"say":"","calls":[{"tool":"session_list","args":{"source":"claude","limit":1}}]}"#, false)] {
+        let r = rig(&[first, if success { r#"{"say":"Recovered."}"# } else { "!context-overflow" }, r#"{"say":"Extra call."}"#]);
+        for n in 0..4 {
+            r.memory.conversation_add_turn("tui", "user", &format!("obsolete-{n}"), 1+2*n).unwrap();
+            r.memory.conversation_add_turn("tui", "aether", &format!("prior-{n}"), 2+2*n).unwrap();
+        }
+        let out = r.aether.say("Continue with the recent answer.").unwrap();
+        let prompts = r.prompts();
+        assert_eq!(prompts.len(), 2, "no third attempt after tool use");
+        if success {
+            assert!(out.reply.contains("Recovered."));
+            assert!(prompts[0].len() > prompts[1].len());
+            assert!(!prompts[1].contains("obsolete-0") && prompts[1].contains("prior-3"));
+        }
+    }
 }
 
 #[test]

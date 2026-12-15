@@ -16,6 +16,7 @@ pub(crate) mod registry;
 pub(crate) mod api;
 pub(crate) mod availability;
 pub(crate) mod native_api;
+pub(crate) mod overflow;
 use crate::model::{AgentEvent, Kind, Status as EventStatus};
 use crate::store::EventStore;
 use serde::{Deserialize, Serialize};

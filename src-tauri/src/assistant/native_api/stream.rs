@@ -172,6 +172,7 @@ impl Parser for Messages {
         let current = self.blocks.len().checked_sub(1);
         match kind {
             "ping" => {}
+            "error" if crate::assistant::overflow::is_error(&v["error"]) => return Err(crate::assistant::overflow::error()),
             "error" => return Err(fail(match v["error"]["type"].as_str() {
                 Some("authentication_error" | "permission_error") => "unauthorized",
                 Some("rate_limit_error") => "rate_limited",
@@ -318,7 +319,10 @@ impl Parser for Chat {
             return Ok(());
         }
         let v: Value = serde_json::from_str(data).map_err(|_| invalid())?;
-        if !v["error"].is_null() || v["type"] == "error" { return Err(invalid()); }
+        if !v["error"].is_null() || v["type"] == "error" {
+            if crate::assistant::overflow::is_error(&v["error"]) { return Err(crate::assistant::overflow::error()); }
+            return Err(invalid());
+        }
         if let Some(model) = v["model"].as_str().filter(|m| !m.is_empty()) { self.model = Some(model.to_owned()); }
         let reported = &v["usage"];
         if reported.is_object() {

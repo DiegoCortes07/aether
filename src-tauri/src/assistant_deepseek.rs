@@ -290,6 +290,11 @@ pub(crate) fn send_request(url: &str, key: &str, body: &str, timeout: Duration, 
     match sent {
         Ok(resp) if resp.status() == 200 => Ok(resp),
         Ok(resp) => Err(status_error(resp.status())),
+        Err(ureq::Error::Status(400, resp)) => {
+            let error = crate::assistant::overflow::bad_request(resp);
+            if crate::assistant::overflow::is_error(&error) { return Err(crate::assistant::overflow::error()); }
+            Err(status_error(400))
+        }
         Err(ureq::Error::Status(code, _)) => Err(status_error(code)),
         Err(ureq::Error::Transport(t)) => {
             // The system's own wording is translated, so the kind of the I/O error in the chain decides, not its text.

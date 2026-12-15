@@ -85,15 +85,11 @@ pub(crate) fn fail(code: &'static str) -> AssistantError {
 /// Why Anthropic refused the request, as one of the fixed codes above. The body is read only to tell an account without
 /// credit from any other bad request (both arrive as 400); its words are never kept or shown.
 fn refused(status: u16, response: Option<ureq::Response>) -> AssistantError {
-    let no_balance = || {
-        let mut body = String::new();
-        let _ = response.map(|r| io::Read::read_to_string(&mut io::Read::take(r.into_reader(), 16 * 1024), &mut body));
-        let error = serde_json::from_str::<Value>(&body).map(|v| v["error"].clone()).unwrap_or(Value::Null);
-        error["type"] == "billing_error" || error["message"].as_str().is_some_and(|m| m.contains("credit balance"))
-    };
+    let error = response.filter(|_| status == 400).map(crate::assistant::overflow::bad_request).unwrap_or(Value::Null);
     fail(match status {
         402 => "no_balance",
-        400 if no_balance() => "no_balance",
+        400 if error["type"] == "billing_error" || error["message"].as_str().is_some_and(|m| m.contains("credit balance")) => "no_balance",
+        400 if crate::assistant::overflow::is_error(&error) => return crate::assistant::overflow::error(),
         400 => "rejected",
         401 | 403 => "unauthorized",
         404 => "no_model",

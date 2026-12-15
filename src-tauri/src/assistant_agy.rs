@@ -106,6 +106,7 @@ fn ensure_agent_file(workspace: &Path) -> Result<(), AssistantError> {
 
 /// Short, fixed wording: provider diagnostics can carry private text and are never passed through.
 pub(crate) fn provider_error(raw: &str) -> AssistantError {
+    if crate::assistant::overflow::is_message(raw) { return crate::assistant::overflow::error(); }
     let r = raw.to_ascii_lowercase();
     let msg = if ["quota", "rate limit", "exhaust", "429", "resource_exhausted", "too many"].iter().any(|k| r.contains(k)) {
         "AGY informó un límite de cuota o de frecuencia; inténtalo de nuevo más tarde"

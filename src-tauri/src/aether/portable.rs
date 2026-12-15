@@ -249,6 +249,12 @@ impl State {
 
     pub fn attachment(&self) -> bool { self.0.lock().unwrap().attachment }
 
+    /// Historical pictures occupy the tail. When an overflow drops the old
+    /// turns, never send those bytes as part of the current user message.
+    pub fn current_image_count(&self, total: usize) -> usize {
+        total.saturating_sub(self.0.lock().unwrap().index.media.len())
+    }
+
     /// Only named, saved exchanges get the shared conversation window.
     pub fn persistent_chat(&self) -> bool {
         self.0.lock().unwrap().pending.as_ref().is_some_and(|f| f.chat.is_some() && !f.volatile)

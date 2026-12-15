@@ -96,6 +96,7 @@ fn has_status_429(text: &str) -> bool {
 
 /// Short, fixed wording: provider diagnostics can carry private text and are never passed through.
 pub(crate) fn provider_error(raw: &str) -> AssistantError {
+    if crate::assistant::overflow::is_message(raw) { return crate::assistant::overflow::error(); }
     let r = raw.to_ascii_lowercase();
     let msg = if has_status_429(&r) || ["usage limit", "rate limit", "quota", "overloaded", "too many"].iter().any(|k| r.contains(k)) {
         "Claude Code informó un límite de uso o de frecuencia; inténtalo de nuevo más tarde"
@@ -122,6 +123,7 @@ pub fn parse_output(bytes: &[u8], requested: &str) -> Result<ProviderReply, Assi
     let text = result["result"].as_str().unwrap_or("");
     // An error comes first: a run that failed before any turn (not logged in) has `num_turns: 0` and is not tool use.
     if result["is_error"].as_bool() != Some(false) || result["subtype"].as_str() != Some("success") {
+        if crate::assistant::overflow::is_error(&result["error"]) { return Err(crate::assistant::overflow::error()); }
         return Err(provider_error(text));
     }
     // Any denial, of any shape, means a tool was asked for.
