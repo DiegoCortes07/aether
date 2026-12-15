@@ -29,8 +29,7 @@ pub(crate) mod conversation_memory;
 mod chat_sessions;
 pub(crate) mod chat_events;
 pub(crate) use chat_events::MemoryRow;
-#[allow(unused_imports)] // wired by T4
-pub(crate) use chat_events::{StoredSynthesis, SynthesisRecord};
+pub(crate) use chat_events::SynthesisRecord;
 pub(crate) mod engine_failures;
 #[allow(dead_code)] // Dispatch and the TUI will consume this in later slices.
 pub(crate) mod autonomy_tools;
@@ -993,6 +992,20 @@ impl Memory {
         ).map_err(|e| e.to_string())?;
         tx.execute("INSERT OR REPLACE INTO jarvis_settings (key, value) VALUES ('notify', ?1)", [&json]).map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())
+    }
+
+    /// Whether the optional AI synthesis of earlier rows may spend a provider call (`active`); off when missing or unreadable.
+    pub fn memory_synthesis_enabled(&self) -> bool {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("SELECT value FROM jarvis_settings WHERE key = 'memory_synthesis'", [], |r| r.get::<_, String>(0))
+            .optional().ok().flatten().is_some_and(|v| v == "active")
+    }
+
+    /// Turns the optional AI synthesis on (`active`) or off.
+    pub fn set_memory_synthesis(&self, on: bool) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("INSERT OR REPLACE INTO jarvis_settings (key, value) VALUES ('memory_synthesis', ?1)", [if on { "active" } else { "off" }])
+            .map(|_| ()).map_err(|e| e.to_string())
     }
 
     /// When the window was last looked at; `None` if it never was (or the stored value is unreadable).

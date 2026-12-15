@@ -25,7 +25,6 @@ pub(crate) fn level(estimated_tokens: usize, budget_tokens: usize) -> Level {
 
 impl Level {
     /// A new synthesis needs enough new material since the last one: a covered interval is never summarized again.
-    #[cfg_attr(not(test), allow(dead_code))] // wired by T4 (synthesis)
     pub(crate) fn allows_new_synthesis(self, new_rows: usize, new_bytes: usize, min_rows: usize, min_bytes: usize) -> bool {
         let factor = match self {
             Level::Normal | Level::Critical => return false,

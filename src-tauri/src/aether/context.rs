@@ -7,6 +7,7 @@ use std::collections::HashSet;
 mod compaction;
 mod pressure;
 mod retrieval;
+pub(crate) mod synthesis;
 pub(crate) mod work_state;
 #[cfg(test)]
 mod work_state_tests;

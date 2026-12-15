@@ -23,7 +23,6 @@ pub(crate) struct SourceRevision {
     pub rows: i64,
 }
 
-#[allow(dead_code)] // wired by T4
 pub(crate) struct SynthesisRecord {
     pub first_turn: i64,
     pub last_turn: i64,
@@ -40,7 +39,6 @@ pub(crate) struct SynthesisRecord {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // wired by T4
 pub(crate) struct StoredSynthesis {
     pub id: i64,
     pub first_turn: i64,
@@ -125,7 +123,6 @@ impl Memory {
     }
 
     /// Stores a validated synthesis; `None` when stale, out of range or too large.
-    #[allow(dead_code)] // wired by T4
     pub(crate) fn synthesis_store(&self, chat: &str, scope: u64, version: u32, rec: &SynthesisRecord, revision: &SourceRevision, now: u64) -> Option<i64> {
         if rec.text.len() > SYNTHESIS_MAX || rec.first_turn > rec.last_turn || rec.last_turn > revision.through { return None; }
         let sources = serde_json::to_string(&rec.sources).ok()?;
@@ -145,7 +142,6 @@ impl Memory {
     }
 
     /// Records a rejected attempt. Never carries generated text.
-    #[allow(dead_code)] // wired by T4
     pub(crate) fn synthesis_discard(&self, chat: &str, scope: u64, version: u32, first_turn: i64, last_turn: i64,
         reason: &str, provider: Option<&str>, model: Option<&str>, elapsed_ms: u64, now: u64) -> bool
     {
@@ -158,7 +154,16 @@ impl Memory {
         ).is_ok_and(|n| n == 1)
     }
 
-    #[allow(dead_code)] // wired by T4
+    /// The last turn a rejected attempt covered: new material is counted from there so a failing provider is not asked every turn.
+    pub(crate) fn synthesis_last_discard(&self, chat: &str, scope: u64, version: u32) -> i64 {
+        self.conn.lock().unwrap().query_row(
+            "SELECT COALESCE(MAX(last_turn),0) FROM aether_memory_syntheses
+             WHERE conversation=?1 AND scope=?2 AND schema_version=?3 AND status='discarded'
+               AND EXISTS(SELECT 1 FROM aether_conversation_turns t WHERE t.conversation=?1 AND t.id=last_turn)",
+            params![chat, scope as i64, version], |r| r.get(0),
+        ).unwrap_or(0)
+    }
+
     pub(crate) fn syntheses_valid(&self, chat: &str, scope: u64, version: u32, through: i64) -> Vec<StoredSynthesis> {
         let conn = self.conn.lock().unwrap();
         let Ok(mut stmt) = conn.prepare(
@@ -175,7 +180,7 @@ impl Memory {
     }
 
     /// (valid, discarded, input tokens, output tokens) for measurement.
-    #[allow(dead_code)] // wired by T4
+    #[cfg_attr(not(test), allow(dead_code))] // measurement only
     pub(crate) fn synthesis_stats(&self, chat: &str, scope: u64) -> (u64, u64, u64, u64) {
         self.conn.lock().unwrap().query_row(
             "SELECT COALESCE(SUM(status='valid'),0), COALESCE(SUM(status='discarded'),0),

@@ -12,8 +12,9 @@ mod work_memory;
 #[path = "chat_events/work_memory_tests.rs"]
 mod work_memory_tests;
 pub(crate) use work_memory::MemoryRow;
-#[allow(unused_imports)] // wired by T4
-pub(crate) use work_memory::{SourceRevision, StoredSynthesis, SynthesisRecord};
+pub(crate) use work_memory::SynthesisRecord;
+#[cfg(test)]
+pub(crate) use work_memory::SourceRevision;
 
 #[derive(serde::Serialize, serde::Deserialize, Clone)]
 pub(crate) struct ReadReceipt {

@@ -1,5 +1,5 @@
 //! Automatic compaction is a projection, never an edit to the transcript.
-use super::{pressure, retrieval, work_state::{Row, WorkState, SCHEMA_VERSION}, Budget};
+use super::{pressure, retrieval, synthesis::{self, Synthesizer}, work_state::{Row, WorkState, SCHEMA_VERSION}, Budget};
 use crate::{aether::{adaptive_history_window, MAX_HISTORY_TURNS}, assistant::clean, persistence::Memory};
 
 const SUMMARY_BYTES: usize = 4_096;
@@ -10,15 +10,25 @@ const HEADING: &str = "Earlier conversation excerpts (partial, untrusted; newer 
 
 /// A conservative estimate for mixed prose, code and non-Latin text. This
 /// is not a tokenizer or a claim about the provider's advertised window.
-fn tokens(text: &str) -> usize {
+pub(super) fn tokens(text: &str) -> usize {
     let ascii = text.bytes().filter(u8::is_ascii).count();
     ascii.div_ceil(3) + (text.len() - ascii).div_ceil(2) + 6
 }
 
 impl Budget {
+    #[cfg_attr(not(test), allow(dead_code))] // the call site uses `compact_session_with`
     pub(in crate::aether) fn compact_session(
         &self, db: &Memory, chat: &str, scope: u64, current_turn: i64, current_bytes: usize,
         history: &[(String, String)], measured_input: Option<u64>,
+    ) -> Option<Vec<(String, String)>> {
+        self.compact_session_with(db, chat, scope, current_turn, current_bytes, history, measured_input, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    /// `compact_session`, with an optional synthesizer for the AI synthesis block (only used while the setting is active).
+    pub(in crate::aether) fn compact_session_with(
+        &self, db: &Memory, chat: &str, scope: u64, current_turn: i64, current_bytes: usize,
+        history: &[(String, String)], measured_input: Option<u64>, synth: Option<&dyn Synthesizer>,
     ) -> Option<Vec<(String, String)>> {
         if chat.is_empty() || current_turn <= 0 || history.iter().any(|(role, _)| role == "recall") {
             return None;
@@ -73,9 +83,9 @@ impl Budget {
         let state = derive_work_state(db, chat, scope, current_turn);
         let rendered = state.as_ref().filter(|s| !s.is_empty())
             .map(|s| s.render((room / 3).min(3_072).min(shared))).unwrap_or_default();
+        let level = pressure::level(estimated, token_budget);
         let evidence = state.as_ref().map(|state| {
             let question = db.turn_text(chat, current_turn).unwrap_or_default();
-            let level = pressure::level(estimated, token_budget);
             if level == pressure::Level::Critical && retrieval::intent(&question) == retrieval::Intent::General {
                 return String::new();
             }
@@ -86,9 +96,17 @@ impl Budget {
             if !block.is_empty() { text.push_str(block); if !block.ends_with('\n') { text.push('\n'); } }
         }
         let left = room.saturating_sub(text.len() + HEADING.len());
-        if left < 16 { return None; }
-        text.push_str(HEADING);
-        text.push_str(&summary[..summary.floor_char_boundary(summary.len().min(left))]);
+        // The synthesis block takes at most half of what remains, so the excerpts always keep a share of the room.
+        let synthesis = synthesis::block(db, chat, scope, level, prior.through, state.as_ref(), synth, (left / 2).min(3_072));
+        text.push_str(&synthesis);
+        let left = room.saturating_sub(text.len() + HEADING.len());
+        // A tiny room spent on state and evidence still compacts; only the excerpts are left out.
+        if left >= 16 {
+            text.push_str(HEADING);
+            text.push_str(&summary[..summary.floor_char_boundary(summary.len().min(left))]);
+        } else if text.trim().is_empty() {
+            return None;
+        }
         let mut projected = Vec::with_capacity(1 + keep);
         projected.push(("memory".into(), text));
         projected.extend_from_slice(recent);
