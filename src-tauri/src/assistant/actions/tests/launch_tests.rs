@@ -22,6 +22,33 @@ fn a_choice_is_mapped_to_each_programs_catalog_and_spelled_as_the_catalog_does()
 }
 
 #[test]
+fn discovered_efforts_beyond_a_fixed_list_are_launchable_for_each_program() {
+    use crate::assistant::discovery::{inject, Found, Source};
+    let found = |id: &str, efforts: &[&str], default: Option<&str>| Found {
+        id: id.into(), display: None,
+        efforts: Some(efforts.iter().map(|e| (*e).to_owned()).collect()),
+        default_effort: default.map(str::to_owned),
+    };
+    let _codex = inject(Source::Codex, vec![found("gpt-6.3-astra", &["low", "medium", "high", "xhigh", "max", "ultra", "persistent"], Some("medium"))]);
+    let codex = ok("codex", "gpt-6.3-astra", "persistent", "");
+    assert_eq!((codex.model.as_deref(), codex.effort.as_deref()), (Some("gpt-6.3-astra"), Some("persistent")));
+    assert_eq!(ok("codex", "gpt-6.3-astra", "PERSISTENT", "").effort.as_deref(), Some("persistent"));
+    assert!(refused("codex", "gpt-6.3-astra", "extreme", "").contains("persistent"), "the refusal names the discovered levels");
+    let _claude = inject(Source::Claude, vec![found("claude-opus-5-5", &["low", "high", "persistent"], None)]);
+    assert_eq!(ok("claude", "claude-opus-5-5", "persistent", "").effort.as_deref(), Some("persistent"));
+    let _agy = inject(Source::Agy, vec![
+        Found { display: Some("Gemini 5 Xenon (Low)".into()), ..found("gemini-5-xenon-low", &[], None) },
+        Found { display: Some("Gemini 5 Xenon (Persistent)".into()), ..found("gemini-5-xenon-persistent", &[], None) },
+    ]);
+    assert_eq!(crate::assistant::models::with_effort("agy", "gemini-5-xenon-low", "persistent"), Some("gemini-5-xenon-persistent"));
+    let _gentle = inject(Source::GentleShell, vec![
+        Found { efforts: Some(vec!["off".into()]), ..found("antigravity/gemini-4-carbon", &[], None) },
+    ]);
+    assert_eq!(ok("gentle-shell", "antigravity/gemini-4-carbon", "off", "").effort.as_deref(), Some("off"));
+    assert!(refused("gentle-shell", "antigravity/gemini-4-carbon", "high", "").contains("off"));
+}
+
+#[test]
 fn a_choice_the_program_cannot_take_is_refused_naming_the_valid_ones() {
     let m = refused("claude", "zzz-model", "", "");
     assert!(m.contains("zzz-model") && m.contains("claude-opus-5-5") && m.contains("claude-sonnet-5-5"), "{m}");
