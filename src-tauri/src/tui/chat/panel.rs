@@ -857,6 +857,36 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             "provider" if !arg.is_empty() => drop(self.set_provider(arg)),
             "setup" => self.setup_command(arg),
             "live" => self.live_command(arg),
+            "computer" if arg.split_whitespace().next() == Some("window") => {
+                if self.turn.is_some() {
+                    self.note = Some(BUSY_NOTE.into());
+                } else if let (Some(backend), Some(engine)) = (&self._backend, self.engine.clone()) {
+                    let aether = backend.aether.clone();
+                    let picking = arg.split_whitespace().nth(1) == Some("pick");
+                    let request = arg.to_owned();
+                    if self.start(engine, STATE_COMMAND, move |_| {
+                        let result = aether.computer_command(&request);
+                        Ok(Finished { output: Some(("Computer Use (local preview)".into(), result)), ..Finished::default() })
+                    }) && picking {
+                        self.note = Some("Focus the target within 4 seconds, then return to review. No screen content is read yet.".into());
+                    }
+                } else {
+                    self.note = Some("Computer Use requires a local Aether session.".into());
+                }
+            }
+            "computer" => {
+                let result = match &self._backend {
+                    Some(_) if !matches!(arg.trim(), "off" | "status" | "") && self.turn.is_some() => BUSY_NOTE.to_owned(),
+                    Some(backend) => backend.aether.computer_command(arg),
+                    None => "Computer Use requires a local Aether session.".into(),
+                };
+                if result.contains('\n') {
+                    self.note = None;
+                    self.print(("Computer Use (local preview)".into(), result));
+                } else {
+                    self.note = Some(result);
+                }
+            }
             "login" => {
                 self.note = Some(if arg.trim().eq_ignore_ascii_case("openai") { LOGIN_OPENAI } else { LOGIN_USAGE }.to_owned());
             }
@@ -1078,6 +1108,10 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
 
     /// Plan mode is on (S14): AETHER's model may only read.
     pub(in crate::tui) fn edits_mode(&self) -> bool { self.edits }
+
+    pub(in crate::tui) fn computer_indicator(&self) -> Option<String> {
+        self._backend.as_ref()?.aether.computer_indicator()
+    }
 
     pub(in crate::tui) fn plan_mode(&self) -> bool {
         self.plan
@@ -1579,6 +1613,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         let backend = self._backend.as_ref().ok_or_else(|| NO_PROVIDER_CHAT.to_owned())?;
         let fallback = backend.assistant.engine_settings().fallback;
         let info = backend.assistant.set_engine(&name, fallback, crate::collector::now_ms()).map_err(|_| PROVIDER_NOT_SAVED.to_owned())?;
+        backend.aether.computer_command("off");
         if info.engine != name {
             return Err(PROVIDER_NOT_SAVED.to_owned());
         }

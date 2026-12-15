@@ -284,6 +284,7 @@ struct ToolLog {
 
 /// The tools of one turn, served over the bridge. Calls arrive on the bridge thread, one at a time.
 struct TurnTools {
+    window: Option<super::computer::Access>,
     ticket: Option<super::lease::Ticket>,
     aether: Arc<Aether>,
     user: String,
@@ -463,6 +464,9 @@ impl mcp_rpc::ToolHost for TurnTools {
         // the common prefix, but retain any per-turn changes to base schemas.
         let split = native_tools::base_tools(plan).len();
         tools.splice(split..split, Self::effect_free_tools());
+        if !plan && self.delegation_only.is_none() {
+            if let Some(access) = &self.window { tools.extend(super::computer::tools(access)); }
+        }
         if self.research.is_some() && !plan { tools.push(Self::research_intent_tool()); }
         tools
     }
@@ -470,6 +474,11 @@ impl mcp_rpc::ToolHost for TurnTools {
     fn take_list_changed(&self) -> bool {
         let plan = self.gate.is_read_only_only() || self.aether.plan.load(Ordering::SeqCst);
         self.listed_plan.swap(plan, Ordering::SeqCst) != plan
+    }
+
+    fn call_rich(&self, name: &str, args: Value) -> mcp_rpc::ToolResult {
+        let ((text, is_error), images) = super::computer::scoped(self.window.as_ref(), true, || self.call(name, args));
+        mcp_rpc::ToolResult { text, is_error, images: if is_error { Vec::new() } else { images } }
     }
 
     fn call(&self, name: &str, args: Value) -> (String, bool) {
@@ -547,7 +556,9 @@ impl mcp_rpc::ToolHost for TurnTools {
                 }
                 let mut log = self.tool_log.lock().unwrap_or_else(|e| e.into_inner());
                 let tool = super::clean(&call.tool, 30);
-                log.notes.push(format!("tool: {tool} -> {}\n", super::clean(&text, 400)));
+                if !tool.starts_with("computer_") {
+                    log.notes.push(format!("tool: {tool} -> {}\n", super::clean(&text, 400)));
+                }
                 if !read_only {
                     log.codex_reads = None;
                 } else if let Some(reads) = log.codex_reads.as_mut().filter(|_| !refused) {
@@ -627,6 +638,7 @@ impl Aether {
             backlog::PlanTracker::from_request(input.user)
         };
         let host = Arc::new(TurnTools {
+            window: self.computer_access(input.engine, input.model.unwrap_or_default()),
             ticket: binding.map(|chat| chat.lease.ticket.clone()),
             aether: engine,
             user: input.user.to_owned(),
@@ -1136,7 +1148,7 @@ impl Aether {
         let system = format!("{}\n{}", crate::assistant::INFERENCE_MARKER, native_tools::turn_rules());
         let research = t.research.filter(|_| !self.plan.load(Ordering::SeqCst));
         let attached = t.engine.images();
-        let sees = crate::assistant::registry::get(native.id).is_some_and(|e| e.vision);
+        let sees = crate::assistant::registry::get(native.id).is_some_and(|e| e.vision) || mcp_rpc::supports_screenshot(native.id, &native.model);
         let save_transcript = self.thread.portable.saves_transcript(t.engine);
 
         let mut results = t.results.to_vec();
@@ -1160,7 +1172,7 @@ impl Aether {
                 backlog::steps_seed(&texts)
             } else { String::new() };
             let suffix = format!("{}{prose}{plan}{autonomy}{chain}{depth}", t.cut);
-            let binding = if t.engine.is_direct_api() || !t.engine.images().is_empty() || self.thread.portable.attachment() || attempt > 0 || retry_deadline.is_some() { None }
+            let binding = if self.computer_access(native.id, &native.model).is_some() || t.engine.is_direct_api() || !t.engine.images().is_empty() || self.thread.portable.attachment() || attempt > 0 || retry_deadline.is_some() { None }
                 else { self.chat_binding(native.id, &native.model, t.profile, t.session_id, t.terminals) };
             let local = reduced_history.as_deref().unwrap_or(t.history);
             let attached = if reduced_history.is_some() {

@@ -67,7 +67,8 @@ The engine row's `vision` flag (`assistant/registry.rs`) decides, on the native 
 | `anthropic-api` | Messages API `image` blocks (`base64`) before the text |
 | `openai-api` | Chat Completions content parts: the text, then one `image_url` data URL per image |
 | compat APIs (`local`, `openrouter`, `groq`, `kimi`, `zai`, `gemini`) | the same `image_url` parts; whether the chosen model understands them is the model's: a text-only model may refuse or ignore them |
-| `deepseek`, `opencode` | no image is sent; the model reads the note below |
+| `deepseek` / `deepseek-flash` (native API) | text followed by image URL blocks |
+| other DeepSeek models, `opencode` | no image is sent; the model reads the note below |
 
 The note an engine without vision reads after the prompt, so it tells the user honestly instead of guessing:
 
@@ -78,6 +79,18 @@ The note an engine without vision reads after the prompt, so it tells the user h
 A turn that falls back to the envelope loop (not the default) sends the images too: the `anthropic-api`, `openai-api`,
 compat and local providers carry image blocks there (`Provider::run_streaming_with_images`), and the usage meter that
 wraps them in the app (`assistant::usage::Metered`) passes them on; any other provider gets the note.
+
+## Ephemeral tool-result images
+
+Computer Use screenshots are separate from user attachments. A native MCP tool may return a bounded `image/png` block
+beside its text. Aether keeps those bytes in memory for the current turn only; they are not written to chat media,
+history, the portable journal, tool logs, or audit rows. Each tool image is capped at 384 KiB raw, and the MCP bridge
+refuses an image result that would exceed its 1 MiB frame budget.
+
+Direct API tool-result images are sent only to `deepseek-flash` and supported `anthropic-api` Claude models. DeepSeek
+Flash also receives user-attached images; other DeepSeek models keep the existing text-only note. OpenAI Chat
+Completions, compat engines, CLIs, and unsupported models continue to receive text-only tool results. No live-provider
+probe is performed by fixture tests.
 
 ## Privacy
 

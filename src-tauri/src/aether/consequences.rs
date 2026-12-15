@@ -33,6 +33,7 @@ pub(super) fn of_op(op: &Op) -> Vec<&'static str> {
         Op::Edit(_) => vec!["Se escribe en tu carpeta de trabajo, sin commit.", "/undo lo devuelve mientras el archivo no cambie después."],
         Op::Run(_) => vec!["Corre en tu equipo con tu usuario, 10 minutos como mucho.", "/undo no deshace lo que el comando escriba."],
         Op::McpCall(_) => vec!["Lo que haga ese programa queda fuera de AETHER: no puedo deshacerlo."],
+        Op::ComputerUse(_) => vec!["This affects the selected application and cannot be undone by Aether."],
         Op::GlobalAgents(g) => match &g.kind {
             GlobalKind::Message { .. } => vec!["Cada agente lo recibe como si lo escribieras tú y puede actuar sobre tus archivos."],
             GlobalKind::Stop => vec![KEPT],

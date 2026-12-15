@@ -127,6 +127,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn computer_use_never_enters_the_portable_journal() {
+        let mut steps = Vec::new();
+        for tool in ["computer_observe", "computer_act"] {
+            let call = Call { tool: tool.into(), args: json!({"value":"private-input"}) };
+            record(&mut steps, &call, "private pixels and AX", None);
+        }
+        assert!(steps.is_empty());
+    }
+
+    #[test]
     fn agent_journal_filters_private_fields_and_preserves_useful_results_as_pairs() {
         let call = Call { tool: "read_file".into(), args: json!({
             "folder": "private-absolute", "path": "src/lib.rs", "startLine": 3, "token": "do-not-copy", "cursor": "do-not-copy"

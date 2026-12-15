@@ -111,6 +111,7 @@ impl Aether {
 
     /// Only ever called with the turn lock held.
     fn set_current(&self, id: &str) {
+        self.computer.revoke();
         if let Some(bound) = self.conversation.lock().unwrap().as_mut() { bound.current = id.to_owned(); }
     }
 

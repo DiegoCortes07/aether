@@ -10,6 +10,7 @@ mod budget_gate_tests;
 mod folder_mission_tests;
 mod github_ci_tests;
 mod mcp_tools_tests;
+mod computer_use;
 mod pipeline_tests;
 mod pipeline_tools_tests;
 mod project_answers_tests;

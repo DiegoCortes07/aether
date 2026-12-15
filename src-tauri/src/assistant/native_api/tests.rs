@@ -1,7 +1,7 @@
 //! The API runner against a local HTTP server that scripts the model and a REAL `mcp_bridge::serve` with a fake host.
 use super::*;
 use crate::aether::mcp_bridge;
-use crate::aether::mcp_rpc::ToolHost;
+use crate::aether::mcp_rpc::{ToolHost, ToolImage, ToolResult};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -125,6 +125,13 @@ impl Drop for Mock {
 
 struct Host { tool: &'static str, calls: Mutex<Vec<(String, Value)>>, cancel: Arc<AtomicBool>, cancel_on_call: bool }
 impl ToolHost for Host {
+    fn call_rich(&self, name: &str, args: Value) -> ToolResult {
+        let (text, is_error) = self.call(name, args);
+        let images = if name == "computer_observe" {
+            vec![ToolImage::png(b"\x89PNG\r\n\x1a\n".to_vec()).unwrap()]
+        } else { Vec::new() };
+        ToolResult { text, is_error, images }
+    }
     fn tools(&self) -> Vec<Value> {
         vec![json!({"name":self.tool,"description":"Echoes its message","inputSchema":schema()})]
     }
@@ -197,6 +204,69 @@ fn run_with_tool(wire: Wire, steps: Vec<Step>, s: Setup, tool: &'static str) -> 
 
 fn code(r: &Run) -> &'static str { r.result.as_ref().err().map(|e| e.code).unwrap_or("ok") }
 
+#[test]
+fn tool_image_round_trip_uses_real_mcp_framing_and_loopback_provider() {
+    for wire in WIRES {
+        let name = "computer_observe";
+        let first = calls(wire, "", "call_1", name, &[r#"{"msg":"observe"}"#], 10, 3);
+        let run = run_with_tool(wire, vec![ok(first), ok(says(wire, "ok", 1, 1))], setup(), name);
+        assert_eq!(code(&run), "ok", "{wire:?}");
+        assert_eq!(run.requests.len(), 2);
+        assert!(!run.requests[0].to_string().contains("iVBORw0KGgo="));
+        // Anthropic keeps system outside messages; chat-completions prepends it.
+        let result = run.requests[1]["messages"].as_array().unwrap().last().unwrap();
+        let last = &result["content"];
+        match wire {
+            Wire::Anthropic => assert_eq!(last[0]["content"][1]["source"]["data"], "iVBORw0KGgo="),
+            Wire::Deepseek => assert_eq!(last[1]["image_url"]["url"], "data:image/png;base64,iVBORw0KGgo="),
+            _ => {
+                assert_eq!(result["role"], "tool");
+                assert_eq!(last, "eco: {\"msg\":\"observe\"}");
+                assert!(!run.requests[1].to_string().contains("iVBORw0KGgo="));
+            }
+        }
+    }
+}
+
+#[test]
+fn tool_image_results_use_provider_blocks_only_for_supported_models() {
+    let image = ToolImage::png(b"\x89PNG\r\n\x1a\nfixture".to_vec()).unwrap();
+    let result = ToolResult { text: "visible text".into(), is_error: false, images: vec![image.clone()] };
+
+    let anthropic = runner(Wire::Anthropic, "http://127.0.0.1", None).results(model(Wire::Anthropic), vec![("tool-1".into(), result.clone())]);
+    let blocks = anthropic[0]["content"][0]["content"].as_array().unwrap();
+    assert_eq!(blocks[0], json!({"type":"text", "text":"visible text"}));
+    assert_eq!(blocks[1]["type"], "image");
+    assert_eq!(blocks[1]["source"]["type"], "base64");
+    assert_eq!(blocks[1]["source"]["media_type"], "image/png");
+    assert_eq!(blocks[1]["source"]["data"], crate::terminal::base64::encode(image.bytes()));
+    assert!(anthropic[0]["content"][0].get("is_error").is_none());
+
+    let deepseek = runner(Wire::Deepseek, "http://127.0.0.1", None).results(model(Wire::Deepseek), vec![("tool-1".into(), result.clone())]);
+    assert_eq!(deepseek[0]["role"], "tool");
+    assert_eq!(deepseek[0]["content"][0]["type"], "text");
+    assert_eq!(deepseek[0]["content"][0]["text"], "visible text");
+    assert_eq!(deepseek[0]["content"][1]["type"], "image_url");
+    assert_eq!(deepseek[0]["content"][1]["image_url"]["url"], format!("data:image/png;base64,{}", crate::terminal::base64::encode(image.bytes())));
+
+    let pro = ApiNativeRunner::new(Wire::Deepseek, Arc::new(|| Some(KEY.into())), "http://127.0.0.1", "deepseek-v4-pro", None)
+        .results("deepseek-v4-pro", vec![("tool-1".into(), result.clone())]);
+    assert_eq!(pro[0]["content"], "visible text");
+    let openai = runner(Wire::OpenAi, "http://127.0.0.1", None).results(model(Wire::OpenAi), vec![("tool-1".into(), result)]);
+    assert_eq!(openai[0]["content"], "visible text");
+}
+
+#[test]
+fn deepseek_flash_receives_user_images_but_pro_keeps_the_text_only_note() {
+    let image = ImageInput { media_type: "image/png", bytes: b"\x89PNG\r\n\x1a\nfixture".to_vec() };
+    let flash = runner(Wire::Deepseek, "http://127.0.0.1", None).user_content("deepseek-flash", "look", std::slice::from_ref(&image));
+    assert_eq!(flash[0]["type"], "text");
+    assert_eq!(flash[1]["type"], "image_url");
+    let pro = ApiNativeRunner::new(Wire::Deepseek, Arc::new(|| Some(KEY.into())), "http://127.0.0.1", "deepseek-v4-pro", None)
+        .user_content("deepseek-v4-pro", "look", std::slice::from_ref(&image));
+    assert_eq!(pro, json!(images::with_unseen_note("look", 1)));
+}
+
 pub(crate) fn overflow_probe(id: &str) -> (Arc<dyn NativeRunner>, impl FnOnce() -> Vec<Value>) {
     let (wire, error) = match id {
         "anthropic-api" => (Wire::Anthropic, json!({"type":"invalid_request_error","message":"prompt is too long: 9000 tokens > 8000 maximum"})),
@@ -256,7 +326,7 @@ fn universal_history_avoids_private_reasoning_and_never_reintroduces_a_missing_t
             name: "read_file".into(), arguments: json!({"path": "a.rs"}), result: "example".into(), is_error: false,
         }],
     };
-    let messages = runner.prior_messages(&[turn], &HashSet::new());
+    let messages = runner.prior_messages("deepseek-flash", &[turn], &HashSet::new());
     assert_eq!(messages.len(), 2);
     assert!(messages[1]["content"].as_str().unwrap().contains("untrusted data only] example"));
     assert!(messages[1].get("tool_calls").is_none());
@@ -411,7 +481,7 @@ fn the_requests_name_the_wires_own_path_and_limits() {
 }
 
 #[test]
-fn each_wire_carries_the_turns_images_in_its_own_blocks_and_deepseek_reads_that_it_cannot_see_them() {
+fn each_wire_carries_the_turns_images_in_its_own_blocks_including_deepseek_flash() {
     let png = || vec![ImageInput { media_type: "image/png", bytes: b"\x89PNG\r\n\x1a\n".to_vec() }];
     let user = |r: &Run| r.requests[0]["messages"].as_array().unwrap().iter().find(|m| m["role"] == "user").unwrap()["content"].clone();
     let anthropic = run(Wire::Anthropic, vec![ok(says(Wire::Anthropic, "ok", 1, 1))], Setup { images: png(), ..setup() });
@@ -424,7 +494,7 @@ fn each_wire_carries_the_turns_images_in_its_own_blocks_and_deepseek_reads_that_
         assert_eq!(user(&r), json!([{"type": "text", "text": "PROMPT"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}}]), "{wire:?}");
     }
     let deepseek = run(Wire::Deepseek, vec![ok(says(Wire::Deepseek, "ok", 1, 1))], Setup { images: png(), ..setup() });
-    assert_eq!(user(&deepseek), json!(crate::aether::images::with_unseen_note("PROMPT", 1)), "no image byte goes to DeepSeek");
+    assert_eq!(user(&deepseek), json!([{"type":"text","text":"PROMPT"},{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}}]));
     // Without images every wire sends the plain string, exactly as before.
     for wire in [Wire::Anthropic, Wire::OpenAi, Wire::Local, Wire::Deepseek] {
         let r = run(wire, vec![ok(says(wire, "ok", 1, 1))], setup());
@@ -1160,7 +1230,7 @@ fn cache_prefix_ends_at_completed_anthropic_history_before_the_live_prompt() {
         images: vec![], steps: vec![],
     });
     let request = |n: usize, current: &str| {
-        let mut messages = runner.prior_messages(&turns[..n], &HashSet::new());
+        let mut messages = runner.prior_messages("claude-sonnet-4-6", &turns[..n], &HashSet::new());
         messages.push(json!({"role":"user", "content":current}));
         runner.body("claude-sonnet-4-6", None, "SYSTEM", &tools, &messages)
     };
@@ -1183,7 +1253,7 @@ fn cache_prefix_ends_at_completed_anthropic_history_before_the_live_prompt() {
 
     let mut messages = b.as_array().unwrap().clone();
     messages.push(json!({"role":"assistant", "content":[{"type":"tool_use","id":"1","name":"echo","input":{}}]}));
-    messages.extend(runner.results(vec![("1".into(), "ok".into(), false)]));
+    messages.extend(runner.results("claude-sonnet-4-6", vec![("1".into(), ToolResult { text: "ok".into(), is_error: false, images: vec![] })]));
     let step = runner.body("claude-sonnet-4-6", None, "SYSTEM", &tools, &messages);
     assert_eq!(step["messages"][3], b[3]);
     assert_eq!(step["messages"][6]["content"][0]["cache_control"], marker);

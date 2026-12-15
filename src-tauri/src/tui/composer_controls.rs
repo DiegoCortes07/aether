@@ -17,7 +17,11 @@ fn items(area: Rect, panel: &Panel) -> Vec<(Rect, Control, String)> {
 
     let mut left = vec![(Control::Attach, if area.width >= 50 { " + Adjuntar " } else { " + " }.to_owned())];
     if panel.queue_len() > 0 { left.push((Control::Queue, format!(" Cola {} ", panel.queue_len()))); }
-    left.push((Control::Mode, if panel.plan_mode() { " Plan " } else { " Ejecución " }.to_owned()));
+    if let Some(active) = panel.computer_indicator() {
+        left.insert(0, (Control::Mode, format!(" {active} ")));
+    } else {
+        left.push((Control::Mode, if panel.plan_mode() { " Plan " } else { " Ejecución " }.to_owned()));
+    }
     left.retain(|(_, label)| fits(label));
 
     // From the right edge inwards: what sends the message, then the effort and the model that will answer it.
