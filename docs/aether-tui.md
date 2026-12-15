@@ -2077,6 +2077,13 @@ cursor), the S13 classification, the key rules (S14) and the mouse geometry are 
   italic behind a bar, and a line of `---` a faint rule; `**bold**` is bold gold and `` `code` `` a cyan chip, inline,
   and a lone mark is left as text. Inside a fenced block strings, numbers and comments are coloured, and keywords too
   when the fence names a language (a light pass over common keywords, not a parser). Colour never changes the text.
+  **The look does not depend on the model (2026-12-15).** A model that answers in bare prose used to be all grey, while
+  Codex, which marks its conclusion, labels and files, was not. `chat/dress.rs` adds the marks AETHER's voice asks for
+  and the model left out, so the same renderer draws them: the opening conclusion when detail follows it, the label of a
+  paragraph or a list item, a short line that heads what is under it, and files, paths, branches, flags and names of code
+  as chips. It also sets one blank row between the parts and cuts a wall of text (over 620 characters) into paragraphs. It
+  works on what is drawn, for the draft, the steps and the answer alike; the log, the history, `/copy` and `/export`
+  keep the text as it came. Code, tables, headings, quotes, the sources and the question of an approval are left alone.
   The work of a turn is one quiet line above the answer, `▸ 14 pasos · agentes, sesiones, git y más · 3 fuentes · 8,4 s ·
   1 falló`, with no tool name (see «Turn activity» below). Opened with Ctrl+O they are a trail joined
   by a fine line, `├ ✓  read_file   src/tui/chat.rs   312 ms`: the state's

@@ -20,6 +20,13 @@ whether anyone needs your attention. Each agent can then have a short label
 like **Rendimiento · Codex**. A recommendation belongs at the end only if it
 helps you decide what to do next.
 
+The chat looks the same whichever model answers. Some models mark their conclusion,
+labels and files; others send plain prose. Aether fills in what is missing when it
+draws the answer: the conclusion in bold, short labels such as **Siguiente paso:**,
+files, branches and commands as code, and one blank row between parts. Only the
+drawing changes: `/copy`, `/export` and the saved conversation keep the model's own
+text, and the question of an authorization is always shown exactly as it is.
+
 ## Expand a section
 
 Click a **▸** title to read the detail below it. Click **▾** to close it.

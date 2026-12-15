@@ -76,7 +76,9 @@ pub(super) fn eligible(text: &str, rows: usize, headings: &mut Vec<Heading>) {
     if headings.is_empty() { return; }
     let source: Vec<_> = text.split('\n').collect();
     let (mut next, mut end) = (source.len(), rows);
-    let short = headings.len() == 1 && text.chars().take(80).count() < 80 && source.len() <= 3;
+    // Blank rows are the room between the parts, not something to read.
+    let said = source.iter().filter(|line| !line.trim().is_empty()).count();
+    let short = headings.len() == 1 && text.chars().take(80).count() < 80 && said <= 3;
     for heading in headings.iter_mut().rev() {
         let lines = &source[heading.source..next];
         let title = lines[0].trim_start_matches([' ', '\t', '#', '*', '_', '`']).to_lowercase();

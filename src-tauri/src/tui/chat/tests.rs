@@ -1114,7 +1114,7 @@ fn long_final_prose_has_sparse_stable_letter_accents_without_changing_text() {
         let styled = rows(&Log::from_history(&[turn("aether", &text)]), width, 60);
         assert!((1..=4).contains(&accent_count(&styled)), "a few letters, not whole words: {}", accent_count(&styled));
         assert_eq!(styled, rows(&Log::from_history(&[turn("aether", &text)]), width, 60), "redrawing does not sparkle randomly");
-        let original = markdown(&text, width - 2, Paper::CHAT);
+        let original = spoken(&text, Part::WHOLE, width - 2);
         let body = original.iter().position(|l| l.spans.iter().any(|s| s.content.contains("Fuentes consultadas"))).unwrap();
         // The signature, the line with its sources and a blank row, then the prose as any Markdown of AETHER's is drawn.
         assert!(plain(&styled)[1].contains("▸ 2 fuentes"));
