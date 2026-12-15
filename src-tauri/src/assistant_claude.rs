@@ -7,6 +7,7 @@
 //!
 //! `--bare` is deliberately NOT used: its help says OAuth and keychain are never read under it, which would stop the
 //! user's own login from working. `--safe-mode` (all customizations off, auth untouched) and `--restricted` replace it.
+use crate::aether::images::{anthropic_blocks, ImageInput};
 use crate::assistant::usage::Usage;
 use crate::assistant::{provider_workspace, valid_model, AssistantError, Limits, Provider, ProviderReply};
 use crate::opencode_process;
@@ -21,6 +22,15 @@ mod web_search;
 /// Every flag but `--model`, in order. Sources are the `claude --help` lines quoted in docs/aether-providers.md.
 const ARGS: [&str; 15] = [
     "-p", "--output-format", "json",
+    "--tools", "",
+    "--restricted", "--safe-mode", "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence", "--no-chrome",
+    "--permission-mode", "dontAsk", "--permission-prompts", "none",
+];
+
+/// `ARGS` for a message that carries images: only the stream-json input takes image blocks, and it asks for the stream-json
+/// output. Every guard flag stays.
+const IMAGE_ARGS: [&str; 18] = [
+    "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
     "--tools", "",
     "--restricted", "--safe-mode", "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence", "--no-chrome",
     "--permission-mode", "dontAsk", "--permission-prompts", "none",
@@ -144,6 +154,12 @@ pub fn parse_output(bytes: &[u8], requested: &str) -> Result<ProviderReply, Assi
     Ok(ProviderReply { response, model, usage: parse_usage(&result["usage"]) })
 }
 
+/// The messages of a stream-json run as the one document `parse_output` checks; a line that is not JSON makes it unusable.
+fn lines_as_array(bytes: &[u8]) -> Vec<u8> {
+    let lines: Vec<&[u8]> = bytes.split(|b| *b == b'\n').map(<[u8]>::trim_ascii).filter(|line| !line.is_empty()).collect();
+    [b"[", lines.join(&b","[..]).as_slice(), b"]"].concat()
+}
+
 pub(crate) fn parse_usage(value: &Value) -> Option<Usage> {
     let fields = value.as_object()?;
     let count = |key| fields.get(key).and_then(Value::as_u64);
@@ -187,10 +203,21 @@ impl Provider for ClaudeProvider {
     }
 
     fn run(&self, prompt: &str, stop: &AtomicBool, limits: &Limits) -> Result<ProviderReply, AssistantError> {
+        self.run_with(prompt, &[], stop, limits)
+    }
+
+    fn run_streaming_with_images(&self, prompt: &str, images: &[ImageInput], stop: &AtomicBool, limits: &Limits, _: &mut dyn FnMut(&str)) -> Result<ProviderReply, AssistantError> {
+        self.run_with(prompt, images, stop, limits)
+    }
+}
+
+impl ClaudeProvider {
+    fn run_with(&self, prompt: &str, images: &[ImageInput], stop: &AtomicBool, limits: &Limits) -> Result<ProviderReply, AssistantError> {
         if prompt.len() > limits.input_bytes { return Err(AssistantError::new("oversize", "El contexto supera el límite de entrada configurado")); }
         std::fs::create_dir_all(&self.workspace).map_err(|_| AssistantError::new("provider", "Radar no pudo preparar su carpeta del asistente para Claude Code"))?;
         let mut cmd = Command::new(&self.program);
-        cmd.args(&self.prefix).args(ARGS).args(["--model", &self.model]);
+        let flags: &[&str] = if images.is_empty() { &ARGS } else { &IMAGE_ARGS };
+        cmd.args(&self.prefix).args(flags).args(["--model", &self.model]);
         if let Some(effort) = &self.effort { cmd.args(["--effort", effort]); }
         // AETHER's rules are the same bytes on every step of every turn: as the session's system prompt they are cached
         // by the API between calls, where inside the (always different) message they were read again on each step.
@@ -198,10 +225,16 @@ impl Provider for ClaudeProvider {
             Some((file, rest)) => { cmd.arg("--system-prompt-file").arg(file); rest }
             None => prompt,
         };
+        if input.len() > opencode_process::MAX_INPUT { return Err(crate::assistant::process_failure("Claude Code", opencode_process::Failure::Oversize)); }
+        let message;
+        let input = if images.is_empty() { input } else {
+            message = format!("{}\n", serde_json::json!({"type": "user", "message": {"role": "user", "content": anthropic_blocks(input, images)}}));
+            &message
+        };
         cmd.current_dir(&self.workspace);
         isolate_chat(&mut cmd);
-        match opencode_process::run_with_input(cmd, input.as_bytes(), stop, limits.timeout, limits.output_bytes) {
-            Ok(out) => parse_output(&out.bytes, &self.model).map_err(|e| {
+        match opencode_process::run_with_message(cmd, input.as_bytes(), stop, limits.timeout, limits.output_bytes) {
+            Ok(out) => parse_output(&if images.is_empty() { out.bytes } else { lines_as_array(&out.bytes) }, &self.model).map_err(|e| {
                 // A failing exit with no usable output still needs a plain explanation.
                 if !out.success && e.code == "unsupported" { AssistantError::new("provider", "Claude Code terminó con un error") } else { e }
             }),

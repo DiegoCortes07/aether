@@ -68,8 +68,8 @@ const NOT_A_FILE: &str = "no es un archivo";
 const EMPTY: &str = "el archivo está vacío";
 const UNREADABLE: &str = "no pude leer el archivo";
 const NOT_AN_IMAGE: &str = "no es una imagen PNG, JPEG, GIF ni WebP";
-const TOO_MANY: &str = "un mensaje lleva como máximo 5 imágenes";
-const TOO_MUCH: &str = "las imágenes de un mensaje suman como máximo 15 MiB";
+pub(crate) const TOO_MANY: &str = "un mensaje lleva como máximo 5 imágenes";
+pub(crate) const TOO_MUCH: &str = "las imágenes de un mensaje suman como máximo 15 MiB";
 
 /// Why an image of this size is refused.
 fn too_big(len: u64) -> String {
@@ -101,9 +101,9 @@ pub(crate) fn load(path: &Path) -> Result<ImageInput, String> {
     Ok(ImageInput { media_type, bytes })
 }
 
-/// Why the image at `path` would be refused, reading only its first bytes: what the chat tells the user when the message
-/// is sent (the turn loads it again, and says the same to the model).
-fn check(path: &Path) -> Result<u64, String> {
+/// The size of the image at `path`, or why it would be refused, reading only its first bytes: what the composer shows and
+/// what the chat tells the user when the message is sent (the turn loads it again, and says the same to the model).
+pub(crate) fn check(path: &Path) -> Result<u64, String> {
     let (file, len) = open(path)?;
     let mut head = Vec::with_capacity(16);
     file.take(16).read_to_end(&mut head).map_err(|_| UNREADABLE.to_owned())?;
@@ -182,7 +182,7 @@ pub(crate) fn attach(paths: &[String]) -> Attached {
 /// What an engine that cannot see images reads after the prompt, so its model tells the user honestly.
 pub(crate) fn unseen_note(count: usize) -> String {
     let what = if count == 1 { "1 imagen".to_owned() } else { format!("{count} imágenes") };
-    format!("[El usuario adjuntó {what}, pero este motor no puede verlas: díselo y pide que describa la imagen o que cambie a un motor con visión (/provider).]")
+    format!("[El usuario adjuntó {what}, pero este motor no puede verlas: díselo y pide que describa la imagen, que elija quién la lea por ti (/vision) o que cambie a un motor con visión (/provider).]")
 }
 
 /// `prompt` with `unseen_note` under it; `prompt` itself when there is no image.
@@ -211,6 +211,12 @@ pub(crate) fn openai_content(text: &str, images: &[ImageInput]) -> Value {
     let mut parts = vec![json!({"type": "text", "text": text})];
     parts.extend(images.iter().map(|i| json!({"type": "image_url", "image_url": {"url": i.data_url()}})));
     Value::Array(parts)
+}
+
+/// Whether an ACP agent's `initialize` answer says its prompts take image blocks (`agentCapabilities.promptCapabilities.image`).
+pub(crate) fn acp_takes_images(init: &Value) -> bool {
+    let result = &init["result"];
+    [&result["agentCapabilities"]["promptCapabilities"]["image"], &result["promptCapabilities"]["image"]].iter().any(|v| v.as_bool() == Some(true))
 }
 
 /// An ACP `session/prompt`'s blocks: the images first, then the text.

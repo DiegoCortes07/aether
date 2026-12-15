@@ -338,13 +338,9 @@ impl CodexNativeRunner {
         let input = if req.system.is_empty() { req.prompt.to_owned() } else { format!("{}\n\n{}", req.system, req.prompt) };
         if input.len() > MAX_INPUT { return Err(AssistantError::new("oversize", "El contexto supera el límite de entrada")); }
         std::fs::create_dir_all(&self.workspace).map_err(|_| provider("Radar no pudo preparar su carpeta del asistente para Codex"))?;
-        // The turn's images as files in the workspace, written from the checked bytes (never the user's own path, which
-        // may hold a comma Codex splits on or have changed since). Dropped after the child, like Claude's config.
-        let mut images = Vec::with_capacity(req.images.len());
-        for image in req.images {
-            let path = self.workspace.join(format!("aether-image-{}.{}", uuid::Uuid::new_v4(), image.extension()));
-            images.push(crate::assistant_claude_native::TempFile::create(&path, &image.bytes).map_err(|_| provider("Radar no pudo preparar las imágenes para Codex"))?);
-        }
+        // The turn's images as files in the workspace. Dropped after the child, like Claude's config.
+        let images = crate::assistant_claude_native::TempFile::of_images(&self.workspace, req.images)
+            .map_err(|_| provider("Radar no pudo preparar las imágenes para Codex"))?;
         let paths: Vec<PathBuf> = images.iter().map(|file| file.path().to_path_buf()).collect();
         let command = self.command_with_images(model, effort, &req.mcp_config, req.wall_clock, &paths, resume.as_deref(), session.is_none())?;
         let previous = session.and_then(|s| self.counters.take(resume.as_deref()?, s.meter_scope, model));

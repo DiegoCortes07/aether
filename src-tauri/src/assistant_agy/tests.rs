@@ -127,7 +127,7 @@ rl.on('line', (line) => {{
   const msg = JSON.parse(line);
   if (msg.method === 'initialize') {{
     initCount++;
-    send({{ jsonrpc: '2.0', id: msg.id, result: {{ protocolVersion: 1 }} }});
+    send({{ jsonrpc: '2.0', id: msg.id, result: {{ protocolVersion: 1, agentCapabilities: {{ promptCapabilities: {{ image: true }} }} }} }});
   }} else if (msg.method === 'session/new') {{
     const sid = generation + ':' + ++seq;
     sessions.set(sid, {{ prompts: [] }});

@@ -509,12 +509,6 @@ impl AcpSession {
     }
 }
 
-/// Whether the agent's `initialize` answer says its prompts take image blocks (ACP `agentCapabilities.promptCapabilities.image`).
-fn takes_images(init: &Value) -> bool {
-    let result = &init["result"];
-    [&result["agentCapabilities"]["promptCapabilities"]["image"], &result["promptCapabilities"]["image"]].iter().any(|v| v.as_bool() == Some(true))
-}
-
 impl NativeRunner for AgyNativeRunner {
     fn run_native(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError> {
         self.run_turn(req, cancel, on_text, None)
@@ -596,7 +590,7 @@ impl AgyNativeRunner {
             // ACP image blocks only for an agent that says it takes them (aether-documents-and-images S4); otherwise its
             // model reads that it cannot see the images.
             let blocks = if req.images.is_empty() { vec![json!({"type": "text", "text": combined})] }
-                else if takes_images(&init_resp) { crate::aether::images::acp_blocks(&combined, req.images) }
+                else if crate::aether::images::acp_takes_images(&init_resp) { crate::aether::images::acp_blocks(&combined, req.images) }
                 else { vec![json!({"type": "text", "text": crate::aether::images::with_unseen_note(&combined, req.images.len())})] };
             let prompt_id = session.send("session/prompt", json!({
                 "sessionId": sid,

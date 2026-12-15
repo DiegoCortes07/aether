@@ -6,6 +6,8 @@
 //! nothing else, otherwise the answer is discarded (fail closed). Residual risk, documented in docs/aether-providers.md: Codex has
 //! no flag that removes its read tools, so a read may already have happened by the time Radar discards the answer.
 //! `--ephemeral` keeps each turn independent of any prior prompt or model selection.
+use crate::aether::images::ImageInput;
+use crate::assistant_claude_native::TempFile;
 use crate::assistant::usage::Usage;
 use crate::assistant::{provider_workspace, valid_model, AssistantError, Limits, Provider, ProviderReply};
 use crate::opencode_process;
@@ -167,6 +169,16 @@ impl Provider for OpenAiProvider {
     }
 
     fn run(&self, prompt: &str, stop: &AtomicBool, limits: &Limits) -> Result<ProviderReply, AssistantError> {
+        self.run_with(prompt, &[], stop, limits)
+    }
+
+    fn run_streaming_with_images(&self, prompt: &str, images: &[ImageInput], stop: &AtomicBool, limits: &Limits, _: &mut dyn FnMut(&str)) -> Result<ProviderReply, AssistantError> {
+        self.run_with(prompt, images, stop, limits)
+    }
+}
+
+impl OpenAiProvider {
+    fn run_with(&self, prompt: &str, images: &[ImageInput], stop: &AtomicBool, limits: &Limits) -> Result<ProviderReply, AssistantError> {
         if prompt.len() > limits.input_bytes { return Err(AssistantError::new("oversize", "El contexto supera el límite de entrada configurado")); }
         std::fs::create_dir_all(&self.workspace).map_err(|_| AssistantError::new("provider", "Radar no pudo preparar su carpeta del asistente para Codex"))?;
         let mut cmd = Command::new(&self.program);
@@ -179,6 +191,13 @@ impl Provider for OpenAiProvider {
         // A TOML string, so the value keeps its double quotes inside the one argument. `effort` was validated against the model's table.
         if let Some(effort) = &self.effort { cmd.arg("-c").arg(format!("model_reasoning_effort=\"{effort}\"")); }
         if self.model != DEFAULT_MODEL { cmd.args(["-m", &self.model]); }
+        // As the native turn sends them: files of this run, written from the checked bytes and removed after it.
+        let files = TempFile::of_images(&self.workspace, images).map_err(|_| AssistantError::new("provider", "Radar no pudo preparar las imágenes para Codex"))?;
+        for file in &files {
+            let mut arg = OsString::from("--image=");
+            arg.push(file.path());
+            cmd.arg(arg);
+        }
         cmd.arg("-").current_dir(&self.workspace);
         for var in SCRUBBED_ENV { cmd.env_remove(var); }
         match opencode_process::run_with_input(cmd, prompt.as_bytes(), stop, limits.timeout, limits.output_bytes) {

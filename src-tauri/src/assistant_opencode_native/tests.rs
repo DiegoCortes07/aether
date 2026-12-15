@@ -209,7 +209,7 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', (l
     const reply = (result) => out({ id, result });
     const fail = (code, message, data) => out({ id, error: { code, message, data } });
     const sid = params.sessionId;
-    if (method === 'initialize') reply({ protocolVersion: 1, agentCapabilities: { loadSession: true } });
+    if (method === 'initialize') reply({ protocolVersion: 1, agentCapabilities: { loadSession: true, promptCapabilities: { image: scenario === 'sees' } } });
     else if (method === 'session/load') {
         if (scenario === 'lost') return fail(-32602, 'Invalid params: session not found: ' + sid, {});
         if (scenario !== 'unproven') { say(sid, 'old', 'Past answer.'); call(sid, 'old-call', 'shell'); }
@@ -401,4 +401,18 @@ fn only_old_config_folders_of_this_runner_are_swept() {
     assert!(tmp.0.join("aether-native-old").exists(), "a live run's folder stays");
     sweep_stale(&tmp.0, Duration::ZERO);
     assert!(!tmp.0.join("aether-native-old").exists() && tmp.0.join("other").exists());
+}
+
+/// docs/aether-images.md: OpenCode says at the start whether its prompts take images; one that does not is told there was one.
+#[test]
+fn images_go_as_acp_blocks_only_to_an_opencode_that_says_it_takes_them() {
+    let images = [images::ImageInput { media_type: "image/png", bytes: b"abc".to_vec() }];
+    let asked = |scenario: &str| {
+        let lab = Lab::new(scenario);
+        let req = NativeRequest { system: "SYSTEM RULES", prompt: "¿QUÉ VES?", mcp_config: relay(), max_turns: 4, wall_clock: MINUTE, model: Some(MODEL), effort: None, images: &images };
+        lab.runner.run_native(&req, &AtomicBool::new(false), &|_| {}).unwrap();
+        lab.log().iter().find(|l| l["method"] == "session/prompt").unwrap()["params"]["prompt"].clone()
+    };
+    assert_eq!(asked("sees"), json!([{"type": "image", "mimeType": "image/png", "data": "YWJj"}, {"type": "text", "text": "¿QUÉ VES?"}]));
+    assert_eq!(asked("answer"), json!([{"type": "text", "text": images::with_unseen_note("¿QUÉ VES?", 1)}]));
 }

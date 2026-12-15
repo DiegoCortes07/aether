@@ -51,3 +51,14 @@ fn acp_accepts_a_long_complete_stream_but_not_a_truncated_finish() {
     drop(p);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// docs/aether-images.md: the images of a question go before its text, as blocks of the same prompt.
+#[test]
+fn images_go_as_acp_blocks_before_the_text() {
+    let (p, dir) = fake_acp("emitChunk(JSON.stringify(msg.params.prompt)); complete();");
+    let _cleanup = Cleanup(dir);
+    let images = [crate::aether::images::ImageInput { media_type: "image/png", bytes: b"abc".to_vec() }];
+    let reply = p.run_streaming_with_images("¿qué ves?", &images, &AtomicBool::new(false), &limits(), &mut |_| {}).unwrap();
+    let seen: serde_json::Value = serde_json::from_str(&reply.response).unwrap();
+    assert_eq!(seen, serde_json::json!([{"type": "image", "mimeType": "image/png", "data": "YWJj"}, {"type": "text", "text": "¿qué ves?"}]));
+}
