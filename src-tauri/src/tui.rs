@@ -46,6 +46,7 @@ mod picker;
 mod prompts;
 mod provider;
 mod secret;
+mod select;
 mod selection;
 mod settings;
 mod shortcuts;

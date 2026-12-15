@@ -126,7 +126,7 @@ fn real_mouse_routing_and_buffers_work_at_wide_breakpoint_and_narrow_sizes() {
             let screen = screen_for(area, &state);
             let layout::Screen::Panels(panels) = screen else { panic!("panels must fit") };
             let popup = layout::preview_area(&panels, preview.rows()).unwrap();
-            assert_eq!(terminal.backend().buffer()[(popup.x + 1, popup.y + 1)].symbol(), "❯", "the click targets the rendered first suggestion");
+            assert_eq!(terminal.backend().buffer()[(popup.x + 2, popup.y + 1)].symbol(), "❯", "the click targets the rendered first suggestion");
             let picker = provider::Picker::default();
             let view = mouse::View { area, content: None, modal: false, help: false, chat: true, picker: &picker, preview: Some(&preview), input_rows: 1 };
             let action = mouse::act_with(&view, screen, MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: popup.x + 2, row: popup.y + 1, modifiers: KeyModifiers::NONE });
