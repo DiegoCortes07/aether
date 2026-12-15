@@ -37,7 +37,7 @@
 
 use super::commands::choices::Choice;
 use super::keys::Dir;
-use super::select::{self, Columns, Item};
+use super::select::{self, Brand, Columns, Item};
 use super::theme;
 use crate::assistant::engine::{capabilities, EngineCapability};
 use crate::assistant::{discovery, models, registry};
@@ -122,8 +122,8 @@ struct ModelRow {
     default: bool,
     /// A launch choice: what AETHER recommends for the task.
     recommended: bool,
-    /// The brand of what it stands for, in a list that mixes several.
-    icon: Option<(&'static str, Color)>,
+    /// The brand of what it stands for: the agent of a model (its provider when the id names one), the agent of a choice.
+    icon: Option<Brand>,
     /// What is said of it after its name, a column each.
     cells: Vec<Vec<select::Ink>>,
     /// Its name is a path or a `provider/model`: what comes before the last part is quiet.
@@ -139,10 +139,11 @@ fn quiet(text: impl Into<String>) -> Vec<select::Ink> {
     vec![(text.into(), theme::MUTED)]
 }
 
-/// The meter of level `i` of `levels`, from the least to the most; `none`, which is no effort at all, is an empty one.
-fn level_meter<L: AsRef<str>>(i: usize, levels: &[L]) -> Vec<select::Ink> {
+/// The meter of level `i` of `levels`, from the least to the most, in the colour of the agent they are of (`brand`);
+/// `none`, which is no effort at all, is an empty one.
+fn level_meter<L: AsRef<str>>(i: usize, levels: &[L], brand: Brand) -> Vec<select::Ink> {
     let none = usize::from(levels.first().is_some_and(|first| first.as_ref() == "none"));
-    select::meter(i + 1 - none, levels.len() - none)
+    select::meter(i + 1 - none, levels.len() - none, brand.1)
 }
 
 impl ModelRow {
@@ -157,19 +158,24 @@ impl ModelRow {
         [self.display.as_ref(), self.name.as_ref()].into_iter().chain(said).collect::<Vec<_>>().join(" ")
     }
 
-    /// A model of `engine` in a launch choice: its name as `/model` says it and its id beside it. One the table does not
-    /// list is named by its id; a `provider/model` wears the brand of its provider.
-    fn launched(engine: &str, id: &str, recommended: bool) -> Self {
-        let row = Self { recommended, ..Self::plain(id.to_owned(), id.to_owned()) };
+    /// A model of `engine` in a launch choice of the agent `brand` is of: its name as `/model` says it and its id beside it.
+    /// One the table does not list is named by its id.
+    fn launched(engine: &str, brand: Brand, id: &str, recommended: bool) -> Self {
+        let row = Self { recommended, icon: Some(model_brand(brand, id)), ..Self::plain(id.to_owned(), id.to_owned()) };
         match models::display_name(engine, id).filter(|display| *display != id) {
             Some(display) => Self { display: display.into(), cells: vec![quiet(id)], ..row },
-            None => Self { path: id.contains('/'), icon: id.split_once('/').map(|(provider, _)| provider_brand(provider)), ..row },
+            None => Self { path: id.contains('/'), ..row },
         }
     }
 }
 
+/// The brand a model of the agent `agent` is of wears: a `provider/model` the one of its provider, any other the agent's.
+fn model_brand(agent: Brand, id: &str) -> Brand {
+    id.split_once('/').map_or(agent, |(provider, _)| provider_brand(provider))
+}
+
 /// The brand of a provider as Gentle Shell names it (`claude-bridge`, `antigravity`…).
-fn provider_brand(provider: &str) -> (&'static str, Color) {
+fn provider_brand(provider: &str) -> Brand {
     use crate::model::Agent;
     select::brand(match crate::pi_session::agent_for_provider(provider) {
         Some(Agent::Claude) => "claude",
@@ -431,6 +437,7 @@ impl Flow {
         use crate::terminal::gentle_profiles::canonical_model;
         const STEPS: u8 = 3;
         let (asked, rec) = (&self.choice.asked, &self.choice.recommended);
+        let brand = select::brand("gentle-shell");
         let said = |profile: &str| if profile.is_empty() { NO_PROFILE.to_owned() } else { profile.to_owned() };
         // `wanted`: the rows to start on, best first. `last`: with none of them listed the step starts on its last row
         // (the default effort) instead of its first. `passed`: what the steps already passed chose, for the line of steps
@@ -451,13 +458,13 @@ impl Flow {
                 (1, "Perfil", rows, asked.profile.clone(), [asked.profile.clone(), rec.profile.clone(), None], false, Vec::new(), self.brief.clone())
             }
             (Some(profile), None) => {
-                let rows = self.models.iter().map(|m| ModelRow::launched("gentle-shell", m, rec.is_model(m))).collect();
+                let rows = self.models.iter().map(|m| ModelRow::launched("gentle-shell", brand, m, rec.is_model(m))).collect();
                 let orchestrator = self.profile_info().and_then(|p| p.orchestrator_model.as_deref().map(canonical_model));
                 (2, "Modelo", rows, asked.model.clone(), [asked.model.clone(), orchestrator, rec.model.clone()], false, vec![said(profile)], String::new())
             }
             (Some(profile), Some(model)) => {
                 let levels = self.models.iter().position(|m| m == model).and_then(|i| self.choice.efforts.get(i)).cloned().unwrap_or_default();
-                let mut rows: Vec<ModelRow> = levels.iter().enumerate().map(|(i, l)| ModelRow { recommended: rec.is_effort(l), cells: vec![level_meter(i, &levels)], ..ModelRow::plain(l.clone(), l.clone()) }).collect();
+                let mut rows: Vec<ModelRow> = levels.iter().enumerate().map(|(i, l)| ModelRow { recommended: rec.is_effort(l), cells: vec![level_meter(i, &levels, brand)], ..ModelRow::plain(l.clone(), l.clone()) }).collect();
                 // With a profile and no effort the host starts with the profile's thinking: the row says so.
                 let own = self.profile_info().and_then(|p| p.orchestrator_thinking.as_deref()).map(|thinking| quiet(format!("el del perfil: {thinking}")));
                 rows.push(ModelRow { cells: own.into_iter().collect(), ..ModelRow::plain("", DEFAULT_EFFORT) });
@@ -470,7 +477,7 @@ impl Flow {
         let cursor = wanted.into_iter().flatten().filter(|w| !w.is_empty()).find_map(|w| rows.iter().position(|r| r.name == w))
             .unwrap_or(if last { rows.len() - 1 } else { 0 });
         ModelStep {
-            engine: "gentle-shell", rows, saved, cursor, top: Cell::new(0), query: None, list: None,
+            engine: "gentle-shell", brand: Some(brand), rows, saved, cursor, top: Cell::new(0), query: None, list: None,
             launch: Some((self.id.clone(), format!("{title} de inicio · {} ({n}/{STEPS})", self.label))),
             note: self.note.clone(), path: path(passed, &["Perfil", "Modelo", "Esfuerzo"]), why, more: n < STEPS,
             filter: if n == 1 { self.providers_filter() } else { None },
@@ -486,6 +493,7 @@ struct EffortChoice {
     id: String,
     label: String,
     engine: &'static str,
+    brand: Brand,
     models: Vec<String>,
     /// The levels each of `models` accepts, in the same order (`LaunchSelection::efforts`).
     efforts: Vec<Vec<String>>,
@@ -505,14 +513,14 @@ impl EffortChoice {
     /// The effort step of `model`.
     fn step(&self, model: &str) -> ModelStep {
         let levels = self.levels(model);
-        let mut rows: Vec<ModelRow> = levels.iter().enumerate().map(|(i, l)| ModelRow { cells: vec![level_meter(i, levels)], ..ModelRow::plain(l.clone(), l.clone()) }).collect();
+        let mut rows: Vec<ModelRow> = levels.iter().enumerate().map(|(i, l)| ModelRow { cells: vec![level_meter(i, levels, self.brand)], ..ModelRow::plain(l.clone(), l.clone()) }).collect();
         // No effort: the agent starts with the model's own default, which the row names when the catalog says it.
         let own = models::default_effort(self.engine, model).map(|own| quiet(format!("el del modelo: {own}")));
         rows.push(ModelRow { cells: own.into_iter().collect(), ..ModelRow::plain("", DEFAULT_EFFORT) });
         let asked = self.asked.clone().filter(|a| levels.contains(a));
         let cursor = asked.as_deref().and_then(|a| rows.iter().position(|r| r.name == a)).unwrap_or(rows.len() - 1);
         ModelStep {
-            engine: self.engine, rows, saved: asked, cursor, top: Cell::new(0), query: None, list: None,
+            engine: self.engine, brand: Some(self.brand), rows, saved: asked, cursor, top: Cell::new(0), query: None, list: None,
             launch: Some((self.id.clone(), format!("Esfuerzo de inicio · {} (2/2)", self.label))),
             note: self.note.clone(), path: path(vec![models::display_name(self.engine, model).unwrap_or(model).to_owned()], &EFFORT_STEPS), why: String::new(), more: false, filter: None,
         }
@@ -543,6 +551,9 @@ fn path(passed: Vec<String>, steps: &[&str]) -> Vec<(Stage, String)> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ModelStep {
     engine: &'static str,
+    /// The agent the window is about: its frame, the cursor's mark, the open step and the buttons wear its colour. `None`
+    /// for a command's choices, which are about none or mix several.
+    brand: Option<Brand>,
     rows: Vec<ModelRow>,
     saved: Option<String>,
     cursor: usize,
@@ -712,14 +723,15 @@ impl Picker {
             return None;
         }
         let in_model = models::effort_is_in_model(engine);
+        let brand = select::brand(engine);
         let default = default.filter(|_| !in_model);
-        let mut rows: Vec<ModelRow> = levels.iter().enumerate().map(|(i, l)| ModelRow { default: default == Some(*l), cells: vec![level_meter(i, levels)], ..ModelRow::plain(*l, *l) }).collect();
+        let mut rows: Vec<ModelRow> = levels.iter().enumerate().map(|(i, l)| ModelRow { default: default == Some(*l), cells: vec![level_meter(i, levels, brand)], ..ModelRow::plain(*l, *l) }).collect();
         if !in_model {
             rows.push(ModelRow { cells: vec![quiet("vuelve al predeterminado del modelo")], ..ModelRow::plain(DEFAULT_ROW, DEFAULT_ROW) });
         }
         let saved = current.filter(|c| levels.contains(c)).map(str::to_owned);
         let cursor = saved.as_deref().or(default).and_then(|l| rows.iter().position(|r| r.name == l)).unwrap_or(0);
-        let step = ModelStep { engine, rows, saved, cursor, top: Cell::new(0), query: None, list: Some((ListKind::Effort, title)), launch: None, note: None, path: Vec::new(), why: String::new(), more: false, filter: None };
+        let step = ModelStep { engine, brand: Some(brand), rows, saved, cursor, top: Cell::new(0), query: None, list: Some((ListKind::Effort, title)), launch: None, note: None, path: Vec::new(), why: String::new(), more: false, filter: None };
         Some(Self::of_step(step, None))
     }
 
@@ -773,6 +785,7 @@ impl Picker {
             return Self { flow: Some(flow.clone()), ..Self::of_step(flow.step(), None) };
         }
         let engine = crate::assistant::actions::launch::engine_for(&view.program).unwrap_or("gentle-shell");
+        let brand = select::brand(&view.program);
         let chooses_effort = view.chooses_effort();
         let recommended = view.recommended.as_deref();
         // The whole catalogue is always listed; its families only filter it, and no family is made up for its models.
@@ -783,7 +796,7 @@ impl Picker {
         let filter = Filter::families(engine, &models, recommended);
         let rows: Vec<_> = models.into_iter().map(|id| {
             if opencode && id.is_empty() { return ModelRow::plain("", "Sin elegir modelo"); }
-            ModelRow::launched(engine, &id, recommended == Some(id.as_str()))
+            ModelRow::launched(engine, brand, &id, recommended == Some(id.as_str()))
         }).collect();
         // OpenCode only highlights a model when requested; other agents still start on the recommendation or first row.
         let fallback = if opencode { None } else { recommended };
@@ -797,11 +810,11 @@ impl Picker {
         };
         // A catalog that confirms efforts: the effort of the model chosen is the second step.
         let effort_choice = chooses_effort.then(|| EffortChoice {
-            id: view.id.clone(), label: label.to_owned(), engine, models: rows.iter().map(|r| r.name.to_string()).collect(),
+            id: view.id.clone(), label: label.to_owned(), engine, brand, models: rows.iter().map(|r| r.name.to_string()).collect(),
             efforts: view.efforts, asked: view.effort, note: view.note.clone(), model: None,
         });
         let title = if effort_choice.is_some() { format!("Modelo de inicio · {label} (1/2)") } else { format!("Modelo de inicio · {label}") };
-        let step = ModelStep { engine, rows, saved: view.preferred, cursor, top: Cell::new(0), query: None, list: None,
+        let step = ModelStep { engine, brand: Some(brand), rows, saved: view.preferred, cursor, top: Cell::new(0), query: None, list: None,
             launch: Some((view.id, title)), note: view.note, path: if effort_choice.is_some() { path(Vec::new(), &EFFORT_STEPS) } else { Vec::new() },
             why: view.brief, more: effort_choice.is_some(), filter };
         Self { effort_choice, ..Self::of_step(step, notice.map(str::to_owned)) }
@@ -988,7 +1001,7 @@ impl Picker {
         let saved = level.items.iter().find(|c| c.current).map(|c| c.line.clone());
         let kind = ListKind::Choice { nested: self.choices.len() > 1 };
         ModelStep {
-            engine: "", rows, saved, cursor: level.cursor, top: Cell::new(0), query: None, list: Some((kind, level.title.clone())),
+            engine: "", brand: None, rows, saved, cursor: level.cursor, top: Cell::new(0), query: None, list: Some((kind, level.title.clone())),
             launch: None, note: None, path: Vec::new(), why: String::new(), more: false, filter: None,
         }
     }
@@ -1001,7 +1014,7 @@ impl Picker {
         let rows = Self::provider_rows(engine, models).collect::<Vec<_>>();
         let cursor = saved.and_then(|s| rows.iter().position(|r| r.name == s)).unwrap_or(0);
         self.models = Some(ModelStep {
-            engine, rows, saved: saved.map(str::to_owned), cursor, top: Cell::new(0), query: None,
+            engine, brand: Some(select::brand(engine)), rows, saved: saved.map(str::to_owned), cursor, top: Cell::new(0), query: None,
             list: None, launch: None, note: Some(note), path: Vec::new(), why: String::new(), more: false, filter: None,
         });
         self.chose = false;
@@ -1011,7 +1024,9 @@ impl Picker {
 
     fn provider_rows(engine: &str, models: &'static [models::Model]) -> impl Iterator<Item = ModelRow> + Clone {
         let default = models::default_model(engine);
+        let brand = select::brand(engine);
         models.iter().map(move |m| ModelRow {
+            icon: Some(model_brand(brand, m.name)),
             default: Some(m.name) == default, efforts: m.efforts, path: m.display.contains('/'),
             cells: if m.display == m.name { Vec::new() } else { vec![quiet(m.name)] }, ..ModelRow::plain(m.name, m.display)
         })
@@ -1132,14 +1147,19 @@ impl Picker {
         }
     }
 
+    /// The colour of the agent the open step is about; none in a window about no agent, or about several (the engines of
+    /// `/model`, a command's choices).
+    fn accent(&self) -> Option<Color> {
+        self.models.as_ref()?.brand.map(|(_, ink)| ink)
+    }
+
     /// The rows of the open step as the list draws them, hidden ones included: what their columns and marks say.
     /// `reason`: how much the recommended row of a launch choice says of what it is recommended for.
     fn items(&self, reason: Reason) -> Vec<Item> {
         let Some(step) = &self.models else {
             return self.rows.iter().map(|row| {
                 let transport = registry::get(row.label).map_or("", |engine| engine.transport).trim_end_matches(" · ");
-                let mut item = Item::new(row.label);
-                item.icon = Some(select::brand(row.label));
+                let mut item = Item::new(row.label).of_agent(select::brand(row.label));
                 item.cells = vec![state_inks(&row.word), quiet(transport)];
                 if self.current.as_deref() == Some(row.label) { item.marks.push((ACTUAL.to_owned(), theme::GOLD)); }
                 item
@@ -1147,7 +1167,11 @@ impl Picker {
         };
         step.rows.iter().map(|row| {
             let mut item = if row.path { Item::path(&row.display) } else { Item::new(row.display.as_ref()) };
-            item.icon = row.icon;
+            // Without an agent of its own the list is of agents, not of models: each is named in its colour.
+            match row.icon {
+                Some(brand) if step.brand.is_none() => item = item.of_agent(brand),
+                icon => item.icon = icon,
+            }
             item.cells.clone_from(&row.cells);
             if row.default { item.marks.push((BY_DEFAULT.to_owned(), theme::MUTED)); }
             if step.saved.as_deref() == Some(row.name.as_ref()) {
@@ -1295,7 +1319,7 @@ struct Tab {
     end: usize,
     label: String,
     star: bool,
-    brand: (&'static str, Color),
+    brand: Brand,
 }
 
 fn row(c: &EngineCapability) -> Row {
@@ -1546,7 +1570,7 @@ fn path_line(step: &ModelStep, width: usize) -> Line<'static> {
     let mut out = Vec::new();
     for (i, (stage, text)) in step.path.iter().enumerate() {
         if i > 0 { out.push(Span::styled(PATH_JOIN, Style::new().fg(theme::FAINT))); }
-        let (glyph, ink, style) = stage_look(*stage, select::brand(step.engine).1);
+        let (glyph, ink, style) = stage_look(*stage, step.brand.map_or(theme::NEUTRAL, |(_, ink)| ink));
         out.push(Span::styled(format!("{glyph} "), Style::new().fg(ink)));
         out.push(Span::styled(if *stage == Stage::Passed { select::clip(text, each) } else { text.clone() }, style));
     }
@@ -1554,11 +1578,11 @@ fn path_line(step: &ModelStep, width: usize) -> Line<'static> {
 }
 
 /// Line `line` of the buttons of a launch choice's filter, in `width` cells: the word they narrow by first, muted, then
-/// the buttons. The one that is on is lit on its own colour (its provider's, else the agent's brand; «todas» on the
-/// bright ink); the others are muted, a provider in its own colour, with the star of the one that holds the recommended
-/// row in the colour of what is recommended. A button the line cannot hold whole is cut at the edge.
+/// the buttons, each in its own colour (its provider's, else the agent's), with the star of the one that holds the
+/// recommended row in the colour of what is recommended. The one that is on is lit on that colour. «todas» is muted, and
+/// lit on the bright ink. A button the line cannot hold whole is cut at the edge.
 fn group_line(step: &ModelStep, filter: &Filter, line: usize, width: usize) -> Line<'static> {
-    let brand = select::brand(step.engine).1;
+    let brand = step.brand.map_or(theme::NEUTRAL, |(_, ink)| ink);
     let mut out = Vec::new();
     let mut at = 0;
     if line == 0 {
@@ -1574,9 +1598,9 @@ fn group_line(step: &ModelStep, filter: &Filter, line: usize, width: usize) -> L
         let text = select::clip(&cell.text, width - cell.start);
         at = cell.start + text.chars().count();
         let group = chip.checked_sub(1).and_then(|group| filter.groups.get(group));
-        let tint = group.and_then(|group| group.tint);
+        let tint = group.map(|group| group.tint.unwrap_or(brand));
         if filter.is_on(chip) {
-            let lit = if chip == 0 { theme::TEXT } else { tint.unwrap_or(brand) };
+            let lit = tint.unwrap_or(theme::TEXT);
             out.push(Span::styled(text, Style::new().fg(theme::SURFACE).bg(lit).add_modifier(Modifier::BOLD)));
             continue;
         }
@@ -1601,15 +1625,15 @@ fn search_line(step: &ModelStep, width: usize) -> Line<'static> {
     line
 }
 
-/// The tab strip in `width` cells: each agent with its brand and ★ on the one the router puts first, the open one bright
-/// on the pill colour, the others muted.
+/// The tab strip in `width` cells: each agent in its own colour and ★ on the one the router puts first, the open one bold
+/// on the pill colour.
 fn tab_line(picker: &Picker, width: usize) -> Line<'static> {
     let mut out = Vec::new();
     for (i, tab) in picker.tab_strip(width).into_iter().enumerate() {
         if i > 0 { out.push(Span::raw(" ")); }
         let open = tab.index == picker.tab;
         let base = if open { Style::new().bg(theme::PILL_BG) } else { Style::new() };
-        let name = if open { base.fg(theme::TEXT).add_modifier(Modifier::BOLD) } else { base.fg(theme::MUTED) };
+        let name = if open { base.fg(tab.brand.1).add_modifier(Modifier::BOLD) } else { base.fg(tab.brand.1) };
         out.push(Span::styled(format!(" {} ", tab.brand.0), base.fg(tab.brand.1)));
         out.push(Span::styled(tab.label, name));
         if tab.star { out.push(Span::styled(format!(" {}", STAR.trim_end()), base.fg(theme::EMERALD).add_modifier(Modifier::BOLD))); }
@@ -1667,8 +1691,8 @@ pub(super) fn cast_shadow(buf: &mut Buffer, body: Rect, area: Rect) {
 }
 
 /// Draws the modal inside `body` (the area between the HUD and the input row) as a floating window (S26): the backdrop
-/// is dimmed, the window casts a shadow, wears the lavender halo and sits on the lifted surface colour. Outside the
-/// returned area only colours change, never a symbol.
+/// is dimmed, the window casts a shadow, wears the halo of the agent it is about (lavender for none) and sits on the
+/// lifted surface colour. Outside the returned area only colours change, never a symbol.
 pub(super) fn render(frame: &mut Frame, body: Rect, picker: &Picker) {
     let area = modal_area(body, picker);
     let plan = plan(picker, area);
@@ -1678,6 +1702,7 @@ pub(super) fn render(frame: &mut Frame, body: Rect, picker: &Picker) {
     if let Some(step) = step { window_top(step, plan.cap); }
     let (top, visible, cursor) = (picker.top(plan.cap), picker.visible(), picker.at());
     let quiet = Style::new().fg(theme::MUTED);
+    let accent = picker.accent();
     // The tabs are cells with a free one at each side: they start before the names so that what they say does not.
     let tabs_width = width.saturating_sub(select::PAD - 1 + select::EDGE);
     let tabbed = |mut line: Line<'static>| {
@@ -1686,7 +1711,7 @@ pub(super) fn render(frame: &mut Frame, body: Rect, picker: &Picker) {
     };
     let mut lines: Vec<Line> = plan.head.iter().map(|head| match head {
         Head::Gap => Line::default(),
-        Head::Purpose(line) => select::indented(labelled(line, PURPOSE_LABEL, Style::new().fg(theme::LAVENDER).add_modifier(Modifier::BOLD), Style::new().fg(theme::TEXT))),
+        Head::Purpose(line) => select::indented(labelled(line, PURPOSE_LABEL, Style::new().fg(accent.unwrap_or(theme::LAVENDER)).add_modifier(Modifier::BOLD), Style::new().fg(theme::TEXT))),
         Head::Tabs => tabbed(tab_line(picker, tabs_width)),
         Head::Rule => tabbed(rule_line(picker, tabs_width)),
         Head::Warn(line) => select::indented(Line::styled(line.clone(), Style::new().fg(theme::AMBER))),
@@ -1697,7 +1722,8 @@ pub(super) fn render(frame: &mut Frame, body: Rect, picker: &Picker) {
     let shown: Vec<usize> = visible.iter().skip(top).take(plan.cap).copied().collect();
     let icon = plan.items.iter().any(|item| item.icon.is_some());
     for &i in &shown {
-        lines.push(select::line(&plan.items[i], &plan.columns, i == cursor, width));
+        let item = &plan.items[i];
+        lines.push(select::line(item, &plan.columns, (i == cursor).then(|| item.mark(accent)), width));
         if let Some(step) = step.filter(|_| plan.hung == Some(i)) { lines.push(reason_line(step, icon, i == cursor, width)); }
     }
     if let Some(step) = step.filter(|step| visible.is_empty() && !step.rows.is_empty()) {
@@ -1720,7 +1746,7 @@ pub(super) fn render(frame: &mut Frame, body: Rect, picker: &Picker) {
         }
     }));
     let place = (shown.len() < visible.len()).then(|| (visible.iter().position(|&i| i == cursor).map_or(1, |at| at + 1), visible.len()));
-    let block = select::frame(&title(picker), &picker.keys(), place, area.width);
+    let block = select::frame(&title(picker), &picker.keys(), place, area.width, accent);
     dim_backdrop(frame.buffer_mut(), body);
     cast_shadow(frame.buffer_mut(), body, area);
     frame.render_widget(Clear, area);

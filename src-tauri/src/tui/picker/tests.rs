@@ -117,6 +117,26 @@ fn the_window_names_the_step_its_rows_and_that_aether_will_ask_before_starting()
 }
 
 #[test]
+fn each_program_wears_its_colour_and_so_does_the_window_once_one_is_chosen() {
+    let own = |agent: &str| theme::identity(agent).color;
+    let find = |manage: &Manage, needle: &str| {
+        let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        terminal.draw(|f| render(f, f.area(), manage)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        (0..20).find_map(|y| {
+            let row: String = (0..100).map(|x| buffer[(x, y)].symbol()).collect();
+            row.find(needle).map(|at| buffer[(row[..at].chars().count() as u16, y)].fg)
+        }).unwrap_or_else(|| panic!("{needle}"))
+    };
+    let mut manage = Manage::New(launcher());
+    assert_eq!((find(&manage, "Codex "), find(&manage, "Claude Code ")), (own("codex"), own("claude")));
+    assert_eq!((find(&manage, "Nueva terminal"), find(&manage, "❯")), (theme::FOCUS, own("codex")), "the list mixes agents: the frame is nobody's");
+    let Manage::New(l) = &mut manage else { unreachable!() };
+    l.key(key(K::Enter));
+    assert_eq!((find(&manage, "Nueva terminal"), find(&manage, "❯")), (own("codex"), own("codex")));
+}
+
+#[test]
 fn the_name_prompt_starts_from_the_name_it_has_and_enter_runs_alias_with_what_was_typed() {
     let mut r = Rename::new("a1", "codex · build", Some("viejo"));
     for _ in 0.."viejo".len() {

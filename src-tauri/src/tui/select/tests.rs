@@ -20,7 +20,7 @@ fn models() -> Vec<Item> {
 fn every_row_is_as_wide_as_the_list_with_its_columns_aligned_and_its_marks_at_the_right_edge() {
     let items = models();
     let columns = Columns::of(&items).fit(90);
-    let rows: Vec<String> = items.iter().enumerate().map(|(i, item)| text(&line(item, &columns, i == 1, 90))).collect();
+    let rows: Vec<String> = items.iter().enumerate().map(|(i, item)| text(&line(item, &columns, (i == 1).then_some(theme::CYAN), 90))).collect();
     assert!(rows.iter().all(|row| cells(row) == 90), "{rows:#?}");
     assert!(rows[1].starts_with(" ❯ Claude Opus 5.5") && rows[0].starts_with("   Claude Sonnet 5.5"), "{rows:#?}");
     let at = |row: &str, needle: &str| cells(&row[..row.find(needle).unwrap()]);
@@ -33,7 +33,7 @@ fn the_row_under_the_cursor_is_tinted_whole_and_its_quiet_ink_is_lifted() {
     let items = models();
     let columns = Columns::of(&items).fit(90);
     let ink = |line: &Line, needle: &str| line.spans.iter().find(|span| span.content.contains(needle)).unwrap().style.fg;
-    let (on, off) = (line(&items[0], &columns, true, 90), line(&items[0], &columns, false, 90));
+    let (on, off) = (line(&items[0], &columns, Some(theme::CYAN), 90), line(&items[0], &columns, None, 90));
     assert_eq!((on.style.bg, off.style.bg), (Some(theme::SELECTED_BG), None));
     assert_eq!((ink(&on, "claude-sonnet"), ink(&off, "claude-sonnet")), (Some(theme::NEUTRAL), Some(theme::MUTED)));
     assert_eq!(ink(&on, "Claude Sonnet"), Some(theme::TEXT));
@@ -45,11 +45,11 @@ fn a_narrow_list_gives_up_what_is_said_then_the_words_of_the_marks_then_the_end_
     for width in 1..90 {
         let columns = Columns::of(&items).fit(width);
         for (i, item) in items.iter().enumerate() {
-            let row = text(&line(item, &columns, i == 1, width));
+            let row = text(&line(item, &columns, (i == 1).then_some(theme::CYAN), width));
             assert_eq!(cells(&row), width, "{width}: {row:?}");
         }
     }
-    let at = |width: usize| text(&line(&items[1], &Columns::of(&items).fit(width), true, width));
+    let at = |width: usize| text(&line(&items[1], &Columns::of(&items).fit(width), Some(theme::CYAN), width));
     assert!(at(62).contains("claude-op") && at(62).contains("★ para interfaz"), "{}", at(62));
     assert!(at(40).contains("claude-op…") && at(40).contains("✓  ★") && !at(40).contains("para interfaz"), "{}", at(40));
     // A column with no room left says that there was something in it.
@@ -63,7 +63,7 @@ fn a_long_title_is_cut_before_what_is_said_of_it_is_dropped() {
     long.marks = vec![mark("✓ actual", theme::GOLD)];
     let items = [long, Item::new("hola").cell("ayer").cell("1 turno")];
     let columns = Columns::of(&items).fit(74);
-    let rows: Vec<String> = items.iter().map(|item| text(&line(item, &columns, false, 74))).collect();
+    let rows: Vec<String> = items.iter().map(|item| text(&line(item, &columns, None, 74))).collect();
     assert!(rows[0].contains("Plan para la memoria") && rows[0].contains('…') && rows[0].contains("hace 3 h") && rows[0].ends_with("12 turnos   ✓ actual  "), "{rows:#?}");
     let at = |row: &str, needle: &str| cells(&row[..row.find(needle).unwrap()]);
     assert_eq!((at(&rows[0], "hace"), at(&rows[0], "12 turnos")), (at(&rows[1], "ayer"), at(&rows[1], "1 turno")));
@@ -72,7 +72,7 @@ fn a_long_title_is_cut_before_what_is_said_of_it_is_dropped() {
 #[test]
 fn a_path_keeps_its_end_and_its_last_folder_stands_out() {
     let item = Item::path("C:/work/voybus-worktrees/busqueda-sin-tildes");
-    let row = line(&item, &Columns::of(std::slice::from_ref(&item)).fit(30), false, 30);
+    let row = line(&item, &Columns::of(std::slice::from_ref(&item)).fit(30), None, 30);
     assert!(text(&row).contains("…") && text(&row).contains("busqueda-sin-tildes"), "{:?}", text(&row));
     assert_eq!(row.spans.iter().find(|span| span.content.contains("tildes")).unwrap().style.fg, Some(theme::TEXT));
     assert_eq!(Item::path("sin-carpeta").name, [mark("sin-carpeta", theme::TEXT)]);
@@ -83,7 +83,7 @@ fn a_path_keeps_its_end_and_its_last_folder_stands_out() {
 fn wide_characters_take_the_cells_they_are_drawn_with() {
     let items = [Item::new("日本語の会話").cell("ayer"), Item::new("hola").cell("ahora")];
     let columns = Columns::of(&items).fit(40);
-    let rows: Vec<String> = items.iter().map(|item| text(&line(item, &columns, false, 40))).collect();
+    let rows: Vec<String> = items.iter().map(|item| text(&line(item, &columns, None, 40))).collect();
     assert!(rows.iter().all(|row| cells(row) == 40), "{rows:?}");
     assert_eq!(cells(&rows[0][..rows[0].find("ayer").unwrap()]), cells(&rows[1][..rows[1].find("ahora").unwrap()]));
     assert_eq!((clip("日本語", 4).as_str(), clip("日本語", 6).as_str(), clip("hola", 0).as_str()), ("日…", "日本語", ""));
@@ -93,7 +93,7 @@ fn wide_characters_take_the_cells_they_are_drawn_with() {
 fn a_long_name_of_a_popup_is_drawn_whole_and_pushes_only_its_own_row() {
     let items = [Item::new("/key").cell("guarda una clave"), Item::new("/stop-integrator").cell("detiene el integrador")];
     let columns = Columns::of(&items).popup(8).fit(60);
-    let rows: Vec<String> = items.iter().map(|item| text(&line(item, &columns, false, 60))).collect();
+    let rows: Vec<String> = items.iter().map(|item| text(&line(item, &columns, None, 60))).collect();
     assert!(rows[0].starts_with("   /key      guarda") && rows[1].starts_with("   /stop-integrator  detiene el integrador"), "{rows:?}");
 }
 
@@ -132,8 +132,9 @@ fn every_brand_and_every_ink_of_a_list_is_one_the_themes_repaint() {
         assert!(matches!(ink, Color::Rgb(..)), "{key}: {ink:?} is a colour no theme repaints");
     }
     assert_eq!(brand("anthropic-api"), brand("claude"));
-    assert_eq!(meter(2, 3), [mark("━━━━", theme::LAVENDER), mark("━━", theme::FAINT)]);
-    assert_eq!((meter(0, 2).len(), meter(2, 2).len(), meter(9, 2)), (1, 1, meter(2, 2)));
+    let ink = theme::LAVENDER;
+    assert_eq!(meter(2, 3, ink), [mark("━━━━", ink), mark("━━", theme::FAINT)]);
+    assert_eq!((meter(0, 2, ink).len(), meter(2, 2, ink).len(), meter(9, 2, ink)), (1, 1, meter(2, 2, ink)));
     // Words are never said in the faint ink, and what is quiet stays readable on the tint of the cursor's row.
     for name in theme::theme_names() {
         for ink in [theme::TEXT, theme::NEUTRAL, theme::GOLD, theme::CYAN, theme::EMERALD] {
