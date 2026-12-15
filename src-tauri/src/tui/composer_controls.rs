@@ -73,7 +73,7 @@ pub(super) fn click(area: Rect, at: Position, panel: &mut Panel, state: &mut Sta
     let action = match control {
         Control::Attach => {
             state.focus = Focus::Input;
-            state.paste(if state.input.is_empty() || state.input.ends_with(' ') { "@" } else { " @" })
+            Action::Command(commands::ATTACH.into())
         }
         Control::Model => Action::Command("model".into()),
         Control::Effort => Action::Command("effort".into()),
@@ -135,10 +135,7 @@ mod tests {
                 let rect = all.iter().find(|(_, kind, _)| *kind == control).unwrap().0;
                 Position::new(rect.x, rect.y)
             };
-            state.input.clear();
-            state.cursor = 0;
-            click(area, at(Control::Attach), &mut panel, &mut state);
-            assert_eq!(state.input, "@");
+            assert_eq!(click(area, at(Control::Attach), &mut panel, &mut state), Some(Action::Command("adjuntar".into())));
             state.input = "hola".into();
             state.cursor = 4;
             assert_eq!(click(area, at(Control::Send), &mut panel, &mut state), Some(Action::Submit("hola".into())));

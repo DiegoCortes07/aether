@@ -4860,8 +4860,17 @@ fn a_pasted_or_dropped_image_path_becomes_a_chip_and_other_paths_stay_text() {
         Some(press(KeyCode::Char('i'))), None, Some(Event::Paste(format!("\"{path}\""))), None, Some(press(KeyCode::Enter)),
     ]);
     assert_eq!((said, images), (vec!["[Imagen #1]".to_owned()], vec![vec![path.clone()]]), "{frame}");
-    // A text file, a relative or missing path, or a path among other words is text.
-    for paste in [notes.to_string_lossy().into_owned(), "captura.png".to_owned(), dir.join("no-esta.png").to_string_lossy().into_owned(), format!("mira {path}")] {
+    // A path among other words is attached too, and stays where it was written.
+    let (_, said, images) = said_images_run(vec![Some(press(KeyCode::Char('i'))), None, Some(Event::Paste(format!("mira {path}"))), None, Some(press(KeyCode::Enter))]);
+    assert_eq!((said, images), (vec![format!("mira {path} [Imagen #1]")], vec![vec![path.clone()]]));
+    // Several files dropped at once are as many chips.
+    let other = dir.join("b.webp");
+    std::fs::write(&other, b"RIFF0000WEBPrest").unwrap();
+    let other = other.to_string_lossy().into_owned();
+    let (_, said, images) = said_images_run(vec![Some(press(KeyCode::Char('i'))), None, Some(Event::Paste(format!("\"{path}\" {other}"))), None, Some(press(KeyCode::Enter))]);
+    assert_eq!((said, images), (vec!["[Imagen #1] [Imagen #2]".to_owned()], vec![vec![path.clone(), other]]));
+    // A text file, or a relative or missing path, is text.
+    for paste in [notes.to_string_lossy().into_owned(), "captura.png".to_owned(), dir.join("no-esta.png").to_string_lossy().into_owned()] {
         let (_, said, images) = said_images_run(vec![Some(press(KeyCode::Char('i'))), None, Some(Event::Paste(paste.clone())), None, Some(press(KeyCode::Enter))]);
         assert_eq!((said, images), (vec![paste.clone()], vec![Vec::<String>::new()]), "{paste}");
     }
@@ -4880,6 +4889,75 @@ fn ctrl_v_and_a_right_click_paste_an_image_when_the_clipboard_has_no_text() {
     let frame = screen(&clip_run(vec![Some(press(KeyCode::Char('i'))), None, ctrl_v]));
     assert!(frame.lines().last().map(input_part).unwrap().contains("❯ [Image #1]"), "{frame}");
     assert_eq!(root.saved().len(), 2);
+}
+
+/// Windows Terminal takes the press of Ctrl+V for its own paste, which does nothing with a picture: only the release gets here.
+#[test]
+fn the_release_of_a_ctrl_v_the_terminal_kept_pastes_an_image_and_nothing_else() {
+    let root = PasteRoot::new();
+    let v = |modifiers, kind| Some(Event::Key(key(KeyCode::Char('v'), modifiers, kind)));
+    let chips = |script: Vec<Option<Event>>| screen(&clip_run([vec![Some(press(KeyCode::Char('i'))), None], script].concat())).matches("[Image #").count();
+    clipboard::set_image(tiny_dib());
+    assert_eq!(chips(vec![v(KeyModifiers::CONTROL, KeyEventKind::Release)]), 1);
+    assert_eq!(chips(vec![v(KeyModifiers::NONE, KeyEventKind::Release)]), 1, "Ctrl was let go first");
+    // A press that did arrive is the paste, or the letter, and its release is nothing.
+    assert_eq!(chips(vec![v(KeyModifiers::CONTROL, KeyEventKind::Press), v(KeyModifiers::CONTROL, KeyEventKind::Release)]), 1);
+    assert_eq!(chips(typed("vivo")), 0);
+    assert_eq!(root.saved().len(), 3);
+    // With text on the clipboard the terminal already pasted it.
+    clipboard::set("hola").unwrap();
+    clipboard::set_image(tiny_dib());
+    assert_eq!(chips(vec![v(KeyModifiers::CONTROL, KeyEventKind::Release)]), 0);
+    // Nothing is pasted while the radar has the keys.
+    clipboard::set("").unwrap();
+    clipboard::set_image(tiny_dib());
+    assert!(!screen(&clip_run(vec![v(KeyModifiers::CONTROL, KeyEventKind::Release)])).contains("[Image"));
+    assert_eq!(root.saved().len(), 3);
+}
+
+/// docs/aether-images.md: `/adjuntar` alone (what «+ Adjuntar» runs) opens the picker and its files are the message's; with
+/// a path, that file. The line being written stays.
+#[test]
+fn adjuntar_attaches_the_files_of_the_picker_or_the_one_named() {
+    use attachments::dialog::choose;
+    let root = PasteRoot::new();
+    std::fs::create_dir_all(&root.0).unwrap();
+    let file = |name: &str| { let path = root.0.join(name); std::fs::write(&path, b"\x89PNG\r\n\x1a\nrest").unwrap(); path.to_string_lossy().into_owned() };
+    let (a, b) = (file("a.png"), file("dos palabras.png"));
+    let wait = || vec![None, None];
+    let typed_command = |line: &str| [vec![Some(press(KeyCode::Char('i')))], command(line).into_iter().map(Some).collect(), vec![None]].concat();
+    choose(Ok(vec![a.clone(), b.clone()]));
+    let (frame, _, images) = said_images_run([typed_command("adjuntar"), wait(), chars("mira").into_iter().map(Some).collect(), vec![None, Some(press(KeyCode::Enter))]].concat());
+    assert_eq!(images, [vec![a.clone(), b.clone()]], "{frame}");
+    let (frame, said, images) = said_images_run([typed_command(&format!("adjuntar \"{b}\"")), vec![Some(press(KeyCode::Enter))]].concat());
+    assert_eq!((said, images), (vec!["[Imagen #1]".to_owned()], vec![vec![b]]), "{frame}");
+    let frame = said_run(typed_command("adjuntar nada.png")).0;
+    assert!(aether_note(&frame).contains("No encontré esa imagen"), "{frame}");
+    // Cancelled: nothing. It could not open: what else works.
+    choose(Ok(Vec::new()));
+    let frame = said_run([typed_command("adjuntar"), wait()].concat()).0;
+    assert!(!frame.contains("[Image") && !frame.contains("No se pudo"), "{frame}");
+    choose(Err(()));
+    let frame = said_run([typed_command("adjuntar"), wait()].concat()).0;
+    assert!(aether_note(&frame).contains("arrastra la imagen"), "{frame}");
+}
+
+/// The images of the line are listed over it, and a click on the ✕ takes one out.
+#[test]
+fn the_composer_lists_the_images_over_the_text_and_a_click_removes_one() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let root = PasteRoot::new();
+    std::fs::create_dir_all(&root.0).unwrap();
+    let path = root.0.join("captura.png");
+    std::fs::write(&path, b"\x89PNG\r\n\x1a\nrest").unwrap();
+    let script = vec![Some(press(KeyCode::Char('i'))), None, Some(Event::Paste(path.to_string_lossy().into_owned())), None];
+    let frame = said_run(script.clone()).0;
+    let rows: Vec<&str> = frame.lines().collect();
+    let y = rows.iter().position(|row| row.contains("#1 captura.png") && row.contains('✕')).unwrap_or_else(|| panic!("{frame}"));
+    assert!(rows[y + 1].contains("[Image #1]"), "right over the text: {frame}");
+    let x = rows[y].chars().position(|c| c == '✕').unwrap();
+    let frame = said_run([script, vec![mouse_at(MouseEventKind::Down(MouseButton::Left), x as u16, y as u16)]].concat()).0;
+    assert!(!frame.contains("captura.png") && !frame.contains("[Image #1]"), "{frame}");
 }
 
 #[test]
@@ -7757,6 +7835,10 @@ fn with_the_rail_enter_without_a_hosted_terminal_says_so() {
 #[test]
 fn in_the_rail_the_composer_attach_and_model_controls_respond_to_clicks() {
     let click = |x, y| pointer_at(MouseEventKind::Down(MouseButton::Left), x, y);
+    let root = PasteRoot::new();
+    std::fs::create_dir_all(&root.0).unwrap();
+    let picture = root.0.join("a.png");
+    std::fs::write(&picture, b"\x89PNG\r\n\x1a\nrest").unwrap();
     interface::set(interface::Interface::Rail);
     for (w, h) in [(140, 44), (120, 30), (100, 24), (160, 50), (220, 60)] {
         let (_tx, rx) = std::sync::mpsc::channel();
@@ -7771,16 +7853,17 @@ fn in_the_rail_the_composer_attach_and_model_controls_respond_to_clicks() {
             (row[..row.find(needle).unwrap()].chars().count() as u16, y as u16)
         };
         let run_script = |event: Event| -> String {
-            let mut queue: std::collections::VecDeque<Event> = [event, ctrl_c()].into();
+            let mut queue: std::collections::VecDeque<Option<Event>> = [Some(event), None, None].into();
             let (_tx, rx) = std::sync::mpsc::channel();
             let panel = Panel::new(std::sync::Arc::new(Quiet), rx);
             let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
-            run_loop_chat(&mut terminal, one_at_a_time(|| Ok(Some(queue.pop_front().unwrap_or_else(ctrl_c)))), || None, |_| None, Some(panel), || {}, || {}).unwrap();
+            run_loop_chat(&mut terminal, one_at_a_time(|| Ok(queue.pop_front().unwrap_or_else(|| Some(ctrl_c())))), || None, |_| None, Some(panel), || {}, || {}).unwrap();
             screen(&terminal)
         };
         let (ax, ay) = spot("+ Adjuntar");
+        attachments::dialog::choose(Ok(vec![picture.to_string_lossy().into_owned()]));
         let attached = run_script(click(ax, ay));
-        assert!(attached.contains('@'), "{w}x{h}: clicking + Adjuntar leaves its mention in the input\n{attached}");
+        assert!(attached.contains("[Image #1]"), "{w}x{h}: clicking + Adjuntar attaches the file chosen\n{attached}");
         let (mx, my) = spot("Modelo ▾");
         let models = run_script(click(mx, my));
         assert!(models.contains("Proveedor"), "{w}x{h}: clicking the model opens the provider picker\n{models}");

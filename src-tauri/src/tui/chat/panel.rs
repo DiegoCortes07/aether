@@ -58,7 +58,7 @@ use crate::tui::assistant;
 use crate::tui::commands;
 use crate::tui::commands::conversation::Conv;
 use crate::tui::commands::direct::Direct;
-use crate::assistant::models;
+use crate::assistant::{models, vision};
 use super::{Card, Entry, Log, Owner};
 use crate::tui::keys::{Choice, Question, Scroll};
 use std::collections::VecDeque;
@@ -118,6 +118,8 @@ struct EngineView {
     direct_api: bool,
     /// The levels the hint row of `/effort ` lists: the active model's, then `default`; empty when it has none.
     efforts: Vec<&'static str>,
+    /// Whether the model that answers sees images, and who reads them when it does not.
+    eyes: Option<crate::tui::attachments::Eyes>,
     at: Instant,
 }
 
@@ -688,7 +690,7 @@ pub(in crate::tui) struct Panel {
 }
 
 impl EngineView {
-    fn empty() -> Self { Self { label: None, choices: Vec::new(), efforts: Vec::new(), direct_api: false, at: Instant::now() } }
+    fn empty() -> Self { Self { label: None, choices: Vec::new(), efforts: Vec::new(), direct_api: false, eyes: None, at: Instant::now() } }
 }
 
 enum PanelEvent { Plain(AetherEvent), Console(aether::ConsoleMessage), Omitted(usize) }
@@ -747,6 +749,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             key_states,
             edits: self._backend.is_some().then(|| self.edits_mode()),
             plan: self._backend.is_some().then(|| self.plan_mode()),
+            vision: self._backend.as_ref().map(|b| b.assistant.image_reader_options()).unwrap_or_default(),
             roots: engine.map(|e| e.live_roots()).unwrap_or_default(),
             mcp: engine.and_then(|e| e.mcp_overview()).map(|o| o.servers.into_iter().map(|s| (s.name, s.enabled)).collect()).unwrap_or_default(),
             folders: self._backend.as_ref().map(|b| b.assistant.launch_folders()).unwrap_or_default(),
@@ -917,6 +920,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             // chat had something after the word.
             "keys" => self.note = Some(commands::direct::usage_note(commands::KEYS)),
             "voz" => self.voice_command(arg),
+            "vision" => self.note = Some(self.vision_command(arg)),
             _ => match Conv::parse(word, arg) {
                 Some(Ok(command)) => self.conversation_command(command, session),
                 Some(Err(usage)) => self.note = Some(usage),
@@ -1069,6 +1073,31 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                 Err(why) => format!("No se guardó el cambio de /synthesis: {why}"),
             },
         });
+    }
+
+    /// `/vision [auto|texto|off|<motor> [modelo]]` (docs/aether-images.md): who reads the images for a model that does not
+    /// see them. Alone it says who does now.
+    fn vision_command(&self, arg: &str) -> String {
+        use crate::assistant::image_reader::Choice;
+        let Some(assistant) = self._backend.as_ref().map(|backend| &backend.assistant) else { return NO_MODEL_CHAT.to_owned() };
+        let arg = arg.trim().to_lowercase();
+        let mut words = arg.split_whitespace();
+        let choice = match (words.next(), words.next(), words.next()) {
+            (None, ..) => None,
+            (Some("auto"), None, _) => Some(Choice::Auto),
+            (Some("texto" | "text" | "ocr"), None, _) => Some(Choice::Text),
+            (Some("off" | "no" | "nadie"), None, _) => Some(Choice::Off),
+            (Some(engine), model, None) => Some(Choice::Engine { engine: if engine == "codex" { "openai" } else { engine }.to_owned(), model: model.map(str::to_owned) }),
+            _ => return commands::direct::usage_note("vision"),
+        };
+        if let Some(Err(why)) = choice.map(|choice| assistant.set_image_reader(choice, crate::collector::now_ms())) { return why; }
+        let asking = assistant.engine_info().effective;
+        let readers: Vec<String> = assistant.image_readers(asking).into_iter().map(|reader| reader.name).collect();
+        match readers.split_first() {
+            None => "Nadie lee las imágenes cuando el modelo no las ve: te dirá que no puede verlas.".to_owned(),
+            Some((first, [])) => format!("Cuando el modelo no ve imágenes, las lee {first}."),
+            Some((first, rest)) => format!("Cuando el modelo no ve imágenes, las lee {first}; si falla, {}.", rest.join(" y después ")),
+        }
     }
 
     /// `/plan [on|off]` (S14): alone it switches plan mode, with `on` or `off` it sets it; anything else is its usage.
@@ -1524,6 +1553,10 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
 
     pub(in crate::tui) fn has_direct_api_model(&self) -> bool { self.view_cache.direct_api }
 
+    /// Whether the model that will answer sees images, and who reads them when it does not; `None` without a chat. Cached
+    /// like the label.
+    pub(in crate::tui) fn eyes(&self) -> Option<crate::tui::attachments::Eyes> { self.view_cache.eyes.clone() }
+
     /// The models the active provider accepts (the hint row of `/model `); empty without a chat. Cached like the label.
     pub(in crate::tui) fn model_choices(&self) -> Vec<&'static str> {
         self.view_cache.choices.clone()
@@ -1563,6 +1596,13 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                 let chat_model = backend.aether.chat_model_override(info.effective);
                 let model = chat_model.clone().unwrap_or_else(|| backend.assistant.engine_model(info.effective));
                 let direct_api = crate::assistant::api::Engine::from_id(info.effective).is_some();
+                let sight = vision::sight(info.effective, &model);
+                let eyes = crate::tui::attachments::Eyes {
+                    model: vision::name(info.effective, &model),
+                    sight,
+                    // Looked for only when somebody else would have to read: it asks the disk who is signed in.
+                    reader: if sight == vision::Sight::Yes { None } else { backend.assistant.image_readers(info.effective).first().map(|reader| reader.name.clone()) },
+                };
                 let model = if direct_api && model.is_empty() { "sin configurar" } else { models::canonical(info.effective, &model) };
                 let engine = if info.engine == "auto" { format!("auto→{}", info.effective) } else { info.engine };
                 let mut efforts = models::efforts_for(info.effective, model);
@@ -1577,13 +1617,13 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                     None if chat_model.is_some() => format!("{engine} · {model} · solo este chat"),
                     None => format!("{engine} · {model}"),
                 };
-                EngineView { label: Some(label), choices: models::names(info.effective), efforts, direct_api, at: Instant::now() }
+                EngineView { label: Some(label), choices: models::names(info.effective), efforts, direct_api, eyes: Some(eyes), at: Instant::now() }
             }
             None => EngineView::empty(),
         };
         let edits = self.engine.as_ref().is_some_and(|engine| engine.edits_enabled());
         let badge = self.autonomy_badge_now();
-        let changed = fresh.label != self.view_cache.label || fresh.choices != self.view_cache.choices || fresh.efforts != self.view_cache.efforts || self.edits != edits || self.autonomy_badge != badge;
+        let changed = fresh.label != self.view_cache.label || fresh.choices != self.view_cache.choices || fresh.efforts != self.view_cache.efforts || fresh.eyes != self.view_cache.eyes || self.edits != edits || self.autonomy_badge != badge;
         self.edits = edits;
         self.autonomy_badge = badge;
         self.view_cache = fresh;

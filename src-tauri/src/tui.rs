@@ -20,6 +20,7 @@ mod balance;
 mod changes;
 mod chat;
 mod answer_actions;
+pub(crate) mod attachments;
 mod composer_controls;
 mod inspector;
 mod clipboard;
@@ -1937,12 +1938,43 @@ fn tell(panel: Option<&mut Panel>, note: &str) -> Action {
     })
 }
 
-/// A text paste (`State::paste`), unless it is only the path of an image file (a file dragged onto the terminal,
-/// `clipboard::image_path`): then it is that image's chip, as Alt+V makes one (keys rule 14).
+/// A text paste (`State::paste`), unless it is only the paths of image files (files dragged onto the terminal,
+/// `clipboard::image_path`, `attachments::only_images`): then each one is its chip, as Alt+V makes it (keys rule 14). An
+/// image file named inside a longer text is attached too, and the text stays as it was.
 fn paste_text(state: &mut State, text: &str) -> Action {
-    match clipboard::image_path(text).filter(|_| state.takes_image() && state.focus == Focus::Input) {
-        Some(path) => state.paste_image(&path),
-        None => state.paste(text),
+    if state.takes_image() && state.focus == Focus::Input {
+        if let Some(paths) = clipboard::image_path(text).map(|path| vec![path]).or_else(|| attachments::only_images(text)) {
+            for path in paths { state.paste_image(&path); }
+            return Action::Redraw;
+        }
+    }
+    let action = state.paste(text);
+    if state.attach_written() { Action::Redraw } else { action }
+}
+
+/// The files chosen in the picker of «+ Adjuntar», each as its chip; a dialog that never opened says what else works.
+fn attach_chosen(state: &mut State, panel: Option<&mut Panel>, chosen: Result<Vec<String>, ()>) -> Action {
+    match chosen {
+        Err(()) => tell(panel, attachments::dialog::FAILED),
+        Ok(paths) if paths.is_empty() => Action::None,
+        Ok(_) if !state.takes_image() => tell(panel, "Cierra la ventana abierta y vuelve a adjuntar."),
+        Ok(paths) => {
+            state.focus = Focus::Input;
+            for path in paths { state.paste_image(&path); }
+            Action::Redraw
+        }
+    }
+}
+
+/// `/adjuntar`: alone it opens the picker; with a path, that file is attached (with or without its quotes).
+fn attach_command(arg: &str, state: &mut State, panel: Option<&mut Panel>, picking: &mut Option<attachments::dialog::Picking>) {
+    let path = arg.trim().trim_matches('"');
+    if path.is_empty() {
+        if cfg!(any(windows, test)) { picking.get_or_insert_with(attachments::dialog::Picking::open); } else { tell(panel, "Uso: /adjuntar <ruta de la imagen>"); }
+    } else if !std::path::Path::new(path).is_absolute() || !std::path::Path::new(path).is_file() {
+        tell(panel, "No encontré esa imagen: escribe su ruta completa.");
+    } else {
+        attach_chosen(state, panel, Ok(vec![path.to_owned()]));
     }
 }
 
@@ -2121,6 +2153,9 @@ const PANE_TICK: Duration = Duration::from_millis(30);
 /// without advancing the animation, polling the radar or redrawing an unchanged screen.
 const TURN_POLL: Duration = Duration::from_millis(25);
 
+/// How often the answer of an open file picker (`attachments::dialog`) is looked for.
+const PICKER_POLL: Duration = Duration::from_millis(100);
+
 /// How long a paste typed as keys may leave the queue empty before it is over (`keystroke_paste`): Windows Terminal
 /// pauses after each line's Enter, 1 ms at most where it was measured. It stays under Windows' fastest key repeat
 /// (about 33 ms, reported as presses): a held key never chains its repeats into one endless paste (final verifier).
@@ -2264,6 +2299,24 @@ where
     let mut own_read: Option<std::time::Instant> = None;
     // An isolated view of the selected code snapshot. Nothing typed here enters the chat.
     let code_reader = std::cell::RefCell::new(None::<chat::code_view::Viewer>);
+    // The file picker of «+ Adjuntar», while it is open.
+    let mut picking: Option<attachments::dialog::Picking> = None;
+    // Windows Terminal keeps the press of Ctrl+V to itself and pastes only text, but its release still arrives: a V that
+    // is let go without having been pressed here is that Ctrl+V, seen at the source so a paste typed as keys counts too.
+    let v_down = std::cell::Cell::new(false);
+    let lost_paste = std::cell::Cell::new(false);
+    let mut next_event = |wait: Duration| -> io::Result<Option<Event>> {
+        let event = next_event(wait)?;
+        match &event {
+            Some(Event::Key(key)) if matches!(key.code, crossterm::event::KeyCode::Char('v' | 'V')) => {
+                let pressed = v_down.replace(key.kind != KeyEventKind::Release);
+                if key.kind == KeyEventKind::Release && !pressed { lost_paste.set(true); }
+            }
+            Some(Event::FocusLost) => v_down.set(false),
+            _ => {}
+        }
+        Ok(event)
+    };
     // Draws a frame with the selection painted over it and returns the selection's text, read from that same frame.
     let draw = |terminal: &mut Terminal<B>, state: &State, hud: Option<&HudModel>, board: &Board, picker: &Picker, panel: Option<&Panel>, selection: Option<&mut selection::Selection>, attached: Option<&mut terminal_view::Attached>| {
         #[cfg(all(test, windows))]
@@ -2380,6 +2433,8 @@ where
                 } else {
                     until_frame
                 };
+                // The file picker answers from its own process: looked at while it is open.
+                let until_update = if picking.is_some() { Some(until_update.map_or(PICKER_POLL, |wait| wait.min(PICKER_POLL))) } else { until_update };
                 let frame_due = moving && board.motion.phase() != board.phase;
                 if dirty {
                     if until_idle.is_zero() && drain_reads == DIRTY_DRAIN_LIMIT {
@@ -2405,6 +2460,14 @@ where
                 }
             }
         };
+        // Before the event is handled: what it does next already finds the images in the line.
+        if let Some(chosen) = picking.as_ref().and_then(attachments::dialog::Picking::poll) {
+            picking = None;
+            dirty |= attach_chosen(&mut state, panel.as_mut(), chosen) != Action::None;
+        }
+        if lost_paste.take() && state.focus == Focus::Input && matches!(clipboard::get(), Ok(None)) {
+            dirty |= paste_image(&mut state, panel.as_mut()).is_some();
+        }
         // Every key, click, paste or focus regained is a look at the screen; the focus lost is the user leaving
         // (bandeja-riel-orbita S15). A mouse that only moves is not a look.
         match &event {
@@ -3031,6 +3094,7 @@ where
                             board.window(keys::Win::Open(keys::Pane::Session), detail_size_with(area, chatting(&state), input_rows(&state, area, None), state.fit));
                             Some(Action::Redraw)
                         } else if clicked { Some(Action::Redraw) }
+                        else if let Some(action) = attached_rows(&state, p.input).and_then(|rows| attachments::click(rows, at, &mut state)) { Some(action) }
                         else if layout::is_rail(&p) && !panel.live_test.is_open() {
                             composer_controls::click(layout::input_box(p.input), at, panel, &mut state)
                         } else { None }
@@ -3188,6 +3252,7 @@ where
             }
             // `c` and `/changes`: the files agents modified, the selected session's first.
             Action::OpenChanges => board.open_changes(panel.as_ref()),
+            Action::Command(text) if command_word(text).0 == commands::ATTACH => attach_command(command_word(text).1, &mut state, panel.as_mut(), &mut picking),
             Action::Command(text) if command_word(text).0 == commands::CHANGES => match command_word(text).1.trim() {
                 "" => board.open_changes(panel.as_ref()),
                 _ => {
@@ -3638,6 +3703,8 @@ fn aether_block(halo: theme::Halo, label: &str, width: u16) -> Block<'static> {
 
 /// Gives the key machine the models of the active provider while a `/model` line is on its way, for the hint row.
 fn sync_model_names(state: &mut State, panel: Option<&Panel>) {
+    // Who sees the images of the line, for the notice over it.
+    state.eyes = panel.and_then(Panel::eyes);
     if state.wants_model_names() {
         state.set_model_names(panel.map(Panel::model_choices).unwrap_or_default());
         state.set_effort_names(panel.map(Panel::effort_choices).unwrap_or_default());
@@ -4657,7 +4724,7 @@ fn input_rows(state: &State, area: Rect, attached: Option<bool>) -> u16 {
     let width = width.saturating_sub(mode_cells(state));
     if width == 0 { return 1; }
     let (rows, _, _) = wrapped_draft(state, width, Span::raw(PROMPT), Style::default());
-    (rows.len() + usize::from(state.quote.is_some())).min(usize::from(layout::INPUT_MAX_ROWS)) as u16
+    (rows.len() + usize::from(state.quote.is_some()) + usize::from(attachments::rows(state))).min(usize::from(layout::INPUT_MAX_ROWS)) as u16
 }
 
 /// The screen of `area` for what `state` shows: the layout the frame is drawn with and every click is tested against.
@@ -4995,6 +5062,18 @@ fn mode_cells(state: &State) -> u16 {
     match u16::try_from(mode(state).width()).unwrap_or(u16::MAX) { 0 => 0, width => width.saturating_add(1) }
 }
 
+/// Whether the rows over the draft are drawn: the quote of a question and the images that go with it. They belong to a
+/// message being written, so nothing else the input is used for shows them.
+fn over_the_draft(state: &State) -> bool {
+    wraps_draft(state) && state.secret.is_none() && state.modal.is_none() && state.search_view().is_none() && state.find_query().is_none()
+}
+
+/// Where `render_input` drew the images of the draft in `area`, the input's rows.
+fn attached_rows(state: &State, area: Rect) -> Option<Rect> {
+    let quote = u16::from(state.quote.is_some() && area.height > 1);
+    over_the_draft(state).then(|| attachments::split(state, Rect { y: area.y + quote, height: area.height - quote, ..area }).0)
+}
+
 /// Input row: the mode badge, then the key bar of the context (`bar`, terminal-manager S10) or the prompt. With nothing
 /// to type into (navigation with nothing typed, a modal, the help window) the key bar takes the whole row; while a line
 /// is typed, or a draft is parked, it takes the free cells at the right of the row's bottom line (`render_bar_right`).
@@ -5003,8 +5082,7 @@ fn mode_cells(state: &State) -> u16 {
 fn render_input(frame: &mut Frame, state: &State, area: Rect, bar: &'static [shortcuts::Hint], found: Option<(usize, usize)>, ghost: Option<String>, bg: ratatui::style::Color) {
     frame.render_widget(Block::new().style(Style::new().fg(theme::TEXT).bg(bg)), area);
     let mut area = area;
-    if let Some(quote) = state.quote.as_deref().filter(|_| wraps_draft(state) && area.height > 1
-        && state.secret.is_none() && state.modal.is_none() && state.search_view().is_none() && state.find_query().is_none()) {
+    if let Some(quote) = state.quote.as_deref().filter(|_| area.height > 1 && over_the_draft(state)) {
         let hint = if area.width >= 46 { "  Alt+G original · Ctrl+C quitar" } else if area.width >= 30 { "  Ctrl+C quitar" } else { "" };
         let preview = commands::clip(&quote.replace('\n', " "), usize::from(area.width).saturating_sub(5 + hint.len()));
         let line = Line::from(vec![
@@ -5015,6 +5093,11 @@ fn render_input(frame: &mut Frame, state: &State, area: Rect, bar: &'static [sho
         frame.render_widget(Paragraph::new(line), Rect::new(area.x, area.y, area.width, 1));
         area.y += 1;
         area.height -= 1;
+    }
+    if over_the_draft(state) {
+        let (images, rest) = attachments::split(state, area);
+        attachments::draw(frame, images, state);
+        area = rest;
     }
     let badge = mode(state);
     let badge_width = mode_cells(state).min(area.width);

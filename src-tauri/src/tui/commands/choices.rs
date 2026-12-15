@@ -137,6 +137,8 @@ pub(crate) struct Data {
     /// Whether AETHER's micro edits and plan mode are on (`None` without a chat).
     pub(crate) edits: Option<bool>,
     pub(crate) plan: Option<bool>,
+    /// Who can read images for a model that does not see them (`/vision`).
+    pub(crate) vision: Vec<crate::assistant::image_reader::Offer>,
     /// The agents of the radar: the word the agent commands take and what the row says of it.
     pub(crate) agents: Vec<(String, String)>,
     /// The agents hidden from the radar (`/unhide`).
@@ -167,7 +169,7 @@ pub(crate) struct Data {
 pub(crate) const SELECTORS: &[&str] = &[
     "theme", "key", "roots", "cuotas", "mcp", "budget", "autonomy", "edits", "interfaz", "planet", "watch", "worktrees", "project", "profile", "resume", "prompt", "folders", "new", "tail", "send", "stop",
     "open", "approve", "deny", "interrupt", "restart", "forget", "hide", "unhide", "alias", "diff", "merge", "resolve",
-    "discard", "deliver", "stop-integrator", "integrator-prompt",
+    "discard", "deliver", "stop-integrator", "integrator-prompt", "vision",
 ];
 
 /// Commands whose bare form already does something (`/plan` switches plan mode, `/live` opens or closes its view,
@@ -253,6 +255,7 @@ pub(crate) fn choices(line: &str, data: &Data) -> Option<Vec<Choice>> {
                 .collect()
         }
         ("edits", []) => on_off("edits", data.edits, "ediciones micro de AETHER"),
+        ("vision", []) => data.vision.iter().map(|offer| Choice::run(format!("vision {}", offer.word), offer.label.clone(), offer.about.clone()).current(offer.current).brand(offer.brand)).collect(),
         ("plan", []) => on_off("plan", data.plan, "modo plan: AETHER solo lee y propone"),
         ("cuotas", []) => vec![
             Choice::new("cuotas quitar", "quitar", "oculta una cuota de la pantalla", Then::Next),
