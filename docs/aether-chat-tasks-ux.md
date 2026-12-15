@@ -20,6 +20,17 @@ Para buscar en la web pública, indícalo por separado (por ejemplo, «Busca en 
 
 ---
 
+## Cambiar de carpeta en el mismo chat
+
+El chat recuerda el proyecto del que se habla y las preguntas que no nombran otro siguen en él. Para consultar otra carpeta autorizada (una raíz de `/roots` o un proyecto observado) no hace falta abrir una conversación nueva: basta con nombrarla.
+
+- **Nombre completo, dicho con naturalidad:** «revisa dentro de ayudantia de dsm» cambia el chat a `Ayudantias - DSM`. No importan los acentos, los signos, las palabras de enlace («de», «la»…) ni el singular o plural. Un nombre de una sola palabra debe ser esa palabra.
+- **Una palabra suelta del nombre:** «¿y en lo de dsm?» no cambia el chat por sí sola. Solo lo hace si esa palabra no está en el nombre de otra carpeta y Aether lee de verdad la carpeta en ese turno.
+- **Dos carpetas en el mismo mensaje:** «deja Aether, revisa la ayudantia de dsm» empieza en la que está escrita tal cual y pasa a la otra al leerla. Después de ese cambio, el turno ya no lee la primera.
+- **Worktrees enlazados:** su nombre describe una tarea, así que conservan reglas más estrictas: el nombre exacto, dos palabras seguidas de él o la misión.
+
+Si el mensaje no nombra ninguna otra carpeta, Aether no lee fuera del proyecto del chat y explica que basta con escribir el nombre. Esto no amplía permisos: solo se eligen carpetas que ya estaban autorizadas.
+
 ## Preguntas de seguimiento sobre la sesión seleccionada
 
 Cuando la sesión seleccionada tiene evidencia utilizable, las preguntas breves e independientes como «¿Por qué lo está haciendo así?», «¿Qué otras opciones había?», «¿Te parece una buena forma de resolverlo?», «¿En qué anda el agente?» o «¿Cuánto le falta para terminar?» pueden responderse sin rondas de herramientas. También se admiten formulaciones equivalentes en inglés. Aether envía al motor seleccionado un solo paquete breve y redactado; el respaldo del motor conserva su configuración habitual.

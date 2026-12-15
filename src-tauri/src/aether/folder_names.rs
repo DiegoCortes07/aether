@@ -1,0 +1,62 @@
+//! How the user's words name a recognized folder that is not spelled in them: «ayudantia de dsm» is `Ayudantias - DSM`.
+//! Only main folders are named this way. A linked worktree's name is a task phrase («arreglar-el-scroll»), so everyday
+//! words would point to it by chance: those keep their stricter rules (`resolve_code_target`).
+use super::investigation_intent::fold;
+use super::{label, settled, workspace};
+use std::path::{Path, PathBuf};
+
+/// Words that link a name and never identify it.
+pub(super) const LINKING: &[&str] = &["de", "del", "la", "las", "el", "los", "en", "y", "a", "un", "una", "por", "para", "con", "sin", "the", "of", "and", "to", "in", "for"];
+
+/// The shortest word that can point to a folder on its own.
+const MIN_WORD: usize = 3;
+
+/// The words of a folder's name.
+fn name_words(name: &str) -> Vec<String> {
+    fold(name).split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty() && !LINKING.contains(w)).map(str::to_owned).collect()
+}
+
+/// The words the user wrote. One written with a hyphen or underscore stays whole, as an identifier: `agent-radar-history`
+/// does not say `agent-radar`.
+fn said_words(user: &str) -> Vec<String> {
+    fold(user).split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_')).map(|w| w.trim_matches(['-', '_']))
+        .filter(|w| !w.is_empty() && !LINKING.contains(w)).map(str::to_owned).collect()
+}
+
+/// The same word in singular or plural.
+fn same(a: &str, b: &str) -> bool {
+    let plural = |one: &str, many: &str| one.chars().count() >= MIN_WORD && many.strip_prefix(one).is_some_and(|end| end == "s" || end == "es");
+    a == b || plural(a, b) || plural(b, a)
+}
+
+/// Not the top folder of a linked worktree. A plain folder inside one keeps a name of its own.
+fn is_main(folder: &Path) -> bool { workspace::worktree_project(folder).is_none_or(|tree| settled(&tree.path) != folder) }
+
+/// Every word of the folder's name said together and in order, whatever the accents, the punctuation, the linking words or
+/// singular and plural. A name of one word has to be that word: only its accents are forgiven.
+fn says_whole_name(said: &[String], folder: &Path) -> bool {
+    let name = label(folder);
+    let words = name_words(&name);
+    let matches = |run: &[String]| run.len() == words.len() && run.iter().zip(&words).all(|(a, b)| same(a, b));
+    if words.len() < 2 { return said.contains(&fold(&name)); }
+    said.windows(words.len()).any(matches) || said.iter().any(|one| matches(&name_words(one)))
+}
+
+/// The recognized main folders whose whole name the user said.
+pub(super) fn named_whole<'a>(user: &str, recognized: &'a [PathBuf]) -> Vec<&'a PathBuf> {
+    let said = said_words(user);
+    recognized.iter().filter(|p| says_whole_name(&said, p) && is_main(p)).collect()
+}
+
+/// The recognized main folders other than `held` that the user pointed to with one word of their name that no other main
+/// folder's name has. Too little to choose a destination by itself: a read of that folder has to agree.
+pub(super) fn hinted(user: &str, recognized: &[PathBuf], held: &Path) -> Vec<PathBuf> {
+    let said = said_words(user);
+    let names: Vec<(&PathBuf, Vec<String>)> = recognized.iter().filter(|p| is_main(p)).map(|p| (p, name_words(&label(p)))).collect();
+    let held_words = name_words(&label(held));
+    names.iter().filter(|(folder, name)| *folder != held && name.iter().any(|w| {
+        w.chars().count() >= MIN_WORD && w.chars().any(char::is_alphabetic) && said.iter().any(|s| same(s, w))
+            && !held_words.iter().any(|h| same(h, w))
+            && !names.iter().any(|(other, theirs)| other != folder && theirs.iter().any(|t| same(t, w)))
+    })).map(|(folder, _)| (*folder).clone()).collect()
+}

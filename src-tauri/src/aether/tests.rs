@@ -18,6 +18,7 @@ mod direct_investigation;
 mod grounded_followup;
 mod web_research_tests;
 mod web_research_intent_tests;
+mod topic_change_tests;
 mod envelope_salvage_tests;
 use crate::agent_digest::extract::{Confidence, Record, Source};
 use crate::assistant::actions::Terminals;
@@ -6977,7 +6978,7 @@ fn resolve_code_target_matches_natural_language_worktree_slug_and_allows_fleet_o
     let prior = thread::Destination { worktree: rail.clone(), label: "riel-izquierdo-cristalino".into(), actor: None };
     let fleet = resolve_code_target("resumeme, que hicieron todos los agentes?", &recognized, &[], &[], None, Some(&prior));
     assert!(matches!(fleet, CodeTarget::Ambiguous { reason: "fleet_overview", .. }), "{fleet:?}");
-    let turn = TurnTarget { target: fleet, recognized: recognized.clone(), roots: vec![] };
+    let turn = TurnTarget { target: fleet, recognized: recognized.clone(), roots: vec![], also_named: vec![] };
     let call = Call { tool: "read_file".into(), args: serde_json::json!({"folder": visual.to_string_lossy(), "path": "docs/aether-live-visual-proposals.md"}) };
     assert!(turn.refusal(&call).is_none(), "fleet overview must allow reading any recognized worktree");
 }
@@ -7538,7 +7539,7 @@ fn u6_ambiguous_target_keeps_only_aligned_historical_linkage_under_budget() {
     // Exercise the actual tool with the ambiguous target at a budget that fits some but not all rows.
     *r.aether.code_target.lock().unwrap() = Some(TurnTarget {
         target: CodeTarget::Ambiguous { candidates: vec![r.folder.clone(), w.0.clone()], reason: "test" },
-        recognized: vec![r.folder.clone(), w.0.clone()], roots: vec![],
+        recognized: vec![r.folder.clone(), w.0.clone()], roots: vec![], also_named: vec![],
     });
     let budget = 850;
     let compact = verification_text(&r, json!({}), budget);
