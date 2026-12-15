@@ -131,6 +131,7 @@ fn build(root: &Path) -> Built {
         roots: Roots { claude: crate::tailer::claude_projects_dir(), agy: crate::agy_watcher::default_roots(), codex: vec![dir("codex")?], pi: crate::pi_watcher::default_roots() },
         capture_text: true,
         usage_pollers: false,
+        opencode: false,
     })?;
     let memory = Arc::new(Memory::open_in_memory()?);
     memory.set_settings(&AutonomySettings::default(), 1).map_err(|e| e.to_string())?;

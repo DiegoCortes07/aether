@@ -21,6 +21,9 @@ pub(crate) struct Inputs {
     pub addr: String,
     pub roots: Roots,
     pub offline: bool,
+    /// Start the OpenCode CLI activity watcher even when `offline` keeps usage pollers off (the headless observer runs
+    /// usage pollers separately through `start_usage`, gated by its own `usage_pollers` flag).
+    pub opencode: bool,
     pub sink: collector::Sink,
     pub usage: UsageSink,
     pub capture_text: Arc<AtomicBool>,
@@ -59,7 +62,7 @@ pub(crate) fn start_with_feed(
     input: Inputs, callbacks: Callbacks, feed_sources: Option<agent_feed::worker::NativeSources>,
     replay_agy_recent: bool,
 ) -> Result<Capture, String> {
-    let Inputs { addr, roots, offline, sink, usage, capture_text, origin, memory, ticker,
+    let Inputs { addr, roots, offline, opencode: watch_opencode, sink, usage, capture_text, origin, memory, ticker,
         #[cfg(test)] on_start,
     } = input;
     let (sink, agents) = track_pi_agents(sink);
@@ -78,7 +81,7 @@ pub(crate) fn start_with_feed(
     let codex = codex_watcher::CodexWatcher::new(sink.clone(), capture_text.clone(), roots.codex);
     let mut native = NativeWorkers { agy, opencode, codex, feed: None, handles: Vec::new(), oauth: None, codex_usage: None, ticker };
     native.handles.push(native.agy.spawn());
-    if !offline {
+    if !offline || watch_opencode {
         native.handles.push(native.opencode.spawn());
     }
     native.handles.push(native.codex.spawn());

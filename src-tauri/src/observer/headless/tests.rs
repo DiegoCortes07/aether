@@ -30,8 +30,9 @@ pub(crate) fn config(base: &std::path::Path, capture_text: bool) -> Config {
         addr: "127.0.0.1:0".into(),
         roots: Roots { claude: dir("claude"), agy: vec![dir("agy")], codex: vec![dir("codex")], pi: vec![dir("pi")] },
         capture_text,
-        // Never the real credentialed/network pollers in tests.
+        // Never the real credentialed/network pollers or OpenCode CLI in tests.
         usage_pollers: false,
+        opencode: false,
     }
 }
 
@@ -199,16 +200,19 @@ fn composition_has_no_verification_notifier_backend_or_credentialed_pollers() {
 #[test]
 fn the_standard_config_runs_the_usage_pollers() {
     assert!(Config::standard().usage_pollers);
+    assert!(Config::standard().opencode, "standard headless observer must observe OpenCode");
 }
 
-/// The pollers are started apart from the capture (which stays `offline`, so no OpenCode CLI) and gated
-/// only by `usage_pollers`.
+/// The usage pollers stay gated only by `usage_pollers` (capture stays `offline: true`), while OpenCode
+/// live watching and digest feeding are gated by `config.opencode` (on in `Config::standard()`, off in tests).
 #[test]
 fn start_gates_the_usage_pollers_by_the_config_flag_only() {
     let source = include_str!("../headless.rs");
     assert_eq!(source.matches("capture::start_usage(").count(), 1);
     assert!(source.contains("capture::start_usage(!config.usage_pollers,"));
-    assert!(source.contains("offline: true"), "capture keeps leaving out the OpenCode CLI watcher");
+    assert!(source.contains("offline: true"), "capture keeps usage pollers gated by config.usage_pollers");
+    assert!(source.contains("opencode: config.opencode"), "OpenCode watcher is gated by config.opencode");
+    assert!(source.contains("feed_sources_with_opencode(&config.roots, config.opencode)"), "OpenCode digest feed is gated by config.opencode");
 }
 
 /// An OAuth poll outcome folds into the status the `Usage` reply carries, through `with_oauth`.

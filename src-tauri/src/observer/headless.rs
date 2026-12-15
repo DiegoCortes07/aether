@@ -5,22 +5,26 @@
 //! `Memory::observe`. There is no UI emit, notifier, away log, monitor, verification
 //! scheduler or Jarvis/AETHER/Backend (decision D6).
 //!
-//! Workers: collector, Claude transcript tailer, Pi watcher, AGY and Codex watchers, and the
-//! digest feed (when Memory opened). The feed gets `feed_sources` built from the configured roots,
-//! with OpenCode stubbed, so it reads only those local roots and never starts a provider CLI.
-//! `capture::Inputs::offline = true` leaves out the OpenCode watcher (CLI poller). The AGY, Codex
-//! and Claude OAuth usage pollers (credentials/network) are started apart, through
-//! `capture::start_usage` (AGY only while `agy_usage::ENABLED`, off by default), when `Config::usage_pollers` holds: the observer is what the TUI mirrors,
-//! so it reads the quotas (S21; `Config::standard` turns them on, tests leave them off). An OAuth
-//! outcome folds into the Claude status the `Usage` reply carries. `opencode_usage` is disabled by its
-//! own constant and the DeepSeek reader lives in `Backend`. No monitor ticker is started.
-//! The Antigravity status line reader (`agy_statusline`) starts with those pollers; it only looks at a local file.
+//! Workers: collector, Claude transcript tailer, Pi watcher, AGY and Codex watchers, the
+//! OpenCode watcher and digest feed (when Memory opened). `Config::opencode` enables the live
+//! OpenCode CLI watcher (`capture::Inputs::opencode`) and wires `OpenCodeSource` into the digest
+//! feed (`feed_sources_with_opencode`); `Config::standard` turns it on while tests leave it off so
+//! tests never spawn a provider CLI. `capture::Inputs::offline = true` keeps the usage pollers off
+//! inside `capture::start_with_feed`, so the AGY, Codex and Claude OAuth usage pollers
+//! (credentials/network) are started apart, through `capture::start_usage` (AGY only while
+//! `agy_usage::ENABLED`, off by default), when `Config::usage_pollers` holds: the observer is what
+//! the TUI mirrors, so it reads the quotas (S21; `Config::standard` turns them on, tests leave them
+//! off). An OAuth outcome folds into the Claude status the `Usage` reply carries. `opencode_usage`
+//! is disabled by its own constant and the DeepSeek reader lives in `Backend`. No monitor ticker is
+//! started. The Antigravity status line reader (`agy_statusline`) starts with those pollers; it
+//! only looks at a local file.
 use super::api::{AwaySource, HostFacts, HostStatus};
 use crate::away::AwayLog;
 use crate::monitor::Monitor;
 use super::capture::{self, Callbacks, Capture, Inputs, Roots};
-use crate::agent_feed::{pi::PiSource, worker::NativeSources};
+use crate::agent_feed::{opencode::OpenCodeSource, pi::PiSource, worker::NativeSources};
 use crate::native_transcript::{NativeSource, NativeTranscriptStore};
+use crate::opencode_transcript::OpenCodeTranscriptStore;
 use crate::pi_transcript::TranscriptStore;
 use super::data_root::DataRoot;
 use crate::claude_origin::{ClaudeOrigin, GentleSessions, DEFAULT_HOLD_MS};
@@ -41,10 +45,13 @@ pub(crate) struct Config {
     /// Start the AGY, Codex and Claude OAuth usage pollers (they read provider credentials and call the network),
     /// and the reader of the Antigravity status line reading (a local file).
     pub usage_pollers: bool,
+    /// Observe active OpenCode sessions through `OpenCodeWatcher` and feed retained OpenCode transcripts into
+    /// `agent_digest` through `OpenCodeSource`. On in `Config::standard`, off in isolated tests.
+    pub opencode: bool,
 }
 
 impl Config {
-    /// The real collector address and source roots, with text capture and the usage pollers on.
+    /// The real collector address and source roots, with text capture, OpenCode observation and the usage pollers on.
     pub fn standard() -> Self {
         Self {
             addr: collector::DEFAULT_ADDR.into(),
@@ -54,6 +61,7 @@ impl Config {
             },
             capture_text: true,
             usage_pollers: true,
+            opencode: true,
         }
     }
 }
@@ -94,16 +102,28 @@ pub(crate) fn oauth_sink(slot: Arc<Mutex<Option<ClaudeUsageStatus>>>) -> Arc<dyn
     })
 }
 
-/// Feed sources over the configured roots only. `NativeSources::with_stores` stubs OpenCode with a
-/// fixed error, so the feed never starts a provider CLI.
+/// Feed sources over the configured roots only, with OpenCode stubbed so isolated callers never start a provider CLI.
+#[cfg(test)]
 pub(crate) fn feed_sources(roots: &Roots) -> NativeSources {
+    feed_sources_with_opencode(roots, false)
+}
+
+/// Feed sources over the configured roots; when `opencode` is true, also wires the real fixed-GET OpenCode retained store.
+pub(crate) fn feed_sources_with_opencode(roots: &Roots, opencode: bool) -> NativeSources {
     let mut native = vec![(NativeSource::Claude, roots.claude.clone())];
     native.extend(roots.codex.iter().map(|p| (NativeSource::Codex, p.clone())));
     native.extend(roots.agy.iter().map(|p| (NativeSource::Agy, p.clone())));
-    NativeSources::with_stores(
-        Arc::new(NativeTranscriptStore::new(native).feed_scoped()),
-        PiSource::new(Arc::new(TranscriptStore::new(roots.pi.clone()).feed_scoped())),
-    )
+    let native_store = Arc::new(NativeTranscriptStore::new(native).feed_scoped());
+    let pi = PiSource::new(Arc::new(TranscriptStore::new(roots.pi.clone()).feed_scoped()));
+    if opencode {
+        NativeSources::with_all_stores(
+            native_store,
+            pi,
+            OpenCodeSource::new(Arc::new(OpenCodeTranscriptStore::default())),
+        )
+    } else {
+        NativeSources::with_stores(native_store, pi)
+    }
 }
 
 impl Headless {
@@ -128,14 +148,14 @@ impl Headless {
             if let Some(memory) = &persisted { memory.observe(&event); }
         }));
         let origin = ClaudeOrigin::new(Arc::new(move |cwd: &str| gentle.is_live(cwd, collector::now_ms())), DEFAULT_HOLD_MS);
-        let feed = feed_sources(&config.roots);
+        let feed = feed_sources_with_opencode(&config.roots, config.opencode);
         let agy_sources = agy_sources(root, &config.roots);
         let quotas = away.clone();
         let usage_sink = super::usage_sink(usage.clone(), Arc::new(move |u| quotas.on_usage(&u, collector::now_ms())));
         let oauth = oauth_sink(claude_status.clone());
         let capture = capture::start_with_feed(
             Inputs {
-                addr: config.addr, roots: config.roots, offline: true, sink,
+                addr: config.addr, roots: config.roots, offline: true, opencode: config.opencode, sink,
                 usage: usage_sink.clone(),
                 capture_text: capture_text.clone(), origin, memory: memory.clone(), ticker: None,
                 #[cfg(test)] on_start: Arc::new(|| {}),
