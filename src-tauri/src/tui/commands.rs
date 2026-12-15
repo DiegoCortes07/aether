@@ -127,7 +127,7 @@ pub(crate) const COMMANDS: [Command; 76] = [
     Command { name: "edits", usage: "/edits on|off", about: "activa o apaga las ediciones micro de AETHER (apagado por defecto)", takes_args: true },
     Command { name: "autonomy", usage: "/autonomy [preset|set|stop] [--project <ruta>]", about: "estado y control de la autonomía; stop la apaga al instante", takes_args: true },
     Command { name: "budget", usage: "/budget [set|clear] <ámbito> [valor]", about: "consumo hoy y semana; set/clear fijan topes (global, project, mission)", takes_args: true },
-    Command { name: "computer", usage: "/computer [window <pick|HWND> [images] [actions] [click]|allow <code>|status|off]", about: "Windows 11: authorize one window for 180 s; stop with Ctrl+Alt+Shift+Backspace", takes_args: true },
+    Command { name: "computer", usage: "/computer [window|allow|status|off]", about: "Windows 11: authorize one window; Ctrl+Alt+Shift+Backspace stops", takes_args: true },
     Command { name: "mcp", usage: "/mcp [enable|disable|restart <nombre>]", about: "servidores MCP: estado y herramientas; enable, disable o restart un servidor", takes_args: true },
     Command { name: "pipelines", usage: "/pipelines", about: "pipelines de misiones: grafo y estado de cada paso (solo lectura)", takes_args: false },
     Command { name: "planet", usage: "/planet [corazón|nombre]", about: "enciende o apaga el corazón o el nombre del planeta (se guarda)", takes_args: true },
