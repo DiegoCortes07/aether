@@ -159,6 +159,10 @@ pub(crate) trait NativeRunner: Send + Sync {
     /// Runs the model with its tools served over the bridge described by `req.mcp_config`. Returns promptly after `cancel` is set.
     fn run_native(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError>;
 
+    /// The host's own record that it served `tools/list` on this turn. A CLI that would answer without its tools keeps it to
+    /// check before it sends the question; the host checks it again after the answer.
+    fn watch_listing(&self, _listed: &Arc<AtomicBool>) {}
+
     fn accepts_history(&self, _effort: Option<&str>) -> bool { false }
 
     fn run_with_history(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync), _history: &[HistoryTurn]) -> Result<NativeAnswer, AssistantError> {
@@ -311,7 +315,7 @@ struct TurnTools {
     /// How many tool calls the model made: a turn that failed before the first one has done nothing to repeat.
     calls: AtomicUsize,
     /// Whether the host ever received `tools/list`: every MCP client lists at startup, so one that did not never reached the bridge.
-    listed: AtomicBool,
+    listed: Arc<AtomicBool>,
     /// What the turn already did, so the model is not allowed to repeat it (the envelope loop's own bookkeeping).
     guards: Mutex<Guardrails>,
     /// How many tool calls the engine lets this turn make, only when the host knows it in the unit it counts (`calls_budget`).
@@ -643,7 +647,7 @@ impl Aether {
             cancel: cancel.clone(),
             asked: Mutex::new(None),
             calls: AtomicUsize::new(0),
-            listed: AtomicBool::new(false),
+            listed: Arc::new(AtomicBool::new(false)),
             guards: Mutex::new(Guardrails { plan: initial_plan, ..Default::default() }),
             call_budget: calls_budget(input.engine),
             pre_tool_text: Mutex::new(String::new()),
@@ -693,6 +697,7 @@ impl Aether {
                 }
             }
         };
+        runner.watch_listing(&host.listed);
         let started = Instant::now();
         let result = std::thread::scope(|scope| {
             scope.spawn(|| {

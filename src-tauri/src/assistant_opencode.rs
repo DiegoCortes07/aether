@@ -59,6 +59,11 @@ impl OpenCodeProvider {
         Self { program: find_opencode().unwrap_or_else(|| PathBuf::from(crate::platform_paths::exe("opencode"))), prefix: vec![], workspace: workspace(), model: String::new(), session: None }
     }
 
+    /// Native MCP runner over isolated `opencode acp`, reusing this provider's binary, workspace and model.
+    pub(crate) fn native_runner(&self) -> crate::assistant_opencode_native::OpenCodeNativeRunner {
+        crate::assistant_opencode_native::OpenCodeNativeRunner::new(self.program.clone(), self.prefix.clone(), self.workspace.clone(), self.model.clone())
+    }
+
     #[cfg(test)]
     fn with(program: &str, prefix: &[&Path], workspace: &Path, model: &str) -> Self {
         Self { program: program.into(), prefix: prefix.iter().map(|p| p.as_os_str().to_owned()).collect(), workspace: workspace.to_path_buf(), model: model.into(), session: None }

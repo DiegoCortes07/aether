@@ -14,6 +14,7 @@ pub(crate) mod assistant_codex_native;
 pub mod assistant_codex;
 pub mod assistant_deepseek;
 pub mod assistant_opencode;
+pub(crate) mod assistant_opencode_native;
 pub mod assistant_anthropic_api;
 pub mod assistant_openai_api;
 pub mod assistant_compat;

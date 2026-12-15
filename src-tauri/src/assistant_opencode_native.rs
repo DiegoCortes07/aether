@@ -1,0 +1,463 @@
+//! OpenCode with native tool calls over the MCP bridge, as an ACP agent (`opencode acp`).
+//!
+//! Verified on OpenCode 2.5.1 (`docs/perf/opencode-native-spike.md`):
+//! - A private config folder per turn (`OPENCODE_CONFIG_DIR`) takes the place of the user's global one: their MCP servers,
+//!   plugins, skills, agents and `AGENTS.md` do not load, and nothing of theirs is written. `OPENCODE_CONFIG_PROJECT_DISABLE`
+//!   leaves the working folder's config out, and no other `OPENCODE_*` variable is inherited (they can carry config).
+//! - Its rules deny every tool but `aether_*` and every MCP server but `aether`, globally and on the turn's own agent.
+//! - The relay goes as the session's MCP server (`mcpServers`), so the turn's token is never written to disk. OpenCode waits
+//!   for that server before it opens the session, but opens it all the same when the server fails, and the model would then
+//!   answer without tools. The prompt is held until the host has served `tools/list`.
+//! - OpenCode answers with another model when it does not know the configured one: mode and model are set on the session and
+//!   must come back confirmed.
+//!
+//! What OpenCode reports is read by `Turn`, a pure state machine; any tool that is not AETHER's, a permission question or
+//! any other request of the agent ends the turn (fail-closed). Every call still goes through `Aether::dispatch_call`.
+use crate::aether::mcp_rpc::SERVER_NAME;
+use crate::aether::native_turn::{is_presentation_tool, merge_presentation_answer, NativeAnswer, NativeRequest, NativeRunner, NativeSession, BRIDGE_STATUS};
+use crate::assistant::{overflow, usage::Usage, valid_model, AssistantError};
+use crate::assistant_codex_native::CALLS_PER_TURN;
+use crate::assistant_opencode::NO_MODEL;
+use crate::opencode_process::{Failure, PersistentChild};
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+pub(crate) const AGENT_NAME: &str = "radar-native";
+/// How often the run looks at the cancel flag and the clock while OpenCode works.
+const POLL: Duration = Duration::from_millis(25);
+/// How long an open session may take to show that the host served `tools/list` (normally it already did).
+const LISTING_GRACE: Duration = Duration::from_secs(5);
+/// How long a turn that keeps no conversation waits for OpenCode to delete its session.
+const FORGET_WITHIN: Duration = Duration::from_millis(500);
+/// The per-turn config folders, inside Radar's own folder for OpenCode.
+const CONFIG_PREFIX: &str = "aether-native-";
+/// No run lasts this long: an older config folder is the leftover of a killed app.
+const STALE_CONFIG: Duration = Duration::from_secs(10 * 60);
+/// The direct-API keys no inference CLI inherits (the envelope provider removes the same ones).
+const SCRUBBED_ENV: [&str; 2] = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"];
+/// The only `OPENCODE_*` variable the CLI inherits: the user's own sign-in, when they keep it there.
+const KEPT_ENV: &str = "OPENCODE_API_KEY";
+
+fn provider(message: impl Into<String>) -> AssistantError { AssistantError::new("provider", message) }
+
+/// One word of what OpenCode named, as the trace may keep it.
+fn tag(raw: &str) -> String { raw.chars().filter(|c| c.is_ascii_alphanumeric() || "_-./:".contains(*c)).take(40).collect() }
+
+fn tool_use(name: &str, kind: &str) -> AssistantError {
+    AssistantError::tool_use("OpenCode intentó usar una herramienta que no es de AETHER; se detuvo el turno", &tag(name), kind)
+}
+
+/// AETHER's name of a tool OpenCode lists as `aether_<tool>`; `None` for every other tool.
+fn own_tool(name: &str) -> Option<&str> {
+    let tool = name.strip_prefix(SERVER_NAME)?.strip_prefix('_')?;
+    let clean = tool.len() <= 64 && tool.starts_with(|c: char| c.is_ascii_lowercase())
+        && tool.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    clean.then_some(tool)
+}
+
+/// The turn's whole OpenCode configuration: one agent whose only tools are AETHER's.
+fn config(model: &str, system: &str) -> Value {
+    let rules = json!([
+        {"action": "*", "resource": "*", "effect": "deny"},
+        {"action": format!("{SERVER_NAME}_*"), "resource": "*", "effect": "allow"},
+    ]);
+    json!({
+        "$schema": "https://opencode.ai/config.json",
+        "update": "disable",
+        "share": "disabled",
+        "automations": false,
+        "snapshots": false,
+        "compaction": {"auto": true},
+        // AETHER already bounds each result; a second cut would also copy it to OpenCode's own folder.
+        "tool_output": {"max_lines": 1_000_000, "max_bytes": 4 * 1024 * 1024},
+        "model": model,
+        "default_agent": AGENT_NAME,
+        "permissions": rules,
+        "policies": [
+            {"action": "mcp.use", "resource": "*", "effect": "deny"},
+            {"action": "mcp.use", "resource": SERVER_NAME, "effect": "allow"},
+            {"action": "skill.use", "resource": "*", "effect": "deny"},
+        ],
+        "agents": {
+            AGENT_NAME: {"mode": "primary", "description": "AETHER's assistant", "system": system, "permissions": rules},
+            // Without this, each new session sends the question to a second model call that only writes a title.
+            "title": {"disabled": true},
+        },
+    })
+}
+
+/// The turn's MCP config as ACP's `mcpServers`: exactly the `aether` relay, anything else is refused.
+fn session_servers(mcp_config: &Value) -> Result<Value, AssistantError> {
+    let relay = || {
+        let servers = mcp_config["mcpServers"].as_object().filter(|servers| servers.len() == 1)?;
+        let aether = servers.get(SERVER_NAME)?;
+        let command = aether["command"].as_str().filter(|c| !c.is_empty())?;
+        let args = aether["args"].as_array().filter(|args| args.iter().all(Value::is_string))?;
+        Some(json!([{"name": SERVER_NAME, "command": command, "args": args, "env": []}]))
+    };
+    relay().ok_or_else(|| provider("La configuración MCP del turno de OpenCode debe contener solo el servidor aether"))
+}
+
+/// A private folder with the turn's `opencode.json`, removed when dropped.
+struct ConfigDir(PathBuf);
+
+impl ConfigDir {
+    fn create(workspace: &Path, config: &Value) -> std::io::Result<Self> {
+        std::fs::create_dir_all(workspace)?;
+        sweep_stale(workspace, STALE_CONFIG);
+        let dir = workspace.join(format!("{CONFIG_PREFIX}{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir)?;
+        let guard = Self(dir);
+        #[cfg(unix)]
+        std::fs::set_permissions(&guard.0, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+        std::fs::write(guard.0.join("opencode.json"), serde_json::to_vec(config)?)?;
+        Ok(guard)
+    }
+}
+
+impl Drop for ConfigDir {
+    fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+}
+
+fn sweep_stale(workspace: &Path, older_than: Duration) {
+    let Ok(entries) = std::fs::read_dir(workspace) else { return };
+    for entry in entries.flatten() {
+        if !entry.file_name().to_string_lossy().starts_with(CONFIG_PREFIX) { continue; }
+        let old = entry.metadata().ok().filter(|m| m.is_dir())
+            .and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_some_and(|age| age > older_than);
+        if old { let _ = std::fs::remove_dir_all(entry.path()); }
+    }
+}
+
+/// OpenCode's failure in fixed words: its own text can carry private data and is never relayed.
+fn failure(kind: &str, status: Option<u64>, message: &str) -> AssistantError {
+    if overflow::is_message(message) { return overflow::error(); }
+    provider(match (kind, status) {
+        ("provider.auth" | "provider.go-access", _) | (_, Some(401 | 403)) =>
+            "OpenCode no tiene acceso al proveedor de ese modelo: inicia sesión con `opencode auth login` o elige otro con /model",
+        ("provider.quota", _) | (_, Some(402 | 429)) => "OpenCode informó un límite de uso",
+        (kind, _) if kind.ends_with("-limit") => "OpenCode informó un límite de uso",
+        ("provider.transport", _) => "OpenCode perdió la conexión con el proveedor del modelo",
+        _ => "OpenCode informó un error",
+    })
+}
+
+/// The tokens of one prompt. OpenCode counts the cached part and the reasoning apart, and leaves out what is zero or was not
+/// reported, so an absent cache figure stays unknown.
+fn parse_usage(value: &Value) -> Option<Usage> {
+    let count = |key: &str| value[key].as_u64();
+    let (fresh, read, write) = (count("inputTokens"), count("cachedReadTokens"), count("cachedWriteTokens"));
+    let usage = Usage {
+        input: fresh.map(|n| n + read.unwrap_or(0) + write.unwrap_or(0)),
+        output: count("outputTokens").map(|n| n + count("thoughtTokens").unwrap_or(0)),
+        cache_read: read,
+        cache_write: write,
+        cache_miss: fresh.filter(|_| read.is_some()).map(|n| n + write.unwrap_or(0)),
+        ..Usage::default()
+    };
+    usage.reports_tokens().then_some(usage)
+}
+
+/// What OpenCode reports while it answers one prompt. Pure: no process, no clock.
+struct Turn<'a> {
+    session: &'a str,
+    max_calls: usize,
+    calls: usize,
+    /// The calls it announced, by id: an update of any other one is refused.
+    known: HashSet<String>,
+    message: Option<String>,
+    /// The text written since the last tool call, and the tools called after it.
+    text: String,
+    tools: Vec<String>,
+    /// An answer written beside tools that only present it (`offer_options`…): what follows may just point at them.
+    preserved: String,
+    compaction_failed: bool,
+}
+
+impl<'a> Turn<'a> {
+    fn new(session: &'a str, max_calls: usize) -> Self {
+        Self { session, max_calls, calls: 0, known: HashSet::new(), message: None, text: String::new(), tools: Vec::new(), preserved: String::new(), compaction_failed: false }
+    }
+
+    /// One `session/update`: the text to show now, if it brought any. `left` is the time the turn still has.
+    fn update(&mut self, params: &Value, left: Duration) -> Result<Option<String>, AssistantError> {
+        let update = &params["update"];
+        match update["sessionUpdate"].as_str() {
+            Some("tool_call") => self.tool_call(update).map(|()| None),
+            Some("tool_call_update") if update["toolCallId"].as_str().is_some_and(|id| self.known.contains(id)) => Ok(None),
+            Some("tool_call_update") => Err(tool_use("", "update")),
+            Some("agent_message_chunk") if params["sessionId"].as_str() == Some(self.session) && update["content"]["type"] == "text" =>
+                Ok(update["content"]["text"].as_str().filter(|text| !text.is_empty()).map(|text| self.say(update["messageId"].as_str(), text))),
+            Some("session_info_update") => self.notice(&update["_meta"], left).map(|()| None),
+            _ => Ok(None),
+        }
+    }
+
+    fn tool_call(&mut self, call: &Value) -> Result<(), AssistantError> {
+        let name = call["name"].as_str().unwrap_or("");
+        let (Some(tool), Some(id)) = (own_tool(name), call["toolCallId"].as_str().filter(|id| !id.is_empty())) else { return Err(tool_use(name, "call")) };
+        self.known.insert(id.to_owned());
+        self.tools.push(tool.to_owned());
+        self.calls += 1;
+        if self.calls > self.max_calls { return Err(AssistantError::new("max_turns", "OpenCode superó el límite de llamadas de herramientas del turno")); }
+        Ok(())
+    }
+
+    fn say(&mut self, message: Option<&str>, text: &str) -> String {
+        if !self.tools.is_empty() { self.close_step(); }
+        let another = !self.text.is_empty() && message != self.message.as_deref();
+        let piece = if another { format!("\n\n{text}") } else { text.to_owned() };
+        self.message = message.map(str::to_owned);
+        self.text.push_str(&piece);
+        piece
+    }
+
+    /// The text before a call is a note on the way to the answer, unless the calls only presented it.
+    fn close_step(&mut self) {
+        let text = std::mem::take(&mut self.text);
+        if !self.tools.iter().all(|tool| is_presentation_tool(tool)) { self.preserved.clear(); }
+        else if !text.trim().is_empty() { self.preserved = text; }
+        self.tools.clear();
+    }
+
+    /// OpenCode retries and compacts by itself. Waiting is useless when the next attempt falls after the end of the turn.
+    fn notice(&mut self, meta: &Value, left: Duration) -> Result<(), AssistantError> {
+        if let Some(status) = meta["opencode/compaction"]["status"].as_str() { self.compaction_failed = status == "failed"; }
+        let retry = &meta["opencode/retry"];
+        let next = retry["nextRetryAt"].as_str().and_then(crate::timeutil::parse_iso_ms);
+        if next.is_none_or(|at| at <= crate::collector::now_ms().saturating_add(left.as_millis() as u64)) { return Ok(()); }
+        let error = &retry["error"];
+        Err(failure(error["type"].as_str().unwrap_or(""), error["status"].as_u64(), error["message"].as_str().unwrap_or("")))
+    }
+
+    /// The answer to `session/prompt`: only a finished turn with some text is one.
+    fn finish(mut self, response: &Value, model: &str) -> Result<NativeAnswer, AssistantError> {
+        if let Some(error) = response.get("error") { return Err(self.failed(error)); }
+        if !self.tools.is_empty() { self.close_step(); }
+        let result = &response["result"];
+        let text = merge_presentation_answer(&self.preserved, &self.text);
+        let (code, why) = match result["stopReason"].as_str() {
+            Some("end_turn") if !text.is_empty() => return Ok(NativeAnswer { text, model: model.to_owned(), usage: parse_usage(&result["usage"]) }),
+            Some("end_turn") => ("invalid_response", "OpenCode terminó sin dar una respuesta"),
+            Some("cancelled") => ("cancelled", "Cancelado"),
+            Some("max_turn_requests") => ("max_turns", "OpenCode llegó al límite de pasos de la consulta"),
+            Some("max_tokens") => ("truncated", "OpenCode cortó la respuesta por el límite de tokens"),
+            Some("refusal") => ("provider", "OpenCode rechazó responder la consulta"),
+            _ => ("invalid_response", "OpenCode terminó el turno sin un motivo de cierre válido"),
+        };
+        Err(AssistantError::new(code, why))
+    }
+
+    fn failed(&self, error: &Value) -> AssistantError {
+        let kind = error["data"]["errorName"].as_str().unwrap_or("");
+        // OpenCode compacts a rejected window itself; when that fails, what comes out is the provider's plain rejection.
+        if self.compaction_failed && kind == "provider.invalid-request" { return overflow::error(); }
+        let message = error["message"].as_str().unwrap_or("");
+        let kind = if error["code"].as_i64() == Some(-32000) { "provider.auth" } else { kind };
+        failure(kind, error["data"]["status"].as_u64(), message.strip_prefix("Internal error: ").unwrap_or(message))
+    }
+}
+
+/// The JSON-RPC conversation with one `opencode acp` process, which ends with it.
+struct Acp<'a> {
+    child: PersistentChild,
+    next_id: u64,
+    cancel: &'a AtomicBool,
+    deadline: Instant,
+}
+
+type OnUpdate<'f> = &'f mut dyn FnMut(&Value) -> Result<(), AssistantError>;
+
+impl<'a> Acp<'a> {
+    fn spawn(command: Command, cancel: &'a AtomicBool, deadline: Instant) -> Result<Self, AssistantError> {
+        let child = PersistentChild::spawn(command).map_err(|failure| match failure {
+            Failure::Unsupported => AssistantError::new("unsupported", "El asistente necesita compatibilidad con objetos de trabajo de Windows, que no está disponible aquí"),
+            _ => provider("No se pudo iniciar OpenCode"),
+        })?;
+        Ok(Self { child, next_id: 0, cancel, deadline })
+    }
+
+    fn send(&mut self, method: &str, params: Value) -> Result<u64, AssistantError> {
+        self.next_id += 1;
+        let line = json!({"jsonrpc": "2.0", "id": self.next_id, "method": method, "params": params}).to_string();
+        self.child.write_line(line.as_bytes()).map_err(|_| provider("OpenCode terminó sin completar el turno"))?;
+        Ok(self.next_id)
+    }
+
+    /// At most one line: an answer is returned, an update goes to `on_update`.
+    fn next(&mut self, on_update: OnUpdate<'_>) -> Result<Option<Value>, AssistantError> {
+        if self.cancel.load(Ordering::SeqCst) { return Err(AssistantError::new("cancelled", "Cancelado")); }
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() { return Err(AssistantError::new("timeout", "OpenCode no terminó a tiempo")); }
+        let line = match self.child.recv_line(left.min(POLL)) {
+            Ok(line) => line,
+            Err(RecvTimeoutError::Timeout) => return Ok(None),
+            Err(RecvTimeoutError::Disconnected) => return Err(provider("OpenCode terminó sin completar el turno")),
+        };
+        let Ok(message) = serde_json::from_slice::<Value>(&line) else { return Ok(None) };
+        match message["method"].as_str() {
+            None => Ok(Some(message)),
+            // The turn's rules never ask, and AETHER offers OpenCode no file, terminal or form: any request is out of them.
+            Some(method) if !message["id"].is_null() => Err(tool_use(message["params"]["toolCall"]["name"].as_str().unwrap_or(method), "request")),
+            Some("session/update") => on_update(&message["params"]).map(|()| None),
+            Some(_) => Ok(None),
+        }
+    }
+
+    fn request(&mut self, method: &str, params: Value, on_update: OnUpdate<'_>) -> Result<Value, AssistantError> {
+        let id = self.send(method, params)?;
+        loop {
+            if let Some(answer) = self.next(on_update)?.filter(|answer| answer["id"].as_u64() == Some(id)) { return Ok(answer); }
+        }
+    }
+
+    /// Sets one option of the session and checks that OpenCode confirms it.
+    fn choose(&mut self, session: &str, option: &str, value: &str) -> Result<(), AssistantError> {
+        let answer = self.request("session/set_config_option", json!({"sessionId": session, "configId": option, "value": value}), &mut |_| Ok(()))?;
+        let confirmed = answer["result"]["configOptions"].as_array()
+            .is_some_and(|options| options.iter().any(|o| o["id"] == option && o["currentValue"] == value));
+        if confirmed { return Ok(()); }
+        Err(provider(if option == "model" { format!("OpenCode no tiene disponible el modelo `{value}`: elige otro con /model") }
+            else { "OpenCode no aplicó la configuración aislada del turno, así que no se envió la consulta".to_owned() }))
+    }
+
+    /// Deletes the session of a turn that keeps no conversation. Best effort: the turn is already over.
+    fn forget(&mut self, session: &str) {
+        let Ok(id) = self.send("session/delete", json!({"sessionId": session})) else { return };
+        let until = Instant::now() + FORGET_WITHIN;
+        while Instant::now() < until {
+            match self.child.recv_line(POLL) {
+                Ok(line) if serde_json::from_slice::<Value>(&line).is_ok_and(|v| v["method"].is_null() && v["id"].as_u64() == Some(id)) => return,
+                Err(RecvTimeoutError::Disconnected) => return,
+                _ => {}
+            }
+        }
+    }
+}
+
+pub(crate) struct OpenCodeNativeRunner {
+    program: PathBuf,
+    prefix: Vec<OsString>,
+    workspace: PathBuf,
+    model: String,
+    /// Whether the host of this turn has served `tools/list`.
+    listed: Mutex<Option<Arc<AtomicBool>>>,
+}
+
+impl OpenCodeNativeRunner {
+    pub(crate) fn new(program: PathBuf, prefix: Vec<OsString>, workspace: PathBuf, model: String) -> Self {
+        Self { program, prefix, workspace, model, listed: Mutex::new(None) }
+    }
+
+    fn command(&self, config: &Path) -> Command {
+        let mut command = Command::new(&self.program);
+        command.args(&self.prefix).arg("acp").current_dir(&self.workspace);
+        for name in SCRUBBED_ENV { command.env_remove(name); }
+        for (name, _) in std::env::vars_os() {
+            let upper = name.to_string_lossy().to_ascii_uppercase();
+            if upper.starts_with("OPENCODE_") && upper != KEPT_ENV { command.env_remove(&name); }
+        }
+        command.env("OPENCODE_CONFIG_DIR", config).env("OPENCODE_CONFIG_PROJECT_DISABLE", "1").env("OPENCODE_DISABLE_CLAUDE_CODE", "1");
+        command
+    }
+
+    fn run_turn(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync), chat: Option<&NativeSession>) -> Result<NativeAnswer, AssistantError> {
+        if cancel.load(Ordering::SeqCst) { return Err(AssistantError::new("cancelled", "Cancelado")); }
+        let model = req.model.unwrap_or(&self.model);
+        if !valid_model(model) || !model.contains('/') { return Err(provider(NO_MODEL)); }
+        let servers = session_servers(&req.mcp_config)?;
+        let config = ConfigDir::create(&self.workspace, &config(model, req.system))
+            .map_err(|_| provider("Radar no pudo preparar su carpeta del asistente para OpenCode"))?;
+        let mut acp = Acp::spawn(self.command(&config.0), cancel, Instant::now() + req.wall_clock)?;
+        let mut session = None;
+        let result = self.converse(&mut acp, req, model, &servers, on_text, chat, &mut session);
+        if let (None, Some(session)) = (chat, session) { acp.forget(&session); }
+        // The process ends before its config folder goes.
+        drop(acp);
+        drop(config);
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn converse(&self, acp: &mut Acp<'_>, req: &NativeRequest<'_>, model: &str, servers: &Value, on_text: &(dyn Fn(&str) + Sync), chat: Option<&NativeSession>, opened: &mut Option<String>) -> Result<NativeAnswer, AssistantError> {
+        let quiet: OnUpdate<'_> = &mut |_| Ok(());
+        let hello = acp.request("initialize", json!({"protocolVersion": 1, "clientCapabilities": {}}), quiet)?;
+        if !hello["result"].is_object() { return Err(provider("OpenCode no confirmó el inicio del turno")); }
+        let cwd = self.workspace.to_string_lossy();
+
+        // A saved conversation goes on only when OpenCode still has it; `replayed` is its proof of what it remembers.
+        let saved = chat.and_then(|chat| chat.resume.as_deref()).filter(|id| id.starts_with("ses_") && NativeSession::valid(id));
+        let (mut session, mut replayed) = (None, false);
+        if let Some(id) = saved {
+            let answer = acp.request("session/load", json!({"sessionId": id, "cwd": cwd, "mcpServers": servers}), &mut |params| {
+                let update = &params["update"];
+                replayed |= params["sessionId"] == id && update["sessionUpdate"] == "agent_message_chunk"
+                    && update["content"]["text"].as_str().is_some_and(|text| !text.trim().is_empty());
+                Ok(())
+            })?;
+            if answer["result"].is_object() { session = Some(id.to_owned()); }
+        }
+        let session = match session {
+            Some(id) => id,
+            None => {
+                replayed = false;
+                let answer = acp.request("session/new", json!({"cwd": cwd, "mcpServers": servers}), quiet)?;
+                let id = answer["result"]["sessionId"].as_str().filter(|id| id.starts_with("ses_") && NativeSession::valid(id));
+                id.ok_or_else(|| provider("OpenCode no abrió la sesión del turno"))?.to_owned()
+            }
+        };
+        *opened = Some(session.clone());
+        if let Some(chat) = chat { chat.observe(&session); }
+        acp.choose(&session, "mode", AGENT_NAME)?;
+        acp.choose(&session, "model", model)?;
+        if let Some(effort) = req.effort { acp.choose(&session, "effort", effort)?; }
+        self.await_tools(acp)?;
+
+        let short = chat.filter(|_| replayed).and_then(|chat| chat.after_replay.lock().unwrap_or_else(|e| e.into_inner()).take());
+        let prompt = short.as_deref().unwrap_or(req.prompt);
+        let mut turn = Turn::new(&session, (req.max_turns as usize).saturating_mul(CALLS_PER_TURN as usize).max(1));
+        let deadline = acp.deadline;
+        let answer = acp.request("session/prompt", json!({"sessionId": session, "prompt": [{"type": "text", "text": prompt}]}), &mut |params| {
+            if let Some(text) = turn.update(params, deadline.saturating_duration_since(Instant::now()))? { on_text(&text); }
+            Ok(())
+        })?;
+        turn.finish(&answer, model)
+    }
+
+    /// Holds the prompt until AETHER's tools reached OpenCode: without them it would answer as if it had looked.
+    fn await_tools(&self, acp: &mut Acp<'_>) -> Result<(), AssistantError> {
+        let Some(listed) = self.listed.lock().unwrap_or_else(|e| e.into_inner()).clone() else { return Ok(()) };
+        let until = Instant::now() + LISTING_GRACE;
+        while !listed.load(Ordering::SeqCst) {
+            if Instant::now() >= until {
+                let mut error = provider("OpenCode no cargó las herramientas de AETHER, así que no se envió la consulta");
+                error.detail = Some(format!("{BRIDGE_STATUS}unlisted"));
+                return Err(error);
+            }
+            acp.next(&mut |_| Ok(()))?;
+        }
+        Ok(())
+    }
+}
+
+impl NativeRunner for OpenCodeNativeRunner {
+    fn watch_listing(&self, listed: &Arc<AtomicBool>) { *self.listed.lock().unwrap_or_else(|e| e.into_inner()) = Some(listed.clone()); }
+
+    fn run_native(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError> {
+        self.run_turn(req, cancel, on_text, None)
+    }
+
+    fn run_chat(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync), session: &NativeSession) -> Result<NativeAnswer, AssistantError> {
+        self.run_turn(req, cancel, on_text, Some(session))
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

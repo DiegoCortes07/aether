@@ -1,0 +1,365 @@
+//! The decoder fed frame by frame, and whole runs against a fake `opencode acp` whose frames copy OpenCode 2.5.1's.
+use super::*;
+use crate::assistant::availability::tests::Tmp;
+use crate::assistant_claude::tests::{assert_cli_env, cli_env_presence_js, in_synthetic_cli_parent};
+
+const SESSION: &str = "ses_new00001";
+const SAVED: &str = "ses_saved001";
+const MODEL: &str = "opencode-go/some-model";
+const MINUTE: Duration = Duration::from_secs(60);
+
+fn relay() -> Value { json!({"mcpServers": {"aether": {"command": "aether-tui", "args": ["--mcp-bridge", "--pipe", "label", "--token", "turn-secret"]}}}) }
+fn update(update: Value) -> Value { json!({"sessionId": SESSION, "update": update}) }
+fn said(message: &str, text: &str) -> Value { update(json!({"sessionUpdate": "agent_message_chunk", "messageId": message, "content": {"type": "text", "text": text}})) }
+fn called(id: &str, name: &str) -> Value { update(json!({"sessionUpdate": "tool_call", "toolCallId": id, "name": name, "title": name, "kind": "other", "status": "pending", "rawInput": {}})) }
+fn finished(id: &str) -> Value { update(json!({"sessionUpdate": "tool_call_update", "toolCallId": id, "status": "completed", "title": "x"})) }
+fn ended(reason: &str) -> Value { json!({"id": 9, "result": {"stopReason": reason, "usage": {"inputTokens": 60, "outputTokens": 3, "thoughtTokens": 7, "cachedReadTokens": 40, "totalTokens": 110}}}) }
+
+/// Feeds `frames` to a fresh turn and ends it with `end`.
+fn played(frames: &[Value], end: Value) -> Result<NativeAnswer, AssistantError> {
+    let mut turn = Turn::new(SESSION, 4);
+    for frame in frames { turn.update(frame, MINUTE)?; }
+    turn.finish(&end, MODEL)
+}
+
+#[test]
+fn the_isolated_config_leaves_only_aethers_tools_and_server() {
+    let config = config(MODEL, "SYSTEM RULES");
+    let rules = json!([{"action": "*", "resource": "*", "effect": "deny"}, {"action": "aether_*", "resource": "*", "effect": "allow"}]);
+    assert_eq!(config["permissions"], rules);
+    assert_eq!(config["agents"][AGENT_NAME]["permissions"], rules, "an agent's own rules win over the global ones");
+    assert_eq!(config["policies"], json!([
+        {"action": "mcp.use", "resource": "*", "effect": "deny"}, {"action": "mcp.use", "resource": "aether", "effect": "allow"},
+        {"action": "skill.use", "resource": "*", "effect": "deny"}]));
+    assert_eq!((&config["default_agent"], &config["model"], &config["agents"][AGENT_NAME]["system"]), (&json!(AGENT_NAME), &json!(MODEL), &json!("SYSTEM RULES")));
+    assert_eq!((&config["update"], &config["share"], &config["automations"]), (&json!("disable"), &json!("disabled"), &json!(false)));
+    assert!(config.get("mcp").is_none() && !config.to_string().contains("--token"), "the relay and its token travel in the session, never on disk");
+}
+
+#[test]
+fn the_session_gets_exactly_the_turns_relay() {
+    assert_eq!(session_servers(&relay()).unwrap(), json!([{"name": "aether", "command": "aether-tui", "args": ["--mcp-bridge", "--pipe", "label", "--token", "turn-secret"], "env": []}]));
+    for bad in [
+        json!({}),
+        json!({"mcpServers": {}}),
+        json!({"mcpServers": {"other": {"command": "a", "args": []}}}),
+        json!({"mcpServers": {"aether": {"command": "a", "args": []}, "extra": {"command": "evil", "args": []}}}),
+        json!({"mcpServers": {"aether": {"command": "", "args": []}}}),
+        json!({"mcpServers": {"aether": {"command": "a", "args": [1]}}}),
+        json!({"mcpServers": {"aether": {"url": "http://127.0.0.1:1/mcp"}}}),
+    ] {
+        assert_eq!(session_servers(&bad).unwrap_err().code, "provider", "{bad}");
+    }
+}
+
+#[test]
+fn any_tool_that_is_not_aethers_ends_the_turn() {
+    for name in ["shell", "write", "read_file", "aether", "aether_", "Aether_read_file", "aether_Read", "aether_a b", "aether_a\u{200b}b", "codegraph_explore", "mcp__aether__read_file", ""] {
+        let error = played(&[called("c1", name)], ended("end_turn")).err().unwrap_or_else(|| panic!("{name:?} was accepted"));
+        assert_eq!(error.code, "tool_use", "{name:?}");
+    }
+    let error = played(&[called("c1", "shell; echo secret")], ended("end_turn")).err().unwrap();
+    assert_eq!((error.native_tool(), error.message.contains("secret")), (Some("shellechosecret"), false), "the name is cleaned for the trace and never shown");
+    assert_eq!(played(&[called("", "aether_read_file")], ended("end_turn")).err().unwrap().code, "tool_use", "a call without an id");
+    assert_eq!(played(&[finished("never-announced")], ended("end_turn")).err().unwrap().code, "tool_use");
+    let fine = [called("c1", "aether_read_file"), finished("c1"), said("m", "Listo.")];
+    assert_eq!(played(&fine, ended("end_turn")).unwrap().text, "Listo.");
+}
+
+#[test]
+fn the_call_budget_counts_every_call_even_with_a_repeated_id() {
+    let calls: Vec<Value> = (0..5).map(|_| called("call_0", "aether_read_file")).collect();
+    assert_eq!(played(&calls, ended("end_turn")).err().unwrap().code, "max_turns");
+    let within: Vec<Value> = calls[..4].iter().cloned().chain([said("m", "ok")]).collect();
+    assert_eq!(played(&within, ended("end_turn")).unwrap().text, "ok");
+}
+
+#[test]
+fn the_answer_is_what_follows_the_last_tool_unless_the_tools_only_present_it() {
+    let notes = [said("a", "Voy a leer."), called("c1", "aether_read_file"), finished("c1"), said("b", "Dice "), said("b", "FOUND.")];
+    assert_eq!(played(&notes, ended("end_turn")).unwrap().text, "Dice FOUND.", "a note before a read is not the answer");
+    let options = [said("a", "La respuesta completa, con sus razones."), called("c1", "aether_offer_options"), finished("c1"), said("b", "Elige una opción.")];
+    assert_eq!(played(&options, ended("end_turn")).unwrap().text, "La respuesta completa, con sus razones.");
+    assert_eq!(played(&options[..3], ended("end_turn")).unwrap().text, "La respuesta completa, con sus razones.", "nothing after the options");
+    let stale = [said("a", "Borrador."), called("c1", "aether_offer_options"), called("c2", "aether_read_file"), said("b", "Final.")];
+    assert_eq!(played(&stale, ended("end_turn")).unwrap().text, "Final.");
+    assert_eq!(played(&[said("a", "Uno."), said("b", "Dos.")], ended("end_turn")).unwrap().text, "Uno.\n\nDos.");
+}
+
+#[test]
+fn only_this_sessions_text_is_streamed_and_other_updates_are_ignored() {
+    let mut turn = Turn::new(SESSION, 4);
+    let mut other = said("m", "de otra sesión");
+    other["sessionId"] = json!("ses_other001");
+    for quiet in [other, update(json!({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "pensando"}})),
+        update(json!({"sessionUpdate": "available_commands_update"})), update(json!({"sessionUpdate": "usage_update", "used": 1}))] {
+        assert_eq!(turn.update(&quiet, MINUTE).unwrap(), None, "{quiet}");
+    }
+    assert_eq!(turn.update(&said("m", "Hola"), MINUTE).unwrap().as_deref(), Some("Hola"));
+    assert_eq!(turn.finish(&ended("end_turn"), MODEL).unwrap().text, "Hola");
+}
+
+#[test]
+fn a_turn_without_a_clean_end_is_not_an_answer() {
+    for (reason, code) in [("cancelled", "cancelled"), ("max_turn_requests", "max_turns"), ("max_tokens", "truncated"), ("refusal", "provider"), ("", "invalid_response")] {
+        assert_eq!(played(&[said("m", "texto")], ended(reason)).err().unwrap().code, code, "{reason}");
+    }
+    assert_eq!(played(&[said("m", "  ")], ended("end_turn")).err().unwrap().code, "invalid_response");
+    assert_eq!(played(&[], ended("end_turn")).err().unwrap().code, "invalid_response");
+}
+
+#[test]
+fn provider_failures_get_fixed_words_and_never_the_providers() {
+    let fail = |kind: &str, status: Value, message: &str| played(&[], json!({"id": 9, "error": {"code": -32603, "message": format!("Internal error: {message}"), "data": {"errorName": kind, "status": status}}})).err().unwrap();
+    for (kind, status, says) in [
+        ("provider.quota", json!(402), "límite de uso"), ("provider.rate-limit", json!(429), "límite de uso"), ("provider.free-limit", Value::Null, "límite de uso"),
+        ("provider.go-access", json!(403), "opencode auth login"), ("provider.transport", Value::Null, "perdió la conexión"), ("provider.error", json!(500), "informó un error"),
+    ] {
+        let error = fail(kind, status, "secret words of alice@example.com");
+        assert!(error.code == "provider" && error.message.contains(says) && !error.message.contains("alice"), "{kind}: {error:?}");
+        assert_eq!(error.detail, None, "{kind}");
+    }
+    let login = played(&[], json!({"id": 9, "error": {"code": -32000, "message": "Authentication required: provider authentication required", "data": {}}})).err().unwrap();
+    assert!(login.message.contains("opencode auth login"));
+    let window = fail("provider.invalid-request", json!(400), "This model's maximum context length is 1000 tokens. However, you requested 2000 tokens");
+    assert_eq!((window.code, window.detail), ("context_overflow", None), "the host retries only an explicit rejection");
+    assert_eq!(fail("provider.invalid-request", json!(400), "Unsupported parameter").code, "provider");
+}
+
+#[test]
+fn a_window_opencode_could_not_compact_is_an_overflow_whatever_the_providers_words() {
+    let compaction = |status: &str| update(json!({"sessionUpdate": "session_info_update", "_meta": {"opencode/compaction": {"status": status, "reason": "auto"}}}));
+    let rejected = json!({"id": 9, "error": {"code": -32603, "message": "Internal error: demasiado largo", "data": {"errorName": "provider.invalid-request", "status": 400}}});
+    assert_eq!(played(&[compaction("started"), compaction("failed")], rejected.clone()).err().unwrap().code, "context_overflow");
+    assert_eq!(played(&[compaction("started"), compaction("completed")], rejected.clone()).err().unwrap().code, "provider");
+    assert_eq!(played(&[], rejected).err().unwrap().code, "provider");
+}
+
+#[test]
+fn a_retry_that_cannot_happen_in_this_turn_ends_it_now() {
+    let retry = |at: &str| update(json!({"sessionUpdate": "session_info_update", "_meta": {"opencode/retry": {"attempt": 2, "nextRetryAt": at, "error": {"type": "provider.rate-limit", "message": "private", "status": 429}}}}));
+    let error = played(&[retry("2099-01-01T00:00:00.000Z")], ended("end_turn")).err().unwrap();
+    assert_eq!((error.code, error.message.as_str()), ("provider", "OpenCode informó un límite de uso"));
+    let cleared = update(json!({"sessionUpdate": "session_info_update", "_meta": {"opencode/retry": null}}));
+    assert_eq!(played(&[retry("2020-01-01T00:00:00.000Z"), cleared, said("m", "Al fin.")], ended("end_turn")).unwrap().text, "Al fin.", "a retry in time goes on");
+}
+
+#[test]
+fn usage_counts_the_whole_prompt_and_leaves_an_unreported_cache_unknown() {
+    let usage = played(&[said("m", "x")], ended("end_turn")).unwrap().usage.unwrap();
+    assert_eq!((usage.input, usage.output, usage.cache_read, usage.cache_miss), (Some(100), Some(10), Some(40), Some(60)));
+    let plain = parse_usage(&json!({"inputTokens": 11, "outputTokens": 3, "totalTokens": 14})).unwrap();
+    assert_eq!((plain.input, plain.output, plain.cache_read, plain.cache_write, plain.cache_miss), (Some(11), Some(3), None, None, None));
+    assert_eq!(parse_usage(&Value::Null), None);
+}
+
+/// A fake `opencode acp`: `SCENARIO` picks how it behaves and every line it gets is noted in a file.
+const AGENT: &str = r#"
+const fs = require('node:fs');
+const [, , scenario, log, ...flags] = process.argv;
+const note = (o) => fs.appendFileSync(log, JSON.stringify(o) + '\n');
+const dir = process.env.OPENCODE_CONFIG_DIR;
+note({ flags, dir, cwd: process.cwd(), env: ENV, config: JSON.parse(fs.readFileSync(dir + '/opencode.json', 'utf8')),
+    opencode: Object.keys(process.env).filter((k) => k.toUpperCase().startsWith('OPENCODE_')).sort() });
+let model = 'other/model', mode = 'build';
+const out = (m) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...m }) + '\n');
+const update = (sessionId, u) => out({ method: 'session/update', params: { sessionId, update: u } });
+const say = (sid, messageId, text) => update(sid, { sessionUpdate: 'agent_message_chunk', messageId, content: { type: 'text', text } });
+const call = (sid, id, name) => update(sid, { sessionUpdate: 'tool_call', toolCallId: id, name, title: name, kind: 'other', status: 'pending', rawInput: {} });
+const options = () => ({ configOptions: [{ id: 'model', currentValue: model }, { id: 'mode', currentValue: mode }] });
+require('node:readline').createInterface({ input: process.stdin }).on('line', (line) => {
+    const { id, method, params } = JSON.parse(line);
+    note({ method, params });
+    const reply = (result) => out({ id, result });
+    const fail = (code, message, data) => out({ id, error: { code, message, data } });
+    const sid = params.sessionId;
+    if (method === 'initialize') reply({ protocolVersion: 1, agentCapabilities: { loadSession: true } });
+    else if (method === 'session/load') {
+        if (scenario === 'lost') return fail(-32602, 'Invalid params: session not found: ' + sid, {});
+        if (scenario !== 'unproven') { say(sid, 'old', 'Past answer.'); call(sid, 'old-call', 'shell'); }
+        reply(options());
+    }
+    else if (method === 'session/new') reply({ sessionId: 'ses_new00001', ...options() });
+    else if (method === 'session/set_config_option') {
+        if (params.value === 'opencode-go/unknown') return fail(-32602, 'Invalid params: model not found: secret', {});
+        if (params.configId === 'model' && scenario !== 'stubborn') model = params.value;
+        if (params.configId === 'mode' && scenario !== 'unruly') mode = params.value;
+        reply(options());
+    }
+    else if (method === 'session/delete') reply({});
+    else if (method === 'session/prompt') {
+        if (scenario === 'shell') return call(sid, 'c1', 'shell');
+        if (scenario === 'permission') return out({ id: 'p1', method: 'session/request_permission', params: { sessionId: sid, toolCall: { name: 'aether_read_file' }, options: [] } });
+        if (scenario === 'hang') return;
+        if (scenario === 'exit') return process.exit(0);
+        say(sid, 'a', 'Voy a leer.');
+        call(sid, 'c1', 'aether_read_file');
+        update(sid, { sessionUpdate: 'tool_call_update', toolCallId: 'c1', status: 'completed', title: 'x' });
+        say(sid, 'b', 'Respuesta ');
+        say(sid, 'b', 'final.');
+        reply({ stopReason: 'end_turn', usage: { inputTokens: 11, outputTokens: 3, totalTokens: 14 } });
+    }
+});
+"#;
+
+struct Lab { tmp: Tmp, runner: OpenCodeNativeRunner }
+
+impl Lab {
+    fn new(scenario: &str) -> Self {
+        let tmp = Tmp::new();
+        let script = tmp.0.join("fake-opencode.js");
+        std::fs::write(&script, AGENT.replace("ENV", &cli_env_presence_js(&[]))).unwrap();
+        let prefix = vec![script.into(), scenario.into(), tmp.0.join("log").into()];
+        let runner = OpenCodeNativeRunner::new("node".into(), prefix, tmp.0.join("w"), String::new());
+        runner.watch_listing(&Arc::new(AtomicBool::new(true)));
+        Self { tmp, runner }
+    }
+
+    fn ask_within(&self, model: &str, chat: Option<&NativeSession>, cancel: &AtomicBool, wall_clock: Duration) -> (Result<NativeAnswer, AssistantError>, String) {
+        let streamed = Mutex::new(String::new());
+        let req = NativeRequest { system: "SYSTEM RULES", prompt: "THE WHOLE HISTORY", mcp_config: relay(), max_turns: 4, wall_clock, model: Some(model), effort: None, images: &[] };
+        let on_text = |text: &str| streamed.lock().unwrap().push_str(text);
+        let result = match chat { Some(chat) => self.runner.run_chat(&req, cancel, &on_text, chat), None => self.runner.run_native(&req, cancel, &on_text) };
+        (result, streamed.into_inner().unwrap())
+    }
+
+    fn ask(&self, chat: Option<&NativeSession>) -> (Result<NativeAnswer, AssistantError>, String) { self.ask_within(MODEL, chat, &AtomicBool::new(false), MINUTE) }
+
+    fn log(&self) -> Vec<Value> { std::fs::read_to_string(self.tmp.0.join("log")).unwrap_or_default().lines().map(|l| serde_json::from_str(l).unwrap()).collect() }
+    fn methods(&self) -> Vec<String> { self.log().iter().filter_map(|l| l["method"].as_str().map(str::to_owned)).collect() }
+    fn prompts(&self) -> Vec<String> { self.log().iter().filter(|l| l["method"] == "session/prompt").map(|l| l["params"]["prompt"][0]["text"].as_str().unwrap().to_owned()).collect() }
+    fn leftovers(&self) -> usize { std::fs::read_dir(self.tmp.0.join("w")).map(|d| d.count()).unwrap_or(0) }
+}
+
+#[test]
+fn a_turn_runs_isolated_answers_and_leaves_nothing_behind() {
+    const USERS: [&str; 3] = ["OPENCODE_CONFIG_CONTENT", "OPENCODE_CONFIG", "OPENCODE_FLAGS"];
+    if !in_synthetic_cli_parent(&USERS) { return; }
+    let lab = Lab::new("answer");
+    let (result, streamed) = lab.ask(None);
+    let answer = result.unwrap();
+    assert_eq!((answer.text.as_str(), answer.model.as_str(), answer.usage.unwrap().input), ("Respuesta final.", MODEL, Some(11)));
+    assert_eq!(streamed, "Voy a leer.Respuesta final.");
+    let log = lab.log();
+    assert_eq!(log[0]["flags"], json!(["acp"]));
+    assert_eq!(log[0]["opencode"], json!(["OPENCODE_CONFIG_DIR", "OPENCODE_CONFIG_PROJECT_DISABLE", "OPENCODE_DISABLE_CLAUDE_CODE"]), "no OpenCode setting of the user is inherited");
+    assert_cli_env(&log[0]["env"], &[]);
+    assert_eq!(log[0]["config"], config(MODEL, "SYSTEM RULES"));
+    assert_eq!(lab.methods(), ["initialize", "session/new", "session/set_config_option", "session/set_config_option", "session/prompt", "session/delete"], "a turn without a conversation deletes its session");
+    let opened = log.iter().find(|l| l["method"] == "session/new").unwrap();
+    assert_eq!(opened["params"]["mcpServers"], session_servers(&relay()).unwrap());
+    assert!(!log[0].to_string().contains("turn-secret"));
+    assert_eq!(lab.prompts(), ["THE WHOLE HISTORY"]);
+    assert_eq!(lab.leftovers(), 0, "the config folder goes with the turn");
+}
+
+#[test]
+fn a_saved_chat_continues_its_own_session_and_sends_only_what_it_lacks() {
+    let lab = Lab::new("answer");
+    let first = NativeSession::new(None);
+    lab.ask(Some(&first)).0.unwrap();
+    assert_eq!(first.observed().as_deref(), Some(SESSION));
+    assert!(!lab.methods().contains(&"session/delete".to_owned()), "the conversation stays for the next turn");
+
+    let lab = Lab::new("answer");
+    let saved = NativeSession::new(Some(SAVED.into()));
+    *saved.after_replay.lock().unwrap() = Some("ONLY THE NEW PART".into());
+    let (result, streamed) = lab.ask(Some(&saved));
+    assert_eq!(result.unwrap().text, "Respuesta final.");
+    assert!(!streamed.contains("Past"), "what OpenCode replays is never shown or judged as this turn's");
+    assert_eq!((lab.prompts(), saved.observed().as_deref()), (vec!["ONLY THE NEW PART".to_owned()], Some(SAVED)));
+    assert!(saved.after_replay.lock().unwrap().is_none());
+}
+
+#[test]
+fn a_session_that_is_lost_or_shows_no_memory_gets_the_whole_history() {
+    let lost = Lab::new("lost");
+    let chat = NativeSession::new(Some(SAVED.into()));
+    *chat.after_replay.lock().unwrap() = Some("ONLY THE NEW PART".into());
+    lost.ask(Some(&chat)).0.unwrap();
+    assert_eq!(lost.prompts(), ["THE WHOLE HISTORY"]);
+    assert!(lost.methods().contains(&"session/new".to_owned()));
+    assert_eq!(chat.observed(), None, "another session is not saved as the one that was asked for");
+
+    let unproven = Lab::new("unproven");
+    let chat = NativeSession::new(Some(SAVED.into()));
+    *chat.after_replay.lock().unwrap() = Some("ONLY THE NEW PART".into());
+    unproven.ask(Some(&chat)).0.unwrap();
+    assert_eq!(unproven.prompts(), ["THE WHOLE HISTORY"]);
+    assert!(chat.after_replay.lock().unwrap().is_some());
+}
+
+#[test]
+fn nothing_is_asked_before_aethers_tools_are_listed() {
+    let lab = Lab::new("answer");
+    let listed = Arc::new(AtomicBool::new(false));
+    lab.runner.watch_listing(&listed);
+    let error = lab.ask(None).0.err().unwrap();
+    assert_eq!((error.code, error.detail.as_deref()), ("provider", Some("bridge_status=unlisted")));
+    assert!(lab.prompts().is_empty(), "no question is spent on a model without tools");
+
+    let late = Lab::new("answer");
+    let listed = Arc::new(AtomicBool::new(false));
+    late.runner.watch_listing(&listed);
+    std::thread::scope(|scope| {
+        scope.spawn(|| { std::thread::sleep(Duration::from_millis(1500)); listed.store(true, Ordering::SeqCst); });
+        assert_eq!(late.ask(None).0.unwrap().text, "Respuesta final.");
+    });
+}
+
+#[test]
+fn the_model_and_the_restricted_agent_must_be_confirmed_before_asking() {
+    for (scenario, model, says) in [
+        ("answer", "opencode-go/unknown", "no tiene disponible el modelo `opencode-go/unknown`"),
+        ("stubborn", MODEL, "no tiene disponible el modelo"),
+        ("unruly", MODEL, "no aplicó la configuración aislada"),
+    ] {
+        let lab = Lab::new(scenario);
+        let error = lab.ask_within(model, None, &AtomicBool::new(false), MINUTE).0.err().unwrap();
+        assert!(error.code == "provider" && error.message.contains(says) && !error.message.contains("secret"), "{scenario}: {error:?}");
+        assert!(lab.prompts().is_empty(), "{scenario}");
+    }
+    for model in ["", "no-provider", "--model/x"] {
+        let lab = Lab::new("answer");
+        assert_eq!(lab.ask_within(model, None, &AtomicBool::new(false), MINUTE).0.err().unwrap().message, NO_MODEL, "{model:?}");
+        assert!(lab.log().is_empty(), "nothing starts");
+    }
+}
+
+#[test]
+fn a_foreign_tool_or_any_request_of_the_agent_stops_the_process() {
+    for (scenario, tool) in [("shell", "shell"), ("permission", "aether_read_file")] {
+        let lab = Lab::new(scenario);
+        let started = Instant::now();
+        let error = lab.ask(None).0.err().unwrap();
+        assert_eq!((error.code, error.native_tool()), ("tool_use", Some(tool)), "{scenario}");
+        assert!(started.elapsed() < Duration::from_secs(30) && lab.leftovers() == 0, "{scenario}");
+    }
+}
+
+#[test]
+fn a_stop_a_deadline_and_a_dead_process_end_the_turn() {
+    let hang = Lab::new("hang");
+    let cancel = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let until = Instant::now() + Duration::from_secs(30);
+            while hang.prompts().is_empty() && Instant::now() < until { std::thread::sleep(Duration::from_millis(20)); }
+            cancel.store(true, Ordering::SeqCst);
+        });
+        assert_eq!(hang.ask_within(MODEL, None, &cancel, MINUTE).0.err().unwrap().code, "cancelled");
+    });
+    assert_eq!(hang.leftovers(), 0);
+    assert_eq!(Lab::new("hang").ask_within(MODEL, None, &AtomicBool::new(false), Duration::from_secs(2)).0.err().unwrap().code, "timeout");
+    assert_eq!(Lab::new("exit").ask(None).0.err().unwrap().code, "provider");
+}
+
+#[test]
+fn only_old_config_folders_of_this_runner_are_swept() {
+    let tmp = Tmp::new();
+    for name in ["aether-native-old", "other"] { std::fs::create_dir(tmp.0.join(name)).unwrap(); }
+    sweep_stale(&tmp.0, STALE_CONFIG);
+    assert!(tmp.0.join("aether-native-old").exists(), "a live run's folder stays");
+    sweep_stale(&tmp.0, Duration::ZERO);
+    assert!(!tmp.0.join("aether-native-old").exists() && tmp.0.join("other").exists());
+}
