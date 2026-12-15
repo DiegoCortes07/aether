@@ -389,7 +389,7 @@ impl Assistant {
         // `local` never falls back: a prompt meant to stay on this machine must not reach a cloud engine (D4).
         let api_fallback = (direct_api.as_ref().is_some_and(|(e, _)| e.keyed()) && settings.fallback).then_some(if deepseek_ready { "deepseek" } else { "agy" });
         let auto_cli = if settings.engine == "auto" && !deepseek_ready { auto_chain(&availability::Host::current(), claude.is_some(), openai.is_some()) } else { vec![] };
-        EngineSnapshot { settings, deepseek, deepseek_ready, claude, openai, opencode, direct_api, api_fallback, auto_cli, review_first, primary, limits: self.limits.clone(), images: Vec::new(), #[cfg(test)] test_input_cap: self.test_input_cap.load(Ordering::SeqCst) }
+        EngineSnapshot { settings, deepseek, deepseek_ready, claude, openai, opencode, direct_api, api_fallback, auto_cli, review_first, primary, limits: self.limits.clone(), images: Arc::from([]), image_text: None, #[cfg(test)] test_input_cap: self.test_input_cap.load(Ordering::SeqCst) }
     }
 
     /// Changes the engine, model and effort a file review asks first (default [`Reviewer::default`]); the live eval uses it
@@ -432,10 +432,15 @@ pub(crate) struct EngineSnapshot {
     limits: Limits,
     /// The images attached to the turn's message (aether-documents-and-images S4): sent with every call of this turn, never
     /// counted in `limits.input_bytes`. Empty for any other snapshot.
-    images: Vec<crate::aether::images::ImageInput>,
+    images: Arc<[crate::aether::images::ImageInput]>,
+    /// What a model that cannot see them reads instead.
+    image_text: Option<ImageText>,
     #[cfg(test)]
     test_input_cap: usize,
 }
+
+/// The text that stands for a turn's images, for the engine named (`aether::image_reading`).
+pub(crate) type ImageText = Arc<dyn Fn(&'static str) -> String + Send + Sync>;
 
 impl EngineSnapshot {
     pub(crate) fn is_direct_api(&self) -> bool { self.direct_api.is_some() }
@@ -458,9 +463,46 @@ impl EngineSnapshot {
     }
 
     /// This turn's snapshot carrying the images of its message.
-    pub(crate) fn with_images(mut self, images: Vec<crate::aether::images::ImageInput>) -> Self {
-        self.images = images;
+    pub(crate) fn with_images(mut self, images: impl Into<Arc<[crate::aether::images::ImageInput]>>) -> Self {
+        self.images = images.into();
         self
+    }
+
+    /// How its images are told to a model that cannot see them; without it, only that they are there (`unseen_note`).
+    pub(crate) fn with_image_text(mut self, text: ImageText) -> Self {
+        self.image_text = Some(text);
+        self
+    }
+
+    /// What `engine` reads in place of the images when its model does not see them.
+    pub(crate) fn image_text(&self, engine: &'static str) -> String {
+        self.image_text.as_ref().map_or_else(|| crate::aether::images::unseen_note(self.images.len()), |text| text(engine))
+    }
+
+    /// Whether `model` of `engine` gets this turn's text instead of its images.
+    pub(crate) fn blind(&self, engine: &str, model: &str) -> bool {
+        !self.images.is_empty() && vision::sight(engine, model) == vision::Sight::No
+    }
+
+    /// One call with the images: as they are for a model that sees, in words for one that does not. A model nobody vouches
+    /// for gets them too; when its provider refuses the request it is asked again in words, and if that works it is blind.
+    fn run_with_images(&self, engine: &'static str, provider: &dyn Provider, prompt: &str, stop: &AtomicBool, limits: &Limits, on_delta: &mut dyn FnMut(&str)) -> Result<ProviderReply, AssistantError> {
+        let model = provider.model();
+        let in_words = |on_delta: &mut dyn FnMut(&str)| {
+            let text = self.image_text(engine);
+            if prompt.contains(&text) { return provider.run_streaming(prompt, stop, limits, on_delta); }
+            provider.run_streaming(&format!("{prompt}\n\n{text}"), stop, limits, on_delta)
+        };
+        if self.blind(engine, &model) { return in_words(on_delta); }
+        let result = provider.run_streaming_with_images(prompt, &self.images, stop, limits, on_delta);
+        match &result {
+            Err(error) if vision::may_be_about_images(engine, &model, error) && !stop.load(Ordering::SeqCst) => {
+                let again = in_words(on_delta);
+                if again.is_ok() { vision::refused(engine, &model); }
+                again
+            }
+            _ => result,
+        }
     }
 
     pub(crate) fn images(&self) -> &[crate::aether::images::ImageInput] { &self.images }
@@ -574,7 +616,7 @@ impl EngineSnapshot {
             if i > 0 && prompt.len() > limits.input_bytes { break; } // the other engine would only say "too big"
             let result = match self.provider_for(engine) {
                 Some(provider) if self.images.is_empty() => provider.run_streaming(prompt, stop, &limits, on_delta),
-                Some(provider) => provider.run_streaming_with_images(prompt, &self.images, stop, &limits, on_delta),
+                Some(provider) => self.run_with_images(engine, provider.as_ref(), prompt, stop, &limits, on_delta),
                 None => Err(match engine {
                     "deepseek" => AssistantError::new("no_key", "No hay una clave de DeepSeek guardada"),
                     "claude" | "openai" | "opencode" if stop.load(Ordering::SeqCst) => AssistantError::new("cancelled", "Cancelado"),

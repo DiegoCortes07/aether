@@ -18,6 +18,7 @@ pub(crate) mod availability;
 pub(crate) mod native_api;
 pub(crate) mod overflow;
 pub(crate) mod vision;
+pub(crate) mod image_reader;
 use crate::model::{AgentEvent, Kind, Status as EventStatus};
 use crate::store::EventStore;
 use serde::{Deserialize, Serialize};
@@ -1696,6 +1697,8 @@ pub struct Assistant {
     direct_api: Mutex<HashMap<api::Engine, Arc<dyn Provider>>>,
     /// Who answers a file review first (`engine::Reviewer`).
     review: Mutex<engine::Reviewer>,
+    /// The text recognition of this system (`image_reader`), if it has one.
+    ocr: Mutex<Option<image_reader::TextReader>>,
     #[cfg(test)]
     test_input_cap: std::sync::atomic::AtomicUsize,
 }
@@ -1708,7 +1711,7 @@ impl Drop for Busy<'_> { fn drop(&mut self) { *self.0.lock().unwrap() = None; } 
 
 impl Assistant {
     pub fn new(store: Arc<EventStore>, primary: Arc<dyn Provider>, fallback: Option<Arc<dyn Provider>>, limits: Limits) -> Self {
-        Self { store, primary, fallback, limits, running: Mutex::new(None), seq: AtomicU64::new(0), cache: Mutex::new(VecDeque::new()), terminal_tail: Mutex::new(None), memory: Mutex::new(None), terminals: Mutex::new(None), actions: actions::Registry::new(), deepseek: Mutex::new(None), claude: Mutex::new(None), openai: Mutex::new(None), opencode: Mutex::new(None), direct_api: Mutex::new(HashMap::new()), review: Mutex::new(engine::Reviewer::default()), #[cfg(test)] test_input_cap: std::sync::atomic::AtomicUsize::new(0) }
+        Self { store, primary, fallback, limits, running: Mutex::new(None), seq: AtomicU64::new(0), cache: Mutex::new(VecDeque::new()), terminal_tail: Mutex::new(None), memory: Mutex::new(None), terminals: Mutex::new(None), actions: actions::Registry::new(), deepseek: Mutex::new(None), claude: Mutex::new(None), openai: Mutex::new(None), opencode: Mutex::new(None), direct_api: Mutex::new(HashMap::new()), review: Mutex::new(engine::Reviewer::default()), ocr: Mutex::new(image_reader::system_text_reader()), #[cfg(test)] test_input_cap: std::sync::atomic::AtomicUsize::new(0) }
     }
 
     #[cfg(test)]

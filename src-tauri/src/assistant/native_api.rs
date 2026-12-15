@@ -19,7 +19,7 @@ use crate::aether::mcp_bridge;
 use crate::aether::mcp_rpc::{self, PROTOCOL_VERSION, SERVER_NAME, ToolImage, ToolResult};
 use crate::aether::native_turn::{HistoryTurn, NativeAnswer, NativeRequest, NativeRunner};
 use crate::assistant::registry::{MaxTokensField, Quirks};
-use crate::assistant::{models, usage::Usage, valid_model, AssistantError};
+use crate::assistant::{models, usage::Usage, valid_model, vision, AssistantError};
 use crate::assistant_deepseek::{KeySource, SpendLog};
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -116,13 +116,12 @@ impl ApiNativeRunner {
     }
 
     /// The first user message's `content`: the plain prompt, or with the turn's images in the wire's own blocks
-    /// (aether-documents-and-images S4). DeepSeek is gated by the exact selected model.
+    /// (aether-documents-and-images S4). DeepSeek refuses the whole request of a blind model that gets one.
     fn user_content(&self, model: &str, prompt: &str, images: &[ImageInput]) -> Value {
         match self.wire {
             Wire::Anthropic => images::anthropic_content(prompt, images),
-            Wire::OpenAi | Wire::Compat(_) => images::openai_content(prompt, images),
-            Wire::Deepseek if mcp_rpc::supports_screenshot(self.wire.engine(), model) => images::openai_content(prompt, images),
-            Wire::Deepseek => json!(images::with_unseen_note(prompt, images.len())),
+            Wire::Deepseek if vision::sight(self.wire.engine(), model) == vision::Sight::No => json!(images::with_unseen_note(prompt, images.len())),
+            Wire::OpenAi | Wire::Compat(_) | Wire::Deepseek => images::openai_content(prompt, images),
         }
     }
 
