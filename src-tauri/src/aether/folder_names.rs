@@ -44,21 +44,39 @@ fn says_whole_name(said: &[String], folder: &Path) -> bool {
     said.windows(words.len()).any(matches) || said.iter().any(|one| !one.contains('_') && matches(&name_words(one)))
 }
 
+/// Other folders the user's words point to, next to the one the turn is bound to.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct Pointed {
+    /// Said clearly enough: a read of one of them moves the destination there.
+    pub(super) named: Vec<PathBuf>,
+    /// The words fit all of them alike («mis ayudantias» with two of those): only the user can say which.
+    pub(super) unsure: Vec<PathBuf>,
+}
+impl Pointed {
+    pub(super) fn is_empty(&self) -> bool { self.named.is_empty() && self.unsure.is_empty() }
+}
+
 /// The recognized main folders whose whole name the user said.
 pub(super) fn named_whole<'a>(user: &str, recognized: &'a [PathBuf]) -> Vec<&'a PathBuf> {
     let said = said_words(user);
     recognized.iter().filter(|p| says_whole_name(&said, p) && is_main(p)).collect()
 }
 
-/// The recognized main folders other than `held` that the user pointed to with one word of their name that no other main
-/// folder's name has. Too little to choose a destination by itself: a read of that folder has to agree.
-pub(super) fn hinted(user: &str, recognized: &[PathBuf], held: &Path) -> Vec<PathBuf> {
+/// The recognized main folders other than `held` that the user pointed to with one word of their name. A word no other main
+/// folder's name has is `named`, still too little to choose a destination by itself: a read of that folder has to agree.
+/// Words that several names share leave those folders `unsure`, unless another word told one apart.
+pub(super) fn hinted(user: &str, recognized: &[PathBuf], held: &Path) -> Pointed {
     let said = said_words(user);
     let names: Vec<(&PathBuf, Vec<String>)> = recognized.iter().filter(|p| is_main(p)).map(|p| (p, name_words(&label(p)))).collect();
     let held_words = name_words(&label(held));
-    names.iter().filter(|(folder, name)| *folder != held && name.iter().any(|w| {
-        w.chars().count() >= MIN_WORD && w.chars().any(char::is_alphabetic) && said.iter().any(|s| same(s, w))
-            && !held_words.iter().any(|h| same(h, w))
-            && !names.iter().any(|(other, theirs)| other != folder && theirs.iter().any(|t| same(t, w)))
-    })).map(|(folder, _)| (*folder).clone()).collect()
+    let mut pointed = Pointed::default();
+    for (folder, name) in names.iter().filter(|(folder, _)| *folder != held) {
+        let hits: Vec<&String> = name.iter().filter(|w| w.chars().count() >= MIN_WORD && w.chars().any(char::is_alphabetic)
+            && said.iter().any(|s| same(s, w)) && !held_words.iter().any(|h| same(h, w))).collect();
+        if hits.is_empty() { continue; }
+        let shared = |w: &str| names.iter().any(|(other, theirs)| other != folder && theirs.iter().any(|t| same(t, w)));
+        if hits.iter().any(|w| !shared(w)) { pointed.named.push((*folder).clone()); } else { pointed.unsure.push((*folder).clone()); }
+    }
+    if !pointed.named.is_empty() { pointed.unsure.clear(); }
+    pointed
 }

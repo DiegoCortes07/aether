@@ -657,8 +657,8 @@ struct TurnTarget {
     /// The working roots (saved or default): where a worktree is looked for on the first question, before any project is
     /// recognized from events.
     roots: Vec<PathBuf>,
-    /// Other recognized folders the user's words point to without choosing them: a read of one moves the destination there.
-    also_named: Vec<PathBuf>,
+    /// Other recognized folders the user's words point to without choosing them.
+    pointed: folder_names::Pointed,
 }
 
 /// A timeline selector on a source that has none: refused for what it is, not "not found" nor "unavailable".
@@ -865,7 +865,7 @@ fn resolve_code_target(user: &str, recognized: &[PathBuf], aliases: &[(String, P
             }
         }
         // Last, a main folder's whole name the way people say it («ayudantia de dsm» -> «Ayudantias - DSM»): it never hides
-        // what the steps above find («deja la ayudantia de dsm y revisa las pruebas visuales»); `also_named` still offers it.
+        // what the steps above find («deja la ayudantia de dsm y revisa las pruebas visuales»); `pointed` still offers it.
         if found.is_empty() { found = folder_names::named_whole(user, recognized); }
         found
     } else { by_path };
@@ -921,22 +921,24 @@ fn resolve_code_target(user: &str, recognized: &[PathBuf], aliases: &[(String, P
 }
 
 impl TurnTarget {
-    /// `also_named` for `target` (S7): with an inherited destination one word of another folder's name is enough, because the
+    /// `pointed` for `target` (S7): with an inherited destination one word of another folder's name is enough, because the
     /// subject may have changed; next to a project the user named, only the other folder's whole name is.
-    fn also_named(user: &str, recognized: &[PathBuf], target: &CodeTarget) -> Vec<PathBuf> {
+    fn pointed(user: &str, recognized: &[PathBuf], target: &CodeTarget) -> folder_names::Pointed {
         match target {
             CodeTarget::Resolved { target, via: Via::Thread, .. } => folder_names::hinted(user, recognized, target),
-            CodeTarget::Resolved { target, via: Via::User, .. } => folder_names::named_whole(user, recognized).into_iter().filter(|p| *p != target).cloned().collect(),
-            _ => Vec::new(),
+            CodeTarget::Resolved { target, via: Via::User, .. } => folder_names::Pointed {
+                named: folder_names::named_whole(user, recognized).into_iter().filter(|p| *p != target).cloned().collect(), unsure: Vec::new(),
+            },
+            _ => folder_names::Pointed::default(),
         }
     }
 
-    /// The folder of `also_named` this read reaches, now the turn's destination: the user's words and the read agree on it.
+    /// The folder of `pointed.named` this read reaches, now the turn's destination: the user's words and the read agree on it.
     /// It happens once a turn, so a turn still answers from one project.
     fn follow(&mut self, call: &Call) -> Option<PathBuf> {
         let destination = read_destination(call)?;
-        let folder = self.also_named.iter().find(|p| destination.starts_with(p))?.clone();
-        self.also_named.clear();
+        let folder = self.pointed.named.iter().find(|p| destination.starts_with(p))?.clone();
+        self.pointed = folder_names::Pointed::default();
         self.target = CodeTarget::Resolved { target: folder.clone(), via: Via::User, actor: None };
         Some(folder)
     }
@@ -956,10 +958,18 @@ impl TurnTarget {
             CodeTarget::Ambiguous { candidates, reason } => serde_json::json!({"state":"ambiguous","reason":reason,"candidates":candidates.iter().map(item).collect::<Vec<_>>()}),
             CodeTarget::Unresolved => serde_json::json!({"state":"unresolved"}),
         };
-        let mut note = "";
-        if !self.also_named.is_empty() {
-            value["alsoNamed"] = self.also_named.iter().map(item).collect();
-            note = "The user's words also point to alsoNamed: when the question is about that folder, read there instead and the target moves to it. Never read both.\n";
+        // The user's choice comes back as their next message, word for word: a label with the folder's name resolves to it.
+        const ASK: &str = "Ask which one, offering up to 3 as options whose labels are the folder's exact name: the one the user picks becomes the target in this same chat.\n";
+        let mut note = String::new();
+        if matches!(&self.target, CodeTarget::Ambiguous { reason, .. } if *reason != "fleet_overview") { note.push_str(ASK); }
+        if !self.pointed.named.is_empty() {
+            value["alsoNamed"] = self.pointed.named.iter().map(item).collect();
+            note.push_str("The user's words also point to alsoNamed: when the question is about that folder, read there instead and the target moves to it. Never read both.\n");
+        }
+        if !self.pointed.unsure.is_empty() {
+            value["couldBe"] = self.pointed.unsure.iter().map(item).collect();
+            note.push_str("The user's words fit every folder of couldBe alike: when the question is about one of them, do not guess and read none. ");
+            note.push_str(ASK);
         }
         format!("\n## Code target (untrusted labels; engine-verified paths)\n{value}\n{note}")
     }
@@ -972,7 +982,7 @@ impl TurnTarget {
             CodeTarget::Resolved { target, via, .. } if reached && !destination.starts_with(target) => Some(format!(
                 "el destino de la pregunta es {}; no se leyó otro proyecto reconocido{}", verified(target),
                 // The way out of a destination nobody named this turn: never a new chat.
-                if *via == Via::Thread { ". Viene de la conversación: si el usuario pregunta por otra carpeta, basta con que escriba su nombre en este mismo chat" } else { "" })),
+                if *via == Via::Thread { ". Viene de la conversación: si el usuario pregunta por otra carpeta, ofrécesela como opción con su nombre exacto; al elegirla o escribirla, el destino cambia en este mismo chat" } else { "" })),
             // A fleet-wide question («resúmeme qué hicieron todos los agentes») may inspect any recognized worktree.
             CodeTarget::Ambiguous { reason: "fleet_overview", .. } => None,
             CodeTarget::Ambiguous { candidates, .. } if reached => Some(format!(
@@ -3139,7 +3149,7 @@ impl Aether {
         // A standalone local investigation has a bounded, tool-free answer in either chat transport.
         // Use the current user's input only; a continuation or injected option cannot authorize a new read.
         // It reads one fixed folder, so a question that also points to another one («lee entrega3.md de dsm») is the model's.
-        if turn_target.also_named.is_empty() && !continuing && delegation_only.is_none() && plan_tracker.is_empty()
+        if turn_target.pointed.is_empty() && !continuing && delegation_only.is_none() && plan_tracker.is_empty()
             && !self.plan.load(Ordering::SeqCst) && self.user_cut.load(Ordering::SeqCst) == 0
         {
             if let Some(request) = original.filter(|raw| raw.trim() == user.trim()).and_then(investigation_intent::request) {
@@ -3251,7 +3261,7 @@ impl Aether {
             seeded = n > 0;
             // A question about an agent whose session was read with its git state and tree already has every source such an
             // answer uses: its first step is the answer (S6: each further step was the model asking for the same again).
-            if seeded && status.is_none() && turn_target.also_named.is_empty() && prefetch::answers_from_seeds(user, &seeds) { synthesis_only = true; }
+            if seeded && status.is_none() && turn_target.pointed.is_empty() && prefetch::answers_from_seeds(user, &seeds) { synthesis_only = true; }
             // What the code read shows without the model (S8): a function nothing calls, an id no page has, a held key that
             // repeats its action. Facts with their lines, so a review names them and never has to guess them.
             let lower = user.to_lowercase();
@@ -4289,8 +4299,8 @@ impl Aether {
             if *via != Via::Unique { self.thread.set_destination(key.as_ref(), thread::Destination { worktree: tree.clone(), label: label(tree), actor: actor.clone() }); }
         }
         let roots = roots.iter().map(PathBuf::from).collect();
-        let also_named = TurnTarget::also_named(user, &recognized, &target);
-        let turn = TurnTarget { target, recognized, roots, also_named };
+        let pointed = TurnTarget::pointed(user, &recognized, &target);
+        let turn = TurnTarget { target, recognized, roots, pointed };
         *self.code_target.lock().unwrap() = Some(turn.clone());
         turn
     }

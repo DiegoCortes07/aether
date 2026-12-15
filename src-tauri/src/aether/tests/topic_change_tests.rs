@@ -80,6 +80,54 @@ fn asking_for_something_inside_my_ayudantias_reads_that_folder() {
 }
 
 #[test]
+fn a_word_that_fits_several_folders_is_the_users_choice_and_the_option_they_pick_moves_the_chat() {
+    let t = Topic::new();
+    let poo = t.parent.join("Ayudantias - POO");
+    std::fs::create_dir_all(&poo).unwrap();
+    std::fs::write(poo.join("rubrica.md"), "POO_MARKER\n").unwrap();
+    t.r.memory.aether_add_root(&poo.to_string_lossy(), crate::collector::now_ms()).unwrap();
+    // The model tries one anyway, is refused, and asks with the folders as options.
+    let asks = serde_json::json!({"say":"¿De cuál ayudantía?","options":["Ayudantias - DSM","Ayudantias - POO"]}).to_string();
+    let reads = serde_json::json!({"say":"Reviso.","calls":[t.read_dsm()]}).to_string();
+    *t.r.seq.replies.lock().unwrap() = [reads, asks].into_iter().collect();
+    let seen = t.r.prompts().len();
+    t.r.aether.say("que se dice en la rubrica de mis ayudantias?").unwrap();
+    let p = t.r.prompts().split_off(seen);
+    let target = u3_target(&p[0]);
+    let mut could: Vec<&str> = target["couldBe"].as_array().expect("the folders that fit").iter().map(|c| c["label"].as_str().unwrap()).collect();
+    could.sort();
+    assert_eq!((target["target"]["label"].as_str(), target["alsoNamed"].is_null(), could), (Some("Aether"), true, vec!["Ayudantias - DSM", "Ayudantias - POO"]), "{target}");
+    assert!(p[0].contains("do not guess and read none. Ask which one, offering up to 3 as options"));
+    assert!(p[1].contains(REFUSED) && !p[1].contains("DSM_MARKER"), "a guess is not read: {}", p[1]);
+    assert_eq!(offered(&t.r), [["Ayudantias - DSM", "Ayudantias - POO"]]);
+    assert_eq!(t.kept(), "Aether");
+    // The second option, by its number: the chat goes there and the document is read.
+    let (_, p) = t.turn("2", vec![u1_read(&poo, "rubrica.md")]);
+    let target = u3_target(&p[0]);
+    assert_eq!((target["via"].as_str(), target["target"]["label"].as_str()), (Some("user"), Some("Ayudantias - POO")), "{target}");
+    assert!(p[1].contains("POO_MARKER") && !p[1].contains(REFUSED), "{}", p[1]);
+    assert_eq!(t.kept(), "Ayudantias - POO");
+    // A word only one of them has leaves no doubt.
+    let (_, p) = t.turn("y en las ayudantias, lo de dsm?", vec![t.read_dsm()]);
+    let target = u3_target(&p[0]);
+    assert!(target["couldBe"].is_null() && target["alsoNamed"][0]["label"] == "Ayudantias - DSM", "{target}");
+    assert!(p[1].contains("DSM_MARKER"), "{}", p[1]);
+    u1_passive(&t.r);
+}
+
+#[test]
+fn an_ambiguous_question_asks_for_the_folder_with_options() {
+    let (r, beta) = u1_two_repos();
+    let (alpha, other) = (u1_name(&r.folder), u1_name(&beta.0));
+    *r.seq.replies.lock().unwrap() = [serde_json::json!({"say":"¿Cuál de los dos?","options":[alpha, other]}).to_string()].into_iter().collect();
+    r.aether.say("¿Cómo funciona el módulo de notas?").unwrap();
+    assert!(r.prompts()[0].contains("\"state\":\"ambiguous\"") && r.prompts()[0].contains("offering up to 3 as options whose labels are the folder's exact name"));
+    let (_, p) = u3_turn(&r, &other, None, vec![u1_read(&beta.0, "b-notes.md")]);
+    assert!(p[1].contains("BETA_ONLY_MARKER"), "{}", p[1]);
+    u1_passive(&r);
+}
+
+#[test]
 fn a_direct_request_that_points_to_another_folder_is_left_to_the_model() {
     let t = Topic::new();
     // `notes.md` is in Aether: without the hint this is answered from there, with no model step.
@@ -104,7 +152,7 @@ fn a_spoken_name_never_hides_the_folder_the_stricter_rules_find() {
     let said = "deja la ayudantia de dsm y revisa las pruebas visuales";
     let target = resolve(said, &all, Some(&dsm));
     assert_eq!(target, user(&visual));
-    assert_eq!(TurnTarget::also_named(said, &all, &target), [dsm.clone()], "the other named folder is still offered");
+    assert_eq!(TurnTarget::pointed(said, &all, &target).named, [dsm.clone()], "the other named folder is still offered");
     assert_eq!(resolve("revisa la ayudantia de dsm 2026", &[r.folder.clone(), dsm.clone(), dsm_2026.clone()], Some(&r.folder)), user(&dsm_2026));
     // «main-repo» is not recognized itself: its name leads to its worktree.
     assert_eq!(resolve("deja la ayudantia de dsm y vuelve a main-repo", &[dsm.clone(), w.0.clone()], Some(&dsm)), user(&w.0));
@@ -119,14 +167,14 @@ fn a_folder_inside_a_linked_worktree_is_not_pointed_to_by_loose_words() {
     let said = "¿qué versión de tauri usamos?";
     let target = resolve(said, &all, Some(&r.folder));
     assert_eq!(target, CodeTarget::Resolved { target: r.folder.clone(), via: Via::Thread, actor: None });
-    assert!(TurnTarget::also_named(said, &all, &target).is_empty());
+    assert!(TurnTarget::pointed(said, &all, &target).is_empty());
     // A worktree whose repository is gone still has its `.git` file.
     let orphan = w.1.join("lost-tree");
     std::fs::create_dir_all(&orphan).unwrap();
     std::fs::write(orphan.join(".git"), "gitdir: C:/nowhere/.git/worktrees/lost-tree\n").unwrap();
     let all = [r.folder.clone(), orphan];
     let target = resolve("esto está lost", &all, Some(&r.folder));
-    assert!(TurnTarget::also_named("esto está lost", &all, &target).is_empty());
+    assert!(TurnTarget::pointed("esto está lost", &all, &target).is_empty());
 }
 
 #[test]
@@ -146,7 +194,7 @@ fn a_question_that_names_no_other_folder_keeps_the_refusal_and_says_how_to_switc
     let (_, p) = t.turn("¿Y por qué?", vec![t.read_dsm()]);
     let target = u3_target(&p[0]);
     assert!(target["alsoNamed"].is_null(), "{target}");
-    assert!(p[1].contains(REFUSED) && p[1].contains("basta con que escriba su nombre en este mismo chat"), "{}", p[1]);
+    assert!(p[1].contains(REFUSED) && p[1].contains("ofrécesela como opción con su nombre exacto"), "{}", p[1]);
     assert!(!t.r.prompts().iter().any(|x| x.contains("DSM_MARKER")));
     assert_eq!(t.kept(), "Aether");
     // An explicit project with nothing else named is still the only one read.

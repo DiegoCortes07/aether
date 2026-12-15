@@ -26,10 +26,11 @@ El chat recuerda el proyecto del que se habla y las preguntas que no nombran otr
 
 - **Nombre completo, dicho con naturalidad:** «revisa dentro de ayudantia de dsm» cambia el chat a `Ayudantias - DSM`. No importan los acentos, los signos, las palabras de enlace («de», «la»…) ni el singular o plural. Un nombre de una sola palabra debe ser esa palabra.
 - **Una palabra suelta del nombre:** «¿y en lo de dsm?» no cambia el chat por sí sola. Solo lo hace si esa palabra no está en el nombre de otra carpeta principal y Aether lee de verdad la carpeta en ese turno. Si el mensaje también nombra el proyecto actual («en Aether, mira lo de dsm»), hace falta el nombre completo de la otra.
+- **Si hay duda, elige el usuario:** cuando la palabra encaja con varias carpetas («mis ayudantias» con `Ayudantias - DSM` y `Ayudantias - POO`), Aether no adivina ni lee ninguna. El modelo pregunta cuál y ofrece hasta tres como opciones; al elegir una, con su número o un clic, el chat pasa a esa carpeta. Lo mismo ocurre si un chat nuevo no deja claro el proyecto.
 - **Dos carpetas en el mismo mensaje:** «deja Aether, revisa la ayudantia de dsm» empieza en la que está escrita tal cual (o en el worktree que reconozcan las reglas de abajo) y pasa a la otra al leerla. Después de ese cambio, el turno ya no lee la primera.
 - **Worktrees enlazados y las carpetas que contienen:** conservan reglas más estrictas, que tienen prioridad sobre el nombre hablado: el nombre exacto, dos palabras seguidas de él, la misión o el nombre de su repositorio.
 
-Si el mensaje no nombra ninguna otra carpeta, Aether no lee otro proyecto reconocido y explica que basta con escribir el nombre. Esto no amplía permisos: solo se eligen carpetas que ya estaban autorizadas.
+Si el mensaje no nombra ninguna otra carpeta, Aether no lee otro proyecto reconocido y ofrece la otra carpeta como opción; también basta con escribir su nombre. Esto no amplía permisos: solo se eligen carpetas que ya estaban autorizadas.
 
 ## Preguntas de seguimiento sobre la sesión seleccionada
 
