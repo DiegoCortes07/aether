@@ -1,8 +1,9 @@
 //! How the user's words name a recognized folder that is not spelled in them: «ayudantia de dsm» is `Ayudantias - DSM`.
-//! Only main folders are named this way. A linked worktree's name is a task phrase («arreglar-el-scroll»), so everyday
-//! words would point to it by chance: those keep their stricter rules (`resolve_code_target`).
+//! Only main folders are named this way. A linked worktree's name is a task phrase («arreglar-el-scroll») and the folders
+//! inside it repeat the ones of its repository (`src-tauri`), so everyday words would point to them by chance: those keep
+//! their stricter rules (`resolve_code_target`).
 use super::investigation_intent::fold;
-use super::{label, settled, workspace};
+use super::{label, workspace};
 use std::path::{Path, PathBuf};
 
 /// Words that link a name and never identify it.
@@ -29,17 +30,18 @@ fn same(a: &str, b: &str) -> bool {
     a == b || plural(a, b) || plural(b, a)
 }
 
-/// Not the top folder of a linked worktree. A plain folder inside one keeps a name of its own.
-fn is_main(folder: &Path) -> bool { workspace::worktree_project(folder).is_none_or(|tree| settled(&tree.path) != folder) }
+/// Neither a linked worktree nor a folder inside one. A `.git` file that leads nowhere is a worktree left behind.
+fn is_main(folder: &Path) -> bool { workspace::worktree_project(folder).is_none() && !folder.join(".git").is_file() }
 
 /// Every word of the folder's name said together and in order, whatever the accents, the punctuation, the linking words or
-/// singular and plural. A name of one word has to be that word: only its accents are forgiven.
+/// singular and plural. A name of one word has to be that word: only its accents are forgiven. `ayudantias-dsm` says the name
+/// too; `agent_radar` does not, since that is how code files are named.
 fn says_whole_name(said: &[String], folder: &Path) -> bool {
     let name = label(folder);
     let words = name_words(&name);
     let matches = |run: &[String]| run.len() == words.len() && run.iter().zip(&words).all(|(a, b)| same(a, b));
     if words.len() < 2 { return said.contains(&fold(&name)); }
-    said.windows(words.len()).any(matches) || said.iter().any(|one| matches(&name_words(one)))
+    said.windows(words.len()).any(matches) || said.iter().any(|one| !one.contains('_') && matches(&name_words(one)))
 }
 
 /// The recognized main folders whose whole name the user said.

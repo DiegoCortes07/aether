@@ -13,7 +13,8 @@ impl Topic {
     /// The chat is already about `Aether`: its first turn named it.
     fn new() -> Self {
         let seq = Arc::new(Seq { replies: Mutex::new(VecDeque::new()), prompts: Mutex::new(vec![]) });
-        let parent = std::env::current_dir().unwrap().join(".tmp").join(format!("topic-{}", uuid::Uuid::new_v4()));
+        // Outside this checkout, which may be a linked worktree itself: nothing inside one is named by loose words.
+        let parent = std::env::temp_dir().join(format!("topic-{}", uuid::Uuid::new_v4()));
         let dsm = parent.join("Ayudantias - DSM");
         std::fs::create_dir_all(&dsm).unwrap();
         std::fs::write(dsm.join("entrega3.md"), "La presentacion dura como maximo 15 minutos (DSM_MARKER)\n").unwrap();
@@ -66,6 +67,69 @@ fn one_word_of_the_folder_lets_the_read_move_an_inherited_destination() {
 }
 
 #[test]
+fn asking_for_something_inside_my_ayudantias_reads_that_folder() {
+    let t = Topic::new();
+    std::fs::create_dir_all(t.dsm.join("Entrega 3")).unwrap();
+    std::fs::write(t.dsm.join("Entrega 3").join("rubrica.md"), "La rubrica pide una demo (RUBRICA_MARKER)\n").unwrap();
+    let list = serde_json::json!({"tool":"list_dir","args":{"folder":t.dsm,"path":"Entrega 3"}});
+    let (_, p) = t.turn("dentro de la entrega 3 de mis ayudantias, que se dice en la rubrica?", vec![list, u1_read(&t.dsm, "Entrega 3/rubrica.md")]);
+    assert_eq!(u3_target(&p[0])["alsoNamed"][0]["label"], "Ayudantias - DSM");
+    assert!(p[1].contains("RUBRICA_MARKER") && !p[1].contains(REFUSED), "{}", p[1]);
+    assert_eq!(t.kept(), "Ayudantias - DSM");
+    u1_passive(&t.r);
+}
+
+#[test]
+fn a_direct_request_that_points_to_another_folder_is_left_to_the_model() {
+    let t = Topic::new();
+    // `notes.md` is in Aether: without the hint this is answered from there, with no model step.
+    std::fs::write(t.dsm.join("notes.md"), "DSM_NOTES_MARKER\n").unwrap();
+    let (_, p) = t.turn("resume notes.md de dsm", vec![u1_read(&t.dsm, "notes.md")]);
+    assert_eq!(p.len(), 2, "the model chose what to read");
+    assert!(p[1].contains("DSM_NOTES_MARKER") && !p[1].contains(REFUSED), "{}", p[1]);
+    assert_eq!(t.kept(), "Ayudantias - DSM");
+    // With no other folder named it stays the direct, tool-free answer it was.
+    let (reply, p) = t.turn("resume notes.md", vec![]);
+    assert!(p.len() <= 1 && reply.contains("notes.md"), "{} steps: {reply}", p.len());
+    u1_passive(&t.r);
+}
+
+#[test]
+fn a_spoken_name_never_hides_the_folder_the_stricter_rules_find() {
+    let (r, w) = u3_rig();
+    let base = std::env::temp_dir().join("topic-order");
+    let [dsm, dsm_2026, visual] = ["Ayudantias - DSM", "Ayudantias - DSM 2026", "pruebas-visuales-live"].map(|n| base.join(n));
+    let user = |target: &PathBuf| CodeTarget::Resolved { target: target.clone(), via: Via::User, actor: None };
+    let all = [r.folder.clone(), dsm.clone(), visual.clone()];
+    let said = "deja la ayudantia de dsm y revisa las pruebas visuales";
+    let target = resolve(said, &all, Some(&dsm));
+    assert_eq!(target, user(&visual));
+    assert_eq!(TurnTarget::also_named(said, &all, &target), [dsm.clone()], "the other named folder is still offered");
+    assert_eq!(resolve("revisa la ayudantia de dsm 2026", &[r.folder.clone(), dsm.clone(), dsm_2026.clone()], Some(&r.folder)), user(&dsm_2026));
+    // «main-repo» is not recognized itself: its name leads to its worktree.
+    assert_eq!(resolve("deja la ayudantia de dsm y vuelve a main-repo", &[dsm.clone(), w.0.clone()], Some(&dsm)), user(&w.0));
+}
+
+#[test]
+fn a_folder_inside_a_linked_worktree_is_not_pointed_to_by_loose_words() {
+    let (r, w) = u3_rig();
+    let inside = w.0.join("src-tauri");
+    std::fs::create_dir_all(&inside).unwrap();
+    let all = [r.folder.clone(), inside.clone()];
+    let said = "¿qué versión de tauri usamos?";
+    let target = resolve(said, &all, Some(&r.folder));
+    assert_eq!(target, CodeTarget::Resolved { target: r.folder.clone(), via: Via::Thread, actor: None });
+    assert!(TurnTarget::also_named(said, &all, &target).is_empty());
+    // A worktree whose repository is gone still has its `.git` file.
+    let orphan = w.1.join("lost-tree");
+    std::fs::create_dir_all(&orphan).unwrap();
+    std::fs::write(orphan.join(".git"), "gitdir: C:/nowhere/.git/worktrees/lost-tree\n").unwrap();
+    let all = [r.folder.clone(), orphan];
+    let target = resolve("esto está lost", &all, Some(&r.folder));
+    assert!(TurnTarget::also_named("esto está lost", &all, &target).is_empty());
+}
+
+#[test]
 fn leaving_the_current_project_by_name_still_reaches_the_other_named_folder() {
     let t = Topic::new();
     let (_, p) = t.turn("deja Aether, ahora revisa la ayudantia de dsm", vec![t.read_dsm(), u1_read(&t.r.folder, "notes.md")]);
@@ -115,7 +179,7 @@ fn folder_names_match_through_accents_plurals_and_linking_words_but_only_whole()
     assert_eq!(resolve("qué hay en matematicas", &all, Some(&aether)), user(&math));
     assert_eq!(resolve("qué hay en agent radar", &all, Some(&aether)), user(&radar));
     // Part of a name, its words apart, one everyday word, or a longer identifier is not the folder: the chat stays put.
-    for said in ["cuéntame el plan", "la ayudantia la da otro, no dsm", "la ayudantia de hoy", "una matematica", "qué hace agent-radar-history"] {
+    for said in ["cuéntame el plan", "la ayudantia la da otro, no dsm", "la ayudantia de hoy", "una matematica", "qué hace agent-radar-history", "qué hace agent_radar.rs"] {
         assert_eq!(resolve(said, &all, Some(&aether)), CodeTarget::Resolved { target: aether.clone(), via: Via::Thread, actor: None }, "{said}");
     }
 }

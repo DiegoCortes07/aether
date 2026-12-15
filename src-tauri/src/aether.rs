@@ -837,8 +837,6 @@ fn resolve_code_target(user: &str, recognized: &[PathBuf], aliases: &[(String, P
         for (name, path) in aliases {
             if let Some(known) = recognized.iter().find(|p| *p == path) { if named(&name.to_lowercase()) && !found.contains(&known) { found.push(known); } }
         }
-        // A main folder's whole name the way people say it («ayudantia de dsm» -> «Ayudantias - DSM»).
-        if found.is_empty() { found = folder_names::named_whole(user, recognized); }
         // Natural-language phrase match against worktree labels and mission slugs («pruebas visuales» -> «pruebas-visuales-live»).
         if found.is_empty() {
             for known in recognized {
@@ -866,6 +864,9 @@ fn resolve_code_target(user: &str, recognized: &[PathBuf], aliases: &[(String, P
                 }
             }
         }
+        // Last, a main folder's whole name the way people say it («ayudantia de dsm» -> «Ayudantias - DSM»): it never hides
+        // what the steps above find («deja la ayudantia de dsm y revisa las pruebas visuales»); `also_named` still offers it.
+        if found.is_empty() { found = folder_names::named_whole(user, recognized); }
         found
     } else { by_path };
     let tiers: Vec<(u8, &Bound)> = bounds.iter().filter_map(|b| b.focus.named_as_actor(user, selected).map(|tier| (tier, b))).collect();
@@ -3137,7 +3138,8 @@ impl Aether {
         let history = projected.as_ref();
         // A standalone local investigation has a bounded, tool-free answer in either chat transport.
         // Use the current user's input only; a continuation or injected option cannot authorize a new read.
-        if !continuing && delegation_only.is_none() && plan_tracker.is_empty()
+        // It reads one fixed folder, so a question that also points to another one («lee entrega3.md de dsm») is the model's.
+        if turn_target.also_named.is_empty() && !continuing && delegation_only.is_none() && plan_tracker.is_empty()
             && !self.plan.load(Ordering::SeqCst) && self.user_cut.load(Ordering::SeqCst) == 0
         {
             if let Some(request) = original.filter(|raw| raw.trim() == user.trim()).and_then(investigation_intent::request) {
@@ -3249,7 +3251,7 @@ impl Aether {
             seeded = n > 0;
             // A question about an agent whose session was read with its git state and tree already has every source such an
             // answer uses: its first step is the answer (S6: each further step was the model asking for the same again).
-            if seeded && status.is_none() && prefetch::answers_from_seeds(user, &seeds) { synthesis_only = true; }
+            if seeded && status.is_none() && turn_target.also_named.is_empty() && prefetch::answers_from_seeds(user, &seeds) { synthesis_only = true; }
             // What the code read shows without the model (S8): a function nothing calls, an id no page has, a held key that
             // repeats its action. Facts with their lines, so a review names them and never has to guess them.
             let lower = user.to_lowercase();
