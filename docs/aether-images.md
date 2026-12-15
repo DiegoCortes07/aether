@@ -14,7 +14,8 @@ image itself; one that does not receives what another reader saw in it, so it ca
 In the TUI chat input:
 
 - **`+ Adjuntar`** at the foot of the composer, or `/adjuntar`, opens the Windows file picker (several files at once).
-  `/adjuntar <path>` attaches that file, and is the only form on Linux and macOS.
+  `/adjuntar <path>` attaches that file, or several with their paths one after another as a drag leaves them, and is the only
+  form on Linux and macOS.
 - **Ctrl+V** pastes the clipboard's image when it holds no text. Windows Terminal keeps the press of Ctrl+V for its own
   paste, which does nothing with a picture, but the release of the key still arrives: AETHER pastes the image then.
 - **Alt+V** pastes the clipboard's image first (with no image, its text). A right click pastes the clipboard's text first
@@ -24,23 +25,32 @@ In the TUI chat input:
   not, to existing `.png`, `.jpg`, `.jpeg`, `.gif` or `.webp` files becomes one chip per file.
 - **Write the whole path of an image in the message** («¿qué ves en C:\fotos\a.png?»): the file is attached when a blank
   follows it, when it is pasted, or on Enter. The path stays in the text with its chip right after it; take the chip out
-  and the path is plain text again. Blanks in the name need no quotes. A relative path, a network path (`\\server\…`) or a
-  file that does not exist is only text, and so is every path of a `/` or `!` line.
+  and the path is plain text again. Blanks in the name need no quotes. A relative path, a network path (`\\server\…`, or the
+  letter of a mapped drive) or a file that does not exist is only text, and so is every path of a `/` or `!` line.
+
+When that Enter is the one that attaches the image, or the line break a paste ended with, and the model does not see it, or
+may not, the message waits: the rows over the text say who will read it, and a second Enter sends it. With a model that sees, one Enter is enough.
 
 While a message carries images, a row over the text lists them: number, name, dimensions, weight and a `✕` that takes the
-image out. An image that would not be sent is red, and the row under it says why. With a model that does not see, that
-row says who will read the images **before anything is sent**, with a button to choose another model:
+image out. An image that would not be sent is red, and a row of its own says why. With a model that does not see, a row
+says who will read the images **before anything is sent**, naming every provider they may reach if the first one fails,
+with a button to choose another model:
 
 ```text
 ▎ #1 captura.png 1920×1080 240 KB ✕
-▎ DeepSeek V4 Pro no ve imágenes: la leerá Claude Sonnet 5.5.  Cambiar modelo
+▎ DeepSeek V4 Pro no ve imágenes: la leerá Claude Sonnet 5.5 (si falla, AGY o Codex).  Cambiar modelo
 ❯ ¿qué error sale aquí? [Image #1]
 ```
 
 Each image is one `[Image #N]` chip in the input. Enter sends the words with the marker `[Imagen #N]` where each chip
 stood (N counts the message's images in the order they stand) and the files' paths apart. A message queued while a turn
 runs keeps its images, Up takes it back with its chips, and `/retry` sends the images again. A message recalled from the
-history (Up on an empty input with nothing queued) comes back as text: its markers no longer carry the images.
+history (Up on an empty input with nothing queued) comes back as text: its markers no longer carry the images, except where
+the path of the file is written before the marker; that image is attached again in the marker's place.
+
+The images a chat already has can reach a reader too: by `/retry`, a queued message or a question about an earlier image.
+So when a model that does not see is chosen in a chat with images, a row of the conversation names who reads them, once for
+each model and choice of reader.
 
 ## Formats and limits
 
@@ -76,7 +86,8 @@ per-message count, and total-byte limits apply to each saved message and to each
 the user-turn deletion trigger. Unbound turns and private API turns do not save image rows. On follow-ups, new selections take priority. Recent historical images fit in the remaining budget, newest turn first.
 They can therefore reach the next selected model. Vision-enabled native APIs
 receive them with the original message; CLI transports label earlier blocks as
-history. A model that does not see gets only the readings already made of them, never a new one nobody asked for. A fork or clone receives only the selected transcript prefix.
+history. A model that does not see gets the readings already made of them; one that was never read is read only when the
+model asks for it with `look_at_image`, by the reader the chat named. A fork or clone receives only the selected transcript prefix.
 
 ## Which models see
 
@@ -96,7 +107,8 @@ In the model list (`/model`) a model that does not see says `sin visión`.
 
 Where the catalogue says nothing, a few rules of what providers document apply (every Claude and AGY model sees, the
 DeepSeek ones that take screenshots do and the others do not, `gemini-*` sees). Any other model is `Unknown`: it gets the
-image, and when its provider turns the request down the turn is repeated once in words. If that works, the model counts as
+image, and when its provider turns the request down (not when it is down or out of quota) the turn is repeated once in
+words. If that works, the model counts as
 blind until AETHER restarts.
 
 ## When the model does not see
@@ -110,17 +122,18 @@ as data that gives no orders, and the chat says who wrote it («Claude Sonnet 5.
   | Choice | Reader |
   | --- | --- |
   | `/vision auto` (default) | the first CLI the user is signed in to that sees: Claude Code, AGY, Codex. If it fails, the next one; last, Windows |
-  | `/vision <engine> [model]` | that one; if it fails, Windows |
+  | `/vision <engine> [model]` | that one; if it fails, Windows. An engine that cannot carry an image in a single call (`deepseek`) is refused |
   | `/vision texto` | only the text recognition of Windows, on this computer |
   | `/vision off` | nobody: the model reads the note below and says it cannot see |
 
 - **Once per image.** A reading is remembered while AETHER runs (the last 24), so a later question about the same image costs
   no second call. When the reading does not answer it, the model asks with the read-only tool `look_at_image`.
-- **What it costs.** A reading by a CLI is one more call on that account, at a low effort. The text recognition of Windows
+- **What it costs.** A reading by a CLI is one more call on that account, at a low effort, of 90 seconds at most; all the
+  readers asked for one reading share 120. The text recognition of Windows
   (`Windows.Media.Ocr`, through Windows PowerShell) costs nothing and sends nothing, but gives only the text: no shapes, no
   colours. It uses the recognition languages installed in Windows.
 - **The `local` engine.** A chat on a local model never hands an image to a cloud reader, whatever `/vision` says: only
-  another local model or Windows reads it.
+  another local model or Windows reads it. That holds until the turn ends, even if another engine is chosen meanwhile.
 
 ## How the image travels
 
@@ -165,7 +178,7 @@ probe is performed by fixture tests.
 
 An attached image goes to the chosen engine's provider exactly like the message text: to Anthropic, OpenAI, Google
 (AGY, Gemini), the compat API the user configured, or a local server. When that engine's model does not see, the image and
-the question go instead to the reader, which the composer names before the message is sent; `/vision texto` keeps them on
+the question go instead to the reader, which the composer names before the message is sent, with those that follow if it fails; `/vision texto` keeps them on
 this computer and `/vision off` sends them nowhere. What a reader writes passes through the same redaction of secrets as any
 tool result. Pasted images stay in the data root's `pastes` folder; the copies the CLIs and Windows read as files live only
 for their run.
@@ -201,6 +214,6 @@ model gets the reading marked as data.
   that provider's usual error.
 - The release of Ctrl+V reaches AETHER in Windows Terminal (its source forwards every key release, bound or not). Another
   terminal that keeps both leaves Alt+V and `+ Adjuntar`.
-- A message recalled from the input history carries its markers as text only.
-- Codex reads images from files: each turn writes them as `aether-image-*` next to its working files and deletes them
-  when the turn ends; if AETHER dies mid-turn they stay behind.
+- A message recalled from the input history carries its markers as text only, unless the file's path is written before them.
+- Codex, OpenCode (when it is asked once) and the text recognition of Windows read images from files: each run writes them
+  as temporary copies and deletes them when it ends; if AETHER dies mid-run they stay behind.

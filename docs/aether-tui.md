@@ -3091,9 +3091,10 @@ image: formats, limits, which engines see it and the fallback are in [docs/aethe
   absolute paths, quoted or not, to existing `.png`, `.jpg`, `.jpeg`, `.gif` or `.webp` files becomes one `[Image #N]`
   chip per file (`clipboard::image_path`, `attachments::only_images`); dragging a file onto Windows Terminal pastes its
   path. Anything else pastes as text, and an image it names by its whole path is attached next to that path
-  (`State::attach_written`).
+  (`State::attach_written`). In a `/` or `!` line every pasted path stays text: it is an argument.
 - **The rows over the text** (`tui/attachments.rs`): the images of the line with their size and a `✕`, then who will read
-  them when the model does not see. They take rows of the input bar, at most the ones that leave one for the text.
+  them when the model does not see and why one would not be sent. They take rows of the input bar, at most the ones that
+  leave one for the text. An Enter that attaches an image the model does not see waits for a second one (`State::held`).
 - **`+ Adjuntar` and `/adjuntar`** open the Windows file picker in a process of its own (`aether-tui --pick-images`).
 - Refused, with one sentence in the chat's note and nothing inserted or written: another layout (paletted, 16-bit,
   compressed, an embedded PNG or JPEG) «La imagen del portapapeles tiene un formato que no se puede pegar.»; more than
