@@ -49,6 +49,13 @@ complete typed exchange cannot be safely fitted. This avoids inventing
 reasoning blocks or splitting a call from its result. The original transcript
 is unchanged whichever projection fits.
 
+In the text projection, the fixed rules and recent history come before
+the rolling memory summary, read receipts and live world. Appending an
+exchange can therefore reuse the previous history up to its closing tag,
+even when the excerpt count changes. The summary is still untrusted data.
+Refitting, editing or sliding the history window can break that prefix.
+The local `cache_prefix_` tests measure shared bytes, not provider cache hits.
+
 ## What can cross a turn?
 
 | Source | Projection | Lifetime |
