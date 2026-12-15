@@ -280,6 +280,11 @@ fn known(engine: &str) -> impl Iterator<Item = &'static Model> {
     listed.iter().chain(seed(catalogue(engine)).iter().filter(move |s| !listed.iter().any(|m| m.name == s.name)))
 }
 
+/// Whether `model` is one of the names AETHER ships for `engine`, listed now or not.
+pub(crate) fn is_seeded(engine: &str, model: &str) -> bool {
+    seed(catalogue(engine)).iter().any(|m| m.name == model)
+}
+
 /// Only currently listed names, in picker order.
 pub fn names(engine: &str) -> Vec<&'static str> {
     models_for(engine).iter().map(|m| m.name).collect()

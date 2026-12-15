@@ -116,6 +116,8 @@ impl Provider for CompatProvider {
     fn run_streaming(&self, prompt: &str, stop: &AtomicBool, limits: &Limits, delta: &mut dyn FnMut(&str)) -> Result<ProviderReply, AssistantError> {
         self.complete(prompt, &[], stop, limits, Some(delta))
     }
+    fn takes_images(&self) -> bool { true }
+
     fn run_streaming_with_images(&self, prompt: &str, images: &[ImageInput], stop: &AtomicBool, limits: &Limits, delta: &mut dyn FnMut(&str)) -> Result<ProviderReply, AssistantError> {
         self.complete(prompt, images, stop, limits, Some(delta))
     }

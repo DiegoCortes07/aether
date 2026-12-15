@@ -362,3 +362,17 @@ fn a_429_inside_a_path_or_an_id_is_not_a_rate_limit() {
         assert!(provider_error(raw).message.contains("límite"), "{raw}");
     }
 }
+
+/// docs/aether-images.md: each image is a file of the run, named by `--image=` and gone when it ends.
+#[test]
+fn images_go_as_files_of_the_run_that_are_removed_after_it() {
+    let (p, dir) = fake("const fs=require('fs');const files=argv.filter(a=>a.startsWith('--image=')).map(a=>a.slice(8));reply(JSON.stringify({files,held:files.map(f=>fs.readFileSync(f,'utf8')),last:argv[argv.length-1],input}));");
+    let _cleanup = Tmp(dir);
+    let images = [ImageInput { media_type: "image/png", bytes: b"uno".to_vec() }, ImageInput { media_type: "image/webp", bytes: b"dos".to_vec() }];
+    let reply = p.run_streaming_with_images("¿qué ves?", &images, &AtomicBool::new(false), &limits(), &mut |_| {}).unwrap();
+    let seen: Value = serde_json::from_str(&reply.response).unwrap();
+    assert_eq!((&seen["held"], &seen["last"], &seen["input"]), (&serde_json::json!(["uno", "dos"]), &serde_json::json!("-"), &serde_json::json!("¿qué ves?")));
+    let files: Vec<PathBuf> = seen["files"].as_array().unwrap().iter().map(|f| PathBuf::from(f.as_str().unwrap())).collect();
+    assert_eq!(files.iter().map(|f| f.extension().unwrap().to_str().unwrap()).collect::<Vec<_>>(), ["png", "webp"]);
+    assert!(files.iter().all(|f| !f.exists()), "{files:?}");
+}

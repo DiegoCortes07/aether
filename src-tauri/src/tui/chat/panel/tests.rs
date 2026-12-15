@@ -2022,6 +2022,36 @@ fn an_unknown_model_writes_nothing_lists_the_valid_ones_and_never_echoes_the_tex
     assert_eq!(panel.engine_label().as_deref(), Some("deepseek · deepseek-flash · none"), "still the old model on screen");
 }
 
+/// docs/aether-images.md: the images a chat already has reach nobody who was not named. The conversation says who as soon
+/// as a model that does not see is chosen, once for each, before `/retry`, a queued message or a question sends anything;
+/// whole, in the default interface too, whose note is cut to one line.
+#[test]
+fn choosing_a_model_that_does_not_see_says_who_reads_the_images_of_this_chat() {
+    let (_dir, _db, mut panel) = real_panel();
+    let assistant = panel._backend.as_ref().unwrap().assistant.clone();
+    assistant.set_text_reader(Some(|_, _| Ok(String::new())));
+    let told = |panel: &Panel| panel.log.entries().filter(|entry| matches!(entry, Entry::Notice(text) if text.contains("las de este chat las leerá"))).count();
+    // The engine's other model sees.
+    panel.run_command("provider deepseek");
+    panel.run_command("model deepseek-v4-pro");
+    assert_eq!(told(&panel), 0, "a chat without images says nothing");
+    panel.run_command("provider claude");
+    panel.log.push(Entry::User(super::super::Sent::at("mira [Imagen #1]", 1)));
+    panel.run_command("provider deepseek");
+    assert_eq!(told(&panel), 1);
+    for (w, h) in [(91, 30), (60, 30)] {
+        let shown = rail_rows(w, h, &panel).0.iter().map(|row| text_of(row).trim().to_owned()).collect::<Vec<_>>().join(" ");
+        let words = shown.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(words.contains("no ve imágenes: las de este chat las leerá Windows (solo el texto)."), "{w}: {words}");
+    }
+    panel.run_command("effort");
+    assert_eq!(told(&panel), 1, "once");
+    panel.run_command("vision off");
+    assert_eq!(told(&panel), 1, "nobody gets them");
+    panel.run_command("model deepseek-flash");
+    assert_eq!(told(&panel), 1, "one that sees");
+}
+
 #[test]
 fn chat_only_model_leaves_defaults_untouched_and_can_be_cleared() {
     let (_dir, db, mut panel) = real_panel();

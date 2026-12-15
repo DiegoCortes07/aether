@@ -90,7 +90,11 @@
 //!    `[Imagen #N]` (N counts the message's images in the order they stand; a space between it and a word that touches
 //!    it) and the files' paths apart, in that order (`take_images`), for the engine to attach (aether-documents-and-images
 //!    S4). A queued message taken back gets its chips again (`take_back_with_images`). No modal, secret entry or history
-//!    search takes one (`takes_image`).
+//!    search takes one (`takes_image`). An image file the line names by its whole path is attached too, its chip right
+//!    after the path: when a blank ends it, when it is pasted and on Enter (`attach_written`); taking that chip out keeps
+//!    the path as plain text. When that Enter is the one that attaches it, or the end of a paste, and the model does not see,
+//!    the message waits for another Enter, with who will read the image on screen. The composer lists what is attached over the line
+//!    (`tui::attachments`).
 //!
 //! 15. Copy without the mouse (terminal-manager S5), in navigation focus: `y` is `CopyReply` (AETHER's last reply) and
 //!    `Y` is `CopyCode` (the last fenced code block of that reply, without its fences). The loop runs the chat's own
@@ -554,6 +558,10 @@ pub(crate) struct State {
     submitted: Option<Draft>,
     /// The paths of the image chips of the plain message just sent, in marker order (`take_images`).
     sent_images: Vec<String>,
+    /// Whether the model that answers sees images, and who reads them if not; the loop sets it before each frame.
+    pub(crate) eyes: Option<super::attachments::Eyes>,
+    /// Enter attached an image the line named and waits for another one: who reads it had not been on screen yet.
+    pub(crate) held: bool,
     /// The first row of the help window in view (rule 10).
     help_scroll: usize,
     /// The document the help window shows instead of the help (`h` on the radar, rule 21: what AETHER sent the selected
@@ -574,7 +582,7 @@ pub(crate) struct State {
     /// on screen, and empty when no selector is open. The loop sets it before every key.
     pub(crate) choices: Vec<Option<Choice>>,
     /// The key being handled is a line break a keystroke paste ended with, not one the user pressed (the loop sets it
-    /// before every key): it never runs a `!` line (rule 24).
+    /// before every key): it never runs a `!` line (rule 24) nor sends an image the model does not see (rule 14).
     pub(crate) burst_break: bool,
     /// Messages waiting in the chat's queue (rule 19); the loop sets it before every key.
     pub(crate) queued: usize,
@@ -681,6 +689,13 @@ fn image_marker(n: usize) -> String {
     format!("[Imagen #{n}]")
 }
 
+/// How long the `image_marker` at the start of `text` is, the blanks before it included; 0 without one.
+fn marker_len(text: &str) -> usize {
+    let marker = text.trim_start_matches(' ');
+    let end = marker.find(']').filter(|end| marker[..*end].strip_prefix("[Imagen #").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())));
+    end.map_or(0, |end| text.len() - marker.len() + end + 1)
+}
+
 /// What text chip `n` (from 1) reads in the input: its lines after the first, or its characters when it is one line.
 fn chip_label(n: usize, text: &str) -> String {
     let body = text.trim_matches('\n');
@@ -731,6 +746,8 @@ struct Chip {
     text: String,
     image: bool,
     number: usize,
+    /// What the composer says of an image.
+    facts: super::attachments::Facts,
 }
 
 /// What a paste becomes: `\r\n` and a lone `\r` are `\n`, and every control character but `\n` and Tab goes, as do
@@ -823,7 +840,7 @@ impl State {
             input.push_str(&rest[..at]);
             input.push(sentinel);
             let number = self.chips.iter().filter(|chip| chip.image).count() + 1;
-            self.chips.push(Chip { text: path.clone(), image: true, number });
+            self.chips.push(Chip { text: path.clone(), image: true, number, facts: super::attachments::Facts::of(path) });
             rest = &rest[at + marker.len()..];
         }
         input.push_str(rest);
@@ -1015,11 +1032,64 @@ impl State {
 
     /// Puts a new chip of `text` at the cursor; false when no sentinel is left for it.
     fn insert_chip(&mut self, text: String, image: bool) -> bool {
-        let Some(sentinel) = chip_char(self.chips.len()) else { return false };
-        let number = self.chips.iter().filter(|chip| chip.image == image).count() + 1;
-        self.chips.push(Chip { text, image, number });
+        let Some(sentinel) = self.new_chip(text, image) else { return false };
         self.insert(sentinel);
         true
+    }
+
+    /// A new chip of `text`, not yet in the line: its sentinel.
+    fn new_chip(&mut self, text: String, image: bool) -> Option<char> {
+        let sentinel = chip_char(self.chips.len())?;
+        let number = self.chips.iter().filter(|chip| chip.image == image).count() + 1;
+        let facts = if image { super::attachments::Facts::of(&text) } else { Default::default() };
+        self.chips.push(Chip { text, image, number, facts });
+        Some(sentinel)
+    }
+
+    /// The images of the line, in the order they stand: the number each one reads and what the composer says of it.
+    pub(crate) fn attachments(&self) -> Vec<(usize, &super::attachments::Facts)> {
+        self.input.chars().filter_map(chip_index).filter_map(|i| self.chips.get(i)).filter(|chip| chip.image).map(|chip| (chip.number, &chip.facts)).collect()
+    }
+
+    /// Takes the `nth` image (from 0) out of the line: one undo step.
+    pub(crate) fn detach(&mut self, nth: usize) -> Action {
+        let Some((at, c)) = self.input.char_indices().filter(|(_, c)| chip_index(*c).and_then(|i| self.chips.get(i)).is_some_and(|chip| chip.image)).nth(nth) else { return Action::None };
+        self.checkpoint(false);
+        self.input.remove(at);
+        if self.cursor > at { self.cursor -= c.len_utf8(); }
+        self.edited();
+        Action::Redraw
+    }
+
+    /// Attaches the image files the message names by their whole path (rule 14), each one once in a draft: the chip goes
+    /// right after the path, which stays as it was written. One undo step; as many as a message may carry.
+    pub(crate) fn attach_written(&mut self) -> bool {
+        if !self.writes_message() { return false; }
+        let room = crate::aether::images::MAX_IMAGES.saturating_sub(self.attachments().len());
+        let mut found = Vec::new();
+        for (range, path) in super::attachments::written(&self.input) {
+            if found.len() < room && !self.chips.iter().any(|chip| chip.image && chip.text == path) && !found.iter().any(|(_, _, seen)| *seen == path) {
+                // A message taken from the history reads the marker its image had: the chip takes its place.
+                found.push((range.end, marker_len(&self.input[range.end..]), path));
+            }
+        }
+        if found.is_empty() { return false; }
+        self.checkpoint(false);
+        let (mut put, mut cut) = (0, 0);
+        for (at, marker, path) in found {
+            let Some(sentinel) = self.new_chip(path, true) else { break };
+            let at = at + put - cut;
+            self.input.replace_range(at..at + marker, sentinel.encode_utf8(&mut [0; 4]));
+            if self.cursor >= at { self.cursor = self.cursor.max(at + marker) - marker + sentinel.len_utf8(); }
+            (put, cut) = (put + sentinel.len_utf8(), cut + marker);
+        }
+        self.edited();
+        true
+    }
+
+    /// Whether the input holds a message being written, not a command nor a shell line, whose paths are arguments.
+    pub(crate) fn writes_message(&self) -> bool {
+        self.takes_image() && self.focus == Focus::Input && !self.command_mode && !self.input.starts_with(['/', SHELL_BANG])
     }
 
     /// Whether a pasted image can become a chip now (rule 14): no modal, secret entry or history search is open. The
@@ -1259,6 +1329,7 @@ impl State {
     /// Esc hid shows its mentions again once it is edited (rule 23).
     fn edited(&mut self) {
         self.choice = 0;
+        self.held = false;
         self.mention_off = None;
         if self.input.is_empty() {
             self.preview_off = false;
@@ -1821,6 +1892,7 @@ impl State {
             // A `!` typed first on a message line is the typed `!` of a shell line (rule 24).
             let typed_bang = c == '!' && self.cursor == 0 && !self.command_mode;
             self.insert(if typed_bang { SHELL_BANG } else { c });
+            if c == ' ' { self.attach_written(); }
             return Action::Redraw;
         }
         if !plain(key.modifiers) {
@@ -2056,6 +2128,7 @@ impl State {
             }
         }
         self.typing_run = typing;
+        self.held = false;
     }
 
     /// Ctrl+Z: the line as it was before the last edit.
@@ -2169,6 +2242,13 @@ impl State {
         }
         if let Some(why) = self.shell_refusal() {
             return Action::ShellRefused(why);
+        }
+        // An image attached by this very Enter, or by the paste this Enter was the end of, has not been seen with who reads
+        // it: the next Enter sends it.
+        let unseen = self.attach_written() || self.burst_break && self.writes_message() && !self.attachments().is_empty();
+        if unseen && self.eyes.as_ref().is_some_and(|eyes| eyes.sight != crate::assistant::vision::Sight::Yes) {
+            self.held = true;
+            return Action::Redraw;
         }
         let text = self.text();
         self.sent_images.clear();

@@ -32,6 +32,11 @@ pub fn run(command: Command, stop: &AtomicBool, timeout: Duration, cap: usize) -
 /// the job kill on timeout/stop/return closes the pipe and ends that thread.
 pub fn run_with_input(command: Command, input: &[u8], stop: &AtomicBool, timeout: Duration, cap: usize) -> Result<Output, Failure> {
     if input.len() > MAX_INPUT { return Err(Failure::Oversize); }
+    run_with_message(command, input, stop, timeout, cap)
+}
+
+/// `run_with_input` for a message that carries images inside, whose size its caller already bounded.
+pub(crate) fn run_with_message(command: Command, input: &[u8], stop: &AtomicBool, timeout: Duration, cap: usize) -> Result<Output, Failure> {
     if stop.load(std::sync::atomic::Ordering::SeqCst) { return Err(Failure::Stopped); }
     #[cfg(windows)] { windows::execute(command, Some(input), stop, timeout, cap) }
     #[cfg(unix)] { unix::execute(command, Some(input), stop, timeout, cap) }

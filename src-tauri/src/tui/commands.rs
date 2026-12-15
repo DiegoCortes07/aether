@@ -56,13 +56,15 @@ pub(crate) const KEY: &str = "key";
 pub(crate) const KEYS: &str = "keys";
 /// The word that opens «Cambios» (`tui::changes`), as `c` on the radar does; the loop answers it.
 pub(crate) const CHANGES: &str = "changes";
+/// The word that attaches images to the message being written (`tui::attachments`), as «+ Adjuntar» does; the loop answers it.
+pub(crate) const ATTACH: &str = "adjuntar";
 
 /// Full help and execution help; keep the popup descriptions short.
 pub(crate) const PROVIDER_USAGE: &str = "/provider <motor>: auto | deepseek | agy | claude | openai | opencode | anthropic-api | openai-api | local | openrouter | groq | kimi | zai | gemini";
 pub(crate) const API_HELP: &str = "anthropic-api y openai-api: facturación por clave API (no sesión CLI). Guarda tu clave con /key anthropic o /key openai y elige modelo con /model y /effort. El chat guarda el historial localmente al cambiar de proveedor. /prompt guardar no guarda mensajes de API directa. local: un servidor en tu propio PC (Ollama), sin clave ni cobro; solo si lo eliges, nunca entra en auto ni en el respaldo. Elige su modelo con /model <nombre>. openrouter: API compatible con OpenAI, facturación en tu cuenta de OpenRouter (AETHER no estima el gasto); guarda tu clave con /key openrouter y elige el modelo con /model <proveedor/modelo>; solo si lo eliges, nunca entra en auto. groq, kimi, zai y gemini funcionan igual: /key groq, /key kimi (o moonshot), /key zai o /key gemini, y /model <nombre>.";
 
 /// `clear` stays the last row: the key machine's tests walk the table up to it.
-pub(crate) const COMMANDS: [Command; 77] = [
+pub(crate) const COMMANDS: [Command; 79] = [
     Command { name: "provider", usage: "/provider <motor>", about: "abre el selector de proveedor", takes_args: true },
     Command { name: KEY, usage: "/key deepseek|anthropic|openai|opencode-go", about: "guarda una API key con entrada oculta; sin motor, elige el proveedor en una lista", takes_args: true },
     Command { name: "login", usage: "/login openai", about: "inicia sesión con OpenAI (Codex)", takes_args: true },
@@ -147,6 +149,9 @@ pub(crate) const COMMANDS: [Command; 77] = [
     Command { name: "tree", usage: "/tree [id]", about: "muestra las conversaciones relacionadas; vuelve con /resume <id>", takes_args: true },
     Command { name: "fork", usage: "/fork [número de mensaje]", about: "lista los mensajes numerados o abre una rama nueva hasta el mensaje elegido", takes_args: true },
     Command { name: "clone", usage: "/clone", about: "clona la conversación completa en una nueva", takes_args: false },
+    // Last of their letters: `/a` and `/v` keep the completions they had.
+    Command { name: ATTACH, usage: "/adjuntar [ruta]", about: "adjunta imágenes al mensaje: elige los archivos, o di la ruta de uno", takes_args: true },
+    Command { name: "vision", usage: "/vision [auto|texto|off|<motor> [modelo]]", about: "quién lee las imágenes cuando el modelo no las ve (se guarda)", takes_args: true },
     Command { name: "clear", usage: "/clear", about: "limpia el chat y oculta el radar", takes_args: false },
 ];
 

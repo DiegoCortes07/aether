@@ -414,3 +414,29 @@ fn a_429_inside_a_path_or_an_id_is_not_a_rate_limit() {
         assert!(provider_error(raw).message.contains("límite"), "{raw}");
     }
 }
+
+/// docs/aether-images.md: a message with images goes as one stream-json message with its image blocks before the text, under
+/// the same guard flags; the answer is the stream's, held to the same single toolless turn.
+#[test]
+fn images_go_as_blocks_of_one_stream_json_message_with_every_guard_flag() {
+    let images = [ImageInput { media_type: "image/png", bytes: b"abc".to_vec() }, ImageInput { media_type: "image/gif", bytes: vec![0; 2_000_000] }];
+    let ask = |body: &str| {
+        let (p, dir) = fake(body);
+        let _cleanup = Tmp(dir);
+        p.run_streaming_with_images("¿qué ves?", &images, &AtomicBool::new(false), &limits(), &mut |_| {})
+    };
+    let reply = ask("const m=JSON.parse(input);m.message.content[1].source.data=m.message.content[1].source.data.length;console.log(JSON.stringify({type:'system',subtype:'init'}));ok(JSON.stringify({argv,m,lines:input.trim().split('\\n').length}));").unwrap();
+    let seen: Value = serde_json::from_str(&reply.response).unwrap();
+    let mut expected: Vec<&str> = vec!["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"];
+    expected.extend(&EXPECTED_ARGV[3..]);
+    assert_eq!(seen["argv"], serde_json::json!(expected));
+    assert_eq!(seen["lines"], 1);
+    assert_eq!(seen["m"], serde_json::json!({"type": "user", "message": {"role": "user", "content": [
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "YWJj"}},
+        {"type": "image", "source": {"type": "base64", "media_type": "image/gif", "data": 2_666_668}},
+        {"type": "text", "text": "¿qué ves?"},
+    ]}}), "whole, however large");
+    let used = ask("console.log(JSON.stringify({type:'assistant',message:{content:[{type:'tool_use',name:'Read',input:{}}]}}));ok('LEAKED');").unwrap_err();
+    assert_eq!(used.code, "tool_use");
+    assert_eq!(ask("console.log('not json');ok('x');").unwrap_err().code, "unsupported");
+}

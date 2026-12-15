@@ -580,6 +580,19 @@ fn a_free_engine_lists_discovered_models_without_marking_a_default() {
 }
 
 #[test]
+fn a_model_known_not_to_see_images_is_marked_and_a_doubt_is_not() {
+    use crate::assistant::discovery::{self, Found, Snapshot, Source};
+    let found = |id: &str| Found { id: id.into(), display: None, efforts: None, default_effort: None };
+    let vision = [("vendor/sees".to_owned(), true), ("vendor/blind".to_owned(), false)].into_iter().collect::<discovery::Sights>();
+    let _guard = discovery::inject_snapshot(Source::OpenCode, Snapshot {
+        list: Some(vec![found("vendor/sees"), found("vendor/blind"), found("vendor/unsaid")].into()), vision: vision.into(), ..Default::default()
+    });
+    let p = models_step("opencode", None);
+    let marked: Vec<bool> = (0..p.len()).map(|i| text(&p, i).contains("(sin visión)")).collect();
+    assert_eq!(marked, [false, true, false], "{:?}", (0..p.len()).map(|i| text(&p, i)).collect::<Vec<_>>());
+}
+
+#[test]
 fn going_back_returns_to_the_providers_on_the_one_that_was_opened_and_closes_nothing_else() {
     let mut p = models_step("deepseek", None);
     let from = p.cursor;

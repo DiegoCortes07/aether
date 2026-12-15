@@ -3073,7 +3073,8 @@ image: formats, limits, which engines see it and the fallback are in [docs/aethe
   with neither the chat's note says «El portapapeles no tiene ninguna imagen ni texto que pegar.»
 - **A right click** keeps pasting the clipboard's text first, as it always did (Excel and Word put a picture of the
   copied cells next to their text, and the text is what that paste meant); a clipboard with only an image pastes the
-  image. Ctrl+V, where a terminal lets it through, does the same.
+  image. Ctrl+V, where a terminal lets it through, does the same; where the terminal keeps the press and pastes nothing
+  (Windows Terminal with a picture), the release of the key, which does arrive, does it.
 - The image is read as `CF_DIBV5` (else `CF_DIB`): 24- and 32-bit `BI_RGB`, 32-bit `BI_BITFIELDS` (masks after a
   40-byte header or inside a V2–V5 header), bottom-up or top-down, a colour table skipped (`tui/clipboard/dib.rs`). A
   32-bit image whose alpha is 0 everywhere is taken as opaque. It is encoded as an RGBA PNG (the `png` crate) and written
@@ -3086,10 +3087,15 @@ image: formats, limits, which engines see it and the fallback are in [docs/aethe
   order they stand, from 1; a space between it and a word that touches it) and the files' paths apart, in that order,
   for the engine to attach (`keys::State::take_images`). A queued message taken back with Up gets its chips again. The
   secret entry, the history search and the modals take no image.
-- **A dragged file or a pasted path**: a paste (bracketed, Ctrl+V, a right click or a keystroke paste) that is nothing
-  but one absolute path, quoted or not, to an existing `.png`, `.jpg`, `.jpeg`, `.gif` or `.webp` file becomes the same
-  `[Image #N]` chip (`clipboard::image_path`); dragging a file onto Windows Terminal pastes its path. Anything else pastes
-  as text.
+- **Dragged files or pasted paths**: a paste (bracketed, Ctrl+V, a right click or a keystroke paste) that is nothing but
+  absolute paths, quoted or not, to existing `.png`, `.jpg`, `.jpeg`, `.gif` or `.webp` files becomes one `[Image #N]`
+  chip per file (`clipboard::image_path`, `attachments::only_images`); dragging a file onto Windows Terminal pastes its
+  path. Anything else pastes as text, and an image it names by its whole path is attached next to that path
+  (`State::attach_written`). In a `/` or `!` line every pasted path stays text: it is an argument.
+- **The rows over the text** (`tui/attachments.rs`): the images of the line with their size and a `✕`, then who will read
+  them when the model does not see and why one would not be sent. They take rows of the input bar, at most the ones that
+  leave one for the text. An Enter that attaches an image the model does not see waits for a second one (`State::held`).
+- **`+ Adjuntar` and `/adjuntar`** open the Windows file picker in a process of its own (`aether-tui --pick-images`).
 - Refused, with one sentence in the chat's note and nothing inserted or written: another layout (paletted, 16-bit,
   compressed, an embedded PNG or JPEG) «La imagen del portapapeles tiene un formato que no se puede pegar.»; more than
   50 MB of RGBA or 32 768 pixels on a side (a 4K screenshot is about 33 MB) «La imagen del portapapeles es demasiado

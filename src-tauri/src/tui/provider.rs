@@ -40,7 +40,7 @@ use super::keys::Dir;
 use super::select::{self, Brand, Columns, Item};
 use super::theme;
 use crate::assistant::engine::{capabilities, EngineCapability};
-use crate::assistant::{discovery, models, registry};
+use crate::assistant::{discovery, models, registry, vision};
 use ratatui::buffer::Buffer;
 use std::{borrow::Cow, cell::Cell};
 use ratatui::layout::Rect;
@@ -120,6 +120,8 @@ struct ModelRow {
     efforts: &'static [&'static str],
     /// The configured default, if the source still lists it.
     default: bool,
+    /// It is known not to see images (`assistant::vision`).
+    blind: bool,
     /// A launch choice: what AETHER recommends for the task.
     recommended: bool,
     /// The brand of what it stands for: the agent of a model (its provider when the id names one), the agent of a choice.
@@ -149,7 +151,7 @@ fn level_meter<L: AsRef<str>>(i: usize, levels: &[L], brand: Brand) -> Vec<selec
 impl ModelRow {
     /// A row with nothing marked.
     fn plain(name: impl Into<Cow<'static, str>>, display: impl Into<Cow<'static, str>>) -> Self {
-        Self { name: name.into(), display: display.into(), efforts: &[], default: false, recommended: false, icon: None, cells: Vec::new(), path: false, then: "", note: String::new() }
+        Self { name: name.into(), display: display.into(), efforts: &[], default: false, blind: false, recommended: false, icon: None, cells: Vec::new(), path: false, then: "", note: String::new() }
     }
 
     /// What a search looks in: its name, its id and what is said of it.
@@ -228,6 +230,8 @@ const GROUP_HINT: &str = "Tab filtra";
 const ACTUAL: &str = "✓ actual";
 const REQUESTED: &str = "✓ solicitado";
 const BY_DEFAULT: &str = "predeterminado";
+/// The mark of a model that does not see images: another one reads them for it (`/vision`).
+const BLIND: &str = "sin visión";
 /// What marks what is recommended: the row (with what it is recommended for after it, `ModelStep::why`), the button of a
 /// filter that holds it, the tab of the agent the router puts first for the task.
 const STAR: &str = "★ ";
@@ -1022,12 +1026,13 @@ impl Picker {
         true
     }
 
-    fn provider_rows(engine: &str, models: &'static [models::Model]) -> impl Iterator<Item = ModelRow> + Clone {
+    fn provider_rows(engine: &'static str, models: &'static [models::Model]) -> impl Iterator<Item = ModelRow> + Clone {
         let default = models::default_model(engine);
         let brand = select::brand(engine);
         models.iter().map(move |m| ModelRow {
             icon: Some(model_brand(brand, m.name)),
             default: Some(m.name) == default, efforts: m.efforts, path: m.display.contains('/'),
+            blind: vision::sight(engine, m.name) == vision::Sight::No,
             cells: if m.display == m.name { Vec::new() } else { vec![quiet(m.name)] }, ..ModelRow::plain(m.name, m.display)
         })
     }
@@ -1174,6 +1179,7 @@ impl Picker {
             }
             item.cells.clone_from(&row.cells);
             if row.default { item.marks.push((BY_DEFAULT.to_owned(), theme::MUTED)); }
+            if row.blind { item.marks.push((BLIND.to_owned(), theme::MUTED)); }
             if step.saved.as_deref() == Some(row.name.as_ref()) {
                 let (mark, ink) = if step.launch.is_some() { (REQUESTED, theme::CYAN) } else { (ACTUAL, theme::GOLD) };
                 item.marks.push((mark.to_owned(), ink));

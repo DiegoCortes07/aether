@@ -312,10 +312,11 @@ Accounting lands where the envelope's calls of the same engine land, once per an
 
 ## Images in a message
 
-A chat message can carry images (aether-documents-and-images S4). Each engine row says whether its native turn sends
-them (`EngineInfo::vision`): Claude Code (stream-json image blocks), Codex (`--image=<file>` per image), AGY (ACP image
-blocks when its `initialize` advertises them), the Anthropic, OpenAI and compat APIs (their own image blocks) do; DeepSeek
-and OpenCode do not, and their model reads a fixed note that it cannot see them. Formats, limits and privacy:
+A chat message can carry images (aether-documents-and-images S4) with every engine. Whether a model sees them is read from its
+provider's own catalogue (`assistant::vision`), model by model. One that sees gets the images: Claude Code (stream-json image
+blocks), Codex (`--image=<file>` per image), AGY and OpenCode (ACP image blocks when their `initialize` advertises them), the
+direct APIs (their own image blocks). One that does not gets a reading made by a model that does, which `/vision` chooses.
+Formats, limits and privacy:
 [docs/aether-images.md](aether-images.md).
 
 ## Usage and turn isolation

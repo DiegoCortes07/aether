@@ -286,6 +286,12 @@ impl TempFile {
     }
 
     pub(crate) fn path(&self) -> &Path { &self.0 }
+
+    /// The images of one run as files of `dir`, for a CLI that takes them by path: written from the checked bytes, never the
+    /// user's own path, which may hold a character the CLI splits on or have changed since.
+    pub(crate) fn of_images(dir: &Path, images: &[crate::aether::images::ImageInput]) -> std::io::Result<Vec<Self>> {
+        images.iter().map(|image| Self::create(&dir.join(format!("aether-image-{}.{}", uuid::Uuid::new_v4(), image.extension())), &image.bytes)).collect()
+    }
 }
 
 impl Drop for TempFile {

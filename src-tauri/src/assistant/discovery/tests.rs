@@ -163,7 +163,7 @@ impl Catalogs {
     fn simulated(fetch: Box<Fetch>, dir: Option<PathBuf>) -> Arc<Self> {
         Self::new(Box::new(move |req| {
             let models = fetch(req.source).ok_or(Issue::Failed)?;
-            Ok(Report { models, source_updated_at: None })
+            Ok(Report { models, source_updated_at: None, vision: Sights::new() })
         }), dir)
     }
 
@@ -183,9 +183,9 @@ fn switching_connections_never_reuses_a_list_or_an_in_flight_refresh() {
         if req.url.as_deref() == Some("http://127.0.0.1:8888/models") {
             entered_tx.send(()).unwrap();
             release.lock().unwrap().recv_timeout(Duration::from_secs(10)).unwrap();
-            Ok(Report { models: one("server-a"), source_updated_at: Some("a-date".into()) })
+            Ok(Report { models: one("server-a"), source_updated_at: Some("a-date".into()), vision: Sights::new() })
         } else if req.key.as_deref() == Some("synthetic-key-b") {
-            Ok(Report { models: one("server-b"), source_updated_at: Some("b-date".into()) })
+            Ok(Report { models: one("server-b"), source_updated_at: Some("b-date".into()), vision: [("server-b".to_owned(), true), ("bad id".to_owned(), true)].into() })
         } else { Err(Issue::Unrecognized) }
     }), Some(dir.clone()));
     let req = |which: &str, key: &str| Request {
@@ -228,10 +228,12 @@ fn switching_connections_never_reuses_a_list_or_an_in_flight_refresh() {
     assert_eq!(ids(stale.list.as_ref().unwrap()), ["server-b"]);
     assert_eq!(stale.issue, Some(Issue::Failed));
     assert_eq!(stale.dates.source_updated_at.as_deref(), Some("b-date"));
-    let empty = Catalogs::new(Box::new(|_| Ok(Report { models: vec![], source_updated_at: None })), Some(dir));
+    assert_eq!(stale.vision.iter().collect::<Vec<_>>(), [(&"server-b".to_owned(), &true)], "the saved copy keeps what each safe id takes");
+    let empty = Catalogs::new(Box::new(|_| Ok(Report { models: vec![], source_updated_at: None, vision: Sights::new() })), Some(dir));
     let empty_snapshot = done(&empty, "8889", "synthetic-key-b", now);
     assert!(empty_snapshot.list.unwrap().is_empty());
     assert_eq!(empty_snapshot.issue, None);
+    assert_eq!(empty_snapshot.vision.get("server-b"), Some(&true), "an answer that says nothing of images unsays nothing");
 }
 
 #[test]

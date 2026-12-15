@@ -7,6 +7,7 @@
 //! Each turn creates a fresh isolated ACP session (`session/new` -> `session/set_model` ->
 //! `session/prompt` -> `session/close`) on the warm process, avoiding the ~3-4s cold start of
 //! spawning `agy.exe` on every message while preventing cross-turn context accumulation.
+use crate::aether::images;
 use crate::assistant::usage::Usage;
 use crate::assistant::{valid_model, AssistantError, Limits, Provider, ProviderReply};
 use crate::opencode_process::{Failure, PersistentChild};
@@ -231,6 +232,8 @@ pub(crate) fn parse_usage(value: &Value) -> Option<Usage> {
 
 struct AcpWorker {
     child: PersistentChild,
+    /// AGY said at the start that its prompts take image blocks.
+    takes_images: bool,
     next_id: u64,
     sessions: std::collections::HashSet<String>,
     idle_since: Instant,
@@ -282,7 +285,7 @@ impl AcpWorker {
             Failure::Unsupported => AssistantError::new("unsupported", "El asistente necesita compatibilidad con objetos de trabajo de Windows, que no está disponible aquí"),
             _ => AssistantError::new("provider", "No se pudo iniciar AGY"),
         })?;
-        let mut worker = Self { child, next_id: 1, sessions: Default::default(), idle_since: Instant::now(), timer: None };
+        let mut worker = Self { child, takes_images: false, next_id: 1, sessions: Default::default(), idle_since: Instant::now(), timer: None };
         let start = Instant::now();
         let mut used = 0usize;
         let id = worker.send("initialize", serde_json::json!({"protocolVersion": 1, "clientCapabilities": {}}))
@@ -294,6 +297,7 @@ impl AcpWorker {
         if resp.get("result").is_none() {
             return Err(AssistantError::new("provider", "AGY terminó sin confirmar la inicialización"));
         }
+        worker.takes_images = images::acp_takes_images(&resp);
         Ok(worker)
     }
 
@@ -382,10 +386,12 @@ impl AcpWorker {
         workspace: &Path,
         model: &str,
         prompt: &str,
+        attached: &[images::ImageInput],
         stop: &AtomicBool,
         limits: &Limits,
         on_delta: &mut dyn FnMut(&str),
     ) -> Result<ProviderReply, (AssistantError, bool)> {
+        if !attached.is_empty() && !self.takes_images { return Err((images::not_taken("AGY"), true)); }
         let start = Instant::now();
         let mut used = 0usize;
         let new_id = self.send("session/new", serde_json::json!({"cwd": workspace.to_string_lossy(), "mcpServers": []}))?;
@@ -409,7 +415,7 @@ impl AcpWorker {
         }
 
         let mut text = String::new();
-        let prompt_id = self.send("session/prompt", serde_json::json!({"sessionId": sid, "prompt": [{"type": "text", "text": prompt}]}))?;
+        let prompt_id = self.send("session/prompt", serde_json::json!({"sessionId": sid, "prompt": images::acp_blocks(prompt, attached)}))?;
         let prompt_resp = self.wait_response(prompt_id, Some(&sid), Some(&mut text), Some(on_delta), stop, limits, start, &mut used)?;
         let finish = if let Some(err) = prompt_resp.get("error") {
             Err(provider_error(err["message"].as_str().unwrap_or("")))
@@ -472,6 +478,12 @@ impl Provider for AgyProvider {
     }
 
     fn run_streaming(&self, prompt: &str, stop: &AtomicBool, limits: &Limits, on_delta: &mut dyn FnMut(&str)) -> Result<ProviderReply, AssistantError> {
+        self.run_streaming_with_images(prompt, &[], stop, limits, on_delta)
+    }
+
+    fn takes_images(&self) -> bool { true }
+
+    fn run_streaming_with_images(&self, prompt: &str, attached: &[images::ImageInput], stop: &AtomicBool, limits: &Limits, on_delta: &mut dyn FnMut(&str)) -> Result<ProviderReply, AssistantError> {
         if prompt.len() > limits.input_bytes { return Err(AssistantError::new("oversize", "El contexto supera el límite de entrada configurado")); }
         if stop.load(Ordering::SeqCst) { return Err(AssistantError::new("cancelled", "Cancelado")); }
         ensure_agent_file(&self.workspace)?;
@@ -484,7 +496,7 @@ impl Provider for AgyProvider {
             *guard = Some(AcpWorker::spawn(&self.program, &self.prefix, &self.workspace, stop, limits)?);
         }
         let worker = guard.as_mut().expect("worker spawned");
-        let result = worker.ask(&self.workspace, &self.model, prompt, stop, limits, on_delta);
+        let result = worker.ask(&self.workspace, &self.model, prompt, attached, stop, limits, on_delta);
         if matches!(&result, Err((_, false))) || !worker.arm(&self.worker, IDLE_LIMIT) {
             *guard = None;
         }

@@ -15,6 +15,7 @@
 //!
 //! What OpenCode reports is read by `Turn`, a pure state machine; any tool that is not AETHER's, a permission question or
 //! any other request of the agent ends the turn (fail-closed). Every call still goes through `Aether::dispatch_call`.
+use crate::aether::images;
 use crate::aether::mcp_rpc::SERVER_NAME;
 use crate::aether::native_turn::{is_presentation_tool, merge_presentation_answer, NativeAnswer, NativeRequest, NativeRunner, NativeSession, BRIDGE_STATUS};
 use crate::assistant::{overflow, usage::Usage, valid_model, AssistantError};
@@ -215,7 +216,7 @@ fn failure(kind: &str, status: Option<u64>, message: &str) -> AssistantError {
         ("provider.quota", _) | (_, Some(402 | 429)) => "OpenCode informó un límite de uso",
         (kind, _) if kind.ends_with("-limit") => "OpenCode informó un límite de uso",
         ("provider.transport", _) => "OpenCode perdió la conexión con el proveedor del modelo",
-        _ => "OpenCode informó un error",
+        _ => crate::assistant::vision::OPENCODE_UNEXPLAINED,
     })
 }
 
@@ -497,9 +498,13 @@ impl OpenCodeNativeRunner {
 
         let short = chat.filter(|_| replayed).and_then(|chat| chat.after_replay.lock().unwrap_or_else(|e| e.into_inner()).take());
         let prompt = short.as_deref().unwrap_or(req.prompt);
+        // The images go as blocks to an OpenCode that says it takes them (2.5.1 does); the model was checked before the turn.
+        let blocks = if req.images.is_empty() { vec![json!({"type": "text", "text": prompt})] }
+            else if images::acp_takes_images(&hello) { images::acp_blocks(prompt, req.images) }
+            else { vec![json!({"type": "text", "text": images::with_unseen_note(prompt, req.images.len())})] };
         let mut turn = Turn::new(&session, (req.max_turns as usize).saturating_mul(CALLS_PER_TURN as usize).max(1));
         let deadline = acp.deadline;
-        let answer = acp.request("session/prompt", json!({"sessionId": session, "prompt": [{"type": "text", "text": prompt}]}), &mut |params| {
+        let answer = acp.request("session/prompt", json!({"sessionId": session, "prompt": blocks}), &mut |params| {
             if let Some(text) = turn.update(params, deadline.saturating_duration_since(Instant::now()))? { on_text(&text); }
             Ok(())
         })?;

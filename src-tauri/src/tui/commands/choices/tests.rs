@@ -35,6 +35,7 @@ fn every_row_runs_a_line_of_its_own_command() {
         prompts: vec!["revisar".into()],
         projects: vec!["C:/work/app".into()],
         profiles: vec![("opus".into(), true)],
+        vision: vec![crate::assistant::image_reader::Offer { word: "auto".into(), label: "auto".into(), ..Default::default() }],
         ..Data::default()
     };
     for word in SELECTORS {

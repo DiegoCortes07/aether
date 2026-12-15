@@ -8,6 +8,8 @@
 //! The agent is declared in OpenCode v2's own config shape (`agents` / `permissions` entries of
 //! `{action, resource, effect}`), denying every action on every resource. The real `opencode.exe` is
 //! started directly: the npm `.cmd` shim would hand the arguments to cmd.exe. The prompt goes on stdin.
+use crate::aether::images::ImageInput;
+use crate::assistant_claude_native::TempFile;
 use crate::assistant::{valid_model, AssistantError, Limits, Provider, ProviderReply};
 use crate::opencode_process::{self, Failure};
 use serde_json::Value;
@@ -122,7 +124,7 @@ pub fn parse_stream(bytes: &[u8]) -> Result<String, AssistantError> {
             "error" if text.is_empty() && crate::assistant::overflow::is_error(&v["error"]) => return Err(crate::assistant::overflow::error()),
             "error" => {
                 let raw = format!("{} {}", v["error"]["type"].as_str().unwrap_or(""), v["error"]["message"].as_str().unwrap_or("")).to_ascii_lowercase();
-                let msg = if ["quota", "limit", "429", "rate"].iter().any(|k| raw.contains(k)) { "OpenCode informó un límite de uso" } else { "OpenCode informó un error" };
+                let msg = if ["quota", "limit", "429", "rate"].iter().any(|k| raw.contains(k)) { "OpenCode informó un límite de uso" } else { crate::assistant::vision::OPENCODE_UNEXPLAINED };
                 return Err(AssistantError::new("provider", msg));
             }
             "text" => text.push_str(v["part"]["text"].as_str().unwrap_or("")),
@@ -155,6 +157,18 @@ impl Provider for OpenCodeProvider {
     }
 
     fn run(&self, prompt: &str, stop: &AtomicBool, limits: &Limits) -> Result<ProviderReply, AssistantError> {
+        self.run_with(prompt, &[], stop, limits)
+    }
+
+    fn takes_images(&self) -> bool { true }
+
+    fn run_streaming_with_images(&self, prompt: &str, images: &[ImageInput], stop: &AtomicBool, limits: &Limits, _: &mut dyn FnMut(&str)) -> Result<ProviderReply, AssistantError> {
+        self.run_with(prompt, images, stop, limits)
+    }
+}
+
+impl OpenCodeProvider {
+    fn run_with(&self, prompt: &str, images: &[ImageInput], stop: &AtomicBool, limits: &Limits) -> Result<ProviderReply, AssistantError> {
         if self.model.is_empty() { return Err(AssistantError::new("provider", NO_MODEL)); }
         if prompt.len() > limits.input_bytes { return Err(AssistantError::new("oversize", "El contexto supera el límite de entrada configurado")); }
         ensure_config(&self.workspace)?;
@@ -163,6 +177,8 @@ impl Provider for OpenCodeProvider {
             .args(["run", "--standalone", "--agent", AGENT_NAME, "--model", &self.model, "--format", "json"])
             .current_dir(&self.workspace)
             .env_remove("ANTHROPIC_API_KEY").env_remove("OPENAI_API_KEY");
+        let files = TempFile::of_images(&self.workspace, images).map_err(|_| AssistantError::new("provider", "Radar no pudo preparar las imágenes para OpenCode"))?;
+        for file in &files { cmd.arg("--file").arg(file.path()); }
         match opencode_process::run_with_input(cmd, prompt.as_bytes(), stop, limits.timeout, limits.output_bytes) {
             // The OpenCode stream carries no usage that Radar reads.
             Ok(out) => parse_stream(&out.bytes).map(|response| ProviderReply { response, model: self.model.clone(), usage: None }),
@@ -270,5 +286,27 @@ process.stdin.on('end', () => {{
         assert_eq!(reply.model, "prov/model");
         assert_eq!(reply.usage, None, "Radar does not read OpenCode's stream token metadata");
         assert_cli_env(&seen["env"], &[]);
+    }
+
+    /// docs/aether-images.md: each image is a file of the run, named by `--file` and gone when it ends.
+    #[test]
+    fn images_go_as_files_of_the_run_that_are_removed_after_it() {
+        let tmp = Tmp::new();
+        let script = tmp.0.join("fake-opencode.js");
+        std::fs::write(&script, r#"
+const a = process.argv.slice(2), fs = require('fs');
+const files = a.flatMap((x, i) => x === '--file' ? [a[i + 1]] : []);
+process.stdin.resume().on('end', () => {
+    console.log(JSON.stringify({type:'text', part:{type:'text', text: JSON.stringify({files, held: files.map(f => fs.readFileSync(f, 'utf8'))})}}));
+    console.log(JSON.stringify({type:'step_finish', part:{reason:'stop'}}));
+});
+"#).unwrap();
+        let p = OpenCodeProvider::with("node", &[&script], &tmp.0.join("w"), "prov/model");
+        let limits = Limits { input_bytes: 10_000, output_bytes: 100_000, timeout: Duration::from_secs(10) };
+        let images = [ImageInput { media_type: "image/png", bytes: b"uno".to_vec() }, ImageInput { media_type: "image/jpeg", bytes: b"dos".to_vec() }];
+        let reply = p.run_streaming_with_images("¿qué ves?", &images, &AtomicBool::new(false), &limits, &mut |_| {}).unwrap();
+        let seen: Value = serde_json::from_str(&reply.response).unwrap();
+        assert_eq!(seen["held"], serde_json::json!(["uno", "dos"]));
+        assert!(seen["files"].as_array().unwrap().iter().all(|f| !Path::new(f.as_str().unwrap()).exists()), "{}", seen["files"]);
     }
 }

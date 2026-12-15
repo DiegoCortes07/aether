@@ -192,6 +192,7 @@ impl Panel {
         self.arrivals.clear();
         self.last_submitted = None;
         self.last_images.clear();
+        self.told_reader = None;
         self.asking = false;
         self.question = None;
         self.rendered.take();

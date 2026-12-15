@@ -69,7 +69,28 @@ pub(super) fn key_of(id: &str) -> Option<String> {
 
 pub(super) fn fetch_report(id: &str, url: Option<&str>, key: Option<&str>) -> Outcome {
     if needs_key(id) && key.is_none() { return Err(Issue::Failed); }
-    fetch_catalog(url.ok_or(Issue::Failed)?, key, id == "anthropic-api", API_TIMEOUT)
+    let url = url.ok_or(Issue::Failed)?;
+    let mut report = fetch_catalog(url, key, id == "anthropic-api", API_TIMEOUT)?;
+    if id == "local" && report.vision.is_empty() { report.vision = ollama_vision(url, &report.models); }
+    Ok(report)
+}
+
+/// What an Ollama server says each model takes: its OpenAI-compatible list does not, its own `/api/show` does. Any other
+/// local server refuses the first question and is not asked again.
+fn ollama_vision(models_url: &str, models: &[Found]) -> super::Sights {
+    const ASKED: usize = 40;
+    let mut vision = super::Sights::new();
+    let Some(root) = models_url.strip_suffix("/v1/models") else { return vision };
+    let agent = ureq::AgentBuilder::new().redirects(0).timeout(Duration::from_secs(3)).build();
+    for model in models.iter().take(ASKED) {
+        let Ok(answer) = agent.post(&format!("{root}/api/show")).set("Content-Type", "application/json")
+            .send_string(&serde_json::json!({"model": model.id}).to_string()) else { break };
+        let mut body = Vec::new();
+        if answer.into_reader().take(MAX_BYTES).read_to_end(&mut body).is_err() { break; }
+        let Ok(doc) = serde_json::from_slice(&body) else { break };
+        if let Some(sees) = super::sight::declared(&doc) { vision.insert(model.id.clone(), sees); }
+    }
+    vision
 }
 
 /// The testable core of `fetch_engine`: `base` overrides the built URL (a test points it at a loopback mock server),
@@ -100,6 +121,7 @@ fn fetch_catalog(url: &str, key: Option<&str>, anthropic: bool, timeout: Duratio
     let mut cursor: Option<String> = None;
     let mut cursors = std::collections::HashSet::new();
     let mut models = Vec::new();
+    let mut vision = super::Sights::new();
     let mut source_updated_at = None;
     for _ in 0..MAX_PAGES {
         let remaining = timeout.checked_sub(started.elapsed()).filter(|d| !d.is_zero()).ok_or(Issue::Failed)?;
@@ -121,10 +143,11 @@ fn fetch_catalog(url: &str, key: Option<&str>, anthropic: bool, timeout: Duratio
         bytes_left -= body.len() as u64;
         let doc: serde_json::Value = serde_json::from_slice(&body).map_err(|_| Issue::Unrecognized)?;
         models.extend(parse_models(&doc, anthropic).ok_or(Issue::Unrecognized)?);
+        vision.extend(super::sight::of_document(&doc));
         source_updated_at = source_updated_at.or_else(|| super::source_date(&doc));
-        if !anthropic { return Ok(Report { models: unique(models), source_updated_at }); }
+        if !anthropic { return Ok(Report { models: unique(models), source_updated_at, vision }); }
         match doc.get("has_more").and_then(|v| v.as_bool()) {
-            Some(false) => return Ok(Report { models: unique(models), source_updated_at }),
+            Some(false) => return Ok(Report { models: unique(models), source_updated_at, vision }),
             Some(true) => {
                 let next = doc.get("last_id").and_then(|v| v.as_str()).filter(|id| safe_id(id)).ok_or(Issue::Unrecognized)?;
                 let data = doc.get("data").and_then(|v| v.as_array()).ok_or(Issue::Unrecognized)?;

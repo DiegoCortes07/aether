@@ -581,7 +581,7 @@ impl mcp_rpc::ToolHost for TurnTools {
 enum NativeOutcome {
     Done(Result<String, AssistantError>),
     /// One fresh attempt before any output or call. A rejected window must be reduced too.
-    Retry { sources: response::Sources, deadline: Instant, reduced: Option<Vec<(String, String)>> },
+    Retry { sources: response::Sources, deadline: Instant, reduced: Option<Vec<(String, String)>>, /* its images were refused: it goes on in words */ refused: bool },
     Continue {
         tool_results: Vec<String>,
         remaining: Vec<backlog::PlanStep>,
@@ -793,17 +793,20 @@ impl Aether {
         // session may already contain the input, so the next attempt must rebuild from local history.
         let claude_disconnect = input.engine == "claude" && matches!(&result, Err(e) if e.code == "network");
         let overflow = matches!(&result, Err(e) if e.code == "context_overflow" && e.detail.is_none());
-        let partial = (claude_disconnect || overflow) && !host.pre_tool_text.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
-        if (claude_disconnect || overflow) && allow_retry && !stopped_by_user && !ran_out
+        // A model nobody vouches for (`vision`) whose provider may have refused the images: the same turn once more, in words.
+        let refused = !input.images.is_empty()
+            && matches!(&result, Err(e) if crate::assistant::vision::may_be_about_images(input.engine, input.model.unwrap_or_default(), e));
+        let partial = (claude_disconnect || overflow || refused) && !host.pre_tool_text.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+        if (claude_disconnect || overflow || refused) && allow_retry && !stopped_by_user && !ran_out
             && !cancel.load(Ordering::SeqCst) && host.calls.load(Ordering::SeqCst) == 0 && committed.is_empty()
             && !partial && started.elapsed() < wall_clock
         {
             let reduced = turn.filter(|t| overflow && t.results.is_empty()
                 && (!t.history.is_empty() || binding.is_some_and(|chat| chat.session.resume.is_some())))
                 .and_then(|t| context::recovery_history(t.history));
-            if claude_disconnect || reduced.is_some() {
+            if claude_disconnect || refused || reduced.is_some() {
                 if let Some(chat) = binding { chat.session.invalidate(); }
-                return NativeOutcome::Retry { sources, deadline: started + wall_clock, reduced };
+                return NativeOutcome::Retry { sources, deadline: started + wall_clock, reduced, refused };
             }
         }
         let api_disconnect = matches!(input.engine, "anthropic-api" | "deepseek")
@@ -1139,7 +1142,8 @@ impl Aether {
         let autonomy = if self.turn_edits_frozen() { self.autonomy_prompt(t.session_id, t.terminals) } else { String::new() };
         let depth = if t.deep { NATIVE_DEPTH_NOTE } else { "" };
         // The tool lines of these sections become the tool list; the prose stays in the message.
-        let sections = [super::live_test_tools::prompt_for(t.user).to_owned(), self.pipeline_prompt(t.user).to_owned(), super::github_ci::prompt_for(t.user).to_owned(), self.mcp_prompt()];
+        let sections = [super::live_test_tools::prompt_for(t.user).to_owned(), self.pipeline_prompt(t.user).to_owned(), super::github_ci::prompt_for(t.user).to_owned(), self.mcp_prompt(),
+            self.image_prompt(t.engine, native.id, &native.model).to_owned()];
         let catalogs = sections.concat();
         let prose: String = sections.iter().map(|s| native_tools::strip_catalog_lines(s)).collect();
         let limit = t.engine.input_limit(None);
@@ -1148,7 +1152,7 @@ impl Aether {
         let system = format!("{}\n{}", crate::assistant::INFERENCE_MARKER, native_tools::turn_rules());
         let research = t.research.filter(|_| !self.plan.load(Ordering::SeqCst));
         let attached = t.engine.images();
-        let sees = crate::assistant::registry::get(native.id).is_some_and(|e| e.vision) || mcp_rpc::supports_screenshot(native.id, &native.model);
+        let mut sees = !t.engine.blind(native.id, &native.model);
         let save_transcript = self.thread.portable.saves_transcript(t.engine);
 
         let mut results = t.results.to_vec();
@@ -1162,6 +1166,7 @@ impl Aether {
         let mut allow_nudge = !t.continuing;
         let mut retry_deadline: Option<Instant> = None;
         let mut reduced_history = None;
+        let mut refused_images = false;
         let mut attempt = 0;
 
         // At most one reconnect on the initial step and one continuation after tools.
@@ -1171,7 +1176,9 @@ impl Aether {
                 let texts: Vec<String> = remaining_steps.iter().map(|s| s.text.clone()).collect();
                 backlog::steps_seed(&texts)
             } else { String::new() };
-            let suffix = format!("{}{prose}{plan}{autonomy}{chain}{depth}", t.cut);
+            // The images in words for a model that does not see them: inside the budget, like everything else it reads.
+            let seen = if sees || attached.is_empty() { String::new() } else { format!("\n{}\n", t.engine.image_text(native.id)) };
+            let suffix = format!("{}{prose}{seen}{plan}{autonomy}{chain}{depth}", t.cut);
             let binding = if self.computer_access(native.id, &native.model).is_some() || t.engine.is_direct_api() || !t.engine.images().is_empty() || self.thread.portable.attachment() || attempt > 0 || retry_deadline.is_some() { None }
                 else { self.chat_binding(native.id, &native.model, t.profile, t.session_id, t.terminals) };
             let local = reduced_history.as_deref().unwrap_or(t.history);
@@ -1209,12 +1216,11 @@ impl Aether {
             if replay.is_none() { self.show_history_window(history, kept); }
             let message = prompt.strip_prefix(super::stable_prompt_prefix())?;
             if results.len() == 1 && results[0].len() > context::results_budget(limit) { sources.clipped(); }
-            let (images, message) = if attached.is_empty() || sees { (&attached[..image_count], std::borrow::Cow::Borrowed(message)) }
-                else { (&[][..], std::borrow::Cow::Owned(super::images::with_unseen_note(message, attached.len()))) };
+            let images = if sees { &attached[..image_count] } else { &[][..] };
             let max_turns = if attempt > 0 { backlog::CONTINUE_STEPS as u32 } else { (t.max_steps as u32).clamp(1, NATIVE_MAX_TURNS) };
             let input = NativeInput {
                 user: t.user, profile: t.profile, delegation_only: None, engine: native.id, model: Some(&native.model), effort: native.effort.as_deref(),
-                system: &system, prompt: &message, history: &prior, images, extra_catalogs: &catalogs,
+                system: &system, prompt: message, history: &prior, images, extra_catalogs: &catalogs,
                 save_transcript, meter: native.meter.clone(), research: if attempt == 0 { research } else { None },
                 sources: Mutex::new(sources),
                 remaining_steps: remaining_steps.clone(),
@@ -1234,13 +1240,16 @@ impl Aether {
             match outcome {
                 NativeOutcome::Done(result) => {
                     if let Err(e) = &result { self.record_engine_failure(native.id, &native.model, e); }
+                    // Its provider refused the images and answered without them: it is blind from now on.
+                    else if refused_images { crate::assistant::vision::refused(native.id, &native.model); }
                     return Some(result.map(|reply| {
                         if prior_committed.is_empty() { reply }
                         else if reply.is_empty() { prior_committed.join("\n\n") }
                         else { format!("{}\n\n{reply}", prior_committed.join("\n\n")) }
                     }));
                 }
-                NativeOutcome::Retry { sources: carried, deadline, reduced } => {
+                NativeOutcome::Retry { sources: carried, deadline, reduced, refused } => {
+                    if refused { (sees, refused_images) = (false, true); }
                     if self.stop.load(Ordering::SeqCst) {
                         return Some(Ok(protocol::final_answer(&carried.finish("Me detuve.", false, false))));
                     }

@@ -356,7 +356,9 @@ pub(crate) fn parse_opencode(text: &str) -> Option<Vec<Found>> {
 }
 
 mod cache;
+mod sight;
 pub(crate) use cache::{Issue, Snapshot, Watch};
+pub(crate) use sight::Sights;
 use cache::{Catalogs, Outcome, Report, Request};
 
 fn read_capped(path: &Path) -> Option<String> {
@@ -456,6 +458,7 @@ fn fetch_real(req: Request) -> Outcome {
         let argv = protocol::query_argv(program, args, &lookup).ok_or(Issue::Failed)?;
         run_quietly(&argv).ok_or(Issue::Failed)
     };
+    let mut vision = Sights::new();
     let (models, source_updated_at) = match req.source {
         Source::Codex | Source::Claude => {
             let mut path = req.path.ok_or(Issue::Failed)?;
@@ -465,14 +468,31 @@ fn fetch_real(req: Request) -> Outcome {
             let text = read_capped(&path).ok_or(Issue::Failed)?;
             let models = if req.source == Source::Codex { parse_codex(&text) } else { parse_claude(&text) };
             let doc = serde_json::from_str::<serde_json::Value>(&text).map_err(|_| Issue::Unrecognized)?;
+            vision = sight::of_document(&doc);
             (models, source_date(&doc))
         }
         Source::Agy => (parse_agy(&command(protocol::PROGRAM_AGY, &["models"])?), None),
-        Source::GentleShell => (parse_gentle_shell(&command(protocol::PROGRAM_GENTLE_SHELL, &["--list-models"])?), None),
-        Source::OpenCode => (parse_opencode(&command(protocol::PROGRAM_OPENCODE, &["models"])?), None),
+        Source::GentleShell => {
+            let text = command(protocol::PROGRAM_GENTLE_SHELL, &["--list-models"])?;
+            vision = sight::of_gentle_shell(&text);
+            (parse_gentle_shell(&text), None)
+        }
+        Source::OpenCode => {
+            let models = parse_opencode(&command(protocol::PROGRAM_OPENCODE, &["models"])?);
+            // What each model takes is on its server's list, not on the command's. The list is empty for a moment after the
+            // server starts, so an empty answer is asked once more; an older OpenCode without it leaves the vision unsaid.
+            for wait in [Duration::ZERO, Duration::from_secs(3)] {
+                std::thread::sleep(wait);
+                let Ok(text) = command(protocol::PROGRAM_OPENCODE, &["api", "model.list"]) else { break };
+                let Ok(doc) = serde_json::from_str(&text) else { break };
+                vision = sight::of_document(&doc);
+                if !vision.is_empty() { break; }
+            }
+            (models, None)
+        }
         Source::Api(id) => return api::fetch_report(id, req.url.as_deref(), req.key.as_deref()),
     };
-    Ok(Report { models: models.ok_or(Issue::Unrecognized)?, source_updated_at })
+    Ok(Report { models: models.ok_or(Issue::Unrecognized)?, source_updated_at, vision })
 }
 
 /// A catalog-level timestamp, never the model's creation date or the local read time.
@@ -519,6 +539,13 @@ pub(crate) fn inject_snapshot(source: Source, snapshot: Snapshot) -> impl Drop {
     }
     INJECTED.with(|m| m.borrow_mut().insert(source, snapshot));
     Guard(source)
+}
+
+/// What this computer's own catalogue says of who sees images, read now (the tests marked as live).
+#[cfg(test)]
+pub(crate) fn live(source: Source) -> Snapshot {
+    let Ok(report) = fetch_real(Request::new(source)) else { panic!("{source:?} did not answer") };
+    Snapshot { list: Some(report.models.into()), vision: report.vision.into(), ..Snapshot::default() }
 }
 
 /// What `source` lists now, or `None` when it has never been read (the caller keeps its static seed).

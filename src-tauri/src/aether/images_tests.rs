@@ -113,7 +113,7 @@ fn the_wire_helpers_keep_the_plain_string_without_images_and_shape_each_family()
     ]));
     assert_eq!(acp_blocks("hola", std::slice::from_ref(&image)), [json!({"type": "image", "mimeType": "image/png", "data": "AQID"}), json!({"type": "text", "text": "hola"})]);
     assert_eq!(with_unseen_note("P", 0), "P");
-    assert_eq!(with_unseen_note("P", 1), "P\n\n[El usuario adjuntó 1 imagen, pero este motor no puede verlas: díselo y pide que describa la imagen o que cambie a un motor con visión (/provider).]");
+    assert_eq!(with_unseen_note("P", 1), "P\n\n[El usuario adjuntó 1 imagen, pero este motor no puede verlas: díselo y pide que describa la imagen, que elija quién la lea por ti (/vision) o que cambie a un motor con visión (/provider).]");
     assert!(unseen_note(2).contains("adjuntó 2 imágenes"));
 }
 

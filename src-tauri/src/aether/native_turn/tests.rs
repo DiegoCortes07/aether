@@ -2007,6 +2007,8 @@ fn auto_uses_native_when_resolved_to_deepseek_or_agy() {
     }
 }
 
+mod image_routes;
+
 /// A synthetic PNG in the rig's folder: its path.
 fn png_in(r: &Rig) -> String {
     let path = r.folder.join("captura.png");
@@ -2086,6 +2088,7 @@ fn an_engine_that_cannot_see_images_gets_none_and_reads_that_it_cannot() {
     let fake = Arc::new(Fake::new(|_, _, _| answer("No puedo ver imágenes.")));
     let (r, envelope) = engine_rig("auto", every_id(&fake));
     r.aether.assistant.set_deepseek(envelope.clone());
+    r.aether.assistant.set_image_reader(crate::assistant::image_reader::Choice::Off, 1).unwrap(); // nobody reads it either
     assert_eq!(r.aether.assistant.engine_snapshot().effective_engine(), "deepseek");
     let png = png_in(&r);
     r.aether.say_with_images("¿qué ves en [Imagen #1]?", &[png], false, None, None).unwrap();
