@@ -1456,7 +1456,7 @@ fn open_chat(db: &std::path::Path) -> assistant::Chat {
 }
 
 #[test]
-fn a_real_turn_is_recorded_and_the_next_start_opens_empty_with_the_conversation_still_stored() {
+fn a_real_turn_is_recorded_and_the_next_start_restores_it_once_without_resubmitting() {
     let dir = Dir(std::env::temp_dir().join(format!("agent-radar-tui-chat-{}", uuid::Uuid::new_v4())));
     std::fs::create_dir_all(&dir.0).unwrap();
     let db = dir.0.join(crate::persistence::DB_FILE);
@@ -1467,19 +1467,20 @@ fn a_real_turn_is_recorded_and_the_next_start_opens_empty_with_the_conversation_
     assert_eq!(panel.submit("hola"), Submit::Sent);
     wait_idle(&mut panel);
     panel.poll();
+    let expected = [Entry::User("hola".into()), Entry::Aether { text: "Hola desde la TUI.".into(), is_final: true }];
     assert_eq!(
         panel.log().entries().map(Entry::untimed).collect::<Vec<_>>(),
-        [Entry::User("hola".into()), Entry::Aether { text: "Hola desde la TUI.".into(), is_final: true }],
+        expected,
         "the user turn first, then what AETHER said (the final Say event), each once"
     );
     assert!(panel.shutdown(Duration::from_secs(2)));
     drop(panel);
 
-    // S27: the next session draws nothing of it...
     let again = Panel::open(open_chat(&db));
-    assert_eq!(again.log().entries().count(), 0, "the chat opens empty");
+    assert_eq!(again.log().entries().map(Entry::untimed).collect::<Vec<_>>(), expected);
+    assert!(again.turn.is_none(), "restoring the chat must not start another model request");
     drop(again);
-    // ...and nothing was deleted: the conversation `tui` still holds both turns, which the engine reads as context.
+    // Opening the chat neither deletes nor appends messages.
     let stored = Memory::open(&db).unwrap().conversation_turns("tui", 10);
     assert_eq!(stored.iter().map(|t| (t.role.as_str(), t.text.as_str())).collect::<Vec<_>>(), [("user", "hola"), ("aether", "Hola desde la TUI.")]);
 }
