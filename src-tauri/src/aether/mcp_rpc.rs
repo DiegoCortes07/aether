@@ -3,6 +3,54 @@
 //! engine bridge share the protocol.
 use serde_json::{json, Value};
 
+/// One opaque, bounded PNG produced during a tool call. Its bytes are never formatted or logged.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct ToolImage { bytes: Vec<u8> }
+
+impl std::fmt::Debug for ToolImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ToolImage(image/png, {} bytes)", self.bytes.len())
+    }
+}
+
+impl ToolImage {
+    pub(crate) const MAX_BYTES: usize = 384 * 1024;
+    pub(crate) const MAX_BASE64_BYTES: usize = Self::MAX_BYTES.div_ceil(3) * 4;
+
+    pub(crate) fn png(bytes: Vec<u8>) -> Option<Self> {
+        if bytes.len() > Self::MAX_BYTES || crate::aether::images::sniff(&bytes) != Some("image/png") {
+            return None;
+        }
+        Some(Self { bytes })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bytes(&self) -> &[u8] { &self.bytes }
+
+    pub(crate) fn base64(&self) -> String { crate::terminal::base64::encode(&self.bytes) }
+}
+
+/// A text result and optional ephemeral images from one tool call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ToolResult {
+    pub text: String,
+    pub is_error: bool,
+    pub images: Vec<ToolImage>,
+}
+
+impl ToolResult {
+    fn text_only(text: String, is_error: bool) -> Self { Self { text, is_error, images: Vec::new() } }
+}
+
+/// Whether the selected direct API model is verified to accept screenshot tool results.
+pub(crate) fn supports_screenshot(engine: &str, model: &str) -> bool {
+    match engine {
+        "deepseek" => model == "deepseek-flash",
+        "anthropic-api" => model.starts_with("claude-") && crate::assistant::models::is_valid(engine, model),
+        _ => false,
+    }
+}
+
 pub(crate) const PROTOCOL_VERSION: &str = "2025-06-18";
 /// The MCP server's name: claude names its tools `mcp__aether__<tool>`.
 pub const SERVER_NAME: &str = "aether";
@@ -14,6 +62,11 @@ pub(crate) trait ToolHost {
     fn tools(&self) -> Vec<Value>;
     /// The text of the result and whether it is an error.
     fn call(&self, name: &str, args: Value) -> (String, bool);
+    /// A rich result for callers that can carry ephemeral images. Existing hosts remain text-only.
+    fn call_rich(&self, name: &str, args: Value) -> ToolResult {
+        let (text, is_error) = self.call(name, args);
+        ToolResult::text_only(text, is_error)
+    }
     /// True once after the tool list changed, then false.
     fn take_list_changed(&self) -> bool { false }
 }
@@ -37,8 +90,27 @@ pub(crate) fn handle(host: &dyn ToolHost, message: &Value) -> Vec<Value> {
         "tools/call" => {
             let name = message["params"]["name"].as_str().unwrap_or_default();
             let args = match message["params"].get("arguments") { Some(Value::Object(map)) => Value::Object(map.clone()), _ => json!({}) };
-            let (text, is_error) = host.call(name, args);
-            Ok(json!({"content": [{"type": "text", "text": text}], "isError": is_error}))
+            let mut rich = host.call_rich(name, args);
+            if rich.is_error { rich.images.clear(); }
+            let image_budget_ok = rich.images.is_empty() || rich.text.len().checked_mul(6).and_then(|n| {
+                rich.images.iter().try_fold(n, |sum, image| {
+                    let base64 = image.bytes.len().div_ceil(3).checked_mul(4)?;
+                    sum.checked_add(base64)?.checked_add(128)
+                })
+            }).is_some_and(|n| n <= MAX_FRAME.saturating_sub(128));
+            let result = if image_budget_ok {
+                let mut content = vec![json!({"type": "text", "text": rich.text})];
+                content.extend(rich.images.iter().map(|image| json!({
+                    "type":"image", "data":image.base64(), "mimeType":"image/png"
+                })));
+                let result = json!({"content":content, "isError":rich.is_error});
+                if !rich.images.is_empty() && result.to_string().len() + id.to_string().len() + 64 > MAX_FRAME {
+                    json!({"content":[{"type":"text", "text":"La imagen del resultado excede el límite seguro y no se envió."}], "isError":true})
+                } else { result }
+            } else {
+                json!({"content":[{"type":"text", "text":"La imagen del resultado excede el límite seguro y no se envió."}], "isError":true})
+            };
+            Ok(result)
         }
         other => Err(json!({"code": -32601, "message": format!("método desconocido: {other}")})),
     };
@@ -132,5 +204,44 @@ mod tests {
         assert_eq!(out[0], json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}));
         assert_eq!(out[1]["id"], 7);
         assert_eq!(handle(&host, &request("tools/list", json!({}))).len(), 1);
+    }
+
+    #[test]
+    fn bounded_png_tool_images_accept_only_png_under_the_raw_limit() {
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend(std::iter::repeat_n(0x41, ToolImage::MAX_BYTES - png.len()));
+        let image = ToolImage::png(png.clone()).expect("bounded PNG");
+        assert_eq!(image.bytes(), png.as_slice());
+        assert!(ToolImage::png(vec![0xFF, 0xD8, 0xFF]).is_none());
+        assert!(ToolImage::png(vec![0x41; ToolImage::MAX_BYTES + 1]).is_none());
+        assert!(!format!("{image:?}").contains("PNG\\r\\n"));
+    }
+
+    #[test]
+    fn screenshot_support_is_exactly_gated_by_engine_and_supported_model() {
+        assert!(supports_screenshot("deepseek", "deepseek-flash"));
+        assert!(!supports_screenshot("deepseek", "deepseek-v4-pro"));
+        assert!(supports_screenshot("anthropic-api", "claude-sonnet-5-5"));
+        assert!(!supports_screenshot("anthropic-api", "unknown-model"));
+        assert!(!supports_screenshot("openai-api", "gpt-6.1-sol"));
+        assert!(!supports_screenshot("anthropic-api", "sonnet"));
+    }
+
+    struct ImageHost;
+    impl ToolHost for ImageHost {
+        fn tools(&self) -> Vec<Value> { vec![] }
+        fn call(&self, _: &str, _: Value) -> (String, bool) { ("legacy".into(), false) }
+        fn call_rich(&self, _: &str, _: Value) -> ToolResult {
+            ToolResult { text: "observed".into(), is_error: false, images: vec![ToolImage::png(b"\x89PNG\r\n\x1a\nfixture".to_vec()).unwrap()] }
+        }
+    }
+
+    #[test]
+    fn rich_png_call_returns_an_mcp_image_block_without_changing_legacy_results() {
+        let out = handle(&ImageHost, &request("tools/call", json!({"name":"screenshot"})));
+        assert_eq!(out[0]["result"]["content"][0], json!({"type":"text", "text":"observed"}));
+        assert_eq!(out[0]["result"]["content"][1]["type"], "image");
+        assert_eq!(out[0]["result"]["content"][1]["mimeType"], "image/png");
+        assert_eq!(out[0]["result"]["isError"], false);
     }
 }

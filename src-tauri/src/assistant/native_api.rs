@@ -12,10 +12,11 @@
 //! provider's own. Fail closed: a name the bridge did not list, a server-side tool or any non-function call ends the run
 //! with `tool_use` before anything is called.
 mod stream;
+mod tool_images;
 
 use crate::aether::images::{self, ImageInput};
 use crate::aether::mcp_bridge;
-use crate::aether::mcp_rpc::{PROTOCOL_VERSION, SERVER_NAME};
+use crate::aether::mcp_rpc::{self, PROTOCOL_VERSION, SERVER_NAME, ToolImage, ToolResult};
 use crate::aether::native_turn::{HistoryTurn, NativeAnswer, NativeRequest, NativeRunner};
 use crate::assistant::registry::{MaxTokensField, Quirks};
 use crate::assistant::{models, usage::Usage, valid_model, AssistantError};
@@ -115,11 +116,12 @@ impl ApiNativeRunner {
     }
 
     /// The first user message's `content`: the plain prompt, or with the turn's images in the wire's own blocks
-    /// (aether-documents-and-images S4). DeepSeek's chat API takes no image: its model reads that it cannot see them.
-    fn user_content(&self, prompt: &str, images: &[ImageInput]) -> Value {
+    /// (aether-documents-and-images S4). DeepSeek is gated by the exact selected model.
+    fn user_content(&self, model: &str, prompt: &str, images: &[ImageInput]) -> Value {
         match self.wire {
             Wire::Anthropic => images::anthropic_content(prompt, images),
             Wire::OpenAi | Wire::Compat(_) => images::openai_content(prompt, images),
+            Wire::Deepseek if mcp_rpc::supports_screenshot(self.wire.engine(), model) => images::openai_content(prompt, images),
             Wire::Deepseek => json!(images::with_unseen_note(prompt, images.len())),
         }
     }
@@ -210,10 +212,10 @@ impl ApiNativeRunner {
 
     /// Normalize completed history into this wire, never into a dispatch
     /// queue. No foreign ID, assistant signature or chain of thought crosses.
-    fn prior_messages(&self, history: &[HistoryTurn], names: &HashSet<String>) -> Vec<Value> {
+    fn prior_messages(&self, model: &str, history: &[HistoryTurn], names: &HashSet<String>) -> Vec<Value> {
         let mut messages = Vec::new();
         for turn in history {
-            messages.push(json!({"role":"user", "content":self.user_content(&turn.user, &turn.images)}));
+            messages.push(json!({"role":"user", "content":self.user_content(model, &turn.user, &turn.images)}));
             let mut answer = String::new();
             for (n, step) in turn.steps.iter().enumerate() {
                 if !names.contains(&step.name) {
@@ -230,7 +232,7 @@ impl ApiNativeRunner {
                         {"type":"function","id":id,"function":{"name":step.name,"arguments":step.arguments.to_string()}}
                     ]}),
                 });
-                messages.extend(self.results(vec![(id, step.result.clone(), step.is_error)]));
+                messages.extend(self.results(model, vec![(id, ToolResult { text: step.result.clone(), is_error: step.is_error, images: Vec::new() })]));
             }
             answer.push_str(&turn.assistant);
             messages.push(json!({"role":"assistant", "content":answer}));
@@ -239,14 +241,22 @@ impl ApiNativeRunner {
     }
 
     /// The tool results as the next messages of the conversation.
-    fn results(&self, results: Vec<(String, String, bool)>) -> Vec<Value> {
+    fn results(&self, model: &str, results: Vec<(String, ToolResult)>) -> Vec<Value> {
+        let supports_images = mcp_rpc::supports_screenshot(self.wire.engine(), model);
         match self.wire {
-            Wire::Anthropic => vec![json!({"role": "user", "content": results.into_iter().map(|(id, text, is_error)| {
-                let mut block = json!({"type": "tool_result", "tool_use_id": id, "content": text});
-                if is_error { block["is_error"] = json!(true); }
+            Wire::Anthropic => vec![json!({"role": "user", "content": results.into_iter().map(|(id, mut result)| {
+                if !supports_images || result.is_error { result.images.clear(); }
+                let content = if result.images.is_empty() { json!(result.text) } else { json!(tool_images::anthropic_blocks(&result)) };
+                let mut block = json!({"type": "tool_result", "tool_use_id": id, "content": content});
+                if result.is_error { block["is_error"] = json!(true); }
                 block
             }).collect::<Vec<_>>()})],
-            _ => results.into_iter().map(|(id, text, _)| json!({"role": "tool", "tool_call_id": id, "content": text})).collect(),
+            Wire::Deepseek if supports_images => results.into_iter().map(|(id, mut result)| {
+                if result.is_error { result.images.clear(); }
+                let content = if result.images.is_empty() { json!(result.text) } else { json!(tool_images::deepseek_blocks(&result)) };
+                json!({"role": "tool", "tool_call_id": id, "content": content})
+            }).collect(),
+            _ => results.into_iter().map(|(id, result)| json!({"role": "tool", "tool_call_id": id, "content": result.text})).collect(),
         }
     }
 
@@ -397,10 +407,26 @@ impl Bridge {
     }
 
     /// The text of the tool's result and whether it is an error. A protocol error is the model's to read too.
-    fn call(&mut self, name: &str, args: Value) -> Result<(String, bool)> {
+    fn call(&mut self, name: &str, args: Value, allow_images: bool) -> Result<ToolResult> {
         let result = self.rpc("tools/call", json!({"name": name, "arguments": args}))?;
-        let text = result["content"].as_array().map(|parts| parts.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join("\n")).unwrap_or_default();
-        Ok((text, result["isError"].as_bool().unwrap_or(false)))
+        let mut text = Vec::new();
+        let mut images = Vec::new();
+        if let Some(parts) = result["content"].as_array() {
+            for part in parts {
+                if let Some(part_text) = part["text"].as_str() {
+                    text.push(part_text);
+                } else if allow_images && images.is_empty() && part["type"] == "image"
+                    && part["mimeType"] == "image/png"
+                {
+                    if let Some(encoded) = part["data"].as_str().filter(|data| data.len() <= ToolImage::MAX_BASE64_BYTES) {
+                        if let Some(bytes) = crate::terminal::base64::decode(encoded) {
+                            if let Some(image) = ToolImage::png(bytes) { images.push(image); }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(ToolResult { text: text.join("\n"), is_error: result["isError"].as_bool().unwrap_or(false), images })
     }
 }
 
@@ -460,8 +486,8 @@ impl NativeRunner for ApiNativeRunner {
             let (tools, names) = self.convert(&bridge.tools()?);
             check()?;
             if messages.is_empty() {
-                messages = self.prior_messages(history, &names);
-                messages.push(json!({"role": "user", "content": self.user_content(req.prompt, req.images)}));
+                messages = self.prior_messages(model, history, &names);
+                messages.push(json!({"role": "user", "content": self.user_content(model, req.prompt, req.images)}));
             }
             let mut body = self.body(model, effort, req.system, &tools, &messages);
             if text_only { body["tool_choice"] = json!({"type":"none"}); }
@@ -500,17 +526,18 @@ impl NativeRunner for ApiNativeRunner {
             if tool_turns > req.max_turns { return Err(AssistantError::new("max_turns", "El modelo llegó al límite de pasos de la consulta")); }
             messages.push(reply.assistant);
             let mut results = Vec::new();
+            let allow_images = mcp_rpc::supports_screenshot(wire.engine(), model);
             for ToolCall { id, name, args } in reply.calls {
                 // A call that asked the user (S3) or the user's stop sets `cancel`: the calls queued behind it are not made.
                 check()?;
-                let (text, is_error) = match args {
-                    Some(args) => bridge.call(&name, args)?,
-                    None => (BAD_ARGUMENTS.to_owned(), true),
+                let result = match args {
+                    Some(args) => bridge.call(&name, args, allow_images)?,
+                    None => ToolResult { text: BAD_ARGUMENTS.to_owned(), is_error: true, images: Vec::new() },
                 };
-                results.push((id, text, is_error));
+                results.push((id, result));
             }
             check()?;
-            messages.extend(self.results(results));
+            messages.extend(self.results(model, results));
         }
     }
 }
