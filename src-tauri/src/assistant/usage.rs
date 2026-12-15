@@ -223,6 +223,8 @@ impl Provider for Metered {
         self.account(started, stop, self.inner.run_streaming(prompt, stop, limits, on_delta))
     }
 
+    fn takes_images(&self) -> bool { self.inner.takes_images() }
+
     // Forwarded, or the trait default would send the text-only fallback even to a provider that sees images.
     fn run_streaming_with_images(&self, prompt: &str, images: &[crate::aether::images::ImageInput], stop: &AtomicBool, limits: &super::Limits, on_delta: &mut dyn FnMut(&str)) -> Result<ProviderReply, super::AssistantError> {
         let started = Instant::now();

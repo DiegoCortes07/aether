@@ -89,6 +89,8 @@ impl Provider for LocalProvider {
     fn run_streaming(&self, prompt: &str, stop: &AtomicBool, limits: &Limits, delta: &mut dyn FnMut(&str)) -> Result<ProviderReply, AssistantError> {
         self.0.run_streaming(prompt, stop, limits, delta)
     }
+    fn takes_images(&self) -> bool { true }
+
     fn run_streaming_with_images(&self, prompt: &str, images: &[crate::aether::images::ImageInput], stop: &AtomicBool, limits: &Limits, delta: &mut dyn FnMut(&str)) -> Result<ProviderReply, AssistantError> {
         self.0.run_streaming_with_images(prompt, images, stop, limits, delta)
     }

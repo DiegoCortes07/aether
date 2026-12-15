@@ -124,7 +124,7 @@ pub fn parse_stream(bytes: &[u8]) -> Result<String, AssistantError> {
             "error" if text.is_empty() && crate::assistant::overflow::is_error(&v["error"]) => return Err(crate::assistant::overflow::error()),
             "error" => {
                 let raw = format!("{} {}", v["error"]["type"].as_str().unwrap_or(""), v["error"]["message"].as_str().unwrap_or("")).to_ascii_lowercase();
-                let msg = if ["quota", "limit", "429", "rate"].iter().any(|k| raw.contains(k)) { "OpenCode informó un límite de uso" } else { "OpenCode informó un error" };
+                let msg = if ["quota", "limit", "429", "rate"].iter().any(|k| raw.contains(k)) { "OpenCode informó un límite de uso" } else { crate::assistant::vision::OPENCODE_UNEXPLAINED };
                 return Err(AssistantError::new("provider", msg));
             }
             "text" => text.push_str(v["part"]["text"].as_str().unwrap_or("")),
@@ -159,6 +159,8 @@ impl Provider for OpenCodeProvider {
     fn run(&self, prompt: &str, stop: &AtomicBool, limits: &Limits) -> Result<ProviderReply, AssistantError> {
         self.run_with(prompt, &[], stop, limits)
     }
+
+    fn takes_images(&self) -> bool { true }
 
     fn run_streaming_with_images(&self, prompt: &str, images: &[ImageInput], stop: &AtomicBool, limits: &Limits, _: &mut dyn FnMut(&str)) -> Result<ProviderReply, AssistantError> {
         self.run_with(prompt, images, stop, limits)

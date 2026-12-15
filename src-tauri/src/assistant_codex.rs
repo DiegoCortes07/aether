@@ -172,6 +172,8 @@ impl Provider for OpenAiProvider {
         self.run_with(prompt, &[], stop, limits)
     }
 
+    fn takes_images(&self) -> bool { true }
+
     fn run_streaming_with_images(&self, prompt: &str, images: &[ImageInput], stop: &AtomicBool, limits: &Limits, _: &mut dyn FnMut(&str)) -> Result<ProviderReply, AssistantError> {
         self.run_with(prompt, images, stop, limits)
     }

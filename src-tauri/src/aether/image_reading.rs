@@ -7,11 +7,13 @@
 use super::protocol::Call;
 use super::{images, Aether, AetherEvent, ToolOutcome};
 use crate::assistant::engine::EngineSnapshot;
+use crate::assistant::image_reader::READINGS;
 use crate::assistant::{vision, AssistantError};
 use images::ImageInput;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 pub(super) const TOOL: &str = "look_at_image";
 /// Readings remembered, the newest last.
@@ -38,6 +40,9 @@ struct Turn {
     images: Arc<[ImageInput]>,
     current: usize,
     question: String,
+    /// The engine the turn started with: the choice saved may change while it runs, and what is asked on a local engine
+    /// stays on this computer until its turn ends.
+    engine: &'static str,
     /// What each engine that does not see was told, so a turn of several steps reads once.
     told: Mutex<HashMap<&'static str, String>>,
 }
@@ -77,7 +82,8 @@ impl Aether {
     /// The turn's images set for a model that may not see them: `current` of them are the message's own.
     pub(super) fn with_turn_images(&self, engine: EngineSnapshot, images: Vec<ImageInput>, current: usize, question: &str) -> EngineSnapshot {
         let images: Arc<[ImageInput]> = images.into();
-        let turn = (!images.is_empty()).then(|| Arc::new(Turn { images: images.clone(), current, question: question.to_owned(), told: Mutex::default() }));
+        let first = engine.order(None).first().copied().unwrap_or("agy");
+        let turn = (!images.is_empty()).then(|| Arc::new(Turn { images: images.clone(), current, question: question.to_owned(), engine: first, told: Mutex::default() }));
         *self.image_reading.turn.lock().unwrap_or_else(|e| e.into_inner()) = turn.clone();
         let engine = engine.with_images(images);
         let Some(turn) = turn else { return engine };
@@ -101,8 +107,11 @@ impl Aether {
         let mut why = AssistantError::new("unsupported", "no hay quién las lea por él");
         let readers = self.assistant.image_readers(asking);
         self.state("investigando");
+        let started = Instant::now();
         for reader in &readers {
-            let result = reader.read(images, question, &self.stop);
+            let left = READINGS.saturating_sub(started.elapsed());
+            if left.is_zero() && !reader.only_text() { continue; }
+            let result = reader.read(images, question, &self.stop, left);
             let ok = result.is_ok();
             let what = if images.len() == 1 { "leyó la imagen".to_owned() } else { format!("leyó {} imágenes", images.len()) };
             let summary = match &result { Ok(_) => format!("{} {what}", reader.name), Err(e) => format!("{} no pudo leerla: {}", reader.name, e.message) };
@@ -164,8 +173,7 @@ impl Aether {
             return self.refuse(TOOL, &format!("no existe la imagen {number}: hay {}", turn.images.len()));
         };
         let question = call.args["question"].as_str().map(str::trim).filter(|q| !q.is_empty()).unwrap_or(&turn.question);
-        let asking = self.assistant.engine_info().effective;
-        match self.read_images(std::slice::from_ref(image), question, asking) {
+        match self.read_images(std::slice::from_ref(image), question, turn.engine) {
             Ok(reading) => ToolOutcome::Result(quoted(&reading, &[number]).chars().take(budget).collect()),
             Err(why) => self.refuse(TOOL, &why.message),
         }

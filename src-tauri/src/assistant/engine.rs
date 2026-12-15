@@ -496,6 +496,9 @@ impl EngineSnapshot {
         if self.blind(engine, &model) { return in_words(on_delta); }
         let result = provider.run_streaming_with_images(prompt, &self.images, stop, limits, on_delta);
         match &result {
+            // A model that sees behind a provider that cannot carry them: nobody was said to read for it, so it only knows
+            // that they are there.
+            Err(error) if error.code == crate::aether::images::NOT_TAKEN => provider.run_streaming(&crate::aether::images::with_unseen_note(prompt, self.images.len()), stop, limits, on_delta),
             Err(error) if vision::may_be_about_images(engine, &model, error) && !stop.load(Ordering::SeqCst) => {
                 let again = in_words(on_delta);
                 if again.is_ok() { vision::refused(engine, &model); }

@@ -22,10 +22,21 @@ pub(crate) fn refused(engine: &str, model: &str) {
 }
 
 /// Whether `error` may be a provider turning a request down because of its images, for a model nobody vouches for. The
-/// providers say it in their own ways, so the request is tried once more without them instead of reading their words.
+/// providers say it in their own ways, so the request is tried once more without them instead of reading their words. A
+/// provider that is down is not one of those ways, except for the local servers, which fail with a 500 on an image, and for
+/// OpenCode, which gives one code to everything: only what it could not explain counts.
 pub(crate) fn may_be_about_images(engine: &str, model: &str, error: &AssistantError) -> bool {
-    matches!(error.code, "rejected" | "invalid" | "no_model" | "provider" | "server") && error.detail.is_none() && sight(engine, model) == Sight::Unknown
+    let refused = match error.code {
+        "rejected" | "invalid" | "no_model" => true,
+        "server" => engine == "local",
+        "provider" => engine == "opencode" && error.message == OPENCODE_UNEXPLAINED,
+        _ => false,
+    };
+    refused && error.detail.is_none() && sight(engine, model) == Sight::Unknown
 }
+
+/// What AETHER says of an OpenCode failure that is none of those it knows (access, quota, connection).
+pub(crate) const OPENCODE_UNEXPLAINED: &str = "OpenCode informó un error";
 
 pub(crate) fn sight(engine: &str, model: &str) -> Sight {
     let Some(row) = registry::get(engine).filter(|row| row.vision) else { return Sight::No };
@@ -92,6 +103,17 @@ mod tests {
         ] {
             assert_eq!(sight(engine, model), expected, "{engine} {model}");
         }
+    }
+
+    #[test]
+    fn only_a_refused_request_of_a_doubtful_model_is_tried_again_without_its_images() {
+        let about = |engine: &str, model: &str, code: &'static str| may_be_about_images(engine, model, &AssistantError::new(code, "x"));
+        for code in ["rejected", "invalid", "no_model"] { assert!(about("groq", "doubtful", code), "{code}"); }
+        for code in ["server", "provider", "timeout", "network", "quota", "cancelled"] { assert!(!about("groq", "doubtful", code), "{code}"); }
+        assert!(about("local", "doubtful", "server"), "a local server answers 500 to an image its model cannot take");
+        let opencode = |message: &str| may_be_about_images("opencode", "prov/doubtful", &AssistantError::new("provider", message));
+        assert!(opencode(OPENCODE_UNEXPLAINED) && !opencode("OpenCode informó un límite de uso"), "a quota says nothing of images");
+        assert!(!about("claude", "claude-sonnet-5-5", "rejected") && !about("deepseek", "deepseek-v4-pro", "rejected"), "what is known is not in doubt");
     }
 
     #[test]

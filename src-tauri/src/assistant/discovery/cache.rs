@@ -219,7 +219,8 @@ impl Catalogs {
                 snapshot.issue = None;
                 snapshot.dates.last_success = Some(now);
                 snapshot.dates.source_updated_at = report.source_updated_at;
-                snapshot.vision = Arc::new(report.vision);
+                // Said apart from the list by some sources: a list without it does not unsay what was known.
+                if !report.vision.is_empty() { snapshot.vision = Arc::new(report.vision); }
                 if snapshot.list.as_deref() != Some(&report.models) {
                     snapshot.list = Some(report.models.into());
                     snapshot.dates.last_change = Some(now);

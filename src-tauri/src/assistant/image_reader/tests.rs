@@ -14,6 +14,7 @@ impl Provider for Cli {
     fn readiness(&self) -> Result<(), String> { if self.ready { Ok(()) } else { Err("sin sesión".into()) } }
     fn with_effort(&self, effort: &str) -> Option<Arc<dyn Provider>> { Some(Arc::new(Self { effort: Some(effort.into()), asked: self.asked.clone(), ..*self })) }
     fn run(&self, _: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> { unreachable!() }
+    fn takes_images(&self) -> bool { !matches!(self.name, "deepseek" | "opencode") }
     fn run_streaming_with_images(&self, prompt: &str, images: &[ImageInput], _: &AtomicBool, _: &Limits, _: &mut dyn FnMut(&str)) -> Result<ProviderReply, AssistantError> {
         self.asked.lock().unwrap().push((prompt.into(), self.effort.clone(), images.len()));
         Ok(ProviderReply { response: "  un círculo rojo \n".into(), model: self.model.into(), usage: None })
@@ -39,7 +40,29 @@ fn by_itself_it_asks_the_signed_in_clis_in_order_and_windows_last() {
     assert!(names(&a, "deepseek").is_empty());
     a.set_text_reader(Some(|_, _| Ok("HOLA".into())));
     assert_eq!(names(&a, "deepseek"), [WINDOWS]);
-    assert_eq!(a.image_readers("deepseek")[0].read(&[image(), image()], "x", &AtomicBool::new(false)).unwrap(), "Imagen 1:\nHOLA\n\nImagen 2:\nHOLA");
+    assert_eq!(a.image_readers("deepseek")[0].read(&[image(), image()], "x", &AtomicBool::new(false), READING).unwrap(), "Imagen 1:\nHOLA\n\nImagen 2:\nHOLA");
+}
+
+/// Everyone an image may reach is named before it is sent: the first reader, and each provider asked when it fails.
+#[test]
+fn who_reads_names_every_provider_an_image_may_reach() {
+    let a = assistant(true, true);
+    assert_eq!(a.who_reads("deepseek").as_deref(), Some("Claude Sonnet 5.5 (si falla, Codex)"));
+    a.set_text_reader(Some(|_, _| Ok(String::new())));
+    assert_eq!(a.who_reads("deepseek").as_deref(), Some("Claude Sonnet 5.5 (si falla, Codex)"), "Windows sends nothing");
+    assert_eq!(a.who_reads("local").as_deref(), Some(WINDOWS));
+    assert_eq!(assistant(true, false).who_reads("deepseek").as_deref(), Some("Claude Sonnet 5.5"));
+    assert_eq!(assistant(false, false).who_reads("deepseek"), None);
+}
+
+/// A provider that only passes the words on would answer about an image it never got.
+#[test]
+fn a_provider_that_cannot_carry_images_is_never_a_reader() {
+    let a = assistant(true, false);
+    a.set_opencode(Cli::new("opencode", "opencode/some-model", true));
+    let chosen = Choice::Engine { engine: "opencode".into(), model: None };
+    assert!(a.set_image_reader(chosen, 1).unwrap_err().contains("no puede leer imágenes para otro modelo"));
+    assert_eq!(a.image_reader_choice(), Choice::Auto);
 }
 
 #[test]
@@ -47,7 +70,7 @@ fn a_reading_carries_the_images_the_question_and_a_low_effort() {
     let a = assistant(false, false);
     let claude = Cli::new("claude", "claude-sonnet-5-5", true);
     a.set_claude(claude.clone());
-    let text = a.image_readers("opencode")[0].read(&[image()], "¿qué figura es?", &AtomicBool::new(false)).unwrap();
+    let text = a.image_readers("opencode")[0].read(&[image()], "¿qué figura es?", &AtomicBool::new(false), READING).unwrap();
     assert_eq!(text, "un círculo rojo");
     let asked = claude.asked.lock().unwrap();
     let (prompt, effort, images) = &asked[0];

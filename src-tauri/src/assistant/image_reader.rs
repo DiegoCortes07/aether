@@ -31,6 +31,8 @@ const SIGNED_IN: [&str; 3] = ["claude", "agy", "openai"];
 const WINDOWS: &str = "Windows (solo el texto)";
 /// How long one reading may take.
 const READING: Duration = Duration::from_secs(90);
+/// How long all the models asked for one reading may take together; Windows, which takes a moment, still has its turn after.
+pub(crate) const READINGS: Duration = Duration::from_secs(120);
 /// The most of one reading that reaches the model that asked, in characters.
 const READING_CHARS: usize = 9_000;
 
@@ -43,6 +45,8 @@ enum Eyes { Model(Arc<dyn Provider>), Text(TextReader) }
 pub(crate) struct ImageReader {
     /// How the chat names it: `Claude · Sonnet 5.5`.
     pub name: String,
+    /// Its engine alone, for a list of several.
+    engine: &'static str,
     eyes: Eyes,
 }
 
@@ -50,11 +54,11 @@ impl ImageReader {
     /// It recognizes text and sees nothing else.
     pub(crate) fn only_text(&self) -> bool { matches!(self.eyes, Eyes::Text(_)) }
 
-    /// What `images` show, with the answer to `question` when a model reads them.
-    pub(crate) fn read(&self, images: &[ImageInput], question: &str, stop: &AtomicBool) -> Result<String, AssistantError> {
+    /// What `images` show, with the answer to `question` when a model reads them, in `left` at most.
+    pub(crate) fn read(&self, images: &[ImageInput], question: &str, stop: &AtomicBool, left: Duration) -> Result<String, AssistantError> {
         let text = match &self.eyes {
             Eyes::Model(provider) => {
-                let limits = Limits { timeout: READING, ..Limits::default() };
+                let limits = Limits { timeout: READING.min(left), ..Limits::default() };
                 provider.run_streaming_with_images(&request(images.len(), question), images, stop, &limits, &mut |_| {})?.response
             }
             Eyes::Text(read) => {
@@ -144,8 +148,21 @@ impl Assistant {
             Choice::Engine { engine, .. } if here && engine != "local" => Vec::new(),
             Choice::Engine { engine, model } => self.model_reader(engine, model.as_deref()).into_iter().collect(),
         };
-        if let Some(read) = *self.ocr.lock().unwrap() { readers.push(ImageReader { name: WINDOWS.to_owned(), eyes: Eyes::Text(read) }); }
+        if let Some(read) = *self.ocr.lock().unwrap() { readers.push(ImageReader { name: WINDOWS.to_owned(), engine: "Windows", eyes: Eyes::Text(read) }); }
         readers
+    }
+
+    /// Who reads for `asking`, as it is told before anything is sent: the first one and every other provider an image may
+    /// reach if it fails. Windows is only named alone, because it sends nothing.
+    pub(crate) fn who_reads(&self, asking: &str) -> Option<String> {
+        let readers = self.image_readers(asking);
+        let (first, rest) = readers.split_first()?;
+        let others: Vec<&str> = rest.iter().filter(|reader| !reader.only_text()).map(|reader| reader.engine).collect();
+        Some(match others.split_last() {
+            None => first.name.clone(),
+            Some((last, [])) => format!("{} (si falla, {last})", first.name),
+            Some((last, more)) => format!("{} (si falla, {} o {last})", first.name, more.join(", ")),
+        })
     }
 
     pub(crate) fn image_reader_choice(&self) -> Choice {
@@ -158,7 +175,9 @@ impl Assistant {
             if !models::has_models(engine) { return Err(format!("No conozco el motor `{engine}`.")); }
             if let Some(model) = model.as_deref().filter(|model| !models::is_valid(engine, model)) { return Err(format!("{} no tiene el modelo `{model}`.", registry::get(engine).map_or(engine.as_str(), |row| row.label))); }
             let Some(reader) = self.model_reader(engine, model.as_deref()) else {
-                return Err(format!("{} no ve imágenes: elige otro modelo.", title(engine, model.as_deref().unwrap_or(&self.engine_model(engine)))));
+                let model = model.clone().unwrap_or_else(|| self.engine_model(engine));
+                let why = if vision::sight(engine, &model) == vision::Sight::No { "no ve imágenes: elige otro modelo" } else { "no puede leer imágenes para otro modelo: elige otro motor" };
+                return Err(format!("{} {why}.", title(engine, &model)));
             };
             drop(reader);
         }
@@ -176,8 +195,8 @@ impl Assistant {
         }
     }
 
-    /// `engine` as a reader, at a low effort (a reading needs eyes, not thought). `None` when it is not wired here or its
-    /// model is known not to see.
+    /// `engine` as a reader, at a low effort (a reading needs eyes, not thought). `None` when it is not wired here, when one
+    /// call to it cannot carry images or when its model is known not to see.
     fn model_reader(&self, engine: &str, model: Option<&str>) -> Option<ImageReader> {
         let base = match engine {
             "agy" => Some(self.primary.clone()),
@@ -187,13 +206,14 @@ impl Assistant {
             "deepseek" => self.deepseek.lock().unwrap().clone(),
             other => super::api::Engine::from_id(other).and_then(|api| self.direct_api.lock().unwrap().get(&api).cloned()),
         }?;
+        if !base.takes_images() { return None; }
         // A direct API and OpenCode have no model of their own: the one chosen for the chat.
         let model = model.map(str::to_owned).or_else(|| base.model().is_empty().then(|| self.engine_model(engine)));
         let provider = match model.filter(|model| *model != base.model()) { Some(model) => base.with_model(&model)?, None => base };
         let model = provider.model();
         if model.is_empty() || vision::sight(engine, &model) == vision::Sight::No { return None; }
         let provider = provider.with_effort("low").unwrap_or(provider);
-        Some(ImageReader { name: title(engine, &model), eyes: Eyes::Model(provider) })
+        Some(ImageReader { name: title(engine, &model), engine: registry::get(engine)?.label, eyes: Eyes::Model(provider) })
     }
 
     #[cfg(test)]

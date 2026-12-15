@@ -217,6 +217,7 @@ fn switching_connections_never_reuses_a_list_or_an_in_flight_refresh() {
     let empty_snapshot = done(&empty, "8889", "synthetic-key-b", now);
     assert!(empty_snapshot.list.unwrap().is_empty());
     assert_eq!(empty_snapshot.issue, None);
+    assert_eq!(empty_snapshot.vision.get("server-b"), Some(&true), "an answer that says nothing of images unsays nothing");
 }
 
 #[test]

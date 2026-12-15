@@ -391,6 +391,7 @@ impl AcpWorker {
         limits: &Limits,
         on_delta: &mut dyn FnMut(&str),
     ) -> Result<ProviderReply, (AssistantError, bool)> {
+        if !attached.is_empty() && !self.takes_images { return Err((images::not_taken("AGY"), true)); }
         let start = Instant::now();
         let mut used = 0usize;
         let new_id = self.send("session/new", serde_json::json!({"cwd": workspace.to_string_lossy(), "mcpServers": []}))?;
@@ -414,9 +415,7 @@ impl AcpWorker {
         }
 
         let mut text = String::new();
-        let blocks = if attached.is_empty() || self.takes_images { images::acp_blocks(prompt, attached) }
-            else { images::acp_blocks(&images::with_unseen_note(prompt, attached.len()), &[]) };
-        let prompt_id = self.send("session/prompt", serde_json::json!({"sessionId": sid, "prompt": blocks}))?;
+        let prompt_id = self.send("session/prompt", serde_json::json!({"sessionId": sid, "prompt": images::acp_blocks(prompt, attached)}))?;
         let prompt_resp = self.wait_response(prompt_id, Some(&sid), Some(&mut text), Some(on_delta), stop, limits, start, &mut used)?;
         let finish = if let Some(err) = prompt_resp.get("error") {
             Err(provider_error(err["message"].as_str().unwrap_or("")))
@@ -481,6 +480,8 @@ impl Provider for AgyProvider {
     fn run_streaming(&self, prompt: &str, stop: &AtomicBool, limits: &Limits, on_delta: &mut dyn FnMut(&str)) -> Result<ProviderReply, AssistantError> {
         self.run_streaming_with_images(prompt, &[], stop, limits, on_delta)
     }
+
+    fn takes_images(&self) -> bool { true }
 
     fn run_streaming_with_images(&self, prompt: &str, attached: &[images::ImageInput], stop: &AtomicBool, limits: &Limits, on_delta: &mut dyn FnMut(&str)) -> Result<ProviderReply, AssistantError> {
         if prompt.len() > limits.input_bytes { return Err(AssistantError::new("oversize", "El contexto supera el límite de entrada configurado")); }

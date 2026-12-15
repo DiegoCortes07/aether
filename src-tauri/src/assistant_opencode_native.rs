@@ -216,7 +216,7 @@ fn failure(kind: &str, status: Option<u64>, message: &str) -> AssistantError {
         ("provider.quota", _) | (_, Some(402 | 429)) => "OpenCode informó un límite de uso",
         (kind, _) if kind.ends_with("-limit") => "OpenCode informó un límite de uso",
         ("provider.transport", _) => "OpenCode perdió la conexión con el proveedor del modelo",
-        _ => "OpenCode informó un error",
+        _ => crate::assistant::vision::OPENCODE_UNEXPLAINED,
     })
 }
 

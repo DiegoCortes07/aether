@@ -97,6 +97,7 @@ impl Provider for Reader {
     fn model(&self) -> String { "claude-sonnet-5-5".into() }
     fn readiness(&self) -> Result<(), String> { Ok(()) }
     fn run(&self, _: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> { panic!("a reading always carries its images") }
+    fn takes_images(&self) -> bool { true }
     fn run_streaming_with_images(&self, prompt: &str, images: &[ImageInput], _: &AtomicBool, _: &Limits, _: &mut dyn FnMut(&str)) -> Result<ProviderReply, AssistantError> {
         self.asked.lock().unwrap().push(prompt.to_owned());
         if self.fails { return Err(AssistantError::new("provider", "Claude Code informó un límite de uso")); }
@@ -240,6 +241,25 @@ fn when_a_reader_fails_the_next_one_reads_and_with_none_the_model_says_it_cannot
     let prompt = model.prompts.lock().unwrap()[1].0.clone();
     assert!(prompt.contains(&crate::aether::images::unseen_note(1)) && !prompt.contains("look_at_image"), "{prompt}");
     assert_eq!(reader.asked.lock().unwrap().len(), 1, "off asks nobody");
+}
+
+/// The engine saved while a turn runs is the next turn's: a local turn still asks only this computer about its images.
+#[test]
+fn a_local_turn_stays_on_this_computer_when_another_engine_is_chosen_while_it_runs() {
+    let (model, reader) = (Arc::new(Model::default()), Arc::new(Reader::default()));
+    let r = chat("claude", &model, &reader);
+    let look = |question: &str| r.aether.look_at_image_tool(&Call { tool: crate::aether::image_reading::TOOL.into(), args: json!({"image": 1, "question": question}) }, 4000);
+    let image = || crate::aether::images::load(std::path::Path::new(&picture(&r, "a.png", RED))).unwrap();
+    r.aether.assistant.set_engine("local", false, 1).unwrap();
+    let local = r.aether.assistant.engine_snapshot();
+    assert_eq!(local.order(None), ["local"]);
+    let _turn = r.aether.with_turn_images(local, vec![image()], 1, "¿color?");
+    r.aether.assistant.set_engine("deepseek", false, 2).unwrap();
+    look("¿de qué color es?");
+    assert!(reader.asked.lock().unwrap().is_empty(), "nothing left this computer");
+    let _turn = r.aether.with_turn_images(r.aether.assistant.engine_snapshot(), vec![image()], 1, "¿color?");
+    look("¿de qué color es?");
+    assert_eq!(reader.asked.lock().unwrap().len(), 1, "the next turn is the new engine's");
 }
 
 #[test]

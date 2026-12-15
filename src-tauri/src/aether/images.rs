@@ -213,6 +213,14 @@ pub(crate) fn openai_content(text: &str, images: &[ImageInput]) -> Value {
     Value::Array(parts)
 }
 
+/// The code of `not_taken`.
+pub(crate) const NOT_TAKEN: &str = "no_images";
+
+/// A provider that found out, once started, that it cannot carry images: nothing was asked yet.
+pub(crate) fn not_taken(who: &str) -> crate::assistant::AssistantError {
+    crate::assistant::AssistantError::new(NOT_TAKEN, format!("{who} no acepta imágenes en este equipo"))
+}
+
 /// Whether an ACP agent's `initialize` answer says its prompts take image blocks (`agentCapabilities.promptCapabilities.image`).
 pub(crate) fn acp_takes_images(init: &Value) -> bool {
     let result = &init["result"];
