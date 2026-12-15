@@ -6,6 +6,14 @@ use rusqlite::params;
 
 #[path = "chat_events/compaction.rs"]
 mod compaction;
+#[path = "chat_events/work_memory.rs"]
+mod work_memory;
+#[cfg(test)]
+#[path = "chat_events/work_memory_tests.rs"]
+mod work_memory_tests;
+// used by aether::context (T3/T4)
+#[allow(unused_imports)]
+pub(crate) use work_memory::{MemoryRow, SourceRevision, StoredSynthesis, SynthesisRecord};
 
 #[derive(serde::Serialize, serde::Deserialize, Clone)]
 pub(crate) struct ReadReceipt {
