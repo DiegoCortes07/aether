@@ -440,6 +440,13 @@ pub(crate) struct EngineSnapshot {
 impl EngineSnapshot {
     pub(crate) fn is_direct_api(&self) -> bool { self.direct_api.is_some() }
 
+    /// Screen-derived data must never be retried against a second provider.
+    pub(crate) fn pin_window_provider(&mut self) {
+        self.settings.fallback = false;
+        self.api_fallback = None;
+        self.review_first = None;
+    }
+
     /// DeepSeek already uses the ordinary named-chat path. The terminal's
     /// Anthropic and OpenAI APIs now share it, not a provider session ID.
     pub(crate) fn saves_chat_text(&self, named: bool) -> bool {

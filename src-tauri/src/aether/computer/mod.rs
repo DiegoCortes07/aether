@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+mod policy;
 #[cfg(test)]
 mod tests;
 #[cfg(windows)]
@@ -11,6 +12,7 @@ mod uia;
 mod window;
 #[cfg(windows)]
 mod worker;
+pub(super) use policy::{scoped, tools, Access, Operation, State};
 
 #[cfg(windows)]
 pub(crate) use worker::entry;

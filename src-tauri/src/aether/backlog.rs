@@ -935,6 +935,8 @@ fn call_label(call: &Call) -> String {
 
 /// A queued call in a line: its tool and its arguments.
 fn call_text(call: &Call, max: usize) -> String {
+    // A queued UI proposal is not authorization, and may include private input.
+    if call.tool.starts_with("computer_") { return clean(&call.tool, max); }
     // Unvalidated web proposals can be queued behind another question. Do not echo their arguments.
     if matches!(call.tool.as_str(), super::research::TOOL | super::research::INTENT) { return clean(&call.tool, max); }
     clean(&format!("{} {}", clean(&call.tool, 40), call.args), max)
