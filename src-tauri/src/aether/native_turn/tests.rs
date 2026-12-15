@@ -6,6 +6,8 @@ use crate::persistence::Memory;
 use serde_json::{json, Value};
 use std::time::Instant;
 
+mod codex_continuity;
+
 struct Quiet;
 
 #[derive(Default)]

@@ -21,6 +21,18 @@ most recent 50 saved messages. `/reset` starts a separate persistent chat;
 `/resume` returns to a saved one. Existing RAM-only exchanges are not imported.
 Other compatible API rows keep their existing private policy.
 
+For example, set a label in Codex, change it in Claude Code, close Aether
+and ask OpenCode for the latest label. All three turns belong to the same
+local conversation. The previous model need not be online. A fresh chat
+does not inherit that label. To try another direction without changing the
+original, use the optional [branch controls](chat-branches.md).
+
+Continuity is not a promise of perfect recall. The full saved conversation
+and the smaller request sent to a model are different things. Under pressure
+[automatic compaction](chat-compaction.md) selects earlier excerpts plus
+recent exchanges, without making an extra model call. It does not replace
+the transcript or the optional manual `/compact` command.
+
 ## What each provider receives
 
 For ordinary saved chats, Anthropic Messages, OpenAI Chat Completions and
@@ -65,6 +77,8 @@ After manual compaction the new chat has
 the summary and pins, not permission to quote another chat. Resume the
 source chat for an original. A summary is not a quotation. See the
 [compaction rules](semantic-compact.md) and [provider matrix](perf/universal-conversation.md).
+See [the handoff checks](perf/structured-chat.md) for the distinction
+between loopback API tests and real, tool-free CLI conversations.
 
 Privacy boundaries here describe Aether's local memory, not a provider's
 retention policies. Existing confirmation and plan-mode gates apply to each

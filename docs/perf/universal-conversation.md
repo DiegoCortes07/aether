@@ -153,6 +153,11 @@ not the behavior of a real model asked to implement it.
 
 ## Pending evidence
 
+The [subsequent structured chat checks](structured-chat.md) cover SQLite
+reopen, every directed engine change offline, four real text CLIs and an
+isolated Codex cursor. They are separate from this timing fixture and do
+not establish performance parity or live direct-API compatibility.
+
 - Real-provider latency, consumption, RSS, fidelity, restart, context limits,
   and authority renewal require provider-specific authorization and are not
   performed by this offline work.

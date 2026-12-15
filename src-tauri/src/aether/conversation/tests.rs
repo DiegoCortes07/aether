@@ -6,6 +6,8 @@ use crate::model::{Agent, AgentEvent, Kind};
 use crate::store::EventStore;
 use std::collections::VecDeque;
 
+mod providers;
+
 struct Canned { replies: Mutex<VecDeque<String>>, prompts: Mutex<Vec<String>>, image_calls: Mutex<Vec<Vec<crate::aether::images::ImageInput>>>, fail: AtomicBool, model: &'static str }
 impl Provider for Canned {
     fn name(&self) -> &'static str { "agy" }
