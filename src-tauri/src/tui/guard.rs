@@ -5,6 +5,7 @@
 use std::io::{self, Write};
 use std::panic::{self, PanicHookInfo};
 use std::sync::{Arc, Mutex, TryLockError};
+use std::thread::{self, ThreadId};
 
 #[cfg(test)]
 mod tests;
@@ -100,8 +101,9 @@ impl<T: Term> Inner<T> {
 
 type Hook = Arc<dyn Fn(&PanicHookInfo<'_>) + Send + Sync + 'static>;
 
-/// Our panic hook: restore the terminal FIRST so the message lands on the normal screen, then
-/// delegate to the hook that was installed before.
+/// Our panic hook: when the thread that drives the TUI panics, restore the terminal FIRST so the
+/// message lands on the normal screen, then delegate to the hook that was installed before. A panic
+/// in any other thread must not touch the shared terminal while the TUI keeps running.
 struct HookState {
     previous: Hook,
 }
@@ -166,18 +168,25 @@ fn install_hook<T: Term + Send + 'static>(inner: &Arc<Mutex<Inner<T>>>) -> HookS
     let previous: Hook = Arc::from(panic::take_hook());
     let chained = Arc::clone(&previous);
     let inner = Arc::clone(inner);
+    let owner: ThreadId = thread::current().id();
     panic::set_hook(Box::new(move |info| {
-        // Never block inside a panic hook: skip if the lock is held (the panic came from within a
-        // terminal operation itself).
-        let mut state = match inner.try_lock() {
-            Ok(g) => Some(g),
-            Err(TryLockError::Poisoned(p)) => Some(p.into_inner()),
-            Err(TryLockError::WouldBlock) => None,
-        };
-        if let Some(state) = state.as_mut() {
-            let _ = state.restore();
+        // Only a panic on the thread that drives the TUI is taking the terminal down. A worker thread that panics
+        // while the loop keeps running (a chat turn worker, a terminal worker, the observer) used to restore the
+        // shared terminal: it left the alternate screen, disabled raw mode and turned mouse capture off under the
+        // live UI, so typing kept working but every click and wheel notch stopped reaching the app.
+        if thread::current().id() == owner {
+            // Never block inside a panic hook: skip if the lock is held (the panic came from within a
+            // terminal operation itself).
+            let mut state = match inner.try_lock() {
+                Ok(g) => Some(g),
+                Err(TryLockError::Poisoned(p)) => Some(p.into_inner()),
+                Err(TryLockError::WouldBlock) => None,
+            };
+            if let Some(state) = state.as_mut() {
+                let _ = state.restore();
+            }
+            drop(state);
         }
-        drop(state);
         chained(info);
     }));
     HookState { previous }
