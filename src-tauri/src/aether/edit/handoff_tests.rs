@@ -632,3 +632,54 @@ fn documented_examples() {
     assert!(!written.contains("facturación") && request.contains("el agente de facturación"), "{}", crossing.markdown());
     assert_eq!(crossing.related_note().map(|note| note.lines().count()), Some(2));
 }
+
+#[test]
+fn agent_web_research_guidance_is_conditional_safe_and_idempotent() {
+    for task in ["Implement web search in the settings panel", "Do not search online for volcanoes",
+        "Investiga este módulo", "No busques en internet; usa solo el material local"] {
+        assert_eq!(with_task_done_instruction(task.into()), format!("{task} {TASK_DONE_INSTRUCTION}"));
+    }
+    let once = with_task_done_instruction("Search the web for public sources about volcanoes".into());
+    assert_eq!(once, with_task_done_instruction(once.clone()));
+    assert!(once.contains("solo el tema público") && once.contains("cita enlaces reales"));
+    assert!(once.contains("«Investiga …» en el chat de AETHER"));
+    assert!(once.contains("No eludas permisos ni uses shell"));
+}
+
+#[test]
+fn agent_web_research_handoff_preserves_verbatim_request_and_guidance() {
+    let denied = handoff(HandoffBrief { objective: "Busca en internet noticias".into(), ..Default::default() })
+        .with_user_request("No busques en internet; usa el material local").unwrap();
+    assert!(!denied.markdown().contains("public_web_research"));
+    let request = "Investiga en la web fuentes públicas sobre volcanes.";
+    let research_handoff = handoff(HandoffBrief { objective: "Revisa el tema".into(), ..Default::default() }).with_user_request(request).unwrap();
+    assert!(research_handoff.markdown().contains(&format!("\n{request}\n")));
+    assert!(research_handoff.markdown().contains("## public_web_research\n\n"));
+    assert!(research_handoff.markdown().contains("respeta las aprobaciones y restricciones vigentes"));
+    let local = handoff(HandoffBrief { objective: "Investiga este módulo".into(), ..Default::default() }).with_user_request("Investiga este módulo").unwrap();
+    assert!(!local.markdown().contains("public_web_research"));
+}
+
+#[test]
+fn agent_web_research_approval_instructions_surface_guidance_without_changing_local_tasks() {
+    let brief = HandoffBrief { objective: "Busca en internet fuentes públicas sobre volcanes".into(), ..Default::default() };
+    let web = brief.instruction_text(None);
+    assert!(web.contains("## public_web_research\n\n"));
+    let local = brief.instruction_text(Some("Investiga este módulo"));
+    assert!(!local.contains("public_web_research"));
+}
+
+#[test]
+fn agent_web_research_standalone_prompt_keeps_completion_last_and_no_task_empty() {
+    let task = "Busca en internet fuentes públicas sobre volcanes".to_owned();
+    let prompt = with_task_done_instruction(task);
+    assert!(!prompt.contains(['\n', '\r']));
+    assert!(prompt.contains("solo el tema público"));
+    assert!(prompt.ends_with(TASK_DONE_INSTRUCTION));
+    assert_eq!(with_task_done_instruction(prompt.clone()), prompt);
+    assert_eq!(with_task_done_instruction(String::new()), "");
+    let local = "Investiga este módulo".to_owned();
+    assert_eq!(with_task_done_instruction(local.clone()), format!("{local} {TASK_DONE_INSTRUCTION}"));
+    let too_long = "Busca en internet ".to_owned() + &"x".repeat(crate::aether::FIRST_TASK_CHARS);
+    assert_eq!(with_task_done_instruction(too_long.clone()), too_long, "the task is not dropped or shortened when the established cap cannot fit its completion marker");
+}

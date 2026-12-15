@@ -4324,3 +4324,40 @@ fn background_notice_is_conversation_isolated_and_uses_background_console_channe
     Aether::emit_background_notice(&weak, &sink, Some("chat-a"), "Aviso tardío de chat-a".into());
     assert!(rx.try_recv().is_err(), "late notice from another conversation must be suppressed on live UI");
 }
+
+#[test]
+fn agent_web_research_mission_prompt_keeps_finish_last_and_local_mission_unchanged() {
+    use crate::aether::edit::handoff::FINISH_LINE;
+    let task = "Busca en internet fuentes públicas sobre volcanes";
+    let prompt = crate::aether::dispatch::tools::with_finish(task.to_owned());
+    assert!(prompt.contains("solo el tema público") && prompt.ends_with(FINISH_LINE));
+    assert_eq!(crate::aether::dispatch::tools::with_finish(prompt.clone()), prompt);
+    let local = "Investiga este módulo";
+    assert_eq!(crate::aether::dispatch::tools::with_finish(local.to_owned()), format!("{local} {FINISH_LINE}"));
+    let negative = "No busques en internet; revisa este módulo";
+    assert!(!crate::aether::dispatch::tools::with_finish(negative.to_owned()).contains("solo el tema público"));
+    let already_closed = format!("{task} {FINISH_LINE}");
+    let guided = crate::aether::dispatch::tools::with_finish(already_closed);
+    assert!(guided.contains("solo el tema público") && guided.ends_with(FINISH_LINE));
+    assert!(guided.chars().count() <= crate::aether::FIRST_TASK_CHARS);
+    let room = crate::aether::FIRST_TASK_CHARS - FINISH_LINE.chars().count() - 1;
+    let long = format!("{task:room$}");
+    assert_eq!(crate::aether::dispatch::tools::with_finish(long.clone()), format!("{long} {FINISH_LINE}"));
+}
+
+#[test]
+fn agent_web_research_task_reaches_the_approved_mission_terminal_prompt() {
+    use crate::aether::edit::handoff::FINISH_LINE;
+    let r = rig();
+    let task = "Busca en internet fuentes públicas sobre volcanes";
+    r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "task": task, "slug": "web-research"}))]);
+    let approval = r.aether.say("que un agente busque en internet fuentes públicas sobre volcanes").unwrap().reply;
+    assert!(approval.contains("solo el tema público"), "{approval}");
+    assert!(r.host.log.lock().unwrap().is_empty(), "the prompt is not sent before approval");
+    let danger_clearance = r.aether.say("AUTORIZO PELIGRO").unwrap().reply;
+    assert!(danger_clearance.starts_with("Hecho."), "{danger_clearance}");
+    assert!(wait_for(|| r.host.log.lock().unwrap().len() >= 4), "{:?}", r.host.log.lock().unwrap());
+    let sent = &r.host.log.lock().unwrap()[2];
+    assert!(sent.contains("solo el tema público") && sent.contains("cita enlaces reales"), "{sent}");
+    assert!(sent.ends_with(FINISH_LINE), "completion must remain last: {sent}");
+}
