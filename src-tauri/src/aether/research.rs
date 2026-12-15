@@ -86,6 +86,10 @@ pub(super) type Fake = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>
 /// Only an explicit standalone human request can supply an outbound topic. No model output,
 /// history, World, agent text, or selected session contributes bytes to it.
 pub(super) fn topic(user: &str) -> Option<&str> {
+    direct_topic(user).or_else(|| conversational_search(user))
+}
+
+fn direct_topic(user: &str) -> Option<&str> {
     let (verb, rest) = user.split_once(char::is_whitespace)?;
     let rest = rest.trim();
     if local_or_mixed(rest) { return None; }
@@ -102,6 +106,32 @@ pub(super) fn topic(user: &str) -> Option<&str> {
     let query = prefix.filter(|p| rest.get(..p.len()).is_some_and(|s| s.eq_ignore_ascii_case(p)))
         .map_or(rest, |p| rest[p.len()..].trim());
     Some(query)
+}
+
+/// Commas may separate a greeting from a search command, not arbitrary clauses.
+/// Remove only known lead-ins, never a previous turn or an arbitrary prefix before a comma.
+fn conversational_search(user: &str) -> Option<&str> {
+    fn after<'a>(text: &'a str, phrases: &[&str]) -> Option<&'a str> {
+        phrases.iter().find_map(|phrase| {
+            let (head, tail) = text.split_at_checked(phrase.len())?;
+            if head.to_lowercase() != *phrase { return None; }
+            tail.strip_prefix([' ', ',']).map(str::trim_start)
+        })
+    }
+
+    if user.chars().any(char::is_control) || user.contains(['\u{2028}', '\u{2029}']) { return None; }
+    let text = user.trim().trim_matches(['¿', '?', '¡', '!']).trim();
+    let text = strip_prefix_folded(text, "sí,").or_else(|| strip_prefix_folded(text, "si,")).unwrap_or(text);
+    let text = after(text, &["por favor", "porfavor", "porfa"]).unwrap_or(text);
+    let text = after(text, &["puedes", "podrías", "podrias"]).unwrap_or(text);
+    let follow_up = after(text, &["búscalo", "buscalo"]);
+    let rest = follow_up.or_else(|| after(text, &["busca", "buscar"]))?;
+    // A bare "búscalo" cannot authorize importing a topic from chat history.
+    let query = match after(rest, &["en internet", "en la web"]) {
+        Some(topic) => after(topic, &["quiero saber"]).unwrap_or(topic),
+        None => after(follow_up?, &["quiero saber"])?,
+    };
+    (!query.is_empty() && !local_or_mixed(query)).then_some(query)
 }
 
 fn search_choice(text: &str) -> (Choice, &str) {
@@ -129,8 +159,8 @@ pub(super) fn is_intent(call: &Call) -> bool {
 }
 
 pub(super) fn intent_topic(request: &str) -> &str {
-    // Check the original before stripping anything: a wrapper cannot hide a second task.
-    if local_or_mixed(request) { return ""; }
+    // Only the allowlisted conversational lead-in can contain a comma outside the topic.
+    if local_or_mixed(request) { return conversational_search(request).unwrap_or(""); }
     let text = request.trim().trim_matches(['¿', '?', '¡', '!']).trim();
     if let Some(query) = topic(text) { return query; }
     // Keep a contiguous slice, never a generated paraphrase. Unrecognized wrappers or

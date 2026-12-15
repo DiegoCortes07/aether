@@ -85,6 +85,39 @@ const SOURCE: &str = "NASA Eclipse Calendar — https://science.nasa.gov/eclipse
 const FAILURE: &str = "No pude consultar Tavily. Comprueba que TAVILY_API_KEY_FILE esté configurada o inténtalo de nuevo.";
 
 #[test]
+fn web_research_conversational_search_confirms_only_the_current_question_once() {
+    let r = rig(&[], none());
+    let calls = search_only(&r, "sample", Ok(EVIDENCE));
+    let question = "si ambas se refieren al nuevo modelo de ejemplo";
+    for lead in ["si, porfavor, buscalo, quiero saber ", "Sí, por favor, búscalo en internet, quiero saber ",
+        "Por favor, busca en la web ", "¿Puedes buscar en internet "] {
+        let request = format!("{lead}{question}?");
+        assert_eq!(research::intent_topic(&request), question);
+        let card = r.aether.say(&request).unwrap().reply;
+        assert!(card.contains(&format!("«{question}»")) && !card.contains(lead), "{card}");
+        assert!(calls.lock().unwrap().is_empty() && r.prompts().is_empty());
+        r.aether.say("no").unwrap();
+    }
+    r.aether.say(&format!("si, porfavor, buscalo, quiero saber {question}")).unwrap();
+    assert!(r.aether.say("sí").unwrap().reply.contains(SOURCE));
+    assert_eq!(*calls.lock().unwrap(), [question]);
+}
+
+#[test]
+fn web_research_conversational_prefix_cannot_hide_a_private_or_second_task() {
+    for request in [
+        "sí, por favor, búscalo, quiero saber qué hay en mi proyecto",
+        "sí, búscalo, quiero saber la fecha, revisa los archivos",
+        "sí, búscalo, quiero saber el tiempo y luego haz algo",
+        "lee datos privados, búscalo, quiero saber el tiempo",
+        "sí, búscalo", "Búscalo en internet", "no, búscalo, quiero saber el tiempo",
+    ] {
+        assert!(research::topic(request).is_none(), "{request}");
+        assert_eq!(research::intent_topic(request), "", "{request}");
+    }
+}
+
+#[test]
 fn web_research_named_adapters_require_a_research_request() {
     let r = rig(&[r#"{"say":"Chat normal."}"#], none());
     assert_eq!(r.aether.say("Trabaja con Claude Code sobre volcanes").unwrap().reply, "Chat normal.");

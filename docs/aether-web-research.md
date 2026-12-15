@@ -2,6 +2,10 @@
 
 Try **«Investiga sobre Node.js»** or **«¿Puedes averiguar qué cambió en Node.js?»** in normal chat.
 
+You can also write **«Sí, por favor, búscalo, quiero saber cuándo empieza el eclipse»**.
+The card shows only **«cuándo empieza el eclipse»**. The opening *sí* is not approval.
+Include the public question in that message: a bare *búscalo* does not send previous turns.
+
 1. Check the card: it shows exactly which topic will leave the machine and who will receive it. The short form needs no model turn. A chat question without a card is not a request for approval.
 2. Type **sí** within one minute to send it once, or **no** to cancel. Voice replies, unattended grants and plan mode cannot authorize research. With `AETHER_OFFLINE=1`, research is blocked. Switching the selected engine, model or search destination invalidates the card.
 3. Review **Fuentes**. AETHER displays up to five public links from structured search results. It does not use links from model prose, open pages, or treat results as tool instructions. If the summary fails validation, the sources are still shown.
