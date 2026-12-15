@@ -1942,7 +1942,8 @@ fn tell(panel: Option<&mut Panel>, note: &str) -> Action {
 /// `clipboard::image_path`, `attachments::only_images`): then each one is its chip, as Alt+V makes it (keys rule 14). An
 /// image file named inside a longer text is attached too, and the text stays as it was.
 fn paste_text(state: &mut State, text: &str) -> Action {
-    if state.takes_image() && state.focus == Focus::Input {
+    // The path a command takes (`/adjuntar`) or a shell line names is an argument: it stays text.
+    if state.writes_message() {
         if let Some(paths) = clipboard::image_path(text).map(|path| vec![path]).or_else(|| attachments::only_images(text)) {
             for path in paths { state.paste_image(&path); }
             return Action::Redraw;
@@ -1966,11 +1967,14 @@ fn attach_chosen(state: &mut State, panel: Option<&mut Panel>, chosen: Result<Ve
     }
 }
 
-/// `/adjuntar`: alone it opens the picker; with a path, that file is attached (with or without its quotes).
+/// `/adjuntar`: alone it opens the picker; with a path, that file is attached (with or without its quotes), or each one of
+/// several, as a drag leaves them.
 fn attach_command(arg: &str, state: &mut State, panel: Option<&mut Panel>, picking: &mut Option<attachments::dialog::Picking>) {
     let path = arg.trim().trim_matches('"');
     if path.is_empty() {
         if cfg!(any(windows, test)) { picking.get_or_insert_with(attachments::dialog::Picking::open); } else { tell(panel, "Uso: /adjuntar <ruta de la imagen>"); }
+    } else if let Some(paths) = attachments::only_images(arg) {
+        attach_chosen(state, panel, Ok(paths));
     } else if !std::path::Path::new(path).is_absolute() || !std::path::Path::new(path).is_file() {
         tell(panel, "No encontré esa imagen: escribe su ruta completa.");
     } else {

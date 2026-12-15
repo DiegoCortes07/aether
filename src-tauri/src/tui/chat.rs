@@ -702,6 +702,11 @@ impl Log {
         self.entries.iter()
     }
 
+    /// Whether some message of the user's carries images: their markers stay in the text (`aether::images`).
+    pub(super) fn has_images(&self) -> bool {
+        self.entries.iter().any(|entry| matches!(entry, Entry::User(sent) if sent.text.contains("[Imagen #")))
+    }
+
     /// Whether the newest entry is a tool call: the one in course is of the same activity.
     fn ends_in_tool(&self) -> bool {
         matches!(self.entries.back(), Some(Entry::Tool { .. }))

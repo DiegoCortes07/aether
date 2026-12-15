@@ -4930,7 +4930,13 @@ fn adjuntar_attaches_the_files_of_the_picker_or_the_one_named() {
     let (frame, _, images) = said_images_run([typed_command("adjuntar"), wait(), chars("mira").into_iter().map(Some).collect(), vec![None, Some(press(KeyCode::Enter))]].concat());
     assert_eq!(images, [vec![a.clone(), b.clone()]], "{frame}");
     let (frame, said, images) = said_images_run([typed_command(&format!("adjuntar \"{b}\"")), vec![Some(press(KeyCode::Enter))]].concat());
-    assert_eq!((said, images), (vec!["[Imagen #1]".to_owned()], vec![vec![b]]), "{frame}");
+    assert_eq!((said, images), (vec!["[Imagen #1]".to_owned()], vec![vec![b.clone()]]), "{frame}");
+    // Dragged into the command: the paths are its arguments, one or several.
+    let pasted = |paste: String| [vec![Some(press(KeyCode::Char('i')))], chars("/adjuntar ").into_iter().map(Some).collect(), vec![None, Some(Event::Paste(paste)), None, Some(press(KeyCode::Enter)), None, None, Some(press(KeyCode::Enter))]].concat();
+    for (paste, files) in [(format!("\"{b}\""), vec![b.clone()]), (format!("\"{b}\" {a}"), vec![b.clone(), a.clone()])] {
+        let (frame, _, images) = said_images_run(pasted(paste));
+        assert_eq!(images, [files], "{frame}");
+    }
     let frame = said_run(typed_command("adjuntar nada.png")).0;
     assert!(aether_note(&frame).contains("No encontré esa imagen"), "{frame}");
     // Cancelled: nothing. It could not open: what else works.

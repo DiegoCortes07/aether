@@ -31,6 +31,8 @@ fn typing() -> State {
 }
 fn press(state: &mut State, code: KeyCode) -> Action { state.handle(KeyEvent::new(code, KeyModifiers::NONE)) }
 fn type_in(state: &mut State, text: &str) { for c in text.chars() { press(state, KeyCode::Char(c)); } }
+/// What the composer says of the images, in rows of `width` cells.
+fn said(state: &State, width: u16) -> Vec<String> { drawn(state, width).0.into_iter().skip(1).collect() }
 fn eyes(sight: Sight, reader: Option<&str>) -> Option<Eyes> { Some(Eyes { model: "DeepSeek V4 Pro".into(), sight, reader: reader.map(Into::into) }) }
 
 /// The rows drawn over the text, as words, and where they are.
@@ -76,6 +78,12 @@ fn whole_paths_of_image_files_are_found_in_a_text_and_nothing_else_is() {
         assert!(paths(text).is_empty(), "{text}");
     }
     assert_eq!(only_images(&format!("\"{blanks}\" {plain}\n")), Some(vec![blanks.clone(), plain.clone()]), "a drag of several files");
+    // Quotes that close one path and stick to the next: no path is read twice, and nothing breaks.
+    for stuck in [format!("\"{plain}\"{blanks}"), format!("\"{plain}\"{blanks}\""), format!("\"{plain}\"\"{blanks}\"")] {
+        let found = written(&stuck);
+        assert!(found.windows(2).all(|pair| pair[0].0.end <= pair[1].0.start), "{stuck}: {found:?}");
+        let _ = only_images(&stuck);
+    }
     assert_eq!(only_images(&format!("{plain} mira")), None);
     assert_eq!(only_images("hola"), None);
 }
@@ -105,6 +113,60 @@ fn a_path_typed_in_a_question_is_attached_once_and_stays_in_the_text() {
         type_in(&mut state, &format!("{start}{path} "));
         assert!(state.attachments().is_empty(), "{start}");
     }
+}
+
+/// Who reads an image is on screen before it goes: an Enter that attaches the path itself is not the one that sends it,
+/// unless the model sees.
+#[test]
+fn enter_waits_for_another_one_when_it_attached_an_image_the_model_does_not_see() {
+    let folder = Folder::new();
+    let path = folder.png("captura.png", 8, 6);
+    for (sight, waits) in [(Sight::No, true), (Sight::Unknown, true), (Sight::Yes, false)] {
+        let mut state = typing();
+        state.eyes = eyes(sight, Some("Claude Sonnet 5.5"));
+        type_in(&mut state, &format!("mira {path}"));
+        let first = press(&mut state, KeyCode::Enter);
+        let sent = Action::Submit(format!("mira {path} [Imagen #1]"));
+        if waits {
+            assert_eq!((first, state.attachments().len()), (Action::Redraw, 1));
+            let rows = said(&state, 120);
+            assert!(rows[0].contains("la leerá Claude Sonnet 5.5. Enter envía."), "{rows:?}");
+            assert_eq!(press(&mut state, KeyCode::Enter), sent);
+        } else { assert_eq!(first, sent); }
+        assert_eq!(state.take_images(), [path.clone()]);
+    }
+    // A paste attaches it too, and brings an Enter of its own: that one is not the user's either.
+    let mut state = typing();
+    state.eyes = eyes(Sight::No, Some("Claude Sonnet 5.5"));
+    state.paste_image(&path);
+    state.burst_break = true;
+    assert_eq!((press(&mut state, KeyCode::Enter), state.attachments().len()), (Action::Redraw, 1));
+    state.burst_break = false;
+    assert_eq!(press(&mut state, KeyCode::Enter), Action::Submit("[Imagen #1]".into()));
+    // Editing takes the hint away; an image that was already attached never waits.
+    let mut state = typing();
+    state.eyes = eyes(Sight::No, None);
+    type_in(&mut state, &format!("mira {path}"));
+    press(&mut state, KeyCode::Enter);
+    type_in(&mut state, " bien");
+    assert!(!said(&state, 120)[0].contains("Enter"), "{:?}", said(&state, 120));
+    assert_eq!(press(&mut state, KeyCode::Enter), Action::Submit(format!("mira {path} [Imagen #1] bien")));
+}
+
+#[test]
+fn a_message_from_the_history_gets_its_image_back_in_the_place_of_its_marker() {
+    let folder = Folder::new();
+    let (a, b) = (folder.png("a.png", 8, 6), folder.png("b.png", 8, 6));
+    let mut state = typing();
+    type_in(&mut state, &format!("compara {a} con {b}"));
+    let sent = Action::Submit(format!("compara {a} [Imagen #1] con {b} [Imagen #2]"));
+    assert_eq!(press(&mut state, KeyCode::Enter), sent);
+    assert_eq!(state.take_images(), [a.clone(), b.clone()]);
+    state.accepted_message(&format!("compara {a} [Imagen #1] con {b} [Imagen #2]"));
+    press(&mut state, KeyCode::Up);
+    assert!(state.input.contains("[Imagen #2]") && state.attachments().is_empty(), "it comes back as text: {}", state.input);
+    assert_eq!(press(&mut state, KeyCode::Enter), sent);
+    assert_eq!(state.take_images(), [a, b]);
 }
 
 #[test]
@@ -176,11 +238,42 @@ fn an_image_that_would_not_be_sent_says_why_before_anything_else() {
     state.paste_image(&folder.png("a.png", 10, 10));
     state.paste_image(&folder.file("falsa.png", b"hola"));
     let text = drawn(&state, 100).0;
-    assert_eq!(text[1], "▎ #2 no se enviará: no es una imagen PNG, JPEG, GIF ni WebP.");
+    assert_eq!(text[2], "▎ #2 no se enviará: no es una imagen PNG, JPEG, GIF ni WebP.");
     assert!(text[0].contains("#2 falsa.png ✕"), "{text:?}");
-    state.detach(1);
+    assert!(text[1].contains("nadie la leerá"), "the one that does go still says who reads it: {text:?}");
+    state.detach(0);
+    assert_eq!(said(&state, 100), ["▎ #2 no se enviará: no es una imagen PNG, JPEG, GIF ni WebP."], "nothing goes: nobody reads");
+    state.detach(0);
+    state.paste_image(&folder.png("g.png", 1, 1));
     for name in ["b.png", "c.png", "d.png", "e.png", "f.png"] { state.paste_image(&folder.png(name, 1, 1)); }
-    assert_eq!(drawn(&state, 100).0[1], "▎ Un mensaje lleva como máximo 5 imágenes: las demás no se enviarán.");
+    assert_eq!(said(&state, 100)[1], "▎ Un mensaje lleva como máximo 5 imágenes: las demás no se enviarán.");
+}
+
+/// Every provider an image may reach is said, and who reads is what a narrow composer keeps the longest.
+#[test]
+fn a_narrow_notice_keeps_the_readers_and_drops_the_button_and_the_model_first() {
+    let folder = Folder::new();
+    let mut state = typing();
+    let readers = "Claude Sonnet 5.5 (si falla, AGY o Codex)";
+    state.eyes = eyes(Sight::No, Some(readers));
+    state.paste_image(&folder.png("a.png", 10, 10));
+    let wide = said(&state, 110).remove(0);
+    assert_eq!(wide, format!("▎ DeepSeek V4 Pro no ve imágenes: la leerá {readers}.  Cambiar modelo"));
+    for width in 54..110 {
+        let row = said(&state, width).remove(0);
+        assert!(row.contains(readers) && Line::from(row.as_str()).width() <= usize::from(width), "{width}: {row}");
+    }
+    assert!(said(&state, 90)[0].starts_with("▎ No ve imágenes: la leerá") && said(&state, 90)[0].ends_with("Cambiar modelo"), "{:?}", said(&state, 90));
+    assert!(!said(&state, 60)[0].contains("Cambiar"), "{:?}", said(&state, 60));
+    // The same for a model that is only doubted, and the hint of Enter goes before the readers too.
+    state.eyes = eyes(Sight::Unknown, Some(readers));
+    for held in [false, true] {
+        state.held = held;
+        for width in 64..130 {
+            let row = said(&state, width).remove(0);
+            assert!(row.contains(readers) && Line::from(row.as_str()).width() <= usize::from(width), "{held} {width}: {row}");
+        }
+    }
 }
 
 #[test]
@@ -191,5 +284,5 @@ fn a_short_composer_keeps_a_row_for_the_text() {
     state.paste_image(&folder.png("a.png", 10, 10));
     let taken = |height: u16| { let (images, text) = split(&state, Rect::new(2, 3, 40, height)); assert_eq!((images.y, text.y, images.height + text.height), (3, 3 + images.height, height)); images.height };
     assert_eq!([taken(1), taken(2), taken(3), taken(6)], [0, 1, 2, 2]);
-    assert!(notice_row(Rect::new(0, 0, 80, 1), &state).is_none(), "the notice goes first");
+    assert!(notice_rows(Rect::new(0, 0, 80, 1), &state).is_empty(), "the notice goes first");
 }

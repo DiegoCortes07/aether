@@ -107,29 +107,65 @@ fn dimensions(head: &[u8]) -> Option<(u32, u32)> {
 pub(crate) struct Eyes {
     pub(crate) model: String,
     pub(crate) sight: Sight,
-    /// Who reads them when the model does not see.
+    /// Who reads them when the model does not see, with every provider they may reach (`Assistant::who_reads`).
     pub(crate) reader: Option<String>,
 }
 
-/// What the second row says, whether it is a warning, and whether another model would solve it.
-fn notice(state: &State) -> Option<(String, Color, bool)> {
+/// One of the rows under the images.
+struct Notice {
+    /// The same words in fewer and fewer cells: who reads is the last thing to be cut.
+    said: Vec<String>,
+    color: Color,
+    /// Another model would solve it.
+    change: bool,
+}
+
+/// What will happen with the images: first who reads them when the model does not see, then why one would not be sent.
+fn notices(state: &State) -> Vec<Notice> {
     let attached = state.attachments();
-    if attached.is_empty() { return None; }
-    if let Some((number, facts)) = attached.iter().find(|(_, facts)| facts.refused.is_some()) {
-        return Some((format!("#{number} no se enviará: {}.", facts.refused.as_deref().unwrap_or_default()), theme::RUBY, false));
+    let going = attached.iter().filter(|(_, facts)| facts.refused.is_none()).count().min(images::MAX_IMAGES);
+    let mut out: Vec<Notice> = state.eyes.as_ref().filter(|_| going > 0).and_then(|eyes| eyes.notice(going == 1)).into_iter().collect();
+    // A message held by Enter so that this is read before it goes.
+    if let Some(notice) = out.first_mut().filter(|_| state.held) {
+        let plain = notice.said.clone();
+        notice.said = plain.iter().map(|text| format!("{text} Enter envía.")).chain(plain.last().cloned()).collect();
     }
-    if attached.len() > images::MAX_IMAGES { return Some((format!("{}: las demás no se enviarán.", capital(images::TOO_MANY)), theme::RUBY, false)); }
-    if attached.iter().map(|(_, facts)| facts.bytes).sum::<u64>() > images::MAX_TOTAL_BYTES { return Some((format!("{}: alguna no se enviará.", capital(images::TOO_MUCH)), theme::RUBY, false)); }
-    let Eyes { model, sight, reader } = state.eyes.as_ref()?;
-    let one = attached.len() == 1;
-    let (it, them) = if one { ("la", "la leerá") } else { ("las", "las leerá") };
-    Some(match (sight, reader) {
-        (Sight::Yes, _) => return None,
-        (Sight::No, Some(reader)) => (format!("{model} no ve imágenes: {them} {reader}."), theme::NEUTRAL, true),
-        (Sight::No, None) => (format!("{model} no ve imágenes y nadie {it} leerá (/vision)."), theme::AMBER, true),
-        (Sight::Unknown, Some(reader)) => (format!("{model} quizá no vea imágenes; si no, {them} {reader}."), theme::NEUTRAL, true),
-        (Sight::Unknown, None) => (format!("{model} quizá no vea imágenes."), theme::AMBER, true),
-    })
+    let refused = if let Some((number, facts)) = attached.iter().find(|(_, facts)| facts.refused.is_some()) {
+        Some(format!("#{number} no se enviará: {}.", facts.refused.as_deref().unwrap_or_default()))
+    } else if attached.len() > images::MAX_IMAGES {
+        Some(format!("{}: las demás no se enviarán.", capital(images::TOO_MANY)))
+    } else if attached.iter().map(|(_, facts)| facts.bytes).sum::<u64>() > images::MAX_TOTAL_BYTES {
+        Some(format!("{}: alguna no se enviará.", capital(images::TOO_MUCH)))
+    } else { None };
+    out.extend(refused.map(|text| Notice { said: vec![text], color: theme::RUBY, change: false }));
+    out
+}
+
+impl Eyes {
+    fn notice(&self, one: bool) -> Option<Notice> {
+        let Self { model, sight, reader } = self;
+        let (it, them, capitalised) = if one { ("la", "la leerá", "La leerá") } else { ("las", "las leerá", "Las leerá") };
+        let (said, color) = match (sight, reader) {
+            (Sight::Yes, _) => return None,
+            (Sight::No, Some(reader)) => (vec![format!("{model} no ve imágenes: {them} {reader}."), format!("No ve imágenes: {them} {reader}."), format!("{capitalised} {reader}.")], theme::NEUTRAL),
+            (Sight::No, None) => (vec![format!("{model} no ve imágenes y nadie {it} leerá (/vision)."), format!("Nadie {it} leerá (/vision).")], theme::AMBER),
+            (Sight::Unknown, Some(reader)) => (vec![format!("{model} quizá no vea imágenes; si no, {them} {reader}."), format!("Si no ve imágenes, {them} {reader}."), format!("Si no {it} ve: {reader}.")], theme::NEUTRAL),
+            (Sight::Unknown, None) => (vec![format!("{model} quizá no vea imágenes.")], theme::AMBER),
+        };
+        Some(Notice { said, color, change: true })
+    }
+
+    /// What the chat says when the images it already has pass to a model that does not see them: who reads them if a question
+    /// needs it, said before any question. `None` when nobody else would get them.
+    pub(crate) fn of_the_chat(&self) -> Option<String> {
+        let Self { model, sight, reader } = self;
+        let reader = reader.as_ref()?;
+        match sight {
+            Sight::Yes => None,
+            Sight::No => Some(format!("{model} no ve imágenes: las de este chat las leerá {reader}.")),
+            Sight::Unknown => Some(format!("Si {model} no ve imágenes, las de este chat las leerá {reader}.")),
+        }
+    }
 }
 
 fn capital(text: &str) -> String {
@@ -139,11 +175,11 @@ fn capital(text: &str) -> String {
 
 /// The rows the composer needs for them: none without an image.
 pub(super) fn rows(state: &State) -> u16 {
-    if state.attachments().is_empty() { 0 } else { 1 + u16::from(notice(state).is_some()) }
+    if state.attachments().is_empty() { 0 } else { 1 + notices(state).len() as u16 }
 }
 
 /// The rows of `area` they take, its first ones, and what is left for the text: always one row at least, so a short
-/// composer leaves the notice out first and then the images.
+/// composer leaves the notices out first, from the last one, and then the images.
 pub(super) fn split(state: &State, area: Rect) -> (Rect, Rect) {
     let taken = rows(state).min(area.height.saturating_sub(1));
     (Rect { height: taken, ..area }, Rect { y: area.y + taken, height: area.height - taken, ..area })
@@ -181,14 +217,18 @@ fn items(area: Rect, state: &State) -> (Vec<Item>, Option<(Rect, String)>) {
     (items, None)
 }
 
-/// The notice clipped to its row and the cells of «Cambiar modelo», when it is offered and fits.
-fn notice_row(area: Rect, state: &State) -> Option<(String, Color, Option<Rect>)> {
-    let (text, color, change) = notice(state).filter(|_| area.height > 1)?;
-    let button = (CHANGE.len() as u16, area.width.saturating_sub(2));
-    let change = change && button.0 + 20 <= button.1;
-    let text = clip(&text, usize::from(button.1 - if change { button.0 + 1 } else { 0 }));
-    let at = area.x + 2 + Line::from(text.as_str()).width() as u16 + 1;
-    Some((text, color, change.then(|| Rect::new(at, area.y + 1, button.0, 1))))
+/// The notices that have a row, each in the longest words that fit, and the cells of «Cambiar modelo» when it is offered and
+/// leaves them whole.
+fn notice_rows(area: Rect, state: &State) -> Vec<(String, Color, Option<Rect>)> {
+    let room = usize::from(area.width.saturating_sub(2));
+    let width = |text: &String| Line::from(text.as_str()).width();
+    (area.y + 1..area.bottom()).zip(notices(state)).map(|(y, notice)| {
+        let beside = notice.said.iter().find(|text| notice.change && width(text) + 1 + CHANGE.len() <= room);
+        let text = beside.or_else(|| notice.said.iter().find(|text| width(text) <= room)).cloned()
+            .unwrap_or_else(|| clip(notice.said.last().map_or("", String::as_str), room));
+        let button = beside.map(|text| Rect::new(area.x + 3 + width(text) as u16, y, CHANGE.len() as u16, 1));
+        (text, notice.color, button)
+    }).collect()
 }
 
 pub(super) fn draw(frame: &mut Frame, area: Rect, state: &State) {
@@ -203,8 +243,8 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, state: &State) {
         frame.render_widget(Paragraph::new(Span::styled(CLOSE, Style::new().fg(theme::NEUTRAL))), item.close);
     }
     if let Some((rect, text)) = more { frame.render_widget(Paragraph::new(Span::styled(text, Style::new().fg(theme::MUTED))), rect); }
-    if let Some((text, color, change)) = notice_row(area, state) {
-        frame.render_widget(Paragraph::new(Span::styled(text, Style::new().fg(color))), Rect::new(area.x + 2, area.y + 1, area.width - 2, 1));
+    for (y, (text, color, change)) in (area.y + 1..).zip(notice_rows(area, state)) {
+        frame.render_widget(Paragraph::new(Span::styled(text, Style::new().fg(color))), Rect::new(area.x + 2, y, area.width - 2, 1));
         if let Some(rect) = change { frame.render_widget(Paragraph::new(Span::styled(CHANGE, Style::new().fg(theme::CYAN))), rect); }
     }
 }
@@ -213,18 +253,22 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, state: &State) {
 pub(super) fn click(area: Rect, at: Position, state: &mut State) -> Option<Action> {
     if !area.contains(at) || area.width < 8 { return None; }
     if let Some(item) = items(area, state).0.into_iter().find(|item| item.close.contains(at)) { return Some(state.detach(item.at)); }
-    notice_row(area, state).and_then(|(_, _, change)| change).filter(|rect| rect.contains(at)).map(|_| Action::Command("model".into()))
+    notice_rows(area, state).into_iter().filter_map(|(_, _, change)| change).any(|rect| rect.contains(at)).then(|| Action::Command("model".into()))
 }
 
 /// The image files `text` names with their whole path, in order: where each stands, its quotes included, and the path. Only
-/// files that exist, and never a network path: reading a message must not call another computer.
+/// files that exist, and never a network path, mapped to a letter or not: reading a message must not wait for another
+/// computer.
 pub(crate) fn written(text: &str) -> Vec<(Range<usize>, String)> {
-    let mut found = Vec::new();
+    let mut found: Vec<(Range<usize>, String)> = Vec::new();
     let mut from = 0;
     while let Some(start) = root(text, from) {
         from = start + 1;
+        if remote(&text[start..]) { continue; }
         let Some(end) = image_end(&text[start..]).map(|len| start + len) else { continue };
-        let quoted = text[..start].ends_with(['"', '\'', '`']) && text[end..].starts_with(&text[start - 1..start]);
+        // The quote that closes one path does not open the next.
+        let free = found.last().is_none_or(|(range, _)| range.end < start);
+        let quoted = free && text[..start].ends_with(['"', '\'', '`']) && text[end..].starts_with(&text[start - 1..start]);
         let range = if quoted { start - 1..end + 1 } else { start..end };
         from = range.end;
         found.push((range, text[start..end].to_owned()));
@@ -245,6 +289,13 @@ fn root(text: &str, from: usize) -> Option<usize> {
         }
     })
 }
+
+/// Whether the drive `path` starts with is another computer's.
+#[cfg(windows)]
+fn remote(path: &str) -> bool { crate::terminal::sys::is_remote_drive(path.as_bytes()[0] as char) }
+
+#[cfg(not(windows))]
+fn remote(_: &str) -> bool { false }
 
 /// How long the path at the start of `text` is: up to the first image extension that ends the name of a file that exists,
 /// so a name with blanks needs no quotes.
