@@ -28,6 +28,9 @@ fn picture(r: &Rig, name: &str, rgb: [u8; 3]) -> String {
 fn live_vision_answers_about_a_synthetic_picture() {
     let asked = std::env::var("AETHER_LIVE_VISION").expect("AETHER_LIVE_VISION=<engine>[:<model>]");
     let (engine, model) = asked.split_once(':').unwrap_or((&asked, ""));
+    // The computer itself: who is signed in here is who reads.
+    let here = crate::assistant::availability::Host::from_lookup(&|key| std::env::var_os(key));
+    crate::assistant::availability::tests_host::set(here);
     let source = crate::assistant::registry::get(engine).and_then(|row| row.model_source).expect("an engine with a catalogue");
     let _catalogue = inject_snapshot(source, crate::assistant::discovery::live(source));
     let pick = |provider: Arc<dyn Provider>| if model.is_empty() { provider } else { provider.with_model(model).expect("a model of that engine") };

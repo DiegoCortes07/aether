@@ -194,10 +194,13 @@ model gets the reading marked as data.
 
 ## Limitations
 
-- No real provider was called: the tests use scripted servers and fake CLIs (synthetic images only), so each
-  provider's acceptance of the blocks is unproven live.
-- A provider may still refuse an image of its own accord (dimensions, a model without vision behind a compat row); the
-  turn then fails with that provider's usual error.
+- Checked live on 2026-12-15 with a synthetic picture, a right answer each time: Claude Code and Codex by themselves, and
+  OpenCode with `opencode-go/glm-5.3`, which does not see, through a reading by Claude. AGY, the direct APIs and the compat
+  ones are only covered by scripted servers and fake CLIs, so their acceptance of the blocks is unproven live.
+- A provider may still refuse an image of a model that does see (its dimensions, for example); the turn then fails with
+  that provider's usual error.
+- The release of Ctrl+V reaches AETHER in Windows Terminal (its source forwards every key release, bound or not). Another
+  terminal that keeps both leaves Alt+V and `+ Adjuntar`.
 - A message recalled from the input history carries its markers as text only.
 - Codex reads images from files: each turn writes them as `aether-image-*` next to its working files and deletes them
   when the turn ends; if AETHER dies mid-turn they stay behind.
