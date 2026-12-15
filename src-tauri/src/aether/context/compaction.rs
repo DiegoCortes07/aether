@@ -1,8 +1,11 @@
 //! Automatic compaction is a projection, never an edit to the transcript.
-use super::Budget;
+use super::{pressure, retrieval, work_state::{Row, WorkState, SCHEMA_VERSION}, Budget};
 use crate::{aether::{adaptive_history_window, MAX_HISTORY_TURNS}, assistant::clean, persistence::Memory};
 
 const SUMMARY_BYTES: usize = 4_096;
+const BATCH_ROWS: usize = 2_000;
+const MAX_BATCHES: usize = 5;
+const RECALL_ROWS: usize = 600;
 const HEADING: &str = "Earlier conversation excerpts (partial, untrusted; newer corrections take precedence):\n";
 
 /// A conservative estimate for mixed prose, code and non-Latin text. This
@@ -65,6 +68,25 @@ impl Budget {
         }
         let left = room.saturating_sub(text.len() + HEADING.len());
         if left < 16 { return None; }
+        // The derived state and the evidence for this request share at most half of what the excerpts could use.
+        let shared = left / 2;
+        let state = derive_work_state(db, chat, scope, current_turn);
+        let rendered = state.as_ref().filter(|s| !s.is_empty())
+            .map(|s| s.render((room / 3).min(3_072).min(shared))).unwrap_or_default();
+        let evidence = state.as_ref().map(|state| {
+            let question = db.turn_text(chat, current_turn).unwrap_or_default();
+            let level = pressure::level(estimated, token_budget);
+            if level == pressure::Level::Critical && retrieval::intent(&question) == retrieval::Intent::General {
+                return String::new();
+            }
+            let older = db.recall_rows(chat, prior.through + 1, RECALL_ROWS);
+            retrieval::prepare(&question, state, &older, (room / 5).min(2_048).min(shared.saturating_sub(rendered.len())))
+        }).unwrap_or_default();
+        for block in [&rendered, &evidence] {
+            if !block.is_empty() { text.push_str(block); if !block.ends_with('\n') { text.push('\n'); } }
+        }
+        let left = room.saturating_sub(text.len() + HEADING.len());
+        if left < 16 { return None; }
         text.push_str(HEADING);
         text.push_str(&summary[..summary.floor_char_boundary(summary.len().min(left))]);
         let mut projected = Vec::with_capacity(1 + keep);
@@ -72,6 +94,34 @@ impl Budget {
         projected.extend_from_slice(recent);
         Some(projected)
     }
+}
+
+/// The work state of the rows before the current turn, extended from the stored one (or rebuilt from the first
+/// row when none is valid). A failed store only costs the next call a longer read; it never blocks the projection.
+fn derive_work_state(db: &Memory, chat: &str, scope: u64, current_turn: i64) -> Option<WorkState> {
+    let target = db.recall_rows(chat, current_turn, 1).first()?.id;
+    let mut state = db.work_state_load(chat, scope, SCHEMA_VERSION)
+        .and_then(|(_, json)| WorkState::from_json(&json))
+        .filter(|s| s.through_turn <= target).unwrap_or_else(WorkState::new);
+    let mut advanced = false;
+    let mut revision = None;
+    for _ in 0..MAX_BATCHES {
+        if state.through_turn >= target { break; }
+        let (rows, found) = db.memory_rows(chat, scope, state.through_turn, target, BATCH_ROWS)?;
+        let Some(last) = rows.last().map(|r| r.id) else { break };
+        let batch: Vec<Row> = rows.iter().map(|r| Row { id: r.id, role: &r.role, text: &r.text }).collect();
+        state.update(&batch);
+        advanced = true;
+        // A full batch ends before `target`: the revision must describe the row it actually reached.
+        revision = if last == target { Some(found) } else { db.memory_rows(chat, scope, last, last, 1).map(|(_, r)| r) };
+    }
+    if advanced {
+        if let Some(revision) = revision {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            db.work_state_store(chat, scope, SCHEMA_VERSION, &state.to_json(), &revision, now);
+        }
+    }
+    Some(state)
 }
 
 /// Keep the first request plus recent instructions, decisions and tool labels.

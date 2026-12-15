@@ -11,9 +11,9 @@ mod work_memory;
 #[cfg(test)]
 #[path = "chat_events/work_memory_tests.rs"]
 mod work_memory_tests;
-// used by aether::context (T3/T4)
-#[allow(unused_imports)]
-pub(crate) use work_memory::{MemoryRow, SourceRevision, StoredSynthesis, SynthesisRecord};
+pub(crate) use work_memory::MemoryRow;
+#[allow(unused_imports)] // wired by T4
+pub(crate) use work_memory::{SourceRevision, StoredSynthesis, SynthesisRecord};
 
 #[derive(serde::Serialize, serde::Deserialize, Clone)]
 pub(crate) struct ReadReceipt {

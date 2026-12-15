@@ -23,6 +23,7 @@ pub(crate) struct SourceRevision {
     pub rows: i64,
 }
 
+#[allow(dead_code)] // wired by T4
 pub(crate) struct SynthesisRecord {
     pub first_turn: i64,
     pub last_turn: i64,
@@ -39,6 +40,7 @@ pub(crate) struct SynthesisRecord {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // wired by T4
 pub(crate) struct StoredSynthesis {
     pub id: i64,
     pub first_turn: i64,
@@ -49,8 +51,6 @@ pub(crate) struct StoredSynthesis {
     pub model: Option<String>,
 }
 
-// used by aether::context (T3/T4)
-#[allow(dead_code)]
 impl Memory {
     /// One consistent read: rows after<id<=through plus the revision of `through`.
     /// Each user row is followed by up to three evidence rows (same id) from the
@@ -125,6 +125,7 @@ impl Memory {
     }
 
     /// Stores a validated synthesis; `None` when stale, out of range or too large.
+    #[allow(dead_code)] // wired by T4
     pub(crate) fn synthesis_store(&self, chat: &str, scope: u64, version: u32, rec: &SynthesisRecord, revision: &SourceRevision, now: u64) -> Option<i64> {
         if rec.text.len() > SYNTHESIS_MAX || rec.first_turn > rec.last_turn || rec.last_turn > revision.through { return None; }
         let sources = serde_json::to_string(&rec.sources).ok()?;
@@ -144,6 +145,7 @@ impl Memory {
     }
 
     /// Records a rejected attempt. Never carries generated text.
+    #[allow(dead_code)] // wired by T4
     pub(crate) fn synthesis_discard(&self, chat: &str, scope: u64, version: u32, first_turn: i64, last_turn: i64,
         reason: &str, provider: Option<&str>, model: Option<&str>, elapsed_ms: u64, now: u64) -> bool
     {
@@ -156,6 +158,7 @@ impl Memory {
         ).is_ok_and(|n| n == 1)
     }
 
+    #[allow(dead_code)] // wired by T4
     pub(crate) fn syntheses_valid(&self, chat: &str, scope: u64, version: u32, through: i64) -> Vec<StoredSynthesis> {
         let conn = self.conn.lock().unwrap();
         let Ok(mut stmt) = conn.prepare(
@@ -172,6 +175,7 @@ impl Memory {
     }
 
     /// (valid, discarded, input tokens, output tokens) for measurement.
+    #[allow(dead_code)] // wired by T4
     pub(crate) fn synthesis_stats(&self, chat: &str, scope: u64) -> (u64, u64, u64, u64) {
         self.conn.lock().unwrap().query_row(
             "SELECT COALESCE(SUM(status='valid'),0), COALESCE(SUM(status='discarded'),0),

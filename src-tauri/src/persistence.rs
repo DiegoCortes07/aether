@@ -28,9 +28,9 @@ pub(crate) mod chat_media;
 pub(crate) mod conversation_memory;
 mod chat_sessions;
 pub(crate) mod chat_events;
-// used by aether::context (T3/T4)
-#[allow(unused_imports)]
-pub(crate) use chat_events::{MemoryRow, SourceRevision, StoredSynthesis, SynthesisRecord};
+pub(crate) use chat_events::MemoryRow;
+#[allow(unused_imports)] // wired by T4
+pub(crate) use chat_events::{StoredSynthesis, SynthesisRecord};
 pub(crate) mod engine_failures;
 #[allow(dead_code)] // Dispatch and the TUI will consume this in later slices.
 pub(crate) mod autonomy_tools;
