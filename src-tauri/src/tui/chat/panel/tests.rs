@@ -4292,6 +4292,47 @@ fn edits_command_toggles_and_validates_usage_and_status_shows_autonomy_only_when
 }
 
 #[test]
+fn synthesis_command_shows_the_state_sets_it_and_says_when_it_was_not_saved() {
+    struct Memory { on: AtomicBool, fail: bool }
+    impl Engine for Memory {
+        fn say(&self, _: &str, _: Option<&str>) -> Result<(), String> { unreachable!() }
+        fn cancel(&self) {}
+        fn memory_synthesis(&self) -> Option<bool> { Some(self.on.load(Ordering::SeqCst)) }
+        fn set_memory_synthesis(&self, on: bool) -> Result<(), String> {
+            if self.fail { return Err("disco lleno".to_owned()); }
+            self.on.store(on, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+    let panel_of = |engine: Arc<Memory>| { let (_, plain) = channel(); Panel::new(engine, plain) };
+    let engine = Arc::new(Memory { on: AtomicBool::new(false), fail: false });
+    let mut panel = panel_of(engine.clone());
+
+    panel.run_command("synthesis");
+    let note = panel.note().unwrap().to_owned();
+    assert!(note.contains("desactivada") && note.contains("compacta") && note.contains("deepseek") && note.contains("cuota"), "{note}");
+
+    panel.run_command("synthesis on");
+    assert!(engine.on.load(Ordering::SeqCst));
+    assert!(panel.note().unwrap().contains("activada"), "{:?}", panel.note());
+    panel.run_command("synthesis");
+    assert!(panel.note().unwrap().contains("Síntesis con IA de la memoria: activada"), "{:?}", panel.note());
+
+    panel.run_command("synthesis off");
+    assert!(!engine.on.load(Ordering::SeqCst));
+    assert!(panel.note().unwrap().contains("desactivada"), "{:?}", panel.note());
+
+    engine.on.store(true, Ordering::SeqCst);
+    panel.run_command("synthesis quizas");
+    assert_eq!(panel.note(), Some(crate::tui::commands::direct::usage_note("synthesis").as_str()));
+    assert!(engine.on.load(Ordering::SeqCst), "an invalid argument changes nothing");
+
+    let mut failing = panel_of(Arc::new(Memory { on: AtomicBool::new(false), fail: true }));
+    failing.run_command("synthesis on");
+    assert_eq!(failing.note(), Some("No se guardó el cambio de /synthesis: disco lleno"));
+}
+
+#[test]
 fn a_tool_call_that_ends_at_a_confirmation_is_a_waiting_row_with_no_duration_that_keeps_what_it_acts_on() {
     // The reported row was «dispatch_mission falló · 361 ms» for a launch that was only waiting for the user.
     let (_, _, mut panel) = fixture(vec![], false);

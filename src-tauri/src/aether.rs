@@ -2144,6 +2144,19 @@ impl Aether {
             .is_some_and(|m| m.settings().effective().edits)
     }
 
+    /// Whether the optional AI synthesis of the chat memory is on (`/synthesis`); `None` without a saved memory.
+    pub fn memory_synthesis(&self) -> Option<bool> {
+        self.assistant.memory().map(|m| m.memory_synthesis_enabled())
+    }
+
+    /// `/synthesis on|off`: saves the setting that authorizes the auxiliary synthesis call.
+    pub fn set_memory_synthesis(&self, on: bool) -> Result<(), String> {
+        let Some(m) = self.assistant.memory() else {
+            return Err("no hay memoria disponible para guardar /synthesis".to_owned());
+        };
+        m.set_memory_synthesis(on)
+    }
+
     /// Whether bounded micro-edits were enabled at the start of the active turn.
     pub(crate) fn turn_edits_frozen(&self) -> bool {
         self.turn_edits.load(Ordering::SeqCst)

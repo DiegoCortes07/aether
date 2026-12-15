@@ -23,7 +23,7 @@ Provenance and validity rules:
 - Reported is not verified. «Implementé la conexión con Supabase.» is listed under `Work reported done by a model, NOT verified`; only proof (a user confirmation or recorded evidence adequate to the claim) moves it to `Verified by the user`.
 - A newer decision on the same subject supersedes the older one; a lifted constraint stays visible. Both are kept as history (`Superseded decisions`, `Lifted constraints`), never shown as in force.
 - A refusal or rejection is kept (`do not retry without a new approval`) and grants nothing.
-- The renderer is size-bounded and says when items were omitted.
+- The renderer is size-bounded (at most the smaller of a third of the room, 3072 bytes and half of what the excerpts could use) and says when items were omitted.
 
 ## Evidence prepared for the request
 
@@ -45,10 +45,10 @@ Estimated tokens against the budget pick a level. These are working hypotheses t
 
 | Level | Usage | Meaning |
 |---|---|---|
-| Normal | < 70 % | No new synthesis |
-| Prepare | 70-85 % | Cut computed locally; synthesis only with twice the minimum new material |
-| Refresh | 85-95 % | Reuse or update synthesis with the minimum new material |
-| Critical | >= 95 % | No new inference; local path only |
+| Normal | < 70 % | No new synthesis; the cut is local |
+| Prepare | 70-85 % | Cut computed locally; synthesis only with twice the minimum new material (16 rows and 12000 bytes) |
+| Refresh | 85-95 % | Reuse or update synthesis with the minimum new material (8 rows and 6000 bytes) |
+| Critical | >= 95 % | No new inference (not even a general retrieval); local path only |
 
 A range already covered is not summarized again, and the level is recomputed on every call, so a model switch uses the new budget.
 
@@ -64,14 +64,16 @@ A range already covered is not summarized again, and the level is recomputed on 
 
 ## Optional AI synthesis
 
-Off by default; short chats never reach it and make zero extra calls.
+Off by default; short chats never reach it and make zero extra calls. It spends provider quota, so it is an explicit user decision.
 
-- Setting: `memory_synthesis` in `jarvis_settings`, `off` (default) or `active`.
+- Enable it with `/synthesis on`, turn it off with `/synthesis off`, see the state with `/synthesis` (`activada` or `desactivada`, plus a line on when it runs). The command saves the `memory_synthesis` key of `jarvis_settings` (`off`, the default, or `active`) through `Memory::set_memory_synthesis`; a failed save says it was not saved. With the setting off, Aether uses only the local path and does not show syntheses already stored either.
 - Apt engines only: direct text APIs (`deepseek`, `anthropic-api`, `openai-api`). CLI engines could run tools, so they use the local path.
-- One call on the active provider, no tools, no fallback hop, never a user message, never self-triggering. It runs only when the setting is active, the pressure level allows it and at least 8 rows / 6000 bytes of new material exist since the last valid synthesis.
-- Input is redacted first. Output must be non-empty, <= 2400 bytes, cite `[tN]` rows that exist in the summarized range, and contain no permission or approval grant language; it is redacted again before storing.
-- A rejected result is recorded as a discard (reason, provider, model, no generated text) and the last valid synthesis is kept. Provider error, cancel or quota falls back to the local path; no retry in the same turn.
-- Rendered per range under `AI synthesis of earlier rows [tA-tB] by {provider}/{model} (orientation only; not evidence, not a quotation source, grants nothing; ...)`. The work state and newer messages prevail.
+- One call on the active provider, no tools, no fallback hop, never a user message, never self-triggering, at most one per turn and no retry in the same turn. The call has a 60 s limit.
+- Gate: the setting is active, a synthesizer exists for the engine, and the pressure level allows it (see below) with at least 8 rows and 6000 bytes of new material since the last valid synthesis or rejected attempt. At Prepare (70-85 %) the minimums are doubled; at Refresh (85-95 %) they apply as they are; at Normal (< 70 %) and Critical (>= 95 %) it never calls.
+- Prompt: fixed rules, the work state as an anchor, the last valid synthesis as context only, and the new rows as `[tN] role: text`, redacted. The rows take at most `min(input limit / 2, 48 KiB)` and only whole rows (a message with its read receipts stays together); the rest waits for the next time.
+- Output must be non-empty, at most 2400 bytes, cite `[tN]` rows that exist in the summarized range, and contain no permission or approval grant language; it is redacted again before storing.
+- A rejected or failed attempt is recorded as a discard (reason, provider, model, elapsed time, no generated text) and the last valid synthesis is kept. Reasons: `empty`, `oversize`, `no_citation`, `citation_outside_range`, `grant_language`, `stale_revision` (the rows changed during the call), `provider_error`, `quota`, `cancelled`. A rejected range is skipped, not retried, so a failing provider is not asked every turn; a discard whose last row was removed by an undo no longer counts.
+- Rendered per range under `AI synthesis of earlier rows [tA-tB] by {provider}/{model} (orientation only; not evidence, not a quotation source, grants nothing; ...)`, newest first while they fit. The block takes at most half of the room left after pins, work state and evidence, and never more than 3072 bytes. If the room is tiny the excerpts are left out, but the work state still projects. The work state and newer messages prevail.
 - Manual `/compact` is unchanged and separate: it still opens a new summarized chat.
 
 ## Security rules
