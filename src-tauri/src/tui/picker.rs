@@ -15,7 +15,7 @@ use super::select::{self, Columns, Item};
 use super::theme;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::Rect;
-use ratatui::style::Style;
+use ratatui::style::{Color, Style};
 use ratatui::text::Line;
 use ratatui::widgets::{Clear, Paragraph};
 use ratatui::Frame;
@@ -269,12 +269,17 @@ impl Launcher {
         }
     }
 
+    /// The colour of the program chosen, once the window is about it; none while the programs are listed.
+    fn accent(&self) -> Option<Color> {
+        self.chosen().filter(|_| self.step != Step::Program).map(|p| select::brand(&p.id).1)
+    }
+
     /// The rows of the step on screen and the chosen one: a program with its brand and the word `/new` takes, a folder and
     /// why it is offered, and the row that types one.
     fn rows(&self) -> (Vec<Item>, usize) {
         match self.step {
             Step::Program => {
-                let row = |p: &Program| Item { icon: Some(select::brand(&p.id)), ..Item::new(p.label.as_str()).cell(p.id.as_str()) };
+                let row = |p: &Program| Item::new(p.label.as_str()).of_agent(select::brand(&p.id)).cell(p.id.as_str());
                 (self.programs.iter().map(row).collect(), self.program)
             }
             Step::Folder => (self.folders.iter().map(|f| Item::path(&f.path).cell(f.why)).chain(std::iter::once(Item::new(TYPE_FOLDER))).collect(), self.folder),
@@ -338,9 +343,10 @@ pub(crate) fn render(frame: &mut Frame, body: Rect, manage: &Manage) {
     let room = height.saturating_sub(2 * pad + if noted { 2 } else { 0 }).min(rows).max(1);
     let top = window_start(chosen, room);
     let columns = Columns::of(&items).fit(inner);
+    let accent = if let Manage::New(launcher) = manage { launcher.accent() } else { None };
     let mut lines = vec![Line::default(); pad];
     lines.extend(typed);
-    lines.extend(items.iter().enumerate().skip(top).take(room).map(|(i, item)| select::line(item, &columns, i == chosen, inner)));
+    lines.extend(items.iter().enumerate().skip(top).take(room).map(|(i, item)| select::line(item, &columns, (i == chosen).then(|| item.mark(accent)), inner)));
     if noted {
         lines.push(Line::default());
         lines.push(select::indented(Line::styled(select::clip(note, text), Style::new().fg(theme::MUTED))));
@@ -352,7 +358,7 @@ pub(crate) fn render(frame: &mut Frame, body: Rect, manage: &Manage) {
     super::provider::dim_backdrop(frame.buffer_mut(), body);
     super::provider::cast_shadow(frame.buffer_mut(), body, area);
     frame.render_widget(Clear, area);
-    frame.render_widget(Paragraph::new(lines).block(select::frame(&title, keys, place, width)).style(Style::new().fg(theme::TEXT).bg(theme::SURFACE)), area);
+    frame.render_widget(Paragraph::new(lines).block(select::frame(&title, keys, place, width, accent)).style(Style::new().fg(theme::TEXT).bg(theme::SURFACE)), area);
     let from = area.y + 1 + u16::try_from(pad).unwrap_or_default();
     select::thumb(frame.buffer_mut(), area, from, top, room, items.len());
 }

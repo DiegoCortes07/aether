@@ -426,7 +426,7 @@ pub(super) fn render(frame: &mut Frame, area: Rect, preview: &Preview) {
     let columns = Columns::of(&items).popup(NAMES).fit(width);
     let cursor = preview.cursor();
     let top = cursor.map_or(0, |cursor| window_start(cursor, room));
-    let lines: Vec<Line> = items.iter().enumerate().skip(top).take(room).map(|(i, item)| select::line(item, &columns, cursor == Some(i), width)).collect();
+    let lines: Vec<Line> = items.iter().enumerate().skip(top).take(room).map(|(i, item)| select::line(item, &columns, (cursor == Some(i)).then_some(theme::CYAN), width)).collect();
     let shown = lines.len();
     let usage = match preview {
         Preview::List { items, cursor, .. } => items.get(*cursor).map(|c| c.usage),
@@ -436,7 +436,7 @@ pub(super) fn render(frame: &mut Frame, area: Rect, preview: &Preview) {
     let title = if matches!(preview, Preview::Mentions { .. }) { MENTIONS_TITLE.to_owned() }
         else { usage.map_or_else(|| TITLE.to_owned(), |usage| format!("{TITLE} · {usage}")) };
     let place = cursor.filter(|_| shown < items.len()).map(|cursor| (cursor + 1, items.len()));
-    let block = select::frame(&title, if preview.is_list() { KEYS_HINT } else { "" }, place, area.width);
+    let block = select::frame(&title, if preview.is_list() { KEYS_HINT } else { "" }, place, area.width, None);
     frame.render_widget(Clear, area);
     frame.render_widget(Paragraph::new(lines).block(block).style(Style::new().fg(theme::TEXT).bg(theme::SURFACE)), area);
     select::thumb(frame.buffer_mut(), area, inside.y, top, shown, items.len());

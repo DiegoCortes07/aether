@@ -197,6 +197,8 @@ fn write_the_selectors_page() {
     let scenes = [
         ("/model · proveedores", modal(w, h, Modal::Provider, &engines())),
         ("/model · modelos", modal(w, h, Modal::Provider, &models("claude", "claude-opus-5-5", None))),
+        ("/model · modelos de Codex", modal(w, h, Modal::Provider, &models("openai", "gpt-6.2-sol", None))),
+        ("/model · modelos de DeepSeek", modal(w, h, Modal::Provider, &models("deepseek", "deepseek-v4-pro", None))),
         ("/model · buscando", modal(w, h, Modal::Provider, &models("claude", "claude-opus-5-5", Some("son")))),
         ("/effort", modal(w, h, Modal::Effort, &effort())),
         ("/resume", modal(w, h, Modal::Choice, &command("resume", 1))),
@@ -212,6 +214,7 @@ fn write_the_selectors_page() {
         ("lanzar · Gentle Shell · perfil", modal(w, h, Modal::Provider, &launching(1, 0))),
         ("lanzar · Gentle Shell · modelo", modal(w, h, Modal::Provider, &launching(1, 1))),
         ("lanzar · Gentle Shell · esfuerzo", modal(w, h, Modal::Provider, &launching(1, 2))),
+        ("lanzar · Codex", modal(w, h, Modal::Provider, &launching(2, 0))),
         ("n · programa", new_terminal(w, h, false)),
         ("n · carpeta", new_terminal(w, h, true)),
         ("sugerencias /", typed(w, h, "/", 2)),
@@ -224,6 +227,8 @@ fn write_the_selectors_page() {
         ("80×24 · lanzar · perfil", modal(80, 24, Modal::Provider, &launching(1, 0))),
         ("48×16 · lanzar", modal(48, 16, Modal::Provider, &launching(0, 0))),
         ("claro · lanzar", light(&|| modal(w, h, Modal::Provider, &launching(0, 0)))),
+        ("claro · lanzar · Gentle Shell", light(&|| modal(w, h, Modal::Provider, &launching(1, 0)))),
+        ("claro · /model · proveedores", light(&|| modal(w, h, Modal::Provider, &engines()))),
         ("claro · /resume", light(&|| modal(w, h, Modal::Choice, &command("resume", 1)))),
     ];
     std::fs::write(path, page(&scenes.map(|(title, body)| (title.to_owned(), body)))).unwrap();

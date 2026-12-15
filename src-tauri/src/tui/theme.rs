@@ -99,6 +99,21 @@ fn is_gentle_shell(source: Option<&str>) -> bool {
     source == Some(GENTLE_SHELL)
 }
 
+/// The colour of `key` for what is said in it (a name, a title, a button): the one of its `identity`, or on a light theme
+/// a deep one of the same hue, since the bright ones do not read on near-white. Antigravity's is in the palette already.
+pub(super) fn identity_ink(key: &str) -> Color {
+    let own = identity(key).color;
+    if PALETTES[active()].name != LIGHT { return own; }
+    match key {
+        GENTLE_SHELL => Color::Rgb(186, 16, 92),
+        "claude" => Color::Rgb(168, 66, 20),
+        "codex" | "openai" => Color::Rgb(0, 104, 76),
+        "deepseek" => Color::Rgb(52, 78, 214),
+        "opencode" | "opencode-go" => Color::Rgb(30, 86, 190),
+        _ => own,
+    }
+}
+
 /// The identity of a session: its source when that is Gentle Shell, else its agent.
 pub(super) fn identity_of(agent: &str, source: Option<&str>) -> Identity {
     identity(if is_gentle_shell(source) { GENTLE_SHELL } else { agent })
@@ -193,11 +208,19 @@ pub(super) fn block(title: &str) -> Block<'static> {
 
 /// A rounded panel: its border and its title wear the halo's colour (the title is always bold, padded by one cell).
 pub(super) fn panel(title: &str, halo: Halo) -> Block<'static> {
-    let title_color = if halo == Halo::Idle { NEUTRAL } else { halo.color() };
+    framed(title, if halo == Halo::Idle { NEUTRAL } else { halo.color() }, halo.color())
+}
+
+/// A rounded panel with its halo and its title in `ink`: a window about one agent wears that agent's colour.
+pub(super) fn panel_in(title: &str, ink: Color) -> Block<'static> {
+    framed(title, ink, ink)
+}
+
+fn framed(title: &str, title_ink: Color, border: Color) -> Block<'static> {
     Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(halo.color()))
-        .title(Span::styled(format!(" {title} "), Style::new().fg(title_color).add_modifier(Modifier::BOLD)))
+        .border_style(Style::new().fg(border))
+        .title(Span::styled(format!(" {title} "), Style::new().fg(title_ink).add_modifier(Modifier::BOLD)))
 }
 
 /// A key cap of a shortcut legend: ` key ` in bright cyan on the pill background.
@@ -252,6 +275,9 @@ const fn rgb(r: u8, g: u8, b: u8) -> Color {
     Color::Rgb(r, g, b)
 }
 
+/// The theme with a light background.
+const LIGHT: &str = "claro";
+
 /// The palettes, the default first. Contrast is pinned for each by `theme/tests.rs` with the thresholds of the default.
 const PALETTES: [Palette; 3] = [
     Palette { name: "constelación", colours: SOURCE },
@@ -270,7 +296,7 @@ const PALETTES: [Palette; 3] = [
     },
     // A light background: near-white canvas and bars, dark text, deep accents.
     Palette {
-        name: "claro",
+        name: LIGHT,
         colours: [
             rgb(250, 250, 252), rgb(242, 243, 248), rgb(176, 180, 198), rgb(88, 40, 180), rgb(0, 76, 116), rgb(0, 88, 58), rgb(112, 60, 0), rgb(160, 16, 34),
             rgb(84, 40, 172), rgb(18, 20, 32), rgb(84, 90, 110), rgb(204, 208, 220), rgb(230, 235, 250), rgb(221, 228, 247), rgb(232, 235, 244), rgb(225, 228, 236),

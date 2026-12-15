@@ -8,6 +8,10 @@
 //! row under the cursor sits on the selection tint from border to border. Colour says one thing each: gold is what is in
 //! use, cyan what was asked for, emerald what is recommended or ready, amber what needs something.
 //!
+//! An agent is told by its own colour (`Brand`). A window about one agent wears it on its border, its title, the cursor's
+//! mark and its meters. A row that stands for an agent wears it on its icon and its name; a model wears its agent's icon
+//! and keeps its name in the bright ink. A window about no agent keeps the lavender halo and the cyan mark.
+//!
 //! The text never touches the border: it starts `PAD` cells in and ends `EDGE` cells before the other side, and whatever
 //! a window says above and below its rows starts on that same column.
 //!
@@ -40,6 +44,9 @@ const DOT: &str = " · ";
 
 /// A run of text and its colour.
 pub(super) type Ink = (String, Color);
+
+/// The icon of an agent, an engine or a provider and its colour.
+pub(super) type Brand = (&'static str, Color);
 
 /// The display cells `text` takes.
 pub(super) fn cells(text: &str) -> usize {
@@ -86,29 +93,30 @@ fn cut(inks: &[Ink], width: usize, ends: bool) -> Vec<Ink> {
     out
 }
 
-/// The icon of a brand and its colour: what `theme::identity` says, with the two direct APIs wearing the brand of their
+/// The icon of a brand and its colour, as the theme in use can be read in it: what `theme::identity` says, with the two direct APIs wearing the brand of their
 /// maker and anything unknown in the neutral ink (the identity's own fallback is a named colour no theme repaints).
-pub(super) fn brand(key: &str) -> (&'static str, Color) {
-    let who = theme::identity(match key {
+pub(super) fn brand(key: &str) -> Brand {
+    let key = match key {
         "anthropic-api" => "claude",
         "openai-api" => "openai",
         key => key,
-    });
-    (who.icon, if who.color == Color::Cyan { theme::NEUTRAL } else { who.color })
+    };
+    let ink = theme::identity_ink(key);
+    (theme::identity(key).icon, if ink == Color::Cyan { theme::NEUTRAL } else { ink })
 }
 
-/// A small meter of two cells per step: `filled` of `of`.
-pub(super) fn meter(filled: usize, of: usize) -> Vec<Ink> {
+/// A small meter of two cells per step: `filled` of `of`, the filled ones in `ink`.
+pub(super) fn meter(filled: usize, of: usize, ink: Color) -> Vec<Ink> {
     let part = |steps: usize, ink| (steps > 0).then(|| ("━━".repeat(steps), ink));
     let filled = filled.min(of);
-    [part(filled, theme::LAVENDER), part(of - filled, theme::FAINT)].into_iter().flatten().collect()
+    [part(filled, ink), part(of - filled, theme::FAINT)].into_iter().flatten().collect()
 }
 
 /// One row of a list.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Item {
     /// One cell before the name, in its colour; the other rows of the list keep the place free.
-    pub(super) icon: Option<(&'static str, Color)>,
+    pub(super) icon: Option<Brand>,
     pub(super) name: Vec<Ink>,
     /// What is said of it, a column each; an empty one keeps its place.
     pub(super) cells: Vec<Vec<Ink>>,
@@ -130,6 +138,22 @@ impl Item {
         let (before, last) = name.split_at(at);
         let name = [(before, theme::MUTED), (last, theme::TEXT)].into_iter().filter(|(text, _)| !text.is_empty()).map(|(text, ink)| (text.to_owned(), ink)).collect();
         Self { name, ends: true, ..Self::default() }
+    }
+
+    /// A row that stands for an agent: its icon, and its name in its colour. What stands for none («auto», in the neutral
+    /// ink) keeps its name bright.
+    pub(super) fn of_agent(mut self, brand: Brand) -> Self {
+        self.icon = Some(brand);
+        if brand.1 != theme::NEUTRAL {
+            for (_, ink) in &mut self.name { *ink = brand.1; }
+        }
+        self
+    }
+
+    /// The colour of the cursor's mark on this row: the one of the agent its window is about (`accent`), else the one of
+    /// the agent the row stands for, else cyan.
+    pub(super) fn mark(&self, accent: Option<Color>) -> Color {
+        accent.or(self.icon.map(|(_, ink)| ink).filter(|ink| *ink != theme::NEUTRAL)).unwrap_or(theme::CYAN)
     }
 
     /// A quiet column after the ones it has.
@@ -258,12 +282,13 @@ impl Pen {
 }
 
 /// One row as drawn: `width` cells, its columns where `columns` puts them, the last one free to use the room the marks of
-/// this row leave.
-pub(super) fn line(item: &Item, columns: &Columns, selected: bool, width: usize) -> Line<'static> {
+/// this row leave. `cursor`: the colour of the cursor's mark, on the row it is on.
+pub(super) fn line(item: &Item, columns: &Columns, cursor: Option<Color>, width: usize) -> Line<'static> {
+    let selected = cursor.is_some();
     let mut pen = Pen { spans: Vec::new(), at: 0, selected };
-    if selected {
+    if let Some(ink) = cursor {
         pen.to(1);
-        pen.write(&[("❯".to_owned(), theme::CYAN)], width.saturating_sub(1), false, Modifier::BOLD);
+        pen.write(&[("❯".to_owned(), ink)], width.saturating_sub(1), false, Modifier::BOLD);
     }
     let marks = if columns.short { item.glyphs() } else { item.marks.clone() };
     let marks_from = width.saturating_sub(EDGE + marks_width(&marks));
@@ -360,12 +385,13 @@ pub(super) fn legend(hints: &str, width: usize) -> Line<'static> {
     Line::from(spans)
 }
 
-/// The frame of a selection window `width` cells wide: the lavender halo, its title, its keys on the bottom border and,
-/// when the list does not fit, which row the cursor is on of how many (`place`) at the right of the title.
-pub(super) fn frame(title: &str, keys: &str, place: Option<(usize, usize)>, width: u16) -> Block<'static> {
+/// The frame of a selection window `width` cells wide: its halo and its title in the colour of the agent it is about
+/// (`accent`; lavender when it is about none), its keys on the bottom border and, when the list does not fit, which row
+/// the cursor is on of how many (`place`) at the right of the title.
+pub(super) fn frame(title: &str, keys: &str, place: Option<(usize, usize)>, width: u16, accent: Option<Color>) -> Block<'static> {
     let room = usize::from(width).saturating_sub(2);
     let place = place.map(|(at, total)| format!(" {at}/{total} ")).filter(|place| cells(place) + LEAST <= room).unwrap_or_default();
-    let mut block = theme::panel(&clip(title, room.saturating_sub(cells(&place) + 2)), theme::Halo::Lavender);
+    let mut block = theme::panel_in(&clip(title, room.saturating_sub(cells(&place) + 2)), accent.unwrap_or(theme::FOCUS));
     if !place.is_empty() {
         block = block.title_top(Line::styled(place, Style::new().fg(theme::MUTED)).right_aligned());
     }

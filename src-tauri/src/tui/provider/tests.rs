@@ -228,7 +228,7 @@ fn drawn_buf(w: u16, h: u16, p: &Picker) -> (Rect, ratatui::buffer::Buffer) {
 }
 
 #[test]
-fn each_provider_wears_the_icon_of_its_brand_in_its_colour_and_its_name_in_the_bright_ink() {
+fn each_provider_wears_its_icon_and_its_name_in_the_colour_of_its_brand() {
     use ratatui::style::Color;
     let p = Picker::default();
     let (area, buf) = drawn_buf(80, 24, &p);
@@ -244,8 +244,117 @@ fn each_provider_wears_the_icon_of_its_brand_in_its_colour_and_its_name_in_the_b
         let x = area.x + 1 + select::PAD as u16;
         assert_eq!((buf[(x, y)].symbol(), buf[(x, y)].fg), (theme::identity(label).icon, color), "{label}");
         let name: String = (x + 2..x + 2 + label.len() as u16).map(|x| buf[(x, y)].symbol()).collect();
-        assert_eq!((name.as_str(), buf[(x + 2, y)].fg), (label, theme::TEXT));
+        // «auto» stands for no agent: its name keeps the bright ink.
+        assert_eq!((name.as_str(), buf[(x + 2, y)].fg), (label, if label == "auto" { theme::TEXT } else { color }));
     }
+}
+
+// ---------- every window about an agent wears its colour ----------
+
+/// The colour of `agent` as the radar and every other block draw it.
+fn own(agent: &str) -> ratatui::style::Color {
+    theme::identity(agent).color
+}
+
+/// The border, the title and the cursor's mark of the window, at the size every launch choice fits whole.
+fn accents(p: &Picker) -> [ratatui::style::Color; 3] {
+    let (area, buf) = drawn_buf(140, 40, p);
+    let mark = (area.y..area.bottom()).find(|&y| buf[(area.x + 2, y)].symbol() == "❯").expect("the cursor's row");
+    [buf[(area.x, area.y)].fg, buf[(area.x + 2, area.y)].fg, buf[(area.x + 2, mark)].fg]
+}
+
+#[test]
+fn a_launch_choice_wears_the_colour_of_the_agent_of_its_open_tab_on_every_step() {
+    let mut p = Picker::for_launch(tabbed_view());
+    for agent in ["claude", "gentle-shell", "codex"] {
+        assert_eq!(accents(&p), [own(agent); 3], "{agent}");
+        // The strip says each agent in its own colour, whichever tab is open.
+        for (tab, label) in [("claude", "Claude Code"), ("gentle-shell", "Gentle Shell"), ("codex", "Codex")] {
+            assert_eq!(cell_of(&p, 140, 40, "Claude Code ★", label).fg, own(tab), "{label} with {agent} open");
+        }
+        let mut steps = p.clone();
+        for _ in 0..2 {
+            if agent != "gentle-shell" { break; }
+            assert_eq!(steps.launch_enter(), None);
+            assert_eq!(accents(&steps), [own(agent); 3], "a later step of {agent}");
+        }
+        assert!(p.switch_tab(true));
+    }
+    // A program without a catalogue of its own wears its colour too, not Gentle Shell's.
+    let opencode = crate::aether::LaunchSelection { id: "fixture".into(), program: "opencode".into(), models: vec!["deepseek/deepseek-v4-pro".into()], catalog_available: true, ..Default::default() };
+    assert_eq!(accents(&Picker::for_launch(opencode)), [own("opencode"); 3]);
+}
+
+#[test]
+fn every_model_wears_the_icon_of_its_agent_and_keeps_its_name_in_the_bright_ink() {
+    let icon_of = |p: &Picker, name: &str| {
+        let (_, buf) = drawn_buf(140, 40, p);
+        let rows: Vec<String> = (0..40).map(|y| (0..140).map(|x| buf[(x, y)].symbol()).collect()).collect();
+        let y = row_of(&rows, name);
+        let x = rows[y][..rows[y].find(name).unwrap()].chars().count() as u16;
+        (buf[(x - 2, y as u16)].symbol().to_owned(), buf[(x - 2, y as u16)].fg, buf[(x, y as u16)].fg)
+    };
+    let said = |agent: &str| (theme::identity(agent).icon.to_owned(), own(agent), theme::TEXT);
+    // The models of `/model`, then the ones of a launch.
+    assert_eq!(icon_of(&models_step("claude", None), "Claude Sonnet 5.5 "), said("claude"));
+    assert_eq!(icon_of(&models_step("openai", None), "GPT-6.2-Sol "), said("codex"));
+    assert_eq!(accents(&models_step("claude", None)), [own("claude"); 3]);
+    let launch = Picker::for_launch(catalog_view("claude", None, None));
+    assert_eq!(icon_of(&launch, "Claude Sonnet 5.5 "), said("claude"));
+    // Gentle Shell runs the models of other providers: each wears the one it belongs to.
+    let mut gentle = Picker::for_launch(tabbed_view());
+    assert!(gentle.switch_tab(true));
+    gentle.launch_enter();
+    assert_eq!(cell_of(&gentle, 140, 40, "deepseek/deepseek-v4-pro", "◈").fg, own("deepseek"));
+    assert_eq!(cell_of(&gentle, 140, 40, "claude-bridge/claude-opus-5-5", "✻").fg, own("claude"));
+}
+
+#[test]
+fn the_families_of_an_agent_are_buttons_in_its_colour() {
+    let mut p = Picker::for_launch(catalog_view("claude", None, None));
+    let line = "Familia   todas ";
+    let family = p.models.as_ref().unwrap().filter.as_ref().unwrap().groups[0].label.clone();
+    assert_eq!(cell_of(&p, 140, 40, line, &format!(" {family} ")).fg, own("claude"));
+    assert!(p.cycle_group(true));
+    let on = cell_of(&p, 140, 40, line, &format!(" {family} "));
+    assert_eq!((on.bg, on.fg), (own("claude"), theme::SURFACE));
+    assert_eq!(cell_of(&p, 140, 40, line, "todas").fg, theme::MUTED, "«todas» is no family");
+}
+
+#[test]
+fn the_effort_window_wears_the_colour_of_its_agent_and_so_do_its_meters() {
+    for (engine, agent) in [("claude", "claude"), ("openai", "codex")] {
+        let p = Picker::for_efforts(engine, "Esfuerzo".to_owned(), &["low", "medium", "high"], None, Some("medium")).unwrap();
+        assert_eq!(accents(&p), [own(agent); 3], "{engine}");
+        assert_eq!(cell_of(&p, 140, 40, "medium", "━").fg, own(agent), "{engine}");
+    }
+}
+
+#[test]
+fn a_command_s_choices_wear_the_colour_of_each_agent_and_a_list_about_none_stays_lavender() {
+    use super::super::commands::choices::{choices, Data};
+    let data = Data::default();
+    let mut key = Picker::for_choices("key", "/key".into(), choices("key", &data).unwrap());
+    let at = (0..key.len()).find(|&i| key.row_text(i).to_lowercase().contains("deepseek")).expect("a DeepSeek key");
+    while key.at() != at { key.step(Dir::Down); }
+    // The window mixes agents: its frame is nobody's, the cursor's mark is the colour of its row.
+    assert_eq!(accents(&key), [theme::FOCUS, theme::FOCUS, own("deepseek")]);
+    let theme_list = Picker::for_choices("theme", "/theme".into(), choices("theme", &data).unwrap());
+    assert_eq!(accents(&theme_list), [theme::FOCUS, theme::FOCUS, theme::CYAN]);
+}
+
+#[test]
+fn on_the_light_theme_the_colour_of_an_agent_is_deep_enough_to_read() {
+    assert!(theme::preview_theme("claro"));
+    for agent in ["claude", "codex", "openai", "agy", "deepseek", "opencode", "gentle-shell"] {
+        let ink = select::brand(agent).1;
+        for on in [theme::SURFACE, theme::SELECTED_BG, theme::PILL_BG] {
+            let contrast = theme::contrast_under("claro", ink, on);
+            assert!(contrast >= 4.5, "{agent} on {on:?}: {contrast}");
+        }
+    }
+    assert!(theme::preview_theme("constelación"));
+    assert_eq!(select::brand("claude").1, own("claude"), "every other theme draws the colour of the brand itself");
 }
 
 // ---------- the floating window (S26) ----------
@@ -1259,9 +1368,9 @@ fn a_launch_choice_explains_and_marks_the_recommended_model() {
     assert_only_inside(&rows, area);
     assert!(rows.join("\n").contains("Familia   todas   sonnet   ★ opus"), "{}", rows.join("\n"));
     assert!(!rows.join("\n").contains("Recomendación") && !rows.join("\n").contains("Agente:"), "{}", rows.join("\n"));
-    // The star of the button and the reason of the row are in the colour of what is recommended; the button's name is muted.
+    // The star of the button and the reason of the row are in the colour of what is recommended; the button's name in its agent's.
     assert_eq!(cell_of(&p, 100, 30, "Familia   todas ", "★").fg, theme::EMERALD);
-    assert_eq!(cell_of(&p, 100, 30, "Familia   todas ", "opus").fg, theme::MUTED);
+    assert_eq!(cell_of(&p, 100, 30, "Familia   todas ", "opus").fg, own("claude"));
     assert_eq!(cell_of(&p, 100, 30, "claude-opus-5-5", "★ para interfaz").fg, theme::EMERALD);
     // What the request asked for still wins the cursor; the recommendation stays marked.
     let p = Picker::for_launch(view(Some("claude-sonnet-5-5")));
@@ -1321,7 +1430,7 @@ fn a_launch_choice_says_what_its_agent_is_for_above_its_tabs_on_every_tab() {
             let strip = rows.iter().position(|r| r.contains("Claude Code") && r.contains("Codex")).unwrap();
             assert!(row_of(&rows, "Para qué:") < strip, "{text}");
             let label = cell_of(&p, w, h, "Para qué:", "Para qué");
-            assert!(label.fg == theme::LAVENDER && label.modifier.contains(Modifier::BOLD), "{label:?}");
+            assert!(label.fg == own(p.launch_program().unwrap()) && label.modifier.contains(Modifier::BOLD), "{label:?}");
         }
         assert!(p.switch_tab(true));
     }
