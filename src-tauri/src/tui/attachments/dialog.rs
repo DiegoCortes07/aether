@@ -62,7 +62,6 @@ fn opener() -> Opener {
         let mut child = std::env::current_exe().and_then(|exe| Command::new(exe).arg(FLAG).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()).map_err(|_| ())?;
         let status = loop {
             if stop.load(std::sync::atomic::Ordering::SeqCst) { let _ = child.kill(); }
-            // What it prints is far below what a pipe holds, so it never waits for a reader.
             match child.try_wait() {
                 Ok(Some(status)) => break status,
                 Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
@@ -78,6 +77,11 @@ fn opener() -> Opener {
 #[cfg(all(not(windows), not(test)))]
 fn opener() -> Opener { Box::new(|_| Err(())) }
 
+/// The most files the helper hands over: past what a message takes, so the chat says that there are too many, and well
+/// under what a pipe holds, so it never waits for a reader.
+#[cfg(windows)]
+const HANDED: usize = 4 * crate::aether::images::MAX_IMAGES;
+
 /// The files of the dialog's answer: one whole path, or the folder and then each name.
 #[cfg(windows)]
 fn chosen(answer: &[u16]) -> Vec<String> {
@@ -85,7 +89,7 @@ fn chosen(answer: &[u16]) -> Vec<String> {
     let Some(first) = parts.next() else { return Vec::new() };
     let names: Vec<String> = parts.collect();
     if names.is_empty() { return vec![first]; }
-    names.iter().map(|name| std::path::Path::new(&first).join(name).to_string_lossy().into_owned()).collect()
+    names.iter().take(HANDED).map(|name| std::path::Path::new(&first).join(name).to_string_lossy().into_owned()).collect()
 }
 
 /// Entry of `aether-tui --pick-images`: 0 with the files chosen on stdout (none when cancelled), 1 when it could not open.
@@ -159,6 +163,9 @@ mod tests {
         assert!(super::chosen(&wide("\0\0")).is_empty() && super::chosen(&[]).is_empty());
         assert_eq!(super::chosen(&wide("C:\\fotos\\a b.png\0\0\0")), ["C:\\fotos\\a b.png"]);
         assert_eq!(super::chosen(&wide("C:\\fotos\0a.png\0ñ.jpg\0\0resto")), ["C:\\fotos\\a.png", "C:\\fotos\\ñ.jpg"]);
+        // A whole folder of pictures: more than a message takes, but not all of them.
+        let many = format!("C:\\fotos\0{}\0", (0..900).map(|n| format!("{n}.png\0")).collect::<String>());
+        assert_eq!(super::chosen(&wide(&many)).len(), super::HANDED);
         assert_eq!(std::mem::size_of::<super::win::OpenFileName>(), if cfg!(target_pointer_width = "64") { 152 } else { 88 });
     }
 }
