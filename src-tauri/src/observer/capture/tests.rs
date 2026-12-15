@@ -20,7 +20,7 @@ fn inputs(addr: String, starts: Arc<AtomicUsize>, events: Arc<Mutex<Vec<AgentEve
         .join("target/capture-tests").join(uuid::Uuid::new_v4().to_string());
     std::fs::create_dir_all(&root).unwrap();
     Inputs {
-        addr, offline: true,
+        addr, offline: true, opencode: false,
         roots: Roots { claude: root.clone(), agy: vec![root.clone()], codex: vec![root.clone()], pi: vec![root] },
         sink: crate::observer::event_sink(Arc::new(EventStore::new(10)), Arc::new(move |e| events.lock().unwrap().push(e))),
         usage: crate::observer::usage_sink(Arc::new(UsageStore::new()), Arc::new(|_| panic!("no quota poll in offline mode"))),

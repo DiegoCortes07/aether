@@ -103,7 +103,7 @@ pub(super) fn event_source(event: &AgentEvent) -> Option<Source> {
         Some("gentle-shell" | "pi") => Some(Source::Pi),
         Some("claude") => Some(Source::Claude),
         Some("codex") => Some(Source::Codex),
-        Some("opencode") => Some(Source::OpenCode),
+        Some("opencode" | "OpenCode CLI") => Some(Source::OpenCode),
         Some("agy") => Some(Source::Agy),
         Some(_) => None,
         None => match event.agent {
@@ -220,7 +220,7 @@ pub(super) fn evidence(events: &[AgentEvent], snapshot: &snapshot::Data, selecte
         };
         let current = own.iter().rev().find(|e| matches!(e.kind, Kind::PermissionRequest | Kind::ToolStart | Kind::ToolEnd | Kind::TurnEnd | Kind::SessionEnd | Kind::SubagentStart | Kind::SubagentEnd | Kind::Prompt)
             && (actor.is_some() || !matches!(e.kind, Kind::SubagentStart | Kind::SubagentEnd)));
-        let current = current.map(|e| json!({"kind": match e.kind { Kind::PermissionRequest => "PermissionRequest", Kind::ToolStart => "ToolStart", Kind::ToolEnd => "ToolEnd", Kind::TurnEnd => "TurnEnd", Kind::SessionEnd => "SessionEnd", Kind::SubagentStart => "SubagentStart", Kind::SubagentEnd => "SubagentEnd", _ => "Prompt" }, "at": e.ts, "status": e.status.map(|s| format!("{s:?}")), "tool": e.tool.as_deref().map(|s| clean(s, 80)), "detail": e.detail.as_deref().map(|s| clean(s, 300))}));
+        let current = current.map(|e| json!({"kind": match e.kind { Kind::PermissionRequest => "PermissionRequest", Kind::ToolStart => "ToolStart", Kind::ToolEnd => "ToolEnd", Kind::TurnEnd => "TurnEnd", Kind::SessionEnd => "SessionEnd", Kind::SubagentStart => "SubagentStart", Kind::SubagentEnd => "SubagentEnd", _ => "Prompt" }, "at": e.ts, "status": e.status.map(|s| format!("{s:?}")), "tool": e.tool.as_deref().map(|s| clean(s, 80)), "detail": agents::tool_detail(e).map(|s| clean(s, 300))}));
         let recent: Vec<Value> = own.iter().rev().filter(|e| matches!(e.kind, Kind::Error | Kind::Message | Kind::TurnEnd | Kind::ToolStart | Kind::ToolEnd)).take(5).map(|e| json!({
             "kind": format!("{:?}", e.kind), "at": e.ts, "tool": e.tool.as_deref().map(|s| clean(s, 80)),
             "detail": e.detail.as_deref().map(|s| clean(s, 300)), "text": e.text.as_deref().map(|s| clean(s, 300))
@@ -276,4 +276,60 @@ pub(super) fn shorten_oldest(results: &mut [String]) -> bool {
     result.truncate(result.floor_char_boundary(STUB_BYTES));
     result.push_str(SHORTENED);
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent_digest::extract::Confidence;
+    use crate::model::{Agent, AgentEvent, Kind, Status};
+    use crate::persistence::agent_digest::{AgentDigestRow, SourcePointer};
+
+    #[test]
+    fn opencode_cli_events_reach_first_turn_evidence_tree_live_and_derived_history() {
+        let now = 10_000;
+        let mut prompt = AgentEvent::new(Agent::Opencode, "opencode:ses_1", now - 2_000, Kind::Prompt);
+        prompt.source = Some("OpenCode CLI".into());
+        prompt.text = Some("Arregla el scroll".into());
+        let mut shell = AgentEvent::new(Agent::Opencode, "opencode:ses_1", now - 1_000, Kind::ToolStart);
+        shell.source = Some("OpenCode CLI".into());
+        shell.call_id = Some("call_1".into());
+        shell.tool = Some("shell".into());
+        shell.status = Some(Status::Pending);
+        shell.text = Some("node scripts/verify.mjs quick".into());
+        let mut msg = AgentEvent::new(Agent::Opencode, "opencode:ses_1", now - 500, Kind::Message);
+        msg.source = Some("OpenCode CLI".into());
+        msg.text = Some("Ejecutando verificación".into());
+        let mut sub = AgentEvent::new(Agent::Opencode, "opencode:ses_sub", now - 400, Kind::Prompt);
+        sub.source = Some("OpenCode CLI".into());
+        sub.parent_session_id = Some("opencode:ses_1".into());
+        sub.actor = Some("general".into());
+        sub.text = Some("Revisa mouse.rs".into());
+
+        assert_eq!(event_source(&prompt), Some(Source::OpenCode));
+        let mut snap = snapshot::Data::default();
+        snap.digests.push(AgentDigestRow {
+            id: 1,
+            pointer: SourcePointer { source: Source::OpenCode, session_id: "ses_1".into(), actor_id: None, call_id: Some("call_0".into()), sequence: 1 },
+            timestamp_ms: now - 3_000,
+            command_head: Some("cargo check".into()),
+            exit_code: Some(0),
+            summary: "ok".into(),
+            error_excerpt: String::new(),
+            files_modified: vec![],
+            confidence: Confidence::Structured,
+        });
+        let raw = evidence(&[prompt, shell, msg, sub], &snap, Some("opencode:ses_1"), "¿cómo va?", now, &[]);
+        let json_str = raw.trim().strip_prefix("## First-turn observed agent evidence\n").expect("evidence header");
+        let v: Value = serde_json::from_str(json_str).expect("valid evidence JSON");
+        let orchs = v["agentTree"]["orchestrators"].as_array().expect("orchestrators array");
+        assert_eq!(orchs.len(), 1, "{v}");
+        assert_eq!(orchs[0]["sessionId"], "opencode:ses_1");
+        assert_eq!(orchs[0]["now"], "ejecutando shell node scripts/verify.mjs quick");
+        assert_eq!(orchs[0]["subagents"][0]["id"], "opencode:ses_sub");
+        let live_root = v["live"].as_array().unwrap().iter().find(|r| r["sessionId"] == "opencode:ses_1").expect("live root");
+        assert_eq!(live_root["source"], "opencode");
+        assert_eq!(live_root["latestStateEvidence"]["detail"], "node scripts/verify.mjs quick");
+        assert_eq!(v["derivedHistory"].as_array().unwrap().len(), 1, "OpenCode digest row must survive source scoping");
+    }
 }

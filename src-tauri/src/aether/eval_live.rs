@@ -740,6 +740,7 @@ fn eval_live_answers_a_battery_with_one_claude_model() {
         roots: Roots { claude: crate::tailer::claude_projects_dir(), agy: crate::agy_watcher::default_roots(), codex: vec![dir("codex")], pi: crate::pi_watcher::default_roots() },
         capture_text: true,
         usage_pollers: false,
+        opencode: false,
     }).expect("the in-process observer starts");
 
     let memory = Arc::new(Memory::open_in_memory().unwrap());

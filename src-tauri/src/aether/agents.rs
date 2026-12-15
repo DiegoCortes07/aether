@@ -124,10 +124,20 @@ fn launches_subagent(tool: &str) -> bool {
     tool.eq_ignore_ascii_case("task") || tool.eq_ignore_ascii_case("agent") || contains_ascii_ci(tool, b"subagent")
 }
 
+/// Detail text for a tool event: `e.detail` when present, or the first non-empty line of `e.text` for OpenCode
+/// `ToolStart` events (OpenCode puts tool input in `text` while keeping `detail` empty for privacy contracts).
+pub(super) fn tool_detail(e: &AgentEvent) -> Option<&str> {
+    e.detail.as_deref().or_else(|| {
+        (e.kind == Kind::ToolStart && e.agent == crate::model::Agent::Opencode)
+            .then(|| e.text.as_deref()?.lines().map(str::trim).find(|s| !s.is_empty()))
+            .flatten()
+    })
+}
+
 /// Native Codex captures function arguments in text, not detail. Extract only the shell command;
 /// never promote arbitrary tool output, opaque blocks or whole argument objects into activity prose.
 pub(super) fn activity_detail(e: &AgentEvent) -> Option<String> {
-    if let Some(detail) = &e.detail { return Some(clean(detail, 160)); }
+    if let Some(detail) = tool_detail(e) { return Some(clean(detail, 160)); }
     if e.kind != Kind::ToolStart || e.agent != crate::model::Agent::Codex || !is_shell(e.tool.as_deref().unwrap_or("")) { return None; }
     let args: Value = serde_json::from_str(e.text.as_deref()?).ok()?;
     args.get("cmd").or_else(|| args.get("command")).and_then(Value::as_str).map(|s| clean(s, 160))
@@ -190,11 +200,11 @@ fn act(events: &[&AgentEvent]) -> Act {
             Kind::ToolStart => {
                 a.ended = None;
                 a.errored = false;
-                let detail = e.detail.as_deref().unwrap_or("");
+                let detail = tool_detail(e).unwrap_or("");
                 open.push(e);
                 if is_shell(tool) {
                     if let Some(call) = e.call_id.as_deref() { cmd_of.insert(call, cmds.len()); }
-                    cmds.push((e.call_id.as_deref(), e.detail.as_deref(), None));
+                    cmds.push((e.call_id.as_deref(), tool_detail(e), None));
                 } else if is_edit(tool) && !detail.is_empty() && edited_once.insert(detail) {
                     edited.push(detail);
                 }
@@ -224,7 +234,7 @@ fn act(events: &[&AgentEvent]) -> Act {
         .map(|e| Message { ts: e.ts, text: e.text.as_deref().map(|s| clean(s, 2000)).filter(|s| !s.is_empty()) })
         .collect();
     a.open = open.into_iter()
-        .map(|e| Open { call: e.call_id.clone(), tool: tool_of(e), detail: clean(e.detail.as_deref().unwrap_or(""), 120) })
+        .map(|e| Open { call: e.call_id.clone(), tool: tool_of(e), detail: clean(tool_detail(e).unwrap_or(""), 120) })
         .collect();
     // Two names may clean to the same text: the list still holds each once, capped at `FILES` (`files()` truncates there).
     for detail in edited {
