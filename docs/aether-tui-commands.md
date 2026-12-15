@@ -104,6 +104,9 @@ Ask naturally, for example «¿Puedes averiguar qué cambió en Node.js?», with
 | `/profile [perfil]` | Bare, lists the saved Gentle Shell profiles and the default of this session; with a name, makes it the profile `/new gentle-shell` (and `/restart` of Gentle Shell) uses in this session. Never saved | No |
 | `/reset` | Starts a new, empty conversation and clears the screen; the previous one stays stored and listed by `/resume`. Drops a question that was waiting | No |
 | `/resume [n\|id]` | Bare, lists the stored conversations, most recently used first: number, title, id, date (UTC) and turns. With a number (as listed) or an id, goes back to that conversation and shows its last 50 turns | No |
+| `/tree [id]` | Lists related branches. Use `/resume <id>` to navigate to a saved branch through the ordinary resume path | No |
+| `/fork` / `/fork <message number>` | Bare, lists the current saved messages with one-based numbers. With a listed number, opens a new branch containing that ordered prefix; the source stays unchanged | No |
+| `/clone` | Opens a new conversation containing a copy of the current chat; the source stays unchanged | No |
 | `/rename <título>` | Gives the current conversation a title (one line, at most 80 characters); only its metadata changes | No |
 | `/undo` | Deletes the last exchange of the current conversation from storage and from the screen: your last message and everything AETHER said after it. If that turn has an AETHER edit checkpoint, restores those files from the checkpoint (audited as `aether_undo`) and names what was restored; if any file was modified externally since, refuses without changing files or conversation and lists the modified files | No (it says what went) |
 | `/compact` | Summarizes the current conversation into a new one and keeps the old one. Supported for all seven shared providers; refused for private compatible APIs | No |

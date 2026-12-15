@@ -8,6 +8,12 @@ fn each_command_takes_exactly_its_arguments_and_refuses_the_rest_with_its_usage(
     assert_eq!(Conv::parse("resume", ""), Some(Ok(Conv::Resume(None))));
     assert_eq!(Conv::parse("resume", " 2 "), Some(Ok(Conv::Resume(Some("2".into())))));
     assert_eq!(Conv::parse("resume", "tui-1a2b3c4d"), Some(Ok(Conv::Resume(Some("tui-1a2b3c4d".into())))));
+    assert_eq!(Conv::parse("tree", ""), Some(Ok(Conv::Tree(None))));
+    assert_eq!(Conv::parse("tree", "tui-1a2b3c4d"), Some(Ok(Conv::Tree(Some("tui-1a2b3c4d".into())))));
+    assert_eq!(Conv::parse("fork", ""), Some(Ok(Conv::Fork(None))));
+    assert_eq!(Conv::parse("fork", "2"), Some(Ok(Conv::Fork(Some(2)))));
+    assert_eq!(Conv::parse("fork", "0"), Some(Err(usage_note("fork"))));
+    assert_eq!(Conv::parse("clone", ""), Some(Ok(Conv::Clone)));
     assert_eq!(Conv::parse("resume", "dos palabras"), Some(Err(usage_note("resume"))));
     assert_eq!(Conv::parse("rename", "  Arreglar el login "), Some(Ok(Conv::Rename("Arreglar el login".into()))));
     assert_eq!(Conv::parse("rename", ""), Some(Err(usage_note("rename"))));

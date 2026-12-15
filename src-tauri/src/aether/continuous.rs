@@ -14,6 +14,18 @@ const SEMANTIC_SCAN_CHARS: usize = 16_000;
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct PinnedFact { text: String, turn_id: i64 }
 
+/// Keep only pins backed by a copied row. Undo in the child must refer
+/// exclusively to the new IDs, not to the source conversation's IDs.
+pub(crate) fn branch_pins(json: &str, ids: &std::collections::HashMap<i64, i64>) -> String {
+    let mut pins = serde_json::from_str::<Vec<PinnedFact>>(json).unwrap_or_default();
+    pins.retain_mut(|pin| {
+        let Some(id) = ids.get(&pin.turn_id) else { return false };
+        pin.turn_id = *id;
+        true
+    });
+    serde_json::to_string(&pins).unwrap_or_default()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PinResult { NotPin, Saved, Removed, Full }
 

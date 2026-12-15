@@ -9,6 +9,9 @@
 use super::*;
 use crate::persistence::{AetherTurn, ConversationRow, Memory};
 
+mod branches;
+pub(crate) use branches::Branch;
+
 /// Which conversation a bound instance reads and writes, and the family new ones take their ids from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Bound {

@@ -201,6 +201,16 @@ CREATE TABLE IF NOT EXISTS aether_conversations (
   created_at INTEGER NOT NULL,
   opened_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS aether_chat_branches (
+  child TEXT PRIMARY KEY,
+  parent TEXT NOT NULL,
+  through_turn INTEGER,
+  message_number INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS aether_chat_branch_parent ON aether_chat_branches(parent);
+CREATE TRIGGER IF NOT EXISTS aether_branch_forget AFTER DELETE ON aether_conversations BEGIN
+  DELETE FROM aether_chat_branches WHERE child=OLD.conversation OR parent=OLD.conversation;
+END;
 -- Bounded local summary and user-pinned facts outlive turn pruning and compaction.
 CREATE TABLE IF NOT EXISTS aether_conversation_memory (
   conversation TEXT PRIMARY KEY,

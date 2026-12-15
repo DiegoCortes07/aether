@@ -72,6 +72,7 @@ pub(crate) mod mission_card;
 mod mission_question;
 pub(crate) mod conversation;
 mod continuous;
+pub(crate) use continuous::branch_pins;
 mod recall;
 mod portable;
 mod lease;

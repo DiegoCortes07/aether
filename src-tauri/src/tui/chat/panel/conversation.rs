@@ -250,6 +250,41 @@ fn run(engine: &dyn Engine, command: Conv, export: Option<ExportJob>) -> Result<
             let note = format!("De vuelta en {} · {} turnos guardados{shown}.", label(&back), back.turns);
             Ok(Finished { note: Some(note), effect: Some(Effect::Switched(turns)), ..Finished::default() })
         }
+        Conv::Tree(reference) => {
+            let current = engine.conversation().map_err(refused)?;
+            let branches = engine.related_conversations(reference.as_deref().unwrap_or(&current.id)).map_err(refused)?;
+            let mut lines = Vec::new();
+            for node in branches {
+                let prefix = "  ".repeat(node.depth.min(16));
+                let edge = if node.depth == 0 { "" } else { "↳ " };
+                let from = match (node.parent, node.message) {
+                    (Some(id), Some(n)) => format!(" · desde {id}, mensaje {n}"),
+                    _ => String::new(),
+                };
+                let here = if node.conversation.current { " · actual" } else { "" };
+                lines.push(format!("{prefix}{edge}{}{from}{here}", label(&node.conversation)));
+            }
+            lines.push("/resume <id> abre esa rama sin cambiar las demás.".into());
+            Ok(Finished { output: Some(("Árbol de conversaciones".into(), lines.join("\n"))), ..Finished::default() })
+        }
+        Conv::Fork(None) => {
+            let turns = engine.fork_messages().map_err(refused)?;
+            if turns.is_empty() { return Err(refusal("esta conversación no tiene mensajes guardados", name)); }
+            let lines = turns.iter().enumerate().map(|(i, turn)| format!("{}. {}: {}", i + 1, turn.role, clean(&turn.text, 100))).collect::<Vec<_>>();
+            Ok(Finished { output: Some(("Mensajes para bifurcar".into(), lines.join("\n"))), ..Finished::default() })
+        }
+        Conv::Fork(Some(number)) => {
+            let turns = engine.fork_messages().map_err(refused)?;
+            let Some(turn) = turns.get(number - 1) else {
+                return Err(refusal(&format!("elige un número entre 1 y {} después de /fork", turns.len()), name));
+            };
+            let (child, turns) = engine.fork_conversation(turn.id).map_err(refused)?;
+            Ok(Finished { note: Some(format!("Rama nueva: {}; el origen sigue guardado (/tree).", label(&child))), effect: Some(Effect::Switched(turns)), ..Finished::default() })
+        }
+        Conv::Clone => {
+            let (child, turns) = engine.clone_conversation().map_err(refused)?;
+            Ok(Finished { note: Some(format!("Conversación clonada en {}; el origen sigue guardado (/tree).", label(&child))), effect: Some(Effect::Switched(turns)), ..Finished::default() })
+        }
         Conv::Rename(title) => {
             let renamed = engine.rename_conversation(&title).map_err(refused)?;
             Ok(Finished { note: Some(format!("Conversación renombrada: {}.", label(&renamed))), ..Finished::default() })

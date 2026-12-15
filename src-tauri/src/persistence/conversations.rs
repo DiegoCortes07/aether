@@ -11,6 +11,8 @@
 //! own, never the legacy `aether_turns` nor another client's conversations.
 use super::*;
 
+pub(crate) mod branches;
+
 /// One conversation of a family, as `/resume` lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConversationRow {

@@ -209,6 +209,62 @@ fn bare_resume_lists_the_conversations_newest_first_numbered_with_the_current_on
 }
 
 #[test]
+fn fork_lists_message_numbers_then_opens_an_isolated_prefix_and_tree_navigates_by_resume() {
+    let mut r = rig(&[r#"{"say":"first answer"}"#, r#"{"say":"second answer"}"#]);
+    let source = r.current();
+    r.say("first question");
+    r.say("second question");
+    let original = r.memory().conversation_turns(&source, 10);
+    r.run("fork");
+    let (_, menu) = r.last_output();
+    assert!(menu.contains("1. user: first question") && menu.contains("4. aether: second answer"), "{menu}");
+
+    r.run("fork 2");
+    let branch = r.current();
+    assert_ne!(branch, source);
+    assert_eq!(r.memory().conversation_turns(&branch, 10).iter().map(|turn| turn.text.as_str()).collect::<Vec<_>>(), ["first question", "first answer"]);
+    assert_eq!(r.memory().conversation_turns(&source, 10), original);
+    let restarted = rig_in(r.dir.clone(), &[r#"{"say":"unused"}"#]);
+    assert_eq!(restarted.current(), branch, "the last-opened branch is the restart target");
+    assert_eq!(restarted.entries(), [user("first question"), aether("first answer")]);
+
+    r.run("tree");
+    let (_, tree) = r.last_output();
+    assert!(tree.contains(&source) && tree.contains(&branch), "{tree}");
+    assert!(tree.contains("↳") && tree.contains("mensaje 2"), "show the parent edge, not a second flat resume list: {tree}");
+    r.run(&format!("resume {source}"));
+    assert_eq!(r.current(), source, "navigation uses the normal saved-chat resume path");
+}
+
+#[test]
+fn fork_numbers_the_stored_history_instead_of_renumbering_the_last_fifty_rows() {
+    let mut r = rig(&[]);
+    let source = r.current();
+    for n in 0..64 { r.memory().conversation_add_turn(&source, "user", &format!("message {n}"), n + 1).unwrap(); }
+    r.run("fork");
+    let (_, menu) = r.last_output();
+    assert!(menu.contains("1. user: message 0\n") && menu.contains("64. user: message 63"), "{menu}");
+    r.run("fork 1");
+    assert_ne!(r.current(), source);
+    assert_eq!(r.memory().conversation_turns(&r.current(), 100).len(), 1);
+}
+
+#[test]
+fn clone_copies_the_whole_saved_transcript_without_changing_its_source() {
+    let mut r = rig(&[r#"{"say":"answer"}"#]);
+    let source = r.current();
+    r.say("question");
+    let original = r.memory().conversation_turns(&source, 10);
+    r.run("clone");
+    let child = r.current();
+    assert_ne!(child, source);
+    let copied = r.memory().conversation_turns(&child, 10);
+    assert_eq!(copied.iter().map(|turn| (&turn.role, &turn.text)).collect::<Vec<_>>(), original.iter().map(|turn| (&turn.role, &turn.text)).collect::<Vec<_>>());
+    assert!(copied.iter().zip(original.iter()).all(|(new, old)| new.id != old.id));
+    assert_eq!(r.memory().conversation_turns(&source, 10), original);
+}
+
+#[test]
 fn reset_clears_the_screen_starts_a_new_conversation_and_deletes_nothing() {
     let mut r = rig(&[r#"{"say":"Hola."}"#]);
     r.say("hola");

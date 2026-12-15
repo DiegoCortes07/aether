@@ -27,6 +27,12 @@ pub(crate) enum Conv {
     Context,
     /// `/cost` and `/usage` (one command, two names): this process's spend and the quota known.
     Cost,
+    /// `/tree [id]`: related conversations, navigated with `/resume`.
+    Tree(Option<String>),
+    /// `/fork <message number>`: copy the ordered prefix through that displayed message.
+    Fork(Option<usize>),
+    /// `/clone`: copy every stored message into a new conversation.
+    Clone,
 }
 
 /// What `/copy` takes from AETHER's answers on screen.
@@ -58,6 +64,11 @@ impl Conv {
             "retry" => arg.is_empty().then_some(Conv::Retry),
             "context" => arg.is_empty().then_some(Conv::Context),
             "cost" | "usage" => arg.is_empty().then_some(Conv::Cost),
+            "tree" if arg.is_empty() => Some(Conv::Tree(None)),
+            "tree" => (!arg.contains(char::is_whitespace)).then(|| Conv::Tree(Some(arg.to_owned()))),
+            "fork" if arg.is_empty() => Some(Conv::Fork(None)),
+            "fork" => arg.parse::<usize>().ok().filter(|n| *n > 0).map(|n| Conv::Fork(Some(n))),
+            "clone" => arg.is_empty().then_some(Conv::Clone),
             _ => return None,
         };
         Some(parsed.ok_or_else(|| usage_note(word)))
@@ -76,6 +87,9 @@ impl Conv {
             Conv::Retry => "retry",
             Conv::Context => "context",
             Conv::Cost => "cost",
+            Conv::Tree(_) => "tree",
+            Conv::Fork(_) => "fork",
+            Conv::Clone => "clone",
         }
     }
 }

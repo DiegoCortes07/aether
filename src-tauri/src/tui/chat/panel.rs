@@ -284,10 +284,14 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
     fn session_states(&self, _sessions: &[String]) -> Vec<Option<&'static str>> { Vec::new() }
     /// The stored conversations, the most recently used first (S12 `/resume`). Blocking: the turn thread.
     fn conversations(&self) -> Result<Vec<Conversation>, String> { Err(conversation::NO_CONVERSATIONS.to_owned()) }
+    fn related_conversations(&self, _id: &str) -> Result<Vec<aether::conversation::Branch>, String> { Err(conversation::NO_CONVERSATIONS.to_owned()) }
+    fn fork_messages(&self) -> Result<Vec<AetherTurn>, String> { Err(conversation::NO_CONVERSATIONS.to_owned()) }
     /// `/reset`: a new conversation becomes the current one. Blocking.
     fn reset_conversation(&self) -> Result<Conversation, String> { Err(conversation::NO_CONVERSATIONS.to_owned()) }
     /// `/resume <n|id>`: that conversation becomes current; its last turns for the screen. Blocking.
     fn resume_conversation(&self, _reference: &str) -> Result<(Conversation, Vec<AetherTurn>), String> { Err(conversation::NO_CONVERSATIONS.to_owned()) }
+    fn fork_conversation(&self, _message_id: i64) -> Result<(Conversation, Vec<AetherTurn>), String> { Err(conversation::NO_CONVERSATIONS.to_owned()) }
+    fn clone_conversation(&self) -> Result<(Conversation, Vec<AetherTurn>), String> { Err(conversation::NO_CONVERSATIONS.to_owned()) }
     /// `/rename <título>`. Blocking.
     fn rename_conversation(&self, _title: &str) -> Result<Conversation, String> { Err(conversation::NO_CONVERSATIONS.to_owned()) }
     /// The last turns of the current conversation (`Panel::show_current`). Reads the database.
@@ -389,11 +393,23 @@ impl Engine for aether::Aether {
     fn conversations(&self) -> Result<Vec<Conversation>, String> {
         aether::Aether::conversations(self)
     }
+    fn fork_messages(&self) -> Result<Vec<AetherTurn>, String> {
+        aether::Aether::fork_messages(self)
+    }
+    fn related_conversations(&self, id: &str) -> Result<Vec<aether::conversation::Branch>, String> {
+        aether::Aether::related_conversations(self, id)
+    }
     fn reset_conversation(&self) -> Result<Conversation, String> {
         self.new_conversation()
     }
     fn resume_conversation(&self, reference: &str) -> Result<(Conversation, Vec<AetherTurn>), String> {
         aether::Aether::resume_conversation(self, reference)
+    }
+    fn fork_conversation(&self, message_id: i64) -> Result<(Conversation, Vec<AetherTurn>), String> {
+        aether::Aether::fork_conversation(self, message_id)
+    }
+    fn clone_conversation(&self) -> Result<(Conversation, Vec<AetherTurn>), String> {
+        aether::Aether::clone_conversation(self)
     }
     fn rename_conversation(&self, title: &str) -> Result<Conversation, String> {
         aether::Aether::rename_conversation(self, title)

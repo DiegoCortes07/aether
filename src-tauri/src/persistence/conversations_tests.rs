@@ -154,3 +154,81 @@ fn the_full_wipe_also_forgets_the_conversation_metadata() {
     m.clear().unwrap();
     assert!(m.conversation_list("tui").is_empty(), "no title outlives the conversations it named");
 }
+
+#[test]
+fn a_fork_copies_only_the_selected_prefix_and_links_the_child_to_its_parent() {
+    let m = Memory::open_in_memory().unwrap();
+    m.conversation_create("tui", None, 1).unwrap();
+    m.conversation_add_turn("tui", "user", "first", 2).unwrap();
+    m.conversation_add_turn("tui", "aether", "answer", 3).unwrap();
+    m.conversation_add_turn("tui", "user", "later", 4).unwrap();
+    let source = m.conversation_turns("tui", 10);
+
+    let child = m.conversation_fork("tui", source[1].id, "tui-fork", 5).unwrap();
+
+    assert_eq!(child, "tui-fork");
+    assert_eq!(m.conversation_turns("tui", 10), source, "the source is never changed");
+    assert_eq!(m.conversation_turns("tui-fork", 10).iter().map(|turn| turn.text.as_str()).collect::<Vec<_>>(), ["first", "answer"]);
+    let related: std::collections::HashSet<String> = m.conversation_branches("tui-fork").unwrap().into_iter().map(|branch| branch.id).collect();
+    assert_eq!(related, ["tui".to_owned(), "tui-fork".to_owned()].into_iter().collect());
+}
+
+#[test]
+fn branch_copy_remaps_turn_metadata_and_keeps_only_source_pins_through_the_cutoff() {
+    let m = Memory::open_in_memory().unwrap();
+    m.conversation_create("tui", None, 1).unwrap();
+    m.conversation_add_turn("tui", "user", "first", 2).unwrap();
+    m.conversation_add_turn("tui", "aether", "answer", 3).unwrap();
+    m.conversation_add_turn("tui", "user", "later", 4).unwrap();
+    let turns = m.conversation_turns("tui", 10);
+    m.conversation_memory_edit("tui", 4, |memory| {
+        memory.summary = "summary includes later context".into();
+        memory.pins = format!(r#"[{{"text":"early","turn_id":{}}},{{"text":"late","turn_id":{}}}]"#, turns[0].id, turns[2].id);
+    }).unwrap();
+    let child = m.conversation_fork("tui", turns[1].id, "tui-fork", 5).unwrap();
+    let copied = m.conversation_turns(&child, 10);
+    assert_ne!(copied[0].id, turns[0].id);
+    assert_eq!(m.conversation_memory(&child).summary, "", "summary cutoff cannot be proven");
+    let pins: serde_json::Value = serde_json::from_str(&m.conversation_memory(&child).pins).unwrap();
+    assert_eq!(pins.as_array().unwrap().len(), 1);
+    assert_eq!(pins[0]["text"], "early");
+    assert_eq!(pins[0]["turn_id"], copied[0].id, "the retained pin follows the copied message id");
+}
+
+#[test]
+fn chat_branch_copies_only_images_inside_the_prefix() {
+    let m = Memory::open_in_memory().unwrap();
+    let image = crate::aether::images::ImageInput { media_type:"image/png", bytes:b"\x89PNG\r\n\x1a\nsample".to_vec() };
+    let first = m.insert_chat_turn_with_images("tui", "a", 1, &[image.clone()], &[0]).unwrap();
+    m.insert_chat_turn_with_images("tui", "b", 2, &[image], &[0]).unwrap();
+    let branch = m.conversation_fork("tui", first, "tui-other", 3).unwrap();
+    let rows = m.conversation_turns(&branch, 10);
+    assert_eq!(rows.len(), 1);
+    m.conversation_clear_turns("tui").unwrap();
+    let kept = m.chat_images(&branch, rows[0].id).unwrap();
+    assert_eq!(kept.len(), 1, "branch owns its original bytes after the source was cleared");
+}
+
+#[test]
+fn an_invalid_fork_does_not_create_a_branch_or_change_any_turn() {
+    let m = Memory::open_in_memory().unwrap();
+    m.conversation_create("tui", None, 1).unwrap();
+    m.conversation_add_turn("tui", "user", "first", 2).unwrap();
+    let before = dump_db(&m);
+    assert!(m.conversation_fork("tui", i64::MAX, "tui-fork", 3).is_err());
+    assert_eq!(dump_db(&m).0, before.0);
+    assert_eq!(m.conversation_branches("tui").unwrap().len(), 1);
+}
+
+fn dump_db(memory: &Memory) -> (Vec<(i64, String, i64, String, String)>, Vec<String>) {
+    let conn = memory.conn.lock().unwrap();
+    let turns = {
+        let mut stmt = conn.prepare("SELECT id, conversation, ts, role, text FROM aether_conversation_turns ORDER BY id").unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).unwrap().flatten().collect()
+    };
+    let branches = {
+        let mut stmt = conn.prepare("SELECT conversation FROM aether_conversations ORDER BY conversation").unwrap();
+        stmt.query_map([], |r| r.get(0)).unwrap().flatten().collect()
+    };
+    (turns, branches)
+}

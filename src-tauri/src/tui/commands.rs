@@ -62,7 +62,7 @@ pub(crate) const PROVIDER_USAGE: &str = "/provider <motor>: auto | deepseek | ag
 pub(crate) const API_HELP: &str = "anthropic-api y openai-api: facturación por clave API (no sesión CLI). Guarda tu clave con /key anthropic o /key openai y elige modelo con /model y /effort. El chat guarda el historial localmente al cambiar de proveedor. /prompt guardar no guarda mensajes de API directa. local: un servidor en tu propio PC (Ollama), sin clave ni cobro; solo si lo eliges, nunca entra en auto ni en el respaldo. Elige su modelo con /model <nombre>. openrouter: API compatible con OpenAI, facturación en tu cuenta de OpenRouter (AETHER no estima el gasto); guarda tu clave con /key openrouter y elige el modelo con /model <proveedor/modelo>; solo si lo eliges, nunca entra en auto. groq, kimi, zai y gemini funcionan igual: /key groq, /key kimi (o moonshot), /key zai o /key gemini, y /model <nombre>.";
 
 /// `clear` stays the last row: the key machine's tests walk the table up to it.
-pub(crate) const COMMANDS: [Command; 72] = [
+pub(crate) const COMMANDS: [Command; 75] = [
     Command { name: "provider", usage: "/provider <motor>", about: "abre el selector de proveedor", takes_args: true },
     Command { name: KEY, usage: "/key deepseek|anthropic|openai|opencode-go", about: "guarda una API key con entrada oculta; sin motor, elige el proveedor en una lista", takes_args: true },
     Command { name: "login", usage: "/login openai", about: "inicia sesión con OpenAI (Codex)", takes_args: true },
@@ -142,6 +142,9 @@ pub(crate) const COMMANDS: [Command; 72] = [
     Command { name: KEYS, usage: "/keys", about: "abre la ayuda con todos los atajos de teclado (como ? o F1)", takes_args: false },
     Command { name: CHANGES, usage: "/changes", about: "los archivos que modificó cada agente, su diff y un editor de líneas (como c)", takes_args: false },
     Command { name: "voz", usage: "/voz [economico|avanzado|nube|off|silencio]", about: "voz en español: elige el modo o silencia, detén y prueba (F2 para hablar)", takes_args: true },
+    Command { name: "tree", usage: "/tree [id]", about: "muestra las conversaciones relacionadas; vuelve con /resume <id>", takes_args: true },
+    Command { name: "fork", usage: "/fork [número de mensaje]", about: "lista los mensajes numerados o abre una rama nueva hasta el mensaje elegido", takes_args: true },
+    Command { name: "clone", usage: "/clone", about: "clona la conversación completa en una nueva", takes_args: false },
     Command { name: "clear", usage: "/clear", about: "limpia el chat y oculta el radar", takes_args: false },
 ];
 
@@ -153,7 +156,11 @@ pub(crate) fn find(word: &str) -> Option<&'static Command> {
 /// The commands whose name starts with `prefix` (case-insensitive); all of them for an empty one.
 pub(crate) fn matching(prefix: &str) -> Vec<&'static Command> {
     let prefix = prefix.to_lowercase();
-    COMMANDS.iter().filter(|c| c.name.starts_with(&prefix)).collect()
+    // Keep the old /cl shortcut for clear while /clo selects clone. The
+    // unfiltered palette still ends in clear, as keyboard navigation expects.
+    let mut matches: Vec<_> = COMMANDS.iter().filter(|c| c.name.starts_with(&prefix)).collect();
+    if prefix == "cl" { matches.sort_by_key(|c| c.name != "clear"); }
+    matches
 }
 
 /// The note for a command that does not exist: what does, built from the table.
