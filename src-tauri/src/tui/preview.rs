@@ -28,6 +28,8 @@ use std::fmt::Write as _;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
+mod selectors;
+
 const NOW: u64 = 10_000_000_000;
 const MIN: u64 = 60_000;
 
@@ -749,6 +751,20 @@ fn reader_preview() -> String {
     html(terminal.backend().buffer())
 }
 
+/// `scenes`, each with its title, as one HTML page.
+fn page(scenes: &[(String, String)]) -> String {
+    let mut page = String::from(
+        "<!doctype html><meta charset=\"utf-8\"><title>AETHER TUI</title><style>body{background:#05060b;color:#99a;font:13px system-ui;margin:24px}\
+         pre{font:15px/1.25 'Cascadia Mono','Cascadia Code',Consolas,monospace;display:inline-block;margin:6px 0 28px;border:1px solid #1c2030}pre span{display:inline-block;height:1.25em;vertical-align:top}h2{font-weight:500;margin:0}</style>",
+    );
+    for (title, body) in scenes {
+        let _ = write!(page, "<section><h2>{title}</h2>{body}</section>");
+    }
+    // `?s=<n>` keeps scene `n` alone, for a screenshot of one scene.
+    page.push_str("<script>const s=new URLSearchParams(location.search).get('s');if(s!==null)document.querySelectorAll('section').forEach((e,i)=>{if(i!=s)e.remove()})</script>");
+    page
+}
+
 #[test]
 #[ignore = "design preview: writes an HTML page when AETHER_TUI_PREVIEW names a file"]
 fn write_the_preview_page() {
@@ -837,14 +853,5 @@ fn write_the_preview_page() {
         ("168×52 · Riel · memoria (F4)", quoted_preview(super::inspector::View::Memory, false)),
         ("96×24 · código · numeración y pantalla completa (F6, F2, F11)", reader_preview()),
     ];
-    let mut page = String::from(
-        "<!doctype html><meta charset=\"utf-8\"><title>AETHER TUI</title><style>body{background:#05060b;color:#99a;font:13px system-ui;margin:24px}\
-         pre{font:15px/1.25 'Cascadia Mono','Cascadia Code',Consolas,monospace;display:inline-block;margin:6px 0 28px;border:1px solid #1c2030}pre span{display:inline-block;height:1.25em;vertical-align:top}h2{font-weight:500;margin:0}</style>",
-    );
-    for (title, body) in scenes {
-        let _ = write!(page, "<section><h2>{title}</h2>{body}</section>");
-    }
-    // `?s=<n>` keeps scene `n` alone, for a screenshot of one scene.
-    page.push_str("<script>const s=new URLSearchParams(location.search).get('s');if(s!==null)document.querySelectorAll('section').forEach((e,i)=>{if(i!=s)e.remove()})</script>");
-    std::fs::write(path, page).unwrap();
+    std::fs::write(path, page(&scenes.map(|(title, body)| (title.to_owned(), body)))).unwrap();
 }
