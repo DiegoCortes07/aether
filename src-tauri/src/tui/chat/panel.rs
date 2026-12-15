@@ -322,6 +322,10 @@ pub(in crate::tui) trait Engine: Send + Sync + 'static {
     fn mcp_shutdown(&self) {}
     /// Enables or disables bounded micro-edits (`/edits on|off`).
     fn set_edits_enabled(&self, _on: bool) -> Result<(), String> { Err(NO_DIRECT.to_owned()) }
+    /// Whether the optional AI synthesis of the chat memory is on (`/synthesis`); `None` without a saved memory.
+    fn memory_synthesis(&self) -> Option<bool> { None }
+    /// `/synthesis on|off`: persists the setting that authorizes the auxiliary provider call.
+    fn set_memory_synthesis(&self, _on: bool) -> Result<(), String> { Err(NO_DIRECT.to_owned()) }
     /// Concise autonomy line for `/status` when `/edits` is active; `None` when off.
     fn autonomy_status_line(&self, _session: Option<&str>, _terminals: &[crate::terminal::protocol::SessionInfo]) -> Option<String> { None }
 }
@@ -439,6 +443,8 @@ impl Engine for aether::Aether {
     fn set_edits_enabled(&self, on: bool) -> Result<(), String> {
         aether::Aether::set_edits_enabled(self, on).map(drop)
     }
+    fn memory_synthesis(&self) -> Option<bool> { aether::Aether::memory_synthesis(self) }
+    fn set_memory_synthesis(&self, on: bool) -> Result<(), String> { aether::Aether::set_memory_synthesis(self, on) }
     fn autonomy_status_line(&self, session: Option<&str>, terminals: &[crate::terminal::protocol::SessionInfo]) -> Option<String> {
         aether::Aether::autonomy_status_line(self, session, terminals)
     }
@@ -865,6 +871,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             "cuotas" => self.note = Some(crate::tui::quota::shown::command(arg)),
             "plan" => self.plan_command(arg),
             "edits" => self.edits_command(arg),
+            "synthesis" => self.synthesis_command(arg),
             "autonomy" => self.autonomy_command(arg, session),
             "budget" => self.budget_command(arg, session),
             "pipelines" => self.pipelines_command(arg),
@@ -999,6 +1006,35 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             Ok(()) if on => "Ediciones micro de AETHER activadas (carril T1: 1 archivo, <= 20 líneas).".to_owned(),
             Ok(()) => "Ediciones micro de AETHER apagadas (solo lectura).".to_owned(),
             Err(why) => why,
+        });
+    }
+
+    /// `/synthesis [on|off]`: alone it says whether the AI synthesis of the chat memory is on; `on` or `off` sets it.
+    /// Turning it on is the user's explicit authorization of the auxiliary provider call.
+    fn synthesis_command(&mut self, arg: &str) {
+        let on = match arg.trim().to_lowercase().as_str() {
+            "" => None,
+            "on" | "sí" | "si" | "activar" => Some(true),
+            "off" | "no" | "desactivar" => Some(false),
+            _ => {
+                self.note = Some(commands::direct::usage_note("synthesis"));
+                return;
+            }
+        };
+        let Some(engine) = self.engine.as_ref().filter(|e| e.memory_synthesis().is_some()) else {
+            self.note = Some("No hay una memoria de chat de AETHER para cambiar /synthesis.".to_owned());
+            return;
+        };
+        self.note = Some(match on {
+            None => {
+                let state = if engine.memory_synthesis() == Some(true) { "activada" } else { "desactivada" };
+                format!("Síntesis con IA de la memoria: {state}. Solo se ejecuta cuando un chat largo se compacta, solo con deepseek, anthropic-api u openai-api, y consume cuota del proveedor activo. Cambia con /synthesis on|off.")
+            }
+            Some(on) => match engine.set_memory_synthesis(on) {
+                Ok(()) if on => "Síntesis con IA activada: al compactar un chat largo usará una llamada al proveedor activo (solo APIs directas) y consumirá cuota.".to_owned(),
+                Ok(()) => "Síntesis con IA desactivada: la compactación usa solo la vía local.".to_owned(),
+                Err(why) => format!("No se guardó el cambio de /synthesis: {why}"),
+            },
         });
     }
 

@@ -18,3 +18,5 @@ separate. Deleting transcript rows invalidates derived state; writing requires
 a current user-row anchor so a late completion cannot undo a deletion.
 Explicit recalls and short chats keep the existing path, and the transcript
 is never rewritten. Manual `/compact` still opens a new summarized chat.
+
+See also: [verifiable-memory.md](verifiable-memory.md).

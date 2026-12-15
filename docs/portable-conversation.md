@@ -174,3 +174,5 @@ context rejection. Aether does not start this recovery after output, a
 tool call, cancellation, an explicit request for original messages or
 a prior recovery. If reducing the history is insufficient, shorten the
 current message or select a model with more context.
+
+See also: [verifiable-memory.md](verifiable-memory.md).

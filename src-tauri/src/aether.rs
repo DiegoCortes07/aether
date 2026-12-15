@@ -2147,6 +2147,19 @@ impl Aether {
             .is_some_and(|m| m.settings().effective().edits)
     }
 
+    /// Whether the optional AI synthesis of the chat memory is on (`/synthesis`); `None` without a saved memory.
+    pub fn memory_synthesis(&self) -> Option<bool> {
+        self.assistant.memory().map(|m| m.memory_synthesis_enabled())
+    }
+
+    /// `/synthesis on|off`: saves the setting that authorizes the auxiliary synthesis call.
+    pub fn set_memory_synthesis(&self, on: bool) -> Result<(), String> {
+        let Some(m) = self.assistant.memory() else {
+            return Err("no hay memoria disponible para guardar /synthesis".to_owned());
+        };
+        m.set_memory_synthesis(on)
+    }
+
     /// Whether bounded micro-edits were enabled at the start of the active turn.
     pub(crate) fn turn_edits_frozen(&self) -> bool {
         self.turn_edits.load(Ordering::SeqCst)
@@ -3060,8 +3073,12 @@ impl Aether {
         let selected_model = engine.provider_for(selected_engine).map(|p| p.model()).unwrap_or_default();
         let session_budget = context::Budget::for_model(engine.input_limit(None), selected_engine, &selected_model, 0);
         let current_turn = *self.current_turn_id.lock().unwrap();
-        let projected = self.thread.portable.project(self.assistant.memory().as_deref(), destination, history,
-            session_budget, current_turn, user.len() + stable_prompt_prefix().len());
+        // The optional AI synthesis of earlier rows: only with the setting active and a direct text API as the engine.
+        let chat_db = self.assistant.memory();
+        let synthesizer = chat_db.as_deref().filter(|m| m.memory_synthesis_enabled()).and_then(|_| context::synthesis::ProviderSynthesizer::new(
+            selected_engine, engine.provider_for(selected_engine), engine.limits_for(selected_engine), &self.stop));
+        let projected = self.thread.portable.project_with(chat_db.as_deref(), destination, history, session_budget, current_turn,
+            user.len() + stable_prompt_prefix().len(), synthesizer.as_ref().map(|s| s as &dyn context::synthesis::Synthesizer));
         let history = projected.as_ref();
         // A standalone local investigation has a bounded, tool-free answer in either chat transport.
         // Use the current user's input only; a continuation or injected option cannot authorize a new read.

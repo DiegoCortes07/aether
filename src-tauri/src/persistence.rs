@@ -28,6 +28,8 @@ pub(crate) mod chat_media;
 pub(crate) mod conversation_memory;
 mod chat_sessions;
 pub(crate) mod chat_events;
+pub(crate) use chat_events::MemoryRow;
+pub(crate) use chat_events::SynthesisRecord;
 pub(crate) mod engine_failures;
 #[allow(dead_code)] // Dispatch and the TUI will consume this in later slices.
 pub(crate) mod autonomy_tools;
@@ -178,6 +180,46 @@ CREATE TABLE IF NOT EXISTS aether_compaction_state (
 );
 CREATE TRIGGER IF NOT EXISTS aether_compaction_forget AFTER DELETE ON aether_conversation_turns BEGIN
   DELETE FROM aether_compaction_state WHERE conversation = OLD.conversation;
+END;
+-- Verifiable memory: a derived work state and per-range syntheses. Both are disposable caches of the rows
+-- they cite; deleting a covered row (undo, clear) deletes them, and a fork never copies them.
+CREATE TABLE IF NOT EXISTS aether_work_state (
+  conversation TEXT NOT NULL,
+  scope INTEGER NOT NULL,
+  schema_version INTEGER NOT NULL,
+  through_turn INTEGER NOT NULL,
+  state TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY(conversation, scope)
+);
+CREATE TRIGGER IF NOT EXISTS aether_work_state_forget AFTER DELETE ON aether_conversation_turns BEGIN
+  DELETE FROM aether_work_state WHERE conversation=OLD.conversation AND through_turn>=OLD.id;
+END;
+CREATE TABLE IF NOT EXISTS aether_memory_syntheses (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  conversation TEXT NOT NULL,
+  scope INTEGER NOT NULL,
+  schema_version INTEGER NOT NULL,
+  first_turn INTEGER NOT NULL,
+  last_turn INTEGER NOT NULL,
+  kept_turn INTEGER NOT NULL,
+  source_rows INTEGER NOT NULL,
+  previous INTEGER,
+  text TEXT NOT NULL,
+  sources TEXT NOT NULL,
+  mode TEXT NOT NULL,
+  provider TEXT,
+  model TEXT,
+  input_tokens INTEGER,
+  output_tokens INTEGER,
+  elapsed_ms INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL,
+  discard_reason TEXT,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS aether_memory_syntheses_by_chat ON aether_memory_syntheses(conversation, scope, last_turn);
+CREATE TRIGGER IF NOT EXISTS aether_memory_syntheses_forget AFTER DELETE ON aether_conversation_turns BEGIN
+  DELETE FROM aether_memory_syntheses WHERE conversation=OLD.conversation AND last_turn>=OLD.id;
 END;
 CREATE TABLE IF NOT EXISTS aether_turn_tools (
   turn_id INTEGER NOT NULL,
@@ -950,6 +992,20 @@ impl Memory {
         ).map_err(|e| e.to_string())?;
         tx.execute("INSERT OR REPLACE INTO jarvis_settings (key, value) VALUES ('notify', ?1)", [&json]).map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())
+    }
+
+    /// Whether the optional AI synthesis of earlier rows may spend a provider call (`active`); off when missing or unreadable.
+    pub fn memory_synthesis_enabled(&self) -> bool {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("SELECT value FROM jarvis_settings WHERE key = 'memory_synthesis'", [], |r| r.get::<_, String>(0))
+            .optional().ok().flatten().is_some_and(|v| v == "active")
+    }
+
+    /// Turns the optional AI synthesis on (`active`) or off.
+    pub fn set_memory_synthesis(&self, on: bool) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("INSERT OR REPLACE INTO jarvis_settings (key, value) VALUES ('memory_synthesis', ?1)", [if on { "active" } else { "off" }])
+            .map(|_| ()).map_err(|e| e.to_string())
     }
 
     /// When the window was last looked at; `None` if it never was (or the stored value is unreadable).

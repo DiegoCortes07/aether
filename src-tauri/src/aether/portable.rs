@@ -178,9 +178,18 @@ impl State {
         Turn { state: self, private_api: volatile }
     }
 
+    #[allow(dead_code)] // the call site passes a synthesizer through `project_with`
     pub fn project<'a>(&self, db: Option<&Memory>, destination: Option<&std::path::Path>,
         history: &'a [(String, String)], budget: super::context::Budget, current: Option<i64>,
         current_bytes: usize) -> std::borrow::Cow<'a, [(String, String)]> {
+        self.project_with(db, destination, history, budget, current, current_bytes, None)
+    }
+
+    /// `project`, with the synthesizer the optional AI synthesis of earlier rows may use.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::aether) fn project_with<'a>(&self, db: Option<&Memory>, destination: Option<&std::path::Path>,
+        history: &'a [(String, String)], budget: super::context::Budget, current: Option<i64>,
+        current_bytes: usize, synth: Option<&dyn super::context::synthesis::Synthesizer>) -> std::borrow::Cow<'a, [(String, String)]> {
         use std::borrow::Cow;
         let (id, target) = {
             let mut journal = self.0.lock().unwrap();
@@ -199,7 +208,7 @@ impl State {
         let compacted = if self.persistent_chat() {
             chat.zip(db).zip(current).and_then(|((chat, db), id)| {
                 let measured = saved.as_ref().and_then(|rows| rows.first()).and_then(|e| e.event.input_tokens);
-                budget.compact_session(db, chat, target, id, current_bytes, history, measured)
+                budget.compact_session_with(db, chat, target, id, current_bytes, history, measured, synth)
             })
         } else { None };
         let history = compacted.map_or(Cow::Borrowed(history), Cow::Owned);
