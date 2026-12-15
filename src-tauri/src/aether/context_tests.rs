@@ -319,6 +319,48 @@ fn u5_tool_text_reports_a_clip_only_when_the_middle_was_cut() {
 }
 
 #[test]
+fn omitted_notice_counts_toward_the_tool_result_budget() {
+    use crate::aether::{context, fit_prompt, known_sessions::Guests, USER_CHARS};
+    // Isolate the tool budget: allow enough room for the whole prompt including its fixed instructions.
+    let limit = 128 * 1024usize;
+    let newest = "[2.1] recent: café\n";
+    let notice = "[tool results omitted due to context limit]\n";
+    for extra in [0, 1] {
+        let oldest = "a".repeat(context::results_budget(limit) - notice.len() - newest.len() + extra);
+        let mut results = vec![oldest.clone(), newest.into()];
+        let (mut omitted, mut shortened) = (true, false);
+        let (prompt, _, kept) = fit_prompt("w", &[], "request", &mut results, &mut omitted, &mut shortened,
+            false, USER_CHARS, limit, "", "", &Guests::none());
+        assert_eq!(shortened, extra == 1);
+        assert!(omitted && kept == 0);
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[1], newest);
+        assert_eq!(results[0] == oldest, extra == 0);
+        assert_eq!(prompt, build_prompt("w", &[], "request", &format!("{notice}{}", results.concat()), false));
+    }
+}
+
+#[test]
+#[ignore = "offline timing probe for repeated tool-result fitting"]
+fn fit_many_tool_results() {
+    use crate::aether::{fit_prompt, known_sessions::Guests, USER_CHARS};
+    let limit = crate::assistant::Limits::default().input_bytes;
+    let payloads: Vec<_> = (1..=24).map(|n| format!("[{n}.1] read_file -> {}\n", "é".repeat(5_000))).collect();
+    let mut times = Vec::new();
+    for _ in 0..60 {
+        let mut results = payloads.clone();
+        let (mut omitted, mut shortened) = (false, false);
+        let start = std::time::Instant::now();
+        let (prompt, _, _) = fit_prompt("w", &[], "request", &mut results, &mut omitted, &mut shortened,
+            false, USER_CHARS, limit, "", "", &Guests::none());
+        times.push(start.elapsed());
+        assert!(shortened && prompt.contains("[24.1] read_file") && prompt.len() <= limit);
+    }
+    times.sort();
+    println!("payload probe: median {:?}, p95 {:?}", times[29], times[56]);
+}
+
+#[test]
 fn u5_a_small_budget_trims_whole_results_and_a_large_one_keeps_them_all() {
     use crate::aether::{fit_prompt, USER_CHARS, USER_CHARS_LARGE};
     let envelope = |n: usize| format!("[{n}.1] read_file -> {}\n", "x".repeat(10_000));
