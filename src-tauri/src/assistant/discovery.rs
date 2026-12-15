@@ -3,11 +3,16 @@
 //! the seed and the fallback; this module only says what each source lists today.
 //!
 //! Sources, none of them an authentication file:
-//! - Codex: `$CODEX_HOME/models_cache.json` (`~/.codex`), the cache Codex refreshes itself, with each model's efforts.
-//! - Claude Code: the newest `$CLAUDE_CONFIG_DIR/cache/model-catalog/*-cc.json` (`~/.claude`), its model selector catalog.
+//! - Codex: `$CODEX_HOME/models_cache.json` (`~/.codex`), the cache Codex refreshes itself, with each model's declared
+//!   `supported_reasoning_levels` and default.
+//! - Claude Code: the newest `$CLAUDE_CONFIG_DIR/cache/model-catalog/*-cc.json` (`~/.claude`), its model selector catalog
+//!   with each model's `runtime.effort_levels`/`thinking.effort_options` and default.
 //! - Antigravity: `agy models`; Gentle Shell: `gentle-shell -- --list-models`; OpenCode: `opencode models`.
-//! - A direct API engine: its own model endpoint (https, or loopback for `local`). The key is read like
-//!   a turn and sent in the provider's authentication header, never in the URL or the stored report.
+//! - A direct API engine: its own model endpoint (https, or loopback for `local`), including any declared effort levels or
+//!   `capabilities.effort` flags. The key is read like a turn and sent in the provider's authentication header, never in
+//!   the URL or the stored report.
+//! Declared effort names are kept as tokens validated for argv safety (`protocol::validate_effort`), never filtered by a
+//! fixed level list.
 //!
 //! Nothing runs at rest. Refresh on demand after `FILE_TTL`, `COMMAND_TTL` or `API_TTL`. Opening an engine picker
 //! also rechecks the CLI files, which can change outside AETHER. Picker queries, commands and API requests run in the background,
@@ -71,7 +76,8 @@ pub(crate) struct Found {
     /// What the source calls it, when it says.
     pub display: Option<String>,
     /// The efforts the source says the model accepts, lowest first, each one a launchable effort (`protocol::validate_effort`).
-    /// `None` when the source does not say; a new name alone supplies no reasoning levels.
+    /// `None` when the source does not say; a new name alone supplies no reasoning levels. Every declared level is kept:
+    /// the validator checks the token is safe on an argv, never that it belongs to a fixed vocabulary.
     pub efforts: Option<Vec<String>>,
     /// The effort the source says the model uses by default, one of `efforts`.
     pub default_effort: Option<String>,
@@ -92,14 +98,173 @@ fn safe_id(id: &str) -> bool {
     crate::terminal::protocol::validate_model(id).is_ok()
 }
 
+fn clean_effort(text: &str) -> Option<String> {
+    let lowered = text.trim().to_ascii_lowercase();
+    crate::terminal::protocol::validate_effort(&lowered).ok().map(str::to_owned)
+}
+
 fn safe_efforts<'a>(levels: impl Iterator<Item = &'a str>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for level in levels {
-        if crate::terminal::protocol::validate_effort(level).is_ok() && !out.iter().any(|e| e == level) {
-            out.push(level.to_owned());
+        let Some(level) = clean_effort(level) else { continue };
+        if !out.contains(&level) {
+            out.push(level);
         }
     }
     out
+}
+
+fn matching_default(raw: Option<&str>, efforts: &[String]) -> Option<String> {
+    let raw = raw?.trim().to_ascii_lowercase();
+    efforts.iter().find(|effort| **effort == raw).cloned()
+}
+
+/// Presentation order for levels that arrive without one (an object keyed by level, or AGY ids): known names keep the
+/// shared low-to-high order; an unknown declared name is still kept, after the known ones and in source order.
+fn effort_rank(effort: &str) -> u8 {
+    match effort {
+        "off" => 0,
+        "none" => 1,
+        "minimal" => 2,
+        "low" => 3,
+        "medium" => 4,
+        "high" => 5,
+        "xhigh" => 6,
+        "max" => 7,
+        "ultra" => 8,
+        "persistent" => 9,
+        _ => u8::MAX,
+    }
+}
+
+fn order_efforts(mut efforts: Vec<String>) -> Vec<String> {
+    efforts.sort_by_key(|effort| effort_rank(effort));
+    efforts
+}
+
+fn json_effort_item(value: &serde_json::Value) -> Option<&str> {
+    match value {
+        serde_json::Value::String(text) => Some(text.as_str()),
+        serde_json::Value::Object(_) => ["effort", "id", "value", "name"].iter().find_map(|key| value.get(*key).and_then(|v| v.as_str())),
+        _ => None,
+    }
+}
+
+fn json_effort_list(value: &serde_json::Value) -> Option<Vec<String>> {
+    let array = value.as_array()?;
+    Some(safe_efforts(array.iter().filter_map(json_effort_item)))
+}
+
+/// A declared set of efforts written as an object: either a list under `levels`/`effort_levels`, or one flag per level
+/// (`{"supported":true,"low":{"supported":true},"persistent":true}`). The keys are read as declared, not filtered by a
+/// fixed list; only the shared token validation applies.
+fn effort_object(map: &serde_json::Map<String, serde_json::Value>) -> Option<Vec<String>> {
+    let listed = ["levels", "supported_levels", "effort_levels", "supported_efforts"].iter()
+        .find_map(|key| map.get(*key).and_then(json_effort_list));
+    if let Some(levels) = listed {
+        return Some(order_efforts(levels));
+    }
+    if map.get("supported").and_then(|v| v.as_bool()) == Some(false) {
+        return Some(Vec::new());
+    }
+    let mut levels: Vec<String> = Vec::new();
+    for (key, value) in map {
+        if matches!(key.as_str(), "supported" | "default" | "default_effort" | "levels" | "supported_levels" | "effort_levels" | "supported_efforts") {
+            continue;
+        }
+        let enabled = match value {
+            serde_json::Value::Bool(on) => *on,
+            serde_json::Value::Object(_) => value.get("supported").and_then(|v| v.as_bool()).unwrap_or(true),
+            _ => false,
+        };
+        if !enabled {
+            continue;
+        }
+        if let Some(level) = clean_effort(key) {
+            if !levels.contains(&level) {
+                levels.push(level);
+            }
+        }
+    }
+    if levels.is_empty() && map.get("supported").and_then(|v| v.as_bool()) != Some(true) {
+        return None;
+    }
+    Some(order_efforts(levels))
+}
+
+/// The effort levels a provider's model entry declares, in any of the shapes the supported catalogs use: Codex's
+/// `supported_reasoning_levels`, a generic list field, Anthropic's `capabilities.effort`, or Claude Code's
+/// `runtime.effort_levels` / `thinking.effort_options` / `thinking.type = "none"`.
+fn declared_efforts(model: &serde_json::Value) -> Option<Vec<String>> {
+    for key in ["supported_reasoning_levels", "supported_effort_levels", "reasoning_effort_levels", "reasoning_levels", "effort_levels", "efforts"] {
+        let Some(value) = model.get(key) else { continue };
+        if let Some(levels) = json_effort_list(value) {
+            return Some(levels);
+        }
+        if let Some(map) = value.as_object() {
+            if let Some(levels) = effort_object(map) {
+                return Some(levels);
+            }
+        }
+    }
+    if let Some(capabilities) = model.get("capabilities") {
+        if let Some(value) = capabilities.get("effort").or_else(|| capabilities.get("efforts")).or_else(|| capabilities.get("reasoning")) {
+            let parsed = match value {
+                serde_json::Value::Array(_) => json_effort_list(value),
+                serde_json::Value::Object(map) => effort_object(map),
+                _ => None,
+            };
+            if let Some(levels) = parsed {
+                return Some(levels);
+            }
+        }
+    }
+    if let Some(reasoning) = model.get("reasoning") {
+        let listed = ["efforts", "levels", "effort_levels", "supported_efforts"].iter()
+            .find_map(|key| reasoning.get(*key).and_then(json_effort_list));
+        if let Some(levels) = listed {
+            return Some(levels);
+        }
+        if reasoning.get("supported").and_then(|v| v.as_bool()) == Some(false) {
+            return Some(Vec::new());
+        }
+    }
+    let runtime_levels = model.get("runtime").and_then(|r| r.get("effort_levels")).and_then(json_effort_list);
+    if let Some(levels) = runtime_levels.as_ref().filter(|levels| !levels.is_empty()) {
+        return Some(levels.clone());
+    }
+    if let Some(thinking) = model.get("thinking") {
+        let listed = thinking.get("effort_levels").and_then(json_effort_list)
+            .or_else(|| thinking.get("effort_options").and_then(json_effort_list));
+        if let Some(levels) = listed {
+            return Some(levels);
+        }
+        if thinking.get("type").and_then(|v| v.as_str()) == Some("none") {
+            return Some(Vec::new());
+        }
+    }
+    runtime_levels
+}
+
+fn json_text(value: &serde_json::Value) -> Option<&str> {
+    value.as_str()
+        .or_else(|| value.get("effort").and_then(|v| v.as_str()))
+        .or_else(|| value.get("id").and_then(|v| v.as_str()))
+}
+
+fn declared_default(model: &serde_json::Value, efforts: &[String]) -> Option<String> {
+    let candidates = [
+        model.get("default_reasoning_level"),
+        model.get("default_effort"),
+        model.get("default_reasoning_effort"),
+        model.get("default_effort_level"),
+        model.get("runtime").and_then(|r| r.get("default_effort")),
+        model.get("runtime").and_then(|r| r.get("default_reasoning_level")),
+        model.get("capabilities").and_then(|c| c.get("effort")).and_then(|e| e.get("default").or_else(|| e.get("default_effort"))),
+        model.get("reasoning").and_then(|r| r.get("default_effort").or_else(|| r.get("default"))),
+        model.get("thinking").and_then(|t| t.get("default_effort").or_else(|| t.get("default"))),
+    ];
+    candidates.into_iter().flatten().find_map(|value| matching_default(json_text(value), efforts))
 }
 
 fn found(id: &str, display: Option<&str>) -> Found {
@@ -129,27 +294,30 @@ pub(crate) fn parse_codex(text: &str) -> Option<Vec<Found>> {
             continue;
         }
         let mut f = found(id, m.get("display_name").and_then(|v| v.as_str()));
-        if let Some(levels) = m.get("supported_reasoning_levels").and_then(|v| v.as_array()) {
-            let names = levels.iter().filter_map(|l| l.as_str().or_else(|| l.get("effort").and_then(|e| e.as_str())));
-            let efforts = safe_efforts(names);
-            if !efforts.is_empty() {
-                f.default_effort = m.get("default_reasoning_level").and_then(|v| v.as_str()).filter(|d| efforts.iter().any(|e| e == d)).map(str::to_owned);
-                f.efforts = Some(efforts);
-            }
+        if let Some(efforts) = declared_efforts(m) {
+            f.default_effort = declared_default(m, &efforts);
+            f.efforts = Some(efforts);
         }
         out.push(f);
     }
     Some(unique(out))
 }
 
-/// Claude Code's model selector catalog: `catalog.config.models[].id`, in the selector's order.
+/// Claude Code's model selector catalog: `catalog.config.models[].id`, in the selector's order. Each model's declared
+/// efforts come from its `runtime.effort_levels` (or `thinking.effort_options`), its default from
+/// `runtime.default_effort`, and `thinking.type = "none"` means it takes none.
 pub(crate) fn parse_claude(text: &str) -> Option<Vec<Found>> {
     let doc: serde_json::Value = serde_json::from_str(text).ok()?;
     let models = doc.get("catalog")?.get("config")?.get("models")?.as_array()?;
     if !models.is_empty() && !models.iter().any(|m| m["id"].is_string()) { return None; }
     Some(unique(models.iter().filter_map(|m| {
         let id = m["id"].as_str().filter(|id| safe_id(id))?;
-        Some(found(id, m["display_name"].as_str().or_else(|| m["displayName"].as_str()).or_else(|| m["name"].as_str())))
+        let mut f = found(id, m["display_name"].as_str().or_else(|| m["displayName"].as_str()).or_else(|| m["name"].as_str()));
+        if let Some(efforts) = declared_efforts(m) {
+            f.default_effort = declared_default(m, &efforts);
+            f.efforts = Some(efforts);
+        }
+        Some(f)
     }).collect()))
 }
 

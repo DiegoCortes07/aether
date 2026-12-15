@@ -404,6 +404,63 @@ mod discovered {
     }
 
     #[test]
+    fn a_new_codex_level_like_persistent_is_listed_found_and_selectable() {
+        let _guard = discovery::inject(Source::Codex, vec![Found {
+            id: "gpt-6.3-astra".into(), display: Some("GPT-6.3-Astra".into()),
+            efforts: Some(["low", "medium", "high", "xhigh", "max", "ultra", "persistent"].into_iter().map(str::to_owned).collect()),
+            default_effort: Some("medium".into()),
+        }]);
+        assert_eq!(names("openai"), ["default", "gpt-6.3-astra"]);
+        assert_eq!(efforts_for("openai", "gpt-6.3-astra"), ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]);
+        assert_eq!(find_effort("openai", "gpt-6.3-astra", "PERSISTENT"), Some("persistent"));
+        assert_eq!(with_effort("openai", "gpt-6.3-astra", "persistent"), Some("gpt-6.3-astra"));
+        assert_eq!(default_effort("openai", "gpt-6.3-astra"), Some("medium"));
+    }
+
+    #[test]
+    fn a_discovered_claude_model_uses_the_efforts_and_default_its_catalog_states() {
+        let _guard = discovery::inject(Source::Claude, vec![
+            Found { efforts: Some(vec!["low".into(), "medium".into(), "high".into(), "persistent".into()]), default_effort: Some("medium".into()), ..found("claude-opus-5-5", None) },
+            Found { efforts: Some(vec![]), default_effort: None, ..found("claude-haiku-5-5", None) },
+        ]);
+        assert_eq!(efforts_for("claude", "claude-opus-5-5"), ["low", "medium", "high", "persistent"]);
+        assert_eq!(default_effort("claude", "claude-opus-5-5"), Some("medium"));
+        assert_eq!(with_effort("claude", "opus", "persistent"), Some("opus"));
+        assert!(efforts_for("claude", "claude-haiku-5-5").is_empty(), "thinking none overrides the seed efforts");
+        assert_eq!(default_effort("claude", "claude-haiku-5-5"), None);
+    }
+
+    #[test]
+    fn stated_efforts_without_a_default_keep_the_seed_default_while_it_is_still_valid() {
+        let _guard = discovery::inject(Source::Claude, vec![
+            Found { efforts: Some(vec!["low".into(), "high".into()]), default_effort: None, ..found("claude-sonnet-5-5", None) },
+        ]);
+        assert_eq!(efforts_for("claude", "claude-sonnet-5-5"), ["low", "high"]);
+        assert_eq!(default_effort("claude", "claude-sonnet-5-5"), Some("high"));
+        let _guard = discovery::inject(Source::Claude, vec![
+            Found { efforts: Some(vec!["low".into()]), default_effort: None, ..found("claude-sonnet-5-5", None) },
+        ]);
+        assert_eq!(default_effort("claude", "claude-sonnet-5-5"), None, "a seed default the source no longer lists is not invented");
+    }
+
+    #[test]
+    fn a_new_agy_level_is_read_from_the_provider_display_and_ids() {
+        let _guard = discovery::inject(Source::Agy, vec![
+            found("gemini-5-xenon-low", Some("Gemini 5 Xenon (Low)")),
+            found("gemini-5-xenon-high", Some("Gemini 5 Xenon (High)")),
+            found("gemini-5-xenon-persistent", Some("Gemini 5 Xenon (Persistent)")),
+            found("gemini-pro-orchestrator", Some("Orchestrator (Carbon)")),
+            found("gemini-pro-orchestrator-neon", Some("Orchestrator (Neon)")),
+        ]);
+        assert_eq!(efforts_for("agy", "gemini-5-xenon-low"), ["low", "high", "persistent"]);
+        assert_eq!(default_effort("agy", "gemini-5-xenon-persistent"), Some("persistent"));
+        assert_eq!(with_effort("agy", "gemini-5-xenon-low", "persistent"), Some("gemini-5-xenon-persistent"));
+        assert_eq!(with_effort("agy", "gemini-5-xenon-high", "low"), Some("gemini-5-xenon-low"));
+        assert!(efforts_for("agy", "gemini-pro-orchestrator-neon").is_empty(), "Orchestrator variants are not effort levels");
+        assert!(efforts_for("agy", "gemini-pro-orchestrator").is_empty());
+    }
+
+    #[test]
     fn a_new_claude_model_keeps_unstated_efforts_unknown() {
         let _guard = discovery::inject(Source::Claude, vec![found("claude-opus-6", None), found("claude-sonnet-5-5", None)]);
         let listed = names("claude");

@@ -300,18 +300,29 @@ fn choices_follow_the_discovered_launch_catalogs() {
     let found = |id: &str, efforts: Option<&[&str]>| Found { id: id.into(), display: None, efforts: efforts.map(|e| e.iter().map(|s| (*s).to_owned()).collect()), default_effort: None };
     let _gentle = inject(Source::GentleShell, vec![found("antigravity/gemini-5-xenon", None), found("antigravity/gemini-pro-orchestrator", Some(&["off"]))]);
     let _opencode = inject(Source::OpenCode, vec![found("anthropic/claude-x", None)]);
-    let _codex = inject(Source::Codex, vec![found("gpt-9-nova", Some(&["low", "high"]))]);
+    let _codex = inject(Source::Codex, vec![
+        found("gpt-6.3-astra", Some(&["low", "medium", "high", "xhigh", "max", "ultra", "persistent"])),
+        found("gpt-9-nova", Some(&["low", "high"])),
+    ]);
     let _claude = inject(Source::Claude, vec![found("claude-opus-9-1", None)]);
+    let _agy = inject(Source::Agy, vec![
+        Found { display: Some("Gemini 6 Nova (Low)".into()), ..found("gemini-6-nova-low", None) },
+        Found { display: Some("Gemini 6 Nova (Persistent)".into()), ..found("gemini-6-nova-persistent", None) },
+    ]);
     let gentle = choices("gentle-shell");
     let xenon = gentle.iter().find(|(m, _)| *m == "antigravity/gemini-5-xenon").expect("new Gentle Shell model");
-    assert!(xenon.1.is_empty(), "no declared thinking levels for this new model");
+    assert_eq!(xenon.1, ["off", "minimal", "low", "medium", "high", "xhigh", "max"], "a new thinking model takes Pi's levels without a seed edit");
     let orchestrator = gentle.iter().find(|(m, _)| *m == "antigravity/gemini-pro-orchestrator").unwrap();
-    // `off` is not a level the launch passes (`protocol::validate_effort`), so a model without thinking offers none.
-    assert!(orchestrator.1.is_empty(), "{orchestrator:?}");
+    // A model the source says has no thinking offers `off`, now a launchable safe effort like any other.
+    assert_eq!(orchestrator.1, ["off"], "{orchestrator:?}");
     assert!(gentle.iter().all(|(m, _)| *m != "deepseek/deepseek-flash"), "a model the source no longer lists is not offered");
     assert!(choices("opencode").is_empty(), "OpenCode keeps taking any safe name: no validModels");
     assert!(choices("codex").iter().any(|(m, e)| *m == "gpt-9-nova" && e == &["low", "high"]));
+    assert!(choices("codex").iter().any(|(m, e)| *m == "gpt-6.3-astra" && e.contains(&"persistent")));
     assert!(choices("claude").iter().any(|(m, _)| *m == "claude-opus-9-1"));
+    // AGY's display levels are derived from the ids, and the launch offers no separate effort for it.
+    assert!(choices("agy").iter().all(|(_, efforts)| efforts.is_empty()));
+    assert_eq!(crate::assistant::models::efforts_for("agy", "gemini-6-nova-low"), ["low", "persistent"]);
 }
 
 /// A discovered model with no display or stated efforts.

@@ -28,10 +28,11 @@ impl Drop for Scratch {
 // ---- parsers -------------------------------------------------------------------------------
 
 #[test]
-fn codex_lists_visible_models_with_their_efforts() {
+fn codex_lists_visible_models_with_their_declared_efforts_including_new_levels() {
     let text = json!({"models": [
-        {"slug": "gpt-5.6", "display_name": "GPT-5.6", "visibility": "list", "default_reasoning_level": "medium",
-         "supported_reasoning_levels": [{"effort": "low"}, {"effort": "medium"}, {"effort": "high"}, {"effort": "extreme"}]},
+        {"slug": "gpt-6.3-astra", "display_name": "GPT-6.3-Astra", "visibility": "list", "default_reasoning_level": "medium",
+         "supported_reasoning_levels": [{"effort": "low"}, {"effort": "medium"}, {"effort": "high"}, {"effort": "xhigh"},
+                                        {"effort": "max"}, {"effort": "ultra"}, {"effort": "persistent"}, {"effort": "extreme"}]},
         {"slug": "gpt-5.6-sol", "display_name": "Sol", "visibility": "hide"},
         {"slug": "-rm", "visibility": "list"},
         {"slug": "a b", "visibility": "list"},
@@ -40,9 +41,9 @@ fn codex_lists_visible_models_with_their_efforts() {
         {"slug": "gpt-plain"}
     ]}).to_string();
     let list = parse_codex(&text).unwrap();
-    assert_eq!(ids(&list), ["gpt-5.6", "gpt-6", "gpt-plain"]);
-    assert_eq!(list[0].display.as_deref(), Some("GPT-5.6"));
-    assert_eq!(list[0].efforts.as_deref(), Some(&["low".to_owned(), "medium".into(), "high".into()][..]));
+    assert_eq!(ids(&list), ["gpt-6.3-astra", "gpt-6", "gpt-plain"]);
+    assert_eq!(list[0].display.as_deref(), Some("GPT-6.3-Astra"));
+    assert_eq!(list[0].efforts.as_deref(), Some(&["low".to_owned(), "medium".into(), "high".into(), "xhigh".into(), "max".into(), "ultra".into(), "persistent".into(), "extreme".into()][..]));
     assert_eq!(list[0].default_effort.as_deref(), Some("medium"));
     assert_eq!(list[1].efforts.as_deref(), Some(&["low".to_owned(), "high".into()][..]));
     assert_eq!(list[1].default_effort, None);
@@ -50,10 +51,25 @@ fn codex_lists_visible_models_with_their_efforts() {
 }
 
 #[test]
-fn claude_lists_the_selector_models_in_order() {
+fn claude_lists_the_selector_models_in_order_and_reads_their_declared_efforts() {
     let text = r#"{"version":2,"catalog":{"surface":"cc","config":{"id":"cc","models":[
-        {"id":"claude-opus-5-5","section":"main"},{"id":"claude-sonnet-5-5","section":"main"},{"id":"bad id"},{"id":"claude-haiku-5-5"}]}}}"#;
-    assert_eq!(ids(&parse_claude(text).unwrap()), ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"]);
+        {"id":"claude-opus-5-5","section":"main",
+         "thinking":{"type":"effort","effort_options":[{"id":"low"},{"id":"medium"},{"id":"high"},{"id":"persistent"}]},
+         "runtime":{"effort_levels":["low","medium","high","persistent"],"default_effort":"medium"}},
+        {"id":"claude-sonnet-5-5","section":"main"},
+        {"id":"bad id"},
+        {"id":"claude-haiku-4-5","thinking":{"type":"none"}},
+        {"id":"claude-opus-6","thinking":{"type":"effort","effort_options":[{"id":"low"},{"id":"extreme"}]}}
+    ]}}}"#;
+    let list = parse_claude(text).unwrap();
+    assert_eq!(ids(&list), ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-4-5", "claude-opus-6"]);
+    assert_eq!(list[0].efforts.as_deref(), Some(&["low".to_owned(), "medium".into(), "high".into(), "persistent".into()][..]));
+    assert_eq!(list[0].default_effort.as_deref(), Some("medium"));
+    assert_eq!(list[1].efforts, None, "a model whose catalog states no levels keeps them unknown");
+    assert_eq!(list[2].efforts, Some(vec![]), "thinking.type none states it takes no effort");
+    assert_eq!(list[2].default_effort, None);
+    assert_eq!(list[3].efforts.as_deref(), Some(&["low".to_owned(), "extreme".into()][..]));
+    assert_eq!(list[3].default_effort, None);
 }
 
 #[test]
@@ -443,15 +459,17 @@ fn a_tampered_saved_copy_keeps_only_launchable_efforts_and_safe_ids() {
     let dir = Scratch::new();
     std::fs::create_dir_all(&dir.0).unwrap();
     std::fs::write(dir.0.join(filename(Source::Codex)), json!({"saved_at": 0, "models": [
-        {"id": "gpt-x", "display": "x".repeat(500), "efforts": ["low", "high\" x", "high", "low"], "default_effort": "evil"},
+        {"id": "gpt-x", "display": "x".repeat(500), "efforts": ["low", "persistent", "high\" x", "low", "../x"], "default_effort": "persistent"},
+        {"id": "gpt-y", "display": null, "efforts": ["low"], "default_effort": "evil"},
         {"id": "-bad", "display": null, "efforts": null, "default_effort": null}
     ]}).to_string()).unwrap();
     let cat = Catalogs::simulated(scripted(Arc::new(Mutex::new(vec![None])), Arc::new(AtomicUsize::new(0)), Duration::ZERO), Some(dir.0.clone()));
     let list = cat.current(Source::Codex, Instant::now()).unwrap();
-    assert_eq!(ids(&list), ["gpt-x"]);
-    assert_eq!(list[0].efforts.as_deref(), Some(&["low".to_owned(), "high".to_owned()][..]));
-    assert_eq!(list[0].default_effort, None);
+    assert_eq!(ids(&list), ["gpt-x", "gpt-y"]);
+    assert_eq!(list[0].efforts.as_deref(), Some(&["low".to_owned(), "persistent".into()][..]));
+    assert_eq!(list[0].default_effort.as_deref(), Some("persistent"));
     assert_eq!(list[0].display, None, "an oversized display is dropped as when it is first read");
+    assert_eq!(list[1].default_effort, None, "a default outside the levels is dropped");
 }
 
 #[test]
