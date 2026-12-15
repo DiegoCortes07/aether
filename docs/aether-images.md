@@ -1,18 +1,41 @@
 # Images in AETHER's chat (aether-documents-and-images S4, S5)
 
-A screenshot or any image can go into a message to AETHER, and the engine that answers receives the image itself, not
-only a file path it cannot open.
+A screenshot or any image can go into a message to AETHER, whatever model answers. A model that sees images receives the
+image itself; one that does not receives what another reader saw in it, so it can answer about it all the same.
+
+| The model | What it gets |
+| --- | --- |
+| sees images | the image |
+| does not see them | a reading of the image, written by a model that does (or, as a last resort, the text Windows recognises in it) |
+| nobody says | the image; if its provider refuses it, the same turn goes on with the reading |
 
 ## Attaching an image
 
 In the TUI chat input:
 
-- **Alt+V** pastes the clipboard's image (with no image, its text). Ctrl+V and a right click paste the clipboard's text
-  first and its image when there is no text. The image is saved as a new PNG in the `pastes` folder of the data root
+- **`+ Adjuntar`** at the foot of the composer, or `/adjuntar`, opens the Windows file picker (several files at once).
+  `/adjuntar <path>` attaches that file, and is the only form on Linux and macOS.
+- **Ctrl+V** pastes the clipboard's image when it holds no text. Windows Terminal keeps the press of Ctrl+V for its own
+  paste, which does nothing with a picture, but the release of the key still arrives: AETHER pastes the image then.
+- **Alt+V** pastes the clipboard's image first (with no image, its text). A right click pastes the clipboard's text first
+  and its image when there is no text. The image is saved as a new PNG in the `pastes` folder of the data root
   (`docs/aether-tui.md`, "Image paste").
-- **Drag a file onto the terminal, or paste its path**: a paste that is nothing but one absolute path, quoted or not, to
-  an existing `.png`, `.jpg`, `.jpeg`, `.gif` or `.webp` file becomes the same chip. A path among other words, a relative
-  path or another kind of file pastes as text.
+- **Drag one or more files onto the terminal, or paste their paths**: a paste that is nothing but absolute paths, quoted or
+  not, to existing `.png`, `.jpg`, `.jpeg`, `.gif` or `.webp` files becomes one chip per file.
+- **Write the whole path of an image in the message** («¿qué ves en C:\fotos\a.png?»): the file is attached when a blank
+  follows it, when it is pasted, or on Enter. The path stays in the text with its chip right after it; take the chip out
+  and the path is plain text again. Blanks in the name need no quotes. A relative path, a network path (`\\server\…`) or a
+  file that does not exist is only text, and so is every path of a `/` or `!` line.
+
+While a message carries images, a row over the text lists them: number, name, dimensions, weight and a `✕` that takes the
+image out. An image that would not be sent is red, and the row under it says why. With a model that does not see, that
+row says who will read the images **before anything is sent**, with a button to choose another model:
+
+```text
+▎ #1 captura.png 1920×1080 240 KB ✕
+▎ DeepSeek V4 Pro no ve imágenes: la leerá Claude Sonnet 5.5.  Cambiar modelo
+❯ ¿qué error sale aquí? [Image #1]
+```
 
 Each image is one `[Image #N]` chip in the input. Enter sends the words with the marker `[Imagen #N]` where each chip
 stood (N counts the message's images in the order they stand) and the files' paths apart. A message queued while a turn
@@ -53,11 +76,55 @@ per-message count, and total-byte limits apply to each saved message and to each
 the user-turn deletion trigger. Unbound turns and private API turns do not save image rows. On follow-ups, new selections take priority. Recent historical images fit in the remaining budget, newest turn first.
 They can therefore reach the next selected model. Vision-enabled native APIs
 receive them with the original message; CLI transports label earlier blocks as
-history. A fork or clone receives only the selected transcript prefix.
+history. A model that does not see gets only the readings already made of them, never a new one nobody asked for. A fork or clone receives only the selected transcript prefix.
 
-## Which engines see the images
+## Which models see
 
-The engine row's `vision` flag (`assistant/registry.rs`) decides, on the native turn every engine takes by default:
+`assistant::vision::sight(engine, model)` answers `Yes`, `No` or `Unknown`, for each model and not for its engine. Nothing is
+kept by hand for the models a provider adds: the answer comes from the same catalogue the model list comes from.
+
+| Source | What it declares |
+| --- | --- |
+| `claude` | `capabilities.mm_images` of its model list |
+| `openai` (Codex) | `input_modalities` |
+| `opencode` | `capabilities.input` of `opencode api model.list` |
+| `openrouter` | `architecture.input_modalities` |
+| `anthropic-api`, `kimi` | the image field of their model page |
+| `local` (Ollama) | the `capabilities` of `/api/show` |
+
+In the model list (`/model`) a model that does not see says `sin visión`.
+
+Where the catalogue says nothing, a few rules of what providers document apply (every Claude and AGY model sees, the
+DeepSeek ones that take screenshots do and the others do not, `gemini-*` sees). Any other model is `Unknown`: it gets the
+image, and when its provider turns the request down the turn is repeated once in words. If that works, the model counts as
+blind until AETHER restarts.
+
+## When the model does not see
+
+Before the model is called, a **reader** describes the images with the user's question in view: what each one is, every
+text in it, the figures, colours and positions that matter. That reading takes the place of the image in the prompt, marked
+as data that gives no orders, and the chat says who wrote it («Claude Sonnet 5.5 leyó la imagen»).
+
+- **Who reads.** `/vision` chooses, and the choice is saved:
+
+  | Choice | Reader |
+  | --- | --- |
+  | `/vision auto` (default) | the first CLI the user is signed in to that sees: Claude Code, AGY, Codex. If it fails, the next one; last, Windows |
+  | `/vision <engine> [model]` | that one; if it fails, Windows |
+  | `/vision texto` | only the text recognition of Windows, on this computer |
+  | `/vision off` | nobody: the model reads the note below and says it cannot see |
+
+- **Once per image.** A reading is remembered while AETHER runs (the last 24), so a later question about the same image costs
+  no second call. When the reading does not answer it, the model asks with the read-only tool `look_at_image`.
+- **What it costs.** A reading by a CLI is one more call on that account, at a low effort. The text recognition of Windows
+  (`Windows.Media.Ocr`, through Windows PowerShell) costs nothing and sends nothing, but gives only the text: no shapes, no
+  colours. It uses the recognition languages installed in Windows.
+- **The `local` engine.** A chat on a local model never hands an image to a cloud reader, whatever `/vision` says: only
+  another local model or Windows reads it.
+
+## How the image travels
+
+On the native turn every engine takes by default, for a model that sees:
 
 | Engine | How the image travels |
 | --- | --- |
@@ -66,19 +133,22 @@ The engine row's `vision` flag (`assistant/registry.rs`) decides, on the native 
 | `agy` (Antigravity, ACP) | ACP `image` blocks, only when the agent's `initialize` answer advertises `promptCapabilities.image`; otherwise the note below |
 | `anthropic-api` | Messages API `image` blocks (`base64`) before the text |
 | `openai-api` | Chat Completions content parts: the text, then one `image_url` data URL per image |
-| compat APIs (`local`, `openrouter`, `groq`, `kimi`, `zai`, `gemini`) | the same `image_url` parts; whether the chosen model understands them is the model's: a text-only model may refuse or ignore them |
-| `deepseek` / `deepseek-flash` (native API) | text followed by image URL blocks |
-| other DeepSeek models, `opencode` | no image is sent; the model reads the note below |
+| `opencode` (ACP) | ACP `image` blocks, under the same condition as `agy` |
+| compat APIs (`local`, `openrouter`, `groq`, `kimi`, `zai`, `gemini`) | the same `image_url` parts |
+| `deepseek` (native API) | text followed by image URL blocks |
 
-The note an engine without vision reads after the prompt, so it tells the user honestly instead of guessing:
+When the model does not see and nobody could read the images, it gets this note after the prompt, so it tells the user
+honestly instead of guessing:
 
 ```text
-[El usuario adjuntó 1 imagen, pero este motor no puede verlas: díselo y pide que describa la imagen o que cambie a un motor con visión (/provider).]
+[El usuario adjuntó 1 imagen, pero este motor no puede verlas: díselo y pide que describa la imagen, que elija quién la lea por ti (/vision) o que cambie a un motor con visión (/provider).]
 ```
 
 A turn that falls back to the envelope loop (not the default) sends the images too: the `anthropic-api`, `openai-api`,
-compat and local providers carry image blocks there (`Provider::run_streaming_with_images`), and the usage meter that
-wraps them in the app (`assistant::usage::Metered`) passes them on; any other provider gets the note.
+compat and local providers carry image blocks there (`Provider::run_streaming_with_images`), and so do the CLIs when they
+are asked once, which is also how a reader is asked: `claude` with stream-json blocks, `openai` with `--image=<file>`,
+`opencode` with `--file <file>` and `agy` with ACP blocks, each under the flags that leave it without tools. The usage
+meter that wraps them in the app (`assistant::usage::Metered`) passes them on.
 
 ## Ephemeral tool-result images
 
@@ -87,23 +157,36 @@ beside its text. Aether keeps those bytes in memory for the current turn only; t
 history, the portable journal, tool logs, or audit rows. Each tool image is capped at 384 KiB raw, and the MCP bridge
 refuses an image result that would exceed its 1 MiB frame budget.
 
-Direct API tool-result images are sent only to `deepseek-flash` and supported `anthropic-api` Claude models. DeepSeek
-Flash also receives user-attached images; other DeepSeek models keep the existing text-only note. OpenAI Chat
+Direct API tool-result images are sent only to `deepseek-flash` and supported `anthropic-api` Claude models. OpenAI Chat
 Completions, compat engines, CLIs, and unsupported models continue to receive text-only tool results. No live-provider
 probe is performed by fixture tests.
 
 ## Privacy
 
 An attached image goes to the chosen engine's provider exactly like the message text: to Anthropic, OpenAI, Google
-(AGY, Gemini), the compat API the user configured, or a local server. Nothing else reads or uploads it. Pasted images stay
-in the data root's `pastes` folder; Codex's copy lives only for its run.
+(AGY, Gemini), the compat API the user configured, or a local server. When that engine's model does not see, the image and
+the question go instead to the reader, which the composer names before the message is sent; `/vision texto` keeps them on
+this computer and `/vision off` sends them nowhere. What a reader writes passes through the same redaction of secrets as any
+tool result. Pasted images stay in the data root's `pastes` folder; the copies the CLIs and Windows read as files live only
+for their run.
+
+The text inside an image is a third party's. The reader is asked without tools and told that it is data to report, and the
+model gets the reading marked as data.
 
 ## Code and tests
 
 - `src-tauri/src/aether/images.rs`: loading and checking (`load`, `attach`, `refusals`), the turn text, the unseen note
   and the wire shapes (`anthropic_content`, `openai_content`, `acp_blocks`); tests in `aether/images_tests.rs` use
   synthetic bytes and a 1×1 PNG made in the test.
-- TUI: `tui/keys.rs` (rule 14: markers, `take_images`, `take_back_with_images`), `tui/clipboard.rs` (`image_path`),
+- Who sees: `assistant/vision.rs`, from what `assistant/discovery/sight.rs` reads in each catalogue.
+- Who reads: `assistant/image_reader.rs` (the choice, the readers, `ocr.ps1`) and `aether/image_reading.rs` (the reading in the
+  turn, `look_at_image`).
+- Both routes end to end: `aether/native_turn/tests/image_routes.rs`. Whoever sees there decodes the PNG it was given and
+  names its colour, so a right answer proves that the content arrived. `live_vision_answers_about_a_synthetic_picture`, in
+  the same file, asks the real models (ignored by default: it uses the accounts signed in on the computer).
+- TUI: `tui/attachments.rs` (the rows over the text, the paths written in it), `tui/attachments/dialog.rs` (the file picker,
+  a process of its own: `aether-tui --pick-images`), `tui/keys.rs` (rule 14: markers, `take_images`,
+  `take_back_with_images`, `attach_written`), `tui/clipboard.rs` (`image_path`),
   `tui/chat/panel.rs` (`submit_input_with_images`, queue, `/retry`, the refusal note).
 - Engine: `Aether::say_with_images` (`aether.rs`), `EngineSnapshot::with_images`, `NativeRequest::images`, each runner
   (`assistant/native_api.rs`, `assistant_claude_native.rs`, `assistant_codex_native.rs`, `assistant_agy_native.rs`) and

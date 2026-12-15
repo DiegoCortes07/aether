@@ -37,6 +37,7 @@ A command whose values can be listed opens a selector when you type it alone: th
 | `/key` | The engines a key can be saved for, each with its state as the provider picker says it («Disponible», «Sin clave.»…). Enter opens the hidden entry for that engine (below). Without a chat it says «Sin chat no hay dónde guardar la clave.» and lists nothing. |
 | `/roots` | lista · add … · remove › the roots |
 | `/cuotas` | quitar › the quotas on screen · agregar › the hidden ones |
+| `/vision` | auto (who would read now, in order) · each CLI signed in whose model sees · solo el texto (Windows) · nadie |
 | `/mcp` | estado · enable › servers that are off · disable › / restart › servers that are on |
 | `/budget` | consumo · set › global, project, mission, mission-tokens … (type the amount) · clear › the same scopes |
 | `/autonomy` | estado · stop · preset › strict, dev · set › the six flags › on / off |
@@ -107,6 +108,8 @@ Ask naturally, for example «¿Puedes averiguar qué cambió en Node.js?», with
 | `/tree [id]` | Lists related branches. Use `/resume <id>` to navigate to a saved branch through the ordinary resume path | No |
 | `/fork` / `/fork <message number>` | Bare, lists the current saved messages with one-based numbers. With a listed number, opens a new branch containing that ordered prefix; the source stays unchanged | No |
 | `/clone` | Opens a new conversation containing a copy of the current chat; the source stays unchanged | No |
+| `/adjuntar [ruta]` | Attaches images to the message being written, as `+ Adjuntar` does: bare, opens the Windows file picker (several files); with the whole path of an image, attaches that one. See [aether-images.md](aether-images.md) | No |
+| `/vision [auto\|texto\|off\|<motor> [modelo]]` | Who reads the images of a message when the model that answers does not see them (saved). `auto`: the CLIs you are signed in to, in order, and last the text recognition of Windows; `texto`: only Windows, on this computer; `off`: nobody; or one engine and, if you want, its model. A model known not to see is refused. A reading by a CLI uses that account's quota. See [aether-images.md](aether-images.md) | No |
 | `/rename <título>` | Gives the current conversation a title (one line, at most 80 characters); only its metadata changes | No |
 | `/undo` | Deletes the last exchange of the current conversation from storage and from the screen: your last message and everything AETHER said after it. If that turn has an AETHER edit checkpoint, restores those files from the checkpoint (audited as `aether_undo`) and names what was restored; if any file was modified externally since, refuses without changing files or conversation and lists the modified files | No (it says what went) |
 | `/compact` | Summarizes the current conversation into a new one and keeps the old one. Supported for all seven shared providers; refused for private compatible APIs | No |
