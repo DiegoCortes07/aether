@@ -111,6 +111,10 @@ pub fn run_observer(args: &[std::ffi::OsString]) -> i32 {
 /// to run the normal entry. Must run before any terminal-UI or watcher work.
 pub fn dispatch_helper(args: &[std::ffi::OsString]) -> Option<i32> {
     let first = args.get(1)?;
+    #[cfg(windows)]
+    if first == "--computer-worker" {
+        return Some(if args.len() == 2 { aether::computer::entry() } else { 2 });
+    }
     // The terminal host is the same executable; it must never reach the terminal UI or watchers.
     if first == terminal::HOST_FLAG {
         return Some(terminal::host::main());
