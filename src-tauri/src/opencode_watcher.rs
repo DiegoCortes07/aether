@@ -14,13 +14,29 @@ use std::{
 };
 
 const TRACK_CAP: usize = 128;
-const RESPONSE_CAP: usize = 2 * 1024 * 1024;
+const RESPONSE_CAP: usize = 8 * 1024 * 1024;
+const POLL_TIMEOUT: Duration = Duration::from_secs(5);
+const TICK_DEADLINE: Duration = Duration::from_secs(15);
+const MESSAGE_FALLBACK_LIMIT: usize = 32;
 struct Followed {
     parser: Session,
     baseline: bool,
+    polled_once: bool,
     parent: Option<String>,
     /// The folder the session works in (its `directory`), so every event says which project it belongs to.
     project: Option<String>,
+    /// Subagent role name (`v["agent"]`), attached as `actor` on child sessions only.
+    actor: Option<String>,
+    /// Model and variant preset from the session listing, attached to `SessionStart`.
+    model: Option<String>,
+    effort: Option<String>,
+    /// Explicit `time.updated` from `/api/session` when reported, and the value last polled.
+    updated: Option<u64>,
+    last_polled_updated: Option<u64>,
+    /// Recency timestamp for eviction when `sessions` is at `TRACK_CAP`.
+    recency: u64,
+    /// True when the session listing reports an active turn (`time.busy` without a newer `time.idle`).
+    busy: bool,
     /// Deferred `SessionStart` timestamp until the first context check confirms this is not Radar's own inference.
     pending_start: Option<u64>,
 }
@@ -30,9 +46,31 @@ fn clean_directory(v: &Value) -> Option<String> {
     let s = v.as_str()?;
     (!s.trim().is_empty() && s.chars().count() <= 1024 && !s.chars().any(|c| c.is_control())).then(|| s.to_string())
 }
+fn clean_label(v: &Value) -> Option<String> {
+    let s = v.as_str()?.trim();
+    (!s.is_empty() && s.chars().count() <= 60 && !s.chars().any(|c| c.is_control())).then(|| s.to_string())
+}
+fn session_model(v: &Value) -> (Option<String>, Option<String>) {
+    let model = v["model"]["id"].as_str().filter(|s| !s.trim().is_empty() && !s.chars().any(|c| c.is_control())).map(|m| {
+        let p = v["model"]["providerID"].as_str().filter(|s| !s.trim().is_empty() && !s.chars().any(|c| c.is_control())).unwrap_or("unknown");
+        let full = format!("{p}/{m}");
+        if full.chars().count() <= 160 { full } else { format!("{}…", full.chars().take(159).collect::<String>()) }
+    });
+    let effort = v["model"]["variant"].as_str().filter(|s| !s.trim().is_empty() && !s.chars().any(|c| c.is_control())).map(|s| {
+        let full = format!("variant {s}");
+        if full.chars().count() <= 60 { full } else { format!("{}…", full.chars().take(59).collect::<String>()) }
+    });
+    (model, effort)
+}
+fn is_session_busy(v: &Value) -> bool {
+    let busy = v["time"]["busy"].as_u64();
+    let idle = v["time"]["idle"].as_u64();
+    busy.is_some_and(|b| idle.is_none_or(|i| b > i))
+}
 #[derive(Default)]
 struct State {
     sessions: HashMap<String, Followed>,
+    ever_connected: bool,
     connected: bool,
     offset: usize,
     cursor: Option<String>,
@@ -59,7 +97,7 @@ impl OpenCodeWatcher {
     pub fn poll_with(&self, fetch: &mut dyn FnMut(&str) -> Result<Value, Failure>) {
         if self.stop.load(Ordering::SeqCst) { return; }
         let mut state = self.state.lock().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + TICK_DEADLINE;
         let route = state.cursor.as_ref().map(|c| format!("/api/session?cursor={c}")).unwrap_or_else(|| "/api/session".into());
         let list = fetch(&route);
         let Some(data) = list.as_ref().ok().and_then(|v| v["data"].as_array()) else {
@@ -68,9 +106,12 @@ impl OpenCodeWatcher {
             for s in state.sessions.values_mut() { s.baseline = true; }
             return;
         };
-        let reconnect = !state.connected;
+        let reconnect = state.ever_connected && !state.connected;
+        state.ever_connected = true;
         state.connected = true;
+        let now = now_ms();
         let mut ids = Vec::new();
+        let mut page_crossed_old = false;
         for v in data.iter().take(TRACK_CAP) {
             if self.stop.load(Ordering::SeqCst) { return; }
             let Some(id) = v["id"].as_str().filter(|s| valid_id(s)) else { continue; };
@@ -80,25 +121,67 @@ impl OpenCodeWatcher {
             if project.as_deref().is_some_and(crate::assistant::is_assistant_workspace) {
                 continue;
             }
-            if !state.sessions.contains_key(id) && state.sessions.len() < TRACK_CAP {
-                let created = v["time"]["created"].as_u64();
-                let baseline = reconnect || !created.is_some_and(|t| t >= self.started);
-                state.sessions.insert(id.into(), Followed {
-                    parser: Session::default(),
-                    baseline,
-                    parent: parent.clone(),
-                    project: project.clone(),
-                    pending_start: (!baseline).then(|| created.unwrap_or(self.started)),
-                });
+            let created = v["time"]["created"].as_u64();
+            let updated = v["time"]["updated"].as_u64();
+            let busy_ts = v["time"]["busy"].as_u64();
+            let busy = is_session_busy(v);
+            let recency = updated.or(busy_ts).or(created).unwrap_or(0);
+            let is_recent = updated.or(busy_ts).or(created)
+                .is_some_and(|t| now.saturating_sub(t) <= crate::assistant::LIVE_WINDOW_MS);
+            if !busy && updated.is_some_and(|t| now.saturating_sub(t) > crate::assistant::LIVE_WINDOW_MS) {
+                page_crossed_old = true;
+            }
+            let actor = parent.as_ref().and_then(|_| clean_label(&v["agent"]));
+            let (model, effort) = session_model(v);
+            if !state.sessions.contains_key(id) {
+                if state.sessions.len() >= TRACK_CAP {
+                    // Evict the oldest inactive session when a newer or active session arrives so old history never locks out new work.
+                    let victim = state.sessions.iter()
+                        .min_by_key(|(k, s)| (s.busy, s.recency, k.as_str()))
+                        .filter(|(_, s)| (busy, recency) > (s.busy, s.recency))
+                        .map(|(k, _)| k.clone());
+                    if let Some(evict) = victim {
+                        state.sessions.remove(&evict);
+                        state.inventory.retain(|x| x != &evict);
+                        state.scan_ids.retain(|x| x != &evict);
+                    }
+                }
+                if state.sessions.len() < TRACK_CAP {
+                    let observe = !reconnect && (created.is_some_and(|t| t >= self.started) || busy || is_recent);
+                    let baseline = !observe;
+                    state.sessions.insert(id.into(), Followed {
+                        parser: Session::default(),
+                        baseline,
+                        polled_once: false,
+                        parent: parent.clone(),
+                        project: project.clone(),
+                        actor: actor.clone(),
+                        model: model.clone(),
+                        effort: effort.clone(),
+                        updated,
+                        last_polled_updated: None,
+                        recency,
+                        busy,
+                        pending_start: observe.then(|| created.unwrap_or(self.started)),
+                    });
+                }
             }
             if let Some(s) = state.sessions.get_mut(id) {
                 s.parent = parent;
                 if project.is_some() { s.project = project; }
+                if actor.is_some() { s.actor = actor; }
+                if model.is_some() { s.model = model; }
+                if effort.is_some() { s.effort = effort; }
+                s.updated = updated;
+                s.recency = s.recency.max(recency);
+                s.busy = busy;
             }
             if state.sessions.contains_key(id) && !ids.iter().any(|i| i == id) { ids.push(id.to_owned()); }
         }
         for id in &ids { if !state.scan_ids.contains(id) { state.scan_ids.push(id.clone()); } }
-        let next = list.as_ref().ok().and_then(|v| v["cursor"]["next"].as_str()).filter(|c| valid_cursor(c)).map(str::to_owned);
+        let next = (!page_crossed_old)
+            .then(|| list.as_ref().ok().and_then(|v| v["cursor"]["next"].as_str()).filter(|c| valid_cursor(c)).map(str::to_owned))
+            .flatten();
         if let Some(next) = next.filter(|c| state.cursors.len() < TRACK_CAP && state.cursors.insert(c.clone())) {
             state.cursor = Some(next);
             for id in &state.inventory { if !ids.contains(id) { ids.push(id.clone()); } }
@@ -108,24 +191,55 @@ impl OpenCodeWatcher {
             state.inventory = std::mem::take(&mut state.scan_ids);
             ids = state.inventory.clone();
         }
-        // Rotate the starting point so large/slow contexts cannot starve later sessions.
-        if !ids.is_empty() {
-            let offset = state.offset % ids.len();
-            ids.rotate_left(offset);
+        // Prioritize active or newly-updated sessions first, then rotate remaining pollable sessions so slow contexts cannot starve them.
+        // Unchanged idle sessions with an explicit `time.updated` are skipped until OpenCode updates them.
+        let mut priority = Vec::new();
+        let mut rotated = Vec::new();
+        for id in ids {
+            let Some(s) = state.sessions.get(&id) else { continue; };
+            let changed = s.updated.is_some() && (!s.polled_once || s.last_polled_updated != s.updated);
+            if s.busy || changed {
+                priority.push((!s.busy, std::cmp::Reverse(s.recency), id));
+            } else if !s.polled_once || s.baseline || s.updated.is_none() {
+                rotated.push(id);
+            }
         }
-        for id in ids.iter().take(8) {
+        priority.sort_by_key(|(not_busy, rev_recency, _)| (*not_busy, *rev_recency));
+        if !rotated.is_empty() {
+            let offset = state.offset % rotated.len();
+            rotated.rotate_left(offset);
+        }
+        let batch: Vec<(String, bool)> = priority.into_iter().map(|(_, _, id)| (id, false))
+            .chain(rotated.into_iter().map(|id| (id, true)))
+            .take(8)
+            .collect();
+        for (id, from_rotated) in batch {
             if self.stop.load(Ordering::SeqCst) || Instant::now() >= deadline { break; }
-            state.offset = state.offset.wrapping_add(1);
-            let s = state.sessions.get_mut(id).unwrap();
-            let context = fetch(&format!("/api/session/{id}/context"));
-            let Some(data) = context.as_ref().ok().and_then(|v| v["data"].as_array()) else {
+            if from_rotated { state.offset = state.offset.wrapping_add(1); }
+            let Some(s) = state.sessions.get_mut(&id) else { continue; };
+            let mut context = fetch(&format!("/api/session/{id}/context"));
+            let mut reversed = false;
+            if matches!(context, Err(Failure::Oversize)) {
+                context = fetch(&format!("/api/session/{id}/message?limit={MESSAGE_FALLBACK_LIMIT}&order=desc"));
+                reversed = true;
+            }
+            let Some(raw_data) = context.as_ref().ok().and_then(|v| v["data"].as_array()) else {
                 s.baseline = true;
                 continue;
             };
+            let ordered: Vec<Value>;
+            let data: &[Value] = if reversed {
+                ordered = raw_data.iter().rev().cloned().collect();
+                &ordered
+            } else {
+                raw_data.as_slice()
+            };
             let events = s.parser.apply(
-                id, data, s.baseline, self.capture.load(Ordering::SeqCst), now_ms(),
+                &id, data, s.baseline, self.capture.load(Ordering::SeqCst), now_ms(),
             );
             s.baseline = false;
+            s.polled_once = true;
+            s.last_polled_updated = s.updated;
             if s.parser.is_own_inference() {
                 s.pending_start = None;
                 continue;
@@ -138,12 +252,16 @@ impl OpenCodeWatcher {
                 event.source = Some("OpenCode CLI".into());
                 event.parent_session_id = s.parent.clone();
                 event.project = s.project.clone();
+                if s.parent.is_some() { event.actor = s.actor.clone(); }
+                event.model = s.model.clone();
+                event.effort = s.effort.clone();
                 if !self.stop.load(Ordering::SeqCst) { (self.sink)(event); }
             }
             for mut e in events {
                 if self.stop.load(Ordering::SeqCst) { return; }
                 if !self.capture.load(Ordering::SeqCst) { e.text = None; }
                 e.parent_session_id = s.parent.clone();
+                if s.parent.is_some() && e.actor.is_none() { e.actor = s.actor.clone(); }
                 if e.project.is_none() { e.project = s.project.clone(); }
                 (self.sink)(e);
             }
@@ -152,7 +270,7 @@ impl OpenCodeWatcher {
     pub fn poll(&self) {
         self.poll_with(&mut |path| {
             let bytes = opencode_process::run(
-                api_command(path)?, &self.stop, Duration::from_secs(1), RESPONSE_CAP,
+                api_command(path)?, &self.stop, POLL_TIMEOUT, RESPONSE_CAP,
             )?;
             serde_json::from_slice(&bytes).map_err(|_| Failure::Io)
         });
@@ -176,14 +294,25 @@ fn valid_cursor(s: &str) -> bool {
 }
 // Only fixed GET routes and strictly validated URL-safe cursor tokens reach the shim.
 fn api_command(path: &str) -> Result<Command, Failure> {
-    let valid = path == "/api/session" || path.strip_prefix("/api/session?cursor=").is_some_and(valid_cursor) || path.strip_prefix("/api/session/")
-        .and_then(|s| s.strip_suffix("/context")).is_some_and(valid_id);
+    let fallback_suffix = format!("/message?limit={MESSAGE_FALLBACK_LIMIT}&order=desc");
+    let message_fallback = path.strip_prefix("/api/session/")
+        .and_then(|s| s.strip_suffix(&fallback_suffix))
+        .is_some_and(valid_id);
+    let valid = path == "/api/session"
+        || path.strip_prefix("/api/session?cursor=").is_some_and(valid_cursor)
+        || path.strip_prefix("/api/session/").and_then(|s| s.strip_suffix("/context")).is_some_and(valid_id)
+        || message_fallback;
     if !valid { return Err(Failure::Io); }
     #[cfg(windows)] {
         use std::os::windows::process::CommandExt;
         let mut c = Command::new("cmd.exe");
-        // npm installs a .cmd shim. raw_arg preserves cmd's required /s /c quoting.
-        c.args(["/d", "/s", "/c"]).raw_arg(format!("\"opencode.cmd api GET {path}\""));
+        // npm installs a .cmd shim. raw_arg preserves cmd's required /s /c quoting;
+        // routes containing '&' quote the URI so cmd.exe never splits on '&'.
+        if message_fallback {
+            c.args(["/d", "/s", "/c"]).raw_arg(format!("\"opencode.cmd api GET \"{path}\"\""));
+        } else {
+            c.args(["/d", "/s", "/c"]).raw_arg(format!("\"opencode.cmd api GET {path}\""));
+        }
         Ok(c)
     }
     #[cfg(not(windows))] {
@@ -601,5 +730,174 @@ mod project_tests {
         assert!(!got.iter().any(|e| e.session_id == "opencode:ses_ws" || e.session_id == "opencode:ses_mark"), "{got:?}");
         assert!(got.iter().any(|e| e.session_id == "opencode:ses_real" && e.kind == Kind::SessionStart));
         assert!(got.iter().any(|e| e.session_id == "opencode:ses_real" && e.kind == Kind::Prompt));
+    }
+
+    #[test]
+    fn active_and_recent_sessions_with_subagents_and_messages_are_observed_on_first_poll() {
+        let (w, events) = watcher();
+        let now = now_ms();
+        let created = now.saturating_sub(5 * 60_000);
+        let updated = now.saturating_sub(2_000);
+        let stale = now.saturating_sub(crate::assistant::LIVE_WINDOW_MS + 60_000);
+        w.poll_with(&mut |path| {
+            if path == "/api/session" {
+                Ok(json!({"data":[
+                    {
+                        "id": "ses_root",
+                        "agent": "build",
+                        "model": {"id": "deepseek-v4.1-flash", "providerID": "opencode-go", "variant": "max"},
+                        "time": {"created": created, "updated": updated, "busy": created + 1000},
+                        "location": {"directory": "C:/work/proj"}
+                    },
+                    {
+                        "id": "ses_sub",
+                        "parentID": "ses_root",
+                        "agent": "general",
+                        "model": {"id": "deepseek-v4.1-flash", "providerID": "opencode-go", "variant": "high"},
+                        "time": {"created": created + 2000, "updated": updated, "busy": created + 2500},
+                        "location": {"directory": "C:/work/proj"}
+                    },
+                    {
+                        "id": "ses_stale",
+                        "agent": "build",
+                        "time": {"created": stale - 10_000, "updated": stale, "busy": stale - 5000, "idle": stale},
+                        "location": {"directory": "C:/work/old"}
+                    }
+                ], "cursor": {"next": "old_page_2"}}))
+            } else if path == "/api/session/ses_root/context" {
+                Ok(json!({"data":[
+                    {"id": "m1", "type": "user", "time": {"created": created + 100}, "text": "Arregla el scroll"},
+                    {"id": "m2", "type": "assistant", "time": {"created": created + 500, "streamed": updated},
+                     "model": {"id": "deepseek-v4.1-flash", "providerID": "opencode-go", "variant": "max"},
+                     "content": [
+                        {"type": "text", "text": "Corriendo verificación rápida"},
+                        {"type": "tool", "id": "call_1", "name": "shell", "state": {"status": "running", "input": {"command": "node scripts/verify.mjs quick"}}}
+                     ]}
+                ]}))
+            } else if path == "/api/session/ses_sub/context" {
+                Ok(json!({"data":[
+                    {"id": "c1", "type": "user", "time": {"created": created + 2100}, "text": "Revisa mouse.rs"},
+                    {"id": "c2", "type": "assistant", "time": {"created": created + 3000, "completed": updated},
+                     "model": {"id": "deepseek-v4.1-flash", "providerID": "opencode-go", "variant": "high"},
+                     "content": [{"type": "text", "text": "Encontré el fallo en mouse.rs"}]}
+                ]}))
+            } else {
+                Ok(json!({"data":[{"id": "old1", "type": "user", "time": {"created": stale - 9000}, "text": "old"}]}))
+            }
+        });
+        let got = events.lock().unwrap().clone();
+        // Stale session is baselined and produces no events.
+        assert!(!got.iter().any(|e| e.session_id == "opencode:ses_stale"));
+        // Root session is running-tool with model, variant, streamed last message, and no actor.
+        let rows = crate::assistant::session_rows_with_actors(&got);
+        let root = rows.iter().find(|r| r.id == "opencode:ses_root").expect("root row visible on first poll");
+        assert_eq!(root.state, "running-tool");
+        assert_eq!(root.model.as_deref(), Some("opencode-go/deepseek-v4.1-flash"));
+        assert_eq!(root.effort.as_deref(), Some("variant max"));
+        assert_eq!(root.project.as_deref().map(str::to_ascii_lowercase).as_deref(), Some("c:/work/proj"));
+        // Child session is linked under root with its agent label as actor and its own last message.
+        let sub = rows.iter().find(|r| r.id == "opencode:ses_sub").expect("subagent row visible on first poll");
+        assert_eq!(sub.parent.as_deref(), Some("opencode:ses_root"));
+        assert!(got.iter().any(|e| e.session_id == "opencode:ses_sub" && e.actor.as_deref() == Some("general")));
+        assert!(got.iter().any(|e| e.session_id == "opencode:ses_root" && e.kind == Kind::Message && e.text.as_deref() == Some("Corriendo verificación rápida")));
+        assert!(got.iter().any(|e| e.session_id == "opencode:ses_sub" && e.kind == Kind::Message && e.text.as_deref() == Some("Encontré el fallo en mouse.rs")));
+        // End-to-end check into agent_tree: orchestrator working with running shell command and child subagent.
+        let tree = crate::aether::agents::fixture_tree(&got, now);
+        let orch = tree["orchestrators"].as_array().unwrap().iter()
+            .find(|o| o["sessionId"] == "opencode:ses_root").expect("orchestrator in agent_tree");
+        assert_eq!(orch["state"], "working");
+        assert_eq!(orch["now"], "ejecutando shell node scripts/verify.mjs quick");
+        let subs = orch["subagents"].as_array().unwrap();
+        assert_eq!(subs.len(), 1);
+        assert_eq!(subs[0]["id"], "opencode:ses_sub");
+        assert_eq!(subs[0]["label"], "general");
+        assert_eq!(subs[0]["state"], "working");
+        // Crossing into stale sessions resets cursor so the next tick returns to page 1 instead of crawling old pages.
+        assert!(w.state.lock().unwrap().cursor.is_none());
+    }
+
+    #[test]
+    fn active_session_evicts_oldest_inactive_past_track_cap_and_skips_unchanged_idle_polls() {
+        let (w, events) = watcher();
+        let now = now_ms();
+        let old_ts = now.saturating_sub(crate::assistant::LIVE_WINDOW_MS + 120_000);
+        // Fill TRACK_CAP with 128 old idle sessions.
+        let old_list = json!({"data": (0..128).map(|i| json!({
+            "id": format!("old_{i}"),
+            "time": {"created": old_ts + i as u64, "updated": old_ts + i as u64, "idle": old_ts + i as u64}
+        })).collect::<Vec<_>>()});
+        w.poll_with(&mut |p| Ok(if p == "/api/session" { old_list.clone() } else { json!({"data":[]}) }));
+        assert_eq!(w.state.lock().unwrap().sessions.len(), 128);
+
+        // Now a new active session arrives at the top of page 1: it must evict the oldest idle session and be polled first.
+        let mut polled = Vec::new();
+        let active_list = json!({"data": [
+            {"id": "ses_live", "time": {"created": now, "updated": now, "busy": now}, "location": {"directory": "C:/work/live"}},
+            {"id": "old_0", "time": {"created": old_ts, "updated": old_ts, "idle": old_ts}},
+            {"id": "old_1", "time": {"created": old_ts + 1, "updated": old_ts + 1, "idle": old_ts + 1}}
+        ]});
+        w.poll_with(&mut |p| {
+            if p == "/api/session" { Ok(active_list.clone()) }
+            else {
+                polled.push(p.to_owned());
+                Ok(json!({"data":[{"id": "u1", "type": "user", "time": {"created": now}, "text": "trabaja"}]}))
+            }
+        });
+        assert_eq!(w.state.lock().unwrap().sessions.len(), 128);
+        assert!(w.state.lock().unwrap().sessions.contains_key("ses_live"));
+        assert_eq!(polled.first().map(String::as_str), Some("/api/session/ses_live/context"));
+        assert!(events.lock().unwrap().iter().any(|e| e.session_id == "opencode:ses_live" && e.kind == Kind::Prompt));
+
+        // Once ses_live becomes idle and its updated timestamp does not change, subsequent ticks skip its context poll.
+        let idle_list = json!({"data": [
+            {"id": "ses_live", "time": {"created": now, "updated": now + 10, "busy": now, "idle": now + 10}}
+        ]});
+        w.poll_with(&mut |p| Ok(if p == "/api/session" { idle_list.clone() } else { json!({"data":[{"id": "i1", "type": "idle", "time": {"created": now + 10}}]}) }));
+        let mut repolled = Vec::new();
+        w.poll_with(&mut |p| {
+            if p == "/api/session" { Ok(idle_list.clone()) }
+            else { repolled.push(p.to_owned()); Ok(json!({"data":[]})) }
+        });
+        assert!(!repolled.contains(&"/api/session/ses_live/context".to_owned()), "unchanged idle session should not be repolled: {repolled:?}");
+    }
+
+    #[test]
+    fn oversize_context_falls_back_to_recent_messages_in_chronological_order_and_validates_route() {
+        let (w, events) = watcher();
+        let now = now_ms();
+        let mut paths = Vec::new();
+        w.poll_with(&mut |p| {
+            paths.push(p.to_owned());
+            if p == "/api/session" {
+                Ok(json!({"data":[{"id": "ses_big", "time": {"created": now, "updated": now, "busy": now}, "location": {"directory": "C:/work/big"}}]}))
+            } else if p == "/api/session/ses_big/context" {
+                Err(Failure::Oversize)
+            } else if p == "/api/session/ses_big/message?limit=32&order=desc" {
+                // Descending order from OpenCode: newest first.
+                Ok(json!({"data":[
+                    {"id": "m2", "type": "assistant", "time": {"created": now + 2, "completed": now + 3},
+                     "content": [{"type": "text", "text": "último mensaje"}]},
+                    {"id": "m1", "type": "user", "time": {"created": now + 1}, "text": "primer prompt"}
+                ]}))
+            } else {
+                unreachable!("unexpected path {p}")
+            }
+        });
+        assert!(paths.contains(&"/api/session/ses_big/message?limit=32&order=desc".to_owned()));
+        let got = events.lock().unwrap();
+        let kinds: Vec<Kind> = got.iter().map(|e| e.kind).collect();
+        assert_eq!(kinds, vec![Kind::SessionStart, Kind::Prompt, Kind::ModelCall, Kind::Message]);
+        assert_eq!(got[3].text.as_deref(), Some("último mensaje"));
+        // Route boundary: exact fallback route accepted, mutated query/id rejected.
+        assert!(api_command("/api/session/ses_big/message?limit=32&order=desc").is_ok());
+        assert!(api_command("/api/session/ses_big/message?limit=1&order=desc").is_err());
+        assert!(api_command("/api/session/bad&id/message?limit=32&order=desc").is_err());
+        assert!(api_command("/api/session/ses_big/message?limit=32&order=asc").is_err());
+        #[cfg(windows)]
+        {
+            let c = api_command("/api/session/ses_big/message?limit=32&order=desc").unwrap();
+            let args: Vec<_> = c.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+            assert_eq!(args, vec!["/d", "/s", "/c", "\"opencode.cmd api GET \"/api/session/ses_big/message?limit=32&order=desc\"\""]);
+        }
     }
 }
