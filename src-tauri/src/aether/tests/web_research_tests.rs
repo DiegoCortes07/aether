@@ -85,6 +85,68 @@ const SOURCE: &str = "NASA Eclipse Calendar — https://science.nasa.gov/eclipse
 const FAILURE: &str = "No pude consultar Tavily. Comprueba que TAVILY_API_KEY_FILE esté configurada o inténtalo de nuevo.";
 
 #[test]
+fn web_research_named_adapters_require_a_research_request() {
+    let r = rig(&[r#"{"say":"Chat normal."}"#], none());
+    assert_eq!(r.aether.say("Trabaja con Claude Code sobre volcanes").unwrap().reply, "Chat normal.");
+    assert!(r.aether.question_expires().is_none());
+}
+
+#[test]
+fn web_research_can_explicitly_choose_a_configured_api_search_without_switching_chat_engine() {
+    let r = rig(&[], none());
+    let adapter = || {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let provider = SearchOnly { calls: calls.clone(), result: Ok(EVIDENCE), model: "search" };
+        (Arc::new(provider), calls)
+    };
+    let (claude, cli_calls) = adapter();
+    let (openai, openai_calls) = adapter();
+    let (anthropic, anthropic_calls) = adapter();
+    r.aether.assistant.set_claude(claude);
+    r.aether.assistant.set_api(crate::assistant::api::Engine::OpenAi, openai);
+    r.aether.assistant.set_api(crate::assistant::api::Engine::Anthropic, anthropic);
+    r.aether.assistant.set_engine("agy", false, 1).unwrap();
+
+    for (request, calls) in [
+        ("Investiga con Claude Code sobre el calendario de eclipses", cli_calls),
+        ("Research with OpenAI API about el calendario de eclipses", openai_calls),
+        ("Investiga con Anthropic API sobre el calendario de eclipses", anthropic_calls),
+    ] {
+        let card = r.aether.say(request).unwrap().reply;
+        assert!(card.contains(&format!("«{QUERY}»")) && !card.contains("Tavily"), "{card}");
+        assert!(calls.lock().unwrap().is_empty());
+        let reply = r.aether.say("sí").unwrap().reply;
+        assert!(reply.contains(SOURCE), "{reply}");
+        assert_eq!(*calls.lock().unwrap(), [QUERY]);
+        assert_eq!(r.aether.assistant.engine_settings().engine, "agy");
+    }
+    assert!(r.prompts().is_empty());
+}
+
+#[test]
+fn web_research_explicit_api_choice_does_not_fall_back_when_provider_is_unavailable() {
+    let r = rig(&[], none());
+    r.aether.assistant.set_engine("agy", false, 1).unwrap();
+    let reply = r.aether.say("Investiga con OpenAI API sobre el calendario de eclipses").unwrap().reply;
+    assert!(reply.contains("OpenAI API") && reply.contains("no está configurada"), "{reply}");
+    assert!(r.aether.question_expires().is_none());
+}
+
+#[test]
+fn web_research_rejects_approval_when_named_search_model_changes() {
+    let r = rig(&[], none());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let provider = |model| Arc::new(SearchOnly { calls: calls.clone(), result: Ok(EVIDENCE), model }) as Arc<dyn Provider>;
+    r.aether.assistant.set_api(crate::assistant::api::Engine::OpenAi, provider("first"));
+    r.aether.assistant.set_engine("agy", false, 1).unwrap();
+    r.aether.say("Investiga con OpenAI API sobre el calendario de eclipses").unwrap();
+    r.aether.assistant.set_api(crate::assistant::api::Engine::OpenAi, provider("second"));
+    let reply = r.aether.say("sí").unwrap().reply;
+    assert!(reply.contains("cambió"), "{reply}");
+    assert!(calls.lock().unwrap().is_empty());
+}
+
+#[test]
 fn web_research_explains_the_alternative_when_the_engine_has_no_search() {
     let r = rig(&[], none());
     let calls = fake(&r, Ok(EVIDENCE));
@@ -138,6 +200,10 @@ fn web_research_offline_never_opens_a_card_or_sends_a_query() {
     let calls = fake(&r, Ok(EVIDENCE));
     let reply = r.aether.say(REQUEST).unwrap().reply;
     assert!(reply.contains("sin conexión"), "{reply}");
+    let task = "Busca en internet el calendario de eclipses";
+    let prompt = crate::aether::edit::handoff::with_task_done_instruction(task.into());
+    assert_eq!(prompt, format!("{task} {}", crate::aether::edit::handoff::TASK_DONE_INSTRUCTION));
+    assert!(r.aether.say("Investiga con Claude Code volcanes").unwrap().reply.contains("sin conexión"));
     assert!(r.aether.question_expires().is_none());
     assert!(calls.lock().unwrap().is_empty() && r.prompts().is_empty());
 }
