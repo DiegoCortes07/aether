@@ -25,8 +25,10 @@
 //!
 //! 6. Chat scroll (T18a, S25), in navigation and input focus alike, never in a modal: PageUp/PageDown scroll a page,
 //!    Ctrl+Up/Ctrl+Down a few lines, Ctrl+Home/Ctrl+End jump to the oldest/newest. In navigation focus plain Home/End
-//!    jump too. None of these is a character, so typed text (S14) and radar `j`/`k`/Up/Down are untouched; in input
-//!    focus plain Home/End keep moving the cursor.
+//!    jump too. None of these is a character, so typed text (S14) and radar `j`/`k` are untouched; in input focus plain
+//!    Home/End keep moving the cursor. Esc out of the input leaves the user reading the chat (`State::reading`): plain
+//!    Up/Down scroll it, while it is longer than its panel, until a key of the radar (`j`/`k`, Enter, Space, Tab, `f`,
+//!    `<`/`>`, a second Esc) or the mouse on it gives them back to the selection.
 //!
 //! 7. Secret entry (T10b): `/key deepseek` + Enter makes every character and paste go to a private `Secret` buffer (`State::secret`),
 //!    never to `input`; Enter is `SecretSubmit`, Esc cancels and wipes. No `Action` ever carries the text.
@@ -58,7 +60,8 @@
 //!    rule 2 (it arms the quit and leaves the window open). In input focus, command mode and the secret entry `!` and `?`
 //!    are text (rule 5), and under the picker modal or with a detail window on screen they do nothing.
 //!
-//! Plain Up/Down in ordinary message input browse accepted run-local messages and restore the parked draft/cursor.
+//! Plain Up/Down in ordinary message input browse the messages sent, those of the reopened conversation included, and
+//! restore the parked draft/cursor.
 //! Command preview arrows, Radar navigation and Ctrl+Up/Down scrolling retain priority. Ctrl+X explicitly cancels
 //! AETHER work outside a modal or secret entry; Esc leaves chat focus without cancelling an active response.
 //!
@@ -521,7 +524,7 @@ pub(crate) struct State {
     pub(crate) secret_target: Option<SecretTarget>,
     /// The plain-input draft parked while a `:` command is typed; restored when command mode ends.
     stash: String,
-    /// Accepted plain messages only; run-local, bounded, never persisted.
+    /// Accepted plain messages only, after those of the reopened conversation (`remember_messages`); bounded.
     history: std::collections::VecDeque<String>,
     history_at: Option<usize>,
     history_draft: Option<(String, usize)>,
@@ -550,6 +553,10 @@ pub(crate) struct State {
     pub(crate) busy: bool,
     /// A pinned merge activity exists; refreshed by the loop before each key.
     pub(crate) merge_activity: bool,
+    /// Esc left the input to read the chat (rule 6): plain Up/Down scroll it until a key or a click of the radar.
+    pub(crate) reading: bool,
+    /// The conversation is longer than its panel, told by the loop: with nothing to scroll Up/Down stay the radar's.
+    pub(crate) chat_scrolls: bool,
     /// Ctrl+C or Ctrl+D armed the quit at this time (rule 2); the key names the hint.
     quit_armed: Option<(u64, char)>,
     /// Ctrl+R (rule 13): the history search, while it is open.
@@ -803,6 +810,17 @@ impl State {
             self.history.pop_front();
         }
         self.submitted = None;
+    }
+
+    /// The messages of the conversation the chat reopened with (oldest first), as if they had just been sent: Up goes
+    /// back to what was written before this start too (rule 12). A line that would open a command is left out.
+    pub(crate) fn remember_messages(&mut self, sent: &[String]) {
+        for text in sent {
+            let text: String = text.chars().filter(|&c| chip_index(c).is_none() && (c == '\n' || !c.is_control())).collect();
+            if !text.trim().is_empty() && !text.starts_with('/') {
+                self.accepted_message(&text);
+            }
+        }
     }
 
     /// The panel refused the message just sent (a turn running, no chat): the line comes back as it was, chips and
@@ -1765,6 +1783,11 @@ impl State {
         self.secret_target = None;
     }
 
+    /// Whether plain Up/Down scroll the chat in navigation focus (rule 6).
+    pub(crate) fn reads_chat(&self) -> bool {
+        self.reading && self.chat_scrolls && self.focus == Focus::Navigation
+    }
+
     fn navigation_key(&mut self, key: KeyEvent) -> Action {
         // Ctrl+F searches the conversation from the radar too (rule 22).
         if is_ctrl(key, 'f') && !key.modifiers.contains(KeyModifiers::ALT) {
@@ -1789,6 +1812,13 @@ impl State {
             if let Some(action) = self.radar_choice(key.code) {
                 return action;
             }
+        }
+        // Just out of the input, Up/Down go on with the conversation (rule 6); a key of the radar takes them back to it.
+        match key.code {
+            KeyCode::Up if self.reads_chat() => return Action::ChatScroll(Scroll::LineUp),
+            KeyCode::Down if self.reads_chat() => return Action::ChatScroll(Scroll::LineDown),
+            KeyCode::Char('j' | 'k' | 'f' | '<' | '>' | ' ') | KeyCode::Enter | KeyCode::Tab | KeyCode::Esc => self.reading = false,
+            _ => {}
         }
         match key.code {
             KeyCode::Char('q') => Action::Quit,
@@ -1948,6 +1978,7 @@ impl State {
                 self.edited();
                 self.preview_off = false;
                 self.focus = Focus::Navigation;
+                self.reading = true;
                 Action::LeaveInput
             }
             // The newest queued message back into an empty input (rule 19).

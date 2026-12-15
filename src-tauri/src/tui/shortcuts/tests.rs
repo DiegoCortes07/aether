@@ -97,6 +97,8 @@ fn every_hint_of_every_key_bar_is_a_row_of_the_table() {
     assert_eq!(words(BAR_RADAR), ["i escribir", "o abrir", "n nueva", "d quitar", "f filtrar", "? ayuda", "q salir"]);
     // «Riel · Órbita»: Enter is the terminal of the selected agent and `o` its detail.
     assert_eq!(words(BAR_RIEL), ["i escribir", "Enter terminal", "o detalle", "n nueva", "d quitar", "f filtrar", "? ayuda", "q salir"]);
+    // Just out of the input: what the arrows and `j`/`k` move.
+    assert_eq!(words(BAR_LECTURA), ["i escribir", "↑ ↓ chat", "j k radar", "? ayuda", "q salir"]);
     assert!(words(BAR_TERMINAL).contains(&"Ctrl+] volver".to_owned()));
 }
 

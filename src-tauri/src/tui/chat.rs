@@ -702,6 +702,11 @@ impl Log {
         self.entries.iter()
     }
 
+    /// The user's messages, oldest first.
+    pub(super) fn sent_messages(&self) -> Vec<String> {
+        self.entries.iter().filter_map(|entry| match entry { Entry::User(sent) => Some(sent.text.clone()), _ => None }).collect()
+    }
+
     /// Whether some message of the user's carries images: their markers stay in the text (`aether::images`).
     pub(super) fn has_images(&self) -> bool {
         self.entries.iter().any(|entry| matches!(entry, Entry::User(sent) if sent.text.contains("[Imagen #")))

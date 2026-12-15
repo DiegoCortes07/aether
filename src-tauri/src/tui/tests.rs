@@ -7877,6 +7877,28 @@ fn in_the_rail_the_composer_attach_and_model_controls_respond_to_clicks() {
     interface::set(interface::Interface::Classic);
 }
 
+/// 2026-12-15, through the loop: typing, the wheel over the input scrolls the chat; after Esc the arrows do, the key bar
+/// says so, and `j` gives them back to the radar. Up recalls what was sent before this start.
+#[test]
+fn the_chat_scrolls_from_the_input_with_the_wheel_and_after_esc_with_the_arrows() {
+    let run = |events: Vec<Event>| {
+        let mut queue: std::collections::VecDeque<Event> = events.into();
+        let mut terminal = Terminal::new(TestBackend::new(140, 40)).unwrap();
+        run_loop_chat(&mut terminal, one_at_a_time(|| Ok(Some(queue.pop_front().unwrap_or_else(ctrl_c)))), || None, |_| None, Some(long_chat()), || {}, || {}).unwrap();
+        screen(&terminal)
+    };
+    let key = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+    let scrolled = |frame: &str| frame.contains("↑ historial");
+    let (write, leave) = (key(KeyCode::Char('i')), key(KeyCode::Esc));
+    let wheel = pointer_at(MouseEventKind::ScrollUp, 20, 39);
+    assert!(scrolled(&run(vec![write.clone(), wheel.clone(), ctrl_c()])), "over the input row while typing");
+    assert!(!scrolled(&run(vec![wheel, ctrl_c()])), "out of the input that cell takes no wheel");
+    let read = run(vec![write.clone(), leave.clone(), key(KeyCode::Up), ctrl_c()]);
+    assert!(scrolled(&read), "{read}");
+    let radar = run(vec![write, leave, key(KeyCode::Char('j')), key(KeyCode::Up), ctrl_c()]);
+    assert!(!scrolled(&radar), "{radar}");
+}
+
 /// With «Riel · órbita», the wheel scrolls the chat and, with a hosted terminal opened full screen, reads that pane's
 /// history too.
 #[test]

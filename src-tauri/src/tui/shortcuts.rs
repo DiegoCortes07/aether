@@ -57,7 +57,7 @@ pub(crate) const SHORTCUTS: &[Shortcut] = &[
     row("o", RADAR, "abrir la terminal seleccionada en un panel; con Riel, abrir el detalle del agente seleccionado (Esc lo cierra)"),
     row("O", RADAR, "abrir la terminal seleccionada a pantalla completa (modo directo); con Riel, lo mismo que o: el detalle"),
     row("j / k", RADAR, "mover la selección"),
-    row("↑ / ↓", RADAR, "mover la selección"),
+    row("↑ / ↓", RADAR, "mover la selección; al salir de la entrada con Esc, desplazar el chat (j / k vuelven al radar)"),
     row("Enter", RADAR, "sobre un proyecto, plegarlo o desplegarlo; con Riel, sobre un agente, abrir su terminal"),
     row("Espacio / Tab", RADAR, "plegar o desplegar el proyecto"),
     row("i", RADAR, "escribir a AETHER"),
@@ -90,6 +90,7 @@ pub(crate) const SHORTCUTS: &[Shortcut] = &[
     row("Enter", VENTANA, "abrir la ficha del subagente"),
     row("PageUp / PageDown", RADAR_Y_ENTRADA, "desplazar el chat una página"),
     row("Ctrl+↑ / Ctrl+↓", RADAR_Y_ENTRADA, "desplazar el chat unas líneas"),
+    row("rueda", ENTRADA, "desplazar el chat, esté donde esté el puntero"),
     row("Ctrl+Home / Ctrl+End", RADAR_Y_ENTRADA, "mensaje más antiguo o más reciente"),
     row("Alt+K / Alt+J", RADAR_Y_ENTRADA, "saltar a tu pregunta anterior o siguiente sin cambiar el borrador"),
     row("Ctrl+X", RADAR_Y_ENTRADA, "cancelar el turno de AETHER (los mensajes en cola se quedan y siguen)"),
@@ -113,12 +114,12 @@ pub(crate) const SHORTCUTS: &[Shortcut] = &[
     row("Alt+R", ENTRADA, "con selección o una respuesta elegida, regenerar solo el texto sin herramientas; sin selección, preparar la respuesta de integración en la entrada vacía, sin enviarla"),
     row("clic", RADAR_Y_ENTRADA, "sobre un botón del selector abierto en el chat: elegirlo, como su número (también con una terminal abierta)"),
     row("Enter", ENTRADA, "enviar el mensaje o el comando; con AETHER ocupado, el mensaje queda en cola"),
-    row("Esc", ENTRADA, "volver al radar (el borrador se guarda)"),
+    row("Esc", ENTRADA, "dejar de escribir (el borrador se guarda): ↑ / ↓ desplazan el chat y j / k mueven el radar"),
     row("Shift+Enter", ENTRADA, "salto de línea"),
     row("Alt+Enter", ENTRADA, "salto de línea"),
     row("Ctrl+J", ENTRADA, "salto de línea"),
     row("\\ + Enter", ENTRADA, "salto de línea"),
-    row("↑ / ↓", ENTRADA, "línea anterior o siguiente; en la primera o la última, el historial"),
+    row("↑ / ↓", ENTRADA, "línea anterior o siguiente; en la primera o la última, lo que escribiste antes o después"),
     row("Tab", ENTRADA, "completar el comando sugerido"),
     row("Ctrl+V", ENTRADA, "pegar el portapapeles"),
     row("Alt+V", ENTRADA, "pegar la imagen del portapapeles como [Image #N] (sin imagen, su texto)"),
@@ -242,6 +243,14 @@ pub(crate) const BAR_RIEL: &[Hint] = &[
     hint(RADAR, "?", "?", "ayuda"),
     hint(RADAR, "q", "q", "salir"),
 ];
+/// Navigation just out of the input: the arrows read the chat and `j`/`k` are the radar's (keys rule 6).
+pub(crate) const BAR_LECTURA: &[Hint] = &[
+    hint(RADAR, "i", "i", "escribir"),
+    hint(RADAR, "↑ / ↓", "↑ ↓", "chat"),
+    hint(RADAR, "j / k", "j k", "radar"),
+    hint(RADAR, "?", "?", "ayuda"),
+    hint(RADAR, "q", "q", "salir"),
+];
 /// Navigation with a kept filter on the radar.
 pub(crate) const BAR_FILTRADO: &[Hint] = &[
     hint(RADAR, "Esc", "Esc", "quitar"),
@@ -328,4 +337,4 @@ pub(crate) const BAR_TERMINAL: &[Hint] = &[
 
 /// Every bar, for the tests that pin them to the table.
 #[cfg(test)]
-pub(crate) const BARS: &[&[Hint]] = &[BAR_RADAR, BAR_RIEL, BAR_FILTRADO, BAR_FILTRO, BAR_VENTANA, BAR_ENTRADA, BAR_CONCENTRACION, BAR_COMANDO, BAR_MENCION, BAR_BUSQUEDA, BAR_BUSCAR_CHAT, BAR_SELECTOR, BAR_MODELOS, BAR_AYUDA, BAR_HANDOFF, BAR_TERMINAL];
+pub(crate) const BARS: &[&[Hint]] = &[BAR_RADAR, BAR_RIEL, BAR_LECTURA, BAR_FILTRADO, BAR_FILTRO, BAR_VENTANA, BAR_ENTRADA, BAR_CONCENTRACION, BAR_COMANDO, BAR_MENCION, BAR_BUSQUEDA, BAR_BUSCAR_CHAT, BAR_SELECTOR, BAR_MODELOS, BAR_AYUDA, BAR_HANDOFF, BAR_TERMINAL];

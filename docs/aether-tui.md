@@ -1558,7 +1558,7 @@ such a paste: it types a space and sends nothing. An Enter with nothing queued b
 |---|---|---|
 | any | Ctrl+C | `Quit` |
 | navigation | `q` | `Quit` |
-| navigation | `j` / Down, `k` / Up | `Move(Down)` / `Move(Up)` |
+| navigation | `j` / Down, `k` / Up | `Move(Down)` / `Move(Up)`; just out of the input with Esc, Down / Up are `ChatScroll(LineDown)` / `ChatScroll(LineUp)` until a radar key |
 | navigation | Enter | `Select` (on a project header it folds the group, S20). With «Riel · Órbita» the loop turns a `Select` on an agent into `OpenTerminal`: Enter opens its hosted terminal |
 | navigation, classic interface | `o`, `O` | `OpenTerminal` (the pane) and `OpenRawTerminal` (the raw full-screen passthrough) |
 | navigation, «Riel · Órbita» | `o` or `O`, with or without Shift | `Window(Overview)`: the detail of the selected agent as the floating sheet, on its overview; from an open window, back to the overview. Matched by the character, so Shift and Caps Lock change nothing |
@@ -2620,7 +2620,11 @@ Root cause of the remnant (outside the TUI): `aether/protocol.rs::parse_reply` f
 **Scroll (T18a).** The panel keeps an offset in rows above the newest one (`Panel::scroll_by(lines)`, positive = older,
 negative = newer; the mouse wheel of T18b reuses it). Keys, in navigation and input focus, never in a modal: `PageUp` /
 `PageDown` scroll a page, `Ctrl+↑` / `Ctrl+↓` three rows, `Ctrl+Home` / `Ctrl+End` jump to the oldest / newest, and in
-navigation focus plain `Home` / `End` do too (while typing they still move the cursor). `j`/`k`/`↑`/`↓` stay the radar's.
+navigation focus plain `Home` / `End` do too (while typing they still move the cursor). `j`/`k` stay the radar's. Once Esc
+leaves the input, plain `↑`/`↓` scroll the chat too, three rows a press, while the conversation is longer than its panel
+(`State::reading`, `State::chat_scrolls`); a key of the radar (`j`/`k`, Enter, Space, Tab, `f`, `<`/`>`, a second Esc) or the
+mouse on it gives them back to the selection. The key bar says which: `i` escribir · `↑ ↓` chat · `j k` radar · `?` ayuda ·
+`q` salir.
 Offset 0 is pinned to the bottom: new content follows. Scrolled up, the rows stay put as content arrives and the footer
 says `↓ N nuevos` (N entries); returning to the bottom, or sending a message, pins the view again.
 
@@ -2632,7 +2636,8 @@ still take precedence. Esc never dismisses a live proposal or confirmation: it s
 the user cancels it explicitly with Ctrl+X; no key that is not an answer ever accepts it.
 `Ctrl+X` explicitly cancels the running turn (`Aether::cancel_turn`) or pending confirmation in navigation or input focus,
 except inside a modal or protected secret entry.
-Plain Up/Down in ordinary message input browse the last 100 accepted messages in this process, clamping at the oldest;
+Plain Up/Down in ordinary message input browse the last 100 messages sent, those of the conversation the chat reopened
+with included (`State::remember_messages`, read once at the start from what is on screen), clamping at the oldest;
 Down past the newest restores the exact current draft and cursor. Recalled messages can be edited and resent, including
 consecutive identical messages. Commands, credentials, secret entry, blank submissions and busy/unavailable rejections
 are not recorded; history and drafts are never persisted by this feature. Ctrl+Up/Down still scroll chat, command preview
@@ -2728,12 +2733,15 @@ screen, so the loop selects itself (`tui/selection.rs`) on top of `mouse::act`, 
 | Radar, a project header's text | selects it and folds/unfolds the group (like Space) | idem |
 | Radar, a card's border or mascot | selects that card's header, no fold | idem |
 | AETHER panel | focuses the input (like `i`) | scrolls the chat 3 rows per notch (positive = older) |
-| Input row | focuses the input | nothing |
+| Input row | focuses the input | scrolls the chat while typing; nothing in navigation |
 | Detail, overview of a session | on a window: opens it (like `1`–`4`); on the header: opens the «Sesión» sheet (like `0`) | nothing |
 | Detail, a window open | on the `Esc volver` hint of the top border: one level back (like Esc); on any row of a sub-agent of the Subagentes list: its sheet | moves the open window: the cursor of the list one sub-agent, the text of the others 3 rows |
 | Detail, a project header's summary | nothing | nothing |
 | Cuotas, HUD | nothing | nothing |
 | Provider modal open (either step) | on a row (a model row through the scroll window): moves the cursor there; outside the modal: closes it (like Esc, the whole picker); on its frame: nothing | moves the cursor |
+
+While the user types, the wheel scrolls the chat wherever the pointer rests: the input, the suggestions, the radar or any
+other panel. Only a modal, the detail window on screen and an attached terminal under the pointer keep it.
 
 **Selecting text.** With mouse capture on, the terminal no longer selects text by plain drag: hold `Shift` while dragging
 (Windows Terminal; most other terminals use the same key) to select and copy as usual.
@@ -3398,6 +3406,7 @@ key the help does not describe:
 | Context | Bar |
 |---|---|
 | Navigation | `o` abrir · `i` escribir · `/` comandos · `f` filtrar · `?` ayuda · `q` salir · `Ctrl+1–9` saltar · `< >` terminal · `m` proveedor · `Tab` plegar · `j k` mover |
+| Navigation just out of the input, with a chat to scroll | `i` escribir · `↑ ↓` chat · `j k` radar · `?` ayuda · `q` salir |
 | Navigation with a kept filter | `Esc` quitar · `f` filtro · `o` abrir · `i` escribir · `?` ayuda · `q` salir |
 | Typing the filter | `Enter` mantener · `Esc` borrar · `↑ ↓` mover |
 | A detail window | `Esc` volver · `j k` mover · `PgUp PgDn` página · `Enter` ficha · `F1` ayuda |

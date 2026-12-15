@@ -9,8 +9,7 @@
 //!    (terminal-manager S10) is a modal with nothing to pick: the wheel anywhere scrolls it (`HelpWheel`), a click
 //!    outside it closes it (`CloseHelp`, like Esc), a click on it does nothing, and nothing under it is ever reached.
 //! 3. The command preview (T21b, S28) is drawn over the lower part of the panels, so it takes the events inside it first: a
-//!    click on a suggestion fills the input like Tab (`PreviewPick`); its frame and its usage hint do nothing; the wheel
-//!    over it does nothing (the chat below does not scroll).
+//!    click on a suggestion fills the input like Tab (`PreviewPick`); its frame and its usage hint do nothing.
 //! 4. A click on the input row or anywhere in the AETHER panel focuses the input (like `i`); the wheel over AETHER scrolls the
 //!    chat `WHEEL_LINES` rows per notch. One exception (chat-decision-selector S2b, `act_choosing`): a click on a button
 //!    of the chat's open selector chooses it, whatever the focus: `Submit` of what the button sends, exactly as its
@@ -25,6 +24,8 @@
 //!    the open window (the cursor of the list, the scroll of the others). The geometry is the frame's own (`detail::click`,
 //!    `detail::plan`). With no window open the wheel does nothing there; a project header's summary takes no click.
 //! 7. Cuotas, the HUD and the empty cells do nothing.
+//! 8. While the user types (`View::typing`) the wheel is the chat's wherever the pointer rests: over the input, the
+//!    suggestions, the radar or anything else. Only a modal and the detail window on screen keep it (rules 2 and 6).
 
 use super::keys::{Action, Choice, Dir, Win};
 use super::layout::{self, Screen};
@@ -55,6 +56,8 @@ pub(super) struct View<'a> {
     pub(super) preview: Option<&'a super::commands::Preview>,
     /// The rows of the input bar the last frame drew (terminal-manager S2: it grows with a multiline draft).
     pub(super) input_rows: u16,
+    /// The input has the keys (rule 8).
+    pub(super) typing: bool,
 }
 
 #[cfg(test)] // the loop goes through `act_with`, with the screen it drew (an attached terminal changes it)
@@ -99,6 +102,10 @@ pub(super) fn act_with(view: &View, screen: Screen, event: MouseEvent) -> Action
                 .or_else(|| provider::row_at(view.picker, modal, at).map(Action::ModalPick)).unwrap_or(Action::None),
         };
     }
+    if let Some(dir) = wheel.filter(|_| view.typing) {
+        let window = view.content.is_some_and(Content::window_open);
+        return if p.detail.contains(at) && (sheet || window) { Action::Window(Win::Wheel(dir)) } else { chat_wheel(dir) };
+    }
     if let Some(preview) = view.preview {
         if let Some(popup) = layout::preview_area(&p, preview.rows()).filter(|a| a.contains(at)) {
             return match (wheel, commands::suggestion_at(popup, preview, at)) {
@@ -110,7 +117,7 @@ pub(super) fn act_with(view: &View, screen: Screen, event: MouseEvent) -> Action
     match wheel {
         Some(dir) if sheet && p.detail.contains(at) => Action::Window(Win::Wheel(dir)),
         None if sheet && p.detail.contains(at) => view.content.and_then(|c| detail_click(c, p.detail, at)).map_or(Action::None, Action::Window),
-        Some(dir) if super::chat_pane(&p).contains(at) => Action::ChatWheel(if dir == Dir::Up { WHEEL_LINES } else { -WHEEL_LINES }),
+        Some(dir) if super::chat_pane(&p).contains(at) => chat_wheel(dir),
         Some(dir) if p.radar.contains(at) => Action::Move(dir),
         Some(dir) if p.detail.contains(at) && view.content.is_some_and(Content::window_open) => Action::Window(Win::Wheel(dir)),
         Some(_) => Action::None,
@@ -119,6 +126,10 @@ pub(super) fn act_with(view: &View, screen: Screen, event: MouseEvent) -> Action
         None if p.detail.contains(at) => view.content.and_then(|c| detail_click(c, p.detail, at)).map_or(Action::None, Action::Window),
         None => Action::None,
     }
+}
+
+fn chat_wheel(dir: Dir) -> Action {
+    Action::ChatWheel(if dir == Dir::Up { WHEEL_LINES } else { -WHEEL_LINES })
 }
 
 /// `act_with`, then rule 4's exception (chat-decision-selector S2b). `buttons` are the buttons of the chat's open

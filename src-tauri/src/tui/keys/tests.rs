@@ -733,6 +733,55 @@ fn radar_navigation_and_typed_text_are_unchanged_by_the_scroll_keys() {
     assert_eq!(s.input, "jk/qPgUp");
 }
 
+/// 2026-12-15: after Esc the conversation is what Up and Down move, with no Ctrl; the radar gets them back when it is used.
+#[test]
+fn out_of_the_input_with_esc_the_arrows_scroll_the_chat_until_a_radar_key() {
+    let (up, down) = (kev(K::Up, M::NONE), kev(K::Down, M::NONE));
+    let left = || {
+        let mut s = State { chat_scrolls: true, ..State::default() };
+        assert_eq!(s.handle(up), Action::Move(Dir::Up), "before typing they are the radar's");
+        s.handle(ch('i'));
+        s.handle(ch('a'));
+        assert_eq!(s.handle(kev(K::Esc, M::NONE)), Action::LeaveInput);
+        s
+    };
+    let mut s = left();
+    assert_eq!(s.handle(up), Action::ChatScroll(Scroll::LineUp));
+    assert_eq!(s.handle(down), Action::ChatScroll(Scroll::LineDown));
+    assert_eq!(s.handle(KeyEvent::new_with_kind(K::Up, M::NONE, KeyEventKind::Repeat)), Action::ChatScroll(Scroll::LineUp), "held, it goes on");
+    assert_eq!(s.input, "a", "the draft stays");
+    for key in [ch('j'), ch('k'), ch(' '), kev(K::Enter, M::NONE), kev(K::Tab, M::NONE), kev(K::Esc, M::NONE), ch('>')] {
+        let mut s = left();
+        s.handle(key);
+        assert_eq!(s.handle(up), Action::Move(Dir::Up), "{key:?}");
+    }
+    // A conversation that fits has nothing to scroll: the arrows are the radar's.
+    let mut s = left();
+    s.chat_scrolls = false;
+    assert_eq!(s.handle(down), Action::Move(Dir::Down));
+    // A detail window on screen keeps them (rule 9).
+    let mut s = left();
+    s.window = true;
+    assert_eq!(s.handle(down), Action::Window(Win::Step(Dir::Down)));
+}
+
+/// 2026-12-15: «si pulso las flechas, cambia el chat (hacia lo que escribí antes y después)», after a restart too.
+#[test]
+fn up_goes_back_to_the_messages_of_the_reopened_conversation() {
+    let mut s = State::default();
+    s.remember_messages(&["uno".to_owned(), "  ".to_owned(), "/clear".to_owned(), "dos\u{7}\nlíneas".to_owned()]);
+    s.handle(ch('i'));
+    s.handle(ch('x'));
+    s.handle(kev(K::Up, M::NONE));
+    assert_eq!(s.input, "dos\nlíneas", "cleaned of what is no text, its line break kept");
+    s.handle(kev(K::Up, M::NONE));
+    s.handle(kev(K::Up, M::NONE));
+    assert_eq!(s.input, "uno", "a blank one and a command are not messages");
+    s.handle(kev(K::Down, M::NONE));
+    s.handle(kev(K::Down, M::NONE));
+    assert_eq!(s.input, "x", "and down to the draft");
+}
+
 #[test]
 fn a_modal_swallows_the_scroll_keys_and_a_held_page_key_repeats() {
     let mut s = State::default();
