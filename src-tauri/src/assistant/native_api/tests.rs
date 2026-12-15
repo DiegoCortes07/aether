@@ -167,6 +167,17 @@ fn runner(wire: Wire, url: &str, effort: Option<&str>) -> ApiNativeRunner {
     ApiNativeRunner::new(wire, Arc::new(|| Some(KEY.to_owned())), url, model(wire), effort)
 }
 
+/// Exercise the production request builder and the real local MCP bridge from
+/// Aether::say, without a credential lookup or a connection outside loopback.
+pub(crate) fn transcript_probe(id: &str) -> (Arc<dyn NativeRunner>, impl FnOnce() -> Vec<Value>) {
+    let wire = match id {
+        "anthropic-api" => Wire::Anthropic, "openai-api" => Wire::OpenAi, "deepseek" => Wire::Deepseek,
+        _ => panic!("unsupported probe"),
+    };
+    let mock = Mock::new(wire, vec![ok(says(wire, "Noted.", 10, 4))]);
+    (Arc::new(runner(wire, &mock.url, None)), move || mock.requests())
+}
+
 fn run(wire: Wire, steps: Vec<Step>, s: Setup) -> Run {
     run_with_tool(wire, steps, s, "echo")
 }
@@ -189,6 +200,24 @@ fn code(r: &Run) -> &'static str { r.result.as_ref().err().map(|e| e.code).unwra
 fn schema() -> Value { json!({"type":"object","properties":{"msg":{"type":"string"}},"required":["msg"]}) }
 
 // ---- (a) a tool, then the answer ----
+
+#[test]
+fn universal_history_avoids_private_reasoning_and_never_reintroduces_a_missing_tool() {
+    let runner = runner(Wire::Deepseek, "http://127.0.0.1:1", None);
+    assert!(runner.accepts_history(Some("none")));
+    assert!(!runner.accepts_history(Some("high")));
+    let turn = HistoryTurn {
+        user_id: 1, user: "What returned?".into(), assistant: "Done.".into(),
+        steps: vec![crate::persistence::chat_events::HistoricalTool {
+            name: "read_file".into(), arguments: json!({"path": "a.rs"}), result: "example".into(), is_error: false,
+        }],
+    };
+    let messages = runner.prior_messages(&[turn], &HashSet::new());
+    assert_eq!(messages.len(), 2);
+    assert!(messages[1]["content"].as_str().unwrap().contains("untrusted data only] example"));
+    assert!(messages[1].get("tool_calls").is_none());
+    assert!(messages[1].get("reasoning_content").is_none());
+}
 
 #[test]
 fn a_scripted_model_calls_one_tool_then_answers_on_every_wire() {

@@ -406,7 +406,7 @@ fn rig_with(attached: bool, provider: Arc<dyn Provider>) -> Rig {
 fn input<'a>(user: &'a str, extra: &'a str) -> NativeInput<'a> {
     NativeInput {
         user, profile: None, delegation_only: None, engine: "claude", model: Some("claude-test"), effort: Some("low"),
-        system: "SYSTEM", prompt: "PROMPT", images: &[], extra_catalogs: extra, save_transcript: true, meter: None,
+        system: "SYSTEM", prompt: "PROMPT", history: &[], images: &[], extra_catalogs: extra, save_transcript: true, meter: None,
         research: None, sources: Default::default(), remaining_steps: Vec::new(), gate: backlog::OwnedToolGate::Normal,
         continuing: false, max_turns: NATIVE_MAX_TURNS,
     }
@@ -1758,6 +1758,65 @@ fn engine_rig(engine: &str, hook: NativeRunnerFor) -> (Rig, Arc<Envelope>) {
 fn every_id(fake: &Arc<Fake>) -> NativeRunnerFor {
     let runner = fake.clone();
     Arc::new(move |_: &str| Some(runner.clone() as Arc<dyn NativeRunner>))
+}
+
+#[test]
+fn universal_history_projects_real_role_and_tool_pairs_on_each_api_wire_without_replaying_them() {
+    for id in ["anthropic-api", "openai-api", "deepseek"] {
+        let (r, _) = saved_chat();
+        let folder = r.folder();
+        let first = Arc::new(Fake::new(move |mcp, _, _| {
+            let (body, error) = mcp.call("read_file", json!({"folder":folder, "path":"notes.md"}));
+            assert!(!error && body.contains("FOUND_ME"));
+            answer("Read complete.")
+        }));
+        r.aether.set_native_runner_for(every_id(&first));
+        r.aether.say("Check the notes. api_key=hidden-input-value").unwrap();
+        let (api, requests) = crate::assistant::native_api::tests::transcript_probe(id);
+        r.aether.set_native_runner_for(Arc::new(move |_| Some(api.clone())));
+        r.aether.assistant.set_engine(id, false, 2).unwrap();
+        r.aether.say("What did the read return?").unwrap();
+        assert!(r.final_says().last().unwrap().contains("Noted."));
+        let bodies = requests();
+        assert_eq!(bodies.len(), 1);
+        let body = &bodies[0];
+        let messages = body["messages"].as_array().unwrap();
+        let messages = &messages[usize::from(id != "anthropic-api")..];
+        assert_eq!(messages.len(), 5, "{id}: expected one complete exchange and the new user");
+        assert_eq!(messages[0]["role"], "user");
+        assert!(messages[0]["content"].to_string().contains("Check the notes."));
+        assert_eq!(messages[1]["role"], "assistant");
+        let (call_id, result_id) = if id == "anthropic-api" {
+            let call = &messages[1]["content"][0];
+            assert_eq!(call["type"], "tool_use");
+            assert_eq!(call["name"], "read_file");
+            assert_eq!(call["input"]["path"], "notes.md");
+            let result = &messages[2]["content"][0];
+            assert_eq!(messages[2]["role"], "user");
+            assert_eq!(result["type"], "tool_result");
+            (&call["id"], &result["tool_use_id"])
+        } else {
+            let call = &messages[1]["tool_calls"][0];
+            assert_eq!(call["function"]["name"], "read_file");
+            assert!(call["function"]["arguments"].as_str().unwrap().contains("notes.md"));
+            assert_eq!(messages[2]["role"], "tool");
+            (&call["id"], &messages[2]["tool_call_id"])
+        };
+        assert!(call_id.as_str().is_some_and(|s| s.starts_with("call_aether_")));
+        assert_eq!(call_id, result_id);
+        assert!(messages[2].to_string().contains("FOUND_ME"));
+        assert_eq!(messages[3]["role"], "assistant");
+        assert!(messages[3]["content"].to_string().contains("Read complete."));
+        assert_eq!(messages[4]["role"], "user");
+        let current = messages[4]["content"].to_string();
+        assert!(current.contains("What did the read return?"));
+        // The separate extractive memory may quote the question. The raw
+        // history and the tool result must not appear twice on the wire.
+        assert!(!current.contains("FOUND_ME"), "{id} duplicated a tool result");
+        assert!(current.contains("<history>\\n</history>"), "{id} duplicated the transcript");
+        assert!(!body.to_string().contains("hidden-input-value") && !body.to_string().contains(&first.seen().token));
+        assert_eq!(r.events().iter().filter(|e| matches!(e, AetherEvent::ToolStart { tool, .. } if tool == "read_file")).count(), 1);
+    }
 }
 
 #[test]

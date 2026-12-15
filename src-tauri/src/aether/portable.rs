@@ -1,6 +1,8 @@
 //! One projection of Aether's visible conversation for both native and envelope turns.
 //! Saved exchanges have small scoped receipts. Private turns stay in this client's RAM.
 mod journal;
+mod projection;
+pub(crate) use projection::HistoryTurn;
 use super::{recall, Call, MAX_HISTORY_TURNS};
 use crate::assistant::engine::EngineSnapshot;
 use crate::persistence::{chat_events::{Exchange, ReadReceipt as Pair}, Memory};
@@ -89,6 +91,7 @@ struct Journal {
     recent: VecDeque<Frame>,
     pending: Option<Frame>,
     scope: Option<Scope>,
+    index: projection::Index,
     attachment: bool,
     original: Option<String>,
     selection: Option<Result<recall::Selection, String>>,
@@ -190,7 +193,7 @@ impl State {
         };
         let chat = id.as_ref();
         let saved = chat.zip(db).and_then(|(chat, db)| db.exchanges(chat, target).ok());
-        let journal = self.0.lock().unwrap();
+        let mut journal = self.0.lock().unwrap();
         let Some(frame) = &journal.pending else { return Cow::Borrowed(history) };
         let brain = &frame.event.requested;
         let volatile = frame.volatile;
@@ -215,13 +218,16 @@ impl State {
             for pair in pairs.iter().rev() { handoff.push('\n'); handoff.push_str(pair); }
         }
         if !volatile {
-            handoff.push_str(&journal::render(saved.as_deref().unwrap_or_default(), 4096));
+            journal.index.saved = saved.unwrap_or_default();
+            journal.index.inline = journal::render(&journal.index.saved, 4096);
+            handoff.push_str(&journal.index.inline);
         }
         if handoff.is_empty() { return Cow::Borrowed(history); }
         // Keep a pair whole; never append part of a call/result at the memory limit.
         let mut projected = history.to_vec();
         if let Some((_, memory)) = projected.iter_mut().find(|(role, _)| role == "memory") {
             if memory.chars().count() + handoff.chars().count() <= 9_600 { memory.push_str(&handoff); }
+            else { journal.index.inline.clear(); }
         } else {
             let index = usize::from(history.first().is_some_and(|(role, _)| role == "recall"));
             projected.insert(index, ("memory".into(), handoff));
@@ -350,6 +356,7 @@ impl Drop for Turn<'_> {
         let mut journal = self.state.0.lock().unwrap();
         journal.pending = None;
         journal.scope = None;
+        journal.index = projection::Index::default();
         journal.original = None;
         journal.selection = None;
         journal.attachment = false;

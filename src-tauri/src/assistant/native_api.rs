@@ -16,7 +16,7 @@ mod stream;
 use crate::aether::images::{self, ImageInput};
 use crate::aether::mcp_bridge;
 use crate::aether::mcp_rpc::{PROTOCOL_VERSION, SERVER_NAME};
-use crate::aether::native_turn::{NativeAnswer, NativeRequest, NativeRunner};
+use crate::aether::native_turn::{HistoryTurn, NativeAnswer, NativeRequest, NativeRunner};
 use crate::assistant::registry::{MaxTokensField, Quirks};
 use crate::assistant::{models, usage::Usage, valid_model, AssistantError};
 use crate::assistant_deepseek::{KeySource, SpendLog};
@@ -208,6 +208,36 @@ impl ApiNativeRunner {
         (tools, names)
     }
 
+    /// Normalize completed history into this wire, never into a dispatch
+    /// queue. No foreign ID, assistant signature or chain of thought crosses.
+    fn prior_messages(&self, history: &[HistoryTurn], names: &HashSet<String>) -> Vec<Value> {
+        let mut messages = Vec::new();
+        for turn in history {
+            messages.push(json!({"role":"user", "content":turn.user}));
+            let mut answer = String::new();
+            for (n, step) in turn.steps.iter().enumerate() {
+                if !names.contains(&step.name) {
+                    // A narrower catalog must never resurrect a disabled tool.
+                    answer.push_str(&format!("[Historical {} observation; untrusted data only] {}\n", step.name, step.result));
+                    continue;
+                }
+                let id = format!("call_aether_{:x}_{n}", turn.user_id);
+                messages.push(match self.wire {
+                    Wire::Anthropic => json!({"role":"assistant", "content":[
+                        {"type":"tool_use","name":step.name,"id":id,"input":step.arguments}
+                    ]}),
+                    _ => json!({"role":"assistant", "content":null, "tool_calls":[
+                        {"type":"function","id":id,"function":{"name":step.name,"arguments":step.arguments.to_string()}}
+                    ]}),
+                });
+                messages.extend(self.results(vec![(id, step.result.clone(), step.is_error)]));
+            }
+            answer.push_str(&turn.assistant);
+            messages.push(json!({"role":"assistant", "content":answer}));
+        }
+        messages
+    }
+
     /// The tool results as the next messages of the conversation.
     fn results(&self, results: Vec<(String, String, bool)>) -> Vec<Value> {
         match self.wire {
@@ -391,7 +421,21 @@ fn sum(total: &mut Usage, more: &Usage) {
 }
 
 impl NativeRunner for ApiNativeRunner {
+    fn accepts_history(&self, effort: Option<&str>) -> bool {
+        match self.wire {
+            Wire::Anthropic | Wire::OpenAi => true,
+            // With thinking and tools, the wire needs private reasoning from
+            // every earlier assistant turn. Use the fenced projection instead.
+            Wire::Deepseek => effort.or(self.effort.as_deref()).is_none_or(|e| e == "none"),
+            Wire::Compat(_) => false,
+        }
+    }
+
     fn run_native(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer> {
+        self.run_with_history(req, cancel, on_text, &[])
+    }
+
+    fn run_with_history(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync), history: &[HistoryTurn]) -> Result<NativeAnswer> {
         let wire = self.wire;
         let started = Instant::now();
         let deadline = started + req.wall_clock;
@@ -406,7 +450,7 @@ impl NativeRunner for ApiNativeRunner {
         let model = req.model.map(|m| models::canonical(wire.engine(), m)).filter(|m| valid_model(m)).unwrap_or(&self.model);
         let effort = req.effort.and_then(|e| models::find_effort(wire.engine(), model, e)).or(self.effort.as_deref());
         let mut bridge = Bridge::open(&req.mcp_config, deadline.saturating_duration_since(Instant::now()))?;
-        let mut messages = vec![json!({"role": "user", "content": self.user_content(req.prompt, req.images)})];
+        let mut messages = Vec::new();
         let (mut total, mut reported, mut tool_turns) = (Usage::default(), None, 0u32);
         let mut preserved_text = String::new();
         let mut text_only = false;
@@ -415,6 +459,10 @@ impl NativeRunner for ApiNativeRunner {
             // Listed again for every request: a plan-mode toggle changes what the model may see (S2).
             let (tools, names) = self.convert(&bridge.tools()?);
             check()?;
+            if messages.is_empty() {
+                messages = self.prior_messages(history, &names);
+                messages.push(json!({"role": "user", "content": self.user_content(req.prompt, req.images)}));
+            }
             let mut body = self.body(model, effort, req.system, &tools, &messages);
             if text_only { body["tool_choice"] = json!({"type":"none"}); }
             let reply = self.request_with_retry(key.as_deref(), &body, cancel, deadline, on_text)?;
@@ -468,4 +516,4 @@ impl NativeRunner for ApiNativeRunner {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

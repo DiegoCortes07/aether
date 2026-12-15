@@ -2479,6 +2479,7 @@ impl Aether {
         let request = if range.is_none() { recall::Request::parse(&user) } else { None };
         let load = if key.is_none() && (request.is_some() || range.is_some()) { 500 } else { MAX_HISTORY_TURNS };
         let recent = memory.as_ref().map(|m| recent_turns(m, key.as_ref(), load)).unwrap_or_default();
+        self.thread.portable.index(&recent);
         let before = recent.first().map(|t| t.id);
         let mut turns: Vec<_> = recent.into_iter().map(|t| (t.ts, t.role, t.text)).collect();
         // A durable answer must not echo a private API exchange into a saved chat.

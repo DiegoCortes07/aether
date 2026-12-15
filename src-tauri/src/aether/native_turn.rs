@@ -146,10 +146,18 @@ impl NativeSession {
     pub(crate) fn invalidate(&self) { self.conflicting.store(true, Ordering::Relaxed); }
 }
 
+pub(crate) use super::portable::HistoryTurn;
+
 /// The provider side of a native turn (implemented per engine: claude, codex, the APIs).
 pub(crate) trait NativeRunner: Send + Sync {
     /// Runs the model with its tools served over the bridge described by `req.mcp_config`. Returns promptly after `cancel` is set.
     fn run_native(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError>;
+
+    fn accepts_history(&self, _effort: Option<&str>) -> bool { false }
+
+    fn run_with_history(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync), _history: &[HistoryTurn]) -> Result<NativeAnswer, AssistantError> {
+        self.run_native(req, cancel, on_text)
+    }
 
     fn run_chat(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync), _session: &NativeSession) -> Result<NativeAnswer, AssistantError> {
         self.run_native(req, cancel, on_text)
@@ -167,6 +175,7 @@ pub(super) struct NativeInput<'a> {
     pub effort: Option<&'a str>,
     pub system: &'a str,
     pub prompt: &'a str,
+    pub history: &'a [HistoryTurn],
     /// The images the runner sends with `prompt` (`NativeRequest::images`).
     pub images: &'a [super::images::ImageInput],
     /// The turn's own prompt sections (`live_test_tools::prompt_for`, the pipeline, CI and MCP sections): their `{"tool":"` lines.
@@ -692,6 +701,7 @@ impl Aether {
             let _done = NotifyOnDrop(&done);
             match binding {
                 Some(chat) => runner.run_chat(&request, &cancel, &streamed, &chat.session),
+                None if !input.history.is_empty() => runner.run_with_history(&request, &cancel, &streamed, input.history),
                 None => runner.run_native(&request, &cancel, &streamed),
             }
         });
@@ -1134,7 +1144,24 @@ impl Aether {
                 else { self.chat_binding(native.id, &native.model, t.profile, t.session_id, t.terminals) };
             let history = binding.as_ref().map_or(std::borrow::Cow::Borrowed(t.history), |chat| chat.history_with_delta(t.history));
             let history = history.as_ref();
-            let (prompt, _, kept) = super::fit_prompt(t.world, history, t.user, &mut results, &mut omitted, &mut shortened, false, t.user_limit, budget, &suffix, t.digest, t.guests);
+            let mut typed = None;
+            if binding.is_none() && native.runner.accepts_history(native.effort.as_deref()) {
+                if let Some(mut projection) = self.thread.portable.api_history(history, budget, t.user_limit, t.guests) {
+                    // A failed fit must not mutate the normal fallback's tool results.
+                    let (mut trial, mut om, mut sh) = (results.clone(), omitted, shortened);
+                    let (prompt, _, _) = super::fit_prompt(t.world, &projection.context, t.user, &mut trial, &mut om, &mut sh, false, t.user_limit, budget, &suffix, t.digest, t.guests);
+                    let fixed = prompt.len() + system.len() + budget.reply + budget.margin + budget.catalog + t.digest.len();
+                    projection.fit(budget.limit.saturating_sub(fixed));
+                    if !projection.turns.is_empty() {
+                        (results, omitted, shortened) = (trial, om, sh);
+                        typed = Some((prompt, projection.turns.len() * 2, projection.turns));
+                    }
+                }
+            }
+            let (prompt, kept, prior) = typed.unwrap_or_else(|| {
+                let (prompt, _, kept) = super::fit_prompt(t.world, history, t.user, &mut results, &mut omitted, &mut shortened, false, t.user_limit, budget, &suffix, t.digest, t.guests);
+                (prompt, kept, Vec::new())
+            });
             let replay = binding.as_ref().filter(|_| kept > 0).and_then(|chat| {
                 let memory = chat.after_replay(history)?;
                 let (short, _, _) = super::fit_prompt(t.world, memory.as_ref(), t.user, &mut results.clone(), &mut omitted,
@@ -1151,7 +1178,7 @@ impl Aether {
             let max_turns = if attempt > 0 { backlog::CONTINUE_STEPS as u32 } else { (t.max_steps as u32).clamp(1, NATIVE_MAX_TURNS) };
             let input = NativeInput {
                 user: t.user, profile: t.profile, delegation_only: None, engine: native.id, model: Some(&native.model), effort: native.effort.as_deref(),
-                system: &system, prompt: &message, images, extra_catalogs: &catalogs,
+                system: &system, prompt: &message, history: &prior, images, extra_catalogs: &catalogs,
                 save_transcript, meter: native.meter.clone(), research: if attempt == 0 { research } else { None },
                 sources: Mutex::new(sources),
                 remaining_steps: remaining_steps.clone(),

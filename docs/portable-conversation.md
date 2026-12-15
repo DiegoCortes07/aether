@@ -21,6 +21,22 @@ most recent 50 saved messages. `/reset` starts a separate persistent chat;
 `/resume` returns to a saved one. Existing RAM-only exchanges are not imported.
 Other compatible API rows keep their existing private policy.
 
+## What each provider receives
+
+For ordinary saved chats, Anthropic Messages, OpenAI Chat Completions and
+non-thinking DeepSeek receive prior user/assistant exchanges in native roles.
+The adapter pairs each historical tool result with a newly normalized call ID
+and uses only tool names in the current catalog. A missing tool becomes an
+inert observation. The exchange is assembled from stored row IDs, not parsed
+from a prompt. Provider-private reasoning and signatures are not replayed.
+
+Codex, Claude Code, Antigravity and OpenCode use their supported CLI context
+or a compatible cursor, plus bounded text. The same text projection is used
+for DeepSeek with thinking enabled, explicit transcript recalls, and when a
+complete typed exchange cannot be safely fitted. This avoids inventing
+reasoning blocks or splitting a call from its result. The original transcript
+is unchanged whichever projection fits.
+
 ## What can cross a turn?
 
 | Source | Projection | Lifetime |
