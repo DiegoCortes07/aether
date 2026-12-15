@@ -89,7 +89,7 @@ fn trace(events: &[&AgentEvent]) -> Trace {
     }
     let clean_tool_start = |e: &AgentEvent| {
         let tool = e.tool.as_deref().unwrap_or("tool");
-        format!("{} {}", line(tool, 40), line(e.detail.as_deref().unwrap_or(""), 120)).trim().to_owned()
+        format!("{} {}", line(tool, 40), line(super::agents::tool_detail(e).unwrap_or(""), 120)).trim().to_owned()
     };
     let mut t = Trace::default();
     let mut last_prompt: Option<&str> = None;
@@ -354,5 +354,34 @@ pub fn host_snapshot(term: Option<&dyn Terminals>) -> (Vec<SessionInfo>, Vec<Pro
     match term {
         Some(t) => (t.list().unwrap_or_default(), t.programs().unwrap_or_default()),
         None => (vec![], vec![]),
+    }
+}
+
+#[cfg(test)]
+mod opencode_world_tests {
+    use super::*;
+    use crate::model::{Agent, AgentEvent, Kind, Status};
+
+    #[test]
+    fn opencode_open_shell_command_and_subagent_appear_in_world_session_tree() {
+        let now = 10_000;
+        let mut p = AgentEvent::new(Agent::Opencode, "opencode:root", now - 2_000, Kind::Prompt);
+        p.source = Some("OpenCode CLI".into());
+        p.text = Some("Arregla scroll".into());
+        let mut t = AgentEvent::new(Agent::Opencode, "opencode:root", now - 1_000, Kind::ToolStart);
+        t.source = Some("OpenCode CLI".into());
+        t.call_id = Some("call_1".into());
+        t.tool = Some("shell".into());
+        t.status = Some(Status::Pending);
+        t.text = Some("node scripts/verify.mjs quick".into());
+        let mut sub = AgentEvent::new(Agent::Opencode, "opencode:child", now - 500, Kind::Prompt);
+        sub.source = Some("OpenCode CLI".into());
+        sub.parent_session_id = Some("opencode:root".into());
+        sub.actor = Some("general".into());
+        sub.text = Some("Revisa mouse.rs".into());
+
+        let rendered = session_tree(&[p, t, sub], now);
+        assert!(rendered.contains("shell node scripts/verify.mjs quick"), "open shell command missing in world tree:\n{rendered}");
+        assert!(rendered.contains("opencode:child") || rendered.contains("child"), "subagent missing in world tree:\n{rendered}");
     }
 }

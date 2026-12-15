@@ -126,10 +126,10 @@ fn launches_subagent(tool: &str) -> bool {
 
 /// Detail text for a tool event: `e.detail` when present, or the first non-empty line of `e.text` for OpenCode
 /// `ToolStart` events (OpenCode puts tool input in `text` while keeping `detail` empty for privacy contracts).
-fn tool_detail(e: &AgentEvent) -> Option<&str> {
+pub(super) fn tool_detail(e: &AgentEvent) -> Option<&str> {
     e.detail.as_deref().or_else(|| {
         (e.kind == Kind::ToolStart && e.agent == crate::model::Agent::Opencode)
-            .then(|| e.text.as_deref()?.lines().next().map(str::trim).filter(|s| !s.is_empty()))
+            .then(|| e.text.as_deref()?.lines().map(str::trim).find(|s| !s.is_empty()))
             .flatten()
     })
 }

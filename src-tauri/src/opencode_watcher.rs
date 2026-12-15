@@ -37,6 +37,8 @@ struct Followed {
     recency: u64,
     /// True when the session listing reports an active turn (`time.busy` without a newer `time.idle`).
     busy: bool,
+    /// True when a session transitioned from `busy` to idle, ensuring one final context poll even if `time.updated` did not advance.
+    busy_changed: bool,
     /// Deferred `SessionStart` timestamp until the first context check confirms this is not Radar's own inference.
     pending_start: Option<u64>,
 }
@@ -162,6 +164,7 @@ impl OpenCodeWatcher {
                         last_polled_updated: None,
                         recency,
                         busy,
+                        busy_changed: false,
                         pending_start: observe.then(|| created.unwrap_or(self.started)),
                     });
                 }
@@ -174,6 +177,7 @@ impl OpenCodeWatcher {
                 if effort.is_some() { s.effort = effort; }
                 s.updated = updated;
                 s.recency = s.recency.max(recency);
+                if s.busy && !busy { s.busy_changed = true; }
                 s.busy = busy;
             }
             if state.sessions.contains_key(id) && !ids.iter().any(|i| i == id) { ids.push(id.to_owned()); }
@@ -197,7 +201,7 @@ impl OpenCodeWatcher {
         let mut rotated = Vec::new();
         for id in ids {
             let Some(s) = state.sessions.get(&id) else { continue; };
-            let changed = s.updated.is_some() && (!s.polled_once || s.last_polled_updated != s.updated);
+            let changed = s.busy_changed || (s.updated.is_some() && (!s.polled_once || s.last_polled_updated != s.updated));
             if s.busy || changed {
                 priority.push((!s.busy, std::cmp::Reverse(s.recency), id));
             } else if !s.polled_once || s.baseline || s.updated.is_none() {
@@ -239,6 +243,7 @@ impl OpenCodeWatcher {
             );
             s.baseline = false;
             s.polled_once = true;
+            s.busy_changed = false;
             s.last_polled_updated = s.updated;
             if s.parser.is_own_inference() {
                 s.pending_start = None;
@@ -848,11 +853,12 @@ mod project_tests {
         assert_eq!(polled.first().map(String::as_str), Some("/api/session/ses_live/context"));
         assert!(events.lock().unwrap().iter().any(|e| e.session_id == "opencode:ses_live" && e.kind == Kind::Prompt));
 
-        // Once ses_live becomes idle and its updated timestamp does not change, subsequent ticks skip its context poll.
+        // Once ses_live becomes idle (even if updated timestamp did not advance!), it gets one final poll to capture TurnEnd, then stops repolling.
         let idle_list = json!({"data": [
-            {"id": "ses_live", "time": {"created": now, "updated": now + 10, "busy": now, "idle": now + 10}}
+            {"id": "ses_live", "time": {"created": now, "updated": now, "busy": now, "idle": now + 10}}
         ]});
         w.poll_with(&mut |p| Ok(if p == "/api/session" { idle_list.clone() } else { json!({"data":[{"id": "i1", "type": "idle", "time": {"created": now + 10}}]}) }));
+        assert!(events.lock().unwrap().iter().any(|e| e.session_id == "opencode:ses_live" && e.kind == Kind::TurnEnd), "busy->idle transition must still poll once even with unchanged updated");
         let mut repolled = Vec::new();
         w.poll_with(&mut |p| {
             if p == "/api/session" { Ok(idle_list.clone()) }

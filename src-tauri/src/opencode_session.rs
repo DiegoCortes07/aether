@@ -161,7 +161,7 @@ fn truncate(s: &str, max: usize) -> String {
 }
 
 fn user_text(v: &Value) -> Option<String> {
-    if let Some(s) = v["text"].as_str() {
+    if let Some(s) = v["text"].as_str().filter(|s| !s.is_empty()) {
         return Some(s.to_owned());
     }
     let parts: String = v["content"].as_array().into_iter().flatten()
