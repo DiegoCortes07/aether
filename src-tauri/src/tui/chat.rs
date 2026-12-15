@@ -24,6 +24,8 @@
 //! Colour in an answer. Headings and bullets take the colour of their level (lavender, cyan, emerald), a numbered item
 //! keeps its number in cyan, `**bold**` is gold, `` `code` `` a cyan chip, a quote italic behind a bar, and a fenced block
 //! colours its strings, numbers, comments and (in a named language) keywords. Colour never changes the text of a row.
+//! Every model gets them: the marks AETHER's voice asks for and one left out (the conclusion, the labels, the names of
+//! code, the room between the parts) are added when its words are drawn, and only then (`dress`).
 //!
 //! Activity (2026-12-09: «rediseñar el árbol de herramientas del turno»). The calls a turn makes one after another are
 //! one row in the conversation, in the user's words: `▸ 14 pasos · agentes, sesiones, git y más`, and « · 1 falló» when
@@ -107,6 +109,7 @@ use std::hash::{Hash, Hasher};
 
 mod panel;
 mod details;
+mod dress;
 mod brief;
 pub(super) mod code_view;
 mod speakers;
@@ -126,6 +129,7 @@ pub(super) use panel::{Panel, Request, Submit, QUIT_WAIT};
 pub(super) use panel::InspectorMemory;
 pub(super) use selector::Pick;
 pub(super) use usage_card::UsageCard;
+use dress::{dress, Part};
 use panel::{Activity, Waiting};
 #[cfg(test)]
 pub(super) use panel::Engine;
@@ -554,7 +558,7 @@ impl Laid {
         if !can_reuse {
             self.draft_prefix = safe_draft_split(text).map(|cut| {
                 let prefix_body = &text[..cut - 1];
-                let mut lines = markdown(prefix_body, inner, Paper::CHAT);
+                let mut lines = spoken(prefix_body, Part { opens: true, goes_on: true }, inner);
                 let in_footer = contains_ascii_ci(prefix_body, b"fuentes") && mute_sources_footer_checked(&mut lines);
                 let lines = said(lines);
                 DraftPrefix { width, prefix: text[..cut].to_owned(), lines, in_footer }
@@ -564,7 +568,7 @@ impl Laid {
             let tail = &text[dp.prefix.len()..];
             if let Some(rel_cut) = safe_draft_split(tail) {
                 let add_body = &tail[..rel_cut - 1];
-                let mut add_lines = markdown(add_body, inner, Paper::CHAT);
+                let mut add_lines = if dp.in_footer { markdown(add_body, inner, Paper::CHAT) } else { spoken(add_body, Part { opens: false, goes_on: true }, inner) };
                 if dp.in_footer {
                     mute_all(&mut add_lines);
                 } else if contains_ascii_ci(add_body, b"fuentes") && mute_sources_footer_checked(&mut add_lines) {
@@ -575,7 +579,7 @@ impl Laid {
             }
             let active = &text[dp.prefix.len()..];
             let shown = provisional(active);
-            let mut tail_lines = markdown(&shown, inner, Paper::CHAT);
+            let mut tail_lines = if dp.in_footer { markdown(&shown, inner, Paper::CHAT) } else { spoken(&shown, Part { opens: false, goes_on: false }, inner) };
             if dp.in_footer {
                 mute_all(&mut tail_lines);
             } else if contains_ascii_ci(&shown, b"fuentes") {
@@ -588,7 +592,7 @@ impl Laid {
             out
         } else {
             let shown = provisional(text);
-            let mut lines = markdown(&shown, inner, Paper::CHAT);
+            let mut lines = spoken(&shown, Part::WHOLE, inner);
             if contains_ascii_ci(&shown, b"fuentes") {
                 mute_sources_footer(&mut lines);
             }
@@ -1700,7 +1704,10 @@ fn numbered(body: &str) -> Option<(&str, &str)> {
 ///   number, in bold cyan.
 /// - `> ` is a quote: italic behind a bar. A line of only `---`, `***` or `___` is a faint rule.
 /// - `**bold**` is bold gold and `` `code` `` a cyan chip, inline. Anything else is plain text.
+///
+/// The marks a model left out are there too (`dress`): the answer of any of them has the same look.
 fn answer_body(text: &str, inner: usize, headings: &mut Vec<details::Heading>) -> Vec<Line<'static>> {
+    let text = &*dress(text, Part::WHOLE);
     let mut lines = markdown_tracked(text, inner, Paper::CHAT, Some(headings));
     details::eligible(text, lines.len(), headings);
     // Decoration belongs only to final prose, never to the shared detail/approval renderer.
@@ -1711,6 +1718,11 @@ fn answer_body(text: &str, inner: usize, headings: &mut Vec<details::Heading>) -
         mute_sources_footer(&mut lines);
     }
     lines
+}
+
+/// The rows of a piece of what AETHER says on the way to its answer, in the look of the answer.
+fn spoken(text: &str, part: Part, inner: usize) -> Vec<Line<'static>> {
+    markdown(&dress(text, part), inner, Paper::CHAT)
 }
 
 fn mute_all(lines: &mut [Line<'static>]) {
@@ -2500,7 +2512,7 @@ fn entry_lines(entry: &Entry, width: usize, place: Place, hits: &mut Vec<selecto
         // both are `lay`'s, since they are about the turn and not about these rows.
         Entry::Aether { text, is_final: true } => said(answer_body(text, inner, headings)),
         Entry::Aether { text, is_final: false } if place.draft => {
-            let mut lines = markdown(&provisional(text), inner, Paper::CHAT);
+            let mut lines = spoken(&provisional(text), Part::WHOLE, inner);
             mute_sources_footer(&mut lines);
             let mut lines = said(lines);
             push_cursor(&mut lines);
@@ -2509,7 +2521,7 @@ fn entry_lines(entry: &Entry, width: usize, place: Place, hits: &mut Vec<selecto
         // A step on the way, already closed: the rows its draft had, all in grey, so nothing moves when it closes and it
         // does not compete with the answer.
         Entry::Aether { text, is_final: false } => {
-            let mut lines = markdown(text, inner, Paper::CHAT);
+            let mut lines = spoken(text, Part::WHOLE, inner);
             for span in lines.iter_mut().flat_map(|line| &mut line.spans) { span.style = muted; }
             said(lines)
         }
