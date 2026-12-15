@@ -4966,8 +4966,8 @@ fn mode(state: &State) -> Span<'static> {
         // The help window wears the halo of a floating window, like the picker.
         Some(Modal::Legend) if state.doc().is_some() => return theme::badge("HANDOFF", theme::FOCUS),
         Some(Modal::Legend) => return theme::badge("AYUDA", theme::FOCUS),
-        Some(Modal::Provider | Modal::Effort) => return theme::badge("PROVEEDOR", theme::FOCUS),
-        Some(Modal::Choice) => return theme::badge("SELECTOR", theme::FOCUS),
+        // One word for every list where something is chosen: the models, a command's values, what to launch.
+        Some(Modal::Provider | Modal::Effort | Modal::Choice) => return theme::badge("SELECTOR", theme::FOCUS),
         None => {}
     }
     if state.secret.is_some() {

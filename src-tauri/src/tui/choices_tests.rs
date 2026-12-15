@@ -79,11 +79,12 @@ fn light(terminal: &Terminal<TestBackend>) -> bool {
 fn bare_theme_lists_the_palettes_with_the_one_in_use_under_the_cursor() {
     let frame = screen(&bare_terminal(command("theme")));
     assert!(titled(&frame, "theme"), "{frame}");
-    let rows: Vec<usize> = ["❯ constelación · oscuro, el predeterminado (actual)", "  alto-contraste · ", "  claro · fondo claro"]
+    let rows: Vec<(usize, &str)> = ["❯ constelación ", "  alto-contraste ", "  claro "]
         .iter()
-        .map(|row| frame.lines().position(|l| l.contains(&format!("│{row}"))).unwrap_or_else(|| panic!("no row «{row}»\n{frame}")))
+        .map(|row| frame.lines().enumerate().find(|(_, l)| l.contains(&format!("│ {row}"))).unwrap_or_else(|| panic!("no row «{row}»\n{frame}")))
         .collect();
-    assert!(rows.windows(2).all(|w| w[1] == w[0] + 1), "{frame}");
+    assert!(rows.windows(2).all(|w| w[1].0 == w[0].0 + 1), "{frame}");
+    assert!(rows[0].1.contains("oscuro, el predeterminado") && rows[0].1.contains("✓ actual") && !rows[1].1.contains("✓") && rows[2].1.contains("fondo claro"), "{frame}");
     assert_eq!(theme::active_theme(), "constelación", "opening changes nothing");
 }
 
@@ -91,7 +92,7 @@ fn bare_theme_lists_the_palettes_with_the_one_in_use_under_the_cursor() {
 fn moving_in_the_theme_selector_previews_the_row_and_esc_goes_back_to_the_theme_in_use() {
     let moved = bare_terminal([command("theme"), vec![press(KeyCode::Down), press(KeyCode::Down)]].concat());
     assert!(light(&moved), "the cursor on «claro» paints the screen in it");
-    assert!(screen(&moved).contains("│❯ claro"), "{}", screen(&moved));
+    assert!(screen(&moved).contains("│ ❯ claro"), "{}", screen(&moved));
     let cancelled = bare_terminal([command("theme"), vec![press(KeyCode::Char('j')), press(KeyCode::Char('j')), esc()]].concat());
     assert!(!light(&cancelled), "Esc puts the theme in use back");
     assert_eq!(theme::active_theme(), "constelación");
@@ -117,8 +118,9 @@ fn bare_key_lists_the_engines_and_enter_asks_for_the_key_of_the_row_in_the_hidde
     let (_dir, db, panel) = key_chat(&store);
     let listed = run_chat(panel, command("key"));
     assert!(titled(&listed, "key"), "{listed}");
-    assert!(listed.contains("│❯ DeepSeek · "), "the first engine under the cursor:\n{listed}");
-    assert!(listed.contains("OpenCode Go · solo para ver su cuota"), "{listed}");
+    let row = |label: &str| listed.lines().find(|l| l.contains(&format!(" {label}  "))).unwrap_or_else(|| panic!("no {label}\n{listed}"));
+    assert!(row("DeepSeek").contains("│ ❯ "), "the first engine under the cursor:\n{listed}");
+    assert!(row("OpenCode Go").contains("solo para ver su cuota"), "{listed}");
     let (_dir2, _db2, panel) = key_chat(&store);
     let asking = run_chat(panel, [command("key"), vec![enter()]].concat());
     assert!(no_selector(&asking), "{asking}");
@@ -176,7 +178,7 @@ fn a_verb_row_opens_its_values_and_esc_goes_back_to_the_verb_then_closes() {
     assert!(titled(&deeper, "cuotas quitar"), "Enter on «quitar» lists the quotas on screen:\n{deeper}");
     assert!(deeper.contains(provider::CHOICE_BACK_HINT), "{deeper}");
     let back = chat_screen([command("cuotas"), vec![enter(), esc()]].concat());
-    assert!(back.contains("│❯ quitar"), "Esc comes back to the row that opened it:\n{back}");
+    assert!(back.contains("│ ❯ quitar"), "Esc comes back to the row that opened it:\n{back}");
     let closed = chat_screen([command("cuotas"), vec![enter(), esc(), esc()]].concat());
     assert!(no_selector(&closed), "{closed}");
 }
@@ -293,7 +295,7 @@ fn autonomy_set_walks_flag_then_on_or_off() {
     assert!(titled(&frame, "autonomy set"), "{frame}");
     let flag = chat_screen([command("autonomy"), vec![press(KeyCode::Down), press(KeyCode::Down), press(KeyCode::Down), enter(), enter()]].concat());
     assert!(titled(&flag, "autonomy set enabled"), "{flag}");
-    assert!(flag.contains("│❯ on"), "{flag}");
+    assert!(flag.contains("│ ❯ on"), "{flag}");
 }
 
 // ---- on/off and toggles: /edits, /interfaz, /planet; and /plan, /live, /copy, which act alone ------------------
@@ -301,7 +303,7 @@ fn autonomy_set_walks_flag_then_on_or_off() {
 #[test]
 fn on_off_commands_mark_the_state_in_use_and_enter_switches_it() {
     let frame = chat_screen(command("edits"));
-    assert!(frame.contains("off · apaga (actual)"), "edits start off:\n{frame}");
+    assert!(frame.lines().any(|l| l.contains("│ ❯ off ") && l.contains("apaga") && l.contains("✓ actual")), "edits start off:\n{frame}");
     // The cursor starts on the state in use (off); the row above it is on.
     let on = chat_screen([command("edits"), vec![press(KeyCode::Up), enter()]].concat());
     assert!(no_selector(&on), "{on}");
@@ -323,9 +325,9 @@ fn commands_whose_bare_form_acts_keep_acting_and_open_no_selector() {
 
 #[test]
 fn toggle_commands_list_their_values() {
-    for (word, row) in [("interfaz", "riel · Riel · Órbita"), ("planet", "corazón · "), ("edits", "on · enciende"), ("theme", "claro · fondo claro")] {
+    for (word, value, about) in [("interfaz", "riel", "Riel · Órbita"), ("planet", "corazón", ""), ("edits", "on", "enciende"), ("theme", "claro", "fondo claro")] {
         let frame = chat_screen(command(word));
-        assert!(titled(&frame, word) && frame.contains(row), "/{word}: «{row}»\n{frame}");
+        assert!(titled(&frame, word) && frame.lines().any(|l| l.contains(&format!(" {value}  ")) && l.contains(about)), "/{word}: «{value}»\n{frame}");
     }
 }
 

@@ -244,7 +244,7 @@ fn the_mode_badge_says_what_the_keys_do() {
     assert_eq!(badge(&command), "CMD");
     let mut modal = State::default();
     modal.handle(KeyEvent::from(KeyCode::Char('m')));
-    assert_eq!(badge(&modal), "PROVEEDOR");
+    assert_eq!(badge(&modal), "SELECTOR");
 }
 
 #[test]
@@ -288,7 +288,7 @@ fn open_modal_shows_its_keys_on_the_input_line() {
     let mut state = State::default();
     state.handle(KeyEvent::from(KeyCode::Char('m')));
     let hint = screen(&drawn(120, 30, &state)).lines().last().map(input_part).unwrap().trim_end().to_owned();
-    assert_eq!(words(&hint), "PROVEEDOR j k mover Enter elegir Esc cerrar");
+    assert_eq!(words(&hint), "SELECTOR j k mover Enter elegir Esc cerrar");
 }
 
 #[test]
@@ -1307,7 +1307,7 @@ mod board_tests {
         use crossterm::event::MouseEventKind;
         let mut seen = Vec::new();
         let (_, text) = run_with(vec![Some(press(KeyCode::Char('m'))), mouse_event(MouseEventKind::ScrollDown, (3, 5)), mouse_event(MouseEventKind::ScrollDown, (3, 5)), Some(ctrl_c())], one_board(), &mut seen);
-        assert!(text.contains("❯ openai"), "the wheel moved the cursor two engines down\n{text}");
+        assert!(text.lines().any(|l| l.contains('❯') && l.contains(" openai ")), "the wheel moved the cursor two engines down\n{text}");
         // A click on a row selects it; a click outside closes the modal without touching the focus.
         let mut terminal = Terminal::new(TestBackend::new(260, 30)).unwrap();
         let mut open = State::default();
@@ -1315,11 +1315,11 @@ mod board_tests {
         terminal.draw(|f| render(f, &open, None)).unwrap();
         let text = screen(&terminal);
         let (x, y) = {
-            let (y, row) = text.lines().enumerate().find(|(_, r)| r.contains("deepseek:")).unwrap();
-            (row[..row.find("deepseek:").unwrap()].chars().count() as u16, y as u16)
+            let (y, row) = text.lines().enumerate().find(|(_, r)| r.contains(" deepseek ")).unwrap();
+            (row[..row.find(" deepseek ").unwrap()].chars().count() as u16, y as u16)
         };
         let (_, text) = run_with(vec![Some(press(KeyCode::Char('m'))), left_click((x, y)), Some(ctrl_c())], one_board(), &mut seen);
-        assert!(text.contains("❯ deepseek"), "{text}");
+        assert!(text.lines().any(|l| l.contains('❯') && l.contains(" deepseek ")), "{text}");
         let (_, text) = run_with(vec![Some(press(KeyCode::Char('m'))), left_click((200, 20)), Some(ctrl_c())], one_board(), &mut seen);
         assert!(!text.contains("Proveedor"), "a click outside closed the modal\n{text}");
         assert!(text.lines().last().map(input_part).unwrap().starts_with(" NORMAL "), "and did not focus the input\n{text}");
@@ -1663,7 +1663,7 @@ fn colon_provider_enter_opens_the_same_modal() {
     let text = last_screen(80, 24, events);
     assert!(text.contains("Proveedor") && text.contains("deepseek"), "{text}");
     let last = text.lines().last().map(input_part).unwrap();
-    assert!(last.starts_with(" PROVEEDOR ") && last.contains("cerrar"), "{text}");
+    assert!(last.starts_with(" SELECTOR ") && last.contains("cerrar"), "{text}");
 }
 
 #[test]
@@ -1673,7 +1673,7 @@ fn other_commands_and_provider_with_arguments_do_not_open_the_modal() {
         events.extend(chars(command));
         events.extend([press(KeyCode::Enter), ctrl_c()]);
         let text = last_screen(80, 24, events);
-        assert!(!text.contains("Selección actual"), "{command}\n{text}");
+        assert!(!text.contains("╭ Proveedor ─"), "{command}\n{text}");
     }
 }
 
@@ -1707,12 +1707,12 @@ fn enter_shows_the_fixed_footer_and_keeps_the_modal_open() {
 fn esc_and_q_close_the_modal_and_ctrl_c_quits_from_it_with_a_second_press() {
     for close in [KeyCode::Esc, KeyCode::Char('q')] {
         let text = last_screen(80, 24, vec![press(KeyCode::Char('m')), press(close), ctrl_c()]);
-        assert!(!text.contains("Selección actual") && text.contains("Radar"), "{text}");
+        assert!(!text.contains("╭ Proveedor ─") && text.contains("Radar"), "{text}");
     }
     // terminal-manager S7: under the modal the first Ctrl+C only arms the quit, the modal stays; the second quits.
     let armed = live_run(vec![Some(press(KeyCode::Char('m'))), None, Some(ctrl_c()), None, Some(scripted_quit())]);
     assert!(armed.contains("Selección actual"), "{armed}");
-    assert_eq!(words(armed.lines().last().map(input_part).unwrap()), "PROVEEDOR Pulsa Ctrl+C otra vez para salir");
+    assert_eq!(words(armed.lines().last().map(input_part).unwrap()), "SELECTOR Pulsa Ctrl+C otra vez para salir");
     live_run(vec![Some(press(KeyCode::Char('m'))), None, Some(ctrl_c()), None, Some(ctrl_c())]);
 }
 
@@ -1723,7 +1723,7 @@ fn the_modal_fits_the_narrow_terminals() {
         assert_eq!(text.lines().count(), usize::from(h));
         assert!(text.lines().all(|l| l.chars().count() == usize::from(w)));
         assert!(text.contains("claude") && text.contains("agy"), "{text}");
-        assert!(text.lines().last().map(input_part).unwrap().starts_with(" PROVEEDOR "), "the input row keeps its modal badge\n{text}");
+        assert!(text.lines().last().map(input_part).unwrap().starts_with(" SELECTOR "), "the input row keeps its modal badge\n{text}");
     }
 }
 
@@ -2522,7 +2522,7 @@ fn slash_provider_enter_opens_the_same_modal_from_navigation_and_from_the_chat_i
     events.extend([press(KeyCode::Enter), ctrl_c()]);
     let from_navigation = last_screen(80, 24, events);
     assert!(from_navigation.contains("Proveedor") && from_navigation.contains("deepseek"), "{from_navigation}");
-    assert!(from_navigation.lines().last().map(input_part).unwrap().starts_with(" PROVEEDOR "), "{from_navigation}");
+    assert!(from_navigation.lines().last().map(input_part).unwrap().starts_with(" SELECTOR "), "{from_navigation}");
     // Input focus: the typed line `/provider` is a command, not a chat message.
     let mut events = vec![press(KeyCode::Char('i'))];
     events.extend(chars("/provider"));
@@ -2537,7 +2537,7 @@ fn a_line_that_merely_contains_slash_provider_is_not_a_command() {
     events.extend(chars("hola /provider"));
     events.extend([press(KeyCode::Enter), ctrl_c()]);
     let text = last_screen(80, 24, events);
-    assert!(!text.contains("Selección actual"), "{text}");
+    assert!(!text.contains("╭ Proveedor ─"), "{text}");
 }
 
 // ---------- helper dispatch: --observer-stop (S22) ----------
@@ -3303,8 +3303,9 @@ fn engine_rows(db: &std::path::Path) -> (String, usize) {
     (memory.engine_settings().engine, memory.audit_list(50).iter().filter(|e| e.action_kind == "engine_settings").count())
 }
 
+/// The row of provider `label` in step 1: its name after its icon, then its columns.
 fn row_of<'a>(frame: &'a str, label: &str) -> &'a str {
-    frame.lines().find(|l| l.contains(&format!("{label}:")) || l.contains(&format!("{label} (actual):"))).unwrap_or_else(|| panic!("no {label} row in\n{frame}"))
+    frame.lines().find(|l| l.contains(&format!(" {label}  ")) && (l.contains('●') || l.contains('○') || l.contains('✕'))).unwrap_or_else(|| panic!("no {label} row in\n{frame}"))
 }
 
 /// `m`, then `down` presses of `j`, then Enter.
@@ -3319,7 +3320,7 @@ fn pick_row(down: usize) -> Vec<Event> {
 fn the_modal_shows_the_real_capabilities_and_the_saved_engine_when_there_is_a_chat() {
     let (_dir, _db, panel) = key_chat(&Arc::new(FakeStore::default()));
     let frame = run_chat(panel, vec![press(KeyCode::Char('m'))]);
-    assert!(row_of(&frame, "auto").contains("(actual)"), "{frame}");
+    assert!(row_of(&frame, "auto").contains("✓ actual"), "{frame}");
     assert!(row_of(&frame, "deepseek").contains("Sin clave."), "{frame}");
     assert!(row_of(&frame, "agy").contains("CLI no encontrada."), "{frame}");
     for engine in ["claude", "openai"] {
@@ -3338,7 +3339,7 @@ fn the_slash_provider_command_opens_the_same_real_modal() {
     let (_dir, _db, panel) = key_chat(&Arc::new(FakeStore::default()));
     let frame = run_chat(panel, command("provider"));
     assert!(row_of(&frame, "deepseek").contains("Sin clave."), "{frame}");
-    assert!(row_of(&frame, "auto").contains("(actual)"), "{frame}");
+    assert!(row_of(&frame, "auto").contains("✓ actual"), "{frame}");
 }
 
 #[test]
@@ -3369,7 +3370,7 @@ fn enter_on_agy_then_its_default_model_and_on_deepseek_saves_one_audited_row_eac
     events.extend([press(KeyCode::Char('m')), press(KeyCode::Enter)]);
     let frame = run_chat(panel, events);
     assert_eq!(engine_rows(&db), ("auto".into(), 2));
-    assert!(frame.contains("Proveedor: auto") && !frame.contains("Selección actual"), "{frame}");
+    assert!(frame.contains("Proveedor: auto") && !frame.contains("╭ Proveedor ─"), "{frame}");
 }
 
 #[test]
@@ -3389,7 +3390,7 @@ fn enter_on_claude_or_openai_then_a_model_saves_one_audited_row_and_the_header_f
 fn without_a_chat_the_modal_keeps_the_unchecked_picker_and_enter_only_shows_the_footer() {
     let text = last_screen(80, 24, vec![press(KeyCode::Char('m')), press(KeyCode::Enter), ctrl_c()]);
     assert!(text.contains("Selección actual: no disponible en la terminal") && text.contains(provider::CHOOSE_LATER), "{text}");
-    assert!(!text.contains("(actual)") && !text.contains("Sin clave"), "{text}");
+    assert!(!text.contains("✓ actual") && !text.contains("Sin clave"), "{text}");
 }
 
 // ---- T21b: the command preview (S28) -----------------------------------------------------------------------------
@@ -3541,7 +3542,7 @@ fn up_down_and_tab_in_the_loop_move_the_cursor_and_complete_the_line() {
     events.extend(chars("/"));
     events.extend([press(KeyCode::Down), press(KeyCode::Down), ctrl_c()]);
     let text = last_screen(80, 24, events);
-    let chosen: Vec<&str> = text.lines().filter(|l| l.contains("│❯ /")).collect();
+    let chosen: Vec<&str> = text.lines().filter(|l| l.contains("│ ❯ /")).collect();
     assert!(chosen.len() == 1 && chosen[0].contains("/login"), "{text}");
     let mut events = vec![press(KeyCode::Char('i'))];
     events.extend(chars("/pr"));
@@ -3567,7 +3568,7 @@ fn enter_on_a_partial_word_completes_it_in_the_loop_and_runs_nothing() {
     events.extend(chars("/pro"));
     events.push(press(KeyCode::Enter));
     let text = bare_chat_screen(events);
-    assert!(!text.contains("Comando desconocido") && !text.contains("Selección actual"), "nothing ran:
+    assert!(!text.contains("Comando desconocido") && !text.contains("╭ Proveedor ─"), "nothing ran:
 {text}");
     assert!(text.lines().last().map(input_part).unwrap().contains("/provider "), "the line was completed:
 {text}");
@@ -3839,7 +3840,7 @@ fn slash_down_down_enter_completes_login_and_the_next_enter_runs_it() {
 #[test]
 fn a_partial_provider_is_completed_by_enter_and_then_opens_the_modal() {
     let text = flow("/pr", &[KeyCode::Enter]);
-    assert!(!text.contains("Selección actual") && text.lines().last().map(input_part).unwrap().contains("/provider "), "{text}");
+    assert!(!text.contains("╭ Proveedor ─") && text.lines().last().map(input_part).unwrap().contains("/provider "), "{text}");
     let text = flow("/pr", &[KeyCode::Enter, KeyCode::Enter]);
     assert!(text.contains("Selección actual"), "{text}");
 }
@@ -3909,7 +3910,7 @@ fn the_modal_shows_the_real_availability_of_each_cli_and_writes_nothing_while_op
     let frame = run_chat(panel, vec![press(KeyCode::Char('m'))]);
     assert_eq!(listing(&home.0), before, "opening /provider must not create or change any file under the profile");
     assert!(row_of(&frame, "agy").contains("Disponible"), "{frame}");
-    assert!(row_of(&frame, "auto").contains("(actual)"), "{frame}");
+    assert!(row_of(&frame, "auto").contains("✓ actual"), "{frame}");
     assert!(row_of(&frame, "claude").contains("Disponible"), "{frame}");
     assert!(row_of(&frame, "openai").contains("CLI no encontrada."), "{frame}");
     assert!(row_of(&frame, "deepseek").contains("Sin clave."), "{frame}");
@@ -4107,7 +4108,7 @@ fn model_m_and_provider_without_arguments_open_the_same_provider_step() {
         for engine in ["auto", "claude", "openai", "deepseek", "agy"] {
             row_of(&frame, engine);
         }
-        assert!(row_of(&frame, "auto").contains("(actual)") && row_of(&frame, "deepseek").contains("Sin clave."), "real availability in step 1\n{frame}");
+        assert!(row_of(&frame, "auto").contains("✓ actual") && row_of(&frame, "deepseek").contains("Sin clave."), "real availability in step 1\n{frame}");
         assert!(!frame.contains("Comando desconocido") && !frame.contains("Modelo de "), "{frame}");
         assert_eq!(stored_pair(&db).2, 0, "opening saves nothing");
     }
@@ -4119,7 +4120,7 @@ fn enter_on_a_provider_closes_step_one_and_opens_that_providers_models_saving_no
         let (_d, db, panel) = key_chat(&Arc::new(FakeStore::default()));
         let frame = run_chat(panel, open_models_of(engine));
         assert!(frame.contains(first) && frame.contains(last), "{engine}: every model is listed\n{frame}");
-        assert!(!frame.contains("Selección actual") && !frame.contains("Sin clave."), "{engine}: step 1 is closed\n{frame}");
+        assert!(!frame.contains("╭ Proveedor ─") && !frame.contains("Sin clave."), "{engine}: step 1 is closed\n{frame}");
         assert!(frame.contains("predeterminado") && frame.contains("Enter guarda"), "{engine}\n{frame}");
         assert_eq!(stored_pair(&db), ("auto".into(), Default::default(), 0), "{engine}: nothing is saved until a model is chosen");
     }
@@ -4133,7 +4134,7 @@ fn enter_in_the_model_step_saves_provider_and_model_together_closes_and_shows_bo
     let frame = run_chat(panel, events);
     let (engine, models, audits) = stored_pair(&db);
     assert_eq!((engine.as_str(), models.get("agy").map(String::as_str), audits), ("agy", Some("gemini-4-hydrogen-high"), 1), "one audited change");
-    assert!(!frame.contains("Enter guarda") && !frame.contains("Selección actual"), "the picker closed\n{frame}");
+    assert!(!frame.contains("Enter guarda") && !frame.contains("╭ Proveedor ─"), "the picker closed\n{frame}");
     assert!(header_row(&frame).contains("✦ AETHER · agy · gemini-4-hydrogen-high"), "{frame}");
     assert!(frame.contains("Proveedor: agy") && frame.contains("próximo turno"), "the note and the header agree in the same redraw\n{frame}");
 }
@@ -4146,8 +4147,8 @@ fn the_model_step_starts_on_the_saved_model_and_marks_it_actual() {
     events.extend(open_models_of("deepseek"));
     let frame = run_chat(panel, events);
     let cursor = frame.lines().find(|l| l.contains('❯') && l.contains("deepseek-v4-pro")).unwrap_or_else(|| panic!("the cursor starts on the saved model\n{frame}"));
-    assert!(cursor.contains("(actual)"), "{cursor}");
-    assert!(frame.lines().any(|l| l.contains("deepseek-flash") && l.contains("(predeterminado)") && !l.contains("(actual)")), "{frame}");
+    assert!(cursor.contains("✓ actual"), "{cursor}");
+    assert!(frame.lines().any(|l| l.contains("deepseek-flash") && l.contains("predeterminado") && !l.contains("✓ actual")), "{frame}");
 }
 
 #[test]
@@ -4156,13 +4157,13 @@ fn esc_in_the_model_step_goes_back_to_the_providers_on_the_one_opened_and_a_seco
     let mut events = open_models_of("deepseek");
     events.push(press(KeyCode::Esc));
     let back = run_chat(panel, events.clone());
-    assert!(back.lines().any(|l| l.contains('❯') && l.contains("deepseek:")), "step 1 again, cursor on deepseek\n{back}");
+    assert!(back.lines().any(|l| l.contains('❯') && l.contains(" deepseek ")), "step 1 again, cursor on deepseek\n{back}");
     assert!(!back.contains("Enter guarda"), "{back}");
     assert_eq!(stored_pair(&db).2, 0, "backing out saves nothing");
     let (_d, db, panel) = key_chat(&Arc::new(FakeStore::default()));
     events.push(press(KeyCode::Esc));
     let closed = run_chat(panel, events);
-    assert!(!closed.contains("Enter guarda") && !closed.contains("Selección actual") && !closed.contains("deepseek:"), "Esc in step 1 closes\n{closed}");
+    assert!(!closed.contains("Enter guarda") && !closed.contains("╭ Proveedor ─") && !closed.contains("Sin clave."), "Esc in step 1 closes\n{closed}");
     assert_eq!(stored_pair(&db).2, 0);
 }
 
@@ -4176,7 +4177,7 @@ fn choosing_auto_saves_at_once_and_closes_without_a_model_step() {
     events.push(press(KeyCode::Enter));
     let frame = run_chat(panel, events);
     assert_eq!(stored_pair(&db).0, "auto");
-    assert!(frame.contains("Proveedor: auto") && !frame.contains("Enter guarda") && !frame.contains("Selección actual"), "{frame}");
+    assert!(frame.contains("Proveedor: auto") && !frame.contains("Enter guarda") && !frame.contains("╭ Proveedor ─"), "{frame}");
     assert!(header_row(&frame).contains("auto→"), "{frame}");
 }
 
@@ -4251,8 +4252,8 @@ fn a_stored_claude_alias_starts_step_two_on_its_full_name_marked_actual_and_the_
         events.extend(open_models_of("claude"));
         let frame = run_chat(panel, events);
         let cursor = frame.lines().find(|l| l.contains('❯') && l.contains(full)).unwrap_or_else(|| panic!("{alias}: cursor on {full}\n{frame}"));
-        assert!(cursor.contains("(actual)"), "{cursor}");
-        assert_eq!(frame.matches("(actual)").count(), 1, "{frame}");
+        assert!(cursor.contains("✓ actual"), "{cursor}");
+        assert_eq!(frame.matches("✓ actual").count(), 1, "{frame}");
         assert!(header_row(&frame).contains(&format!("claude · {full}")), "{frame}");
         assert_eq!(stored_pair(&db).1.get("claude").map(String::as_str), Some(alias), "opening the picker keeps the stored row");
     }
@@ -4263,7 +4264,7 @@ fn without_a_chat_effort_answers_in_the_chat_and_opens_no_picker() {
     for line in ["effort", "effort high"] {
         let text = bare_chat_screen(command(line));
         assert!(text.contains("Sin chat no hay modelo que cambiar."), "{line}: with no engine it says what /model says\n{text}");
-        assert!(!text.contains("Selección actual") && !text.contains("Enter guarda"), "{line}: no modal\n{text}");
+        assert!(!text.contains("╭ Proveedor ─") && !text.contains("Enter guarda"), "{line}: no modal\n{text}");
     }
 }
 
@@ -4313,9 +4314,9 @@ fn effort_run(setup: &[&str], events: Vec<Event>) -> EffortRun {
     EffortRun { frame, efforts, models, audits: audits - baseline }
 }
 
-/// The line of the modal that holds `text` right after its left border (`│`), so the radar and the chat beside it never match.
+/// The line of the modal that holds `text` a free cell after its left border (`│`), so the radar and the chat beside it never match.
 fn modal_row<'a>(frame: &'a str, text: &str) -> &'a str {
-    frame.lines().find(|l| l.contains(&format!("│{text}"))).unwrap_or_else(|| panic!("no modal row «{text}» in\n{frame}"))
+    frame.lines().find(|l| l.contains(&format!("│ {text}"))).unwrap_or_else(|| panic!("no modal row «{text}» in\n{frame}"))
 }
 
 fn the_modal_is_closed(frame: &str) {
@@ -4330,24 +4331,25 @@ fn downs(n: usize) -> Vec<Event> {
 fn bare_effort_opens_a_picker_with_the_levels_marks_and_the_cursor_on_the_current_effort_saving_nothing() {
     let run = effort_run(&["provider claude"], command("effort"));
     assert!(run.frame.contains("Esfuerzo · claude · Claude Sonnet 5.5"), "{}", run.frame);
-    let rows: Vec<usize> = ["  low", "  medium", "❯ high (predeterminado) (actual)", "  xhigh", "  max", "  default"]
+    let rows: Vec<usize> = ["  low ", "  medium ", "❯ high ", "  xhigh ", "  max ", "  default "]
         .iter()
-        .map(|text| run.frame.lines().position(|l| l.contains(&format!("│{text}"))).unwrap_or_else(|| panic!("no row «{text}»\n{}", run.frame)))
+        .map(|text| run.frame.lines().position(|l| l.contains(&format!("│ {text}"))).unwrap_or_else(|| panic!("no row «{text}»\n{}", run.frame)))
         .collect();
     assert!(rows.windows(2).all(|w| w[1] == w[0] + 1), "the levels in table order, then default, one per line: {rows:?}\n{}", run.frame);
-    assert_eq!(run.frame.matches("(actual)").count(), 1, "{}", run.frame);
+    assert!(modal_row(&run.frame, "❯ high ").contains("predeterminado  ✓ actual"), "{}", run.frame);
+    assert_eq!(run.frame.matches("✓ actual").count(), 1, "{}", run.frame);
     assert!(modal_row(&run.frame, "  default").contains("predeterminado del modelo"), "{}", run.frame);
     assert!(run.frame.contains("Enter guarda · Esc cierra"), "the keys of the modal:\n{}", run.frame);
-    assert!(!run.frame.contains("Esfuerzo de claude") && !run.frame.contains("Selección actual"), "the levels are rows, not a chat line:\n{}", run.frame);
+    assert!(!run.frame.contains("Esfuerzo de claude") && !run.frame.contains("╭ Proveedor ─"), "the levels are rows, not a chat line:\n{}", run.frame);
     assert!(run.efforts.is_empty() && run.audits == 0, "opening saves nothing");
 }
 
 #[test]
 fn the_picker_starts_on_the_saved_effort_and_the_default_mark_stays_on_the_table_default() {
     let run = effort_run(&["provider claude", "effort max"], command("effort"));
-    modal_row(&run.frame, "❯ max (actual)");
-    modal_row(&run.frame, "  high (predeterminado)");
-    assert_eq!(run.frame.matches("(actual)").count(), 1, "{}", run.frame);
+    assert!(modal_row(&run.frame, "❯ max ").contains("✓ actual"), "{}", run.frame);
+    assert!(modal_row(&run.frame, "  high ").contains("predeterminado"), "{}", run.frame);
+    assert_eq!(run.frame.matches("✓ actual").count(), 1, "{}", run.frame);
 }
 
 #[test]
@@ -4376,7 +4378,7 @@ fn enter_on_the_default_row_forgets_the_saved_level_like_effort_default() {
 fn esc_closes_the_effort_picker_saving_nothing_and_never_returns_to_the_providers() {
     let run = effort_run(&["provider claude"], [command("effort"), downs(1), vec![press(KeyCode::Esc)]].concat());
     the_modal_is_closed(&run.frame);
-    assert!(!run.frame.contains("Selección actual"), "Esc is a close here, not a step back:\n{}", run.frame);
+    assert!(!run.frame.contains("╭ Proveedor ─"), "Esc is a close here, not a step back:\n{}", run.frame);
     assert!(run.efforts.is_empty() && run.audits == 0);
     assert!(!run.frame.contains("Esfuerzo de claude"), "{}", run.frame);
 }
@@ -4397,11 +4399,11 @@ fn on_agy_the_rows_are_the_levels_without_a_default_row_and_enter_switches_the_m
     let setup = ["provider agy", "model gemini-4-hydrogen-medium"];
     let run = effort_run(&setup, command("effort"));
     assert!(run.frame.contains("Esfuerzo · agy · Gemini 4 Hydrogen (Medium)"), "{}", run.frame);
-    for text in ["  low", "❯ medium (actual)", "  high", "  xhigh"] {
-        let row = modal_row(&run.frame, text);
-        assert!(row.split('│').any(|cell| cell.trim_end() == text), "unexpected effort label:\n{row}");
+    for (text, mark) in [("  low ", ""), ("❯ medium ", "✓ actual"), ("  high ", ""), ("  xhigh ", "")] {
+        let row = modal_row(&run.frame, text).split('│').find(|cell| cell.starts_with(&format!(" {text}"))).unwrap();
+        assert_eq!(row.trim_start_matches(&format!(" {text}")).trim_matches(|c| c == ' ' || c == '━'), mark, "only the level, its meter and its mark:\n{row}");
     }
-    assert!(!run.frame.contains("│  default") && !run.frame.contains("│❯ default"), "AGY has no default row:\n{}", run.frame);
+    assert!(!run.frame.contains("│   default") && !run.frame.contains("│ ❯ default"), "AGY has no default row:\n{}", run.frame);
     let run = effort_run(&setup, [command("effort"), downs(1), vec![press(KeyCode::Enter)]].concat());
     the_modal_is_closed(&run.frame);
     assert_eq!(run.models.get("agy").map(String::as_str), Some("gemini-4-hydrogen-high"));
@@ -4414,7 +4416,7 @@ fn on_agy_the_rows_are_the_levels_without_a_default_row_and_enter_switches_the_m
 fn up_down_j_k_the_wheel_and_a_click_move_the_effort_cursor_and_nothing_is_saved() {
     use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
     let moved = |keys: Vec<Event>| effort_run(&["provider claude"], [command("effort"), keys].concat());
-    let cursor = |run: &EffortRun| modal_row(&run.frame, "❯ ").split("│❯ ").nth(1).unwrap().split_whitespace().next().unwrap().to_owned();
+    let cursor = |run: &EffortRun| modal_row(&run.frame, "❯ ").split("│ ❯ ").nth(1).unwrap().split_whitespace().next().unwrap().to_owned();
     assert_eq!(cursor(&moved(vec![])), "high");
     assert_eq!(cursor(&moved(vec![press(KeyCode::Up)])), "medium");
     assert_eq!(cursor(&moved(vec![press(KeyCode::Char('k')), press(KeyCode::Char('k')), press(KeyCode::Up)])), "low", "it clamps at the first row");
@@ -4422,8 +4424,8 @@ fn up_down_j_k_the_wheel_and_a_click_move_the_effort_cursor_and_nothing_is_saved
     assert_eq!(cursor(&moved(downs(9))), "default", "it clamps at the last row");
     let first = moved(vec![]).frame;
     let at = |needle: &str, kind: MouseEventKind| {
-        let (y, row) = first.lines().enumerate().find(|(_, l)| l.contains(&format!("│{needle}"))).unwrap();
-        let column = row[..row.find(&format!("│{needle}")).unwrap()].chars().count() as u16 + 2;
+        let (y, row) = first.lines().enumerate().find(|(_, l)| l.contains(&format!("│ {needle}"))).unwrap();
+        let column = row[..row.find(&format!("│ {needle}")).unwrap()].chars().count() as u16 + 2;
         Event::Mouse(MouseEvent { kind, column, row: y as u16, modifiers: KeyModifiers::NONE })
     };
     let clicked = moved(vec![at("  max", MouseEventKind::Down(MouseButton::Left))]);
@@ -4447,8 +4449,7 @@ fn the_effort_picker_in_a_short_terminal_clips_keeps_the_cursor_and_says_what_is
     run_loop_chat(&mut terminal, one_at_a_time(|| Ok(queue.pop_front())), || None, |_| None, Some(panel), || {}, || {}).unwrap();
     let frame = screen(&terminal);
     assert!(frame.lines().any(|l| l.contains("❯ default")), "the cursor on the last row stays visible\n{frame}");
-    assert!(frame.contains("▲ ") && frame.contains(" más"), "the rows above are announced\n{frame}");
-    assert!(!frame.contains('▼'), "nothing is hidden below the last row\n{frame}");
+    assert!(frame.contains(" 6/6 ") && frame.contains('┃'), "where the window is in the list\n{frame}");
     assert!(frame.lines().all(|l| l.chars().count() <= 50), "{frame}");
 }
 
@@ -4481,11 +4482,11 @@ fn effort_opens_from_the_popup_and_from_a_trailing_space_and_the_text_forms_stil
 #[test]
 fn the_provider_and_model_pickers_behave_as_before_around_the_effort_picker() {
     let run = effort_run(&["provider claude"], [command("effort"), vec![press(KeyCode::Esc)], command("model")].concat());
-    assert!(run.frame.contains("Proveedor") && run.frame.contains("Selección actual") && !run.frame.contains("Esfuerzo ·"), "{}", run.frame);
+    assert!(run.frame.contains("Proveedor") && run.frame.contains("╭ Proveedor ─") && !run.frame.contains("Esfuerzo ·"), "{}", run.frame);
     let mut events = open_models_of("claude");
     events.push(press(KeyCode::Esc));
     let run = effort_run(&[], events);
-    assert!(run.frame.contains("Proveedor") && run.frame.contains("Selección actual"), "Esc in the model step still goes back to the providers\n{}", run.frame);
+    assert!(run.frame.contains("Proveedor") && run.frame.contains("╭ Proveedor ─"), "Esc in the model step still goes back to the providers\n{}", run.frame);
     assert!(run.efforts.is_empty());
 }
 
@@ -4521,7 +4522,7 @@ fn closing_the_help_never_reopens_the_picker_a_saved_model_left_in_its_second_st
         let mut events = chosen();
         events.extend([press(KeyCode::Char('?')), press(close)]);
         let closed = run_chat(panel, events);
-        assert!(!closed.contains("╭ Ayuda ─") && !closed.contains("Enter guarda") && !closed.contains("Selección actual"), "{close:?}: no window is left on screen\n{closed}");
+        assert!(!closed.contains("╭ Ayuda ─") && !closed.contains("Enter guarda") && !closed.contains("╭ Proveedor ─"), "{close:?}: no window is left on screen\n{closed}");
         assert!(closed.lines().last().map(input_part).unwrap().starts_with(" NORMAL "), "{close:?}\n{closed}");
         assert!(header_row(&closed).contains("✦ AETHER · agy"), "{close:?}: the model had been saved, so the picker was left in its model step\n{closed}");
     }

@@ -311,7 +311,7 @@ pub(super) fn html(buf: &Buffer) -> String {
             }
             let weight = if cell.modifier.contains(Modifier::BOLD) { ";font-weight:700" } else { "" };
             let dim = if cell.modifier.contains(Modifier::DIM) { ";opacity:.6" } else { "" };
-            let width = if wide { ";width:2ch;overflow:hidden" } else { "" };
+            let width = if wide { ";width:2ch" } else { "" };
             let symbol = cell.symbol().replace('&', "&amp;").replace('<', "&lt;");
             let _ = write!(out, "<span style=\"color:{fg};background:{bg}{weight}{dim}{width}\">{symbol}</span>");
         }
@@ -755,7 +755,7 @@ fn reader_preview() -> String {
 fn page(scenes: &[(String, String)]) -> String {
     let mut page = String::from(
         "<!doctype html><meta charset=\"utf-8\"><title>AETHER TUI</title><style>body{background:#05060b;color:#99a;font:13px system-ui;margin:24px}\
-         pre{font:15px/1.25 'Cascadia Mono','Cascadia Code',Consolas,monospace;display:inline-block;margin:6px 0 28px;border:1px solid #1c2030}pre span{display:inline-block;height:1.25em;vertical-align:top}h2{font-weight:500;margin:0}</style>",
+         pre{font:15px/1.25 'Cascadia Mono','Cascadia Code',Consolas,monospace;display:inline-block;margin:6px 0 28px;border:1px solid #1c2030}pre span{display:inline-block;width:1ch;height:1.25em;overflow:hidden;vertical-align:top}h2{font-weight:500;margin:0}</style>",
     );
     for (title, body) in scenes {
         let _ = write!(page, "<section><h2>{title}</h2>{body}</section>");

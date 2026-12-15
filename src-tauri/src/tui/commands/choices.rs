@@ -34,20 +34,37 @@ pub(crate) struct Choice {
     pub(crate) line: String,
     /// What the row says first (`claro`, `add`).
     pub(crate) label: String,
-    /// A few words on it.
+    /// A few words on it, the same kind of fact on every row.
     pub(crate) about: String,
-    /// The value in use (« (actual)»).
+    /// A second fact, in a column of its own.
+    pub(crate) more: String,
+    /// What Enter does with it, when every row would say the same: told once, under the list.
+    pub(crate) note: String,
+    /// The value in use.
     pub(crate) current: bool,
+    /// The engine or the program it stands for (`theme::identity`'s key), to wear its icon; empty for none.
+    pub(crate) brand: String,
+    /// Its label is a folder: its last part names it.
+    pub(crate) path: bool,
+    /// `about` is the state of an engine, as the provider picker says it.
+    pub(crate) state: bool,
     pub(crate) then: Then,
 }
 
-/// Marks after a row's words: one that opens more choices, one that is finished in the input.
-const NEXT_MARK: &str = " ›";
-const TYPE_MARK: &str = " …";
+impl Then {
+    /// The mark of a row Enter does not run: one that opens more choices, one that is finished in the input.
+    pub(crate) fn mark(self) -> &'static str {
+        match self {
+            Then::Run => "",
+            Then::Next => "›",
+            Then::Type => "…",
+        }
+    }
+}
 
 impl Choice {
     fn new(line: impl Into<String>, label: impl Into<String>, about: impl Into<String>, then: Then) -> Self {
-        Self { line: line.into(), label: label.into(), about: about.into(), current: false, then }
+        Self { line: line.into(), label: label.into(), about: about.into(), more: String::new(), note: String::new(), current: false, brand: String::new(), path: false, state: false, then }
     }
 
     fn run(line: impl Into<String>, label: impl Into<String>, about: impl Into<String>) -> Self {
@@ -59,16 +76,55 @@ impl Choice {
         self
     }
 
-    /// The text of its row: its words, what it does, « (actual)» on the value in use, and a mark when Enter does not run it.
+    fn note(mut self, note: impl Into<String>) -> Self {
+        self.note = note.into();
+        self
+    }
+
+    fn brand(mut self, brand: impl Into<String>) -> Self {
+        self.brand = brand.into();
+        self
+    }
+
+    /// A row named by a folder, and what Enter does with it.
+    fn folder(line: String, folder: &str, note: &str) -> Self {
+        Self { path: true, ..Self::run(line, folder, "").note(note) }
+    }
+
+    /// Its row as plain words: its label and what is said of it, the value in use and its mark after them.
+    #[cfg(test)]
     pub(crate) fn said(&self) -> String {
-        let about = if self.about.is_empty() { String::new() } else { format!(" · {}", self.about) };
+        let words = [&self.label, &self.about, &self.more].into_iter().filter(|text| !text.is_empty()).cloned().collect::<Vec<_>>().join(" · ");
         let current = if self.current { " (actual)" } else { "" };
-        let mark = match self.then {
-            Then::Run => "",
-            Then::Next => NEXT_MARK,
-            Then::Type => TYPE_MARK,
-        };
-        format!("{}{about}{current}{mark}", self.label)
+        let gap = if self.then.mark().is_empty() { "" } else { " " };
+        format!("{words}{current}{gap}{}", self.then.mark())
+    }
+}
+
+/// A saved conversation as `/resume` lists it.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Conversation {
+    /// The reference `/resume` takes.
+    pub(crate) id: String,
+    pub(crate) title: String,
+    /// How long ago it was last used, in milliseconds.
+    pub(crate) idle_ms: u64,
+    pub(crate) turns: usize,
+    pub(crate) current: bool,
+}
+
+/// How long ago something happened, in one unit: «ahora», «hace 4 min», «hace 3 h», «hace 1 día», «hace 9 días», «hace 2 meses».
+pub(crate) fn ago(ms: u64) -> String {
+    let minutes = ms / 60_000;
+    let (hours, days) = (minutes / 60, minutes / (60 * 24));
+    match (minutes, hours, days) {
+        (0, ..) => "ahora".to_owned(),
+        (_, 0, _) => format!("hace {minutes} min"),
+        (.., 0) => format!("hace {hours} h"),
+        (.., 1) => "hace 1 día".to_owned(),
+        (.., 2..=59) => format!("hace {days} días"),
+        (.., 60..=729) => format!("hace {} meses", days / 30),
+        _ => format!("hace {} años", days / 365),
     }
 }
 
@@ -95,9 +151,8 @@ pub(crate) struct Data {
     pub(crate) profiles: Vec<(String, bool)>,
     /// The programs `/new` starts (`None`: the default list).
     pub(crate) programs: Option<Vec<String>>,
-    /// The saved conversations, the most recent first: the reference `/resume` takes, what the row says of it and
-    /// whether it is the current one.
-    pub(crate) conversations: Vec<(String, String, bool)>,
+    /// The saved conversations, the most recent first.
+    pub(crate) conversations: Vec<Conversation>,
     /// The agents `/watch` watches, as `/watch off` takes them.
     pub(crate) watched: Vec<String>,
     /// The user's own prompts and commands, by name.
@@ -160,8 +215,8 @@ pub(crate) fn choices(line: &str, data: &Data) -> Option<Vec<Choice>> {
     if !has_selector(&command) && !PREVIEW_ONLY.contains(&command.as_str()) {
         return None;
     }
-    let agents = |verb: &str, then: Then, about: &str| -> Vec<Choice> {
-        data.agents.iter().map(|(word, said)| Choice::new(format!("{verb} {word}"), word.clone(), if about.is_empty() { said.clone() } else { format!("{said} · {about}") }, then)).collect()
+    let agents = |verb: &str, then: Then, note: &str| -> Vec<Choice> {
+        data.agents.iter().map(|(word, said)| Choice::new(format!("{verb} {word}"), word.clone(), said.clone(), then).note(note)).collect()
     };
     let missions = |verb: &str| -> Vec<Choice> {
         data.missions.iter().map(|(word, said)| Choice::run(format!("{verb} {word}"), word.clone(), said.clone())).collect()
@@ -175,12 +230,12 @@ pub(crate) fn choices(line: &str, data: &Data) -> Option<Vec<Choice>> {
             .into_iter()
             .map(|(word, label, id)| {
                 let state = data.key_states.iter().find(|(engine, _)| *engine == id).map(|(_, said)| said.clone());
-                let about = match (id, state) {
-                    ("opencode-go", _) => "solo para ver su cuota".to_owned(),
-                    (_, Some(state)) => state,
-                    (_, None) => "API key".to_owned(),
+                let (about, known) = match (id, state) {
+                    ("opencode-go", _) => ("solo para ver su cuota".to_owned(), false),
+                    (_, Some(state)) => (state, true),
+                    (_, None) => ("API key".to_owned(), false),
                 };
-                Choice::run(format!("key {word}"), label, about)
+                Choice { state: known, ..Choice::run(format!("key {word}"), label, about).brand(id) }
             })
             .collect(),
         ("interfaz", []) => {
@@ -223,7 +278,7 @@ pub(crate) fn choices(line: &str, data: &Data) -> Option<Vec<Choice>> {
             }
             list
         }
-        ("roots", ["remove"]) => data.roots.iter().map(|root| Choice::run(format!("roots remove {root}"), root.clone(), "la quita (pide confirmación)")).collect(),
+        ("roots", ["remove"]) => data.roots.iter().map(|root| Choice::folder(format!("roots remove {root}"), root, "La quita (pide confirmación)")).collect(),
         ("mcp", []) => {
             let mut list = vec![Choice::run("mcp", "estado", "servidores MCP y sus herramientas")];
             if !data.mcp.is_empty() {
@@ -256,29 +311,29 @@ pub(crate) fn choices(line: &str, data: &Data) -> Option<Vec<Choice>> {
         ("profile", []) => data.profiles.iter().map(|(name, active)| Choice::run(format!("profile {name}"), name.clone(), "perfil de Gentle Shell").current(*active)).collect(),
         ("new", []) => {
             let defaults = ["claude", "codex", "gentle-shell", "opencode", "agy"].map(str::to_owned);
-            data.programs.as_deref().unwrap_or(&defaults).iter().map(|p| Choice::new(format!("new {p}"), p.clone(), "programa · después [@carpeta] [tarea]", Then::Type)).collect()
+            data.programs.as_deref().unwrap_or(&defaults).iter().map(|p| Choice::new(format!("new {p}"), p.clone(), "", Then::Type).brand(p.clone()).note("Después, [@carpeta] y [tarea]")).collect()
         }
-        ("tail", []) => agents("tail", Then::Run, "últimas líneas"),
-        ("send", []) => agents("send", Then::Type, "escribe el mensaje"),
-        ("stop", []) => agents("stop", Then::Run, "lo detiene (pide confirmación)"),
-        ("open", []) => agents("open", Then::Run, "abre su terminal"),
-        ("approve", []) => agents("approve", Then::Run, "aprueba su permiso (pide confirmación)"),
-        ("deny", []) => agents("deny", Then::Run, "rechaza su permiso (pide confirmación)"),
-        ("interrupt", []) => agents("interrupt", Then::Run, "lo interrumpe (pide confirmación)"),
-        ("restart", []) => agents("restart", Then::Run, "lo reinicia (pide confirmación)"),
-        ("forget", []) => agents("forget", Then::Run, "lo olvida (pide confirmación)"),
-        ("hide", []) => agents("hide", Then::Run, "lo quita del radar"),
-        ("alias", []) => agents("alias", Then::Type, "escribe su nombre (vacío lo quita)"),
-        ("unhide", []) => data.hidden.iter().map(|name| Choice::run(format!("unhide {name}"), name.clone(), "vuelve a mostrarlo")).collect(),
+        ("tail", []) => agents("tail", Then::Run, "Muestra sus últimas líneas"),
+        ("send", []) => agents("send", Then::Type, "Escribe el mensaje"),
+        ("stop", []) => agents("stop", Then::Run, "Lo detiene (pide confirmación)"),
+        ("open", []) => agents("open", Then::Run, "Abre su terminal"),
+        ("approve", []) => agents("approve", Then::Run, "Aprueba su permiso (pide confirmación)"),
+        ("deny", []) => agents("deny", Then::Run, "Rechaza su permiso (pide confirmación)"),
+        ("interrupt", []) => agents("interrupt", Then::Run, "Lo interrumpe (pide confirmación)"),
+        ("restart", []) => agents("restart", Then::Run, "Lo reinicia (pide confirmación)"),
+        ("forget", []) => agents("forget", Then::Run, "Lo olvida (pide confirmación)"),
+        ("hide", []) => agents("hide", Then::Run, "Lo quita del radar"),
+        ("alias", []) => agents("alias", Then::Type, "Escribe su nombre (vacío lo quita)"),
+        ("unhide", []) => data.hidden.iter().map(|name| Choice::run(format!("unhide {name}"), name.clone(), "").note("Vuelve a mostrarlo")).collect(),
         ("watch", []) => {
             let mut list = vec![Choice::run("watch", "lista", "los agentes que vigilas")];
             if !data.watched.is_empty() {
                 list.push(Choice::new("watch off", "off", "deja de vigilar uno", Then::Next));
             }
-            list.extend(agents("watch", Then::Run, "avisa cuando termine o pida permiso"));
+            list.extend(agents("watch", Then::Run, "Avisa cuando termine o pida permiso"));
             list
         }
-        ("watch", ["off"]) => data.watched.iter().map(|w| Choice::run(format!("watch off {w}"), w.clone(), "deja de vigilarlo")).collect(),
+        ("watch", ["off"]) => data.watched.iter().map(|w| Choice::run(format!("watch off {w}"), w.clone(), "").note("Deja de vigilarlo")).collect(),
         ("diff", []) => {
             // With edits on, the bare form shows AETHER's own pending changes.
             let mut list = if data.edits == Some(true) { vec![Choice::run("diff", "pendientes", "los cambios pendientes de AETHER")] } else { Vec::new() };
@@ -291,7 +346,10 @@ pub(crate) fn choices(line: &str, data: &Data) -> Option<Vec<Choice>> {
         ("deliver", []) => missions("deliver"),
         ("stop-integrator", []) => missions("stop-integrator"),
         ("integrator-prompt", []) => missions("integrator-prompt"),
-        ("resume", []) => data.conversations.iter().map(|(id, said, current)| Choice::run(format!("resume {id}"), said.clone(), "").current(*current)).collect(),
+        ("resume", []) => data.conversations.iter().map(|c| {
+            let turns = if c.turns == 1 { "1 turno".to_owned() } else { format!("{} turnos", c.turns) };
+            Choice { more: turns, ..Choice::run(format!("resume {}", c.id), c.title.clone(), ago(c.idle_ms)).current(c.current) }
+        }).collect(),
         ("prompt", []) => {
             let mut list: Vec<Choice> = data.prompts.iter().map(|name| Choice::run(format!("prompt {name}"), name.clone(), "lo pone en la entrada")).collect();
             list.push(Choice::new("prompt guardar", "guardar", "guarda tu último mensaje (escribe su nombre)", Then::Type));
@@ -304,15 +362,15 @@ pub(crate) fn choices(line: &str, data: &Data) -> Option<Vec<Choice>> {
             }
             list
         }
-        ("folders", ["forget"]) => data.folders.iter().map(|f| Choice::run(format!("folders forget {f}"), f.clone(), "la revoca")).collect(),
+        ("folders", ["forget"]) => data.folders.iter().map(|f| Choice::folder(format!("folders forget {f}"), f, "La revoca")).collect(),
         ("worktrees", []) => {
             let mut list = vec![Choice::run("worktrees", "todos", "worktrees de las misiones")];
-            list.extend(data.projects.iter().map(|p| Choice::run(format!("worktrees {p}"), p.clone(), "worktrees de este repositorio")));
+            list.extend(data.projects.iter().map(|p| Choice::folder(format!("worktrees {p}"), p, "Worktrees de este repositorio")));
             list
         }
         ("project", []) => {
             let mut list = vec![Choice::run("project", "seleccionado", "la ficha del proyecto seleccionado en el radar")];
-            list.extend(data.projects.iter().map(|p| Choice::run(format!("project {p}"), p.clone(), "su ficha")));
+            list.extend(data.projects.iter().map(|p| Choice::folder(format!("project {p}"), p, "Su ficha")));
             list
         }
         ("live", []) => LIVE.iter().map(|(word, about, then)| Choice::new(format!("live {word}").trim().to_owned(), *word, *about, *then)).collect(),

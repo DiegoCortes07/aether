@@ -330,7 +330,7 @@ impl Preview {
                     if rest.is_empty() {
                         continue;
                     }
-                    let about = &choice.about;
+                    let about = if choice.about.is_empty() { &choice.note } else { &choice.about };
                     let about = if choice.then == choices::Then::Type { format!("{about} (escribe el resto)") } else { about.clone() };
                     add(rest.to_owned(), about);
                 }

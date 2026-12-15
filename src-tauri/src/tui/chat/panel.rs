@@ -731,6 +731,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         let key_states = self.provider_state().map(|(caps, _)| caps.iter().map(|c| (c.engine, crate::tui::provider::state_word(c))).collect()).unwrap_or_default();
         let engine = self.engine.as_ref();
         let conversations = engine.filter(|_| !self.busy()).and_then(|e| e.conversations().ok()).unwrap_or_default();
+        let now = crate::collector::now_ms();
         let hidden = self.live_hidden().map(|h| {
             let mut ids: Vec<String> = h.ids().into_iter().filter(|id| !id.starts_with("@aether-integrator-")).collect();
             ids.sort();
@@ -746,7 +747,9 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             watched: self.watch.labels(),
             prompts: self.data_root().map(|root| crate::tui::prompts::listing(&root.join(crate::tui::prompts::PROMPTS), |_| false).names).unwrap_or_default(),
             hidden: hidden.unwrap_or_default(),
-            conversations: conversations.iter().map(|c| (c.id.clone(), format!("{} · {} líneas", c.title, c.turns), c.current)).collect(),
+            conversations: conversations.into_iter().map(|c| commands::choices::Conversation {
+                idle_ms: now.saturating_sub(c.updated_at), id: c.id, title: c.title, turns: c.turns, current: c.current,
+            }).collect(),
             ..Default::default()
         }
     }

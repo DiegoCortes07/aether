@@ -11,7 +11,7 @@ use crate::aether::{GentleLaunchChoice, LaunchSelection};
 use crate::assistant::engine::EngineCapability;
 use crate::terminal::gentle_profiles::ProfileInfo;
 use crate::tui::commands::choices::{self, Data};
-use crate::tui::{commands, mention, picker};
+use crate::tui::{mention, picker};
 
 /// «Riel · Órbita» with `modal` open over it and `over` drawn last, in the theme in use.
 fn window(w: u16, h: u16, state: &State, open: &Picker, over: impl Fn(&mut ratatui::Frame)) -> String {
@@ -99,7 +99,7 @@ fn engines() -> Picker {
 }
 
 fn data() -> Data {
-    let talk = |id: &str, title: &str, minutes: u64, turns: usize, current: bool| (id.to_owned(), format!("{title} · {turns} líneas"), current, minutes);
+    let talk = |id: &str, title: &str, minutes: u64, turns: usize, current: bool| choices::Conversation { id: id.into(), title: title.into(), idle_ms: minutes * 60_000, turns, current };
     Data {
         key_states: vec![("deepseek", "Disponible".into()), ("anthropic-api", "Sin clave.".into()), ("openai-api", "Disponible".into())],
         agents: vec![("t-3f2a".into(), "revisor · voybus".into()), ("t-91bc".into(), "codex · agent-radar".into()), ("t-77d0".into(), "claude · hackamine2026 · terminó".into())],
@@ -107,16 +107,13 @@ fn data() -> Data {
         mcp: vec![("github".into(), true), ("playwright".into(), false)],
         roots: vec!["C:/work".into()],
         watched: vec!["t-3f2a".into()],
-        conversations: [
+        conversations: vec![
             talk("c-91ab", "Selecciones del chat más cuidadas", 4, 12, true),
             talk("c-77f0", "¿Por qué tarda tanto el primer turno con DeepSeek?", 95, 48, false),
             talk("c-5d21", "Integrar las cinco mejoras en main", 60 * 26, 131, false),
             talk("c-40aa", "Plan para la memoria semántica y la compactación automática del chat", 60 * 24 * 3, 64, false),
             talk("c-1c9e", "hola aether, como vas?", 60 * 24 * 9, 1, false),
-        ]
-        .into_iter()
-        .map(|(id, said, current, _)| (id, said, current))
-        .collect(),
+        ],
         ..Data::default()
     }
 }
