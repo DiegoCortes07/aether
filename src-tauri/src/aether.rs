@@ -2498,7 +2498,7 @@ impl Aether {
                 }
             }
         }
-        let mut engine = engine.with_images(replay);
+        let engine = engine.with_images(replay);
         self.thread.portable.index(&recent, historical);
         let before = recent.first().map(|t| t.id);
         let mut turns: Vec<_> = recent.into_iter().map(|t| (t.ts, t.role, t.text)).collect();
@@ -2609,19 +2609,7 @@ impl Aether {
                     } else if let Some(reply) = local.then(|| self.grounded_followup(&user, session_id, &engine)).flatten() {
                         self.finish_turn(&reply, save_transcript)
                     } else {
-                        // OpenCode speaks the envelope protocol, not native MCP. Bind only
-                        // this ordinary chat snapshot, never an API fallback or a review.
-                        let chat = if engine.effective_engine() == "opencode" && save_transcript && engine.images().is_empty() {
-                            engine.provider_for("opencode").and_then(|p| self.chat_binding(
-                                "opencode", &p.model(), profile.as_deref(), session_id, &self.snapshot.get().terminals,
-                            ))
-                        } else { None };
-                        if let Some(binding) = &chat { engine.bind_opencode_chat(binding.session.clone()); }
-                        let reply = self.think(&effective_user, limit, &history, session_id, &engine, profile.as_deref(), (!voice).then_some(text.trim()), text)?;
-                        if !self.stop.load(Ordering::SeqCst) && self.question_expires().is_none() {
-                            if let Some(binding) = chat { binding.completed(); }
-                        }
-                        reply
+                        self.think(&effective_user, limit, &history, session_id, &engine, profile.as_deref(), (!voice).then_some(text.trim()), text)?
                     }
                 }
                 Err(why) => self.finish_turn(&why, save_transcript),
@@ -3203,7 +3191,7 @@ impl Aether {
         let guests = self.guests();
         // Native tool calls over the MCP bridge are the default transport for every supported engine,
         // including continuations after confirmations so every provider keeps its native tools.
-        // `None` means the resolved engine has no native runner (e.g. OpenCode or envelope fallback).
+        // `None` means the resolved engine has no native runner (its CLI is not installed).
         if self.native_applies(engine, delegation_only, typed_research, synthesis_only, append_unverified_if_plain_say) {
             let turn = native_turn::NativeTurn {
                 user, original, user_limit, history, session_id, engine, profile, world: &world, digest: &digest, cut: &cut, deep,

@@ -143,12 +143,6 @@ impl NativeSession {
         if self.conflicting.load(Ordering::Relaxed) { None } else { reported.clone() }
     }
 
-    /// A failed attempt must not fall back to the original cursor on a reduced replay.
-    pub(crate) fn resumable_id(&self) -> Option<String> {
-        let reported = self.reported.lock().unwrap();
-        if self.conflicting.load(Ordering::Relaxed) { None } else { reported.clone().or_else(|| self.resume.clone()) }
-    }
-
     pub(crate) fn invalidate(&self) { self.conflicting.store(true, Ordering::Relaxed); }
 }
 
@@ -1006,8 +1000,8 @@ fn bridge_exe() -> std::io::Result<PathBuf> {
     Ok(pick_bridge_exe(std::env::current_exe()?, BRIDGE_COPY.get().map(PathBuf::as_path)))
 }
 
-/// The calls the host knows an engine allows a turn, in the unit the host counts (one per `tools/call`): Codex and AGY,
-/// whose runners stop the CLI past `NATIVE_MAX_TURNS` x `CALLS_PER_TURN` calls. The Claude CLI and the API engines limit
+/// The calls the host knows an engine allows a turn, in the unit the host counts (one per `tools/call`): Codex, AGY and
+/// OpenCode, whose runners stop the CLI past `NATIVE_MAX_TURNS` x `CALLS_PER_TURN` calls. The Claude CLI and the API engines limit
 /// model turns (a turn can carry several calls) and the host cannot see those, so a call count would announce an end that is
 /// not near: no note.
 fn calls_budget(engine: &str) -> Option<usize> {
@@ -1056,7 +1050,7 @@ pub(super) struct NativeTurn<'a> {
 
 impl Aether {
     /// Whether this resolved engine supports native tools over the MCP bridge.
-    /// Always covers every supported engine (`claude`, `openai`, `agy`, `anthropic-api`, `openai-api`, `deepseek`, `local`, compat).
+    /// Always covers every supported engine (`claude`, `openai`, `agy`, `opencode`, `anthropic-api`, `openai-api`, `deepseek`, `local`, compat).
     fn native_covers(&self, engine: &str) -> bool {
         #[cfg(test)]
         if self.force_envelope.load(Ordering::SeqCst) { return false; }
@@ -1081,7 +1075,7 @@ impl Aether {
     }
 
     /// The runner of the engine this turn resolves to (`auto` included), when that engine has native tools: the Claude and
-    /// Codex CLIs, AGY (`agy acp`), and the `anthropic-api`, `openai-api`, `deepseek`, `local` and compat APIs. An engine without a ready runner
+    /// Codex CLIs, AGY (`agy acp`), OpenCode (`opencode acp`), and the `anthropic-api`, `openai-api`, `deepseek`, `local` and compat APIs. An engine without a ready runner
     /// keeps the envelope. Model and effort are the ones the envelope would use for that engine.
     fn native_engine(&self, snapshot: &crate::assistant::engine::EngineSnapshot) -> Option<NativeEngine> {
         let id = snapshot.effective_engine();
@@ -1101,6 +1095,7 @@ impl Aether {
                             .with_counters(self.thread.codex_counters.clone())
                     ),
                     "agy" if availability::agy(&host) == Availability::Ready => Arc::new(crate::assistant_agy::AgyProvider::detect().native_runner()),
+                    "opencode" if crate::assistant_opencode::executable_on(&host.path) => Arc::new(crate::assistant_opencode::OpenCodeProvider::for_engine().native_runner()),
                     // The API providers (every direct API row, compat ones included) the turn's snapshot built, with the model and effort applied (None: a CLI, or a disallowed DeepSeek base).
                     id if id == "deepseek" || crate::assistant::api::Engine::from_id(id).is_some() => Arc::new(snapshot.provider_for(id)?.native_runner()?),
                     _ => return None,

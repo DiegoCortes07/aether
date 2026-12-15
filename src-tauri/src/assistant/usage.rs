@@ -190,9 +190,6 @@ impl Provider for Metered {
     fn readiness(&self) -> Result<(), String> { self.inner.readiness() }
     fn effort(&self) -> Option<String> { self.inner.effort() }
     fn with_model(&self, model: &str) -> Option<Arc<dyn Provider>> { self.inner.with_model(model).map(|p| self.rewrap(p)) }
-    fn with_chat_session(&self, session: Arc<crate::aether::native_turn::NativeSession>) -> Option<Arc<dyn Provider>> {
-        self.inner.with_chat_session(session).map(|p| self.rewrap(p))
-    }
     fn with_effort(&self, effort: &str) -> Option<Arc<dyn Provider>> { self.inner.with_effort(effort).map(|p| self.rewrap(p)) }
     fn native_search(&self) -> Option<crate::web_research::NativeSearch> { self.inner.native_search() }
 

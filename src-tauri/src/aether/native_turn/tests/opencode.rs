@@ -1,0 +1,260 @@
+//! OpenCode through the whole host: its real runner against a fake `opencode acp`, the real bridge, `dispatch_call`, the saved
+//! chat and the journal. The fake cannot start the relay (a test binary does not serve it), so `Bridged` is its MCP client.
+use super::*;
+use crate::aether::native_turn::NativeSession;
+use crate::assistant_opencode_native::OpenCodeNativeRunner;
+use crate::assistant::availability::tests::Tmp;
+
+const MODEL: &str = "opencode-go/some-model";
+
+/// Remembers its sessions in a file, like OpenCode's database, and answers with what it was sent. A question that names a
+/// tool makes it announce the call, which `Bridged` makes, and answer with the result.
+const AGENT: &str = r#"
+const fs = require('node:fs'), path = require('node:path');
+const dir = process.argv[2], store = path.join(dir, 'sessions.json');
+const sessions = () => { try { return JSON.parse(fs.readFileSync(store, 'utf8')); } catch { return {}; } };
+let mode = 'build', model = 'other/model';
+const out = (m) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...m }) + '\n');
+const update = (sessionId, u) => out({ method: 'session/update', params: { sessionId, update: u } });
+const say = (sid, id, text) => update(sid, { sessionUpdate: 'agent_message_chunk', messageId: id, content: { type: 'text', text } });
+const options = () => ({ configOptions: [{ id: 'model', currentValue: model }, { id: 'mode', currentValue: mode }] });
+require('node:readline').createInterface({ input: process.stdin }).on('line', (line) => {
+    const { id, method, params } = JSON.parse(line);
+    const reply = (result) => out({ id, result }), fail = (code, message, data) => out({ id, error: { code, message, data } });
+    const all = sessions(), sid = params.sessionId;
+    const save = () => fs.writeFileSync(store, JSON.stringify(all));
+    if (method === 'initialize') return reply({ protocolVersion: 1 });
+    if (method === 'session/new') { const n = 'ses_' + String(Object.keys(all).length + 1).padStart(8, '0'); all[n] = []; save(); return reply({ sessionId: n, ...options() }); }
+    if (method === 'session/load') {
+        if (!all[sid]) return fail(-32602, 'Invalid params: session not found', {});
+        all[sid].forEach((turn, i) => say(sid, 'old' + i, turn.answer));
+        return reply(options());
+    }
+    if (method === 'session/set_config_option') { if (params.configId === 'mode') mode = params.value; else model = params.value; return reply(options()); }
+    if (method === 'session/delete') { delete all[sid]; save(); return reply({}); }
+    const text = params.prompt[0].text;
+    fs.appendFileSync(path.join(dir, 'prompts'), JSON.stringify({ sid, text, remembered: (all[sid] ?? []).length }) + '\n');
+    const current = text.slice(text.lastIndexOf('\nUser: '));
+    if (current.includes('FULL WINDOW') && all[sid].length) return fail(-32603, "Internal error: This model's maximum context length is 10 tokens. However, you requested 20 tokens", { errorName: 'provider.invalid-request', status: 400 });
+    const finish = (answer) => { all[sid].push({ answer }); save(); say(sid, 'm' + all[sid].length, answer); reply({ stopReason: 'end_turn', usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 } }); };
+    const tool = /USE (\w+)/.exec(current)?.[1];
+    if (!tool) return finish('opencode answer ' + (all[sid].length + 1));
+    update(sid, { sessionUpdate: 'tool_call', toolCallId: 'c1', name: 'aether_' + tool, title: tool, kind: 'other', status: 'pending', rawInput: {} });
+    const result = path.join(dir, 'result');
+    fs.writeFileSync(path.join(dir, 'call.tmp'), tool);
+    fs.renameSync(path.join(dir, 'call.tmp'), path.join(dir, 'call'));
+    const wait = setInterval(() => {
+        if (!fs.existsSync(result)) return;
+        clearInterval(wait);
+        const seen = fs.readFileSync(result, 'utf8');
+        fs.renameSync(result, path.join(dir, 'seen'));
+        update(sid, { sessionUpdate: 'tool_call_update', toolCallId: 'c1', status: 'completed', title: tool });
+        finish(seen.includes('FOUND_ME') ? 'The notes say FOUND_ME.' : 'Nothing found.');
+    }, 20);
+});
+"#;
+
+/// The provider the chat is on, for the model it names; asked only if a turn falls back to the JSON envelope.
+struct OnModel(Arc<Envelope>, String);
+impl Provider for OnModel {
+    fn name(&self) -> &'static str { "opencode" }
+    fn model(&self) -> String { self.1.clone() }
+    fn readiness(&self) -> Result<(), String> { Ok(()) }
+    fn run(&self, prompt: &str, stop: &AtomicBool, limits: &Limits) -> Result<ProviderReply, AssistantError> { self.0.run(prompt, stop, limits) }
+}
+
+/// The runner with the MCP client OpenCode would be: it lists the tools, and makes the calls the fake announces.
+struct Bridged { runner: OpenCodeNativeRunner, dir: PathBuf, args: Value, lists: bool }
+
+impl Bridged {
+    fn run(&self, req: &NativeRequest<'_>, turn: impl FnOnce() -> Result<NativeAnswer, AssistantError>) -> Result<NativeAnswer, AssistantError> {
+        let over = AtomicBool::new(false);
+        let mut mcp = if self.lists { Mcp::open(&req.mcp_config) } else { Mcp::open_unlisted(&req.mcp_config) };
+        std::thread::scope(|scope| {
+            scope.spawn(|| while !over.load(Ordering::SeqCst) {
+                if let Ok(tool) = std::fs::read_to_string(self.dir.join("call")) {
+                    std::fs::remove_file(self.dir.join("call")).unwrap();
+                    let (text, _) = mcp.call(&tool, self.args.clone());
+                    std::fs::write(self.dir.join("result.tmp"), text).unwrap();
+                    std::fs::rename(self.dir.join("result.tmp"), self.dir.join("result")).unwrap();
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            });
+            let result = turn();
+            over.store(true, Ordering::SeqCst);
+            result
+        })
+    }
+}
+
+impl NativeRunner for Bridged {
+    fn watch_listing(&self, listed: &Arc<AtomicBool>) { self.runner.watch_listing(listed); }
+    fn run_native(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError> {
+        self.run(req, || self.runner.run_native(req, cancel, on_text))
+    }
+    fn run_chat(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync), session: &NativeSession) -> Result<NativeAnswer, AssistantError> {
+        self.run(req, || self.runner.run_chat(req, cancel, on_text, session))
+    }
+}
+
+struct Chat { r: Rig, envelope: Arc<Envelope>, other: Arc<SavedChat>, tmp: Tmp }
+
+/// A saved chat on OpenCode; every other engine answers through `SavedChat`.
+fn chat(args: impl FnOnce(&Rig) -> Value, lists: bool) -> Chat {
+    let (r, other) = saved_chat();
+    let tmp = Tmp::new();
+    let script = tmp.0.join("fake-opencode.js");
+    std::fs::write(&script, AGENT).unwrap();
+    let runner = OpenCodeNativeRunner::new("node".into(), vec![script.into(), tmp.0.clone().into()], tmp.0.join("w"), String::new());
+    let envelope = Envelope::new(&[ENVELOPE_SAY]);
+    r.aether.assistant.set_opencode(Arc::new(OnModel(envelope.clone(), MODEL.into())));
+    r.aether.assistant.set_engine("opencode", false, 2).unwrap();
+    let opencode = Arc::new(Bridged { runner, dir: tmp.0.clone(), args: args(&r), lists });
+    let rest = other.clone();
+    r.aether.set_native_runner_for(Arc::new(move |id| Some(if id == "opencode" { opencode.clone() as Arc<dyn NativeRunner> } else { rest.clone() })));
+    Chat { r, envelope, other, tmp }
+}
+
+impl Chat {
+    fn say(&self, text: &str) -> String { self.r.aether.say(text).unwrap().reply }
+    fn prompts(&self) -> Vec<Value> {
+        std::fs::read_to_string(self.tmp.0.join("prompts")).unwrap_or_default().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+    }
+    fn history(&self, n: usize) -> String {
+        let prompts = self.prompts();
+        prompts[n]["text"].as_str().unwrap().split_once("<history>").unwrap().1.split_once("</history>").unwrap().0.trim().to_owned()
+    }
+}
+
+/// What the turns left in the audit log: every row but the ones of choosing the engine.
+fn turn_rows(r: &Rig) -> Vec<(crate::persistence::AuditEntry, String)> {
+    r.memory.audit_list_with_transport(20).into_iter().filter(|(e, _)| e.action_kind != "engine_settings").collect()
+}
+
+#[test]
+fn opencode_keeps_its_session_across_turns_and_catches_up_after_another_provider() {
+    let c = chat(|_| Value::Null, true);
+    let a = &c.r.aether;
+    assert_eq!(c.say("Keep the blue branch"), "opencode answer 1");
+    assert!(a.last_chat_run().unwrap().contains("OpenCode ACP") && a.last_chat_run().unwrap().contains("sesión nueva"), "{:?}", a.last_chat_run());
+    assert_eq!(c.say("Go on"), "opencode answer 2");
+    assert!(a.last_chat_run().unwrap().contains("cursor coincidente"));
+    assert_eq!(c.history(1), "", "OpenCode already holds that exchange");
+
+    a.assistant.set_engine("claude", false, 3).unwrap();
+    assert_eq!(c.say("Correction: use jade"), "provider answer 1");
+    assert!(c.other.0.lock().unwrap()[0].1.contains("opencode answer 2"), "the other provider receives OpenCode's part");
+    a.assistant.set_engine("opencode", false, 4).unwrap();
+    assert_eq!(c.say("What is the color?"), "opencode answer 3");
+    let delta = c.history(2);
+    assert!(delta.contains("use jade") && delta.contains("provider answer 1") && !delta.contains("blue branch"), "{delta}");
+
+    a.new_conversation().unwrap();
+    assert_eq!(c.say("Another thread"), "opencode answer 1");
+    let prompts = c.prompts();
+    let sessions: Vec<_> = prompts.iter().map(|p| p["sid"].as_str().unwrap()).collect();
+    assert_eq!(sessions, ["ses_00000001", "ses_00000001", "ses_00000001", "ses_00000002"]);
+    assert_eq!(c.envelope.asked(), 0, "no turn used the JSON envelope");
+}
+
+#[test]
+fn a_session_opencode_lost_is_rebuilt_from_the_local_history() {
+    let c = chat(|_| Value::Null, true);
+    c.say("Keep the blue branch");
+    std::fs::remove_file(c.tmp.0.join("sessions.json")).unwrap();
+    assert_eq!(c.say("Go on"), "opencode answer 1");
+    assert!(c.history(1).contains("Keep the blue branch") && c.history(1).contains("opencode answer 1"));
+}
+
+#[test]
+fn a_read_passes_through_the_gate_is_audited_as_mcp_and_reaches_the_next_provider() {
+    let c = chat(|r| json!({"folder": r.folder(), "path": "notes.md"}), true);
+    let reply = c.say("Please USE read_file on the notes");
+    assert!(reply.starts_with("The notes say FOUND_ME.") && reply.contains("Fuentes consultadas"), "{reply}");
+    let rows = turn_rows(&c.r);
+    assert!(rows.iter().any(|(e, _)| e.action_kind == "lookup") && rows.iter().all(|(_, transport)| transport == "mcp"), "{rows:?}");
+    let bridge = rows.iter().find(|(e, _)| e.action_kind == "mcp_bridge_session").unwrap();
+    assert!(bridge.0.payload.contains("\"opencode\"") && bridge.0.payload.contains(MODEL) && !bridge.0.payload.contains("token\":\""));
+
+    c.r.aether.assistant.set_engine("claude", false, 3).unwrap();
+    c.say("What did the read return?");
+    let next = c.other.0.lock().unwrap()[0].1.clone();
+    assert!(next.contains("Historical tool exchanges") && next.contains("path=notes.md") && next.contains("FOUND_ME"), "{next}");
+}
+
+#[test]
+fn an_acting_call_ends_the_turn_on_the_users_question_and_nothing_runs_before_the_answer() {
+    let c = chat(|r| { add_root(r); new_project(r, "nuevo") }, true);
+    let reply = c.say("Please USE create_project now");
+    assert_eq!(reply, card_question(&c.r));
+    assert_eq!(pending_op(&c.r), Some("aether_create_project"));
+    assert!(!project(&c.r, "nuevo").exists());
+    assert_eq!(c.envelope.asked(), 0);
+}
+
+#[test]
+fn plan_mode_refuses_an_acting_call_of_opencode() {
+    let c = chat(|r| { add_root(r); new_project(r, "nuevo") }, true);
+    c.r.aether.set_plan_mode(true);
+    assert_eq!(c.say("Please USE create_project now"), "Nothing found.");
+    let seen = std::fs::read_to_string(c.tmp.0.join("seen")).expect("the model got an answer to its call");
+    assert!(seen.to_lowercase().contains("plan"), "{seen}");
+    assert!(pending_op(&c.r).is_none() && cards(&c.r) == 0 && !project(&c.r, "nuevo").exists());
+}
+
+#[test]
+fn a_rejected_window_is_rebuilt_once_in_a_session_without_the_old_one() {
+    let c = chat(|_| Value::Null, true);
+    for n in 0..4 { c.say(&format!("note {n}")); }
+    assert_eq!(c.say("FULL WINDOW now"), "opencode answer 1");
+    let prompts = c.prompts();
+    assert_eq!(prompts.len(), 6, "one rejected request and one rebuilt");
+    assert_eq!((prompts[4]["sid"].as_str(), prompts[5]["remembered"].as_u64()), (Some("ses_00000001"), Some(0)));
+    let rebuilt = c.history(5);
+    assert!(rebuilt.contains("note 3") && !rebuilt.contains("note 0"), "{rebuilt}");
+    assert!(c.say("Go on").starts_with("opencode answer"), "the chat goes on");
+}
+
+#[test]
+fn opencode_without_aethers_tools_fails_clearly_without_asking_or_using_the_envelope() {
+    let c = chat(|_| Value::Null, false);
+    let error = c.r.aether.say("Keep the blue branch").unwrap_err();
+    assert_eq!(error.code, NATIVE_UNAVAILABLE);
+    assert!(error.message.contains("turno nativo de opencode") && error.message.contains("no cargó las herramientas de AETHER")
+        && error.message.contains("el puente sí conectó con AETHER") && error.message.contains("/provider"), "{}", error.message);
+    assert!(!error.message.contains("--token"));
+    assert_eq!((c.prompts().len(), c.envelope.asked()), (0, 0));
+}
+
+/// The whole thing for real: the installed OpenCode starts the built relay and reads a synthetic file. Needs
+/// `AETHER_EVAL_BRIDGE_EXE` (a built `aether-tui`) and `AETHER_LIVE_OPENCODE_MODEL`; asks two short questions.
+#[test]
+#[ignore = "live: two short turns with the installed opencode CLI, its signed-in provider and network"]
+fn live_opencode_lists_reads_and_continues_through_the_real_relay() {
+    let model = std::env::var("AETHER_LIVE_OPENCODE_MODEL").expect("AETHER_LIVE_OPENCODE_MODEL=<provider>/<model>");
+    let (r, _) = saved_chat();
+    let secret = format!("MARK-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+    std::fs::write(r.folder.join("synthetic.txt"), format!("The sample label is {secret}.\n")).unwrap();
+    let envelope = Envelope::new(&[ENVELOPE_SAY]);
+    r.aether.assistant.set_opencode(Arc::new(OnModel(envelope.clone(), model)));
+    r.aether.assistant.set_engine("opencode", false, 2).unwrap();
+    r.aether.set_native_runner_for(Arc::new(|_| Some(Arc::new(crate::assistant_opencode::OpenCodeProvider::for_engine().native_runner()) as Arc<dyn NativeRunner>)));
+    let report = |label: &str, started: Instant, reply: &str| eprintln!("{label}: {:?} · {:?}\n{reply}\n", started.elapsed(), r.aether.last_chat_run());
+
+    let started = Instant::now();
+    // One step: a request of several may end in a continuation, which no engine keeps as its session.
+    let reply = r.aether.say(&format!("¿Qué etiqueta dice el archivo synthetic.txt de la carpeta \"{}\"? Usa read_file.", r.folder())).unwrap().reply;
+    report("read", started, &reply);
+    assert!(reply.contains(&secret), "{reply}");
+    assert!(r.events().iter().any(|e| matches!(e, AetherEvent::ToolStart { tool, .. } if tool == "read_file")));
+    let rows = turn_rows(&r);
+    assert!(rows.iter().any(|(e, _)| e.action_kind == "lookup") && rows.iter().all(|(_, transport)| transport == "mcp"), "{rows:?}");
+
+    std::fs::remove_file(r.folder.join("synthetic.txt")).unwrap();
+    let started = Instant::now();
+    let reply = r.aether.say("Sin usar herramientas: repite la etiqueta que leíste.").unwrap().reply;
+    report("continue", started, &reply);
+    assert!(reply.contains(&secret), "{reply}");
+    assert!(r.aether.last_chat_run().unwrap().contains("cursor coincidente"), "the second turn went on in the same OpenCode session");
+    assert_eq!(envelope.asked(), 0);
+}

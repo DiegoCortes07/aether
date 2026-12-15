@@ -9,7 +9,6 @@
 //! `{action, resource, effect}`), denying every action on every resource. The real `opencode.exe` is
 //! started directly: the npm `.cmd` shim would hand the arguments to cmd.exe. The prompt goes on stdin.
 use crate::assistant::{valid_model, AssistantError, Limits, Provider, ProviderReply};
-use crate::aether::native_turn::NativeSession;
 use crate::opencode_process::{self, Failure};
 use serde_json::Value;
 use std::{ffi::OsString, path::{Path, PathBuf}, process::Command, sync::{atomic::AtomicBool, Arc}};
@@ -42,7 +41,6 @@ pub struct OpenCodeProvider {
     prefix: Vec<OsString>,
     workspace: PathBuf,
     model: String,
-    session: Option<Arc<NativeSession>>,
 }
 
 impl OpenCodeProvider {
@@ -50,13 +48,13 @@ impl OpenCodeProvider {
     pub fn from_env() -> Option<Self> {
         let on = std::env::var("AGENT_RADAR_ASSISTANT_FALLBACK").is_ok_and(|v| v.trim().eq_ignore_ascii_case("opencode"));
         let model = std::env::var("AGENT_RADAR_ASSISTANT_FALLBACK_MODEL").ok().map(|m| m.trim().to_owned()).filter(|m| valid_model(m) && m.contains('/'))?;
-        on.then(|| Self { program: find_opencode().unwrap_or_else(|| PathBuf::from(crate::platform_paths::exe("opencode"))), prefix: vec![], workspace: workspace(), model, session: None })
+        on.then(|| Self { program: find_opencode().unwrap_or_else(|| PathBuf::from(crate::platform_paths::exe("opencode"))), prefix: vec![], workspace: workspace(), model })
     }
 
     /// The engine provider (cerebro): always wired, ready only once a model is configured (`/model <proveedor/modelo>`)
     /// and the executable is found. The model is applied by the engine's snapshot from the saved row (`with_model`).
     pub fn for_engine() -> Self {
-        Self { program: find_opencode().unwrap_or_else(|| PathBuf::from(crate::platform_paths::exe("opencode"))), prefix: vec![], workspace: workspace(), model: String::new(), session: None }
+        Self { program: find_opencode().unwrap_or_else(|| PathBuf::from(crate::platform_paths::exe("opencode"))), prefix: vec![], workspace: workspace(), model: String::new() }
     }
 
     /// Native MCP runner over isolated `opencode acp`, reusing this provider's binary, workspace and model.
@@ -66,7 +64,7 @@ impl OpenCodeProvider {
 
     #[cfg(test)]
     fn with(program: &str, prefix: &[&Path], workspace: &Path, model: &str) -> Self {
-        Self { program: program.into(), prefix: prefix.iter().map(|p| p.as_os_str().to_owned()).collect(), workspace: workspace.to_path_buf(), model: model.into(), session: None }
+        Self { program: program.into(), prefix: prefix.iter().map(|p| p.as_os_str().to_owned()).collect(), workspace: workspace.to_path_buf(), model: model.into() }
     }
 }
 
@@ -102,20 +100,11 @@ fn ensure_config(workspace: &Path) -> Result<(), AssistantError> {
 
 /// Checks the JSON-lines of one run: no tool part, a stop, and some text. Provider text is never relayed.
 pub fn parse_stream(bytes: &[u8]) -> Result<String, AssistantError> {
-    parse_chat_stream(bytes, None)
-}
-
-fn parse_chat_stream(bytes: &[u8], session: Option<&NativeSession>) -> Result<String, AssistantError> {
     let mut text = String::new();
     let mut stopped = false;
     for line in String::from_utf8_lossy(bytes).lines() {
         let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
         let kind = v["type"].as_str().unwrap_or("");
-        if matches!(kind, "step_start" | "text" | "step_finish") {
-            if let (Some(chat), Some(id)) = (session, v["sessionID"].as_str()) {
-                if id.starts_with("ses_") { chat.observe(id); }
-            }
-        }
         let part = v["part"]["type"].as_str().unwrap_or("");
         if matches!(kind, "tool_use" | "tool") || matches!(part, "tool" | "tool-invocation") || v["part"].get("tool").is_some() {
             return Err(AssistantError::new("tool_use", "OpenCode ejecutó una herramienta aunque el asistente no tiene ninguna; se descartó la respuesta"));
@@ -145,12 +134,8 @@ impl Provider for OpenCodeProvider {
     fn with_model(&self, model: &str) -> Option<Arc<dyn Provider>> {
         // OpenCode needs `provider/model`: a name without a slash is not a model it can run.
         (valid_model(model) && model.contains('/')).then(|| {
-            Arc::new(Self { model: model.to_owned(), session: None, ..self.clone() }) as Arc<dyn Provider>
+            Arc::new(Self { model: model.to_owned(), ..self.clone() }) as Arc<dyn Provider>
         })
-    }
-
-    fn with_chat_session(&self, session: Arc<NativeSession>) -> Option<Arc<dyn Provider>> {
-        Some(Arc::new(Self { session: Some(session), ..self.clone() }))
     }
 
     fn readiness(&self) -> Result<(), String> {
@@ -169,27 +154,15 @@ impl Provider for OpenCodeProvider {
             .args(["run", "--standalone", "--agent", AGENT_NAME, "--model", &self.model, "--format", "json"])
             .current_dir(&self.workspace)
             .env_remove("ANTHROPIC_API_KEY").env_remove("OPENAI_API_KEY");
-        if let Some(chat) = &self.session {
-            if let Some(id) = chat.resumable_id() {
-                if !id.starts_with("ses_") || !NativeSession::valid(&id) {
-                    return Err(AssistantError::new("provider", "Identificador de sesión de OpenCode inválido."));
-                }
-                cmd.args(["--session", &id]);
-            }
-        }
-        let result = match opencode_process::run_with_input(cmd, prompt.as_bytes(), stop, limits.timeout, limits.output_bytes) {
+        match opencode_process::run_with_input(cmd, prompt.as_bytes(), stop, limits.timeout, limits.output_bytes) {
             // The OpenCode stream carries no usage that Radar reads.
-            Ok(out) => parse_chat_stream(&out.bytes, self.session.as_deref()).map(|response| ProviderReply { response, model: self.model.clone(), usage: None }),
+            Ok(out) => parse_stream(&out.bytes).map(|response| ProviderReply { response, model: self.model.clone(), usage: None }),
             Err(Failure::Stopped) => Err(AssistantError::new("cancelled", "Cancelado")),
             Err(Failure::Timeout) => Err(AssistantError::new("timeout", "OpenCode no respondió dentro del límite de tiempo")),
             Err(Failure::Oversize) => Err(AssistantError::new("oversize", "OpenCode produjo más salida que el límite configurado")),
             Err(Failure::Unsupported) => Err(AssistantError::new("unsupported", "El asistente necesita compatibilidad con objetos de trabajo de Windows, que no está disponible aquí")),
             Err(_) => Err(AssistantError::new("provider", "No se pudo iniciar OpenCode")),
-        };
-        if result.is_err() {
-            if let Some(session) = &self.session { session.invalidate(); }
         }
-        result
     }
 }
 
@@ -257,39 +230,6 @@ mod tests {
         // Neither variable set in the test environment: no provider, so no silent switch.
         if std::env::var_os("AGENT_RADAR_ASSISTANT_FALLBACK").is_none() { assert!(OpenCodeProvider::from_env().is_none()); }
         assert!(valid_model("opencode/beam-free") && !valid_model("--model"));
-    }
-
-    #[test]
-    fn opencode_saved_chat_resumes_only_the_id_in_transport_metadata() {
-        if !in_synthetic_cli_parent(&[]) { return; }
-        let tmp = Tmp::new();
-        let script = tmp.0.join("opencode-session.js");
-        std::fs::write(&script, r#"
-process.stdin.resume();
-process.stdin.on('end', () => {
-    const flags = process.argv.slice(2);
-    const at = flags.indexOf('--session');
-    if (flags.includes('--continue') || !flags.includes('--standalone') ||
-        flags[flags.indexOf('--agent')+1] !== 'radar-summarizer') process.exit(2);
-    const say = at < 0 ? 'fresh' : 'continued ' + flags[at+1];
-    const text = JSON.stringify({say: say + ' (sessionID: ses_not_authority)'});
-    console.log(JSON.stringify({type:'text',sessionID:'ses_1234abcde',part:{type:'text',text}}));
-    console.log(JSON.stringify({type:'step_finish',sessionID:'ses_1234abcde',part:{reason:'stop'}}));
-});
-"#).unwrap();
-        let provider = Arc::new(OpenCodeProvider::with("node", &[&script], &tmp.0.join("w"), "prov/model"));
-        let assistant = Arc::new(crate::assistant::Assistant::new(
-            Arc::new(crate::store::EventStore::new(10)), provider.clone(), None, Limits::default(),
-        ));
-        assistant.set_memory(Arc::new(crate::persistence::Memory::open_in_memory().unwrap()));
-        assistant.set_opencode(provider);
-        assistant.set_engine("opencode", false, 1).unwrap();
-        let chat = crate::aether::Aether::new(assistant, Arc::new(crate::monitor::Monitor::new(Arc::new(|_| {}))), Arc::new(|_| {}));
-        chat.bind_conversation("tui");
-        assert!(chat.say("idea inicial").unwrap().reply.starts_with("fresh"));
-        assert!(chat.say("desarrolla esa idea").unwrap().reply.starts_with("continued ses_1234abcde"));
-        chat.new_conversation().unwrap();
-        assert!(chat.say("otra idea").unwrap().reply.starts_with("fresh"));
     }
 
     #[test]

@@ -438,12 +438,6 @@ pub(crate) struct EngineSnapshot {
 }
 
 impl EngineSnapshot {
-    pub(crate) fn bind_opencode_chat(&mut self, session: Arc<crate::aether::native_turn::NativeSession>) {
-        if let Some(bound) = self.opencode.as_ref().and_then(|provider| provider.with_chat_session(session)) {
-            self.opencode = Some(bound);
-        }
-    }
-
     pub(crate) fn is_direct_api(&self) -> bool { self.direct_api.is_some() }
 
     /// DeepSeek already uses the ordinary named-chat path. The terminal's

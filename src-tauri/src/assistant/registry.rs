@@ -166,9 +166,8 @@ const ROWS: [EngineInfo; 14] = [
     EngineInfo { transport: CLI_SESSION, native: true, counts_calls: true, large_context: true, vision: true, ..row("openai", Kind::Cli, "Codex", Catalogue::Codex, Some(Source::Codex)) },
     EngineInfo { key_env: Some("DEEPSEEK_API_KEY"), key_aliases: &["deepseek"], native: true, large_context: true, ..row("deepseek", Kind::Api, "DeepSeek", Catalogue::Deepseek, Some(Source::Api("deepseek"))) },
     EngineInfo { native: true, counts_calls: true, large_context: true, vision: true, ..row("agy", Kind::Cli, "AGY", Catalogue::Agy, Some(Source::Agy)) },
-    // The OpenCode CLI engine (cerebro): a CLI row, not native (its turns go through the envelope loop), free-text model
-    // (`provider/model`), never `auto` and never a fallback except the legacy target like claude/openai.
-    EngineInfo { transport: CLI_SESSION, large_context: true, ..row("opencode", Kind::Cli, "OpenCode", Catalogue::Free, Some(Source::OpenCode)) },
+    // The OpenCode CLI engine (cerebro): native over `opencode acp`, free-text model (`provider/model`), never `auto` and never a fallback except the legacy target like claude/openai.
+    EngineInfo { transport: CLI_SESSION, native: true, counts_calls: true, large_context: true, ..row("opencode", Kind::Cli, "OpenCode", Catalogue::Free, Some(Source::OpenCode)) },
     EngineInfo {
         prices: PriceList::Anthropic,
         key_env: Some("ANTHROPIC_API_KEY"),

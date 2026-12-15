@@ -134,6 +134,7 @@ impl State {
             (_, "openai") => "Codex exec",
             (_, "claude") => "Claude CLI",
             (_, "agy") => "AGY ACP",
+            (_, "opencode") => "OpenCode ACP",
             (_, "unknown") => "desconocido",
             _ => "API",
         };

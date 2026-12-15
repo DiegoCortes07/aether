@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 use std::time::Instant;
 
 mod codex_continuity;
+mod opencode;
 
 struct Quiet;
 
@@ -1796,7 +1797,7 @@ fn nothing_is_replayed_by_the_envelope_after_a_refused_or_an_effect_free_call() 
 // ---- T7/T8 wiring: every engine with native tools, the ones that keep the envelope, a host that never listed ----
 
 /// The engines with native tools, by the id the envelope's usage rows use.
-const NATIVE_ENGINES: [&str; 12] = ["claude", "openai", "agy", "anthropic-api", "openai-api", "deepseek", "local", "openrouter", "groq", "kimi", "zai", "gemini"];
+const NATIVE_ENGINES: [&str; 13] = ["claude", "openai", "agy", "opencode", "anthropic-api", "openai-api", "deepseek", "local", "openrouter", "groq", "kimi", "zai", "gemini"];
 
 /// A rig bound to `engine` and `hook` as the runner source of EVERY id: the code decides which engines are native.
 fn engine_rig(engine: &str, hook: NativeRunnerFor) -> (Rig, Arc<Envelope>) {
@@ -1804,6 +1805,7 @@ fn engine_rig(engine: &str, hook: NativeRunnerFor) -> (Rig, Arc<Envelope>) {
     let r = rig_with(true, envelope.clone());
     r.aether.assistant.set_claude(envelope.clone());
     r.aether.assistant.set_openai(envelope.clone());
+    r.aether.assistant.set_opencode(envelope.clone());
     r.aether.assistant.set_engine(engine, false, 1).unwrap();
     r.aether.set_native_runner_for(hook);
     (r, envelope)
@@ -2744,14 +2746,14 @@ fn the_brake_counts_one_session_whatever_source_prefix_or_alias_the_model_names_
 }
 
 // ---- registry_pins: the per-engine lists of this module, as they were before they read the registry ----
-const ALL_IDS: [&str; 13] = ["auto", "claude", "openai", "deepseek", "agy", "anthropic-api", "openai-api", "local", "openrouter", "groq", "kimi", "zai", "gemini"];
-const NOT_ENGINES: [&str; 7] = ["", "codex", "opencode", "AUTO", "Claude", "anthropic", "x"];
+const ALL_IDS: [&str; 14] = ["auto", "claude", "openai", "deepseek", "agy", "opencode", "anthropic-api", "openai-api", "local", "openrouter", "groq", "kimi", "zai", "gemini"];
+const NOT_ENGINES: [&str; 7] = ["", "codex", "OpenCode", "AUTO", "Claude", "anthropic", "x"];
 
 #[test]
-fn registry_pins_native_covers_only_the_twelve_engines_with_native_tools() {
+fn registry_pins_native_covers_only_the_thirteen_engines_with_native_tools() {
     let fake = Arc::new(Fake::new(|_, _, _| answer("ok")));
     let (r, _) = engine_rig("claude", every_id(&fake));
-    for id in ["claude", "openai", "agy", "anthropic-api", "openai-api", "deepseek", "local", "openrouter", "groq", "kimi", "zai", "gemini"] { assert!(r.aether.native_covers(id), "{id}"); }
+    for id in ["claude", "openai", "agy", "opencode", "anthropic-api", "openai-api", "deepseek", "local", "openrouter", "groq", "kimi", "zai", "gemini"] { assert!(r.aether.native_covers(id), "{id}"); }
     for id in ["auto"].into_iter().chain(NOT_ENGINES) { assert!(!r.aether.native_covers(id), "{id}"); }
 }
 
@@ -2762,7 +2764,7 @@ fn literal_mission_and_capacity_consultation_completes_across_providers() {
     let request = "me gusta, genera un agente para que haga todo lo que dices, pero solo UNA CONSULTA, cuando aether crea una mision, que tanto texto le puede pasar? por que siento que es poquisimo";
     let capacity_answer = "Aether pasa el handoff completo (y el primer mensaje acotado apunta al archivo del handoff para no truncar el contexto).";
 
-    for (engine_id, native) in [("claude", true), ("openai", true), ("agy", true), ("deepseek", true), ("claude", false)] {
+    for (engine_id, native) in [("claude", true), ("openai", true), ("agy", true), ("opencode", true), ("deepseek", true), ("claude", false)] {
         let repo = crate::aether::dispatch::worktree_tests::temp_repo();
         std::fs::write(repo.repo.join("limits.txt"), "FIRST_TASK_CHARS = 4000\n").unwrap();
         let mission = t9_mission(&repo.repo, "universal", "implementa conversación universal");
@@ -2965,15 +2967,15 @@ fn expired_launch_selection_still_answers_independent_consultation_without_spawn
 }
 
 #[test]
-fn registry_pins_the_host_counts_calls_only_for_codex_and_agy() {
+fn registry_pins_the_host_counts_calls_only_for_codex_agy_and_opencode() {
     let budget = NATIVE_MAX_TURNS as usize * crate::assistant_codex_native::CALLS_PER_TURN as usize;
-    for id in ["openai", "agy"] { assert_eq!(super::calls_budget(id), Some(budget), "{id}"); }
+    for id in ["openai", "agy", "opencode"] { assert_eq!(super::calls_budget(id), Some(budget), "{id}"); }
     for id in ["auto", "claude", "deepseek", "anthropic-api", "openai-api", "local", "openrouter", "groq", "kimi", "zai", "gemini"].into_iter().chain(NOT_ENGINES) { assert_eq!(super::calls_budget(id), None, "{id}"); }
 }
 
 #[test]
 fn registry_pins_the_usage_label_is_the_id_of_a_native_engine_and_unknown_for_anything_else() {
-    for id in ["claude", "openai", "agy", "anthropic-api", "openai-api", "deepseek", "local", "openrouter", "groq", "kimi", "zai", "gemini"] { assert_eq!(super::engine_label(id), id); }
+    for id in ["claude", "openai", "agy", "opencode", "anthropic-api", "openai-api", "deepseek", "local", "openrouter", "groq", "kimi", "zai", "gemini"] { assert_eq!(super::engine_label(id), id); }
     for id in ["auto"].into_iter().chain(NOT_ENGINES) { assert_eq!(super::engine_label(id), "unknown", "{id}"); }
 }
 
@@ -2984,7 +2986,7 @@ fn registry_pins_only_the_cli_engines_carry_the_provider_that_counts_their_nativ
         let (r, _) = engine_rig(id, every_id(&fake));
         let snapshot = r.aether.assistant.engine_snapshot();
         let metered = r.aether.native_engine(&snapshot).map(|n| n.meter.is_some());
-        let expected = match id { "claude" | "openai" | "agy" => Some(true), "deepseek" | "anthropic-api" | "openai-api" | "local" | "openrouter" | "groq" | "kimi" | "zai" | "gemini" => Some(false), _ => unreachable!() };
+        let expected = match id { "claude" | "openai" | "agy" | "opencode" => Some(true), "deepseek" | "anthropic-api" | "openai-api" | "local" | "openrouter" | "groq" | "kimi" | "zai" | "gemini" => Some(false), _ => unreachable!() };
         assert_eq!(metered, expected, "{id}");
     }
 }

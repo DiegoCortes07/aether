@@ -55,6 +55,8 @@ impl Aether {
         // invalidates every parked variant, including a model we just left.
         let scope = fingerprint.finish() as i64;
         model.hash(&mut fingerprint);
+        // A session saved while OpenCode spoke the JSON envelope holds envelope replies: it is never continued natively.
+        if provider == "opencode" { "acp".hash(&mut fingerprint); }
         let slot = format!("{provider}:{:016x}", fingerprint.finish());
         let previous = memory.take_chat_session_delta(
             &conversation, &slot, scope, turn, crate::aether::MAX_HISTORY_TURNS,
@@ -121,7 +123,7 @@ impl ChatBinding {
     }
 
     pub(super) fn after_replay<'a>(&self, history: &'a [(String, String)]) -> Option<Cow<'a, [(String, String)]>> {
-        (self.session.resume.is_some() && self.provider == "agy").then(|| Self::verified_history_delta(history, &self.delta))
+        (self.session.resume.is_some() && matches!(self.provider.as_str(), "agy" | "opencode")).then(|| Self::verified_history_delta(history, &self.delta))
     }
 
     fn memory_only(history: &[(String, String)]) -> &[(String, String)] {
