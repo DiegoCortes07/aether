@@ -51,6 +51,14 @@ libc = "0.2"
 
 [target."cfg(windows)".dependencies]
 keyring = { version = "3", default-features = false, features = ["windows-native"] }
+# Window-scoped Computer Use. No external automation service or runtime.
+windows-sys = { version = "0.61.2", features = [
+  "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Storage_Xps",
+  "Win32_System_Com", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects",
+  "Win32_System_Ole", "Win32_System_Pipes", "Win32_System_StationsAndDesktops",
+  "Win32_System_SystemServices", "Win32_System_Threading",
+  "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging",
+] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # The Secret Service over D-Bus (sync, pure-Rust crypto). `vendored` builds libdbus in, so the released binary needs no system libdbus.
