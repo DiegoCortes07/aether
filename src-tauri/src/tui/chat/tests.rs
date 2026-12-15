@@ -251,6 +251,31 @@ fn user_turns_are_right_aligned_surfaces_with_a_reversible_long_message_fold() {
 }
 
 #[test]
+fn user_fold_hit_targets_reuse_layout_across_streaming_and_resize() {
+    use crate::tui::perf::count_user_layouts;
+
+    let mut log = Log::default();
+    log.push(Entry::User(Sent { text: "> résumé 界\n".repeat(12), at: Some((9, 42)) }));
+    for expanded in [false, true] {
+        let mut first = None;
+        for (width, expected) in [(80, 1), (35, 1), (80, 0), (80, 0)] {
+            log.apply(&delta("more "));
+            let ((lines, noted), layouts) = count_user_layouts(|| laid_out(&log, width));
+            assert_eq!(noted.user_folds.len(), 1);
+            let fold = noted.user_folds[0];
+            let row = &lines[lines.len() - 1 - fold.up];
+            let label: String = row.to_string().chars().skip(fold.x).take(fold.width).collect();
+            assert!(label.starts_with(if expanded { "▾" } else { "▸" }), "{label}");
+            if width == 80 {
+                assert_eq!(*first.get_or_insert(fold), fold);
+            }
+            assert_eq!(layouts, expected, "width {width}, expanded {expanded}");
+        }
+        assert!(log.toggle_user_fold(0));
+    }
+}
+
+#[test]
 fn a_single_long_user_line_folds_by_the_actual_wrapped_row_count() {
     let mut log = Log::default();
     log.push(Entry::User(Sent { text: "instrucción ".repeat(30), at: None }));

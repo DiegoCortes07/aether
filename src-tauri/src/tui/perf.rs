@@ -558,6 +558,7 @@ struct EntryWork {
 
 #[derive(Debug, Default)]
 struct LayoutSample {
+    user_layouts: usize,
     // Most recently rendered transcript width (including before the key); a zoomed frame does not set a width.
     start_width: Option<usize>,
     last_width: Option<usize>,
@@ -600,6 +601,20 @@ fn take_layout_sample() -> Option<LayoutSample> {
 
 /// Opt in around one transcript draw; return its (final, nonfinal) full-walk Markdown misses.
 pub(super) fn count_full_markdown<T>(draw: impl FnOnce() -> T) -> (T, (usize, usize)) {
+    let (result, sample) = sample_layout(draw);
+    (result, (sample.full.final_md, sample.full.nonfinal_md))
+}
+
+pub(super) fn layout_user() {
+    measure_layout(|sample| sample.user_layouts += 1);
+}
+
+pub(super) fn count_user_layouts<T>(draw: impl FnOnce() -> T) -> (T, usize) {
+    let (result, sample) = sample_layout(draw);
+    (result, sample.user_layouts)
+}
+
+fn sample_layout<T>(draw: impl FnOnce() -> T) -> (T, LayoutSample) {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
@@ -615,7 +630,7 @@ pub(super) fn count_full_markdown<T>(draw: impl FnOnce() -> T) -> (T, (usize, us
     let result = draw();
     let sample = take_layout_sample().expect("layout probe active");
     assert_eq!(sample.full_calls, 1, "expected one full walk");
-    (result, (sample.full.final_md, sample.full.nonfinal_md))
+    (result, sample)
 }
 
 pub(super) fn layout_chat_frame(width: usize) {

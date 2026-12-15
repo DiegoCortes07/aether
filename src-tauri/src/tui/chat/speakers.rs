@@ -29,6 +29,8 @@ pub(super) struct User {
 /// first row, outside the surface: a message costs no row to say whose it is or when it was. Past `VISIBLE_USER_ROWS`
 /// rows the rest folds behind a label (`User::fold`).
 pub(super) fn user(sent: &Sent, inner: usize, expanded: bool) -> User {
+    #[cfg(test)]
+    crate::tui::perf::layout_user();
     let timed = sent.at.filter(|_| inner >= TIMED_FROM);
     let room = inner.saturating_sub(if timed.is_some() { SENT_AT } else { 0 });
     let max_width = (inner.saturating_mul(4) / 5).min(room).max(1);

@@ -451,27 +451,28 @@ struct Slot {
     seen: u64,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct Rendering {
     width: usize,
     lines: Vec<Line<'static>>,
     headings: Vec<details::Heading>,
     hits: Vec<selector::Hit>,
+    user_fold: Option<speakers::FoldLabel>,
 }
 
 impl Rendering {
     fn new(entry: &Entry, width: usize, place: Place) -> Self {
-        let mut hits = Vec::new();
-        let mut headings = Vec::new();
-        let lines = entry_lines(entry, width, place, &mut hits, &mut headings);
+        let mut rendering = Self { width, ..Self::default() };
+        rendering.lines = entry_lines(entry, place, &mut rendering);
         #[cfg(test)]
-        super::perf::layout_entry_miss(entry, lines.len());
-        Self { width, lines, hits, headings }
+        super::perf::layout_entry_miss(entry, rendering.lines.len());
+        rendering
     }
 
-    fn draw(&self, hits: &mut Vec<selector::Hit>, view: &mut details::View<'_>) -> Vec<Line<'static>> {
+    fn draw(&self, hits: &mut Vec<selector::Hit>, view: &mut details::View<'_>) -> (Vec<Line<'static>>, Option<speakers::FoldLabel>) {
         hits.extend_from_slice(&self.hits);
-        if self.headings.is_empty() { self.lines.clone() } else { view.project(&self.lines, &self.headings) }
+        let lines = if self.headings.is_empty() { self.lines.clone() } else { view.project(&self.lines, &self.headings) };
+        (lines, self.user_fold)
     }
 }
 
@@ -498,7 +499,7 @@ impl Laid {
     }
 
     /// `entry_lines`, laid out once for an entry, a width and a place.
-    fn lines(&mut self, entry: &Entry, width: usize, place: Place, hits: &mut Vec<selector::Hit>, view: &mut details::View<'_>) -> Vec<Line<'static>> {
+    fn lines(&mut self, entry: &Entry, width: usize, place: Place, hits: &mut Vec<selector::Hit>, view: &mut details::View<'_>) -> (Vec<Line<'static>>, Option<speakers::FoldLabel>) {
         let (pass, key) = (self.pass, Self::key(entry));
         if let Some(slot) = self.slots.get_mut(&key).and_then(|slots| slots.iter_mut().find(|slot| slot.place == place && slot.entry == *entry)) {
             slot.seen = pass;
@@ -602,7 +603,7 @@ impl Laid {
         };
         #[cfg(test)]
         super::perf::layout_entry_miss(_entry, lines.len());
-        Rendering { width, lines, hits: Vec::new(), headings: Vec::new() }
+        Rendering { width, lines, ..Rendering::default() }
     }
 
     fn forget_draft(&mut self) {
@@ -2495,14 +2496,19 @@ fn extend_trail(lines: &mut [Line<'static>]) {
     }
 }
 
-/// The lines of one entry for `width` columns (margin included), in its `place`. An entry whose selector is open adds
-/// the cells of its buttons to `hits`, in its own rows and columns.
-fn entry_lines(entry: &Entry, width: usize, place: Place, hits: &mut Vec<selector::Hit>, headings: &mut Vec<details::Heading>) -> Vec<Line<'static>> {
+/// Lay out the entry and keep hit targets in its own coordinates. Only the walk knows the distance from the bottom.
+fn entry_lines(entry: &Entry, place: Place, rendering: &mut Rendering) -> Vec<Line<'static>> {
+    let width = rendering.width;
+    let Rendering { hits, headings, user_fold, .. } = rendering;
     let inner = width.saturating_sub(2 * MARGIN).max(1);
     let muted = Style::new().fg(MUTED).bg(NIGHT);
     let aether = base().fg(LAVENDER);
     match entry {
-        Entry::User(sent) => speakers::user(sent, inner, place.user_expanded).rows,
+        Entry::User(sent) => {
+            let user = speakers::user(sent, inner, place.user_expanded);
+            *user_fold = user.fold;
+            user.rows
+        }
         Entry::Context(divider) => divider.lines(inner),
         Entry::Plan(plan) => plan.lines(inner).into_iter().map(|mut line| {
             line.spans.insert(0, margin());
@@ -2800,7 +2806,11 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, mut noted: Option<
         if answer { reply = reply.saturating_sub(1); }
         let meta = log.details.answer_meta.get(&index);
         let mut view = details::View { reply, state: &log.details, titles: Vec::new(), sources: None };
-        let mut lines = if fold == Fold::Hidden || carded || aside { Vec::new() } else { laid.lines(entry, width, place, &mut hits, &mut view) };
+        let (mut lines, user_fold) = if fold == Fold::Hidden || carded || aside {
+            (Vec::new(), None)
+        } else {
+            laid.lines(entry, width, place, &mut hits, &mut view)
+        };
         let previous = index.checked_sub(1).and_then(|i| log.entries.get(i));
         let content_rows = lines.len();
         // How many rows of the turn go over the entry's own: its signature, its line and, once open, the sources.
@@ -2916,11 +2926,8 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, mut noted: Option<
                 // The first row of the bubble, under the row that parts the turns.
                 noted.questions.push(below - 1 - lead);
                 noted.asked.push(Block { index, up: below - 1 - lead, rows: content_rows });
-                if let Entry::User(sent) = entry {
-                    let expanded = log.details.user_expanded.contains(&index);
-                    if let Some(fold) = speakers::user(sent, width.saturating_sub(2 * MARGIN).max(1), expanded).fold {
-                        noted.user_folds.push(UserFold { index, up: below - 1 - lead - fold.row, x: fold.x, width: fold.width });
-                    }
+                if let Some(fold) = user_fold {
+                    noted.user_folds.push(UserFold { index, up: below - 1 - lead - fold.row, x: fold.x, width: fold.width });
                 }
             }
             let owner = match entry {
