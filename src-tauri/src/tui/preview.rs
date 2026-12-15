@@ -55,6 +55,19 @@ fn turns() -> Vec<AetherTurn> {
     }
 }
 
+/// The answers of a model that marks nothing (2026-12-15: OpenCode's were all grey), drawn in AETHER's own look.
+fn unmarked() -> Panel {
+    let turn = |role: &str, text: &str| AetherTurn { id: 0, ts: 0, role: role.into(), text: text.into() };
+    let (tx, rx) = channel();
+    std::mem::forget(tx);
+    Panel::new(Arc::new(Sample), rx).seeded(&[
+        turn("user", "¿cómo van los dos agentes?"),
+        turn("aether", "Los dos siguen trabajando y ninguno te necesita. El del chat va más avanzado: lleva 13 archivos modificados en la rama aether/refinar-el-chat-7fbebc, todavía sin commits.\n\nChat · Claude Code\nHa cambiado la paleta en src/tui/theme.rs y los márgenes en src/tui/layout.rs. Las pruebas de la terminal cerraron con código 0.\n\nRendimiento · Codex\nSigue midiendo antes de tocar nada; su banco de pruebas está en C:\\work\\aether-rendimiento.\n\nMi recomendación: dejarlos terminar y revisar chat.rs al integrar, porque los dos lo tocan."),
+        turn("user", "detén los que sobran"),
+        turn("aether", "Hecho. Detención global completada: 2 detenidos, 0 omitidos, 0 fallidos.\n- claude · investigar-el-fallo-de-conexion: detenido\n- codex · mejorar-el-rendimiento: detenido"),
+    ]).with_memory_state("available")
+}
+
 /// An engine whose turn stays open until it is cancelled: the «trabajando» scene needs a running turn.
 struct Held {
     gate: Mutex<Receiver<()>>,
@@ -492,11 +505,11 @@ fn write_the_frames() {
     std::fs::create_dir_all(&dir).unwrap();
     for (w, h) in sizes {
         let (short, long, mut opened) = (greeting(), conversation(), conversation());
-        let (asked, read, launched) = (launch(false, false), launch(false, true), launch(true, false));
+        let (asked, read, launched, unmarked) = (launch(false, false), launch(false, true), launch(true, false), unmarked());
         // The sources of an answer in view, opened as Alt+O opens them: a frame first, so the panel knows its rows.
         rail(|| { rail_frame(w, h, &typing, false, &opened); String::new() });
         opened.detail_key(false);
-        for (name, state, quiet, panel) in [("sin-agentes", &typing, true, &short), ("escribiendo", &typing, false, &short), ("navegando", &State::default(), false, &short), ("conversacion", &typing, false, &long), ("fuentes-abiertas", &typing, false, &opened), ("lanzar", &typing, false, &asked), ("lanzar-abierto", &typing, false, &read), ("lanzado", &typing, false, &launched)] {
+        for (name, state, quiet, panel) in [("sin-agentes", &typing, true, &short), ("escribiendo", &typing, false, &short), ("navegando", &State::default(), false, &short), ("conversacion", &typing, false, &long), ("fuentes-abiertas", &typing, false, &opened), ("lanzar", &typing, false, &asked), ("lanzar-abierto", &typing, false, &read), ("lanzado", &typing, false, &launched), ("sin-marcas", &typing, false, &unmarked)] {
             let frame = rail(|| ansi(&rail_frame(w, h, state, quiet, panel)));
             std::fs::write(dir.join(format!("{name}-{w}x{h}.ans")), frame).unwrap();
         }
@@ -776,6 +789,7 @@ fn write_the_preview_page() {
         ("84×44 · apilado", scene(84, 44, &State::default(), true)),
         ("120×30 · sin lectura", scene(120, 30, &State::default(), false)),
         ("140×70 · conversación", scene(140, 70, &typing, true)),
+        ("140×44 · respuestas de un modelo que no marca nada", scene_with(140, 44, &typing, true, unmarked())),
         ("140×44 · AETHER buscando información", scene_with(140, 44, &typing, true, working("investigando"))),
         ("100×32 · AETHER pensando", scene_with(100, 32, &State::default(), true, working("pensando"))),
         // The detail windows: the overview, a window open, the sheet of a sub-agent, the message, the one-row layout.
