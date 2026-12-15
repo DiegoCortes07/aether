@@ -388,6 +388,27 @@ fn universal_history_tool_pages_only_the_requested_original_in_plan_mode() {
 }
 
 #[test]
+fn agent_journal_restores_a_paired_tool_call_after_restart_and_forgets_it_on_undo() {
+    let r = rig(&[
+        r#"{"say":"","calls":[{"tool":"session_list","args":{"source":"claude","limit":2}}]}"#,
+        r#"{"say":"Consultado."}"#,
+    ]);
+    r.aether.say("Enumera las sesiones de Claude").unwrap();
+    let a = r.restart();
+    a.assistant.set_api(crate::assistant::api::Engine::OpenAi, r.model.clone());
+    a.assistant.set_engine("openai-api", false, 1).unwrap();
+    a.say("¿Cuántas pedí?").unwrap();
+    let followup = r.prompts().pop().unwrap();
+    assert!(followup.contains("Historical tool exchanges"), "missing structured tool handoff");
+    assert!(followup.contains("session_list") && followup.contains("limit=2") && followup.contains("source=claude"));
+    assert_eq!(r.rows("tui").len(), 4, "the exchange must not be a visible or executable turn");
+    a.undo_exchange().unwrap();
+    a.undo_exchange().unwrap();
+    a.say("¿Cuántas pedí?").unwrap();
+    assert!(!r.prompts().pop().unwrap().contains("Historical tool exchanges"));
+}
+
+#[test]
 fn universal_history_read_evidence_survives_restart_not_undo_or_private_turns() {
     let r = rig(&[
         r#"{"say":"","calls":[{"tool":"session_list","args":{"source":"claude","limit":1}}]}"#,

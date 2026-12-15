@@ -149,6 +149,15 @@ CREATE INDEX IF NOT EXISTS aether_chat_events_answer ON aether_chat_events(answe
 CREATE TRIGGER IF NOT EXISTS aether_chat_events_forget AFTER DELETE ON aether_conversation_turns BEGIN
   DELETE FROM aether_chat_events WHERE user_turn = OLD.id OR answer_turn = OLD.id;
 END;
+-- Extra data for a completed exchange. Old conversations need no backfill.
+CREATE TABLE IF NOT EXISTS aether_session_records (
+  user_turn INTEGER PRIMARY KEY,
+  steps TEXT NOT NULL,
+  input_tokens INTEGER
+);
+CREATE TRIGGER IF NOT EXISTS aether_session_records_forget AFTER DELETE ON aether_chat_events BEGIN
+  DELETE FROM aether_session_records WHERE user_turn = OLD.user_turn;
+END;
 CREATE TABLE IF NOT EXISTS aether_turn_tools (
   turn_id INTEGER NOT NULL,
   ts INTEGER NOT NULL,
@@ -1113,10 +1122,16 @@ impl Memory {
 
     /// Named chats keep authorized originals until undo/forget, independently of the prompt window.
     pub fn conversation_add_turn(&self, conversation: &str, role: &str, text: &str, ts: u64) -> Result<(), String> {
+        self.insert_chat_turn(conversation, role, text, ts).map(|_| ())
+    }
+
+    /// Return this particular insert, not the last user line at the time of a second lookup.
+    pub(crate) fn insert_chat_turn(&self, conversation: &str, role: &str, text: &str, ts: u64) -> Result<i64, String> {
         let text = crate::assistant::redact(text);
         let conn = self.conn.lock().unwrap();
         conn.execute("INSERT INTO aether_conversation_turns (conversation, ts, role, text) VALUES (?1, ?2, ?3, ?4)",
-            params![conversation, ts as i64, role, text]).map(|_| ()).map_err(|e| e.to_string())
+            params![conversation, ts as i64, role, text]).map_err(|e| e.to_string())?;
+        Ok(conn.last_insert_rowid())
     }
 
     /// The last `n` lines of a named conversation, oldest first.

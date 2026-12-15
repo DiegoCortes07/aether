@@ -518,6 +518,29 @@ fn a_native_turn_reads_through_the_bridge_and_answers_with_the_sources_footer() 
 }
 
 #[test]
+fn agent_journal_native_file_result_survives_a_model_change_without_rerunning_the_read() {
+    let (r, _) = saved_chat();
+    let folder = r.folder();
+    let reader = Arc::new(Fake::new(move |mcp, _, _| {
+        let (body, error) = mcp.call("read_file", json!({"folder":folder, "path":"notes.md"}));
+        assert!(!error && body.contains("FOUND_ME"));
+        answer("Read complete.")
+    }));
+    r.aether.set_native_runner_for(every_id(&reader));
+    r.aether.say("Check the notes").unwrap();
+    assert!(r.aether.thread.destination(Some(&"tui".to_owned())).is_some());
+    let next = Arc::new(Fake::new(|_, _, _| answer("Noted.")));
+    r.aether.set_native_runner_for(every_id(&next));
+    r.aether.assistant.set_engine("openai", false, 2).unwrap();
+    r.aether.say("What did the read return?").unwrap();
+    let prompt = next.seen().prompt;
+    assert!(prompt.contains("Historical tool exchanges") && prompt.contains("path=notes.md"));
+    assert!(prompt.contains("FOUND_ME"));
+    assert_eq!(reader.runs.load(Ordering::SeqCst), 1);
+    assert_eq!(r.events().iter().filter(|e| matches!(e, AetherEvent::ToolStart { tool, .. } if tool == "read_file")).count(), 1);
+}
+
+#[test]
 fn persistent_chat_public_say_keeps_a_long_native_reply_tail_on_an_ordinary_followup() {
     let (r, _) = saved_chat();
     let chat = r.aether.current_conversation().unwrap();

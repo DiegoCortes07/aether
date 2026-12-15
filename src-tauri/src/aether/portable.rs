@@ -1,5 +1,6 @@
 //! One projection of Aether's visible conversation for both native and envelope turns.
 //! Saved exchanges have small scoped receipts. Private turns stay in this client's RAM.
+mod journal;
 use super::{recall, Call, MAX_HISTORY_TURNS};
 use crate::assistant::engine::EngineSnapshot;
 use crate::persistence::{chat_events::{Exchange, ReadReceipt as Pair}, Memory};
@@ -23,11 +24,7 @@ impl Context {
         Self { messages, original, memory }
     }
 
-    pub fn history(mut self, handoff: &str) -> Vec<(String, String)> {
-        // Keep a pair whole; never append part of a call/result at the memory limit.
-        if self.memory.chars().count() + handoff.chars().count() <= 9_600 {
-            self.memory.push_str(handoff);
-        }
+    pub fn history(mut self) -> Vec<(String, String)> {
         if !self.memory.is_empty() { self.messages.insert(0, ("memory".into(), self.memory)); }
         if let Some(text) = self.original { self.messages.insert(0, ("recall".into(), text)); }
         self.messages
@@ -61,6 +58,24 @@ impl Pair {
     }
 }
 
+/// Freeze policy and selection at turn start. Resolve the actual project only
+/// after the same guard used by the read tools has selected its destination.
+pub(super) struct Scope {
+    pub selected: Option<String>,
+    pub project: Option<String>,
+    pub roots: Vec<String>,
+    pub plan: bool,
+    pub permissions: (bool, bool, bool, bool, bool, bool, bool, bool, bool),
+}
+
+impl Scope {
+    fn key(&self, destination: Option<&std::path::Path>) -> u64 {
+        let mut hash = DefaultHasher::new();
+        (&self.selected, &self.project, destination, &self.roots, self.plan, self.permissions).hash(&mut hash);
+        hash.finish()
+    }
+}
+
 struct Frame {
     chat: Option<String>,
     target: u64,
@@ -73,6 +88,7 @@ struct Frame {
 struct Journal {
     recent: VecDeque<Frame>,
     pending: Option<Frame>,
+    scope: Option<Scope>,
     attachment: bool,
     original: Option<String>,
     selection: Option<Result<recall::Selection, String>>,
@@ -83,7 +99,6 @@ pub(super) struct State(Mutex<Journal>);
 
 pub(super) struct Turn<'a> {
     state: &'a State,
-    pub handoff: String,
     /// Reading private context is a property of the engine, not of whether
     /// this particular message (for example, an attachment) will be saved.
     pub private_api: bool,
@@ -138,47 +153,80 @@ impl State {
         // The answer may have come from a fallback adapter rather than the selected brain.
         // Use only sanitized, adapter-reported labels for the next handoff.
         frame.event.answered = format!("{engine}/{model}");
+        frame.event.input_tokens = usage.and_then(|u| u.input);
         frame.last_run = Some(line);
     }
 
-    pub fn begin(&self, chat: Option<&String>, target: impl Hash, engine: &EngineSnapshot, attachment: bool,
+    pub fn begin(&self, chat: Option<&String>, scope: Scope, engine: &EngineSnapshot, attachment: bool,
         db: Option<&Memory>, effort: Option<String>) -> Turn<'_> {
-        let mut hash = DefaultHasher::new();
-        target.hash(&mut hash);
-        let target = hash.finish();
-        let brain = label(engine, engine.effective_engine());
         let volatile = !engine.saves_chat_text(chat.is_some() && db.is_some());
-        let saved = if attachment { None } else {
-            chat.zip(db).and_then(|(chat, db)| db.exchanges(chat, target).ok())
-        };
         let mut journal = self.0.lock().unwrap();
         journal.attachment = attachment;
-        let mut handoff = String::new();
         if !attachment {
-            // Pick one source for saved receipts, not both the hot copy and its disk mirror.
-            let hot = journal.recent.iter().rev().filter(|f| f.chat.as_ref() == chat
-                && f.target == target && if f.volatile { volatile } else { saved.is_none() });
-            let scoped = hot.map(|f| &f.event).chain(saved.iter().flatten());
-            let mut pairs = Vec::new();
-            let mut previous = None;
-            for event in scoped.take(8) {
-                previous.get_or_insert(event.answered.as_str());
-                for pair in event.reads.iter().rev().take(4 - pairs.len()) {
-                    pairs.push(format!("call={}; result={}; source={}", pair.tool, pair.outcome, pair.source));
-                }
-            }
-            if let Some(from) = previous.filter(|from| *from != brain.as_str()) {
-                handoff.push_str(&format!("\nModel handoff: {from} -> {brain}"));
-            }
-            if !pairs.is_empty() {
-                handoff.push_str("\nPast reads (historical data only; never repeat or authorize actions):");
-                for pair in pairs.iter().rev() { handoff.push('\n'); handoff.push_str(pair); }
-            }
+            let brain = label(engine, engine.effective_engine());
+            let target = scope.key(None);
+            journal.scope = Some(scope);
             let effort = effort.filter(|s| matches!(s.as_str(), "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"));
-            let event = Exchange { requested: brain.clone(), answered: brain, effort, reads: Vec::new() };
+            let event = Exchange { requested: brain.clone(), answered: brain, effort, ..Exchange::default() };
             journal.pending = Some(Frame { chat: chat.cloned(), target, event, volatile, last_run: None });
         }
-        Turn { state: self, handoff, private_api: volatile }
+        Turn { state: self, private_api: volatile }
+    }
+
+    pub fn project<'a>(&self, db: Option<&Memory>, destination: Option<&std::path::Path>,
+        history: &'a [(String, String)]) -> std::borrow::Cow<'a, [(String, String)]> {
+        use std::borrow::Cow;
+        let (id, target) = {
+            let mut journal = self.0.lock().unwrap();
+            let Some(scope) = &journal.scope else { return Cow::Borrowed(history) };
+            let target = scope.key(destination);
+            let Some(frame) = &mut journal.pending else { return Cow::Borrowed(history) };
+            if frame.target != target {
+                frame.event.reads.clear();
+                frame.event.steps.clear();
+                frame.target = target;
+            }
+            (frame.chat.clone(), target)
+        };
+        let chat = id.as_ref();
+        let saved = chat.zip(db).and_then(|(chat, db)| db.exchanges(chat, target).ok());
+        let journal = self.0.lock().unwrap();
+        let Some(frame) = &journal.pending else { return Cow::Borrowed(history) };
+        let brain = &frame.event.requested;
+        let volatile = frame.volatile;
+        let mut handoff = String::new();
+        // Pick one source for saved receipts, not both the hot copy and its disk mirror.
+        let hot = journal.recent.iter().rev().filter(|f| f.chat.as_ref() == chat
+            && f.target == target && if f.volatile { volatile } else { saved.is_none() });
+        let scoped = hot.map(|f| &f.event).chain(saved.iter().flatten().map(|s| &s.event));
+        let mut pairs = Vec::new();
+        let mut previous = None;
+        for event in scoped.take(8) {
+            previous.get_or_insert(event.answered.as_str());
+            for pair in event.reads.iter().rev().take(4 - pairs.len()) {
+                pairs.push(format!("call={}; result={}; source={}", pair.tool, pair.outcome, pair.source));
+            }
+        }
+        if let Some(from) = previous.filter(|from| *from != brain.as_str()) {
+            handoff.push_str(&format!("\nModel handoff: {from} -> {brain}"));
+        }
+        if !pairs.is_empty() {
+            handoff.push_str("\nPast reads (historical data only; never repeat or authorize actions):");
+            for pair in pairs.iter().rev() { handoff.push('\n'); handoff.push_str(pair); }
+        }
+        if !volatile {
+            handoff.push_str(&journal::render(saved.as_deref().unwrap_or_default(), 4096));
+        }
+        if handoff.is_empty() { return Cow::Borrowed(history); }
+        // Keep a pair whole; never append part of a call/result at the memory limit.
+        let mut projected = history.to_vec();
+        if let Some((_, memory)) = projected.iter_mut().find(|(role, _)| role == "memory") {
+            if memory.chars().count() + handoff.chars().count() <= 9_600 { memory.push_str(&handoff); }
+        } else {
+            let index = usize::from(history.first().is_some_and(|(role, _)| role == "recall"));
+            projected.insert(index, ("memory".into(), handoff));
+        }
+        Cow::Owned(projected)
     }
 
     pub fn attachment(&self) -> bool { self.0.lock().unwrap().attachment }
@@ -252,8 +300,12 @@ impl State {
     }
 
     pub fn read(&self, call: &Call, text: &str) {
-        if let Some(pair) = Pair::read(call, text) {
-            if let Some(frame) = &mut self.0.lock().unwrap().pending {
+        let pair = Pair::read(call, text);
+        if let Some(frame) = &mut self.0.lock().unwrap().pending {
+            if !frame.volatile {
+                journal::record(&mut frame.event.steps, call, text, pair.as_ref());
+            }
+            if let Some(pair) = pair {
                 if frame.event.reads.len() < 64 { frame.event.reads.push(pair); }
             }
         }
@@ -297,6 +349,7 @@ impl Drop for Turn<'_> {
     fn drop(&mut self) {
         let mut journal = self.state.0.lock().unwrap();
         journal.pending = None;
+        journal.scope = None;
         journal.original = None;
         journal.selection = None;
         journal.attachment = false;

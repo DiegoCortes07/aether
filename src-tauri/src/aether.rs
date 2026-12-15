@@ -1172,10 +1172,13 @@ Vuelve a preguntarme en un momento.");
 }
 
 /// Turn storage for one conversation: the desktop's own table when `conversation` is unset, a named one otherwise.
-fn record_turn(m: &crate::persistence::Memory, conversation: Option<&String>, role: &str, text: &str, ts: u64) -> Result<(), String> {
-    match conversation { None => m.aether_add_turn(role, text, ts), Some(key) => m.conversation_add_turn(key, role, text, ts) }?;
+fn record_turn(m: &crate::persistence::Memory, conversation: Option<&String>, role: &str, text: &str, ts: u64) -> Result<Option<i64>, String> {
+    let id = match conversation {
+        None => { m.aether_add_turn(role, text, ts)?; None }
+        Some(key) => Some(m.insert_chat_turn(key, role, text, ts)?),
+    };
     continuous::record(m, conversation.map(String::as_str), role, text);
-    Ok(())
+    Ok(id)
 }
 
 fn recent_turns(m: &crate::persistence::Memory, conversation: Option<&String>, n: usize) -> Vec<crate::persistence::AetherTurn> {
@@ -2459,11 +2462,12 @@ impl Aether {
         *self.delegation_reason.lock().unwrap() = None;
         // One read of the key for the whole turn: a switch waits for the turn lock, so it cannot land in the middle.
         let project = session_id.and_then(|id| self.console_project_folder(id, &self.snapshot.get().terminals));
-        let target = self.thread.destination(key.as_ref()).map(|d| d.worktree);
         let policy = memory.as_ref().map(|m| m.settings().effective()).unwrap_or_default();
-        let evidence_scope = (session_id, project, target, self.roots(), self.plan_mode(),
-            (policy.enabled, policy.investigate, policy.proactive, policy.auto_message, policy.auto_spawn,
-                policy.auto_kill, policy.auto_create, policy.edits, policy.auto_verify));
+        let evidence_scope = portable::Scope {
+            selected: session_id.map(str::to_owned), project, roots: self.roots(), plan: self.plan_mode(),
+            permissions: (policy.enabled, policy.investigate, policy.proactive, policy.auto_message, policy.auto_spawn,
+                policy.auto_kill, policy.auto_create, policy.edits, policy.auto_verify),
+        };
         let effort = self.assistant.engine_effort(engine.effective_engine())
             .or_else(|| engine.provider_for(engine.effective_engine()).and_then(|p| p.effort()));
         let portable = self.thread.portable.begin(key.as_ref(), evidence_scope, &engine,
@@ -2535,10 +2539,7 @@ impl Aether {
                     &marked
                 } else { &user };
                 let saved = record_turn(m, key.as_ref(), "user", stored, crate::collector::now_ms());
-                if let Some(conv) = key.as_deref() {
-                    let turn_id = saved.as_ref().ok().and_then(|_| m.conversation_last_user_turn_id(conv).ok().flatten());
-                    *self.current_turn_id.lock().unwrap() = turn_id;
-                }
+                *self.current_turn_id.lock().unwrap() = saved.as_ref().ok().copied().flatten();
                 if matches!(pin, continuous::PinResult::Saved | continuous::PinResult::Removed) {
                     let failed = || AssistantError::new("memory_write", "No se pudo guardar el cambio de hechos fijados.");
                     saved.map_err(|_| failed())?;
@@ -2552,7 +2553,7 @@ impl Aether {
             self.thread.add_turn(key.as_ref(), "user", &user, crate::collector::now_ms());
         }
         if !volatile.is_empty() { projected.memory.push_str(&format!("\nVolatile session context:\n{volatile}")); }
-        let history = projected.history(&portable.handoff);
+        let history = projected.history();
         self.state("escuchando");
         // An unrelated reply can close a pending confirmation; it must still take the ordinary route. A message with images
         // goes to the model, which alone can see them: no local answer takes it.
@@ -3034,6 +3035,12 @@ impl Aether {
                 *self.code_target.lock().unwrap() = Some(turn_target.clone());
             }
         }
+        let destination = match &turn_target.target {
+            CodeTarget::Resolved { target, .. } => Some(target.as_path()),
+            CodeTarget::Ambiguous { .. } | CodeTarget::Unresolved => None,
+        };
+        let projected = self.thread.portable.project(self.assistant.memory().as_deref(), destination, history);
+        let history = projected.as_ref();
         // A standalone local investigation has a bounded, tool-free answer in either chat transport.
         // Use the current user's input only; a continuation or injected option cannot authorize a new read.
         if !continuing && delegation_only.is_none() && plan_tracker.is_empty()

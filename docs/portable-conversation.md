@@ -28,15 +28,18 @@ Other compatible API rows keep their existing private policy.
 | Visible exchanges | Redacted user and assistant text in order. Fetch requested ranges before truncating the ordinary prompt. | Named chats retain originals beyond 500 turns until undo or deletion; private API text stays in RAM |
 | Facts and decisions | Pins plus bounded extracts with a count of retained excerpts and candidates, not a claim of complete coverage | Existing chat summary, or the private in-memory equivalent |
 | Read evidence | Allowlisted call, result category or row count and source category; never a runnable tool message | At most four pairs from eight compatible exchanges in a prompt |
+| Tool journal | Pairs of selected arguments and a filtered result, bound to the user and answer rows | Up to 32 pairs and 16 KiB per completed exchange; only within the same chat and policy scope |
 | Model change | Requested and answering provider/model plus selected effort when known | Completed saved exchanges in `aether_chat_events`; private frames stay in RAM |
 | Attachment | The current request only, including a failed attachment and the response | Not eligible for local history, pinning, recall or a reusable cursor |
 
-The read journal accepts only known read tool names. It never copies tool
-arguments, result bodies, credentials, provider session IDs, hidden reasoning,
-approval cards or action permissions. The visible answer remains the source
-for substantive results. The journal is partitioned by chat and selected
-target. Undo and forget invalidate it. Cancellation and errors discard the
-pending frame. A private compatible-API answer is not fed back through a durable turn.
+The journal keeps bounded excerpts from eligible local reads and structural
+results from protected sources. It selects fields, not entire argument maps:
+relative paths, ranges, limits and public source labels can be retained.
+Shell commands, cursor handles, terminal dumps, private memory content and
+approval cards are not copied into it. Historical calls are evidence, never
+work to execute. Undo and forget remove the matching records. Cancellation
+and errors discard the pending frame. Private compatible-API answers do not
+become durable turns. As with chat text, redaction is not encryption.
 
 After a restart the database supplies saved visible messages, pins, extracts
 and scoped receipts. Each event references both transcript rows; deleting
