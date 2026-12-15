@@ -441,9 +441,12 @@ fn modal_rect(w: u16, h: u16) -> Rect {
 fn with_the_modal_open_a_click_on_a_provider_row_selects_it() {
     let b = board(0);
     let rows = frame(&b, 120, 30, true);
+    let m = modal_rect(120, 30);
     for (i, engine) in ["auto", "claude", "openai"].iter().enumerate() {
-        let (x, y) = find(&rows, &format!("{engine}:"));
-        assert_eq!(act_on(&b, 120, 30, true, click(x, y)), Action::ModalPick(i), "{engine}");
+        // Inside the modal: the radar under it names the same engines.
+        let inside = |y: &u16| rows[usize::from(*y)].chars().skip(m.x.into()).take(m.width.into()).collect::<String>().contains(&format!(" {engine} "));
+        let y = (m.y + 1..m.bottom()).find(inside).unwrap_or_else(|| panic!("no {engine}\n{}", rows.join("\n")));
+        assert_eq!(act_on(&b, 120, 30, true, click(m.x + 6, y)), Action::ModalPick(i), "{engine}");
     }
 }
 
@@ -603,7 +606,7 @@ fn in_the_model_step_a_click_on_a_row_picks_that_model_and_the_frame_and_the_out
     }
     let (x, y) = find(&rows, "claude-sonnet-5-5");
     assert_eq!(act_models(&picker, 120, 30, mouse(MouseEventKind::ScrollDown, x, y)), Action::ModalMove(Dir::Down));
-    let (bx, by) = find(&rows, "╭ claude");
+    let (bx, by) = find(&rows, "╭ Modelo · claude");
     assert_eq!(act_models(&picker, 120, 30, click(bx, by)), Action::None, "the frame");
     assert_eq!(act_models(&picker, 120, 30, click(0, 29)), Action::ModalClose, "outside closes the whole picker");
 }
@@ -734,18 +737,18 @@ fn in_a_gentle_shell_launch_choice_a_click_lands_on_the_row_drawn_under_its_head
     });
     // The first step is the profile: every profile is listed, no provider chosen first.
     let rows = models_frame(&picker, 120, 30);
-    for (i, row) in ["alfa-uno", "beta-dos  ★ recomendado", "sin perfil"].iter().enumerate() {
+    for (i, row) in ["alfa-uno", "beta-dos", "sin perfil"].iter().enumerate() {
         let (x, y) = find(&rows, row);
         assert_eq!(act_models(&picker, 120, 30, click(x, y)), Action::ModalPick(i), "{row}");
     }
     // The providers above the rows are buttons of a filter, never rows: none of these profiles' models says a
     // provider, so they are one group after «todos». A click on a button turns it on and chooses nothing.
-    for (i, button) in ["[todos]", "★ sin proveedor identificado"].iter().enumerate() {
+    for (i, button) in [" todos ", "★ sin proveedor identificado"].iter().enumerate() {
         let (x, y) = find(&rows, button);
         assert_eq!(act_models(&picker, 120, 30, click(x, y)), Action::ModalChip(i), "{button}");
     }
-    // The note, the path and the word before the buttons are neither; outside the picker a click neither chooses nor cancels.
-    for head in ["el perfil «nope»", "Gentle Shell › perfil", "Proveedor  [todos]"] {
+    // The note, the steps and the word before the buttons are neither; outside the picker a click neither chooses nor cancels.
+    for head in ["el perfil «nope»", "● Perfil › ○ Modelo", "Proveedor   todos "] {
         let (x, y) = find(&rows, head);
         assert_eq!(act_models(&picker, 120, 30, click(x, y)), Action::None, "{head}");
     }
@@ -753,11 +756,11 @@ fn in_a_gentle_shell_launch_choice_a_click_lands_on_the_row_drawn_under_its_head
     // With the filter on the rows it leaves still map to themselves.
     assert!(picker.toggle_group(1));
     let rows = models_frame(&picker, 120, 30);
-    for (i, row) in ["alfa-uno", "beta-dos  ★ recomendado", "sin perfil"].iter().enumerate() {
+    for (i, row) in ["alfa-uno", "beta-dos", "sin perfil"].iter().enumerate() {
         let (x, y) = find(&rows, row);
         assert_eq!(act_models(&picker, 120, 30, click(x, y)), Action::ModalPick(i), "{row}");
     }
-    let (x, y) = find(&rows, "[★ sin proveedor identificado]");
+    let (x, y) = find(&rows, "★ sin proveedor identificado");
     assert_eq!(act_models(&picker, 120, 30, click(x, y)), Action::ModalChip(1), "the button that is on: a click turns it off");
     // The next step maps its own rows.
     assert_eq!(picker.launch_enter(), None);

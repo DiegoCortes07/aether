@@ -31,7 +31,7 @@ fn every_row_runs_a_line_of_its_own_command() {
         watched: vec!["claude".into()],
         folders: vec!["C:/work/app".into()],
         hidden: vec!["s-9".into()],
-        conversations: vec![("c1".into(), "hola · 3 líneas".into(), true)],
+        conversations: vec![Conversation { id: "c1".into(), title: "hola".into(), idle_ms: 0, turns: 3, current: true }],
         prompts: vec!["revisar".into()],
         projects: vec!["C:/work/app".into()],
         profiles: vec![("opus".into(), true)],
@@ -94,4 +94,31 @@ fn the_in_use_value_of_on_off_commands_is_marked() {
     let items = choices("plan", &Data { plan: Some(true), ..Data::default() }).unwrap();
     assert!(items[0].current && !items[1].current);
     assert!(choices("edits", &Data::default()).unwrap().iter().all(|c| !c.current), "unknown without a chat");
+}
+
+#[test]
+fn a_conversation_says_how_long_ago_it_was_used_and_how_many_turns_it_has() {
+    const MINUTE: u64 = 60_000;
+    const DAY: u64 = 24 * 60 * MINUTE;
+    for (ms, said) in [
+        (0, "ahora"), (MINUTE - 1, "ahora"), (4 * MINUTE, "hace 4 min"), (59 * MINUTE, "hace 59 min"), (60 * MINUTE, "hace 1 h"), (DAY - 1, "hace 23 h"),
+        (DAY, "hace 1 día"), (9 * DAY, "hace 9 días"), (59 * DAY, "hace 59 días"), (60 * DAY, "hace 2 meses"), (729 * DAY, "hace 24 meses"), (730 * DAY, "hace 2 años"),
+    ] {
+        assert_eq!(ago(ms), said, "{ms}");
+    }
+    let talk = |id: &str, idle_ms: u64, turns: usize, current: bool| Conversation { id: id.into(), title: format!("título de {id}"), idle_ms, turns, current };
+    let data = Data { conversations: vec![talk("c1", 0, 1, true), talk("c2", 3 * DAY, 12, false)], ..Data::default() };
+    let rows: Vec<_> = choices("resume", &data).unwrap().into_iter().map(|c| (c.line, c.label, c.about, c.more, c.current)).collect();
+    let row = |line: &str, label: &str, about: &str, more: &str, current| (line.to_owned(), label.to_owned(), about.to_owned(), more.to_owned(), current);
+    assert_eq!(rows, [row("resume c1", "título de c1", "ahora", "1 turno", true), row("resume c2", "título de c2", "hace 3 días", "12 turnos", false)]);
+}
+
+#[test]
+fn what_enter_does_with_every_row_is_a_note_and_each_row_says_only_what_tells_it_apart() {
+    let data = Data { agents: vec![("t-1".into(), "codex · radar".into()), ("t-2".into(), "claude · voybus".into())], roots: vec!["C:/work".into()], ..Data::default() };
+    let stop = choices("stop", &data).unwrap();
+    assert!(stop.iter().all(|c| c.note == "Lo detiene (pide confirmación)"));
+    assert_eq!(stop.iter().map(|c| c.about.as_str()).collect::<Vec<_>>(), ["codex · radar", "claude · voybus"]);
+    let roots = choices("roots remove", &data).unwrap();
+    assert!(roots[0].path && roots[0].about.is_empty() && roots[0].note == "La quita (pide confirmación)");
 }

@@ -20,11 +20,11 @@
 //! AETHER's conversations (`aether::conversation`). `docs/aether-tui-commands.md` lists them all.
 
 use super::mention;
+use super::select::{self, Columns, Item};
 use super::theme;
-use super::tree::CURSOR;
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
-use ratatui::text::{Line, Span};
+use ratatui::style::Style;
+use ratatui::text::Line;
 use ratatui::widgets::{Block, Clear, Paragraph};
 use ratatui::Frame;
 
@@ -332,7 +332,8 @@ impl Preview {
                     if rest.is_empty() {
                         continue;
                     }
-                    let about = if choice.then == choices::Then::Type { format!("{} (escribe el resto)", choice.about) } else { choice.about.clone() };
+                    let about = if choice.about.is_empty() { &choice.note } else { &choice.about };
+                    let about = if choice.then == choices::Then::Type { format!("{about} (escribe el resto)") } else { about.clone() };
                     add(rest.to_owned(), about);
                 }
             }
@@ -375,7 +376,7 @@ const TITLE: &str = "Comandos";
 pub(crate) const OWN_ABOUT: &str = "comando propio";
 /// The title of the `@` popup (S14).
 const MENTIONS_TITLE: &str = "Menciones";
-const KEYS_HINT: &str = " ↑↓ elige · Tab/Enter completa · Esc oculta ";
+const KEYS_HINT: &str = "↑↓ elige · Tab/Enter completa · Esc oculta";
 
 /// The rows inside the popup's border.
 fn inner(area: Rect) -> Rect {
@@ -398,67 +399,35 @@ pub(crate) fn suggestion_at(area: Rect, preview: &Preview, at: ratatui::layout::
     (index < preview.rows()).then_some(index)
 }
 
-/// `text` cut to `width` characters, ending in «…» when something was dropped.
-pub(super) fn clip(text: &str, width: usize) -> String {
-    if text.chars().count() <= width {
-        return text.to_owned();
-    }
-    text.chars().take(width.saturating_sub(1)).chain(std::iter::once('…').filter(|_| width > 0)).collect()
-}
+/// The widest the column of names gets in a popup: a longer one is drawn whole and pushes only its own row.
+const NAMES: usize = 10;
 
-/// One row: gutter (`❯ ` on the chosen one), the label in lavender, the rest muted. Clipped to `width`, and a chosen row
-/// sits on the selection tint across the whole row (like the lists of the radar and the provider modal).
-fn row_line(label: &str, rest: &str, selected: bool, width: usize) -> Line<'static> {
-    let gutter = if selected { CURSOR } else { "  " };
-    let text: Vec<char> = clip(&format!("{gutter}{label}{rest}"), width).chars().collect();
-    let (gut, tail) = text.split_at(2.min(text.len()));
-    let (name, tail) = tail.split_at(label.chars().count().min(tail.len()));
-    let weight = if selected { Modifier::BOLD } else { Modifier::empty() };
-    let line = Line::from(vec![
-        Span::styled(gut.iter().collect::<String>(), Style::new().fg(theme::CYAN).add_modifier(Modifier::BOLD)),
-        Span::styled(name.iter().collect::<String>(), Style::new().fg(theme::LAVENDER).add_modifier(weight)),
-        Span::styled(tail.iter().collect::<String>(), Style::new().fg(if selected { theme::NEUTRAL } else { theme::MUTED })),
-        Span::raw(" ".repeat(width.saturating_sub(text.len()))),
-    ]);
-    if selected { line.style(Style::new().bg(theme::SELECTED_BG)) } else { line }
+pub(super) use super::select::clip;
+
+/// The rows of the popup, in the look every selection list has (`select`).
+fn items(preview: &Preview) -> Vec<Item> {
+    let clean = |text: &str| super::radar::clean(text, usize::MAX);
+    match preview {
+        // The built-ins, then the user's own commands (terminal-manager S14).
+        Preview::List { items, own, .. } => items.iter().map(|c| Item::new(format!("/{}", c.name)).cell(c.about))
+            .chain(own.iter().map(|name| Item::new(format!("/{}", clean(name))).cell(OWN_ABOUT))).collect(),
+        Preview::Arguments { items, .. } => items.iter().map(|value| Item::new(clean(&value.insert)).cell(value.about.as_str())).collect(),
+        Preview::Mentions { items, .. } => items.iter().map(|m| Item::new(format!("@{}", m.insert)).cell(m.about.as_str())).collect(),
+        Preview::Usage(c) => vec![Item::new(c.usage).cell(c.about)],
+        Preview::Models(c, names) => vec![Item::new(c.usage).cell(names.join(" · "))],
+    }
 }
 
 /// Draws the popup in `area` (`layout::preview_area`): a small floating list above the input bar.
 pub(super) fn render(frame: &mut Frame, area: Rect, preview: &Preview) {
     let inside = inner(area);
-    let width = usize::from(inside.width);
-    let lines: Vec<Line> = match preview {
-        Preview::List { items, own, cursor } => {
-            // The built-ins, then the user's own commands (terminal-manager S14), in one column.
-            let rows: Vec<(&str, &str)> = items.iter().map(|c| (c.name, c.about)).chain(own.iter().map(|name| (name.as_str(), OWN_ABOUT))).collect();
-            // Long names still render whole, but must not force every other row to truncate its description.
-            let pad = rows.iter().map(|(name, _)| name.chars().count()).max().unwrap_or(0).min(9);
-            let start = window_start(*cursor, usize::from(inside.height));
-            rows.iter()
-                .enumerate()
-                .skip(start)
-                .take(usize::from(inside.height))
-                .map(|(i, (name, about))| row_line(&format!("/{:<w$}", super::radar::clean(name, usize::MAX), w = pad), &format!("  {about}"), i == *cursor, width))
-                .collect()
-        }
-        Preview::Arguments { items, cursor, .. } => items.iter().enumerate()
-            .skip(window_start(*cursor, usize::from(inside.height)))
-            .take(usize::from(inside.height))
-            .map(|(i, value)| row_line(&super::radar::clean(&value.insert, usize::MAX), &format!("  {}", value.about), i == *cursor, width))
-            .collect(),
-        Preview::Usage(c) => vec![row_line(c.usage, &format!("  {}", c.about), false, width)],
-        Preview::Models(c, names) => vec![row_line(c.usage, &format!("  {}", names.join(" · ")), false, width)],
-        Preview::Mentions { items, cursor } => {
-            let start = window_start(*cursor, usize::from(inside.height));
-            items
-                .iter()
-                .enumerate()
-                .skip(start)
-                .take(usize::from(inside.height))
-                .map(|(i, m)| row_line(&format!("@{}", m.insert), &format!("  {}", m.about), i == *cursor, width))
-                .collect()
-        }
-    };
+    let (width, room) = (usize::from(inside.width), usize::from(inside.height));
+    let items = items(preview);
+    let columns = Columns::of(&items).popup(NAMES).fit(width);
+    let cursor = preview.cursor();
+    let top = cursor.map_or(0, |cursor| window_start(cursor, room));
+    let lines: Vec<Line> = items.iter().enumerate().skip(top).take(room).map(|(i, item)| select::line(item, &columns, cursor == Some(i), width)).collect();
+    let shown = lines.len();
     let usage = match preview {
         Preview::List { items, cursor, .. } => items.get(*cursor).map(|c| c.usage),
         Preview::Arguments { command, .. } => Some(command.usage),
@@ -466,10 +435,9 @@ pub(super) fn render(frame: &mut Frame, area: Rect, preview: &Preview) {
     };
     let title = if matches!(preview, Preview::Mentions { .. }) { MENTIONS_TITLE.to_owned() }
         else { usage.map_or_else(|| TITLE.to_owned(), |usage| format!("{TITLE} · {usage}")) };
-    let mut block = theme::panel(&title, theme::Halo::Lavender);
-    if preview.is_list() {
-        block = block.title_bottom(Span::styled(KEYS_HINT, Style::new().fg(theme::MUTED)));
-    }
+    let place = cursor.filter(|_| shown < items.len()).map(|cursor| (cursor + 1, items.len()));
+    let block = select::frame(&title, if preview.is_list() { KEYS_HINT } else { "" }, place, area.width);
     frame.render_widget(Clear, area);
     frame.render_widget(Paragraph::new(lines).block(block).style(Style::new().fg(theme::TEXT).bg(theme::SURFACE)), area);
+    select::thumb(frame.buffer_mut(), area, inside.y, top, shown, items.len());
 }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::tui::tree::CURSOR;
 use ratatui::backend::TestBackend;
 use ratatui::Terminal;
 
@@ -24,7 +25,7 @@ fn the_list_and_its_order_come_from_the_assistant_table() {
 fn claude_and_openai_are_unchecked_like_agy_until_a_chat_probes_them() {
     let p = Picker::default();
     for i in [1, 2] {
-        assert!(text(&p, i).ends_with("Disponibilidad no comprobada."), "{}", text(&p, i));
+        assert!(text(&p, i).ends_with("○ Disponibilidad no comprobada. · sesión CLI"), "{}", text(&p, i));
         assert!(!text(&p, i).contains("deshabilitado"), "{}", text(&p, i));
     }
 }
@@ -35,8 +36,8 @@ fn deepseek_readiness_is_unchecked_and_never_claims_a_missing_key() {
     for i in 0..p.rows().len() {
         assert!(!text(&p, i).contains("Sin clave"), "{}", text(&p, i));
     }
-    assert!(text(&p, 3).ends_with("deepseek: Disponibilidad no comprobada."), "{}", text(&p, 3));
-    assert!(text(&p, 4).ends_with("agy: Disponibilidad no comprobada."), "{}", text(&p, 4));
+    assert!(text(&p, 3).ends_with("deepseek · ○ Disponibilidad no comprobada."), "{}", text(&p, 3));
+    assert!(text(&p, 4).ends_with("agy · ○ Disponibilidad no comprobada."), "{}", text(&p, 4));
 }
 
 #[test]
@@ -51,7 +52,7 @@ fn engines_the_source_adds_later_get_a_neutral_word() {
 #[test]
 fn an_unknown_selection_has_no_actual_marker_and_says_so() {
     let p = Picker::default();
-    assert_eq!(p.selection(), "Selección actual: no disponible en la terminal");
+    assert!(drawn(80, 24, &p).0.join("\n").contains("Selección actual: no disponible en la terminal"));
     assert!((0..5).all(|i| !text(&p, i).contains("(actual)")));
 }
 
@@ -127,7 +128,7 @@ fn launch_picker_renders_the_request_without_a_provider_save_action() {
                 assert!(text.contains(if catalog_available { "No hay modelos disponibles" } else { "Catálogo no disponible" }));
                 assert_eq!(p.launch_model(), None);
             } else {
-                assert!(text.contains("b/second (solicitado)") && text.contains("Enter elige"));
+                assert!(rows[row_of(&rows, "b/second")].contains("✓ solicitado") && text.contains("Enter elige"));
                 // Models no catalogue lists name no family: they are listed as every catalogue is, without buttons to
                 // filter them by, and nothing is said about families.
                 assert!(!text.contains("Familia") && !text.contains("familias") && !text.contains("Tab filtra"), "{text}");
@@ -155,9 +156,13 @@ fn direct_api_selector_distinguishes_key_billing_from_cli_sessions() {
         let (rows, _, area) = drawn(w, h, &p);
         assert_only_inside(&rows, area);
         let screen = rows.join("\n");
-        assert!(screen.contains("claude: sesión CLI") && screen.contains("openai: sesión CLI"), "{screen}");
-        assert!(screen.contains("anthropic-api: cobro por clave API") && screen.contains("AETHER_ANTHROPIC_MODEL"), "{screen}");
-        assert!(screen.contains("❯ openai-api (actual): cobro por clave API · Disponible"), "{screen}");
+        let row = |label: &str| &rows[row_of(&rows, &format!(" {label}  "))];
+        assert!(["claude", "openai"].iter().all(|label| row(label).contains("sesión CLI")), "{screen}");
+        // What an engine needs is always whole; on a small terminal the note on its billing gives way.
+        let (billed, mark) = if w == 80 { ("cobro por", "✓") } else { ("cobro por clave API", "✓ actual") };
+        assert!(row("anthropic-api").contains(billed) && row("anthropic-api").contains("Configura AETHER_ANTHROPIC_MODEL."), "{screen}");
+        let current = row("openai-api");
+        assert!(current.contains('❯') && current.contains(billed) && current.contains("● Disponible") && current.contains(mark), "{screen}");
     }
     assert!(p.open_models("openai-api", Some("gpt-6.1-sol")), "direct API exposes its verified model catalog");
 }
@@ -185,7 +190,7 @@ fn at_80x24_every_engine_and_the_selection_copy_are_visible() {
         assert!(screen.contains(label), "{screen}");
     }
     assert!(screen.contains("Selección actual: no disponible en la terminal"), "{screen}");
-    assert!(screen.contains("❯ auto"), "{screen}");
+    assert!(rows[row_of(&rows, " auto ")].contains('❯'), "{screen}");
 }
 
 #[test]
@@ -196,7 +201,7 @@ fn at_40x13_the_rows_and_the_whole_selection_copy_are_visible() {
     for label in ["auto", "claude", "openai", "deepseek", "agy", "opencode"] {
         assert!(screen.contains(label), "{screen}");
     }
-    assert!(screen.contains("Selección actual: no disponible en la") && screen.contains("terminal"), "{screen}");
+    assert!(screen.contains("Selección actual: no disponible") && screen.contains("en la terminal"), "{screen}");
     assert_eq!(area.height, 10, "six rows, two copy lines, two borders");
 }
 
@@ -223,7 +228,7 @@ fn drawn_buf(w: u16, h: u16, p: &Picker) -> (Rect, ratatui::buffer::Buffer) {
 }
 
 #[test]
-fn each_provider_label_is_drawn_in_its_brand_colour() {
+fn each_provider_wears_the_icon_of_its_brand_in_its_colour_and_its_name_in_the_bright_ink() {
     use ratatui::style::Color;
     let p = Picker::default();
     let (area, buf) = drawn_buf(80, 24, &p);
@@ -235,13 +240,11 @@ fn each_provider_label_is_drawn_in_its_brand_colour() {
         ("agy", Color::Rgb(188, 150, 255)),
     ];
     for (i, (label, color)) in brand.into_iter().enumerate() {
-        let y = area.y + 1 + i as u16;
-        let row: String = (area.x..area.x + area.width).map(|x| buf[(x, y)].symbol()).collect();
-        let at = row.find(label).unwrap_or_else(|| panic!("{label} in {row:?}"));
-        let x = area.x + row[..at].chars().count() as u16;
-        for k in 0..label.chars().count() as u16 {
-            assert_eq!(buf[(x + k, y)].fg, color, "{label} cell {k}");
-        }
+        let y = area.y + 2 + i as u16;
+        let x = area.x + 1 + select::PAD as u16;
+        assert_eq!((buf[(x, y)].symbol(), buf[(x, y)].fg), (theme::identity(label).icon, color), "{label}");
+        let name: String = (x + 2..x + 2 + label.len() as u16).map(|x| buf[(x, y)].symbol()).collect();
+        assert_eq!((name.as_str(), buf[(x + 2, y)].fg), (label, theme::TEXT));
     }
 }
 
@@ -289,8 +292,9 @@ fn the_window_casts_a_shadow_wears_the_lavender_halo_and_sits_on_the_surface() {
     assert_eq!(buf[(area.x, area.y)].fg, theme::FOCUS);
     assert_eq!(buf[(area.x + 2, area.y)].fg, theme::FOCUS, "the title");
     // The window itself is on the lifted surface, brighter than the dimmed backdrop.
-    assert_eq!(buf[(area.x + 1, area.y + 1)].bg, theme::SELECTED_BG, "the cursor row has the active background");
-    assert_eq!(buf[(area.x + 1, area.y + 2)].bg, theme::SURFACE);
+    assert_eq!(buf[(area.x + 1, area.y + 1)].bg, theme::SURFACE, "a free line before the rows");
+    assert_eq!(buf[(area.x + 1, area.y + 2)].bg, theme::SELECTED_BG, "the cursor row has the active background");
+    assert_eq!(buf[(area.x + 1, area.y + 3)].bg, theme::SURFACE);
     // The shadow falls to the right and under the window, shifted from the upper left.
     let (right, under) = (area.x + area.width, area.y + area.height);
     assert_eq!(buf[(right, area.y + 1)].bg, theme::SHADOW);
@@ -303,9 +307,9 @@ fn the_window_casts_a_shadow_wears_the_lavender_halo_and_sits_on_the_surface() {
 #[test]
 fn the_cursor_row_is_active_across_the_whole_row_with_a_bright_chevron() {
     let (_, area, buf) = drawn_over_text(80, 24, &Picker::default());
-    let y = area.y + 1;
-    assert_eq!((buf[(area.x + 1, y)].symbol(), buf[(area.x + 1, y)].fg), ("❯", theme::CYAN));
-    assert!(buf[(area.x + 1, y)].modifier.contains(Modifier::BOLD));
+    let y = area.y + 2;
+    assert_eq!((buf[(area.x + 2, y)].symbol(), buf[(area.x + 2, y)].fg), ("❯", theme::CYAN));
+    assert!(buf[(area.x + 2, y)].modifier.contains(Modifier::BOLD));
     for x in area.x + 1..area.x + area.width - 1 {
         assert_eq!(buf[(x, y)].bg, theme::SELECTED_BG, "column {x} of the cursor row");
         assert_eq!(buf[(x, y + 1)].bg, theme::SURFACE, "column {x} of the next row");
@@ -542,11 +546,12 @@ fn a_click_row_maps_through_the_scroll_offset() {
         p.step(Dir::Down);
     }
     let (_, body, area) = drawn(80, 12, &p);
-    let inner = theme::block("Proveedor").inner(area);
-    let rows = inner.height - p.notice_lines(inner.width.into()).len() as u16;
-    assert_eq!(row_at(&p, area, ratatui::layout::Position::new(inner.x, inner.y + rows)), None, "the source status is not a model");
-    assert_eq!(row_at(&p, area, ratatui::layout::Position::new(inner.x, inner.y + rows - 1)), Some(17), "the bottom selectable row is the last model");
-    assert_eq!(row_at(&p, area, ratatui::layout::Position::new(inner.x, inner.y)), Some(18 - usize::from(rows)));
+    let Plan { inner, head, foot, cap, .. } = plan(&p, area);
+    let (first, last) = (inner.y + head.len() as u16, inner.bottom() - foot.len() as u16 - 1);
+    assert_eq!(usize::from(last - first) + 1, cap, "the rows fill what the words leave");
+    assert_eq!(row_at(&p, area, ratatui::layout::Position::new(inner.x, last + 1)), None, "what is said under the rows is not a model");
+    assert_eq!(row_at(&p, area, ratatui::layout::Position::new(inner.x, last)), Some(17), "the bottom selectable row is the last model");
+    assert_eq!(row_at(&p, area, ratatui::layout::Position::new(inner.x, first)), Some(18 - cap));
     assert_eq!(row_at(&p, area, ratatui::layout::Position::new(area.x, area.y)), None, "the border is not a row");
     let _ = body;
 }
@@ -591,38 +596,24 @@ fn shown(rows: &[String], area: Rect, engine: &str) -> Vec<usize> {
 }
 
 #[test]
-fn a_list_longer_than_the_window_counts_the_hidden_rows_above_and_below_while_scrolling() {
+fn a_list_longer_than_the_window_says_which_row_the_cursor_is_on_and_where_the_window_is() {
     let mut p = models_step("agy", None);
     for step in 0..18 {
         let (rows, _, area) = drawn(100, 12, &p);
         let on = shown(&rows, area, "agy");
         let (first, last) = (on[0], *on.last().unwrap());
         assert!(on.len() < 18 && on.len() == last - first + 1, "step {step}: only some rows fit\n{}", rows.join("\n"));
+        let top = &rows[usize::from(area.y)];
+        assert!(top.contains(&format!(" {}/18 ", step + 1)), "step {step}: {top}");
+        // The thumb is beside the rows, at their top with the first window and at their bottom with the last one.
+        let thumb: Vec<usize> = (0..rows.len()).filter(|y| rows[*y].contains('┃')).collect();
+        let (from, to) = (row_of(&rows, models::models_for("agy")[first].name), row_of(&rows, models::models_for("agy")[last].name));
+        assert!(!thumb.is_empty() && thumb.iter().all(|y| (from..=to).contains(y)), "step {step}\n{}", rows.join("\n"));
+        assert_eq!((thumb[0] == from, *thumb.last().unwrap() == to), (first == 0, last == 17), "step {step}\n{}", rows.join("\n"));
         let bottom = border(&rows, area);
-        assert_eq!(bottom.contains('▲'), first > 0, "step {step}: {bottom}");
-        assert_eq!(bottom.contains('▼'), last < 17, "step {step}: {bottom}");
-        if first > 0 {
-            assert!(bottom.contains(&format!("▲ {first} más")), "step {step}: {bottom}");
-        }
-        if last < 17 {
-            assert!(bottom.contains(&format!("▼ {} más", 17 - last)), "step {step}: {bottom}");
-        }
         assert!(bottom.contains("Enter guarda · Esc vuelve"), "the hint stays: {bottom}");
         p.step(Dir::Down);
     }
-}
-
-#[test]
-fn the_indicator_shows_the_first_window_and_the_last_one_exactly() {
-    let p = models_step("agy", None);
-    let (rows, _, area) = drawn(100, 12, &p);
-    let fit = shown(&rows, area, "agy").len();
-    let bottom = border(&rows, area);
-    assert!(bottom.contains(&format!("▼ {} más · Enter guarda · Esc vuelve", 18 - fit)) && !bottom.contains('▲'), "{bottom}");
-    let p = models_step("agy", Some("claude-sonnet-5-5-high"));
-    let (rows, _, area) = drawn(100, 12, &p);
-    let bottom = border(&rows, area);
-    assert!(bottom.contains(&format!("▲ {} más · Enter guarda · Esc vuelve", 18 - fit)) && !bottom.contains('▼'), "{bottom}");
 }
 
 #[test]
@@ -631,29 +622,28 @@ fn nothing_is_counted_when_every_row_fits() {
     for _ in 0..18 {
         let (rows, _, area) = drawn(100, 40, &p);
         assert_eq!(shown(&rows, area, "agy").len(), 18);
-        let bottom = border(&rows, area);
-        assert!(!bottom.contains('▲') && !bottom.contains('▼') && !bottom.contains("más"), "{bottom}");
-        assert!(bottom.contains("Enter guarda · Esc vuelve"), "{bottom}");
+        assert!(!rows.join("\n").contains('┃') && !rows[usize::from(area.y)].contains("/18"), "{}", rows.join("\n"));
+        assert!(border(&rows, area).contains("Enter guarda · Esc vuelve"), "{}", border(&rows, area));
         p.step(Dir::Down);
     }
 }
 
 #[test]
-fn the_border_lists_the_efforts_of_the_model_under_the_cursor_and_agy_adds_nothing() {
+fn a_line_under_the_models_says_the_efforts_of_the_one_under_the_cursor_and_agy_adds_nothing() {
+    let efforts = |p: &Picker| {
+        let (rows, _, area) = drawn(100, 30, p);
+        assert!(border(&rows, area).contains("Enter guarda · Esc vuelve · / busca"), "{}", border(&rows, area));
+        rows.iter().find(|r| r.contains("Esfuerzo  ")).map(|r| r.replace('│', " ").trim().to_owned())
+    };
     let mut p = models_step("claude", None);
-    let (rows, _, area) = drawn(100, 30, &p);
-    assert!(border(&rows, area).contains("Enter guarda · Esc vuelve · esfuerzos low · medium · high · xhigh · max · / busca"), "{}", border(&rows, area));
+    assert_eq!(efforts(&p).as_deref(), Some("Esfuerzo  low · medium · high · xhigh · max"));
     for _ in 0..10 {
         p.step(Dir::Down);
     }
     assert_eq!(p.cursor_model(), Some(("claude", "claude-opus-4-6")));
-    let (rows, _, area) = drawn(100, 30, &p);
-    let bottom = border(&rows, area);
-    assert!(bottom.contains("esfuerzos low · medium · high · max") && !bottom.contains("xhigh"), "{bottom}");
-    let (rows, _, area) = drawn(100, 30, &models_step("deepseek", None));
-    assert!(border(&rows, area).contains("esfuerzos none · low · high · max"), "{}", border(&rows, area));
-    let (rows, _, area) = drawn(100, 30, &models_step("agy", None));
-    assert!(!border(&rows, area).contains("esfuerzos"), "each AGY id already carries its level: {}", border(&rows, area));
+    assert_eq!(efforts(&p).as_deref(), Some("Esfuerzo  low · medium · high · max"));
+    assert_eq!(efforts(&models_step("deepseek", None)).as_deref(), Some("Esfuerzo  none · low · high · max"));
+    assert_eq!(efforts(&models_step("agy", None)), None, "each AGY id already carries its level");
 }
 
 #[test]
@@ -670,7 +660,8 @@ fn a_narrow_modal_clips_the_border_and_keeps_the_geometry_of_the_rows() {
     let (rows, body, area) = drawn(44, 30, &models_step("claude", None));
     assert!(area.right() <= body.right());
     assert_only_inside(&rows, area);
-    assert!(border(&rows, area).contains('…') || border(&rows, area).contains("esfuerzos"), "{}", border(&rows, area));
+    assert!(border(&rows, area).contains(" Enter guarda · Esc vuelve "), "whole keys only: {}", border(&rows, area));
+    assert!(rows[row_of(&rows, "Esfuerzo  low")].contains('…'), "{}", rows.join("\n"));
 }
 
 // ---- T6 (S6): the effort modal, a third mode of the picker ------------------------------------------------------------
@@ -687,7 +678,7 @@ fn the_effort_rows_are_the_levels_then_default_with_the_marks_and_the_cursor_on_
     let rows: Vec<String> = (0..p.len()).map(|i| text(&p, i)).collect();
     assert_eq!(
         rows,
-        ["  low", "  medium", "  high (predeterminado)", "❯ xhigh (actual)", "  max", "  default (vuelve al predeterminado del modelo)"]
+        ["  low", "  medium", "  high (predeterminado)", "❯ xhigh (actual)", "  max", "  default · vuelve al predeterminado del modelo"]
     );
     assert_eq!(p.cursor_effort(), Some("xhigh"));
     assert_eq!(efforts_picker("claude", &CLAUDE, Some("high"), None).cursor_effort(), Some("high"), "no current: the default");
@@ -733,15 +724,16 @@ fn the_effort_modal_has_its_own_title_and_keys_and_counts_the_hidden_rows() {
     let (rows, _, area) = drawn(80, 40, &p);
     assert!(rows[usize::from(area.y)].contains("Esfuerzo · claude · Claude Sonnet 5.5"), "{}", rows.join("\n"));
     let bottom = border(&rows, area);
-    assert!(bottom.contains("Enter guarda · Esc cierra") && !bottom.contains("vuelve") && !bottom.contains("esfuerzos") && !bottom.contains("más"), "{bottom}");
+    assert!(bottom.contains("Enter guarda · Esc cierra") && !bottom.contains("vuelve"), "{bottom}");
+    assert!(!rows.join("\n").contains('┃'), "every level fits");
     let (rows, _, area) = drawn(80, 7, &p);
-    assert!(border(&rows, area).contains("▼ ") && !border(&rows, area).contains('▲'), "{}", rows.join("\n"));
+    assert!(rows[usize::from(area.y)].contains(" 1/6 ") && rows.join("\n").contains('┃'), "{}", rows.join("\n"));
     for _ in 0..5 {
         p.step(Dir::Down);
     }
     let (rows, _, area) = drawn(80, 7, &p);
     let inside = rows[usize::from(area.y) + 1..usize::from(area.bottom()) - 1].join("\n");
-    assert!(inside.contains("❯ default") && border(&rows, area).contains('▲') && !border(&rows, area).contains('▼'), "{}", rows.join("\n"));
+    assert!(inside.contains("❯ default") && rows[usize::from(area.y)].contains(" 6/6 "), "{}", rows.join("\n"));
 }
 
 // ---------- the launch choice of Gentle Shell: profile, model and effort, the providers as a filter ----------
@@ -774,8 +766,17 @@ fn gentle_view(asked: crate::terminal::protocol::LaunchOptions, note: Option<&st
     }
 }
 
+/// The rows of the open step as plain words (`row_text`), a model whose name the table knows by its id alone.
 fn launch_rows(p: &Picker) -> Vec<String> {
-    (0..p.len()).map(|i| p.row_text(i)).collect()
+    (0..p.len()).map(|i| by_id(p, i)).collect()
+}
+
+fn by_id(p: &Picker, i: usize) -> String {
+    let text = p.row_text(i);
+    match p.models.as_ref().map(|step| &step.rows[i]).filter(|row| row.display != row.name && !row.name.is_empty()) {
+        Some(row) => text.replacen(&format!("{} · ", row.display), "", 1),
+        None => text,
+    }
 }
 
 /// The screen row where `needle` is drawn.
@@ -787,22 +788,26 @@ fn chosen(model: &str, effort: &str, profile: &str) -> Option<Launch> {
     Some(Launch { model: model.into(), rest: Some((effort.into(), profile.into())), program: None })
 }
 
-/// The screen rows a modal draws its list rows on (the cursor row or the two-space gutter), as text: not the lines above
-/// the rows (the path and the buttons start at the edge, the buttons that wrap hang under the first), nor the reason that
-/// hangs under its row, nor the line that says nothing matches.
-fn model_rows(rows: &[String], area: Rect) -> Vec<String> {
-    rows[usize::from(area.y) + 1..usize::from(area.bottom()) - 1].iter()
-        .map(|r| r.chars().skip(usize::from(area.x) + 1).take(usize::from(area.width) - 2).collect::<String>())
-        .filter(|r| r.starts_with(CURSOR) || (r.starts_with("  ") && !r.starts_with("   ") && !r.starts_with("  Sin coincidencias")))
-        .map(|r| r.trim_end().to_owned())
-        .collect()
+/// The rows `p` drew on the screen `rows`, in plain words and from the top: the lines a click takes for a row, each one
+/// checked to say its name there and to have the cursor when it is the chosen one.
+fn model_rows(p: &Picker, rows: &[String], area: Rect) -> Vec<String> {
+    let mut out: Vec<usize> = Vec::new();
+    for y in area.y + 1..area.bottom() - 1 {
+        let Some(i) = row_at(p, area, ratatui::layout::Position::new(area.x + 3, y)).filter(|i| out.last() != Some(i)) else { continue };
+        let line = &rows[usize::from(y)];
+        let name: String = p.models.as_ref().map_or_else(|| p.rows[i].label, |step| step.rows[i].display.as_ref()).chars().take(3).collect();
+        assert!(line.contains(&name) || line.contains('…'), "row {i} is not on line {y}\n{}", rows.join("\n"));
+        assert_eq!(line.contains('❯'), i == p.at(), "{line}");
+        out.push(i);
+    }
+    out.into_iter().map(|i| by_id(p, i)).collect()
 }
 
 /// The rows the open step draws on a screen tall enough for all of them, without the gutter: what its filter and its
 /// search leave.
 fn rows_left(p: &Picker) -> Vec<String> {
     let (rows, _, area) = drawn(120, 80, p);
-    model_rows(&rows, area).iter().map(|r| r.trim_start_matches(CURSOR).trim().to_owned()).collect()
+    model_rows(p, &rows, area).iter().map(|r| r.trim_start_matches(CURSOR).trim().to_owned()).collect()
 }
 
 /// What the buttons of the open step's filter say, after «todas», in their order.
@@ -822,6 +827,11 @@ fn cell_of(p: &Picker, w: u16, h: u16, row: &str, needle: &str) -> ratatui::buff
     let y = row_of(&rows, row);
     let x = rows[y].find(needle).map(|b| rows[y][..b].chars().count()).unwrap_or_else(|| panic!("{needle:?} not on the row of {row:?}:\n{}", rows.join("\n")));
     buf[(x as u16, y as u16)].clone()
+}
+
+/// Whether the button that says `label` is the one that is on: lit on its own colour.
+fn lit(p: &Picker, label: &str) -> bool {
+    cell_of(p, 120, 80, &format!(" {label} "), label).bg != theme::SURFACE
 }
 
 /// Where `needle` is drawn on the line of buttons that holds `line`, at 100×30, and the modal's area.
@@ -850,9 +860,9 @@ fn a_gentle_shell_launch_choice_walks_profile_model_and_effort_marking_the_recom
         assert_only_inside(&rows, area);
         let text = rows.join("\n");
         assert!(text.contains("Perfil de inicio · Gentle Shell (1/3)") && text.contains("Enter sigue · Esc cancela · Tab filtra") && !text.contains("Enter elige"), "{text}");
-        // The path, then the providers as buttons («todos» on, ★ on each one that holds the recommended profile), then the rows.
-        assert!(row_of(&rows, "Gentle Shell › perfil") < row_of(&rows, "Proveedor  [todos]  ★ Claude   ★ DeepSeek"), "{text}");
-        assert!(row_of(&rows, "Proveedor  [todos]") < row_of(&rows, "deepseek-only · "), "the buttons are above the rows\n{text}");
+        // The steps, then the providers as buttons («todos» on, ★ on each one that holds the recommended profile), then the rows.
+        assert!(row_of(&rows, "● Perfil › ○ Modelo › ○ Esfuerzo") < row_of(&rows, "Proveedor   todos   ★ Claude   ★ DeepSeek"), "{text}");
+        assert!(row_of(&rows, "Proveedor   todos ") < row_of(&rows, "deepseek-only"), "the buttons are above the rows\n{text}");
         assert!(!text.contains("Recomendación") && !text.contains("Opus diseña"), "the reason is on the recommended row, in a few words\n{text}");
         assert_eq!(p.launch_model(), None);
         assert_eq!(p.launch_enter(), None, "Enter on the profile opens the model step: nothing is chosen yet");
@@ -866,16 +876,16 @@ fn a_gentle_shell_launch_choice_walks_profile_model_and_effort_marking_the_recom
         assert_only_inside(&rows, area);
         let text = rows.join("\n");
         assert!(text.contains("Modelo de inicio · Gentle Shell (2/3)") && text.contains("Enter sigue · Esc cancela") && !text.contains("Tab filtra") && !text.contains("Proveedor"), "{text}");
-        assert!(row_of(&rows, "Gentle Shell › opus-sonnet-deepseek › modelo") < row_of(&rows, "antigravity/gemini-4-neon (solicitado)"), "{text}");
+        assert!(row_of(&rows, "✓ opus-sonnet-deepseek › ● Modelo › ○ Esfuerzo") < row_of(&rows, "antigravity/gemini-4-neon"), "{text}");
         assert_eq!(p.launch_model(), Some("antigravity/gemini-4-neon"));
         assert_eq!(p.launch_enter(), None);
         // Step 3, the effort: the levels of that model and «por defecto»; the recommended one is preselected.
-        assert_eq!(launch_rows(&p), ["  low".to_owned(), format!("{CURSOR}medium  ★ recomendado"), "  high".to_owned(), "  por defecto (el del perfil: medium)".to_owned()]);
+        assert_eq!(launch_rows(&p), ["  low".to_owned(), format!("{CURSOR}medium  ★ recomendado"), "  high".to_owned(), "  por defecto · el del perfil: medium".to_owned()]);
         let (rows, _, area) = drawn(w, h, &p);
         assert_only_inside(&rows, area);
         let text = rows.join("\n");
         assert!(text.contains("Esfuerzo de inicio · Gentle Shell (3/3)") && text.contains("Enter elige · Esc cancela") && !text.contains("Enter sigue"), "{text}");
-        assert!(text.contains("Gentle Shell › opus-sonnet-deepseek › antigravity/gemini-4-neon › esfuerzo"), "{text}");
+        assert!(text.contains("✓ opus-sonnet-deepseek › ✓ antigravity/gemini-4-neon › ● Esfuerzo"), "{text}");
         // Enter through the three launches the preselection; asking again (a refused choice) gives the same.
         assert_eq!(p.launch_enter(), chosen("antigravity/gemini-4-neon", "medium", "opus-sonnet-deepseek"));
         assert_eq!(p.launch_enter(), chosen("antigravity/gemini-4-neon", "medium", "opus-sonnet-deepseek"));
@@ -897,7 +907,7 @@ fn another_profile_brings_its_orchestrator_and_thinking_and_no_profile_or_the_de
         format!("{CURSOR}deepseek/deepseek-v4-pro"),
     ], "the orchestrator of the profile just chosen is preselected");
     assert_eq!(p.launch_enter(), None);
-    assert_eq!(launch_rows(&p), [format!("{CURSOR}high"), "  max".to_owned(), "  por defecto (el del perfil: high)".to_owned()], "its thinking too; the recommended level is not one of this model's");
+    assert_eq!(launch_rows(&p), [format!("{CURSOR}high"), "  max".to_owned(), "  por defecto · el del perfil: high".to_owned()], "its thinking too; the recommended level is not one of this model's");
     assert_eq!(p.launch_enter(), chosen("deepseek/deepseek-v4-pro", "high", "deepseek-only"));
 
     // «sin perfil»: the recommended model and effort are preselected; «por defecto» leaves the effort to the model.
@@ -906,7 +916,7 @@ fn another_profile_brings_its_orchestrator_and_thinking_and_no_profile_or_the_de
     assert_eq!(launch_rows(&p)[2], format!("{CURSOR}sin perfil"));
     assert_eq!(p.launch_enter(), None);
     assert_eq!(launch_rows(&p)[1], format!("{CURSOR}claude-bridge/claude-opus-5-5  ★ recomendado"));
-    assert!(drawn(120, 30, &p).0.join("\n").contains("Gentle Shell › sin perfil › modelo"));
+    assert!(drawn(120, 30, &p).0.join("\n").contains("✓ sin perfil › ● Modelo › ○ Esfuerzo"));
     assert_eq!(p.launch_enter(), None);
     assert_eq!(launch_rows(&p)[1], format!("{CURSOR}medium  ★ recomendado"));
     p.pick(3);
@@ -920,7 +930,7 @@ fn another_profile_brings_its_orchestrator_and_thinking_and_no_profile_or_the_de
     assert_eq!(p.launch_enter(), None);
     assert_eq!(launch_rows(&p)[2], format!("{CURSOR}deepseek/deepseek-v4-pro (solicitado)"));
     assert_eq!(p.launch_enter(), None);
-    assert_eq!(launch_rows(&p), ["  high".to_owned(), format!("{CURSOR}max (solicitado)"), "  por defecto (el del perfil: high)".to_owned()]);
+    assert_eq!(launch_rows(&p), ["  high".to_owned(), format!("{CURSOR}max (solicitado)"), "  por defecto · el del perfil: high".to_owned()]);
     assert_eq!(p.launch_enter(), chosen("deepseek/deepseek-v4-pro", "max", "deepseek-only"));
 
     // The recommended value that is also the one asked for carries both marks.
@@ -970,13 +980,13 @@ fn a_provider_button_leaves_only_the_profiles_that_use_it_and_todos_brings_them_
     // Tab turns each one on in turn: only the profiles that use it are left, and «sin perfil» always. The cursor
     // stays on its row while the filter leaves it, else it goes to the recommended profile, else to the first one left.
     for (chip, button, profiles, cursor) in [
-        (1, "[★ Claude]", vec!["claude-codex", "gemini-mix  ★ para código", "opus-fleet"], "gemini-mix  ★ para código"),
-        (2, "[Codex]", vec!["astra-terra", "claude-codex"], "astra-terra"),
-        (3, "[★ Gemini (Antigravity)]", vec!["gemini-mix  ★ para código"], "gemini-mix  ★ para código"),
-        (4, "[DeepSeek]", vec!["opus-fleet"], "opus-fleet"),
-        (5, "[ollama]", vec!["local"], "local"),
+        (1, "★ Claude", vec!["claude-codex", "gemini-mix  ★ para código", "opus-fleet"], "gemini-mix  ★ para código"),
+        (2, "Codex", vec!["astra-terra", "claude-codex"], "astra-terra"),
+        (3, "★ Gemini (Antigravity)", vec!["gemini-mix  ★ para código"], "gemini-mix  ★ para código"),
+        (4, "DeepSeek", vec!["opus-fleet"], "opus-fleet"),
+        (5, "ollama", vec!["local"], "local"),
         // A profile whose models say no provider is never filed under one because of its name.
-        (6, "[sin proveedor identificado]", vec!["mystery-claude"], "mystery-claude"),
+        (6, "sin proveedor identificado", vec!["mystery-claude"], "mystery-claude"),
     ] {
         assert!(p.cycle_group(true), "{button}");
         assert_eq!(p.group_on(), Some(chip), "{button}");
@@ -986,7 +996,8 @@ fn a_provider_button_leaves_only_the_profiles_that_use_it_and_todos_brings_them_
         let (rows, _, area) = drawn(100, 30, &p);
         assert_only_inside(&rows, area);
         let text = rows.join("\n");
-        assert!(text.contains(button) && text.contains(" todos ") && text.contains("Perfil de inicio · Gentle Shell (1/3)"), "a filter is not a step\n{text}");
+        assert!(text.contains(" todos ") && text.contains("Perfil de inicio · Gentle Shell (1/3)"), "a filter is not a step\n{text}");
+        assert!(lit(&p, button) && !lit(&p, "todos"), "{text}");
         assert_eq!(p.launch_model(), None, "a filter chooses nothing");
     }
     // Tab past the last button: «todos» again, every profile back, the cursor where it was.
@@ -1016,21 +1027,21 @@ fn a_provider_button_leaves_only_the_profiles_that_use_it_and_todos_brings_them_
 fn each_provider_button_wears_its_own_colour_and_the_one_that_is_on_is_lit() {
     let mut p = Picker::for_launch(profiles_view(&[("a", &["claude"]), ("b", &["deepseek"]), ("c", &[])], None));
     let bold = |c: &ratatui::buffer::Cell| c.modifier.contains(Modifier::BOLD);
-    let line = "Proveedor  [todos]";
+    let line = "Proveedor   todos ";
     assert_eq!(cell_of(&p, 120, 30, line, "Proveedor").fg, theme::MUTED, "the word before the buttons is said in the muted ink");
     assert_eq!(cell_of(&p, 120, 30, line, "Claude").fg, theme::identity("claude").color);
     assert_eq!(cell_of(&p, 120, 30, line, "DeepSeek").fg, theme::identity("deepseek").color);
     assert_eq!(cell_of(&p, 120, 30, line, "sin proveedor").fg, theme::NEUTRAL);
-    let all = cell_of(&p, 120, 30, line, "[todos]");
+    let all = cell_of(&p, 120, 30, line, " todos ");
     assert!(all.bg == theme::TEXT && all.fg == theme::SURFACE && bold(&all), "{all:?}");
     // On: lit on its own colour; «todos» goes back to the muted ink.
     assert!(p.cycle_group(true));
-    let line = "Proveedor   todos  [Claude]";
-    let on = cell_of(&p, 120, 30, line, "[Claude]");
+    let line = "Proveedor   todos   Claude ";
+    let on = cell_of(&p, 120, 30, line, "Claude");
     assert!(on.bg == theme::identity("claude").color && on.fg == theme::SURFACE && bold(&on), "{on:?}");
     assert_eq!(cell_of(&p, 120, 30, line, "todos").fg, theme::MUTED);
-    // The profiles themselves are rows of Gentle Shell.
-    assert_eq!(cell_of(&p, 120, 30, "sin perfil", "sin perfil").fg, theme::identity("gentle-shell").color);
+    // The names of the profiles are said in the bright ink, as every row's.
+    assert_eq!(cell_of(&p, 120, 30, "sin perfil", "sin perfil").fg, theme::TEXT);
 }
 
 #[test]
@@ -1060,7 +1071,7 @@ fn catalog_view(program: &str, preferred: Option<&str>, recommended: Option<&str
 
 /// The names of the rows of the open step, without the cursor and the marks.
 fn row_names(p: &Picker) -> Vec<String> {
-    launch_rows(p).iter().map(|r| r.trim_start_matches(CURSOR).trim().split("  ★").next().unwrap_or_default().split(" (").next().unwrap_or_default().to_owned()).collect()
+    launch_rows(p).iter().map(|r| r.trim_start_matches(CURSOR).trim().split("  ★").next().unwrap_or_default().split(" (").next().unwrap_or_default().split(" · el del ").next().unwrap_or_default().to_owned()).collect()
 }
 
 fn family_of(program: &str, model: &str) -> Option<&'static str> {
@@ -1102,8 +1113,8 @@ fn claude_codex_and_antigravity_list_their_catalogue_under_the_buttons_of_its_fa
         // One step, titled by what it chooses; the family is not a step and nothing says one must be chosen.
         assert!(text.contains("Modelo de inicio · Claude Code") && !text.contains("Familia de inicio") && !text.contains("(1/2)"), "{text}");
         assert!(text.contains("Enter elige · Esc cancela · Tab filtra") && !text.contains("Enter sigue"), "{text}");
-        assert!(text.contains("Familia  [todas]  sonnet   opus   fable   haiku"), "«todas» first and on, then each family\n{text}");
-        assert!(row_of(&rows, "Familia  [todas]") < row_of(&rows, "claude-sonnet-5-5"), "the buttons are above the rows\n{text}");
+        assert!(text.contains("Familia   todas   sonnet   opus   fable   haiku") && lit(&claude, "todas"), "«todas» first and on, then each family\n{text}");
+        assert!(row_of(&rows, "Familia   todas ") < row_of(&rows, "claude-sonnet-5-5"), "the buttons are above the rows\n{text}");
         assert!(text.contains("claude-opus-5-5") && text.contains("claude-haiku-5-5") && !text.contains("no trae familias"), "{text}");
     }
     assert_eq!(claude.launch_model(), Some("claude-sonnet-5-5"), "nothing asked and nothing recommended: the first model");
@@ -1111,7 +1122,7 @@ fn claude_codex_and_antigravity_list_their_catalogue_under_the_buttons_of_its_fa
     let (rows, body, area) = drawn(40, 14, &claude);
     assert!(area.right() <= body.right() && area.bottom() <= body.bottom());
     assert_only_inside(&rows, area);
-    assert!(model_rows(&rows, area).iter().any(|r| r.starts_with(CURSOR)), "{}", rows.join("\n"));
+    assert!(model_rows(&claude, &rows, area).iter().any(|r| r.starts_with(CURSOR)), "{}", rows.join("\n"));
 }
 
 #[test]
@@ -1130,7 +1141,7 @@ fn a_family_button_leaves_only_its_models_and_every_model_of_the_catalogue_is_un
                 assert_eq!(family_of(program, id), Some(family.as_str()), "{program}: {id} is listed under {family}");
             }
             let text = drawn(120, 80, &p).0.join("\n");
-            assert!(text.contains(&format!("[{family}]")) && text.contains(" todas ") && text.contains("Enter elige · Esc cancela"), "{text}");
+            assert!(lit(&p, family) && !lit(&p, "todas") && text.contains("Enter elige · Esc cancela"), "{text}");
             assert!(text.contains(&format!("Modelo de inicio · {}", crate::assistant::actions::launch::label(program))) && !text.contains("(2/2)"), "a filter is not a step\n{text}");
             // Enter under a filter launches the model under the cursor, one of that family.
             let launched = p.clone().launch_enter().expect("Enter under a filter launches").model;
@@ -1154,7 +1165,7 @@ fn the_cursor_starts_on_what_was_asked_for_else_on_what_is_recommended_and_a_fil
     // Nothing asked: the recommended model, marked, and its family's button wears the star. One Enter launches it.
     let mut p = Picker::for_launch(catalog_view("claude", None, Some("claude-opus-5-5")));
     assert_eq!(under_cursor(&p), "claude-opus-5-5  ★ recomendado");
-    assert!(drawn(120, 40, &p).0.join("\n").contains("Familia  [todas]  sonnet   ★ opus   fable   haiku"));
+    assert!(drawn(120, 40, &p).0.join("\n").contains("Familia   todas   sonnet   ★ opus   fable   haiku"));
     assert_eq!(p.launch_enter(), Some(Launch { model: "claude-opus-5-5".into(), rest: None, program: None }));
     // A filter that leaves the cursor's row does not move it; ↓ then walks only what the filter left.
     p.step(Dir::Down);
@@ -1193,7 +1204,7 @@ fn a_model_that_names_no_family_is_under_the_last_button_and_none_is_made_up() {
     assert_eq!(rows_left(&p), ["claude-opus-5-5", "claude-next-preview", "claude-haiku-5-5"], "listed where the catalogue lists it");
     assert!(p.toggle_group(3));
     assert_eq!(rows_left(&p), ["claude-next-preview"]);
-    assert!(drawn(100, 30, &p).0.join("\n").contains("[sin familia]"));
+    assert!(lit(&p, "sin familia"));
     assert_eq!(p.launch_enter(), Some(Launch { model: "claude-next-preview".into(), rest: None, program: None }));
 }
 
@@ -1209,22 +1220,22 @@ fn why_the_request_s_choice_was_dropped_is_drawn_above_the_rows_of_a_launch_choi
     let (rows, _, area) = drawn(100, 30, &p);
     assert_only_inside(&rows, area);
     assert!(rows.join("\n").contains("Modelo de inicio · Claude Code") && rows.join("\n").contains("Enter elige · Esc cancela"), "{}", rows.join("\n"));
-    assert!(row_of(&rows, "El modelo «nope» no existe") < row_of(&rows, "Familia  [todas]"), "{}", rows.join("\n"));
-    assert!(row_of(&rows, "Familia  [todas]") < row_of(&rows, "claude-sonnet-5-5"), "{}", rows.join("\n"));
+    assert!(row_of(&rows, "El modelo «nope» no existe") < row_of(&rows, "Familia   todas "), "{}", rows.join("\n"));
+    assert!(row_of(&rows, "Familia   todas ") < row_of(&rows, "claude-sonnet-5-5"), "{}", rows.join("\n"));
     assert_eq!(p.launch_model(), Some("claude-opus-5-5"));
     assert_eq!(p.launch_enter(), Some(Launch { model: "claude-opus-5-5".into(), rest: None, program: None }), "the model alone is chosen");
     // It is a launch choice: Esc cancels it and it never saves a provider.
     assert!(!p.back() && p.cursor_model().is_none() && !p.in_models());
-    // Without a note only the buttons and their rule are drawn above the first row.
+    // Without a note only the buttons are above the first row, a free line at each side of them.
     let plain = Picker::for_launch(crate::aether::LaunchSelection {
         id: "fixture".into(), program: "claude".into(), models: vec!["claude-sonnet-5-5".into()], catalog_available: true, ..Default::default()
     });
     let (rows, _, area) = drawn(100, 30, &plain);
-    assert!(rows[usize::from(area.y) + 1].contains("Familia  [todas]  sonnet") && rows[usize::from(area.y) + 2].contains("────"), "{}", rows.join("\n"));
-    assert_eq!(row_of(&rows, "claude-sonnet-5-5"), usize::from(area.y) + 3, "{}", rows.join("\n"));
+    assert!(rows[usize::from(area.y) + 2].contains("Familia   todas   sonnet"), "{}", rows.join("\n"));
+    assert_eq!(row_of(&rows, "claude-sonnet-5-5"), usize::from(area.y) + 4, "{}", rows.join("\n"));
     // Gentle Shell: the note stays above every step.
     let mut p = Picker::for_launch(gentle_view(asked(None, None, None), Some("el perfil «nope» no existe en Gentle Shell")));
-    for first in ["deepseek-only · ", "antigravity/gemini-4-neon", "low"] {
+    for first in ["deepseek-only", "antigravity/gemini-4-neon", "low"] {
         let (rows, _, area) = drawn(100, 30, &p);
         assert_only_inside(&rows, area);
         assert!(row_of(&rows, "el perfil «nope» no existe en Gentle Shell") < row_of(&rows, first), "{}", rows.join("\n"));
@@ -1246,12 +1257,12 @@ fn a_launch_choice_explains_and_marks_the_recommended_model() {
     assert_eq!(launch_rows(&p), ["  claude-sonnet-5-5".to_owned(), format!("{CURSOR}claude-opus-5-5  ★ para interfaz")]);
     let (rows, _, area) = drawn(100, 30, &p);
     assert_only_inside(&rows, area);
-    assert!(rows.join("\n").contains("Familia  [todas]  sonnet   ★ opus"), "{}", rows.join("\n"));
+    assert!(rows.join("\n").contains("Familia   todas   sonnet   ★ opus"), "{}", rows.join("\n"));
     assert!(!rows.join("\n").contains("Recomendación") && !rows.join("\n").contains("Agente:"), "{}", rows.join("\n"));
     // The star of the button and the reason of the row are in the colour of what is recommended; the button's name is muted.
-    assert_eq!(cell_of(&p, 100, 30, "Familia  [todas]", "★").fg, theme::EMERALD);
-    assert_eq!(cell_of(&p, 100, 30, "Familia  [todas]", "opus").fg, theme::MUTED);
-    assert_eq!(cell_of(&p, 100, 30, "claude-opus-5-5  ★ para interfaz", "para interfaz").fg, theme::EMERALD);
+    assert_eq!(cell_of(&p, 100, 30, "Familia   todas ", "★").fg, theme::EMERALD);
+    assert_eq!(cell_of(&p, 100, 30, "Familia   todas ", "opus").fg, theme::MUTED);
+    assert_eq!(cell_of(&p, 100, 30, "claude-opus-5-5", "★ para interfaz").fg, theme::EMERALD);
     // What the request asked for still wins the cursor; the recommendation stays marked.
     let p = Picker::for_launch(view(Some("claude-sonnet-5-5")));
     assert_eq!(launch_rows(&p), [format!("{CURSOR}claude-sonnet-5-5 (solicitado)"), "  claude-opus-5-5  ★ para interfaz".to_owned()]);
@@ -1279,9 +1290,15 @@ fn a_launch_choice_shows_a_tab_per_recommended_agent_and_its_filter_under_them()
         let (rows, _, area) = drawn(w, h, &p);
         assert_only_inside(&rows, area);
         let text = rows.join("\n");
-        assert!(text.contains("[★ Claude Code]   Gentle Shell    Codex "), "every agent, the open one bracketed, ★ on the first\n{text}");
-        assert!(row_of(&rows, "[★ Claude Code]") < row_of(&rows, "Familia  [todas]"), "{text}");
-        assert!(row_of(&rows, "Familia  [todas]") < row_of(&rows, "claude-sonnet-5-5"), "the buttons are above the rows\n{text}");
+        let strip = row_of(&rows, "Claude Code ★");
+        assert!(rows[strip].contains("Gentle Shell") && rows[strip].contains("Codex"), "every agent, ★ on the first\n{text}");
+        assert!(strip < row_of(&rows, "Familia   todas "), "{text}");
+        assert!(row_of(&rows, "Familia   todas ") < row_of(&rows, "claude-sonnet-5-5"), "the buttons are above the rows\n{text}");
+        // The open one is on the pill colour with the heavy part of the rule under it, as wide as the tab.
+        assert_eq!(cell_of(&p, w, h, "Claude Code ★", "Claude Code").bg, theme::PILL_BG);
+        assert_eq!(cell_of(&p, w, h, "Claude Code ★", "Gentle Shell").bg, theme::SURFACE);
+        assert_eq!(rows[strip + 1].matches('━').count(), " ✻ Claude Code ★ ".chars().count(), "{text}");
+        assert_eq!(cell_of(&p, w, h, "━", "━").fg, theme::identity("claude").color);
         assert!(text.contains("←/→ agente · Enter elige · Esc cancela · Tab filtra"), "{text}");
     }
     assert_eq!(launch_rows(&p), [format!("{CURSOR}claude-sonnet-5-5"), "  claude-opus-5-5".to_owned()]);
@@ -1298,7 +1315,7 @@ fn a_launch_choice_says_what_its_agent_is_for_above_its_tabs_on_every_tab() {
             let (rows, _, area) = drawn(w, h, &p);
             assert_only_inside(&rows, area);
             let text = rows.join("\n");
-            let top = usize::from(area.y) + 1;
+            let top = usize::from(area.y) + 2;
             assert!(rows[top].contains("Para qué: Arreglar cómo responde AETHER"), "{text}");
             assert!(text.replace('│', " ").split_whitespace().collect::<Vec<_>>().join(" ").contains("cada uno reciba su tarea"), "the whole purpose, wrapped\n{text}");
             let strip = rows.iter().position(|r| r.contains("Claude Code") && r.contains("Codex")).unwrap();
@@ -1322,7 +1339,7 @@ fn a_long_purpose_is_drawn_whole_when_it_fits_and_ends_in_an_ellipsis_when_it_is
     let p = Picker::for_launch(crate::aether::LaunchSelection { task: purpose.clone(), ..tabbed_view() });
     let purpose_rows = |rows: &[String], area: Rect| {
         let strip = rows.iter().position(|r| r.contains("Claude Code") && r.contains("Codex")).unwrap();
-        rows[usize::from(area.y) + 1..strip].iter().map(|r| r.replace('│', " ").trim().to_owned()).collect::<Vec<_>>()
+        rows[usize::from(area.y) + 1..strip].iter().map(|r| r.replace('│', " ").trim().to_owned()).filter(|r| !r.is_empty()).collect::<Vec<_>>()
     };
     for (w, h) in [(180, 50), (80, 24)] {
         let (rows, _, area) = drawn(w, h, &p);
@@ -1356,15 +1373,16 @@ fn left_and_right_switch_the_agent_that_launches_and_each_tab_shows_its_own_choi
     let (rows, _, area) = drawn(100, 30, &p);
     assert_only_inside(&rows, area);
     let text = rows.join("\n");
-    assert!(text.contains(" ★ Claude Code   [Gentle Shell]   Codex ") && text.contains("Perfil de inicio · Gentle Shell (1/3)"), "{text}");
-    assert!(row_of(&rows, "[Gentle Shell]") < row_of(&rows, "Gentle Shell › perfil"), "{text}");
-    assert!(row_of(&rows, "Gentle Shell › perfil") < row_of(&rows, "Proveedor  [todos]"), "{text}");
-    assert!(row_of(&rows, "Proveedor  [todos]") < row_of(&rows, "opus-sonnet-deepseek · "), "{text}");
+    assert!(text.contains("Perfil de inicio · Gentle Shell (1/3)"), "{text}");
+    assert_eq!(cell_of(&p, 100, 30, "Claude Code ★", "Gentle Shell").bg, theme::PILL_BG);
+    assert!(row_of(&rows, "Claude Code ★") < row_of(&rows, "● Perfil › ○ Modelo"), "{text}");
+    assert!(row_of(&rows, "● Perfil › ○ Modelo") < row_of(&rows, "Proveedor   todos "), "{text}");
+    assert!(row_of(&rows, "Proveedor   todos ") < row_of(&rows, "opus-sonnet-deepseek"), "{text}");
     assert!(text.contains("←/→ agente · Enter sigue · Esc cancela"), "{text}");
     // Its steps keep their path, and Enter on the last one launches Gentle Shell.
     assert_eq!(p.launch_enter(), None);
     let (rows, _, _) = drawn(100, 30, &p);
-    assert!(rows.join("\n").contains("Gentle Shell › opus-sonnet-deepseek › modelo"), "{}", rows.join("\n"));
+    assert!(rows.join("\n").contains("✓ opus-sonnet-deepseek › ● Modelo › ○ Esfuerzo"), "{}", rows.join("\n"));
     assert_eq!(p.launch_enter(), None);
     let chosen = p.launch_enter().expect("the effort step chooses");
     assert_eq!(chosen.program.as_deref(), Some("gentle-shell"));
@@ -1379,7 +1397,7 @@ fn left_and_right_switch_the_agent_that_launches_and_each_tab_shows_its_own_choi
     assert_eq!(launch_rows(&p), [format!("{CURSOR}gpt-6.2-astra")]);
     assert_eq!(p.group_on(), Some(0));
     let (rows, _, _) = drawn(100, 30, &p);
-    assert!(rows.join("\n").contains("Modelo de inicio · Codex") && rows.join("\n").contains("Familia  [todas]  astra"), "{}", rows.join("\n"));
+    assert!(rows.join("\n").contains("Modelo de inicio · Codex") && rows.join("\n").contains("Familia   todas   astra"), "{}", rows.join("\n"));
     assert_eq!(p.launch_enter(), Some(Launch { model: "gpt-6.2-astra".into(), rest: None, program: Some("codex".into()) }));
     assert!(p.switch_tab(true));
     assert_eq!(p.launch_program(), Some("claude"), "→ from the last tab wraps to the first");
@@ -1393,7 +1411,7 @@ fn a_choice_without_tabs_and_every_other_picker_ignore_left_and_right() {
     assert_eq!(plain, before);
     assert_eq!(plain.launch_program(), None);
     let (rows, _, _) = drawn(100, 30, &plain);
-    assert!(!rows.join("\n").contains("←/→ agente") && !rows.join("\n").contains("[★"), "{}", rows.join("\n"));
+    assert!(!rows.join("\n").contains("←/→ agente") && !rows.join("\n").contains("Claude Code ★") && !rows.join("\n").contains('━'), "{}", rows.join("\n"));
     let mut models = Picker::default();
     assert!(!models.switch_tab(true));
     assert_eq!(models, Picker::default());
@@ -1409,7 +1427,7 @@ fn only_a_launch_choice_with_groups_has_a_filter_and_every_other_picker_ignores_
         assert_eq!(*p, before);
         assert_eq!(p.group_on(), None);
         let (rows, _, area) = drawn(100, 30, p);
-        assert!(!rows.join("\n").contains("Tab filtra") && !rows.join("\n").contains("[todas]"), "{}", rows.join("\n"));
+        assert!(!rows.join("\n").contains("Tab filtra") && !rows.join("\n").contains(" todas "), "{}", rows.join("\n"));
         for y in area.y..area.bottom() {
             assert_eq!(chip_at(p, area, ratatui::layout::Position::new(area.x + 12, y)), None);
         }
@@ -1430,17 +1448,17 @@ fn searchable_view() -> crate::aether::LaunchSelection {
 fn a_click_on_a_button_turns_its_filter_on_and_a_click_on_the_one_that_is_on_turns_it_off() {
     let mut p = Picker::for_launch(searchable_view());
     // Each button maps to itself, «todas» being the first; the word before them and the gap between two are no button.
-    for (needle, chip) in [("[todas]", Some(0)), ("sonnet", Some(1)), ("★ opus", Some(2)), ("haiku", Some(3)), ("Familia", None)] {
-        let (at, area) = on_buttons(&p, "Familia  [todas]", needle);
+    for (needle, chip) in [(" todas ", Some(0)), ("sonnet", Some(1)), ("★ opus", Some(2)), ("haiku", Some(3)), ("Familia", None)] {
+        let (at, area) = on_buttons(&p, "Familia   todas ", needle);
         assert_eq!(chip_at(&p, area, at), chip, "{needle}");
         assert_eq!(row_at(&p, area, at), None, "{needle}: a button is not a row");
     }
-    let (at, area) = on_buttons(&p, "Familia  [todas]", "[todas]");
+    let (at, area) = on_buttons(&p, "Familia   todas ", " todas ");
     assert_eq!(chip_at(&p, area, ratatui::layout::Position::new(at.x + 7, at.y)), None, "the gap after «todas»");
     // On: only that family's model is left, and the button is drawn on.
     assert!(p.toggle_group(3));
     assert_eq!(rows_left(&p), ["claude-haiku-5-5"]);
-    let (at, area) = on_buttons(&p, "Familia   todas ", "[haiku]");
+    let (at, area) = on_buttons(&p, "Familia   todas ", "haiku");
     assert_eq!(chip_at(&p, area, at), Some(3));
     // The same button again: off, every model back.
     assert!(p.toggle_group(3));
@@ -1464,9 +1482,9 @@ fn buttons_that_do_not_fit_in_one_line_wrap_and_a_click_lands_on_the_button_draw
         lines.insert(y);
     }
     assert!(lines.len() > 1, "eight families do not fit in one line\n{}", rows.join("\n"));
-    // The rule and then the rows follow the last line of buttons.
+    // A free line and then the rows follow the last line of buttons.
     let last = lines.iter().next_back().copied().unwrap();
-    assert!(rows[last + 1].contains("────"), "{}", rows.join("\n"));
+    assert!(rows[last + 1].replace('│', " ").trim().is_empty(), "{}", rows.join("\n"));
     assert_eq!(row_at(&p, area, ratatui::layout::Position::new(area.x + 3, last as u16 + 2)), Some(0), "{}", rows.join("\n"));
 }
 
@@ -1476,26 +1494,26 @@ fn a_search_narrows_the_rows_without_minding_case_or_accents_and_enter_chooses_w
     assert!(p.set_filter(Some("")), "a model list can be searched");
     let (rows, _, area) = drawn(100, 30, &p);
     assert!(rows.join("\n").contains("Buscar: ▏"), "the search line shows while it is typed\n{}", rows.join("\n"));
-    assert_eq!(model_rows(&rows, area).len(), 3, "an empty search hides nothing");
+    assert_eq!(model_rows(&p, &rows, area).len(), 3, "an empty search hides nothing");
     // Nothing left: the rows say so and Enter chooses nothing.
     assert!(p.set_filter(Some("gpt")));
     assert!(p.no_match());
     let (rows, _, area) = drawn(100, 30, &p);
     assert_only_inside(&rows, area);
-    assert!(model_rows(&rows, area).is_empty() && rows.join("\n").contains("Sin coincidencias"), "{}", rows.join("\n"));
+    assert!(model_rows(&p, &rows, area).is_empty() && rows.join("\n").contains("Sin coincidencias"), "{}", rows.join("\n"));
     assert_eq!(p.launch_enter(), None);
     assert!(drawn(100, 30, &p).0.join("\n").contains("Modelo de inicio"), "the choice stays open");
     // Without a search every row is back, the cursor where it was, and the search line is gone.
     assert!(p.set_filter(None));
     assert!(!p.no_match());
     let (rows, _, area) = drawn(100, 30, &p);
-    assert_eq!(model_rows(&rows, area).len(), 3);
+    assert_eq!(model_rows(&p, &rows, area).len(), 3);
     assert!(!rows.join("\n").contains("Buscar:"), "{}", rows.join("\n"));
     // Upper case still matches, and the cursor jumps to the first row left when its own is hidden.
     assert!(p.set_filter(Some("SONNET")));
     let (rows, _, area) = drawn(100, 30, &p);
     assert_only_inside(&rows, area);
-    assert_eq!(model_rows(&rows, area), [format!("{CURSOR}claude-sonnet-5-5")]);
+    assert_eq!(model_rows(&p, &rows, area), [format!("{CURSOR}claude-sonnet-5-5")]);
     assert!(rows.join("\n").contains("Buscar: SONNET▏") && rows.join("\n").contains("1 de 3"), "{}", rows.join("\n"));
     // Enter launches the model that was left.
     assert_eq!(p.launch_enter(), Some(Launch { model: "claude-sonnet-5-5".into(), rest: None, program: None }));
@@ -1503,7 +1521,7 @@ fn a_search_narrows_the_rows_without_minding_case_or_accents_and_enter_chooses_w
     let mut g = Picker::for_launch(gentle_view(asked(None, None, None), None));
     assert!(g.set_filter(Some("Sín perfil")));
     let (rows, _, _) = drawn(100, 30, &g);
-    assert!(rows.join("\n").contains("sin perfil") && !rows.join("\n").contains("opus-sonnet-deepseek · "), "{}", rows.join("\n"));
+    assert!(rows.join("\n").contains("sin perfil") && !rows.join("\n").contains("opus-sonnet-deepseek"), "{}", rows.join("\n"));
     assert_eq!(g.launch_enter(), None, "the profile step passes on the row that was left");
     assert_eq!(launch_rows(&g).len(), 3, "the next step opens without the search");
 }
@@ -1522,7 +1540,7 @@ fn the_search_and_the_filter_narrow_together() {
     assert!(p.no_match());
     assert_eq!(p.launch_enter(), None);
     let text = drawn(120, 40, &p).0.join("\n");
-    assert!(text.contains("Sin coincidencias") && text.contains("[opus]"), "{text}");
+    assert!(text.contains("Sin coincidencias") && lit(&p, "opus"), "{text}");
     // The filter off: the search alone narrows again.
     assert!(p.toggle_group(2));
     assert_eq!(rows_left(&p), ["claude-haiku-5-5"]);
@@ -1540,7 +1558,7 @@ fn moving_and_clicking_only_reach_the_rows_the_search_or_the_filter_left() {
     assert_eq!(under_cursor(&p), "claude-sonnet-5-5");
     assert!(!p.pick(2), "a hidden row cannot be clicked");
     let (rows, _, area) = drawn(100, 30, &p);
-    let y = row_of(&rows, "claude-opus-5-5  ★ para interfaz") as u16;
+    let y = row_of(&rows, "claude-opus-5-5") as u16;
     assert_eq!(row_at(&p, area, ratatui::layout::Position::new(area.x + 3, y)), Some(1), "a click maps to the row drawn there");
     // The same with a filter: Haiku alone is left, on the first line of rows.
     let mut p = Picker::for_launch(searchable_view());
@@ -1570,36 +1588,35 @@ fn the_provider_list_has_no_search_and_every_model_list_has_one() {
 }
 
 #[test]
-fn a_launch_choice_of_several_steps_says_its_path_in_one_line_and_its_reason_beside_the_recommended_row() {
+fn a_launch_choice_of_several_steps_says_them_in_one_line_and_its_reason_on_the_recommended_row() {
     let mut p = Picker::for_launch(gentle_view(asked(None, None, None), None));
     let bold = |c: &ratatui::buffer::Cell| c.modifier.contains(Modifier::BOLD);
-    // `above`: the lines over the rows. The profile step: its path, its buttons and a rule; the model step: its path and a rule.
-    for (crumb, above, first, best, why) in [
-        ("Gentle Shell › perfil", 3, "deepseek-only · ", "opus-sonnet-deepseek · claude-bridge/claude-opus-5-5 · medium  ★ para código", "para código"),
-        ("Gentle Shell › opus-sonnet-deepseek › modelo", 2, "antigravity/gemini-4-neon", "claude-bridge/claude-opus-5-5  ★ recomendado", "recomendado"),
+    // `above`: the lines over the rows. The profile step: its steps and its buttons; the model step: its steps. A free line
+    // before and after each.
+    for (steps, above, first, best, why) in [
+        ("● Perfil › ○ Modelo › ○ Esfuerzo", 5, "deepseek-only", "claude-bridge/claude-opus-5-5", "★ para código"),
+        ("✓ opus-sonnet-deepseek › ● Modelo › ○ Esfuerzo", 3, "antigravity/gemini-4-neon", "claude-bridge/claude-opus-5-5", "★ recomendado"),
     ] {
         let (rows, _, area) = drawn(120, 30, &p);
         assert_only_inside(&rows, area);
         let top = usize::from(area.y) + 1;
-        assert!(rows[top].contains(crumb), "{}", rows.join("\n"));
-        assert!(rows[top + above - 1].contains("────") && row_of(&rows, first) == top + above, "{}", rows.join("\n"));
-        // The agent stands out in its brand colour, what was chosen is bright, what this step chooses is muted.
-        let agent = cell_of(&p, 120, 30, crumb, "Gentle Shell");
-        assert!(agent.fg == theme::identity("gentle-shell").color && bold(&agent), "{agent:?}");
-        let step = crumb.rsplit(" › ").next().unwrap();
-        assert_eq!(cell_of(&p, 120, 30, crumb, step).fg, theme::MUTED);
-        if crumb.contains("opus-sonnet") { assert_eq!(cell_of(&p, 120, 30, crumb, "opus-sonnet-deepseek").fg, theme::TEXT); }
+        assert!(rows[top + 1].contains(steps), "{}", rows.join("\n"));
+        assert_eq!(row_of(&rows, first), top + above, "{}", rows.join("\n"));
+        // The open step stands out, its dot in the agent's colour; what was chosen is ticked; what is to come is muted.
+        let open = steps.split(" › ").find_map(|s| s.strip_prefix("● ")).unwrap();
+        assert_eq!(cell_of(&p, 120, 30, steps, "●").fg, theme::identity("gentle-shell").color);
+        assert!(cell_of(&p, 120, 30, steps, open).fg == theme::TEXT && bold(&cell_of(&p, 120, 30, steps, open)));
+        assert_eq!(cell_of(&p, 120, 30, steps, "Esfuerzo").fg, theme::MUTED);
+        if steps.contains('✓') { assert_eq!((cell_of(&p, 120, 30, steps, "✓").fg, cell_of(&p, 120, 30, steps, "opus-sonnet-deepseek").fg), (theme::EMERALD, theme::NEUTRAL)); }
         // The reason is on the recommended row, after its star, in the colour of what is recommended.
-        assert!(rows.iter().any(|r| r.contains(best)), "{}", rows.join("\n"));
-        let star = cell_of(&p, 120, 30, best, "★");
-        assert!(star.fg == theme::EMERALD && bold(&star), "{star:?}");
-        assert_eq!(cell_of(&p, 120, 30, best, why).fg, theme::EMERALD);
+        let star = cell_of(&p, 120, 30, best, why);
+        assert!(star.fg == theme::EMERALD && bold(&star), "{star:?}\n{}", rows.join("\n"));
         p.launch_enter();
     }
-    // A choice of one step has no path: its title says what it chooses, and the buttons are its first line.
+    // A choice of one step has no line of steps: its title says what it chooses, and the buttons are its first line.
     let one = Picker::for_launch(searchable_view());
     let (rows, _, area) = drawn(100, 30, &one);
-    assert!(rows[usize::from(area.y) + 1].contains("Familia  [todas]") && !rows.join("\n").contains("Claude Code › "), "{}", rows.join("\n"));
+    assert!(rows[usize::from(area.y) + 2].contains("Familia   todas ") && !rows.join("\n").contains('○'), "{}", rows.join("\n"));
 }
 
 #[test]
@@ -1615,20 +1632,23 @@ fn a_recommended_row_without_a_reason_only_says_that_it_is_recommended() {
 fn a_reason_too_long_for_its_row_is_drawn_under_it_and_a_click_there_lands_on_that_row() {
     let mut view = searchable_view();
     view.brief = "para revisión de un diff · cuota baja en Claude, OpenAI".into();
-    let p = Picker::for_launch(view);
-    // Wide enough: the reason stays beside its row and the list keeps one line per row.
-    let (rows, _, area) = drawn(180, 50, &p);
+    let p = Picker::for_launch(view.clone());
+    // One that fits: it stays on its row and the list keeps one line per row.
+    view.brief = "para revisión de un diff · cuota baja".into();
+    let fits = Picker::for_launch(view);
+    let (rows, _, area) = drawn(180, 50, &fits);
     assert_only_inside(&rows, area);
-    assert!(rows.iter().any(|r| r.contains("claude-opus-5-5  ★ para revisión de un diff · cuota baja en Claude, OpenAI")), "{}", rows.join("\n"));
-    assert_eq!(model_rows(&rows, area).len(), 3);
-    // Narrow: the row keeps its name and the star and the reason take the line under it, never past the frame.
+    assert!(rows[row_of(&rows, "claude-opus-5-5")].contains("★ para revisión de un diff · cuota baja"), "{}", rows.join("\n"));
+    assert!(rows[row_of(&rows, "claude-opus-5-5") + 1].contains("claude-haiku-5-5"), "{}", rows.join("\n"));
+    assert_eq!(model_rows(&fits, &rows, area).len(), 3);
+    // Too long: the row keeps its name and its star, and the reason takes the line under it, never past the frame.
     let (rows, _, area) = drawn(80, 24, &p);
     assert_only_inside(&rows, area);
     let y = row_of(&rows, "claude-opus-5-5");
-    assert!(!rows[y].contains('★') && rows[y + 1].contains("    ★ para revisión de un diff"), "{}", rows.join("\n"));
+    assert!(rows[y].contains('★') && !rows[y].contains("para revisión") && rows[y + 1].contains("   para revisión de un diff · cuota baja"), "{}", rows.join("\n"));
     assert!(rows[y + 2].contains("claude-haiku-5-5"), "the next row follows the reason\n{}", rows.join("\n"));
-    assert_eq!(cell_of(&p, 80, 24, "    ★ para revisión de un diff", "★").fg, theme::EMERALD);
-    assert_eq!(cell_of(&p, 80, 24, "    ★ para revisión de un diff", "para revisión").fg, theme::EMERALD);
+    assert_eq!(cell_of(&p, 80, 24, "claude-opus-5-5", "★").fg, theme::EMERALD);
+    assert_eq!(cell_of(&p, 80, 24, "para revisión de un diff", "para revisión").fg, theme::EMERALD);
     // Each row, and the line of the reason, map to their row: a click on the reason is a click on its row.
     let x = area.x + 3;
     for (line, row) in [(y - 1, 0), (y, 1), (y + 1, 1), (y + 2, 2)] {
@@ -1655,11 +1675,12 @@ fn in_a_list_that_scrolls_the_reason_stays_on_its_row_cut_at_the_edge() {
     let mut p = Picker::for_launch(crate::aether::LaunchSelection { program: "gentle-shell".into(), ..view });
     let (rows, _, area) = drawn(80, 12, &p);
     assert_only_inside(&rows, area);
-    let listed = model_rows(&rows, area);
-    assert!(listed.len() < p.len() && !rows.join("\n").contains("    ★ para revisión"), "{}", rows.join("\n"));
-    assert!(listed.iter().any(|r| r.contains("claude-opus-5-5  ★ para revisión") && r.ends_with('…')), "{}", rows.join("\n"));
+    let listed = model_rows(&p, &rows, area);
+    assert!(listed.len() < p.len(), "{}", rows.join("\n"));
+    let row = &rows[row_of(&rows, "claude-opus-5-5")];
+    assert!(row.contains("★ para revisión") && row.contains('…'), "{}", rows.join("\n"));
     p.step(Dir::Down);
-    assert!(model_rows(&drawn(80, 12, &p).0, area).iter().any(|r| r.starts_with(CURSOR)));
+    assert!(model_rows(&p, &drawn(80, 12, &p).0, area).iter().any(|r| r.starts_with(CURSOR)));
 }
 
 #[test]
@@ -1670,13 +1691,13 @@ fn a_short_launch_picker_keeps_the_selected_row_on_screen() {
     for query in [None, Some("opus")] {
         p.set_filter(query);
         let (rows, _, area) = drawn(80, 9, &p); // body 6, interior 4
-        assert!(model_rows(&rows, area).iter().any(|r| r.starts_with(CURSOR) && r.contains("opus")), "query={query:?}\n{}", rows.join("\n"));
+        assert!(model_rows(&p, &rows, area).iter().any(|r| r.starts_with(CURSOR) && r.contains("opus")), "query={query:?}\n{}", rows.join("\n"));
     }
     // With a filter on too: the lines above the rows give way, never the row under the cursor.
     assert!(p.toggle_group(2));
     let (rows, _, area) = drawn(80, 9, &p);
     assert_only_inside(&rows, area);
-    assert!(model_rows(&rows, area).iter().any(|r| r.starts_with(CURSOR) && r.contains("opus")), "{}", rows.join("\n"));
+    assert!(model_rows(&p, &rows, area).iter().any(|r| r.starts_with(CURSOR) && r.contains("opus")), "{}", rows.join("\n"));
 }
 
 // ---------- the effort of every other agent: chosen after its model when the catalogue confirms levels ----------
@@ -1724,4 +1745,42 @@ fn the_effort_the_request_asked_for_is_preselected_and_a_program_without_levels_
     assert!(!view.chooses_effort());
     let mut p = Picker::for_launch(view.clone());
     assert_eq!(p.launch_enter(), Some(Launch { model: view.models[0].clone(), rest: None, program: None }));
+}
+
+#[test]
+fn the_open_tab_is_in_sight_however_narrow_the_screen_is() {
+    let mut p = Picker::for_launch(tabbed_view());
+    for _ in 0..3 {
+        let label = crate::assistant::actions::launch::label(p.launch_program().unwrap()).to_owned();
+        for w in [30u16, 40, 60, 120] {
+            let (rows, _, area) = drawn(w, 30, &p);
+            assert_only_inside(&rows, area);
+            assert!(rows[row_of(&rows, "━") - 1].contains(&label), "{label} at {w}\n{}", rows.join("\n"));
+        }
+        assert!(p.switch_tab(true));
+    }
+}
+
+#[test]
+fn the_providers_scroll_on_a_short_screen_and_a_click_follows_the_window() {
+    let mut p = Picker::default();
+    for i in 0..p.len() {
+        let (rows, _, area) = drawn(80, 8, &p); // body 5, interior 3
+        assert_only_inside(&rows, area);
+        let y = rows.iter().position(|r| r.contains('❯')).unwrap_or_else(|| panic!("the cursor is out of sight\n{}", rows.join("\n")));
+        assert_eq!(row_at(&p, area, ratatui::layout::Position::new(area.x + 4, y as u16)), Some(i));
+        assert!(rows[usize::from(area.y)].contains(&format!(" {}/6 ", i + 1)), "{}", rows.join("\n"));
+        p.step(Dir::Down);
+    }
+}
+
+#[test]
+fn a_command_s_list_says_under_it_what_enter_does_with_the_row_under_the_cursor() {
+    use crate::tui::commands::choices::{choices, Data};
+    let data = Data { agents: vec![("t-1".into(), "codex · radar".into()), ("t-2".into(), "claude · voybus".into())], ..Data::default() };
+    let p = Picker::for_choices("stop", "/stop".into(), choices("stop", &data).unwrap());
+    let (rows, _, area) = drawn(100, 30, &p);
+    assert_only_inside(&rows, area);
+    assert_eq!(rows.iter().filter(|r| r.contains("Lo detiene (pide confirmación)")).count(), 1, "{}", rows.join("\n"));
+    assert!(row_of(&rows, "claude · voybus") + 2 == row_of(&rows, "Lo detiene"), "a free line parts it from the rows\n{}", rows.join("\n"));
 }

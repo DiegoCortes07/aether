@@ -97,7 +97,7 @@ fn the_window_names_the_step_its_rows_and_that_aether_will_ask_before_starting()
     let mut manage = Manage::New(launcher());
     let text = drawn(&manage);
     assert!(text.contains("Nueva terminal · programa"), "{text}");
-    assert!(text.contains("❯ codex") && text.contains("Codex") && text.contains("claude") && text.contains("Claude Code"), "{text}");
+    assert!(text.lines().any(|l| l.contains('❯') && l.contains(" Codex ") && l.contains("codex")) && text.contains("claude") && text.contains("Claude Code"), "{text}");
     assert!(text.contains(ASKS), "{text}");
     assert!(text.contains("Enter sigue") && text.contains("Esc cierra"), "{text}");
     let Manage::New(l) = &mut manage else { unreachable!() };

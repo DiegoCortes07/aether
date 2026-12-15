@@ -176,7 +176,7 @@ pub(crate) fn test_gentle_launch_handoff(aether: Arc<Aether>, events: Receiver<A
     let steps = [
         ("opus-sonnet-deepseek · claude-bridge/claude-opus-5-5 · medium  ★ para backend", "  sin perfil"),
         ("antigravity/gemini-4-neon (solicitado)", "  claude-bridge/claude-opus-5-5  ★ recomendado"),
-        ("medium  ★ recomendado", "  por defecto (el del perfil: medium)"),
+        ("medium  ★ recomendado", "  por defecto · el del perfil: medium"),
     ];
     for (n, (preselected, also)) in steps.into_iter().enumerate() {
         assert_eq!(under_cursor(&picker), format!("{}{preselected}", tree::CURSOR), "step {}: {:?}", n + 1, all(&picker));
