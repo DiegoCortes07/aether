@@ -393,8 +393,6 @@ struct Laid {
     renderings: usize,
     /// The live draft's bucket, so even a partial walk can forget its previous text.
     draft_key: Option<u64>,
-    /// Cached completed block prefix of the currently streaming draft, at one width.
-    draft_prefix: Option<DraftPrefix>,
 }
 
 /// Stable rendered prefix of the live streaming draft, split only at `\n\n` boundaries outside fenced code blocks.
@@ -458,6 +456,8 @@ struct Rendering {
     headings: Vec<details::Heading>,
     hits: Vec<selector::Hit>,
     user_fold: Option<speakers::FoldLabel>,
+    /// Only a live incremental rendering owns a prefix. Its `lines` hold just the active tail.
+    draft_prefix: Option<Box<DraftPrefix>>,
 }
 
 impl Rendering {
@@ -471,7 +471,17 @@ impl Rendering {
 
     fn draw(&self, hits: &mut Vec<selector::Hit>, view: &mut details::View<'_>) -> (Vec<Line<'static>>, Option<speakers::FoldLabel>) {
         hits.extend_from_slice(&self.hits);
-        let lines = if self.headings.is_empty() { self.lines.clone() } else { view.project(&self.lines, &self.headings) };
+        let lines = if let Some(prefix) = &self.draft_prefix {
+            let mut out = Vec::with_capacity(prefix.lines.len() + self.lines.len());
+            out.extend(prefix.lines.iter().chain(&self.lines).cloned());
+            // An empty tail can put the cursor on the last completed row. Never mutate that cached row.
+            push_cursor(&mut out);
+            out
+        } else if self.headings.is_empty() {
+            self.lines.clone()
+        } else {
+            view.project(&self.lines, &self.headings)
+        };
         (lines, self.user_fold)
     }
 }
@@ -517,7 +527,7 @@ impl Laid {
         }
 
         // No exact entry/place match: this draft supersedes the previously cached one, even on a partial walk.
-        if place.draft { self.forget_draft(); }
+        let prefix = if place.draft { self.forget_draft() } else { None };
         if self.renderings == LAID_MAX {
             // Prefer losing one second width to losing an identity's only rendering. If partial walks collected a
             // full cache of single-width identities without sweeping, fall back to the same bounded reset as before.
@@ -531,12 +541,11 @@ impl Laid {
                 self.kept = 0;
                 self.renderings = 0;
                 self.draft_key = None;
-                self.draft_prefix = None;
             }
         }
         let latest = if place.draft {
             if let Entry::Aether { text, is_final: false } = entry {
-                self.render_draft(entry, text, width)
+                Self::render_draft(entry, text, width, prefix)
             } else {
                 Rendering::new(entry, width, place)
             }
@@ -553,19 +562,17 @@ impl Laid {
 
     /// Renders a live streaming draft incrementally by caching the laid-out lines of completed `\n\n` blocks
     /// outside fenced code blocks, so each `SayDelta` only parses and wraps the active trailing block.
-    fn render_draft(&mut self, _entry: &Entry, text: &str, width: usize) -> Rendering {
+    fn render_draft(_entry: &Entry, text: &str, width: usize, previous: Option<Box<DraftPrefix>>) -> Rendering {
         let inner = width.saturating_sub(2 * MARGIN).max(1);
-        let can_reuse = self.draft_prefix.as_ref().is_some_and(|dp| dp.width == width && text.starts_with(&dp.prefix));
-        if !can_reuse {
-            self.draft_prefix = safe_draft_split(text).map(|cut| {
+        let mut draft_prefix = previous.filter(|dp| dp.width == width && text.starts_with(&dp.prefix))
+            .or_else(|| safe_draft_split(text).map(|cut| {
                 let prefix_body = &text[..cut - 1];
                 let mut lines = spoken(prefix_body, Part { opens: true, goes_on: true }, inner);
                 let in_footer = contains_ascii_ci(prefix_body, b"fuentes") && mute_sources_footer_checked(&mut lines);
                 let lines = said(lines);
-                DraftPrefix { width, prefix: text[..cut].to_owned(), lines, in_footer }
-            });
-        }
-        let lines = if let Some(dp) = self.draft_prefix.as_mut() {
+                Box::new(DraftPrefix { width, prefix: text[..cut].to_owned(), lines, in_footer })
+            }));
+        let lines = if let Some(dp) = draft_prefix.as_mut() {
             let tail = &text[dp.prefix.len()..];
             if let Some(rel_cut) = safe_draft_split(tail) {
                 let add_body = &tail[..rel_cut - 1];
@@ -586,11 +593,7 @@ impl Laid {
             } else if contains_ascii_ci(&shown, b"fuentes") {
                 mute_sources_footer(&mut tail_lines);
             }
-            let mut out = Vec::with_capacity(dp.lines.len() + tail_lines.len());
-            out.extend(dp.lines.iter().cloned());
-            out.extend(tail_lines);
-            push_cursor(&mut out);
-            out
+            tail_lines
         } else {
             let shown = provisional(text);
             let mut lines = spoken(&shown, Part::WHOLE, inner);
@@ -602,21 +605,25 @@ impl Laid {
             lines
         };
         #[cfg(test)]
-        super::perf::layout_entry_miss(_entry, lines.len());
-        Rendering { width, lines, ..Rendering::default() }
+        super::perf::layout_entry_miss(_entry, lines.len() + draft_prefix.as_ref().map_or(0, |dp| dp.lines.len()));
+        Rendering { width, lines, draft_prefix, ..Rendering::default() }
     }
 
-    fn forget_draft(&mut self) {
-        let Some(key) = self.draft_key.take() else { return };
+    /// Move the completed blocks to the next draft rather than cloning their rows into every cache slot.
+    fn forget_draft(&mut self) -> Option<Box<DraftPrefix>> {
+        let key = self.draft_key.take()?;
+        let mut prefix = None;
         if let std::collections::hash_map::Entry::Occupied(mut bucket) = self.slots.entry(key) {
-            bucket.get_mut().retain(|slot| {
+            bucket.get_mut().retain_mut(|slot| {
                 if !slot.place.draft { return true; }
+                prefix = slot.latest.draft_prefix.take().or_else(|| slot.alternate.as_mut()?.draft_prefix.take());
                 self.kept -= 1;
                 self.renderings -= 1 + usize::from(slot.alternate.is_some());
                 false
             });
             if bucket.get().is_empty() { bucket.remove(); }
         }
+        prefix
     }
 
     /// A walk over the log starts: the slots it uses carry its number, and no other walk's.
@@ -624,7 +631,6 @@ impl Laid {
         self.pass += 1;
         if !has_draft {
             self.forget_draft();
-            self.draft_prefix = None;
         }
     }
 

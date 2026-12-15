@@ -2262,6 +2262,29 @@ fn note_paused_deduplicates_across_interleaved_agents_and_updates_when_wait_chan
 }
 
 #[test]
+fn streamed_layout_keeps_completed_rows_only_once() {
+    let mut log = Log::default();
+    let mut text = "Résumé **α**.\n\n".repeat(64);
+    log.apply(&delta(&text));
+    for piece in ["", "界", " again\n\n", "more", "\n\n", "last"] {
+        log.apply(&delta(piece));
+        text.push_str(piece);
+        let mut fresh = Log::default();
+        fresh.apply(&delta(&text));
+        let expected = drawn(&fresh, 74);
+        assert_eq!(drawn(&log, 74), expected);
+        assert_eq!(drawn(&log, 74), expected, "a cache hit must not append another cursor");
+        let laid = log.laid.borrow();
+        let draft = &laid.slots[&laid.draft_key.unwrap()][0].latest;
+        assert!(draft.lines.len() < 4, "only the active block belongs in the tail, got {} rows", draft.lines.len());
+    }
+    log.apply(&say(&text, true));
+    let mut closed = Log::default();
+    closed.apply(&say(&text, true));
+    assert_eq!(drawn(&log, 74), drawn(&closed, 74));
+}
+
+#[test]
 fn incremental_draft_prefix_cache_matches_fresh_layout_across_blocks_fences_tables_and_footer() {
     let full = concat!(
         "# Resumen\nRevisé **tres archivos** y `chat.rs`.\n\n",
