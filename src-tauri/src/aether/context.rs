@@ -5,6 +5,9 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 
 mod compaction;
+pub(crate) mod work_state;
+#[cfg(test)]
+mod work_state_tests;
 
 /// One emergency window after an actual input rejection. Keep a complete recent
 /// exchange when there is an older one to shed. Never split a saved tool pair,
