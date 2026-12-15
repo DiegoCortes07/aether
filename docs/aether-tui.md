@@ -2087,6 +2087,10 @@ cursor), the S13 classification, the key rules (S14) and the mouse geometry are 
   as chips. It also sets one blank row between the parts and cuts a wall of text (over 620 characters) into paragraphs. It
   works on what is drawn, for the draft, the steps and the answer alike; the log, the history, `/copy` and `/export`
   keep the text as it came. Code, tables, headings, quotes, the sources and the question of an approval are left alone.
+  An answer is read whole up to `details::ANSWER_ROWS` (40) rows, with no fold mark. Past them, a section that starts there
+  closes behind its title, `▸ Pruebas  · mostrar 12 líneas más` (a click or Alt+S, Alt+O opens it); one that started before is
+  never cut, and neither is a conclusion, a warning or text with no headings. A message of the user's shows its first
+  `speakers::VISIBLE_USER_ROWS` (15) rows over `▸ Mostrar N líneas más`, only when two rows or more are left.
   The work of a turn is one quiet line above the answer, `▸ 14 pasos · agentes, sesiones, git y más · 3 fuentes · 8,4 s ·
   1 falló`, with no tool name (see «Turn activity» below). Opened with Ctrl+O they are a trail joined
   by a fine line, `├ ✓  read_file   src/tui/chat.rs   312 ms`: the state's

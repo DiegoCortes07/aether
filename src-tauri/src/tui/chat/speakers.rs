@@ -2,7 +2,9 @@ use super::{cells, theme, Sent, TEXT, USER_BG};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
-pub(super) const VISIBLE_USER_ROWS: usize = 3;
+/// Rows of a message of the user's that are always read. Past them the rest folds, unless it is a single row: the label
+/// would take the room of what it hides.
+pub(super) const VISIBLE_USER_ROWS: usize = 15;
 /// Cells of air between the edge of a user's message and its words.
 const PAD: usize = 2;
 /// Cells the time of a message takes at the left of its surface: `HH:MM` and two of air.
@@ -46,10 +48,10 @@ pub(super) fn user(sent: &Sent, inner: usize, expanded: bool) -> User {
         ).into_iter().map(|(_, row)| (row, quoted)));
     }
     if body.is_empty() { body.push((Line::default(), false)); }
-    let hidden = body.len().saturating_sub(VISIBLE_USER_ROWS);
+    let hidden = Some(body.len().saturating_sub(VISIBLE_USER_ROWS)).filter(|rows| *rows > 1).unwrap_or(0);
     if hidden > 0 && !expanded { body.truncate(VISIBLE_USER_ROWS); }
     let label = (hidden > 0).then(|| {
-        let words = if expanded { "▾ Mostrar menos".to_owned() } else if hidden == 1 { "▸ Mostrar 1 línea más".to_owned() } else { format!("▸ Mostrar {hidden} líneas más") };
+        let words = if expanded { "▾ Mostrar menos".to_owned() } else { format!("▸ Mostrar {hidden} líneas más") };
         super::tool_cell_clip(&words, max_width.saturating_sub(2 * pad))
     });
 

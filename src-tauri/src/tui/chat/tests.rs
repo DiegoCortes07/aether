@@ -234,20 +234,28 @@ fn reliability_user_history_retains_multiline_indentation_and_wraps_long_words()
 #[test]
 fn user_turns_are_right_aligned_surfaces_with_a_reversible_long_message_fold() {
     let mut log = Log::default();
-    log.push(Entry::User(Sent { text: "una instrucción muy larga\nsegunda línea\ntercera línea\ncuarta línea\nquinta línea".into(), at: Some((21, 15)) }));
+    let long = |lines: usize| std::iter::once("una instrucción muy larga".to_owned()).chain((2..=lines).map(|n| format!("línea {n}"))).collect::<Vec<_>>().join("\n");
+    log.push(Entry::User(Sent { text: long(speakers::VISIBLE_USER_ROWS + 2), at: Some((21, 15)) }));
     let rendered = plain(&rows(&log, 80, 30));
     assert!(rendered.iter().all(|line| !line.contains(['╭', '│', '╰', '❯']) && !line.contains("TÚ")), "a surface needs no border, no mark and no name: {rendered:?}");
     assert!(rendered[1].ends_with("una instrucción muy larga  ") && rendered[1].contains("21:15  "), "its time is beside its first row: {rendered:?}");
-    assert!(rendered.iter().any(|line| line.contains("Mostrar 2 líneas más")), "only the first lines are shown with the exact remainder count: {rendered:?}");
+    assert!(rendered.iter().any(|line| line.contains("Mostrar 2 líneas más")) && rendered.iter().any(|line| line.contains("línea 15")) && !rendered.iter().any(|line| line.contains("línea 16")), "only what goes past the cap is behind the label, with its exact count: {rendered:?}");
     assert!(rendered.iter().all(|line| Line::from(line.as_str()).width() <= 80));
-    // One line more is said in the singular, and the label is where a click finds it.
+    // Up to one line past the cap there is no label, which would take the row of what it hides.
+    for lines in [1, 4, speakers::VISIBLE_USER_ROWS, speakers::VISIBLE_USER_ROWS + 1] {
+        let mut log = Log::default();
+        log.push(Entry::User(long(lines).as_str().into()));
+        let text = plain(&rows(&log, 80, 30)).join("\n");
+        assert!(!text.contains("Mostrar") && (lines == 1 || text.contains(&format!("línea {lines}"))), "{lines}: {text}");
+    }
+    // The label is where a click finds it.
     let mut log = Log::default();
-    log.push(Entry::User("uno\ndos\ntres\ncuatro".into()));
+    log.push(Entry::User(long(speakers::VISIBLE_USER_ROWS + 3).as_str().into()));
     log.push(Entry::User("otra".into()));
-    let text = plain(&rows(&log, 80, 30));
+    let text = plain(&rows(&log, 80, 40));
     let fold = user_fold_spots(&log, 80).remove(0);
     let row = &text[text.len() - 1 - fold.up];
-    assert_eq!(row.chars().skip(fold.x).take(fold.width).collect::<String>(), "▸ Mostrar 1 línea más", "{text:#?}");
+    assert_eq!(row.chars().skip(fold.x).take(fold.width).collect::<String>(), "▸ Mostrar 3 líneas más", "{text:#?}");
 }
 
 #[test]
@@ -255,7 +263,7 @@ fn user_fold_hit_targets_reuse_layout_across_streaming_and_resize() {
     use crate::tui::perf::count_user_layouts;
 
     let mut log = Log::default();
-    log.push(Entry::User(Sent { text: "> résumé 界\n".repeat(12), at: Some((9, 42)) }));
+    log.push(Entry::User(Sent { text: "> résumé 界\n".repeat(20), at: Some((9, 42)) }));
     for expanded in [false, true] {
         let mut first = None;
         for (width, expected) in [(80, 1), (35, 1), (80, 0), (80, 0)] {
@@ -278,7 +286,7 @@ fn user_fold_hit_targets_reuse_layout_across_streaming_and_resize() {
 #[test]
 fn a_single_long_user_line_folds_by_the_actual_wrapped_row_count() {
     let mut log = Log::default();
-    log.push(Entry::User(Sent { text: "instrucción ".repeat(30), at: None }));
+    log.push(Entry::User(Sent { text: "instrucción ".repeat(80), at: None }));
     let before = plain(&rows(&log, 40, 30)).join("\n");
     assert!(before.contains("Mostrar ") && before.contains("líneas más"), "{before}");
     let fold = user_fold_spots(&log, 40).into_iter().next().expect("a visible fold target");
@@ -331,6 +339,25 @@ fn the_sources_of_an_answer_are_counted_in_its_line_and_listed_once_it_is_opened
     // One source is counted in the singular.
     let one = Log::from_history(&[turn("aether", "Listo.\n\n### Fuentes consultadas (este turno)\n- Cuotas (disponible): lectura de hace 2 min")]);
     assert_eq!(plain(&rows(&one, 90, 30))[1], " ▸ 1 fuente");
+}
+
+/// 2026-12-15: «debería ser que se muestre bastante, pero si hay algo que se muestra más allá, se ponga un mostrar más».
+#[test]
+fn an_answer_is_read_whole_until_its_cap_and_only_the_sections_past_it_fold_saying_how_much_they_hold() {
+    let section = |name: &str, lines: usize| format!("## {name}\n{}\n", (1..=lines).map(|n| format!("- {name} {n}")).collect::<Vec<_>>().join("\n"));
+    let shown = |text: &str, width: usize| plain(&rows(&Log::from_history(&[turn("aether", text)]), width, usize::MAX)).join("\n");
+    // Sections that fit are read with no mark of a fold.
+    let short = shown(&format!("Listo.\n{}{}", section("Uno", 10), section("Dos", 10)), 80);
+    assert!(short.contains("Uno 10") && short.contains("Dos 10") && !short.contains(['▸', '▾']) && !short.contains("mostrar"), "{short}");
+    // One that starts before the cap is never cut, however long it is; what starts past it is behind its title.
+    let long = format!("Listo.\n{}{}{}", section("Uno", 60), section("Dos", 7), section("Tres", 1));
+    let text = shown(&long, 80);
+    assert!(text.contains("Uno 60") && !text.contains("Dos 1") && !text.contains("Tres 1"), "{text}");
+    assert!(text.contains("▸ Dos  · mostrar 7 líneas más") && text.contains("▸ Tres  · mostrar 1 línea más"), "{text}");
+    // A title with no room for the count keeps its mark, and no row is wider than the panel.
+    let narrow = shown(&long, 20);
+    assert!(narrow.contains("▸ Dos") && !narrow.contains("mostrar"), "{narrow}");
+    for width in 8..60 { assert!(shown(&long, width).lines().all(|line| cells(line) <= width), "{width}"); }
 }
 
 /// S5: the calls of a turn, what AETHER said on the way and the sources of its answer are one line, opened whole.
@@ -2175,7 +2202,7 @@ fn every_word_of_the_chat_is_readable_in_the_three_themes_and_no_mark_has_an_emo
     };
     check("the conversation", &rows(&log, 100, usize::MAX));
     let mut layers = Log::default();
-    layers.apply(&say("Listo.\n## Qué hizo\nGuardó la lista\n## Qué falta\nRevisar la lista", true));
+    layers.apply(&say(&format!("{}Listo.\n## Qué hizo\nGuardó la lista\n## Qué falta\nRevisar la lista", "- punto\n".repeat(details::ANSWER_ROWS)), true));
     check("folded sections", &rows(&layers, 18, usize::MAX));
     layers.details.replies.back_mut().unwrap().keep_reading = true;
     check("expanded sections", &rows(&layers, 18, usize::MAX));

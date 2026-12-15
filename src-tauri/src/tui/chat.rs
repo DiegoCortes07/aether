@@ -480,7 +480,7 @@ impl Rendering {
         } else if self.headings.is_empty() {
             self.lines.clone()
         } else {
-            view.project(&self.lines, &self.headings)
+            view.project(&self.lines, &self.headings, self.width.saturating_sub(MARGIN))
         };
         (lines, self.user_fold)
     }
