@@ -719,9 +719,8 @@ impl LaunchOptions {
     }
 }
 
-/// Reasoning efforts any provider's table lists (`assistant/models.rs`).
-const EFFORTS: [&str; 8] = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
 const MODEL_MAX: usize = 100;
+const EFFORT_MAX: usize = 64;
 
 /// A model name that is safe on a command line: 1..=100 characters of `[A-Za-z0-9._:/@+-]`, not starting with `-` or `.` and
 /// without `..` (it would read as an option, a hidden name or a path escape).
@@ -731,8 +730,16 @@ pub fn validate_model(model: &str) -> Result<&str, TermError> {
     if ok { Ok(model) } else { Err(TermError::bad_launch()) }
 }
 
+/// A reasoning effort or mode token discovered from any provider: 1..=64 lowercase ASCII letters, digits or `_ - .`,
+/// starting with a letter or digit and without `..`. It is passed on a command line and inside Codex's `-c` value, so
+/// quotes, spaces, path escapes and shell syntax are refused rather than matched against a fixed list of levels.
 pub fn validate_effort(effort: &str) -> Result<&str, TermError> {
-    if EFFORTS.contains(&effort) { Ok(effort) } else { Err(TermError::bad_launch()) }
+    let ok_char = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-' | '.');
+    let ok = (1..=EFFORT_MAX).contains(&effort.len())
+        && effort.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && !effort.contains("..")
+        && effort.chars().all(ok_char);
+    if ok { Ok(effort) } else { Err(TermError::bad_launch()) }
 }
 
 /// `options` with the orchestrator model and thinking of its Gentle Shell profile filled in where the caller chose none. Only
@@ -1680,13 +1687,32 @@ mod tests {
                 let err = resolve_program_launch(program, None, &opts(Some(bad), None), &env).unwrap_err();
                 assert_eq!(err.code, "bad_launch", "{program} / model {bad:?}");
             }
-            for bad in ["", "HIGH", "high;calc", "--max", "ultra-high", "o k"] {
+            for bad in ["", "HIGH", "high;calc", "--max", "o k", "q\"q", "high&calc", "../x", "a..b", &"y".repeat(65)] {
                 let err = resolve_program_launch(program, None, &opts(None, Some(bad)), &env).unwrap_err();
                 assert_eq!(err.code, "bad_launch", "{program} / effort {bad:?}");
             }
         }
         // Validation comes before the executable is looked up, as it does for the resume id.
         assert_eq!(resolve_program_launch("claude", None, &opts(Some("--x"), None), &no_env).unwrap_err().code, "bad_launch");
+    }
+
+    #[test]
+    fn a_discovered_effort_reaches_each_programs_flags_without_a_fixed_level_list() {
+        let fake = FakePath::all();
+        let env = fake.env();
+        let r = resolve_program_launch("codex", None, &opts(Some("gpt-6.3-astra"), Some("persistent")), &env).unwrap();
+        let mut want = cmd_prefix(&fake.dir.join(shim("codex")));
+        want.extend(["-m", "gpt-6.3-astra", "-c", "model_reasoning_effort=persistent"].map(OsString::from));
+        assert_eq!(r.argv, want);
+        assert!(validate_effort("persistent").is_ok() && validate_effort("off").is_ok() && validate_effort("ultra-high").is_ok());
+        assert!(validate_effort("Ultra").is_err() && validate_effort("persistent;calc").is_err());
+        let claude = resolve_program_launch("claude", None, &opts(None, Some("persistent")), &env).unwrap();
+        assert!(claude.argv.windows(2).any(|w| w == [OsString::from("--effort"), OsString::from("persistent")]));
+        let dir = std::env::temp_dir().join(format!("radar-term-prog-{}", uuid::Uuid::new_v4()));
+        install_gentle(&dir);
+        let gentle = resolve_program_launch(PROGRAM_GENTLE_SHELL, None, &opts(Some("openai/gpt-6-astra"), Some("off")), &gentle_env(&dir)).unwrap();
+        assert!(gentle.argv.windows(2).any(|w| w == [OsString::from("--thinking"), OsString::from("off")]));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

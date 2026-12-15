@@ -162,15 +162,9 @@ fn parse_models(doc: &serde_json::Value, anthropic: bool) -> Option<Vec<Found>> 
         let display = model.get("display_name").and_then(|v| v.as_str())
             .or_else(|| model.get("name").and_then(|v| v.as_str()));
         let mut entry = found(id, display);
-        if anthropic {
-            if let Some(effort) = model.get("capabilities").and_then(|v| v.get("effort")) {
-                entry.efforts = match effort.get("supported").and_then(|v| v.as_bool()) {
-                    Some(false) => Some(Vec::new()),
-                    Some(true) => Some(super::safe_efforts(["low", "medium", "high", "xhigh", "max"].into_iter()
-                        .filter(|level| effort.get(*level).and_then(|v| v.get("supported")).and_then(|v| v.as_bool()) == Some(true)))),
-                    None => None,
-                };
-            }
+        if let Some(efforts) = super::declared_efforts(model) {
+            entry.default_effort = super::declared_default(model, &efforts);
+            entry.efforts = Some(efforts);
         }
         out.push(entry);
     }
@@ -402,7 +396,7 @@ mod tests {
     #[test]
     fn anthropic_uses_its_own_headers_and_explicit_effort_capabilities() {
         let (url, recorded) = serve(200, br#"{"has_more":false,"data":[
-            {"id":"claude-future","display_name":"Future Claude","capabilities":{"effort":{"supported":true,"low":{"supported":true},"high":{"supported":false},"max":{"supported":true}}}},
+            {"id":"claude-future","display_name":"Future Claude","capabilities":{"effort":{"supported":true,"low":{"supported":true},"high":{"supported":false},"max":{"supported":true},"persistent":{"supported":true}}}},
             {"id":"claude-unknown"},
             {"id":"claude-no-effort","capabilities":{"effort":{"supported":false}}}
         ]}"#, &[]);
@@ -415,10 +409,28 @@ mod tests {
         assert!(!header.contains("authorization:"));
         assert!(body.is_empty());
         assert_eq!(report.models[0].display.as_deref(), Some("Future Claude"));
-        assert_eq!(report.models[0].efforts, Some(vec!["low".to_owned(), "max".to_owned()]));
+        assert_eq!(report.models[0].efforts, Some(vec!["low".to_owned(), "max".to_owned(), "persistent".to_owned()]));
         assert_eq!(report.models[0].default_effort, None);
         assert_eq!(report.models[1].efforts, None);
         assert_eq!(report.models[2].efforts, Some(vec![]));
+    }
+
+    #[test]
+    fn openai_shaped_models_read_any_declared_efforts_and_default() {
+        let text = r#"{"data":[
+            {"id":"vendor/declared","supported_reasoning_levels":[{"effort":"low"},{"effort":"persistent"}]},
+            {"id":"vendor/flags","capabilities":{"effort":{"supported":true,"low":{"supported":true},"ultra":true,"high":false}}},
+            {"id":"vendor/reasoning","reasoning":{"efforts":["low","extreme"],"default_effort":"extreme"}},
+            {"id":"vendor/plain"}
+        ]}"#;
+        let list = parse_openai_models(text).unwrap();
+        assert_eq!(list[0].efforts, Some(vec!["low".to_owned(), "persistent".to_owned()]));
+        assert_eq!(list[0].default_effort, None);
+        assert_eq!(list[1].efforts, Some(vec!["low".to_owned(), "ultra".to_owned()]));
+        assert_eq!(list[2].efforts, Some(vec!["low".to_owned(), "extreme".to_owned()]));
+        assert_eq!(list[2].default_effort.as_deref(), Some("extreme"));
+        assert_eq!(list[3].efforts, None);
+        assert_eq!(list[3].default_effort, None);
     }
 
     #[test]

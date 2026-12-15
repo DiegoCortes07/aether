@@ -1709,7 +1709,7 @@ fn a_delegations_choice_says_what_the_agent_is_for_above_the_pointer_it_types() 
 
 #[test]
 fn effort_levels_are_said_in_words_on_the_card_and_an_unknown_one_as_it_came() {
-    for (level, said) in [("off", "sin razonamiento"), ("minimal", "mínimo"), ("low", "bajo"), ("medium", "medio"), ("high", "alto"), ("xhigh", "muy alto"), ("max", "máximo"), ("turbo", "turbo")] {
+    for (level, said) in [("off", "sin razonamiento"), ("minimal", "mínimo"), ("low", "bajo"), ("medium", "medio"), ("high", "alto"), ("xhigh", "muy alto"), ("max", "máximo"), ("persistent", "persistente"), ("turbo", "turbo")] {
         assert_eq!(super::effort_words(level), said);
     }
 }

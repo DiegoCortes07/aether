@@ -3280,6 +3280,32 @@ fn a_codex_mission_launches_with_the_effort_chosen_in_the_launch_choice() {
 }
 
 #[test]
+fn a_codex_mission_launches_with_a_discovered_effort_outside_the_old_fixed_list() {
+    use crate::assistant::discovery::{inject, Found, Source};
+    let _guard = inject(Source::Codex, vec![Found {
+        id: "gpt-6.3-astra".into(), display: Some("GPT-6.3-Astra".into()),
+        efforts: Some(["low", "medium", "high", "xhigh", "max", "ultra", "persistent"].into_iter().map(str::to_owned).collect()),
+        default_effort: Some("medium".into()),
+    }]);
+    let r = rig();
+    let rec: serde_json::Value = serde_json::from_str(&result(r.aether.run_tool(&Call {
+        tool: "recommend_agent".into(), args: serde_json::json!({"task": PARSER_TASK, "program": "codex"}),
+    }, 8_000))).unwrap();
+    assert!(rec["validModels"].as_array().unwrap().iter().any(|m| m == "gpt-6.3-astra"), "{rec}");
+    assert_eq!(rec["modelEfforts"]["gpt-6.3-astra"].as_array().unwrap().last().map(|e| e.as_str()), Some(Some("persistent")), "{rec}");
+    r.aether.enable_launch_selection();
+    r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "program": "codex", "task": PARSER_TASK, "slug": "parser"}))]);
+    assert_eq!(r.aether.say(PARSER_TASK).unwrap().reply, "Elige el modelo y el esfuerzo del agente antes de confirmar su inicio.");
+    let view = r.aether.launch_selection().unwrap();
+    let at = view.models.iter().position(|m| m == "gpt-6.3-astra").expect("the discovered model is offered at launch");
+    assert!(view.efforts[at].iter().any(|e| e == "persistent"), "{:?}", view.efforts[at]);
+    let chosen = r.aether.choose_launch(&view.id, "gpt-6.3-astra", Some("persistent"), Some("")).unwrap();
+    assert_eq!((chosen.model.as_str(), chosen.effort.as_deref()), ("gpt-6.3-astra", Some("persistent")));
+    assert!(card_text(&r).contains("Codex con modelo gpt-6.3-astra, esfuerzo persistent"), "{}", card_text(&r));
+    r.aether.stop_all();
+}
+
+#[test]
 fn gentle_shell_launch_through_the_three_steps_of_the_tui_picker() {
     let (tx, rx) = std::sync::mpsc::channel();
     let r = rig_with_sink(false, move |event| { let _ = tx.send(event.clone()); });

@@ -135,8 +135,13 @@ fn check_effort(program: &str, engine: Option<&str>, model: Option<&str>, effort
     }
     let bad = |valid: String| format!("{} no admite el esfuerzo «{}». Esfuerzos válidos: {valid}.", model.map_or_else(|| label(program).to_owned(), str::to_owned), clean(effort, 30));
     let Some(engine) = engine else {
+        // Gentle Shell: a listed model accepts the levels the catalog gives it; when the source did not state them, any
+        // safe token is passed through (the CLI decides), never a fixed vocabulary.
+        if let Some(levels) = model.map(crate::terminal::launch_models::gentle_shell_efforts_for).filter(|levels| !levels.is_empty()) {
+            return levels.iter().copied().find(|e| e.eq_ignore_ascii_case(effort)).map(str::to_owned).ok_or_else(|| bad(levels.join(", ")));
+        }
         return protocol::validate_effort(effort).map(str::to_owned)
-            .map_err(|_| bad("none, minimal, low, medium, high, xhigh, max, ultra".into()));
+            .map_err(|_| bad("off, minimal, low, medium, high, xhigh, max".into()));
     };
     // Codex without a model is its own default; Claude without one may be any of its models.
     let known = model.or(if engine == "openai" { Some("default") } else { None });

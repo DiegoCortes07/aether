@@ -3,7 +3,7 @@
 //! AETHER header.
 //!
 //! Each model also records its reasoning efforts (lowest first) and the default one (T1; S3, S4). AGY has no such field: its effort is
-//! part of the model id, so its levels are derived from the `-low|-medium|-high|-xhigh` suffixes of its ids.
+//! part of the model id, so its levels are derived from the level its display declares and the sibling ids of its family.
 //!
 //! The arrays below are the SEED and the fallback, not the whole truth: `models_for` projects what the provider's own
 //! catalogue lists now (`discovery`, read without a window, cached with a TTL and never at rest), so a model the provider adds
@@ -16,7 +16,8 @@
 //!
 //! A successful list offers only source rows (in seed order first, then new rows), plus Codex's virtual `default` on a nonempty
 //! list. A successful empty response offers no rows. Unlisted seed names stay ACCEPTED, so stored rows keep loading and configured
-//! defaults do not depend on listing order. A new model gets only explicitly stated efforts; AGY's levels remain part of its ids.
+//! defaults do not depend on listing order. A new model gets only the efforts its source states; AGY's levels are read from its
+//! display and sibling ids, where the effort is part of each id.
 //! A fallback seed is offered only when no usable list exists, and `selection` returns its provenance/status with the same snapshot.
 //!
 //! Claude's old aliases (`sonnet`, `opus`, `fable`, T3) are not listed (the picker offers the full names), but they stay ACCEPTED: a
@@ -170,7 +171,8 @@ fn seed(catalogue: Catalogue) -> &'static [Model] {
 /// The efforts and default a source states for a model, if it states any.
 fn stated(f: &Found) -> Option<(&'static [&'static str], Option<&'static str>)> {
     let levels: Vec<&str> = f.efforts.as_ref()?.iter().map(String::as_str).collect();
-    Some((discovery::intern_list(&levels), f.default_effort.as_deref().map(discovery::intern)))
+    let default = f.default_effort.as_deref().and_then(|d| levels.iter().find(|e| e.eq_ignore_ascii_case(d)).copied());
+    Some((discovery::intern_list(&levels), default.map(discovery::intern)))
 }
 
 /// Only source-listed seed rows and new rows, with the optional virtual Codex default. Pure: the caller owns caching.
@@ -181,7 +183,12 @@ fn merge(seed: &'static [Model], listed: &[Found], label: &'static str, codex_de
         if found.is_none() && !(codex_default && i == 0) {
             continue;
         }
-        let (efforts, default_effort) = found.and_then(stated).unwrap_or((m.efforts, m.default_effort));
+        let (efforts, default_effort) = match found.and_then(stated) {
+            // A source that states the levels but no default keeps the seed's default only while it is still one of them.
+            Some((levels, None)) => (levels, m.default_effort.filter(|d| levels.contains(d))),
+            Some((levels, default)) => (levels, default),
+            None => (m.efforts, m.default_effort),
+        };
         let display = found.and_then(|f| f.display.as_deref()).map_or(m.display, discovery::intern);
         out.push(Model { name: m.name, display, verified: m.verified, source: label, efforts, default_effort });
     }
@@ -344,16 +351,89 @@ fn lookup(engine: &str, model: &str) -> Option<&'static Model> {
     known(engine).find(|m| m.name == model)
 }
 
-/// The AGY ids the levels of `m`'s family are read from: the listed ones, or every accepted one when `m` is no longer listed.
-fn agy_pool(engine: &str, m: &Model) -> impl Iterator<Item = &'static str> {
+/// The AGY models a family's levels are read from: the listed ones, or every accepted one when `m` is no longer listed.
+fn agy_pool(engine: &str, m: &Model) -> Vec<&'static Model> {
     let on_list = models_for(engine).iter().any(|o| o.name == m.name);
-    let pool: Box<dyn Iterator<Item = &'static Model>> = if on_list { Box::new(models_for(engine).iter()) } else { Box::new(known(engine)) };
-    pool.map(|o| o.name)
+    if on_list { models_for(engine).iter().collect() } else { known(engine).collect() }
 }
 
-/// An AGY id split into its family and level, when it ends in `-low|-medium|-high|-xhigh`.
+/// Legacy split for AGY entries without a display parenthesis (tests and old rows): `-low|-medium|-high|-xhigh`.
 fn agy_split(id: &str) -> Option<(&str, &'static str)> {
     ["low", "medium", "high", "xhigh"].into_iter().find_map(|level| id.strip_suffix(level)?.strip_suffix('-').map(|family| (family, level)))
+}
+
+/// The family a model belongs to in AGY's display naming («Gemini 4 Neon (High)» -> «Gemini 4 Neon»), even when its id
+/// cannot be split as a level.
+fn agy_display_family(m: &Model) -> Option<&'static str> {
+    let display = m.display.trim();
+    let (family, rest) = display.split_once(" (")?;
+    rest.strip_suffix(')')?;
+    let family = family.trim();
+    (!family.is_empty()).then_some(family)
+}
+
+/// A model's AGY family and level. With a display parenthesis the level is whatever the provider wrote there, as long as
+/// the id ends in that same suffix; no fixed list of levels takes part. Without a parenthesis the legacy suffix shape is
+/// read as before.
+fn agy_member(m: &Model) -> Option<(&'static str, &'static str)> {
+    if agy_display_family(m).is_some() {
+        let (family, rest) = m.display.trim().split_once(" (")?;
+        let parenthetical = rest.strip_suffix(')')?.trim();
+        let normalized = parenthetical.to_ascii_lowercase().replace(' ', "-");
+        if normalized.is_empty() || normalized.len() > m.name.len() || !m.name.to_ascii_lowercase().ends_with(&format!("-{normalized}")) {
+            return None;
+        }
+        let start = m.name.len() - normalized.len();
+        return Some((family.trim(), discovery::intern(&m.name[start..].to_ascii_lowercase())));
+    }
+    let (family, level) = agy_split(m.name)?;
+    Some((family, level))
+}
+
+fn agy_family_hint(m: &Model) -> Option<&'static str> {
+    agy_display_family(m).or_else(|| agy_split(m.name).map(|(family, _)| family))
+}
+
+fn effort_rank(level: &str) -> u8 {
+    match level {
+        "off" => 0,
+        "none" => 1,
+        "minimal" => 2,
+        "low" => 3,
+        "medium" => 4,
+        "high" => 5,
+        "xhigh" => 6,
+        "max" => 7,
+        "ultra" => 8,
+        "persistent" => 9,
+        _ => u8::MAX,
+    }
+}
+
+/// The levels of `m`'s AGY family, read from the family's ids and their display levels: every family member must carry a
+/// matching suffix and the family must offer at least two distinct levels (so «Orchestrator (Carbon)/(Neon)/(Argon)» is
+/// not mistaken for a leveled family).
+fn agy_levels(engine: &str, m: &Model) -> Vec<&'static str> {
+    let Some((family, _)) = agy_member(m) else { return Vec::new() };
+    let pool = agy_pool(engine, m);
+    let mut levels: Vec<&'static str> = Vec::new();
+    for other in &pool {
+        if agy_family_hint(other) != Some(family) {
+            continue;
+        }
+        let Some((other_family, level)) = agy_member(other) else { return Vec::new() };
+        if other_family != family {
+            return Vec::new();
+        }
+        if !levels.contains(&level) {
+            levels.push(level);
+        }
+    }
+    if levels.len() < 2 {
+        return Vec::new();
+    }
+    levels.sort_by_key(|level| effort_rank(level));
+    levels
 }
 
 /// Whether the effort of `engine` is part of the model id (AGY) rather than a separate setting.
@@ -367,14 +447,17 @@ pub fn efforts_for(engine: &str, model: &str) -> Vec<&'static str> {
     if !effort_is_in_model(engine) {
         return m.efforts.to_vec();
     }
-    let Some((family, _)) = agy_split(m.name) else { return Vec::new() };
-    ["low", "medium", "high", "xhigh"].into_iter().filter(|level| agy_pool(engine, m).any(|id| agy_split(id) == Some((family, *level)))).collect()
+    agy_levels(engine, m)
 }
 
 /// The effort `model` uses when none is chosen (for AGY, the one its id carries).
 pub fn default_effort(engine: &str, model: &str) -> Option<&'static str> {
     let m = lookup(engine, model)?;
-    if effort_is_in_model(engine) { agy_split(m.name).map(|(_, level)| level) } else { m.default_effort }
+    if effort_is_in_model(engine) {
+        let (_, level) = agy_member(m)?;
+        return agy_levels(engine, m).contains(&level).then_some(level);
+    }
+    m.default_effort
 }
 
 /// The table's own spelling of `typed` among the efforts of `model` (ASCII case-insensitive, no trimming).
@@ -390,8 +473,11 @@ pub fn with_effort(engine: &str, model: &str, effort: &str) -> Option<&'static s
         return None;
     }
     if effort_is_in_model(engine) {
-        let (family, _) = agy_split(m.name)?;
-        return agy_pool(engine, m).find(|id| agy_split(id) == Some((family, effort)));
+        let (family, _) = agy_member(m)?;
+        return agy_pool(engine, m).into_iter().find_map(|other| {
+            let (other_family, level) = agy_member(other)?;
+            (other_family == family && level == effort).then_some(other.name)
+        });
     }
     accepted(engine).find(|name| *name == model)
 }

@@ -2192,6 +2192,7 @@ pub(super) fn effort_words(level: &str) -> &str {
         "high" => "alto",
         "xhigh" => "muy alto",
         "max" => "máximo",
+        "persistent" => "persistente",
         other => other,
     }
 }

@@ -82,16 +82,27 @@ fn agy_family_level(id: &str) -> Option<(&str, &'static str)> {
     })
 }
 
+/// A canonical comparison key for an AGY family, whether it came from the display («Gemini 4 Neon») or from an id
+/// without its level suffix (`gemini-4-neon`).
+fn agy_family_key(family: &str) -> String {
+    family.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_lowercase()).collect()
+}
+
 /// The family a model id names, grouped the way the catalog does (`assistant::models::family`, which needs the model
 /// listed; a retired preferred one is derived from its id the same way): Claude's word after `claude-`
-/// (`claude-opus-5-5` is `opus`), Codex's last word after `gpt-` (`gpt-6.2-astra` is `astra`) and AGY's id without its
-/// level suffix (`gemini-4-neon-high` is `gemini-4-neon`), which also carries that level back. `None` when the id names
-/// none (Codex's `default`).
+/// (`claude-opus-5-5` is `opus`), Codex's last word after `gpt-` (`gpt-6.2-astra` is `astra`) and AGY's family without its
+/// level suffix (`gemini-4-neon-high` is `gemini-4-neon`; a listed model takes the family and level the catalog derived
+/// from its display and id), which also carries that level back. `None` when the id names none (Codex's `default`).
 fn model_family(engine: &str, id: &str) -> Option<(String, Option<&'static str>)> {
     match engine {
         "claude" => Some((id.strip_prefix("claude-")?.split('-').next()?.to_owned(), None)),
         "openai" => Some((id.strip_prefix("gpt-")?.rsplit('-').next()?.to_owned(), None)),
-        "agy" => agy_family_level(id).map(|(family, level)| (family.to_owned(), Some(level))),
+        "agy" => {
+            if let Some(family) = models::family("agy", id) {
+                return Some((agy_family_key(family), models::default_effort("agy", id)));
+            }
+            agy_family_level(id).map(|(family, level)| (agy_family_key(family), Some(level)))
+        }
         _ => None,
     }
 }

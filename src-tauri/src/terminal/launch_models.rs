@@ -49,12 +49,11 @@ fn seed_offer() -> Offer {
 
 /// The seed ids the source still lists (seed order), then the ones it adds (source order). A seed id the source no longer
 /// lists is unavailable in Gentle Shell itself, so it is not offered. A model that says it has no thinking takes only `off`;
-/// only known seed models inherit the configured thinking levels.
+/// one that says it has thinking takes the levels Pi accepts on `--thinking` (`GENTLE_THINKING`), seed or new.
 fn merge_offer(found: &[Found]) -> Offer {
     let levels = |f: &Found| match f.efforts.as_deref() {
         Some(levels) => discovery::intern_list(&levels.iter().map(String::as_str).collect::<Vec<_>>()),
-        None if GENTLE_SHELL_MODELS.contains(&f.id.as_str()) => GENTLE_THINKING,
-        None => &[],
+        None => GENTLE_THINKING,
     };
     let mut rows: Vec<(&str, &'static [&'static str])> = Vec::new();
     for seed in GENTLE_SHELL_MODELS {

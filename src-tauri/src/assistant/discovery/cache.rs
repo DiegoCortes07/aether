@@ -126,7 +126,7 @@ impl Catalogs {
         let list = saved.models.map(|models| {
             let models = models.into_iter().filter(|f| safe_id(&f.id)).map(|f| {
                 let efforts = f.efforts.map(|e| safe_efforts(e.iter().map(String::as_str)));
-                let default_effort = f.default_effort.filter(|d| efforts.iter().flatten().any(|e| e == d));
+                let default_effort = efforts.as_deref().and_then(|e| matching_default(f.default_effort.as_deref(), e));
                 Found { efforts, default_effort, ..found(&f.id, f.display.as_deref()) }
             }).collect();
             Arc::from(unique(models))
