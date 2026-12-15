@@ -615,6 +615,31 @@ fn persistent_chat_public_say_keeps_a_long_native_reply_tail_on_an_ordinary_foll
 }
 
 #[test]
+fn cache_prefix_keeps_fixed_tool_schemas_ahead_of_turn_only_tools() {
+    let r = rig(true);
+    let listed = Arc::new(Mutex::new(Vec::new()));
+    let sink = listed.clone();
+    let fake = Fake::new(move |mcp, _, _| {
+        let response = mcp.list();
+        sink.lock().unwrap().push(response.last().unwrap()["result"]["tools"].as_array().unwrap().clone());
+        answer("listo")
+    });
+    let extra = "{\"tool\":\"zz_extra_tool\",\"args\":{\"a\":\"b\"}}   (only this turn)\n";
+    for catalog in ["", extra] {
+        r.aether.native_turn(&input("hola", catalog), &fake).unwrap();
+    }
+    let lists = listed.lock().unwrap();
+    let [base, extended] = lists.as_slice() else { panic!("expected both catalogs") };
+    let shared = base.iter().zip(extended).take_while(|(a, b)| a == b).count();
+    let bytes = |tools: &[Value]| serde_json::to_vec(tools).unwrap().len();
+    eprintln!("shared schemas: {shared}/{} ({} of {} bytes)", base.len(), bytes(&base[..shared]), bytes(base));
+    assert!(base.iter().any(|tool| tool["name"] == "offer_options"));
+    assert_eq!(extended.len(), base.len() + 1);
+    assert!(extended.starts_with(base), "only the conditional suffix should change");
+    assert_eq!(extended.last().unwrap()["name"], "zz_extra_tool");
+}
+
+#[test]
 fn plan_mode_lists_only_read_only_tools_and_the_two_effect_free_ones_and_normal_mode_lists_more() {
     let r = rig(true);
     let extra = "{\"tool\":\"zz_extra_tool\",\"args\":{\"a\":\"b\"}}   (a tool of this turn's own sections)\n";
