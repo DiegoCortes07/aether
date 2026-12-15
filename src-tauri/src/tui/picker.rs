@@ -11,13 +11,12 @@
 //! programs. The typed path: every character is text (AltGr too), Backspace deletes, a paste is one line of it, Enter
 //! runs `/new` with it (an empty one runs nothing) and Esc goes back to the folders. Ctrl+C closes the picker from any
 //! step, as it clears the radar filter. A held key repeats only the arrows and the typing; a release counts for nothing.
-use super::commands::clip;
+use super::select::{self, Columns, Item};
 use super::theme;
-use super::tree::CURSOR;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
-use ratatui::text::{Line, Span};
+use ratatui::style::Style;
+use ratatui::text::Line;
 use ratatui::widgets::{Clear, Paragraph};
 use ratatui::Frame;
 
@@ -35,10 +34,10 @@ pub(crate) const TYPE_FOLDER: &str = "escribir otra carpeta…";
 pub(crate) const ASKS: &str = "AETHER te pedirá «sí» antes de iniciarla.";
 const TITLE: &str = "Nueva terminal";
 const PATH_PROMPT: &str = "carpeta ❯ ";
-const KEYS_PROGRAMS: &str = " ↑↓ elige · Enter sigue · Esc cierra ";
-const KEYS_FOLDERS: &str = " ↑↓ elige · Enter inicia · Esc vuelve ";
-const KEYS_PATH: &str = " Enter inicia · Esc vuelve ";
-/// The widest the window gets.
+const KEYS_PROGRAMS: &str = "↑↓ elige · Enter sigue · Esc cierra";
+const KEYS_FOLDERS: &str = "↑↓ elige · Enter inicia · Esc vuelve";
+const KEYS_PATH: &str = "Enter inicia · Esc vuelve";
+/// The least the window asks for; its rows can widen it up to `MAX_WIDTH`.
 const WIDTH: u16 = 78;
 
 /// A program the host can start: its id (what `/new` takes) and its name.
@@ -72,7 +71,7 @@ pub(crate) struct Rename {
 }
 
 const RENAME_PROMPT: &str = "nombre ❯ ";
-const KEYS_RENAME: &str = " Enter guarda · Esc cancela ";
+const KEYS_RENAME: &str = "Enter guarda · Esc cancela";
 /// What the name prompt says under its line.
 pub(crate) const RENAME_NOTE: &str = "Solo en este equipo (tui-settings.json); vacío, le quita el nombre.";
 
@@ -270,15 +269,16 @@ impl Launcher {
         }
     }
 
-    /// The rows of the step on screen, `(label, rest, chosen)`.
-    fn rows(&self) -> Vec<(String, String, bool)> {
+    /// The rows of the step on screen and the chosen one: a program with its brand and the word `/new` takes, a folder and
+    /// why it is offered, and the row that types one.
+    fn rows(&self) -> (Vec<Item>, usize) {
         match self.step {
-            Step::Program => self.programs.iter().enumerate().map(|(i, p)| (p.id.clone(), format!("  {}", p.label), i == self.program)).collect(),
-            Step::Folder => self.folders.iter().enumerate()
-                .map(|(i, f)| (f.path.clone(), format!("  {}", f.why), i == self.folder))
-                .chain(std::iter::once((TYPE_FOLDER.to_owned(), String::new(), self.folder == self.folders.len())))
-                .collect(),
-            Step::Path => Vec::new(),
+            Step::Program => {
+                let row = |p: &Program| Item { icon: Some(select::brand(&p.id)), ..Item::new(p.label.as_str()).cell(p.id.as_str()) };
+                (self.programs.iter().map(row).collect(), self.program)
+            }
+            Step::Folder => (self.folders.iter().map(|f| Item::path(&f.path).cell(f.why)).chain(std::iter::once(Item::new(TYPE_FOLDER))).collect(), self.folder),
+            Step::Path => (Vec::new(), 0),
         }
     }
 }
@@ -301,87 +301,58 @@ impl Manage {
     }
 }
 
-/// `text` cut to `width` characters from its start, «…» first when something was dropped: a long folder keeps its end,
-/// the part that names it, in view.
-fn clip_start(text: &str, width: usize) -> String {
-    let count = text.chars().count();
-    if count <= width {
-        return text.to_owned();
-    }
-    std::iter::once('…').filter(|_| width > 0).chain(text.chars().skip(count + 1 - width.max(1))).collect()
-}
-
-/// One row: the `❯` gutter on the chosen one, the label in lavender, the rest muted, on the selection tint when chosen,
-/// as in the provider picker and the command preview. A long label loses its start (`clip_start`), keeping room for the
-/// rest when it can.
-fn row_line(label: &str, rest: &str, chosen: bool, width: usize) -> Line<'static> {
-    let gutter = if chosen { CURSOR } else { "  " };
-    let room = width.saturating_sub(2);
-    let label = clip_start(label, room.saturating_sub(rest.chars().count()).max(room.min(24)));
-    let rest = clip(rest, width.saturating_sub(2 + label.chars().count()));
-    let used = 2 + label.chars().count() + rest.chars().count();
-    let weight = if chosen { Modifier::BOLD } else { Modifier::empty() };
-    let line = Line::from(vec![
-        Span::styled(gutter, Style::new().fg(theme::CYAN).add_modifier(Modifier::BOLD)),
-        Span::styled(label, Style::new().fg(theme::LAVENDER).add_modifier(weight)),
-        Span::styled(rest, Style::new().fg(if chosen { theme::NEUTRAL } else { theme::MUTED })),
-        Span::raw(" ".repeat(width.saturating_sub(used))),
-    ]);
-    if chosen { line.style(Style::new().bg(theme::SELECTED_BG)) } else { line }
-}
-
-/// A typed field: its prompt in cyan, the text, and a cursor bar after it.
-fn field_line(prompt: &str, text: &str, width: usize) -> Line<'static> {
-    let room = width.saturating_sub(prompt.chars().count() + 1);
-    // The end of a long text stays in view: that is where the cursor is.
-    let shown: String = text.chars().skip(text.chars().count().saturating_sub(room)).collect();
-    Line::from(vec![
-        Span::styled(prompt.to_owned(), Style::new().fg(theme::CYAN).add_modifier(Modifier::BOLD)),
-        Span::styled(shown, Style::new().fg(theme::TEXT)),
-        Span::styled("▏", Style::new().fg(theme::CYAN)),
-    ])
-}
-
 /// The first row in view when `visible` rows fit: the window follows the chosen one.
 fn window_start(chosen: usize, visible: usize) -> usize {
     (chosen + 1).saturating_sub(visible)
 }
 
-/// Draws the open window centred in `body` (the area between the telemetry bar and the input row): a floating window
-/// with the lavender halo on the lifted surface, its keys on the bottom border.
+/// Draws the open window centred in `body` (the area between the telemetry bar and the input row), as the pickers of
+/// `/model` and the other lists look: a floating window over the dimmed screen, its rows in columns, its keys on the
+/// bottom border. On a short screen the free lines go first, then the note.
 pub(crate) fn render(frame: &mut Frame, body: Rect, manage: &Manage) {
-    let width = body.width.min(WIDTH);
+    // As wide as its rows need, as the other selection windows are.
+    let wanted = if let Manage::New(launcher) = manage { Columns::of(&launcher.rows().0).width() + 2 } else { 0 };
+    let width = u16::try_from(wanted).unwrap_or(u16::MAX).clamp(WIDTH, super::provider::MAX_WIDTH).min(body.width);
     if width < 12 || body.height < 5 {
         return;
     }
     let inner = usize::from(width - 2);
-    let (title, mut lines, keys, note): (String, Vec<Line>, &str, &str) = match manage {
+    let text = select::text_width(inner);
+    let field = |prompt: &str, typed: &str| select::indented(select::field(prompt, typed, text));
+    let (title, typed, (items, chosen), keys, note) = match manage {
         Manage::New(launcher) => {
-            let (lines, keys) = match launcher.step {
-                Step::Path => (vec![field_line(PATH_PROMPT, &launcher.typed, inner)], KEYS_PATH),
-                step => {
-                    let rows = launcher.rows();
-                    let room = usize::from(body.height.saturating_sub(4)).max(1);
-                    let chosen = rows.iter().position(|(_, _, chosen)| *chosen).unwrap_or(0);
-                    let start = window_start(chosen, room);
-                    let lines = rows.iter().skip(start).take(room).map(|(label, rest, chosen)| row_line(label, rest, *chosen, inner)).collect();
-                    (lines, if step == Step::Program { KEYS_PROGRAMS } else { KEYS_FOLDERS })
-                }
+            let typed = (launcher.step == Step::Path).then(|| field(PATH_PROMPT, &launcher.typed));
+            let keys = match launcher.step {
+                Step::Program => KEYS_PROGRAMS,
+                Step::Folder => KEYS_FOLDERS,
+                Step::Path => KEYS_PATH,
             };
-            (launcher.title(), lines, keys, ASKS)
+            (launcher.title(), typed, launcher.rows(), keys, ASKS)
         }
-        Manage::Rename(rename) => {
-            let title = format!("Nombre de t-{} ({})", rename.id, rename.what);
-            (title, vec![field_line(RENAME_PROMPT, &rename.text, inner)], KEYS_RENAME, RENAME_NOTE)
-        }
+        Manage::Rename(rename) => (format!("Nombre de t-{} ({})", rename.id, rename.what), Some(field(RENAME_PROMPT, &rename.text)), (Vec::new(), 0), KEYS_RENAME, RENAME_NOTE),
     };
-    if usize::from(body.height) >= lines.len() + 4 {
-        lines.push(Line::raw(""));
-        lines.push(Line::styled(clip(note, inner), Style::new().fg(theme::MUTED)));
+    let rows = items.len() + usize::from(typed.is_some());
+    let height = usize::from(body.height) - 2;
+    // Free lines at the borders and between the rows and the note; then the note.
+    let (pad, noted) = if height >= rows + 4 { (1, true) } else { (0, height >= rows + 2) };
+    let room = height.saturating_sub(2 * pad + if noted { 2 } else { 0 }).min(rows).max(1);
+    let top = window_start(chosen, room);
+    let columns = Columns::of(&items).fit(inner);
+    let mut lines = vec![Line::default(); pad];
+    lines.extend(typed);
+    lines.extend(items.iter().enumerate().skip(top).take(room).map(|(i, item)| select::line(item, &columns, i == chosen, inner)));
+    if noted {
+        lines.push(Line::default());
+        lines.push(select::indented(Line::styled(select::clip(note, text), Style::new().fg(theme::MUTED))));
     }
+    lines.extend(vec![Line::default(); pad]);
     let height = u16::try_from(lines.len() + 2).unwrap_or(u16::MAX).min(body.height);
     let area = Rect::new(body.x + (body.width - width) / 2, body.y + (body.height - height) / 2, width, height);
-    let block = theme::panel(&clip(&title, inner.saturating_sub(2)), theme::Halo::Lavender).title_bottom(Span::styled(keys, Style::new().fg(theme::MUTED)));
+    let place = (room < items.len()).then_some((chosen + 1, items.len()));
+    super::provider::dim_backdrop(frame.buffer_mut(), body);
+    super::provider::cast_shadow(frame.buffer_mut(), body, area);
     frame.render_widget(Clear, area);
-    frame.render_widget(Paragraph::new(lines).block(block).style(Style::new().fg(theme::TEXT).bg(theme::SURFACE)), area);
+    frame.render_widget(Paragraph::new(lines).block(select::frame(&title, keys, place, width)).style(Style::new().fg(theme::TEXT).bg(theme::SURFACE)), area);
+    let from = area.y + 1 + u16::try_from(pad).unwrap_or_default();
+    select::thumb(frame.buffer_mut(), area, from, top, room, items.len());
 }

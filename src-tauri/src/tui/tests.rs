@@ -6450,12 +6450,13 @@ mod terminal_management {
     fn the_picker_is_drawn_over_the_radar_and_esc_closes_it_without_running_anything() {
         let (rig, panel) = Rig::new(|folder| vec![agent("a1", "build", folder, true)]);
         let frame = drive(panel, board(), vec![(Box::new(|| rig.listed() >= 2), press(KeyCode::Char('n')))]);
-        assert!(frame.contains("Nueva terminal · programa") && frame.contains("❯ codex") && frame.contains(picker::ASKS), "{frame}");
+        assert!(frame.contains("Nueva terminal · programa") && frame.lines().any(|l| l.contains("│ ❯ ") && l.contains(" Codex ")) && frame.contains(picker::ASKS), "{frame}");
         let (rig, panel) = Rig::new(|folder| vec![agent("a1", "build", folder, true)]);
         let steps: Vec<Step> = vec![(Box::new(|| rig.listed() >= 2), press(KeyCode::Char('n'))), (now(), press(KeyCode::Enter))];
         let frame = drive(panel, board(), steps);
         // A long folder keeps its end in view, and why it is offered beside it.
-        assert!(frame.contains("Nueva terminal · carpeta para codex") && frame.contains(&format!("{}proj  {}", std::path::MAIN_SEPARATOR, picker::SESSION_PROJECT)) && frame.contains("❯ …"), "{frame}");
+        let row = frame.lines().find(|l| l.contains(&format!("{}proj  ", std::path::MAIN_SEPARATOR))).unwrap_or_else(|| panic!("{frame}"));
+        assert!(frame.contains("Nueva terminal · carpeta para codex") && row.contains(picker::SESSION_PROJECT) && row.contains('❯'), "{frame}");
         let (rig, panel) = Rig::new(|folder| vec![agent("a1", "build", folder, true)]);
         let steps: Vec<Step> = vec![(Box::new(|| rig.listed() >= 2), press(KeyCode::Char('n'))), (now(), press(KeyCode::Esc)), (now(), press(KeyCode::Char('j')))];
         let frame = drive(panel, board(), steps);
