@@ -181,6 +181,26 @@ fn antigravity_and_opencode_children_join_their_parent_with_actor_and_model() {
 }
 
 #[test]
+fn opencode_running_shell_and_child_actor_surface_in_agent_tree() {
+    let mut shell = tool_start(Agent::Opencode, "opencode:p", 2_000, "shell", None, None, "call_1");
+    shell.text = Some("node scripts/verify.mjs quick\nignored second line".into());
+    let mut child = child_of(prompt(Agent::Opencode, "opencode:c", 2_500, Some("Revisa scroll")), "opencode:p");
+    child.actor = Some("general".into());
+    let evs = vec![
+        prompt(Agent::Opencode, "opencode:p", 1_000, Some("Arregla scroll")),
+        shell,
+        child,
+    ];
+    let v = tree(&evs, &no_store, NOW, &query());
+    let o = orchestrator(&v, "opencode:p");
+    assert_eq!(o["state"], "working");
+    assert_eq!(o["now"], "ejecutando shell node scripts/verify.mjs quick");
+    let kid = sub(o, "opencode:c");
+    assert_eq!(kid["label"], "general");
+    assert_eq!(kid["state"], "working");
+}
+
+#[test]
 fn codex_has_no_observable_subagents_and_says_so() {
     let evs = vec![prompt(Agent::Codex, "cx1", 1_000, Some("haz algo")), tool_start(Agent::Codex, "cx1", 2_000, "shell", Some("ls"), None, "x1")];
     let v = tree(&evs, &no_store, NOW, &query());

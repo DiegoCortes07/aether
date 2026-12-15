@@ -44,9 +44,9 @@ pub(super) struct Shown {
     pub(super) placeholder: bool,
 }
 
-/// The sources whose sub-agents run in sessions of their own: Gentle Shell and Antigravity.
+/// The sources whose sub-agents run in sessions of their own: Gentle Shell, Antigravity and OpenCode.
 fn has_child_sessions(source: Option<&str>) -> bool {
-    matches!(source, Some("gentle-shell" | "Antigravity CLI"))
+    matches!(source, Some("gentle-shell" | "Antigravity CLI" | "OpenCode CLI"))
 }
 
 /// Whether `e` is the row's own event (see the module doc).

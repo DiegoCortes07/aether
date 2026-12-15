@@ -206,9 +206,9 @@ impl Extractor {
             let mut record = self.empty();
             record.call_id = Some(id.into());
             record.confidence = Confidence::Structured;
-            if tool == "bash" { record.command = string(&state["input"]["command"]); }
+            if matches!(tool, "bash" | "shell") { record.command = string(&state["input"]["command"]); }
             if status == "completed" && matches!(tool, "edit" | "write") {
-                record.files_modified.extend(string(&state["input"]["filePath"]));
+                record.files_modified.extend(string(&state["input"]["filePath"]).or_else(|| string(&state["input"]["path"])));
             }
             let output = state.get("output").or_else(|| state.get("content")).unwrap_or(&Value::Null);
             diagnostics(&output_text(output), &mut record);

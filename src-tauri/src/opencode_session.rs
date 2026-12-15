@@ -1,7 +1,7 @@
 //! Conversion of verified OpenCode v2 context records to the shared event model.
 use crate::model::{Agent, AgentEvent, Kind, Status, Tokens};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub const MAX_MESSAGES: usize = 8192;
 pub fn valid_id(s: &str) -> bool {
@@ -10,6 +10,8 @@ pub fn valid_id(s: &str) -> bool {
 #[derive(Default)]
 pub struct Session {
     seen: HashMap<String, bool>,
+    /// Assistant message IDs whose `Kind::Message` text was already emitted (e.g. on `time.streamed` before `time.completed`).
+    emitted_message: HashSet<String>,
     tools: HashMap<String, bool>,
     /// Radar's own assistant run (its prompt starts with the inference marker): never shown.
     own_inference: bool,
@@ -24,15 +26,15 @@ impl Session {
         if !valid_id(id) || self.own_inference { return out; }
         for v in records.iter().take(MAX_MESSAGES) {
             let Some(message) = v["id"].as_str().filter(|s| valid_id(s)) else { continue; };
-            let kind = v["type"].as_str().unwrap_or("");
+            let kind = v["type"].as_str().or_else(|| v["role"].as_str()).unwrap_or("");
             if !matches!(kind, "user" | "assistant" | "idle") { continue; }
-            if kind == "user" && v["text"].as_str().is_some_and(crate::assistant::starts_with_inference_marker) {
+            if kind == "user" && is_own_inference_user(v) {
                 self.own_inference = true;
                 return Vec::new();
             }
             if kind == "assistant" {
                 for part in v["content"].as_array().into_iter().flatten().filter(|p| p["type"] == "tool").take(MAX_MESSAGES) {
-                    let Some(tool_id) = part["id"].as_str().filter(|s| valid_id(s)) else { continue; };
+                    let Some(tool_id) = part["id"].as_str().or_else(|| part["callID"].as_str()).filter(|s| valid_id(s)) else { continue; };
                     let key = format!("{message}:{tool_id}");
                     let terminal = match part["state"]["status"].as_str() {
                         Some("completed") => Some(Status::Ok), Some("error") => Some(Status::Error), _ => None,
@@ -45,14 +47,14 @@ impl Session {
                         let mut e = AgentEvent::new(Agent::Opencode, format!("opencode:{id}"), v["time"]["created"].as_u64().unwrap_or(now), kind);
                         e.id = format!("opencode:{id}:{key}:{suffix}");
                         e.call_id = Some(tool_id.to_owned()); e.status = Some(status);
-                        e.tool = part["name"].as_str().map(|s| truncate(s, 160));
+                        e.tool = part["name"].as_str().or_else(|| part["tool"].as_str()).map(|s| truncate(s, 160));
                         e.source = Some("OpenCode CLI".into()); e
                     };
                     if prior.is_none() {
                         let mut e = make(Kind::ToolStart, Status::Pending, "start");
                         if capture {
                             let input = &part["state"]["input"];
-                            let text = ["path", "command", "content", "oldString", "newString"].iter()
+                            let text = ["command", "path", "filePath", "description", "pattern", "content", "oldString", "newString"].iter()
                                 .filter_map(|k| input[*k].as_str()).collect::<Vec<_>>().join("\n");
                             if !text.is_empty() { e.text = Some(truncate(&text, 4000)); }
                         }
@@ -61,20 +63,36 @@ impl Session {
                     if let Some(status) = terminal {
                         let mut e = make(Kind::ToolEnd, status, "end");
                         if capture {
-                            let text: String = part["state"]["content"].as_array().into_iter().flatten()
+                            let mut text: String = part["state"]["content"].as_array().into_iter().flatten()
                                 .filter(|p| p["type"] == "text").filter_map(|p| p["text"].as_str())
                                 .flat_map(str::chars).take(4001).collect();
+                            if text.is_empty() {
+                                if let Some(output) = part["state"]["output"].as_str() {
+                                    text = output.chars().take(4001).collect();
+                                } else if status == Status::Error {
+                                    if let Some(err) = part["state"]["error"].as_str() {
+                                        text = err.chars().take(4001).collect();
+                                    }
+                                }
+                            }
                             if !text.is_empty() { e.text = Some(truncate(&text, 4000)); }
                         }
                         out.push(e);
                     }
                 }
             }
-            let complete = kind != "assistant" || v["time"]["completed"].as_u64().is_some();
+            let completed = kind != "assistant" || v["time"]["completed"].as_u64().is_some();
+            let streamed = kind == "assistant" && v["time"]["streamed"].as_u64().is_some();
             if self.seen.get(message) == Some(&true) { continue; }
             if !self.seen.contains_key(message) && self.seen.len() >= MAX_MESSAGES { continue; }
-            self.seen.insert(message.to_owned(), complete);
-            if baseline || !complete { continue; }
+            self.seen.insert(message.to_owned(), completed);
+            if baseline {
+                if kind == "assistant" && (completed || streamed) && self.emitted_message.len() < MAX_MESSAGES {
+                    self.emitted_message.insert(message.to_owned());
+                }
+                continue;
+            }
+            if !completed && !streamed { continue; }
             let ts = v["time"]["created"].as_u64().unwrap_or(now);
             let event = |kind, suffix| {
                 let mut e = AgentEvent::new(Agent::Opencode, format!("opencode:{id}"), ts, kind);
@@ -83,32 +101,53 @@ impl Session {
             };
             if kind == "user" {
                 let mut e = event(Kind::Prompt, "prompt");
-                if capture { e.text = v["text"].as_str().map(|s| truncate(s, 4000)); }
+                if capture { e.text = user_text(v).map(|s| truncate(&s, 4000)); }
                 out.push(e);
-            } else if kind == "idle" { out.push(event(Kind::TurnEnd, "idle")); }
-            else {
-                let mut call = event(Kind::ModelCall, "call");
-                call.model = v["model"]["id"].as_str().map(|m| {
+            } else if kind == "idle" {
+                let mut e = event(Kind::TurnEnd, "idle");
+                match v["outcome"].as_str() {
+                    Some("aborted" | "cancelled" | "interrupted") => {
+                        e.detail = Some(crate::model::TURN_ABORTED.into());
+                    }
+                    Some("failed" | "error") => {
+                        e.status = Some(Status::Error);
+                    }
+                    _ => {}
+                }
+                out.push(e);
+            } else {
+                let model = v["model"]["id"].as_str().map(|m| {
                     let p = v["model"]["providerID"].as_str().unwrap_or("unknown");
                     truncate(&format!("{p}/{m}"), 160)
                 });
                 // The variant is OpenCode preset name (e.g. "high"); report it as such, not as proven effort.
-                call.effort = v["model"]["variant"].as_str().filter(|s| !s.is_empty()).map(|s| truncate(&format!("variant {s}"), 60));
-                let tokens = Tokens { input: v["tokens"]["input"].as_u64(), output: v["tokens"]["output"].as_u64(), cached: v["tokens"]["cache"]["read"].as_u64() };
-                if tokens != Tokens::default() { call.tokens = Some(tokens); }
-                let mut message = event(Kind::Message, "response"); message.model = call.model.clone(); message.effort = call.effort.clone();
+                let effort = v["model"]["variant"].as_str().filter(|s| !s.is_empty()).map(|s| truncate(&format!("variant {s}"), 60));
+                if completed {
+                    let mut call = event(Kind::ModelCall, "call");
+                    call.model = model.clone();
+                    call.effort = effort.clone();
+                    let tokens = Tokens { input: v["tokens"]["input"].as_u64(), output: v["tokens"]["output"].as_u64(), cached: v["tokens"]["cache"]["read"].as_u64() };
+                    if tokens != Tokens::default() { call.tokens = Some(tokens); }
+                    out.push(call);
+                }
                 // Read only verified text parts; never serialize reasoning/state/system/tool content.
-                let text: String = v["content"].as_array().into_iter().flatten()
-                    .filter(|p| p["type"] == "text").filter_map(|p| p["text"].as_str())
-                    .flat_map(str::chars).take(4001).collect();
-                // A completed step without text (usually a tool-only step) has nothing to show;
-                // a placeholder per step would fill Thread with "text written" noise.
-                out.push(call);
-                if !text.is_empty() {
-                    message.asks = crate::model::asks_user(&text);
-                    if capture { message.text = Some(truncate(&text, 4000)); }
-                    else { message.detail = Some(format!("{} characters", text.chars().count())); }
-                    out.push(message);
+                // Once `time.streamed` or `time.completed` is present, text parts are final even while tools keep running.
+                if !self.emitted_message.contains(message) {
+                    let text: String = v["content"].as_array().into_iter().flatten()
+                        .filter(|p| p["type"] == "text").filter_map(|p| p["text"].as_str())
+                        .flat_map(str::chars).take(4001).collect();
+                    // A step without text (usually a tool-only step) has nothing to show;
+                    // a placeholder per step would fill Thread with "text written" noise.
+                    if !text.is_empty() && self.emitted_message.len() < MAX_MESSAGES {
+                        self.emitted_message.insert(message.to_owned());
+                        let mut msg = event(Kind::Message, "response");
+                        msg.model = model;
+                        msg.effort = effort;
+                        msg.asks = crate::model::asks_user(&text);
+                        if capture { msg.text = Some(truncate(&text, 4000)); }
+                        else { msg.detail = Some(format!("{} characters", text.chars().count())); }
+                        out.push(msg);
+                    }
                 }
             }
         }
@@ -119,6 +158,27 @@ impl Session {
 fn truncate(s: &str, max: usize) -> String {
     if s.chars().count() <= max { s.to_owned() }
     else { format!("{}…", s.chars().take(max - 1).collect::<String>()) }
+}
+
+fn user_text(v: &Value) -> Option<String> {
+    if let Some(s) = v["text"].as_str() {
+        return Some(s.to_owned());
+    }
+    let parts: String = v["content"].as_array().into_iter().flatten()
+        .filter(|p| p["type"].as_str().is_none_or(|t| t == "text" || t == "input_text"))
+        .filter_map(|p| p["text"].as_str())
+        .flat_map(str::chars).take(4001).collect();
+    (!parts.is_empty()).then_some(parts)
+}
+
+fn is_own_inference_user(v: &Value) -> bool {
+    if v["text"].as_str().is_some_and(crate::assistant::starts_with_inference_marker) {
+        return true;
+    }
+    v["content"].as_array().into_iter().flatten().any(|p| {
+        p["type"].as_str().is_none_or(|t| t == "text" || t == "input_text")
+            && p["text"].as_str().is_some_and(crate::assistant::starts_with_inference_marker)
+    })
 }
 
 #[cfg(test)]
@@ -226,6 +286,48 @@ mod tests {
         assert_eq!(e[0].kind, Kind::ModelCall);
         assert_eq!(e[1].text.as_ref().unwrap().chars().count(), 4000);
         assert!(s.apply("s", &r, false, true, 7).is_empty());
+    }
+    #[test]
+    fn streamed_message_emits_before_completed_without_duplicating_on_completion() {
+        let mut s = Session::default();
+        let mut msg = json!({
+            "id": "m1", "type": "assistant",
+            "time": {"created": 10, "firstToken": 11, "streamed": 12},
+            "model": {"id": "deepseek-v4.1-flash", "providerID": "opencode-go", "variant": "max"},
+            "content": [
+                {"type": "reasoning", "text": "PRIVATE_THOUGHT"},
+                {"type": "text", "text": "Corriendo pruebas ahora."},
+                {"type": "tool", "id": "call_1", "name": "shell", "state": {"status": "running", "input": {"command": "node scripts/verify.mjs quick"}}}
+            ]
+        });
+        let mid = s.apply("ses_1", &[msg.clone()], false, true, 15);
+        assert_eq!(mid.iter().map(|e| e.kind).collect::<Vec<_>>(), vec![Kind::ToolStart, Kind::Message]);
+        assert_eq!(mid[0].tool.as_deref(), Some("shell"));
+        assert_eq!(mid[0].text.as_deref(), Some("node scripts/verify.mjs quick"));
+        assert_eq!(mid[1].text.as_deref(), Some("Corriendo pruebas ahora."));
+        assert!(!serde_json::to_string(&mid).unwrap().contains("PRIVATE_THOUGHT"));
+        // Tool finishes and message completes: emits ToolEnd and ModelCall, never a duplicate Message.
+        msg["time"]["completed"] = json!(20);
+        msg["tokens"] = json!({"input": 100, "output": 20, "cache": {"read": 50}});
+        msg["content"][2]["state"]["status"] = json!("completed");
+        msg["content"][2]["state"]["content"] = json!([{"type": "text", "text": "ok"}]);
+        let done = s.apply("ses_1", &[msg.clone()], false, true, 21);
+        assert_eq!(done.iter().map(|e| e.kind).collect::<Vec<_>>(), vec![Kind::ToolEnd, Kind::ModelCall]);
+        assert!(s.apply("ses_1", &[msg], false, true, 22).is_empty());
+    }
+    #[test]
+    fn idle_outcome_maps_aborted_and_failed() {
+        let mut s = Session::default();
+        let evs = s.apply("ses_1", &[
+            json!({"id": "i1", "type": "idle", "time": {"created": 1}, "outcome": "aborted"}),
+            json!({"id": "i2", "type": "idle", "time": {"created": 2}, "outcome": "failed"}),
+            json!({"id": "i3", "type": "idle", "time": {"created": 3}, "outcome": "succeeded"}),
+        ], false, true, 5);
+        assert_eq!(evs.len(), 3);
+        assert_eq!(evs[0].detail.as_deref(), Some(crate::model::TURN_ABORTED));
+        assert_eq!(evs[1].status, Some(Status::Error));
+        assert_eq!(evs[2].status, Some(Status::Ok));
+        assert!(evs[2].detail.is_none());
     }
 }
 

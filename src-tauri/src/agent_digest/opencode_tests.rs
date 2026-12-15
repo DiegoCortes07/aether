@@ -37,3 +37,14 @@ fn errors_are_explicit_and_incomplete_tools_emit_nothing() {
     assert!(e.push(&json!({"content":[{"type":"text","text":"exit code 1"}]})).is_empty());
     assert!(e.push(&json!({"session_id":"foreign","content":[tool("x","bash","completed")]})).is_empty());
 }
+#[test]
+fn opencode_v25_shell_and_path_inputs_are_extracted() {
+    let mut e = Extractor::new(Source::OpenCode, "session");
+    let records = e.push(&json!({"id":"m","content":[
+        {"id":"call_1","type":"tool","name":"shell","state":{"status":"completed","input":{"command":"node scripts/verify.mjs quick"},"content":[{"type":"text","text":"ok"}]}},
+        {"id":"call_2","type":"tool","name":"edit","state":{"status":"completed","input":{"path":"src/main.rs"},"content":[{"type":"text","text":"ok"}]}}
+    ]}));
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0].command.as_deref(), Some("node scripts/verify.mjs quick"));
+    assert_eq!(records[1].files_modified, vec!["src/main.rs"]);
+}

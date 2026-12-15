@@ -48,6 +48,13 @@ fn a_root_row_ignores_the_sub_agents_of_its_session_and_a_sub_agent_session_keep
     let events = vec![parent, child];
     assert_eq!(found(&events, "child"), Some((3_000, Some("subagent".into()), Some("child says".into()))));
     assert_eq!(found(&events, "s"), Some((1_000, None, Some("parent says".into()))), "the parent does not pick up the child's message");
+    // OpenCode: sub-agents are also child sessions and may carry an actor label (e.g. "general").
+    let mut oc_child = AgentEvent::new(Agent::Opencode, "opencode:child", 4_000, Kind::Message);
+    oc_child.source = Some("OpenCode CLI".into());
+    oc_child.parent_session_id = Some("opencode:root".into());
+    oc_child.actor = Some("general".into());
+    oc_child.text = Some("opencode child says".into());
+    assert_eq!(found(&[oc_child], "opencode:child"), Some((4_000, Some("general".into()), Some("opencode child says".into()))));
 }
 
 #[test]
