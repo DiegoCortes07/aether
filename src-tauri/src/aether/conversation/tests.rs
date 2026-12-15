@@ -194,6 +194,25 @@ fn accepted_image_bytes_follow_the_named_user_row_across_restart_and_undo() {
 }
 
 #[test]
+fn automatic_compaction_reaches_the_model_on_a_long_existing_chat_and_survives_a_restart() {
+    let r = rig(&[r#"{"say":"answer one"}"#, r#"{"say":"answer two"}"#]);
+    r.memory.conversation_add_turn("tui", "user", "Siempre conserva el color terracota al reiniciar.", 1).unwrap();
+    r.memory.conversation_add_turn("tui", "aether", "Anotado.", 2).unwrap();
+    for n in 0..40 {
+        r.memory.conversation_add_turn("tui", "user", &format!("paso {n}"), 3 + 2 * n).unwrap();
+        r.memory.conversation_add_turn("tui", "aether", &format!("resultado {n}"), 4 + 2 * n).unwrap();
+    }
+    let before = r.all_rows();
+    r.aether.say("Siguiente paso").unwrap();
+    r.restart().say("Continuemos sin repetir").unwrap();
+    assert_eq!(&r.all_rows()[..before.len()], before.as_slice());
+    for prompt in r.prompts() {
+        assert!(prompt.contains("terracota") && prompt.contains("resultado 39"), "lost earlier or current context");
+        assert!(!prompt.contains("paso 2\n"), "the old transcript was not compacted");
+    }
+}
+
+#[test]
 fn persistent_chat_compacts_redacted_text_and_keeps_the_new_session_portable() {
     let r = rig(&[r#"{"say":"first answer"}"#, r#"{"say":"summary sk_live_012345678901234567890123"}"#, r#"{"say":"after compact"}"#]);
     let chat = r.aether.current_conversation().unwrap();

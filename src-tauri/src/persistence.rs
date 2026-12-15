@@ -169,6 +169,16 @@ CREATE TABLE IF NOT EXISTS aether_session_records (
 CREATE TRIGGER IF NOT EXISTS aether_session_records_forget AFTER DELETE ON aether_chat_events BEGIN
   DELETE FROM aether_session_records WHERE user_turn = OLD.user_turn;
 END;
+CREATE TABLE IF NOT EXISTS aether_compaction_state (
+  conversation TEXT NOT NULL,
+  scope INTEGER NOT NULL,
+  through_turn INTEGER NOT NULL,
+  summary TEXT NOT NULL,
+  PRIMARY KEY(conversation, scope)
+);
+CREATE TRIGGER IF NOT EXISTS aether_compaction_forget AFTER DELETE ON aether_conversation_turns BEGIN
+  DELETE FROM aether_compaction_state WHERE conversation = OLD.conversation;
+END;
 CREATE TABLE IF NOT EXISTS aether_turn_tools (
   turn_id INTEGER NOT NULL,
   ts INTEGER NOT NULL,

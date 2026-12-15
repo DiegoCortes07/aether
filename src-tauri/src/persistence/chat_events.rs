@@ -4,6 +4,9 @@
 use super::Memory;
 use rusqlite::params;
 
+#[path = "chat_events/compaction.rs"]
+mod compaction;
+
 #[derive(serde::Serialize, serde::Deserialize, Clone)]
 pub(crate) struct ReadReceipt {
     pub tool: String,

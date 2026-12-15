@@ -3064,7 +3064,12 @@ impl Aether {
             CodeTarget::Resolved { target, .. } => Some(target.as_path()),
             CodeTarget::Ambiguous { .. } | CodeTarget::Unresolved => None,
         };
-        let projected = self.thread.portable.project(self.assistant.memory().as_deref(), destination, history);
+        let selected_engine = engine.effective_engine();
+        let selected_model = engine.provider_for(selected_engine).map(|p| p.model()).unwrap_or_default();
+        let session_budget = context::Budget::for_model(engine.input_limit(None), selected_engine, &selected_model, 0);
+        let current_turn = *self.current_turn_id.lock().unwrap();
+        let projected = self.thread.portable.project(self.assistant.memory().as_deref(), destination, history,
+            session_budget, current_turn, user.len() + stable_prompt_prefix().len());
         let history = projected.as_ref();
         // A standalone local investigation has a bounded, tool-free answer in either chat transport.
         // Use the current user's input only; a continuation or injected option cannot authorize a new read.

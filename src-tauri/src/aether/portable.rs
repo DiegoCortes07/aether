@@ -178,7 +178,8 @@ impl State {
     }
 
     pub fn project<'a>(&self, db: Option<&Memory>, destination: Option<&std::path::Path>,
-        history: &'a [(String, String)]) -> std::borrow::Cow<'a, [(String, String)]> {
+        history: &'a [(String, String)], budget: super::context::Budget, current: Option<i64>,
+        current_bytes: usize) -> std::borrow::Cow<'a, [(String, String)]> {
         use std::borrow::Cow;
         let (id, target) = {
             let mut journal = self.0.lock().unwrap();
@@ -194,8 +195,15 @@ impl State {
         };
         let chat = id.as_ref();
         let saved = chat.zip(db).and_then(|(chat, db)| db.exchanges(chat, target).ok());
+        let compacted = if self.persistent_chat() {
+            chat.zip(db).zip(current).and_then(|((chat, db), id)| {
+                let measured = saved.as_ref().and_then(|rows| rows.first()).and_then(|e| e.event.input_tokens);
+                budget.compact_session(db, chat, target, id, current_bytes, history, measured)
+            })
+        } else { None };
+        let history = compacted.map_or(Cow::Borrowed(history), Cow::Owned);
         let mut journal = self.0.lock().unwrap();
-        let Some(frame) = &journal.pending else { return Cow::Borrowed(history) };
+        let Some(frame) = &journal.pending else { return history };
         let brain = &frame.event.requested;
         let volatile = frame.volatile;
         let mut handoff = String::new();
@@ -226,14 +234,14 @@ impl State {
             }
             handoff.push_str(&journal.index.inline);
         }
-        if handoff.is_empty() { return Cow::Borrowed(history); }
+        if handoff.is_empty() { return history; }
         // Keep a pair whole; never append part of a call/result at the memory limit.
-        let mut projected = history.to_vec();
+        let mut projected = history.into_owned();
         if let Some((_, memory)) = projected.iter_mut().find(|(role, _)| role == "memory") {
             if memory.chars().count() + handoff.chars().count() <= 9_600 { memory.push_str(&handoff); }
             else { journal.index.inline.clear(); }
         } else {
-            let index = usize::from(history.first().is_some_and(|(role, _)| role == "recall"));
+            let index = usize::from(projected.first().is_some_and(|(role, _)| role == "recall"));
             projected.insert(index, ("memory".into(), handoff));
         }
         Cow::Owned(projected)

@@ -4,6 +4,8 @@ use crate::model::{Agent, AgentEvent, Kind};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 
+mod compaction;
+
 pub(super) const TOOL_RESULT_BYTES: usize = 12_000;
 
 /// Byte policy, not an advertised model window or a token conversion. The

@@ -1,4 +1,56 @@
 use crate::aether::build_prompt;
+use crate::aether::context::Budget;
+
+#[test]
+fn automatic_compaction_keeps_early_instructions_and_a_recent_whole_suffix() {
+    let db = crate::persistence::Memory::open_in_memory().unwrap();
+    let mut history: Vec<(String, String)> = vec![("user".into(), "Important instruction: preserve the public API.".into()),
+        ("aether".into(), "Understood; I will preserve it.".into())];
+    for n in 0..18 { history.extend([("user".into(), format!("question-{n} {}", "q".repeat(40))), ("aether".into(), format!("answer-{n} {}", "a".repeat(40)))]); }
+    for (i, (role, text)) in history.iter().enumerate() { db.conversation_add_turn("chat-a", role, text, i as u64).unwrap(); }
+    db.conversation_add_turn("chat-a", "user", "incoming", 100).unwrap();
+    let current_turn = db.conversation_turns("chat-a", 1)[0].id;
+    let budget = Budget::for_model(800, "local", "small", 0);
+    let compacted = budget.compact_session(&db, "chat-a", 7, current_turn, 10, &history, None).expect("over budget history compacts");
+    assert!(compacted[0].0 == "memory");
+    assert!(compacted[0].1.contains("Important instruction"));
+    assert_eq!(compacted.last().unwrap(), history.last().unwrap());
+    assert!(compacted.iter().map(|(_, text)| text.len()).sum::<usize>() <= 800);
+    let reopened = db.compaction_prefix("chat-a", 7, current_turn, compacted.len() - 1).unwrap().previous;
+    assert!(reopened.contains("Important instruction"), "rolling context survives reopening: {reopened}");
+    history.insert(0, ("memory".into(), "Pinned facts (user-saved):\nkeep-azul".into()));
+    let high_bit = budget.compact_session(&db, "chat-a", u64::MAX, current_turn, 10, &history, None)
+        .expect("scope is a full-width hash, not a positive database ID");
+    assert!(high_bit[0].1.contains("keep-azul"));
+}
+
+#[test]
+fn automatic_compaction_is_a_noop_for_short_and_explicit_recall_history() {
+    let db = crate::persistence::Memory::open_in_memory().unwrap();
+    let budget = Budget::for_model(100_000, "local", "small", 0);
+    let short = vec![("user".into(), "hello".into())];
+    assert!(budget.compact_session(&db, "chat", 1, 1, 1, &short, None).is_none());
+    let recall = vec![("recall".into(), "exactly this".into()), ("user".into(), "hello".into())];
+    assert!(budget.compact_session(&db, "chat", 1, 2, 100_000, &recall, None).is_none());
+}
+
+#[test]
+fn automatic_compaction_keeps_memory_scoped_and_rejects_undone_anchors() {
+    let db = crate::persistence::Memory::open_in_memory().unwrap();
+    db.conversation_add_turn("chat", "user", "earlier context", 1).unwrap();
+    let through = db.conversation_turns("chat", 1)[0].id;
+    db.conversation_add_turn("chat", "user", "saved user", 2).unwrap();
+    let anchor = db.conversation_turns("chat", 1)[0].id;
+    assert!(db.store_compaction("chat", 0, anchor, through, "Earlier excerpt"));
+    assert_eq!(db.compaction_prefix("chat", 0, anchor, 0).unwrap().previous, "Earlier excerpt");
+    assert!(db.compaction_prefix("chat", 9, anchor, 0).unwrap().previous.is_empty());
+    db.conversation_undo("chat").unwrap();
+    assert!(!db.store_compaction("chat", 0, anchor, through, "Stale"));
+    assert!(db.compaction_prefix("chat", 0, anchor, 0).is_none());
+    db.conversation_add_turn("chat", "user", "replacement", 3).unwrap();
+    let current = db.conversation_turns("chat", 1)[0].id;
+    assert!(db.compaction_prefix("chat", 0, current, 0).unwrap().previous.is_empty());
+}
 
 #[path = "tests/continuity.rs"]
 mod continuity;
