@@ -459,7 +459,10 @@ impl mcp_rpc::ToolHost for TurnTools {
         let plan = self.gate.is_read_only_only() || self.aether.plan.load(Ordering::SeqCst);
         self.listed_plan.store(plan, Ordering::SeqCst);
         let mut tools = native_tools::tools_for(plan, &self.extra_catalogs);
-        tools.extend(Self::effect_free_tools());
+        // build_tools adds new names at the end. Keep presentation schemas in
+        // the common prefix, but retain any per-turn changes to base schemas.
+        let split = native_tools::base_tools(plan).len();
+        tools.splice(split..split, Self::effect_free_tools());
         if self.research.is_some() && !plan { tools.push(Self::research_intent_tool()); }
         tools
     }

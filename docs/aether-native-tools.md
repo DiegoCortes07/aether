@@ -7,7 +7,7 @@ Un turno del chat que responde Claude Code (CLI), Codex (CLI), AGY (`agy acp`), 
 - Antes (sobre JSON): el modelo escribe `{"say": ..., "calls": [...]}`, AETHER ejecuta las llamadas y vuelve a preguntar, paso a paso.
 - Ahora (nativo): `aether-tui --mcp-bridge` retransmite entre el CLI y el motor por el IPC autenticado que ya existe; el modelo llama a las herramientas él mismo y responde en prosa. Cada turno usa su propio puente y su propio token, que se liberan al terminar.
 - El primer mensaje lleva lo mismo que el sobre: historial, mundo y las lecturas que el prefetch ya hizo; sus fuentes salen en el pie «Fuentes consultadas» de la respuesta.
-- `offer_options` y `propose_tasks` son dos herramientas sin efectos (las opciones y los pasos que el usuario ve).
+- Las herramientas de presentación (`offer_options`, `propose_tasks` y `suggest_replies`) se listan después del catálogo base y antes de las herramientas exclusivas de cada turno. Así, añadir una herramienta no interrumpe el prefijo común. Si cambia un esquema existente o el modo de planificación, se usa la lista actualizada.
 - Los límites del bucle de pasos pasan a ser el número de turnos del modelo (el motor los cuenta) y un tiempo máximo de 180 s por turno.
 
 ## Guardas del turno nativo

@@ -46,19 +46,21 @@ fn catalog_of(text: &str) -> Vec<(String, Value, String)> {
 #[cfg_attr(not(windows), allow(dead_code))] // the standalone spike server (Windows only) lists them; the engine uses `tools_for`
 pub(crate) fn tools() -> Vec<Value> { tools_for(true, "") }
 
+pub(super) fn base_tools(plan: bool) -> &'static [Value] {
+    if plan {
+        static PLAN_TOOLS: OnceLock<Vec<Value>> = OnceLock::new();
+        PLAN_TOOLS.get_or_init(|| build_tools(true, ""))
+    } else {
+        static NORMAL_TOOLS: OnceLock<Vec<Value>> = OnceLock::new();
+        NORMAL_TOOLS.get_or_init(|| build_tools(false, ""))
+    }
+}
+
 /// The MCP tool list of one turn. In plan mode only `READ_ONLY_TOOLS`, so the model never sees a tool that acts; otherwise
 /// those and every other tool of the catalog. `extra` holds the turn's own prompt sections: their `{"tool":"` lines
 /// describe the tools that only exist for some users or turns (live tests, pipelines, CI, MCP servers).
 pub(crate) fn tools_for(plan: bool, extra: &str) -> Vec<Value> {
-    if extra.is_empty() {
-        return if plan {
-            static PLAN_TOOLS: OnceLock<Vec<Value>> = OnceLock::new();
-            PLAN_TOOLS.get_or_init(|| build_tools(true, "")).clone()
-        } else {
-            static NORMAL_TOOLS: OnceLock<Vec<Value>> = OnceLock::new();
-            NORMAL_TOOLS.get_or_init(|| build_tools(false, "")).clone()
-        };
-    }
+    if extra.is_empty() { return base_tools(plan).to_vec(); }
     build_tools(plan, extra)
 }
 
