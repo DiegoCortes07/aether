@@ -7752,5 +7752,61 @@ fn with_the_rail_enter_without_a_hosted_terminal_says_so() {
     assert!(frame.contains("Selecciona una terminal alojada") && frame.contains("(Enter)"), "{frame}");
 }
 
+/// With «Riel · órbita», the composer controls drawn on its bottom edge are hit-tested where they are drawn: a click on
+/// `+ Adjuntar` puts the attachment mention in the input and a click on the model opens the provider picker.
+#[test]
+fn in_the_rail_the_composer_attach_and_model_controls_respond_to_clicks() {
+    let click = |x, y| pointer_at(MouseEventKind::Down(MouseButton::Left), x, y);
+    interface::set(interface::Interface::Rail);
+    for (w, h) in [(140, 44), (120, 30), (100, 24), (160, 50), (220, 60)] {
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let panel = Panel::new(std::sync::Arc::new(Quiet), rx);
+        let mut state = State::default();
+        state.focus = Focus::Input;
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal.draw(|f| render_board_chat(f, &state, None, None, &Picker::default(), Some(&panel))).unwrap();
+        let text = screen(&terminal);
+        let spot = |needle: &str| {
+            let (y, row) = text.lines().enumerate().find(|(_, line)| line.contains(needle)).unwrap_or_else(|| panic!("{w}x{h} {needle}\n{text}"));
+            (row[..row.find(needle).unwrap()].chars().count() as u16, y as u16)
+        };
+        let run_script = |event: Event| -> String {
+            let mut queue: std::collections::VecDeque<Event> = [event, ctrl_c()].into();
+            let (_tx, rx) = std::sync::mpsc::channel();
+            let panel = Panel::new(std::sync::Arc::new(Quiet), rx);
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+            run_loop_chat(&mut terminal, one_at_a_time(|| Ok(Some(queue.pop_front().unwrap_or_else(ctrl_c)))), || None, |_| None, Some(panel), || {}, || {}).unwrap();
+            screen(&terminal)
+        };
+        let (ax, ay) = spot("+ Adjuntar");
+        let attached = run_script(click(ax, ay));
+        assert!(attached.contains('@'), "{w}x{h}: clicking + Adjuntar leaves its mention in the input\n{attached}");
+        let (mx, my) = spot("Modelo ▾");
+        let models = run_script(click(mx, my));
+        assert!(models.contains("Proveedor"), "{w}x{h}: clicking the model opens the provider picker\n{models}");
+    }
+    interface::set(interface::Interface::Classic);
+}
+
+/// With «Riel · órbita», the wheel scrolls the chat and, with a hosted terminal opened full screen, reads that pane's
+/// history too.
+#[test]
+fn in_the_rail_the_wheel_scrolls_the_chat_and_the_full_screen_terminal() {
+    interface::set(interface::Interface::Rail);
+    for (w, h) in [(140, 44), (120, 30), (100, 24), (160, 50), (220, 60)] {
+        let wheel = pointer_at(MouseEventKind::ScrollUp, w / 2, h / 2);
+        let mut queue: std::collections::VecDeque<Event> = [wheel, ctrl_c()].into();
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        run_loop_chat(&mut terminal, one_at_a_time(|| Ok(Some(queue.pop_front().unwrap_or_else(ctrl_c)))), || None, |_| None, Some(long_chat()), || {}, || {}).unwrap();
+        let frame = screen(&terminal);
+        assert!(frame.contains("↑ historial"), "{w}x{h}: the chat wheel scrolled\n{frame}");
+    }
+    let lines: String = (0..60).map(|i| format!("linea {i}\r\n")).collect();
+    let wheel = || pointer_at(MouseEventKind::ScrollUp, 10, 10);
+    let (frame, _host) = attached_run_with(lines.as_bytes(), vec![wheel(), wheel()]);
+    interface::set(interface::Interface::Classic);
+    assert!(frame.contains("linea 30"), "the rail terminal wheel shows older lines\n{frame}");
+}
+
 #[path = "choices_tests.rs"]
 mod choices_tests;

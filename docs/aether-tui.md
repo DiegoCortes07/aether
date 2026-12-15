@@ -1514,10 +1514,12 @@ alternate screen, so it can never hang a test run. Exit codes: `0` quit, `1` ter
   rolls back only what was already enabled, in reverse, and uninstalls the panic hook.
 - Drop restores in reverse (mouse capture off → show cursor → leave alternate screen → raw mode off), on normal quit, error and panic alike; every step is
   attempted even if one fails, and restoring twice is a no-op.
-- A panic hook is installed before entering: it restores the terminal first and then calls the previous
-  hook, so the panic message prints on the normal screen. On normal exit the previous hook is put back.
-  If the guard is dropped while unwinding, `set_hook` is not allowed, so the (inert, idempotent) hook
-  stays installed; the process is ending anyway.
+- A panic hook is installed before entering: a panic on the thread that entered the guard restores the
+  terminal first and then calls the previous hook, so the panic message prints on the normal screen. A
+  panic on any other thread (a turn worker, the observer, a caught document-parser panic) only reaches
+  the previous hook: it never disables raw mode or mouse capture under the live TUI. On normal exit the
+  previous hook is put back. If the guard is dropped while unwinding, `set_hook` is not allowed, so the
+  (inert, idempotent) hook stays installed; the process is ending anyway.
 - Not covered: a hard kill (`TerminateProcess`, power loss) cannot run any restore code.
 
 ### T7a correction round (independent verification)

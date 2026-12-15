@@ -1698,6 +1698,47 @@ fn the_view_stays_pinned_to_the_bottom_and_scrolled_views_get_a_new_content_hint
 }
 
 #[test]
+fn a_scrolled_view_keeps_its_rows_while_a_streaming_draft_grows() {
+    let history: Vec<AetherTurn> = (0..30).map(|i| turn("user", &format!("antiguo {i}"))).collect();
+    let (fake, tx, mut panel) = fixture(history, false);
+    let _ = drawn(100, 30, &panel);
+    assert_eq!(panel.submit("hola"), Submit::Sent);
+    tx.send(AetherEvent::SayDelta { text: "Primer bloque.".into() }).unwrap();
+    assert!(panel.poll());
+    let _ = drawn(100, 30, &panel);
+    panel.scroll_by(6);
+    let visible = |panel: &Panel| {
+        let rows = panel.rendered_rows();
+        let top = panel.transcript_top();
+        let height = panel.view.get().1;
+        rows[top..(top + height).min(rows.len())].iter().map(ToString::to_string).collect::<Vec<_>>()
+    };
+    // A delta that only appends to the existing draft leaves `Log::pushed` unchanged, so its new rows
+    // must be measured from the layout instead.
+    let top = panel.transcript_top();
+    let before = visible(&panel);
+    let rows_before = panel.rendered_rows().len();
+    tx.send(AetherEvent::SayDelta { text: format!("\n\n{}", "crece la respuesta ".repeat(30)) }).unwrap();
+    assert!(panel.poll_turn_events());
+    let _ = drawn(100, 30, &panel);
+    assert!(panel.rendered_rows().len() > rows_before, "the draft grew");
+    assert_eq!(panel.transcript_top(), top, "the scrolled view does not slide on an animation poll");
+    assert_eq!(visible(&panel), before, "the same rows stay in view");
+
+    let top = panel.transcript_top();
+    let before = visible(&panel);
+    let rows_before = panel.rendered_rows().len();
+    tx.send(AetherEvent::SayDelta { text: format!("\n\n{}", "y sigue creciendo ".repeat(30)) }).unwrap();
+    assert!(panel.poll());
+    let _ = drawn(100, 30, &panel);
+    assert!(panel.rendered_rows().len() > rows_before, "the draft grew again");
+    assert_eq!(panel.transcript_top(), top, "the scrolled view does not slide on an idle poll");
+    assert_eq!(visible(&panel), before, "the same rows stay in view");
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+}
+
+#[test]
 fn sending_a_message_returns_the_view_to_the_bottom() {
     let (fake, _tx, mut panel) = fixture((0..30).map(|i| turn("user", &format!("antiguo {i}"))).collect(), false);
     let _ = screen(100, 30, &panel);

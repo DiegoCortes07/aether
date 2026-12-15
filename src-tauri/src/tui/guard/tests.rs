@@ -198,6 +198,26 @@ fn dropping_the_guard_while_unwinding_restores_once_and_does_not_abort() {
 }
 
 #[test]
+fn a_panic_in_a_worker_thread_keeps_the_terminal_raw_and_mouse_capture_on() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let _serial = HOOK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _saved = HookSaver::new();
+    let log = Log::new();
+    let reported = Arc::new(AtomicUsize::new(0));
+    let prev = reported.clone();
+    std::panic::set_hook(Box::new(move |_| { prev.fetch_add(1, Ordering::SeqCst); }));
+
+    let guard = Guard::enter(Fake::new(&log)).unwrap();
+    assert_eq!(log.take(), ENTER);
+    let worker = std::thread::spawn(|| panic!("worker failed"));
+    assert!(worker.join().is_err());
+    assert_eq!(log.take(), Vec::<&str>::new(), "a worker panic reports itself but must not disarm the TUI");
+    assert_eq!(reported.load(Ordering::SeqCst), 1, "the previous hook still sees the worker panic");
+    drop(guard);
+    assert_eq!(log.take(), LEAVE, "the TUI's own thread still restores everything when it ends");
+}
+
+#[test]
 fn normal_exit_puts_the_previous_hook_back() {
     let _serial = HOOK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _saved = HookSaver::new();
