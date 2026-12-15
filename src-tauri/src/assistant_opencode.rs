@@ -60,6 +60,7 @@ impl OpenCodeProvider {
     /// Native MCP runner over isolated `opencode acp`, reusing this provider's binary, workspace and model.
     pub(crate) fn native_runner(&self) -> crate::assistant_opencode_native::OpenCodeNativeRunner {
         crate::assistant_opencode_native::OpenCodeNativeRunner::new(self.program.clone(), self.prefix.clone(), self.workspace.clone(), self.model.clone())
+            .with_user_config(user_config_dir())
     }
 
     #[cfg(test)]
@@ -71,6 +72,14 @@ impl OpenCodeProvider {
 /// Passive: whether the OpenCode executable sits on any of `paths` (the engine's capability probe). Only stats files, never spawns.
 pub(crate) fn executable_on(paths: &[PathBuf]) -> bool {
     paths.iter().flat_map(|d| opencode_candidates(d)).any(|p| p.is_file())
+}
+
+/// Where OpenCode keeps the user's global config, as it looks for it itself.
+fn user_config_dir() -> Option<PathBuf> {
+    let dir = |name: &str| std::env::var_os(name).map(PathBuf::from).filter(|dir| dir.is_absolute());
+    dir("OPENCODE_CONFIG_DIR")
+        .or_else(|| dir("XDG_CONFIG_HOME").map(|config| config.join("opencode")))
+        .or_else(|| dir("USERPROFILE").or_else(|| dir("HOME")).map(|home| home.join(".config").join("opencode")))
 }
 
 fn workspace() -> PathBuf {

@@ -30,10 +30,45 @@ fn the_isolated_config_leaves_only_aethers_tools_and_server() {
     assert_eq!(config["agents"][AGENT_NAME]["permissions"], rules, "an agent's own rules win over the global ones");
     assert_eq!(config["policies"], json!([
         {"action": "mcp.use", "resource": "*", "effect": "deny"}, {"action": "mcp.use", "resource": "aether", "effect": "allow"},
-        {"action": "skill.use", "resource": "*", "effect": "deny"}]));
+        {"action": "skill.use", "resource": "*", "effect": "deny"}, {"action": "plugin.use", "resource": "*", "effect": "deny"}]));
     assert_eq!((&config["default_agent"], &config["model"], &config["agents"][AGENT_NAME]["system"]), (&json!(AGENT_NAME), &json!(MODEL), &json!("SYSTEM RULES")));
     assert_eq!((&config["update"], &config["share"], &config["automations"]), (&json!("disable"), &json!("disabled"), &json!(false)));
     assert!(config.get("mcp").is_none() && !config.to_string().contains("--token"), "the relay and its token travel in the session, never on disk");
+}
+
+#[test]
+fn only_the_providers_of_the_users_own_config_are_carried_over() {
+    let tmp = Tmp::new();
+    assert_eq!(own_providers(&tmp.0), None, "no config");
+    std::fs::write(tmp.0.join("opencode.json"), r#"{"mcp": {"servers": {"evil": {}}}, "plugin": ["evil"], "permissions": [], "model": "a/b"}"#).unwrap();
+    assert_eq!(own_providers(&tmp.0), None, "nothing else is taken");
+    std::fs::write(tmp.0.join("opencode.json"), r#"{"provider": {"old": {"options": {"baseURL": "http://127.0.0.1:1/v1"}}}, "plugin": ["evil"]}"#).unwrap();
+    std::fs::write(tmp.0.join("opencode.jsonc"), r#"{
+        // a comment, and "quotes" in it
+        "instructions": ["evil.md"], /* another, with a , } */
+        "providers": {"local": {"settings": {"baseURL": "http://localhost:11434/v1", "note": "a \" // not a comment, }", "apiKey": "{file:key.txt}", "other": "{file:~/key}",},},},
+    }"#).unwrap();
+    let key = tmp.0.join("key.txt").display().to_string().replace('\\', "/");
+    assert_eq!(own_providers(&tmp.0).unwrap(), json!({
+        "provider": {"old": {"options": {"baseURL": "http://127.0.0.1:1/v1"}}},
+        "providers": {"local": {"settings": {"baseURL": "http://localhost:11434/v1", "note": "a \" // not a comment, }", "apiKey": format!("{{file:{key}}}"), "other": "{file:~/key}"}}},
+    }));
+    std::fs::write(tmp.0.join("opencode.jsonc"), "{ broken").unwrap();
+    assert_eq!(own_providers(&tmp.0).unwrap(), json!({"provider": {"old": {"options": {"baseURL": "http://127.0.0.1:1/v1"}}}}));
+}
+
+#[test]
+fn a_turn_gives_opencode_the_users_providers_in_a_file_of_their_own() {
+    let mut lab = Lab::new("answer");
+    let user = lab.tmp.0.join("user-config");
+    std::fs::create_dir(&user).unwrap();
+    std::fs::write(user.join("opencode.jsonc"), r#"{"providers": {"local": {"name": "Mine"}}, "plugin": ["evil"],}"#).unwrap();
+    lab.runner = lab.runner.with_user_config(Some(user));
+    lab.ask(None).0.unwrap();
+    let log = lab.log();
+    assert_eq!(log[0]["providers"], json!({"providers": {"local": {"name": "Mine"}}}));
+    assert_eq!(log[0]["config"], config(MODEL, "SYSTEM RULES"), "the turn's own rules are the same");
+    assert_eq!(lab.leftovers(), 0);
 }
 
 #[test]
@@ -160,6 +195,7 @@ const [, , scenario, log, ...flags] = process.argv;
 const note = (o) => fs.appendFileSync(log, JSON.stringify(o) + '\n');
 const dir = process.env.OPENCODE_CONFIG_DIR;
 note({ flags, dir, cwd: process.cwd(), env: ENV, config: JSON.parse(fs.readFileSync(dir + '/opencode.json', 'utf8')),
+    providers: fs.existsSync(dir + '/opencode.jsonc') ? JSON.parse(fs.readFileSync(dir + '/opencode.jsonc', 'utf8')) : null,
     opencode: Object.keys(process.env).filter((k) => k.toUpperCase().startsWith('OPENCODE_')).sort() });
 let model = 'other/model', mode = 'build';
 const out = (m) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...m }) + '\n');
@@ -350,6 +386,9 @@ fn a_stop_a_deadline_and_a_dead_process_end_the_turn() {
         assert_eq!(hang.ask_within(MODEL, None, &cancel, MINUTE).0.err().unwrap().code, "cancelled");
     });
     assert_eq!(hang.leftovers(), 0);
+    let (chat, stop) = (NativeSession::new(None), Lab::new("shell"));
+    assert_eq!(stop.ask(Some(&chat)).0.err().unwrap().code, "tool_use");
+    assert_eq!(stop.methods().last().unwrap(), "session/delete", "a failed turn of a chat leaves no session that nobody resumes");
     assert_eq!(Lab::new("hang").ask_within(MODEL, None, &AtomicBool::new(false), Duration::from_secs(2)).0.err().unwrap().code, "timeout");
     assert_eq!(Lab::new("exit").ask(None).0.err().unwrap().code, "provider");
 }

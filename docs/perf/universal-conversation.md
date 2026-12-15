@@ -133,7 +133,8 @@ medians. The tests, in table order:
 - `assistant_claude_native::tests::saved_chat_resumes_only_the_explicit_provider_uuid_with_fresh_restricted_config_and_images`
 - `assistant_codex_native::tests::chat_session_resumes_the_exact_thread_and_only_trusts_thread_started_uuid`
 - `assistant_agy_native::tests::run_chat_resumes_a_saved_acp_session_when_load_is_supported`
-- `assistant_opencode::tests::opencode_saved_chat_resumes_only_the_id_in_transport_metadata`
+- `aether::native_turn::tests::opencode::opencode_keeps_its_session_across_turns_and_catches_up_after_another_provider`
+  (its row was measured with the envelope test that this one replaced)
 - `aether::conversation::tests::adaptive_recall_survives_compaction_model_change_and_reopening_without_crossing_chats`
 
 ## Original-range regression

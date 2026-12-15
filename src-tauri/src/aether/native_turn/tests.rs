@@ -2775,6 +2775,7 @@ fn literal_mission_and_capacity_consultation_completes_across_providers() {
         let r = two_agent_mission_rig(&repo, &replies);
         r.on_the_claude_code_engine();
         if engine_id != "claude" {
+            r.aether.assistant.set_opencode(Envelope::new(&[]));
             r.aether.assistant.set_engine(engine_id, false, 1).unwrap();
         }
         r.aether.attach();

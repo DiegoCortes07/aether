@@ -21,6 +21,7 @@
 | Configuración global hostil (MCP, plugin, instrucciones) | No se carga con `OPENCODE_CONFIG_DIR`; en el control sin aislar, el plugin sí se ejecutó |
 | `opencode.json` y `AGENTS.md` hostiles en la carpeta de trabajo | No se cargan con `OPENCODE_CONFIG_PROJECT_DISABLE=1` |
 | El modelo inventa `shell`, `write` o `aether_nope` | No se ejecuta («No tool named…») |
+| Configuración de una organización (`.well-known/opencode`) | Sigue cargando: `plugin.use` denegado evita sus plugins y su servidor MCP no arranca, pero sus instrucciones llegan al modelo |
 | Regla `ask` | Llega como `session/request_permission`; el turno no usa ninguna y la rechaza |
 
 ## Lo que OpenCode hace y el ejecutor compensa
@@ -43,6 +44,7 @@
 
 ## Límites
 
+- `OPENCODE_CONFIG_DIR` también deja fuera los proveedores que el usuario definió: el ejecutor los copia a `opencode.jsonc` (OpenCode no lee `config.json` de esa carpeta como configuración). Un proveedor que dependa de un plugin no está disponible.
 - OpenCode añade a las instrucciones su bloque de entorno: modelo, carpeta, plataforma y fecha.
 - Las sesiones de chat quedan en la base local de OpenCode, como las de Claude Code y Codex en las suyas.
 - El motor no envía imágenes a OpenCode (`vision: false`).

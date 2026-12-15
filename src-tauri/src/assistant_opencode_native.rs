@@ -4,6 +4,8 @@
 //! - A private config folder per turn (`OPENCODE_CONFIG_DIR`) takes the place of the user's global one: their MCP servers,
 //!   plugins, skills, agents and `AGENTS.md` do not load, and nothing of theirs is written. `OPENCODE_CONFIG_PROJECT_DISABLE`
 //!   leaves the working folder's config out, and no other `OPENCODE_*` variable is inherited (they can carry config).
+//! - Only the providers the user defined in that global config are carried over, in a file of their own: the model they chose
+//!   may be one of them.
 //! - Its rules deny every tool but `aether_*` and every MCP server but `aether`, globally and on the turn's own agent.
 //! - The relay goes as the session's MCP server (`mcpServers`), so the turn's token is never written to disk. OpenCode waits
 //!   for that server before it opens the session, but opens it all the same when the server fails, and the model would then
@@ -34,7 +36,7 @@ pub(crate) const AGENT_NAME: &str = "radar-native";
 const POLL: Duration = Duration::from_millis(25);
 /// How long an open session may take to show that the host served `tools/list` (normally it already did).
 const LISTING_GRACE: Duration = Duration::from_secs(5);
-/// How long a turn that keeps no conversation waits for OpenCode to delete its session.
+/// How long a turn waits for OpenCode to delete a session nobody will continue.
 const FORGET_WITHIN: Duration = Duration::from_millis(500);
 /// The per-turn config folders, inside Radar's own folder for OpenCode.
 const CONFIG_PREFIX: &str = "aether-native-";
@@ -84,6 +86,8 @@ fn config(model: &str, system: &str) -> Value {
             {"action": "mcp.use", "resource": "*", "effect": "deny"},
             {"action": "mcp.use", "resource": SERVER_NAME, "effect": "allow"},
             {"action": "skill.use", "resource": "*", "effect": "deny"},
+            // A config an organisation serves at sign-in still loads: its plugins must not run either.
+            {"action": "plugin.use", "resource": "*", "effect": "deny"},
         ],
         "agents": {
             AGENT_NAME: {"mode": "primary", "description": "AETHER's assistant", "system": system, "permissions": rules},
@@ -91,6 +95,70 @@ fn config(model: &str, system: &str) -> Value {
             "title": {"disabled": true},
         },
     })
+}
+
+/// `text` as plain JSON: OpenCode's config may carry comments and trailing commas.
+fn plain_json(text: &str) -> String {
+    let (mut out, mut quoted) = (String::with_capacity(text.len()), false);
+    let mut chars = text.trim_start_matches('\u{feff}').chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if quoted => {
+                out.push(c);
+                out.extend(chars.next());
+                continue;
+            }
+            '"' => quoted = !quoted,
+            '/' if !quoted && chars.peek() == Some(&'/') => {
+                while chars.peek().is_some_and(|c| *c != '\n') { chars.next(); }
+                continue;
+            }
+            '/' if !quoted && chars.peek() == Some(&'*') => {
+                chars.next();
+                let mut last = ' ';
+                for c in chars.by_ref() {
+                    if last == '*' && c == '/' { break; }
+                    last = c;
+                }
+                continue;
+            }
+            '}' | ']' if !quoted => {
+                let end = out.trim_end().len();
+                if out[..end].ends_with(',') { out.truncate(end - 1); }
+            }
+            _ => {}
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Makes the relative `{file:…}` references of `value` absolute: the copy lives in another folder.
+fn anchor_files(value: &mut Value, dir: &Path) {
+    match value {
+        Value::Object(map) => map.values_mut().for_each(|v| anchor_files(v, dir)),
+        Value::Array(items) => items.iter_mut().for_each(|v| anchor_files(v, dir)),
+        Value::String(text) => if let Some(path) = text.strip_prefix("{file:").and_then(|t| t.strip_suffix('}')) {
+            if !path.starts_with('~') && !Path::new(path).is_absolute() { *text = format!("{{file:{}}}", dir.join(path).to_string_lossy().replace('\\', "/")); }
+        },
+        _ => {}
+    }
+}
+
+/// The providers the user defined in their global OpenCode config (`dir`), under the key of either config version. Nothing else
+/// of it is taken. `None`: they defined none, or the file does not parse (OpenCode then has no such provider either).
+fn own_providers(dir: &Path) -> Option<Value> {
+    let mut found = serde_json::Map::new();
+    for file in ["opencode.json", "opencode.jsonc"] {
+        let Some(Value::Object(config)) = std::fs::read_to_string(dir.join(file)).ok().and_then(|text| serde_json::from_str(&plain_json(&text)).ok()) else { continue };
+        for (key, value) in config.into_iter().filter(|(key, _)| matches!(key.as_str(), "provider" | "providers")) {
+            let Value::Object(providers) = value else { continue };
+            if let Some(known) = found.entry(key).or_insert_with(|| json!({})).as_object_mut() { known.extend(providers); }
+        }
+    }
+    let mut providers = Value::Object(found);
+    anchor_files(&mut providers, dir);
+    providers.as_object().is_some_and(|p| !p.is_empty()).then_some(providers)
 }
 
 /// The turn's MCP config as ACP's `mcpServers`: exactly the `aether` relay, anything else is refused.
@@ -105,11 +173,12 @@ fn session_servers(mcp_config: &Value) -> Result<Value, AssistantError> {
     relay().ok_or_else(|| provider("La configuración MCP del turno de OpenCode debe contener solo el servidor aether"))
 }
 
-/// A private folder with the turn's `opencode.json`, removed when dropped.
+/// A private folder with the turn's `opencode.json` (and the user's own providers, when they defined any, in
+/// `opencode.jsonc`: OpenCode reads both), removed when dropped.
 struct ConfigDir(PathBuf);
 
 impl ConfigDir {
-    fn create(workspace: &Path, config: &Value) -> std::io::Result<Self> {
+    fn create(workspace: &Path, config: &Value, providers: Option<&Value>) -> std::io::Result<Self> {
         std::fs::create_dir_all(workspace)?;
         sweep_stale(workspace, STALE_CONFIG);
         let dir = workspace.join(format!("{CONFIG_PREFIX}{}", uuid::Uuid::new_v4()));
@@ -118,6 +187,7 @@ impl ConfigDir {
         #[cfg(unix)]
         std::fs::set_permissions(&guard.0, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
         std::fs::write(guard.0.join("opencode.json"), serde_json::to_vec(config)?)?;
+        if let Some(providers) = providers { std::fs::write(guard.0.join("opencode.jsonc"), serde_json::to_vec(providers)?)?; }
         Ok(guard)
     }
 }
@@ -328,7 +398,7 @@ impl<'a> Acp<'a> {
             else { "OpenCode no aplicó la configuración aislada del turno, así que no se envió la consulta".to_owned() }))
     }
 
-    /// Deletes the session of a turn that keeps no conversation. Best effort: the turn is already over.
+    /// Deletes a session that no later turn will continue. Best effort: the turn is already over.
     fn forget(&mut self, session: &str) {
         let Ok(id) = self.send("session/delete", json!({"sessionId": session})) else { return };
         let until = Instant::now() + FORGET_WITHIN;
@@ -347,14 +417,18 @@ pub(crate) struct OpenCodeNativeRunner {
     prefix: Vec<OsString>,
     workspace: PathBuf,
     model: String,
+    /// The user's global OpenCode config folder: only their own providers are read from it.
+    user_config: Option<PathBuf>,
     /// Whether the host of this turn has served `tools/list`.
     listed: Mutex<Option<Arc<AtomicBool>>>,
 }
 
 impl OpenCodeNativeRunner {
     pub(crate) fn new(program: PathBuf, prefix: Vec<OsString>, workspace: PathBuf, model: String) -> Self {
-        Self { program, prefix, workspace, model, listed: Mutex::new(None) }
+        Self { program, prefix, workspace, model, user_config: None, listed: Mutex::new(None) }
     }
+
+    pub(crate) fn with_user_config(self, dir: Option<PathBuf>) -> Self { Self { user_config: dir, ..self } }
 
     fn command(&self, config: &Path) -> Command {
         let mut command = Command::new(&self.program);
@@ -373,12 +447,13 @@ impl OpenCodeNativeRunner {
         let model = req.model.unwrap_or(&self.model);
         if !valid_model(model) || !model.contains('/') { return Err(provider(NO_MODEL)); }
         let servers = session_servers(&req.mcp_config)?;
-        let config = ConfigDir::create(&self.workspace, &config(model, req.system))
+        let config = ConfigDir::create(&self.workspace, &config(model, req.system), self.user_config.as_deref().and_then(own_providers).as_ref())
             .map_err(|_| provider("Radar no pudo preparar su carpeta del asistente para OpenCode"))?;
         let mut acp = Acp::spawn(self.command(&config.0), cancel, Instant::now() + req.wall_clock)?;
         let mut session = None;
         let result = self.converse(&mut acp, req, model, &servers, on_text, chat, &mut session);
-        if let (None, Some(session)) = (chat, session) { acp.forget(&session); }
+        // A failed turn never saves its session, so nothing would resume it.
+        if let Some(session) = session.filter(|_| chat.is_none() || result.is_err()) { acp.forget(&session); }
         // The process ends before its config folder goes.
         drop(acp);
         drop(config);

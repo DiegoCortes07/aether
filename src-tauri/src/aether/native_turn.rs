@@ -1080,6 +1080,9 @@ impl Aether {
     fn native_engine(&self, snapshot: &crate::assistant::engine::EngineSnapshot) -> Option<NativeEngine> {
         let id = snapshot.effective_engine();
         if !self.native_covers(id) { return None; }
+        // OpenCode has no default model: without one it is not ready, and the turn takes the hop the user allowed, as any
+        // engine that is not ready does.
+        if id == "opencode" && snapshot.provider_for(id).is_none_or(|p| p.model().is_empty()) { return None; }
         let runner: Arc<dyn NativeRunner> = {
             // A test never finds a real CLI or key: it names the runner it wants (`set_native_runner_for`).
             #[cfg(test)]

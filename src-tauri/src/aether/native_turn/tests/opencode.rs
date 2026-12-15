@@ -59,8 +59,11 @@ struct OnModel(Arc<Envelope>, String);
 impl Provider for OnModel {
     fn name(&self) -> &'static str { "opencode" }
     fn model(&self) -> String { self.1.clone() }
-    fn readiness(&self) -> Result<(), String> { Ok(()) }
-    fn run(&self, prompt: &str, stop: &AtomicBool, limits: &Limits) -> Result<ProviderReply, AssistantError> { self.0.run(prompt, stop, limits) }
+    fn readiness(&self) -> Result<(), String> { if self.1.is_empty() { Err(crate::assistant_opencode::NO_MODEL.into()) } else { Ok(()) } }
+    fn run(&self, prompt: &str, stop: &AtomicBool, limits: &Limits) -> Result<ProviderReply, AssistantError> {
+        self.readiness().map_err(|why| AssistantError::new("provider", why))?;
+        self.0.run(prompt, stop, limits)
+    }
 }
 
 /// The runner with the MCP client OpenCode would be: it lists the tools, and makes the calls the fake announces.
@@ -224,6 +227,17 @@ fn opencode_without_aethers_tools_fails_clearly_without_asking_or_using_the_enve
         && error.message.contains("el puente sí conectó con AETHER") && error.message.contains("/provider"), "{}", error.message);
     assert!(!error.message.contains("--token"));
     assert_eq!((c.prompts().len(), c.envelope.asked()), (0, 0));
+}
+
+#[test]
+fn without_a_model_the_turn_still_hops_to_the_fallback_the_user_allowed() {
+    let c = chat(|_| Value::Null, true);
+    let fallback = Envelope::new(&[r#"{"say":"From the fallback."}"#]);
+    c.r.aether.assistant.set_opencode(Arc::new(OnModel(c.envelope.clone(), String::new())));
+    c.r.aether.assistant.set_deepseek(fallback.clone());
+    c.r.aether.assistant.set_engine("opencode", true, 3).unwrap();
+    assert_eq!(c.say("Keep the blue branch"), "From the fallback.");
+    assert_eq!((c.prompts().len(), c.envelope.asked(), fallback.asked()), (0, 0, 1));
 }
 
 /// The whole thing for real: the installed OpenCode starts the built relay and reads a synthetic file. Needs
