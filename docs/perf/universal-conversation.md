@@ -39,8 +39,10 @@ Static adapter evidence, not authenticated provider results:
   stages MCP per turn. `assistant_agy.rs` uses a separate tool-free worker,
   empty server list and a fresh session and model selection per prompt.
   The Gemini CLI package is not evidence of an AGY capability.
-- OpenCode: `assistant_opencode.rs` runs an isolated envelope and retains
-  bounded local history on resume. A server listener is not required.
+- OpenCode: `assistant_opencode_native.rs` negotiates ACP load with an
+  isolated config folder and one MCP server per turn. `assistant_opencode.rs`
+  is the tool-free envelope, one run per prompt and without a session. No
+  server listener is required.
 - Direct OpenAI, Anthropic, DeepSeek and compatible/local rows use their
   request adapters. Do not infer a shared transcript, native checkpoint or
   account permission from a model name. See [the routing matrix](../aether-providers.md).

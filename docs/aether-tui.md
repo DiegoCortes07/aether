@@ -21,7 +21,7 @@ a provider compaction or guarantee verbatim recall.
 | Codex (OpenAI CLI) | `exec resume` with the UUID from `thread.started`, under the same read-only sandbox |
 | Claude Code | `--resume` with the UUID from initialization or result metadata, with a fresh restricted MCP configuration |
 | Antigravity | ACP `session/load` when advertised; if unavailable or rejected before prompting, start fresh with the bounded handoff |
-| OpenCode | `--session` with the ID from the JSON event stream, still using the text-only agent |
+| OpenCode | ACP `session/load` with the ID from `session/new`, under the same restricted agent and a fresh bridge; if OpenCode no longer has it, start fresh with the bounded handoff |
 | Anthropic API, OpenAI API and DeepSeek | No CLI session; Aether restores the same saved chat and builds context for the selected API |
 | Other compatible APIs | Private messages stay in the running instance |
 
