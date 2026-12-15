@@ -1152,6 +1152,45 @@ fn a_developer_role_row_sends_the_system_prompt_as_developer() {
 }
 
 #[test]
+fn cache_prefix_ends_at_completed_anthropic_history_before_the_live_prompt() {
+    let runner = runner(Wire::Anthropic, "http://127.0.0.1:1", None);
+    let tools = [json!({"name":"echo", "description":"Echo", "input_schema":schema()})];
+    let turns = [1, 2].map(|id| HistoryTurn {
+        user_id: id, user: format!("Question {id}"), assistant: format!("Answer {id}"),
+        images: vec![], steps: vec![],
+    });
+    let request = |n: usize, current: &str| {
+        let mut messages = runner.prior_messages(&turns[..n], &HashSet::new());
+        messages.push(json!({"role":"user", "content":current}));
+        runner.body("claude-sonnet-4-6", None, "SYSTEM", &tools, &messages)
+    };
+    let first = request(1, "world at 10");
+    let next = request(2, "world at 20");
+    let a = &first["messages"];
+    let b = &next["messages"];
+    let marker = json!({"type":"ephemeral"});
+    eprintln!("completed history markers: {} -> {}", a.to_string().matches("cache_control").count(),
+        b.to_string().matches("cache_control").count());
+    assert_eq!(a[1]["content"][0]["cache_control"], marker);
+    assert_eq!(a[0], b[0]);
+    let mut previous = a[1].clone();
+    previous["content"][0].as_object_mut().unwrap().remove("cache_control");
+    assert_eq!(previous, b[1], "appending a turn preserves the previous content blocks");
+    assert_eq!(b[3]["content"][0]["text"], "Answer 2");
+    assert_eq!(b[3]["content"][0]["cache_control"], marker);
+    assert_eq!(b[4], json!({"role":"user", "content":"world at 20"}));
+    assert_eq!(b.to_string().matches("cache_control").count(), 1);
+
+    let mut messages = b.as_array().unwrap().clone();
+    messages.push(json!({"role":"assistant", "content":[{"type":"tool_use","id":"1","name":"echo","input":{}}]}));
+    messages.extend(runner.results(vec![("1".into(), "ok".into(), false)]));
+    let step = runner.body("claude-sonnet-4-6", None, "SYSTEM", &tools, &messages);
+    assert_eq!(step["messages"][3], b[3]);
+    assert_eq!(step["messages"][6]["content"][0]["cache_control"], marker);
+    assert_eq!(step.to_string().matches("cache_control").count(), 4);
+}
+
+#[test]
 fn anthropic_multiturn_cache_control_marks_only_last_tool_system_and_latest_user_turn() {
     let runner = ApiNativeRunner::new(Wire::Anthropic, Arc::new(|| Some("k".into())), "http://127.0.0.1:1", "claude-sonnet-4-6", None);
     let tools = vec![

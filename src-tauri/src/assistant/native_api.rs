@@ -128,8 +128,8 @@ impl ApiNativeRunner {
     fn body(&self, model: &str, effort: Option<&str>, system: &str, tools: &[Value], messages: &[Value]) -> Value {
         let mut body = match self.wire {
             Wire::Anthropic => {
-                // Mark the latest multi-turn tool_result block as an ephemeral cache breakpoint so steps 2..N reuse
-                // the accumulated conversation prefix (at most 3 breakpoints total: last tool, system, latest user turn).
+                // At most four breakpoints: last tool, system, completed history
+                // (prior_messages) and the latest user block in this tool loop.
                 let mut cached_messages = messages.to_vec();
                 if cached_messages.len() > 1 {
                     if let Some(last_block) = cached_messages.last_mut()
@@ -212,7 +212,7 @@ impl ApiNativeRunner {
     /// queue. No foreign ID, assistant signature or chain of thought crosses.
     fn prior_messages(&self, history: &[HistoryTurn], names: &HashSet<String>) -> Vec<Value> {
         let mut messages = Vec::new();
-        for turn in history {
+        for (index, turn) in history.iter().enumerate() {
             messages.push(json!({"role":"user", "content":self.user_content(&turn.user, &turn.images)}));
             let mut answer = String::new();
             for (n, step) in turn.steps.iter().enumerate() {
@@ -233,7 +233,19 @@ impl ApiNativeRunner {
                 messages.extend(self.results(vec![(id, step.result.clone(), step.is_error)]));
             }
             answer.push_str(&turn.assistant);
-            messages.push(json!({"role":"assistant", "content":answer}));
+            // The next user message includes a fresh world snapshot. Mark the
+            // completed exchange instead, keeping older blocks identical as
+            // history grows. Never infer this boundary from user-supplied text.
+            let content = if self.wire == Wire::Anthropic {
+                let mut block = json!({"type":"text", "text":answer});
+                if index + 1 == history.len() {
+                    block["cache_control"] = json!({"type":"ephemeral"});
+                }
+                Value::Array(vec![block])
+            } else {
+                Value::String(answer)
+            };
+            messages.push(json!({"role":"assistant", "content":content}));
         }
         messages
     }
