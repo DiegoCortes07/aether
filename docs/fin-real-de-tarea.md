@@ -1,16 +1,44 @@
-# Cuándo anuncia Aether que un agente terminó su tarea
+# Qué cuenta como tarea terminada
 
-Un agente puede cerrar un turno y seguir trabajando. El panel y las notificaciones deben reservar «terminó su tarea» para una **declaración del agente raíz**, no para la ausencia de actividad.
+Un turno puede acabar mientras el proceso sigue abierto o mientras quedan subagentes/procesos en segundo plano. Aether anuncia la tarea terminada solo cuando recibe una **declaración explícita del agente raíz**, sin una pregunta o permiso pendiente y sin espera de trabajo observado. Un `TurnEnd`, una consola en silencio o un código de salida no sustituyen esta declaración.
 
-## Causa del falso aviso
+## Contrato de declaración
 
-En la versión anterior al cambio, `src-tauri/src/tui/finished.rs:127-171` interpretaba la transición de trabajo a reposo, o el fin de una espera, como finalización; `src-tauri/src/tui/chat.rs:1555` dibujaba el aviso. Por separado, `src-tauri/src/notify/events.rs:68-75` convertía `TurnEnd` en `Finished` por duración o ediciones. Ninguna de esas observaciones expresa la intención del agente.
+En el último renglón de un mensaje del asistente raíz debe aparecer exactamente una de estas marcas:
 
-## Contrato
+```text
+AETHER:TASK_DONE
+RAMA LISTA PARA INTEGRAR: sí
+```
 
-- **Declaración:** la última línea del mensaje del asistente raíz es exactamente `AETHER:TASK_DONE`. En misiones de rama se reconoce también la línea final existente `RAMA LISTA PARA INTEGRAR: sí`. No se leen como declaraciones los prompts, las salidas de herramientas ni los mensajes de subagentes.
-- **Veto:** si Aether observa una pregunta, un permiso o trabajo dependiente pendiente, no anuncia el fin. Cuando se despeja la espera no recupera una declaración rechazada. La actividad posterior revierte el estado de terminado; un aviso ya entregado no se puede retirar.
-- **Alcance:** Claude, Codex, Gentle Shell, Antigravity y OpenCode comparten el contrato de eventos. Si el adaptador no entrega texto fiable, la captura está apagada o el agente no declara fin, no hay aviso de finalización. No se activa la captura de texto para detectar esta marca.
-- **Qué significa:** la declaración informa que el agente da por terminada su tarea. No es un comprobante de que las pruebas pasaron ni una autorización para integrar.
+La línea no debe ser un ejemplo dentro de un bloque Markdown sin cerrar. La evidencia debe ser un mensaje de asistente con texto capturado que cumpla el contrato. No cuentan prompts, salida de herramientas, mensajes de subagentes ni una línea presente solo en un resumen de actividad. Si el adaptador no entrega el texto con fiabilidad, el evento queda fuera del alcance o el agente no emite la marca, Aether no puede confirmar la finalización.
 
-Se descartaron el silencio, la duración del turno, las ediciones y el cierre de la terminal: también ocurren en pausas o interrupciones. Ante evidencia insuficiente, Aether conserva el estado observado.
+Codex puede recortar el texto de mensaje al límite de captura: si el mensaje alcanza ese límite, Aether no puede demostrar que la marca fuera el último renglón y no la acepta.
+
+## Por qué “terminó el turno” no es “terminó la tarea”
+
+Los cinco arneses de la [matriz de adaptadores](adapters.md) pueden generar un evento `TurnEnd`, y también puede terminar un turno por interrupción. Ese evento solo marca el límite observado del turno. El CLI puede seguir vivo, el agente puede volver a trabajar y una herramienta puede no haber reportado resultado. La salida de un proceso terminal pertenece a otro ciclo de vida, descrito en [Host de terminales](terminal-host.md).
+
+| Señal | Qué se puede afirmar |
+|---|---|
+| Declaración reconocida | El agente raíz declara terminada la tarea; no certifica pruebas, exactitud ni autorización para integrar. |
+| `TurnEnd` | El turno del proveedor terminó o se interrumpió según su adaptador. |
+| Terminal silenciosa o proceso salido | Hubo silencio/salida; por sí solo no demuestra declaración ni éxito de la tarea. |
+| Orden o edición observada | Se vio actividad; no prueba por sí sola que el cambio esperado se aplicó o se validó. |
+| Espera de hijo o proceso | El turno raíz puede quedar como una pausa/espera, no como finalización. |
+
+## Esperas, preguntas y trabajo posterior
+
+Aether conserva las preguntas sin responder y solicitudes de permiso pendientes como bloqueos. Una declaración concurrente con un bloqueo no se eleva a finalización. Asimismo, se registra si el turno que terminó lanzó subagentes o procesos en segundo plano; mientras exista trabajo observado, la vista indica qué espera. La actividad posterior del agente raíz cancela una marca pendiente de finalización. La ventana de notificación tampoco es un compromiso permanente: Aether puede cambiar de estado ante nueva actividad o un resultado de verificación fallido.
+
+Los eventos llegan de forma asíncrona y pueden faltar por desconexión o límites del proveedor. Por eso la ausencia de una espera visible no demuestra que no haya más trabajo en una fuente que Aether no observó.
+
+## Cómo usar el aviso
+
+Trata el aviso como una declaración del agente y verifica el trabajo de forma independiente:
+
+1. Revisa los archivos y el alcance solicitados.
+2. Ejecuta las comprobaciones del proyecto apropiadas y registra fallos o pruebas no ejecutadas.
+3. Decide por separado si se debe integrar, publicar o cerrar el proceso.
+
+Aether no usa la marca para convertir pruebas no ejecutadas en éxito, no infiere autorización para un commit o merge y no reemplaza el estado de Git. Código: `src-tauri/src/model.rs` (`AgentEvent::declares_task_done`) y `src-tauri/src/tui/finished.rs` (agregación de declaración, bloqueos y esperas).
