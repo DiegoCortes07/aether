@@ -4,6 +4,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+// Leave time for process teardown, sending the tool error and one model decision.
+pub(super) const TOOL_TIMEOUT: Duration = Duration::from_secs(75);
 
 #[derive(Clone, Debug)]
 pub(crate) struct IdleClock {
@@ -53,6 +55,11 @@ pub(super) struct Draft {
 }
 
 impl Draft {
+    pub(super) fn append_interrupted(&mut self, visible: Draft) {
+        self.push(&visible.text);
+        self.clipped |= visible.clipped;
+    }
+
     pub(super) fn push(&mut self, text: &str) {
         let room = crate::assistant::Limits::default().output_bytes.saturating_sub(self.text.len());
         let end = text.floor_char_boundary(text.len().min(room));

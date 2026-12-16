@@ -1557,13 +1557,7 @@ const LAUNCH_TOOLS: [&str; 2] = ["start_agent", "dispatch_mission"];
 
 /// Why an action call the loop never ran is named in the answer (`unrun_note`): it came after the calls a step runs, or
 /// on the step that takes none. 2026-11-23: a fourth call, the launch, was dropped without a word to the model or the user.
-/// How long a question may spend on read-only tool steps before its next step is the answer (S6): every model step costs
-/// seconds, and a model that keeps finding one more file to read would otherwise spend twenty of them. The answer is
-/// written from what was read by then.
-const READING_BUDGET: Duration = Duration::from_secs(10);
-/// A question about how something works (`prefetch::asks_how`) reads the code of each part before it answers.
-const DEEP_READING_BUDGET: Duration = Duration::from_secs(25);
-/// What every step of such a question is reminded of until its answer. The reads go in `calls`: a note that only said
+/// What every step of an explanatory question is reminded of. The reads go in `calls`: a note that only said
 /// «read» made Gemini through AGY reach for native functions.
 const DEPTH_NOTE: &str = "
 [The user asked how this works: the documents only name the parts. Put in \"calls\" of this one reply (you have no functions of your own) the read_file and search of every part they name, where it is defined and where it is enforced; then explain each layer with its file and line, and the limits you saw. The README alone is not enough here.]
@@ -1573,16 +1567,9 @@ const ANSWER_NOW: &str = "
 These are all the tool steps you get. Reply now with \"say\" and no calls, from what Radar already read above.
 ";
 
-/// The same budget for a turn that started from evidence read before its first step (`prefetch`): most of what it needs
-/// is already in front of the model.
-const SEEDED_READING_BUDGET: Duration = Duration::from_secs(6);
+// Exercise the final, answer-only step without consuming the entire turn in tests.
 #[cfg(test)]
-thread_local!(static TEST_READING_BUDGET: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) });
-fn reading_budget(seeded: bool, deep: bool) -> Duration {
-    #[cfg(test)]
-    if let Some(budget) = TEST_READING_BUDGET.with(std::cell::Cell::get) { return budget; }
-    if deep { DEEP_READING_BUDGET } else if seeded { SEEDED_READING_BUDGET } else { READING_BUDGET }
-}
+thread_local!(static TEST_FINAL_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
 
 /// A reply that only reports progress (`announces_work` or a closing phrase), with or without calls: on the step that
 /// takes no calls, after an engine fallback in the turn, it is not the answer (odd/tasks/fix-fallback-progress-final.md S1-S2). A question or a choice is the user's to answer.
@@ -3087,9 +3074,12 @@ impl Aether {
         // A call that ran out of time before the turn had any evidence is asked once more (S1): one stalled process must
         // not cost the whole answer.
         let mut timeout_retried = false;
-        // The reading budget of a question (`READING_BUDGET`): when the turn started, whether it is a question nothing has
-        // acted on yet. A request to do something is never cut by it.
-        let turn_started = std::time::Instant::now();
+        use turn_progress::{Brake, Draft};
+        let mut draft = Draft::default();
+        let interrupt = |brake, draft: &Draft, plan: &backlog::PlanTracker, sources: &response::Sources, omitted, shortened| {
+            if delegation_only.is_some() { return String::new(); }
+            self.interrupt_turn(brake, draft, &plan.labels(), sources, omitted, shortened, save_transcript)
+        };
         let reading_turn = delegation_only.is_none() && user.contains('?');
         // «¿Cómo funciona X?» / «explícame en detalle»: the user asked for the mechanism itself, so the turn reads its code
         // instead of stopping at the documents (S6: quick budgets made such answers shorter than the baseline's).
@@ -3294,11 +3284,12 @@ impl Aether {
         }
         let mut reduced_history = None;
         for step in 1..=max_steps {
-            if self.stop.load(Ordering::SeqCst) { return Ok(finish(&self.stopped(&sources, omitted, shortened, "Me detuve.", "cancelado"))); }
+            if self.stop.load(Ordering::SeqCst) { return Ok(interrupt(Brake::Stop, &draft, &plan_tracker, &sources, omitted, shortened)); }
             self.state("pensando");
-            // A question that has only read so far gets its answer once its reading budget is spent (S6).
-            let budget_spent = step > 1 && !acted && reading_turn && turn_started.elapsed() >= reading_budget(seeded, deep);
-            let last = synthesis_only || step == max_steps || budget_spent;
+            // A successful next read is progress, regardless of the total time spent reading.
+            let last = synthesis_only || step == max_steps;
+            #[cfg(test)]
+            let last = last || (step > 1 && reading_turn && !acted && TEST_FINAL_READ.with(std::cell::Cell::get));
             let limit = engine.input_limit(sticky);
             // Plan mode (S14), read at every step: the model is told it may only read, so it plans instead of trying.
             let plan = if self.plan.load(Ordering::SeqCst) { plan_rules() } else { String::new() };
@@ -3351,7 +3342,7 @@ impl Aether {
             if results.len() == 1 && results[0].len() > context::results_budget(limit) { sources.clipped(); }
             let per_result = limit.saturating_sub(base).saturating_sub(256) / BUDGETED_CALLS_PER_STEP;
             let per_result = per_result.min(context::TOOL_RESULT_BYTES);
-            let (mut attempt, mut used) = self.measured_call(engine, &prompt, sticky, step, false);
+            let (mut attempt, mut used) = self.measured_call(engine, &prompt, sticky, step, false, &mut draft);
             fell_back |= used.fell_back_from.is_some();
             let mut recovered = false;
             if matches!(&attempt, Err(e) if e.code == "context_overflow" && e.detail.is_none())
@@ -3366,7 +3357,7 @@ impl Aether {
                         prompt = smaller;
                         reduced_history = Some(short);
                         recovered = true;
-                        (attempt, used) = self.measured_call(engine, &prompt, Some(used.engine), step, true);
+                        (attempt, used) = self.measured_call(engine, &prompt, Some(used.engine), step, true, &mut draft);
                     }
                 }
             }
@@ -3392,7 +3383,7 @@ impl Aether {
                 // When the provider says which tool it was (agy tries Aether's own catalogue tools), the reminder names it.
                 let named = attempt.as_ref().err().and_then(|e| e.native_tool()).map(named_native_reminder).unwrap_or_default();
                 let again = if prompt.len() + NO_NATIVE_TOOLS.len() + named.len() <= limit { format!("{prompt}{NO_NATIVE_TOOLS}{named}") } else if prompt.len() + NO_NATIVE_TOOLS.len() <= limit { format!("{prompt}{NO_NATIVE_TOOLS}") } else { prompt.clone() };
-                (attempt, used) = self.measured_call(engine, &again, Some(used.engine), step, true);
+                (attempt, used) = self.measured_call(engine, &again, Some(used.engine), step, true, &mut draft);
                 fell_back |= used.fell_back_from.is_some();
                 if let Some(reply) = attempt.as_ref().err().filter(|_| !last).and_then(|e| native_attempt_as_envelope(e, &sections)) { attempt = Ok(reply); }
                 if !last { if let Ok(r) = &mut attempt { if let Some(clean) = protocol::salvage_calls_after_markup(&r.response) { r.response = clean; } } }
@@ -3405,7 +3396,7 @@ impl Aether {
                 if native(&attempt) && !sources.is_empty() && !self.stop.load(Ordering::SeqCst) {
                     let answer_now = format!("{again}{ANSWER_NOW}");
                     if answer_now.len() <= limit {
-                        (attempt, used) = self.measured_call(engine, &answer_now, Some(used.engine), step, true);
+                        (attempt, used) = self.measured_call(engine, &answer_now, Some(used.engine), step, true, &mut draft);
                         fell_back |= used.fell_back_from.is_some();
                         if matches!(&attempt, Ok(r) if protocol::leaked_native_tools(&r.response)) {
                             attempt = Err(AssistantError::new(NATIVE_MARKUP, "markup de herramientas nativas en la respuesta"));
@@ -3423,16 +3414,16 @@ impl Aether {
                 } else {
                     prompt.clone()
                 };
-                (attempt, used) = self.measured_call(engine, &again, sticky, step, true);
+                (attempt, used) = self.measured_call(engine, &again, sticky, step, true, &mut draft);
                 fell_back |= used.fell_back_from.is_some();
                 // Calls written out as text twice are no answer either: they never ran (S5).
                 if matches!(&attempt, Ok(r) if protocol::unusable_reply(&r.response) && { let say = protocol::parse_reply(&r.response).say; say == r.response.trim() || protocol::prints_calls(&say) }) {
                     attempt = Err(AssistantError::new("invalid", "el modelo devolvió una respuesta sin contenido utilizable (lo intenté dos veces)"));
                 }
-            } else if matches!(&attempt, Err(e) if e.code == "timeout") && sources.is_empty() && !timeout_retried && !self.stop.load(Ordering::SeqCst) {
+            } else if matches!(&attempt, Err(e) if e.code == "timeout") && sources.is_empty() && draft.is_empty() && !timeout_retried && !self.stop.load(Ordering::SeqCst) {
                 // Nothing gathered yet, so ending now answers nothing: a stalled provider process gets one fresh try.
                 timeout_retried = true;
-                (attempt, used) = self.measured_call(engine, &prompt, sticky, step, true);
+                (attempt, used) = self.measured_call(engine, &prompt, sticky, step, true, &mut draft);
                 fell_back |= used.fell_back_from.is_some();
             }
             self.note_engine(&used);
@@ -3443,9 +3434,12 @@ impl Aether {
             let reported_model = attempt.as_ref().ok().map(|response| response.model.clone());
             let reply = match attempt {
                 Ok(r) => parse_reply(&r.response),
-                Err(e) if e.code == "cancelled" => return Ok(finish(&self.stopped(&sources, omitted, shortened, "Me detuve.", "cancelado"))),
-                Err(e) if e.code == "timeout" && !sources.is_empty() => {
-                    return Ok(finish(&self.stopped(&sources, omitted, shortened, "Me quedé sin tiempo antes de concluir.", "tiempo agotado")));
+                Err(e) if e.code == "cancelled" => return Ok(interrupt(Brake::Stop, &draft, &plan_tracker, &sources, omitted, shortened)),
+                Err(e) if e.code == "timeout" && (!sources.is_empty() || !draft.is_empty()) => {
+                    return Ok(interrupt(Brake::Idle, &draft, &plan_tracker, &sources, omitted, shortened));
+                }
+                Err(e) if e.code == "network" && !draft.is_empty() => {
+                    return Ok(interrupt(Brake::Disconnect, &draft, &plan_tracker, &sources, omitted, shortened));
                 }
                 Err(e) => {
                     // Never just an apology: say why in plain words and what is visible right now.
@@ -3466,13 +3460,13 @@ impl Aether {
             let reply = if last && fell_back && delegation_only.is_none() && progress_note(&reply) && !self.stop.load(Ordering::SeqCst) {
                 let answer_now = format!("{prompt}{ANSWER_NOW}");
                 let again = (answer_now.len() <= limit).then(|| {
-                    let (attempt, used) = self.measured_call(engine, &answer_now, sticky, step, true);
+                    let (attempt, used) = self.measured_call(engine, &answer_now, sticky, step, true, &mut draft);
                     self.note_engine(&used);
                     attempt.ok().map(|r| parse_reply(&r.response))
                 }).flatten();
                 match again {
                     Some(answer) if !answer.say.trim().is_empty() && !progress_note(&answer) => answer,
-                    _ if self.stop.load(Ordering::SeqCst) => return Ok(finish(&self.stopped(&sources, omitted, shortened, "Me detuve.", "cancelado"))),
+                    _ if self.stop.load(Ordering::SeqCst) => return Ok(interrupt(Brake::Stop, &draft, &plan_tracker, &sources, omitted, shortened)),
                     again => {
                         // The model's own words are never lost, and never presented as the answer.
                         let latest = again.map(|a| a.say).filter(|s| !s.trim().is_empty()).unwrap_or_else(|| reply.say.clone());
@@ -3609,6 +3603,8 @@ impl Aether {
             }
             if !pre_committed && !reply.say.trim().is_empty() && !reply.calls.iter().any(|call| matches!(call.tool.as_str(), research::TOOL | research::INTENT)) {
                 last_say = reply.say.clone();
+                draft.push(&reply.say);
+                draft.push("\n\n");
                 notes.push(reply.say.clone());
                 if save_transcript && delegation_only.is_none() { self.speak_turn(&reply.say, false, true); }
             }
@@ -3619,7 +3615,7 @@ impl Aether {
             let results_before = results.len();
             let mut read_consumed = false;
             for (i, call) in reply.calls.iter().take(MAX_CALLS_PER_STEP).enumerate() {
-                if self.stop.load(Ordering::SeqCst) { return Ok(finish(&self.stopped(&sources, omitted, shortened, "Me detuve.", "cancelado"))); }
+                if self.stop.load(Ordering::SeqCst) { return Ok(interrupt(Brake::Stop, &draft, &plan_tracker, &sources, omitted, shortened)); }
                 if reads.already_read(call) { self.skipped(|t| t.already_read += 1); continue; }
                 // The same failure again would cost a whole step to say the same: the model is told, the call is not run.
                 if let Some(why) = failed_git.blocked(call) {
@@ -3873,11 +3869,11 @@ impl Aether {
                 *self.call_in_flight.lock().unwrap() = Some(clean(&call.tool, 40));
                 // Both scopes of a tracked pair require separate approval even under auto-spawn.
                 let require_start_confirmation = call.tool == "start_agent" && backlog::paired_start_requires_confirmation(confirmation_input);
-                let outcome = if require_mission_confirmation {
+                let outcome = crate::tool_time::bounded(turn_progress::TOOL_TIMEOUT, &self.stop, || if require_mission_confirmation {
                     with_paired_mission_confirmation(|| self.run_tool_with_origin(&call, budget, sources, original, false))
                 } else {
                     self.run_tool_with_origin(&call, budget, sources, original, require_start_confirmation)
-                };
+                });
                 // A question that came without a card or a choice of its own still closes the call as waiting.
                 if matches!(outcome, ToolOutcome::Ask(_)) { self.waiting_row(WAITING_ANSWER); }
                 if let ToolOutcome::Result(text) = &outcome { self.thread.portable.read(&call, text); }

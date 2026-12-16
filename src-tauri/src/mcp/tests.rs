@@ -182,6 +182,25 @@ fn garbage_oversize_and_exit_are_errors_not_hangs() {
 }
 
 #[test]
+fn aether_tool_timeout_is_local_to_one_call_and_does_not_cancel_the_turn() {
+    need_node!();
+    let mut hanging = server(true, &[("FAKE_MODE", "hang")], &[]);
+    hanging.timeout_secs = Some(2);
+    let mut registry = registry(vec![("slow", hanging), ("other", server(true, &[], &[]))]);
+    registry.tools("slow").unwrap();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let start = Instant::now();
+    let err = crate::tool_time::bounded(Duration::from_millis(120), &stop, || {
+        registry.call("slow", "echo", Value::Null).unwrap_err()
+    });
+    assert!(err.to_string().contains("tiempo límite"), "{err}");
+    assert!(start.elapsed() < Duration::from_millis(1500), "a turn must not wait for the server's longer timeout");
+    assert!(!stop.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(crate::tool_time::remaining(Duration::from_secs(4)), Duration::from_secs(4));
+    assert!(registry.call("other", "echo", json!({"value":"next"})).is_ok());
+}
+
+#[test]
 fn a_silent_call_times_out_and_the_server_is_restarted_on_demand() {
     need_node!();
     let mut hanging = server(true, &[("FAKE_MODE", "hang")], &[]);

@@ -189,7 +189,7 @@ pub(crate) fn run_allowed_with_scratch(
             scratch,
             target_dir: resolve_target_dir(project, &checked),
             host_env,
-            timeout: timeout.unwrap_or(DEFAULT_TIMEOUT),
+            timeout: crate::tool_time::remaining(timeout.unwrap_or(DEFAULT_TIMEOUT)),
             forbidden: forbidden_owned,
         };
 
