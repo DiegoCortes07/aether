@@ -97,6 +97,7 @@ mod folder_names;
 mod investigation_intent;
 mod direct_investigation;
 mod grounded_followup;
+mod status_brief;
 mod prefetch;
 mod thread;
 pub(crate) mod history_window;
@@ -1195,9 +1196,7 @@ const NATIVE_MARKUP: &str = "native_markup";
 
 /// What to say when the model gives no answer: why, and what AETHER does see right now.
 fn fallback_say(reason: &str, events: &[crate::model::AgentEvent], now: u64) -> String {
-    let agent = |id: &str| match id { "claude" => "Claude Code", "codex" => "Codex", "agy" => "Antigravity", "opencode" => "OpenCode", "deepseek" => "DeepSeek", other => other }.to_owned();
-    let state = |s: &str| match s { "working" => "trabajando", "running-tool" => "ejecutando una herramienta", "waiting-permission" => "esperando tu permiso", "waiting-answer" => "esperando tu respuesta", "idle" => "en reposo", "interrupted" => "interrumpida", "error" => "con un error", _ => "activo" };
-    let project = |p: &str| p.rsplit(['/', '\\']).find(|s| !s.is_empty()).unwrap_or(p).to_owned();
+    use status_brief::{agent, state};
     let mut out = format!("No pude pensar ahora: {}.
 ", reason.trim().trim_end_matches('.'));
     let live = crate::assistant::live_digest(events, now);
@@ -1207,7 +1206,7 @@ fn fallback_say(reason: &str, events: &[crate::model::AgentEvent], now: u64) -> 
         out.push_str("Esto es lo que veo mientras tanto:
 ");
         for l in live.iter().take(5) {
-            let who = match &l.project { Some(p) => format!("{} · {}", project(p), agent(&l.agent)), None => agent(&l.agent) };
+            let who = match &l.project { Some(p) => format!("{} · {}", crate::assistant::base_name(p), agent(&l.agent)), None => agent(&l.agent) };
             let last = l.prompt.as_deref().map(|p| format!(" — tu último mensaje: «{p}»")).unwrap_or_default();
             out.push_str(&format!("• {who}: {}{last}
 ", state(l.state)));
@@ -2707,7 +2706,10 @@ impl Aether {
                         self.state("hablando");
                         self.publish_turn_say(reply.clone(), true, save_transcript);
                         reply
-                    } else if let Some(reply) = local.then(|| self.grounded_followup(&user, session_id, &engine)).flatten() {
+                    } else if let Some(reply) = local.then(|| {
+                        self.grounded_followup(&user, session_id, &engine)
+                            .or_else(|| self.status_brief(&user, session_id))
+                    }).flatten() {
                         self.finish_turn(&reply, save_transcript)
                     } else {
                         self.think(&effective_user, limit, &history, session_id, &engine, profile.as_deref(), (!voice).then_some(text.trim()), text)?
