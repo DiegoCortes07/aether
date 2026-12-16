@@ -1,124 +1,67 @@
-# Voz en Aether (Windows)
+# Voz en AETHER para Windows
 
-Habla con Aether en español y escucha sus respuestas, que también quedan escritas en el chat. La voz es solo otra forma de
-escribir y leer: el motor de conversación es el mismo, y el reconocimiento (voz → texto) y la síntesis (texto → voz) son
-piezas aparte que se pueden cambiar.
+La voz es una entrada y salida opcional del chat de AETHER en Windows: la transcripción se envía como mensaje y la respuesta escrita puede leerse en voz alta. El modo inicial es `off`; el micrófono siempre inicia cerrado. La voz no cambia el proveedor que redacta la respuesta.
 
-## Guía rápida
+## Empezar con voz local
 
-| Quiero… | Haz esto |
+1. En el chat escribe `/voz` para ver el modo y los componentes detectados. El modo económico usa las voces integradas de Windows; actívalo con `/voz economico`.
+2. Pulsa **F2** para hablar. Confirma que la indicación diga que escucha; pulsa **F2** para terminar/cerrar la escucha según el estado, o **Esc** para detener voz activa.
+3. El texto reconocido aparece en el mismo chat. `/voz silencio` alterna la salida hablada sin impedir la transcripción; `/voz probar` reproduce «Hola, soy Aether. Si me oyes, la voz funciona.».
+
+Para el modo avanzado local, instala los cuatro componentes indicados debajo y luego usa `/voz avanzado`. Si falta uno, `/voz` enumera qué falta. También se reconocen `economico`, `basico`, `windows`; `avanzado`, `local`, `whisper`; y `nube`, `gemini`, `google` (las tildes no son necesarias).
+
+## Motores y componentes
+
+| Modo | Reconocimiento y respuesta hablada | Requisitos y alcance |
+|---|---|---|
+| `/voz economico` | Motor de voz de Windows y entrada/salida del sistema | Local, pulsar para hablar; no instala modelos adicionales. |
+| `/voz avanzado` | Whisper reconoce; Piper lee la respuesta | Local; requiere servidor, modelo Whisper, ejecutable Piper y voz Piper en el directorio de voz. Añade conversación continua opcional. |
+| `/voz nube` | Gemini de Google procesa el audio y la respuesta | Requiere consentimiento escrito y `GEMINI_API_KEY`; el audio y el texto salen al servicio de Google. |
+| `/voz off` | Apaga la voz | Predeterminado; no abre el micrófono. |
+
+En Windows, la carpeta predeterminada es `%LOCALAPPDATA%\agent-radar\voice`; `AETHER_VOICE_DIR` la sustituye. Para el modo avanzado, coloca artefactos Windows compatibles bajo esta estructura (se aceptan subcarpetas de hasta tres niveles para los ejecutables):
+
+```text
+voice/
+  whisper/**/whisper-server.exe
+  piper/**/piper.exe
+  models/ggml-<modelo>.bin
+  models/<voz>.onnx
+  models/<voz>.onnx.json
+```
+
+AETHER descubre esos archivos, pero no incluye un instalador/descargador de motores en esta guía. Usa artefactos de procedencia confiable que correspondan a Windows y revisa sus licencias y requisitos antes de colocarlos; no hay una versión ni proveedor de descarga fijado aquí. `settings.json` guarda preferencias como modo, conversación, silencio y consentimiento de nube; el permiso de escucha no se guarda.
+
+## Conversación, activación y comandos
+
+| Comando | Efecto y persistencia |
 |---|---|
-| Activar la voz | `/voz avanzado` (recomendado) o `/voz economico` |
-| Hablar | Pulsa **F2**, habla y calla: se envía sola al detectar silencio. **F2** otra vez la envía antes. |
-| Cancelar lo que estoy diciendo | **Esc** |
-| Interrumpir la respuesta | **F2** (y hablas), o di «Aether, para» en modo avanzado |
-| Callar la voz (solo texto) | `/voz silencio` (otra vez para volver a oírla) |
-| Conversar sin pulsar F2 cada vez | `/voz conversar si` (modo avanzado) |
-| Activar con «Hola, Aether» | `/voz activacion si` (modo avanzado, solo durante esta sesión) |
-| Detener todo y cerrar el micrófono | **Esc**, `/voz detener` o di «deja de escuchar» |
-| Cancelar lo que Aether está haciendo | Di «para» o «cancela» (como frase sola) |
-| Ver el estado y qué falta | `/voz` |
-| Probar la salida de audio | `/voz probar` |
-| Desactivar la voz | `/voz off` |
-| Usar Gemini (opcional, envía audio a Google) | `/voz nube acepto` y luego `/voz nube`; para retirar el permiso, `/voz nube retirar` |
+| `/voz conversar si` / `/voz conversar no` | Activa/desactiva escucha continua tras responder; solo en modo avanzado o nube. Preferencia persistente. |
+| `/voz activacion si` / `/voz activacion no` | Habilita/deshabilita la palabra de activación «Hola, Aether» para esta sesión; no se guarda. Disponible en avanzado/nube. El micrófono permanece cerrado entre ejecuciones de la aplicación. |
+| `/voz silencio` | Alterna la voz de salida y conserva el ajuste. |
+| `/voz detener` | Detiene la escucha o reproducción activa. |
+| `/voz probar` | Reproduce una frase de prueba para revisar la salida. |
+| `/voz nube acepto` / `/voz nube retirar` | Consentimiento escrito y revocación de la ruta Gemini. No uses `/voz nube` para consentir: primero escribe explícitamente `acepto`. |
 
-Mientras la voz está activa, una línea con 🎙 muestra lo que hace: **● ESCUCHANDO** solo aparece con el micrófono abierto.
+La palabra de activación y la conversación continua se limitan al modo avanzado/nube; no equivalen a una escucha perpetua entre sesiones de la aplicación. Pulsa **F2** para iniciar la escucha manual y **Esc** para parar el micrófono o la síntesis activa; si Esc no está atendiendo voz, conserva la función normal de la vista.
 
-## Los modos
+## Privacidad y confirmaciones
 
-| | Económico | Avanzado (recomendado) | Nube (Gemini) |
-|---|---|---|---|
-| Reconocimiento | Dictado de Windows (`es-ES`, sin conexión) | Whisper large-v3-turbo en tu GPU (whisper.cpp + CUDA) | Gemini API |
-| Voz | Voces de Windows (Helena es-ES, Sabina es-MX) | Piper `es_ES-davefx-medium` (neuronal, local) | Voz HD de Gemini |
-| Calidad | Básica: confunde palabras; voz robótica | Alta: transcribe frases completas con puntuación; voz natural | La más natural (no probada aquí) |
-| Latencia medida | ~0,45 s desde que acaba la frase hasta el texto | ~1,1 s hasta el texto (frase de 3 s); la voz empieza a sonar en ~1 s | Depende de la red (no medida) |
-| Privacidad | Todo en el PC | Todo en el PC | El audio y el texto van a Google |
-| Requisitos | Windows y su paquete de voz en español (ya instalado) | ~1,9 GB en `%LOCALAPPDATA%\agent-radar\voice`; GPU NVIDIA | Clave de AI Studio, facturación vinculada y `/voz nube acepto` |
-| Coste adicional | 0 | 0 | Créditos de Google Cloud (10 USD/mes incluidos en Google AI Pro); por encima, pago por uso |
-| Conversación continua, «Hola, Aether», interrumpir hablando | No (pulsar F2) | Sí | Sí |
+- La transcripción de voz llega al chat normal con su contexto; audio capturado vive en memoria y no se guarda como grabación.
+- Los motores económico y avanzado son locales. En modo nube, tanto el audio como la respuesta pueden enviarse a Google Gemini; comprueba la clave y el consentimiento antes de activarlo. `/voz nube retirar` revoca el consentimiento y apaga el modo nube activo.
+- La voz solo puede contestar **«no»** a una confirmación protegida. Para aprobar, usa el teclado y escribe **«sí»** en el control correspondiente. Una frase hablada nunca autoriza una acción.
+- Si el reconocimiento o el dispositivo falla, el chat escrito sigue disponible; la voz no sustituye la selección explícita de acciones o permisos.
 
-**Para el día a día, usa el modo avanzado:** tiene la mejor calidad que se puede tener sin pagar y sin que el audio salga
-del PC. El económico queda como reserva sin descargas: si falta algo del avanzado, Aether lo avisa y usa el de Windows.
+## Diagnóstico
 
-## Qué ofrecen tus suscripciones (comprobado en documentación oficial, diciembre de 2026)
+1. Ejecuta `/voz` y sigue la lista exacta de archivos faltantes.
+2. En modo económico, comprueba entrada/salida de audio y el acceso de micrófono de Windows; prueba con **F2** y luego `/voz probar`.
+3. Para avanzado, confirma que `whisper-server.exe`, un `models/ggml-*.bin`, `piper.exe` y un par `models/*.onnx` más `*.onnx.json` se encuentren bajo el directorio reconocido.
+4. Para nube, confirma que el consentimiento fue dado mediante `/voz nube acepto` y que `GEMINI_API_KEY` está configurada en el entorno que inicia AETHER. No pegues claves en el chat.
 
-| Suscripción | Voz disponible | ¿Sirve para Aether? |
-|---|---|---|
-| Claude (Pro/Max) | Modo voz en las apps y dictado `/voice` en Claude Code (requiere sesión de claude.ai) | No: Anthropic no ofrece una API de audio; la voz es una función de sus apps |
-| Codex / ChatGPT | Voz en la app de ChatGPT | Solo pagando aparte: la API de OpenAI (transcripción, voz, Realtime) se factura por separado de la suscripción |
-| Google AI Pro | Gemini Live en la app; **10 USD/mes de créditos de Google Cloud** para la API de Gemini | Sí, con clave propia y facturación vinculada. Implementado pero apagado: no se usó ni se probó |
-| OpenCode (Go/Zen) | Ninguna: su catálogo no trae modelos de voz | No |
+## Fuentes
 
-Fuentes: help.openai.com (facturación de ChatGPT y de la API por separado), aistudio.google.com/docs/google-ai-plans
-(créditos de Google AI Pro), code.claude.com/docs/en/voice-dictation y feature-availability (dictado ligado a claude.ai),
-docs de OpenCode Go/Zen (sin modelos de voz). El nivel gratuito de la API de Gemini usa los datos para mejorar los
-productos de Google; con facturación activa, no.
+- [Referencia de comandos](aether-tui-commands.md#apariencia-paneles-y-archivos)
+- [Estado y detección de componentes](../src-tauri/src/voice.rs), [controles de teclado y consentimiento](../src-tauri/src/tui/chat/panel/voice.rs), [máquina de voz](../src-tauri/src/voice/machine.rs)
 
-## Seguridad y privacidad
-
-- El micrófono solo se abre cuando tú lo pides: **F2**, o la palabra de activación que tú encendiste en esta sesión. Al
-  abrir Aether, nunca escucha.
-- Mientras espera «Hola, Aether», el reconocimiento busca solo esa frase, en el PC; nada se transcribe ni se envía.
-- **El audio no se guarda**: vive en memoria mientras se transcribe y se descarta. Solo queda el texto, como si lo
-  hubieras escrito.
-- **Por voz no se aprueba nada.** Un mensaje hablado entra como voz: a cualquier confirmación solo puedes contestar
-  «no»; para aprobar, escribe «sí» con el teclado. Aether te lo recuerda en voz alta cuando te pide confirmar.
-- Aether no se responde a sí mismo: no escucha mientras habla (salvo «Aether, para»), ignora una palabra de parada que
-  esté en su propia respuesta y descarta lo que suene a su propia voz.
-- Si algo falla (no hay micrófono, Windows lo bloquea, falta un componente), Aether lo dice en el chat y puedes seguir
-  escribiendo.
-
-## Problemas frecuentes
-
-- **«Windows no deja usar el micrófono»**: Configuración → Privacidad y seguridad → Micrófono → activa «Permitir que las
-  aplicaciones de escritorio accedan al micrófono».
-- **«No hay micrófono»**: conecta uno y elígelo como predeterminado en Configuración → Sistema → Sonido → Entrada.
-- **Falta el reconocimiento en español (modo económico)**: Configuración → Hora e idioma → Voz → añade Español (España).
-- **Falta algo del modo avanzado**: `/voz` dice qué falta en `%LOCALAPPDATA%\agent-radar\voice` (ver abajo).
-
-## Componentes del modo avanzado
-
-En `%LOCALAPPDATA%\agent-radar\voice` (otra carpeta con `AETHER_VOICE_DIR`):
-
-| Ruta | Qué es | Origen |
-|---|---|---|
-| `whisper\Release\whisper-server.exe` (+ DLL de CUDA) | whisper.cpp 1.9.6, compilación CUDA 12.4 | github.com/ggml-org/whisper.cpp, `whisper-bin-win-cuda-12.4.0-x64.zip` |
-| `models\ggml-large-v3-turbo-q5_0.bin` | Modelo Whisper (574 MB) | huggingface.co/ggerganov/whisper.cpp |
-| `piper\piper\piper.exe` | Piper 2023.11.14-2 | github.com/rhasspy/piper |
-| `models\es_ES-davefx-medium.onnx` (+ `.onnx.json`) | Voz española, revisión `v1.0.0` (compatible con ese Piper) | huggingface.co/rhasspy/piper-voices |
-
-Para quitar la voz por completo: `/voz off` y borra esa carpeta.
-
-## Comprobado y pendiente
-
-Comprobado en este PC (Ryzen 5 5600H, RTX 3050 Ti 4 GB, Windows 11), con audio de prueba sintetizado en lugar del
-micrófono:
-
-- Windows trae el reconocimiento `es-ES` sin conexión y las voces Helena y Sabina; hay un micrófono activo y Windows
-  permite usarlo a las aplicaciones de escritorio.
-- **Económico**: la frase «Buenos días, quiero abrir el proyecto de música» se reconoció entera en 0,45 s (confianza
-  0,78), y la respuesta se leyó y se canceló bien.
-- **Avanzado**: Whisper arranca en la GPU en ~1,5–2,6 s, una sola vez por sesión. Transcribió la misma frase con
-  puntuación en 1,1 s (0,25–0,56 s de inferencia una vez cargado). Piper leyó dos frases y la reproducción terminó sin
-  errores.
-- Detecta «Hola, Éter» como palabra de activación, cancela la escucha sin enviar nada y, al apagar la voz, no deja
-  procesos vivos. Para un cierre brusco de Aether, `whisper-server` va dentro de un *job object* de Windows que lo
-  termina con Aether; ese caso concreto no se probó.
-- Pruebas deterministas de la máquina de estados, del host, de los motores y del chat: cancelación, silencio, permiso
-  denegado, falta de micrófono o de servicio, recuperación por texto, eco, interrupción y que un mensaje hablado nunca
-  aprueba una acción protegida.
-
-Pendiente (requiere que tú hables al PC):
-
-1. **Micrófono real**: ninguna prueba automática abrió tu micrófono. Activa `/voz avanzado`, pulsa **F2**, di «¿Qué
-   misiones tengo pendientes?» y calla: debe aparecer `🎙 ¿Qué misiones tengo pendientes?` y oírse la respuesta.
-2. **Altavoces y eco real**: con altavoces (no auriculares), prueba `/voz conversar si` y comprueba que Aether no se
-   contesta a sí mismo. Si pasa, usa auriculares o baja el volumen y avísalo.
-3. **«Hola, Aether» en voz alta**: `/voz activacion si` y dilo a distancia normal. Whisper escribe a veces «Aether» de
-   otra forma (en las pruebas, «Izar»); no afecta a la activación, que es local y fija, pero por eso las órdenes de voz
-   funcionan mejor sin el nombre: «deja de escuchar», «para».
-4. **Esc con una ventana de detalle abierta**: mientras la voz escucha o habla, el primer Esc es para la voz; el
-   segundo cierra la ventana.
-5. **Gemini**: implementado, pero sin probar contra la API real (no autorizaste usar la cuenta). Los nombres de modelo
-   (`gemini-2.5-flash`, `gemini-2.5-flash-preview-tts`, voz `Kore`) pueden haber cambiado; habilitarlo requiere una
-   clave de AI Studio en `GEMINI_API_KEY`, la facturación con tus créditos y `/voz nube acepto`.
+[Índice de documentación](README.md)
