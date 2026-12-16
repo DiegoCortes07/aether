@@ -2214,8 +2214,8 @@ impl MirrorPace {
         }
     }
 
-    /// Periodic attached-view refresh. Large snapshots take several echo intervals to group.
-    /// Keep polling input and output until the rows and the exact snapshot they describe are ready.
+    /// Periodic refresh in every view. Large snapshots take several input frames to group.
+    /// Keep polling until the rows and the exact snapshot they describe are ready.
     fn sync(&mut self, board: &mut Board, mirror: &mut impl FnMut(Option<&FeedKey>) -> Option<Mirror>) -> bool {
         if self.ready() { return self.finish(board, mirror); }
         if self.pending.is_some() { return false; }
@@ -2440,6 +2440,11 @@ where
                 };
                 // The file picker answers from its own process: looked at while it is open.
                 let until_update = if picking.is_some() { Some(until_update.map_or(PICKER_POLL, |wait| wait.min(PICKER_POLL))) } else { until_update };
+                // The radar has no pane tick of its own. While a snapshot is being grouped, check
+                // for it at the pane cadence without making the HUD or mirror run more often.
+                let until_update = if attached.is_none() && pace.pending.is_some() {
+                    Some(until_update.map_or(PANE_TICK, |wait| wait.min(PANE_TICK)))
+                } else { until_update };
                 let frame_due = moving && board.motion.phase() != board.phase;
                 if dirty {
                     if until_idle.is_zero() && drain_reads == DIRTY_DRAIN_LIMIT {
@@ -2653,7 +2658,7 @@ where
             }
             // A turn poll or animation frame. Idle work keeps its own deadline (`idled` stays false);
             // only new content or a new animation phase needs a draw.
-            None if framed => {
+            None if framed && (attached.is_some() || !pace.ready()) => {
                 let mut streamed = false;
                 if let Some(panel) = panel.as_mut() {
                     panel.hold_selection(selection.as_ref().is_some_and(|s| s.dragging()));
@@ -2672,13 +2677,15 @@ where
                 continue;
             }
             None => {
-                idled = true;
+                // A finished background snapshot can use this frame, not the next idle deadline.
+                idled = !framed;
                 // An attached terminal's output is drawn as it comes; the HUD, the radar and the chat keep their tick.
                 let output = attached.as_ref().is_some_and(terminal_view::Attached::take_dirty);
                 let hint_expired = attached.as_mut().is_some_and(terminal_view::Attached::expire_hint);
                 let now = std::time::Instant::now();
                 let due = match attached.as_ref() {
                     Some(view) => pane_tick_due(&mut last_tick, now, view.current().sent_within(PANE_TICK)),
+                    None if framed => false,
                     None => { last_tick = now; true }
                 };
                 if !due && !pace.ready() {
@@ -2693,13 +2700,7 @@ where
                 let tick = perf::hosted_latency::timer("periodic");
                 let now = if due { hud() } else { shown.clone() };
                 let groups = board.sync_missions(panel.as_ref(), crate::collector::now_ms());
-                let panels = if attached.is_some() || pace.pending.is_some() {
-                    pace.sync(&mut board, &mut mirror)
-                } else if std::time::Instant::now() < pace.after {
-                    board.sync(None, crate::collector::now_ms())
-                } else {
-                    pace.refresh(&mut board, &mut mirror)
-                } || groups;
+                let panels = pace.sync(&mut board, &mut mirror) || groups;
                 // A running turn also moves its live row (spinner, seconds): that alone is worth a frame.
                 let mut chat = false;
                 if let Some(panel) = panel.as_mut() {
@@ -3238,6 +3239,12 @@ where
         // `D` and `/clear` already apply their changes to the board directly via `drop_hidden`.
         let visibility_action = matches!(&action, Action::Manage(keys::Manage::Remove))
             || matches!(&action, Action::Command(text) if matches!(command_word(text).0, "hide" | "unhide"));
+        // Direct clears do not call pace.refresh. Never let an older snapshot restore hidden rows.
+        if matches!(&action, Action::Manage(keys::Manage::ClearRadar))
+            || matches!(&action, Action::Command(text) if command_word(text).0 == CLEAR_COMMAND)
+        {
+            pace.discard = pace.pending.is_some();
+        }
         // `n`, `x`, `R` on the radar (terminal-manager S8): the typed commands on the selected terminal, or the picker.
         let action = match action {
             Action::Manage(keys::Manage::Handoff) => if open_handoff(&mut state, &board, panel.as_mut()) { Action::Redraw } else { Action::None },

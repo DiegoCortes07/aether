@@ -523,6 +523,42 @@ fn input_that_changes_nothing_does_not_postpone_the_idle_tick() {
 }
 
 #[test]
+fn the_unattached_radar_accepts_input_before_applying_a_large_periodic_snapshot() {
+    use std::cell::Cell;
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    let mut event = AgentEvent::new(crate::model::Agent::Claude, "scene", crate::collector::now_ms(), crate::model::Kind::Prompt);
+    event.project = Some("C:/work/scene-project".into());
+    let mut snapshots = [vec![], vec![event; 5000]].into_iter().enumerate();
+    let draws = Cell::new(0);
+    let mut reads = 0;
+    let started = std::time::Instant::now();
+    run_loop_chat(
+        &mut terminal,
+        |wait| {
+            reads += 1;
+            Ok(match reads {
+                1 => None, // Periodic refresh, no terminal attached.
+                2 => {
+                    assert_eq!(draws.get(), 1, "input gets a turn before the large radar update");
+                    assert!(wait <= PANE_TICK, "check the prepared result before the next HUD tick");
+                    Some(press(KeyCode::Char('i')))
+                }
+                3 => Some(Event::Paste("draft survives".into())),
+                _ if draws.get() >= 3 || started.elapsed() > Duration::from_secs(5) => Some(scripted_quit()),
+                _ => { std::thread::sleep(wait.min(Duration::from_millis(5))); None }
+            })
+        },
+        || None,
+        |_| snapshots.next().map(|(n, events)| Mirror {
+            key: [n as u64 + 1, 0, 0], coverage: Coverage::Live, offset_min: 0, events: Some(events),
+        }),
+        None, || {}, || draws.set(draws.get() + 1),
+    ).unwrap();
+    let frame = screen(&terminal);
+    assert!(frame.contains("draft survives") && frame.contains("scene-project"), "{frame}");
+}
+
+#[test]
 fn periodic_rows_are_prepared_off_loop_and_cannot_undo_an_explicit_visibility_refresh() {
     let now = crate::collector::now_ms();
     let mut board = Board::default();
