@@ -458,7 +458,7 @@ impl OpenCodeNativeRunner {
         let servers = session_servers(&req.mcp_config)?;
         let config = ConfigDir::create(&self.workspace, &config(model, req.system), self.user_config.as_deref().and_then(own_providers).as_ref())
             .map_err(|_| provider("Radar no pudo preparar su carpeta del asistente para OpenCode"))?;
-        let mut acp = Acp::spawn(self.command(&config.0), cancel, Instant::now() + req.wall_clock)?;
+        let mut acp = Acp::spawn(self.command(&config.0), cancel, Instant::now() + req.idle.limit())?;
         let mut session = None;
         let result = self.converse(&mut acp, req, model, &servers, on_text, chat, &mut session);
         // A failed turn never saves its session, so nothing would resume it.

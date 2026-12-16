@@ -285,7 +285,7 @@ impl CodexNativeRunner {
 
     /// Reads the CLI's stdout until the answer, a failure, the cancel flag or the deadline.
     fn drive(child: &PersistentChild, stream: &mut Stream, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync), session: Option<&NativeSession>, clock: &mut Clock) -> Result<NativeAnswer, AssistantError> {
-        let deadline = Instant::now() + req.wall_clock;
+        let deadline = Instant::now() + req.idle.limit();
         loop {
             if cancel.load(Ordering::SeqCst) { return Err(AssistantError::new("cancelled", "cancelado")); }
             let now = Instant::now();
@@ -342,7 +342,7 @@ impl CodexNativeRunner {
         let images = crate::assistant_claude_native::TempFile::of_images(&self.workspace, req.images)
             .map_err(|_| provider("Radar no pudo preparar las imágenes para Codex"))?;
         let paths: Vec<PathBuf> = images.iter().map(|file| file.path().to_path_buf()).collect();
-        let command = self.command_with_images(model, effort, &req.mcp_config, req.wall_clock, &paths, resume.as_deref(), session.is_none())?;
+        let command = self.command_with_images(model, effort, &req.mcp_config, req.idle.limit(), &paths, resume.as_deref(), session.is_none())?;
         let previous = session.and_then(|s| self.counters.take(resume.as_deref()?, s.meter_scope, model));
         let mut child = PersistentChild::spawn(command).map_err(|failure| match failure {
             Failure::Unsupported => AssistantError::new("unsupported", "El asistente necesita compatibilidad con objetos de trabajo de Windows, que no está disponible aquí"),

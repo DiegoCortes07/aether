@@ -417,7 +417,7 @@ impl ClaudeNativeRunner {
 
     /// Reads the CLI's stdout until the answer, a failure, the cancel flag or the deadline.
     fn drive(child: &PersistentChild, stream: &mut Stream, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync), session: Option<&NativeSession>) -> Result<NativeAnswer, AssistantError> {
-        let deadline = Instant::now() + req.wall_clock;
+        let deadline = Instant::now() + req.idle.limit();
         loop {
             if cancel.load(Ordering::SeqCst) { return Err(AssistantError::new("cancelled", "cancelado")); }
             let now = Instant::now();

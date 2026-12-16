@@ -534,7 +534,7 @@ impl AgyNativeRunner {
         }
         ensure_native_agent_file(&self.workspace)?;
         let staged = StagedGeminiDir::create(&req.mcp_config, self.resolved_gemini_source().as_deref())?;
-        let deadline = Instant::now() + req.wall_clock;
+        let deadline = Instant::now() + req.idle.limit();
         let max_calls = (req.max_turns as usize).saturating_mul(CALLS_PER_TURN).max(1);
         let mut seen_calls = HashSet::new();
 
@@ -764,7 +764,7 @@ rl.on("line", (line) => {
         let ask = |script: &Path| {
             let req = NativeRequest {
                 system: "SYS", prompt: "USER", mcp_config: json!({"mcpServers": {"aether": {"command": "x", "args": []}}}),
-                max_turns: 5, wall_clock: Duration::from_secs(10), model: Some("gemini-4-hydrogen-medium"), effort: None, images: &images,
+                max_turns: 5, idle: Duration::from_secs(10).into(), model: Some("gemini-4-hydrogen-medium"), effort: None, images: &images,
             };
             let answer = fake_runner(&ws, script).with_gemini_source(ws.join("no-gemini")).run_native(&req, &AtomicBool::new(false), &|_| {}).unwrap();
             serde_json::from_str::<Vec<String>>(&answer.text).unwrap()
@@ -832,7 +832,7 @@ rl.on("line", (line) => {
             prompt: "USER",
             mcp_config: json!({"mcpServers": {"aether": {"command": "x", "args": []}}}),
             max_turns: 5,
-            wall_clock: Duration::from_secs(10),
+            idle: Duration::from_secs(10).into(),
             model: Some("gemini-4-hydrogen-medium"),
             effort: None, images: &[],
         };
@@ -878,7 +878,7 @@ rl.on("line", (line) => {
         let runner = fake_runner(&ws, &script).with_gemini_source(ws.join("no-gemini"));
         let req = NativeRequest {
             system: "SYS", prompt: "USER", mcp_config: json!({"mcpServers": {"aether": {"command": "x", "args": []}}}),
-            max_turns: 5, wall_clock: Duration::from_secs(10), model: Some("gemini-4-hydrogen-medium"), effort: None, images: &[],
+            max_turns: 5, idle: Duration::from_secs(10).into(), model: Some("gemini-4-hydrogen-medium"), effort: None, images: &[],
         };
         let saved = NativeSession::new(Some("saved-session-1".into()));
         *saved.after_replay.lock().unwrap() = Some("AFTER-REPLAY".into());
@@ -912,7 +912,7 @@ rl.on("line", (line) => {
         let runner = fake_runner(&ws, &script).with_gemini_source(ws.join("no-gemini"));
         let req = NativeRequest {
             system: "SYS", prompt: "USER", mcp_config: json!({"mcpServers": {"aether": {"command": "x", "args": []}}}),
-            max_turns: 5, wall_clock: Duration::from_secs(10), model: Some("gemini-4-hydrogen-medium"), effort: None, images: &[],
+            max_turns: 5, idle: Duration::from_secs(10).into(), model: Some("gemini-4-hydrogen-medium"), effort: None, images: &[],
         };
         let saved = NativeSession::new(Some("saved-session-1".into()));
         *saved.after_replay.lock().unwrap() = Some("AFTER-REPLAY".into());
@@ -966,7 +966,7 @@ rl.on("line", (line) => {
             prompt: "USER",
             mcp_config: json!({"mcpServers": {"aether": {"command": "x", "args": []}}}),
             max_turns: 5,
-            wall_clock: Duration::from_secs(10),
+            idle: Duration::from_secs(10).into(),
             model: Some("gemini-4-hydrogen-medium"),
             effort: None, images: &[],
         };
@@ -1003,7 +1003,7 @@ rl.on("line", (line) => {
             prompt: "USER",
             mcp_config: json!({"mcpServers": {"aether": {"command": "x", "args": []}}}),
             max_turns: 1, // 1 * 3 = 3 calls allowed, 4th exceeds
-            wall_clock: Duration::from_secs(10),
+            idle: Duration::from_secs(10).into(),
             model: Some("gemini-4-hydrogen-medium"),
             effort: None, images: &[],
         };
@@ -1095,7 +1095,7 @@ rl.on("line", (line) => {
         let req = NativeRequest {
             system: "SYS", prompt: "USER",
             mcp_config: json!({"mcpServers": {"aether": {"command": "x", "args": []}}}),
-            max_turns: 5, wall_clock: Duration::from_secs(10),
+            max_turns: 5, idle: Duration::from_secs(10).into(),
             model: Some("gemini-4-hydrogen-medium"), effort: None, images: &[],
         };
         let ans = fake_runner(&ws, &script).with_gemini_source(ws.join("no-gemini")).run_native(&req, &AtomicBool::new(false), &|_| {}).unwrap();
@@ -1193,7 +1193,7 @@ rl.on("line", (line) => {
         let req = NativeRequest {
             system: "SYS", prompt: "USER",
             mcp_config: json!({"mcpServers": {"aether": {"command": "x", "args": []}}}),
-            max_turns: 1, wall_clock: Duration::from_secs(10),
+            max_turns: 1, idle: Duration::from_secs(10).into(),
             model: Some("gemini-4-hydrogen-medium"), effort: None, images: &[],
         };
         let err = match fake_runner(&ws, &script).with_gemini_source(ws.join("no-gemini")).run_native(&req, &AtomicBool::new(false), &|_| {}) {
@@ -1230,7 +1230,7 @@ rl.on("line", (line) => {
             prompt: "Call the AETHER tool echo_probe with no arguments and reply with exactly the value it returns.",
             mcp_config: json!({"mcpServers": {"aether": {"command": "node", "args": [server.to_string_lossy()]}}}),
             max_turns: 4,
-            wall_clock: Duration::from_secs(120),
+            idle: Duration::from_secs(120).into(),
             model: Some(crate::assistant_agy::DEFAULT_MODEL),
             effort: None, images: &[],
         };

@@ -1,6 +1,6 @@
 //! Native turns through a REAL bridge: the fake runner is a client of the same authenticated IPC the CLI's relay uses.
 use super::super::*;
-use super::{pick_bridge_exe, TEST_EXE, NativeAnswer, NativeInput, NativeRequest, NativeRunner, NATIVE_MAX_TURNS, NATIVE_UNAVAILABLE, NATIVE_WALL_CLOCK};
+use super::{pick_bridge_exe, TEST_EXE, NativeAnswer, NativeInput, NativeRequest, NativeRunner, NATIVE_MAX_TURNS, NATIVE_UNAVAILABLE, IDLE_TIMEOUT};
 use crate::assistant::{Limits, Provider, ProviderReply};
 use crate::persistence::Memory;
 use serde_json::{json, Value};
@@ -55,6 +55,34 @@ fn chat_retry_rig(runner: Arc<dyn NativeRunner>) -> Rig {
     r.aether.assistant.set_engine("claude", false, 1).unwrap();
     r.aether.set_native_runner_for(Arc::new(move |_| Some(runner.clone())));
     r
+}
+
+#[test]
+fn native_session_keeps_a_clean_answer_that_races_with_stop_but_never_an_ambiguous_id() {
+    struct LateStop { stop: Arc<AtomicBool>, clean: bool }
+    impl NativeRunner for LateStop {
+        fn run_native(&self, _: &NativeRequest<'_>, _: &AtomicBool, _: &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError> {
+            panic!("expected a named session")
+        }
+        fn run_chat(&self, req: &NativeRequest<'_>, _: &AtomicBool, _: &(dyn Fn(&str) + Sync), session: &super::NativeSession) -> Result<NativeAnswer, AssistantError> {
+            let _client = Mcp::open(&req.mcp_config);
+            session.observe(&uuid::Uuid::from_u128(42).to_string());
+            self.stop.store(true, Ordering::SeqCst);
+            if self.clean { answer("complete response") } else { Err(AssistantError::new("cancelled", "not confirmed")) }
+        }
+    }
+    for clean in [true, false] {
+        let (r, saved) = saved_chat();
+        let runner = Arc::new(LateStop { stop: r.aether.stop.clone(), clean });
+        r.aether.set_native_runner_for(Arc::new(move |_| Some(runner.clone() as Arc<dyn NativeRunner>)));
+        let reply = r.aether.say("read the notes").unwrap().reply;
+        assert_eq!(reply.contains("complete response"), clean);
+        let runner = saved.clone();
+        r.aether.set_native_runner_for(Arc::new(move |_| Some(runner.clone() as Arc<dyn NativeRunner>)));
+        r.aether.say("continue the previous answer").unwrap();
+        let expected = clean.then(|| uuid::Uuid::from_u128(42).to_string());
+        assert_eq!(saved.0.lock().unwrap()[0].0, expected);
+    }
 }
 
 #[test]
@@ -477,6 +505,7 @@ fn rig_with(attached: bool, provider: Arc<dyn Provider>) -> Rig {
 
 fn input<'a>(user: &'a str, extra: &'a str) -> NativeInput<'a> {
     NativeInput {
+        draft: Default::default(),
         user, profile: None, delegation_only: None, engine: "claude", model: Some("claude-test"), effort: Some("low"),
         system: "SYSTEM", prompt: "PROMPT", history: &[], images: &[], extra_catalogs: extra, save_transcript: true, meter: None,
         research: None, sources: Default::default(), remaining_steps: Vec::new(), gate: backlog::OwnedToolGate::Normal,
@@ -521,7 +550,7 @@ impl Mcp {
 }
 
 #[derive(Clone, Default)]
-struct Seen { label: String, token: String, max_turns: u32, wall_clock: Duration, system: String, prompt: String, model: Option<String>, effort: Option<String>, images: Vec<&'static str> }
+struct Seen { label: String, token: String, max_turns: u32, idle_timeout: Duration, system: String, prompt: String, model: Option<String>, effort: Option<String>, images: Vec<&'static str> }
 
 type Script = Box<dyn Fn(&mut Mcp, &AtomicBool, &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError> + Send + Sync>;
 struct Fake { script: Script, seen: Mutex<Option<Seen>>, runs: std::sync::atomic::AtomicUsize, lists: bool }
@@ -540,7 +569,7 @@ impl NativeRunner for Fake {
         self.runs.fetch_add(1, Ordering::SeqCst);
         let args = req.mcp_config["mcpServers"]["aether"]["args"].as_array().unwrap();
         *self.seen.lock().unwrap() = Some(Seen {
-            label: args[2].as_str().unwrap().into(), token: args[4].as_str().unwrap().into(), max_turns: req.max_turns, wall_clock: req.wall_clock,
+            label: args[2].as_str().unwrap().into(), token: args[4].as_str().unwrap().into(), max_turns: req.max_turns, idle_timeout: req.idle.limit(),
             system: req.system.into(), prompt: req.prompt.into(), model: req.model.map(Into::into), effort: req.effort.map(Into::into), images: req.images.iter().map(|i| i.media_type).collect(),
         });
         let mut mcp = if self.lists { Mcp::open(&req.mcp_config) } else { Mcp::open_unlisted(&req.mcp_config) };
@@ -576,8 +605,8 @@ fn a_native_turn_reads_through_the_bridge_and_answers_with_the_sources_footer() 
     assert!(text.starts_with("Las notas dicen FOUND_ME."), "{text}");
     assert!(text.contains("### Fuentes consultadas (este turno)") && text.contains("Lectura de archivos"), "{text}");
     let seen = fake.seen();
-    assert_eq!((seen.max_turns, seen.wall_clock), (NATIVE_MAX_TURNS, NATIVE_WALL_CLOCK));
-    assert_eq!((NATIVE_MAX_TURNS, NATIVE_WALL_CLOCK), (20, Duration::from_secs(180)));
+    assert_eq!((seen.max_turns, seen.idle_timeout), (NATIVE_MAX_TURNS, IDLE_TIMEOUT));
+    assert_eq!((NATIVE_MAX_TURNS, IDLE_TIMEOUT), (20, Duration::from_secs(90)));
     assert_eq!((seen.system.as_str(), seen.prompt.as_str(), seen.model.as_deref(), seen.effort.as_deref()), ("SYSTEM", "PROMPT", Some("claude-test"), Some("low")));
     let events = r.events();
     assert!(events.iter().any(|e| matches!(e, AetherEvent::ToolStart { tool, .. } if tool == "read_file")));
@@ -795,7 +824,69 @@ fn propose_tasks_publishes_the_clean_steps_and_the_answer_clears_them() {
 }
 
 #[test]
-fn the_wall_clock_ends_the_turn_with_what_was_read_or_with_the_plain_fallback() {
+fn native_idle_budget_renews_for_text_and_bridge_progress() {
+    let r = rig(true);
+    let folder = r.folder();
+    let working = Fake::new(move |mcp, cancel, emit| {
+        for n in 0..6 {
+            std::thread::sleep(Duration::from_millis(120));
+            if cancel.load(Ordering::SeqCst) { return Err(AssistantError::new("cancelled", "stopped")); }
+            match n {
+                1 => { mcp.call("read_file", json!({"folder": folder, "path": "notes.md"})); }
+                3 => emit("Working."),
+                _ => {}
+            }
+        }
+        answer("Finished after steady progress.")
+    });
+    let text = r.aether.native_turn_within(&input("lee", ""), &working, Duration::from_millis(420)).unwrap();
+    assert!(text.contains("Finished after steady progress."), "{text}");
+    assert_eq!(r.final_says(), [text]);
+}
+
+#[test]
+fn native_idle_preserves_the_draft_and_pending_work_with_sources() {
+    let r = rig(true);
+    let folder = r.folder();
+    let silent = Fake::new(move |mcp, cancel, emit| {
+        mcp.call("propose_tasks", json!({"tasks":["Consultar notas", "Comparar las alternativas"]}));
+        emit("Primera observación. ");
+        mcp.call("read_file", json!({"folder": folder, "path": "notes.md"}));
+        emit(&"contenido ".repeat(250));
+        emit("Segunda observación.");
+        Err(wait_for_cancel(cancel))
+    });
+    let text = r.aether.native_turn_within(&input("lee", ""), &silent, Duration::from_millis(350)).unwrap();
+    for note in ["Primera observación.", "Segunda observación.", "Comparar las alternativas", "### Fuentes consultadas"] {
+        assert!(text.contains(note), "missing {note}: {text}");
+    }
+    assert_eq!(r.final_says(), [text]);
+}
+
+#[test]
+fn native_cancel_retains_verified_reads_for_the_next_provider_without_replaying() {
+    let (r, _) = saved_chat();
+    let folder = r.folder();
+    let stop = r.aether.stop.clone();
+    let reader = Arc::new(Fake::new(move |mcp, cancel, emit| {
+        mcp.call("read_file", json!({"folder":folder, "path":"notes.md"}));
+        emit("Partially checked.");
+        stop.store(true, Ordering::SeqCst);
+        Err(wait_for_cancel(cancel))
+    }));
+    r.aether.set_native_runner_for(every_id(&reader));
+    let reply = r.aether.say("read notes").unwrap().reply;
+    assert!(reply.contains("Partially checked.") && reply.contains("Fuentes consultadas"), "{reply}");
+    let next = Arc::new(Fake::new(|_, _, _| answer("Noted.")));
+    r.aether.set_native_runner_for(every_id(&next));
+    r.aether.assistant.set_engine("openai", false, 2).unwrap();
+    r.aether.say("What was found?").unwrap();
+    assert!(next.seen().prompt.contains("FOUND_ME"), "the cancelled turn lost its journal");
+    assert_eq!(reader.runs.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn the_idle_timeout_ends_the_turn_with_what_was_read_or_with_the_plain_fallback() {
     let r = rig(true);
     let folder = r.folder();
     let slow = Fake::new(move |mcp, cancel, _| {
@@ -805,7 +896,7 @@ fn the_wall_clock_ends_the_turn_with_what_was_read_or_with_the_plain_fallback() 
     let started = Instant::now();
     let text = r.aether.native_turn_within(&input("lee", ""), &slow, Duration::from_millis(300)).unwrap();
     assert!(started.elapsed() < Duration::from_secs(10));
-    assert_eq!(slow.seen().wall_clock, Duration::from_millis(300), "the runner is told its budget");
+    assert_eq!(slow.seen().idle_timeout, Duration::from_millis(300), "the runner is told its budget");
     assert!(text.starts_with("Me quedé sin tiempo antes de concluir.") && text.contains("Límite: tiempo agotado") && text.contains("### Fuentes consultadas"), "{text}");
     assert_eq!(r.final_says(), [text]);
 
@@ -972,7 +1063,7 @@ fn an_acting_call_asks_stores_the_pending_op_and_ends_the_turn_on_the_question_w
 }
 
 #[test]
-fn the_question_wins_over_what_the_model_says_after_it_the_wall_clock_and_a_runner_that_ends_normally() {
+fn the_question_wins_over_what_the_model_says_after_it_the_idle_timeout_and_a_runner_that_ends_normally() {
     let r = rig(true);
     add_root(&r);
     let args = new_project(&r, "nuevo");

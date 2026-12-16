@@ -194,7 +194,7 @@ fn run_with_tool(wire: Wire, steps: Vec<Step>, s: Setup, tool: &'static str) -> 
     let bridge = Bridge::with_tool(cancel.clone(), s.cancel_on_call, tool);
     let mock = Mock::new(wire, steps);
     let deltas = Mutex::new(Vec::new());
-    let req = NativeRequest { system: "SYSTEM", prompt: "PROMPT", mcp_config: bridge.config(), max_turns: s.max_turns, wall_clock: s.wall_clock, model: None, effort: s.effort, images: &s.images };
+    let req = NativeRequest { system: "SYSTEM", prompt: "PROMPT", mcp_config: bridge.config(), max_turns: s.max_turns, idle: s.wall_clock.into(), model: None, effort: s.effort, images: &s.images };
     let began = Instant::now();
     let result = runner(wire, &mock.url, None).run_native(&req, &cancel, &|t| deltas.lock().unwrap().push(t.to_owned()));
     let elapsed = began.elapsed();
@@ -547,7 +547,7 @@ fn local_http_errors_are_the_local_servers_fixed_wording_and_no_key_is_needed() 
     // Unlike every other wire, a source with no key does not stop the run.
     let bridge = Bridge::start(Arc::new(AtomicBool::new(false)), false);
     let mock = Mock::new(Wire::Local, vec![ok(says(Wire::Local, "ok", 1, 1))]);
-    let req = NativeRequest { system: "S", prompt: "P", mcp_config: bridge.config(), max_turns: 20, wall_clock: Duration::from_secs(5), model: None, effort: None, images: &[] };
+    let req = NativeRequest { system: "S", prompt: "P", mcp_config: bridge.config(), max_turns: 20, idle: Duration::from_secs(5).into(), model: None, effort: None, images: &[] };
     let keyless = ApiNativeRunner::new(Wire::Local, Arc::new(|| None), &mock.url, model(Wire::Local), None);
     assert_eq!(keyless.run_native(&req, &AtomicBool::new(false), &|_| {}).unwrap().text, "ok");
     assert_eq!(mock.requests().len(), 1);
@@ -584,7 +584,7 @@ fn a_keyed_compat_wire_without_a_key_sends_nothing_and_says_which_key_is_missing
     let wire = keyed_wire();
     let bridge = Bridge::start(Arc::new(AtomicBool::new(false)), false);
     let mock = Mock::new(wire, vec![ok(says(wire, "ok", 1, 1))]);
-    let req = NativeRequest { system: "S", prompt: "P", mcp_config: bridge.config(), max_turns: 20, wall_clock: Duration::from_secs(5), model: None, effort: None, images: &[] };
+    let req = NativeRequest { system: "S", prompt: "P", mcp_config: bridge.config(), max_turns: 20, idle: Duration::from_secs(5).into(), model: None, effort: None, images: &[] };
     let keyless = ApiNativeRunner::new(wire, Arc::new(|| None), &mock.url, model(wire), None);
     let error = keyless.run_native(&req, &AtomicBool::new(false), &|_| {}).err().expect("a keyed run without a key fails");
     assert_eq!((error.code, error.message.as_str()), ("no_key", "Sin API key de TestCloud. Usa /key testcompat o /setup."));
@@ -759,7 +759,7 @@ fn cancel_while_the_model_streams_returns_promptly() {
         let cancel = Arc::new(AtomicBool::new(false));
         let bridge = Bridge::start(cancel.clone(), false);
         let mock = Mock::new(wire, vec![Step { status: 200, body: says(wire, "tarde", 1, 1), delay: Duration::from_millis(1200) }]);
-        let req = NativeRequest { system: "S", prompt: "P", mcp_config: bridge.config(), max_turns: 20, wall_clock: Duration::from_secs(20), model: None, effort: None, images: &[] };
+        let req = NativeRequest { system: "S", prompt: "P", mcp_config: bridge.config(), max_turns: 20, idle: Duration::from_secs(20).into(), model: None, effort: None, images: &[] };
         let flag = cancel.clone();
         let trigger = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(200)); flag.store(true, Ordering::SeqCst); });
         let started = Instant::now();
@@ -775,7 +775,7 @@ fn a_run_that_starts_cancelled_sends_nothing() {
     let cancel = Arc::new(AtomicBool::new(true));
     let bridge = Bridge::start(cancel.clone(), false);
     let mock = Mock::new(Wire::Anthropic, vec![ok(says(Wire::Anthropic, "no", 1, 1))]);
-    let req = NativeRequest { system: "S", prompt: "P", mcp_config: bridge.config(), max_turns: 20, wall_clock: Duration::from_secs(20), model: None, effort: None, images: &[] };
+    let req = NativeRequest { system: "S", prompt: "P", mcp_config: bridge.config(), max_turns: 20, idle: Duration::from_secs(20).into(), model: None, effort: None, images: &[] };
     let result = runner(Wire::Anthropic, &mock.url, None).run_native(&req, &cancel, &|_| {});
     assert_eq!(result.err().map(|e| e.code), Some("cancelled"));
     assert!(mock.requests().is_empty());
@@ -825,7 +825,7 @@ fn a_missing_key_is_the_providers_no_key_and_nothing_is_sent() {
         let cancel = AtomicBool::new(false);
         let bridge = Bridge::start(Arc::new(AtomicBool::new(false)), false);
         let mock = Mock::new(wire, vec![]);
-        let req = NativeRequest { system: "S", prompt: "P", mcp_config: bridge.config(), max_turns: 20, wall_clock: Duration::from_secs(5), model: None, effort: None, images: &[] };
+        let req = NativeRequest { system: "S", prompt: "P", mcp_config: bridge.config(), max_turns: 20, idle: Duration::from_secs(5).into(), model: None, effort: None, images: &[] };
         let none = ApiNativeRunner::new(wire, Arc::new(|| Some("  ".to_owned())), &mock.url, model(wire), None);
         let err = none.run_native(&req, &cancel, &|_| {}).err().unwrap();
         assert_eq!(err.code, "no_key", "{wire:?}");
@@ -837,7 +837,7 @@ fn a_missing_key_is_the_providers_no_key_and_nothing_is_sent() {
 fn a_bridge_that_cannot_be_reached_is_a_provider_error_and_nothing_is_sent() {
     let mock = Mock::new(Wire::OpenAi, vec![ok(says(Wire::OpenAi, "no", 1, 1))]);
     let config = mcp_bridge::mcp_config(std::path::Path::new("aether-tui"), "aether-mcp-nonexistent0", "token");
-    let req = NativeRequest { system: "S", prompt: "P", mcp_config: config, max_turns: 20, wall_clock: Duration::from_secs(5), model: None, effort: None, images: &[] };
+    let req = NativeRequest { system: "S", prompt: "P", mcp_config: config, max_turns: 20, idle: Duration::from_secs(5).into(), model: None, effort: None, images: &[] };
     let err = runner(Wire::OpenAi, &mock.url, None).run_native(&req, &AtomicBool::new(false), &|_| {}).err().unwrap();
     assert_eq!(err.code, "provider");
     assert!(mock.requests().is_empty());
@@ -896,7 +896,7 @@ fn anthropic_effort_and_a_model_override_come_from_the_request_only_when_valid()
     let cancel = AtomicBool::new(false);
     let bridge = Bridge::start(Arc::new(AtomicBool::new(false)), false);
     let mock = Mock::new(Wire::Anthropic, vec![ok(says(Wire::Anthropic, "ok", 1, 1))]);
-    let req = NativeRequest { system: "S", prompt: "P", mcp_config: bridge.config(), max_turns: 5, wall_clock: Duration::from_secs(5), model: Some("claude-other"), effort: Some("not-an-effort"), images: &[] };
+    let req = NativeRequest { system: "S", prompt: "P", mcp_config: bridge.config(), max_turns: 5, idle: Duration::from_secs(5).into(), model: Some("claude-other"), effort: Some("not-an-effort"), images: &[] };
     runner(Wire::Anthropic, &mock.url, None).run_native(&req, &cancel, &|_| {}).unwrap();
     let body = &mock.requests()[0];
     assert_eq!(body["model"], "claude-other");
@@ -1016,7 +1016,7 @@ fn live(provider: Option<std::sync::Arc<dyn crate::assistant::Provider>>, label:
     let bridge = Bridge::start(cancel.clone(), false);
     let req = NativeRequest {
         system: "Eres una prueba. Usa la herramienta `echo` exactamente una vez con msg=\"ping\" y luego responde solo con la palabra que devolvió.",
-        prompt: "Llama a echo con msg ping.", mcp_config: bridge.config(), max_turns: 4, wall_clock: Duration::from_secs(90), model: None, effort: None, images: &[],
+        prompt: "Llama a echo con msg ping.", mcp_config: bridge.config(), max_turns: 4, idle: Duration::from_secs(90).into(), model: None, effort: None, images: &[],
     };
     let answer = runner.run_native(&req, &cancel, &|_| {}).unwrap_or_else(|e| panic!("{label}: {} {}", e.code, e.message));
     assert_eq!(bridge.calls().first().map(|c| c.0.as_str()), Some("echo"), "{label}");
@@ -1051,7 +1051,7 @@ fn every_answered_request_goes_to_the_call_hook_once_and_a_failed_one_to_none() 
         let cancel = Arc::new(AtomicBool::new(false));
         let bridge = Bridge::start(cancel.clone(), false);
         let mock = Mock::new(wire, vec![ok(calls(wire, "", "call_1", "echo", &["{\"msg\":\"hola\"}"], 10, 3)), ok(says(wire, "Listo.", 20, 4))]);
-        let req = NativeRequest { system: "S", prompt: "P", mcp_config: bridge.config(), max_turns: 20, wall_clock: Duration::from_secs(20), model: None, effort: None, images: &[] };
+        let req = NativeRequest { system: "S", prompt: "P", mcp_config: bridge.config(), max_turns: 20, idle: Duration::from_secs(20).into(), model: None, effort: None, images: &[] };
         runner(wire, &mock.url, None).with_call_hook(hook.clone()).run_native(&req, &cancel, &|_| {}).unwrap();
         assert_eq!(*seen.lock().unwrap(), [(model(wire).to_owned(), Some(10), Some(3)), (model(wire).to_owned(), Some(20), Some(4))], "{wire:?}: one call per request, as the envelope counts calls");
         seen.lock().unwrap().clear();
@@ -1068,7 +1068,7 @@ fn deepseek_requests_land_in_its_spend_log_and_in_the_unified_usage_log_once_eac
     let bridge = Bridge::start(cancel.clone(), false);
     let wire = Wire::Deepseek;
     let mock = Mock::new(wire, vec![ok(calls(wire, "", "call_1", "echo", &["{\"msg\":\"hola\"}"], 10, 3)), ok(says(wire, "Listo.", 20, 4))]);
-    let req = NativeRequest { system: "S", prompt: "P", mcp_config: bridge.config(), max_turns: 20, wall_clock: Duration::from_secs(20), model: None, effort: None, images: &[] };
+    let req = NativeRequest { system: "S", prompt: "P", mcp_config: bridge.config(), max_turns: 20, idle: Duration::from_secs(20).into(), model: None, effort: None, images: &[] };
     runner(wire, &mock.url, None).with_spend(spend.clone()).run_native(&req, &cancel, &|_| {}).unwrap();
     assert_eq!(spend.since(0).calls, 2, "the legacy spend log, as the envelope's calls");
     let rows = spend.usage_log().by_provider(0);
@@ -1105,7 +1105,7 @@ fn live_local_run(runner: ApiNativeRunner, host: &Arc<LiveHost>, system: &str, p
     let runner = runner.with_call_hook(Arc::new(move |_, usage| log.lock().unwrap().push(usage.clone())));
     let req = NativeRequest {
         system, prompt, mcp_config: mcp_bridge::mcp_config(std::path::Path::new("aether-tui"), &label, &token),
-        max_turns, wall_clock: Duration::from_secs(900), model: None, effort: None, images: &[],
+        max_turns, idle: Duration::from_secs(900).into(), model: None, effort: None, images: &[],
     };
     let cancel = AtomicBool::new(false);
     let began = Instant::now();

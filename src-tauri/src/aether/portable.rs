@@ -88,6 +88,7 @@ struct Frame {
 
 #[derive(Default)]
 struct Journal {
+    partial_saved: bool,
     recent: VecDeque<Frame>,
     pending: Option<Frame>,
     scope: Option<Scope>,
@@ -189,6 +190,7 @@ impl State {
         let volatile = !engine.saves_chat_text(chat.is_some() && db.is_some());
         let mut journal = self.0.lock().unwrap();
         journal.attachment = attachment;
+        journal.partial_saved = false;
         journal.pending = None;
         journal.scope = None;
         if !attachment || (persist_attachment && chat.is_some() && db.is_some() && !volatile) {
@@ -293,6 +295,12 @@ impl State {
     }
 
     pub fn attachment(&self) -> bool { self.0.lock().unwrap().attachment }
+
+    /// Only a locally published closing message can anchor an interrupted
+    /// exchange. A cancelled request or a provider ID alone is not an answer.
+    pub fn preserve_progress(&self) { self.0.lock().unwrap().partial_saved = true; }
+
+    pub fn progress_saved(&self) -> bool { self.0.lock().unwrap().partial_saved }
 
     /// Historical pictures occupy the tail. When an overflow drops the old
     /// turns, never send those bytes as part of the current user message.

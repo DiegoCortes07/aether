@@ -261,7 +261,7 @@ impl Lab {
 
     fn ask_within(&self, model: &str, chat: Option<&NativeSession>, cancel: &AtomicBool, wall_clock: Duration) -> (Result<NativeAnswer, AssistantError>, String) {
         let streamed = Mutex::new(String::new());
-        let req = NativeRequest { system: "SYSTEM RULES", prompt: "THE WHOLE HISTORY", mcp_config: relay(), max_turns: 4, wall_clock, model: Some(model), effort: None, images: &[] };
+        let req = NativeRequest { system: "SYSTEM RULES", prompt: "THE WHOLE HISTORY", mcp_config: relay(), max_turns: 4, idle: wall_clock.into(), model: Some(model), effort: None, images: &[] };
         let on_text = |text: &str| streamed.lock().unwrap().push_str(text);
         let result = match chat { Some(chat) => self.runner.run_chat(&req, cancel, &on_text, chat), None => self.runner.run_native(&req, cancel, &on_text) };
         (result, streamed.into_inner().unwrap())
@@ -417,7 +417,7 @@ fn images_go_as_acp_blocks_only_to_an_opencode_that_says_it_takes_them() {
     let images = [images::ImageInput { media_type: "image/png", bytes: b"abc".to_vec() }];
     let asked = |scenario: &str| {
         let lab = Lab::new(scenario);
-        let req = NativeRequest { system: "SYSTEM RULES", prompt: "¿QUÉ VES?", mcp_config: relay(), max_turns: 4, wall_clock: MINUTE, model: Some(MODEL), effort: None, images: &images };
+        let req = NativeRequest { system: "SYSTEM RULES", prompt: "¿QUÉ VES?", mcp_config: relay(), max_turns: 4, idle: MINUTE.into(), model: Some(MODEL), effort: None, images: &images };
         lab.runner.run_native(&req, &AtomicBool::new(false), &|_| {}).unwrap();
         lab.log().iter().find(|l| l["method"] == "session/prompt").unwrap()["params"]["prompt"].clone()
     };

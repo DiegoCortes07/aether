@@ -475,7 +475,7 @@ impl NativeRunner for ApiNativeRunner {
     fn run_with_history(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync), history: &[HistoryTurn]) -> Result<NativeAnswer> {
         let wire = self.wire;
         let started = Instant::now();
-        let deadline = started + req.wall_clock;
+        let deadline = started + req.idle.limit();
         let check = || {
             if cancel.load(Ordering::SeqCst) { Err(wire.fail("cancelled")) }
             else if Instant::now() >= deadline { Err(wire.fail("timeout")) }

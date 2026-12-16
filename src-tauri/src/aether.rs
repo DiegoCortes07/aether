@@ -57,6 +57,7 @@ pub mod mcp_bridge;
 pub mod native_tools;
 /// A turn answered with native tool calls over the MCP bridge (odd/tasks/aether-mcp-native.md T2/T4/T5); `think_with_seed` branches into it in T6.
 pub(crate) mod native_turn;
+pub(crate) mod turn_progress;
 mod chat_session;
 mod chat_history;
 /// The images a chat message carries (aether-documents-and-images S4): loaded, checked and shaped for each wire.
@@ -2697,7 +2698,7 @@ impl Aether {
                 Err(why) => self.finish_turn(&why, save_transcript),
             },
         };
-        if !self.stop.load(Ordering::SeqCst) && self.question_expires().is_none() {
+        if (!self.stop.load(Ordering::SeqCst) || self.thread.portable.progress_saved()) && self.question_expires().is_none() {
             let turn_id = *self.current_turn_id.lock().unwrap();
             portable.complete(memory.as_deref(), turn_id);
         }
@@ -3778,13 +3779,17 @@ impl Aether {
     /// What a turn that stopped on a limit (`cancelado`, `tiempo agotado`, `límite de pasos`) answers: just `opening` while no
     /// tool returned anything; after that, the limit, the rows of what really arrived and the safe reference to resume it.
     fn stopped(&self, sources: &response::Sources, omitted: bool, shortened: bool, opening: &str, limit: &str) -> String {
+        sources.finish(&self.stop_notice(sources, opening, limit), omitted, shortened)
+    }
+
+    fn stop_notice(&self, sources: &response::Sources, opening: &str, limit: &str) -> String {
         if sources.is_empty() { return opening.to_owned(); }
         let hint = match self.thread.continuation(self.conversation_key().as_ref()) {
             Some(thread::Continuation::File { rel_path, requested_start, requested_end, cursor, .. }) => format!(
                 " Para seguir: pídeme continuar `{rel_path}` (líneas {requested_start}-{requested_end}, cursor `{cursor}`; se revalida antes de leer)."),
             None => " Pídeme retomarlo para consultar de nuevo lo que falta.".to_owned(),
         };
-        sources.finish(&format!("{opening} Límite: {limit}. Esto es solo lo que alcancé a consultar; no verifiqué el resto.{hint}"), omitted, shortened)
+        format!("{opening} Límite: {limit}. Esto es solo lo que alcancé a consultar; no verifiqué el resto.{hint}")
     }
 
     /// The thread's own continuation, only while this turn is bound to the worktree it belongs to: safe references

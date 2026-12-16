@@ -76,8 +76,12 @@ CLIs and typed adapters share a compact list of recent file findings with
 `[tN]` references, newest first, so a switch need not repeat the same read.
 Shell commands, cursor handles, terminal dumps, private memory content and
 approval cards are not copied into it. Historical calls are evidence, never
-work to execute. Undo and forget remove the matching records. Cancellation
-and errors discard the pending frame. Unbound direct API answers do not
+work to execute. Undo and forget remove the matching records. A stop or
+stall with visible progress saves a partial answer, outstanding work and
+source receipts together. An empty cancellation, unresolved confirmation
+or unacknowledged provider request cannot advance a native cursor. A clean
+terminal response accepted just before a stop can still advance it.
+Unbound direct API answers do not
 become durable turns. As with chat text, redaction is not encryption.
 
 After a restart the database supplies saved visible messages, pins, extracts
