@@ -419,20 +419,74 @@ fn cross_ecosystem_json_lock_compatible_with_node_verify_script() {
         verify_mjs.to_string_lossy().replace('\\', "/")
     );
 
-    let child = Command::new("node")
+    let mut child = Command::new("node")
         .args(["--input-type=module", "-e", &node_code])
         .env("TEST_SEM_DIR", &dir)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .expect("node must be available to run cross-ecosystem test");
 
-    thread::sleep(Duration::from_millis(250));
+    // Keep holding the slot until Node reports that it is waiting for us, so a slow
+    // Node startup can never race the release and skip the wait message.
+    let (tx, rx) = mpsc::channel();
+    let mut child_stderr = child.stderr.take().expect("piped stderr");
+    let stderr_reader = thread::spawn(move || {
+        let mut reader = BufReader::new(&mut child_stderr);
+        loop {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if tx.send(line).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let mut stderr = String::new();
+    let mut timed_out = false;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(remaining) {
+            Ok(line) => {
+                stderr.push_str(&line);
+                if line.contains("Esperando turno de compilación") {
+                    break;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                timed_out = true;
+                break;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
     drop(guard);
 
-    let output = child.wait_with_output().unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(output.status.success(), "node waiter failed: {stderr}");
+    if timed_out {
+        let _ = child.kill();
+    } else {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(remaining) {
+                Ok(line) => stderr.push_str(&line),
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let _ = child.kill();
+                    break;
+                }
+            }
+        }
+    }
+    let status = child.wait().unwrap();
+    stderr_reader.join().unwrap();
+
+    assert!(status.success(), "node waiter failed: {stderr}");
     assert!(
         stderr.contains(&format!("PID {}, rust-holder", std::process::id())),
         "expected Node to parse Rust JSON lock and wait visibly, got stderr:\n{stderr}"
