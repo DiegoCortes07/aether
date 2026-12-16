@@ -1,22 +1,25 @@
-# Automatic chat compaction
+# Qué ocurre cuando un chat se hace largo
 
-Saved chats compact without a command. Before either transport runs, Aether
-estimates text tokens from UTF-8 and combines this estimate with the most
-recent reported input usage for the current scope. The transport byte cap,
-model profile, current request, catalog, reply and safety margins still apply.
-The estimate is not the provider's tokenizer or a promise that every prompt fits.
+El historial que ves y el contexto que cabe en una llamada no son lo mismo. AETHER acorta la entrada del modelo para reservar espacio a la pregunta y a la respuesta. **La compactación automática no edita la transcripción guardada.**
 
-When the session is under pressure, or history reaches the end of its visible
-window, Aether keeps the latest complete exchanges and a bounded extract from
-the earlier prefix. The first request, selected decisions and instructions,
-and scoped read labels can survive. A large imported chat samples both ends
-of the older prefix. This is **partial context**: it does not reconstruct every
-detail and uses no extra inference. Ask for exact originals when they matter.
+## Elige según lo que quieras conservar
 
-Each chat and policy scope has a separate rolling cache. Live pins stay
-separate. Deleting transcript rows invalidates derived state; writing requires
-a current user-row anchor so a late completion cannot undo a deletion.
-Explicit recalls and short chats keep the existing path, and the transcript
-is never rewritten. Manual `/compact` still opens a new summarized chat.
+| Necesidad | Qué hacer | Resultado |
+|---|---|---|
+| Seguir con el mismo hilo | Continúa escribiendo. | AETHER ajusta la ventana localmente; no requiere por defecto una llamada extra. |
+| Empezar con una síntesis deliberada | `/compact` | Pide un resumen al modelo y abre otra conversación con el resumen y los hechos fijados. Consume una llamada. |
+| Empezar sin arrastrar el tema | `/reset` | Abre otra conversación sin resumir. |
+| Volver al original guardado | `/resume` | Recupera el chat que elijas, no todos los turnos que solo existían en RAM. |
+| Probar una alternativa desde un mensaje | [`/fork` o `/clone`](chat-branches.md) | Crea otra rama de conversación sin cambiar la original. |
+| Añadir síntesis incremental a la reducción automática | [`/synthesis on`](semantic-compact.md) | Habilita llamadas adicionales solo cuando se cumplen las condiciones. |
 
-See also: [verifiable-memory.md](verifiable-memory.md).
+## Cómo se decide qué cabe
+
+1. Del presupuesto del motor se reservan espacio de respuesta, margen, herramientas y mensaje actual. La estimación de tokens sirve para decidir el recorte; no es el contador de facturación.
+2. Si la ventana se llena o el uso anterior fue elevado, se conservan los mensajes recientes que caben. En una conversación guardada puede adelantarse la preparación del tramo antiguo antes de que desaparezca de la ventana.
+3. La parte anterior puede aportar estado de trabajo, evidencia pertinente y un resumen local de extractos de hasta **4096 bytes**. Se identifican como datos parciales, no como instrucciones. Una corrección reciente tiene preferencia.
+4. Si no hay espacio para todos los bloques se reduce lo enviado. La solicitud expresa de [originales](portable-conversation.md) sigue un camino distinto para no convertir una cita en un resumen.
+
+Si el modelo pierde un detalle, pide el mensaje exacto o vuelve al chat guardado. Para conservar un dato breve de forma explícita puedes escribir `Fijar: el informe va en docs/`. Fijar un texto no otorga permisos ni verifica que siga vigente.
+
+Código: [presupuesto y extractos](../src-tauri/src/aether/context/compaction.rs), [priorización](../src-tauri/src/aether/context/retrieval.rs) y [estado de trabajo](../src-tauri/src/aether/context/work_state.rs).

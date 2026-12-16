@@ -1,17 +1,31 @@
-# Local semantic compaction
+# Síntesis incremental con IA
 
-Aether maintains a bounded, extractive conversation summary locally. It does not call a model to summarize, and the summary is partial context—not a transcript, quotation source, or durable user profile.
+La [compactación local](chat-compaction.md) funciona sin este ajuste. Activa la síntesis solo si quieres dedicar parte de la cuota del motor a resumir tramos antiguos de chats largos. Está **desactivada por defecto**.
 
-## What is retained
+| Comando | Efecto |
+|---|---|
+| `/synthesis` | Consulta el estado sin pedir un resumen. |
+| `/synthesis on` | Permite generar una nueva síntesis cuando haga falta. No la fuerza en ese momento. |
+| `/synthesis off` | Desactiva nuevas síntesis. No equivale a borrar la conversación. |
+| `/compact` | Operación manual distinta: encarga un resumen para empezar otro chat. |
 
-- The complete conversation remains in its existing authorized store; this summary is only a bounded prompt projection.
-- Long turns are redacted before excerpting or extracting candidates. Pins are separate, explicit user-saved facts and keep their existing limits.
-- Short local rules recognize common goal, decision, restriction, pending-work, and numbered-list cues. Candidate lines preserve role/proposal markers; assistant statements are explicitly not user intent.
-- Common example and hypothetical markers in English and Spanish suppress semantic extraction from that line. The original sanitized excerpt can still appear in the rolling summary.
-- Corrections receive higher retention priority than ordinary candidates. Newer turns and pinned facts remain protected by the existing bounded trimming rules.
+## Cuándo hay una llamada adicional
 
-## Limits and recovery
+Durante la compactación de un chat guardado se puede invocar **una vez por turno** a `deepseek`, `anthropic-api` u `openai-api`, si el motor activo y su proveedor de texto lo permiten. No se delega la síntesis en una CLI que pueda ejecutar herramientas. La presión se calcula sobre el presupuesto de contexto disponible, no sobre tu cuota mensual.
 
-This is a portable heuristic, not model-based semantic understanding. It can miss paraphrases or misclassify unrecognized wording. Older unqualified `Memory:` entries are legacy candidates with no trustworthy role provenance; do not treat them as an explicit user preference. If a summary update cannot be persisted, the prior stored conversation-memory row remains the recovery source; Aether does not replace it with a generated fallback. Rebuild remains possible from the retained authorized turns.
+| Ocupación estimada | Material nuevo necesario |
+|---|---|
+| Menos del 70 % | No se inicia otra síntesis. |
+| Desde el 70 % hasta menos del 85 % | Al menos 16 filas **y** 12 000 bytes nuevos. |
+| Desde el 85 % hasta menos del 95 % | Al menos 8 filas **y** 6000 bytes nuevos. |
+| Desde el 95 % o sin presupuesto | No se inicia otra inferencia. Se prioriza la pregunta actual. |
 
-See also: [verifiable-memory.md](verifiable-memory.md).
+Los umbrales no garantizan una llamada: además deben caber las fuentes y existir un tramo pendiente. La preparación considera como máximo 400 filas, limita la petición a la mitad de la entrada disponible del proveedor o 48 KiB, lo que sea menor, y acota la espera a 60 segundos como máximo.
+
+## Cómo comprobar el resultado
+
+Las notas deben citar las filas de origen con marcas como `[t12]`. AETHER valida referencias y tamaño, filtra datos sensibles y comprueba que las filas no hayan cambiado mientras esperaba. No se aceptan concesiones de permiso como parte de una síntesis. La validación de una referencia no demuestra que toda conclusión sea correcta: consulta [la evidencia original](verifiable-memory.md).
+
+Si la petición falla, se cancela o se descarta, siguen disponibles los extractos locales y la última síntesis válida aplicable. Un intervalo descartado no se reintenta en cada turno. No hace falta repetir la petición del usuario para mantener la conversación.
+
+Código: [niveles de presión](../src-tauri/src/aether/context/pressure.rs), [generación y validación](../src-tauri/src/aether/context/synthesis.rs) y [uso del resumen](../src-tauri/src/aether/context/compaction.rs).
