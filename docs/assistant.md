@@ -9,6 +9,25 @@ El radar muestra actividad de agentes. **AETHER es el chat** que puede consultar
 3. Activa `/plan on`. Pide, por ejemplo: «En la sesión seleccionada, ¿qué falló en la última prueba? Cita la salida y distingue lo que sigue pendiente». Una sesión observada puede aportar trazas sin dar acceso al teclado.
 4. Comprueba la respuesta en la [sesión](adapters.md), la [terminal](terminal-host.md) o los [cambios](aether-changes.md). Si faltan datos, pide la fuente concreta. Cuando quieras proponer acciones, sal con `/plan off`.
 
+## Consultar el estado con una sola llamada al modelo
+
+En el chat general, sin seleccionar una sesión, prueba estas preguntas de texto:
+
+| Pregunta | Datos que recibe el modelo |
+|---|---|
+| «¿Qué agentes están activos y en qué proyectos?» | Proyecto, agente y antigüedad del último estado. Las esperas y los errores tienen prioridad. |
+| «¿En qué proyectos están trabajando mis agentes?» | Solo sesiones trabajando o ejecutando una herramienta. |
+| «¿Qué agentes esperan mi permiso?» | Esperas de permiso observadas, sin concederlo. |
+| «¿Qué terminales tengo abiertas en Aether?» | La última lista reciente del host de Aether, no las terminales externas. |
+
+**La IA redacta la respuesta.** Si el radar ya tiene los datos, AETHER envía una solicitud breve al modelo elegido, sin volver a leer las conversaciones, abrir archivos ni consultar pantallas. No hay herramientas disponibles en ese paso. Si el modelo no puede responder, verás el error, no un inventario automático.
+
+Para las preguntas sobre agentes se usan las sesiones principales visibles con actividad en las últimas dos horas. El modelo recibe el total y hasta 16 observaciones. «Hace 8 s» indica cuándo se observó el estado, no cuánto ha durado ni si sigue vigente.
+
+Si dos proyectos distintos se llaman igual, AETHER conserva el contexto completo para no confundirlos, incluso si solo uno espera permiso. También mantiene el flujo habitual si falta evidencia, usas voz, adjuntas archivos, estás en modo plan o pides una explicación, otra fecha o una acción. No tomes la falta de observaciones como prueba de que no hay actividad.
+
+[Medición de latencia con OpenCode, Codex y Anthropic API](perf/chat-status-latency.md).
+
 ## Cómo elegir el flujo
 
 | Quieres… | Prueba… | Límite importante |

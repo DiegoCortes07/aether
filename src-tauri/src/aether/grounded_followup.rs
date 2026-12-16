@@ -82,9 +82,9 @@ fn memory_clarification(user: &str, reason: Option<&str>) -> String {
 
 // Tool arguments, shell commands, outputs and errors are not prompt evidence. A narrowly
 // shaped relative edit path is useful to place activity without sending absolute or hidden paths.
-fn edit_path(event: &AgentEvent) -> Option<String> {
-    if !matches!(event.tool.as_deref(), Some("Edit" | "Write" | "apply_patch")) { return None; }
-    let detail = event.detail.as_deref()?;
+pub(super) fn edit_path(tool: Option<&str>, detail: Option<&str>) -> Option<String> {
+    if !matches!(tool, Some("Edit" | "Write" | "apply_patch")) { return None; }
+    let detail = detail?;
     if detail.len() > 200 || !detail.contains('.') || detail.split(['/', '\\']).any(|part| {
         part.is_empty() || part.starts_with('.') || !part.chars().all(|c| c.is_ascii_alphanumeric() || "_-.".contains(c))
     }) { return None; }
@@ -175,7 +175,8 @@ impl Aether {
             let now = crate::collector::now_ms();
             scoped().filter(|e| matches!(e.kind, Kind::ToolStart | Kind::ToolEnd | Kind::TurnEnd | Kind::SessionEnd | Kind::Error))
                 .take(MAX_ACTIVITY).enumerate().map(|(index, e)| {
-                    let mut row = json!({"kind": e.kind, "at_ms": e.ts, "status": e.status, "edit_path": edit_path(e)});
+                    let mut row = json!({"kind": e.kind, "at_ms": e.ts, "status": e.status,
+                        "edit_path": edit_path(e.tool.as_deref(), e.detail.as_deref())});
                     if index == 0 && e.ts != 0 {
                         if let Some(age) = now.checked_sub(e.ts) { row["seconds_ago"] = json!(age / 1_000); }
                     }

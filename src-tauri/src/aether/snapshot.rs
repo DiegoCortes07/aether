@@ -25,6 +25,11 @@ pub(super) struct Data {
 }
 
 impl Data {
+    pub(super) fn fresh_host_age(&self) -> Option<Duration> {
+        let age = self.host_observed?.1.elapsed();
+        (!self.host_failed && age <= STALE).then_some(age)
+    }
+
     fn describe(name: &str, observed: Option<(u64, Instant)>, failed: bool) -> String {
         match observed {
             None if failed => format!("{name}: unavailable; sin datos"),

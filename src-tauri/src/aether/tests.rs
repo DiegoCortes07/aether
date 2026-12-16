@@ -16,6 +16,7 @@ mod pipeline_tools_tests;
 mod project_answers_tests;
 mod direct_investigation;
 mod grounded_followup;
+mod status_brief;
 mod web_research_tests;
 mod web_research_intent_tests;
 mod topic_change_tests;
@@ -348,6 +349,8 @@ impl Terminals for SlowHost {
 #[test]
 fn first_provider_request_does_not_wait_for_host_discovery() {
     let r = rig(&[r#"{"say":"ok"}"#], none());
+    // Production enables prefetch. Even with a resolved folder, this turn needs no live screen.
+    r.aether.set_prefetch(true);
     let (entered_tx, entered_rx) = std::sync::mpsc::channel();
     let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
     r.aether.assistant.set_terminals(Arc::new(SlowHost { inner: r.host.clone(), entered: entered_tx, gate: gate.clone(), fail: false }));
@@ -362,7 +365,9 @@ fn first_provider_request_does_not_wait_for_host_discovery() {
     let result = turn.join().unwrap();
     assert!(entered, "host discovery did not start");
     assert!(reached_provider, "provider waited for blocked host discovery");
-    assert!(result.is_ok());
+    assert_eq!(result.unwrap().reply, "ok");
+    assert_eq!(r.prompts().len(), 1);
+    assert!(r.host.tail_calls().is_empty());
 }
 
 #[test]
@@ -7101,6 +7106,13 @@ fn envelope_stall_retains_only_visible_draft_without_a_blind_retry() {
     assert!(text.contains("Primera pista") && !text.contains("REPLACEMENT"), "{text}");
     assert!(fallback.prompts().is_empty());
     assert_eq!(p.0.load(Ordering::SeqCst), 2);
+
+    let inventory = rig_with(p.clone(), r.seq.clone(), none());
+    let text = inventory.aether.say("¿Cómo van mis agentes?").unwrap().reply;
+    assert!(text.contains("Primera pista") && text.contains("Pendiente"), "{text}");
+    assert!(!text.contains("HIDDEN") && !text.contains("DO_NOT_DISPATCH"));
+    assert_eq!(inventory.says(), [text]);
+    assert_eq!(p.0.load(Ordering::SeqCst), 3);
 }
 
 #[test]

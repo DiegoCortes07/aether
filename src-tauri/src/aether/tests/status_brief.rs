@@ -1,0 +1,203 @@
+use super::*;
+
+fn roster() -> Rig {
+    let seq = Arc::new(Seq {
+        replies: Mutex::new(VecDeque::from([r#"{"say":"Mi síntesis: Luna necesita permiso."}"#.to_owned()])),
+        prompts: Mutex::new(vec![]),
+    });
+    let r = rig_events(seq.clone(), seq, none(), |store, _| {
+        let now = crate::collector::now_ms();
+        let mut edit = ev(Agent::Codex, "editing", Kind::ToolStart, now - 4_000, Some("C:/demo/Atlas"), None);
+        edit.tool = Some("Edit".into());
+        edit.detail = Some("PRIVATE_ARGUMENT".into());
+        store.push(edit);
+        store.push(ev(Agent::Opencode, "waiting", Kind::PermissionRequest, now - 8_000, Some("C:/demo/Luna"), Some("PRIVATE_REQUEST")));
+        store.push(ev(Agent::Claude, "old", Kind::Prompt, now - crate::assistant::LIVE_WINDOW_MS - 1, Some("Ancient"), None));
+        store.push(ev(Agent::Claude, "future", Kind::Prompt, now + 60_000, Some("Future"), None));
+        store.push(ev(Agent::Claude, "done", Kind::SessionEnd, now, Some("Over"), None));
+        store.push(ev(Agent::Codex, "invisible", Kind::Prompt, now, Some("Hidden"), None));
+        let mut child = ev(Agent::Claude, "child", Kind::Prompt, now, Some("Child"), None);
+        child.parent_session_id = Some("editing".into());
+        store.push(child);
+        store.push(ev(Agent::Opencode, "unknown", Kind::Prompt, now, None, None));
+    });
+    r.memory.hide_agent("invisible", 5).unwrap();
+    r
+}
+
+#[test]
+fn the_model_writes_the_inventory_from_one_compact_request_without_reads() {
+    let r = roster();
+    r.aether.set_prefetch(true);
+    r.aether.set_force_envelope(false);
+    r.aether.set_native_runner_for(Arc::new(|_: &str| panic!("a text-only answer needs no native tools")));
+    let question = "¿Qué agentes están activos y en qué proyectos?";
+    let answer = r.aether.say(question).unwrap().reply;
+    assert_eq!(answer, "Mi síntesis: Luna necesita permiso.");
+    let prompts = r.prompts();
+    assert_eq!(prompts.len(), 1);
+    let prompt = &prompts[0];
+    assert!(prompt.len() < 2_500 && prompt.contains("steps=1"), "{prompt}");
+    for fact in [question, "OpenCode", "Luna", "waiting-permission", "Codex", "Atlas", "Edit", "seconds_ago", "Claude Code"] {
+        assert!(prompt.contains(fact), "{fact}: {prompt}");
+    }
+    assert!(prompt.contains(r#""project":null"#) && prompt.contains("not a duration"), "{prompt}");
+    for excluded in ["Ancient", "Future", "Over", "Hidden", "Child", "PRIVATE_", "C:/demo", "session_read", "agent_tree", r#""omitted":0"#] {
+        assert!(!prompt.contains(excluded), "{prompt}");
+    }
+    assert_eq!(r.says(), [answer.clone()]);
+    assert_eq!(r.aether.history().last().unwrap().text, answer);
+    let timing = r.aether.latency().unwrap();
+    assert_eq!(timing.call_chains.len(), 1);
+    assert!(!timing.call_chains[0].retry && timing.first_visible_event_ms.is_some());
+    assert!(r.host.tail_calls().is_empty());
+    assert!(!r.events().iter().any(|e| matches!(e, AetherEvent::Tool { .. })));
+}
+
+#[test]
+fn same_named_projects_keep_the_full_context_even_if_only_one_needs_attention() {
+    let seq = Arc::new(Seq { replies: Mutex::new(VecDeque::from([r#"{"say":"El permiso corresponde al segundo Atlas."}"#.into()])), prompts: Mutex::new(vec![]) });
+    let r = rig_events(seq.clone(), seq, none(), |store, _| {
+        let now = crate::collector::now_ms();
+        store.push(ev(Agent::Codex, "team-a", Kind::Prompt, now - 4_000, Some("C:/team-a/Atlas"), None));
+        store.push(ev(Agent::Codex, "team-b", Kind::PermissionRequest, now - 8_000, Some("C:/team-b/Atlas"), None));
+    });
+    for question in ["que agentes estan activos y en que proyectos", "¿Qué agentes esperan mi permiso?"] {
+        r.aether.say(question).unwrap();
+    }
+    let prompts = r.prompts();
+    assert_eq!(prompts.len(), 2);
+    for prompt in prompts {
+        assert!(prompt.starts_with(stable_prompt_prefix()));
+        assert!(prompt.contains("team-a") && prompt.contains("team-b"));
+    }
+}
+
+#[test]
+fn a_large_inventory_discloses_the_cut_and_keeps_permission_requests_first() {
+    let seq = Arc::new(Seq { replies: Mutex::new(VecDeque::from([r#"{"say":"Modelo: prioridad Luna"}"#.into()])), prompts: Mutex::new(vec![]) });
+    let r = rig_events(seq.clone(), seq, none(), |store, _| {
+        let now = crate::collector::now_ms();
+        for i in 0..16 {
+            store.push(ev(Agent::Codex, &format!("worker-{i}"), Kind::Prompt, now, Some("Atlas"), None));
+        }
+        store.push(ev(Agent::Claude, "waiting", Kind::PermissionRequest, now - 8_000, Some("Luna"), None));
+    });
+    assert_eq!(r.aether.say("¿Cómo van mis agentes?").unwrap().reply, "Modelo: prioridad Luna");
+    let prompt = &r.prompts()[0];
+    assert!(prompt.contains(r#""total":18"#) && prompt.contains(r#""omitted":2"#), "{prompt}");
+    assert!(prompt.find("Luna").unwrap() < prompt.find("Atlas").unwrap());
+}
+
+#[test]
+fn current_edit_names_only_a_safe_observed_file_not_the_command_or_folder() {
+    let seq = Arc::new(Seq { replies: Mutex::new(VecDeque::from([r#"{"say":"Modelo: index.md"}"#.into()])), prompts: Mutex::new(vec![]) });
+    let r = rig_events(seq.clone(), seq, none(), |store, _| {
+        for (id, tool, detail) in [("edit", "Edit", "drafts/index.md"), ("hidden", "Write", ".private/note.md"),
+            ("shell", "Bash", "release.sh"), ("absolute", "Edit", "C:/private/config.rs")] {
+            let mut e = ev(Agent::Claude, id, Kind::ToolStart, crate::collector::now_ms(), Some("Atlas"), None);
+            e.tool = Some(tool.into());
+            e.detail = Some(detail.into());
+            e.source = Some("gentle-shell".into());
+            store.push(e);
+        }
+        for kind in [Kind::ToolStart, Kind::ToolEnd] {
+            let mut e = ev(Agent::Claude, "closed", kind, crate::collector::now_ms(), Some("Atlas"), None);
+            e.tool = Some("Edit".into());
+            e.detail = Some("finished.rs".into());
+            e.call_id = Some("edit-done".into());
+            store.push(e);
+        }
+    });
+    assert_eq!(r.aether.say("¿Cómo van mis agentes?").unwrap().reply, "Modelo: index.md");
+    let prompt = &r.prompts()[0];
+    assert!(prompt.contains("Gentle Shell (Claude)") && prompt.contains("Atlas") && prompt.contains("index.md"), "{prompt}");
+    assert!(["drafts", "note.md", "release.sh", "config.rs", "finished.rs"].iter().all(|s| !prompt.contains(s)), "{prompt}");
+}
+
+#[test]
+fn permission_and_work_questions_select_different_observations() {
+    let r = roster();
+    r.aether.say("Que agentes esperan mi permiso?").unwrap();
+    r.aether.say("¿En qué proyectos están trabajando mis agentes?").unwrap();
+    let prompts = r.prompts();
+    assert_eq!(prompts.len(), 2);
+    assert!(prompts[0].contains("Luna") && !prompts[0].contains("Atlas"));
+    assert!(prompts[1].contains("Atlas") && !prompts[1].contains("Luna"));
+}
+
+#[test]
+fn only_a_fresh_host_snapshot_is_sufficient_for_compact_terminal_synthesis() {
+    let r = rig(&[r#"{"say":"El modelo ve una terminal."}"#, r#"{"say":"full turn"}"#], none());
+    assert!(r.aether.freeze_snapshot_for_test(Duration::from_secs(5)));
+    let question = "¿Qué terminales tengo abiertas en Aether?";
+    let mut data = r.aether.snapshot.get();
+    data.host_observed = Some((crate::collector::now_ms(), std::time::Instant::now()));
+    let mut hidden = data.terminals[0].clone();
+    hidden.id = "hidden".into();
+    hidden.linked_session_id = Some("invisible".into());
+    r.memory.hide_agent("invisible", 7).unwrap();
+    data.terminals.push(hidden);
+    r.aether.snapshot.set_for_test(data.clone());
+    assert_eq!(r.aether.say(question).unwrap().reply, "El modelo ve una terminal.");
+    let prompt = &r.prompts()[0];
+    assert!(prompt.contains("t-gs1") && prompt.contains("gentle-shell") && prompt.contains("Aether"), "{prompt}");
+    assert!(!prompt.contains("t-hidden") && prompt.len() < 2_500 && r.host.tail_calls().is_empty());
+    data.host_failed = true;
+    r.aether.snapshot.set_for_test(data.clone());
+    assert_eq!(r.aether.say(question).unwrap().reply, "full turn");
+    data.host_failed = false;
+    data.host_observed = Some((1, std::time::Instant::now() - Duration::from_secs(30)));
+    r.aether.snapshot.set_for_test(data);
+    assert_eq!(r.aether.say(question).unwrap().reply, "full turn");
+    let prompts = r.prompts();
+    assert_eq!(prompts.len(), 3);
+    assert!(prompts[1..].iter().all(|p| p.starts_with(stable_prompt_prefix())));
+}
+
+#[test]
+fn terminals_in_different_projects_with_the_same_name_keep_the_full_context() {
+    let r = rig(&[r#"{"say":"Dos terminales en carpetas distintas."}"#], none());
+    assert!(r.aether.freeze_snapshot_for_test(Duration::from_secs(5)));
+    let mut data = r.aether.snapshot.get();
+    data.host_observed = Some((crate::collector::now_ms(), std::time::Instant::now()));
+    data.terminals[0].cwd = "C:/team-a/Atlas".into();
+    let mut another = data.terminals[0].clone();
+    another.cwd = "C:/team-b/Atlas".into();
+    another.id = "other".into();
+    another.linked_session_id = None;
+    data.terminals.push(another);
+    r.aether.snapshot.set_for_test(data);
+    r.aether.say("¿Qué terminales tengo abiertas en Aether?").unwrap();
+    assert!(r.prompts()[0].starts_with(stable_prompt_prefix()));
+}
+
+#[test]
+fn missing_evidence_modifiers_actions_and_scoped_questions_keep_the_full_turn() {
+    let r = rig(&[r#"{"say":"full turn"}"#], none());
+    for question in ["¿Qué agentes esperan mi permiso?", "¿Cómo van mis agentes desde ayer?",
+        "¿Cómo van mis agentes? Detén a Codex.", "¿Cómo van mis agentes en Atlas?"] {
+        assert_eq!(r.aether.say(question).unwrap().reply, "full turn", "{question}");
+    }
+    let q = "¿Cómo van mis agentes?";
+    assert_eq!(r.aether.say_scoped(q, false, Some("radar-1")).unwrap().reply, "full turn");
+    assert_eq!(r.aether.say_with(q, true).unwrap().reply, "full turn");
+    r.aether.set_plan_mode(true);
+    assert_eq!(r.aether.say(q).unwrap().reply, "full turn");
+    assert_eq!(r.prompts().len(), 7);
+    assert!(r.prompts().iter().all(|p| p.starts_with(stable_prompt_prefix())));
+}
+
+#[test]
+fn an_inventory_never_dispatches_a_model_action_or_substitutes_a_local_answer() {
+    let r = rig(&[r#"{"say":"Done","calls":[{"tool":"session_read","args":{}}]}"#, r#"{"say":""}"#], none());
+    let before = serde_json::to_value(r.memory.settings()).unwrap();
+    for _ in 0..2 {
+        assert!(r.aether.say("que agentes estan activos y en que proyectos").is_err());
+    }
+    assert_eq!(r.prompts().len(), 2);
+    assert_eq!(before, serde_json::to_value(r.memory.settings()).unwrap());
+    assert!(r.host.log.lock().unwrap().is_empty());
+    assert!(r.says().is_empty() && r.host.tail_calls().is_empty());
+    assert!(!r.events().iter().any(|e| matches!(e, AetherEvent::Tool { .. } | AetherEvent::Confirm { .. })));
+}
