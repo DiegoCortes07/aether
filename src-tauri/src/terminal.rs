@@ -1,8 +1,8 @@
 //! Persistent embedded terminals.
 //!
-//! Interactive CLIs (Gentle Shell first) run inside ConPTYs owned by a separate
-//! *terminal host* process (`agent-radar.exe --terminal-host`). The host survives
-//! closing Radar, so sessions keep running; Radar only connects to it as a client.
+//! Interactive CLIs run in pseudoterminals (ConPTY on Windows) owned by a
+//! separate host process (`aether-tui --terminal-host`). The host survives
+//! closing the TUI, so sessions keep running; the TUI connects as a client.
 //! See `docs/terminal-host.md` for the protocol, security model and lifetime rules.
 
 pub mod base64;
