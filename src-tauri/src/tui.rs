@@ -2425,6 +2425,7 @@ where
     let mut burst_breaks = 0usize;
     // Coalesce queued input into a frame, without letting a permanently ready queue block the idle work.
     let mut dirty = false;
+    let mut local_batch = false;
     let mut drain_reads = 0;
     let mut refresh_radar = false;
     // When the loop last finished the work of an idle moment (the tick, the look at the attached pane's output). That
@@ -2636,6 +2637,7 @@ where
             Some(outcome) => Some(attached_outcome(outcome, &mut attached, &mut leaving, &mut state, panel.as_mut())),
             None => pane_action,
         };
+        let mut local_input = false;
         let action = match event {
             _ if pane_action.is_some() => pane_action.unwrap_or(Action::None),
             // A test script's Ctrl+C (`one_at_a_time`): the confirmed quit, with no frame for the first press.
@@ -2644,6 +2646,7 @@ where
             None if dirty => {
                 dirty = false;
                 drain_reads = 0;
+                let local_only = std::mem::take(&mut local_batch);
                 // Usually use the board and HUD already on screen. Explicit visibility commands may have changed
                 // the radar by now, so read it before acknowledging their input. Do not move the idle deadline.
                 if std::mem::take(&mut refresh_radar) {
@@ -2654,7 +2657,10 @@ where
                     panel.hold_selection(selection.as_ref().is_some_and(|s| s.dragging()));
                     panel.select_session(board.selected_session());
                     say_finished(panel, board.take_finished());
-                    panel.poll();
+                    // Paint edits and scrolling against the transcript already on screen. Draining
+                    // incoming text here would lay out the entire chat before showing the input.
+                    // Turn and idle polls keep their independent deadlines, even under steady input.
+                    if !local_only { panel.poll(); }
                     sync_launch_picker(&mut state, &mut picker, panel, board.manage.is_none());
                     panel.animate();
                     answer_requests(terminal, panel, &mut board, &mut state, &mut attached, &mut leaving, &mut selection, &host)?;
@@ -2995,7 +3001,13 @@ where
                         }
                     })
                 } else { false };
+                let editing = state.takes_paste_keys() && (matches!(keys::paste_key(key), Some(keys::PasteKey::Text(_)))
+                    || matches!(key.code, KeyCode::Backspace | KeyCode::Delete));
                 let action = if voice_key || special { Action::Redraw } else { match state.handle(key) {
+                    Action::Redraw if editing => {
+                        local_input = true;
+                        Action::Redraw
+                    }
                     Action::QuoteSelection => {
                         if let Some(s) = previous.as_mut().filter(|s| !s.is_empty()) {
                             if let Some(text) = panel.as_ref().and_then(|p| p.selected_answer(s)) {
@@ -3189,6 +3201,7 @@ where
                     Action::Window(win) => if board.window(win, detail_size_with(view.area, view.chat, view.input_rows, state.fit)) { Action::Window(win) } else { Action::None },
                     Action::ChatWheel(lines) => match panel.as_mut() {
                         Some(panel) => {
+                            local_input = true;
                             let before = panel.scroll_offset();
                             panel.scroll_by(lines);
                             // A held chat selection's free end goes under the pointer where the wheel turned; one that
@@ -3250,7 +3263,10 @@ where
                 }
                 if unselected && action == Action::None { Action::Redraw } else { action }
             }
-            Some(Event::Paste(text)) => paste_text(&mut state, &text),
+            Some(Event::Paste(text)) => {
+                local_input = state.takes_paste_keys();
+                paste_text(&mut state, &text)
+            }
             // The cells under a selection move with the layout, so a resize ends it.
             Some(Event::Resize(..)) => {
                 selection = None;
@@ -3442,6 +3458,7 @@ where
         preview_choice(&picker, &state);
         // Chat scroll keys (keys rule 6) move the AETHER view; the redraw below shows it.
         if let (Action::ChatScroll(scroll), Some(panel)) = (&action, panel.as_mut()) {
+            local_input = true;
             panel.scroll(*scroll);
         }
         if let (Action::ToggleToolDetail, Some(panel)) = (&action, panel.as_mut()) {
@@ -3533,6 +3550,8 @@ where
             Action::None => {}
             // Drawn when the queue drains or the idle deadline caps the batch (the `None if dirty` arm above).
             _ => {
+                // One non-local action (submit, command, focus change, etc.) keeps the normal poll.
+                local_batch = local_input && (!dirty || local_batch);
                 dirty = true;
                 refresh_radar |= visibility_action;
             }

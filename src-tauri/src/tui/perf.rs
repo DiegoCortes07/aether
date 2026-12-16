@@ -1,5 +1,5 @@
 //! Measurements of the TUI's hot paths with 1 and 5 busy agents (tui-performance-five-agents S2): what one mirror tick,
-//! one frame and the whole loop cost. They are ignored tests, never part of the suite, and assert nothing about time (a
+//! one frame and the whole loop cost. The timing probes are ignored and assert nothing about time (a
 //! loaded machine must not fail the build); they print what they measured:
 //!
 //! ```text
@@ -749,6 +749,52 @@ fn chat_input_latency() {
     measure_interactions(Workload::Chat);
 }
 
+fn chat_wheel() -> Event {
+    Event::Mouse(crossterm::event::MouseEvent {
+        kind: MouseEventKind::ScrollUp, column: SCREEN.0 / 2, row: SCREEN.1 / 2, modifiers: KeyModifiers::NONE,
+    })
+}
+
+#[test]
+fn local_input_paints_before_queued_chat_layout_and_the_next_tick_shows_the_reply() {
+    interface::set(interface::Interface::Rail);
+    let (tx, rx) = channel();
+    let panel = Panel::new(Arc::new(Quiet), rx).seeded(&conversation(8));
+    // Continue the same answer: starting a new entry replaces the history label with an unread badge.
+    tx.send(AetherEvent::SayDelta { text: "Reply: ".into() }).unwrap();
+    let mut inputs = [
+        (chat_wheel(), Interaction::Scrolled(true), "first"),
+        (press(KeyCode::Char(MARK), KeyModifiers::NONE), Interaction::TypeBoard(MARK), "second"),
+        (press(KeyCode::End, KeyModifiers::CONTROL), Interaction::Scrolled(false), "third"),
+    ].into_iter();
+    let pending = std::cell::Cell::new(None::<Interaction>);
+    let mut frames = Vec::new();
+    let observe = |buffer: &ratatui::buffer::Buffer| {
+        if let Some(action) = pending.take() {
+            assert!(action.visible(buffer), "{action:?} should be visible in its first frame");
+            frames.push(take_layout_sample().unwrap().full_calls);
+        }
+    };
+    let mut terminal = Terminal::new(Spy { inner: TestBackend::new(SCREEN.0, SCREEN.1), observe }).unwrap();
+    let (mut enter, mut idle) = (true, true);
+    let source = one_at_a_time(|| {
+        if std::mem::take(&mut enter) { return Ok(Some(press(KeyCode::Char('i'), KeyModifiers::NONE))); }
+        if let Some((event, action, text)) = inputs.next() {
+            tx.send(AetherEvent::SayDelta { text: text.into() }).unwrap();
+            pending.set(Some(action));
+            LAYOUT_SAMPLE.set(Some(LayoutSample::default()));
+            return Ok(Some(event));
+        }
+        Ok((!std::mem::take(&mut idle)).then(scripted_quit))
+    });
+    run_loop_chat(&mut terminal, source, || None, |_| None, Some(panel), || {}, || {}).unwrap();
+    LAYOUT_SAMPLE.set(None);
+    let screen: String = terminal.backend().inner.buffer().content().iter().map(|cell| cell.symbol()).collect();
+    drop(terminal);
+    assert!(screen.contains("firstsecondthird") && screen.contains(MARK), "both the reply and the draft must survive");
+    assert_eq!(frames, [0, 0, 0], "no full transcript walk ahead of the wheel or the keyboard");
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Workload { Terminal, Scenes, Chat }
 
@@ -807,11 +853,8 @@ fn measure_interactions(workload: Workload) {
         let mark = |offset: u32| char::from_u32('Ж' as u32 + 2 * round as u32 + offset).unwrap();
         if workload == Workload::Chat {
             if round == 0 { script.push_back((plain('i'), None)); }
-            let wheel = Event::Mouse(crossterm::event::MouseEvent {
-                kind: MouseEventKind::ScrollUp, column: SCREEN.0 / 2, row: SCREEN.1 / 2, modifiers: KeyModifiers::NONE,
-            });
             script.extend([
-                (wheel, Some(Interaction::Scrolled(true))),
+                (chat_wheel(), Some(Interaction::Scrolled(true))),
                 (plain(mark(0)), Some(Interaction::TypeBoard(mark(0)))),
                 (press(KeyCode::End, KeyModifiers::CONTROL), Some(Interaction::Scrolled(false))),
             ]);
