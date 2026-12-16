@@ -1,6 +1,6 @@
 //! OpenCode with native tool calls over the MCP bridge, as an ACP agent (`opencode acp`).
 //!
-//! Verified on OpenCode 2.5.1 (`docs/perf/opencode-native-spike.md`):
+//! Adapter behavior verified on OpenCode 2.5.1 (see `docs/aether-native-tools.md`):
 //! - A private config folder per turn (`OPENCODE_CONFIG_DIR`) takes the place of the user's global one: their MCP servers,
 //!   plugins, skills, agents and `AGENTS.md` do not load, and nothing of theirs is written. `OPENCODE_CONFIG_PROJECT_DISABLE`
 //!   leaves the working folder's config out, and no other `OPENCODE_*` variable is inherited (they can carry config).

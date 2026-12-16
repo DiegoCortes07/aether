@@ -4,8 +4,8 @@
 //! answer (Rust decides, never the model) -> otherwise loop: world model + conversation go to the model,
 //! the model answers with text and/or tool calls, Rust runs the calls through the same gates as
 //! everywhere else (policy, switches, limits, audit) and feeds the results back, at most `MAX_STEPS`
-//! times. Everything runs on the user's AGY session behind `Assistant::complete`, so a different brain
-//! (see docs/aether-design-plan.md, section 6) is a change of provider, not of this file.
+//! times. The selected provider can use a CLI session, a direct API or a local server.
+//! See docs/aether-providers.md for routing and docs/aether-native-tools.md for tool transports.
 use crate::agent_digest::extract::Source;
 use crate::assistant::actions::{launch, targets, Proposal, RawProposal};
 use crate::terminal::protocol::LaunchOptions;

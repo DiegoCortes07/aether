@@ -1,4 +1,4 @@
-//! Headless capture and persistence for the standalone observer (Windows only).
+//! Headless capture and persistence for the standalone observer.
 //!
 //! Composes only `capture::start`, one shared `EventStore`/`UsageStore` and `Memory`. The
 //! observation sink stores each event, notes it for Gentle origin routing and calls
