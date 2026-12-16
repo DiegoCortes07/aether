@@ -49,11 +49,8 @@ La captura de CPU bloquea brevemente durante su intervalo de 80 ms; no lanza pro
 - Un valor desconocido reduce concurrencia a uno, en vez de bloquear la cola. Si todas las métricas conocidas indican poco margen, una tarea aún puede avanzar; el coordinador no convierte la política aproximada en una garantía de seguridad del sistema.
 - `Personalizado` acepta `jobs` de 1 a 64, `cpu` de 1 a 100 y RAM/disco de 128 a 1 048 576 MiB. Valores inválidos o perfiles con nombre incorrecto se rechazan.
 
-## Comprobación local
+## Si la capacidad parece menor de lo esperado
 
-Las reglas puras de perfiles y capacidad tienen pruebas autónomas sin Cargo:
+Consulta `aether-worktrees coordinate status` para ver el perfil, capacidad, métricas disponibles y trabajos en cola. En Linux, confirma que AETHER sigue escribiendo la marca local `<directorio-de-coordinación>/activity`; después de más de 120 segundos se considera desconocida. En Windows, la actividad usa el último ingreso del usuario. Si una métrica falta, el coordinador limita la concurrencia a una en vez de asumir margen. Cambia el perfil solo si quieres cambiar la admisión de solicitudes nuevas; no detiene tareas ya admitidas.
 
-```text
-rustc --edition 2021 --test crates/aether-worktrees/src/resources.rs -o <temporal>/resources-tests
-<temporal>/resources-tests
-```
+**Implementación:** `crates/aether-worktrees/src/resources.rs` y `crates/aether-worktrees/src/semaphore/coordinator/cli.rs`.

@@ -1,94 +1,96 @@
-# Guided setup (`aether setup`, `/setup`)
+# Configurar Aether por primera vez
 
-One flow to get AETHER answering: it looks at the machine, saves the provider, helps with the key or the login and, if you want,
-wires Claude Code to the radar. It works the same on Windows and on Linux; where a step differs, both are named below. It never asks
-about project folders: on Windows the working root is the `GitHub` folder inside your Documents folder (the real one, even when
-OneDrive moved it or Windows names it `Documentos`); on Linux it is the first that exists of `~/Documents/GitHub` and `~/projects`
-(`~/Documents/GitHub`, shown as missing, when neither does). `/roots` changes it afterwards. Every step asks before it writes, and a
-key is never written to a file of Aether.
+En una terminal interactiva, usa **`aether setup`** (npm) o **`aether-tui --setup`** (ejecutable). Dentro del chat, **`/setup` solo muestra el diagnóstico y las instrucciones**. No hace falta cerrar una sesión de trabajo para consultar qué falta.
 
-```
-aether setup            # the npm wrapper
-aether-tui --setup      # the same, straight from the executable
-```
+¿Todavía no tienes el ejecutable? Empieza por [instalación y actualización](installation.md). Para observar actividad puedes usar el radar sin un proveedor listo. Para que AETHER responda, necesitas un motor configurado.
 
-It needs an interactive terminal (exit code 2 otherwise). `Ctrl+C` or the end of input (`Ctrl+Z` on Windows, `Ctrl+D` on Linux) cancels: what you already
-confirmed stays saved, the rest is not touched (exit code 1). At the end it offers to open AETHER; «no» exits with 0.
+## Los cinco pasos
 
-Inside the TUI, `/setup` shows the diagnosis and the exact command of each step but does not run the flow: the TUI owns the
-raw-mode terminal, and a hidden key prompt plus a login that inherits the console need the plain one. On the first start with no
-provider ready the chat shows one note suggesting `/setup` (a row `setup_offer_shown` in `radar_memory.db`; it is never shown
-again, and it never blocks quitting or the passive radar).
-
-## The five steps
-
-Each step has a header (`Paso 2 de 5 · Proveedor ●●○○○`), the diagnosis is a table with `✓ listo`, `○ falta iniciar sesión` or `· no instalado`
-per tool, and every message starts with `✓` (done), `!` (needs your attention) or `·` (information). Colours (the TUI's palette) appear
-only on a terminal and never when `NO_COLOR` is set; piped output is plain text.
-
-| Step | What it does | What it writes |
+| Paso | Qué revisar | Qué puede cambiar |
 |---|---|---|
-| 1. Entorno | Looks for `claude`, `codex`, `opencode`, `agy`, `gentle-shell` and `gh` on `PATH` (and where each CLI installs itself), whether Claude and Codex have a session on disk, and whether Engram answers on `127.0.0.1:7437`. It only checks that files exist and asks Engram's health URL: it starts nothing and opens no key. | Nothing |
-| 2. Proveedor | Lists every engine of `/provider` (`auto` is the recommended one, then `claude`, `openai`, `deepseek`, `agy`, `opencode`, `anthropic-api`, `openai-api`, `local`, `openrouter`, `groq`, `kimi`, `zai`, `gemini`) with an aligned badge: *listo*, *necesita login*, *necesita clave* or *falta la CLI*. Saves the choice; optionally the model and the effort, validated like `/model` and `/effort`. Enter keeps the current provider. | The `engine` row of `radar_memory.db` plus an `engine_settings` audit row (only when something changes) |
-| 3. Clave o inicio de sesión | **CLI engines.** `claude`: prints the official instructions (run `claude` and use `/login`); AETHER never launches or reads that login. `openai` (Codex): shows the session state and, only after an explicit «sí» (default no), runs `codex login` in your terminal. **API engines** (`deepseek`, `anthropic-api`, `openai-api`, `openrouter`, `groq`, `kimi`, `zai`, `gemini`): either save the key in the system key store (the Windows Credential Manager; on Linux the Secret Service of your desktop session; hidden input, checked with the same format rule as `/key`), or use the engine's environment variable (`DEEPSEEK_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `GROQ_API_KEY`, `MOONSHOT_API_KEY`, `ZAI_API_KEY`, `GEMINI_API_KEY`): it tells you whether it is present in this process (never its value) and, if not, prints the line for you to run yourself: `[Environment]::SetEnvironmentVariable("NAME", "<tu-clave>", "User")` on Windows, `export NAME="<tu-clave>"` (Bash and Zsh) on Linux. `local` is keyless: it only needs a model name (`/model`) and its loopback server (`AETHER_LOCAL_URL`). On a Linux session with no Secret Service (SSH, a server, WSL without a desktop bus) saving says so and names the variable to export: the environment variable is the only source there. | Key store entry (option 1 only) and an audit row named after the engine (`deepseek_key`, `anthropic_key`, `openai_key`, `openrouter_key`, …) whose payload is `set`, never the key. The environment option writes nothing. |
-| 4. Claude Code | Reads `$CLAUDE_CONFIG_DIR/settings.json` (else `~/.claude/settings.json`), reports how many of the 11 HTTP hooks (`http://127.0.0.1:47821/hooks/claude`) and whether a `statusLine` are there, shows what it would add (the number of hooks and the `statusLine` command) and asks (default no). | After your «sí»: a backup, then the merged `settings.json` (below) |
-| 5. Resumen | A small card: active provider (with model and effort), which agents are ready, whether Claude Code is integrated and the projects folder (informational). Offers to open AETHER; on «no» it says to type `aether` later. | Nothing |
+| 1. Entorno | Ubicación de `claude`, `codex`, `opencode`, `agy`, `gentle-shell` y `gh`. Señales de sesión de Claude y Codex; respuesta local de Engram. | Diagnóstico. Detectar el ejecutable no prueba que su cuenta, red o cuota funcionen. |
+| 2. Proveedor | Elige un [motor](aether-providers.md); Enter conserva la selección. Cuando corresponda, elige modelo y esfuerzo. | Preferencias del motor en `radar_memory.db` y registro del cambio. |
+| 3. Clave o inicio de sesión | Sigue la ruta de tu motor. No se te pide una credencial propia de `auto`. | Almacén de credenciales si lo solicitas. El inicio de sesión de Codex requiere tu autorización. |
+| 4. Claude Code | Revisa los eventos y la barra de estado propuestos. Puedes omitir el paso. | Si aceptas, fusiona tu configuración con copia de seguridad. No instala la CLI. |
+| 5. Resumen | Comprueba proveedor, agentes listos, integración y carpeta de proyectos. | Si aceptas «¿Abrir AETHER ahora?», inicia la TUI. |
 
-## What is never written
+La configuración se aplica **por pasos**. Cancelar con Ctrl+C o finalizar la entrada conserva lo ya confirmado; no es una transacción que deshaga todo. Terminar sin abrir la TUI sale con código `0`; cancelar, con `1`; sin terminal interactiva, con `2`. Si al primer inicio falta proveedor, la sugerencia de `/setup` no bloquea el radar.
 
-- No key, token or login reaches a file of Aether, the database or an audit row. `codex login` and `claude` keep their own
-  sessions; AETHER only checks that the file exists.
-- Nothing is changed in your shell profile or the registry: the environment-variable option only prints the command.
-- `settings.json` is the only file outside AETHER's own data the flow can write, and only in step 4.
+## Conectar el chat
 
-## The Claude Code merge
+- **Codex:** en una terminal inicia `codex login`, o acepta ese paso en el asistente. En la TUI también está `/login openai`. Selecciona `/provider openai`. No uses `/key openai` para iniciar una sesión de Codex: esa clave corresponde a la API directa.
+- **Claude Code:** ejecuta `claude` y usa `/login` **dentro de Claude Code** si lo necesitas. Vuelve a Aether y elige `/provider claude`. Los hooks de observación no sustituyen el inicio de sesión.
+- **AGY y OpenCode:** comprueba que sus CLI y cuentas funcionen por separado. Usa `/provider agy` o `/provider opencode`. Para lanzar Gentle Shell como agente, consulta [perfiles](aether-gentle-shell-profiles.md); no es otro nombre de `/provider`.
+- **API:** elige `/key` y el proveedor. Introduce el secreto solo cuando aparezca el campo oculto. Por ejemplo, `/key anthropic` configura la credencial que necesita `/provider anthropic-api`. También puedes usar una [variable de entorno específica](aether-providers.md). Las llamadas pueden tener coste.
+- **Servidor local:** configura primero el [servidor y modelo](aether-local-engine.md), inicia la TUI en ese entorno y selecciona `/provider local`.
 
-- **Backup first.** When `settings.json` exists, it is copied byte for byte to `settings.json.aether-backup-YYYYMMDD-HHMMSS` (UTC) in
-  the same folder before anything changes; an earlier backup is never overwritten. When the file does not exist there is nothing
-  to back up. If the backup fails, `settings.json` is not touched.
-- **Only additions.** Every key and hook you have stays. For each event of `docs/claude-code-hooks.json` the flow appends its HTTP hook
-  unless that URL is already in the event; a second run changes nothing and says so. Your own hooks of the same event stay first.
-- **`statusLine`.** Set to `node "<absolute path of claude-statusline.mjs>"` when there is none (on Linux the path is quoted for a
-  POSIX shell: `node '<absolute path>'`). If you already have a different
-  one, it asks before replacing it (default no). The script is `AETHER_STATUSLINE_SCRIPT` (set by the npm wrapper), else the
-  copy in the source checkout; with neither, the status line is skipped with a sentence and only the hooks are merged. The hooks
-  template is `AETHER_HOOKS_TEMPLATE` (also set by the wrapper) or the copy built into the executable.
-- **Invalid JSON is never fixed or overwritten.** If `settings.json` is not valid JSON (or `hooks` has an unexpected shape), the step
-  says why and leaves the file as it is.
-- **Atomic write.** The new text goes to `settings.json.aether-tmp` and replaces the file in one rename, so an interruption leaves
-  the original.
-- The rewritten file is pretty-printed with its keys in alphabetical order (the JSON library keeps no order); the backup keeps the
-  original text and layout.
+Verifica con `/status`, `/model` y una pregunta sin datos privados. Si no aparecen modelos, revisa `/setup`, el entorno del proceso y la sesión del proveedor antes de cambiar de cuenta. Una CLI externa abierta antes de configurar una variable no hereda el cambio.
 
-## Antigravity quota (opt-in, outside the five steps)
+## Autorizar la carpeta adecuada
 
-The guided setup never touches `agy`. The quota panel can show Antigravity's quota only if you turn its reading on yourself:
+`setup` muestra una raíz de proyectos, pero no te pide elegirla. Consulta `/roots` dentro de Aether, incluso si aún no has conectado el chat.
 
-| Command | What it does |
+| Sistema | Raíz predeterminada |
 |---|---|
-| `aether agy-quota` (or `aether-tui --agy-quota status`) | Reads only: whether the hook is installed, the last reading and its age. |
-| `aether agy-quota install` | Shows the change to `~/.gemini/antigravity-cli/settings.json` (only `statusLine`), asks (default no), backs the file up as `settings.json.aether-backup-<UTC time>` and points `statusLine.command` at `aether-agy-statusline`. Your own status line command, if you had one, keeps running behind it; without one, `agy`'s built-in line stays. |
-| `aether agy-quota uninstall` | Asks, backs up, and puts `statusLine` back exactly as it was before the install (or removes it). Deletes the stored reading. |
-| `aether agy-quota refresh` | Runs `agy usage --json` once, unless a reading under 5 minutes old exists. Off unless you set `AETHER_AGY_USAGE_ON_DEMAND=1`: `agy usage` can open a terminal window (`docs/agy-gui-probe-windows.md`). |
+| Windows | `GitHub` dentro de la carpeta Documentos real, aunque tenga un nombre localizado o la gestione OneDrive. Si no se resuelve, se usa `Documents\GitHub` bajo el perfil. |
+| Linux | La primera carpeta existente entre `~/Documents/GitHub` y `~/projects`. Si no existe ninguna, se muestra la primera como ausente. |
 
-The hook stores the quota buckets and the plan name, never the account, the folder or the conversation. `agy` writes a reading only
-while an interactive session is open, so the panel says how old the reading is and marks it «obsoleta» after 15 minutes. Aether never
-starts `agy` for this except in `refresh`. `install` and `uninstall` need an interactive terminal. As with the Claude Code merge, the
-rewritten file has its keys in alphabetical order; a `settings.json` that is not strict JSON is left alone.
+Si tus proyectos están en otro lugar, usa una ruta local absoluta y específica. Por ejemplo, en Windows:
 
-## How to revert
+```text
+/roots
+/roots add C:\Trabajo\Proyectos
+/roots
+```
 
-| To undo | Do this |
+En Linux sustituye la ruta por una como `/home/ana/proyectos`. Revisa el destino de la tarjeta antes de confirmar. Añadir o quitar raíces queda auditado. `/folders` muestra **carpetas de lanzamiento aprobadas**: no es otra forma de escribir `/roots`. Una aprobación para iniciar agentes no vuelve inocua cualquier orden.
+
+Aether rechaza el perfil completo, rutas de red, directorios de sistema, almacenes de secretos y carpetas generales como Documentos, Descargas, Escritorio o la raíz de OneDrive. Para una carpeta demasiado amplia puede sugerir una subcarpeta `Aether-Proyectos`. La sugerencia no autoriza por sí sola nada. Para una misión aislada necesitas un repositorio Git; una [carpeta de trabajo directa](aether-dispatch.md) no recibe esa protección.
+
+## Integraciones de observación
+
+### Claude Code: eventos y barra de estado
+
+Sin hooks, Aether puede leer transcripciones disponibles. Para recibir eventos HTTP, usa el paso 4. El archivo es `settings.json` dentro de `CLAUDE_CONFIG_DIR` o, si no está definido, `~/.claude/`.
+
+1. Revisa la [plantilla de eventos](claude-code-hooks.json). Los hooks apuntan a `POST http://127.0.0.1:47821/hooks/claude` con `timeout: 2`.
+2. El asistente agrega las entradas ausentes. Si hay una `statusLine` ajena, pregunta aparte antes de sustituirla. Si el JSON o la estructura de los hooks no son válidos, no los sobrescribe.
+3. Si el archivo ya existe, antes de cambiarlo guarda `settings.json.aether-backup-AAAAMMDD-HHMMSS` en la misma carpeta (UTC). Escribe mediante un archivo temporal. El JSON nuevo puede reordenar claves; la copia guarda el texto original.
+4. Abre una sesión nueva de Claude y revisa en el radar que lleguen eventos. Si ya había una sesión abierta al instalar los hooks, sus eventos anteriores no se vuelven a generar.
+
+La barra opcional ejecuta [`claude-statusline.mjs`](../scripts/claude-statusline.mjs) con Node y envía datos de uso a `/usage/claude` en el recolector local. El lanzador npm pasa `AETHER_STATUSLINE_SCRIPT` y `AETHER_HOOKS_TEMPLATE`. Sin la plantilla externa, el ejecutable tiene una copia integrada. Sin una ruta absoluta válida al script ni la copia del repositorio, se omite la barra, no los hooks. Si configuras a mano el [ejemplo de barra](claude-statusline.json), sustituye `<RUTA_AL_REPO>` por la ruta real y protege las rutas con espacios; **fusiona** la sección con tu configuración, no reemplaces el archivo entero.
+
+### Antigravity: cuota opcional
+
+El asistente normal no cambia AGY. Desde la terminal:
+
+| Comando npm | Efecto |
 |---|---|
-| The Claude Code merge | Copy `settings.json.aether-backup-<timestamp>` over `settings.json` (or delete only the Aether hooks and `statusLine` you do not want) |
-| The Antigravity quota hook | `aether agy-quota uninstall`, or copy `settings.json.aether-backup-<timestamp>` over `~/.gemini/antigravity-cli/settings.json` |
-| The provider | `/provider <motor>` in the TUI (audited like any change) |
-| A key in the key store | Windows: remove the entry from *Administrador de credenciales* → *Credenciales de Windows* (servicio `aether-radar`). Linux: remove the `aether-radar` entry with your keyring manager (for example Seahorse, *Contraseñas y claves*) |
-| An environment variable | Windows: `[Environment]::SetEnvironmentVariable("NAME", $null, "User")` in PowerShell. Linux: delete the `export` line from your shell profile and open a new shell |
-| A root you added with `/roots add` | `/roots remove <ruta>` |
-| The first-run note | It is shown once; there is nothing to undo |
+| `aether agy-quota status` | Muestra instalación, lectura disponible y antigüedad. Es la acción predeterminada. |
+| `aether agy-quota install` | Presenta el cambio de `statusLine` de AGY; tras confirmar, crea una copia de seguridad si procede y conecta `aether-agy-statusline`. |
+| `aether agy-quota uninstall` | Solicita confirmación, restaura el estado anterior de la barra y retira la lectura almacenada. |
+| `aether agy-quota refresh` | Pide una lectura puntual de `agy usage --json`. Reutiliza una lectura de menos de 5 minutos; ejecutar AGY requiere `AETHER_AGY_USAGE_ON_DEMAND=1` y puede abrir otra ventana. |
 
-## Folders outside Git and broad folders
+Con los ejecutables usa `aether-tui --agy-quota <acción>`. La configuración habitual de AGY está en `~/.gemini/antigravity-cli/settings.json`. Instalar o retirar el conector requiere una terminal interactiva. La barra recibe datos mientras usas AGY: sin actividad reciente la lectura puede estar desactualizada. No confundas el conector con un sondeo periódico. [Diagnóstico de AGY](agy-gui-probe-windows.md).
 
-- `create_project` accepts `"git": false`: it creates the folder and its `README.md` inside a working root, with no `.gitignore` and no `git init`. The confirmation says «sin Git (no se ejecuta git init)». Without it (or with any other value) the project is created with git as before.
-- A whole Desktop, Documents, Downloads, Pictures, Music, Videos, OneDrive… folder (or your home, secrets and system folders) is still refused as a root. For the whole broad folders the refusal also proposes `<carpeta>\Aether-Proyectos` as a safe subfolder (`add_root` or `/roots add` with that path); it is text only, nothing is registered until you confirm. Secret, system, network and home refusals give no proposal.
+### Otras fuentes y cuotas
+
+- **Codex, OpenCode y Gentle Shell:** consulta [las fuentes, ubicaciones y límites por agente](adapters.md). La cobertura no es idéntica. Puedes observar una sesión sin tener un teclado adjunto a ella.
+- **OpenCode Go:** `/key opencode-go` guarda la clave específica para consultar su cuota. Es independiente de la cuenta que uses para conversar con OpenCode.
+- **Panel de cuotas:** `/cuotas` muestra qué está visible. `/cuotas quitar <nombre>` y `/cuotas agregar <nombre>` cambian la vista, no la suscripción.
+- **Engram:** Aether es cliente de un servicio local opcional; no lo instala ni lo inicia. Consulta `/memory` y la [guía de memoria](verifiable-memory.md).
+
+## Deshacer la configuración
+
+| Cambio | Cómo revertirlo sin perder otros ajustes |
+|---|---|
+| Proveedor o modelo | Elige de nuevo con `/provider`, `/model` y, si corresponde, `/effort`. |
+| Clave guardada | Quita solo la entrada correspondiente del servicio `aether-radar` en el Administrador de credenciales de Windows o en el gestor de secretos de tu sesión Linux. Comprueba también si está definida la variable del motor. |
+| Variable de entorno | Retírala de la sesión o del lugar donde la definiste. Abre una terminal nueva y comprueba `/setup`. |
+| Raíz o permiso de lanzamiento | `/roots remove <ruta>` o `/folders forget <carpeta>`, según lo concedido. No borran tus proyectos. |
+| Hooks y barra de Claude | Compara el archivo con la copia de seguridad. Quita las entradas de Aether o restaura la copia si no hay otros cambios que conservar. |
+| Barra de AGY | Usa `aether agy-quota uninstall` antes de retirar el ejecutable. |
+
+**Si el radar sigue vacío**, distingue un proveedor sin sesión de un observador sin eventos. Comprueba el origen del agente, el puerto local `47821` y si hay un observador de otra versión. Para reiniciar el observador compartido, avisa primero a quien use ese estado, sal de la TUI, ejecuta `aether stop` y abre Aether de nuevo.
+
+[Implementación del asistente de configuración](../src-tauri/src/setup.rs) · [Detección](../src-tauri/src/setup/diagnosis.rs) · [Fusión de Claude](../src-tauri/src/setup/claude.rs) · [Integración AGY](../src-tauri/src/setup/agy.rs) · [Índice](README.md)

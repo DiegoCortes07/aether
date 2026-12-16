@@ -1,36 +1,51 @@
-# Revisar una prueba sin salir del chat
+# Observar y revisar pruebas locales en vivo
 
-Pide a AETHER una prueba, lee el plan y apruébalo por escrito. `/live` abre el panel de observación; puedes seguir conversando. `/live close` solo oculta el panel. No cancela la prueba, no envía teclas y no cierra otras aplicaciones.
+`/live` es el panel espectador de la prueba actual y su bitácora: no inicia ni detiene una ejecución por abrirse o cerrarse. Cada plan requiere revisión y aprobación explícitas en su tarjeta. Comprueba el destino, los pasos y los datos antes de aceptar.
 
-## 1. TUI aislada
+## Recorrido práctico
 
-1. Escribe `/live` y pide: **«Prueba la TUI aislada: espera a ver AETHER, abre la ayuda, comprueba que aparece y vuelve al radar»**.
-2. Revisa las teclas y comprobaciones de la tarjeta. Al aprobarla, AETHER abre una TUI de prueba con datos de ejemplo, no tu sesión real.
-3. Mira el resultado de cada paso. «Tecla enviada» no significa «pantalla comprobada». Para mirar otra aplicación **ya alojada** en Radar, usa `/agents` y `/live terminal t-…` con su ID exacto. Esa vista no controla la terminal ni crea una bitácora.
+1. Pide una prueba pequeña y aislada, por ejemplo: «Comprueba en la TUI aislada que aparece AETHER, abre la ayuda y vuelve al radar; no uses mi sesión real».
+2. Lee la propuesta: destino, objetivo y cada acción. En una tarea web de desarrollo podrías pedir: «En `http://127.0.0.1:5173/pedidos`, verifica el formulario con datos ficticios; rellena `#nombre` con `Prueba local`, pulsa `button[type=submit]` y confirma que aparece `Pedido guardado`». No autorices si la página, selector o efecto no corresponden a tu entorno de prueba.
+3. Aprueba solo después de revisar el plan. Observa el panel `/live`; después revisa el resultado y la evidencia de cada paso. Un clic enviado no demuestra que el cambio ocurrió.
+4. Opcionalmente añade contexto con `/live note El envío mostró el mensaje esperado` y consulta el historial con `/live history`.
 
-## 2. Web: navegador visible o HTTP básico
+El ejemplo web exige una aplicación local real en ese puerto. Sustituye ruta y selectores por los de tu aplicación aislada; no uses datos personales, claves, acciones de compra, envío ni publicación. Una aserción HTTP de `web` inspecciona el cuerpo recibido, no una página renderizada; usa `browser` cuando debas observar controles visuales.
 
-1. Con tu servidor de desarrollo ya iniciado, pide: **«Prueba en navegador visible http://localhost:5173/pedidos. Rellena #nombre con Ana, pulsa Guardar, espera el texto Pedido guardado, toma una captura y déjame interactuar 20 segundos»**.
-2. La tarjeta debe decir **Navegador visible**. Comprueba la URL, los selectores y los valores antes de aprobar. Usa datos de prueba, nunca contraseñas. `goto` no permite cambiar de origen: cambiar el puerto o pasar de `localhost` a `127.0.0.1` ya es otro origen.
-3. Interactúa en la ventana de Chromium durante el paso autorizado. `expect_text` comprueba texto visible tras el renderizado. La captura se guarda como `live-test-<uuid>.png` junto a la base de datos de Aether. El navegador temporal se cierra al terminar; no usa tu perfil habitual. No se admiten descargas, ventanas emergentes ni WebSockets (la recarga automática de Vite puede no funcionar).
+## Comandos del panel
 
-**Preparación opcional:** usa una instalación local **de confianza**, fuera del proyecto revisado, de Playwright o playwright-core (1.48 o posterior) con su Chromium compatible ya instalado. Si falta ese binario, el runner intenta Google Chrome estable con las mismas restricciones. Antes de iniciar Aether, configura `AETHER_LIVE_PLAYWRIGHT` con la ruta absoluta al **directorio del paquete**. Si Node no está en una ubicación estándar, configura `AETHER_LIVE_NODE` con la ruta absoluta a su ejecutable. Aether no instala paquetes ni ejecuta el Playwright del proyecto.
+| Comando | Resultado |
+|---|---|
+| `/live` | Abre o restaura la vista de bitácora. No inicia una prueba. |
+| `/live close` | Cierra/olvida la selección visible; no cancela la ejecución ni borra la bitácora. |
+| `/live open` | Abre la página web local aprobada o el documento local aprobado en su visor. No abre terminales ni páginas no aprobadas. |
+| `/live history` | Muestra hasta 20 ejecuciones recientes. |
+| `/live show <ID>` | Selecciona una bitácora por ID numérico positivo. |
+| `/live note <texto>` | Agrega una nota a la ejecución actual o bitácora seleccionada; no cambia el resultado. |
+| `/live terminal <t-ID exacto>` | Observa una terminal alojada identificada, por ejemplo `t-123`; solo lectura, no envía teclas. |
 
-**Sin navegador:** pide **«Comprueba por HTTP si http://127.0.0.1:5173/pedidos devuelve el texto Pedidos»** y aprueba el nuevo plan. El adaptador HTTP no sigue redirecciones ni ejecuta JavaScript. Un resultado HTTP **no** demuestra que se haya renderizado una SPA. En este modo, `/live open` abre manualmente la página en tu navegador normal, fuera del navegador de pruebas.
+## Destinos y límites
 
-## 3. Documento local
+Un plan admite 1–20 pasos. El objetivo admite 256 bytes; etiqueta de paso, 100 bytes; valor de paso, 256 bytes; URL, 512 bytes; selector, 256 bytes. Los límites se validan antes de ejecutar. Cada destino acepta solo acciones compatibles:
 
-1. Pide **«Quiero revisar el documento C:\\Proyectos\\demo\\informe.pptx»**, o **«Revisa /home/ana/proyectos/demo/informe.pdf»** en Linux. Usa la ruta absoluta de un archivo existente bajo una raíz aprobada.
-2. Aprueba el paso de disponibilidad y escribe `/live open`. Solo entonces se solicita abrir el archivo en la aplicación predeterminada. Aether compara una huella SHA-256 local para detectar cambios, sin enviar el contenido al chat ni guardarlo en la bitácora. «Disponible» no significa que AETHER haya interpretado, renderizado o aprobado el documento.
-3. Mientras lo miras, escribe `/live note Cambiar el título de la diapositiva 2`. También puedes decir **«Anota: falta el pie del gráfico»**. Puedes seguir añadiendo notas después de que termine el paso.
+| Destino | Uso y restricciones |
+|---|---|
+| `tui` | Escena aislada; `expect` y `press` con teclas permitidas. No opera el TUI real del usuario. |
+| `web` | Petición HTTP local a `http://127.0.0.1:<puerto>` y ruta local segura. `html_contains` comprueba texto en el cuerpo; respuesta máxima 1 MiB, tiempo máximo 2 s y texto esperado máximo 8192 bytes. Sin credenciales, query, fragmento, proxy, DNS ni redirecciones. |
+| `browser` | Navegador visible contra aplicación local; permite `goto`, `click`, `fill`, `expect_text`, `screenshot` e `interact`. La navegación permanece en el mismo origen; `localhost` y `127.0.0.1` cuentan como orígenes diferentes. `interact` admite 1–60 segundos. |
+| `document` | Ruta local aprobada que se vuelve a validar al ejecutarse. Extensiones admitidas: HTML, Markdown, PDF, PPTX, DOCX, PNG, JPG y JPEG. `review` usa `local`; `/live open` abre el documento autorizado. |
 
-Se admiten HTML, Markdown, PDF, PPTX, DOCX, PNG y JPEG. Se rechazan rutas protegidas y salidas de la raíz. Si editas o reemplazas el archivo, retiras la raíz o reinicias Aether, vuelve a proponer el documento para abrirlo. El historial guarda evidencia, no permiso para abrir el archivo. Revisa solo archivos de confianza: la aplicación externa tiene sus propios permisos.
+El navegador local necesita Playwright provisto en un directorio local absoluto mediante `AETHER_LIVE_PLAYWRIGHT`; el ejecutable Node local se puede fijar con `AETHER_LIVE_NODE` (en Windows se busca también la instalación estándar indicada por la aplicación). No se usa `node_modules` del proyecto, PATH ni navegador remoto. Tiempos máximos internos: 18 s al iniciar navegador y 7 s por paso. No destines la prueba a producción ni a un origen externo.
 
-## Revisar hallazgos y encargar la corrección
+## Observar y dejar evidencia
 
-- **Guardar:** cada prueba deja en SQLite su ID, objetivo, pasos, resultados, motivos y fechas. Una nota se vincula al último paso registrado (o a la corrida si aún no empezó un paso). No se guardan pantallas de la terminal, HTML, valores de formulario ni pulsaciones como evidencia del chat.
-- **Anotar texto exacto:** por ejemplo, `/live note Cambiar "Enviar" por "Guardar"`. Se conservan las comillas, los emojis y los saltos de línea de una nota de chat; los secretos se ocultan. El límite es de 240 caracteres por nota y 20 notas por corrida. Si necesitas más espacio, divide la observación en varias notas.
-- **Recuperar:** usa `/live history` para listar las últimas 20 pruebas y `/live show 7` para revisar la número 7. `/live note <texto>` anota sobre la prueba seleccionada. Cierra el historial y abre `/live` para seguir la actual. Una prueba sin cierre registrado no es un éxito.
-- **Decidir:** pide **«Revisa la prueba 7 y mis notas. Explícame qué falló y qué corregirías»**. AETHER puede ofrecerte recomendar un agente o seguir revisando. Si eliges agente, indica el repositorio o la carpeta de trabajo. La propuesta incorpora el objetivo, los fallos y tus notas; revisa el encargo y confirma su lanzamiento por separado. Para un encargo demasiado largo para un mensaje inicial, usa una misión con handoff y `/edits on`.
+- `/live terminal t-123` requiere el ID completo exacto y crea una vista observada de la terminal alojada; no equivale a adjuntarse a ella. Una sesión solo observada en el radar no necesariamente tiene terminal alojada: si falta el ID `t-…` o no existe, el comando lo rechazará; Enter en el radar no cambia `/live terminal` en un selector aproximado.
+- Usa `/live history` y luego `/live show 42` con el ID real que devuelve el historial. El argumento no es el número de posición de la lista.
+- `/live note Revisar el texto de confirmación` añade una nota a la bitácora activa o seleccionada, nunca confirma un paso. El panel puede mostrar espera o error de bitácora; vuelve a consultar, no interpretes ausencia de registro como éxito.
+- Cerrar el panel conserva la prueba y su historial. La tarjeta y el estado final son la fuente para confirmar ejecución, no que el panel estuviera abierto.
 
-Una sola prueba supervisada se ejecuta a la vez, con hasta 20 pasos. Una aserción fallida no oculta los resultados posteriores. Cerrar Aether no reanuda la ejecución al volver a abrirlo: conserva lo registrado hasta ese momento.
+## Fuentes
+
+- [Validación de objetivos y acciones](../src-tauri/src/live_test.rs), [límites HTTP locales](../src-tauri/src/live_test/web.rs), [navegador local](../src-tauri/src/live_test/headed.rs), [revisión de documentos](../src-tauri/src/live_test/document.rs)
+- [Comandos del panel](../src-tauri/src/tui/chat/panel.rs), [vista espectadora](../src-tauri/src/tui/live_test_view.rs), [scripts del navegador](../scripts/live-browser.cjs)
+
+[Índice de documentación](README.md)

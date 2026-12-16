@@ -1,130 +1,51 @@
-# Reading an Aether conversation
+# Leer y actuar sobre una conversación
 
-**Alt+K** jumps up to your previous question. **Alt+J** jumps down to the next one.
-They work in the radar and in the normal chat input. The first line of your message
-goes to the top of the panel when there is room. The jumps stop at either end.
+La conversación conserva mensajes y respuestas completas aunque la vista pliegue una sección o recorte una tarjeta larga. Los atajos actúan sobre el mensaje o el panel con foco; no envían el borrador salvo que pulses **Enter**.
 
-These are the same directions as the radar's K and J. Windows Terminal already uses
-[Alt+arrow keys to switch panes](https://learn.microsoft.com/en-us/windows/terminal/panes).
-Up and Down still browse input history, Ctrl+Up and Ctrl+Down scroll by line, and
-Ctrl+End returns to the live end. Jumping never replaces or sends your draft.
+## Recorrer y buscar
 
-## Read the conclusion first
+| Tecla | Acción |
+|---|---|
+| **Alt+K / Alt+J** | Saltar a la pregunta anterior/siguiente, desde el radar o el compositor |
+| **PageUp/PageDown** | Desplazarse por páginas |
+| **Ctrl+↑/↓** | Desplazarse por líneas |
+| **Ctrl+Home/End** | Ir al inicio o al extremo en vivo |
+| **Ctrl+F** | Abrir búsqueda; escribe la consulta, **Enter/↑** recorre coincidencias anteriores y **Shift+Enter/↓** las siguientes; **Esc** la cierra |
 
-Every chat model gets the same writing instructions: answer in warm, direct
-Spanish without emojis. A greeting can stay short. When there’s more to explain,
-the conclusion comes first in bold, followed by short paragraphs.
+Estos controles no reemplazan el borrador. Con el compositor enfocado, **↑/↓** puede recorrer el historial de entrada. Las teclas de búsqueda pertenecen a la búsqueda mientras está abierta.
 
-For example, if you ask “¿Cómo van todos?”, the first line should tell you
-whether anyone needs your attention. Each agent can then have a short label
-like **Rendimiento · Codex**. A recommendation belongs at the end only if it
-helps you decide what to do next.
+## Seleccionar, copiar y citar
 
-The chat looks the same whichever model answers. Some models mark their conclusion,
-labels and files; others send plain prose. Aether fills in what is missing when it
-draws the answer: the conclusion in bold, short labels such as **Siguiente paso:**,
-files, branches and commands as code, and one blank row between parts. Only the
-drawing changes: `/copy`, `/export` and the saved conversation keep the model's own
-text, and the question of an authorization is always shown exactly as it is.
+Haz clic en un mensaje para seleccionarlo. **Alt+M** toma el mensaje visible más reciente y cada pulsación avanza a otro mensaje. Una marca y la barra de acciones muestran el mensaje y las acciones disponibles; **Esc**, clic fuera o empezar a escribir suelta la selección.
 
-## Expand a section
+| Acción | Tecla | Disponible para |
+|---|---|---|
+| Copiar mensaje | **Alt+Y** | Mensaje seleccionado |
+| Citar pasaje | **Alt+C** | Texto seleccionado en una respuesta; también quita la cita si no hay selección |
+| Quitar cita | **Ctrl+C** | Cita en el compositor; conserva el resto del borrador |
+| Copiar último bloque de código | **Alt+Shift+Y** | Respuesta seleccionada que tenga código |
+| Volver a editar un mensaje | **Alt+E** | Mensaje propio y compositor vacío |
+| Regenerar texto | **Alt+R** | Respuesta seleccionada; vuelve a redactar texto, no repite acciones con herramientas |
 
-Click a **▸** title to read the detail below it. Click **▾** to close it.
-With the input focused, **Alt+S** moves the underline from title to title.
-**Alt+O** toggles the underlined section, or the first visible title if none
-is selected. **Ctrl+O** opens the line of work of the turn. None of these asks the
-model to regenerate text.
+Para preguntar por un pasaje: selecciona texto en una respuesta completada, pulsa **Alt+C**, escribe la pregunta y envíala. La cita se limpia y limita antes de insertarse en tu mensaje; es contexto de texto corriente, no una autorización ni una orden independiente. Si ya hay una decisión pendiente, quita la cita y responde usando la opción de la tarjeta.
 
-Only final replies with Markdown headings are candidates. The introduction
-stays visible, as does the first section if the answer starts with a heading.
-Short notes, code fences, confirmation cards, errors, and sections marked
-as conclusions, questions or warnings are not folded. A long streamed reply
-you were already reading stays expanded when it finishes. Its sources are counted in
-the line of the turn and listed once you open it.
+## Secciones y detalles del turno
 
-**Ctrl+F** temporarily opens the details while there is a search term.
-Close search to restore your open sections. Folding never edits the answer:
-`/copy`, `/export`, conversation history and the model keep the full text.
+- **Alt+S** recorre encabezados de secciones; **Alt+O** pliega/despliega la sección señalada.
+- **Ctrl+O** (o clic en la línea de actividad) abre/cierra el detalle de la ejecución cuando está disponible.
+- **Ctrl+F** despliega temporalmente el texto coincidente; cerrar la búsqueda devuelve la vista anterior.
 
-## Ask about a passage
+El plegado cambia solo la presentación. `/copy`, `/export` y el historial no usan el texto visualmente recortado. Las respuestas que no contienen secciones aptas para plegar permanecen completas.
 
-1. In chat input focus, drag across text in one completed reply and release.
-   This still copies the selection as before.
-2. Press **Alt+C**. A preview appears above the input. Press **Ctrl+C** to
-   remove the quote without losing your draft. **Alt+C** with nothing selected
-   also removes it. To replace it, select another passage and press **Alt+C**.
-3. Type your question and press **Enter**. The quote is ordinary user text,
-   not a command or a separate request. For example:
+## Autorizar con la tarjeta a la vista
 
-   ```text
-   > Reanudarlo
+Cuando una tarjeta espera una decisión, lee su texto y las consecuencias que enumera antes de elegir. La selección de mensaje o una cita no responde esa tarjeta. **Enter** puede elegir la opción resaltada; usa las teclas que aparecen en la tarjeta si deseas otra respuesta. Una respuesta por voz no concede permisos: consulta [voz](aether-voz.md).
 
-   ¿Repite las misiones que ya terminaron?
-   ```
+## Más información
 
-The preview can be shorter than the quote. The quote is cleaned like other chat
-text and capped at 512 characters. Enter with an empty draft sends nothing.
-If a confirmation is waiting, the quoted message stays in the input instead of
-answering it. Remove the quote before responding to the confirmation.
+- [Navegación y foco del TUI](aether-tui.md)
+- [Ramas de conversaciones](chat-branches.md)
+- [Lector de código](aether-code-reader.md)
+- [Registro real de teclas y selección](../src-tauri/src/tui/keys.rs)
 
-## Read each speaker at a glance
-
-The conversation shows what was said and little else. Two blank rows part one
-turn from the next; inside a turn, one row parts your message, the summary of
-the tools it used and the answer.
-
-The conversation and the composer use the whole width of the chat and follow it: widen the terminal, drag a
-divider or hide a side column and the text wraps again in the new room. **F7** gives the chat the whole screen;
-press it again to get the other columns back. For shorter lines, give the side columns more room
-(**Alt+3**, or drag a divider).
-
-Your messages are at the right on a surface of their own, with no border. When a local send time is available
-it stands beside the first row; it never substitutes a guessed time, and a narrow panel leaves it out. Long messages
-show their first three wrapped rows and an exact `Mostrar N líneas más` count. Expanding
-the fold does not change the message sent to Aether.
-
-Each turn of Aether's is signed once:
-
-```text
- ✦ Aether  deepseek-v4-flash
- ▸ 3 pasos · agentes, sesiones y git · 3 fuentes · 8,4 s
-
-   Sigue en curso: falta la última prueba.
-```
-
-- **The model** is the one the engine reported for that answer. With no report there is only the name.
-- **The line under it** is everything that led to the answer: how many calls and about what, how many sources
-  the answer cites, how long the turn took and whether a call failed. It says only what was measured or
-  reported, and a turn with none of it has no line.
-- **Ctrl+O, or a click on the line,** opens it: every call with what it acted on and its time, what Aether
-  said on the way, the list of sources and the effort. The same again closes it.
-- While Aether works, the last row says what it is doing behind a star that slowly breathes.
-
-## Act on a message
-
-Click a message, or press **Alt+M** to take the newest one in view and then the one before it each time. A lavender
-rail marks it and the row over the composer says what can be done with it:
-
-| Action | Key | On |
-| --- | --- | --- |
-| Copiar | **Alt+Y** | any message, whole |
-| Citar | **Alt+C** | an answer: the composer shows the quote |
-| Regenerar | **Alt+R** | an answer: new wording, text only, no tools |
-| Código | **Alt+Shift+Y** | an answer with a code block: copies the last one |
-| Detalles | **Alt+O** | an answer whose turn has a line to open |
-| Editar y reenviar | **Alt+E** | your message: back to the composer, which must be empty |
-
-**Esc** or a click elsewhere lets go of it, and so does typing. Dragging over part of an answer still works
-on that passage alone.
-
-## Decide with the consequences in view
-
-A card that waits for you says **necesita tu autorización** beside its title and ends with **Si autorizas**:
-what really follows from a yes, such as whether code leaves your machine, whether an agent works in its own folder or in
-yours, and what `/undo` can or cannot take back. These are facts of the operation, not a guess about what the
-agent will do. They change nothing about how you answer or what a yes authorizes. An operation whose own
-sentence already says everything has no such block.
-
-Quoted context appears inside your message behind a violet rail. The raw quoted
-text remains part of the sent message, so copying, history, search and citation use
-the original content.
+[Índice de documentación](README.md)

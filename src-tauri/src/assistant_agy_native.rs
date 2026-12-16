@@ -1,6 +1,6 @@
 //! Native MCP runner for AGY (`agy acp`) over an isolated per-turn `--gemini-dir` and restricted `radar-native` agent.
 //!
-//! Verified in `docs/perf/agy-native-spike.md`:
+//! Isolation rules for the AGY adapter (see `docs/aether-native-tools.md`):
 //! - `radar-native` (`tools: []`, `excludeDefaultComponents: true`, `inheritMcp: true`) removes every built-in AGY tool
 //!   (`read_file`, `write_file`, `edit_file`, `run_command`, `search_web`, subagents).
 //! - A per-turn `--gemini-dir` contains `config/mcp_config.json` with ONLY the `aether` stdio bridge relay

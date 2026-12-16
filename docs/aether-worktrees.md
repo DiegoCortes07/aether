@@ -10,42 +10,51 @@ verificación** (`verify`, rápida o completa), **compilan el proyecto** (`build
 detecta o se configura, y los pasos de verificación y compilación salen de un archivo
 del repositorio o del tipo de proyecto detectado.
 
-`status`, `verify` y `build` no modifican el repositorio de git. `integrate` es una
-simulación salvo que se pida `--apply`.
+`status` no escribe en Git. `verify` y `build` no cambian las referencias ni el índice por sí mismos, pero los comandos configurados pueden crear o modificar archivos locales. `integrate` simula los cambios salvo que se use `--apply`.
 
-Es un crate propio (`crates/aether-worktrees`, biblioteca `aether_worktrees` y
-ejecutable `aether-worktrees`), independiente de `src-tauri`: su única dependencia es
-`serde_json` y compila en segundos.
+El comando forma parte de Aether en Windows x64 y Linux x64. Desde el wrapper npm usa `aether worktrees <comando>`; si el binario está en tu `PATH`, usa `aether-worktrees <comando>`. Para desarrollo, el crate y su implementación están en `crates/aether-worktrees` y no dependen de la interfaz TUI.
 
 ## Inicio rápido
 
-Compila desde la raíz del repositorio (unos 6 s en limpio):
-
-```sh
-cargo build --manifest-path crates/aether-worktrees/Cargo.toml
-```
+Usa primero las consultas de solo lectura para entender qué se ejecutaría. Con el wrapper npm, usa `aether worktrees <comando>`; con el ejecutable instalado en `PATH`, usa `aether-worktrees <comando>`.
 
 ```powershell
-$cli = '.\crates\aether-worktrees\target\debug\aether-worktrees.exe'
-& $cli status                      # el repositorio del directorio actual
-& $cli status --repo C:\otro\repo  # cualquier otro repositorio
-& $cli verify --list               # qué pasos se ejecutarían
-& $cli verify --quick              # comprobación rápida
-& $cli verify                      # verificación completa
-& $cli build --list                # qué pasos de compilación se ejecutarían
-& $cli build                       # compilar el proyecto
-& $cli integrate                   # el plan de integración, sin cambiar nada
-& $cli integrate --apply           # ejecutarlo
-& $cli --help
+aether worktrees status
+aether worktrees verify --list
+aether worktrees build --list
+aether worktrees integrate --dry-run
+aether worktrees --help
 ```
 
-En Unix el ejecutable es `./crates/aether-worktrees/target/debug/aether-worktrees`.
+`status` muestra el checkout actual; añade `--repo <directorio>` para elegir otro. `verify --list` y `build --list` muestran los pasos configurados o detectados sin ejecutarlos. `integrate --dry-run` presenta el plan sin mutar ramas ni worktrees.
+
+### Ejecutar verificaciones o compilación
+
+Los comandos de `verify` y `build` se leen de `.aether/project.json` en el checkout que selecciones; si no hay configuración, se detectan según los archivos del proyecto. Ejecutarlos puede compilar y crear o cambiar artefactos locales. `--quick` selecciona el nivel rápido configurado, pero no garantiza que esté libre de compilación.
+
+```powershell
+aether worktrees verify --quick
+aether worktrees verify          # nivel completo por defecto
+aether worktrees build
+```
+
+### Integrar cambios: operación mutante
+
+Revisa el plan y resuelve cualquier bloqueo antes de aplicar. `--apply` puede integrar ramas, actualizar el checkout base y eliminar worktrees y ramas ya integradas. No lo incluyas en un bloque de consulta rápida ni lo ejecutes si solo quieres inspeccionar.
+
+```powershell
+aether worktrees integrate --dry-run
+aether worktrees integrate --apply
+```
+
+Para desarrollo, el crate está en `crates/aether-worktrees`; no necesitas compilarlo para consultar el binario ya instalado.
 
 | Comando | Qué hace | ¿Modifica el repositorio? |
 |---|---|---|
 | `status [--repo <dir>] [--base <rama>] [--json]` | Lista worktrees y ramas con su estado respecto de la base. | No, ni siquiera refresca el índice. |
 | `verify [--repo <dir>] [--quick \| --full] [--list] [--json]` | Ejecuta (o, con `--list`, solo muestra) los pasos de verificación del checkout. | No por sí mismo; los comandos que ejecuta pueden crear artefactos de compilación. |
 | `build [--repo <dir>] [--list] [--json]` | Ejecuta (o, con `--list`, solo muestra) los pasos de compilación del checkout. | No por sí mismo; los comandos que ejecuta crean artefactos de compilación. |
+| `coordinate status` / `coordinate profile` / `coordinate run` | Consulta el estado, cambia el perfil común o ejecuta un comando bajo el coordinador local. | `status` solo lee; `profile` persiste el perfil; `run` inicia el programa indicado. |
 | `integrate [...]` | Muestra el plan de integración y limpieza. | No. |
 | `integrate [...] --apply` | Ejecuta ese plan. | **Sí**: mueve la rama base, puede actualizar las ramas integradas y elimina worktrees y ramas ya mergeadas. |
 | `--help`, `help`, `<comando> --help` | Ayuda completa o de un comando. | No. |
@@ -94,16 +103,34 @@ porque sus commits no están en la base.
 
 ### `status --json`
 
-Un único documento en stdout:
+La salida estándar contiene un único documento JSON. Este ejemplo muestra una sola entrada de `entries`, la rama `carrito`:
 
 ```json
-{"repo":"C:/demo/tienda-carrito","base":{"branch":"trunk","source":"main-worktree"},"entries":[ ... ]}
-```
-
-Cada entrada (ejemplo real de `carrito`):
-
-```json
-{"ahead":2,"behind":0,"branch":"carrito","committedAt":"2026-11-23T23:46:08-03:00","detached":false,"dirty":true,"head":"01486cc72bdd61fe985a677e287330a68453960d","lockReason":null,"locked":false,"operation":null,"prunable":false,"state":"ahead","uncommittedChanges":1,"worktree":"C:/demo/tienda-carrito"}
+{
+  "repo": "C:/demo/tienda-carrito",
+  "base": {
+    "branch": "trunk",
+    "source": "main-worktree"
+  },
+  "entries": [
+    {
+      "ahead": 2,
+      "behind": 0,
+      "branch": "carrito",
+      "committedAt": "2026-11-23T23:46:08-03:00",
+      "detached": false,
+      "dirty": true,
+      "head": "01486cc72bdd61fe985a677e287330a68453960d",
+      "lockReason": null,
+      "locked": false,
+      "operation": null,
+      "prunable": false,
+      "state": "ahead",
+      "uncommittedChanges": 1,
+      "worktree": "C:/demo/tienda-carrito"
+    }
+  ]
+}
 ```
 
 | Campo | Valores |
@@ -515,7 +542,7 @@ Un único documento en stdout (con `--apply`, la salida de la verificación va a
 
 Opcional, en la raíz del checkout al que apunta `--repo` (cada worktree lee el suyo);
 `integrate` usa siempre el del checkout de la rama base.
-Todas las claves son opcionales. Un archivo mal formado es un error que nombra el
+El bloque siguiente es **solo un ejemplo de sintaxis**, no la configuración de este repositorio: al copiarlo, los comandos de `verify` o `build` sí se ejecutarían en el checkout seleccionado. Revisa primero los pasos con `--list`. Todas las claves son opcionales. Un archivo mal formado es un error que nombra el
 archivo y el problema (sintaxis, tipo incorrecto, clave desconocida): nunca se ignora.
 
 ```json
@@ -537,6 +564,17 @@ archivo y el problema (sintaxis, tipo incorrecto, clave desconocida): nunca se i
   }
 }
 ```
+
+### Configuración de este checkout
+
+En este repositorio, `.aether/project.json` fija `base` en `main` y la estrategia
+de integración en `merge`. Declara como regenerables `.codegraph`, `.atl`,
+`src-tauri/gen` y `src-tauri/.tmp`. Para `verify`, los pasos `quick` y `full`
+ejecutan respectivamente `node scripts/verify.mjs quick` y
+`node scripts/verify.mjs full`; cada paso tiene un límite de 2700 segundos.
+`build.steps` ejecuta `node scripts/verify.mjs build`, con límite de 1800
+segundos. Esta configuración describe operaciones disponibles: no las ejecutes
+como parte de una consulta de solo lectura.
 
 | Clave | Tipo | Efecto | Por defecto |
 |---|---|---|---|

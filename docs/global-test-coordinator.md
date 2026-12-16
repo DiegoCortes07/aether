@@ -60,19 +60,8 @@ El comando añade las rutas seleccionadas a los argumentos del ejecutor. Si no p
 
 `verify --full` y `build` **no consultan** la caché puntual. En la integración aprobada desde Aether se conserva el ejecutor conjunto existente: con dos o más ramas aptas para merge y un plan válido verifica el candidato combinado exacto. La cola coordina ese mismo plan. No concede aprobación, cambia la estrategia ni sustituye una comprobación completa por recibos individuales.
 
-## Medición reproducible
+## Qué puedes esperar
 
-`node scripts/coordinator-bench.mjs <ruta-al-binario>` crea proyectos temporales Node y Rust, compila una prueba mínima antes de cronometrar y compara el semáforo de un turno con un perfil de dos tareas. No toca el perfil real. La carga Node incluye una espera acotada de 2,2 s y una aserción; la prueba Rust registra el momento de inicio. La espera incluye arranque del proceso. CPU media y mínimo de memoria libre son del **equipo completo**, no del coordinador. La carga ajena y la caché del sistema influyen en el resultado.
+La coordinación es una admisión local aproximada, no una reserva de recursos del sistema ni una promesa de tiempo de espera. Una tarea admitida sigue hasta terminar; cambiar el perfil afecta solicitudes nuevas y no pausa trabajos activos. Las verificaciones completas conservan todos sus pasos. Para ver límites y métricas por sistema, consulta [Perfiles](coordinator-profiles.md); el panel dentro de AETHER es solo informativo ([Panel](coordinator-panel.md)).
 
-### Observación local · Windows, 14 de diciembre de 2026
-
-Dos agentes en directorios temporales distintos. El perfil de la prueba fue `Personalizado 2 5 128 128`. Las cuatro ejecuciones completaron ambas pruebas. No se han promediado escenarios con distinta disponibilidad.
-
-| Carga observada | Admisión | Espera Rust | Total | CPU media | RAM libre mínima | Solapamiento |
-| --- | --- | ---: | ---: | ---: | ---: | --- |
-| Saturación | Semáforo | 2878 ms | 4857 ms | 100 % | 4353 MiB | No |
-| Saturación | Coordinador | 3069 ms | 4817 ms | 100 % | 4235 MiB | No |
-| Con margen | Semáforo | 2402 ms | 2577 ms | 84 % | 5051 MiB | No |
-| Con margen | Coordinador | 133 ms | 2426 ms | 66 % | 5119 MiB | Sí |
-
-Con margen la espera bajó 2269 ms; en saturación aumentó 191 ms. No se puede atribuir la variación de CPU o memoria al coordinador ni extrapolar esta muestra a compilaciones reales. Las pruebas automatizadas comprueban por separado el envejecimiento de turnos, los límites, la sustitución de esperas y la reutilización de una sola ejecución para dos solicitudes idénticas. No se midieron E/S de disco, energía, otras máquinas ni Linux.
+El modo ligero es explícito y solo conviene cuando conoces el alcance/coste del comando. Una ejecución que necesita compilar mucho no se vuelve ligera por el nombre del test. `verify --full` y `build` no usan la caché de pruebas puntuales; un recibo focalizado no reemplaza el cierre normal ni las reglas de integración.

@@ -1,13 +1,22 @@
-# Ask a launched agent to find public sources
+# Pedir investigación web a un agente
 
-Start a task with **“Busca en internet el calendario de eclipses”** or **“Search the web for the eclipse calendar”**. Review the task before approving the launch. An agent task is separate from [a search in AETHER chat](aether-web-research.md).
+Incluye la búsqueda pública en la primera tarea, por ejemplo: **«Busca en internet fuentes oficiales sobre el calendario de eclipses y cita los enlaces»**. Revisa la propuesta y autoriza el lanzamiento normalmente. La búsqueda delegada depende de la herramienta y permisos disponibles en ese agente; AETHER no instala herramientas, habilita credenciales ni cambia permisos.
 
-AETHER asks the agent to use native search only if available and permitted, send only the public topic, treat results as untrusted and cite actual links. For example, [Claude Code calls its tool WebSearch](https://code.claude.com/docs/en/tools-reference#websearch-tool-behavior) and [OpenCode has its own search provider selection](https://opencode.ai/docs/websearch/). In Codex, Antigravity and Gentle Shell, availability likewise depends on the session, tools and profile. AETHER doesn't install tools, change permission settings or pass search credentials to enable a search.
+## Qué hace la instrucción
 
-**If native search is unavailable**, the agent should ask you for sources rather than work around a restriction. In AETHER chat, try `Investiga con Claude Code el calendario de eclipses` or `Investiga con Tavily el calendario de eclipses`. Confirm the public query there and share the links you choose with the agent. No results are forwarded automatically.
+Cuando la solicitud original pide explícitamente investigación web, AETHER añade al handoff una indicación para buscar solo si la búsqueda nativa del agente está disponible y permitida. La instrucción pide limitar la consulta al tema público solicitado, tratar resultados externos como datos no confiables y citar enlaces realmente consultados. No uses ese flujo para credenciales, información privada, sitios internos o contenido al que el agente no tenga autorización.
 
-## When AETHER adds the instruction
+La indicación se deriva de la petición original del usuario cuando existe; no de una propuesta o plan del modelo. Una frase general como **«investiga este módulo»** no activa por sí sola investigación en internet. Si no hay una petición explícita en el encargo inicial, añade el alcance de búsqueda a una nueva solicitud y vuelve a revisar la tarjeta.
 
-- The first task or mission must explicitly ask for web research. General instructions such as “Investiga este módulo” don't qualify. In a handoff, AETHER uses the original request when present, not archived chat or the proposed plan.
-- The guidance goes before the existing completion marker, or in a separate handoff section. If space is tight, the task and its completion marker take priority.
-- With `AETHER_OFFLINE=1`, AETHER adds no search guidance. It does **not** enforce a network sandbox on an independent CLI. The task still goes to the agent as written; don't request online work in an offline session.
+## Si el agente no puede buscar
+
+No le pidas que eluda permisos o ejecute una herramienta distinta para saltar la restricción. Pídele que indique qué fuentes necesita o realiza tú una búsqueda autorizada. En el chat de AETHER puedes solicitar: **«Investiga con Claude Code el calendario de eclipses»** o **«Investiga con Tavily el calendario de eclipses»**; ese es otro flujo, descrito en [investigación web en el chat](aether-web-research.md). Revisa el proveedor y la consulta antes de confirmar. Los enlaces del chat no se reenvían automáticamente al agente; comparte únicamente los que selecciones.
+
+`AETHER_OFFLINE=1` omite la indicación de búsqueda web en el handoff. No convierte una CLI independiente en una sandbox de red: respeta el modo sin conexión y no solicites trabajo online en esa sesión.
+
+## Referencias
+
+- [Despacho y confirmación de misiones](aether-dispatch.md) · [contenido del handoff](aether-handoffs.md)
+- [Investigación web desde el chat](aether-web-research.md)
+
+[Índice de documentación](README.md)

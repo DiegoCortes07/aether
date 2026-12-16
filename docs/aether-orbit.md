@@ -1,17 +1,27 @@
-# Orbit inspector panels
+# Inspector Órbita
 
-Orbit's right-side inspector cycles through **General**, **Agente**, and **Memoria**. The panels consume the radar selection and the current chat's in-memory observations; drawing them does not read files, repositories, or provider services.
+En Riel · Órbita, el inspector ocupa la columna derecha y cambia según la selección actual. **F4** recorre **General → Agente → Memoria → General**. El panel refleja observaciones disponibles: la ausencia de un dato significa «no observado», no un resultado vacío ni una inferencia.
 
-## Views
+## Vistas
 
-| View | Observed content | Missing data |
+| Vista | Qué muestra | Cómo leer los límites |
 |---|---|---|
-| General | Selected project with the linked mission's branch and last complete Git observation, and the counts of working sessions and of sessions that need the user | Nothing is written for what was not observed: no placeholder row, and no branch or cleanliness inference for an unlinked session, a folder mission or a truncated diff |
-| Agente | Selected session's observed prompt, model, effort, state, age, open tools, modified files and deltas, details, subagents and recorded commits | Only one exact hosted terminal match can supply mission counts; missing observations stay unknown |
-| Memoria | Conversation message count, observed context cuts, successful local `/compact` operations, fixed context facts, model sequence, and pending tasks | Empty model, compaction and task sections report no observation. A provider's internal compactions are not inferred. |
+| **General** | Proyecto seleccionado, misión enlazada cuando existe, observación Git completa más reciente y recuentos de sesiones | Sin relación verificable no se inventan rama, estado limpio ni conteos de misión |
+| **Agente** | Sesión seleccionada: prompt observado, modelo, esfuerzo, estado, antigüedad, herramientas abiertas, archivos y deltas, detalles, subagentes y commits registrados | Datos de otra sesión no se combinan; lo no observado queda desconocido |
+| **Memoria** | Mensajes de la conversación, cortes de contexto observados, operaciones locales de `/compact`, hechos fijados, secuencia de modelos y tareas pendientes | Una sección vacía no demuestra que el proveedor nunca compactó contexto |
 
-**F4** cycles General → Agente → Memoria → General. On a narrow terminal the inspector can use the chat region. When an agent waits, click **Ver pregunta** on its card. Aether opens only a unique pending item for that terminal; it never answers on click. If the item expired, was dismissed or is ambiguous, use **!** to inspect Bandeja.
+La vista depende del elemento que seleccionaste en el radar y de los eventos que la sesión haya emitido. Si no hay observación de Git o una relación única entre terminal y misión, Órbita no puede completar esos datos. No lee archivos ni pregunta a un proveedor al dibujar el panel.
 
-## Scope and verification
+## Preguntas y permisos
 
-The panel is read-only. It does not execute agent actions, change confirmations, alter history, or infer a completed task from an idle session. The view-model tests pin tab order and the memory view's empty-versus-observed semantics. The integrated crate test is run by the parent because Cargo's target directory is shared by parallel worktrees.
+Si una tarjeta indica que el agente espera una respuesta, **Ver pregunta** abre el único pendiente asociado a esa terminal cuando la coincidencia es inequívoca. El clic solo inspecciona la pregunta; no la responde ni autoriza una acción. Si expiró, se descartó o no hay una coincidencia única, abre **Bandeja** con **!** para revisar lo que queda disponible.
+
+En un terminal pequeño, Órbita puede compartir el espacio del chat. Usa [distribuciones de columnas](aether-columns.md) para ajustar la vista, o consulta [lectura de la conversación](chat-reading.md) para los controles del chat.
+
+## Código fuente
+
+- [Paneles de Riel](../src-tauri/src/tui/universe/orbit.rs)
+- [Inspector y datos de sesión](../src-tauri/src/tui/detail.rs)
+- [Distribución y atajos](aether-columns.md)
+
+[Índice de documentación](README.md)
