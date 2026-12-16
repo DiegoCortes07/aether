@@ -1,273 +1,178 @@
-# AETHER TUI: slash commands
+# Comandos de AETHER en la terminal
 
-Every command of the input bar of the terminal UI (`aether-tui`). Type `/` (or `:` in navigation) to see the command list, filtered as you type. The popup opens directly above the input bar and aligns with its left edge. Each row describes its command; the popup title shows the selected command's usage. Up/Down choose; Tab, Enter on a partial command, or a click completes without executing. Enter on an already recognized command still runs that command. The list comes from one table, `src-tauri/src/tui/commands.rs` (`COMMANDS`): the popup, the «Comando desconocido» note, `/help` and the usage in every refusal all read it.
+Esta página reúne los **79 comandos** que aparecen en el registro del compositor. Escríbelos en el chat como una línea independiente que empiece por `/`; durante la navegación, `:` abre el mismo modo. Una barra dentro de una frase no inicia un comando. `/help`, `/keys` y la ayuda contextual muestran la lista y los atajos.
 
-Tracker: `odd/tasks/aether-tui-terminal-manager.md` (S11, S12, S13, S14). How the agent commands reach AETHER's tools: `docs/aether-dispatch.md`, section "Running the tools from a typed command" (and "Work-control actions" for the keys and the restart, "Merging and discarding a mission" for `/merge` and `/discard`).
+## Cómo usar la lista
 
-## Chat drafts and terminal history
+- **↑/↓** elige una sugerencia; **Tab** o **Enter** sobre un prefijo la completa. Completar un comando que espera argumentos deja un espacio. Enter en una orden ya completa la ejecuta. Un prefijo desconocido no se envía como mensaje de chat.
+- `/key` es especial: el secreto se introduce en el cuadro oculto, no como texto visible del comando. No pegues claves en capturas ni en mensajes.
+- Las órdenes que muestran **confirmación** solo realizan la acción tras la aceptación. Lee el destino, el alcance y las consecuencias de la tarjeta antes de confirmar. Una consulta o una lista no cambia nada.
+- Las sugerencias por prefijo no son necesariamente alias. El código conserva intencionadamente ciertas prioridades de autocompletado para prefijos cortos.
 
-- Merge and conflict activity stays above the chat input while you type or scroll. **←** (unmodified Left) opens recent steps, cycles projects and folds the panel or dismisses a stopped operation, only with an empty normal chat input. A draft keeps cursor movement; navigation, search, command mode, secrets, pickers and other focused editors keep their arrows. The pinned card prioritizes the real target, branch count and current phase; amber marks errors or a needed response, never an estimated completion percentage. **Alt+R** fills an empty draft with the suggested next action without submitting it. A completed integration leaves its summary in chat. A resolver finishing is not a merge.
+## Proveedor y modelo
 
-- Chat drafts wrap at the available width and grow to six rows when there is room. Longer drafts scroll vertically to keep the cursor in view. Shift+Enter, Alt+Enter, or Ctrl+J inserts a line break; Enter sends. Large pastes still show as chips and expand when sent. User messages in the conversation keep their line breaks and indentation within the display limit.
-- Over the cells of an attached terminal, the wheel scrolls local history in the normal screen. A child that requests mouse reports still receives them. In an alternate screen without mouse reporting, a plain wheel sends Page Up or Page Down to the application, which owns that screen and may implement its own paging.
-- Live and final replies retain up to 2 MiB of terminal-safe UTF-8 text. Above that, the TUI keeps the beginning and appends a truncation warning. The on-screen log evicts its oldest entries once retained replies exceed 16 MiB; stored history is not changed. `/copy` takes the retained reply, subject to the terminal or system clipboard's own limits.
+| Comando | Uso | Efecto y límites |
+|---|---|---|
+| `/provider` | `/provider <motor>` | Abre selector de motores; **Enter** aplica. Motores: `auto`, `deepseek`, `agy`, `claude`, `openai`, `opencode`, `anthropic-api`, `openai-api`, `local`, `openrouter`, `groq`, `kimi`, `zai`, `gemini`. La disponibilidad depende de claves, CLI y configuración. |
+| `/key` | `/key [proveedor]` | Abre un selector o pide la clave en un campo oculto. Usa el [alias del proveedor](aether-providers.md), por ejemplo `anthropic`, `openai`, `deepseek` o `openrouter`. `opencode-go` configura la consulta de cuota. |
+| `/login` | `/login openai` | Inicia el flujo de sesión de OpenAI/Codex en el proveedor compatible; no es una clave API. Sigue los pasos que muestra el host. |
+| `/model` | `/model <nombre>` | Elige el modelo del motor activo. Algunos motores permiten escribir un nombre manual aunque no se valide; comprueba el selector y el proveedor. |
+| `/effort` | `/effort <nivel>` | Elige el nivel de esfuerzo que ofrece el modelo activo; las opciones dependen del motor/modelo. |
 
-## Contextual suggestions
+## Ayuda y estado
 
-- `/theme ` lists themes and marks the active one («tema activo»).
-- `/planet ` offers «corazón» and «nombre», each with its state («apagado: lo enciende», «encendido: lo apaga»).
-- `/new ` lists the programs the host can start. After the program and a space, known project/worktree folders are offered as `@carpeta` (quoted when needed); then type the task. The usage remains visible when there are no known folders or you start writing the task.
-- `/profile ` lists saved Gentle Shell profiles, filtered by prefix, with the saved active profile marked. Missing profiles leave the usage guide visible.
-- Up/Down select these values; Tab, Enter on an empty or partial value, or a click inserts the value and a trailing space, never executing it. Enter on an explicitly typed complete value (for example `/theme claro`) executes that exact command even while suggestions remain visible. Once no next-stage value list remains, another Enter submits the completed line. Esc hides suggestions so you can execute the exact text instead.
-- Every command with a selector (see [Command selectors](#command-selectors)) suggests after a space the same words its selector lists at the level typed so far: `/budget ` offers `set` and `clear`, `/budget set ` the scopes, `/key ` the engines, `/autonomy pre` `preset`; `/plan `, `/live ` and `/copy ` offer their values too. What only the running program knows (agents, missions, roots, MCP servers) is listed by the selector alone. A value typed whole (`/key deepseek`) shows the usage again, as before.
-- Every built-in keeps a usage/description guide after a space, including commands without arguments. Existing model/effort hints still list the active provider/model's available values. Unknown commands remain unknown; completion never changes command recognition or dispatch.
+| Comando | Uso | Efecto y límites |
+|---|---|---|
+| `/help` | `/help` | Muestra comandos y dónde consultar atajos. |
+| `/keys` | `/keys` | Abre la misma leyenda de atajos que **?** o **F1**; es una ayuda, no un cambio de configuración. |
+| `/status` | `/status` | Resume proveedor, modelo, terminales, misiones y preguntas pendientes observados. |
+| `/setup` | `/setup` | Diagnostica el entorno y muestra cómo configurar proveedor, claves y raíces; no completa pasos por ti. |
+| `/context` | `/context` | Explica el contexto que recibe el modelo: proveedor, conversación, turnos, sesión y pregunta. |
+| `/project` | `/project [carpeta]` | Muestra la ficha del proyecto (stack, ramas, commits y cambios); se puede señalar una carpeta. |
+| `/memory` | `/memory [consulta]` | Muestra el estado de Engram y los recuerdos del proyecto seleccionado; la consulta acota qué buscar. |
+| `/pipelines` | `/pipelines` | Lista el grafo y estado de pasos de las pipelines de misiones; es de solo lectura. |
+| `/prs` | `/prs` | Lista PR abiertos del proyecto y su estado de CI; lectura, no abre ni publica un PR. |
+| `/cost` | `/cost` | Muestra tokens, uso de caché y gasto estimado por proveedor y modelo. La estimación depende de datos disponibles y tarifas conocidas. |
+| `/usage` | `/usage` | Otra entrada al mismo informe que `/cost`. |
+| `/tools` | `/tools` | Muestra herramientas registradas en el turno actual; requiere `/edits on` para mostrar las herramientas de edición que habilita esa vista. |
 
-## Command selectors
+## Terminales, agentes y misiones
 
-A command whose values can be listed opens a selector when you type it alone: the same floating modal as `/model` and `/effort` (`tui/provider.rs`), with the badge `SELECTOR`. The text form never changes: `/theme claro`, `/key deepseek` or `/cuotas quitar Codex` run exactly as before, and every row of a selector is one of those command lines, run through the very path the typed line takes (`keys::State::run_choice`), so a selector cannot do anything its text form does not. The rows come from one place, `src-tauri/src/tui/commands/choices.rs`, which the `/` preview also reads.
+| Comando | Uso | Efecto y límites |
+|---|---|---|
+| `/agents` | `/agents` | Lista las sesiones del host de terminales. |
+| `/tail` | `/tail <agente> [n]` | Muestra las últimas líneas; predeterminado 20, máximo 60. |
+| `/send` | `/send <agente> <texto>` | Escribe en la terminal del agente; pide confirmación. Comprueba el agente y el texto antes de enviar. |
+| `/stop` | `/stop <agente>` | Detiene un agente; pide confirmación. |
+| `/new` | `/new <programa> [carpeta] [tarea]` | Inicia un agente con tarea opcional; pide confirmación. El programa debe estar disponible en el host. La carpeta se puede indicar como `@ruta` antes de la tarea. |
+| `/open` | `/open <agente>` | Abre la terminal alojada de una sesión existente. |
+| `/mission` | `/mission <repo> <tarea>` | Despacha una misión aislada en un worktree; pide confirmación. Usa un repositorio permitido y revisa la tarea propuesta. |
+| `/missions` | `/missions` | Lista las misiones de esta sesión. |
+| `/diff` | `/diff <misión>` | Muestra el diff disponible para la misión. |
+| `/merge` | `/merge <misión>` | Genera una revisión independiente y pide confirmación para integrar. No hace push. |
+| `/resolve` | `/resolve <misión>` | Pide resolver conflictos en segundo plano; requiere confirmación. Resolver no equivale a integrar. |
+| `/discard` | `/discard <misión>` | Borra el worktree y la rama de una misión; acción destructiva con confirmación. Verifica la misión seleccionada. |
+| `/recommend` | `/recommend <tarea>` | Recomienda agente, modelo, esfuerzo y perfil; no inicia la tarea. |
+| `/approve` | `/approve <agente>` | Responde sí al permiso que solicita un agente (la tarjeta también acepta **Enter**); pide confirmación. |
+| `/deny` | `/deny <agente>` | Rechaza el permiso pendiente (la tarjeta también acepta **Esc**); pide confirmación. |
+| `/deliver` | `/deliver <misión>` | Reintenta escribir la tarea aprobada si no llegó a escribirse; pide confirmación. No aprueba una tarea nueva. |
+| `/interrupt` | `/interrupt <agente>` | Interrumpe el trabajo del agente; pide confirmación. |
+| `/restart` | `/restart <agente>` | Reinicia el agente en su carpeta y reanuda la sesión; pide confirmación. |
+| `/forget` | `/forget <agente>` | Olvida una terminal ya terminada y su salida guardada; pide confirmación. No es un modo de parar un agente activo. |
+| `/folders` | `/folders` o `/folders forget <carpeta>` | Lista carpetas aprobadas para iniciar agentes sin otra pregunta; `forget` revoca una carpeta aprobada. |
+| `/roots` | `/roots` o `/roots add o remove <ruta>` | Lista raíces de trabajo; añadir o quitar solicita confirmación. Revisa la ruta: cambia dónde pueden operar tareas. |
+| `/watch` | `/watch [off] [agente]` | Lista o configura avisos al terminar, pedir permiso o quedar inactivo; `off <agente>` deja de vigilar esa sesión. |
+| `/alerts` | `/alerts` | Lista sesiones que necesitan atención por permisos o errores. |
+| `/alias` | `/alias <agente> [nombre]` | Renombra una terminal en este equipo; sin nombre, quita el alias. |
+| `/worktrees` | `/worktrees [repo]` | Lista worktrees de misiones y del repositorio opcional. |
+| `/compare` | `/compare <misión>` o `/compare <repo> <A> <B> <tarea>` | En la primera forma, muestra comparación de una misión; en la segunda, lanza una comparación A/B de modelos sobre la misma tarea y pide confirmación. |
+| `/hide` | `/hide <agente>` | Oculta un agente del radar sin borrar sesión ni salida. |
+| `/unhide` | `/unhide <agente>` | Devuelve al radar un agente oculto. |
+| `/hidden` | `/hidden` | Lista agentes ocultos. |
+| `/profile` | `/profile [perfil]` | Lista o elige un perfil de Gentle Shell y el de `/new gentle-shell` en esta sesión. |
+| `/integrador` | `/integrador` | Muestra fase y salida enmascarada del integrador. |
+| `/stop-integrator` | `/stop-integrator <misión o id>` | Detiene un integrador; pide confirmación. |
+| `/integrator-prompt` | `/integrator-prompt <id>` | Abre el aviso de un integrador que espera respuesta. |
 
-- **Keys.** `j`/`k` or Up/Down move, a click picks, `/` searches the rows; Enter chooses; Esc (or `q`) closes, or goes back one level. The bottom border says `Enter elige · Esc cierra` (`Enter elige · Esc vuelve` one level down).
-- **Rows.** Each row says its value, what it does and `✓ actual` on the value in use, where it is known; the cursor starts there. When Enter does the same with every row (`/stop`, `/approve`, `/roots remove`…) that is said once, under the list. `/resume` says how long ago each conversation was used and how many turns it has. A row ending in `›` opens the next level (a verb, then what it acts on: `/mcp` › `enable` › the servers that are off). A row ending in `…` puts its line in the input with a space after it, to finish by hand what cannot be listed (`/roots add ` and a path, `/budget set global ` and an amount, `/send t-… ` and the message).
-- **Status first.** A command that showed something alone keeps it as its first row: `/roots` «lista», `/mcp` «estado», `/budget` «consumo», `/autonomy` «estado», `/folders` «lista», `/watch` «lista», `/worktrees` «todos», `/project` «seleccionado». Enter on it runs the bare command as before.
-- **Nothing to list.** When the running program has nothing to offer (no agents on the radar for `/tail`, no missions for `/merge`), the bare command answers as it always did (its usage note).
+La autorización de una operación siempre se confirma en su tarjeta; la mera escritura de un comando no salta esa confirmación. Consulta [despacho](aether-dispatch.md), [worktrees](aether-worktrees.md) y [host de terminales](terminal-host.md) para sus límites.
 
-| Command | What its selector lists |
+## Conversaciones y contenido
+
+| Comando | Uso | Efecto y límites |
+|---|---|---|
+| `/reset` | `/reset` | Empieza una conversación nueva; la anterior permanece guardada y puede reabrirse con `/resume`. |
+| `/resume` | `/resume` o `/resume <n o id>` | Lista conversaciones guardadas o reabre una por posición o ID. |
+| `/rename` | `/rename <título>` | Cambia el título de la conversación actual. |
+| `/undo` | `/undo` | Borra de la conversación guardada tu último mensaje y la respuesta de AETHER. No revierte acciones externas que ya ocurrieron. |
+| `/compact` | `/compact` | Inicia otra conversación con un resumen del modelo y los hechos fijados (`Fijar: …`). No es un borrado de la conversación anterior. |
+| `/export` | `/export [archivo]` | Guarda una conversación como un archivo Markdown nuevo en `exports`; no sobrescribe un archivo existente. |
+| `/copy` | `/copy [n o código]` | Copia la respuesta más reciente, la respuesta número `n` o su último bloque de código. El portapapeles puede imponer sus propios límites. |
+| `/retry` | `/retry` | Vuelve a enviar el último mensaje. Comprueba que repetir la solicitud no repita una acción que no deseas. |
+| `/plan` | `/plan [on o off]` | Activa o desactiva el modo plan: AETHER solo lee y propone un plan. Sin argumento alterna el modo; también **Shift+Tab**. |
+| `/prompt` | `/prompt [nombre]` o `/prompt guardar <nombre>` | Lista prompts, pone uno en el compositor o guarda el último mensaje como prompt. Los mensajes de API directa no se guardan por esta vía. |
+| `/tree` | `/tree [id]` | Muestra conversaciones relacionadas; `/tree <id>` señala una conversación guardada. Vuelve con `/resume <id>`. |
+| `/fork` | `/fork` o `/fork <número de mensaje>` | Lista mensajes numerados o crea una rama que contiene el prefijo hasta ese mensaje. La numeración es del historial guardado, no de las líneas visibles. |
+| `/clone` | `/clone` | Crea una nueva conversación con la conversación completa. |
+
+Historial, ramificación y comportamiento de mensajes se explican en [lectura del chat](chat-reading.md) y [ramas](chat-branches.md).
+
+## Apariencia, paneles y archivos
+
+| Comando | Uso | Efecto y límites |
+|---|---|---|
+| `/theme` | `/theme [nombre]` | Abre selector con vista previa o aplica el tema nombrado; se guarda. |
+| `/interfaz` | `/interfaz [riel o clásica]` | Cambia entre interfaz clásica y Riel · Órbita; se guarda. |
+| `/cuotas` | `/cuotas`, `/cuotas agregar <nombre>`, `/cuotas quitar <nombre>` | Lista cuotas visibles/ocultas o cambia qué cuotas muestra el panel; selección persistente. También reconoce `añadir`, `mostrar`, `ocultar` y `todas`. |
+| `/planet` | `/planet [corazón o nombre]` | Enciende/apaga el corazón o el planeta nombrado; se guarda. |
+| `/changes` | `/changes` | Abre Cambios, también con **c** desde el radar. Véase [aether-changes.md](aether-changes.md). |
+| `/adjuntar` | `/adjuntar [ruta]` | Sin ruta abre el selector de imágenes; con ruta adjunta un archivo a la composición. Solo se admiten formatos, cantidades y tamaños compatibles; véase [imágenes](aether-images.md). |
+| `/vision` | `/vision [auto o texto o off o <motor> [modelo]]` | Elige quién lee imágenes que el modelo de chat no puede ver; la preferencia se guarda. Véase [imágenes](aether-images.md). |
+| `/live` | `/live [open o close o note o history o show o terminal]` | Controla el panel de pruebas y su historial/notas/terminal observada. El panel no implica por sí solo autorización para iniciar una prueba; véase [pruebas en vivo](aether-live-test.md). |
+| `/clear` | `/clear` | Limpia el chat y oculta el radar; no es un borrado de conversaciones guardadas. |
+| `/voz` | `/voz [economico o avanzado o nube o off o silencio]` | Cambia el modo de voz, detiene/silencia o consulta estado según el argumento. La voz inicia con micrófono cerrado. Véase [voz](aether-voz.md). |
+| `/edits` | `/edits on` o `/edits off` | Habilita o deshabilita [ediciones pequeñas](aether-autonomy.md#ediciones-pequeñas-del-asistente) en un archivo seguido por Git, hasta 20 líneas cambiadas. `on` activa también el interruptor maestro; `off` no lo apaga. |
+| `/synthesis` | `/synthesis [on o off]` | Consulta el estado de síntesis con IA de la memoria, la activa o la desactiva. `on` consume cuota. |
+| `/autonomy` | `/autonomy [preset o set o stop] [--project <ruta>]` | Consulta/controla autonomía; `stop` la detiene de inmediato. El alcance de proyecto debe ser explícito si se usa la opción. |
+| `/budget` | `/budget`, `/budget set <ámbito> <valor>` o `/budget clear <ámbito>` | Muestra el consumo de 24 horas y 7 días o cambia los [topes de gasto y de tokens](#presupuestos-y-avisos). |
+| `/computer` | `/computer [window o allow o status o off]` | En Windows 11, muestra/autoriza una ventana o consulta/detiene la sesión. **Ctrl+Alt+Shift+Backspace** es el paro de emergencia indicado por la interfaz. Revisa la ventana exacta antes de autorizar. |
+| `/mcp` | `/mcp [enable o disable o restart <nombre>]` | Consulta servidores MCP y herramientas, o habilita, deshabilita o reinicia un servidor específico. |
+
+## Sintaxis, alias y errores comunes
+
+- `/usage` es el mismo informe que `/cost`; el atajo `:` es un prefijo alternativo para entrar al modo comando, no un comando distinto.
+- `/cuotas` acepta los verbos equivalentes indicados en su fila; `/key kimi` también admite el nombre de motor `moonshot` según la ayuda del motor. Usa los valores que presenta el selector para evitar nombres no reconocidos.
+- La lista filtrada usa prefijos; una coincidencia parcial con varias opciones no ejecuta la primera por sorpresa: selecciona y confirma la fila que quieres.
+- Si recibes «Comando desconocido», revisa que la orden vaya al inicio de una línea y que escribiste el nombre completo. Para comandos de agente, incluye todos los argumentos obligatorios y un identificador de sesión o misión válido.
+- **Esc** cierra primero ayudas y selectores. En una tarjeta de permiso usa la elección visible, no una orden improvisada.
+
+## Plantillas y comandos propios
+
+En el [directorio de datos de Aether](installation.md) puedes mantener dos tipos de archivos Markdown. La diferencia importante es **si puedes revisar el texto antes de enviarlo**.
+
+| Archivo | Cómo lo usas | Qué ocurre |
+|---|---|---|
+| `prompts/revision.md` | `/prompt revision` | Copia la plantilla al compositor. Edítala y pulsa **Enter** cuando esté lista. |
+| `commands/resumir.md` | `/resumir los cambios de hoy` | Envía el contenido como mensaje de usuario en ese momento. Sustituye cada `$ARGUMENTS` por `los cambios de hoy`. |
+
+Por ejemplo, si `commands/resumir.md` contiene `Resume $ARGUMENTS en tres puntos.`, el mensaje enviado será «Resume los cambios de hoy en tres puntos.». No es un programa de shell. Lee los archivos que incorpores de otras personas: el texto se envía al motor de chat.
+
+- `/prompt` lista plantillas y comandos. `/prompt guardar revision` guarda tu último mensaje apto y nunca sobrescribe una plantilla existente. Si el proveedor aún no está confirmado o el mensaje es de API directa, no se guarda por esta vía.
+- El nombre, sin `.md`, debe tener de 1 a 40 caracteres: `a-z`, `0-9`, `_` o `-`. No se aceptan rutas ni nombres de dispositivo como `con` o `nul`. Usa UTF-8 y un máximo de 32 KiB por archivo.
+- Edita o elimina el archivo directamente para cambiarlo o quitarlo. Un archivo cuyo nombre coincida con un comando integrado no lo reemplaza.
+
+## Ejecutar una línea de shell con `!`
+
+**En el compositor**, teclea el signo `!` al principio de la línea y pulsa **Enter**. Por ejemplo, `!git status --short` consulta el estado del repositorio. En navegación, la tecla **!** abre la bandeja: primero entra al chat con **i**. Pegar el prefijo o generarlo mediante una plantilla no activa la ejecución directa.
+
+Es una orden tuya, no una petición al asistente. Se ejecuta **inmediatamente**, incluso si el modelo está respondiendo, en la carpeta de la fila seleccionada o, si no hay una, la de Aether. No pasa por el modo plan, la cola ni el diálogo de herramientas. Revisa la selección antes de ejecutar una orden que escriba archivos.
+
+- Windows usa `powershell.exe -NoProfile -NonInteractive -Command`; en otros sistemas se usa `sh -c`. No hay entrada interactiva. Para mantener una consola abierta, usa una [terminal alojada](terminal-host.md).
+- Solo puede correr una línea a la vez. **Ctrl+C** la detiene; el límite es de 30 segundos. La salida reúne ambos canales y muestra la carpeta y el resultado. Se conservan las últimas 200 líneas, hasta 16 KiB.
+- La orden y su salida no se envían al modelo, no se guardan como turno y `/retry` no las repite. Si quieres analizar el resultado, comparte solo el fragmento necesario.
+
+## Presupuestos y avisos
+
+Consulta `/budget` antes de cambiar nada. Muestra el consumo global, el del proyecto seleccionado y el de la misión si la carpeta corresponde a su worktree. Los importes en USD solo cuentan registros con precio conocido: el gasto real puede ser mayor.
+
+| Ejemplo | Qué cambia |
 |---|---|
-| `/theme` | The three palettes, the one in use marked. Moving shows the theme under the cursor at once; Enter keeps it and saves it (`/theme <nombre>`); Esc goes back to the theme in use. |
-| `/key` | The engines a key can be saved for, each with its state as the provider picker says it («Disponible», «Sin clave.»…). Enter opens the hidden entry for that engine (below). Without a chat it says «Sin chat no hay dónde guardar la clave.» and lists nothing. |
-| `/roots` | lista · add … · remove › the roots |
-| `/cuotas` | quitar › the quotas on screen · agregar › the hidden ones |
-| `/vision` | auto (who would read now, in order) · each CLI signed in whose model sees · solo el texto (Windows) · nadie |
-| `/mcp` | estado · enable › servers that are off · disable › / restart › servers that are on |
-| `/budget` | consumo · set › global, project, mission, mission-tokens … (type the amount) · clear › the same scopes |
-| `/autonomy` | estado · stop · preset › strict, dev · set › the six flags › on / off |
-| `/edits`, `/interfaz`, `/planet` | Their values, the one in use marked |
-| `/profile`, `/resume`, `/prompt` | The Gentle Shell profiles; the saved conversations; your prompts (and guardar …) |
-| `/folders`, `/watch`, `/worktrees`, `/project`, `/new` | Their bare form first, then the approved folders, the watched agents, the known project folders, the programs |
-| `/tail`, `/stop`, `/open`, `/approve`, `/deny`, `/interrupt`, `/restart`, `/forget`, `/hide`, `/send` …, `/alias` … | The agents on the radar (`t-<id>`, its name, its folder) |
-| `/unhide` | The hidden agents |
-| `/diff`, `/merge`, `/resolve`, `/discard`, `/deliver`, `/stop-integrator`, `/integrator-prompt` | The missions, by slug (with `/edits on`, `/diff` first offers AETHER's pending changes) |
+| `/budget set global 10` | Tope global de 10 USD en las últimas 24 horas. No se reinicia a medianoche. |
+| `/budget set project 5 --project "C:\proyectos\tienda"` | Tope de 5 USD en las últimas 24 horas para esa carpeta. |
+| `/budget set mission 2.50 --mission abc123` | Tope de 2,50 USD para toda esa misión. |
+| `/budget set mission-tokens 200000 --mission abc123` | Tope de entrada y salida para la misión. La entrada en caché no se cuenta dos veces. |
+| `/budget clear mission-tokens --mission abc123` | Retira solo el límite de tokens. Los demás topes se mantienen. |
 
-Not every command has one. `/provider`, `/model` and `/effort` already open their own modal. `/plan`, `/live` and `/copy` already do something alone (switch plan mode, open the live view, copy the last reply) and keep doing it; their values are only suggested in the preview. `/login` has one value, which its usage names. Free-text commands (`/rename`, `/recommend`, `/memory`, `/mission`, `/export`) and commands without arguments keep the plain input.
+Usa importes positivos con punto decimal y cantidades enteras de tokens. Sustituye la carpeta o el ID del ejemplo; si omites el destino se utiliza la selección cuando se puede resolver. `--project` corresponde a `project`; `--mission`, a cualquiera de los dos ámbitos de misión. `set` y `clear` se registran y aplican en el momento.
 
-## Public web research (normal chat)
+Desde el 80 % aparece un aviso y al llegar al 100 % el límite se considera agotado. AETHER lo consulta al decidir nuevos lanzamientos; según el flujo puede retener la tarea o pedir una confirmación puntual. **No es un límite de facturación del proveedor** ni cancela por sí solo una operación en marcha.
 
-Ask naturally, for example «¿Puedes averiguar qué cambió en Node.js?», without a slash command. Before any search, review the exact query and Tavily destination on the confirmation card, then type «sí» or «no». See [setup, search limits and citation guidance](aether-web-research.md).
+## Código fuente relacionado
+- [Plantillas](../src-tauri/src/tui/prompts.rs) y [envío](../src-tauri/src/tui/chat/panel/prompt.rs)
+- [Shell directo](../src-tauri/src/tui/shell.rs) y [salida del panel](../src-tauri/src/tui/chat/panel/bang.rs)
+- [Presupuestos](../src-tauri/src/tui/chat/panel/budget.rs) y [cálculo de topes](../src-tauri/src/persistence/budgets.rs)
 
-## Commands
+- [Registro y texto de ayuda del TUI](../src-tauri/src/tui/commands.rs)
+- [Parser de comandos de agentes](../src-tauri/src/tui/commands/direct.rs)
+- [Despacho de herramientas](aether-dispatch.md) · [proveedores](aether-providers.md) · [configuración](aether-setup.md)
 
-| Usage | What it does | Asks for confirmation |
-|-------|--------------|-----------------------|
-| `/provider <id>` | Saves AETHER's provider. Bare, opens the picker. IDs: `auto`, `agy`, `deepseek`, `claude`, `openai`, `anthropic-api`, `openai-api`, `local` (a server on your own PC, no key: see [aether-local-engine.md](aether-local-engine.md)), `openrouter` (keyed OpenAI-compatible API, `/key openrouter`: see [aether-openrouter.md](aether-openrouter.md)), `groq`, `kimi`, `zai`, `gemini` (keyed OpenAI-compatible APIs, `/key <id>`; `/key moonshot` also works for `kimi`: see [aether-providers.md](aether-providers.md)) | No |
-| `/key [motor]` | Alone, opens the selector of the engines a key can be saved for (see [Command selectors](#command-selectors)). With an engine, saves the API key of `deepseek`, `anthropic`, `openai`, `openrouter`, `groq`, `kimi` (or `moonshot`), `zai` or `gemini` in the OS credential store (typed in a hidden entry, `clave de <motor> (oculta) ❯` with one `•` per character; the note says what is asked and that Enter saves and Esc cancels; Enter on an empty entry keeps it open and says so, storing and auditing nothing): the Credential Manager on Windows, the Secret Service on Linux. `local` has no key. On Linux with no Secret Service (SSH, a server, WSL2 without D-Bus) it says so and names the engine's environment variable that works instead (`DEEPSEEK_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `GROQ_API_KEY`, `MOONSHOT_API_KEY`, `ZAI_API_KEY`, `GEMINI_API_KEY`); a key is never written to a file | No |
-| `/login openai` | Says how to sign in to Codex (`codex login`); starts nothing | No |
-| `/model <nombre>` | Saves the active provider's default model and clears any temporary choice for this chat; bare, opens the picker | No |
-| `/model --chat <nombre>`, `/model --chat default` | Changes or clears the model only for this conversation. This override stays in RAM, is not saved, and does not affect other conversations | No |
-| `/effort <nivel>` | Saves the thinking effort of the active model; bare, opens the effort picker | No |
-| `/help` | Prints every command with what it does, and where the keyboard shortcuts are (`?` in the radar) | No |
-| `/status` | Prints provider, model and effort, the terminal host and its terminals (alive and ended), the missions of this session, whether a question is pending, whether a turn runs, whether plan mode is on, when `/edits` is active a concise autonomy line (tier, project, live agents and reason), and, when there are any, how many messages wait in the queue | No |
-| `/agents` | Lists the agents of the terminal host: `t-` ref, program, title, state (alive, waiting for an answer, or ended with its exit code), folder, linked session and mission | No |
-| `/live`, `/live close` | Abre u oculta el panel sin cancelar. Ejemplo TUI: «Prueba la TUI aislada y abre la ayuda». Para observar una terminal alojada: `/live terminal t-ID`. | Sin control del teclado del objetivo |
-| `/live open` | Documento: «Revisa /home/ana/proyectos/demo/informe.pdf», aprueba y abre. En web HTTP abre la URL aprobada; para una SPA pide «Prueba http://localhost:5173 con navegador visible y pulsa Guardar». | Gesto explícito; sin llamada al modelo |
-| `/live note <texto>` | Guarda hasta 240 caracteres en el paso de la corrida seleccionada: `/live note Cambiar "Enviar" por "Guardar"`. También puedes decir «Anota: falta el pie del gráfico». | Bitácora local |
-| `/live history`, `/live show <ID>` | Recupera los resultados. «Revisa la prueba 7 y recomienda un agente para corregirla» prepara el encargo; lanzarlo requiere otra confirmación. [Ejemplos de los tres modos](aether-live-test.md). | Consultar no lanza un agente |
-| `/tail <agente> [n]` | The agent's row and the last `n` lines of its output (20 by default, at most 60), masked | No |
-| `/send <agente> <texto>` | Types the text into the agent's terminal and presses Enter; `<agente>` may also be `all` / `todos` / `*` to broadcast to all live writable agents under one aggregated confirmation | Yes, always |
-| `/stop <agente>` | Stops the agent's terminal and everything it started; `<agente>` may also be `all` / `todos` / `*` to stop all live non-internal agents under one aggregated confirmation | Yes, always |
-| `/new <programa> [carpeta] [tarea]` | Starts the program in the folder and, once it is ready, types the task. The folder is the word after the program when it is `@carpeta` or a directory that exists (absolute, or inside the project of the session selected in the radar); otherwise the folder of that selected session. Without a task the agent opens idle, the card says so, and nothing is typed into it | Yes, always |
-| `/open <agente>` | Opens the agent's terminal in the terminal view; writes nothing to it | No |
-| `/mission <repo> <tarea>` | Dispatches a mission: a worktree of its own next to the repository, on a new `aether/` branch, with the recommended agent and the task | Yes, always |
-| `/missions` | Lists the missions of this session: agent, terminal, branch, state and diff | No |
-| `/compare <repo> <model-A> <model-B> <task> [ | <criteria>]` | Launches the exact task in two isolated mission worktrees with the chosen models, after one confirmation. Optional criteria follow the task after the literal ` | ` separator | Yes, always |
-| `/compare <mission>` | Reads the comparison group, task, criteria, verdict, evidence and two bounded patch columns. Lists `/merge <id>` and `/discard <id>` only for candidates available in this session; each existing command asks separately, and comparison itself changes nothing | No |
-| Conversation follow-up after `/compare` | A standalone typed `Elegir A` / `Elegir B` (or an unambiguous equivalent) proposes the winner only while both exact missions are current and settled; merge still requires its usual confirmation. After one mission is merged, `descarta la otra` proposes discarding the remaining candidate with its own confirmation. `Pedir mejoras` asks which candidate and what change; a targeted `Pide mejoras a B: agrega un estado vacío` sends only to that live agent and requires the usual confirmation. Questions and ambiguous chat are not treated as decisions. | Contextual |
-| `/diff <misión>` | The diff of one mission (by id or slug), read now inside its worktree | No |
-| `/diff` | Con `/edits on`, muestra el diff pendiente de AETHER respaldado por un checkpoint en el proyecto de la sesión seleccionada. Incluye una edición de AETHER ya preparada en el índice; si el archivo tiene cambios externos, no los atribuye a AETHER. | No |
-| `/merge <misión>` | Shows independent findings before asking to integrate the mission’s committed branch into the branch it started from with `git merge --no-ff --no-edit`, in the source repository, which must be clean and on that branch; exactly the commit the card showed, aborted on conflict, never pushed; the mission's branch and worktree stay | Yes, always |
-| `/resolve <misión>` | After a conflicting `/merge`, shows the fixed task and both patches, then runs an integrator in an isolated worktree. If AETHER checks the result, it offers the exact `/merge` command and links both missions in `/missions` | Yes, always |
-| `/integrador` | Shows the observed phase and the latest masked terminal lines for running integrators | No |
-| `/stop-integrator <misión\|id>` | Stops the selected integrator and keeps its isolated worktree; the original mission and base stay unchanged | Yes |
-| `/integrator-prompt <id>` | Opens the internal terminal only when a trust or permission prompt has been observed, so you can answer it yourself. Ordinary `/open` and `/send` refuse internal terminals | No |
-| `/discard <misión>` | Deletes the mission's worktree and branch (only those). Refused while any terminal runs in the worktree (its agent, a restarted one, or any other); the card says what would be deleted and lost, gitignored files included, and losing commits, uncommitted work or ignored files that no build makes again needs the exact dangerous-action phrase | Yes, always |
-| `/recommend <tarea>` | Suggests the agent, model and effort for a task, with the reason: names the task and summarizes the prompt that would be sent, lists the models and efforts that can be chosen and, for Gentle Shell, the orchestrator's model and effort and every saved profile with the recommended one explained; only a suggestion | No |
-| `/approve <agente>` | Answers the agent's permission prompt with Enter (its highlighted default, «Yes» in Claude Code and Codex). Only while the agent waits for permission; the card shows its last lines | Yes, always |
-| `/deliver <misión>` | Retries the mission's exact approved first task if the previous attempt gave up before writing it; waits for the original terminal to be ready | Yes, always |
-| `/deny <agente>` | Answers the agent's permission prompt with Esc. Only while the agent waits for permission | Yes, always |
-| `/interrupt <agente>` | Presses Esc, the interrupt key of Claude Code and Codex (the host cannot pause a process, so this is the `/pause` of other terminals) | Yes, always |
-| `/restart <agente>` | Stops the terminal if it still runs, and starts its program again in the same folder, resuming its linked session when it has one (else a new session, said on the card) | Yes, always |
-| `/forget <agente>` | Drops an ended terminal from the host's list, with the output it kept (`d` in the radar, on a hosted terminal that ended; on one that is alive `d` asks to close it with `/stop` first). Typed for an alive one it is refused: «La terminal t-… está viva; ciérrala con x o /stop» | Yes, always |
-| `/alias <agente> [nombre]` | Gives a hosted terminal a name on this computer (`tui-settings.json`), shown in the radar's detail and filter, the attached pane's tab and status bar, and `/agents`; without a name, takes it away (`r` in the radar). Changes nothing on the terminal | No |
-| `/watch [off] [agente]` | `/watch <agente>`: tells you in the chat (and rings the bell) when it ends, starts waiting for permission or goes idle after working. Bare, lists the watched ones; `/watch off <agente>` stops. For this run only | No |
-| `/alerts` | The sessions that need you now (waiting for permission, or in error), newest first, with their `t-` ref when a hosted terminal runs them | No |
-| `/worktrees [repo]` | The missions' worktrees of this session (repository, branch, folder, agent alive or not) and `git worktree list` of the repository (or of the radar's selected session's project). Read-only | No |
-| `/project [carpeta]` | The project card (stack, branches, recent commits, changed files) of the folder, or of the radar's selected session's project, under the same path guards as AETHER's `project_card` | No |
-| `/memory [consulta]` | Engram's status and, for the radar's selected session's project, its recent context or a search. Only the Engram project mapped to that exact folder is read | No |
-| `/profile [perfil]` | Bare, lists the saved Gentle Shell profiles and the default of this session; with a name, makes it the profile `/new gentle-shell` (and `/restart` of Gentle Shell) uses in this session. Never saved | No |
-| `/reset` | Starts a new, empty conversation and clears the screen; the previous one stays stored and listed by `/resume`. Drops a question that was waiting | No |
-| `/resume [n\|id]` | Bare, lists the stored conversations, most recently used first: number, title, id, date (UTC) and turns. With a number (as listed) or an id, goes back to that conversation and shows its last 50 turns | No |
-| `/tree [id]` | Lists related branches. Use `/resume <id>` to navigate to a saved branch through the ordinary resume path | No |
-| `/fork` / `/fork <message number>` | Bare, lists the current saved messages with one-based numbers. With a listed number, opens a new branch containing that ordered prefix; the source stays unchanged | No |
-| `/clone` | Opens a new conversation containing a copy of the current chat; the source stays unchanged | No |
-| `/adjuntar [ruta]` | Attaches images to the message being written, as `+ Adjuntar` does: bare, opens the Windows file picker (several files); with the whole path of one or more images, attaches those. See [aether-images.md](aether-images.md) | No |
-| `/vision [auto\|texto\|off\|<motor> [modelo]]` | Who reads the images of a message when the model that answers does not see them (saved). `auto`: the CLIs you are signed in to, in order, and last the text recognition of Windows; `texto`: only Windows, on this computer; `off`: nobody; or one engine and, if you want, its model. A model known not to see is refused. A reading by a CLI uses that account's quota. See [aether-images.md](aether-images.md) | No |
-| `/rename <título>` | Gives the current conversation a title (one line, at most 80 characters); only its metadata changes | No |
-| `/undo` | Deletes the last exchange of the current conversation from storage and from the screen: your last message and everything AETHER said after it. If that turn has an AETHER edit checkpoint, restores those files from the checkpoint (audited as `aether_undo`) and names what was restored; if any file was modified externally since, refuses without changing files or conversation and lists the modified files | No (it says what went) |
-| `/compact` | Summarizes the current conversation into a new one and keeps the old one. Supported for all seven shared providers; refused for private compatible APIs | No |
-| `/export [archivo]` | Writes the current conversation (every stored turn, with a header: title, id, date, provider and model, turns) as Markdown to a new file and says its absolute path. Default: `aether-<título-o-id>-<fecha>.md` in the `exports` folder of Aether's data folder | No |
-| `/copy [n\|código]` | Copies AETHER's last answer on screen, the `n`-th counting from the last, or (`código`) the last code block of the last answer | No |
-| `/retry` | Sends your last message of this conversation again, as a new turn; never an answer you gave to a question («sí», «no», the dangerous-action phrase) | No |
-| `/context` | What the model sees now: provider, model and effort, whether this chat records its transcript locally, the conversation and how many of its turns a prompt carries, the radar's selected session, a waiting question and whether plan mode is on | No |
-| `/plan [on\|off]` | Plan mode (S14): while on, AETHER's model may only use its read-only tools and is told to answer with a plan; any write, launch, message, stop, hide, delete, save or mission call of the model is refused before any question or audit row. Your own typed commands (`/send`, `/new`, `/stop`, `/mission`…) are not limited and still ask for your «sí». Bare, it switches (also Shift+Tab in the input); for this run only, never saved. `/status`, `/context` and the status bar («PLAN») say whether it is on | No |
-| `/prompt [nombre \| guardar <nombre>]` | Saved prompts and your own commands (S14). Bare, lists the saved prompts and your own commands, each with its folder, and the files that are ignored and why. `/prompt <nombre>` puts that prompt's text into the input to be edited; nothing is sent until you press Enter. `/prompt guardar <nombre>` saves the last message you sent (the newest line of the input's history) as a new prompt and never overwrites one. Names: 1–40 of `a`–`z`, `0`–`9`, `-`, `_`, never a path or a Windows device name | No |
-| `/cost`, `/usage` | One command, two names: tokens and time by provider and model, the estimated cost, and a per-provider rollup of calls, cache hit and cost | No |
-| `/hide <agente>` | Takes an agent off the radar and AETHER's lists until `/unhide` (AETHER's `hide_agent`; `d` in the radar on a session Radar only observes). A view flag: nothing is erased and no process or file is touched. The agent is a session id, a hosted terminal (`t-…`) or a mission's id or slug | No (reversible) |
-| `/unhide <agente>` | Shows a hidden agent again (AETHER's `unhide_agent`). What `delete_agent` forgot of a deleted one is not recovered | No |
-| `/hidden` | Lists the agents that are hidden or deleted, newest first, with how to show one again (AETHER's `hidden_agents`) | No |
-| `/folders [forget <carpeta>]` | Bare, lists the approved launch folders: folders outside your working roots where you said yes to a start, so starting an agent there no longer asks (`docs/aether-dispatch.md`, "Approved launch folders"). `forget` with the folder's whole path (blanks allowed, quotes optional) revokes it at once, audited; the next start there asks again | No (it only narrows what starts without asking) |
-| `/roots [add\|remove <ruta>]` | Bare, lists your working roots: the folders where AETHER may create projects and start agents without asking again. Each row says whether the folder exists on disk; with no saved root it shows the default one and says that the default is in use. On Windows the default is the `GitHub` folder inside your Documents folder, wherever Windows keeps it, OneDrive included; on Linux it is the first that exists of `~/Documents/GitHub` and `~/projects`, and when neither exists `~/Documents/GitHub` is shown as missing (your home folder itself is never a root, and `/etc`, `/usr`, `/var` and the other system folders are refused by `add`). `add <ruta>` checks the folder with the same rules as the model's `add_root` (absolute, not a network path, not a system folder, not your whole profile or a secrets folder) and refuses it before asking when it fails; otherwise it asks and, after «sí», saves it with an `aether_root_add` audit row. `remove <ruta>` (whole path, blanks allowed, quotes optional, any spelling of a saved path) asks and, after «sí», forgets that saved root with an `aether_root_remove` audit row in the same step; nothing on disk is touched. A folder that is not a saved root (the default one included) is refused: «… no es una raíz guardada». Typed-only and with no model call, so it works before any provider is configured. Without a chat: «Sin chat no hay AETHER que ejecute /roots.» | `add` and `remove`: yes. The list: no |
-| `/setup` | Shows the diagnosis of this machine (`claude`, `codex`, `opencode`, `agy`, `gentle-shell`, `gh`, Engram on `127.0.0.1:7437`), the state of every provider in the engine registry (listo / necesita login / necesita clave / falta la CLI / sin configurar) and the exact command of every step (`/provider`, `/model`, `/effort`, `/key`, `codex login`). It only reads: no model call, nothing is saved. The interactive flow (choose the provider, save a key, merge the Claude Code hooks; five numbered steps, no questions about folders) runs on the plain terminal, on Windows and on Linux: `aether setup` or `aether-tui --setup` (`docs/aether-setup.md`). Where the flow offers to use an environment variable instead of the key store, it prints the command for the platform: `[Environment]::SetEnvironmentVariable(...)` for PowerShell on Windows, `export DEEPSEEK_API_KEY="<tu-clave>"` (never the key itself) for Bash or Zsh on Linux, to put in `~/.bashrc` or `~/.zshrc` by hand; Aether writes no file for it. The Claude Code step writes the status line command with the shell quoting of the platform (`node "<ruta>"` on Windows, `node '<ruta>'` on Linux) into `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR`), after a backup; a TUI in raw mode cannot ask for a hidden key and hand the screen back safely, so `/setup` points there instead. On the first start with no provider ready, the chat shows one note suggesting `/setup`, once | No |
-| `/tools` | Con `/edits on`, muestra hasta las últimas 64 herramientas registradas del turno actual, con su estado y detalle acotado. No muestra salida cruda. En el foco de chat, Ctrl+O despliega o pliega la actividad en foco (las llamadas del turno, con su argumento y su tiempo) sin afectar `o`/`O` de navegación. | No |
-| `/autonomy` | Sin argumentos: tabla de los seis interruptores (`enabled`, `auto_spawn`, `auto_kill`, `auto_create`, `edits`, `auto_verify`) con su valor global, el del proyecto de la sesión seleccionada en Radar (o «hereda»; «sin proyecto seleccionado» si no hay) y el efectivo, el perfil de cada ámbito y los límites de tasa vigentes. Recuerda que las acciones con `AUTORIZO PELIGRO` nunca son automáticas. Subcomandos: `preset <strict\|dev> [--project <ruta>]` muestra antes → después y espera: la siguiente línea `sí`/`si`/`s`/`y`/`yes` lo aplica y cualquier otra lo cancela (`custom` no se aplica por nombre); `set <bandera> <on\|off> [--project <ruta>]` mueve un interruptor al instante (un proyecto sin anulación parte de los interruptores globales; `auto_verify` se guarda, pero ninguna función lo usa todavía); `stop` apaga `enabled` global y borra todas las anulaciones de proyecto sin pedir confirmación (cancela además un preset pendiente). Sin `--project` el ámbito es global. Cada cambio queda en `action_audit_log` con antes y después. See [aether-autonomy.md](aether-autonomy.md) | No |
-| `/budget` | Sin argumentos: consumo de las últimas 24 h («hoy») y de los últimos 7 días («semana») del ámbito global, del proyecto de la sesión seleccionada en Radar y de su misión cuando esa carpeta es un worktree de misión; por ámbito: tokens (entrada/caché/salida), cache hit % (caché ÷ entrada; «sin datos» sin entrada) y costo estimado, o «costo: sin datos» sin tarifa («al menos US$X» cuando solo algunas filas tienen precio), y después los topes en vigor con su nivel (ok / aviso desde el 80 % / agotado desde el 100 %) y su porcentaje. `set <global|project|mission|mission-tokens> <valor> [--project <ruta>|--mission <id>]` fija un tope al instante (p. ej. `/budget set mission 2.50`, `/budget set project 5`, `/budget set mission-tokens 200000`): sin `--project` usa la carpeta de la sesión seleccionada y sin `--mission` la misión de esa carpeta, y se niega con un mensaje si no puede saberlo; `clear <ámbito> [...]` lo quita. Un valor no positivo, no numérico o fraccionario en tokens muestra el uso y no cambia nada. Cada set y clear queda en `action_audit_log`. | No |
-| `/mcp` | Servidores MCP (stdio) de `mcp-servers.json`: sin argumentos lista cada servidor (habilitado/deshabilitado, vivo / caído / sin iniciar, herramientas), la ruta del archivo y su error si es inválido; no inicia nada ni llama al modelo. `enable <nombre>` y `disable <nombre>` guardan `enabled` en el archivo (escritura atómica, se niegan con un archivo inválido; fila `mcp_config` en `action_audit_log`; deshabilitar detiene el servidor). `restart <nombre>` detiene e inicia un servidor habilitado y dice sus herramientas o el error. Es el único camino que cambia `enabled`: el modelo no puede. Al cerrar la TUI todos los procesos MCP terminan. `/mcp add` no existe: edita el archivo. See [aether-mcp.md](aether-mcp.md) | No |
-| `/pipelines` | Pipelines de misiones: los abiertos y los últimos 5 terminados, cada uno con su grafo (pasos en orden de ejecución, agente, modelo, gate, de quién depende) y el estado de cada paso entre corchetes (`pending`, `running`, `waiting_gate`, `done`, `failed`, `skipped`), el motivo cuando está en pausa y la misión de cada paso. Solo lectura: AETHER los inicia, reanuda y cancela con sus herramientas, siempre con tu confirmación; un argumento muestra el uso. See [aether-dispatch.md](aether-dispatch.md#pipelines-chains-of-missions) | No |
-| `/prs` | PRs abiertos del proyecto de la sesión seleccionada en Radar (su carpeta; «sin proyecto seleccionado» si no hay), uno por línea con su semáforo de CI — `[verde]` todos los checks pasan, `[rojo]` alguno falla (se nombran los checks fallidos), `[pendiente]` alguno corre o ninguno reportó («sin checks» nunca es verde) —, la decisión de revisión, la rama y el número. Solo lectura con `gh` (el login es del usuario: `gh auth login`); usa el mismo cliente y caché de 60 s que `pr_status`, así que con `AETHER_OFFLINE=1` responde «offline: consulta no disponible» y con un origin que no es de GitHub lo dice sin llamar a `gh`. Los textos de GitHub se muestran redactados y acotados; un argumento muestra el uso. See [aether-github-ci.md](aether-github-ci.md) | No |
-| `/edits on\|off` | Enables or disables AETHER's bounded micro-edits (off by default). `/edits on` sets `edits` and `enabled` without touching other autonomy switches; `/edits off` turns off only `edits`. Audited as `autonomy_settings`. See [aether-autonomy.md](aether-autonomy.md) | No |
-| `/synthesis [on\|off]` | Optional AI synthesis of the chat memory (off by default). Bare, says whether it is `activada` or `desactivada` and that it only runs when a long chat compacts, only with `deepseek`, `anthropic-api` or `openai-api`, and consumes quota of the active provider; `on` authorizes that auxiliary call, `off` goes back to the local path only. Saved in the chat database (`memory_synthesis`); a failed save says it was not saved. Any other word shows the usage. See [verifiable-memory.md](verifiable-memory.md) | No |
-| `/planet [corazón\|nombre]` | Bare, says which ornaments of the AETHER figure are on (by default neither: the ringed planet alone); with `corazón` or `nombre` (case and accents do not matter), turns that one on when it is off and off when it is on, the other one untouched, from the next frame, and saves it for the next start (`tui-settings.json`). Any other word changes nothing and names the two | No |
-| `/theme [nombre]` | Bare, opens the theme selector («constelación», «alto-contraste», «claro», the one in use marked): moving previews the theme, Enter keeps and saves it, Esc goes back to the one in use; with a name (case, accents and blanks do not matter), draws the screen in that theme from the next frame and saves it for the next start (`tui-settings.json`). An unknown name changes nothing and lists the valid ones | No |
-| `/changes` | Opens «Cambios», the same as `c` in the radar: the files each agent modified, by agent or by project, each one whole with its changes marked, and a line editor (`docs/aether-changes.md`). Looking changes nothing; only Ctrl+S in its editor writes, and never a commit | No |
-| `/keys` | Opens the help window with the legend of the radar and every keyboard shortcut, the same as `?` in the radar or F1 anywhere | No |
-| `/voz` | Voz en español (ver [aether-voz.md](aether-voz.md)). Sin argumentos: modo, estado, conversación continua, silencio, permiso de la nube, la carpeta de la configuración (`voice::dir()`), lo que falte del modo avanzado y la línea de privacidad «El audio no se guarda; por voz puedes preguntar y responder «no» a una confirmación, pero aprobar cualquiera exige el teclado.». `economico`, `avanzado`, `nube` y `off` cambian de modo (se guarda; la voz anterior termina y empieza la nueva); `nube` sin permiso se niega y explica `/voz nube acepto`, `GEMINI_API_KEY` y que el audio iría a Google. `conversar si\|no` (se guarda), `activacion si\|no` (solo en esta sesión: el micrófono nunca se abre solo al arrancar), `silencio` (alterna y guarda: las respuestas solo se escriben), `detener` (cierra el micrófono y calla), `probar` (lee una frase de prueba), `nube acepto\|retirar` (permiso escrito para enviar audio a Google). Un argumento desconocido muestra el uso. Con la voz apagada, `detener`, `probar` y `activacion` lo dicen | No |
-| `/clear` | Clears the conversation on screen; what is stored stays as AETHER's context | No |
-
-Con `/edits on`, `/status` y `/context` incluyen el carril, los archivos y líneas pendientes de AETHER y el identificador del último checkpoint de la conversación y el proyecto seleccionado. La barra muestra `EDITA` con el interruptor activo, excepto en modo plan. Aparte, muestra una píldora discreta `AUTO: <perfil>` (`strict`, `dev` o `custom`) cuando la autonomía efectiva del proyecto de la sesión seleccionada (la global si no hay ninguna) tiene algún interruptor automático encendido (`auto_spawn`, `auto_kill`, `auto_create`, `edits` o `auto_verify`); con todo apagado, o solo con `enabled`, no aparece.
-
-**Voice keys.** With the voice on (`/voz economico` or `/voz avanzado`), F2 in the chat starts listening, a second F2 ends the phrase, and F2 while a reply is read aloud interrupts it. Esc, while the microphone is open or the voice speaks, stops the voice and nothing else (it never cancels the turn; Ctrl+X does). With the voice off, F2 says how to turn it on. A spoken message is shown as «🎙 …» and reaches AETHER as a voice message, so by voice you can ask and answer «no» to a confirmation, but approving any confirmation (a plain «sí», the dangerous-action phrase, an option of a selector) needs the keyboard: while a confirmation waits, a spoken «sí» never reaches AETHER, the chat says so and tells the voice. A confirmation asked in a voice turn is spoken as a call to the keyboard, ahead of the turn's final answer.
-
-## The agent commands
-
-`/agents`, `/tail`, `/send`, `/stop`, `/new`, `/open`, `/mission`, `/missions`, `/diff`, `/compare` and `/recommend` run AETHER's own tools (`terminal_agents`, `message_agent`, `stop_agent`, `start_agent`, `dispatch_mission`, `mission_status`, `compare_missions`, `mission_comparison`, `recommend_agent`) with no model call:
-
-- They run on the chat's turn thread, because the terminal host is asked; the screen never waits. While a turn runs they are refused, like a second message.
-- What they print lands in the conversation as a block with a title. It is shown, not stored with the conversation, and never sent to the model.
-- A write (`/send`, `/stop`, `/new`, `/mission`, comparison launch) shows the same confirmation card the model's request would, and runs only after you answer «sí»; «no» cancels it. A dangerous text needs the exact phrase, as always. The question expires after a minute. It always asks, even when AETHER's autonomy switches would let it act alone.
-- One question waits at a time. While one waits, a typed write (`/send`, `/stop`, `/new`, `/mission`, comparison launch, `/merge`, `/resolve`, `/stop-integrator`, `/discard`, `/approve`, `/deny`, `/deliver`, `/interrupt`, `/restart`, `/forget`, `/roots add`, `/roots remove`) is refused at once with «Hay una pregunta pendiente: responde sí o no primero.», so it never replaces the question on screen; the read-only commands still run.
-- **Launching from chat:** ask AETHER to start an agent or dispatch a mission. Once the task is known (or you explicitly request no task), use ↑/↓ and Enter to choose a launch model, then approve the separate card naming that model. Esc cancels without opening a terminal or saving anything. Claude, Codex and AGY show Radar’s supported models for the installed CLI, all in one list (`Modelo de inicio · <agente>`). The row of buttons above it filters the list by family if you want to (`Familia   todas   sonnet   opus   fable   haiku`: Claude’s `sonnet`, `opus`, `fable` and `haiku`, Codex’s `sol`, `astra`, `terra` and `luna`, Antigravity’s models without their level): Tab and Shift+Tab move through the buttons, a click turns one on and a click on the one that is on turns it off. You never have to pick a family: with `todas` every model is listed and Enter launches the one under the cursor; account access is not checked live. Gentle Shell is chosen in three steps of the same picker, Enter on each: `Perfil de inicio · Gentle Shell (1/3)` (every saved profile, or `sin perfil`), `Modelo de inicio · Gentle Shell (2/3)` and `Esfuerzo de inicio · Gentle Shell (3/3)` (the levels of that model, or `por defecto`). The profiles have the same optional filter, by provider (`Proveedor   todos   Claude   Codex   Gemini (Antigravity)   DeepSeek`: the providers your saved profiles really use, read from the models of each profile and never from its name; `sin proveedor identificado` holds the profiles whose models say none). Above the rows the picker says where you are (`● Perfil › ○ Modelo › ○ Esfuerzo`) and shows those buttons. What AETHER recommends for the task ends with a star and a few words on what it is for (`★ para interfaz`, `★ para revisión de un diff · cuota baja en Claude`), what your request asked for is marked `✓ solicitado`, and the cursor starts on what you asked for or, failing that, on the recommended row, so Enter on every step launches that; the card that follows says the model, the effort and the profile that will launch, each against the recommended one. A picker with no catalog shows «Catálogo no disponible para este agente.» and does not guess a model when unavailable or empty. The picker has one tab per agent that can start for the task (★ on the one AETHER puts first); ←/→ (or h/l) changes the tab, and choosing on another tab launches that agent instead. The picker's first lines say what the agent is for (`Para qué: …`: the task, or a delegation's objective). Once you choose, the chat shows the «Elección de inicio» card (agent, model and effort, profile, what it is for). This is not `/model`, which changes AETHER itself; typed launch commands keep their existing flow.
-- `/new` without a task opens the agent without one: the card says «sin tarea», and after «sí» the agent starts (same programs, model, effort and profile rules, same audit row) and nothing is typed into it. AETHER's own `start_agent` and `dispatch_mission` do that only when you explicitly ask for no task («solo créalo, yo le envío la tarea»), always after your «sí»; otherwise they still ask for the task first (`docs/aether-dispatch.md`, "A task is required before launch").
-- `/new` (and the `n` picker) starts in any existing folder given by its full path: a project the radar saw, one outside every working root, a folder you type. It asks first like every typed write; where you do not already work (no Radar terminal started there, not inside a root, or a root itself) even AETHER's own start asks first (`docs/aether-dispatch.md`, "Where an agent may start"). Once you said yes to a start in a folder outside the roots, that folder is remembered and later `/new` there starts without asking, until `/folders forget` revokes it; protected, system, network and too broad folders are never remembered (`docs/aether-dispatch.md`, "Approved launch folders").
-- `/mission` needs the repository's full path. A relative path, `..`, or control or invisible characters are refused before any card: «Indica el repositorio por su ruta completa, sin «..», para despachar la misión ahí». When you request a specific slug in chat and it is taken, AETHER asks you what to do instead of picking a different one. For example, the dispatch tool says «ya existe la carpeta de la misión «lab-h-dup»; no la toco; el usuario pidió ese nombre: pregúntale qué hacer y no elijas otro slug por tu cuenta».
-- If you approve `/stop` on a mission (or approve the same stop in chat) and it succeeds, its report and `/missions` say «la detuviste tú (la terminal terminó con código 1)», or «la detuviste tú» when no exit code was observed. A failed stop leaves the status unchanged.
-- Every gate and audit row is the tools' own: the working roots, the allowlisted programs, the owner check of a terminal, the `!` refusal, the audit log written before anything runs.
-
-### Naming an agent
-
-`<agente>` is any of:
-
-- its ref `t-<id>` or its terminal id;
-- `all`, `todos` or `*` for `/send` and `/stop` (acts on all live non-internal hosted terminals under one aggregated confirmation, omitting ended terminals and — for `/send` — unwritable/waiting agents, and reporting each one's outcome);
-- a mission's id or slug (its terminal);
-- the start of its program or title, in any case (`cod` for `codex`, `rev` for a terminal titled `review`).
-
-A word that fits several terminals is refused with the candidates (`t-…` with program and title); for `/send` and `/stop` the alive ones count first. Nothing is chosen for you. A title with spaces can be quoted: `/tail "fix login"`. A folder or repository with spaces too: `/new claude "C:\Mis repos\app" revisa la UI` (or `@"C:\Mis repos\app"`). Without the `@`, the word after the program is the folder only when that directory exists; otherwise it is the first word of the task. Whether it exists is checked on the turn thread, never on the screen's.
-
-### Refusals
-
-A command that does not fit its usage answers in the chat header with `Uso: <usage> — <what it does>.`. A refusal from a tool or from the agent's name is one sentence in the conversation that ends with the usage, for example `No encuentro ningún agente «x»; /agents los lista. Uso: /send <agente> <texto>`.
-
-## The work-control commands
-
-`/merge`, `/resolve`, `/integrador`, `/stop-integrator`, `/integrator-prompt`, `/discard`, `/approve`, `/deny`, `/deliver`, `/interrupt`, `/restart`, `/forget`, `/alerts`, `/worktrees`, `/project`, `/memory`, `/profile`, `/folders` and `/roots` run on the turn thread. Their direct handlers are not model tools. One exception to local-only execution is `/merge`: after its preconditions pass, a separate reviewer inference reads the redacted criteria and patch before the question opens.
-
-- **First-task retry.** Answer a trust prompt in the agent's own terminal. AETHER will resume the original delivery automatically if it is still waiting. If it gives up and points to `/deliver <misión>`, use the mission id or slug and confirm the card with a typed «sí». This reschedules the exact same text in the current AETHER run, not a model rewrite. A closed or replaced terminal, a still-pending delivery, or text already or possibly written is refused before a card; inspect the terminal instead of risking a duplicate.
-
-- **Review before integration.** Type `/merge <misión>` or ask the chat to integrate a mission. The confirmation card includes **Revisión independiente** automatically. No `/review` is needed. Review text is evidence, not authorization: check the findings and any partial or unavailable notice before typing «sí» or «no». A changed mission tip needs a fresh request. See [review inputs and limits](aether-dispatch.md#merging-and-discarding-a-mission).
-- **Merge and discard.** The only commands that change a mission's work in your repository; AETHER never does it on its own. `/merge` refuses, in one sentence and before asking anything, a mission with uncommitted changes in its worktree (only committed work is merged: ask the agent to commit; modified and untracked files are named apart, untracked files under a folder of `integrate.regenerable` in `.aether/project.json` are ignored, and untracked files that look like a tool's own, such as `.atl/`, are never suggested for a commit), a branch with nothing new, and a source repository that is on another branch, has changed tracked files or has a merge or rebase half done; it never switches branches for you. Its card shows the repository and branch, the mission's branch, the number of commits and `git diff --stat`, and warns, naming the terminal, when the agent (or any terminal) still runs in the worktree. After «sí» everything is checked again (a commit made since the card stops it), then the merge runs with exactly the commit the card showed, so a commit that lands while it runs is never merged; a conflict is aborted and names the conflicting files, and the repository is left exactly as it was. `/discard` is refused while any terminal runs in the mission's worktree: its agent, the new terminal a `/restart` of it started (the mission follows its agent), or any other terminal whose folder is the worktree or inside it (`/stop` each one first; the refusal names them). Its card names the gitignored files and folders that would go too: build output and dependencies (`target/`, `node_modules/`, `dist/`, `build/`, `.venv/`, `__pycache__/`, `.next/`) as regenerable, anything else (a `secret.env`) as lost, which needs the exact phrase like lost commits or uncommitted work. After the answer it removes the worktree (`git worktree remove --force`) and the branch (`git branch -D`), only when the folder is the mission's own worktree. A spoken «sí» never merges or discards: type it. Both write an audit row, once the check after the answer passed, right before git runs: a yes that the check stops writes none. `/missions` and `/diff` say when a mission was merged or discarded, and `/worktrees` lists a discarded mission as «descartada». Details: `docs/aether-dispatch.md`, "Merging and discarding a mission".
-
-- **Keys.** `/approve`, `/deny` and `/interrupt` press exactly one key in the agent's terminal (Enter, Esc, Esc), through the owner-checked write `/send` uses; nothing else can be sent. `/approve` and `/deny` need the agent to be waiting at its own permission prompt, as its session's events show it; any other state, or a terminal whose prompts Radar cannot see, is refused in one sentence. The card shows the agent and its last six lines (masked); after «sí» the key is pressed only if the agent still waits for permission (its events are read again) and those lines are still on its screen, otherwise nothing is sent and the audit row says `failed`.
-- **Restart.** `/restart` checks the program and the folder first, then stops the terminal (if it runs) and starts the same program in the same folder, continuing its linked session when there is one. One card, one «sí», one audit row.
-- **Forget.** `/forget` (terminal-manager S8, `term_forget`) takes an ended terminal off the host's list with the output it kept; the terminal's own records elsewhere (its sessions, the audit log) stay. Typed-only like the keys and the restart: the model has no tool for it and a model's proposal of the action is refused. An alive terminal is refused before any card; on «sí» the terminal must still be listed and still ended, or nothing is forgotten. A word that names several terminals does not prefer the alive ones here: it lists them. One card, one «sí», one audit row.
-- **Names.** `/alias` is not one of AETHER's tools: the terminal client answers it itself, with no card, since a name only changes what this computer shows. The agent is a name a terminal already has, its `t-` ref, its id or a unique start of its program or title among the terminals the radar shows now (missions are not names here). Details: `docs/aether-tui.md`, "Managing terminals from the radar".
-- **Watch.** `/watch` keeps a list for this run. It has no polling of its own: on each host listing the panel already receives, it compares the watched terminals with the last one and posts one line per change (ended with its exit code, waiting for permission, idle after working). An agent that ended leaves the list. The baseline (the first listing after `/watch`) says nothing.
-- **Views.** `/alerts`, `/worktrees`, `/project`, `/memory` and `/profile` only read. `/worktrees` and `/project` take a typed folder or the radar's selected session's project, and pass the path guards of AETHER's project tools (working roots or projects already seen); git runs through the same runner as the missions. `/memory` reads Engram only for the project Engram maps to that exact folder (a project with the same name elsewhere is listed, not read); an unreachable Engram is one sentence.
-- **Profile.** `/profile <perfil>` must be a saved Gentle Shell profile (an unknown one is refused naming the saved ones). It applies to `/new gentle-shell …` for the rest of this run; any other program starts without it.
-
-## The conversation commands
-
-**Native chat sessions.** A saved TUI conversation can resume a separate session for each supported CLI. AETHER uses the exact session identifier returned by that CLI, never the last session on your machine. This is independent of the terminals used to run missions. Each turn still gets its own tool bridge and permission checks. Changing project selection, model, profile or plan/edit policy can start a new session.
-
-The local summary and pins remain available. A consecutive native turn need not repeat the recent transcript. A provider switch or a gap sends the usual bounded handoff; it does not copy the other CLI's entire private transcript. An interrupted or failed turn drops its binding instead of replaying the request. The next message can start fresh. Direct API calls do not use CLI session bindings.
-
-**Storage and undo.** The CLI can now keep its own transcript on disk under its own retention rules. AETHER stores the binding in `aether_chat_sessions`, separately from the redacted chat. `/resume` reopens the selected AETHER conversation; `/reset` and `/compact` start new ones without copying bindings. `/undo` invalidates all bindings for that conversation, so its deleted exchange is not reintroduced by resuming the old CLI session. Clearing AETHER history does not delete the provider's copy.
-
-**Chat is persistent by default.** Start typing. Use `/provider` or the model picker to switch between Codex, Claude Code, Anthropic API, OpenAI API, Antigravity, OpenCode and DeepSeek. No activation step is needed. Aether stores redacted text locally; a new provider receives the applicable context, not an account session or past permissions. `/reset` opens a separate persistent chat. See [the retention rules](portable-conversation.md#persistent-chats).
-
-The prompt window scales from 12 recent entries and 800 characters per assistant reply at 64 KiB to at most 48 and 3,200 at 256 KiB. Aether can use up to 8,000 spare bytes to include complete recent replies. Earlier user messages keep up to 2,000 or 12,000 characters. Actual capacity depends on the current request, instructions, live state, tools and output allowance; retained history is still bounded when sent to a model.
-
-**Recover messages.** Ask `Recupera el mensaje original con «Folio violeta»`, `¿Qué decían las opciones 2 y 4?`, `lo anterior`, `las últimas tres propuestas` or `todo lo que hablamos`. The last form can page the full retained chat, not just its recent window. Proposal detection is heuristic. After manual `/compact`, use `/resume` on the original chat. Earlier pruning or expired private turns cannot be undone.
-
-**Delegate with context.** In chat, try `Implementa todo lo que me mencionaste en tus dos respuestas anteriores`. Check the two originals and subsequent corrections in the confirmation. If a source is missing or the complete handoff does not fit, resend the missing text or narrow the range. See [scope, paging and limits](portable-conversation.md#asking-for-originals-including-in-a-mission).
-
-- **Where they are stored.** The turns stay in `aether_conversation_turns`, in the format they always had. A new table, `aether_conversations`, holds only a title and two dates per conversation (created, last made current); the turn count and the last activity are read from the turns. Opening an existing database writes nothing: `tui` is listed from its turns alone until it is renamed or resumed.
-- **Which one is current.** Startup restores the last selected chat, including a new or compacted chat, and shows the last 50 saved messages. A database that never switched uses `tui`. `/resume <n|id>` selects another saved chat.
-- **Nothing is deleted, except by `/undo`.** `/reset`, `/resume` and `/rename` never delete a turn. They run on the chat's turn thread (they read and write the database), so they are refused while a turn runs; `/resume <n|id>` is also refused while a question waits for your answer, and `/reset` drops that question.
-- **`/undo`** is the only command that deletes stored turns, and only the last exchange of the current conversation: its last user line and every line after it in that conversation (AETHER's answer, with its progress notes), in one transaction. Older turns, other conversations and the metadata are never touched. It is refused while a turn runs, while a question waits (the exchange is still open) and when the conversation has no message of yours; a summary that starts a compacted conversation is never undone. What commands printed stays on screen. Run it again to undo the exchange before. It only forgets words: an action that exchange ran (a message to an agent, a started mission) is not reverted, and its audit row stays.
-- **`/compact`** uses the model: one call with the provider and model you chose (the same engine a turn uses), marked as Radar's own run so it is never recorded as an agent session. The conversation goes to the model as data inside `<history>` (the newest turns that fit, 800 characters each), with the instruction to summarise it in Spanish in at most 600 characters. On success a new conversation starts whose first turn is `Resumen de la conversación anterior «título» (id): …` (at most 800 characters, the size of one turn in a prompt), and the screen shows it. A failed, cancelled (Ctrl+X) or empty summary changes nothing. Refused while a turn runs, while a question waits and when the conversation has no message of yours.
-- **Continuous memory.** A local summary compacts automatically as it fills, prioritizing numbered proposals, decisions, constraints and pending work over ordinary excerpts. It adds no model call. Pinned facts and recalled text travel as data in `<conversation_memory>`, outside recent history. They never grant permission or confirm an action. See [provider capabilities and limits](aether-providers.md#conversation-continuity-by-provider).
-- **Pinned facts.** Send `Fijar: <hecho>` as a chat message to pin a redacted fact such as a repository, branch or decision. Up to 10 facts of at most 220 characters each are retained per conversation; when full, AETHER refuses the new fact instead of replacing an older one. Use `Desfijar: <hecho>` to remove one. Pins persist through turn pruning and `/compact`, are isolated by conversation, and a pin from an exchange is removed by `/undo`. The existing «Olvida lo que hablamos» action clears the current conversation's turns and pins; `/forget <agente>` remains the separate terminal command. With a private compatible API, new turns, summaries and pins stay in process memory only: closing AETHER loses them and `/compact` remains unavailable.
-- **`/export [archivo]`** writes a new file and never overwrites one: the default name gets `-2`, `-3`… when it is taken; a typed name that exists is refused. A relative name is placed inside the `exports` folder (subfolders are created) and cannot leave it (`..` is refused); an absolute path is used as typed, in a folder that must exist. A name without an extension gets `.md`. Dates are UTC. The working directory is never used.
-- **`/copy`** reads only what is on screen (after `/clear` there is nothing to copy until AETHER answers again) and hands the text to the loop (`Request::Copy`); nothing reaches the model.
-- **`/retry`** resends the message the chat itself last sent in this conversation (not the input history), never an answer to a question: «sí», «no» or the dangerous-action phrase typed while a question waited are skipped (other words typed then are a message, and count); its attached images go again with it (`docs/aether-images.md`); nothing is deleted, so the conversation then holds both exchanges (`/undo` first to replace the last one). It is refused while a turn runs or a question waits (the words would answer it), and after a switch of conversation.
-- **`/cost` and `/usage`** show input, output, cache reads, cache writes, cache misses, and total measured time by provider and model, including DeepSeek. `sin datos` means unavailable, not zero; `parcial: n/m` means only `n` of `m` calls contributed to that field. The cache rate shows how many calls supplied a valid pair of input and read counts. The estimated cost (DeepSeek at peak rates, Anthropic API and OpenAI API at list rates; subscription CLIs show `plan`) is shown overall and per model. The last section, `RESUMEN POR PROVEEDOR`, sums each provider's models into one line: calls, cache hit weighted by tokens (not a mean of the models' rates) and estimated cost; it is hidden until a call is recorded. The known-quota section is no longer part of the card. The command reads in-memory totals for this process and makes no provider request.
-- **`/copy`, `/retry`, `/context`, `/cost` and `/usage`** answer at once; the other conversation commands run on the turn thread.
-
-## Saved prompts and your own commands (S14)
-
-Both are Markdown files in Aether's data folder, the one `/export` writes its `exports` folder to (next to the database):
-`prompts/<nombre>.md` and `commands/<nombre>.md`. The TUI only reads them and, for `/prompt guardar`, adds new prompts;
-to change or delete one, edit or delete its file (there is no delete command).
-
-- **Names.** 1 to 40 characters of `a`–`z`, `0`–`9`, `-` and `_`. Anything else, a path separator, `..`, an upper-case
-  letter or an accent included, is refused with «Nombre no válido: …» before any file is touched, and so are the device
-  names Windows reserves (`con`, `prn`, `aux`, `nul`, `com0`–`com9`, `lpt0`–`lpt9`). `/prompt` lists every other `.md`
-  file of those folders as ignored («nombre no válido»). `guardar` is the word of the save, never a prompt's name.
-- **Size and text.** A file is at most 32 KB and read as UTF-8 (a leading byte order mark is dropped); a bigger or
-  non-text one is refused with one sentence. A prompt put into the input is cleaned like a paste: line breaks kept,
-  control characters and chip markers dropped, never a chip, one undo step.
-- **`/prompt guardar <nombre>`** saves the newest line of the input's history (the loop hands it over: it is what you
-  sent last, a message or an answer, as it was sent). It writes a new file only (`create_new`): a prompt that exists is
-  refused («no lo sobrescribo»), and so is a text over 32 KB.
-- **Your own commands.** `commands/deploy.md` defines `/deploy [texto]`. Its text, every `$ARGUMENTS` replaced by what you
-  typed after the command (nothing, when you typed nothing), is sent as your own message through the very path of Enter:
-  with the radar row selected, waiting in the queue while a turn runs, under plan mode, shown in the conversation and
-  resent by `/retry`. One level only: a text that starts with `/` or `!` is sent as plain text and never runs a command
-  or a shell. A built-in command always wins: a file named like one (`help.md`) is never read, and `/prompt` lists it
-  as ignored («se llama como un comando de Aether, que tiene prioridad»).
-- **In the `/` preview** your own commands follow every built-in that matches the typed word, each with «comando propio»
-  (Tab completes it with a space after it; Enter on its whole name runs it), so no own command ever takes the place a
-  built-in had: every 1–3 letter prefix of the names of the table completes to the same built-in as before (pinned in the
-  tests). The loop reads the `commands` folder while a command line is typed, at most once a second.
-
-## Typed lines that are not commands (S14)
-
-- Ordinary chat lines wait in order if a turn is already running. A queued yes/no reply (including «dale» and «mejor no»)
-  is discarded when that turn ends: «Descarté tu «sí» en cola: las respuestas a una pregunta se envían cuando la
-  pregunta está en pantalla.» Wait for the card and then answer it directly.
-- `!<comando>` with the `!` typed first: runs the line in the system shell, in the radar-selected session's folder or
-  Aether's, for at most 30 s; the output is shown in the chat and never reaches the model. Details: `docs/aether-tui.md`,
-  «The `!` prefix».
-- `@…` at the start of a word: a mention of a terminal, a mission or a file, completed from the preview and sent as plain
-  text. Details: `docs/aether-tui.md`, «`@` mentions».
-## For the run loop
-
-The chat panel exposes these seams to the loop (`src-tauri/src/tui.rs`), which uses them as follows:
-
-- `Panel::run_command_scoped(text, session)`: `run_command` with the radar row selected (`radar::host_row_id`). The loop runs every typed command this way, with the row selected in the radar, so `/new` without a folder, `/project`, `/worktrees`, `/memory` and `/context` see it; `y` and `Y` in the radar run `/copy` and `/copy código` the same way.
-- `Panel::take_requests() -> Vec<Request>`: what commands asked of the loop. The loop takes them after every `poll` and answers them in order (`answer_requests`):
-  - `Request::OpenTerminal(id)` from `/open`, with the exact host terminal id (no `t-`): the loop attaches that terminal in a pane the way `o` does (`open_pane`), whatever the radar has selected, and gives it the keys. A terminal the radar does not list is looked for once more in the host's newest snapshot (`/open` right after `/new` names a terminal the radar may not have taken yet); only then is it said in the note («La terminal t-… ya no está en el radar; no se abrió nada.»).
-  - `Request::Bell` from `/watch`: a watched agent changed and its line is already in the log; the loop rings the terminal bell, one BEL byte through the backend's own writer between two frames. Nothing was written to any agent's terminal.
-  - `Request::Copy(text)` from `/copy` (and `y`, `Y`): the loop puts `text` on the clipboard (native, or OSC 52 where there is none) and replaces the note with the outcome, as for a drag: «Copiado al portapapeles: N caracteres.» or why the clipboard refused it.
-  - `Request::Fill(text)` from `/prompt <nombre>`: the loop puts the saved prompt's text into the input at the cursor (`keys::State::fill`), to be edited; nothing is sent.
-- `Panel::prompt_command(arg, last_sent)`: `/prompt`. The loop calls it with the newest line of the input's history (`keys::State::last_sent`), which `/prompt guardar` saves; `run_command_scoped("prompt …")` passes none.
-- `Panel::own_commands()`: the names of your own commands for the `/` preview (`keys::State::set_own_commands`).
-- `Panel::show_current()`: the terminal calls it once during startup to draw the last 50 saved messages. It does not send them to a provider or replay tool calls.
+[Índice de documentación](README.md)
