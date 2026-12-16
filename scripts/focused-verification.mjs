@@ -16,7 +16,9 @@ function safeRelative(value) {
 }
 
 function inside(root, candidate) {
-  const relative = path.relative(root, candidate);
+  const from = process.platform === 'win32' ? root.toLowerCase() : root;
+  const to = process.platform === 'win32' ? candidate.toLowerCase() : candidate;
+  const relative = path.relative(from, to);
   return relative === '' || (!relative.startsWith(`..${path.sep}`) && relative !== '..' && !path.isAbsolute(relative));
 }
 
@@ -217,13 +219,58 @@ async function projectDigest(root) {
   return hashParts(parts);
 }
 
+async function canonicalWithoutSymlinks(target) {
+  const resolved = path.resolve(target);
+  const canonical = await realpath(resolved);
+  if (canonical === resolved) return canonical;
+  if (process.platform !== 'win32') return null;
+  const resolvedRoot = path.parse(resolved).root;
+  const canonicalRoot = path.parse(canonical).root;
+  if (!resolvedRoot || resolvedRoot.toUpperCase() !== canonicalRoot.toUpperCase()) return null;
+  const resolvedParts = resolved.slice(resolvedRoot.length).split(path.sep).filter(Boolean);
+  const canonicalParts = canonical.slice(canonicalRoot.length).split(path.sep).filter(Boolean);
+  if (resolvedParts.length !== canonicalParts.length) return null;
+  let currentResolved = resolvedRoot;
+  let currentCanonical = canonicalRoot;
+  for (let index = 0; index < resolvedParts.length; index++) {
+    currentResolved = path.join(currentResolved, resolvedParts[index]);
+    currentCanonical = path.join(currentCanonical, canonicalParts[index]);
+    const [rawStat, canonicalStat] = await Promise.all([
+      lstat(currentResolved, { bigint: true }),
+      lstat(currentCanonical, { bigint: true }),
+    ]);
+    if (rawStat.isSymbolicLink() || canonicalStat.isSymbolicLink()) return null;
+    if (rawStat.ino === 0n || rawStat.dev !== canonicalStat.dev || rawStat.ino !== canonicalStat.ino) return null;
+  }
+  return canonical;
+}
+
 async function outsideCache(projectRoot, cacheDir) {
   if (typeof cacheDir !== 'string' || !path.isAbsolute(cacheDir) || inside(projectRoot, cacheDir)) return null;
   try {
-    await mkdir(cacheDir, { recursive: true, mode: 0o700 });
-    const canonical = await realpath(cacheDir);
-    const stat = await lstat(cacheDir);
-    if (!stat.isDirectory() || stat.isSymbolicLink() || canonical !== path.resolve(cacheDir) || inside(projectRoot, canonical)) return null;
+    const resolved = path.resolve(cacheDir);
+    let existing = resolved;
+    const missing = [];
+    while (true) {
+      try {
+        await lstat(existing);
+        break;
+      } catch (error) {
+        if (error.code !== 'ENOENT') return null;
+        const parent = path.dirname(existing);
+        if (parent === existing) return null;
+        missing.unshift(path.basename(existing));
+        existing = parent;
+      }
+    }
+    const existingCanonical = await canonicalWithoutSymlinks(existing);
+    if (!existingCanonical) return null;
+    const projected = missing.length ? path.join(existingCanonical, ...missing) : existingCanonical;
+    if (inside(projectRoot, projected)) return null;
+    await mkdir(projected, { recursive: true, mode: 0o700 });
+    const canonical = await canonicalWithoutSymlinks(resolved);
+    const stat = await lstat(resolved);
+    if (!canonical || !stat.isDirectory() || stat.isSymbolicLink() || inside(projectRoot, canonical)) return null;
     if (process.platform !== 'win32' && (stat.mode & 0o077) !== 0) return null;
     return canonical;
   } catch { return null; }
@@ -234,8 +281,8 @@ async function executableDigest(command) {
   try {
     const stat = await lstat(command);
     if (!stat.isFile() || stat.isSymbolicLink()) return null;
-    const canonical = await realpath(command);
-    if (canonical !== path.resolve(command)) return null;
+    const canonical = await canonicalWithoutSymlinks(command);
+    if (!canonical) return null;
     return hashParts([canonical, await readFile(canonical)]);
   } catch { return null; }
 }

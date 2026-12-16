@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtemp, mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
+import { lstat, mkdtemp, mkdir, readFile, readdir, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { after, test } from 'node:test';
@@ -158,4 +158,99 @@ test('runFocused invalidates reuse when the project changes during execution', a
   const second = await runFocused({ root, command: executable, args: [], env: {}, cacheDir,
     execute: async () => 0 });
   assert.deepEqual(second, { status: 0, reused: false });
+});
+
+test('runFocused reuses through Windows path aliases and refuses aliased cache inside the project', { skip: process.platform !== 'win32' }, async () => {
+  const aliasBase = await mkdtemp(path.join(scratch, 'runneradmin-alias-'));
+  const { root } = await project();
+  const realExecutable = path.join(aliasBase, `tool-${++serial}.exe`);
+  await writeFile(realExecutable, 'windows alias executable');
+  const shortQuery = spawnSync('cmd', ['/c', 'for', '%I', 'in', `(${aliasBase})`, 'do', '@echo', '%~sI'], { encoding: 'utf8' });
+  const shortBase = shortQuery.status === 0 ? shortQuery.stdout.trim() : '';
+  const variants = [];
+  if (shortBase && shortBase !== aliasBase) variants.push(shortBase);
+  const flippedDrive = aliasBase[0] === aliasBase[0].toUpperCase()
+    ? `${aliasBase[0].toLowerCase()}${aliasBase.slice(1)}`
+    : `${aliasBase[0].toUpperCase()}${aliasBase.slice(1)}`;
+  variants.push(flippedDrive);
+  const mapPath = path.join(root, '.aether', 'test-map.json');
+  for (let index = 0; index < variants.length; index++) {
+    const base = variants[index];
+    const aliasedExecutable = path.join(base, path.basename(realExecutable));
+    const aliasedCache = path.join(base, `cache-${index}`);
+    const map = JSON.parse(await readFile(mapPath, 'utf8'));
+    map.reusableCommands = [{ id: `alias-${index}`, command: aliasedExecutable, args: [], inputs: ['src.js'], dependencies: [], pure: true }];
+    await writeFile(mapPath, JSON.stringify(map));
+    let executions = 0;
+    const options = {
+      root, command: aliasedExecutable, args: [], env: { NODE_ENV: 'test' }, cacheDir: aliasedCache,
+      execute: async () => { executions++; return 0; },
+    };
+    assert.deepEqual(await runFocused(options), { status: 0, reused: false });
+    assert.deepEqual(await runFocused(options), { status: 0, reused: true });
+    assert.equal(executions, 1);
+  }
+  const rootShortQuery = spawnSync('cmd', ['/c', 'for', '%I', 'in', `(${root})`, 'do', '@echo', '%~sI'], { encoding: 'utf8' });
+  const aliasedRoot = rootShortQuery.status === 0 && rootShortQuery.stdout.trim()
+    ? rootShortQuery.stdout.trim()
+    : `${root[0].toLowerCase()}${root.slice(1)}`;
+  const insideCache = path.join(aliasedRoot, 'must-not-be-created', 'cache');
+  const map = JSON.parse(await readFile(mapPath, 'utf8'));
+  map.reusableCommands = [{ id: 'inside-alias', command: realExecutable, args: [], inputs: ['src.js'], dependencies: [], pure: true }];
+  await writeFile(mapPath, JSON.stringify(map));
+  let insideExecutions = 0;
+  const insideOptions = {
+    root, command: realExecutable, args: [], env: {}, cacheDir: insideCache,
+    execute: async () => { insideExecutions++; return 0; },
+  };
+  assert.deepEqual(await runFocused(insideOptions), { status: 0, reused: false });
+  assert.deepEqual(await runFocused(insideOptions), { status: 0, reused: false });
+  assert.equal(insideExecutions, 2);
+  await assert.rejects(lstat(path.join(root, 'must-not-be-created')), { code: 'ENOENT' });
+});
+
+test('runFocused refuses reuse when command or cacheDir traverses a symlink or junction', async t => {
+  const { root } = await project();
+  const realDir = path.join(scratch, `real-dir-${++serial}`);
+  const linkDir = path.join(scratch, `link-dir-${++serial}`);
+  await mkdir(realDir, { recursive: true });
+  try {
+    await symlink(realDir, linkDir, process.platform === 'win32' ? 'junction' : 'dir');
+  } catch (error) {
+    if (error.code === 'EPERM' || error.code === 'EACCES') {
+      t.skip(`symlink creation not permitted in this environment (${error.code})`);
+      return;
+    }
+    throw error;
+  }
+  const realExecutable = path.join(realDir, `tool-${++serial}.exe`);
+  const linkedExecutable = path.join(linkDir, path.basename(realExecutable));
+  await writeFile(realExecutable, 'symlink target executable');
+  const mapPath = path.join(root, '.aether', 'test-map.json');
+  const map = JSON.parse(await readFile(mapPath, 'utf8'));
+  map.reusableCommands = [
+    { id: 'linked-cmd', command: linkedExecutable, args: [], inputs: ['src.js'], dependencies: [], pure: true },
+    { id: 'real-cmd', command: realExecutable, args: [], inputs: ['src.js'], dependencies: [], pure: true },
+  ];
+  await writeFile(mapPath, JSON.stringify(map));
+  const safeCache = path.join(scratch, `safe-cache-${++serial}`);
+  let cmdRuns = 0;
+  const cmdOptions = {
+    root, command: linkedExecutable, args: [], env: {}, cacheDir: safeCache,
+    execute: async () => { cmdRuns++; return 0; },
+  };
+  assert.deepEqual(await runFocused(cmdOptions), { status: 0, reused: false });
+  assert.deepEqual(await runFocused(cmdOptions), { status: 0, reused: false });
+  assert.equal(cmdRuns, 2);
+
+  const linkedCache = path.join(linkDir, 'nested-cache');
+  let cacheRuns = 0;
+  const cacheOptions = {
+    root, command: realExecutable, args: [], env: {}, cacheDir: linkedCache,
+    execute: async () => { cacheRuns++; return 0; },
+  };
+  assert.deepEqual(await runFocused(cacheOptions), { status: 0, reused: false });
+  assert.deepEqual(await runFocused(cacheOptions), { status: 0, reused: false });
+  assert.equal(cacheRuns, 2);
+  await assert.rejects(lstat(path.join(realDir, 'nested-cache')), { code: 'ENOENT' });
 });
