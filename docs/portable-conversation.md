@@ -71,6 +71,9 @@ The local `cache_prefix_` tests measure shared bytes, not provider cache hits.
 The journal keeps bounded excerpts from eligible local reads and structural
 results from protected sources. It selects fields, not entire argument maps:
 relative paths, ranges, limits and public source labels can be retained.
+Under byte pressure, result bodies shrink before whole pairs are evicted.
+CLIs and typed adapters share a compact list of recent file findings with
+`[tN]` references, newest first, so a switch need not repeat the same read.
 Shell commands, cursor handles, terminal dumps, private memory content and
 approval cards are not copied into it. Historical calls are evidence, never
 work to execute. Undo and forget remove the matching records. Cancellation

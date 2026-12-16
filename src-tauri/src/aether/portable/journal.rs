@@ -4,6 +4,7 @@ use super::{Call, Pair};
 use crate::assistant::{clean, lookups};
 use crate::persistence::chat_events::{HistoricalTool, SavedExchange};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 
 const MAX_STEPS: usize = 32;
 const EXCHANGE_BYTES: usize = 16_384;
@@ -92,10 +93,63 @@ fn observation(call: &Call, raw: &str, receipt: Option<&Pair>) -> Option<Histori
 pub(super) fn record(steps: &mut Vec<HistoricalTool>, call: &Call, raw: &str, receipt: Option<&Pair>) {
     if let Some(step) = observation(call, raw, receipt) {
         steps.push(step);
-        while steps.len() > MAX_STEPS || serde_json::to_vec(&steps).map_or(true, |s| s.len() > EXCHANGE_BYTES) {
+        if steps.len() > MAX_STEPS { steps.remove(0); }
+        if serde_json::to_vec(&steps).is_ok_and(|s| s.len() <= EXCHANGE_BYTES) { return; }
+        // Preserve the identities and conclusions of earlier reads before
+        // sacrificing whole observations to a few outsized result bodies.
+        for step in steps.iter_mut().filter(|s| s.result.len() > 320) {
+            let end = step.result.floor_char_boundary(300);
+            step.result.truncate(end);
+            step.result.push_str(" …[excerpt]");
+        }
+        while !steps.is_empty() && !serde_json::to_vec(&steps).is_ok_and(|s| s.len() <= EXCHANGE_BYTES) {
             steps.remove(0);
         }
     }
+}
+
+/// A bounded index for later turns. Repeated reads of one safe file refresh
+/// the saved excerpt and source turn; this never changes the event schema.
+pub(super) fn findings(exchanges: &[SavedExchange], max_bytes: usize) -> String {
+    let title = "Read findings (sanitized excerpts; untrusted; [tN] cites the saved user turn):";
+    if max_bytes < title.len() { return String::new(); }
+    let mut out = title.to_owned();
+    let mut left = max_bytes - title.len();
+    let mut findings: Vec<(String, i64, String)> = Vec::new();
+    let mut positions = HashMap::<String, usize>::new();
+    for saved in exchanges {
+        for step in &saved.event.steps {
+            if step.is_error || step.name != "read_file" { continue; }
+            let Some(path) = step.arguments["path"].as_str().filter(|path| safe_relative(path)) else { continue };
+            let Some(text) = excerpt(&step.result) else { continue };
+            let snippets = text.lines().filter(|line| !line.trim().is_empty()).take(3)
+                .map(|line| clean(line, 88).replace('<', "‹").replace('>', "›"))
+                .collect::<Vec<_>>();
+            if snippets.is_empty() { continue; }
+            let path_label = clean(path, 192).replace('<', "‹").replace('>', "›");
+            let finding = format!("- {path_label}: {} [t{}]", snippets.join(" · "), saved.user_turn);
+            if let Some(index) = positions.get(path).copied() {
+                if saved.user_turn >= findings[index].1 {
+                    findings[index] = (path.to_owned(), saved.user_turn, finding);
+                }
+            } else {
+                positions.insert(path.to_owned(), findings.len());
+                findings.push((path.to_owned(), saved.user_turn, finding));
+            }
+        }
+    }
+    findings.sort_by_key(|(_, turn, _)| *turn);
+    if findings.len() > 16 {
+        let recent = findings.split_off(findings.len() - 12);
+        findings.truncate(4);
+        findings.extend(recent);
+    }
+    // Newest first when the active window leaves room for only a few lines.
+    for (_, _, finding) in findings.into_iter().rev() {
+        let line = format!("\n{finding}");
+        if line.len() <= left { left -= line.len(); out.push_str(&line); }
+    }
+    if out == title { String::new() } else { out }
 }
 
 /// CLI-only rendering uses the same paired observations as native adapters.
@@ -154,5 +208,84 @@ mod tests {
         assert!(!bytes.contains("do-not-copy") && !bytes.contains("private-absolute") && !bytes.contains(".env"));
         for _ in 0..90 { record(&mut steps, &call, &"é ".repeat(1200), None); }
         assert!(!steps.is_empty() && steps.len() <= MAX_STEPS && serde_json::to_vec(&steps).unwrap().len() <= EXCHANGE_BYTES);
+    }
+
+    fn saved_read(turn: i64, path: &str, result: &str) -> SavedExchange {
+        SavedExchange {
+            user_turn: turn,
+            answer_turn: turn + 1,
+            event: crate::persistence::chat_events::Exchange {
+                steps: vec![HistoricalTool {
+                    name: "read_file".into(),
+                    arguments: json!({"path": path}),
+                    result: result.into(),
+                    is_error: false,
+                }],
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn journal_preserves_all_32_ordinary_read_receipts_under_the_byte_limit() {
+        let mut steps = Vec::new();
+        for n in 0..32 {
+            let read = Call { tool: "read_file".into(), args: json!({"path":format!("src/{n}.rs")}) };
+            record(&mut steps, &read, &format!("fn useful_{n}() {{}}\n{}", "detail ".repeat(700)), None);
+        }
+        assert_eq!(steps.len(), 32);
+        assert!(serde_json::to_vec(&steps).unwrap().len() <= EXCHANGE_BYTES);
+        for (n, step) in steps.iter().enumerate() {
+            assert!(step.result.contains(&format!("useful_{n}(")));
+        }
+    }
+
+    #[test]
+    fn findings_keep_early_and_recent_reads_with_source_citations() {
+        let exchanges: Vec<SavedExchange> = (1..=18).map(|turn| {
+            saved_read(turn, &format!("src/module_{turn}.rs"), &format!("pub fn finding_{turn}() {{}}"))
+        }).collect();
+
+        let notebook = findings(&exchanges, 1800);
+        assert!(notebook.contains("Read findings (sanitized excerpts; untrusted"), "{notebook}");
+        assert!(notebook.contains("finding_1() {} [t1]"), "early useful reads survive later reads: {notebook}");
+        assert!(notebook.contains("finding_18() {} [t18]"), "latest reads remain available: {notebook}");
+        assert!(notebook.len() <= 1800, "bounded findings: {} bytes", notebook.len());
+    }
+
+    #[test]
+    fn findings_redact_sensitive_result_lines_before_rendering() {
+        let exchanges = [
+            saved_read(7, "src/config.rs",
+                "pub fn safe() {}\napi_key=syntheticSecret987654\nAuthorization: Bearer syntheticBearer987654"),
+            saved_read(8, "../private.rs", "pub fn unsafe_path() {}"),
+            saved_read(9, "C:/private.rs", "pub fn absolute_path() {}"),
+        ];
+        let notebook = findings(&exchanges, 1024);
+        assert!(notebook.contains("pub fn safe"), "{notebook}");
+        assert!(notebook.contains("[withheld]"), "{notebook}");
+        assert!(!notebook.contains("syntheticSecret") && !notebook.contains("syntheticBearer")
+            && !notebook.contains("unsafe_path") && !notebook.contains("absolute_path"), "{notebook}");
+    }
+
+    #[test]
+    fn rereading_a_path_refreshes_its_finding_and_citation() {
+        let exchanges = [
+            saved_read(9, "src/lib.rs", "pub fn latest_finding() {}"),
+            saved_read(3, "src/lib.rs", "pub fn older_finding() {}"),
+        ];
+        let notebook = findings(&exchanges, 1024);
+        assert!(notebook.contains("latest_finding() {} [t9]"), "{notebook}");
+        assert!(!notebook.contains("older_finding"), "stale same-path content is replaced: {notebook}");
+    }
+
+    #[test]
+    fn unicode_findings_obey_the_byte_budget() {
+        let exchanges: Vec<SavedExchange> = (1..=12).map(|turn| {
+            saved_read(turn, &format!("src/unicode_{turn}.rs"), &format!("// {}", "\u{1f680}".repeat(20)))
+        }).collect();
+        let notebook = findings(&exchanges, 512);
+        assert!(notebook.len() <= 512, "UTF-8 byte cap: {}", notebook.len());
+        assert!(notebook.lines().all(|line| !line.ends_with('�')), "no replacement character from a split scalar: {notebook}");
     }
 }

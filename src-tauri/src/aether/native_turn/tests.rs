@@ -607,6 +607,7 @@ fn agent_journal_native_file_result_survives_a_model_change_without_rerunning_th
     r.aether.say("What did the read return?").unwrap();
     let prompt = next.seen().prompt;
     assert!(prompt.contains("Historical tool exchanges") && prompt.contains("path=notes.md"));
+    assert!(prompt.contains("Read findings") && prompt.contains("notes.md:") && prompt.contains("[t1]"));
     assert!(prompt.contains("FOUND_ME"));
     assert_eq!(reader.runs.load(Ordering::SeqCst), 1);
     assert_eq!(r.events().iter().filter(|e| matches!(e, AetherEvent::ToolStart { tool, .. } if tool == "read_file")).count(), 1);
