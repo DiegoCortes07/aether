@@ -2842,6 +2842,26 @@ fn native_no_progress_warns_then_reserves_a_tool_free_close_only_if_the_loop_con
 }
 
 #[test]
+fn native_no_progress_never_saves_a_draft_rejected_for_untrusted_tool_use() {
+    let (r, _) = saved_chat();
+    let folder = r.folder();
+    let fake = Arc::new(Fake::new(move |mcp, _, emit| {
+        for _ in 0..4 {
+            mcp.call("read_file", json!({"folder":folder, "path":"notes.md"}));
+        }
+        emit("REJECTED_TOOL_DRAFT");
+        Err(AssistantError::new("tool_use", "untrusted tool request"))
+    }));
+    r.aether.set_native_runner_for(every_id(&fake));
+    let reply = r.aether.say("Check the notes.").unwrap().reply;
+    assert!(reply.contains("Fuentes consultadas") && reply.contains("sin progreso"), "{reply}");
+    assert!(!reply.contains("REJECTED_TOOL_DRAFT"), "{reply}");
+    assert_eq!(r.final_says(), [reply.clone()]);
+    assert_eq!(r.aether.history().last().unwrap().text, reply);
+    assert_eq!(tool_starts(&r), 3);
+}
+
+#[test]
 fn native_no_progress_does_not_treat_new_evidence_as_a_loop() {
     let r = rig(true);
     let folder = r.folder();

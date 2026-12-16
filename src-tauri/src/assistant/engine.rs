@@ -609,29 +609,57 @@ impl EngineSnapshot {
 
     /// One model call with the chosen engine and, if it fails, the single hop to the other.
     pub(crate) fn complete(&self, prompt: &str, stop: &AtomicBool, sticky: Option<&'static str>) -> (Result<ProviderReply, AssistantError>, EngineUse) {
-        self.complete_streaming(|_, _| std::borrow::Cow::Borrowed(prompt), stop, sticky, &mut |_| {})
+        self.complete_inner(|_, _| std::borrow::Cow::Borrowed(prompt), stop, sticky, &mut |_| {}, false)
     }
 
     /// Resolve turn-specific metadata only once the actual recipient is known.
     /// Plain completions reuse their borrowed prompt verbatim on both routes.
     pub(crate) fn complete_streaming<'a>(
         &self,
-        mut prompt_for: impl FnMut(&'static str, usize) -> std::borrow::Cow<'a, str>,
+        prompt_for: impl FnMut(&'static str, &Limits) -> std::borrow::Cow<'a, str>,
         stop: &AtomicBool,
         sticky: Option<&'static str>,
         on_delta: &mut dyn FnMut(&str),
     ) -> (Result<ProviderReply, AssistantError>, EngineUse) {
+        self.complete_inner(prompt_for, stop, sticky, on_delta, true)
+    }
+
+    fn complete_inner<'a>(
+        &self,
+        mut prompt_for: impl FnMut(&'static str, &Limits) -> std::borrow::Cow<'a, str>,
+        stop: &AtomicBool,
+        sticky: Option<&'static str>,
+        on_delta: &mut dyn FnMut(&str),
+        envelope: bool,
+    ) -> (Result<ProviderReply, AssistantError>, EngineUse) {
+        use crate::aether::turn_progress::{IdleClock, IDLE_TIMEOUT};
         let order = self.order(sticky);
         let mut failed: Option<(&'static str, AssistantError)> = None;
         let mut last: Option<(Result<ProviderReply, AssistantError>, EngineUse)> = None;
         for (i, engine) in order.iter().copied().enumerate() {
-            let limits = self.limits_for(engine);
-            let request = prompt_for(engine, limits.input_bytes);
+            let mut limits = self.limits_for(engine);
+            if envelope { limits.timeout = limits.timeout.min(IDLE_TIMEOUT); }
+            let request = prompt_for(engine, &limits);
             let prompt = request.as_ref();
             if i > 0 && prompt.len() > limits.input_bytes { break; } // the other engine would only say "too big"
+            let mut streamed = false;
             let result = match self.provider_for(engine) {
-                Some(provider) if self.images.is_empty() => provider.run_streaming(prompt, stop, &limits, on_delta),
-                Some(provider) => self.run_with_images(engine, provider.as_ref(), prompt, stop, &limits, on_delta),
+                Some(provider) => {
+                    let run = |callback: &mut dyn FnMut(&str)| {
+                        if self.images.is_empty() { provider.run_streaming(prompt, stop, &limits, callback) }
+                        else { self.run_with_images(engine, provider.as_ref(), prompt, stop, &limits, callback) }
+                    };
+                    if envelope {
+                        let idle = IdleClock::from(limits.timeout);
+                        idle.in_envelope(|| run(&mut |chunk| {
+                            if !chunk.is_empty() {
+                                streamed = true;
+                                idle.pulse();
+                            }
+                            on_delta(chunk);
+                        }))
+                    } else { run(on_delta) }
+                }
                 None => Err(match engine {
                     "deepseek" => AssistantError::new("no_key", "No hay una clave de DeepSeek guardada"),
                     "claude" | "openai" | "opencode" if stop.load(Ordering::SeqCst) => AssistantError::new("cancelled", "Cancelado"),
@@ -653,6 +681,8 @@ impl EngineSnapshot {
             };
             match result {
                 Ok(reply) => return (Ok(reply), used),
+                // Never mix a partial answer with the next provider's stream.
+                Err(e) if streamed && matches!(e.code, "timeout" | "network") => return (Err(e), used),
                 Err(e) if matches!(e.code, "cancelled" | "oversize" | "context_overflow") => return (Err(e), used),
                 Err(e) => {
                     failed = Some((engine, e.clone()));

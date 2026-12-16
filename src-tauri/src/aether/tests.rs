@@ -7077,6 +7077,15 @@ fn envelope_stall_retains_only_visible_draft_without_a_blind_retry() {
     assert!(!text.contains("HIDDEN") && !text.contains("DO_NOT_DISPATCH"));
     assert_eq!(p.0.load(Ordering::SeqCst), 1);
     assert_eq!(r.says(), [text]);
+
+    // A second provider must not silently replace an already streamed answer.
+    let fallback = rig(&[r#"{"say":"REPLACEMENT"}"#], none());
+    fallback.aether.assistant.set_deepseek(p.clone());
+    fallback.aether.assistant.set_engine("deepseek", true, 1).unwrap();
+    let text = fallback.aether.say("hola").unwrap().reply;
+    assert!(text.contains("Primera pista") && !text.contains("REPLACEMENT"), "{text}");
+    assert!(fallback.prompts().is_empty());
+    assert_eq!(p.0.load(Ordering::SeqCst), 2);
 }
 
 #[test]

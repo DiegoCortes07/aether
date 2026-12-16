@@ -122,9 +122,9 @@ impl Aether {
         let mut prompt_bytes = prompt.len();
         let retry = reminder.is_some();
         let reminder = reminder.unwrap_or_default();
-        let (mut result, used) = engine.complete_streaming(|id, limit| {
+        let (mut result, used) = engine.complete_streaming(|id, limits| {
             let model = engine.provider_for(id).map(|p| p.model()).unwrap_or_default();
-            let header = super::context::turn_header(id, &model, limit, steps, step);
+            let header = super::context::turn_header(id, &model, limits.input_bytes, limits.timeout, steps, step);
             prompt_bytes = prompt.len() + header.len() + reminder.len();
             std::borrow::Cow::Owned(format!("{prompt}{header}{reminder}"))
         }, &self.stop, sticky, &mut |chunk| {

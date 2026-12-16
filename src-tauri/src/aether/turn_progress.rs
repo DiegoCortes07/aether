@@ -13,6 +13,13 @@ pub(crate) struct IdleClock {
     last: Arc<Mutex<Instant>>,
 }
 
+// The legacy Provider trait is shared with non-chat calls. Bind the clock
+// only across a synchronous envelope attempt. HTTP workers take a clone
+// explicitly; independent requests keep their original fixed timeouts.
+thread_local! {
+    static ENVELOPE: std::cell::RefCell<Option<IdleClock>> = const { std::cell::RefCell::new(None) };
+}
+
 impl From<Duration> for IdleClock {
     fn from(limit: Duration) -> Self {
         Self { limit, last: Arc::new(Mutex::new(Instant::now())) }
@@ -20,6 +27,19 @@ impl From<Duration> for IdleClock {
 }
 
 impl IdleClock {
+    pub(crate) fn in_envelope<T>(&self, run: impl FnOnce() -> T) -> T {
+        struct Restore(Option<IdleClock>);
+        impl Drop for Restore {
+            fn drop(&mut self) { ENVELOPE.replace(self.0.take()); }
+        }
+        let _restore = Restore(ENVELOPE.replace(Some(self.clone())));
+        run()
+    }
+
+    pub(crate) fn envelope() -> Option<Self> {
+        ENVELOPE.with(|slot| slot.borrow().clone())
+    }
+
     pub(crate) fn limit(&self) -> Duration { self.limit }
 
     pub(crate) fn pulse(&self) {
@@ -48,7 +68,7 @@ impl Drop for ToolActivity<'_> {
 
 /// Only text from the provider's visible-text channel. In particular this is
 /// not the raw envelope, a tool argument, a reasoning block or stderr.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Draft {
     text: String,
     clipped: bool,

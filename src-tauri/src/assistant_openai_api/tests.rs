@@ -79,6 +79,35 @@ impl Drop for Mock {
 }
 
 #[test]
+fn envelope_idle_budget_renews_within_one_http_response() {
+    use std::io::Write;
+    let http = Server::http("127.0.0.1:0").unwrap();
+    let mut provider = OpenAiApiProvider::new(Arc::new(|| Some(KEY.into())), MODEL).unwrap();
+    provider.endpoint = format!("http://{}/v1/chat", http.server_addr());
+    let server = std::thread::spawn(move || {
+        let request = http.recv_timeout(Duration::from_secs(4)).unwrap().unwrap();
+        let mut writer = request.into_writer();
+        let part = chunk(json!({"content":"tick "}), Value::Null, Value::Null);
+        let end = chunk(json!({}), json!("stop"), Value::Null) + DONE;
+        write!(writer, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n", part.len() * 5 + end.len()).unwrap();
+        for _ in 0..5 {
+            if writer.write_all(part.as_bytes()).and_then(|_| writer.flush()).is_err() { return; }
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        let _ = writer.write_all(end.as_bytes()).and_then(|_| writer.flush());
+    });
+    let mut budget = limits();
+    budget.timeout = Duration::from_secs(1);
+    let assistant = crate::assistant::Assistant::new(Arc::new(crate::store::EventStore::new(10)), Arc::new(provider), None, budget);
+    let mut visible = String::new();
+    let (result, _) = assistant.engine_snapshot().complete_streaming(|_, _| std::borrow::Cow::Borrowed(PROMPT),
+        &AtomicBool::new(false), Some("agy"), &mut |text| visible.push_str(text));
+    server.join().unwrap();
+    assert_eq!(result.unwrap().response.trim(), "tick tick tick tick tick");
+    assert_eq!(visible.trim(), "tick tick tick tick tick");
+}
+
+#[test]
 fn model_is_explicit_and_immutable_without_key_discovery() {
     let key: KeySource = Arc::new(|| panic!("constructor must not retrieve keys"));
     for bad in ["", " bad", "-flag", "bad\nmodel", &"x".repeat(65)] {

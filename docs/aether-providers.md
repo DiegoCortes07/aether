@@ -89,7 +89,10 @@ Continuous memory is maintained locally with no model call or additional depende
    use. Any sign of one discards the answer with a fixed error (`tool_use`): the text of the answer is never returned, logged or
    echoed. A flag that did not take effect therefore turns into «no answer», not into «an answer after a tool ran».
 3. **Bounded.** Prompt on stdin (never in the command line), at most `Limits.input_bytes` in (64 KiB), `output_bytes` out (1 MiB),
-   `timeout` (120 s), the stop flag honoured. The process runs in a job object (`opencode_process::run_with_input`): a timeout, a
+   default non-chat `timeout` (120 s), the stop flag honoured. Chat envelope calls instead allow up to 90 seconds
+   **without progress** (or the shorter configured timeout). Streamed text renews that window; a non-streaming
+   process must answer within it. A stalled partial answer is not silently replaced by a fallback provider.
+   The process runs in a job object (`opencode_process::run_with_input`): a timeout, a
    cancel or an oversize output kills the whole process tree.
 4. **Isolated cwd.** The CLI starts in an empty Radar-owned folder (`<AGENT_RADAR_ASSISTANT_DIR or %LOCALAPPDATA%\agent-radar\assistant>\claude`
    or `\codex`), never in a project.

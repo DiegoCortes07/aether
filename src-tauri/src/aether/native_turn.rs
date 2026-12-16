@@ -744,6 +744,7 @@ impl Aether {
             images: input.images,
         };
         let (done, timed_out) = (DoneSignal::new(), AtomicBool::new(false));
+        let previous = input.draft.lock().unwrap_or_else(|e| e.into_inner()).clone();
         // Once a call asked, what the model says is discarded: the turn ends on the question.
         let streamed = |text: &str| {
             let asked = host.asked.lock().unwrap_or_else(|e| e.into_inner()).is_some();
@@ -846,6 +847,11 @@ impl Aether {
             return NativeOutcome::Done(Ok(combined));
         }
         let ran_out = timed_out.load(Ordering::SeqCst) || matches!(&result, Err(e) if e.code == "timeout");
+        // A provider rejection invalidates this attempt's prose even when
+        // a loop checkpoint or Esc also fired. Keep prior progress and reads.
+        if matches!(&result, Err(e) if e.code == "tool_use") {
+            *input.draft.lock().unwrap_or_else(|e| e.into_inner()) = previous;
+        }
         let close = |reason| {
             if input.delegation_only.is_some() { return String::new(); }
             let pending = host.guards.lock().unwrap_or_else(|e| e.into_inner()).plan.labels();
@@ -898,6 +904,9 @@ impl Aether {
                 self.publish_turn_say(text.clone(), true, input.save_transcript);
                 return NativeOutcome::Done(Ok(text));
             }
+        }
+        if let Some(reason) = closing.filter(|_| result.is_err() && !stopped_by_user) {
+            return NativeOutcome::Done(Ok(close(reason)));
         }
         match result {
             // A terminal, authenticated response already won the race with
@@ -994,7 +1003,6 @@ impl Aether {
                 let combined = if committed.is_empty() { text } else { format!("{}\n\n{text}", committed.join("\n\n")) };
                 NativeOutcome::Done(Ok(combined))
             }
-            Err(_) if closing.is_some() => NativeOutcome::Done(Ok(close(closing.unwrap()))),
             Err(_) if ran_out && (has_draft || !sources.is_empty()) => NativeOutcome::Done(Ok(close(Brake::Idle))),
             Err(e) if e.code == "max_turns" && (has_draft || !sources.is_empty()) => NativeOutcome::Done(Ok(close(Brake::Checkpoint))),
             Err(e) if e.code == "cancelled" && !ran_out => NativeOutcome::Done(Ok(close(Brake::Stop))),
@@ -1271,7 +1279,7 @@ impl Aether {
             let read_only = gate.is_read_only_only() || self.plan.load(Ordering::SeqCst);
             let catalog = TurnTools::catalog(read_only, &catalogs, window.as_ref(), attempt == 0 && research.is_some());
             let active = context::active_tools(catalog.iter().filter_map(|t| t["name"].as_str()), &gate);
-            let header = context::turn_header(native.id, &native.model, limit, max_turns as usize, 1);
+            let header = context::turn_header(native.id, &native.model, limit, IDLE_TIMEOUT, max_turns as usize, 1);
             let recovery = if reduced_history.is_some() { context::RECOVERY } else { "" };
             let suffix = format!("{}{prose}{seen}{plan}{autonomy}{chain}{depth}{recovery}{header}{active}", t.cut);
             let mut binding = if window.is_some() || t.engine.is_direct_api() || !t.engine.images().is_empty() || self.thread.portable.attachment() || attempt > 0 || retried { None }

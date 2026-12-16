@@ -1,15 +1,15 @@
 //! Current, trusted routing and fitting facts. Never parse instructions or cut
 //! markers out of user data, or store these notices in the reusable history.
 
-use crate::aether::{backlog::OwnedToolGate, turn_progress::{IDLE_TIMEOUT, TOOL_TIMEOUT}};
+use crate::aether::{backlog::OwnedToolGate, turn_progress::TOOL_TIMEOUT};
 
 // Reserve the longest route before fitting, including when a retry hops to
 // another engine. Engine IDs come from the registry; model IDs are bounded.
 pub(in crate::aether) const HEADER_BYTES: usize = 224;
 
-pub(in crate::aether) fn turn_header(engine: &str, model: &str, limit: usize, steps: usize, step: usize) -> String {
+pub(in crate::aether) fn turn_header(engine: &str, model: &str, limit: usize, idle: std::time::Duration, steps: usize, step: usize) -> String {
     let model = if crate::assistant::valid_model(model) { model } else { "default" };
-    let idle = IDLE_TIMEOUT.as_secs();
+    let idle = idle.as_secs();
     let tool = TOOL_TIMEOUT.as_secs();
     let header = format!("\n[AETHER turn: engine={engine}; model={model}; input_bytes={limit}; idle={idle}s; tool={tool}s; steps={steps}; step={step}]\n");
     debug_assert!(header.len() <= HEADER_BYTES);

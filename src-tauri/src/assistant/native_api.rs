@@ -394,7 +394,7 @@ impl Drop for AbandonOnExit {
 /// A socket idle limit, never ureq's total-response deadline. The caller
 /// checks cancellation separately; its short poll interval is not a timeout
 /// for slow response headers. Reuse the same pools as the turn advances.
-fn stream_request(wire: Wire, url: &str, limit: Duration) -> ureq::Request {
+pub(crate) fn stream_request(wire: Wire, url: &str, limit: Duration) -> ureq::Request {
     static RADAR: OnceLock<ureq::Agent> = OnceLock::new();
     static STANDARD: OnceLock<ureq::Agent> = OnceLock::new();
     let radar = matches!(wire, Wire::Anthropic | Wire::Deepseek);
