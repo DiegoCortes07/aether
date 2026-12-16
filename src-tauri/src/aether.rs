@@ -2706,11 +2706,10 @@ impl Aether {
                         self.state("hablando");
                         self.publish_turn_say(reply.clone(), true, save_transcript);
                         reply
-                    } else if let Some(reply) = local.then(|| {
-                        self.grounded_followup(&user, session_id, &engine)
-                            .or_else(|| self.status_brief(&user, session_id))
-                    }).flatten() {
+                    } else if let Some(reply) = local.then(|| self.grounded_followup(&user, session_id, &engine)).flatten() {
                         self.finish_turn(&reply, save_transcript)
+                    } else if let Some(prompt) = local.then(|| self.status_prompt(&user, session_id, &engine)).flatten() {
+                        self.synthesize_status(&prompt, &engine, save_transcript).inspect_err(|_| self.state("reposo"))?
                     } else {
                         self.think(&effective_user, limit, &history, session_id, &engine, profile.as_deref(), (!voice).then_some(text.trim()), text)?
                     }

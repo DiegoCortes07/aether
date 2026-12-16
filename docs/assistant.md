@@ -9,22 +9,24 @@ El radar muestra actividad de agentes. **AETHER es el chat** que puede consultar
 3. Activa `/plan on`. Pide, por ejemplo: «En la sesión seleccionada, ¿qué falló en la última prueba? Cita la salida y distingue lo que sigue pendiente». Una sesión observada puede aportar trazas sin dar acceso al teclado.
 4. Comprueba la respuesta en la [sesión](adapters.md), la [terminal](terminal-host.md) o los [cambios](aether-changes.md). Si faltan datos, pide la fuente concreta. Cuando quieras proponer acciones, sal con `/plan off`.
 
-## Consultar el estado sin esperar al modelo
+## Consultar el estado con una sola llamada al modelo
 
 En el chat general, sin seleccionar una sesión, prueba estas preguntas de texto:
 
-| Pregunta | Qué muestra AETHER |
+| Pregunta | Datos que recibe el modelo |
 |---|---|
-| «¿Qué agentes están activos y en qué proyectos?» | Proyecto, agente y antigüedad del último estado. Las esperas y los errores aparecen primero. |
+| «¿Qué agentes están activos y en qué proyectos?» | Proyecto, agente y antigüedad del último estado. Las esperas y los errores tienen prioridad. |
 | «¿En qué proyectos están trabajando mis agentes?» | Solo sesiones trabajando o ejecutando una herramienta. |
 | «¿Qué agentes esperan mi permiso?» | Esperas de permiso observadas, sin concederlo. |
 | «¿Qué terminales tengo abiertas en Aether?» | La última lista reciente del host de Aether, no las terminales externas. |
 
-Si dispone de evidencia, AETHER responde en el equipo sin consultar al modelo ni abrir archivos o pantallas. Muestra las sesiones principales visibles con actividad en las últimas dos horas. Es el último estado observado: no demuestra que el proceso siga ejecutándose ni que haya terminado la tarea.
+**La IA redacta la respuesta.** Si el radar ya tiene los datos, AETHER envía una solicitud breve al modelo elegido, sin volver a leer las conversaciones, abrir archivos ni consultar pantallas. No hay herramientas disponibles en ese paso. Si el modelo no puede responder, verás el error, no un inventario automático.
+
+Para las preguntas sobre agentes se usan las sesiones principales visibles con actividad en las últimas dos horas. Se indican el total y hasta 16 observaciones. Es el último estado observado: no demuestra que el proceso siga ejecutándose ni que haya terminado la tarea.
 
 Si necesita más datos, usas voz, adjuntas archivos, estás en modo plan o pides además una explicación, otra fecha o una acción, se conserva el flujo habitual. No tomes la falta de observaciones como prueba de que no hay actividad.
 
-[Comparación de latencia con OpenCode, Codex y Anthropic API](perf/chat-status-latency.md): qué se midió y en qué casos no hubo mejora.
+[Medición de latencia con OpenCode, Codex y Anthropic API](perf/chat-status-latency.md).
 
 ## Cómo elegir el flujo
 

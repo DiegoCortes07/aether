@@ -7106,6 +7106,13 @@ fn envelope_stall_retains_only_visible_draft_without_a_blind_retry() {
     assert!(text.contains("Primera pista") && !text.contains("REPLACEMENT"), "{text}");
     assert!(fallback.prompts().is_empty());
     assert_eq!(p.0.load(Ordering::SeqCst), 2);
+
+    let inventory = rig_with(p.clone(), r.seq.clone(), none());
+    let text = inventory.aether.say("¿Cómo van mis agentes?").unwrap().reply;
+    assert!(text.contains("Primera pista") && text.contains("Pendiente"), "{text}");
+    assert!(!text.contains("HIDDEN") && !text.contains("DO_NOT_DISPATCH"));
+    assert_eq!(inventory.says(), [text]);
+    assert_eq!(p.0.load(Ordering::SeqCst), 3);
 }
 
 #[test]
