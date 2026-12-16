@@ -22,9 +22,9 @@ En el chat general, sin seleccionar una sesión, prueba estas preguntas de texto
 
 **La IA redacta la respuesta.** Si el radar ya tiene los datos, AETHER envía una solicitud breve al modelo elegido, sin volver a leer las conversaciones, abrir archivos ni consultar pantallas. No hay herramientas disponibles en ese paso. Si el modelo no puede responder, verás el error, no un inventario automático.
 
-Para las preguntas sobre agentes se usan las sesiones principales visibles con actividad en las últimas dos horas. Se indican el total y hasta 16 observaciones. Es el último estado observado: no demuestra que el proceso siga ejecutándose ni que haya terminado la tarea.
+Para las preguntas sobre agentes se usan las sesiones principales visibles con actividad en las últimas dos horas. El modelo recibe el total y hasta 16 observaciones. «Hace 8 s» indica cuándo se observó el estado, no cuánto ha durado ni si sigue vigente.
 
-Si necesita más datos, usas voz, adjuntas archivos, estás en modo plan o pides además una explicación, otra fecha o una acción, se conserva el flujo habitual. No tomes la falta de observaciones como prueba de que no hay actividad.
+Si dos proyectos distintos se llaman igual, AETHER conserva el contexto completo para no confundirlos, incluso si solo uno espera permiso. También mantiene el flujo habitual si falta evidencia, usas voz, adjuntas archivos, estás en modo plan o pides una explicación, otra fecha o una acción. No tomes la falta de observaciones como prueba de que no hay actividad.
 
 [Medición de latencia con OpenCode, Codex y Anthropic API](perf/chat-status-latency.md).
 

@@ -14,11 +14,13 @@ Medianas de tres turnos por versión y proveedor, el 16 de diciembre de 2026 en 
 
 **Qué cambió.** Antes, el motor consultó `agent_tree` y cuatro veces `session_read` (índice y tramo final de cada sesión). Ahora envía únicamente las observaciones pertinentes del radar, la pregunta y las instrucciones de síntesis. No pide al modelo que vuelva a investigar. Además, el chat ya no pide al host la lista de terminales cuando la precarga no la necesita.
 
-**Qué recibió el usuario.** Las nueve respuestas nuevas identificaron a ambos agentes, sus proyectos, la espera de permiso, el archivo en edición y la antigüedad de cada observación. Las nueve de referencia también identificaron proyectos, permiso y archivo, pero no todas nombraron a ambos agentes. Ejemplo de la respuesta de Codex, sin reformular:
+**Qué respondió la IA.** Las nueve respuestas nuevas identificaron a ambos agentes, sus proyectos, la espera de permiso, el archivo en edición y los dos tiempos. Las nueve de referencia también identificaron proyectos, permiso y archivo, pero no todas nombraron a ambos agentes. Ejemplo de la respuesta de Codex, sin reformular:
 
 > • Gentle Shell (Claude) en Luna esperaba permiso hace 8 segundos.
 >
 > • Gentle Shell (Codex) en Atlas editaba index.md hace 4 segundos.
+
+**Límite de la evidencia.** Dos respuestas de OpenCode usaron «desde hace» para una observación: su antigüedad no demuestra cuánto lleva el agente en ese estado. Después de medir, se aclaró esa diferencia al modelo y se descartó la vía breve si dos proyectos tienen el mismo nombre visible. En esos casos se conserva el contexto completo. Las cifras con cuota corresponden a `fd8b403`; la corrección posterior se verificó sin red, no con nuevas inferencias reales.
 
 **Bytes no son tokens facturados.** Codex informó 46 463 → 30 897 tokens de entrada y Anthropic 24 343 → 365. OpenCode no los informó. En Anthropic la latencia quedó prácticamente igual: dos de las tres solicitudes de referencia aprovecharon 20 321 tokens en caché y la salida mediana pasó de 369 a 433 tokens. No se controló la caché ni la carga remota. Estas muestras no bastan para predecir tiempos en otra máquina.
 
@@ -28,17 +30,17 @@ Medianas de tres turnos por versión y proveedor, el 16 de diciembre de 2026 en 
 
 ## Comprobación repetida sin red
 
-25 pares por pregunta, alternando el orden y reiniciando los datos en cada turno. Milisegundos por turno, percentiles por rango más próximo. El proveedor simulado valida la entrada, la guarda y responde con un texto fijo; los tiempos incluyen ese trabajo, no la red.
+25 pares por pregunta con la corrección de calidad incluida, alternando el orden y reiniciando los datos en cada turno. Milisegundos por turno, percentiles por rango más próximo. El proveedor simulado valida la entrada, la guarda y responde con un texto fijo; los tiempos incluyen ese trabajo, no la red.
 
 | Pregunta | p50 antes → después | p90 antes → después |
 |---|---:|---:|
-| Agentes activos y proyectos | 17,48 → 3,58 | 18,85 → 4,62 |
-| ¿Qué agentes esperan mi permiso? | 17,56 → 3,59 | 19,76 → 4,99 |
-| ¿En qué proyectos están trabajando mis agentes? | 17,38 → 3,88 | 23,33 → 4,43 |
-| Control con explicación | 13,93 → 14,22 | 16,48 → 16,28 |
-| Hola | 13,41 → 13,45 | 15,24 → 15,48 |
+| Agentes activos y proyectos | 18,854 → 4,325 | 27,637 → 5,496 |
+| ¿Qué agentes esperan mi permiso? | 17,970 → 4,068 | 25,162 → 5,898 |
+| ¿En qué proyectos están trabajando mis agentes? | 18,434 → 3,895 | 21,852 → 4,880 |
+| Control con explicación | 15,126 → 15,214 | 17,806 → 18,813 |
+| Hola | 14,536 → 14,514 | 18,336 → 17,896 |
 
-Las 75 solicitudes de inventario contenían las observaciones esperadas, sin herramientas. Los 50 pares de control conservaron el texto simulado y el contenido enviado al modelo, normalizando fechas y el orden de los registros simultáneos.
+Las 75 solicitudes de inventario contenían las observaciones esperadas, sin herramientas. Respecto de `fd8b403`, la única diferencia en esas solicitudes fueron los 100 bytes de la aclaración sobre las observaciones y los datos desconocidos. Los 50 pares de control conservaron el texto simulado y el contenido enviado al modelo, normalizando fechas y el orden de los registros simultáneos.
 
 ## Método y datos
 
