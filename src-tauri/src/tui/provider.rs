@@ -124,6 +124,8 @@ struct ModelRow {
     blind: bool,
     /// A launch choice: what AETHER recommends for the task.
     recommended: bool,
+    /// Its place among the best answers to the task, when it is another of them and not what is recommended of its agent.
+    place: Option<usize>,
     /// The brand of what it stands for: the agent of a model (its provider when the id names one), the agent of a choice.
     icon: Option<Brand>,
     /// What is said of it after its name, a column each.
@@ -151,7 +153,7 @@ fn level_meter<L: AsRef<str>>(i: usize, levels: &[L], brand: Brand) -> Vec<selec
 impl ModelRow {
     /// A row with nothing marked.
     fn plain(name: impl Into<Cow<'static, str>>, display: impl Into<Cow<'static, str>>) -> Self {
-        Self { name: name.into(), display: display.into(), efforts: &[], default: false, blind: false, recommended: false, icon: None, cells: Vec::new(), path: false, then: "", note: String::new() }
+        Self { name: name.into(), display: display.into(), efforts: &[], default: false, blind: false, recommended: false, place: None, icon: None, cells: Vec::new(), path: false, then: "", note: String::new() }
     }
 
     /// What a search looks in: its name, its id and what is said of it.
@@ -800,7 +802,8 @@ impl Picker {
         let filter = Filter::families(engine, &models, recommended);
         let rows: Vec<_> = models.into_iter().map(|id| {
             if opencode && id.is_empty() { return ModelRow::plain("", "Sin elegir modelo"); }
-            ModelRow::launched(engine, brand, &id, recommended == Some(id.as_str()))
+            let place = view.places.iter().find(|(model, _)| *model == id).map(|(_, place)| *place);
+            ModelRow { place, ..ModelRow::launched(engine, brand, &id, recommended == Some(id.as_str())) }
         }).collect();
         // OpenCode only highlights a model when requested; other agents still start on the recommendation or first row.
         let fallback = if opencode { None } else { recommended };
@@ -1192,6 +1195,7 @@ impl Picker {
                     Reason::Star => STAR.trim_end().to_owned(),
                 }, theme::EMERALD));
             }
+            if let Some(place) = row.place.filter(|_| !row.recommended) { item.marks.push((format!("{place}.º"), theme::EMERALD)); }
             if !row.then.is_empty() { item.marks.push((row.then.to_owned(), theme::MUTED)); }
             item
         }).collect()

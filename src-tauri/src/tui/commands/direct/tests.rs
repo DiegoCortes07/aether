@@ -310,6 +310,31 @@ fn the_recommendation_names_the_agent_the_model_and_that_it_is_only_a_suggestion
 }
 
 #[test]
+fn the_recommendation_lists_the_best_answers_and_where_their_results_come_from() {
+    let answer = json!({
+        "state": "recommendation", "program": "codex", "label": "Codex", "reason": "interfaz", "fallback": false, "model": "gpt-6.3-astra", "modelReason": "1.º en Arena WebDev",
+        "sources": "Arena, 2026-12-15", "top": [
+            {"rank": 1, "program": "codex", "label": "Codex", "name": "GPT-6.3-Astra", "model": "gpt-6.3-astra", "why": "1.º en Arena WebDev"},
+            {"rank": 2, "program": "claude", "label": "Claude Code", "name": "Claude Opus 5.5", "model": "claude-opus-5-5", "why": "2.º en Arena WebDev; poca cuota: queda 9 %"},
+            {"rank": 3, "program": "opencode", "label": "OpenCode", "name": "", "model": null, "why": "usa el modelo que tenga configurado"},
+        ],
+    });
+    let (_, body) = ok("recommend arregla").present(&answer.to_string()).unwrap();
+    assert_eq!(body.lines().skip(1).take(5).collect::<Vec<_>>(), [
+        "Mejores opciones (Arena, 2026-12-15):",
+        "  1. Codex · GPT-6.3-Astra — 1.º en Arena WebDev",
+        "  2. Claude Code · Claude Opus 5.5 — 2.º en Arena WebDev; poca cuota: queda 9 %",
+        "  3. OpenCode — usa el modelo que tenga configurado",
+        "Modelo sugerido: gpt-6.3-astra — 1.º en Arena WebDev",
+    ]);
+    // One answer alone is the recommendation itself.
+    let mut alone = answer;
+    alone["top"].as_array_mut().unwrap().truncate(1);
+    let (_, body) = ok("recommend arregla").present(&alone.to_string()).unwrap();
+    assert!(!body.contains("Mejores opciones"), "{body}");
+}
+
+#[test]
 fn the_recommendation_names_its_task_and_what_the_user_may_choose() {
     let answer = json!({
         "state": "recommendation", "program": "claude", "label": "Claude Code", "reason": "interfaz", "fallback": false,

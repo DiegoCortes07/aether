@@ -14,8 +14,9 @@
 //! still fails that provider's turn with the provider's own fixed error, never silently. `auto` has no models: it resolves to an
 //! engine first.
 //!
-//! A successful list offers only source rows (in seed order first, then new rows), plus Codex's virtual `default` on a nonempty
-//! list. A successful empty response offers no rows. Unlisted seed names stay ACCEPTED, so stored rows keep loading and configured
+//! A successful list offers only source rows, in the source's own order: every provider lists its newest and best model first, and
+//! AETHER's rows never go before it. Codex's virtual `default` stays on top of a nonempty list. A successful empty response offers
+//! no rows. Unlisted seed names stay ACCEPTED, so stored rows keep loading and configured
 //! defaults do not depend on listing order. A new model gets only the efforts its source states; AGY's levels are read from its
 //! display and sibling ids, where the effort is part of each id.
 //! A fallback seed is offered only when no usable list exists, and `selection` returns its provenance/status with the same snapshot.
@@ -175,14 +176,10 @@ fn stated(f: &Found) -> Option<(&'static [&'static str], Option<&'static str>)> 
     Some((discovery::intern_list(&levels), default.map(discovery::intern)))
 }
 
-/// Only source-listed seed rows and new rows, with the optional virtual Codex default. Pure: the caller owns caching.
+/// The source's rows in the source's order (newest and best first), each completed with what the seed knows of it, under the
+/// optional virtual Codex default. Pure: the caller owns caching.
 fn merge(seed: &'static [Model], listed: &[Found], label: &'static str, codex_default: bool) -> Vec<Model> {
-    let mut out: Vec<Model> = Vec::with_capacity(seed.len() + listed.len());
-    for (i, m) in seed.iter().enumerate() {
-        let found = listed.iter().find(|f| f.id == m.name);
-        if found.is_none() && !(codex_default && i == 0) {
-            continue;
-        }
+    let known = |m: &'static Model, found: Option<&Found>| {
         let (efforts, default_effort) = match found.and_then(stated) {
             // A source that states the levels but no default keeps the seed's default only while it is still one of them.
             Some((levels, None)) => (levels, m.default_effort.filter(|d| levels.contains(d))),
@@ -190,14 +187,18 @@ fn merge(seed: &'static [Model], listed: &[Found], label: &'static str, codex_de
             None => (m.efforts, m.default_effort),
         };
         let display = found.and_then(|f| f.display.as_deref()).map_or(m.display, discovery::intern);
-        out.push(Model { name: m.name, display, verified: m.verified, source: label, efforts, default_effort });
-    }
-    for f in listed.iter().filter(|f| !seed.iter().any(|m| m.name == f.id)) {
+        Model { name: m.name, display, verified: m.verified, source: label, efforts, default_effort }
+    };
+    let new = |f: &Found| {
         let (efforts, default_effort) = stated(f).unwrap_or((&[], None));
         let display = f.display.clone().unwrap_or_else(|| discovery::display_from_id(&f.id));
-        out.push(Model { name: discovery::intern(&f.id), display: discovery::intern(&display), verified: true, source: label, efforts, default_effort });
-    }
-    out
+        Model { name: discovery::intern(&f.id), display: discovery::intern(&display), verified: true, source: label, efforts, default_effort }
+    };
+    let on_top = seed.first().filter(|_| codex_default);
+    let rows = listed.iter().filter(|f| on_top.is_none_or(|m| m.name != f.id));
+    on_top.map(|m| known(m, listed.iter().find(|f| f.id == m.name))).into_iter()
+        .chain(rows.map(|f| seed.iter().find(|m| m.name == f.id).map_or_else(|| new(f), |m| known(m, Some(f)))))
+        .collect()
 }
 
 /// Merged tables already built, per catalogue and per discovered list (compared by `Arc` pointer: discovery keeps the same `Arc`
@@ -217,7 +218,10 @@ fn listed(catalogue: Catalogue, source: Option<Source>, snapshot: &discovery::Sn
     if let Some((_, table)) = entries.iter().find(|(f, _)| Arc::ptr_eq(f, found)) {
         return table;
     }
-    let table: &'static [Model] = Box::leak(merge(seed, found, source.label(), catalogue == Catalogue::Codex).into_boxed_slice());
+    let mut rows = merge(seed, found, source.label(), catalogue == Catalogue::Codex);
+    // `opencode models` is in alphabetical order.
+    if source == Source::OpenCode { super::benchmarks::sort_best_first(&mut rows, |m| m.name); }
+    let table: &'static [Model] = Box::leak(rows.into_boxed_slice());
     if entries.len() >= KEPT_PER_CATALOGUE {
         entries.remove(0);
     }

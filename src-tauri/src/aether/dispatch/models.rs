@@ -1,17 +1,17 @@
 //! Which model (or Gentle Shell profile) fits a task, once the program is chosen. Pure: the program, the kind of
 //! work and the saved profiles go in, a suggestion comes out. The user's explicit model always wins (ADR-02).
 //!
-//! The table follows the recommendations the user settled (docs/aether-providers.md, docs/aether-gentle-shell-profiles.md,
-//! docs/aether-dispatch.md): Opus designs and orchestrates, Sonnet writes code, Haiku explores cheaply; Astra is the
-//! rigorous backend and Terra the cheap coder, Luna explores; Hydrogen (Gemini through agy) is for fast docs and
-//! searches. A model is only ever suggested when the static catalog (`assistant::models`) lists it.
+//! The model is the one with the best public results for that work (`assistant::benchmarks`) among the ones the program
+//! lists now, so it changes with the task, with the catalogue and with the boards; no model is named here. What each kind
+//! of work is judged by is `weights` (docs/aether-agent-routing-decisions.md).
 //!
 //! Gentle Shell profiles follow docs/aether-agent-routing-decisions.md: `opus-sonnet-deepseek` by default,
 //! `claude-gemini` for high risk and diff review, `opus-deepseek-fleet` for long sessions and documentation, each with
 //! the derivation by remaining quota the document lists.
 use super::router::{fold, Kind};
 use crate::aether::quota::QuotaRemaining;
-use crate::assistant::models;
+use crate::assistant::benchmarks::{self, Board, Measure, Score, Weights};
+use crate::assistant::{model_name, models};
 use crate::model::Agent;
 use crate::terminal::gentle_profiles::ProfileInfo;
 
@@ -69,97 +69,107 @@ impl Advice {
     }
 }
 
-fn model(engine: &str, name: &str, why: &str) -> Advice {
+/// What each kind of work is judged by, in shares of 100. A board that comes closest to the work weighs most; `Thrift` is
+/// what keeps the dearest model from doing the work a cheaper one does as well.
+pub(super) fn weights(role: Role) -> Weights {
+    use Board::{Agent as Agentic, Coding, Epoch, Expert, Web, Writing};
+    use Measure::{On, Thrift};
+    match role {
+        Role::Code(Kind::Frontend) => &[(On(Web), 60.0), (On(Agentic), 30.0), (Thrift, 10.0)],
+        Role::Code(Kind::Backend) => &[(On(Agentic), 50.0), (On(Epoch), 20.0), (On(Coding), 15.0), (Thrift, 15.0)],
+        Role::Code(_) => &[(On(Agentic), 40.0), (On(Web), 20.0), (On(Coding), 20.0), (Thrift, 20.0)],
+        Role::Design => &[(On(Epoch), 50.0), (On(Expert), 30.0), (On(Agentic), 20.0)],
+        Role::HighRisk => &[(On(Epoch), 45.0), (On(Agentic), 35.0), (On(Expert), 20.0)],
+        Role::Review => &[(On(Epoch), 40.0), (On(Expert), 30.0), (On(Coding), 30.0)],
+        Role::LongSession => &[(On(Agentic), 70.0), (Thrift, 30.0)],
+        Role::Docs => &[(On(Writing), 60.0), (Thrift, 25.0), (On(Agentic), 15.0)],
+        Role::Explore => &[(Thrift, 65.0), (On(Agentic), 35.0)],
+    }
+}
+
+/// The level of a model whose effort is part of its id (Antigravity): high judgement for what is hard to undo, little for
+/// looking around.
+fn level(role: Role) -> &'static str {
+    match role {
+        Role::Design | Role::Review | Role::HighRisk => "xhigh",
+        Role::LongSession | Role::Code(_) => "high",
+        Role::Docs => "medium",
+        Role::Explore => "low",
+    }
+}
+
+/// A model a program lists and what the boards say of it for a kind of work.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Judged {
+    pub model: &'static str,
+    pub score: Score,
+}
+
+/// The models `program` lists now that the boards know, best first for `role`; equal ones keep the order of the catalogue,
+/// the newest first. One whose effort is part of its id is listed once, at the level that suits the work.
+pub(super) fn judged(program: &str, role: Role) -> Vec<Judged> {
+    let Some(engine) = crate::assistant::actions::launch::engine_for(program) else { return Vec::new() };
+    let boards = benchmarks::current();
+    let mut out: Vec<(model_name::Name, usize, Judged)> = Vec::new();
+    for model in models::names(engine) {
+        let Some((name, own)) = model_name::parse(model) else { continue };
+        let rank = |level| model_name::level_rank(level).unwrap_or_default();
+        let distance = own.map_or(0, |own| rank(own).abs_diff(rank(level(role))));
+        if let Some((_, near, seen)) = out.iter_mut().find(|(n, ..)| *n == name) {
+            if distance < *near { (*near, seen.model) = (distance, model); }
+            continue;
+        }
+        let Some(score) = boards.score(model, weights(role)) else { continue };
+        out.push((name, distance, Judged { model, score }));
+    }
+    // Antigravity also lists Claude's models: they have an agent of their own, and what it is asked for is Gemini.
+    if program == "agy" && out.iter().any(|(name, ..)| name.maker() == "gemini") { out.retain(|(name, ..)| name.maker() == "gemini"); }
+    let mut out: Vec<Judged> = out.into_iter().map(|(.., judged)| judged).collect();
+    out.sort_by(|a, b| b.score.points.total_cmp(&a.score.points));
+    out
+}
+
+/// The results behind a score, in a few words: «1.º en Arena WebDev y 3.º en Arena Agent».
+pub(super) fn evidence(role: Role, score: &Score) -> String {
+    if let Some(older) = &score.estimated_from { return format!("aún sin resultados públicos: se estima por {older}"); }
+    let mut said = score.places.iter().take(2).map(|(board, place)| format!("{place}.º en {}", board.label())).collect::<Vec<_>>().join(" y ");
+    // What a task costs is said where it decides.
+    let thrifty = weights(role).iter().any(|(measure, weight)| *measure == Measure::Thrift && *weight >= 25.0);
+    if let Some(cost) = score.cost.filter(|_| thrifty) {
+        let dollars = if cost < 0.1 { format!("{cost:.2}") } else { format!("{cost:.1}") }.replace('.', ",");
+        said.push_str(&format!(", {dollars} US$ por tarea"));
+    }
+    said
+}
+
+/// Where the results for `role` come from and of what day: «Arena y Epoch AI, 2026-12-15». Empty when there are none.
+pub(super) fn sources(role: Role) -> String {
+    benchmarks::current().provenance(weights(role)).map(|(date, names)| format!("{names}, {date}")).unwrap_or_default()
+}
+
+/// The suggestion for a program with a catalogue: its best model for the work, or the first it lists (the newest) when the
+/// boards know none of them.
+fn best(engine: &str, program: &str, role: Role) -> Advice {
+    let (name, why, said) = match judged(program, role).into_iter().next() {
+        Some(Judged { model, score }) => {
+            let why = evidence(role, &score);
+            let said = format!("{why} ({})", sources(role));
+            (model, why, said)
+        }
+        None => {
+            let Some(first) = models::names(engine).into_iter().find(|m| *m != "default") else {
+                return Advice::none(format!("el catálogo de {engine} está vacío: no hay modelo que recomendar"));
+            };
+            let why = "el más nuevo de su catálogo; aún sin resultados públicos".to_owned();
+            (first, why.clone(), why)
+        }
+    };
     let shown = models::display_name(engine, name).unwrap_or(name);
-    Advice { model: Some(name.to_owned()), profile: None, reason: format!("modelo {shown} ({name}): {why}"), why: why.to_owned(), brief: String::new() }
-}
-
-/// An AGY id split into its family and its level suffix, when it ends in `-low|-medium|-high|-xhigh` (the same split
-/// `assistant::models` uses on its own AGY ids).
-fn agy_family_level(id: &str) -> Option<(&str, &'static str)> {
-    ["low", "medium", "high", "xhigh"].into_iter().find_map(|level| {
-        Some((id.strip_suffix(level)?.strip_suffix('-')?, level))
-    })
-}
-
-/// A canonical comparison key for an AGY family, whether it came from the display («Gemini 4 Neon») or from an id
-/// without its level suffix (`gemini-4-neon`).
-fn agy_family_key(family: &str) -> String {
-    family.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_lowercase()).collect()
-}
-
-/// The family a model id names, grouped the way the catalog does (`assistant::models::family`, which needs the model
-/// listed; a retired preferred one is derived from its id the same way): Claude's word after `claude-`
-/// (`claude-opus-5-5` is `opus`), Codex's last word after `gpt-` (`gpt-6.2-astra` is `astra`) and AGY's family without its
-/// level suffix (`gemini-4-neon-high` is `gemini-4-neon`; a listed model takes the family and level the catalog derived
-/// from its display and id), which also carries that level back. `None` when the id names none (Codex's `default`).
-fn model_family(engine: &str, id: &str) -> Option<(String, Option<&'static str>)> {
-    match engine {
-        "claude" => Some((id.strip_prefix("claude-")?.split('-').next()?.to_owned(), None)),
-        "openai" => Some((id.strip_prefix("gpt-")?.rsplit('-').next()?.to_owned(), None)),
-        "agy" => {
-            if let Some(family) = models::family("agy", id) {
-                return Some((agy_family_key(family), models::default_effort("agy", id)));
-            }
-            agy_family_level(id).map(|(family, level)| (agy_family_key(family), Some(level)))
-        }
-        _ => None,
-    }
-}
-
-/// The listed model that replaces a retired `preferred`, in catalog order: the first listed model of its family (for
-/// AGY, the same level suffix first, then any level of the family), else the catalog's default (its first listed name).
-/// `None` only when the catalog is empty.
-pub(super) fn replacement<'a>(engine: &str, preferred: &str, listed: &[&'a str]) -> Option<&'a str> {
-    let family = model_family(engine, preferred).map(|(f, _)| f);
-    // AGY's level rides in the id: the same family at the same level first, then any level of the family.
-    if let Some((family, level)) = model_family(engine, preferred) {
-        if let Some(level) = level {
-            if let Some(id) = listed.iter().copied().find(|id| model_family(engine, id) == Some((family.clone(), Some(level)))) {
-                return Some(id);
-            }
-        }
-    }
-    if let Some(family) = &family {
-        if let Some(id) = listed.iter().copied().find(|id| model_family(engine, id).map(|(f, _)| f).as_deref() == Some(family.as_str())) {
-            return Some(id);
-        }
-    }
-    listed.first().copied()
-}
-
-/// The curated preference for `engine` (`name`), replaced when the discovered catalog no longer lists it: the first
-/// listed model of the same family, else the catalog's default. Unchanged — byte for byte — while the id is listed, and
-/// the user's explicit model is never touched here: the launch keeps whatever it validated.
-fn curated(engine: &str, name: &str, why: &str) -> Advice {
-    let listed = models::names(engine);
-    if listed.iter().any(|m| *m == name) {
-        return model(engine, name, why);
-    }
-    let Some(picked) = replacement(engine, name, &listed) else {
-        return Advice::none(format!("el catálogo de {engine} está vacío: {name} ya no aparece y no hay modelo que recomendar"));
-    };
-    let same_family = match (model_family(engine, picked), model_family(engine, name)) {
-        (Some((pf, _)), Some((nf, _))) => pf == nf,
-        _ => false,
-    };
-    let note = if same_family {
-        format!("{name} ya no aparece en el catálogo; se recomienda {picked} de la misma familia")
-    } else {
-        format!("{name} ya no aparece en el catálogo; se recomienda el modelo por defecto del catálogo")
-    };
-    let shown = models::display_name(engine, picked).unwrap_or(picked);
-    Advice {
-        model: Some(picked.to_owned()),
-        profile: None,
-        reason: format!("modelo {shown} ({picked}): {why} ({note})"),
-        why: format!("{why}; {note}"),
-        brief: String::new(),
-    }
+    Advice { model: Some(name.to_owned()), profile: None, reason: format!("modelo {shown} ({name}): {said}"), why, brief: String::new() }
 }
 
 /// The kind of work a role is, in two or three words: what a recommendation is said to be for.
-fn work(role: Role) -> &'static str {
+pub(super) fn work(role: Role) -> &'static str {
     match role {
         Role::Design => "diseño y arquitectura",
         Role::Explore => "exploración",
@@ -236,7 +246,7 @@ const LOW_QUOTA_OK: &[(&str, Agent)] = &[
 ];
 
 /// Whether `agent` rules `profile` out: low or out, or only out for the profiles of [`LOW_QUOTA_OK`].
-fn blocks(profile: &ProfileInfo, agent: Agent, quota: &QuotaRemaining) -> bool {
+pub(super) fn blocks(profile: &ProfileInfo, agent: Agent, quota: &QuotaRemaining) -> bool {
     let name = crate::terminal::gentle_profiles::canonical_name(&profile.name);
     if LOW_QUOTA_OK.contains(&(name, agent)) {
         return quota.remaining(agent).is_some_and(|pct| pct <= 0.0);
@@ -359,61 +369,41 @@ pub fn advise_with_quota(program: &str, role: Role, profiles: &[ProfileInfo], qu
     advice
 }
 
+/// The saved profiles that suit a role, best first, and the providers whose quota ruled out the ones before the first.
+/// Never empty while one of the role's profiles is saved.
+pub(super) fn suitable_profiles<'a>(role: Role, profiles: &'a [ProfileInfo], quota: &QuotaRemaining) -> (Vec<&'a ProfileInfo>, Vec<Agent>) {
+    let saved: Vec<&ProfileInfo> = preferred_profiles(role).0.iter().filter_map(|name| profiles.iter().find(|p| p.name == *name)).collect();
+    let (mut fit, mut skipped): (Vec<&ProfileInfo>, Vec<Agent>) = (Vec::new(), Vec::new());
+    for profile in &saved {
+        let low: Vec<Agent> = profile_providers(profile).into_iter().filter(|a| blocks(profile, *a, quota)).collect();
+        if low.is_empty() { fit.push(profile); }
+        if fit.is_empty() {
+            for a in low { if !skipped.contains(&a) { skipped.push(a); } }
+        }
+    }
+    // None of them passed: any other saved profile whose providers are not exhausted.
+    if fit.is_empty() && !skipped.is_empty() {
+        fit.extend(profiles.iter().find(|p| {
+            let providers = profile_providers(p);
+            !providers.is_empty() && providers.iter().all(|a| !quota.is_exhausted(*a))
+        }));
+    }
+    // Every provider is low: the first one of the role, as if none were.
+    if fit.is_empty() { fit.extend(saved.first()); }
+    (fit, skipped)
+}
+
 /// The pick of [`advise_with_quota`], with `brief` holding only the providers whose quota changed it.
 fn pick(program: &str, role: Role, profiles: &[ProfileInfo], quota: &QuotaRemaining) -> Advice {
     match program {
-        "claude" => match role {
-            Role::Explore => curated("claude", "claude-haiku-5-5", "exploración y búsquedas rápidas baratas"),
-            Role::Design | Role::Review | Role::HighRisk | Role::LongSession | Role::Docs | Role::Code(_) => {
-                curated("claude", "claude-opus-5-5", "diseño, código, revisión y documentación: Opus 5.5 siempre (decisión del usuario, 2026-11-23)")
-            }
-        },
-        "codex" => match role {
-            Role::Design | Role::Review | Role::HighRisk | Role::LongSession | Role::Code(Kind::Backend) => curated("openai", "gpt-6-astra", "backend riguroso, revisión y diseño"),
-            Role::Explore | Role::Docs => curated("openai", "gpt-6-luna", "exploración barata"),
-            Role::Code(_) => curated("openai", "gpt-6.1-terra", "escribir código barato"),
-        },
-        "agy" => match role {
-            Role::Docs => curated("agy", "gemini-4-hydrogen-medium", "documentación y búsquedas rápidas"),
-            Role::Explore => curated("agy", "gemini-4-hydrogen-low", "exploración rápida"),
-            Role::Review => curated("agy", "gemini-4-neon-xhigh", "revisión de un diff con Gemini 4 Neon al máximo"),
-            Role::Design | Role::HighRisk | Role::LongSession | Role::Code(_) => curated("agy", "gemini-4-neon-high", "trabajo de código con Gemini 4 Neon"),
-        },
+        "claude" | "codex" | "agy" => best(crate::assistant::actions::launch::engine_for(program).unwrap_or(program), program, role),
         "gentle-shell" => {
             if profiles.is_empty() {
                 return Advice::none("no hay perfiles de Gentle Shell guardados: arranca con el suyo por defecto".into());
             }
             let (wanted, why) = preferred_profiles(role);
-            let mut skipped_providers: Vec<Agent> = Vec::new();
-            let mut chosen: Option<&ProfileInfo> = None;
-
-            for candidate_name in wanted {
-                let Some(profile) = profiles.iter().find(|p| p.name == *candidate_name) else { continue };
-                let providers = profile_providers(profile);
-                let exhausted: Vec<Agent> = providers.iter().copied().filter(|a| blocks(profile, *a, quota)).collect();
-                if exhausted.is_empty() {
-                    chosen = Some(profile);
-                    break;
-                }
-                for a in exhausted {
-                    if !skipped_providers.contains(&a) {
-                        skipped_providers.push(a);
-                    }
-                }
-            }
-
-            // If none of `wanted` passed, try any other saved profile whose providers are not exhausted.
-            if chosen.is_none() && !skipped_providers.is_empty() {
-                chosen = profiles.iter().find(|p| {
-                    let provs = profile_providers(p);
-                    !provs.is_empty() && provs.iter().all(|a| !quota.is_exhausted(*a))
-                });
-            }
-
-            // If every saved candidate had an exhausted provider (all providers low), fall back to the first present `wanted` profile.
-            if chosen.is_none() {
-                chosen = wanted.iter().find_map(|w| profiles.iter().find(|p| p.name == *w));
-            }
+            let (suitable, skipped_providers) = suitable_profiles(role, profiles, quota);
+            let chosen = suitable.first().copied();
 
             match chosen {
                 Some(profile) => {

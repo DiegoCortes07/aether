@@ -39,6 +39,9 @@ pub(crate) struct View {
     pub brief: String,
     /// Every program but Gentle Shell: the model suggested for the task, marked « (recomendado)» when it is listed.
     pub recommended: Option<String>,
+    /// Which of `models` are among the best answers to the task across every agent (`ranking::top`), with their place in
+    /// them. The recommended one says its own in `brief`.
+    pub places: Vec<(String, usize)>,
     /// The task the launch carries, on one line (empty when there is none).
     pub task: String,
     /// «Label: why»: why this agent is offered for the task; what a mission that switches to it says it was picked for.
@@ -227,18 +230,18 @@ impl Aether {
         let (program, _) = request.options();
         let program = program.to_owned();
         // Every agent the host can start for the task, best first; the request's own agent keeps its own choices.
-        let ranked = self.assistant.terminals().and_then(|t| t.programs().ok())
-            .map(|programs| dispatch::router::ranked(request.routed(), &programs)).unwrap_or_default();
-        let star = |p: &str| ranked.first().is_some_and(|r| r.program == p);
+        let means = self.assistant.terminals().and_then(|t| t.programs().ok()).map(|programs| self.means(programs)).unwrap_or_default();
+        let ranked = dispatch::router::ranked(request.routed(), &means);
+        let top = dispatch::router::recommend(request.routed(), &means).map(|r| r.top).unwrap_or_default();
         let id = uuid::Uuid::new_v4().to_string();
         let own = ranked.iter().find(|r| r.program == program);
-        let (mut view, catalog) = self.launch_view(&id, &program, &request, true, own, star(&program));
+        let (mut view, catalog) = self.launch_view(&id, &program, &request, true, own, &top);
         let mut catalogs = Vec::new();
         if !ranked.is_empty() {
             let mut tabs = if own.is_none() { vec![view.clone()] } else { Vec::new() };
             for r in &ranked {
                 if r.program == program { tabs.push(view.clone()); continue; }
-                let (tab, catalog) = self.launch_view(&id, &r.program, &request, false, Some(r), star(&r.program));
+                let (tab, catalog) = self.launch_view(&id, &r.program, &request, false, Some(r), &top);
                 catalogs.push((r.program.clone(), catalog));
                 tabs.push(tab);
             }
@@ -261,8 +264,9 @@ impl Aether {
 
     /// The choice of one agent for the request: its models and, for Gentle Shell, its profiles, efforts and recommended
     /// profile; what it is and why it is offered (`about`, from `ranked`); and its catalog. `own`: this is the request's
-    /// own program, whose model, effort, profile and note are the request's; any other starts from nothing asked.
-    fn launch_view(&self, id: &str, program: &str, request: &Request, own: bool, ranked: Option<&dispatch::router::Ranked>, star: bool)
+    /// own program, whose model, effort, profile and note are the request's; any other starts from nothing asked. `top`: the
+    /// best answers to the task across every agent, the first of which wears the star.
+    fn launch_view(&self, id: &str, program: &str, request: &Request, own: bool, ranked: Option<&dispatch::router::Ranked>, top: &[dispatch::ranking::Pick])
         -> (View, Vec<launch_models::Choice>) {
         use crate::terminal::gentle_profiles::{canonical_model, canonical_name};
         let nothing = LaunchOptions::default();
@@ -331,17 +335,23 @@ impl Aether {
         let effort = if gentle_shell { None } else { options.effort.clone() };
         // Which model suits the task (every program but Gentle Shell, whose profile is what is recommended), and what
         // the recommendation is for.
-        let (recommended, brief) = if models.is_empty() { (None, String::new()) } else {
+        let (recommended, mut brief) = if models.is_empty() { (None, String::new()) } else {
             let (model, brief) = self.model_advice(program, routed);
             (model.filter(|m| gentle.is_none() && models.contains(m)), brief)
         };
+        let star = top.first().is_some_and(|pick| pick.program == program);
+        let places: Vec<(String, usize)> = top.iter().zip(1..).filter(|(pick, _)| pick.program == program)
+            .filter_map(|(pick, place)| Some((pick.model.clone().filter(|m| models.contains(m))?, place))).collect();
+        // A Gentle Shell launch is recommended by its profile, any other by its model.
+        let own_place = places.iter().find(|(model, _)| gentle.is_some() || recommended.as_ref() == Some(model));
+        if let Some((_, place)) = own_place.filter(|_| !brief.is_empty()) { brief = format!("{place}.º {brief}"); }
         let reason = match ranked {
             Some(r) => format!("{}: {}", r.label, r.why),
             None => request.agent_reason().filter(|_| own).unwrap_or_default().to_owned(),
         };
         let view = View {
             id: id.to_owned(), program: program.to_owned(), preferred: preferred.filter(|p| models.contains(p)), models, catalog_available, catalog_note, note,
-            gentle, efforts, effort, brief, recommended, task: dispatch::router::brief(request.purpose(), PURPOSE_CHARS), reason, star, tabs: Vec::new(),
+            gentle, efforts, effort, brief, recommended, places, task: dispatch::router::brief(request.purpose(), PURPOSE_CHARS), reason, star, tabs: Vec::new(),
         };
         (view, catalog)
     }

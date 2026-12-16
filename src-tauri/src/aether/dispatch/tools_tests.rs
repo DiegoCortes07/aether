@@ -1340,11 +1340,16 @@ fn recommend_agent_suggests_among_the_programs_the_host_can_start() {
     assert_eq!(ui["program"], "claude");
     assert_eq!(ui["fallback"], false);
     let docs: serde_json::Value = serde_json::from_str(&result(r.aether.run_tool(&Call { tool: "recommend_agent".into(), args: serde_json::json!({"task": "documenta el README"}) }, 4_000))).unwrap();
-    // Documentation starts with Claude Code (docs/aether-agent-routing-decisions.md), so agy being unavailable changes nothing.
-    assert_eq!(docs["program"], "claude", "{docs}");
-    assert_eq!(docs["fallback"], false, "{docs}");
-    assert_eq!(docs["kind"], "docs");
-    // A review starts with Gentle Shell, the first of its chain.
+    // Gemini writes best on the boards of the tests, and agy is unavailable here: the next one is recommended, and it says so.
+    assert_eq!((docs["program"].as_str(), docs["fallback"].as_bool(), docs["kind"].as_str()), (Some("claude"), Some(true), Some("docs")), "{docs}");
+    // The three best answers, the first one being the program and the model of the recommendation.
+    let top = ui["top"].as_array().unwrap();
+    assert_eq!(top.iter().map(|p| (p["rank"].as_u64().unwrap(), p["program"].as_str().unwrap(), p["model"].as_str().unwrap())).collect::<Vec<_>>(),
+        [(1, "claude", "claude-opus-5-5"), (2, "codex", "gpt-6.2-astra"), (3, "claude", "claude-sonnet-5-5")], "{ui}");
+    assert_eq!((&top[0]["model"], &top[0]["effort"]), (&ui["model"], &ui["effort"]));
+    assert_eq!((top[1]["why"].as_str(), ui["sources"].as_str()), (Some("2.º en Arena WebDev y 2.º en Arena Agent"), Some("Arena, 2026-12-15")));
+    // A review starts with Gentle Shell when a profile says which model it would use.
+    two_profiles(&r);
     let review: serde_json::Value = serde_json::from_str(&result(r.aether.run_tool(&Call { tool: "recommend_agent".into(), args: serde_json::json!({"task": "revisa el diff de esta rama"}) }, 4_000))).unwrap();
     assert_eq!((review["program"].as_str(), review["kind"].as_str()), (Some("gentle-shell"), Some("review")), "{review}");
     assert!(result(r.aether.run_tool(&Call { tool: "recommend_agent".into(), args: serde_json::json!({}) }, 4_000)).starts_with("refused:"));
@@ -1853,7 +1858,7 @@ fn recommend_agent_also_recommends_a_model_from_the_catalog_and_real_profiles() 
     assert!(!ui["efforts"].as_array().unwrap().is_empty());
     let design = rec("diseña la arquitectura del módulo", "claude");
     assert_eq!(design["model"], "claude-opus-5-5");
-    assert_eq!(rec("implementa el parser con TDD", "codex")["model"], "gpt-6-astra", "the user's program is kept");
+    assert_eq!(rec("implementa el parser con TDD", "codex")["model"], "gpt-6.2-astra", "the user's program is kept");
     // Gentle Shell: a profile the machine really has, never an invented one.
     let none = rec("implementa el parser con TDD", "gentle-shell");
     assert_eq!(none["profile"], serde_json::Value::Null);
@@ -3234,6 +3239,8 @@ fn without_a_launch_choice_the_gentle_shell_card_says_the_recommendation_and_tha
     two_profiles(&r);
     r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "program": "codex", "model": "gpt-6.2-astra", "slug": "parser", "task": PARSER_TASK}))]);
     let question = r.aether.say(PARSER_TASK).unwrap().reply;
+    // The checkout's own folder, which the question names, may have the word in it.
+    let question = question.replace(&*r.t.root.to_string_lossy(), "");
     assert!(question.contains("y lanzar Codex con modelo gpt-6.2-astra allí (") && !question.contains("recomend") && !question.contains("con palabras"), "{question}");
 }
 
@@ -3452,9 +3459,11 @@ fn a_mission_launch_choice_explains_its_recommendation_and_choosing_says_the_mod
     r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "program": "claude", "task": "arregla el CSS del menú"}))]);
     r.aether.say("Que Claude arregle el CSS del menú").unwrap();
     let view = r.aether.launch_selection().unwrap();
-    assert!(view.reason.ends_with(": el encargo es de interfaz (UI, TUI o frontend)"), "{}", view.reason);
-    // What the recommended model is for, in a few words and without naming it: what its row says in the choice.
-    assert_eq!(view.brief, "para interfaz");
+    assert!(view.reason.ends_with(": el encargo es de interfaz (UI, TUI o frontend); Claude Opus 5.5, 1.º en Arena WebDev y 1.º en Arena Agent"), "{}", view.reason);
+    // What the recommended model is for, in a few words and without naming it: what its row says in the choice. Its place
+    // among the best answers goes first, and the other ones of this agent are marked with theirs.
+    assert_eq!(view.brief, "1.º para interfaz");
+    assert_eq!(view.places, [("claude-opus-5-5".to_owned(), 1), ("claude-sonnet-5-5".to_owned(), 3)]);
     assert!(view.recommended.as_ref().is_none_or(|m| view.models.contains(m)), "{:?}", view.recommended);
     let chosen = r.aether.choose_launch_model(&view.id, "claude-opus-5-5").unwrap();
     assert_eq!(chosen, crate::aether::ChosenLaunch { agent: "Claude Code".into(), model: "claude-opus-5-5".into(), effort: None, profile: None, task: "arregla el CSS del menú".into(), purpose: "arregla el CSS del menú".into() });
@@ -3465,6 +3474,7 @@ fn a_mission_launch_choice_explains_its_recommendation_and_choosing_says_the_mod
 #[test]
 fn a_launch_choice_has_a_tab_per_startable_agent_of_the_chain_each_described_and_the_first_starred() {
     let r = rig();
+    two_profiles(&r);
     r.aether.enable_launch_selection();
     r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "program": "codex", "task": "arregla el CSS del menú"}))]);
     r.aether.say("Que Codex arregle el CSS del menú").unwrap();
@@ -3479,7 +3489,8 @@ fn a_launch_choice_has_a_tab_per_startable_agent_of_the_chain_each_described_and
         assert_eq!(tab.id, view.id);
         assert!(tab.tabs.is_empty());
     }
-    assert!(view.tabs[2].reason.ends_with(": opción 3 para este encargo: Claude Code va antes porque el encargo es de interfaz (UI, TUI o frontend)"), "{}", view.tabs[2].reason);
+    assert!(view.tabs[2].reason.ends_with(": opción 3 para este encargo; GPT-6.2-Astra, 2.º en Arena WebDev y 2.º en Arena Agent"), "{}", view.tabs[2].reason);
+    assert_eq!(view.brief, "2.º para interfaz", "the second best answer, whatever tab it is on");
     assert!(view.tabs[1].gentle.is_some(), "Gentle Shell's tab chooses profile, model and effort");
     assert!(view.tabs[1].gentle.as_ref().unwrap().asked == crate::terminal::protocol::LaunchOptions::default(), "nothing asked of another agent");
 }
@@ -4301,7 +4312,7 @@ fn recommend_agent_lists_a_gentle_shell_model_the_source_just_added() {
     use crate::assistant::discovery::{inject, Found, Source};
     let _guard = inject(Source::GentleShell, vec![Found { id: "antigravity/gemini-5-xenon".into(), display: None, efforts: None, default_effort: None }]);
     let r = rig();
-    let review: serde_json::Value = serde_json::from_str(&result(r.aether.run_tool(&Call { tool: "recommend_agent".into(), args: serde_json::json!({"task": "revisa el diff de esta rama"}) }, 4_000))).unwrap();
+    let review: serde_json::Value = serde_json::from_str(&result(r.aether.run_tool(&Call { tool: "recommend_agent".into(), args: serde_json::json!({"task": "revisa el diff de esta rama", "program": "gentle-shell"}) }, 4_000))).unwrap();
     assert_eq!(review["program"], "gentle-shell", "{review}");
     assert!(review["validModels"].as_array().unwrap().iter().any(|m| m == "antigravity/gemini-5-xenon"), "{review}");
 }
@@ -4404,7 +4415,7 @@ fn agent_web_research_task_reaches_the_approved_mission_terminal_prompt() {
     use crate::aether::edit::handoff::FINISH_LINE;
     let r = rig();
     let task = "Busca en internet fuentes públicas sobre volcanes";
-    r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "task": task, "slug": "web-research"}))]);
+    r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "program": "claude", "task": task, "slug": "web-research"}))]);
     let approval = r.aether.say("que un agente busque en internet fuentes públicas sobre volcanes").unwrap().reply;
     assert!(approval.contains("solo el tema público"), "{approval}");
     assert!(r.host.log.lock().unwrap().is_empty(), "the prompt is not sent before approval");

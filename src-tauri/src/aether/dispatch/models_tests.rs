@@ -31,20 +31,41 @@ fn only_models_the_catalog_lists_are_ever_recommended() {
 }
 
 #[test]
-fn each_program_gets_the_model_the_recommendations_settled_for_that_work() {
+fn each_program_gets_its_model_with_the_best_public_results_for_that_work() {
     let name = |p: &str, r: Role| advise(p, r, &[]).model.unwrap();
     assert_eq!(name("claude", Role::Design), "claude-opus-5-5");
     assert_eq!(name("claude", Role::Code(Kind::Frontend)), "claude-opus-5-5");
-    assert_eq!(name("claude", Role::Code(Kind::Backend)), "claude-opus-5-5");
-    assert_eq!(name("claude", Role::Docs), "claude-opus-5-5");
-    assert_eq!(name("claude", Role::Explore), "claude-haiku-5-5");
-    assert_eq!(name("codex", Role::Code(Kind::Backend)), "gpt-6-astra");
-    assert_eq!(name("codex", Role::Code(Kind::Frontend)), "gpt-6.1-terra");
+    assert_eq!(name("claude", Role::Explore), "claude-haiku-5-5", "the cheapest one that does it");
+    assert_eq!(name("codex", Role::Code(Kind::Backend)), "gpt-6.2-astra");
     assert_eq!(name("codex", Role::Explore), "gpt-6-luna");
-    assert_eq!(name("agy", Role::Docs), "gemini-4-hydrogen-medium");
+    assert_eq!(name("agy", Role::Docs), "gemini-4-neon-medium");
     assert_eq!(name("agy", Role::Explore), "gemini-4-hydrogen-low");
-    let a = advise("claude", Role::Design, &[]);
-    assert!(a.reason.contains("Claude Opus 5.5") && a.reason.contains("diseño"), "{}", a.reason);
+}
+
+#[test]
+fn the_same_catalogue_gets_another_model_when_the_results_change() {
+    use crate::assistant::benchmarks::{inject, Board::{self, *}};
+    let all = [Agent, Web, Coding, Expert, Writing, Epoch];
+    let pick = |order: &[&str]| {
+        let boards: Vec<(Board, &[&str])> = all.iter().map(|b| (*b, order)).collect();
+        let _boards = inject(&boards);
+        advise("claude", Role::Code(Kind::Frontend), &[])
+    };
+    assert_eq!(pick(&["Claude Fable 5.2", "Claude Opus 5.5"]).model.as_deref(), Some("claude-fable-5-2"));
+    let sonnet = pick(&["Claude Sonnet 5.5", "Claude Fable 5.2", "Claude Opus 5.5"]);
+    assert_eq!((sonnet.model.as_deref(), sonnet.why.as_str()), (Some("claude-sonnet-5-5"), "1.º en Arena WebDev y 1.º en Arena Agent"));
+}
+
+#[test]
+fn a_new_model_is_recommended_as_soon_as_it_is_listed_and_says_its_results_are_estimated() {
+    use crate::assistant::discovery::{inject, Source};
+    let _codex = inject(Source::Codex, vec![discovered("gpt-6.3-astra"), discovered("gpt-6.2-astra"), discovered("gpt-7-nova")]);
+    let a = advise("codex", Role::Code(Kind::Backend), &[]);
+    assert_eq!((a.model.as_deref(), a.why.as_str()), (Some("gpt-6.3-astra"), "aún sin resultados públicos: se estima por GPT-6.2 Astra"));
+    // Of a line no board has ever had nothing is guessed: it is only what there is when there is nothing else.
+    let _nova = inject(Source::Codex, vec![discovered("gpt-7-nova"), discovered("gpt-7-comet")]);
+    let a = advise("codex", Role::Code(Kind::Backend), &[]);
+    assert_eq!((a.model.as_deref(), a.why.as_str()), (Some("gpt-7-nova"), "el más nuevo de su catálogo; aún sin resultados públicos"));
 }
 
 #[test]
@@ -185,21 +206,18 @@ fn roles_follow_review_risk_and_refactor_words() {
 }
 
 #[test]
-fn agy_suggests_neon_not_argon() {
+fn agy_gets_the_level_that_suits_the_work_and_stays_with_gemini() {
     let name = |r: Role| advise("agy", r, &[]).model.unwrap();
-    assert_eq!(name(Role::Review), "gemini-4-neon-xhigh");
-    for r in [Role::Design, Role::HighRisk, Role::LongSession, Role::Code(Kind::Backend), Role::Code(Kind::Frontend)] {
-        assert_eq!(name(r), "gemini-4-neon-high", "{r:?}");
-    }
-    assert_eq!(name(Role::Explore), "gemini-4-hydrogen-low");
-    assert_eq!(name(Role::Docs), "gemini-4-hydrogen-medium");
+    for r in [Role::Design, Role::HighRisk, Role::Review] { assert_eq!(name(r), "gemini-4-neon-xhigh", "{r:?}"); }
+    for r in [Role::LongSession, Role::Code(Kind::Backend), Role::Code(Kind::Frontend)] { assert_eq!(name(r), "gemini-4-neon-high", "{r:?}"); }
 }
 
 #[test]
 fn every_suggestion_carries_a_short_reason_of_its_own() {
     use super::models::advise_with_quota;
     use crate::aether::quota::QuotaRemaining;
-    assert_eq!(advise("claude", Role::Design, &[]).why, "diseño, código, revisión y documentación: Opus 5.5 siempre (decisión del usuario, 2026-11-23)");
+    assert_eq!(advise("claude", Role::Design, &[]).why, "1.º en Epoch AI y 1.º en Arena Expert");
+    assert_eq!(advise("codex", Role::Explore, &[]).why, "8.º en Arena Agent, 0,05 US$ por tarea", "what a task costs is said where it decides");
     let pick = advise("gentle-shell", Role::Code(Kind::Backend), &[profile("opus-sonnet-deepseek")]);
     assert_eq!(pick.why, "trabajo normal: Opus diseña, Sonnet, Terra o DeepSeek programan");
     assert!(pick.reason.contains(&pick.why), "the long reason still says it: {}", pick.reason);
@@ -331,96 +349,30 @@ fn discovered(id: &str) -> crate::assistant::discovery::Found {
 }
 
 #[test]
-fn a_listed_preference_is_advice_unchanged_byte_for_byte() {
+fn the_advice_says_the_model_its_results_and_where_they_come_from() {
     use super::models::Advice;
-    assert_eq!(
-        advise("claude", Role::Design, &[]),
-        Advice {
-            model: Some("claude-opus-5-5".into()),
-            profile: None,
-            reason: "modelo Claude Opus 5.5 (claude-opus-5-5): diseño, código, revisión y documentación: Opus 5.5 siempre (decisión del usuario, 2026-11-23)".into(),
-            why: "diseño, código, revisión y documentación: Opus 5.5 siempre (decisión del usuario, 2026-11-23)".into(),
-            brief: "para diseño y arquitectura".into(),
-        }
-    );
-    assert_eq!(
-        advise("codex", Role::Code(Kind::Backend), &[]),
-        Advice {
-            model: Some("gpt-6-astra".into()),
-            profile: None,
-            reason: "modelo GPT-6-Astra (gpt-6-astra): backend riguroso, revisión y diseño".into(),
-            why: "backend riguroso, revisión y diseño".into(),
-            brief: "para backend".into(),
-        }
-    );
-    assert_eq!(
-        advise("agy", Role::Docs, &[]),
-        Advice {
-            model: Some("gemini-4-hydrogen-medium".into()),
-            profile: None,
-            reason: "modelo Gemini 4 Hydrogen (Medium) (gemini-4-hydrogen-medium): documentación y búsquedas rápidas".into(),
-            why: "documentación y búsquedas rápidas".into(),
-            brief: "para documentación".into(),
-        }
-    );
+    let expected = |model: &str, shown: &str, why: &str, sources: &str, brief: &str| Advice {
+        model: Some(model.into()), profile: None, reason: format!("modelo {shown} ({model}): {why} ({sources}, 2026-12-15)"), why: why.into(), brief: brief.into(),
+    };
+    assert_eq!(advise("claude", Role::Design, &[]),
+        expected("claude-opus-5-5", "Claude Opus 5.5", "1.º en Epoch AI y 1.º en Arena Expert", "Arena y Epoch AI", "para diseño y arquitectura"));
+    assert_eq!(advise("codex", Role::Code(Kind::Backend), &[]),
+        expected("gpt-6.2-astra", "GPT-6.2-Astra", "2.º en Arena Agent y 2.º en Epoch AI", "Arena y Epoch AI", "para backend"));
+    assert_eq!(advise("agy", Role::Docs, &[]),
+        expected("gemini-4-neon-medium", "Gemini 4 Neon (Medium)", "1.º en Arena Writing y 3.º en Arena Agent, 2,0 US$ por tarea", "Arena", "para documentación"));
 }
 
 #[test]
-fn a_retired_preference_falls_back_to_a_listed_model_of_the_same_family_and_says_so() {
+fn agy_takes_the_nearest_level_its_catalogue_lists() {
     use crate::assistant::discovery::{inject, Source};
-    let _claude = inject(Source::Claude, vec![discovered("claude-opus-5-6")]);
-    let a = advise("claude", Role::Design, &[]);
-    assert_eq!(a.model.as_deref(), Some("claude-opus-5-6"), "{a:?}");
-    assert!(a.reason.contains("claude-opus-5-5 ya no aparece en el catálogo") && a.reason.contains("claude-opus-5-6") && a.reason.contains("de la misma familia"), "{}", a.reason);
-    assert!(a.why.contains("claude-opus-5-5 ya no aparece en el catálogo") && a.why.contains("claude-opus-5-6"), "{}", a.why);
-}
-
-#[test]
-fn a_retired_preference_without_a_family_falls_back_to_the_catalog_default_and_says_so() {
-    use crate::assistant::discovery::{inject, Source};
-    let _claude = inject(Source::Claude, vec![discovered("claude-haiku-5-5")]);
-    let a = advise("claude", Role::Design, &[]);
-    assert_eq!(a.model.as_deref(), Some("claude-haiku-5-5"), "do not recommend an unlisted seed: {a:?}");
-    assert!(a.reason.contains("claude-opus-5-5 ya no aparece en el catálogo") && a.reason.contains("se recomienda el modelo por defecto del catálogo"), "{}", a.reason);
-    assert!(a.why.contains("se recomienda el modelo por defecto del catálogo"), "{}", a.why);
-}
-
-#[test]
-fn a_brand_new_codex_model_of_the_family_is_recommended() {
-    use crate::assistant::discovery::{inject, Source};
-    let _codex = inject(Source::Codex, vec![discovered("gpt-6.2-terra")]);
-    let a = advise("codex", Role::Code(Kind::Frontend), &[]);
-    assert_eq!(a.model.as_deref(), Some("gpt-6.2-terra"), "{a:?}");
-    assert!(a.reason.contains("gpt-6.1-terra ya no aparece en el catálogo") && a.reason.contains("gpt-6.2-terra") && a.reason.contains("de la misma familia"), "{}", a.reason);
-}
-
-#[test]
-fn agy_falls_back_to_the_same_family_at_a_different_level() {
-    use crate::assistant::discovery::{inject, Source};
-    let _agy = inject(Source::Agy, vec![discovered("gemini-4-neon-medium")]);
-    let a = advise("agy", Role::Design, &[]);
-    assert_eq!(a.model.as_deref(), Some("gemini-4-neon-medium"), "{a:?}");
-    assert!(a.reason.contains("gemini-4-neon-high ya no aparece en el catálogo") && a.reason.contains("gemini-4-neon-medium") && a.reason.contains("de la misma familia"), "{}", a.reason);
-}
-
-#[test]
-fn agy_replacement_prefers_the_same_level_then_any_level_of_the_family_then_the_default() {
-    use super::models::replacement;
-    // The same level of the family wins even when another level of that family is listed first.
-    let same_level = ["gemini-4-neon-medium", "gemini-4-neon-high"];
-    assert_eq!(replacement("agy", "gemini-4-neon-high", &same_level), Some("gemini-4-neon-high"));
-    // No same-level model: any level of the family, in catalog order.
-    let other_level = ["gemini-4-hydrogen-low", "gemini-4-neon-medium"];
-    assert_eq!(replacement("agy", "gemini-4-neon-high", &other_level), Some("gemini-4-neon-medium"));
-    // No family at all: the catalog default.
-    let none = ["gemini-4-hydrogen-low"];
-    assert_eq!(replacement("agy", "gemini-4-neon-high", &none), Some("gemini-4-hydrogen-low"));
+    let _agy = inject(Source::Agy, vec![discovered("gemini-4-neon-low"), discovered("gemini-4-neon-medium")]);
+    assert_eq!(advise("agy", Role::Design, &[]).model.as_deref(), Some("gemini-4-neon-medium"));
+    assert_eq!(advise("agy", Role::Explore, &[]).model.as_deref(), Some("gemini-4-neon-low"));
 }
 
 #[test]
 fn every_recommended_model_is_listed_across_roles_and_programs_with_an_injected_catalog() {
     use crate::assistant::discovery::{inject, Source};
-    // Each source lists same-family replacements, retiring every curated preference.
     let _claude = inject(Source::Claude, vec![discovered("claude-opus-5-6"), discovered("claude-haiku-5-6")]);
     let _codex = inject(Source::Codex, vec![discovered("gpt-6.2-astra"), discovered("gpt-6.2-terra"), discovered("gpt-6.2-luna")]);
     let _agy = inject(Source::Agy, vec![discovered("gemini-4-neon-medium"), discovered("gemini-4-hydrogen-medium")]);

@@ -12,16 +12,9 @@ Desde AETHER puedes proponer un agente para una tarea o iniciar una misión aisl
 
 ## Recomendación y selección
 
-El router clasifica el texto por palabras clave (interfaz, backend, refactorización, documentación, búsqueda o revisión) y busca en una cadena de programas disponibles. La recomendación no es una garantía de capacidad: comprueba que el host tiene la CLI, sesión y permisos que necesitas. Un programa que no aparece como disponible no se instala ni se autentica por AETHER. Si no puede iniciarse ninguno de la cadena conocida, puede recomendar otro programa que sí esté disponible.
+El router clasifica el texto por palabras clave (interfaz, backend, refactorización, documentación, búsqueda o revisión) y propone las tres mejores opciones de agente y modelo entre los programas disponibles. Las ordena por los resultados públicos de cada modelo en ese tipo de trabajo y por la cuota que queda. En [Cómo se recomienda un agente](aether-agent-routing-decisions.md) están las medidas, los pesos y las fuentes.
 
-| Tipo de encargo | Orden de preferencia actual |
-|---|---|
-| Interfaz/UI/TUI | Claude Code, Gentle Shell, AGY, Codex, OpenCode |
-| Backend o refactorización | Gentle Shell, Claude Code, AGY, Codex, OpenCode |
-| Documentación | Claude Code, Gentle Shell, AGY, Codex |
-| Búsqueda rápida | Claude Code, AGY |
-| Revisión | Gentle Shell, Claude Code, AGY, Codex |
-| General | Claude Code, Gentle Shell, AGY, Codex, OpenCode |
+La recomendación no es una garantía de capacidad: comprueba que el host tiene la CLI, sesión y permisos que necesitas. Un programa que no aparece como disponible no se instala ni se autentica por AETHER.
 
 El selector muestra lo que el host puede iniciar; cambiar de motor/modelo o de esfuerzo puede requerir otra elección. Los catálogos y opciones de modelo dependen de la CLI/proveedor. OpenCode no tiene catálogo de AETHER: el modelo elegido debe existir en la configuración de OpenCode. Una sugerencia puede indicar alternativa porque la primera opción no está disponible; puedes revisar o rechazarla.
 

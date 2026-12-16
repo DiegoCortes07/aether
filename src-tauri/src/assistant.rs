@@ -9,6 +9,8 @@ pub mod policy;
 pub mod lookups;
 pub mod engine;
 pub mod models;
+pub(crate) mod model_name;
+pub(crate) mod benchmarks;
 pub mod usage;
 pub mod pricing;
 pub(crate) mod discovery;

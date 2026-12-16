@@ -1,5 +1,17 @@
-use super::router::{brief, choose, classify, describe, ranked, recommend, Kind, SUMMARY_CHARS, TITLE_CHARS};
+use super::ranking::Means;
+use super::router::{self, brief, classify, describe, Kind, Ranked, Recommendation, SUMMARY_CHARS, TITLE_CHARS};
+use crate::terminal::gentle_profiles::ProfileInfo;
 use crate::terminal::protocol::ProgramInfo;
+
+/// What a machine with these programs has: every quota unread and the profile whose orchestrator is Opus.
+fn means(programs: &[ProgramInfo]) -> Means {
+    let profile = |name: &str| ProfileInfo { name: name.into(), orchestrator_model: Some("claude-bridge/claude-opus-5-5".into()), orchestrator_thinking: Some("medium".into()), worker_model: None, active: false };
+    Means { programs: programs.to_vec(), profiles: ["opus-sonnet-deepseek", "opus-deepseek-fleet", "gemini-anthropic-mix"].map(profile).to_vec(), ..Means::default() }
+}
+
+fn recommend(task: &str, programs: &[ProgramInfo]) -> Option<Recommendation> { router::recommend(task, &means(programs)) }
+fn ranked(task: &str, programs: &[ProgramInfo]) -> Vec<Ranked> { router::ranked(task, &means(programs)) }
+fn choose(explicit: &str, task: &str, programs: &[ProgramInfo]) -> Result<Recommendation, String> { router::choose(explicit, task, &means(programs)) }
 
 fn prog(id: &str, label: &str, available: bool) -> ProgramInfo {
     ProgramInfo { id: id.into(), label: label.into(), available, can_resume: false }
@@ -40,13 +52,15 @@ fn tdd_and_rust_backend_work_goes_to_gentle_shell_then_claude() {
 }
 
 #[test]
-fn docs_and_presentations_go_to_claude_and_quick_search_too() {
+fn docs_go_to_the_best_writer_and_a_quick_search_to_the_cheapest() {
     for task in ["documenta el módulo de cuotas en el README", "prepara las slides de la presentación", "investiga y resume cómo funciona el verificador"] {
         assert_eq!(classify(task), Kind::Docs, "{task}");
-        assert_eq!(recommend(task, &all()).unwrap().program, "claude", "{task}");
+        let r = recommend(task, &all()).unwrap();
+        assert_eq!((r.program.as_str(), r.top[0].model.as_deref()), ("agy", Some("gemini-4-neon-medium")), "{task}");
     }
     assert_eq!(classify("busca dónde se define el host ConPTY"), Kind::Search);
-    assert_eq!(recommend("busca dónde se define el host ConPTY", &all()).unwrap().program, "claude");
+    let r = recommend("busca dónde se define el host ConPTY", &all()).unwrap();
+    assert_eq!((r.program.as_str(), r.top[0].model.as_deref()), ("codex", Some("gpt-6-luna")));
 }
 
 /// The programs in the order the router would offer them: pick one, take it away, ask again.
@@ -61,27 +75,20 @@ fn chain(task: &str) -> Vec<String> {
 }
 
 #[test]
-fn every_chain_is_the_one_decided_on_2026_11_23() {
-    // docs/aether-agent-routing-decisions.md, "Agent chains per task": Gentle Shell and Claude first, Codex fourth
-    // (except where the chain stops sooner), OpenCode last.
+fn the_order_of_the_agents_changes_with_the_work() {
     let cases: [(&str, Kind, &[&str]); 7] = [
-        ("arregla el CSS de la pantalla", Kind::Frontend, &["claude", "gentle-shell", "agy", "codex", "opencode"]),
-        ("implementa el parser en Rust con TDD", Kind::Backend, &["gentle-shell", "claude", "agy", "codex", "opencode"]),
-        ("refactor grande del módulo de cuotas", Kind::Refactor, &["gentle-shell", "claude", "agy", "codex", "opencode"]),
-        ("documenta el README", Kind::Docs, &["claude", "gentle-shell", "agy", "codex"]),
-        ("busca dónde se define el host", Kind::Search, &["claude", "agy"]),
-        ("revisa el diff de esta rama", Kind::Review, &["gentle-shell", "claude", "agy", "codex"]),
-        ("hazlo", Kind::General, &["claude", "gentle-shell", "agy", "codex", "opencode"]),
+        ("arregla el CSS de la pantalla", Kind::Frontend, &["claude", "gentle-shell", "codex", "agy", "opencode"]),
+        ("implementa el parser en Rust con TDD", Kind::Backend, &["gentle-shell", "claude", "codex", "agy", "opencode"]),
+        ("refactor grande del módulo de cuotas", Kind::Refactor, &["gentle-shell", "claude", "codex", "agy", "opencode"]),
+        ("documenta el README", Kind::Docs, &["agy", "claude", "gentle-shell", "codex", "opencode"]),
+        ("busca dónde se define el host", Kind::Search, &["codex", "claude", "agy", "gentle-shell", "opencode"]),
+        ("revisa el diff de esta rama", Kind::Review, &["gentle-shell", "claude", "codex", "agy", "opencode"]),
+        ("hazlo", Kind::General, &["claude", "gentle-shell", "codex", "agy", "opencode"]),
     ];
     for (task, kind, expected) in cases {
         assert_eq!(classify(task), kind, "{task}");
-        let got = chain(task);
-        assert_eq!(&got[..expected.len()], expected, "{task}");
-        if expected.contains(&"codex") {
-            assert_eq!(got.iter().position(|p| p == "codex"), expected.iter().position(|p| *p == "codex"), "{task}: Codex is fourth");
-        }
-        // Whatever the chain leaves out is only used once nothing in it can start.
-        assert_eq!(got.len(), 5, "{task}: every startable program is eventually offered");
+        // Claude Code and Gentle Shell run the same model here: the user's order of 2026-11-23 says which goes first.
+        assert_eq!(chain(task), expected, "{task}");
     }
 }
 
@@ -124,9 +131,10 @@ fn the_users_explicit_program_always_wins_and_must_be_startable() {
     let r = choose("codex", "arregla el CSS de la pantalla", &all()).unwrap();
     assert_eq!(r.program, "codex");
     assert!(r.chosen && !r.fallback && r.reason.contains("lo elegiste tú"), "{}", r.reason);
+    assert_eq!(r.top.iter().map(|p| p.model.as_deref().unwrap()).collect::<Vec<_>>(), ["gpt-6.2-astra", "gpt-6.1-terra", "gpt-6-luna"], "the best of the agent that was named");
     assert!(choose("shell", "x", &all()).is_err(), "a bare shell is never an agent");
     assert!(choose("nope", "x", &all()).is_err());
-    assert_eq!(choose("", "documenta el README", &all()).unwrap().program, "claude", "empty means recommend");
+    assert_eq!(choose("", "arregla el CSS", &all()).unwrap().program, "claude", "empty means recommend");
     assert!(choose("", "x", &[]).is_err());
 }
 
@@ -157,16 +165,17 @@ fn two_simultaneous_tasks_keep_names_that_tell_them_apart() {
 }
 
 #[test]
-fn the_ranked_agents_follow_the_chain_keep_only_startable_ones_and_say_why_each_stands_there() {
+fn the_ranked_agents_are_the_startable_ones_best_first_and_each_says_why_it_stands_there() {
     let task = "arregla el CSS de la pantalla de ajustes";
     let mut programs = all();
     programs.retain(|p| p.id != "agy");
     let got = ranked(task, &programs);
     let ids: Vec<&str> = got.iter().map(|r| r.program.as_str()).collect();
-    assert_eq!(ids, ["claude", "gentle-shell", "codex", "opencode"], "the chain of interface work, the console left out");
+    assert_eq!(ids, ["claude", "gentle-shell", "codex", "opencode"], "the console left out");
     assert_eq!(got[0].program, recommend(task, &programs).unwrap().program, "the first is what recommend picks");
-    assert_eq!(got[0].why, "el encargo es de interfaz (UI, TUI o frontend)");
-    assert_eq!(got[1].why, "opción 2 para este encargo: Claude Code va antes porque el encargo es de interfaz (UI, TUI o frontend)");
+    assert_eq!(got[0].why, "el encargo es de interfaz (UI, TUI o frontend); Claude Opus 5.5, 1.º en Arena WebDev y 1.º en Arena Agent");
+    assert_eq!(got[2].why, "opción 3 para este encargo; GPT-6.2-Astra, 2.º en Arena WebDev y 2.º en Arena Agent");
+    assert_eq!(got[3].why, "opción 4 para este encargo; usa el modelo que tenga configurado; no hay resultados públicos con los que compararlo");
     for r in &got {
         assert_eq!(r.description, describe(&r.program));
         assert!(!r.description.is_empty() && !r.label.is_empty());
@@ -174,15 +183,11 @@ fn the_ranked_agents_follow_the_chain_keep_only_startable_ones_and_say_why_each_
 }
 
 #[test]
-fn a_missing_ideal_agent_is_said_on_the_first_and_agents_outside_the_chain_come_last() {
-    // Review work: Gentle Shell is the ideal one; without it Claude Code is first and says so. OpenCode is not in the
-    // review chain and is still offered, last.
+fn a_missing_ideal_agent_is_said_once() {
     let programs: Vec<ProgramInfo> = all().into_iter().filter(|p| p.id != "gentle-shell").collect();
-    let got = ranked("revisa el diff de la rama", &programs);
-    let ids: Vec<&str> = got.iter().map(|r| r.program.as_str()).collect();
-    assert_eq!(ids, ["claude", "agy", "codex", "opencode"]);
-    assert_eq!(got[0].why, "el encargo es revisar un diff (el ideal, Gentle Shell, no está disponible)");
-    assert_eq!(got[3].why, "no está en la cadena de este tipo de encargo; se ofrece por si prefieres usarlo");
+    let r = recommend("revisa el diff de la rama", &programs).unwrap();
+    assert_eq!((r.program.as_str(), r.fallback), ("claude", true));
+    assert!(r.reason.ends_with("(el ideal, Gentle Shell, no está disponible)"), "{}", r.reason);
     assert!(ranked("revisa el diff", &[prog("shell", "Consola", true)]).is_empty(), "nothing an agent can start, no tabs");
 }
 
