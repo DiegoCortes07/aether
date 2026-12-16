@@ -7,7 +7,8 @@
 //! ```
 //!
 //! For terminal interactions filter on `tui::perf::interaction_latency`; for typing and the
-//! changes, model picker and handoff views use `tui::perf::scene_latency`. Set
+//! changes, model picker and handoff views use `tui::perf::scene_latency`. For wheel and keyboard
+//! input during streaming use `tui::perf::chat_input_latency`. Set
 //! `AETHER_TUI_LAYOUT_PROBE=1` for per-action layout work on that same executable and workload. Leave it unset for
 //! latency-only samples; only the opt-in run times whole-transcript walks and prints the extra counters.
 //!
@@ -141,6 +142,16 @@ fn mirror_tick() {
         });
         println!("[mirror_tick] agentes={agents} eventos={STORE_CAP} snapshot+rebuild: {}", summary(sync));
         assert!(board.content().is_some_and(|c| c.stats.sessions == agents), "the radar lists every agent");
+
+        // Terminal metadata changes even while the observer's event snapshot stays the same.
+        let mut sessions: Vec<_> = (0..agents).map(|i| hosted(&format!("host-{i}"))).collect();
+        let host = timed(50, || {
+            for session in &mut sessions {
+                session.idle_ms = Some(session.idle_ms.unwrap_or_default() + 250);
+            }
+            board.sync_hosted(sessions.clone(), now);
+        });
+        println!("[mirror_tick] agentes={agents} eventos={STORE_CAP} host-only: {}", summary(host));
     }
 }
 
@@ -522,6 +533,7 @@ enum Interaction {
     Changes,
     Models,
     Handoff,
+    Scrolled(bool),
 }
 
 impl Interaction {
@@ -547,6 +559,7 @@ impl Interaction {
             Self::Changes => contains("± cambios"),
             Self::Models => contains("Selección actual: no disponible en la terminal"),
             Self::Handoff => contains("SCENE-HANDOFF"),
+            Self::Scrolled(up) => contains("↑ historial") == up,
         }
     }
 
@@ -561,6 +574,8 @@ impl Interaction {
             Self::Changes => 6,
             Self::Models => 7,
             Self::Handoff => 8,
+            Self::Scrolled(true) => 9,
+            Self::Scrolled(false) => 10,
         }
     }
 }
@@ -716,7 +731,7 @@ impl Drop for FullLayout {
 #[test]
 #[ignore = "measurement: checks visible outcomes, not latency thresholds"]
 fn interaction_latency() {
-    measure_interactions(false);
+    measure_interactions(Workload::Terminal);
 }
 
 /// Time the first visible scene, not completion of the Git scan. Use the same local synthetic
@@ -724,14 +739,28 @@ fn interaction_latency() {
 #[test]
 #[ignore = "measurement: checks visible outcomes, not latency thresholds"]
 fn scene_latency() {
-    measure_interactions(true);
+    measure_interactions(Workload::Scenes);
 }
 
-fn measure_interactions(scenes: bool) {
+/// Check an actual wheel transition, a unique composer character and the return to live chat.
+#[test]
+#[ignore = "measurement: checks visible outcomes, not latency thresholds"]
+fn chat_input_latency() {
+    measure_interactions(Workload::Chat);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Workload { Terminal, Scenes, Chat }
+
+fn measure_interactions(workload: Workload) {
     use std::cell::Cell;
 
     const AGENTS: usize = 5;
-    let (rounds, gap) = if scenes { (24, Duration::from_millis(53)) } else { (8, Duration::from_millis(120)) };
+    let (rounds, gap, buckets): (_, _, &[usize]) = match workload {
+        Workload::Terminal => (8, Duration::from_millis(120), &[0, 1, 2, 3, 4, 5]),
+        Workload::Scenes => (24, Duration::from_millis(53), &[5, 6, 7, 8]),
+        Workload::Chat => (40, Duration::from_millis(37), &[9, 5, 10]),
+    };
     interface::set(interface::Interface::Rail); // The shipped default; test threads otherwise start in Classic.
     let now = crate::collector::now_ms();
     let store = EventStore::new(STORE_CAP);
@@ -776,7 +805,19 @@ fn measure_interactions(scenes: bool) {
     let mut script = VecDeque::new();
     for round in 0..rounds {
         let mark = |offset: u32| char::from_u32('Ж' as u32 + 2 * round as u32 + offset).unwrap();
-        if scenes {
+        if workload == Workload::Chat {
+            if round == 0 { script.push_back((plain('i'), None)); }
+            let wheel = Event::Mouse(crossterm::event::MouseEvent {
+                kind: MouseEventKind::ScrollUp, column: SCREEN.0 / 2, row: SCREEN.1 / 2, modifiers: KeyModifiers::NONE,
+            });
+            script.extend([
+                (wheel, Some(Interaction::Scrolled(true))),
+                (plain(mark(0)), Some(Interaction::TypeBoard(mark(0)))),
+                (press(KeyCode::End, KeyModifiers::CONTROL), Some(Interaction::Scrolled(false))),
+            ]);
+            continue;
+        }
+        if workload == Workload::Scenes {
             let esc = || (press(KeyCode::Esc, KeyModifiers::NONE), None);
             if round == 0 {
                 script.push_back((ctrl('1'), None));
@@ -884,8 +925,8 @@ fn measure_interactions(scenes: bool) {
         panic!("no visible frame for {:?} (round {round}/{rounds}, fake host attach requests: {})\nlast synthetic frame:\n{text}", Some(action), host.count("attach"));
     }
     assert!(host.writes().is_empty(), "chat typing must not reach the terminal");
-    let labels = ["abrir terminal con salida", "terminal→foco chat", "teclear en chat con terminal", "chat→foco terminal", "separar terminal", "teclear en chat sin terminal", "c → cambios", "Enter → proveedor", "h → handoff"];
-    for bucket in if scenes { 5..9 } else { 0..6 } {
+    let labels = ["abrir terminal con salida", "terminal→foco chat", "teclear en chat con terminal", "chat→foco terminal", "separar terminal", "teclear en chat sin terminal", "c → cambios", "Enter → proveedor", "h → handoff", "wheel → history", "Ctrl+End → live"];
+    for &bucket in buckets {
         let label = labels[bucket];
         let rows: Vec<_> = samples.iter().filter(|s| s.0 == bucket).collect();
         assert_eq!(rows.len(), rounds, "missing visible outcomes: {label}");
