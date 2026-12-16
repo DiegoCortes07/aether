@@ -81,7 +81,7 @@ fn click(column: u16, row: u16) -> MouseEvent {
 
 fn act_on(board: &Board, w: u16, h: u16, modal: bool, ev: MouseEvent) -> Action {
     let picker = Picker::default();
-    act(&View { area: area(w, h), content: board.content(), modal, help: false, chat: false, picker: &picker, preview: None, input_rows: 1 }, ev)
+    act(&View { area: area(w, h), content: board.content(), modal, help: false, chat: false, picker: &picker, preview: None, input_rows: 1, typing: false }, ev)
 }
 
 fn line_of(board: &Board, text: &str) -> usize {
@@ -225,6 +225,22 @@ fn the_wheel_over_the_aether_panel_scrolls_the_chat_three_lines_per_notch() {
     let (x, y) = (p.aether.x + 3, p.aether.y + 3);
     assert_eq!(act_on(&b, 120, 30, false, mouse(MouseEventKind::ScrollUp, x, y)), Action::ChatWheel(3));
     assert_eq!(act_on(&b, 120, 30, false, mouse(MouseEventKind::ScrollDown, x, y)), Action::ChatWheel(-3));
+}
+
+/// 2026-12-15: «si estoy escribiendo, al moverme con la rueda del ratón, debe moverse el chat».
+#[test]
+fn while_typing_the_wheel_scrolls_the_chat_wherever_the_pointer_rests() {
+    let b = board(0);
+    let p = panels(120, 30);
+    let picker = Picker::default();
+    let over = |modal: bool, typing: bool, rect: Rect| act(&View { area: area(120, 30), content: b.content(), modal, help: false, chat: false, picker: &picker, preview: None, input_rows: 1, typing },
+        mouse(MouseEventKind::ScrollUp, rect.x + rect.width / 2, rect.y + rect.height / 2));
+    for rect in [p.aether, p.input, p.radar, p.quota, p.detail, p.hud] {
+        assert_eq!(over(false, true, rect), Action::ChatWheel(3), "{rect:?}");
+        assert_eq!(over(true, true, rect), Action::ModalMove(Dir::Up), "a modal keeps it: {rect:?}");
+    }
+    assert_eq!(over(false, false, p.radar), Action::Move(Dir::Up), "out of the input the radar has its wheel");
+    assert_eq!(over(false, false, p.input), Action::None);
 }
 
 #[test]
@@ -387,7 +403,7 @@ fn a_terminal_too_small_for_panels_ignores_the_mouse() {
 /// `act` with the help window open over `board` (terminal-manager S10), as the loop builds the view.
 fn act_under_the_help(board: &Board, w: u16, h: u16, ev: MouseEvent) -> Action {
     let picker = Picker::default();
-    act(&View { area: area(w, h), content: board.content(), modal: true, help: true, chat: false, picker: &picker, preview: None, input_rows: 1 }, ev)
+    act(&View { area: area(w, h), content: board.content(), modal: true, help: true, chat: false, picker: &picker, preview: None, input_rows: 1, typing: false }, ev)
 }
 
 #[test]
@@ -483,7 +499,7 @@ fn clicks_follow_the_chat_layout_while_it_is_on_screen() {
     // whole screen; chatting the bar is the foot of AETHER's column and the detail runs to the bottom row beside it.
     let board = board(0);
     let picker = Picker::default();
-    let view = |chat: bool| View { area: area(120, 40), content: board.content(), modal: false, help: false, chat, picker: &picker, preview: None, input_rows: 1 };
+    let view = |chat: bool| View { area: area(120, 40), content: board.content(), modal: false, help: false, chat, picker: &picker, preview: None, input_rows: 1, typing: false };
     let screen = |chat: bool| match crate::tui::layout::layout_for(area(120, 40), chat) {
         Screen::Panels(p) => p,
         Screen::TooSmall(_) => panic!("too small"),
@@ -523,7 +539,7 @@ fn preview_frame(state: &State, w: u16, h: u16) -> Vec<String> {
 /// What the loop would give `act` for `state`: the preview it draws and the layout it hit-tests.
 fn act_over(state: &State, w: u16, h: u16, ev: MouseEvent) -> Action {
     let (picker, preview) = (Picker::default(), state.preview());
-    act(&View { area: area(w, h), content: None, modal: state.modal.is_some(), help: false, chat: crate::tui::chatting(state), picker: &picker, preview: preview.as_ref(), input_rows: 1 }, ev)
+    act(&View { area: area(w, h), content: None, modal: state.modal.is_some(), help: false, chat: crate::tui::chatting(state), picker: &picker, preview: preview.as_ref(), input_rows: 1, typing: state.focus == crate::tui::keys::Focus::Input }, ev)
 }
 
 #[test]
@@ -542,15 +558,16 @@ fn a_click_on_a_suggestion_picks_it_and_a_click_on_its_frame_does_nothing() {
 }
 
 #[test]
-fn the_popup_has_hit_test_priority_over_the_panels_it_covers_and_the_wheel_does_not_scroll_the_chat() {
+fn the_popup_covers_the_chat_for_clicks_and_the_wheel_over_it_still_scrolls_the_chat() {
     let state = typed("/");
     let rows = preview_frame(&state, 80, 24);
     let (x, y) = find(&rows, "/key  ");
     // Without the popup the same cell is inside AETHER: a click focuses the input and the wheel scrolls the chat.
-    let bare = |ev| act(&View { area: area(80, 24), content: None, modal: false, help: false, chat: true, picker: &Picker::default(), preview: None, input_rows: 1 }, ev);
+    let bare = |ev| act(&View { area: area(80, 24), content: None, modal: false, help: false, chat: true, picker: &Picker::default(), preview: None, input_rows: 1, typing: false }, ev);
     assert_eq!(bare(mouse(MouseEventKind::ScrollUp, x, y)), Action::ChatWheel(3), "the cell is over the chat");
-    assert_eq!(act_over(&state, 80, 24, mouse(MouseEventKind::ScrollUp, x, y)), Action::None);
-    assert_eq!(act_over(&state, 80, 24, mouse(MouseEventKind::ScrollDown, x, y)), Action::None);
+    // The popup is only there while the user types, and then the wheel is the chat's over it too (rule 8).
+    assert_eq!(act_over(&state, 80, 24, mouse(MouseEventKind::ScrollUp, x, y)), Action::ChatWheel(3));
+    assert_eq!(act_over(&state, 80, 24, mouse(MouseEventKind::ScrollDown, x, y)), Action::ChatWheel(-3));
 }
 
 #[test]
@@ -593,7 +610,7 @@ fn models_frame(picker: &Picker, w: u16, h: u16) -> Vec<String> {
 }
 
 fn act_models(picker: &Picker, w: u16, h: u16, ev: MouseEvent) -> Action {
-    act(&View { area: area(w, h), content: None, modal: true, help: false, chat: true, picker, preview: None, input_rows: 1 }, ev)
+    act(&View { area: area(w, h), content: None, modal: true, help: false, chat: true, picker, preview: None, input_rows: 1, typing: false }, ev)
 }
 
 #[test]
@@ -664,12 +681,12 @@ fn in_a_scrolled_model_step_a_click_lands_on_the_model_that_was_drawn_there() {
 fn a_click_on_a_grown_input_bar_focuses_the_input_where_the_one_row_bar_left_a_panel() {
     // The bar is hit-tested with the rows the last frame drew it with (`View::input_rows`).
     let picker = Picker::default();
-    let view = |input_rows| View { area: area(120, 40), content: None, modal: false, help: false, chat: false, picker: &picker, preview: None, input_rows };
+    let view = |input_rows| View { area: area(120, 40), content: None, modal: false, help: false, chat: false, picker: &picker, preview: None, input_rows, typing: false };
     assert_eq!(act(&view(1), click(5, 37)), Action::None, "the detail panel of the one-row layout");
     assert_eq!(act(&view(3), click(5, 37)), Action::FocusInput, "the first row of a three-row bar");
     assert_eq!(act(&view(3), click(5, 36)), Action::None, "the row above it is the panel again");
     // Chatting, the bar is the foot of AETHER's column: a click on it (or on the panel above it) focuses the input; the detail beside it does not.
-    let chatting = |input_rows| View { area: area(120, 40), content: None, modal: false, help: false, chat: true, picker: &picker, preview: None, input_rows };
+    let chatting = |input_rows| View { area: area(120, 40), content: None, modal: false, help: false, chat: true, picker: &picker, preview: None, input_rows, typing: false };
     assert_eq!(act(&chatting(3), click(60, 37)), Action::FocusInput, "the first row of the three-row bar, in AETHER's column");
     assert_eq!(act(&chatting(3), click(5, 37)), Action::None, "the detail beside the bar, whatever its height");
 }
@@ -685,7 +702,7 @@ fn a_click_on_a_button_of_the_selector_chooses_it_and_the_rest_of_the_chat_still
     let buttons = [(Rect::new(x, y, 10, 1), Choice::Send("sí".into())), (Rect::new(x + 13, y, 22, 1), Choice::Focus)];
     // What the loop asks: `act_choosing` over the screen the frame was drawn with.
     let choose = |modal: bool, help: bool, ev: MouseEvent| {
-        let view = View { area: area(120, 40), content: None, modal, help, chat: false, picker: &picker, preview: None, input_rows: 1 };
+        let view = View { area: area(120, 40), content: None, modal, help, chat: false, picker: &picker, preview: None, input_rows: 1, typing: false };
         act_choosing(&view, layout(view.area), ev, &buttons)
     };
     assert_eq!(choose(false, false, click(x, y)), Action::Submit("sí".into()), "the first cell of the button");
@@ -705,7 +722,7 @@ fn a_click_on_a_button_of_the_selector_chooses_it_and_the_rest_of_the_chat_still
         assert!(!matches!(choose(modal, help, click(x, y)), Action::Submit(_) | Action::FocusInput), "modal {modal}, help {help}");
     }
     // No selector open: every click is what `act_with` says.
-    let view = View { area: area(120, 40), content: None, modal: false, help: false, chat: false, picker: &picker, preview: None, input_rows: 1 };
+    let view = View { area: area(120, 40), content: None, modal: false, help: false, chat: false, picker: &picker, preview: None, input_rows: 1, typing: false };
     assert_eq!(act_choosing(&view, layout(view.area), click(x, y), &[]), Action::FocusInput);
 }
 
@@ -716,7 +733,7 @@ fn a_click_on_a_suggested_reply_fills_the_input_and_never_submits() {
     let inner = theme::block("AETHER").inner(panels(120, 40).aether);
     let (x, y) = (inner.x + 3, inner.y + 10);
     let buttons = [(Rect::new(x, y, 30, 1), Choice::Fill("Agrega pruebas para ese caso".into()))];
-    let view = View { area: area(120, 40), content: None, modal: false, help: false, chat: false, picker: &picker, preview: None, input_rows: 1 };
+    let view = View { area: area(120, 40), content: None, modal: false, help: false, chat: false, picker: &picker, preview: None, input_rows: 1, typing: false };
     assert_eq!(act_choosing(&view, layout(view.area), click(x + 5, y), &buttons), Action::Fill("Agrega pruebas para ese caso".into()));
     assert_eq!(act_choosing(&view, layout(view.area), click(x, y + 1), &buttons), Action::FocusInput, "off the row it is the chat as before");
 }
@@ -796,7 +813,7 @@ fn the_radar_is_as_tall_as_its_list_a_click_lands_on_it_and_a_long_list_stops_at
     let two = (p.radar.y..p.radar.y + p.radar.height).find(|&y| text(y).contains(" two ")).expect("project two is drawn in the radar");
     let row = two + 1;
     assert!(row < p.radar.y + p.radar.height - 1 && text(row).contains("✻ claude"), "beta's row is drawn inside the radar: {:?}", text(row));
-    let view = View { area, content: short.content(), modal: false, help: false, chat: false, picker: &Picker::default(), preview: None, input_rows: 1 };
+    let view = View { area, content: short.content(), modal: false, help: false, chat: false, picker: &Picker::default(), preview: None, input_rows: 1, typing: false };
     let screen = crate::tui::screen_for(area, &state);
     let beta = short.ids.iter().position(|x| x == "beta").unwrap();
     assert_eq!(act_with(&view, screen, click(p.radar.x + 6, row)), Action::Pick { line: beta, fold: false }, "a click on beta's row picks it");

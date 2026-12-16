@@ -739,7 +739,9 @@ fn quoted_preview(view: super::inspector::View, expanded: bool) -> String {
     state.focus = Focus::Input;
     state.inspector = view;
     let mut history = turns();
-    history[2].text = "> No ha pedido ningún permiso todavía.\n\nAntes de continuar:\n1. Revisa la salida.\n2. Explica los errores.\n3. No cambies los permisos.".into();
+    // Longer than what a message shows unopened, so both the folded and the open one are seen.
+    let steps = (4..=20).map(|n| format!("{n}. Comprueba el paso {n} de la lista.")).collect::<Vec<_>>().join("\n");
+    history[2].text = format!("> No ha pedido ningún permiso todavía.\n\nAntes de continuar:\n1. Revisa la salida.\n2. Explica los errores.\n3. No cambies los permisos.\n{steps}");
     let (_tx, rx) = channel();
     let mut panel = Panel::new(Arc::new(Sample), rx).seeded(&history);
     rail(|| {

@@ -119,7 +119,7 @@ pub(crate) fn test_launch_handoff(aether: Arc<Aether>, events: Receiver<AetherEv
     assert_eq!(picker.launch_model(), Some("claude-opus-5-5"));
     // A click outside the picker is not a choice nor a cancel: the request stays pending and the picker stays open.
     let stray = event::MouseEvent { kind: event::MouseEventKind::Down(event::MouseButton::Left), column: 0, row: 29, modifiers: event::KeyModifiers::NONE };
-    let view = mouse::View { area: Rect::new(0, 0, 120, 30), content: None, modal: true, help: false, chat: true, picker: &picker, preview: None, input_rows: 1 };
+    let view = mouse::View { area: Rect::new(0, 0, 120, 30), content: None, modal: true, help: false, chat: true, picker: &picker, preview: None, input_rows: 1, typing: false };
     let action = mouse::act(&view, stray);
     assert_eq!(action, Action::None);
     act_launch_picker(&action, &mut picker, &mut panel);

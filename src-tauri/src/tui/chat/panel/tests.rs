@@ -3136,7 +3136,8 @@ fn a_query_with_no_match_says_zero_and_steps_nowhere() {
 
 #[test]
 fn layered_answers_keep_the_conclusion_and_reveal_search_hits_without_losing_state() {
-    let text = "Listo.\n## Qué hizo\nregistró orquídeas\n## Qué falta\nrevisar el jardín";
+    let text = format!("{}Listo.\n## Qué hizo\nregistró orquídeas\n## Qué falta\nrevisar el jardín", "- punto\n".repeat(crate::tui::chat::details::ANSWER_ROWS));
+    let text = text.as_str();
     for width in [16, 76] {
         let (_, _, mut panel) = fixture(vec![turn("aether", text), turn("aether", text)], false);
         panel.set_view(width, 20);

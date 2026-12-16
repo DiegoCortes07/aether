@@ -480,7 +480,7 @@ impl Rendering {
         } else if self.headings.is_empty() {
             self.lines.clone()
         } else {
-            view.project(&self.lines, &self.headings)
+            view.project(&self.lines, &self.headings, self.width.saturating_sub(MARGIN))
         };
         (lines, self.user_fold)
     }
@@ -700,6 +700,11 @@ impl Log {
     #[cfg(test)]
     pub(super) fn entries(&self) -> impl Iterator<Item = &Entry> {
         self.entries.iter()
+    }
+
+    /// The user's messages, oldest first.
+    pub(super) fn sent_messages(&self) -> Vec<String> {
+        self.entries.iter().filter_map(|entry| match entry { Entry::User(sent) => Some(sent.text.clone()), _ => None }).collect()
     }
 
     /// Whether some message of the user's carries images: their markers stay in the text (`aether::images`).

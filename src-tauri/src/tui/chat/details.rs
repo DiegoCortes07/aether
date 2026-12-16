@@ -46,6 +46,10 @@ pub(super) struct Expansion {
     pub toggles: HashSet<usize>,
 }
 
+/// Rows of an answer that are always read whole. Only a section that starts past them folds behind its title, which
+/// says how much it holds: an answer that fits here has no mark at all, and no section is cut in the middle.
+pub(super) const ANSWER_ROWS: usize = 40;
+
 #[derive(Debug)]
 pub(super) struct Heading {
     pub source: usize,
@@ -76,9 +80,6 @@ pub(super) fn eligible(text: &str, rows: usize, headings: &mut Vec<Heading>) {
     if headings.is_empty() { return; }
     let source: Vec<_> = text.split('\n').collect();
     let (mut next, mut end) = (source.len(), rows);
-    // Blank rows are the room between the parts, not something to read.
-    let said = source.iter().filter(|line| !line.trim().is_empty()).count();
-    let short = headings.len() == 1 && text.chars().take(80).count() < 80 && said <= 3;
     for heading in headings.iter_mut().rev() {
         let lines = &source[heading.source..next];
         let title = lines[0].trim_start_matches([' ', '\t', '#', '*', '_', '`']).to_lowercase();
@@ -89,7 +90,7 @@ pub(super) fn eligible(text: &str, rows: usize, headings: &mut Vec<Heading>) {
         heading.source_count = sources;
         // The sources of a turn are a footnote: always a fold of their own, whatever their rows say.
         let source_footer = sources.is_some_and(|count| count > 0);
-        if (source_footer || (!short && !protected && !urgent)) && !title.is_empty() && lines[1..].iter().any(|s| !s.trim().is_empty()) {
+        if (source_footer || (heading.first >= ANSWER_ROWS && !protected && !urgent)) && !title.is_empty() && lines[1..].iter().any(|s| !s.trim().is_empty()) {
             heading.end = end;
         }
         next = heading.source;
@@ -142,8 +143,18 @@ fn trim_end(rows: &mut Vec<Line<'static>>) {
     while rows.last().is_some_and(|row| row.spans.iter().all(|span| span.content.trim().is_empty())) { rows.pop(); }
 }
 
+/// Says after a closed title, whose last row ends `out`, how many lines of `body` it keeps, when `room` allows it.
+fn say_hidden(out: &mut [Line<'static>], body: &[Line<'static>], room: usize) {
+    let count = body.iter().filter(|row| row.spans.iter().any(|span| !span.content.trim().is_empty())).count();
+    let words = if count == 1 { "  · mostrar 1 línea más".to_owned() } else { format!("  · mostrar {count} líneas más") };
+    if let Some(title) = out.last_mut().filter(|title| title.width() + super::cells(&words) <= room) {
+        title.spans.push(Span::styled(words, base().fg(super::theme::MUTED)));
+    }
+}
+
 impl View<'_> {
-    pub fn project(&mut self, rows: &[Line<'static>], headings: &[Heading]) -> Vec<Line<'static>> {
+    /// `rows` with the closed sections left out; `room`: the cells a row may take.
+    pub fn project(&mut self, rows: &[Line<'static>], headings: &[Heading], room: usize) -> Vec<Line<'static>> {
         let Some(open) = self.state.replies.get(self.reply) else { return rows.to_vec() };
         let mut out = Vec::new();
         let mut from = 0;
@@ -163,6 +174,7 @@ impl View<'_> {
             }
             let expanded = self.state.searching || (open.keep_reading ^ toggled);
             out.extend_from_slice(&rows[h.first..h.body]);
+            if !expanded { say_hidden(&mut out, &rows[h.body..h.end], room); }
             // The mark replaces the two-cell indent, never the title's text.
             out[first].spans[1] = Span::styled(if expanded { "▾ " } else { "▸ " }, base().fg(LAVENDER).add_modifier(Modifier::BOLD));
             // Relative row here. The log converts it to a bottom-relative offset.

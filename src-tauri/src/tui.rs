@@ -2283,6 +2283,7 @@ where
     B::Error: std::error::Error + Send + Sync + 'static,
 {
     let mut state = State::default();
+    if let Some(panel) = &panel { state.remember_messages(&panel.sent_messages()); }
     let mut picker = Picker::default();
     let mut last_model_poll = std::time::Instant::now();
     let mut selector = Selector::default();
@@ -2898,6 +2899,8 @@ where
                 // that starts after it is a new one (terminal-manager S14).
                 state.busy = panel.as_ref().is_some_and(Panel::uncancelled);
                 state.merge_activity = panel.as_ref().is_some_and(|panel| panel.merges.active());
+                // ...and whether the conversation is longer than its panel: after Esc the arrows scroll it (keys rule 6).
+                state.chat_scrolls = panel.as_ref().is_some_and(|panel| panel.max_scroll() > 0);
                 // ...and whether a `!` line runs, which Ctrl+C stops first (keys rule 24).
                 state.shell = panel.as_ref().is_some_and(Panel::shell_running);
                 // ...and what the keys of AETHER's open question may answer, read from the engine now, and how many
@@ -3119,7 +3122,7 @@ where
                     (Screen::Panels(p), Some(panel)) => panel.buttons(theme::block(AETHER_TITLE).inner(chat_pane(&p))),
                     _ => Vec::new(),
                 };
-                let view = mouse::View { area: Rect::new(0, 0, size.width, size.height), content: board.content(), modal: state.modal.is_some(), help: state.modal == Some(Modal::Legend), chat: chatting(&state), picker: &picker, preview: preview.as_ref(), input_rows: input_rows(&state, Rect::new(0, 0, size.width, size.height), None) };
+                let view = mouse::View { area: Rect::new(0, 0, size.width, size.height), content: board.content(), modal: state.modal.is_some(), help: state.modal == Some(Modal::Legend), chat: chatting(&state), picker: &picker, preview: preview.as_ref(), input_rows: input_rows(&state, Rect::new(0, 0, size.width, size.height), None), typing: state.focus == Focus::Input };
                 let now = crate::collector::now_ms();
                 let action = match control.or_else(|| document_click(&state, screen, event)).unwrap_or_else(|| mouse::act_choosing(&view, screen, event, &buttons)) {
                     Action::FocusInput if transcript.is_some_and(|area| area.contains(Position::new(event.column, event.row))
@@ -3141,7 +3144,11 @@ where
                         Action::FocusInput
                     }
                     // Redraw only when the radar changed.
-                    action @ (Action::Pick { .. } | Action::Move(_)) => if board.act(&action, now) { action } else { Action::None },
+                    action @ (Action::Pick { .. } | Action::Move(_)) => {
+                        // The radar was pointed at: the arrows are its own again (keys rule 6).
+                        state.reading = false;
+                        if board.act(&action, now) { action } else { Action::None }
+                    }
                     // A click or a wheel notch on the detail panel: redraw only when its windows changed.
                     Action::Window(win) => if board.window(win, detail_size_with(view.area, view.chat, view.input_rows, state.fit)) { Action::Window(win) } else { Action::None },
                     Action::ChatWheel(lines) => match panel.as_mut() {
@@ -4985,6 +4992,7 @@ fn bar_for(state: &State, window: bool, models_step: bool) -> &'static [shortcut
         None if state.filter_typing() => shortcuts::BAR_FILTRO,
         None if window => shortcuts::BAR_VENTANA,
         None if state.filter_query().is_some() => shortcuts::BAR_FILTRADO,
+        None if state.reads_chat() => shortcuts::BAR_LECTURA,
         None if interface::rail() => shortcuts::BAR_RIEL,
         None => shortcuts::BAR_RADAR,
     }

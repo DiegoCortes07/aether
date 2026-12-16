@@ -1909,6 +1909,11 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         Self::unavailable(NO_SESSION)
     }
 
+    /// The user's messages of the conversation on screen, oldest first: what Up recalls after a restart (`keys` rule 12).
+    pub(in crate::tui) fn sent_messages(&self) -> Vec<String> {
+        self.log.sent_messages()
+    }
+
     pub(in crate::tui) fn log(&self) -> &Log {
         &self.log
     }
@@ -2097,7 +2102,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     }
 
     /// Rows of the conversation above the view when it is pinned to the bottom (0: everything fits).
-    pub(super) fn max_scroll(&self) -> usize {
+    pub(in crate::tui) fn max_scroll(&self) -> usize {
         self.rendered_rows().len().saturating_sub(self.view.get().1)
     }
 
