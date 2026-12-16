@@ -24,6 +24,8 @@ Si dispone de evidencia, AETHER responde en el equipo sin consultar al modelo ni
 
 Si necesita más datos, usas voz, adjuntas archivos, estás en modo plan o pides además una explicación, otra fecha o una acción, se conserva el flujo habitual. No tomes la falta de observaciones como prueba de que no hay actividad.
 
+[Comparación de latencia con OpenCode, Codex y Anthropic API](perf/chat-status-latency.md): qué se midió y en qué casos no hubo mejora.
+
 ## Cómo elegir el flujo
 
 | Quieres… | Prueba… | Límite importante |
