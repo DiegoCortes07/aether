@@ -1,0 +1,71 @@
+# Manual de Aether
+
+Aether se usa desde una terminal. El **radar** observa sesiones, el **chat de AETHER** responde y solicita herramientas, y una **misión** encarga trabajo a un agente en un repositorio. Puedes usar las tres funciones o solo la que necesites.
+
+[Presentación](../README.md) · [Instalar](installation.md) · [Primera configuración](aether-setup.md) · [Comandos del chat](aether-tui-commands.md) · [Arquitectura](ARCHITECTURE.md)
+
+## Por dónde empezar
+
+| Quiero… | Recorrido |
+|---|---|
+| Ver qué hacen mis agentes | [Conectar las fuentes](aether-setup.md#integraciones-de-observación) → [leer el radar](aether-tui.md) → [interpretar el estado](fin-real-de-tarea.md) |
+| Consultar código sin modificarlo | [Elegir motor](aether-providers.md) → [seleccionar carpeta](aether-setup.md#autorizar-la-carpeta-adecuada) → [usar `/plan on`](aether-autonomy.md) |
+| Encargar un cambio y revisarlo | [Crear una misión](aether-dispatch.md) → [revisar cambios](aether-changes.md) → [comparar e integrar ramas](aether-worktrees.md) |
+| Investigar un problema de instalación | [Identificar el ejecutable](installation.md#equivalencias-de-comandos) → [diagnosticar el entorno](aether-setup.md) → [localizar los datos](ARCHITECTURE.md#datos-locales) |
+
+Los ejemplos que empiezan por `aether` o `aether-tui` se ejecutan en la terminal del sistema. Los que empiezan por `/` se escriben **en el chat**. Una línea que empieces tecleando `!` en el compositor ejecuta una orden local, no pregunta al modelo.
+
+## Instalar y operar la interfaz
+
+- [Instalar, actualizar o retirar Aether](installation.md): npm, ejecutables de GitHub, Windows, Linux, WSL y código fuente.
+- [Primera configuración](aether-setup.md): asistente, sesiones de CLI, raíces, permisos, eventos de Claude Code y cuotas de AGY.
+- [Navegación y atajos](aether-tui.md): foco, radar, teclado y salida. [Columnas de Riel](aether-columns.md) e [inspector Órbita](aether-orbit.md).
+- [Referencia de comandos](aether-tui-commands.md): incluye [plantillas y comandos propios](aether-tui-commands.md#plantillas-y-comandos-propios) y [presupuestos](aether-tui-commands.md#presupuestos-y-avisos).
+- [Leer, buscar y citar mensajes](chat-reading.md), [inspeccionar código](aether-code-reader.md) y [usar voz en Windows](aether-voz.md).
+
+## Observar y controlar agentes
+
+- [Cobertura por agente](adapters.md): fuentes, observador, actividad, subagentes, notificaciones y cuotas. [Cuota de AGY en Windows](agy-gui-probe-windows.md).
+- [Terminales alojadas](terminal-host.md): abrir, separar, volver a conectar o detener un proceso. Una sesión externa visible en el radar no da control de su teclado.
+- [Historial desde la línea de comandos](history-cli.md): consultar archivos locales y paginar resultados.
+- [Cuándo ha terminado una tarea](fin-real-de-tarea.md) y [cómo ocultar o quitar agentes del radar](aether-agent-visibility.md).
+
+## Configurar el chat y sus herramientas
+
+| Tema | Guías |
+|---|---|
+| Motor, modelo, esfuerzo, credenciales y gasto | [Todos los motores y el orden de `auto`](aether-providers.md) · [Asistente de proyecto](assistant.md) |
+| API con cuenta propia | [Anthropic](aether-anthropic-api.md) · [OpenAI](aether-openai-api.md) · [OpenRouter, Groq, Kimi, Z.ai y Gemini](aether-openrouter.md) |
+| Servidor en el equipo | [Motor local compatible](aether-local-engine.md) |
+| Datos que recibe el modelo | [Imágenes y lectores](aether-images.md) · [PDF, Word y hojas de cálculo](aether-documents.md) · [Investigación web](aether-web-research.md) |
+| Acciones permitidas | [Modo plan, autonomía y ediciones pequeñas](aether-autonomy.md) · [Catálogo de herramientas nativas](aether-native-tools.md) |
+| Integraciones opcionales | [Servidores MCP](aether-mcp.md) · [Control de una ventana en Windows](aether-computer-use.md) |
+
+## Historial y memoria
+
+- [Cambiar de motor sin perder el hilo](portable-conversation.md): qué texto se guarda, qué queda en RAM y cómo pedir el original.
+- [Ramas de conversación](chat-branches.md): explorar, bifurcar o clonar un chat. No son ramas de Git.
+- [Reanudación de sesiones nativas](native-catch-up.md): cuándo se reutiliza contexto de una CLI.
+- [Compactación local y manual](chat-compaction.md) frente a [síntesis opcional con IA](semantic-compact.md).
+- [Memoria verificable y Engram](verifiable-memory.md): contrastar un recuerdo, consultar por proyecto y guardar una decisión.
+
+## Misiones, cambios e integración
+
+- [Despachar y seguir misiones](aether-dispatch.md): tareas, preguntas de seguimiento, colas, secuencias de pasos y recuperación.
+- [Cómo se recomienda un agente](aether-agent-routing-decisions.md), [perfiles de Gentle Shell](aether-gentle-shell-profiles.md) y [contenido del encargo o handoff](aether-handoffs.md).
+- [Pedir a un agente que investigue en la web](aether-agent-web-search.md) o [comparar dos misiones](aether-comparison.md).
+- [Examinar diferencias y editar archivos](aether-changes.md), [observar pruebas en vivo](aether-live-test.md) y [consultar PR y CI de GitHub](aether-github-ci.md).
+- [Worktrees y ramas](aether-worktrees.md): consultar el estado, configurar verificaciones y distinguir el plan de integración de su aplicación.
+
+## Verificación y desarrollo
+
+- [Arquitectura y datos locales](ARCHITECTURE.md): procesos, flujos, privacidad y mapa de módulos.
+- [Trabajar en el repositorio](development.md): entorno, scripts, pruebas, datos de ejemplo y distribución. [Reducir tiempos de compilación](build-speed.md).
+- [Verificación focalizada](focused-verification.md) y [coordinación de recursos](global-test-coordinator.md): [panel](coordinator-panel.md) y [perfiles](coordinator-profiles.md).
+- [Comparar respuestas ya capturadas](aether-compare.md), [evaluar herramientas y rendimiento](perf/aether-native-eval.md) y [comparar preguntas de seguimiento](perf/grounded-followups.md).
+
+**Si solo quieres inspeccionar:** listar un plan no equivale a ejecutarlo. Incluso la verificación llamada `quick` puede compilar según el proyecto. Revisa los pasos configurados antes de iniciar una comprobación.
+
+### Recursos que usa el programa
+
+Los archivos JSON no son propuestas de diseño. [Eventos de Claude](claude-code-hooks.json) y [barra de estado](claude-statusline.json) son plantillas de configuración. Las baterías [nativa](perf/aether-native-battery.json), [en vivo](perf/aether-live-battery.json) y [MCP](perf/aether-mcp-spike-battery.json) contienen casos para las evaluaciones correspondientes. Consulta la guía de cada flujo antes de usarlos.
