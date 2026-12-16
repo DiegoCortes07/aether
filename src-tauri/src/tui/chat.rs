@@ -1920,7 +1920,8 @@ fn markdown_tracked(text: &str, inner: usize, paper: Paper, mut headings: Option
 /// When the engine said the card apart (`parts`, chat-prompts-y-estado S1b) each part is a block of its own instead of
 /// one paragraph: what will be done as plain words, the prompt that will be sent on a surface of its own behind a
 /// lavender bar and under who receives it, the agent's data as quoted rows under what they are, and what follows from a
-/// yes (`PartKind::Consequence`) as the last block, right over the buttons; a blank row sets each block apart.
+/// yes (`PartKind::Consequence`) as the last block, right over the buttons; a blank row sets each block apart. A card
+/// that starts an agent says its decision and its facts as a table (`brief::action`).
 ///
 /// A blank row sets the title apart from what will be done. A card that no longer waits recedes: a weaker bar and tint
 /// and its words in the neutral tone, with the button it was answered with still lit; one that expired swaps the waiting
@@ -2115,12 +2116,21 @@ fn wrap_keeping_spaces(line: &str, width: usize) -> Vec<String> {
 ///
 /// A long document (`PartKind::Document`) is quoted the same way, as its outline until the user opens it (`brief`):
 /// `open` is whether they did, or `None` in a card that never folds one.
+///
+/// Where an action says its facts apart (`brief::has_facts`: an agent is being started) they are a table, what the agent
+/// is for is its first row in place of a block of its own, and a rule sets each document, which is there to be read,
+/// apart from what is being decided.
 fn part_rows(parts: &[ConfirmPart], room: usize, on: Style, open: Option<bool>) -> Vec<Vec<Span<'static>>> {
-    let launch = launch_parts(parts);
+    let start = parts.iter().position(|part| part.kind == PartKind::Action && brief::has_facts(&part.text));
+    let purpose = start.and_then(|start| parts.iter().enumerate().skip(start).find(|(_, part)| part.kind == PartKind::Data && part.label.starts_with(brief::PURPOSE))).map(|(at, _)| at);
     let mut rows: Vec<Vec<Span<'static>>> = Vec::new();
     for (at, part) in parts.iter().enumerate() {
-        if part.kind == PartKind::Action && launch {
-            rows.extend(brief::action(&part.text, room, on));
+        if purpose == Some(at) { continue; }
+        if part.kind == PartKind::Action && brief::has_facts(&part.text) {
+            // Two agents on one card: the second one's decision stands apart from what the first is sent.
+            if rows.last().is_some_and(|row| !row.is_empty()) { rows.push(Vec::new()); }
+            let purpose = purpose.filter(|_| start == Some(at)).map(|at| parts[at].text.as_str());
+            rows.extend(brief::action(&part.text, purpose, room, on));
             continue;
         }
         if part.kind == PartKind::Action {
@@ -2145,6 +2155,10 @@ fn part_rows(parts: &[ConfirmPart], room: usize, on: Style, open: Option<bool>) 
         if rows.last().is_some_and(|row| !row.is_empty()) { rows.push(Vec::new()); }
         rows.extend(last::wrap(&part.label, room).into_iter().map(|l| vec![Span::styled(l, label.add_modifier(Modifier::BOLD))]));
         if part.kind == PartKind::Document {
+            if let Some(label) = rows.last_mut().filter(|_| start.is_some()) {
+                let rule = room.saturating_sub(label.iter().map(Span::width).sum::<usize>() + 1);
+                if rule > 0 { label.push(Span::styled(format!(" {}", "─".repeat(rule)), on.fg(theme::FAINT))); }
+            }
             rows.extend(brief::rows(part, &parts[..at], &bar, room, on, open));
             rows.push(Vec::new());
             continue;

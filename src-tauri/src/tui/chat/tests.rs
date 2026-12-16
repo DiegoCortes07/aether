@@ -2331,7 +2331,7 @@ fn launch_card(danger: &[&str]) -> AetherEvent {
         what: "TODO-EN-UN-TEXTO".into(),
         danger: danger.iter().map(|d| d.to_string()).collect(),
         parts: vec![
-            ConfirmPart::action("Crear un worktree aislado y lanzar Claude Code (lo elegiste tú)\nCarpeta: C:\\w\\chat\nRama: aether/chat-1, desde el commit 1a8fd71 de C:\\r"),
+            ConfirmPart::action("Crear un worktree aislado y lanzar Claude Code\nCarpeta: C:\\w\\chat\nRama: aether/chat-1\nBase: commit 1a8fd71 de C:\\r"),
             ConfirmPart::data("Para qué (Claude Code)", "Mejorar el \"chat\""),
             ConfirmPart::prompt("Tarea para Claude Code", "Lee primero el handoff: C:\\h.md"),
             ConfirmPart::document("Instrucciones de la misión", format!("## objective\n\nMejorar el 'chat'\n\n## context\n\n{long}\n\n\n\nÚLTIMA LÍNEA\n\n## constraints\n\n\n\n## acceptance\n\nSe lee  mejor\n\n")),
@@ -2367,6 +2367,89 @@ fn a_launch_card_folds_its_brief_into_one_row_a_section_and_opens_it_whole() {
     assert_eq!(open.matches("cómodo.").count(), 12, "{open}");
     assert!(log.toggle_user_fold(fold.index));
     assert_eq!(plain(&rows(&log, 90, 200)), folded, "and it closes again");
+}
+
+/// A mission for Gentle Shell as the engine says it: every choice against the recommended one, and where it will work.
+fn gentle_launch_card() -> AetherEvent {
+    use crate::aether::ConfirmPart;
+    AetherEvent::Confirm {
+        title: "aether_dispatch_mission".into(), what: "TODO-EN-UN-TEXTO".into(), danger: vec![], question: String::new(), expires_at: 1,
+        parts: vec![
+            ConfirmPart::action("Crear un worktree aislado y lanzar Gentle Shell\nModelo: antigravity/gemini-4-neon (recomendado: claude-bridge/claude-opus-5-5)\nEsfuerzo: high (recomendado: medium)\nPerfil: opus-sonnet-deepseek (recomendado)\nMotivo: el encargo es de backend riguroso\nRecomendación: perfil opus-sonnet-deepseek: trabajo normal\nCarpeta: C:\\w\\tests\nRama: aether/tests-2cde90\nBase: commit afa93a3 de C:\\r; los cambios sin commitear de tu árbol no entran"),
+            ConfirmPart::data("Para qué (Gentle Shell)", "Corregir los tests que fallan"),
+            ConfirmPart::prompt("Tarea para Gentle Shell", "Lee primero el handoff: C:\\h.md"),
+            ConfirmPart::document("Petición original del usuario", "arregla los tests"),
+        ],
+    }
+}
+
+#[test]
+fn a_launch_card_says_who_starts_and_its_facts_as_a_table() {
+    let mut log = Log::default();
+    log.apply(&gentle_launch_card());
+    log.set_card(Card::Keys);
+    let lines = rows(&log, 120, 200);
+    let text = plain(&lines);
+    let at = |needle: &str| text.iter().position(|row| row.contains(needle)).unwrap_or_else(|| panic!("{needle}: {text:#?}"));
+    // The cell a text starts at: the bar and the glyphs of a row are one cell each, as many as their characters.
+    let cell = |needle: &str| text[at(needle)].split(needle).next().unwrap().chars().count();
+
+    // Who starts, in its own colour.
+    let head = at("❀ Crear un worktree aislado y lanzar Gentle Shell");
+    let who = style_of(&lines, "Gentle Shell");
+    assert!(who.fg == Some(theme::identity_ink("gentle-shell")) && who.add_modifier.contains(Modifier::BOLD), "{who:?}");
+
+    // What it is for comes first and is said once; then what runs, then where.
+    let order = [head, at("Para qué "), at("Modelo "), at("Esfuerzo "), at("Perfil "), at("Motivo "), at("Recomendación "), at("Carpeta "), at("Rama "), at("Base "), at("Tarea para Gentle Shell")];
+    assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "{order:?} {text:#?}");
+    assert_eq!(text.iter().filter(|row| row.contains("Para qué")).count(), 1, "{text:#?}");
+    assert!(text[at("Carpeta ") - 1].trim_matches(|c| c == ' ' || c == '▌').is_empty(), "a blank row sets the place apart: {text:#?}");
+
+    // The values share a column and the recommendations another one.
+    let values = ["Corregir los tests", "antigravity/gemini-4-neon", "alto", "el encargo es", "C:\\w\\tests", "aether/tests-2cde90", "commit afa93a3"].map(cell);
+    assert!(values.iter().all(|x| *x == values[0]), "{values:?} {text:#?}");
+    let marks = ["recomendado: claude-bridge/claude-opus-5-5", "recomendado: medio", "✓ recomendado"].map(cell);
+    assert!(marks.iter().all(|x| *x == marks[0]), "{marks:?} {text:#?}");
+    assert!(style_of(&lines, "antigravity/gemini-4-neon").add_modifier.contains(Modifier::BOLD));
+    assert_eq!(style_of(&lines, "✓ recomendado").fg, Some(theme::EMERALD));
+
+    // A rule sets what is there to be read apart from what is being decided.
+    assert!(text[at("Petición original del usuario")].contains("Petición original del usuario ───"), "{text:#?}");
+
+    // Closed, the card recedes: none of its colours stay.
+    log.set_card(Card::Closed);
+    let closed = rows(&log, 120, 200);
+    assert_eq!(style_of(&closed, "Gentle Shell").fg, Some(theme::NEUTRAL));
+    assert_eq!(style_of(&closed, "✓ recomendado").fg, Some(theme::NEUTRAL));
+}
+
+#[test]
+fn the_facts_of_a_launch_card_keep_every_word_at_any_width() {
+    let mut log = Log::default();
+    log.apply(&gentle_launch_card());
+    for width in 12..140 {
+        let text = plain(&rows(&log, width, 999));
+        assert!(text.iter().all(|row| Line::from(row.as_str()).width() <= width), "{width}: {text:#?}");
+        // Wrapping may cut a word in two and the second column puts blanks between them: only the letters are compared.
+        let letters: String = text.iter().flat_map(|row| row.chars()).filter(|c| c.is_alphanumeric()).collect();
+        for value in ["antigravitygemini4neon", "claudebridgeclaudeopus55", "elencargoesdebackendriguroso", "aethertests2cde90", "loscambiossincommiteardetuárbolnoentran", "Corregirlostestsquefallan"] {
+            assert!(letters.contains(value), "{width} {value}: {text:#?}");
+        }
+    }
+}
+
+#[test]
+fn an_action_that_is_only_a_sentence_is_drawn_as_it_comes() {
+    // Other cards that start an agent (a resolver) say one long sentence: no mascot, no table, no rule.
+    let mut log = Log::default();
+    log.apply(&AetherEvent::Confirm { title: "x".into(), what: "y".into(), danger: vec![], question: String::new(), expires_at: 1,
+        parts: vec![
+            crate::aether::ConfirmPart::action("Agente elegido: Codex. Crear el worktree y lanzar Codex ahí"),
+            crate::aether::ConfirmPart::prompt("Tarea para Codex", "Resuelve el merge"),
+            crate::aether::ConfirmPart::document("Petición original del usuario", "resuélvelo"),
+        ] });
+    let text = plain(&rows(&log, 90, 40)).join("\n");
+    assert!(text.contains("▌ Agente elegido: Codex. Crear el worktree y lanzar Codex ahí") && !text.contains('⬡') && !text.contains("usuario ─"), "{text}");
 }
 
 #[test]
