@@ -140,16 +140,24 @@ fn between_two_phases_only_the_animated_glyphs_are_redrawn() {
     // What ratatui writes to the console for the second frame: the cells that differ from the first.
     let written = before.diff(&after);
     assert_eq!(written.len(), 3, "{:?}", written.iter().map(|(x, y, c)| (x, y, c.symbol())).collect::<Vec<_>>());
-    assert!(written.iter().all(|(x, y, cell)| cell.symbol() == "◓" && before[(*x, *y)].symbol() == "◐"), "only the glyphs turned a quarter");
+    let turned = written.iter().filter(|(x, y, cell)| cell.symbol() == "◓" && before[(*x, *y)].symbol() == "◐");
+    assert_eq!(turned.count(), 2, "only the radar spinners turn");
+    let &(x, y, star) = written.iter().find(|(_, _, cell)| cell.symbol() == "✦").expect("the live star");
+    assert_eq!(before[(x, y)].symbol(), "✦");
+    assert_eq!(before[(x, y)].fg, theme::LAVENDER);
+    assert_ne!(star.fg, before[(x, y)].fg, "the star changes colour in place");
     panel.shutdown(Duration::from_secs(2));
 }
 
 #[test]
 fn the_chat_spinner_turns_with_the_frames_of_the_clock() {
-    let (mut panel, _tx) = running_panel();
+    let (mut panel, tx) = running_panel();
+    // The spinner belongs to the current tool, one phase ahead of the radar.
+    tx.send(crate::aether::AetherEvent::ToolStart { tool: "read_file".into(), summary: "notes.md".into() }).unwrap();
+    assert!(panel.poll());
     let mut terminal = Terminal::new(TestBackend::new(200, 40)).unwrap();
     let board = Board::default();
-    for (at, glyph) in [(0, "◐"), (1, "◓"), (2, "◑"), (3, "◒"), (4, "◐")] {
+    for (at, glyph) in [(0, "◓"), (1, "◑"), (2, "◒"), (3, "◐"), (4, "◓")] {
         panel.set_frame(at);
         let buf = frame(&mut terminal, &board, Some(&panel));
         let shown: Vec<String> = cells_with(&buf, &SPINNER).iter().map(|&(x, y, _)| buf[(x, y)].symbol().to_owned()).collect();

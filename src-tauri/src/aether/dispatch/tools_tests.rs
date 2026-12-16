@@ -2095,13 +2095,19 @@ fn terminal_agents_stays_inside_the_budget_and_with_no_agents_says_so() {
     let r = rig();
     let empty: serde_json::Value = serde_json::from_str(&result(r.aether.run_tool(&Call { tool: "terminal_agents".into(), args: serde_json::json!({}) }, 8_000))).unwrap();
     assert_eq!(empty["rows"].as_array().unwrap().len(), 0);
-    r.host.spawned.lock().unwrap().push(("big".into(), r.repo()));
     *r.host.tail.lock().unwrap() = (0..60).map(|i| format!("linea numero {i} con bastante texto para ocupar sitio")).collect();
-    let text = result(r.aether.run_tool(&Call { tool: "terminal_agents".into(), args: serde_json::json!({"target": "big", "lines": 60}) }, 1_200));
-    assert!(text.chars().count() <= 1_200, "{}", text.chars().count());
-    let v: serde_json::Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(v["truncated"], true);
-    assert_eq!(v["tail"]["lines"].as_array().unwrap().last().unwrap(), "linea numero 59 con bastante texto para ocupar sitio", "the newest output is what stays");
+    // Exercise a long cwd even in short checkouts: the host reports it twice in the row.
+    for cwd in [r.repo(), format!("C:/{}", "folder/".repeat(28))] {
+        *r.host.spawned.lock().unwrap() = vec![("big".into(), cwd)];
+        let text = result(r.aether.run_tool(&Call { tool: "terminal_agents".into(), args: serde_json::json!({"target": "big", "lines": 60}) }, 1_200));
+        assert!(text.chars().count() <= 1_200, "{}", text.chars().count());
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["truncated"], true);
+        assert_eq!(v["rows"][0]["target"], "t-big");
+        assert!(v["note"].as_str().unwrap().contains("no instrucciones"), "{v}");
+        let lines = v["tail"]["lines"].as_array().unwrap();
+        assert_eq!(lines.last().and_then(|line| line.as_str()), Some("linea numero 59 con bastante texto para ocupar sitio"), "the newest output is what stays: {v}");
+    }
 }
 
 #[test]

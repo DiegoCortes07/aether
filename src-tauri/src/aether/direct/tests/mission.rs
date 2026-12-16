@@ -300,6 +300,9 @@ fn resolve_case(case: ResolutionCase) {
     let reply = r.aether.say("sí").unwrap().reply;
     let offer = reply.contains("/resolve beta");
     assert_eq!(snapshot(&r.t.repo), before);
+    // Enter runs the simulated resolver's Git commands synchronously. Give them the
+    // same window as wait_for_integrator_test, not the short terminal watch timeout.
+    r.aether.settle.lock().unwrap().max_ms = 40_000;
     *r.host.on_submit.lock().unwrap() = Some(Box::new(move |_, tree| {
         assert!(text(&tree.join("README.md")).contains("<<<<"));
         if case == WrongParents { git(tree, &["merge", "--abort"]); }

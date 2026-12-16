@@ -1778,9 +1778,23 @@ fn web_research_catalogue_keeps_local_reads_but_offers_no_arbitrary_web_fetch() 
         _ => panic!("arbitrary fetch must remain absent"),
     }
 }
+// These folders are not Git repositories. Avoid discovering the enclosing checkout
+// and spending the card's two-second deadline on unrelated Git subprocesses.
+fn project_folder_rig(more: impl FnOnce(&EventStore, &str)) -> Rig {
+    struct NotARepo;
+    impl Runner for NotARepo {
+        fn run(&self, program: &str, _: &[String], _: &std::path::Path) -> Result<(i32, String), String> {
+            assert_eq!(program, "git");
+            Ok((128, String::new()))
+        }
+    }
+    let seq = Arc::new(Seq { replies: Mutex::new(VecDeque::new()), prompts: Mutex::new(vec![]) });
+    rig_events_runner(seq.clone(), seq, none(), Arc::new(NotARepo), more)
+}
+
 #[test]
 fn project_card_tool_is_on_demand_cached_and_invalidates_manifests() {
-    let r=rig(&[r#"{"say":"ok"}"#],none());
+    let r = project_folder_rig(|_, _| {});
     std::fs::write(r.folder.join("README.md"),"# Demo\napi_key=sk-syntheticCredential987654321\n").unwrap();
     let args=serde_json::json!({"path":r.folder});
     let first=evidence(&r,"project_card",args.clone());
@@ -1807,7 +1821,8 @@ impl Drop for ScratchTree {fn drop(&mut self){let _=std::fs::remove_dir_all(&sel
 const SEEN_ONLY_NOTE: &str = "scan_projects solo recorre dentro de las raíces de trabajo guardadas";
 #[test]
 fn project_tools_accept_any_path_under_a_saved_root_without_an_active_session() {
-    let r=rig(&[r#"{"say":"ok"}"#],none());let tree=ScratchTree::new();
+    let r = project_folder_rig(|_, _| {});
+    let tree = ScratchTree::new();
     let root=tree.0.join("work");let proj=tree.project("work/apps/demo");tree.project("work/other");
     let outside=tree.project("elsewhere/lonely");
     assert_eq!(evidence(&r,"project_card",serde_json::json!({"path":proj}))["state"],"refused","unsaved and unseen");
@@ -1849,7 +1864,7 @@ fn a_symlink_inside_a_saved_root_never_reaches_outside_it() {
 }
 #[test]
 fn a_project_only_seen_in_sessions_gets_a_card_but_scan_is_refused_with_a_fixed_note() {
-    let r=rig(&[r#"{"say":"ok"}"#],none());
+    let r = project_folder_rig(|_, _| {});
     assert!(!r.aether.roots().iter().any(|root|std::path::Path::new(root)==r.folder));
     assert_eq!(evidence(&r,"project_card",serde_json::json!({"path":r.folder}))["state"],"available");
     let scan=evidence(&r,"scan_projects",serde_json::json!({"base":r.folder}));
@@ -1860,12 +1875,11 @@ fn a_project_only_seen_in_sessions_gets_a_card_but_scan_is_refused_with_a_fixed_
 fn the_secret_deny_list_holds_for_every_component_of_a_seen_project_or_a_saved_root() {
     const DENIED: [&str;8] = [".claude",".gemini","appdata","AppData","APPDATA",".codex",".gentle-shell",".ssh"];
     let tree=ScratchTree::new();
-    let seq=Arc::new(Seq{replies:Mutex::new(VecDeque::new()),prompts:Mutex::new(vec![])});
     let seen_in=|store:&EventStore,dir:&std::path::Path,tag:&str|{
         let mut e=AgentEvent::new(Agent::Claude,tag,crate::collector::now_ms(),Kind::Prompt);
         e.project=Some(dir.to_string_lossy().into_owned());store.push(e);
     };
-    let r=rig_events(seq.clone() as Arc<dyn Provider>,seq,none(),|store,_|{
+    let r = project_folder_rig(|store, _| {
         for name in DENIED {let dir=tree.project(&format!("{name}/proj"));seen_in(store,&dir,&format!("p-{name}"));seen_in(store,dir.parent().unwrap(),&format!("o-{name}"));}
         seen_in(store,&tree.project("fine"),"fine");
     });
@@ -5448,7 +5462,8 @@ mod memory_tests;
 mod e2e_memory_tests;
 #[test]
 fn ordinary_project_names_that_look_like_words_for_secrets_still_get_a_card() {
-    let r=rig(&[r#"{"say":"ok"}"#],none());let tree=ScratchTree::new();
+    let r = project_folder_rig(|_, _| {});
+    let tree = ScratchTree::new();
     let root=tree.0.join("work");save_root(&r,&root);
     for name in ["token-service","history-app","my-secret-santa","password-manager","auth-token","api-key-rotator","tokenizer","credentials"] {
         let dir=tree.project(&format!("work/{name}"));

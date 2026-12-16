@@ -45,7 +45,13 @@ fn comparison_natural_asks_for_repo_and_preserves_brief_without_launch() {
 
 #[test]
 fn comparison_natural_visual_completion_prompts_only_the_selected_merge() {
-    let r = rig_with_project_root(true);
+    let is_verdict = |text: &str| text.contains("Veredicto:") && text.contains("Elegir B");
+    let (reported, verdict) = std::sync::mpsc::channel();
+    let r = rig_with_sink(true, move |event| {
+        if let AetherEvent::Say { text, .. } = event {
+            if is_verdict(text) { let _ = reported.send(()); }
+        }
+    });
     let store = HandoffStore::new(r.t.root.join("runtime"));
     *r.aether.handoff_store.lock().unwrap() = Some(store.clone());
     // Production calls attach in observer::backend so the terminal watches can report back.
@@ -65,7 +71,11 @@ fn comparison_natural_visual_completion_prompts_only_the_selected_merge() {
         git(tree, &["commit", "-qam", id]);
     }
     r.host.alive.store(false, Ordering::SeqCst);
-    let reports = || r.says().into_iter().filter(|s| s.contains("Veredicto:") && s.contains("Elegir B")).count();
+    // Both watches read Git before the verdict. Use the fixture's watch budget for
+    // that work, then check the recorded events (the observer runs before insertion).
+    let budget = Duration::from_millis(r.aether.settle.lock().unwrap().max_ms);
+    assert!(verdict.recv_timeout(budget).is_ok(), "{:?}", r.says());
+    let reports = || r.says().into_iter().filter(|s| is_verdict(s)).count();
     assert!(wait_for(|| reports() > 0), "{:?}", r.says());
     assert_eq!(reports(), 1);
     let read = r.aether.say("Muéstrame la comparación").unwrap().reply;

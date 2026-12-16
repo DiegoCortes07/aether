@@ -663,12 +663,22 @@ fn the_panel_draws_the_universe_the_figure_and_the_conversation_at_120x60_and_80
     // The stacked 80×60 panel is the larger share of what the radar and the quota band leave (chat-libre-segundo-plano
     // S3): it has room for the full figure too.
     for (w, h, size) in [(120, 60, (30, 12)), (80, 60, (30, 12))] {
-        let (terminal, area) = drawn(w, h, &conversation());
+        let mut panel = conversation();
+        let (terminal, area) = drawn(w, h, &panel);
         let buf = terminal.backend().buffer();
         let inner = crate::tui::theme::block(crate::tui::AETHER_TITLE).inner(area);
         let rows: Vec<String> = (inner.y..inner.y + inner.height).map(|y| (inner.x..inner.x + inner.width).map(|x| buf[(x, y)].symbol()).collect()).collect();
         let all = rows.join("\n");
-        assert!(all.contains("hola AETHER") && all.contains(" ✦ Aether") && all.contains("   Hola, Diego.") && all.contains("  ¿qué hay?  "), "{w}x{h}\n{all}");
+        assert!(all.contains(" ✦ Aether") && all.contains("   Hola, Diego.") && all.contains("  ¿qué hay?  "), "{w}x{h}\n{all}");
+        if w == 80 {
+            // The stacked view has room for the reply and the last bubble, not the first one.
+            assert!(!all.contains("hola AETHER") && panel.max_scroll() > 0, "{all}");
+            panel.scroll(Scroll::Top);
+            let history = all_text(w, h, &panel);
+            assert!(history.contains("  hola AETHER  ") && history.contains("Hola, Diego."), "{history}");
+        } else {
+            assert!(all.contains("  hola AETHER  "), "{all}");
+        }
         assert!(rows[rows.len() - 3].contains("¿qué hay?") && rows[rows.len() - 2].trim().starts_with('▀'),
             "the newest message ends just above the footer\n{all}");
         let figure = universe::layout(inner).figure.expect("fits");
@@ -1236,9 +1246,11 @@ fn only_the_error_of_the_last_message_offers_to_send_it_again() {
     assert!(all.contains("✕ no pude crearlo") && !all.contains(HINT), "{all}");
 }
 
-/// Where the half blocks of the figure are inside the panel, as (column, row) offsets; nothing else draws one.
+/// The figure's half blocks, excluding the two edges painted in the user bubble colour.
 fn figure_cells(rows: &[Row]) -> Vec<(usize, usize)> {
-    rows.iter().enumerate().flat_map(|(y, row)| row.iter().enumerate().filter(|(_, c)| matches!(c.symbol(), "▀" | "▄")).map(move |(x, _)| (x, y))).collect()
+    rows.iter().enumerate().flat_map(|(y, row)| row.iter().enumerate().filter(|(_, c)| {
+        matches!(c.symbol(), "▀" | "▄") && c.fg != crate::tui::chat::USER_BG
+    }).map(move |(x, _)| (x, y))).collect()
 }
 
 #[test]
@@ -1565,7 +1577,11 @@ fn the_text_area_has_only_deliberate_sparse_accents_and_explicit_colours() {
                 if y < figure_rows && !c.symbol().chars().any(char::is_alphabetic) {
                     continue; // beside the figure only the letters of the status are text; the rest is sky
                 }
-                assert!(!matches!(c.symbol(), "✦" | "⋆"), "{w}x{h} star glyph in a text row at ({x},{y})");
+                if matches!(c.symbol(), "✦" | "⋆") {
+                    // The signature stays bold while its star fades from text colour to lavender.
+                    assert!(x == 1 && text_of(row).starts_with(" ✦ Aether") && c.modifier.contains(Modifier::BOLD),
+                        "{w}x{h} unexpected star in a text row at ({x},{y})");
+                }
                 if super::super::tests::PROSE_ACCENTS.contains(&c.fg) {
                     accented += 1;
                     assert!(c.symbol().len() == 1 && c.symbol().chars().all(|c| c.is_ascii_alphabetic()), "only single prose letters are decorated");
@@ -1633,7 +1649,11 @@ fn question_jumps_follow_wrapped_user_blocks_without_wrapping_at_the_ends() {
         ] {
             panel.scroll(key);
             let top = panel.transcript_top();
-            assert!(rows[top..(top + 4).min(rows.len())].iter().any(|row| row.to_string().contains(expected)), "{key:?}: {top}");
+            assert!(rows[top].to_string().trim_start().starts_with('▄'), "{key:?}: {top}");
+            // At 14 columns even the first word wraps inside the bubble's padding.
+            let visible: String = rows[top + 1..(top + 4).min(rows.len())].iter()
+                .map(|row| row.to_string().trim().to_owned()).collect();
+            assert!(visible.starts_with(expected), "{key:?}: {top}: {visible}");
             assert!(std::rc::Rc::ptr_eq(&rows, &panel.rendered_rows()));
         }
     }
@@ -2913,7 +2933,7 @@ fn the_tool_in_use_is_one_quiet_row_under_its_activity_that_says_what_the_turn_i
     // What the tool is about and what it acts on, never its name; apart from the message above it, where the summary of
     // the activity will be, and a blank row over the live one.
     assert!(text[live - 2].contains("   ◓ agentes · t-gs1") && text[live - 1].trim().is_empty() && text[live - 3].trim_matches(['│', ' ']).is_empty(), "{text:#?}");
-    assert!(text[live - 4].trim().starts_with('╰') && text[live - 5].contains("¿qué hace el agente?")
+    assert!(text[live - 4].trim().starts_with('▀') && text[live - 5].contains("¿qué hace el agente?")
         && !text.iter().any(|row| row.contains("terminal_agents")), "{text:#?}");
     assert!(!texts(&panel).iter().any(|t| t.contains("t-gs1")), "a live row, not an entry of the log");
     // It turns with the tick of the live row.
@@ -4241,7 +4261,13 @@ fn merge_activity_pins_the_resolver_and_surfaces_its_prompt_during_another_turn(
     tx.send(AetherEvent::IntegratorResult { text: "Usa /merge resolve-beta.".into() }).unwrap();
     panel.poll();
     let text = all_text(80, 24, &panel);
-    assert!(!text.contains("← abrir") && text.contains("/merge resolve-beta"), "{text}");
+    assert!(!text.contains("← abrir") && text.contains("Otro turno"), "{text}");
+    // Background results precede the active draft. Both signatures need more than the short viewport.
+    panel.scroll(Scroll::Top);
+    let history = all_text(80, 24, &panel);
+    assert!(history.contains("/merge resolve-beta"), "{history}");
+    let tall = all_text(120, 40, &panel);
+    assert!(tall.contains("/merge resolve-beta") && tall.contains("Otro turno"), "{tall}");
 }
 
 #[test]
