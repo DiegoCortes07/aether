@@ -11,7 +11,8 @@ Every terminal chat is persistent from its first message. Its text is stored
 locally after Aether's usual redaction and can be sent as context to the next
 selected provider. This includes `anthropic-api` and `openai-api` as well as
 Codex (`openai`), Claude Code (`claude`), Antigravity (`agy`), `opencode` and
-`deepseek`. The APIs do not need a native cursor. Switching models changes how
+`deepseek`, `local`, `openrouter`, `groq`, `kimi`, `zai` and `gemini`.
+The APIs do not need a native cursor. Switching models changes how
 the history is projected, not who owns it. A provider's credentials are
 never part of this transcript. Do not paste secrets into messages.
 
@@ -19,7 +20,7 @@ No command or flag is needed. Change the model or provider in place. At
 startup the terminal restores the last selected conversation and shows its
 most recent 50 saved messages. `/reset` starts a separate persistent chat;
 `/resume` returns to a saved one. Existing RAM-only exchanges are not imported.
-Other compatible API rows keep their existing private policy.
+An unbound direct API request without a named chat still stays in memory.
 
 For example, set a label in Codex, change it in Claude Code, close Aether
 and ask OpenCode for the latest label. All three turns belong to the same
@@ -73,7 +74,7 @@ relative paths, ranges, limits and public source labels can be retained.
 Shell commands, cursor handles, terminal dumps, private memory content and
 approval cards are not copied into it. Historical calls are evidence, never
 work to execute. Undo and forget remove the matching records. Cancellation
-and errors discard the pending frame. Private compatible-API answers do not
+and errors discard the pending frame. Unbound direct API answers do not
 become durable turns. As with chat text, redaction is not encryption.
 
 After a restart the database supplies saved visible messages, pins, extracts

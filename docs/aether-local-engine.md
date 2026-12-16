@@ -26,7 +26,7 @@ The choice applies from the next turn.
 - **Only if you choose it.** `local` is selected with `/provider local`; it never enters `auto` and is never a fallback target.
   A failing `local` turn does **not** fall back to DeepSeek or AGY even when the fallback is on: a prompt meant to stay on your
   machine is never sent to a cloud.
-- **No transcripts.** Like the direct APIs, a `local` turn adds no transcript rows and `/compact` is refused.
+- **Named chats save redacted text locally** and support `/compact`. Selecting a cloud provider later can send it context from the same chat. Use `/reset` first to start a separate chat.
 - **No spend.** It costs nothing: no `api_spend` row and no «sin precio». Call counts and token counts still go to the usage log.
 - **Model: free text.** `/model <name>` accepts any name the server knows (`qwen3:4b`, `llama3.2:3b`...), saved per engine. The
   picker never queries the server; with no model set it says how to set one. A missing model fails the turn with

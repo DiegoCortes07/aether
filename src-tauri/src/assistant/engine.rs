@@ -459,14 +459,10 @@ impl EngineSnapshot {
         self.review_first = None;
     }
 
-    /// DeepSeek already uses the ordinary named-chat path. The terminal's
-    /// Anthropic and OpenAI APIs now share it, not a provider session ID.
+    /// A named chat owns its transcript, independently of the selected engine.
+    /// Unbound direct API requests must not spill into the legacy shared log.
     pub(crate) fn saves_chat_text(&self, named: bool) -> bool {
-        match &self.direct_api {
-            None => true,
-            Some((api::Engine::Anthropic | api::Engine::OpenAi, _)) => named,
-            Some((api::Engine::Compat(_), _)) => false,
-        }
+        named || !self.is_direct_api()
     }
 
     /// This turn's snapshot carrying the images of its message.
@@ -1771,7 +1767,7 @@ mod tests {
             let fake_local = Fake::new("local", vec![Err(("network", DOWN))]);
             let a = rig(&agy, Some(&ds), "local", true);
             a.set_api(api::Engine::Local, fake_local.clone());
-            assert!(a.engine_snapshot().is_direct_api(), "local is a direct API: no transcript rows, /compact refused");
+            assert!(a.engine_snapshot().is_direct_api(), "local is a direct API");
             assert_eq!(a.engine_order(None), ["local"]);
             let (result, used) = go(&a, None);
             assert_eq!(result.unwrap_err(), AssistantError::new("network", DOWN));
@@ -1789,7 +1785,7 @@ mod tests {
                 let router = Fake::new(id, vec![Err(("network", DOWN))]);
                 let a = rig(&agy, None, id, fallback);
                 a.set_api(api::Engine::Compat(id), router.clone());
-                assert!(a.engine_snapshot().is_direct_api(), "{id}: a direct API, no transcript rows");
+                assert!(a.engine_snapshot().is_direct_api(), "{id}: a direct API");
                 let (result, used) = go(&a, None);
                 assert_eq!((used.engine, used.fell_back_from, result.is_ok()), (answered_by, fell_back_from, fallback), "{id} fallback {fallback}");
                 assert_eq!((router.runs(), agy.runs()), (1, usize::from(fallback)), "{id}");
