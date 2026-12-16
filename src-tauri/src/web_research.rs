@@ -9,6 +9,7 @@ use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub(crate) mod direct;
+pub(crate) mod exa;
 
 pub(crate) const ENDPOINT: &str = "https://api.tavily.com/search";
 const MAX_QUERY_BYTES: usize = 400;
@@ -216,14 +217,17 @@ struct Request {
     body: String,
 }
 
-fn post(request: Request) -> SearchResult<Box<dyn Read>> {
-    let agent = ureq::AgentBuilder::new()
+fn search_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
         .try_proxy_from_env(false)
         .redirects(0)
         .timeout_connect(Duration::from_secs(5))
         .timeout(Duration::from_secs(15))
-        .build();
-    let response = agent.post(request.url)
+        .build()
+}
+
+fn post(request: Request) -> SearchResult<Box<dyn Read>> {
+    let response = search_agent().post(request.url)
         .set("Authorization", &request.authorization)
         .set("Content-Type", "application/json")
         .set("Accept", "application/json")
@@ -289,30 +293,38 @@ fn search_with(
         include_raw_content: false,
     }).map_err(|_| SearchError::Response)?;
     let reader = transport(Request { url: ENDPOINT, authorization: format!("Bearer {key}"), body })?;
+    let bytes = read_bounded(reader)?;
+    let response: SearchResponse = serde_json::from_slice(&bytes).map_err(|_| SearchError::Response)?;
+    let sources = response.results.into_iter().filter_map(|entry| serde_json::from_value(entry).ok());
+    evidence_from(sources, &key, &date()?)
+}
+
+fn read_bounded(reader: impl Read) -> SearchResult<Vec<u8>> {
     let mut bytes = Vec::new();
     reader.take((MAX_RESPONSE_BYTES + 1) as u64).read_to_end(&mut bytes)
         .map_err(|_| SearchError::Response)?;
     if bytes.len() > MAX_RESPONSE_BYTES {
         return Err(SearchError::Response);
     }
-    let response: SearchResponse = serde_json::from_slice(&bytes).map_err(|_| SearchError::Response)?;
-    let today = date()?;
-    let evidence = response.results.into_iter().filter_map(|entry| {
-        let source: Source = serde_json::from_value(entry).ok()?;
-        if !citation_url(&source.url, &key) || [&source.title, &source.content].iter()
-            .any(|field| field.contains(key.as_str())) {
+    Ok(bytes)
+}
+
+fn evidence_from(sources: impl Iterator<Item = Source>, key: &str, today: &str) -> SearchResult<String> {
+    let evidence = sources.filter_map(|source| {
+        if !citation_url(&source.url, key) || [&source.title, &source.content].iter()
+            .any(|field| field.contains(key)) {
             return None;
         }
         let title = source_text(&source.title, MAX_TITLE_CHARS);
         let source_passage = source_text(&source.content, MAX_PASSAGE_CHARS);
-        if title.is_empty() || source_passage.is_empty() || title.contains(key.as_str()) || source_passage.contains(key.as_str()) {
+        if title.is_empty() || source_passage.is_empty() || title.contains(key) || source_passage.contains(key) {
             return None;
         }
         let publication_date = source.published_date.as_deref()
-            .filter(|s| !s.contains(key.as_str()))
+            .filter(|s| !s.contains(key))
             .and_then(normalize_publication_date)
-            .filter(|s| !s.contains(key.as_str()));
-        Some(Citation { title, url: source.url, source_passage, publication_date, retrieval_date: &today })
+            .filter(|s| !s.contains(key));
+        Some(Citation { title, url: source.url, source_passage, publication_date, retrieval_date: today })
     }).take(MAX_RESULTS).collect();
     serde_json::to_string(&Evidence { evidence }).map_err(|_| SearchError::Response)
 }
