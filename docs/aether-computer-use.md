@@ -29,3 +29,5 @@ Solo se inspecciona el HWND autorizado; el worker valida identidad en cada opera
 Si el título/identidad cambia, falla auditoría, la combinación de permisos no es válida o no se registra el atajo de emergencia, el acceso se bloquea. Nunca eleves AETHER para eludirlo. Interrumpe con el atajo o `/computer off`, selecciona y autoriza de nuevo si el contexto cambió. Una cancelación no revierte un comando aceptado.
 
 Fuente: [comando y permiso](../src-tauri/src/aether/computer/policy.rs), [captura/identidad de ventana](../src-tauri/src/aether/computer/window.rs), [registro de comandos](../src-tauri/src/tui/commands.rs).
+
+Diseño, límites propuestos y visión de la sesión autónoma: [Computer Use en Aether](computer-use-en-aether.md).
