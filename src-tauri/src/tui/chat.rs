@@ -1545,7 +1545,9 @@ fn inline(row: &str, style: Style, strong: Style, pairs: Marks, open: &mut Marks
         (false, true) => strong,
         (false, false) => style,
     };
-    if !pairs.code && !pairs.bold {
+    // Most rows have no delimiter, even when their paragraph has matched pairs. Use
+    // the incoming style for the entire row, including marks opened on an earlier row.
+    if (!pairs.code || !row.contains('`')) && (!pairs.bold || !row.contains("**")) {
         return if row.is_empty() { Vec::new() } else { vec![Span::styled(row.to_owned(), look(open))] };
     }
     let mut spans = Vec::new();

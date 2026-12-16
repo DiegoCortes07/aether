@@ -227,11 +227,16 @@ fn chips(line: &str) -> Cow<'_, str> {
     for piece in line.split_inclusive([' ', '\t']) {
         let start = at;
         at += piece.len();
+        // A streamed paragraph is visited on every update. Plain words and numbers can
+        // neither toggle a backtick nor name code (a hash needs both letters and digits).
+        let word = piece.trim_end();
+        if word.bytes().all(|b| b.is_ascii_alphabetic()) || word.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
         let marks = piece.matches('`').count();
         let inside = code || marks > 0;
         code ^= marks % 2 == 1;
         if inside { continue; }
-        let word = piece.trim_end();
         let bare = word.trim_start_matches(['(', '«', '“', '"', '\'', '¿', '¡', '*']);
         let lead = word.len() - bare.len();
         let closing = |c: char| ",.;:!?»”\"'…*".contains(c);
