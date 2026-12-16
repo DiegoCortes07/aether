@@ -1348,8 +1348,8 @@ fn recommend_agent_suggests_among_the_programs_the_host_can_start() {
         [(1, "claude", "claude-opus-5-5"), (2, "codex", "gpt-6.2-astra"), (3, "claude", "claude-sonnet-5-5")], "{ui}");
     assert_eq!((&top[0]["model"], &top[0]["effort"]), (&ui["model"], &ui["effort"]));
     assert_eq!((top[1]["why"].as_str(), ui["sources"].as_str()), (Some("2.º en Arena WebDev y 2.º en Arena Agent"), Some("Arena, 2026-12-15")));
-    // A review starts with Gentle Shell when a profile says which model it would use.
-    two_profiles(&r);
+    // A review starts with Gentle Shell when a saved profile suits it: its orchestrator says which model it would use.
+    r.aether.set_profile_source(Arc::new(|| vec![saved_profile("gemini-anthropic-mix", "claude-bridge/claude-opus-5-5", "medium")]));
     let review: serde_json::Value = serde_json::from_str(&result(r.aether.run_tool(&Call { tool: "recommend_agent".into(), args: serde_json::json!({"task": "revisa el diff de esta rama"}) }, 4_000))).unwrap();
     assert_eq!((review["program"].as_str(), review["kind"].as_str()), (Some("gentle-shell"), Some("review")), "{review}");
     assert!(result(r.aether.run_tool(&Call { tool: "recommend_agent".into(), args: serde_json::json!({}) }, 4_000)).starts_with("refused:"));
