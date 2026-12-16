@@ -1578,7 +1578,8 @@ fn the_text_area_has_only_deliberate_sparse_accents_and_explicit_colours() {
                     continue; // beside the figure only the letters of the status are text; the rest is sky
                 }
                 if matches!(c.symbol(), "✦" | "⋆") {
-                    assert!(x == 1 && text_of(row).starts_with(" ✦ Aether") && c.fg == crate::tui::theme::LAVENDER,
+                    // The signature stays bold while its star fades from text colour to lavender.
+                    assert!(x == 1 && text_of(row).starts_with(" ✦ Aether") && c.modifier.contains(Modifier::BOLD),
                         "{w}x{h} unexpected star in a text row at ({x},{y})");
                 }
                 if super::super::tests::PROSE_ACCENTS.contains(&c.fg) {
