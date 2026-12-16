@@ -49,7 +49,9 @@ fn execute(provider: &ClaudeProvider) -> Result<String, String> {
 
 #[test]
 fn web_research_claude_only_uses_structured_search_sources() {
-    let (provider, _dir) = scripted(&events(), "");
+    let mut stream = events();
+    stream.insert(1, json!({"type":"system","subtype":"thinking_tokens"}));
+    let (provider, _dir) = scripted(&stream, "");
     let evidence: Value = serde_json::from_str(&execute(&provider).unwrap()).unwrap();
     assert_eq!(evidence["summary"], "Marte tiene una atmósfera tenue.");
     assert_eq!(evidence["evidence"][0]["url"], "https://science.nasa.gov/mars/");
@@ -133,6 +135,11 @@ fn web_research_claude_cancel_and_oversize_stop_the_fake_process() {
 #[test]
 fn web_research_claude_rejects_unbound_or_extra_tools_and_raw_errors() {
     let mut cases = Vec::new();
+    for (index, subtype) in [(0, "thinking_tokens"), (1, "unknown")] {
+        let mut stream = events();
+        stream.insert(index, json!({"type":"system","subtype":subtype}));
+        cases.push(stream);
+    }
     for key in ["tools", "mcp_servers", "skills", "slash_commands", "plugins"] {
         let mut stream = events();
         stream[0][key] = match key {

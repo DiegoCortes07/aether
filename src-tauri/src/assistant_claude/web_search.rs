@@ -162,6 +162,7 @@ impl Stream {
                     String::new()
                 } else { text.to_owned() });
             }
+            Some("system") if self.initialized && event["subtype"] == "thinking_tokens" => {},
             Some("rate_limit_event") if self.initialized => {},
             _ => return Err(()),
         }
