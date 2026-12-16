@@ -1,133 +1,41 @@
-# AGY usage from a real Windows GUI parent
+# Cuota de AGY en Windows: opciones seguras
 
-The direct GUI launch **must not be declared window-safe from this experiment**: attempt 1
-detected a new Windows Terminal top-level window marked visible. Attribution is temporal,
-not a causal process trace (see limitations). Successful JSON output alone cannot establish
-a window-free launch. **Keep `agy_usage::ENABLED = false`.** No product code or user configuration
-was changed. This report covers handoff `320114` only.
+Aether **no sondea `agy usage` en segundo plano por defecto**. El programa puede abrir una ventana de terminal propia y el resultado de una ejecución de prueba no basta para declarar seguro cualquier lanzamiento futuro. Si solo quieres ver la cuota cuando usas AGY, conserva el comportamiento predeterminado. Si quieres integrarla, elige conscientemente una opción de las [instrucciones de configuración](aether-setup.md); no hay que tocar código ni volver a ejecutar una sonda manual como paso de instalación.
 
-## Scope and method
+## Elegir cómo obtener la lectura
 
-- Date: 2026-12-04 in America/Santiago (2026-12-05 UTC).
-- Base: `f6057ff149d370b5ce6099eeac76ec06ff50c84c`.
-- OS: Windows NT 10.0.26300.0, x64 .NET Framework launcher.
-- Native target: `%LOCALAPPDATA%\agy\bin\agy.exe`, SHA-256
-  `1F9BB9C4F41F20AF8DD1F9ABEDBC9D05C11C52C0CDCD84F8EBA17F444A2DC826`.
-  Its file/product version resource was empty; no CLI version was inferred.
-- [Probe source](../scripts/diagnostics/agy-gui-probe.cs): compiled with `/target:winexe`
-  and `/platform:x64`; the executable's PE `Subsystem` was read back as **2 (Windows GUI)**.
-  No `FreeConsole` call is used. Every attempt recorded `GetConsoleWindow() = 0` and
-  `GetConsoleProcessList() = 0` (`ERROR_INVALID_HANDLE = 6`).
-- Launch method **G**: GUI process → native `CreateProcessW` with the absolute executable
-  and arguments `usage --json`, flags `0x08000004` (`CREATE_NO_WINDOW | CREATE_SUSPENDED`),
-  assign to a fresh Job Object, then `ResumeThread`. No `cmd.exe` is used by the launcher.
-  Stdin is `NUL`; stdout/stderr go to private files in a fresh temporary working directory.
-- Observe the current desktop with `EVENT_OBJECT_SHOW`/`SetWinEventHook`, an active message
-  pump, and `EnumWindows`/`IsWindowVisible` polling (nominal 10 ms). Record new visible
-  top-level `(HWND, PID)` pairs relative to each attempt's baseline, without window titles.
-  Continue observing for one second after the job finishes; bound each run to 40 seconds.
-- Read `JOBOBJECT_BASIC_ACCOUNTING_INFORMATION.TotalProcesses`, including processes that
-  already exited. Descendants = total minus the initial AGY process. No breakaway flags
-  or job breakaway limits are enabled. These are lifetime counts, not sampled PID counts.
-- Five sequential AGY attempts, with 30 seconds between completed attempts. Another
-  worktree's verification occupied the build semaphore; this worktree's quick check queued
-  behind it. Durations are observations under ambient load, not a performance benchmark.
+| Opción | Cuándo usarla | Comportamiento y cautela |
+|---|---|---|
+| Sin integración (predeterminada) | No quieres ventanas ni sondeos adicionales. | Aether muestra `sin datos` para la cuota AGY. No es cero ni significa que la cuenta no tenga cuota. |
+| Línea de estado de AGY | Quieres que la lectura aparezca mientras AGY está abierto. | La integración opcional modifica solo `statusLine` en `~/.gemini/antigravity-cli/settings.json`. `aether agy-quota install` muestra el cambio y pregunta antes de escribir; crea un respaldo y conserva/encadena tu línea de estado propia. `uninstall` restaura el valor anterior. |
+| Actualización bajo demanda | Necesitas una lectura ocasional fuera de la línea de estado. | `aether agy-quota refresh` solicita `agy usage --json` una vez cuando no hay una lectura reciente. Esta ruta requiere habilitación explícita mediante `AETHER_AGY_USAGE_ON_DEMAND=1`; no activa un sondeo permanente. El comando puede iniciar una terminal de AGY, así que úsalo solo cuando aceptes ese posible efecto visible. |
 
-## Calibration and observations
+El sondeo periódico interno permanece apagado (`agy_usage::ENABLED = false`): la integración bajo demanda y la línea de estado son alternativas explícitas, no una excepción que active la vigilancia automática. En la [matriz](adapters.md), la cuota aparece como `sin datos` mientras no exista una lectura; cuando el camino `usage_cmd` está habilitado y aporta datos, no se deben confundir las cifras con una lectura de `agy` garantizada en todo momento.
 
-Before AGY, a positive control launched this GUI executable as a child. That child showed
-a small form for 500 ms, started one short-lived descendant, and exited with **23**.
-The observer detected **one** new visible form via `EVENT_OBJECT_SHOW`; the Job counted
-**two** processes, then zero active. The control assertion and launcher both exited **0**.
-This validates the observation path and lifetime descendant count, not universal coverage.
+## Qué se comprobó y qué no
 
-| Attempt | Start UTC | AGY exit | New visible-flag windows | Total/descendants | Process ms | Max poll gap ms | Method | Limitations |
-|---|---|---:|---:|---:|---:|---:|---|---|
-| 1 | 02:07:26 | 0 | 2 (Terminal + internal pseudoconsole) | 10/9 | 4638 | 37 | G | 1-5 below |
-| 2 | 02:08:02 | 0 | 0 | 7/6 | 3738 | 34 | G | 1-5 below |
-| 3 | 02:08:37 | 0 | 0 | 7/6 | 4054 | 39 | G | 1-5 below |
-| 4 | 02:09:13 | 0 | 0 | 7/6 | 3930 | 27 | G | 1-5 below |
-| 5 | 02:09:49 | 0 | 0 | 7/6 | 3603 | 29 | G | 1-5 below |
+Una comprobación manual realizada en una instalación de Windows mostró que el comando autenticado de uso podía terminar con JSON correcto, y que una de cinco ejecuciones de una forma de lanzamiento GUI observó una ventana nueva de Windows Terminal. Las otras ejecuciones fueron silenciosas; esa diferencia **no prueba ausencia universal** de ventanas ni determina causalidad del proceso. Fue una prueba acotada y no el camino de producción completo de Aether: usó el ejecutable nativo con `usage --json`, salida a archivos temporales y un lanzador diagnóstico, mientras el código de producción deshabilitado usa otra forma de invocación.
 
-Every launcher exit was **0**, every AGY stdout parsed as JSON with `status: SUCCESS`,
-every stderr was empty, every timeout was false, and every final job active count was **0**.
-Sample counts were 360, 304, 322, 319, 294 respectively. The raw stdout sizes were
-2099, 2099, 2099, 2099, 2098 bytes; those payloads are not reproduced here.
+Consecuencia operativa: no concluyas «es invisible» porque una lectura funcionó o porque varias ejecuciones no mostraron ventana. No automatices `agy usage` repetidamente para averiguar si podría abrir una ventana. La decisión segura por defecto es mantener el sondeo apagado y usar la línea de estado o la actualización manual solo cuando aceptes su efecto.
 
-All five GUI parents had no console. Raw quota values, account information, window titles,
-and absolute local paths are deliberately excluded from the committed evidence.
+No se reproducen valores de cuota, información de cuenta, títulos de ventana ni rutas locales. La observación de un indicador visible y las limitaciones de una ejecución puntual no constituyen una prueba de compatibilidad para otras versiones de Windows, AGY, cuentas o configuraciones.
 
-## Interpretation and limitations
+## Uso y restauración
 
-1. In attempt 1, the window classes were `CASCADIA_HOSTING_WINDOW_CLASS` (process
-   `WindowsTerminal`, PID 23188, detected at +1134 ms) and `PseudoConsoleWindow`
-   (process `agy`, PID 27716, +1232 ms). **Do not count the pseudoconsole as a second
-   human-visible terminal**: it is an internal console window, although `IsWindowVisible`
-   reported true. The new Windows Terminal window is the relevant warning signal.
-2. Visibility means the Win32 visible flag plus a SHOW event, not a screenshot or proof
-   of pixels on screen. Occlusion, DWM cloaking, secure/other desktops and existing terminal
-   tabs are not measured. Sub-sample flashes can be missed if their event arrives after
-   destruction. The measured maximum polling gaps are reported, not claimed to be 10 ms.
-3. Window capture is desktop-wide. Events are temporally associated, not formally traced
-   to AGY's job; Windows Terminal can be activated through an external broker. No claims
-   about every descendant's executable or command line are made. Lifetime job counts do
-   not count processes started by an already-running external broker. Another worktree's
-   verifier was active, so unrelated window activity cannot be excluded. This observation
-   is a warning, **not conclusive causal proof that AGY created that Terminal window**.
-4. This tests the requested **candidate launch shape**, not Aether's complete production
-   runner. The disabled Windows `agy_usage::command()` still builds `cmd.exe /d /s /c
-   "agy usage"`, without `--json`. The diagnostic instead launches the native EXE directly,
-   uses file-backed output rather than pipes, and inherits the normal desktop/environment.
-5. A short serial sample on one installed binary/session cannot establish a universal
-   absence of windows. It does establish that this setup must not be declared safe just
-   because later runs are quiet. No hook, quota poll, credential or global setting was changed.
+1. Comprueba en Aether que el estado actual es `sin datos` o revisa la antigüedad de la lectura; no interpretes una ausencia como límite disponible.
+2. Si quieres la línea de estado, usa el instalador/desinstalador de `aether agy-quota` desde una consola normal y lee cada confirmación. Antes de aceptar, revisa qué archivo de configuración modificará.
+3. Para una lectura puntual, define `AETHER_AGY_USAGE_ON_DEMAND=1` solo en el entorno donde ejecutarás `aether agy-quota refresh`; revisa la ventana y el resultado. Quita la variable cuando ya no la necesites.
+4. Si quieres retirar la línea de estado, ejecuta `aether agy-quota uninstall`. El comando conserva/restaura el valor previo en vez de dejar una configuración inventada; no borres manualmente el respaldo.
+5. Si AGY no está instalado, no está autenticado o devuelve un error, deja la lectura como no disponible. No vuelvas a instalar/configurar credenciales para reparar un panel de solo lectura.
 
-## Reproduce deliberately (not an automatic test)
+La actualización bajo demanda reutiliza una lectura reciente si tiene menos de cinco minutos; un resultado antiguo no equivale a una lectura en tiempo real. La propia ayuda `aether agy-quota --help` y el mensaje de confirmación de la versión instalada prevalecen si el comando cambia.
 
-The target must already be installed and signed in. This invokes its own authenticated
-quota command, not a model request. The self-test intentionally shows a form for 500 ms.
-Use a **new** output directory for every run; existing evidence directories are refused.
+## Si algo no funciona
 
-```powershell
-$scratch = Join-Path $env:TEMP ('aether-agy-gui-' + [guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Path $scratch | Out-Null
-$exe = Join-Path $scratch 'agy-gui-probe.exe'
-& "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:winexe /platform:x64 /reference:System.Windows.Forms.dll /reference:System.Web.Extensions.dll ("/out:$exe") (Join-Path $PWD 'scripts\diagnostics\agy-gui-probe.cs')
-if ($LASTEXITCODE -ne 0) { throw 'Compilation failed' }
-$out = Join-Path $scratch 'control'
-$p = Start-Process $exe -ArgumentList @('--self-test', "`"$out`"") -WindowStyle Hidden -Wait -PassThru
-if ($p.ExitCode -ne 0) { throw 'Positive control failed; do not interpret AGY results' }
-$agy = (Get-Command agy.exe).Source
-$out = Join-Path $scratch 'attempt-1'
-$p = Start-Process $exe -ArgumentList @("`"$agy`"", "`"$out`"") -WindowStyle Hidden -Wait -PassThru
-Get-Content (Join-Path $out 'result.json')
-```
+- **No aparece cuota:** revisa si instalaste y activaste la línea de estado, o si permitiste la variable de entorno para la actualización bajo demanda. Consulta fuente y antigüedad; nunca reemplaces `sin datos` por 0 %.
+- **Aparece una ventana:** puede ser efecto del CLI de AGY; cierra o conserva la ventana según lo que muestre, y desactiva futuras actualizaciones bajo demanda. No asumas que la TUI la lanzó o que una lectura posterior será invisible.
+- **El instalador pregunta por configuración existente:** no aceptes una sustitución que no entiendas. El proceso debe respaldar y restaurar la configuración original al desinstalar.
+- **El JSON es erróneo o está vacío:** verifica que el CLI está instalado y autenticado; no compartas stdout/stderr sin revisar posibles datos identificativos.
+- **Quieres eliminar toda configuración de AGY:** Aether solo administra la integración de cuota. Usa el desinstalador de Aether para su línea de estado, y los mecanismos propios de AGY para otras preferencias.
 
-Inspect both the launcher exit and `result.json`: a zero launcher exit only means the
-observation finished. The AGY exit, timeout, JSON status, window list and job counts are
-separate fields. Errors go to `error.txt`. Private stdout/stderr must not be committed.
-Remove only your own scratch directory after inspecting it and retaining sanitized evidence.
-
-## Verification and rollback
-
-- C# x64 GUI compile: passed; PE subsystem readback: `2`.
-- Positive-control assertions: passed (exit 23, one window, two lifetime processes).
-- Five result-file assertions: passed (no parent console, exit 0, JSON SUCCESS, no timeout,
-  zero remaining job members). The window observation is deliberately not a safety PASS.
-- `node scripts/verify.mjs quick`: exit 0. Both Rust crates type-checked; script tests
-  124 passed, 0 failed, 3 skipped. This is exactly `.aether/project.json`'s quick command.
-- FULL_VERIFICATION_PENDING
-- `git diff --check` and unchanged `src-tauri` check: passed.
-
-This is a standalone manual diagnostic and passive report, not a product behavior change;
-the positive control replaces a conventional behavior RED/GREEN test. Rollback removes
-only these two added files. RDD is `off (clone_local)` and was not changed.
-
-## API references
-
-- [Process creation flags](https://learn.microsoft.com/en-us/windows/win32/procthread/process-creation-flags):
-  `CREATE_NO_WINDOW` controls the initial console process, not every future descendant.
-- [Job accounting](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-jobobject_basic_accounting_information):
-  `TotalProcesses` includes terminated job members.
-- [WinEvent hooks](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwineventhook):
-  out-of-context delivery needs a message loop and is scoped to the current desktop.
+Referencias: `src-tauri/src/agy_usage.rs` (sondeo periódico deshabilitado y reintentos), `src-tauri/src/setup/agy.rs` y `src-tauri/src/tui/commands/setup_console.rs` (instalar/desinstalar/actualizar y respaldo), [capacidad de cuotas](adapters.md) y [configuración](aether-setup.md). Esta guía omite datos de máquina, procesos, cuentas y resultados crudos.
