@@ -406,7 +406,8 @@ impl AcpSession {
         mut text_buf: Option<&mut String>,
         on_text: Option<&dyn Fn(&str)>,
         cancel: &AtomicBool,
-        deadline: Instant,
+        idle: &crate::aether::turn_progress::IdleClock,
+        hard_deadline: Option<Instant>,
         max_calls: usize,
         seen_calls: &mut HashSet<String>,
     ) -> Result<Value, AssistantError> {
@@ -415,11 +416,12 @@ impl AcpSession {
                 self.cancel(session_id);
                 return Err(AssistantError::new("cancelled", "Cancelado"));
             }
-            if Instant::now() >= deadline {
+            let left = idle.remaining().min(hard_deadline.map_or(Duration::MAX, |deadline| deadline.saturating_duration_since(Instant::now())));
+            if left.is_zero() {
                 self.cancel(session_id);
                 return Err(AssistantError::new("timeout", "AGY agotó el tiempo máximo del turno"));
             }
-            let line = match self.child.recv_line(Duration::from_millis(25)) {
+            let line = match self.child.recv_line(left.min(Duration::from_millis(25))) {
                 Ok(line) => line,
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => {
@@ -461,6 +463,7 @@ impl AcpSession {
                                 return Err(AssistantError::new("protocol", "AGY no ofreció opción de permiso allow en session/request_permission"));
                             };
                             self.send_raw(&json!({"jsonrpc": "2.0", "id": req_id, "result": {"outcome": {"outcome": "selected", "optionId": opt}}}))?;
+                            idle.pulse();
                             continue;
                         }
                         Err(err) => {
@@ -496,10 +499,17 @@ impl AcpSession {
                             self.cancel(session_id);
                             return Err(err);
                         }
+                        if session_id.is_some() && v["params"]["sessionId"].as_str() == session_id { idle.pulse(); }
+                    }
+                    Some("agent_thought_chunk") if session_id.is_some() && v["params"]["sessionId"].as_str() == session_id => {
+                        if update["content"]["type"] == "text" && update["content"]["text"].as_str().is_some_and(|s| !s.is_empty()) {
+                            idle.pulse();
+                        }
                     }
                     Some("agent_message_chunk") if session_id.is_some() && v["params"]["sessionId"].as_str() == session_id => {
                         if update["content"]["type"].as_str() == Some("text") {
                             if let Some(text) = update["content"]["text"].as_str() {
+                                if !text.is_empty() { idle.pulse(); }
                                 if let Some(buf) = text_buf.as_deref_mut() { buf.push_str(text); }
                                 if let Some(cb) = on_text { cb(text); }
                             }
@@ -511,6 +521,7 @@ impl AcpSession {
             }
 
             if v["id"].as_u64() == Some(target_id) {
+                idle.pulse();
                 return Ok(v);
             }
         }
@@ -534,7 +545,6 @@ impl AgyNativeRunner {
         }
         ensure_native_agent_file(&self.workspace)?;
         let staged = StagedGeminiDir::create(&req.mcp_config, self.resolved_gemini_source().as_deref())?;
-        let deadline = Instant::now() + req.idle.limit();
         let max_calls = (req.max_turns as usize).saturating_mul(CALLS_PER_TURN).max(1);
         let mut seen_calls = HashSet::new();
 
@@ -542,7 +552,7 @@ impl AgyNativeRunner {
         let outcome = {
             let mut session = AcpSession::spawn(&self.program, &self.prefix, &self.workspace, staged.path())?;
             let init_id = session.send("initialize", json!({"protocolVersion": 1, "clientCapabilities": {}}))?;
-            let init_resp = session.wait_response(init_id, None, None, None, cancel, deadline, max_calls, &mut seen_calls)?;
+            let init_resp = session.wait_response(init_id, None, None, None, cancel, &req.idle, None, max_calls, &mut seen_calls)?;
             if let Some(err) = init_resp.get("error") {
                 return Err(provider_error(err["message"].as_str().unwrap_or("")));
             }
@@ -563,7 +573,7 @@ impl AgyNativeRunner {
                     "mcpServers": []
                 }))?;
                 session.loading_history = true;
-                let response = session.wait_response(load_request, Some(saved_id), None, None, cancel, deadline, max_calls, &mut seen_calls)?;
+                let response = session.wait_response(load_request, Some(saved_id), None, None, cancel, &req.idle, None, max_calls, &mut seen_calls)?;
                 session.loading_history = false;
                 if response.get("error").is_none() && response["result"].is_object() {
                     if let Some(state) = resumable { state.observe(saved_id); }
@@ -580,7 +590,7 @@ impl AgyNativeRunner {
                 sid
             } else {
                 let new_id = session.send("session/new", json!({"cwd": self.workspace.to_string_lossy(), "mcpServers": []}))?;
-                let new_resp = session.wait_response(new_id, None, None, None, cancel, deadline, max_calls, &mut seen_calls)?;
+                let new_resp = session.wait_response(new_id, None, None, None, cancel, &req.idle, None, max_calls, &mut seen_calls)?;
                 if let Some(err) = new_resp.get("error") {
                     return Err(provider_error(err["message"].as_str().unwrap_or("")));
                 }
@@ -593,7 +603,7 @@ impl AgyNativeRunner {
 
             let model = req.model.filter(|m| valid_model(m)).unwrap_or(&self.model);
             let set_id = session.send("session/set_model", json!({"sessionId": sid, "modelId": model}))?;
-            let set_resp = session.wait_response(set_id, Some(&sid), None, None, cancel, deadline, max_calls, &mut seen_calls)?;
+            let set_resp = session.wait_response(set_id, Some(&sid), None, None, cancel, &req.idle, None, max_calls, &mut seen_calls)?;
             if let Some(err) = set_resp.get("error") {
                 return Err(unknown_model(err, model).unwrap_or_else(|| provider_error(err["message"].as_str().unwrap_or(""))));
             }
@@ -610,14 +620,14 @@ impl AgyNativeRunner {
                 "prompt": blocks,
             }))?;
             let mut text = String::new();
-            let prompt_resp = session.wait_response(prompt_id, Some(&sid), Some(&mut text), Some(on_text), cancel, deadline, max_calls, &mut seen_calls)?;
+            let prompt_resp = session.wait_response(prompt_id, Some(&sid), Some(&mut text), Some(on_text), cancel, &req.idle, None, max_calls, &mut seen_calls)?;
 
             // The ordinary one-shot native tool keeps its historical close behavior. A chat session
             // must remain loadable by the next fresh ACP bridge, so do not close it here.
             if resumable.is_none() {
                 if let Ok(close_id) = session.send("session/close", json!({"sessionId": sid})) {
                     let close_deadline = Instant::now() + Duration::from_millis(250);
-                    let _ = session.wait_response(close_id, None, None, None, cancel, close_deadline, max_calls, &mut seen_calls);
+                    let _ = session.wait_response(close_id, None, None, None, cancel, &req.idle, Some(close_deadline), max_calls, &mut seen_calls);
                 }
             }
 

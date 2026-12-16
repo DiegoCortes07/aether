@@ -27,9 +27,10 @@ fn tool_use() -> (&'static str, &'static str) { ("tool_use", crate::assistant_co
 #[test]
 fn the_allowed_events_and_items_are_ignored_and_text_that_is_not_json_is_skipped() {
     let mut s = stream();
+    let private = item("completed", json!({"id": "i0", "type": "reasoning", "text": "pienso"}));
+    assert!(matches!(s.feed(&private), Event::Progress), "private activity must not emit text");
     for ignored in [
         event("thread.started"), event("turn.started"), event("error"),
-        item("completed", json!({"id": "i0", "type": "reasoning", "text": "pienso"})),
         item("started", json!({"id": "i1", "type": "reasoning"})),
         item("completed", json!({"id": "i2", "type": "error", "message": "Combined user instructions use 105856 bytes"})),
         b"not json at all".to_vec(), b"   ".to_vec(), b"".to_vec(),
@@ -85,7 +86,7 @@ fn any_item_that_is_not_a_message_reasoning_error_or_an_aether_call_is_a_violati
 #[test]
 fn an_mcp_call_is_allowed_only_for_the_aether_server_and_only_with_an_id() {
     let mut s = stream();
-    assert!(matches!(s.feed(&call("started", "c1", "aether")), Event::Ignore));
+    assert!(matches!(s.feed(&call("started", "c1", "aether")), Event::Progress));
     assert!(matches!(s.feed(&call("completed", "c1", "aether")), Event::Ignore));
     for server in ["other", "Aether", "aether ", "aether2", "", "codex_apps"] {
         for phase in ["started", "completed"] {
@@ -101,7 +102,7 @@ fn an_mcp_call_is_allowed_only_for_the_aether_server_and_only_with_an_id() {
     assert_eq!(fail(stream().feed(&no_id)).code, "tool_use");
     // A call the server failed (status failed, with an error) is still an aether call: the model reads it and goes on.
     let failed = item("completed", json!({"id": "c9", "type": "mcp_tool_call", "server": "aether", "tool": "echo", "status": "failed", "error": {"message": "x"}}));
-    assert!(matches!(stream().feed(&failed), Event::Ignore));
+    assert!(matches!(stream().feed(&failed), Event::Progress));
 }
 
 #[test]
@@ -113,19 +114,20 @@ fn the_stream_has_no_turn_marker_so_the_budget_is_calls_per_turn_and_the_one_pas
     for n in 0..6 {
         let id = format!("c{n}");
         // Started and completed of the same call are one call.
-        for phase in ["started", "completed"] { assert!(matches!(s.feed(&call(phase, &id, "aether")), Event::Ignore), "call {n} {phase}"); }
+        assert!(matches!(s.feed(&call("started", &id, "aether")), Event::Progress), "call {n}");
+        assert!(matches!(s.feed(&call("completed", &id, "aether")), Event::Ignore), "duplicate {n}");
     }
     let e = fail(s.feed(&call("started", "c6", "aether")));
     assert_eq!(e.code, "max_turns");
     assert!(!e.message.is_empty());
     // N x CALLS_PER_TURN is allowed, one more is not, for a limit of 1 and of 0.
     let mut one = Stream::new(1, "m");
-    for id in ["a", "b", "c"] { assert!(matches!(one.feed(&call("started", id, "aether")), Event::Ignore)); }
+    for id in ["a", "b", "c"] { assert!(matches!(one.feed(&call("started", id, "aether")), Event::Progress)); }
     assert_eq!(fail(one.feed(&call("started", "d", "aether"))).code, "max_turns");
     assert_eq!(fail(Stream::new(0, "m").feed(&call("started", "a", "aether"))).code, "max_turns");
     // A huge limit cannot overflow the budget.
     let mut big = Stream::new(u32::MAX, "m");
-    assert!(matches!(big.feed(&call("started", "a", "aether")), Event::Ignore));
+    assert!(matches!(big.feed(&call("started", "a", "aether")), Event::Progress));
     // Fail closed is unchanged: a foreign call is a violation before it is a count, at the budget or below it.
     let mut full = Stream::new(1, "m");
     for id in ["a", "b", "c"] { let _ = full.feed(&call("started", id, "aether")); }
@@ -725,10 +727,10 @@ fn preserves_substantive_answer_before_offer_options_when_final_message_is_a_poi
     let mut s = Stream::new(5, "requested-model");
     let full = "El documento docs/aether-live-visual-proposals.md propone tres fases: Fase 1 color real, Fase 2 Sixel/halfblocks, Fase 3 streaming CDP.";
     assert!(matches!(s.feed(&message("m0", "Leyendo el documento...")), Event::Text(_)));
-    assert!(matches!(s.feed(&call("completed", "c0", "aether")), Event::Ignore));
+    assert!(matches!(s.feed(&call("completed", "c0", "aether")), Event::Progress));
     assert!(matches!(s.feed(&message("m1", full)), Event::Text(_)));
     let offer = item("completed", json!({"id": "c1", "type": "mcp_tool_call", "server": "aether", "tool": "offer_options", "arguments": {}, "result": null, "error": null, "status": "completed"}));
-    assert!(matches!(s.feed(&offer), Event::Ignore));
+    assert!(matches!(s.feed(&offer), Event::Progress));
     assert!(matches!(s.feed(&message("m2", "El documento de pruebas visuales ya te lo expliqué arriba. Quedan pendientes tres opciones.")), Event::Text(_)));
     let Event::Done(answer) = s.feed(&completed(json!({}))) else { panic!("expected Done") };
     assert!(answer.text.contains("Fase 1 color real"), "lost full answer: {}", answer.text);

@@ -24,7 +24,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 #[cfg(test)]
 use std::{path::Path, sync::Mutex};
 
@@ -55,6 +55,7 @@ pub(crate) enum Event {
     Ignore,
     /// A canonical UUID reported by the CLI's `thread.started` control frame.
     Thread(String),
+    Progress,
     /// A piece of the model's text, as it is written.
     Text(String),
     /// The run's final answer.
@@ -130,6 +131,7 @@ impl Stream {
 
     fn item(&mut self, completed: bool, item: &Value) -> Event {
         match item["type"].as_str() {
+            Some("reasoning") if item["text"].as_str().is_some_and(|s| !s.is_empty()) => Event::Progress,
             Some("reasoning") => Event::Ignore,
             Some("error") => { self.errored = true; Event::Ignore }
             Some("agent_message") => self.message(completed, item),
@@ -156,7 +158,7 @@ impl Stream {
     /// A call is allowed only to the `aether` server, and counts against the budget of `max_turns` x `CALLS_PER_TURN`.
     fn call(&mut self, item: &Value) -> Event {
         let (Some(SERVER_NAME), Some(id)) = (item["server"].as_str(), item["id"].as_str()) else { return Event::Fail(tool_use()) };
-        self.calls.insert(id.to_owned());
+        let fresh = self.calls.insert(id.to_owned());
         if self.calls.len() as u64 > u64::from(self.max_turns) * CALLS_PER_TURN {
             return Event::Fail(AssistantError::new("max_turns", "Codex llegó al límite de pasos de la consulta"));
         }
@@ -171,7 +173,7 @@ impl Stream {
             self.non_presentation_after_msg = true;
             self.preserved_text.clear();
         }
-        Event::Ignore
+        if fresh { Event::Progress } else { Event::Ignore }
     }
 
     fn completed(&self, usage: &Value) -> Event {
@@ -283,21 +285,21 @@ impl CodexNativeRunner {
         Ok(cmd)
     }
 
-    /// Reads the CLI's stdout until the answer, a failure, the cancel flag or the deadline.
+    /// Reads the CLI's stdout until the answer, a failure, cancellation, or an idle timeout.
     fn drive(child: &PersistentChild, stream: &mut Stream, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync), session: Option<&NativeSession>, clock: &mut Clock) -> Result<NativeAnswer, AssistantError> {
-        let deadline = Instant::now() + req.idle.limit();
         loop {
             if cancel.load(Ordering::SeqCst) { return Err(AssistantError::new("cancelled", "cancelado")); }
-            let now = Instant::now();
-            if now >= deadline { return Err(AssistantError::new("timeout", "Codex no terminó a tiempo")); }
-            match child.recv_line((deadline - now).min(POLL)) {
+            let left = req.idle.remaining();
+            if left.is_zero() { return Err(AssistantError::new("timeout", "Codex no terminó a tiempo")); }
+            match child.recv_line(left.min(POLL)) {
                 Ok(line) => match stream.feed(&line) {
                     Event::Ignore => {}
                     Event::Thread(id) => if let Some(session) = session {
                         session.observe(&id);
                         if session.resume.as_deref() == Some(id.as_str()) { clock.acknowledged(); }
                     },
-                    Event::Text(text) => { clock.text(&text); on_text(&text); }
+                    Event::Progress => { req.idle.pulse(); }
+                    Event::Text(text) => { req.idle.pulse(); clock.text(&text); on_text(&text); }
                     Event::Done(answer) => return Ok(answer),
                     Event::Fail(error) => return Err(error),
                 },

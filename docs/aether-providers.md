@@ -252,7 +252,7 @@ claude -p --input-format stream-json --output-format stream-json --verbose --inc
   --mcp-config <json file> --model <model> [--effort <effort>] --system-prompt-file <rules file>
 ```
 
-The prompt goes through stdin as one stream-json message; the CLI starts `aether-tui --mcp-bridge --pipe <label> --token <token>` itself. Isolation, checked with real runs on `claude` 2.1.337: `--restricted` keeps `CLAUDE.md` (parent, cwd, `~/.claude`), project and user hooks, skills and user plugins out (init: 4 built-in plugins, 0 skills, 0 slash commands); the run without it loaded all of them. There is **no `--safe-mode`** (it disables MCP servers) and **no `--max-turns`** (the flag does not exist in 2.1.337): the runner counts the model's assistant messages and stops the CLI past `NATIVE_MAX_TURNS`, plus a wall clock of 180 s. Managed policy settings cannot be isolated.
+The prompt goes through stdin as one stream-json message; the CLI starts `aether-tui --mcp-bridge --pipe <label> --token <token>` itself. Isolation, checked with real runs on `claude` 2.1.337: `--restricted` keeps `CLAUDE.md` (parent, cwd, `~/.claude`), project and user hooks, skills and user plugins out (init: 4 built-in plugins, 0 skills, 0 slash commands); the run without it loaded all of them. There is **no `--safe-mode`** (it disables MCP servers) and **no `--max-turns`** (the flag does not exist in 2.1.337): the runner counts the model's assistant messages and stops the CLI past `NATIVE_MAX_TURNS`, with a 90 s inactivity timeout. Managed policy settings cannot be isolated.
 
 Fail-closed stream rules: the run fails with `tool_use` unless the init event reports the `aether` server `connected`, every listed tool starts with `mcp__aether__`, and no skill, slash command or non-built-in plugin is listed; an assistant message with a tool name outside `mcp__aether__*`, a `tool_result` or a `server_tool_use` block ends the run. Built-in tools are refused by the CLI itself, so `permission_denials` stays empty and the stream check is what fails the run. Lines over 1 MiB are a protocol error.
 
@@ -263,7 +263,7 @@ codex exec --sandbox read-only --ephemeral --ignore-user-config --ignore-rules -
   --disable <each of DISABLED_FEATURES> -c web_search=disabled
   -c mcp_servers.aether.command='<aether-tui>'
   -c "mcp_servers.aether.args=['--mcp-bridge','--pipe','<label>','--token','<token>']"
-  -c mcp_servers.aether.startup_timeout_sec=30 -c mcp_servers.aether.tool_timeout_sec=<wall clock s>
+  -c mcp_servers.aether.startup_timeout_sec=30 -c mcp_servers.aether.tool_timeout_sec=<idle timeout s>
   -c mcp_servers.aether.default_tools_approval_mode=approve
   [-c model_reasoning_effort=<effort>] [-m <model>] -
 ```
@@ -284,7 +284,7 @@ agy acp --agent radar-native --include-default-customizations=false --gemini-dir
 
 Each native turn creates an isolated `--gemini-dir` containing `config/mcp_config.json` with ONLY the `aether` stdio bridge relay (`aether-tui --mcp-bridge --pipe <label> --token <token>`) plus read-only links/copies of `~/.gemini` auth files (never modifying `~/.gemini` or `~/.agents`), and deletes the temp dir when the turn finishes. The restricted agent `.agents/agents/radar-native.md` (`tools: []`, `excludeDefaultComponents: true`, `inheritMcp: true`, leaving `radar-summarizer.md` untouched) removes every built-in AGY tool (`read_file`, `write_file`, `edit_file`, `run_command`, `search_web`, subagents) and every user MCP server.
 
-Fail-closed ACP rules: `session/request_permission` and `session/update` (`tool_call`/`tool_call_update`) allow ONLY `call_mcp_tool` targeting `ServerName == "aether"` (or `mcp_aether_<tool>`) with a valid lowercase ASCII snake_case tool name and a JSON object `Arguments`. Any built-in tool, other server, malformed name/args, or unknown server-to-client RPC cancels the session and fails closed with `tool_use`. Call budget is `NATIVE_MAX_TURNS * 3` (60), wall clock is 180 s, and `usage` (`outputTokens`, `cachedReadTokens`, `cachedWriteTokens`) is metered once on the AGY provider via `Metered::meter_native_turn`. See [perf/agy-native-spike.md](perf/agy-native-spike.md).
+Fail-closed ACP rules: `session/request_permission` and `session/update` (`tool_call`/`tool_call_update`) allow ONLY `call_mcp_tool` targeting `ServerName == "aether"` (or `mcp_aether_<tool>`) with a valid lowercase ASCII snake_case tool name and a JSON object `Arguments`. Any built-in tool, other server, malformed name/args, or unknown server-to-client RPC cancels the session and fails closed with `tool_use`. Call budget is `NATIVE_MAX_TURNS * 3` (60), the inactivity window is 90 s, and `usage` (`outputTokens`, `cachedReadTokens`, `cachedWriteTokens`) is metered once on the AGY provider via `Metered::meter_native_turn`. See [perf/agy-native-spike.md](perf/agy-native-spike.md).
 
 ### OpenCode (`assistant_opencode_native.rs`)
 
@@ -296,7 +296,7 @@ Each native turn starts its own `opencode acp` in Radar's OpenCode folder with a
 
 Order of a turn: `initialize`; `session/load` (a saved chat) or `session/new`; `session/set_config_option` for the mode and the model, each checked against what OpenCode confirms, because it silently uses another model when it does not know the configured one; the check that the host served `tools/list` (up to 5 s); only then `session/prompt`. A failure before the last step spends no quota. A turn that keeps no conversation, or that fails or is stopped, deletes its session.
 
-Fail-closed ACP rules: a `tool_call` must name `aether_<tool>` in lowercase ASCII snake_case, a `tool_call_update` must refer to an announced call, and `session/request_permission` or any other request of the agent ends the turn with `tool_use` (the turn's rules never ask). The call budget is `NATIVE_MAX_TURNS * 3` (60) and the wall clock 180 s. Provider errors are said in fixed words, never relayed; an explicit input-window rejection, or a compaction of OpenCode's own that failed on one, is `context_overflow`. See [perf/opencode-native-spike.md](perf/opencode-native-spike.md).
+Fail-closed ACP rules: a `tool_call` must name `aether_<tool>` in lowercase ASCII snake_case, a `tool_call_update` must refer to an announced call, and `session/request_permission` or any other request of the agent ends the turn with `tool_use` (the turn's rules never ask). The call budget is `NATIVE_MAX_TURNS * 3` (60) and the inactivity window 90 s. Provider errors are said in fixed words, never relayed; an explicit input-window rejection, or a compaction of OpenCode's own that failed on one, is `context_overflow`. See [perf/opencode-native-spike.md](perf/opencode-native-spike.md).
 
 ### Anthropic API, OpenAI API and DeepSeek (`assistant/native_api.rs`)
 
