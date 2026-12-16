@@ -598,7 +598,8 @@ fn a_narrow_summary_gives_up_its_subjects_and_never_its_count_nor_its_failures()
     let wide = plain(&rows(&log, 60, 5));
     assert!(wide[0].contains("5 pasos") && wide[0].contains("2 fallaron"), "{wide:?}");
     assert!(wide[0].contains("ms") || wide[0].contains("s"), "reported durations remain available: {wide:?}");
-    assert_eq!(plain(&rows(&log, 40, 5)), [" ▸ 5 pasos · 2 fallaron"]);
+    assert_eq!(plain(&rows(&log, 40, 5)), [" ▸ 5 pasos · 6,0 s · 2 fallaron"]);
+    assert_eq!(plain(&rows(&log, 24, 5)), [" ▸ 5 pasos · 2 fallaron"]);
 }
 
 #[test]
@@ -1343,9 +1344,11 @@ fn suggested_replies_are_rows_under_the_answer_each_a_target_of_its_own() {
     assert!(log.apply(&suggestions(&["Agrega pruebas para ese caso", "¿Qué falta para cerrarlo?"])));
     let (lines, spots) = drawn(&log, 100);
     let text = plain(&lines);
-    assert_eq!(text.len(), 3, "the answer and one row each, with no blank row between them: {text:?}");
-    assert_eq!(text[0], before[0], "the answer is drawn as it always was");
-    assert_eq!((text[1].trim_end(), text[2].trim_end()), ("   ↳ Agrega pruebas para ese caso", "   ↳ ¿Qué falta para cerrarlo?"));
+    assert_eq!(before, [" ✦ Aether", "", "   Listo, quedó hecho."]);
+    let (answer, replies) = text.split_at(before.len());
+    assert_eq!(answer, before.as_slice(), "the complete answer stays in place");
+    assert_eq!(replies.iter().map(|line| line.trim_end()).collect::<Vec<_>>(),
+        ["   ↳ Agrega pruebas para ese caso", "   ↳ ¿Qué falta para cerrarlo?"]);
     assert_eq!(log.open_suggestions().map(<[String]>::to_vec), Some(vec!["Agrega pruebas para ese caso".to_owned(), "¿Qué falta para cerrarlo?".to_owned()]));
     // Each row is a spot of its own, owned by the suggestions: never read as an option or a card's answer.
     assert_eq!(spots.len(), 2, "{spots:?}");
@@ -2102,7 +2105,11 @@ fn a_table_that_is_arriving_shows_whole_rows_only() {
         assert!(!text.join("\n").contains('|') && text.join("\n").matches('▌').count() == 1, "after {} characters: {text:#?}", n + 1);
     }
     let all = plain(&rows(&log, 60, 30));
-    assert_eq!(all[2..6], ["   Archivo    Cambio", "   ────────   ──────", "   theme.rs   uno", "   chat.rs    dos"], "{all:#?}");
+    assert_eq!(all, [
+        " ✦ Aether", "", "   Cambios:", " ",
+        "   Archivo    Cambio", "   ────────   ──────", "   theme.rs   uno", "   chat.rs    dos",
+        " ", "   fin▌",
+    ]);
 }
 
 /// Proposal 10: the words of a finished task's card are readable from its first frame, in the three themes.

@@ -3031,7 +3031,11 @@ fn an_option_of_the_models_is_sent_by_its_digit_or_a_click_and_shows_as_what_the
     assert!(frame.contains("─●─  1  Publicar ahora   ─●─  2  Esperar a las pruebas") && said.is_empty(), "{frame}");
     let (frame, said) = selector_run(events(), None, vec![focus.clone(), None, Some(press(KeyCode::Char('2')))]);
     assert_eq!(said, ["Esperar a las pruebas"]);
-    assert!(frame.contains("❯ Esperar a las pruebas") && frame.matches("Esperar a las pruebas").count() == 2, "the label is in the conversation as the user's message: {frame}");
+    let rows: Vec<_> = frame.lines().collect();
+    assert!(rows.windows(3).any(|block| block[0].contains("▄▄▄")
+        && block[1].contains("  Esperar a las pruebas  ") && block[2].contains("▀▀▀")),
+        "the selected label appears in the user's bubble: {frame}");
+    assert_eq!(frame.matches("Esperar a las pruebas").count(), 2, "{frame}");
     // With text typed, and for a digit with no button, the digit is text.
     let (frame, said) = selector_run(events(), None, vec![focus.clone(), None, Some(press(KeyCode::Char('3')))]);
     assert!(said.is_empty() && frame.lines().last().map(input_part).unwrap().contains("❯ 3"), "{said:?}\n{frame}");
@@ -7447,8 +7451,7 @@ fn the_rail_composer_has_no_badge_while_typing_and_says_any_other_mode() {
     state.focus = Focus::Input;
     let shown = |state: &State| { interface::set(interface::Interface::Rail); let text = screen(&drawn(140, 44, state)); interface::set(interface::Interface::Classic); text };
     let typing = shown(&state);
-    let row = typing.lines().find(|row| row.contains("escribe a AETHER")).unwrap_or_else(|| panic!("{typing}"));
-    assert!(!typing.contains("INPUT") && row.contains("│ ❯ escribe a AETHER"), "{row:?}");
+    assert!(!typing.contains("INPUT") && typing.contains("│ ❯ Escribe un mensaje…"), "{typing}");
     state.focus = Focus::Navigation;
     assert!(shown(&state).contains(" NORMAL "), "with the keys elsewhere the composer says so");
 }
