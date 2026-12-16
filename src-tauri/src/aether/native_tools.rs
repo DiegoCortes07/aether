@@ -65,7 +65,10 @@ pub(crate) fn tools_for(plan: bool, extra: &str) -> Vec<Value> {
 }
 
 fn names(plan: bool, extra_entries: &[(String, Value, String)]) -> Vec<&str> {
-    let mut names: Vec<&str> = READ_ONLY_TOOLS.to_vec();
+    let has_image = extra_entries.iter().any(|(tool, _, _)| tool == super::image_reading::TOOL);
+    let mut names: Vec<&str> = READ_ONLY_TOOLS.iter().copied()
+        .filter(|&name| name != super::image_reading::TOOL || has_image)
+        .collect();
     if !plan {
         for (tool, _, _) in catalog().iter().chain(extra_entries.iter()) {
             if !names.contains(&tool.as_str()) { names.push(tool.as_str()); }

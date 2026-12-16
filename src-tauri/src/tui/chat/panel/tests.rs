@@ -4264,6 +4264,7 @@ fn merge_activity_pins_the_resolver_and_surfaces_its_prompt_during_another_turn(
     assert!(!text.contains("← abrir") && text.contains("Otro turno"), "{text}");
     // Background results precede the active draft. Both signatures need more than the short viewport.
     panel.scroll(Scroll::Top);
+    panel.scroll(Scroll::LineDown);
     let history = all_text(80, 24, &panel);
     assert!(history.contains("/merge resolve-beta"), "{history}");
     let tall = all_text(120, 40, &panel);
