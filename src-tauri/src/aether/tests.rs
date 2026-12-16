@@ -5330,7 +5330,13 @@ fn the_prompt_is_byte_identical_for_the_same_world_and_history_whatever_the_conv
     let prompts = r.prompts();
     assert_eq!(prompts.len(), 2);
     assert!(prompts[0].contains("user: una\naether: dos\n"), "the seeded history reached the prompt");
-    assert_eq!(prompts[0], prompts[1], "S12: no alternative system prompt for the TUI");
+    // The clock of the world has seconds, and the two turns may fall on either side of one: only that line may differ.
+    let without_clock = |prompt: &str| {
+        let (before, rest) = prompt.split_once("## Now\n").expect("the world says what time it is");
+        let (_, after) = rest.split_once('\n').expect("the time is a line of its own");
+        format!("{before}## Now\n{after}")
+    };
+    assert_eq!(without_clock(&prompts[0]), without_clock(&prompts[1]), "S12: no alternative system prompt for the TUI");
 }
 
 // Designed by the independent verifier.

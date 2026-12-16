@@ -31,7 +31,9 @@ fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
 
 #[test]
 fn the_three_best_answers_come_from_every_agent_and_change_with_the_work() {
-    let (web, writing) = (["GPT-6.2 Astra", "Claude Opus 5.5", "Gemini 4 Neon"], ["Gemini 4 Neon", "GPT-6.1 Terra", "Claude Opus 5.5"]);
+    let web = ["GPT-6.2 Astra", "Claude Opus 5.5", "Gemini 4 Neon"];
+    // Gemini is clearly ahead in writing: by only a place or two it would be a near tie, which the user's order settles.
+    let writing = ["Gemini 4 Neon", "Other One 1", "Other Two 1", "Other Three 1", "GPT-6.1 Terra", "Claude Opus 5.5"];
     let _boards = inject(&[(Board::Web, &web), (Board::Agent, &web), (Board::Writing, &writing)]);
     assert_eq!(best(WEB, &every()), pairs(&[("claude", "claude-opus-5-5"), ("codex", "gpt-6.2-astra"), ("agy", "gemini-4-neon-high")]),
         "a near tie goes to the agent the user puts first");

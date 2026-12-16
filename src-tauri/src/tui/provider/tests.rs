@@ -1373,7 +1373,7 @@ fn a_launch_choice_marks_the_other_best_answers_with_their_place() {
         places: vec![("claude-opus-5-5".into(), 1), ("claude-fable-5-2".into(), 3)], ..Default::default()
     };
     let p = Picker::for_launch(view);
-    assert_eq!(launch_rows(&p), [format!("{CURSOR}claude-opus-5-5  ★ 1.º para interfaz"), "  claude-fable-5-2  3.º".to_owned(), "  claude-sonnet-5-5".to_owned()]);
+    assert_eq!(launch_rows(&p), [format!("{CURSOR}claude-opus-5-5  ★ 1.º para interfaz"), "  claude-fable-5-2 (3.º)".to_owned(), "  claude-sonnet-5-5".to_owned()]);
     let (rows, _, area) = drawn(100, 30, &p);
     assert_only_inside(&rows, area);
     assert_eq!(cell_of(&p, 100, 30, "claude-fable-5-2", "3.º").fg, theme::EMERALD);
