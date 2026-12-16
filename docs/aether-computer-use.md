@@ -1,34 +1,31 @@
-# Computer Use on Windows 11
+# Control de una ventana en Windows
 
-Computer Use starts **off**. Authorize one visible, non-elevated application window from the local Aether TUI. The default grant is observation only. **Ctrl+Alt+Shift+Backspace** revokes access even if the app stops responding. You can also type `/computer off`.
+Computer Use está desactivado hasta que autorices una ventana visible, no elevada. Empieza después de elegir proveedor/modelo y salir de `/plan`. No actives acceso con contraseñas, datos de pago o contenido que no quieras compartir con el proveedor.
 
-## Observe a window
+## Autorizar una ventana
 
-1. Choose the provider and model first. Exit plan mode. Type `/computer window pick`, then switch to the intended window within four seconds. Alternatively, supply a known positive HWND in decimal or hexadecimal, e.g. `/computer window 0x1234`. No window list is sent to the model.
-2. Return to Aether. Inspect the local preview: application path, untrusted window title, PID, handle, model, permissions and retention warning. Selection checks identity only. If anything looks wrong, use `/computer off`.
-3. Type `/computer allow <code>` with the random code shown in that preview within 60 seconds. A code is single-use. The approval is not saved and cannot come from MCP, a model tool or the JSON envelope.
-4. Ask the model to describe the controls. Check `/computer status` or the composer indicator for remaining time and action count. Turn it off when finished.
+1. Escribe `/computer window pick` y cambia a la ventana deseada dentro de cuatro segundos; o especifica un HWND que ya conozcas: `/computer window 0x1234`.
+2. Regresa a AETHER y revisa la vista previa local: aplicación, título no confiable, identidad, modelo, capacidades y aviso de retención.
+3. Teclea `/computer allow <código>` dentro de 60 segundos. El código aleatorio es de un uso; ningún modelo, MCP o respuesta JSON puede autorizar por ti.
+4. Verifica `/computer status` y el indicador del compositor. Para cerrar de inmediato usa `/computer off` o `Ctrl+Alt+Shift+Backspace`.
 
-**Privacy:** the chosen provider receives the accessibility text and, if enabled and requested, window pixels. Its retention policy applies. Model replies can repeat what the model saw and may be saved as normal chat text. Close sensitive content before enabling access. Password controls are excluded; masking and UI Automation are not a guarantee that other controls, labels or application pixels contain no secrets.
+La concesión caduca a los 180 segundos, 20 observaciones, cinco acciones confirmadas o dos imágenes distintas. Cambiar proveedor, modelo, conversación, cancelar o entrar en plan mode la revoca. No persistimos la concesión. Una acción aceptada puede producir efectos que no se pueden deshacer; comprueba la aplicación al terminar.
 
-### Optional capabilities
+## Capacidades opcionales
 
-Append options to the selection command **before** reviewing it. For example, `/computer window pick images actions` enables images and individually confirmed semantic actions. Nothing enables actions automatically.
+Añade opciones al comando de selección y revisa la tarjeta antes de permitir:
 
-| Option | Effect |
-| --- | --- |
-| none | `computer_observe` returns a bounded accessibility tree (AX). No images or input. |
-| `images` | After AX, the model may request `{"screenshot":true}`. Only the direct DeepSeek `deepseek-flash` and recognized Anthropic API Claude models have a tool-image path. |
-| `actions` | `computer_act` may propose one Invoke, SetValue, Toggle, SelectionItem.Select or vertical Scroll against a control ID from the latest observation. Review the card and confirm with the keyboard. SetValue requires literal, non-secret text from your request; never use it for credentials. |
-| `actions click` | Optional left-click fallback, client-relative x/y only. After confirming, focus the authorized window and place the pointer at the specified point within five seconds. Aether never moves the pointer, steals focus or types global shortcuts. A mismatched pointer, occlusion, held button or modifier blocks the click. |
+- Sin opciones: árbol de accesibilidad (AX) acotado; no entrega píxeles ni permite entrada.
+- `images`: el modelo puede solicitar captura de la ventana después de AX. Actualmente la ruta de imagen para herramienta está limitada a DeepSeek API directo `deepseek-flash` y modelos Claude reconocidos en Anthropic API; CLIs, gateways compatibles y Codex/OpenAI Chat Completions son solo AX.
+- `actions`: propone una acción semántica sobre ID observado: `invoke`, `toggle`, `set_value`, `select` o `scroll` vertical. Cada acción necesita confirmación individual. `set_value` acepta texto literal no secreto de tu solicitud.
+- `actions click`: clic izquierdo opcional con coordenadas relativas al cliente. Tras confirmar, enfoca tú la ventana y pon el puntero en el punto indicado antes de cinco segundos; AETHER no mueve puntero ni escribe atajos globales.
 
-A grant lasts at most 180 seconds, 20 observations, five confirmed actions and two distinct images. Confirmations end the model turn; they do not reset the grant. Aether reobserves after an action and requires a fresh observation before the next one. An action can have irreversible effects in its target app. After a timeout, check the app manually; stopping a worker cannot undo an already accepted command. There is no automatic retry of input.
+El modelo ve AX y, si se autorizó y pidió, los píxeles de esa ventana; aplican las políticas de retención del proveedor. La respuesta podría repetir contenido y persistir como texto del chat. Controles de contraseña se excluyen, pero eso no garantiza que otras etiquetas/píxeles no revelen secretos. Oculta el material confidencial antes de autorizar.
 
-A model, provider or conversation change, cancellation, plan mode or the emergency chord invalidates access. Select and authorize again. A changed title or identity, unavailable audit store, failed hotkey registration or protected desktop blocks access. Do not elevate Aether. A program that does not implement UI Automation, or exposes a very large tree, may yield incomplete or no results.
+## Límites y cancelación
 
-## Implementation and validation
+Solo se inspecciona el HWND autorizado; el worker valida identidad en cada operación, se ejecuta aislado y tiene plazo breve. Árbol AX máximo: profundidad 8, 160 nodos y 10 KiB; captura PNG hasta 1280 × 720 y 384 KiB. Captura vacía, fallida o bloqueada devuelve resultado AX con `captureBlocked`; no captura escritorio como alternativa. Puede no haber resultados si la app no expone UI Automation o si el escritorio está protegido.
 
-- `src-tauri/src/aether/computer/` uses a private pipe, an isolated same-executable Windows worker, a kill-on-close Job Object and a two-second worker deadline. Only the authorized HWND is consulted. UIA runs in an STA; traversal is limited to depth 8, 160 nodes and 10 KiB of AX. Foreign processes and password subtrees are skipped. Screen content is untrusted data, not permission.
-- `PrintWindow` renders that HWND to a memory surface. Blank, failed, oversize or privacy-blocked captures return AX with `captureBlocked`, never a desktop fallback. The PNG is at most 1280 × 720 and 384 KiB. Identical captures are not reattached. The [tool-image channel](aether-images.md#ephemeral-tool-result-images) is RAM-only and separate from user attachments.
-- Tools pass through normal dispatch and pre-execution audit (`computer_use`, transport, operation, identity metadata and SHA-256 digests). No typed value, raw AX or image is part of the audit. These tools are not in the read-only list or standalone MCP server. Claude Code and Codex run without persistent chat binding during access. All CLIs, OpenAI Chat Completions, compatible gateways and the JSON envelope are AX-only. OpenAI Responses and further image routes need separate protocol and privacy validation.
-- Offline tests use synthetic controls and image blocks, a local MCP bridge and scripted loopback API servers. Run `node scripts/verify.mjs quick` and `node scripts/verify.mjs full`. They do not establish that a particular remote model understands an image or that an app supports every pattern. No live provider tests, personal window capture, WGC benchmark or physical input tests are implied.
+Si el título/identidad cambia, falla auditoría, la combinación de permisos no es válida o no se registra el atajo de emergencia, el acceso se bloquea. Nunca eleves AETHER para eludirlo. Interrumpe con el atajo o `/computer off`, selecciona y autoriza de nuevo si el contexto cambió. Una cancelación no revierte un comando aceptado.
+
+Fuente: [comando y permiso](../src-tauri/src/aether/computer/policy.rs), [captura/identidad de ventana](../src-tauri/src/aether/computer/window.rs), [registro de comandos](../src-tauri/src/tui/commands.rs).
