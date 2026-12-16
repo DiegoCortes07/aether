@@ -2838,6 +2838,28 @@ fn the_card_of_a_gentle_shell_mission_always_says_model_effort_and_profile_again
     assert!(parts[0].text.contains("sin perfil (recomendado: opus-sonnet-deepseek)") && parts[0].text.contains("dímelo con palabras"), "{parts:?}");
 }
 
+#[test]
+fn the_card_of_a_mission_says_each_fact_on_a_line_of_its_own() {
+    let mut request = bare_request("gentle-shell", "Gentle Shell", options(Some("antigravity/gemini-4-neon"), Some("medium"), None), Some(opus_recommended()), true);
+    request.reason = "Gentle Shell: el encargo es de backend riguroso".into();
+    assert_eq!(request.parts()[0].text, "Crear un worktree aislado y lanzar Gentle Shell\n\
+        Modelo: antigravity/gemini-4-neon (recomendado: claude-bridge/claude-opus-5-5)\n\
+        Esfuerzo: medium (recomendado)\n\
+        Perfil: sin perfil (recomendado: opus-sonnet-deepseek)\n\
+        Motivo: el encargo es de backend riguroso\n\
+        Recomendación: perfil opus-sonnet-deepseek: trabajo normal: Opus diseña, Sonnet, Terra o DeepSeek programan\n\
+        Si prefieres otro modelo, esfuerzo o perfil, dímelo con palabras en vez de confirmar\n\
+        Carpeta: p\n\
+        Rama: aether/x\n\
+        Base: commit deadbee de r; los cambios sin commitear de tu árbol no entran");
+    // Any other program says only what was chosen, and one without a task says so.
+    let mut plain = bare_request("codex", "Codex", options(Some("gpt-6.2-astra"), None, None), None, true);
+    plain.task = String::new();
+    let parts = plain.parts();
+    assert_eq!(parts.len(), 1, "{parts:?}");
+    assert_eq!(parts[0].text, format!("Crear un worktree aislado y lanzar Codex\nModelo: gpt-6.2-astra\nMotivo: motivo\nCarpeta: p\nRama: aether/x\nBase: commit deadbee de r; los cambios sin commitear de tu árbol no entran\nTarea: {}", crate::aether::NO_TASK));
+}
+
 /// The model of the next turn reads what is open and what just closed about a launch: the agent, the model and the
 /// whole task. Without it a «dale, inicia al agente» (not a plain yes: it drops the question) leaves AETHER asking for a
 /// task the user already gave.

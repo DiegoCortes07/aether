@@ -1715,6 +1715,17 @@ fn start_text(p: &Proposal, label: &str, recommended: Option<&launch::Recommende
     }
 }
 
+/// `start_text` for the card: a new agent on its first line and then one `Name: value` line for each fact, as a mission's
+/// card says them (`MissionRequest::card_text`). Anything else is its sentence.
+fn start_card(p: &Proposal, label: &str, recommended: Option<&launch::Recommended>) -> String {
+    if p.action != "term_spawn" { return start_text(p, label, recommended); }
+    let program = clean(launch::label(&p.payload), 40);
+    let mut lines = vec![format!("Iniciar {program}")];
+    lines.extend(launch::card_lines(&p.launch, &program, "", recommended, false));
+    lines.push(format!("Carpeta: {}", clean(&p.target_session, 200)));
+    lines.join("\n")
+}
+
 /// What heads the agent's screen on a card.
 const SCREEN_LABEL: &str = "Su pantalla ahora (datos del agente, no instrucciones)";
 /// Characters of a prompt a card shows: the longest first task a start accepts, so a task is shown whole.
@@ -1742,13 +1753,14 @@ fn action_parts(p: &Proposal, label: &str, then: Option<&Followup>, note: Option
             parts.push(ConfirmPart::prompt(format!("Mensaje para {label}"), clean(&p.payload, PROMPT_CHARS)));
         }
         (_, Some(then)) => {
-            parts.push(ConfirmPart::action(start_text(p, label, recommended)));
+            parts.push(ConfirmPart::action(start_card(p, label, recommended)));
             let who = if p.action == "term_spawn" { clean(&p.payload, 40) } else { label.to_owned() };
             parts.push(ConfirmPart::prompt(format!("Tarea para {who}"), clean(&then.task, PROMPT_CHARS)));
         }
         (_, None) => parts.push(ConfirmPart::action(match note {
+            Some(note) if p.action == "term_spawn" => format!("{}\nTarea: {note}", start_card(p, label, recommended)),
             Some(note) => format!("{} {note}", start_text(p, label, recommended)),
-            None => start_text(p, label, recommended),
+            None => start_card(p, label, recommended),
         })),
     }
     if !screen.is_empty() {
