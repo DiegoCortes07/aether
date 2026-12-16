@@ -376,20 +376,40 @@ mod discovered {
     }
 
     #[test]
-    fn a_new_codex_model_is_listed_after_the_seed_ones_with_the_efforts_its_source_gives() {
+    fn a_new_codex_model_is_listed_where_its_source_puts_it_with_the_efforts_it_gives() {
         let _guard = discovery::inject(Source::Codex, codex_source());
         let listed = names("openai");
-        assert_eq!(listed, ["default", "gpt-6.2-sol", "gpt-7-nova"]);
+        assert_eq!(listed, ["default", "gpt-7-nova", "gpt-6.2-sol"], "the source lists its newest first; AETHER's own rows never go before it");
         assert_eq!(default_model("openai"), Some("default"));
         assert!(is_valid("openai", "gpt-7-nova"));
         assert_eq!(efforts_for("openai", "gpt-7-nova"), SIX);
         assert_eq!(default_effort("openai", "gpt-7-nova"), Some("medium"));
         assert_eq!(display_name("openai", "gpt-7-nova"), Some("GPT-7 Nova"));
         assert_eq!(family("openai", "gpt-7-nova"), Some("nova"));
-        assert_eq!(models_for("openai")[2].source, Source::Codex.label());
+        assert!(models_for("openai").iter().all(|m| m.source == Source::Codex.label()));
         // A seed model keeps its own efforts when the source says none.
         assert_eq!(efforts_for("openai", "gpt-6.2-sol"), SIX);
         assert_eq!(default_effort("openai", "gpt-6.2-sol"), Some("low"));
+    }
+
+    /// What the owner saw: `gpt-6.3-astra` came out in Codex, which lists it first, and AETHER showed it last.
+    #[test]
+    fn the_newest_model_of_every_provider_is_on_top_as_its_source_lists_it() {
+        let ids = |list: &[&str]| list.iter().map(|id| found(id, None)).collect::<Vec<_>>();
+        let codex = ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-astra", "gpt-6-luna"];
+        let claude = ["claude-opus-6", "claude-opus-5-5", "claude-fable-5-2", "claude-sonnet-5-5", "claude-haiku-5-5"];
+        let agy = ["gemini-5-xenon-high", "gemini-4-neon-high", "gemini-4-neon-low", "gemini-4-hydrogen-medium"];
+        let _codex = discovery::inject(Source::Codex, ids(&codex));
+        let _claude = discovery::inject(Source::Claude, ids(&claude));
+        let _agy = discovery::inject(Source::Agy, ids(&agy));
+        let _api = discovery::inject(Source::Api("anthropic-api"), ids(&claude));
+        assert_eq!(names("openai")[0], "default", "«let Codex pick» is no model: it stays above them");
+        assert_eq!(names("openai")[1..], codex);
+        assert_eq!(names("claude"), claude);
+        assert_eq!(names("agy"), agy);
+        assert_eq!(names("anthropic-api"), claude);
+        // The model used when none was chosen does not follow the list.
+        assert_eq!((default_model("openai"), default_model("claude")), (Some("default"), Some("claude-sonnet-5-5")));
     }
 
     #[test]
@@ -464,9 +484,7 @@ mod discovered {
     fn a_new_claude_model_keeps_unstated_efforts_unknown() {
         let _guard = discovery::inject(Source::Claude, vec![found("claude-opus-6", None), found("claude-sonnet-5-5", None)]);
         let listed = names("claude");
-        assert_eq!(listed.first(), Some(&"claude-sonnet-5-5"));
-        assert_eq!(listed.last(), Some(&"claude-opus-6"));
-        assert_eq!(listed.len(), 2);
+        assert_eq!(listed, ["claude-opus-6", "claude-sonnet-5-5"], "the source's order, the new model on top");
         assert_eq!(default_model("claude"), Some("claude-sonnet-5-5"));
         assert!(efforts_for("claude", "claude-opus-6").is_empty());
         assert_eq!(default_effort("claude", "claude-opus-6"), None);
