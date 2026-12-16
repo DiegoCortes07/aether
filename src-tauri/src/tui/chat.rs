@@ -3060,7 +3060,7 @@ const BREATH: usize = 16;
 fn breathing_star(frame: usize) -> Span<'static> {
     let at = frame % BREATH;
     let part = at.min(BREATH - at) as f32 / (BREATH / 2) as f32;
-    Span::styled(AETHER_MARK, base().fg(theme::mix(LAVENDER, theme::CALM, part)).add_modifier(Modifier::BOLD))
+    Span::styled(AETHER_MARK.trim_end(), base().fg(theme::mix(LAVENDER, theme::CALM, part)).add_modifier(Modifier::BOLD))
 }
 
 /// The live row of a running turn, where its answer will land: AETHER's star, breathing (`breathing_star`), and the phase
@@ -3069,7 +3069,8 @@ fn breathing_star(frame: usize) -> Span<'static> {
 fn activity_line(activity: &Activity, width: usize) -> Line<'static> {
     let (words, accent) = doing(activity);
     let quiet = Style::new().fg(MUTED).bg(NIGHT);
-    let mut spans = vec![margin(), breathing_star(activity.frame), Span::styled(format!("{words}…"), base().fg(accent))];
+    // Keep the separator out of the animated span: a colour change also redraws an empty cell.
+    let mut spans = vec![margin(), breathing_star(activity.frame), Span::styled(format!(" {words}…"), base().fg(accent))];
     let mut extras = vec![Span::styled(format!("  {}", elapsed(activity.secs)), quiet)];
     if !activity.cancelling {
         extras.push(Span::styled("  ·  Ctrl+X para cancelar", quiet));
