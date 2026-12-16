@@ -3147,12 +3147,17 @@ impl Aether {
         let missions = self.assistant.memory().map(|m| m.mission_briefs()).unwrap_or_default();
         let roots = self.roots();
         let mut turn_target = self.bind_code_target_with(user, session_id, &events, &snapshot, &missions, &roots);
+        // Only agent questions can use a live host listing. Share one discovery between folder
+        // selection and screen prefetch, never across turns or with the checks that guard actions.
+        let host = std::cell::LazyCell::new(|| {
+            if !prefetch::asks_about_an_agent(user) { return Vec::new(); }
+            self.assistant.terminals().and_then(|t| t.list().ok()).unwrap_or_default()
+        });
         // «El agente activo» among several recognized folders (S10): the one where AETHER's terminal host runs a live
         // agent, when exactly one does, instead of asking the user which (with the real agy store watched, an agy
         // conversation in another repository made every such question ambiguous and nothing was read).
         if let CodeTarget::Ambiguous { candidates, reason: "missing_target" } = &turn_target.target {
-            let sessions = self.assistant.terminals().and_then(|t| t.list().ok()).unwrap_or_default();
-            if let Some(folder) = prefetch::hosted_choice(user, candidates, &sessions) {
+            if let Some(folder) = prefetch::hosted_choice(user, candidates, &host) {
                 turn_target.target = CodeTarget::Resolved { target: folder, via: Via::Unique, actor: None };
                 *self.code_target.lock().unwrap() = Some(turn_target.clone());
             }
@@ -3197,9 +3202,10 @@ impl Aether {
                 let named = prefetch::named_apart(user, &turn_target, &events);
                 let mut seeds = prefetch::seeds_for(user, &turn_target, &events, &named);
                 // And the screen of the agent AETHER's terminal host runs there (S9), when one does.
-                let sessions = self.assistant.terminals().and_then(|t| t.list().ok()).unwrap_or_default();
-                let have_session = seeds.iter().any(|c| c.tool == "session_read");
-                if named.is_empty() { seeds.extend(prefetch::terminal_seeds(user, &turn_target, &sessions, have_session)); }
+                if named.is_empty() && matches!(turn_target.target, CodeTarget::Resolved { .. }) {
+                    let have_session = seeds.iter().any(|c| c.tool == "session_read");
+                    seeds.extend(prefetch::terminal_seeds(user, &turn_target, &host, have_session));
+                }
                 seeds
             };
             // Each seed (with the next pages of a cut read) runs on its own thread: they are independent reads, and a
