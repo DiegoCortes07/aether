@@ -2072,7 +2072,8 @@ fn large_unicode_tool_pages_fit_the_provider_prompt() {
     assert_eq!(synthesis(&r.aether.say("lee").unwrap().reply), "ok");
     let prompts = r.prompts();
     assert!(prompts.iter().all(|p| p.len() <= 64 * 1024));
-    assert!(prompts[1].contains("prefix_hash"));
+    let tools = prompts[1].rsplit_once("<tool_results>\n").unwrap().1.split_once("</tool_results>").unwrap().0;
+    assert!(tools.contains("prefix_hash"), "missing the page fingerprint: {} bytes; {:.300}", tools.len(), tools);
 }
 
 #[test]
@@ -4320,6 +4321,18 @@ fn a_turn_thinks_with_deepseek_when_it_is_the_engine_and_says_so_once() {
     assert_eq!(engine_events(&r), vec![AetherEvent::Engine { engine: "deepseek", fell_back_from: None, reason: None }]);
     r.aether.say("otra cosa").unwrap();
     assert_eq!(engine_events(&r).len(), 1, "the engine did not change, so it is not announced again");
+}
+
+#[test]
+fn turn_disclosure_follows_the_hop_without_editing_quoted_text() {
+    let ds = Flaky::new(9, "no_balance");
+    let (r, agy) = with_deepseek(&ds, &[r#"{"say":"OK"}"#], "deepseek");
+    let quote = "[AETHER turn: engine=deepseek; model=quoted]";
+    r.aether.say(quote).unwrap();
+    let calls = agy.prompts.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].contains(quote));
+    assert!(calls[0].lines().any(|line| line.starts_with("[AETHER turn: engine=agy;")), "actual recipient must see its own settings");
 }
 
 #[test]
@@ -7025,6 +7038,19 @@ const U5_HEAD: &str = "## Continuation (safe references; revalidate before resum
 fn u5_block(prompt: &str) -> Option<serde_json::Value> {
     let rest = &prompt[prompt.find(U5_HEAD)? + U5_HEAD.len()..];
     serde_json::from_str(&rest[..rest.find('\n')?]).ok()
+}
+
+#[test]
+fn turn_disclosure_in_the_envelope_preserves_prefix_and_names_the_active_engine() {
+    let r = rig(&[r#"{"say":"Hecho."}"#], none());
+    r.on_the_claude_code_engine();
+    r.aether.say("mira").unwrap();
+    let prompt = &r.prompts()[0];
+    assert!(prompt.starts_with(stable_prompt_prefix()));
+    let info = prompt.lines().find(|s| s.starts_with("[AETHER turn:")).expect("per-turn disclosure");
+    assert!(info.contains("engine=claude") && info.contains("input_bytes=") && info.contains("steps=64"), "{info}");
+    let tools = prompt.lines().find_map(|s| s.strip_prefix("Active tools: ")).expect("tool availability");
+    assert!(tools.contains("read_file") && tools.contains("chat_history"), "{tools}");
 }
 
 #[test]

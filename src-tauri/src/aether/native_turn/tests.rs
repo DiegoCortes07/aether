@@ -1907,6 +1907,26 @@ fn the_prefetch_data_line_is_swapped_as_an_element_and_the_texts_around_it_are_n
 }
 
 #[test]
+fn turn_disclosure_is_current_on_resume_and_tracks_the_plan_catalog() {
+    let (r, saved) = saved_chat();
+    r.aether.say("first short request").unwrap();
+    r.aether.say("next short request").unwrap();
+    r.aether.plan.store(true, Ordering::SeqCst);
+    r.aether.say("describe the plan").unwrap();
+    let calls = saved.0.lock().unwrap();
+    assert!(calls[1].0.is_some(), "the second message reused a clean cursor");
+    for (index, (_, prompt)) in calls.iter().enumerate() {
+        let info = prompt.lines().find(|s| s.starts_with("[AETHER turn:")).expect("per-turn disclosure");
+        for field in ["engine=claude", "model=", "input_bytes=", "idle=90s", "tool=75s", "steps=64"] {
+            assert!(info.contains(field), "missing {field}: {info}");
+        }
+        let names = prompt.lines().find_map(|s| s.strip_prefix("Active tools: ")).expect("active catalog");
+        assert!(names.contains("read_file") && names.contains("chat_history"), "{names}");
+        assert_eq!(names.contains("create_project"), index < 2, "{names}");
+    }
+}
+
+#[test]
 fn the_native_system_prompt_starts_with_the_marker_and_holds_only_fixed_text() {
     let fake = Arc::new(Fake::new(|_, _, _| answer("ok")));
     let (r, _) = branch_rig(&[ENVELOPE_SAY], true, &fake);
@@ -1948,6 +1968,26 @@ fn engine_rig(engine: &str, hook: NativeRunnerFor) -> (Rig, Arc<Envelope>) {
 fn every_id(fake: &Arc<Fake>) -> NativeRunnerFor {
     let runner = fake.clone();
     Arc::new(move |_: &str| Some(runner.clone() as Arc<dyn NativeRunner>))
+}
+
+#[test]
+fn turn_disclosure_marks_shortened_api_history_outside_the_role_prefix() {
+    let (r, _) = saved_chat();
+    let first = Arc::new(Fake::new(|_, _, _| answer(&"abcd".repeat(3_000))));
+    r.aether.set_native_runner_for(every_id(&first));
+    r.aether.say("Keep this long answer.").unwrap();
+    let (api, requests) = crate::assistant::native_api::tests::transcript_probe("openai-api");
+    r.aether.set_native_runner_for(Arc::new(move |_| Some(api.clone())));
+    r.aether.assistant.set_engine("openai-api", false, 2).unwrap();
+    r.aether.say("What was the last answer?").unwrap();
+    let bodies = requests();
+    let messages = bodies[0]["messages"].as_array().unwrap();
+    let (current, prior) = messages.split_last().unwrap();
+    assert!(prior.iter().any(|m| m["role"] == "assistant"));
+    assert!(!prior.iter().any(|m| m.to_string().contains("[AETHER cuts:")));
+    let prompt = current["content"].to_string();
+    assert!(prompt.contains("history: message tails shortened") && prompt.contains("chat_history"));
+    assert!(prompt.contains("[AETHER turn: engine=openai-api;"));
 }
 
 #[test]

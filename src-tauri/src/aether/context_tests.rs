@@ -319,6 +319,41 @@ fn u5_tool_text_reports_a_clip_only_when_the_middle_was_cut() {
 }
 
 #[test]
+fn turn_disclosure_distinguishes_omitted_history_from_shortened_tool_evidence() {
+    use crate::aether::{fit_prompt, known_sessions::Guests, USER_CHARS};
+    let history = (0..100).map(|i| ("user".to_owned(), format!("note {i}"))).collect::<Vec<_>>();
+    let mut results = vec!["[6.2] read_file -> latest evidence\n".to_string()];
+    let limit = 64 * 1024usize;
+    let (text, _, kept) = fit_prompt("world", &history, "current", &mut results, &mut true, &mut true,
+        false, USER_CHARS, limit, "", "", &Guests::none());
+    assert!(kept < history.len() && text.len() <= limit);
+    let notice = text.lines().find(|s| s.starts_with("[AETHER cuts:")).expect("explicit omissions");
+    for field in ["history: older messages", "tool_results: older", "shortened", "chat_history"] {
+        assert!(notice.contains(field), "missing {field}: {notice}");
+    }
+    assert!(!notice.contains("world:"), "an intact world must not be flagged");
+    let (clean, _, _) = fit_prompt("world", &history[..1], "current", &mut vec![], &mut false, &mut false,
+        false, USER_CHARS, limit, "", "", &Guests::none());
+    assert!(!clean.contains("[AETHER cuts:"));
+}
+
+#[test]
+fn turn_disclosure_reports_only_real_cuts_after_restoring_a_saved_reply() {
+    use crate::aether::{context::Budget, fit_prompt, known_sessions::Guests, USER_CHARS, MAX_HISTORY_TURN_CHARS};
+    // Leave spare bytes beyond the fixed rules, response and evidence reserves.
+    let limit = crate::assistant::engine::DEEPSEEK_INPUT_BYTES;
+    let history = [("aether".to_owned(), "x".repeat(MAX_HISTORY_TURN_CHARS + 32))];
+    for persistent in [false, true] {
+        let budget = Budget::from(limit).with_persistent_chat(persistent);
+        let (prompt, _, kept) = fit_prompt("w", &history, "current", &mut vec![], &mut false, &mut false,
+            false, USER_CHARS, budget, "", "", &Guests::none());
+        assert_eq!(kept, 1);
+        assert_eq!(prompt.contains("history: message tails shortened"), !persistent);
+        assert_eq!(prompt.contains(&history[0].1), persistent);
+    }
+}
+
+#[test]
 fn omitted_notice_counts_toward_the_tool_result_budget() {
     use crate::aether::{context, fit_prompt, known_sessions::Guests, USER_CHARS};
     // Isolate the tool budget: allow enough room for the whole prompt including its fixed instructions.
@@ -336,7 +371,10 @@ fn omitted_notice_counts_toward_the_tool_result_budget() {
         assert_eq!(results.len(), 2);
         assert_eq!(results[1], newest);
         assert_eq!(results[0] == oldest, extra == 0);
-        assert_eq!(prompt, build_prompt("w", &[], "request", &format!("{notice}{}", results.concat()), false));
+        let (body, cuts) = prompt.split_once("\n[AETHER cuts: ").unwrap();
+        assert_eq!(body, build_prompt("w", &[], "request", &format!("{notice}{}", results.concat()), false));
+        assert!(cuts.contains("tool_results: older"));
+        assert_eq!(cuts.contains("shortened"), shortened);
     }
 }
 

@@ -97,6 +97,8 @@ Todo fallo del motor que deja el turno sin respuesta se guarda en `aether_engine
 
 Herramienta de solo lectura, también en modo plan. Lee el chat en el que corre el turno y los últimos fallos del motor. No acepta el nombre de otro chat.
 
+Cada turno indica al modelo el motor, sus límites y las herramientas disponibles. Si falta parte del historial o de un resultado, el aviso distingue qué sección se recortó. `chat_history` recupera los mensajes guardados, no la salida íntegra de las herramientas: si el registro de lectura no basta, hay que volver a consultar el tramo que falta con los permisos vigentes.
+
 | Argumento | Qué devuelve |
 | --- | --- |
 | ninguno | Los 30 turnos más recientes (600 caracteres de cada uno; `cut` avisa del recorte) y `engineFailures`, los 10 últimos fallos de todos los chats, con `turn` (la pregunta que quedó sin respuesta) y `thisChat` |

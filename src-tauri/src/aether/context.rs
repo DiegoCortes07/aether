@@ -5,6 +5,8 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 
 mod compaction;
+mod disclosure;
+pub(super) use disclosure::{active_tools, turn_header, Cuts, HEADER_BYTES, RECOVERY};
 mod pressure;
 mod retrieval;
 pub(crate) mod synthesis;

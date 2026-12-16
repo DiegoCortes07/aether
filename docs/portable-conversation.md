@@ -36,6 +36,19 @@ the transcript or the optional manual `/compact` command.
 
 ## What each provider receives
 
+The current request tells the model which engine and model are receiving
+it, the input byte limit, inactivity and tool timeouts, step budget and
+available tools. A fallback receives its own route details. Plan mode and
+answer-only steps narrow the list; a listed tool still needs all ordinary
+permissions and confirmations. These details are not part of cached rules
+or saved conversation text.
+
+If fitting drops older messages, shortens message tails, trims the world
+or omits tool results, the current request identifies the affected sections.
+Use `chat_history` to page through saved messages or fetch an original by
+ID and offset. It cannot recover arbitrary tool output: use a cited receipt
+or, if authorized, re-read only the missing range.
+
 For ordinary saved chats, Anthropic Messages, OpenAI Chat Completions and
 non-thinking DeepSeek receive prior user/assistant exchanges in native roles.
 The adapter pairs each historical tool result with a newly normalized call ID

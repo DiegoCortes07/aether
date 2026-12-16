@@ -609,13 +609,14 @@ impl EngineSnapshot {
 
     /// One model call with the chosen engine and, if it fails, the single hop to the other.
     pub(crate) fn complete(&self, prompt: &str, stop: &AtomicBool, sticky: Option<&'static str>) -> (Result<ProviderReply, AssistantError>, EngineUse) {
-        self.complete_streaming(prompt, stop, sticky, &mut |_| {})
+        self.complete_streaming(|_, _| std::borrow::Cow::Borrowed(prompt), stop, sticky, &mut |_| {})
     }
 
-    /// Like `complete`, forwarding live text chunks from streaming providers.
-    pub(crate) fn complete_streaming(
+    /// Resolve turn-specific metadata only once the actual recipient is known.
+    /// Plain completions reuse their borrowed prompt verbatim on both routes.
+    pub(crate) fn complete_streaming<'a>(
         &self,
-        prompt: &str,
+        mut prompt_for: impl FnMut(&'static str, usize) -> std::borrow::Cow<'a, str>,
         stop: &AtomicBool,
         sticky: Option<&'static str>,
         on_delta: &mut dyn FnMut(&str),
@@ -625,6 +626,8 @@ impl EngineSnapshot {
         let mut last: Option<(Result<ProviderReply, AssistantError>, EngineUse)> = None;
         for (i, engine) in order.iter().copied().enumerate() {
             let limits = self.limits_for(engine);
+            let request = prompt_for(engine, limits.input_bytes);
+            let prompt = request.as_ref();
             if i > 0 && prompt.len() > limits.input_bytes { break; } // the other engine would only say "too big"
             let result = match self.provider_for(engine) {
                 Some(provider) if self.images.is_empty() => provider.run_streaming(prompt, stop, &limits, on_delta),

@@ -460,21 +460,28 @@ impl TurnTools {
     }
 }
 
+impl TurnTools {
+    fn catalog(plan: bool, extra: &str, window: Option<&super::computer::Access>, research: bool) -> Vec<Value> {
+        let mut tools = native_tools::tools_for(plan, extra);
+        // build_tools adds new names at the end. Keep presentation schemas in
+        // the common prefix, but retain any per-turn changes to base schemas.
+        let split = native_tools::base_tools(plan).len();
+        tools.splice(split..split, Self::effect_free_tools());
+        if !plan {
+            if let Some(access) = window { tools.extend(super::computer::tools(access)); }
+            if research { tools.push(Self::research_intent_tool()); }
+        }
+        tools
+    }
+}
+
 impl mcp_rpc::ToolHost for TurnTools {
     fn tools(&self) -> Vec<Value> {
         if !self.listed.swap(true, Ordering::SeqCst) { self.idle.pulse(); }
         let plan = self.gate.is_read_only_only() || self.aether.plan.load(Ordering::SeqCst);
         self.listed_plan.store(plan, Ordering::SeqCst);
-        let mut tools = native_tools::tools_for(plan, &self.extra_catalogs);
-        // build_tools adds new names at the end. Keep presentation schemas in
-        // the common prefix, but retain any per-turn changes to base schemas.
-        let split = native_tools::base_tools(plan).len();
-        tools.splice(split..split, Self::effect_free_tools());
-        if !plan && self.delegation_only.is_none() {
-            if let Some(access) = &self.window { tools.extend(super::computer::tools(access)); }
-        }
-        if self.research.is_some() && !plan { tools.push(Self::research_intent_tool()); }
-        tools
+        let window = self.window.as_ref().filter(|_| self.delegation_only.is_none());
+        Self::catalog(plan, &self.extra_catalogs, window, self.research.is_some())
     }
 
     fn take_list_changed(&self) -> bool {
@@ -1259,8 +1266,15 @@ impl Aether {
             } else { String::new() };
             // The images in words for a model that does not see them: inside the budget, like everything else it reads.
             let seen = if sees || attached.is_empty() { String::new() } else { format!("\n{}\n", t.engine.image_text(native.id)) };
-            let suffix = format!("{}{prose}{seen}{plan}{autonomy}{chain}{depth}", t.cut);
-            let mut binding = if self.computer_access(native.id, &native.model).is_some() || t.engine.is_direct_api() || !t.engine.images().is_empty() || self.thread.portable.attachment() || attempt > 0 || retried { None }
+            let max_turns = if attempt > 0 { backlog::CONTINUE_STEPS as u32 } else { (t.max_steps as u32).clamp(1, NATIVE_MAX_TURNS) };
+            let window = self.computer_access(native.id, &native.model);
+            let read_only = gate.is_read_only_only() || self.plan.load(Ordering::SeqCst);
+            let catalog = TurnTools::catalog(read_only, &catalogs, window.as_ref(), attempt == 0 && research.is_some());
+            let active = context::active_tools(catalog.iter().filter_map(|t| t["name"].as_str()), &gate);
+            let header = context::turn_header(native.id, &native.model, limit, max_turns as usize, 1);
+            let recovery = if reduced_history.is_some() { context::RECOVERY } else { "" };
+            let suffix = format!("{}{prose}{seen}{plan}{autonomy}{chain}{depth}{recovery}{header}{active}", t.cut);
+            let mut binding = if window.is_some() || t.engine.is_direct_api() || !t.engine.images().is_empty() || self.thread.portable.attachment() || attempt > 0 || retried { None }
                 else { self.chat_binding(native.id, &native.model, t.profile) };
             let local = reduced_history.as_deref().unwrap_or(t.history);
             let attached = if reduced_history.is_some() {
@@ -1273,9 +1287,9 @@ impl Aether {
                 if let Some(mut projection) = self.thread.portable.api_history(history, budget, t.user_limit, t.guests, if sees { attached } else { &[] }) {
                     // A failed fit must not mutate the normal fallback's tool results.
                     let (mut trial, mut om, mut sh) = (results.clone(), omitted, shortened);
-                    let (prompt, _, _) = super::fit_prompt(t.world, &projection.context, t.user, &mut trial, &mut om, &mut sh, false, t.user_limit, budget, &suffix, t.digest, t.guests);
+                    let (mut prompt, _, _) = super::fit_prompt(t.world, &projection.context, t.user, &mut trial, &mut om, &mut sh, false, t.user_limit, budget, &suffix, t.digest, t.guests);
                     let fixed = prompt.len() + system.len() + budget.reply + budget.margin + budget.catalog + t.digest.len();
-                    projection.fit(budget.limit.saturating_sub(fixed));
+                    prompt.push_str(&projection.fit_with_notice(budget.limit.saturating_sub(fixed)));
                     if !projection.turns.is_empty() {
                         (results, omitted, shortened) = (trial, om, sh);
                         typed = Some((prompt, projection.turns.len() * 2, projection.turns, projection.current_images));
@@ -1298,7 +1312,6 @@ impl Aether {
             let message = prompt.strip_prefix(super::stable_prompt_prefix())?;
             if results.len() == 1 && results[0].len() > context::results_budget(limit) { sources.clipped(); }
             let images = if sees { &attached[..image_count] } else { &[][..] };
-            let max_turns = if attempt > 0 { backlog::CONTINUE_STEPS as u32 } else { (t.max_steps as u32).clamp(1, NATIVE_MAX_TURNS) };
             let input = NativeInput {
                 draft: draft.clone(),
                 user: t.user, profile: t.profile, delegation_only: None, engine: native.id, model: Some(&native.model), effort: native.effort.as_deref(),

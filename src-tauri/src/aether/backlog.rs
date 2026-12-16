@@ -682,6 +682,18 @@ pub(super) enum OwnedToolGate {
 impl OwnedToolGate {
     pub(super) fn is_read_only_only(&self) -> bool { matches!(self, Self::ReadOnlyOnly) }
 
+    /// Prompt discovery only. The actual call still needs its arguments,
+    /// authorization and the exact pending scope checked by `block_reason`.
+    pub(super) fn advertises(&self, name: &str) -> bool {
+        match self {
+            Self::Normal => true,
+            Self::ReadOnlyOnly => READ_ONLY_TOOLS.contains(&name),
+            Self::PairRecover(agent) => READ_ONLY_TOOLS.contains(&name) || matches!((&agent.route, name),
+                (PairRoute::Start, "start_agent") | (PairRoute::Worktree(_), "dispatch_mission")),
+            Self::PairNoMoreLaunches => !LAUNCH_TOOLS.contains(&name),
+        }
+    }
+
     pub(super) fn block_reason(&self, call: &Call) -> Option<&'static str> {
         match self {
             Self::Normal => None,
