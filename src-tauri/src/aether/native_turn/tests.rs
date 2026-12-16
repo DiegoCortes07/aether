@@ -606,7 +606,7 @@ fn a_native_turn_reads_through_the_bridge_and_answers_with_the_sources_footer() 
     assert!(text.contains("### Fuentes consultadas (este turno)") && text.contains("Lectura de archivos"), "{text}");
     let seen = fake.seen();
     assert_eq!((seen.max_turns, seen.idle_timeout), (NATIVE_MAX_TURNS, IDLE_TIMEOUT));
-    assert_eq!((NATIVE_MAX_TURNS, IDLE_TIMEOUT), (20, Duration::from_secs(90)));
+    assert_eq!((NATIVE_MAX_TURNS, IDLE_TIMEOUT), (64, Duration::from_secs(90)));
     assert_eq!((seen.system.as_str(), seen.prompt.as_str(), seen.model.as_deref(), seen.effort.as_deref()), ("SYSTEM", "PROMPT", Some("claude-test"), Some("low")));
     let events = r.events();
     assert!(events.iter().any(|e| matches!(e, AetherEvent::ToolStart { tool, .. } if tool == "read_file")));
@@ -2776,25 +2776,90 @@ fn a_page_skipped_by_the_brake_counts_toward_the_answer_now_line_and_an_acting_c
     assert_eq!(text, card_question(&r), "the acting call was not skipped");
 }
 
-/// What `n` cheap calls of one turn on `engine` answered.
+#[test]
+fn native_no_progress_warns_then_reserves_a_tool_free_close_only_if_the_loop_continues() {
+    for persist in [true, false] {
+        let r = rig(true);
+        let folder = r.folder();
+        let fake = Fake::new(move |mcp, _, _| {
+            for i in 0..3 {
+                let (text, _) = mcp.call("read_file", json!({"folder":folder, "path":"notes.md"}));
+                assert_eq!(text.contains("change approach or synthesize"), i == 2, "{text}");
+            }
+            if persist {
+                let (text, failed) = mcp.call("read_file", json!({"folder":folder, "path":"notes.md"}));
+                assert!(failed && text.contains("not run") && text.contains("pending"), "{text}");
+            } else {
+                assert!(mcp.call("read_file", page(&folder, 1)).0.contains("FOUND_ME"));
+            }
+            answer("Summary of notes.")
+        });
+        let reply = r.aether.native_turn(&input("lee", ""), &fake).unwrap();
+        assert_eq!(tool_starts(&r), if persist { 3 } else { 4 });
+        assert!(reply.contains("Summary of notes.") && reply.contains("Fuentes consultadas"), "{reply}");
+        assert_eq!(reply.contains("sin progreso"), persist, "{reply}");
+    }
+}
+
+#[test]
+fn native_no_progress_does_not_treat_new_evidence_as_a_loop() {
+    let r = rig(true);
+    let folder = r.folder();
+    let fake = Fake::new(move |mcp, _, _| {
+        for n in 1..=5 {
+            let current = format!("Observation {n}");
+            std::fs::write(std::path::Path::new(&folder).join("notes.md"), &current).unwrap();
+            let (text, failed) = mcp.call("read_file", json!({"folder":folder, "path":"notes.md"}));
+            assert!(!failed && text.contains(&current) && !text.contains("change approach"), "{text}");
+        }
+        answer("All five updates were different.")
+    });
+    let reply = r.aether.native_turn(&input("lee", ""), &fake).unwrap();
+    assert_eq!(tool_starts(&r), 5);
+    assert!(!reply.contains("sin progreso"), "{reply}");
+}
+
+#[test]
+fn native_no_progress_catches_alternating_failures_without_dispatching_a_seventh_call() {
+    let r = rig(true);
+    let folder = r.folder();
+    let fake = Fake::new(move |mcp, _, _| {
+        for i in 0..7 {
+            let (text, _) = mcp.call("read_file", json!({"folder":folder, "path":format!("missing-{}.md", i%2)}));
+            if i == 5 { assert!(text.contains("change approach or synthesize"), "{text}"); }
+            if i == 6 { assert!(text.contains("not run"), "{text}"); }
+        }
+        answer("Two files were missing.")
+    });
+    let reply = r.aether.native_turn(&input("lee", ""), &fake).unwrap();
+    assert_eq!(tool_starts(&r), 6);
+    assert!(reply.contains("Two files were missing.") && reply.contains("Pendiente"), "{reply}");
+}
+
+/// A distinct page per call: repeated reads have their own, earlier brake.
 fn answers_of_calls(engine: &'static str, n: usize) -> Vec<String> {
     let r = rig(true);
+    let folder = r.folder();
+    std::fs::write(std::path::Path::new(&folder).join("notes.md"), "a line\n".repeat(n)).unwrap();
     let out = Arc::new(Mutex::new(Vec::new()));
     let sink = out.clone();
     let fake = Fake::new(move |mcp, _, _| {
-        for _ in 0..n { sink.lock().unwrap().push(mcp.call("source_coverage", json!({})).0); }
-        answer("ok")
+        for k in 1..=n { sink.lock().unwrap().push(mcp.call("read_file", page(&folder, k as u32)).0); }
+        answer("Saw the pages.")
     });
-    r.aether.native_turn(&NativeInput { engine, ..input("mira", "") }, &fake).unwrap();
+    let answer = r.aether.native_turn(&NativeInput { engine, ..input("mira", "") }, &fake).unwrap();
+    assert_eq!(tool_starts(&r), n.min(63));
+    assert_eq!(answer.contains("¿Quieres que continúe?"), n >= 63, "{answer}");
+    assert!(answer.contains("Saw the pages.") && answer.contains("Fuentes consultadas"));
     let out = out.lock().unwrap().clone();
     out
 }
 
 #[test]
-fn a_codex_turn_is_told_how_many_calls_are_left_only_in_the_last_three_of_its_budget() {
-    let budget = 60;
-    let out = answers_of_calls("openai", budget);
-    // Call number n leaves `budget - n` calls: index budget - 4 is the 57th call, with 3 left.
+fn native_soft_checkpoint_reserves_a_final_step_and_executes_no_further_calls() {
+    let budget = 63;
+    let out = answers_of_calls("openai", budget + 1);
+    assert!(out[budget].contains("not run"));
     assert!(out[..budget - 4].iter().all(|text| !text.contains("[AETHER: ")), "no countdown while 4 or more are left");
     assert!(out[budget - 4].ends_with("[AETHER: 3 calls left this turn: answer with what you have unless one more read is essential.]"), "{}", out[budget - 4]);
     assert!(out[budget - 3].contains("[AETHER: 2 calls left this turn"), "{}", out[budget - 3]);
@@ -2803,10 +2868,10 @@ fn a_codex_turn_is_told_how_many_calls_are_left_only_in_the_last_three_of_its_bu
 }
 
 #[test]
-fn an_engine_whose_budget_counts_model_turns_gets_no_note_at_any_call() {
+fn an_engine_whose_budget_counts_model_turns_gets_no_early_countdown() {
     for engine in ["claude", "anthropic-api", "openai-api", "deepseek"] {
         let out = answers_of_calls(engine, 25);
-        assert!(out.iter().all(|text| !text.contains("[AETHER: ")), "{engine}: the host cannot know its turns, so it says nothing");
+        assert!(out.iter().all(|text| !text.contains("[AETHER: ")), "{engine}: no countdown before the checkpoint");
     }
 }
 

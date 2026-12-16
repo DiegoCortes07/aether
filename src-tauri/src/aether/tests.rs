@@ -2463,27 +2463,35 @@ fn calls_past_the_cap_of_a_step_are_told_to_the_model_and_an_action_among_them_t
     assert!(out.reply.contains("No se ejecutó: dispatch_mission") && !out.reply.contains("quedó fuera del paso"), "{}", out.reply);
 }
 
+/// Distinct, successful reads reach the high checkpoint, not the loop brake.
+fn progressing_reads(r: &Rig) -> VecDeque<String> {
+    u5_big(r);
+    (1..MAX_STEPS).map(|n| u5_calls(vec![u2_range(&r.folder, "big.rs", n.into(), n.into())])).collect()
+}
+
 #[test]
 fn an_action_called_on_the_last_step_is_named_as_not_run() {
-    // Nine steps of reading, then the launch on the step that takes no calls.
-    let read = call("list_workspaces", "{}");
+    let r = rig(&[], none());
     let launch = call("dispatch_mission", r#"{"repo":"C:/no-root","task":"arregla los tests"}"#);
-    let mut replies = vec![read.as_str(); MAX_STEPS - 1];
-    replies.push(&launch);
-    let r = rig(&replies, none());
+    let mut replies = progressing_reads(&r);
+    replies.push_back(launch);
+    *r.seq.replies.lock().unwrap() = replies;
     let out = r.aether.say("arréglalo con un agente").unwrap();
     assert_eq!(r.prompts().len(), MAX_STEPS);
+    assert!(out.reply.contains("¿Quieres que continúe?") && out.reply.contains("Fuentes consultadas"), "{}", out.reply);
     assert!(out.reply.contains("No se ejecutó: dispatch_mission — se acabaron los pasos de este turno."), "{}", out.reply);
     assert!(r.host.log.lock().unwrap().is_empty());
 }
 
 #[test]
-fn a_model_that_never_stops_calling_tools_is_cut_after_a_few_steps() {
+fn envelope_no_progress_warns_before_a_single_synthesis_only_step() {
     let r = rig(&[r#"{"say":"","calls":[{"tool":"list_workspaces","args":{}}]}"#], none());
     let out = r.aether.say("haz algo").unwrap();
-    assert_eq!(r.prompts().len(), MAX_STEPS);
-    assert!(r.prompts()[MAX_STEPS - 1].contains("These are all the tool steps you get."));
-    assert_eq!(out.reply, "No tengo nada que decir sobre eso.");
+    let prompts = r.prompts();
+    assert_eq!(prompts.len(), 5, "three calls, warning, then a reserved answer");
+    assert!(prompts[3].contains("change approach or synthesize"));
+    assert!(prompts[4].contains("These are all the tool steps you get."));
+    assert!(out.reply.contains("sin progreso") && out.reply.contains("Pendiente"), "{}", out.reply);
     assert!(r.prompts()[1].contains("list_workspaces ->"));
 }
 

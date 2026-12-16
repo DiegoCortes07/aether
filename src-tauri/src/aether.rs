@@ -106,7 +106,7 @@ pub(crate) mod console_queue;
 /// Model steps per turn. Room for an investigate-then-act request (state, history, then the action) to reach its
 /// confirmation in one turn (odd/tasks/aether-self-sufficient.md S4), and for a question about how something works in
 /// a project to be read across its files before it is answered.
-pub const MAX_STEPS: usize = 20;
+pub const MAX_STEPS: usize = 64;
 /// Calls one step runs. Every step is a whole model call (5-10 s with a fast CLI model), so independent searches and
 /// reads go together (odd/tasks/aether-haiku-latency-live-detection.md S2).
 const MAX_CALLS_PER_STEP: usize = 6;
@@ -3076,6 +3076,7 @@ impl Aether {
         let mut timeout_retried = false;
         use turn_progress::{Brake, Draft};
         let mut draft = Draft::default();
+        let mut activity = turn_progress::Progress::default();
         let interrupt = |brake, draft: &Draft, plan: &backlog::PlanTracker, sources: &response::Sources, omitted, shortened| {
             if delegation_only.is_some() { return String::new(); }
             self.interrupt_turn(brake, draft, &plan.labels(), sources, omitted, shortened, save_transcript)
@@ -3287,7 +3288,8 @@ impl Aether {
             if self.stop.load(Ordering::SeqCst) { return Ok(interrupt(Brake::Stop, &draft, &plan_tracker, &sources, omitted, shortened)); }
             self.state("pensando");
             // A successful next read is progress, regardless of the total time spent reading.
-            let last = synthesis_only || step == max_steps;
+            if step == MAX_STEPS && activity.closing.is_none() { activity.closing = Some(Brake::Checkpoint); }
+            let last = synthesis_only || step == max_steps || activity.closing.is_some();
             #[cfg(test)]
             let last = last || (step > 1 && reading_turn && !acted && TEST_FINAL_READ.with(std::cell::Cell::get));
             let limit = engine.input_limit(sticky);
@@ -3328,7 +3330,8 @@ impl Aether {
             // A model that does not see gets the images of the turn in words, inside the budget; a hop to another engine is
             // covered by the call itself (`EngineSnapshot::run_with_images`).
             let seen = if engine.blind(id, &model) { format!("\n{}\n", engine.image_text(id)) } else { String::new() };
-            let suffix = format!("{cut}{live_test}{pipelines}{github}{mcp}{window_prompt}{seen}{plan}{autonomy}{progress}{nudge}{chain}{depth}");
+            let close = if activity.closing.is_some() { turn_progress::CLOSE } else { "" };
+            let suffix = format!("{cut}{live_test}{pipelines}{github}{mcp}{window_prompt}{seen}{plan}{autonomy}{progress}{nudge}{chain}{depth}{close}");
             let window = reduced_history.as_deref().unwrap_or(history);
             let (mut prompt, base, kept) = fit_prompt(
                 &world, window, user, &mut results, &mut omitted, &mut shortened, last, user_limit,
@@ -3553,6 +3556,11 @@ impl Aether {
                 let named = unrun.iter().any(|(tool, _)| LAUNCH_TOOLS.contains(&tool.as_str()));
                 let said = if announced && !named { format!("{}\n\n{NOT_LAUNCHED}", said.trim_end()) } else { said };
                 let said = if let Some(agent) = missing_agent { format!("{said}\n\n{}", agent.note()) } else { said };
+                if let Some(reason) = activity.closing {
+                    if said != "No tengo nada que decir sobre eso." { draft.conclude(&said); }
+                    let summary = interrupt(reason, &draft, &plan_tracker, &sources, omitted, shortened);
+                    return Ok(if pre_ask_answers.is_empty() { summary } else { format!("{}\n\n{summary}", pre_ask_answers.join("\n\n")) });
+                }
                 // The final message replaces the streamed draft. Use the same complete text for
                 // the API return, event and history; progress and approval cards keep their own limits.
                 let mut text = protocol::final_answer(&sources.finish(&said, omitted, shortened));
@@ -3614,8 +3622,21 @@ impl Aether {
             let mut brake_skipped = false;
             let results_before = results.len();
             let mut read_consumed = false;
+            // All calls in this batch were generated before the model could
+            // see a warning. A new warning applies only to its next reply.
+            let mut warning_due = false;
             for (i, call) in reply.calls.iter().take(MAX_CALLS_PER_STEP).enumerate() {
                 if self.stop.load(Ordering::SeqCst) { return Ok(interrupt(Brake::Stop, &draft, &plan_tracker, &sources, omitted, shortened)); }
+                let action = turn_progress::action(&call.tool, &call.args);
+                if !warning_due && !activity.allow(action) {
+                    results.push(format!("[{step}] not run: {}\n", turn_progress::CLOSE));
+                    for pending in &reply.calls[i..] {
+                        if !READ_ONLY_TOOLS.contains(&pending.tool.as_str()) {
+                            unrun.push((clean(&pending.tool, 40), "se detuvo una repetición sin progreso".into()));
+                        }
+                    }
+                    break;
+                }
                 if reads.already_read(call) { self.skipped(|t| t.already_read += 1); continue; }
                 // The same failure again would cost a whole step to say the same: the model is told, the call is not run.
                 if let Some(why) = failed_git.blocked(call) {
@@ -3716,6 +3737,7 @@ impl Aether {
                         let (envelope, clipped) = context::tool_text_flagged(&envelope, context::TOOL_RESULT_BYTES);
                         if clipped { sources.clipped(); }
                         results.push(envelope);
+                        warning_due = activity.observe(action, &text, false);
                     },
                     ToolOutcome::Ask(question) => {
                         self.clear_offered_options();
@@ -3755,17 +3777,24 @@ impl Aether {
                 results.push(format!("[{step}] not run: only the first {MAX_CALLS_PER_STEP} calls of a step run. Left out: {}. Call them in your next reply if they are still needed.\n", names.join(", ")));
                 new_calls = true;
             }
-            if !new_calls {
+            if warning_due { results.push(format!("{}\n", turn_progress::WARNING)); }
+            if !new_calls && activity.closing.is_none() {
                 results.push(if git_skipped { "[Git calls that already failed this turn were skipped; no new evidence was retrieved.]\n" } else if session_skipped { "[Sessions that no store had this turn were skipped; no new evidence was retrieved.]\n" } else if brake_skipped { "[Session pages over the per-session limit were skipped; no new evidence was retrieved.]\n" } else { "[Repeated session_read pages or ranged read_file calls were skipped; no new evidence was retrieved.]\n" }.into());
-                // The first step that only the page brake skipped still takes calls: the index or a search is what it points to.
-                if brake_skipped && !brake_warned && !git_skipped && !session_skipped { brake_warned = true; } else { synthesis_only = true; }
+                // Give a different search or page a chance. Repeated blocked
+                // steps can never constitute evidence that work was completed.
+                if brake_warned {
+                    activity.closing = Some(Brake::Loop);
+                } else {
+                    results.push("[AETHER: No new evidence; change approach or synthesize what is verified.]\n".into());
+                    brake_warned = true;
+                }
             }
             // A step that ran something is a step that gave the model a new start for the skip warning.
             if new_calls { brake_warned = false; }
             // Near the end of the step budget the model is told how many steps that take calls are left (the last step only answers),
             // and only then (a countdown on every step is prompt weight). A turn already headed for its answer-only step is not told.
             let tool_steps_left = max_steps.saturating_sub(step + 1);
-            if results.len() > results_before && !synthesis_only && (1..=page_brake::NOTE_WHEN_LEFT).contains(&tool_steps_left) {
+            if results.len() > results_before && !synthesis_only && activity.closing.is_none() && (1..=page_brake::NOTE_WHEN_LEFT).contains(&tool_steps_left) {
                 if let Some(note) = page_brake::left_note(tool_steps_left, "steps") { results.push(format!("{note}\n")); }
             }
         }

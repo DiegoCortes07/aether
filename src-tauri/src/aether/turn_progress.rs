@@ -60,6 +60,16 @@ impl Draft {
         self.clipped |= visible.clipped;
     }
 
+    /// The final provider frame may repeat the entire visible stream or carry
+    /// its own synthesis. Do not duplicate streamed text on either path.
+    pub(super) fn conclude(&mut self, summary: &str) {
+        let summary = summary.trim();
+        if summary.is_empty() || self.text.contains(summary) { return; }
+        if summary.contains(self.text.trim()) { self.text.clear(); }
+        if !self.is_empty() { self.push("\n\n"); }
+        self.push(summary);
+    }
+
     pub(super) fn push(&mut self, text: &str) {
         let room = crate::assistant::Limits::default().output_bytes.saturating_sub(self.text.len());
         let end = text.floor_char_boundary(text.len().min(room));
@@ -84,7 +94,60 @@ impl Draft {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Brake { Stop, Idle, Checkpoint, Disconnect }
+pub(super) enum Brake { Stop, Idle, Checkpoint, Loop, Disconnect }
+
+pub(super) const WARNING: &str = "[AETHER: No new evidence in three repetitions; change approach or synthesize what is verified.]";
+pub(super) const CLOSE: &str = "[AETHER: No more tools. Give the user one summary of verified results, pending work and sources. Do not claim unfinished actions.]";
+
+/// A call that returns new evidence breaks the cycle, even with identical
+/// arguments. The ring contains only fingerprints, never content or secrets.
+#[derive(Default)]
+pub(super) struct Progress {
+    recent: Vec<(u64, u64)>,
+    warned: Option<u64>,
+    pub(super) closing: Option<Brake>,
+}
+
+fn fingerprint(value: impl std::hash::Hash) -> u64 {
+    use std::hash::Hasher;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish()
+}
+
+pub(super) fn action(name: &str, args: &serde_json::Value) -> u64 {
+    fingerprint((name, args.to_string()))
+}
+
+impl Progress {
+    /// Warn first. Only trying to start the same cycle again suppresses
+    /// dispatch; a different approach is allowed and gets a fresh window.
+    pub(super) fn allow(&mut self, next: u64) -> bool {
+        if let Some(expected) = self.warned.take() {
+            if next == expected { self.closing = Some(Brake::Loop); }
+            self.recent.clear();
+        }
+        self.closing.is_none()
+    }
+
+    pub(super) fn observe(&mut self, action: u64, text: &str, failed: bool) -> bool {
+        self.warned = None;
+        // Refusal diagnostics, elapsed times and retry counters can vary even
+        // when the same command keeps failing.
+        let failure = failed || text.starts_with("refused: ") || text.starts_with("not run:");
+        let outcome = if failure { 0 } else { fingerprint(text) };
+        if self.recent.len() == 12 { self.recent.remove(0); }
+        self.recent.push((action, outcome));
+        let n = self.recent.len();
+        for period in 1..=n / 3 {
+            if self.recent[n - 3 * period..n - period] == self.recent[n - 2 * period..] {
+                self.warned = Some(self.recent[n - period].0);
+                return true;
+            }
+        }
+        false
+    }
+}
 
 impl super::Aether {
     /// A local last step. No more provider calls or tools after Esc or a stall.
@@ -98,13 +161,21 @@ impl super::Aether {
             Brake::Stop => ("Me detuve.", "cancelado"),
             Brake::Idle => ("Me quedé sin tiempo antes de concluir.", "tiempo agotado por inactividad"),
             Brake::Checkpoint => ("Llegué al límite de pasos antes de concluir.", "límite de pasos"),
+            Brake::Loop => ("Me detuve porque las llamadas se repetían sin progreso.", "bucle"),
             Brake::Disconnect => ("Se interrumpió la conexión antes de concluir.", "conexión interrumpida"),
         };
-        let progress = !draft.is_empty() || !sources.is_empty() || !pending.is_empty();
+        let progress = !draft.is_empty() || !sources.is_empty() || !pending.is_empty()
+            || matches!(reason, Brake::Loop | Brake::Checkpoint);
         let mut head = self.stop_notice(sources, opening, limit);
         let mut tail = String::new();
         if progress {
-            if !draft.is_empty() { head.push_str("\n\n### Avance parcial (sin confirmar)\n"); }
+            if !draft.is_empty() {
+                head.push_str(if matches!(reason, Brake::Checkpoint | Brake::Loop) {
+                    "\n\n### Avance\n"
+                } else {
+                    "\n\n### Avance parcial (sin confirmar)\n"
+                });
+            }
             tail.push_str("\n\n### Pendiente");
             if pending.is_empty() { tail.push_str("\n- Completar y verificar la respuesta."); }
             for label in pending { tail.push_str(&format!("\n- {}", super::clean(label, 240))); }

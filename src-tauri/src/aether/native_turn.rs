@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use super::turn_progress::{Brake, Draft, IdleClock, IDLE_TIMEOUT};
+use super::turn_progress::{self, Brake, Draft, IdleClock, IDLE_TIMEOUT};
 /// What replaces `MAX_STEPS`: the model's own turns (`--max-turns`).
 pub(crate) const NATIVE_MAX_TURNS: u32 = MAX_STEPS as u32;
 /// How often a turn looks at the stop flag and the clock while the model runs.
@@ -326,8 +326,9 @@ struct TurnTools {
     listed: Arc<AtomicBool>,
     /// What the turn already did, so the model is not allowed to repeat it (the envelope loop's own bookkeeping).
     guards: Mutex<Guardrails>,
-    /// How many tool calls the engine lets this turn make, only when the host knows it in the unit it counts (`calls_budget`).
-    call_budget: Option<usize>,
+    /// Independent of the provider's own turn accounting; reserve a closing step.
+    progress: Mutex<turn_progress::Progress>,
+    tool_steps: usize,
     /// Streamed assistant text accumulated before a tool call (used to commit pre-Ask answers before confirmation cards).
     pre_tool_text: Mutex<String>,
     /// Substantive pre-Ask answers already published visibly before an action confirmation card.
@@ -342,14 +343,6 @@ struct TurnTools {
 }
 
 impl TurnTools {
-    /// `text` with the remaining-calls line when this was one of the last calls the engine allows (`page_brake::left_note`).
-    fn with_calls_left(&self, text: String, made: usize) -> String {
-        match self.call_budget.and_then(|budget| page_brake::left_note(budget.saturating_sub(made), "calls")) {
-            Some(note) => format!("{text} {note}"),
-            None => text,
-        }
-    }
-
     fn effect_free_tools() -> Vec<Value> {
         vec![
             json!({
@@ -507,6 +500,35 @@ impl mcp_rpc::ToolHost for TurnTools {
         }
         if self.cancel.load(Ordering::SeqCst) || self.idle.expired() { return (STOPPED_RESULT.to_owned(), true); }
         let _activity = self.idle.begin_tool();
+        let action = turn_progress::action(name, &args);
+        {
+            let mut progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+            if progress.closing.is_some() {
+                // The provider ignored the reserved answer-only step. End the
+                // run locally without dispatching or accepting another action.
+                self.cancel.store(true, Ordering::SeqCst);
+                return (format!("not run: {}", turn_progress::CLOSE), true);
+            }
+            if !progress.allow(action) { return (format!("not run: {}", turn_progress::CLOSE), true); }
+        }
+        let (mut text, failed) = self.dispatch(name, args, before);
+        if !self.cancel.load(Ordering::SeqCst) {
+            let left = self.tool_steps.saturating_sub(before + 1);
+            let mut progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+            if left == 0 {
+                progress.closing = Some(Brake::Checkpoint);
+                text.push_str(&format!(" {}", turn_progress::CLOSE));
+            } else if progress.observe(action, &text, failed) {
+                text.push_str(&format!(" {}", turn_progress::WARNING));
+            }
+            if let Some(note) = page_brake::left_note(left, "calls") { text.push_str(&format!(" {note}")); }
+        }
+        (text, failed)
+    }
+}
+
+impl TurnTools {
+    fn dispatch(&self, name: &str, args: Value, before: usize) -> (String, bool) {
         match name {
             research::INTENT => return self.research_intent(before == 0),
             OFFER_OPTIONS => return self.offer_options(&args),
@@ -517,7 +539,7 @@ impl mcp_rpc::ToolHost for TurnTools {
         // `dispatch_call` is the only gate (S8): plan mode, the delegation rule, mediation, the policy and the question.
         let call = Call { tool: name.to_owned(), args };
         if let Some(why) = self.gate.block_reason(&call) {
-            return (self.with_calls_left(format!("refused: {why}"), before + 1), true);
+            return (format!("refused: {why}"), true);
         }
         let read_only = super::READ_ONLY_TOOLS.contains(&call.tool.as_str());
         if read_only {
@@ -542,7 +564,7 @@ impl mcp_rpc::ToolHost for TurnTools {
                         "refused: El usuario pidió responder primero («{}») antes de proponer {tool}. Escribe primero tu respuesta completa para el usuario (usa herramientas de solo lectura si necesitas consultar datos) y luego vuelve a llamar a {tool}.",
                         step.label(),
                     );
-                    return (self.with_calls_left(msg, before + 1), true);
+                    return (msg, true);
                 }
             } else {
                 self.pre_tool_text.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -550,7 +572,7 @@ impl mcp_rpc::ToolHost for TurnTools {
         }
         // What the envelope loop would skip is not dispatched (no audit row, no card). A skipped read is no effect, and a skip
         // can only follow a dispatched call, which already counted in `calls`: the fallback rule (never replay) is unchanged.
-        if let Some(skipped) = self.guards.lock().unwrap_or_else(|e| e.into_inner()).skip(&call, &self.aether) { return (self.with_calls_left(skipped, before + 1), false); }
+        if let Some(skipped) = self.guards.lock().unwrap_or_else(|e| e.into_inner()).skip(&call, &self.aether) { return (skipped, false); }
         // Rows the tool writes read `mcp`; the scope ends with this call, on this (bridge) thread only.
         let _transport = crate::persistence::transport_scope("mcp");
         let mut sources = self.sources.lock().unwrap_or_else(|e| e.into_inner());
@@ -581,7 +603,7 @@ impl mcp_rpc::ToolHost for TurnTools {
                     reads.push(context::tool_text(&format!("tool: {tool} -> {text}\n"), context::TOOL_RESULT_BYTES));
                 }
                 drop(log);
-                (self.with_calls_left(text, before + 1), refused)
+                (text, refused)
             }
             ToolOutcome::Ask(question) => {
                 // `dispatch_call` already stored the `Pending` and showed the card. The turn is told to stop before the
@@ -676,7 +698,8 @@ impl Aether {
             calls: AtomicUsize::new(0),
             listed: Arc::new(AtomicBool::new(false)),
             guards: Mutex::new(Guardrails { plan: initial_plan, ..Default::default() }),
-            call_budget: calls_budget(input.engine),
+            progress: Mutex::new(turn_progress::Progress::default()),
+            tool_steps: calls_budget(input.engine).unwrap_or(usize::MAX).min(MAX_STEPS - 1),
             pre_tool_text: Mutex::new(String::new()),
             committed_answers: Mutex::new(Vec::new()),
             order_nudged: AtomicBool::new(false),
@@ -824,6 +847,7 @@ impl Aether {
             if committed.is_empty() { text } else { format!("{}\n\n{text}", committed.join("\n\n")) }
         };
         let has_draft = !input.draft.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+        let closing = host.progress.lock().unwrap_or_else(|e| e.into_inner()).closing;
         // Check only after the bridge has drained and any pending question has won. The failed
         // session may already contain the input, so the next attempt must rebuild from local history.
         let claude_disconnect = input.engine == "claude" && matches!(&result, Err(e) if e.code == "network");
@@ -850,7 +874,7 @@ impl Aether {
         if host.calls.load(Ordering::SeqCst) > 0 && !stopped_by_user && matches!(&result, Err(e) if ran_out || e.code != "cancelled") { self.record_unanswered(input, started.elapsed()); }
         // Only a rejected Codex stream can use these reads. Take them after bridge shutdown,
         // outside the provider call, and only once confirmations and cancellation have won.
-        if !stopped_by_user && !ran_out && !sources.is_empty() && matches!(&result, Err(e) if e.code == "tool_use") {
+        if closing.is_none() && !stopped_by_user && !ran_out && !sources.is_empty() && matches!(&result, Err(e) if e.code == "tool_use") {
             let reads = host.tool_log.lock().unwrap_or_else(|e| e.into_inner()).codex_reads.take();
             if let Some((turn, reads)) = turn.zip(reads) {
                 let answer = self.codex_read_answer(turn, reads, host.idle.remaining());
@@ -886,7 +910,7 @@ impl Aether {
                 // One-shot continuation when tools ran without confirmation (e.g. hide_agent / auto_create / reads)
                 // and unattended steps remain from the user's request or propose_tasks.
                 let remaining = std::mem::take(&mut host.guards.lock().unwrap_or_else(|e| e.into_inner()).plan);
-                if allow_nudge && !input.continuing && !ran_out && !stopped_by_user && !self.plan.load(Ordering::SeqCst)
+                if allow_nudge && closing.is_none() && !input.continuing && !ran_out && !stopped_by_user && !self.plan.load(Ordering::SeqCst)
                     && host.calls.load(Ordering::SeqCst) > 0 && options.is_empty()
                     && !answer.text.contains('?') && !remaining.is_empty()
                     && (remaining.has_unattended_action_or_read() || !backlog::is_substantive_pre_ask_answer(&answer.text))
@@ -932,14 +956,21 @@ impl Aether {
                 if let Some(agent) = missing_agent {
                     said = format!("{said}\n\n{}", agent.note());
                 }
-                let text = protocol::final_answer(&sources.finish(&said, false, false));
-                self.publish_tasks(Vec::new());
-                self.state("hablando");
-                self.publish_turn_say(text.clone(), true, input.save_transcript);
+                let text = if let Some(reason) = closing {
+                    let mut draft = input.draft.lock().unwrap_or_else(|e| e.into_inner());
+                    if clean_completion { draft.conclude(&said); }
+                    self.interrupt_turn(reason, &draft, &remaining.labels(), &sources, false, false, input.save_transcript)
+                } else {
+                    let text = protocol::final_answer(&sources.finish(&said, false, false));
+                    self.publish_tasks(Vec::new());
+                    self.state("hablando");
+                    self.publish_turn_say(text.clone(), true, input.save_transcript);
+                    text
+                };
                 if input.save_transcript && (!ran_out || clean_completion) {
                     if let Some(chat) = binding { chat.completed(); }
                 }
-                if stopped_by_user {
+                if stopped_by_user || closing.is_some() {
                     self.thread.portable.preserve_progress();
                     self.clear_offered_options();
                     return NativeOutcome::Done(Ok(if committed.is_empty() { text } else { format!("{}\n\n{text}", committed.join("\n\n")) }));
@@ -956,6 +987,7 @@ impl Aether {
                 let combined = if committed.is_empty() { text } else { format!("{}\n\n{text}", committed.join("\n\n")) };
                 NativeOutcome::Done(Ok(combined))
             }
+            Err(_) if closing.is_some() => NativeOutcome::Done(Ok(close(closing.unwrap()))),
             Err(_) if ran_out && (has_draft || !sources.is_empty()) => NativeOutcome::Done(Ok(close(Brake::Idle))),
             Err(e) if e.code == "max_turns" && (has_draft || !sources.is_empty()) => NativeOutcome::Done(Ok(close(Brake::Checkpoint))),
             Err(e) if e.code == "cancelled" && !ran_out => NativeOutcome::Done(Ok(close(Brake::Stop))),
@@ -1068,10 +1100,8 @@ fn bridge_exe() -> std::io::Result<PathBuf> {
     Ok(pick_bridge_exe(std::env::current_exe()?, BRIDGE_COPY.get().map(PathBuf::as_path)))
 }
 
-/// The calls the host knows an engine allows a turn, in the unit the host counts (one per `tools/call`): Codex, AGY and
-/// OpenCode, whose runners stop the CLI past `NATIVE_MAX_TURNS` x `CALLS_PER_TURN` calls. The Claude CLI and the API engines limit
-/// model turns (a turn can carry several calls) and the host cannot see those, so a call count would announce an end that is
-/// not near: no note.
+/// Provider safety ceiling when its unit is a call, not a model turn. The
+/// host's earlier checkpoint is shared across both kinds of runner.
 fn calls_budget(engine: &str) -> Option<usize> {
     crate::assistant::registry::get(engine).is_some_and(|e| e.counts_calls).then(|| NATIVE_MAX_TURNS as usize * crate::assistant_codex_native::CALLS_PER_TURN as usize)
 }
