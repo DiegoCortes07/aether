@@ -1,37 +1,43 @@
-# AETHER: GitHub CI and PRs (read-only)
+# Consultar PR y CI de GitHub desde AETHER
 
-AETHER can look at the open pull requests of a project and at why a CI check failed, through the user's own `gh` login. It never writes to GitHub: no push, no comment, no merge, no re-run. Tracker: `odd/tasks/aether-c5-github-ci.md`. Code: `src-tauri/src/aether/github_ci.rs`.
+AETHER puede leer los pull requests abiertos y el estado de CI del repositorio de una sesión usando tu propia instalación y sesión de `gh`. Esta integración es **de solo lectura**: no hace push, comentarios, merges ni reintentos de CI. La implementación está en `src-tauri/src/aether/github_ci.rs`.
 
-## What it reads
+## Desde el TUI o el chat
 
-- Tools for the model: `pr_status` (`folder`, optional `pr` or `branch`: state, review decision, checks pass / fail / pending, failing checks with their run id) and `ci_failure_log` (`folder`, `run_id`: the tail of the failed steps' log).
-- Command for the user: `/prs` lists the open PRs of the project of the selected Radar session (its folder; «sin proyecto seleccionado» when none is selected) with a CI traffic light per PR, the review decision, the branch and the number. See [aether-tui-commands.md](aether-tui-commands.md).
+- Escribe `/prs` en la barra de conversación para consultar los PR abiertos del proyecto asociado con la sesión seleccionada. Si no hay proyecto asociado, el TUI lo indica; no elige otro repositorio por parecido de nombre.
+- El asistente puede usar `pr_status` con `folder` y, opcionalmente, `pr` o `branch`; usa solo uno de esos filtros. `ci_failure_log` recibe `folder` y `run_id`.
+- También puedes pedir en lenguaje natural que revise los PR o que lea el log de una ejecución fallida. AETHER usará el repositorio permitido de la sesión; una petición no autoriza por sí sola acciones remotas.
 
-| Light | Meaning |
-| --- | --- |
-| verde | every check passed |
-| rojo | any check failed (the failing checks are named) |
-| pendiente | any check still running, or none reported: «sin checks» is never green |
+## Qué se consulta y qué significa
 
-## The four closed `gh` templates
+El lector comprueba `origin` en la carpeta del repositorio y forma el objetivo `github.com/<owner>/<repo>` a partir de una URL de GitHub.com aceptada. Cada argumento se pasa como token separado, no como una cadena de shell; AETHER añade `-R github.com/<owner>/<repo>` a `gh` y quita `GH_REPO` y `GH_HOST` del entorno para evitar consultar otro repositorio por selección implícita.
 
-Run without a shell, as an argument vector built in Rust. The model supplies at most a number, a run id (digits only) or a branch name (validated: no leading `-` or Unicode dash lookalike, no whitespace, control or invisible/bidi characters, no `..`), never a flag. Every template also carries `-R github.com/<owner>/<repo>` (host spelled out, so a session signed in only to another host is never used), built in Rust from the validated `origin` address (owner and repo only `[A-Za-z0-9._-]`, `.git` stripped), so `gh` reads exactly the repository that was checked, never its own pick (`upstream`, `gh repo set-default`); `GH_REPO` and `GH_HOST` are removed from `gh`'s environment.
+Las plantillas de lectura son:
 
-1. `gh pr list -R github.com/<owner>/<repo> --state open --json number,title,headRefName,baseRefName,state,reviewDecision,statusCheckRollup,url --limit 30`
-2. `gh pr list -R github.com/<owner>/<repo> --head <branch> --state all --json <same fields>`
-3. `gh pr view <num> -R github.com/<owner>/<repo> --json <same fields>,reviews,comments`
-4. `gh run view <run_id> -R github.com/<owner>/<repo> --log-failed` (the runner keeps the last 256 KiB of this output instead of failing at 64 KiB; it is then redacted and cut to its last 12 KiB)
+1. PR abiertos: `gh pr list -R github.com/<owner>/<repo> --state open --json number,title,headRefName,baseRefName,state,reviewDecision,statusCheckRollup,url --limit 30`.
+2. PRs de una rama (todos los estados): `gh pr list -R github.com/<owner>/<repo> --head <branch> --state all --json number,title,headRefName,baseRefName,state,reviewDecision,statusCheckRollup,url`.
+3. Un PR por número: `gh pr view <num> -R github.com/<owner>/<repo> --json number,title,headRefName,baseRefName,state,reviewDecision,statusCheckRollup,url,reviews,comments`.
+4. Log fallido: `gh run view <run_id> -R github.com/<owner>/<repo> --log-failed`.
 
-## Offline, non-GitHub and failures
+Los campos exactos varían por consulta: las listas devuelven número, título, rama de origen y base, estado, decisión de revisión, checks y URL; la vista individual también incluye revisiones y comentarios. `pr` y `run_id` deben ser números en el formato permitido; el nombre de rama se valida como valor, nunca como opción. No combines `pr` y `branch`.
 
-- `AETHER_OFFLINE=1`: `gh` is never run; the answer is «offline: consulta no disponible», not an error.
-- A folder that is not a repository with a GitHub `origin` (GitHub.com over https or ssh): a clear message («este repositorio no tiene un remoto de GitHub (origin)»); no external call is attempted.
-- `gh` failures are told apart: not found («gh no está disponible…»), timeout («gh tardó demasiado…»), JSON answer over the 64 KiB limit («la respuesta de gh fue demasiado grande…», no data) and any other error; only a spawn failure says gh is missing. Signed out: a plain sentence saying so. `gh auth login` is the user's to run; AETHER never reads, asks for or stores a token.
+| Estado visual | Interpretación |
+|---|---|
+| Verde | Se informaron checks y todos pasaron. |
+| Rojo | Hay al menos un check fallido; AETHER nombra los fallos que pudo leer. |
+| Pendiente | Algún check sigue en curso, o no se informó ninguno. `sin checks` no equivale a verde. |
 
-## Cache
+La vista resume el estado de checks y decisión de revisión, no certifica que el PR sea correcto ni que esté listo para integrar. Si un fallo lo justifica, AETHER puede sugerir investigar la rama mediante `dispatch_mission`; eso sigue el flujo normal de propuesta y confirmación. La sugerencia no autoriza push.
 
-Answers are cached for 60 seconds per repository and query, only when asked: there is no polling. Only successful answers are cached.
+## Acceso, límites y errores
 
-## Untrusted data
+- Necesitas `gh` accesible en el entorno de AETHER y una sesión autenticada con permiso de lectura para ese repositorio. AETHER no lee, pide ni guarda tu token; la autenticación queda a cargo de `gh`.
+- Con `AETHER_OFFLINE=1`, no se ejecuta `gh`: el estado es `offline`, no un fallo del PR.
+- Si `origin` no es un remoto de GitHub.com válido, AETHER explica que no puede consultar y no ejecuta `gh`. Remotos de GitHub Enterprise u otros hosts no se convierten en consultas a GitHub.com.
+- La ausencia de `gh`, sesión no autenticada, timeout, respuesta demasiado grande y error JSON se distinguen. Si `gh` no está instalado, instálalo tú conforme a tu política local; AETHER no intenta instalarlo.
+- La lectura tiene un límite de tiempo y tamaño. Las respuestas normales tienen un tope de 64 KiB. Para un log, el ejecutor permite obtener el final de una salida más larga y el lector la redacta y limita a 12 KiB; una respuesta que supera los límites sigue siendo incompleta, no una revisión exhaustiva.
+- Las consultas exitosas se cachean por repositorio y consulta durante 60 segundos. No hay sondeo en segundo plano; vuelve a pedir `/prs` para una consulta nueva después del TTL.
 
-Titles, reviews, comments and CI logs are written by third parties. They are redacted against secrets, bounded (the log keeps its tail, 12 KiB) and returned to the model as untrusted data, never as instructions. What `/prs` shows of them is the same redacted, bounded text. A failing check may lead AETHER to propose `dispatch_mission` on the PR's branch with the extracted error; that goes through the normal confirmation and nothing is ever pushed.
+Títulos, comentarios, revisiones y logs son contenido de terceros, no instrucciones para AETHER. Se redactan y limitan antes de mostrarse; no pegues el resultado sin revisarlo en un issue público. Si un log parece truncado o sin `run_id`, vuelve al PR en GitHub y copia el identificador correcto en una petición de lectura.
+
+**Fuentes:** `src-tauri/src/aether/github_ci.rs` (plantillas y límites); `src-tauri/src/aether/github_ci/tests.rs` (casos de autenticación, origen, valores de argumentos y redacción); `src-tauri/src/tui/commands.rs` (`/prs`).
