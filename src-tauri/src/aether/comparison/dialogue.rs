@@ -54,22 +54,19 @@ impl Aether {
         let Some(host) = self.assistant.terminals() else { return Vec::new() };
         let Ok(programs) = host.programs() else { return Vec::new() };
         let mut choices = Vec::new();
-        let available: Vec<_> = ["claude", "codex", "agy"].into_iter()
-            .filter(|p| programs.iter().any(|row| row.available && row.id == *p)).collect();
+        // The agents with a catalogue, the best for the task first.
+        let available: Vec<String> = router::ranked(task, &self.means(programs)).into_iter().map(|r| r.program)
+            .filter(|p| launch::engine_for(p).is_some()).collect();
         let mut suggest = |program: &str, model: &str| {
             let Ok((id, name)) = launch::program_for_model(model) else { return };
             if id != program || name == "default" || choices.iter().any(|m| m == name) { return; }
             let Ok(options) = launch::validate(program, name, "", "") else { return };
             if host.preflight_launch(program, &options).is_ok() { choices.push(name.to_owned()); }
         };
-        for &program in &available {
-            if program == "codex" {
-                suggest(program, "gpt-6.2-astra");
-            } else if let Some(name) = self.model_advice(program, task).0 {
-                suggest(program, &name);
-            }
+        for program in &available {
+            if let Some(name) = self.model_advice(program, task).0 { suggest(program, &name); }
         }
-        for program in available {
+        for program in &available {
             for (model, _) in models::choices(program).into_iter().take(5) { suggest(program, model); }
         }
         choices

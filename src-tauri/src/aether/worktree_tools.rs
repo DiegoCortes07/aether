@@ -768,7 +768,7 @@ impl Aether {
         let named = call.text("program");
         let files_text = conflicted_files.iter().take(8).cloned().collect::<Vec<_>>().join(", ");
         let task = conflict_task_line(&branch, &resolved_base.branch, &files_text);
-        let pick = match router::choose(&named, &task, &programs) {
+        let pick = match router::choose(&named, &task, &self.means(programs)) {
             Ok(p) => p,
             Err(why) => return self.refuse(TOOL, &why),
         };

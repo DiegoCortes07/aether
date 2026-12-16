@@ -1,13 +1,13 @@
-//! Which agent fits a task. Pure: the task text and the programs the host reports go in, a suggestion comes out.
+//! Which agent fits a task. Pure: the task text and what the machine has (`ranking::Means`) go in, a suggestion comes out.
 //! The user always has the last word (ADR-02: "el usuario elige y Aether sugiere").
 //!
-//! The chains are the ones decided on 2026-11-23 (docs/aether-agent-routing-decisions.md): Gentle Shell and Claude
-//! Code always come first (which of the two depends on the kind of work), Antigravity (agy) is third, Codex is fourth
-//! and OpenCode is last. Only programs the host can actually start are suggested; when the ideal one is missing the
-//! next one in that kind's chain is used, and the reason says so.
-//!
-//! "Available" here means the program can be started (`spawnable`), not that its subscription is active; whether the
-//! router should also look at the remaining quota is an open question (see docs/aether-dispatch.md).
+//! The words of the task say what kind of work it is; the agents are then compared by the public results of the model each
+//! would use for it and by the quota they have left (`ranking`). The chains decided on 2026-11-23
+//! (docs/aether-agent-routing-decisions.md) are the user's order of agents and settle what the results leave nearly even.
+//! Only programs the host can actually start are suggested; when the best one is missing the next one is used, and the
+//! reason says so.
+use super::models;
+use super::ranking::{self, Means, Pick};
 use crate::assistant::actions::spawnable;
 use crate::terminal::protocol::ProgramInfo;
 
@@ -16,7 +16,7 @@ use crate::terminal::protocol::ProgramInfo;
 pub enum Kind { Frontend, Backend, Refactor, Docs, Search, Review, General }
 
 /// A suggested program and why.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Recommendation {
     pub program: String,
     pub label: String,
@@ -26,6 +26,9 @@ pub struct Recommendation {
     pub fallback: bool,
     /// The user named the program; nothing was recommended.
     pub chosen: bool,
+    /// The best answers to the task, at most `ranking::TOP`: across every agent or, when the user named the program, the
+    /// best of that one.
+    pub top: Vec<Pick>,
 }
 
 const FRONTEND: &[&str] = &[
@@ -55,10 +58,9 @@ const REVIEW_STRONG: &[&str] = &["revisa", "revisar", "revision", "review", "dif
 /// Phrases of more than one word.
 const BACKEND_PHRASES: &[&str] = &["base de datos"];
 
-/// The chain of each kind, best first (docs/aether-agent-routing-decisions.md, "Agent chains per task"). Gentle Shell
-/// and Claude Code come first, Codex fourth and OpenCode last; the chains of documentation, quick search and review
-/// stop where the decision stops (a program outside the chain is only used when nothing in it can start).
-fn order(kind: Kind) -> &'static [&'static str] {
+/// The user's order of agents for each kind of work (docs/aether-agent-routing-decisions.md, «Orden de desempate»): what
+/// settles a near tie in the ranking. Gentle Shell and Claude Code come first, Codex fourth and OpenCode last.
+pub(super) fn order(kind: Kind) -> &'static [&'static str] {
     match kind {
         Kind::Frontend => &["claude", "gentle-shell", "agy", "codex", "opencode"],
         Kind::Backend | Kind::Refactor => &["gentle-shell", "claude", "agy", "codex", "opencode"],
@@ -128,18 +130,25 @@ fn why(kind: Kind) -> &'static str {
     }
 }
 
-/// The best program the host can start for this task, or `None` when it can start none.
-pub fn recommend(task: &str, programs: &[ProgramInfo]) -> Option<Recommendation> {
+/// The best agent of every one AETHER knows, whether this machine can start it or not.
+fn ideal(kind: Kind, role: models::Role, means: &Means) -> Option<Pick> {
+    let missing = order(kind).iter().filter(|id| !means.programs.iter().any(|p| p.id == **id))
+        .map(|id| ProgramInfo { id: (*id).to_owned(), label: ideal_label(id).to_owned(), available: false, can_resume: false });
+    let known: Vec<ProgramInfo> = means.programs.iter().cloned().chain(missing).filter(|p| spawnable(&ProgramInfo { available: true, ..p.clone() })).collect();
+    ranking::rank(kind, role, known.iter(), means).into_iter().next()
+}
+
+/// The best agents the host can start for this task, the first one ahead, or `None` when it can start none.
+pub fn recommend(task: &str, means: &Means) -> Option<Recommendation> {
     let kind = classify(task);
-    let wanted = order(kind);
-    let startable = |id: &str| programs.iter().find(|p| p.id == id && spawnable(p));
-    let (position, program) = wanted.iter().enumerate().find_map(|(i, id)| startable(id).map(|p| (i, p)))
-        // A program outside the known list (a new harness) is still better than nothing.
-        .or_else(|| programs.iter().find(|p| spawnable(p)).map(|p| (wanted.len(), p)))?;
-    let fallback = position > 0;
-    let mut reason = format!("{}: {}", program.label, why(kind));
-    if fallback { reason.push_str(&format!(" (el ideal, {}, no está disponible)", ideal_label(wanted[0]))); }
-    Some(Recommendation { program: program.id.clone(), label: program.label.clone(), kind, reason, fallback, chosen: false })
+    let role = models::role(task, kind);
+    let ranked = ranking::rank(kind, role, means.programs.iter().filter(|p| spawnable(p)), means);
+    let best = ranked.first()?;
+    let missing = ideal(kind, role, means).filter(|ideal| ideal.program != best.program);
+    let name = if best.name.is_empty() { String::new() } else { format!("{}, ", best.name) };
+    let mut reason = format!("{}: {}; {name}{}", best.label, why(kind), best.why);
+    if let Some(ideal) = &missing { reason.push_str(&format!(" (el ideal, {}, no está disponible)", ideal_label(&ideal.program))); }
+    Some(Recommendation { program: best.program.clone(), label: best.label.clone(), kind, reason, fallback: missing.is_some(), chosen: false, top: ranking::top(&ranked) })
 }
 
 /// One agent the launch choice offers for a task: its program, its label, what it is and why it stands where it does.
@@ -151,37 +160,30 @@ pub struct Ranked {
     pub why: String,
 }
 
-/// What each agent is, in one line (docs/aether-agent-routing-decisions.md, "Agent chains per task").
+/// What each agent is, in one line.
 pub fn describe(program: &str) -> &'static str {
     match program {
-        "claude" => "agente de terminal de Anthropic; el primero en interfaz, documentación y búsquedas",
-        "gentle-shell" => "arnés con subagentes por perfil y TDD; el primero en backend, refactors y revisión de diffs",
-        "agy" => "agente de Google con Gemini; la tercera opción de todas las cadenas",
-        "codex" => "agente de OpenAI (GPT-6); la cuarta opción",
-        "opencode" => "agente abierto de varios proveedores; la última opción",
+        "claude" => "agente de terminal de Anthropic",
+        "gentle-shell" => "arnés con subagentes por perfil y TDD",
+        "agy" => "agente de Google con Gemini",
+        "codex" => "agente de OpenAI",
+        "opencode" => "agente abierto de varios proveedores",
         _ => "un agente que el host de terminales puede iniciar",
     }
 }
 
-/// Every agent the host can start for `task`, best first: its kind's chain, then whatever else can start (a program the
-/// user may still name). The first one is what `recommend` picks; each says why it stands there.
-pub fn ranked(task: &str, programs: &[ProgramInfo]) -> Vec<Ranked> {
+/// Every agent the host can start for `task`, best first, each with its best model for it. The first one is what
+/// `recommend` picks; each says why it stands there.
+pub fn ranked(task: &str, means: &Means) -> Vec<Ranked> {
     let kind = classify(task);
-    let wanted = order(kind);
-    let agents: Vec<&ProgramInfo> = programs.iter().filter(|p| spawnable(p)).collect();
-    let in_chain = wanted.iter().filter_map(|id| agents.iter().find(|p| p.id == *id).copied());
-    let outside = agents.iter().filter(|p| !wanted.contains(&p.id.as_str())).copied();
-    let mut first: Option<String> = None;
-    in_chain.chain(outside).enumerate().map(|(i, p)| {
-        let why = match (i, wanted.iter().position(|id| *id == p.id)) {
-            (0, Some(0)) => why(kind).to_owned(),
-            (0, _) => format!("{} (el ideal, {}, no está disponible)", why(kind), ideal_label(wanted[0])),
-            (n, Some(_)) => format!("opción {} para este encargo: {} va antes porque {}", n + 1, first.as_deref().unwrap_or_default(), why(kind)),
-            (_, None) => "no está en la cadena de este tipo de encargo; se ofrece por si prefieres usarlo".to_owned(),
-        };
-        if i == 0 { first = Some(p.label.clone()); }
-        Ranked { program: p.id.clone(), label: p.label.clone(), description: describe(&p.id), why }
-    }).collect()
+    let mut out: Vec<Ranked> = Vec::new();
+    for pick in ranking::rank(kind, models::role(task, kind), means.programs.iter().filter(|p| spawnable(p)), means) {
+        if out.iter().any(|r| r.program == pick.program) { continue; }
+        let place = if out.is_empty() { why(kind).to_owned() } else { format!("opción {} para este encargo", out.len() + 1) };
+        let name = if pick.name.is_empty() { String::new() } else { format!("{}, ", pick.name) };
+        out.push(Ranked { description: describe(&pick.program), why: format!("{place}; {name}{}", pick.why), program: pick.program, label: pick.label });
+    }
+    out
 }
 
 /// Characters of a task named beside its recommendation: enough to tell two requests made at once apart.
@@ -214,18 +216,21 @@ fn canonical_program_alias(raw: &str) -> &str {
 }
 
 /// The user's program when they named one (it must be startable), otherwise the recommendation.
-pub fn choose(explicit: &str, task: &str, programs: &[ProgramInfo]) -> Result<Recommendation, String> {
+pub fn choose(explicit: &str, task: &str, means: &Means) -> Result<Recommendation, String> {
     let explicit = explicit.trim();
+    let programs = &means.programs;
     if explicit.is_empty() {
-        return recommend(task, programs).ok_or_else(|| crate::assistant::actions::launch::refuse_program("", programs));
+        return recommend(task, means).ok_or_else(|| crate::assistant::actions::launch::refuse_program("", programs));
     }
     let lowered = explicit.to_lowercase();
     let canonical = canonical_program_alias(&lowered);
     let program = programs.iter()
         .find(|p| (p.id == canonical || p.id.eq_ignore_ascii_case(explicit) || p.label.eq_ignore_ascii_case(explicit)) && spawnable(p))
         .ok_or_else(|| crate::assistant::actions::launch::refuse_program(canonical, programs))?;
+    let kind = classify(task);
     Ok(Recommendation {
-        program: program.id.clone(), label: program.label.clone(), kind: classify(task),
+        program: program.id.clone(), label: program.label.clone(), kind,
         reason: format!("{}: lo elegiste tú", program.label), fallback: false, chosen: true,
+        top: ranking::top_of(program, models::role(task, kind), means),
     })
 }

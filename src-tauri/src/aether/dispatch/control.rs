@@ -56,6 +56,11 @@ impl Aether {
         crate::aether::quota::remaining_from_brief(&self.quota_text())
     }
 
+    /// What a recommendation is made with: the programs the host reports, the saved profiles and the quota left.
+    pub(in crate::aether) fn means(&self, programs: Vec<crate::terminal::protocol::ProgramInfo>) -> super::ranking::Means {
+        super::ranking::Means { programs, profiles: self.profiles(), quota: self.quota_remaining() }
+    }
+
     /// The providers each of `profiles` observably uses, in the same order (`models::observed_providers`): read from the
     /// models of its roles, never from its name. A profile that is only remembered (its file is gone) says its
     /// orchestrator's and its worker's.
