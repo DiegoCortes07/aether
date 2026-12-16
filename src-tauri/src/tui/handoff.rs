@@ -75,7 +75,7 @@ pub(crate) struct Doc {
     pub(crate) title: String,
     pub(crate) text: String,
     pub(crate) who: Option<Who>,
-    /// The page for a width: a frame, a key and a click each ask for it, and a long handoff costs to lay out.
+    /// Keyed by the whole inner width, before reserving space for an optional index.
     laid: RefCell<Option<(u16, Rc<Page>)>>,
 }
 
@@ -95,7 +95,7 @@ impl Doc {
         match &*laid {
             Some((of, page)) if *of == width => page.clone(),
             _ => {
-                let page = Rc::new(page(&self.text, usize::from(width)));
+                let page = Rc::new(page(&self.text, width));
                 *laid = Some((width, page.clone()));
                 page
             }
@@ -106,6 +106,7 @@ impl Doc {
 /// The rows of a text and its sections: the name of each and the row its heading is on.
 #[derive(Debug)]
 struct Page {
+    beside: u16,
     rows: Vec<Line<'static>>,
     sections: Vec<(&'static str, usize)>,
 }
@@ -155,12 +156,15 @@ fn split(text: &str) -> Vec<(Option<usize>, String)> {
     parts
 }
 
-fn page(text: &str, width: usize) -> Page {
-    let width = width.max(1);
+fn page(text: &str, width: u16) -> Page {
     let text = text.replace('\r', "").replace('\t', "    ");
     let (text, cut) = text.strip_suffix(CUT).map_or((text.as_str(), false), |whole| (whole, true));
     let parts = split(text);
-    let mut page = Page { rows: Vec::new(), sections: Vec::new() };
+    // Section count is known before wrapping. A plain request must not alternate between
+    // a speculative narrow page and a full-width one on every draw, key or click.
+    let beside = if parts.len() >= 2 && width >= INDEX_MIN { BESIDE } else { 0 };
+    let width = usize::from(width - beside).max(1);
+    let mut page = Page { beside, rows: Vec::new(), sections: Vec::new() };
     if let [(None, body)] = parts.as_slice() {
         page.rows = markdown(body, width);
     } else {
@@ -304,30 +308,20 @@ struct Parts {
     text: Rect,
 }
 
-fn parts(body: Rect) -> Parts {
+/// The parts for `doc` and its page share the same index and wrapping decision.
+fn laid(body: Rect, doc: &Doc) -> (Parts, Rc<Page>) {
     let area = area(body);
     let inner = Rect::new(area.x + 2.min(area.width), area.y + 1.min(area.height), area.width.saturating_sub(4), area.height.saturating_sub(2));
     let top = if inner.height >= 8 { 2 } else { 0 };
     let under = Rect { y: inner.y + top, height: inner.height - top, ..inner };
-    let beside = if inner.width >= INDEX_MIN { BESIDE } else { 0 };
-    Parts {
+    let page = doc.page(inner.width);
+    let beside = page.beside;
+    let parts = Parts {
         area,
         head: Rect { height: top.min(1), ..inner },
         index: Rect { width: beside.min(INDEX), ..under },
         text: Rect { x: under.x + beside, width: under.width - beside, ..under },
-    }
-}
-
-/// The parts for `doc`, whose index is there only when it has sections to list, and its page.
-fn laid(body: Rect, doc: &Doc) -> (Parts, Rc<Page>) {
-    let mut parts = parts(body);
-    let page = doc.page(parts.text.width);
-    if page.sections.len() < 2 && parts.index.width > 0 {
-        let wide = Rect { x: parts.index.x, width: parts.text.right() - parts.index.x, ..parts.text };
-        parts.index.width = 0;
-        parts.text = wide;
-        return (parts, doc.page(wide.width));
-    }
+    };
     (parts, page)
 }
 

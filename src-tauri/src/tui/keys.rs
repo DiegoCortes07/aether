@@ -1604,7 +1604,10 @@ impl State {
         self.help_scroll = 0;
         self.help_bounds = (0, 1);
         (self.doc_sections, self.doc_at) = (Vec::new(), None);
-        self.doc = Some(doc);
+        // Always read the request afresh, but keep its formatted page if nothing changed.
+        if self.doc.as_ref() != Some(&doc) {
+            self.doc = Some(doc);
+        }
     }
 
     /// The document the open help window shows instead of the help; `None` for the help itself.
