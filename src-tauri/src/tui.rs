@@ -493,6 +493,11 @@ impl Board {
         self.host_known = true;
         let recovered = !self.host_current;
         self.host_current = true;
+        // The host reports time since last output every 250 ms. Keep the fresh sample, but the
+        // radar does not display that clock: it must not regroup the entire event feed on its own.
+        for (old, new) in self.hosted.iter_mut().zip(&hosted) {
+            if old.id == new.id { old.idle_ms = new.idle_ms; }
+        }
         if self.hosted == hosted { return recovered && self.rebuild(now); }
         // A feed link changes the display id, not the terminal the user selected.
         let selected = self.selected_terminal().map(|s| s.id.clone());
@@ -1131,6 +1136,29 @@ impl Board {
 mod tests_hosted {
     use super::*;
     use crate::terminal::protocol::SessionInfo;
+
+    #[test]
+    fn host_idle_samples_update_the_terminal_without_rebuilding_the_radar() {
+        let now = 100_000;
+        let mut host = SessionInfo { id: "active".into(), program: "claude".into(), title: "task".into(),
+            cwd: "C:/work/task".into(), linked_session_id: None, started_ms: now,
+            alive: true, exit_code: None, idle_ms: None, agents: vec![] };
+        let mut board = Board::default();
+        assert!(board.sync_hosted(vec![host.clone()], now));
+        let later = now + AGE_BUCKET_MS;
+        host.idle_ms = Some(8_000);
+        assert!(!board.sync_hosted(vec![host.clone()], later));
+        assert_eq!(board.selected_terminal().unwrap().idle_ms, host.idle_ms);
+        assert_eq!(board.bucket, now / AGE_BUCKET_MS, "an output clock alone must not rebuild the event feed");
+        board.sync(None, later);
+        assert_eq!(board.bucket, later / AGE_BUCKET_MS, "the age tick still runs");
+
+        assert!(board.host_unavailable(later));
+        host.idle_ms = Some(1);
+        assert!(board.sync_hosted(vec![host], later), "recovery must replace the stale state");
+        assert_eq!(board.rows[0].state, "host-alive");
+        assert_eq!(board.selected_terminal().unwrap().idle_ms, Some(1));
+    }
 
     #[test]
     fn host_only_detail_keeps_windows_sheet_alias_and_truthful_lifecycle() {
