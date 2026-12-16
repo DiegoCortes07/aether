@@ -85,6 +85,7 @@ use ratatui::{Frame, Terminal};
 use chat::{Panel, Submit};
 use std::collections::{HashSet, VecDeque};
 use std::io::{self, IsTerminal};
+use std::sync::Arc;
 use std::time::Duration;
 
 use guard::{Console, Guard};
@@ -422,7 +423,8 @@ struct SessionNick {
 /// change key or coverage moved, a key changed the selection, or the age bucket turned; never clones the store.
 #[derive(Default)]
 struct Board {
-    events: Vec<AgentEvent>,
+    /// Shared with the file scan so opening Changes never copies the entire radar on a keypress.
+    events: Arc<Vec<AgentEvent>>,
     /// Bounded, trusted display associations from this chat engine's remembered missions.
     mission_groups: Vec<(String, String)>,
     mission_briefs: Vec<crate::persistence::MissionBrief>,
@@ -589,7 +591,7 @@ impl Board {
     fn drop_hidden(&mut self, ids: &[String], now: u64) -> bool {
         if ids.is_empty() { return false; }
         let ids: HashSet<&str> = ids.iter().map(String::as_str).collect();
-        self.events.retain(|e| !ids.contains(e.session_id.as_str()) && !e.parent_session_id.as_deref().is_some_and(|p| ids.contains(p)));
+        Arc::make_mut(&mut self.events).retain(|e| !ids.contains(e.session_id.as_str()) && !e.parent_session_id.as_deref().is_some_and(|p| ids.contains(p)));
         self.hosted.retain(|s| !ids.contains(radar::host_row_id(s).as_str()));
         self.rebuild(now)
     }
@@ -676,7 +678,7 @@ impl Board {
         let mut dirty = now / AGE_BUCKET_MS != self.bucket && self.content.is_some();
         if let Some(m) = mirror {
             if let Some(events) = m.events {
-                self.events = events;
+                self.events = Arc::new(events);
                 dirty = true;
             }
             dirty |= self.coverage != Some(m.coverage) || self.offset_min != m.offset_min || self.content.is_none();
@@ -1145,7 +1147,7 @@ mod tests_hosted {
                 // Existing project visibility rules still apply: a sibling keeps the closed terminal listed.
                 let mut sibling = AgentEvent::new(crate::model::Agent::Claude, "sibling", now, crate::model::Kind::Prompt);
                 sibling.project = Some(host.cwd.clone());
-                board.events.push(sibling);
+                Arc::make_mut(&mut board.events).push(sibling);
                 host.alive = false;
                 host.exit_code = Some(7);
                 board.sync_hosted(vec![host.clone()], now);
@@ -1234,7 +1236,7 @@ mod tests_hosted {
             agent: "claude".into(), cwd: first.cwd.clone(), started_ms: now, ended_ms: None,
             session_id: Some("actual-session".into()) }];
         second.agents = first.agents.clone();
-        let mut board = Board { events: vec![event], coverage: Some(Coverage::Live), ..Board::default() };
+        let mut board = Board { events: vec![event].into(), coverage: Some(Coverage::Live), ..Board::default() };
         board.sync_hosted(vec![first.clone(), second.clone()], now);
         assert_eq!(board.rows.len(), 3, "ambiguous/unproven identity leaves distinct rows");
         board.selection.select_id("actual-session", &board.ids);
@@ -1245,7 +1247,7 @@ mod tests_hosted {
         second.linked_session_id = Some("independent-session".into());
         let mut other = board.events[0].clone();
         other.session_id = "independent-session".into();
-        board.events.push(other);
+        Arc::make_mut(&mut board.events).push(other);
         board.sync_hosted(vec![first, second], now);
         assert_eq!(board.rows.len(), 2, "distinct exact identities stay distinct despite identical program/cwd");
         assert_eq!(board.selected_terminal().unwrap().id, "first");
@@ -1263,7 +1265,7 @@ mod tests_hosted {
             started_ms: now, alive: true, exit_code: None, idle_ms: None, agents: vec![run] };
         let mut source = AgentEvent::new(crate::model::Agent::Claude, "source", now, crate::model::Kind::Prompt);
         source.project = Some("C:/work/repo".into());
-        let mut board = Board { events: vec![source], coverage: Some(Coverage::Live),
+        let mut board = Board { events: vec![source].into(), coverage: Some(Coverage::Live),
             mission_groups: vec![(host.agents[0].cwd.clone(), "C:/work/repo".into())], ..Board::default() };
         board.sync_hosted(vec![host.clone()], now);
         let id = "t-console".to_string();
@@ -1278,7 +1280,7 @@ mod tests_hosted {
         host.agents[0].session_id = Some("feed-console".into());
         let mut event = AgentEvent::new(crate::model::Agent::Codex, "feed-console", now, crate::model::Kind::Prompt);
         event.project = Some(host.agents[0].cwd.clone());
-        board.events.push(event);
+        Arc::make_mut(&mut board.events).push(event);
         board.sync_hosted(vec![host.clone()], now);
         assert_eq!(board.rows.len(), 2, "source and one linked console");
         assert_eq!(board.selected_session(), Some("feed-console"));
@@ -1316,11 +1318,11 @@ mod tests_hosted {
         event.project = Some(hosted.cwd.clone());
         event.kind = crate::model::Kind::Message;
         event.text = Some("history before the delayed link".into());
-        board.events = vec![event.clone()];
+        board.events = vec![event.clone()].into();
         board.rebuild(now);
         assert_eq!(board.rows.len(), 2, "without any authoritative ID, do not guess a link");
         hosted.linked_session_id = Some("feed-1".into());
-        board.events = vec![event];
+        board.events = vec![event].into();
         board.sync_hosted(vec![hosted.clone()], now);
         assert_eq!(board.rows.len(), 1, "linking must not duplicate a terminal");
         assert_eq!(board.selected_session(), Some("feed-1"));
@@ -1334,7 +1336,7 @@ mod tests_hosted {
         // …and one with an active session keeps its closed terminal, with what is known of its exit.
         let mut sibling = AgentEvent::new(crate::model::Agent::Claude, "sibling", now, crate::model::Kind::TurnEnd);
         sibling.project = Some(hosted.cwd.clone());
-        board.events.push(sibling);
+        Arc::make_mut(&mut board.events).push(sibling);
         board.rebuild(now);
         board.selection.select_id("feed-1", &board.ids);
         board.rebuild(now);
@@ -1370,7 +1372,7 @@ mod tests_hosted {
             event("hosted", "C:/work/hosted", crate::model::Kind::TurnEnd, 45 * MINUTE),
             event("recent", "C:/work/recent", crate::model::Kind::TurnEnd, 5 * MINUTE),
         ];
-        let mut board = Board { events, coverage: Some(Coverage::Live), ..Board::default() };
+        let mut board = Board { events: events.into(), coverage: Some(Coverage::Live), ..Board::default() };
         board.rebuild(now);
         let listed = |board: &Board| board.rows.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
         assert_eq!(listed(&board), ["recent"], "thirty minutes of rest and the project is gone");
@@ -1389,7 +1391,7 @@ mod tests_hosted {
         board.sync_hosted(vec![SessionInfo { alive: false, exit_code: Some(0), ..host }], now);
         assert_eq!(listed(&board), ["recent"]);
         // A session that comes back is listed again, and says that it moved.
-        board.events.push(event("asleep", "C:/work/asleep", crate::model::Kind::Prompt, 0));
+        Arc::make_mut(&mut board.events).push(event("asleep", "C:/work/asleep", crate::model::Kind::Prompt, 0));
         board.rebuild(now);
         assert_eq!(listed(&board), ["asleep", "recent"]);
         assert_eq!(board.content().unwrap().stats.unread, 1);
@@ -1419,7 +1421,7 @@ mod tests_mission_groups {
             e
         };
         for worktree_arrives_first in [false, true] {
-            let mut board = Board { events: vec![event("source", repo)], coverage: Some(Coverage::Live), ..Board::default() };
+            let mut board = Board { events: vec![event("source", repo)].into(), coverage: Some(Coverage::Live), ..Board::default() };
             board.rebuild(now);
             let source_rows = board.rows.clone();
             let header = board.content().unwrap().tree[0].id().to_owned();
@@ -1467,7 +1469,7 @@ mod tests_mission_groups {
             e.project = Some(project.into());
             e
         };
-        let mut board = Board { events: vec![event("mission", worktree), event("root", repo)], coverage: Some(Coverage::Live), ..Board::default() };
+        let mut board = Board { events: vec![event("mission", worktree), event("root", repo)].into(), coverage: Some(Coverage::Live), ..Board::default() };
         board.rebuild(now);
         let selected = board.selected_session().unwrap().to_owned();
         let actual_project = board.rows.iter().find(|r| r.id == "mission").unwrap().project.clone();
@@ -2442,7 +2444,7 @@ where
                 let until_update = if picking.is_some() { Some(until_update.map_or(PICKER_POLL, |wait| wait.min(PICKER_POLL))) } else { until_update };
                 // The radar has no pane tick of its own. While a snapshot is being grouped, check
                 // for it at the pane cadence without making the HUD or mirror run more often.
-                let until_update = if attached.is_none() && pace.pending.is_some() {
+                let until_update = if (attached.is_none() && pace.pending.is_some()) || board.changes.waiting() {
                     Some(until_update.map_or(PANE_TICK, |wait| wait.min(PANE_TICK)))
                 } else { until_update };
                 let frame_due = moving && board.motion.phase() != board.phase;
@@ -2670,7 +2672,12 @@ where
                         panel.animate();
                     }
                 }
-                if moved || streamed {
+                // Changes covers the board. Paint incoming files promptly, not animations behind them.
+                let redraw = if board.changes.is_open() {
+                    let size = terminal.size().map_err(io::Error::other)?;
+                    board.sync_changes(Rect::new(0, 0, size.width, size.height))
+                } else { moved || streamed };
+                if redraw {
                     draw(terminal, &state, shown.as_ref(), &board, &picker, panel.as_ref(), selection.as_mut(), attached.as_mut())?;
                     after_draw();
                 }
