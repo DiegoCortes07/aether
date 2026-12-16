@@ -282,7 +282,11 @@ fn http_agent() -> &'static ureq::Agent {
 
 /// One blocking request. Redirects are not followed, so the key can only ever reach the host it was sent to.
 pub(crate) fn send_request(url: &str, key: &str, body: &str, timeout: Duration, accept: &str) -> Result<ureq::Response, AssistantError> {
-    let sent = http_agent().post(url).timeout(timeout)
+    send_with_request(http_agent().post(url).timeout(timeout), key, body, accept)
+}
+
+pub(crate) fn send_with_request(request: ureq::Request, key: &str, body: &str, accept: &str) -> Result<ureq::Response, AssistantError> {
+    let sent = request
         .set("Authorization", &format!("Bearer {key}"))
         .set("Content-Type", "application/json")
         .set("Accept", accept)

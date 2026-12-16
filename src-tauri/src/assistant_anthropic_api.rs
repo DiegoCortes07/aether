@@ -113,9 +113,12 @@ fn http_agent() -> &'static ureq::Agent {
 }
 
 pub(crate) fn send(url: &str, key: &str, body: &str, timeout: Duration) -> Result<ureq::Response, AssistantError> {
-    match http_agent().post(url).timeout(timeout).set("x-api-key", key).set("anthropic-version", "2023-06-01")
-        .set("content-type", "application/json").set("accept", "text/event-stream").send_string(body)
-    {
+    send_request(http_agent().post(url).timeout(timeout), key, body)
+}
+
+pub(crate) fn send_request(request: ureq::Request, key: &str, body: &str) -> Result<ureq::Response, AssistantError> {
+    match request.set("x-api-key", key).set("anthropic-version", "2023-06-01")
+        .set("content-type", "application/json").set("accept", "text/event-stream").send_string(body) {
         Ok(r) if r.status() == 200 => Ok(r),
         Ok(r) => Err(refused(r.status(), None)),
         Err(ureq::Error::Status(code, r)) => Err(refused(code, Some(r))),

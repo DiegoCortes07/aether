@@ -24,7 +24,7 @@ use crate::assistant_deepseek::{KeySource, SpendLog};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, OnceLock};
 use std::time::{Duration, Instant};
 use stream::{Reply, ToolCall};
 
@@ -271,37 +271,45 @@ impl ApiNativeRunner {
         }
     }
 
-    /// One streamed request. The HTTP and the reading run on a thread, so a cancel or the deadline is noticed within
-    /// `WATCH_EVERY` even while the server is silent; the thread ends by itself at the request's own timeout.
-    fn request(&self, key: Option<&str>, body: &Value, cancel: &AtomicBool, deadline: Instant, on_text: &(dyn Fn(&str) + Sync)) -> Result<Reply> {
+    /// One streamed request. Network reads poll the shared idle clock so silent
+    /// streams time out and cancellation is observed without an overall deadline.
+    fn request(&self, key: Option<&str>, body: &Value, cancel: &AtomicBool,
+        idle: &crate::aether::turn_progress::IdleClock, on_text: &(dyn Fn(&str) + Sync)) -> Result<Reply> {
         enum Update { Text(String), Done(Result<Reply>) }
         let wire = self.wire;
+        let checked_idle = idle.clone();
         let check = || {
             if cancel.load(Ordering::SeqCst) { Err(wire.fail("cancelled")) }
-            else if Instant::now() >= deadline { Err(wire.fail("timeout")) }
+            else if checked_idle.expired() { Err(wire.fail("timeout")) }
             else { Ok(()) }
         };
         check()?;
         let (url, key, body) = (self.url.clone(), key.map(str::to_owned), body.to_string());
+        let idle = idle.clone();
         let abandoned = Arc::new(AtomicBool::new(false));
         let _abandon_on_exit = AbandonOnExit(abandoned.clone());
         let flag = abandoned.clone();
         let (tx, rx) = mpsc::sync_channel(8);
         std::thread::Builder::new().name("aether-native-api".into()).spawn(move || {
             let result = (|| {
-                let alive = || if flag.load(Ordering::SeqCst) { Err(wire.fail("cancelled")) } else { Ok(()) };
+                let reader_idle = idle.clone();
+                let alive = || {
+                    if flag.load(Ordering::SeqCst) { Err(wire.fail("cancelled")) }
+                    else if reader_idle.expired() { Err(wire.fail("timeout")) }
+                    else { Ok(()) }
+                };
                 alive()?;
-                let left = deadline.saturating_duration_since(Instant::now());
-                if left.is_zero() { return Err(wire.fail("timeout")); }
+                let request = stream_request(wire, &url, idle.limit());
                 let response = match wire {
-                    Wire::Anthropic => crate::assistant_anthropic_api::send(&url, key.as_deref().unwrap_or_default(), &body, left)?,
-                    Wire::OpenAi => crate::assistant_openai_api::post(&url, key.as_deref().unwrap_or_default(), &body, left, &flag)?,
-                    Wire::Deepseek => crate::assistant_deepseek::send_request(&url, key.as_deref().unwrap_or_default(), &body, left, "text/event-stream")?,
-                    // No key, so no `Authorization` header: a local server is never handed a credential.
-                    Wire::Compat(_) => crate::assistant_openai_api::post_with(&url, key.as_deref(), &body, left, &flag, wire.failer())?,
+                    Wire::Anthropic => crate::assistant_anthropic_api::send_request(request, key.as_deref().unwrap_or_default(), &body)?,
+                    Wire::Deepseek => crate::assistant_deepseek::send_with_request(request, key.as_deref().unwrap_or_default(), &body, "text/event-stream")?,
+                    // A local server never receives an Authorization header.
+                    Wire::OpenAi | Wire::Compat(_) => crate::assistant_openai_api::post_request(request, key.as_deref(), &body, &flag, wire.failer())?,
                 };
                 let mut parser = stream::parser(wire);
-                stream::read(response.into_reader(), wire, &alive, &mut *parser, &mut |text| tx.send(Update::Text(text.to_owned())).map_err(|_| wire.fail("cancelled")))?;
+                stream::read(response.into_reader(), wire, &alive, &mut *parser,
+                    &mut |text| tx.send(Update::Text(text.to_owned())).map_err(|_| wire.fail("cancelled")),
+                    &mut || idle.pulse())?;
                 parser.finish()
             })();
             let _ = tx.send(Update::Done(result)); // the receiver is gone after a cancel or the deadline
@@ -322,21 +330,23 @@ impl ApiNativeRunner {
         }
     }
 
-    fn request_with_retry(&self, key: Option<&str>, body: &Value, cancel: &AtomicBool, deadline: Instant, on_text: &(dyn Fn(&str) + Sync)) -> Result<Reply> {
+    fn request_with_retry(&self, key: Option<&str>, body: &Value, cancel: &AtomicBool,
+        idle: &crate::aether::turn_progress::IdleClock, on_text: &(dyn Fn(&str) + Sync)) -> Result<Reply> {
         let provider = match self.wire {
             Wire::Anthropic => "Anthropic API",
             Wire::Deepseek => "DeepSeek",
-            _ => return self.request(key, body, cancel, deadline, on_text),
+            _ => return self.request(key, body, cancel, idle, on_text),
         };
         let exposed = AtomicBool::new(false);
         let mut retried = false;
+        let checked_idle = idle.clone();
         let check = || {
             if cancel.load(Ordering::SeqCst) { Err(self.wire.fail("cancelled")) }
-            else if Instant::now() >= deadline { Err(self.wire.fail("timeout")) }
+            else if checked_idle.expired() { Err(self.wire.fail("timeout")) }
             else { Ok(()) }
         };
         loop {
-            match self.request(key, body, cancel, deadline, &|text| {
+            match self.request(key, body, cancel, idle, &|text| {
                 if !text.is_empty() { exposed.store(true, Ordering::SeqCst); }
                 on_text(text);
             }) {
@@ -379,6 +389,23 @@ fn wait_retry(check: &dyn Fn() -> Result<()>) -> Result<()> {
 struct AbandonOnExit(Arc<AtomicBool>);
 impl Drop for AbandonOnExit {
     fn drop(&mut self) { self.0.store(true, Ordering::SeqCst); }
+}
+
+/// A socket idle limit, never ureq's total-response deadline. The caller
+/// checks cancellation separately; its short poll interval is not a timeout
+/// for slow response headers. Reuse the same pools as the turn advances.
+fn stream_request(wire: Wire, url: &str, limit: Duration) -> ureq::Request {
+    static RADAR: OnceLock<ureq::Agent> = OnceLock::new();
+    static STANDARD: OnceLock<ureq::Agent> = OnceLock::new();
+    let radar = matches!(wire, Wire::Anthropic | Wire::Deepseek);
+    let build = || {
+        let builder = ureq::AgentBuilder::new().redirects(0).max_idle_connections_per_host(4)
+            .timeout_connect(limit).timeout_read(limit).timeout_write(limit);
+        if radar { builder.user_agent("aether-radar") } else { builder }.build()
+    };
+    if limit != crate::aether::turn_progress::IDLE_TIMEOUT { return build().post(url); }
+    let pool = if radar { &RADAR } else { &STANDARD };
+    pool.get_or_init(build).post(url)
 }
 
 fn bridge_down() -> AssistantError { AssistantError::new("provider", "No se pudo usar las herramientas de AETHER") }
@@ -475,10 +502,10 @@ impl NativeRunner for ApiNativeRunner {
     fn run_with_history(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync), history: &[HistoryTurn]) -> Result<NativeAnswer> {
         let wire = self.wire;
         let started = Instant::now();
-        let deadline = started + req.idle.limit();
+        let idle = &req.idle;
         let check = || {
             if cancel.load(Ordering::SeqCst) { Err(wire.fail("cancelled")) }
-            else if Instant::now() >= deadline { Err(wire.fail("timeout")) }
+            else if idle.expired() { Err(wire.fail("timeout")) }
             else { Ok(()) }
         };
         check()?;
@@ -486,7 +513,8 @@ impl NativeRunner for ApiNativeRunner {
         // What the engine chose for this turn, held to the same table the provider checks: an unknown effort never reaches the request.
         let model = req.model.map(|m| models::canonical(wire.engine(), m)).filter(|m| valid_model(m)).unwrap_or(&self.model);
         let effort = req.effort.and_then(|e| models::find_effort(wire.engine(), model, e)).or(self.effort.as_deref());
-        let mut bridge = Bridge::open(&req.mcp_config, deadline.saturating_duration_since(Instant::now()))?;
+        let mut bridge = Bridge::open(&req.mcp_config, idle.remaining())?;
+        idle.pulse();
         let mut messages = Vec::new();
         let (mut total, mut reported, mut tool_turns) = (Usage::default(), None, 0u32);
         let mut preserved_text = String::new();
@@ -494,7 +522,9 @@ impl NativeRunner for ApiNativeRunner {
         loop {
             check()?;
             // Listed again for every request: a plan-mode toggle changes what the model may see (S2).
-            let (tools, names) = self.convert(&bridge.tools()?);
+            let listed = bridge.tools()?;
+            idle.pulse();
+            let (tools, names) = self.convert(&listed);
             check()?;
             if messages.is_empty() {
                 messages = self.prior_messages(model, history, &names);
@@ -502,7 +532,7 @@ impl NativeRunner for ApiNativeRunner {
             }
             let mut body = self.body(model, effort, req.system, &tools, &messages);
             if text_only { body["tool_choice"] = json!({"type":"none"}); }
-            let reply = self.request_with_retry(key.as_deref(), &body, cancel, deadline, on_text)?;
+            let reply = self.request_with_retry(key.as_deref(), &body, cancel, idle, on_text)?;
             sum(&mut total, &reply.usage);
             reported = reply.model.clone().or(reported);
             self.record_spend(model, &reply.usage);
@@ -517,7 +547,7 @@ impl NativeRunner for ApiNativeRunner {
                         return Err(AssistantError::new("invalid", "Anthropic terminó el turno sin texto. Pide un resumen de los pasos realizados antes de repetir la acción."));
                     }
                     // Keep the tool results intact, not the silent assistant message. Ask once
-                    // for a final answer within the original deadline, never for another action.
+                    // for a final answer while the shared idle window remains live, never for another action.
                     messages.push(json!({"role":"user","content":"Continúa con la respuesta final en texto para el usuario, basándote en los resultados disponibles. No repitas acciones ni inventes resultados."}));
                     text_only = true;
                     continue;
@@ -541,11 +571,13 @@ impl NativeRunner for ApiNativeRunner {
             for ToolCall { id, name, args } in reply.calls {
                 // A call that asked the user (S3) or the user's stop sets `cancel`: the calls queued behind it are not made.
                 check()?;
+                idle.pulse();
                 let result = match args {
-                    Some(args) => bridge.call(&name, args, allow_images)?,
-                    None => ToolResult { text: BAD_ARGUMENTS.to_owned(), is_error: true, images: Vec::new() },
+                    Some(args) => bridge.call(&name, args, allow_images),
+                    None => Ok(ToolResult { text: BAD_ARGUMENTS.to_owned(), is_error: true, images: Vec::new() }),
                 };
-                results.push((id, result));
+                idle.pulse();
+                results.push((id, result?));
             }
             check()?;
             messages.extend(self.results(model, results));

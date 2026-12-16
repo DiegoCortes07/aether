@@ -197,7 +197,10 @@ fn http_agent() -> &'static ureq::Agent {
 
 /// `post` for any OpenAI-compatible server: no `key` sends no `Authorization` header at all, and `fail` words the errors.
 pub(crate) fn post_with(endpoint: &str, key: Option<&str>, body: &str, timeout: Duration, abandoned: &AtomicBool, fail: Fail) -> Result<ureq::Response, AssistantError> {
-    let mut request = http_agent().post(endpoint).timeout(timeout);
+    post_request(http_agent().post(endpoint).timeout(timeout), key, body, abandoned, fail)
+}
+
+pub(crate) fn post_request(mut request: ureq::Request, key: Option<&str>, body: &str, abandoned: &AtomicBool, fail: Fail) -> Result<ureq::Response, AssistantError> {
     if let Some(key) = key { request = request.set("Authorization", &format!("Bearer {key}")); }
     let request = request.set("Content-Type", "application/json").set("Accept", "text/event-stream");
     check_abandoned(abandoned, fail)?;

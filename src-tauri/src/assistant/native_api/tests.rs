@@ -781,7 +781,47 @@ fn a_run_that_starts_cancelled_sends_nothing() {
     assert!(mock.requests().is_empty());
 }
 
-// ---- (f) wall clock ----
+// ---- (f) idle window ----
+
+#[test]
+fn native_idle_budget_renews_within_one_http_response() {
+    use std::io::Write;
+    let http = Server::http("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1/chat", http.server_addr());
+    let server = std::thread::spawn(move || {
+        let request = http.recv_timeout(Duration::from_secs(4)).unwrap().unwrap();
+        let mut writer = request.into_writer();
+        let part = chunk(json!({"content":"tick "}), Value::Null);
+        let end = chunk(json!({}), json!("stop")) + &usage_chunk(4, 5) + "data: [DONE]\r\n\r\n";
+        write!(writer, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n", part.len() * 5 + end.len()).unwrap();
+        for _ in 0..5 {
+            if writer.write_all(part.as_bytes()).and_then(|_| writer.flush()).is_err() { return; }
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        let _ = writer.write_all(end.as_bytes()).and_then(|_| writer.flush());
+    });
+    let cancel = Arc::new(AtomicBool::new(false));
+    let bridge = Bridge::start(cancel.clone(), false);
+    let req = NativeRequest { system: "S", prompt: "P", mcp_config: bridge.config(), max_turns: 2,
+        idle: Duration::from_secs(1).into(), model: None, effort: None, images: &[] };
+    let result = runner(Wire::OpenAi, &url, None).run_native(&req, &cancel, &|_| {});
+    server.join().unwrap();
+    assert_eq!(result.unwrap().text.trim(), "tick tick tick tick tick");
+}
+
+#[test]
+fn native_idle_budget_renews_after_each_tool_exchange() {
+    let wire = Wire::OpenAi;
+    let step = |body| Step { status: 200, body, delay: Duration::from_millis(400) };
+    let r = run(wire, vec![
+        step(calls(wire, "", "first", "echo", &[r#"{"msg":"first"}"#], 1, 1)),
+        step(calls(wire, "", "next", "echo", &[r#"{"msg":"next"}"#], 1, 1)),
+        step(says(wire, "complete", 1, 1)),
+    ], Setup { wall_clock: Duration::from_secs(1), ..setup() });
+    assert_eq!(code(&r), "ok");
+    assert_eq!(r.result.unwrap().text, "complete");
+    assert_eq!(r.tool_calls.len(), 2);
+}
 
 #[test]
 fn the_wall_clock_ends_the_run_with_a_timeout() {

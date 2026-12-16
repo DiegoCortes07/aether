@@ -35,7 +35,7 @@ pub(super) struct Reply {
 }
 
 pub(super) trait Parser {
-    fn frame(&mut self, data: &str, emit: &mut dyn FnMut(&str) -> Result<()>) -> Result<()>;
+    fn frame(&mut self, data: &str, emit: &mut dyn FnMut(&str) -> Result<()>) -> Result<bool>;
     fn finish(self: Box<Self>) -> Result<Reply>;
 }
 
@@ -60,9 +60,10 @@ fn generation_limit(fail: Fail) -> AssistantError {
     error
 }
 
-/// Reads `reader` as server-sent events and hands each frame's data to `parser`; `check` runs before every line so a
-/// cancel or the deadline is seen between lines. The body must end on a blank line (a cut frame is `truncated`).
-pub(super) fn read(reader: impl Read, wire: Wire, check: &dyn Fn() -> Result<()>, parser: &mut dyn Parser, emit: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
+/// Report only valid, meaningful response frames, never an SSE comment or a
+/// partial line. The body must end on a blank line; a cut frame is truncated.
+pub(super) fn read(reader: impl Read, wire: Wire, check: &dyn Fn() -> Result<()>, parser: &mut dyn Parser,
+    emit: &mut dyn FnMut(&str) -> Result<()>, progress: &mut dyn FnMut()) -> Result<()> {
     let fail = wire.failer();
     let mut reader = BufReader::new(reader);
     let (mut line, mut data) = (Vec::new(), String::new());
@@ -84,7 +85,7 @@ pub(super) fn read(reader: impl Read, wire: Wire, check: &dyn Fn() -> Result<()>
         if text.is_empty() {
             if !data.is_empty() {
                 let frame = std::mem::take(&mut data);
-                parser.frame(frame.strip_suffix('\n').unwrap_or(&frame), emit)?;
+                if parser.frame(frame.strip_suffix('\n').unwrap_or(&frame), emit)? { progress(); }
             }
         } else if let Some(field) = text.strip_prefix("data:") {
             let field = field.strip_prefix(' ').unwrap_or(field);
@@ -162,7 +163,7 @@ impl Messages {
 }
 
 impl Parser for Messages {
-    fn frame(&mut self, data: &str, emit: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
+    fn frame(&mut self, data: &str, emit: &mut dyn FnMut(&str) -> Result<()>) -> Result<bool> {
         let fail = self.fail;
         let invalid = || fail("invalid");
         let v: Value = serde_json::from_str(data).map_err(|_| invalid())?;
@@ -170,6 +171,7 @@ impl Parser for Messages {
         if self.ended && kind != "ping" { return Err(invalid()); }
         let index = v["index"].as_u64();
         let current = self.blocks.len().checked_sub(1);
+        let mut meaningful = false;
         match kind {
             "ping" => {}
             "error" if crate::assistant::overflow::is_error(&v["error"]) => return Err(crate::assistant::overflow::error()),
@@ -185,6 +187,7 @@ impl Parser for Messages {
                 self.model = message["model"].as_str().filter(|m| !m.is_empty()).map(str::to_owned);
                 self.usage(&message["usage"])?;
                 self.started = true;
+                meaningful = true;
             }
             "content_block_start" if self.started && !self.open && index == Some(self.blocks.len() as u64) && self.stop.is_none() => {
                 let block = &v["content_block"];
@@ -208,31 +211,42 @@ impl Parser for Messages {
                     other => return Err(self.foreign(other)),
                 };
                 self.blocks.push(made);
+                meaningful = true;
             }
             "content_block_delta" if self.open && index == current.map(|i| i as u64) => {
                 let delta = &v["delta"];
                 let kind = delta["type"].as_str().ok_or_else(invalid)?;
                 let bytes = &mut self.bytes;
                 match (self.blocks.last_mut(), kind) {
-                    (Some(Block::Text(text)), "text_delta") => append(text, bytes, delta["text"].as_str().ok_or_else(invalid)?, fail, emit)?,
+                    (Some(Block::Text(text)), "text_delta") => {
+                        let piece = delta["text"].as_str().ok_or_else(invalid)?;
+                        meaningful = !piece.is_empty();
+                        append(text, bytes, piece, fail, emit)?;
+                    }
                     (Some(Block::Thinking { text, .. }), "thinking_delta") => {
                         let piece = delta["thinking"].as_str().ok_or_else(invalid)?;
                         *bytes += piece.len();
                         if *bytes > OUTPUT_CAP { return Err(fail("oversize")); }
                         text.push_str(piece);
+                        meaningful = !piece.is_empty();
                     }
-                    (Some(Block::Thinking { signature, .. }), "signature_delta") => signature.push_str(delta["signature"].as_str().ok_or_else(invalid)?),
+                    (Some(Block::Thinking { signature, .. }), "signature_delta") => {
+                        let piece = delta["signature"].as_str().ok_or_else(invalid)?;
+                        signature.push_str(piece);
+                        meaningful = !piece.is_empty();
+                    }
                     (Some(Block::Tool { json, .. }), "input_json_delta") => {
                         let piece = delta["partial_json"].as_str().ok_or_else(invalid)?;
                         *bytes += piece.len();
                         if *bytes > OUTPUT_CAP { return Err(fail("oversize")); }
                         json.push_str(piece);
+                        meaningful = !piece.is_empty();
                     }
                     (Some(Block::Text(_)), "citations_delta") => {}
                     _ => return Err(invalid()),
                 }
             }
-            "content_block_stop" if self.open && index == current.map(|i| i as u64) => self.open = false,
+            "content_block_stop" if self.open && index == current.map(|i| i as u64) => { self.open = false; meaningful = true; }
             "message_delta" if self.started && !self.open => {
                 let reason = v["delta"]["stop_reason"].as_str();
                 // An empty message is only meaningful as an end_turn, and still needs message_stop.
@@ -247,11 +261,12 @@ impl Parser for Messages {
                     _ => return Err(invalid()),
                 }
                 self.usage(&v["usage"])?;
+                meaningful = reason.is_some();
             }
-            "message_stop" if self.stop.is_some() && !self.open => self.ended = true,
+            "message_stop" if self.stop.is_some() && !self.open => { self.ended = true; meaningful = true; }
             _ => return Err(invalid()),
         }
-        Ok(())
+        Ok(meaningful)
     }
 
     fn finish(self: Box<Self>) -> Result<Reply> {
@@ -310,13 +325,13 @@ impl Chat {
 }
 
 impl Parser for Chat {
-    fn frame(&mut self, data: &str, emit: &mut dyn FnMut(&str) -> Result<()>) -> Result<()> {
+    fn frame(&mut self, data: &str, emit: &mut dyn FnMut(&str) -> Result<()>) -> Result<bool> {
         let fail = self.fail;
         let invalid = || fail("invalid");
         if self.done { return Err(invalid()); }
         if data.trim() == "[DONE]" {
             self.done = true;
-            return Ok(());
+            return Ok(true);
         }
         let v: Value = serde_json::from_str(data).map_err(|_| invalid())?;
         if !v["error"].is_null() || v["type"] == "error" {
@@ -336,18 +351,23 @@ impl Parser for Chat {
             }.with_derived_miss();
         } else if !reported.is_null() { return Err(invalid()); }
         let choices = v["choices"].as_array().ok_or_else(invalid)?;
-        let [choice] = choices.as_slice() else { return if choices.is_empty() && reported.is_object() { Ok(()) } else { Err(invalid()) }; };
+        let [choice] = choices.as_slice() else { return if choices.is_empty() && reported.is_object() { Ok(false) } else { Err(invalid()) }; };
         if choice["index"].as_u64().unwrap_or(0) != 0 || self.finish.is_some() && !choice["delta"].as_object().is_none_or(Map::is_empty) { return Err(invalid()); }
         let delta = &choice["delta"];
         if !delta.is_object() { return Err(invalid()); }
+        let mut meaningful = false;
         if !delta["function_call"].is_null() { return Err(fail("tool_use")); }
         if !delta["refusal"].is_null() && delta["refusal"].as_str() != Some("") { return Err(invalid()); }
-        if let Some(text) = delta["content"].as_str() { append(&mut self.text, &mut self.bytes, text, fail, emit)?; }
+        if let Some(text) = delta["content"].as_str() {
+            meaningful |= !text.is_empty();
+            append(&mut self.text, &mut self.bytes, text, fail, emit)?;
+        }
         else if !delta["content"].is_null() { return Err(invalid()); }
         if let Some(thought) = delta["reasoning_content"].as_str() {
             self.bytes += thought.len();
             if self.bytes > OUTPUT_CAP { return Err(fail("oversize")); }
             self.reasoning.push_str(thought);
+            meaningful |= !thought.is_empty();
         }
         match &delta["tool_calls"] {
             Value::Null => {}
@@ -356,24 +376,25 @@ impl Parser for Chat {
                 if item.get("type").is_some_and(|t| t.as_str() != Some("function")) || item.get("custom").is_some() { return Err(fail("tool_use")); }
                 let index = item["index"].as_u64().filter(|i| *i < MAX_CALLS).ok_or_else(invalid)?;
                 let call = self.calls.entry(index).or_default();
-                if let Some(id) = item["id"].as_str().filter(|s| !s.is_empty()) { call.id = id.to_owned(); }
-                if let Some(name) = item["function"]["name"].as_str().filter(|s| !s.is_empty()) { call.name = name.to_owned(); }
+                if let Some(id) = item["id"].as_str().filter(|s| !s.is_empty()) { call.id = id.to_owned(); meaningful = true; }
+                if let Some(name) = item["function"]["name"].as_str().filter(|s| !s.is_empty()) { call.name = name.to_owned(); meaningful = true; }
                 if let Some(piece) = item["function"]["arguments"].as_str() {
                     self.bytes += piece.len();
                     if self.bytes > OUTPUT_CAP { return Err(fail("oversize")); }
                     call.args.push_str(piece);
+                    meaningful |= !piece.is_empty();
                 }
             },
             _ => return Err(invalid()),
         }
         match choice["finish_reason"].as_str() {
             None if choice["finish_reason"].is_null() => {}
-            Some("stop" | "tool_calls") => self.finish = choice["finish_reason"].as_str().map(str::to_owned),
+            Some("stop" | "tool_calls") => { self.finish = choice["finish_reason"].as_str().map(str::to_owned); meaningful = true; }
             Some("length") => return Err(generation_limit(fail)),
             Some("function_call") => return Err(fail("tool_use")),
             _ => return Err(invalid()),
         }
-        Ok(())
+        Ok(meaningful)
     }
 
     fn finish(self: Box<Self>) -> Result<Reply> {
