@@ -46,7 +46,7 @@ fn provenance_is_bounded_sanitized_and_distinguishes_discovery_from_content() {
 #[test]
 fn source_rows_have_a_hard_turn_bound_and_ignore_unknown_tools() {
     let mut sources = Sources::default();
-    for id in 1..100 {
+    for id in 1..=(super::super::MAX_STEPS * 3 + 20) {
         let mut c = call("memory_search");
         c.args["project"] = serde_json::json!(format!("proj-{id}"));
         sources.record(&c, &serde_json::json!({"state":"available","rows":[{"id":id}]}).to_string());

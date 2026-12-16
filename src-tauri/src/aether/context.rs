@@ -43,6 +43,7 @@ pub(super) const TOOL_RESULT_BYTES: usize = 12_000;
 #[derive(Clone, Copy)]
 pub(crate) struct Budget {
     pub limit: usize,
+    pub results_limit: usize,
     pub history_scale: usize,
     pub reply: usize,
     pub margin: usize,
@@ -52,7 +53,7 @@ pub(crate) struct Budget {
 
 impl From<usize> for Budget {
     fn from(limit: usize) -> Self {
-        Self { limit, history_scale: limit, reply: limit / 32, margin: limit / 32, catalog: 0, persistent_chat: false }
+        Self { limit, results_limit: limit, history_scale: limit, reply: limit / 32, margin: limit / 32, catalog: 0, persistent_chat: false }
     }
 }
 

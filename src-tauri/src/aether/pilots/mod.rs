@@ -92,7 +92,13 @@ impl Exchange {
 
 impl Peer {
     fn spawn(script: &'static str) -> Result<Self> {
-        let mut command = Command::new("node");
+        let node = std::env::var_os("PATH")
+            .and_then(|paths| std::env::split_paths(&paths).find_map(|dir| {
+                let candidate = dir.join(if cfg!(windows) { "node.exe" } else { "node" });
+                candidate.is_file().then_some(candidate)
+            }))
+            .unwrap_or_else(|| std::path::PathBuf::from("node"));
+        let mut command = Command::new(node);
         command.env_clear().args(["-e", script]);
         // Windows needs SystemRoot to load system libraries. No provider home.
         if let Some(root) = std::env::var_os("SystemRoot") { command.env("SystemRoot", root); }

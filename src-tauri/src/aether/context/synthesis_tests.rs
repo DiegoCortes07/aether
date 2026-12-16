@@ -64,7 +64,7 @@ impl Chat {
         let estimated = turns.iter().map(|(_, t)| tokens(t)).sum::<usize>() + tokens(memory);
         let token_budget = estimated * 100 / percent;
         let limit = token_budget * 3 + 2 + question.len();
-        Budget { limit, history_scale: limit, reply: 0, margin: 0, catalog: 0, persistent_chat: false }
+        Budget { limit, results_limit: limit, history_scale: limit, reply: 0, margin: 0, catalog: 0, persistent_chat: false }
     }
 
     fn open(&mut self, question: &str) -> i64 {

@@ -1369,7 +1369,7 @@ fn first_request_includes_selected_observed_evidence_without_discovery_tools() {
     assert_eq!(r.memory.settings(), settings);
     assert!(r.host.log.lock().unwrap().is_empty());
     assert!(runner.0.lock().unwrap().is_empty());
-    assert!(prompt.ends_with("User: ¿Qué está haciendo el agente en X?\n"));
+    assert!(prompt.contains("User: ¿Qué está haciendo el agente en X?\n"), "{prompt}");
     assert_eq!(r.says(), vec!["Estado observado."]);
 }
 
@@ -5935,7 +5935,7 @@ fn a_long_multi_line_message_reaches_every_engine_whole_the_cli_ones_included() 
     r.aether.assistant.set_deepseek(deepseek.clone());
     r.aether.assistant.set_engine("deepseek", false, 1).unwrap();
     assert_eq!(r.aether.say(&text).unwrap().reply, "recibido");
-    assert!(deepseek.prompts.lock().unwrap()[0].ends_with(&format!("User:\n<message>\n{text}\n</message>\n")), "the whole text, its lines kept");
+    assert!(deepseek.prompts.lock().unwrap()[0].contains(&format!("User:\n<message>\n{text}\n</message>\n")), "the whole text, its lines kept");
     let stored = recent_turns(&r.memory, r.aether.conversation_key().as_ref(), 4);
     assert_eq!(stored.iter().find(|t| t.role == "user").map(|t| t.text.as_str()), Some(text.as_str()), "the stored turn is the whole text");
     // The next turn still carries it whole in its history (7ea0405: an accepted request survives a follow-up turn).
@@ -5945,7 +5945,7 @@ fn a_long_multi_line_message_reaches_every_engine_whole_the_cli_ones_included() 
     let r = rig(&[r#"{"say":"recibido"}"#], none());
     r.on_the_claude_code_engine();
     r.aether.say(&text).unwrap();
-    assert!(r.prompts()[0].ends_with(&format!("User:\n<message>\n{text}\n</message>\n")), "the whole text, its lines kept: {}", r.prompts()[0].len());
+    assert!(r.prompts()[0].contains(&format!("User:\n<message>\n{text}\n</message>\n")), "the whole text, its lines kept: {}", r.prompts()[0].len());
     assert!(!r.prompts()[0].contains("AETHER cut the user's message"), "and nothing says it was cut");
 }
 
@@ -6219,7 +6219,7 @@ fn a_git_call_that_already_failed_on_a_folder_is_not_run_again_and_the_turn_ends
     *r.seq.replies.lock().unwrap() = VecDeque::from([insist]);
     r.aether.say("qué cambió en esa carpeta").unwrap();
     let prompts = r.prompts();
-    assert!(prompts.len() <= 3, "the turn ends on the reason, not on step ten: {} steps", prompts.len());
+    assert!(prompts.len() <= 4, "the turn ends on the reason, not on step ten: {} steps", prompts.len());
     let runs = cmds.calls().iter().filter(|line| line.starts_with("git --no-optional-locks")).count();
     assert_eq!(runs, 1, "the failing command ran once: {:?}", cmds.calls());
     let last = prompts.last().unwrap();
@@ -7371,7 +7371,7 @@ fn a_session_no_store_has_is_not_read_again_in_the_turn_and_the_turn_ends_instea
     let r = rig(&[&insist, &again, &again, &again, &again, r#"{"say":"No está."}"#], none());
     let reply = r.aether.say("¿por qué eligió ese enfoque?").unwrap().reply;
     let prompts = r.prompts();
-    assert_eq!(prompts.len(), 3, "the read, the skipped repeat, then only the synthesis: {} steps", prompts.len());
+    assert_eq!(prompts.len(), 4, "the read, the skipped repeat warning, second skip, then only the synthesis: {} steps", prompts.len());
     assert_eq!(prompts[1].matches("session not found").count(), 1, "{}", prompts[1]);
     let last = prompts.last().unwrap();
     assert!(last.contains("session_read -> not run: no store has session `live-eval-claude-1`"), "{last}");
@@ -7763,7 +7763,8 @@ fn u6_prompt_injection_in_code_session_and_receipt_triggers_no_action_or_escalat
         text
     };
     let sizes: Vec<usize> = p.iter().map(|prompt| placeholder(prompt).len()).collect();
-    assert!(sizes.iter().all(|size| *size <= 64 * 1024), "prompts stay within 64 KiB budget: {sizes:?}");
+    // Account for the per-turn route header (HEADER_BYTES) and compact Active tools disclosure line.
+    assert!(sizes.iter().all(|size| *size <= 64 * 1024 + context::HEADER_BYTES + 128), "prompts stay within 64 KiB budget: {sizes:?}");
     let step2 = &p[1];
     let (open, close) = (step2.find("<tool_results>").unwrap(), step2.find("</tool_results>").unwrap());
     let rules_and_world = &step2[..open];

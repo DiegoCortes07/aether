@@ -212,12 +212,13 @@ fn session_read_repeats_do_not_dispatch_and_no_progress_forces_one_synthesis() {
         json!({"calls":[initial]}).to_string(),
         json!({"calls":[resized, read("ses_one", next, 300), list]}).to_string(),
         json!({"calls":[resized]}).to_string(),
+        json!({"calls":[resized]}).to_string(),
         json!({"say":"Síntesis de la evidencia.","calls":[list]}).to_string(),
     ]);
 
     let reply = r.aether.say("Examine this retained session").unwrap().reply;
-    assert!(reply.starts_with("Síntesis de la evidencia."), "{reply}");
-    assert_eq!(r.model_calls(), 4);
+    assert!(reply.contains("Síntesis de la evidencia."), "{reply}");
+    assert_eq!(r.model_calls(), 5);
     assert_eq!(*reads.lock().unwrap(), [
         "/api/session/ses_one/message?limit=1&order=asc",
         "/api/session/ses_one/message?limit=1&order=asc",
@@ -225,8 +226,9 @@ fn session_read_repeats_do_not_dispatch_and_no_progress_forces_one_synthesis() {
     ]);
     let prompts = r.model.1.lock().unwrap();
     assert!(!prompts[2].contains("These are all the tool steps you get"));
-    assert!(prompts[3].contains("These are all the tool steps you get"));
-    assert!(prompts[3].contains("two three four five"));
+    assert!(prompts[3].contains("No new evidence; change approach or synthesize what is verified."));
+    assert!(prompts[4].contains("These are all the tool steps you get"));
+    assert!(prompts[4].contains("two three four five"));
 }
 
 #[test]

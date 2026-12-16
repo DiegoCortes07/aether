@@ -4873,8 +4873,9 @@ fn a_pasted_or_dropped_image_path_becomes_a_chip_and_other_paths_stay_text() {
     let other = other.to_string_lossy().into_owned();
     let (_, said, images) = said_images_run(vec![Some(press(KeyCode::Char('i'))), None, Some(Event::Paste(format!("\"{path}\" {other}"))), None, Some(press(KeyCode::Enter))]);
     assert_eq!((said, images), (vec!["[Imagen #1] [Imagen #2]".to_owned()], vec![vec![path.clone(), other]]));
-    // A text file, or a relative or missing path, is text.
-    for paste in [notes.to_string_lossy().into_owned(), "captura.png".to_owned(), dir.join("no-esta.png").to_string_lossy().into_owned()] {
+    // A text file, or a relative or missing path, is text (prefix avoids `/` being parsed as a slash command on Unix).
+    for path in [notes.to_string_lossy().into_owned(), "captura.png".to_owned(), dir.join("no-esta.png").to_string_lossy().into_owned()] {
+        let paste = format!("ver {path}");
         let (_, said, images) = said_images_run(vec![Some(press(KeyCode::Char('i'))), None, Some(Event::Paste(paste.clone())), None, Some(press(KeyCode::Enter))]);
         assert_eq!((said, images), (vec![paste.clone()], vec![Vec::<String>::new()]), "{paste}");
     }

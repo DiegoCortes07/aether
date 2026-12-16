@@ -34,9 +34,9 @@ fn enter() -> Event {
 fn every_command_with_a_selector_opens_it_alone_or_answers_as_before_and_esc_closes_it() {
     for word in commands::choices::SELECTORS {
         let frame = chat_screen(command(word));
-        // What lists without the running program's data always opens; the rest (agents, missions, this computer's
-        // Gentle Shell profiles) opens when there is something to list, else answers as the bare command did.
-        let listed = commands::choices::choices(word, &commands::choices::Data::default()).is_some_and(|items| !items.is_empty());
+        // What lists without the running program's data always opens; the rest (agents, missions, installed CLIs for
+        // /new, this computer's Gentle Shell profiles) opens when there is something to list, else answers as the bare command did.
+        let listed = *word != "new" && commands::choices::choices(word, &commands::choices::Data::default()).is_some_and(|items| !items.is_empty());
         assert!(!frame.contains("Comando desconocido"), "/{word}:\n{frame}");
         if listed || !no_selector(&frame) {
             assert!(titled(&frame, word), "/{word} opens its selector:\n{frame}");

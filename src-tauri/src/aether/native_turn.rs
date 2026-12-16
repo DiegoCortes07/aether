@@ -1278,7 +1278,11 @@ impl Aether {
             let window = self.computer_access(native.id, &native.model);
             let read_only = gate.is_read_only_only() || self.plan.load(Ordering::SeqCst);
             let catalog = TurnTools::catalog(read_only, &catalogs, window.as_ref(), attempt == 0 && research.is_some());
-            let active = context::active_tools(catalog.iter().filter_map(|t| t["name"].as_str()), &gate);
+            let has_image_guide = !sections[4].is_empty();
+            let active = context::active_tools(
+                catalog.iter().filter_map(|t| t["name"].as_str()).filter(|&n| has_image_guide || n != super::image_reading::TOOL),
+                &gate,
+            );
             let header = context::turn_header(native.id, &native.model, limit, IDLE_TIMEOUT, max_turns as usize, 1);
             let recovery = if reduced_history.is_some() { context::RECOVERY } else { "" };
             let suffix = format!("{}{prose}{seen}{plan}{autonomy}{chain}{depth}{recovery}{header}{active}", t.cut);

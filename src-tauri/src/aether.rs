@@ -1415,7 +1415,7 @@ pub(crate) fn fit_prompt(
     let (mut memory, memory_cut) = crate::assistant::clean_keeping_flagged(memory, 9_600, &|_| false);
     let older = history.len() > recent.len() + usize::from(history.first().is_some_and(|(role, _)| role == "memory"));
     let mut recall_cut = false;
-    let results_budget = context::results_budget(limit);
+    let results_budget = context::results_budget(budget.results_limit);
     let tools = results.iter().map(String::len).sum::<usize>().min(results_budget);
     let reserve = budget.reply + budget.margin + budget.catalog + suffix.len() + digest.len()
         + tools.max(limit / 16) + if *omitted { NOTICE.len() } else { 0 };
@@ -3376,7 +3376,7 @@ impl Aether {
                 if research_request.is_some() { names.push(research::INTENT.to_owned()); }
                 names.extend(window_tools.iter().filter_map(|t| t["name"].as_str().map(str::to_owned)));
             }
-            let active = if !last && !read_only && !gate.is_pair() && limit <= crate::assistant::Limits::default().input_bytes {
+            let active = if !last && !read_only && !gate.is_pair() {
                 // The envelope already contains the entire callable catalog.
                 // Do not spend the last bytes needed for a page on a second copy.
                 "\nActive tools: all calls listed above (including read_file,chat_history); permissions still apply.\n".to_owned()
@@ -3395,7 +3395,7 @@ impl Aether {
             if !research_tool.is_empty() { prompt.insert_str(stable_prompt_prefix().len(), research_tool); }
             let base = base + research_tool.len();
             // A lone result still over the turn's budget is cut by the prompt builder itself.
-            if results.len() == 1 && results[0].len() > context::results_budget(limit) { sources.clipped(); }
+            if results.len() == 1 && results[0].len() > context::results_budget(budget.results_limit) { sources.clipped(); }
             let per_result = limit.saturating_sub(base).saturating_sub(256) / BUDGETED_CALLS_PER_STEP;
             let per_result = per_result.min(context::TOOL_RESULT_BYTES);
             let (mut attempt, mut used) = self.measured_call(engine, &prompt, sticky, (step, max_steps), None, &mut draft);

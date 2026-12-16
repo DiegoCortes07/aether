@@ -107,10 +107,11 @@ impl Provider for Retrying {
     fn model(&self) -> String { "fixture".into() }
     fn readiness(&self) -> Result<(), String> { Ok(()) }
     fn run(&self, _: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> {
-        if self.calls.fetch_add(1, Ordering::SeqCst) % 2 == 0 {
+        let n = self.calls.fetch_add(1, Ordering::SeqCst);
+        if n % 2 == 0 {
             Err(AssistantError::new("tool_use", "not stored"))
         } else {
-            Ok(ProviderReply { response: r#"{"calls":[{"tool":"unknown_fixture_tool","args":{}}]}"#.into(), model: "fixture".into(), usage: None })
+            Ok(ProviderReply { response: format!(r#"{{"calls":[{{"tool":"unknown_fixture_tool_{n}","args":{{}}}}]}}"#), model: "fixture".into(), usage: None })
         }
     }
 }
