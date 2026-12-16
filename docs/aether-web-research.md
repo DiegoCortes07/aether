@@ -50,7 +50,7 @@ The selected model and account must support the feature. AETHER uses the provide
 
 The CLI (`claude`) uses its existing login and the chosen model in a separate, restricted print session. Only WebSearch is offered, with no MCP servers, user customizations or session persistence. AETHER requests [host permission checks](https://code.claude.com/docs/en/permissions) and grants exactly one WebSearch call with the confirmed query. An unexpected tool, a second request or a different topic stops the session. This does not enable web access in ordinary chat.
 
-The installed CLI must support the restricted flags, the SDK permission protocol and the [structured WebSearch result](https://code.claude.com/docs/en/agent-sdk/typescript). AETHER requires the authorization and result to match the tool call. It rejects unsupported streams rather than guessing from text. The CLI timeout is 60 seconds; the CLI and direct API response limits are 256 KiB.
+The installed CLI must support the restricted flags, the SDK permission protocol and the [structured WebSearch result](https://code.claude.com/docs/en/agent-sdk/typescript). AETHER checks both the tool call and the permission request against the exact confirmed query. The only optional input is `mode: "standard"`; other modes and additional fields are rejected. A `thinking_tokens` notice after initialization is neither permission nor evidence. AETHER requires a matching result rather than guessing from text. The CLI timeout is 60 seconds; the CLI and direct API response limits are 256 KiB.
 
 ### Other engines
 

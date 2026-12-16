@@ -87,16 +87,21 @@ struct Stream {
     summary: Option<String>,
 }
 
+// Claude Code can spell out the standard mode. Never forward other search options.
+fn matches_search_input(input: &Value, query: &str) -> bool {
+    input == &json!({"query":query}) || input == &json!({"query":query,"mode":"standard"})
+}
+
 impl Stream {
     // SDK can_use_tool protocol. No denial retry: dropping the child terminates the turn.
     fn grant(&mut self, event: &Value, query: &str) -> Result<Value, ()> {
         let request = &event["request"];
         let id = request["tool_use_id"].as_str().filter(|s| !s.is_empty()).ok_or(())?;
         let token = event["request_id"].as_str().filter(|s| !s.is_empty()).ok_or(())?;
-        let input = json!({"query":query});
+        let input = &request["input"];
         if !self.initialized || self.granted.is_some() || self.call.as_deref().is_some_and(|call| call != id)
             || request["subtype"] != "can_use_tool" || request["tool_name"] != "WebSearch"
-            || request["input"] != input { return Err(()); }
+            || !matches_search_input(input, query) { return Err(()); }
         self.granted = Some(id.to_owned());
         Ok(json!({"type":"control_response","response":{"subtype":"success","request_id":token,
             "response":{"behavior":"allow","updatedInput":input}}}))
@@ -123,8 +128,7 @@ impl Stream {
                     match block["type"].as_str() {
                         Some("text" | "thinking" | "redacted_thinking") => {},
                         Some("tool_use") if self.call.is_none() => {
-                            let input = block["input"].as_object().ok_or(())?;
-                            if block["name"] != "WebSearch" || input.len() != 1 || input.get("query").and_then(Value::as_str) != Some(query) { return Err(()); }
+                            if block["name"] != "WebSearch" || !matches_search_input(&block["input"], query) { return Err(()); }
                             let id = block["id"].as_str().filter(|id| !id.is_empty()).ok_or(())?;
                             if self.granted.as_deref().is_some_and(|grant| grant != id) { return Err(()); }
                             self.call = Some(id.to_owned());
