@@ -9,7 +9,7 @@ const AREA: Rect = Rect::new(0, 0, 140, 30);
 
 struct Rig {
     lab: Lab,
-    events: Vec<AgentEvent>,
+    events: Arc<Vec<AgentEvent>>,
     roots: Vec<String>,
     changes: Changes,
 }
@@ -17,7 +17,7 @@ struct Rig {
 impl Rig {
     fn new(lab: Lab, events: Vec<AgentEvent>) -> Self {
         let roots = lab.roots();
-        Self { lab, events, roots, changes: Changes::default() }
+        Self { lab, events: events.into(), roots, changes: Changes::default() }
     }
 
     fn open(lab: Lab, events: Vec<AgentEvent>) -> Self {
@@ -116,6 +116,24 @@ fn rested() -> Rig {
     let app = lab.path("app");
     let events = vec![edit("a", &app, 1, &format!("{app}/a.txt (+1)")), event("a", &app, 2, "turn.end", json!({}))];
     Rig::open(lab, events)
+}
+
+#[test]
+fn opening_shows_the_view_before_scanning_and_uses_fresh_events_when_the_scan_returns() {
+    let lab = Lab::new();
+    lab.write("app/a.txt", b"one\n");
+    lab.write("app/b.txt", b"two\n");
+    let app = lab.path("app");
+    let mut rig = Rig::new(lab, vec![edit("a", &app, 1, &format!("{app}/a.txt"))]);
+    let roots = rig.roots.clone();
+    let feed = Feed { events: &rig.events, worktrees: Vec::new(), now: NOW };
+    rig.changes.open(&feed, Arc::new(move || roots.clone()), Some("b"));
+    assert!(rig.screen().contains("Leyendo los cambios"));
+    assert!(rig.view().seen.is_empty(), "folder projection belongs to the worker, not the opening key");
+    Arc::make_mut(&mut rig.events).push(edit("b", &app, 2, &format!("{app}/b.txt")));
+    rig.settle();
+    assert_eq!(rig.selected(), "b.txt", "the scan must not overwrite newer activity");
+    assert!(rig.screen().contains("1 + two"));
 }
 
 #[test]
@@ -360,14 +378,14 @@ fn an_agent_at_work_on_the_file_is_shown_and_takes_a_second_ctrl_s() {
     rig.key(K::Esc);
     assert_eq!(rig.lab.read("app/a.txt"), b"one\ntwo\nthree\n");
     // Its tool ended while the file was open: it is still at work.
-    rig.events.push(event("a", &app, 2, "tool.end", json!({ "tool": "Edit", "callId": "k", "status": "ok" })));
+    Arc::make_mut(&mut rig.events).push(event("a", &app, 2, "tool.end", json!({ "tool": "Edit", "callId": "k", "status": "ok" })));
     rig.settle();
     rig.ctrl('s');
     assert!(rig.screen().contains("sigue trabajando y ya editó este archivo"), "{}", rig.screen());
     rig.ctrl('s');
     assert_eq!(rig.lab.read("app/a.txt"), b"one\ntwo\nxthree\n");
     // At rest, one Ctrl+S is enough.
-    rig.events.push(event("a", &app, 3, "turn.end", json!({})));
+    Arc::make_mut(&mut rig.events).push(event("a", &app, 3, "turn.end", json!({})));
     rig.typed("y");
     rig.ctrl('s');
     assert_eq!(rig.lab.read("app/a.txt"), b"one\ntwo\nxythree\n");

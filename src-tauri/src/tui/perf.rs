@@ -6,7 +6,8 @@
 //! cargo test --lib tui::perf -- --ignored --nocapture --test-threads=1
 //! ```
 //!
-//! For just the five-agent interactive measurement, filter on `tui::perf::interaction_latency`. Set
+//! For terminal interactions filter on `tui::perf::interaction_latency`; for typing and the
+//! changes, model picker and handoff views use `tui::perf::scene_latency`. Set
 //! `AETHER_TUI_LAYOUT_PROBE=1` for per-action layout work on that same executable and workload. Leave it unset for
 //! latency-only samples; only the opt-in run times whole-transcript walks and prints the extra counters.
 //!
@@ -44,6 +45,13 @@ impl chat::Engine for Quiet {
         Ok(())
     }
     fn cancel(&self) {}
+
+    fn sent_request(&self, _: Option<&str>, _: Option<&str>) -> Result<crate::aether::SentRequest, String> {
+        Ok(crate::aether::SentRequest {
+            title: "Handoff · fixture".into(),
+            text: format!("# AETHER handoff\n\n## objective\nSCENE-HANDOFF\n\n## context\n{}", "- Check **the keyboard** and `src/tui.rs` before switching scenes.\n".repeat(200)),
+        })
+    }
 }
 
 /// One step of the work of `agent`'s session, `n` steps in, at `ts`: a prompt, tool calls of its own and of its two
@@ -511,6 +519,9 @@ enum Interaction {
     Terminal,
     Detach,
     TypeBoard(char),
+    Changes,
+    Models,
+    Handoff,
 }
 
 impl Interaction {
@@ -533,6 +544,9 @@ impl Interaction {
             Self::TypeBoard(ch) => typed(layout::rail(screen, 1).unwrap().input, ch),
             Self::Terminal => terminal(),
             Self::Detach => !terminal() && !contains("HOST-OUTPUT") && contains("Terminal separada"),
+            Self::Changes => contains("± cambios"),
+            Self::Models => contains("Selección actual: no disponible en la terminal"),
+            Self::Handoff => contains("SCENE-HANDOFF"),
         }
     }
 
@@ -544,6 +558,9 @@ impl Interaction {
             Self::Terminal => 3,
             Self::Detach => 4,
             Self::TypeBoard(_) => 5,
+            Self::Changes => 6,
+            Self::Models => 7,
+            Self::Handoff => 8,
         }
     }
 }
@@ -699,11 +716,22 @@ impl Drop for FullLayout {
 #[test]
 #[ignore = "measurement: checks visible outcomes, not latency thresholds"]
 fn interaction_latency() {
+    measure_interactions(false);
+}
+
+/// Time the first visible scene, not completion of the Git scan. Use the same local synthetic
+/// workload as the terminal probe, without reading a real mission, credentials or providers.
+#[test]
+#[ignore = "measurement: checks visible outcomes, not latency thresholds"]
+fn scene_latency() {
+    measure_interactions(true);
+}
+
+fn measure_interactions(scenes: bool) {
     use std::cell::Cell;
 
     const AGENTS: usize = 5;
-    const ROUNDS: usize = 8;
-    const GAP: Duration = Duration::from_millis(120);
+    let (rounds, gap) = if scenes { (24, Duration::from_millis(53)) } else { (8, Duration::from_millis(120)) };
     interface::set(interface::Interface::Rail); // The shipped default; test threads otherwise start in Classic.
     let now = crate::collector::now_ms();
     let store = EventStore::new(STORE_CAP);
@@ -746,8 +774,23 @@ fn interaction_latency() {
     let plain = |ch| press(KeyCode::Char(ch), KeyModifiers::NONE);
     let ctrl = |ch| press(KeyCode::Char(ch), KeyModifiers::CONTROL);
     let mut script = VecDeque::new();
-    for round in 0..ROUNDS {
+    for round in 0..rounds {
         let mark = |offset: u32| char::from_u32('Ж' as u32 + 2 * round as u32 + offset).unwrap();
+        if scenes {
+            let esc = || (press(KeyCode::Esc, KeyModifiers::NONE), None);
+            if round == 0 {
+                script.push_back((ctrl('1'), None));
+            }
+            script.extend([
+                (plain('c'), Some(Interaction::Changes)), esc(),
+                (plain('/'), None), (Event::Paste("models".into()), None),
+                (press(KeyCode::Enter, KeyModifiers::NONE), Some(Interaction::Models)),
+                esc(), esc(), // Close the picker, then leave the composer for navigation.
+                (plain('h'), Some(Interaction::Handoff)), esc(),
+                (plain('i'), None), (plain(mark(1)), Some(Interaction::TypeBoard(mark(1)))), esc(),
+            ]);
+            continue;
+        }
         script.extend([
             (ctrl('1'), None),
             (press(KeyCode::Enter, KeyModifiers::NONE), Some(Interaction::Open)),
@@ -783,7 +826,7 @@ fn interaction_latency() {
             let _ = take_layout_sample();
         }
         pending.set(action.map(|action| (action, next_key, delivered, work())));
-        next_key = delivered + GAP;
+        next_key = delivered + gap;
         Ok(Some(event))
     };
     let result = std::thread::scope(|scope| {
@@ -838,12 +881,14 @@ fn interaction_latency() {
                 let row = row.trim_end();
                 (!row.is_empty()).then(|| format!("{y:02}: {row}"))
             }).collect::<Vec<_>>().join("\n");
-        panic!("no visible frame for {:?} (round {round}/{ROUNDS}, fake host attach requests: {})\nlast synthetic frame:\n{text}", Some(action), host.count("attach"));
+        panic!("no visible frame for {:?} (round {round}/{rounds}, fake host attach requests: {})\nlast synthetic frame:\n{text}", Some(action), host.count("attach"));
     }
     assert!(host.writes().is_empty(), "chat typing must not reach the terminal");
-    for (bucket, label) in ["abrir terminal con salida", "terminal→foco chat", "teclear en chat con terminal", "chat→foco terminal", "separar terminal", "teclear en chat sin terminal"].into_iter().enumerate() {
+    let labels = ["abrir terminal con salida", "terminal→foco chat", "teclear en chat con terminal", "chat→foco terminal", "separar terminal", "teclear en chat sin terminal", "c → cambios", "Enter → proveedor", "h → handoff"];
+    for bucket in if scenes { 5..9 } else { 0..6 } {
+        let label = labels[bucket];
         let rows: Vec<_> = samples.iter().filter(|s| s.0 == bucket).collect();
-        assert_eq!(rows.len(), ROUNDS, "missing visible outcomes: {label}");
+        assert_eq!(rows.len(), rounds, "missing visible outcomes: {label}");
         let [hud, probes, copies] = rows.iter().fold([0; 3], |total, row| std::array::from_fn(|i| total[i] + row.3[i]));
         println!("[interaction_latency] agentes={AGENTS} {label}: listo→visible {} · leído→visible {} · HUD={hud} consultas espejo={probes} copias={copies}",
             summary(rows.iter().map(|row| row.1).collect()), summary(rows.iter().map(|row| row.2).collect()));

@@ -1233,6 +1233,14 @@ fn enter_on_a_complete_word_runs_it_even_with_the_list_open() {
 }
 
 #[test]
+fn models_does_not_replace_a_custom_command_or_accept_model_arguments() {
+    let mut custom = slashing("/models");
+    custom.set_own_commands(vec!["models".into()]);
+    assert_eq!(custom.handle(key(K::Enter)), Action::Command("models".into()));
+    assert_eq!(slashing("/models opus").handle(key(K::Enter)), Action::Command("models opus".into()));
+}
+
+#[test]
 fn enter_on_an_unknown_word_or_with_the_popup_hidden_runs_what_was_typed() {
     let mut s = slashing("/zzz");
     assert_eq!(s.handle(key(K::Enter)), Action::Command("zzz".into()), "no suggestion, nothing to complete");

@@ -161,6 +161,36 @@ fn every_colour_is_one_the_themes_know() {
     }
 }
 
+#[test]
+fn unindexed_requests_keep_their_full_width_page_between_frames() {
+    let doc = Doc::new("Request".into(), "Plain text ".repeat(500), None);
+    let (parts, first) = laid(BODY, &doc);
+    assert!(parts.index.is_empty());
+    assert_eq!(parts.text.x, parts.area.x + 2);
+    measure(BODY, &doc);
+    assert!(Rc::ptr_eq(&first, &laid(BODY, &doc).1), "measurement must not evict the page it draws");
+    assert!(!Rc::ptr_eq(&first, &laid(Rect { width: 62, ..BODY }, &doc).1));
+}
+
+#[test]
+fn reopening_the_same_handoff_reuses_layout_but_resets_scroll_and_checks_fresh_text() {
+    use crossterm::event::{KeyCode, KeyEvent};
+    let mut state = crate::tui::keys::State::default();
+    state.open_doc(sample());
+    let first = laid(BODY, state.doc().unwrap()).1;
+    state.help_bounds = (40, 10);
+    state.handle(KeyEvent::from(KeyCode::End));
+    assert_ne!(state.help_scroll(), 0);
+    state.handle(KeyEvent::from(KeyCode::Esc));
+    state.open_doc(sample());
+    assert_eq!(state.help_scroll(), 0);
+    assert!(Rc::ptr_eq(&first, &laid(BODY, state.doc().unwrap()).1));
+    let mut changed = sample();
+    changed.text = "Updated request".into();
+    state.open_doc(changed);
+    assert_eq!(text(&laid(BODY, state.doc().unwrap()).1), ["Updated request"]);
+}
+
 /// A state with the sample open, measured as the loop does before each key.
 fn opened(w: u16, h: u16) -> crate::tui::keys::State {
     let mut state = crate::tui::keys::State::default();
@@ -202,7 +232,7 @@ fn a_click_on_the_index_goes_to_that_section_and_beside_the_sheet_is_not_its() {
     let state = opened(140, 44);
     let screen = crate::tui::screen_for(Rect::new(0, 0, 140, 44), &state);
     let crate::tui::Screen::Panels(panels) = screen else { panic!() };
-    let parts = parts(crate::tui::modal_body(&panels));
+    let (parts, _) = laid(crate::tui::modal_body(&panels), state.doc().unwrap());
     let click = |column, row| crate::tui::document_click(&state, screen, MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column, row, modifiers: KeyModifiers::NONE });
     assert_eq!(click(parts.index.x + 2, parts.index.y + 3), Some(Action::HelpSection(3)));
     assert_eq!(click(parts.text.x + 2, parts.text.y), Some(Action::None));

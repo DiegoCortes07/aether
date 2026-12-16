@@ -980,6 +980,16 @@ fn inline_bold_and_code_lose_their_marks_and_a_lone_mark_is_left_alone() {
 }
 
 #[test]
+fn wrapped_code_keeps_its_style_on_plain_intermediate_rows() {
+    let lines = answer("`words and numbers 1234567 in the middle of a long code span`", 20);
+    assert!(lines.len() >= 3);
+    for line in &lines[1..lines.len() - 1] {
+        let span = line.spans.iter().find(|s| !s.content.trim().is_empty()).unwrap();
+        assert_eq!((span.style.fg, span.style.bg), (Some(INLINE_CODE), Some(CHIP_BG)));
+    }
+}
+
+#[test]
 fn bold_that_wraps_stays_bold_on_the_next_row() {
     let lines = answer("**una frase en negrita que no cabe en una sola fila**", 24);
     let body = &lines[..];
