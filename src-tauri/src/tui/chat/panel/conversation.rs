@@ -164,7 +164,7 @@ impl Panel {
                     "Al modelo van, en cada paso de un turno: los últimos {} de esos turnos (hasta {history_turns}; los tuyos hasta {history_chars} caracteres, los de AETHER hasta {turn_chars} o completos si queda espacio), tu mensaje (hasta {chars} caracteres con este motor, con sus saltos de línea) y lo que Radar observa en ese momento (agentes, alertas, proyectos y cuota)",
                     c.turns.min(history_turns),
                 ));
-                lines.push("Historial local automático entre proveedores, incluidas las API de OpenAI, Anthropic y DeepSeek. Otras API compatibles solo conservan sus mensajes en memoria. Los turnos con adjuntos no se guardan.".to_owned());
+                lines.push("Todos los motores, incluido el local, guardan el historial del chat en este equipo. Si cambias de proveedor, puede recibir contexto de los mensajes anteriores.".to_owned());
             }
             Err(why) => lines.push(format!("Conversación: {why}")),
         }

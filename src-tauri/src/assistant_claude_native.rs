@@ -3,7 +3,7 @@
 //! `claude` is started in stream-json mode with AETHER's bridge as its only MCP server and no built-in tool: the model calls
 //! AETHER's tools itself and every call reaches `Aether::dispatch_call` through `mcp_bridge` (S8). There is NO `--max-turns` in
 //! this CLI (L8): the runner counts the model's turns in the stream and stops the CLI past the limit, and the wall clock is the
-//! overall deadline. `--safe-mode` stays off (it turns MCP servers off); `--restricted`, `--strict-mcp-config` and
+//! idle timeout. `--safe-mode` stays off (it turns MCP servers off); `--restricted`, `--strict-mcp-config` and
 //! `--allowedTools mcp__aether` carry the isolation, and anything that is not an AETHER tool fails closed.
 //!
 //! The stream is read by `Stream`, a pure state machine fed line by line; the process code only moves bytes.
@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 #[cfg(test)]
 use std::sync::Mutex;
 
@@ -61,6 +61,7 @@ fn unconnected(status: Option<&str>) -> AssistantError {
 /// What one stream line means for the run.
 pub(crate) enum Event {
     Ignore,
+    Progress,
     /// A piece of the model's text, as it is written.
     Text(String),
     /// The run's final answer.
@@ -135,6 +136,10 @@ impl Stream {
             }
             Some("stream_event") => match (value["event"]["type"].as_str(), value["event"]["delta"]["type"].as_str(), value["event"]["delta"]["text"].as_str()) {
                 (Some("content_block_delta"), Some("text_delta"), Some(text)) if !text.is_empty() => Event::Text(text.to_owned()),
+                (Some("content_block_delta"), Some("input_json_delta"), _)
+                    if value["event"]["delta"]["partial_json"].as_str().is_some_and(|s| !s.is_empty()) => Event::Progress,
+                (Some("content_block_delta"), Some("thinking_delta"), _)
+                    if value["event"]["delta"]["thinking"].as_str().is_some_and(|s| !s.is_empty()) => Event::Progress,
                 _ => Event::Ignore,
             },
             Some("assistant") => self.assistant(&value["message"]),
@@ -216,14 +221,14 @@ impl Stream {
             }
         }
         // The CLI may write one API message as several lines (one per content block): the message id makes them one turn.
-        match message["id"].as_str() {
-            Some(id) => { self.turns.insert(id.to_owned()); }
-            None => self.anonymous += 1,
-        }
+        let fresh = match message["id"].as_str() {
+            Some(id) => self.turns.insert(id.to_owned()),
+            None => { self.anonymous += 1; true },
+        };
         if self.turns.len() as u64 + u64::from(self.anonymous) > u64::from(self.max_turns) {
             return Event::Fail(AssistantError::new("max_turns", "Claude Code llegó al límite de pasos de la consulta"));
         }
-        Event::Ignore
+        if fresh { Event::Progress } else { Event::Ignore }
     }
 
     fn result(&mut self, result: &Value) -> Event {
@@ -415,18 +420,18 @@ impl ClaudeNativeRunner {
         result
     }
 
-    /// Reads the CLI's stdout until the answer, a failure, the cancel flag or the deadline.
+    /// Reads the CLI's stdout until the answer, a failure, cancellation, or an idle timeout.
     fn drive(child: &PersistentChild, stream: &mut Stream, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync), session: Option<&NativeSession>) -> Result<NativeAnswer, AssistantError> {
-        let deadline = Instant::now() + req.wall_clock;
         loop {
             if cancel.load(Ordering::SeqCst) { return Err(AssistantError::new("cancelled", "cancelado")); }
-            let now = Instant::now();
-            if now >= deadline { return Err(AssistantError::new("timeout", "Claude Code no terminó a tiempo")); }
-            match child.recv_line((deadline - now).min(POLL)) {
+            let left = req.idle.remaining();
+            if left.is_zero() { return Err(AssistantError::new("timeout", "Claude Code no terminó a tiempo")); }
+            match child.recv_line(left.min(POLL)) {
                 Ok(line) => {
                     match stream.feed_chat(&line, session) {
                         Event::Ignore => {}
-                        Event::Text(text) => on_text(&text),
+                        Event::Progress => { req.idle.pulse(); }
+                        Event::Text(text) => { req.idle.pulse(); on_text(&text); }
                         Event::Done(answer) => return Ok(answer),
                         Event::Fail(error) => return Err(error),
                     }

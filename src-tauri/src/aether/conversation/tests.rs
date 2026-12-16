@@ -132,7 +132,7 @@ fn persistent_chat_carries_a_long_visible_reply_tail_into_an_ordinary_followup()
 }
 
 #[test]
-fn persistent_chat_never_saves_private_compat_or_attachment_content() {
+fn persistent_chat_shares_compat_text_but_not_prompt_files_or_rejected_attachments() {
     let r = rig(&[r#"{"say":"closed"}"#, r#"{"say":"visible"}"#]);
     let a = &r.aether;
     let chat = a.current_conversation().unwrap();
@@ -140,19 +140,18 @@ fn persistent_chat_never_saves_private_compat_or_attachment_content() {
         a.assistant.set_api(crate::assistant::api::Engine::from_id(id).unwrap(), r.model.clone());
         a.assistant.set_engine(id, false, 1).unwrap();
         let allow_prompt = std::sync::OnceLock::new();
-        let marker = if id == "local" { "Fijar: private-local-fact" } else { "compartido" };
+        let marker = if id == "local" { "Fijar: shared-local-fact" } else { "compartido" };
         a.say_with_images(marker, &[], false, None, Some(&allow_prompt)).unwrap();
         assert_eq!(allow_prompt.get(), Some(&false));
     }
-    assert!(!r.prompts().last().unwrap().contains("private-local-fact"));
+    assert!(r.prompts().last().unwrap().contains("shared-local-fact"));
     let before = r.rows(&chat.id);
-    assert_eq!(before, [pair("user", "compartido"), pair("aether", "visible")]);
+    assert_eq!(before, [pair("user", "Fijar: shared-local-fact"), pair("aether", "closed"),
+        pair("user", "compartido"), pair("aether", "visible")]);
     a.say_with_images("attachment-only", &["missing-test-image.png".into()], false, None, None).unwrap();
     assert_eq!(r.rows(&chat.id), before);
     let prompt = r.prompts().pop().unwrap();
     assert!(prompt.contains("attachment-only"));
-    assert!(!prompt.contains("private-local-fact"),
-        "adding an attachment must not give a named API access to private compatible-API turns");
     r.memory.clear().unwrap();
     assert!(r.rows(&chat.id).is_empty());
 }
@@ -254,15 +253,25 @@ fn persistent_chat_compacts_redacted_text_and_keeps_the_new_session_portable() {
 }
 
 #[test]
-fn private_compat_compact_refuses_without_call_or_mutation() {
-    for engine in ["local", "openrouter"] {
+fn named_compat_chats_reopen_across_engines_and_compact_without_rewriting_originals() {
+    for engine in ["local", "openrouter", "groq", "kimi", "zai", "gemini"] {
         let r = rig(&[r#"{"say":"existing answer"}"#]);
-        r.aether.say("existing question").unwrap();
         r.aether.assistant.set_api(crate::assistant::api::Engine::from_id(engine).unwrap(), r.model.clone());
-        r.aether.assistant.set_engine(engine, true, 1).unwrap();
-        let before = (r.aether.conversations().unwrap(), r.all_rows(), r.memory.audit_list(100), r.prompts());
-        assert_eq!(r.aether.compact_conversation().unwrap_err(), "/compact no está disponible con este proveedor: sus respuestas no se guardan.");
-        assert_eq!((r.aether.conversations().unwrap(), r.all_rows(), r.memory.audit_list(100), r.prompts()), before);
+        r.aether.assistant.set_engine(engine, false, 1).unwrap();
+        r.aether.say("existing question api_key=hidden-input-val").unwrap();
+        let before = r.rows("tui");
+        assert_eq!(before.len(), 2, "{engine}");
+        assert!(!before[0].1.contains("hidden-input-val"));
+        assert_eq!(before[1], pair("aether", "existing answer"));
+        let next = r.restart();
+        let compact = next.compact_conversation().unwrap();
+        assert_eq!(compact.old.id, "tui");
+        assert_ne!(compact.new.id, compact.old.id);
+        assert_eq!(r.rows("tui"), before);
+        next.resume_conversation("tui").unwrap();
+        next.assistant.set_engine("agy", false, 2).unwrap();
+        next.say("sigue").unwrap();
+        assert!(r.prompts().last().unwrap().contains("existing answer"), "{engine}");
     }
 }
 
@@ -616,8 +625,8 @@ fn adaptive_recall_survives_compaction_model_change_and_reopening_without_crossi
 }
 
 #[test]
-fn continuous_compat_context_is_volatile_even_after_the_history_window() {
-    let r = rig(&[r#"{"say":"Revisado."}"#]);
+fn continuous_compat_context_stays_volatile_without_a_named_chat() {
+    let r = rig_on(Arc::new(Memory::open_in_memory().unwrap()), &[r#"{"say":"Revisado."}"#], false);
     r.aether.assistant.set_api(crate::assistant::api::Engine::Local, r.model.clone());
     r.aether.assistant.set_engine("local", true, 1).unwrap();
     r.aether.say("Fijar: rama efímera").unwrap();

@@ -58,9 +58,10 @@ impl OpenAiApiProvider {
 pub(crate) fn stream_complete(fail: Fail, endpoint: String, model: &str, prompt: &str, stop: &AtomicBool, limits: &Limits,
     mut delta: Option<&mut dyn FnMut(&str)>, prepare: impl FnOnce() -> Result<(Option<String>, String), AssistantError>) -> Result<ProviderReply, AssistantError> {
     let started = Instant::now();
+    let idle = crate::aether::turn_progress::IdleClock::envelope();
     let check = || {
         if stop.load(Ordering::SeqCst) { return Err(fail("cancelled")); }
-        let left = limits.timeout.saturating_sub(started.elapsed());
+        let left = idle.as_ref().map_or_else(|| limits.timeout.saturating_sub(started.elapsed()), |clock| clock.remaining());
         if left.is_zero() { Err(fail("timeout")) } else { Ok(left) }
     };
     check()?;
@@ -71,11 +72,17 @@ pub(crate) fn stream_complete(fail: Fail, endpoint: String, model: &str, prompt:
     check()?;
     let abandoned = Arc::new(AtomicBool::new(false));
     let _abandon_on_exit = AbandonOnExit(abandoned.clone());
+    let socket_idle = idle.as_ref().map(|clock| clock.limit());
     std::thread::Builder::new().spawn(move || {
         let result = (|| {
             let left = timeout.saturating_sub(started.elapsed());
             if left.is_zero() { return Err(fail("timeout")); }
-            let resp = post_with(endpoint.as_ref(), key.as_deref(), &body, left, &abandoned, fail)?;
+            let resp = if let Some(limit) = socket_idle {
+                use crate::assistant::native_api::{stream_request, Wire};
+                post_request(stream_request(Wire::OpenAi, &endpoint, limit), key.as_deref(), &body, &abandoned, fail)?
+            } else {
+                post_with(endpoint.as_ref(), key.as_deref(), &body, left, &abandoned, fail)?
+            };
             consume_with(resp.into_reader(), cap, &abandoned, fail, |text| {
                 if streaming { tx.send(Update::Delta(text.to_owned())).map_err(|_| fail("cancelled"))?; }
                 Ok(())
@@ -197,7 +204,10 @@ fn http_agent() -> &'static ureq::Agent {
 
 /// `post` for any OpenAI-compatible server: no `key` sends no `Authorization` header at all, and `fail` words the errors.
 pub(crate) fn post_with(endpoint: &str, key: Option<&str>, body: &str, timeout: Duration, abandoned: &AtomicBool, fail: Fail) -> Result<ureq::Response, AssistantError> {
-    let mut request = http_agent().post(endpoint).timeout(timeout);
+    post_request(http_agent().post(endpoint).timeout(timeout), key, body, abandoned, fail)
+}
+
+pub(crate) fn post_request(mut request: ureq::Request, key: Option<&str>, body: &str, abandoned: &AtomicBool, fail: Fail) -> Result<ureq::Response, AssistantError> {
     if let Some(key) = key { request = request.set("Authorization", &format!("Bearer {key}")); }
     let request = request.set("Content-Type", "application/json").set("Accept", "text/event-stream");
     check_abandoned(abandoned, fail)?;

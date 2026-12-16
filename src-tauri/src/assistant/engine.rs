@@ -459,14 +459,10 @@ impl EngineSnapshot {
         self.review_first = None;
     }
 
-    /// DeepSeek already uses the ordinary named-chat path. The terminal's
-    /// Anthropic and OpenAI APIs now share it, not a provider session ID.
+    /// A named chat owns its transcript, independently of the selected engine.
+    /// Unbound direct API requests must not spill into the legacy shared log.
     pub(crate) fn saves_chat_text(&self, named: bool) -> bool {
-        match &self.direct_api {
-            None => true,
-            Some((api::Engine::Anthropic | api::Engine::OpenAi, _)) => named,
-            Some((api::Engine::Compat(_), _)) => false,
-        }
+        named || !self.is_direct_api()
     }
 
     /// This turn's snapshot carrying the images of its message.
@@ -613,26 +609,57 @@ impl EngineSnapshot {
 
     /// One model call with the chosen engine and, if it fails, the single hop to the other.
     pub(crate) fn complete(&self, prompt: &str, stop: &AtomicBool, sticky: Option<&'static str>) -> (Result<ProviderReply, AssistantError>, EngineUse) {
-        self.complete_streaming(prompt, stop, sticky, &mut |_| {})
+        self.complete_inner(|_, _| std::borrow::Cow::Borrowed(prompt), stop, sticky, &mut |_| {}, false)
     }
 
-    /// Like `complete`, forwarding live text chunks from streaming providers.
-    pub(crate) fn complete_streaming(
+    /// Resolve turn-specific metadata only once the actual recipient is known.
+    /// Plain completions reuse their borrowed prompt verbatim on both routes.
+    pub(crate) fn complete_streaming<'a>(
         &self,
-        prompt: &str,
+        prompt_for: impl FnMut(&'static str, &Limits) -> std::borrow::Cow<'a, str>,
         stop: &AtomicBool,
         sticky: Option<&'static str>,
         on_delta: &mut dyn FnMut(&str),
     ) -> (Result<ProviderReply, AssistantError>, EngineUse) {
+        self.complete_inner(prompt_for, stop, sticky, on_delta, true)
+    }
+
+    fn complete_inner<'a>(
+        &self,
+        mut prompt_for: impl FnMut(&'static str, &Limits) -> std::borrow::Cow<'a, str>,
+        stop: &AtomicBool,
+        sticky: Option<&'static str>,
+        on_delta: &mut dyn FnMut(&str),
+        envelope: bool,
+    ) -> (Result<ProviderReply, AssistantError>, EngineUse) {
+        use crate::aether::turn_progress::{IdleClock, IDLE_TIMEOUT};
         let order = self.order(sticky);
         let mut failed: Option<(&'static str, AssistantError)> = None;
         let mut last: Option<(Result<ProviderReply, AssistantError>, EngineUse)> = None;
         for (i, engine) in order.iter().copied().enumerate() {
-            let limits = self.limits_for(engine);
+            let mut limits = self.limits_for(engine);
+            if envelope { limits.timeout = limits.timeout.min(IDLE_TIMEOUT); }
+            let request = prompt_for(engine, &limits);
+            let prompt = request.as_ref();
             if i > 0 && prompt.len() > limits.input_bytes { break; } // the other engine would only say "too big"
+            let mut streamed = false;
             let result = match self.provider_for(engine) {
-                Some(provider) if self.images.is_empty() => provider.run_streaming(prompt, stop, &limits, on_delta),
-                Some(provider) => self.run_with_images(engine, provider.as_ref(), prompt, stop, &limits, on_delta),
+                Some(provider) => {
+                    let run = |callback: &mut dyn FnMut(&str)| {
+                        if self.images.is_empty() { provider.run_streaming(prompt, stop, &limits, callback) }
+                        else { self.run_with_images(engine, provider.as_ref(), prompt, stop, &limits, callback) }
+                    };
+                    if envelope {
+                        let idle = IdleClock::from(limits.timeout);
+                        idle.in_envelope(|| run(&mut |chunk| {
+                            if !chunk.is_empty() {
+                                streamed = true;
+                                idle.pulse();
+                            }
+                            on_delta(chunk);
+                        }))
+                    } else { run(on_delta) }
+                }
                 None => Err(match engine {
                     "deepseek" => AssistantError::new("no_key", "No hay una clave de DeepSeek guardada"),
                     "claude" | "openai" | "opencode" if stop.load(Ordering::SeqCst) => AssistantError::new("cancelled", "Cancelado"),
@@ -654,6 +681,8 @@ impl EngineSnapshot {
             };
             match result {
                 Ok(reply) => return (Ok(reply), used),
+                // Never mix a partial answer with the next provider's stream.
+                Err(e) if streamed && matches!(e.code, "timeout" | "network") => return (Err(e), used),
                 Err(e) if matches!(e.code, "cancelled" | "oversize" | "context_overflow") => return (Err(e), used),
                 Err(e) => {
                     failed = Some((engine, e.clone()));
@@ -1771,7 +1800,7 @@ mod tests {
             let fake_local = Fake::new("local", vec![Err(("network", DOWN))]);
             let a = rig(&agy, Some(&ds), "local", true);
             a.set_api(api::Engine::Local, fake_local.clone());
-            assert!(a.engine_snapshot().is_direct_api(), "local is a direct API: no transcript rows, /compact refused");
+            assert!(a.engine_snapshot().is_direct_api(), "local is a direct API");
             assert_eq!(a.engine_order(None), ["local"]);
             let (result, used) = go(&a, None);
             assert_eq!(result.unwrap_err(), AssistantError::new("network", DOWN));
@@ -1789,7 +1818,7 @@ mod tests {
                 let router = Fake::new(id, vec![Err(("network", DOWN))]);
                 let a = rig(&agy, None, id, fallback);
                 a.set_api(api::Engine::Compat(id), router.clone());
-                assert!(a.engine_snapshot().is_direct_api(), "{id}: a direct API, no transcript rows");
+                assert!(a.engine_snapshot().is_direct_api(), "{id}: a direct API");
                 let (result, used) = go(&a, None);
                 assert_eq!((used.engine, used.fell_back_from, result.is_ok()), (answered_by, fell_back_from, fallback), "{id} fallback {fallback}");
                 assert_eq!((router.runs(), agy.runs()), (1, usize::from(fallback)), "{id}");

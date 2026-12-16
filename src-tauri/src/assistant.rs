@@ -413,6 +413,11 @@ pub(crate) fn clean(s: &str, max: usize) -> String { clean_keeping(s, max, &|_| 
 
 /// `clean` with `redact_keeping`'s allowance.
 pub(crate) fn clean_keeping(s: &str, max: usize, keep: &dyn Fn(&str) -> bool) -> String {
+    clean_keeping_flagged(s, max, keep).0
+}
+
+/// Report a length cut at its source, not by guessing from a redaction or a literal ellipsis.
+pub(crate) fn clean_keeping_flagged(s: &str, max: usize, keep: &dyn Fn(&str) -> bool) -> (String, bool) {
     let redacted = redact_keeping(s, keep);
     let mut out = String::with_capacity(redacted.len().min(max.saturating_add(4)));
     let keep_prefix = max.saturating_sub(1);
@@ -428,7 +433,7 @@ pub(crate) fn clean_keeping(s: &str, max: usize, keep: &dyn Fn(&str) -> bool) ->
             if count == max {
                 out.truncate(cut_byte);
                 out.push('…');
-                return out;
+                return (out, true);
             }
             out.push(' ');
             count += 1;
@@ -437,13 +442,13 @@ pub(crate) fn clean_keeping(s: &str, max: usize, keep: &dyn Fn(&str) -> bool) ->
         if count == max {
             out.truncate(cut_byte);
             out.push('…');
-            return out;
+            return (out, true);
         }
         out.push(c);
         count += 1;
         if count == keep_prefix { cut_byte = out.len(); }
     }
-    out
+    (out, false)
 }
 
 fn cap(s: &str, max: usize) -> String {

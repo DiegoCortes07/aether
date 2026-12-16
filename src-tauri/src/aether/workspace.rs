@@ -133,6 +133,8 @@ impl SystemRunner {
         use std::io::Read;
         use std::process::{Command, Stdio};
         use std::sync::{Arc, Condvar, Mutex};
+        if crate::tool_time::cancelled() { return Err("llamada cancelada".to_owned()); }
+        if crate::tool_time::remaining(TIME_LIMIT).is_zero() { return Err(format!("{program} excedió el tiempo límite")); }
         let mut cmd = Command::new(program);
         cmd.args(args).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         pin_git_env(&mut cmd);
@@ -183,13 +185,14 @@ impl SystemRunner {
             match child.try_wait() {
                 Ok(Some(status)) => break status.code().unwrap_or(-1),
                 Ok(None) => {
-                    let elapsed = started.elapsed();
-                    if elapsed >= TIME_LIMIT {
+                    let remaining = crate::tool_time::remaining(TIME_LIMIT.saturating_sub(started.elapsed()));
+                    if remaining.is_zero() || crate::tool_time::cancelled() {
                         kill_tree(&mut child);
+                        let _ = child.wait();
                         for r in readers { let _ = r.join(); }
+                        if crate::tool_time::cancelled() { return Err("llamada cancelada".to_owned()); }
                         return Err(format!("{program} tardó demasiado y se detuvo"));
                     }
-                    let remaining = TIME_LIMIT.saturating_sub(elapsed);
                     let (lock, cv) = &*pipes_done;
                     let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                     if *guard < total_pipes {

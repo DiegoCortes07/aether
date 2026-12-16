@@ -113,26 +113,41 @@ impl Drop for TurnGuard<'_> {
 impl Aether {
     /// Measure an engine chain (including its optional fallback), without changing its callbacks.
     pub(super) fn measured_call(&self, engine: &EngineSnapshot, prompt: &str,
-        sticky: Option<&'static str>, step: usize, retry: bool,
+        sticky: Option<&'static str>, (step, steps): (usize, usize), reminder: Option<&str>, draft: &mut super::turn_progress::Draft,
     ) -> (Result<ProviderReply, AssistantError>, EngineUse) {
         let mut extractor = super::protocol::SayStreamExtractor::new();
+        let mut visible = super::turn_progress::Draft::default();
         let started = Instant::now();
         let mut first_chunk_ms = None;
-        let (mut result, used) = engine.complete_streaming(prompt, &self.stop, sticky, &mut |chunk| {
+        let mut prompt_bytes = prompt.len();
+        let retry = reminder.is_some();
+        let reminder = reminder.unwrap_or_default();
+        let (mut result, used) = engine.complete_streaming(|id, limits| {
+            let model = engine.provider_for(id).map(|p| p.model()).unwrap_or_default();
+            let header = super::context::turn_header(id, &model, limits.input_bytes, limits.timeout, steps, step);
+            prompt_bytes = prompt.len() + header.len() + reminder.len();
+            std::borrow::Cow::Owned(format!("{prompt}{header}{reminder}"))
+        }, &self.stop, sticky, &mut |chunk| {
             if !chunk.is_empty() && first_chunk_ms.is_none() {
                 first_chunk_ms = Some(elapsed(started));
                 self.latency.observe(true);
             }
             // API-selected turns show only validated speech, including when a legacy fallback streams.
             if !engine.is_direct_api() {
-                extractor.push(chunk, &mut |text| self.emit(AetherEvent::SayDelta { text: text.to_owned() }));
+                extractor.push(chunk, &mut |text| {
+                    visible.push(text);
+                    self.emit(AetherEvent::SayDelta { text: text.to_owned() });
+                });
             }
         });
         if let Err(error) = &mut result {
+            if matches!(error.code, "timeout" | "cancelled" | "network") && !visible.is_empty() {
+                draft.append_interrupted(visible);
+            }
             if first_chunk_ms.is_some() && error.code == "context_overflow" { error.detail = Some("interrupted_stream".into()); }
         }
         self.latency.record(CallChain {
-            step, retry, prompt_bytes: prompt.len(), elapsed_ms: elapsed(started), first_chunk_ms,
+            step, retry, prompt_bytes, elapsed_ms: elapsed(started), first_chunk_ms,
             engine: used.engine, fell_back_from: used.fell_back_from,
             provider_error: result.as_ref().err().map(|error| error.code),
         });

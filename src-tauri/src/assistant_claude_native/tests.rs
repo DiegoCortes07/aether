@@ -67,8 +67,11 @@ fn text_deltas_come_out_in_order_and_other_events_are_ignored() {
     let mut s = started();
     assert!(matches!(s.feed(&delta("Ho")), Event::Text(t) if t == "Ho"));
     assert!(matches!(s.feed(&delta("la")), Event::Text(t) if t == "la"));
+    for block in [json!({"type":"input_json_delta","partial_json":"{}"}), json!({"type":"thinking_delta","thinking":"private"})] {
+        let update = line(json!({"type":"stream_event","event":{"type":"content_block_delta","delta":block}}));
+        assert!(matches!(s.feed(&update), Event::Progress), "a heartbeat is not visible text");
+    }
     for ignored in [
-        line(json!({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "input_json_delta", "partial_json": "{}"}}})),
         line(json!({"type": "stream_event", "event": {"type": "message_start"}})),
         line(json!({"type": "user", "message": {"content": [{"type": "tool_result", "content": "x"}]}})),
         line(json!({"type": "rate_limit_event"})),
@@ -85,17 +88,17 @@ fn text_deltas_come_out_in_order_and_other_events_are_ignored() {
 #[test]
 fn every_assistant_message_with_a_tool_use_is_one_turn_and_the_one_past_the_limit_stops() {
     let mut s = started();
-    assert!(matches!(s.feed(&tool_turn("m1", "mcp__aether__echo")), Event::Ignore));
+    assert!(matches!(s.feed(&tool_turn("m1", "mcp__aether__echo")), Event::Progress));
     // The same API message split in several lines (one per content block) is one turn.
     assert!(matches!(s.feed(&tool_turn("m1", "mcp__aether__echo")), Event::Ignore));
-    assert!(matches!(s.feed(&tool_turn("m2", "mcp__aether__echo")), Event::Ignore));
+    assert!(matches!(s.feed(&tool_turn("m2", "mcp__aether__echo")), Event::Progress));
     let e = fail(s.feed(&tool_turn("m3", "mcp__aether__echo")));
     assert_eq!(e.code, "max_turns");
     assert!(!e.message.is_empty());
     // A message without id counts each time.
     let mut s = started();
     let no_id = line(json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "mcp__aether__echo"}]}}));
-    assert!(matches!(s.feed(&no_id), Event::Ignore) && matches!(s.feed(&no_id), Event::Ignore));
+    assert!(matches!(s.feed(&no_id), Event::Progress) && matches!(s.feed(&no_id), Event::Progress));
     assert_eq!(fail(s.feed(&no_id)).code, "max_turns");
 }
 
@@ -169,7 +172,7 @@ fn with(dir: &std::path::Path, script: &str) -> ClaudeNativeRunner {
 fn config() -> Value { json!({"mcpServers": {"aether": {"command": "aether-tui", "args": ["--mcp-bridge", "--pipe", "aether-mcp-abc", "--token", TOKEN]}}}) }
 
 fn request<'a>(config: &Value, max_turns: u32, wall_clock: Duration) -> NativeRequest<'a> {
-    NativeRequest { system: "REGLAS DEL SISTEMA", prompt: "pregunta del usuario", mcp_config: config.clone(), max_turns, wall_clock, model: None, effort: None, images: &[] }
+    NativeRequest { system: "REGLAS DEL SISTEMA", prompt: "pregunta del usuario", mcp_config: config.clone(), max_turns, idle: wall_clock.into(), model: None, effort: None, images: &[] }
 }
 
 fn args_of(cmd: &Command) -> Vec<String> { cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect() }
@@ -212,7 +215,7 @@ fn saved_chat_resumes_only_the_explicit_provider_uuid_with_fresh_restricted_conf
     let image = crate::aether::images::ImageInput { media_type: "image/png", bytes: vec![137, 80, 78, 71] };
     let images = [image];
     let first_config = json!({"mcpServers":{"aether":{"command":"aether-tui","args":["--mcp-bridge","--pipe","aether-mcp-one","--token","FIRST-TURN-TOKEN"]}}});
-    let first = NativeRequest { system: "SYSTEM", prompt: "first turn", mcp_config: first_config.clone(), max_turns: 2, wall_clock: Duration::from_secs(5), model: None, effort: None, images: &images };
+    let first = NativeRequest { system: "SYSTEM", prompt: "first turn", mcp_config: first_config.clone(), max_turns: 2, idle: Duration::from_secs(5).into(), model: None, effort: None, images: &images };
 
     let answer = runner.run_chat(&first, &cancel, &|_| {}, &session).unwrap();
     assert_eq!(answer.text, "answer");
@@ -220,7 +223,7 @@ fn saved_chat_resumes_only_the_explicit_provider_uuid_with_fresh_restricted_conf
 
     let resumed = NativeSession::new(session.observed());
     let second_config = json!({"mcpServers":{"aether":{"command":"aether-tui","args":["--mcp-bridge","--pipe","aether-mcp-two","--token","SECOND-TURN-TOKEN"]}}});
-    let second = NativeRequest { system: "SYSTEM", prompt: "second turn", mcp_config: second_config.clone(), max_turns: 2, wall_clock: Duration::from_secs(5), model: None, effort: None, images: &images };
+    let second = NativeRequest { system: "SYSTEM", prompt: "second turn", mcp_config: second_config.clone(), max_turns: 2, idle: Duration::from_secs(5).into(), model: None, effort: None, images: &images };
     runner.run_chat(&second, &cancel, &|_| {}, &resumed).unwrap();
 
     let records: Vec<Value> = std::fs::read_to_string(dir.0.join("workspace").join("calls.jsonl")).unwrap()
@@ -476,7 +479,16 @@ fn cancel_returns_promptly_with_the_child_gone() {
 }
 
 #[test]
-fn the_wall_clock_is_the_overall_deadline() {
+fn native_idle_budget_renews_on_streamed_text() {
+    let (runner, dir) = fake("init(); let n=0; const beat=setInterval(()=>{ if (++n === 6) { clearInterval(beat); done('final'); } else { delta('a'); } }, 300);");
+    let (result, deltas) = run(&runner, &request(&config(), 20, Duration::from_millis(1400)), &AtomicBool::new(false));
+    assert_eq!(result.unwrap().text, "final");
+    assert_eq!(deltas.concat(), "aaaaa");
+    assert_gone(&dir);
+}
+
+#[test]
+fn the_idle_budget_stops_a_silent_cli() {
     let (runner, dir) = fake("init(); setTimeout(() => done('tarde'), 60000);");
     let started = Instant::now();
     let (result, _) = run(&runner, &request(&config(), 20, Duration::from_secs(6)), &AtomicBool::new(false));
@@ -567,7 +579,7 @@ fn live_claude_native_answers_through_a_real_bridge() {
         system: "Eres un asistente breve. Solo puedes usar las herramientas MCP que ves.",
         prompt: "Llama a la herramienta mcp__aether__echo una sola vez y luego responde en una frase corta que incluya la palabra que devolvió.",
         mcp_config: crate::aether::mcp_bridge::mcp_config(&exe, &label, &token),
-        max_turns: 6, wall_clock: Duration::from_secs(120), model: None, effort: None, images: &[],
+        max_turns: 6, idle: Duration::from_secs(120).into(), model: None, effort: None, images: &[],
     };
     let (result, deltas) = run(&runner, &req, &AtomicBool::new(false));
     stop.store(true, Ordering::SeqCst);
@@ -707,7 +719,7 @@ fn live_claude_native_with_the_full_tool_list_offers_only_aether_tools_and_no_to
         system: "Eres un asistente breve.",
         prompt: "Responde con una sola palabra: hola. No uses herramientas.",
         mcp_config: crate::aether::mcp_bridge::mcp_config(&exe, &label, &token),
-        max_turns: 4, wall_clock: Duration::from_secs(120), model: None, effort: None, images: &[],
+        max_turns: 4, idle: Duration::from_secs(120).into(), model: None, effort: None, images: &[],
     };
     let (result, _) = run(&runner, &req, &AtomicBool::new(false));
     stop.store(true, Ordering::SeqCst);
@@ -735,7 +747,7 @@ fn preserves_substantive_answer_written_alongside_offer_options_when_final_turn_
         {"type": "text", "text": "Revisando el estado de git..."},
         {"type": "tool_use", "id": "t0", "name": "mcp__aether__echo", "input": {}}
     ]}}));
-    assert!(matches!(s.feed(&progress), Event::Ignore));
+    assert!(matches!(s.feed(&progress), Event::Progress));
     // Substantive answer emitted in the same assistant message as offer_options (split across two JSON lines).
     let ans_text = line(json!({"type": "assistant", "message": {"id": "m1", "role": "assistant", "content": [
         {"type": "text", "text": full_summary}
@@ -744,7 +756,7 @@ fn preserves_substantive_answer_written_alongside_offer_options_when_final_turn_
         {"type": "tool_use", "id": "t1", "name": "mcp__aether__offer_options", "input": {"options": ["A", "B", "C"]}}
     ]}}));
     assert!(matches!(s.feed(&ans_text), Event::Ignore));
-    assert!(matches!(s.feed(&ans_tool), Event::Ignore));
+    assert!(matches!(s.feed(&ans_tool), Event::Progress));
     // Post-tool wrap-up only points at the options.
     let res = result(json!({"result": "Tienes las tres opciones debajo para continuar."}));
     let Event::Done(answer) = s.feed(&res) else { panic!("expected Done") };
@@ -756,7 +768,7 @@ fn preserves_substantive_answer_written_alongside_offer_options_when_final_turn_
     let msg_text = line(json!({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": full_summary}]}}));
     let msg_opt = line(json!({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "t2", "name": "mcp__aether__offer_options", "input": {"options": ["A", "B"]}}]}}));
     assert!(matches!(s2.feed(&msg_text), Event::Ignore));
-    assert!(matches!(s2.feed(&msg_opt), Event::Ignore));
+    assert!(matches!(s2.feed(&msg_opt), Event::Progress));
     let Event::Done(ans2) = s2.feed(&result(json!({"result": "Elige una de las tres opciones de abajo."}))) else { panic!("expected Done") };
     assert!(ans2.text.contains("Resumen de los 3 agentes"), "lost multi-message answer: {}", ans2.text);
 }

@@ -48,6 +48,14 @@ const SCRUBBED_ENV: [&str; 2] = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"];
 /// The only `OPENCODE_*` variable the CLI inherits: the user's own sign-in, when they keep it there.
 const KEPT_ENV: &str = "OPENCODE_API_KEY";
 
+fn load_fallback_diagnostic(rejected: bool) -> &'static str {
+    if rejected {
+        "AETHER OpenCode session/load was rejected; starting a fresh session"
+    } else {
+        "AETHER OpenCode does not support session/load; starting a fresh session"
+    }
+}
+
 fn provider(message: impl Into<String>) -> AssistantError { AssistantError::new("provider", message) }
 
 /// One word of what OpenCode named, as the trace may keep it.
@@ -341,18 +349,18 @@ struct Acp<'a> {
     child: PersistentChild,
     next_id: u64,
     cancel: &'a AtomicBool,
-    deadline: Instant,
+    idle: crate::aether::turn_progress::IdleClock,
 }
 
-type OnUpdate<'f> = &'f mut dyn FnMut(&Value) -> Result<(), AssistantError>;
+type OnUpdate<'f> = &'f mut dyn FnMut(&Value) -> Result<bool, AssistantError>;
 
 impl<'a> Acp<'a> {
-    fn spawn(command: Command, cancel: &'a AtomicBool, deadline: Instant) -> Result<Self, AssistantError> {
+    fn spawn(command: Command, cancel: &'a AtomicBool, idle: crate::aether::turn_progress::IdleClock) -> Result<Self, AssistantError> {
         let child = PersistentChild::spawn(command).map_err(|failure| match failure {
             Failure::Unsupported => AssistantError::new("unsupported", "El asistente necesita compatibilidad con objetos de trabajo de Windows, que no está disponible aquí"),
             _ => provider("No se pudo iniciar OpenCode"),
         })?;
-        Ok(Self { child, next_id: 0, cancel, deadline })
+        Ok(Self { child, next_id: 0, cancel, idle })
     }
 
     fn send(&mut self, method: &str, params: Value) -> Result<u64, AssistantError> {
@@ -365,7 +373,7 @@ impl<'a> Acp<'a> {
     /// At most one line: an answer is returned, an update goes to `on_update`.
     fn next(&mut self, on_update: OnUpdate<'_>) -> Result<Option<Value>, AssistantError> {
         if self.cancel.load(Ordering::SeqCst) { return Err(AssistantError::new("cancelled", "Cancelado")); }
-        let left = self.deadline.saturating_duration_since(Instant::now());
+        let left = self.idle.remaining();
         if left.is_zero() { return Err(AssistantError::new("timeout", "OpenCode no terminó a tiempo")); }
         let line = match self.child.recv_line(left.min(POLL)) {
             Ok(line) => line,
@@ -377,7 +385,10 @@ impl<'a> Acp<'a> {
             None => Ok(Some(message)),
             // The turn's rules never ask, and AETHER offers OpenCode no file, terminal or form: any request is out of them.
             Some(method) if !message["id"].is_null() => Err(tool_use(message["params"]["toolCall"]["name"].as_str().unwrap_or(method), "request")),
-            Some("session/update") => on_update(&message["params"]).map(|()| None),
+            Some("session/update") => on_update(&message["params"]).map(|progress| {
+                if progress { self.idle.pulse(); }
+                None
+            }),
             Some(_) => Ok(None),
         }
     }
@@ -385,13 +396,16 @@ impl<'a> Acp<'a> {
     fn request(&mut self, method: &str, params: Value, on_update: OnUpdate<'_>) -> Result<Value, AssistantError> {
         let id = self.send(method, params)?;
         loop {
-            if let Some(answer) = self.next(on_update)?.filter(|answer| answer["id"].as_u64() == Some(id)) { return Ok(answer); }
+            if let Some(answer) = self.next(on_update)?.filter(|answer| answer["id"].as_u64() == Some(id)) {
+                self.idle.pulse();
+                return Ok(answer);
+            }
         }
     }
 
     /// Sets one option of the session and checks that OpenCode confirms it.
     fn choose(&mut self, session: &str, option: &str, value: &str) -> Result<(), AssistantError> {
-        let answer = self.request("session/set_config_option", json!({"sessionId": session, "configId": option, "value": value}), &mut |_| Ok(()))?;
+        let answer = self.request("session/set_config_option", json!({"sessionId": session, "configId": option, "value": value}), &mut |_| Ok(false))?;
         let confirmed = answer["result"]["configOptions"].as_array()
             .is_some_and(|options| options.iter().any(|o| o["id"] == option && o["currentValue"] == value));
         if confirmed { return Ok(()); }
@@ -450,7 +464,7 @@ impl OpenCodeNativeRunner {
         let servers = session_servers(&req.mcp_config)?;
         let config = ConfigDir::create(&self.workspace, &config(model, req.system), self.user_config.as_deref().and_then(own_providers).as_ref())
             .map_err(|_| provider("Radar no pudo preparar su carpeta del asistente para OpenCode"))?;
-        let mut acp = Acp::spawn(self.command(&config.0), cancel, Instant::now() + req.wall_clock)?;
+        let mut acp = Acp::spawn(self.command(&config.0), cancel, req.idle.clone())?;
         let mut session = None;
         let result = self.converse(&mut acp, req, model, &servers, on_text, chat, &mut session);
         // A failed turn never saves its session, so nothing would resume it.
@@ -463,7 +477,7 @@ impl OpenCodeNativeRunner {
 
     #[allow(clippy::too_many_arguments)]
     fn converse(&self, acp: &mut Acp<'_>, req: &NativeRequest<'_>, model: &str, servers: &Value, on_text: &(dyn Fn(&str) + Sync), chat: Option<&NativeSession>, opened: &mut Option<String>) -> Result<NativeAnswer, AssistantError> {
-        let quiet: OnUpdate<'_> = &mut |_| Ok(());
+        let quiet: OnUpdate<'_> = &mut |_| Ok(false);
         let hello = acp.request("initialize", json!({"protocolVersion": 1, "clientCapabilities": {}}), quiet)?;
         if !hello["result"].is_object() { return Err(provider("OpenCode no confirmó el inicio del turno")); }
         let cwd = self.workspace.to_string_lossy();
@@ -471,26 +485,36 @@ impl OpenCodeNativeRunner {
         // A saved conversation goes on only when OpenCode still has it; `replayed` is its proof of what it remembers.
         let saved = chat.and_then(|chat| chat.resume.as_deref()).filter(|id| id.starts_with("ses_") && NativeSession::valid(id));
         let (mut session, mut replayed) = (None, false);
+        let saved = saved.filter(|_| hello["result"]["agentCapabilities"]["loadSession"] != false);
+        if chat.is_some_and(|chat| chat.resume.is_some()) && saved.is_none() {
+            eprintln!("{}", load_fallback_diagnostic(false));
+        }
         if let Some(id) = saved {
             let answer = acp.request("session/load", json!({"sessionId": id, "cwd": cwd, "mcpServers": servers}), &mut |params| {
                 let update = &params["update"];
                 replayed |= params["sessionId"] == id && update["sessionUpdate"] == "agent_message_chunk"
                     && update["content"]["text"].as_str().is_some_and(|text| !text.trim().is_empty());
-                Ok(())
+                Ok(params["sessionId"] == id && update["sessionUpdate"] == "agent_message_chunk"
+                    && update["content"]["text"].as_str().is_some_and(|text| !text.trim().is_empty()))
             })?;
             if answer["result"].is_object() { session = Some(id.to_owned()); }
+            else { eprintln!("{}", load_fallback_diagnostic(answer["error"]["code"].as_i64() != Some(-32601))); }
         }
         let session = match session {
-            Some(id) => id,
+            Some(id) => {
+                if let Some(chat) = chat { chat.observe(&id); }
+                id
+            }
             None => {
                 replayed = false;
                 let answer = acp.request("session/new", json!({"cwd": cwd, "mcpServers": servers}), quiet)?;
                 let id = answer["result"]["sessionId"].as_str().filter(|id| id.starts_with("ses_") && NativeSession::valid(id));
-                id.ok_or_else(|| provider("OpenCode no abrió la sesión del turno"))?.to_owned()
+                let id = id.ok_or_else(|| provider("OpenCode no abrió la sesión del turno"))?;
+                if let Some(chat) = chat { chat.observe_created(id); }
+                id.to_owned()
             }
         };
         *opened = Some(session.clone());
-        if let Some(chat) = chat { chat.observe(&session); }
         acp.choose(&session, "mode", AGENT_NAME)?;
         acp.choose(&session, "model", model)?;
         if let Some(effort) = req.effort { acp.choose(&session, "effort", effort)?; }
@@ -503,10 +527,15 @@ impl OpenCodeNativeRunner {
             else if images::acp_takes_images(&hello) { images::acp_blocks(prompt, req.images) }
             else { vec![json!({"type": "text", "text": images::with_unseen_note(prompt, req.images.len())})] };
         let mut turn = Turn::new(&session, (req.max_turns as usize).saturating_mul(CALLS_PER_TURN as usize).max(1));
-        let deadline = acp.deadline;
         let answer = acp.request("session/prompt", json!({"sessionId": session, "prompt": blocks}), &mut |params| {
-            if let Some(text) = turn.update(params, deadline.saturating_duration_since(Instant::now()))? { on_text(&text); }
-            Ok(())
+            let progress = params["sessionId"] == session && match params["update"]["sessionUpdate"].as_str() {
+                Some("tool_call") | Some("tool_call_update") => true,
+                Some("agent_message_chunk" | "agent_thought_chunk") => params["update"]["content"]["type"] == "text"
+                    && params["update"]["content"]["text"].as_str().is_some_and(|text| !text.is_empty()),
+                _ => false,
+            };
+            if let Some(text) = turn.update(params, req.idle.remaining())? { on_text(&text); }
+            Ok(progress)
         })?;
         turn.finish(&answer, model)
     }
@@ -521,7 +550,7 @@ impl OpenCodeNativeRunner {
                 error.detail = Some(format!("{BRIDGE_STATUS}unlisted"));
                 return Err(error);
             }
-            acp.next(&mut |_| Ok(()))?;
+            acp.next(&mut |_| Ok(false))?;
         }
         Ok(())
     }

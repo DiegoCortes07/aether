@@ -113,9 +113,12 @@ fn http_agent() -> &'static ureq::Agent {
 }
 
 pub(crate) fn send(url: &str, key: &str, body: &str, timeout: Duration) -> Result<ureq::Response, AssistantError> {
-    match http_agent().post(url).timeout(timeout).set("x-api-key", key).set("anthropic-version", "2023-06-01")
-        .set("content-type", "application/json").set("accept", "text/event-stream").send_string(body)
-    {
+    send_request(http_agent().post(url).timeout(timeout), key, body)
+}
+
+pub(crate) fn send_request(request: ureq::Request, key: &str, body: &str) -> Result<ureq::Response, AssistantError> {
+    match request.set("x-api-key", key).set("anthropic-version", "2023-06-01")
+        .set("content-type", "application/json").set("accept", "text/event-stream").send_string(body) {
         Ok(r) if r.status() == 200 => Ok(r),
         Ok(r) => Err(refused(r.status(), None)),
         Err(ureq::Error::Status(code, r)) => Err(refused(code, Some(r))),
@@ -178,9 +181,13 @@ impl AnthropicApiProvider {
     fn complete(&self, prompt: &str, images: &[ImageInput], stop: &AtomicBool, limits: &Limits, mut delta: Option<&mut dyn FnMut(&str)>) -> Result<ProviderReply, AssistantError> {
         let started = Instant::now();
         let (timeout, cap) = (limits.timeout, limits.output_bytes);
+        let idle = crate::aether::turn_progress::IdleClock::envelope();
+        let socket_idle = idle.as_ref().map(|clock| clock.limit());
+        let left = move || idle.as_ref().map_or_else(|| timeout.saturating_sub(started.elapsed()), |clock| clock.remaining());
+        let remaining = left.clone();
         let check = move |flag: &AtomicBool| {
             if flag.load(Ordering::SeqCst) { Err(fail("cancelled")) }
-            else if started.elapsed() >= timeout { Err(fail("timeout")) }
+            else if left().is_zero() { Err(fail("timeout")) }
             else { Ok(()) }
         };
         check(stop)?;
@@ -193,13 +200,17 @@ impl AnthropicApiProvider {
         let abandon = Abandon(Arc::new(AtomicBool::new(false)));
         let worker_flag = abandon.0.clone();
         check(stop)?;
+        let worker_check = check.clone();
         std::thread::Builder::new().spawn(move || {
-            let check = || check(&worker_flag);
+            let check = || worker_check(&worker_flag);
             let result = (|| {
                 check()?;
                 let remaining = timeout.saturating_sub(started.elapsed());
                 if remaining.is_zero() { return Err(fail("timeout")); }
-                let response = send(&url, &key, &body, remaining)?;
+                let response = if let Some(limit) = socket_idle {
+                    use crate::assistant::native_api::{stream_request, Wire};
+                    send_request(stream_request(Wire::Anthropic, &url, limit), &key, &body)?
+                } else { send(&url, &key, &body, remaining)? };
                 let (text, usage) = sse::consume(response.into_reader(), cap, check, |chunk| {
                     if preview { tx.send(Update::Text(chunk.to_owned())).map_err(|_| fail("cancelled"))?; }
                     Ok(())
@@ -210,7 +221,7 @@ impl AnthropicApiProvider {
         }).map_err(|_| fail("network"))?;
         loop {
             check(stop)?;
-            let wait = timeout.saturating_sub(started.elapsed()).min(Duration::from_millis(25));
+            let wait = remaining().min(Duration::from_millis(25));
             let update = rx.recv_timeout(wait);
             check(stop)?;
             match update {

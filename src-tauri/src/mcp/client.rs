@@ -161,20 +161,26 @@ impl Client {
 
     fn request(&mut self, method: &str, params: Value) -> Result<Value> {
         if self.failed { return Err(McpError::new("el servidor está caído")); }
+        if crate::tool_time::cancelled() { return Err(McpError::new("llamada cancelada")); }
+        let timeout = crate::tool_time::remaining(self.timeout);
+        if timeout.is_zero() { return Err(McpError::new(format!("`{method}` excedió el tiempo límite"))); }
+        let own = Instant::now() + timeout;
         let id = self.next_id;
         self.next_id += 1;
         self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))?;
-        let own = Instant::now() + self.timeout;
         let (deadline, starting) = match self.startup_deadline { Some(startup) if startup < own => (startup, true), _ => (own, false) };
         let expired = if starting { format!("el arranque excedió el tiempo límite (`{method}`)") } else { format!("`{method}` excedió el tiempo límite") };
         loop {
             // Checked first: a server that never stops sending keeps `recv_timeout` returning frames, even with no time left.
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() { return self.fail(expired); }
-            let line = match self.frames.recv_timeout(left) {
+            if crate::tool_time::cancelled() { return self.fail("llamada cancelada"); }
+            let wait = crate::tool_time::poll(left);
+            let line = match self.frames.recv_timeout(wait) {
                 Ok(Frame::Line(line)) => line,
                 Ok(Frame::Oversize) => return self.fail("el servidor envió un mensaje demasiado grande"),
                 Ok(Frame::Closed) | Err(RecvTimeoutError::Disconnected) => return self.fail("el servidor terminó"),
+                Err(RecvTimeoutError::Timeout) if wait < left => continue,
                 Err(RecvTimeoutError::Timeout) => return self.fail(expired),
             };
             let Ok(message) = serde_json::from_slice::<Value>(&line) else {

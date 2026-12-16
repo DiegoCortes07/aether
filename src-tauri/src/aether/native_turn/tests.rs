@@ -1,6 +1,6 @@
 //! Native turns through a REAL bridge: the fake runner is a client of the same authenticated IPC the CLI's relay uses.
 use super::super::*;
-use super::{pick_bridge_exe, TEST_EXE, NativeAnswer, NativeInput, NativeRequest, NativeRunner, NATIVE_MAX_TURNS, NATIVE_UNAVAILABLE, NATIVE_WALL_CLOCK};
+use super::{pick_bridge_exe, TEST_EXE, NativeAnswer, NativeInput, NativeRequest, NativeRunner, NATIVE_MAX_TURNS, NATIVE_UNAVAILABLE, IDLE_TIMEOUT};
 use crate::assistant::{Limits, Provider, ProviderReply};
 use crate::persistence::Memory;
 use serde_json::{json, Value};
@@ -55,6 +55,34 @@ fn chat_retry_rig(runner: Arc<dyn NativeRunner>) -> Rig {
     r.aether.assistant.set_engine("claude", false, 1).unwrap();
     r.aether.set_native_runner_for(Arc::new(move |_| Some(runner.clone())));
     r
+}
+
+#[test]
+fn native_session_keeps_a_clean_answer_that_races_with_stop_but_never_an_ambiguous_id() {
+    struct LateStop { stop: Arc<AtomicBool>, clean: bool }
+    impl NativeRunner for LateStop {
+        fn run_native(&self, _: &NativeRequest<'_>, _: &AtomicBool, _: &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError> {
+            panic!("expected a named session")
+        }
+        fn run_chat(&self, req: &NativeRequest<'_>, _: &AtomicBool, _: &(dyn Fn(&str) + Sync), session: &super::NativeSession) -> Result<NativeAnswer, AssistantError> {
+            let _client = Mcp::open(&req.mcp_config);
+            session.observe(&uuid::Uuid::from_u128(42).to_string());
+            self.stop.store(true, Ordering::SeqCst);
+            if self.clean { answer("complete response") } else { Err(AssistantError::new("cancelled", "not confirmed")) }
+        }
+    }
+    for clean in [true, false] {
+        let (r, saved) = saved_chat();
+        let runner = Arc::new(LateStop { stop: r.aether.stop.clone(), clean });
+        r.aether.set_native_runner_for(Arc::new(move |_| Some(runner.clone() as Arc<dyn NativeRunner>)));
+        let reply = r.aether.say("read the notes").unwrap().reply;
+        assert_eq!(reply.contains("complete response"), clean);
+        let runner = saved.clone();
+        r.aether.set_native_runner_for(Arc::new(move |_| Some(runner.clone() as Arc<dyn NativeRunner>)));
+        r.aether.say("continue the previous answer").unwrap();
+        let expected = clean.then(|| uuid::Uuid::from_u128(42).to_string());
+        assert_eq!(saved.0.lock().unwrap()[0].0, expected);
+    }
 }
 
 #[test]
@@ -352,7 +380,22 @@ fn claude_network_failure_during_a_continuation_cannot_restart_the_turn() {
 }
 
 #[test]
-fn native_session_separates_project_selection_and_never_caches_volatile_context() {
+fn native_session_keeps_a_clean_cursor_when_the_bridge_fails_before_dispatch() {
+    let (r, saved) = saved_chat();
+    r.aether.say("initial note").unwrap();
+    {
+        let _missing = Exe::at(r.folder.join("missing").join("aether-tui.exe"));
+        assert_eq!(r.aether.say("unanswered question").unwrap_err().code, NATIVE_UNAVAILABLE);
+    }
+    r.aether.say("continue").unwrap();
+    let calls = saved.0.lock().unwrap();
+    assert_eq!(calls.len(), 2, "no provider request or replay during a local failure");
+    assert_eq!(calls[1].0.as_deref(), Some(uuid::Uuid::from_u128(1).to_string().as_str()));
+    assert!(calls[1].1.contains("unanswered question"));
+}
+
+#[test]
+fn native_session_ignores_panel_selection_and_never_caches_volatile_context() {
     let (r, saved) = saved_chat();
     r.aether.say("idea inicial").unwrap();
     r.aether.say_scoped("idea en otro proyecto", false, Some("radar-1")).unwrap();
@@ -360,8 +403,10 @@ fn native_session_separates_project_selection_and_never_caches_volatile_context(
     let answer = r.aether.say_scoped("continúa", false, Some("radar-1")).unwrap();
     assert_eq!(answer.reply, "isolated request");
     let calls = saved.0.lock().unwrap();
-    assert_eq!(calls.len(), 2);
-    assert!(calls.iter().all(|(session, _)| session.is_none()));
+    assert_eq!(calls.len(), 2, "volatile context is excluded before native chat starts");
+    assert!(calls[0].0.is_none());
+    assert!(calls[1].0.is_some(), "a selected-panel change is not a native-session authority change");
+    assert!(!calls.iter().any(|(_, prompt)| prompt.contains("private API text")));
 }
 
 #[test]
@@ -460,6 +505,7 @@ fn rig_with(attached: bool, provider: Arc<dyn Provider>) -> Rig {
 
 fn input<'a>(user: &'a str, extra: &'a str) -> NativeInput<'a> {
     NativeInput {
+        draft: Default::default(),
         user, profile: None, delegation_only: None, engine: "claude", model: Some("claude-test"), effort: Some("low"),
         system: "SYSTEM", prompt: "PROMPT", history: &[], images: &[], extra_catalogs: extra, save_transcript: true, meter: None,
         research: None, sources: Default::default(), remaining_steps: Vec::new(), gate: backlog::OwnedToolGate::Normal,
@@ -504,7 +550,7 @@ impl Mcp {
 }
 
 #[derive(Clone, Default)]
-struct Seen { label: String, token: String, max_turns: u32, wall_clock: Duration, system: String, prompt: String, model: Option<String>, effort: Option<String>, images: Vec<&'static str> }
+struct Seen { label: String, token: String, max_turns: u32, idle_timeout: Duration, system: String, prompt: String, model: Option<String>, effort: Option<String>, images: Vec<&'static str> }
 
 type Script = Box<dyn Fn(&mut Mcp, &AtomicBool, &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError> + Send + Sync>;
 struct Fake { script: Script, seen: Mutex<Option<Seen>>, runs: std::sync::atomic::AtomicUsize, lists: bool }
@@ -523,7 +569,7 @@ impl NativeRunner for Fake {
         self.runs.fetch_add(1, Ordering::SeqCst);
         let args = req.mcp_config["mcpServers"]["aether"]["args"].as_array().unwrap();
         *self.seen.lock().unwrap() = Some(Seen {
-            label: args[2].as_str().unwrap().into(), token: args[4].as_str().unwrap().into(), max_turns: req.max_turns, wall_clock: req.wall_clock,
+            label: args[2].as_str().unwrap().into(), token: args[4].as_str().unwrap().into(), max_turns: req.max_turns, idle_timeout: req.idle.limit(),
             system: req.system.into(), prompt: req.prompt.into(), model: req.model.map(Into::into), effort: req.effort.map(Into::into), images: req.images.iter().map(|i| i.media_type).collect(),
         });
         let mut mcp = if self.lists { Mcp::open(&req.mcp_config) } else { Mcp::open_unlisted(&req.mcp_config) };
@@ -559,8 +605,8 @@ fn a_native_turn_reads_through_the_bridge_and_answers_with_the_sources_footer() 
     assert!(text.starts_with("Las notas dicen FOUND_ME."), "{text}");
     assert!(text.contains("### Fuentes consultadas (este turno)") && text.contains("Lectura de archivos"), "{text}");
     let seen = fake.seen();
-    assert_eq!((seen.max_turns, seen.wall_clock), (NATIVE_MAX_TURNS, NATIVE_WALL_CLOCK));
-    assert_eq!((NATIVE_MAX_TURNS, NATIVE_WALL_CLOCK), (20, Duration::from_secs(180)));
+    assert_eq!((seen.max_turns, seen.idle_timeout), (NATIVE_MAX_TURNS, IDLE_TIMEOUT));
+    assert_eq!((NATIVE_MAX_TURNS, IDLE_TIMEOUT), (64, Duration::from_secs(90)));
     assert_eq!((seen.system.as_str(), seen.prompt.as_str(), seen.model.as_deref(), seen.effort.as_deref()), ("SYSTEM", "PROMPT", Some("claude-test"), Some("low")));
     let events = r.events();
     assert!(events.iter().any(|e| matches!(e, AetherEvent::ToolStart { tool, .. } if tool == "read_file")));
@@ -590,6 +636,7 @@ fn agent_journal_native_file_result_survives_a_model_change_without_rerunning_th
     r.aether.say("What did the read return?").unwrap();
     let prompt = next.seen().prompt;
     assert!(prompt.contains("Historical tool exchanges") && prompt.contains("path=notes.md"));
+    assert!(prompt.contains("Read findings") && prompt.contains("notes.md:") && prompt.contains("[t1]"));
     assert!(prompt.contains("FOUND_ME"));
     assert_eq!(reader.runs.load(Ordering::SeqCst), 1);
     assert_eq!(r.events().iter().filter(|e| matches!(e, AetherEvent::ToolStart { tool, .. } if tool == "read_file")).count(), 1);
@@ -777,7 +824,69 @@ fn propose_tasks_publishes_the_clean_steps_and_the_answer_clears_them() {
 }
 
 #[test]
-fn the_wall_clock_ends_the_turn_with_what_was_read_or_with_the_plain_fallback() {
+fn native_idle_budget_renews_for_text_and_bridge_progress() {
+    let r = rig(true);
+    let folder = r.folder();
+    let working = Fake::new(move |mcp, cancel, emit| {
+        for n in 0..6 {
+            std::thread::sleep(Duration::from_millis(120));
+            if cancel.load(Ordering::SeqCst) { return Err(AssistantError::new("cancelled", "stopped")); }
+            match n {
+                1 => { mcp.call("read_file", json!({"folder": folder, "path": "notes.md"})); }
+                3 => emit("Working."),
+                _ => {}
+            }
+        }
+        answer("Finished after steady progress.")
+    });
+    let text = r.aether.native_turn_within(&input("lee", ""), &working, Duration::from_millis(420)).unwrap();
+    assert!(text.contains("Finished after steady progress."), "{text}");
+    assert_eq!(r.final_says(), [text]);
+}
+
+#[test]
+fn native_idle_preserves_the_draft_and_pending_work_with_sources() {
+    let r = rig(true);
+    let folder = r.folder();
+    let silent = Fake::new(move |mcp, cancel, emit| {
+        mcp.call("propose_tasks", json!({"tasks":["Consultar notas", "Comparar las alternativas"]}));
+        emit("Primera observación. ");
+        mcp.call("read_file", json!({"folder": folder, "path": "notes.md"}));
+        emit(&"contenido ".repeat(250));
+        emit("Segunda observación.");
+        Err(wait_for_cancel(cancel))
+    });
+    let text = r.aether.native_turn_within(&input("lee", ""), &silent, Duration::from_millis(350)).unwrap();
+    for note in ["Primera observación.", "Segunda observación.", "Comparar las alternativas", "### Fuentes consultadas"] {
+        assert!(text.contains(note), "missing {note}: {text}");
+    }
+    assert_eq!(r.final_says(), [text]);
+}
+
+#[test]
+fn native_cancel_retains_verified_reads_for_the_next_provider_without_replaying() {
+    let (r, _) = saved_chat();
+    let folder = r.folder();
+    let stop = r.aether.stop.clone();
+    let reader = Arc::new(Fake::new(move |mcp, cancel, emit| {
+        mcp.call("read_file", json!({"folder":folder, "path":"notes.md"}));
+        emit("Partially checked.");
+        stop.store(true, Ordering::SeqCst);
+        Err(wait_for_cancel(cancel))
+    }));
+    r.aether.set_native_runner_for(every_id(&reader));
+    let reply = r.aether.say("read notes").unwrap().reply;
+    assert!(reply.contains("Partially checked.") && reply.contains("Fuentes consultadas"), "{reply}");
+    let next = Arc::new(Fake::new(|_, _, _| answer("Noted.")));
+    r.aether.set_native_runner_for(every_id(&next));
+    r.aether.assistant.set_engine("openai", false, 2).unwrap();
+    r.aether.say("What was found?").unwrap();
+    assert!(next.seen().prompt.contains("FOUND_ME"), "the cancelled turn lost its journal");
+    assert_eq!(reader.runs.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn the_idle_timeout_ends_the_turn_with_what_was_read_or_with_the_plain_fallback() {
     let r = rig(true);
     let folder = r.folder();
     let slow = Fake::new(move |mcp, cancel, _| {
@@ -787,7 +896,7 @@ fn the_wall_clock_ends_the_turn_with_what_was_read_or_with_the_plain_fallback() 
     let started = Instant::now();
     let text = r.aether.native_turn_within(&input("lee", ""), &slow, Duration::from_millis(300)).unwrap();
     assert!(started.elapsed() < Duration::from_secs(10));
-    assert_eq!(slow.seen().wall_clock, Duration::from_millis(300), "the runner is told its budget");
+    assert_eq!(slow.seen().idle_timeout, Duration::from_millis(300), "the runner is told its budget");
     assert!(text.starts_with("Me quedé sin tiempo antes de concluir.") && text.contains("Límite: tiempo agotado") && text.contains("### Fuentes consultadas"), "{text}");
     assert_eq!(r.final_says(), [text]);
 
@@ -954,7 +1063,7 @@ fn an_acting_call_asks_stores_the_pending_op_and_ends_the_turn_on_the_question_w
 }
 
 #[test]
-fn the_question_wins_over_what_the_model_says_after_it_the_wall_clock_and_a_runner_that_ends_normally() {
+fn the_question_wins_over_what_the_model_says_after_it_the_idle_timeout_and_a_runner_that_ends_normally() {
     let r = rig(true);
     add_root(&r);
     let args = new_project(&r, "nuevo");
@@ -1798,6 +1907,26 @@ fn the_prefetch_data_line_is_swapped_as_an_element_and_the_texts_around_it_are_n
 }
 
 #[test]
+fn turn_disclosure_is_current_on_resume_and_tracks_the_plan_catalog() {
+    let (r, saved) = saved_chat();
+    r.aether.say("first short request").unwrap();
+    r.aether.say("next short request").unwrap();
+    r.aether.plan.store(true, Ordering::SeqCst);
+    r.aether.say("describe the plan").unwrap();
+    let calls = saved.0.lock().unwrap();
+    assert!(calls[1].0.is_some(), "the second message reused a clean cursor");
+    for (index, (_, prompt)) in calls.iter().enumerate() {
+        let info = prompt.lines().find(|s| s.starts_with("[AETHER turn:")).expect("per-turn disclosure");
+        for field in ["engine=claude", "model=", "input_bytes=", "idle=90s", "tool=75s", "steps=64"] {
+            assert!(info.contains(field), "missing {field}: {info}");
+        }
+        let names = prompt.lines().find_map(|s| s.strip_prefix("Active tools: ")).expect("active catalog");
+        assert!(names.contains("read_file") && names.contains("chat_history"), "{names}");
+        assert_eq!(names.contains("create_project"), index < 2, "{names}");
+    }
+}
+
+#[test]
 fn the_native_system_prompt_starts_with_the_marker_and_holds_only_fixed_text() {
     let fake = Arc::new(Fake::new(|_, _, _| answer("ok")));
     let (r, _) = branch_rig(&[ENVELOPE_SAY], true, &fake);
@@ -1839,6 +1968,26 @@ fn engine_rig(engine: &str, hook: NativeRunnerFor) -> (Rig, Arc<Envelope>) {
 fn every_id(fake: &Arc<Fake>) -> NativeRunnerFor {
     let runner = fake.clone();
     Arc::new(move |_: &str| Some(runner.clone() as Arc<dyn NativeRunner>))
+}
+
+#[test]
+fn turn_disclosure_marks_shortened_api_history_outside_the_role_prefix() {
+    let (r, _) = saved_chat();
+    let first = Arc::new(Fake::new(|_, _, _| answer(&"abcd".repeat(3_000))));
+    r.aether.set_native_runner_for(every_id(&first));
+    r.aether.say("Keep this long answer.").unwrap();
+    let (api, requests) = crate::assistant::native_api::tests::transcript_probe("openai-api");
+    r.aether.set_native_runner_for(Arc::new(move |_| Some(api.clone())));
+    r.aether.assistant.set_engine("openai-api", false, 2).unwrap();
+    r.aether.say("What was the last answer?").unwrap();
+    let bodies = requests();
+    let messages = bodies[0]["messages"].as_array().unwrap();
+    let (current, prior) = messages.split_last().unwrap();
+    assert!(prior.iter().any(|m| m["role"] == "assistant"));
+    assert!(!prior.iter().any(|m| m.to_string().contains("[AETHER cuts:")));
+    let prompt = current["content"].to_string();
+    assert!(prompt.contains("history: message tails shortened") && prompt.contains("chat_history"));
+    assert!(prompt.contains("[AETHER turn: engine=openai-api;"));
 }
 
 #[test]
@@ -2667,25 +2816,110 @@ fn a_page_skipped_by_the_brake_counts_toward_the_answer_now_line_and_an_acting_c
     assert_eq!(text, card_question(&r), "the acting call was not skipped");
 }
 
-/// What `n` cheap calls of one turn on `engine` answered.
+#[test]
+fn native_no_progress_warns_then_reserves_a_tool_free_close_only_if_the_loop_continues() {
+    for persist in [true, false] {
+        let r = rig(true);
+        let folder = r.folder();
+        let fake = Fake::new(move |mcp, _, _| {
+            for i in 0..3 {
+                let (text, _) = mcp.call("read_file", json!({"folder":folder, "path":"notes.md"}));
+                assert_eq!(text.contains("change approach or synthesize"), i == 2, "{text}");
+            }
+            if persist {
+                let (text, failed) = mcp.call("read_file", json!({"folder":folder, "path":"notes.md"}));
+                assert!(failed && text.contains("not run") && text.contains("pending"), "{text}");
+            } else {
+                assert!(mcp.call("read_file", page(&folder, 1)).0.contains("FOUND_ME"));
+            }
+            answer("Summary of notes.")
+        });
+        let reply = r.aether.native_turn(&input("lee", ""), &fake).unwrap();
+        assert_eq!(tool_starts(&r), if persist { 3 } else { 4 });
+        assert!(reply.contains("Summary of notes.") && reply.contains("Fuentes consultadas"), "{reply}");
+        assert_eq!(reply.contains("sin progreso"), persist, "{reply}");
+    }
+}
+
+#[test]
+fn native_no_progress_never_saves_a_draft_rejected_for_untrusted_tool_use() {
+    let (r, _) = saved_chat();
+    let folder = r.folder();
+    let fake = Arc::new(Fake::new(move |mcp, _, emit| {
+        for _ in 0..4 {
+            mcp.call("read_file", json!({"folder":folder, "path":"notes.md"}));
+        }
+        emit("REJECTED_TOOL_DRAFT");
+        Err(AssistantError::new("tool_use", "untrusted tool request"))
+    }));
+    r.aether.set_native_runner_for(every_id(&fake));
+    let reply = r.aether.say("Check the notes.").unwrap().reply;
+    assert!(reply.contains("Fuentes consultadas") && reply.contains("sin progreso"), "{reply}");
+    assert!(!reply.contains("REJECTED_TOOL_DRAFT"), "{reply}");
+    assert_eq!(r.final_says(), [reply.clone()]);
+    assert_eq!(r.aether.history().last().unwrap().text, reply);
+    assert_eq!(tool_starts(&r), 3);
+}
+
+#[test]
+fn native_no_progress_does_not_treat_new_evidence_as_a_loop() {
+    let r = rig(true);
+    let folder = r.folder();
+    let fake = Fake::new(move |mcp, _, _| {
+        for n in 1..=5 {
+            let current = format!("Observation {n}");
+            std::fs::write(std::path::Path::new(&folder).join("notes.md"), &current).unwrap();
+            let (text, failed) = mcp.call("read_file", json!({"folder":folder, "path":"notes.md"}));
+            assert!(!failed && text.contains(&current) && !text.contains("change approach"), "{text}");
+        }
+        answer("All five updates were different.")
+    });
+    let reply = r.aether.native_turn(&input("lee", ""), &fake).unwrap();
+    assert_eq!(tool_starts(&r), 5);
+    assert!(!reply.contains("sin progreso"), "{reply}");
+}
+
+#[test]
+fn native_no_progress_catches_alternating_failures_without_dispatching_a_seventh_call() {
+    let r = rig(true);
+    let folder = r.folder();
+    let fake = Fake::new(move |mcp, _, _| {
+        for i in 0..7 {
+            let (text, _) = mcp.call("read_file", json!({"folder":folder, "path":format!("missing-{}.md", i%2)}));
+            if i == 5 { assert!(text.contains("change approach or synthesize"), "{text}"); }
+            if i == 6 { assert!(text.contains("not run"), "{text}"); }
+        }
+        answer("Two files were missing.")
+    });
+    let reply = r.aether.native_turn(&input("lee", ""), &fake).unwrap();
+    assert_eq!(tool_starts(&r), 6);
+    assert!(reply.contains("Two files were missing.") && reply.contains("Pendiente"), "{reply}");
+}
+
+/// A distinct page per call: repeated reads have their own, earlier brake.
 fn answers_of_calls(engine: &'static str, n: usize) -> Vec<String> {
     let r = rig(true);
+    let folder = r.folder();
+    std::fs::write(std::path::Path::new(&folder).join("notes.md"), "a line\n".repeat(n)).unwrap();
     let out = Arc::new(Mutex::new(Vec::new()));
     let sink = out.clone();
     let fake = Fake::new(move |mcp, _, _| {
-        for _ in 0..n { sink.lock().unwrap().push(mcp.call("source_coverage", json!({})).0); }
-        answer("ok")
+        for k in 1..=n { sink.lock().unwrap().push(mcp.call("read_file", page(&folder, k as u32)).0); }
+        answer("Saw the pages.")
     });
-    r.aether.native_turn(&NativeInput { engine, ..input("mira", "") }, &fake).unwrap();
+    let answer = r.aether.native_turn(&NativeInput { engine, ..input("mira", "") }, &fake).unwrap();
+    assert_eq!(tool_starts(&r), n.min(63));
+    assert_eq!(answer.contains("¿Quieres que continúe?"), n >= 63, "{answer}");
+    assert!(answer.contains("Saw the pages.") && answer.contains("Fuentes consultadas"));
     let out = out.lock().unwrap().clone();
     out
 }
 
 #[test]
-fn a_codex_turn_is_told_how_many_calls_are_left_only_in_the_last_three_of_its_budget() {
-    let budget = 60;
-    let out = answers_of_calls("openai", budget);
-    // Call number n leaves `budget - n` calls: index budget - 4 is the 57th call, with 3 left.
+fn native_soft_checkpoint_reserves_a_final_step_and_executes_no_further_calls() {
+    let budget = 63;
+    let out = answers_of_calls("openai", budget + 1);
+    assert!(out[budget].contains("not run"));
     assert!(out[..budget - 4].iter().all(|text| !text.contains("[AETHER: ")), "no countdown while 4 or more are left");
     assert!(out[budget - 4].ends_with("[AETHER: 3 calls left this turn: answer with what you have unless one more read is essential.]"), "{}", out[budget - 4]);
     assert!(out[budget - 3].contains("[AETHER: 2 calls left this turn"), "{}", out[budget - 3]);
@@ -2694,10 +2928,10 @@ fn a_codex_turn_is_told_how_many_calls_are_left_only_in_the_last_three_of_its_bu
 }
 
 #[test]
-fn an_engine_whose_budget_counts_model_turns_gets_no_note_at_any_call() {
+fn an_engine_whose_budget_counts_model_turns_gets_no_early_countdown() {
     for engine in ["claude", "anthropic-api", "openai-api", "deepseek"] {
         let out = answers_of_calls(engine, 25);
-        assert!(out.iter().all(|text| !text.contains("[AETHER: ")), "{engine}: the host cannot know its turns, so it says nothing");
+        assert!(out.iter().all(|text| !text.contains("[AETHER: ")), "{engine}: no countdown before the checkpoint");
     }
 }
 

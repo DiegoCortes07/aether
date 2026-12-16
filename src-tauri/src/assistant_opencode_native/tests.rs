@@ -1,5 +1,13 @@
 //! The decoder fed frame by frame, and whole runs against a fake `opencode acp` whose frames copy OpenCode 2.5.1's.
 use super::*;
+
+#[test]
+fn session_load_diagnostics_are_clear_and_never_echo_provider_ids_or_errors() {
+    let diagnostic = load_fallback_diagnostic(true);
+    assert_eq!(diagnostic, "AETHER OpenCode session/load was rejected; starting a fresh session");
+    assert!(!diagnostic.contains("ses_saved") && !diagnostic.contains("provider detail"));
+    assert_eq!(load_fallback_diagnostic(false), "AETHER OpenCode does not support session/load; starting a fresh session");
+}
 use crate::assistant::availability::tests::Tmp;
 use crate::assistant_claude::tests::{assert_cli_env, cli_env_presence_js, in_synthetic_cli_parent};
 
@@ -253,7 +261,7 @@ impl Lab {
 
     fn ask_within(&self, model: &str, chat: Option<&NativeSession>, cancel: &AtomicBool, wall_clock: Duration) -> (Result<NativeAnswer, AssistantError>, String) {
         let streamed = Mutex::new(String::new());
-        let req = NativeRequest { system: "SYSTEM RULES", prompt: "THE WHOLE HISTORY", mcp_config: relay(), max_turns: 4, wall_clock, model: Some(model), effort: None, images: &[] };
+        let req = NativeRequest { system: "SYSTEM RULES", prompt: "THE WHOLE HISTORY", mcp_config: relay(), max_turns: 4, idle: wall_clock.into(), model: Some(model), effort: None, images: &[] };
         let on_text = |text: &str| streamed.lock().unwrap().push_str(text);
         let result = match chat { Some(chat) => self.runner.run_chat(&req, cancel, &on_text, chat), None => self.runner.run_native(&req, cancel, &on_text) };
         (result, streamed.into_inner().unwrap())
@@ -315,7 +323,7 @@ fn a_session_that_is_lost_or_shows_no_memory_gets_the_whole_history() {
     lost.ask(Some(&chat)).0.unwrap();
     assert_eq!(lost.prompts(), ["THE WHOLE HISTORY"]);
     assert!(lost.methods().contains(&"session/new".to_owned()));
-    assert_eq!(chat.observed(), None, "another session is not saved as the one that was asked for");
+    assert_eq!(chat.observed().as_deref(), Some(SESSION), "only the confirmed replacement should be saved");
 
     let unproven = Lab::new("unproven");
     let chat = NativeSession::new(Some(SAVED.into()));
@@ -409,7 +417,7 @@ fn images_go_as_acp_blocks_only_to_an_opencode_that_says_it_takes_them() {
     let images = [images::ImageInput { media_type: "image/png", bytes: b"abc".to_vec() }];
     let asked = |scenario: &str| {
         let lab = Lab::new(scenario);
-        let req = NativeRequest { system: "SYSTEM RULES", prompt: "¿QUÉ VES?", mcp_config: relay(), max_turns: 4, wall_clock: MINUTE, model: Some(MODEL), effort: None, images: &images };
+        let req = NativeRequest { system: "SYSTEM RULES", prompt: "¿QUÉ VES?", mcp_config: relay(), max_turns: 4, idle: MINUTE.into(), model: Some(MODEL), effort: None, images: &images };
         lab.runner.run_native(&req, &AtomicBool::new(false), &|_| {}).unwrap();
         lab.log().iter().find(|l| l["method"] == "session/prompt").unwrap()["params"]["prompt"].clone()
     };

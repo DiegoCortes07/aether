@@ -282,7 +282,11 @@ fn http_agent() -> &'static ureq::Agent {
 
 /// One blocking request. Redirects are not followed, so the key can only ever reach the host it was sent to.
 pub(crate) fn send_request(url: &str, key: &str, body: &str, timeout: Duration, accept: &str) -> Result<ureq::Response, AssistantError> {
-    let sent = http_agent().post(url).timeout(timeout)
+    send_with_request(http_agent().post(url).timeout(timeout), key, body, accept)
+}
+
+pub(crate) fn send_with_request(request: ureq::Request, key: &str, body: &str, accept: &str) -> Result<ureq::Response, AssistantError> {
+    let sent = request
         .set("Authorization", &format!("Bearer {key}"))
         .set("Content-Type", "application/json")
         .set("Accept", accept)
@@ -391,6 +395,8 @@ impl DeepseekProvider {
         let plain_flag = plain_used.clone();
         let request_body_bytes = body.len();
         let (timeout, cap) = (limits.timeout, limits.output_bytes as u64);
+        let idle = crate::aether::turn_progress::IdleClock::envelope();
+        let socket_idle = idle.as_ref().map(|clock| clock.limit());
         let (tx, rx) = std::sync::mpsc::sync_channel(4);
         std::thread::spawn(move || {
             let started = Instant::now();
@@ -398,7 +404,10 @@ impl DeepseekProvider {
             // (only before any content delta was emitted and while time remains).
             let attempt = |body: &str| -> Result<Answer, EmptyContent> {
                 if streaming {
-                    let resp = send_request(&url, &key, body, timeout, "text/event-stream").map_err(EmptyContent::Err)?;
+                    let resp = if let Some(limit) = socket_idle {
+                        use crate::assistant::native_api::{stream_request, Wire};
+                        send_with_request(stream_request(Wire::Deepseek, &url, limit), &key, body, "text/event-stream")
+                    } else { send_request(&url, &key, body, timeout, "text/event-stream") }.map_err(EmptyContent::Err)?;
                     return sse::consume(resp.into_reader(), cap, |chunk| tx.send(Update::Content(chunk)).map_err(|_| cancelled()));
                 }
                 let raw = post(&url, &key, body, timeout, cap).map_err(EmptyContent::Err)?;
@@ -424,17 +433,20 @@ impl DeepseekProvider {
         let started = Instant::now();
         let ((response, usage, reported_usage), elapsed_ms) = loop {
             if stop.load(Ordering::SeqCst) { return Err(cancelled()); }
-            match rx.recv_timeout(Duration::from_millis(50)) {
+            let remaining = idle.as_ref().map_or_else(|| (timeout + Duration::from_secs(2)).saturating_sub(started.elapsed()), |clock| clock.remaining());
+            if remaining.is_zero() { return Err(fail("timeout", "DeepSeek no respondió dentro del límite de tiempo")); }
+            match rx.recv_timeout(remaining.min(Duration::from_millis(50))) {
                 Ok(update) => {
                     if stop.load(Ordering::SeqCst) { return Err(cancelled()); }
+                    if idle.as_ref().is_some_and(|clock| clock.expired()) {
+                        return Err(fail("timeout", "DeepSeek no respondió dentro del límite de tiempo"));
+                    }
                     match update {
                         Update::Content(text) => if let Some(callback) = &mut delta { callback(&text); },
                         Update::Finished(done) => break done?,
                     }
                 }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    if started.elapsed() > timeout + Duration::from_secs(2) { return Err(fail("timeout", "DeepSeek no respondió dentro del límite de tiempo")); }
-                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err(fail("network", "No se pudo conectar con DeepSeek")),
             }
         };

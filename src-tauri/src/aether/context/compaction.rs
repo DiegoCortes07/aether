@@ -83,7 +83,11 @@ impl Budget {
         let state = derive_work_state(db, chat, scope, current_turn);
         let rendered = state.as_ref().filter(|s| !s.is_empty())
             .map(|s| s.render((room / 3).min(3_072).min(shared))).unwrap_or_default();
-        let level = pressure::level(estimated, token_budget);
+        // Measured input includes the whole request, not just its history.
+        // Compare with the whole window (the same 3-byte token estimate) and
+        // never weaken the pressure signalled by the current projection.
+        let measured = measured_input.and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
+        let level = pressure::level(estimated, token_budget).max(pressure::level(measured, cap / 3));
         let evidence = state.as_ref().map(|state| {
             let question = db.turn_text(chat, current_turn).unwrap_or_default();
             if level == pressure::Level::Critical && retrieval::intent(&question) == retrieval::Intent::General {

@@ -95,13 +95,12 @@ fn a_subagent_of_the_same_session_id_is_another_reader() {
 fn the_steps_left_note_shows_in_the_last_three_steps_and_not_before() {
     let r = rig(&[END], none());
     r.on_the_claude_code_engine();
-    let call = json!({"say": "Miro.", "calls": [{"tool": "source_coverage", "args": {}}]}).to_string();
-    let mut replies: VecDeque<String> = (0..MAX_STEPS).map(|_| call.clone()).collect();
+    let mut replies = progressing_reads(&r);
     replies.push_back(END.to_owned());
     *r.seq.replies.lock().unwrap() = replies;
     r.aether.say("mira").unwrap();
     let prompts = r.prompts();
-    let notes = |prompt: &str| prompt.matches("[AETHER: ").filter(|_| true).count();
+    let notes = |prompt: &str| prompt.matches(" left this turn:").count();
     assert_eq!(prompts.len(), MAX_STEPS, "steps 1..=MAX_STEPS ask the model");
     // Tool steps left after step s are MAX_STEPS - 1 - s (the last step takes no calls); the note of step s is read in prompt s + 1.
     assert!(prompts[..MAX_STEPS - 4].iter().all(|p| !p.contains(" left this turn")), "no countdown while more than three tool steps are left");

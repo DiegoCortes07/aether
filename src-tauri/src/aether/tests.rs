@@ -2086,7 +2086,8 @@ fn large_unicode_tool_pages_fit_the_provider_prompt() {
     assert_eq!(synthesis(&r.aether.say("lee").unwrap().reply), "ok");
     let prompts = r.prompts();
     assert!(prompts.iter().all(|p| p.len() <= 64 * 1024));
-    assert!(prompts[1].contains("prefix_hash"));
+    let tools = prompts[1].rsplit_once("<tool_results>\n").unwrap().1.split_once("</tool_results>").unwrap().0;
+    assert!(tools.contains("prefix_hash"), "missing the page fingerprint: {} bytes; {:.300}", tools.len(), tools);
 }
 
 #[test]
@@ -2477,27 +2478,35 @@ fn calls_past_the_cap_of_a_step_are_told_to_the_model_and_an_action_among_them_t
     assert!(out.reply.contains("No se ejecutó: dispatch_mission") && !out.reply.contains("quedó fuera del paso"), "{}", out.reply);
 }
 
+/// Distinct, successful reads reach the high checkpoint, not the loop brake.
+fn progressing_reads(r: &Rig) -> VecDeque<String> {
+    u5_big(r);
+    (1..MAX_STEPS).map(|n| u5_calls(vec![u2_range(&r.folder, "big.rs", n.into(), n.into())])).collect()
+}
+
 #[test]
 fn an_action_called_on_the_last_step_is_named_as_not_run() {
-    // Nine steps of reading, then the launch on the step that takes no calls.
-    let read = call("list_workspaces", "{}");
+    let r = rig(&[], none());
     let launch = call("dispatch_mission", r#"{"repo":"C:/no-root","task":"arregla los tests"}"#);
-    let mut replies = vec![read.as_str(); MAX_STEPS - 1];
-    replies.push(&launch);
-    let r = rig(&replies, none());
+    let mut replies = progressing_reads(&r);
+    replies.push_back(launch);
+    *r.seq.replies.lock().unwrap() = replies;
     let out = r.aether.say("arréglalo con un agente").unwrap();
     assert_eq!(r.prompts().len(), MAX_STEPS);
+    assert!(out.reply.contains("¿Quieres que continúe?") && out.reply.contains("Fuentes consultadas"), "{}", out.reply);
     assert!(out.reply.contains("No se ejecutó: dispatch_mission — se acabaron los pasos de este turno."), "{}", out.reply);
     assert!(r.host.log.lock().unwrap().is_empty());
 }
 
 #[test]
-fn a_model_that_never_stops_calling_tools_is_cut_after_a_few_steps() {
+fn envelope_no_progress_warns_before_a_single_synthesis_only_step() {
     let r = rig(&[r#"{"say":"","calls":[{"tool":"list_workspaces","args":{}}]}"#], none());
     let out = r.aether.say("haz algo").unwrap();
-    assert_eq!(r.prompts().len(), MAX_STEPS);
-    assert!(r.prompts()[MAX_STEPS - 1].contains("These are all the tool steps you get."));
-    assert_eq!(out.reply, "No tengo nada que decir sobre eso.");
+    let prompts = r.prompts();
+    assert_eq!(prompts.len(), 5, "three calls, warning, then a reserved answer");
+    assert!(prompts[3].contains("change approach or synthesize"));
+    assert!(prompts[4].contains("These are all the tool steps you get."));
+    assert!(out.reply.contains("sin progreso") && out.reply.contains("Pendiente"), "{}", out.reply);
     assert!(r.prompts()[1].contains("list_workspaces ->"));
 }
 
@@ -4329,6 +4338,18 @@ fn a_turn_thinks_with_deepseek_when_it_is_the_engine_and_says_so_once() {
 }
 
 #[test]
+fn turn_disclosure_follows_the_hop_without_editing_quoted_text() {
+    let ds = Flaky::new(9, "no_balance");
+    let (r, agy) = with_deepseek(&ds, &[r#"{"say":"OK"}"#], "deepseek");
+    let quote = "[AETHER turn: engine=deepseek; model=quoted]";
+    r.aether.say(quote).unwrap();
+    let calls = agy.prompts.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].contains(quote));
+    assert!(calls[0].lines().any(|line| line.starts_with("[AETHER turn: engine=agy;")), "actual recipient must see its own settings");
+}
+
+#[test]
 fn when_deepseek_fails_the_turn_goes_on_with_agy_and_the_user_is_told_why() {
     let ds = Flaky::new(9, "no_balance");
     let (r, agy) = with_deepseek(&ds, &[r#"{"say":"Sigo aquí, desde AGY."}"#], "deepseek");
@@ -4386,7 +4407,7 @@ fn timed_out_engine(primary: &str, replies: &[&str]) -> (Rig, Arc<Seq>, Arc<Flak
 /// once more, never the note. The same with Claude Code, the Codex CLI and AGY as the engine.
 #[test]
 fn after_a_fallback_the_answer_is_the_synthesis_never_a_progress_note() {
-    TEST_READING_BUDGET.with(|b| b.set(Some(Duration::ZERO)));
+    TEST_FINAL_READ.with(|b| b.set(true));
     let read = r#"{"say":"Leo.","calls":[{"tool":"list_workspaces","args":{}}]}"#;
     let synthesis = r#"{"say":"Síntesis completa: hay espacios de trabajo y ninguno tiene cambios."}"#;
     let with_calls = r#"{"say":"Ya tengo lo necesario… Cierro la respuesta.","calls":[{"tool":"list_workspaces","args":{}}]}"#;
@@ -4410,7 +4431,7 @@ fn after_a_fallback_the_answer_is_the_synthesis_never_a_progress_note() {
         // The model's last words are kept, as what it wrote and not as the answer.
         assert!(reply.contains("Lo último que escribió el modelo"), "{primary}: {reply}");
     }
-    TEST_READING_BUDGET.with(|b| b.set(None));
+    TEST_FINAL_READ.with(|b| b.set(false));
 }
 
 /// A complete final answer whose opening reads like a step («Confirmo: …», «Reviso lo pedido: …») is the answer on
@@ -4423,10 +4444,10 @@ fn a_complete_last_answer_that_opens_like_a_step_is_still_the_answer() {
         "Reviso lo pedido: hay dos espacios de trabajo, ambos limpios, y el último commit es de ayer.",
         "Ya tengo lo necesario para responder: hay dos espacios de trabajo y ambos están limpios.",
     ] {
-        TEST_READING_BUDGET.with(|b| b.set(Some(Duration::ZERO)));
+        TEST_FINAL_READ.with(|b| b.set(true));
         let r = rig(&[read, &serde_json::json!({"say": answer}).to_string()], none());
         let reply = r.aether.say("¿qué espacios hay y cómo están?").unwrap().reply;
-        TEST_READING_BUDGET.with(|b| b.set(None));
+        TEST_FINAL_READ.with(|b| b.set(false));
         assert!(reply.starts_with(answer), "{reply}");
         assert_eq!(r.prompts().len(), 2, "no extra ask for an answer");
     }
@@ -7035,6 +7056,54 @@ fn u5_block(prompt: &str) -> Option<serde_json::Value> {
 }
 
 #[test]
+fn turn_disclosure_in_the_envelope_preserves_prefix_and_names_the_active_engine() {
+    let r = rig(&[r#"{"say":"Hecho."}"#], none());
+    r.on_the_claude_code_engine();
+    r.aether.say("mira").unwrap();
+    let prompt = &r.prompts()[0];
+    assert!(prompt.starts_with(stable_prompt_prefix()));
+    let info = prompt.lines().find(|s| s.starts_with("[AETHER turn:")).expect("per-turn disclosure");
+    assert!(info.contains("engine=claude") && info.contains("input_bytes=") && info.contains("steps=64"), "{info}");
+    let tools = prompt.lines().find_map(|s| s.strip_prefix("Active tools: ")).expect("tool availability");
+    assert!(tools.contains("read_file") && tools.contains("chat_history"), "{tools}");
+}
+
+#[test]
+fn envelope_stall_retains_only_visible_draft_without_a_blind_retry() {
+    struct Interrupted(std::sync::atomic::AtomicUsize);
+    impl Provider for Interrupted {
+        fn name(&self) -> &'static str { "agy" }
+        fn model(&self) -> String { "partial".into() }
+        fn readiness(&self) -> Result<(), String> { Ok(()) }
+        fn run(&self, _: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> {
+            panic!("streaming turn expected")
+        }
+        fn run_streaming(&self, _: &str, _: &AtomicBool, _: &Limits, delta: &mut dyn FnMut(&str)) -> Result<ProviderReply, AssistantError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            delta(r#"{"say":"Primera pista","calls":[{"tool":"DO_NOT_DISPATCH","args":{"private":"HIDDEN"}}"#);
+            Err(AssistantError::new("timeout", "sin progreso"))
+        }
+    }
+    let p = Arc::new(Interrupted(std::sync::atomic::AtomicUsize::new(0)));
+    let seq = Arc::new(Seq { replies: Mutex::new(VecDeque::new()), prompts: Mutex::new(vec![]) });
+    let r = rig_with(p.clone(), seq, none());
+    let text = r.aether.say("hola").unwrap().reply;
+    assert!(text.contains("Primera pista") && text.contains("Pendiente"), "{text}");
+    assert!(!text.contains("HIDDEN") && !text.contains("DO_NOT_DISPATCH"));
+    assert_eq!(p.0.load(Ordering::SeqCst), 1);
+    assert_eq!(r.says(), [text]);
+
+    // A second provider must not silently replace an already streamed answer.
+    let fallback = rig(&[r#"{"say":"REPLACEMENT"}"#], none());
+    fallback.aether.assistant.set_deepseek(p.clone());
+    fallback.aether.assistant.set_engine("deepseek", true, 1).unwrap();
+    let text = fallback.aether.say("hola").unwrap().reply;
+    assert!(text.contains("Primera pista") && !text.contains("REPLACEMENT"), "{text}");
+    assert!(fallback.prompts().is_empty());
+    assert_eq!(p.0.load(Ordering::SeqCst), 2);
+}
+
+#[test]
 fn u5_a_provider_timeout_after_a_partial_read_returns_the_evidence_and_a_concrete_continuation() {
     let (r, p) = u5_provider_rig();
     u5_big(&r);
@@ -7174,10 +7243,10 @@ fn an_unusable_reply_is_asked_once_more_and_never_shown_as_it_came() {
     assert!(!reply.contains("_call_placeholder") && reply.starts_with("No pude pensar ahora"), "{reply}");
     // On the step that takes no calls, a broken envelope whose say reads cleanly is the answer: no call is spent again.
     let read = r#"{"say":"Leo.","calls":[{"tool":"list_workspaces","args":{}}]}"#;
-    TEST_READING_BUDGET.with(|b| b.set(Some(Duration::ZERO)));
+    TEST_FINAL_READ.with(|b| b.set(true));
     let r = rig(&[read, broken, r#"{"say":"no debe llegar"}"#], none());
     let reply = r.aether.say("¿cómo funcionan los frenos?").unwrap().reply;
-    TEST_READING_BUDGET.with(|b| b.set(None));
+    TEST_FINAL_READ.with(|b| b.set(false));
     assert!(reply.starts_with("Casi todo está atado"), "{reply}");
     assert_eq!(r.prompts().len(), 2);
 }
@@ -7200,11 +7269,11 @@ fn calls_the_model_wrote_in_single_quotes_run_and_unreadable_ones_are_never_the_
     assert!(!reply.contains("calls") && !reply.contains("stop_agent") && !reply.starts_with("Detengo"), "{reply}");
 }
 
-/// S6: a question that has only read gets its answer once its reading budget is spent; a request to do something, or a
+/// A question can reserve its last step for an answer; a request to do something, or a
 /// turn that acted, is never cut by it.
 #[test]
-fn a_question_answers_once_its_reading_budget_is_spent_and_a_request_is_never_cut() {
-    TEST_READING_BUDGET.with(|b| b.set(Some(Duration::ZERO)));
+fn a_reserved_final_step_stops_reads_but_progressing_questions_keep_their_budget() {
+    TEST_FINAL_READ.with(|b| b.set(true));
     let read = r#"{"say":"Leo.","calls":[{"tool":"list_workspaces","args":{}}]}"#;
     let r = rig(&[read, r#"{"say":"Respuesta con lo leído.","calls":[{"tool":"list_workspaces","args":{}}]}"#, r#"{"say":"no debe llegar"}"#], none());
     assert!(r.aether.say("¿cómo funcionan los frenos?").unwrap().reply.starts_with("Respuesta con lo leído."));
@@ -7215,8 +7284,8 @@ fn a_question_answers_once_its_reading_budget_is_spent_and_a_request_is_never_cu
     let r = rig(&[read, read, r#"{"say":"Hecho."}"#], none());
     r.aether.say("revisa los espacios de trabajo").unwrap();
     assert_eq!(r.prompts().len(), 3);
-    TEST_READING_BUDGET.with(|b| b.set(None));
-    // With the real budget a quick turn is untouched.
+    TEST_FINAL_READ.with(|b| b.set(false));
+    // Without an explicit closing step the model can keep reading.
     let r = rig(&[read, read, r#"{"say":"Hecho."}"#], none());
     r.aether.say("¿qué espacios hay?").unwrap();
     assert_eq!(r.prompts().len(), 3);

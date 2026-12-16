@@ -23,7 +23,7 @@ a provider compaction or guarantee verbatim recall.
 | Antigravity | ACP `session/load` when advertised; if unavailable or rejected before prompting, start fresh with the bounded handoff |
 | OpenCode | ACP `session/load` with the ID from `session/new`, under the same restricted agent and a fresh bridge; if OpenCode no longer has it, start fresh with the bounded handoff |
 | Anthropic API, OpenAI API and DeepSeek | No CLI session; Aether restores the same saved chat and builds context for the selected API |
-| Other compatible APIs | Private messages stay in the running instance |
+| Local and OpenAI-compatible APIs | Named chats retain redacted text locally. Switching providers may share this context with the next engine. |
 
 Switching providers does not merge their transcripts. For example, on a Claude → Codex →
 Claude round trip, AETHER can return to Claude's session and include a bounded handoff

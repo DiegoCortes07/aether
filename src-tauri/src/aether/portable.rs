@@ -5,7 +5,7 @@ mod projection;
 pub(crate) use projection::HistoryTurn;
 use super::{recall, Call, MAX_HISTORY_TURNS};
 use crate::assistant::engine::EngineSnapshot;
-use crate::persistence::{chat_events::{Exchange, ReadReceipt as Pair}, Memory};
+use crate::persistence::{chat_events::{Exchange, ReadReceipt as Pair, SavedExchange}, Memory};
 use std::collections::VecDeque;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Mutex;
@@ -88,6 +88,7 @@ struct Frame {
 
 #[derive(Default)]
 struct Journal {
+    partial_saved: bool,
     recent: VecDeque<Frame>,
     pending: Option<Frame>,
     scope: Option<Scope>,
@@ -111,6 +112,30 @@ fn label(engine: &EngineSnapshot, id: &str) -> String {
     let model = engine.provider_for(id).map(|p| p.model())
         .filter(|m| crate::assistant::valid_model(m)).unwrap_or_else(|| "unknown".into());
     format!("{id}/{model}")
+}
+
+/// Calibrate from the actual recent workload in this chat and authority scope.
+/// Providers can aggregate several tool calls in one report: one spike must
+/// not repeatedly force a fresh synthesis, nor calibrate a different engine.
+fn measured_input(rows: &[SavedExchange], brain: &str) -> Option<u64> {
+    let mut samples: Vec<_> = rows.iter()
+        .filter(|row| row.event.answered == brain)
+        .filter_map(|row| row.event.input_tokens.filter(|&n| n > 0))
+        .take(5).collect();
+    if samples.is_empty() { return None; }
+    samples.sort_unstable();
+    Some(samples[(samples.len() - 1) / 2])
+}
+
+#[test]
+fn measured_input_uses_recent_matching_session_samples_not_another_model_or_one_spike() {
+    let sample = |model: &str, input| SavedExchange {
+        user_turn: 1, answer_turn: 2,
+        event: Exchange { answered: model.to_owned(), input_tokens: Some(input), ..Default::default() },
+    };
+    let rows = [sample("other/b", 2), sample("local/a", 80_000), sample("local/a", 4300), sample("local/a", 4100)];
+    assert_eq!(measured_input(&rows, "local/a"), Some(4300));
+    assert_eq!(measured_input(&rows, "new/c"), None);
 }
 
 #[derive(Clone, Copy)]
@@ -165,6 +190,7 @@ impl State {
         let volatile = !engine.saves_chat_text(chat.is_some() && db.is_some());
         let mut journal = self.0.lock().unwrap();
         journal.attachment = attachment;
+        journal.partial_saved = false;
         journal.pending = None;
         journal.scope = None;
         if !attachment || (persist_attachment && chat.is_some() && db.is_some() && !volatile) {
@@ -191,7 +217,7 @@ impl State {
         history: &'a [(String, String)], budget: super::context::Budget, current: Option<i64>,
         current_bytes: usize, synth: Option<&dyn super::context::synthesis::Synthesizer>) -> std::borrow::Cow<'a, [(String, String)]> {
         use std::borrow::Cow;
-        let (id, target) = {
+        let (id, target, requested) = {
             let mut journal = self.0.lock().unwrap();
             let Some(scope) = &journal.scope else { return Cow::Borrowed(history) };
             let target = scope.key(destination);
@@ -201,13 +227,13 @@ impl State {
                 frame.event.steps.clear();
                 frame.target = target;
             }
-            (frame.chat.clone(), target)
+            (frame.chat.clone(), target, frame.event.requested.clone())
         };
         let chat = id.as_ref();
         let saved = chat.zip(db).and_then(|(chat, db)| db.exchanges(chat, target).ok());
         let compacted = if self.persistent_chat() {
             chat.zip(db).zip(current).and_then(|((chat, db), id)| {
-                let measured = saved.as_ref().and_then(|rows| rows.first()).and_then(|e| e.event.input_tokens);
+                let measured = saved.as_deref().and_then(|rows| measured_input(rows, &requested));
                 budget.compact_session_with(db, chat, target, id, current_bytes, history, measured, synth)
             })
         } else { None };
@@ -238,7 +264,18 @@ impl State {
         }
         if !volatile {
             journal.index.saved = saved.unwrap_or_default();
-            journal.index.inline = journal::render(&journal.index.saved, 4096);
+            // Keep citations outside the CLI-only suffix. Typed adapters remove
+            // that suffix when reconstructing pairs, including after compaction.
+            let occupied = history.iter().find(|(role, _)| role == "memory")
+                .map_or(0, |(_, text)| text.chars().count());
+            let room = 9_600usize.saturating_sub(occupied + handoff.chars().count()).min(4096);
+            let findings = journal::findings(&journal.index.saved, room.saturating_sub(1).min(2048));
+            if !findings.is_empty() {
+                handoff.push('\n');
+                handoff.push_str(&findings);
+            }
+            let detail = room.saturating_sub(findings.len() + usize::from(!findings.is_empty()));
+            journal.index.inline = journal::render(&journal.index.saved, detail);
             for (id, ordinal) in journal.index.media.clone() {
                 journal.index.inline.push_str(&format!("\n[Historical image block from user turn {id} (image #{}); not a current attachment.]", ordinal + 1));
             }
@@ -258,6 +295,12 @@ impl State {
     }
 
     pub fn attachment(&self) -> bool { self.0.lock().unwrap().attachment }
+
+    /// Only a locally published closing message can anchor an interrupted
+    /// exchange. A cancelled request or a provider ID alone is not an answer.
+    pub fn preserve_progress(&self) { self.0.lock().unwrap().partial_saved = true; }
+
+    pub fn progress_saved(&self) -> bool { self.0.lock().unwrap().partial_saved }
 
     /// Historical pictures occupy the tail. When an overflow drops the old
     /// turns, never send those bytes as part of the current user message.

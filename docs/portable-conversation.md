@@ -11,7 +11,8 @@ Every terminal chat is persistent from its first message. Its text is stored
 locally after Aether's usual redaction and can be sent as context to the next
 selected provider. This includes `anthropic-api` and `openai-api` as well as
 Codex (`openai`), Claude Code (`claude`), Antigravity (`agy`), `opencode` and
-`deepseek`. The APIs do not need a native cursor. Switching models changes how
+`deepseek`, `local`, `openrouter`, `groq`, `kimi`, `zai` and `gemini`.
+The APIs do not need a native cursor. Switching models changes how
 the history is projected, not who owns it. A provider's credentials are
 never part of this transcript. Do not paste secrets into messages.
 
@@ -19,7 +20,7 @@ No command or flag is needed. Change the model or provider in place. At
 startup the terminal restores the last selected conversation and shows its
 most recent 50 saved messages. `/reset` starts a separate persistent chat;
 `/resume` returns to a saved one. Existing RAM-only exchanges are not imported.
-Other compatible API rows keep their existing private policy.
+An unbound direct API request without a named chat still stays in memory.
 
 For example, set a label in Codex, change it in Claude Code, close Aether
 and ask OpenCode for the latest label. All three turns belong to the same
@@ -34,6 +35,19 @@ recent exchanges, without making an extra model call. It does not replace
 the transcript or the optional manual `/compact` command.
 
 ## What each provider receives
+
+The current request tells the model which engine and model are receiving
+it, the input byte limit, inactivity and tool timeouts, step budget and
+available tools. A fallback receives its own route details. Plan mode and
+answer-only steps narrow the list; a listed tool still needs all ordinary
+permissions and confirmations. These details are not part of cached rules
+or saved conversation text.
+
+If fitting drops older messages, shortens message tails, trims the world
+or omits tool results, the current request identifies the affected sections.
+Use `chat_history` to page through saved messages or fetch an original by
+ID and offset. It cannot recover arbitrary tool output: use a cited receipt
+or, if authorized, re-read only the missing range.
 
 For ordinary saved chats, Anthropic Messages, OpenAI Chat Completions and
 non-thinking DeepSeek receive prior user/assistant exchanges in native roles.
@@ -70,10 +84,17 @@ The local `cache_prefix_` tests measure shared bytes, not provider cache hits.
 The journal keeps bounded excerpts from eligible local reads and structural
 results from protected sources. It selects fields, not entire argument maps:
 relative paths, ranges, limits and public source labels can be retained.
+Under byte pressure, result bodies shrink before whole pairs are evicted.
+CLIs and typed adapters share a compact list of recent file findings with
+`[tN]` references, newest first, so a switch need not repeat the same read.
 Shell commands, cursor handles, terminal dumps, private memory content and
 approval cards are not copied into it. Historical calls are evidence, never
-work to execute. Undo and forget remove the matching records. Cancellation
-and errors discard the pending frame. Private compatible-API answers do not
+work to execute. Undo and forget remove the matching records. A stop or
+stall with visible progress saves a partial answer, outstanding work and
+source receipts together. An empty cancellation, unresolved confirmation
+or unacknowledged provider request cannot advance a native cursor. A clean
+terminal response accepted just before a stop can still advance it.
+Unbound direct API answers do not
 become durable turns. As with chat text, redaction is not encryption.
 
 After a restart the database supplies saved visible messages, pins, extracts
@@ -95,12 +116,13 @@ new action, including requests that refer to old results.
 
 A single client admits one chat turn. A scoped runner receives a fresh
 revocable ticket and a new bridge, never a prior permission or approval.
-The key covers chat, provider, model, profile, selected target, working
+The key covers chat, provider, model, profile, actual target worktree, working
 directory, roots, plan mode and effective autonomy settings. Only saved
 chats without private input qualify. A changed policy fingerprint causes a
 cold handoff, not a migration. The old ticket expires before bridge teardown.
 
-The database cursor is consumed before use. On a compatible return, Codex
+Panel focus alone is not an authority change. A local preflight failure can restore
+an unchanged cursor; an ambiguous provider failure cannot. On a compatible return, Codex
 and Claude can use an [exact ordered suffix](native-catch-up.md); a mismatch
 gets a bounded cold handoff. OpenCode keeps the full local projection; AGY
 requires a verified replay. Set `AETHER_NATIVE_CHAT_MEMORY=off` before starting

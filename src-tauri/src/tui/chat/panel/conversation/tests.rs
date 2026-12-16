@@ -530,7 +530,7 @@ fn context_says_what_the_model_sees_now() {
     // AGY reads as much as DeepSeek since 7f4d163; its prompt history can use the bounded large-budget window.
     assert_eq!(lines[2], format!("Al modelo van, en cada paso de un turno: los últimos 2 de esos turnos (hasta {MAX_HISTORY_TURNS}; los tuyos hasta {HISTORY_USER_CHARS_LARGE} caracteres, los de AETHER hasta {MAX_HISTORY_TURN_CHARS} o completos si queda espacio), tu mensaje (hasta {USER_CHARS_LARGE} caracteres con este motor, con sus saltos de línea) y lo que Radar observa en ese momento (agentes, alertas, proyectos y cuota)"));
     assert_eq!(lines[3..], [
-        "Historial local automático entre proveedores, incluidas las API de OpenAI, Anthropic y DeepSeek. Otras API compatibles solo conservan sus mensajes en memoria. Los turnos con adjuntos no se guardan.",
+        "Todos los motores, incluido el local, guardan el historial del chat en este equipo. Si cambias de proveedor, puede recibir contexto de los mensajes anteriores.",
         "Sesión seleccionada en el radar: sess-1 (va como contexto, nunca como orden)",
         "Pregunta pendiente: no",
         "Modo plan: desactivado",

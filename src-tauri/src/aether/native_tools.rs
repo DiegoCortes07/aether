@@ -64,17 +64,26 @@ pub(crate) fn tools_for(plan: bool, extra: &str) -> Vec<Value> {
     build_tools(plan, extra)
 }
 
+fn names(plan: bool, extra_entries: &[(String, Value, String)]) -> Vec<&str> {
+    let mut names: Vec<&str> = READ_ONLY_TOOLS.to_vec();
+    if !plan {
+        for (tool, _, _) in catalog().iter().chain(extra_entries.iter()) {
+            if !names.contains(&tool.as_str()) { names.push(tool.as_str()); }
+        }
+    }
+    names
+}
+
+/// The envelope needs names, not a second materialization of every JSON schema.
+pub(super) fn names_for(plan: bool, extra: &str) -> Vec<String> {
+    names(plan, &catalog_of(extra)).into_iter().map(str::to_owned).collect()
+}
+
 fn build_tools(plan: bool, extra: &str) -> Vec<Value> {
     let base = catalog();
     let extra_entries = if extra.is_empty() { Vec::new() } else { catalog_of(extra) };
     let bullets = rules_bullets();
-    let mut names: Vec<&str> = READ_ONLY_TOOLS.to_vec();
-    if !plan {
-        for (tool, _, _) in base.iter().chain(extra_entries.iter()) {
-            if !names.contains(&tool.as_str()) { names.push(tool.as_str()); }
-        }
-    }
-    names.into_iter().map(|name| {
+    names(plan, &extra_entries).into_iter().map(|name| {
         let mut description = String::new();
         let mut properties = serde_json::Map::new();
         for (tool, args, rest) in base.iter().chain(extra_entries.iter()).filter(|(tool, _, _)| tool == name) {

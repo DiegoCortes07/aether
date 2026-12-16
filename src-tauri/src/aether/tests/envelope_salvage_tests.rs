@@ -182,25 +182,25 @@ fn a_quoted_envelope_before_the_real_one_does_not_win_and_the_last_one_counts() 
 
 #[test]
 fn salvage_and_conversion_never_run_on_the_last_step() {
-    let read = json!({"say": "", "calls": [{"tool": "list_workspaces", "args": {}}]}).to_string();
     let acting = fenced(&json!({"say": "", "calls": [mission()]}).to_string());
-    let mut replies = vec![read.as_str(); MAX_STEPS - 1];
-    replies.push(&acting);
-    let r = rig(&replies, none());
+    let r = rig(&[], none());
+    let mut replies = progressing_reads(&r);
+    replies.push_back(acting);
+    *r.seq.replies.lock().unwrap() = replies;
     r.aether.say("arréglalo con un agente").unwrap();
     assert!(r.prompts().len() >= MAX_STEPS, "the last step was reached (a reminder retry may add a call)");
     assert!(!r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Confirm { .. })), "no question on the step that takes no calls");
     assert!(r.host.log.lock().unwrap().is_empty());
     // The same for a native attempt of a catalogue tool on that step.
     let (r, p) = scripted_rig(none());
-    let mut steps: VecDeque<Result<String, AssistantError>> = (0..MAX_STEPS - 1).map(|_| Ok(read.clone())).collect();
+    let mut steps: VecDeque<Result<String, AssistantError>> = progressing_reads(&r).into_iter().map(Ok).collect();
     steps.push_back(attempt("list_workspaces", json!({})));
     steps.push_back(attempt("list_workspaces", json!({})));
     *p.steps.lock().unwrap() = steps;
     let reply = r.aether.say("haz algo").unwrap().reply;
     assert!(!r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::Confirm { .. })));
     assert!(!reply.is_empty());
-    assert_eq!(p.prompts.lock().unwrap().iter().filter(|s| s.contains("[20.1] list_workspaces")).count(), 0, "the attempt on the last step ran nothing");
+    assert_eq!(p.prompts.lock().unwrap().iter().filter(|s| s.contains(&format!("[{MAX_STEPS}.1] list_workspaces"))).count(), 0, "the attempt on the last step ran nothing");
 }
 
 #[test]
@@ -224,5 +224,6 @@ fn a_salvaged_envelope_keeps_the_per_step_call_cap() {
     r.aether.say("¿qué dicen las notas?").unwrap();
     let started = r.events.lock().unwrap().iter().filter(|e| matches!(e, AetherEvent::ToolStart { .. })).count();
     assert_eq!(started, 6, "the cap of a step");
+    assert!(r.prompts()[1].contains("change approach or synthesize"), "only the next reply can act on the warning");
     assert!(r.prompts()[1].contains("only the first 6 calls of a step run"), "{}", r.prompts()[1]);
 }

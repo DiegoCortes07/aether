@@ -27,6 +27,7 @@ pub(crate) mod conversations;
 pub(crate) mod chat_media;
 pub(crate) mod conversation_memory;
 mod chat_sessions;
+pub(crate) use chat_sessions::ChatSessionCursor;
 pub(crate) mod chat_events;
 pub(crate) use chat_events::MemoryRow;
 pub(crate) use chat_events::SynthesisRecord;

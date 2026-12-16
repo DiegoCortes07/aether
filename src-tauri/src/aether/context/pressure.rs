@@ -1,7 +1,7 @@
 //! How full the model's input budget is decides how much work memory may do: nothing extra while small, local
 //! preparation first, a cached synthesis next, and no new inference at all when the window is nearly gone.
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Level {
     /// Under 70% of the budget.
     Normal,

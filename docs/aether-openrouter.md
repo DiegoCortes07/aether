@@ -22,7 +22,7 @@ Completions format and routes to many models. It is the first row of the generic
 - **Only if you choose it:** it never enters `auto`.
 - **Fallback:** like the other keyed APIs (`anthropic-api`, `openai-api`): with the fallback on, a failing turn may hop to ready
   DeepSeek or AGY and the hop is reported; with it off, the turn goes only to OpenRouter.
-- **No transcripts:** like every direct API, no transcript rows are written and `/compact` is refused.
+- **Chat history:** named chats save redacted text locally and support `/compact`. Switching engines can share this history with the next provider.
 - **Errors** are fixed Spanish sentences naming OpenRouter (no key → «Sin API key de OpenRouter. Usa /key openrouter o /setup.»,
   401/403 key rejected, 402 no credit, 429 too many requests, 404 unknown model); the server's own words are never shown.
 

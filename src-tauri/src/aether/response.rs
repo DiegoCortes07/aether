@@ -180,7 +180,7 @@ fn source_label(source: &str) -> &'static str {
 
 /// Removes stray internal `#world` tags or model-duplicated `Fuentes consultadas` footers outside fenced code blocks,
 /// leaving ordinary answers untouched byte-for-byte.
-fn sanitize_answer(answer: &str) -> String {
+pub(super) fn sanitize_answer(answer: &str) -> String {
     let lower = answer.to_ascii_lowercase();
     if !lower.contains("#world") && !lower.contains("fuentes consultadas") {
         return answer.to_owned();

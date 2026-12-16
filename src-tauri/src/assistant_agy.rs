@@ -333,12 +333,13 @@ impl AcpWorker {
         start: Instant,
         used: &mut usize,
     ) -> Result<Value, (AssistantError, bool)> {
+        let idle = crate::aether::turn_progress::IdleClock::envelope();
         loop {
             if stop.load(Ordering::SeqCst) {
                 self.cancel_session(session_id);
                 return Err((AssistantError::new("cancelled", "Cancelado"), false));
             }
-            if start.elapsed() >= limits.timeout {
+            if idle.as_ref().map_or_else(|| start.elapsed() >= limits.timeout, |clock| clock.expired()) {
                 return Err((AssistantError::new("timeout", "AGY no respondió dentro del límite de tiempo"), false));
             }
             let line = match self.child.recv_line(Duration::from_millis(25)) {
