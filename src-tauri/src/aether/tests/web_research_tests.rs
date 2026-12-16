@@ -85,6 +85,39 @@ const SOURCE: &str = "NASA Eclipse Calendar — https://science.nasa.gov/eclipse
 const FAILURE: &str = "No pude consultar Tavily. Comprueba que TAVILY_API_KEY_FILE esté configurada o inténtalo de nuevo.";
 
 #[test]
+fn web_research_conversational_search_confirms_only_the_current_question_once() {
+    let r = rig(&[], none());
+    let calls = search_only(&r, "sample", Ok(EVIDENCE));
+    let question = "si ambas se refieren al nuevo modelo de ejemplo";
+    for lead in ["si, porfavor, buscalo, quiero saber ", "Sí, por favor, búscalo en internet, quiero saber ",
+        "Por favor, busca en la web ", "¿Puedes buscar en internet "] {
+        let request = format!("{lead}{question}?");
+        assert_eq!(research::intent_topic(&request), question);
+        let card = r.aether.say(&request).unwrap().reply;
+        assert!(card.contains(&format!("«{question}»")) && !card.contains(lead), "{card}");
+        assert!(calls.lock().unwrap().is_empty() && r.prompts().is_empty());
+        r.aether.say("no").unwrap();
+    }
+    r.aether.say(&format!("si, porfavor, buscalo, quiero saber {question}")).unwrap();
+    assert!(r.aether.say("sí").unwrap().reply.contains(SOURCE));
+    assert_eq!(*calls.lock().unwrap(), [question]);
+}
+
+#[test]
+fn web_research_conversational_prefix_cannot_hide_a_private_or_second_task() {
+    for request in [
+        "sí, por favor, búscalo, quiero saber qué hay en mi proyecto",
+        "sí, búscalo, quiero saber la fecha, revisa los archivos",
+        "sí, búscalo, quiero saber el tiempo y luego haz algo",
+        "lee datos privados, búscalo, quiero saber el tiempo",
+        "sí, búscalo", "Búscalo en internet", "no, búscalo, quiero saber el tiempo",
+    ] {
+        assert!(research::topic(request).is_none(), "{request}");
+        assert_eq!(research::intent_topic(request), "", "{request}");
+    }
+}
+
+#[test]
 fn web_research_named_adapters_require_a_research_request() {
     let r = rig(&[r#"{"say":"Chat normal."}"#], none());
     assert_eq!(r.aether.say("Trabaja con Claude Code sobre volcanes").unwrap().reply, "Chat normal.");
@@ -147,31 +180,64 @@ fn web_research_rejects_approval_when_named_search_model_changes() {
 }
 
 #[test]
-fn web_research_explains_the_alternative_when_the_engine_has_no_search() {
+fn web_research_explicit_exa_does_not_run_native_search_or_retry_an_error() {
     let r = rig(&[], none());
-    let calls = fake(&r, Ok(EVIDENCE));
-    let question = r.aether.say(REQUEST).unwrap().reply;
-    assert!(question.contains("sin búsqueda nativa") && question.contains("TAVILY_API_KEY_FILE"), "{question}");
-    assert!(question.contains("https://api.tavily.com/search") && question.contains(QUERY));
+    let native = search_only(&r, "sample", Ok(EVIDENCE));
+    let calls = fake(&r, Err("raw failure"));
+    let card = r.aether.say(&format!("Investiga con Exa sobre {QUERY}")).unwrap().reply;
+    assert!(card.contains("https://mcp.exa.ai/mcp") && card.contains(&format!("«{QUERY}»")), "{card}");
     assert!(calls.lock().unwrap().is_empty());
+    let answer = r.aether.say("sí").unwrap().reply;
+    assert!(answer.contains("Exa") && !answer.contains("raw failure"), "{answer}");
+    assert_eq!(*calls.lock().unwrap(), [QUERY]);
+    assert!(native.lock().unwrap().is_empty() && r.prompts().is_empty());
 }
 
 #[test]
-fn web_research_codex_and_antigravity_offer_a_named_choice_not_a_cli_turn() {
+fn web_research_without_a_key_confirms_exa_then_only_the_selected_chat_summarizes() {
     // Neither native-chat runner proves both isolated search and structured sources.
     assert!(crate::assistant_codex::OpenAiProvider::detect().native_search().is_none());
     assert!(crate::assistant_agy::AgyProvider::detect().native_search().is_none());
-    let r = rig(&[], none());
-    let calls = fake(&r, Ok(EVIDENCE));
-    for (id, name) in [("openai", "Codex"), ("agy", "Antigravity")] {
+    for id in ["openai", "agy", "opencode", "claude", "deepseek"] {
+        let r = rig(&[r#"{"say":"Resumen con fuentes."}"#], none());
+        match id {
+            "openai" => r.aether.assistant.set_openai(r.seq.clone()),
+            "claude" => r.aether.assistant.set_claude(r.seq.clone()),
+            "opencode" => r.aether.assistant.set_opencode(r.seq.clone()),
+            "deepseek" => r.aether.assistant.set_deepseek(r.seq.clone()),
+            _ => {}
+        }
+        let calls = fake(&r, Ok(EVIDENCE));
         r.aether.assistant.set_engine(id, false, 1).unwrap();
         let card = r.aether.say(REQUEST).unwrap().reply;
-        for expected in [name, "/provider", "TAVILY_API_KEY_FILE", "https://api.tavily.com/search", QUERY] {
-            assert!(card.contains(expected), "{card}");
-        }
-        r.aether.say("no").unwrap();
+        assert!(card.contains("https://mcp.exa.ai/mcp") && card.contains(QUERY), "{id}: {card}");
+        assert!(calls.lock().unwrap().is_empty() && r.prompts().is_empty());
+        let answer = r.aether.say("sí").unwrap().reply;
+        assert!(answer.starts_with("Resumen con fuentes.") && answer.contains("Fuentes de Exa") && answer.contains(SOURCE), "{id}: {answer}");
+        assert_eq!(*calls.lock().unwrap(), [QUERY]);
+        assert_eq!(r.prompts().len(), 1);
+        assert!(r.events.lock().unwrap().iter().any(|e| matches!(e,
+            AetherEvent::Engine { engine, fell_back_from: None, .. } if *engine == id)));
+        assert_eq!(r.aether.assistant.engine_settings().engine, id);
+        let row = r.memory.audit_list(100).into_iter().find(|a| a.action_kind == "web_search").unwrap();
+        assert_eq!(row.target_session.as_deref(), Some(crate::web_research::exa::ENDPOINT));
+        assert!(!serde_json::to_string(&row).unwrap().contains(QUERY));
     }
-    assert!(calls.lock().unwrap().is_empty() && r.prompts().is_empty());
+}
+
+#[test]
+fn web_research_keeps_sources_without_sending_excerpts_to_a_fallback_model() {
+    let r = rig(&[], none());
+    let selected = Flaky::new(1, "network");
+    r.aether.assistant.set_openai(selected.clone());
+    r.aether.assistant.set_engine("openai", true, 1).unwrap();
+    let calls = fake(&r, Ok(EVIDENCE));
+    r.aether.say(REQUEST).unwrap();
+    let answer = r.aether.say("sí").unwrap().reply;
+    assert!(answer.contains("Exa respondió") && answer.contains(SOURCE), "{answer}");
+    assert_eq!(selected.runs(), 1);
+    assert_eq!(*calls.lock().unwrap(), [QUERY]);
+    assert!(r.prompts().is_empty());
 }
 
 #[test]
@@ -179,7 +245,7 @@ fn web_research_a_change_of_engine_invalidates_even_a_tavily_approval() {
     let r = rig(&[], none());
     let calls = fake(&r, Ok(EVIDENCE));
     r.aether.assistant.set_engine("agy", false, 1).unwrap();
-    assert!(r.aether.say(REQUEST).unwrap().reply.contains(QUERY));
+    assert!(r.aether.say(&format!("Investiga con Tavily {QUERY}")).unwrap().reply.contains(QUERY));
     r.aether.assistant.set_engine("openai", false, 2).unwrap();
     assert!(r.aether.say("sí").unwrap().reply.contains("cambió"));
     assert!(calls.lock().unwrap().is_empty() && r.aether.question_expires().is_none());
@@ -224,7 +290,7 @@ fn web_research_approves_exact_current_topic_then_renders_real_citations() {
         AutonomySettings { enabled: true, auto_create: true, auto_message: true, auto_spawn: true, ..Default::default() });
     let calls = fake(&r, Ok(EVIDENCE));
     let proposed = r.aether.say(REQUEST).unwrap().reply;
-    assert!(proposed.contains(QUERY) && proposed.contains("https://api.tavily.com/search"), "{proposed}");
+    assert!(proposed.contains(QUERY) && proposed.contains("https://mcp.exa.ai/mcp"), "{proposed}");
     assert!(r.events.lock().unwrap().iter().any(|event| matches!(event,
         AetherEvent::Confirm { parts, .. } if parts.iter().any(|part| part.kind == PartKind::Data && part.text == QUERY))));
     assert!(r.prompts().is_empty());
@@ -257,7 +323,7 @@ fn web_research_reports_provider_failure_without_raw_diagnostics_or_retry() {
     let r = rig(&[], none());
     let calls = fake(&r, Err("raw-provider-diagnostic"));
     let before = r.memory.audit_list(100).len();
-    r.aether.say(REQUEST).unwrap();
+    r.aether.say(&format!("Investiga con Tavily {QUERY}")).unwrap();
     assert_eq!(r.memory.audit_list(100).len(), before);
     assert!(calls.lock().unwrap().is_empty());
     assert_eq!(r.aether.say("sí").unwrap().reply, FAILURE);
@@ -312,7 +378,7 @@ fn web_research_handles_empty_and_invalid_evidence() {
     for (evidence, expected) in [(r#"{"evidence":[]}"#, "Tavily no encontró fuentes útiles."), ("bogus", FAILURE)] {
         let r = rig(&[], none());
         fake(&r, Ok(evidence));
-        r.aether.say(REQUEST).unwrap();
+        r.aether.say(&format!("Investiga con Tavily {QUERY}")).unwrap();
         assert_eq!(r.aether.say("sí").unwrap().reply, expected);
         assert!(r.prompts().is_empty());
     }

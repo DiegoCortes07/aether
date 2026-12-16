@@ -2,6 +2,10 @@
 
 Try **«Investiga sobre Node.js»** or **«¿Puedes averiguar qué cambió en Node.js?»** in normal chat.
 
+You can also write **«Sí, por favor, búscalo, quiero saber cuándo empieza el eclipse»**.
+The card shows only **«cuándo empieza el eclipse»**. The opening *sí* is not approval.
+Include the public question in that message: a bare *búscalo* does not send previous turns.
+
 1. Check the card: it shows exactly which topic will leave the machine and who will receive it. The short form needs no model turn. A chat question without a card is not a request for approval.
 2. Type **sí** within one minute to send it once, or **no** to cancel. Voice replies, unattended grants and plan mode cannot authorize research. With `AETHER_OFFLINE=1`, research is blocked. Switching the selected engine, model or search destination invalidates the card.
 3. Review **Fuentes**. AETHER displays up to five public links from structured search results. It does not use links from model prose, open pages, or treat results as tool instructions. If the summary fails validation, the sources are still shown.
@@ -10,13 +14,28 @@ Try **«Investiga sobre Node.js»** or **«¿Puedes averiguar qué cambió en No
 
 AETHER resolves `auto` first. When the selected provider offers an isolated search transport, that provider handles the search with its own credentials, **without Tavily**. Only the approved topic is supplied as user content, with fixed search instructions. The provider can formulate its own search terms from that topic. AETHER does not add history, project data, attachments or other tools to the search. The provider's account limits and charges may apply.
 
-If the engine lacks that capability, AETHER offers Tavily by name **before** sending anything. You can also name an already-configured isolated adapter directly, without changing the chat engine:
+If the engine lacks that capability, AETHER offers **Exa** without a key, or **Tavily** if
+`TAVILY_API_KEY_FILE` names an absolute path. The card names the destination **before**
+anything is sent. The selected chat model summarizes the excerpts. If it cannot, you
+still get the sources; AETHER does not forward them to a fallback model.
 
+You can choose a destination explicitly without switching the chat engine:
+
+- `Investiga con Exa sobre <tema>` / `Research with Exa about <topic>`
 - `Investiga con Claude Code sobre <tema>` / `Research with Claude Code about <topic>`
 - `Investiga con OpenAI API sobre <tema>` / `Research with OpenAI API about <topic>`
 - `Investiga con Anthropic API sobre <tema>` / `Research with Anthropic API about <topic>`
 
-The confirmation identifies the search destination. An unavailable or unconfigured named adapter is refused; AETHER does not silently substitute Tavily or another provider. Approval is bound to the chat engine and model and the named search adapter, model and destination. Declining sends nothing. A failure never triggers another search provider. The audit records the destination, approval and outcome, not the query, snippets or keys. See [agent web-search guidance](aether-agent-web-search.md) for launched-agent search.
+Approval is bound to the chat engine and model and the search adapter, model and destination. Declining sends nothing. A failure never triggers another search provider: to try another destination, ask again and review a new card. The audit records the destination, approval and outcome, not the query, snippets or keys. See [agent web-search guidance](aether-agent-web-search.md) for launched-agent search.
+
+### Exa without an API key
+
+AETHER sends only the approved topic and fixed result limits to
+[Exa's hosted search service](https://github.com/exa-labs/exa-mcp-server#authentication)
+at `https://mcp.exa.ai/mcp?tools=web_search_advanced_exa`. The service can see the
+topic and your IP address, and anonymous use is rate-limited. No Exa login, MCP server
+installation or chat tool permissions are required. AETHER requests at most five
+results, uses only the structured search data, and never follows the returned links.
 
 ### Direct APIs
 
@@ -31,7 +50,7 @@ The selected model and account must support the feature. AETHER uses the provide
 
 The CLI (`claude`) uses its existing login and the chosen model in a separate, restricted print session. Only WebSearch is offered, with no MCP servers, user customizations or session persistence. AETHER requests [host permission checks](https://code.claude.com/docs/en/permissions) and grants exactly one WebSearch call with the confirmed query. An unexpected tool, a second request or a different topic stops the session. This does not enable web access in ordinary chat.
 
-The installed CLI must support the restricted flags, the SDK permission protocol and the [structured WebSearch result](https://code.claude.com/docs/en/agent-sdk/typescript). AETHER requires the authorization and result to match the tool call. It rejects unsupported streams rather than guessing from text. The CLI timeout is 60 seconds; the CLI and direct API response limits are 256 KiB.
+The installed CLI must support the restricted flags, the SDK permission protocol and the [structured WebSearch result](https://code.claude.com/docs/en/agent-sdk/typescript). AETHER checks both the tool call and the permission request against the exact confirmed query. The only optional input is `mode: "standard"`; other modes and additional fields are rejected. A `thinking_tokens` notice after initialization is neither permission nor evidence. AETHER requires a matching result rather than guessing from text. The CLI timeout is 60 seconds; the CLI and direct API response limits are 256 KiB.
 
 ### Other engines
 
@@ -39,7 +58,9 @@ The installed CLI must support the restricted flags, the SDK permission protocol
 - **Antigravity (`agy`)** has a restricted agent for AETHER tools. The current ACP integration does not establish both a search-only permission boundary and a structured source contract for `search_web`. AETHER leaves that built-in disabled.
 - **OpenCode, DeepSeek, local and other compatible endpoints** do not inherit search just because they support tools or a compatible chat format.
 
-For these engines, respond **no** to decline Tavily, then use `/provider` to switch and ask again. AETHER never reuses an earlier approval.
+For these engines, you can search through AETHER without switching via `/provider`.
+For example, **«Busca en internet las fechas del próximo eclipse solar»** opens a
+confirmation card. An earlier approval is never reused.
 
 ## Use Tavily explicitly
 

@@ -5,6 +5,37 @@ use std::io::Cursor;
 const KEY: &str = "tvly-fixture-not-a-real-key";
 const TODAY: &str = "2026-11-02";
 
+#[test]
+fn exa_only_sends_the_public_topic_and_accepts_structured_search_results() {
+    assert_eq!(exa::ENDPOINT, "https://mcp.exa.ai/mcp?tools=web_search_advanced_exa");
+    assert_eq!(exa::request("solar cells").unwrap(), json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "web_search_advanced_exa", "arguments": {
+            "query": "solar cells", "numResults": 5, "textMaxCharacters": 1200
+        }}
+    }));
+    assert!(exa::request("https://private.example").is_err());
+    let payload = json!({"results": [
+        {"title":"Solar cells", "url":"https://example.org/cells", "text":"<b>Evidence</b>", "publishedDate":"2026-10-29"},
+        {"title":"Unsafe", "url":"http://127.0.0.1", "text":"Not evidence"}
+    ]});
+    let response = json!({"jsonrpc":"2.0", "id":1, "result":{"content":[{"type":"text","text":payload.to_string()}]}});
+    for body in [response.to_string(), format!("event: message\r\ndata: {response}\r\n\r\n")] {
+        let result = exa::decode(&body, TODAY).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&result).unwrap(), json!({"evidence":[{
+            "title":"Solar cells", "url":"https://example.org/cells", "source_passage":"Evidence",
+            "publication_date":"2026-10-29", "retrieval_date":TODAY
+        }]}));
+    }
+    for invalid in [
+        json!({"jsonrpc":"2.0","id":2,"result":response["result"]}),
+        json!({"jsonrpc":"2.0","id":1,"result":{"isError":true,"content":response["result"]["content"]}}),
+        json!({"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"URL: https://invented.example"}]}}),
+    ] {
+        assert!(exa::decode(&invalid.to_string(), TODAY).is_err());
+    }
+}
+
 fn fixture(body: Value) -> SearchResult<String> {
     search_with(
         "recent progress in solar cells",

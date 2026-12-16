@@ -10,7 +10,6 @@ pub(super) const OFFLINE: &str = "Modo sin conexión: no se envió la consulta w
 pub(super) const APPROVAL_REQUIRED: &str = "La consulta web requiere confirmación escrita vigente, fuera del modo plan.";
 const INVALID_QUERY: &str = "Envía un tema público breve en un mensaje separado, sin URL, datos locales ni credenciales.";
 const PROVIDER_FAILURE: &str = "No pude consultar Tavily. Comprueba que TAVILY_API_KEY_FILE esté configurada o inténtalo de nuevo.";
-const NO_SUMMARY: &str = "Tavily respondió, pero no pude resumir la evidencia.";
 
 /// Keep the exact selected runner, not a dispatcher that can silently fall back.
 #[derive(Clone)]
@@ -19,26 +18,40 @@ pub(super) struct Target {
     model: Option<String>,
     choice: Choice,
     search_model: Option<String>,
-    native: Option<NativeSearch>,
+    transport: Transport,
 }
 
 #[derive(Clone, Copy)]
-enum Choice { Selected, Tavily, Named(&'static str) }
+enum Choice { Selected, Tavily, Exa, Named(&'static str) }
+
+#[derive(Clone)]
+enum Transport { Native(NativeSearch), Tavily, Exa }
+
+/// Only inspect the presence of an absolute path. Never open the key before approval,
+/// and never use the host's credentials or settings in a fixture.
+fn default_search() -> Transport {
+    if !cfg!(test) && std::env::var_os("TAVILY_API_KEY_FILE").is_some_and(|p| std::path::Path::new(&p).is_absolute()) {
+        Transport::Tavily
+    } else {
+        Transport::Exa
+    }
+}
 
 impl Target {
     fn resolve(snapshot: &EngineSnapshot, choice: Choice) -> Option<Self> {
         let engine = snapshot.effective_engine();
         let chat = snapshot.provider_for(engine);
         let model = chat.as_ref().map(|p| p.model());
-        let (native, search_model) = match choice {
-            Choice::Selected => (chat.and_then(|p| p.native_search()), None),
-            Choice::Tavily => (None, None),
+        let (transport, search_model) = match choice {
+            Choice::Selected => (chat.and_then(|p| p.native_search()).map(Transport::Native).unwrap_or_else(default_search), None),
+            Choice::Tavily => (Transport::Tavily, None),
+            Choice::Exa => (Transport::Exa, None),
             Choice::Named(id) => {
                 let provider = snapshot.search_provider_for(id)?;
-                (Some(provider.native_search()?), Some(provider.model()))
+                (Transport::Native(provider.native_search()?), Some(provider.model()))
             }
         };
-        Some(Self { engine, model, choice, search_model, native })
+        Some(Self { engine, model, choice, search_model, transport })
     }
 
     fn still_selected(&self, engine: &EngineSnapshot) -> bool {
@@ -49,33 +62,48 @@ impl Target {
     }
 
     pub(super) fn destination(&self) -> &'static str {
-        self.native.as_ref().map_or(web_research::ENDPOINT, |n| n.destination)
+        match &self.transport {
+            Transport::Native(n) => n.destination,
+            Transport::Tavily => web_research::ENDPOINT,
+            Transport::Exa => web_research::exa::ENDPOINT,
+        }
     }
 
-    fn label(&self) -> &'static str { self.native.as_ref().map_or("Tavily", |n| n.label) }
+    fn label(&self) -> &'static str {
+        match &self.transport {
+            Transport::Native(n) => n.label,
+            Transport::Tavily => "Tavily",
+            Transport::Exa => "Exa",
+        }
+    }
 
     pub(super) fn description(&self) -> String {
         let destination = self.destination();
-        if let Some(n) = &self.native {
+        if let Transport::Native(n) = &self.transport {
             format!("enviar una consulta pública a {} ({destination}) para una búsqueda web", n.label)
         } else {
-            format!("enviar una consulta pública a Tavily ({destination})")
+            let name = match self.engine {
+                "agy" => "Antigravity",
+                id => crate::assistant::registry::get(id).map_or(id, |engine| engine.label),
+            };
+            format!("enviar una consulta pública a {} ({destination}) y resumir los extractos con {name}", self.label())
         }
     }
 
     fn alternative(&self) -> Option<String> {
-        if self.native.is_some() || matches!(self.choice, Choice::Tavily) { return None; }
-        let name = match self.engine {
-            "agy" => "Antigravity",
-            id => crate::assistant::registry::get(id).map_or(id, |engine| engine.label),
-        };
-        Some(format!("{name}: sin búsqueda nativa aislada en AETHER. Para usar Tavily necesitas TAVILY_API_KEY_FILE. También puedes responder «no» y pedir «Investiga con Claude Code …», «Investiga con OpenAI API …» o «Investiga con Anthropic API …» sin cambiar de motor con /provider."))
+        if !matches!(self.choice, Choice::Selected) { return None; }
+        match self.transport {
+            Transport::Native(_) => None,
+            Transport::Exa => Some("Exa permite búsquedas sin clave, con límites de uso. Para elegir otro proveedor responde «no» y pídelo por nombre.".into()),
+            Transport::Tavily => Some("Para esta búsqueda se usará tu clave de Tavily. Para buscar sin clave responde «no» y pide «Investiga con Exa …».".into()),
+        }
     }
 
     fn failure(&self) -> String {
-        match &self.native {
-            Some(n) => format!("No pude obtener fuentes de {}. No probé otro proveedor. Puedes cambiar de motor o pedir «Investiga con Tavily …».", n.label),
-            None => PROVIDER_FAILURE.into(),
+        match &self.transport {
+            Transport::Native(n) => format!("No pude obtener fuentes de {}. No probé otro proveedor. Puedes pedir «Investiga con Exa …» sin cambiar de modelo.", n.label),
+            Transport::Tavily => PROVIDER_FAILURE.into(),
+            Transport::Exa => "No pude consultar Exa. No probé otro proveedor. Inténtalo más tarde o pide «Investiga con Tavily …» si tienes una clave configurada.".into(),
         }
     }
 }
@@ -86,6 +114,10 @@ pub(super) type Fake = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>
 /// Only an explicit standalone human request can supply an outbound topic. No model output,
 /// history, World, agent text, or selected session contributes bytes to it.
 pub(super) fn topic(user: &str) -> Option<&str> {
+    direct_topic(user).or_else(|| conversational_search(user))
+}
+
+fn direct_topic(user: &str) -> Option<&str> {
     let (verb, rest) = user.split_once(char::is_whitespace)?;
     let rest = rest.trim();
     if local_or_mixed(rest) { return None; }
@@ -104,6 +136,32 @@ pub(super) fn topic(user: &str) -> Option<&str> {
     Some(query)
 }
 
+/// Commas may separate a greeting from a search command, not arbitrary clauses.
+/// Remove only known lead-ins, never a previous turn or an arbitrary prefix before a comma.
+fn conversational_search(user: &str) -> Option<&str> {
+    fn after<'a>(text: &'a str, phrases: &[&str]) -> Option<&'a str> {
+        phrases.iter().find_map(|phrase| {
+            let (head, tail) = text.split_at_checked(phrase.len())?;
+            if head.to_lowercase() != *phrase { return None; }
+            tail.strip_prefix([' ', ',']).map(str::trim_start)
+        })
+    }
+
+    if user.chars().any(char::is_control) || user.contains(['\u{2028}', '\u{2029}']) { return None; }
+    let text = user.trim().trim_matches(['¿', '?', '¡', '!']).trim();
+    let text = strip_prefix_folded(text, "sí,").or_else(|| strip_prefix_folded(text, "si,")).unwrap_or(text);
+    let text = after(text, &["por favor", "porfavor", "porfa"]).unwrap_or(text);
+    let text = after(text, &["puedes", "podrías", "podrias"]).unwrap_or(text);
+    let follow_up = after(text, &["búscalo", "buscalo"]);
+    let rest = follow_up.or_else(|| after(text, &["busca", "buscar"]))?;
+    // A bare "búscalo" cannot authorize importing a topic from chat history.
+    let query = match after(rest, &["en internet", "en la web"]) {
+        Some(topic) => after(topic, &["quiero saber"]).unwrap_or(topic),
+        None => after(follow_up?, &["quiero saber"])?,
+    };
+    (!query.is_empty() && !local_or_mixed(query)).then_some(query)
+}
+
 fn search_choice(text: &str) -> (Choice, &str) {
     if let Some(query) = strip_prefix_folded(text, "con tavily ").or_else(|| strip_prefix_folded(text, "with tavily ")) {
         return (Choice::Tavily, query);
@@ -112,6 +170,7 @@ fn search_choice(text: &str) -> (Choice, &str) {
         return (Choice::Selected, text);
     };
     for (name, choice) in [
+        ("Exa", Choice::Exa),
         ("Claude Code", Choice::Named("claude")),
         ("OpenAI API", Choice::Named("openai-api")), ("Anthropic API", Choice::Named("anthropic-api")),
     ] {
@@ -129,8 +188,8 @@ pub(super) fn is_intent(call: &Call) -> bool {
 }
 
 pub(super) fn intent_topic(request: &str) -> &str {
-    // Check the original before stripping anything: a wrapper cannot hide a second task.
-    if local_or_mixed(request) { return ""; }
+    // Only the allowlisted conversational lead-in can contain a comma outside the topic.
+    if local_or_mixed(request) { return conversational_search(request).unwrap_or(""); }
     let text = request.trim().trim_matches(['¿', '?', '¡', '!']).trim();
     if let Some(query) = topic(text) { return query; }
     // Keep a contiguous slice, never a generated paraphrase. Unrecognized wrappers or
@@ -293,7 +352,7 @@ impl Aether {
     pub(super) fn execute_web_search(&self, query: &str, target: &Target) -> Result<String, String> {
         self.state("investigando");
         if !web_research::active(&self.stop) || self.plan_mode() { return Err(APPROVAL_REQUIRED.into()); }
-        let response = if let Some(native) = &target.native {
+        let response = if let Transport::Native(native) = &target.transport {
             native.execute(query, &self.stop)
         } else {
             #[cfg(test)]
@@ -302,7 +361,11 @@ impl Aether {
                 fake(query)
             }
             #[cfg(not(test))]
-            { web_research::search(query, &self.stop) }
+            if matches!(target.transport, Transport::Exa) {
+                web_research::exa::search(query, &self.stop)
+            } else {
+                web_research::search(query, &self.stop)
+            }
         };
         if !web_research::active(&self.stop) || self.plan_mode() { return Err(APPROVAL_REQUIRED.into()); }
         let data = response.map_err(|_| target.failure())?;
@@ -326,15 +389,15 @@ impl Aether {
         let Ok(rows) = serde_json::from_str::<Evidence>(&evidence) else { return target.failure() };
         let sources: Vec<_> = rows.evidence.iter().filter_map(citation_line).take(5).collect();
         if sources.is_empty() { return format!("{label} no encontró fuentes útiles."); }
-        if target.native.is_some() {
+        if matches!(target.transport, Transport::Native(_)) {
             let summary = rows.summary.as_deref().and_then(plain_summary)
                 .unwrap_or_else(|| format!("{label} devolvió estas fuentes para la consulta."));
             return format!("{summary}\n\nFuentes de {label}:\n{}", sources.join("\n"));
         }
         let summary = self.summarize_web_search(query, &evidence, engine);
         if !web_research::active(&self.stop) { return APPROVAL_REQUIRED.into(); }
-        format!("{}\n\nFuentes de Tavily (extractos, no páginas completas):\n{}",
-            summary.as_deref().unwrap_or(NO_SUMMARY), sources.join("\n"))
+        let summary = summary.unwrap_or_else(|| format!("{label} respondió, pero no pude resumir la evidencia."));
+        format!("{summary}\n\nFuentes de {label} (extractos, no páginas completas):\n{}", sources.join("\n"))
     }
 
     fn summarize_web_search(&self, query: &str, evidence: &str, engine: &crate::assistant::engine::EngineSnapshot) -> Option<String> {
@@ -348,10 +411,16 @@ impl Aether {
             Do not imply the pages were read. Return JSON with a single string field say.\n\
             <topic>{}</topic>\n<tool_results>\n{}\n</tool_results>",
             block(&serde_json::json!(query).to_string(), "topic"), block(evidence, "tool_results"));
-        if prompt.len() > engine.input_limit(None) { return None; }
+        // The approval names this engine. Normal chat fallback and attached images
+        // are not part of a research summary, even when enabled for conversation.
+        let id = engine.effective_engine();
+        let provider = engine.provider_for(id)?;
+        let limits = engine.limits_for(id);
+        if prompt.len() > limits.input_bytes { return None; }
         self.state("pensando");
-        let (answer, used) = engine.complete(&prompt, &self.stop, None);
-        self.note_engine(&used);
+        if !web_research::active(&self.stop) || self.plan_mode() { return None; }
+        let answer = provider.run(&prompt, &self.stop, &limits);
+        self.note_engine(&crate::assistant::engine::EngineUse { engine: id, fell_back_from: None, reason: None });
         if self.stop.load(Ordering::SeqCst) { return None; }
         let answer = answer.ok().filter(|r| !protocol::leaked_native_tools(&r.response))?;
         let json: serde_json::Value = serde_json::from_str(&answer.response).ok()?;

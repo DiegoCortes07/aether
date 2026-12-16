@@ -30,17 +30,22 @@ fn permission() -> Value {
 }
 
 fn scripted(events: &[Value], before: &str) -> (ClaudeProvider, Scratch) {
+    scripted_with_request(events, before, permission())
+}
+
+fn scripted_with_request(events: &[Value], before: &str, request: Value) -> (ClaudeProvider, Scratch) {
     fake(&format!(r#"{before}
         const events={}, emit=e=>console.log(JSON.stringify(e));
         events.splice(0,2).forEach(emit);
-        emit({});
+        const challenge={};
+        emit(challenge);
         lines.once('line',line=>{{
             const msg=JSON.parse(line), r=msg.response;
-            if(msg.type!=='control_response'||r.subtype!=='success'||r.request_id!=='req'||r.response.behavior!=='allow'||
-                JSON.stringify(r.response.updatedInput)!==JSON.stringify({{query:'clima de Marte'}}))process.exit(2);
+            if(msg.type!=='control_response'||r.subtype!=='success'||r.request_id!=='req'||r.response.behavior!=='allow')process.exit(2);
+            require('node:assert/strict').deepEqual(r.response.updatedInput,challenge.request.input);
             events.forEach(emit);
             lines.close(); process.stdin.destroy();
-        }});"#, json!(events), permission()))
+        }});"#, json!(events), request))
 }
 
 fn execute(provider: &ClaudeProvider) -> Result<String, String> {
@@ -49,7 +54,12 @@ fn execute(provider: &ClaudeProvider) -> Result<String, String> {
 
 #[test]
 fn web_research_claude_only_uses_structured_search_sources() {
-    let (provider, _dir) = scripted(&events(), "");
+    let mut stream = events();
+    stream[1]["message"]["content"][0]["input"]["mode"] = json!("standard");
+    stream.insert(1, json!({"type":"system","subtype":"thinking_tokens"}));
+    let mut request = permission();
+    request["request"]["input"]["mode"] = json!("standard");
+    let (provider, _dir) = scripted_with_request(&stream, "", request);
     let evidence: Value = serde_json::from_str(&execute(&provider).unwrap()).unwrap();
     assert_eq!(evidence["summary"], "Marte tiene una atmósfera tenue.");
     assert_eq!(evidence["evidence"][0]["url"], "https://science.nasa.gov/mars/");
@@ -133,6 +143,11 @@ fn web_research_claude_cancel_and_oversize_stop_the_fake_process() {
 #[test]
 fn web_research_claude_rejects_unbound_or_extra_tools_and_raw_errors() {
     let mut cases = Vec::new();
+    for (index, subtype) in [(0, "thinking_tokens"), (1, "unknown")] {
+        let mut stream = events();
+        stream.insert(index, json!({"type":"system","subtype":subtype}));
+        cases.push(stream);
+    }
     for key in ["tools", "mcp_servers", "skills", "slash_commands", "plugins"] {
         let mut stream = events();
         stream[0][key] = match key {
@@ -145,6 +160,7 @@ fn web_research_claude_rejects_unbound_or_extra_tools_and_raw_errors() {
     }
     let mut changed = events(); changed[1]["message"]["content"][0]["name"] = json!("WebFetch"); cases.push(changed);
     let mut changed = events(); changed[1]["message"]["content"][0]["input"]["query"] = json!("another topic"); cases.push(changed);
+    let mut changed = events(); changed[1]["message"]["content"][0]["input"]["mode"] = json!("deep"); cases.push(changed);
     let mut changed = events(); changed[1]["message"]["content"][0]["input"]["allowed_domains"] = json!(["example.org"]); cases.push(changed);
     let mut changed = events(); changed.insert(2, changed[1].clone()); cases.push(changed);
     let mut changed = events(); changed[2]["message"]["content"][0]["tool_use_id"] = json!("foreign"); cases.push(changed);
@@ -171,7 +187,9 @@ fn web_research_claude_never_grants_another_permission() {
     changed["request"]["input"]["query"] = json!("different topic");
     let mut other = permission();
     other["request"]["tool_name"] = json!("Read");
-    for (request, already_allowed) in [(changed, false), (other, false), (permission(), true)] {
+    let mut wrong_mode = permission();
+    wrong_mode["request"]["input"]["mode"] = json!("deep");
+    for (request, already_allowed) in [(changed, false), (other, false), (wrong_mode, false), (permission(), true)] {
         let (provider, dir) = fake(&format!(r#"
             const emit=e=>console.log(JSON.stringify(e));
             {}.slice(0,2).forEach(emit);

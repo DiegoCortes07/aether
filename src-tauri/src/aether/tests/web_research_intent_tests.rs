@@ -10,7 +10,7 @@ fn web_research_intent_from_ordinary_chat_uses_only_current_text_and_renders_tec
     let r = rig(&[INTENT, r#"{"say":"Node.js 24.2.1 es la versión citada."}"#], none());
     let calls = web_research_tests::fake(&r, Ok(EVIDENCE));
     let proposed = r.aether.say(ASK).unwrap().reply;
-    assert!(proposed.contains(QUERY) && proposed.contains("https://api.tavily.com/search"), "{proposed}");
+    assert!(proposed.contains(QUERY) && proposed.contains("https://mcp.exa.ai/mcp"), "{proposed}");
     let prompts = r.prompts();
     assert_eq!(prompts.len(), 1);
     assert!(prompts[0].contains(research::INTENT_CATALOGUE));
