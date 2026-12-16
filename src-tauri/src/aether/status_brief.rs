@@ -106,7 +106,7 @@ impl Aether {
         let names: std::collections::HashMap<_, _> = events.iter().filter_map(|e| {
             Some((e.session_id.as_str(), e.project.as_deref().filter(|p| !p.trim().is_empty())?))
         }).collect();
-        // Stable within each priority: session_rows is newest first. Don't quote prompts, paths or tool arguments.
+        // Stable within each priority: session_rows is newest first. Never echo prompts or raw tool arguments.
         rows.sort_by_key(|r| !matches!(r.state, "waiting-permission" | "waiting-answer" | "error"));
         let title = format!("Sesiones principales · último estado observado en las últimas {} h", assistant::LIVE_WINDOW_MS / 3_600_000);
         inventory(&title, rows.into_iter().map(|r| {
@@ -115,12 +115,16 @@ impl Aether {
                 clean(base_name(path), 64)
             }).unwrap_or_else(|| "proyecto sin identificar".into());
             let who = if r.source.as_deref() == Some(crate::pi_session::SOURCE) {
-                format!("Gentle Shell ({})", agent(&r.agent))
+                let model = if r.agent == "claude" { "Claude".to_owned() } else { agent(&r.agent) };
+                format!("Gentle Shell ({model})")
             } else { agent(&r.agent) };
             let mut status = state(r.state).to_owned();
             if r.state == "running-tool" {
-                if let Some((_, tool, _)) = r.open_tools.last() {
+                if let Some((_, tool, detail)) = r.open_tools.last() {
                     status = format!("ejecutando {}", clean(tool, 40));
+                    if let Some(path) = super::grounded_followup::edit_path(Some(tool), detail.as_deref()) {
+                        status.push_str(&format!(" en {}", clean(base_name(&path), 64)));
+                    }
                 }
             }
             format!("{who} · {project}: {status} ({})", age((now - r.last_ts) / 1_000))

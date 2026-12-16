@@ -40,6 +40,25 @@ fn observed_agents_and_projects_reach_chat_without_a_model_or_tool_round() {
 }
 
 #[test]
+fn current_edit_names_only_a_safe_observed_file_not_the_command_or_folder() {
+    let seq = Arc::new(Seq { replies: Mutex::new(VecDeque::new()), prompts: Mutex::new(vec![]) });
+    let r = rig_events(seq.clone(), seq, none(), |store, _| {
+        for (id, tool, detail) in [("edit", "Edit", "drafts/index.md"), ("hidden", "Write", ".private/note.md"),
+            ("shell", "Bash", "release.sh"), ("absolute", "Edit", "C:/private/config.rs")] {
+            let mut e = ev(Agent::Claude, id, Kind::ToolStart, crate::collector::now_ms(), Some("Atlas"), None);
+            e.tool = Some(tool.into());
+            e.detail = Some(detail.into());
+            e.source = Some("gentle-shell".into());
+            store.push(e);
+        }
+    });
+    let answer = r.aether.say("¿Cómo van mis agentes?").unwrap().reply;
+    assert!(answer.contains("Gentle Shell (Claude) · Atlas") && answer.contains("index.md"), "{answer}");
+    assert!(["drafts", "note.md", "release.sh", "config.rs"].iter().all(|s| !answer.contains(s)), "{answer}");
+    assert!(r.prompts().is_empty());
+}
+
+#[test]
 fn permission_and_work_questions_select_different_observations() {
     let r = roster();
     let waits = r.aether.say("Que agentes esperan mi permiso?").unwrap().reply;
