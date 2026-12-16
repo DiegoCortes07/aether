@@ -1,30 +1,37 @@
-﻿# Aether code reader
+# Lector de código del chat
 
-The chat's code reader opens completed fenced code in a focused, scrollable view. It preserves the source exactly for copying and keeps reading controls separate from the conversation's existing shortcuts.
+El lector presenta bloques cercados de código de respuestas completadas en una vista enfocada y desplazable. Sirve para leer y copiar el contenido original; no edita, ejecuta ni vuelve a enviar código.
 
-## Quick path
+## Abrir, recorrer y copiar
 
-1. Press **F6** on the chat to open the selected code block (or the current block chosen by the host).
-2. Use **Tab** / **Shift+Tab** to move between code blocks; **↑/↓** or the mouse wheel moves through lines.
-3. Press **Ctrl+C** to copy the exact source without its Markdown fences. Press **Esc** to return to chat.
+1. En el chat, selecciona una respuesta con un bloque de código y pulsa **F6**.
+2. Recorre los bloques con **Tab** / **Shift+Tab**; desplázate por líneas con **↑/↓**, **j/k** o la rueda.
+3. Para copiar, pulsa **Ctrl+C**: copia el contenido del bloque sin las cercas Markdown. Pulsa **Esc** para volver al chat.
 
-## Controls
-
-| Key or gesture | Action |
+| Tecla o gesto | Acción |
 |---|---|
-| `F6`, `Tab`, `Shift+Tab` | Cycle to the next or previous completed code block |
-| `↑` / `↓`, `j` / `k`, `PageUp` / `PageDown`, `Home` / `End` | Navigate source lines |
-| `h` / `l`, `←` / `→` | Scroll wide source horizontally |
-| `Shift` + mouse wheel | Scroll wide source horizontally |
-| `F2` | Toggle visual line numbers; copied source is unchanged |
-| `z` | Fold or unfold the selected nested code region |
-| `F11` | Toggle full-screen reading |
-| `Ctrl+C` | Copy the exact source bytes between the fences |
-| Left click / wheel | Select a line / scroll vertically |
-| Right click, `Esc` | Return to chat |
+| **F6**, **Tab**, **Shift+Tab** | Cambiar entre bloques completados |
+| **↑/↓**, **j/k**, **PageUp/PageDown**, **Home/End** | Desplazarse por líneas |
+| **h/l**, **←/→** | Desplazarse horizontalmente por líneas anchas |
+| **Shift+rueda** | Desplazamiento horizontal |
+| **F2** | Alternar números visuales de línea; no altera lo copiado |
+| **z** | Plegar o desplegar la región anidada seleccionada, cuando existe |
+| **F11** | Alternar lectura a pantalla completa |
+| **Ctrl+C** | Copiar el código entre las cercas |
+| **Clic izquierdo / rueda** | Seleccionar una línea / desplazarse |
+| **Clic derecho** o **Esc** | Volver al chat |
 
-The reader displays real source from completed assistant messages only. It uses the chat's existing lightweight syntax colours, not a language parser or external highlighter. A block's language comes from its Markdown fence; missing language stays unspecified. Folding, numbering and scrolling affect only the view, never the original response or clipboard contents.
+El bloque conserva el texto de la respuesta; el resaltado es visual y ligero, no un análisis sintáctico. La etiqueta de lenguaje procede de la cerca Markdown y puede estar ausente. Numeración, pliegues y desplazamiento no cambian el texto original.
 
-## Integration boundary
+## Problemas frecuentes
 
-The chat exposes completed `CodeBlock` values and the reader's `Viewer` state. The outer TUI loop owns opening the reader, modal focus, key/mouse dispatch and forwarding `Event::Copy(source)` through the existing copy request path. The viewer does not submit commands, edit code, or invoke providers.
+- **F6 no abre nada:** comprueba que la respuesta seleccionada ya terminó y contiene una cerca de código reconocible.
+- **Se copia más o menos de lo esperado:** el lector copia el contenido del bloque sin las cercas; el límite del portapapeles depende también del terminal/sistema.
+- **Las teclas del chat no funcionan:** el lector tiene el foco hasta que vuelvas con **Esc** o clic derecho.
+
+## Código fuente
+
+- [Vista y estado del lector](../src-tauri/src/tui/chat/code_view.rs)
+- [Atajos generales del chat](chat-reading.md)
+
+[Índice de documentación](README.md)

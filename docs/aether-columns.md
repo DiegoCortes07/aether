@@ -1,28 +1,35 @@
-# Riel column controls
+# Distribución de columnas en Riel
 
-Riel keeps the conversation central and can save a named three-column preset or custom divider positions. Classic remains independent of these Riel-only settings.
+Riel · Órbita distribuye el terminal entre la navegación, la conversación y el inspector. Cambiar una disposición altera la vista, no la conversación ni las sesiones.
 
-## Quick path
+## Presets y atajos
 
-| Control | Result |
-| --- | --- |
-| Alt+1 | Conversación · 18/64/18 |
-| Alt+2 or F7 | Concentración · 0/100/0: only the conversation and its composer, on the whole screen. Again: the columns you had |
-| Alt+3 | Supervisión · 28/44/28 |
-| Alt+4 | Lectura · 0/75/25 |
-| Alt+5 | Desarrollo · 20/55/25 |
-| Alt+[ | Collapse or restore the left column |
-| Alt+] | Collapse or restore the right column |
-| Drag a column divider | Resize the adjacent column; saved when the drag ends |
+| Control | Disposición | Uso |
+|---|---|---|
+| **Alt+1** | Conversación · 18/64/18 | Radar, chat e inspector equilibrados |
+| **Alt+2** o **F7** | Concentración · 0/100/0 | Solo chat y compositor a pantalla completa; repetir restaura las columnas previas |
+| **Alt+3** | Supervisión · 28/44/28 | Más espacio para radar e inspector |
+| **Alt+4** | Lectura · 0/75/25 | Chat amplio con inspector visible |
+| **Alt+5** | Desarrollo · 20/55/25 | Radar e inspector más amplios que en Conversación |
+| **Alt+[** | Alternar columna izquierda | Oculta o restaura el radar |
 
-The minimum central share is 20%. Narrow terminals keep the existing compact fallback and prioritize the chat; a right-side panel that cannot fit moves back to the quota line unless the preset explicitly hides it.
+Los porcentajes describen el reparto relativo del espacio disponible, no un número fijo de caracteres. En terminales estrechos los paneles se ajustan al ancho y las vistas pueden priorizar el contenido activo.
 
-## Integration hooks
+## Divisores y presets propios
 
-- Call layout::columns::load_saved() once during TUI startup.
-- layout::rail reads layout::columns::current() in memory, so the render loop does no settings I/O.
-- Call layout::columns::handle_key(key) before normal shortcut handling. None means unhandled; a returned io::Result identifies a handled shortcut and persistence failure.
-- Keep one layout::columns::DragState in the event loop. On mouse-down call begin(&panels, x); while held call move_to(frame_area, x); on mouse-up call finish() once. Persisting during the drag is intentionally avoided.
-- divider_at(&panels, x) is available for a pure hit-test when event code manages drag state itself.
+Arrastra un separador para cambiar el ancho de sus columnas. Riel conserva las posiciones personalizadas y permite guardarlas como un preset con nombre; vuelve a uno de los atajos **Alt+1…5** para restaurar una distribución conocida. El modo clásico tiene su propio comportamiento y no hereda preferencias exclusivas de Riel.
 
-The preference is stored under the optional columns key in tui-settings.json; settings updates merge this key without replacing theme, interface, quota, alias, or future settings.
+### Si no encuentras el chat o un panel
+
+1. Pulsa **Alt+2** o **F7** para concentrarte en la conversación; vuelve a pulsarlo para recuperar la distribución anterior.
+2. Pulsa **Alt+1** para restablecer una vista equilibrada.
+3. Si el inspector no está visible, usa **F4** para recorrer sus vistas; la distribución de columnas no cambia qué datos observó el inspector.
+
+Ver también [las vistas del inspector](aether-orbit.md), [uso de la terminal](aether-tui.md) y [selector de interfaz](aether-tui-commands.md#apariencia-paneles-y-archivos).
+
+## Código fuente
+
+- [Atajos del layout Riel](../src-tauri/src/tui/keys.rs)
+- [Interfaz Riel y distribución](../src-tauri/src/tui/interface.rs)
+
+[Índice de documentación](README.md)
