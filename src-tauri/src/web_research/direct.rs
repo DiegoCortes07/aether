@@ -41,9 +41,10 @@ fn search_with(
         Wire::OpenAi => json!({"model":model,"instructions":INSTRUCTIONS,"input":[{"role":"user","content":query}],
             "tools":[{"type":"web_search"}],"tool_choice":{"type":"web_search"},"max_tool_calls":1,
             "parallel_tool_calls":false,"include":["web_search_call.action.sources"],"store":false,"max_output_tokens":2048}),
+        // Sonnet 5.5 rejects forced tool choice. Require the one matching search in the response instead.
         Wire::Anthropic => json!({"model":model,"system":INSTRUCTIONS,"messages":[{"role":"user","content":query}],
             "tools":[{"type":"web_search_20250305","name":"web_search","max_uses":1}],
-            "tool_choice":{"type":"tool","name":"web_search"},"max_tokens":2048}),
+            "tool_choice":{"type":"auto"},"max_tokens":2048}),
     };
     check()?;
     let (status, bytes) = send(Request { wire, key: &key, body }, stop).map_err(|_| FAILURE)?;
@@ -127,6 +128,7 @@ fn anthropic(value: &Value) -> Parsed {
     let (mut search_id, mut results, mut text, mut sources) = (None, 0, String::new(), Vec::new());
     for block in value["content"].as_array().ok_or(())? {
         match block["type"].as_str().ok_or(())? {
+            "thinking" | "redacted_thinking" => {} // Neither a source nor user-visible prose.
             "server_tool_use" => {
                 if search_id.is_some() || block["name"] != "web_search" { return Err(()); }
                 search_id = Some(block["id"].as_str().filter(|id| !id.is_empty()).ok_or(())?);
@@ -173,7 +175,8 @@ mod tests {
             Wire::Anthropic => json!({"type":"message","role":"assistant","stop_reason":"end_turn","content":[
                 {"type":"server_tool_use","id":"ws1","name":"web_search","input":{"query":QUERY}},
                 {"type":"web_search_tool_result","tool_use_id":"ws1","content":[{"type":"web_search_result","title":"Source","url":"https://example.org/source","encrypted_content":"opaque"}]},
-                {"type":"text","text":"Resumen breve.","citations":[{"type":"web_search_result_location","title":"Citation","url":"https://example.org/cited","encrypted_index":"opaque"}]}]}),
+                {"type":"text","text":"Resumen breve.","citations":[{"type":"web_search_result_location","title":"Citation","url":"https://example.org/cited","encrypted_index":"opaque"}]},
+                {"type":"thinking","thinking":"Not evidence"},{"type":"redacted_thinking","data":"opaque"}]}),
         }
     }
 
@@ -208,7 +211,7 @@ mod tests {
                         assert_eq!(req.body["messages"], json!([{"role":"user","content":QUERY}]));
                         assert_eq!(req.body["system"], INSTRUCTIONS);
                         assert_eq!(req.body["tools"], json!([{"type":"web_search_20250305","name":"web_search","max_uses":1}]));
-                        assert_eq!(req.body["tool_choice"], json!({"type":"tool","name":"web_search"}));
+                        assert_eq!(req.body["tool_choice"], json!({"type":"auto"}));
                         assert!(req.body.get("thinking").is_none());
                         assert!(req.body.get("output_config").is_none());
                     }
