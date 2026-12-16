@@ -310,7 +310,7 @@ fn integrator_is_outside_the_radar_and_session_totals_even_with_a_host_and_feed_
     }
     let (terminals, _) = with_link(FakeLink { running: true, sessions: Arc::new(Mutex::new(vec![visible, internal])), ..Default::default() });
     let observation = HostObservation::start(Arc::new(terminals), hidden);
-    let mut board = crate::tui::Board { events: store.snapshot(), coverage: Some(crate::tui::Coverage::Live), ..Default::default() };
+    let mut board = crate::tui::Board { events: store.snapshot().into(), coverage: Some(crate::tui::Coverage::Live), ..Default::default() };
     board.sync_hosted(observation.rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap().1.unwrap(), 100);
     assert_eq!(board.radar_ids(), ["normal"]);
     assert_eq!(board.content().unwrap().stats.sessions, 1);

@@ -41,7 +41,7 @@ pub(super) type Roots = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 
 /// What the loop hands over on every tick.
 pub(super) struct Feed<'a> {
-    pub(super) events: &'a [AgentEvent],
+    pub(super) events: &'a Arc<Vec<AgentEvent>>,
     /// The worktrees of this run's missions.
     pub(super) worktrees: Vec<String>,
     pub(super) now: u64,
@@ -118,7 +118,7 @@ enum Ask {
 }
 
 enum Done {
-    Scan(Vec<Tree>),
+    Scan { trees: Vec<Tree>, seen: Vec<String>, events: Arc<Vec<AgentEvent>>, snapshot: Snapshot },
     Diff(Target, Result<FileDiff, String>),
     Open(Target, Result<file::Document, String>),
     Save(Vec<u8>, Result<(), file::NotSaved>),
@@ -217,6 +217,11 @@ impl Changes {
         self.view.as_ref().is_some_and(|v| v.editor.is_some() && matches!(v.ask, None | Some(Ask::Conflict(_))))
     }
 
+    /// While a user-visible result is outstanding, don't wait a whole idle tick to display it.
+    pub(super) fn waiting(&self) -> bool {
+        self.view.as_ref().is_some_and(|v| v.scanning || v.diffing || v.opening || v.saving)
+    }
+
     /// Whether leaving now would lose something the user typed.
     pub(super) fn unsaved(&self) -> bool {
         self.view.as_ref().and_then(|v| v.editor.as_ref()).is_some_and(|(_, editor)| editor.dirty())
@@ -304,28 +309,37 @@ impl View {
     }
 
     fn scan(&mut self, feed: &Feed) {
-        let folders = changes::folders(feed.events, &feed.worktrees);
-        self.seen = folders.clone();
+        // Share this immutable event batch. Even deriving the candidate folders from a full
+        // radar and attributing changes can take several frames, independently of Git.
+        let (events, worktrees, now) = (feed.events.clone(), feed.worktrees.clone(), feed.now);
         self.scan_stamp = stamp(feed.events);
         self.scanning = true;
         self.again = false;
         self.crew.run(move |runner, roots| {
-            let access = file::Access { roots, seen: folders };
-            Done::Scan(changes::scan(runner, &access.seen, &access))
+            let access = file::Access { roots, seen: changes::folders(&events, &worktrees) };
+            let trees = changes::scan(runner, &access.seen, &access);
+            let snapshot = changes::build(&events, trees.clone(), now);
+            Done::Scan { trees, seen: access.seen, events, snapshot }
         });
     }
 
     fn tick(&mut self, feed: &Feed) -> bool {
         let mut changed = false;
         let mut scanned = false;
+        let mut prepared = None;
         while let Ok((turn, done)) = self.crew.answers.try_recv() {
             let current = turn == self.crew.turn;
             changed |= !matches!(done, Done::Disk(None));
             match done {
-                Done::Scan(trees) => {
+                Done::Scan { trees, seen, events, snapshot } => {
                     self.scanning = false;
                     self.scanned = Instant::now();
                     self.trees = Some(trees);
+                    self.seen = seen;
+                    // A visibility change can replace events without changing their count or last ID.
+                    if Arc::ptr_eq(&events, feed.events) {
+                        prepared = Some(snapshot);
+                    }
                     scanned = true;
                 }
                 Done::Diff(target, answer) => {
@@ -341,7 +355,7 @@ impl View {
         let now = stamp(feed.events);
         if scanned || (self.trees.is_some() && (now != self.stamp || self.built.elapsed() >= REBUILD)) {
             self.stamp = now.clone();
-            changed |= self.rebuild(feed);
+            changed |= self.rebuild(feed, prepared);
         }
         if scanned {
             // The file on screen may be another one now.
@@ -356,10 +370,10 @@ impl View {
     }
 
     /// Crosses the events with the folders again, the same file still selected. True when the list changed.
-    fn rebuild(&mut self, feed: &Feed) -> bool {
-        let Some(trees) = self.trees.clone() else { return false };
+    fn rebuild(&mut self, feed: &Feed, prepared: Option<Snapshot>) -> bool {
+        let Some(trees) = self.trees.as_ref() else { return false };
         self.built = Instant::now();
-        let snapshot = changes::build(feed.events, trees, feed.now);
+        let snapshot = prepared.unwrap_or_else(|| changes::build(feed.events, trees.clone(), feed.now));
         if snapshot == self.snapshot && !self.items.is_empty() {
             return false;
         }

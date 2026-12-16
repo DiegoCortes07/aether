@@ -39,7 +39,7 @@ Los ejemplos que empiezan por `aether` o `aether-tui` se ejecutan en la terminal
 | Servidor en el equipo | [Motor local compatible](aether-local-engine.md) |
 | Datos que recibe el modelo | [Imágenes y lectores](aether-images.md) · [PDF, Word y hojas de cálculo](aether-documents.md) · [Investigación web](aether-web-research.md) |
 | Acciones permitidas | [Modo plan, autonomía y ediciones pequeñas](aether-autonomy.md) · [Catálogo de herramientas nativas](aether-native-tools.md) |
-| Integraciones opcionales | [Servidores MCP](aether-mcp.md) · [Control de una ventana en Windows](aether-computer-use.md) |
+| Integraciones opcionales | [Servidores MCP](aether-mcp.md) · [Control de una ventana en Windows](aether-computer-use.md) · [Diseño y visión de Computer Use](computer-use-en-aether.md) |
 
 ## Historial y memoria
 
