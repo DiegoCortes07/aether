@@ -1,19 +1,47 @@
 # Estado de los agentes: latencia del chat
 
-La comparación exige que [el modelo redacte la respuesta](../assistant.md#consultar-el-estado-con-una-sola-llamada-al-modelo) en ambas versiones. No cuenta como mejora el tiempo de producir una lista local sin IA.
+Para **«¿Qué agentes están activos y en qué proyectos?»**, Aether pasó de cinco lecturas y una llamada al modelo a **una llamada al modelo sin lecturas adicionales**. [La IA redacta la respuesta](../assistant.md#consultar-el-estado-con-una-sola-llamada-al-modelo) en ambos casos. En la prueba nueva no se reutilizó ninguna respuesta.
 
-## Referencia con cuotas reales
+## Comparación con cuotas reales
 
-«¿Qué agentes están activos y en qué proyectos?» se probó en Windows el 16 de diciembre de 2026. Se midió el turno completo de `Aether::say`, sin el pintado de la TUI. Dos sesiones sintéticas de Gentle Shell: Codex editaba `index.md` en Atlas y Claude esperaba permiso en Luna.
+Medianas de tres turnos por versión y proveedor, el 16 de diciembre de 2026 en Windows. Se midió `Aether::say` hasta tener la respuesta completa, no solo hasta el primer token. La variación compara las medianas sin redondear.
 
-En la base `0768136`, el motor leyó `agent_tree` y cuatro veces `session_read` (índice y tramo final de cada sesión), antes de una llamada al modelo.
+| Configuración | Base `0768136` | Cambio `fd8b403` | Tiempo | Solicitud de Aether, bytes |
+|---|---:|---:|---:|---:|
+| OpenCode · `opencode-go/deepseek-v4.1-flash` | 12,971 s | 6,320 s | −51,3 % | 69 059 → 924 |
+| Codex · `gpt-6.3-astra` (high) | 9,642 s | 6,209 s | −35,6 % | 69 039 → 904 |
+| Anthropic API · `claude-haiku-5-5` (medium) | 2,664 s | 2,671 s | +0,3 % | 69 049 → 914 |
 
-| Configuración | Tiempo de referencia | Tokens de entrada reportados |
+**Qué cambió.** Antes, el motor consultó `agent_tree` y cuatro veces `session_read` (índice y tramo final de cada sesión). Ahora envía únicamente las observaciones pertinentes del radar, la pregunta y las instrucciones de síntesis. No pide al modelo que vuelva a investigar. Además, el chat ya no pide al host la lista de terminales cuando la precarga no la necesita.
+
+**Qué recibió el usuario.** Las nueve respuestas nuevas identificaron a ambos agentes, sus proyectos, la espera de permiso, el archivo en edición y la antigüedad de cada observación. Las nueve de referencia también identificaron proyectos, permiso y archivo, pero no todas nombraron a ambos agentes. Ejemplo de la respuesta de Codex, sin reformular:
+
+> • Gentle Shell (Claude) en Luna esperaba permiso hace 8 segundos.
+>
+> • Gentle Shell (Codex) en Atlas editaba index.md hace 4 segundos.
+
+**Bytes no son tokens facturados.** Codex informó 46 463 → 30 897 tokens de entrada y Anthropic 24 343 → 365. OpenCode no los informó. En Anthropic la latencia quedó prácticamente igual: dos de las tres solicitudes de referencia aprovecharon 20 321 tokens en caché y la salida mediana pasó de 369 a 433 tokens. No se controló la caché ni la carga remota. Estas muestras no bastan para predecir tiempos en otra máquina.
+
+## Pregunta que requiere explicación
+
+«Según el último estado observado, ¿qué proyecto requiere mi permiso y por qué? Responde en una frase, sin usar herramientas.» conservó el flujo habitual: una llamada, cero lecturas y una solicitud del mismo tamaño antes y después. Las seis respuestas identificaron Luna y el permiso, aunque no todas respetaron la extensión pedida. Un par por proveedor: OpenCode **5,54 → 7,83 s**, Codex **7,12 → 7,36 s**, Anthropic **3,26 → 1,98 s**. No se observó una mejora general del chat.
+
+## Comprobación repetida sin red
+
+25 pares por pregunta, alternando el orden y reiniciando los datos en cada turno. Milisegundos por turno, percentiles por rango más próximo. El proveedor simulado valida la entrada, la guarda y responde con un texto fijo; los tiempos incluyen ese trabajo, no la red.
+
+| Pregunta | p50 antes → después | p90 antes → después |
 |---|---:|---:|
-| OpenCode · `opencode-go/deepseek-v4.1-flash` | 9,549 s | No informado |
-| Codex · `gpt-6.3-astra` (high) | 8,576 s | 46 463 |
-| Anthropic API · `claude-haiku-5-5` (medium) | 2,883 s | 24 343 |
+| Agentes activos y proyectos | 17,48 → 3,58 | 18,85 → 4,62 |
+| ¿Qué agentes esperan mi permiso? | 17,56 → 3,59 | 19,76 → 4,99 |
+| ¿En qué proyectos están trabajando mis agentes? | 17,38 → 3,88 | 23,33 → 4,43 |
+| Control con explicación | 13,93 → 14,22 | 16,48 → 16,28 |
+| Hola | 13,41 → 13,45 | 15,24 → 15,48 |
 
-## Comprobación sin cuota
+Las 75 solicitudes de inventario contenían las observaciones esperadas, sin herramientas. Los 50 pares de control conservaron el texto simulado y el contenido enviado al modelo, normalizando fechas y el orden de los registros simultáneos.
 
-Desde `src-tauri`: `cargo test --lib -- aether::tests::status_brief:: first_provider_request_does_not_wait_for_host_discovery`. Las pruebas usan un proveedor simulado para verificar que el texto del modelo llega al historial, que la petición contiene los datos pertinentes sin herramientas y que la falta de evidencia mantiene el flujo normal. No reproducen los tiempos de red.
+## Método y datos
+
+- [24 turnos con cuota, por par y orden de ejecución](chat-status-latency.csv). Para recalcular la tabla, filtra `case=status` y toma la mediana de `turn_ms` por `provider` y `commit`. `order` es la posición dentro del par; las celdas vacías indican datos no informados. No se mezclaron los 14 intentos con cuota de los pilotos anteriores con estos resultados.
+- En copias aisladas de ambas versiones se usó la misma prueba temporal: memoria nueva, dos sesiones sintéticas de Gentle Shell con trazas separadas, precarga habilitada, respuesta JSON, sin respaldo ni reintentos y una inferencia real por turno. La segunda ronda invirtió el orden de las versiones. No se midieron el pintado de la TUI, el transporte MCP nativo ni sesiones personales.
+- Para comprobar el comportamiento **sin cuota** desde `src-tauri`: `cargo test --lib -- aether::tests::status_brief:: first_provider_request_does_not_wait_for_host_discovery`. Estas pruebas comprueban que la respuesta del modelo llega al historial, se excluyen datos ocultos y una observación insuficiente conserva el flujo normal. No repiten las llamadas reales.
