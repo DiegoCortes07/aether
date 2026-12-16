@@ -7,6 +7,8 @@
 //! What is left out of the open text is nothing that says something: a section with no body, the second blank row of a
 //! run, and a section whose words an earlier block of the same card already shows whole. A dangerous card never folds:
 //! what makes it dangerous may be in the text.
+//!
+//! Here too is what such a card decides (`action`): the agent by its mascot and name, and its facts in two columns.
 use super::{cells, last, theme, tool_cell_clip, wrap_keeping_spaces, ConfirmPart, Line, Modifier, PartKind, Span, Style};
 
 /// Rows a document may take before it is folded.
@@ -25,6 +27,21 @@ const SECTIONS: [(&str, &str); 12] = [
     ("acceptance", "Aceptación"), ("project", "Proyecto"), ("related_agents", "Otros agentes"), ("finish", "Cierre"),
     ("files_read", "Archivos leídos"), ("partial_diff", "Diff parcial"), ("user_request", "Tu petición"),
 ];
+
+/// The facts the engine says of a start, one `Name: value` a line (`launch::card_lines`, `MissionRequest::card_text`). Any
+/// other line is a sentence, whatever it has before a colon.
+const FACTS: [&str; 9] = ["Modelo", "Esfuerzo", "Perfil", "Motivo", "Recomendación", PLACE, "Rama", "Base", "Tarea"];
+/// The ones the user chose, and the ones that only explain them.
+const CHOICES: [&str; 3] = ["Modelo", "Esfuerzo", "Perfil"];
+const REASONS: [&str; 2] = ["Motivo", "Recomendación"];
+/// The first fact of where the agent will work: a blank row sets it apart from what it runs.
+const PLACE: &str = "Carpeta";
+/// What the agent is for, as the card heads it.
+pub(super) const PURPOSE: &str = "Para qué";
+/// Blank cells between a choice and what was recommended.
+const GAP: usize = 3;
+/// How a start names each agent (`launch::label`), and its key in the theme.
+const AGENTS: [(&str, &str); 5] = [("Gentle Shell", "gentle-shell"), ("Claude Code", "claude"), ("Codex", "codex"), ("OpenCode", "opencode"), ("Antigravity CLI", "agy")];
 
 struct Section<'a> {
     title: Option<&'static str>,
@@ -114,10 +131,94 @@ pub(super) fn folds(lines: &[Line<'_>]) -> Vec<(usize, usize, usize)> {
     }).collect()
 }
 
-/// What will be done, as a launch card says it: the first line is the decision, the ones under it are its facts.
-pub(super) fn action(text: &str, room: usize, on: Style) -> Vec<Vec<Span<'static>>> {
-    text.split('\n').enumerate().flat_map(|(at, line)| {
-        let ink = if at == 0 { on } else { on.fg(theme::NEUTRAL) };
-        last::wrap(line, room).into_iter().map(move |row| vec![Span::styled(row, ink)])
-    }).collect()
+fn fact(line: &str) -> Option<(&str, &str)> {
+    line.split_once(": ").filter(|(name, _)| FACTS.contains(name))
+}
+
+/// Whether an action says its facts apart, one a line under the decision.
+pub(super) fn has_facts(text: &str) -> bool {
+    text.split('\n').skip(1).any(|line| fact(line).is_some())
+}
+
+/// A choice and how it stands against the recommended one: its value, the mark beside it and whether they are the same.
+fn choice(name: &str, text: &str) -> (String, Option<String>, bool) {
+    let said = |value: &str| if name == "Esfuerzo" { super::effort_words(value).to_owned() } else { value.to_owned() };
+    if let Some(value) = text.strip_suffix(" (recomendado)") { return (said(value), Some("✓ recomendado".to_owned()), true); }
+    match text.strip_suffix(')').and_then(|text| text.rsplit_once(" (recomendado: ")) {
+        Some((value, other)) => (said(value), Some(format!("recomendado: {}", said(other))), false),
+        None => (said(text), None, false),
+    }
+}
+
+/// The decision: the mascot of the agent it starts and its name in its own colour, the rest in bold. A name the theme does
+/// not know, or a sentence that takes more than a row, is bold alone. `live`: the card still waits.
+fn headline(text: &str, room: usize, on: Style, live: bool) -> Vec<Vec<Span<'static>>> {
+    let strong = on.add_modifier(Modifier::BOLD);
+    let named = ["anzar ", "niciar "].iter().find_map(|verb| text.split_once(verb)).and_then(|(_, rest)| {
+        AGENTS.iter().find(|(name, _)| rest.starts_with(name)).map(|(name, key)| (text.len() - rest.len(), *name, *key))
+    });
+    let Some((at, name, key)) = named else { return last::wrap(text, room).into_iter().map(|row| vec![Span::styled(row, strong)]).collect() };
+    let icon = theme::identity(key).icon;
+    let whole = format!("{icon} {text}");
+    if cells(&whole) > room { return last::wrap(&whole, room).into_iter().map(|row| vec![Span::styled(row, strong)]).collect(); }
+    let own = if live { strong.fg(theme::identity_ink(key)) } else { strong };
+    vec![vec![
+        Span::styled(format!("{icon} "), own), Span::styled(text[..at].to_owned(), strong),
+        Span::styled(name.to_owned(), own), Span::styled(text[at + name.len()..].to_owned(), strong),
+    ]]
+}
+
+/// What will be done, as a card that starts an agent says it: the decision, what the agent is for (`purpose`) and the
+/// facts, their names in one column and their values in another, so the eye goes down the values. What was chosen is in
+/// bold with the recommendation beside it, or under it where a row does not hold both. With no room for two columns each
+/// fact is the sentence the engine wrote. Every word of `text` is drawn; only the effort levels are said in Spanish.
+pub(super) fn action(text: &str, purpose: Option<&str>, room: usize, on: Style) -> Vec<Vec<Span<'static>>> {
+    // A card that no longer waits has its words in the neutral tone: no colour of its own there.
+    let live = on.fg == Some(theme::TEXT);
+    let (quiet, strong) = (on.fg(theme::NEUTRAL), on.add_modifier(Modifier::BOLD));
+    let (decision, facts) = text.split_once('\n').unwrap_or((text, ""));
+    let facts: Vec<&str> = facts.split('\n').filter(|line| !line.is_empty()).collect();
+    let names = facts.iter().filter_map(|line| fact(line)).map(|(name, _)| name).chain(purpose.map(|_| PURPOSE));
+    let column = names.map(cells).max().unwrap_or(0) + 2;
+    let wide = room >= column + WORDS_MIN;
+    let value_room = room.saturating_sub(column).max(1);
+    let head = |name: &str| Span::styled(format!("{name}{}", " ".repeat(column.saturating_sub(cells(name)))), quiet);
+    let put = |name: &str, words: &str, ink: Style| -> Vec<Vec<Span<'static>>> {
+        if !wide { return last::wrap(&format!("{name}: {words}"), room).into_iter().map(|row| vec![Span::styled(row, ink)]).collect(); }
+        last::wrap(words, value_room).into_iter().enumerate().map(|(i, row)| vec![head(if i == 0 { name } else { "" }), Span::styled(row, ink)]).collect()
+    };
+    let choices: Vec<(String, Option<String>, bool)> = facts.iter().filter_map(|line| fact(line)).filter(|(name, _)| CHOICES.contains(name)).map(|(name, value)| choice(name, value)).collect();
+    // The marks share a column of their own when every one of them fits beside its value.
+    let own = choices.iter().map(|(value, ..)| cells(value)).max().unwrap_or(0);
+    let beside = choices.iter().all(|(_, mark, _)| own + mark.as_deref().map_or(0, |mark| GAP + cells(mark)) <= value_room);
+
+    let gap = |rows: &mut Vec<Vec<Span<'static>>>| if rows.last().is_some_and(|row| !row.is_empty()) { rows.push(Vec::new()); };
+    let mut rows = headline(decision, room, on, live);
+    gap(&mut rows);
+    if let Some(purpose) = purpose {
+        rows.extend(put(PURPOSE, purpose, on));
+        gap(&mut rows);
+    }
+    for line in facts {
+        let Some((name, value)) = fact(line) else {
+            rows.extend(last::wrap(line, room).into_iter().map(|row| vec![Span::styled(row, quiet)]));
+            continue;
+        };
+        if name == PLACE { gap(&mut rows); }
+        if !wide || !CHOICES.contains(&name) {
+            rows.extend(put(name, value, if REASONS.contains(&name) { quiet } else { on }));
+            continue;
+        }
+        let (value, mark, same) = choice(name, value);
+        let mark_ink = if same && live { on.fg(theme::EMERALD) } else { quiet };
+        if beside {
+            let mut row = vec![head(name), Span::styled(value.clone(), strong)];
+            if let Some(mark) = mark { row.extend([Span::styled(" ".repeat(own - cells(&value) + GAP), on), Span::styled(mark, mark_ink)]); }
+            rows.push(row);
+        } else {
+            rows.extend(put(name, &value, strong));
+            rows.extend(mark.iter().flat_map(|mark| put("", mark, mark_ink)));
+        }
+    }
+    rows
 }

@@ -190,11 +190,44 @@ impl Recommended {
 /// What a Gentle Shell card says where no launch choice was shown: the card is the only place the recommendation is
 /// seen, and the answer may ask for something else.
 pub const IN_WORDS: &str = "si prefieres otro modelo, esfuerzo o perfil, dímelo con palabras en vez de confirmar";
+/// The same as a line of its own.
+const IN_WORDS_LINE: &str = "Si prefieres otro modelo, esfuerzo o perfil, dímelo con palabras en vez de confirmar";
 
 /// ` con modelo X (recomendado), esfuerzo Y (recomendado: Z), perfil P (recomendado)`: what a Gentle Shell launch will
 /// start with, always the three. A value nobody chose is said as such («sin perfil», «esfuerzo por defecto»), never
 /// left out; each one is marked when it is the recommended value, and names the recommended one when it is another.
 pub fn describe_gentle(launch: &LaunchOptions, rec: &Recommended) -> String {
+    let [model, effort, profile] = against(launch, rec);
+    // «sin perfil» already names what it is about.
+    let noun = if launch.profile.is_some() { "perfil " } else { "" };
+    format!(" con modelo {model}, esfuerzo {effort}, {noun}{profile}")
+}
+
+/// What a card says of the program to start, one `Name: value` line each: what was chosen (for a launch that carries a
+/// recommendation always the three, each against the recommended one, as `describe_gentle`), why this program, why that
+/// is recommended and, with `in_words`, that the answer may ask for something else. `reason` may be empty.
+pub fn card_lines(launch: &LaunchOptions, label: &str, reason: &str, rec: Option<&Recommended>, in_words: bool) -> Vec<String> {
+    let mut lines = match rec {
+        Some(rec) => {
+            let [model, effort, profile] = against(launch, rec);
+            vec![format!("Modelo: {model}"), format!("Esfuerzo: {effort}"), format!("Perfil: {profile}")]
+        }
+        None => [("Modelo", &launch.model, 80), ("Esfuerzo", &launch.effort, 20), ("Perfil", &launch.profile, 60)].into_iter()
+            .filter_map(|(name, chosen, most)| chosen.as_ref().map(|value| format!("{name}: {}", clean(value, most)))).collect(),
+    };
+    // The router heads its reason with the program, which the first line of the card already names.
+    let reason = clean(reason, 160);
+    let reason = reason.strip_prefix(label).and_then(|rest| rest.strip_prefix(": ")).unwrap_or(&reason);
+    if !reason.is_empty() { lines.push(format!("Motivo: {reason}")); }
+    if let Some(rec) = rec {
+        if !rec.reason.trim().is_empty() { lines.push(format!("Recomendación: {}", clean(&rec.reason, 200))); }
+        if in_words { lines.push(IN_WORDS_LINE.to_owned()); }
+    }
+    lines
+}
+
+/// The model, the effort and the profile of a Gentle Shell launch, each said against the recommended one.
+fn against(launch: &LaunchOptions, rec: &Recommended) -> [String; 3] {
     // A profile without a model or an effort starts with the ones its orchestrator has.
     let from_profile = launch.profile.as_deref().map(|p| rec.is_profile(p));
     let said = |chosen: Option<String>, unset: &str, same: bool, recommended: Option<&str>| match (chosen, recommended.map(|r| clean(r, 80))) {
@@ -205,17 +238,17 @@ pub fn describe_gentle(launch: &LaunchOptions, rec: &Recommended) -> String {
         (None, Some(r)) => format!("{unset} (recomendado: {r})"),
         (None, None) => unset.to_owned(),
     };
-    let (unset_model, unset_effort) = if from_profile.is_some() { ("modelo del perfil", "esfuerzo del perfil") } else { ("modelo por defecto", "esfuerzo por defecto") };
-    let model = said(launch.model.as_deref().map(|m| format!("modelo {}", clean(m, 80))), unset_model, launch.model.as_deref().is_some_and(|m| rec.is_model(m)), rec.model.as_deref());
-    let effort = said(launch.effort.as_deref().map(|e| format!("esfuerzo {}", clean(e, 20))), unset_effort, launch.effort.as_deref().is_some_and(|e| rec.is_effort(e)), rec.effort.as_deref());
+    let unset = if from_profile.is_some() { "del perfil" } else { "por defecto" };
+    let model = said(launch.model.as_deref().map(|m| clean(m, 80)), unset, launch.model.as_deref().is_some_and(|m| rec.is_model(m)), rec.model.as_deref());
+    let effort = said(launch.effort.as_deref().map(|e| clean(e, 20)), unset, launch.effort.as_deref().is_some_and(|e| rec.is_effort(e)), rec.effort.as_deref());
     let profile = match (&launch.profile, rec.profile.as_deref().map(|r| clean(r, 60))) {
-        (Some(p), _) if rec.is_profile(p) => format!("perfil {} (recomendado)", clean(p, 60)),
-        (Some(p), Some(r)) => format!("perfil {} (recomendado: {r})", clean(p, 60)),
-        (Some(p), None) => format!("perfil {}", clean(p, 60)),
+        (Some(p), _) if rec.is_profile(p) => format!("{} (recomendado)", clean(p, 60)),
+        (Some(p), Some(r)) => format!("{} (recomendado: {r})", clean(p, 60)),
+        (Some(p), None) => clean(p, 60),
         (None, Some(r)) => format!("sin perfil (recomendado: {r})"),
         (None, None) => "sin perfil".to_owned(),
     };
-    format!(" con {model}, {effort}, {profile}")
+    [model, effort, profile]
 }
 
 /// What follows a Gentle Shell launch on its card: why that is recommended and, with `in_words` (no launch choice was

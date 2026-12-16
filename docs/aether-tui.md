@@ -3233,9 +3233,13 @@ question before it stores it, so nothing is decided while a turn runs):
   queue goes on.
 - Answered with «sí», «no» or the phrase: the card keeps what it asked and its selector, the button of that answer lit
   and the others dim. Cancelled (Ctrl+X), moved past or replaced: only what it asked.
-- The card that launches an agent is called «Lanzar un agente» and says the decision first, then one line for each fact
-  (folder, branch, what stays out). Its long documents (`PartKind::Document`: the brief, the user's request, the handoff
-  with its history) are folded to one row a section, its title and first words, over «▸ Leer completo (N líneas)»;
+- The card that launches an agent is called «Lanzar un agente» and says the decision first, with the mascot and the
+  colour of the agent it starts. Under it, a table of two columns: what the agent is for; its model, effort and profile
+  in bold, each beside what was recommended («✓ recomendado» when it is the same) and why; then the folder, the branch
+  and the commit it starts from. The engine says those facts one `Name: value` line each (`launch::card_lines`,
+  `MissionRequest::card_text`) and `chat/brief.rs` lays them out; with no room for two columns each one is its line. The
+  card that starts an agent in a folder («Iniciar …») reads the same. Its long documents (`PartKind::Document`: the
+  brief, the user's request, the handoff with its history) go each under a rule and are folded to one row a section, its title and first words, over «▸ Leer completo (N líneas)»;
   **Alt+U** or a click opens them whole and closes them (`chat/brief.rs`). Empty sections and a section an earlier block
   already shows are left out; the text of the others is drawn as it will be sent. A document of eight rows or less, and
   every document of a dangerous card, is always whole.

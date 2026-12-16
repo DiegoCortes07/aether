@@ -129,20 +129,21 @@ impl MissionRequest {
         if self.plan.is_folder() { format!("{said}. {FOLDER_NOTICE}") } else { said }
     }
 
-    /// `plan_text`, and for a folder mission the sentence that says nothing isolates it.
-    fn action_text(&self) -> String {
-        if self.plan.is_folder() { format!("{}. {FOLDER_NOTICE}", self.plan_text()) } else { self.plan_text() }
-    }
-
-    /// `action_text` for the card: the decision on its first line, then one line for each fact of the worktree.
+    /// The plan for the card: the decision on its first line, then one line for each fact, as `Name: value`: what was
+    /// chosen for the agent and why (`launch::card_lines`), then where it will work.
     fn card_text(&self) -> String {
-        if self.plan.is_folder() { return self.action_text(); }
-        let (launch, why) = self.launch_words();
-        format!(
-            "Crear un worktree aislado y lanzar {}{launch} ({why})\nCarpeta: {}\nRama: {}, desde el commit {} de {}\nLos cambios sin commitear de tu árbol no entran",
-            clean(&self.label, 40), clean(&self.plan.path.to_string_lossy(), 200), self.plan.branch,
-            short(&self.plan.commit_base), clean(&self.plan.repo.to_string_lossy(), 200),
-        )
+        let (label, path) = (clean(&self.label, 40), clean(&self.plan.path.to_string_lossy(), 200));
+        let folder = self.plan.is_folder();
+        let mut lines = vec![if folder { format!("Lanzar {label} directamente en la carpeta") } else { format!("Crear un worktree aislado y lanzar {label}") }];
+        lines.extend(launch::card_lines(&self.launch, &label, &self.reason, self.recommended.as_ref(), self.in_words));
+        lines.push(format!("Carpeta: {path}"));
+        if folder {
+            lines.push(FOLDER_NOTICE.to_owned());
+        } else {
+            lines.push(format!("Rama: {}", self.plan.branch));
+            lines.push(format!("Base: commit {} de {}; los cambios sin commitear de tu árbol no entran", short(&self.plan.commit_base), clean(&self.plan.repo.to_string_lossy(), 200)));
+        }
+        lines.join("\n")
     }
 
     /// What was chosen for the agent, and why this one: the words both forms of the plan share.
@@ -173,7 +174,7 @@ impl MissionRequest {
     /// The same said apart for the card (chat-prompts-y-estado S1a): the plan, then the task under who receives it.
     pub fn parts(&self) -> Vec<ConfirmPart> {
         if self.task.is_empty() {
-            return vec![ConfirmPart::action(format!("{}\n{}", self.card_text(), crate::aether::NO_TASK))];
+            return vec![ConfirmPart::action(format!("{}\nTarea: {}", self.card_text(), crate::aether::NO_TASK))];
         }
         vec![ConfirmPart::action(self.card_text()), ConfirmPart::prompt(format!("Tarea para {}", clean(&self.label, 40)), clean(&self.task, crate::aether::FIRST_TASK_CHARS))]
     }
