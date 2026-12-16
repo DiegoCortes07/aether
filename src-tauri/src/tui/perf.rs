@@ -783,7 +783,7 @@ fn measure_interactions(scenes: bool) {
             }
             script.extend([
                 (plain('c'), Some(Interaction::Changes)), esc(),
-                (plain('/'), None), (Event::Paste("model".into()), None),
+                (plain('/'), None), (Event::Paste("models".into()), None),
                 (press(KeyCode::Enter, KeyModifiers::NONE), Some(Interaction::Models)),
                 esc(), esc(), // Close the picker, then leave the composer for navigation.
                 (plain('h'), Some(Interaction::Handoff)), esc(),

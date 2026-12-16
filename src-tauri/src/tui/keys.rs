@@ -300,7 +300,7 @@ pub(crate) enum Win {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Modal {
-    /// The `/model` picker (`m`, `/provider` or `/model`): its two steps, their content and the choice handling live in `tui::provider` and the loop (T9).
+    /// The model picker (`m`, `/provider`, `/model` or `/models`): its two steps and choice handling live in `tui::provider` and the loop.
     Provider,
     /// The effort modal (a bare `/effort`, T6): the levels of the active model, drawn by the same `tui::provider` picker; the loop applies the row.
     Effort,
@@ -2363,6 +2363,10 @@ impl State {
     /// other `key ...` is refused, so a key typed after the command is dropped here instead of travelling. A bare
     /// `keys` opens the help window here too. A bare command with a selector (`/theme`, `/key`, `/roots`…) opens it.
     fn command(&mut self, command: &str) -> Action {
+        // A bare alias only: keep the existing /mo completion and any user-defined /models command.
+        if command.trim() == "models" && !self.own_commands.iter().any(|name| name == "models") {
+            return Action::Command("model".into());
+        }
         let mut words = command.split_whitespace();
         if let Some(word) = words.next().filter(|w| commands::choices::has_selector(w)).filter(|_| words.next().is_none()) {
             return Action::OpenChoice(word.to_lowercase());

@@ -4213,6 +4213,16 @@ fn the_text_forms_keep_working() {
 }
 
 #[test]
+fn models_opens_the_same_picker_as_model_and_provider() {
+    for word in ["model", "provider", "models"] {
+        let open = bare_chat_screen(command(word));
+        assert!(open.contains("Selección actual: no disponible en la terminal"), "/{word}: {open}");
+        let closed = bare_chat_screen([command(word), vec![press(KeyCode::Esc)]].concat());
+        assert!(!closed.contains("Selección actual: no disponible en la terminal"), "/{word}: {closed}");
+    }
+}
+
+#[test]
 fn without_a_chat_model_opens_the_unchecked_picker_and_enter_only_shows_the_footer() {
     let text = bare_chat_screen(command("model"));
     assert!(text.contains("Selección actual: no disponible en la terminal"), "{text}");

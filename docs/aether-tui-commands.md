@@ -16,7 +16,7 @@ Esta página reúne los **79 comandos** que aparecen en el registro del composit
 | `/provider` | `/provider <motor>` | Abre selector de motores; **Enter** aplica. Motores: `auto`, `deepseek`, `agy`, `claude`, `openai`, `opencode`, `anthropic-api`, `openai-api`, `local`, `openrouter`, `groq`, `kimi`, `zai`, `gemini`. La disponibilidad depende de claves, CLI y configuración. |
 | `/key` | `/key [proveedor]` | Abre un selector o pide la clave en un campo oculto. Usa el [alias del proveedor](aether-providers.md), por ejemplo `anthropic`, `openai`, `deepseek` o `openrouter`. `opencode-go` configura la consulta de cuota. |
 | `/login` | `/login openai` | Inicia el flujo de sesión de OpenAI/Codex en el proveedor compatible; no es una clave API. Sigue los pasos que muestra el host. |
-| `/model` | `/model <nombre>` | Elige el modelo del motor activo. Algunos motores permiten escribir un nombre manual aunque no se valide; comprueba el selector y el proveedor. |
+| `/model` | `/model <nombre>` | Sin argumentos abre el selector de proveedor y modelo, igual que **m** en el radar. `/models` también lo abre si no tienes un comando propio con ese nombre. Con un nombre, `/model` elige el modelo del motor activo. Algunos motores permiten escribir un nombre manual aunque no se valide; comprueba el selector y el proveedor. |
 | `/effort` | `/effort <nivel>` | Elige el nivel de esfuerzo que ofrece el modelo activo; las opciones dependen del motor/modelo. |
 
 ## Ayuda y estado
