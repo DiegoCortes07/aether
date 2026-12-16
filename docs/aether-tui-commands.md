@@ -52,7 +52,7 @@ Esta página reúne los **79 comandos** que aparecen en el registro del composit
 | `/merge` | `/merge <misión>` | Genera una revisión independiente y pide confirmación para integrar. No hace push. |
 | `/resolve` | `/resolve <misión>` | Pide resolver conflictos en segundo plano; requiere confirmación. Resolver no equivale a integrar. |
 | `/discard` | `/discard <misión>` | Borra el worktree y la rama de una misión; acción destructiva con confirmación. Verifica la misión seleccionada. |
-| `/recommend` | `/recommend <tarea>` | Recomienda agente, modelo, esfuerzo y perfil; no inicia la tarea. |
+| `/recommend` | `/recommend <tarea>` | Recomienda las [tres mejores opciones](aether-agent-routing-decisions.md) de agente y modelo, con su motivo, esfuerzo y perfil; no inicia la tarea. |
 | `/approve` | `/approve <agente>` | Responde sí al permiso que solicita un agente (la tarjeta también acepta **Enter**); pide confirmación. |
 | `/deny` | `/deny <agente>` | Rechaza el permiso pendiente (la tarjeta también acepta **Esc**); pide confirmación. |
 | `/deliver` | `/deliver <misión>` | Reintenta escribir la tarea aprobada si no llegó a escribirse; pide confirmación. No aprueba una tarea nueva. |

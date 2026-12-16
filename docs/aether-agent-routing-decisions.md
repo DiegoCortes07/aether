@@ -1,10 +1,45 @@
 # Cómo se recomienda un agente
 
-El router produce una **recomendación**, no un lanzamiento automático ni un compromiso de disponibilidad. Clasifica las palabras de la tarea y busca el primer programa iniciable de su cadena. Antes de aceptar, comprueba agente, destino, modelo y perfil que aparecen en la tarjeta; la sesión no comienza hasta la confirmación correspondiente.
+AETHER propone las **tres mejores opciones** para cada tarea: un agente con un modelo concreto o, en Gentle Shell, un perfil. Es una **recomendación**, no un lanzamiento automático ni un compromiso de disponibilidad. Antes de aceptar, comprueba agente, destino, modelo y perfil que aparecen en la tarjeta; la sesión no comienza hasta la confirmación correspondiente.
 
-## Cadenas actuales
+Las ves en `/recommend <tarea>`, en el chat y en el selector de lanzamiento: la estrella marca lo recomendado de cada agente y «1.º», «2.º» o «3.º», su puesto entre todos.
 
-| Tarea detectada | Orden de búsqueda |
+## Qué decide la recomendación
+
+1. **El tipo de tarea**, por las palabras del encargo. Las menciones fuertes de interfaz y revisión pesan más, y un empate favorece interfaz, revisión, refactor y backend, en ese orden.
+2. **Los resultados públicos de cada modelo** en ese tipo de trabajo, de 0 a 100. Solo compiten los modelos que cada programa lista ahora, así que un modelo nuevo entra sin actualizar AETHER.
+3. **La cuota que queda.** Con un 15 % o menos, la opción pierde 35 puntos; sin cuota, sale de las tres salvo que no haya otra. Una lectura ausente ni suma ni resta.
+4. **El orden de desempate** de la tabla siguiente, que vale 3 puntos como mucho: decide casi empates, como qué agente ejecuta el mismo modelo.
+
+De las tres opciones, ninguna repite una línea de modelos (no verás Opus 5.5 y Opus 5) y como mucho dos son del mismo fabricante mientras haya otros.
+
+### Qué se mide en cada tarea
+
+Los números son el peso de cada medida, sobre 100. «Ahorro» es lo poco que cuesta cada tarea en Arena Agent; también orienta sobre lo rápido que se gasta la cuota de una suscripción.
+
+| Tarea | Medidas |
+|---|---|
+| Interfaz | Arena WebDev 60 · Arena Agent 30 · ahorro 10 |
+| Backend | Arena Agent 50 · Epoch AI 20 · Arena Coding 15 · ahorro 15 |
+| General | Arena Agent 40 · Arena WebDev 20 · Arena Coding 20 · ahorro 20 |
+| Arquitectura y diseño técnico | Epoch AI 50 · Arena Expert 30 · Arena Agent 20 |
+| Alto riesgo (concurrencia, datos, seguridad) | Epoch AI 45 · Arena Agent 35 · Arena Expert 20 |
+| Revisión | Epoch AI 40 · Arena Expert 30 · Arena Coding 30 |
+| Refactor grande | Arena Agent 70 · ahorro 30 |
+| Documentación | Arena Writing 60 · ahorro 25 · Arena Agent 15 |
+| Búsqueda y exploración | ahorro 65 · Arena Agent 35 |
+
+Se compara el extremo bajo del intervalo de confianza publicado, para que un modelo con pocos votos no gane por suerte. Ninguna de estas tablas mide tu repositorio: son una orientación.
+
+### Modelos sin resultados
+
+- Un modelo recién publicado tarda días en aparecer en las tablas. Mientras tanto toma los resultados de la versión anterior de su línea y la recomendación dice que es una **estimación**.
+- De una línea sin ninguna versión medida no se supone nada: aparece arriba en el selector, pero no se recomienda mientras haya otra opción.
+- OpenCode usa el modelo que tengas configurado, así que no compite por resultados y queda detrás de los que sí los tienen. Lo mismo le pasa a Gentle Shell sin perfiles guardados.
+
+### Orden de desempate
+
+| Tarea detectada | Orden |
 |---|---|
 | Interfaz, frontend, UI o TUI | Claude Code → Gentle Shell → AGY → Codex → OpenCode |
 | Backend o refactor | Gentle Shell → Claude Code → AGY → Codex → OpenCode |
@@ -13,9 +48,26 @@ El router produce una **recomendación**, no un lanzamiento automático ni un co
 | Revisión | Gentle Shell → Claude Code → AGY → Codex |
 | General | Claude Code → Gentle Shell → AGY → Codex → OpenCode |
 
-La clasificación cuenta coincidencias del texto; las menciones fuertes de interfaz y revisión pesan más, y un empate favorece interfaz, revisión, refactor y backend, en ese orden. Por ejemplo, «revisa el backend» puede resultar en una recomendación de revisión. La clasificación no interpreta el alcance como una persona: redacta el objetivo y restricciones claramente, y corrige la selección si la tarjeta no coincide.
+El router omite los programas que el host no puede iniciar. «El ideal no está disponible» significa que la mejor opción no se puede iniciar en este equipo, no que la alternativa sea equivalente. AETHER no instala CLIs ni configura cuentas o permisos.
 
-El router usa las opciones disponibles del host y omite programas que no puede iniciar. Si ninguna opción de su cadena está disponible, puede recurrir a otro programa iniciable que conozca el host. «Alternativa» significa que la opción preferida no estaba disponible, no que el programa alternativo sea equivalente. AETHER no instala CLIs ni configura cuentas o permisos.
+## De dónde salen los resultados
+
+| Fuente | Qué aporta | Licencia |
+|---|---|---|
+| [Arena](https://huggingface.co/datasets/lmarena-ai/leaderboard-dataset) (`lmarena-ai/leaderboard-dataset`) | WebDev, Agent (con coste por tarea), Coding, Expert y Writing | CC BY 4.0 |
+| [Epoch AI](https://epoch.ai/data/eci_scores.csv), Epoch Capabilities Index | Capacidad general, a partir de muchos benchmarks | CC BY |
+
+AETHER incluye una copia, de modo que recomienda sin red. Si la copia tiene más de 24 horas, pedir una recomendación o abrir un catálogo de Gentle Shell u OpenCode la renueva en segundo plano; nada se consulta en reposo. Las peticiones van a `datasets-server.huggingface.co` y `epoch.ai`, sin clave, y **no llevan tu tarea, tu proyecto ni tu cuenta**. Una tabla que no responde o cambia de formato conserva su última copia y se reintenta al cabo de una hora. La copia renovada se guarda en `model-benchmarks.json`, en la carpeta de estado.
+
+`AETHER_OFFLINE=1` impide estas consultas. Para actualizar la copia incluida, desde `src-tauri`:
+
+```sh
+cargo test --lib benchmarks::tests::write_the_snapshot -- --ignored
+```
+
+## Los modelos nuevos, arriba
+
+Los selectores de Codex, Claude Code y Antigravity siguen el orden de su propio catálogo, que pone primero lo más nuevo. Gentle Shell y OpenCode publican una lista alfabética: AETHER la ordena por resultados, con las generaciones nuevas por delante de su fabricante. Las API que fechan sus modelos se ordenan del más reciente al más antiguo.
 
 ## Proveedor, modelo y esfuerzo
 
@@ -40,7 +92,7 @@ Para reducir gasto explícitamente, pide que use un perfil económico disponible
 
 ## Fuentes
 
-- [Recomendación y cadenas](../src-tauri/src/aether/dispatch/router.rs), [catálogos de modelos y cuotas](../src-tauri/src/aether/dispatch/models.rs), [perfiles cargados](../src-tauri/src/terminal/gentle_profiles.rs)
+- [Tipo de tarea y desempate](../src-tauri/src/aether/dispatch/router.rs), [las tres mejores opciones](../src-tauri/src/aether/dispatch/ranking.rs), [pesos por tarea y perfiles por cuota](../src-tauri/src/aether/dispatch/models.rs), [resultados públicos](../src-tauri/src/assistant/benchmarks.rs), [perfiles cargados](../src-tauri/src/terminal/gentle_profiles.rs)
 - [Lanzamiento de agentes](aether-dispatch.md) · [perfiles](aether-gentle-shell-profiles.md) · [proveedores](aether-providers.md)
 
 [Índice de documentación](README.md)

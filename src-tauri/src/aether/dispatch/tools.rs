@@ -590,11 +590,7 @@ impl Aether {
         let Some(term) = self.assistant.terminals() else { return self.refuse(TOOL, NO_HOST) };
         let Ok(programs) = term.programs() else { return self.refuse(TOOL, NO_PROGRAMS) };
         let named = call.text("program");
-        let r = if named.trim().is_empty() {
-            match router::recommend(&task, &programs) { Some(r) => r, None => return self.refuse(TOOL, &launch::refuse_program("", &programs)) }
-        } else {
-            match router::choose(&named, &task, &programs) { Ok(r) => r, Err(why) => return self.refuse(TOOL, &why) }
-        };
+        let r = match router::choose(&named, &task, &self.means(programs)) { Ok(r) => r, Err(why) => return self.refuse(TOOL, &why) };
         let Advised { advice, profiles, leading, effort } = self.advise_launch(&r.program, &task, r.kind);
         let leading = leading.as_ref();
         let gentle = r.program == crate::terminal::protocol::PROGRAM_GENTLE_SHELL;
@@ -609,6 +605,10 @@ impl Aether {
             _ if gentle => choices.first().map(|(_, efforts)| efforts.clone()).unwrap_or_default(),
             _ => Vec::new(),
         };
+        let top: Vec<serde_json::Value> = r.top.iter().enumerate().map(|(i, pick)| serde_json::json!({
+            "rank": i + 1, "program": pick.program, "label": pick.label, "name": pick.name, "model": pick.model, "effort": pick.effort, "profile": pick.profile,
+            "why": pick.why, "estimated": pick.estimated,
+        })).collect();
         let profile_reason = advice.profile.as_ref().map(|_| advice.why.clone());
         // Which request it answers first: several recommendations in one turn each say what their agent would be for.
         let purpose = format!("para «{}»", router::brief(&task, 60));
@@ -620,6 +620,8 @@ impl Aether {
             // Which request this answers (several may be evaluated at once) and what a launch would send the agent.
             "task": router::brief(&task, router::TITLE_CHARS), "promptSummary": router::brief(&task, router::SUMMARY_CHARS),
             "reason": r.reason, "fallback": r.fallback,
+            // The three best answers, the first one being the program and the model below, and where their results come from.
+            "top": top, "sources": models::sources(models::role(&task, r.kind)),
             "model": advice.model, "effort": effort, "profile": advice.profile, "profileReason": profile_reason, "modelReason": advice.reason, "efforts": efforts,
             "validModels": valid_models, "modelEfforts": model_efforts,
             "orchestrator": orchestrator,
@@ -630,7 +632,7 @@ impl Aether {
                     "recommended": recommended, "reason": recommended.then(|| advice.why.clone()),
                 })
             }).collect::<Vec<_>>() } else { Vec::new() },
-            "note": "sugerencia por palabras del encargo y cuota restante; el usuario elige: si pide otro programa, modelo, esfuerzo o perfil, se usa el suyo (start_agent y dispatch_mission aceptan model, effort y profile). Al presentarla di a qué tarea corresponde (task) y resume el prompt que se enviará (promptSummary); ofrece elegir modelo y esfuerzo entre validModels y modelEfforts; con Gentle Shell muestra el modelo y esfuerzo del orquestador (orchestrator) y la lista completa de perfiles (profiles), marcando el recomendado con su motivo (profileReason). Con varios encargos a la vez, una recomendación por tarea, cada una con su nombre. Esto solo recomienda: no lanza nada ni muestra la tarjeta de lanzamiento; para lanzar hay que llamar a start_agent o dispatch_mission. Un lanzamiento de Gentle Shell lleva esta misma recomendación: al confirmar, el usuario ve el modelo, el esfuerzo y el perfil recomendados, marcados, y puede elegir otros; lo que elige es lo que se lanza",
+            "note": "sugerencia por las palabras del encargo, los resultados públicos de cada modelo para ese trabajo (sources) y la cuota restante; presenta las mejores opciones (top), cada una con su agente, su modelo y su motivo (why), y di cuándo un resultado es estimado; el usuario elige: si pide otro programa, modelo, esfuerzo o perfil, se usa el suyo (start_agent y dispatch_mission aceptan model, effort y profile). Al presentarla di a qué tarea corresponde (task) y resume el prompt que se enviará (promptSummary); ofrece elegir modelo y esfuerzo entre validModels y modelEfforts; con Gentle Shell muestra el modelo y esfuerzo del orquestador (orchestrator) y la lista completa de perfiles (profiles), marcando el recomendado con su motivo (profileReason). Con varios encargos a la vez, una recomendación por tarea, cada una con su nombre. Esto solo recomienda: no lanza nada ni muestra la tarjeta de lanzamiento; para lanzar hay que llamar a start_agent o dispatch_mission. Un lanzamiento de Gentle Shell lleva esta misma recomendación: al confirmar, el usuario ve el modelo, el esfuerzo y el perfil recomendados, marcados, y puede elegir otros; lo que elige es lo que se lanza",
         }).to_string())
     }
 
@@ -718,7 +720,7 @@ impl Aether {
             },
             (p, _) => p,
         };
-        let pick = match router::choose(&named, &task, &programs) { Ok(p) => p, Err(why) => return Err(self.refuse(TOOL, &why)) };
+        let pick = match router::choose(&named, &task, &self.means(programs)) { Ok(p) => p, Err(why) => return Err(self.refuse(TOOL, &why)) };
         let validated = launch::validate(&pick.program, &model, &effort, &profile)
             .and_then(|launch| self.check_profile(launch.profile.as_deref()).map(|()| launch));
         let launch = match validated {

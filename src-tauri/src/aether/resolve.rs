@@ -108,7 +108,7 @@ impl Aether {
         let term = self.assistant.terminals().ok_or("no hay conexión con el host de terminales de Radar")?;
         if let Some(why) = term.spawn_refusal() { return Err(why.into()); }
         let programs = term.programs().map_err(|_| "no se pudo consultar los programas disponibles del host de terminales")?;
-        let pick = router::choose("", TASK, &programs)?;
+        let pick = router::choose("", TASK, &self.means(programs))?;
         let id = uuid::Uuid::new_v4().simple().to_string()[..6].to_owned();
         let preferred = worktree::slugify(&format!("resolve-{}", p.slug));
         let plan = worktree::plan_from_branch(r, &p.repo, &p.branch, &source, &preferred, &id).or_else(|e| {

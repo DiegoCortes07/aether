@@ -1366,6 +1366,20 @@ fn why_the_request_s_choice_was_dropped_is_drawn_above_the_rows_of_a_launch_choi
 }
 
 #[test]
+fn a_launch_choice_marks_the_other_best_answers_with_their_place() {
+    let view = crate::aether::LaunchSelection {
+        id: "fixture".into(), program: "claude".into(), models: ["claude-opus-5-5", "claude-fable-5-2", "claude-sonnet-5-5"].map(str::to_owned).to_vec(),
+        catalog_available: true, brief: "1.º para interfaz".into(), recommended: Some("claude-opus-5-5".into()),
+        places: vec![("claude-opus-5-5".into(), 1), ("claude-fable-5-2".into(), 3)], ..Default::default()
+    };
+    let p = Picker::for_launch(view);
+    assert_eq!(launch_rows(&p), [format!("{CURSOR}claude-opus-5-5  ★ 1.º para interfaz"), "  claude-fable-5-2  3.º".to_owned(), "  claude-sonnet-5-5".to_owned()]);
+    let (rows, _, area) = drawn(100, 30, &p);
+    assert_only_inside(&rows, area);
+    assert_eq!(cell_of(&p, 100, 30, "claude-fable-5-2", "3.º").fg, theme::EMERALD);
+}
+
+#[test]
 fn a_launch_choice_explains_and_marks_the_recommended_model() {
     let view = |preferred: Option<&str>| crate::aether::LaunchSelection {
         id: "fixture".into(), program: "claude".into(), models: vec!["claude-sonnet-5-5".into(), "claude-opus-5-5".into()],

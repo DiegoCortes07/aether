@@ -836,6 +836,17 @@ fn recommend_text(value: &Value) -> (String, String) {
         (true, true) => {}
     }
     lines.push(format!("Agente: {} ({}) — {}", field(value, "label"), field(value, "program"), field(value, "reason")));
+    // The best answers across every agent, the one above first.
+    let top: Vec<&Value> = value["top"].as_array().map(|top| top.iter().collect()).unwrap_or_default();
+    if top.len() > 1 {
+        let sources = field(value, "sources");
+        lines.push(if sources.is_empty() { "Mejores opciones:".into() } else { format!("Mejores opciones ({sources}):") });
+        lines.extend(top.iter().zip(1..).map(|(pick, n)| {
+            let name = field(pick, "name");
+            let name = if name.is_empty() { String::new() } else { format!(" · {name}") };
+            format!("  {n}. {}{name} — {}", field(pick, "label"), field(pick, "why"))
+        }));
+    }
     let profile = value["profile"].as_str();
     match (value["model"].as_str(), profile) {
         (Some(model), _) => lines.push(format!("Modelo sugerido: {} — {}", text(model, 60), field(value, "modelReason"))),

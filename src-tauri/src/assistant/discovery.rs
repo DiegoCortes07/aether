@@ -509,7 +509,7 @@ fn source_date(doc: &serde_json::Value) -> Option<String> {
 /// `model-catalog` under AETHER's state folder (`%LOCALAPPDATA%\agent-radar`, the XDG cache folder elsewhere).
 // Only the real machine path uses it; tests read no real catalog.
 #[cfg_attr(test, allow(dead_code))]
-fn copy_dir() -> Option<PathBuf> {
+pub(super) fn copy_dir() -> Option<PathBuf> {
     #[cfg(windows)]
     let root = crate::platform_paths::windows_state_dir(std::env::var_os("LOCALAPPDATA"));
     #[cfg(not(windows))]

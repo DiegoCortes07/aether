@@ -163,6 +163,7 @@ fn fetch_catalog(url: &str, key: Option<&str>, anthropic: bool, timeout: Duratio
 /// The OpenAI-shaped body `{"data":[{"id":"…"}…]}`: a leading `models/` is stripped (Gemini's OpenAI-compatible list),
 /// only ids that pass `safe_id` and are not obvious non-chat models are kept, and the `display_name`/`name` field is used
 /// when present. Empty after filtering is a valid catalog, not a failed query.
+/// A list that dates every model (`created`) comes newest first, as the other catalogues do; any other keeps its order.
 #[cfg(test)]
 fn parse_openai_models(text: &str) -> Option<Vec<Found>> {
     let doc: serde_json::Value = serde_json::from_str(text).ok()?;
@@ -174,6 +175,10 @@ fn parse_models(doc: &serde_json::Value, anthropic: bool) -> Option<Vec<Found>> 
     // An unfamiliar row schema is not evidence that a previously populated catalog is empty.
     if !data.is_empty() && !data.iter().any(|model| model["id"].is_string()) {
         return None;
+    }
+    let mut data: Vec<&serde_json::Value> = data.iter().collect();
+    if data.iter().all(|model| model["created"].as_u64().is_some_and(|day| day > 0)) {
+        data.sort_by_key(|model| std::cmp::Reverse(model["created"].as_u64()));
     }
     let mut out = Vec::new();
     for model in data {
@@ -378,6 +383,15 @@ mod tests {
         assert_eq!(ids(&list), ["gemini-2.5-pro", "gpt-6.1-sol"]);
         assert_eq!(list[0].display.as_deref(), Some("Gemini 2.5 Pro"));
         assert_eq!(list[1].display, None);
+    }
+
+    #[test]
+    fn a_list_that_dates_every_model_comes_newest_first_and_any_other_keeps_its_order() {
+        let dated = r#"{"data":[{"id":"gpt-6-luna","created":100},{"id":"gpt-6.3-astra","created":300},{"id":"gpt-6.2-sol","created":200}]}"#;
+        assert_eq!(ids(&parse_openai_models(dated).unwrap()), ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6-luna"]);
+        for other in [dated.replace(r#","created":300"#, ""), dated.replace("300", "0"), dated.replace("300", "\"today\"")] {
+            assert_eq!(ids(&parse_openai_models(&other).unwrap()), ["gpt-6-luna", "gpt-6.3-astra", "gpt-6.2-sol"], "{other}");
+        }
     }
 
     #[test]

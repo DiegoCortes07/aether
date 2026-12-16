@@ -524,7 +524,7 @@ fn a_delegation_launch_choice_ranks_its_agent_tabs_by_the_delegated_task_not_by_
     std::fs::create_dir_all(repo.join(".git")).unwrap();
     std::fs::write(repo.join("local.rs"), "SYNTHETIC_BODY").unwrap();
     let reads = serde_json::json!({"calls":[{"tool":"read_file","args":{"folder":repo,"path":"local.rs"}}]}).to_string();
-    // A review: Gentle Shell would come first, and the fake host starts only Claude Code and OpenCode.
+    // The fake host starts only Claude Code and OpenCode.
     let proposal = serde_json::json!({"calls":[{"tool":"dispatch_mission","args":{
         "repo":repo,"program":"claude","slug":"review","task":"revisa el diff de la rama",
         "handoff":{"objective":"revisa el diff de la rama","context":"SYNTHETIC_CONTEXT","constraints":"No edites","format":"Lista","plan":"Leer el diff","acceptance":"Hallazgos con evidencia"}
@@ -539,8 +539,8 @@ fn a_delegation_launch_choice_ranks_its_agent_tabs_by_the_delegated_task_not_by_
     let tabs: Vec<&str> = view.tabs.iter().map(|t| t.program.as_str()).collect();
     assert_eq!(tabs, ["claude", "opencode"]);
     // Ranked by the review, not by «Lee primero el handoff: …» (which reads as general work).
-    assert!(view.tabs[0].reason.ends_with(": el encargo es revisar un diff (el ideal, Gentle Shell, no está disponible)"), "{}", view.tabs[0].reason);
-    assert!(view.tabs[1].reason.ends_with(": no está en la cadena de este tipo de encargo; se ofrece por si prefieres usarlo"), "{}", view.tabs[1].reason);
+    assert!(view.tabs[0].reason.contains(": el encargo es revisar un diff; Claude Opus 5.5, "), "{}", view.tabs[0].reason);
+    assert!(view.tabs[1].reason.contains(": opción 2 para este encargo; usa el modelo que tenga configurado"), "{}", view.tabs[1].reason);
     assert!(view.star && view.program == "claude");
     // What the agent is for is the delegated objective, not the pointer the agent is typed (2026-12-01, «PARA QUÉ»).
     assert_eq!(view.task, "revisa el diff de la rama");

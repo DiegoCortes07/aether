@@ -140,7 +140,7 @@ Las variables de entorno llegan a procesos que las hereden. No escribas secretos
 
 **Con npm.** En una terminal interactiva, `aether` y `aether setup` comprueban si hay una versión posterior, con una caché de 24 horas (`update-check.json` en la carpeta de estado). Si la hay, el lanzador pregunta. Aceptar intenta detener el observador, instala globalmente esa versión y vuelve a abrir el comando. Enter sin respuesta u otra negativa mantienen tu versión. Si la instalación falla, el lanzador informa cómo actualizar a mano e intenta abrir la actual.
 
-Para evitar esa consulta usa `AETHER_NO_UPDATE_CHECK=1`. `AETHER_OFFLINE=1` también la desactiva. Para actualizar a mano, revisa antes los trabajos activos, sal de la TUI y ejecuta:
+Para evitar esa consulta usa `AETHER_NO_UPDATE_CHECK=1`. `AETHER_OFFLINE=1` también la desactiva, igual que la lectura diaria de [resultados públicos de modelos](aether-agent-routing-decisions.md#de-dónde-salen-los-resultados). Para actualizar a mano, revisa antes los trabajos activos, sal de la TUI y ejecuta:
 
 ```sh
 aether stop

@@ -1,7 +1,7 @@
 //! Launch catalogs, not assistant providers. Claude, Codex and Antigravity read `assistant::models`, which already merges
 //! what the programs list; Gentle Shell and OpenCode read `assistant::discovery` here. No credentials or profile fallback.
 use crate::assistant::discovery::{self, Found, Source};
-use crate::assistant::{actions::launch, models};
+use crate::assistant::{actions::launch, benchmarks, models};
 use std::sync::{Arc, Mutex, OnceLock};
 
 #[derive(Clone)]
@@ -47,7 +47,8 @@ fn seed_offer() -> Offer {
     *SEED.get_or_init(|| (GENTLE_SHELL_MODELS, Box::leak(vec![GENTLE_THINKING; GENTLE_SHELL_MODELS.len()].into_boxed_slice())))
 }
 
-/// The seed ids the source still lists (seed order), then the ones it adds (source order). A seed id the source no longer
+/// What the source lists, the best models on top: Pi lists them in alphabetical order, where a new one ends up anywhere. A
+/// model served twice comes first from a provider of the seed (a subscription AETHER knows). A seed id the source no longer
 /// lists is unavailable in Gentle Shell itself, so it is not offered. A model that says it has no thinking takes only `off`;
 /// one that says it has thinking takes the levels Pi accepts on `--thinking` (`GENTLE_THINKING`), seed or new.
 fn merge_offer(found: &[Found]) -> Offer {
@@ -55,13 +56,11 @@ fn merge_offer(found: &[Found]) -> Offer {
         Some(levels) => discovery::intern_list(&levels.iter().map(String::as_str).collect::<Vec<_>>()),
         None => GENTLE_THINKING,
     };
-    let mut rows: Vec<(&str, &'static [&'static str])> = Vec::new();
-    for seed in GENTLE_SHELL_MODELS {
-        if let Some(f) = found.iter().find(|f| f.id == *seed) { rows.push((seed, levels(f))); }
-    }
-    for f in found {
-        if !rows.iter().any(|(id, _)| *id == f.id) { rows.push((&f.id, levels(f))); }
-    }
+    let provider = |id: &str| id.split('/').next().unwrap_or_default().to_owned();
+    let known = |id: &str| GENTLE_SHELL_MODELS.iter().any(|seed| provider(seed) == provider(id));
+    let mut rows: Vec<(&str, &'static [&'static str])> = found.iter().map(|f| (f.id.as_str(), levels(f))).collect();
+    rows.sort_by_key(|(id, _)| !known(id));
+    benchmarks::sort_best_first(&mut rows, |(id, _)| id);
     let ids: Vec<&str> = rows.iter().map(|(id, _)| *id).collect();
     (discovery::intern_list(&ids), Box::leak(rows.iter().map(|(_, e)| *e).collect::<Vec<_>>().into_boxed_slice()))
 }
@@ -84,7 +83,7 @@ fn offer_for(list: Option<Arc<[Found]>>) -> Offer {
     made
 }
 
-/// The model ids Gentle Shell accepts in the launch selector: the seed it still lists plus what it newly lists.
+/// The model ids Gentle Shell accepts in the launch selector, best first.
 pub(crate) fn gentle_shell_names() -> &'static [&'static str] {
     offer().0
 }
@@ -114,7 +113,11 @@ pub(crate) fn selection(program: &str) -> (Option<Vec<Choice>>, Option<String>) 
     if program == super::protocol::PROGRAM_OPENCODE {
         let snapshot = discovery::snapshot(Source::OpenCode);
         let note = models::catalog_note(Some(Source::OpenCode), &snapshot, false);
-        let choices = snapshot.list.map(|found| found.iter().map(|f| Choice { id: f.id.clone(), efforts: None }).collect());
+        let choices = snapshot.list.map(|found| {
+            let mut choices: Vec<Choice> = found.iter().map(|f| Choice { id: f.id.clone(), efforts: None }).collect();
+            benchmarks::sort_best_first(&mut choices, |c| &c.id);
+            choices
+        });
         return (choices, Some(note));
     }
     let Some(engine) = launch::engine_for(program) else { return (None, None) };
