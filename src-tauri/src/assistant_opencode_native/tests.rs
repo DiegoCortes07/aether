@@ -1,5 +1,13 @@
 //! The decoder fed frame by frame, and whole runs against a fake `opencode acp` whose frames copy OpenCode 2.5.1's.
 use super::*;
+
+#[test]
+fn session_load_diagnostics_are_clear_and_never_echo_provider_ids_or_errors() {
+    let diagnostic = load_fallback_diagnostic(true);
+    assert_eq!(diagnostic, "AETHER OpenCode session/load was rejected; starting a fresh session");
+    assert!(!diagnostic.contains("ses_saved") && !diagnostic.contains("provider detail"));
+    assert_eq!(load_fallback_diagnostic(false), "AETHER OpenCode does not support session/load; starting a fresh session");
+}
 use crate::assistant::availability::tests::Tmp;
 use crate::assistant_claude::tests::{assert_cli_env, cli_env_presence_js, in_synthetic_cli_parent};
 
@@ -315,7 +323,7 @@ fn a_session_that_is_lost_or_shows_no_memory_gets_the_whole_history() {
     lost.ask(Some(&chat)).0.unwrap();
     assert_eq!(lost.prompts(), ["THE WHOLE HISTORY"]);
     assert!(lost.methods().contains(&"session/new".to_owned()));
-    assert_eq!(chat.observed(), None, "another session is not saved as the one that was asked for");
+    assert_eq!(chat.observed().as_deref(), Some(SESSION), "only the confirmed replacement should be saved");
 
     let unproven = Lab::new("unproven");
     let chat = NativeSession::new(Some(SAVED.into()));

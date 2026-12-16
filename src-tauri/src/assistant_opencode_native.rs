@@ -48,6 +48,14 @@ const SCRUBBED_ENV: [&str; 2] = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"];
 /// The only `OPENCODE_*` variable the CLI inherits: the user's own sign-in, when they keep it there.
 const KEPT_ENV: &str = "OPENCODE_API_KEY";
 
+fn load_fallback_diagnostic(rejected: bool) -> &'static str {
+    if rejected {
+        "AETHER OpenCode session/load was rejected; starting a fresh session"
+    } else {
+        "AETHER OpenCode does not support session/load; starting a fresh session"
+    }
+}
+
 fn provider(message: impl Into<String>) -> AssistantError { AssistantError::new("provider", message) }
 
 /// One word of what OpenCode named, as the trace may keep it.
@@ -471,6 +479,10 @@ impl OpenCodeNativeRunner {
         // A saved conversation goes on only when OpenCode still has it; `replayed` is its proof of what it remembers.
         let saved = chat.and_then(|chat| chat.resume.as_deref()).filter(|id| id.starts_with("ses_") && NativeSession::valid(id));
         let (mut session, mut replayed) = (None, false);
+        let saved = saved.filter(|_| hello["result"]["agentCapabilities"]["loadSession"] != false);
+        if chat.is_some_and(|chat| chat.resume.is_some()) && saved.is_none() {
+            eprintln!("{}", load_fallback_diagnostic(false));
+        }
         if let Some(id) = saved {
             let answer = acp.request("session/load", json!({"sessionId": id, "cwd": cwd, "mcpServers": servers}), &mut |params| {
                 let update = &params["update"];
@@ -479,18 +491,23 @@ impl OpenCodeNativeRunner {
                 Ok(())
             })?;
             if answer["result"].is_object() { session = Some(id.to_owned()); }
+            else { eprintln!("{}", load_fallback_diagnostic(answer["error"]["code"].as_i64() != Some(-32601))); }
         }
         let session = match session {
-            Some(id) => id,
+            Some(id) => {
+                if let Some(chat) = chat { chat.observe(&id); }
+                id
+            }
             None => {
                 replayed = false;
                 let answer = acp.request("session/new", json!({"cwd": cwd, "mcpServers": servers}), quiet)?;
                 let id = answer["result"]["sessionId"].as_str().filter(|id| id.starts_with("ses_") && NativeSession::valid(id));
-                id.ok_or_else(|| provider("OpenCode no abrió la sesión del turno"))?.to_owned()
+                let id = id.ok_or_else(|| provider("OpenCode no abrió la sesión del turno"))?;
+                if let Some(chat) = chat { chat.observe_created(id); }
+                id.to_owned()
             }
         };
         *opened = Some(session.clone());
-        if let Some(chat) = chat { chat.observe(&session); }
         acp.choose(&session, "mode", AGENT_NAME)?;
         acp.choose(&session, "model", model)?;
         if let Some(effort) = req.effort { acp.choose(&session, "effort", effort)?; }

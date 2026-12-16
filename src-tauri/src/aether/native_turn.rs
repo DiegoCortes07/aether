@@ -133,6 +133,17 @@ impl NativeSession {
         }
     }
 
+    /// Only a validated ACP session/new response can replace a rejected cursor.
+    /// An unsolicited identity change in an ordinary resume is still conflicting.
+    pub(crate) fn observe_created(&self, id: &str) {
+        let mut reported = self.reported.lock().unwrap();
+        if !Self::valid(id) || reported.is_some() || self.resume.as_deref() == Some(id) {
+            self.invalidate();
+        } else {
+            *reported = Some(id.to_owned());
+        }
+    }
+
     pub(crate) fn valid(id: &str) -> bool {
         (8..=128).contains(&id.len()) && id.as_bytes()[0].is_ascii_alphanumeric()
             && id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
@@ -611,7 +622,7 @@ impl Aether {
         runner: &dyn NativeRunner,
         wall_clock: Duration,
         turn: Option<&NativeTurn<'_>>,
-        binding: Option<&super::chat_session::ChatBinding>,
+        mut binding: Option<&mut super::chat_session::ChatBinding>,
         allow_nudge: bool,
         allow_retry: bool,
     ) -> NativeOutcome {
@@ -639,7 +650,7 @@ impl Aether {
         };
         let host = Arc::new(TurnTools {
             window: self.computer_access(input.engine, input.model.unwrap_or_default()),
-            ticket: binding.map(|chat| chat.lease.ticket.clone()),
+            ticket: binding.as_ref().map(|chat| chat.lease.ticket.clone()),
             aether: engine,
             user: input.user.to_owned(),
             original: original.map(str::to_owned),
@@ -719,12 +730,19 @@ impl Aether {
                 }
             });
             let _done = NotifyOnDrop(&done);
-            match binding {
-                Some(chat) => runner.run_chat(&request, &cancel, &streamed, &chat.session),
+            if self.stop.load(Ordering::SeqCst) {
+                return Err(AssistantError::new("cancelled", "Cancelado"));
+            }
+            match binding.as_deref_mut() {
+                Some(chat) => {
+                    chat.dispatch();
+                    runner.run_chat(&request, &cancel, &streamed, &chat.session)
+                }
                 None if !input.history.is_empty() => runner.run_with_history(&request, &cancel, &streamed, input.history),
                 None => runner.run_native(&request, &cancel, &streamed),
             }
         });
+        let binding = binding.as_deref();
         // Whatever happened, the label is released before the turn answers.
         if let Some(chat) = binding {
             if !chat.lease.ticket.active() { chat.session.invalidate(); }
@@ -870,6 +888,7 @@ impl Aether {
                     None => Route::Native,
                     Some(chat) => match chat.session.resume.as_deref() {
                         Some(requested) if chat.session.observed().as_deref() == Some(requested) => Route::CursorMatched,
+                        Some(_) if chat.session.observed().is_some() => Route::New,
                         Some(_) => Route::ResumeRequested,
                         None => Route::New,
                     },
@@ -1179,8 +1198,8 @@ impl Aether {
             // The images in words for a model that does not see them: inside the budget, like everything else it reads.
             let seen = if sees || attached.is_empty() { String::new() } else { format!("\n{}\n", t.engine.image_text(native.id)) };
             let suffix = format!("{}{prose}{seen}{plan}{autonomy}{chain}{depth}", t.cut);
-            let binding = if self.computer_access(native.id, &native.model).is_some() || t.engine.is_direct_api() || !t.engine.images().is_empty() || self.thread.portable.attachment() || attempt > 0 || retry_deadline.is_some() { None }
-                else { self.chat_binding(native.id, &native.model, t.profile, t.session_id, t.terminals) };
+            let mut binding = if self.computer_access(native.id, &native.model).is_some() || t.engine.is_direct_api() || !t.engine.images().is_empty() || self.thread.portable.attachment() || attempt > 0 || retry_deadline.is_some() { None }
+                else { self.chat_binding(native.id, &native.model, t.profile) };
             let local = reduced_history.as_deref().unwrap_or(t.history);
             let attached = if reduced_history.is_some() {
                 &attached[..self.thread.portable.current_image_count(attached.len())]
@@ -1211,7 +1230,7 @@ impl Aether {
                     &mut shortened, false, t.user_limit, budget, &suffix, t.digest, t.guests);
                 let short = short.strip_prefix(super::stable_prompt_prefix())?;
                 *chat.session.after_replay.lock().unwrap() = Some(short.to_owned());
-                Some(&chat.session)
+                Some(chat.session.clone())
             });
             if replay.is_none() { self.show_history_window(history, kept); }
             let message = prompt.strip_prefix(super::stable_prompt_prefix())?;
@@ -1232,7 +1251,7 @@ impl Aether {
             if wall_clock.is_zero() {
                 return Some(Err(AssistantError::new(NATIVE_UNAVAILABLE, format!("Se perdió la conexión con {} y se agotó el tiempo disponible antes de reintentar.", engine_label(native.id)))));
             }
-            let outcome = self.native_turn_with_origin(&input, native.runner.as_ref(), wall_clock, Some(&t), binding.as_ref(), allow_nudge, !continuing && retry_deadline.is_none());
+            let outcome = self.native_turn_with_origin(&input, native.runner.as_ref(), wall_clock, Some(&t), binding.as_mut(), allow_nudge, !continuing && retry_deadline.is_none());
             if let Some(session) = replay {
                 let recovered = session.after_replay.lock().unwrap().is_none();
                 self.show_history_window(history, if recovered { 0 } else { kept });

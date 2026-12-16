@@ -352,7 +352,22 @@ fn claude_network_failure_during_a_continuation_cannot_restart_the_turn() {
 }
 
 #[test]
-fn native_session_separates_project_selection_and_never_caches_volatile_context() {
+fn native_session_keeps_a_clean_cursor_when_the_bridge_fails_before_dispatch() {
+    let (r, saved) = saved_chat();
+    r.aether.say("initial note").unwrap();
+    {
+        let _missing = Exe::at(r.folder.join("missing").join("aether-tui.exe"));
+        assert_eq!(r.aether.say("unanswered question").unwrap_err().code, NATIVE_UNAVAILABLE);
+    }
+    r.aether.say("continue").unwrap();
+    let calls = saved.0.lock().unwrap();
+    assert_eq!(calls.len(), 2, "no provider request or replay during a local failure");
+    assert_eq!(calls[1].0.as_deref(), Some(uuid::Uuid::from_u128(1).to_string().as_str()));
+    assert!(calls[1].1.contains("unanswered question"));
+}
+
+#[test]
+fn native_session_ignores_panel_selection_and_never_caches_volatile_context() {
     let (r, saved) = saved_chat();
     r.aether.say("idea inicial").unwrap();
     r.aether.say_scoped("idea en otro proyecto", false, Some("radar-1")).unwrap();
@@ -360,8 +375,10 @@ fn native_session_separates_project_selection_and_never_caches_volatile_context(
     let answer = r.aether.say_scoped("continúa", false, Some("radar-1")).unwrap();
     assert_eq!(answer.reply, "isolated request");
     let calls = saved.0.lock().unwrap();
-    assert_eq!(calls.len(), 2);
-    assert!(calls.iter().all(|(session, _)| session.is_none()));
+    assert_eq!(calls.len(), 2, "volatile context is excluded before native chat starts");
+    assert!(calls[0].0.is_none());
+    assert!(calls[1].0.is_some(), "a selected-panel change is not a native-session authority change");
+    assert!(!calls.iter().any(|(_, prompt)| prompt.contains("private API text")));
 }
 
 #[test]

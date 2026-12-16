@@ -96,12 +96,13 @@ new action, including requests that refer to old results.
 
 A single client admits one chat turn. A scoped runner receives a fresh
 revocable ticket and a new bridge, never a prior permission or approval.
-The key covers chat, provider, model, profile, selected target, working
+The key covers chat, provider, model, profile, actual target worktree, working
 directory, roots, plan mode and effective autonomy settings. Only saved
 chats without private input qualify. A changed policy fingerprint causes a
 cold handoff, not a migration. The old ticket expires before bridge teardown.
 
-The database cursor is consumed before use. On a compatible return, Codex
+Panel focus alone is not an authority change. A local preflight failure can restore
+an unchanged cursor; an ambiguous provider failure cannot. On a compatible return, Codex
 and Claude can use an [exact ordered suffix](native-catch-up.md); a mismatch
 gets a bounded cold handoff. OpenCode keeps the full local projection; AGY
 requires a verified replay. Set `AETHER_NATIVE_CHAT_MEMORY=off` before starting

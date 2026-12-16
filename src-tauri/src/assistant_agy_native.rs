@@ -35,6 +35,14 @@ const STALE_AGE: Duration = Duration::from_secs(600);
 /// Call budget multiplier when ACP has no explicit turn marker (matches Codex native runner).
 const CALLS_PER_TURN: usize = 3;
 
+fn load_fallback_diagnostic(rejected: bool) -> &'static str {
+    if rejected {
+        "AETHER AGY session/load was rejected; starting a fresh session"
+    } else {
+        "AETHER AGY does not support session/load; starting a fresh session"
+    }
+}
+
 const NATIVE_AGENT_FILE: &str = "---
 name: radar-native
 description: Restricted native-MCP analyst for Agent Radar. Only the aether MCP bridge is allowed.
@@ -542,8 +550,12 @@ impl AgyNativeRunner {
                 return Err(AssistantError::new("provider", "AGY terminó sin confirmar la inicialización ACP"));
             }
 
-            let resumable = session_state.filter(|_| init_resp["result"]["agentCapabilities"]["loadSession"].as_bool() == Some(true));
+            let load_supported = init_resp["result"]["agentCapabilities"]["loadSession"].as_bool() == Some(true);
+            let resumable = session_state.filter(|_| load_supported);
             let load_id = resumable.and_then(|state| state.resume.as_deref()).filter(|sid| NativeSession::valid(sid));
+            if !load_supported && session_state.and_then(|state| state.resume.as_deref()).is_some() {
+                eprintln!("{}", load_fallback_diagnostic(false));
+            }
             let loaded = if let Some(saved_id) = load_id {
                 let load_request = session.send("session/load", json!({
                     "sessionId": saved_id,
@@ -557,6 +569,7 @@ impl AgyNativeRunner {
                     if let Some(state) = resumable { state.observe(saved_id); }
                     Some(saved_id.to_owned())
                 } else {
+                    eprintln!("{}", load_fallback_diagnostic(response["error"]["code"].as_i64() != Some(-32601)));
                     None
                 }
             } else {
@@ -574,7 +587,7 @@ impl AgyNativeRunner {
                 let Some(sid) = new_resp["result"]["sessionId"].as_str().map(str::to_owned) else {
                     return Err(AssistantError::new("provider", "AGY no devolvió un sessionId válido"));
                 };
-                if let Some(state) = resumable { state.observe(&sid); }
+                if let Some(state) = resumable { state.observe_created(&sid); }
                 sid
             };
 
@@ -905,8 +918,17 @@ rl.on("line", (line) => {
         *saved.after_replay.lock().unwrap() = Some("AFTER-REPLAY".into());
         let answer = runner.run_chat(&req, &AtomicBool::new(false), &|_| {}, &saved).unwrap();
         assert_eq!(answer.text, "fresh");
-        assert_eq!(saved.observed(), None, "a different fresh id cannot replace the rejected saved id");
+        assert_eq!(saved.observed().as_deref(), Some("fresh-session-2"),
+            "a successful session/new supplies its own identity, not the rejected cursor");
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn session_load_diagnostics_are_clear_and_never_echo_provider_ids_or_errors() {
+        let diagnostic = load_fallback_diagnostic(true);
+        assert_eq!(diagnostic, "AETHER AGY session/load was rejected; starting a fresh session");
+        assert!(!diagnostic.contains("saved-session") && !diagnostic.contains("unsupported"));
+        assert_eq!(load_fallback_diagnostic(false), "AETHER AGY does not support session/load; starting a fresh session");
     }
 
     #[test]

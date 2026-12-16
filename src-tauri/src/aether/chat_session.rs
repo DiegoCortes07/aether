@@ -14,7 +14,8 @@ pub(super) struct ChatBinding {
     slot: String,
     scope: i64,
     turn: i64,
-    delta: Vec<(String, String)>,
+    /// The exact claim is kept only so a caller that proves no provider dispatch occurred can put it back.
+    claimed_cursor: Option<crate::persistence::ChatSessionCursor>,
     pub session: Arc<NativeSession>,
 }
 
@@ -22,8 +23,7 @@ impl Aether {
     /// Scope the provider cursor more narrowly than the visible conversation:
     /// a different project, model, profile or policy must not inherit hidden context.
     pub(super) fn chat_binding(
-        &self, provider: &str, model: &str, profile: Option<&str>, selected: Option<&str>,
-        terminals: &[crate::terminal::protocol::SessionInfo],
+        &self, provider: &str, model: &str, profile: Option<&str>,
     ) -> Option<ChatBinding> {
         if !matches!(provider, "openai" | "claude" | "agy" | "opencode") { return None; }
         let conversation = self.conversation_key()?;
@@ -38,7 +38,6 @@ impl Aether {
         // them as part of its bootstrap prompt, even after the visible window moves.
         if !self.thread.turns(key).is_empty() || !self.thread.volatile_memory(key).is_empty() { return None; }
         let turn = (*self.current_turn_id.lock().unwrap())?;
-        let project = selected.and_then(|row| self.console_project_folder(row, terminals));
         let destination = self.thread.destination(key).map(|d| d.worktree);
         // A cache key, not an authorization token. Do not store paths or prompt data.
         let mut fingerprint = DefaultHasher::new();
@@ -46,10 +45,12 @@ impl Aether {
         // every effective permission, not just the edit bit. A changed contract
         // fails closed on the first resume without rewriting the stored schema.
         let permissions = memory.settings().effective();
+        // Panel focus is visualization, not provider authority. Scope comes from actual
+        // permissions/roots, target workspace and cwd, never the currently selected card.
         (permissions.enabled, permissions.investigate, permissions.proactive,
             permissions.auto_message, permissions.auto_spawn, permissions.auto_kill,
             permissions.auto_create, permissions.auto_verify, self.roots()).hash(&mut fingerprint);
-        (profile, selected, project, destination, std::env::current_dir().ok()?,
+        (profile, destination, std::env::current_dir().ok()?,
             self.plan.load(std::sync::atomic::Ordering::SeqCst), self.turn_edits_frozen()).hash(&mut fingerprint);
         // A model switch keeps other compatible cursors. A changed authority
         // invalidates every parked variant, including a model we just left.
@@ -61,23 +62,29 @@ impl Aether {
         let previous = memory.take_chat_session_delta(
             &conversation, &slot, scope, turn, crate::aether::MAX_HISTORY_TURNS,
         ).ok()?;
-        let (resume, delta) = match previous {
-            Some(cursor) if valid_for(provider, &cursor.session_id) =>
-                (Some(cursor.session_id), cursor.delta),
-            _ => (None, Vec::new()),
-        };
+        let claimed_cursor = previous.filter(|cursor| valid_for(provider, &cursor.session_id));
+        let resume = claimed_cursor.as_ref().map(|cursor| cursor.session_id.clone());
         // Metering is per conversation as well as per binding. Do not change the
         // persisted scope above or include a conversation ID in measurements.
         let lease = self.thread.leases.checkout(
             super::lease::Key { chat: conversation.clone(), provider: slot.clone(), scope },
-            resume.as_deref().filter(|_| delta.is_empty()), std::time::Instant::now(),
-        )?;
+            claimed_cursor.as_ref().filter(|c| c.delta.is_empty()).map(|c| c.session_id.as_str()),
+            std::time::Instant::now(),
+        );
+        let Some(lease) = lease else {
+            // Claiming the cursor precedes lease acquisition. A miss proves no provider request
+            // can have happened in this turn; restore only the exact still-current claim.
+            if let Some(cursor) = &claimed_cursor {
+                let _ = memory.restore_chat_session_cursor(&conversation, &slot, scope, turn, cursor);
+            }
+            return None;
+        };
         let mut session = NativeSession::new(resume);
         conversation.hash(&mut fingerprint);
         session.meter_scope = fingerprint.finish();
         Some(ChatBinding {
             lease,
-            memory, conversation, provider: provider.to_owned(), slot, scope, turn, delta,
+            memory, conversation, provider: provider.to_owned(), slot, scope, turn, claimed_cursor,
             session: Arc::new(session),
         })
     }
@@ -96,14 +103,35 @@ fn valid_for(provider: &str, id: &str) -> bool {
     }
 }
 
+impl Drop for ChatBinding {
+    // A failed local preflight (including a missing relay) never reached the provider.
+    // After dispatch, only a clean completion can install a new boundary.
+    fn drop(&mut self) {
+        if std::thread::panicking() { return; }
+        if let Some(cursor) = &self.claimed_cursor {
+            let _ = self.memory.restore_chat_session_cursor(
+                &self.conversation, &self.slot, self.scope, self.turn, cursor,
+            );
+        }
+    }
+}
+
 impl ChatBinding {
+    pub(super) fn dispatch(&mut self) {
+        self.claimed_cursor = None;
+    }
+
+    fn delta(&self) -> &[(String, String)] {
+        self.claimed_cursor.as_ref().map_or(&[], |c| c.delta.as_slice())
+    }
+
     /// Build a caught-up handoff without replaying the session's existing transcript.
     /// A mismatch returns the original bounded handoff unchanged.
     pub(super) fn history_with_delta<'a>(&self, history: &'a [(String, String)]) -> Cow<'a, [(String, String)]> {
         if self.session.resume.is_none() || matches!(self.provider.as_str(), "agy" | "opencode") {
             return Cow::Borrowed(history);
         }
-        Self::verified_history_delta(history, &self.delta)
+        Self::verified_history_delta(history, self.delta())
     }
 
     fn verified_history_delta<'a>(history: &'a [(String, String)], delta: &[(String, String)]) -> Cow<'a, [(String, String)]> {
@@ -123,7 +151,7 @@ impl ChatBinding {
     }
 
     pub(super) fn after_replay<'a>(&self, history: &'a [(String, String)]) -> Option<Cow<'a, [(String, String)]>> {
-        (self.session.resume.is_some() && matches!(self.provider.as_str(), "agy" | "opencode")).then(|| Self::verified_history_delta(history, &self.delta))
+        (self.session.resume.is_some() && matches!(self.provider.as_str(), "agy" | "opencode")).then(|| Self::verified_history_delta(history, self.delta()))
     }
 
     fn memory_only(history: &[(String, String)]) -> &[(String, String)] {
@@ -169,4 +197,5 @@ mod tests {
         assert_eq!(&*ChatBinding::verified_history_delta(&history, &[]), &history[..2],
             "recall and volatile safety facts survive an empty delta");
     }
+
 }
