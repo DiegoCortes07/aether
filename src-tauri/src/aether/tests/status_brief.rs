@@ -36,7 +36,7 @@ fn the_model_writes_the_inventory_from_one_compact_request_without_reads() {
     for fact in [question, "OpenCode", "Luna", "waiting-permission", "Codex", "Atlas", "Edit", "seconds_ago", "Claude Code"] {
         assert!(prompt.contains(fact), "{fact}: {prompt}");
     }
-    for excluded in ["Ancient", "Over", "Hidden", "PRIVATE_", "C:/demo", "session_read", "agent_tree"] {
+    for excluded in ["Ancient", "Over", "Hidden", "PRIVATE_", "C:/demo", "session_read", "agent_tree", r#""omitted":0"#] {
         assert!(!prompt.contains(excluded), "{prompt}");
     }
     assert_eq!(r.says(), [answer.clone()]);
@@ -46,6 +46,22 @@ fn the_model_writes_the_inventory_from_one_compact_request_without_reads() {
     assert!(!timing.call_chains[0].retry && timing.first_visible_event_ms.is_some());
     assert!(r.host.tail_calls().is_empty());
     assert!(!r.events().iter().any(|e| matches!(e, AetherEvent::Tool { .. })));
+}
+
+#[test]
+fn a_large_inventory_discloses_the_cut_and_keeps_permission_requests_first() {
+    let seq = Arc::new(Seq { replies: Mutex::new(VecDeque::from([r#"{"say":"Modelo: prioridad Luna"}"#.into()])), prompts: Mutex::new(vec![]) });
+    let r = rig_events(seq.clone(), seq, none(), |store, _| {
+        let now = crate::collector::now_ms();
+        for i in 0..16 {
+            store.push(ev(Agent::Codex, &format!("worker-{i}"), Kind::Prompt, now, Some("Atlas"), None));
+        }
+        store.push(ev(Agent::Claude, "waiting", Kind::PermissionRequest, now - 8_000, Some("Luna"), None));
+    });
+    assert_eq!(r.aether.say("¿Cómo van mis agentes?").unwrap().reply, "Modelo: prioridad Luna");
+    let prompt = &r.prompts()[0];
+    assert!(prompt.contains(r#""total":18"#) && prompt.contains(r#""omitted":2"#), "{prompt}");
+    assert!(prompt.find("Luna").unwrap() < prompt.find("Atlas").unwrap());
 }
 
 #[test]
