@@ -181,14 +181,14 @@ impl Extractor {
     }
     /// AGY records are step observations, never adjacent tool-call/result associations.
     fn agy(&self, raw: &Value) -> Vec<Record> {
-        if raw["step_index"].as_u64().is_none() { return vec![]; }
+        let Some(step_index) = raw["step_index"].as_u64() else { return vec![]; };
         let Some(status @ ("ERROR" | "DONE")) = raw["status"].as_str() else { return vec![]; };
         let mut record = self.empty();
         record.confidence = Confidence::Structured;
         if status == "ERROR" {
             let text = output_text(&raw["content"]);
             record.errors.push(if text.trim().is_empty() {
-                "step reported an error without diagnostic text".into()
+                format!("step {step_index} reported an error without diagnostic text")
             } else { text });
         }
         vec![record]
