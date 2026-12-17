@@ -493,6 +493,11 @@ impl Board {
         self.host_known = true;
         let recovered = !self.host_current;
         self.host_current = true;
+        // The host reports time since last output every 250 ms. Keep the fresh sample, but the
+        // radar does not display that clock: it must not regroup the entire event feed on its own.
+        for (old, new) in self.hosted.iter_mut().zip(&hosted) {
+            if old.id == new.id { old.idle_ms = new.idle_ms; }
+        }
         if self.hosted == hosted { return recovered && self.rebuild(now); }
         // A feed link changes the display id, not the terminal the user selected.
         let selected = self.selected_terminal().map(|s| s.id.clone());
@@ -1131,6 +1136,29 @@ impl Board {
 mod tests_hosted {
     use super::*;
     use crate::terminal::protocol::SessionInfo;
+
+    #[test]
+    fn host_idle_samples_update_the_terminal_without_rebuilding_the_radar() {
+        let now = 100_000;
+        let mut host = SessionInfo { id: "active".into(), program: "claude".into(), title: "task".into(),
+            cwd: "C:/work/task".into(), linked_session_id: None, started_ms: now,
+            alive: true, exit_code: None, idle_ms: None, agents: vec![] };
+        let mut board = Board::default();
+        assert!(board.sync_hosted(vec![host.clone()], now));
+        let later = now + AGE_BUCKET_MS;
+        host.idle_ms = Some(8_000);
+        assert!(!board.sync_hosted(vec![host.clone()], later));
+        assert_eq!(board.selected_terminal().unwrap().idle_ms, host.idle_ms);
+        assert_eq!(board.bucket, now / AGE_BUCKET_MS, "an output clock alone must not rebuild the event feed");
+        board.sync(None, later);
+        assert_eq!(board.bucket, later / AGE_BUCKET_MS, "the age tick still runs");
+
+        assert!(board.host_unavailable(later));
+        host.idle_ms = Some(1);
+        assert!(board.sync_hosted(vec![host], later), "recovery must replace the stale state");
+        assert_eq!(board.rows[0].state, "host-alive");
+        assert_eq!(board.selected_terminal().unwrap().idle_ms, Some(1));
+    }
 
     #[test]
     fn host_only_detail_keeps_windows_sheet_alias_and_truthful_lifecycle() {
@@ -2176,6 +2204,9 @@ const MIRROR_CHEAP: Duration = Duration::from_millis(2);
 /// How many nonblocking reads a dirty batch may use before it must draw when the idle work is due.
 const DIRTY_DRAIN_LIMIT: usize = 8;
 
+/// Coalesce cheap bursts, but don't let a busy input queue delay a visible edit until the 250 ms idle tick.
+const INPUT_BATCH_BUDGET: Duration = Duration::from_millis(8);
+
 /// Give a newly sent key one pane interval for its echo before doing a full radar refresh.
 /// Keep the original cadence, cap the deferral even under continuous typing, and never catch
 /// up a long pause with a burst of ticks.
@@ -2204,6 +2235,12 @@ impl MirrorPace {
 
     fn ready(&self) -> bool {
         self.pending.as_ref().is_some_and(|job| job.is_finished())
+    }
+
+    fn poll_after(&self) -> Option<Duration> {
+        // Check queued input first, but don't wait another pane interval after every keystroke
+        // when the rows are ready. While the worker is busy, the loop still sleeps between polls.
+        self.pending.as_ref().map(|job| if job.is_finished() { Duration::ZERO } else { PANE_TICK })
     }
 
     fn finish(&mut self, board: &mut Board, mirror: &mut impl FnMut(Option<&FeedKey>) -> Option<Mirror>) -> bool {
@@ -2397,7 +2434,9 @@ where
     let mut burst_breaks = 0usize;
     // Coalesce queued input into a frame, without letting a permanently ready queue block the idle work.
     let mut dirty = false;
+    let mut local_batch = false;
     let mut drain_reads = 0;
+    let mut draining_since = None;
     let mut refresh_radar = false;
     // When the loop last finished the work of an idle moment (the tick, the look at the attached pane's output). That
     // work has a deadline of its own: input frames do not restart the wait for it, so steady input cannot keep the HUD,
@@ -2444,13 +2483,15 @@ where
                 let until_update = if picking.is_some() { Some(until_update.map_or(PICKER_POLL, |wait| wait.min(PICKER_POLL))) } else { until_update };
                 // The radar has no pane tick of its own. While a snapshot is being grouped, check
                 // for it at the pane cadence without making the HUD or mirror run more often.
-                let until_update = if (attached.is_none() && pace.pending.is_some()) || board.changes.waiting() {
-                    Some(until_update.map_or(PANE_TICK, |wait| wait.min(PANE_TICK)))
+                let radar = if attached.is_none() { pace.poll_after() } else { None };
+                let until_update = if let Some(delay) = radar.or_else(|| board.changes.waiting().then_some(PANE_TICK)) {
+                    Some(until_update.map_or(delay, |wait| wait.min(delay)))
                 } else { until_update };
                 let frame_due = moving && board.motion.phase() != board.phase;
                 if dirty {
-                    if until_idle.is_zero() && drain_reads == DIRTY_DRAIN_LIMIT {
-                        // Show the pending input before the idle work. Unread events stay queued at the source.
+                    let elapsed = draining_since.get_or_insert_with(std::time::Instant::now).elapsed();
+                    if elapsed >= INPUT_BATCH_BUDGET || (until_idle.is_zero() && drain_reads == DIRTY_DRAIN_LIMIT) {
+                        // Show the pending input now. Unread events stay queued at the source.
                         None
                     } else {
                         drain_reads = (drain_reads + 1).min(DIRTY_DRAIN_LIMIT);
@@ -2608,6 +2649,7 @@ where
             Some(outcome) => Some(attached_outcome(outcome, &mut attached, &mut leaving, &mut state, panel.as_mut())),
             None => pane_action,
         };
+        let mut local_input = false;
         let action = match event {
             _ if pane_action.is_some() => pane_action.unwrap_or(Action::None),
             // A test script's Ctrl+C (`one_at_a_time`): the confirmed quit, with no frame for the first press.
@@ -2616,6 +2658,8 @@ where
             None if dirty => {
                 dirty = false;
                 drain_reads = 0;
+                draining_since = None;
+                let local_only = std::mem::take(&mut local_batch);
                 // Usually use the board and HUD already on screen. Explicit visibility commands may have changed
                 // the radar by now, so read it before acknowledging their input. Do not move the idle deadline.
                 if std::mem::take(&mut refresh_radar) {
@@ -2626,7 +2670,10 @@ where
                     panel.hold_selection(selection.as_ref().is_some_and(|s| s.dragging()));
                     panel.select_session(board.selected_session());
                     say_finished(panel, board.take_finished());
-                    panel.poll();
+                    // Paint edits and scrolling against the transcript already on screen. Draining
+                    // incoming text here would lay out the entire chat before showing the input.
+                    // Turn and idle polls keep their independent deadlines, even under steady input.
+                    if !local_only { panel.poll(); }
                     sync_launch_picker(&mut state, &mut picker, panel, board.manage.is_none());
                     panel.animate();
                     answer_requests(terminal, panel, &mut board, &mut state, &mut attached, &mut leaving, &mut selection, &host)?;
@@ -2967,7 +3014,13 @@ where
                         }
                     })
                 } else { false };
+                let editing = state.takes_paste_keys() && (matches!(keys::paste_key(key), Some(keys::PasteKey::Text(_)))
+                    || matches!(key.code, KeyCode::Backspace | KeyCode::Delete));
                 let action = if voice_key || special { Action::Redraw } else { match state.handle(key) {
+                    Action::Redraw if editing => {
+                        local_input = true;
+                        Action::Redraw
+                    }
                     Action::QuoteSelection => {
                         if let Some(s) = previous.as_mut().filter(|s| !s.is_empty()) {
                             if let Some(text) = panel.as_ref().and_then(|p| p.selected_answer(s)) {
@@ -3161,6 +3214,7 @@ where
                     Action::Window(win) => if board.window(win, detail_size_with(view.area, view.chat, view.input_rows, state.fit)) { Action::Window(win) } else { Action::None },
                     Action::ChatWheel(lines) => match panel.as_mut() {
                         Some(panel) => {
+                            local_input = true;
                             let before = panel.scroll_offset();
                             panel.scroll_by(lines);
                             // A held chat selection's free end goes under the pointer where the wheel turned; one that
@@ -3222,7 +3276,10 @@ where
                 }
                 if unselected && action == Action::None { Action::Redraw } else { action }
             }
-            Some(Event::Paste(text)) => paste_text(&mut state, &text),
+            Some(Event::Paste(text)) => {
+                local_input = state.takes_paste_keys();
+                paste_text(&mut state, &text)
+            }
             // The cells under a selection move with the layout, so a resize ends it.
             Some(Event::Resize(..)) => {
                 selection = None;
@@ -3414,6 +3471,7 @@ where
         preview_choice(&picker, &state);
         // Chat scroll keys (keys rule 6) move the AETHER view; the redraw below shows it.
         if let (Action::ChatScroll(scroll), Some(panel)) = (&action, panel.as_mut()) {
+            local_input = true;
             panel.scroll(*scroll);
         }
         if let (Action::ToggleToolDetail, Some(panel)) = (&action, panel.as_mut()) {
@@ -3503,8 +3561,10 @@ where
                 return Ok(());
             }
             Action::None => {}
-            // Drawn when the queue drains or the idle deadline caps the batch (the `None if dirty` arm above).
+            // Drawn when the queue drains or the batch reaches its budget (the `None if dirty` arm above).
             _ => {
+                // One non-local action (submit, command, focus change, etc.) keeps the normal poll.
+                local_batch = local_input && (!dirty || local_batch);
                 dirty = true;
                 refresh_radar |= visibility_action;
             }
