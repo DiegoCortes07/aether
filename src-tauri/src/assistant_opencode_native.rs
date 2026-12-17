@@ -58,6 +58,14 @@ fn load_fallback_diagnostic(rejected: bool) -> &'static str {
 
 fn provider(message: impl Into<String>) -> AssistantError { AssistantError::new("provider", message) }
 
+/// Keep the public error stable but distinguish a dead ACP pipe from
+/// policy, credentials, configuration and explicit provider refusals.
+pub(crate) const DISCONNECTED: &str = "opencode_acp_disconnected";
+
+fn disconnected() -> AssistantError {
+    AssistantError { detail: Some(DISCONNECTED.into()), ..provider("OpenCode terminó sin completar el turno") }
+}
+
 /// One word of what OpenCode named, as the trace may keep it.
 fn tag(raw: &str) -> String { raw.chars().filter(|c| c.is_ascii_alphanumeric() || "_-./:".contains(*c)).take(40).collect() }
 
@@ -323,6 +331,8 @@ impl<'a> Turn<'a> {
         let result = &response["result"];
         let text = merge_presentation_answer(&self.preserved, &self.text);
         let (code, why) = match result["stopReason"].as_str() {
+            Some("end_turn") if crate::aether::protocol::printed_native_call(&text) =>
+                (crate::aether::NATIVE_MARKUP, "OpenCode escribió una llamada de herramienta en vez de una respuesta"),
             Some("end_turn") if !text.is_empty() => return Ok(NativeAnswer { text, model: model.to_owned(), usage: parse_usage(&result["usage"]) }),
             Some("end_turn") => ("invalid_response", "OpenCode terminó sin dar una respuesta"),
             Some("cancelled") => ("cancelled", "Cancelado"),
@@ -366,7 +376,7 @@ impl<'a> Acp<'a> {
     fn send(&mut self, method: &str, params: Value) -> Result<u64, AssistantError> {
         self.next_id += 1;
         let line = json!({"jsonrpc": "2.0", "id": self.next_id, "method": method, "params": params}).to_string();
-        self.child.write_line(line.as_bytes()).map_err(|_| provider("OpenCode terminó sin completar el turno"))?;
+        self.child.write_line(line.as_bytes()).map_err(|_| disconnected())?;
         Ok(self.next_id)
     }
 
@@ -378,7 +388,7 @@ impl<'a> Acp<'a> {
         let line = match self.child.recv_line(left.min(POLL)) {
             Ok(line) => line,
             Err(RecvTimeoutError::Timeout) => return Ok(None),
-            Err(RecvTimeoutError::Disconnected) => return Err(provider("OpenCode terminó sin completar el turno")),
+            Err(RecvTimeoutError::Disconnected) => return Err(disconnected()),
         };
         let Ok(message) = serde_json::from_slice::<Value>(&line) else { return Ok(None) };
         match message["method"].as_str() {
@@ -527,6 +537,7 @@ impl OpenCodeNativeRunner {
             else if images::acp_takes_images(&hello) { images::acp_blocks(prompt, req.images) }
             else { vec![json!({"type": "text", "text": images::with_unseen_note(prompt, req.images.len())})] };
         let mut turn = Turn::new(&session, (req.max_turns as usize).saturating_mul(CALLS_PER_TURN as usize).max(1));
+        let mut prose = crate::aether::protocol::SayStreamExtractor::plain();
         let answer = acp.request("session/prompt", json!({"sessionId": session, "prompt": blocks}), &mut |params| {
             let progress = params["sessionId"] == session && match params["update"]["sessionUpdate"].as_str() {
                 Some("tool_call") | Some("tool_call_update") => true,
@@ -534,7 +545,9 @@ impl OpenCodeNativeRunner {
                     && params["update"]["content"]["text"].as_str().is_some_and(|text| !text.is_empty()),
                 _ => false,
             };
-            if let Some(text) = turn.update(params, req.idle.remaining())? { on_text(&text); }
+            if let Some(text) = turn.update(params, req.idle.remaining())? {
+                prose.push(&text, &mut |piece| on_text(piece));
+            }
             Ok(progress)
         })?;
         turn.finish(&answer, model)

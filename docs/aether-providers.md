@@ -32,6 +32,8 @@ Para las últimas cinco filas necesitas además un [modelo y un destino compatib
 
 En un turno ordinario, `auto` elige **DeepSeek** si está listo. En su defecto usa **AGY** si detecta su CLI. Solo cuando faltan ambos considera las CLI habilitadas y disponibles de **Claude Code** y luego **Codex**. Si no hay ninguna lista, puede acabar intentando AGY y mostrar el error de configuración. No descubre OpenCode, el servidor local ni las demás API por el hecho de que tengan credenciales.
 
+Si OpenCode se desconecta antes de mostrar texto o usar herramientas, AETHER puede reintentar una vez en una sesión nueva con el historial local. Si ya había consultado fuentes y solo hizo lecturas, puede pedir al mismo motor una respuesta final sin herramientas. Esto también sirve si el modelo escribió una llamada como texto en lugar de responder. Si no logra concluir, distingue el avance parcial de una respuesta terminada. **No repite las acciones**: revisa `/tools` antes de volver a pedirlas.
+
 La alternativa está habilitada por defecto. En un error recuperable puede haber **un segundo destino por llamada**; cancelar no lo activa. Si la alternativa responde, AETHER la prioriza durante el resto del turno.
 
 | Primera elección | Posible alternativa |

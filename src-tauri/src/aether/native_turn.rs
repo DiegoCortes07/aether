@@ -291,8 +291,8 @@ impl Guardrails {
 struct ToolLog {
     /// Short notes for the normal post-tool continuation.
     notes: Vec<String>,
-    /// Only for a read-only Codex turn. Keep the bounded evidence, not just the first 400 characters.
-    codex_reads: Option<Vec<String>>,
+    /// Bounded evidence for answer-only recovery. An action invalidates this path.
+    answer_reads: Option<Vec<String>>,
 }
 
 /// The tools of one turn, served over the bridge. Calls arrive on the bridge thread, one at a time.
@@ -607,8 +607,8 @@ impl TurnTools {
                     log.notes.push(format!("tool: {tool} -> {}\n", super::clean(&text, 400)));
                 }
                 if !read_only {
-                    log.codex_reads = None;
-                } else if let Some(reads) = log.codex_reads.as_mut().filter(|_| !refused) {
+                    log.answer_reads = None;
+                } else if let Some(reads) = log.answer_reads.as_mut().filter(|_| !refused) {
                     reads.push(context::tool_text(&format!("tool: {tool} -> {text}\n"), context::TOOL_RESULT_BYTES));
                 }
                 drop(log);
@@ -716,7 +716,8 @@ impl Aether {
             unrun: input.unrun.clone(),
             tool_log: Mutex::new(ToolLog {
                 notes: Vec::new(),
-                codex_reads: (input.engine == "openai" && input.delegation_only.is_none() && input.images.is_empty()).then(Vec::new),
+                answer_reads: ((input.engine == "openai" || (input.engine == "opencode" && !input.continuing))
+                    && input.delegation_only.is_none() && input.images.is_empty()).then(Vec::new),
             }),
         });
         let bridge_stop = Arc::new(AtomicBool::new(false));
@@ -856,7 +857,7 @@ impl Aether {
         let ran_out = timed_out.load(Ordering::SeqCst) || matches!(&result, Err(e) if e.code == "timeout");
         // A provider rejection invalidates this attempt's prose even when
         // a loop checkpoint or Esc also fired. Keep prior progress and reads.
-        if matches!(&result, Err(e) if e.code == "tool_use") {
+        if matches!(&result, Err(e) if matches!(e.code, "tool_use" | super::NATIVE_MARKUP)) {
             *input.draft.lock().unwrap_or_else(|e| e.into_inner()) = previous;
         }
         let close = |reason| {
@@ -872,19 +873,22 @@ impl Aether {
         // Check only after the bridge has drained and any pending question has won. The failed
         // session may already contain the input, so the next attempt must rebuild from local history.
         let claude_disconnect = input.engine == "claude" && matches!(&result, Err(e) if e.code == "network");
+        let opencode_disconnect = input.engine == "opencode"
+            && matches!(&result, Err(e) if e.detail.as_deref() == Some(crate::assistant_opencode_native::DISCONNECTED));
+        let reconnect = claude_disconnect || opencode_disconnect;
         let overflow = matches!(&result, Err(e) if e.code == "context_overflow" && e.detail.is_none());
         // A model nobody vouches for (`vision`) whose provider may have refused the images: the same turn once more, in words.
         let refused = !input.images.is_empty()
             && matches!(&result, Err(e) if crate::assistant::vision::may_be_about_images(input.engine, input.model.unwrap_or_default(), e));
-        let partial = (claude_disconnect || overflow || refused) && !host.pre_tool_text.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
-        if (claude_disconnect || overflow || refused) && allow_retry && !stopped_by_user && !ran_out
+        let partial = (reconnect || overflow || refused) && !host.pre_tool_text.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+        if (reconnect || overflow || refused) && allow_retry && !stopped_by_user && !ran_out
             && !cancel.load(Ordering::SeqCst) && host.calls.load(Ordering::SeqCst) == 0 && committed.is_empty()
             && !partial && !host.idle.expired()
         {
             let reduced = turn.filter(|t| overflow && t.results.is_empty()
                 && (!t.history.is_empty() || binding.is_some_and(|chat| chat.session.resume.is_some())))
                 .and_then(|t| context::recovery_history(t.history));
-            if claude_disconnect || refused || reduced.is_some() {
+            if reconnect || refused || reduced.is_some() {
                 if let Some(chat) = binding { chat.session.invalidate(); }
                 return NativeOutcome::Retry { sources, reduced, refused };
             }
@@ -893,14 +897,23 @@ impl Aether {
             && matches!(&result, Err(e) if e.code == "network" || e.detail.as_deref() == Some("interrupted_stream"));
         // The envelope counts the step that asked, timed out or failed; so does a native turn that called something and did not answer.
         if host.calls.load(Ordering::SeqCst) > 0 && !stopped_by_user && matches!(&result, Err(e) if ran_out || e.code != "cancelled") { self.record_unanswered(input, started.elapsed()); }
-        // Only a rejected Codex stream can use these reads. Take them after bridge shutdown,
-        // outside the provider call, and only once confirmations and cancellation have won.
-        if closing.is_none() && !stopped_by_user && !ran_out && !sources.is_empty() && matches!(&result, Err(e) if e.code == "tool_use") {
-            let reads = host.tool_log.lock().unwrap_or_else(|e| e.into_inner()).codex_reads.take();
+        // After bridge shutdown, confirmations and cancellation take priority.
+        // Never replay the native turn after a tool; only synthesize from its reads.
+        let synthesis = match &result {
+            Err(e) if input.engine == "openai" && e.code == "tool_use" => Some("openai"),
+            Err(e) if opencode_disconnect || (input.engine == "opencode" && e.code == super::NATIVE_MARKUP) => Some("opencode"),
+            _ => None,
+        };
+        if let Some(engine) = synthesis.filter(|_| closing.is_none() && !stopped_by_user && !ran_out && !sources.is_empty()) {
+            let reads = host.tool_log.lock().unwrap_or_else(|e| e.into_inner()).answer_reads.take();
             if let Some((turn, reads)) = turn.zip(reads) {
-                let answer = self.codex_read_answer(turn, reads, host.idle.remaining());
+                let answer = self.read_answer(engine, turn, reads, host.idle.remaining());
                 if self.stop.load(Ordering::SeqCst) {
                     return NativeOutcome::Done(Ok(close(Brake::Stop)));
+                }
+                if answer.is_none() && opencode_disconnect {
+                    if let Err(e) = &result { self.record_engine_failure(input.engine, input.model.unwrap_or(""), e); }
+                    return NativeOutcome::Done(Ok(close(Brake::Disconnect)));
                 }
                 let (said, omitted, shortened) = answer.unwrap_or_else(|| (
                     "No pude completar una respuesta verificable con estas fuentes.".to_owned(), false, false,
@@ -1015,12 +1028,21 @@ impl Aether {
             Err(_) if ran_out && (has_draft || !sources.is_empty()) => NativeOutcome::Done(Ok(close(Brake::Idle))),
             Err(e) if e.code == "max_turns" && (has_draft || !sources.is_empty()) => NativeOutcome::Done(Ok(close(Brake::Checkpoint))),
             Err(e) if e.code == "cancelled" && !ran_out => NativeOutcome::Done(Ok(close(Brake::Stop))),
+            Err(e) if opencode_disconnect && has_draft => {
+                self.record_engine_failure(input.engine, input.model.unwrap_or(""), &e);
+                NativeOutcome::Done(Ok(close(Brake::Disconnect)))
+            }
             // The provider failed before the model made any call: fail clearly and actionably instead of silently falling back
             // to the JSON envelope. (A timeout, the turn limit and a stop are answers, above.)
-            Err(e) if !ran_out && (claude_disconnect || api_disconnect) && host.calls.load(Ordering::SeqCst) == 0 => {
+            Err(e) if !ran_out && (reconnect || api_disconnect) && host.calls.load(Ordering::SeqCst) == 0 => {
                 if has_draft && host.listed.load(Ordering::SeqCst) { close(Brake::Disconnect); }
                 *input.sources.lock().unwrap_or_else(|e| e.into_inner()) = sources;
                 let cause = if api_disconnect { e.message }
+                    else if opencode_disconnect {
+                        if !allow_retry && !input.continuing && turn.is_some() {
+                            "OpenCode se desconectó. AETHER reintentó el turno sin éxito.".into()
+                        } else { format!("{}.", e.message) }
+                    }
                     else if partial { "La respuesta de Claude Code quedó incompleta al perder la conexión. No se repitió el texto ya recibido.".into() }
                     else if !allow_retry && !input.continuing && turn.is_some() { "Claude Code perdió la conexión. AETHER reintentó el turno sin éxito.".into() }
                     else { "Claude Code perdió la conexión.".into() };
@@ -1036,9 +1058,10 @@ impl Aether {
             Err(e) => {
                 self.record_engine_failure(input.engine, input.model.unwrap_or(""), &e);
                 // Never just an apology: say why in plain words and what is visible right now.
-                if !ran_out && (claude_disconnect || api_disconnect) {
+                if !ran_out && (reconnect || api_disconnect) {
                     if has_draft { return NativeOutcome::Done(Ok(close(Brake::Disconnect))); }
-                    let cause = if claude_disconnect { "Claude Code perdió la conexión." } else { &e.message };
+                    let cause = if claude_disconnect { "Claude Code perdió la conexión." }
+                        else if opencode_disconnect { "OpenCode terminó sin completar el turno." } else { &e.message };
                     let msg = format!("{cause} Ya se llamaron herramientas; revisa los resultados antes de repetir una acción.");
                     return NativeOutcome::Done(Ok(finish(&sources.finish(&msg, false, false))));
                 }
@@ -1049,14 +1072,14 @@ impl Aether {
         }
     }
 
-    /// A fresh, ephemeral Codex request: no bridge, native session, streamed draft or dispatch loop.
+    /// A fresh, ephemeral request: no bridge, native session, streamed draft or dispatch loop.
     /// Use the frozen provider directly so a failed synthesis cannot hop to a different engine.
-    fn codex_read_answer(&self, turn: &NativeTurn<'_>, reads: Vec<String>, remaining: Duration) -> Option<(String, bool, bool)> {
+    fn read_answer(&self, engine: &'static str, turn: &NativeTurn<'_>, reads: Vec<String>, remaining: Duration) -> Option<(String, bool, bool)> {
         if remaining.is_zero() || self.stop.load(Ordering::SeqCst) || (reads.is_empty() && turn.results.is_empty()) { return None; }
-        let provider = turn.engine.provider_for("openai")?;
-        let mut limits = turn.engine.limits_for("openai");
+        let provider = turn.engine.provider_for(engine)?;
+        let mut limits = turn.engine.limits_for(engine);
         limits.timeout = limits.timeout.min(remaining);
-        let budget = context::Budget::for_model(limits.input_bytes, "openai", &provider.model(), 0);
+        let budget = context::Budget::for_model(limits.input_bytes, engine, &provider.model(), 0);
         let mut results = turn.results.to_vec();
         results.extend(reads);
         let (mut omitted, mut shortened) = (turn.omitted, turn.shortened);
@@ -1068,8 +1091,8 @@ impl Aether {
         if self.stop.load(Ordering::SeqCst) || protocol::leaked_native_tools(&answer.response) { return None; }
         let reply = protocol::parse_reply(&answer.response);
         if !reply.calls.is_empty() || reply.say.trim().is_empty() || super::progress_note(&reply) { return None; }
-        self.note_engine(&crate::assistant::engine::EngineUse { engine: "openai", fell_back_from: None, reason: None });
-        self.thread.portable.answered("openai", &answer.model, answer.usage.as_ref(), super::portable::Route::Envelope);
+        self.note_engine(&crate::assistant::engine::EngineUse { engine, fell_back_from: None, reason: None });
+        self.thread.portable.answered(engine, &answer.model, answer.usage.as_ref(), super::portable::Route::Envelope);
         Some((reply.say, omitted, shortened))
     }
 }

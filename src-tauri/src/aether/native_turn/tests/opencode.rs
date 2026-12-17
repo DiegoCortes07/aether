@@ -35,6 +35,15 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', (l
     const text = params.prompt[0].text;
     fs.appendFileSync(path.join(dir, 'prompts'), JSON.stringify({ sid, text, remembered: (all[sid] ?? []).length }) + '\n');
     const current = text.slice(text.lastIndexOf('\nUser: '));
+    if (current.includes('REPEATED CUT')) return process.exit(0);
+    if (current.includes('SILENT CUT') && !fs.existsSync(path.join(dir, 'cut'))) {
+        fs.writeFileSync(path.join(dir, 'cut'), '');
+        return process.exit(0);
+    }
+    if (current.includes('PARTIAL CUT')) {
+        say(sid, 'partial', 'Una respuesta inconclusa');
+        return setTimeout(() => process.exit(0), 25);
+    }
     if (current.includes('FULL WINDOW') && all[sid].length) return fail(-32603, "Internal error: This model's maximum context length is 10 tokens. However, you requested 20 tokens", { errorName: 'provider.invalid-request', status: 400 });
     const finish = (answer) => { all[sid].push({ answer }); save(); say(sid, 'm' + all[sid].length, answer); reply({ stopReason: 'end_turn', usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 } }); };
     const tool = /USE (\w+)/.exec(current)?.[1];
@@ -49,6 +58,12 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', (l
         const seen = fs.readFileSync(result, 'utf8');
         fs.renameSync(result, path.join(dir, 'seen'));
         update(sid, { sessionUpdate: 'tool_call_update', toolCallId: 'c1', status: 'completed', title: tool });
+        if (current.includes('CUT AFTER')) return process.exit(0);
+        if (current.includes('PRINTED CALL')) {
+            say(sid, 'm1', '<tool_');
+            say(sid, 'm1', 'call>{"name":"dispatch_mission"}</tool_call>');
+            return reply({ stopReason: 'end_turn' });
+        }
         finish(seen.includes('FOUND_ME') ? 'The notes say FOUND_ME.' : 'Nothing found.');
     }, 20);
 });
@@ -158,6 +173,71 @@ fn opencode_keeps_its_session_across_turns_and_catches_up_after_another_provider
     let sessions: Vec<_> = prompts.iter().map(|p| p["sid"].as_str().unwrap()).collect();
     assert_eq!(sessions, ["ses_00000001", "ses_00000001", "ses_00000001", "ses_00000002"]);
     assert_eq!(c.envelope.asked(), 0, "no turn used the JSON envelope");
+}
+
+#[test]
+fn opencode_disconnect_before_output_reconnects_once_from_local_history() {
+    let c = chat(|_| Value::Null, true);
+    c.say("Keep this note");
+    assert_eq!(c.say("SILENT CUT"), "opencode answer 1");
+    let prompts = c.prompts();
+    assert_eq!(prompts.len(), 3);
+    assert_ne!(prompts[1]["sid"], prompts[2]["sid"]);
+    assert!(c.history(2).contains("Keep this note"));
+    assert_eq!(c.envelope.asked(), 0);
+}
+
+#[test]
+fn opencode_reports_a_second_disconnect_instead_of_suggesting_a_configuration_change() {
+    let c = chat(|_| Value::Null, true);
+    let error = c.r.aether.say("REPEATED CUT").unwrap_err();
+    assert_eq!(error.code, NATIVE_UNAVAILABLE);
+    assert!(error.message.contains("OpenCode") && error.message.contains("reintentó") && !error.message.contains("/provider"), "{error:?}");
+    assert_eq!((c.prompts().len(), c.envelope.asked()), (2, 0));
+}
+
+#[test]
+fn opencode_disconnect_after_a_refused_action_does_not_replay_it() {
+    let c = chat(|r| { add_root(r); new_project(r, "nuevo") }, true);
+    c.r.aether.set_plan_mode(true);
+    let reply = c.say("USE create_project CUT AFTER");
+    assert!(reply.contains("antes de repetir una acción"), "{reply}");
+    assert_eq!((c.prompts().len(), c.envelope.asked()), (1, 0));
+    assert!(pending_op(&c.r).is_none() && cards(&c.r) == 0 && !project(&c.r, "nuevo").exists());
+}
+
+#[test]
+fn opencode_disconnect_after_partial_output_does_not_restart_the_turn() {
+    let c = chat(|_| Value::Null, true);
+    let reply = c.say("PARTIAL CUT");
+    assert!(reply.contains("Avance parcial") && reply.contains("Una respuesta inconclusa"), "{reply}");
+    assert_eq!((c.prompts().len(), c.envelope.asked()), (1, 0));
+    assert_eq!(c.r.final_says(), [reply]);
+}
+
+#[test]
+fn opencode_read_recovery_uses_the_evidence_once_and_never_prints_markup() {
+    for signal in ["CUT AFTER", "PRINTED CALL"] {
+        let c = chat(|r| json!({"folder": r.folder(), "path": "notes.md"}), true);
+        *c.envelope.replies.lock().unwrap() = [r#"{"say":"Las notas dicen FOUND_ME."}"#.to_owned()].into();
+        let reply = c.say(&format!("USE read_file {signal}"));
+        assert!(reply.starts_with("Las notas dicen FOUND_ME.") && reply.contains("Fuentes consultadas"), "{reply}");
+        assert_eq!((c.prompts().len(), c.envelope.asked(), tool_starts(&c.r)), (1, 1, 1));
+        let prompt = &c.envelope.prompts()[0];
+        assert!(prompt.contains("FOUND_ME") && prompt.contains("no calls"));
+        assert!(!c.r.events().iter().any(|e| matches!(e, AetherEvent::SayDelta { text } if text.contains("<tool_") || text.contains("dispatch_mission"))));
+        assert_eq!(c.r.final_says(), [reply]);
+    }
+}
+
+#[test]
+fn opencode_read_recovery_cannot_execute_a_proposed_action() {
+    let c = chat(|r| json!({"folder": r.folder(), "path": "notes.md"}), true);
+    *c.envelope.replies.lock().unwrap() = [r#"{"say":"FAKE","calls":[{"tool":"dispatch_mission","args":{}}]}"#.to_owned()].into();
+    let reply = c.say("USE read_file CUT AFTER");
+    assert_eq!((c.prompts().len(), c.envelope.asked(), tool_starts(&c.r)), (1, 1, 1));
+    assert!(reply.contains("Fuentes consultadas") && !reply.contains("FAKE"), "{reply}");
+    assert_eq!(cards(&c.r), 0);
 }
 
 #[test]
