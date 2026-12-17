@@ -79,13 +79,19 @@ pub(super) fn names_for(plan: bool, extra: &str) -> Vec<String> {
     names(plan, &catalog_of(extra)).into_iter().map(str::to_owned).collect()
 }
 
+/// Most a tool without a declared schema may say: its text comes from a section of the turn, not from RULES.
+const INFERRED_DESCRIPTION_CHARS: usize = 3000;
+
+/// Every tool with its declared schema (`native_schemas`). What a line shows and no schema declares, a tool or an argument
+/// that only this turn has, is inferred from its example.
 fn build_tools(plan: bool, extra: &str) -> Vec<Value> {
     let base = catalog();
     let extra_entries = if extra.is_empty() { Vec::new() } else { catalog_of(extra) };
     let bullets = rules_bullets();
     names(plan, &extra_entries).into_iter().map(|name| {
+        let declared = super::native_schemas::declared(name);
         let mut description = String::new();
-        let mut properties = serde_json::Map::new();
+        let mut properties = declared.as_ref().map(|d| d.properties.clone()).unwrap_or_default();
         for (tool, args, rest) in base.iter().chain(extra_entries.iter()).filter(|(tool, _, _)| tool == name) {
             description.push_str(&format!("Ejemplo: {}{}\n", json!({"tool": tool, "args": args}).get("args").map(|a| a.to_string()).unwrap_or_default(), if rest.is_empty() { String::new() } else { format!(" {rest}") }));
             if let Value::Object(args) = args {
@@ -99,12 +105,21 @@ fn build_tools(plan: bool, extra: &str) -> Vec<Value> {
             description.push_str(text);
         }
         let read_only = READ_ONLY_TOOLS.contains(&name);
-        if description.is_empty() { description = format!("{name} (herramienta {} de AETHER)", if read_only { "de solo lectura" } else { "con efectos" }); }
-        let description: String = description.chars().take(3000).collect();
+        let mut schema = json!({"type": "object", "properties": properties, "additionalProperties": true});
+        match declared {
+            Some(declared) => {
+                if description.is_empty() { description = declared.purpose.to_owned(); }
+                if !declared.required.is_empty() { schema["required"] = json!(declared.required); }
+            }
+            None => {
+                if description.is_empty() { description = format!("{name} (herramienta {} de AETHER)", if read_only { "de solo lectura" } else { "con efectos" }); }
+                description = description.chars().take(INFERRED_DESCRIPTION_CHARS).collect();
+            }
+        }
         json!({
             "name": name,
             "description": description.trim(),
-            "inputSchema": {"type": "object", "properties": properties, "additionalProperties": true},
+            "inputSchema": schema,
             "annotations": {"readOnlyHint": read_only},
         })
     }).collect()
@@ -114,6 +129,11 @@ fn build_tools(plan: bool, extra: &str) -> Vec<Value> {
 /// (`tools_for`), so the model reads the section's prose and not a second, envelope-shaped copy of each call.
 pub(crate) fn strip_catalog_lines(section: &str) -> String {
     section.split_inclusive('\n').filter(|line| !line.trim_start().starts_with("{\"tool\":\"")).collect()
+}
+
+/// The lines `strip_catalog_lines` drops, for a section whose prose is counted elsewhere.
+pub(crate) fn only_catalog_lines(section: &str) -> String {
+    section.split_inclusive('\n').filter(|line| line.trim_start().starts_with("{\"tool\":\"")).collect()
 }
 
 /// RULES for a model that calls the tools natively (side B of the benchmark): the same text without the JSON envelope
@@ -267,6 +287,108 @@ mod catalog_tests {
 
         let rules = turn_rules();
         assert!(rules.contains("target:\"all\"") && rules.contains("include_waiting:true"), "{rules}");
+    }
+}
+
+#[cfg(test)]
+mod schema_tests {
+    use super::*;
+    use crate::aether::native_schemas::declared;
+
+    /// Every schema inside `schema`, with the path to it.
+    fn walk<'a>(schema: &'a Value, path: String, found: &mut Vec<(String, &'a Value)>) {
+        if let Some(fields) = schema["properties"].as_object() {
+            for (name, field) in fields { walk(field, format!("{path}.{name}"), found); }
+        }
+        if schema.get("items").is_some() { walk(&schema["items"], format!("{path}[]"), found); }
+        found.push((path, schema));
+    }
+
+    fn tool<'a>(tools: &'a [Value], name: &str) -> &'a Value { tools.iter().find(|t| t["name"] == name).unwrap_or_else(|| panic!("{name}")) }
+
+    #[test]
+    fn every_catalog_tool_declares_each_argument_its_rules_show_with_a_description_and_whole_nested_types() {
+        for (name, args, _) in catalog() {
+            let schema = declared(name).unwrap_or_else(|| panic!("{name} is in RULES without a declared schema"));
+            for key in args.as_object().into_iter().flatten().map(|(key, _)| key) {
+                assert!(schema.properties.contains_key(key), "{name}: RULES shows «{key}», the schema does not");
+            }
+        }
+        for tool in tools_for(false, "").iter().filter(|t| declared(t["name"].as_str().unwrap()).is_some()) {
+            let mut found = Vec::new();
+            walk(&tool["inputSchema"], tool["name"].as_str().unwrap().to_owned(), &mut found);
+            for (path, schema) in found {
+                for required in schema["required"].as_array().into_iter().flatten() {
+                    assert!(schema["properties"].get(required.as_str().unwrap()).is_some(), "{path} requires «{required}», which it does not declare");
+                }
+                if schema["type"] == "array" { assert!(schema["items"]["type"].is_string(), "{path} does not say what it holds"); }
+                if let Some(values) = schema.get("enum") {
+                    assert!(schema["type"] == "string" && values.as_array().is_some_and(|v| !v.is_empty() && v.iter().all(Value::is_string)), "{path}");
+                }
+                if path.contains('.') { assert!(schema["description"].as_str().is_some_and(|d| d.len() > 3), "{path} has no description"); }
+            }
+        }
+    }
+
+    #[test]
+    fn the_declared_schemas_say_what_an_example_could_not() {
+        let tools = tools_for(false, "");
+        let of = |name: &str| &tool(&tools, name)["inputSchema"];
+        assert_eq!(of("git")["required"], json!(["folder", "args"]));
+        assert_eq!(of("git")["properties"]["args"]["items"]["type"], "string");
+        assert_eq!(of("session_read")["required"], json!(["sessionId"]));
+        assert_eq!(of("session_read")["properties"]["view"]["enum"], json!(["index", "text"]));
+        assert_eq!(of("session_read")["properties"]["kinds"]["items"]["enum"], json!(crate::session_timeline::KINDS));
+        assert_eq!(of("read_file")["properties"]["startLine"]["type"], "integer", "an argument only the prose of RULES names");
+        assert_eq!(of("worktrees_integrate_apply")["properties"]["verify"]["enum"], json!(["full", "quick", "none"]));
+        assert_eq!(of("create_project")["properties"]["git"]["type"], "boolean");
+        assert_eq!(of("dispatch_mission")["properties"]["handoff"]["required"], json!(["objective"]));
+        assert_eq!(of("dispatch_mission")["properties"]["handoff"]["properties"]["related_agents"]["items"]["required"], json!(["agent", "relation"]));
+        assert!(of("audit").get("required").is_none() && of("audit")["properties"] == json!({}));
+        // A call that names only some arguments stays valid: the handlers decide, and most arguments are optional.
+        assert!(tools.iter().all(|t| t["inputSchema"]["additionalProperties"] == true));
+    }
+
+    #[test]
+    fn a_declared_tool_keeps_its_whole_text_and_only_an_inferred_one_is_cut() {
+        let tools = tools_for(false, "");
+        let text = |name: &str| tool(&tools, name)["description"].as_str().unwrap().to_owned();
+        for (name, bullets) in rules_bullets() {
+            if let Some(tool) = tools.iter().find(|t| t["name"] == name.as_str()) {
+                assert!(tool["description"].as_str().unwrap().contains(bullets.trim()), "{name} lost part of its rules");
+            }
+        }
+        assert!(text("agent_tree").starts_with("Ejemplo: "), "{}", text("agent_tree"));
+        let long = format!("{{\"tool\":\"zz_extra\",\"args\":{{}}}}   ({})\n", "x".repeat(5_000));
+        assert_eq!(tool(&tools_for(false, &long), "zz_extra")["description"].as_str().unwrap().chars().count(), INFERRED_DESCRIPTION_CHARS);
+    }
+
+    #[test]
+    fn the_turns_own_lines_are_still_inferred_and_never_weaken_a_declared_schema() {
+        let extra = "{\"tool\":\"ci_failure_log\",\"args\":{\"folder\":\"…\",\"run_id\":\"digits\"}}   (the log)\n{\"tool\":\"git_status\",\"args\":{\"folder\":7,\"only_now\":true}}   (this turn)\n";
+        let tools = tools_for(false, extra);
+        let log = tool(&tools, "ci_failure_log");
+        assert_eq!(log["inputSchema"], json!({"type": "object", "properties": {"folder": {"type": "string"}, "run_id": {"type": "string"}}, "additionalProperties": true}));
+        let status = &tool(&tools, "git_status")["inputSchema"];
+        assert_eq!((&status["properties"]["folder"]["type"], &status["properties"]["only_now"]["type"]), (&json!("string"), &json!("boolean")));
+        assert_eq!(status["required"], json!(["folder"]));
+    }
+
+    #[test]
+    fn aethers_own_edits_and_checks_are_listed_only_with_their_line_and_never_in_plan_mode() {
+        let line = "{\"tool\":\"edit_file\",\"args\":{\"folder\":\"x\"}}\n{\"tool\":\"run_command\",\"args\":{\"folder\":\"x\"}}\nprose\n";
+        assert_eq!(format!("{}{}", only_catalog_lines(line), strip_catalog_lines(line)), line);
+        let has = |tools: &[Value], name: &str| tools.iter().any(|t| t["name"] == name);
+        for name in ["edit_file", "run_command"] {
+            assert!(!has(&tools_for(false, ""), name) && !has(&tools_for(true, line), name), "{name}");
+        }
+        let tools = tools_for(false, line);
+        let edit = &tool(&tools, "edit_file")["inputSchema"];
+        assert_eq!(edit["required"], json!(["folder", "path", "edits"]));
+        assert_eq!(edit["properties"]["edits"]["items"]["required"], json!(["old", "new"]));
+        let run = tool(&tools, "run_command");
+        assert!(run["inputSchema"]["properties"]["command"]["description"].as_str().unwrap().contains("verify.quick"));
+        assert_eq!(run["annotations"]["readOnlyHint"], false);
     }
 }
 

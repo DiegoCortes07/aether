@@ -254,7 +254,7 @@ fn the_plain_session_list_example_comes_first_and_the_native_schema_still_lists_
     let listing = tools.iter().find(|t| t["name"] == "session_list").unwrap();
     let properties = listing["inputSchema"]["properties"].as_object().unwrap();
     for key in ["skip", "limit", "query", "folder", "sinceHoursAgo", "source", "cursor"] { assert!(properties.contains_key(key), "the schema of session_list lacks {key}: {listing}"); }
-    assert_eq!(properties["sinceHoursAgo"]["type"], "number");
+    assert_eq!(properties["sinceHoursAgo"]["type"], "integer");
     assert_eq!(properties["query"]["type"], "string");
 }
 

@@ -1239,7 +1239,9 @@ impl Aether {
         // The tool lines of these sections become the tool list; the prose stays in the message.
         let sections = [super::live_test_tools::prompt_for(t.user).to_owned(), self.pipeline_prompt(t.user).to_owned(), super::github_ci::prompt_for(t.user).to_owned(), self.mcp_prompt(),
             self.image_prompt(t.engine, native.id, &native.model).to_owned()];
-        let catalogs = sections.concat();
+        // AETHER's own edits and checks join the list the same way, only in a turn that has them on.
+        let catalogs = sections.concat() + &native_tools::only_catalog_lines(&autonomy);
+        let autonomy = native_tools::strip_catalog_lines(&autonomy);
         let prose: String = sections.iter().map(|s| native_tools::strip_catalog_lines(s)).collect();
         let limit = t.engine.input_limit(None);
         let budget = context::Budget::for_model(limit, native.id, &native.model, catalogs.len())

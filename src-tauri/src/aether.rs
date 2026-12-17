@@ -55,6 +55,8 @@ pub(crate) mod computer;
 pub mod mcp_bridge;
 /// The tool registry served natively over MCP: tool list and rules (odd/tasks/aether-mcp-native.md T0).
 pub mod native_tools;
+/// The declared JSON Schema of each tool of that list.
+mod native_schemas;
 /// A turn answered with native tool calls over the MCP bridge (odd/tasks/aether-mcp-native.md T2/T4/T5); `think_with_seed` branches into it in T6.
 pub(crate) mod native_turn;
 pub(crate) mod turn_progress;
