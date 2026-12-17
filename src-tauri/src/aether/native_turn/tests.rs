@@ -506,6 +506,7 @@ fn rig_with(attached: bool, provider: Arc<dyn Provider>) -> Rig {
 fn input<'a>(user: &'a str, extra: &'a str) -> NativeInput<'a> {
     NativeInput {
         draft: Default::default(),
+        unrun: Default::default(),
         user, profile: None, delegation_only: None, engine: "claude", model: Some("claude-test"), effort: Some("low"),
         system: "SYSTEM", prompt: "PROMPT", history: &[], images: &[], extra_catalogs: extra, save_transcript: true, meter: None,
         research: None, sources: Default::default(), remaining_steps: Vec::new(), gate: backlog::OwnedToolGate::Normal,
@@ -1222,6 +1223,28 @@ fn plan_mode_is_the_second_guard_a_listed_acting_tool_called_after_the_toggle_is
     assert_eq!((cards(&r), tool_starts(&r)), (0, 0));
     assert_eq!(acted(&r), before, "no waiting row");
     assert!(!project(&r, "nuevo").exists());
+}
+
+#[test]
+fn native_mission_refusal_survives_the_final_answer_and_a_provider_failure() {
+    for failed in [false, true] {
+        let r = rig(true);
+        let fake = Fake::new(move |mcp, _, _| {
+            for _ in 0..3 {
+                let (text, rejected) = mcp.call("dispatch_mission", json!({"repo":"relative", "task":"Investiga el fallo"}));
+                assert!(rejected && text.contains("ruta completa"), "{text}");
+            }
+            if failed { Err(AssistantError::new("provider", "OpenCode terminó sin completar el turno")) }
+            else { answer("No pude.") }
+        });
+        let request = NativeInput { engine: "opencode", ..input("lanza un agente", "") };
+        let text = r.aether.native_turn(&request, &fake).unwrap();
+        assert_eq!(text.matches("No se ejecutó: dispatch_mission").count(), 1, "{text}");
+        assert!(text.contains("Indica el repositorio por su ruta completa"), "{text}");
+        assert_eq!(r.final_says(), [text]);
+        assert_eq!(cards(&r), 0);
+        assert!(pending_op(&r).is_none());
+    }
 }
 
 #[test]

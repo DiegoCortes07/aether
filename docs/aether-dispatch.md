@@ -41,6 +41,8 @@ El selector muestra lo que el host puede iniciar; cambiar de motor/modelo o de e
 
 ### Cambiar, cancelar y reintentar
 
+Si el modelo no consigue proponer un lanzamiento, el chat muestra el motivo del último rechazo pendiente. Si corrige la propuesta, verás la tarjeta de confirmación en lugar del error anterior. Con `/edits on`, `/tools` muestra cada intento registrado de `dispatch_mission` y la categoría del rechazo, sin copiar la tarea ni las rutas del error.
+
 Antes de confirmar, ajusta la selección en el selector o rechaza la tarjeta y formula una propuesta corregida. Una vez iniciada, usa `/interrupt <agente>` o `/stop <agente>` para pedir detenerla; el efecto depende de que el host entregue el evento de parada. `/restart <agente>` vuelve a iniciar en la carpeta de la sesión y `/deliver <misión>` reintenta escribir solo la tarea previamente aprobada que no llegó a entregarse. `/resolve <misión>` delega resolución de conflictos, no integra. Revisa alertas y el estado actual antes de repetir una operación.
 
 | Control | Uso |

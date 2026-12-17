@@ -181,6 +181,8 @@ pub(crate) trait NativeRunner: Send + Sync {
 /// What a native turn needs from the turn that starts it.
 pub(super) struct NativeInput<'a> {
     pub draft: Arc<Mutex<Draft>>,
+    /// The same user turn may continue in a second native invocation.
+    unrun: Arc<Mutex<Vec<(String, String)>>>,
     pub user: &'a str,
     pub profile: Option<&'a str>,
     pub delegation_only: Option<&'a Path>,
@@ -337,8 +339,8 @@ struct TurnTools {
     order_nudged: AtomicBool,
     /// Continuation gate (`Normal`, `ReadOnlyOnly`, `Pair`).
     gate: backlog::OwnedToolGate,
-    /// Non-security action refusals observed during this turn, kept for `Backlog::after_ask`.
-    unrun: Mutex<Vec<(String, String)>>,
+    /// Non-security action refusals, for the backlog and the final launch status.
+    unrun: Arc<Mutex<Vec<(String, String)>>>,
     tool_log: Mutex<ToolLog>,
 }
 
@@ -711,7 +713,7 @@ impl Aether {
             committed_answers: Mutex::new(Vec::new()),
             order_nudged: AtomicBool::new(false),
             gate: input.gate.clone(),
-            unrun: Mutex::new(Vec::new()),
+            unrun: input.unrun.clone(),
             tool_log: Mutex::new(ToolLog {
                 notes: Vec::new(),
                 codex_reads: (input.engine == "openai" && input.delegation_only.is_none() && input.images.is_empty()).then(Vec::new),
@@ -803,12 +805,17 @@ impl Aether {
             backlog::OwnedToolGate::PairRecover(agent) => Some(agent),
             _ => None,
         };
+        // The bridge has drained. As in the envelope loop, only the last redacted
+        // refusal of a launch that never got through belongs in the transcript.
+        let launches: Vec<_> = host.unrun.lock().unwrap_or_else(|e| e.into_inner()).iter()
+            .filter(|(tool, _)| super::LAUNCH_TOOLS.contains(&tool.as_str())).cloned().collect();
         let finish = |text: &str| if input.delegation_only.is_some() { String::new() } else {
             self.publish_tasks(Vec::new());
+            let text = super::unrun_note(text.to_owned(), &launches);
             if let Some(agent) = missing_agent.filter(|_| !self.stop.load(Ordering::SeqCst)) {
                 self.finish_turn(&format!("{text}\n\n{}", agent.note()), input.save_transcript)
             } else {
-                self.finish_turn(text, input.save_transcript)
+                self.finish_turn(&text, input.save_transcript)
             }
         };
         let stopped_by_user = self.stop.load(Ordering::SeqCst);
@@ -854,7 +861,8 @@ impl Aether {
         }
         let close = |reason| {
             if input.delegation_only.is_some() { return String::new(); }
-            let pending = host.guards.lock().unwrap_or_else(|e| e.into_inner()).plan.labels();
+            let mut pending = host.guards.lock().unwrap_or_else(|e| e.into_inner()).plan.labels();
+            pending.extend(launches.iter().map(|(tool, why)| format!("No se ejecutó: {tool} — {why}")));
             let draft = input.draft.lock().unwrap_or_else(|e| e.into_inner());
             let text = self.interrupt_turn(reason, &draft, &pending, &sources, false, false, input.save_transcript);
             if committed.is_empty() { text } else { format!("{}\n\n{text}", committed.join("\n\n")) }
@@ -969,6 +977,7 @@ impl Aether {
                 });
                 let clean_completion = !answer.text.trim().is_empty() && host.listed.load(Ordering::SeqCst);
                 let mut said = if answer.text.trim().is_empty() { "No tengo nada que decir sobre eso.".to_owned() } else { answer.text };
+                said = super::unrun_note(said, &launches);
                 if let Some(agent) = missing_agent {
                     said = format!("{said}\n\n{}", agent.note());
                 }
@@ -1259,6 +1268,7 @@ impl Aether {
         let mut sources = std::mem::take(t.sources);
         let mut prior_committed: Vec<String> = Vec::new();
         let draft = Arc::new(Mutex::new(Draft::default()));
+        let unrun = Arc::new(Mutex::new(Vec::new()));
         let mut allow_nudge = !t.continuing;
         let mut retried = false;
         let mut reduced_history = None;
@@ -1326,6 +1336,7 @@ impl Aether {
             let images = if sees { &attached[..image_count] } else { &[][..] };
             let input = NativeInput {
                 draft: draft.clone(),
+                unrun: unrun.clone(),
                 user: t.user, profile: t.profile, delegation_only: None, engine: native.id, model: Some(&native.model), effort: native.effort.as_deref(),
                 system: &system, prompt: message, history: &prior, images, extra_catalogs: &catalogs,
                 save_transcript, meter: native.meter.clone(), research: if attempt == 0 { research } else { None },

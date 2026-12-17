@@ -11,6 +11,8 @@ pub(crate) enum ToolMetadata<'a> {
     /// The caller records only reads in the active project's scope for this turn.
     Read { project: &'a Path, path: &'a Path },
     Check(&'a str),
+    /// A fixed category chosen by the dispatcher, never provider or argument text.
+    MissionRefusal(&'static str),
     /// A tool name from the Rust catalog, never a model argument.
     Other(&'static str),
 }
@@ -54,6 +56,7 @@ impl Memory {
         let (kind, tool, detail) = match metadata {
             ToolMetadata::Read { project, path } => ("read", "read_file", metadata_path(project, path)?),
             ToolMetadata::Check(command) => ("check", "run_command", check_label(command)?),
+            ToolMetadata::MissionRefusal(reason) => ("tool", "dispatch_mission", reason.to_owned()),
             ToolMetadata::Other(tool) if !tool.is_empty() && tool.len() <= 48
                 && tool.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') => ("tool", tool, String::new()),
             ToolMetadata::Other(_) => return Err("nombre de herramienta inválido".into()),

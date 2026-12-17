@@ -4477,7 +4477,7 @@ impl Aether {
     fn refuse_before_dispatch(&self, tool: &str, why: &str) -> ToolOutcome {
         if self.turn_edits_frozen() {
             if let Some(name) = Self::catalog_tool(tool) {
-                self.record_autonomy_tool(false, crate::persistence::autonomy_tools::ToolMetadata::Other(name));
+                self.record_autonomy_tool(false, autonomy_tools::catalog_metadata(name, Some(why)));
             }
         }
         self.refuse(&clean(tool, 40), why)
@@ -4616,7 +4616,11 @@ impl Aether {
             let name = (!awaits_autonomy_approval).then(|| Self::catalog_tool(&call.tool)).flatten();
             if let Some(name) = name {
                 let ok = observed_ok.unwrap_or_else(|| outcome.dispatch_succeeded());
-                self.record_autonomy_tool(ok, crate::persistence::autonomy_tools::ToolMetadata::Other(name));
+                let refusal = match &outcome {
+                    ToolOutcome::Result(text) => text.strip_prefix("refused: "),
+                    ToolOutcome::Ask(_) => None,
+                };
+                self.record_autonomy_tool(ok, autonomy_tools::catalog_metadata(name, refusal));
             }
         }
         if let (Some(sources), ToolOutcome::Result(text)) = (sources, &outcome) { sources.record(call, text); }
