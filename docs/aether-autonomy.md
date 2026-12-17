@@ -36,13 +36,48 @@ Una edición directa mediante `edit_file` se limita a **un archivo existente ya 
 
 - Un archivo con cambios tuyos sin confirmar ni un proyecto con un agente en ejecución.
 - Dependencias, archivos de bloqueo, CI, infraestructura, scripts de compilación, instrucciones para agentes, secretos o rutas bajo `.git`.
+- Archivos bajo `.aether/`: ahí declaras lo que el asistente ejecuta como verificación, así que solo los cambias tú o una misión.
 - Dividir un encargo mayor en varios turnos para sortear el límite.
 
 Consulta `/tools` para ver qué se ofrece en ese turno. Si la tarea queda fuera de estos límites, solicita una [misión aislada](aether-dispatch.md) en lugar de repetir la edición. El [editor manual](aether-changes.md) es otra vía: ahí eres tú quien modifica y guarda el archivo.
 
+### De qué proyecto habla el estado
+
+El estado de autonomía que lee el modelo, y el que muestra `/status` con las ediciones activas, se refiere a **un** proyecto:
+
+- Con una sesión seleccionada en el radar, el de esa sesión. Si no se conoce su carpeta, el estado es de solo lectura; nunca se toma el permiso de otro proyecto.
+- Sin sesión seleccionada, el destino de código al que quedó ligada tu pregunta en esta conversación. `/reset` y `/resume` lo olvidan.
+
+Cuando el estado es de solo lectura dice el motivo y cómo salir de él:
+
+| Motivo | Causa | Salida |
+|---|---|---|
+| `switch_off` | Las ediciones están apagadas. | `/edits on` |
+| `plan_mode` | El modo plan está activo. | `/plan off` |
+| `no_conversation` | No hay conversación abierta donde registrar el cambio. | Abre una conversación. |
+| `project_not_allowed` | No hay proyecto ligado, hay varios posibles, la sesión seleccionada no tiene carpeta conocida o la carpeta está fuera de las raíces de trabajo. El texto dice cuál de las cuatro es. | Selecciona una sesión del proyecto, nombra su carpeta o añádela con `/roots add <ruta>`. |
+| `not_git` | La carpeta no es un repositorio Git. | `git init` en esa carpeta. |
+
+Es un aviso, no un permiso: cada `edit_file` y cada `run_command` vuelven a pasar por todos los controles.
+
 ### Comprobar la edición
 
-Tras una edición, AETHER puede proponer una comprobación mediante `run_command`. Es otra operación: autorizar un reemplazo de texto no da permiso para ejecutar cualquier programa. Comprueba la carpeta, la orden concreta y el coste de ejecutarla. Si no hay una comprobación autorizada que haya pasado, el cambio sigue **sin verificar**.
+Tras cada edición, AETHER propone comprobarla con `run_command`. Es otra operación, con su propia confirmación: autorizar un reemplazo de texto no da permiso para ejecutar cualquier programa. Comprueba la carpeta, la orden concreta y el coste de ejecutarla. Si no hay una comprobación que haya pasado, el cambio sigue **sin verificar**.
+
+`run_command` admite dos clases de orden:
+
+| Orden | Qué ejecuta | Límite de tiempo |
+|---|---|---|
+| `verify.quick`, `verify.full` | Los pasos que el proyecto declara en [`.aether/project.json`](aether-worktrees.md), en orden y hasta el primer fallo. | `timeoutSecs` del archivo, por paso (30 minutos si no lo indica). |
+| Un ejecutor de pruebas de la lista | Esa orden. | 10 minutos. |
+
+Para la verificación declarada por el proyecto:
+
+- **El modelo solo elige el nivel.** Los programas, argumentos, carpetas y variables salen del archivo. También vale la orden escrita tal cual la declara el proyecto, si el nivel tiene un solo paso.
+- **La tarjeta enseña todos los pasos**, las variables y el límite antes de que respondas. Si algún paso publica, borra o usa permisos de administrador, pide la frase exacta en lugar de un sí; si descarga y ejecuta código, no se ofrece.
+- **Solo corre lo que confirmaste.** Si el archivo cambia mientras la pregunta espera, no se ejecuta nada.
+- Los pasos detectados por el tipo de proyecto no cuentan: sin declaración, quedan los ejecutores de la lista.
+- Los pasos reciben un entorno reducido, sin tus claves, más las variables de compilación (`CARGO_TARGET_DIR`, `CARGO_BUILD_JOBS`, `RUSTC_WRAPPER`, `SCCACHE_DIR` y las de la cola de compilación) y las que declare el archivo.
 
 La [lista de órdenes admitidas](../src-tauri/src/verify/allowlist.rs) limita programas y argumentos. No entrega una expresión arbitraria a un intérprete. La lista del asistente también contempla `cargo check` y `cargo clippy` sin `--fix`. Incluso estos comandos pueden compilar dependencias, ejecutar código del proyecto o generar archivos. No son equivalentes a una inspección de solo lectura. Una línea `!` tecleada por ti y las [verificaciones de un worktree](aether-worktrees.md) siguen rutas distintas.
 
@@ -52,4 +87,4 @@ El modo plan limita las [herramientas del modelo](aether-native-tools.md), no lo
 
 Una confirmación solo cubre la operación mostrada. Para acciones como [guardar en Engram](verifiable-memory.md) o [investigar en la web](aether-web-research.md), ni una respuesta por voz ni un ajuste de autonomía sustituyen el consentimiento por teclado. Si el estado tras una interrupción es incierto, inspecciona el resultado antes de volver a intentarlo.
 
-Código: [perfiles e interruptores](../src-tauri/src/persistence/autonomy.rs), [comandos del panel](../src-tauri/src/tui/chat/panel/autonomy.rs), [efecto de `/edits`](../src-tauri/src/aether.rs#L2227) y [contrato de edición](../src-tauri/src/aether.rs#L5696).
+Código: [perfiles e interruptores](../src-tauri/src/persistence/autonomy.rs), [comandos del panel](../src-tauri/src/tui/chat/panel/autonomy.rs), [efecto de `/edits`](../src-tauri/src/aether.rs#L2273) y [contrato de edición](../src-tauri/src/aether.rs#L5831).

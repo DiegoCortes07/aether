@@ -511,7 +511,7 @@ fn finished(outcome: Outcome, started: Instant, buf: &Mutex<Buf>) -> Run {
     Run { outcome, duration_ms: started.elapsed().as_millis() as u64, output, total_bytes: buf.total, truncated, summary: buf.summary.join("\n"), summary_truncated: buf.summary_truncated }
 }
 
-fn not_run(why: impl Into<String>) -> Run {
+pub(crate) fn not_run(why: impl Into<String>) -> Run {
     Run { outcome: Outcome::NotRun(why.into()), duration_ms: 0, output: String::new(), total_bytes: 0, truncated: false, summary: String::new(), summary_truncated: false }
 }
 
@@ -519,6 +519,12 @@ fn not_run(why: impl Into<String>) -> Run {
 /// executes a single instruction: on Windows it is created suspended, put in the container and only then resumed; on
 /// Unix it is born leading its own process group (`process_group(0)`), which is the container.
 pub fn run(spec: &Spec, new_containment: &NewContainment, stop: &AtomicBool) -> Run {
+    run_in(spec, build_env(spec), effective_timeout(spec.timeout), new_containment, stop)
+}
+
+/// `run` with the environment and the time limit the caller settled: a project's declared verification names its own
+/// variables and may take longer than `MAX_TIMEOUT` (`aether::edit::declared`).
+pub(crate) fn run_in(spec: &Spec, env: Vec<(String, String)>, timeout: Duration, new_containment: &NewContainment, stop: &AtomicBool) -> Run {
     if stop.load(Ordering::SeqCst) {
         return not_run("la ejecución fue detenida antes de empezar");
     }
@@ -546,7 +552,7 @@ pub fn run(spec: &Spec, new_containment: &NewContainment, stop: &AtomicBool) -> 
         .args(&spec.args)
         .current_dir(&spec.cwd)
         .env_clear()
-        .envs(build_env(spec))
+        .envs(env)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -586,7 +592,7 @@ pub fn run(spec: &Spec, new_containment: &NewContainment, stop: &AtomicBool) -> 
     let mut readers = Vec::new();
     if let Some(pipe) = child.stdout.take() { readers.push(reader(pipe, buf.clone())); }
     if let Some(pipe) = child.stderr.take() { readers.push(reader(pipe, buf.clone())); }
-    let deadline = started + effective_timeout(spec.timeout);
+    let deadline = started.checked_add(timeout).unwrap_or_else(|| started + MAX_TIMEOUT);
     let outcome = loop {
         if stop.load(Ordering::SeqCst) {
             contain.terminate();

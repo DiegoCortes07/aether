@@ -55,6 +55,8 @@ pub(crate) mod computer;
 pub mod mcp_bridge;
 /// The tool registry served natively over MCP: tool list and rules (odd/tasks/aether-mcp-native.md T0).
 pub mod native_tools;
+/// The declared JSON Schema of each tool of that list.
+mod native_schemas;
 /// A turn answered with native tool calls over the MCP bridge (odd/tasks/aether-mcp-native.md T2/T4/T5); `think_with_seed` branches into it in T6.
 pub(crate) mod native_turn;
 pub(crate) mod turn_progress;
@@ -297,8 +299,21 @@ struct EditOp {
 #[derive(Clone)]
 struct RunOp {
     project: PathBuf,
+    /// The allowed command, or the name of the declared verification.
     command: String,
+    /// The steps of the project's own verification, as the user reads and confirms them; `None` for an allowed command.
+    declared: Option<edit::declared::Declared>,
     conversation: String,
+}
+
+impl RunOp {
+    /// What runs, for the sentence of the card and the audit rows.
+    fn shown(&self) -> String {
+        match &self.declared {
+            Some(declared) => format!("{}: {}", self.command, declared.line()),
+            None => self.command.clone(),
+        }
+    }
 }
 
 /// Things AETHER does itself (not through the terminal host): each is audited before it runs.
@@ -407,7 +422,7 @@ impl Op {
             Op::DeliverMission(d) => d.target(),
             Op::MissionQuestion(q) => q.target(),
             Op::Edit(e) => e.rel_path.to_string_lossy().into_owned(),
-            Op::Run(r) => clean(&r.command, 200),
+            Op::Run(r) => clean(&r.shown(), 200),
             Op::LiveTest(_) => "local live test".into(),
             Op::Pipeline(p) => p.target(),
             Op::McpCall(c) => c.target(),
@@ -1812,12 +1827,21 @@ fn op_summary(op: &Op) -> String {
         Op::McpCall(c) => c.summary(),
         Op::ComputerUse(c) => c.summary(),
         Op::GlobalAgents(g) => g.summary(),
-        Op::Run(r) => format!(
-            "ejecutar «{}» en {}",
-            clean(&r.command, 200),
-            clean(&r.project.to_string_lossy(), 200)
-        ),
+        Op::Run(r) => run_summary(r),
     }
+}
+
+fn run_summary(r: &RunOp) -> String {
+    let project = clean(&r.project.to_string_lossy(), 200);
+    match &r.declared {
+        Some(declared) => format!("ejecutar la verificación «{}» que declara el proyecto en {project}", declared.name()),
+        None => format!("ejecutar «{}» en {project}", clean(&r.command, 200)),
+    }
+}
+
+/// What heads the steps of a declared verification: where they come from and how long each may take.
+fn declared_label(declared: &edit::declared::Declared) -> String {
+    format!("Pasos de {} en {} (límite {})", declared.name(), aether_worktrees::config::CONFIG_FILE, declared.limit())
 }
 
 /// What a card adds under an op's sentence (the spoken question stays one sentence): what a `/merge` brings.
@@ -1827,11 +1851,13 @@ fn op_details(op: &Op) -> String {
         Op::ResolveMission(r) => r.details(),
         Op::LiveTest(plan) => format!(":\n{}", plan.description()),
         Op::Pipeline(p) => p.details(),
-        Op::Run(r) => format!(
-            "\nComando: {}\nCarpeta: {}",
-            clean(&r.command, 200),
-            clean(&r.project.to_string_lossy(), 200)
-        ),
+        Op::Run(r) => {
+            let project = clean(&r.project.to_string_lossy(), 200);
+            match &r.declared {
+                Some(declared) => format!("\n{}:\n{}\nCarpeta: {project}", declared_label(declared), declared.steps()),
+                None => format!("\nComando: {}\nCarpeta: {project}", clean(&r.command, 200)),
+            }
+        }
         _ => String::new(),
     }
 }
@@ -1879,11 +1905,11 @@ fn op_parts(op: &Op) -> Vec<ConfirmPart> {
                 e.diff.clone(),
             ),
         ],
-        Op::Run(r) => vec![ConfirmPart::action(format!(
-            "ejecutar «{}» en {}",
-            clean(&r.command, 200),
-            clean(&r.project.to_string_lossy(), 200)
-        ))],
+        Op::Run(r) => {
+            let mut parts = vec![ConfirmPart::action(run_summary(r))];
+            if let Some(declared) = &r.declared { parts.push(ConfirmPart::data(declared_label(declared), declared.steps())); }
+            parts
+        }
         _ => Vec::new(),
     }
 }
@@ -2350,6 +2376,20 @@ impl Aether {
             .or_else(|| (!terminal.cwd.trim().is_empty()).then(|| terminal.cwd.clone()))
     }
 
+    /// The project the autonomy state is about: the selected session's folder and, only with nothing selected, the folder
+    /// the conversation's last question was bound to (`bind_code_target_with`). A selected session without a folder never
+    /// borrows that other project's state. It only says what the gates will answer: each call is still checked on its own.
+    fn autonomy_scope(&self, session: Option<&str>, folder_of: impl FnOnce(&str) -> Option<String>) -> edit::Scope {
+        if let Some(row) = session.map(str::trim).filter(|row| !row.is_empty()) {
+            return folder_of(row).map_or(edit::Scope::SessionWithoutFolder, edit::Scope::Folder);
+        }
+        match self.code_target.lock().unwrap().as_ref().map(|turn| &turn.target) {
+            Some(CodeTarget::Resolved { target, .. }) => edit::Scope::Folder(target.to_string_lossy().into_owned()),
+            Some(CodeTarget::Ambiguous { .. }) => edit::Scope::Ambiguous,
+            Some(CodeTarget::Unresolved) | None => edit::Scope::Unbound,
+        }
+    }
+
     /// Concise Spanish autonomy line for `/status` when `edits` is active; `None` when off so `/status` stays unchanged.
     pub(crate) fn autonomy_status_line(
         &self,
@@ -2361,8 +2401,8 @@ impl Aether {
         }
         let has_conversation = self.conversation_key().is_some();
         let plan_mode = self.plan_mode();
-        let project_raw = session.and_then(|row| self.console_project_folder(row, terminals));
-        let (project_label, project_allowed, is_git, live_agents, pending_files, checkpoint) = match project_raw.as_deref() {
+        let scope = self.autonomy_scope(session, |row| self.console_project_folder(row, terminals));
+        let (project_label, project_allowed, is_git, live_agents, pending_files, checkpoint) = match scope.folder() {
             Some(raw) => {
                 let allowed = self.git_folder_allowed(raw).is_ok();
                 let git_root = Self::normalize_git_root(Path::new(raw));
@@ -2400,14 +2440,12 @@ impl Aether {
         let (ceiling, ceiling_reason) =
             edit::evaluate_ceiling(true, plan_mode, has_conversation, project_allowed, is_git);
         let (tier_label, reason_label) = if ceiling == edit::Tier::ReadOnly {
-            (
-                "T0 · solo lectura",
-                ceiling_reason.map(|r| r.code()).unwrap_or("switch_off"),
-            )
+            let reason = ceiling_reason.unwrap_or(edit::Reason::SwitchOff);
+            ("T0 · solo lectura", format!("{} ({})", reason.code(), scope.way_out(reason).0))
         } else if !live_agents.is_empty() {
-            ("T3 · delegar", edit::Reason::LiveAgent.code())
+            ("T3 · delegar", edit::Reason::LiveAgent.code().to_owned())
         } else {
-            ("T1 · micro in-place", "listo")
+            ("T1 · micro in-place", "listo".to_owned())
         };
         let pending_suffix = if pending_files.is_empty() {
             String::new()
@@ -3341,11 +3379,7 @@ impl Aether {
                 let texts = plan_tracker.full_texts();
                 backlog::steps_seed(&texts)
             } else { String::new() };
-            let autonomy = if self.turn_edits_frozen() {
-                self.autonomy_prompt(session_id, &snapshot.terminals)
-            } else {
-                String::new()
-            };
+            let autonomy = self.autonomy_prompt(session_id, &snapshot.terminals);
             let depth = if deep && !last { DEPTH_NOTE } else { "" };
             let live_test = live_test_tools::prompt_for(user);
             // Only when the user speaks of a chain of missions or one is open: the tools cost no byte of the rules otherwise.
@@ -5518,7 +5552,7 @@ impl Aether {
                 &[],
                 0,
                 None,
-                Some(&r.command),
+                Some(&r.shown()),
                 None,
             ),
             _ => String::new(),
@@ -5633,7 +5667,16 @@ impl Aether {
         #[cfg(not(test))]
         let timeout = None;
 
-        let execute = || edit::run::run_allowed(&op.project, &op.command, timeout, &self.stop);
+        let execute = || match &op.declared {
+            // The file may have changed while the question waited: only what was confirmed runs.
+            Some(declared) if !declared.unchanged(&op.project) => Err(format!(
+                "{} ({} ya no declara los pasos que confirmaste); no se ejecutó nada",
+                edit::Reason::ChangedSinceProposal.code(),
+                aether_worktrees::config::CONFIG_FILE
+            )),
+            Some(declared) => edit::declared::run(&op.project, declared, timeout, edit::run::default_scratch_dir(), &self.stop),
+            None => edit::run::run_allowed(&op.project, &op.command, timeout, &self.stop),
+        };
         #[cfg(not(test))]
         let run = execute()?;
         #[cfg(test)]
@@ -5779,13 +5822,22 @@ impl Aether {
         }
     }
 
+    /// What a turn reads about AETHER's own edits and checks. With them off, only why and how the user turns them on.
     fn autonomy_prompt(&self, session_id: Option<&str>, terminals: &[crate::terminal::protocol::SessionInfo]) -> String {
-        const CONTRACT: &str = "\nAUTONOMY CONTRACT:\n- Default is read-only. You may write only through edit_file, and only when the gate allows it.\n- A micro edit changes 1 existing tracked file and at most 20 changed lines (added plus removed), counting this conversation's pending AETHER changes; no dependency, lockfile, CI, infra, build script, agent-instruction, secret or .git path; the file has no uncommitted user changes; no live agent in the project.\n- Anything else must be delegated with dispatch_mission and a handoff (what is wanted, why and what helps; never how).\n- Never split a larger task into several micro edits, across files or turns, to slip past the gate.\n- If the gate refuses, do not retry the same change through another path; escalate or ask.\n- After an edit, run an allowed check with run_command when one exists. Never claim success without a passing check; say the change is unverified.\n";
-        const CATALOG_LINE: &str = "{\"tool\":\"edit_file\",\"args\":{\"folder\":\"absolute path of the git repository\",\"path\":\"relative existing tracked file\",\"edits\":[{\"old\":\"exact existing text\",\"new\":\"replacement text\"}]}}\n{\"tool\":\"run_command\",\"args\":{\"folder\":\"<repo>\",\"command\":\"<allowed check command>\"}}\n";
+        if !self.turn_edits_frozen() {
+            let off = edit::Reason::SwitchOff;
+            return format!("\nAutonomy: read-only ({}): {}.\n", off.code(), edit::Scope::Unbound.way_out(off).1);
+        }
+        const CONTRACT: &str = "\nAUTONOMY CONTRACT:\n- Default is read-only. You may write only through edit_file, and only when the gate allows it.\n- A micro edit changes 1 existing tracked file and at most 20 changed lines (added plus removed), counting this conversation's pending AETHER changes; no dependency, lockfile, CI, infra, build script, agent-instruction, secret, .aether or .git path; the file has no uncommitted user changes; no live agent in the project.\n- Anything else must be delegated with dispatch_mission and a handoff (what is wanted, why and what helps; never how).\n- Never split a larger task into several micro edits, across files or turns, to slip past the gate.\n- If the gate refuses, do not retry the same change through another path; escalate or ask.\n- After every edit, propose its check with run_command before you call the change done: the project's own verification when the line below names one (command verify.quick; verify.full only for a broad change or when the user asks), otherwise an allowed test runner. The user confirms each run. Never claim success without a passing check; say the change is unverified.\n";
+        const CATALOG_LINE: &str = "{\"tool\":\"edit_file\",\"args\":{\"folder\":\"absolute path of the git repository\",\"path\":\"relative existing tracked file\",\"edits\":[{\"old\":\"exact existing text\",\"new\":\"replacement text\"}]}}\n{\"tool\":\"run_command\",\"args\":{\"folder\":\"<repo>\",\"command\":\"verify.quick | verify.full | <allowed check command>\"}}\n";
 
         let has_conversation = self.conversation_key().is_some();
         let plan_mode = self.plan.load(Ordering::SeqCst);
-        let project_raw = session_id.and_then(|s| {
+        let read_only = |reason: Option<edit::Reason>, scope: &edit::Scope| {
+            let reason = reason.unwrap_or(edit::Reason::SwitchOff);
+            format!("Autonomy: read-only ({}): {}.\n", reason.code(), scope.way_out(reason).1)
+        };
+        let scope = self.autonomy_scope(session_id, |s| {
             terminals
                 .iter()
                 .find(|t| {
@@ -5798,17 +5850,14 @@ impl Aether {
                 .or_else(|| self.session_folder(s))
         });
 
-        let status = match project_raw.as_deref().and_then(|raw| self.git_folder_allowed(raw).ok()) {
+        let status = match scope.folder().and_then(|raw| self.git_folder_allowed(raw).ok()) {
             Some(allowed_path) => {
                 let project = Self::normalize_git_root(&allowed_path);
                 let is_git = project.join(".git").exists();
                 let (ceiling, ceiling_reason) =
                     edit::evaluate_ceiling(true, plan_mode, has_conversation, true, is_git);
                 if ceiling == edit::Tier::ReadOnly {
-                    format!(
-                        "Autonomy: read-only ({}).\n",
-                        ceiling_reason.map(|r| r.code()).unwrap_or("switch_off")
-                    )
+                    read_only(ceiling_reason, &scope)
                 } else {
                     let live = edit::live_agents_in_project(&project, terminals);
                     let pending = match (self.conversation_key(), self.checkpoint_store()) {
@@ -5827,19 +5876,21 @@ impl Aether {
                         }
                         _ => "none".to_owned(),
                     };
+                    // Only the fixed names: what they run is text of the repository, and the user reads it on the card.
+                    let checks = match edit::declared::available(&project).as_slice() {
+                        [] => "none declared by the project; only allowed test runners".to_owned(),
+                        own => own.join(", "),
+                    };
                     if !live.is_empty() {
-                        format!("Autonomy: delegate required (live_agent); pending AETHER changes: {pending}.\n")
+                        format!("Autonomy: delegate required (live_agent); pending AETHER changes: {pending}.\nProject checks for run_command: {checks}.\n")
                     } else {
-                        format!("Autonomy: in-place allowed; pending AETHER changes: {pending}.\n")
+                        format!("Autonomy: in-place allowed; pending AETHER changes: {pending}.\nProject checks for run_command: {checks}.\n")
                     }
                 }
             }
             None => {
                 let (_, reason) = edit::evaluate_ceiling(true, plan_mode, has_conversation, false, false);
-                format!(
-                    "Autonomy: read-only ({}).\n",
-                    reason.map(|r| r.code()).unwrap_or("project_not_allowed")
-                )
+                read_only(reason, &scope)
             }
         };
 
@@ -6077,7 +6128,23 @@ impl Aether {
             }
         };
 
-        let checked = match crate::verify::allowlist::check_aether(&command) {
+        // An allowed command stays an allowed command; only what the list refuses may be the project's own verification.
+        let allowed = crate::verify::allowlist::check_aether(&command);
+        let declared = if allowed.is_err() { edit::declared::asked(&project, &command) } else { None };
+        if let Some(declared) = declared {
+            let ready = declared.and_then(|d| d.danger().map(|danger| (d, danger)));
+            return match ready {
+                Ok((declared, danger)) => self.ask_op(
+                    Op::Run(Box::new(RunOp { project, command: declared.name().to_owned(), declared: Some(declared), conversation })),
+                    danger,
+                ),
+                Err(why) => {
+                    self.record_autonomy_decision_with_command("read_only", &[], 0, edit::Reason::Category, Some(&command), None);
+                    self.refuse("run_command", &clean(&why, 300))
+                }
+            };
+        }
+        let checked = match allowed {
             Ok(c) => c,
             Err(why) => {
                 let reason = if why.contains("ruta") || why.contains("archivo") {
@@ -6093,7 +6160,9 @@ impl Aether {
                     Some(&command),
                     None,
                 );
-                return self.refuse("run_command", &why);
+                let own = edit::declared::available(&project);
+                let hint = if own.is_empty() { String::new() } else { format!("; este proyecto declara su propia verificación: usa {} como «command»", own.join(" o ")) };
+                return self.refuse("run_command", &format!("{why}{hint}"));
             }
         };
 
@@ -6101,6 +6170,7 @@ impl Aether {
             Op::Run(Box::new(RunOp {
                 project,
                 command: checked.display(),
+                declared: None,
                 conversation,
             })),
             vec![],

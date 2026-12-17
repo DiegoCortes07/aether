@@ -40,8 +40,9 @@ pub(crate) fn metadata_path(project: &Path, path: &Path) -> Result<String, Strin
     Ok(path)
 }
 
-/// Fixed allowlisted program words only, safe for the chip and persisted metadata.
+/// Fixed words only (an allowlisted program, or the name of a declared verification), safe for the chip and persisted metadata.
 pub(crate) fn check_label(command: &str) -> Result<String, String> {
+    if let Some(name) = crate::aether::edit::declared::NAMES.iter().find(|name| **name == command) { return Ok((*name).to_owned()); }
     let checked = allowlist::check_aether(command).map_err(|_| "comando de herramienta inválido")?;
     if checked.program == Program::Pytest { return Ok("pytest".into()); }
     Ok(format!("{} {}", checked.program.name(), checked.args.first().ok_or("comando de herramienta inválido")?))

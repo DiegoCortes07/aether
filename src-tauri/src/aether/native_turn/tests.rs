@@ -687,6 +687,33 @@ fn cache_prefix_keeps_fixed_tool_schemas_ahead_of_turn_only_tools() {
 }
 
 #[test]
+fn a_native_turn_offers_aethers_own_edit_and_check_only_while_edits_are_on_and_their_gates_still_decide() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    let fake = Arc::new(Fake::new(move |mcp, _, _| {
+        let names = mcp.names();
+        let offered = ["edit_file", "run_command"].iter().filter(|tool| names.iter().any(|name| name == *tool)).count();
+        let (text, is_error) = mcp.call("run_command", json!({"folder": "C:/not-a-root/elsewhere", "command": "verify.quick"}));
+        sink.lock().unwrap().push((offered, format!("{text} {is_error}")));
+        answer("listo")
+    }));
+    let (r, _) = branch_rig(&[ENVELOPE_SAY], true, &fake);
+    for (on, plan, offered) in [(false, false, 0), (true, false, 2), (true, true, 0)] {
+        r.aether.set_edits_enabled(on).unwrap();
+        r.aether.set_plan_mode(plan);
+        r.aether.say("revisa el proyecto").unwrap();
+        let (listed, said) = seen.lock().unwrap().pop().unwrap();
+        assert_eq!(listed, offered, "edits {on}, plan {plan}");
+        assert!(said.contains("refused"), "offering a tool never opens its gate: {said}");
+        let prompt = fake.seen().prompt;
+        assert!(!prompt.lines().any(|line| line.trim_start().starts_with("{\"tool\":\"")), "the call shapes live in the tool list");
+        assert_eq!(prompt.contains("AUTONOMY CONTRACT"), on, "{prompt}");
+        assert_eq!(prompt.contains("read-only (switch_off)") && prompt.contains("/edits on"), !on, "{prompt}");
+    }
+    assert!(!r.events().iter().any(|e| matches!(e, AetherEvent::Confirm { .. })));
+}
+
+#[test]
 fn plan_mode_lists_only_read_only_tools_and_the_two_effect_free_ones_and_normal_mode_lists_more() {
     let r = rig(true);
     let extra = "{\"tool\":\"zz_extra_tool\",\"args\":{\"a\":\"b\"}}   (a tool of this turn's own sections)\n";

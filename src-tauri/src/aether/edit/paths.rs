@@ -195,6 +195,8 @@ pub(crate) fn is_escalated_category(path: &Path) -> bool {
         if matches!(
             dir.as_str(),
             ".github"
+                // What a project declares as its own verification is what `run_command` runs (`declared`).
+                | ".aether"
                 | ".cargo"
                 | ".cursor"
                 | "migrations"
