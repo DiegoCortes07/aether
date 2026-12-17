@@ -2,6 +2,24 @@
 use super::{Aether, Op, ToolOutcome, context, dispatch::tools::MissionRequest, edit::{Reason, checkpoint::DelegationCheckpoint, handoff::{Handoff, HandoffBrief, HandoffStore}}};
 use crate::persistence::autonomy_tools::{ToolMetadata, metadata_path};
 
+/// The details visible in /tools also enter later prompts. Never persist a
+/// refusal verbatim: it can quote a task, provider diagnostic or local path.
+pub(super) fn catalog_metadata(tool: &'static str, refusal: Option<&str>) -> ToolMetadata<'static> {
+    let ("dispatch_mission", Some(why)) = (tool, refusal) else { return ToolMetadata::Other(tool); };
+    ToolMetadata::MissionRefusal(match why {
+        super::PLAN_REFUSAL => "Modo plan activo",
+        s if s.starts_with("Bloqueado por seguridad") => "Bloqueado por seguridad",
+        s if s.starts_with("al handoff le falta objective:") => "Falta el objetivo del handoff",
+        s if s.starts_with("no pude leer handoff,") => "Formato de handoff no válido",
+        s if s.starts_with("Indica el repositorio por su ruta completa") => "Falta la ruta completa del repositorio",
+        s if s.starts_with("esa carpeta no está dentro de tus raíces") => "Carpeta fuera de las raíces permitidas",
+        s if s.starts_with("no hay conexión con las terminales") => "Host de terminales no disponible",
+        s if s.starts_with("no se pudo consultar los programas") => "No se pudieron consultar los programas",
+        s if s.starts_with("la tarea inicial es demasiado larga") => "Tarea inicial demasiado larga",
+        _ => "Lanzamiento rechazado",
+    })
+}
+
 #[derive(Clone)]
 pub(super) struct Delegation {
     pub mission: MissionRequest,

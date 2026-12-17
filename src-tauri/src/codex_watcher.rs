@@ -102,6 +102,10 @@ impl Session {
                 let Some(parts) = payload.get("content").and_then(Value::as_array) else { return events; };
                 let text = parts.iter().filter(|part| part.get("type").and_then(Value::as_str) == Some(content_type))
                     .filter_map(|part| part.get("text").and_then(Value::as_str))
+                    // A structured reply belongs to the open turn, not a new prompt.
+                    // Drop just its transport block, not adjacent user text or agent prose.
+                    .filter(|text| kind != Kind::Prompt || !text.trim().starts_with("<send_user_message_question_reply>")
+                        || !text.trim_end().ends_with("</send_user_message_question_reply>"))
                     .collect::<Vec<_>>().join("\n");
                 if kind == Kind::Prompt && crate::assistant::starts_with_inference_marker(&text) {
                     self.own_inference = true;
@@ -529,6 +533,26 @@ mod attention_tests {
         let state = |id: &str| rows.iter().find(|r| r.id == id).map(|r| (r.parent.clone(), r.state));
         assert_eq!(state("P"), Some((None, "idle")), "the parent is listed, at rest as its last turn left it");
         assert_eq!(state("C"), Some((Some("P".into()), "running-tool")));
+    }
+
+    #[test]
+    fn a_question_reply_is_not_a_new_prompt_or_an_agent_answer() {
+        let mut s = Session::default();
+        s.parse(META, true);
+        let reply = "<send_user_message_question_reply>\n[{\"answer\":\"option one\",\"question\":\"Which?\",\"questionItemId\":\"private\"}]\n</send_user_message_question_reply>";
+        let item = |role, parts: &[&str]| serde_json::json!({
+            "timestamp": "2026-12-05T10:00:01Z", "type": "response_item",
+            "payload": {"type": "message", "role": role, "content": parts.iter().map(|text| serde_json::json!({
+                "type": if role == "user" { "input_text" } else { "output_text" }, "text": text,
+            })).collect::<Vec<_>>()}
+        }).to_string();
+        assert!(s.parse(&item("user", &[reply]), true).is_empty());
+        let mixed = s.parse(&item("user", &[reply, "Otra consulta"]), true);
+        assert!(mixed.iter().any(|e| e.kind == Kind::Prompt && e.text.as_deref() == Some("Otra consulta")));
+        assert_eq!(mixed.iter().filter(|e| e.kind == Kind::ModelCall).count(), 1);
+        let quoted = "La etiqueta <send_user_message_question_reply> no es la respuesta.";
+        let answer = s.parse(&item("assistant", &[quoted]), true);
+        assert!(answer.iter().any(|e| e.kind == Kind::Message && e.text.as_deref() == Some(quoted)));
     }
 
     #[test]

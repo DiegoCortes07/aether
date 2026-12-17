@@ -5,9 +5,9 @@ use serde_json::json;
 fn terminal_steps_are_observations_never_correlated_tool_calls() {
     let mut e = Extractor::new(Source::Agy, "conversation");
     let error = e.push(&json!({"step_index":3,"status":"ERROR","source":"MODEL","type":"GENERIC",
-        "content":"failure","command":"invented","exit_code":9,"call_id":"invented"}));
+        "content":"Encountered error in step execution: file does not exist","command":"invented","exit_code":9,"call_id":"invented"}));
     assert_eq!(error, vec![Record { source:Source::Agy,session_id:"conversation".into(),call_id:None,
-        command:None,exit_code:None,errors:vec!["failure".into()],traces:vec![],files_modified:vec![],
+        command:None,exit_code:None,errors:vec!["Encountered error in step execution: file does not exist".into()],traces:vec![],files_modified:vec![],
         confidence:Confidence::Structured }]);
     let done = e.push(&json!({"step_index":4,"status":"DONE","source":"MODEL","type":"GENERIC",
         "content":"cargo test failed with exit 17"}));
@@ -31,5 +31,5 @@ fn running_invalid_and_foreign_steps_emit_nothing() {
     ] { assert!(e.push(&raw).is_empty()); }
     let records = e.push(&json!({"step_index":6,"status":"ERROR","source":"MODEL","content":""}));
     assert_eq!(records.len(), 1);
-    assert_eq!(records[0].errors, vec!["step reported an error without diagnostic text"]);
+    assert_eq!(records[0].errors, vec!["step 6 reported an error without diagnostic text"]);
 }

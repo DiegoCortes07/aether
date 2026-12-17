@@ -1013,6 +1013,21 @@ impl Log {
         });
     }
 
+    /// A failed dispatch has a reason in the result, not in the call hint.
+    /// Keep it outside the collapsed trail and never render either raw string.
+    fn tool_result(&mut self, tool: &str, ok: bool, summary: &str, argument: Option<&str>, duration_ms: Option<u128>) -> Option<&'static str> {
+        if tool != "dispatch_mission" || ok {
+            self.complete_tool(tool, ok, argument, duration_ms);
+            return None;
+        }
+        let category = crate::aether::Aether::dispatch_refusal_category(summary);
+        self.push_background(Entry::Tool {
+            tool: tool.into(), ok, waiting: None, summary: category.into(), detail: String::new(),
+            duration_ms, expanded: self.trail_open(), times: 1,
+        });
+        Some(category)
+    }
+
     pub(super) fn complete_tool(&mut self, tool: &str, ok: bool, argument: Option<&str>, duration_ms: Option<u128>) {
         // The same tool again right after itself, and fine both times: one row that counts the calls («read_file ×9»),
         // with the newest argument beside it, every argument in its detail and the time of all of them. A turn that reads
@@ -1170,7 +1185,7 @@ impl Log {
                 } else { self.push_background(next); }
             }
             AetherEvent::IntegratorResult { text } => self.push_background(Entry::Aether { text: last::sanitize_reply(&say_text(text)), is_final: true }),
-            AetherEvent::Tool { tool, ok, .. } => self.complete_tool(tool, *ok, None, None),
+            AetherEvent::Tool { tool, ok, summary } => { self.tool_result(tool, *ok, summary, None, None); }
             AetherEvent::ToolWaiting { tool, summary } => self.wait_tool(tool, summary, None),
             AetherEvent::Confirm { title, what, danger, parts, question, .. } => {
                 self.drop_draft();
@@ -3092,17 +3107,29 @@ fn activity_line(activity: &Activity, width: usize) -> Line<'static> {
     let quiet = Style::new().fg(MUTED).bg(NIGHT);
     // Keep the separator out of the animated span: a colour change also redraws an empty cell.
     let mut spans = vec![margin(), breathing_star(activity.frame), Span::styled(format!(" {words}…"), base().fg(accent))];
-    let mut extras = vec![Span::styled(format!("  {}", elapsed(activity.secs)), quiet)];
-    if !activity.cancelling {
-        extras.push(Span::styled("  ·  Ctrl+X para cancelar", quiet));
-    }
-    let mut used: usize = spans.iter().map(Span::width).sum();
-    for extra in extras {
-        if used + extra.width() + MARGIN > width {
-            break;
+    let used: usize = spans.iter().map(Span::width).sum();
+    let mut room = width.saturating_sub(used + MARGIN);
+    let time = Span::styled(format!("  {}", elapsed(activity.secs)), quiet);
+    if time.width() <= room {
+        room -= time.width();
+        spans.push(time);
+        let cancel = Span::styled("  ·  Ctrl+X para cancelar", quiet);
+        let compact = Span::styled("  ·  Ctrl+X", quiet);
+        if !activity.cancelling {
+            if let Some(progress) = &activity.progress {
+                let engine = progress.split(" · ").next().unwrap_or(progress);
+                for label in [progress.as_str(), engine] {
+                    let hint = Span::styled(format!("  {label}"), quiet);
+                    if hint.width() + compact.width() <= room {
+                        room -= hint.width();
+                        spans.push(hint);
+                        break;
+                    }
+                }
+            }
+            if cancel.width() <= room { spans.push(cancel); }
+            else if activity.progress.is_some() && compact.width() <= room { spans.push(compact); }
         }
-        used += extra.width();
-        spans.push(extra);
     }
     Line::from(spans)
 }
@@ -3349,9 +3376,11 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
     // The tool in use, right above the live row (S14): the last row of an open trail, or one quiet row that says what
     // the turn is at.
     let trail_open = panel.log().trail_open();
-    let tool = activity.and_then(|activity| panel.using().map(|(tool, summary)| {
+    let tool = activity.as_ref().and_then(|activity| panel.using().map(|(tool, summary)| {
         if trail_open { tool_line(tool, summary, activity.frame, width) } else { step_line(tool, summary, activity.frame, width) }
-    }));
+    }).or_else(|| panel.dispatch_refusal().map(|reason| Line::from(vec![
+        margin(), Span::styled(format!("Despacho rechazado: {reason}."), note),
+    ]))));
     let live = activity.map(|activity| activity_line(&activity, width)).or_else(|| panel.waiting().filter(|_| room_for_live).map(|waiting| waiting_line(&waiting, width)));
     // A running `!` line (S14) has a live row of its own, above AETHER's, whether or not a turn runs.
     let shell = panel.shell_activity().filter(|_| room_for_live).map(|(line, frame, elapsed)| shell_line(line, frame, elapsed.as_secs(), width));

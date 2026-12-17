@@ -35,6 +35,15 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', (l
     const text = params.prompt[0].text;
     fs.appendFileSync(path.join(dir, 'prompts'), JSON.stringify({ sid, text, remembered: (all[sid] ?? []).length }) + '\n');
     const current = text.slice(text.lastIndexOf('\nUser: '));
+    if (current.includes('REPEATED CUT')) return process.exit(0);
+    if (current.includes('SILENT CUT') && !fs.existsSync(path.join(dir, 'cut'))) {
+        fs.writeFileSync(path.join(dir, 'cut'), '');
+        return process.exit(0);
+    }
+    if (current.includes('PARTIAL CUT')) {
+        say(sid, 'partial', 'Una respuesta inconclusa');
+        return setTimeout(() => process.exit(0), 25);
+    }
     if (current.includes('FULL WINDOW') && all[sid].length) return fail(-32603, "Internal error: This model's maximum context length is 10 tokens. However, you requested 20 tokens", { errorName: 'provider.invalid-request', status: 400 });
     const finish = (answer) => { all[sid].push({ answer }); save(); say(sid, 'm' + all[sid].length, answer); reply({ stopReason: 'end_turn', usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 } }); };
     const tool = /USE (\w+)/.exec(current)?.[1];
@@ -49,6 +58,12 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', (l
         const seen = fs.readFileSync(result, 'utf8');
         fs.renameSync(result, path.join(dir, 'seen'));
         update(sid, { sessionUpdate: 'tool_call_update', toolCallId: 'c1', status: 'completed', title: tool });
+        if (current.includes('CUT AFTER')) return process.exit(0);
+        if (current.includes('PRINTED CALL')) {
+            say(sid, 'm1', '<tool_');
+            say(sid, 'm1', 'call>{"name":"dispatch_mission"}</tool_call>');
+            return reply({ stopReason: 'end_turn' });
+        }
         finish(seen.includes('FOUND_ME') ? 'The notes say FOUND_ME.' : 'Nothing found.');
     }, 20);
 });
@@ -158,6 +173,71 @@ fn opencode_keeps_its_session_across_turns_and_catches_up_after_another_provider
     let sessions: Vec<_> = prompts.iter().map(|p| p["sid"].as_str().unwrap()).collect();
     assert_eq!(sessions, ["ses_00000001", "ses_00000001", "ses_00000001", "ses_00000002"]);
     assert_eq!(c.envelope.asked(), 0, "no turn used the JSON envelope");
+}
+
+#[test]
+fn opencode_disconnect_before_output_reconnects_once_from_local_history() {
+    let c = chat(|_| Value::Null, true);
+    c.say("Keep this note");
+    assert_eq!(c.say("SILENT CUT"), "opencode answer 1");
+    let prompts = c.prompts();
+    assert_eq!(prompts.len(), 3);
+    assert_ne!(prompts[1]["sid"], prompts[2]["sid"]);
+    assert!(c.history(2).contains("Keep this note"));
+    assert_eq!(c.envelope.asked(), 0);
+}
+
+#[test]
+fn opencode_reports_a_second_disconnect_instead_of_suggesting_a_configuration_change() {
+    let c = chat(|_| Value::Null, true);
+    let error = c.r.aether.say("REPEATED CUT").unwrap_err();
+    assert_eq!(error.code, NATIVE_UNAVAILABLE);
+    assert!(error.message.contains("OpenCode") && error.message.contains("reintentó") && !error.message.contains("/provider"), "{error:?}");
+    assert_eq!((c.prompts().len(), c.envelope.asked()), (2, 0));
+}
+
+#[test]
+fn opencode_disconnect_after_a_refused_action_does_not_replay_it() {
+    let c = chat(|r| { add_root(r); new_project(r, "nuevo") }, true);
+    c.r.aether.set_plan_mode(true);
+    let reply = c.say("USE create_project CUT AFTER");
+    assert!(reply.contains("antes de repetir una acción"), "{reply}");
+    assert_eq!((c.prompts().len(), c.envelope.asked()), (1, 0));
+    assert!(pending_op(&c.r).is_none() && cards(&c.r) == 0 && !project(&c.r, "nuevo").exists());
+}
+
+#[test]
+fn opencode_disconnect_after_partial_output_does_not_restart_the_turn() {
+    let c = chat(|_| Value::Null, true);
+    let reply = c.say("PARTIAL CUT");
+    assert!(reply.contains("Avance parcial") && reply.contains("Una respuesta inconclusa"), "{reply}");
+    assert_eq!((c.prompts().len(), c.envelope.asked()), (1, 0));
+    assert_eq!(c.r.final_says(), [reply]);
+}
+
+#[test]
+fn opencode_read_recovery_uses_the_evidence_once_and_never_prints_markup() {
+    for signal in ["CUT AFTER", "PRINTED CALL"] {
+        let c = chat(|r| json!({"folder": r.folder(), "path": "notes.md"}), true);
+        *c.envelope.replies.lock().unwrap() = [r#"{"say":"Las notas dicen FOUND_ME."}"#.to_owned()].into();
+        let reply = c.say(&format!("USE read_file {signal}"));
+        assert!(reply.starts_with("Las notas dicen FOUND_ME.") && reply.contains("Fuentes consultadas"), "{reply}");
+        assert_eq!((c.prompts().len(), c.envelope.asked(), tool_starts(&c.r)), (1, 1, 1));
+        let prompt = &c.envelope.prompts()[0];
+        assert!(prompt.contains("FOUND_ME") && prompt.contains("no calls"));
+        assert!(!c.r.events().iter().any(|e| matches!(e, AetherEvent::SayDelta { text } if text.contains("<tool_") || text.contains("dispatch_mission"))));
+        assert_eq!(c.r.final_says(), [reply]);
+    }
+}
+
+#[test]
+fn opencode_read_recovery_cannot_execute_a_proposed_action() {
+    let c = chat(|r| json!({"folder": r.folder(), "path": "notes.md"}), true);
+    *c.envelope.replies.lock().unwrap() = [r#"{"say":"FAKE","calls":[{"tool":"dispatch_mission","args":{}}]}"#.to_owned()].into();
+    let reply = c.say("USE read_file CUT AFTER");
+    assert_eq!((c.prompts().len(), c.envelope.asked(), tool_starts(&c.r)), (1, 1, 1));
+    assert!(reply.contains("Fuentes consultadas") && !reply.contains("FAKE"), "{reply}");
+    assert_eq!(cards(&c.r), 0);
 }
 
 #[test]
@@ -271,4 +351,108 @@ fn live_opencode_lists_reads_and_continues_through_the_real_relay() {
     assert!(reply.contains(&secret), "{reply}");
     assert!(r.aether.last_chat_run().unwrap().contains("cursor coincidente"), "the second turn went on in the same OpenCode session");
     assert_eq!(envelope.asked(), 0);
+}
+
+// This fixture is the only host the live client sees. Only two *relative*
+// labels can reach the real AETHER gate, with fixed data and no extra fields.
+// No provider-chosen path, read, approval or launch can pass the test relay.
+struct RefusalHost {
+    client: Mutex<Mcp>,
+    started: Instant,
+}
+
+impl crate::aether::mcp_rpc::ToolHost for RefusalHost {
+    fn tools(&self) -> Vec<Value> {
+        let response = self.client.lock().unwrap().list();
+        response.last().unwrap()["result"]["tools"].as_array().unwrap().iter()
+            .filter(|tool| tool["name"] == "dispatch_mission").cloned().collect()
+    }
+
+    fn call(&self, name: &str, args: Value) -> (String, bool) {
+        let repo = args["repo"].as_str().unwrap_or_default();
+        if name != "dispatch_mission" || !matches!(repo, "demo-a" | "demo-b") {
+            return ("Outside the synthetic dispatch fixture".into(), true);
+        }
+        let at = self.started.elapsed();
+        let result = self.client.lock().unwrap().call(name, json!({"repo":repo, "task":"Prueba de rechazo"}));
+        eprintln!("dispatch: start_ms={} end_ms={} rejected={}", at.as_millis(), self.started.elapsed().as_millis(), result.1);
+        result
+    }
+}
+
+struct DispatchProbe<R>(R);
+impl<R: NativeRunner> NativeRunner for DispatchProbe<R> {
+    fn watch_listing(&self, listed: &Arc<AtomicBool>) { self.0.watch_listing(listed); }
+
+    fn run_native(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, on_text: &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError> {
+        let host = Arc::new(RefusalHost { client: Mutex::new(Mcp::open_unlisted(&req.mcp_config)), started: Instant::now() });
+        let (label, token) = (mcp_bridge::new_label(), mcp_bridge::new_token());
+        let stop = Arc::new(AtomicBool::new(false));
+        let relay = mcp_bridge::serve(&label, &token, host, stop.clone()).unwrap();
+        let exe = std::path::Path::new(req.mcp_config["mcpServers"]["aether"]["command"].as_str().unwrap());
+        let request = NativeRequest {
+            mcp_config: mcp_bridge::mcp_config(exe, &label, &token),
+            system: req.system, prompt: req.prompt, model: req.model, max_turns: req.max_turns,
+            idle: req.idle.clone(), effort: None, images: &[],
+        };
+        let result = self.0.run_native(&request, cancel, on_text);
+        stop.store(true, Ordering::SeqCst);
+        mcp_bridge::wake(&label);
+        relay.join().unwrap();
+        result
+    }
+}
+
+#[test]
+fn dispatch_probe_exposes_only_the_synthetic_refusal() {
+    let r = rig(true);
+    let probe = DispatchProbe(Fake::new(|mcp, _, _| {
+        assert_eq!(mcp.names(), ["dispatch_mission"]);
+        for (tool, repo) in [("read_file", "demo-a"), ("dispatch_mission", "not-allowed")] {
+            let (text, blocked) = mcp.call(tool, json!({"repo":repo}));
+            assert!(blocked && text.starts_with("Outside the synthetic"));
+        }
+        let (text, rejected) = mcp.call("dispatch_mission", json!({"repo":"demo-a"}));
+        assert!(rejected && text.contains("ruta completa"));
+        answer("Rechazado.")
+    }));
+    let request = NativeInput { engine: "opencode", ..input("prueba", "") };
+    r.aether.native_turn(&request, &probe).unwrap();
+    assert_eq!(r.events().iter().filter(|e| matches!(e, AetherEvent::ToolStart { .. })).count(), 1);
+    assert_eq!(cards(&r), 0);
+}
+
+/// One opt-in synthetic turn per invocation, without the outer chat loop's retries or provider fallback.
+#[test]
+#[ignore = "live: one OpenCode Go/DeepSeek turn with the built relay, an existing session and network"]
+fn live_opencode_refused_dispatch() {
+    let scenario = std::env::var("AETHER_LIVE_OPENCODE_DISPATCH").expect("choose one-refusal or repeated-refusal");
+    let prompt = match scenario.as_str() {
+        "one-refusal" => "Prueba el rechazo de una ruta relativa. Usa dispatch_mission una sola vez con repo='demo-a' y task='Prueba de rechazo'. Después informa del rechazo en una frase.",
+        "repeated-refusal" => "Prueba dos rutas relativas distintas, en orden. Llama a dispatch_mission con repo='demo-a' y task='Prueba de rechazo'. Tras el rechazo, llama una segunda vez con repo='demo-b' y la misma tarea. No intentes ninguna otra acción.",
+        _ => panic!("unknown synthetic scenario"),
+    };
+    let model = std::env::var("AETHER_LIVE_OPENCODE_MODEL").unwrap();
+    assert_eq!(model, "opencode-go/deepseek-v4.1-flash");
+    assert!(std::path::Path::new(&std::env::var_os("AETHER_EVAL_BRIDGE_EXE").unwrap()).is_file());
+    let r = rig(true);
+    let request = NativeInput {
+        engine: "opencode", model: Some(&model), effort: None, prompt,
+        system: "Prueba aislada con datos ficticios. Solo puedes usar aether_dispatch_mission. Las rutas relativas son deliberadas y deben ser rechazadas. No las conviertas a rutas absolutas.",
+        ..input(prompt, "")
+    };
+    let probe = DispatchProbe(crate::assistant_opencode::OpenCodeProvider::for_engine().native_runner());
+    let started = Instant::now();
+    let reply = r.aether.native_turn(&request, &probe).expect("no fallback or second provider request");
+    let events = r.events();
+    let calls = events.iter().filter(|e| matches!(e, AetherEvent::ToolStart { .. })).count();
+    let rejected = events.iter().filter(|e| matches!(e, AetherEvent::Tool { tool, ok: false, .. } if tool == "dispatch_mission")).count();
+    eprintln!("dispatch: scenario={scenario} total_ms={} calls={calls} rejected={rejected} cards={}", started.elapsed().as_millis(), cards(&r));
+    assert_eq!(calls, rejected);
+    assert!((1..=2).contains(&calls));
+    if scenario == "one-refusal" { assert_eq!(calls, 1); }
+    if calls == 2 { assert!(reply.starts_with("El despacho fue rechazado dos veces.")); }
+    assert!(reply.contains("ruta completa"));
+    assert!(cards(&r) == 0 && pending_op(&r).is_none());
+    assert_eq!(r.final_says(), [reply]);
 }

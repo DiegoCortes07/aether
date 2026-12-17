@@ -525,13 +525,19 @@ pub(in crate::tui) enum Submit {
 
 /// What a running turn shows on its live row (`chat::render`): the last state the engine announced, the animation frame
 /// and the seconds since Enter. All of it is measured here; none of it comes from the model.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::tui) struct Activity {
     pub(in crate::tui) state: &'static str,
     pub(in crate::tui) frame: usize,
     pub(in crate::tui) secs: u64,
     /// Cancellation was requested and the turn has not ended yet.
     pub(in crate::tui) cancelling: bool,
+    /// What is happening during a long wait, never the provider's internal reasoning.
+    pub(in crate::tui) progress: Option<String>,
+}
+
+fn long_wait_progress(elapsed: Duration, engine: Option<&str>, step: Option<&str>) -> Option<String> {
+    (elapsed >= Duration::from_secs(15)).then(|| format!("{} · {}", engine.unwrap_or("Aether"), step.unwrap_or("esperando respuesta")))
 }
 
 /// A message Enter queued while a turn ran (S14): the text as it will be sent and the radar row it was typed under.
@@ -582,6 +588,8 @@ impl Waiting {
 }
 
 struct Turn {
+    /// Only the latest fixed category, never a tool argument or raw diagnostic.
+    dispatch_refusal: Option<&'static str>,
     /// It sends a message `/retry` would send again: not a command's job nor the answer to a question.
     resendable: bool,
     handle: JoinHandle<()>,
@@ -993,7 +1001,12 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                     let name = super::tool_ui_text(&row.tool, 48);
                     let status = if row.ok { "ok" } else { "falló" };
                     let detail = super::tool_ui_text(&row.detail, 180);
-                    if detail.is_empty() { format!("{name} · {status}") } else { format!("{name} · {status} · {detail}") }
+                    let mut line = format!("{name} · {status}");
+                    if !detail.is_empty() { line.push_str(&format!(" · {detail}")); }
+                    if row.elapsed_ms >= 1000 {
+                        line.push_str(&format!(" · +{}", super::elapsed(row.elapsed_ms / 1000)));
+                    }
+                    line
                 }).collect::<Vec<_>>().join("\n");
                 self.note = None;
                 self.print(("Herramientas del turno".into(), body));
@@ -1379,7 +1392,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         self.log.close_suggestions();
         self.rendered.take();
         self.scroll.set(0);
-        self.turn = Some(Turn { resendable: false, handle, started: Instant::now(), done, result: None, voice: false, call: RefCell::new(None) });
+        self.turn = Some(Turn { dispatch_refusal: None, resendable: false, handle, started: Instant::now(), done, result: None, voice: false, call: RefCell::new(None) });
         true
     }
 
@@ -1975,9 +1988,13 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
 
     /// The running turn, as its live row shows it; `None` at rest.
     pub(in crate::tui) fn activity(&self) -> Option<Activity> {
-        self.turn.as_ref()?;
+        let turn = self.turn.as_ref()?;
         let secs = (self.frame as u64).saturating_mul(FRAME.as_millis() as u64) / 1000;
-        Some(Activity { state: self.state, frame: self.frame, secs, cancelling: self.cancelling })
+        let progress = if self.cancelling || self.asking || self.state == "hablando" { None } else {
+            long_wait_progress(turn.started.elapsed(), self.view_cache.label.as_deref(),
+                self.using.as_ref().map(|(tool, _)| tool.as_str()))
+        };
+        Some(Activity { state: self.state, frame: self.frame, secs, cancelling: self.cancelling, progress })
     }
 
     /// The open question, as its live row shows it; `None` while a turn runs (its own row is the live one) and once it
@@ -1991,6 +2008,10 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     pub(in crate::tui) fn using(&self) -> Option<(&str, &str)> {
         self.turn.as_ref()?;
         self.using.as_ref().map(|(tool, summary)| (tool.as_str(), summary.as_str()))
+    }
+
+    pub(super) fn dispatch_refusal(&self) -> Option<&'static str> {
+        self.turn.as_ref()?.dispatch_refusal.filter(|_| !self.cancelling && !self.asking)
     }
 
     /// Advances the live rows and expires a temporary note. True when either needs a redraw; separate from event polling.
@@ -2778,12 +2799,15 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                             self.asking = false;
                             self.question = None;
                         }
-                        if let AetherEvent::Tool { tool, ok, .. } = &event {
+                        if let AetherEvent::Tool { tool, ok, summary } = &event {
                             let duration = self.tool_started.take().zip(at)
                                 .filter(|((name, _), _)| name == tool)
                                 .and_then(|((_, start), end)| end.checked_duration_since(start))
                                 .map(|elapsed| elapsed.as_millis());
-                            self.log.complete_tool(tool, *ok, argument.as_deref(), measured.or(duration));
+                            let refusal = self.log.tool_result(tool, *ok, summary, argument.as_deref(), measured.or(duration));
+                            if tool == "dispatch_mission" {
+                                if let Some(turn) = &mut self.turn { turn.dispatch_refusal = refusal; }
+                            }
                             changed = true;
                         } else if let AetherEvent::ToolWaiting { tool, summary } = &event {
                             // Not over, so no duration: the call waits for the user, it did not fail.

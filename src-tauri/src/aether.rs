@@ -1207,7 +1207,7 @@ REMINDER (reply format): answer with ONE valid JSON object and nothing else: {\"
 ";
 
 /// The turn's own error code for an answer that was still native tool-call markup after the reminder.
-const NATIVE_MARKUP: &str = "native_markup";
+pub(crate) const NATIVE_MARKUP: &str = "native_markup";
 
 /// What to say when the model gives no answer: why, and what AETHER does see right now.
 fn fallback_say(reason: &str, events: &[crate::model::AgentEvent], now: u64) -> String {
@@ -3466,7 +3466,7 @@ impl Aether {
             // A native tool call printed as text (DeepSeek's DSML markup, odd/tasks/aether-staff-dsml-tui-selection.md S6)
             // is the same mistake as one the provider rejected: it never reaches `parse_reply` or the chat.
             let native = |attempt: &Result<crate::assistant::ProviderReply, AssistantError>| match attempt {
-                Err(e) => e.code == "tool_use",
+                Err(e) => matches!(e.code, "tool_use" | NATIVE_MARKUP),
                 Ok(r) => protocol::leaked_native_tools(&r.response),
             };
             if recovered {
@@ -3497,7 +3497,9 @@ impl Aether {
                     if answer_now.len() <= room {
                         (attempt, used) = self.measured_call(engine, &prompt, Some(used.engine), (step, max_steps), Some(&answer_now), &mut draft);
                         fell_back |= used.fell_back_from.is_some();
-                        if matches!(&attempt, Ok(r) if protocol::leaked_native_tools(&r.response)) {
+                        // This is synthesis, not another dispatch step. A model that
+                        // ignores ANSWER_NOW cannot make a call via this last attempt.
+                        if matches!(&attempt, Ok(r) if protocol::leaked_native_tools(&r.response) || !parse_reply(&r.response).calls.is_empty()) {
                             attempt = Err(AssistantError::new(NATIVE_MARKUP, "markup de herramientas nativas en la respuesta"));
                         }
                     }
@@ -3541,7 +3543,7 @@ impl Aether {
                     self.record_engine_failure(used.engine, &self.assistant.engine_model(used.engine), &e);
                     let why = match e.code {
                         "tool_use" => "el modelo intentó usar una herramienta que no tiene y descarté su respuesta (lo intenté dos veces)".to_owned(),
-                        NATIVE_MARKUP => "el modelo respondió con marcas de herramientas nativas en vez del formato que le pido y descarté su respuesta (lo intenté dos veces)".to_owned(),
+                        NATIVE_MARKUP => "el modelo respondió con marcas de herramientas nativas en vez de una respuesta válida y la descarté tras reintentar".to_owned(),
                         _ => e.message,
                     };
                     let msg = fallback_say(&why, &self.assistant.events(), crate::collector::now_ms());
@@ -4511,7 +4513,7 @@ impl Aether {
     fn refuse_before_dispatch(&self, tool: &str, why: &str) -> ToolOutcome {
         if self.turn_edits_frozen() {
             if let Some(name) = Self::catalog_tool(tool) {
-                self.record_autonomy_tool(false, crate::persistence::autonomy_tools::ToolMetadata::Other(name));
+                self.record_autonomy_tool(false, autonomy_tools::catalog_metadata(name, Some(why)));
             }
         }
         self.refuse(&clean(tool, 40), why)
@@ -4650,7 +4652,11 @@ impl Aether {
             let name = (!awaits_autonomy_approval).then(|| Self::catalog_tool(&call.tool)).flatten();
             if let Some(name) = name {
                 let ok = observed_ok.unwrap_or_else(|| outcome.dispatch_succeeded());
-                self.record_autonomy_tool(ok, crate::persistence::autonomy_tools::ToolMetadata::Other(name));
+                let refusal = match &outcome {
+                    ToolOutcome::Result(text) => text.strip_prefix("refused: "),
+                    ToolOutcome::Ask(_) => None,
+                };
+                self.record_autonomy_tool(ok, autonomy_tools::catalog_metadata(name, refusal));
             }
         }
         if let (Some(sources), ToolOutcome::Result(text)) = (sources, &outcome) { sources.record(call, text); }
@@ -5266,6 +5272,14 @@ impl Aether {
     fn refuse(&self, tool: &str, why: &str) -> ToolOutcome {
         self.emit(AetherEvent::Tool { tool: tool.into(), ok: false, summary: clean(why, 160) });
         ToolOutcome::Result(format!("refused: {why}"))
+    }
+
+    /// Fixed, non-sensitive category for rendering a mission refusal in the chat UI.
+    pub(crate) fn dispatch_refusal_category(why: &str) -> &'static str {
+        match autonomy_tools::catalog_metadata("dispatch_mission", Some(why)) {
+            crate::persistence::autonomy_tools::ToolMetadata::MissionRefusal(category) => category,
+            _ => "Lanzamiento rechazado",
+        }
     }
 
     fn create_project(&self, call: &Call) -> ToolOutcome {

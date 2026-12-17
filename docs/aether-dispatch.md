@@ -41,6 +41,8 @@ El selector muestra lo que el host puede iniciar; cambiar de motor/modelo o de e
 
 ### Cambiar, cancelar y reintentar
 
+Si el modelo no consigue proponer un lanzamiento, el chat muestra el motivo del último rechazo pendiente. Si corrige la propuesta, verás la tarjeta de confirmación en lugar del error anterior. Con `/edits on`, `/tools` muestra cada intento registrado de `dispatch_mission` y la categoría del rechazo, sin copiar la tarea ni las rutas del error.
+
 Antes de confirmar, ajusta la selección en el selector o rechaza la tarjeta y formula una propuesta corregida. Una vez iniciada, usa `/interrupt <agente>` o `/stop <agente>` para pedir detenerla; el efecto depende de que el host entregue el evento de parada. `/restart <agente>` vuelve a iniciar en la carpeta de la sesión y `/deliver <misión>` reintenta escribir solo la tarea previamente aprobada que no llegó a entregarse. `/resolve <misión>` delega resolución de conflictos, no integra. Revisa alertas y el estado actual antes de repetir una operación.
 
 | Control | Uso |
@@ -61,6 +63,12 @@ Antes de confirmar, ajusta la selección en el selector o rechaza la tarjeta y f
 | `/discard <misión>` | Elimina el worktree y rama de la misión tras confirmación; irreversible para el trabajo no recuperable. |
 
 Las preguntas de permiso pueden expirar; contesta la tarjeta vigente, no una solicitud histórica. Si un lanzamiento queda esperando una confirmación, resuélvela o revisa `/alerts`; la ausencia de actividad no prueba fallo ni éxito. Si un agente termina, observa el resultado con `/tail`, `/diff` o la vista de misión y comprueba criterios por separado. Usa `/forget` solo para olvidar una terminal terminada; no es una forma de detener una activa.
+
+## Si se rechaza un despacho
+
+Si se rechaza `dispatch_mission`, el chat muestra el motivo disponible sin exponer los argumentos. En un turno nativo, el motor puede corregir la solicitud una vez. Un segundo rechazo cierra el turno aunque hayan cambiado los argumentos. Un despacho aceptado elimina el rechazo pendiente. Las comprobaciones y confirmaciones se mantienen.
+
+Tras un rechazo, si pasan 30 segundos sin texto visible del motor, AETHER devuelve el avance y lo que quedó pendiente. La actividad interna no reinicia el plazo. Si hay una herramienta en curso, espera su resultado. Las preguntas de confirmación y tu cancelación tienen prioridad.
 
 ## Encadenar misiones con un pipeline
 

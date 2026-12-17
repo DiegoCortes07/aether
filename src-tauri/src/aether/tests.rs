@@ -7171,6 +7171,26 @@ fn twice_native_tools_with_evidence_gets_one_last_ask_for_the_answer() {
 }
 
 #[test]
+fn twice_printed_markup_with_evidence_gets_one_answer_only_attempt() {
+    for recovery in [r#"{"say":"big.rs define funciones numeradas."}"#, r#"{"say":"NOT_AN_ANSWER","calls":[{"tool":"list_workspaces","args":{}}]}"#] {
+        let (r, p) = u5_provider_rig();
+        u5_big(&r);
+        *p.steps.lock().unwrap() = [
+            Ok(u5_calls(vec![u2_range(&r.folder, "big.rs", 1.into(), 20.into())])),
+            Ok(DSML_LEAK.to_owned()), Ok(DSML_LEAK.to_owned()), Ok(recovery.to_owned()),
+        ].into_iter().collect();
+        let reply = r.aether.say("¿qué hay en big.rs?").unwrap().reply;
+        let prompts = p.prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 4, "{reply}");
+        assert!(prompts[3].contains(ANSWER_NOW));
+        assert_eq!(reply.starts_with("big.rs define funciones numeradas."), !recovery.contains("calls"), "{reply}");
+        assert!(!reply.contains("NOT_AN_ANSWER") && reply.contains("Fuentes consultadas"), "{reply}");
+        assert_no_raw_markup(&r, &reply);
+        assert!(!r.events.lock().unwrap().iter().any(|e| matches!(e, AetherEvent::ToolStart { tool, .. } if tool == "list_workspaces")));
+    }
+}
+
+#[test]
 fn a_call_that_runs_out_of_time_before_any_evidence_is_asked_once_more_and_the_turn_answers() {
     let (r, p) = u5_provider_rig();
     *p.steps.lock().unwrap() = [Err("timeout"), Ok(r#"{"say":"La librería solo es rlib."}"#.to_owned())].into_iter().collect();

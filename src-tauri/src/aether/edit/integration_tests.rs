@@ -725,8 +725,12 @@ fn autonomy_t3_refused_handoff_names_what_is_missing_and_the_turn_does_not_end_o
     assert!(prompts[1].contains("refused: al handoff le falta objective: "), "the refusal names the field: {}", prompts[1]);
     assert!(prompts[1].contains(r#""handoff":{"objective":"…""#), "and shows the call to send: {}", prompts[1]);
     assert!(!prompts[1].contains("stands refused") && prompts[2].contains("dispatch_mission stands refused"), "{}", prompts[2]);
+    let tools = rig.aether.current_turn_tools().unwrap();
+    let attempts: Vec<_> = tools.iter().filter(|tool| tool.tool == "dispatch_mission")
+        .map(|tool| (tool.ok, tool.detail.as_str())).collect();
+    assert_eq!(attempts, [(false, "Falta el objetivo del handoff"), (true, "")]);
     assert!(matches!(rig.confirms().as_slice(), [AetherEvent::Confirm { what, .. }] if what.contains("handoff")), "{proposed}");
-    assert!(!proposed.contains("No se pudo") && !base.exists());
+    assert!(!proposed.contains("No se pudo") && !proposed.contains("No se ejecutó") && !base.exists());
 }
 
 /// The same scripted direct API can run with or without a saved chat.

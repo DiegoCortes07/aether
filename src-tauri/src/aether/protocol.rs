@@ -372,6 +372,13 @@ const PARAMETER_TAG: &str = "<parameter name=";
 
 fn prints_a_call(text: &str) -> bool { text.contains(INVOKE_TAG) && text.contains(PARAMETER_TAG) }
 
+/// Native chat is prose, not an envelope: an arbitrary JSON object or HTML
+/// example is allowed. Only reject an actual printed tool-call marker.
+pub(crate) fn printed_native_call(text: &str) -> bool {
+    DSML_MARKERS.iter().any(|m| text.contains(m)) || prints_a_call(text)
+        || TOOL_TAGS.iter().any(|tag| text.split(tag).skip(1).any(|tail| tail.trim_start().starts_with(['{', '[', '<'])))
+}
+
 /// The model answered with a native tool call printed as text instead of the `{"say","calls"}` envelope: DSML markup
 /// or an `<invoke>` with its `<parameter>`s anywhere, a tool tag outside a clean envelope, or a broken JSON object that starts with tool arguments. Prose without
 /// any of these is still an answer (`parse_reply` keeps it), and so is a broken object that starts with a key of the
@@ -539,6 +546,11 @@ impl Default for SayStreamExtractor {
 impl SayStreamExtractor {
     pub fn new() -> Self {
         Self { state: SayState::Start, buf: String::new(), esc: None, tail: String::new() }
+    }
+
+    /// ACP already yields assistant text; apply only the split-marker guard.
+    pub(crate) fn plain() -> Self {
+        Self { state: SayState::PlainText, ..Self::new() }
     }
 
     /// Emits `text` unless it carries native tool-call markup (odd/tasks/aether-staff-dsml-tui-selection.md S7). A tail

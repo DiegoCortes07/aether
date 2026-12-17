@@ -1326,7 +1326,7 @@ fn an_idle_panel_without_a_notice_does_not_animate_and_a_running_frame_is_report
     let (fake, _, mut panel) = fixture(vec![], false);
     assert!(!panel.animate() && panel.activity().is_none(), "a panel at rest never asks for a frame");
     panel.submit("x");
-    assert_eq!(panel.activity(), Some(Activity { state: "escuchando", frame: 0, secs: 0, cancelling: false }));
+    assert_eq!(panel.activity(), Some(Activity { state: "escuchando", frame: 0, secs: 0, cancelling: false, progress: None }));
     // The clock, not a call count, moves the frame: within one frame nothing is reported, a later frame is reported once.
     panel.set_frame(usize::MAX);
     assert!(panel.animate(), "the frame the clock is at replaces the one on screen");
@@ -1334,6 +1334,9 @@ fn an_idle_panel_without_a_notice_does_not_animate_and_a_running_frame_is_report
     assert!(frame < 40, "about ten seconds at most have passed: {frame}");
     std::thread::sleep(FRAME + Duration::from_millis(30));
     assert!(panel.animate() && panel.activity().unwrap().frame > frame);
+    panel.view_cache.label = Some("OpenCode · DeepSeek".into());
+    panel.turn.as_mut().unwrap().started = Instant::now() - Duration::from_secs(15);
+    assert!(panel.activity().unwrap().progress.as_deref().is_some_and(|s| s.contains("OpenCode · DeepSeek")));
     fake.release.send(Ok(())).unwrap();
     wait_idle(&mut panel);
     assert!(!panel.animate() && panel.activity().is_none(), "the row goes with the turn");
@@ -4313,6 +4316,30 @@ fn s4_bare_diff_with_edits_enabled_reports_no_selected_project() {
 }
 
 #[test]
+fn tools_shows_recording_offsets_from_the_user_turn_not_from_the_first_tool() {
+    use crate::persistence::{Memory, autonomy_tools::{ToolMetadata, TurnTool}};
+    struct DelayedTools;
+    impl Engine for DelayedTools {
+        fn say(&self, _: &str, _: Option<&str>) -> Result<(), String> { panic!("not a model turn") }
+        fn cancel(&self) { panic!("not a model turn") }
+        fn edits_enabled(&self) -> bool { true }
+        fn current_turn_tools(&self) -> Result<Vec<TurnTool>, String> {
+            let memory = Memory::open_in_memory()?;
+            memory.conversation_add_turn("chat", "user", "investigate", 10_000)?;
+            let id = memory.conversation_last_user_turn_id("chat")?.unwrap();
+            memory.record_turn_tool(id, 91_000, true, ToolMetadata::Other("list_projects"))?;
+            memory.record_turn_tool(id, 315_000, false, ToolMetadata::Other("dispatch_mission"))?;
+            memory.turn_tools(id)
+        }
+    }
+    let (_tx, rx) = channel();
+    let mut panel = Panel::new(Arc::new(DelayedTools), rx);
+    panel.run_command("tools");
+    let (_, body) = last_output(&panel);
+    assert_eq!(body, "list_projects · ok · +1 min 21 s\ndispatch_mission · falló · +5 min 05 s");
+}
+
+#[test]
 fn s4_tools_prints_only_bounded_sanitized_metadata() {
     use crate::persistence::autonomy_tools::TurnTool;
     struct WithTools;
@@ -4322,7 +4349,7 @@ fn s4_tools_prints_only_bounded_sanitized_metadata() {
         fn edits_enabled(&self) -> bool { true }
         fn current_turn_tools(&self) -> Result<Vec<TurnTool>, String> {
             Ok((0..65).map(|i| TurnTool {
-                turn_id: 1, ts: i, kind: "read".into(), tool: "read_file".into(), ok: i != 0,
+                turn_id: 1, ts: i, elapsed_ms: i, kind: "read".into(), tool: "read_file".into(), ok: i != 0,
                 summary: "ignore unstructured summary".into(), detail: format!("src/\x1b[31mfile-{i}.rs {}", "x ".repeat(100)),
             }).collect())
         }
@@ -4429,6 +4456,34 @@ fn synthesis_command_shows_the_state_sets_it_and_says_when_it_was_not_saved() {
     let mut failing = panel_of(Arc::new(Memory { on: AtomicBool::new(false), fail: true }));
     failing.run_command("synthesis on");
     assert_eq!(failing.note(), Some("No se guardó el cambio de /synthesis: disco lleno"));
+}
+
+#[test]
+fn live_dispatch_panel_reports_the_refusal_not_the_call_argument_before_the_answer() {
+    let (fake, _, mut panel) = fixture(vec![], false);
+    let (tx, rx) = aether::console_queue::channel();
+    panel.set_console_events(rx);
+    panel.submit("Despacha una misión");
+    tx.send(console_event(AetherEvent::SayDelta { text: "Avance parcial".into() })).unwrap();
+    tx.send(console_event(AetherEvent::ToolStart { tool: "dispatch_mission".into(), summary: "ejemplo".into() })).unwrap();
+    tx.send(aether::ConsoleMessage::Event(aether::ConsoleEvent {
+        event: AetherEvent::Tool { tool: "dispatch_mission".into(), ok: false,
+            summary: "Indica el repositorio por su ruta completa: PRIVATE_REASON".into() },
+        emitted_at: Instant::now(), argument: Some("PRIVATE_ARGUMENT".into()), duration_ms: Some(12),
+    })).unwrap();
+    panel.poll();
+    for (width, height) in [(80, 24), (120, 40)] {
+        let shown = all_text(width, height, &panel);
+        assert_eq!(shown.matches("Despacho rechazado: Falta la ruta completa del repositorio").count(), 1, "{shown}");
+        assert!(!shown.contains("PRIVATE_"), "{shown}");
+    }
+    assert!(panel.log().entries().any(|e| matches!(e, Entry::Aether { text, is_final: false } if text == "Avance parcial")));
+    tx.send(console_event(AetherEvent::Say { text: "Falta el repositorio.".into(), is_final: true })).unwrap();
+    panel.poll();
+    assert!(panel.log().entries().any(|e| matches!(e, Entry::Aether { text, is_final: true } if text == "Falta el repositorio.")));
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    assert!(panel.dispatch_refusal().is_none());
 }
 
 #[test]
@@ -4748,4 +4803,11 @@ fn a_chosen_message_shows_its_rail_and_its_actions_in_the_loop_and_its_keys_act_
     kept.push_back(alt('e'));
     let kept = run(&kept);
     assert!(shows(&kept, "❯ borrador") && shows(&kept, "Vacía el borrador"));
+}
+
+#[test]
+fn live_dispatch_long_wait_progress_starts_at_fifteen_seconds_and_names_engine_and_step() {
+    assert_eq!(super::long_wait_progress(Duration::from_secs(14), Some("OpenCode · DeepSeek"), None), None);
+    assert_eq!(super::long_wait_progress(Duration::from_secs(15), Some("OpenCode · DeepSeek"), Some("dispatch_mission")), Some("OpenCode · DeepSeek · dispatch_mission".into()));
+    assert_eq!(super::long_wait_progress(Duration::from_secs(16), None, None), Some("Aether · esperando respuesta".into()));
 }

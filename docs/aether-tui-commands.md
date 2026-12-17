@@ -9,6 +9,10 @@ Esta página reúne los **79 comandos** que aparecen en el registro del composit
 - Las órdenes que muestran **confirmación** solo realizan la acción tras la aceptación. Lee el destino, el alcance y las consecuencias de la tarjeta antes de confirmar. Una consulta o una lista no cambia nada.
 - Las sugerencias por prefijo no son necesariamente alias. El código conserva intencionadamente ciertas prioridades de autocompletado para prefijos cortos.
 
+## Turnos largos
+
+Si un turno sigue en curso tras 15 segundos, la fila de actividad muestra el motor y, cuando corresponde, la herramienta activa, además del tiempo transcurrido. **Ctrl+X** cancela el turno; el aviso no implica que AETHER haya terminado.
+
 ## Proveedor y modelo
 
 | Comando | Uso | Efecto y límites |
@@ -34,7 +38,7 @@ Esta página reúne los **79 comandos** que aparecen en el registro del composit
 | `/prs` | `/prs` | Lista PR abiertos del proyecto y su estado de CI; lectura, no abre ni publica un PR. |
 | `/cost` | `/cost` | Muestra tokens, uso de caché y gasto estimado por proveedor y modelo. La estimación depende de datos disponibles y tarifas conocidas. |
 | `/usage` | `/usage` | Otra entrada al mismo informe que `/cost`. |
-| `/tools` | `/tools` | Muestra herramientas registradas en el turno actual; requiere `/edits on` para mostrar las herramientas de edición que habilita esa vista. |
+| `/tools` | `/tools` | Con `/edits on`, muestra las herramientas registradas en el turno actual. A partir del primer segundo, `+1 min 21 s` indica cuándo se registró el resultado desde tu mensaje, no cuánto tardó la herramienta. |
 
 ## Terminales, agentes y misiones
 

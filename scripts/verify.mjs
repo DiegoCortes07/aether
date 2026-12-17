@@ -399,11 +399,20 @@ export function acquireBuildSlot(options = {}) {
   });
 }
 
+export function stepEnvironment(env, program, args, platform = process.platform) {
+  // A single test can launch several Git processes. One such test per logical
+  // CPU on Windows can starve unrelated timers even with just one build slot.
+  if (platform !== 'win32' || program !== 'cargo' || args[0] !== 'test') return env;
+  if (Object.keys(env).some(key => key.toUpperCase() === 'RUST_TEST_THREADS')
+      || args.some(arg => arg === '--test-threads' || arg.startsWith('--test-threads='))) return env;
+  return { ...env, RUST_TEST_THREADS: '2' };
+}
+
 function runStep(program, args, cwd, env) {
   return new Promise((resolve) => {
     const child = spawn(program, args, {
       cwd,
-      env,
+      env: stepEnvironment(env, program, args),
       stdio: ['inherit', 'pipe', 'pipe'],
       shell: program.endsWith('.cmd'),
     });

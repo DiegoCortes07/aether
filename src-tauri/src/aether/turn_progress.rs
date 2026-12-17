@@ -6,6 +6,53 @@ use std::time::{Duration, Instant};
 pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 // Leave time for process teardown, sending the tool error and one model decision.
 pub(super) const TOOL_TIMEOUT: Duration = Duration::from_secs(75);
+const REFUSAL_SILENCE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Only a visible reply can extend a refused launch's short correction window.
+/// A tool already running may still succeed or ask for confirmation. Its result
+/// must be known before the watchdog can close the turn.
+#[derive(Default)]
+pub(super) struct DispatchWait {
+    since: Option<Instant>,
+    in_tool: bool,
+    pub(super) closed: Option<Brake>,
+}
+
+impl DispatchWait {
+    pub(super) fn mission_result(&mut self, refused: bool, now: Instant) {
+        if !refused {
+            self.since = None;
+        } else if self.since.is_some() {
+            self.closed = Some(Brake::RepeatedRefusal);
+        } else {
+            self.since = Some(now);
+        }
+    }
+
+    pub(super) fn should_stop(&mut self, now: Instant) -> bool {
+        if !self.in_tool && self.closed.is_none() && self.since.is_some_and(|last| now.saturating_duration_since(last) >= REFUSAL_SILENCE_TIMEOUT) {
+            self.closed = Some(Brake::RefusalSilence);
+        }
+        self.closed.is_some()
+    }
+
+    pub(super) fn allow_text(&mut self, text: &str, now: Instant) -> bool {
+        if self.should_stop(now) { return false; }
+        if self.since.is_some() && !text.trim().is_empty() { self.since = Some(now); }
+        true
+    }
+
+    pub(super) fn begin_tool(&mut self, now: Instant) -> bool {
+        if self.should_stop(now) { return false; }
+        self.in_tool = true;
+        true
+    }
+
+    pub(super) fn end_tool(&mut self, now: Instant) -> bool {
+        self.in_tool = false;
+        self.should_stop(now)
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct IdleClock {
@@ -114,7 +161,7 @@ impl Draft {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Brake { Stop, Idle, Checkpoint, Loop, Disconnect }
+pub(super) enum Brake { Stop, Idle, Checkpoint, Loop, Disconnect, RefusalSilence, RepeatedRefusal }
 
 pub(super) const WARNING: &str = "[AETHER: No new evidence in three repetitions; change approach or synthesize what is verified.]";
 pub(super) const CLOSE: &str = "[AETHER: No more tools. Give the user one summary of verified results, pending work and sources. Do not claim unfinished actions.]";
@@ -169,6 +216,42 @@ impl Progress {
     }
 }
 
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+
+    #[test]
+    fn native_mission_only_visible_progress_renews_the_refusal_deadline() {
+        let start = Instant::now();
+        let mut wait = DispatchWait::default();
+        wait.mission_result(true, start);
+        assert!(wait.allow_text("En revisión", start + Duration::from_secs(29)));
+        assert!(wait.allow_text(" \n", start + Duration::from_secs(58)));
+        assert!(wait.should_stop(start + Duration::from_secs(59)));
+        assert!(matches!(wait.closed, Some(Brake::RefusalSilence)));
+        assert!(!wait.allow_text("late", start + Duration::from_secs(60)));
+        assert!(!wait.begin_tool(start + Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn native_mission_refusal_waits_for_an_in_flight_tool_and_accepts_a_real_correction() {
+        let start = Instant::now();
+        let later = start + REFUSAL_SILENCE_TIMEOUT * 2;
+        for corrected in [false, true] {
+            let mut wait = DispatchWait::default();
+            wait.mission_result(true, start);
+            assert!(wait.begin_tool(start));
+            assert!(!wait.should_stop(later));
+            if corrected { wait.mission_result(false, later); }
+            assert_eq!(wait.end_tool(later), !corrected);
+            if corrected {
+                wait.mission_result(true, later);
+                assert!(!wait.should_stop(later));
+            }
+        }
+    }
+}
+
 impl super::Aether {
     /// A local last step. No more provider calls or tools after Esc or a stall.
     /// Reserve space for the verified source ledger and outstanding plan even
@@ -183,9 +266,11 @@ impl super::Aether {
             Brake::Checkpoint => ("Llegué al límite de pasos antes de concluir.", "límite de pasos"),
             Brake::Loop => ("Me detuve porque las llamadas se repetían sin progreso.", "bucle"),
             Brake::Disconnect => ("Se interrumpió la conexión antes de concluir.", "conexión interrumpida"),
+            Brake::RefusalSilence => ("El despacho fue rechazado y pasaron 30 segundos sin respuesta del motor.", "despacho sin respuesta"),
+            Brake::RepeatedRefusal => ("El despacho fue rechazado dos veces. No volví a intentarlo.", "dos rechazos de despacho"),
         };
         let progress = !draft.is_empty() || !sources.is_empty() || !pending.is_empty()
-            || matches!(reason, Brake::Loop | Brake::Checkpoint);
+            || matches!(reason, Brake::Loop | Brake::Checkpoint | Brake::RefusalSilence | Brake::RepeatedRefusal);
         let mut head = self.stop_notice(sources, opening, limit);
         let mut tail = String::new();
         if progress {

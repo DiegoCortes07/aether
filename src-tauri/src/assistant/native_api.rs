@@ -338,7 +338,8 @@ impl ApiNativeRunner {
             _ => return self.request(key, body, cancel, idle, on_text),
         };
         let exposed = AtomicBool::new(false);
-        let mut retried = false;
+        let max_retries = if self.wire == Wire::Anthropic { 2 } else { 1 };
+        let mut retries = 0;
         let checked_idle = idle.clone();
         let check = || {
             if cancel.load(Ordering::SeqCst) { Err(self.wire.fail("cancelled")) }
@@ -357,10 +358,10 @@ impl ApiNativeRunner {
                     error.message = format!("La respuesta de {provider} quedó incompleta al perder la conexión. No se repitió el texto ya recibido.");
                     return Err(error);
                 }
-                Err(_) if retried => return Err(AssistantError::new("network", format!("Se interrumpió la conexión con {provider}. AETHER reintentó la petición sin éxito."))),
+                Err(_) if retries >= max_retries => return Err(AssistantError::new("network", format!("Se interrumpió la conexión con {provider}. AETHER reintentó la petición sin éxito."))),
                 Err(_) => {
-                    wait_retry(&check)?;
-                    retried = true;
+                    wait_retry(&check, Duration::from_millis(150 * (1 << retries)))?;
+                    retries += 1;
                 }
             }
         }
@@ -376,8 +377,8 @@ impl ApiNativeRunner {
     }
 }
 
-fn wait_retry(check: &dyn Fn() -> Result<()>) -> Result<()> {
-    let until = Instant::now() + Duration::from_millis(150);
+fn wait_retry(check: &dyn Fn() -> Result<()>, delay: Duration) -> Result<()> {
+    let until = Instant::now() + delay;
     while Instant::now() < until {
         check()?;
         std::thread::sleep(WATCH_EVERY.min(until.saturating_duration_since(Instant::now())));
