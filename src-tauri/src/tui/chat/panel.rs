@@ -993,7 +993,12 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                     let name = super::tool_ui_text(&row.tool, 48);
                     let status = if row.ok { "ok" } else { "falló" };
                     let detail = super::tool_ui_text(&row.detail, 180);
-                    if detail.is_empty() { format!("{name} · {status}") } else { format!("{name} · {status} · {detail}") }
+                    let mut line = format!("{name} · {status}");
+                    if !detail.is_empty() { line.push_str(&format!(" · {detail}")); }
+                    if row.elapsed_ms >= 1000 {
+                        line.push_str(&format!(" · +{}", super::elapsed(row.elapsed_ms / 1000)));
+                    }
+                    line
                 }).collect::<Vec<_>>().join("\n");
                 self.note = None;
                 self.print(("Herramientas del turno".into(), body));

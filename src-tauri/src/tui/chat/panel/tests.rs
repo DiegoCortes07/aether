@@ -4313,6 +4313,30 @@ fn s4_bare_diff_with_edits_enabled_reports_no_selected_project() {
 }
 
 #[test]
+fn tools_shows_recording_offsets_from_the_user_turn_not_from_the_first_tool() {
+    use crate::persistence::{Memory, autonomy_tools::{ToolMetadata, TurnTool}};
+    struct DelayedTools;
+    impl Engine for DelayedTools {
+        fn say(&self, _: &str, _: Option<&str>) -> Result<(), String> { panic!("not a model turn") }
+        fn cancel(&self) { panic!("not a model turn") }
+        fn edits_enabled(&self) -> bool { true }
+        fn current_turn_tools(&self) -> Result<Vec<TurnTool>, String> {
+            let memory = Memory::open_in_memory()?;
+            memory.conversation_add_turn("chat", "user", "investigate", 10_000)?;
+            let id = memory.conversation_last_user_turn_id("chat")?.unwrap();
+            memory.record_turn_tool(id, 91_000, true, ToolMetadata::Other("list_projects"))?;
+            memory.record_turn_tool(id, 315_000, false, ToolMetadata::Other("dispatch_mission"))?;
+            memory.turn_tools(id)
+        }
+    }
+    let (_tx, rx) = channel();
+    let mut panel = Panel::new(Arc::new(DelayedTools), rx);
+    panel.run_command("tools");
+    let (_, body) = last_output(&panel);
+    assert_eq!(body, "list_projects · ok · +1 min 21 s\ndispatch_mission · falló · +5 min 05 s");
+}
+
+#[test]
 fn s4_tools_prints_only_bounded_sanitized_metadata() {
     use crate::persistence::autonomy_tools::TurnTool;
     struct WithTools;
@@ -4322,7 +4346,7 @@ fn s4_tools_prints_only_bounded_sanitized_metadata() {
         fn edits_enabled(&self) -> bool { true }
         fn current_turn_tools(&self) -> Result<Vec<TurnTool>, String> {
             Ok((0..65).map(|i| TurnTool {
-                turn_id: 1, ts: i, kind: "read".into(), tool: "read_file".into(), ok: i != 0,
+                turn_id: 1, ts: i, elapsed_ms: i, kind: "read".into(), tool: "read_file".into(), ok: i != 0,
                 summary: "ignore unstructured summary".into(), detail: format!("src/\x1b[31mfile-{i}.rs {}", "x ".repeat(100)),
             }).collect())
         }

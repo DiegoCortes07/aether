@@ -34,7 +34,7 @@ Esta página reúne los **79 comandos** que aparecen en el registro del composit
 | `/prs` | `/prs` | Lista PR abiertos del proyecto y su estado de CI; lectura, no abre ni publica un PR. |
 | `/cost` | `/cost` | Muestra tokens, uso de caché y gasto estimado por proveedor y modelo. La estimación depende de datos disponibles y tarifas conocidas. |
 | `/usage` | `/usage` | Otra entrada al mismo informe que `/cost`. |
-| `/tools` | `/tools` | Muestra herramientas registradas en el turno actual; requiere `/edits on` para mostrar las herramientas de edición que habilita esa vista. |
+| `/tools` | `/tools` | Con `/edits on`, muestra las herramientas registradas en el turno actual. A partir del primer segundo, `+1 min 21 s` indica cuándo se registró el resultado desde tu mensaje, no cuánto tardó la herramienta. |
 
 ## Terminales, agentes y misiones
 

@@ -21,6 +21,8 @@ pub(crate) enum ToolMetadata<'a> {
 pub(crate) struct TurnTool {
     pub turn_id: i64,
     pub ts: u64,
+    /// Offset from the saved user message, not a measure of tool execution time.
+    pub elapsed_ms: u64,
     pub kind: String,
     pub tool: String,
     pub ok: bool,
@@ -97,12 +99,12 @@ impl Memory {
     fn query_tools(&self, filter: &str, params: impl rusqlite::Params) -> Result<Vec<TurnTool>, String> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(&format!(
-            "SELECT t.turn_id, t.ts, t.kind, t.tool, t.ok, t.summary, t.detail FROM aether_turn_tools t
+            "SELECT t.turn_id, t.ts, t.kind, t.tool, t.ok, t.summary, t.detail, MAX(0, t.ts - p.ts) FROM aether_turn_tools t
              JOIN aether_conversation_turns p ON p.id = t.turn_id WHERE {filter} ORDER BY t.rowid DESC LIMIT ?2"
         )).map_err(|e| e.to_string())?;
         let rows = stmt.query_map(params, |r| Ok(TurnTool {
             turn_id: r.get(0)?, ts: r.get(1)?, kind: r.get(2)?, tool: r.get(3)?,
-            ok: r.get(4)?, summary: r.get(5)?, detail: r.get(6)?,
+            ok: r.get(4)?, summary: r.get(5)?, detail: r.get(6)?, elapsed_ms: r.get(7)?,
         })).map_err(|e| e.to_string())?;
         let mut rows = rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
         rows.reverse();

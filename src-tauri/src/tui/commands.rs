@@ -125,7 +125,7 @@ pub(crate) const COMMANDS: [Command; 79] = [
     Command { name: "hide", usage: "/hide <agente>", about: "quita un agente del radar sin borrar nada (/unhide lo devuelve)", takes_args: true },
     Command { name: "unhide", usage: "/unhide <agente>", about: "vuelve a mostrar un agente oculto", takes_args: true },
     Command { name: "hidden", usage: "/hidden", about: "lista los agentes ocultos", takes_args: false },
-    Command { name: "tools", usage: "/tools", about: "muestra las herramientas registradas en el turno actual (con /edits on)", takes_args: false },
+    Command { name: "tools", usage: "/tools", about: "muestra las herramientas y cuándo se registraron en el turno actual (con /edits on)", takes_args: false },
     Command { name: "edits", usage: "/edits on|off", about: "activa o apaga las ediciones micro de AETHER (apagado por defecto)", takes_args: true },
     Command { name: "synthesis", usage: "/synthesis [on|off]", about: "síntesis con IA de la memoria: estado; on la activa (gasta cuota), off la apaga", takes_args: true },
     Command { name: "autonomy", usage: "/autonomy [preset|set|stop] [--project <ruta>]", about: "estado y control de la autonomía; stop la apaga al instante", takes_args: true },
