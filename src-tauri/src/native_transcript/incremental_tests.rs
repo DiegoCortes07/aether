@@ -15,6 +15,10 @@ impl Fixture {
     }
     fn store(&self) -> NativeTranscriptStore { NativeTranscriptStore::new(vec![(NativeSource::Claude, self.root.clone())]).feed_scoped() }
     fn write(&self, text: &str) { fs::write(&self.file, text).unwrap(); }
+    /// Sets the modification time to `at`, so a rewrite can keep the exact same timestamp.
+    fn set_modified(&self, at: SystemTime) {
+        fs::File::options().write(true).open(&self.file).unwrap().set_modified(at).unwrap();
+    }
     fn append(&self, text: &str) { fs::OpenOptions::new().append(true).open(&self.file).unwrap().write_all(text.as_bytes()).unwrap(); }
     /// Every page of the session, as (first page without its cursor and content, all the content).
     fn pages(&self, store: &NativeTranscriptStore) -> (Value, String) {
@@ -97,6 +101,21 @@ fn a_file_that_shrank_or_was_rewritten_is_filtered_again_from_its_start() {
     grows_like_a_fresh_read(&lines(10..30), |fx| fx.write(&format!("{}{}", lines(10..30).replacen("hola 10", "hola 99", 1), lines(30..32))));
     // Same length, other content.
     grows_like_a_fresh_read(&lines(10..30), |fx| fx.write(&lines(10..30).replace("hola", "adio")));
+}
+
+#[test]
+fn a_same_length_rewrite_that_keeps_a_recent_timestamp_is_filtered_again() {
+    let fx = Fixture::new();
+    let before = lines(10..30);
+    // Far enough ahead that it stays inside the unsettled window for the whole test, even on a loaded machine.
+    let stamp = SystemTime::now() + std::time::Duration::from_secs(60);
+    fx.write(&before);
+    fx.set_modified(stamp);
+    let store = fx.store();
+    fx.pages(&store);
+    fx.write(&before.replace("hola", "adio"));
+    fx.set_modified(stamp);
+    assert_eq!(fx.pages(&store), fx.fresh());
 }
 
 #[test]

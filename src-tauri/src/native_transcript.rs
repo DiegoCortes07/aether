@@ -201,7 +201,7 @@ pub struct NativeTranscriptStore { roots: Vec<(NativeSource, PathBuf)>, feed: Op
 impl NativeTranscriptStore {
     pub fn new(roots: Vec<(NativeSource, PathBuf)>) -> Self { Self { roots, feed: None } }
     /// The agent feed's store (odd/tasks/observer-idle-load.md S3): it keeps each file's filtered text while the file
-    /// keeps its canonical path, length and modification time, and reuses one walk of a source's tree for a few
+    /// keeps its canonical path, length and a settled modification time, and reuses one walk of a source's tree for a few
     /// seconds (listing pages and finding a session's file). Pages, cursors and warnings are the same as a plain
     /// store's. Only the feed builds one: every other caller needs each read to see the file as it is now.
     pub fn feed_scoped(mut self) -> Self {
@@ -496,7 +496,7 @@ impl NativeTranscriptStore {
     }
 
     /// The filtered text of an opened file. A feed-scoped store answers from what it kept for this exact version
-    /// (canonical path, length and modification time of the open handle) and keeps what it reads, unless the file
+    /// (canonical path, length and a settled modification time of the open handle) and keeps what it reads, unless the file
     /// changed while it was being read. The key is returned only for a kept text, whose prefix hashes may be remembered.
     fn filtered(&self, source: NativeSource, file: fs::File, path: &Path, canonical: Option<PathBuf>) -> Result<(Arc<Streamed>, Option<feed::Key>), String> {
         let Some(cache) = &self.feed else { return Ok((Arc::new(filtered_jsonl_stream(source, &file)?), None)) };
