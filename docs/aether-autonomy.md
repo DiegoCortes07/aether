@@ -40,6 +40,25 @@ Una edición directa mediante `edit_file` se limita a **un archivo existente ya 
 
 Consulta `/tools` para ver qué se ofrece en ese turno. Si la tarea queda fuera de estos límites, solicita una [misión aislada](aether-dispatch.md) en lugar de repetir la edición. El [editor manual](aether-changes.md) es otra vía: ahí eres tú quien modifica y guarda el archivo.
 
+### De qué proyecto habla el estado
+
+El estado de autonomía que lee el modelo, y el que muestra `/status` con las ediciones activas, se refiere a **un** proyecto:
+
+- Con una sesión seleccionada en el radar, el de esa sesión. Si no se conoce su carpeta, el estado es de solo lectura; nunca se toma el permiso de otro proyecto.
+- Sin sesión seleccionada, el destino de código al que quedó ligada tu pregunta en esta conversación. `/reset` y `/resume` lo olvidan.
+
+Cuando el estado es de solo lectura dice el motivo y cómo salir de él:
+
+| Motivo | Causa | Salida |
+|---|---|---|
+| `switch_off` | Las ediciones están apagadas. | `/edits on` |
+| `plan_mode` | El modo plan está activo. | `/plan off` |
+| `no_conversation` | No hay conversación abierta donde registrar el cambio. | Abre una conversación. |
+| `project_not_allowed` | No hay proyecto ligado, hay varios posibles, la sesión seleccionada no tiene carpeta conocida o la carpeta está fuera de las raíces de trabajo. El texto dice cuál de las cuatro es. | Selecciona una sesión del proyecto, nombra su carpeta o añádela con `/roots add <ruta>`. |
+| `not_git` | La carpeta no es un repositorio Git. | `git init` en esa carpeta. |
+
+Es un aviso, no un permiso: cada `edit_file` y cada `run_command` vuelven a pasar por todos los controles.
+
 ### Comprobar la edición
 
 Tras una edición, AETHER puede proponer una comprobación mediante `run_command`. Es otra operación: autorizar un reemplazo de texto no da permiso para ejecutar cualquier programa. Comprueba la carpeta, la orden concreta y el coste de ejecutarla. Si no hay una comprobación autorizada que haya pasado, el cambio sigue **sin verificar**.

@@ -6059,6 +6059,7 @@ fn autonomy_status_line_is_none_when_off_and_reports_tier_project_agents_and_rea
     let line_unbound = r.aether.autonomy_status_line(None, &[]).unwrap();
     assert!(line_unbound.contains("T0 · solo lectura"), "{line_unbound}");
     assert!(line_unbound.contains("motivo: no_conversation"), "{line_unbound}");
+    assert!(line_unbound.contains("abre una conversación"), "{line_unbound}");
 
     r.aether.bind_conversation("tui");
     let line_no_proj = r.aether.autonomy_status_line(None, &[]).unwrap();
@@ -6066,11 +6067,13 @@ fn autonomy_status_line_is_none_when_off_and_reports_tier_project_agents_and_rea
     assert!(line_no_proj.contains("proyecto: ninguno"), "{line_no_proj}");
     assert!(line_no_proj.contains("agentes vivos: 0"), "{line_no_proj}");
     assert!(line_no_proj.contains("motivo: project_not_allowed"), "{line_no_proj}");
+    assert!(line_no_proj.contains("vincula un proyecto"), "{line_no_proj}");
 
     r.aether.set_plan_mode(true);
     let line_plan = r.aether.autonomy_status_line(None, &[]).unwrap();
     assert!(line_plan.contains("T0 · solo lectura"), "{line_plan}");
     assert!(line_plan.contains("motivo: plan_mode"), "{line_plan}");
+    assert!(line_plan.contains("/plan off"), "{line_plan}");
 }
 
 // ---- deep-session-audit S1, S4: session_read navigates a long session ------------------------------------------

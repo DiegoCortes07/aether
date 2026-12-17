@@ -118,6 +118,65 @@ impl Reason {
     }
 }
 
+/// The project a turn's autonomy state is about, or why there is none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Scope {
+    /// The folder of the selected session, or the one the question was bound to.
+    Folder(String),
+    /// Nothing is selected and the question names no project.
+    Unbound,
+    /// Nothing is selected and the question fits several projects.
+    Ambiguous,
+    /// A session is selected and no folder of it is known.
+    SessionWithoutFolder,
+}
+
+impl Scope {
+    pub(crate) fn folder(&self) -> Option<&str> {
+        match self {
+            Scope::Folder(folder) => Some(folder),
+            _ => None,
+        }
+    }
+
+    /// What the user can do about a read-only turn, for the user (Spanish) and for the model (English). Only the missing
+    /// project has several causes: each one is left in its own way.
+    pub(crate) fn way_out(&self, reason: Reason) -> (&'static str, &'static str) {
+        match (reason, self) {
+            (Reason::SwitchOff, _) => (
+                "actívalas con /edits on",
+                "you cannot edit files or run checks yourself; agents and missions work as usual. Only when the user wants you to do it yourself, say they can turn it on with /edits on",
+            ),
+            (Reason::PlanMode, _) => ("sal del modo plan con /plan off", "plan mode is on; the user leaves it with /plan off"),
+            (Reason::NoConversation, _) => (
+                "abre una conversación antes de pedir un cambio",
+                "no conversation is open to record the change; the user must open one first",
+            ),
+            (Reason::ProjectNotAllowed, Scope::Unbound) => (
+                "vincula un proyecto: selecciona una sesión suya en el radar o nombra su carpeta",
+                "no project is bound to this turn; ask the user to select a project in the radar or to name its folder",
+            ),
+            (Reason::ProjectNotAllowed, Scope::Ambiguous) => (
+                "hay varios proyectos posibles: selecciona uno en el radar o nombra su carpeta",
+                "several projects fit this turn; ask the user to select a project in the radar or to name one folder",
+            ),
+            (Reason::ProjectNotAllowed, Scope::SessionWithoutFolder) => (
+                "la sesión seleccionada no tiene una carpeta conocida: selecciona otra del proyecto",
+                "the selected session has no known folder; ask the user to select a project by another of its sessions",
+            ),
+            (Reason::ProjectNotAllowed, Scope::Folder(_)) => (
+                "la carpeta está fuera de las raíces de trabajo: añádela con /roots add <ruta>",
+                "the project's folder is outside the working roots; the user can allow it with /roots add <path>",
+            ),
+            (Reason::NotGit, _) => (
+                "la carpeta no es un repositorio git: créalo con git init",
+                "the project's folder is not a git repository; the user must run git init there first",
+            ),
+            _ => (reason.message(), reason.message()),
+        }
+    }
+}
+
 /// Gate decision for a single proposal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Verdict {
