@@ -1242,6 +1242,86 @@ fn run_edit_checks_checkpoint_limit_before_writing_and_undo_audits_before_restor
     assert_eq!(undo_row.execution_status, "ok");
 }
 
+/// The project's own verification, committed: one node step that leaves `ran.txt` behind and exits with `code`.
+fn declare_check(rig: &EditRig, code: u8) {
+    std::fs::create_dir_all(rig.repo.join(".aether")).unwrap();
+    std::fs::write(rig.repo.join("check.mjs"), format!("import fs from 'node:fs';\nfs.writeFileSync('ran.txt', 'ran');\nconsole.log('checked');\nprocess.exit({code});\n")).unwrap();
+    std::fs::write(rig.repo.join(".aether/project.json"), r#"{"verify":{"quick":[{"run":"node check.mjs --all"}],"timeoutSecs":120}}"#).unwrap();
+    run_git(&rig.repo, &["add", "."]);
+    run_git(&rig.repo, &["commit", "-m", "declare the check"]);
+}
+
+#[test]
+fn a_micro_edit_closes_verified_with_the_check_the_project_declares() {
+    let _serial = super::TEST_RUN_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let rig = setup_rig(&[], true);
+    declare_check(&rig, 0);
+    let edit = edit_call_json(&rig.repo, "src_a.rs", "let x = 1;", "let x = 2;");
+    *rig.seq.replies.lock().unwrap() = VecDeque::from(vec![edit, run_call_json(&rig.repo, "verify.quick")]);
+    rig.aether.say("corrige x en src_a.rs").unwrap();
+    assert!(rig.prompts()[0].contains("Project checks for run_command: verify.quick.\n"), "{}", rig.prompts()[0]);
+    rig.clear_events();
+    let edited = rig.aether.say("sí").unwrap();
+    assert!(!edited.reply.contains("verificado:"), "{}", edited.reply);
+    let confirms = rig.confirms();
+    let [AetherEvent::Confirm { title, what, danger, parts, .. }] = confirms.as_slice() else { panic!("one card for the check: {confirms:?}") };
+    assert_eq!((title.as_str(), danger.len()), ("aether_run", 0));
+    assert!(what.contains("verify.quick") && what.contains("1. node check.mjs --all") && what.contains("límite 2 min"), "{what}");
+    assert!(parts.iter().any(|p| p.label.contains(".aether/project.json") && p.text == "1. node check.mjs --all"), "{parts:?}");
+    assert!(!rig.repo.join("ran.txt").exists(), "nothing runs before the yes");
+
+    let checked = rig.aether.say("sí").unwrap();
+    assert!(checked.reply.contains("verificado: verify.quick (node check.mjs --all)"), "{}", checked.reply);
+    assert!(rig.repo.join("ran.txt").exists());
+    let audit = rig.memory.audit_list(20);
+    assert!(audit.iter().any(|a| a.action_kind == "aether_run" && a.approved_by_user && a.execution_status == "ok" && a.payload.contains("verify.quick: node check.mjs --all")), "{audit:?}");
+    let tools = rig.aether.current_turn_tools().unwrap();
+    assert!(tools.iter().any(|t| t.tool == "run_command" && t.ok && t.detail == "verify.quick"), "{tools:?}");
+}
+
+#[test]
+fn a_declared_check_that_fails_is_never_called_verified_and_counts_like_any_other() {
+    let _serial = super::TEST_RUN_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let rig = setup_rig(&[], true);
+    declare_check(&rig, 1);
+    for round in 1..=2 {
+        *rig.seq.replies.lock().unwrap() = VecDeque::from(vec![run_call_json(&rig.repo, "node check.mjs --all")]);
+        rig.aether.say("verifica").unwrap();
+        let reply = rig.aether.say("sí").unwrap().reply;
+        assert!(reply.contains("verificación fallida:") && !reply.contains("verificado:"), "{reply}");
+        assert_eq!(reply.contains("verification_failed"), round == 2, "{reply}");
+    }
+}
+
+#[test]
+fn only_the_confirmed_steps_run_and_the_model_cannot_rewrite_them() {
+    let rig = setup_rig(&[], true);
+    declare_check(&rig, 0);
+    // The file changes while the question waits: the yes was for other steps.
+    *rig.seq.replies.lock().unwrap() = VecDeque::from(vec![run_call_json(&rig.repo, "verify.quick")]);
+    rig.aether.say("verifica").unwrap();
+    std::fs::write(rig.repo.join(".aether/project.json"), r#"{"verify":{"quick":[{"run":"node check.mjs --other"}]}}"#).unwrap();
+    let reply = rig.aether.say("sí").unwrap().reply;
+    assert!(reply.contains("changed_since_proposal") && !reply.contains("verificado:"), "{reply}");
+    assert!(!rig.repo.join("ran.txt").exists());
+    run_git(&rig.repo, &["checkout", "--", ".aether/project.json"]);
+
+    // A micro edit of the declaration is delegated, never proposed.
+    rig.clear_events();
+    let edit = edit_call_json(&rig.repo, ".aether/project.json", "--all", "--none");
+    *rig.seq.replies.lock().unwrap() = VecDeque::from(vec![edit, r#"{"say":"no puedo"}"#.to_owned()]);
+    rig.aether.say("cambia la verificación").unwrap();
+    assert!(rig.confirms().is_empty() && rig.prompts().last().unwrap().contains("category"), "{}", rig.prompts().last().unwrap());
+
+    // Anything else is refused as before, and the refusal names what the project does declare.
+    for (command, said) in [("node check.mjs --other", "usa verify.quick"), ("verify.full", "no declara verify.full")] {
+        *rig.seq.replies.lock().unwrap() = VecDeque::from(vec![run_call_json(&rig.repo, command), r#"{"say":"no"}"#.to_owned()]);
+        rig.aether.say("ejecuta").unwrap();
+        assert!(rig.confirms().is_empty(), "{command}");
+        assert!(rig.prompts().last().unwrap().contains(said), "{command}: {}", rig.prompts().last().unwrap());
+    }
+}
+
 fn run_call_json(folder: &Path, command: &str) -> String {
     serde_json::json!({
         "say": "propongo verificar",

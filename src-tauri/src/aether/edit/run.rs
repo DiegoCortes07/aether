@@ -3,7 +3,7 @@
 use crate::verify::allowlist::{self, Checked, Program};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, TryLockError};
+use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::time::Duration;
 
 static RUN_LOCK: Mutex<()> = Mutex::new(());
@@ -31,6 +31,44 @@ pub(crate) struct CommandRun {
     pub truncated: bool,
     pub summary: String,
     pub summary_truncated: bool,
+}
+
+impl CommandRun {
+    /// A run with no output yet.
+    pub(crate) fn empty(command: String, cwd: &Path, outcome: RunOutcome) -> Self {
+        CommandRun {
+            command,
+            cwd: cwd.to_path_buf(),
+            outcome,
+            duration_ms: 0,
+            output: String::new(),
+            total_bytes: 0,
+            truncated: false,
+            summary: String::new(),
+            summary_truncated: false,
+        }
+    }
+}
+
+/// One check at a time in the whole process.
+pub(crate) fn lock() -> Result<MutexGuard<'static, ()>, String> {
+    match RUN_LOCK.try_lock() {
+        Ok(guard) => Ok(guard),
+        Err(TryLockError::Poisoned(poisoned)) => Ok(poisoned.into_inner()),
+        Err(TryLockError::WouldBlock) => Err("ya hay una comprobación en curso; espera a que termine".to_owned()),
+    }
+}
+
+pub(crate) fn outcome_of(outcome: crate::verify::exec::Outcome) -> RunOutcome {
+    use crate::verify::exec::Outcome;
+    match outcome {
+        Outcome::Exited(0) => RunOutcome::Passed,
+        Outcome::Exited(code) => RunOutcome::Failed { exit_code: Some(code), detail: format!("salió con código {code}") },
+        Outcome::TimedOut => RunOutcome::TimedOut,
+        Outcome::Stopped => RunOutcome::Stopped,
+        Outcome::NotRun(why) => RunOutcome::NotRun(why),
+        Outcome::Failed(why) => RunOutcome::Failed { exit_code: None, detail: why },
+    }
 }
 
 fn extract_manifest_path(checked: &Checked) -> Option<&str> {
@@ -132,31 +170,14 @@ pub(crate) fn run_allowed_with_scratch(
     }
 
     if stop.load(Ordering::SeqCst) {
-        return Ok(CommandRun {
-            command: checked.display(),
-            cwd: project.to_path_buf(),
-            outcome: RunOutcome::Stopped,
-            duration_ms: 0,
-            output: String::new(),
-            total_bytes: 0,
-            truncated: false,
-            summary: String::new(),
-            summary_truncated: false,
-        });
+        return Ok(CommandRun::empty(checked.display(), project, RunOutcome::Stopped));
     }
 
-    let _guard = match RUN_LOCK.try_lock() {
-        Ok(guard) => guard,
-        Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-        Err(TryLockError::WouldBlock) => {
-            return Err("ya hay una comprobación en curso; espera a que termine".to_owned());
-        }
-    };
+    let _guard = lock()?;
 
     {
         use crate::verify::exec::{
-            job_containment, resolve_program, run as exec_run, spec_from, Context, Outcome,
-            DEFAULT_TIMEOUT,
+            job_containment, resolve_program, run as exec_run, spec_from, Context, DEFAULT_TIMEOUT,
         };
 
         let host_env = crate::verify::runtime::host_env_now();
@@ -168,20 +189,8 @@ pub(crate) fn run_allowed_with_scratch(
         let forbidden: Vec<&Path> = forbidden_owned.iter().map(PathBuf::as_path).collect();
 
         let Some(program) = resolve_program(checked.program, path_var, &forbidden) else {
-            return Ok(CommandRun {
-                command: checked.display(),
-                cwd: project.to_path_buf(),
-                outcome: RunOutcome::NotRun(format!(
-                    "no se encontró `{}` en el PATH",
-                    checked.program.name()
-                )),
-                duration_ms: 0,
-                output: String::new(),
-                total_bytes: 0,
-                truncated: false,
-                summary: String::new(),
-                summary_truncated: false,
-            });
+            let why = format!("no se encontró `{}` en el PATH", checked.program.name());
+            return Ok(CommandRun::empty(checked.display(), project, RunOutcome::NotRun(why)));
         };
 
         let ctx = Context {
@@ -199,25 +208,10 @@ pub(crate) fn run_allowed_with_scratch(
             stop,
         );
 
-        let outcome = match run.outcome {
-            Outcome::Exited(0) => RunOutcome::Passed,
-            Outcome::Exited(code) => RunOutcome::Failed {
-                exit_code: Some(code),
-                detail: format!("salió con código {code}"),
-            },
-            Outcome::TimedOut => RunOutcome::TimedOut,
-            Outcome::Stopped => RunOutcome::Stopped,
-            Outcome::NotRun(msg) => RunOutcome::NotRun(msg),
-            Outcome::Failed(msg) => RunOutcome::Failed {
-                exit_code: None,
-                detail: msg,
-            },
-        };
-
         Ok(CommandRun {
             command: checked.display(),
             cwd: project.to_path_buf(),
-            outcome,
+            outcome: outcome_of(run.outcome),
             duration_ms: run.duration_ms,
             output: run.output,
             total_bytes: run.total_bytes,

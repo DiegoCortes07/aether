@@ -31,6 +31,7 @@ pub(super) fn of_op(op: &Op) -> Vec<&'static str> {
         Op::MergeMission(_) => vec!["Tu rama recibe un commit de integración; no se sube nada a origin."],
         Op::DeliverMission(_) => vec![AS_YOU],
         Op::Edit(_) => vec!["Se escribe en tu carpeta de trabajo, sin commit.", "/undo lo devuelve mientras el archivo no cambie después."],
+        Op::Run(r) if r.declared.is_some() => vec!["Corre el código del proyecto en tu equipo con tu usuario; puedes cortarlo mientras corre.", "/undo no deshace lo que los pasos escriban."],
         Op::Run(_) => vec!["Corre en tu equipo con tu usuario, 10 minutos como mucho.", "/undo no deshace lo que el comando escriba."],
         Op::McpCall(_) => vec!["Lo que haga ese programa queda fuera de AETHER: no puedo deshacerlo."],
         Op::ComputerUse(_) => vec!["This affects the selected application and cannot be undone by Aether."],
