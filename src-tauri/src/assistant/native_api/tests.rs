@@ -965,6 +965,16 @@ fn anthropic_and_deepseek_retry_a_silent_cut_request_once() {
 }
 
 #[test]
+fn anthropic_recovers_after_two_consecutive_silent_cuts() {
+    let r = run(Wire::Anthropic, vec![ok(String::new()), ok(String::new()), ok(says(Wire::Anthropic, "recovered", 2, 1))], setup());
+    assert_eq!(r.result.as_ref().map(|a| a.text.as_str()).ok(), Some("recovered"));
+    assert_eq!(r.requests.len(), 3);
+    assert_eq!(r.requests[0], r.requests[1]);
+    assert_eq!(r.requests[1], r.requests[2]);
+    assert_eq!(r.deltas, ["recovered"]);
+}
+
+#[test]
 fn a_silent_cut_after_a_tool_retries_only_that_request_with_its_results() {
     for wire in [Wire::Anthropic, Wire::Deepseek] {
         let r = run(wire, vec![
@@ -977,6 +987,19 @@ fn a_silent_cut_after_a_tool_retries_only_that_request_with_its_results() {
         assert_eq!(r.requests[1], r.requests[2], "retry must preserve the tool result request body");
         assert_eq!(r.tool_calls, [("echo".to_owned(), json!({}))], "{wire:?}");
     }
+}
+
+#[test]
+fn anthropic_recovers_two_silent_cuts_after_a_tool_without_replaying_it() {
+    let r = run(Wire::Anthropic, vec![
+        ok(calls(Wire::Anthropic, "", "t1", "echo", &["{}"], 1, 1)),
+        ok(String::new()), ok(String::new()), ok(says(Wire::Anthropic, "finished", 2, 1)),
+    ], setup());
+    assert_eq!(r.result.as_ref().map(|a| a.text.as_str()).ok(), Some("finished"));
+    assert_eq!(r.requests.len(), 4);
+    assert_eq!(r.requests[1], r.requests[2]);
+    assert_eq!(r.requests[2], r.requests[3]);
+    assert_eq!(r.tool_calls, [("echo".to_owned(), json!({}))]);
 }
 
 #[test]
@@ -994,12 +1017,12 @@ fn a_cut_after_visible_text_is_not_retried() {
 
 #[test]
 fn exhausted_transport_retry_has_a_fixed_provider_message_and_unrelated_wires_do_not_retry() {
-    for (wire, provider) in [(Wire::Anthropic, "Anthropic API"), (Wire::Deepseek, "DeepSeek")] {
-        let r = run(wire, vec![ok(String::new()), ok(String::new())], setup());
+    for (wire, provider, attempts) in [(Wire::Anthropic, "Anthropic API", 3), (Wire::Deepseek, "DeepSeek", 2)] {
+        let r = run(wire, vec![ok(String::new()), ok(String::new()), ok(String::new())], setup());
         let error = match r.result { Err(error) => error, Ok(_) => panic!("transport failure unexpectedly succeeded") };
         assert_eq!(error.code, "network", "{wire:?}");
         assert!(error.message.contains(provider) && error.message.contains("reintentó"), "{}", error.message);
-        assert_eq!(r.requests.len(), 2, "{wire:?}");
+        assert_eq!(r.requests.len(), attempts, "{wire:?}");
     }
     let r = run(Wire::OpenAi, vec![ok(String::new()), ok(says(Wire::OpenAi, "ignored", 1, 1))], setup());
     assert_eq!(code(&r), "truncated");
