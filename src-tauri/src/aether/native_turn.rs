@@ -320,6 +320,8 @@ struct TurnTools {
     listed_plan: AtomicBool,
     /// The turn's cancel flag, shared with the runner: set when a call asks, so the provider stops the CLI.
     cancel: Arc<AtomicBool>,
+    /// Serialize the decision to stop after a refusal with starting the next tool.
+    dispatch_wait: Mutex<turn_progress::DispatchWait>,
     /// The first call that asked. Once set, nothing else the model calls is dispatched.
     asked: Mutex<Option<Asked>>,
     /// How many tool calls the model made: a turn that failed before the first one has done nothing to repeat.
@@ -520,7 +522,14 @@ impl mcp_rpc::ToolHost for TurnTools {
             }
             if !progress.allow(action) { return (format!("not run: {}", turn_progress::CLOSE), true); }
         }
+        if !self.dispatch_wait.lock().unwrap_or_else(|e| e.into_inner()).begin_tool(Instant::now()) {
+            self.cancel.store(true, Ordering::SeqCst);
+            return (STOPPED_RESULT.to_owned(), true);
+        }
         let (mut text, failed) = self.dispatch(name, args, before);
+        if self.dispatch_wait.lock().unwrap_or_else(|e| e.into_inner()).end_tool(Instant::now()) {
+            self.cancel.store(true, Ordering::SeqCst);
+        }
         if !self.cancel.load(Ordering::SeqCst) {
             let left = self.tool_steps.saturating_sub(before + 1);
             let mut progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
@@ -591,6 +600,11 @@ impl TurnTools {
                     self.aether.emit_console_block(|| super::ConsoleMessage::StepAttended(label));
                 }
                 let refused = text.starts_with("refused: ");
+                // Only a real dispatch result counts. A skipped or out-of-order
+                // call neither spends the correction nor clears an existing refusal.
+                if name == "dispatch_mission" {
+                    self.dispatch_wait.lock().unwrap_or_else(|e| e.into_inner()).mission_result(refused, Instant::now());
+                }
                 if !read_only {
                     let tool = super::clean(&call.tool, 40);
                     let mut unrun = self.unrun.lock().unwrap_or_else(|e| e.into_inner());
@@ -703,6 +717,7 @@ impl Aether {
             suggestions: Mutex::new(Vec::new()),
             listed_plan: AtomicBool::new(input.gate.is_read_only_only() || self.plan.load(Ordering::SeqCst)),
             cancel: cancel.clone(),
+            dispatch_wait: Mutex::default(),
             asked: Mutex::new(None),
             calls: AtomicUsize::new(0),
             listed: Arc::new(AtomicBool::new(false)),
@@ -752,6 +767,10 @@ impl Aether {
         let streamed = |text: &str| {
             let asked = host.asked.lock().unwrap_or_else(|e| e.into_inner()).is_some();
             if !text.is_empty() && !asked {
+                if !host.dispatch_wait.lock().unwrap_or_else(|e| e.into_inner()).allow_text(text, Instant::now()) {
+                    cancel.store(true, Ordering::SeqCst);
+                    return;
+                }
                 host.idle.pulse();
                 host.pre_tool_text.lock().unwrap_or_else(|e| e.into_inner()).push_str(text);
                 input.draft.lock().unwrap_or_else(|e| e.into_inner()).push(text);
@@ -766,8 +785,12 @@ impl Aether {
             scope.spawn(|| {
                 let mut guard = done.done.lock().unwrap_or_else(|e| e.into_inner());
                 while !*guard {
-                    if self.stop.load(Ordering::SeqCst) { cancel.store(true, Ordering::SeqCst); }
-                    else if host.idle.expired() { timed_out.store(true, Ordering::SeqCst); cancel.store(true, Ordering::SeqCst); }
+                    if self.stop.load(Ordering::SeqCst) || host.dispatch_wait.lock().unwrap_or_else(|e| e.into_inner()).should_stop(Instant::now()) {
+                        cancel.store(true, Ordering::SeqCst);
+                    } else if host.idle.expired() {
+                        timed_out.store(true, Ordering::SeqCst);
+                        cancel.store(true, Ordering::SeqCst);
+                    }
                     let (g, _) = done.cv.wait_timeout(guard, WATCH_EVERY).unwrap_or_else(|e| e.into_inner());
                     guard = g;
                 }
@@ -868,6 +891,10 @@ impl Aether {
             let text = self.interrupt_turn(reason, &draft, &pending, &sources, false, false, input.save_transcript);
             if committed.is_empty() { text } else { format!("{}\n\n{text}", committed.join("\n\n")) }
         };
+        let dispatch_stop = host.dispatch_wait.lock().unwrap_or_else(|e| e.into_inner()).closed;
+        if let Some(reason) = dispatch_stop.filter(|_| !stopped_by_user) {
+            return NativeOutcome::Done(Ok(close(reason)));
+        }
         let has_draft = !input.draft.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
         let closing = host.progress.lock().unwrap_or_else(|e| e.into_inner()).closing;
         // Check only after the bridge has drained and any pending question has won. The failed

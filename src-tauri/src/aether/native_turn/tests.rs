@@ -1230,10 +1230,8 @@ fn native_mission_refusal_survives_the_final_answer_and_a_provider_failure() {
     for failed in [false, true] {
         let r = rig(true);
         let fake = Fake::new(move |mcp, _, _| {
-            for _ in 0..3 {
-                let (text, rejected) = mcp.call("dispatch_mission", json!({"repo":"relative", "task":"Investiga el fallo"}));
-                assert!(rejected && text.contains("ruta completa"), "{text}");
-            }
+            let (text, rejected) = mcp.call("dispatch_mission", json!({"repo":"relative", "task":"Investiga el fallo"}));
+            assert!(rejected && text.contains("ruta completa"), "{text}");
             if failed { Err(AssistantError::new("provider", "OpenCode terminó sin completar el turno")) }
             else { answer("No pude.") }
         });
@@ -1245,6 +1243,32 @@ fn native_mission_refusal_survives_the_final_answer_and_a_provider_failure() {
         assert_eq!(cards(&r), 0);
         assert!(pending_op(&r).is_none());
     }
+}
+
+#[test]
+fn native_mission_stops_after_two_refusals_with_changed_arguments() {
+    let r = rig(true);
+    let fake = Fake::new(|mcp, cancel, stream| {
+        for repo in ["relative", "another-relative"] {
+            let (text, rejected) = mcp.call("dispatch_mission", json!({"repo":repo, "task":"Investiga el fallo"}));
+            assert!(rejected && text.contains("ruta completa"), "{text}");
+        }
+        assert!(cancel.load(Ordering::SeqCst), "second refusal cancels the remaining provider synthesis");
+        let (ignored, failed) = mcp.call("dispatch_mission", json!({"repo":"third", "task":"Nunca ejecutar"}));
+        assert!(failed && ignored.contains("no se ejecutó"), "{ignored}");
+        stream("LATE_SUCCESS");
+        answer("LATE_SUCCESS")
+    });
+    let request = NativeInput { engine: "opencode", ..input("lanza un agente", "") };
+    let text = r.aether.native_turn(&request, &fake).unwrap();
+    assert!(text.starts_with("El despacho fue rechazado dos veces."), "{text}");
+    assert!(text.contains("dispatch_mission") && text.contains("ruta completa"), "{text}");
+    assert!(!text.contains("LATE_SUCCESS"), "{text}");
+    assert!(!r.events().iter().any(|e| matches!(e, AetherEvent::SayDelta { text } if text.contains("LATE_SUCCESS"))));
+    assert_eq!(r.events().iter().filter(|e| matches!(e, AetherEvent::ToolStart { tool, .. } if tool == "dispatch_mission")).count(), 2);
+    assert_eq!(r.final_says(), [text]);
+    assert_eq!(cards(&r), 0);
+    assert!(pending_op(&r).is_none());
 }
 
 #[test]
@@ -1298,6 +1322,53 @@ impl crate::assistant::actions::Terminals for NoTerminals {
     fn kill(&self, _: &str) -> Result<(), crate::terminal::protocol::TermError> { Ok(()) }
     fn tail(&self, _: &str, _: usize) -> Result<Vec<String>, crate::terminal::protocol::TermError> { Ok(vec![]) }
     fn spawn(&self, _: &str, _: &str, _: &str) -> Result<String, crate::terminal::protocol::TermError> { Err(crate::terminal::protocol::TermError::io()) }
+}
+
+#[test]
+#[ignore = "wall clock: 30s of internal progress with no visible answer; no provider or network"]
+fn native_mission_hidden_pulses_do_not_keep_a_refused_turn_open() {
+    struct Pulsing;
+    impl NativeRunner for Pulsing {
+        fn run_native(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, _: &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError> {
+            let mut mcp = Mcp::open(&req.mcp_config);
+            let (text, failed) = mcp.call("dispatch_mission", json!({"repo":"relative","task":"Investiga el fallo"}));
+            assert!(failed && text.contains("ruta completa"));
+            let start = Instant::now();
+            while !cancel.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(45) {
+                req.idle.pulse();
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            assert!(cancel.load(Ordering::SeqCst));
+            assert!(start.elapsed() >= Duration::from_secs(29));
+            answer("LATE_SUCCESS")
+        }
+    }
+    let r = rig(true);
+    let request = NativeInput { engine: "opencode", ..input("lanza un agente", "") };
+    let reply = r.aether.native_turn(&request, &Pulsing).unwrap();
+    assert!(reply.contains("30 segundos") && reply.contains("ruta completa") && !reply.contains("LATE_SUCCESS"), "{reply}");
+    assert_eq!(r.final_says(), [reply]);
+    assert!(pending_op(&r).is_none());
+}
+
+#[test]
+fn native_mission_corrected_after_one_refusal_still_requires_confirmation() {
+    let t = crate::aether::dispatch::worktree_tests::temp_repo();
+    let r = rig(true);
+    r.aether.assistant.set_terminals(Arc::new(NoTerminals));
+    r.memory.aether_add_root(&t.root.to_string_lossy(), crate::collector::now_ms()).unwrap();
+    let repo = t.repo.to_string_lossy().into_owned();
+    let fake = Fake::new(move |mcp, cancel, _| {
+        let (text, rejected) = mcp.call("dispatch_mission", json!({"repo":"relative","task":"agrega un test"}));
+        assert!(rejected && text.contains("ruta completa") && !cancel.load(Ordering::SeqCst), "{text}");
+        let (text, _) = mcp.call("dispatch_mission", json!({"repo":repo, "task":"agrega un test", "slug":"routine"}));
+        assert!(text.contains("preguntó al usuario"), "{text}");
+        Err(wait_for_cancel(cancel))
+    });
+    let request = NativeInput { engine: "opencode", ..input("agrega un test", "") };
+    let text = r.aether.native_turn(&request, &fake).unwrap();
+    assert_eq!(cards(&r), 1);
+    assert!(pending_op(&r).is_some() && !text.contains("ruta completa"), "{text}");
 }
 
 #[test]
