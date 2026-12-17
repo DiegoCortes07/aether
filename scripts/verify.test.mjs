@@ -40,6 +40,25 @@ test('coordinator wraps the original argv only outside a live lease', async (t) 
   } finally { guard.release(); }
 });
 
+test('Windows cargo test bounds Git fan-out without overriding explicit thread counts or changing other steps', async () => {
+  const { stepEnvironment } = await import('./verify.mjs');
+  const base = Object.freeze({ PATH: 'tools', TEMP: 'scratch' });
+  const forStep = ([program, args], env = base, platform = 'win32') => stepEnvironment(env, program, args, platform);
+  const [main, worktrees, npm] = steps('full');
+  for (const step of [main, worktrees]) {
+    assert.deepEqual(forStep(step), { ...base, RUST_TEST_THREADS: '2' });
+    assert.deepEqual(forStep(step, base, 'linux'), base);
+    for (const key of ['RUST_TEST_THREADS', 'Rust_Test_Threads']) {
+      const user = { ...base, [key]: '5' };
+      assert.deepEqual(forStep(step, user), user);
+    }
+  }
+  for (const extra of [['--test-threads=4'], ['--test-threads', '3']]) {
+    assert.deepEqual(forStep(steps('full', ['--lib', '--', ...extra])[0]), base);
+  }
+  for (const step of [npm, ...steps('quick'), ...steps('build')]) assert.deepEqual(forStep(step), base);
+});
+
 test('the main crate runs from src-tauri, where cargo reads the fast linker config', () => {
   for (const level of ['quick', 'full', 'build']) assert.equal(steps(level)[0][2], 'src-tauri');
 });

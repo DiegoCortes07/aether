@@ -30,6 +30,8 @@ Para interpretar una medición comprueba por separado aciertos del compilador, b
 
 ## Coordinación entre procesos
 
+En Windows, `node scripts/verify.mjs full` usa **dos hilos de prueba por defecto** en los pasos de `cargo test`. Así evita que muchas pruebas con procesos Git simultáneos agoten las esperas de otras pruebas. Ejecuta la misma lista y conserva los plazos. Si ya indicaste `RUST_TEST_THREADS` o pasaste `--test-threads` al ejecutor de Rust, se respeta tu elección. No cambia la compilación, las pruebas de Node ni la configuración global.
+
 [El coordinador](global-test-coordinator.md) decide la admisión de procesos según su perfil y recursos. [El semáforo de compilación](../crates/aether-worktrees/src/semaphore.rs) y el ejecutor de Node también reconocen `AETHER_BUILD_SEMAPHORE_DIR` y `AETHER_BUILD_SLOTS`. El mecanismo de ranuras usa una por defecto. No simules una reserva con `AETHER_BUILD_SEMAPHORE_HELD` ni elimines archivos de bloqueo mientras haya trabajos: los procesos anidados deben reconocer una reserva válida.
 
 En terminales alojadas, los [intermediarios de comandos](../crates/aether-worktrees/src/shim.rs) pueden coordinar órdenes de herramientas conocidas. No suponen un límite de recursos impuesto por el sistema operativo. [Perfiles del coordinador](coordinator-profiles.md) · [Cómo seleccionar pruebas](focused-verification.md) · [Índice](README.md)
