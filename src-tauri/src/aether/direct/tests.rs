@@ -55,6 +55,7 @@ type OnSubmit = Box<dyn Fn(&str, &std::path::Path) + Send>;
 struct Host {
     sessions: Mutex<Vec<SessionInfo>>, log: Mutex<Vec<String>>, tail: Mutex<Vec<String>>,
     kill_result: Mutex<Option<Result<i64, TermError>>>, tail_reads: AtomicUsize, on_submit: Mutex<Option<OnSubmit>>,
+    on_spawn: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 impl Terminals for Host {
     fn list(&self) -> Result<Vec<SessionInfo>, TermError> { Ok(self.sessions.lock().unwrap().clone()) }
@@ -97,6 +98,8 @@ impl Terminals for Host {
         let id = format!("n{}", self.sessions.lock().unwrap().len() + 1);
         self.log.lock().unwrap().push(format!("spawn {program} {cwd}"));
         self.sessions.lock().unwrap().push(agent(&id, program, "nuevo", cwd, true));
+        let on_spawn = self.on_spawn.lock().unwrap().take();
+        if let Some(observe) = on_spawn { observe(); }
         Ok(id)
     }
     fn spawn_resume(&self, program: &str, cwd: &str, _: &str, resume: &str, options: &LaunchOptions) -> Result<String, TermError> {
@@ -170,6 +173,7 @@ fn rig_with_wait(runner: Arc<dyn workspace::Runner>, task_wait: Duration) -> Rig
         kill_result: Mutex::new(None),
         tail_reads: AtomicUsize::new(0),
         on_submit: Mutex::new(None),
+        on_spawn: Mutex::new(None),
     });
     assistant.set_terminals(host.clone());
     let memory = Arc::new(Memory::open_in_memory().unwrap());

@@ -16,15 +16,19 @@ fn screen(r: &Rig, lines: &[&str]) {
 fn dispatched(lines: &[&str]) -> (Rig, Vec<String>) {
     let r = rig_with_wait(Arc::new(workspace::SystemRunner), WAIT);
     screen(&r, lines);
+    // The worktree exists at spawn, but delivery cannot start until spawn returns.
+    // Four Git processes after the first screen read can exhaust the entire trust wait.
+    let repo = r.t.repo.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    *r.host.on_spawn.lock().unwrap() = Some(Box::new(move || tx.send(snapshot(&repo)).unwrap()));
     let started = r.direct("dispatch_mission", json!({"repo": r.repo(), "program": "claude", "task": TASK, "slug": "prueba"}));
     assert!(matches!(&started, Direct::Answer(s) if s.contains("La tarea queda pendiente")), "{started:?}");
     assert!(wait_for(|| r.host.tail_reads.load(Ordering::SeqCst) > 0), "delivery read the screen");
-    let git = snapshot(&r);
+    let git = rx.try_recv().expect("captured the worktree before task delivery");
     (r, git)
 }
 
-fn snapshot(r: &Rig) -> Vec<String> {
-    let repo = &r.t.repo;
+fn snapshot(repo: &std::path::Path) -> Vec<String> {
     [vec!["rev-parse", "HEAD"], vec!["status", "--porcelain"], vec!["show-ref"], vec!["worktree", "list", "--porcelain"]]
         .into_iter().map(|args| git(repo, &args)).collect()
 }
@@ -39,7 +43,7 @@ fn delivered(r: &Rig, before: Vec<String>) {
     assert!(wait_for(|| said(r, |s| s == "Ya le pasé la tarea al agente nuevo (claude). Texto enviado a la terminal; aún no hay prueba de ejecución o trabajo completado.")), "automatic delivery did not resume");
     assert_eq!(input(r), [format!("n5:{TASK} {FINISH_LINE}"), "n5:\r".into()]);
     assert_eq!(r.audit("aether_task"), [(true, "ok".into())]);
-    assert_eq!(snapshot(r), before);
+    assert_eq!(snapshot(&r.t.repo), before);
     assert_eq!(r.model_calls(), 0);
 }
 
@@ -57,7 +61,7 @@ fn question_pauses_the_readiness_budget_but_not_the_total_cap() {
     assert!(wait_for(|| said(&r, |s| s == GAVE_UP)), "the total cap must stop the wait");
     assert!(input(&r).is_empty());
     assert!(r.audit("aether_task").is_empty());
-    assert_eq!(snapshot(&r), git);
+    assert_eq!(snapshot(&r.t.repo), git);
     assert_eq!(r.model_calls(), 0);
 }
 
@@ -169,7 +173,7 @@ fn typed_delivery_after_give_up_uses_a_card_yes_and_the_original_bytes() {
     assert_eq!(r.confirms(), cards);
     assert!(r.aether.question_expires().is_none());
     assert!(r.audit("aether_deliver_mission").is_empty());
-    assert_eq!(snapshot(&r), git);
+    assert_eq!(snapshot(&r.t.repo), git);
     r.host.sessions.lock().unwrap().push(session);
     assert_eq!(deliver(&r, "prueba"), Ok(Direct::Asked("Para esto necesito tu OK: voy a pasarle la tarea aprobada de la misión «prueba» a t-n5 cuando su terminal esté lista. ¿Lo hago? (responde sí o no)".into())));
     assert_eq!(r.confirms(), cards + 1);
@@ -199,7 +203,7 @@ fn stop_all_during_the_question_wait_cancels_without_writing() {
     assert!(!said(&r, |s| s == GAVE_UP || s.starts_with("Ya le pasé")));
     assert!(input(&r).is_empty());
     assert!(r.audit("aether_task").is_empty());
-    assert_eq!(snapshot(&r), git);
+    assert_eq!(snapshot(&r.t.repo), git);
     assert_eq!(r.model_calls(), 0);
 }
 
