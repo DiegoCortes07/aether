@@ -2204,6 +2204,9 @@ const MIRROR_CHEAP: Duration = Duration::from_millis(2);
 /// How many nonblocking reads a dirty batch may use before it must draw when the idle work is due.
 const DIRTY_DRAIN_LIMIT: usize = 8;
 
+/// Coalesce cheap bursts, but don't let a busy input queue delay a visible edit until the 250 ms idle tick.
+const INPUT_BATCH_BUDGET: Duration = Duration::from_millis(8);
+
 /// Give a newly sent key one pane interval for its echo before doing a full radar refresh.
 /// Keep the original cadence, cap the deferral even under continuous typing, and never catch
 /// up a long pause with a burst of ticks.
@@ -2232,6 +2235,12 @@ impl MirrorPace {
 
     fn ready(&self) -> bool {
         self.pending.as_ref().is_some_and(|job| job.is_finished())
+    }
+
+    fn poll_after(&self) -> Option<Duration> {
+        // Check queued input first, but don't wait another pane interval after every keystroke
+        // when the rows are ready. While the worker is busy, the loop still sleeps between polls.
+        self.pending.as_ref().map(|job| if job.is_finished() { Duration::ZERO } else { PANE_TICK })
     }
 
     fn finish(&mut self, board: &mut Board, mirror: &mut impl FnMut(Option<&FeedKey>) -> Option<Mirror>) -> bool {
@@ -2427,6 +2436,7 @@ where
     let mut dirty = false;
     let mut local_batch = false;
     let mut drain_reads = 0;
+    let mut draining_since = None;
     let mut refresh_radar = false;
     // When the loop last finished the work of an idle moment (the tick, the look at the attached pane's output). That
     // work has a deadline of its own: input frames do not restart the wait for it, so steady input cannot keep the HUD,
@@ -2473,13 +2483,15 @@ where
                 let until_update = if picking.is_some() { Some(until_update.map_or(PICKER_POLL, |wait| wait.min(PICKER_POLL))) } else { until_update };
                 // The radar has no pane tick of its own. While a snapshot is being grouped, check
                 // for it at the pane cadence without making the HUD or mirror run more often.
-                let until_update = if (attached.is_none() && pace.pending.is_some()) || board.changes.waiting() {
-                    Some(until_update.map_or(PANE_TICK, |wait| wait.min(PANE_TICK)))
+                let radar = if attached.is_none() { pace.poll_after() } else { None };
+                let until_update = if let Some(delay) = radar.or_else(|| board.changes.waiting().then_some(PANE_TICK)) {
+                    Some(until_update.map_or(delay, |wait| wait.min(delay)))
                 } else { until_update };
                 let frame_due = moving && board.motion.phase() != board.phase;
                 if dirty {
-                    if until_idle.is_zero() && drain_reads == DIRTY_DRAIN_LIMIT {
-                        // Show the pending input before the idle work. Unread events stay queued at the source.
+                    let elapsed = draining_since.get_or_insert_with(std::time::Instant::now).elapsed();
+                    if elapsed >= INPUT_BATCH_BUDGET || (until_idle.is_zero() && drain_reads == DIRTY_DRAIN_LIMIT) {
+                        // Show the pending input now. Unread events stay queued at the source.
                         None
                     } else {
                         drain_reads = (drain_reads + 1).min(DIRTY_DRAIN_LIMIT);
@@ -2646,6 +2658,7 @@ where
             None if dirty => {
                 dirty = false;
                 drain_reads = 0;
+                draining_since = None;
                 let local_only = std::mem::take(&mut local_batch);
                 // Usually use the board and HUD already on screen. Explicit visibility commands may have changed
                 // the radar by now, so read it before acknowledging their input. Do not move the idle deadline.
@@ -3548,7 +3561,7 @@ where
                 return Ok(());
             }
             Action::None => {}
-            // Drawn when the queue drains or the idle deadline caps the batch (the `None if dirty` arm above).
+            // Drawn when the queue drains or the batch reaches its budget (the `None if dirty` arm above).
             _ => {
                 // One non-local action (submit, command, focus change, etc.) keeps the normal poll.
                 local_batch = local_input && (!dirty || local_batch);

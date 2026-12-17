@@ -578,7 +578,14 @@ fn periodic_rows_are_prepared_off_loop_and_cannot_undo_an_explicit_visibility_re
     assert!(board.events.is_empty() && board.rows.is_empty(), "old rows cannot reappear after hiding a session");
     pace.after = std::time::Instant::now();
     pace.sync(&mut board, &mut |_| mirror(3, vec![event.clone(); 5000]));
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    while !pace.ready() && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(pace.ready());
+    assert_eq!(pace.poll_after(), Some(Duration::ZERO), "already prepared rows must not wait another pane interval");
     assert!(pace.finish(&mut board, &mut |_| unreachable!()));
+    assert_eq!(pace.poll_after(), None, "no wakeups for an idle radar");
     assert_eq!(board.key(), Some(&[3, 0, 0]));
     assert_eq!(board.events.len(), 5000);
     assert!(board.rows.iter().any(|row| row.id == "private"));
@@ -659,6 +666,33 @@ fn interactive_refresh_shows_the_draft_before_reading_the_mirror() {
     let text = screen(&terminal);
     assert!(text.contains("visible draft"), "the input frame must show the draft: {text}");
     assert_eq!(reads_at_draw.get(..2), Some(&[1, 1][..]), "the initial and first input frames must use the same mirror read");
+}
+
+#[test]
+fn a_slow_wheel_queue_shows_the_draft_and_scroll_before_the_queue_empties() {
+    use std::cell::Cell;
+    let mut terminal = Terminal::new(TestBackend::new(140, 40)).unwrap();
+    let wheel = || Some(pointer_at(MouseEventKind::ScrollUp, 20, 39));
+    let mut events = [
+        Some(press(KeyCode::Char('i'))), None,
+        Some(press(KeyCode::Char('Ж'))), wheel(), wheel(), wheel(), None,
+        Some(scripted_quit()),
+    ].into_iter();
+    let reads = Cell::new(0);
+    let mut drawn_at = Vec::new();
+    run_loop_chat(
+        &mut terminal,
+        |_| {
+            reads.set(reads.get() + 1);
+            // A long slice away from the loop while handling already queued wheel input.
+            if reads.get() == 5 { std::thread::sleep(Duration::from_millis(20)); }
+            Ok(events.next().unwrap())
+        },
+        || None, |_| None, Some(long_chat()), || {}, || drawn_at.push(reads.get()),
+    ).unwrap();
+    let frame = screen(&terminal);
+    assert!(frame.contains('Ж') && frame.contains("↑ historial"), "{frame}");
+    assert!(drawn_at.iter().any(|&n| (4..=5).contains(&n)), "input stayed hidden until the queue drained: {drawn_at:?}");
 }
 
 #[test]
