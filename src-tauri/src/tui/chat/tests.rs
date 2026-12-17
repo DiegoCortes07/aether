@@ -2,6 +2,31 @@ use super::*;
 use crate::persistence::AetherTurn;
 
 #[test]
+fn live_dispatch_status_renders_engine_step_elapsed_and_cancel_hint() {
+    let activity = Activity { state: "pensando", frame: 0, secs: 15, cancelling: false, progress: Some("OpenCode · DeepSeek · dispatch_mission".into()) };
+    let line = plain(&[activity_line(&activity, 120)]).join("");
+    assert!(line.contains("OpenCode · DeepSeek · dispatch_mission"), "{line}");
+    assert!(line.contains("15 s") && line.contains("Ctrl+X para cancelar"), "{line}");
+    for width in [52, 80] {
+        let narrow = plain(&[activity_line(&activity, width)]).join("");
+        assert!(narrow.contains("15 s") && narrow.contains("Ctrl+X"), "{narrow}");
+    }
+    let quiet = activity_line(&Activity { progress: None, ..activity }, 120);
+    assert!(!plain(&[quiet]).join("").contains("OpenCode"));
+}
+
+#[test]
+fn live_dispatch_refusals_keep_only_a_fixed_category_without_losing_draft() {
+    let mut log = Log::default();
+    log.push(Entry::User("request".into()));
+    log.apply(&AetherEvent::SayDelta { text: "respuesta parcial".into() });
+    let failed = AetherEvent::Tool { tool: "dispatch_mission".into(), ok: false, summary: "C:\\private\\SECRET: autorización denegada".into() };
+    log.apply(&failed);
+    assert!(log.entries().any(|e| matches!(e, Entry::Tool { summary, detail, .. } if summary == "Lanzamiento rechazado" && detail.is_empty())));
+    assert!(matches!(log.entries().last(), Some(Entry::Aether { text, is_final: false }) if text == "respuesta parcial"));
+}
+
+#[test]
 fn integrator_card_updates_in_place_without_eating_a_chat_draft() {
     let mut log = Log::default();
     let card = |phase: &'static str| AetherEvent::Integrator { id: "job-1".into(), title: "Integrador «beta»".into(), body: phase.into(), phase };

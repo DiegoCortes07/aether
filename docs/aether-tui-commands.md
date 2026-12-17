@@ -9,6 +9,10 @@ Esta página reúne los **79 comandos** que aparecen en el registro del composit
 - Las órdenes que muestran **confirmación** solo realizan la acción tras la aceptación. Lee el destino, el alcance y las consecuencias de la tarjeta antes de confirmar. Una consulta o una lista no cambia nada.
 - Las sugerencias por prefijo no son necesariamente alias. El código conserva intencionadamente ciertas prioridades de autocompletado para prefijos cortos.
 
+## Turnos largos
+
+Si un turno sigue en curso tras 15 segundos, la fila de actividad muestra el motor y, cuando corresponde, la herramienta activa, además del tiempo transcurrido. **Ctrl+X** cancela el turno; el aviso no implica que AETHER haya terminado.
+
 ## Proveedor y modelo
 
 | Comando | Uso | Efecto y límites |

@@ -5240,6 +5240,14 @@ impl Aether {
         ToolOutcome::Result(format!("refused: {why}"))
     }
 
+    /// Fixed, non-sensitive category for rendering a mission refusal in the chat UI.
+    pub(crate) fn dispatch_refusal_category(why: &str) -> &'static str {
+        match autonomy_tools::catalog_metadata("dispatch_mission", Some(why)) {
+            crate::persistence::autonomy_tools::ToolMetadata::MissionRefusal(category) => category,
+            _ => "Lanzamiento rechazado",
+        }
+    }
+
     fn create_project(&self, call: &Call) -> ToolOutcome {
         let name = call.text("name");
         let description = call.text("description");

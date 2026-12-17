@@ -1326,7 +1326,7 @@ fn an_idle_panel_without_a_notice_does_not_animate_and_a_running_frame_is_report
     let (fake, _, mut panel) = fixture(vec![], false);
     assert!(!panel.animate() && panel.activity().is_none(), "a panel at rest never asks for a frame");
     panel.submit("x");
-    assert_eq!(panel.activity(), Some(Activity { state: "escuchando", frame: 0, secs: 0, cancelling: false }));
+    assert_eq!(panel.activity(), Some(Activity { state: "escuchando", frame: 0, secs: 0, cancelling: false, progress: None }));
     // The clock, not a call count, moves the frame: within one frame nothing is reported, a later frame is reported once.
     panel.set_frame(usize::MAX);
     assert!(panel.animate(), "the frame the clock is at replaces the one on screen");
@@ -1334,6 +1334,9 @@ fn an_idle_panel_without_a_notice_does_not_animate_and_a_running_frame_is_report
     assert!(frame < 40, "about ten seconds at most have passed: {frame}");
     std::thread::sleep(FRAME + Duration::from_millis(30));
     assert!(panel.animate() && panel.activity().unwrap().frame > frame);
+    panel.view_cache.label = Some("OpenCode · DeepSeek".into());
+    panel.turn.as_mut().unwrap().started = Instant::now() - Duration::from_secs(15);
+    assert!(panel.activity().unwrap().progress.as_deref().is_some_and(|s| s.contains("OpenCode · DeepSeek")));
     fake.release.send(Ok(())).unwrap();
     wait_idle(&mut panel);
     assert!(!panel.animate() && panel.activity().is_none(), "the row goes with the turn");
@@ -4456,6 +4459,34 @@ fn synthesis_command_shows_the_state_sets_it_and_says_when_it_was_not_saved() {
 }
 
 #[test]
+fn live_dispatch_panel_reports_the_refusal_not_the_call_argument_before_the_answer() {
+    let (fake, _, mut panel) = fixture(vec![], false);
+    let (tx, rx) = aether::console_queue::channel();
+    panel.set_console_events(rx);
+    panel.submit("Despacha una misión");
+    tx.send(console_event(AetherEvent::SayDelta { text: "Avance parcial".into() })).unwrap();
+    tx.send(console_event(AetherEvent::ToolStart { tool: "dispatch_mission".into(), summary: "ejemplo".into() })).unwrap();
+    tx.send(aether::ConsoleMessage::Event(aether::ConsoleEvent {
+        event: AetherEvent::Tool { tool: "dispatch_mission".into(), ok: false,
+            summary: "Indica el repositorio por su ruta completa: PRIVATE_REASON".into() },
+        emitted_at: Instant::now(), argument: Some("PRIVATE_ARGUMENT".into()), duration_ms: Some(12),
+    })).unwrap();
+    panel.poll();
+    for (width, height) in [(80, 24), (120, 40)] {
+        let shown = all_text(width, height, &panel);
+        assert_eq!(shown.matches("Despacho rechazado: Falta la ruta completa del repositorio").count(), 1, "{shown}");
+        assert!(!shown.contains("PRIVATE_"), "{shown}");
+    }
+    assert!(panel.log().entries().any(|e| matches!(e, Entry::Aether { text, is_final: false } if text == "Avance parcial")));
+    tx.send(console_event(AetherEvent::Say { text: "Falta el repositorio.".into(), is_final: true })).unwrap();
+    panel.poll();
+    assert!(panel.log().entries().any(|e| matches!(e, Entry::Aether { text, is_final: true } if text == "Falta el repositorio.")));
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    assert!(panel.dispatch_refusal().is_none());
+}
+
+#[test]
 fn a_tool_call_that_ends_at_a_confirmation_is_a_waiting_row_with_no_duration_that_keeps_what_it_acts_on() {
     // The reported row was «dispatch_mission falló · 361 ms» for a launch that was only waiting for the user.
     let (_, _, mut panel) = fixture(vec![], false);
@@ -4772,4 +4803,11 @@ fn a_chosen_message_shows_its_rail_and_its_actions_in_the_loop_and_its_keys_act_
     kept.push_back(alt('e'));
     let kept = run(&kept);
     assert!(shows(&kept, "❯ borrador") && shows(&kept, "Vacía el borrador"));
+}
+
+#[test]
+fn live_dispatch_long_wait_progress_starts_at_fifteen_seconds_and_names_engine_and_step() {
+    assert_eq!(super::long_wait_progress(Duration::from_secs(14), Some("OpenCode · DeepSeek"), None), None);
+    assert_eq!(super::long_wait_progress(Duration::from_secs(15), Some("OpenCode · DeepSeek"), Some("dispatch_mission")), Some("OpenCode · DeepSeek · dispatch_mission".into()));
+    assert_eq!(super::long_wait_progress(Duration::from_secs(16), None, None), Some("Aether · esperando respuesta".into()));
 }
