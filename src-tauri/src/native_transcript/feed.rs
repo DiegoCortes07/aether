@@ -17,6 +17,13 @@ const ENTRY_BYTES: usize = 256;
 const WALK_TTL: Duration = Duration::from_secs(10);
 /// Prefix hashes remembered per kept file: the cursor offsets the feed was handed most recently.
 const HASHES: usize = 8;
+/// How recent a modification time may be before its metadata alone can be trusted. Filesystems update timestamps on
+/// a clock tick (about 16 ms on Windows, up to two seconds on FAT), so two writes in one tick can share a timestamp.
+const SETTLE: Duration = Duration::from_secs(2);
+
+fn settled(modified: SystemTime) -> bool {
+    SystemTime::now().duration_since(modified).is_ok_and(|age| age >= SETTLE)
+}
 
 /// One version of a file: its canonical path, length and modification time, as its open handle reports them.
 #[derive(Clone, PartialEq, Eq)]
@@ -71,7 +78,7 @@ impl Resume {
     }
 }
 
-struct Kept { len: u64, modified: SystemTime, body: Arc<Streamed>, size: usize, used: u64, hashes: Vec<(usize, u64)>, resume: Option<Resume> }
+struct Kept { len: u64, modified: SystemTime, settled: bool, body: Arc<Streamed>, size: usize, used: u64, hashes: Vec<(usize, u64)>, resume: Option<Resume> }
 
 #[derive(Default)]
 pub(super) struct FeedCache {
@@ -100,8 +107,10 @@ impl FeedCache {
     fn kept(&self, key: &Key) -> Option<&Kept> { self.texts.get(&key.path).filter(|k| k.len == key.len && k.modified == key.modified) }
     fn kept_mut(&mut self, key: &Key) -> Option<&mut Kept> { self.texts.get_mut(&key.path).filter(|k| k.len == key.len && k.modified == key.modified) }
 
-    /// What filtering this exact version gave, if it is still kept.
+    /// What filtering this exact version gave, if it is still kept and its modification time is settled: a same-length
+    /// rewrite in the same timestamp tick keeps the key but changes the bytes, so it must be filtered again.
     pub(super) fn text(&mut self, key: &Key) -> Option<Arc<Streamed>> {
+        if !self.kept(key).is_some_and(|k| k.settled) { return None; }
         self.clock += 1;
         let now = self.clock;
         let kept = self.kept_mut(key)?;
@@ -120,7 +129,7 @@ impl FeedCache {
         }
         self.clock += 1;
         self.bytes += size;
-        self.texts.insert(key.path.clone(), Kept { len: key.len, modified: key.modified, body, size, used: self.clock, hashes: Vec::new(), resume: None });
+        self.texts.insert(key.path.clone(), Kept { len: key.len, modified: key.modified, settled: settled(key.modified), body, size, used: self.clock, hashes: Vec::new(), resume: None });
     }
     /// Remembers where the text just kept can be continued from.
     pub(super) fn keep_resume(&mut self, key: &Key, resume: Resume) {
@@ -174,5 +183,15 @@ mod tests {
         cache.keep_text(&Key { len: 99, ..key(0) }, text(10));
         assert!(cache.text(&key(0)).is_none());
         assert_eq!(cache.bytes().1, 4);
+    }
+
+    #[test]
+    fn a_recent_version_is_re_filtered_until_its_modification_time_is_settled() {
+        let mut cache = FeedCache::default();
+        let recent = Key { modified: SystemTime::now() + Duration::from_secs(60), ..key(0) };
+        cache.keep_text(&recent, text(8));
+        assert!(cache.text(&recent).is_none(), "a same-tick rewrite can keep the timestamp");
+        cache.keep_text(&key(1), text(8));
+        assert!(cache.text(&key(1)).is_some(), "a settled timestamp is trusted");
     }
 }
