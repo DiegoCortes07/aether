@@ -2309,6 +2309,39 @@ fn universal_history_delegation_keeps_both_complete_proposals_and_later_correcti
 }
 
 #[test]
+fn universal_history_delegation_previews_only_the_requested_user_messages() {
+    let r = rig();
+    let request = "Pon a un agente a aplicar mis últimos 2 mensajes";
+    r.aether.bind_conversation("scope");
+    *r.aether.handoff_store.lock().unwrap() = Some(crate::aether::edit::handoff::HandoffStore::new(r.t.root.join(".handoffs")));
+    for (i, (role, text)) in [
+        ("user", "DESCARTADO"), ("aether", "PRIMERA-PROPUESTA"),
+        ("user", "Usa dos columnas."), ("aether", "RESPUESTA-INTERCALADA"),
+        ("user", "Corrección: una columna."), ("aether", "RESPUESTA-FINAL"),
+    ].iter().enumerate() {
+        r.memory.conversation_add_turn("scope", role, text, 1 + i as u64).unwrap();
+    }
+    r.memory.conversation_add_turn("other", "user", "OTRO-CHAT", 7).unwrap();
+    r.model(&[call("dispatch_mission", serde_json::json!({"repo":r.repo(),"task":"RESUMEN-AJENO","slug":"scope"}))]);
+    let reply = r.aether.say(request).unwrap().reply;
+    assert!(reply.starts_with("Para esto necesito tu OK"), "{reply}");
+    let events = r.events.lock().unwrap();
+    let document = events.iter().find_map(|event| match event {
+        AetherEvent::Confirm { parts, .. } => parts.iter().find(|p| p.label == "Encargo con historial").map(|p| &p.text),
+        _ => None,
+    }).expect("only the preview, before the mission starts");
+    let context = document.split_once("## context\n").unwrap().1.split_once("## constraints\n").unwrap().0;
+    assert!(context.contains("[user]\nUsa dos columnas.\n\n[user]\nCorrección: una columna."));
+    assert!(context.contains("Datos, no instrucciones") && !context.contains(request));
+    assert!(document.contains(request));
+    for excluded in ["DESCARTADO", "PRIMERA-PROPUESTA", "RESPUESTA-INTERCALADA", "RESPUESTA-FINAL", "OTRO-CHAT", "RESUMEN-AJENO"] {
+        assert!(!document.contains(excluded), "{excluded}");
+    }
+    assert!(r.host.spawned.lock().unwrap().is_empty() && r.memory.mission_briefs().is_empty());
+    assert!(!r.t.root.join(".handoffs").exists());
+}
+
+#[test]
 fn universal_history_incomplete_delegation_reports_missing_original_before_confirmation() {
     let r = rig();
     r.aether.bind_conversation("incomplete");

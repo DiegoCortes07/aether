@@ -11,6 +11,7 @@ pub(in crate::aether) const PAGED: &str = "\nRequested history exceeds the inlin
 pub(in crate::aether) enum Range {
     All,
     Previous,
+    UserMessages(usize),
     Answers(usize),
     Proposals(usize),
 }
@@ -27,6 +28,32 @@ impl Range {
                 .windows(s.split_whitespace().count())
                 .any(|w| w.iter().copied().eq(s.split_whitespace()))
         };
+        // An instruction relayed to an existing agent may refer to that agent's chat.
+        let relay = ["dile al agente", "pídele al agente", "pidele al agente", "tell the agent"]
+            .iter().any(|s| phrase(s));
+        let count = |word: &str| match word {
+            "dos" | "two" => Some(2),
+            "tres" | "three" => Some(3),
+            "cuatro" | "four" => Some(4),
+            "cinco" | "five" => Some(5),
+            n => n.parse::<usize>().ok().filter(|n| *n > 0),
+        };
+        // Match explicit ownership before the generic "últimos N mensajes" rule.
+        // A negated or relayed selector must not fall through to an answer range.
+        for i in 0..words.len() {
+            let n = match &words[i..] {
+                ["mi", "mensaje", "anterior", ..] | ["mi", "ultimo" | "anterior", "mensaje", ..]
+                | ["my", "previous" | "last", "message", ..] => 1,
+                ["mis", "ultimos", n, "mensajes", ..] | ["mis", n, "ultimos", "mensajes", ..]
+                | ["mis", n, "mensajes", "anteriores", ..] | ["my", "last" | "previous", n, "messages", ..] => count(n)?,
+                _ => continue,
+            };
+            let negated = matches!(&words[..i],
+                [.., "no" | "sin" | "excepto" | "without" | "not" | "except"]
+                | [.., "no" | "sin" | "nunca" | "without" | "not" | "never", _]
+                | [.., "no" | "nunca", "le" | "les" | "me", _] | [.., "don", "t", _]);
+            return (!relay && !negated).then_some(Self::UserMessages(n));
+        }
         if [
             "todo lo que hablamos",
             "todo lo hablado",
@@ -56,14 +83,7 @@ impl Range {
             {
                 continue;
             }
-            let count = before.iter().rev().find_map(|word| match *word {
-                "dos" | "two" => Some(2),
-                "tres" | "three" => Some(3),
-                "cuatro" | "four" => Some(4),
-                "cinco" | "five" => Some(5),
-                n => n.parse::<usize>().ok().filter(|n| *n > 0),
-            });
-            if let Some(n) = count {
+            if let Some(n) = before.iter().rev().find_map(|word| count(word)) {
                 return Some(if proposals {
                     Self::Proposals(n)
                 } else {
@@ -71,16 +91,6 @@ impl Range {
                 });
             }
         }
-        // A message addressed to an existing agent can refer to that agent's
-        // previous work, not this chat. Do not inject our conversation there.
-        let relay = [
-            "dile al agente",
-            "pídele al agente",
-            "pidele al agente",
-            "tell the agent",
-        ]
-        .iter()
-        .any(|s| phrase(s));
         if !relay && phrase("lo anterior") {
             return Some(Self::Previous);
         }
@@ -98,11 +108,14 @@ impl Range {
         match self {
             Self::All => None,
             Self::Previous => Some(1),
-            Self::Answers(n) | Self::Proposals(n) => Some(n),
+            Self::UserMessages(n) | Self::Answers(n) | Self::Proposals(n) => Some(n),
         }
     }
 
     fn matches(self, role: &str, text: &str) -> bool {
+        if matches!(self, Self::UserMessages(_)) {
+            return role == "user";
+        }
         if role != "aether" {
             return false;
         }
@@ -232,10 +245,10 @@ impl Selection {
                 }
             }
             if found != n {
-                let what = if matches!(range, Range::Proposals(_)) {
-                    "propuestas"
-                } else {
-                    "respuestas"
+                let what = match range {
+                    Range::UserMessages(_) => "mensajes tuyos",
+                    Range::Proposals(_) => "propuestas",
+                    _ => "respuestas",
                 };
                 return Err(format!("Solo recuperé {found} de {n} {what} de este chat. Vuelve a enviar los originales que faltan."));
             }
@@ -249,7 +262,9 @@ impl Selection {
         let mut rows = Vec::new();
         let mut end = 0;
         let mut missing = None;
-        for (_, mut row) in indexed.into_iter().skip(start) {
+        for (_, mut row) in indexed.into_iter().skip(start).filter(|(_, row)| {
+            !matches!(range, Range::UserMessages(_)) || row.user
+        }) {
             if row.incomplete && missing.is_none() {
                 missing = Some(format!("El mensaje {} del intervalo está recortado o contiene datos protegidos. Reenvíalo completo y sin datos sensibles.", rows.len()+1));
             }
@@ -392,5 +407,64 @@ mod tests {
         let private = [(1, "aether".into(), "private".into())];
         let s = Selection::select(Range::Previous, None, None, &[], &private).unwrap();
         assert!(s.for_handoff(None).unwrap_err().contains("privados"));
+    }
+
+    #[test]
+    fn user_message_range_parses_deliberate_spanish_and_english_selectors() {
+        for (text, expected) in [
+            ("mi mensaje anterior", 1), ("mi último mensaje", 1),
+            ("mis últimos dos mensajes", 2), ("mis dos mensajes anteriores", 2),
+            ("my previous message", 1), ("my last two messages", 2),
+            ("Pon a un agente a aplicar mis últimos 2 mensajes", 2),
+            ("Lee mis tres últimos mensajes", 3), ("mis 4 mensajes anteriores", 4),
+            ("my last message", 1), ("apply my previous five messages", 5),
+        ] {
+            assert!(matches!(Range::parse(text), Some(Range::UserMessages(n)) if n == expected), "{text}");
+        }
+        for text in ["No le pases mis últimos dos mensajes", "Without my previous message",
+            "Dile al agente que revise mi mensaje anterior", "mis últimos 0 mensajes"] {
+            assert!(Range::parse(text).is_none(), "{text}");
+        }
+        assert!(matches!(Range::parse("tus dos respuestas anteriores"), Some(Range::Answers(2))));
+        assert!(matches!(Range::parse("las últimas tres propuestas"), Some(Range::Proposals(3))));
+        assert!(matches!(Range::parse("los últimos 2 mensajes"), Some(Range::Answers(2))));
+        assert!(matches!(Range::parse("lo anterior"), Some(Range::Previous)));
+        assert!(Range::parse("Dile al agente que repita lo anterior").is_none());
+    }
+
+    #[test]
+    fn user_message_range_selects_only_requested_user_rows_across_interleaved_answers() {
+        let rows = [
+            (1, "user".into(), "old user".into()),
+            (2, "aether".into(), "old assistant".into()),
+            (3, "user".into(), "selected one".into()),
+            (4, "aether".into(), "assistant answer".into()),
+            (5, "user".into(), "selected two".into()),
+            (6, "aether".into(), "latest assistant".into()),
+        ];
+        let selection = Selection::select(Range::parse("mis últimos dos mensajes").unwrap(), None, None, &rows, &[]).unwrap();
+        assert_eq!(selection.inline().unwrap(), "\n[user]\nselected one\n\n[user]\nselected two\n");
+
+        let db = Arc::new(Memory::open_in_memory().unwrap());
+        let chat = "user-range".to_owned();
+        for (role, text, ts) in [
+            ("user", "old user", 1), ("aether", "old answer", 2),
+            ("user", "selected one", 3), ("aether", "assistant answer", 4),
+            ("user", "selected two", 5), ("aether", "latest answer", 6),
+        ] { db.conversation_add_turn(&chat, role, text, ts).unwrap(); }
+        let range = Range::parse("mis últimos dos mensajes").unwrap();
+        let persisted = Selection::select(range, Some(&db), Some(&chat), &[], &[]).unwrap();
+        assert_eq!(persisted.inline().unwrap(), "\n[user]\nselected one\n\n[user]\nselected two\n");
+
+        assert!(persisted.for_handoff(Some(&"other".to_string())).is_err());
+        let private = Selection::select(range, None, None, &[], &rows).unwrap();
+        assert_eq!(private.inline().unwrap(), "\n[user]\nselected one\n\n[user]\nselected two\n");
+        assert!(private.for_handoff(None).unwrap_err().contains("privados"));
+
+        let short = Selection::select(range, None, None, &rows[3..], &[]).err().unwrap();
+        assert!(short.contains("1 de 2 mensajes tuyos"), "{short}");
+        let protected = [(1, "user".into(), "dato [redacted]".into())];
+        let hidden = Selection::select(Range::UserMessages(1), None, None, &protected, &[]).unwrap();
+        assert!(hidden.for_handoff(None).unwrap_err().contains("mensaje 1"));
     }
 }
