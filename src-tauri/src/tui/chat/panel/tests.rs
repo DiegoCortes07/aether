@@ -2708,6 +2708,49 @@ fn chat_drag_stays_inside_the_transcript_in_both_directions() {
     }
 }
 
+/// A drag rarely starts on the first letter: one that starts on the chat's border or margins, or in the input, must not
+/// take the cells of the other columns either.
+#[test]
+fn a_drag_from_the_edges_of_the_chat_never_takes_the_other_columns() {
+    let words = "primera línea\nsegunda línea\ntercera línea";
+    let seeded = || fixture(vec![turn("aether", words)], false).2;
+    let draft = || [vec![press(KeyCode::Char('i'))], typed("borrador")].concat();
+    for (width, height) in [(140, 40), (180, 50)] {
+        let run = |drag: Option<((u16, u16), (u16, u16))>| {
+            use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+            let mut script: VecDeque<Event> = draft().into();
+            if let Some((from, to)) = drag {
+                for (kind, (column, row)) in [(MouseEventKind::Down(MouseButton::Left), from), (MouseEventKind::Up(MouseButton::Left), to)] {
+                    script.push_back(Event::Mouse(MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE }));
+                }
+            }
+            selection_script(script, seeded(), width, height)
+        };
+        let baseline = run(None);
+        let (first, _) = find(&baseline, "primera línea");
+        let (_, last) = find(&baseline, "tercera línea");
+        let input = find(&baseline, "borrador").0;
+        let margin = (first.0 - 4, first.1);
+        for (from, to, expected) in [
+            (margin, (width - 1, last.1), "   primera línea\n   segunda línea\n   tercera línea"),
+            (margin, (0, last.1), "   primera línea\n   segunda línea\n"),
+        ] {
+            crate::tui::clipboard::set("antes").unwrap();
+            let terminal = run(Some((from, to)));
+            assert_eq!(crate::tui::clipboard::get().unwrap().as_deref(), Some(expected), "{width}x{height} {from:?}");
+            let buf = terminal.backend().buffer();
+            for y in 0..height { for x in 0..first.0 - 3 {
+                assert!(!buf[(x, y)].modifier.contains(ratatui::style::Modifier::REVERSED), "({x}, {y}) is outside the chat");
+            } }
+        }
+        // From the input up over the conversation: the input's own row, nothing beside it.
+        crate::tui::clipboard::set("antes").unwrap();
+        run(Some((input, (0, first.1))));
+        let copied = crate::tui::clipboard::get().unwrap().unwrap();
+        assert!(!copied.contains("línea") && !copied.contains("RADAR") && copied.lines().count() <= 3, "{copied}");
+    }
+}
+
 #[test]
 fn transcript_selection_follows_narrow_and_scrolled_viewports() {
     use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};

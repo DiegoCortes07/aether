@@ -8,7 +8,7 @@ La conversación conserva mensajes y respuestas completas aunque la vista pliegu
 |---|---|
 | **Alt+K / Alt+J** | Saltar a la pregunta anterior/siguiente, desde el radar o el compositor |
 | **PageUp/PageDown** | Desplazarse por páginas |
-| **Ctrl+↑/↓** | Desplazarse por líneas |
+| **Rueda** o **Ctrl+↑/↓** | Desplazarse por líneas |
 | **Ctrl+Home/End** | Ir al inicio o al extremo en vivo |
 | **Ctrl+F** | Abrir búsqueda; escribe la consulta, **Enter/↑** recorre coincidencias anteriores y **Shift+Enter/↓** las siguientes; **Esc** la cierra |
 

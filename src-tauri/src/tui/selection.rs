@@ -5,7 +5,8 @@
 //! reading order (the rest of the first row, every row between, the start of the last one), are the selection, as in a
 //! terminal. Outside chat, text comes from the frame. Chat uses bounded rendered history with logical row/column
 //! endpoints: the anchor can remain offscreen while the wheel moves the head, and copying includes offscreen rows.
-//! Only visible transcript cells are painted; other origins remain terminal-wide.
+//! Only visible transcript cells are painted. A drag from the chat's border or margins is the chat's too (`beside`), and
+//! one from the input stays in the input; other origins remain terminal-wide.
 //! A press and release on one cell selects nothing (it stays a click).
 
 use ratatui::buffer::Buffer;
@@ -32,17 +33,26 @@ pub(crate) struct Selection {
     bounds: Option<Rect>,
     logical: Option<Transcript>,
     held: bool,
+    /// The press was beside the transcript, on the chat's border or margins: a click there is on no message.
+    beside: bool,
 }
 
 impl Selection {
     /// A selection anchored at `at`, still empty.
     pub(crate) fn new(at: Position) -> Self {
-        Self { anchor: at, head: at, bounds: None, logical: None, held: true }
+        Self { anchor: at, head: at, bounds: None, logical: None, held: true, beside: false }
     }
 
     /// A transcript-origin drag stays in that transcript; other origins keep terminal-wide selection.
     pub(crate) fn in_transcript(at: Position, transcript: Option<Rect>) -> Self {
         Self { bounds: transcript.filter(|area| area.contains(at)), ..Self::new(at) }
+    }
+
+    /// A press anywhere on the chat: one beside the transcript `area` (the chat's border, its margins, the sky) starts at
+    /// the transcript's nearest cell, so no drag from the chat takes the cells of another column.
+    pub(crate) fn beside(at: Position, area: Rect) -> Self {
+        let nearest = Position::new(at.x.clamp(area.left(), area.right() - 1), at.y.clamp(area.top(), area.bottom() - 1));
+        Self { beside: nearest != at, ..Self::in_transcript(nearest, Some(area)) }
     }
 
     pub(crate) fn bind(&mut self, rows: std::rc::Rc<Vec<ratatui::text::Line<'static>>>, top: usize) {
@@ -108,7 +118,7 @@ impl Selection {
 
     /// The row of the conversation a press and its release were both on: a click, which selects nothing.
     pub(crate) fn clicked_row(&self) -> Option<usize> {
-        self.logical.as_ref().filter(|log| log.valid && log.anchor == log.head).map(|log| log.anchor.0)
+        self.logical.as_ref().filter(|log| !self.beside && log.valid && log.anchor == log.head).map(|log| log.anchor.0)
     }
 
     /// The two ends in reading order (top to bottom, then left to right).
@@ -247,6 +257,23 @@ mod transcript_tests {
             }
             assert_eq!(count, cells);
         }
+    }
+
+    #[test]
+    fn a_press_beside_the_transcript_starts_at_its_nearest_cell_and_a_click_there_is_on_no_message() {
+        let area = Rect::new(2, 1, 4, 3);
+        let rows = std::rc::Rc::new(["abcd", "efgh", "ijkl"].map(ratatui::text::Line::from).to_vec());
+        for (at, row) in [((0, 0), None), ((7, 2), None), ((3, 2), Some(1))] {
+            let mut selection = Selection::beside(Position::from(at), area);
+            selection.bind(rows.clone(), 0);
+            selection.extend(Position::from(at));
+            assert!(selection.is_empty(), "{at:?}");
+            assert_eq!(selection.clicked_row(), row, "{at:?}");
+        }
+        let mut selection = Selection::beside(Position::new(0, 2), area);
+        selection.bind(rows, 0);
+        selection.extend(Position::new(3, 3));
+        assert_eq!(selection.transcript_text(usize::MAX).as_deref(), Some("efgh\nij"));
     }
 
     #[test]

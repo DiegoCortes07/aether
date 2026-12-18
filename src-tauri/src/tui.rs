@@ -3121,7 +3121,8 @@ where
             }
             Some(Event::Mouse(event)) => {
                 // A left press anchors a new selection and ends the one on screen; the click itself acts as before.
-                // Only a transcript-origin drag is bounded; radar and other terminal selection stay unchanged.
+                // A drag from the chat stays in the conversation and one from the input in the input; radar and other
+                // terminal selection stay unchanged.
                 let size = terminal.size().map_err(io::Error::other)?;
                 // The screen the last frame was drawn with: an attached terminal moves the chat (S9).
                 let screen = live_screen(screen_of(Rect::new(0, 0, size.width, size.height), &state, attached.as_ref().map(|view| view.zoom)), panel.as_ref());
@@ -3169,13 +3170,23 @@ where
                         } else { None }
                     } else { None }
                 } else { None };
-                let unselected = matches!(event.kind, MouseEventKind::Down(MouseButton::Left))
-                    && selection.replace(selection::Selection::in_transcript(Position::new(event.column, event.row), transcript)).is_some_and(|s| !s.is_empty());
-                let unselected = unselected || dropped;
+                let mut unselected = dropped;
                 if matches!(event.kind, MouseEventKind::Down(MouseButton::Left)) {
-                    if let (Some(selection), Some(panel)) = (selection.as_mut(), panel.as_ref()) {
-                        selection.bind(panel.rendered_rows(), panel.transcript_top());
-                    }
+                    let at = Position::new(event.column, event.row);
+                    let (chat, input) = match screen {
+                        Screen::Panels(p) if state.modal.is_none() => (chat_pane(&p), p.input),
+                        _ => Default::default(),
+                    };
+                    let pressed = match (transcript, panel.as_ref()) {
+                        (Some(area), Some(panel)) if area.contains(at) || (chat.contains(at) && !input.contains(at)) => {
+                            let mut pressed = selection::Selection::beside(at, area);
+                            pressed.bind(panel.rendered_rows(), panel.transcript_top());
+                            pressed
+                        }
+                        // Text the user is writing: read from the screen, like any other cells.
+                        _ => selection::Selection::in_transcript(at, Some(input)),
+                    };
+                    unselected |= selection.replace(pressed).is_some_and(|s| !s.is_empty());
                 }
                 let preview = state.preview();
                 // The buttons of the chat's open selector, where that frame drew them (chat-decision-selector S2b): a

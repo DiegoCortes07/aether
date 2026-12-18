@@ -75,7 +75,8 @@ Con el menú visible, **↑/↓** elige, **Tab** o **Enter** completa la referen
 
 ## Chat: lectura, selección y acciones
 
-- **PageUp/PageDown** y **Ctrl+↑/↓** desplazan la conversación sin modificar el borrador; **Ctrl+Home/End** va al inicio o al extremo en vivo.
+- La **rueda**, **Ctrl+↑/↓** y **PageUp/PageDown** desplazan la conversación sin modificar el borrador; **Ctrl+Home/End** va al inicio o al extremo en vivo. Los mensajes que enviaste solo se recorren con **↑/↓** en el compositor.
+- Arrastra con el ratón para copiar: si empiezas en el chat, incluidos su borde y sus márgenes, solo se copia la conversación; si empiezas en el compositor, solo lo que hay en él.
 - **Alt+K / Alt+J** salta a la pregunta anterior/siguiente sin enviar ni reemplazar el texto escrito.
 - Haz clic en un mensaje para seleccionarlo. **Alt+M** selecciona mensajes visibles en secuencia. La barra de acciones muestra las operaciones permitidas para ese tipo de mensaje; **Esc**, un clic fuera o volver a escribir suelta la selección.
 - **Alt+C** cita la selección de texto del mensaje en el borrador; **Ctrl+C** quita esa cita sin perder el borrador. La cita se envía como texto dentro de tu mensaje, no como instrucción separada.
