@@ -8,11 +8,13 @@
 //! - the conclusion an answer opens with, when detail follows it;
 //! - the label a paragraph or an item of a list starts with, and a short line that heads what is under it;
 //! - files, paths, branches, flags and other names of code, as `` `code` ``;
-//! - the room between the parts: one blank row, also around a list, and a wall of text in paragraphs.
+//! - the room between the parts: one blank row, also around a list and around a block of code, and a wall of text in
+//!   paragraphs.
 //!
 //! Only what is drawn changes. The log keeps the text as it came, and with it the history the models read, `/copy` and
 //! `/export`. No word is added, removed or moved. What a model already marked stays as it is, and code, tables, headings,
-//! quotes, the sources and the question of an approval are never touched.
+//! quotes, the sources and the question of an approval are never touched: a block of code only gets its blank row above and
+//! below, never a change inside its fences.
 //!
 //! A draft is drawn block by block (`Laid::render_draft`), so what a block looks like may depend only on itself, on
 //! whether the answer starts with it and on whether something follows it (`Part`).
@@ -281,11 +283,17 @@ pub(super) fn dress(text: &str, part: Part) -> Cow<'_, str> {
     let mut out: Vec<Cow<'_, str>> = Vec::with_capacity(all.len() + 4);
     let blank = |out: &mut Vec<Cow<'_, str>>| if out.last().is_some_and(|line| !line.trim().is_empty()) { out.push("".into()) };
     let (mut at, mut fenced, mut opening, mut above) = (0, false, part.opens, Kind::Blank);
+    // A block of code just closed: what is written right under it stands a row apart (chat-mejoras S3).
+    let mut closed = false;
     // The conclusion: the line it starts on and where it ends.
     let mut marked: Option<(usize, (usize, usize))> = None;
     while let Some(line) = all.get(at).copied() {
+        if std::mem::take(&mut closed) && !line.trim().is_empty() { blank(&mut out); }
         if fenced || fence(line) {
+            // And one above it, when the model glued it to its paragraph.
+            if !fenced { blank(&mut out); }
             fenced ^= fence(line);
+            closed = !fenced;
             (opening, above) = (false, Kind::Other);
             out.push(line.into());
             at += 1;

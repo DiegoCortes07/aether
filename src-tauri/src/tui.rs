@@ -3186,10 +3186,18 @@ where
                 let view = mouse::View { area: Rect::new(0, 0, size.width, size.height), content: board.content(), modal: state.modal.is_some(), help: state.modal == Some(Modal::Legend), chat: chatting(&state), picker: &picker, preview: preview.as_ref(), input_rows: input_rows(&state, Rect::new(0, 0, size.width, size.height), None), typing: state.focus == Focus::Input };
                 let now = crate::collector::now_ms();
                 let action = match control.or_else(|| document_click(&state, screen, event)).unwrap_or_else(|| mouse::act_choosing(&view, screen, event, &buttons)) {
+                    // A mark of the turn rail, in the column of the scroll track right of the conversation.
+                    Action::FocusInput if matches!(event.kind, MouseEventKind::Down(MouseButton::Left)) && transcript.is_some_and(|area| event.column == area.x + area.width
+                        && (area.y..area.y + area.height).contains(&event.row)
+                        && panel.as_mut().is_some_and(|p| p.click_turn(usize::from(event.row - area.y)))) => {
+                        selection = None;
+                        Action::Redraw
+                    }
                     Action::FocusInput if transcript.is_some_and(|area| area.contains(Position::new(event.column, event.row))
                         && panel.as_mut().is_some_and(|p| {
                             let row = p.transcript_top() + usize::from(event.row - area.y);
-                            p.fold_user(Some((usize::from(event.column - area.x), row))) || p.click_detail(row)
+                            let at = (usize::from(event.column - area.x), row);
+                            p.copy_block(at) || p.fold_user(Some(at)) || p.click_detail(row)
                         })) => {
                         selection = None;
                         Action::Redraw

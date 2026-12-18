@@ -8,11 +8,15 @@
 //! run, and a section whose words an earlier block of the same card already shows whole. A dangerous card never folds:
 //! what makes it dangerous may be in the text.
 //!
+//! A card that starts an agent folds more (chat-mejoras S7): the task it types and every document it hands over are one
+//! row, `▸ Lo que recibirá el agente`, so the decision and its keys stay in view; open, each is there whole and one row
+//! folds them again (`handed_fold`, `handed_close`; `chat::part_rows` decides which).
+//!
 //! Here too is what such a card decides (`action`): the agent by its mascot and name, and its facts in two columns.
 use super::{cells, last, theme, tool_cell_clip, wrap_keeping_spaces, ConfirmPart, Line, Modifier, PartKind, Span, Style};
 
 /// Rows a document may take before it is folded.
-const SHORT: usize = 8;
+pub(super) const SHORT: usize = 8;
 /// Rows of a folded document that has no sections: its beginning.
 const OPENING: usize = 3;
 /// Narrowest room for the first words of a section beside its title.
@@ -20,6 +24,8 @@ const WORDS_MIN: usize = 16;
 const OPEN: &str = "▸ Leer completo";
 const CLOSE: &str = "▾ Plegar";
 const KEY: &str = "Alt+U";
+/// What stands for everything a start hands its agent while its card is folded (chat-mejoras S7).
+const HANDED: &str = "▸ Lo que recibirá el agente";
 
 /// The headings AETHER writes in a handoff (`aether::edit::handoff`), as the card says them.
 const SECTIONS: [(&str, &str); 12] = [
@@ -120,6 +126,26 @@ fn one_line_as_written(lines: &[&str]) -> String {
 }
 
 fn fold_style(on: Style) -> Style { on.fg(theme::CYAN).add_modifier(Modifier::BOLD) }
+
+/// The one row a folded card that starts an agent has in place of the task it types and of every document it hands
+/// over (`parts`), which took `count` rows: what is behind it, how much, and the key that opens it. A fold row as any
+/// other (`folds`): a click on it opens the card too.
+pub(super) fn handed_fold(parts: &[ConfirmPart], count: usize, room: usize, on: Style) -> Vec<Span<'static>> {
+    let documents = parts.iter().filter(|part| part.kind == PartKind::Document).count();
+    let what = match (parts.iter().any(|part| part.kind == PartKind::Prompt), documents) {
+        (true, 0) => "tarea".to_owned(),
+        (true, 1) => "tarea y 1 documento".to_owned(),
+        (true, n) => format!("tarea y {n} documentos"),
+        (false, 1) => "1 documento".to_owned(),
+        (false, n) => format!("{n} documentos"),
+    };
+    vec![Span::styled(tool_cell_clip(&format!("{HANDED} · {what} · {count} líneas · {KEY}"), room), fold_style(on))]
+}
+
+/// The row that folds it again, under the last thing handed over.
+pub(super) fn handed_close(room: usize, on: Style) -> Vec<Span<'static>> {
+    vec![Span::styled(tool_cell_clip(&format!("{CLOSE} · {KEY}"), room), fold_style(on))]
+}
 
 /// Where the rows that open or close a document are in the drawn rows of a card: the row, its first cell and its width.
 /// Told by their style too, so a line of the document that says the same is not one.
