@@ -2432,6 +2432,17 @@ fn exact_chat_handoff(native: bool, request: &str) {
         assert_eq!(calls[1].0, "mission_status");
         let content = calls[1].1["result"]["content"][0]["text"].as_str().unwrap();
         assert!(content.contains("\"verification\":\"unobserved\""), "{content}");
+        drop(calls);
+
+        // An adverb inside the requested output format must not repeat a completed read.
+        let writes = r.host.write_attempts.load(Ordering::SeqCst);
+        let reply = r.aether.say("Necesito ver el estado actual de la misión exacto. Consulta ahora mission_status una sola vez. Añade después el hash del recibo si lo hay.").unwrap().reply;
+        assert_eq!(reply, "Aquí está el estado.");
+        let calls = runner.1.lock().unwrap();
+        assert_eq!(calls.len(), 3, "only one additional read");
+        assert_eq!(calls[2].0, "mission_status");
+        assert_eq!(calls[2].1["result"]["isError"], false);
+        assert_eq!(r.host.write_attempts.load(Ordering::SeqCst), writes);
         assert_eq!(r.host.spawned.lock().unwrap().len(), 1);
     }
 }

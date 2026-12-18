@@ -29,6 +29,20 @@ fn splits_only_explicitly_sequenced_requests_in_order() {
 }
 
 #[test]
+fn an_adverb_before_the_requested_field_is_not_a_second_task() {
+    use super::backlog::{split_chained_request, PlanTracker};
+    for request in [
+        "Consulta la misión una sola vez. Añade después el hash del recibo",
+        "Dame el estado. Incluye luego la fecha del último cambio",
+    ] {
+        assert_eq!(split_chained_request(request), [request], "{request}");
+        assert!(PlanTracker::from_request(request).is_empty());
+    }
+    assert_eq!(split_chained_request("muestra el estado y después el historial"), ["muestra el estado", "el historial"]);
+    assert_eq!(split_chained_request("consulta el estado, después añade el hash"), ["consulta el estado", "añade el hash"]);
+}
+
+#[test]
 fn t9_feature_description_is_one_step_but_independent_commands_still_split() {
     use super::backlog::split_chained_request;
     let request = super::tests::T9_REQUEST;
