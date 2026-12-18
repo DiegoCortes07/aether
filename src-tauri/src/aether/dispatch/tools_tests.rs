@@ -1193,6 +1193,27 @@ const CODEX_UPDATE_PROMPT: [&str; 6] = [
 ];
 
 #[test]
+fn codex_loading_with_a_composer_is_not_ready_for_a_first_task() {
+    let r = rig();
+    *r.host.listed_program.lock().unwrap() = Some("codex");
+    r.host.spawned.lock().unwrap().push(("n1".into(), r.repo()));
+    let loading = [">_ OpenAI Codex (v0.178.0)", "     loading", "› Ask Codex to do anything", "? for shortcuts"];
+    *r.host.screen.lock().unwrap() = Some(loading.map(String::from).to_vec());
+    r.aether.deliver_later("n1".into(), "initial task".into(), false);
+    std::thread::sleep(Duration::from_millis(250));
+    assert_eq!(r.host.write_attempts.load(Ordering::SeqCst), 0, "the initial composer can precede the trust prompt");
+    *r.host.screen.lock().unwrap() = Some(["Trust this folder?", "› 1. Trust and continue", "2. Back"].map(String::from).to_vec());
+    std::thread::sleep(Duration::from_millis(250));
+    assert_eq!(r.host.write_attempts.load(Ordering::SeqCst), 0);
+    assert!(task_rows(&r).is_empty());
+    // Only a new, ready screen supplied by the fixture may let the pending task through.
+    *r.host.screen.lock().unwrap() = None;
+    assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Ya le pasé la tarea"))), "{:?}", r.says());
+    assert_eq!(r.host.write_attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(task_rows(&r), ["ok"]);
+}
+
+#[test]
 fn enter_is_never_pressed_into_codexs_update_prompt() {
     assert!(crate::aether::looks_like_question(&CODEX_UPDATE_PROMPT.map(String::from)));
     assert!(crate::aether::looks_like_question(&["2.Skip".to_string(), "3.Skipuntilnextversion".into(), "enter continue · esc skip".into()]), "found with its words glued");

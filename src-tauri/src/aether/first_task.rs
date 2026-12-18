@@ -54,6 +54,28 @@ pub(super) fn asks_now(program: &str, screen: &[String]) -> bool {
     super::looks_like_question(current_input(program, screen))
 }
 
+/// Codex can paint an input and shortcuts *before* deciding whether to ask about
+/// folder trust. The loading label may already have disappeared from the drawn
+/// screen, while the transcript still records it just below the startup banner.
+pub(super) fn codex_starting(program: &str, transcript: &[String], drawn: Option<&[String]>) -> bool {
+    if program != crate::terminal::protocol::PROGRAM_CODEX { return false; }
+    let loading = |rows: &[String]| {
+        let header = rows.iter().rposition(|line| squeeze(line).contains("OpenAICodex"));
+        header.is_some_and(|i| rows[i..].iter().take(4).any(|line| {
+            squeeze(line).trim_matches('│').eq_ignore_ascii_case("loading")
+        }))
+    };
+    let screen = drawn.unwrap_or(transcript);
+    if !loading(transcript) && !loading(screen) { return false; }
+    // The loaded pane replaces the placeholder with its permissions line or
+    // agent navigation footer. These are startup signals, not grant decisions.
+    !screen.iter().any(|line| {
+        let text = squeeze(line).to_ascii_lowercase();
+        text.trim_start_matches('│').starts_with("permissions:")
+            || (text.contains("foragents") && text.contains("forshortcuts"))
+    })
+}
+
 /// The waits of one delivery, all in proportion to the time a new agent gets to be ready (60 s outside the tests).
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Pace {
@@ -461,6 +483,20 @@ mod tests {
             assert!(echoed(&lines(&["ready"]), &lines(&["ready", marker]), &task), "{marker}");
         }
         assert!(!echoed(&lines(&["ready"]), &lines(&["ready", "pasted nothing", "Update available"]), &task));
+    }
+
+    #[test]
+    fn codex_starting_uses_the_transcript_signal_but_the_current_loaded_screen() {
+        let loading = lines(&[">_ OpenAI Codex (v0.178.0)", "     loading", "› Ask Codex to do anything", "? for shortcuts"]);
+        let placeholder = lines(&[">_ OpenAI Codex (v0.178.0)", "› Ask Codex to do anything", "? for shortcuts"]);
+        assert!(codex_starting("codex", &loading, Some(&placeholder)));
+        assert!(codex_starting("codex", &loading, None));
+        for signal in ["permissions: Default", "← for agents · ? for shortcuts"] {
+            let current = lines(&["› Ask Codex to do anything", signal]);
+            assert!(!codex_starting("codex", &loading, Some(&current)));
+        }
+        assert!(!codex_starting("codex", &lines(&["loading"]), None));
+        assert!(!codex_starting("claude", &loading, None));
     }
 
     #[test]

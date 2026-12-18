@@ -5106,6 +5106,7 @@ impl Aether {
                 if !current.idle_ms.is_some_and(|ms| ms >= 1_500) { continue; }
                 // A process can be quiet for seconds before it draws anything: silence alone is not a screen.
                 if !tail.iter().any(|line| !line.trim().is_empty()) { continue; }
+                if first_task::codex_starting(&current.program, &tail, drawn.as_deref()) { continue; }
                 // A program that names its own ready state is taken at its word, for a while: a version that
                 // words it differently must not strand the task. What follows the typing settles the rest.
                 let declared = first_task::declares_ready(&current.program, &tail);
