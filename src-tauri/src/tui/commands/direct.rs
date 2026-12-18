@@ -756,45 +756,113 @@ fn comparison_suffix(row: &Value) -> String {
     if comparison.is_empty() { String::new() } else { format!(" · {comparison}") }
 }
 
+/// Delivery, a terminal exit and a passing check are separate observations, never acceptance.
+fn mission_signals(row: &Value) -> String {
+    let mut parts = Vec::new();
+    if row["completion"]["waitingForUser"] == true { parts.push("espera tu respuesta".to_owned()); }
+    if let Some(delivery) = row["deliveryPhase"].as_str() {
+        parts.push(match delivery {
+            "sent" => "tarea enviada",
+            "waiting" => "envío pendiente",
+            "possibly_written" => "envío incierto",
+            "not_delivered" => "tarea no enviada",
+            "retryable" => "reenvío disponible",
+            "no_task" => "sin tarea inicial",
+            _ => "envío sin confirmar",
+        }.to_owned());
+    }
+    if let Some(terminal) = row["terminalState"].as_str() {
+        parts.push(match terminal {
+            "alive" => "terminal activa".to_owned(),
+            "exited_unknown" => "terminal cerrada".to_owned(),
+            _ => match terminal.strip_prefix("exited_").and_then(|s| s.parse::<i32>().ok()) {
+                Some(code) => {
+                    let suffix = format!("(código {code})");
+                    if field(row, "state").ends_with(&suffix) { "terminal cerrada".to_owned() }
+                    else { format!("terminal cerrada {suffix}") }
+                }
+                None => "terminal sin confirmar".to_owned(),
+            },
+        });
+    }
+    if let Some(check) = row["completion"]["verification"].as_str() {
+        parts.push(match check {
+            "full_passed" => "verificación completa superada",
+            "quick_only" => "solo verificación rápida",
+            "full_incomplete" => "verificación incompleta",
+            "failed" => "verificación fallida",
+            _ => "verificación no observada",
+        }.to_owned());
+    }
+    parts.join(" · ")
+}
+
 fn mission_line(row: &Value) -> String {
     let integrated = merged(row).map(|(commit, into)| format!(" · integrada en {into} (merge {commit})")).unwrap_or_default();
     let links = row["resolves"].as_str().map(|slug| format!(" · resolución de {}", text(slug, 60)))
         .or_else(|| row["resolution"].as_str().map(|slug| format!(" · resolución: {}", text(slug, 60)))).unwrap_or_default();
     let comparison = comparison_suffix(row);
-    format!(
-        "{} ({}) · {} · {} · rama {}{integrated}{links}{comparison}\n  {}\n  {}",
-        field(row, "slug"), field(row, "mission"), field(row, "agent"), field(row, "terminal"), field(row, "branch"), field(row, "state"), field(row, "diff"),
-    )
+    let (slug, id) = (field(row, "slug"), field(row, "mission"));
+    let name = if slug.is_empty() { id } else { format!("{slug} ({id})") };
+    let branch = field(row, "branch");
+    let location = if row["isolation"] == "folder" {
+        let folder = field(row, "folder");
+        if folder.is_empty() { "sin rama aislada".to_owned() } else { format!("carpeta {folder}") }
+    } else if branch.is_empty() { String::new() }
+    else if row["discarded"] == true { format!("rama eliminada {branch}") }
+    else { format!("rama {branch}") };
+    let head = [name, field(row, "agent"), field(row, "terminal"), location]
+        .into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+    let detail = if row["diff"].is_string() { field(row, "diff") } else { field(row, "phase") };
+    [format!("{head}{integrated}{links}{comparison}"), field(row, "state"), mission_signals(row), detail]
+        .into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n  ")
 }
 
 /// `/missions`: the missions of this run, newest first, each with its state and its diff now.
 fn missions_text(value: &Value) -> (String, String) {
     let rows = value["rows"].as_array().cloned().unwrap_or_default();
+    let partial = value["truncated"] == true;
     if rows.is_empty() {
+        if partial { return ("Misiones".into(), "Vista parcial: no caben los datos de las misiones.".into()); }
         return ("Misiones".into(), "No hay misiones despachadas en esta sesión. /mission <repo> <tarea> despacha una.".into());
     }
     let mut lines: Vec<String> = rows.iter().map(mission_line).collect();
-    lines.push(if rows.iter().any(|row| merged(row).is_some()) {
-        "Solo tu /merge integra una misión en tu árbol; las demás siguen en su propia rama.".into()
-    } else {
-        "Nada se integró en tu árbol: cada misión trabaja en su propia rama.".into()
-    });
+    if partial {
+        lines.push("Vista parcial. Usa /diff <misión> para consultar una en detalle.".into());
+    } else if rows.iter().all(|r| r["branch"].is_string() && r["discarded"] != true) {
+        lines.push(if rows.iter().any(|row| merged(row).is_some()) {
+            "Solo tu /merge integra una misión en tu árbol; las demás siguen en su propia rama.".into()
+        } else {
+            "Nada se integró en tu árbol: cada misión trabaja en su propia rama.".into()
+        });
+    }
     (format!("Misiones ({})", rows.len()), lines.join("\n"))
 }
 
 /// `/diff <misión>`: that mission's diff, read now inside its worktree. `None` when no mission has that id or slug.
 fn diff_text(value: &Value) -> Option<(String, String)> {
     let row = value["rows"].as_array()?.first()?;
+    let slug = field(row, "slug");
+    let title = format!("Cambios de la misión {}", if slug.is_empty() { field(row, "mission") } else { slug });
+    // A stored brief, a direct folder and a summary do not establish a current Git diff.
+    if row["discarded"] == true || row["isolation"] == "folder" ||
+        !["branch", "worktree", "base", "diff"].iter().all(|&k| row[k].is_string()) {
+        let mut body = mission_line(row);
+        if value["truncated"] == true { body.push_str("\nVista parcial: no se incluye el diff completo."); }
+        return Some((title, body));
+    }
     let integrated = match merged(row) {
         Some((commit, into)) => format!("Integrada en tu árbol con tu /merge: commit {commit} en {into}."),
         None => "Nada se integró en tu árbol.".to_owned(),
     };
     let comparison = comparison_suffix(row);
-    let body = format!(
+    let mut body = format!(
         "{}\nRama {} en {} (desde {}); {}{comparison}.\n{integrated}",
         field(row, "diff"), field(row, "branch"), field(row, "worktree"), field(row, "base"), field(row, "state"),
     );
-    Some((format!("Cambios de la misión {}", field(row, "slug")), body))
+    let signals = mission_signals(row);
+    if !signals.is_empty() { body.push('\n'); body.push_str(&signals); }
+    Some((title, body))
 }
 
 /// `/recommend`: the agent and the model that fit the task, and why. A suggestion: the user chooses.

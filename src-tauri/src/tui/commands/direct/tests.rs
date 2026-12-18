@@ -190,9 +190,12 @@ fn a_merged_or_discarded_mission_is_said_so_and_only_then_the_lines_stop_saying_
     let (_, body) = Direct::Missions.present(&answer).unwrap();
     let lines: Vec<&str> = body.lines().collect();
     assert_eq!(lines[0], "cmd (m1) · Codex · t-n1 · rama aether/cmd-m1 · integrada en main (merge def5678)");
-    assert_eq!(lines[3], "old (m2) · Codex · t-n2 · rama aether/old-m2");
+    assert_eq!(lines[3], "old (m2) · Codex · t-n2 · rama eliminada aether/old-m2");
     assert_eq!(lines[4], "  descartada con /discard: su worktree y su rama se borraron");
-    assert_eq!(lines.last().copied(), Some("Solo tu /merge integra una misión en tu árbol; las demás siguen en su propia rama."));
+    assert!(!body.contains("siguen en su propia rama"), "{body}");
+    let discarded = json!({"rows":[serde_json::from_str::<Value>(&answer).unwrap()["rows"][1]]});
+    let (_, detail) = ok("diff old").present(&discarded.to_string()).unwrap();
+    assert!(detail.contains("descartada con /discard") && !detail.contains("Rama ") && !detail.contains("Nada se integró"), "{detail}");
     assert!(!body.contains("Nada se integró"), "{body}");
     let (_, body) = ok("diff cmd").present(&answer).unwrap();
     assert!(body.ends_with("\nIntegrada en tu árbol con tu /merge: commit def5678 en main."), "{body}");
@@ -276,6 +279,65 @@ fn missions_and_diff_read_the_mission_rows_and_never_claim_a_merge() {
     assert_eq!(missing, "No hay ninguna misión «otra» en esta sesión; /missions las lista. Uso: /diff <misión>");
     let (_, none) = Direct::Missions.present(&json!({"rows": []}).to_string()).unwrap();
     assert!(none.contains("No hay misiones despachadas"), "{none}");
+}
+
+#[test]
+fn folder_missions_do_not_claim_an_isolated_branch_or_merge() {
+    let answer = json!({"rows":[{
+        "mission":"f1", "slug":"notes", "agent":"Codex", "terminal":"t-1", "isolation":"folder",
+        "folder":"C:/notes", "branch":null, "worktree":null, "state":"terminal iniciada",
+        "diff":"Sin worktree Git: el agente trabaja directamente sobre esta carpeta (sin rama aislada)."
+    }]}).to_string();
+    for command in [Direct::Missions, ok("diff notes")] {
+        let (_, body) = command.present(&answer).unwrap();
+        assert!(body.contains("C:/notes") && body.contains("sin rama aislada"), "{body}");
+        assert!(!body.contains("propia rama") && !body.contains("Nada se integró") && !body.contains("Rama  en"), "{body}");
+    }
+}
+
+#[test]
+fn historical_diff_reports_only_the_retained_record() {
+    let answer = json!({"rows":[{"mission":"h1", "slug":"prior", "history":{"entries":[]},
+        "state":"registro histórico; terminal y diff actuales no verificados", "completion":{"verification":"unobserved"}}]}).to_string();
+    let (title, body) = ok("diff prior").present(&answer).unwrap();
+    assert_eq!(title, "Cambios de la misión prior");
+    assert!(body.contains("registro histórico") && body.contains("no verificados"), "{body}");
+    assert!(!body.contains("Nada se integró") && !body.contains("Rama ") && !body.contains("desde "), "{body}");
+}
+
+#[test]
+fn abbreviated_missions_preserve_the_observed_signals_without_inventing_a_merge_status() {
+    let answer = json!({"truncated":true, "rows":[
+        {"mission":"a1", "slug":"sun", "agent":"OpenCode", "state":"el agente terminó (código 1)", "terminalState":"exited_1", "deliveryPhase":"sent",
+         "completion":{"verification":"full_passed", "acceptance":"not_assessed"}},
+        {"mission":"b2", "slug":"sea", "agent":"Codex", "terminalState":"alive", "deliveryPhase":"waiting",
+         "completion":{"waitingForUser":true, "verification":"unobserved"}}
+    ]}).to_string();
+    let (title, body) = Direct::Missions.present(&answer).unwrap();
+    assert_eq!(title, "Misiones (2)");
+    let (sun, sea) = body.split_once("sea (b2)").unwrap();
+    assert!(sun.contains("sun (a1)") && sun.contains("tarea enviada") && sun.contains("código 1") && sun.contains("verificación completa superada"), "{sun}");
+    assert_eq!(sun.matches("código 1").count(), 1, "{sun}");
+    assert!(sea.contains("terminal activa") && sea.contains("espera tu respuesta") && sea.contains("verificación no observada"), "{sea}");
+    assert!(body.contains("parcial") && body.contains("/diff") && !body.contains("Nada se integró") && !body.contains(" ·  · "), "{body}");
+    let (_, detail) = ok("diff sun").present(&answer).unwrap();
+    assert!(detail.contains("parcial") && detail.contains("verificación completa superada"), "{detail}");
+    assert!(!detail.contains("Rama ") && !detail.contains("Nada se integró"), "{detail}");
+}
+
+#[test]
+fn mission_checks_never_upgrade_a_quick_incomplete_or_failed_result() {
+    for (verification, expected) in [("quick_only", "solo verificación rápida"), ("full_incomplete", "verificación incompleta"),
+        ("failed", "verificación fallida")] {
+        let data = json!({"rows":[{"mission":"q1", "slug":"run", "branch":"topic", "worktree":"C:/topic",
+            "base":"abc1234", "diff":"1 archivo cambiado", "state":"terminal cerrada", "terminalState":"exited_0",
+            "deliveryPhase":"possibly_written", "completion":{"verification":verification}}]}).to_string();
+        for command in [Direct::Missions, ok("diff run")] {
+            let (_, body) = command.present(&data).unwrap();
+            assert!(body.contains("envío incierto") && body.contains(expected), "{body}");
+            assert!(!body.contains("tarea enviada") && !body.contains("verificación completa superada"), "{body}");
+        }
+    }
 }
 
 #[test]

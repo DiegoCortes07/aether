@@ -48,7 +48,7 @@ Antes de confirmar, ajusta la selección en el selector o rechaza la tarjeta y f
 | Control | Uso |
 |---|---|
 | `/agents` | Lista sesiones de terminal conocidas. |
-| `/missions` | Lista misiones de esta sesión con su estado observado. |
+| `/missions` | Lista las misiones recientes de esta sesión. Distingue envío, terminal, espera de respuesta y verificación. |
 | `/mission <repo> <tarea>` | Propone una misión explícita para repositorio y tarea; requiere revisión/confirmación. |
 | `/status` | Resume proveedor, terminales, misiones y solicitudes pendientes. |
 | `/tail <agente> [n]` | Lee salida reciente; por defecto 20 líneas, máximo 60. |
@@ -58,7 +58,7 @@ Antes de confirmar, ajusta la selección en el selector o rechaza la tarjeta y f
 | `/restart <agente>` | Inicia otra vez en su carpeta y reanuda la sesión; confirma. |
 | `/deliver <misión>` | Reintenta la tarea aprobada solo si no llegó a escribirse y se identifica su terminal original activa. Pide confirmación; no aprueba otra tarea. |
 | `/resolve <misión>` | Solicita resolver conflictos en segundo plano; resolver no integra. |
-| `/diff <misión>` | Inspecciona el diff disponible de la misión. |
+| `/diff <misión>` | Muestra los cambios y la verificación disponibles. Una carpeta sin Git o un registro histórico no acreditan un diff actual. |
 | `/merge <misión>` | Pide la revisión y confirmación de integración; no hace push. |
 | `/discard <misión>` | Elimina el worktree y rama de la misión tras confirmación; irreversible para el trabajo no recuperable. |
 
