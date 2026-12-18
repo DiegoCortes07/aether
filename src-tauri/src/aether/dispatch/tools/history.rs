@@ -142,3 +142,33 @@ pub(super) fn trim(history: &mut Value) -> bool {
     history["truncated"] = Value::Bool(true);
     true
 }
+
+/// Even the protected history entries and the full explanatory notes can exceed
+/// the budget. Return a projection, never a sliced JSON string or a false empty list.
+pub(super) fn compact(row: &Value, budget: usize) -> String {
+    let mut out = json!({
+        "state": "missions", "truncated": true, "rows": [{}],
+        "note": "Datos parciales: el envío, la salida y la inactividad no prueban que la tarea esté completa."
+    });
+    let summary = &mut out["rows"][0];
+    for key in ["mission", "slug", "agent", "startedMs", "isolation", "state", "phase",
+        "deliveryPhase", "terminalState", "completion"] {
+        if let Some(value) = row.get(key) { summary[key] = value.clone(); }
+    }
+    let fits = |v: &Value| {
+        let text = v.to_string();
+        (text.chars().count() <= budget).then_some(text)
+    };
+    if let Some(text) = fits(&out) { return text; }
+    if let Some(c) = out["rows"][0]["completion"].as_object_mut() {
+        c.remove("next");
+        c.remove("receipt");
+    }
+    for key in ["agent", "startedMs", "isolation", "state", "phase", "slug"] {
+        if let Some(text) = fits(&out) { return text; }
+        out["rows"][0].as_object_mut().unwrap().remove(key);
+    }
+    if let Some(text) = fits(&out) { return text; }
+    let minimal = json!({"state":"missions", "truncated":true, "rows":[{"mission":row["mission"]}]});
+    fits(&minimal).or_else(|| fits(&json!({"state":"missions","truncated":true}))).unwrap_or_else(|| "{}".into())
+}

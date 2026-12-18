@@ -2417,6 +2417,7 @@ fn dependable_mission_followup_needs_deliverables_and_current_full_verification(
 fn mission_status_says_the_objective_what_the_agent_does_now_and_the_phase_its_git_shows() {
     let r = rig();
     assert!(dispatch(&r, "menu").starts_with("Hecho."));
+    assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Ya le pasé la tarea"))));
     let worktree = r.aether.missions.lock().unwrap()[0].request.plan.path.clone();
     let row = || {
         let status: serde_json::Value = serde_json::from_str(&result(r.aether.run_tool(&Call { tool: "mission_status".into(), args: serde_json::json!({}) }, 8_000))).unwrap();
@@ -2427,6 +2428,8 @@ fn mission_status_says_the_objective_what_the_agent_does_now_and_the_phase_its_g
     assert_eq!((&first["objective"], &first["why"]), (&"arregla el CSS".into(), &serde_json::Value::Null), "{first}");
     assert_eq!((&first["now"], &first["session"]), (&"sin datos: no se observó ninguna sesión de su agente".into(), &serde_json::Value::Null), "{first}");
     assert_eq!(first["phase"], "sin sesión observada de su agente; Git: sin commits ni cambios todavía", "{first}");
+    assert_eq!(first["deliveryPhase"], "sent", "a sent task need not have a visible feed session: {first}");
+    assert_eq!(first["terminalState"], "alive", "fixture's matching launch is observed alive: {first}");
     assert_eq!(r.memory.mission_briefs().first().map(|b| (b.objective.as_str(), b.why.clone())), Some(("arregla el CSS", None)), "recorded at the launch");
 
     // No live host link: its exact first task in the isolated worktree binds the observation.
@@ -2454,6 +2457,109 @@ fn mission_status_says_the_objective_what_the_agent_does_now_and_the_phase_its_g
     assert_eq!(last["phase"], "trabajando; Git: con commits y cambios sin commitear", "{last}");
     // What the row said before is still there.
     assert!(last["diff"].as_str().unwrap().contains("menu.css") && last["state"].is_string() && last["slug"] == "menu", "{last}");
+}
+
+#[test]
+fn mission_status_reports_delivery_and_only_the_matching_terminal_launch() {
+    use crate::aether::direct::deliver::{Phase, Track};
+    let r = rig();
+    assert!(dispatch(&r, "menu").starts_with("Hecho."));
+    let mission = r.aether.missions.lock().unwrap()[0].clone();
+    let track = Arc::new(Track::new(&mission));
+    r.aether.mission_deliveries.lock().unwrap().insert(mission.request.id.clone(), track.clone());
+    let row = || {
+        let status: serde_json::Value = serde_json::from_str(&result(r.aether.run_tool(&Call { tool: "mission_status".into(), args: serde_json::json!({}) }, 8_000))).unwrap();
+        status["rows"][0].clone()
+    };
+    for (phase, expected) in [(Phase::Waiting, "waiting"), (Phase::Retryable, "retryable"),
+        (Phase::PossiblyWritten, "possibly_written"), (Phase::Sent, "sent")] {
+        track.set(phase);
+        let value = row();
+        assert_eq!(value["deliveryPhase"], expected, "{value}");
+        assert_eq!(value["terminalState"], "alive", "matching hosted/program/cwd: {value}");
+    }
+    let mut terminals = r.host.list().unwrap();
+    *r.host.sessions.lock().unwrap() = Some(vec![terminals[0].clone(), terminals[0].clone()]);
+    assert_eq!(row()["terminalState"], "unknown", "duplicate host IDs are ambiguous");
+    terminals[0].cwd.push_str("-mismatch");
+    *r.host.sessions.lock().unwrap() = Some(terminals);
+    assert_eq!(row()["terminalState"], "unknown", "wrong launch identity must not be attributed");
+}
+
+#[test]
+fn mission_status_preserves_evidence_when_even_one_whole_row_exceeds_the_budget() {
+    let r = rig();
+    assert!(dispatch(&r, "menu").starts_with("Hecho."));
+    assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Ya le pasé la tarea"))));
+    let id = r.aether.missions.lock().unwrap()[0].request.id.clone();
+    let read = |budget| {
+        let text = result(r.aether.run_tool(&Call {
+            tool: "mission_status".into(), args: serde_json::json!({"mission": id}),
+        }, budget));
+        assert!(text.chars().count() <= budget, "returned {} characters for {budget}", text.chars().count());
+        serde_json::from_str::<serde_json::Value>(&text).unwrap()
+    };
+    let full = read(12_000);
+    let compact = read(1_200);
+    assert_eq!(full["truncated"], false);
+    assert!(full["rows"][0]["history"]["entries"].is_array());
+    assert_eq!(compact["truncated"], true);
+    assert_eq!(compact["state"], "missions");
+    for key in ["mission", "slug", "terminalState", "phase", "deliveryPhase", "completion"] {
+        assert_eq!(compact["rows"][0][key], full["rows"][0][key], "{key}: {compact}");
+    }
+    assert!(compact["note"].as_str().unwrap().contains("no prueban"));
+
+    r.aether.missions.lock().unwrap().clear();
+    let saved = read(600);
+    assert_eq!(saved["truncated"], true);
+    assert_eq!(saved["rows"][0]["mission"], id);
+    assert!(saved["rows"][0]["state"].as_str().unwrap().contains("histórico"));
+    assert_eq!(saved["rows"][0]["completion"]["verification"], "unobserved");
+    assert!(saved["rows"][0].get("terminalState").is_none());
+}
+
+#[test]
+fn mission_status_reads_the_current_dialog_not_an_old_tail_or_a_reused_host() {
+    let r = rig();
+    assert!(dispatch(&r, "aviso").starts_with("Hecho."));
+    assert!(wait_for(|| r.says().iter().any(|s| s.starts_with("Ya le pasé la tarea"))));
+    let writes = r.host.write_attempts.load(Ordering::SeqCst);
+    let check = |expected: bool| {
+        let text = result(r.aether.run_tool(&Call {
+            tool: "mission_status".into(), args: serde_json::json!({"mission":"aviso"}),
+        }, 8_000));
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["rows"][0]["completion"]["waitingForUser"], expected);
+        assert_eq!(r.host.write_attempts.load(Ordering::SeqCst), writes);
+    };
+    let mut dialog = vec!["Do you trust the files in this folder? (y/n)".to_owned()];
+    dialog.resize(60, String::new());
+    *r.host.screen.lock().unwrap() = Some(dialog.clone());
+    check(true);
+    *r.host.tail.lock().unwrap() = vec![dialog[0].clone()];
+    *r.host.screen.lock().unwrap() = Some(vec!["ready".into()]);
+    check(false);
+    *r.host.screen.lock().unwrap() = None;
+    check(true);
+    let mut list = r.host.list().unwrap();
+    list[0].cwd.push_str("-other");
+    *r.host.sessions.lock().unwrap() = Some(list);
+    check(false);
+}
+
+#[test]
+fn a_dialog_before_delivery_is_reported_once_without_typing_or_settling() {
+    let r = rig();
+    *r.host.screen.lock().unwrap() = Some(vec!["Do you trust the files in this folder? (y/n)".into()]);
+    assert!(dispatch(&r, "pausa").starts_with("Hecho."));
+    let notices = || r.says().iter().filter(|s| s.contains("parece esperar una respuesta tuya")).count();
+    assert!(wait_for(|| notices() == 1), "{:?}", r.says());
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(notices(), 1);
+    assert_eq!(r.host.write_attempts.load(Ordering::SeqCst), 0);
+    assert!(r.aether.missions.lock().unwrap()[0].settled.is_none());
+    r.host.alive.store(false, Ordering::SeqCst);
 }
 
 #[test]

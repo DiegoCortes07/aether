@@ -93,6 +93,12 @@ Ejemplo conceptual (AETHER construye la propuesta; el JSON no es un comando que 
 
 ## Preguntas posteriores y elementos pendientes
 
+`mission_status` incluye `deliveryPhase` y `terminalState` como observaciones separadas. La fase distingue espera, reintento seguro antes de escribir, posible escritura, envío confirmado y ausencia/desconocimiento de una tarea. El estado terminal solo se atribuye a la misma sesión, programa y carpeta; si no coincide o el host no aporta evidencia, queda `unknown`. Un terminal vivo o inactivo no demuestra que la tarea se ejecutó, terminó ni que sea seguro reintentar.
+
+Si no cabe una misión completa en la respuesta, `truncated: true` indica que se muestran datos parciales. AETHER da prioridad a la identidad de la misión, la entrega y el resultado observado de la verificación. Que falte el historial en ese resumen no significa que no haya actividad.
+
+Si el agente espera una respuesta antes de recibir la tarea, AETHER puede avisarte sin esperar a que venza el plazo de envío. Comprueba la terminal de esa misión: el aviso no responde por ti ni da la tarea por enviada. Si hay una pantalla actual, prevalece sobre preguntas antiguas que sigan en la transcripción.
+
 Puedes pedir a AETHER que pregunte al agente de una misión activa; se muestra una confirmación con misión, agente identificado y texto antes de enviar. AETHER solo lo hace si logra enlazar exactamente una terminal activa con la misión y el worktree actual; si no puede identificarlo de forma única, responde con error y no envía. La pregunta no crea otra misión ni cambia el objetivo aprobado. Las preguntas de usuario de la sesión aparecen como pendientes en el chat/alertas; responde a la tarjeta actual antes de que expire, no a un mensaje viejo.
 
 La bandeja de misiones reúne especialmente misiones fallidas o ramas listas para integrar. **Lista de enrutamiento** (`/agents`, `/missions`, `/status`) y **preguntas a integradores** son cosas diferentes: una ruta o perfil recomendado solo elige quién ejecuta; un integrador pendiente espera una respuesta/decisión para continuar una integración ya iniciada. Abre su solicitud con `/integrator-prompt <id>` o detén ese integrador con `/stop-integrator <misión|id>`. Revisa el ID exacto y el estado antes de responder o detenerlo.
