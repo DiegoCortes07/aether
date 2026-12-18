@@ -2346,6 +2346,8 @@ fn universal_history_exclusions_do_not_attach_the_chat_to_a_mission() {
     for request in [
         "Crea una misión para revisar README.md sin pasarle todo el historial.",
         "No adjuntes nada de mis últimos dos mensajes. Crea una misión para revisar README.md.",
+        "Crea una misión para revisar README.md. No le pases\nmis últimos dos mensajes.",
+        "Crea una misión para revisar README.md con todo el historial excepto mi mensaje anterior.",
     ] {
         let r = rig();
         r.aether.bind_conversation("exclude");

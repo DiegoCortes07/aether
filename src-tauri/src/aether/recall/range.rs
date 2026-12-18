@@ -16,21 +16,26 @@ pub(in crate::aether) enum Range {
     Proposals(usize),
 }
 
-impl Range {
-    pub(in crate::aether) fn parse(user: &str) -> Option<Self> {
-        let lower = user.to_lowercase().replace('ú', "u");
-        // A mention after "sin pasarle" or "no adjuntes nada de" is not consent
-        // to copy that range. Keep the exclusion through intervening words, but
-        // allow a separate instruction to ask for a smaller selection.
-        let mut words = Vec::new();
-        let mut excluded = Vec::new();
-        for clause in lower.split(['.', ';', '?', '!', '\n']) {
-            let mut negative = false;
-            for word in clause.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()) {
+// Exclusions can span intervening words and line wraps. A new instruction
+// can ask for a smaller range, but a bare mention after a comma cannot.
+fn selector_words(lower: &str) -> (Vec<&str>, Vec<bool>) {
+    let mut words = Vec::new();
+    let mut excluded = Vec::new();
+    for sentence in lower.split(['.', ';', '?', '!']) {
+        let start = words.len();
+        let mut negative = false;
+        let mut subtraction = false;
+        for clause in sentence.split(',') {
+            let tokens = clause.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty());
+            for (at, word) in tokens.enumerate() {
                 match word {
                     "pero" | "but" => negative = false,
-                    "no" | "sin" | "nunca" | "excepto" | "omite" | "excluye" | "ignora"
-                    | "without" | "not" | "never" | "except" | "omit" | "exclude" | "ignore" => negative = true,
+                    "solo" | "solamente" | "unicamente" | "usa" | "lee" | "resume" | "recupera" | "dime"
+                    | "only" | "just" | "use" | "read" | "summarize" | "recall" if at == 0 => negative = false,
+                    "no" | "sin" | "nunca" | "omite" | "excluye" | "ignora"
+                    | "without" | "not" | "never" | "omit" | "exclude" | "ignore" => negative = true,
+                    "excepto" | "salvo" | "except" | "excluding" => subtraction = true,
+                    "menos" if words.last() != Some(&"al") => subtraction = true,
                     "t" if words.last() == Some(&"don") => negative = true,
                     _ => {}
                 }
@@ -38,6 +43,17 @@ impl Range {
                 excluded.push(negative);
             }
         }
+        // No Range can represent “all except X”. Neither X nor the larger
+        // range containing X is safe to select automatically.
+        if subtraction { excluded[start..].fill(true); }
+    }
+    (words, excluded)
+}
+
+impl Range {
+    pub(in crate::aether) fn parse(user: &str) -> Option<Self> {
+        let lower = user.to_lowercase().replace('ú', "u");
+        let (words, excluded) = selector_words(&lower);
         let mentions = |s: &str, include_excluded: bool| {
             words
                 .windows(s.split_whitespace().count())
@@ -422,6 +438,31 @@ mod tests {
         let private = [(1, "aether".into(), "private".into())];
         let s = Selection::select(Range::Previous, None, None, &[], &private).unwrap();
         assert!(s.for_handoff(None).unwrap_err().contains("privados"));
+    }
+
+    #[test]
+    fn wrapping_an_exclusion_or_narrowing_a_request_cannot_widen_the_range() {
+        for text in [
+            "No le pases\nmis últimos dos mensajes",
+            "Never include\nmy previous message",
+            "Adjunta todo el historial excepto mi mensaje anterior",
+            "Envía todo el historial menos mis dos últimos mensajes",
+            "Use the entire conversation except my last message",
+            "Todo el historial salvo las últimas dos respuestas",
+        ] {
+            assert!(Range::parse(text).is_none(), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_separate_positive_request_can_narrow_the_selected_history() {
+        for text in [
+            "No incluyas todo el historial, solo mis dos últimos mensajes",
+            "Sin editar archivos, resume mis últimos dos mensajes",
+            "Without changing files, summarize my last two messages",
+        ] {
+            assert!(matches!(Range::parse(text), Some(Range::UserMessages(2))), "{text}");
+        }
     }
 
     #[test]
