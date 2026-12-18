@@ -95,7 +95,7 @@ Ejemplo conceptual (AETHER construye la propuesta; el JSON no es un comando que 
 
 `mission_status` separa `deliveryPhase` de `terminalState`. Si no se escribió la tarea, `retryable` requiere una única terminal original activa; si cerró o no se puede identificar, verás `not_delivered`. Revisa `/missions` en lugar de responder a una pregunta antigua. Una posible escritura (`possibly_written`) nunca habilita un reintento automático. El estado terminal solo se atribuye a la misma sesión, programa y carpeta; si no coincide o el host no aporta evidencia, queda `unknown`. Una terminal viva o inactiva no demuestra que la tarea se ejecutó o terminó.
 
-Si no cabe una misión completa en la respuesta, `truncated: true` indica que se muestran datos parciales. AETHER da prioridad a la identidad de la misión, la entrega y el resultado observado de la verificación. Que falte el historial en ese resumen no significa que no haya actividad.
+Si no cabe la respuesta completa, `truncated: true` indica que se muestran datos parciales. Al consultar varias misiones, AETHER intenta resumirlas antes de omitir las más antiguas. Da prioridad a la identidad, la entrega y el resultado observado de la verificación, aunque no siempre quepan el historial, el siguiente paso o el recibo. Para ver más detalle, pide el estado de una misión por su ID. Que falte el historial en el resumen no significa que no haya actividad.
 
 Si el agente espera una respuesta antes de recibir la tarea, AETHER puede avisarte sin esperar a que venza el plazo de envío. Comprueba la terminal de esa misión: el aviso no responde por ti ni da la tarea por enviada. Si hay una pantalla actual, prevalece sobre preguntas antiguas que sigan en la transcripción.
 

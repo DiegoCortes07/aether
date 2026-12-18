@@ -1240,14 +1240,19 @@ impl Aether {
             }
             row
         }).collect();
-        // Whole rows are dropped (oldest first) to fit the budget: a cut JSON object would not be an answer.
+        // For a list, try summaries of the newest prefix before dropping its oldest mission.
         let note = "usage resume lo que la misión gastó según el registro de uso (costo: «sin tarifa» o «al menos» cuando falta precio, nunca 0 inventado; «sin datos de uso» sin filas); diff leído ahora dentro de cada worktree; objective y why son lo que AETHER registró al lanzarla (null: sin datos; el handoff no se vuelve a leer); now y phase salen de la sesión observada de su agente y de su Git leído ahora, nunca de una suposición; AETHER no integra ni borra misiones por su cuenta: solo el /merge o el /discard que el usuario escribe y confirma (merged dice el commit de merge en la rama into; discarded, que se borró); arranque, texto enviado, salida e inactividad no prueban trabajo ni tarea completada";
         let history_note = "history: fechas en milisegundos UTC; said es lo que el agente declaró, command_result solo el resultado observado del comando indicado, worktree_diff una lectura actual (no fecha ni autoría del cambio); gaps indica evidencia que falta, no que no ocurrió; la última actividad no acredita finalización. Una explicación posterior no prueba el motivo original. completion separa el diff del resultado de verificación de ese commit; acceptance no se deduce de ninguno. next orienta sin autorizar acciones.";
         let mut truncated = false;
         let answer = loop {
             let answer = serde_json::json!({ "state": "missions", "rows": rows, "truncated": truncated, "note": note, "historyNote": history_note }).to_string();
             if answer.chars().count() <= budget { break answer; }
-            if rows.len() > 1 { rows.pop(); } else if !history::trim(&mut rows[0]["history"]) {
+            if rows.len() > 1 {
+                if wanted.is_empty() {
+                    if let Some(text) = history::compact_group(&rows, budget) { break text; }
+                }
+                rows.pop();
+            } else if !history::trim(&mut rows[0]["history"]) {
                 break history::compact(&rows[0], budget);
             }
             truncated = true;

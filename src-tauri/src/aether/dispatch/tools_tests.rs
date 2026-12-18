@@ -2636,6 +2636,54 @@ fn mission_status_preserves_evidence_when_even_one_whole_row_exceeds_the_budget(
 }
 
 #[test]
+fn mission_status_fits_concurrent_missions_before_dropping_the_older_one() {
+    use crate::aether::direct::deliver::{Phase, Track};
+    use serde_json::{json, Value};
+    let r = rig();
+    for slug in ["sea", "sun"] {
+        assert!(dispatch(&r, slug).starts_with("Hecho."));
+    }
+    // The fake host shares a screen. Pin distinct delivery snapshots, not asynchronous notices.
+    let missions = r.aether.missions.lock().unwrap().clone();
+    for (mission, phase) in missions.iter().zip([Phase::Sent, Phase::Waiting]) {
+        let track = Arc::new(Track::new(mission));
+        track.set(phase);
+        r.aether.mission_deliveries.lock().unwrap().insert(mission.request.id.clone(), track);
+    }
+    let read = |args, budget| {
+        let text = result(r.aether.run_tool(&Call { tool: "mission_status".into(), args }, budget));
+        assert!(text.chars().count() <= budget);
+        serde_json::from_str::<Value>(&text).unwrap()
+    };
+    let full = read(json!({}), 24_000);
+    assert_eq!(full["truncated"], false);
+    let compact = read(json!({}), 2_000);
+    assert_eq!(compact["truncated"], true);
+    assert_eq!(compact["rows"].as_array().unwrap().len(), 2, "{compact}");
+    assert!(compact["note"].as_str().unwrap().contains("no prueban"));
+    assert_eq!(compact["rows"][0]["deliveryPhase"], "waiting");
+    assert_eq!(compact["rows"][1]["deliveryPhase"], "sent");
+    for (i, slug) in ["sun", "sea"].iter().enumerate() {
+        let row = &compact["rows"][i];
+        assert_eq!(row["slug"], *slug);
+        assert!(full["rows"][i]["history"]["entries"].is_array());
+        for key in ["mission", "terminalState", "deliveryPhase", "phase", "completion"] {
+            assert_eq!(row[key], full["rows"][i][key], "{slug}/{key}");
+        }
+    }
+    let mut shorter = compact.clone();
+    for row in shorter["rows"].as_array_mut().unwrap() {
+        row["completion"].as_object_mut().unwrap().remove("next");
+    }
+    assert_eq!(read(json!({}), shorter.to_string().chars().count()), shorter);
+    // If a pair of summaries cannot fit, fall back to the newest, like a direct query.
+    assert_eq!(read(json!({}), 480), read(json!({"mission":"sun"}), 480));
+    let selected = read(json!({"mission":"sea"}), 2_000);
+    assert_eq!(selected["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(selected["rows"][0], compact["rows"][1]);
+}
+
+#[test]
 fn mission_status_reads_the_current_dialog_not_an_old_tail_or_a_reused_host() {
     let r = rig();
     assert!(dispatch(&r, "aviso").starts_with("Hecho."));
