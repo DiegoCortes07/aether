@@ -108,7 +108,12 @@ fn measure(request: &'static str) {
         }
         while let Some((label, at)) = pending.front() {
             if !text.contains(label) { break; }
-            if label == "ConfirmProbe" { confirm.set(Some(now)); }
+            if label == "ConfirmProbe" {
+                // The card can paint before the originating turn returns. Only its live
+                // countdown means the panel will accept the answer instead of queuing it.
+                if !text.contains("caduca en ") { break; }
+                confirm.set(Some(now));
+            }
             if label == "DoneProbe" { done.set(true); }
             latencies.push(now - *at);
             pending.pop_front();

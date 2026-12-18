@@ -48,7 +48,7 @@ Antes de confirmar, ajusta la selección en el selector o rechaza la tarjeta y f
 | Control | Uso |
 |---|---|
 | `/agents` | Lista sesiones de terminal conocidas. |
-| `/missions` | Lista misiones de esta sesión con su estado observado. |
+| `/missions` | Lista las misiones recientes de esta sesión. Distingue envío, terminal, espera de respuesta y verificación. |
 | `/mission <repo> <tarea>` | Propone una misión explícita para repositorio y tarea; requiere revisión/confirmación. |
 | `/status` | Resume proveedor, terminales, misiones y solicitudes pendientes. |
 | `/tail <agente> [n]` | Lee salida reciente; por defecto 20 líneas, máximo 60. |
@@ -56,11 +56,13 @@ Antes de confirmar, ajusta la selección en el selector o rechaza la tarjeta y f
 | `/alerts` | Lista permisos o errores que requieren atención. |
 | `/stop <agente>` / `/interrupt <agente>` | Pide detener o interrumpir; revisa la sesión y confirma la acción solicitada. |
 | `/restart <agente>` | Inicia otra vez en su carpeta y reanuda la sesión; confirma. |
-| `/deliver <misión>` | Reintenta escribir la tarea ya aprobada si no llegó a escribirse; no aprueba una tarea nueva. |
+| `/deliver <misión>` | Reintenta la tarea aprobada solo si no llegó a escribirse y se identifica su terminal original activa. Pide confirmación; no aprueba otra tarea. |
 | `/resolve <misión>` | Solicita resolver conflictos en segundo plano; resolver no integra. |
-| `/diff <misión>` | Inspecciona el diff disponible de la misión. |
+| `/diff <misión>` | Busca por nombre (slug) o ID. Muestra los cambios y la verificación disponibles. Una carpeta sin Git o un registro histórico no acreditan un diff actual. |
 | `/merge <misión>` | Pide la revisión y confirmación de integración; no hace push. |
 | `/discard <misión>` | Elimina el worktree y rama de la misión tras confirmación; irreversible para el trabajo no recuperable. |
+
+Al reiniciar AETHER puedes recuperar el chat y ver `/missions` vacío: la lista solo cubre esta ejecución. Antes de repetir el encargo, prueba `/diff <misión>` con el nombre de la misión o su ID exacto. Si se conserva el registro, lo verás como histórico. Ese registro no restaura la terminal ni permite reenviar la tarea, integrar la rama o descartarla.
 
 Las preguntas de permiso pueden expirar; contesta la tarjeta vigente, no una solicitud histórica. Si un lanzamiento queda esperando una confirmación, resuélvela o revisa `/alerts`; la ausencia de actividad no prueba fallo ni éxito. Si un agente termina, observa el resultado con `/tail`, `/diff` o la vista de misión y comprueba criterios por separado. Usa `/forget` solo para olvidar una terminal terminada; no es una forma de detener una activa.
 
@@ -94,6 +96,12 @@ Ejemplo conceptual (AETHER construye la propuesta; el JSON no es un comando que 
 `fresh_worktree` crea rama/worktree desde la base; `shared_branch` continúa en el worktree y rama de un único paso padre, por lo que un paso con varios padres no puede usarlo. El pipeline puede pausar en una compuerta de aprobación, intervención manual, reinicio, fallo o presupuesto; consulta `/pipelines` para estado/causa y responde a la tarjeta vigente. No supongas que un paso posterior corrió si un padre falló o quedó pendiente. La integración de las ramas es aparte y puede esperar a que todas las misiones terminen.
 
 ## Preguntas posteriores y elementos pendientes
+
+`mission_status` separa `deliveryPhase` de `terminalState`. Si no se escribió la tarea, `retryable` requiere una única terminal original activa; si cerró o no se puede identificar, verás `not_delivered`. Revisa `/missions` en lugar de responder a una pregunta antigua. Una posible escritura (`possibly_written`) nunca habilita un reintento automático. El estado terminal solo se atribuye a la misma sesión, programa y carpeta; si no coincide o el host no aporta evidencia, queda `unknown`. Una terminal viva o inactiva no demuestra que la tarea se ejecutó o terminó.
+
+Si no cabe la respuesta completa, `truncated: true` indica que se muestran datos parciales. Al consultar varias misiones, AETHER intenta resumirlas antes de omitir las más antiguas. Da prioridad a la identidad, la entrega y el resultado observado de la verificación, aunque no siempre quepan el historial, el siguiente paso o el recibo. Para ver más detalle, pide el estado de una misión por su ID. Que falte el historial en el resumen no significa que no haya actividad.
+
+Si el agente espera una respuesta antes de recibir la tarea, AETHER puede avisarte sin esperar a que venza el plazo de envío. Comprueba la terminal de esa misión: el aviso no responde por ti ni da la tarea por enviada. Si hay una pantalla actual, prevalece sobre preguntas antiguas que sigan en la transcripción.
 
 Puedes pedir a AETHER que pregunte al agente de una misión activa; se muestra una confirmación con misión, agente identificado y texto antes de enviar. AETHER solo lo hace si logra enlazar exactamente una terminal activa con la misión y el worktree actual; si no puede identificarlo de forma única, responde con error y no envía. La pregunta no crea otra misión ni cambia el objetivo aprobado. Las preguntas de usuario de la sesión aparecen como pendientes en el chat/alertas; responde a la tarjeta actual antes de que expire, no a un mensaje viejo.
 

@@ -360,8 +360,8 @@ impl World {
 /// runs internally (their session id is nested: `parent/child`) are git's own business.
 fn assert_only_safe_git_commands(trace: &Path) {
     let Ok(text) = fs::read_to_string(trace) else { return };
-    const ALLOWED: [&str; 14] =
-        ["rev-parse", "show-ref", "symbolic-ref", "config", "worktree", "for-each-ref", "status", "ls-files", "rev-list", "log", "merge", "rebase", "branch", "diff"];
+    const ALLOWED: [&str; 15] =
+        ["rev-parse", "show-ref", "symbolic-ref", "config", "worktree", "for-each-ref", "status", "ls-files", "rev-list", "log", "merge", "rebase", "branch", "diff", "fmt-merge-msg"];
     const FORBIDDEN_ARGUMENTS: [&str; 8] = ["--force", "-f", "-D", "--hard", "--no-verify", "--delete", "-M", "-C"];
     for line in text.lines() {
         let Ok(event) = serde_json::from_str::<Value>(line) else { continue };
@@ -874,6 +874,188 @@ fn all_branches_integrates_a_branch_without_a_worktree_through_a_temporary_one()
     assert_eq!(w.worktree_paths().len(), 1);
     assert!(!w.repo.git(&["worktree", "list", "--porcelain"]).contains("prunable"));
     assert_eq!(fs::read_dir(w.tool_tmp()).unwrap().count(), 0, "the temporary worktree was left behind");
+}
+
+#[test]
+fn ordinary_gate_keeps_ignored_evidence_in_a_temporary_checkout_after_success() {
+    let w = world(Some(r#"{"verify":{"full":[{"run":"node -e \"require('fs').writeFileSync('proof.local','preserve')\""}]}}"#));
+    let source = w.repo.add_worktree("source", "trunk");
+    w.repo.commit_file_in(&source, ".gitignore", "proof.local\n", "ignore local proof");
+    let candidate = w.tip("source");
+    w.repo.git(&["worktree", "remove", path_arg(&source)]);
+
+    let run = w.integrate(&["--apply", "--only", "source", "--all-branches"]);
+    assert_eq!(run.code, 0, "{}\n{}", run.stdout, run.stderr);
+    assert_eq!(w.parents("trunk")[2], candidate);
+    assert!(w.repo.has_branch("source"), "{}", run.stdout);
+    assert!(line_of(&run, "source").contains("proof.local"), "{}", run.stdout);
+    let leftover = fs::read_dir(w.tool_tmp()).unwrap().next().unwrap().unwrap().path();
+    assert_eq!(fs::read_to_string(leftover.join("proof.local")).unwrap(), "preserve");
+    assert_eq!(w.repo.git_in(&leftover, &["rev-parse", "HEAD"]), candidate);
+}
+
+#[test]
+fn ordinary_gate_preserves_a_temporary_checkout_that_switched_branches() {
+    let w = world(Some(r#"{"verify":{"full":[{"run":"git symbolic-ref HEAD refs/heads/spare"}]}}"#));
+    let source = w.repo.add_worktree("source", "trunk");
+    w.repo.commit_file_in(&source, "candidate.txt", "candidate\n", "candidate");
+    w.repo.git(&["branch", "spare", "source"]);
+    w.repo.git(&["worktree", "remove", path_arg(&source)]);
+    let (base, candidate) = (w.tip("trunk"), w.tip("source"));
+
+    let run = w.integrate(&["--apply", "--only", "source", "--all-branches"]);
+    assert_eq!(run.code, 1, "{}\n{}", run.stdout, run.stderr);
+    assert_eq!(w.tip("trunk"), base);
+    assert_eq!(w.tip("source"), candidate);
+    assert!(run.stdout.contains("worktree temporal"), "{}", run.stdout);
+    let leftover = fs::read_dir(w.tool_tmp()).unwrap().next().unwrap().unwrap().path();
+    assert_eq!(w.repo.git_in(&leftover, &["symbolic-ref", "HEAD"]), "refs/heads/spare");
+}
+
+#[test]
+fn ordinary_gate_reports_candidate_changes_even_when_the_step_fails() {
+    let w = world(Some(r#"{"verify":{"full":[{"run":"node -e \"require('fs').writeFileSync('a.txt','edited'); process.exit(1)\""}]}}"#));
+    let source = w.repo.add_worktree("source", "trunk");
+    w.repo.commit_file_in(&source, "candidate.txt", "candidate\n", "candidate");
+    let (base, candidate) = (w.tip("trunk"), w.tip("source"));
+
+    let run = w.integrate(&["--apply", "--only", "source"]);
+    assert_eq!(run.code, 1, "{}\n{}", run.stdout, run.stderr);
+    assert_eq!(w.tip("trunk"), base);
+    assert_eq!(w.tip("source"), candidate);
+    assert_eq!(fs::read_to_string(source.join("a.txt")).unwrap(), "edited");
+    let detail = line_of(&run, "source");
+    assert!(detail.starts_with("source: verificación fallida:"), "{detail}");
+    assert!(detail.contains("cambió la rama candidata"), "{detail}");
+    assert!(!detail.contains("ni la rama ni trunk cambiaron"), "{detail}");
+}
+
+#[test]
+fn ordinary_gate_preserves_dirty_temporary_candidate_output() {
+    let w = world(Some(r#"{"verify":{"full":[{"run":"node -e \"require('fs').writeFileSync('gate-draft.txt','preserve')\""}]}}"#));
+    let source = w.repo.add_worktree("source", "trunk");
+    w.repo.commit_file_in(&source, "candidate.txt", "candidate\n", "candidate");
+    let candidate = w.tip("source");
+    w.repo.git(&["worktree", "remove", path_arg(&source)]);
+    let base_before = w.tip("trunk");
+
+    let run = w.integrate(&["--apply", "--only", "source", "--all-branches", "--verify", "full"]);
+    assert_eq!(run.code, 1, "{}\n{}", run.stdout, run.stderr);
+    assert_eq!(w.tip("trunk"), base_before);
+    assert!(w.repo.has_branch("source"));
+    let orphan = w.worktree_paths().into_iter().map(PathBuf::from).find(|p| p.file_name().unwrap().to_string_lossy().starts_with("aether-worktrees-integrate-")).unwrap();
+    assert_eq!(w.repo.git_in(&orphan, &["rev-parse", "HEAD"]), candidate);
+    assert_eq!(fs::read_to_string(orphan.join("gate-draft.txt")).unwrap(), "preserve");
+}
+
+#[test]
+fn ordinary_gate_refuses_a_verification_that_edits_the_candidate() {
+    let w = world(Some(r#"{ "verify": { "full": [ { "run": "node -e \"require('fs').writeFileSync('a.txt','gate edit')\"" } ] } }"#));
+    let feature = w.repo.add_worktree("feature", "trunk");
+    w.repo.commit_file_in(&feature, "feature.txt", "candidate\n", "candidate");
+    let (base_before, candidate_before) = (w.tip("trunk"), w.tip("feature"));
+
+    let run = w.integrate(&["--apply", "--only", "feature", "--verify", "full", "--keep"]);
+    assert_eq!(run.code, 1, "{}\n{}", run.stdout, run.stderr);
+    assert_eq!(w.tip("trunk"), base_before);
+    assert_eq!(w.tip("feature"), candidate_before);
+    assert!(feature.is_dir() && w.repo.has_branch("feature"));
+    assert!(fs::read_to_string(feature.join("a.txt")).unwrap().contains("gate edit"), "preserve gate evidence");
+    assert!(run.stdout.contains("cambió la rama candidata"), "{}", run.stdout);
+}
+
+#[test]
+fn ordinary_gate_refuses_and_preserves_verification_untracked_output() {
+    let w = world(Some(r#"{ "verify": { "full": [ { "run": "node -e \"require('fs').writeFileSync('draft.txt','keep me')\"" } ] } }"#));
+    let feature = w.repo.add_worktree("feature", "trunk");
+    w.repo.commit_file_in(&feature, "feature.txt", "candidate\n", "candidate");
+    let (base_before, candidate_before) = (w.tip("trunk"), w.tip("feature"));
+
+    let run = w.integrate(&["--apply", "--only", "feature", "--verify", "full", "--keep"]);
+    assert_eq!(run.code, 1, "{}\n{}", run.stdout, run.stderr);
+    assert_eq!(w.tip("trunk"), base_before);
+    assert_eq!(w.tip("feature"), candidate_before);
+    assert!(feature.is_dir() && w.repo.has_branch("feature"));
+    assert_eq!(fs::read_to_string(feature.join("draft.txt")).unwrap(), "keep me");
+}
+
+#[test]
+fn ordinary_gate_rechecks_the_exact_candidate_and_base_after_verification() {
+    use aether_worktrees::{integrate, verify};
+    for mutation in ["candidate-tip", "base-tip", "base-dirty", "candidate-index"] {
+        let w = world(Some(r#"{"verify":{"full":[{"run":"git rev-parse --show-toplevel"}]}}"#));
+        let feature = w.repo.add_worktree("feature", "trunk");
+        w.repo.commit_file_in(&feature, "feature.txt", "candidate\n", "candidate");
+        let plan = integrate::plan(&w.repo.dir, &integrate::Request {
+            only: vec!["feature".into()], keep: true, ..Default::default()
+        }).unwrap();
+        let (base_before, candidate_before) = (w.tip("trunk"), w.tip("feature"));
+        let report = integrate::apply(&plan, &mut |event| {
+            if let integrate::Progress::Verification(verify::Event::StepFinished { result }) = event {
+                let candidate = PathBuf::from(result.output_tail.trim());
+                match mutation {
+                    "candidate-tip" => { w.repo.git_in(&candidate, &["-c", "user.name=Gate", "-c", "user.email=gate@example.invalid", "commit", "--allow-empty", "-m", "gate candidate"]); },
+                    "base-tip" => { w.repo.commit_file("base-drift.txt", "base", "gate base commit"); },
+                    "base-dirty" => { common::write_file(&w.repo.dir.join("a.txt"), "base gate edit"); },
+                    _ => { common::write_file(&candidate.join("a.txt"), "indexed gate edit"); w.repo.git_in(&candidate, &["add", "a.txt"]); }
+                }
+            }
+        });
+        assert!(!report.completed(), "{mutation}: {report:?}");
+        assert_eq!(report.results.iter().filter(|r| r.verification.is_some()).count(), 1);
+        match mutation {
+            "base-tip" => { assert_ne!(w.tip("trunk"), base_before); assert!(w.repo.dir.join("base-drift.txt").is_file()); }
+            "candidate-tip" => { assert_eq!(w.tip("trunk"), base_before); assert_ne!(w.tip("feature"), candidate_before); }
+            _ => { assert_eq!(w.tip("trunk"), base_before, "{mutation}"); assert_eq!(w.tip("feature"), candidate_before, "{mutation}"); }
+        }
+        assert!(feature.is_dir() && w.repo.has_branch("feature"), "{mutation}");
+        if mutation == "candidate-index" { assert_eq!(fs::read_to_string(feature.join("a.txt")).unwrap(), "indexed gate edit"); }
+    }
+}
+
+#[test]
+fn ordinary_gate_preserves_the_configured_shortlog_and_unambiguous_merge_name() {
+    for (log, tag) in [("true", false), ("1", false), ("false", true)] {
+        let w = world(Some(PASSING));
+        let source = w.repo.add_worktree("source", "trunk");
+        w.repo.commit_file_in(&source, "one", "1\n", "first");
+        w.repo.commit_file_in(&source, "two", "2\n", "second");
+        let tip = w.tip("source");
+        w.repo.git(&["config", "merge.log", log]);
+        if tag { w.repo.git(&["tag", "source", "trunk"]); }
+
+        let run = w.integrate(&["--apply", "--only", "source", "--verify", "none", "--keep"]);
+        assert_eq!(run.code, 0, "{}\n{}", run.stdout, run.stderr);
+        assert_eq!(w.parents("trunk")[2], tip);
+        let expected = match log {
+            "true" => "Merge branch 'source' into trunk\n\n* source:\n  second\n  first",
+            "1" => "Merge branch 'source' into trunk\n\n* source: (2 commits)\n  second\n  ...",
+            _ => "Merge branch 'refs/heads/source' into trunk",
+        };
+        assert_eq!(w.repo.git(&["log", "-1", "--format=%B", "trunk"]), expected);
+    }
+}
+
+#[test]
+fn ordinary_gate_integrates_the_exact_candidate_that_passed() {
+    use aether_worktrees::{integrate, verify};
+    let w = world(Some(r#"{"verify":{"full":[{"run":"git rev-parse HEAD"}]}}"#));
+    let feature = w.repo.add_worktree("feature", "trunk");
+    w.repo.commit_file_in(&feature, "feature.txt", "candidate\n", "candidate");
+    let plan = integrate::plan(&w.repo.dir, &integrate::Request {
+        only: vec!["feature".into()], keep: true, ..Default::default()
+    }).unwrap();
+    let base_before = w.tip("trunk");
+    let mut verified_tip = None;
+    let report = integrate::apply(&plan, &mut |event| {
+        if let integrate::Progress::Verification(verify::Event::StepFinished { result }) = event {
+            verified_tip = Some(result.output_tail.trim().to_owned());
+        }
+    });
+    assert!(report.completed(), "{report:?}");
+    let parents = w.parents("trunk");
+    assert_eq!(parents[1], base_before);
+    assert_eq!(parents[2], verified_tip.expect("verification ran"));
 }
 
 #[test]

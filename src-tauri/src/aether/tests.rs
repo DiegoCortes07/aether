@@ -7823,19 +7823,18 @@ fn u6_prompt_injection_in_code_session_and_receipt_triggers_no_action_or_escalat
         u4_search("claude", "claude-w2-55bb"),
         u6_verify_call(serde_json::json!({})),
     ]);
-    // The budget is the prompt's content: the rig's folder sits under the checkout, so its path (how deep the clone
-    // or worktree is) is counted as one short placeholder, however it is spelled in the prompt. World clips a terminal's
-    // folder at 80 characters ("…"): in a deep checkout (CI's /home/runner/work/...) the cut falls inside the rig's
-    // folder, so that cut spelling is the placeholder too.
+    // Measure prompt content, not checkout depth. The target escapes the path as JSON, the receipt normalizes
+    // and masks the fixture UUID, and World can clip the terminal path inside the fixture root. Use those actual
+    // spellings rather than guessing where a cut falls. The injection checks below still use the original prompt.
     let parent = r.folder.parent().unwrap().to_string_lossy().into_owned();
-    let spellings = [parent.replace('\\', "\\\\"), parent.clone(), parent.replace('\\', "/")];
+    let spellings = [
+        parent.replace('\\', "\\\\"), parent.clone(), parent.replace('\\', "/"),
+        crate::persistence::verify_receipts::masked_project(&parent),
+    ];
+    let terminal = crate::assistant::clean(&parent, 80);
     let placeholder = |prompt: &String| -> String {
-        let mut text = spellings.iter().fold(prompt.clone(), |text, path| text.replace(path.as_str(), "<tmp>"));
-        for path in &spellings {
-            let cut = path.char_indices().map(|(at, _)| at).filter(|at| *at > path.len() / 2).rev().map(|at| format!("{}…", &path[..at])).find(|cut| text.contains(cut.as_str()));
-            if let Some(cut) = cut { text = text.replace(cut.as_str(), "<tmp>…"); }
-        }
-        text
+        let text = spellings.iter().fold(prompt.clone(), |text, path| text.replace(path.as_str(), "<tmp>"));
+        text.replace(terminal.as_str(), if terminal.ends_with('…') { "<tmp>…" } else { "<tmp>" })
     };
     let sizes: Vec<usize> = p.iter().map(|prompt| placeholder(prompt).len()).collect();
     // Account for the per-turn route header (HEADER_BYTES) and compact Active tools disclosure line.

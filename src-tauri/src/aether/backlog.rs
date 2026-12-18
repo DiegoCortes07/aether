@@ -84,6 +84,14 @@ pub(super) fn split_chained_request(request: &str) -> Vec<String> {
             let (end, word, _) = words[marker + width - 1];
             let prefix = request[from..words[i].0].trim_end();
             let after = token(marker + width);
+            // In “añade después el hash”, the adverb separates a verb from its
+            // object. A dangling “el hash” would nudge a second model run after
+            // a successful read. Keep explicit “y después” and comma boundaries.
+            let field = !conjunction && i > 0
+                && matches!(head.as_str(), "después" | "luego" | "finalmente")
+                && matches!(after.as_str(), "el" | "la" | "los" | "las" | "un" | "una" | "su" | "sus")
+                && matches!(words[i - 1].1.to_lowercase().as_str(),
+                    "añade" | "agrega" | "incluye" | "adjunta" | "muestra" | "indica" | "pon" | "devuelve");
             // An adverb in a feature description is not a new instruction. In particular, «al darle»,
             // «se muestren» and «que estén» introduce dependent clauses, and «poder seleccionar X y luego
             // seleccionar Y» coordinates two infinitives. Leave punctuated infinitive requests alone.
@@ -92,7 +100,7 @@ pub(super) fn split_chained_request(request: &str) -> Vec<String> {
                     || (spanish_conjunction && !prefix.ends_with([',', ';', ':', '.', '!', '?'])
                         && ["ar", "er", "ir"].iter().any(|ending| after.ends_with(ending))));
             let before = clause(prefix);
-            if descriptive {
+            if field || descriptive {
                 i = marker + width;
                 continue;
             }

@@ -5132,7 +5132,6 @@ impl Aether {
             let mut last_poll = started;
             let mut readiness = Duration::ZERO;
             let mut question = false;
-            let mut held_back = false;
             // Once a program said it was ready, later output that scrolls the line away does not unsay it.
             let mut announced = false;
             // The current attempt's audit row. A Gentle Shell launched with a profile may look ready before its
@@ -5157,7 +5156,7 @@ impl Aether {
                 let Ok(list) = term.list() else { continue };
                 let Some(current) = list.iter().find(|s| s.id == hosted) else { continue };
                 if report_exit(current, audit_id.as_deref()) { return; }
-                if mission.as_ref().is_some_and(|m| !m.matches(current)) { break; }
+                if mission.as_ref().is_some_and(|m| !m.active(&list)) { break; }
                 seen_opencode = current.program == crate::terminal::protocol::PROGRAM_OPENCODE;
                 if let Some(original) = &rejected_native {
                     // Only the native -> feed link of this exact launch can recover. No
@@ -5174,7 +5173,6 @@ impl Aether {
                 let drawn = term.screen(&hosted).ok();
                 question = drawn.as_ref().map_or_else(|| asks(&tail), |rows| asks(crate::assistant::actions::echo::drawn_end(rows))) || target.as_ref().and_then(|t| t.owner.as_ref())
                     .is_some_and(|o| crate::assistant::waiting_sessions(&assistant.events()).contains(&o.session_id));
-                held_back |= question;
                 if question { continue; }
                 let Some(t) = target else { continue };
                 let Some(owner) = t.owner.clone() else { continue };
@@ -5186,6 +5184,7 @@ impl Aether {
                 if !current.idle_ms.is_some_and(|ms| ms >= 1_500) { continue; }
                 // A process can be quiet for seconds before it draws anything: silence alone is not a screen.
                 if !tail.iter().any(|line| !line.trim().is_empty()) { continue; }
+                if first_task::codex_starting(&current.program, &tail, drawn.as_deref()) { continue; }
                 // A program that names its own ready state is taken at its word, for a while: a version that
                 // words it differently must not strand the task. What follows the typing settles the rest.
                 let declared = first_task::declares_ready(&current.program, &tail);
@@ -5266,16 +5265,24 @@ impl Aether {
             if seen_opencode && !cancelled() && check_exit(audit_id.as_deref()) { return; }
             // Never typed: a row left pending says so.
             if let (Some(row), Some(memory)) = (&audit_id, assistant.memory()) { let _ = memory.audit_update_status(row, "failed"); }
+            // An earlier question can outlive its terminal. No bytes were typed,
+            // but that alone does not mean /deliver has a live destination.
+            if let Some(m) = &mission {
+                if !cancelled() && !term.list().is_ok_and(|list| m.active(&list)) {
+                    retry(format!("No le pasé la tarea de la misión «{}»: no pude confirmar que su terminal original siguiera activa. Revisa /missions.", m.slug));
+                    return;
+                }
+            }
             let hint = mission.as_ref().map(|m| format!(" Usa /deliver {} para pasarle la tarea aprobada.", m.slug));
             retry(if unconfirmed {
                 format!("{}{}", crate::terminal::gentle_extension::binding_unconfirmed().message, hint.as_deref().unwrap_or(""))
             } else if let Some(m) = &mission {
-                if held_back {
+                if question {
                     format!("El agente de la misión «{}» parece estar preguntándote algo (por ejemplo si confías en la carpeta). Respóndele en su terminal y usa /deliver {} para pasarle la tarea aprobada.", m.slug, m.slug)
                 } else {
                     format!("El agente de la misión «{}» no estuvo listo a tiempo, así que no le pasé la tarea.{}", m.slug, hint.unwrap_or_default())
                 }
-            } else if held_back {
+            } else if question {
                 "El agente nuevo parece estar preguntándote algo (por ejemplo si confías en la carpeta). Respóndele en su terminal; si ya no estoy esperando, envíale la tarea desde allí.".to_owned()
             } else {
                 "El agente nuevo no estuvo listo a tiempo, así que no le pasé la tarea. Dímelo y se la mando.".to_owned()

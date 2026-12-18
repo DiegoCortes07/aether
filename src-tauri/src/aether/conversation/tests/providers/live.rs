@@ -41,9 +41,31 @@ fn synthetic_chat_allowlist_excludes_every_other_part_of_the_request() {
     }
 }
 
+// An allowlisted line can still be stale. Only the original projection may be sent:
+// the independently captured SQLite transcript is a check, never a prompt source.
+fn exact_synthetic(prompt: &str, expected: &str) -> Option<String> {
+    synthetic(prompt).filter(|sent| sent.split_once('\n').is_some_and(|(_, body)| body == expected))
+}
+
+#[test]
+fn synthetic_reopen_requires_the_ordered_snapshot_and_current_question() {
+    let prior = format!("user: {FIRST}\naether: NOTED\nuser: {CHANGE}\naether: NOTED\n");
+    let prompt = format!("<history>\n{prior}</history>\n<world>private</world>\nUser: {ASK}\n");
+    let expected = format!("User: {FIRST}\nAssistant: NOTED\nUser: {CHANGE}\nAssistant: NOTED\nUser: {ASK}");
+    let sent = exact_synthetic(&prompt, &expected).expect("exact fixture");
+    assert_eq!(sent.split_once('\n').unwrap().1, expected);
+    // All lines are individually allowed, even in the wrong order or turn.
+    let reversed = format!("user: {CHANGE}\naether: NOTED\nuser: {FIRST}\naether: NOTED\n");
+    for stale in [prompt.replace(&prior, &reversed), prompt.replace(ASK, LAST)] {
+        assert!(synthetic(&stale).is_some());
+        assert!(exact_synthetic(&stale, &expected).is_none());
+    }
+}
+
 struct Restricted {
     adapter: Arc<dyn Provider>,
     requests: AtomicUsize,
+    snapshot: std::sync::OnceLock<String>,
 }
 
 impl Provider for Restricted {
@@ -52,8 +74,10 @@ impl Provider for Restricted {
     fn readiness(&self) -> Result<(), String> { Ok(()) }
 
     fn run(&self, prompt: &str, stop: &AtomicBool, limits: &Limits) -> Result<ProviderReply, AssistantError> {
-        let allowed = synthetic(prompt).expect("non-fixture prompt rejected locally");
+        let expected = self.snapshot.get().expect("missing pre-turn snapshot");
+        let allowed = exact_synthetic(prompt, expected).expect("projection does not match the local fixture");
         assert_eq!(self.requests.fetch_add(1, Ordering::SeqCst), 0, "no extra live attempts");
+        eprintln!("synthetic snapshot=exact");
         let mut r = match self.adapter.run(&allowed, stop, limits) {
             Ok(r) => r,
             Err(e) => {
@@ -95,7 +119,9 @@ fn live_reopen_one_synthetic_turn() {
         "opencode" => crate::assistant_opencode::OpenCodeProvider::for_engine().with_model("opencode-go/glm-5.3-flash").unwrap(),
         _ => panic!("only the four approved CLI routes are eligible"),
     };
-    let provider = Arc::new(Restricted { adapter, requests: AtomicUsize::new(0) });
+    let provider = Arc::new(Restricted {
+        adapter, requests: AtomicUsize::new(0), snapshot: std::sync::OnceLock::new(),
+    });
     let memory = Arc::new(Memory::open(&root.join("synthetic.sqlite")).unwrap());
     let assistant = Arc::new(Assistant::new(Arc::new(EventStore::new(24)), provider.clone(), None, Limits::default()));
     assistant.set_memory(memory.clone());
@@ -120,7 +146,19 @@ fn live_reopen_one_synthetic_turn() {
         _ => panic!("unknown synthetic scenario"),
     };
     let chat = a.current_conversation().unwrap().id;
-    let before = memory.conversation_turns(&chat, 100).len();
+    let rows = memory.conversation_page(&chat, i64::MAX, 100).expect("read pre-turn fixture");
+    let before = rows.len();
+    let mut snapshot = String::new();
+    for row in rows {
+        let role = match row.role.as_str() {
+            "user" => "User",
+            "aether" => "Assistant",
+            _ => panic!("unexpected fixture role"),
+        };
+        snapshot.push_str(&format!("{role}: {}\n", row.text));
+    }
+    snapshot.push_str(&format!("User: {message}"));
+    assert!(provider.snapshot.set(snapshot).is_ok());
     let reply = a.say(message).expect("synthetic chat failed");
     assert_eq!(provider.requests.load(Ordering::SeqCst), 1);
     assert!(reply.reply == expected, "live result did not match the expected label");

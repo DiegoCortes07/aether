@@ -117,6 +117,8 @@ En el panel de terminales, selecciona la sesión para adjuntarla y usa el prefij
 
 La entrega inicial de instrucciones a una terminal, cuando una función la usa, tiene protecciones adicionales de propietario, pregunta visible, eco de entrada y confirmación de perfil; los fallos no pulsan Enter a ciegas. Aun si el mensaje se envió, la confirmación significa entrega observada, no trabajo terminado. Véase [finalización real de una tarea](fin-real-de-tarea.md).
 
+Codex puede mostrar una caja de texto antes de preguntar si confías en la carpeta. Cuando detecta ese arranque en curso, AETHER espera a que termine de cargar antes de escribir la tarea. Si aparece la pregunta, la decisión sigue siendo tuya.
+
 ## Referencias de código
 
 - Protocolo y tipos de sesión: `src-tauri/src/terminal/protocol.rs`.

@@ -307,8 +307,13 @@ fn get_itself_refuses_paths_outside_the_allow_list() {
 fn live_engram_matches_the_shapes_the_adapter_assumes() {
     let engram = Engram::new();
     assert_eq!(engram.capabilities(), Capability::Available, "start `engram serve` first");
-    let page = engram.search("agent-radar", "aether", 3).unwrap();
-    assert!(!page.items.is_empty(), "this repository has memories about aether");
+    // A real search can include entire record bodies. Keep probing three rows,
+    // but do not require three arbitrary observations to fit the transport cap.
+    let (page, limit) = match engram.search("agent-radar", "aether", 3) {
+        Err(Failure::TooLarge) => (engram.search("agent-radar", "aether", 1).unwrap(), 1),
+        result => (result.unwrap(), 3),
+    };
+    assert!((1..=limit).contains(&page.items.len()), "expected 1..={limit} scoped memories about aether");
     assert_eq!((page.omitted, page.malformed), (0, 0));
     assert!(page.items.iter().all(|o| o.project == "agent-radar" && o.id > 0 && !o.title.is_empty()));
     let id = page.items[0].id.to_string();

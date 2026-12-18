@@ -18,6 +18,19 @@ Un turno visible ahora no prueba que esté guardado. El almacenamiento de [imág
 - **Entrada del modelo:** la proyección común ordena las filas de usuario y AETHER y toma como máximo 48 recientes antes de aplicar el presupuesto. Puede incluir memoria, extractos y evidencia anterior. El límite es de filas, no de intercambios completos. [Cómo se compacta](chat-compaction.md).
 - **Texto original solicitado:** se selecciona antes de recortar la ventana. «Lo anterior» apunta a la respuesta previa y su pregunta contigua; «tus dos respuestas anteriores» pide dos respuestas; «todo lo que hablamos» solicita el tramo más amplio disponible hasta el turno actual.
 
+Para recuperar **solo tus palabras**, pide «mi mensaje anterior» o «mis últimos 2 mensajes».
+El intervalo no incluye las respuestas intercaladas de AETHER ni el turno en que lo pides.
+Si encargas esos mensajes a otro agente, revisa el historial adjunto en la confirmación:
+se conserva el orden de tus correcciones y no se trasladan aprobaciones anteriores.
+
+Si no quieres adjuntar el historial, dilo en la petición: «Crea una misión para
+revisar README.md sin pasarle todo el historial». Una exclusión no solicita ese
+intervalo. Para compartir menos, separa las instrucciones: «No adjuntes todo el
+historial. Usa mis dos últimos mensajes». No se construye un intervalo por
+descarte («todo el historial excepto mi mensaje anterior»): pide de forma
+explícita la parte que sí quieres compartir. Esto controla el adjunto automático;
+no borra los mensajes recientes del chat. Revisa también el resumen de la misión.
+
 Para comprobar una cita, pide el original. La herramienta interna `conversation_recall` empieza en `offset: 0` y avanza por caracteres Unicode según `nextOffset` hasta `null`. `chat_history` sirve para una inspección más amplia. Si los originales no están completos, AETHER no debe afirmar que los recuperó todos ni delegar el conjunto como si estuviera íntegro. Acota la petición si es demasiado extensa. Una corrección posterior prevalece sobre el plan anterior.
 
 ## Qué viaja al cambiar de motor

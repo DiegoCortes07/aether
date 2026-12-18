@@ -102,9 +102,20 @@ fn answer(client: &dyn MemoryClient, q: &Query, search: bool, budget: usize) -> 
     v["project"] = json!(redact(&q.project));
     let (mut partial, mut cut) = (false, false);
     if search || q.id.is_some() {
+        let mut limit = q.limit;
         let result = match q.id {
             Some(id) => client.observation(&q.project, &id.to_string()),
-            None => client.search(&q.project, &q.query, q.limit),
+            // Engram can return full record bodies in a search. Keep the transport cap
+            // and the exact scope, but give the highest-ranking matches a chance to fit.
+            None => loop {
+                match client.search(&q.project, &q.query, limit) {
+                    Err(engram::Failure::TooLarge) if limit > 1 => {
+                        limit = if limit > 3 { 3 } else { 1 };
+                        cut = true;
+                    }
+                    result => break result,
+                }
+            },
         };
         let page = match result {
             Ok(page) => page,
@@ -113,7 +124,7 @@ fn answer(client: &dyn MemoryClient, q: &Query, search: bool, budget: usize) -> 
         // Defence in depth: the adapter already binds rows to the project; a row that still is not, is dropped and counted.
         let mut omitted = page.omitted;
         let mut rows = Vec::new();
-        for o in page.items.iter().take(q.limit) {
+        for o in page.items.iter().take(limit) {
             if o.project != q.project { omitted += 1; continue; }
             if q.id.is_some_and(|id| o.id != id) { omitted += 1; continue; }
             // Custom clients are untrusted too: an oversized full record is refused, never silently clipped.

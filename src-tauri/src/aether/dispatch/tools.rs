@@ -16,6 +16,8 @@ use crate::aether::{agents, record_turn, workspace, Aether, AetherEvent, Console
 use crate::assistant::actions::{launch, RawProposal};
 use crate::assistant::clean;
 use crate::terminal::protocol::LaunchOptions;
+use crate::aether::direct::deliver::{Phase as DeliveryPhase, Track as DeliveryTrack};
+use crate::terminal::protocol::SessionInfo;
 
 mod history;
 pub(crate) mod comparison;
@@ -474,15 +476,16 @@ pub(in crate::aether) fn request_needs_handoff(text: &str, task: &str) -> bool {
             | "only" | "except" | "without" | "never" | "not" | "preserve" | "acceptance" | "criteria" | "must" | "unless"))
 }
 
-/// A terminal prompt is evidence only on the mission's exact live host, not another terminal in the same folder.
-fn host_waiting(term: &dyn crate::assistant::actions::Terminals, terminals: &[crate::terminal::protocol::SessionInfo],
-    hosted: &str, program: &str, waiting: &[String],
-) -> bool {
-    let mut hosts = terminals.iter().filter(|s| s.id == hosted);
-    let Some(host) = hosts.next().filter(|s| s.alive) else { return false };
-    if hosts.next().is_some() { return false; }
+/// Use the same current screen as first-task delivery. A transcript can retain an
+/// answered question or omit a dialog that is still on screen.
+fn host_waiting(term: &dyn crate::assistant::actions::Terminals, host: &SessionInfo, waiting: &[String]) -> bool {
+    if !host.alive { return false; }
     crate::assistant::actions::targets(std::slice::from_ref(host)).into_iter().any(|t| t.owner.is_some_and(|o| waiting.contains(&o.session_id)))
-        || term.tail(hosted, 30).is_ok_and(|rows| crate::aether::first_task::asks_now(program, &rows))
+        || match term.screen(&host.id) {
+            Ok(rows) => crate::aether::first_task::asks_now(&host.program, crate::assistant::actions::echo::drawn_end(&rows)),
+            Err(_) => term.tail(&host.id, crate::aether::first_task::SCREEN_LINES)
+                .is_ok_and(|rows| crate::aether::first_task::asks_now(&host.program, &rows)),
+        }
 }
 
 /// A receipt describes a verification run, not acceptance of the user's requirements.
@@ -1030,13 +1033,26 @@ impl Aether {
                     }
                     publish_card(&card, &mut last_card);
                 }
-                // Before the task was typed, silence means nothing (the agent may be waiting at its trust prompt).
-                if !delivery.as_ref().is_some_and(|d| d.sent()) { if let Some(s) = seen.as_mut() { s.idle_ms = None; } }
-                let Some(v) = watch.observe(seen.as_ref(), now_ms()) else { continue };
-                if v != watch::Settled::Idle { break v; }
+                // A quiet startup can be a permission prompt. It must never count
+                // as work or completion, but don't wait for the delivery timeout to say so.
+                let sent = delivery.as_ref().is_some_and(|d| d.sent());
+                let check_start = !sent && !card.waiting
+                    && seen.as_ref().and_then(|s| s.idle_ms).is_some_and(|ms| ms >= 1_500)
+                    && delivery.as_ref().is_some_and(|d| d.phase() == DeliveryPhase::Waiting);
+                if !sent { if let Some(s) = seen.as_mut() { s.idle_ms = None; } }
+                match watch.observe(seen.as_ref(), now_ms()) {
+                    Some(watch::Settled::Idle) => {}
+                    Some(v) => break v,
+                    None if check_start => {}
+                    None => continue,
+                }
                 // Quiet at a question (a permission prompt) is not finished: say so once and keep watching.
-                let waiting = host_waiting(term.as_ref(), &list, &hosted, &m.program, &crate::assistant::waiting_sessions(&assistant.events()));
-                if !waiting { break v; }
+                let waiting = delivery.as_ref().and_then(|track| track.terminal(&list))
+                    .is_some_and(|session| host_waiting(term.as_ref(), session, &crate::assistant::waiting_sessions(&assistant.events())));
+                if !waiting {
+                    if check_start { continue; }
+                    break watch::Settled::Idle;
+                }
                 card.waiting = true;
                 publish_card(&card, &mut last_card);
                 watch.rearm();
@@ -1139,10 +1155,11 @@ impl Aether {
                     if let Some(label) = crate::aether::comparison::label(&comparisons, &brief.id) {
                         answer["rows"][0]["comparison"] = label;
                     }
-                    let answer = answer.to_string();
-                    if answer.chars().count() <= budget || !history::trim(&mut history) {
+                    let text = answer.to_string();
+                    if text.chars().count() <= budget || !history::trim(&mut history) {
+                        let text = if text.chars().count() <= budget { text } else { history::compact(&answer["rows"][0], budget) };
                         self.emit(AetherEvent::Tool { tool: TOOL.into(), ok: true, summary: "historia conservada".into() });
-                        return ToolOutcome::Result(answer);
+                        return ToolOutcome::Result(text);
                     }
                 }
             }
@@ -1154,11 +1171,29 @@ impl Aether {
         let events = self.assistant.events();
         let host = self.assistant.terminals();
         let terminals = host.as_ref().and_then(|host| host.list().ok()).unwrap_or_default();
+        // Clone delivery tracks before reading their short-lived phase locks; never hold the map lock
+        // while consulting a terminal host or serializing a row.
+        let deliveries = self.mission_deliveries.lock().unwrap().clone();
         let now = now_ms();
         let waiting = crate::assistant::waiting_sessions(&events);
         let mut rows: Vec<serde_json::Value> = missions.iter().map(|m| {
             let brief = brief_of(&m.request, m.started_ms);
-            let linked = history::linked_session(&terminals, m);
+            let delivery = deliveries.get(&m.request.id);
+            let terminal = match delivery {
+                Some(track) => track.terminal(&terminals),
+                None => DeliveryTrack::new(m).terminal(&terminals),
+            };
+            let delivery_phase = delivery.map(|track| match track.phase() {
+                DeliveryPhase::Waiting => "waiting",
+                DeliveryPhase::Retryable if terminal.is_some_and(|s| s.alive) => "retryable",
+                DeliveryPhase::Retryable => "not_delivered",
+                DeliveryPhase::PossiblyWritten => "possibly_written", DeliveryPhase::Sent => "sent",
+            }).unwrap_or(if m.request.task.is_empty() { "no_task" } else { "unknown" });
+            let linked = terminal.and_then(|_| history::linked_session(&terminals, m));
+            let terminal_state = terminal
+                .map(|s| if s.alive { "alive".to_owned() } else {
+                    s.exit_code.map_or_else(|| "exited_unknown".to_owned(), |code| format!("exited_{code}"))
+                }).unwrap_or_else(|| "unknown".to_owned());
             let session = agents::mission_session(&events, &brief, &m.request.task, linked, now);
             // A discarded mission has no worktree left to read.
             let folder = m.request.plan.is_folder();
@@ -1177,9 +1212,8 @@ impl Aether {
             let waiting_for_user = session.as_ref().and_then(|s| s.events.last()).is_some_and(|e| {
                 e.kind == crate::model::Kind::PermissionRequest && waiting.contains(&e.session_id)
             });
-            let waiting_for_user = !m.discarded && (waiting_for_user || host.as_ref().is_some_and(|host| {
-                host_waiting(host.as_ref(), &terminals, &m.hosted, &m.request.program, &waiting)
-            }));
+            let waiting_for_user = !m.discarded && (waiting_for_user || host.as_ref().zip(terminal)
+                .is_some_and(|(host, terminal)| host_waiting(host.as_ref(), terminal, &waiting)));
             let completion = completion_evidence(&m.request.plan, git.as_ref().ok(), waiting_for_user);
             let (resolves, resolution) = self.integrators.links(&m.request.id);
             let usage = mission_usage(self.assistant.memory().as_deref(), &m.request.id);
@@ -1196,6 +1230,7 @@ impl Aether {
                 "branch": branch, "worktree": worktree, "base": base,
                 "objective": Some(brief.objective).filter(|o| !o.is_empty()), "why": brief.why,
                 "session": session.as_ref().map(|s| &s.id), "now": session.as_ref().map_or(NO_SESSION, |s| s.now.as_str()),
+                "deliveryPhase": delivery_phase, "terminalState": terminal_state,
                 "phase": phase(m, session.as_ref().map(|s| s.state), &git), "history": history, "completion": completion,
                 "state": state, "diff": diff, "usage": usage, "startedMs": m.started_ms,
                 "merged": m.merged.as_deref().map(short), "into": m.request.plan.source_branch, "discarded": m.discarded,
@@ -1205,14 +1240,21 @@ impl Aether {
             }
             row
         }).collect();
-        // Whole rows are dropped (oldest first) to fit the budget: a cut JSON object would not be an answer.
+        // For a list, try summaries of the newest prefix before dropping its oldest mission.
         let note = "usage resume lo que la misión gastó según el registro de uso (costo: «sin tarifa» o «al menos» cuando falta precio, nunca 0 inventado; «sin datos de uso» sin filas); diff leído ahora dentro de cada worktree; objective y why son lo que AETHER registró al lanzarla (null: sin datos; el handoff no se vuelve a leer); now y phase salen de la sesión observada de su agente y de su Git leído ahora, nunca de una suposición; AETHER no integra ni borra misiones por su cuenta: solo el /merge o el /discard que el usuario escribe y confirma (merged dice el commit de merge en la rama into; discarded, que se borró); arranque, texto enviado, salida e inactividad no prueban trabajo ni tarea completada";
         let history_note = "history: fechas en milisegundos UTC; said es lo que el agente declaró, command_result solo el resultado observado del comando indicado, worktree_diff una lectura actual (no fecha ni autoría del cambio); gaps indica evidencia que falta, no que no ocurrió; la última actividad no acredita finalización. Una explicación posterior no prueba el motivo original. completion separa el diff del resultado de verificación de ese commit; acceptance no se deduce de ninguno. next orienta sin autorizar acciones.";
         let mut truncated = false;
         let answer = loop {
             let answer = serde_json::json!({ "state": "missions", "rows": rows, "truncated": truncated, "note": note, "historyNote": history_note }).to_string();
             if answer.chars().count() <= budget { break answer; }
-            if rows.len() > 1 { rows.pop(); } else if !history::trim(&mut rows[0]["history"]) { break answer; }
+            if rows.len() > 1 {
+                if wanted.is_empty() {
+                    if let Some(text) = history::compact_group(&rows, budget) { break text; }
+                }
+                rows.pop();
+            } else if !history::trim(&mut rows[0]["history"]) {
+                break history::compact(&rows[0], budget);
+            }
             truncated = true;
         };
         self.emit(AetherEvent::Tool { tool: TOOL.into(), ok: true, summary: format!("{} misiones consultadas", rows.len()) });

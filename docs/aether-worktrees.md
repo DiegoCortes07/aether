@@ -42,6 +42,11 @@ aether worktrees build
 
 Revisa el plan y resuelve cualquier bloqueo antes de aplicar. `--apply` puede integrar ramas, actualizar el checkout base y eliminar worktrees y ramas ya integradas. No lo incluyas en un bloque de consulta rápida ni lo ejecutes si solo quieres inspeccionar.
 
+Los pasos de verificación pueden modificar archivos. Antes del merge se vuelve a comprobar
+que sigan en su sitio los dos commits y que no haya cambios pendientes en la candidata
+ni cambios versionados en la base. Si algo cambió, se detiene la integración sin deshacer
+lo que hayan escrito esos pasos.
+
 ```powershell
 aether worktrees integrate --dry-run
 aether worktrees integrate --apply
@@ -384,16 +389,20 @@ commit (la más antigua primero) y después por nombre. Las omitidas se listan a
 2. **La pone al día con la base, en su propio worktree**: `git merge --no-edit <base>`
    (estrategia `merge`, solo si la base avanzó) o `git rebase <base>` (estrategia
    `rebase`). Una rama sin worktree (`--all-branches`) usa un worktree temporal bajo el
-   directorio temporal del sistema, que se elimina pase lo que pase.
+   directorio temporal del sistema. Se elimina solo si sigue en la rama prevista, está
+   limpio y no contiene archivos que deban conservarse.
 3. **Los conflictos nunca se resuelven**: se listan los archivos, se aborta
    (`git merge --abort` / `git rebase --abort`), se comprueba que la rama y su
    worktree quedaron como estaban y **la ejecución se detiene**.
 4. **Verificación** en el worktree de la rama. Si un paso falla o agota su tiempo, la
-   ejecución se detiene: la base no cambia y la rama conserva la actualización del
-   paso 2 (es lo que hay que corregir).
-5. **Integra en la base, en el worktree de la base**: `git merge --no-ff --no-edit <rama>`
-   (un commit de merge) con la estrategia `merge`, o `git merge --ff-only <rama>`
-   (avance rápido, historia lineal) con `rebase`. Antes comprueba que la rama no añade
+   ejecución se detiene sin integrar. La herramienta no revierte la actualización del
+   paso 2 ni los cambios que haya hecho el propio comando. También comprueba si quedaron
+   archivos preparados, ocultos por marcas del índice o sin seguimiento en la candidata.
+5. **Integra en la base, en el worktree de la base**: se usa el identificador del commit
+   comprobado, no el nombre mutable de la rama. Con la estrategia `merge` se crea un
+   commit de merge (`--no-ff`) con el mensaje de la rama; con `rebase` se usa
+   `git merge --ff-only <commit>`
+   (avance rápido, historia lineal). Antes comprueba que la rama no añade
    ningún archivo que ya exista, sin seguimiento o ignorado, en el worktree de la base
    (git sobrescribiría en silencio uno ignorado): si lo hay, la ejecución se detiene y
    nombra los archivos. Si el merge no se puede completar, se aborta y la base queda
@@ -444,10 +453,10 @@ como si lo contuviera.
 
 ### Informes fieles al estado
 
-- Si `git worktree add` falla después de crear o registrar el worktree temporal (un hook
-  `post-checkout` que falla hace exactamente eso), se elimina lo que quedó y se comprueba
-  con `git worktree list` que no queda nada antes de informar del fallo. Si algo no se
-  pudo eliminar, el mensaje dice qué y dónde.
+- Si `git worktree add` falla después de crear o registrar el worktree temporal (por
+  ejemplo, si falla un hook `post-checkout`), se aplican las mismas protecciones de
+  limpieza. Si el hook o la verificación dejaron cambios, otra rama activa o archivos
+  ignorados protegidos, el mensaje indica dónde revisarlos. No se fuerza el borrado.
 - Si `git worktree remove` falla pero el worktree ya no está registrado (en Windows git
   borra los archivos y su registro, y luego falla con el directorio si otro proceso lo
   tiene como directorio actual), se informa de lo que pasó: worktree eliminado, quedó el
@@ -458,7 +467,7 @@ como si lo contuviera.
 | Situación | Línea | Cómo queda todo |
 |---|---|---|
 | Conflicto al actualizar | `rama: conflicto: a.txt, b.txt (...)` | Rama y worktree como estaban; base sin tocar. |
-| Verificación fallida | `rama: verificación fallida: <paso> (código N); ...` | Base sin tocar; la rama conserva la actualización con la base. |
+| Verificación fallida | `rama: verificación fallida: <paso> (código N); ...` | No se integra. Se informa si la propia comprobación modificó la rama o la base. |
 | Fallo de git o datos que cambiaron | `rama: falló: <detalle>` | El detalle dice dónde quedó cada cosa. |
 | Ramas posteriores | `rama: no intentada` | Exactamente como estaban. |
 

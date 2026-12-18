@@ -85,6 +85,10 @@ pub(crate) struct Stream {
     non_presentation_after_msg: bool,
     /// An error item came by (Codex reports warnings this way, too).
     errored: bool,
+    /// Code Mode exec frames may surround typed MCP calls; they never authorize a tool themselves.
+    open_code_frames: HashSet<String>,
+    code_frame_ids: HashSet<String>,
+    wrapped_mcp: bool,
     /// What came by, by type (tests report it; no text is kept).
     #[cfg(test)]
     pub(crate) seen: Vec<String>,
@@ -95,6 +99,7 @@ impl Stream {
         Self {
             max_turns, requested: requested.to_owned(), calls: HashSet::new(), shown: HashMap::new(), emitted: false,
             answer: None, turn_usage: None, preserved_text: String::new(), non_presentation_after_msg: false, errored: false,
+            open_code_frames: HashSet::new(), code_frame_ids: HashSet::new(), wrapped_mcp: false,
             #[cfg(test)]
             seen: Vec::new(),
         }
@@ -119,23 +124,59 @@ impl Stream {
             // A reconnect or stream notice: it carries no tool. A turn that then fails says so itself.
             Some("error") => Event::Ignore,
             Some("turn.completed") => {
+                if !self.open_code_frames.is_empty() || (!self.code_frame_ids.is_empty() && !self.wrapped_mcp) {
+                    return Event::Fail(tool_use());
+                }
                 self.turn_usage = parse_usage(&value["turn_usage"]);
                 self.completed(&value["usage"])
             }
             Some("turn.failed") if crate::assistant::overflow::is_error(&value["error"]) => Event::Fail(crate::assistant::overflow::error()),
             Some("turn.failed") => Event::Fail(provider_error(value["error"]["message"].as_str().unwrap_or(""))),
-            Some(kind @ ("item.started" | "item.updated" | "item.completed")) => self.item(kind == "item.completed", &value["item"]),
+            Some(kind @ ("item.started" | "item.updated" | "item.completed")) => self.item(kind, &value["item"]),
             _ => Event::Fail(tool_use()),
         }
     }
 
-    fn item(&mut self, completed: bool, item: &Value) -> Event {
+    fn item(&mut self, phase: &str, item: &Value) -> Event {
         match item["type"].as_str() {
             Some("reasoning") if item["text"].as_str().is_some_and(|s| !s.is_empty()) => Event::Progress,
             Some("reasoning") => Event::Ignore,
             Some("error") => { self.errored = true; Event::Ignore }
-            Some("agent_message") => self.message(completed, item),
-            Some("mcp_tool_call") => self.call(item),
+            Some("agent_message") => self.message(phase == "item.completed", item),
+            Some("mcp_tool_call") => {
+                let wrapped = !self.open_code_frames.is_empty();
+                let id = item["id"].as_str().unwrap_or_default();
+                if self.code_frame_ids.contains(id) || (wrapped && id.trim().is_empty()) {
+                    return Event::Fail(tool_use());
+                }
+                let result = self.call(item);
+                if wrapped && matches!(result, Event::Progress | Event::Ignore) { self.wrapped_mcp = true; }
+                result
+            }
+            Some("tool_call") if item["tool"] == "exec" => self.code_frame(phase, item),
+            _ => Event::Fail(tool_use()),
+        }
+    }
+
+    /// Codex can emit a discovery pair first. Accept only payload-free framing, not
+    /// an execution request; a turn with frames must still show a typed bridge call.
+    fn code_frame(&mut self, phase: &str, item: &Value) -> Event {
+        const MAX_OPEN: usize = 16;
+        const MAX_FRAMES: usize = 64;
+        let Some(id) = item["id"].as_str().filter(|id| !id.trim().is_empty() && id.len() <= 256) else {
+            return Event::Fail(tool_use());
+        };
+        // type, tool and id were checked above. Any fourth field is unexpected.
+        if item.as_object().is_none_or(|o| o.len() != 3) || self.calls.contains(id) {
+            return Event::Fail(tool_use());
+        }
+        match phase {
+            "item.started" if self.open_code_frames.len() < MAX_OPEN && self.code_frame_ids.len() < MAX_FRAMES
+                && self.code_frame_ids.insert(id.to_owned()) => {
+                self.open_code_frames.insert(id.to_owned());
+                Event::Ignore
+            }
+            "item.completed" if self.open_code_frames.remove(id) => Event::Ignore,
             _ => Event::Fail(tool_use()),
         }
     }

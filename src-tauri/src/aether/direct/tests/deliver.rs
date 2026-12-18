@@ -66,6 +66,48 @@ fn question_pauses_the_readiness_budget_but_not_the_total_cap() {
 }
 
 #[test]
+fn ending_a_mission_at_a_question_does_not_suggest_writing_to_a_dead_terminal() {
+    let (r, git) = dispatched(TRUST);
+    r.host.exit("n5", 1);
+    assert!(wait_for(|| said(&r, |s| s.contains("terminal original") || s.contains("/deliver prueba"))));
+    assert!(!said(&r, |s| s.contains("/deliver prueba") || s.contains("Respóndele")));
+    assert!(said(&r, |s| s.contains("No le pasé la tarea") && s.contains("terminal original")));
+    assert_eq!(deliver(&r, "prueba"), Ok(Direct::Refused("la terminal de la misión «prueba» ya no está activa en el host".into())));
+    assert_eq!(r.confirms(), 0);
+    assert!(input(&r).is_empty() && r.audit("aether_task").is_empty());
+    assert_eq!(snapshot(&r.t.repo), git);
+    assert_eq!(r.model_calls(), 0);
+}
+
+#[test]
+fn duplicate_terminal_ids_cannot_authorize_a_delivery_retry() {
+    let (r, git) = dispatched(TRUST);
+    assert!(wait_for(|| said(&r, |s| s == GAVE_UP)));
+    {
+        let mut sessions = r.host.sessions.lock().unwrap();
+        let duplicate = sessions.iter().find(|s| s.id == "n5").unwrap().clone();
+        sessions.push(duplicate);
+    }
+    assert!(matches!(deliver(&r, "prueba"), Ok(Direct::Refused(_))));
+    assert_eq!(r.confirms(), 0);
+    assert!(input(&r).is_empty() && r.audit("aether_deliver_mission").is_empty());
+    assert_eq!(snapshot(&r.t.repo), git);
+    assert_eq!(r.model_calls(), 0);
+}
+
+#[test]
+fn a_cleared_question_is_not_reported_again_if_the_terminal_never_becomes_ready() {
+    let (r, git) = dispatched(TRUST);
+    screen(&r, &[]);
+    assert!(wait_for(|| said(&r, |s| s.contains("/deliver prueba"))));
+    assert!(!said(&r, |s| s.contains("Respóndele")));
+    assert!(said(&r, |s| s.contains("no estuvo listo a tiempo")));
+    assert!(input(&r).is_empty() && r.audit("aether_task").is_empty());
+    assert_eq!(snapshot(&r.t.repo), git);
+    assert_eq!(r.model_calls(), 0);
+}
+
+#[test]
 fn after_trust_clears_the_exact_approved_task_is_delivered_automatically() {
     let (r, git) = dispatched(TRUST);
     std::thread::sleep(WAIT * 2);
