@@ -1,4 +1,5 @@
-//! Guard behavior against a recording fake: no real console is touched.
+//! Guard behavior against a recording fake: no real console is touched, except the pseudo console of its own that
+//! `a_console_mode_changed_by_another_program_gives_the_mouse_back` opens.
 
 use super::*;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -298,4 +299,56 @@ fn a_panic_inside_restore_does_not_abort_the_process_and_reaches_the_previous_ho
     let result = catch_unwind(AssertUnwindSafe(|| drop(guard)));
     assert!(result.is_err());
     assert!(log.take().contains(&"prev_hook"));
+}
+
+#[test]
+fn only_the_captured_console_mode_reports_the_mouse() {
+    // ENABLE_EXTENDED_FLAGS | ENABLE_MOUSE_INPUT | ENABLE_WINDOW_INPUT: what crossterm's capture sets.
+    assert!(captures(0x98));
+    // Read from a live Aether whose wheel had become arrow keys: line input and echo back on, the mouse off.
+    assert!(!captures(0x8f));
+    assert!(!captures(0x9f), "line input back on");
+    assert!(!captures(0xd8), "quick edit: the terminal selects by itself, over every column");
+    assert!(!captures(0x298), "VT input: the keys come as escape sequences");
+    assert!(!captures(0x1f7), "a shell's own mode");
+}
+
+/// The helper of the test below, run inside its pseudo console: another program of the console turns the mouse off, and
+/// the next look at the events turns it on again.
+#[cfg(windows)]
+#[test]
+#[ignore = "run by a_console_mode_changed_by_another_program_gives_the_mouse_back in a console of its own"]
+fn console_mode_child() {
+    let _guard = Guard::enter_unhooked(Console).unwrap();
+    assert!(captures(console_mode().unwrap()));
+    set_console_mode(0x8f);
+    assert!(!captures(console_mode().unwrap()));
+    KEPT.set(None);
+    crate::tui::next_event(std::time::Duration::ZERO).unwrap();
+    assert!(captures(console_mode().unwrap()), "{:x}", console_mode().unwrap());
+}
+
+#[cfg(windows)]
+#[test]
+fn a_console_mode_changed_by_another_program_gives_the_mouse_back() {
+    use std::io::{Read, Write};
+    let pair = portable_pty::native_pty_system().openpty(portable_pty::PtySize { rows: 30, cols: 100, pixel_width: 0, pixel_height: 0 }).unwrap();
+    let mut command = portable_pty::CommandBuilder::new(std::env::current_exe().unwrap());
+    command.args(["tui::guard::tests::console_mode_child", "--exact", "--ignored", "--nocapture"]);
+    let mut child = pair.slave.spawn_command(command).unwrap();
+    drop(pair.slave);
+    let mut reader = pair.master.try_clone_reader().unwrap();
+    let mut writer = pair.master.take_writer().unwrap();
+    // The pseudo console asks where the cursor is before it runs anything.
+    writer.write_all(b"\x1b[1;1R").unwrap();
+    let output = std::thread::spawn(move || {
+        let mut all = Vec::new();
+        let _ = reader.read_to_end(&mut all);
+        String::from_utf8_lossy(&all).into_owned()
+    });
+    let status = child.wait().unwrap();
+    drop(writer);
+    drop(pair.master);
+    let output = output.join().unwrap();
+    assert!(status.success() && output.contains("1 passed"), "{output}");
 }

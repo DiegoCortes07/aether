@@ -6,6 +6,8 @@ use std::io::{self, Write};
 use std::panic::{self, PanicHookInfo};
 use std::sync::{Arc, Mutex, TryLockError};
 use std::thread::{self, ThreadId};
+#[cfg(windows)]
+use std::time::{Duration, Instant};
 
 #[cfg(test)]
 mod tests;
@@ -50,6 +52,74 @@ impl Term for Console {
     fn show_cursor(&mut self) -> io::Result<()> { Self::exec(crossterm::cursor::Show) }
     fn alt_off(&mut self) -> io::Result<()> { Self::exec(crossterm::terminal::LeaveAlternateScreen) }
     fn raw_off(&mut self) -> io::Result<()> { crossterm::terminal::disable_raw_mode() }
+}
+
+/// Whether a console input mode still reports the mouse and the keys as Aether reads them: the mouse on, and neither line
+/// input, echo, Ctrl+C handling, quick edit nor VT input.
+#[cfg(any(windows, test))]
+fn captures(mode: u32) -> bool {
+    const PROCESSED: u32 = 0x1;
+    const LINE: u32 = 0x2;
+    const ECHO: u32 = 0x4;
+    const MOUSE: u32 = 0x10;
+    const QUICK_EDIT: u32 = 0x40;
+    const VT: u32 = 0x200;
+    mode & (PROCESSED | LINE | ECHO | MOUSE | QUICK_EDIT | VT) == MOUSE
+}
+
+/// The input mode belongs to the console, not to Aether: any program that shares it can change it under the live TUI, and
+/// Windows says nothing. Without the mouse the terminal turns the wheel into arrow keys (which walk the sent messages) and
+/// selects by itself over every column, so the loop looks at the mode while it waits for input and takes the capture back.
+#[cfg(windows)]
+pub(crate) fn keep_capture() {
+    if KEPT.get().is_some_and(|at| at.elapsed() < KEEP_EVERY) {
+        return;
+    }
+    KEPT.set(Some(Instant::now()));
+    // Best effort: a console that refuses is asked again at the next look.
+    if console_mode().is_some_and(|mode| !captures(mode)) {
+        let _ = Console::exec(crossterm::event::EnableMouseCapture);
+    }
+}
+
+/// The other systems keep the mouse in the terminal, where no other program's console mode reaches it.
+#[cfg(not(windows))]
+pub(crate) fn keep_capture() {}
+
+/// How often `keep_capture` looks: well under a wheel gesture, and never once per queued event.
+#[cfg(windows)]
+const KEEP_EVERY: Duration = Duration::from_millis(100);
+
+#[cfg(windows)]
+thread_local! {
+    /// When this thread last looked.
+    static KEPT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetStdHandle(which: u32) -> *mut std::ffi::c_void;
+    fn GetConsoleMode(console: *mut std::ffi::c_void, mode: *mut u32) -> i32;
+    #[cfg(test)]
+    fn SetConsoleMode(console: *mut std::ffi::c_void, mode: u32) -> i32;
+}
+
+#[cfg(windows)]
+const STD_INPUT: u32 = -10i32 as u32;
+
+/// The input mode of Aether's console; `None` when its input is no console.
+#[cfg(windows)]
+fn console_mode() -> Option<u32> {
+    let mut mode = 0;
+    // SAFETY: the call checks the handle itself, and `mode` outlives it.
+    (unsafe { GetConsoleMode(GetStdHandle(STD_INPUT), &mut mode) } != 0).then_some(mode)
+}
+
+#[cfg(all(test, windows))]
+fn set_console_mode(mode: u32) {
+    // SAFETY: the call checks the handle itself.
+    assert!(unsafe { SetConsoleMode(GetStdHandle(STD_INPUT), mode) } != 0);
 }
 
 /// What is currently enabled, so restore undoes exactly that and only once.

@@ -319,6 +319,7 @@ fn finish<T: guard::Term + Send + 'static>(mut guard: Guard<T>, body: impl FnOnc
 
 /// Waits up to `wait` for an event: `None` is an idle tick (or, with a zero wait, an empty queue), not an event.
 fn next_event(wait: Duration) -> io::Result<Option<Event>> {
+    guard::keep_capture();
     if event::poll(wait)? { event::read().map(Some) } else { Ok(None) }
 }
 

@@ -288,6 +288,7 @@ pub(super) fn run_raw(id: &str) -> io::Result<String> {
         view.begin(&mut out)?;
         out.flush()?;
         loop {
+            super::guard::keep_capture();
             if overflow.load(Ordering::SeqCst) { return Ok("Terminal desconectada: cola llena; vuelve a abrir para recuperar la salida.".into()); }
             // Bounded work per tick keeps detach responsive even with continuous output.
             for _ in 0..CAPACITY {
