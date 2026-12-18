@@ -439,3 +439,51 @@ fn web_research_accepts_colloquial_spanish_web_requests_and_still_blocks_local_m
         assert!(research::topic(blocked).is_none(), "should block: {blocked}");
     }
 }
+
+#[test]
+fn web_research_synthesis_accepts_fenced_json_and_rich_spanish_prose_while_blocking_links() {
+    // Models often return fenced JSON with bold headings, bullets, slashes, percentages,
+    // curly quotes, ellipsis, times (10:30), C++/C#, and dotted abbreviations (U.C.N., S.A.).
+    let fenced_rich = format!(
+        "```json\n{}\n```",
+        serde_json::json!({
+            "say": "### Hallazgos sobre **Diego Cortés**\n• Perfil: Ing. informático (U.C.N. / Prime S.A.), experiencia en C++ y C# al 100%.\n• Horario citado: 10:30 a.m. — “dato relevante”…\n- Nota: evidencia parcial en extractos."
+        })
+    );
+    let r = rig(&[&fenced_rich], none());
+    fake(&r, Ok(EVIDENCE));
+    r.aether.say(REQUEST).unwrap();
+    let reply = r.aether.say("sí").unwrap().reply;
+    assert!(!reply.contains("no pude resumir"), "rich synthesis should not fail: {reply}");
+    assert!(reply.contains("Hallazgos sobre Diego Cortés"), "{reply}");
+    assert!(reply.contains("U.C.N. / Prime S.A."), "{reply}");
+    assert!(reply.contains("10:30 a.m."), "{reply}");
+    assert!(reply.contains(SOURCE), "{reply}");
+
+    // Long detailed synthesis (>4000 bytes, <12000 bytes) must also succeed.
+    let long_body = "Detalle verificado de fuentes públicas sobre el tema consultado. ".repeat(80);
+    assert!(long_body.len() > 4_000);
+    let long_json = serde_json::json!({ "say": long_body }).to_string();
+    let r_long = rig(&[&long_json], none());
+    fake(&r_long, Ok(EVIDENCE));
+    r_long.aether.say(REQUEST).unwrap();
+    let long_reply = r_long.aether.say("sí").unwrap().reply;
+    assert!(!long_reply.contains("no pude resumir"), "{long_reply}");
+    assert!(long_reply.contains("Detalle verificado"), "{long_reply}");
+
+    // Markdown links, mailto, emails, and invented domains MUST still be rejected.
+    for unsafe_say in [
+        r#"{"say":"Ver [enlace](https://invented.example/x)"}"#,
+        r#"{"say":"Contacto: mailto:test@invented.example"}"#,
+        r#"{"say":"Escríbele a usuario@invented.example"}"#,
+        r#"{"say":"Más detalles en **invented.example**"}"#,
+    ] {
+        let r_bad = rig(&[unsafe_say], none());
+        fake(&r_bad, Ok(EVIDENCE));
+        r_bad.aether.say(REQUEST).unwrap();
+        let reply = r_bad.aether.say("sí").unwrap().reply;
+        assert!(reply.contains("no pude resumir"), "should reject unsafe: {unsafe_say} => {reply}");
+        assert!(!reply.contains("invented.example"), "{reply}");
+        assert!(reply.contains(SOURCE), "{reply}");
+    }
+}
