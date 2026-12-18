@@ -527,6 +527,7 @@ pub(in crate::tui) enum Submit {
 /// and the seconds since Enter. All of it is measured here; none of it comes from the model.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::tui) struct Activity {
+    pub(super) step: Option<aether::EngineStep>,
     pub(in crate::tui) state: &'static str,
     pub(in crate::tui) frame: usize,
     pub(in crate::tui) secs: u64,
@@ -588,6 +589,7 @@ impl Waiting {
 }
 
 struct Turn {
+    step: Option<aether::EngineStep>,
     /// Only the latest fixed category, never a tool argument or raw diagnostic.
     dispatch_refusal: Option<&'static str>,
     /// It sends a message `/retry` would send again: not a command's job nor the answer to a question.
@@ -1392,7 +1394,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         self.log.close_suggestions();
         self.rendered.take();
         self.scroll.set(0);
-        self.turn = Some(Turn { dispatch_refusal: None, resendable: false, handle, started: Instant::now(), done, result: None, voice: false, call: RefCell::new(None) });
+        self.turn = Some(Turn { step: None, dispatch_refusal: None, resendable: false, handle, started: Instant::now(), done, result: None, voice: false, call: RefCell::new(None) });
         true
     }
 
@@ -1994,7 +1996,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             long_wait_progress(turn.started.elapsed(), self.view_cache.label.as_deref(),
                 self.using.as_ref().map(|(tool, _)| tool.as_str()))
         };
-        Some(Activity { state: self.state, frame: self.frame, secs, cancelling: self.cancelling, progress })
+        Some(Activity { step: turn.step, state: self.state, frame: self.frame, secs, cancelling: self.cancelling, progress })
     }
 
     /// The open question, as its live row shows it; `None` while a turn runs (its own row is the live one) and once it
@@ -2700,6 +2702,12 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                     }
                     Ok(PanelEvent::Console(aether::ConsoleMessage::MissionCard { card, launch })) => {
                         changed |= self.log.apply_mission_card(card, launch);
+                        continue;
+                    }
+                    Ok(PanelEvent::Console(aether::ConsoleMessage::EngineStep(step))) => {
+                        if let Some(turn) = &mut self.turn {
+                            header |= turn.step.replace(step) != Some(step);
+                        }
                         continue;
                     }
                     Ok(PanelEvent::Console(aether::ConsoleMessage::StepAttended(label))) => {

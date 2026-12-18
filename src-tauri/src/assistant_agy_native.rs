@@ -773,6 +773,7 @@ rl.on("line", (line) => {
         let images = [crate::aether::images::ImageInput { media_type: "image/gif", bytes: b"GIF89a".to_vec() }];
         let ask = |script: &Path| {
             let req = NativeRequest {
+                on_step: &|_| {},
                 system: "SYS", prompt: "USER", mcp_config: json!({"mcpServers": {"aether": {"command": "x", "args": []}}}),
                 max_turns: 5, idle: Duration::from_secs(10).into(), model: Some("gemini-4-hydrogen-medium"), effort: None, images: &images,
             };
@@ -838,6 +839,7 @@ rl.on("line", (line) => {
 "#);
         let runner = fake_runner(&ws, &script).with_gemini_source(ws.join("no-gemini"));
         let req = NativeRequest {
+            on_step: &|_| {},
             system: "SYS",
             prompt: "USER",
             mcp_config: json!({"mcpServers": {"aether": {"command": "x", "args": []}}}),
@@ -887,6 +889,7 @@ rl.on("line", (line) => {
 "#);
         let runner = fake_runner(&ws, &script).with_gemini_source(ws.join("no-gemini"));
         let req = NativeRequest {
+            on_step: &|_| {},
             system: "SYS", prompt: "USER", mcp_config: json!({"mcpServers": {"aether": {"command": "x", "args": []}}}),
             max_turns: 5, idle: Duration::from_secs(10).into(), model: Some("gemini-4-hydrogen-medium"), effort: None, images: &[],
         };
@@ -921,6 +924,7 @@ rl.on("line", (line) => {
 "#);
         let runner = fake_runner(&ws, &script).with_gemini_source(ws.join("no-gemini"));
         let req = NativeRequest {
+            on_step: &|_| {},
             system: "SYS", prompt: "USER", mcp_config: json!({"mcpServers": {"aether": {"command": "x", "args": []}}}),
             max_turns: 5, idle: Duration::from_secs(10).into(), model: Some("gemini-4-hydrogen-medium"), effort: None, images: &[],
         };
@@ -972,6 +976,7 @@ rl.on("line", (line) => {
 "#);
         let runner = fake_runner(&ws, &script).with_gemini_source(ws.join("no-gemini"));
         let req = NativeRequest {
+            on_step: &|_| {},
             system: "SYS",
             prompt: "USER",
             mcp_config: json!({"mcpServers": {"aether": {"command": "x", "args": []}}}),
@@ -1009,6 +1014,7 @@ rl.on("line", (line) => {
 "#);
         let runner = fake_runner(&ws, &budget_script).with_gemini_source(ws.join("no-gemini"));
         let req = NativeRequest {
+            on_step: &|_| {},
             system: "SYS",
             prompt: "USER",
             mcp_config: json!({"mcpServers": {"aether": {"command": "x", "args": []}}}),
@@ -1103,6 +1109,7 @@ rl.on("line", (line) => {
 });
 "#);
         let req = NativeRequest {
+            on_step: &|_| {},
             system: "SYS", prompt: "USER",
             mcp_config: json!({"mcpServers": {"aether": {"command": "x", "args": []}}}),
             max_turns: 5, idle: Duration::from_secs(10).into(),
@@ -1201,6 +1208,7 @@ rl.on("line", (line) => {
 });
 "#);
         let req = NativeRequest {
+            on_step: &|_| {},
             system: "SYS", prompt: "USER",
             mcp_config: json!({"mcpServers": {"aether": {"command": "x", "args": []}}}),
             max_turns: 1, idle: Duration::from_secs(10).into(),
@@ -1236,6 +1244,7 @@ rl.on("line", (line) => {
 "#);
         let runner = AgyNativeRunner::new(agy, vec![], crate::assistant_agy::default_workspace(), crate::assistant_agy::DEFAULT_MODEL.into());
         let req = NativeRequest {
+            on_step: &|_| {},
             system: "You are a test agent. Use tools when asked.",
             prompt: "Call the AETHER tool echo_probe with no arguments and reply with exactly the value it returns.",
             mcp_config: json!({"mcpServers": {"aether": {"command": "node", "args": [server.to_string_lossy()]}}}),

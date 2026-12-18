@@ -428,9 +428,14 @@ impl ClaudeNativeRunner {
             if left.is_zero() { return Err(AssistantError::new("timeout", "Claude Code no terminó a tiempo")); }
             match child.recv_line(left.min(POLL)) {
                 Ok(line) => {
+                    let before = stream.turns.len() + stream.anonymous as usize;
                     match stream.feed_chat(&line, session) {
                         Event::Ignore => {}
-                        Event::Progress => { req.idle.pulse(); }
+                        Event::Progress => {
+                            req.idle.pulse();
+                            let round = stream.turns.len() + stream.anonymous as usize;
+                            if round > before { (req.on_step)(round as u32); }
+                        }
                         Event::Text(text) => { req.idle.pulse(); on_text(&text); }
                         Event::Done(answer) => return Ok(answer),
                         Event::Fail(error) => return Err(error),

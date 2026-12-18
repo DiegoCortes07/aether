@@ -391,6 +391,7 @@ impl<R: NativeRunner> NativeRunner for DispatchProbe<R> {
         let relay = mcp_bridge::serve(&label, &token, host, stop.clone()).unwrap();
         let exe = std::path::Path::new(req.mcp_config["mcpServers"]["aether"]["command"].as_str().unwrap());
         let request = NativeRequest {
+            on_step: &|_| {},
             mcp_config: mcp_bridge::mcp_config(exe, &label, &token),
             system: req.system, prompt: req.prompt, model: req.model, max_turns: req.max_turns,
             idle: req.idle.clone(), effort: None, images: &[],

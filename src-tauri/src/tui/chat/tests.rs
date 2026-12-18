@@ -3,7 +3,7 @@ use crate::persistence::AetherTurn;
 
 #[test]
 fn live_dispatch_status_renders_engine_step_elapsed_and_cancel_hint() {
-    let activity = Activity { state: "pensando", frame: 0, secs: 15, cancelling: false, progress: Some("OpenCode · DeepSeek · dispatch_mission".into()) };
+    let activity = Activity { step: None, state: "pensando", frame: 0, secs: 15, cancelling: false, progress: Some("OpenCode · DeepSeek · dispatch_mission".into()) };
     let line = plain(&[activity_line(&activity, 120)]).join("");
     assert!(line.contains("OpenCode · DeepSeek · dispatch_mission"), "{line}");
     assert!(line.contains("15 s") && line.contains("Ctrl+X para cancelar"), "{line}");

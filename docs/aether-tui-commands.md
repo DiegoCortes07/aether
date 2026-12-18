@@ -9,7 +9,9 @@ Esta página reúne los **79 comandos** que aparecen en el registro del composit
 - Las órdenes que muestran **confirmación** solo realizan la acción tras la aceptación. Lee el destino, el alcance y las consecuencias de la tarjeta antes de confirmar. Una consulta o una lista no cambia nada.
 - Las sugerencias por prefijo no son necesariamente alias. El código conserva intencionadamente ciertas prioridades de autocompletado para prefijos cortos.
 
-## Turnos largos
+## Actividad del motor
+
+**Paso 2/64** indica que el motor va por la segunda ronda de la consulta. No es una estimación de cuánto falta ni el número de tareas del plan. Una ronda puede usar varias herramientas. Si el motor solo informa de llamadas (Codex, OpenCode o AGY), verás **Llamadas 2/63** con el límite efectivo, no un número de pasos inventado. Una continuación puede tener un presupuesto menor.
 
 Si un turno sigue en curso tras 15 segundos, la fila de actividad muestra el motor y, cuando corresponde, la herramienta activa, además del tiempo transcurrido. **Ctrl+X** cancela el turno; el aviso no implica que AETHER haya terminado.
 

@@ -251,8 +251,17 @@ impl ConfirmPart {
 
 pub type EventSink = Arc<dyn Fn(&AetherEvent) + Send + Sync>;
 
+/// The driver's own unit and bound. A tool batch is one model step; some
+/// CLIs expose only individual calls, never the underlying model rounds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EngineStep {
+    Model(usize, usize),
+    Calls(usize, usize),
+}
+
 /// Local TUI delivery metadata, not part of the public or serialized event.
 pub(crate) enum ConsoleMessage {
+    EngineStep(EngineStep),
     Merge(merge_activity::Update),
     Context(history_window::Window),
     /// Ephemeral display receipt. Not persisted, parsed from prose or shared with a provider.
@@ -3362,6 +3371,7 @@ impl Aether {
         let mut reduced_history = None;
         for step in 1..=max_steps {
             if self.stop.load(Ordering::SeqCst) { return Ok(interrupt(Brake::Stop, &draft, &plan_tracker, &sources, omitted, shortened)); }
+            self.emit_console_block(|| ConsoleMessage::EngineStep(EngineStep::Model(step, max_steps)));
             self.state("pensando");
             // A successful next read is progress, regardless of the total time spent reading.
             if step == MAX_STEPS && activity.closing.is_none() { activity.closing = Some(Brake::Checkpoint); }

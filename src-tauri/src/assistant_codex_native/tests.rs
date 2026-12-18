@@ -212,7 +212,7 @@ fn mcp(exe: &str) -> Value { crate::aether::mcp_bridge::mcp_config(Path::new(exe
 fn config() -> Value { mcp("C:\\tools\\aether-tui.exe") }
 
 fn request<'a>(config: &Value, max_turns: u32, wall_clock: Duration) -> NativeRequest<'a> {
-    NativeRequest { system: "REGLAS DEL SISTEMA", prompt: "pregunta del usuario", mcp_config: config.clone(), max_turns, idle: wall_clock.into(), model: None, effort: None, images: &[] }
+    NativeRequest { on_step: &|_| {}, system: "REGLAS DEL SISTEMA", prompt: "pregunta del usuario", mcp_config: config.clone(), max_turns, idle: wall_clock.into(), model: None, effort: None, images: &[] }
 }
 
 fn args_of(cmd: &Command) -> Vec<String> { cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect() }
@@ -680,6 +680,7 @@ fn live_codex_native_answers_through_a_real_bridge() {
     let stop = std::sync::Arc::new(AtomicBool::new(false));
     let bridge = crate::aether::mcp_bridge::serve(&label, &token, std::sync::Arc::new(EchoHost), stop.clone()).unwrap();
     let req = NativeRequest {
+        on_step: &|_| {},
         system: "Eres un asistente breve. Solo puedes usar las herramientas MCP que ves.",
         prompt: "Llama a la herramienta echo del servidor aether una sola vez y luego responde en una frase corta que incluya la palabra que devolvió.",
         mcp_config: crate::aether::mcp_bridge::mcp_config(&exe, &label, &token),
@@ -710,6 +711,7 @@ fn live_codex_native_turn_shape_with_parallel_calls() {
     let stop = std::sync::Arc::new(AtomicBool::new(false));
     let bridge = crate::aether::mcp_bridge::serve(&label, &token, std::sync::Arc::new(EchoHost), stop.clone()).unwrap();
     let req = NativeRequest {
+        on_step: &|_| {},
         system: "Eres un asistente breve. Solo puedes usar las herramientas MCP que ves.",
         prompt: "Necesito la herramienta echo del servidor aether tres veces. Haz las tres llamadas a la vez, en paralelo, en un mismo paso. Cuando vuelvan, haz una cuarta llamada a echo sola. Luego responde en una frase.",
         mcp_config: crate::aether::mcp_bridge::mcp_config(&exe, &label, &token),

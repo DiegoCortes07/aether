@@ -12,6 +12,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use super::turn_progress::{self, Brake, Draft, IdleClock, IDLE_TIMEOUT};
+use super::{ConsoleMessage, EngineStep};
 /// What replaces `MAX_STEPS`: the model's own turns (`--max-turns`).
 pub(crate) const NATIVE_MAX_TURNS: u32 = MAX_STEPS as u32;
 /// How often a turn looks at the stop flag and the clock while the model runs.
@@ -89,6 +90,8 @@ pub(crate) struct NativeRequest<'a> {
     /// The `--mcp-config` JSON that makes the CLI spawn the bridge relay.
     pub mcp_config: Value,
     pub max_turns: u32,
+    /// Observed model round, independent of text and the inactivity clock.
+    pub on_step: &'a (dyn Fn(u32) + Sync),
     pub idle: IdleClock,
     pub model: Option<&'a str>,
     pub effort: Option<&'a str>,
@@ -333,6 +336,9 @@ struct TurnTools {
     /// Independent of the provider's own turn accounting; reserve a closing step.
     progress: Mutex<turn_progress::Progress>,
     tool_steps: usize,
+    /// Display only: the tighter of the local checkpoint and the CLI's
+    /// call budget for this invocation, including short continuations.
+    call_limit: Option<usize>,
     /// Streamed assistant text accumulated before a tool call (used to commit pre-Ask answers before confirmation cards).
     pre_tool_text: Mutex<String>,
     /// Substantive pre-Ask answers already published visibly before an action confirmation card.
@@ -526,6 +532,9 @@ impl mcp_rpc::ToolHost for TurnTools {
             self.cancel.store(true, Ordering::SeqCst);
             return (STOPPED_RESULT.to_owned(), true);
         }
+        if let Some(limit) = self.call_limit {
+            self.aether.emit_console_block(|| ConsoleMessage::EngineStep(EngineStep::Calls(before + 1, limit)));
+        }
         let (mut text, failed) = self.dispatch(name, args, before);
         if self.dispatch_wait.lock().unwrap_or_else(|e| e.into_inner()).end_tool(Instant::now()) {
             self.cancel.store(true, Ordering::SeqCst);
@@ -698,6 +707,10 @@ impl Aether {
         } else {
             backlog::PlanTracker::from_request(input.user)
         };
+        let max_turns = if input.max_turns == 0 { NATIVE_MAX_TURNS } else { input.max_turns };
+        let budget = calls_budget(input.engine);
+        let tool_steps = budget.unwrap_or(usize::MAX).min(MAX_STEPS - 1);
+        let call_limit = budget.map(|_| tool_steps.min((max_turns as usize).saturating_mul(crate::assistant_codex_native::CALLS_PER_TURN as usize)));
         let host = Arc::new(TurnTools {
             draft: input.draft.clone(),
             idle: idle_timeout.into(),
@@ -723,7 +736,8 @@ impl Aether {
             listed: Arc::new(AtomicBool::new(false)),
             guards: Mutex::new(Guardrails { plan: initial_plan, ..Default::default() }),
             progress: Mutex::new(turn_progress::Progress::default()),
-            tool_steps: calls_budget(input.engine).unwrap_or(usize::MAX).min(MAX_STEPS - 1),
+            tool_steps,
+            call_limit,
             pre_tool_text: Mutex::new(String::new()),
             committed_answers: Mutex::new(Vec::new()),
             order_nudged: AtomicBool::new(false),
@@ -750,12 +764,17 @@ impl Aether {
                 self.emit(AetherEvent::Tool { tool: "mcp_bridge".into(), ok: false, summary: "no pude dejar constancia de la sesión del puente en el registro".into() });
             }
         }
-        let max_turns = if input.max_turns == 0 { NATIVE_MAX_TURNS } else { input.max_turns };
+        let model_step = |n: u32| EngineStep::Model(n as usize, max_turns as usize);
+        let report = |n| {
+            // Step one is already visible while the provider starts up.
+            if n > 1 { self.emit_console_block(|| ConsoleMessage::EngineStep(model_step(n))); }
+        };
         let request = NativeRequest {
             system: input.system,
             prompt: input.prompt,
             mcp_config: mcp_bridge::mcp_config(&exe, &label, &token),
             max_turns,
+            on_step: &report,
             idle: host.idle.clone(),
             model: input.model,
             effort: input.effort,
@@ -799,6 +818,7 @@ impl Aether {
             if self.stop.load(Ordering::SeqCst) {
                 return Err(AssistantError::new("cancelled", "Cancelado"));
             }
+            self.emit_console_block(|| ConsoleMessage::EngineStep(call_limit.map_or_else(|| model_step(1), |limit| EngineStep::Calls(0, limit))));
             match binding.as_deref_mut() {
                 Some(chat) => {
                     chat.dispatch();

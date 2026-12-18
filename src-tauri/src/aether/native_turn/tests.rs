@@ -591,6 +591,30 @@ fn wait_for_cancel(cancel: &AtomicBool) -> AssistantError {
 fn is_mutating(name: &str) -> bool { !READ_ONLY_TOOLS.contains(&name) && !["offer_options", "propose_tasks", "suggest_replies"].contains(&name) }
 
 #[test]
+fn engine_feedback_call_based_runners_show_the_effective_bound_even_on_a_continuation() {
+    use super::super::{ConsoleMessage, EngineStep};
+    for (max, limit) in [(NATIVE_MAX_TURNS, super::MAX_STEPS - 1), (2, 6)] {
+        let r = rig(true);
+        let events = r.aether.console_events();
+        let fake = Fake::new(|mcp, _, _| {
+            mcp.names();
+            mcp.call("list_workspaces", json!({}));
+            mcp.call("list_projects", json!({}));
+            answer("Listo.")
+        });
+        let mut req = input("Mira mis proyectos", "");
+        req.engine = "opencode";
+        req.max_turns = max;
+        assert!(r.aether.native_turn(&req, &fake).unwrap().contains("Listo"));
+        let steps: Vec<_> = events.try_iter().filter_map(|e| match e {
+            ConsoleMessage::EngineStep(step) => Some(step),
+            _ => None,
+        }).collect();
+        assert_eq!(steps, [0, 1, 2].map(|n| EngineStep::Calls(n, limit)));
+    }
+}
+
+#[test]
 fn a_native_turn_reads_through_the_bridge_and_answers_with_the_sources_footer() {
     let r = rig(true);
     let folder = r.folder();

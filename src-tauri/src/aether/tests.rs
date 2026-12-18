@@ -4000,6 +4000,21 @@ fn a_reply_that_stays_unusable_ends_in_the_fallback_after_one_retry() {
 }
 
 #[test]
+fn engine_feedback_counts_envelope_steps_not_tools_or_plan_items() {
+    let r = rig(&[
+        r#"{"calls":[{"tool":"list_workspaces","args":{}},{"tool":"list_projects","args":{}}]}"#,
+        r#"{"say":"Listo, ya los revisé."}"#,
+    ], none());
+    let events = r.aether.console_events();
+    assert!(r.aether.say("Revisa mis proyectos y espacios.").unwrap().reply.contains("Listo"));
+    let steps: Vec<_> = events.try_iter().filter_map(|e| match e {
+        ConsoleMessage::EngineStep(step) => Some(step),
+        _ => None,
+    }).collect();
+    assert_eq!(steps, [EngineStep::Model(1, MAX_STEPS), EngineStep::Model(2, MAX_STEPS)]);
+}
+
+#[test]
 fn later_steps_carry_the_step_number_and_the_notes_already_given() {
     let r = rig(&[
         r#"{"say":"Voy a mirar el parser de Antigravity.","calls":[{"tool":"list_workspaces","args":{}}]}"#,

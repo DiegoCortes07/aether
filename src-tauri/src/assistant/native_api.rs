@@ -522,6 +522,9 @@ impl NativeRunner for ApiNativeRunner {
         let mut text_only = false;
         loop {
             check()?;
+            // Count a batch once, not once per tool or transport retry. A
+            // final text-only recovery spends no additional action step.
+            if !text_only && tool_turns < req.max_turns { (req.on_step)(tool_turns + 1); }
             // Listed again for every request: a plan-mode toggle changes what the model may see (S2).
             let listed = bridge.tools()?;
             idle.pulse();

@@ -1326,7 +1326,7 @@ fn an_idle_panel_without_a_notice_does_not_animate_and_a_running_frame_is_report
     let (fake, _, mut panel) = fixture(vec![], false);
     assert!(!panel.animate() && panel.activity().is_none(), "a panel at rest never asks for a frame");
     panel.submit("x");
-    assert_eq!(panel.activity(), Some(Activity { state: "escuchando", frame: 0, secs: 0, cancelling: false, progress: None }));
+    assert_eq!(panel.activity(), Some(Activity { step: None, state: "escuchando", frame: 0, secs: 0, cancelling: false, progress: None }));
     // The clock, not a call count, moves the frame: within one frame nothing is reported, a later frame is reported once.
     panel.set_frame(usize::MAX);
     assert!(panel.animate(), "the frame the clock is at replaces the one on screen");
@@ -4803,6 +4803,37 @@ fn a_chosen_message_shows_its_rail_and_its_actions_in_the_loop_and_its_keys_act_
     kept.push_back(alt('e'));
     let kept = run(&kept);
     assert!(shows(&kept, "❯ borrador") && shows(&kept, "Vacía el borrador"));
+}
+
+#[test]
+fn engine_feedback_step_is_live_resizes_and_does_not_leak_to_the_next_turn() {
+    use aether::{ConsoleMessage::EngineStep as Step, EngineStep::*};
+    let (fake, _, mut panel) = fixture(vec![], false);
+    let (tx, rx) = aether::console_queue::channel();
+    panel.set_console_events(rx);
+    panel.submit("Revisa mis proyectos");
+    tx.send(console_event(AetherEvent::State { state: "pensando" })).unwrap();
+    tx.send(Step(Model(1, 64))).unwrap();
+    panel.poll();
+    let screen = all_text(85, 19, &panel);
+    assert!(screen.contains("Paso 1/64") && screen.contains("Pensando…"), "{screen}");
+    tx.send(Step(Model(2, 64))).unwrap();
+    assert!(panel.poll());
+    for width in [42, 68, 120] {
+        let screen = all_text(width, 18, &panel);
+        assert!(screen.contains("2/64") && screen.contains("Ctrl+X") && !screen.contains("1/64"), "{screen}");
+    }
+    tx.send(Step(Calls(1, 6))).unwrap();
+    panel.poll();
+    let screen = all_text(85, 19, &panel);
+    assert!(screen.contains("Llamadas 1/6") && !screen.contains("2/64"), "{screen}");
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    panel.submit("Otro turno");
+    assert!(!all_text(85, 19, &panel).contains("1/6"));
+    assert!(!texts(&panel).iter().any(|s| s.contains("2/64") || s.contains("1/6")));
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
 }
 
 #[test]

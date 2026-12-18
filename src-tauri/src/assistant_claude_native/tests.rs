@@ -172,7 +172,7 @@ fn with(dir: &std::path::Path, script: &str) -> ClaudeNativeRunner {
 fn config() -> Value { json!({"mcpServers": {"aether": {"command": "aether-tui", "args": ["--mcp-bridge", "--pipe", "aether-mcp-abc", "--token", TOKEN]}}}) }
 
 fn request<'a>(config: &Value, max_turns: u32, wall_clock: Duration) -> NativeRequest<'a> {
-    NativeRequest { system: "REGLAS DEL SISTEMA", prompt: "pregunta del usuario", mcp_config: config.clone(), max_turns, idle: wall_clock.into(), model: None, effort: None, images: &[] }
+    NativeRequest { on_step: &|_| {}, system: "REGLAS DEL SISTEMA", prompt: "pregunta del usuario", mcp_config: config.clone(), max_turns, idle: wall_clock.into(), model: None, effort: None, images: &[] }
 }
 
 fn args_of(cmd: &Command) -> Vec<String> { cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect() }
@@ -215,7 +215,7 @@ fn saved_chat_resumes_only_the_explicit_provider_uuid_with_fresh_restricted_conf
     let image = crate::aether::images::ImageInput { media_type: "image/png", bytes: vec![137, 80, 78, 71] };
     let images = [image];
     let first_config = json!({"mcpServers":{"aether":{"command":"aether-tui","args":["--mcp-bridge","--pipe","aether-mcp-one","--token","FIRST-TURN-TOKEN"]}}});
-    let first = NativeRequest { system: "SYSTEM", prompt: "first turn", mcp_config: first_config.clone(), max_turns: 2, idle: Duration::from_secs(5).into(), model: None, effort: None, images: &images };
+    let first = NativeRequest { on_step: &|_| {}, system: "SYSTEM", prompt: "first turn", mcp_config: first_config.clone(), max_turns: 2, idle: Duration::from_secs(5).into(), model: None, effort: None, images: &images };
 
     let answer = runner.run_chat(&first, &cancel, &|_| {}, &session).unwrap();
     assert_eq!(answer.text, "answer");
@@ -223,7 +223,7 @@ fn saved_chat_resumes_only_the_explicit_provider_uuid_with_fresh_restricted_conf
 
     let resumed = NativeSession::new(session.observed());
     let second_config = json!({"mcpServers":{"aether":{"command":"aether-tui","args":["--mcp-bridge","--pipe","aether-mcp-two","--token","SECOND-TURN-TOKEN"]}}});
-    let second = NativeRequest { system: "SYSTEM", prompt: "second turn", mcp_config: second_config.clone(), max_turns: 2, idle: Duration::from_secs(5).into(), model: None, effort: None, images: &images };
+    let second = NativeRequest { on_step: &|_| {}, system: "SYSTEM", prompt: "second turn", mcp_config: second_config.clone(), max_turns: 2, idle: Duration::from_secs(5).into(), model: None, effort: None, images: &images };
     runner.run_chat(&second, &cancel, &|_| {}, &resumed).unwrap();
 
     let records: Vec<Value> = std::fs::read_to_string(dir.0.join("workspace").join("calls.jsonl")).unwrap()
@@ -498,6 +498,18 @@ fn the_idle_budget_stops_a_silent_cli() {
 }
 
 #[test]
+fn engine_feedback_claude_reports_each_tool_round_once_not_each_block() {
+    let (runner, dir) = fake("init(); tool('m1'); tool('m1'); tool('m2'); done('listo');");
+    let rounds = std::sync::Mutex::new(Vec::new());
+    let observe = |n| rounds.lock().unwrap().push(n);
+    let req = NativeRequest { on_step: &observe, ..request(&config(), 2, Duration::from_secs(20)) };
+    let (result, _) = run(&runner, &req, &AtomicBool::new(false));
+    assert_eq!(result.unwrap().text, "listo");
+    assert_eq!(rounds.into_inner().unwrap(), [1, 2]);
+    assert_gone(&dir);
+}
+
+#[test]
 fn more_tool_turns_than_the_limit_stop_the_cli_with_max_turns() {
     let (runner, dir) = fake("init(); tool('m1'); tool('m2'); tool('m3'); setTimeout(() => done('nunca'), 60000);");
     let (result, _) = run(&runner, &request(&config(), 2, Duration::from_secs(20)), &AtomicBool::new(false));
@@ -576,6 +588,7 @@ fn live_claude_native_answers_through_a_real_bridge() {
     let stop = std::sync::Arc::new(AtomicBool::new(false));
     let bridge = crate::aether::mcp_bridge::serve(&label, &token, std::sync::Arc::new(EchoHost), stop.clone()).unwrap();
     let req = NativeRequest {
+        on_step: &|_| {},
         system: "Eres un asistente breve. Solo puedes usar las herramientas MCP que ves.",
         prompt: "Llama a la herramienta mcp__aether__echo una sola vez y luego responde en una frase corta que incluya la palabra que devolvió.",
         mcp_config: crate::aether::mcp_bridge::mcp_config(&exe, &label, &token),
@@ -716,6 +729,7 @@ fn live_claude_native_with_the_full_tool_list_offers_only_aether_tools_and_no_to
     let stop = std::sync::Arc::new(AtomicBool::new(false));
     let bridge = crate::aether::mcp_bridge::serve(&label, &token, std::sync::Arc::new(FullHost(tools.clone())), stop.clone()).unwrap();
     let req = NativeRequest {
+        on_step: &|_| {},
         system: "Eres un asistente breve.",
         prompt: "Responde con una sola palabra: hola. No uses herramientas.",
         mcp_config: crate::aether::mcp_bridge::mcp_config(&exe, &label, &token),

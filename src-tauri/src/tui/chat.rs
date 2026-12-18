@@ -3077,6 +3077,17 @@ fn doing(activity: &Activity) -> (&'static str, Color) {
     if activity.cancelling { ("Cancelando", theme::AMBER) } else { phase(activity.state) }
 }
 
+impl crate::aether::EngineStep {
+    fn label(self, compact: bool) -> String {
+        match self {
+            Self::Model(n, max) if !compact => format!("Paso {n}/{max}"),
+            Self::Model(n, max) => format!("{n}/{max}"),
+            Self::Calls(n, max) if !compact => format!("Llamadas {n}/{max}"),
+            Self::Calls(n, max) => format!("Herr. {n}/{max}"),
+        }
+    }
+}
+
 /// The live row's spinner at `frame`: a quarter turn each, one cell wide (`◐` is the HUD's own glyph; `motion.rs`).
 fn spinner(frame: usize) -> &'static str {
     super::motion::spinner(frame as u64)
@@ -3110,11 +3121,20 @@ fn activity_line(activity: &Activity, width: usize) -> Line<'static> {
     let used: usize = spans.iter().map(Span::width).sum();
     let mut room = width.saturating_sub(used + MARGIN);
     let time = Span::styled(format!("  {}", elapsed(activity.secs)), quiet);
+    let compact = Span::styled("  ·  Ctrl+X", quiet);
+    if let Some(step) = activity.step {
+        let space = room.saturating_sub(time.width() + if activity.cancelling { 0 } else { compact.width() });
+        let full = format!("  {}", step.label(false));
+        let label = if cells(&full) <= space { full } else { format!("  {}", step.label(true)) };
+        if cells(&label) <= room {
+            room -= cells(&label);
+            spans.push(Span::styled(label, base().fg(theme::NEUTRAL)));
+        }
+    }
     if time.width() <= room {
         room -= time.width();
         spans.push(time);
         let cancel = Span::styled("  ·  Ctrl+X para cancelar", quiet);
-        let compact = Span::styled("  ·  Ctrl+X", quiet);
         if !activity.cancelling {
             if let Some(progress) = &activity.progress {
                 let engine = progress.split(" · ").next().unwrap_or(progress);
@@ -3128,7 +3148,7 @@ fn activity_line(activity: &Activity, width: usize) -> Line<'static> {
                 }
             }
             if cancel.width() <= room { spans.push(cancel); }
-            else if activity.progress.is_some() && compact.width() <= room { spans.push(compact); }
+            else if (activity.progress.is_some() || activity.step.is_some()) && compact.width() <= room { spans.push(compact); }
         }
     }
     Line::from(spans)
