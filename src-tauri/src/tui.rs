@@ -4018,19 +4018,12 @@ fn render_rail(frame: &mut Frame, p: &layout::Panels, state: &State, content: &C
         chat::render(frame, chat_area, panel);
     }
     let input_box = render_input_box(frame, p.input, focus);
-    // The key hints under it, quiet: the key a little brighter than its word, no caps.
+    // The key hints under it, as every other key bar says them: each key in its cap, its word quiet (chat-mejoras S1).
     let hints_y = input_box.y + input_box.height;
     if hints_y < frame.area().y + frame.area().height {
         let bar = if alone && bar == shortcuts::BAR_ENTRADA { shortcuts::BAR_CONCENTRACION } else { bar };
-        let mut spans = Vec::new();
-        for hint in bar {
-            if !spans.is_empty() {
-                spans.push(Span::raw("    "));
-            }
-            spans.push(Span::styled(hint.cap, Style::new().fg(theme::NEUTRAL)));
-            spans.push(Span::styled(format!(" {}", hint.word), Style::new().fg(theme::MUTED)));
-        }
-        frame.render_widget(Paragraph::new(Line::from(spans)), Rect::new(input_box.x + 2, hints_y, input_box.width.saturating_sub(2), 1));
+        let room = input_box.width.saturating_sub(2);
+        frame.render_widget(Paragraph::new(Line::from(keybar::spans(bar, usize::from(room)))), Rect::new(input_box.x + 2, hints_y, room, 1));
     }
     render_right(frame, p.quota, quota, content, panel);
 }

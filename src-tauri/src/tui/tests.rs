@@ -7442,7 +7442,7 @@ fn the_rail_interface_draws_no_hud_row_and_no_box_but_the_inputs_and_says_nothin
     assert!(rows[1..14].iter().filter(|row| right(row).contains('▀') || right(row).contains('▄')).count() >= 10, "{rail}");
     assert!(rows[16..].iter().any(|row| right(row).contains("Claude")), "{rail}");
     assert!(!rail.contains("Observador") && !rail.contains("sin señal"), "the observer's state is the classic bar's: {rail}");
-    assert!(rows[42].contains("i escribir"), "the key hints under the box: {:?}", rows[42]);
+    assert!(rows[42].contains(" i  escribir"), "the key hints under the box, each key in its cap: {:?}", rows[42]);
     for screen in [&classic, &narrow] {
         let hud = screen.lines().next().unwrap();
         assert!(hud.starts_with(" ✦ AETHER │  Observador"), "{screen}");
@@ -7561,16 +7561,16 @@ fn concentration_draws_the_conversation_and_its_composer_and_nothing_else() {
     let (typing, plan, navigating) = (draw(Focus::Input, false), draw(Focus::Input, true), draw(Focus::Navigation, false));
     let _ = layout::columns::select(layout::columns::Preset::Conversation);
     interface::set(interface::Interface::Classic);
-    for hidden in ["AGENTES", "CUOTAS", "✦ Aether", "Enter envía"] {
+    for hidden in ["AGENTES", "CUOTAS", "✦ Aether", "Enter  envía"] {
         assert!(!typing.contains(hidden), "{hidden} is hidden: {typing}");
     }
     assert!(!typing.lines().take(30).any(|row| row.contains('│') || row.contains('─')), "no line but the composer's: {typing}");
-    assert!(typing.contains("F7 columnas"), "{typing}");
+    assert!(typing.contains(" F7  columnas"), "{typing}");
     let top = typing.lines().find(|row| row.contains('╭')).unwrap();
     let (left, right) = (top.chars().take_while(|c| *c != '╭').count(), top.chars().skip_while(|c| *c != '╮').skip(1).count());
     assert_eq!((left, right), (1, 1), "the composer takes the screen: {left} and {right} columns beside it");
     assert!(plan.lines().next().unwrap().contains("PLAN"), "what AETHER may do is never hidden: {plan}");
-    assert!(navigating.contains("i escribir"), "with the keys out of the composer, their hints are there: {navigating}");
+    assert!(navigating.contains(" i  escribir"), "with the keys out of the composer, their hints are there: {navigating}");
 }
 
 /// 2026-12-14: «el aspecto del chat ahora mismo esta fijo, aether no utiliza todo el espacio que se le da para el chat».
@@ -7950,7 +7950,7 @@ fn in_the_rail_the_composer_attach_and_model_controls_respond_to_clicks() {
             run_loop_chat(&mut terminal, one_at_a_time(|| Ok(queue.pop_front().unwrap_or_else(|| Some(ctrl_c())))), || None, |_| None, Some(panel), || {}, || {}).unwrap();
             screen(&terminal)
         };
-        let (ax, ay) = spot("+ Adjuntar");
+        let (ax, ay) = spot("+  Adjuntar");
         attachments::dialog::choose(Ok(vec![picture.to_string_lossy().into_owned()]));
         let attached = run_script(click(ax, ay));
         assert!(attached.contains("[Image #1]"), "{w}x{h}: clicking + Adjuntar attaches the file chosen\n{attached}");
