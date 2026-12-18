@@ -23,6 +23,12 @@ El intervalo no incluye las respuestas intercaladas de AETHER ni el turno en que
 Si encargas esos mensajes a otro agente, revisa el historial adjunto en la confirmación:
 se conserva el orden de tus correcciones y no se trasladan aprobaciones anteriores.
 
+Si no quieres adjuntar el historial, dilo en la petición: «Crea una misión para
+revisar README.md sin pasarle todo el historial». Una exclusión no solicita ese
+intervalo. Para compartir menos, separa las instrucciones: «No adjuntes todo el
+historial. Usa mis dos últimos mensajes». Esto controla el adjunto automático;
+no borra los mensajes recientes del chat. Revisa también el resumen de la misión.
+
 Para comprobar una cita, pide el original. La herramienta interna `conversation_recall` empieza en `offset: 0` y avanza por caracteres Unicode según `nextOffset` hasta `null`. `chat_history` sirve para una inspección más amplia. Si los originales no están completos, AETHER no debe afirmar que los recuperó todos ni delegar el conjunto como si estuviera íntegro. Acota la petición si es demasiado extensa. Una corrección posterior prevalece sobre el plan anterior.
 
 ## Qué viaja al cambiar de motor

@@ -19,18 +19,35 @@ pub(in crate::aether) enum Range {
 impl Range {
     pub(in crate::aether) fn parse(user: &str) -> Option<Self> {
         let lower = user.to_lowercase().replace('ú', "u");
-        let words: Vec<_> = lower
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|s| !s.is_empty())
-            .collect();
-        let phrase = |s: &str| {
+        // A mention after "sin pasarle" or "no adjuntes nada de" is not consent
+        // to copy that range. Keep the exclusion through intervening words, but
+        // allow a separate instruction to ask for a smaller selection.
+        let mut words = Vec::new();
+        let mut excluded = Vec::new();
+        for clause in lower.split(['.', ';', '?', '!', '\n']) {
+            let mut negative = false;
+            for word in clause.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()) {
+                match word {
+                    "pero" | "but" => negative = false,
+                    "no" | "sin" | "nunca" | "excepto" | "omite" | "excluye" | "ignora"
+                    | "without" | "not" | "never" | "except" | "omit" | "exclude" | "ignore" => negative = true,
+                    "t" if words.last() == Some(&"don") => negative = true,
+                    _ => {}
+                }
+                words.push(word);
+                excluded.push(negative);
+            }
+        }
+        let mentions = |s: &str, include_excluded: bool| {
             words
                 .windows(s.split_whitespace().count())
-                .any(|w| w.iter().copied().eq(s.split_whitespace()))
+                .enumerate()
+                .any(|(i, w)| (include_excluded || !excluded[i]) && w.iter().copied().eq(s.split_whitespace()))
         };
         // An instruction relayed to an existing agent may refer to that agent's chat.
         let relay = ["dile al agente", "pídele al agente", "pidele al agente", "tell the agent"]
-            .iter().any(|s| phrase(s));
+            .iter().any(|s| mentions(s, true));
+        let phrase = |s: &str| mentions(s, false);
         let count = |word: &str| match word {
             "dos" | "two" => Some(2),
             "tres" | "three" => Some(3),
@@ -41,6 +58,7 @@ impl Range {
         // Match explicit ownership before the generic "últimos N mensajes" rule.
         // A negated or relayed selector must not fall through to an answer range.
         for i in 0..words.len() {
+            if excluded[i] { continue; }
             let n = match &words[i..] {
                 ["mi", "mensaje", "anterior", ..] | ["mi", "ultimo" | "anterior", "mensaje", ..]
                 | ["my", "previous" | "last", "message", ..] => 1,
@@ -48,11 +66,7 @@ impl Range {
                 | ["mis", n, "mensajes", "anteriores", ..] | ["my", "last" | "previous", n, "messages", ..] => count(n)?,
                 _ => continue,
             };
-            let negated = matches!(&words[..i],
-                [.., "no" | "sin" | "excepto" | "without" | "not" | "except"]
-                | [.., "no" | "sin" | "nunca" | "without" | "not" | "never", _]
-                | [.., "no" | "nunca", "le" | "les" | "me", _] | [.., "don", "t", _]);
-            return (!relay && !negated).then_some(Self::UserMessages(n));
+            return (!relay).then_some(Self::UserMessages(n));
         }
         if [
             "todo lo que hablamos",
@@ -69,6 +83,7 @@ impl Range {
             return Some(Self::All);
         }
         for (i, noun) in words.iter().enumerate() {
+            if excluded[i] { continue; }
             let proposals = matches!(*noun, "propuestas" | "proposals");
             if !proposals && !matches!(*noun, "respuestas" | "mensajes" | "answers" | "replies") {
                 continue;
@@ -407,6 +422,26 @@ mod tests {
         let private = [(1, "aether".into(), "private".into())];
         let s = Selection::select(Range::Previous, None, None, &[], &private).unwrap();
         assert!(s.for_handoff(None).unwrap_err().contains("privados"));
+    }
+
+    #[test]
+    fn exclusion_is_not_a_request_for_a_history_range() {
+        for text in [
+            "No adjuntes nada de mis últimos dos mensajes",
+            "Crea una misión sin pasarle todo el historial",
+            "Do not send anything from my previous message",
+            "Don't include the entire conversation",
+            "No uses las dos últimas propuestas",
+            "Sin copiar tus últimas dos respuestas",
+            "No le pases lo anterior",
+            "Ignora mi mensaje anterior",
+        ] {
+            assert!(Range::parse(text).is_none(), "{text}");
+        }
+        // A separate instruction can still ask for a smaller, explicit range.
+        assert!(matches!(Range::parse("No adjuntes todo el historial. Usa mis dos últimos mensajes."), Some(Range::UserMessages(2))));
+        assert!(matches!(Range::parse("No cambies nada; resume todo el historial."), Some(Range::All)));
+        assert!(matches!(Range::parse("Aplica las dos últimas propuestas sin editar archivos."), Some(Range::Proposals(2))));
     }
 
     #[test]
