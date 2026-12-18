@@ -3,7 +3,7 @@
 //! `t-` ref the supervised actions take. Explicit safe local instructions reuse the supervised execution path without
 //! asking the user to authorize the same instruction twice; model proposals and permission answers still ask.
 use crate::aether::protocol::Call;
-use crate::aether::{Aether, AetherEvent, ToolOutcome};
+use crate::aether::{shared_images, Aether, AetherEvent, ToolOutcome};
 use crate::assistant::actions::{targets, ActionOutcome, Proposal, RawProposal, ACTION_KILL};
 use crate::assistant::clean;
 use crate::terminal::gentle_profiles::ProfileInfo;
@@ -102,15 +102,50 @@ impl Aether {
         }
         match super::global::parse_scope(call) {
             Ok(super::global::TargetScope::Single) => {}
+            // A message to several agents never carries images: they are shared with one agent, on its own card.
+            Ok(_) if !self.turn_images.lock().unwrap().is_empty() => {
+                return self.refuse("message_agent", "las imágenes adjuntas solo se comparten con un agente a la vez; envíaselas a cada uno por separado");
+            }
             Ok(scope) => return self.plan_global_message(call, scope, always_ask),
             Err(why) => return self.refuse("message_agent", &why),
         }
         let target = match self.call_target("message_agent", call) { Ok(t) => t, Err(refused) => return refused };
         let mission_target = target.strip_prefix("t-").is_some_and(|id| self.missions.lock().unwrap().iter().any(|m| m.hosted == id));
+        let images = self.turn_images.lock().unwrap().clone();
+        let text = call.text("text");
+        if !images.is_empty() && !crate::assistant::actions::clean_message(&text).is_empty() {
+            let shared = match self.share_images(&target, &images) { Ok(s) => s, Err(why) => return self.refuse("message_agent", &why) };
+            let payload = shared_images::forwarded_text(&crate::assistant::actions::clean_message(&text), &shared);
+            if payload.chars().count() > crate::assistant::actions::MAX_PAYLOAD_CHARS {
+                for s in &shared { let _ = std::fs::remove_file(&s.path); }
+                return self.refuse("message_agent", &format!("el mensaje con las rutas de las imágenes supera {} caracteres; acórtalo", crate::assistant::actions::MAX_PAYLOAD_CHARS));
+            }
+            return self.act_sharing(RawProposal {
+                title: "Mensaje a un agente".into(), target_session: target, action: "term_write".into(),
+                payload, explanation: "Pedido por el usuario en el chat, con sus imágenes adjuntas".into(), launch: Default::default(),
+            }, &shared);
+        }
         self.act_with(RawProposal {
             title: "Mensaje a un agente".into(), target_session: target, action: "term_write".into(),
             payload: call.text("text"), explanation: "Pedido por el usuario en el chat".into(), launch: Default::default(),
         }, None, vec![], always_ask || mission_target || call.args.get("instruction").is_some())
+    }
+
+    /// Copies of this turn's images in the folder of the agent `target` (a `t-` ref) points at: its mission's, which
+    /// outlives a `/restart`, or its terminal's. Folders whose mission or terminal is gone are removed first.
+    fn share_images(&self, target: &str, images: &[(usize, crate::aether::images::ImageInput)]) -> Result<Vec<shared_images::Shared>, String> {
+        let hosted = target.strip_prefix("t-").unwrap_or(target);
+        let (key, live_missions) = {
+            let missions = self.missions.lock().unwrap();
+            let key = missions.iter().rev().find(|m| m.hosted == hosted && !m.discarded)
+                .map_or_else(|| shared_images::terminal_key(hosted), |m| shared_images::mission_key(&m.request.id));
+            (key, missions.iter().filter(|m| !m.discarded).map(|m| shared_images::mission_key(&m.request.id)).collect::<Vec<_>>())
+        };
+        let list = self.assistant.terminals().and_then(|t| t.list().ok()).unwrap_or_default();
+        let live_terminals: Vec<String> = list.iter().filter(|s| s.alive).map(|s| shared_images::terminal_key(&s.id)).collect();
+        let base = shared_images::base();
+        shared_images::sweep(&base, &|name| name == key || live_missions.iter().any(|k| k == name) || live_terminals.iter().any(|k| k == name));
+        shared_images::share(&base, &key, images)
     }
 
     /// A typed instruction is already authorized, but only in a canonical saved workspace, to an observed agent that
@@ -122,6 +157,8 @@ impl Aether {
         if super::global::is_global_selector(&call.text("target")) || call.args.get("targets").is_some_and(|v| !v.is_null()) {
             return None;
         }
+        // Images go only with a message the user confirms, naming their copies (`message_agent_with`).
+        if !self.turn_images.lock().unwrap().is_empty() { return None; }
         let text = call.text("text");
         // Inspect the original input, not a cleaned version that could hide shell/control syntax.
         if !policy::is_task_text(&text) || crate::assistant::actions::clean_message(&text).contains(crate::aether::mission_question::PREFIX) { return None; }

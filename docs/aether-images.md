@@ -43,10 +43,22 @@ El lector de modelo recibe hasta 4000 caracteres de la pregunta y no usa herrami
 - Los pegados de imagen se materializan como PNG en `pastes` bajo el [directorio de datos](installation.md). Un chat guardado puede asociar los bytes aceptados a la fila original del usuario. El marcador `[Imagen #N]` de la transcripción no es una ruta al archivo.
 - Las copias que determinadas CLI necesitan como archivo para la llamada son temporales. El envío a un proveedor no se deshace al quitar la imagen del chat.
 
+### Reenviar imágenes a un agente o una misión
+
+Si pides a AETHER que pase tu mensaje a un agente vivo (`message_agent`), las imágenes aceptadas de ese mensaje van **por ruta**: un agente en terminal solo recibe texto.
+
+- AETHER escribe su propia copia de los bytes ya validados, no vuelve a leer tu archivo, en `aether-shared-images` dentro del directorio temporal del sistema: una carpeta `m-<misión>` por misión, que sobrevive a un `/restart`, o `t-<terminal>` para un agente sin misión. Cada copia se llama `aether-image-<N>-<etiqueta>.<ext>` y conserva el número `[Imagen #N]` de tu mensaje.
+- El mensaje enviado añade, en la misma línea, «Imágenes adjuntas por el usuario; ábrelas desde estas rutas…» con cada `[Imagen #N] <ruta>`. Tu ruta original no se envía.
+- La tarjeta de confirmación muestra esas rutas en **Imágenes compartidas**. Un mensaje con imágenes **siempre pide confirmación**, aunque tengas activado el envío automático. La auditoría guarda el mensaje con las rutas.
+- Las rutas cuentan dentro del límite de 2000 caracteres del mensaje. Si no caben, AETHER lo rechaza y borra las copias.
+- La carpeta dura lo que la misión: se borra con `/discard`, y la de una terminal se borra al detenerla, reiniciarla u olvidarla. Cada vez que se comparten imágenes, AETHER borra antes las carpetas cuya misión ya no existe o cuya terminal ya no está viva. Si rechazas la tarjeta, las copias siguen en la carpeta hasta ese momento.
+- Un mensaje para varios agentes (`all` o `targets`) no lleva imágenes: AETHER lo rechaza y te pide enviarlas a cada agente por separado.
+- El agente necesita permiso para leer el directorio temporal. Si su entorno aislado no lo permite, no podrá abrir la ruta.
+
 ### Cómo se transportan
 
 Anthropic Messages y Claude Code usan bloques de imagen; OpenAI API y los motores compatibles usan partes `image_url`. Codex CLI recibe archivos temporales mediante `--image`. AGY y OpenCode sobre ACP requieren soporte de bloques de imagen. DeepSeek puede recibir bloques de imagen en su ruta nativa según el modelo.
 
 Una [captura de ventana](aether-computer-use.md) devuelta por una herramienta es distinta del adjunto de usuario. Se mantiene en memoria solo durante el turno, con un máximo de 384 KiB por imagen y un límite de 1 MiB por mensaje del puente MCP. La capacidad para aceptar adjuntos no implica que un modelo admita imágenes como **resultado de una herramienta**.
 
-Código: [carga de archivos](../src-tauri/src/aether/images.rs), [visión](../src-tauri/src/assistant/vision.rs), [lectores](../src-tauri/src/assistant/image_reader.rs), [caché de lectura](../src-tauri/src/aether/image_reading.rs) y [portapapeles](../src-tauri/src/tui/clipboard.rs).
+Código: [carga de archivos](../src-tauri/src/aether/images.rs), [copias compartidas](../src-tauri/src/aether/shared_images.rs), [visión](../src-tauri/src/assistant/vision.rs), [lectores](../src-tauri/src/assistant/image_reader.rs), [caché de lectura](../src-tauri/src/aether/image_reading.rs) y [portapapeles](../src-tauri/src/tui/clipboard.rs).
