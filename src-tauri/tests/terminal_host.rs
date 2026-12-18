@@ -8,6 +8,7 @@
 use agent_radar_lib::terminal::base64;
 use agent_radar_lib::terminal::client::{ClientConfig, TermEvent, TerminalClient};
 use agent_radar_lib::terminal::protocol::{read_host_info, ExpectedOwner, HostInfo};
+use agent_radar_lib::terminal::trust::ENV_DISABLE_WRITES;
 use agent_radar_lib::terminal::{host_file, ENV_ALLOW_TEST_SHELL, ENV_DIR, ENV_IDLE_MS, HOST_FLAG};
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -42,6 +43,7 @@ impl Scratch {
             host_env: vec![
                 (ENV_ALLOW_TEST_SHELL.to_string(), "1".to_string()),
                 (ENV_IDLE_MS.to_string(), idle_ms.to_string()),
+                (ENV_DISABLE_WRITES.to_string(), "1".to_string()),
             ],
         }
     }
@@ -905,7 +907,7 @@ fn cli_programs_start_from_the_host_path_and_resume_passes_only_a_validated_id()
     let cfg = ClientConfig {
         exe: PathBuf::from(EXE),
         base_dir: scratch.dir.clone(),
-        host_env: vec![(ENV_IDLE_MS.to_string(), "2000".to_string()), ("PATH".to_string(), path)],
+        host_env: vec![(ENV_IDLE_MS.to_string(), "2000".to_string()), (ENV_DISABLE_WRITES.to_string(), "1".to_string()), ("PATH".to_string(), path)],
     };
     let events: Events = Arc::new(Mutex::new(Vec::new()));
     let sink = events.clone();
