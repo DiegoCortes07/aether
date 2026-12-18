@@ -136,6 +136,38 @@ fn memory_search_returns_provenance_rows_and_a_note_about_staleness_and_contradi
 }
 
 #[test]
+fn memory_search_recovers_a_smaller_page_only_after_a_size_refusal() {
+    struct SizedPage { fits: usize, limits: Mutex<Vec<usize>> }
+    impl MemoryClient for SizedPage {
+        fn search(&self, project: &str, query: &str, limit: usize) -> Result<Page, MemFailure> {
+            assert_eq!((project, query), ("proj-a", "q"));
+            self.limits.lock().unwrap().push(limit);
+            if limit > self.fits { return Err(MemFailure::TooLarge); }
+            Ok(page(vec![row(7, "Decisión", "violeta")]))
+        }
+        fn context(&self, _: &str) -> Result<MemContext, MemFailure> { panic!("never broaden a search") }
+    }
+    for (limit, fits, expected) in [(5, 3, vec![5, 3]), (10, 1, vec![10, 3, 1]), (2, 0, vec![2, 1]), (1, 0, vec![1])] {
+        let client = Arc::new(SizedPage { fits, limits: Mutex::new(vec![]) });
+        let r = rig(&[r#"{"say":"ok"}"#], none());
+        r.aether.set_memory_client(client.clone());
+        let out = mem(&r, "memory_search", serde_json::json!({"project":"proj-a","query":"q","limit":limit}));
+        assert_eq!(*client.limits.lock().unwrap(), expected);
+        if fits == 0 {
+            assert_eq!(out["state"], "unavailable");
+            assert_eq!(out["reason"], MemFailure::TooLarge.message());
+            assert!(out.get("rows").is_none());
+        } else {
+            assert_eq!(out["state"], "partial");
+            assert_eq!(out["truncated"], true);
+            assert_eq!(out["project"], "proj-a");
+            assert_eq!(out["rows"][0]["id"], 7);
+            assert_eq!(out["rows"][0]["content"], "violeta");
+        }
+    }
+}
+
+#[test]
 fn memory_search_caps_the_limit_between_one_and_ten() {
     let fake = FakeMemory::new(Ok(page(vec![])), Ok(ctx("")));
     let r = mem_rig(&fake);
@@ -226,6 +258,8 @@ fn every_engram_failure_is_unavailable_with_its_own_fixed_message_and_the_turn_g
             assert_eq!(out["origin"], "engram:memory");
             assert!(out.get("rows").is_none() && out.get("available_projects").is_none());
         }
+        let searches = fake.calls().into_iter().filter(|s| s.starts_with("search:")).count();
+        assert_eq!(searches, if matches!(failure, MemFailure::TooLarge) { 3 } else { 1 }, "{failure:?}");
     }
     let fake = FakeMemory::new(Err(MemFailure::Unavailable), Err(MemFailure::Unavailable));
     let r = rig(&[

@@ -17,6 +17,8 @@ Para saber **qué se decidió**, busca el mensaje o recuerdo de origen. Para sab
 
 `memory_status` diagnostica disponibilidad y `memory_projects` obtiene metadatos. Solo una correspondencia de directorio exacta, única y no parcial permite a `/memory` consultar `memory_context` o `memory_search`. `memory_observation` requiere un identificador entero positivo y comprueba que la fila pertenezca al mismo proyecto. No hay búsqueda implícita en todos los proyectos.
 
+Si la respuesta de `memory_search` supera el límite de tamaño, Aether repite la misma consulta en el mismo proyecto con menos resultados: hasta tres y, si hace falta, uno. Nunca aumenta el límite solicitado. Si recupera datos, los marca como `partial` y `truncated: true`. Si ni un solo resultado cabe, informa `unavailable`. Esta reducción no se aplica a la lectura de una observación completa.
+
 ## Guardar una decisión
 
 Pide expresamente que se guarde un resumen corto. Por ejemplo: «Guarda en la memoria de este proyecto la decisión de mantener las guías de uso en español». Revisa en la tarjeta el proyecto, el tipo, el título y el texto depurado. `memory_save` admite `decision`, `pattern` o `discovery` y una clave de tema opcional.
