@@ -86,7 +86,7 @@ const SHAPE: &str = r#""handoff":{"objective":"…","context":"…","constraints
 /// (`assistant::policy`): beside a credential word elsewhere in the document they would turn a confirmation into a refusal.
 pub(crate) const FRAME: &str = "Este encargo dice qué se busca y por qué, y reúne lo que puede ayudarte. Cómo lograrlo lo decides tú: explora, cuestiona lo que haga falta y elige el camino que dé el mejor resultado. Respeta lo que el usuario pidió de forma explícita, las condiciones de `constraints` y el cierre de `finish`; si hay `acceptance`, con eso se revisará el resultado. Lo demás es contexto para decidir mejor, no una receta.";
 /// Added to the frame when the user's own request is attached.
-pub(crate) const FRAME_REQUEST: &str = " `user_request` contiene el mensaje original de este turno, no todo el historial. Ese mensaje prevalece sobre este resumen.";
+pub(crate) const FRAME_REQUEST: &str = " `user_request` contiene el mensaje original de este turno, no todo el historial. Si alude a algo que no consta en el encargo, no inventes pasos ni permisos. Ese mensaje prevalece sobre este resumen.";
 /// Added after it when that request reads as explicit steps (`has_explicit_steps`, a heuristic: hence «parece»).
 /// The frame's last words sit right before the objective, and the launch gate reads a word such as «tokens» by the
 /// three words before it: «su» there would make a count of model tokens read as somebody's credential.
@@ -336,6 +336,8 @@ pub(crate) struct Handoff {
     request: Option<String>,
     steps: bool,
     markdown: String,
+    /// Byte range of AETHER's own closing words, never a match inside quoted history.
+    finish: std::ops::Range<usize>,
 }
 
 /// Which of AETHER's own additions a writing of the document carries: the line that closes `constraints`, the line that
@@ -453,6 +455,7 @@ impl Handoff {
             request: None,
             steps: false,
             markdown: String::new(),
+            finish: 0..0,
         };
         handoff.render();
         Ok(handoff)
@@ -467,8 +470,8 @@ impl Handoff {
     /// can be named like a risk: either is left out, and the verdict is the one the model's own words earn.
     fn render(&mut self) {
         let mut full = vec![false; self.mentions.len()];
-        let verdict = policy::danger(&self.document(Own::default(), &full));
-        let same = |own: Own, full: &[bool]| policy::danger(&self.document(own, full)) == verdict;
+        let verdict = policy::danger(&self.document(Own::default(), &full).0);
+        let same = |own: Own, full: &[bool]| policy::danger(&self.document(own, full).0) == verdict;
         // Each one is tried on top of the ones already kept.
         let protections = same(Own { protections: true, ..Own::default() }, &full);
         let plan_line = !self.brief[4].trim().is_empty() && same(Own { protections, plan_line: true, project: false }, &full);
@@ -478,12 +481,12 @@ impl Handoff {
             full[at] = true;
             full[at] = same(own, &full);
         }
-        self.markdown = self.document(own, &full);
+        (self.markdown, self.finish) = self.document(own, &full);
     }
 
     /// The whole document, with the fixed lines and facts of AETHER's that `own` names and with each mentioned agent in
     /// its full or its plain form. A section with nothing to say is left out.
-    fn document(&self, own: Own, full: &[bool]) -> String {
+    fn document(&self, own: Own, full: &[bool]) -> (String, std::ops::Range<usize>) {
         let [objective, context, constraints, format, plan, acceptance] = &self.brief;
         let mut markdown = format!("# AETHER handoff\n\n{FRAME}");
         if self.request.is_some() {
@@ -521,14 +524,18 @@ impl Handoff {
             say("public_web_research", WEB_RESEARCH_GUIDANCE);
         }
         // AETHER's own words, the same for every mission: how the work must be left so its branch can be integrated.
-        say("finish", FINISH);
+        markdown.push_str("## finish\n\n");
+        let start = markdown.len();
+        markdown.push_str(FINISH);
+        let finish = start..markdown.len();
+        markdown.push_str("\n\n");
         markdown.push_str(&self.evidence);
         if let Some(request) = &self.request {
             let longest = request.split(|c| c != '~').map(str::len).max().unwrap_or(0);
             let fence = "~".repeat((longest + 1).max(3));
-            markdown.push_str(&format!("## user_request\n\nPetición original del usuario. Si alude a algo que no consta en el encargo, no inventes pasos ni permisos. Conserva sus requisitos y criterios; el resumen no los sustituye ni amplía los permisos de la misión. El cierre genérico no autoriza ninguna acción que el usuario haya prohibido. Al informar el resultado, identifica los entregables y comprobaciones que observaste, y qué requisito o decisión sigue pendiente. No presentes como aprobadas las pruebas que no ejecutaste.\n\n{fence}\n{request}\n{fence}\n"));
+            markdown.push_str(&format!("## user_request\n\nPetición original del usuario. Conserva sus requisitos y criterios; el resumen no los sustituye ni amplía los permisos de la misión. El cierre genérico no autoriza ninguna acción que el usuario haya prohibido. Al informar el resultado, identifica los entregables y comprobaciones que observaste, y qué requisito o decisión sigue pendiente. No presentes como aprobadas las pruebas que no ejecutaste.\n\n{fence}\n{request}\n{fence}\n"));
         }
-        markdown
+        (markdown, finish)
     }
 
     /// Attach only the original user turn supplied by the engine, never a model argument.
@@ -564,18 +571,11 @@ impl Handoff {
     /// The same handoff for a mission that works directly on a folder without Git: its finish section carries the folder
     /// words instead of the branch, commit and integration ones.
     fn for_folder(&self) -> Self {
-        let (branch, folder) = (format!("## finish
-
-{FINISH}
-
-"), format!("## finish
-
-{FOLDER_FINISH}
-
-{TASK_DONE_INSTRUCTION}
-
-"));
-        Self { markdown: self.markdown.replacen(&branch, &folder, 1), ..self.clone() }
+        let words = format!("{FOLDER_FINISH}\n\n{TASK_DONE_INSTRUCTION}");
+        let mut folder = self.clone();
+        folder.markdown.replace_range(self.finish.clone(), &words);
+        folder.finish.end = folder.finish.start + words.len();
+        folder
     }
 }
 
@@ -594,6 +594,22 @@ fn declares_task_done_instruction_replaces_branch_instructions_in_folder_handoff
     // Only the finish section changes: the branch, commit and integration words give way to the folder ones.
     assert_eq!(handoff.for_folder().markdown(), handoff.markdown().replacen(&branch, &folder, 1));
     assert!(handoff.for_folder().markdown().contains(&folder) && !handoff.for_folder().markdown().contains("RAMA LISTA PARA INTEGRAR"));
+}
+
+#[cfg(test)]
+#[test]
+fn folder_finish_leaves_quoted_handoffs_and_the_current_turn_untouched() {
+    let quote = format!("Ejemplo anterior:\n\n## finish\n\n{FINISH}\n\nFin del ejemplo.");
+    let request = format!("Revisa este ejemplo sin ejecutarlo:\n\n{quote}");
+    let handoff = Handoff::build_unrecorded(HandoffBrief {
+        objective: "Explicar las diferencias".into(), context: quote.clone(), ..Default::default()
+    }, Path::new("."), None).unwrap().with_user_request(&request).unwrap();
+    let folder = handoff.for_folder();
+    let text = folder.markdown();
+    assert!(text.contains(&format!("## context\n\n{quote}\n\n## constraints")));
+    assert!(text.contains(&format!("## finish\n\n{FOLDER_FINISH}\n\n{TASK_DONE_INSTRUCTION}\n\n## user_request")));
+    assert!(text.ends_with(&format!("\n~~~\n{request}\n~~~\n")));
+    assert_eq!(text.matches(FINISH).count(), 2);
 }
 
 #[cfg(test)]
