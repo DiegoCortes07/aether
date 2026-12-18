@@ -64,6 +64,7 @@ mod chat_session;
 mod chat_history;
 /// The images a chat message carries (aether-documents-and-images S4): loaded, checked and shaped for each wire.
 pub mod images;
+pub(crate) mod shared_images;
 /// The same images in words, for a model that cannot see them.
 mod image_reading;
 /// Set only by the live evaluation (`eval_live`): session reads use the real native stores, as outside tests.
