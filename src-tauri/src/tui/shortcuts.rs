@@ -193,6 +193,7 @@ pub(crate) const SHORTCUTS: &[Shortcut] = &[
     row("q / Esc", HISTORIAL, "salir a la pantalla en vivo"),
     row("Ctrl+C", HISTORIAL, "salir a la pantalla en vivo y enviar Ctrl+C al programa"),
     row("rueda", TERMINAL, "el historial de la terminal (si el programa no pidió el ratón; si lo pidió, se le envía)"),
+    row("Ctrl+↑ / Ctrl+↓", TERMINAL, "desplazar la terminal, como la rueda (↑ / ↓ solas son del programa)"),
     row("arrastrar", TERMINAL, "seleccionar y copiar texto de la terminal"),
     row("clic derecho", TERMINAL, "pegar el portapapeles en la terminal"),
     row("↑ / ↓", AYUDA, "desplazar una línea"),

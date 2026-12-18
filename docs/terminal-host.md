@@ -31,7 +31,9 @@ En una terminal adjunta, `Ctrl+B` es el prefijo del panel. `Ctrl+B ?` muestra ay
 | `Ctrl+B Ctrl+B` | Envía un `Ctrl+B` literal al proceso hijo. |
 | `Ctrl+]` | Separa la vista y vuelve al panel anterior, incluso cuando el foco estaba en el chat. |
 
-Sin el prefijo, las teclas se envían al proceso hijo (incluido `Ctrl+C`). En pantallas demasiado pequeñas el panel no cambia el tamaño del PTY hasta tener espacio. `Ctrl+B` más una tecla desconocida no la envía al hijo: mira la ayuda `?`.
+La **rueda** y **Ctrl+↑/↓** desplazan la terminal enfocada: su historial si el programa usa la pantalla normal, o el propio programa si ocupa la pantalla completa. `↑`/`↓` solas siempre son del programa (en un agente, sus mensajes enviados).
+
+Sin el prefijo, las demás teclas se envían al proceso hijo (incluido `Ctrl+C`). En pantallas demasiado pequeñas el panel no cambia el tamaño del PTY hasta tener espacio. `Ctrl+B` más una tecla desconocida no la envía al hijo: mira la ayuda `?`.
 
 El host elige el shell interactivo disponible, no una orden shell genérica para reanudar agentes. En Windows usa PowerShell/ConPTY y puede resolver CLIs instalados; en Linux usa Bash o Zsh bajo PTY (si `$SHELL` no apunta a un ejecutable absoluto admitido, prueba Bash y luego `/bin/sh`). `fish` y `pwsh` no forman parte de la selección de consola soportada. Los marcadores de proceso que permiten asociar una sesión usan los wrappers instalados `claude`, `codex`, `opencode` y `agy`; una ruta directa o alias propio puede ejecutar el CLI sin producir ese marcador. Gentle Shell también puede relacionarse por sus archivos de sesión. Esto no impide que trabajes en una consola, pero puede dejar la asociación del radar sin resolver.
 

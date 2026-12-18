@@ -545,7 +545,7 @@ fn z_zooms_the_pane_and_again_brings_the_chat_back() {
 
 #[test]
 fn reliability_wheel_over_alt_screen_delegates_to_the_child_without_stealing_mouse_reports() {
-    let sessions = vec![session("t1", "gentle-shell", true)];
+    let sessions = vec![session("t1", "codex", true)];
     let host = FakeHost::start(sessions.clone(), &[("t1", b"\x1b[?1049hready")]);
     let mut view = drawn_view(&host, &sessions, "ready");
     assert_eq!(view.current().history(), 0, "alternate buffer has no local history");
@@ -572,6 +572,58 @@ fn reliability_wheel_over_alt_screen_delegates_to_the_child_without_stealing_mou
     let mut forwarded = pages;
     forwarded.push(b"\x1b[<64;5;3M".to_vec());
     assert!(host.wait(|h| h.writes() == forwarded), "native reporting takes priority: {:?}", host.writes());
+}
+
+/// Gentle Shell asks for the mouse before its console reads VT input, and ConPTY keeps that request to itself: the pane
+/// sees a full-screen program with no mouse. A page key there skips most of a screen per notch; its viewport takes
+/// wheel reports anyway, a line each.
+#[test]
+fn the_wheel_over_full_screen_gentle_shell_moves_it_by_lines_and_never_by_pages() {
+    let sessions = vec![session("t1", "gentle-shell", true)];
+    let host = FakeHost::start(sessions.clone(), &[("t1", b"\x1b[?1049hready")]);
+    let mut view = drawn_view(&host, &sessions, "ready");
+    assert_eq!(view.mouse(mouse(MouseEventKind::ScrollUp, 5, 4)), Pointer::Taken);
+    assert_eq!(view.mouse(mouse(MouseEventKind::ScrollDown, 5, 4)), Pointer::Taken);
+    let notches = vec![b"\x1b[<64;5;3M".repeat(3), b"\x1b[<65;5;3M".repeat(3)];
+    assert!(host.wait(|h| h.writes() == notches), "{:?}", host.writes());
+    assert!(matches!(view.mouse(mouse(MouseEventKind::Down(MouseButton::Left), 5, 4)), Pointer::Select(_)), "only the wheel: a drag still selects in Aether");
+    // Out of the full screen it is a program like any other: the pane's own history.
+    host.output("t1", b"\x1b[?1049l");
+    assert!(host.wait(|_| !view.current().term().parser.screen().alternate_screen()));
+    view.mouse(mouse(MouseEventKind::ScrollUp, 5, 4));
+    assert_eq!(host.writes(), notches, "nothing more was sent");
+}
+
+/// Ctrl+↑/↓ is the wheel's key, whatever the wheel does over that program; plain arrows stay the program's own history.
+#[test]
+fn ctrl_arrows_scroll_the_focused_terminal_as_the_wheel_does_and_plain_arrows_reach_the_child() {
+    let ctrl = |code| press(code, KeyModifiers::CONTROL);
+    let sessions = vec![session("t1", "test-shell", true)];
+    let host = FakeHost::start(sessions.clone(), &[("t1", &lines(30, &[]))]);
+    let mut view = drawn_view(&host, &sessions, "l29");
+    assert_eq!(view.key(ctrl(KeyCode::Up), &sessions), Outcome::Redraw);
+    assert_eq!(view.key(ctrl(KeyCode::Up), &sessions), Outcome::Redraw, "the next one goes further back instead of snapping to live");
+    assert_eq!(view.current().scroll, 6);
+    assert_eq!(view.key(ctrl(KeyCode::Down), &sessions), Outcome::Redraw);
+    assert_eq!(view.current().scroll, 3);
+    assert!(host.writes().is_empty(), "scrolling is not typing: {:?}", host.writes());
+    assert_eq!(view.key(press(KeyCode::Up, KeyModifiers::NONE), &sessions), Outcome::Redraw);
+    assert_eq!(view.key(press(KeyCode::Up, KeyModifiers::CONTROL | KeyModifiers::SHIFT), &sessions), Outcome::None);
+    assert!(host.wait(|h| h.writes() == vec![b"\x1b[A".to_vec(), b"\x1b[1;6A".to_vec()]), "{:?}", host.writes());
+
+    // Full screen: the program scrolls, at the middle of its pane (columns 1-38, rows 2-5 of the frame).
+    for (program, snapshot, up, down) in [
+        ("gentle-shell", &b"\x1b[?1049hready"[..], b"\x1b[<64;20;3M".repeat(3), b"\x1b[<65;20;3M".repeat(3)),
+        ("opencode", &b"\x1b[?1049h\x1b[?1000;1006hready"[..], b"\x1b[<64;20;3M".to_vec(), b"\x1b[<65;20;3M".to_vec()),
+        ("codex", &b"\x1b[?1049hready"[..], b"\x1b[5~".to_vec(), b"\x1b[6~".to_vec()),
+    ] {
+        let sessions = vec![session("t1", program, true)];
+        let host = FakeHost::start(sessions.clone(), &[("t1", snapshot)]);
+        let mut view = drawn_view(&host, &sessions, "ready");
+        assert_eq!(view.key(ctrl(KeyCode::Up), &sessions), Outcome::None, "{program}");
+        assert_eq!(view.key(ctrl(KeyCode::Down), &sessions), Outcome::None, "{program}");
+        assert!(host.wait(|h| h.writes() == vec![up.clone(), down.clone()]), "{program}: {:?}", host.writes());
+    }
 }
 
 /// «Riel · Órbita» on for this test thread, back to classic when dropped.

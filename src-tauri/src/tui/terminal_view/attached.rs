@@ -15,7 +15,8 @@
 //!
 //! Mouse (`mouse`): a child that asked for the mouse gets it at its own cells; otherwise the wheel moves the pane's own
 //! history (5000 rows, «historial −N» in the status bar; a key or scrolling back down returns to the live screen,
-//! output does not), a left drag selects the pane's cells for the clipboard and a right click pastes into the child.
+//! output does not), or scrolls a full-screen child, which has no history here (`scroll_input`). Ctrl+↑/↓ is the wheel's
+//! key over the focused pane (`scroll_key`); plain arrows are the child's. A left drag selects the pane's cells for the clipboard and a right click pastes into the child.
 //!
 //! Detaching never stops a terminal: it stays hosted and the radar keeps showing it. A terminal that ends stays on
 //! screen, with its exit in the status bar, until the user detaches.
@@ -27,7 +28,7 @@
 use super::pane::{self, Pane};
 use super::DETACHED;
 use crate::terminal::client::ClientConfig;
-use crate::terminal::protocol::SessionInfo;
+use crate::terminal::protocol::{SessionInfo, PROGRAM_GENTLE_SHELL};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Margin, Rect};
 use ratatui::style::{Modifier, Style};
@@ -200,6 +201,25 @@ fn too_small() -> Paragraph<'static> {
     Paragraph::new(TOO_SMALL).style(Style::new().fg(theme::AMBER)).wrap(Wrap { trim: true })
 }
 
+/// What a wheel notch (`event`, at the pane's own cells) sends a full-screen child that asked for no mouse; `None` for any
+/// other event.
+///
+/// A page key: never an arrow, which walks an agent's sent messages. Gentle Shell does ask for the mouse, but before its
+/// console reads VT input, and ConPTY then keeps the request to itself; its viewport takes wheel reports all the same, one
+/// line each, where a page key skips most of a screen.
+fn scroll_input(program: &str, modes: &super::NativeView, event: MouseEvent) -> Option<Vec<u8>> {
+    let page = match event.kind {
+        MouseEventKind::ScrollUp => KeyCode::PageUp,
+        MouseEventKind::ScrollDown => KeyCode::PageDown,
+        _ => return None,
+    };
+    if program == PROGRAM_GENTLE_SHELL {
+        let reported = super::NativeView { mouse: 1000, sgr: true, ..Default::default() };
+        return Some(reported.mouse_input(event).repeat(WHEEL_ROWS));
+    }
+    modes.input(Event::Key(KeyEvent::new(page, KeyModifiers::NONE)))
+}
+
 /// `t-` and the first characters of a host id, as the status bar names a terminal.
 fn short(id: &str) -> String {
     format!("t-{}", id.chars().take(8).collect::<String>())
@@ -274,16 +294,11 @@ impl Attached {
             }
             return if moved { Pointer::Redraw } else { Pointer::Taken };
         }
-        // The alternate buffer has no parser scrollback: the application owns its viewport. For a plain wheel
-        // notch give it the equivalent paging key through the same encoder and queue as keyboard input.
+        // The alternate buffer has no parser scrollback: the application owns its viewport. A plain wheel notch is
+        // input for it, through the same queue as the keyboard.
         if alternate && event.modifiers.is_empty() && !self.history_mode {
-            let page = match event.kind {
-                MouseEventKind::ScrollUp => Some(KeyCode::PageUp),
-                MouseEventKind::ScrollDown => Some(KeyCode::PageDown),
-                _ => None,
-            };
-            if let Some(key) = page {
-                let bytes = modes.input(Event::Key(KeyEvent::new(key, KeyModifiers::NONE))).unwrap_or_default();
+            let local = MouseEvent { column: event.column - inner.x, row: event.row - inner.y, ..event };
+            if let Some(bytes) = scroll_input(&pane.program, &modes, local) {
                 if let Err(note) = pane.send(bytes) {
                     self.say(note);
                     return Pointer::Redraw;
@@ -306,6 +321,23 @@ impl Attached {
             _ if moved => Pointer::Redraw,
             _ => Pointer::Taken,
         }
+    }
+
+    /// Ctrl+↑ or Ctrl+↓ in the terminal: a wheel notch at the middle of the focused pane, so the key scrolls whatever the
+    /// wheel scrolls there. `None` for any other key, and where those two already have a use (the prefix, the history mode).
+    fn scroll_key(&mut self, key: KeyEvent) -> Option<Outcome> {
+        if key.modifiers != KeyModifiers::CONTROL || self.prefix || self.history_mode {
+            return None;
+        }
+        let kind = match key.code {
+            KeyCode::Up => MouseEventKind::ScrollUp,
+            KeyCode::Down => MouseEventKind::ScrollDown,
+            _ => return None,
+        };
+        let bare = self.bare();
+        let inner = inside(frames(self.area, self.panes.len(), bare)[self.focused], bare);
+        let middle = MouseEvent { kind, column: inner.x + inner.width / 2, row: inner.y + inner.height / 2, modifiers: KeyModifiers::NONE };
+        Some(if self.mouse(middle) == Pointer::Redraw { Outcome::Redraw } else { Outcome::None })
     }
 
     /// Output, an exit or a problem arrived in any pane since the last call: the frame must be drawn again.
@@ -335,6 +367,9 @@ impl Attached {
             return Outcome::None;
         }
         let had_hint = self.clear_hint();
+        if let Some(scrolled) = self.scroll_key(key) {
+            return if had_hint { Outcome::Redraw } else { scrolled };
+        }
         // Ctrl+] is the passthrough's own way out: `input` has no bytes for it. It works after the prefix too.
         let Some(bytes) = self.current().term().modes().input(Event::Key(key)) else {
             return Outcome::Detach(DETACHED.into());
