@@ -862,6 +862,13 @@ fn entry(p: &Proposal, target: &str, now: u64, approved: bool, status: &str) -> 
     }
 }
 
+/// The images shared with an agent that is no mission's existed while its terminal did (a mission's keep their own
+/// folder, removed when it is discarded).
+fn release_shared(hosted_id: &str) {
+    use crate::aether::shared_images::{base, release, terminal_key};
+    release(&base(), &terminal_key(hosted_id));
+}
+
 /// Re-checks the world and does the thing. Errors are short fixed messages, never host internals.
 /// What a run produced: the words for the user and, for a start, the new terminal.
 struct Done { message: String, spawned: Option<String> }
@@ -894,6 +901,7 @@ fn run(plan: &Plan, term: &dyn Terminals, waiting: &[String], pace: echo::Pace) 
                 _ => return Err("La terminal ya no es la misma o terminó; no se detuvo nada".into()),
             }
             term.kill(hosted_id).map_err(|_| "No se pudo detener la terminal".to_owned())?;
+            release_shared(hosted_id);
             Ok(said("Terminal detenida."))
         }
         Plan::Spawn { program, cwd, launch } => {
@@ -937,6 +945,7 @@ fn run(plan: &Plan, term: &dyn Terminals, waiting: &[String], pace: echo::Pace) 
                     _ => return Err("La terminal ya no es la misma o terminó; no se reinició nada".into()),
                 }
                 term.kill(hosted_id).map_err(|_| "No se pudo detener la terminal; no se reinició nada".to_owned())?;
+                release_shared(hosted_id);
             }
             let id = launch::start_resumed(term, program, cwd, title, launch, resume.as_deref())
                 .map_err(|why| if stop.is_some() { format!("La terminal se detuvo, pero no se pudo volver a iniciar: {why}") } else { why })?;
@@ -950,6 +959,7 @@ fn run(plan: &Plan, term: &dyn Terminals, waiting: &[String], pace: echo::Pace) 
                 Some(_) => {}
             }
             term.forget(hosted_id).map_err(|e| format!("{}; no se olvidó nada", clean(&e.message, 160).trim_end_matches('.')))?;
+            release_shared(hosted_id);
             Ok(said("Terminal olvidada."))
         }
     }

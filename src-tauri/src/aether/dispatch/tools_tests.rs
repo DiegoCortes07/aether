@@ -4696,3 +4696,73 @@ fn agent_web_research_task_reaches_the_approved_mission_terminal_prompt() {
     assert!(sent.contains("solo el tema público") && sent.contains("cita enlaces reales"), "{sent}");
     assert!(sent.ends_with(FINISH_LINE), "completion must remain last: {sent}");
 }
+
+/// A chat message with an image, relayed to a live agent: AETHER writes its own copy of the checked bytes in the
+/// agent's temporary folder, the message names the copy, the card lists it apart, the audit row keeps the path, and
+/// stopping the terminal removes the folder.
+#[test]
+fn message_agent_shares_the_turn_images_by_path_on_the_card_and_in_the_audit() {
+    let r = rig();
+    let mut session = gentle_shell(&r, 5000);
+    session.program = "claude".into();
+    session.id = format!("share-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+    let id = session.id.clone();
+    *r.host.sessions.lock().unwrap() = Some(vec![session]);
+    let source = std::env::temp_dir().join(format!("aether-share-source-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&source).unwrap();
+    let png = source.join("captura.png");
+    let bytes = b"\x89PNG\r\n\x1a\nsynthetic".to_vec();
+    std::fs::write(&png, &bytes).unwrap();
+    let folder = crate::aether::shared_images::base().join(format!("t-{id}"));
+
+    let instruction = serde_json::json!({"target": format!("t-{id}"), "instruction": {"objective": "Revisa el aviso de la captura adjunta"}});
+    r.model(&[call("message_agent", instruction), DONE.into()]);
+    let question = r.aether.say_with_images("Pásale esta captura al agente para que revise el aviso [Imagen #1]",
+        &[png.to_string_lossy().into_owned()], false, None, None).unwrap().reply;
+    assert!(r.host.log.lock().unwrap().is_empty(), "{question}");
+    let copies: Vec<_> = std::fs::read_dir(&folder).unwrap().flatten().map(|e| e.path()).collect();
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    let copy = copies[0].display().to_string();
+    assert_eq!(std::fs::read(&copies[0]).unwrap(), bytes);
+    assert!(copies[0].file_name().unwrap().to_string_lossy().starts_with("aether-image-1-"));
+    {
+        let events = r.events.lock().unwrap();
+        let parts = events.iter().find_map(|e| match e { AetherEvent::Confirm { parts, .. } => Some(parts.clone()), _ => None }).expect("a confirmation card");
+        assert!(parts.iter().any(|p| p.label == "Imágenes compartidas" && p.text == format!("[Imagen #1] {copy}")), "{parts:?}");
+    }
+    // The images of the turn are gone with it: a later message names none.
+    assert!(r.aether.turn_images.lock().unwrap().is_empty());
+
+    assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho."));
+    let sent = r.host.log.lock().unwrap().clone();
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert!(sent[0].starts_with(&format!("{id}:")) && sent[0].ends_with(&format!("[Imagen #1] {copy})")), "{sent:?}");
+    assert!(sent[0].contains("copias temporales de AETHER que existen mientras dure la misión"), "{sent:?}");
+    assert!(!sent[0].contains("captura.png"), "the user's own file is never named: {sent:?}");
+    let audit = r.memory.audit_list(5);
+    assert!(audit.iter().any(|a| a.action_kind == "term_write" && a.payload.contains(&copy) && a.execution_status == "ok"), "{audit:?}");
+
+    // The agent's end ends its images.
+    r.model(&[call("stop_agent", serde_json::json!({"target": format!("t-{id}")})), DONE.into()]);
+    let stop = r.aether.say("Detén ese agente").unwrap().reply;
+    assert!(folder.is_dir(), "nothing is removed before the user's yes: {stop}");
+    let stopped = r.aether.say("sí").unwrap().reply;
+    assert!(stopped.starts_with("Hecho."), "{stopped}");
+    assert!(!folder.exists());
+    let _ = std::fs::remove_dir_all(&source);
+}
+
+#[test]
+fn message_agent_to_several_agents_refuses_the_turn_images_instead_of_dropping_them() {
+    let r = rig();
+    *r.host.sessions.lock().unwrap() = Some(vec![gentle_shell(&r, 5000)]);
+    let source = std::env::temp_dir().join(format!("aether-share-source-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&source).unwrap();
+    let png = source.join("captura.png");
+    std::fs::write(&png, b"\x89PNG\r\n\x1a\nsynthetic").unwrap();
+    r.model(&[call("message_agent", serde_json::json!({"target": "all", "instruction": {"objective": "Revisa la captura"}})), DONE.into()]);
+    let reply = r.aether.say_with_images("Pásales esta captura a todos [Imagen #1]", &[png.to_string_lossy().into_owned()], false, None, None).unwrap().reply;
+    assert!(reply.contains("las imágenes adjuntas solo se comparten con un agente a la vez"), "{reply}");
+    assert!(r.host.log.lock().unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(&source);
+}

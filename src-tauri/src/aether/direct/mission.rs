@@ -321,6 +321,8 @@ impl Aether {
             x.discarded = true;
             x.settled.get_or_insert_with(|| "descartada con /discard".to_owned());
         }
+        // The images shared with its agent existed while the mission did.
+        crate::aether::shared_images::release(&crate::aether::shared_images::base(), &crate::aether::shared_images::mission_key(&op.id));
         self.spawn_scheduled_tick();
         let lost = op.lost().map(|lost| format!(" Se perdieron {lost}.")).unwrap_or_default();
         let regen = op.regenerated(("También se borró", "También se borraron")).map(|r| format!(" {r}.")).unwrap_or_default();

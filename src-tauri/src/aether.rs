@@ -620,6 +620,9 @@ pub struct Aether {
     /// The characters of this turn's message before the engine's limit cut it (`user_chars`), 0 when it was not cut: the
     /// model is told (`cut_note`), so it never takes AETHER's cut for a message the user sent incomplete.
     user_cut: AtomicUsize,
+    /// The images this turn's message carried, already checked (`images::attach`), with their 0-based positions in it:
+    /// what `message_agent` shares with an agent by path (`shared_images`). Empty outside a turn that has them.
+    turn_images: Mutex<Vec<(usize, images::ImageInput)>>,
     /// The code destination bound to the turn in progress (`CodeTarget`); only a turn's own read calls are held to it.
     code_target: Mutex<Option<TurnTarget>>,
     /// Continuations of ranged `read_file` calls (bounded and ephemeral; the model only holds an opaque id).
@@ -1833,6 +1836,15 @@ fn screen_block(screen: &[String]) -> String {
 /// A terminal action's card said apart (S1a): what it does, then the text it sends (a typed message, or the first task
 /// of a start) under who receives it, then the screen a key answers. The same facts as `launch_summary` and
 /// `screen_block`, which stay the one-text form.
+/// The card's list of the image copies a message shares (`Aether::act_sharing`).
+const SHARED_LABEL: &str = "Imágenes compartidas";
+
+/// Empties `Aether::turn_images` when the turn that set it ends.
+struct TurnImages<'a>(&'a Mutex<Vec<(usize, images::ImageInput)>>);
+impl Drop for TurnImages<'_> {
+    fn drop(&mut self) { self.0.lock().unwrap().clear(); }
+}
+
 fn action_parts(p: &Proposal, label: &str, then: Option<&Followup>, note: Option<&str>, screen: &[String], recommended: Option<&launch::Recommended>) -> Vec<ConfirmPart> {
     let mut parts = Vec::new();
     match (p.action.as_str(), then) {
@@ -2103,7 +2115,7 @@ impl Aether {
         let roots = Arc::new(Mutex::new(None));
         let snapshot = snapshot::Snapshot::new(assistant.clone(), roots.clone());
         let project_state = project_state::ProjectState::new(assistant.clone(), runner.clone());
-        let engine = Arc::new(Self { me: OnceLock::new(), snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, github_ci: github_ci::GithubCi::new(), image_reading: Default::default(), mcp: mcp_tools::State::default(), computer: Default::default(), task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), prefetch: AtomicBool::new(!cfg!(test)), turn_edits: AtomicBool::new(false), user_cut: AtomicUsize::new(0), code_target: Mutex::new(None), read_cursors: Default::default(), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), comparison_state: Mutex::default(), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), global_ops: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), backlog: Mutex::new(None), live_tasks: Mutex::new(Vec::new()), ledger: open_question::Ledger::default(), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), thread: thread::State::default(), last_options: Mutex::new(HashMap::new()), memory_client: Mutex::new(None), #[cfg(test)] web_search_fake: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), mission_stops: Default::default(), mission_deliveries: Mutex::new(HashMap::new()), scheduled: deferred_integrate::Schedules::default(), pipelines: pipeline::State::default(), background: background::Jobs::default(), integrators: resolve::Integrators::default(), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), launch_ack: Mutex::new(Arc::new(dispatch::effective::system_ack)), call_in_flight: Mutex::new(None), skips: Mutex::new(SkipTally::default()), launch_note: Mutex::new(None), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None), #[cfg(test)] native_runner_for: Mutex::new(None), #[cfg(test)] force_envelope: AtomicBool::new(false) });
+        let engine = Arc::new(Self { me: OnceLock::new(), snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, github_ci: github_ci::GithubCi::new(), image_reading: Default::default(), mcp: mcp_tools::State::default(), computer: Default::default(), task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), prefetch: AtomicBool::new(!cfg!(test)), turn_edits: AtomicBool::new(false), user_cut: AtomicUsize::new(0), turn_images: Mutex::new(Vec::new()), code_target: Mutex::new(None), read_cursors: Default::default(), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), comparison_state: Mutex::default(), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), global_ops: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), backlog: Mutex::new(None), live_tasks: Mutex::new(Vec::new()), ledger: open_question::Ledger::default(), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), thread: thread::State::default(), last_options: Mutex::new(HashMap::new()), memory_client: Mutex::new(None), #[cfg(test)] web_search_fake: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), mission_stops: Default::default(), mission_deliveries: Mutex::new(HashMap::new()), scheduled: deferred_integrate::Schedules::default(), pipelines: pipeline::State::default(), background: background::Jobs::default(), integrators: resolve::Integrators::default(), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), launch_ack: Mutex::new(Arc::new(dispatch::effective::system_ack)), call_in_flight: Mutex::new(None), skips: Mutex::new(SkipTally::default()), launch_note: Mutex::new(None), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None), #[cfg(test)] native_runner_for: Mutex::new(None), #[cfg(test)] force_envelope: AtomicBool::new(false) });
         // C4 S8: a pipeline that had a step in flight when the app stopped is paused; nothing is launched by loading it.
         engine.recover_pipelines();
         engine
@@ -2639,6 +2651,9 @@ impl Aether {
         if user.is_empty() { return Err(AssistantError::new("no_context", "Escribe algo primero")); }
         let _latency = self.latency.start();
         let mut attached = images::attach(paths);
+        // Held for `message_agent` while this turn runs, and gone when it ends, however it ends.
+        *self.turn_images.lock().unwrap() = attached.ordinals.iter().copied().zip(attached.images.iter().cloned()).collect();
+        let _images = TurnImages(&self.turn_images);
         // Pin the conversation key and its temporary model for the complete turn.
         let key = self.conversation_key();
         // A question reviewing a file thinks one effort level deeper (S7, L36): the quick level missed defects there.
@@ -5013,12 +5028,29 @@ impl Aether {
         }
     }
 
+    /// A `term_write` that shares image copies with the agent (`shared_images`): its message already names them, the card
+    /// lists them apart, and it never runs alone. A refusal removes the copies it would have shared.
+    pub(in crate::aether) fn act_sharing(&self, raw: RawProposal, shared: &[shared_images::Shared]) -> ToolOutcome {
+        let n = shared.len();
+        let note = format!("Comparte {} como copia temporal mientras dure la misión.", if n == 1 { "1 imagen".to_owned() } else { format!("{n} imágenes") });
+        let outcome = self.act_full(raw, None, vec![], true, Some(&note), shared);
+        if matches!(&outcome, ToolOutcome::Result(text) if text.starts_with("refused:")) {
+            for s in shared { let _ = std::fs::remove_file(&s.path); }
+        }
+        outcome
+    }
+
     fn act_with(&self, raw: RawProposal, then: Option<Followup>, extra_danger: Vec<String>, confirm_only: bool) -> ToolOutcome {
         self.act_noted(raw, then, extra_danger, confirm_only, None)
     }
 
     /// `act_with`; `note` follows what it does, on the card and in the question (a start with no task says so).
     fn act_noted(&self, raw: RawProposal, then: Option<Followup>, extra_danger: Vec<String>, confirm_only: bool, note: Option<&str>) -> ToolOutcome {
+        self.act_full(raw, then, extra_danger, confirm_only, note, &[])
+    }
+
+    /// `act_noted`; `shared`: the image copies the message names, listed on the card.
+    fn act_full(&self, raw: RawProposal, then: Option<Followup>, extra_danger: Vec<String>, confirm_only: bool, note: Option<&str>, shared: &[shared_images::Shared]) -> ToolOutcome {
         self.state("actuando");
         let (pending, rejected, auto) = self.assistant.propose_with(&raw, None, confirm_only);
         if let Some(done) = auto {
@@ -5045,7 +5077,8 @@ impl Aether {
             // The card also shows what a key answers; the spoken question stays one sentence.
             let what = format!("{what}{}", screen_block(&p.screen));
             let parts = action_parts(&p.proposal, &p.target_label, then.as_ref(), note, &p.screen, None);
-            let parts = consequences::add(parts, &what, consequences::of_action(&p.proposal, remembers), note);
+            let mut parts = consequences::add(parts, &what, consequences::of_action(&p.proposal, remembers), note);
+            if !shared.is_empty() { parts.push(ConfirmPart::data(SHARED_LABEL, shared_images::card_lines(shared))); }
             self.waiting_row(WAITING_CONFIRMATION);
             self.emit(AetherEvent::Confirm { title: clean(&p.proposal.title, 120), what, danger: danger.clone(), parts, question: question.clone(), expires_at: p.expires_at });
             self.state(if danger.is_empty() { "esperando" } else { "peligro" });
