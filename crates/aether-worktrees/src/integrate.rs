@@ -16,7 +16,9 @@ use crate::{
 };
 use std::{
     env, fs,
+    io::Write,
     path::{Path, PathBuf},
+    process::Stdio,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -636,7 +638,7 @@ impl Run<'_> {
         }
 
         // A branch without a worktree is checked out in a temporary one for the update and
-        // the verification, and that worktree is removed whatever happens.
+        // the verification. Keep it if a hook or the verification left work behind.
         let temporary = entry.worktree.is_none();
         let worktree = match &entry.worktree {
             Some(path) => path.clone(),
@@ -647,8 +649,13 @@ impl Run<'_> {
         };
         let mut result = self.integrate_in(entry, branch, &facts, &worktree, observer);
         if temporary {
-            if let Err(left) = self.remove_temporary_worktree(&worktree) {
-                result.detail.push_str(&format!("; {left}"));
+            if let Err(left) = self.remove_temporary_worktree(&worktree, branch) {
+                if result.outcome == Outcome::Integrated {
+                    result.cleanup = Cleanup::Blocked(left);
+                } else {
+                    result.detail.push_str(&format!("; {left}"));
+                }
+                return result;
             }
         }
         if result.outcome != Outcome::Integrated {
@@ -753,22 +760,30 @@ impl Run<'_> {
         }
 
         // 4. The gate, with the base checkout's steps, run where the branch is checked out.
-        let mut verification = None;
-        if let Some(steps) = &self.plan.verification {
-            let report = verify::run(worktree, steps, &mut |event| observer(Progress::Verification(event)));
-            let passed = report.outcome() == verify::Outcome::Passed;
-            if !passed {
-                let step = failed_step(&report);
-                let left = if updated {
-                    format!("la rama conserva la actualización con {base} para que puedas corregirla; {base} no cambió")
-                } else {
-                    format!("ni la rama ni {base} cambiaron")
-                };
-                let mut result = EntryResult::new(entry, Outcome::VerificationFailed, format!("{step}; {left}"));
-                result.verification = Some(report);
-                return result;
-            }
-            verification = Some(report);
+        // Pin both tips after the optional update and before verification. Verification is
+        // untrusted code: its success cannot authorize changes it made while running.
+        let candidate = match git::stdout_of(worktree, &["rev-parse", &format!("refs/heads/{branch}")]) {
+            Ok(tip) => tip,
+            Err(problem) => return EntryResult::new(entry, Outcome::Failed, format!("no se pudo fijar la rama candidata: {problem}")),
+        };
+        let base_before = match self.base_ready() {
+            Ok(tip) => tip,
+            Err(problem) => return EntryResult::new(entry, Outcome::Failed, format!("{problem}; no se integró")),
+        };
+        let verification = self.plan.verification.as_ref().map(|steps| {
+            verify::run(worktree, steps, &mut |event| observer(Progress::Verification(event)))
+        });
+        // Check even a failed step: it may have moved the branch or left edits to recover.
+        let unchanged = self.check_gate(worktree, branch, &candidate, &base_before);
+        if let Some(report) = verification.as_ref().filter(|r| r.outcome() != verify::Outcome::Passed) {
+            let left = match unchanged {
+                Err(problem) => format!("{problem}; no se integró"),
+                Ok(()) if updated => format!("la rama conserva la actualización con {base} para que puedas corregirla; {base} no cambió"),
+                Ok(()) => format!("ni la rama ni {base} cambiaron"),
+            };
+            let mut result = EntryResult::new(entry, Outcome::VerificationFailed, format!("{}; {left}", failed_step(report)));
+            result.verification = verification;
+            return result;
         }
 
         // 5. Into the base, in the base's worktree. The branch already contains the base, so
@@ -779,13 +794,26 @@ impl Run<'_> {
             result
         };
         let kept = if updated { format!("; la rama conserva la actualización con {base}") } else { String::new() };
-        let base_before = match self.base_ready().and_then(|tip| self.nothing_overwritten(branch).map(|()| tip)) {
-            Ok(tip) => tip,
-            Err(problem) => return stop(format!("{problem}; {base} no cambió{kept}"), verification),
+        if let Err(problem) = unchanged {
+            return stop(format!("{problem}; no se integró"), verification);
+        }
+        if let Err(problem) = self.nothing_overwritten_ref(&candidate) {
+            return stop(format!("{problem}; {base} no cambió{kept}"), verification);
+        }
+        let message = if rebase { None } else {
+            match merge_message(self.base_worktree, &candidate, &merge_name(self.base_worktree, branch)) {
+                Ok(message) => Some(message),
+                Err(problem) => return stop(format!("no se pudo preparar el mensaje de integración ({problem}); {base} no cambió{kept}"), verification),
+            }
         };
-        let branch_ref = merge_name(self.base_worktree, branch);
-        let merge: &[&str] = if rebase { &["merge", "--ff-only", &branch_ref] } else { &["merge", "--no-ff", "--no-edit", &branch_ref] };
-        if let Err(problem) = run_git(self.base_worktree, merge) {
+        let merge = if let Some(message) = message.as_deref() {
+            // fmt-merge-msg already included the configured shortlog under the branch
+            // name. Do not append a second one naming only the raw object ID.
+            run_git(self.base_worktree, &["merge", "--no-ff", "--no-edit", "--no-log", "-m", message, &candidate])
+        } else {
+            run_git(self.base_worktree, &["merge", "--ff-only", &candidate])
+        };
+        if let Err(problem) = merge {
             let aborted = match status::operation_in(self.base_worktree) {
                 Some(_) => run_git(self.base_worktree, &["merge", "--abort"]),
                 None => Ok(()),
@@ -820,6 +848,20 @@ impl Run<'_> {
             return Err(format!("hay un {} en curso en el worktree de {base}", operation.token()));
         }
         git::stdout_of(self.base_worktree, &["rev-parse", &format!("refs/heads/{base}")])
+    }
+
+    /// Neither checkout may drift while the gate runs. Check the stable base worktree,
+    /// not the caller's path: an earlier entry may already have removed that checkout.
+    fn check_gate(&self, worktree: &Path, branch: &str, candidate: &str, base_before: &str) -> Result<(), String> {
+        if self.base_ready()? != base_before {
+            return Err(format!("{} cambió durante la verificación", self.base()));
+        }
+        let blockers = base_blockers(self.base_worktree, &self.plan.base);
+        if !blockers.is_empty() {
+            return Err(blockers.join("; "));
+        }
+        self.check_restored(worktree, branch, Some(candidate))
+            .map_err(|problem| format!("cambió la rama candidata o no se pudo comprobar ({problem})"))
     }
 
     /// Merging `branch` into the base writes every file the branch has and the base lacks.
@@ -862,20 +904,27 @@ impl Run<'_> {
         ))
     }
 
-    /// After an aborted update: the branch is checked out, at the tip it had, with a clean tree.
+    /// After a gate or an aborted update, require the same branch, tip and clean tree.
     fn check_restored(&self, worktree: &Path, branch: &str, tip_before: Option<&str>) -> Result<(), String> {
-        let head = git::stdout_of(worktree, &["symbolic-ref", "--quiet", "HEAD"])?;
-        let tip = git::stdout_of(worktree, &["rev-parse", &format!("refs/heads/{branch}")])?;
-        let changes = status::local_changes(worktree, true)?;
-        if head != format!("refs/heads/{branch}") {
-            Err(format!("HEAD quedó en {head}"))
-        } else if Some(tip.as_str()) != tip_before {
-            Err(format!("la rama quedó en {tip}"))
-        } else if changes.total() > 0 {
-            Err("quedaron cambios sin commitear".to_owned())
-        } else {
-            Ok(())
+        let tip = self.clean_checkout_tip(worktree, branch)?;
+        if Some(tip.as_str()) != tip_before {
+            return Err(format!("la rama quedó en {tip}"));
         }
+        Ok(())
+    }
+
+    fn clean_checkout_tip(&self, worktree: &Path, branch: &str) -> Result<String, String> {
+        let head = git::stdout_of(worktree, &["symbolic-ref", "--quiet", "HEAD"])?;
+        if head != format!("refs/heads/{branch}") {
+            return Err(format!("HEAD quedó en {head}"));
+        }
+        if let Some(operation) = status::operation_in(worktree) {
+            return Err(format!("hay un {} en curso", operation.token()));
+        }
+        if status::local_changes(worktree, true)?.total() > 0 {
+            return Err("quedaron cambios sin commitear".to_owned());
+        }
+        git::stdout_of(worktree, &["rev-parse", &head])
     }
 
     /// A `cleanup` entry: only step 6, after checking again that it is still fully merged.
@@ -912,36 +961,40 @@ impl Run<'_> {
     }
 
     /// Checks `branch` out in a new directory under the system temp dir. If git fails after
-    /// creating or registering it (a failing `post-checkout` hook does exactly that), whatever
-    /// exists is removed again before the error is returned.
+    /// creating or registering it, try the same guarded cleanup as after a verification.
     fn add_temporary_worktree(&self, branch: &str) -> Result<PathBuf, String> {
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_nanos());
         let path = env::temp_dir().join(format!("aether-worktrees-integrate-{}-{nanos}", std::process::id()));
         match run_git(self.base_worktree, &["worktree", "add", &path.to_string_lossy(), branch]) {
             Ok(()) => Ok(path),
-            Err(problem) => Err(match self.remove_temporary_worktree(&path) {
+            Err(problem) => Err(match self.remove_temporary_worktree(&path, branch) {
                 Ok(()) => problem,
                 Err(left) => format!("{problem}; {left}"),
             }),
         }
     }
 
-    /// Removes a worktree this run created, and checks that nothing of it remains: not in
-    /// git's list, not on disk. It holds nothing of the user's (the branch's commits are in
-    /// the repository), so when git refuses over files a verification left behind, the
-    /// directory is deleted and git is asked again, which then only drops its bookkeeping.
-    /// The error says exactly what was left and where.
-    fn remove_temporary_worktree(&self, path: &Path) -> Result<(), String> {
+    /// Even unforced Git removal can discard ignored files and a detached checkout.
+    /// Keep unexpected state and report where to inspect it; never delete it recursively.
+    fn remove_temporary_worktree(&self, path: &Path, branch: &str) -> Result<(), String> {
         let shown = path.to_string_lossy();
         // The directory name is unique to this run, and git may spell the rest of the path
         // differently (separators, short names), so the name is what identifies it.
         let registered = || self.is_registered(|listed| listed.file_name() == path.file_name());
-        let _ = run_git(self.base_worktree, &["worktree", "remove", &shown]);
-        if path.exists() {
-            let _ = fs::remove_dir_all(path);
-        }
         if registered() {
+            if path.exists() {
+                let keep = |why: String| format!("se conserva el worktree temporal {shown}: {why}");
+                self.clean_checkout_tip(path, branch).map_err(keep)?;
+                let found = ignored::scan(path, &self.plan.regenerable).map_err(keep)?;
+                if found.blocks(self.plan.discard_ignored) {
+                    return Err(keep(lost_reason(&found, self.plan.discard_ignored)));
+                }
+            }
             let _ = run_git(self.base_worktree, &["worktree", "remove", &shown]);
+        }
+        // A failed add or a Windows directory handle may leave an empty placeholder.
+        if path.exists() && !registered() {
+            let _ = fs::remove_dir(path);
         }
         match (registered(), path.exists()) {
             (false, false) => Ok(()),
@@ -986,4 +1039,18 @@ fn run_git(cwd: &Path, args: &[&str]) -> Result<(), String> {
     // Git's hints suggest ways around its own refusal (`branch -D`, `--force`): not passed on.
     let said: Vec<&str> = said.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with("hint:")).collect();
     Err(if said.is_empty() { format!("git {} terminó con error", args[0]) } else { said.join(" / ") })
+}
+
+/// Recreate Git's normal merge message for the named branch while the merge itself consumes
+/// the immutable object id (never a ref that verification could have moved).
+fn merge_message(base_worktree: &Path, candidate: &str, branch: &str) -> Result<String, String> {
+    let input = format!("{candidate}\t\tbranch '{branch}' of .\n");
+    let mut child = git::command(base_worktree).arg("fmt-merge-msg").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn().map_err(|error| format!("no se pudo iniciar git fmt-merge-msg: {error}"))?;
+    child.stdin.take().ok_or("no se pudo escribir el mensaje de integración")?.write_all(input.as_bytes())
+        .map_err(|error| format!("no se pudo escribir el mensaje de integración: {error}"))?;
+    let output = child.wait_with_output().map_err(|error| format!("no se pudo leer el mensaje de integración: {error}"))?;
+    if !output.status.success() { return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned()); }
+    let message = String::from_utf8_lossy(&output.stdout).trim_end().to_owned();
+    if message.is_empty() { Err("git no produjo un mensaje de integración".into()) } else { Ok(message) }
 }
