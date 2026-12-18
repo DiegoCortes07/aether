@@ -2584,11 +2584,22 @@ fn mission_status_reports_delivery_and_only_the_matching_terminal_launch() {
         assert_eq!(value["terminalState"], "alive", "matching hosted/program/cwd: {value}");
     }
     let mut terminals = r.host.list().unwrap();
+    track.set(Phase::Retryable);
+    let mut exited = terminals[0].clone();
+    exited.alive = false;
+    exited.exit_code = Some(1);
+    *r.host.sessions.lock().unwrap() = Some(vec![exited]);
+    let closed = row();
+    assert_eq!(closed["terminalState"], "exited_1");
+    assert_eq!(closed["deliveryPhase"], "not_delivered");
+    assert_eq!(closed["completion"]["waitingForUser"], false);
     *r.host.sessions.lock().unwrap() = Some(vec![terminals[0].clone(), terminals[0].clone()]);
     assert_eq!(row()["terminalState"], "unknown", "duplicate host IDs are ambiguous");
+    assert_eq!(row()["deliveryPhase"], "not_delivered");
     terminals[0].cwd.push_str("-mismatch");
     *r.host.sessions.lock().unwrap() = Some(terminals);
     assert_eq!(row()["terminalState"], "unknown", "wrong launch identity must not be attributed");
+    assert_eq!(row()["deliveryPhase"], "not_delivered");
 }
 
 #[test]

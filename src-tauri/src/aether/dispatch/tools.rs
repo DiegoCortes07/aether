@@ -476,13 +476,6 @@ pub(in crate::aether) fn request_needs_handoff(text: &str, task: &str) -> bool {
             | "only" | "except" | "without" | "never" | "not" | "preserve" | "acceptance" | "criteria" | "must" | "unless"))
 }
 
-/// Do not attribute a reused or ambiguous terminal ID to this mission.
-fn mission_host<'a>(terminals: &'a [SessionInfo], launch: &DeliveryTrack) -> Option<&'a SessionInfo> {
-    let mut hosts = terminals.iter().filter(|s| s.id == launch.hosted);
-    let host = hosts.next()?;
-    (!launch.hosted.is_empty() && hosts.next().is_none() && launch.same_launch(host)).then_some(host)
-}
-
 /// Use the same current screen as first-task delivery. A transcript can retain an
 /// answered question or omit a dialog that is still on screen.
 fn host_waiting(term: &dyn crate::assistant::actions::Terminals, host: &SessionInfo, waiting: &[String]) -> bool {
@@ -1054,7 +1047,7 @@ impl Aether {
                     None => continue,
                 }
                 // Quiet at a question (a permission prompt) is not finished: say so once and keep watching.
-                let waiting = delivery.as_ref().and_then(|track| mission_host(&list, track))
+                let waiting = delivery.as_ref().and_then(|track| track.terminal(&list))
                     .is_some_and(|session| host_waiting(term.as_ref(), session, &crate::assistant::waiting_sessions(&assistant.events())));
                 if !waiting {
                     if check_start { continue; }
@@ -1186,14 +1179,16 @@ impl Aether {
         let mut rows: Vec<serde_json::Value> = missions.iter().map(|m| {
             let brief = brief_of(&m.request, m.started_ms);
             let delivery = deliveries.get(&m.request.id);
+            let terminal = match delivery {
+                Some(track) => track.terminal(&terminals),
+                None => DeliveryTrack::new(m).terminal(&terminals),
+            };
             let delivery_phase = delivery.map(|track| match track.phase() {
-                DeliveryPhase::Waiting => "waiting", DeliveryPhase::Retryable => "retryable",
+                DeliveryPhase::Waiting => "waiting",
+                DeliveryPhase::Retryable if terminal.is_some_and(|s| s.alive) => "retryable",
+                DeliveryPhase::Retryable => "not_delivered",
                 DeliveryPhase::PossiblyWritten => "possibly_written", DeliveryPhase::Sent => "sent",
             }).unwrap_or(if m.request.task.is_empty() { "no_task" } else { "unknown" });
-            let terminal = match delivery {
-                Some(track) => mission_host(&terminals, track),
-                None => mission_host(&terminals, &DeliveryTrack::new(m)),
-            };
             let linked = terminal.and_then(|_| history::linked_session(&terminals, m));
             let terminal_state = terminal
                 .map(|s| if s.alive { "alive".to_owned() } else {

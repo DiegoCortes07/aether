@@ -38,7 +38,17 @@ impl Track {
         s.id == self.hosted && s.program == self.program && norm(&s.cwd) == self.cwd
     }
 
-    pub fn matches(&self, s: &SessionInfo) -> bool { s.alive && self.same_launch(s) }
+    /// Status can describe an exited process. Writing or suggesting a retry
+    /// additionally requires a live one. A reused or ambiguous id is neither.
+    pub fn terminal<'a>(&self, terminals: &'a [SessionInfo]) -> Option<&'a SessionInfo> {
+        let mut hosts = terminals.iter().filter(|s| s.id == self.hosted);
+        let host = hosts.next()?;
+        (!self.hosted.is_empty() && hosts.next().is_none() && self.same_launch(host)).then_some(host)
+    }
+
+    pub fn active(&self, terminals: &[SessionInfo]) -> bool {
+        self.terminal(terminals).is_some_and(|host| host.alive)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -87,7 +97,7 @@ impl Aether {
         }
         let term = self.assistant.terminals().ok_or_else(|| super::NO_HOST.to_owned())?;
         let list = term.list().map_err(|e| format!("no pude consultar las terminales: {}", clean(&e.message, 120)))?;
-        if !list.iter().any(|s| track.matches(s)) { return Err(format!("la terminal de la misión «{slug}» ya no está activa en el host")); }
+        if !track.active(&list) { return Err(format!("la terminal de la misión «{slug}» ya no está activa en el host")); }
         Ok(())
     }
 

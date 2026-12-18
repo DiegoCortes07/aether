@@ -88,7 +88,7 @@ pub(crate) const COMMANDS: [Command; 79] = [
     Command { name: "approve", usage: "/approve <agente>", about: "aprueba el permiso que pide un agente: pulsa Enter (pide confirmación)", takes_args: true },
     Command { name: "deny", usage: "/deny <agente>", about: "rechaza el permiso que pide un agente: pulsa Esc (pide confirmación)", takes_args: true },
     // After `deny` so `/de` keeps its existing completion.
-    Command { name: "deliver", usage: "/deliver <misión>", about: "reintenta la tarea aprobada si no llegó a escribirse (pide confirmación)", takes_args: true },
+    Command { name: "deliver", usage: "/deliver <misión>", about: "si sigue activa la terminal original, reintenta la tarea aprobada aún no escrita (pide confirmación)", takes_args: true },
     Command { name: "interrupt", usage: "/interrupt <agente>", about: "interrumpe lo que hace un agente: pulsa Esc (pide confirmación)", takes_args: true },
     Command { name: "restart", usage: "/restart <agente>", about: "reinicia un agente en su carpeta y reanuda su sesión (pide confirmación)", takes_args: true },
     Command { name: "forget", usage: "/forget <agente>", about: "olvida una terminal que ya terminó y su salida guardada (pide confirmación)", takes_args: true },

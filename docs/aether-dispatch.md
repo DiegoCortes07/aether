@@ -56,7 +56,7 @@ Antes de confirmar, ajusta la selección en el selector o rechaza la tarjeta y f
 | `/alerts` | Lista permisos o errores que requieren atención. |
 | `/stop <agente>` / `/interrupt <agente>` | Pide detener o interrumpir; revisa la sesión y confirma la acción solicitada. |
 | `/restart <agente>` | Inicia otra vez en su carpeta y reanuda la sesión; confirma. |
-| `/deliver <misión>` | Reintenta escribir la tarea ya aprobada si no llegó a escribirse; no aprueba una tarea nueva. |
+| `/deliver <misión>` | Reintenta la tarea aprobada solo si no llegó a escribirse y se identifica su terminal original activa. Pide confirmación; no aprueba otra tarea. |
 | `/resolve <misión>` | Solicita resolver conflictos en segundo plano; resolver no integra. |
 | `/diff <misión>` | Inspecciona el diff disponible de la misión. |
 | `/merge <misión>` | Pide la revisión y confirmación de integración; no hace push. |
@@ -93,7 +93,7 @@ Ejemplo conceptual (AETHER construye la propuesta; el JSON no es un comando que 
 
 ## Preguntas posteriores y elementos pendientes
 
-`mission_status` incluye `deliveryPhase` y `terminalState` como observaciones separadas. La fase distingue espera, reintento seguro antes de escribir, posible escritura, envío confirmado y ausencia/desconocimiento de una tarea. El estado terminal solo se atribuye a la misma sesión, programa y carpeta; si no coincide o el host no aporta evidencia, queda `unknown`. Un terminal vivo o inactivo no demuestra que la tarea se ejecutó, terminó ni que sea seguro reintentar.
+`mission_status` separa `deliveryPhase` de `terminalState`. Si no se escribió la tarea, `retryable` requiere una única terminal original activa; si cerró o no se puede identificar, verás `not_delivered`. Revisa `/missions` en lugar de responder a una pregunta antigua. Una posible escritura (`possibly_written`) nunca habilita un reintento automático. El estado terminal solo se atribuye a la misma sesión, programa y carpeta; si no coincide o el host no aporta evidencia, queda `unknown`. Una terminal viva o inactiva no demuestra que la tarea se ejecutó o terminó.
 
 Si no cabe una misión completa en la respuesta, `truncated: true` indica que se muestran datos parciales. AETHER da prioridad a la identidad de la misión, la entrega y el resultado observado de la verificación. Que falte el historial en ese resumen no significa que no haya actividad.
 
