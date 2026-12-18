@@ -83,7 +83,11 @@ pub(super) fn request(user: &str) -> Option<Request> {
     // Source names are data. Recognize an action only at a clause boundary, outside quoted names.
     let outside = unquoted(user);
     if compound(&fold(&outside)) { return None; }
-    if ["en internet", "en la web", "on the web", "online", "web research"].iter().any(|word| text.contains(word)) {
+    if [
+        "en internet", "en la web", "por internet", "en la red", "salir a internet", "sal a internet",
+        "en google", "en linkedin", "en wikipedia", "en youtube", "en reddit",
+        "on the web", "on the internet", "on google", "on linkedin", "on wikipedia", "online", "web research",
+    ].iter().any(|word| text.contains(word)) {
         return None;
     }
     let explain = ["explica ", "explicame ", "explicar ", "que hace ", "que contiene ", "explain ",

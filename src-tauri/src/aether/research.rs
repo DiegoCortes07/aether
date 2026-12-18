@@ -5,7 +5,7 @@ use crate::web_research::{self, NativeSearch};
 
 pub(super) const TOOL: &str = "web_search";
 pub(super) const INTENT: &str = "web_research_intent";
-pub(super) const INTENT_CATALOGUE: &str = "\n{\"tool\":\"web_research_intent\",\"args\":{}} — sole call for requested public research; Radar confirms the typed topic. Never use for local data or ask for a URL.\n";
+pub(super) const INTENT_CATALOGUE: &str = "\n{\"tool\":\"web_research_intent\",\"args\":{}} — sole call whenever the user asks to search or look up any public topic on the internet/web (including colloquial requests like «búscame a X», «puedes buscarme en LinkedIn», «quiero salir a internet y ver…», «averigua…»); Radar confirms the typed topic. Never use for local data or ask for a URL.\n";
 pub(super) const OFFLINE: &str = "Modo sin conexión: no se envió la consulta web.";
 pub(super) const APPROVAL_REQUIRED: &str = "La consulta web requiere confirmación escrita vigente, fuera del modo plan.";
 const INVALID_QUERY: &str = "Envía un tema público breve en un mensaje separado, sin URL, datos locales ni credenciales.";
@@ -113,53 +113,201 @@ pub(super) type Fake = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>
 
 /// Only an explicit standalone human request can supply an outbound topic. No model output,
 /// history, World, agent text, or selected session contributes bytes to it.
-pub(super) fn topic(user: &str) -> Option<&str> {
-    direct_topic(user).or_else(|| conversational_search(user))
+pub(super) fn topic(user: &str) -> Option<String> {
+    if user.chars().any(char::is_control) || user.contains(['\u{2028}', '\u{2029}']) { return None; }
+    direct_topic(user).or_else(|| colloquial_web_search(user))
 }
 
-fn direct_topic(user: &str) -> Option<&str> {
-    let (verb, rest) = user.split_once(char::is_whitespace)?;
+fn direct_topic(user: &str) -> Option<String> {
+    let text = user.trim().trim_matches(['¿', '?', '¡', '!']).trim();
+    let (verb, rest) = text.split_once(char::is_whitespace)?;
     let rest = rest.trim();
     if local_or_mixed(rest) { return None; }
-    let prefix = match verb.to_lowercase().as_str() {
-        "investiga" => Some("sobre "),
-        "research" => Some("about "),
+    let verb_folded = fold_ascii(verb);
+    let rest = match verb_folded.as_str() {
+        "investiga" | "investigar" | "investigame" | "investiguemos" => {
+            let r = strip_prefix_folded(rest, "en internet ")
+                .or_else(|| strip_prefix_folded(rest, "en la web "))
+                .unwrap_or(rest);
+            strip_prefix_folded(r, "sobre ").or_else(|| strip_prefix_folded(r, "acerca de ")).unwrap_or(r)
+        }
+        "research" => strip_prefix_folded(rest, "about ").unwrap_or(rest),
         "busca" => {
-            if rest.get(..12).is_some_and(|s| s.eq_ignore_ascii_case("en internet ")) { Some("en internet ") }
-            else if rest.get(..10).is_some_and(|s| s.eq_ignore_ascii_case("en la web ")) { Some("en la web ") }
+            if let Some(q) = strip_prefix_folded(rest, "en internet ") { q }
+            else if let Some(q) = strip_prefix_folded(rest, "en la web ") { q }
             else { return None; }
         }
         _ => return None,
     };
-    let query = prefix.filter(|p| rest.get(..p.len()).is_some_and(|s| s.eq_ignore_ascii_case(p)))
-        .map_or(rest, |p| rest[p.len()..].trim());
-    Some(query)
+    let query = rest.trim();
+    (!query.is_empty() && !local_or_mixed(query)).then(|| query.to_owned())
 }
 
-/// Commas may separate a greeting from a search command, not arbitrary clauses.
-/// Remove only known lead-ins, never a previous turn or an arbitrary prefix before a comma.
-fn conversational_search(user: &str) -> Option<&str> {
-    fn after<'a>(text: &'a str, phrases: &[&str]) -> Option<&'a str> {
-        phrases.iter().find_map(|phrase| {
-            let (head, tail) = text.split_at_checked(phrase.len())?;
-            if head.to_lowercase() != *phrase { return None; }
-            tail.strip_prefix([' ', ',']).map(str::trim_start)
-        })
+fn strip_lead_ins(user: &str) -> Option<&str> {
+    let text = user.trim().trim_matches(['¿', '?', '¡', '!']).trim();
+    if strip_prefix_folded(text, "no,").is_some() || strip_prefix_folded(text, "no ").is_some() {
+        return None;
+    }
+    let mut current = strip_prefix_folded(text, "si,").unwrap_or(text);
+    for greeting in ["oye", "hey", "hola"] {
+        if let Some(tail) = after_phrase(current, &[greeting]) {
+            current = tail;
+            break;
+        }
+    }
+    const LEAD_INS: &[&str] = &[
+        "por favor", "porfavor", "porfa", "please",
+        "me puedes", "me podrias", "puedes", "podrias", "can you", "could you", "would you",
+        "quiero que", "necesito que", "quisiera que", "quiero", "necesito", "quisiera", "i want to", "i need to",
+    ];
+    for _ in 0..4 {
+        if let Some(tail) = after_phrase(current, LEAD_INS) {
+            current = tail;
+        } else {
+            break;
+        }
+    }
+    Some(current)
+}
+
+fn after_phrase<'a>(text: &'a str, phrases: &[&str]) -> Option<&'a str> {
+    phrases.iter().find_map(|phrase| {
+        let rest = strip_prefix_folded_raw(text, phrase)?;
+        rest.strip_prefix([' ', ',']).map(str::trim_start)
+    })
+}
+
+fn strip_trailing_folded<'a>(text: &'a str, suffix: &str) -> Option<&'a str> {
+    let text_chars: Vec<(usize, char)> = text.char_indices().collect();
+    let suf_chars: Vec<char> = suffix.chars().collect();
+    if text_chars.len() < suf_chars.len() { return None; }
+    let start_idx = text_chars.len() - suf_chars.len();
+    for ((_, a), b) in text_chars[start_idx..].iter().zip(suf_chars.iter()) {
+        if fold_char(*a) != fold_char(*b) { return None; }
+    }
+    let byte_start = text_chars[start_idx].0;
+    Some(text[..byte_start].trim_end())
+}
+
+const GENERIC_WEB_LOCATIONS: &[&str] = &[
+    "en internet", "en la web", "por internet", "en la red", "en google", "en linea",
+    "online", "on the web", "on the internet", "the web", "on google",
+];
+
+const SITE_WEB_LOCATIONS: &[(&str, &str)] = &[
+    ("en linkedin", "en LinkedIn"),
+    ("on linkedin", "on LinkedIn"),
+    ("en wikipedia", "en Wikipedia"),
+    ("on wikipedia", "on Wikipedia"),
+    ("en youtube", "en YouTube"),
+    ("on youtube", "on YouTube"),
+    ("en reddit", "en Reddit"),
+    ("on reddit", "on Reddit"),
+];
+
+fn strip_topic_connectors(text: &str, strip_preposition_a: bool) -> &str {
+    let mut current = text.trim();
+    for _ in 0..2 {
+        if let Some(tail) = after_phrase(current, &["quiero saber", "acerca de", "sobre", "about", "for"]) {
+            current = tail;
+        } else if strip_preposition_a {
+            if let Some(tail) = after_phrase(current, &["a"]) {
+                current = tail;
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    current.trim()
+}
+
+/// Recognizes colloquial internet/web/platform search requests without requiring rigid prefixes.
+/// Keeps conservative boundaries so private/local or multi-task requests are never hijacked.
+fn colloquial_web_search(user: &str) -> Option<String> {
+    if user.chars().any(char::is_control) || user.contains(['\u{2028}', '\u{2029}']) { return None; }
+    let text = strip_lead_ins(user)?;
+    if local_or_mixed(text) { return None; }
+
+    // Pattern 1: "salir a internet y ver ...", "ir a internet a buscar ...", "sal a la web y busca ..."
+    if let Some(after_exit) = after_phrase(text, &[
+        "salir a internet", "sal a internet", "ir a internet", "entrar a internet",
+        "salir a la web", "sal a la web", "ir a la web",
+    ]) {
+        let rest = after_phrase(after_exit, &["y", "a", "para"]).unwrap_or(after_exit);
+        let rest = after_phrase(rest, &[
+            "ver", "ve", "buscar", "busca", "buscame", "buscarme", "averiguar", "averigua",
+            "consultar", "consulta", "investigar", "investiga", "mirar", "mira", "checar", "checa", "chequear", "chequea",
+        ]).unwrap_or(rest);
+        let query = strip_topic_connectors(rest, true);
+        return (!query.is_empty() && !local_or_mixed(query)).then(|| query.to_owned());
     }
 
-    if user.chars().any(char::is_control) || user.contains(['\u{2028}', '\u{2029}']) { return None; }
-    let text = user.trim().trim_matches(['¿', '?', '¡', '!']).trim();
-    let text = strip_prefix_folded(text, "sí,").or_else(|| strip_prefix_folded(text, "si,")).unwrap_or(text);
-    let text = after(text, &["por favor", "porfavor", "porfa"]).unwrap_or(text);
-    let text = after(text, &["puedes", "podrías", "podrias"]).unwrap_or(text);
-    let follow_up = after(text, &["búscalo", "buscalo"]);
-    let rest = follow_up.or_else(|| after(text, &["busca", "buscar"]))?;
-    // A bare "búscalo" cannot authorize importing a topic from chat history.
-    let query = match after(rest, &["en internet", "en la web"]) {
-        Some(topic) => after(topic, &["quiero saber"]).unwrap_or(topic),
-        None => after(follow_up?, &["quiero saber"])?,
-    };
-    (!query.is_empty() && !local_or_mixed(query)).then_some(query)
+    // Pattern 2: "investiga/investigar/investigame/research ..." after polite lead-ins ("¿puedes investigar sobre X?")
+    if let Some(rest) = after_phrase(text, &["investiga", "investigar", "investigame", "investiguemos", "research"]) {
+        let rest = after_phrase(rest, GENERIC_WEB_LOCATIONS).unwrap_or(rest);
+        let query = strip_topic_connectors(rest, false);
+        return (!query.is_empty() && !local_or_mixed(query)).then(|| query.to_owned());
+    }
+
+    // Pattern 3: Search verb + explicit internet/web/platform cue (leading or trailing)
+    let follow_up = after_phrase(text, &["buscalo"]);
+    let rest = follow_up.or_else(|| after_phrase(text, &[
+        "busca", "buscar", "buscame", "buscarme", "busques", "me buscas",
+        "averigua", "averiguar", "averiguame", "averigues",
+        "consulta", "consultar", "consultame",
+        "mira", "mirar", "checa", "chequea", "chequear",
+        "search", "look up", "find",
+    ]))?;
+
+    // 3a: Generic web location right after the verb ("busca en internet ...", "averigua en la web sobre ...")
+    if let Some(after_loc) = after_phrase(rest, GENERIC_WEB_LOCATIONS) {
+        let query = strip_topic_connectors(after_loc, true);
+        return (!query.is_empty() && !local_or_mixed(query)).then(|| query.to_owned());
+    }
+
+    // 3b: Named public web platform right after the verb ("buscarme en LinkedIn a Diego Cortés")
+    for &(phrase, label) in SITE_WEB_LOCATIONS {
+        if let Some(after_site) = after_phrase(rest, &[phrase]) {
+            let subject = strip_topic_connectors(after_site, true);
+            if !subject.is_empty() && !local_or_mixed(subject) {
+                return Some(format!("{subject} {label}"));
+            }
+            return None;
+        }
+    }
+
+    // 3c: Trailing generic web location ("búscame a Diego Cortés en internet")
+    for &loc in GENERIC_WEB_LOCATIONS {
+        let suffix = format!(" {loc}");
+        if let Some(before_loc) = strip_trailing_folded(rest, &suffix) {
+            let query = strip_topic_connectors(before_loc, true);
+            return (!query.is_empty() && !local_or_mixed(query)).then(|| query.to_owned());
+        }
+    }
+
+    // 3d: Trailing named public platform ("búscame a Diego Cortés en LinkedIn")
+    for &(phrase, label) in SITE_WEB_LOCATIONS {
+        let suffix = format!(" {phrase}");
+        if let Some(before_site) = strip_trailing_folded(rest, &suffix) {
+            let subject = strip_topic_connectors(before_site, true);
+            if !subject.is_empty() && !local_or_mixed(subject) {
+                return Some(format!("{subject} {label}"));
+            }
+            return None;
+        }
+    }
+
+    // 3e: Preserved conversational follow-up ("sí, por favor, búscalo, quiero saber ...")
+    if let Some(fu) = follow_up {
+        if let Some(query) = after_phrase(fu, &["quiero saber"]) {
+            let query = query.trim();
+            return (!query.is_empty() && !local_or_mixed(query)).then(|| query.to_owned());
+        }
+    }
+
+    None
 }
 
 fn search_choice(text: &str) -> (Choice, &str) {
@@ -187,61 +335,149 @@ pub(super) fn is_intent(call: &Call) -> bool {
     call.tool == INTENT && call.args.as_object().is_some_and(serde_json::Map::is_empty)
 }
 
-pub(super) fn intent_topic(request: &str) -> &str {
-    // Only the allowlisted conversational lead-in can contain a comma outside the topic.
-    if local_or_mixed(request) { return conversational_search(request).unwrap_or(""); }
-    let text = request.trim().trim_matches(['¿', '?', '¡', '!']).trim();
-    if let Some(query) = topic(text) { return query; }
-    // Keep a contiguous slice, never a generated paraphrase. Unrecognized wrappers or
-    // statements may contain unrelated context; ask for a standalone topic instead.
-    const WRAPPERS: &[&str] = &[
-        "por favor puedes averiguar ", "puedes averiguar ", "podrías averiguar ",
-        "puedes investigar ", "podrías investigar ", "puedes buscar ", "podrías buscar ",
-        "can you find out ", "could you find out ", "can you research ", "could you research ",
-        "please find out ", "please research ",
+pub(super) fn intent_topic(request: &str) -> String {
+    if request.chars().any(char::is_control) || request.contains(['\u{2028}', '\u{2029}']) { return String::new(); }
+    if let Some(query) = topic(request) { return query; }
+    let Some(text) = strip_lead_ins(request) else { return String::new(); };
+    if local_or_mixed(text) { return String::new(); }
+
+    // Strip common colloquial search/lookup wrappers while keeping only words from the user's request.
+    const COLLOQUIAL_WRAPPERS: &[(&str, bool)] = &[
+        ("echale un ojo afuera a ver", false),
+        ("echale un ojo a ver", false),
+        ("echale un ojo", true),
+        ("echa un ojo a ver", false),
+        ("echa un ojo", true),
+        ("mira afuera a ver", false),
+        ("mira a ver", false),
+        ("a ver que encuentras de", false),
+        ("a ver que aparece de", false),
+        ("a ver", false),
+        ("dime que se sabe de", false),
+        ("dime sobre", false),
+        ("me gustaria saber", false),
+        ("quiero saber", false),
+        ("buscame", true),
+        ("buscarme", true),
+        ("me buscas", true),
+        ("buscalo", true),
+        ("buscar", true),
+        ("busca", true),
+        ("busques", true),
+        ("averiguame", false),
+        ("averiguar", false),
+        ("averigua", false),
+        ("averigues", false),
+        ("consultame", false),
+        ("consultar", false),
+        ("consulta", false),
+        ("chequea", false),
+        ("checa", false),
+        ("mira", true),
+        ("find out", false),
+        ("look up", false),
+        ("search for", false),
+        ("search", false),
+        ("research", false),
+        ("check", false),
     ];
-    for prefix in WRAPPERS {
-        if let Some(query) = strip_prefix_folded(text, prefix) {
-            return ["sobre ", "about "].iter().find_map(|prefix| strip_prefix_folded(query, prefix)).unwrap_or(query);
+    for &(wrapper, strip_a) in COLLOQUIAL_WRAPPERS {
+        if let Some(rest) = after_phrase(text, &[wrapper]) {
+            let mut rest = rest.trim();
+            if let Some(after_loc) = after_phrase(rest, GENERIC_WEB_LOCATIONS) {
+                rest = after_loc;
+            }
+            if GENERIC_WEB_LOCATIONS.iter().any(|loc| fold_ascii(rest) == *loc) {
+                return String::new();
+            }
+            let query = strip_topic_connectors(rest, strip_a);
+            if !query.is_empty() && !local_or_mixed(query) {
+                return query.to_owned();
+            }
+            return String::new();
         }
     }
-    const QUESTIONS: &[&str] = &["qué ", "cuál ", "cuáles ", "cuándo ", "cómo ", "dónde ", "por qué ",
-        "what ", "which ", "when ", "how ", "where ", "why "];
-    if request.ends_with('?') && QUESTIONS.iter().any(|prefix| strip_prefix_folded(text, prefix).is_some()) {
-        text
-    } else {
-        ""
+
+    // Reject bare deictic/location-only commands without a subject.
+    let folded = fold_ascii(text);
+    if matches!(folded.as_str(), "buscalo" | "busca" | "buscar" | "buscame" | "averigua" | "investiga" | "search" | "research"
+        | "salir a internet" | "sal a internet" | "ir a internet")
+        || GENERIC_WEB_LOCATIONS.iter().any(|loc| folded == *loc)
+    {
+        return String::new();
+    }
+
+    // When the model explicitly signaled web_research_intent on a clean public request
+    // with an unrecognized colloquial phrasing, propose the user's cleaned text verbatim.
+    (!text.is_empty()).then(|| text.to_owned()).unwrap_or_default()
+}
+
+fn fold_char(c: char) -> char {
+    match c.to_lowercase().next().unwrap_or(c) {
+        'á' => 'a', 'é' => 'e', 'í' => 'i', 'ó' => 'o', 'ú' | 'ü' => 'u',
+        other => other,
     }
 }
 
-fn strip_prefix_folded<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+fn fold_ascii(text: &str) -> String {
+    text.chars().map(fold_char).collect()
+}
+
+fn strip_prefix_folded_raw<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
     let mut end = 0;
     for (a, b) in text.chars().zip(prefix.chars()) {
-        if !a.to_lowercase().eq(b.to_lowercase()) { return None; }
+        if fold_char(a) != fold_char(b) { return None; }
         end += a.len_utf8();
     }
     if text[..end].chars().count() != prefix.chars().count() { return None; }
-    Some(text[end..].trim())
+    Some(&text[end..])
+}
+
+fn strip_prefix_folded<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    strip_prefix_folded_raw(text, prefix).map(str::trim)
 }
 
 /// Conservative signals, not a confidentiality classifier. Do not split a mixed request and
 /// guess which clause was public; both routes must see a single standalone public topic.
 fn local_or_mixed(text: &str) -> bool {
     if super::investigation_intent::local_scope(text) { return true; }
-    let lower = text.to_lowercase();
-    let words: Vec<_> = lower.split(|c: char| !c.is_alphanumeric()).filter(|s| !s.is_empty()).collect();
-    const PRIVATE: &[&str] = &["mi", "mis", "mío", "mía", "tu", "tus", "su", "sus", "nuestro", "nuestra", "nuestros", "nuestras",
-        "vuestro", "vuestra", "vuestros", "vuestras", "my", "mine", "our", "ours", "your", "yours", "his", "her", "their", "theirs", "its"];
-    const CLAUSE: &[&str] = &["y", "and", "luego", "después", "entonces", "también", "además", "pero", "aunque",
-        "then", "afterwards", "also", "but", "however", "separately"];
-    if words.iter().any(|word| PRIVATE.contains(word) || CLAUSE.contains(word)) { return true; }
-    let words = words.join(" ");
-    if ["este repositorio", "este proyecto", "la misión", "el agente", "this repository", "this project", "the local file"]
-        .iter().any(|fragment| words.contains(fragment)) { return true; }
+    let folded = fold_ascii(text);
+    let words: Vec<_> = folded.split(|c: char| !c.is_alphanumeric()).filter(|s| !s.is_empty()).collect();
+    const PRIVATE: &[&str] = &[
+        "mi", "mis", "mio", "mia", "tu", "tus", "nuestro", "nuestra", "nuestros", "nuestras",
+        "vuestro", "vuestra", "vuestros", "vuestras", "my", "mine", "our", "ours", "your", "yours",
+    ];
+    const SECOND_TASK: &[&str] = &[
+        "luego", "despues", "entonces", "tambien", "ademas", "then", "afterwards", "also", "separately",
+    ];
+    const ACTION_VERBS: &[&str] = &[
+        "revisa", "revisar", "lee", "leer", "edita", "editar", "modifica", "modificar",
+        "ejecuta", "ejecutar", "corrige", "corregir", "arregla", "arreglar", "crea", "crear",
+        "lanza", "lanzar", "haz", "hacer", "borra", "elimina", "sube", "comprueba",
+        "check", "read", "edit", "run", "fix", "create", "do", "inspect", "test", "delete",
+    ];
+    if words.iter().any(|word| PRIVATE.contains(word) || SECOND_TASK.contains(word)) { return true; }
+    if words.windows(2).any(|pair| {
+        matches!(pair[0], "y" | "and" | "pero" | "aunque" | "but" | "however") && ACTION_VERBS.contains(&pair[1])
+    }) { return true; }
+    let joined = words.join(" ");
+    if [
+        "este repositorio", "este proyecto", "la mision", "el agente", "los archivos", "las pruebas",
+        "datos privados", "el archivo", "this repository", "this project", "the local file", "the tests", "private data",
+    ].iter().any(|fragment| joined.contains(fragment)) { return true; }
     let body = text.trim().trim_matches(['¿', '?', '¡', '!', '.']);
-    body.contains(['\n', '\r', ';', ',', '¿', '?', '¡', '!'])
+    if body.contains(['\n', '\r', ';', '¿', '?', '¡', '!'])
         || body.match_indices(':').any(|(at, _)| !body[at..].starts_with("://"))
         || body.as_bytes().windows(2).any(|pair| pair[0] == b'.' && pair[1].is_ascii_whitespace())
+    {
+        return true;
+    }
+    // Allow descriptive commas ("Diego Cortés, informático UCN Prime"), but reject a second
+    // imperative task clause after a comma ("..., revisa los archivos").
+    body.split(',').skip(1).any(|clause| {
+        fold_ascii(clause).split(|c: char| !c.is_alphanumeric()).find(|w| !w.is_empty())
+            .is_some_and(|first| ACTION_VERBS.contains(&first))
+    })
 }
 
 pub(super) fn explicit_yes(user: &str) -> bool {

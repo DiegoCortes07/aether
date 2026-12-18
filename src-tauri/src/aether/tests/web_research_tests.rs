@@ -411,3 +411,31 @@ fn web_research_rejects_unsafe_typed_topics_and_model_proposals() {
     assert!(!events.contains("synthetic-marker") && !events.contains("synthetic-private-context"));
     assert!(r.prompts().iter().all(|prompt| !prompt.contains("synthetic-private-context")));
 }
+
+#[test]
+fn web_research_accepts_colloquial_spanish_web_requests_and_still_blocks_local_mixed() {
+    let r = rig(&[], none());
+    let calls = search_only(&r, "sample", Ok(EVIDENCE));
+    for (request, expected_query) in [
+        ("quiero salir a internet y ver quién es Diego Cortés", "quién es Diego Cortés"),
+        ("¿puedes buscarme en LinkedIn a Diego Cortés?", "Diego Cortés en LinkedIn"),
+        ("búscame a Diego Cortés en LinkedIn", "Diego Cortés en LinkedIn"),
+        ("averigua en la web sobre Diego Cortés, informático UCN Prime", "Diego Cortés, informático UCN Prime"),
+        ("mira en Google qué es UCN Prime", "qué es UCN Prime"),
+        ("busca en internet Diego Cortés y UCN Prime", "Diego Cortés y UCN Prime"),
+    ] {
+        let card = r.aether.say(request).unwrap().reply;
+        assert!(card.contains(&format!("«{expected_query}»")), "{request} => {card}");
+        assert!(r.aether.question_expires().is_some(), "{request}");
+        assert!(calls.lock().unwrap().is_empty() && r.prompts().is_empty(), "{request}");
+        r.aether.say("no").unwrap();
+    }
+    for blocked in [
+        "quiero salir a internet y revisar mi repositorio",
+        "búscame en LinkedIn a Diego Cortés y luego revisa las pruebas",
+        "búscame en internet a Diego Cortés y edita el archivo",
+        "averigua en la web sobre mi proyecto",
+    ] {
+        assert!(research::topic(blocked).is_none(), "should block: {blocked}");
+    }
+}

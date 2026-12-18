@@ -2816,7 +2816,7 @@ impl Aether {
             None if !voice && research::topic(text.trim()).is_some() => {
                 self.drop_backlog();
                 let query = research::topic(text.trim()).expect("matched typed research request");
-                let question = self.propose_web_search(query, &engine);
+                let question = self.propose_web_search(&query, &engine);
                 self.finish_turn(&question, save_transcript)
             }
             None => match profile_intent::for_turn(text, &history).and_then(|profile| {
@@ -3666,7 +3666,8 @@ impl Aether {
             if !self.stop.load(Ordering::SeqCst) {
                 if let (Some(request), [call]) = (research_request, reply.calls.as_slice()) {
                     if research::is_intent(call) && reply.tasks.is_empty() {
-                        let question = self.propose_web_search(research::intent_topic(request), engine);
+                        let topic = research::intent_topic(request);
+                        let question = self.propose_web_search(&topic, engine);
                         return Ok(finish(&question));
                     }
                 }
