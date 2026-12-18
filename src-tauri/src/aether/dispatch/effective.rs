@@ -4,9 +4,9 @@
 //! switches a new session to its default profile's orchestrator at start). The evidence comes from the session itself:
 //! the model its own events name (what answered), or, before it has answered, what AETHER's Gentle Shell extension read
 //! from the live session and acknowledged. Neither is proof of what a provider served; both are the agent's own word.
-use crate::assistant::clean;
+use crate::assistant::{clean, models};
 use crate::terminal::gentle_extension::OrchestratorAck;
-use crate::terminal::gentle_profiles::{canonical_model, canonical_name, ProfileInfo};
+use crate::terminal::gentle_profiles::{canonical_model, canonical_name, normalize_bridge_model, ProfileInfo};
 use crate::terminal::protocol::{LaunchOptions, SessionInfo};
 
 /// Reads the orchestrator a launched terminal acknowledged. A seam so tests answer without a Gentle Shell on disk.
@@ -68,13 +68,72 @@ impl Observed {
     }
 }
 
-/// The same model whatever the spelling: with or without its provider, `antigravity-bridge/x` as `antigravity/x`, and a
-/// family alias with no version (`opus`, as Claude Code takes it) as any model of that family.
+fn split_parenthetical_effort(raw: &str) -> Option<(&str, String)> {
+    let trimmed = raw.trim();
+    let (base, rest) = trimmed.rsplit_once(" (")?;
+    let eff = rest.strip_suffix(')')?.trim().to_ascii_lowercase();
+    if matches!(eff.as_str(), "off" | "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | "persistent") {
+        let base = base.trim();
+        if !base.is_empty() {
+            return Some((base, eff));
+        }
+    }
+    None
+}
+
+/// Separates any effort encoded inside a model id or display label (such as `gemini-4-neon-high`,
+/// `antigravity/gemini-4-neon-xhigh`, or `Gemini Neon (High)`) so model and effort compare independently.
+fn normalize_model_and_effort(model: Option<&str>, effort: Option<&str>) -> (Option<String>, Option<String>) {
+    let explicit_effort = effort.map(str::trim).filter(|e| !e.is_empty()).map(str::to_ascii_lowercase);
+    let Some(raw) = model.map(str::trim).filter(|m| !m.is_empty()) else {
+        return (None, explicit_effort);
+    };
+    if let Some((base, embedded)) = split_parenthetical_effort(raw) {
+        return (Some(canonical_model(base)), explicit_effort.or(Some(embedded)));
+    }
+    if let Some(slug) = raw.strip_prefix("antigravity-bridge/").or_else(|| raw.strip_prefix("antigravity/")) {
+        let (canon, tier) = normalize_bridge_model(raw, None);
+        if tier.is_some() {
+            return (Some(canon), explicit_effort.or(tier));
+        }
+        if let Some((base, embedded)) = models::split_agy_model_effort(slug) {
+            return (Some(format!("antigravity/{base}")), explicit_effort.or(Some(embedded)));
+        }
+        return (Some(canon), explicit_effort);
+    }
+    if let Some((base, embedded)) = models::split_agy_model_effort(raw) {
+        return (Some(base), explicit_effort.or(Some(embedded)));
+    }
+    (Some(canonical_model(raw)), explicit_effort)
+}
+
+fn model_tokens(bare: &str) -> Vec<&str> {
+    bare.split(|c: char| !c.is_ascii_alphanumeric()).filter(|part| !part.is_empty()).collect()
+}
+
+/// The same model whatever the spelling: with or without its provider, `antigravity-bridge/x` as `antigravity/x`,
+/// a family alias with no version (`opus`, as Claude Code takes it), or an AGY display name with/without generation
+/// digit (`Gemini Neon` / `Gemini 4 Neon` as `gemini-4-neon`, `Claude Opus 5.5` as `claude-opus-5-5`).
 fn same_model(approved: &str, observed: &str) -> bool {
     let (a, o) = (canonical_model(approved).to_lowercase(), canonical_model(observed).to_lowercase());
-    let bare = |s: &str| s.rsplit('/').next().unwrap_or(s).to_owned();
-    let alias = !a.contains('/') && !a.chars().any(|c| c.is_ascii_digit());
-    a == o || ((!a.contains('/') || !o.contains('/')) && bare(&a) == bare(&o)) || (alias && bare(&o).split(['-', '.']).any(|part| part == a))
+    if let (Some((ap, _)), Some((op, _))) = (a.split_once('/'), o.split_once('/')) {
+        if ap != op { return false; }
+    }
+    fn bare(s: &str) -> &str { s.rsplit('/').next().unwrap_or(s) }
+    let (ba, bo) = (bare(&a), bare(&o));
+    if ba == bo { return true; }
+    let single_alias = !a.contains('/') && !ba.chars().any(|c| c.is_ascii_digit()) && !ba.contains([' ', '-', '.', '_']);
+    if single_alias && model_tokens(bo).contains(&ba) { return true; }
+    let (ta, to) = (model_tokens(ba), model_tokens(bo));
+    if !ta.is_empty() && ta == to { return true; }
+    let is_num = |t: &&str| t.bytes().all(|b| b.is_ascii_digit());
+    let (a_has_num, o_has_num) = (ta.iter().any(is_num), to.iter().any(is_num));
+    if a_has_num != o_has_num {
+        let na: Vec<&str> = ta.into_iter().filter(|t| !is_num(t)).collect();
+        let no: Vec<&str> = to.into_iter().filter(|t| !is_num(t)).collect();
+        if na.len() >= 2 && na == no { return true; }
+    }
+    false
 }
 
 fn named(model: Option<&str>, effort: Option<&str>) -> String {
@@ -100,8 +159,10 @@ fn why(code: &str) -> &'static str {
 
 /// Whether what runs is what was approved; `None` when nothing comparable is known.
 pub(crate) fn differs(approved: &Approved, observed: &Observed) -> Option<bool> {
-    let model = match (approved.model.as_deref(), observed.model.as_deref()) { (Some(a), Some(o)) => Some(!same_model(a, o)), _ => None };
-    let effort = match (approved.effort.as_deref(), observed.effort.as_deref()) { (Some(a), Some(o)) => Some(!a.eq_ignore_ascii_case(o)), _ => None };
+    let (a_model, a_effort) = normalize_model_and_effort(approved.model.as_deref(), approved.effort.as_deref());
+    let (o_model, o_effort) = normalize_model_and_effort(observed.model.as_deref(), observed.effort.as_deref());
+    let model = match (a_model.as_deref(), o_model.as_deref()) { (Some(a), Some(o)) => Some(!same_model(a, o)), _ => None };
+    let effort = match (a_effort.as_deref(), o_effort.as_deref()) { (Some(a), Some(o)) => Some(!a.eq_ignore_ascii_case(o)), _ => None };
     if observed.reason.is_some() { return Some(true); }
     match (model, effort) { (None, None) => None, (m, e) => Some(m.unwrap_or(false) || e.unwrap_or(false)) }
 }
@@ -190,5 +251,52 @@ mod tests {
         assert_eq!(sentence(&plain, None), "");
         let observed = Observed::from(Some("claude-sonnet-5-5".into()), None, None).unwrap();
         assert_eq!(sentence(&plain, Some(&observed)), "Modelo efectivo de la sesión: claude-sonnet-5-5.");
+    }
+
+    #[test]
+    fn agy_combined_id_matches_visible_display_name_and_same_effort() {
+        let approved = Approved::of(&launch(Some("gemini-4-neon-high"), None, None), &[]);
+        let same = Observed::from(Some("Gemini Neon".into()), Some("high".into()), None).unwrap();
+        assert_eq!(differs(&approved, &same), Some(false));
+        assert_eq!(sentence(&approved, Some(&same)),
+            "Modelo efectivo de la sesión: Gemini Neon · esfuerzo high; es lo aprobado.");
+
+        let with_version = Observed::from(Some("Gemini 4 Neon".into()), Some("high".into()), None).unwrap();
+        assert_eq!(differs(&approved, &with_version), Some(false));
+
+        let with_parenthetical = Observed::from(Some("Gemini Neon (High)".into()), None, None).unwrap();
+        assert_eq!(differs(&approved, &with_parenthetical), Some(false));
+
+        let claude_combined = Approved::of(&launch(Some("claude-opus-5-5-high"), None, None), &[]);
+        let claude_visible = Observed::from(Some("Claude Opus 5.5".into()), Some("high".into()), None).unwrap();
+        assert_eq!(differs(&claude_combined, &claude_visible), Some(false));
+    }
+
+    #[test]
+    fn agy_combined_id_still_warns_on_different_effort_or_sibling_model() {
+        let approved = Approved::of(&launch(Some("gemini-4-neon-high"), None, None), &[]);
+
+        // Same model, different effort -> must warn.
+        for other_effort in ["low", "medium", "xhigh"] {
+            let observed = Observed::from(Some("Gemini Neon".into()), Some(other_effort.into()), None).unwrap();
+            assert_eq!(differs(&approved, &observed), Some(true), "effort {other_effort}");
+            assert!(sentence(&approved, Some(&observed)).contains("La sesión NO corre en lo aprobado"), "effort {other_effort}");
+        }
+
+        // Different model in the same Gemini family -> must warn even with the same effort.
+        for sibling in ["Gemini Carbon", "Gemini 4 Carbon", "Gemini Hydrogen", "Gemini 4 Hydrogen", "Orchestrator (Neon)"] {
+            let observed = Observed::from(Some(sibling.into()), Some("high".into()), None).unwrap();
+            assert_eq!(differs(&approved, &observed), Some(true), "sibling {sibling}");
+            assert!(sentence(&approved, Some(&observed)).contains("La sesión NO corre en lo aprobado"), "sibling {sibling}");
+        }
+
+        // Different explicit version digit -> must warn.
+        let older_gen = Observed::from(Some("Gemini 3 Neon".into()), Some("high".into()), None).unwrap();
+        assert_eq!(differs(&approved, &older_gen), Some(true));
+
+        // Different provider on both sides -> must warn even if bare model matches.
+        let cross_provider_approved = Approved::of(&launch(Some("antigravity/gemini-4-neon-high"), None, None), &[]);
+        let cross_provider_observed = Observed::from(Some("openai/gemini-4-neon".into()), Some("high".into()), None).unwrap();
+        assert_eq!(differs(&cross_provider_approved, &cross_provider_observed), Some(true));
     }
 }
