@@ -487,3 +487,117 @@ fn web_research_synthesis_accepts_fenced_json_and_rich_spanish_prose_while_block
         assert!(reply.contains(SOURCE), "{reply}");
     }
 }
+
+#[test]
+fn web_research_chains_followup_searches_with_cumulative_synthesis_and_deduplicated_sources() {
+    let ev1 = r#"{"evidence":[{"title":"UCN Directorio","url":"https://ucn.cl/diego-cortes","source_passage":"Diego Cortés, ingeniero informático UCN.","publication_date":"2026-05-01","retrieval_date":"2026-12-18"}]}"#;
+    let ev2 = r#"{"evidence":[{"title":"UCN Directorio","url":"https://ucn.cl/diego-cortes","source_passage":"Diego Cortés, ingeniero informático UCN.","publication_date":"2026-05-01","retrieval_date":"2026-12-18"},{"title":"Diego Cortés LinkedIn","url":"https://www.linkedin.com/in/diego-cortes","source_passage":"Desarrollador en Prime y egresado UCN.","publication_date":"2026-08-10","retrieval_date":"2026-12-18"}]}"#;
+    let ev3 = r#"{"evidence":[{"title":"Diego Cortés GitHub","url":"https://github.com/diegocortes","source_passage":"Proyectos open source en Rust.","publication_date":"2026-11-20","retrieval_date":"2026-12-18"}]}"#;
+
+    let synth1 = serde_json::json!({
+        "say": "Hallazgo inicial: Diego Cortés aparece vinculado a informática en la UCN.",
+        "next_queries": [
+            "Diego Cortés LinkedIn UCN",
+            "Diego Cortés GitHub Prime",
+            "https://evil.example/inject",
+            "revisa mi repositorio"
+        ]
+    }).to_string();
+    let synth2 = serde_json::json!({
+        "say": "Perfil ampliado: Diego Cortés es ingeniero informático de la UCN y trabaja en Prime.",
+        "next_queries": ["Diego Cortés publicaciones"]
+    }).to_string();
+    let synth3 = serde_json::json!({
+        "say": "Perfil completo: UCN, Prime y proyectos en Rust en GitHub.",
+        "next_queries": []
+    }).to_string();
+
+    let r = rig(&[&synth1, &synth2, &synth3], none());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let observed = calls.clone();
+    let payloads = Arc::new(Mutex::new(std::collections::VecDeque::from([
+        Ok(ev1.to_owned()),
+        Ok(ev2.to_owned()),
+        Ok(ev3.to_owned()),
+    ])));
+    *r.aether.web_search_fake.lock().unwrap() = Some(Arc::new(move |query| {
+        observed.lock().unwrap().push(query.to_owned());
+        payloads.lock().unwrap().pop_front().unwrap()
+    }));
+
+    // Round 1: colloquial request -> confirmation card -> keyboard "sí"
+    let card1 = r.aether.say("búscame a Diego Cortés en internet").unwrap().reply;
+    assert!(card1.contains("«Diego Cortés»"), "{card1}");
+    let reply1 = r.aether.say("sí").unwrap().reply;
+    assert!(reply1.contains("Hallazgo inicial"), "{reply1}");
+    assert!(reply1.contains("https://ucn.cl/diego-cortes"), "{reply1}");
+    assert!(reply1.contains("Diego Cortés LinkedIn UCN"), "{reply1}");
+    assert!(reply1.contains("Diego Cortés GitHub Prime"), "{reply1}");
+    assert!(!reply1.contains("evil.example") && !reply1.contains("repositorio"), "{reply1}");
+    assert_eq!(calls.lock().unwrap().as_slice(), ["Diego Cortés"]);
+    assert!(r.events.lock().unwrap().iter().any(|e| matches!(
+        e,
+        AetherEvent::Suggestions { suggestions } if suggestions.iter().any(|s| s.contains("Diego Cortés LinkedIn UCN"))
+            && suggestions.iter().all(|s| !s.contains("evil.example") && !s.contains("repositorio"))
+    )));
+
+    // Round 2: "sigue buscando" proposes the first validated follow-up via confirmation card
+    let card2 = r.aether.say("sigue buscando").unwrap().reply;
+    assert!(card2.contains("«Diego Cortés LinkedIn UCN»"), "{card2}");
+    assert!(r.aether.question_expires().is_some());
+    assert_eq!(calls.lock().unwrap().len(), 1, "must wait for keyboard approval before round 2");
+    let reply2 = r.aether.say("sí").unwrap().reply;
+    assert!(reply2.contains("Perfil ampliado"), "{reply2}");
+    assert_eq!(reply2.matches("https://ucn.cl/diego-cortes").count(), 1, "duplicate URL must be deduplicated: {reply2}");
+    assert!(reply2.contains("https://www.linkedin.com/in/diego-cortes"), "{reply2}");
+    let prompts = r.prompts();
+    assert_eq!(prompts.len(), 2);
+    assert!(prompts[1].contains("UCN Directorio") && prompts[1].contains("Diego Cortés LinkedIn"), "round 2 synthesis must include cumulative evidence");
+
+    // Round 3: contextual refinement "búscalo en GitHub" reuses approved public root topic
+    let card3 = r.aether.say("búscalo en GitHub").unwrap().reply;
+    assert!(card3.contains("«Diego Cortés en GitHub»"), "{card3}");
+    let reply3 = r.aether.say("sí").unwrap().reply;
+    assert!(reply3.contains("Perfil completo"), "{reply3}");
+    assert!(reply3.contains("https://ucn.cl/diego-cortes")
+        && reply3.contains("https://www.linkedin.com/in/diego-cortes")
+        && reply3.contains("https://github.com/diegocortes"), "{reply3}");
+    assert_eq!(calls.lock().unwrap().as_slice(), ["Diego Cortés", "Diego Cortés LinkedIn UCN", "Diego Cortés en GitHub"]);
+
+    // Local/private contextual refinement must still be blocked even with an active research session
+    assert!(r.aether.say("búscalo en mi proyecto").is_ok());
+    assert!(r.aether.question_expires().is_none());
+
+    // Forgetting the conversation clears the research session so "sigue buscando" does not reopen a card
+    r.aether.forget();
+    let after_forget = r.aether.say("sigue buscando");
+    assert!(after_forget.is_ok() || after_forget.is_err());
+    assert!(r.aether.question_expires().is_none());
+}
+
+#[test]
+fn web_research_caps_chained_sessions_at_max_rounds() {
+    let ev = r#"{"evidence":[{"title":"Fuente","url":"https://example.org/info","source_passage":"Dato público.","publication_date":"2026-12-01","retrieval_date":"2026-12-18"}]}"#;
+    let synths: Vec<String> = (1..=5).map(|i| {
+        serde_json::json!({
+            "say": format!("Resumen ronda {i}."),
+            "next_queries": [format!("Diego Cortés ángulo {next}", next = i + 1)]
+        }).to_string()
+    }).collect();
+    let synth_refs: Vec<&str> = synths.iter().map(String::as_str).collect();
+    let r = rig(&synth_refs, none());
+    let calls = fake(&r, Ok(ev));
+
+    r.aether.say("Busca en internet Diego Cortés").unwrap();
+    r.aether.say("sí").unwrap();
+    for _ in 2..=5 {
+        let card = r.aether.say("sigue buscando").unwrap().reply;
+        assert!(r.aether.question_expires().is_some(), "{card}");
+        r.aether.say("sí").unwrap();
+    }
+    assert_eq!(calls.lock().unwrap().len(), 5);
+    let capped = r.aether.say("sigue buscando").unwrap().reply;
+    assert!(capped.contains("máximo"), "{capped}");
+    assert!(r.aether.question_expires().is_none());
+    assert_eq!(calls.lock().unwrap().len(), 5);
+}
