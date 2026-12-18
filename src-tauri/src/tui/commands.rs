@@ -80,7 +80,7 @@ pub(crate) const COMMANDS: [Command; 79] = [
     Command { name: "open", usage: "/open <agente>", about: "abre la terminal de un agente", takes_args: true },
     Command { name: "mission", usage: "/mission <repo> <tarea>", about: "despacha una misión en un worktree aislado (pide confirmación)", takes_args: true },
     Command { name: "missions", usage: "/missions", about: "lista misiones, envíos y verificaciones", takes_args: false },
-    Command { name: "diff", usage: "/diff <misión>", about: "muestra cambios y verificación de una misión", takes_args: true },
+    Command { name: "diff", usage: "/diff <misión>", about: "cambios, verificación o registro histórico", takes_args: true },
     Command { name: "merge", usage: "/merge <misión>", about: "muestra una revisión independiente y pide confirmación para integrar, sin push", takes_args: true },
     Command { name: "resolve", usage: "/resolve <misión>", about: "resuelve conflictos en segundo plano (pide confirmación)", takes_args: true },
     Command { name: "discard", usage: "/discard <misión>", about: "borra el worktree y la rama de una misión (pide confirmación)", takes_args: true },

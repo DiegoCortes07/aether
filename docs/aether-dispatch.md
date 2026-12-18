@@ -58,9 +58,11 @@ Antes de confirmar, ajusta la selección en el selector o rechaza la tarjeta y f
 | `/restart <agente>` | Inicia otra vez en su carpeta y reanuda la sesión; confirma. |
 | `/deliver <misión>` | Reintenta la tarea aprobada solo si no llegó a escribirse y se identifica su terminal original activa. Pide confirmación; no aprueba otra tarea. |
 | `/resolve <misión>` | Solicita resolver conflictos en segundo plano; resolver no integra. |
-| `/diff <misión>` | Muestra los cambios y la verificación disponibles. Una carpeta sin Git o un registro histórico no acreditan un diff actual. |
+| `/diff <misión>` | Busca por nombre (slug) o ID. Muestra los cambios y la verificación disponibles. Una carpeta sin Git o un registro histórico no acreditan un diff actual. |
 | `/merge <misión>` | Pide la revisión y confirmación de integración; no hace push. |
 | `/discard <misión>` | Elimina el worktree y rama de la misión tras confirmación; irreversible para el trabajo no recuperable. |
+
+Al reiniciar AETHER puedes recuperar el chat y ver `/missions` vacío: la lista solo cubre esta ejecución. Antes de repetir el encargo, prueba `/diff <misión>` con el nombre de la misión o su ID exacto. Si se conserva el registro, lo verás como histórico. Ese registro no restaura la terminal ni permite reenviar la tarea, integrar la rama o descartarla.
 
 Las preguntas de permiso pueden expirar; contesta la tarjeta vigente, no una solicitud histórica. Si un lanzamiento queda esperando una confirmación, resuélvela o revisa `/alerts`; la ausencia de actividad no prueba fallo ni éxito. Si un agente termina, observa el resultado con `/tail`, `/diff` o la vista de misión y comprueba criterios por separado. Usa `/forget` solo para olvidar una terminal terminada; no es una forma de detener una activa.
 

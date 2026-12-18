@@ -824,7 +824,9 @@ fn missions_text(value: &Value) -> (String, String) {
     let partial = value["truncated"] == true;
     if rows.is_empty() {
         if partial { return ("Misiones".into(), "Vista parcial: no caben los datos de las misiones.".into()); }
-        return ("Misiones".into(), "No hay misiones despachadas en esta sesión. /mission <repo> <tarea> despacha una.".into());
+        return ("Misiones".into(), "No hay misiones despachadas en esta sesión.\n\
+            /diff <misión> busca por nombre o ID el registro anterior, si se conserva.\n\
+            /mission <repo> <tarea> despacha una nueva.".into());
     }
     let mut lines: Vec<String> = rows.iter().map(mission_line).collect();
     if partial {

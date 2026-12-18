@@ -296,6 +296,20 @@ fn folder_missions_do_not_claim_an_isolated_branch_or_merge() {
 }
 
 #[test]
+fn empty_missions_offers_a_historical_lookup_before_a_new_launch() {
+    let empty = json!({"state":"missions", "rows":[], "note":"no hay misiones despachadas en esta sesión"});
+    let (title, body) = Direct::Missions.present(&empty.to_string()).unwrap();
+    assert_eq!(title, "Misiones");
+    assert!(body.contains("No hay misiones despachadas en esta sesión."), "{body}");
+    let (lookup, _) = body.split_once("/mission <repo> <tarea>").expect("keep the launch hint");
+    assert!(lookup.contains("/diff <misión>") && lookup.contains("nombre o ID") && lookup.contains("si se conserva"), "{body}");
+
+    let partial = json!({"state":"missions", "rows":[], "truncated":true});
+    let (_, body) = Direct::Missions.present(&partial.to_string()).unwrap();
+    assert!(body.contains("Vista parcial") && !body.contains("No hay misiones") && !body.contains("/mission "), "{body}");
+}
+
+#[test]
 fn historical_diff_reports_only_the_retained_record() {
     let answer = json!({"rows":[{"mission":"h1", "slug":"prior", "history":{"entries":[]},
         "state":"registro histórico; terminal y diff actuales no verificados", "completion":{"verification":"unobserved"}}]}).to_string();
