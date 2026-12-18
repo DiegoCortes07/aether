@@ -18,8 +18,8 @@ fn memory() -> (Memory, i64) {
     (m, id)
 }
 
-/// How `## user_request` opens, written out here so the section stays byte for byte what it has always been.
-const REQUEST_WORDS: &str = "Petición original del usuario. Conserva sus requisitos y criterios; el resumen no los sustituye ni amplía los permisos de la misión. El cierre genérico no autoriza ninguna acción que el usuario haya prohibido. Al informar el resultado, identifica los entregables y comprobaciones que observaste, y qué requisito o decisión sigue pendiente. No presentes como aprobadas las pruebas que no ejecutaste.";
+/// Keep the request framing aligned with the documented handoffs and the exact fenced turn.
+const REQUEST_WORDS: &str = "Petición original del usuario. Si alude a algo que no consta en el encargo, no inventes pasos ni permisos. Conserva sus requisitos y criterios; el resumen no los sustituye ni amplía los permisos de la misión. El cierre genérico no autoriza ninguna acción que el usuario haya prohibido. Al informar el resultado, identifica los entregables y comprobaciones que observaste, y qué requisito o decisión sigue pendiente. No presentes como aprobadas las pruebas que no ejecutaste.";
 
 /// A handoff with no recorded turn: the brief and AETHER's own words are the whole document.
 fn handoff(brief: HandoffBrief) -> Handoff { Handoff::build_unrecorded(brief, Path::new("."), None).unwrap() }
@@ -631,6 +631,21 @@ fn documented_examples() {
     let (written, request) = crossing.markdown().split_once("## user_request").expect("the request is attached");
     assert!(!written.contains("facturación") && request.contains("el agente de facturación"), "{}", crossing.markdown());
     assert_eq!(crossing.related_note().map(|note| note.lines().count()), Some(2));
+}
+
+#[test]
+fn a_followup_is_the_original_turn_not_a_claim_of_complete_history() {
+    let request = "¿Y el otro paso?";
+    let original = handoff(HandoffBrief { objective: "Revisar el cambio".into(), ..Default::default() });
+    assert!(!original.markdown().contains("## user_request"));
+    let sent = original.with_user_request(request).unwrap();
+    let (frame, body) = sent.markdown().split_once("## objective").unwrap();
+    assert!(frame.contains("mensaje original de este turno, no todo el historial"), "{frame}");
+    assert!(frame.contains("prevalece sobre este resumen"));
+    assert!(body.contains("no inventes pasos ni permisos"));
+    assert!(body.ends_with(&format!("\n~~~\n{request}\n~~~\n")));
+    assert!(!body.contains("## plan") && !body.contains("## context"));
+    assert_eq!(danger(sent.markdown()), Danger::None);
 }
 
 #[test]

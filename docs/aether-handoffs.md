@@ -23,7 +23,7 @@ Código: [construcción del handoff](../src-tauri/src/aether/edit/handoff.rs) y 
 | `format`, `plan`, `acceptance` | Modelo, solo cuando lo pidió el usuario | Formato, pasos y criterios; `acceptance` sirve para revisar la misión antes de `/merge`. |
 | `finish` | AETHER | Cierre común: informar entregables, comprobaciones observadas y pendientes; no afirmar pruebas no ejecutadas. |
 | `files_read`, `partial_diff` | AETHER | Evidencia propia de la conversación de edición, cuando existe. |
-| `user_request` | AETHER, palabras originales | Conserva la solicitud tal como llegó cuando la conversación la aporta. |
+| `user_request` | AETHER, palabras originales | Conserva el mensaje que originó la misión. No equivale a una transcripción del chat. |
 
 Los campos vacíos se omiten; `objective` es el único requerido. El handoff abre diciendo qué ayuda y por qué, pero el agente decide cómo lograrlo salvo que el usuario haya pedido pasos. Obligan la solicitud explícita, `constraints` y `finish`; `acceptance` aporta los criterios de revisión. Lo demás sirve como contexto, no como requisito.
 
@@ -48,7 +48,7 @@ El encargo incluye el objetivo y el contexto conocido. No hay `plan`, `format` n
 ````markdown
 # AETHER handoff
 
-Este encargo dice qué se busca y por qué, y reúne lo que puede ayudarte. Cómo lograrlo lo decides tú: explora, cuestiona lo que haga falta y elige el camino que dé el mejor resultado. Respeta lo que el usuario pidió de forma explícita, las condiciones de `constraints` y el cierre de `finish`; si hay `acceptance`, con eso se revisará el resultado. Lo demás es contexto para decidir mejor, no una receta. La petición original está íntegra en `user_request` y prevalece sobre este resumen.
+Este encargo dice qué se busca y por qué, y reúne lo que puede ayudarte. Cómo lograrlo lo decides tú: explora, cuestiona lo que haga falta y elige el camino que dé el mejor resultado. Respeta lo que el usuario pidió de forma explícita, las condiciones de `constraints` y el cierre de `finish`; si hay `acceptance`, con eso se revisará el resultado. Lo demás es contexto para decidir mejor, no una receta. `user_request` contiene el mensaje original de este turno, no todo el historial. Ese mensaje prevalece sobre este resumen.
 
 ## objective
 
@@ -78,7 +78,7 @@ Deja la rama lista para integrar antes de dar la tarea por terminada:
 
 ## user_request
 
-Petición original del usuario. Conserva sus requisitos y criterios; el resumen no los sustituye ni amplía los permisos de la misión. El cierre genérico no autoriza ninguna acción que el usuario haya prohibido. Al informar el resultado, identifica los entregables y comprobaciones que observaste, y qué requisito o decisión sigue pendiente. No presentes como aprobadas las pruebas que no ejecutaste.
+Petición original del usuario. Si alude a algo que no consta en el encargo, no inventes pasos ni permisos. Conserva sus requisitos y criterios; el resumen no los sustituye ni amplía los permisos de la misión. El cierre genérico no autoriza ninguna acción que el usuario haya prohibido. Al informar el resultado, identifica los entregables y comprobaciones que observaste, y qué requisito o decisión sigue pendiente. No presentes como aprobadas las pruebas que no ejecutaste.
 
 ~~~
 el buscador de la tienda tarda mucho cuando hay muchos productos, quiero que vaya rápido
@@ -95,7 +95,7 @@ el buscador de la tienda tarda mucho cuando hay muchos productos, quiero que vay
 ````markdown
 # AETHER handoff
 
-Este encargo dice qué se busca y por qué, y reúne lo que puede ayudarte. Cómo lograrlo lo decides tú: explora, cuestiona lo que haga falta y elige el camino que dé el mejor resultado. Respeta lo que el usuario pidió de forma explícita, las condiciones de `constraints` y el cierre de `finish`; si hay `acceptance`, con eso se revisará el resultado. Lo demás es contexto para decidir mejor, no una receta. La petición original está íntegra en `user_request` y prevalece sobre este resumen. Esa petición parece traer pasos explícitos: síguelos en ese orden.
+Este encargo dice qué se busca y por qué, y reúne lo que puede ayudarte. Cómo lograrlo lo decides tú: explora, cuestiona lo que haga falta y elige el camino que dé el mejor resultado. Respeta lo que el usuario pidió de forma explícita, las condiciones de `constraints` y el cierre de `finish`; si hay `acceptance`, con eso se revisará el resultado. Lo demás es contexto para decidir mejor, no una receta. `user_request` contiene el mensaje original de este turno, no todo el historial. Ese mensaje prevalece sobre este resumen. Esa petición parece traer pasos explícitos: síguelos en ese orden.
 
 ## objective
 
@@ -148,7 +148,7 @@ El modelo sugirió una implementación. Como el usuario no pidió unos pasos con
 ````markdown
 # AETHER handoff
 
-Este encargo dice qué se busca y por qué, y reúne lo que puede ayudarte. Cómo lograrlo lo decides tú: explora, cuestiona lo que haga falta y elige el camino que dé el mejor resultado. Respeta lo que el usuario pidió de forma explícita, las condiciones de `constraints` y el cierre de `finish`; si hay `acceptance`, con eso se revisará el resultado. Lo demás es contexto para decidir mejor, no una receta. La petición original está íntegra en `user_request` y prevalece sobre este resumen.
+Este encargo dice qué se busca y por qué, y reúne lo que puede ayudarte. Cómo lograrlo lo decides tú: explora, cuestiona lo que haga falta y elige el camino que dé el mejor resultado. Respeta lo que el usuario pidió de forma explícita, las condiciones de `constraints` y el cierre de `finish`; si hay `acceptance`, con eso se revisará el resultado. Lo demás es contexto para decidir mejor, no una receta. `user_request` contiene el mensaje original de este turno, no todo el historial. Ese mensaje prevalece sobre este resumen.
 
 ## objective
 

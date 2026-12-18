@@ -86,7 +86,7 @@ const SHAPE: &str = r#""handoff":{"objective":"…","context":"…","constraints
 /// (`assistant::policy`): beside a credential word elsewhere in the document they would turn a confirmation into a refusal.
 pub(crate) const FRAME: &str = "Este encargo dice qué se busca y por qué, y reúne lo que puede ayudarte. Cómo lograrlo lo decides tú: explora, cuestiona lo que haga falta y elige el camino que dé el mejor resultado. Respeta lo que el usuario pidió de forma explícita, las condiciones de `constraints` y el cierre de `finish`; si hay `acceptance`, con eso se revisará el resultado. Lo demás es contexto para decidir mejor, no una receta.";
 /// Added to the frame when the user's own request is attached.
-pub(crate) const FRAME_REQUEST: &str = " La petición original está íntegra en `user_request` y prevalece sobre este resumen.";
+pub(crate) const FRAME_REQUEST: &str = " `user_request` contiene el mensaje original de este turno, no todo el historial. Ese mensaje prevalece sobre este resumen.";
 /// Added after it when that request reads as explicit steps (`has_explicit_steps`, a heuristic: hence «parece»).
 /// The frame's last words sit right before the objective, and the launch gate reads a word such as «tokens» by the
 /// three words before it: «su» there would make a count of model tokens read as somebody's credential.
@@ -526,7 +526,7 @@ impl Handoff {
         if let Some(request) = &self.request {
             let longest = request.split(|c| c != '~').map(str::len).max().unwrap_or(0);
             let fence = "~".repeat((longest + 1).max(3));
-            markdown.push_str(&format!("## user_request\n\nPetición original del usuario. Conserva sus requisitos y criterios; el resumen no los sustituye ni amplía los permisos de la misión. El cierre genérico no autoriza ninguna acción que el usuario haya prohibido. Al informar el resultado, identifica los entregables y comprobaciones que observaste, y qué requisito o decisión sigue pendiente. No presentes como aprobadas las pruebas que no ejecutaste.\n\n{fence}\n{request}\n{fence}\n"));
+            markdown.push_str(&format!("## user_request\n\nPetición original del usuario. Si alude a algo que no consta en el encargo, no inventes pasos ni permisos. Conserva sus requisitos y criterios; el resumen no los sustituye ni amplía los permisos de la misión. El cierre genérico no autoriza ninguna acción que el usuario haya prohibido. Al informar el resultado, identifica los entregables y comprobaciones que observaste, y qué requisito o decisión sigue pendiente. No presentes como aprobadas las pruebas que no ejecutaste.\n\n{fence}\n{request}\n{fence}\n"));
         }
         markdown
     }
