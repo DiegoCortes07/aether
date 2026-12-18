@@ -15,6 +15,16 @@ Esta página reúne los **79 comandos** que aparecen en el registro del composit
 
 La estrella indica si el motor está pensando, ejecutando una herramienta o escribiendo. Si la herramienta sigue activa tras dos segundos, verás **Esperando resultado**. Su reloj es independiente: `4 s / 75 s` indica cuánto lleva la llamada y su límite, no la duración del turno. **Esperando tu respuesta** significa que te toca decidir en la tarjeta; no es un fallo.
 
+Cuando hay espacio, encima de la estrella aparecen hasta tres resultados recientes. **Ctrl+O** abre o cierra la actividad completa. Por ejemplo:
+
+```text
+✓ read_file ×2   ✕ search
+◓ git_status   C:/demo                    4 s / 75 s
+✦ Esperando resultado…  Paso 3/64  12 s  Ctrl+X
+```
+
+En este caso, dos lecturas salieron bien, la búsqueda falló y `git_status` sigue en curso. El símbolo **◆** marca una pregunta pendiente de tu respuesta.
+
 Tras 15 segundos, si hay espacio, verás el motor y el límite de **90 s de inactividad**. Es tiempo sin actividad del motor, no una cuenta atrás desde que enviaste el mensaje. **Ctrl+X** cancela el turno.
 
 ## Proveedor y modelo

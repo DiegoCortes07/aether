@@ -4806,6 +4806,43 @@ fn a_chosen_message_shows_its_rail_and_its_actions_in_the_loop_and_its_keys_act_
 }
 
 #[test]
+fn engine_feedback_keeps_recent_outcomes_in_view_without_replaying_output_or_previous_turns() {
+    use aether::{ConsoleMessage, EngineStep};
+    let (fake, _, mut panel) = fixture(vec![], false);
+    let (tx, rx) = aether::console_queue::channel();
+    panel.set_console_events(rx);
+    panel.submit("Revisa el proyecto");
+    tx.send(ConsoleMessage::EngineStep(EngineStep::Model(2, 64))).unwrap();
+    for (name, ok) in [("list_projects", true), ("read_file", true), ("read_file", true), ("search", false), ("git_status", true)] {
+        tx.send(console_event(AetherEvent::Tool { tool: name.into(), ok, summary: "PRIVATE_RESULT".into() })).unwrap();
+    }
+    panel.poll();
+    let text = all_text(120, 42, &panel);
+    let row = text.lines().find(|row| row.contains("✕ search")).unwrap_or_else(|| panic!("{text}"));
+    assert!(row.contains("✓ read_file ×2") && row.contains("✓ git_status"), "{row}");
+    assert!(!row.contains("list_projects") && !text.contains("PRIVATE_RESULT"), "{text}");
+    assert!(text.contains("Ctrl+O") && text.contains("Paso 2/64"));
+    // An expanded trail already shows every outcome, so it replaces the preview.
+    panel.toggle_activity();
+    let open = all_text(120, 42, &panel);
+    assert!(open.contains("list_projects") && open.matches("git_status").count() == 1, "{open}");
+    panel.toggle_activity();
+    tx.send(console_event(AetherEvent::ToolStart { tool: "list_dir".into(), summary: "src".into() })).unwrap();
+    panel.poll();
+    let active = all_text(120, 42, &panel);
+    assert!(active.find("✕ search").unwrap() < active.find("list_dir").unwrap(), "{active}");
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    panel.submit("Otro asunto");
+    tx.send(ConsoleMessage::EngineStep(EngineStep::Model(1, 64))).unwrap();
+    panel.poll();
+    let next = all_text(120, 42, &panel);
+    assert!(!next.contains("✕ search") && !next.contains("✓ git_status") && !next.contains("list_dir"), "{next}");
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+}
+
+#[test]
 fn engine_feedback_distinguishes_tool_time_waiting_for_results_and_writing() {
     use aether::{ConsoleMessage, EngineStep};
     let (fake, _, mut panel) = fixture(vec![], false);

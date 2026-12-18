@@ -108,6 +108,7 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 
 mod panel;
+mod engine_feedback;
 mod details;
 mod dress;
 mod brief;
@@ -3091,17 +3092,6 @@ fn doing(activity: &Activity) -> (&'static str, Color) {
     if activity.cancelling { ("Cancelando", theme::AMBER) } else { phase(activity.state) }
 }
 
-impl crate::aether::EngineStep {
-    fn label(self, compact: bool) -> String {
-        match self {
-            Self::Model(n, max) if !compact => format!("Paso {n}/{max}"),
-            Self::Model(n, max) => format!("{n}/{max}"),
-            Self::Calls(n, max) if !compact => format!("Llamadas {n}/{max}"),
-            Self::Calls(n, max) => format!("Herr. {n}/{max}"),
-        }
-    }
-}
-
 /// The live row's spinner at `frame`: a quarter turn each, one cell wide (`◐` is the HUD's own glyph; `motion.rs`).
 fn spinner(frame: usize) -> &'static str {
     super::motion::spinner(frame as u64)
@@ -3128,6 +3118,7 @@ fn breathing_star(frame: usize) -> Span<'static> {
 /// in its colour, then, while they fit, the seconds it has been running and how to cancel it. The phase itself is never
 /// dropped.
 fn activity_line(activity: &Activity, width: usize) -> Line<'static> {
+    if let Some(step) = activity.step { return engine_feedback::line(activity, step, width); }
     let (words, accent) = doing(activity);
     let quiet = Style::new().fg(MUTED).bg(NIGHT);
     // Keep the separator out of the animated span: a colour change also redraws an empty cell.
@@ -3135,20 +3126,11 @@ fn activity_line(activity: &Activity, width: usize) -> Line<'static> {
     let used: usize = spans.iter().map(Span::width).sum();
     let mut room = width.saturating_sub(used + MARGIN);
     let time = Span::styled(format!("  {}", elapsed(activity.secs)), quiet);
-    let compact = Span::styled("  ·  Ctrl+X", quiet);
-    if let Some(step) = activity.step {
-        let space = room.saturating_sub(time.width() + if activity.cancelling { 0 } else { compact.width() });
-        let full = format!("  {}", step.label(false));
-        let label = if cells(&full) <= space { full } else { format!("  {}", step.label(true)) };
-        if cells(&label) <= room {
-            room -= cells(&label);
-            spans.push(Span::styled(label, base().fg(theme::NEUTRAL)));
-        }
-    }
     if time.width() <= room {
         room -= time.width();
         spans.push(time);
         let cancel = Span::styled("  ·  Ctrl+X para cancelar", quiet);
+        let compact = Span::styled("  ·  Ctrl+X", quiet);
         if !activity.cancelling {
             if let Some(progress) = &activity.progress {
                 let engine = progress.split(" · ").next().unwrap_or(progress);
@@ -3162,7 +3144,7 @@ fn activity_line(activity: &Activity, width: usize) -> Line<'static> {
                 }
             }
             if cancel.width() <= room { spans.push(cancel); }
-            else if (activity.progress.is_some() || activity.step.is_some()) && compact.width() <= room { spans.push(compact); }
+            else if activity.progress.is_some() && compact.width() <= room { spans.push(compact); }
         }
     }
     Line::from(spans)
@@ -3182,7 +3164,7 @@ fn waiting_line(waiting: &Waiting, step: Option<crate::aether::EngineStep>, widt
         // Preserve a deadline that would otherwise have fitted.
         let room = if room >= deadline { room - deadline } else { room };
         for compact in [false, true] {
-            let label = format!("  {}", step.label(compact));
+            let label = format!("  {}", engine_feedback::label(step, compact));
             if cells(&label) <= room { spans.push(Span::styled(label, base().fg(MUTED))); break; }
         }
     }
@@ -3476,11 +3458,7 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
             let Entry::Tool { tool, waiting: Some(words), .. } = panel.log().entries.get(block.index)? else { return None };
             Some(pending_line(words, tool, "", width.saturating_sub(2 * MARGIN + INDENT)))
         })
-    } else if activity.as_ref().is_some_and(|a| a.step.is_some() && a.state == "pensando" && a.progress.is_some()) {
-        let idle = crate::aether::turn_progress::IDLE_TIMEOUT.as_secs();
-        let hint = format!("Límite: {idle} s de inactividad del motor");
-        Some(Line::from(vec![margin(), Span::styled(tool_cell_clip(&hint, width.saturating_sub(2 * MARGIN)), quiet)]))
-    } else { None };
+    } else { activity.as_ref().and_then(|a| engine_feedback::recent(panel, a, width)) };
     if let Some(row) = newest.code.and_then(seen) { remind_copy(&mut lines[row]); }
     for (arrival, at) in panel.arriving() {
         let block = match arrival { Arrival::Answer => newest.answer, Arrival::Card => newest.card, Arrival::Done => newest.done };
@@ -3507,9 +3485,12 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
         if apart && !lines.is_empty() {
             lines.push(Line::default());
         }
-        lines.extend(trail);
-        if reserved > rows && (!lines.is_empty() || context.is_some()) {
-            lines.push(context.unwrap_or_default());
+        if let Some(context) = context.filter(|_| reserved > rows) {
+            lines.push(context);
+            lines.extend(trail);
+        } else {
+            lines.extend(trail);
+            if reserved > rows && !lines.is_empty() { lines.push(Line::default()); }
         }
         lines.extend(tail);
     } else if lines.is_empty() && width > 2 * MARGIN {

@@ -2,6 +2,23 @@ use super::*;
 use crate::persistence::AetherTurn;
 
 #[test]
+fn engine_feedback_compacts_the_phase_before_losing_the_counter_clock_or_cancel_key() {
+    let activity = Activity { step: Some(crate::aether::EngineStep::Model(12, 64)),
+        state: "resultado", frame: 7, secs: 125, cancelling: false, progress: Some("Motor · modelo".into()) };
+    for width in 4..=120 {
+        let row = activity_line(&activity, width);
+        assert!(row.width() <= width, "overflow at {width}: {row:?}");
+        let text = row.to_string();
+        if width >= 36 {
+            assert!(text.contains("Esperando") && text.contains("12/64") && text.contains("Ctrl+X"), "{width}: {text}");
+            assert!(text.contains("2:05") || text.contains("2 min 05 s"), "{width}: {text}");
+        }
+    }
+    let cancel = activity_line(&Activity { cancelling: true, ..activity }, 42).to_string();
+    assert!(cancel.contains("Cancelando") && !cancel.contains("Ctrl+X"), "{cancel}");
+}
+
+#[test]
 fn live_dispatch_status_renders_engine_step_elapsed_and_cancel_hint() {
     let activity = Activity { step: None, state: "pensando", frame: 0, secs: 15, cancelling: false, progress: Some("OpenCode · DeepSeek · dispatch_mission".into()) };
     let line = plain(&[activity_line(&activity, 120)]).join("");

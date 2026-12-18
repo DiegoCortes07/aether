@@ -88,17 +88,26 @@ impl super::chat::Engine for Held {
 
 /// A chat in the middle of a turn: the question, the tools that already answered and the live row, 12 s in.
 fn working(state: &'static str) -> Panel {
+    use crate::aether::{console_queue, ConsoleEvent, ConsoleMessage, EngineStep};
     let (open, gate) = channel();
-    let (tx, rx) = channel();
+    let (_, rx) = channel();
+    let (tx, events) = console_queue::channel();
     let mut panel = Panel::new(Arc::new(Held { gate: Mutex::new(gate), open }), rx).seeded(&turns()[..2]);
-    panel.submit("¿y qué hacen ahora los demás agentes?");
+    panel.set_console_events(events);
+    panel.submit("¿Qué cambió en este proyecto?");
+    tx.send(ConsoleMessage::EngineStep(EngineStep::Model(3, 64))).unwrap();
+    let emitted_at = std::time::Instant::now() - std::time::Duration::from_secs(4);
     for event in [
-        AetherEvent::Tool { tool: "agent_status".into(), ok: true, summary: String::new() },
-        AetherEvent::Tool { tool: "session_read".into(), ok: true, summary: String::new() },
-        AetherEvent::ToolStart { tool: "git_status".into(), summary: "C:/work/agent-radar".into() },
+        AetherEvent::Tool { tool: "read_file".into(), ok: true, summary: String::new() },
+        AetherEvent::Tool { tool: "read_file".into(), ok: true, summary: String::new() },
+        AetherEvent::Tool { tool: "search".into(), ok: false, summary: String::new() },
         AetherEvent::State { state },
     ] {
-        tx.send(event).unwrap();
+        tx.send(ConsoleMessage::Event(ConsoleEvent { event, emitted_at, argument: None, duration_ms: None })).unwrap();
+    }
+    if state == "investigando" {
+        let event = AetherEvent::ToolStart { tool: "git_status".into(), summary: "C:/demo".into() };
+        tx.send(ConsoleMessage::Event(ConsoleEvent { event, emitted_at, argument: None, duration_ms: None })).unwrap();
     }
     panel.poll();
     panel.set_frame(121);
@@ -808,7 +817,7 @@ fn write_the_preview_page() {
         ("120×30 · sin lectura", scene(120, 30, &State::default(), false)),
         ("140×70 · conversación", scene(140, 70, &typing, true)),
         ("140×44 · respuestas de un modelo que no marca nada", scene_with(140, 44, &typing, true, unmarked())),
-        ("140×44 · AETHER buscando información", scene_with(140, 44, &typing, true, working("investigando"))),
+        ("140×44 · AETHER esperando el resultado de una herramienta", scene_with(140, 44, &typing, true, working("investigando"))),
         ("100×32 · AETHER pensando", scene_with(100, 32, &State::default(), true, working("pensando"))),
         // The detail windows: the overview, a window open, the sheet of a sub-agent, the message, the one-row layout.
         ("140×44 · detalle · resumen (subagentes dentro de la sesión, uno fallido)", detail_scene(140, 44, &State::default(), "c", &[])),

@@ -590,6 +590,8 @@ impl Waiting {
 }
 
 struct Turn {
+    /// Entries predating this worker are not part of its live tool trail.
+    log_start: usize,
     step: Option<aether::EngineStep>,
     /// Display only: the provider's stream or an actual tool result may
     /// arrive without a new global state event.
@@ -1398,7 +1400,10 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         self.log.close_suggestions();
         self.rendered.take();
         self.scroll.set(0);
-        self.turn = Some(Turn { step: None, phase: "pensando", dispatch_refusal: None, resendable: false, handle, started: Instant::now(), done, result: None, voice: false, call: RefCell::new(None) });
+        self.turn = Some(Turn {
+            log_start: self.log.pushed(), step: None, phase: "pensando", dispatch_refusal: None,
+            resendable: false, handle, started: Instant::now(), done, result: None, voice: false, call: RefCell::new(None),
+        });
         true
     }
 
@@ -2009,6 +2014,11 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                 self.using.as_ref().map(|(tool, _)| tool.as_str()))
         };
         Some(Activity { step: turn.step, state, frame: self.frame, secs, cancelling: self.cancelling, progress })
+    }
+
+    pub(super) fn live_entries(&self) -> impl Iterator<Item = &Entry> {
+        let count = self.turn.as_ref().map_or(0, |turn| self.log.pushed().saturating_sub(turn.log_start));
+        self.log.entries.iter().rev().take(count).take_while(|e| !matches!(e, Entry::User(_)))
     }
 
     pub(super) fn tool_secs(&self) -> u64 {
@@ -2739,8 +2749,8 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                     }
                     Ok(PanelEvent::Console(aether::ConsoleMessage::EngineStep(step))) => {
                         if let Some(turn) = &mut self.turn {
+                            header |= turn.step.replace(step) != Some(step) || turn.phase != "pensando";
                             turn.phase = "pensando";
-                            header |= turn.step.replace(step) != Some(step);
                         }
                         continue;
                     }
