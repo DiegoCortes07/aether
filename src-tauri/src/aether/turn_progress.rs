@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 // Leave time for process teardown, sending the tool error and one model decision.
-pub(super) const TOOL_TIMEOUT: Duration = Duration::from_secs(75);
+pub(crate) const TOOL_TIMEOUT: Duration = Duration::from_secs(75);
 const REFUSAL_SILENCE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Only a visible reply can extend a refused launch's short correction window.

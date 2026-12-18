@@ -591,6 +591,27 @@ fn wait_for_cancel(cancel: &AtomicBool) -> AssistantError {
 fn is_mutating(name: &str) -> bool { !READ_ONLY_TOOLS.contains(&name) && !["offer_options", "propose_tasks", "suggest_replies"].contains(&name) }
 
 #[test]
+fn engine_feedback_observes_api_prose_without_relaying_it_and_closes_silent_tools() {
+    use super::super::ConsoleMessage;
+    let r = rig(true);
+    let events = r.aether.console_events();
+    let fake = Fake::new(|mcp, _, on_text| {
+        mcp.names();
+        mcp.call("list_workspaces", json!({}));
+        on_text("PRIVATE_DRAFT");
+        on_text(" continues");
+        answer("Lista preparada.")
+    });
+    let mut req = input("Mira mis espacios", "");
+    req.engine = "anthropic-api";
+    assert!(r.aether.native_turn(&req, &fake).unwrap().contains("Lista preparada."));
+    let events: Vec<_> = events.try_iter().collect();
+    assert_eq!(events.iter().filter(|m| matches!(m, ConsoleMessage::Writing)).count(), 1);
+    assert!(events.iter().any(|m| matches!(m, ConsoleMessage::ToolReturned { tool, ok: true, .. } if tool == "list_workspaces")));
+    assert!(!events.iter().any(|m| matches!(m, ConsoleMessage::Event(e) if matches!(e.event, AetherEvent::SayDelta { .. }))));
+}
+
+#[test]
 fn engine_feedback_call_based_runners_show_the_effective_bound_even_on_a_continuation() {
     use super::super::{ConsoleMessage, EngineStep};
     for (max, limit) in [(NATIVE_MAX_TURNS, super::MAX_STEPS - 1), (2, 6)] {

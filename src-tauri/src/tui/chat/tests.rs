@@ -2199,7 +2199,7 @@ fn only_a_named_block_that_the_copy_command_takes_offers_it() {
 
 #[test]
 fn the_row_of_a_question_empties_its_bar_and_gives_up_the_bar_first_and_the_seconds_next() {
-    let line = |left, lit, width| plain(&[waiting_line(&Waiting { left, lit }, width)]).remove(0);
+    let line = |left, lit, width| plain(&[waiting_line(&Waiting { left, lit }, None, width)]).remove(0);
     assert_eq!(line(Some(42), 7, 80), " ◆ Esperando tu respuesta  ·  caduca en 42 s  ━━━━━━━╌╌╌");
     assert_eq!(line(Some(1), 1, 80), " ◆ Esperando tu respuesta  ·  caduca en 1 s  ━╌╌╌╌╌╌╌╌╌");
     assert_eq!(line(Some(42), 7, 56), " ◆ Esperando tu respuesta  ·  caduca en 42 s", "no cell for the whole bar");

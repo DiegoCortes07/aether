@@ -13,7 +13,9 @@ Esta página reúne los **79 comandos** que aparecen en el registro del composit
 
 **Paso 2/64** indica que el motor va por la segunda ronda de la consulta. No es una estimación de cuánto falta ni el número de tareas del plan. Una ronda puede usar varias herramientas. Si el motor solo informa de llamadas (Codex, OpenCode o AGY), verás **Llamadas 2/63** con el límite efectivo, no un número de pasos inventado. Una continuación puede tener un presupuesto menor.
 
-Si un turno sigue en curso tras 15 segundos, la fila de actividad muestra el motor y, cuando corresponde, la herramienta activa, además del tiempo transcurrido. **Ctrl+X** cancela el turno; el aviso no implica que AETHER haya terminado.
+La estrella indica si el motor está pensando, ejecutando una herramienta o escribiendo. Si la herramienta sigue activa tras dos segundos, verás **Esperando resultado**. Su reloj es independiente: `4 s / 75 s` indica cuánto lleva la llamada y su límite, no la duración del turno. **Esperando tu respuesta** significa que te toca decidir en la tarjeta; no es un fallo.
+
+Tras 15 segundos, si hay espacio, verás el motor y el límite de **90 s de inactividad**. Es tiempo sin actividad del motor, no una cuenta atrás desde que enviaste el mensaje. **Ctrl+X** cancela el turno.
 
 ## Proveedor y modelo
 

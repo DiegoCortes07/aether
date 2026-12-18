@@ -791,10 +791,17 @@ impl Aether {
                     return;
                 }
                 host.idle.pulse();
-                host.pre_tool_text.lock().unwrap_or_else(|e| e.into_inner()).push_str(text);
+                let first_words = {
+                    let mut draft = host.pre_tool_text.lock().unwrap_or_else(|e| e.into_inner());
+                    let first = draft.trim_start().is_empty() && !text.trim().is_empty();
+                    draft.push_str(text);
+                    first
+                };
                 input.draft.lock().unwrap_or_else(|e| e.into_inner()).push(text);
                 if input.save_transcript && crate::assistant::api::Engine::from_id(input.engine).is_none() {
                     self.emit(AetherEvent::SayDelta { text: text.to_owned() });
+                } else if input.save_transcript && first_words {
+                    self.emit_console_block(|| ConsoleMessage::Writing);
                 }
             }
         };

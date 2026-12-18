@@ -892,7 +892,13 @@ impl Log {
             Entry::MissionCard(card) => Entry::MissionCard(sanitize_mission_card(card)),
             Entry::Plan(_) | Entry::Context(_) | Entry::Diff(_) | Entry::Check { .. } => entry,
         };
-        self.push_clean(entry);
+        // An in-flight reply must stay last so the next delta still appends
+        // to it. Apply the normal tool sanitization before inserting the row.
+        if self.draft.is_some() && matches!(entry, Entry::Tool { .. }) {
+            self.push_background(entry);
+        } else {
+            self.push_clean(entry);
+        }
     }
 
     /// A root session paused (`Entry::Paused`). Deduplicates per `(who, project)` across recent interleaved entries
@@ -1059,7 +1065,6 @@ impl Log {
     }
 
     fn push_tool(&mut self, tool: &str, ok: bool, argument: Option<&str>, duration_ms: Option<u128>) {
-        self.drop_draft();
         // A call that follows another one is of the same activity: open like it, or closed like it.
         let expanded = self.trail_open();
         self.push(Entry::Tool {
@@ -1071,6 +1076,7 @@ impl Log {
     /// The row of a tool call that stopped at a question for the user: it says what it waits for, never «falló», and
     /// carries no duration (the call is not over).
     pub(super) fn wait_tool(&mut self, tool: &str, waiting: &str, argument: Option<&str>) {
+        self.drop_draft();
         self.push_tool(tool, true, argument, None);
         if let Some(Entry::Tool { waiting: slot, .. }) = self.entries.back_mut() { *slot = Some(tool_ui_text(waiting, 40)); }
     }
@@ -2742,6 +2748,8 @@ impl Arrival {
 /// Where the newest entries a frame paints over are in the drawn conversation (`drawn`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Newest {
+    /// The live tool question may have scrolled above its confirmation card.
+    pending: Option<Block>,
     /// The signature over the newest final answer, the newest confirmation and the newest finished task.
     answer: Option<Block>,
     card: Option<Block>,
@@ -2944,11 +2952,15 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, mut noted: Option<
                 model = None;
             }
         }
+        let pending = matches!(entry, Entry::Tool { waiting: Some(_), .. }) && waits(index);
         answered |= matches!(entry, Entry::User(_));
         broke = match entry { Entry::Error(_) => true, Entry::User(_) => false, _ => broke };
         if let Some(noted) = noted.as_deref_mut() {
             // Counted from the newest row: the last of these rows is `total_rows` rows above it.
             let below = total_rows + lines.len();
+            if pending {
+                noted.newest.pending.get_or_insert(Block { index, up: below.saturating_sub(1 + head), rows: content_rows });
+            }
             if matches!(entry, Entry::MissionCard(card) if card.waiting) {
                 if let Some(row) = mission_card::question_row(&lines) {
                     noted.mission_links.push((below - row - 1, index));
@@ -3062,6 +3074,8 @@ fn phase(state: &str) -> (&'static str, Color) {
     match state {
         "escuchando" => ("Escuchando", theme::EMERALD),
         "pensando" => ("Pensando", LAVENDER),
+        "herramienta" => ("Ejecutando herramienta", theme::CYAN),
+        "resultado" => ("Esperando resultado", theme::CYAN),
         "investigando" => ("Buscando información", theme::CYAN),
         "actuando" => ("Ejecutando la acción", theme::AMBER),
         "hablando" => ("Escribiendo la respuesta", LAVENDER),
@@ -3157,10 +3171,21 @@ fn activity_line(activity: &Activity, width: usize) -> Line<'static> {
 /// The live row of an open question, in the place of a running turn's (chat-design-proposals, proposal 8): the waiting
 /// glyph where AETHER's star was and, while they fit, how long it still waits in the Bandeja's words and a short bar that empties
 /// beside them. Too narrow, the bar goes first and the seconds next. The last ten seconds are bold; nothing blinks.
-fn waiting_line(waiting: &Waiting, width: usize) -> Line<'static> {
+fn waiting_line(waiting: &Waiting, step: Option<crate::aether::EngineStep>, width: usize) -> Line<'static> {
     let mut on = base().fg(theme::AMBER);
     if waiting.left.is_some_and(|left| left <= 10) { on = on.add_modifier(Modifier::BOLD); }
     let mut spans = vec![margin(), Span::styled(format!("◆ {WAITING}"), on)];
+    if let Some(step) = step {
+        let used = spans.iter().map(Span::width).sum::<usize>() + MARGIN;
+        let deadline = waiting.left.map_or(0, |left| cells(&format!("  ·  caduca en {left} s")));
+        let room = width.saturating_sub(used);
+        // Preserve a deadline that would otherwise have fitted.
+        let room = if room >= deadline { room - deadline } else { room };
+        for compact in [false, true] {
+            let label = format!("  {}", step.label(compact));
+            if cells(&label) <= room { spans.push(Span::styled(label, base().fg(MUTED))); break; }
+        }
+    }
     let Some(left) = waiting.left else { return Line::from(spans) };
     let bar = vec![
         Span::styled(format!("  {}", "━".repeat(waiting.lit)), base().fg(theme::AMBER)),
@@ -3179,10 +3204,13 @@ fn waiting_line(waiting: &Waiting, width: usize) -> Line<'static> {
 /// The row of the tool the running turn uses now (S14): the last row of the trail, as its finished row will be (`Call`),
 /// with a spinner for its state that turns with the live row's clock. What it acts on is
 /// cleaned like every text of the log.
-fn tool_line(tool: &str, summary: &str, frame: usize, width: usize) -> Line<'static> {
-    let one_line = |text: &str| last::sanitize(text).replace('\n', " ").trim().to_owned();
-    let (glyph, name, hint) = (format!("{} ", spinner(frame + 1)), one_line(tool), one_line(summary));
-    Call { glyph: &glyph, colour: theme::CYAN, name: &name, hint: &hint, said: "", time: "" }.row(TRAIL_END, width.saturating_sub(2 * MARGIN + INDENT))
+fn tool_line(tool: &str, summary: &str, frame: usize, width: usize, open: bool, seconds: Option<u64>) -> Line<'static> {
+    let glyph = format!("{} ", spinner(frame + 1));
+    let limit = crate::aether::turn_progress::TOOL_TIMEOUT.as_secs();
+    let time = seconds.map_or_else(String::new, |s| format!("{s} s / {limit} s"));
+    let (name, hint) = (tool_ui_text(tool, 40), tool_ui_text(summary, 80));
+    Call { glyph: &glyph, colour: theme::CYAN, name: &name, hint: &hint, said: "", time: &time }
+        .row(if open { TRAIL_END } else { "" }, width.saturating_sub(2 * MARGIN + INDENT))
 }
 
 /// The row of the tool the running turn uses now while its activity is closed: under the summary, a spinner, what the
@@ -3397,11 +3425,14 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
     // the turn is at.
     let trail_open = panel.log().trail_open();
     let tool = activity.as_ref().and_then(|activity| panel.using().map(|(tool, summary)| {
-        if trail_open { tool_line(tool, summary, activity.frame, width) } else { step_line(tool, summary, activity.frame, width) }
+        if trail_open || activity.step.is_some() {
+            tool_line(tool, summary, activity.frame, width, trail_open, activity.step.map(|_| panel.tool_secs()))
+        } else { step_line(tool, summary, activity.frame, width) }
     }).or_else(|| panel.dispatch_refusal().map(|reason| Line::from(vec![
         margin(), Span::styled(format!("Despacho rechazado: {reason}."), note),
     ]))));
-    let live = activity.map(|activity| activity_line(&activity, width)).or_else(|| panel.waiting().filter(|_| room_for_live).map(|waiting| waiting_line(&waiting, width)));
+    let live = activity.as_ref().map(|activity| activity_line(activity, width))
+        .or_else(|| panel.waiting().filter(|_| room_for_live).map(|waiting| waiting_line(&waiting, panel.waiting_step(), width)));
     // A running `!` line (S14) has a live row of its own, above AETHER's, whether or not a turn runs.
     let shell = panel.shell_activity().filter(|_| room_for_live).map(|(line, frame, elapsed)| shell_line(line, frame, elapsed.as_secs(), width));
     let queued = panel.queued();
@@ -3438,6 +3469,18 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
         for span in lines[row].spans.iter_mut().filter(|span| !span.content.trim().is_empty()) { span.style = span.style.add_modifier(Modifier::UNDERLINED); }
     }
     let newest = panel.newest();
+    // Reuse the spacer above the live row rather than moving the transcript,
+    // selection or card when a wait becomes long or the user scrolls.
+    let context = if panel.waiting().is_some() && panel.waiting_step().is_some() {
+        newest.pending.filter(|block| seen(block.up).is_none()).and_then(|block| {
+            let Entry::Tool { tool, waiting: Some(words), .. } = panel.log().entries.get(block.index)? else { return None };
+            Some(pending_line(words, tool, "", width.saturating_sub(2 * MARGIN + INDENT)))
+        })
+    } else if activity.as_ref().is_some_and(|a| a.step.is_some() && a.state == "pensando" && a.progress.is_some()) {
+        let idle = crate::aether::turn_progress::IDLE_TIMEOUT.as_secs();
+        let hint = format!("Límite: {idle} s de inactividad del motor");
+        Some(Line::from(vec![margin(), Span::styled(tool_cell_clip(&hint, width.saturating_sub(2 * MARGIN)), quiet)]))
+    } else { None };
     if let Some(row) = newest.code.and_then(seen) { remind_copy(&mut lines[row]); }
     for (arrival, at) in panel.arriving() {
         let block = match arrival { Arrival::Answer => newest.answer, Arrival::Card => newest.card, Arrival::Done => newest.done };
@@ -3465,8 +3508,8 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
             lines.push(Line::default());
         }
         lines.extend(trail);
-        if reserved > rows && !lines.is_empty() {
-            lines.push(Line::default());
+        if reserved > rows && (!lines.is_empty() || context.is_some()) {
+            lines.push(context.unwrap_or_default());
         }
         lines.extend(tail);
     } else if lines.is_empty() && width > 2 * MARGIN {

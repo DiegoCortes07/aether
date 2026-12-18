@@ -17,7 +17,7 @@ pub(crate) const CONSOLE_QUEUE_CAP: usize = 2_000;
 /// Pure progress that a later event supersedes: engine step, state and live tool. Everything else (answers,
 /// `SayDelta` chunks, results, errors, questions, tasks, counters, diffs, checks) carries content and is kept.
 fn is_progress(message: &ConsoleMessage) -> bool {
-    matches!(message, ConsoleMessage::EngineStep(_))
+    matches!(message, ConsoleMessage::EngineStep(_) | ConsoleMessage::Writing)
         || matches!(message, ConsoleMessage::Event(e) if matches!(e.event, AetherEvent::State { .. } | AetherEvent::ToolStart { .. }))
 }
 

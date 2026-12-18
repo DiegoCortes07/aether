@@ -4806,6 +4806,84 @@ fn a_chosen_message_shows_its_rail_and_its_actions_in_the_loop_and_its_keys_act_
 }
 
 #[test]
+fn engine_feedback_distinguishes_tool_time_waiting_for_results_and_writing() {
+    use aether::{ConsoleMessage, EngineStep};
+    let (fake, _, mut panel) = fixture(vec![], false);
+    let (tx, rx) = aether::console_queue::channel();
+    panel.set_console_events(rx);
+    panel.submit("Revisa el estado");
+    tx.send(ConsoleMessage::EngineStep(EngineStep::Model(3, 64))).unwrap();
+    tx.send(console_event(AetherEvent::ToolStart { tool: "git_status".into(), summary: "C:/demo".into() })).unwrap();
+    tx.send(console_event(AetherEvent::State { state: "investigando" })).unwrap();
+    panel.poll();
+    let shown = all_text(96, 24, &panel);
+    assert!(shown.contains("Ejecutando herramienta…") && shown.contains("git_status") && shown.contains("C:/demo"), "{shown}");
+    panel.turn.as_mut().unwrap().started = Instant::now() - Duration::from_secs(22);
+    panel.tool_started.as_mut().unwrap().1 = Instant::now() - Duration::from_secs(4);
+    panel.animate();
+    for width in [64, 110] {
+        let shown = all_text(width, 22, &panel);
+        for label in ["Esperando resultado…", "4 s / 75 s", "3/64", "22 s", "Ctrl+X"] {
+            assert!(shown.contains(label), "{label}: {shown}");
+        }
+    }
+    tx.send(console_event(AetherEvent::Tool { tool: "git_status".into(), ok: true, summary: "PRIVATE_OUTPUT".into() })).unwrap();
+    tx.send(ConsoleMessage::ToolReturned { tool: "git_status".into(), ok: true, at: Instant::now() }).unwrap();
+    panel.poll();
+    let shown = all_text(120, 22, &panel);
+    assert!(shown.contains("Pensando…") && shown.contains("90 s de inactividad") && !shown.contains("PRIVATE_OUTPUT"), "{shown}");
+    tx.send(ConsoleMessage::Writing).unwrap();
+    panel.poll();
+    let shown = all_text(96, 22, &panel);
+    assert!(shown.contains("Escribiendo la respuesta…") && !shown.contains("inactividad"), "{shown}");
+    assert!(panel.log().entries().any(|e| matches!(e, Entry::Tool { times: 1, .. })));
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+}
+
+#[test]
+fn engine_feedback_closes_silent_tools_once_and_keeps_the_visible_draft() {
+    use aether::{ConsoleMessage, EngineStep};
+    let (fake, _, mut panel) = fixture(vec![], false);
+    let (tx, rx) = aether::console_queue::channel();
+    panel.set_console_events(rx);
+    panel.submit("Lista los proyectos");
+    tx.send(ConsoleMessage::EngineStep(EngineStep::Calls(1, 63))).unwrap();
+    tx.send(console_event(AetherEvent::SayDelta { text: "Avance".into() })).unwrap();
+    tx.send(console_event(AetherEvent::ToolStart { tool: "list_projects".into(), summary: String::new() })).unwrap();
+    tx.send(ConsoleMessage::ToolReturned { tool: "list_projects".into(), ok: true, at: Instant::now() }).unwrap();
+    tx.send(console_event(AetherEvent::SayDelta { text: " visible".into() })).unwrap();
+    panel.poll();
+    let shown = all_text(96, 24, &panel);
+    assert!(panel.using().is_none() && shown.contains("Avance visible") && shown.contains("Escribiendo la respuesta…"), "{shown}");
+    assert!(panel.log().entries().any(|e| matches!(e, Entry::Tool { tool, ok: true, times: 1, .. } if tool == "list_projects")));
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+}
+
+#[test]
+fn engine_feedback_a_question_retains_its_step_and_never_claims_success() {
+    use aether::{ConsoleMessage, EngineStep};
+    let (fake, _, mut panel) = fixture(vec![], false);
+    let (tx, rx) = aether::console_queue::channel();
+    panel.set_console_events(rx);
+    panel.submit("Revisa el cambio");
+    tx.send(ConsoleMessage::EngineStep(EngineStep::Model(4, 8))).unwrap();
+    tx.send(console_event(AetherEvent::ToolStart { tool: "edit_file".into(), summary: "notes.md".into() })).unwrap();
+    tx.send(console_event(AetherEvent::ToolWaiting { tool: "edit_file".into(), summary: "esperando confirmación".into() })).unwrap();
+    tx.send(console_event(AetherEvent::Confirm { title: "Editar".into(), what: "notes.md".into(), danger: vec![], parts: vec![], question: "¿Continuar?".into(), expires_at: crate::collector::now_ms() + 60_000 })).unwrap();
+    panel.poll();
+    assert!(all_text(96, 24, &panel).contains("Esperando tu respuesta"));
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    let shown = all_text(96, 24, &panel);
+    for label in ["Esperando confirmación", "edit_file", "Paso 4/8", "caduca en"] {
+        assert!(shown.contains(label), "{label}: {shown}");
+    }
+    assert!(!shown.contains("✓ edit_file") && !shown.contains("falló") && !shown.contains("Ejecutando"));
+}
+
+#[test]
 fn engine_feedback_step_is_live_resizes_and_does_not_leak_to_the_next_turn() {
     use aether::{ConsoleMessage::EngineStep as Step, EngineStep::*};
     let (fake, _, mut panel) = fixture(vec![], false);

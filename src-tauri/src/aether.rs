@@ -262,6 +262,10 @@ pub(crate) enum EngineStep {
 /// Local TUI delivery metadata, not part of the public or serialized event.
 pub(crate) enum ConsoleMessage {
     EngineStep(EngineStep),
+    /// An API answer has begun. Provisional text is not a publishable reply.
+    Writing,
+    /// Closes a start if the tool did not emit its own result. Never contains output.
+    ToolReturned { tool: String, ok: bool, at: std::time::Instant },
     Merge(merge_activity::Update),
     Context(history_window::Window),
     /// Ephemeral display receipt. Not persisted, parsed from prose or shared with a provider.
@@ -4008,7 +4012,12 @@ impl Aether {
                 });
                 // A question that came without a card or a choice of its own still closes the call as waiting.
                 if matches!(outcome, ToolOutcome::Ask(_)) { self.waiting_row(WAITING_ANSWER); }
-                if let ToolOutcome::Result(text) = &outcome { self.thread.portable.read(&call, text); }
+                if let ToolOutcome::Result(text) = &outcome {
+                    self.emit_console_block(|| ConsoleMessage::ToolReturned {
+                        tool: clean(&call.tool, 40), at: std::time::Instant::now(), ok: outcome.dispatch_succeeded(),
+                    });
+                    self.thread.portable.read(&call, text);
+                }
                 *self.call_in_flight.lock().unwrap() = None;
                 outcome
             }
