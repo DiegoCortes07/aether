@@ -81,9 +81,19 @@ pub(crate) fn share(base: &Path, key: &str, images: &[(usize, ImageInput)]) -> R
     Ok(shared)
 }
 
+/// Whether `key` is a folder name `mission_key` or `terminal_key` can make: a prefix and at most 64 safe characters.
+fn valid_key(key: &str) -> bool {
+    !key.is_empty() && key.len() <= 2 + 64 && key.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+}
+
+/// Whether `base` is a real folder: a link or a junction (or a missing path) is not, and is never read through.
+fn real_dir(base: &Path) -> bool {
+    std::fs::symlink_metadata(base).map(|m| m.is_dir() && !m.file_type().is_symlink()).unwrap_or(false)
+}
+
 /// Removes the folder `key` under `base` and every copy in it; nothing when there is none. A link is never followed.
 pub(crate) fn release(base: &Path, key: &str) {
-    if key.is_empty() || safe(key) != key { return; }
+    if !valid_key(key) || !real_dir(base) { return; }
     let dir = base.join(key);
     match std::fs::symlink_metadata(&dir) {
         Ok(meta) if meta.is_dir() => { let _ = std::fs::remove_dir_all(&dir); }
@@ -93,6 +103,7 @@ pub(crate) fn release(base: &Path, key: &str) {
 
 /// Removes every mission's or terminal's folder under `base` that `live` says is gone.
 pub(crate) fn sweep(base: &Path, live: &dyn Fn(&str) -> bool) {
+    if !real_dir(base) { return; }
     let Ok(entries) = std::fs::read_dir(base) else { return };
     for entry in entries.flatten() {
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue };

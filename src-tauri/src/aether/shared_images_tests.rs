@@ -93,3 +93,39 @@ fn forwarded_text_is_one_line_naming_each_copy_and_passes_the_message_checks() {
     assert_eq!(forwarded_text("hola", &[]), "hola");
     assert_eq!(card_lines(&shared).lines().count(), 2);
 }
+
+#[test]
+fn a_long_id_is_released_like_any_other() {
+    let base = Base::new();
+    for len in [62, 63, 64, 90] {
+        let key = terminal_key(&"z".repeat(len));
+        share(&base.0, &key, &[(0, png())]).unwrap();
+        assert!(base.0.join(&key).is_dir());
+        release(&base.0, &key);
+        assert!(!base.0.join(&key).exists(), "id of {len} characters");
+    }
+}
+
+/// `<link>` as a junction to `target` (no privilege needed, unlike a symlink).
+#[cfg(windows)]
+fn junction(link: &Path, target: &Path) {
+    let status = std::process::Command::new("cmd").arg("/C").arg("mklink").arg("/J").arg(link).arg(target)
+        .stdout(std::process::Stdio::null()).status().unwrap();
+    assert!(status.success());
+}
+
+#[cfg(windows)]
+#[test]
+fn a_base_that_is_a_junction_is_never_swept_nor_released_through() {
+    let outside = Base::new();
+    let kept = share(&outside.0, "t-x", &[(0, png())]).unwrap();
+    let holder = Base::new();
+    std::fs::create_dir_all(&holder.0).unwrap();
+    let link = holder.0.join("linked-base");
+    junction(&link, &outside.0);
+    sweep(&link, &|_| false);
+    assert!(kept[0].path.is_file(), "sweep followed the junction");
+    release(&link, "t-x");
+    assert!(kept[0].path.is_file(), "release followed the junction");
+    let _ = std::fs::remove_dir(&link);
+}

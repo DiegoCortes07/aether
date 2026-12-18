@@ -4766,3 +4766,25 @@ fn message_agent_to_several_agents_refuses_the_turn_images_instead_of_dropping_t
     assert!(r.host.log.lock().unwrap().is_empty());
     let _ = std::fs::remove_dir_all(&source);
 }
+
+/// A shared message that the checks refuse (a shell line) leaves no copy behind in the agent's folder.
+#[test]
+fn a_refused_message_with_the_turn_images_leaves_no_copies() {
+    let r = rig();
+    let mut session = gentle_shell(&r, 5000);
+    session.program = "claude".into();
+    session.id = format!("share-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+    let id = session.id.clone();
+    *r.host.sessions.lock().unwrap() = Some(vec![session]);
+    let source = std::env::temp_dir().join(format!("aether-share-source-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&source).unwrap();
+    let png = source.join("captura.png");
+    std::fs::write(&png, b"\x89PNG\r\n\x1a\nsynthetic").unwrap();
+    let folder = crate::aether::shared_images::base().join(format!("t-{id}"));
+    r.model(&[call("message_agent", serde_json::json!({"target": format!("t-{id}"), "text": "!dir"})), DONE.into()]);
+    let reply = r.aether.say_with_images("Pásale esta captura al agente [Imagen #1]", &[png.to_string_lossy().into_owned()], false, None, None).unwrap().reply;
+    assert!(r.host.log.lock().unwrap().is_empty(), "{reply}");
+    let left = std::fs::read_dir(&folder).map(|d| d.flatten().count()).unwrap_or(0);
+    assert_eq!(left, 0, "{reply}");
+    let _ = std::fs::remove_dir_all(&source);
+}
