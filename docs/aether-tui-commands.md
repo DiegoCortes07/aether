@@ -27,6 +27,8 @@ En este caso, dos lecturas salieron bien, la búsqueda falló y `git_status` sig
 
 Tras 15 segundos, si hay espacio, verás el motor y el límite de **90 s de inactividad**. Es tiempo sin actividad del motor, no una cuenta atrás desde que enviaste el mensaje. **Ctrl+X** cancela el turno.
 
+Si el turno se corta, **al final del avance** verás la causa y el último contador disponible. Por ejemplo: `Se detuvo: conexión interrumpida · Paso 3/64`. La nota solo aparece en el chat. Si el motor se recupera y responde, no se marca el turno como interrumpido.
+
 ## Proveedor y modelo
 
 | Comando | Uso | Efecto y límites |

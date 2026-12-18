@@ -70,6 +70,8 @@ Si se rechaza `dispatch_mission`, el chat muestra el motivo disponible sin expon
 
 Tras un rechazo, si pasan 30 segundos sin texto visible del motor, AETHER devuelve el avance y lo que quedó pendiente. La actividad interna no reinicia el plazo. Si hay una herramienta en curso, espera su resultado. Las preguntas de confirmación y tu cancelación tienen prioridad.
 
+Al final del avance, el chat distingue **30 s sin respuesta tras el rechazo** de **dos rechazos de despacho**. El contador que acompaña al motivo corresponde al turno del motor, no a los agentes del radar.
+
 ## Encadenar misiones con un pipeline
 
 Para varias tareas que dependen entre sí, pide a AETHER que proponga un pipeline (`dispatch_pipeline`). La propuesta muestra el grafo completo y solicita confirmación antes de lanzar pasos. `/pipelines` solo consulta: lista ejecuciones activas y las últimas cinco finalizadas; si no hay memoria disponible, no puede leer la lista. No hay una forma de convertir `/pipelines` en aprobación ni de modificar un pipeline existente con ese comando.

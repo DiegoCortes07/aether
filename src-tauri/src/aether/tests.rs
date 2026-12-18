@@ -4000,6 +4000,23 @@ fn a_reply_that_stays_unusable_ends_in_the_fallback_after_one_retry() {
 }
 
 #[test]
+fn engine_feedback_only_marks_terminal_envelope_failures() {
+    for recover in [true, false] {
+        let (r, p) = u5_provider_rig();
+        let events = r.aether.console_events();
+        let retry = if recover { Ok(r#"{"say":"Recuperado."}"#.to_owned()) } else { Err("timeout") };
+        *p.steps.lock().unwrap() = [Err("timeout"), retry].into_iter().collect();
+        let reply = r.aether.say("hola").unwrap().reply;
+        let stops = events.try_iter().filter_map(|event| match event {
+            ConsoleMessage::TurnStopped(reason) => Some(reason),
+            _ => None,
+        }).collect::<Vec<_>>();
+        assert_eq!(reply == "Recuperado.", recover, "{reply}");
+        assert_eq!(stops, if recover { vec![] } else { vec![TurnStopReason::ProviderTimeout] });
+    }
+}
+
+#[test]
 fn engine_feedback_counts_envelope_steps_not_tools_or_plan_items() {
     let r = rig(&[
         r#"{"calls":[{"tool":"list_workspaces","args":{}},{"tool":"list_projects","args":{}}]}"#,
@@ -4446,7 +4463,9 @@ fn after_a_fallback_the_answer_is_the_synthesis_never_a_progress_note() {
         }
         // Still a note when asked for the answer: the turn says it did not conclude, never the note as the answer.
         let (r, _, _) = timed_out_engine(primary, &[read, with_calls, without_calls]);
+        let events = r.aether.console_events();
         let reply = r.aether.say("¿qué espacios hay y cómo están?").unwrap().reply;
+        assert_eq!(events.try_iter().filter(|e| matches!(e, ConsoleMessage::TurnStopped(TurnStopReason::StepLimit))).count(), 1);
         assert!(!reply.starts_with("Ya tengo lo necesario") && reply.contains("No llegué a redactar la respuesta final"), "{primary}: {reply}");
         // The model's last words are kept, as what it wrote and not as the answer.
         assert!(reply.contains("Lo último que escribió el modelo"), "{primary}: {reply}");

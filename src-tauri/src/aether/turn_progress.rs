@@ -2,6 +2,7 @@
 //! renew it on a poll, a retry timer, stderr noise or an untrusted keep-alive.
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use super::TurnStopReason;
 
 pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 // Leave time for process teardown, sending the tool error and one model decision.
@@ -260,15 +261,16 @@ impl super::Aether {
     pub(super) fn interrupt_turn(&self, reason: Brake, draft: &Draft, pending: &[String],
         sources: &super::response::Sources, omitted: bool, shortened: bool, save: bool,
     ) -> String {
-        let (opening, limit) = match reason {
-            Brake::Stop => ("Me detuve.", "cancelado"),
-            Brake::Idle => ("Me quedé sin tiempo antes de concluir.", "tiempo agotado por inactividad"),
-            Brake::Checkpoint => ("Llegué al límite de pasos antes de concluir.", "límite de pasos"),
-            Brake::Loop => ("Me detuve porque las llamadas se repetían sin progreso.", "bucle"),
-            Brake::Disconnect => ("Se interrumpió la conexión antes de concluir.", "conexión interrumpida"),
-            Brake::RefusalSilence => ("El despacho fue rechazado y pasaron 30 segundos sin respuesta del motor.", "despacho sin respuesta"),
-            Brake::RepeatedRefusal => ("El despacho fue rechazado dos veces. No volví a intentarlo.", "dos rechazos de despacho"),
+        let (cause, opening, limit) = match reason {
+            Brake::Stop => (TurnStopReason::Cancelled, "Me detuve.", "cancelado"),
+            Brake::Idle => (TurnStopReason::Idle, "Me quedé sin tiempo antes de concluir.", "tiempo agotado por inactividad"),
+            Brake::Checkpoint => (TurnStopReason::StepLimit, "Llegué al límite de pasos antes de concluir.", "límite de pasos"),
+            Brake::Loop => (TurnStopReason::RepeatedCalls, "Me detuve porque las llamadas se repetían sin progreso.", "bucle"),
+            Brake::Disconnect => (TurnStopReason::Disconnected, "Se interrumpió la conexión antes de concluir.", "conexión interrumpida"),
+            Brake::RefusalSilence => (TurnStopReason::DispatchSilence, "El despacho fue rechazado y pasaron 30 segundos sin respuesta del motor.", "despacho sin respuesta"),
+            Brake::RepeatedRefusal => (TurnStopReason::RepeatedRefusal, "El despacho fue rechazado dos veces. No volví a intentarlo.", "dos rechazos de despacho"),
         };
+        self.report_turn_stop(cause);
         let progress = !draft.is_empty() || !sources.is_empty() || !pending.is_empty()
             || matches!(reason, Brake::Loop | Brake::Checkpoint | Brake::RefusalSilence | Brake::RepeatedRefusal);
         let mut head = self.stop_notice(sources, opening, limit);

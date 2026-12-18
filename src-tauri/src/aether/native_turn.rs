@@ -12,7 +12,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use super::turn_progress::{self, Brake, Draft, IdleClock, IDLE_TIMEOUT};
-use super::{ConsoleMessage, EngineStep};
+use super::{ConsoleMessage, EngineStep, TurnStopReason};
 /// What replaces `MAX_STEPS`: the model's own turns (`--max-turns`).
 pub(crate) const NATIVE_MAX_TURNS: u32 = MAX_STEPS as u32;
 /// How often a turn looks at the stop flag and the clock while the model runs.
@@ -949,6 +949,10 @@ impl Aether {
         }
         let api_disconnect = matches!(input.engine, "anthropic-api" | "deepseek")
             && matches!(&result, Err(e) if e.code == "network" || e.detail.as_deref() == Some("interrupted_stream"));
+        // A delegation-only attempt is not the reply. A successful retry or synthesis is not a stop.
+        let report_stop = |cause| {
+            if input.delegation_only.is_none() { self.report_turn_stop(cause); }
+        };
         // The envelope counts the step that asked, timed out or failed; so does a native turn that called something and did not answer.
         if host.calls.load(Ordering::SeqCst) > 0 && !stopped_by_user && matches!(&result, Err(e) if ran_out || e.code != "cancelled") { self.record_unanswered(input, started.elapsed()); }
         // After bridge shutdown, confirmations and cancellation take priority.
@@ -969,9 +973,10 @@ impl Aether {
                     if let Err(e) = &result { self.record_engine_failure(input.engine, input.model.unwrap_or(""), e); }
                     return NativeOutcome::Done(Ok(close(Brake::Disconnect)));
                 }
-                let (said, omitted, shortened) = answer.unwrap_or_else(|| (
-                    "No pude completar una respuesta verificable con estas fuentes.".to_owned(), false, false,
-                ));
+                let (said, omitted, shortened) = answer.unwrap_or_else(|| {
+                    if let Err(e) = &result { report_stop(TurnStopReason::from_error(e)); }
+                    ("No pude completar una respuesta verificable con estas fuentes.".to_owned(), false, false)
+                });
                 let text = protocol::final_answer(&sources.finish(&said, omitted, shortened));
                 self.clear_offered_options();
                 self.publish_tasks(Vec::new());
@@ -991,6 +996,7 @@ impl Aether {
             // The model answered but its host never listed the tools (CLI without MCP, failed bridge startup, or invalid token):
             // fail clearly instead of silently falling back to the JSON envelope.
             Ok(_) if !ran_out && !host.listed.load(Ordering::SeqCst) && host.calls.load(Ordering::SeqCst) == 0 => {
+                report_stop(TurnStopReason::BridgeUnavailable);
                 *input.sources.lock().unwrap_or_else(|e| e.into_inner()) = sources;
                 NativeOutcome::Done(Err(unavailable(format!("El turno nativo de {} terminó sin conectar con el puente MCP de AETHER (no recibió las herramientas{}). Comprueba que la CLI soporte MCP y pueda lanzar aether-tui, o cambia de motor con /provider.", engine_label(input.engine),
                     if spawns_relay { format!("; {}", bridge_cause(&exe, &reach)) } else { String::new() }))))
@@ -1090,6 +1096,7 @@ impl Aether {
             // to the JSON envelope. (A timeout, the turn limit and a stop are answers, above.)
             Err(e) if !ran_out && (reconnect || api_disconnect) && host.calls.load(Ordering::SeqCst) == 0 => {
                 if has_draft && host.listed.load(Ordering::SeqCst) { close(Brake::Disconnect); }
+                else { report_stop(TurnStopReason::Disconnected); }
                 *input.sources.lock().unwrap_or_else(|e| e.into_inner()) = sources;
                 let cause = if api_disconnect { e.message }
                     else if opencode_disconnect {
@@ -1105,6 +1112,7 @@ impl Aether {
                 NativeOutcome::Done(Err(unavailable(format!("{cause} {next}"))))
             }
             Err(e) if !ran_out && host.calls.load(Ordering::SeqCst) == 0 && !matches!(e.code, "cancelled" | "timeout" | "max_turns") => {
+                report_stop(TurnStopReason::from_error(&e));
                 *input.sources.lock().unwrap_or_else(|e| e.into_inner()) = sources;
                 NativeOutcome::Done(Err(unavailable(format!("El turno nativo de {} falló antes de llamar a las herramientas de AETHER: {}{}. Revisa la configuración o versión de esa CLI/API, o cambia de motor con /provider.", engine_label(input.engine), e.message.trim_end_matches('.'),
                     if e.detail.as_deref().is_some_and(|d| d.starts_with(BRIDGE_STATUS)) { format!("; {}", bridge_cause(&exe, &reach)) } else { String::new() }))))
@@ -1114,11 +1122,14 @@ impl Aether {
                 // Never just an apology: say why in plain words and what is visible right now.
                 if !ran_out && (reconnect || api_disconnect) {
                     if has_draft { return NativeOutcome::Done(Ok(close(Brake::Disconnect))); }
+                    report_stop(TurnStopReason::Disconnected);
                     let cause = if claude_disconnect { "Claude Code perdió la conexión." }
                         else if opencode_disconnect { "OpenCode terminó sin completar el turno." } else { &e.message };
                     let msg = format!("{cause} Ya se llamaron herramientas; revisa los resultados antes de repetir una acción.");
                     return NativeOutcome::Done(Ok(finish(&sources.finish(&msg, false, false))));
                 }
+                // The watchdog cancels the runner; that cancellation was not the user's.
+                report_stop(if timed_out.load(Ordering::SeqCst) { TurnStopReason::Idle } else { TurnStopReason::from_error(&e) });
                 let why = if ran_out { "se agotó el tiempo sin que el modelo concluyera".to_owned() } else { e.message };
                 let msg = super::fallback_say(&why, &self.assistant.events(), crate::collector::now_ms());
                 NativeOutcome::Done(Ok(finish(&sources.finish(&msg, false, false))))
@@ -1444,6 +1455,7 @@ impl Aether {
                 NativeOutcome::Retry { sources: carried, reduced, refused } => {
                     if refused { (sees, refused_images) = (false, true); }
                     if self.stop.load(Ordering::SeqCst) {
+                        self.report_turn_stop(TurnStopReason::Cancelled);
                         return Some(Ok(protocol::final_answer(&carried.finish("Me detuve.", false, false))));
                     }
                     sources = carried;

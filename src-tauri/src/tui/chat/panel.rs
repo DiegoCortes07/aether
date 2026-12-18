@@ -598,6 +598,8 @@ struct Turn {
     phase: &'static str,
     /// Only the latest fixed category, never a tool argument or raw diagnostic.
     dispatch_refusal: Option<&'static str>,
+    /// A concrete stop event retained until the turn's final answer is in the log.
+    stop_reason: Option<aether::TurnStopReason>,
     /// It sends a message `/retry` would send again: not a command's job nor the answer to a question.
     resendable: bool,
     handle: JoinHandle<()>,
@@ -1401,7 +1403,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         self.rendered.take();
         self.scroll.set(0);
         self.turn = Some(Turn {
-            log_start: self.log.pushed(), step: None, phase: "pensando", dispatch_refusal: None,
+            log_start: self.log.pushed(), step: None, phase: "pensando", dispatch_refusal: None, stop_reason: None,
             resendable: false, handle, started: Instant::now(), done, result: None, voice: false, call: RefCell::new(None),
         });
         true
@@ -2754,6 +2756,10 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                         }
                         continue;
                     }
+                    Ok(PanelEvent::Console(aether::ConsoleMessage::TurnStopped(reason))) => {
+                        if let Some(turn) = &mut self.turn { turn.stop_reason = Some(reason); }
+                        continue;
+                    }
                     Ok(PanelEvent::Console(aether::ConsoleMessage::StepAttended(label))) => {
                         if let Some(plan) = self.log.active_plan() {
                             plan.attended(&label);
@@ -2925,6 +2931,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     fn finish_turn(&mut self) -> bool {
         let Some(result) = self.turn.as_mut().and_then(|t| t.result.take()) else { return false };
         let elapsed = self.turn.as_ref().map(|t| t.started.elapsed().as_millis() as u64);
+        let stop = self.turn.as_ref().and_then(|t| t.stop_reason.map(|reason| (reason, t.step)));
         let (mut resendable, mut spoken, mut call) = (false, false, None);
         if let Some(turn) = self.turn.take() {
             (resendable, spoken, call) = (turn.resendable, turn.voice, turn.call.take());
@@ -2977,6 +2984,10 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                 let message = match failed { Some(Err(message)) => message, _ => DIED.into() };
                 if resendable { self.log.push_resendable(message) } else { self.log.push(Entry::Error(message)) }
             }
+        }
+        if let Some((reason, step)) = stop {
+            let progress = step.map(|step| format!(" · {}", super::engine_feedback::label(step, false))).unwrap_or_default();
+            self.log.push(Entry::Notice(format!("Se detuvo: {}{progress}", reason.label())));
         }
         // A queued line has no binding to a confirmation. In particular, a «sí» typed while its card was still
         // being generated must neither answer the new card nor reach the model alone once the card is closed.

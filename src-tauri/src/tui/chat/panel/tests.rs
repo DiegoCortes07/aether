@@ -4879,6 +4879,43 @@ fn engine_feedback_distinguishes_tool_time_waiting_for_results_and_writing() {
 }
 
 #[test]
+fn engine_feedback_puts_a_real_stop_reason_after_partial_answer_on_short_viewport() {
+    use aether::{ConsoleMessage, EngineStep};
+    let (fake, _, mut panel) = fixture(vec![], false);
+    let (tx, rx) = aether::console_queue::channel();
+    panel.set_console_events(rx);
+    panel.submit("Continúa");
+    tx.send(console_event(AetherEvent::SayDelta { text: "Avance parcial".into() })).unwrap();
+    tx.send(ConsoleMessage::EngineStep(EngineStep::Model(3, 64))).unwrap();
+    panel.poll();
+    assert!(all_text(64, 18, &panel).contains("Avance parcial"));
+    tx.send(ConsoleMessage::TurnStopped(aether::TurnStopReason::Disconnected)).unwrap();
+    tx.send(console_event(AetherEvent::Say { text: format!("Avance parcial\n{}", "Resultado de la consulta.\n".repeat(25)), is_final: true })).unwrap();
+    panel.poll();
+    assert!(panel.log().entries().any(|e| matches!(e, Entry::Aether { text, is_final: true } if text.contains("Avance parcial"))));
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    let shown = all_text(64, 18, &panel);
+    assert_eq!(shown.matches("Se detuvo: conexión interrumpida").count(), 1, "{shown}");
+    assert!(shown.contains("Paso 3/64"), "{shown}");
+    let rows: Vec<_> = panel.log().entries().collect();
+    let answer = rows.iter().position(|e| matches!(e, Entry::Aether { text, is_final: true } if text.contains("Avance parcial"))).unwrap();
+    let stop = rows.iter().position(|e| matches!(e, Entry::Notice(text) if text.contains("Se detuvo"))).unwrap();
+    assert!(stop > answer, "{rows:?}");
+}
+
+#[test]
+fn engine_feedback_does_not_leave_a_stop_reason_after_success() {
+    let (fake, tx, mut panel) = fixture(vec![], false);
+    panel.submit("Responde");
+    tx.send(AetherEvent::Say { text: "Respuesta correcta".into(), is_final: true }).unwrap();
+    panel.poll();
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+    assert!(!all_text(64, 14, &panel).contains("Se detuvo"));
+}
+
+#[test]
 fn engine_feedback_closes_silent_tools_once_and_keeps_the_visible_draft() {
     use aether::{ConsoleMessage, EngineStep};
     let (fake, _, mut panel) = fixture(vec![], false);

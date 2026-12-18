@@ -315,8 +315,10 @@ fn claude_network_failure_retries_chat_once_without_resuming_and_keeps_local_his
     let runner = Arc::new(RetryChat::default());
     let r = chat_retry_rig(runner.clone());
 
+    let events = r.aether.console_events();
     r.aether.say("remember the project detail").unwrap();
     assert_eq!(r.aether.say("interrupt before response").unwrap().reply, "recovered answer");
+    assert!(!events.try_iter().any(|e| matches!(e, ConsoleMessage::TurnStopped(_))));
 
     let calls = runner.calls.lock().unwrap();
     assert_eq!(calls.len(), 3, "only one retry follows the failed resumed call");
@@ -331,7 +333,10 @@ fn claude_network_retry_is_not_repeated_when_the_fresh_attempt_also_fails() {
     let r = chat_retry_rig(runner.clone());
     r.aether.say("saved detail").unwrap();
 
+    let events = r.aether.console_events();
     let error = r.aether.say("network failure twice").unwrap_err();
+    assert_eq!(events.try_iter().filter(|e| matches!(e,
+        ConsoleMessage::TurnStopped(TurnStopReason::Disconnected))).count(), 1);
     assert_eq!(error.code, NATIVE_UNAVAILABLE);
     assert!(error.message.contains("conexión") && error.message.contains("reintentó"), "{error:?}");
     let calls = runner.calls.lock().unwrap();
@@ -589,6 +594,36 @@ fn wait_for_cancel(cancel: &AtomicBool) -> AssistantError {
 }
 
 fn is_mutating(name: &str) -> bool { !READ_ONLY_TOOLS.contains(&name) && !["offer_options", "propose_tasks", "suggest_replies"].contains(&name) }
+
+#[test]
+fn engine_feedback_reports_native_terminal_errors_even_without_partial_answers() {
+    for (code, tool, expected) in [
+        ("max_turns", false, TurnStopReason::StepLimit),
+        ("timeout", false, TurnStopReason::ProviderTimeout),
+        ("network", true, TurnStopReason::Disconnected),
+        ("provider", true, TurnStopReason::ProviderFailure),
+        ("cancelled", false, TurnStopReason::Cancelled),
+    ] {
+        let r = rig(true);
+        let events = r.aether.console_events();
+        let fake = Fake::new(move |mcp, _, _| {
+            if tool { mcp.call("list_workspaces", json!({})); }
+            Err(AssistantError::new(code, "diagnóstico de prueba"))
+        });
+        let reply = r.aether.native_turn(&input("hola", ""), &fake).unwrap();
+        let events: Vec<_> = events.try_iter().collect();
+        let answers: Vec<_> = events.iter().filter_map(|e| match e {
+            ConsoleMessage::Event(ConsoleEvent { event: AetherEvent::Say { text, is_final: true }, .. }) => Some(text),
+            _ => None,
+        }).collect();
+        assert_eq!(answers, [&reply]);
+        let stops: Vec<_> = events.iter().filter_map(|e| match e {
+            ConsoleMessage::TurnStopped(reason) => Some(*reason),
+            _ => None,
+        }).collect();
+        assert_eq!(stops, [expected], "{code}");
+    }
+}
 
 #[test]
 fn engine_feedback_observes_api_prose_without_relaying_it_and_closes_silent_tools() {

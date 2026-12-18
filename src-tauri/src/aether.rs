@@ -259,9 +259,62 @@ pub(crate) enum EngineStep {
     Calls(usize, usize),
 }
 
+/// Safe, fixed stop causes used only by the live TUI. Never serialized or provider-visible.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TurnStopReason {
+    Cancelled,
+    Idle,
+    StepLimit,
+    RepeatedCalls,
+    Disconnected,
+    DispatchSilence,
+    RepeatedRefusal,
+    ProviderTimeout,
+    ProviderFailure,
+    OutputLimit,
+    ContextLimit,
+    ToolFormat,
+    BridgeUnavailable,
+}
+
+impl TurnStopReason {
+    fn from_error(error: &AssistantError) -> Self {
+        match error.code {
+            "cancelled" => Self::Cancelled,
+            "timeout" => Self::ProviderTimeout,
+            "network" => Self::Disconnected,
+            "max_turns" => Self::StepLimit,
+            "max_tokens" | "truncated" => Self::OutputLimit,
+            "context_overflow" => Self::ContextLimit,
+            "tool_use" | NATIVE_MARKUP => Self::ToolFormat,
+            _ => Self::ProviderFailure,
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Cancelled => "cancelación",
+            Self::Idle => "sin actividad del motor",
+            Self::StepLimit => "límite de pasos",
+            Self::RepeatedCalls => "llamadas repetidas sin progreso",
+            Self::Disconnected => "conexión interrumpida",
+            Self::DispatchSilence => "30 s sin respuesta tras el rechazo",
+            Self::RepeatedRefusal => "dos rechazos de despacho",
+            Self::ProviderTimeout => "el motor no respondió a tiempo",
+            Self::ProviderFailure => "fallo del motor",
+            Self::OutputLimit => "límite de respuesta",
+            Self::ContextLimit => "límite de contexto",
+            Self::ToolFormat => "llamada de herramienta no válida",
+            Self::BridgeUnavailable => "puente de herramientas no disponible",
+        }
+    }
+}
+
 /// Local TUI delivery metadata, not part of the public or serialized event.
 pub(crate) enum ConsoleMessage {
     EngineStep(EngineStep),
+    /// The actual cause of a completed stop, carried only to the chat.
+    TurnStopped(TurnStopReason),
     /// An API answer has begun. Provisional text is not a publishable reply.
     Writing,
     /// Closes a start if the tool did not emit its own result. Never contains output.
@@ -2135,6 +2188,11 @@ impl Aether {
         }
     }
 
+    /// Report a terminal outcome only after retry, recovery and confirmation paths have been ruled out.
+    fn report_turn_stop(&self, reason: TurnStopReason) {
+        self.emit_console_block(|| ConsoleMessage::TurnStopped(reason));
+    }
+
     pub(super) fn emit_background_notice(
         engine: &std::sync::Weak<Aether>,
         sink: &EventSink,
@@ -3555,6 +3613,7 @@ impl Aether {
                 Err(e) => {
                     // Never just an apology: say why in plain words and what is visible right now.
                     self.record_engine_failure(used.engine, &self.assistant.engine_model(used.engine), &e);
+                    self.report_turn_stop(TurnStopReason::from_error(&e));
                     let why = match e.code {
                         "tool_use" => "el modelo intentó usar una herramienta que no tiene y descarté su respuesta (lo intenté dos veces)".to_owned(),
                         NATIVE_MARKUP => "el modelo respondió con marcas de herramientas nativas en vez de una respuesta válida y la descarté tras reintentar".to_owned(),
@@ -3581,6 +3640,7 @@ impl Aether {
                         // The model's own words are never lost, and never presented as the answer.
                         let latest = again.map(|a| a.say).filter(|s| !s.trim().is_empty()).unwrap_or_else(|| reply.say.clone());
                         let opening = format!("{NO_FINAL_ANSWER} Lo último que escribió el modelo: «{}»", latest.trim());
+                        self.report_turn_stop(TurnStopReason::StepLimit);
                         return Ok(finish(&self.stopped(&sources, omitted, shortened, &opening, "pasos agotados")));
                     }
                 }
@@ -3905,6 +3965,7 @@ impl Aether {
                 if let Some(note) = page_brake::left_note(tool_steps_left, "steps") { results.push(format!("{note}\n")); }
             }
         }
+        self.report_turn_stop(TurnStopReason::StepLimit);
         Ok(finish(&self.stopped(&sources, omitted, shortened, "No llegué a una conclusión.", "límite de pasos")))
     }
 
