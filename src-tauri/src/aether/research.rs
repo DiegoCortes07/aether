@@ -125,7 +125,7 @@ fn direct_topic(user: &str) -> Option<String> {
     if local_or_mixed(rest) { return None; }
     let verb_folded = fold_ascii(verb);
     let rest = match verb_folded.as_str() {
-        "investiga" | "investigar" | "investigame" | "investiguemos" => {
+        "investiga" => {
             let r = strip_prefix_folded(rest, "en internet ")
                 .or_else(|| strip_prefix_folded(rest, "en la web "))
                 .unwrap_or(rest);
@@ -143,11 +143,15 @@ fn direct_topic(user: &str) -> Option<String> {
     (!query.is_empty() && !local_or_mixed(query)).then(|| query.to_owned())
 }
 
+fn starts_with_negation(text: &str) -> bool {
+    ["no,", "no ", "mejor no ", "nunca ", "don't ", "do not ", "never "]
+        .iter()
+        .any(|prefix| strip_prefix_folded_raw(text, prefix).is_some())
+}
+
 fn strip_lead_ins(user: &str) -> Option<&str> {
     let text = user.trim().trim_matches(['¿', '?', '¡', '!']).trim();
-    if strip_prefix_folded(text, "no,").is_some() || strip_prefix_folded(text, "no ").is_some() {
-        return None;
-    }
+    if starts_with_negation(text) { return None; }
     let mut current = strip_prefix_folded(text, "si,").unwrap_or(text);
     for greeting in ["oye", "hey", "hola"] {
         if let Some(tail) = after_phrase(current, &[greeting]) {
@@ -155,6 +159,7 @@ fn strip_lead_ins(user: &str) -> Option<&str> {
             break;
         }
     }
+    if starts_with_negation(current) { return None; }
     const LEAD_INS: &[&str] = &[
         "por favor", "porfavor", "porfa", "please",
         "me puedes", "me podrias", "puedes", "podrias", "can you", "could you", "would you",
@@ -162,11 +167,13 @@ fn strip_lead_ins(user: &str) -> Option<&str> {
     ];
     for _ in 0..4 {
         if let Some(tail) = after_phrase(current, LEAD_INS) {
+            if starts_with_negation(tail) { return None; }
             current = tail;
         } else {
             break;
         }
     }
+    if starts_with_negation(current) { return None; }
     Some(current)
 }
 
@@ -239,26 +246,20 @@ fn colloquial_web_search(user: &str) -> Option<String> {
         let rest = after_phrase(rest, &[
             "ver", "ve", "buscar", "busca", "buscame", "buscarme", "averiguar", "averigua",
             "consultar", "consulta", "investigar", "investiga", "mirar", "mira", "checar", "checa", "chequear", "chequea",
-        ]).unwrap_or(rest);
+        ])?;
         let query = strip_topic_connectors(rest, true);
         return (!query.is_empty() && !local_or_mixed(query)).then(|| query.to_owned());
     }
 
-    // Pattern 2: "investiga/investigar/investigame/research ..." after polite lead-ins ("¿puedes investigar sobre X?")
-    if let Some(rest) = after_phrase(text, &["investiga", "investigar", "investigame", "investiguemos", "research"]) {
-        let rest = after_phrase(rest, GENERIC_WEB_LOCATIONS).unwrap_or(rest);
-        let query = strip_topic_connectors(rest, false);
-        return (!query.is_empty() && !local_or_mixed(query)).then(|| query.to_owned());
-    }
-
-    // Pattern 3: Search verb + explicit internet/web/platform cue (leading or trailing)
+    // Pattern 2: Search/research verb + explicit internet/web/platform cue (leading or trailing)
     let follow_up = after_phrase(text, &["buscalo"]);
     let rest = follow_up.or_else(|| after_phrase(text, &[
         "busca", "buscar", "buscame", "buscarme", "busques", "me buscas",
+        "investiga", "investigar", "investigame", "investiguemos",
         "averigua", "averiguar", "averiguame", "averigues",
         "consulta", "consultar", "consultame",
         "mira", "mirar", "checa", "chequea", "chequear",
-        "search", "look up", "find",
+        "search", "research", "look up", "find",
     ]))?;
 
     // 3a: Generic web location right after the verb ("busca en internet ...", "averigua en la web sobre ...")
@@ -364,6 +365,10 @@ pub(super) fn intent_topic(request: &str) -> String {
         ("buscar", true),
         ("busca", true),
         ("busques", true),
+        ("investigame", false),
+        ("investiguemos", false),
+        ("investigar", false),
+        ("investiga", false),
         ("averiguame", false),
         ("averiguar", false),
         ("averigua", false),
@@ -387,7 +392,10 @@ pub(super) fn intent_topic(request: &str) -> String {
             if let Some(after_loc) = after_phrase(rest, GENERIC_WEB_LOCATIONS) {
                 rest = after_loc;
             }
-            if GENERIC_WEB_LOCATIONS.iter().any(|loc| fold_ascii(rest) == *loc) {
+            let folded_rest = fold_ascii(rest);
+            if GENERIC_WEB_LOCATIONS.iter().any(|loc| folded_rest == *loc)
+                || SITE_WEB_LOCATIONS.iter().any(|(site, _)| folded_rest == *site)
+            {
                 return String::new();
             }
             let query = strip_topic_connectors(rest, strip_a);
@@ -398,18 +406,16 @@ pub(super) fn intent_topic(request: &str) -> String {
         }
     }
 
-    // Reject bare deictic/location-only commands without a subject.
-    let folded = fold_ascii(text);
-    if matches!(folded.as_str(), "buscalo" | "busca" | "buscar" | "buscame" | "averigua" | "investiga" | "search" | "research"
-        | "salir a internet" | "sal a internet" | "ir a internet")
-        || GENERIC_WEB_LOCATIONS.iter().any(|loc| folded == *loc)
-    {
-        return String::new();
+    // Allow standalone public questions (e.g. "¿Quién es Diego Cortés?", "¿Qué cambió en Node.js?"),
+    // never falling back to arbitrary unrecognized statements or greetings.
+    const QUESTIONS: &[&str] = &[
+        "que ", "quien ", "quienes ", "cual ", "cuales ", "cuando ", "como ", "donde ", "por que ", "cuanto ",
+        "what ", "who ", "which ", "when ", "how ", "where ", "why ",
+    ];
+    if request.trim_end().ends_with('?') && QUESTIONS.iter().any(|prefix| strip_prefix_folded_raw(text, prefix).is_some()) {
+        return text.to_owned();
     }
-
-    // When the model explicitly signaled web_research_intent on a clean public request
-    // with an unrecognized colloquial phrasing, propose the user's cleaned text verbatim.
-    (!text.is_empty()).then(|| text.to_owned()).unwrap_or_default()
+    String::new()
 }
 
 fn fold_char(c: char) -> char {
@@ -451,19 +457,31 @@ fn local_or_mixed(text: &str) -> bool {
         "luego", "despues", "entonces", "tambien", "ademas", "then", "afterwards", "also", "separately",
     ];
     const ACTION_VERBS: &[&str] = &[
-        "revisa", "revisar", "lee", "leer", "edita", "editar", "modifica", "modificar",
+        "revisa", "revisar", "revisame", "lee", "leer", "edita", "editar", "modifica", "modificar",
         "ejecuta", "ejecutar", "corrige", "corregir", "arregla", "arreglar", "crea", "crear",
-        "lanza", "lanzar", "haz", "hacer", "borra", "elimina", "sube", "comprueba",
+        "lanza", "lanzar", "haz", "hacer", "hazme", "borra", "elimina", "sube", "comprueba",
+        "actualiza", "actualizar", "dime", "muestra", "mostrar", "compila", "compilar",
+        "despliega", "desplegar", "abre", "abrir", "mandame", "enviame", "pasame",
+        "resume", "resumir", "implementa", "implementar", "verifica", "verificar",
+        "prueba", "probar", "commit", "push", "merge", "deploy",
         "check", "read", "edit", "run", "fix", "create", "do", "inspect", "test", "delete",
+        "open", "show", "tell", "build", "compile", "update", "summarize",
     ];
     if words.iter().any(|word| PRIVATE.contains(word) || SECOND_TASK.contains(word)) { return true; }
-    if words.windows(2).any(|pair| {
-        matches!(pair[0], "y" | "and" | "pero" | "aunque" | "but" | "however") && ACTION_VERBS.contains(&pair[1])
-    }) { return true; }
+    // If a conjunction introduces another clause containing any imperative/local action verb
+    // (even after polite fillers like "y por favor revisa..."), treat as a mixed multi-task request.
+    if let Some(conj_idx) = words.iter().position(|w| matches!(*w, "y" | "and" | "pero" | "aunque" | "but" | "however")) {
+        if words[conj_idx + 1..].iter().any(|w| ACTION_VERBS.contains(w)) {
+            return true;
+        }
+    }
     let joined = words.join(" ");
     if [
-        "este repositorio", "este proyecto", "la mision", "el agente", "los archivos", "las pruebas",
-        "datos privados", "el archivo", "this repository", "this project", "the local file", "the tests", "private data",
+        "este repositorio", "este proyecto", "el repo", "otro repo", "la mision", "el agente",
+        "los archivos", "el archivo", "las pruebas", "la suite", "los logs", "el build",
+        "la rama", "el commit", "la config", "el codigo", "el error", "datos privados",
+        "this repository", "this project", "the repo", "the local file", "the tests",
+        "the build", "the logs", "the branch", "the config", "the code", "private data",
     ].iter().any(|fragment| joined.contains(fragment)) { return true; }
     let body = text.trim().trim_matches(['¿', '?', '¡', '!', '.']);
     if body.contains(['\n', '\r', ';', '¿', '?', '¡', '!'])
@@ -472,11 +490,11 @@ fn local_or_mixed(text: &str) -> bool {
     {
         return true;
     }
-    // Allow descriptive commas ("Diego Cortés, informático UCN Prime"), but reject a second
-    // imperative task clause after a comma ("..., revisa los archivos").
+    // Allow descriptive commas ("Diego Cortés, informático UCN Prime"), but reject any clause
+    // after a comma that contains an imperative/local action verb ("..., ahora corrige el bug").
     body.split(',').skip(1).any(|clause| {
-        fold_ascii(clause).split(|c: char| !c.is_alphanumeric()).find(|w| !w.is_empty())
-            .is_some_and(|first| ACTION_VERBS.contains(&first))
+        fold_ascii(clause).split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty())
+            .any(|word| ACTION_VERBS.contains(&word))
     })
 }
 
@@ -560,13 +578,15 @@ impl Session {
         overlap >= 2.min(root_words.len())
     }
 
-    fn all_citations(&self) -> Vec<Citation> {
+    fn all_citation_lines(&self) -> Vec<String> {
         let mut seen = std::collections::HashSet::new();
         let mut out = Vec::new();
         for round in &self.rounds {
             for row in &round.evidence {
-                if seen.insert(row.url.clone()) {
-                    out.push(row.clone());
+                let Some(line) = citation_line(row) else { continue; };
+                let norm = normalized_url_key(&row.url);
+                if seen.insert(norm) {
+                    out.push(line);
                     if out.len() >= MAX_COMBINED_SOURCES {
                         return out;
                     }
@@ -574,6 +594,21 @@ impl Session {
             }
         }
         out
+    }
+
+    fn related_followup(&self, query: &str) -> bool {
+        let root_words: Vec<String> = fold_ascii(&self.root_topic)
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.len() >= 3)
+            .map(str::to_owned)
+            .collect();
+        if root_words.is_empty() { return false; }
+        let query_words: Vec<String> = fold_ascii(query)
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.len() >= 3)
+            .map(str::to_owned)
+            .collect();
+        root_words.iter().any(|w| query_words.contains(w))
     }
 
     fn cumulative_evidence_json(&self) -> String {
@@ -595,11 +630,25 @@ enum FollowUpAction {
     MaxRoundsReached,
 }
 
+fn normalized_url_key(url: &str) -> String {
+    let trimmed = url.trim().trim_end_matches('/');
+    let rest = trimmed.strip_prefix("https://").or_else(|| trimmed.strip_prefix("http://")).unwrap_or(trimmed);
+    match rest.split_once('/') {
+        Some((host, path)) => format!("{}/{path}", host.to_ascii_lowercase()),
+        None => rest.to_ascii_lowercase(),
+    }
+}
+
 fn sanitize_next_queries(raw: &[String], session: &Session) -> Vec<String> {
     let mut out = Vec::new();
     for item in raw {
         let cleaned = item.trim().trim_matches(['«', '»', '"', '\'']).trim();
-        if cleaned.is_empty() || validate_query(cleaned).is_err() || session.has_query(cleaned) {
+        if cleaned.is_empty()
+            || !matches!(search_choice(cleaned).0, Choice::Selected)
+            || validate_query(cleaned).is_err()
+            || session.has_query(cleaned)
+            || !session.related_followup(cleaned)
+        {
             continue;
         }
         let folded = fold_ascii(cleaned);
@@ -661,9 +710,10 @@ fn follow_up_action(user: &str, session: &Session, allow_number: bool) -> Option
         return None;
     }
 
-    // 3. Contextual refinement anchored to the human-approved root topic ("búscalo en GitHub", "profundiza en UCN Prime")
+    // 3. Contextual refinement anchored to the human-approved root topic ("búscalo en GitHub", "profundiza en UCN Prime").
+    // Deliberately exclude broad local verbs like "ahora busca" / "ahora mira" so local turns are never hijacked.
     let rest = after_phrase(text, &[
-        "ahora buscalo", "ahora busca", "ahora mira",
+        "ahora buscalo",
         "buscalo", "buscala", "buscalos",
         "sigue buscando", "continua buscando", "busca mas",
         "profundiza", "investiga mas", "busca en otros sitios",
@@ -696,6 +746,21 @@ fn follow_up_action(user: &str, session: &Session, allow_number: bool) -> Option
 struct Synthesis {
     say: String,
     next_queries: Vec<String>,
+}
+
+enum SynthesisOutcome {
+    Ok(Synthesis),
+    OverBudget,
+    Failed,
+}
+
+impl SynthesisOutcome {
+    fn into_option(self) -> Option<Synthesis> {
+        match self {
+            Self::Ok(s) => Some(s),
+            Self::OverBudget | Self::Failed => None,
+        }
+    }
 }
 
 fn date(value: &str) -> Option<&str> {
@@ -738,9 +803,29 @@ const MAX_SUMMARY_BYTES: usize = 12_000;
 fn contains_uri_scheme(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     lower.contains("://")
-        || ["http:", "https:", "ftp:", "mailto:", "javascript:", "file:", "data:"]
+        || ["http:", "https:", "ftp:", "mailto:", "javascript:", "vbscript:", "file:", "data:", "tel:", "about:", "ssh:"]
             .iter()
             .any(|scheme| lower.contains(scheme))
+}
+
+/// Rejects `:` followed immediately by an ASCII alphanumeric (like `scheme:payload` or `tel:555`),
+/// except when both sides are ASCII digits (times/ratios like `10:30` or `16:9`).
+fn has_disallowed_colon(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] == b':' {
+            let next = bytes.get(i + 1).copied();
+            if next.is_some_and(|b| b.is_ascii_alphanumeric()) {
+                let prev = i.checked_sub(1).and_then(|p| bytes.get(p).copied());
+                let is_numeric_ratio = prev.is_some_and(|b| b.is_ascii_digit())
+                    && next.is_some_and(|b| b.is_ascii_digit());
+                if !is_numeric_ratio {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Normalizes harmless markdown emphasis/headings/bullets and typographic punctuation
@@ -801,7 +886,9 @@ fn plain_summary(raw: &str) -> Option<String> {
     if text.is_empty()
         || text.len() > MAX_SUMMARY_BYTES
         || protocol::prints_calls(&text)
-        || !text.chars().all(|c| c.is_alphanumeric() || " \n.,-–—;:¿?¡!()'\"«»/&+%°$€#·=".contains(c))
+        || contains_uri_scheme(&text)
+        || has_disallowed_colon(&text)
+        || !text.chars().all(|c| c.is_alphanumeric() || " \n.,-–—;:¿?¡!()'\"«»/&+%°$€#·=_".contains(c))
         || text.split(|c: char| !(c.is_alphanumeric() || matches!(c, '.' | '-'))).any(disallowed_dotted_word)
     {
         None
@@ -821,9 +908,9 @@ fn disallowed_dotted_word(word: &str) -> bool {
     ].iter().any(|name| trimmed.eq_ignore_ascii_case(name)) {
         return false;
     }
-    // Allow numeric versions and decimals (e.g. 24.2.1, v1.2.3.4, 3.14).
+    // Allow 2-3 part numeric versions/decimals (e.g. 24.2.1, v1.2, 3.14), never 4-part bare IPv4 addresses.
     let version: Vec<&str> = trimmed.trim_start_matches(['v', 'V']).split('.').collect();
-    if (2..=4).contains(&version.len()) && version.iter().all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())) {
+    if matches!(version.len(), 2 | 3) && version.iter().all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())) {
         return false;
     }
     // Allow single-letter dotted abbreviations / initials (e.g. U.C.N., S.A., U.S., a.m., p.m., e.g., i.e.).
@@ -952,7 +1039,7 @@ impl Aether {
         };
         session.rounds.push(Round { query: query.clone(), evidence: rows.evidence.clone() });
         session.updated_at_ms = now;
-        let combined_sources: Vec<String> = session.all_citations().iter().filter_map(citation_line).collect();
+        let combined_sources = session.all_citation_lines();
 
         if matches!(target.transport, Transport::Native(_)) {
             let summary = rows.summary.as_deref().and_then(plain_summary)
@@ -961,21 +1048,16 @@ impl Aether {
             return (format!("{summary}\n\nFuentes de {label}:\n{}", combined_sources.join("\n")), Vec::new());
         }
 
-        let synth_evidence = if session.rounds.len() > 1 {
-            session.cumulative_evidence_json()
-        } else {
-            evidence.clone()
-        };
         let can_continue = session.rounds.len() < MAX_ROUNDS;
-        let synthesis = self.summarize_web_search(query, &synth_evidence, &session, can_continue, engine)
-            .or_else(|| {
-                // If cumulative payload exceeded input budget, retry with the latest round alone.
-                if session.rounds.len() > 1 {
-                    self.summarize_web_search(query, &evidence, &session, can_continue, engine)
-                } else {
-                    None
-                }
-            });
+        let synthesis = if session.rounds.len() > 1 {
+            let cumulative = session.cumulative_evidence_json();
+            match self.summarize_web_search(query, &cumulative, session.rounds.len(), can_continue, engine) {
+                SynthesisOutcome::OverBudget => self.summarize_web_search(query, &evidence, 1, can_continue, engine).into_option(),
+                other => other.into_option(),
+            }
+        } else {
+            self.summarize_web_search(query, &evidence, 1, can_continue, engine).into_option()
+        };
         if !web_research::active(&self.stop) { return (APPROVAL_REQUIRED.into(), Vec::new()); }
         let (summary, next_queries) = match synthesis {
             Some(s) => (s.say, if can_continue { sanitize_next_queries(&s.next_queries, &session) } else { Vec::new() }),
@@ -1005,14 +1087,13 @@ impl Aether {
         &self,
         query: &str,
         evidence: &str,
-        session: &Session,
+        rounds_included: usize,
         can_continue: bool,
         engine: &crate::assistant::engine::EngineSnapshot,
-    ) -> Option<Synthesis> {
-        if !web_research::active(&self.stop) { return None; }
-        let multi = session.rounds.len() > 1;
-        let scope_note = if multi {
-            format!("Synthesize ALL findings gathered across the {} approved searches so far for the original topic, integrating new details from the latest query into one unified, comprehensive answer in the query's language.", session.rounds.len())
+    ) -> SynthesisOutcome {
+        if !web_research::active(&self.stop) { return SynthesisOutcome::Failed; }
+        let scope_note = if rounds_included > 1 {
+            format!("Synthesize ALL findings gathered across the {rounds_included} approved searches so far for the original topic, integrating new details from the latest query into one unified, comprehensive answer in the query's language.")
         } else {
             "Write a clear, thorough, well-structured answer to the approved public search in the query's language.".to_owned()
         };
@@ -1036,22 +1117,22 @@ impl Aether {
         // The approval names this engine. Normal chat fallback and attached images
         // are not part of a research summary, even when enabled for conversation.
         let id = engine.effective_engine();
-        let provider = engine.provider_for(id)?;
+        let Some(provider) = engine.provider_for(id) else { return SynthesisOutcome::Failed; };
         let limits = engine.limits_for(id);
-        if prompt.len() > limits.input_bytes { return None; }
+        if prompt.len() > limits.input_bytes { return SynthesisOutcome::OverBudget; }
         self.state("pensando");
-        if !web_research::active(&self.stop) || self.plan_mode() { return None; }
+        if !web_research::active(&self.stop) || self.plan_mode() { return SynthesisOutcome::Failed; }
         let answer = provider.run(&prompt, &self.stop, &limits);
         self.note_engine(&crate::assistant::engine::EngineUse { engine: id, fell_back_from: None, reason: None });
-        if self.stop.load(Ordering::SeqCst) { return None; }
-        let answer = answer.ok().filter(|r| !protocol::leaked_native_tools(&r.response))?;
+        if self.stop.load(Ordering::SeqCst) { return SynthesisOutcome::Failed; }
+        let Some(answer) = answer.ok().filter(|r| !protocol::leaked_native_tools(&r.response)) else { return SynthesisOutcome::Failed; };
         let payload = crate::assistant::json_payload(&answer.response);
-        let json: serde_json::Value = serde_json::from_str(payload).ok()?;
-        let say = plain_summary(json.get("say")?.as_str()?)?;
+        let Ok(json) = serde_json::from_str::<serde_json::Value>(payload) else { return SynthesisOutcome::Failed; };
+        let Some(say) = json.get("say").and_then(|v| v.as_str()).and_then(plain_summary) else { return SynthesisOutcome::Failed; };
         let next_queries = json.get("next_queries")
             .and_then(|v| v.as_array())
             .map(|items| items.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
             .unwrap_or_default();
-        Some(Synthesis { say, next_queries })
+        SynthesisOutcome::Ok(Synthesis { say, next_queries })
     }
 }

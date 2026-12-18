@@ -113,4 +113,17 @@ fn web_research_intent_handles_colloquial_requests_without_rigid_wrappers() {
         assert!(calls.lock().unwrap().is_empty());
         r.aether.say("no").unwrap();
     }
+
+    // S1-3: negated requests, greetings, bare platforms, and unrecognized non-question text must never produce a topic.
+    for rejected in [
+        "oye, no busques en internet a Diego Cortés",
+        "Mejor no salgas a internet",
+        "revisa el repo",
+        "Hola",
+        "Me llamo Juan Pérez y trabajo en Acme Corp",
+        "búscame en LinkedIn",
+        "quiero salir a internet y ver",
+    ] {
+        assert_eq!(research::intent_topic(rejected), "", "should reject: {rejected}");
+    }
 }

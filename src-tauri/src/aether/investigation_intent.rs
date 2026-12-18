@@ -84,7 +84,7 @@ pub(super) fn request(user: &str) -> Option<Request> {
     let outside = unquoted(user);
     if compound(&fold(&outside)) { return None; }
     if [
-        "en internet", "en la web", "por internet", "en la red", "salir a internet", "sal a internet",
+        "en internet", "en la web", "por internet", "salir a internet", "sal a internet",
         "en google", "en linkedin", "en wikipedia", "en youtube", "en reddit",
         "on the web", "on the internet", "on google", "on linkedin", "on wikipedia", "online", "web research",
     ].iter().any(|word| text.contains(word)) {

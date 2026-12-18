@@ -435,6 +435,23 @@ fn web_research_accepts_colloquial_spanish_web_requests_and_still_blocks_local_m
         "búscame en LinkedIn a Diego Cortés y luego revisa las pruebas",
         "búscame en internet a Diego Cortés y edita el archivo",
         "averigua en la web sobre mi proyecto",
+        // S1-1: local investigation phrasings without explicit web cue must NOT be hijacked
+        "¿Puedes investigar por qué falló el build?",
+        "Quiero investigar el error en el login",
+        "Necesito investigar por qué no compila",
+        "Investígame por qué se cayó el servidor",
+        "Investiguemos cómo arreglar el refactor",
+        "¿Puedes investigar por qué falló la suite?",
+        "¿Puedes investigar esto?",
+        // S1-2: mixed/multi-task phrasings with fillers or commas must still be blocked
+        "Investiga sobre Node.js y por favor revisa los logs",
+        "Investiga sobre Node.js, por favor revisa los logs",
+        "Investiga sobre Node.js, ahora corrige el bug",
+        "búscame en internet a Diego Cortés, ahora edita la config",
+        "Investiga sobre Node.js y actualiza la rama",
+        "Investiga sobre Node.js y dime el estado del build",
+        "Investiga sobre Node.js y revísame el repo",
+        "Investiga sobre Node.js y hazme un commit",
     ] {
         assert!(research::topic(blocked).is_none(), "should block: {blocked}");
     }
@@ -471,19 +488,25 @@ fn web_research_synthesis_accepts_fenced_json_and_rich_spanish_prose_while_block
     assert!(!long_reply.contains("no pude resumir"), "{long_reply}");
     assert!(long_reply.contains("Detalle verificado"), "{long_reply}");
 
-    // Markdown links, mailto, emails, and invented domains MUST still be rejected.
+    // Markdown links, mailto, emails, obfuscated URI schemes, IPv4, and invented domains MUST still be rejected.
     for unsafe_say in [
         r#"{"say":"Ver [enlace](https://invented.example/x)"}"#,
         r#"{"say":"Contacto: mailto:test@invented.example"}"#,
         r#"{"say":"Escríbele a usuario@invented.example"}"#,
         r#"{"say":"Más detalles en **invented.example**"}"#,
+        r#"{"say":"java**script**:alert(1)"}"#,
+        r#"{"say":"mail**to**:usuario"}"#,
+        r#"{"say":"ht**tp**:evil"}"#,
+        r#"{"say":"vbscript:msgbox(1)"}"#,
+        r#"{"say":"tel:5551234"}"#,
+        r#"{"say":"Servidor interno 192.168.1.10"}"#,
     ] {
         let r_bad = rig(&[unsafe_say], none());
         fake(&r_bad, Ok(EVIDENCE));
         r_bad.aether.say(REQUEST).unwrap();
         let reply = r_bad.aether.say("sí").unwrap().reply;
         assert!(reply.contains("no pude resumir"), "should reject unsafe: {unsafe_say} => {reply}");
-        assert!(!reply.contains("invented.example"), "{reply}");
+        assert!(!reply.contains("invented.example") && !reply.contains("javascript:") && !reply.contains("192.168.1.10"), "{reply}");
         assert!(reply.contains(SOURCE), "{reply}");
     }
 }
@@ -500,7 +523,9 @@ fn web_research_chains_followup_searches_with_cumulative_synthesis_and_deduplica
             "Diego Cortés LinkedIn UCN",
             "Diego Cortés GitHub Prime",
             "https://evil.example/inject",
-            "revisa mi repositorio"
+            "revisa mi repositorio",
+            "con Tavily Diego Cortés",
+            "tema completamente ajeno"
         ]
     }).to_string();
     let synth2 = serde_json::json!({
@@ -533,7 +558,8 @@ fn web_research_chains_followup_searches_with_cumulative_synthesis_and_deduplica
     assert!(reply1.contains("https://ucn.cl/diego-cortes"), "{reply1}");
     assert!(reply1.contains("Diego Cortés LinkedIn UCN"), "{reply1}");
     assert!(reply1.contains("Diego Cortés GitHub Prime"), "{reply1}");
-    assert!(!reply1.contains("evil.example") && !reply1.contains("repositorio"), "{reply1}");
+    assert!(!reply1.contains("evil.example") && !reply1.contains("repositorio")
+        && !reply1.contains("con Tavily") && !reply1.contains("completamente ajeno"), "{reply1}");
     assert_eq!(calls.lock().unwrap().as_slice(), ["Diego Cortés"]);
     assert!(r.events.lock().unwrap().iter().any(|e| matches!(
         e,
@@ -564,14 +590,21 @@ fn web_research_chains_followup_searches_with_cumulative_synthesis_and_deduplica
         && reply3.contains("https://github.com/diegocortes"), "{reply3}");
     assert_eq!(calls.lock().unwrap().as_slice(), ["Diego Cortés", "Diego Cortés LinkedIn UCN", "Diego Cortés en GitHub"]);
 
-    // Local/private contextual refinement must still be blocked even with an active research session
-    assert!(r.aether.say("búscalo en mi proyecto").is_ok());
-    assert!(r.aether.question_expires().is_none());
+    // Local/private or broad non-research turns must NOT be hijacked even while a research session is active (S3-1)
+    for local_turn in [
+        "búscalo en mi proyecto",
+        "búscalo en el otro repo",
+        "ahora busca el bug",
+        "ahora mira los logs",
+        "ahora busca por qué falló el build",
+    ] {
+        let _ = r.aether.say(local_turn);
+        assert!(r.aether.question_expires().is_none(), "must not hijack local turn: {local_turn}");
+    }
 
     // Forgetting the conversation clears the research session so "sigue buscando" does not reopen a card
     r.aether.forget();
-    let after_forget = r.aether.say("sigue buscando");
-    assert!(after_forget.is_ok() || after_forget.is_err());
+    let _ = r.aether.say("sigue buscando");
     assert!(r.aether.question_expires().is_none());
 }
 
