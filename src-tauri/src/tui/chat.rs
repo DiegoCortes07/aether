@@ -2457,11 +2457,13 @@ impl Run {
     /// the subjects, which are there to be read, and with the effort. The time is the whole turn's when the engine
     /// reported it, else that of its calls. Too narrow, the effort goes first, then the subjects, the time and the
     /// sources; the count and the failures stay.
-    fn line(&self, width: usize) -> Line<'static> {
+    fn line(&self, width: usize, live_engine: bool) -> Line<'static> {
         let quiet = base().fg(MUTED);
         let some = |one: &str, many: &str, count: usize| if count == 1 { format!("1 {one}") } else { format!("{count} {many}") };
+        // One engine step can issue several calls. Don't show two conflicting step counts.
+        let (one, many) = if live_engine { ("llamada", "llamadas") } else { ("paso", "pasos") };
         // What each part is worth: the lowest goes first, 0 never does.
-        let count = (self.steps > 0).then(|| (some("paso", "pasos", self.steps as usize), quiet, 0));
+        let count = (self.steps > 0).then(|| (some(one, many, self.steps as usize), quiet, 0));
         let failed = (self.failed > 0).then(|| (some(TOOL_FAILED, "fallaron", self.failed as usize), base().fg(if self.broke { theme::RUBY } else { theme::NEUTRAL }), 0));
         let sources = self.sources.map(|(_, count)| (some("fuente", "fuentes", count), quiet, if self.steps > 0 { 4 } else { 0 }));
         let time = self.took.or(self.spent).map(|ms| (spent(ms), quiet, 3));
@@ -2683,7 +2685,7 @@ fn entry_lines(entry: &Entry, place: Place, rendering: &mut Rendering) -> Vec<Li
 /// are laid out from the newest back and the walk stops once the rows are enough, so the cost follows what is shown,
 /// not the log. Fewer rows come back when the log does not reach that far.
 pub(super) fn window(log: &Log, width: usize, height: usize, offset: usize) -> Vec<Line<'static>> {
-    lay(log, width, height, offset, None)
+    lay(log, width, height, offset, false, None)
 }
 
 
@@ -2804,7 +2806,7 @@ struct Shown {
 }
 
 /// `window`, which also notes in `noted` where it drew what a click or a frame looks for.
-fn lay(log: &Log, width: usize, height: usize, offset: usize, mut noted: Option<&mut Noted>) -> Vec<Line<'static>> {
+fn lay(log: &Log, width: usize, height: usize, offset: usize, live_engine: bool, mut noted: Option<&mut Noted>) -> Vec<Line<'static>> {
     #[cfg(test)]
     let _full_layout = (height == usize::MAX).then(super::perf::FullLayout::start).flatten();
     let need = height.saturating_add(offset);
@@ -2928,7 +2930,7 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, mut noted: Option<
             if let Some(run) = run.take().filter(|run| run.steps > 0 || run.sources.is_some()) {
                 // Over a finished turn that is closed there is nothing else of it but the answer: a blank row parts them.
                 let closed = (work.is_some() || answer) && !run.open;
-                let line = run.line(width.saturating_sub(2 * MARGIN).max(1).saturating_sub(INDENT));
+                let line = run.line(width.saturating_sub(2 * MARGIN).max(1).saturating_sub(INDENT), live_engine && !answered);
                 lines.splice(0..0, std::iter::once(line).chain(closed.then(Line::default)));
                 head += 1 + usize::from(closed);
                 summary = Some(Shown { up: 0, first: index, last: run.last, open: run.open, sources: run.sources.map(|(id, _)| id) });
@@ -3031,7 +3033,7 @@ fn lay(log: &Log, width: usize, height: usize, offset: usize, mut noted: Option<
 /// selector (chat-decision-selector S2b; no spots when none is open) and the newest entries a frame paints over.
 fn laid_out(log: &Log, width: usize) -> (Vec<Line<'static>>, Noted) {
     let mut noted = Noted::default();
-    let lines = lay(log, width, usize::MAX, 0, Some(&mut noted));
+    let lines = lay(log, width, usize::MAX, 0, false, Some(&mut noted));
     (lines, noted)
 }
 
@@ -3437,7 +3439,8 @@ pub(super) fn render(frame: &mut Frame, inner: Rect, panel: &Panel) {
     };
     let talk = height.saturating_sub(reserved);
     panel.set_view(width, talk);
-    let mut lines = window(panel.log(), width, talk, panel.scroll_offset());
+    let live_engine = activity.as_ref().is_some_and(|a| a.step.is_some()) || panel.waiting_step().is_some();
+    let mut lines = lay(panel.log(), width, talk, panel.scroll_offset(), live_engine, None);
     // With the newest row in view the tool in course closes the trail, right under it and over the blank row: the place
     // where its finished row will stay (chat-design-proposals, proposal 6). Scrolled up, it is with the live rows.
     let (trail, tool) = if reserved > rows && panel.scroll_offset() == 0 { (tool, Vec::new()) } else { (Vec::new(), tool) };

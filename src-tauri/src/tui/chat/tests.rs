@@ -19,6 +19,20 @@ fn engine_feedback_compacts_the_phase_before_losing_the_counter_clock_or_cancel_
 }
 
 #[test]
+fn engine_feedback_compact_call_budgets_still_name_the_unit() {
+    for state in ["pensando", "resultado", "herramienta", "hablando"] {
+        let activity = Activity { state, step: Some(crate::aether::EngineStep::Calls(12, 63)),
+            frame: 3, secs: 125, cancelling: false, progress: None };
+        for width in 42..=92 {
+            let row = activity_line(&activity, width);
+            let text = row.to_string();
+            assert!(row.width() <= width && (text.contains("Llam. 12/63") || text.contains("Llamadas 12/63")), "{width}: {text}");
+            assert!(text.contains("Ctrl+X") && (text.contains("2:05") || text.contains("2 min 05 s")), "{width}: {text}");
+        }
+    }
+}
+
+#[test]
 fn live_dispatch_status_renders_engine_step_elapsed_and_cancel_hint() {
     let activity = Activity { step: None, state: "pensando", frame: 0, secs: 15, cancelling: false, progress: Some("OpenCode · DeepSeek · dispatch_mission".into()) };
     let line = plain(&[activity_line(&activity, 120)]).join("");

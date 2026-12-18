@@ -11,7 +11,7 @@ pub(super) fn label(step: EngineStep, compact: bool) -> String {
         EngineStep::Model(n, max) if !compact => format!("Paso {n}/{max}"),
         EngineStep::Model(n, max) => format!("{n}/{max}"),
         EngineStep::Calls(n, max) if !compact => format!("Llamadas {n}/{max}"),
-        EngineStep::Calls(n, max) => format!("H {n}/{max}"),
+        EngineStep::Calls(n, max) => format!("Llam. {n}/{max}"),
     }
 }
 
@@ -40,8 +40,8 @@ pub(super) fn line(activity: &Activity, step: EngineStep, width: usize) -> Line<
             _ => words,
         };
         phase = format!(" {verb}…");
-        clock = if activity.secs < 60 { format!("  {}s", activity.secs) }
-            else { format!("  {}:{:02}", activity.secs / 60, activity.secs % 60) };
+        clock = if activity.secs < 60 { format!(" {}s", activity.secs) }
+            else { format!(" {}:{:02}", activity.secs / 60, activity.secs % 60) };
     }
     let phase = tool_cell_clip(&phase, room);
     room -= cells(&phase);

@@ -11,7 +11,9 @@ Esta página reúne los **79 comandos** que aparecen en el registro del composit
 
 ## Actividad del motor
 
-**Paso 2/64** indica que el motor va por la segunda ronda de la consulta. No es una estimación de cuánto falta ni el número de tareas del plan. Una ronda puede usar varias herramientas. Si el motor solo informa de llamadas (Codex, OpenCode o AGY), verás **Llamadas 2/63** con el límite efectivo, no un número de pasos inventado. Una continuación puede tener un presupuesto menor.
+**Paso 2/64** indica que el motor va por la segunda ronda de la consulta. No es una estimación de cuánto falta ni el número de tareas del plan. Una ronda puede usar varias herramientas: es normal ver **5 llamadas** en el segundo paso.
+
+Si el motor solo informa de llamadas (Codex, OpenCode o AGY), verás **Llamadas 2/63** o **Llam. 2/63** con el límite efectivo, no un número de pasos inventado. Una continuación puede tener un presupuesto menor.
 
 La estrella indica si el motor está pensando, ejecutando una herramienta o escribiendo. Si la herramienta sigue activa tras dos segundos, verás **Esperando resultado**. Su reloj es independiente: `4 s / 75 s` indica cuánto lleva la llamada y su límite, no la duración del turno. **Esperando tu respuesta** significa que te toca decidir en la tarjeta; no es un fallo.
 
