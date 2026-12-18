@@ -17,6 +17,9 @@ fn message(id: &str, text: &str) -> Vec<u8> { item("completed", json!({"id": id,
 fn call(phase: &str, id: &str, server: &str) -> Vec<u8> {
     item(phase, json!({"id": id, "type": "mcp_tool_call", "server": server, "tool": "echo", "arguments": {}, "result": null, "error": null, "status": "in_progress"}))
 }
+fn code_frame(phase: &str, id: &str) -> Vec<u8> {
+    item(phase, json!({"id": id, "type": "tool_call", "tool": "exec"}))
+}
 fn completed(usage: Value) -> Vec<u8> { line(json!({"type": "turn.completed", "usage": usage})) }
 fn stream() -> Stream { Stream::new(2, "requested-model") }
 fn fail(event: Event) -> AssistantError { match event { Event::Fail(e) => e, _ => panic!("expected a failure") } }
@@ -103,6 +106,56 @@ fn an_mcp_call_is_allowed_only_for_the_aether_server_and_only_with_an_id() {
     // A call the server failed (status failed, with an error) is still an aether call: the model reads it and goes on.
     let failed = item("completed", json!({"id": "c9", "type": "mcp_tool_call", "server": "aether", "tool": "echo", "status": "failed", "error": {"message": "x"}}));
     assert!(matches!(stream().feed(&failed), Event::Progress));
+}
+
+#[test]
+fn codex_code_mode_frames_only_surround_a_real_aether_mcp_call() {
+    let mut s = stream();
+    // The first pair can be internal tool discovery, before the actual call.
+    assert!(matches!(s.feed(&code_frame("started", "lookup")), Event::Ignore));
+    assert!(matches!(s.feed(&code_frame("completed", "lookup")), Event::Ignore));
+    assert!(matches!(s.feed(&code_frame("started", "exec-1")), Event::Ignore));
+    assert!(matches!(s.feed(&call("started", "mcp-1", "aether")), Event::Progress));
+    assert!(matches!(s.feed(&call("completed", "mcp-1", "aether")), Event::Ignore));
+    assert!(matches!(s.feed(&code_frame("completed", "exec-1")), Event::Ignore));
+    assert!(matches!(s.feed(&message("answer", "done")), Event::Text(_)));
+    assert!(matches!(s.feed(&completed(json!({}))), Event::Done(_)));
+}
+
+#[test]
+fn codex_code_mode_cannot_use_an_empty_or_conflicting_call_id_as_evidence() {
+    for id in ["", "  ", "exec-1"] {
+        let mut s = stream();
+        assert!(matches!(s.feed(&code_frame("started", "exec-1")), Event::Ignore));
+        assert_eq!(fail(s.feed(&call("started", id, "aether"))).code, "tool_use");
+    }
+}
+
+#[test]
+fn codex_code_mode_frames_reject_orphans_replays_payloads_and_discovery_only() {
+    for bad in [
+        item("completed", json!({"id":"x", "type":"tool_call", "tool":"exec"})),
+        item("started", json!({"id":"x", "type":"tool_call", "tool":"exec", "command":"oops"})),
+        item("started", json!({"id":"", "type":"tool_call", "tool":"exec"})),
+    ] { assert_eq!(fail(stream().feed(&bad)).code, "tool_use"); }
+    let mut s = stream();
+    assert!(matches!(s.feed(&code_frame("started", "x")), Event::Ignore));
+    assert!(matches!(s.feed(&code_frame("completed", "x")), Event::Ignore));
+    assert_eq!(fail(s.feed(&completed(json!({})))).code, "tool_use");
+    let mut s = stream();
+    assert!(matches!(s.feed(&code_frame("started", "x")), Event::Ignore));
+    assert_eq!(fail(s.feed(&completed(json!({})))).code, "tool_use");
+    let mut s = stream();
+    assert!(matches!(s.feed(&code_frame("started", "x")), Event::Ignore));
+    assert_eq!(fail(s.feed(&code_frame("started", "x"))).code, "tool_use");
+    let mut s = stream();
+    assert!(matches!(s.feed(&code_frame("started", "x")), Event::Ignore));
+    assert!(matches!(s.feed(&call("started", "foreign", "other")), Event::Fail(_)));
+    let mut s = stream();
+    assert!(matches!(s.feed(&code_frame("started", "x")), Event::Ignore));
+    assert!(matches!(s.feed(&code_frame("completed", "x")), Event::Ignore));
+    assert_eq!(fail(s.feed(&code_frame("started", "x"))).code, "tool_use");
+    assert_eq!(fail(stream().feed(&item("updated", json!({"id":"x", "type":"tool_call", "tool":"exec"})))).code, "tool_use");
 }
 
 #[test]

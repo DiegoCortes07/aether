@@ -26,6 +26,8 @@ El **motor** responde al chat; el **modelo** es la variante que usa ese motor. N
 | `zai` | `/key zai` o `ZAI_API_KEY` | Usar la API compatible de Z.ai. |
 | `gemini` | `/key gemini` o `GEMINI_API_KEY` | Usar la API compatible de Gemini, no AGY. |
 
+La ruta nativa de Codex solo acepta llamadas tipadas al puente MCP de AETHER. En Codex Code Mode, reconoce el encuadre `exec` únicamente cuando sus eventos `started` y `completed` coinciden; el encuadre no autoriza comandos. Las llamadas genéricas, comandos y herramientas de otros servidores siguen bloqueados.
+
 Para las últimas cinco filas necesitas además un [modelo y un destino compatibles](aether-openrouter.md). `/key` pide el valor en un campo oculto: no escribas el secreto detrás del alias. Una clave guardada en el almacén del sistema tiene prioridad sobre la variable de entorno. `/key opencode-go` sirve para la consulta de cuota, no para iniciar OpenCode.
 
 ## Qué pasa si un motor no responde
