@@ -96,6 +96,8 @@ enum Head {
     Ringed,
     Bare,
     Digit,
+    /// The digit as a key cap and nothing else: a card's buttons (`draw_caps`).
+    Cap,
 }
 
 impl Head {
@@ -115,6 +117,7 @@ impl Head {
             Head::Ringed => 8,
             Head::Bare => 6,
             Head::Digit => 2,
+            Head::Cap => 4,
         }
     }
 }
@@ -175,6 +178,7 @@ impl Look {
             Head::Ringed => vec![Span::styled(RING, self.ring), planet, Span::styled(RING, self.ring), space.clone(), cap, space],
             Head::Bare => vec![planet, space.clone(), cap, space],
             Head::Digit => vec![Span::styled(digit.to_string(), self.digit), space],
+            Head::Cap => vec![cap, space],
         }
     }
 }
@@ -248,13 +252,27 @@ fn wrapped(label: &str, room: usize) -> Vec<String> {
 /// from its planet (or its digit) to the last cell of its label on its first row, and the cells of its label on the
 /// rows it wraps to. The blank cells between two buttons, and those a wrapped label is indented by, are no button.
 pub(super) fn draw<S: AsRef<str>>(labels: &[S], pick: Pick, room: usize, ground: Color) -> Drawn {
+    draw_as(labels, pick, room, ground, false)
+}
+
+/// The same buttons as key caps alone, for a card (chat-mejoras S7): the digit in its cap and the label, on one row when
+/// they fit and on rows of their own when not. No strip of sky over them and no planets: a card is already a block of
+/// its own tint, and what it asks is read better without ornaments around its keys. Rows and cells as `draw` tells
+/// them, the first row of buttons being row 0.
+pub(super) fn draw_caps<S: AsRef<str>>(labels: &[S], pick: Pick, room: usize, ground: Color) -> Drawn {
+    draw_as(labels, pick, room, ground, true)
+}
+
+fn draw_as<S: AsRef<str>>(labels: &[S], pick: Pick, room: usize, ground: Color, caps: bool) -> Drawn {
+    // The rows over the buttons, and what heads a button that shares its row.
+    let (over, ringed) = if caps { (0, Head::Cap) } else { (1, Head::Ringed) };
     let labels: Vec<&str> = labels.iter().take(MAX_BUTTONS).map(AsRef::as_ref).collect();
     let mut drawn = Drawn::default();
     if labels.is_empty() {
         return drawn;
     }
     // One row for all of them when it fits, each behind its ringed planet.
-    let inline = labels.iter().map(|label| Head::Ringed.width() + cells(label)).sum::<usize>() + GAP * (labels.len() - 1);
+    let inline = labels.iter().map(|label| ringed.width() + cells(label)).sum::<usize>() + GAP * (labels.len() - 1);
     let widest = if inline <= room {
         let mut row = Vec::new();
         for (n, label) in labels.iter().enumerate() {
@@ -263,16 +281,17 @@ pub(super) fn draw<S: AsRef<str>>(labels: &[S], pick: Pick, room: usize, ground:
                 row.push(Span::styled(" ".repeat(GAP), look.blank));
             }
             let x = row_cells(&row);
-            row.extend(look.head(n, Head::Ringed));
+            row.extend(look.head(n, ringed));
             row.push(Span::styled(label.to_string(), look.label));
-            drawn.hits.push(Hit { row: 1, x, width: button_cells(row_cells(&row) - x, label), button: n });
+            drawn.hits.push(Hit { row: over, x, width: button_cells(row_cells(&row) - x, label), button: n });
         }
         let width = row_cells(&row);
         drawn.rows.push(row);
         width
     } else {
         // Rows of its own for each: the label wraps under itself, and every one of its rows is the button.
-        let Some(head) = Head::stacked(room) else { return drawn };
+        let stacked = match room { 0..=2 => None, 3..=5 => Some(Head::Digit), _ => Some(Head::Cap) };
+        let Some(head) = (if caps { stacked } else { Head::stacked(room) }) else { return drawn };
         let mut widest = 0;
         for (n, label) in labels.iter().enumerate() {
             let look = Look::of(n, pick, ground);
@@ -283,7 +302,7 @@ pub(super) fn draw<S: AsRef<str>>(labels: &[S], pick: Pick, room: usize, ground:
                 row.push(Span::styled(piece.clone(), look.label));
                 let width = button_cells(row_cells(&row) - x, &piece);
                 if width > 0 {
-                    drawn.hits.push(Hit { row: drawn.rows.len() + 1, x, width, button: n });
+                    drawn.hits.push(Hit { row: drawn.rows.len() + over, x, width, button: n });
                 }
                 widest = widest.max(row_cells(&row));
                 drawn.rows.push(row);
@@ -291,7 +310,7 @@ pub(super) fn draw<S: AsRef<str>>(labels: &[S], pick: Pick, room: usize, ground:
         }
         widest
     };
-    drawn.rows.insert(0, sky(widest.max(SKY_MIN).min(room), ground));
+    if !caps { drawn.rows.insert(0, sky(widest.max(SKY_MIN).min(room), ground)); }
     drawn
 }
 

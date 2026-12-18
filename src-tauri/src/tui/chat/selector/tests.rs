@@ -239,3 +239,27 @@ fn every_cell_that_shows_a_button_hits_it_and_no_other_cell_does_whatever_the_la
         }
     }
 }
+
+/// chat-mejoras S7: a card's buttons are key caps alone, with no strip of sky and no planets, and their cells are the
+/// ones drawn, the first row of buttons being row 0.
+#[test]
+fn the_buttons_of_a_card_are_key_caps_alone_and_their_cells_are_the_ones_drawn() {
+    let ground = theme::mix(NIGHT, theme::AMBER, 0.14);
+    let drawn = draw_caps(&labels(&CARD), Pick::Open, 95, ground);
+    assert_eq!(drawn.rows.len(), 1, "one row of buttons and nothing over it");
+    assert_eq!(text(&drawn.rows[0]), " 1  Sí    2  No    3  Otra respuesta");
+    assert!(drawn.rows[0].iter().all(|span| !["●", "─", "·", "⋆", "✦"].contains(&span.content.trim())), "{:?}", text(&drawn.rows[0]));
+    assert_eq!(drawn.hits, [Hit { row: 0, x: 0, width: 6, button: 0 }, Hit { row: 0, x: 9, width: 6, button: 1 }, Hit { row: 0, x: 18, width: 18, button: 2 }]);
+    for hit in &drawn.hits { assert!(cut(&drawn.rows[hit.row], hit.x, hit.width).starts_with(&format!(" {} ", hit.button + 1))); }
+    // The caps keep the colours of the buttons of `draw`, on the card's ground between them.
+    assert_eq!(span(&drawn.rows[0], " 1 ").style, span(&draw(&labels(&CARD), Pick::Open, 95, ground).rows[1], " 1 ").style);
+    // Too narrow for one row: a row for each, its label wrapped under itself; under three cells, nothing.
+    let narrow = draw_caps(&labels(&CARD), Pick::Open, 14, ground);
+    assert_eq!(narrow.rows.iter().map(|row| text(row)).collect::<Vec<_>>(), [" 1  Sí", " 2  No", " 3  Otra", "    respuesta"]);
+    assert!(narrow.rows.iter().all(|row| cells(row) <= 14));
+    assert_eq!(narrow.hits.iter().map(|hit| (hit.row, hit.button)).collect::<Vec<_>>(), [(0, 0), (1, 1), (2, 2), (3, 2)]);
+    assert!(draw_caps(&labels(&CARD), Pick::Open, 2, ground).rows.is_empty());
+    // The chosen one stays lit once the card is answered.
+    let answered = draw_caps(&labels(&CARD), Pick::Chosen(1), 95, ground);
+    assert_eq!(span(&answered.rows[0], " 2 ").style.bg, Some(theme::CYAN));
+}

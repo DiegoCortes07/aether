@@ -1,69 +1,101 @@
 //! The bottom edge of the rail composer doubles as its command row: what goes with the message at the left and, beside
 //! what sends it, the model and the effort that will answer.
+//!
+//! Each control wears the theme's own pieces (chat-mejoras S1): a key cap for what is a key (`+`, `↵`), a quiet pill
+//! for a state that is chosen here (the mode, the context, the model), a lavender pill for the effort and the amber
+//! badge of the HUD while plan mode is on. A control's cells are its whole run, the blank cells that set it apart from
+//! its neighbours included, so two pills never touch and a click between them still lands on one.
 use super::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Control { Attach, Model, Effort, Mode, Context, Queue, Send }
 
-fn items(area: Rect, panel: &Panel) -> Vec<(Rect, Control, String)> {
+/// A blank cell of the edge, between two controls.
+fn gap() -> Span<'static> {
+    Span::styled(" ", Style::new().bg(universe::NIGHT))
+}
+
+/// Quiet words on the neutral pill colour: a state the user sets here.
+fn quiet_pill(text: &str) -> Span<'static> {
+    Span::styled(format!(" {text} "), Style::new().fg(theme::NEUTRAL).bg(theme::PILL_BG))
+}
+
+/// What adds a file: its key and, where there is room, its name.
+fn attach(wide: bool) -> Vec<Span<'static>> {
+    let mut spans = vec![gap(), theme::key("+")];
+    if wide { spans.push(Span::styled(" Adjuntar", Style::new().fg(theme::MUTED).bg(universe::NIGHT))); }
+    spans.push(gap());
+    spans
+}
+
+/// The mode in force: the HUD's own amber badge while AETHER may only read, a quiet pill while it may act.
+fn mode(plan: bool) -> Vec<Span<'static>> {
+    vec![gap(), if plan { theme::badge("PLAN", theme::AMBER) } else { quiet_pill("Ejecución") }, gap()]
+}
+
+/// What sends the message: the word and its key, or the key alone on a narrow edge.
+fn send(wide: bool) -> Vec<Span<'static>> {
+    if !wide { return vec![theme::key("↵")]; }
+    vec![gap(), Span::styled("Enviar ", Style::new().fg(theme::CYAN).bg(universe::NIGHT)), theme::key("↵"), gap()]
+}
+
+fn wide(spans: &[Span<'static>]) -> u16 {
+    spans.iter().map(Span::width).sum::<usize>() as u16
+}
+
+fn items(area: Rect, panel: &Panel) -> Vec<(Rect, Control, Vec<Span<'static>>)> {
     let (x, y) = (area.x.saturating_add(2), area.bottom().saturating_sub(1));
     let end = area.right().saturating_sub(2);
     if area.height < 3 || end.saturating_sub(x) < 8 { return Vec::new(); }
-    let width = |label: &str| Line::from(label).width() as u16;
-    let send = if area.width >= 28 { " Enviar ↵ " } else { " ↵ " };
+    let send = send(area.width >= 28);
     // What each control leaves free, in the order they are worth having: one that does not fit is left out.
-    let mut free = end - x - width(send);
-    let mut fits = |label: &str| { let fits = width(label) <= free; if fits { free -= width(label); } fits };
+    let mut free = end - x - wide(&send);
+    let mut fits = |look: &[Span<'static>]| { let fits = wide(look) <= free; if fits { free -= wide(look); } fits };
 
-    let mut left = vec![(Control::Attach, if area.width >= 50 { " + Adjuntar " } else { " + " }.to_owned())];
-    if panel.queue_len() > 0 { left.push((Control::Queue, format!(" Cola {} ", panel.queue_len()))); }
+    let mut left = vec![(Control::Attach, attach(area.width >= 58))];
+    if panel.queue_len() > 0 { left.push((Control::Queue, vec![gap(), theme::pill(format!("Cola {}", panel.queue_len()), theme::AMBER), gap()])); }
     if let Some(active) = panel.computer_indicator() {
-        left.insert(0, (Control::Mode, format!(" {active} ")));
+        left.insert(0, (Control::Mode, vec![gap(), quiet_pill(&active), gap()]));
     } else {
-        left.push((Control::Mode, if panel.plan_mode() { " Plan " } else { " Ejecución " }.to_owned()));
+        left.push((Control::Mode, mode(panel.plan_mode())));
     }
-    left.retain(|(_, label)| fits(label));
+    left.retain(|(_, look)| fits(look));
 
-    // From the right edge inwards: what sends the message, then the effort and the model that will answer it.
-    let mut right = vec![(Control::Send, send.to_owned())];
+    // From the right edge inwards: what sends the message, then the effort and the model that will answer it, two
+    // halves of one chip.
+    let mut right = vec![(Control::Send, send)];
     let label = panel.engine_label().unwrap_or_default();
     let mut fields = label.split(" · ").skip(1);
     let model = fields.next().filter(|name| !name.is_empty()).unwrap_or("Modelo");
-    let model = format!(" {} ▾ ", commands::clip(model, usize::from(area.width.saturating_sub(55)).clamp(6, 26)));
+    let model = vec![gap(), quiet_pill(&format!("{} ▾", commands::clip(model, usize::from(area.width.saturating_sub(55)).clamp(6, 26))))];
     if fits(&model) {
         if !panel.effort_choices().is_empty() {
-            let effort = format!(" {} ▾ ", fields.next().filter(|e| *e != "solo este chat").unwrap_or("Esfuerzo"));
+            let effort = fields.next().filter(|e| *e != "solo este chat").map_or("Esfuerzo", chat::effort_words);
+            let effort = vec![theme::pill(format!("{effort} ▾"), theme::LAVENDER)];
             if fits(&effort) { right.push((Control::Effort, effort)); }
         }
         right.push((Control::Model, model));
     }
-    let context = " Contexto ";
-    if fits(context) { left.push((Control::Context, context.to_owned())); }
+    let context = vec![gap(), quiet_pill("Contexto"), gap()];
+    if fits(&context) { left.push((Control::Context, context)); }
 
     let mut result = Vec::new();
     let mut at = x;
-    for (kind, label) in left {
-        result.push((Rect::new(at, y, width(&label), 1), kind, label));
-        at = result.last().map_or(at, |(rect, _, _): &(Rect, Control, String)| rect.right());
+    for (kind, look) in left {
+        result.push((Rect::new(at, y, wide(&look), 1), kind, look));
+        at = result.last().map_or(at, |(rect, _, _): &(Rect, Control, Vec<Span<'static>>)| rect.right());
     }
     let mut at = end;
-    for (kind, label) in right {
-        at -= width(&label);
-        result.push((Rect::new(at, y, width(&label), 1), kind, label));
+    for (kind, look) in right {
+        at -= wide(&look);
+        result.push((Rect::new(at, y, wide(&look), 1), kind, look));
     }
     result
 }
 
 pub(super) fn draw(frame: &mut Frame, area: Rect, panel: &Panel) {
-    for (rect, kind, label) in items(area, panel) {
-        let color = match kind {
-            Control::Send => theme::CYAN,
-            Control::Queue => theme::AMBER,
-            // Who will answer reads before what can be added.
-            Control::Model | Control::Effort => theme::NEUTRAL,
-            _ => theme::MUTED,
-        };
-        frame.render_widget(Paragraph::new(label).style(Style::new().fg(color).bg(universe::NIGHT)), rect);
+    for (rect, _, look) in items(area, panel) {
+        frame.render_widget(Paragraph::new(Line::from(look)).style(Style::new().bg(universe::NIGHT)), rect);
     }
 }
 
@@ -128,7 +160,7 @@ mod tests {
             for (rect, _, label) in &all {
                 assert_eq!(rect.bottom(), area.bottom());
                 assert!(rect.right() < area.right());
-                assert_eq!(rect.width as usize, Line::from(label.as_str()).width());
+                assert_eq!(rect.width, wide(label));
             }
             if width < 16 { assert!(all.is_empty()); continue; }
             let at = |control| {
@@ -139,6 +171,28 @@ mod tests {
             state.input = "hola".into();
             state.cursor = 4;
             assert_eq!(click(area, at(Control::Send), &mut panel, &mut state), Some(Action::Submit("hola".into())));
+        }
+    }
+    /// chat-mejoras S1: the controls wear the theme's pieces, and two pills never share an edge.
+    #[test]
+    fn the_controls_wear_key_caps_pills_and_the_plan_badge() {
+        let cap = theme::key("+").style;
+        assert_eq!(attach(true).iter().map(|span| span.content.as_ref()).collect::<String>(), "  +  Adjuntar ");
+        assert_eq!(attach(true)[1].style, cap);
+        assert_eq!(attach(false).iter().map(|span| span.content.as_ref()).collect::<String>(), "  +  ");
+        let acting = mode(false);
+        assert_eq!((acting[1].content.as_ref(), acting[1].style.bg, acting[1].style.fg), (" Ejecución ", Some(theme::PILL_BG), Some(theme::NEUTRAL)));
+        let planning = mode(true);
+        assert_eq!((planning[1].content.as_ref(), planning[1].style.bg), (" PLAN ", Some(theme::AMBER)));
+        let sending = send(true);
+        assert_eq!(sending.iter().map(|span| span.content.as_ref()).collect::<String>(), " Enviar  ↵  ");
+        assert_eq!((sending[1].style.fg, sending[2].style), (Some(theme::CYAN), theme::key("↵").style));
+        assert_eq!(send(false), vec![theme::key("↵")]);
+        // On the edge itself: every control starts and ends on the night, but the two halves of who answers.
+        let panel = Panel::no_session();
+        for (_, kind, look) in items(Rect::new(0, 0, 120, 3), &panel) {
+            assert_eq!(look.first().and_then(|span| span.style.bg), Some(universe::NIGHT), "{kind:?}");
+            if kind != Control::Model { assert_eq!(look.last().and_then(|span| span.style.bg), Some(universe::NIGHT), "{kind:?}"); }
         }
     }
 }

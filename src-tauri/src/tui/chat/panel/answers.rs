@@ -118,6 +118,26 @@ impl Panel {
         }
     }
 
+    /// A click on the «Copiar» of a block of code (chat-mejoras S2), at column `x` of row `row` of the drawn
+    /// conversation: that block alone goes to the loop as `Request::Copy`, the note says how much it was and its header
+    /// says it was copied until another one is. False when the click is on no such offer.
+    pub(in crate::tui) fn copy_block(&mut self, (x, row): (usize, usize)) -> bool {
+        if self.find.is_some() { return false; }
+        let rows = self.rendered_rows();
+        let spot = self.rendered.borrow().as_ref().and_then(|(_, _, noted)| noted.codes.iter().find(|spot| spot.up + row + 1 == rows.len()).copied());
+        let Some(spot) = spot else { return false };
+        let done = self.log.details.copied == Some((spot.index, spot.block));
+        let Some((at, width)) = rows.get(row).cloned().and_then(|mut line| super::super::offer_copy(&mut line, done)) else { return false };
+        if !(at..at + width).contains(&x) { return false; }
+        let Some(Entry::Aether { text, .. }) = self.log.entries.get(spot.index) else { return false };
+        let Some(code) = super::super::named_blocks(text).into_iter().nth(spot.block) else { return false };
+        let lines = code.lines().count();
+        self.note = Some(format!("Copiando ese bloque de código ({lines} {}).", if lines == 1 { "línea" } else { "líneas" }));
+        self.requests.push(Request::Copy(code));
+        self.log.details.copied = Some((spot.index, spot.block));
+        true
+    }
+
     pub(in crate::tui) fn fold_user(&mut self, click: Option<(usize, usize)>) -> bool {
         if self.find.is_some() { return false; }
         let n = self.rendered_rows().len();

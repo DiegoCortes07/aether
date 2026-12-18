@@ -1182,29 +1182,37 @@ fn a_message_of_the_users_says_the_time_it_was_sent_at() {
     assert!(!all.contains("TÚ"), "{all}");
 }
 
-/// chat-design-proposals, proposal 7: the newest answer's last block says how it is copied, and only on the screen: the
-/// laid out rows, which a selection copies and compares, never change when a newer answer takes the reminder away.
+/// chat-mejoras S2: every block of code with a header offers «Copiar» on it, and only on the screen: the laid out rows,
+/// which a selection copies and compares, never hold the offer. A click on one copies that block alone, and its header
+/// says so until another block is copied.
 #[test]
-fn the_last_block_of_the_newest_answer_says_how_to_copy_it_without_changing_the_laid_out_rows() {
-    const HINT: &str = "/copy código  ·  1 línea";
-    let code = |n: usize| format!("Prueba {n}:\n```rust\nlet a{n} = 1;\n```\ny:\n```sh\nls {n}\n```");
+fn every_named_block_offers_to_copy_it_and_a_click_copies_that_block_alone() {
+    let code = |n: usize| format!("Prueba {n}:\n```rust\nlet a{n} = 1;\n```\ny:\n```sh\nls {n}\n```\ny sin nombre:\n```\nsuelto\n```");
     let (_, tx, mut panel) = fixture(vec![turn("aether", &code(1))], false);
     let all = all_rail(&panel);
-    assert_eq!(all.matches("/copy").count(), 1, "the last block alone: {all}");
-    assert!(all.lines().any(|row| row.contains("▎ sh") && row.trim_end().ends_with(HINT)), "{all}");
+    assert_eq!(all.matches("Copiar").count(), 2, "the two blocks with a header: {all}");
+    assert!(all.lines().any(|row| row.contains("▎ sh") && row.trim_end().ends_with("1 línea   Copiar")), "{all}");
     let before = panel.rendered_rows();
-    assert!(!before.iter().any(|row| row.spans.iter().any(|s| s.content.contains("/copy"))));
+    assert!(!before.iter().any(|row| row.spans.iter().any(|s| s.content.contains("Copiar"))));
     tx.send(AetherEvent::Say { text: code(2), is_final: true }).unwrap();
     panel.poll();
-    let all = all_rail(&panel);
-    assert!(all.matches("/copy").count() == 1 && all.find("ls 1").unwrap() < all.find("/copy").unwrap(), "{all}");
+    assert_eq!(all_rail(&panel).matches("Copiar").count(), 4, "an older answer keeps its own");
     assert_eq!(panel.rendered_rows()[..before.len()], before[..], "the rows of the older answer are the ones they were");
+    // A click on the offer of the older answer's second block, and nowhere else on its row or under it.
+    let rows = panel.rendered_rows();
+    let row = rows.iter().position(|line| line.to_string().contains("▎ sh")).unwrap();
+    let (x, width) = super::super::offer_copy(&mut rows[row].clone(), false).unwrap();
+    assert!(!panel.copy_block((x - 1, row)) && !panel.copy_block((x + width, row)) && !panel.copy_block((x, row + 1)));
+    assert!(panel.take_requests().is_empty());
+    assert!(panel.copy_block((x + width - 1, row)));
+    assert_eq!(panel.take_requests(), [Request::Copy("ls 1".into())]);
+    assert_eq!(panel.note(), Some("Copiando ese bloque de código (1 línea)."));
+    let all = all_rail(&panel);
+    assert!(all.matches("✓ Copiado").count() == 1 && all.matches("Copiar").count() == 3, "{all}");
+    assert!(all.lines().any(|row| row.contains("▎ sh") && row.contains("1 línea   ✓ Copiado ")), "{all}");
+    assert_eq!(*panel.rendered_rows(), *rows, "copying changes no laid out row");
     // Scrolled out of view there is nothing to paint on; too narrow, nothing is painted.
-    rail_rows(100, 8, &panel);
-    panel.scroll_by(6);
-    assert!(!rail_rows(100, 8, &panel).0.iter().any(|row| text_of(row).contains("/copy")));
-    panel.scroll_by(-6);
-    assert!(!rail_rows(30, 30, &panel).0.iter().any(|row| text_of(row).contains("/copy")));
+    assert!(!rail_rows(26, 30, &panel).0.iter().any(|row| text_of(row).contains("Copia")));
 }
 
 /// chat-design-proposals, proposal 9: the error of a message says how to send it again; that of a command, of an answer
@@ -1562,7 +1570,54 @@ fn the_panel_has_no_row_of_key_hints_and_its_last_row_only_says_what_the_convers
     // Scrolled up, the last row says so and how to come back; nothing else.
     panel.scroll_by(5);
     let (rows, _) = screen(120, 40, &panel);
+    let last = text_of(rows.last().unwrap());
+    assert!(last.trim().starts_with("↑ historial · turno ") && last.trim().ends_with(" de 15    Alt+K   Alt+J  entre turnos    End  volver"), "{last:?}");
+}
+
+/// The scroll track of a drawn panel: the row it starts on and what each of its rows shows, top to bottom.
+fn track_of(rows: &[Row]) -> (usize, String) {
+    const TRACK: [&str; 4] = ["┃", "│", "●", "•"];
+    let x = rows.iter().find_map(|row| row.iter().position(|cell| cell.symbol() == "┃")).expect("a thumb");
+    let top = rows.iter().position(|row| TRACK.contains(&row[x].symbol())).unwrap();
+    (top, rows[top..].iter().map(|row| row[x].symbol()).take_while(|symbol| TRACK.contains(symbol)).collect())
+}
+
+/// chat-mejoras S4: the scroll track marks where each message of the user's starts, brighter for the turns in view; the
+/// footer says which turn is read; a click on a mark brings its message to the top of the view, as Alt+K does.
+#[test]
+fn the_scroll_track_marks_every_turn_and_a_click_on_a_mark_goes_to_it() {
+    let mut panel = long_chat();
+    let (top, track) = track_of(&screen(120, 40, &panel).0);
+    assert_eq!(track.matches('●').count() + track.matches('•').count(), 15, "one mark for each of the 15 messages: {track}");
+    assert!(track.contains('●') && track.rfind('•').unwrap() < track.find('●').unwrap(), "the turns in view are the last ones: {track}");
+    // The oldest mark opens the track: a click on it shows the first message at the top, and that turn is the one read.
+    assert_eq!(track.chars().position(|c| c == '•'), Some(0), "{track}");
+    assert!(panel.click_turn(0));
+    let (rows, _) = screen(120, 40, &panel);
+    assert!(rows[top..top + 3].iter().any(|row| text_of(row).contains("mensaje número 0 ")), "{}", text_of(&rows[top]));
+    assert!(text_of(rows.last().unwrap()).trim().starts_with("↑ historial · turno 1 de 15 "));
+    let track = track_of(&rows).1;
+    assert!(track.starts_with('●') && track.ends_with('•'), "{track}");
+    // A row of the track without a mark jumps nowhere; a narrow footer keeps the turn and the way back before the keys.
+    let free = track.chars().position(|c| c != '●' && c != '•').unwrap();
+    let before = panel.scroll_offset();
+    assert!(!panel.click_turn(free) && panel.scroll_offset() == before);
+    let narrow = text_of(screen(50, 40, &panel).0.last().unwrap());
+    assert!(narrow.contains("turno") && narrow.contains("End") && !narrow.contains("Alt+K"), "{narrow}");
+}
+
+/// A conversation with one message of the user's has no turns to tell apart: no mark, and the footer it always had.
+#[test]
+fn one_message_alone_gets_no_turn_rail() {
+    let turns: Vec<AetherTurn> = std::iter::once(turn("user", "una sola pregunta")).chain((0..20).map(|i| turn("aether", &format!("respuesta larga número {i}")))).collect();
+    let mut panel = fixture(turns, false).2;
+    let _ = screen(100, 30, &panel);
+    panel.scroll_by(5);
+    let (rows, _) = screen(100, 30, &panel);
+    let track = track_of(&rows).1;
+    assert!(!track.contains('●') && !track.contains('•'), "{track}");
     assert_eq!(text_of(rows.last().unwrap()).trim(), "↑ historial · End para volver");
+    assert!(!panel.click_turn(0));
 }
 
 #[test]
@@ -3708,7 +3763,10 @@ fn a_root_session_that_only_paused_is_one_quiet_row_that_says_what_it_waits_for_
     let at = text.iter().position(|r| r.contains("Claude en pausa")).unwrap_or_else(|| panic!("{text:#?}"));
     // The panel is narrow: the row wraps, so what it says is read with its rows joined.
     let said = |panel: &Panel| all_text(100, 40, panel).split_whitespace().collect::<Vec<_>>().join(" ");
-    assert!(said(&panel).contains("‖ Claude en pausa · espera 2 subagentes · proyecto blog"), "{text:#?}");
+    assert!(said(&panel).contains("‖ ✻ Claude en pausa · espera 2 subagentes · proyecto blog"), "{text:#?}");
+    // chat-mejoras S9: the mascot of who paused, in that agent's own colour.
+    let sign = rows[at].iter().find(|cell| cell.symbol() == "✻").expect("the mascot");
+    assert_eq!(sign.fg, crate::tui::theme::identity_ink("claude"));
     assert!(!text.join("\n").contains("terminó su tarea") && !text.join("\n").contains('✓'), "{text:#?}");
     assert!(rows[at].iter().all(|c| c.fg != crate::tui::theme::GOLD), "quiet: none of the finished card's gold");
     // The same session pauses again (its wake-up turn launched something else): the row says the new wait, once.
@@ -3721,7 +3779,7 @@ fn a_root_session_that_only_paused_is_one_quiet_row_that_says_what_it_waits_for_
     panel.note_done("Claude", "blog");
     let all = said(&panel);
     assert_eq!(all.matches("en pausa").count(), 2, "{all}");
-    assert!(all.contains("‖ Codex en pausa · espera 1 subagente") && !all.contains("Codex en pausa · espera 1 subagente · proyecto"), "{all}");
+    assert!(all.contains("‖ ⬡ Codex en pausa · espera 1 subagente") && !all.contains("Codex en pausa · espera 1 subagente · proyecto"), "{all}");
     assert!(all.find("Codex en pausa").unwrap() < all.find("✓ Claude terminó su tarea").unwrap(), "{all}");
     // Not a message: nothing was said and `/copy` has nothing to take.
     assert!(fake.said.lock().unwrap().is_empty() && panel.log().replies().is_empty() && !panel.busy());

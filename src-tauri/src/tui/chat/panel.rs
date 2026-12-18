@@ -2140,6 +2140,29 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         self.rendered.borrow().as_ref().map(|(_, _, noted)| noted.newest.clone()).unwrap_or_default()
     }
 
+    /// Where each message of the user's starts in those rows, counted from the newest row, the newest first.
+    pub(super) fn turns(&self) -> Vec<usize> {
+        self.rendered_rows();
+        self.rendered.borrow().as_ref().map(|(_, _, noted)| noted.questions.clone()).unwrap_or_default()
+    }
+
+    /// A click on row `row` of the scroll track (chat-mejoras S4): the message of the user's whose mark is there comes to
+    /// the top of the view, as Alt+K and Alt+J bring it. False where the track has no mark.
+    pub(in crate::tui) fn click_turn(&mut self, row: usize) -> bool {
+        let (height, now) = (self.view.get().1, self.scroll.get());
+        if self.max_scroll() == 0 { return false; }
+        let marks = super::turn_marks(&self.turns(), self.rendered_rows().len(), height, now);
+        let Some(mark) = marks.iter().filter(|mark| mark.row == row).max_by_key(|mark| mark.seen) else { return false };
+        self.scroll_by(mark.up as isize - (now + height.saturating_sub(1)) as isize);
+        true
+    }
+
+    /// Where the headers of the blocks of code that offer «Copiar» are in those rows.
+    pub(super) fn code_spots(&self) -> Vec<super::CodeSpot> {
+        self.rendered_rows();
+        self.rendered.borrow().as_ref().map(|(_, _, noted)| noted.codes.clone()).unwrap_or_default()
+    }
+
     pub(in crate::tui) fn transcript_top(&self) -> usize {
         self.rendered_rows().len().saturating_sub(self.scroll.get()).saturating_sub(self.view.get().1)
     }

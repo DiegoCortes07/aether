@@ -999,16 +999,18 @@ fn a_fenced_code_block_is_a_darker_slot_that_keeps_its_lines() {
     assert_eq!(text[0], "   antes");
     assert!(!text.iter().any(|l| l.contains("```")), "the fences are never drawn: {text:?}");
     let code: Vec<usize> = (0..lines.len()).filter(|i| lines[*i].spans.iter().any(|s| s.style.bg == Some(CODE_BG))).collect();
-    assert_eq!(code, [1, 2, 3, 4], "the language row and the three code lines");
-    assert_eq!(text[1].trim(), format!("▎ rust{}3 líneas", " ".repeat(21)));
-    assert_eq!(text[2].trim_end(), "   ▎ fn main() {");
-    assert_eq!(text[3].trim_end(), "   ▎     let x = 1;", "indentation is kept, the line is not re-flowed");
-    assert_eq!(text[4].trim_end(), "   ▎ }");
+    // chat-mejoras S3: glued to its paragraph as it came, the block stands one blank row apart from it, above and below.
+    assert_eq!(code, [2, 3, 4, 5], "the language row and the three code lines");
+    assert!(text[1].is_empty() && text[6].is_empty(), "{text:?}");
+    assert_eq!(text[2].trim(), format!("▎ rust{}3 líneas", " ".repeat(21)));
+    assert_eq!(text[3].trim_end(), "   ▎ fn main() {");
+    assert_eq!(text[4].trim_end(), "   ▎     let x = 1;", "indentation is kept, the line is not re-flowed");
+    assert_eq!(text[5].trim_end(), "   ▎ }");
     // The slot spans the row to the right margin, whatever the length of the line.
     assert!(code.iter().all(|i| lines[*i].width() == 39), "{text:?}");
-    assert_eq!(lines[2].spans.last().unwrap().style.fg, Some(CODE));
-    assert_eq!(text[5], "   después");
-    assert!(lines[5].spans.iter().all(|s| s.style.bg == Some(NIGHT)));
+    assert_eq!(lines[3].spans.last().unwrap().style.fg, Some(CODE));
+    assert_eq!(text[7], "   después");
+    assert!(lines[7].spans.iter().all(|s| s.style.bg == Some(NIGHT)));
 }
 
 #[test]
@@ -1117,21 +1119,21 @@ fn a_quote_sits_behind_a_bar_in_italics_and_a_rule_is_a_faint_line() {
 #[test]
 fn code_in_a_named_language_gets_keywords_strings_numbers_and_comments_in_colour() {
     let source = "let x = \"hola\"; // nota 7";
-    let lines = answer(&format!("antes\n```rust\n{source}\nlet n = 42;\nlet url = \"https://a.b//c\";\n```"), 60);
+    let lines = answer(&format!("```rust\n{source}\nlet n = 42;\nlet url = \"https://a.b//c\";\n```"), 60);
     let fg = |row: usize, needle: &str| lines[row].spans.iter().find(|s| s.content == needle).unwrap_or_else(|| panic!("{needle} in {:?}", lines[row])).style.fg;
-    assert_eq!(plain(&lines)[2].trim_end(), format!("   ▎ {source}"), "colour never changes the text");
-    assert_eq!(fg(2, "let"), Some(LAVENDER));
-    assert_eq!(fg(2, "// nota 7"), Some(MUTED), "the comment runs to the end of the line");
-    assert!(fg(2, "\"hola\"").is_some_and(|c| c != CODE && c != MUTED), "a string has its own colour");
-    assert!(fg(3, "42").is_some_and(|c| c != CODE && c != fg(2, "\"hola\"").unwrap()), "a number has its own colour");
-    assert_eq!(fg(4, "\"https://a.b//c\""), fg(2, "\"hola\""), "a `//` inside a string is not a comment");
-    for row in 2..5 {
+    assert_eq!(plain(&lines)[1].trim_end(), format!("   ▎ {source}"), "colour never changes the text");
+    assert_eq!(fg(1, "let"), Some(LAVENDER));
+    assert_eq!(fg(1, "// nota 7"), Some(MUTED), "the comment runs to the end of the line");
+    assert!(fg(1, "\"hola\"").is_some_and(|c| c != CODE && c != MUTED), "a string has its own colour");
+    assert!(fg(2, "42").is_some_and(|c| c != CODE && c != fg(1, "\"hola\"").unwrap()), "a number has its own colour");
+    assert_eq!(fg(3, "\"https://a.b//c\""), fg(1, "\"hola\""), "a `//` inside a string is not a comment");
+    for row in 1..4 {
         assert!(lines[row].spans.iter().skip(2).all(|s| s.style.bg == Some(CODE_BG)), "every colour stays inside the slot: {:?}", lines[row]);
         assert_eq!(lines[row].width(), 59);
     }
     // Without a language the block may be plain output: its words are never painted as keywords.
-    let output = answer("antes\n```\nif x in y for 3\n```", 60);
-    assert!(output[1].spans.iter().all(|s| s.style.fg != Some(LAVENDER)), "{:?}", output[1]);
+    let output = answer("```\nif x in y for 3\n```", 60);
+    assert!(output[0].spans.iter().all(|s| s.style.fg != Some(LAVENDER)), "{:?}", output[0]);
 }
 
 #[test]
@@ -2219,11 +2221,32 @@ fn the_strongest_tint_of_an_arriving_card_keeps_its_words_readable() {
     }
 }
 
+/// chat-mejoras S2: the blocks a header offers to copy are the ones drawn with one, in their order, each without its
+/// fences and without the indent of its opening one.
 #[test]
-fn only_a_named_block_that_the_copy_command_takes_offers_it() {
-    assert!(copies_named_code("a\n```rust\nlet x = 1;\nlet y = 2;\n```\nb"));
-    assert!(!copies_named_code("```rust\nx\n```\n```\ny\n```"), "it would copy the last one, which has no header");
-    assert!(!copies_named_code("```rust\nx") && !copies_named_code("sin código") && !copies_named_code("```rust\n\n```"));
+fn the_blocks_with_a_header_are_told_apart_in_the_order_they_are_drawn() {
+    assert_eq!(named_blocks("a\n```rust\nlet x = 1;\n  let y = 2;\n```\nb"), ["let x = 1;\n  let y = 2;"]);
+    assert_eq!(named_blocks("```rust\nx\n```\n```\ny\n```\n- uno\n  ```sh\n  ls\n    -a\n  ```"), ["x", "ls\n  -a"]);
+    assert_eq!(named_blocks("```rust\nx"), ["x"], "a fence left open runs to the end");
+    assert!(named_blocks("sin código").is_empty() && named_blocks("```\nx\n```").is_empty());
+}
+
+/// The offer goes after the count of lines, takes its cells from the blanks of the header and says where it is; a header
+/// with no room for it stays as it was.
+#[test]
+fn the_offer_to_copy_is_written_over_the_blanks_of_a_header_and_says_its_cells() {
+    let head = || markdown("```rust\nlet x = 1;\n```", 40, Paper::CHAT).remove(0);
+    let (mut plain, mut done) = (head(), head());
+    let width = plain.width();
+    let (x, cells) = offer_copy(&mut plain, false).unwrap();
+    assert_eq!((plain.width(), cells), (width, 8));
+    assert!(plain.to_string().trim_end().ends_with("1 línea   Copiar"), "{plain}");
+    assert_eq!(plain.to_string().chars().skip(x).take(cells).collect::<String>(), " Copiar ");
+    let (x, cells) = offer_copy(&mut done, true).unwrap();
+    assert_eq!(done.to_string().chars().skip(x).take(cells).collect::<String>(), " ✓ Copiado ");
+    let mut narrow = markdown("```rust\nlet x = 1;\n```", 18, Paper::CHAT).remove(0);
+    let kept = narrow.clone();
+    assert!(offer_copy(&mut narrow, false).is_none() && narrow == kept);
 }
 
 // ---- The live row of a question (chat-design-proposals, proposal 8) ---------------------------------------------
@@ -2441,32 +2464,60 @@ fn launch_card(danger: &[&str]) -> AetherEvent {
     }
 }
 
+/// chat-mejoras S7: folded, the task and the documents a start hands its agent are one row, so the decision and its keys
+/// stay in view; open, every line is there as it will be sent, under one row that folds it again.
 #[test]
-fn a_launch_card_folds_its_brief_into_one_row_a_section_and_opens_it_whole() {
+fn a_launch_card_folds_what_it_hands_the_agent_into_one_row_and_opens_it_whole() {
     let mut log = Log::default();
     log.apply(&launch_card(&[]));
     let lines = rows(&log, 90, 200);
     let folded = plain(&lines);
     let all = folded.join("\n");
     assert!(folded[0].contains("◆ Lanzar un agente") && !all.contains("aether_dispatch_mission"), "{all}");
-    assert!(folded.iter().any(|row| row.contains("│ Contexto") && row.contains("La propuesta busca") && row.trim_end().ends_with('…')), "{all}");
-    assert!(folded.iter().any(|row| row.contains("│ Aceptación  Se lee mejor")), "{all}");
-    // Nothing empty, nothing raw, and what «Para qué» already says is not said again.
-    for gone in ["##", "Condiciones", "Objetivo", "ÚLTIMA LÍNEA"] { assert!(!all.contains(gone), "{gone}: {all}"); }
-    assert!(all.contains("▸ Leer completo (") && all.contains("Alt+U"), "{all}");
-    assert!(folded.len() < 22, "the decision stays in view: {all}");
+    assert!(all.contains("▸ Lo que recibirá el agente · tarea y 1 documento · ") && all.contains(" líneas · Alt+U"), "{all}");
+    // What the agent is for and where it will work stay: they are what is decided.
+    assert!(all.contains("Para qué") && all.contains("Carpeta") && all.contains("Rama"), "{all}");
+    for gone in ["##", "Condiciones", "Objetivo", "ÚLTIMA LÍNEA", "Contexto", "Lee primero el handoff", "Instrucciones de la misión", "Leer completo"] { assert!(!all.contains(gone), "{gone}: {all}"); }
+    assert!(folded.len() < 16, "the decision stays in view: {all}");
     assert!(folded.iter().all(|row| Line::from(row.as_str()).width() <= 90), "{all}");
 
     let fold = user_fold_spots(&log, 90)[0];
-    assert!(folded[folded.len() - 1 - fold.up].contains("▸ Leer completo"), "a click finds the row: {fold:?}");
     let painted = &folded[folded.len() - 1 - fold.up];
+    assert!(painted.contains("▸ Lo que recibirá el agente"), "a click finds the row: {fold:?}");
     assert_eq!(painted.chars().skip(fold.x).take(1).collect::<String>(), "▸", "{fold:?}");
     assert!(log.toggle_user_fold(fold.index));
     let open = plain(&rows(&log, 90, 200)).join("\n");
-    assert!(open.contains("ÚLTIMA LÍNEA") && open.contains("│ Se lee  mejor") && open.contains("▾ Plegar"), "every line, as it will be sent: {open}");
+    assert!(open.contains("ÚLTIMA LÍNEA") && open.contains("│ Se lee  mejor") && open.contains("Lee primero el handoff: C:\\h.md"), "every line, as it will be sent: {open}");
+    assert!(open.contains("Instrucciones de la misión") && open.matches("▾ Plegar · Alt+U").count() == 1 && !open.contains("▸"), "{open}");
     assert_eq!(open.matches("cómodo.").count(), 12, "{open}");
+    assert!(open.find("ÚLTIMA LÍNEA").unwrap() < open.find("▾ Plegar").unwrap(), "{open}");
     assert!(log.toggle_user_fold(fold.index));
     assert_eq!(plain(&rows(&log, 90, 200)), folded, "and it closes again");
+}
+
+/// chat-mejoras S7: the box of a start chosen in the picker is not drawn beside the card that confirms that start, which
+/// says the same; alone, or beside any other card, it is.
+#[test]
+fn the_choice_of_a_start_is_not_drawn_beside_the_card_that_confirms_it() {
+    let mut log = Log::default();
+    log.push(Entry::Choice(chosen(Some("high"), None, "mejorar el chat")));
+    let alone = plain(&rows(&log, 100, 200));
+    assert!(alone.iter().any(|row| row.contains("╭ Elección de inicio ")), "{alone:?}");
+    log.apply(&launch_card(&[]));
+    let both = plain(&rows(&log, 100, 200));
+    let all = both.join("\n");
+    assert!(!all.contains("Elección de inicio") && !all.contains("Falta confirmar") && !all.contains('╭'), "{all}");
+    assert!(both[0].contains("◆ Lanzar un agente"), "no blank row is left where the box was: {all}");
+    // The card first and the choice after it: the same.
+    let mut log = Log::default();
+    log.apply(&launch_card(&[]));
+    log.push(Entry::Choice(chosen(Some("high"), None, "mejorar el chat")));
+    assert_eq!(plain(&rows(&log, 100, 200)), both);
+    // A card that starts nothing does not say what the choice says.
+    let mut log = Log::default();
+    log.push(Entry::Choice(chosen(Some("high"), None, "mejorar el chat")));
+    log.apply(&AetherEvent::Confirm { title: "git_commit".into(), what: "Crear un commit".into(), danger: vec![], parts: vec![], question: String::new(), expires_at: 1 });
+    assert!(plain(&rows(&log, 100, 200)).iter().any(|row| row.contains("╭ Elección de inicio ")));
 }
 
 /// A mission for Gentle Shell as the engine says it: every choice against the recommended one, and where it will work.
@@ -2579,4 +2630,79 @@ fn a_folded_brief_fits_any_width_and_a_document_without_sections_shows_its_begin
         parts: vec![crate::aether::ConfirmPart::document("Petición original del usuario", request)] });
     let text = plain(&rows(&log, 60, 60)).join("\n");
     assert!(text.contains("│ línea 3") && !text.contains("línea 4") && text.contains("▸ Leer completo (20 líneas)"), "{text}");
+}
+
+// ---- The trail of a turn and its sources (chat-mejoras S8) -----------------------------------------------------
+
+/// How long a call took is beside its name, in a column of its own, and what it acted on comes after it: on a wide row
+/// the time is no longer at the far edge. A failure says so there too.
+#[test]
+fn the_time_of_a_call_is_beside_its_name_and_what_it_acted_on_comes_after() {
+    let lead = " ".repeat(MARGIN + INDENT);
+    let call = Call { glyph: "✓ ", colour: theme::EMERALD, name: "read_file ×3", hint: "src/tui/  chat.rs · theme.rs", said: "", time: "120 ms" };
+    for width in [80, 150, 240] {
+        let (row, whole) = call.drawn(TRAIL_ON, width);
+        assert!(whole);
+        assert_eq!(row.to_string(), format!("{lead}├ ✓  read_file ×3{}120 ms   src/tui/  chat.rs · theme.rs", " ".repeat(7)), "the same at {width}");
+    }
+    // Two times end at the same column, whatever their length and the length of the name.
+    let short = Call { name: "git", time: "4,2 s", ..call }.drawn(TRAIL_END, 150).0.to_string();
+    let long = call.drawn(TRAIL_END, 150).0.to_string();
+    assert_eq!(short.find(" s   ").map(|at| short[..at].chars().count() + 2), long.find(" ms   ").map(|at| long[..at].chars().count() + 3), "{short}\n{long}");
+    let failed = Call { glyph: "✕ ", colour: theme::RUBY, name: "git", hint: "push", said: TOOL_FAILED, time: "12 ms" }.drawn(TRAIL_END, 150).0.to_string();
+    assert_eq!(failed, format!("{lead}╰ ✕  git {}falló · 12 ms   push", " ".repeat(14)));
+    // Narrow, nothing is aligned and no row is wider than its room; the argument goes first.
+    let narrow = call.drawn(TRAIL_ON, 40);
+    assert!(narrow.0.width() <= MARGIN + INDENT + 40 && !narrow.1 && narrow.0.to_string().contains("read_file ×3  120 ms   "), "{}", narrow.0);
+    assert!(call.drawn(TRAIL_ON, 24).0.to_string().trim_end().ends_with("120 ms"));
+}
+
+/// A row that stands for several calls says what each acted on, the folder they share once; a call with nothing to tell
+/// it by is counted and timed, and gets no `#n` label.
+#[test]
+fn several_calls_of_a_tool_say_the_folder_they_share_once_and_no_step_labels() {
+    assert_eq!(acted_on_together("Argumento: src/tui/chat.rs (40 ms) · src/tui/theme.rs (30 ms) · src/keys.rs (1,2 s)"), "src/  tui/chat.rs · tui/theme.rs · keys.rs");
+    assert_eq!(acted_on_together("Argumento: C:\\w\\a.rs (4 ms) · C:\\w\\b.rs"), "C:\\w\\  a.rs · b.rs");
+    assert_eq!(acted_on_together("Argumento: git status (4 ms) · git log (1 min 05 s)"), "git status · git log", "no folder, nothing in common to say");
+    assert_eq!(acted_on_together("Argumento: mañana/a (4 ms) · mañana/á (4 ms)"), "mañana/  a · á");
+    assert_eq!(shared_folder(&["a/b.rs"]), "");
+    let mut log = Log::default();
+    log.complete_tool("search", true, None, Some(5));
+    log.complete_tool("search", true, None, Some(7));
+    log.complete_tool("search", true, None, None);
+    assert!(matches!(log.entries().last(), Some(Entry::Tool { times: 3, summary, detail, duration_ms: None, .. }) if summary.is_empty() && detail.is_empty()), "{:?}", log.entries().last());
+    // With something to tell them by, the row keeps every one and the time of all of them.
+    let mut log = Log::default();
+    for (file, ms) in [("src/tui/chat.rs", 40), ("src/tui/theme.rs", 30)] { log.complete_tool("read_file", true, Some(file), Some(ms)); }
+    let Some(Entry::Tool { times: 2, detail, duration_ms: Some(70), .. }) = log.entries().last() else { panic!("{:?}", log.entries().last()) };
+    assert_eq!(acted_on_together(detail), "src/tui/  chat.rs · theme.rs");
+}
+
+/// The sources of a turn are a row a kind: how many and what each read, «disponible» said of none; any other state stays
+/// beside what it is of, and what is not a source keeps a row of its own. What is not the engine's list stays as it came.
+#[test]
+fn the_sources_of_a_turn_are_a_row_a_kind() {
+    let lead = " ".repeat(MARGIN + INDENT);
+    let list = "- Git (disponible): log\n- Archivo (parcial): chat.rs\n- Git (disponible): status\n- Historial de sesión (proyecto blog, disponible): 3 turnos\n- Límite: parte de los resultados quedó fuera.";
+    let grouped = details::by_kind(&markdown(list, 100, Paper::CHAT), 100).expect("the engine's own list");
+    let row = |kind: &str, count: usize, read: &str| format!("{lead}{kind:<37}{count:>2}   {read}");
+    assert_eq!(plain(&grouped), [
+        row("Git", 2, "log · status"),
+        row("Archivo", 1, "chat.rs (parcial)"),
+        row("Historial de sesión (proyecto blog)", 1, "3 turnos"),
+        format!("{lead}• Límite: parte de los resultados quedó fuera."),
+    ]);
+    // What a kind read wraps under itself, and no row is wider than the room.
+    let many = (0..12).map(|n| format!("- Archivo (disponible): chat/fichero-{n}.rs")).collect::<Vec<_>>().join("\n");
+    let rows = details::by_kind(&markdown(&many, 70, Paper::CHAT), 70).unwrap();
+    assert!(rows.len() < 12 && rows.iter().all(|row| row.width() <= MARGIN + 70), "{:?}", plain(&rows));
+    assert!(plain(&rows)[0].starts_with(&format!("{lead}Archivo  12   chat/fichero-0.rs · ")) && plain(&rows)[1].starts_with(&" ".repeat(MARGIN + INDENT + 14)), "{:?}", plain(&rows));
+    assert_eq!(plain(&rows).join(" ").matches("fichero-").count(), 12);
+    // Too narrow for two columns: what was read goes under its kind.
+    let narrow = details::by_kind(&markdown(list, 30, Paper::CHAT), 30).unwrap();
+    assert!(narrow.iter().all(|row| row.width() <= MARGIN + 30), "{:?}", plain(&narrow));
+    assert_eq!(plain(&narrow)[..2], [format!("{lead}Git  2"), format!("{lead}  log · status")]);
+    for other in ["texto suelto", "- uno\n- dos", "antes\n- Git (disponible): log"] {
+        assert!(details::by_kind(&markdown(other, 100, Paper::CHAT), 100).is_none(), "{other}");
+    }
 }

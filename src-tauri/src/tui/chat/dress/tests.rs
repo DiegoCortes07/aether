@@ -166,3 +166,15 @@ fn a_bare_draft_ends_as_the_answer_it_becomes() {
         assert_eq!(plain(&draft), plain(&rows(&log, 50, 200)), "by {size}");
     }
 }
+
+/// chat-mejoras S3: one blank row between a block of code and what a model wrote glued to it, above and below; nothing
+/// inside the fences changes, and a block that already had its rows gets no second one.
+#[test]
+fn a_block_of_code_stands_one_row_apart_from_what_is_glued_to_it() {
+    let glued = "Con la prueba:\n```bash\ncargo test\n\n\nls\n```\n- uno\n- dos";
+    assert_eq!(whole(glued), "Con la prueba:\n\n```bash\ncargo test\n\n\nls\n```\n\n- uno\n- dos");
+    let apart = "Con la prueba:\n\n```bash\ncargo test\n```\n\nListo.";
+    assert_eq!(whole(apart), apart);
+    // Two blocks in a row, and one that opens the answer: no row before the first line.
+    assert_eq!(whole("```\na\n```\n```\nb\n```"), "```\na\n```\n\n```\nb\n```");
+}

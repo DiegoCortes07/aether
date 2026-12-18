@@ -1,7 +1,12 @@
 //! Compact mission timeline. Its minute/second bucket is part of the layout key.
-use super::{base, cells, last, margin, theme, tool_ui_text};
+//!
+//! Three rows (chat-mejoras S6): who it is, its state as a pill and its age; the program with its mascot, the model and
+//! the effort; and what is known of its work. Everything the card does not know is said once, in one quiet sentence at
+//! the end of the last row, never as a «sin datos» beside every label. A row that does not fit breaks between its
+//! parts, each wrapped on rows of its own.
+use super::{base, effort_words, last, margin, theme, tool_ui_text};
 use crate::aether::mission_card::{MissionCard, Phase};
-use ratatui::style::Modifier;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
 const VIEW_QUESTION: &str = "◆ Ver pregunta · ! Bandeja";
@@ -13,60 +18,102 @@ pub(super) fn question_row(lines: &[Line<'_>]) -> Option<usize> {
     }))
 }
 
+/// The rows of a card under its bar, `width` cells of text each.
+struct Rows {
+    width: usize,
+    lines: Vec<Line<'static>>,
+}
+
+impl Rows {
+    fn put(&mut self, parts: Vec<Span<'static>>) {
+        self.lines.push(Line::from([margin(), Span::styled("▌ ", base().fg(theme::LAVENDER))].into_iter().chain(parts).collect::<Vec<_>>()));
+    }
+
+    fn fits(&self, parts: &[Span<'static>]) -> bool {
+        parts.iter().map(Span::width).sum::<usize>() <= self.width
+    }
+
+    /// The groups on one row, each after its lead, when they fit; else each group on rows of its own without its lead,
+    /// whole when it fits and its words wrapped in the tone of its first when it does not.
+    fn row(&mut self, groups: Vec<(Span<'static>, Vec<Span<'static>>)>) {
+        let whole: Vec<Span<'static>> = groups.iter().flat_map(|(lead, parts)| std::iter::once(lead.clone()).chain(parts.iter().cloned())).collect();
+        if self.fits(&whole) { return self.put(whole); }
+        for (_, parts) in groups {
+            if self.fits(&parts) {
+                self.put(parts);
+                continue;
+            }
+            let text: String = parts.iter().map(|part| part.content.as_ref()).collect();
+            let style = parts.iter().find(|part| !part.content.trim().is_empty()).map_or_else(base, |part| part.style);
+            for line in last::wrap(text.trim(), self.width) { self.put(vec![Span::styled(line, style)]); }
+        }
+    }
+}
+
+/// «a, b ni c»: the things a card has no data of, in one breath.
+fn neither(words: &[&str]) -> String {
+    match words {
+        [] => String::new(),
+        [one] => (*one).to_owned(),
+        [rest @ .., last] => format!("{} ni {last}", rest.join(", ")),
+    }
+}
+
 impl MissionCard {
     pub(super) fn lines(&self, inner: usize) -> Vec<Line<'static>> {
-        let width = inner.saturating_sub(2).max(1);
-        let mut lines = Vec::new();
-        let mut section = |text: &str, style| {
-            for line in last::wrap(text, width) {
-                lines.push(Line::from(vec![
-                    margin(), Span::styled("▌ ", base().fg(theme::LAVENDER)), Span::styled(line, style),
-                ]));
+        let mut rows = Rows { width: inner.saturating_sub(2).max(1), lines: Vec::new() };
+        let ink = |color| base().fg(color);
+        let said = |text: &str, style: Style| Span::styled(text.to_owned(), style);
+        let none = || Span::raw("");
+        // Who, its state and how long ago the card read it. A phase is an observation, not evidence that every earlier
+        // phase ran.
+        let state = if self.waiting {
+            Span::styled(VIEW_QUESTION, ink(theme::AMBER))
+        } else {
+            match self.phase {
+                Phase::Launched => theme::pill("◉ lanzada", theme::CYAN),
+                Phase::Started => theme::pill("◉ arrancó", theme::CYAN),
+                Phase::Working => theme::pill("◉ trabajando", theme::CYAN),
+                Phase::Verifying => theme::pill("◉ verificando", theme::CYAN),
+                Phase::Ready => theme::pill("✓ lista", theme::EMERALD),
             }
-        };
-        let title = format!("✦ {}", self.name);
-        let observed = self.observed_model.is_some() || self.observed_effort.is_some();
-        let (model, effort) = if observed { (&self.observed_model, &self.observed_effort) }
-            else { (&self.chosen_model, &self.chosen_effort) };
-        let mut detail = format!("{} · {} · {}", self.program, model.as_deref().unwrap_or("sin datos"), effort.as_deref().unwrap_or("sin datos"));
-        if !observed && (model.is_some() || effort.is_some()) { detail.push_str(" · elegido"); }
-        let accent = base().fg(theme::LAVENDER).add_modifier(Modifier::BOLD);
-        if cells(&title) + 3 + cells(&detail) <= width {
-            section(&format!("{title}   {detail}"), accent);
-        } else {
-            section(&title, accent);
-            section(&detail, base().fg(theme::TEXT));
-        }
-        // A phase is an observation, not evidence that every earlier phase ran.
-        let current = match self.phase {
-            Phase::Launched => "◉ lanzada",
-            Phase::Started => "◉ arrancó",
-            Phase::Working => "◉ trabajando",
-            Phase::Verifying => "◉ verificando",
-            Phase::Ready => "✓ lista",
-        };
-        if self.waiting {
-            section(VIEW_QUESTION, base().fg(theme::AMBER));
-        } else {
-            section(current, base().fg(theme::CYAN));
-        }
-        let count = |v: Option<usize>, noun: &str| match v {
-            Some(1) => format!("1 {noun}"),
-            Some(n) => format!("{n} {noun}s"),
-            None => format!("{noun}s: sin datos"),
         };
         let secs = self.age_at_ms.saturating_sub(self.started_ms) / 1_000;
         let age = if secs < 60 { format!("{secs} s") } else if secs < 3600 { format!("{} min", secs / 60) } else { format!("{} h", secs / 3600) };
-        let footer = format!("{} · {} · hace {age}", count(self.subagents, "subagente"), count(self.commits, "commit"));
-        if cells(&footer) <= width {
-            section(&footer, base().fg(theme::NEUTRAL));
-        } else {
-            section(&format!("{} · {}", count(self.subagents, "subagente"), count(self.commits, "commit")), base().fg(theme::NEUTRAL));
-            section(&format!("hace {age}"), base().fg(theme::NEUTRAL));
+        rows.row(vec![
+            (none(), vec![Span::styled(format!("✦ {}", self.name), ink(theme::LAVENDER).add_modifier(Modifier::BOLD))]),
+            (said("  ", base()), vec![state, Span::styled(format!("  hace {age}"), ink(theme::MUTED))]),
+        ]);
+        // With what: the program under its mascot, then the model and the effort it runs with, or the ones chosen for
+        // it while none was observed.
+        let observed = self.observed_model.is_some() || self.observed_effort.is_some();
+        let (model, effort) = if observed { (&self.observed_model, &self.observed_effort) } else { (&self.chosen_model, &self.chosen_effort) };
+        let key = self.program.split_whitespace().next().unwrap_or_default().to_lowercase();
+        let mut with = vec![Span::styled(format!("{} ", theme::identity(&key).icon), ink(theme::identity_ink(&key))), said(&self.program, ink(theme::TEXT))];
+        for known in [model.as_deref(), effort.as_deref().map(effort_words)].into_iter().flatten() {
+            with.extend([said(" · ", ink(theme::FAINT)), said(known, ink(theme::NEUTRAL))]);
         }
-        section(&count(self.files, "archivo"), base().fg(theme::MUTED));
-        if let Some(warning) = &self.warning { section(&tool_ui_text(warning, 240), base().fg(theme::AMBER)); }
-        lines
+        let mut groups = vec![(none(), with)];
+        if !observed && (model.is_some() || effort.is_some()) {
+            groups.push((said("  ", base()), vec![said("elegido, aún sin confirmar", ink(theme::MUTED))]));
+        }
+        rows.row(groups);
+        // Its work: what was counted and, once, everything the card has no data of.
+        let counts = [(self.subagents, "subagente"), (self.commits, "commit"), (self.files, "archivo")];
+        let known: Vec<String> = counts.iter().filter_map(|(n, noun)| n.map(|n| if n == 1 { format!("1 {noun}") } else { format!("{n} {noun}s") })).collect();
+        let unknown: Vec<&str> = [(model.is_none(), "modelo"), (effort.is_none(), "esfuerzo"), (self.subagents.is_none(), "subagentes"), (self.commits.is_none(), "commits"), (self.files.is_none(), "archivos")]
+            .into_iter().filter_map(|(missing, word)| missing.then_some(word)).collect();
+        let mut groups = Vec::new();
+        if !known.is_empty() { groups.push((said("  ", base()), vec![said(&known.join(" · "), ink(theme::NEUTRAL))])); }
+        if !unknown.is_empty() {
+            let lead = if known.is_empty() { said("  ", base()) } else { said(" · ", ink(theme::FAINT)) };
+            groups.push((lead, vec![Span::styled(format!("{}sin datos de {}", if known.is_empty() { "aún " } else { "" }, neither(&unknown)), ink(theme::MUTED))]));
+        }
+        if !groups.is_empty() { rows.row(groups); }
+        if let Some(warning) = &self.warning {
+            for line in last::wrap(&tool_ui_text(warning, 240), rows.width) { rows.put(vec![Span::styled(line, ink(theme::AMBER))]); }
+        }
+        rows.lines
     }
 }
 
@@ -81,10 +128,15 @@ mod tests {
         assert!(lines.iter().all(|line| line.width() <= 48 + super::super::MARGIN));
         let text = lines.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>()).collect::<Vec<_>>().join("\n");
         assert!(text.contains("revisar transcripción"));
-        assert!(text.contains("codex · gpt-6.3-astra · ultra · elegido"));
+        // chat-mejoras S6: three rows; the state is a pill beside the name, and what is unknown is said once.
+        assert!(text.contains("⬡ codex · gpt-6.3-astra · ultra") && text.contains("elegido, aún sin confirmar"), "{text}");
+        assert!(text.lines().next().unwrap().ends_with("✦ revisar transcripción   ◉ lanzada   hace 8 s"), "{text}");
+        assert_eq!(text.matches("sin datos").count(), 1, "{text}");
+        let wide = card.lines(120);
+        assert_eq!(wide.len(), 3);
+        assert!(wide[2].to_string().ends_with("▌   aún sin datos de subagentes, commits ni archivos"), "{}", wide[2]);
         assert!(text.contains("◉ lanzada"));
         for label in ["arrancó", "trabajando", "verificando", "lista"] { assert!(!text.contains(label)); }
-        assert!(text.contains("archivos: sin datos"));
         assert!(!text.contains("Ver pregunta"));
         assert!(text.contains("sin datos"));
         assert!(text.contains("hace 8 s"));
@@ -92,7 +144,10 @@ mod tests {
         let waiting = MissionCard { waiting: true, files: Some(3), commits: Some(1), ..card };
         let panel = waiting.lines(64).iter().map(|row| row.to_string()).collect::<Vec<_>>().join("\n");
         assert!(panel.contains("Ver pregunta · ! Bandeja"));
-        assert!(panel.contains("3 archivos") && panel.contains("1 commit"));
+        assert!(panel.contains("1 commit · 3 archivos · sin datos de subagentes") && panel.matches("sin datos").count() == 1, "{panel}");
+        let bare = MissionCard { chosen_model: None, chosen_effort: None, ..waiting.clone() };
+        let panel = bare.lines(120).iter().map(|row| row.to_string()).collect::<Vec<_>>().join("\n");
+        assert!(panel.contains("⬡ codex\n") && panel.contains("sin datos de modelo, esfuerzo ni subagentes") && !panel.contains("elegido"), "{panel}");
         let mut log = super::super::Log::default();
         assert!(log.apply_mission_card(waiting.clone(), true));
         let (rows, noted) = super::super::laid_out(&log, 64);

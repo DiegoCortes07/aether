@@ -14,6 +14,8 @@ pub(super) struct Details {
     pub user_expanded: HashSet<usize>,
     /// The message chosen to act on (`panel::pick`), by its current log entry index.
     pub picked: Option<usize>,
+    /// The block of code last copied from its header: its entry and which of its blocks (`CodeSpot`).
+    pub copied: Option<(usize, usize)>,
 }
 
 impl Details {
@@ -30,6 +32,7 @@ impl Details {
         self.user_expanded = std::mem::take(&mut self.user_expanded).into_iter()
             .filter_map(remap).collect();
         self.picked = self.picked.and_then(remap);
+        self.copied = self.copied.and_then(|(index, block)| remap(index).map(|index| (index, block)));
     }
 }
 
@@ -136,6 +139,90 @@ pub(super) struct Sources {
     pub open: bool,
     /// Every row of them, without their heading.
     pub rows: Vec<Line<'static>>,
+}
+
+/// How the engine says whether a source could be read (`aether::response`), the last word inside the parentheses that
+/// follow its kind.
+const SOURCE_STATES: [&str; 4] = ["disponible", "parcial", "rechazada", "no disponible"];
+
+/// One source as the engine wrote it, `Kind (state): what` or `Kind (scope, state): what`: its kind (with its scope),
+/// what was read, and its state when it is not the usual one.
+fn source(item: &str) -> Option<(String, String)> {
+    let (head, what) = item.split_once("): ")?;
+    let (kind, inside) = head.rsplit_once(" (")?;
+    let (scope, state) = inside.rsplit_once(", ").map_or((None, inside), |(scope, state)| (Some(scope), state));
+    if !SOURCE_STATES.contains(&state) || kind.trim().is_empty() { return None; }
+    let kind = scope.map_or_else(|| kind.to_owned(), |scope| format!("{kind} ({scope})"));
+    Some((kind, if state == SOURCE_STATES[0] { what.to_owned() } else { format!("{what} ({state})") }))
+}
+
+/// The sources of a turn by kind (chat-mejoras S8), from the rows of their list: a row a kind, with how many of it were
+/// read and what each was, in the order each kind was first read; «disponible» is said of none, since it is the usual
+/// state, and any other state stays beside what it is of. What is not a source (a limit the engine notes) keeps a row
+/// of its own after them. `None` when the rows are not that list: they are drawn as they came. `room`: the cells of a
+/// row after the margin.
+pub(super) fn by_kind(rows: &[Line<'static>], room: usize) -> Option<Vec<Line<'static>>> {
+    let mut items: Vec<String> = Vec::new();
+    for row in rows {
+        let text: String = row.spans.iter().map(|span| span.content.as_ref()).collect();
+        let text = text.trim();
+        if let Some(item) = text.strip_prefix("• ") {
+            items.push(item.to_owned());
+            continue;
+        }
+        if text.is_empty() { continue; }
+        // A row a source wrapped to; a row before the first of them makes this something else than their list.
+        let item = items.last_mut()?;
+        item.push(' ');
+        item.push_str(text);
+    }
+    let mut kinds: Vec<(String, Vec<String>)> = Vec::new();
+    let mut other = Vec::new();
+    for item in &items {
+        match source(item) {
+            Some((kind, what)) => match kinds.iter_mut().find(|(known, _)| *known == kind) {
+                Some((_, whats)) => whats.push(what),
+                None => kinds.push((kind, vec![what])),
+            },
+            None => other.push(item.as_str()),
+        }
+    }
+    if kinds.is_empty() { return None; }
+    let indent = super::INDENT;
+    let lead = || vec![super::margin(), Span::styled(" ".repeat(indent), base())];
+    let quiet = base().fg(super::theme::MUTED);
+    let names = kinds.iter().map(|(kind, _)| super::cells(kind)).max().unwrap_or(0) + 2;
+    // The kind, how many (two cells) and three blanks before what was read; narrower than that, what was read goes under.
+    let column = names + 2 + 3;
+    let beside = room.saturating_sub(indent) >= column + 16;
+    let mut out = Vec::new();
+    for (kind, whats) in &kinds {
+        let mut head = lead();
+        let count = whats.len().to_string();
+        // In a column each where there is room for what was read beside them; else the kind, cut to its row, and its count.
+        let (name, count) = if beside { (format!("{kind}{}", " ".repeat(names - super::cells(kind))), format!("{count:>2}")) }
+            else { (super::tool_cell_clip(kind, room.saturating_sub(indent + 2 + count.len()).max(1)), format!("  {count}")) };
+        head.extend([Span::styled(name, base().fg(super::theme::NEUTRAL)), Span::styled(count, quiet)]);
+        let text_room = room.saturating_sub(indent + if beside { column } else { 2 }).max(1);
+        let mut wrapped = super::last::wrap(&whats.join(" · "), text_room).into_iter();
+        if beside {
+            head.extend([Span::styled("   ", base()), Span::styled(wrapped.next().unwrap_or_default(), quiet)]);
+        }
+        out.push(Line::from(head));
+        for part in wrapped {
+            let mut row = lead();
+            row.extend([Span::styled(" ".repeat(if beside { column } else { 2 }), base()), Span::styled(part, quiet)]);
+            out.push(Line::from(row));
+        }
+    }
+    for item in other {
+        for (n, part) in super::last::wrap(item, room.saturating_sub(indent + 2).max(1)).into_iter().enumerate() {
+            let mut row = lead();
+            row.extend([Span::styled(if n == 0 { "• " } else { "  " }, quiet), Span::styled(part, quiet)]);
+            out.push(Line::from(row));
+        }
+    }
+    Some(out)
 }
 
 /// Drops the blank rows `rows` ends with.
