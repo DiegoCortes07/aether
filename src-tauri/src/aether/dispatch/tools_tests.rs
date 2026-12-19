@@ -4995,3 +4995,54 @@ fn follow_up_turn_forwards_previous_chat_image_from_history_only_when_referenced
     let _ = std::fs::remove_dir_all(std::path::Path::new(&mission_copy).parent().unwrap());
     let _ = std::fs::remove_dir_all(&source);
 }
+
+#[test]
+fn failed_mission_launch_and_undo_clean_up_shared_images() {
+    let _shared_lock = SHARED_IMAGES_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let r = rig();
+    let source = std::env::temp_dir().join(format!("aether-fail-img-src-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&source).unwrap();
+    let png = source.join("bug.png");
+    std::fs::write(&png, b"\x89PNG\r\n\x1a\nfail-launch-img").unwrap();
+
+    // 1. Approved dispatch_mission whose spawn fails must clean up its `m-<id>` temp folder.
+    r.host.fail_spawn.store(true, Ordering::SeqCst);
+    r.model(&[call("dispatch_mission", serde_json::json!({
+        "repo": r.repo(),
+        "program": "claude",
+        "task": "Arreglar el fallo",
+        "handoff": {"objective": "Corregir el fallo de la captura"}
+    })), DONE.into()]);
+    let q = r.aether.say_with_images("arregla esto [Imagen #1]", &[png.to_string_lossy().into_owned()], false, None, None).unwrap().reply;
+    assert!(q.contains("¿Lo hago?"), "{q}");
+    let copy = {
+        let events = r.events.lock().unwrap();
+        let parts = events.iter().rev().find_map(|e| match e { AetherEvent::Confirm { parts, .. } => Some(parts.clone()), _ => None }).expect("confirm card");
+        let shared = parts.iter().find(|p| p.label == "Imágenes compartidas").expect("shared images part");
+        shared.text.strip_prefix("[Imagen #1] ").expect(&shared.text).to_owned()
+    };
+    let copy_path = std::path::PathBuf::from(&copy);
+    assert!(copy_path.is_file(), "copy exists before execution");
+    let failed = r.aether.say("sí").unwrap().reply;
+    assert!(failed.starts_with("No pude hacerlo:"), "{failed}");
+    assert!(!copy_path.exists(), "failed approved launch must release its m-<id> image folder");
+
+    // 2. `/undo` in a named conversation clears `chat_images` so an undone image is never forwarded afterward.
+    let r2 = rig();
+    r2.aether.bind_last_conversation("tui");
+    let mut session = gentle_shell(&r2, 5000);
+    session.program = "claude".into();
+    session.id = format!("undo-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+    let id = session.id.clone();
+    *r2.host.sessions.lock().unwrap() = Some(vec![session]);
+    r2.model(&[DONE.into()]);
+    let _ = r2.aether.say_with_images("mira esta captura [Imagen #1]", &[png.to_string_lossy().into_owned()], false, None, None).unwrap();
+    r2.aether.undo_exchange_with_files().unwrap();
+    r2.model(&[call("message_agent", serde_json::json!({"target": format!("t-{id}"), "instruction": {"objective": "Revisa la captura"}})), DONE.into()]);
+    let _ = r2.aether.say("pásale esa captura al agente").unwrap();
+    assert!(r2.aether.say("sí").unwrap().reply.starts_with("Hecho."));
+    let sent = r2.host.log.lock().unwrap().clone();
+    assert!(!sent[0].contains("[Imagen #1]"), "undone image must never be forwarded after /undo: {sent:?}");
+
+    let _ = std::fs::remove_dir_all(&source);
+}

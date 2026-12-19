@@ -416,4 +416,24 @@ fn genuine_chained_requests_with_colons_or_newlines_continue_splitting() {
         decompose_request("crea un agente para el bug\ny aparte qué opinas de usar SQLite?").len(),
         2
     );
+    let numbered_after_colon = concat!(
+        "haz lo siguiente:\n",
+        "1. elimina el worktree viejo de auth\n",
+        "2. actualiza la rama main desde origin\n",
+        "3. mergea la rama feature/login\n",
+        "4. crea un agente para correr los tests"
+    );
+    assert_eq!(
+        split_chained_request(numbered_after_colon),
+        [
+            "elimina el worktree viejo de auth",
+            "actualiza la rama main desde origin",
+            "mergea la rama feature/login",
+            "crea un agente para correr los tests",
+        ]
+    );
+    assert_eq!(
+        split_chained_request("lee esto:\nluego actualiza la doc\nluego corre los tests"),
+        ["lee esto", "actualiza la doc", "corre los tests"]
+    );
 }

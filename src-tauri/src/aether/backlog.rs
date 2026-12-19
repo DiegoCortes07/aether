@@ -51,7 +51,6 @@ fn scan_quotes(text: &str, mut visit: impl FnMut(usize, char, bool)) {
     while let Some((idx, c)) = iter.next() {
         let rest = &text[idx + c.len_utf8()..];
         if c == '`' && rest.starts_with("``") {
-            let outside_before = state.is_none();
             visit(idx, c, false);
             if let Some((i2, c2)) = iter.next() { visit(i2, c2, false); }
             if let Some((i3, c3)) = iter.next() { visit(i3, c3, false); }
@@ -63,7 +62,6 @@ fn scan_quotes(text: &str, mut visit: impl FnMut(usize, char, bool)) {
                 None => Some(QuoteDelimiter::Fence),
                 other => other,
             };
-            let _ = outside_before;
             prev = Some('`');
             continue;
         }
@@ -243,8 +241,8 @@ fn looks_like_pasted_material(text: &str) -> bool {
     let trimmed = text.trim();
     if trimmed.is_empty() { return false; }
     let lines: Vec<&str> = trimmed.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-    if lines.len() >= 2 && lines.iter().skip(1).any(|l| starts_with_sequence_marker(l)) {
-        return false;
+    if lines.len() >= 2 && lines.iter().skip(1).any(|l| starts_with_sequence_marker(l) || starts_with_numbered_item(l)) {
+        if !has_strong_document_structure(trimmed) { return false; }
     }
     if has_strong_document_structure(trimmed) { return true; }
     let chars = trimmed.chars().count();
@@ -279,10 +277,11 @@ fn classify_request_shape(request: &str) -> RequestShape<'_> {
         let head = trimmed[..colon].trim();
         let tail = trimmed[colon + 1..].trim();
         if !head.is_empty() && !tail.is_empty() {
+            let sequenced_tail = !has_strong_document_structure(tail) && starts_with_sequence_or_list_marker(tail);
             let short_inline_launch = !tail.contains('\n')
                 && tail.chars().count() < 120
                 && explicit_chain_launches_raw(tail) > 0;
-            if !short_inline_launch && (has_material_cue(head) || looks_like_pasted_material(tail)) {
+            if !sequenced_tail && !short_inline_launch && (has_material_cue(head) || looks_like_pasted_material(tail)) {
                 return RequestShape::WithMaterial { instruction: head };
             }
         }
@@ -360,7 +359,9 @@ fn split_chained_request_raw(request: &str) -> Vec<String> {
     for &(start, word, outside) in &words {
         if !outside { continue; }
         let marker = word.strip_suffix(')').or_else(|| word.strip_suffix('.'));
-        if marker.and_then(|n| n.parse::<usize>().ok()) == Some(expected) && (expected != 1 || start == 0 || request[..start].trim().is_empty()) {
+        if marker.and_then(|n| n.parse::<usize>().ok()) == Some(expected)
+            && (expected != 1 || start == 0 || request[..start].trim().is_empty() || request[..start].trim_end().ends_with(':'))
+        {
             numbered.push((start, start + word.len()));
             expected += 1;
         }

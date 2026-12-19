@@ -2703,14 +2703,6 @@ impl Aether {
         let _images = TurnImages(&self.turn_images);
         // Pin the conversation key and its temporary model for the complete turn.
         let key = self.conversation_key();
-        if !turn_attached.is_empty() {
-            *self.chat_images.lock().unwrap() = Some((key.clone(), turn_attached));
-        } else {
-            let mut slot = self.chat_images.lock().unwrap();
-            if slot.as_ref().is_some_and(|(saved_key, _)| *saved_key != key) {
-                *slot = None;
-            }
-        }
         // A question reviewing a file thinks one effort level deeper (S7, L36): the quick level missed defects there.
         let overrides = self.thread.chat_models(key.as_ref());
         let mut engine = self.assistant.chat_snapshot(prefetch::reviews_a_file(user), overrides.clone());
@@ -2723,6 +2715,14 @@ impl Aether {
             if engine.provider_for(id).is_none_or(|p| p.model() != *model) {
                 return Err(AssistantError::new("unknown_model",
                     "El modelo elegido para este chat no está disponible. Elige otro o usa /model --chat default."));
+            }
+        }
+        if !turn_attached.is_empty() {
+            *self.chat_images.lock().unwrap() = Some((key.clone(), turn_attached));
+        } else {
+            let mut slot = self.chat_images.lock().unwrap();
+            if slot.as_ref().is_some_and(|(saved_key, _)| *saved_key != key) {
+                *slot = None;
             }
         }
         let current_images = attached.images.len();
@@ -2772,7 +2772,7 @@ impl Aether {
                 let used = replay.iter().map(|image| image.bytes.len() as u64).sum::<u64>();
                 let rows = db.chat_media_between(chat, first.id, last.id, images::MAX_IMAGES.saturating_sub(current_images),
                     images::MAX_TOTAL_BYTES.saturating_sub(used)).unwrap_or_default();
-                if current_images == 0 && !rows.is_empty() {
+                if current_images == 0 {
                     if let Some(latest_turn) = rows.iter().map(|r| r.user_turn).max() {
                         let mut latest: Vec<(usize, images::ImageInput)> = rows.iter()
                             .filter(|r| r.user_turn == latest_turn)
@@ -2780,6 +2780,8 @@ impl Aether {
                             .collect();
                         latest.sort_by_key(|(ordinal, _)| *ordinal);
                         *self.chat_images.lock().unwrap() = Some((key.clone(), latest));
+                    } else {
+                        *self.chat_images.lock().unwrap() = None;
                     }
                 }
                 for row in rows {
@@ -3223,6 +3225,11 @@ impl Aether {
                     }
                 }
                 Err(why) => {
+                    match &op {
+                        Op::Dispatch(m) if !m.shared_images.is_empty() => shared_images::release(&shared_images::base(), &shared_images::mission_key(&m.id)),
+                        Op::Delegate(m) if !m.mission.shared_images.is_empty() => shared_images::release(&shared_images::base(), &shared_images::mission_key(&m.mission.id)),
+                        _ => {}
+                    }
                     if matches!(op, Op::Run(_)) {
                         why
                     } else {
@@ -5092,7 +5099,12 @@ impl Aether {
     }
 
     pub(in crate::aether) fn pending_mission_image_keys(&self) -> Vec<String> {
-        self.pending.lock().unwrap().as_ref().and_then(Pending::shared_mission_key).into_iter().collect()
+        let now = crate::collector::now_ms();
+        self.pending.lock().unwrap().as_ref()
+            .filter(|p| p.expires_at() >= now)
+            .and_then(Pending::shared_mission_key)
+            .into_iter()
+            .collect()
     }
 
     fn deliver_followup(&self, hosted: String, then: Followup, automatic_override: Option<bool>) -> Result<(), String> {
@@ -5132,7 +5144,9 @@ impl Aether {
         if let Some(task_text) = &task {
             if !images.is_empty() {
                 let prepared = edit::handoff::with_task_done_instruction(task_text.clone());
-                let path_budget = shared_images::base().to_string_lossy().chars().count() + 64;
+                // Worst-case per-image expansion: `<base>/<key>/aether-image-<N>-<8hex>.<ext>` + `[Imagen #N] ; `
+                // where `key` is at most `t-` + 64 chars (66) and filename+prefix+separators <= 50 chars.
+                let path_budget = shared_images::base().to_string_lossy().chars().count() + 116;
                 let estimated = prepared.chars().count() + 140 + images.len() * path_budget;
                 if estimated > crate::assistant::actions::MAX_PAYLOAD_CHARS {
                     return self.refuse("start_agent", &format!("la tarea con las rutas de las imágenes supera {} caracteres; acórtala", crate::assistant::actions::MAX_PAYLOAD_CHARS));
