@@ -5,8 +5,15 @@ use crate::persistence::autonomy_tools::{ToolMetadata, metadata_path};
 /// The details visible in /tools also enter later prompts. Never persist a
 /// refusal verbatim: it can quote a task, provider diagnostic or local path.
 pub(super) fn catalog_metadata(tool: &'static str, refusal: Option<&str>) -> ToolMetadata<'static> {
-    let ("dispatch_mission", Some(why)) = (tool, refusal) else { return ToolMetadata::Other(tool); };
-    ToolMetadata::MissionRefusal(match why {
+    match (tool, refusal) {
+        ("dispatch_mission", Some(why)) => ToolMetadata::MissionRefusal(mission_refusal(why)),
+        ("start_agent", Some(why)) => ToolMetadata::StartRefusal(start_refusal(why)),
+        _ => ToolMetadata::Other(tool),
+    }
+}
+
+fn mission_refusal(why: &str) -> &'static str {
+    match why {
         super::PLAN_REFUSAL => "Modo plan activo",
         s if s.starts_with("Bloqueado por seguridad") => "Bloqueado por seguridad",
         s if s.starts_with("al handoff le falta objective:") => "Falta el objetivo del handoff",
@@ -17,7 +24,27 @@ pub(super) fn catalog_metadata(tool: &'static str, refusal: Option<&str>) -> Too
         s if s.starts_with("no se pudo consultar los programas") => "No se pudieron consultar los programas",
         s if s.starts_with("la tarea inicial es demasiado larga") => "Tarea inicial demasiado larga",
         _ => "Lanzamiento rechazado",
-    })
+    }
+}
+
+/// Why a `start_agent` was refused, as one of a few fixed words. A row that only said «falló» could not be told from
+/// an error (2026-12-19: several at the very start of a turn, with nothing to say what refused them). A refusal whose
+/// wording is not listed keeps the general category: its text may quote a folder, a model or a provider's answer.
+fn start_refusal(why: &str) -> &'static str {
+    match why {
+        super::PLAN_REFUSAL => "Modo plan activo",
+        super::launch_selection::STALE => "La solicitud de inicio ya no estaba pendiente",
+        s if s.starts_with("Bloqueado por seguridad") => "Bloqueado por seguridad",
+        s if s.starts_with("la tarea inicial es demasiado larga") => "Tarea inicial demasiado larga",
+        s if s.starts_with("una tarea que empieza con !") => "La tarea empezaba con un comando de shell",
+        s if s.starts_with("no_task y task son excluyentes") => "Se pidió a la vez una tarea y ninguna",
+        s if s.starts_with("el perfil «") => "Perfil de Gentle Shell no guardado",
+        s if s.starts_with("este intervalo requiere una misión aislada") => "Requiere una misión aislada",
+        s if s.starts_with("No hay conexión con las terminales") => "Host de terminales no disponible",
+        s if s.starts_with("No se pudo consultar los programas") => "No se pudieron consultar los programas",
+        s if s.starts_with("No se pudo consultar las terminales") => "No se pudieron consultar las terminales",
+        _ => "Inicio rechazado",
+    }
 }
 
 #[derive(Clone)]
@@ -266,5 +293,57 @@ impl Aether {
         }
         lines.reverse();
         format!("{START}{}{END}", lines.concat())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn start(why: &str) -> &'static str {
+        match catalog_metadata("start_agent", Some(why)) {
+            ToolMetadata::StartRefusal(category) => category,
+            _ => panic!("a refused start_agent keeps a category: {why}"),
+        }
+    }
+
+    #[test]
+    fn a_refused_start_agent_says_which_kind_of_refusal_it_was() {
+        assert_eq!(start(crate::aether::PLAN_REFUSAL), "Modo plan activo");
+        assert_eq!(start(crate::aether::launch_selection::STALE), "La solicitud de inicio ya no estaba pendiente");
+        assert_eq!(start("Bloqueado por seguridad: borra el disco"), "Bloqueado por seguridad");
+        assert_eq!(start("la tarea inicial es demasiado larga (9000 caracteres, máximo 4000): vuelve a llamar"), "Tarea inicial demasiado larga");
+        assert_eq!(start("una tarea que empieza con ! ejecutaría un comando de shell; no se permite"), "La tarea empezaba con un comando de shell");
+        assert_eq!(start("no_task y task son excluyentes: sin tarea no se manda ninguna, y con tarea no se usa no_task"), "Se pidió a la vez una tarea y ninguna");
+        assert_eq!(start("el perfil «rapido» no existe en Gentle Shell; guardados: a, b"), "Perfil de Gentle Shell no guardado");
+        assert_eq!(start("este intervalo requiere una misión aislada con los originales del turno y confirmación"), "Requiere una misión aislada");
+        assert_eq!(start("No hay conexión con las terminales de Radar"), "Host de terminales no disponible");
+        assert_eq!(start("No se pudo consultar los programas disponibles"), "No se pudieron consultar los programas");
+        assert_eq!(start("No se pudo consultar las terminales de Radar"), "No se pudieron consultar las terminales");
+    }
+
+    /// The row is read later by the user and by the model: a refusal's own words may quote a task, a folder or a
+    /// provider's answer, so anything not listed keeps only the general category.
+    #[test]
+    fn an_unlisted_start_refusal_never_keeps_its_own_words() {
+        for why in ["la carpeta C:\\Users\\dev\\secreto no existe", "el modelo «gpt-x» no está en el catálogo de codex", ""] {
+            assert_eq!(start(why), "Inicio rechazado", "{why}");
+        }
+    }
+
+    #[test]
+    fn a_mission_refusal_and_every_other_tool_are_recorded_as_before() {
+        let mission = |why: &str| match catalog_metadata("dispatch_mission", Some(why)) {
+            ToolMetadata::MissionRefusal(category) => category,
+            _ => panic!("a refused dispatch_mission keeps a category: {why}"),
+        };
+        assert_eq!(mission(crate::aether::PLAN_REFUSAL), "Modo plan activo");
+        assert_eq!(mission("la tarea inicial es demasiado larga (9000 caracteres"), "Tarea inicial demasiado larga");
+        assert_eq!(mission("una tarea que empieza con ! ejecutaría un comando de shell; no se permite"), "Lanzamiento rechazado");
+        assert_eq!(mission(crate::aether::launch_selection::STALE), "Lanzamiento rechazado");
+        // A call that was not refused, and a refusal of any other tool, keep the bare tool name.
+        assert!(matches!(catalog_metadata("start_agent", None), ToolMetadata::Other("start_agent")));
+        assert!(matches!(catalog_metadata("dispatch_mission", None), ToolMetadata::Other("dispatch_mission")));
+        assert!(matches!(catalog_metadata("message_agent", Some(crate::aether::PLAN_REFUSAL)), ToolMetadata::Other("message_agent")));
     }
 }

@@ -348,6 +348,19 @@ fn s4_tools_records_predispatch_refusals_without_calling_the_host_action() {
     }
 }
 
+/// 2026-12-19: refused `start_agent` rows only said «falló», so a refusal could not be told from an error.
+#[test]
+fn a_refused_start_agent_is_recorded_with_the_kind_of_refusal() {
+    let rig = setup_rig(&[r#"{"calls":[{"tool":"start_agent","args":{"program":"claude","folder":"demo","task":"revisa el README"}}]}"#, r#"{"say":"listo"}"#], true);
+    rig.aether.set_plan_mode(true);
+    rig.aether.say("inicia un agente de Claude en demo para revisar el README").unwrap();
+    assert!(rig.events.lock().unwrap().iter().any(|event| matches!(event, AetherEvent::Tool {tool, ok: false, summary} if tool == "start_agent" && summary == crate::aether::PLAN_REFUSAL)));
+    assert!(rig.host.task_log.lock().unwrap().is_empty(), "nothing was started");
+    let rows = rig.aether.current_turn_tools().unwrap();
+    assert_eq!(rows.iter().map(|row| (row.tool.as_str(), row.ok, row.summary.as_str(), row.detail.as_str())).collect::<Vec<_>>(),
+        [("start_agent", false, "falló", "Modo plan activo")]);
+}
+
 #[test]
 fn s4_tools_records_ordinary_calls_once_and_only_for_the_current_turn() {
     for edits in [true, false] {
