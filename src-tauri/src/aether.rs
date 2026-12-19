@@ -38,6 +38,7 @@ mod live_test_handoff;
 mod deferred_integrate;
 pub mod protocol;
 pub(crate) mod pipeline;
+pub(crate) mod workbench;
 mod first_task;
 mod mediation;
 mod profile_intent;
