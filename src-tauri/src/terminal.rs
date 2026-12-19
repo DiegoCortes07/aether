@@ -13,6 +13,7 @@ pub mod gentle_profiles;
 pub mod host;
 pub mod mirror;
 pub mod protocol;
+pub mod trust;
 pub(crate) mod sys;
 pub(crate) mod worktree_target;
 pub(crate) mod launch_models;

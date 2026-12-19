@@ -184,6 +184,7 @@ fn serve(base: &Path, idle: Duration, shim_path: Option<PathBuf>) -> std::io::Re
         token,
         info_path,
         shim_path,
+        trust_writes: true,
         sessions: Mutex::new(Vec::new()),
         clients: Mutex::new(HashMap::new()),
         next_client: AtomicU64::new(1),
@@ -242,6 +243,10 @@ struct SessionState {
     startup_done: bool,
     startup_seen: usize,
     profile_confirmed: bool,
+    /// A trust dialog was seen and the host is answering it (only once per launch).
+    trust_answer_in_flight: bool,
+    trust_answered: bool,
+    trust_checked_ms: u64,
 }
 
 struct Session {
@@ -330,6 +335,8 @@ struct Host {
     token: String,
     info_path: PathBuf,
     shim_path: Option<PathBuf>,
+    /// Whether a launch may write a CLI's own trust state before starting it (`false` in unit fixtures).
+    trust_writes: bool,
     sessions: Mutex<Vec<Arc<Session>>>,
     clients: Mutex<HashMap<u64, Client>>,
     next_client: AtomicU64,
@@ -645,6 +652,11 @@ impl Host {
         #[cfg(unix)]
         let is_remote_drive: &dyn Fn(&Path) -> bool = &sys::is_remote_path;
         let cwd = protocol::validate_cwd(cwd_text, is_remote_drive)?;
+        // Record the launch folder as trusted in the CLI's own state before starting it, so its first-run folder-trust
+        // question is never shown. Best effort: an unreadable or changed user file is left untouched.
+        if self.trust_writes && env_lookup(super::trust::ENV_DISABLE_WRITES).as_deref() != Some("1") {
+            let _ = super::trust::ensure_trusted(program_id, &cwd, &env_lookup);
+        }
         // A launch with a profile or a model needs its extension and one-shot handoff on disk before Gentle Shell starts; a
         // failure refuses the launch instead of starting a session that would ignore the profile or run on another model.
         let launch_id = uuid::Uuid::new_v4().to_string();
@@ -737,6 +749,9 @@ impl Host {
                 startup_done: false,
                 startup_seen: 0,
                 profile_confirmed: false,
+                trust_answer_in_flight: false,
+                trust_answered: false,
+                trust_checked_ms: 0,
             }),
             writer: Mutex::new(Some(writer)),
             master: Mutex::new(Some(pair.master)),
@@ -797,6 +812,7 @@ impl Host {
             let mut chunk = buf[..n].to_vec();
             let mut answer_dsr = false;
             let mut list_changed = false;
+            let mut trust_reply = None;
             {
                 let mut st = session.state.lock().unwrap();
                 if !st.startup_done {
@@ -821,15 +837,26 @@ impl Host {
                 } else {
                     st.dsr_carry.clear();
                 }
-                st.last_output_ms = now_ms();
+                let now = now_ms();
+                st.last_output_ms = now;
                 if session.program == console::PROGRAM_SHELL {
                     for marker in console::scan_markers(&mut st.title_carry, &chunk) {
-                        console::apply_marker(&mut st.runs, marker, now_ms());
+                        console::apply_marker(&mut st.runs, marker, now);
                         list_changed = true;
                     }
                 }
                 st.ring.push(&chunk);
                 st.mirror.feed(&chunk);
+                if !st.trust_answer_in_flight && !st.trust_answered
+                    && now.saturating_sub(session.started_ms) <= super::trust::STARTUP_WINDOW_MS
+                    && now.saturating_sub(st.trust_checked_ms) >= 250
+                {
+                    st.trust_checked_ms = now;
+                    if let Some(reply) = super::trust::prompt_reply(&session.program, &st.mirror.rows()) {
+                        st.trust_answer_in_flight = true;
+                        trust_reply = Some(reply);
+                    }
+                }
                 st.pending.extend_from_slice(&chunk);
                 if send_now(st.pending.len(), st.sent.elapsed()) {
                     self.flush_locked(&session.id, &mut st);
@@ -837,6 +864,10 @@ impl Host {
             }
             if list_changed {
                 self.broadcast_sessions();
+            }
+            if let Some(reply) = trust_reply {
+                let session = session.clone();
+                std::thread::spawn(move || answer_trust(&session, reply));
             }
             if answer_dsr {
                 // Nobody else will answer: the start-up query, or no client is attached.
@@ -928,6 +959,36 @@ impl Host {
     }
 }
 
+/// Answers a folder-trust dialog the host saw on the launch screen. The trusting option is chosen from the screen
+/// (Claude often has "No, exit" selected, so Down goes first) and Enter is sent only while the dialog is still there
+/// and its trusting option is selected: an arrow that did not register never turns Enter into "No, exit".
+fn answer_trust(session: &Arc<Session>, reply: super::trust::Reply) {
+    if !reply.plain_enter() {
+        let mut keys = Vec::new();
+        for _ in 0..reply.up { keys.extend_from_slice(b"\x1b[A"); }
+        for _ in 0..reply.down { keys.extend_from_slice(b"\x1b[B"); }
+        if session.write_input(&keys, None).is_ok() {
+            let ready = |wait: Duration| {
+                std::thread::sleep(wait);
+                let st = session.state.lock().unwrap();
+                st.alive.then(|| super::trust::prompt_reply(&session.program, &st.mirror.rows())).flatten()
+            };
+            let after = match ready(Duration::from_millis(450)) {
+                Some(plain) if !plain.plain_enter() => ready(Duration::from_millis(450)),
+                other => other,
+            };
+            if after.is_some_and(|plain| plain.plain_enter()) {
+                let _ = session.write_input(b"\r", None);
+            }
+        }
+    } else {
+        let _ = session.write_input(b"\r", None);
+    }
+    let mut st = session.state.lock().unwrap();
+    st.trust_answer_in_flight = false;
+    st.trust_answered = true;
+}
+
 fn observe_opencode_start(child: &mut dyn portable_pty::Child) -> std::io::Result<Option<i64>> {
     // The Windows npm shim can take over half a second just to report a rejected flag.
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -1017,7 +1078,7 @@ mod tests {
 
     fn launch_fixture(program: &str, unix: &str, windows: &str) -> (Arc<Host>, Result<Value, TermError>) {
         let host = Arc::new(Host {
-            token: String::new(), info_path: PathBuf::new(), shim_path: None,
+            token: String::new(), info_path: PathBuf::new(), shim_path: None, trust_writes: false,
             sessions: Mutex::new(Vec::new()), clients: Mutex::new(HashMap::new()),
             next_client: AtomicU64::new(1), lifecycle: Mutex::new(Lifecycle { idle_since: None, exiting: false }),
         });
