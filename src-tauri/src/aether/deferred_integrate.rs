@@ -1020,6 +1020,7 @@ impl Aether {
     pub(in crate::aether) fn scheduled_tick(&self) {
         // C4: the pipelines advance on the same settle signal, before the early return for «nothing deferred».
         self.pipeline_tick();
+        self.workbench_tick();
         let _guard = self.scheduled.tick_lock.lock().unwrap();
         let waiting = self.scheduled.waiting();
         if waiting.is_empty() {

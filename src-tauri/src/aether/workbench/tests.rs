@@ -9,7 +9,7 @@ fn the_defaults_are_a_bounded_encargo_and_say_how_to_change_them() {
     let l = Limits::default();
     assert_eq!((l.yolo, l.max_iterations, l.quota_ceiling, l.quota_spend, l.max_hours), (false, Some(5), Some(80), None, None));
     assert!(l.areas.is_empty());
-    assert_eq!(describe(&l), "hasta 5 iteraciones de agentes · todas las áreas · no pasar del 80 % de uso en ninguna suscripción · sin tope de horas");
+    assert_eq!(describe(&l), "hasta 5 iteraciones de agentes · todas las áreas · no pasar del 80 % de uso en las suscripciones que puedo leer (por defecto) · sin tope de horas");
     assert!(HOW_TO_CHOOSE.contains("«modo YOLO»") && HOW_TO_CHOOSE.contains("«no gastes el 20% de las cuotas»"));
 }
 
@@ -112,7 +112,7 @@ fn the_gate_applies_the_quota_ceiling_and_spend_and_never_launches_blind() {
     let ceiling = parse("sin pasarte del 70% de uso");
     assert_eq!(check_launch(&ceiling, &check(0, None, Some("claude"), Some(69.0), Some(0.0))), Ok(()));
     assert_eq!(check_launch(&ceiling, &check(0, None, Some("claude"), Some(70.0), Some(0.0))),
-        Err(Refusal::Blocked("claude va en 70 % de uso y el tope que elegiste es 70 %".into())));
+        Err(Refusal::Blocked("claude va en 70 % de uso y el tope de uso es 70 %".into())));
     let spend = Limits { quota_ceiling: None, ..parse("no gastes el 20% de las cuotas") };
     assert_eq!(check_launch(&spend, &check(0, None, Some("codex"), Some(59.0), Some(40.0))), Ok(()));
     assert_eq!(check_launch(&spend, &check(0, None, Some("codex"), Some(60.0), Some(40.0))),
@@ -126,6 +126,25 @@ fn the_gate_applies_the_quota_ceiling_and_spend_and_never_launches_blind() {
     // No quota cap: an agent without quota readings passes.
     let free = parse("sin tope de cuota");
     assert_eq!(check_launch(&free, &check(0, None, None, None, None)), Ok(()));
+}
+
+#[test]
+fn the_default_ceiling_applies_to_known_readings_and_only_a_cap_the_user_wrote_refuses_blind() {
+    let default = Limits::default();
+    assert!(!default.quota_chosen);
+    // No reading, or an agent without quota (OpenCode): the default never stops the encargo.
+    assert_eq!(check_launch(&default, &check(0, None, Some("agy"), None, None)), Ok(()));
+    assert_eq!(check_launch(&default, &check(0, None, None, None, None)), Ok(()));
+    // A known reading over the default ceiling still stops that subscription.
+    assert!(matches!(check_launch(&default, &check(0, None, Some("claude"), Some(85.0), Some(0.0))), Err(Refusal::Blocked(_))));
+    // What the user wrote is strict; removing the cap clears it.
+    assert!(parse("sin pasarte del 70% de uso").quota_chosen);
+    assert!(parse("no gastes el 20% de las cuotas").quota_chosen);
+    assert!(!parse("10 iteraciones").quota_chosen);
+    assert!(!parse_limits("sin tope de cuota", &parse("no gastes el 20%")).unwrap().quota_chosen);
+    // An older stored encargo (no field) reads as not chosen.
+    let old: Limits = serde_json::from_value(serde_json::json!({"yolo": false, "maxIterations": 5, "areas": [], "quotaSpend": null, "quotaCeiling": 80, "maxHours": null})).unwrap();
+    assert_eq!(old, Limits::default());
 }
 
 fn bench() -> Workbench {
@@ -142,7 +161,7 @@ fn the_encargo_runs_one_mission_at_a_time_and_asks_the_model_after_each() {
     assert_eq!((w.status, w.started_ms, w.needs_decision), (Status::Running, Some(5_000), true));
     assert!(w.wants_wake());
     w.launched("m1").unwrap();
-    assert_eq!((w.iterations, w.in_flight.as_deref(), w.wants_wake()), (1, Some("m1"), false));
+    assert_eq!((w.iterations, w.in_flight.as_deref(), w.wants_wake(), w.last_mission.as_deref()), (1, Some("m1"), false, Some("m1")));
     assert_eq!(w.launched("m2").unwrap_err(), "la misión m1 del encargo sigue en curso; espera a que termine");
     assert!(!w.settled("otra"));
     assert!(w.settled("m1"));
@@ -216,4 +235,27 @@ fn the_wake_prompt_and_the_report_carry_the_work_done_and_the_proposals() {
     assert!(report.contains("## Propuestas de mejora\n\n### diseño\n\n- contraste del botón\n\n### seguridad\n\n- validar rutas en src/api.rs"), "{report}");
     assert!(report.contains("## Pruebas\n\n- cargo test pasa"), "{report}");
     assert!(report.contains("1. [+1 h 01 min] resultado · misión m1: commits: perf: cache"), "{report}");
+}
+
+#[test]
+fn the_wake_prompt_asks_for_what_the_kind_of_encargo_needs() {
+    let mut goal = bench();
+    goal.kind = Kind::Goal;
+    goal.approve(1).unwrap();
+    let mut improve = bench();
+    improve.approve(1).unwrap();
+    let (goal, improve) = (wake_prompt(&goal, &[], "ok"), wake_prompt(&improve, &[], "ok"));
+    assert!(goal.contains("Prioriza cumplir el objetivo concreto") && goal.contains("cuando esté cumplido y probado"), "{goal}");
+    assert!(!goal.contains("sigue iterando mientras haya algo"), "{goal}");
+    assert!(improve.contains("sigue iterando mientras haya algo que mejorar, agregar o probar dentro de los límites"), "{improve}");
+    assert!(!improve.contains("Prioriza cumplir el objetivo concreto"), "{improve}");
+    for prompt in [&goal, &improve] { assert!(prompt.contains("no le preguntes nada") && prompt.contains("next.action finish"), "{prompt}"); }
+}
+
+#[test]
+fn a_ceiling_the_user_did_not_write_is_described_as_the_default_for_the_readings_that_exist() {
+    let text = describe(&Limits::default());
+    assert!(text.contains("no pasar del 80 % de uso en las suscripciones que puedo leer (por defecto)"), "{text}");
+    let written = describe(&parse("sin pasarte del 70% de uso"));
+    assert!(written.contains("no pasar del 70 % de uso en ninguna suscripción") && !written.contains("por defecto"), "{written}");
 }

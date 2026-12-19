@@ -13,6 +13,7 @@ mod mcp_tools_tests;
 mod computer_use;
 mod pipeline_tests;
 mod pipeline_tools_tests;
+mod workbench_tests;
 mod project_answers_tests;
 mod direct_investigation;
 mod grounded_followup;

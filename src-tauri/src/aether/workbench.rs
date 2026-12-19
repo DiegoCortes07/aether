@@ -8,8 +8,6 @@
 //!
 //! YOLO lifts the encargo's own limits (iterations, areas, quota, hours). It never lifts the protections that already
 //! hold for every mission: no push or merge without confirmation, only the user's roots, «parar todo» and `/budget`.
-// No production caller until the coordinator (T3) and the tool; the tests exercise every item.
-#![allow(dead_code)]
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
@@ -108,16 +106,20 @@ pub struct Limits {
     /// Percent used of a subscription window that no launch may reach.
     pub quota_ceiling: Option<u8>,
     pub max_hours: Option<u32>,
+    /// The user wrote the quota cap: it never launches blind (an unknown reading is refused). The default ceiling
+    /// applies to the readings AETHER has and lets an agent without readings run.
+    #[serde(default)]
+    pub quota_chosen: bool,
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Limits { yolo: false, max_iterations: Some(DEFAULT_ITERATIONS), areas: BTreeSet::new(), quota_spend: None, quota_ceiling: Some(DEFAULT_QUOTA_CEILING), max_hours: None }
+        Limits { yolo: false, max_iterations: Some(DEFAULT_ITERATIONS), areas: BTreeSet::new(), quota_spend: None, quota_ceiling: Some(DEFAULT_QUOTA_CEILING), max_hours: None, quota_chosen: false }
     }
 }
 
 impl Limits {
-    pub fn yolo() -> Self { Limits { yolo: true, max_iterations: None, areas: BTreeSet::new(), quota_spend: None, quota_ceiling: None, max_hours: None } }
+    pub fn yolo() -> Self { Limits { yolo: true, max_iterations: None, areas: BTreeSet::new(), quota_spend: None, quota_ceiling: None, max_hours: None, quota_chosen: false } }
     pub fn has_quota_cap(&self) -> bool { !self.yolo && (self.quota_spend.is_some() || self.quota_ceiling.is_some()) }
     pub fn allows_area(&self, area: Area) -> bool { self.yolo || self.areas.is_empty() || self.areas.contains(&area) }
 }
@@ -223,6 +225,7 @@ pub fn parse_limits(text: &str, base: &Limits) -> Result<Limits, String> {
     if joined.contains("sin limite de cuota") || joined.contains("sin tope de cuota") {
         out.quota_spend = None;
         out.quota_ceiling = None;
+        out.quota_chosen = false;
         understood = true;
     }
     for clause in folded.split([',', ';', '.', '\n']).flat_map(|c| c.split(" y ")).flat_map(|c| c.split(" and ")) {
@@ -236,6 +239,7 @@ pub fn parse_limits(text: &str, base: &Limits) -> Result<Limits, String> {
         let ceiling = ws.iter().any(|w| starts_any(w, &CEILING_STEMS));
         let spend = ws.iter().any(|w| starts_any(w, &SPEND_STEMS));
         if spend && !ceiling { out.quota_spend = Some(pct as u8); } else { out.quota_ceiling = Some(pct as u8); }
+        out.quota_chosen = true;
         understood = true;
     }
 
@@ -259,7 +263,9 @@ pub fn describe(l: &Limits) -> String {
     };
     let mut quota = Vec::new();
     if let Some(s) = l.quota_spend { quota.push(format!("no gastar más del {s} % de cada suscripción")); }
-    if let Some(c) = l.quota_ceiling { quota.push(format!("no pasar del {c} % de uso en ninguna suscripción")); }
+    if let Some(c) = l.quota_ceiling {
+        quota.push(if l.quota_chosen { format!("no pasar del {c} % de uso en ninguna suscripción") } else { format!("no pasar del {c} % de uso en las suscripciones que puedo leer (por defecto)") });
+    }
     let quota = if quota.is_empty() { "sin tope de cuota".to_owned() } else { quota.join(" y ") };
     let hours = match l.max_hours { Some(h) => format!("durante como mucho {h} h"), None => "sin tope de horas".to_owned() };
     format!("{iterations} · {areas} · {quota} · {hours}")
@@ -313,19 +319,22 @@ pub fn check_launch(l: &Limits, c: &LaunchCheck) -> Result<(), Refusal> {
         _ => {}
     }
     if !l.has_quota_cap() { return Ok(()); }
+    // Only a cap the user wrote refuses what cannot be read; the default one checks what can.
+    let blind = |why: String| if l.quota_chosen { Err(Refusal::Blocked(why)) } else { Ok(()) };
     let Some(provider) = c.provider else {
-        return Err(Refusal::Blocked("ese agente no informa su cuota y elegiste un tope de cuota; usa claude, codex o agy, o el modo YOLO".to_owned()));
+        return blind("ese agente no informa su cuota y elegiste un tope de cuota; usa claude, codex o agy, o el modo YOLO".to_owned());
     };
     let Some(now) = c.used_now else {
-        return Err(Refusal::Blocked(format!("no puedo leer ahora la cuota de {provider} y elegiste un tope; no lanzo a ciegas")));
+        return blind(format!("no puedo leer ahora la cuota de {provider} y elegiste un tope; no lanzo a ciegas"));
     };
     if let Some(ceiling) = l.quota_ceiling {
-        if now >= f64::from(ceiling) { return Err(Refusal::Blocked(format!("{provider} va en {now:.0} % de uso y el tope que elegiste es {ceiling} %"))); }
+        if now >= f64::from(ceiling) { return Err(Refusal::Blocked(format!("{provider} va en {now:.0} % de uso y el tope de uso es {ceiling} %"))); }
     }
     if let Some(spend) = l.quota_spend {
-        let Some(start) = c.used_at_start else { return Err(Refusal::Blocked(format!("no tengo el uso inicial de {provider}; no lanzo a ciegas"))) };
+        let Some(start) = c.used_at_start else { return blind(format!("no tengo el uso inicial de {provider}; no lanzo a ciegas")) };
         let spent = (now - start).max(0.0);
-        if spent >= f64::from(spend) {
+        // A hair of tolerance: `used_at_start` is derived (`now - spent`) and float subtraction may land just under.
+        if spent >= f64::from(spend) - 1e-6 {
             return Err(Refusal::Blocked(format!("el encargo ya gastó {spent:.0} puntos de la cuota de {provider} y elegiste no gastar más del {spend} %")));
         }
     }
@@ -368,6 +377,15 @@ pub struct Workbench {
     pub plan: Vec<PlanItem>,
     /// Percent used of each subscription when the encargo first saw it (the base of a spend cap).
     pub quota_start: BTreeMap<String, f64>,
+    /// The last percent used seen of each subscription, and what the encargo spent of it so far: a window that reset
+    /// between two readings (use went down) counts what is used since the reset, so the spend never forgets what came before.
+    #[serde(default)]
+    pub quota_last: BTreeMap<String, f64>,
+    #[serde(default)]
+    pub quota_spent: BTreeMap<String, f64>,
+    /// The mission launched last: the next one may start from its branch.
+    #[serde(default)]
+    pub last_mission: Option<String>,
     pub summary: Option<String>,
 }
 
@@ -401,7 +419,7 @@ impl Workbench {
         Ok(Workbench {
             id: id.to_owned(), conversation, repo: repo.trim().to_owned(), base_branch: base_branch.trim().to_owned(), objective, kind, limits,
             status: Status::PendingApproval, pause_reason: None, created_ms: now_ms, started_ms: None, iterations: 0, in_flight: None,
-            needs_decision: false, wakes: 0, plan, quota_start: BTreeMap::new(), summary: None,
+            needs_decision: false, wakes: 0, plan, quota_start: BTreeMap::new(), quota_last: BTreeMap::new(), quota_spent: BTreeMap::new(), last_mission: None, summary: None,
         })
     }
 
@@ -420,10 +438,24 @@ impl Workbench {
         if self.status != Status::Running { return Err(self.not_running()); }
         if let Some(m) = &self.in_flight { return Err(format!("la misión {m} del encargo sigue en curso; espera a que termine")); }
         self.in_flight = Some(mission_id.to_owned());
+        self.last_mission = Some(mission_id.to_owned());
         self.iterations += 1;
         self.needs_decision = false;
         self.wakes = 0;
         Ok(())
+    }
+
+    /// Notes the percent used of a subscription now and returns what the encargo has spent of it in all. A reading below
+    /// the last one means the window reset: what is used since the reset is spent too, so the total never forgets what
+    /// came before. The first reading counts from where the encargo first saw the subscription.
+    pub fn observe_quota(&mut self, provider: &str, used_now: f64) -> f64 {
+        let last = self.quota_last.get(provider).or_else(|| self.quota_start.get(provider)).copied().unwrap_or(used_now);
+        let step = if used_now >= last { used_now - last } else { used_now };
+        let spent = self.quota_spent.entry(provider.to_owned()).or_insert(0.0);
+        *spent += step;
+        let total = *spent;
+        self.quota_last.insert(provider.to_owned(), used_now);
+        total
     }
 
     /// The mission in flight settled: the model must review it and decide. A paused encargo keeps its pause.
@@ -544,11 +576,16 @@ pub fn wake_prompt(w: &Workbench, recent: &[Entry], why: &str) -> String {
         for e in recent { out.push_str(&format!("\n- {}{}: {}", e.kind.as_str(), e.area.map(|a| format!(" ({})", a.label())).unwrap_or_default(), e.text)); }
     }
     out.push_str(
-        "\nEl usuario no está presente: no le preguntes nada. Revisa el trabajo realizado y decide con la herramienta workbench: \
-         registra lo que encontraste (op note con kind revision, prueba o propuesta y su área: propuestas REALES de diseño, rendimiento, seguridad, documentación o features, con dónde y por qué), \
-         marca los pasos del plan que ya están hechos (plan_done), y si se puede mejorar, agregar o probar algo dentro de los límites lanza la siguiente misión (op launch con su área). \
-         Si el encargo está cumplido o no queda nada que valga la pena, termina con op finish y un resumen para el usuario.",
+        "\nEl usuario no está presente: no le preguntes nada. Revisa el trabajo realizado y decide el siguiente paso: \
+         registra lo que encontraste (notes con kind revision, prueba o propuesta y su área: propuestas REALES de diseño, rendimiento, seguridad, documentación o features, con dónde y por qué) \
+         y marca los pasos del plan que ya están hechos (plan_done). ",
     );
+    out.push_str(match w.kind {
+        Kind::Goal => "Prioriza cumplir el objetivo concreto: cuando esté cumplido y probado, termina con next.action finish y un resumen para el usuario; \
+                       lanza otra misión (next.action launch con su área) solo si falta algo para cumplirlo o probarlo, dentro de los límites.",
+        Kind::Improve => "Es una mejora abierta: sigue iterando mientras haya algo que mejorar, agregar o probar dentro de los límites, y lanza la siguiente misión (next.action launch con su área); \
+                           termina con next.action finish y un resumen para el usuario solo cuando ya no quede nada que valga la pena.",
+    });
     out
 }
 
@@ -590,6 +627,11 @@ pub fn render_report(w: &Workbench, entries: &[Entry]) -> String {
     }
     out
 }
+
+mod coordinator;
+mod tools;
+pub(in crate::aether) use coordinator::State;
+pub(in crate::aether) use tools::WorkbenchOp;
 
 #[cfg(test)]
 mod tests;

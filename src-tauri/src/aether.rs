@@ -427,6 +427,8 @@ enum Op {
     LiveTest(Box<crate::live_test::Plan>),
     /// A mission pipeline (C4): start, resume or cancel. Always asked, never routine.
     Pipeline(Box<pipeline::PipelineOp>),
+    /// An autonomous encargo (workbench): start, change its limits or resume. Always asked, never routine.
+    Workbench(Box<workbench::WorkbenchOp>),
     /// One call of a tool of an MCP server (C6): asked, unless the user allowlisted the tool as read-only.
     McpCall(Box<mcp_tools::McpCallOp>),
     ComputerUse(Box<computer::Operation>),
@@ -462,6 +464,7 @@ impl Op {
             Op::Run(_) => "aether_run",
             Op::LiveTest(_) => live_test_tools::AUDIT,
             Op::Pipeline(p) => p.kind(),
+            Op::Workbench(b) => b.kind(),
             Op::McpCall(_) => mcp_tools::AUDIT,
             Op::ComputerUse(_) => "computer_use",
             Op::GlobalAgents(g) => g.kind(),
@@ -493,6 +496,7 @@ impl Op {
             Op::Run(r) => clean(&r.shown(), 200),
             Op::LiveTest(_) => "local live test".into(),
             Op::Pipeline(p) => p.target(),
+            Op::Workbench(b) => b.target(),
             Op::McpCall(c) => c.target(),
             Op::ComputerUse(c) => c.target(),
             Op::GlobalAgents(g) => g.target(),
@@ -690,6 +694,8 @@ pub struct Aether {
     scheduled: deferred_integrate::Schedules,
     /// The pipeline coordinator's lock and its verification seam (C4).
     pipelines: pipeline::State,
+    /// The workbench coordinator's lock, wake threads and report folder (autonomous encargos).
+    workbenches: workbench::State,
     /// Confirmed long operations running on their own thread (chat-libre-segundo-plano S1).
     background: background::Jobs,
     integrators: resolve::Integrators,
@@ -1228,12 +1234,12 @@ Tools:
 
 /// The tools the model may call in plan mode (aether-tui-terminal-manager S14): the ones that only read. Every other
 /// name, a tool added later included, is refused while plan mode is on.
-const READ_ONLY_TOOLS: [&str; 42] = [
+const READ_ONLY_TOOLS: [&str; 44] = [
     "session_list", "session_read", "source_coverage", "list_dir", "read_file", "search", "terminal_tail", "memory", "audit",
     "project_card", "list_projects", "scan_projects", "agent_status", "last_failure", "agent_tree", "verification_status",
     "conversation_recall", chat_history::TOOL, "memory_status", "memory_projects", "memory_search", "memory_context", "memory_observation", "terminal_agents", mission_question::READ,
     "recommend_agent", "mission_status", "mission_handoff", "hidden_agents", "list_workspaces", "git_status", "git",
-    "worktrees_status", "worktrees_integrate_plan", "list_scheduled_integrations", "pipeline_status", live_test_tools::STATUS_TOOL,
+    "worktrees_status", "worktrees_integrate_plan", "list_scheduled_integrations", "pipeline_status", "workbench_status", "workbench_report", live_test_tools::STATUS_TOOL,
     github_ci::PR_TOOL, github_ci::LOG_TOOL, mcp_tools::LIST_TOOL, mcp_tools::DESCRIBE_TOOL, image_reading::TOOL,
 ];
 
@@ -1904,6 +1910,7 @@ fn op_summary(op: &Op) -> String {
         ),
         Op::LiveTest(_) => "iniciar en segundo plano la prueba local del plan que se muestra".into(),
         Op::Pipeline(p) => p.summary(),
+        Op::Workbench(b) => b.summary(),
         Op::McpCall(c) => c.summary(),
         Op::ComputerUse(c) => c.summary(),
         Op::GlobalAgents(g) => g.summary(),
@@ -1931,6 +1938,7 @@ fn op_details(op: &Op) -> String {
         Op::ResolveMission(r) => r.details(),
         Op::LiveTest(plan) => format!(":\n{}", plan.description()),
         Op::Pipeline(p) => p.details(),
+        Op::Workbench(b) => b.details(),
         Op::Run(r) => {
             let project = clean(&r.project.to_string_lossy(), 200);
             match &r.declared {
@@ -2116,9 +2124,11 @@ impl Aether {
         let roots = Arc::new(Mutex::new(None));
         let snapshot = snapshot::Snapshot::new(assistant.clone(), roots.clone());
         let project_state = project_state::ProjectState::new(assistant.clone(), runner.clone());
-        let engine = Arc::new(Self { me: OnceLock::new(), snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, github_ci: github_ci::GithubCi::new(), image_reading: Default::default(), mcp: mcp_tools::State::default(), computer: Default::default(), task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), prefetch: AtomicBool::new(!cfg!(test)), turn_edits: AtomicBool::new(false), user_cut: AtomicUsize::new(0), turn_images: Mutex::new(Vec::new()), code_target: Mutex::new(None), read_cursors: Default::default(), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), comparison_state: Mutex::default(), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), global_ops: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), backlog: Mutex::new(None), live_tasks: Mutex::new(Vec::new()), ledger: open_question::Ledger::default(), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), thread: thread::State::default(), last_options: Mutex::new(HashMap::new()), memory_client: Mutex::new(None), #[cfg(test)] web_search_fake: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), mission_stops: Default::default(), mission_deliveries: Mutex::new(HashMap::new()), scheduled: deferred_integrate::Schedules::default(), pipelines: pipeline::State::default(), background: background::Jobs::default(), integrators: resolve::Integrators::default(), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), launch_ack: Mutex::new(Arc::new(dispatch::effective::system_ack)), call_in_flight: Mutex::new(None), skips: Mutex::new(SkipTally::default()), launch_note: Mutex::new(None), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None), #[cfg(test)] native_runner_for: Mutex::new(None), #[cfg(test)] force_envelope: AtomicBool::new(false) });
+        let engine = Arc::new(Self { me: OnceLock::new(), snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, github_ci: github_ci::GithubCi::new(), image_reading: Default::default(), mcp: mcp_tools::State::default(), computer: Default::default(), task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), prefetch: AtomicBool::new(!cfg!(test)), turn_edits: AtomicBool::new(false), user_cut: AtomicUsize::new(0), turn_images: Mutex::new(Vec::new()), code_target: Mutex::new(None), read_cursors: Default::default(), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), comparison_state: Mutex::default(), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), global_ops: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), backlog: Mutex::new(None), live_tasks: Mutex::new(Vec::new()), ledger: open_question::Ledger::default(), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), thread: thread::State::default(), last_options: Mutex::new(HashMap::new()), memory_client: Mutex::new(None), #[cfg(test)] web_search_fake: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), mission_stops: Default::default(), mission_deliveries: Mutex::new(HashMap::new()), scheduled: deferred_integrate::Schedules::default(), pipelines: pipeline::State::default(), workbenches: workbench::State::default(), background: background::Jobs::default(), integrators: resolve::Integrators::default(), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), launch_ack: Mutex::new(Arc::new(dispatch::effective::system_ack)), call_in_flight: Mutex::new(None), skips: Mutex::new(SkipTally::default()), launch_note: Mutex::new(None), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None), #[cfg(test)] native_runner_for: Mutex::new(None), #[cfg(test)] force_envelope: AtomicBool::new(false) });
         // C4 S8: a pipeline that had a step in flight when the app stopped is paused; nothing is launched by loading it.
         engine.recover_pipelines();
+        // An encargo that had a mission in flight, or was deciding, is paused; nothing is launched by loading it.
+        engine.recover_workbenches();
         engine
     }
 
@@ -2548,10 +2558,13 @@ impl Aether {
         self.computer.revoke();
         // A pipeline tick in progress finishes first, so none launches between the stop and the pause below.
         let pipelines = self.pipelines.hold();
+        let workbenches = self.workbenches.hold();
         self.stop.store(true, Ordering::SeqCst);
         self.epoch.fetch_add(1, Ordering::SeqCst);
         self.mission_epoch.fetch_add(1, Ordering::SeqCst);
         self.pause_pipelines_for_stop();
+        self.pause_workbenches_for_stop();
+        drop(workbenches);
         drop(pipelines);
         self.scheduled.cancel_all("detenido por «parar todo»");
         self.stop_integrators();
@@ -2921,6 +2934,7 @@ impl Aether {
                 let mission_question = matches!(&pending, Pending::Op { op: Op::MissionQuestion(_), .. });
                 let live_test = matches!(&pending, Pending::Op { op: Op::LiveTest(_), .. });
                 let pipeline = matches!(&pending, Pending::Op { op: Op::Pipeline(_), .. });
+                let workbench = matches!(&pending, Pending::Op { op: Op::Workbench(_), .. });
                 let computer = matches!(&pending, Pending::Op { op: Op::ComputerUse(_), .. });
                 let mcp_call = matches!(&pending, Pending::Op { op: Op::McpCall(_), .. });
                 let global_agents = matches!(&pending, Pending::Op { op: Op::GlobalAgents(_), .. });
@@ -2936,6 +2950,8 @@ impl Aether {
                     "Por seguridad, editar archivos o ejecutar comprobaciones solo lo autorizo si lo escribes con el teclado. Por voz solo puedes decir «no».".to_owned()
                 } else if pipeline {
                     "Por seguridad, iniciar, reanudar o cancelar un pipeline solo lo autorizo si lo escribes con el teclado. Por voz solo puedes decir «no».".to_owned()
+                } else if workbench {
+                    "Por seguridad, iniciar, reanudar o cambiar los límites de un encargo solo lo autorizo si lo escribes con el teclado. Por voz solo puedes decir «no».".to_owned()
                 } else if computer {
                     "Window actions require keyboard confirmation. Voice can only decline.".to_owned()
                 } else if mcp_call {
@@ -3473,6 +3489,7 @@ impl Aether {
             let live_test = live_test_tools::prompt_for(user);
             // Only when the user speaks of a chain of missions or one is open: the tools cost no byte of the rules otherwise.
             let pipelines = self.pipeline_prompt(user);
+            let workbench = self.workbench_prompt(user);
             // Same for PRs and CI: the schema of pr_status / ci_failure_log only on a turn that speaks of them.
             let github = github_ci::prompt_for(user);
             // Only when a server is enabled: its name and what it is for, and the three tools.
@@ -3499,7 +3516,7 @@ impl Aether {
             // covered by the call itself (`EngineSnapshot::run_with_images`).
             let seen = if engine.blind(id, &model) { format!("\n{}\n", engine.image_text(id)) } else { String::new() };
             let close = if activity.closing.is_some() { turn_progress::CLOSE } else { "" };
-            let sections = format!("{live_test}{pipelines}{github}{mcp}");
+            let sections = format!("{live_test}{pipelines}{workbench}{github}{mcp}");
             let read_only = !plan.is_empty() || gate.is_read_only_only();
             let mut names = if last { Vec::new() } else { native_tools::names_for(read_only, &sections) };
             if !last && !read_only {
@@ -4622,7 +4639,7 @@ impl Aether {
 
     fn run_tool_with_origin(&self, call: &Call, budget: usize, mut sources: Option<&mut response::Sources>, original: Option<&str>, require_start_confirmation: bool) -> ToolOutcome {
         let selected = self.thread.portable.has_selection();
-        if matches!(call.tool.as_str(), "start_agent" | "dispatch_mission" | "dispatch_pipeline" | "message_agent")
+        if matches!(call.tool.as_str(), "start_agent" | "dispatch_mission" | "dispatch_pipeline" | "workbench_start" | "message_agent")
             && (selected || original.and_then(recall::Range::parse).is_some()) {
             if !selected || original.is_none() || call.tool != "dispatch_mission"
                 || !matches!(call.text("isolation").trim(), "" | "worktree") || call.flag("no_task")
@@ -4716,6 +4733,13 @@ impl Aether {
             },
             "dispatch_pipeline" => self.dispatch_pipeline_tool(call),
             "pipeline_status" => self.pipeline_status_tool(call, budget),
+            "workbench_start" => self.workbench_start_tool(call),
+            "workbench_limits" => self.workbench_limits_tool(call),
+            "workbench_resume" => self.workbench_resume_tool(call),
+            "workbench_pause" => self.workbench_pause_tool(call),
+            "workbench_cancel" => self.workbench_cancel_tool(call),
+            "workbench_status" => self.workbench_status_tool(call, budget),
+            "workbench_report" => self.workbench_report_tool(call, budget),
             github_ci::PR_TOOL => self.pr_status_tool(call, budget),
             github_ci::LOG_TOOL => self.ci_failure_log_tool(call, budget),
             image_reading::TOOL => self.look_at_image_tool(call, budget),
@@ -5642,6 +5666,9 @@ impl Aether {
         if matches!(op, Op::Pipeline(_)) && !approved {
             return Err("iniciar, reanudar o cancelar un pipeline requiere tu confirmación explícita; no hice nada".into());
         }
+        if matches!(op, Op::Workbench(_)) && !approved {
+            return Err("iniciar, reanudar o cambiar los límites de un encargo requiere tu confirmación explícita; no hice nada".into());
+        }
         if matches!(op, Op::ScheduleIntegration(_)) && !approved {
             return Err("preautorizar una integración programada requiere tu confirmación explícita; no hice nada".into());
         }
@@ -5743,6 +5770,7 @@ impl Aether {
             Op::Run(r) => self.run_command_op(r, duration),
             Op::LiveTest(plan) => self.start_live_test(plan),
             Op::Pipeline(p) => self.run_pipeline_op(p, memory),
+            Op::Workbench(b) => self.run_workbench_op(b, memory),
             Op::McpCall(c) => self.run_mcp_call(c),
             Op::ComputerUse(c) => self.execute_computer(c),
             Op::GlobalAgents(g) => self.execute_global_agents(g),

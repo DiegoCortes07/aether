@@ -1334,7 +1334,7 @@ impl Aether {
         let autonomy = self.autonomy_prompt(t.session_id, t.terminals);
         let depth = if t.deep { NATIVE_DEPTH_NOTE } else { "" };
         // The tool lines of these sections become the tool list; the prose stays in the message.
-        let sections = [super::live_test_tools::prompt_for(t.user).to_owned(), self.pipeline_prompt(t.user).to_owned(), super::github_ci::prompt_for(t.user).to_owned(), self.mcp_prompt(),
+        let sections = [super::live_test_tools::prompt_for(t.user).to_owned(), self.pipeline_prompt(t.user).to_owned(), self.workbench_prompt(t.user).to_owned(), super::github_ci::prompt_for(t.user).to_owned(), self.mcp_prompt(),
             self.image_prompt(t.engine, native.id, &native.model).to_owned()];
         // AETHER's own edits and checks join the list the same way, only in a turn that has them on.
         let catalogs = sections.concat() + &native_tools::only_catalog_lines(&autonomy);

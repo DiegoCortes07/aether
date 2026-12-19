@@ -3,8 +3,6 @@
 //! Every create and update is audited in the same transaction as the write: no log, no change. Nothing is resumed by
 //! loading: `workbenches_recover_after_restart` pauses an encargo that had a mission in flight and the coordinator
 //! re-checks it; only the newest `KEEP_FINAL` final encargos are kept, journal included.
-// No production caller until the coordinator (T3) and the tool; the tests exercise every item.
-#![allow(dead_code)]
 use rusqlite::{params, OptionalExtension, Transaction};
 
 use super::Memory;
