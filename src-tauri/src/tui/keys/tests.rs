@@ -2532,7 +2532,7 @@ fn greater_and_less_than_step_through_the_hosted_terminals_in_navigation_only() 
 
 #[test]
 fn y_and_n_on_an_empty_input_answer_an_open_question_as_the_typed_words_would() {
-    for (c, answer) in [('y', "sí"), ('Y', "sí"), ('n', "no"), ('N', "no")] {
+    for (c, answer) in [('y', "sí"), ('n', "no")] {
         let mut s = typing();
         s.question = Question::Plain;
         assert_eq!(s.handle(ch(c)), Action::Submit(answer.into()), "{c}");
@@ -2543,10 +2543,80 @@ fn y_and_n_on_an_empty_input_answer_an_open_question_as_the_typed_words_would() 
     s.question = Question::Plain;
     assert_eq!(s.handle(ch('s')), Action::Redraw);
     assert_eq!(s.input, "s");
-    // Shift reported as a modifier is still the plain letter.
+}
+
+/// 2026-12-19: with a card open the user began «No envíes…» and its «N» answered «no» before the sentence existed.
+#[test]
+fn a_capital_y_or_n_starts_a_sentence_and_never_answers_the_question() {
+    for question in [Question::Plain, Question::Danger] {
+        // Caps Lock reports the capital alone, Shift reports it with its modifier, and some hosts report Shift as the
+        // lowercase letter with the modifier.
+        for key in [ch('N'), ev(K::Char('N'), M::SHIFT, Kind::Press), ev(K::Char('n'), M::SHIFT, Kind::Press),
+            ch('Y'), ev(K::Char('Y'), M::SHIFT, Kind::Press), ev(K::Char('y'), M::SHIFT, Kind::Press)] {
+            let mut s = typing();
+            s.question = question;
+            assert_eq!(s.handle(key), Action::Redraw, "{question:?} {key:?}");
+            assert_eq!(s.input.chars().count(), 1, "{question:?} {key:?}: the letter is text");
+        }
+    }
+    // The whole sentence stays in the input until Enter, which sends it as a message.
     let mut s = typing();
     s.question = Question::Plain;
-    assert_eq!(s.handle(ev(K::Char('Y'), M::SHIFT, Kind::Press)), Action::Submit("sí".into()));
+    type_str(&mut s, "No envíes nada todavía");
+    assert_eq!(s.input, "No envíes nada todavía");
+    assert_eq!(s.handle(key(K::Enter)), Action::Submit("No envíes nada todavía".into()));
+}
+
+#[test]
+fn after_choosing_otra_respuesta_every_key_is_typed_until_the_answer_goes() {
+    // «Otra respuesta» by its digit in the input: the user said they would write, so `n`, `y` and the digits are text.
+    let mut s = typing();
+    (s.question, s.choices) = (Question::Plain, card_choices());
+    assert_eq!(s.handle(ch('3')), Action::FocusInput);
+    for (c, typed) in [('n', "n"), ('y', "y"), ('1', "1"), ('2', "2"), ('3', "3")] {
+        assert_eq!(s.handle(ch(c)), Action::Redraw, "{c}");
+        assert_eq!(s.input, typed, "{c}");
+        s.handle(key(K::Backspace));
+        assert!(s.input.is_empty(), "{c}: the input is empty again, and the next key is still text");
+    }
+    type_str(&mut s, "no envíes la tarea aún");
+    assert_eq!(s.handle(key(K::Enter)), Action::Submit("no envíes la tarea aún".into()));
+    // The answer went: the next question's keys are its own again.
+    assert_eq!(s.handle(ch('n')), Action::Submit("no".into()));
+    assert_eq!(s.handle(ch('1')), Action::Submit("sí".into()));
+
+    // By its digit from the radar, and by a click on it (the loop calls `writes_own_answer`).
+    let mut s = State::default();
+    (s.question, s.choices) = (Question::Plain, card_choices());
+    assert_eq!(s.handle(ch('3')), Action::FocusInput);
+    assert_eq!(s.handle(ch('n')), Action::Redraw);
+    assert_eq!(s.input, "n");
+    let mut s = typing();
+    (s.question, s.choices) = (Question::Plain, card_choices());
+    s.writes_own_answer();
+    assert_eq!(s.handle(ch('y')), Action::Redraw);
+    assert_eq!(s.input, "y");
+}
+
+#[test]
+fn choosing_otra_respuesta_lasts_only_while_that_selector_is_open_and_the_user_is_in_the_input() {
+    // The selector closed (answered elsewhere, expired): a later question takes its keys as before.
+    let mut s = typing();
+    (s.question, s.choices) = (Question::Plain, card_choices());
+    assert_eq!(s.handle(ch('3')), Action::FocusInput);
+    (s.question, s.choices) = (Question::None, Vec::new());
+    assert_eq!(s.handle(ch('n')), Action::Redraw, "no question: typed, as always");
+    s.handle(key(K::Backspace));
+    assert!(s.input.is_empty());
+    (s.question, s.choices) = (Question::Plain, card_choices());
+    assert_eq!(s.handle(ch('n')), Action::Submit("no".into()));
+    // Esc leaves the input: from the radar the question is answered where the user is, and back in the input too.
+    let mut s = typing();
+    (s.question, s.choices) = (Question::Plain, card_choices());
+    assert_eq!(s.handle(ch('3')), Action::FocusInput);
+    assert_eq!(s.handle(key(K::Esc)), Action::LeaveInput);
+    assert_eq!(s.handle(ch('i')), Action::FocusInput);
+    assert_eq!(s.handle(ch('y')), Action::Submit("sí".into()));
 }
 
 #[test]

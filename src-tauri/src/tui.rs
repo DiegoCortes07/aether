@@ -3214,10 +3214,15 @@ where
                         selection = None;
                         Action::Redraw
                     }
-                    // The same effect as `i`: only the focus moves, nothing is typed (S14).
-                    Action::FocusInput if state.focus == Focus::Input => Action::None,
+                    // The same effect as `i`: only the focus moves, nothing is typed (S14). A click on «Otra respuesta»
+                    // also says the user will write their answer: the question's keys are text from then on (keys rule 18).
+                    Action::FocusInput if state.focus == Focus::Input => {
+                        if mouse::on_own_answer(event, &buttons) { state.writes_own_answer(); }
+                        Action::None
+                    }
                     Action::FocusInput => {
                         state.focus = Focus::Input;
+                        if mouse::on_own_answer(event, &buttons) { state.writes_own_answer(); }
                         // Over an attached terminal the chat takes the keys (S9) the same way `Ctrl+B c` gives them.
                         if let Some(view) = attached.as_mut() {
                             view.focus_chat();
