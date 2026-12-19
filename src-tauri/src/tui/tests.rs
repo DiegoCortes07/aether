@@ -3027,7 +3027,7 @@ fn left_press(at: (u16, u16)) -> Option<Event> {
 fn the_digits_of_an_open_card_answer_it_through_the_loop_and_only_1_authorizes_a_dangerous_one() {
     let later = crate::collector::now_ms() + 60_000;
     let (frame, said) = asked_run(later, true, false, vec![]);
-    assert!(frame.contains("─●─  1  Sí   ─●─  2  No   ─●─  3  Otra respuesta") && said.is_empty(), "{frame}");
+    assert!(frame.contains(" 1  Sí    2  No    3  Otra respuesta") && said.is_empty(), "{frame}");
     let (_, said) = asked_run(later, true, false, vec![Some(press(KeyCode::Char('1')))]);
     assert_eq!(said, ["sí"], "exactly as typing «sí» and Enter");
     let (_, said) = asked_run(later, true, false, vec![Some(press(KeyCode::Char('2')))]);
@@ -3045,7 +3045,7 @@ fn the_digits_of_an_open_card_answer_it_through_the_loop_and_only_1_authorizes_a
     assert_eq!(said, [crate::assistant::policy::MAX_PHRASE], "{frame}");
     assert!(!frame.lines().last().map(input_part).unwrap().contains("❯ 1"), "{frame}");
     let (frame, said) = asked_run(later, true, true, vec![]);
-    assert!(said.is_empty() && frame.contains("─●─  1  Autorizar   ─●─  2  No"), "an open dangerous card sends nothing by itself: {said:?}\n{frame}");
+    assert!(said.is_empty() && frame.contains(" 1  Autorizar    2  No"), "an open dangerous card sends nothing by itself: {said:?}\n{frame}");
     let (_, said) = asked_run(later, true, true, vec![Some(press(KeyCode::Char('y')))]);
     assert!(said.is_empty(), "`y` never authorizes a dangerous card: {said:?}");
     let (_, said) = asked_run(later, true, true, vec![Some(press(KeyCode::Char('2')))]);
@@ -3067,7 +3067,7 @@ fn a_click_on_a_button_of_a_card_chooses_it_through_the_loop_and_a_click_beside_
     // From the radar, with the input not focused: «whatever the focus».
     let (frame, said) = selector_run(card(false), Some(later), vec![]);
     assert!(said.is_empty(), "{said:?}");
-    for (needle, sent) in [("─●─  1  Sí", vec!["sí"]), ("2  No", vec!["no"]), ("No   ", vec!["no"]), ("Otra respuesta", vec![]), ("Crear repo", vec![]), ("crear el repo demo", vec![])] {
+    for (needle, sent) in [(" 1  Sí", vec!["sí"]), ("2  No", vec!["no"]), ("No   ", vec!["no"]), ("Otra respuesta", vec![]), ("Crear repo", vec![]), ("crear el repo demo", vec![])] {
         let (_, said) = selector_run(card(false), Some(later), vec![left_press(frame_cell(&frame, needle))]);
         assert_eq!(said, sent, "a click on {needle:?}");
     }
@@ -3081,13 +3081,13 @@ fn a_click_on_a_button_of_a_card_chooses_it_through_the_loop_and_a_click_beside_
     let (frame, said) = selector_run(card(true), Some(later), vec![]);
     assert!(said.is_empty(), "{said:?}");
     let phrase = crate::assistant::policy::MAX_PHRASE;
-    for (needle, sent) in [("─●─  1  Autorizar", vec![phrase]), ("Autorizar", vec![phrase]), ("AUTORIZO PELIGRO", vec![]), ("borra archivos", vec![]), ("2  No", vec!["no"])] {
+    for (needle, sent) in [(" 1  Autorizar", vec![phrase]), ("Autorizar", vec![phrase]), ("AUTORIZO PELIGRO", vec![]), ("borra archivos", vec![]), ("2  No", vec!["no"])] {
         let (_, said) = selector_run(card(true), Some(later), vec![left_press(frame_cell(&frame, needle))]);
         assert_eq!(said, sent, "a click on {needle:?}");
     }
     // A card the engine no longer holds takes no click.
     let (frame, _) = selector_run(card(false), None, vec![]);
-    assert!(!frame.contains("─●─"), "a card nobody holds open has no buttons: {frame}");
+    assert!(frame.contains("crear el repo demo") && !frame.contains(" 1  Sí"), "a card nobody holds open has no buttons: {frame}");
 }
 
 #[test]
@@ -7082,7 +7082,7 @@ fn esc_closing_the_chat_search_never_cancels_the_open_question() {
     let later = crate::collector::now_ms() + 60_000;
     let (frame, said) = asked_run(later, true, false, vec![Some(ctrl_key('f')), Some(press(KeyCode::Char('x'))), None, Some(press(KeyCode::Esc)), None]);
     assert!(said.is_empty(), "{said:?}");
-    assert!(!frame.contains("confirmación cancelada") && frame.contains("─●─  1  Sí   ─●─  2  No"), "the card still takes its keys: {frame}");
+    assert!(!frame.contains("confirmación cancelada") && frame.contains(" 1  Sí    2  No"), "the card still takes its keys: {frame}");
     let (_, said) = asked_run(later, true, false, vec![Some(ctrl_key('f')), Some(press(KeyCode::Esc)), None, Some(press(KeyCode::Char('y')))]);
     assert_eq!(said, ["sí"], "and `y` still answers it");
 }
