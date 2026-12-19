@@ -1354,6 +1354,14 @@ fn a_card_says_what_it_needs_names_the_decision_in_words_and_ends_with_what_foll
 }
 
 #[test]
+fn the_encargo_cards_read_as_words_never_as_their_kind() {
+    assert_eq!(card_title("aether_workbench"), "Dejar un encargo trabajando");
+    assert_eq!(card_title("aether_workbench_limits"), "Cambiar los límites de un encargo");
+    assert_eq!(card_title("aether_workbench_resume"), "Reanudar un encargo");
+    assert_eq!(card_title("aether_pipeline"), "Iniciar un pipeline", "the pipeline titles are unchanged");
+}
+
+#[test]
 fn an_open_card_draws_its_selector_in_place_of_the_keys_hint_and_keeps_every_other_word() {
     // S1a: «Sí», «No», «Otra respuesta» where the hint `y sí · n no` was.
     let mut log = Log::default();
