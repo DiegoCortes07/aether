@@ -252,3 +252,168 @@ fn independent_after_expiry_drops_actions_but_preserves_consultations() {
     assert!(!independent.has_calls() && independent.refused.is_empty() && independent.has_steps());
     assert!(independent.pending_labels()[0].contains("cuánto texto cabe"), "{:?}", independent.pending_labels());
 }
+
+#[test]
+fn pasted_hackathon_requirements_with_summarize_lead_in_never_invents_tasks() {
+    use super::backlog::{decompose_request, split_chained_request, PlanTracker};
+
+    let pasted_single_line = concat!(
+        "aqui tienes toda la data, resumemelo super cortito: ",
+        "JetBrains Hackathon 2026. ",
+        "You may use more than one JetBrains tool, and you may use other editors alongside them. ",
+        "Note: For Category 3, Rider is highly recommended for Unity and Unreal workflows. ",
+        "Example prompt: 'What pick/ban tendencies repeat most often for this opponent?' ",
+        "First build a working prototype, then record a 3-minute demo video. ",
+        "After that, publish your repository. Finally, judges announce winners on May 1. ",
+        "What to Submit: a public GitHub repo and a short video explaining your solution."
+    );
+    let pasted_multiline = concat!(
+        "aqui tienes toda la data, resumemelo super cortito:\n\n",
+        "# Hackathon Rules\n",
+        "You may use more than one JetBrains tool, and you may use other editors alongside them.\n",
+        "Note: For Category 3, Rider is highly recommended.\n",
+        "Example: 'What pick/ban tendencies repeat most often for this opponent?'\n",
+        "Build your app, then submit a demo video. Finally, winners are announced.\n\n",
+        "What to Submit\n",
+        "- Public repository\n",
+        "- Demo video\n",
+        "Explain how your tool helps developers."
+    );
+
+    for request in [pasted_single_line, pasted_multiline] {
+        assert_eq!(split_chained_request(request).len(), 1, "{request}");
+        assert_eq!(decompose_request(request).len(), 1, "{request}");
+        assert!(PlanTracker::from_request(request).is_empty(), "{request}");
+    }
+}
+
+#[test]
+fn pasted_material_variants_stay_single_step_while_chained_lead_in_still_splits_only_instruction() {
+    use super::backlog::{decompose_request, split_chained_request, PlanTracker, StepKind};
+
+    let no_colon_lead_in = concat!(
+        "aqui tienes toda la data, resumemelo super cortito\n\n",
+        "You may use more than one JetBrains tool, and you may use other editors alongside them.\n",
+        "Note: For Category 3, Rider is highly recommended.\n",
+        "First build a plugin, then submit a demo video.\n",
+        "What to Submit?"
+    );
+    let trailing_instruction = concat!(
+        "You may use more than one JetBrains tool, and you may use other editors alongside them.\n",
+        "Note: For Category 3, Rider is highly recommended.\n",
+        "First build a plugin, then submit a demo video.\n",
+        "What to Submit?\n\n",
+        "resumemelo super cortito"
+    );
+    let bare_pasted_doc = concat!(
+        "# JetBrains Hackathon\n\n",
+        "You may use more than one JetBrains tool, and you may use other editors alongside them.\n",
+        "Note: For Category 3, Rider is highly recommended.\n",
+        "First build your app, then submit a demo video. Finally, judges pick winners.\n\n",
+        "What to Submit\n",
+        "- Public GitHub repository\n",
+        "- 3-minute demo video"
+    );
+    let translate_short_snippet = "traduce esto al español: Open the app, then click Save. What happens next?";
+    let agent_with_pasted_spec = concat!(
+        "crea un agente para implementar estos requisitos:\n",
+        "1. Build a plugin.\n",
+        "2. Run tests, then deploy.\n",
+        "Note: Rider is recommended. What to Submit?"
+    );
+    let log_analysis = concat!(
+        "analiza este log:\n",
+        "INFO starting service\n",
+        "WARN retrying connection, then falling back to secondary\n",
+        "ERROR process exited with code 1. What caused this?"
+    );
+
+    for request in [
+        no_colon_lead_in,
+        trailing_instruction,
+        bare_pasted_doc,
+        translate_short_snippet,
+        agent_with_pasted_spec,
+        log_analysis,
+    ] {
+        assert_eq!(split_chained_request(request).len(), 1, "should stay 1 chunk: {request}");
+        assert_eq!(decompose_request(request).len(), 1, "should stay 1 step: {request}");
+        assert!(PlanTracker::from_request(request).is_empty(), "tracker must be empty: {request}");
+    }
+
+    // Chained instruction WITH attached pasted material splits ONLY the instruction, never the material.
+    let chained_with_material = concat!(
+        "lee estos requisitos y luego crea un agente para la categoría 1:\n\n",
+        "You may use more than one JetBrains tool, and you may use other editors alongside them.\n",
+        "Note: For Category 3, Rider is highly recommended.\n",
+        "First build your app, then submit a demo video. Finally, winners get prizes.\n",
+        "What to Submit?"
+    );
+    let steps = decompose_request(chained_with_material);
+    assert_eq!(steps.len(), 2, "{steps:?}");
+    assert_eq!((steps[0].kind, steps[1].kind), (StepKind::Read, StepKind::Action), "{steps:?}");
+    assert!(steps[0].text.contains("lee estos requisitos"), "{steps:?}");
+    assert!(steps[1].text.contains("crea un agente para la categoría 1"), "{steps:?}");
+}
+
+#[test]
+fn compound_splitter_uses_next_clause_respects_single_quotes_and_ignores_declarative_prose() {
+    use super::backlog::{decompose_request, split_chained_request, PlanTracker, StepKind};
+
+    // Declarative context before a question or read is never an Action step.
+    for single in [
+        "Tengo un error en producción. ¿Qué significa este código?",
+        "Ayer actualicé Node. ¿Cómo veo qué versión tengo?",
+        "You may use more than one JetBrains tool, and you may use other editors alongside them. What to Submit?",
+        "crea un agente con la tarea 'lee esto, luego corrige aquello'",
+        "crea un agente que ignore 'Why don't we use Rider?' en el log",
+        "crea un agente que ignore \"¿qué?\" en el reporte",
+        "crea un agente con ```\nfirst do A, then do B. Why?\n``` como ejemplo",
+    ] {
+        assert_eq!(split_chained_request(single).len(), 1, "{single}");
+        assert_eq!(decompose_request(single).len(), 1, "{single}");
+        assert!(PlanTracker::from_request(single).is_empty(), "{single}");
+    }
+
+    // Multi-sentence agent brief before a real consultation splits ONLY at the consultation, not earlier sentences.
+    let brief_then_question = "crea un agente para esto. No uses mocks. Por cierto, ¿cuánto tarda?";
+    let steps = decompose_request(brief_then_question);
+    assert_eq!(steps.len(), 2, "{steps:?}");
+    assert_eq!((steps[0].kind, steps[1].kind), (StepKind::Action, StepKind::Reply), "{steps:?}");
+    assert!(steps[0].text.contains("No uses mocks"), "{steps:?}");
+    assert!(steps[1].text.contains("cuánto tarda"), "{steps:?}");
+}
+
+#[test]
+fn genuine_chained_requests_with_colons_or_newlines_continue_splitting() {
+    use super::backlog::{decompose_request, split_chained_request};
+
+    assert_eq!(
+        split_chained_request("haz lo siguiente: elimina esto, luego haz esto, luego mergea esto, luego crea un agente"),
+        ["haz lo siguiente: elimina esto", "haz esto", "mergea esto", "crea un agente"]
+    );
+    assert_eq!(
+        split_chained_request("Nota: revisa el README y luego corre los tests"),
+        ["Nota: revisa el README", "corre los tests"]
+    );
+    assert_eq!(
+        split_chained_request(r"crea un agente en C:\Users\diego\repo, luego revisa los tests"),
+        [r"crea un agente en C:\Users\diego\repo", "revisa los tests"]
+    );
+    assert_eq!(
+        split_chained_request("revisa el error: TypeError undefined, luego corrige src/app.ts"),
+        ["revisa el error: TypeError undefined", "corrige src/app.ts"]
+    );
+    assert_eq!(
+        split_chained_request("explica este error: timeout, y luego crea un agente para arreglarlo"),
+        ["explica este error: timeout", "crea un agente para arreglarlo"]
+    );
+    assert_eq!(
+        split_chained_request("elimina el worktree viejo\nluego revisa el README\nluego corre los tests"),
+        ["elimina el worktree viejo", "revisa el README", "corre los tests"]
+    );
+    assert_eq!(
+        decompose_request("crea un agente para el bug\ny aparte qué opinas de usar SQLite?").len(),
+        2
+    );
+}
