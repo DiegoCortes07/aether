@@ -203,6 +203,73 @@ fn external_claude_submits_a_wrapped_task_after_manual_trust_clearance() {
     assert_eq!(r.model_calls(), 0);
 }
 
+/// 2026-12-19, twice: Claude Code folded the task into «[Pasted text #1 +N lines]», drew «paste again to expand» in its
+/// footer, and Aether reported a question instead of pressing Enter.
+#[test]
+fn claude_gets_its_enter_when_its_input_folds_the_task_into_a_paste_marker() {
+    const ID: &str = "folding-claude";
+    const RULE: &str = "────────────────────────────────────────────────────────────────────";
+    const BANNER: [&str; 4] = [" ▐▛███▜▌   Claude Code v2.1.353", "▝▜█████▛▘  Fable 5.2 · Claude Max", "  ▘▘ ▝▝    ~\\Aether-worktrees\\demo", ""];
+    const EMPTY: [&str; 4] = [RULE, "❯ ", RULE, "  ⏵⏵ bypass permissions on (shift+tab to cycle)"];
+    const FOLDED: [&str; 4] = [RULE, "❯ [Pasted text #1 +41 lines]", RULE, "  ⏵⏵ bypass permissions on (shift+tab to cycle)                 paste again to expand"];
+
+    #[derive(Default)]
+    struct State {
+        marker_read: bool,
+        writes: Vec<Vec<u8>>,
+    }
+    struct FoldingClaude {
+        launch: SessionInfo,
+        state: Mutex<State>,
+    }
+    impl FoldingClaude {
+        /// The input holds the task from the moment its text arrives until Enter sends it.
+        fn holds_task(state: &State) -> bool { state.writes.last().is_some_and(|bytes| bytes.as_slice() != b"\r") }
+    }
+    impl Terminals for FoldingClaude {
+        fn list(&self) -> Result<Vec<SessionInfo>, TermError> { Ok(vec![self.launch.clone()]) }
+        fn programs(&self) -> Result<Vec<ProgramInfo>, TermError> { unreachable!("already launched") }
+        fn spawn(&self, _: &str, _: &str, _: &str) -> Result<String, TermError> { unreachable!("synthetic launch") }
+        fn kill(&self, _: &str) -> Result<(), TermError> { unreachable!("only observing delivery") }
+        fn write_guarded(&self, id: &str, bytes: &[u8], owner: &ExpectedOwner) -> Result<(), TermError> {
+            assert_eq!(id, ID);
+            assert!(crate::terminal::protocol::accepts_owner(&self.launch, owner));
+            let mut state = self.state.lock().unwrap();
+            if bytes == b"\r" { assert!(state.marker_read, "Enter preceded observation of the folded task"); }
+            state.writes.push(bytes.to_vec());
+            Ok(())
+        }
+        // The transcript keeps what was drawn in the order it arrived: the empty input, then the folded one.
+        fn tail(&self, id: &str, _: usize) -> Result<Vec<String>, TermError> {
+            assert_eq!(id, ID);
+            let state = self.state.lock().unwrap();
+            let mut rows: Vec<String> = BANNER.iter().chain(&EMPTY).copied().map(String::from).collect();
+            if !state.writes.is_empty() { rows.extend(FOLDED.map(String::from)); }
+            Ok(rows)
+        }
+        fn screen(&self, id: &str) -> Result<Vec<String>, TermError> {
+            assert_eq!(id, ID);
+            let mut state = self.state.lock().unwrap();
+            let input = if Self::holds_task(&state) { state.marker_read = true; &FOLDED } else { &EMPTY };
+            Ok(BANNER.iter().chain(input).copied().map(String::from).collect())
+        }
+    }
+
+    let task = "Lee primero el handoff de la misión y corrige los tres defectos con sus pruebas. ".repeat(12);
+    let task = task.trim();
+    let r = rig();
+    let host = Arc::new(FoldingClaude { launch: agent(ID, "claude", "demo", r"C:\Synthetic\demo", true), state: Mutex::default() });
+    r.aether.assistant.set_terminals(host.clone());
+    r.aether.deliver_later(ID.into(), task.into(), false);
+    assert!(wait_for(|| said(&r, |s| s.contains("(claude)"))), "delivery reported nothing: writes {:?}", host.state.lock().unwrap().writes.len());
+    let reports: Vec<String> = r.events.lock().unwrap().iter().filter_map(|e| match e { AetherEvent::Say { text, .. } => Some(text.clone()), _ => None }).collect();
+    assert!(!reports.iter().any(|s| s.contains("preguntándote")), "{reports:?}");
+    assert!(reports.iter().any(|s| s.starts_with("Ya le pasé la tarea al agente nuevo (claude)")), "{reports:?}");
+    assert_eq!(host.state.lock().unwrap().writes, [task.as_bytes().to_vec(), b"\r".to_vec()]);
+    assert_eq!(r.audit("aether_task"), [(true, "ok".into())]);
+    assert_eq!(r.model_calls(), 0);
+}
+
 #[test]
 fn typed_delivery_after_give_up_uses_a_card_yes_and_the_original_bytes() {
     let (r, git) = dispatched(TRUST);

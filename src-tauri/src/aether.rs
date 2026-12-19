@@ -2077,8 +2077,12 @@ pub(crate) struct SkipTally { pub page_brake: u32, pub missing_session: u32, pub
 ///
 /// The host's transcript drops cursor moves, so a menu can arrive with its words glued («3.Skipuntilnextversion»):
 /// the longer phrases are also looked for with every space gone.
+///
+/// Claude Code draws «paste again to expand» under an input that folded a paste («[Pasted text #1 +41 lines]»): that
+/// is its hint about the text already there, not a request to paste something (2026-12-19: it kept Enter from two
+/// launches whose task was folded).
 fn looks_like_question(lines: &[String]) -> bool {
-    let tail = lines.iter().rev().take(15).cloned().collect::<Vec<_>>().join("\n").to_lowercase();
+    let tail = lines.iter().rev().take(15).cloned().collect::<Vec<_>>().join("\n").to_lowercase().replace("paste again to expand", "");
     let glued: String = tail.chars().filter(|c| !c.is_whitespace()).collect();
     [
         "trust", "do you want", "would you like", "(y/n)", "[y/n]", "allow ", "permission to", "your permission", "needs permission",

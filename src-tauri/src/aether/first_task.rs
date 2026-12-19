@@ -35,13 +35,19 @@ const MAX_PRESSES: usize = 8;
 /// The host gives us a transcript, not a rendered screen. A fresh, recognizable composer below a dialog makes
 /// the older dialog historical. A highlighted option (e.g. `❯ 1. Yes`) is not a composer, and any question that
 /// appears *below* the composer still blocks input.
+///
+/// Claude Code's composer is also known by the marker it folds a long paste into («❯ [Pasted text #1 +41 lines]»): a
+/// task typed there is all the line holds, and no option of a dialog reads like that. Without it a folded task left no
+/// composer to find, and the whole screen was judged again (2026-12-19).
 fn current_input<'a>(program: &str, screen: &'a [String]) -> &'a [String] {
     use crate::terminal::protocol::{PROGRAM_AGY, PROGRAM_CLAUDE, PROGRAM_CODEX};
     let at = screen.iter().enumerate().rev().find_map(|(i, line)| {
         let line = line.trim().trim_matches('│').trim();
         let footer = || screen[i + 1..].iter().take(4).any(|line| line.trim().starts_with("? for shortcuts"));
+        // The transcript drops cursor moves, so the marker can arrive with its spaces gone.
+        let folded = || line.strip_prefix(['❯', '>']).is_some_and(|rest| squeeze(rest).to_lowercase().starts_with("[pastedtext#"));
         match program {
-            PROGRAM_CLAUDE if line == "❯" => Some(i),
+            PROGRAM_CLAUDE if line == "❯" || folded() => Some(i),
             PROGRAM_CODEX if line == "›" || (line.starts_with("› ") && footer()) => Some(i),
             PROGRAM_AGY if line == ">" => Some(i),
             _ => None,
@@ -461,6 +467,63 @@ mod tests {
         assert!(asks_now("claude", &beyond_task(&permission, &permission, task)));
         // A paste marker that was already there is not this task's either.
         assert!(!screen_shows(&lines(&["> [Pasted text #1 +3 lines]"]), &lines(&["> [Pasted text #1 +3 lines]"]), task));
+    }
+
+    /// Claude Code 2.1 with a long task in its input: the task is folded into a marker, and the footer gains a hint.
+    const CLAUDE_RULE: &str = "────────────────────────────────────────────────────────────────────";
+    fn claude_composer(input: &str, footer: &str) -> Vec<String> {
+        lines(&[" ▐▛███▜▌   Claude Code v2.1.353", "▝▜█████▛▘  Fable 5.2 · Claude Max", "  ▘▘ ▝▝    ~\\Aether-worktrees\\demo", "",
+            CLAUDE_RULE, input, CLAUDE_RULE, footer])
+    }
+    const CLAUDE_FOOTER: &str = "  ⏵⏵ bypass permissions on (shift+tab to cycle)";
+    const CLAUDE_FOLDED_FOOTER: &str = "  ⏵⏵ bypass permissions on (shift+tab to cycle)                 paste again to expand";
+
+    /// 2026-12-19, twice: the task sat in Claude Code's input as «[Pasted text #1 +N lines]» and Aether said the agent
+    /// «parece estar preguntándote algo» instead of pressing Enter.
+    #[test]
+    fn a_task_claude_folded_into_a_paste_marker_is_not_a_question() {
+        let task = "Lee primero el handoff y corrige los tres defectos. ".repeat(40);
+        let before = claude_composer("❯ ", CLAUDE_FOOTER);
+        let folded = claude_composer("❯ [Pasted text #1 +41 lines]", CLAUDE_FOLDED_FOOTER);
+        assert!(!asks_now("claude", crate::assistant::actions::echo::drawn_end(&before)), "the empty input was ready");
+        assert!(screen_shows(&before, &folded, &task), "the marker is the task's echo");
+        // What `submit` judges before Enter: the drawn screen without the task's own rows, and the transcript's end.
+        assert!(!asks_now("claude", &beyond_task(&before, &folded, &task)));
+        let mut transcript = before.clone();
+        transcript.extend(lines(&["❯[Pastedtext#1+41lines]", CLAUDE_RULE, CLAUDE_FOLDED_FOOTER]));
+        assert!(!asks_now("claude", &beyond_echo(&transcript, &task)));
+        // The hint alone, as the other deliveries read a screen (`looks_like_question` with no composer found).
+        assert!(!crate::aether::looks_like_question(&folded));
+        assert!(!crate::aether::looks_like_question(&lines(&["Paste again to expand"])));
+    }
+
+    #[test]
+    fn a_folded_task_makes_what_is_above_it_history_and_a_question_below_it_still_counts() {
+        let task = "Lee primero el handoff y corrige los tres defectos. ".repeat(40);
+        // The transcript keeps the trust dialog the user already answered above the input that now holds the task.
+        let answered = lines(&["Do you trust the files in this folder?", "❯ 1. Yes, proceed", "  2. No, exit", "Enter to confirm · Esc to exit",
+            " ▐▛███▜▌   Claude Code v2.1.353", CLAUDE_RULE, "❯ [Pasted text #1 +41 lines]", CLAUDE_RULE, CLAUDE_FOLDED_FOOTER]);
+        assert!(crate::aether::looks_like_question(&answered), "judged whole, the old dialog would hold Enter back");
+        assert!(!asks_now("claude", &answered));
+        assert!(!asks_now("claude", &lines(&["Do you trust the files in this folder?", "│ > [Pasted text #2 +3 lines] │"])), "the framed input of older versions");
+        // A dialog drawn under the folded task is live: Enter would answer it.
+        let mut asked = answered.clone();
+        asked.extend(lines(&["Do you want to allow this edit?", "❯ 1. Yes", "  2. No"]));
+        assert!(asks_now("claude", &asked));
+        assert!(asks_now("claude", &beyond_task(&[], &asked, &task)));
+        // An option of a dialog is never the input, marker or not, and only Claude Code's input is known by its marker.
+        let option = lines(&["Do you trust the files in this folder?", "❯ 1. Yes, proceed", "  2. No, exit"]);
+        assert!(asks_now("claude", &option));
+        assert!(asks_now("codex", &lines(&["Do you trust the files in this folder?", "❯ [Pasted text #1 +41 lines]"])));
+    }
+
+    /// What `looks_like_question` asked before stays: a program that asks for something to be pasted is a question.
+    #[test]
+    fn a_request_to_paste_something_is_still_a_question() {
+        for question in ["Paste code here if prompted >", "paste the token and press Enter", "Paste your API key:"] {
+            assert!(crate::aether::looks_like_question(&lines(&[question])), "{question}");
+            assert!(asks_now("claude", &lines(&["❯ [Pasted text #1 +41 lines]", question, "paste again to expand"])), "{question}");
+        }
     }
 
     #[test]
