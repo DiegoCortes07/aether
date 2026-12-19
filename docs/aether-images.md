@@ -45,13 +45,14 @@ El lector de modelo recibe hasta 4000 caracteres de la pregunta y no usa herrami
 
 ### Reenviar imágenes a un agente o una misión
 
-Si pides a AETHER que pase tu mensaje a un agente vivo (`message_agent`), las imágenes aceptadas de ese mensaje van **por ruta**: un agente en terminal solo recibe texto.
+Si pides a AETHER que lance una misión (`dispatch_mission`), inicie un agente (`start_agent`) o escriba a un agente vivo (`message_agent`), las imágenes aceptadas van **por ruta**: un agente en terminal solo recibe texto.
 
 - AETHER escribe su propia copia de los bytes ya validados, no vuelve a leer tu archivo, en `aether-shared-images` dentro del directorio temporal del sistema: una carpeta `m-<misión>` por misión, que sobrevive a un `/restart`, o `t-<terminal>` para un agente sin misión. Cada copia se llama `aether-image-<N>-<etiqueta>.<ext>` y conserva el número `[Imagen #N]` de tu mensaje.
-- El mensaje enviado añade, en la misma línea, «Imágenes adjuntas por el usuario; ábrelas desde estas rutas…» con cada `[Imagen #N] <ruta>`. Tu ruta original no se envía.
-- La tarjeta de confirmación muestra esas rutas en **Imágenes compartidas**. Un mensaje con imágenes **siempre pide confirmación**, aunque tengas activado el envío automático. La auditoría guarda el mensaje con las rutas.
-- Las rutas cuentan dentro del límite de 2000 caracteres del mensaje. Si no caben, AETHER lo rechaza y borra las copias.
-- La carpeta dura lo que la misión: se borra con `/discard`, y la de una terminal se borra al detenerla, reiniciarla u olvidarla. Cada vez que se comparten imágenes, AETHER borra antes las carpetas cuya misión ya no existe o cuya terminal ya no está viva. Si rechazas la tarjeta, las copias siguen en la carpeta hasta ese momento.
+- En un handoff de misión (`dispatch_mission` con handoff), AETHER añade la sección `## attached_images` con cada `- [Imagen #N]: <ruta>`. En misiones directas, `start_agent` y `message_agent`, el mensaje añade en la misma línea «Imágenes adjuntas por el usuario; ábrelas desde estas rutas…» con cada `[Imagen #N] <ruta>`. Tu ruta original no se envía.
+- Las imágenes más recientes del chat activo también quedan disponibles para turnos posteriores cuando el usuario o el encargo haga referencia a la captura o a `[Imagen #N]` (en chats guardados se recuperan desde el historial almacenado).
+- La tarjeta de confirmación muestra esas rutas en **Imágenes compartidas**. Un lanzamiento o mensaje con imágenes **siempre pide confirmación**, aunque tengas activada la autonomía o el envío automático. La auditoría guarda el mensaje con las rutas.
+- En mensajes de una línea (`message_agent`, `start_agent` y misiones sin handoff), las rutas cuentan dentro del límite de 2000 caracteres. Si no caben, AETHER lo rechaza y borra las copias.
+- La carpeta dura lo que la misión: se borra con `/discard` (y si rechazas, cancelas o deja caducar una misión pendiente), y la de una terminal se borra al detenerla, reiniciarla u olvidarla. Cada vez que se comparten imágenes, AETHER borra antes las carpetas cuya misión ya no existe o cuya terminal ya no está viva.
 - Un mensaje para varios agentes (`all` o `targets`) no lleva imágenes: AETHER lo rechaza y te pide enviarlas a cada agente por separado.
 - El agente necesita permiso para leer el directorio temporal. Si su entorno aislado no lo permite, no podrá abrir la ruta.
 

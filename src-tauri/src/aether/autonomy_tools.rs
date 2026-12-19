@@ -124,8 +124,8 @@ impl Aether {
         }
     }
 
-    pub(super) fn prepare_delegation(&self, mission: MissionRequest, mut brief: HandoffBrief, danger: &mut Vec<String>,
-        original: Option<&str>, handoff_only: bool) -> Result<Delegation, String> {
+    pub(super) fn prepare_delegation(&self, mut mission: MissionRequest, mut brief: HandoffBrief, danger: &mut Vec<String>,
+        original: Option<&str>, handoff_only: bool, images: Vec<(usize, super::images::ImageInput)>) -> Result<Delegation, String> {
         // Starting the agent needs a repository, a program and the brief. The stored turn and the conversation only
         // add evidence (the files read, a pending AETHER change), so their absence never refuses the launch: a
         // direct-API engine stores no turn, and with edits on delegating is the only route the gate leaves.
@@ -165,9 +165,22 @@ impl Aether {
             }
             None => Handoff::build_unrecorded(brief, &project, partial)?,
         };
-        let handoff = match original { Some(text) => handoff.with_user_request(text)?, None => handoff };
+        let shared = if images.is_empty() {
+            Vec::new()
+        } else {
+            self.share_mission_images(&mission.id, &images)?
+        };
+        let mission_id = mission.id.clone();
+        let release_on_err = |err: String| -> String {
+            if !shared.is_empty() {
+                super::shared_images::release(&super::shared_images::base(), &super::shared_images::mission_key(&mission_id));
+            }
+            err
+        };
+        let handoff = handoff.with_shared_images(&shared).map_err(&release_on_err)?;
+        let handoff = match original { Some(text) => handoff.with_user_request(text).map_err(&release_on_err)?, None => handoff };
         match crate::assistant::policy::danger(handoff.markdown()) {
-            crate::assistant::policy::Danger::Deny(why) => return Err(format!("Bloqueado por seguridad: {why}")),
+            crate::assistant::policy::Danger::Deny(why) => return Err(release_on_err(format!("Bloqueado por seguridad: {why}"))),
             crate::assistant::policy::Danger::Max(reasons) => danger.extend(reasons),
             crate::assistant::policy::Danger::None => (),
         }
@@ -178,29 +191,30 @@ impl Aether {
             let failed = conversation.as_deref().map_or(0, |c| self.get_failed_checks(c, &project));
             origin.unwrap_or(if failed >= 2 { Reason::VerificationFailed } else { Reason::Category })
         };
-        let diff_hash = diff.as_ref().map(|(text, _)| super::edit::checkpoint::hash_bytes(&*self.runner, &project, text.as_bytes())).transpose()?;
+        let diff_hash = diff.as_ref().map(|(text, _)| super::edit::checkpoint::hash_bytes(&*self.runner, &project, text.as_bytes())).transpose().map_err(&release_on_err)?;
         if history.as_ref().is_some_and(|text| !handoff.markdown().contains(text)) {
-            return Err("El historial no se puede compartir íntegro tras el filtrado de privacidad.".into());
+            return Err(release_on_err("El historial no se puede compartir íntegro tras el filtrado de privacidad.".into()));
         }
+        mission.shared_images = shared.clone();
         let mut op = Delegation { mission, reason, handoff, store, conversation, checkpoint, with_history: history.is_some(),
             lines: diff.map_or(0, |(_, lines)| lines), diff_hash, keep: false, routed: String::new(),
             original: original.map(str::to_owned), instructions, handoff_only };
-        let path = op.store.path_for(&op.mission.id)?;
-        let path = path.to_str().ok_or("ruta de handoff no válida")?;
+        let path = op.store.path_for(&op.mission.id).map_err(&release_on_err)?;
+        let path = path.to_str().ok_or_else(|| release_on_err("ruta de handoff no válida".into()))?;
         let task = format!("{} {path}", super::agents::HANDOFF_TASK);
         if task.chars().count() > 800 || crate::assistant::actions::clean_message(&task) != task {
-            return Err("ruta de handoff no válida para la tarea".into());
+            return Err(release_on_err("ruta de handoff no válida para la tarea".into()));
         }
         op.routed = std::mem::replace(&mut op.mission.task, task);
         op.mission.motive = Some(motive);
-        self.delegation_ready(&op, true)?;
+        self.delegation_ready(&op, true).map_err(&release_on_err)?;
         Ok(op)
     }
 
-    pub(super) fn ask_delegation(&self, mission: MissionRequest, brief: HandoffBrief, mut danger: Vec<String>, original: Option<&str>) -> ToolOutcome {
+    pub(super) fn ask_delegation(&self, mission: MissionRequest, brief: HandoffBrief, mut danger: Vec<String>, original: Option<&str>, images: Vec<(usize, super::images::ImageInput)>) -> ToolOutcome {
         let epoch = self.launch_epoch();
         let handoff_only = original.is_some() && !self.turn_edits_frozen();
-        match self.prepare_delegation(mission, brief, &mut danger, original, handoff_only) {
+        match self.prepare_delegation(mission, brief, &mut danger, original, handoff_only, images) {
             Ok(op) if self.select_launch_model.load(std::sync::atomic::Ordering::SeqCst) => {
                 self.stage_launch(super::launch_selection::Request::Delegation(Box::new(op)), danger, epoch)
             }

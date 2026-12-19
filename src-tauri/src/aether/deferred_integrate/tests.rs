@@ -37,6 +37,7 @@ fn mission(id: &str, slug: &str, branch: &str, repo: &Path, wt: &Path) -> Missio
             recommended: None,
             in_words: false,
             motive: None,
+            shared_images: Vec::new(),
         },
         hosted: format!("h-{id}"),
         started_ms: 1,

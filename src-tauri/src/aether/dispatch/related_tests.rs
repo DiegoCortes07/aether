@@ -18,7 +18,7 @@ fn mission(r: &Rig, id: &str, slug: &str, asked: &str) -> Mission {
     let plan = Plan { repo: r.t.repo.clone(), path: r.t.root.join("proj-worktrees").join(slug), branch: format!("aether/{slug}-{id}"), slug: slug.into(),
         commit_base: "a".repeat(40), source_branch: Some("main".into()) };
     let request = MissionRequest { id: id.into(), plan, program: "claude".into(), label: "Claude Code".into(), reason: "r".into(), task: asked.into(),
-        note: None, launch: Default::default(), recommended: None, in_words: true, motive: None };
+        note: None, launch: Default::default(), recommended: None, in_words: true, motive: None, shared_images: Vec::new() };
     Mission { request, hosted: String::new(), started_ms: 1, settled: None, failed: None, merged: None, discarded: false, settled_ms: None, ready: None }
 }
 

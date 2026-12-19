@@ -95,6 +95,34 @@ fn forwarded_text_is_one_line_naming_each_copy_and_passes_the_message_checks() {
 }
 
 #[test]
+fn handoff_section_and_image_reference_detection_preserve_marker_mapping() {
+    let shared = vec![
+        Shared { number: 1, path: PathBuf::from(r"C:\tmp\m-19c99d\aether-image-1-aaaa1111.png") },
+        Shared { number: 2, path: PathBuf::from(r"C:\tmp\m-19c99d\aether-image-2-bbbb2222.jpg") },
+    ];
+    let md = handoff_section(&shared);
+    assert!(md.contains("- [Imagen #1]: C:\\tmp\\m-19c99d\\aether-image-1-aaaa1111.png"), "{md}");
+    assert!(md.contains("- [Imagen #2]: C:\\tmp\\m-19c99d\\aether-image-2-bbbb2222.jpg"), "{md}");
+    assert!(pending_card_lines(&[(0, png())]).contains("[Imagen #1] copia temporal (.png;"), "pending card line");
+
+    for positive in [
+        "pásale esta captura al agente",
+        "arregla lo de [Imagen #1]",
+        "send the screenshot to the agent",
+        "revisa la imagen adjunta",
+    ] {
+        assert!(text_references_images(positive), "expected match: {positive}");
+    }
+    for negative in [
+        "corre los tests del backend",
+        "crea un worktree y corrige el parser",
+        "imagina una solución más simple",
+    ] {
+        assert!(!text_references_images(negative), "unexpected match: {negative}");
+    }
+}
+
+#[test]
 fn a_long_id_is_released_like_any_other() {
     let base = Base::new();
     for len in [62, 63, 64, 90] {

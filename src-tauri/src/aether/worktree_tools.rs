@@ -805,6 +805,7 @@ impl Aether {
             recommended: None,
             in_words: false,
             motive: None,
+            shared_images: Vec::new(),
         };
         let op = ResolveConflictsOp {
             repo: checkout,
@@ -2032,6 +2033,7 @@ if (readFileSync('candidate.txt', 'utf8').trim() !== 'fixed') {
                 recommended: None,
                 in_words: false,
                 motive: None,
+                shared_images: Vec::new(),
             },
         }));
         let err = h.aether.run_op(&op, false).unwrap_err();

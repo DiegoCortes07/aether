@@ -3050,7 +3050,7 @@ fn a_mission_task_longer_than_a_routine_one_is_shown_whole_on_its_question_and_i
     let task = task.trim().to_owned();
     assert!((801..=2000).contains(&task.chars().count()), "{}", task.chars().count());
     let plan = super::worktree::Plan { repo: "r".into(), path: "p".into(), branch: "aether/x".into(), slug: "arreglo".into(), commit_base: "deadbee".into(), source_branch: Some("main".into()) };
-    let request = super::tools::MissionRequest { id: "abc123".into(), plan, program: "claude".into(), label: "Claude Code".into(), reason: "r".into(), task: task.clone(), note: None, launch: Default::default(), recommended: None, in_words: true, motive: None };
+    let request = super::tools::MissionRequest { id: "abc123".into(), plan, program: "claude".into(), label: "Claude Code".into(), reason: "r".into(), task: task.clone(), note: None, launch: Default::default(), recommended: None, in_words: true, motive: None, shared_images: Vec::new() };
     assert!(request.summary().contains(&format!("con la tarea «{task}»")), "{}", request.summary());
     let parts = request.parts();
     assert!(parts.iter().any(|p| serde_json::to_string(p).unwrap().contains(&task)), "{parts:?}");
@@ -3058,7 +3058,7 @@ fn a_mission_task_longer_than_a_routine_one_is_shown_whole_on_its_question_and_i
 
 fn bare_request(program: &str, label: &str, launch: crate::terminal::protocol::LaunchOptions, recommended: Option<Recommended>, in_words: bool) -> super::tools::MissionRequest {
     let plan = super::worktree::Plan { repo: "r".into(), path: "p".into(), branch: "aether/x".into(), slug: "arreglo".into(), commit_base: "deadbee".into(), source_branch: Some("main".into()) };
-    super::tools::MissionRequest { id: "abc123".into(), plan, program: program.into(), label: label.into(), reason: "motivo".into(), task: "haz esto".into(), note: None, launch, recommended, in_words, motive: None }
+    super::tools::MissionRequest { id: "abc123".into(), plan, program: program.into(), label: label.into(), reason: "motivo".into(), task: "haz esto".into(), note: None, launch, recommended, in_words, motive: None, shared_images: Vec::new() }
 }
 
 fn options(model: Option<&str>, effort: Option<&str>, profile: Option<&str>) -> crate::terminal::protocol::LaunchOptions {
@@ -4702,6 +4702,7 @@ fn agent_web_research_task_reaches_the_approved_mission_terminal_prompt() {
 /// stopping the terminal removes the folder.
 #[test]
 fn message_agent_shares_the_turn_images_by_path_on_the_card_and_in_the_audit() {
+    let _shared_lock = SHARED_IMAGES_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let r = rig();
     let mut session = gentle_shell(&r, 5000);
     session.program = "claude".into();
@@ -4770,6 +4771,7 @@ fn message_agent_to_several_agents_refuses_the_turn_images_instead_of_dropping_t
 /// A shared message that the checks refuse (a shell line) leaves no copy behind in the agent's folder.
 #[test]
 fn a_refused_message_with_the_turn_images_leaves_no_copies() {
+    let _shared_lock = SHARED_IMAGES_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let r = rig();
     let mut session = gentle_shell(&r, 5000);
     session.program = "claude".into();
@@ -4786,5 +4788,210 @@ fn a_refused_message_with_the_turn_images_leaves_no_copies() {
     assert!(r.host.log.lock().unwrap().is_empty(), "{reply}");
     let left = std::fs::read_dir(&folder).map(|d| d.flatten().count()).unwrap_or(0);
     assert_eq!(left, 0, "{reply}");
+    let _ = std::fs::remove_dir_all(&source);
+}
+
+static SHARED_IMAGES_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn wait_for_delivered_task(r: &Rig) -> String {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if let Some((id, _)) = r.host.spawned.lock().unwrap().last().cloned() {
+            let prefix = format!("{id}:");
+            if let Some(entry) = r.host.log.lock().unwrap().iter().find(|line| line.starts_with(&prefix) && line.len() > prefix.len() + 1) {
+                return entry.clone();
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("no delivered task found in host log: {:?}", r.host.log.lock().unwrap());
+}
+
+/// Real scenario: user attaches a screenshot (`[Imagen #1]`) and AETHER launches a mission with a handoff.
+/// The handoff file includes `## attached_images` mapping `[Imagen #1]` to AETHER's temp copy (never the original path),
+/// the confirmation card lists `Imágenes compartidas`, rejecting cleans up the temp copy, and approving delivers it.
+#[test]
+fn dispatch_mission_handoff_shares_turn_images_and_cleans_up_on_reject_or_discard() {
+    let _shared_lock = SHARED_IMAGES_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let r = rig();
+    let source = std::env::temp_dir().join(format!("aether-mission-img-src-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&source).unwrap();
+    let png = source.join("panel-plan-5.png");
+    let bytes = b"\x89PNG\r\n\x1a\nhackathon-screenshot".to_vec();
+    std::fs::write(&png, &bytes).unwrap();
+
+    // First attempt: user says "no" -> temporary mission image folder must be removed.
+    let args = serde_json::json!({
+        "repo": r.repo(),
+        "program": "claude",
+        "task": "Arreglar el panel Plan que inventa tareas",
+        "handoff": {"objective": "Evitar que el panel Plan invente tareas al pegar texto"}
+    });
+    r.model(&[call("dispatch_mission", args.clone()), DONE.into()]);
+    let q = r.aether.say_with_images("por cierto, hay que arreglar esto de aether, wtf, que es esto? [Imagen #1]",
+        &[png.to_string_lossy().into_owned()], false, None, None).unwrap().reply;
+    assert!(q.contains("¿Lo hago?"), "{q}");
+    let rejected_copy = {
+        let events = r.events.lock().unwrap();
+        let parts = events.iter().rev().find_map(|e| match e { AetherEvent::Confirm { parts, .. } => Some(parts.clone()), _ => None }).expect("confirm card");
+        let shared = parts.iter().find(|p| p.label == "Imágenes compartidas").expect("shared images part");
+        shared.text.strip_prefix("[Imagen #1] ").expect(&shared.text).to_owned()
+    };
+    let rejected_path = std::path::PathBuf::from(&rejected_copy);
+    assert!(rejected_path.is_file(), "copy should exist while pending: {rejected_copy}");
+    assert_eq!(std::fs::read(&rejected_path).unwrap(), bytes);
+    let _ = r.aether.say("no").unwrap();
+    assert!(!rejected_path.exists(), "rejecting the launch must clean up the temporary copy");
+
+    // Second attempt: approve and verify the written handoff file contains `## attached_images` with the exact copy path.
+    r.events.lock().unwrap().clear();
+    r.model(&[call("dispatch_mission", args), DONE.into()]);
+    let q2 = r.aether.say_with_images("por cierto, hay que arreglar esto de aether, wtf, que es esto? [Imagen #1]",
+        &[png.to_string_lossy().into_owned()], false, None, None).unwrap().reply;
+    assert!(q2.contains("¿Lo hago?"), "{q2}");
+    let approved_copy = {
+        let events = r.events.lock().unwrap();
+        let parts = events.iter().rev().find_map(|e| match e { AetherEvent::Confirm { parts, .. } => Some(parts.clone()), _ => None }).expect("confirm card");
+        let shared = parts.iter().find(|p| p.label == "Imágenes compartidas").expect("shared images part");
+        shared.text.strip_prefix("[Imagen #1] ").expect(&shared.text).to_owned()
+    };
+    let ok = r.aether.say("sí").unwrap().reply;
+    assert!(ok.starts_with("Hecho."), "{ok}");
+    let delivered = wait_for_delivered_task(&r);
+    let handoff_path = delivered.split("Lee primero el handoff: ").nth(1).expect(&delivered).trim();
+    let handoff_md = std::fs::read_to_string(handoff_path).expect("handoff markdown written");
+    assert!(handoff_md.contains("## attached_images"), "{handoff_md}");
+    assert!(handoff_md.contains(&format!("- [Imagen #1]: {approved_copy}")), "{handoff_md}");
+    assert!(!handoff_md.contains("panel-plan-5.png"), "original user file name must not be leaked: {handoff_md}");
+    assert_eq!(std::fs::read(&approved_copy).unwrap(), bytes);
+    let folder = std::path::Path::new(&approved_copy).parent().unwrap().to_path_buf();
+    let _ = std::fs::remove_dir_all(&folder);
+    let _ = std::fs::remove_dir_all(&source);
+}
+
+#[test]
+fn dispatch_mission_direct_and_start_agent_share_turn_images_by_temp_path() {
+    let _shared_lock = SHARED_IMAGES_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // 1. Direct dispatch_mission (no handoff): task carries `[Imagen #1] <copy>` and always asks confirmation.
+    let r = rig();
+    r.memory.set_settings(&AutonomySettings { enabled: true, auto_spawn: true, auto_message: true, ..AutonomySettings::default() }, 10).unwrap();
+    let source = std::env::temp_dir().join(format!("aether-direct-img-src-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&source).unwrap();
+    let png = source.join("ui-bug.png");
+    let bytes = b"\x89PNG\r\n\x1a\ndirect-mission-img".to_vec();
+    std::fs::write(&png, &bytes).unwrap();
+
+    r.model(&[call("dispatch_mission", serde_json::json!({"repo": r.repo(), "program": "claude", "task": "Arregla el botón"})), DONE.into()]);
+    let q = r.aether.say_with_images("Arregla el botón [Imagen #1]", &[png.to_string_lossy().into_owned()], false, None, None).unwrap().reply;
+    assert!(q.contains("¿Lo hago?"), "direct mission with images must still ask confirmation: {q}");
+    let copy = {
+        let events = r.events.lock().unwrap();
+        let parts = events.iter().rev().find_map(|e| match e { AetherEvent::Confirm { parts, .. } => Some(parts.clone()), _ => None }).expect("confirm card");
+        let shared = parts.iter().find(|p| p.label == "Imágenes compartidas").expect("shared images part");
+        shared.text.strip_prefix("[Imagen #1] ").expect(&shared.text).to_owned()
+    };
+    assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho."));
+    let delivered = wait_for_delivered_task(&r);
+    assert!(delivered.contains(&format!("[Imagen #1] {copy}")), "{delivered}");
+    assert!(!delivered.contains("ui-bug.png"), "{delivered}");
+    let _ = std::fs::remove_dir_all(std::path::Path::new(&copy).parent().unwrap());
+
+    // 2. start_agent: card lists shared images, spawn creates `t-<id>` copy, initial task includes path, stop removes it.
+    let r2 = rig();
+    r2.model(&[call("start_agent", serde_json::json!({"program": "claude", "folder": r2.repo(), "task": "Revisa el aviso de la captura"})), DONE.into()]);
+    let q2 = r2.aether.say_with_images("Lanza un agente para revisar esto [Imagen #1]", &[png.to_string_lossy().into_owned()], false, None, None).unwrap().reply;
+    assert!(q2.contains("¿Lo hago?"), "{q2}");
+    {
+        let events = r2.events.lock().unwrap();
+        let parts = events.iter().rev().find_map(|e| match e { AetherEvent::Confirm { parts, .. } => Some(parts.clone()), _ => None }).expect("confirm card");
+        assert!(parts.iter().any(|p| p.label == "Imágenes compartidas" && p.text.contains("[Imagen #1]")), "{parts:?}");
+    }
+    let started = r2.aether.say("sí").unwrap().reply;
+    assert!(started.starts_with("Hecho."), "{started}");
+    let delivered2 = wait_for_delivered_task(&r2);
+    let spawned_id = r2.host.spawned.lock().unwrap()[0].0.clone();
+    let folder = crate::aether::shared_images::base().join(format!("t-{spawned_id}"));
+    let copies: Vec<_> = std::fs::read_dir(&folder).unwrap().flatten().map(|e| e.path()).collect();
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    let copy2 = copies[0].display().to_string();
+    assert_eq!(std::fs::read(&copies[0]).unwrap(), bytes);
+    assert!(delivered2.contains(&format!("[Imagen #1] {copy2}")), "{delivered2}");
+    assert!(!delivered2.contains("ui-bug.png"), "{delivered2}");
+    let _ = std::fs::remove_dir_all(&folder);
+    let _ = std::fs::remove_dir_all(&source);
+}
+
+#[test]
+fn follow_up_turn_forwards_previous_chat_image_from_history_only_when_referenced() {
+    let _shared_lock = SHARED_IMAGES_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let r = rig();
+    let mut session = gentle_shell(&r, 5000);
+    session.program = "claude".into();
+    session.id = format!("hist-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+    let id = session.id.clone();
+    *r.host.sessions.lock().unwrap() = Some(vec![session]);
+
+    let source = std::env::temp_dir().join(format!("aether-hist-img-src-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&source).unwrap();
+    let png = source.join("error-panel.png");
+    let bytes = b"\x89PNG\r\n\x1a\nhistory-screenshot".to_vec();
+    std::fs::write(&png, &bytes).unwrap();
+    let folder = crate::aether::shared_images::base().join(format!("t-{id}"));
+
+    // Turn 1: user attaches screenshot and AETHER only replies (no tool call yet).
+    r.model(&[DONE.into()]);
+    let reply1 = r.aether.say_with_images("mira este error [Imagen #1]", &[png.to_string_lossy().into_owned()], false, None, None).unwrap().reply;
+    assert_eq!(reply1, "Listo.");
+    assert!(r.aether.turn_images.lock().unwrap().is_empty(), "turn_images still clears at end of turn");
+
+    // Turn 2: unrelated message to agent does NOT spuriously attach Turn 1's image.
+    r.model(&[call("message_agent", serde_json::json!({"target": format!("t-{id}"), "instruction": {"objective": "Corre los tests del backend"}})), DONE.into()]);
+    let _ = r.aether.say("dile al agente que corra los tests del backend").unwrap();
+    assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho."));
+    {
+        let sent = r.host.log.lock().unwrap().clone();
+        assert!(!sent[0].contains("[Imagen #1]"), "unrelated follow-up must not attach old image: {sent:?}");
+    }
+    r.host.log.lock().unwrap().clear();
+
+    // Turn 3: user asks in a follow-up turn to forward that screenshot to the agent -> forwarded from chat history!
+    r.model(&[call("message_agent", serde_json::json!({"target": format!("t-{id}"), "instruction": {"objective": "Revisa el problema de la captura"}})), DONE.into()]);
+    let q3 = r.aether.say("pásale esa captura al agente para que lo revise").unwrap().reply;
+    assert!(q3.contains("¿Lo hago?"), "{q3}");
+    assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho."));
+    let copies: Vec<_> = std::fs::read_dir(&folder).unwrap().flatten().map(|e| e.path()).collect();
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    let copy = copies[0].display().to_string();
+    assert_eq!(std::fs::read(&copies[0]).unwrap(), bytes);
+    let sent = r.host.log.lock().unwrap().clone();
+    assert!(sent[0].contains(&format!("[Imagen #1] {copy}")), "{sent:?}");
+
+    // Turn 4: follow-up dispatch_mission referencing the screenshot also gets it in its handoff!
+    r.events.lock().unwrap().clear();
+    r.host.log.lock().unwrap().clear();
+    *r.host.sessions.lock().unwrap() = None;
+    r.model(&[call("dispatch_mission", serde_json::json!({
+        "repo": r.repo(),
+        "program": "claude",
+        "task": "Arregla el bug de la captura",
+        "handoff": {"objective": "Corregir el bug mostrado en la captura"}
+    })), DONE.into()]);
+    let q4 = r.aether.say("lanza una misión para arreglar el bug de la captura").unwrap().reply;
+    assert!(q4.contains("¿Lo hago?"), "{q4}");
+    let mission_copy = {
+        let events = r.events.lock().unwrap();
+        let parts = events.iter().rev().find_map(|e| match e { AetherEvent::Confirm { parts, .. } => Some(parts.clone()), _ => None }).expect("confirm card");
+        let shared = parts.iter().find(|p| p.label == "Imágenes compartidas").expect("shared images part on follow-up mission");
+        shared.text.strip_prefix("[Imagen #1] ").expect(&shared.text).to_owned()
+    };
+    assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho."));
+    let delivered_mission = wait_for_delivered_task(&r);
+    let handoff_path = delivered_mission.split("Lee primero el handoff: ").nth(1).expect(&delivered_mission).trim();
+    let handoff_md = std::fs::read_to_string(handoff_path).expect("handoff markdown written");
+    assert!(handoff_md.contains(&format!("- [Imagen #1]: {mission_copy}")), "{handoff_md}");
+    assert_eq!(std::fs::read(&mission_copy).unwrap(), bytes);
+
+    let _ = std::fs::remove_dir_all(&folder);
+    let _ = std::fs::remove_dir_all(std::path::Path::new(&mission_copy).parent().unwrap());
     let _ = std::fs::remove_dir_all(&source);
 }

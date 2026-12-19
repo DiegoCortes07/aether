@@ -133,7 +133,7 @@ fn early_exit_mission(r: &Rig, hosted: &str) -> Arc<direct::deliver::Track> {
             id: "early-exit".into(), plan: Plan { repo: r.folder.clone(), path: r.folder.clone(), branch: String::new(),
                 slug: "early-exit".into(), commit_base: String::new(), source_branch: None },
             program: "opencode".into(), label: "OpenCode".into(), task: "Hola!".into(), reason: String::new(),
-            note: None, launch: Default::default(), recommended: None, in_words: false, motive: None,
+            note: None, launch: Default::default(), recommended: None, in_words: false, motive: None, shared_images: Vec::new(),
         },
         hosted: hosted.into(), started_ms: 1, settled: None, failed: None, merged: None, discarded: false, settled_ms: None, ready: None,
     };

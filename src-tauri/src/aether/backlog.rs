@@ -1138,6 +1138,8 @@ pub(super) struct Backlog {
     total: usize,
     /// How the queued calls reached the engine: they are dispatched under this transport when the question is answered.
     transport: &'static str,
+    /// Validated images attached in the turn that opened this backlog, so queued or continued calls can still share them.
+    images: Vec<(usize, super::images::ImageInput)>,
 }
 
 impl Backlog {
@@ -1167,7 +1169,7 @@ impl Backlog {
             steps.extend(inferred);
         }
         let pair_waiting = missing_agent.as_ref().map(|_| true);
-        let mut backlog = Self { question: String::new(), request: request.to_owned(), original: None, profile: profile.map(str::to_owned), calls, overflow, steps, missing_agent, pair_waiting, refused, attended: 1, total, transport: "envelope" };
+        let mut backlog = Self { question: String::new(), request: request.to_owned(), original: None, profile: profile.map(str::to_owned), calls, overflow, steps, missing_agent, pair_waiting, refused, attended: 1, total, transport: "envelope", images: Vec::new() };
         backlog.asked(&asking.tool);
         (backlog.has_calls() || backlog.unfinished()).then_some(backlog)
     }
@@ -1400,6 +1402,9 @@ impl Aether {
         match self.question_identity() {
             Some(question) => {
                 backlog.question = question;
+                if backlog.images.is_empty() {
+                    backlog.images = self.turn_images.lock().unwrap().clone();
+                }
                 let labels = backlog.pending_labels();
                 let mut slot = self.backlog.lock().unwrap();
                 if self.stop.load(Ordering::SeqCst) { return; }
@@ -1512,6 +1517,14 @@ impl Aether {
             self.publish_tasks(Vec::new());
             return head;
         }
+        // Restore the original turn's images while dispatching queued/continued calls from this backlog.
+        let restored_images = if !backlog.images.is_empty() && self.turn_images.lock().unwrap().is_empty() {
+            *self.turn_images.lock().unwrap() = backlog.images.clone();
+            Some(TurnImages(&self.turn_images))
+        } else {
+            None
+        };
+        let _ = &restored_images;
         let mut said: Vec<String> = Vec::new();
         let mut results: Vec<String> = Vec::new();
         let mut asked = false;

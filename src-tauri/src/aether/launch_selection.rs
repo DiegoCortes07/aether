@@ -192,6 +192,15 @@ impl Selection {
     /// Stable launch identity shared from selection through approval (and across expiry).
     pub(super) fn id(&self) -> &str { &self.view.id }
 
+    /// Shared-image folder key of a staged mission or delegation that already wrote temporary copies.
+    pub(super) fn shared_mission_key(&self) -> Option<String> {
+        match &self.request {
+            Request::Mission(m) if !m.shared_images.is_empty() => Some(shared_images::mission_key(&m.id)),
+            Request::Delegation(m) if !m.mission.shared_images.is_empty() => Some(shared_images::mission_key(&m.mission.id)),
+            _ => None,
+        }
+    }
+
     /// What the user is told while the choice is open: what is still to be chosen before the confirmation.
     pub(super) fn choose_text(&self) -> &'static str { self.view.choose_text() }
 
@@ -257,7 +266,10 @@ impl Aether {
         let old = slot.replace(Pending::Selection(Box::new(Selection { view, catalog, catalogs, request, danger, expires_at: crate::collector::now_ms() + QUESTION_MS })));
         drop(slot);
         if let Some(token) = old.as_ref().and_then(Pending::action_token) { self.assistant.reject_action(token); }
-        if let Some(old) = &old { self.note_closed("se reemplazó por otra propuesta", old); }
+        if let Some(old) = &old {
+            old.release_shared_images();
+            self.note_closed("se reemplazó por otra propuesta", old);
+        }
         self.waiting_row(WAITING_CHOICE);
         ToolOutcome::Ask(match note { Some(why) => format!("{} {choose}", clean(&why, 400)), None => choose.into() })
     }
@@ -393,6 +405,7 @@ impl Aether {
         if !matches { return false; }
         let taken = slot.take();
         drop(slot);
+        if let Some(pending) = &taken { pending.release_shared_images(); }
         if let Some(token) = taken.as_ref().and_then(Pending::action_token) { self.assistant.reject_action(token); }
         if let Some(pending) = &taken { self.note_closed("el usuario canceló con Esc", pending); }
         self.close_backlog();
