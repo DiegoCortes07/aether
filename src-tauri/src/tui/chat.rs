@@ -2026,6 +2026,9 @@ fn card_title(title: &str) -> &str {
         "aether_pipeline" => "Iniciar un pipeline",
         "aether_pipeline_resume" => "Continuar un pipeline",
         "aether_pipeline_cancel" => "Cancelar un pipeline",
+        "aether_workbench" => "Dejar un encargo trabajando",
+        "aether_workbench_limits" => "Cambiar los límites de un encargo",
+        "aether_workbench_resume" => "Reanudar un encargo",
         "mcp_call" => "Usar una herramienta MCP",
         other => other,
     }
