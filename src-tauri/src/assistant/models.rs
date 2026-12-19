@@ -371,6 +371,32 @@ fn agy_split(id: &str) -> Option<(&str, &'static str)> {
     ["low", "medium", "high", "xhigh"].into_iter().find_map(|level| id.strip_suffix(level)?.strip_suffix('-').map(|family| (family, level)))
 }
 
+/// Splits a combined AGY model id (`gemini-4-neon-high`, `claude-opus-5-5-medium`) into its base model id and effort
+/// level, using the AGY catalogue first and falling back to known Gemini/Claude suffixed ids when not listed.
+/// Models whose family does not encode effort (such as `gemini-pro-orchestrator-neon`) return `None`.
+pub(crate) fn split_agy_model_effort(id: &str) -> Option<(String, String)> {
+    let trimmed = id.trim();
+    if trimmed.is_empty() || trimmed.contains('/') {
+        return None;
+    }
+    if let Some(m) = known("agy").find(|m| m.name.eq_ignore_ascii_case(trimmed)) {
+        let (_, level) = agy_member(m)?;
+        if agy_levels("agy", m).contains(&level) {
+            let suffix_len = level.len() + 1;
+            if m.name.len() > suffix_len {
+                return Some((m.name[..m.name.len() - suffix_len].to_ascii_lowercase(), level.to_owned()));
+            }
+        }
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let (base, level) = ["low", "medium", "high", "xhigh", "max"]
+        .into_iter()
+        .find_map(|level| lower.strip_suffix(level)?.strip_suffix('-').map(|base| (base, level)))?;
+    let known_family = (base.starts_with("gemini-") && !base.contains("orchestrator")) || base.starts_with("claude-");
+    known_family.then(|| (base.to_owned(), level.to_owned()))
+}
+
 /// The family a model belongs to in AGY's display naming («Gemini 4 Neon (High)» -> «Gemini 4 Neon»), even when its id
 /// cannot be split as a level.
 fn agy_display_family(m: &Model) -> Option<&'static str> {

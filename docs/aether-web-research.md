@@ -1,18 +1,22 @@
 # Investigar un tema público desde el chat
 
-Usa un mensaje escrito e independiente. Por ejemplo:
+Usa un mensaje escrito e independiente, con lenguaje natural o coloquial. Por ejemplo:
 
 > Investiga sobre el calendario de eclipses solares.
+> Búscame a Diego Cortés en LinkedIn.
+> Quiero salir a internet y ver qué cambió en Rust.
+> Averigua en la web sobre UCN Prime.
 
 1. **Revisa la tarjeta.** Comprueba el tema exacto que saldrá del equipo y el destino. Una pregunta del modelo en texto libre no es la tarjeta de autorización.
-2. **Decide por teclado.** Escribe **sí** en el plazo de un minuto para una consulta o **no** para cancelarla. Ni la voz, ni el modo plan, ni la autonomía autorizan la búsqueda. Con `AETHER_OFFLINE=1` no se envía.
-3. **Comprueba las fuentes.** La sección **Fuentes** muestra hasta cinco enlaces públicos de los resultados estructurados, no enlaces inventados en la prosa del modelo. Un extracto no equivale a haber leído la página completa.
+2. **Decide por teclado.** Escribe **sí** en el plazo de un minuto para confirmar la consulta o **no** para cancelarla. Ni la voz, ni el modo plan, ni la autonomía autorizan la búsqueda. Con `AETHER_OFFLINE=1` no se envía.
+3. **Comprueba la respuesta y las fuentes.** El modelo redacta una respuesta detallada y estructurada con lo encontrado, y la sección **Fuentes** muestra los enlaces públicos verificados de los resultados estructurados (hasta cinco por búsqueda y hasta doce deduplicados al encadenar rondas), nunca enlaces inventados en la prosa del modelo. Un extracto no equivale a haber leído la página completa.
+4. **Encadena búsquedas para profundizar.** Cuando conviene contrastar o ampliar en otros sitios, AETHER propone consultas de seguimiento validadas (hasta 5 rondas en la misma investigación). Puedes responder **sigue buscando**, elegir un número (`1`–`3`) o pedir otro enfoque (por ejemplo, «búscalo en GitHub» o «profundiza en LinkedIn»): cada nueva consulta vuelve a mostrarse en la tarjeta para confirmarla con **sí** y acumula la evidencia pública de las rondas anteriores en una respuesta más completa.
 
-No mezcles el tema con otra tarea: «Investiga X y revisa mi repo» no es una consulta pública aislada. Envía un tema de hasta **400 bytes UTF-8**, sin URL, rutas, datos del proyecto, credenciales ni referencias a una conversación privada. El filtro es conservador; revisa tú también el texto.
+No mezcles el tema con otra tarea local: «Investiga X y revisa mi repo» no es una consulta pública aislada. Envía un tema de hasta **400 bytes UTF-8**, sin URL, rutas, datos del proyecto, credenciales ni referencias a una conversación privada. El filtro es conservador; revisa tú también el texto.
 
 ## Elegir quién busca
 
-AETHER resuelve primero el motor efectivo, incluido `auto`. Si dispone de una búsqueda aislada, la usa con su propia cuenta. Si no, presenta **Tavily** como destino antes de enviar nada. También puedes nombrar un adaptador configurado sin cambiar el motor de chat.
+AETHER resuelve primero el motor efectivo, incluido `auto`. Si dispone de una búsqueda aislada, la usa con su propia cuenta. Si no, usa **Tavily** cuando `TAVILY_API_KEY_FILE` apunta a una ruta absoluta, o **Exa** sin clave como respaldo público por defecto, mostrándolo siempre en la tarjeta antes de enviar nada. También puedes nombrar un adaptador configurado sin cambiar el motor de chat.
 
 | Ejemplo | Operación autorizada |
 |---|---|

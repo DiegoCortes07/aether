@@ -97,3 +97,33 @@ fn web_research_intent_will_not_resolve_a_deictic_topic_or_promote_local_results
         assert!(r.memory.audit_list(100).len() >= before);
     }
 }
+
+#[test]
+fn web_research_intent_handles_colloquial_requests_without_rigid_wrappers() {
+    for (request, expected_query) in [
+        ("búscame a Diego Cortés", "Diego Cortés"),
+        ("me puedes buscar a Diego Cortés y su trayectoria en UCN Prime", "Diego Cortés y su trayectoria en UCN Prime"),
+        ("échale un ojo afuera a ver qué hace UCN Prime", "qué hace UCN Prime"),
+    ] {
+        let r = rig(&[INTENT, r#"{"say":"Resumen."}"#], none());
+        let calls = web_research_tests::fake(&r, Ok(EVIDENCE));
+        let proposed = r.aether.say(request).unwrap().reply;
+        assert!(proposed.contains(&format!("«{expected_query}»")), "{request} => {proposed}");
+        assert!(r.aether.question_expires().is_some(), "{request}");
+        assert!(calls.lock().unwrap().is_empty());
+        r.aether.say("no").unwrap();
+    }
+
+    // S1-3: negated requests, greetings, bare platforms, and unrecognized non-question text must never produce a topic.
+    for rejected in [
+        "oye, no busques en internet a Diego Cortés",
+        "Mejor no salgas a internet",
+        "revisa el repo",
+        "Hola",
+        "Me llamo Juan Pérez y trabajo en Acme Corp",
+        "búscame en LinkedIn",
+        "quiero salir a internet y ver",
+    ] {
+        assert_eq!(research::intent_topic(rejected), "", "should reject: {rejected}");
+    }
+}

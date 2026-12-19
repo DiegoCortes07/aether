@@ -411,3 +411,226 @@ fn web_research_rejects_unsafe_typed_topics_and_model_proposals() {
     assert!(!events.contains("synthetic-marker") && !events.contains("synthetic-private-context"));
     assert!(r.prompts().iter().all(|prompt| !prompt.contains("synthetic-private-context")));
 }
+
+#[test]
+fn web_research_accepts_colloquial_spanish_web_requests_and_still_blocks_local_mixed() {
+    let r = rig(&[], none());
+    let calls = search_only(&r, "sample", Ok(EVIDENCE));
+    for (request, expected_query) in [
+        ("quiero salir a internet y ver quién es Diego Cortés", "quién es Diego Cortés"),
+        ("¿puedes buscarme en LinkedIn a Diego Cortés?", "Diego Cortés en LinkedIn"),
+        ("búscame a Diego Cortés en LinkedIn", "Diego Cortés en LinkedIn"),
+        ("averigua en la web sobre Diego Cortés, informático UCN Prime", "Diego Cortés, informático UCN Prime"),
+        ("mira en Google qué es UCN Prime", "qué es UCN Prime"),
+        ("busca en internet Diego Cortés y UCN Prime", "Diego Cortés y UCN Prime"),
+    ] {
+        let card = r.aether.say(request).unwrap().reply;
+        assert!(card.contains(&format!("«{expected_query}»")), "{request} => {card}");
+        assert!(r.aether.question_expires().is_some(), "{request}");
+        assert!(calls.lock().unwrap().is_empty() && r.prompts().is_empty(), "{request}");
+        r.aether.say("no").unwrap();
+    }
+    for blocked in [
+        "quiero salir a internet y revisar mi repositorio",
+        "búscame en LinkedIn a Diego Cortés y luego revisa las pruebas",
+        "búscame en internet a Diego Cortés y edita el archivo",
+        "averigua en la web sobre mi proyecto",
+        // S1-1: local investigation phrasings without explicit web cue must NOT be hijacked
+        "¿Puedes investigar por qué falló el build?",
+        "Quiero investigar el error en el login",
+        "Necesito investigar por qué no compila",
+        "Investígame por qué se cayó el servidor",
+        "Investiguemos cómo arreglar el refactor",
+        "¿Puedes investigar por qué falló la suite?",
+        "¿Puedes investigar esto?",
+        // S1-2: mixed/multi-task phrasings with fillers or commas must still be blocked
+        "Investiga sobre Node.js y por favor revisa los logs",
+        "Investiga sobre Node.js, por favor revisa los logs",
+        "Investiga sobre Node.js, ahora corrige el bug",
+        "búscame en internet a Diego Cortés, ahora edita la config",
+        "Investiga sobre Node.js y actualiza la rama",
+        "Investiga sobre Node.js y dime el estado del build",
+        "Investiga sobre Node.js y revísame el repo",
+        "Investiga sobre Node.js y hazme un commit",
+    ] {
+        assert!(research::topic(blocked).is_none(), "should block: {blocked}");
+    }
+}
+
+#[test]
+fn web_research_synthesis_accepts_fenced_json_and_rich_spanish_prose_while_blocking_links() {
+    // Models often return fenced JSON with bold headings, bullets, slashes, percentages,
+    // curly quotes, ellipsis, times (10:30), C++/C#, and dotted abbreviations (U.C.N., S.A.).
+    let fenced_rich = format!(
+        "```json\n{}\n```",
+        serde_json::json!({
+            "say": "### Hallazgos sobre **Diego Cortés**\n• Perfil: Ing. informático (U.C.N. / Prime S.A.), experiencia en C++ y C# al 100%.\n• Horario citado: 10:30 a.m. — “dato relevante”…\n- Nota: evidencia parcial en extractos."
+        })
+    );
+    let r = rig(&[&fenced_rich], none());
+    fake(&r, Ok(EVIDENCE));
+    r.aether.say(REQUEST).unwrap();
+    let reply = r.aether.say("sí").unwrap().reply;
+    assert!(!reply.contains("no pude resumir"), "rich synthesis should not fail: {reply}");
+    assert!(reply.contains("Hallazgos sobre Diego Cortés"), "{reply}");
+    assert!(reply.contains("U.C.N. / Prime S.A."), "{reply}");
+    assert!(reply.contains("10:30 a.m."), "{reply}");
+    assert!(reply.contains(SOURCE), "{reply}");
+
+    // Long detailed synthesis (>4000 bytes, <12000 bytes) must also succeed.
+    let long_body = "Detalle verificado de fuentes públicas sobre el tema consultado. ".repeat(80);
+    assert!(long_body.len() > 4_000);
+    let long_json = serde_json::json!({ "say": long_body }).to_string();
+    let r_long = rig(&[&long_json], none());
+    fake(&r_long, Ok(EVIDENCE));
+    r_long.aether.say(REQUEST).unwrap();
+    let long_reply = r_long.aether.say("sí").unwrap().reply;
+    assert!(!long_reply.contains("no pude resumir"), "{long_reply}");
+    assert!(long_reply.contains("Detalle verificado"), "{long_reply}");
+
+    // Markdown links, mailto, emails, obfuscated URI schemes, IPv4, and invented domains MUST still be rejected.
+    for unsafe_say in [
+        r#"{"say":"Ver [enlace](https://invented.example/x)"}"#,
+        r#"{"say":"Contacto: mailto:test@invented.example"}"#,
+        r#"{"say":"Escríbele a usuario@invented.example"}"#,
+        r#"{"say":"Más detalles en **invented.example**"}"#,
+        r#"{"say":"java**script**:alert(1)"}"#,
+        r#"{"say":"mail**to**:usuario"}"#,
+        r#"{"say":"ht**tp**:evil"}"#,
+        r#"{"say":"vbscript:msgbox(1)"}"#,
+        r#"{"say":"tel:5551234"}"#,
+        r#"{"say":"Servidor interno 192.168.1.10"}"#,
+    ] {
+        let r_bad = rig(&[unsafe_say], none());
+        fake(&r_bad, Ok(EVIDENCE));
+        r_bad.aether.say(REQUEST).unwrap();
+        let reply = r_bad.aether.say("sí").unwrap().reply;
+        assert!(reply.contains("no pude resumir"), "should reject unsafe: {unsafe_say} => {reply}");
+        assert!(!reply.contains("invented.example") && !reply.contains("javascript:") && !reply.contains("192.168.1.10"), "{reply}");
+        assert!(reply.contains(SOURCE), "{reply}");
+    }
+}
+
+#[test]
+fn web_research_chains_followup_searches_with_cumulative_synthesis_and_deduplicated_sources() {
+    let ev1 = r#"{"evidence":[{"title":"UCN Directorio","url":"https://ucn.cl/diego-cortes","source_passage":"Diego Cortés, ingeniero informático UCN.","publication_date":"2026-05-01","retrieval_date":"2026-12-18"}]}"#;
+    let ev2 = r#"{"evidence":[{"title":"UCN Directorio","url":"https://ucn.cl/diego-cortes","source_passage":"Diego Cortés, ingeniero informático UCN.","publication_date":"2026-05-01","retrieval_date":"2026-12-18"},{"title":"Diego Cortés LinkedIn","url":"https://www.linkedin.com/in/diego-cortes","source_passage":"Desarrollador en Prime y egresado UCN.","publication_date":"2026-08-10","retrieval_date":"2026-12-18"}]}"#;
+    let ev3 = r#"{"evidence":[{"title":"Diego Cortés GitHub","url":"https://github.com/diegocortes","source_passage":"Proyectos open source en Rust.","publication_date":"2026-11-20","retrieval_date":"2026-12-18"}]}"#;
+
+    let synth1 = serde_json::json!({
+        "say": "Hallazgo inicial: Diego Cortés aparece vinculado a informática en la UCN.",
+        "next_queries": [
+            "Diego Cortés LinkedIn UCN",
+            "Diego Cortés GitHub Prime",
+            "https://evil.example/inject",
+            "revisa mi repositorio",
+            "con Tavily Diego Cortés",
+            "tema completamente ajeno"
+        ]
+    }).to_string();
+    let synth2 = serde_json::json!({
+        "say": "Perfil ampliado: Diego Cortés es ingeniero informático de la UCN y trabaja en Prime.",
+        "next_queries": ["Diego Cortés publicaciones"]
+    }).to_string();
+    let synth3 = serde_json::json!({
+        "say": "Perfil completo: UCN, Prime y proyectos en Rust en GitHub.",
+        "next_queries": []
+    }).to_string();
+
+    let r = rig(&[&synth1, &synth2, &synth3], none());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let observed = calls.clone();
+    let payloads = Arc::new(Mutex::new(std::collections::VecDeque::from([
+        Ok(ev1.to_owned()),
+        Ok(ev2.to_owned()),
+        Ok(ev3.to_owned()),
+    ])));
+    *r.aether.web_search_fake.lock().unwrap() = Some(Arc::new(move |query| {
+        observed.lock().unwrap().push(query.to_owned());
+        payloads.lock().unwrap().pop_front().unwrap()
+    }));
+
+    // Round 1: colloquial request -> confirmation card -> keyboard "sí"
+    let card1 = r.aether.say("búscame a Diego Cortés en internet").unwrap().reply;
+    assert!(card1.contains("«Diego Cortés»"), "{card1}");
+    let reply1 = r.aether.say("sí").unwrap().reply;
+    assert!(reply1.contains("Hallazgo inicial"), "{reply1}");
+    assert!(reply1.contains("https://ucn.cl/diego-cortes"), "{reply1}");
+    assert!(reply1.contains("Diego Cortés LinkedIn UCN"), "{reply1}");
+    assert!(reply1.contains("Diego Cortés GitHub Prime"), "{reply1}");
+    assert!(!reply1.contains("evil.example") && !reply1.contains("repositorio")
+        && !reply1.contains("con Tavily") && !reply1.contains("completamente ajeno"), "{reply1}");
+    assert_eq!(calls.lock().unwrap().as_slice(), ["Diego Cortés"]);
+    assert!(r.events.lock().unwrap().iter().any(|e| matches!(
+        e,
+        AetherEvent::Suggestions { suggestions } if suggestions.iter().any(|s| s.contains("Diego Cortés LinkedIn UCN"))
+            && suggestions.iter().all(|s| !s.contains("evil.example") && !s.contains("repositorio"))
+    )));
+
+    // Round 2: "sigue buscando" proposes the first validated follow-up via confirmation card
+    let card2 = r.aether.say("sigue buscando").unwrap().reply;
+    assert!(card2.contains("«Diego Cortés LinkedIn UCN»"), "{card2}");
+    assert!(r.aether.question_expires().is_some());
+    assert_eq!(calls.lock().unwrap().len(), 1, "must wait for keyboard approval before round 2");
+    let reply2 = r.aether.say("sí").unwrap().reply;
+    assert!(reply2.contains("Perfil ampliado"), "{reply2}");
+    assert_eq!(reply2.matches("https://ucn.cl/diego-cortes").count(), 1, "duplicate URL must be deduplicated: {reply2}");
+    assert!(reply2.contains("https://www.linkedin.com/in/diego-cortes"), "{reply2}");
+    let prompts = r.prompts();
+    assert_eq!(prompts.len(), 2);
+    assert!(prompts[1].contains("UCN Directorio") && prompts[1].contains("Diego Cortés LinkedIn"), "round 2 synthesis must include cumulative evidence");
+
+    // Round 3: contextual refinement "búscalo en GitHub" reuses approved public root topic
+    let card3 = r.aether.say("búscalo en GitHub").unwrap().reply;
+    assert!(card3.contains("«Diego Cortés en GitHub»"), "{card3}");
+    let reply3 = r.aether.say("sí").unwrap().reply;
+    assert!(reply3.contains("Perfil completo"), "{reply3}");
+    assert!(reply3.contains("https://ucn.cl/diego-cortes")
+        && reply3.contains("https://www.linkedin.com/in/diego-cortes")
+        && reply3.contains("https://github.com/diegocortes"), "{reply3}");
+    assert_eq!(calls.lock().unwrap().as_slice(), ["Diego Cortés", "Diego Cortés LinkedIn UCN", "Diego Cortés en GitHub"]);
+
+    // Local/private or broad non-research turns must NOT be hijacked even while a research session is active (S3-1)
+    for local_turn in [
+        "búscalo en mi proyecto",
+        "búscalo en el otro repo",
+        "ahora busca el bug",
+        "ahora mira los logs",
+        "ahora busca por qué falló el build",
+    ] {
+        let _ = r.aether.say(local_turn);
+        assert!(r.aether.question_expires().is_none(), "must not hijack local turn: {local_turn}");
+    }
+
+    // Forgetting the conversation clears the research session so "sigue buscando" does not reopen a card
+    r.aether.forget();
+    let _ = r.aether.say("sigue buscando");
+    assert!(r.aether.question_expires().is_none());
+}
+
+#[test]
+fn web_research_caps_chained_sessions_at_max_rounds() {
+    let ev = r#"{"evidence":[{"title":"Fuente","url":"https://example.org/info","source_passage":"Dato público.","publication_date":"2026-12-01","retrieval_date":"2026-12-18"}]}"#;
+    let synths: Vec<String> = (1..=5).map(|i| {
+        serde_json::json!({
+            "say": format!("Resumen ronda {i}."),
+            "next_queries": [format!("Diego Cortés ángulo {next}", next = i + 1)]
+        }).to_string()
+    }).collect();
+    let synth_refs: Vec<&str> = synths.iter().map(String::as_str).collect();
+    let r = rig(&synth_refs, none());
+    let calls = fake(&r, Ok(ev));
+
+    r.aether.say("Busca en internet Diego Cortés").unwrap();
+    r.aether.say("sí").unwrap();
+    for _ in 2..=5 {
+        let card = r.aether.say("sigue buscando").unwrap().reply;
+        assert!(r.aether.question_expires().is_some(), "{card}");
+        r.aether.say("sí").unwrap();
+    }
+    assert_eq!(calls.lock().unwrap().len(), 5);
+    let capped = r.aether.say("sigue buscando").unwrap().reply;
+    assert!(capped.contains("máximo"), "{capped}");
+    assert!(r.aether.question_expires().is_none());
+    assert_eq!(calls.lock().unwrap().len(), 5);
+}
