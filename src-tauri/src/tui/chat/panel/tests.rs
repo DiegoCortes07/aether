@@ -409,7 +409,7 @@ fn an_open_question_card_offers_its_keys_only_while_no_turn_runs_and_the_engine_
     assert_eq!(panel.question_keys(), Question::Plain);
     assert_eq!(panel.log().card(), Card::Keys);
     let all = all_text(120, 60, &panel); // tall enough for the whole card under the large figure
-    assert!(all.contains("◆ Crear repo") && all.contains("crear el repo demo") && all.contains("─●─  1  Sí   ─●─  2  No   ─●─  3  Otra respuesta"), "{all}");
+    assert!(all.contains("◆ Crear repo") && all.contains("crear el repo demo") && all.contains(CARD_BUTTONS), "{all}");
     // The engine no longer holds it (another window answered it): no key answers it, though the panel still asks.
     *fake.question.lock().unwrap() = None;
     assert_eq!(panel.question_keys(), Question::None);
@@ -423,7 +423,7 @@ fn an_open_question_card_offers_its_keys_only_while_no_turn_runs_and_the_engine_
     wait_idle(&mut panel);
     assert_eq!((panel.log().card(), panel.question_keys()), (Card::Closed, Question::None));
     let all = all_text(120, 60, &panel); // tall enough for the whole card under the large figure
-    assert!(all.contains("crear el repo demo") && all.contains("─●─  1  Sí") && !all.contains("responde «sí»"), "{all}");
+    assert!(all.contains("crear el repo demo") && all.contains(CARD_BUTTONS) && !all.contains("responde «sí»"), "{all}");
 }
 
 #[test]
@@ -433,7 +433,7 @@ fn a_dangerous_card_names_button_1_and_its_phrase_and_a_plain_yes_keeps_it_open(
     panel.poll();
     assert_eq!(panel.question_keys(), Question::Danger);
     let all = all_text(120, 60, &panel); // tall enough for the whole card under the large figure
-    assert!(all.contains("pulsa 1 para autorizar, o escribe AUTORIZO PELIGRO") && all.contains("─●─  1  Autorizar   ─●─  2  No") && !all.contains("Sí"), "{all}");
+    assert!(all.contains("pulsa 1 para autorizar, o escribe AUTORIZO PELIGRO") && all.contains(DANGER_BUTTONS) && !all.contains("Sí"), "{all}");
     // A plain «sí» typed to it keeps it open in the engine: once that turn ends the card is open again.
     assert_eq!(panel.submit("sí"), Submit::Sent);
     assert_eq!(panel.log().card(), Card::Closed);
@@ -461,7 +461,7 @@ fn an_expired_question_says_so_on_its_card_takes_no_key_and_lets_the_queue_go_on
     assert_eq!(panel.log().card(), Card::Expired);
     assert!(!panel.asking(), "nothing waits for an answer any more");
     let all = all_text(120, 60, &panel); // tall enough for the whole card under the large figure
-    assert!(all.contains("la pregunta venció") && !all.contains("─●─") && !all.contains("esperando tu respuesta"), "{all}");
+    assert!(all.contains("la pregunta venció") && !all.contains(" 1  Sí") && !all.contains("esperando tu respuesta"), "{all}");
     wait_until(&mut panel, || said(&fake).len() == 2);
     assert_eq!(said(&fake), ["crea el repo", "y después dime qué hace review"], "the queue went on once the question expired");
     fake.release.send(Ok(())).unwrap();
@@ -477,7 +477,7 @@ fn cancelling_an_open_question_closes_its_card() {
     assert!(panel.escape());
     *fake.question.lock().unwrap() = None; // the engine dropped it
     assert_eq!((panel.log().card(), panel.question_keys(), panel.asking()), (Card::Closed, Question::None, false));
-    assert!(!all_text(120, 40, &panel).contains("─●─"));
+    assert!(!all_text(120, 40, &panel).contains(" 1  Sí"));
 }
 
 #[test]
@@ -1023,7 +1023,7 @@ fn an_open_question_has_a_live_row_that_counts_down_and_its_buttons_stay_where_t
     let live = text.iter().position(|r| r.contains("caduca en")).unwrap_or_else(|| panic!("{all}"));
     assert_eq!(live, 28, "the last row over the footer: {all}");
     assert!(text[live].trim_start().starts_with("◆ Esperando tu respuesta  ·  caduca en 42 s  ━━━━━━━━━━"), "{:?}", text[live]);
-    assert!(text[live - 1].trim().is_empty() && text[live - 2].contains("─●─  1  Sí"), "{all}");
+    assert!(text[live - 1].trim().is_empty() && text[live - 2].contains(CARD_BUTTONS), "{all}");
     assert_eq!(all.matches("sperando tu respuesta").count(), 1, "said once, with no pill in the header: {all}");
     assert!(rows[live].iter().all(|c| !c.modifier.contains(Modifier::BOLD)), "quiet while there is time");
     // The buttons are clicked where the frame drew them, the new row counted.
@@ -1212,7 +1212,8 @@ fn every_named_block_offers_to_copy_it_and_a_click_copies_that_block_alone() {
     assert!(all.lines().any(|row| row.contains("▎ sh") && row.contains("1 línea   ✓ Copiado ")), "{all}");
     assert_eq!(*panel.rendered_rows(), *rows, "copying changes no laid out row");
     // Scrolled out of view there is nothing to paint on; too narrow, nothing is painted.
-    assert!(!rail_rows(26, 30, &panel).0.iter().any(|row| text_of(row).contains("Copia")));
+    let narrow: Vec<String> = rail_rows(26, 30, &panel).0.iter().map(|row| text_of(row)).collect();
+    assert!(narrow.iter().any(|row| row.contains("▎ sh")) && !narrow.iter().any(|row| row.contains("Copiar") || row.contains("Copiado")), "{narrow:#?}");
 }
 
 /// chat-design-proposals, proposal 9: the error of a message says how to send it again; that of a command, of an answer
@@ -1285,7 +1286,8 @@ fn the_figure_stays_the_large_one_once_there_is_a_message_and_the_conversation_s
                 assert_eq!(rows[usize::from(y - inner.y)][usize::from(x - inner.x)], sky[(x, y)], "{w}x{h}: idle header at ({x}, {y})");
             }
         }
-        let track = |row: usize| matches!(rows[row].last().unwrap().symbol(), "┃" | "│");
+        // The track, with the marks of its turns over it (chat-mejoras S4).
+        let track = |row: usize| matches!(rows[row].last().unwrap().symbol(), "┃" | "│" | "●" | "•");
         assert!(!track(11) && (12..rows.len() - 1).all(track), "{w}x{h}: the conversation is rows 12 to the footer");
         assert!(rows[12..16].iter().any(|r| text_of(r).contains("mensaje número")), "{w}x{h}: the conversation starts right under the figure");
     }
@@ -1567,9 +1569,13 @@ fn the_panel_has_no_row_of_key_hints_and_its_last_row_only_says_what_the_convers
     let last = text_of(rows.last().unwrap());
     assert!(last.trim().is_empty(), "at the newest message the last row is empty: {last:?}");
     assert_eq!(last.chars().count(), usize::from(inner.width));
-    // Scrolled up, the last row says so and how to come back; nothing else.
+    // Scrolled up, the last row says so, which turn is read and how to come back; nothing else. The keys that jump
+    // between turns are said where there is room for them.
     panel.scroll_by(5);
     let (rows, _) = screen(120, 40, &panel);
+    let last = text_of(rows.last().unwrap());
+    assert!(last.trim().starts_with("↑ historial · turno ") && last.trim().ends_with(" de 15    End  volver"), "{last:?}");
+    let (rows, _) = screen(200, 40, &panel);
     let last = text_of(rows.last().unwrap());
     assert!(last.trim().starts_with("↑ historial · turno ") && last.trim().ends_with(" de 15    Alt+K   Alt+J  entre turnos    End  volver"), "{last:?}");
 }
@@ -1597,7 +1603,8 @@ fn the_scroll_track_marks_every_turn_and_a_click_on_a_mark_goes_to_it() {
     assert!(rows[top..top + 3].iter().any(|row| text_of(row).contains("mensaje número 0 ")), "{}", text_of(&rows[top]));
     assert!(text_of(rows.last().unwrap()).trim().starts_with("↑ historial · turno 1 de 15 "));
     let track = track_of(&rows).1;
-    assert!(track.starts_with('●') && track.ends_with('•'), "{track}");
+    // Under the newest mark the track goes on with the answer to that message.
+    assert!(track.starts_with('●') && track.trim_end_matches(['│', '┃']).ends_with('•'), "{track}");
     // A row of the track without a mark jumps nowhere; a narrow footer keeps the turn and the way back before the keys.
     let free = track.chars().position(|c| c != '●' && c != '•').unwrap();
     let before = panel.scroll_offset();
@@ -3862,7 +3869,9 @@ fn answered(panel: &Panel) -> Option<usize> {
     panel.log().entries().filter_map(|e| if let Entry::Confirm { answered, .. } = e { Some(*answered) } else { None }).last().flatten()
 }
 
-const CARD_BUTTONS: &str = "─●─  1  Sí   ─●─  2  No   ─●─  3  Otra respuesta";
+/// The buttons of a card are key caps alone (chat-mejoras S7); the planets are for the options of an answer.
+const CARD_BUTTONS: &str = " 1  Sí    2  No    3  Otra respuesta";
+const DANGER_BUTTONS: &str = " 1  Autorizar    2  No";
 
 #[test]
 fn an_open_card_offers_its_three_buttons_and_an_answer_keeps_its_button_lit() {
@@ -3902,7 +3911,7 @@ fn only_the_first_button_of_a_dangerous_card_authorizes_it_by_sending_its_phrase
     panel.poll();
     assert_eq!(panel.choices(), [sends(crate::assistant::policy::MAX_PHRASE), sends("no")], "«Autorizar» sends the phrase the engine requires");
     let all = all_text(120, 40, &panel);
-    assert!(all.contains("pulsa 1 para autorizar, o escribe AUTORIZO PELIGRO") && all.contains("─●─  1  Autorizar   ─●─  2  No"), "{all}");
+    assert!(all.contains("pulsa 1 para autorizar, o escribe AUTORIZO PELIGRO") && all.contains(DANGER_BUTTONS), "{all}");
     assert!(!all.contains(" 3 ") && !all.contains("Otra respuesta"), "two buttons, numbered 1 and 2: {all}");
     // A plain «sí» lights nothing and the engine keeps the question: the card opens again, its buttons too.
     assert_eq!(panel.submit("sí"), Submit::Sent);
@@ -4136,9 +4145,9 @@ fn folded_activity_keeps_its_duration_and_expanded_rows_keep_individual_times() 
     for hidden in ["read_file", "list_dir", "latest.rs", "Argumento:", "raw output"] { assert!(!collapsed.contains(hidden), "{hidden}: {collapsed}"); }
     panel.toggle_activity();
     let expanded = text(&panel);
-    assert!(expanded.contains(" ▾ 2 pasos · 42 ms  ·  Ctrl+O") && expanded.contains("├ ✓  list_dir          docs  "), "{expanded}");
+    assert!(expanded.contains(" ▾ 2 pasos · 42 ms  ·  Ctrl+O") && expanded.contains("├ ✓  list_dir             5 ms   docs "), "{expanded}");
     let row = expanded.lines().find(|row| row.contains("read_file")).unwrap().trim_end_matches(['│', ' ']);
-    assert!(row.contains("╰ ✓  read_file         src/latest.rs  ") && row.ends_with(" 37 ms"), "{expanded}");
+    assert!(row.ends_with("╰ ✓  read_file           37 ms   src/latest.rs"), "{expanded}");
     assert!(!expanded.contains("Argumento:") && !expanded.contains("raw output"), "a row that says what it acted on adds no detail: {expanded}");
     panel.toggle_activity();
     assert_eq!(text(&panel), collapsed);
@@ -4166,15 +4175,16 @@ fn calls_of_the_same_tool_in_a_row_are_one_row_that_counts_them_and_a_failure_ke
     panel.toggle_activity();
     let rows: Vec<String> = screen(100, 30, &panel).0.iter().map(|row| text_of(row)).filter(|r| !r.trim().is_empty()).collect();
     let text = rows.join("\n");
-    let row = |start: &str, end: &str| rows.iter().any(|row| row.contains(start) && row.trim_end_matches(['│', ' ']).ends_with(end));
-    assert!(row("├ ✓  session_read ×2   s2  ", " 30 ms"), "{text}");
-    assert!(row("├ ✓  read_file ×3      c.rs  ", " 60 ms"), "{text}");
-    assert!(row("├ ✕  read_file         secret.rs  ", " falló · 5 ms"), "a failure has its own row: {text}");
-    assert!(row("├ ✓  read_file         d.rs  ", " 7 ms") && row("╰ ✓  git               status  ", " 3 ms"), "{text}");
+    // How long beside the name, then what each call of the row acted on (chat-mejoras S8).
+    let row = |end: &str| rows.iter().any(|row| row.trim_end_matches(['│', ' ']).ends_with(end));
+    assert!(row("├ ✓  session_read ×2     30 ms   s1 · s2"), "{text}");
+    assert!(row("├ ✓  read_file ×3        60 ms   a.rs · b.rs · c.rs"), "{text}");
+    assert!(row("├ ✕  read_file         falló · 5 ms   secret.rs"), "a failure has its own row: {text}");
+    assert!(row("├ ✓  read_file            7 ms   d.rs") && row("╰ ✓  git                  3 ms   status"), "{text}");
     assert_eq!(rows.iter().filter(|r| r.contains("read_file")).count(), 3, "{text}");
-    assert!(rows.iter().any(|r| r.contains(" ▾ 8 pasos · 1 falló · 105 ms"))
-        && rows.iter().any(|r| r.contains("│   a.rs (10 ms) · b.rs (20 ms) · c.rs (30 ms)")), "{text}");
-    // Every argument of the folded calls is in its detail.
+    assert!(rows.iter().any(|r| r.contains(" ▾ 8 pasos · 1 falló · 105 ms")), "{text}");
+    assert!(!text.contains("(10 ms)"), "a row that says what every call acted on adds no detail: {text}");
+    // Every argument of the folded calls is kept, each with its own time.
     assert_eq!(panel.log().entries().count(), 5);
     let detail = panel.log().entries().find_map(|e| match e { Entry::Tool { tool, times: 3, detail, .. } if tool == "read_file" => Some(detail.clone()), _ => None }).unwrap();
     assert_eq!(detail, "Argumento: a.rs (10 ms) · b.rs (20 ms) · c.rs (30 ms)");
@@ -4184,7 +4194,7 @@ fn calls_of_the_same_tool_in_a_row_are_one_row_that_counts_them_and_a_failure_ke
 fn activity_marks(panel: &Panel) -> Vec<(usize, String, bool)> {
     screen(80, 40, panel).0.iter().enumerate().filter_map(|(at, row)| {
         let mark = row.iter().find(|cell| ["▸", "▾"].contains(&cell.symbol()))?;
-        Some((at, text_of(row).trim_matches(['│', ' ']).to_owned(), mark.fg == crate::tui::theme::LAVENDER))
+        Some((at, text_of(row).trim_matches(['│', '┃', '●', '•', ' ']).to_owned(), mark.fg == crate::tui::theme::LAVENDER))
     }).collect()
 }
 
@@ -4218,7 +4228,7 @@ fn ctrl_o_opens_the_activity_in_focus_which_scrolling_chooses_and_its_summary_ke
     panel.toggle_activity();
     let all = all_text(80, 40, &panel);
     assert_eq!(activity_marks(&panel), [(first[0].0, "▾ 1 paso · 5 ms  ·  Ctrl+O".to_owned(), true)], "its summary stays on its row: {all}");
-    assert!(all.contains("╰ ✓  git_status        C:/proj") && all.contains("5 ms") && !all.contains("session_read"), "{all}");
+    assert!(all.contains("╰ ✓  git_status           5 ms   C:/proj") && !all.contains("session_read"), "{all}");
     panel.toggle_activity();
     assert_eq!(activity_marks(&panel), first);
     // Back at the bottom, its summary is far above the view: the key brings it to the top of the view it opens in.
@@ -4826,9 +4836,10 @@ fn a_click_chooses_the_message_under_it_and_offers_only_what_it_can_do() {
     let at = row(&panel, "Va bien.");
     panel.pick(at);
     panel.toggle_picked();
-    assert!(panel.rendered_rows().iter().any(|l| l.to_string().contains("Git (disponible): estado")));
+    let sources = |panel: &Panel| panel.rendered_rows().iter().any(|l| l.to_string().trim_end().ends_with("Git   1   estado"));
+    assert!(sources(&panel));
     panel.toggle_picked();
-    assert!(!panel.rendered_rows().iter().any(|l| l.to_string().contains("Git (disponible): estado")));
+    assert!(!sources(&panel));
     // What is said next leaves it chosen; another conversation does not.
     panel.log.push(Entry::User("otra".into()));
     panel.rendered.take();
@@ -4883,7 +4894,7 @@ fn a_chosen_message_shows_its_rail_and_its_actions_in_the_loop_and_its_keys_act_
     // So does a click on one of them.
     let mut clicked = script.clone();
     clicked.extend(click(find(&chosen, "▸ Detalles").0));
-    assert!(shows(&run(&clicked), "Git (disponible): estado"));
+    assert!(!shows(&chosen, "Git   1   estado") && shows(&run(&clicked), "Git   1   estado"));
     // Esc lets go of it and does nothing else; typing does too, and types.
     let mut left = script.clone();
     left.push_back(press(KeyCode::Esc));

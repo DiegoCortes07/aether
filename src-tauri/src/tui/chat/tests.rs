@@ -386,7 +386,7 @@ fn the_sources_of_an_answer_are_counted_in_its_line_and_listed_once_it_is_opened
     assert!(log.toggle_newest_activity());
     let open = plain(&rows(&log, 90, 30));
     assert_eq!(open[1], " ▾ 2 fuentes · 800 ms · esfuerzo high");
-    assert!(open[2].contains("https://example.test/guide") && open[3].contains("Alertas (disponible): ¿error?"), "{open:#?}");
+    assert_eq!(open[2..4], ["   Guía      1   https://example.test/guide", "   Alertas   1   ¿error?"], "a row a kind (chat-mejoras S8)");
     assert_eq!(open[4..], ["", "   Texto de la respuesta"], "the answer is under them");
     for width in 10..90 { assert!(rows(&log, width, 60).iter().all(|line| line.width() <= width), "{width}"); }
     assert!(log.toggle_newest_activity());
@@ -438,12 +438,12 @@ fn a_finished_turn_is_its_signature_one_line_and_its_answer() {
     let open = plain(&rows(&log, 80, 40));
     assert_eq!(open[5], " ▾ 2 pasos · 1 fuente · 8,4 s · esfuerzo high");
     let at = |needle: &str| open.iter().position(|row| row.contains(needle)).unwrap_or_else(|| panic!("{needle}: {open:#?}"));
-    assert!(at("agent_tree") < at("Miro también") && at("Miro también") < at("git_status") && at("git_status") < at("   Fuentes") && at("   Fuentes") < at("Git (disponible)") && at("Git (disponible)") < at("Va bien."), "{open:#?}");
+    assert!(at("agent_tree") < at("Miro también") && at("Miro también") < at("git_status") && at("git_status") < at("   Fuentes") && at("   Fuentes") < at("   Git   1   estado") && at("   Git   1   estado") < at("Va bien."), "{open:#?}");
     assert!(log.toggle_newest_activity());
     // A search reads what the line holds.
     log.details.searching = true;
     let all = plain(&rows(&log, 80, 40)).join("\n");
-    assert!(all.contains("Miro también el repositorio.") && all.contains("Git (disponible)"), "{all}");
+    assert!(all.contains("Miro también el repositorio.") && all.contains("   Git   1   estado"), "{all}");
 }
 
 #[test]
@@ -525,9 +525,9 @@ fn intermediate_steps_are_dim_and_a_tool_is_a_quiet_chip_behind_its_state_that_o
     let lines = rows(&log, 60, 10).split_off(4);
     // tui-constelacion S6: a tool is a quiet chip, its name in neutral text on the pill colour; chat-design-proposals,
     // proposal 6, puts its state before it and joins the calls of a row. One that went well says nothing more; a failed
-    // one says «falló» in ruby at the right. The event carries no duration.
+    // one says «falló» in ruby beside its name (chat-mejoras S8). The event carries no duration.
     let text = plain(&lines);
-    assert_eq!(text, [" ▾ 2 pasos · 1 falló".to_owned(), "   ├ ✓  session_list ".to_owned(), format!("   ╰ ✕  read_file {}falló", " ".repeat(36))]);
+    assert_eq!(text, [" ▾ 2 pasos · 1 falló".to_owned(), "   ├ ✓  session_list ".to_owned(), format!("   ╰ ✕  read_file {}falló", " ".repeat(8))]);
     assert!(!text[1..].iter().any(|l| l.contains('⚙') || l.contains('·') || l.contains("OK") || l.contains(" ok") || l.contains("ERROR")), "{text:?}");
     for (row, join, glyph, colour, name) in [(1, "├ ", "✓ ", theme::EMERALD, " session_list "), (2, "╰ ", "✕ ", theme::RUBY, " read_file ")] {
         let spans = &lines[row].spans;
@@ -542,10 +542,10 @@ fn intermediate_steps_are_dim_and_a_tool_is_a_quiet_chip_behind_its_state_that_o
     assert_eq!((failed.content.as_ref(), failed.style.fg, failed.style.bg), ("falló", Some(theme::RUBY), Some(NIGHT)));
 }
 
-/// chat-design-proposals, proposal 6: the arguments of a trail share a column, the times the right edge, and a time is
-/// said in the unit a person would use.
+/// chat-design-proposals, proposal 6, as chat-mejoras S8 changed it: what became of each call of a trail and how long it
+/// took start beside the names, the arguments follow, and a time is said in the unit a person would use.
 #[test]
-fn the_trail_of_a_turn_lines_up_its_arguments_and_its_times() {
+fn the_trail_of_a_turn_lines_up_its_times_beside_the_names_and_its_arguments_after_them() {
     let mut log = Log::default();
     log.push(Entry::User("limpia".into()));
     log.complete_tool("read_file", true, Some("src/a.rs"), Some(100));
@@ -558,13 +558,13 @@ fn the_trail_of_a_turn_lines_up_its_arguments_and_its_times() {
     let text = plain(&lines);
     let trail: Vec<&String> = text.iter().filter(|row| row.starts_with("   ├") || row.starts_with("   ╰")).collect();
     assert_eq!(trail, [
-        "   ├ ✓  read_file ×2      src/tui/chat.rs                          312 ms",
-        "   ├ ✕  cargo_test        --lib tui::chat                  falló · 42,3 s",
-        "   ╰ ✓  build             release                              1 min 05 s",
+        "   ├ ✓  read_file ×2       312 ms   src/  a.rs · tui/chat.rs",
+        "   ├ ✕  cargo_test        falló · 42,3 s   --lib tui::chat",
+        "   ╰ ✓  build             1 min 05 s   release",
     ]);
     // On a wide screen the times do not drift away from their calls.
     let wide = plain(&rows(&log, 200, 40));
-    assert!(wide.iter().filter(|row| row.starts_with("   ├") || row.starts_with("   ╰")).all(|row| cells(row) == 1 + INDENT + READ_MAX), "{wide:#?}");
+    assert_eq!(wide.iter().filter(|row| row.starts_with("   ├") || row.starts_with("   ╰")).collect::<Vec<_>>(), trail);
     // The time of a failed call is quiet; the failure is not.
     let failed = lines.iter().find(|line| plain(&[(*line).clone()])[0].contains("cargo_test")).unwrap();
     let style = |needle: &str| failed.spans.iter().find(|s| s.content == needle).unwrap_or_else(|| panic!("{needle}: {failed:?}")).style.fg;
@@ -584,11 +584,12 @@ fn a_narrow_trail_gives_up_the_argument_then_the_line_and_never_the_name_nor_the
         assert!(width < 24 || row.contains(" cargo_test "), "{width}: {row:?}");
     }
     let (whole, cut, bare, unjoined) = (row(60), row(48), row(36), row(33));
-    assert!(whole.contains("╰ ✕  cargo_test ") && whole.contains("--lib tui::chat:…") && whole.ends_with("falló · 42,3 s"), "{whole:?}");
-    assert!(cut.contains('…') && cut.ends_with("falló · 42,3 s"), "{cut:?}");
-    assert!(bare.contains("╰ ✕  cargo_test ") && !bare.contains("--lib") && bare.ends_with("falló · 42,3 s"), "{bare:?}");
-    assert!(!unjoined.contains('╰') && unjoined.contains("✕  cargo_test ") && unjoined.ends_with("falló · 42,3 s"), "{unjoined:?}");
-    assert!(row(30).ends_with("cargo_test        falló"), "the time goes after the line, and no argument takes its place: {:?}", row(30));
+    assert_eq!(whole, "   ╰ ✕  cargo_test        falló · 42,3 s   --lib tui::chat…");
+    // Under the width that keeps a column for the names, nothing is aligned.
+    assert_eq!(cut, "   ╰ ✕  cargo_test  falló · 42,3 s   --lib tui…");
+    assert_eq!(bare, "   ╰ ✕  cargo_test  falló · 42,3 s");
+    assert_eq!(unjoined, "   ✕  cargo_test  falló · 42,3 s");
+    assert_eq!(row(30), "   ✕  cargo_test  falló", "the time goes after the line, and no argument takes its place");
 }
 
 #[test]
@@ -597,11 +598,12 @@ fn an_open_detail_hangs_from_the_line_of_its_trail() {
     log.complete_tool("read_file", true, Some("src/a.rs"), Some(5));
     log.complete_tool("read_file", true, Some("src/b.rs"), Some(5));
     log.toggle_newest_activity();
-    // A row that stands for two calls says what each acted on; one call whose row says it all adds nothing.
-    assert_eq!(plain(&rows(&log, 60, 9))[1..], ["   ╰ ✓  read_file ×2      src/b.rs                    10 ms", "       src/a.rs (5 ms) · src/b.rs (5 ms)"]);
+    // A row that says what each of its calls acted on adds nothing; one with no room for all of it keeps its detail.
+    assert_eq!(plain(&rows(&log, 60, 9))[1..], ["   ╰ ✓  read_file ×2        10 ms   src/  a.rs · b.rs"]);
+    assert_eq!(plain(&rows(&log, 46, 9))[1..], ["   ╰ ✓  read_file ×2  10 ms   src/  a.rs · b…", "       src/a.rs (5 ms) · src/b.rs (5 ms)"]);
     log.complete_tool("git_status", true, Some("C:/proj"), Some(5));
     // A call that follows is of the same activity, open like it, and the line of the trail goes on under the detail.
-    let text = plain(&rows(&log, 60, 9));
+    let text = plain(&rows(&log, 46, 9));
     assert_eq!(text.len(), 4, "{text:?}");
     assert!(text[0].starts_with(" ▾ 3 pasos · 15 ms") && text[1].starts_with("   ├ ✓ ") && text[2] == "   │   src/a.rs (5 ms) · src/b.rs (5 ms)" && text[3].starts_with("   ╰ ✓  git_status "), "{text:?}");
     // Too narrow for what it acted on: the detail says it whole.
@@ -638,9 +640,9 @@ fn the_calls_of_a_turn_fold_to_one_quiet_row_with_total_time() {
     assert!(log.toggle_newest_activity());
     let open = plain(&rows(&log, 80, 30));
     assert_eq!(open[5], " ▾ 10 pasos · 1 falló · 2,3 s");
-    assert!(open[6].starts_with("   ├ ✓  agent_tree ") && open[6].ends_with(" 12 ms"), "{open:#?}");
-    assert!(open.iter().any(|row| row.starts_with("   ├ ✓  session_read ×2 ") && row.ends_with(" 18 ms")), "{open:#?}");
-    assert!(open.iter().any(|row| row.starts_with("   ╰ ✕  read_file ") && row.ends_with("falló · 1 ms")), "{open:#?}");
+    assert!(open[6].starts_with("   ├ ✓  agent_tree ") && open[6].ends_with(" 12 ms   algo"), "{open:#?}");
+    assert!(open.iter().any(|row| row.starts_with("   ├ ✓  session_read ×2 ") && row.ends_with(" 18 ms   algo · algo")), "{open:#?}");
+    assert!(open.iter().any(|row| row.starts_with("   ╰ ✕  read_file ") && row.ends_with("falló · 1 ms   algo")), "{open:#?}");
     // An open trail stands apart from the answer under it.
     assert_eq!(open[open.len() - 2..], ["", "   Sigue en curso."], "{open:#?}");
     assert!(log.toggle_newest_activity());
@@ -714,7 +716,7 @@ fn a_call_that_waits_for_an_answer_is_never_folded_away_until_it_is_answered() {
     // Opened, the call is a row of the trail with what it waited for.
     log.toggle_newest_activity();
     let open = plain(&rows(&log, 70, 30));
-    assert!(open.iter().any(|row| row.starts_with("   ╰ ◆  dispatch_mission ") && row.ends_with("esperando confirmación")), "{open:#?}");
+    assert!(open.iter().any(|row| row == "   ╰ ◆  dispatch_mission  esperando confirmación   C:/proj"), "{open:#?}");
     // With nothing done before it, the call whose card is open leaves no row and no gap of its own above the card.
     let mut log = Log::default();
     log.push(Entry::User("lanza un agente".into()));
@@ -1001,7 +1003,7 @@ fn a_fenced_code_block_is_a_darker_slot_that_keeps_its_lines() {
     let code: Vec<usize> = (0..lines.len()).filter(|i| lines[*i].spans.iter().any(|s| s.style.bg == Some(CODE_BG))).collect();
     // chat-mejoras S3: glued to its paragraph as it came, the block stands one blank row apart from it, above and below.
     assert_eq!(code, [2, 3, 4, 5], "the language row and the three code lines");
-    assert!(text[1].is_empty() && text[6].is_empty(), "{text:?}");
+    assert!(text[1].trim().is_empty() && text[6].trim().is_empty(), "{text:?}");
     assert_eq!(text[2].trim(), format!("▎ rust{}3 líneas", " ".repeat(21)));
     assert_eq!(text[3].trim_end(), "   ▎ fn main() {");
     assert_eq!(text[4].trim_end(), "   ▎     let x = 1;", "indentation is kept, the line is not re-flowed");
@@ -1337,7 +1339,7 @@ fn a_card_says_what_it_needs_names_the_decision_in_words_and_ends_with_what_foll
         assert!(text[title].trim_end().ends_with(NEEDS_YOU) && !text.join("").contains("aether_run"), "{text:#?}");
         let needs = style_of(&lines, NEEDS_YOU);
         assert!(needs.fg == Some(accent) && needs.add_modifier.contains(Modifier::BOLD), "{needs:?}");
-        let (label, first, second, buttons) = (at("Si autorizas"), at("· Corre en tu equipo"), at("· /undo no deshace"), at("─●─  1  "));
+        let (label, first, second, buttons) = (at("Si autorizas"), at("· Corre en tu equipo"), at("· /undo no deshace"), at("▌  1  "));
         assert!(at("ejecutar «cargo test»") < label && label + 1 == first && first < second && second < buttons, "{text:#?}");
         assert!(text[label - 1].trim_matches(|c| c == ' ' || c == '▌').is_empty(), "a blank row sets them apart: {text:#?}");
         assert!(style_of(&lines, "Si autorizas").add_modifier.contains(Modifier::BOLD));
@@ -1365,8 +1367,9 @@ fn an_open_card_draws_its_selector_in_place_of_the_keys_hint_and_keeps_every_oth
     let text = plain(&lines);
     assert_eq!(text.len(), 5, "{text:?}");
     assert_eq!(text[..3], asked[..3], "the card keeps every word it had");
-    assert!(is_sky(&text[3], " ▌ "), "a strip of sky: {text:?}");
-    assert_eq!(text[4].trim_end(), " ▌ ─●─  1  Sí   ─●─  2  No   ─●─  3  Otra respuesta");
+    // chat-mejoras S7: a blank row and the key caps, with no sky and no planets.
+    assert_eq!(text[3].trim(), "▌", "{text:?}");
+    assert_eq!(text[4].trim_end(), " ▌  1  Sí    2  No    3  Otra respuesta");
     assert!(!text.join("\n").contains("y sí") && !text.join("\n").contains("responde"), "{text:?}");
     // Still one block: the bar and a background on every row, each as wide as the card.
     for line in &lines {
@@ -1381,8 +1384,7 @@ fn an_open_card_draws_its_selector_in_place_of_the_keys_hint_and_keeps_every_oth
     let text = plain(&lines);
     let words: Vec<&str> = text.iter().map(|row| unmarked(row)).collect();
     assert_eq!(words[1..6], ["▌ ◆ Crear repo", "▌", "▌ Crear el repo demo", "▌ peligro: borra archivos", "▌ pulsa 1 para autorizar, o escribe AUTORIZO PELIGRO"], "{text:?}");
-    assert!(is_sky(&text[6], " ▌ "), "{text:?}");
-    assert_eq!(words[7..], ["▌ ─●─  1  Autorizar   ─●─  2  No"], "two buttons, numbered 1 and 2: {text:?}");
+    assert_eq!(words[6..], ["▌", "▌  1  Autorizar    2  No"], "two buttons, numbered 1 and 2: {text:?}");
     assert_eq!((style_of(&lines, MAX_PHRASE).fg, style_of(&lines, MAX_PHRASE).bg), (Some(NIGHT), Some(theme::RUBY)));
 }
 
@@ -1413,16 +1415,16 @@ fn a_closed_card_keeps_the_button_it_was_answered_with_lit_and_draws_none_when_i
     // A newer card does not take it: the answered one keeps its button, the new one is asked with words.
     log.apply(&confirm(&[]));
     let text = plain(&rows(&log, 100, 40));
-    assert_eq!(text.iter().filter(|row| row.contains("─●─")).count(), 1, "{text:?}");
+    assert_eq!(text.iter().filter(|row| row.contains(" 1  Sí ")).count(), 1, "{text:?}");
     assert!(text.last().unwrap().contains("responde «sí» o «no»"), "{text:?}");
     // Expired: it says so and has no buttons. Open again (the engine kept it): no button is lit any more.
     log.set_card(Card::Expired);
     let text = plain(&rows(&log, 100, 40))[6..].join("\n");
-    assert!(text.contains("○ Crear repo") && text.contains("la pregunta venció") && !text.contains('●') && !text.contains('◆'), "{text}");
+    assert!(text.contains("○ Crear repo") && text.contains("la pregunta venció") && !text.contains(" 1  Sí ") && !text.contains('◆'), "{text}");
     log.answer_card(Some(0));
     log.set_card(Card::Keys);
     log.set_card(Card::Closed);
-    assert!(!plain(&rows(&log, 100, 40))[6..].join("\n").contains('●'), "an answer that left it open lights nothing once it closes");
+    assert!(!plain(&rows(&log, 100, 40))[6..].join("\n").contains(" 1  Sí "), "an answer that left it open lights nothing once it closes");
 }
 
 // ---------- chat-suggested-replies: what the user could write next ----------
@@ -1676,7 +1678,7 @@ fn the_buttons_of_the_open_selector_are_found_where_the_conversation_draws_them(
     assert!(drawn(&log, 100).1.is_empty(), "a card nobody opened has no buttons yet");
     log.set_card(Card::Keys);
     let (lines, spots) = drawn(&log, 100);
-    assert_eq!(spots.iter().map(|spot| (spot.button, cut(&lines, spot))).collect::<Vec<_>>(), [(0, "─●─  1  Autorizar".to_owned()), (1, "─●─  2  No".to_owned())]);
+    assert_eq!(spots.iter().map(|spot| (spot.button, cut(&lines, spot))).collect::<Vec<_>>(), [(0, " 1  Autorizar".to_owned()), (1, " 2  No".to_owned())]);
     log.set_card(Card::Closed);
     log.answer_card(Some(1));
     assert!(drawn(&log, 100).1.is_empty(), "an answered card takes no click");
