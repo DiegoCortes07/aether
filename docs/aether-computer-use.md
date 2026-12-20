@@ -20,6 +20,8 @@ Añade opciones al comando de selección y revisa la tarjeta antes de permitir:
 - `actions`: propone una acción semántica sobre ID observado: `invoke`, `toggle`, `set_value`, `select` o `scroll` vertical. Cada acción necesita confirmación individual. `set_value` acepta texto literal no secreto de tu solicitud.
 - `actions click`: clic izquierdo opcional con coordenadas relativas al cliente. Tras confirmar, enfoca tú la ventana y pon el puntero en el punto indicado antes de cinco segundos; AETHER no mueve puntero ni escribe atajos globales.
 
+En los primeros 32 controles del árbol AX, `computer_observe` indica entre corchetes las acciones detectadas por UI Automation, por ejemplo `[invoke,toggle]`. Son pistas: no conceden permisos ni garantizan que la acción funcione. Si no aparecen, el control aún podría admitir acciones.
+
 El modelo ve AX y, si se autorizó y pidió, los píxeles de esa ventana; aplican las políticas de retención del proveedor. La respuesta podría repetir contenido y persistir como texto del chat. Controles de contraseña se excluyen, pero eso no garantiza que otras etiquetas/píxeles no revelen secretos. Oculta el material confidencial antes de autorizar.
 
 ## Límites y cancelación
