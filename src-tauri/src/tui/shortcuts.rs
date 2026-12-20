@@ -139,7 +139,7 @@ pub(crate) const SHORTCUTS: &[Shortcut] = &[
     row("Ctrl+L", ENTRADA, "limpiar la conversación en pantalla (/clear)"),
     row("↑", ENTRADA, "con la entrada vacía y mensajes en cola: sacar el último de la cola para editarlo"),
     row("y", ENTRADA, "con la entrada vacía y una pregunta de AETHER abierta: responder «sí» (una peligrosa no: se autoriza con 1 o escribiendo su frase)"),
-    row("n", ENTRADA, "con la entrada vacía y una pregunta de AETHER abierta: responder «no»"),
+    row("n", ENTRADA, "con la entrada vacía y una pregunta de AETHER abierta: responder «no» (en mayúscula, o tras elegir «Otra respuesta», «y» y «n» se escriben)"),
     row("1 / 2 / 3", ENTRADA, "con la entrada vacía y un selector abierto y a la vista en el chat: elegir ese botón (una pregunta de AETHER: «Sí», «No», «Otra respuesta»; en una peligrosa «Autorizar», que envía su frase, y «No»; una respuesta con opciones: enviar esa opción)"),
     row("Shift+Tab", ENTRADA,"activar o desactivar el modo plan: AETHER solo lee y propone (como /plan)"),
     row("↑ / ↓", COMANDO, "elegir la sugerencia"),

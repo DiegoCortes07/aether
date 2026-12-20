@@ -125,8 +125,12 @@
 //!    the loop says a question waits whose keys apply (`State::question`, read from the chat before every key: the
 //!    engine still holds it, unexpired, and no turn runs): `y` is `Submit("sí")` and `n` is `Submit("no")`,
 //!    exactly as typing the word and Enter would. `s` is always typed: «sí», «sigue…» or «solo…» start with it. A
-//!    dangerous question takes only `n`: `y` is typed, since its exact phrase is what authorizes it. Any other key, and
-//!    every key once a character is typed or in command mode, keeps rule 5. In navigation focus (the radar) the same
+//!    dangerous question takes only `n`: `y` is typed, since its exact phrase is what authorizes it. Only the lowercase
+//!    letters answer, here as in the radar: a capital (Shift or Caps Lock) starts a sentence («No envíes…») and is
+//!    typed. And once the user chose «Otra respuesta» (rule 25: its digit, a click on it) they are writing their own
+//!    answer: `y`, `n` and the digits are typed until that selector closes, the message is sent or Esc leaves the
+//!    input. Any other key, and every key once a character is typed or in command mode, keeps rule 5.
+//!    In navigation focus (the radar) the same
 //!    question is answered by lowercase `y` and `n` alone, with no detail window open: while it waits they answer it instead
 //!    of copying the reply (rule 15) or opening a terminal (rule 21), so the user never has to move focus to answer.
 //!
@@ -180,7 +184,8 @@
 //!    `1`, `2` and `3` choose that button, when it is on screen: a digit chooses only what a click could. A button that
 //!    sends (`Choice::Send`: «Sí» and «No» of a card, «Autorizar» of a dangerous card, which sends its phrase, an
 //!    option of the model's) is `Submit` of its text, exactly as typing it and Enter would; one that only gives the
-//!    input the focus (`Choice::Focus`: «Otra respuesta») is `FocusInput`, and nothing is typed.
+//!    input the focus (`Choice::Focus`: «Otra respuesta») is `FocusInput`, and nothing is typed; from then on the
+//!    digits and rule 18's letters are typed text (rule 18), since the user said they would write.
 //!    A digit with no button (`3` of a two-button selector, `0`, `4`…) or whose button is scrolled out of view, any
 //!    digit once a character is typed, in command mode or with AltGr, is typed text (rule 5). In navigation focus with no detail window
 //!    open the same digits choose too, whatever draft the input keeps: an open question is answered where the user is,
@@ -588,6 +593,9 @@ pub(crate) struct State {
     /// What the buttons of the chat's open selector do, the first one first (rule 25); `None` for a button that is not
     /// on screen, and empty when no selector is open. The loop sets it before every key.
     pub(crate) choices: Vec<Option<Choice>>,
+    /// The user chose «Otra respuesta» (`Choice::Focus`) of the selector that is still open: they are writing their own
+    /// answer, so the keys of rules 18 and 25 are typed text in the input (`writing_own_answer`).
+    own_answer: bool,
     /// The key being handled is a line break a keystroke paste ended with, not one the user pressed (the loop sets it
     /// before every key): it never runs a `!` line (rule 24) nor sends an image the model does not see (rule 14).
     pub(crate) burst_break: bool,
@@ -870,13 +878,27 @@ impl State {
         self.edited();
     }
 
-    /// Rule 18: `y` alone on an empty line answers AETHER's open question with «sí», `n` with «no», as typing the
-    /// word and Enter would; a dangerous question takes only `n`. `None`: the character is typed.
+    /// The user chose «Otra respuesta» (a key, or the loop for a click on that button): what they type next is their
+    /// answer, never a key of the question (2026-12-19: the «N» of «No envíes…» answered «no» to the card).
+    pub(crate) fn writes_own_answer(&mut self) {
+        self.own_answer = true;
+    }
+
+    /// Whether the user is writing their own answer to the selector that is open: since they chose «Otra respuesta»
+    /// and until that selector closes, the message goes or they leave the input.
+    fn writing_own_answer(&mut self) -> bool {
+        self.own_answer &= self.question != Question::None || !self.choices.is_empty();
+        self.own_answer
+    }
+
+    /// Rule 18: lowercase `y` alone on an empty line answers AETHER's open question with «sí», `n` with «no», as typing
+    /// the word and Enter would; a dangerous question takes only `n`. `None`: the character is typed, as a capital
+    /// always is (it starts a sentence) and as every key is once the user chose to write their own answer.
     fn answer_key(&mut self, c: char, mods: KeyModifiers) -> Option<Action> {
-        if self.quote.is_some() || !self.input.is_empty() || self.command_mode || !plain(mods) {
+        if self.quote.is_some() || !self.input.is_empty() || self.command_mode || !mods.is_empty() || self.writing_own_answer() {
             return None;
         }
-        let answer = match (self.question, c.to_ascii_lowercase()) {
+        let answer = match (self.question, c) {
             (Question::Plain, 'y') => "sí",
             (Question::Plain | Question::Danger, 'n') => "no",
             _ => return None,
@@ -891,13 +913,16 @@ impl State {
     /// button that sends is `Submit` of its text, as typing it and Enter would; one that only focuses the input is
     /// `FocusInput` and types nothing. `None`: there is no such button, or it is not on screen, so the digit is typed.
     fn choice_key(&mut self, c: char, mods: KeyModifiers) -> Option<Action> {
-        if self.quote.is_some() || !self.input.is_empty() || self.command_mode || !plain(mods) {
+        if self.quote.is_some() || !self.input.is_empty() || self.command_mode || !plain(mods) || self.writing_own_answer() {
             return None;
         }
         let button = c.to_digit(10).and_then(|digit| (digit as usize).checked_sub(1))?;
         let action = match self.choices.get(button)?.clone()? {
             Choice::Send(text) => Action::Submit(text),
-            Choice::Focus => Action::FocusInput,
+            Choice::Focus => {
+                self.own_answer = true;
+                Action::FocusInput
+            }
             Choice::Fill(text) => {
                 self.fill(&text);
                 Action::Redraw
@@ -919,6 +944,7 @@ impl State {
             Choice::Send(text) => Action::Submit(text),
             Choice::Focus => {
                 self.focus = Focus::Input;
+                self.own_answer = true;
                 Action::FocusInput
             }
             Choice::Fill(text) => {
@@ -1982,6 +2008,8 @@ impl State {
                 self.preview_off = false;
                 self.focus = Focus::Navigation;
                 self.reading = true;
+                // Back in the radar the question's keys answer it again (rule 18).
+                self.own_answer = false;
                 Action::LeaveInput
             }
             // The newest queued message back into an empty input (rule 19).
@@ -2313,6 +2341,8 @@ impl State {
                 // Commands must preserve the history position and parked draft/cursor.
                 self.history_at = None;
                 self.history_draft = None;
+                // The answer the user chose to write went: the next question's keys are its own again.
+                self.own_answer = false;
                 if text.trim().is_empty() {
                     return Action::None;
                 }

@@ -726,6 +726,24 @@ fn a_click_on_a_button_of_the_selector_chooses_it_and_the_rest_of_the_chat_still
     assert_eq!(act_choosing(&view, layout(view.area), click(x, y), &[]), Action::FocusInput);
 }
 
+/// 2026-12-19: after «Otra respuesta» the first letter of the user's sentence answered the card. The loop asks this
+/// to tell the keys the user is writing (`keys::State::writes_own_answer`).
+#[test]
+fn only_a_left_press_on_otra_respuesta_says_the_user_will_write_their_own_answer() {
+    let (x, y) = (20, 10);
+    let buttons = [(Rect::new(x, y, 10, 1), Choice::Send("sí".into())), (Rect::new(x + 13, y, 22, 1), Choice::Focus),
+        (Rect::new(x + 40, y, 12, 1), Choice::Fill("Explícalo".into()))];
+    assert!(on_own_answer(click(x + 13, y), &buttons), "its first cell");
+    assert!(on_own_answer(click(x + 34, y), &buttons), "its last cell");
+    for (column, row) in [(x, y), (x + 12, y), (x + 35, y), (x + 40, y), (x + 13, y + 1)] {
+        assert!(!on_own_answer(click(column, row), &buttons), "({column}, {row}): another button or the chat itself");
+    }
+    for kind in [MouseEventKind::Up(MouseButton::Left), MouseEventKind::Down(MouseButton::Right), MouseEventKind::ScrollUp, MouseEventKind::Moved] {
+        assert!(!on_own_answer(mouse(kind, x + 13, y), &buttons), "{kind:?}");
+    }
+    assert!(!on_own_answer(click(x + 13, y), &[]), "no selector open");
+}
+
 #[test]
 fn a_click_on_a_suggested_reply_fills_the_input_and_never_submits() {
     // chat-suggested-replies (keys rule 26): the click copies the text into the input; nothing is sent.

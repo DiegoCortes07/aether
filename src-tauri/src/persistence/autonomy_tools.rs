@@ -13,6 +13,9 @@ pub(crate) enum ToolMetadata<'a> {
     Check(&'a str),
     /// A fixed category chosen by the dispatcher, never provider or argument text.
     MissionRefusal(&'static str),
+    /// The same for a refused `start_agent`: without it the row only says «falló», and a refusal that protected the
+    /// user reads like an error.
+    StartRefusal(&'static str),
     /// A tool name from the Rust catalog, never a model argument.
     Other(&'static str),
 }
@@ -60,6 +63,7 @@ impl Memory {
             ToolMetadata::Read { project, path } => ("read", "read_file", metadata_path(project, path)?),
             ToolMetadata::Check(command) => ("check", "run_command", check_label(command)?),
             ToolMetadata::MissionRefusal(reason) => ("tool", "dispatch_mission", reason.to_owned()),
+            ToolMetadata::StartRefusal(reason) => ("tool", "start_agent", reason.to_owned()),
             ToolMetadata::Other(tool) if !tool.is_empty() && tool.len() <= 48
                 && tool.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') => ("tool", tool, String::new()),
             ToolMetadata::Other(_) => return Err("nombre de herramienta inválido".into()),

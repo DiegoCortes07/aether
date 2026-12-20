@@ -9,7 +9,7 @@ const CHOOSE_OPENCODE: &str = "Elige un modelo de OpenCode o continúa sin elegi
 const CHOOSE_EFFORT: &str = "Elige el modelo y el esfuerzo del agente antes de confirmar su inicio.";
 /// The same for a Gentle Shell launch, whose choice is the three.
 const CHOOSE_GENTLE: &str = "Elige el perfil, el modelo y el esfuerzo del agente antes de confirmar su inicio.";
-const STALE: &str = "La solicitud de inicio ya no está pendiente.";
+pub(super) const STALE: &str = "La solicitud de inicio ya no está pendiente.";
 const NO_MODEL_CHOSEN: &str = "sin elegir modelo";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

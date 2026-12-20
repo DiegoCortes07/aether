@@ -149,6 +149,13 @@ pub(super) fn act_choosing(view: &View, screen: Screen, event: MouseEvent, butto
     }
 }
 
+/// Whether this press is on «Otra respuesta» (`Choice::Focus`) of the chat's open selector. When `act_choosing` gave
+/// that press to the chat (`FocusInput`), the loop tells the keys the user is writing their own answer (keys rule 18).
+pub(super) fn on_own_answer(event: MouseEvent, buttons: &[(Rect, Choice)]) -> bool {
+    let at = Position::new(event.column, event.row);
+    matches!(event.kind, MouseEventKind::Down(MouseButton::Left)) && buttons.iter().any(|(cells, choice)| *choice == Choice::Focus && cells.contains(at))
+}
+
 /// A click on the detail panel of a selected session, by the geometry the frame drew it with (`detail::click`). A project
 /// header's summary has nothing to click.
 fn detail_click(content: &Content, panel: Rect, at: Position) -> Option<Win> {
