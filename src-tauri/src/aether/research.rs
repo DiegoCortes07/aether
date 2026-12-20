@@ -118,6 +118,47 @@ pub(super) fn topic(user: &str) -> Option<String> {
     direct_topic(user).or_else(|| colloquial_web_search(user))
 }
 
+/// Strong public lookup cues can go straight to the preview even on engines that
+/// never call tools. Ambiguous questions stay in chat, not in the outbound queue.
+pub(super) fn public_lookup(user: &str) -> Option<String> {
+    if user.chars().any(char::is_control) || user.contains(['\u{2028}', '\u{2029}']) { return None; }
+    let text = strip_lead_ins(user)?;
+    let query = if let Some(subject) = after_phrase(text, &[
+        "busca en internet:", "busca en la web:", "investiga:", "search the web:",
+        "busca informacion sobre", "buscar informacion sobre", "buscame informacion sobre",
+        "busca informacion de", "busca sobre", "buscame a", "buscar a",
+        "look up information about", "search for information about",
+    ]) {
+        subject
+    } else {
+        let question = after_phrase(text, &["busca", "buscar", "buscame", "averigua", "dime", "saber", "tell me"])
+            .unwrap_or(text);
+        after_phrase(question, &[
+            "quien es", "quienes son", "que se sabe de", "que hay de nuevo en",
+            "que esta pasando en", "que paso hoy en", "quien gano", "cuando sale",
+            "cuanto cuesta", "a cuanto esta", "precio actual de", "clima en", "tiempo en",
+            "cual es la ultima version de", "ultima version de", "ultimas noticias", "noticias sobre",
+            "who is", "who won", "what is the latest", "what's the latest", "latest news",
+            "how much does", "current price of", "weather in",
+        ])?;
+        question
+    };
+    // The user hasn't necessarily asked for the web. Be more conservative than
+    // an explicit search, including references to the conversation and opt-outs.
+    let folded = fold_ascii(query);
+    if prefetch::asks_about_an_agent(query)
+        || folded.split(|c: char| !c.is_alphanumeric()).any(|word| matches!(word,
+            "repo" | "repositorio" | "proyecto" | "sesion" | "chat" | "conversacion" | "archivo"
+            | "rama" | "commit" | "local" | "offline" | "project" | "session" | "branch" | "file"))
+        || ["este cambio", "sin internet", "sin buscar", "sin usar", "no busques", "no uses",
+            "without searching", "don't search", "do not search"].iter().any(|phrase| folded.contains(phrase))
+    {
+        return None;
+    }
+    validate_query(query).ok()?;
+    Some(query.to_owned())
+}
+
 fn direct_topic(user: &str) -> Option<String> {
     let text = user.trim().trim_matches(['¿', '?', '¡', '!']).trim();
     let (verb, rest) = text.split_once(char::is_whitespace)?;

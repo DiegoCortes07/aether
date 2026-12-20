@@ -6,6 +6,64 @@ const INTENT: &str = r#"{"calls":[{"tool":"web_research_intent","args":{}}]}"#;
 const EVIDENCE: &str = r#"{"evidence":[{"title":"Node.js releases","url":"https://nodejs.org/en/blog/release/","source_passage":"The Node.js 24.2.1 release.","publication_date":"2026-12-01T14:05:22+01:00","retrieval_date":"2027-01-02T09:00:00Z"}]}"#;
 
 #[test]
+fn web_research_public_questions_do_not_need_a_tool_capable_model() {
+    for (request, topic) in [
+        ("¿Cuál es la última versión de Node.js?", "Cuál es la última versión de Node.js"),
+        ("¿Quién es Jane Goodall?", "Quién es Jane Goodall"),
+        ("¿Cuánto cuesta el dólar hoy en Chile?", "Cuánto cuesta el dólar hoy en Chile"),
+        ("qué se sabe de Artemis II", "qué se sabe de Artemis II"),
+        ("Por favor, búscame a Marie Curie", "Marie Curie"),
+        ("puedes buscar información sobre el telescopio Webb", "el telescopio Webb"),
+        ("Busca en internet: volcanes activos de Chile", "volcanes activos de Chile"),
+        ("What is the latest release of Rust?", "What is the latest release of Rust"),
+        ("search the web for marine biodiversity", "marine biodiversity"),
+    ] {
+        let r = rig(&[r#"{"say":"I cannot browse."}"#], none());
+        let calls = web_research_tests::fake(&r, Ok(EVIDENCE));
+        let card = r.aether.say(request).unwrap().reply;
+        assert!(card.contains(&format!("«{topic}»")) && card.contains("mcp.exa.ai"), "{request}: {card}");
+        assert_eq!(r.aether.say("no").unwrap().reply, "Cancelado. No hice nada.");
+        assert!(r.prompts().is_empty() && calls.lock().unwrap().is_empty());
+        assert!(r.aether.question_expires().is_none());
+    }
+}
+
+#[test]
+fn web_research_direct_api_registry_can_use_the_same_approved_public_search() {
+    for api in crate::assistant::api::ENGINES {
+        let r = rig(&[r#"{"say":"Node.js 24.2.1 es la versión citada."}"#], none());
+        r.aether.assistant.set_api(api, r.seq.clone());
+        r.aether.assistant.set_engine(api.id(), false, 1).unwrap();
+        let calls = web_research_tests::fake(&r, Ok(EVIDENCE));
+        let topic = "Últimas noticias sobre Node.js";
+        let card = r.aether.say(topic).unwrap().reply;
+        assert!(card.contains("mcp.exa.ai") && card.contains(topic), "{}: {card}", api.id());
+        assert!(calls.lock().unwrap().is_empty() && r.prompts().is_empty());
+        let answer = r.aether.say("sí").unwrap().reply;
+        assert!(answer.contains("24.2.1") && answer.contains("https://nodejs.org/en/blog/release/"), "{}: {answer}", api.id());
+        assert_eq!(*calls.lock().unwrap(), [topic]);
+        assert_eq!(r.prompts().len(), 1);
+        assert_eq!(r.aether.assistant.engine_settings().engine, api.id());
+    }
+}
+
+#[test]
+fn web_research_implicit_lookups_leave_private_mixed_and_ordinary_chat_alone() {
+    for request in [
+        "¿Quién es el agente de esta sesión?", "¿Cuál es la última versión de mi proyecto?",
+        "¿Qué se sabe de esto?", "Busca información sobre notes.md",
+        "No busques información sobre Júpiter", "¿Quién es Ada Lovelace y luego revisa el repo?",
+        "¿Qué es una variable?", "¿Cuánto cuesta este cambio?", "¿Qué se sabe del chat anterior?",
+        "¿Quién es Jane Goodall? No busques en internet", "¿Quién es Jane Goodall sin usar internet?",
+    ] {
+        let r = rig(&[r#"{"say":"Seguimos en el chat."}"#], none());
+        let calls = web_research_tests::fake(&r, Ok(EVIDENCE));
+        let reply = r.aether.say(request).unwrap().reply;
+        assert!(r.aether.question_expires().is_none() && calls.lock().unwrap().is_empty(), "{request}: {reply}");
+    }
+}
+
+#[test]
 fn web_research_intent_from_ordinary_chat_uses_only_current_text_and_renders_technical_prose() {
     let r = rig(&[INTENT, r#"{"say":"Node.js 24.2.1 es la versión citada."}"#], none());
     let calls = web_research_tests::fake(&r, Ok(EVIDENCE));

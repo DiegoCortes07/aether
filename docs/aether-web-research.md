@@ -1,11 +1,13 @@
 # Investigar un tema público desde el chat
 
-Usa un mensaje escrito e independiente, con lenguaje natural o coloquial. Por ejemplo:
+Escribe una pregunta en un mensaje independiente. No necesitas saber qué herramientas admite tu modelo: AETHER reconoce consultas públicas como estas y te propone la búsqueda antes de pedirle una respuesta al modelo.
 
-> Investiga sobre el calendario de eclipses solares.
-> Búscame a Diego Cortés en LinkedIn.
-> Quiero salir a internet y ver qué cambió en Rust.
-> Averigua en la web sobre UCN Prime.
+- ¿Cuál es la última versión de Node.js?
+- ¿Cuánto cuesta el dólar hoy en Chile?
+- Búscame a Diego Cortés en LinkedIn.
+- Busca información sobre el telescopio Webb.
+
+Las preguntas generales o ambiguas pueden seguir en el chat. Para pedir una búsqueda sobre **cualquier tema público**, escribe `Busca en internet: …` o `Investiga sobre …`. Si no aparece la tarjeta, no se ha autorizado ninguna consulta.
 
 1. **Revisa la tarjeta.** Comprueba el tema exacto que saldrá del equipo y el destino. Una pregunta del modelo en texto libre no es la tarjeta de autorización.
 2. **Decide por teclado.** Escribe **sí** en el plazo de un minuto para confirmar la consulta o **no** para cancelarla. Ni la voz, ni el modo plan, ni la autonomía autorizan la búsqueda. Con `AETHER_OFFLINE=1` no se envía.

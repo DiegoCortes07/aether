@@ -2892,7 +2892,11 @@ impl Aether {
                 let web_question = (!voice).then(|| {
                     self.propose_web_research_followup(text.trim(), &engine, allow_research_number)
                         .or_else(|| {
-                            let query = research::topic(text.trim())?;
+                            // Implicit lookups must not displace an attachment, a choice or work in progress.
+                            let query = research::topic(text.trim()).or_else(|| {
+                                if !standalone || self.plan_mode() || crate::offline::enabled() { return None; }
+                                research::public_lookup(text.trim())
+                            })?;
                             self.drop_backlog();
                             Some(self.propose_web_search(&query, &engine))
                         })
