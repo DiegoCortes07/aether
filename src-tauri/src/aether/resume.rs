@@ -182,7 +182,7 @@ impl Aether {
             permissions: mode, lock: saved.lock, sentence,
         };
         let issued = self.assistant.propose_resume(&request)?;
-        let then = task.map(|task| Followup { task: edit::handoff::with_task_done_instruction(task), automatic: false });
+        let then = task.map(|task| Followup { task: edit::handoff::with_task_done_instruction(task), automatic: false, images: Vec::new() });
         // Replace any older question; only one is open at a time.
         self.drop_pending();
         let mut what = issued.target_label.clone();
