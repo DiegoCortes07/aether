@@ -64,6 +64,27 @@ fn web_research_implicit_lookups_leave_private_mixed_and_ordinary_chat_alone() {
 }
 
 #[test]
+fn web_research_no_browsing_requests_stay_in_chat_even_if_the_model_suggests_search() {
+    for request in [
+        "Who is Jane Goodall without browsing?",
+        "Who is Jane Goodall without using the internet?",
+        "¿Quién es Jane Goodall sin conexión?",
+        "¿Quién es Jane Goodall sin consultar internet?",
+    ] {
+        for script in [r#"{"say":"Seguimos en el chat."}"#, INTENT] {
+            let r = rig(&[script], none());
+            let calls = web_research_tests::fake(&r, Ok(EVIDENCE));
+            let before = r.memory.audit_list(100).len();
+            let reply = r.aether.say(request).unwrap().reply;
+            if script != INTENT { assert_eq!(reply, "Seguimos en el chat.", "{request}"); }
+            assert!(r.aether.question_expires().is_none(), "{request}: {reply}");
+            assert!(calls.lock().unwrap().is_empty());
+            assert_eq!(r.memory.audit_list(100).len(), before);
+        }
+    }
+}
+
+#[test]
 fn web_research_intent_from_ordinary_chat_uses_only_current_text_and_renders_technical_prose() {
     let r = rig(&[INTENT, r#"{"say":"Node.js 24.2.1 es la versión citada."}"#], none());
     let calls = web_research_tests::fake(&r, Ok(EVIDENCE));

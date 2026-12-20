@@ -150,13 +150,23 @@ pub(super) fn public_lookup(user: &str) -> Option<String> {
         || folded.split(|c: char| !c.is_alphanumeric()).any(|word| matches!(word,
             "repo" | "repositorio" | "proyecto" | "sesion" | "chat" | "conversacion" | "archivo"
             | "rama" | "commit" | "local" | "offline" | "project" | "session" | "branch" | "file"))
-        || ["este cambio", "sin internet", "sin buscar", "sin usar", "no busques", "no uses",
-            "without searching", "don't search", "do not search"].iter().any(|phrase| folded.contains(phrase))
+        || folded.contains("este cambio") || declines_lookup(&folded)
     {
         return None;
     }
     validate_query(query).ok()?;
     Some(query.to_owned())
+}
+
+// Check for a negated search across intervening words ("sin consultar internet",
+// "without using the web"). A subject like "café sin azúcar" isn't an opt-out.
+fn declines_lookup(folded: &str) -> bool {
+    let mut negated = false;
+    folded.split(|c: char| !c.is_alphanumeric() && !matches!(c, '\'' | '’')).any(|word| {
+        negated |= matches!(word, "sin" | "no" | "nunca" | "without" | "not" | "never" | "don't" | "don’t");
+        negated && (matches!(word, "internet" | "web" | "online" | "conexion" | "red" | "network" | "look")
+            || ["busc", "busqu", "naveg", "brows", "search"].iter().any(|prefix| word.starts_with(prefix)))
+    })
 }
 
 fn direct_topic(user: &str) -> Option<String> {
@@ -381,7 +391,7 @@ pub(super) fn intent_topic(request: &str) -> String {
     if request.chars().any(char::is_control) || request.contains(['\u{2028}', '\u{2029}']) { return String::new(); }
     if let Some(query) = topic(request) { return query; }
     let Some(text) = strip_lead_ins(request) else { return String::new(); };
-    if local_or_mixed(text) { return String::new(); }
+    if local_or_mixed(text) || declines_lookup(&fold_ascii(text)) { return String::new(); }
 
     // Strip common colloquial search/lookup wrappers while keeping only words from the user's request.
     const COLLOQUIAL_WRAPPERS: &[(&str, bool)] = &[
