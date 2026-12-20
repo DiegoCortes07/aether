@@ -4793,6 +4793,14 @@ fn a_refused_message_with_the_turn_images_leaves_no_copies() {
 
 static SHARED_IMAGES_TEST_LOCK: Mutex<()> = Mutex::new(());
 
+fn rig_with_temp_handoffs() -> Rig {
+    let r = rig();
+    // Keep handoffs out of the user's state directory, which may not even exist on a fresh system.
+    let store = crate::aether::edit::handoff::HandoffStore::new(r.t.root.join(".handoffs"));
+    *r.aether.handoff_store.lock().unwrap() = Some(store);
+    r
+}
+
 fn wait_for_delivered_task(r: &Rig) -> String {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while std::time::Instant::now() < deadline {
@@ -4807,13 +4815,20 @@ fn wait_for_delivered_task(r: &Rig) -> String {
     panic!("no delivered task found in host log: {:?}", r.host.log.lock().unwrap());
 }
 
+fn read_delivered_handoff(r: &Rig) -> String {
+    let delivered = wait_for_delivered_task(r);
+    let path = delivered.split("Lee primero el handoff: ").nth(1).expect(&delivered).trim();
+    assert!(std::path::Path::new(path).starts_with(&r.t.root), "handoff outside the test directory: {path}");
+    std::fs::read_to_string(path).expect("handoff markdown written")
+}
+
 /// Real scenario: user attaches a screenshot (`[Imagen #1]`) and AETHER launches a mission with a handoff.
 /// The handoff file includes `## attached_images` mapping `[Imagen #1]` to AETHER's temp copy (never the original path),
 /// the confirmation card lists `Imágenes compartidas`, rejecting cleans up the temp copy, and approving delivers it.
 #[test]
 fn dispatch_mission_handoff_shares_turn_images_and_cleans_up_on_reject_or_discard() {
     let _shared_lock = SHARED_IMAGES_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let r = rig();
+    let r = rig_with_temp_handoffs();
     let source = std::env::temp_dir().join(format!("aether-mission-img-src-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&source).unwrap();
     let png = source.join("panel-plan-5.png");
@@ -4857,9 +4872,7 @@ fn dispatch_mission_handoff_shares_turn_images_and_cleans_up_on_reject_or_discar
     };
     let ok = r.aether.say("sí").unwrap().reply;
     assert!(ok.starts_with("Hecho."), "{ok}");
-    let delivered = wait_for_delivered_task(&r);
-    let handoff_path = delivered.split("Lee primero el handoff: ").nth(1).expect(&delivered).trim();
-    let handoff_md = std::fs::read_to_string(handoff_path).expect("handoff markdown written");
+    let handoff_md = read_delivered_handoff(&r);
     assert!(handoff_md.contains("## attached_images"), "{handoff_md}");
     assert!(handoff_md.contains(&format!("- [Imagen #1]: {approved_copy}")), "{handoff_md}");
     assert!(!handoff_md.contains("panel-plan-5.png"), "original user file name must not be leaked: {handoff_md}");
@@ -4924,7 +4937,7 @@ fn dispatch_mission_direct_and_start_agent_share_turn_images_by_temp_path() {
 #[test]
 fn follow_up_turn_forwards_previous_chat_image_from_history_only_when_referenced() {
     let _shared_lock = SHARED_IMAGES_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let r = rig();
+    let r = rig_with_temp_handoffs();
     let mut session = gentle_shell(&r, 5000);
     session.program = "claude".into();
     session.id = format!("hist-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
@@ -4984,10 +4997,9 @@ fn follow_up_turn_forwards_previous_chat_image_from_history_only_when_referenced
         let shared = parts.iter().find(|p| p.label == "Imágenes compartidas").expect("shared images part on follow-up mission");
         shared.text.strip_prefix("[Imagen #1] ").expect(&shared.text).to_owned()
     };
-    assert!(r.aether.say("sí").unwrap().reply.starts_with("Hecho."));
-    let delivered_mission = wait_for_delivered_task(&r);
-    let handoff_path = delivered_mission.split("Lee primero el handoff: ").nth(1).expect(&delivered_mission).trim();
-    let handoff_md = std::fs::read_to_string(handoff_path).expect("handoff markdown written");
+    let ok = r.aether.say("sí").unwrap().reply;
+    assert!(ok.starts_with("Hecho."), "{ok}");
+    let handoff_md = read_delivered_handoff(&r);
     assert!(handoff_md.contains(&format!("- [Imagen #1]: {mission_copy}")), "{handoff_md}");
     assert_eq!(std::fs::read(&mission_copy).unwrap(), bytes);
 
