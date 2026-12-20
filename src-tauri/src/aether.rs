@@ -530,8 +530,13 @@ fn with_paired_mission_confirmation<T>(plan: impl FnOnce() -> T) -> T {
 
 /// What to say to a new agent once it is ready.
 #[derive(Debug, Clone)]
-struct Followup { task: String, /// Delivered without the user's yes in this chat (so the autonomy switches still apply when it goes out).
-    automatic: bool }
+struct Followup {
+    task: String,
+    /// Delivered without the user's yes in this chat (so the autonomy switches still apply when it goes out).
+    automatic: bool,
+    /// Validated chat images to write into `t-<spawned_id>` and append by path when the agent spawns.
+    images: Vec<(usize, images::ImageInput)>,
+}
 
 mod launch_selection;
 mod sent_request;
@@ -566,6 +571,20 @@ impl Pending {
             Pending::Action { token, .. } => Some(token),
             Pending::LaunchApproval(_, inner) => inner.action_token(),
             _ => None,
+        }
+    }
+    fn shared_mission_key(&self) -> Option<String> {
+        match self {
+            Pending::Selection(s) => s.shared_mission_key(),
+            Pending::LaunchApproval(_, inner) => inner.shared_mission_key(),
+            Pending::Op { op: Op::Dispatch(m), .. } if !m.shared_images.is_empty() => Some(shared_images::mission_key(&m.id)),
+            Pending::Op { op: Op::Delegate(m), .. } if !m.mission.shared_images.is_empty() => Some(shared_images::mission_key(&m.mission.id)),
+            _ => None,
+        }
+    }
+    fn release_shared_images(&self) {
+        if let Some(key) = self.shared_mission_key() {
+            shared_images::release(&shared_images::base(), &key);
         }
     }
 }
@@ -626,8 +645,11 @@ pub struct Aether {
     /// model is told (`cut_note`), so it never takes AETHER's cut for a message the user sent incomplete.
     user_cut: AtomicUsize,
     /// The images this turn's message carried, already checked (`images::attach`), with their 0-based positions in it:
-    /// what `message_agent` shares with an agent by path (`shared_images`). Empty outside a turn that has them.
+    /// what `message_agent`, `start_agent` and `dispatch_mission` share with an agent by path (`shared_images`). Empty outside a turn that has them.
     turn_images: Mutex<Vec<(usize, images::ImageInput)>>,
+    /// Most recent accepted images of the active chat (keyed by conversation key), retained across turns so a follow-up
+    /// `dispatch_mission`, `start_agent`, or `message_agent` can still forward them from history by path.
+    chat_images: Mutex<Option<(Option<String>, Vec<(usize, images::ImageInput)>)>>,
     /// The code destination bound to the turn in progress (`CodeTarget`); only a turn's own read calls are held to it.
     code_target: Mutex<Option<TurnTarget>>,
     /// Continuations of ranged `read_file` calls (bounded and ephemeral; the model only holds an opaque id).
@@ -1865,6 +1887,9 @@ fn action_parts(p: &Proposal, label: &str, then: Option<&Followup>, note: Option
             parts.push(ConfirmPart::action(start_card(p, label, recommended)));
             let who = if p.action == "term_spawn" { clean(&p.payload, 40) } else { label.to_owned() };
             parts.push(ConfirmPart::prompt(format!("Tarea para {who}"), clean(&then.task, PROMPT_CHARS)));
+            if !then.images.is_empty() {
+                parts.push(ConfirmPart::data(SHARED_LABEL, shared_images::pending_card_lines(&then.images)));
+            }
         }
         (_, None) => parts.push(ConfirmPart::action(match note {
             Some(note) if p.action == "term_spawn" => format!("{}\nTarea: {note}", start_card(p, label, recommended)),
@@ -2130,7 +2155,7 @@ impl Aether {
         let roots = Arc::new(Mutex::new(None));
         let snapshot = snapshot::Snapshot::new(assistant.clone(), roots.clone());
         let project_state = project_state::ProjectState::new(assistant.clone(), runner.clone());
-        let engine = Arc::new(Self { me: OnceLock::new(), snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, github_ci: github_ci::GithubCi::new(), image_reading: Default::default(), mcp: mcp_tools::State::default(), computer: Default::default(), task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), prefetch: AtomicBool::new(!cfg!(test)), turn_edits: AtomicBool::new(false), user_cut: AtomicUsize::new(0), turn_images: Mutex::new(Vec::new()), code_target: Mutex::new(None), read_cursors: Default::default(), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), comparison_state: Mutex::default(), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), global_ops: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), backlog: Mutex::new(None), live_tasks: Mutex::new(Vec::new()), ledger: open_question::Ledger::default(), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), thread: thread::State::default(), last_options: Mutex::new(HashMap::new()), research_sessions: Mutex::new(HashMap::new()), memory_client: Mutex::new(None), #[cfg(test)] web_search_fake: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), mission_stops: Default::default(), mission_deliveries: Mutex::new(HashMap::new()), scheduled: deferred_integrate::Schedules::default(), pipelines: pipeline::State::default(), workbenches: workbench::State::default(), background: background::Jobs::default(), integrators: resolve::Integrators::default(), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), launch_ack: Mutex::new(Arc::new(dispatch::effective::system_ack)), call_in_flight: Mutex::new(None), skips: Mutex::new(SkipTally::default()), launch_note: Mutex::new(None), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None), #[cfg(test)] native_runner_for: Mutex::new(None), #[cfg(test)] force_envelope: AtomicBool::new(false) });
+        let engine = Arc::new(Self { me: OnceLock::new(), snapshot, project_state, projects: Arc::new(projects::State::default()), feed_coverage: Mutex::new(None), assistant, monitor, sink, runner, github_ci: github_ci::GithubCi::new(), image_reading: Default::default(), mcp: mcp_tools::State::default(), computer: Default::default(), task_wait, binding_wait: Mutex::new(task_wait * BINDING_WAIT_FACTOR), stop: Arc::new(AtomicBool::new(false)), plan: AtomicBool::new(false), prefetch: AtomicBool::new(!cfg!(test)), turn_edits: AtomicBool::new(false), user_cut: AtomicUsize::new(0), turn_images: Mutex::new(Vec::new()), chat_images: Mutex::new(None), code_target: Mutex::new(None), read_cursors: Default::default(), checkpoints: Mutex::new(edit::checkpoint::CheckpointStore::default_system()), handoff_store: Mutex::new(edit::handoff::HandoffStore::default_system()), comparison_state: Mutex::default(), #[cfg(test)] mock_mission_spawn: AtomicBool::new(false), #[cfg(test)] mock_check_failure: AtomicBool::new(false), delegation_reads: Mutex::new(Vec::new()), delegation_reason: Mutex::new(None), current_turn_id: Mutex::new(None), console_events: Mutex::new(None), failed_checks: Mutex::new(HashMap::new()), #[cfg(test)] run_timeout: Mutex::new(None), epoch: Arc::new(AtomicU64::new(0)), creates: Mutex::new(vec![]), global_ops: Mutex::new(vec![]), turn: Mutex::new(()), pending: Mutex::new(None), backlog: Mutex::new(None), live_tasks: Mutex::new(Vec::new()), ledger: open_question::Ledger::default(), select_launch_model: AtomicBool::new(false), launch_reset: AtomicU64::new(0), #[cfg(test)] launch_fixture: Mutex::new(None), last_engine: Mutex::new(None), latency: latency::State::default(), quota: Mutex::new(None), conversation: Mutex::new(None), thread: thread::State::default(), last_options: Mutex::new(HashMap::new()), research_sessions: Mutex::new(HashMap::new()), memory_client: Mutex::new(None), #[cfg(test)] web_search_fake: Mutex::new(None), memory_status: Mutex::new(Arc::new(Mutex::new(memory::status::Status::default()))), missions: Arc::new(Mutex::new(Vec::new())), mission_stops: Default::default(), mission_deliveries: Mutex::new(HashMap::new()), scheduled: deferred_integrate::Schedules::default(), pipelines: pipeline::State::default(), workbenches: workbench::State::default(), background: background::Jobs::default(), integrators: resolve::Integrators::default(), profile_source: Mutex::new(Arc::new(dispatch::control::system_profiles)), launch_ack: Mutex::new(Arc::new(dispatch::effective::system_ack)), call_in_flight: Mutex::new(None), skips: Mutex::new(SkipTally::default()), launch_note: Mutex::new(None), mission_epoch: Arc::new(AtomicU64::new(0)), settle: Mutex::new(dispatch::watch::Settle::default()), #[cfg(test)] transcript_roots: roots, #[cfg(test)] retained_get: Mutex::new(None), #[cfg(test)] native_runner_for: Mutex::new(None), #[cfg(test)] force_envelope: AtomicBool::new(false) });
         // C4 S8: a pipeline that had a step in flight when the app stopped is paused; nothing is launched by loading it.
         engine.recover_pipelines();
         // An encargo that had a mission in flight, or was deciding, is paused; nothing is launched by loading it.
@@ -2314,6 +2339,7 @@ impl Aether {
         self.launch_reset.fetch_add(1, Ordering::SeqCst);
         self.drop_pending();
         self.drop_backlog();
+        *self.chat_images.lock().unwrap() = None;
         self.ledger.clear();
         *self.comparison_state.lock().unwrap() = comparison::State::default();
         self.clear_offered_options();
@@ -2609,7 +2635,10 @@ impl Aether {
     fn take_pending(&self) -> Option<Pending> {
         let taken = self.pending.lock().unwrap().take();
         if let Some(token) = taken.as_ref().and_then(Pending::action_token) { self.assistant.reject_action(token); }
-        if let Some(pending) = &taken { self.note_closed("se descartó (cancelación, parada o una nueva petición)", pending); }
+        if let Some(pending) = &taken {
+            pending.release_shared_images();
+            self.note_closed("se descartó (cancelación, parada o una nueva petición)", pending);
+        }
         taken
     }
 
@@ -2672,8 +2701,9 @@ impl Aether {
         if user.is_empty() { return Err(AssistantError::new("no_context", "Escribe algo primero")); }
         let _latency = self.latency.start();
         let mut attached = images::attach(paths);
-        // Held for `message_agent` while this turn runs, and gone when it ends, however it ends.
-        *self.turn_images.lock().unwrap() = attached.ordinals.iter().copied().zip(attached.images.iter().cloned()).collect();
+        // Held for `message_agent`, `start_agent` and `dispatch_mission` while this turn runs, and gone when it ends.
+        let turn_attached: Vec<(usize, images::ImageInput)> = attached.ordinals.iter().copied().zip(attached.images.iter().cloned()).collect();
+        *self.turn_images.lock().unwrap() = turn_attached.clone();
         let _images = TurnImages(&self.turn_images);
         // Pin the conversation key and its temporary model for the complete turn.
         let key = self.conversation_key();
@@ -2689,6 +2719,14 @@ impl Aether {
             if engine.provider_for(id).is_none_or(|p| p.model() != *model) {
                 return Err(AssistantError::new("unknown_model",
                     "El modelo elegido para este chat no está disponible. Elige otro o usa /model --chat default."));
+            }
+        }
+        if !turn_attached.is_empty() {
+            *self.chat_images.lock().unwrap() = Some((key.clone(), turn_attached));
+        } else {
+            let mut slot = self.chat_images.lock().unwrap();
+            if slot.as_ref().is_some_and(|(saved_key, _)| *saved_key != key) {
+                *slot = None;
             }
         }
         let current_images = attached.images.len();
@@ -2738,6 +2776,18 @@ impl Aether {
                 let used = replay.iter().map(|image| image.bytes.len() as u64).sum::<u64>();
                 let rows = db.chat_media_between(chat, first.id, last.id, images::MAX_IMAGES.saturating_sub(current_images),
                     images::MAX_TOTAL_BYTES.saturating_sub(used)).unwrap_or_default();
+                if current_images == 0 {
+                    if let Some(latest_turn) = rows.iter().map(|r| r.user_turn).max() {
+                        let mut latest: Vec<(usize, images::ImageInput)> = rows.iter()
+                            .filter(|r| r.user_turn == latest_turn)
+                            .map(|r| (r.ordinal, r.image.clone()))
+                            .collect();
+                        latest.sort_by_key(|(ordinal, _)| *ordinal);
+                        *self.chat_images.lock().unwrap() = Some((key.clone(), latest));
+                    } else {
+                        *self.chat_images.lock().unwrap() = None;
+                    }
+                }
                 for row in rows {
                     historical.push((row.user_turn, row.ordinal));
                     replay.push(row.image);
@@ -2989,6 +3039,7 @@ impl Aether {
             Answer::Other => {
                 drop(slot);
                 if let Some(token) = pending.action_token() { self.assistant.reject_action(token); }
+                pending.release_shared_images();
                 self.note_closed("se descartó porque el usuario escribió otra cosa en vez de «sí» o «no»", &pending);
                 // What waited behind the question goes with it: nothing queued runs, and the model reads what was left.
                 self.close_backlog();
@@ -3005,6 +3056,7 @@ impl Aether {
             Answer::No => {
                 drop(slot);
                 if let Some(token) = pending.action_token() { self.assistant.reject_action(token); }
+                pending.release_shared_images();
                 self.note_closed("el usuario dijo «no»", &pending);
                 // A «no» cancels the task it answers, not the ones queued behind it. If the question already
                 // expired, queued/dependent actions close while independent consultations remain answerable.
@@ -3113,6 +3165,7 @@ impl Aether {
         let _transport = match &pending { Pending::Op { transport, .. } => Some(crate::persistence::transport_scope(transport)), _ => None };
         if now > pending.expires_at() {
             if let Some(token) = pending.action_token() { self.assistant.reject_action(token); }
+            pending.release_shared_images();
             return "Pasó más de un minuto, así que no lo hice. Pídemelo otra vez.".to_owned();
         }
         if let Pending::LaunchApproval(_, inner) = pending { return self.run_pending(*inner, confirmation, now, ran); }
@@ -3131,8 +3184,10 @@ impl Aether {
                     let mut msg = format!("Hecho. {}", out.message);
                     if proposal.launch.profile.is_some() { msg.push_str(" Perfil solicitado; el arranque no confirma su enlace ni ejecución."); }
                     if let (Some(then), Some(id)) = (then, out.spawned) {
-                        self.deliver_later(id, then.task, then.automatic);
-                        msg.push_str(" Le paso la tarea en cuanto esté listo.");
+                        match self.deliver_followup(id, then, None) {
+                            Ok(()) => msg.push_str(" Le paso la tarea en cuanto esté listo."),
+                            Err(why) => msg.push_str(&format!(" {why}")),
+                        }
                     }
                     msg
                 }
@@ -3174,6 +3229,11 @@ impl Aether {
                     }
                 }
                 Err(why) => {
+                    match &op {
+                        Op::Dispatch(m) if !m.shared_images.is_empty() => shared_images::release(&shared_images::base(), &shared_images::mission_key(&m.id)),
+                        Op::Delegate(m) if !m.mission.shared_images.is_empty() => shared_images::release(&shared_images::base(), &shared_images::mission_key(&m.mission.id)),
+                        _ => {}
+                    }
                     if matches!(op, Op::Run(_)) {
                         why
                     } else {
@@ -4728,13 +4788,13 @@ impl Aether {
             "memory_status" => self.memory_status_tool(call),
             "memory_projects" => self.memory_projects_tool(call, budget),
             "memory_search" | "memory_context" | "memory_observation" => self.memory_tool(call, budget),
-            "message_agent" => self.message_agent(call),
+            "message_agent" => self.message_agent_with_origin(call, false, original),
             "stop_agent" => self.stop_agent(call),
             "terminal_agents" => self.terminal_agents(call, budget),
             live_test_tools::PLAN_TOOL => self.live_test_plan(call),
             live_test_tools::STATUS_TOOL => self.live_test_status(call, budget),
             "live_test_note" => self.live_test_note(call),
-            "start_agent" => self.start_agent_impl(call, LaunchAuthorization::Proposal, require_start_confirmation),
+            "start_agent" => self.start_agent_impl(call, LaunchAuthorization::Proposal, require_start_confirmation, original),
             "recommend_agent" => self.recommend_agent(call),
             "dispatch_mission" => {
                 let exact = original.filter(|text| {
@@ -4748,7 +4808,7 @@ impl Aether {
                 });
                 match exact {
                     Some(text) => self.dispatch_chat_handoff(call, text),
-                    None => self.dispatch_mission(call),
+                    None => self.dispatch_mission_with_origin(call, original),
                 }
             },
             "dispatch_pipeline" => self.dispatch_pipeline_tool(call),
@@ -4995,7 +5055,9 @@ impl Aether {
             Ok(done) => {
                 self.drop_pending();
                 self.emit(AetherEvent::Tool { tool: raw.action, ok: true, summary: clean(&p.target_label, 120) });
-                if let (Some(then), Some(id)) = (then, done.spawned) { self.deliver_later(id, then.task, false); }
+                if let (Some(then), Some(id)) = (then, done.spawned) {
+                    let _ = self.deliver_followup(id, then, Some(false));
+                }
                 let profile_note = if raw.launch.profile.is_some() { " Perfil solicitado; el arranque no confirma su enlace ni ejecución." } else { "" };
                 ToolOutcome::Result(format!("done: {}{profile_note}", done.message))
             }
@@ -5007,10 +5069,65 @@ impl Aether {
     /// in a guarded saved project reuses the audited single-use path without a second yes. Other scopes/tasks retain
     /// confirmation. Model calls and an explicitly empty task still get the task question (`first_task`).
     fn start_agent_with(&self, call: &Call, authorization: LaunchAuthorization) -> ToolOutcome {
-        self.start_agent_impl(call, authorization, false)
+        self.start_agent_impl(call, authorization, false, None)
     }
 
-    fn start_agent_impl(&self, call: &Call, authorization: LaunchAuthorization, require_confirmation: bool) -> ToolOutcome {
+    pub(in crate::aether) fn call_image_context(call: &Call, original: Option<&str>) -> String {
+        let mut parts = Vec::new();
+        if let Some(orig) = original { parts.push(orig.to_owned()); }
+        for key in ["task", "text"] {
+            let val = call.text(key);
+            if !val.is_empty() { parts.push(val); }
+        }
+        for ptr in ["/instruction/objective", "/instruction/context", "/handoff/objective", "/handoff/context"] {
+            if let Some(s) = call.args.pointer(ptr).and_then(|v| v.as_str()) {
+                if !s.is_empty() { parts.push(s.to_owned()); }
+            }
+        }
+        parts.join("\n")
+    }
+
+    /// Validated chat images to forward with an agent launch or message: always this turn's images when present;
+    /// in follow-up turns, the active chat's latest images when explicitly requested or referenced by the message/call.
+    pub(in crate::aether) fn images_for_agent(&self, call: &Call, reference_text: &str) -> Vec<(usize, images::ImageInput)> {
+        let current = self.turn_images.lock().unwrap().clone();
+        if !current.is_empty() { return current; }
+        if !call.flag("include_images") && !shared_images::text_references_images(reference_text) {
+            return Vec::new();
+        }
+        let key = self.conversation_key();
+        self.chat_images.lock().unwrap().as_ref()
+            .filter(|(saved_key, imgs)| *saved_key == key && !imgs.is_empty())
+            .map(|(_, imgs)| imgs.clone())
+            .unwrap_or_default()
+    }
+
+    pub(in crate::aether) fn pending_mission_image_keys(&self) -> Vec<String> {
+        let now = crate::collector::now_ms();
+        self.pending.lock().unwrap().as_ref()
+            .filter(|p| p.expires_at() >= now)
+            .and_then(Pending::shared_mission_key)
+            .into_iter()
+            .collect()
+    }
+
+    fn deliver_followup(&self, hosted: String, then: Followup, automatic_override: Option<bool>) -> Result<(), String> {
+        let automatic = automatic_override.unwrap_or(then.automatic);
+        if then.images.is_empty() {
+            self.deliver_later(hosted, then.task, automatic);
+            return Ok(());
+        }
+        let shared = self.share_images(&format!("t-{hosted}"), &then.images)?;
+        let task = shared_images::forwarded_text(&crate::assistant::actions::clean_message(&then.task), &shared);
+        if task.chars().count() > crate::assistant::actions::MAX_PAYLOAD_CHARS {
+            for s in &shared { let _ = std::fs::remove_file(&s.path); }
+            return Err(format!("la tarea con las rutas de las imágenes supera {} caracteres; no se envió la tarea inicial", crate::assistant::actions::MAX_PAYLOAD_CHARS));
+        }
+        self.deliver_later(hosted, task, automatic);
+        Ok(())
+    }
+
+    fn start_agent_impl(&self, call: &Call, authorization: LaunchAuthorization, require_confirmation: bool, original: Option<&str>) -> ToolOutcome {
         let always_ask = authorization == LaunchAuthorization::Typed;
         let epoch = self.launch_epoch();
         let explicit = match self.explicit_no_task("start_agent", call) { Ok(explicit) => explicit, Err(refused) => return refused };
@@ -5023,6 +5140,24 @@ impl Aether {
                 Err(refused) => return refused,
             }
         };
+        let images = if task.is_some() {
+            self.images_for_agent(call, &Self::call_image_context(call, original))
+        } else {
+            Vec::new()
+        };
+        if let Some(task_text) = &task {
+            if !images.is_empty() {
+                let prepared = edit::handoff::with_task_done_instruction(task_text.clone());
+                // Worst-case per-image expansion: `<base>/<key>/aether-image-<N>-<8hex>.<ext>` + `[Imagen #N] ; `
+                // where `key` is at most `t-` + 64 chars (66) and filename+prefix+separators <= 50 chars.
+                let path_budget = shared_images::base().to_string_lossy().chars().count() + 116;
+                let estimated = prepared.chars().count() + 140 + images.len() * path_budget;
+                if estimated > crate::assistant::actions::MAX_PAYLOAD_CHARS {
+                    return self.refuse("start_agent", &format!("la tarea con las rutas de las imágenes supera {} caracteres; acórtala", crate::assistant::actions::MAX_PAYLOAD_CHARS));
+                }
+            }
+        }
+        let has_images = !images.is_empty();
         let (model, effort, profile) = (call.text("model"), call.text("effort"), call.text("profile"));
         // A model with no program says which program serves it ("opus" is Claude Code, "astra" is Codex).
         let program = match (call.text("program"), model.trim()) {
@@ -5039,7 +5174,7 @@ impl Aether {
             payload: program, explanation: "Pedido por el usuario en el chat".into(),
             launch: LaunchOptions { model: choice(model), effort: choice(effort), profile: choice(profile), shared_cargo_target: true },
         };
-        let followup = |task| Followup { task: edit::handoff::with_task_done_instruction(task), automatic: false };
+        let followup = |task| Followup { task: edit::handoff::with_task_done_instruction(task), automatic: false, images: images.clone() };
         // A model's explicit no-task launch never skips the yes: only the user's own typed command does.
         if authorization == LaunchAuthorization::Proposal && self.select_launch_model.load(Ordering::SeqCst) {
             let p = match self.assistant.check_launch(&raw) { Ok(p) => p, Err(e) => return self.refuse("start_agent", &e.message) };
@@ -5051,7 +5186,7 @@ impl Aether {
         }
         // A folder the user approved for starts before (`actions::folders`) counts here as a saved one; missions do not use it.
         let folder = call.text("folder");
-        let typed_safe = authorization == LaunchAuthorization::Typed && danger.is_empty() && !explicit
+        let typed_safe = !has_images && authorization == LaunchAuthorization::Typed && danger.is_empty() && !explicit
             && (without_task || policy::is_task_text(&call.text("task")))
             && (self.saved_local_folder(&folder) || self.assistant.approved_launch_folder(&folder).is_some());
         // C3: a cap reached makes a launch AETHER would start alone ask instead; the typed one only carries the note.
@@ -5068,7 +5203,7 @@ impl Aether {
         let notes = [budget.exceeded.clone(), budget.notes.clone()].into_iter().flatten().collect::<Vec<_>>().join("\n");
         match task {
             Some(task) => self.act_noted(raw, Some(followup(task)), danger,
-                confirm_only || always_ask || require_confirmation || call.args.get("live_run_id").is_some() || budget.exceeded.is_some(), (!notes.is_empty()).then_some(notes.as_str())),
+                has_images || confirm_only || always_ask || require_confirmation || call.args.get("live_run_id").is_some() || budget.exceeded.is_some(), (!notes.is_empty()).then_some(notes.as_str())),
             None => self.act_noted(raw, None, danger, true, Some(NO_TASK)),
         }
     }
@@ -5103,8 +5238,10 @@ impl Aether {
             let mut text = format!("{}: {}", if done.status == "ok" { "done" } else { "failed" }, done.message);
             if raw.launch.profile.is_some() { text.push_str(" Perfil solicitado; el arranque no confirma su enlace ni ejecución."); }
             if let (Some(then), Some(id)) = (then, done.spawned) {
-                self.deliver_later(id, then.task, true);
-                text.push_str(" (the first instruction will be delivered when the agent is ready)");
+                match self.deliver_followup(id, then, Some(true)) {
+                    Ok(()) => text.push_str(" (the first instruction will be delivered when the agent is ready)"),
+                    Err(why) => text.push_str(&format!(" ({why})")),
+                }
             }
             if let Some(note) = note { text.push('\n'); text.push_str(note); }
             return ToolOutcome::Result(text);

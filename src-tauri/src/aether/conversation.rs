@@ -275,6 +275,7 @@ impl Aether {
         let removed_ids: Vec<i64> = removed.iter().map(|turn| turn.id).collect();
         super::continuous::remove_undone_pins(&memory, &bound.current, &removed_ids);
         self.thread.portable.clear(Some(&bound.current));
+        *self.chat_images.lock().unwrap() = None;
         let remaining = memory.conversation_turns(&bound.current, crate::persistence::CONVERSATION_SUMMARY_WINDOW);
         super::continuous::rebuild(&memory, &bound.current, &remaining);
 

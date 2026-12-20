@@ -106,6 +106,7 @@ fn mission(plan: Plan) -> Mission {
                 objective: "test".into(),
                 why: "fixture".into(),
             }),
+            shared_images: Vec::new(),
         },
         hosted: String::new(),
         started_ms: 1,

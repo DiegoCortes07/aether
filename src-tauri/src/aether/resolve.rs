@@ -118,7 +118,7 @@ impl Aether {
         })?;
         if plan.commit_base != tip { return Err("la rama de la misión cambió; vuelve a pedir /resolve".into()); }
         let mission = tools::MissionRequest { id, plan, program: pick.program, label: pick.label, reason: pick.reason,
-            task: TASK.into(), note: None, launch: LaunchOptions::default(), recommended: None, in_words: false, motive: None };
+            task: TASK.into(), note: None, launch: LaunchOptions::default(), recommended: None, in_words: false, motive: None, shared_images: Vec::new() };
         Ok(Request { original: m.request.id, slug: p.slug.clone(), source, base, ancestor, files, diff, mission })
     }
 

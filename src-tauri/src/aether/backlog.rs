@@ -23,23 +23,333 @@ const TASK_CHARS: usize = 160;
 /// Full clause budget kept for continuation prompts so long questions are not cut before the model reads them.
 const STEP_FULL_CHARS: usize = 600;
 
-/// Sequence words inside quoted instructions or code are content of the enclosing step.
-fn request_words(request: &str) -> Vec<(usize, &str, bool)> {
-    let mut quote = None;
-    request.split_whitespace().map(|word| {
-        let outside = quote.is_none();
-        for c in word.chars() {
-            if quote == Some(c) { quote = None; }
-            else if quote.is_none() {
-                quote = match c { '«' => Some('»'), '“' => Some('”'), '"' | '`' => Some(c), _ => None };
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QuoteDelimiter {
+    Char(char),
+    Fence,
+}
+
+fn has_closing_single_quote(rest: &str) -> bool {
+    let mut chars = rest.chars().peekable();
+    let mut prev: Option<char> = None;
+    while let Some(c) = chars.next() {
+        let next = chars.peek().copied();
+        if c == '\'' && !(prev.is_some_and(char::is_alphanumeric) && next.is_some_and(char::is_alphanumeric)) {
+            return true;
+        }
+        prev = Some(c);
+    }
+    false
+}
+
+/// Walks `text` tracking quoted spans (`«»`, `“”`, `‘’`, `"..."`, `'...'` excluding contractions/possessives,
+/// inline `` `...` ``, and fenced ```` ```...``` ```` blocks). Calls `visit(byte_idx, ch, outside)`.
+fn scan_quotes(text: &str, mut visit: impl FnMut(usize, char, bool)) {
+    let mut state: Option<QuoteDelimiter> = None;
+    let mut prev: Option<char> = None;
+    let mut iter = text.char_indices().peekable();
+    while let Some((idx, c)) = iter.next() {
+        let rest = &text[idx + c.len_utf8()..];
+        if c == '`' && rest.starts_with("``") {
+            visit(idx, c, false);
+            if let Some((i2, c2)) = iter.next() { visit(i2, c2, false); }
+            if let Some((i3, c3)) = iter.next() { visit(i3, c3, false); }
+            while iter.peek().is_some_and(|&(_, ch)| ch == '`') {
+                if let Some((inext, cnext)) = iter.next() { visit(inext, cnext, false); }
+            }
+            state = match state {
+                Some(QuoteDelimiter::Fence) => None,
+                None => Some(QuoteDelimiter::Fence),
+                other => other,
+            };
+            prev = Some('`');
+            continue;
+        }
+        let next = iter.peek().map(|&(_, ch)| ch);
+        match state {
+            Some(QuoteDelimiter::Fence) => visit(idx, c, false),
+            Some(QuoteDelimiter::Char('\'')) => {
+                visit(idx, c, false);
+                if c == '\'' && !(prev.is_some_and(char::is_alphanumeric) && next.is_some_and(char::is_alphanumeric)) {
+                    state = None;
+                }
+            }
+            Some(QuoteDelimiter::Char(close)) => {
+                visit(idx, c, false);
+                if c == close { state = None; }
+            }
+            None => {
+                let opening = match c {
+                    '«' => Some('»'),
+                    '“' => Some('”'),
+                    '‘' => Some('’'),
+                    '"' | '`' => Some(c),
+                    '\'' if !prev.is_some_and(char::is_alphanumeric)
+                        && next.is_some_and(|n| !n.is_whitespace())
+                        && has_closing_single_quote(rest) => Some('\''),
+                    _ => None,
+                };
+                if let Some(close) = opening {
+                    visit(idx, c, false);
+                    state = Some(QuoteDelimiter::Char(close));
+                } else {
+                    visit(idx, c, true);
+                }
             }
         }
-        (word.as_ptr() as usize - request.as_ptr() as usize, word, outside)
-    }).collect()
+        prev = Some(c);
+    }
+}
+
+/// Sequence words inside quoted instructions or code are content of the enclosing step.
+fn request_words(request: &str) -> Vec<(usize, &str, bool)> {
+    let mut words = Vec::new();
+    let mut start: Option<usize> = None;
+    let mut any_outside = false;
+    let mut started_outside = false;
+    scan_quotes(request, |idx, c, outside| {
+        if c.is_whitespace() {
+            if let Some(from) = start.take() {
+                words.push((from, &request[from..idx], started_outside && any_outside));
+                any_outside = false;
+                started_outside = false;
+            }
+        } else {
+            if start.is_none() {
+                start = Some(idx);
+                started_outside = outside;
+            }
+            if outside { any_outside = true; }
+        }
+    });
+    if let Some(from) = start {
+        words.push((from, &request[from..], started_outside && any_outside));
+    }
+    words
+}
+
+enum RequestShape<'a> {
+    Plain(&'a str),
+    WithMaterial { instruction: &'a str },
+    PastedDocument,
+}
+
+fn starts_with_numbered_item(text: &str) -> bool {
+    let Some(first) = text.split_whitespace().next() else { return false };
+    first.strip_suffix('.').or_else(|| first.strip_suffix(')'))
+        .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+}
+
+fn starts_with_sequence_marker(text: &str) -> bool {
+    let lower = text.trim_start().to_lowercase();
+    let mut words = lower.split(|c: char| !c.is_alphabetic()).filter(|w| !w.is_empty());
+    let Some(first) = words.next() else { return false };
+    let second = words.next().unwrap_or("");
+    let third = words.next().unwrap_or("");
+    if matches!(first, "y" | "and") {
+        return matches!(second, "luego" | "después" | "despues" | "finalmente" | "then" | "finally")
+            || matches!((second, third), ("a", "continuación" | "continuacion") | ("por", "último" | "ultimo") | ("after", "that"));
+    }
+    matches!(first, "luego" | "después" | "despues" | "finalmente" | "then" | "finally")
+        || matches!((first, second), ("a", "continuación" | "continuacion") | ("por", "último" | "ultimo") | ("after", "that"))
+}
+
+fn starts_with_sequence_or_list_marker(text: &str) -> bool {
+    if starts_with_numbered_item(text) || starts_with_sequence_marker(text) { return true; }
+    let lower = text.trim_start().to_lowercase();
+    let mut words = lower.split(|c: char| !c.is_alphabetic()).filter(|w| !w.is_empty());
+    let Some(first) = words.next() else { return false };
+    let second = words.next().unwrap_or("");
+    matches!(first,
+        "y" | "and" | "pero" | "but" | "however" | "aunque"
+        | "también" | "tambien" | "además" | "ademas" | "aparte" | "also" | "besides" | "btw"
+    ) || matches!((first, second), ("sin", "embargo") | ("por", "cierto") | ("otra", "cosa") | ("by", "the"))
+}
+
+fn has_material_cue(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    for phrase in [
+        "aquí tienes", "aqui tienes", "acá tienes", "aca tienes", "aquí está", "aqui esta", "aquí va", "aqui va",
+        "te paso", "te dejo", "te pego", "te comparto", "te mando", "te envío", "te envio", "te copio",
+        "toda la data", "la data", "esta data", "estos datos", "los datos", "esta info",
+        "esta información", "esta informacion", "este texto", "el texto", "este documento", "el documento",
+        "este doc", "este correo", "este email", "este mail", "este mensaje", "este log", "estos logs",
+        "este error", "este stack", "este código", "este codigo", "estos requisitos", "estas reglas",
+        "las bases", "este artículo", "este articulo", "este post", "esta página", "esta pagina",
+        "este json", "este yaml", "este html", "este diff", "esta conversación", "esta conversacion",
+        "este transcript", "con la siguiente misión", "con la siguiente mision", "con esta misión",
+        "con esta mision", "con esta tarea", "con este brief", "con estos requisitos", "con estas instrucciones",
+        "la siguiente misión", "la siguiente mision",
+        "lee esto", "revisa esto", "mira esto", "checa esto", "chequea esto",
+        "qué opinas de esto", "que opinas de esto", "opina sobre esto", "de qué trata", "de que trata",
+        "todo esto", "lo de arriba",
+        "here is", "here's", "here are", "attached is", "below is", "pasted below",
+        "the following text", "the following document", "the following data", "the following log",
+        "the following error", "the following code", "the following requirements",
+        "this text", "this document", "this doc", "this email", "this message", "this log",
+        "this error", "this code", "these requirements", "these rules", "this article",
+        "read this", "review this", "check this", "look at this", "what do you think of this",
+        "with this brief", "with these requirements", "with the following requirements",
+        "above text", "the above", "tl;dr",
+    ] {
+        if lower.contains(phrase) { return true; }
+    }
+    lower.split(|c: char| !c.is_alphabetic()).filter(|w| !w.is_empty()).any(|w| {
+        matches!(w,
+            "resume" | "resúmeme" | "resumeme" | "resúmelo" | "resumelo" | "resúmemelo" | "resumemelo"
+            | "resumir" | "resumen" | "síntesis" | "sintesis"
+            | "explica" | "explícame" | "explicame" | "explícamelo" | "explicamelo" | "explicar"
+            | "analiza" | "analízame" | "analizame" | "analízalo" | "analizalo" | "analizar"
+            | "traduce" | "tradúceme" | "traduceme" | "tradúcelo" | "traducelo" | "traducir"
+            | "reescribe" | "reescribir" | "parafrasea" | "formatea" | "extrae" | "extraer"
+            | "summarize" | "summarise" | "summary" | "tldr" | "explain" | "analyze" | "analyse"
+            | "translate" | "rewrite" | "paraphrase" | "proofread" | "reformat" | "extract" | "condense" | "digest"
+        )
+    })
+}
+
+fn is_bullet_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    ["- ", "* ", "• ", "◦ ", "▪ "].iter().any(|p| trimmed.starts_with(p))
+}
+
+fn is_doc_label_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    let lower = trimmed.to_lowercase();
+    trimmed.starts_with("# ") || trimmed.starts_with("## ") || trimmed.starts_with("### ")
+        || ["note:", "nota:", "important:", "warning:", "tip:", "category ", "example:", "title:",
+            "subject:", "from:", "date:", "error:", "info ", "warn ", "traceback", "what to "]
+            .iter().any(|p| lower.starts_with(p))
+}
+
+fn count_unquoted_sentences(text: &str) -> usize {
+    let words = request_words(text);
+    words.iter().filter(|&&(_, w, outside)| outside && w.ends_with(['.', '?', '!'])).count()
+}
+
+fn has_strong_document_structure(text: &str) -> bool {
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if text.contains("```") { return true; }
+    if lines.iter().any(|l| is_doc_label_line(l)) { return true; }
+    if lines.iter().filter(|l| is_bullet_line(l)).count() >= 2 { return true; }
+    if lines.iter().filter(|l| l.starts_with("> ")).count() >= 2 { return true; }
+    if (text.contains("\n\n") || text.contains("\r\n\r\n")) && text.chars().count() >= 200 { return true; }
+    false
+}
+
+fn looks_like_pasted_material(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() { return false; }
+    let lines: Vec<&str> = trimmed.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if lines.len() >= 2 && lines.iter().skip(1).any(|l| starts_with_sequence_marker(l) || starts_with_numbered_item(l)) {
+        if !has_strong_document_structure(trimmed) { return false; }
+    }
+    if has_strong_document_structure(trimmed) { return true; }
+    let chars = trimmed.chars().count();
+    let sentences = count_unquoted_sentences(trimmed);
+    (chars >= 180 && (sentences >= 2 || lines.len() >= 2)) || (lines.len() >= 3 && chars >= 100)
+}
+
+fn find_material_colon(request: &str) -> Option<usize> {
+    let mut found = None;
+    scan_quotes(request, |idx, c, outside| {
+        if found.is_none() && outside && c == ':' {
+            let after = &request[idx + 1..];
+            if after.chars().next().is_some_and(char::is_whitespace) {
+                found = Some(idx);
+            }
+        }
+    });
+    let idx = found?;
+    let head = request[..idx].trim();
+    if head.is_empty() || head.contains('\n') || head.chars().count() > 240 {
+        return None;
+    }
+    Some(idx)
+}
+
+fn classify_request_shape(request: &str) -> RequestShape<'_> {
+    let trimmed = request.trim();
+    if trimmed.is_empty() { return RequestShape::Plain(trimmed); }
+
+    // 1. Single-line instruction lead-in followed by `:` + attached material.
+    if let Some(colon) = find_material_colon(trimmed) {
+        let head = trimmed[..colon].trim();
+        let tail = trimmed[colon + 1..].trim();
+        if !head.is_empty() && !tail.is_empty() {
+            let sequenced_tail = !has_strong_document_structure(tail) && starts_with_sequence_or_list_marker(tail);
+            let short_inline_launch = !tail.contains('\n')
+                && tail.chars().count() < 120
+                && explicit_chain_launches_raw(tail) > 0;
+            if !sequenced_tail && !short_inline_launch && (has_material_cue(head) || looks_like_pasted_material(tail)) {
+                return RequestShape::WithMaterial { instruction: head };
+            }
+        }
+    }
+
+    // 2. Instruction line followed by newline(s) + pasted block (without colon).
+    if let Some((first_line, rest)) = trimmed.split_once('\n') {
+        let head = first_line.trim();
+        let tail = rest.trim();
+        if !head.is_empty() && !tail.is_empty()
+            && head.chars().count() <= 240
+            && !starts_with_numbered_item(head)
+            && !starts_with_sequence_or_list_marker(tail)
+            && (has_material_cue(head) || looks_like_pasted_material(tail))
+        {
+            return RequestShape::WithMaterial { instruction: head };
+        }
+    }
+
+    // 3. Pasted block followed by a short trailing instruction paragraph/line.
+    if let Some(split_pos) = trimmed.rfind("\n\n").or_else(|| trimmed.rfind('\n')) {
+        let head_block = trimmed[..split_pos].trim();
+        let tail_line = trimmed[split_pos..].trim();
+        if !head_block.is_empty() && !tail_line.is_empty()
+            && !tail_line.contains('\n')
+            && tail_line.chars().count() <= 220
+            && !starts_with_sequence_or_list_marker(tail_line)
+            && has_material_cue(tail_line)
+            && looks_like_pasted_material(head_block)
+        {
+            return RequestShape::WithMaterial { instruction: tail_line };
+        }
+    }
+
+    // 4. Bare pasted multi-line document with structural markers and no explicit sequence lines.
+    let lines: Vec<&str> = trimmed.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if lines.len() >= 3
+        && !starts_with_numbered_item(lines[0])
+        && !lines.iter().skip(1).any(|l| starts_with_sequence_marker(l))
+        && has_strong_document_structure(trimmed)
+    {
+        return RequestShape::PastedDocument;
+    }
+
+    RequestShape::Plain(trimmed)
 }
 
 /// Only explicit sequence markers divide a request; numbers elsewhere (such as «crea 2 agentes») do not.
 pub(super) fn split_chained_request(request: &str) -> Vec<String> {
+    match classify_request_shape(request) {
+        RequestShape::Plain(text) => split_chained_request_raw(text),
+        RequestShape::WithMaterial { instruction } => {
+            let parts = split_chained_request_raw(instruction);
+            if parts.len() > 1 {
+                parts
+            } else {
+                let whole = clean_clause(request);
+                if whole.is_empty() { Vec::new() } else { vec![whole.to_owned()] }
+            }
+        }
+        RequestShape::PastedDocument => {
+            let whole = clean_clause(request);
+            if whole.is_empty() { Vec::new() } else { vec![whole.to_owned()] }
+        }
+    }
+}
+
+fn split_chained_request_raw(request: &str) -> Vec<String> {
     fn clause(text: &str) -> &str {
         text.trim_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ':' | '.'))
     }
@@ -49,7 +359,9 @@ pub(super) fn split_chained_request(request: &str) -> Vec<String> {
     for &(start, word, outside) in &words {
         if !outside { continue; }
         let marker = word.strip_suffix(')').or_else(|| word.strip_suffix('.'));
-        if marker.and_then(|n| n.parse::<usize>().ok()) == Some(expected) && (expected != 1 || start == 0 || request[..start].trim().is_empty()) {
+        if marker.and_then(|n| n.parse::<usize>().ok()) == Some(expected)
+            && (expected != 1 || start == 0 || request[..start].trim().is_empty() || request[..start].trim_end().ends_with(':'))
+        {
             numbered.push((start, start + word.len()));
             expected += 1;
         }
@@ -118,9 +430,8 @@ pub(super) fn split_chained_request(request: &str) -> Vec<String> {
     parts
 }
 
-/// Only the user's own explicit launch clauses can justify extra launches after a chain nudge.
-pub(super) fn explicit_chain_launches(request: &str) -> usize {
-    split_chained_request(request).iter().filter(|step| {
+fn count_explicit_launches(steps: &[String]) -> usize {
+    steps.iter().filter(|step| {
         let lower = step.to_lowercase();
         let mut words = lower.split(|c: char| !c.is_alphabetic() && c != '-').filter(|word| !word.is_empty());
         if !matches!(words.next(), Some("lanza" | "inicia" | "crea" | "abre" | "arranca" | "start" | "launch" | "create" | "spawn" | "dispatch")) {
@@ -129,6 +440,15 @@ pub(super) fn explicit_chain_launches(request: &str) -> usize {
         let object = words.find(|word| !matches!(*word, "un" | "una" | "el" | "la" | "otro" | "otra" | "a" | "an" | "the" | "another"));
         matches!(object, Some("agente" | "misión" | "mision" | "agent" | "mission" | "claude" | "codex" | "agy" | "opencode" | "gentle-shell"))
     }).count()
+}
+
+fn explicit_chain_launches_raw(request: &str) -> usize {
+    count_explicit_launches(&split_chained_request_raw(request))
+}
+
+/// Only the user's own explicit launch clauses can justify extra launches after a chain nudge.
+pub(super) fn explicit_chain_launches(request: &str) -> usize {
+    count_explicit_launches(&split_chained_request(request))
 }
 
 pub(super) fn clean_steps(items: impl IntoIterator<Item = String>) -> Vec<String> {
@@ -176,7 +496,11 @@ fn first_word_lower(text: &str) -> String {
 }
 
 fn has_unquoted_question_mark(text: &str) -> bool {
-    request_words(text).into_iter().any(|(_, word, outside)| outside && word.contains('?'))
+    let mut found = false;
+    scan_quotes(text, |_, c, outside| {
+        if outside && c == '?' { found = true; }
+    });
+    found
 }
 
 /// Strip leading discourse and conversational openers («hola», «por favor», «solo», «aparte», «también», …) when classifying intent.
@@ -217,11 +541,15 @@ fn is_action_verb_word(word: &str) -> bool {
         | "arranca" | "arrancar" | "abre" | "abrir" | "genera" | "generar" | "generas"
         | "borra" | "borrar" | "elimina" | "eliminar" | "oculta" | "ocultar"
         | "edita" | "editar" | "modifica" | "modificar" | "corrige" | "corregir"
+        | "cambia" | "cambiar" | "arregla" | "arreglar" | "actualiza" | "actualizar"
+        | "quita" | "quitar" | "haz" | "hacer" | "escribe" | "escribir" | "aplica" | "aplicar"
+        | "reinicia" | "reiniciar" | "manda" | "mandar"
         | "ejecuta" | "ejecutar" | "corre" | "correr" | "detén" | "deten" | "detener"
         | "para" | "parar" | "envía" | "envia" | "enviar" | "dile" | "pon" | "deja"
         | "encarga" | "encárgale" | "encargale" | "mergea" | "integra" | "publica"
         | "start" | "launch" | "create" | "spawn" | "dispatch" | "open"
         | "delete" | "hide" | "edit" | "fix" | "run" | "stop" | "send" | "merge" | "push"
+        | "change" | "update" | "remove" | "write" | "apply" | "restart"
     )
 }
 
@@ -238,11 +566,18 @@ fn is_action_imperative(text: &str) -> bool {
     matches!(first,
         "crea" | "lanza" | "inicia" | "despacha" | "arranca" | "abre" | "genera"
         | "borra" | "elimina" | "oculta" | "edita" | "modifica" | "corrige"
+        | "cambia" | "arregla" | "actualiza" | "quita"
+        | "haz" | "escribe" | "aplica" | "reinicia" | "manda"
         | "ejecuta" | "corre" | "detén" | "deten" | "envía" | "envia" | "dile"
         | "pon" | "deja" | "encarga" | "encárgale" | "encargale" | "mergea" | "integra" | "publica"
         | "start" | "launch" | "create" | "spawn" | "dispatch" | "open"
         | "delete" | "hide" | "edit" | "fix" | "run" | "stop" | "send" | "merge" | "push"
+        | "change" | "update" | "remove" | "write" | "apply" | "restart"
     )
+}
+
+fn is_explicit_action_clause(clause: &str) -> bool {
+    is_action_imperative(clause) || is_polite_action_question(clause)
 }
 
 /// Strictly imperative read verb (excludes infinitives «revisar» and subjunctives «revise» that belong to an agent brief).
@@ -303,15 +638,19 @@ fn reply_step(step: &str) -> bool {
     let Some(first) = words.next() else { return false };
     let second = words.next().unwrap_or("");
     matches!(first,
-        "dame" | "dime" | "dar" | "decir" | "decirme" | "cuéntame" | "cuentame" | "explícame" | "explicame" | "explica" | "explicar"
+        "dame" | "dime" | "dar" | "decir" | "decirme" | "cuéntame" | "cuentame"
+        | "explícame" | "explicame" | "explícamelo" | "explicamelo" | "explica" | "explicar"
         | "propón" | "propon" | "proponer" | "sugiere" | "sugerir" | "recomiéndame" | "recomiendame"
-        | "responde" | "responder" | "contesta" | "contestar" | "resume" | "resumir" | "resúmeme" | "resumeme"
+        | "responde" | "responder" | "contesta" | "contestar"
+        | "resume" | "resumir" | "resúmeme" | "resumeme" | "resúmelo" | "resumelo" | "resúmemelo" | "resumemelo"
+        | "traduce" | "traducir" | "tradúceme" | "traduceme" | "tradúcelo" | "traducelo"
         | "describe" | "describir" | "compara" | "comparar" | "analiza" | "analizar"
         | "evalúa" | "evalua" | "evaluar" | "opina" | "opinar" | "piensa" | "pensar"
         | "comenta" | "comentar" | "coméntame" | "comentame" | "detalla" | "detallar" | "detállame" | "detallame"
         | "indica" | "indicar" | "indícame" | "indicame"
         | "contéstame" | "contestame" | "aclárame" | "aclarame" | "aclara" | "confírmame" | "confirmame"
-        | "explain" | "suggest" | "recommend" | "summarize" | "answer" | "reply" | "tell" | "give" | "share" | "brainstorm" | "compare" | "analyze" | "clarify"
+        | "explain" | "suggest" | "recommend" | "summarize" | "summarise" | "translate"
+        | "answer" | "reply" | "tell" | "give" | "share" | "brainstorm" | "compare" | "analyze" | "analyse" | "clarify"
         | "qué" | "cuál" | "cual" | "cuáles" | "cuales" | "cómo" | "cuánto" | "cuanto" | "cuánta" | "cuanta" | "cuántos" | "cuantos"
         | "dónde" | "donde" | "what" | "which" | "how" | "why" | "where" | "when" | "who"
     ) || matches!((first, second),
@@ -325,6 +664,28 @@ pub(super) fn classify_step(clause: &str) -> StepKind {
     if reply_step(clause) { StepKind::Reply }
     else if is_read_clause(clause) { StepKind::Read }
     else { StepKind::Action }
+}
+
+/// Returns only the immediate clause starting at `words[start_idx]`, stopping at the first unquoted
+/// sentence boundary or newline so a distant `?` later in the text never poisons earlier sentences.
+fn immediate_clause<'a>(chunk: &'a str, words: &[(usize, &'a str, bool)], start_idx: usize) -> &'a str {
+    let from = words[start_idx].0;
+    let mut end = chunk.len();
+    for j in start_idx..words.len() {
+        let (w_start, word, outside) = words[j];
+        let w_end = w_start + word.len();
+        if outside && word.ends_with(['.', ';', '!', '?']) {
+            end = w_end;
+            break;
+        }
+        if let Some(&(next_start, _, _)) = words.get(j + 1) {
+            if chunk[w_end..next_start].contains('\n') {
+                end = w_end;
+                break;
+            }
+        }
+    }
+    clean_clause(&chunk[from..end])
 }
 
 /// Split a single non-sequenced chunk only at genuine unquoted multi-intent boundaries
@@ -357,9 +718,9 @@ fn split_compound_chunk(chunk: &str) -> Vec<String> {
         if prev_ended_q {
             let skip_conj = matches!(w.as_str(), "y" | "and" | "pero" | "but") && i + 1 < words.len() && words[i + 1].2;
             let tail_idx = if skip_conj { i + 1 } else { i };
-            let tail = clean_clause(&chunk[words[tail_idx].0..]);
+            let next_clause = immediate_clause(chunk, &words, tail_idx);
             let before = clean_clause(&chunk[from..start]);
-            if !before.is_empty() && !tail.is_empty() && (is_action_imperative(tail) || is_imperative_read(tail)) {
+            if !before.is_empty() && !next_clause.is_empty() && (is_action_imperative(next_clause) || is_imperative_read(next_clause)) {
                 parts.push(before.to_owned());
                 from = words[tail_idx].0;
                 i = tail_idx + 1;
@@ -379,15 +740,16 @@ fn split_compound_chunk(chunk: &str) -> Vec<String> {
             let suffix_idx = if pivot_width > 0 && drop_pivot { i + pivot_width } else { i };
             if suffix_idx < words.len() && words[suffix_idx].2 {
                 let before = clean_clause(&chunk[from..start]);
-                let suffix = clean_clause(&chunk[words[suffix_idx].0..]);
-                if !before.is_empty() && !suffix.is_empty() {
+                let next_clause = immediate_clause(chunk, &words, suffix_idx);
+                if !before.is_empty() && !next_clause.is_empty() {
                     let before_kind = classify_step(before);
-                    let suffix_is_reply = reply_step(suffix);
-                    let split_reply_after = matches!(before_kind, StepKind::Action) && suffix_is_reply;
-                    let split_action_after = matches!(before_kind, StepKind::Reply | StepKind::Read) && is_action_imperative(suffix);
-                    let split_read_after = matches!(before_kind, StepKind::Action)
+                    let before_is_action = is_explicit_action_clause(before);
+                    let suffix_is_reply = reply_step(next_clause);
+                    let split_reply_after = before_is_action && suffix_is_reply;
+                    let split_action_after = matches!(before_kind, StepKind::Reply | StepKind::Read) && is_action_imperative(next_clause);
+                    let split_read_after = before_is_action
                         && (pivot_width > 0 || prev_ended_sent)
-                        && is_imperative_read(suffix);
+                        && is_imperative_read(next_clause);
                     if split_reply_after || split_action_after || split_read_after {
                         parts.push(before.to_owned());
                         from = words[suffix_idx].0;
@@ -404,14 +766,9 @@ fn split_compound_chunk(chunk: &str) -> Vec<String> {
     parts
 }
 
-/// Decompose a user request into ordered steps, honoring quotes, explicit sequence markers,
-/// consultations/questions with or without «¿», and preserving simple single-action requests intact.
-pub(super) fn decompose_request(request: &str) -> Vec<PlanStep> {
-    if paired_agent_scopes(request).is_some() {
-        return PlanStep::new(request).into_iter().collect();
-    }
+fn decompose_raw(text: &str) -> Vec<PlanStep> {
     let mut steps = Vec::new();
-    for chunk in split_chained_request(request) {
+    for chunk in split_chained_request_raw(text) {
         for part in split_compound_chunk(&chunk) {
             if let Some(step) = PlanStep::new(&part) {
                 steps.push(step);
@@ -420,6 +777,26 @@ pub(super) fn decompose_request(request: &str) -> Vec<PlanStep> {
     }
     steps.truncate(MAX_STEPS_QUEUED);
     steps
+}
+
+/// Decompose a user request into ordered steps, honoring quotes, explicit sequence markers,
+/// consultations/questions with or without «¿», attached/pasted material, and preserving simple single-action requests intact.
+pub(super) fn decompose_request(request: &str) -> Vec<PlanStep> {
+    if paired_agent_scopes(request).is_some() {
+        return PlanStep::new(request).into_iter().collect();
+    }
+    match classify_request_shape(request) {
+        RequestShape::Plain(text) => decompose_raw(text),
+        RequestShape::WithMaterial { instruction } => {
+            let steps = decompose_raw(instruction);
+            if steps.len() > 1 {
+                steps
+            } else {
+                PlanStep::new(request).into_iter().collect()
+            }
+        }
+        RequestShape::PastedDocument => PlanStep::new(request).into_iter().collect(),
+    }
 }
 
 /// Ordered plan tracker shared by native and envelope turns. A proposal replaces the plan;
@@ -762,6 +1139,8 @@ pub(super) struct Backlog {
     total: usize,
     /// How the queued calls reached the engine: they are dispatched under this transport when the question is answered.
     transport: &'static str,
+    /// Validated images attached in the turn that opened this backlog, so queued or continued calls can still share them.
+    images: Vec<(usize, super::images::ImageInput)>,
 }
 
 impl Backlog {
@@ -791,7 +1170,7 @@ impl Backlog {
             steps.extend(inferred);
         }
         let pair_waiting = missing_agent.as_ref().map(|_| true);
-        let mut backlog = Self { question: String::new(), request: request.to_owned(), original: None, profile: profile.map(str::to_owned), calls, overflow, steps, missing_agent, pair_waiting, refused, attended: 1, total, transport: "envelope" };
+        let mut backlog = Self { question: String::new(), request: request.to_owned(), original: None, profile: profile.map(str::to_owned), calls, overflow, steps, missing_agent, pair_waiting, refused, attended: 1, total, transport: "envelope", images: Vec::new() };
         backlog.asked(&asking.tool);
         (backlog.has_calls() || backlog.unfinished()).then_some(backlog)
     }
@@ -1024,6 +1403,9 @@ impl Aether {
         match self.question_identity() {
             Some(question) => {
                 backlog.question = question;
+                if backlog.images.is_empty() {
+                    backlog.images = self.turn_images.lock().unwrap().clone();
+                }
                 let labels = backlog.pending_labels();
                 let mut slot = self.backlog.lock().unwrap();
                 if self.stop.load(Ordering::SeqCst) { return; }
@@ -1136,6 +1518,14 @@ impl Aether {
             self.publish_tasks(Vec::new());
             return head;
         }
+        // Restore the original turn's images while dispatching queued/continued calls from this backlog.
+        let restored_images = if !backlog.images.is_empty() && self.turn_images.lock().unwrap().is_empty() {
+            *self.turn_images.lock().unwrap() = backlog.images.clone();
+            Some(TurnImages(&self.turn_images))
+        } else {
+            None
+        };
+        let _ = &restored_images;
         let mut said: Vec<String> = Vec::new();
         let mut results: Vec<String> = Vec::new();
         let mut asked = false;

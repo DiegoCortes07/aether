@@ -120,9 +120,45 @@ pub(crate) fn forwarded_text(text: &str, shared: &[Shared]) -> String {
     format!("{text} (Imágenes adjuntas por el usuario; ábrelas desde estas rutas, copias temporales de AETHER que existen mientras dure la misión: {list})")
 }
 
+/// Markdown section body for a mission handoff (`## attached_images`), mapping each `[Imagen #N]` to its temporary copy.
+pub(crate) fn handoff_section(shared: &[Shared]) -> String {
+    let lines = shared.iter()
+        .map(|s| format!("- [Imagen #{}]: {}", s.number, s.path.display()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "Imágenes adjuntas por el usuario en el chat (copias temporales de AETHER que existen mientras dure la misión; ábrelas desde estas rutas):\n\n{lines}"
+    )
+}
+
 /// What the confirmation card lists: one line per shared copy.
 pub(crate) fn card_lines(shared: &[Shared]) -> String {
     shared.iter().map(|s| format!("[Imagen #{}] {}", s.number, s.path.display())).collect::<Vec<_>>().join("\n")
+}
+
+/// What a `start_agent` confirmation card lists before the terminal has an id (`t-<id>` copies are created on spawn).
+pub(crate) fn pending_card_lines(images: &[(usize, ImageInput)]) -> String {
+    images.iter()
+        .map(|(position, image)| format!("[Imagen #{}] copia temporal (.{}; se creará al iniciar el agente)", position + 1, image.extension()))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Whether `text` explicitly references attached chat images (by `[Imagen #N]` / `[Image #N]` or image words),
+/// so a follow-up turn can forward the chat's latest images from history without attaching them to unrelated requests.
+pub(crate) fn text_references_images(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    if lower.contains("[imagen #") || lower.contains("[image #") {
+        return true;
+    }
+    lower.split(|c: char| !c.is_alphabetic()).filter(|w| !w.is_empty()).any(|w| {
+        matches!(w,
+            "imagen" | "imágenes" | "imagenes" | "captura" | "capturas"
+            | "pantallazo" | "pantallazos" | "screenshot" | "screenshots"
+            | "foto" | "fotos" | "adjunta" | "adjuntas" | "adjunté" | "adjunte"
+            | "adjuntada" | "adjuntadas" | "image" | "images" | "attached"
+        )
+    })
 }
 
 #[cfg(test)]

@@ -61,6 +61,8 @@ pub(crate) struct MissionRequest {
     pub in_words: bool,
     /// A mission with a handoff: what it is asked and why, from the handoff's brief. Its `task` only points to the file.
     pub motive: Option<Motive>,
+    /// Temporary image copies created by AETHER (`shared_images`) for this mission, listed on the card.
+    pub shared_images: Vec<crate::aether::shared_images::Shared>,
 }
 
 /// What a mission with a handoff is asked (the handoff's objective) and why (its context).
@@ -175,10 +177,15 @@ impl MissionRequest {
 
     /// The same said apart for the card (chat-prompts-y-estado S1a): the plan, then the task under who receives it.
     pub fn parts(&self) -> Vec<ConfirmPart> {
-        if self.task.is_empty() {
-            return vec![ConfirmPart::action(format!("{}\nTarea: {}", self.card_text(), crate::aether::NO_TASK))];
+        let mut parts = if self.task.is_empty() {
+            vec![ConfirmPart::action(format!("{}\nTarea: {}", self.card_text(), crate::aether::NO_TASK))]
+        } else {
+            vec![ConfirmPart::action(self.card_text()), ConfirmPart::prompt(format!("Tarea para {}", clean(&self.label, 40)), clean(&self.task, crate::aether::FIRST_TASK_CHARS))]
+        };
+        if !self.shared_images.is_empty() {
+            parts.push(ConfirmPart::data(crate::aether::SHARED_LABEL, crate::aether::shared_images::card_lines(&self.shared_images)));
         }
-        vec![ConfirmPart::action(self.card_text()), ConfirmPart::prompt(format!("Tarea para {}", clean(&self.label, 40)), clean(&self.task, crate::aether::FIRST_TASK_CHARS))]
+        parts
     }
 }
 
@@ -641,18 +648,18 @@ impl Aether {
 
     /// `dispatch_mission`: checks source and destination scope before routine local authorization; unknown scope
     /// or a risky/nonplain task retains the existing confirmation. Model calls additionally need saved autonomy.
-    pub(in crate::aether) fn dispatch_mission(&self, call: &Call) -> ToolOutcome {
-        self.dispatch_mission_with(call, crate::aether::LaunchAuthorization::Proposal)
+    pub(in crate::aether) fn dispatch_mission_with(&self, call: &Call, authorization: crate::aether::LaunchAuthorization) -> ToolOutcome {
+        self.dispatch_mission_impl(call, authorization, None, None)
     }
 
-    pub(in crate::aether) fn dispatch_mission_with(&self, call: &Call, authorization: crate::aether::LaunchAuthorization) -> ToolOutcome {
-        self.dispatch_mission_impl(call, authorization, None)
+    pub(in crate::aether) fn dispatch_mission_with_origin(&self, call: &Call, original: Option<&str>) -> ToolOutcome {
+        self.dispatch_mission_impl(call, crate::aether::LaunchAuthorization::Proposal, None, original)
     }
 
     /// The normal chat engine supplies the original turn out of band, after mediation. Route through the same planning
     /// checks as any mission, but always use a confirmed handoff for this isolated request.
     pub(in crate::aether) fn dispatch_chat_handoff(&self, call: &Call, user_request: &str) -> ToolOutcome {
-        self.dispatch_mission_impl(call, crate::aether::LaunchAuthorization::Proposal, Some(user_request))
+        self.dispatch_mission_impl(call, crate::aether::LaunchAuthorization::Proposal, Some(user_request), Some(user_request))
     }
 
     /// Plan only: no pending approval, worktree or terminal. A comparison validates both candidates here.
@@ -753,29 +760,53 @@ impl Aether {
             (false, false) => with_finish(task),
             (false, true) => crate::aether::edit::handoff::with_task_done_instruction(task),
         };
-        let request = MissionRequest { id, plan, program: pick.program, label: pick.label, reason: pick.reason, task, launch, note, recommended, in_words: !choosing, motive: None };
+        let request = MissionRequest { id, plan, program: pick.program, label: pick.label, reason: pick.reason, task, launch, note, recommended, in_words: !choosing, motive: None, shared_images: Vec::new() };
         Ok(PlannedMission { request, brief, danger, explicit })
     }
 
-    fn dispatch_mission_impl(&self, call: &Call, authorization: crate::aether::LaunchAuthorization, user_request: Option<&str>) -> ToolOutcome {
+    fn dispatch_mission_impl(&self, call: &Call, authorization: crate::aether::LaunchAuthorization, user_request: Option<&str>, original: Option<&str>) -> ToolOutcome {
         const TOOL: &str = "dispatch_mission";
         let epoch = self.launch_epoch();
 
-        let PlannedMission { request, brief, danger, explicit } = match self.prepare_mission(call, authorization, user_request) {
+        let PlannedMission { mut request, brief, danger, explicit } = match self.prepare_mission(call, authorization, user_request) {
             Ok(plan) => plan, Err(outcome) => return outcome,
+        };
+        let images = if explicit {
+            Vec::new()
+        } else {
+            self.images_for_agent(call, &Self::call_image_context(call, original.or(user_request)))
         };
         if let Some(brief) = brief {
             // What only AETHER may say goes in here, from its own records: where the mission works and which of the
             // agents the model related to it exist.
             let brief = self.ground_brief(brief, &request.plan);
-            return self.ask_delegation(request, brief, danger, user_request);
+            return self.ask_delegation(request, brief, danger, user_request, images);
+        }
+        if !images.is_empty() && !request.task.is_empty() {
+            let shared = match self.share_mission_images(&request.id, &images) {
+                Ok(s) => s,
+                Err(why) => return self.refuse(TOOL, &why),
+            };
+            let base_task = task_without_closing_instruction(&request.task);
+            let forwarded = crate::aether::shared_images::forwarded_text(base_task, &shared);
+            if forwarded.chars().count() > crate::aether::FIRST_TASK_CHARS {
+                crate::aether::shared_images::release(&crate::aether::shared_images::base(), &crate::aether::shared_images::mission_key(&request.id));
+                return self.refuse(TOOL, &format!("la tarea con las rutas de las imágenes supera {} caracteres; acórtala", crate::aether::FIRST_TASK_CHARS));
+            }
+            request.task = if request.plan.is_folder() {
+                crate::aether::edit::handoff::with_task_done_instruction(forwarded)
+            } else {
+                with_finish(forwarded)
+            };
+            request.shared_images = shared;
         }
         // The mission's own repo decides: a project may be stricter than the global autonomy, never looser than its master switch.
         let settings_allow = self.assistant.memory().is_some_and(|m| {
             let s = m.effective_autonomy_for(Some(&request.plan.repo.to_string_lossy())); s.auto_spawn && s.auto_message
         });
         // A folder mission has no isolated branch to fall back on: it is never routine, whatever the switches say.
-        let routine = !request.plan.is_folder() && call.args.get("live_run_id").is_none() && !explicit && danger.is_empty() && crate::assistant::policy::is_task_text(&call.text("task"))
+        // Missions carrying shared chat images also always require confirmation so the user sees the shared paths.
+        let routine = request.shared_images.is_empty() && !request.plan.is_folder() && call.args.get("live_run_id").is_none() && !explicit && danger.is_empty() && crate::assistant::policy::is_task_text(&call.text("task"))
             && self.saved_local_folder(&call.text("repo"))
             && self.mission_repo_allowed(&request.plan.path).is_ok();
         if authorization == crate::aether::LaunchAuthorization::Proposal && self.select_launch_model.load(Ordering::SeqCst) {

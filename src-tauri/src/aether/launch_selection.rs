@@ -85,6 +85,15 @@ pub(super) enum Request {
 }
 
 impl Request {
+    /// Shared-image folder key of a staged mission or delegation that already wrote temporary copies.
+    fn shared_mission_key(&self) -> Option<String> {
+        match self {
+            Self::Mission(m) if !m.shared_images.is_empty() => Some(shared_images::mission_key(&m.id)),
+            Self::Delegation(m) if !m.mission.shared_images.is_empty() => Some(shared_images::mission_key(&m.mission.id)),
+            _ => None,
+        }
+    }
+
     /// What AETHER recommends for this launch, when it is a Gentle Shell one.
     fn recommended(&self) -> Option<&launch::Recommended> {
         match self {
@@ -192,6 +201,11 @@ impl Selection {
     /// Stable launch identity shared from selection through approval (and across expiry).
     pub(super) fn id(&self) -> &str { &self.view.id }
 
+    /// Shared-image folder key of a staged mission or delegation that already wrote temporary copies.
+    pub(super) fn shared_mission_key(&self) -> Option<String> {
+        self.request.shared_mission_key()
+    }
+
     /// What the user is told while the choice is open: what is still to be chosen before the confirmation.
     pub(super) fn choose_text(&self) -> &'static str { self.view.choose_text() }
 
@@ -251,13 +265,20 @@ impl Aether {
         let choose = view.choose_text();
         let mut slot = self.pending.lock().unwrap();
         if self.launch_epoch() != epoch || self.plan_mode() || self.stop.load(Ordering::SeqCst) {
+            drop(slot);
+            if let Some(key) = request.shared_mission_key() {
+                shared_images::release(&shared_images::base(), &key);
+            }
             // A refusal, so the answer names the launch that did not happen (`unrun_note`).
             return ToolOutcome::Result(format!("refused: {STALE}"));
         }
         let old = slot.replace(Pending::Selection(Box::new(Selection { view, catalog, catalogs, request, danger, expires_at: crate::collector::now_ms() + QUESTION_MS })));
         drop(slot);
         if let Some(token) = old.as_ref().and_then(Pending::action_token) { self.assistant.reject_action(token); }
-        if let Some(old) = &old { self.note_closed("se reemplazó por otra propuesta", old); }
+        if let Some(old) = &old {
+            old.release_shared_images();
+            self.note_closed("se reemplazó por otra propuesta", old);
+        }
         self.waiting_row(WAITING_CHOICE);
         ToolOutcome::Ask(match note { Some(why) => format!("{} {choose}", clean(&why, 400)), None => choose.into() })
     }
@@ -393,6 +414,7 @@ impl Aether {
         if !matches { return false; }
         let taken = slot.take();
         drop(slot);
+        if let Some(pending) = &taken { pending.release_shared_images(); }
         if let Some(token) = taken.as_ref().and_then(Pending::action_token) { self.assistant.reject_action(token); }
         if let Some(pending) = &taken { self.note_closed("el usuario canceló con Esc", pending); }
         self.close_backlog();
@@ -418,9 +440,16 @@ impl Aether {
         let _turn = self.turn.try_lock().map_err(|_| "AETHER sigue ocupado. Inténtalo de nuevo.".to_owned())?;
         let epoch = self.launch_epoch();
         let (mut request, mut danger, chosen_model, inferred_effort, levels, switch) = {
-            let slot = self.pending.lock().unwrap();
+            let mut slot = self.pending.lock().unwrap();
+            let now = crate::collector::now_ms();
+            if matches!(slot.as_ref(), Some(Pending::Selection(s)) if s.expires_at < now) {
+                let expired = slot.take();
+                drop(slot);
+                if let Some(pending) = expired { pending.release_shared_images(); }
+                return Err(STALE.into());
+            }
             let Some(Pending::Selection(s)) = slot.as_ref() else { return Err(STALE.into()) };
-            if s.view.id != id || s.expires_at < crate::collector::now_ms() { return Err(STALE.into()); }
+            if s.view.id != id { return Err(STALE.into()); }
             let target = program.unwrap_or(s.view.program.as_str());
             let (catalog, tab) = if target == s.view.program { (&s.catalog, None) } else {
                 let tab = s.view.tabs.iter().find(|t| t.program == target).ok_or("Ese agente no está entre los que ofrece esta elección.")?;

@@ -90,20 +90,23 @@ impl Aether {
 
     /// `message_agent`: a prepared instruction or literal answer for a live agent. The agent is a `t-` ref,
     /// a terminal id or a mission's id or slug. The confirmation rules are those of every `term_write`.
-    pub(in crate::aether) fn message_agent(&self, call: &Call) -> ToolOutcome { self.message_agent_with(call, false) }
-
     /// Typed commands first try the separately guarded `local_instruction` path. Mediated proposals always show
     /// the rendered message for confirmation: adding section labels must not turn a short permission answer into
     /// automatic input. Multi-target (`targets: [...]`) and global (`target: "all" | "todos" | "*"`) calls route
     /// through the aggregated confirmation path in `dispatch::global`.
     pub(in crate::aether) fn message_agent_with(&self, call: &Call, always_ask: bool) -> ToolOutcome {
+        self.message_agent_with_origin(call, always_ask, None)
+    }
+
+    pub(in crate::aether) fn message_agent_with_origin(&self, call: &Call, always_ask: bool, original: Option<&str>) -> ToolOutcome {
         if crate::assistant::actions::clean_message(&call.text("text")).contains(crate::aether::mission_question::PREFIX) {
             return self.refuse("message_agent", "las preguntas posteriores de misión requieren ask_mission_agent");
         }
+        let images = self.images_for_agent(call, &Self::call_image_context(call, original));
         match super::global::parse_scope(call) {
             Ok(super::global::TargetScope::Single) => {}
             // A message to several agents never carries images: they are shared with one agent, on its own card.
-            Ok(_) if !self.turn_images.lock().unwrap().is_empty() => {
+            Ok(_) if !images.is_empty() => {
                 return self.refuse("message_agent", "las imágenes adjuntas solo se comparten con un agente a la vez; envíaselas a cada uno por separado");
             }
             Ok(scope) => return self.plan_global_message(call, scope, always_ask),
@@ -111,7 +114,6 @@ impl Aether {
         }
         let target = match self.call_target("message_agent", call) { Ok(t) => t, Err(refused) => return refused };
         let mission_target = target.strip_prefix("t-").is_some_and(|id| self.missions.lock().unwrap().iter().any(|m| m.hosted == id));
-        let images = self.turn_images.lock().unwrap().clone();
         let text = call.text("text");
         if !images.is_empty() && !crate::assistant::actions::clean_message(&text).is_empty() {
             let shared = match self.share_images(&target, &images) { Ok(s) => s, Err(why) => return self.refuse("message_agent", &why) };
@@ -131,21 +133,39 @@ impl Aether {
         }, None, vec![], always_ask || mission_target || call.args.get("instruction").is_some())
     }
 
-    /// Copies of this turn's images in the folder of the agent `target` (a `t-` ref) points at: its mission's, which
+    /// Copies of images in the folder of the agent `target` (a `t-` ref) points at: its mission's, which
     /// outlives a `/restart`, or its terminal's. Folders whose mission or terminal is gone are removed first.
-    fn share_images(&self, target: &str, images: &[(usize, crate::aether::images::ImageInput)]) -> Result<Vec<shared_images::Shared>, String> {
+    pub(in crate::aether) fn share_images(&self, target: &str, images: &[(usize, crate::aether::images::ImageInput)]) -> Result<Vec<shared_images::Shared>, String> {
         let hosted = target.strip_prefix("t-").unwrap_or(target);
-        let (key, live_missions) = {
+        let key = {
             let missions = self.missions.lock().unwrap();
-            let key = missions.iter().rev().find(|m| m.hosted == hosted && !m.discarded)
-                .map_or_else(|| shared_images::terminal_key(hosted), |m| shared_images::mission_key(&m.request.id));
-            (key, missions.iter().filter(|m| !m.discarded).map(|m| shared_images::mission_key(&m.request.id)).collect::<Vec<_>>())
+            missions.iter().rev().find(|m| m.hosted == hosted && !m.discarded)
+                .map_or_else(|| shared_images::terminal_key(hosted), |m| shared_images::mission_key(&m.request.id))
         };
+        self.share_images_with_key(&key, images)
+    }
+
+    /// Copies of images in the folder of a planned or active mission (`m-<id>`), sweeping orphaned folders first.
+    pub(in crate::aether) fn share_mission_images(&self, mission_id: &str, images: &[(usize, crate::aether::images::ImageInput)]) -> Result<Vec<shared_images::Shared>, String> {
+        self.share_images_with_key(&shared_images::mission_key(mission_id), images)
+    }
+
+    fn share_images_with_key(&self, key: &str, images: &[(usize, crate::aether::images::ImageInput)]) -> Result<Vec<shared_images::Shared>, String> {
+        let live_missions: Vec<String> = self.missions.lock().unwrap().iter()
+            .filter(|m| !m.discarded)
+            .map(|m| shared_images::mission_key(&m.request.id))
+            .collect();
+        let pending_missions = self.pending_mission_image_keys();
         let list = self.assistant.terminals().and_then(|t| t.list().ok()).unwrap_or_default();
         let live_terminals: Vec<String> = list.iter().filter(|s| s.alive).map(|s| shared_images::terminal_key(&s.id)).collect();
         let base = shared_images::base();
-        shared_images::sweep(&base, &|name| name == key || live_missions.iter().any(|k| k == name) || live_terminals.iter().any(|k| k == name));
-        shared_images::share(&base, &key, images)
+        shared_images::sweep(&base, &|name| {
+            name == key
+                || live_missions.iter().any(|k| k == name)
+                || pending_missions.iter().any(|k| k == name)
+                || live_terminals.iter().any(|k| k == name)
+        });
+        shared_images::share(&base, key, images)
     }
 
     /// A typed instruction is already authorized, but only in a canonical saved workspace, to an observed agent that
@@ -158,7 +178,7 @@ impl Aether {
             return None;
         }
         // Images go only with a message the user confirms, naming their copies (`message_agent_with`).
-        if !self.turn_images.lock().unwrap().is_empty() { return None; }
+        if !self.images_for_agent(call, &Self::call_image_context(call, None)).is_empty() { return None; }
         let text = call.text("text");
         // Inspect the original input, not a cleaned version that could hide shell/control syntax.
         if !policy::is_task_text(&text) || crate::assistant::actions::clean_message(&text).contains(crate::aether::mission_question::PREFIX) { return None; }

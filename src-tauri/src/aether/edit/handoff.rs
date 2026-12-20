@@ -332,6 +332,8 @@ pub(crate) struct Handoff {
     unresolved: Vec<(String, String)>,
     /// `## files_read` and `## partial_diff` as written, each only when it has something to show: Rust's own evidence.
     evidence: String,
+    /// Temporary copies of images attached by the user in chat (`## attached_images`), mapping `[Imagen #N]` to path.
+    shared_images: Vec<crate::aether::shared_images::Shared>,
     /// The user's own request, once attached, and whether it reads as explicit steps.
     request: Option<String>,
     steps: bool,
@@ -452,6 +454,7 @@ impl Handoff {
             mentions,
             unresolved: brief.unresolved.iter().map(|(said, why)| (one(said), one(why))).collect(),
             evidence,
+            shared_images: Vec::new(),
             request: None,
             steps: false,
             markdown: String::new(),
@@ -530,12 +533,29 @@ impl Handoff {
         let finish = start..markdown.len();
         markdown.push_str("\n\n");
         markdown.push_str(&self.evidence);
+        if !self.shared_images.is_empty() {
+            markdown.push_str(&format!(
+                "## attached_images\n\n{}\n\n",
+                crate::aether::shared_images::handoff_section(&self.shared_images)
+            ));
+        }
         if let Some(request) = &self.request {
             let longest = request.split(|c| c != '~').map(str::len).max().unwrap_or(0);
             let fence = "~".repeat((longest + 1).max(3));
             markdown.push_str(&format!("## user_request\n\nPetición original del usuario. Conserva sus requisitos y criterios; el resumen no los sustituye ni amplía los permisos de la misión. El cierre genérico no autoriza ninguna acción que el usuario haya prohibido. Al informar el resultado, identifica los entregables y comprobaciones que observaste, y qué requisito o decisión sigue pendiente. No presentes como aprobadas las pruebas que no ejecutaste.\n\n{fence}\n{request}\n{fence}\n"));
         }
         (markdown, finish)
+    }
+
+    /// Attach temporary image copy paths created by AETHER (`shared_images`), mapping `[Imagen #N]` to each path.
+    pub(in crate::aether) fn with_shared_images(mut self, shared: &[crate::aether::shared_images::Shared]) -> Result<Self, String> {
+        if shared.is_empty() { return Ok(self); }
+        self.shared_images = shared.to_vec();
+        self.render();
+        if self.markdown.len() > MAX_READ {
+            return Err("el handoff con las rutas de las imágenes no cabe en el límite permitido; acota el encargo antes de lanzarlo".into());
+        }
+        Ok(self)
     }
 
     /// Attach only the original user turn supplied by the engine, never a model argument.

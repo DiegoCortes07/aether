@@ -313,6 +313,7 @@ impl Aether {
             reason: format!("paso «{}» del pipeline {}", step.step_id, clean(&p.id, 40)), task: crate::aether::dispatch::tools::with_finish(handoff_task(step, &parents)),
             note: None, launch: options, recommended: None, in_words: true,
             motive: Some(Motive { objective: clean(&step.objective, WHY_CHARS), why: format!("paso «{}» del pipeline {}", step.step_id, clean(&p.id, 40)) }),
+            shared_images: Vec::new(),
         };
         let audit_id = uuid::Uuid::new_v4().to_string();
         let payload = serde_json::json!({

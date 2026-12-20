@@ -459,6 +459,7 @@ impl Aether {
             reason: format!("iteración {} del encargo {}", w.iterations + 1, clean(&w.id, 40)), task: crate::aether::dispatch::tools::with_finish(task),
             note: None, launch: options, recommended: None, in_words: true,
             motive: Some(Motive { objective: clean(&ask.objective, WHY_CHARS), why: format!("iteración {} del encargo {}", w.iterations + 1, clean(&w.id, 40)) }),
+            shared_images: Vec::new(),
         };
         // Claimed and stored before anything exists: a crash or a second tick finds the mission already counted.
         if w.launched(&mission_id).is_err() || !self.store(memory, w) { return unusable("no pude guardar el lanzamiento"); }

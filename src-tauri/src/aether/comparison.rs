@@ -87,7 +87,7 @@ impl Aether {
                 constraints: if preview::visual(task) { preview::INSTRUCTION.into() } else { String::new() },
                 ..Default::default()
             }, &mission.plan);
-            self.prepare_delegation(mission, brief, &mut danger, Some(&original), true)
+            self.prepare_delegation(mission, brief, &mut danger, Some(&original), true, Vec::new())
         };
         let a = match handoff(a) { Ok(m) => m, Err(why) => return self.refuse(LAUNCH, &why) };
         let b = match handoff(b) { Ok(m) => m, Err(why) => return self.refuse(LAUNCH, &why) };
