@@ -85,6 +85,7 @@ mod inspector;
 pub(in crate::tui) use inspector::InspectorMemory;
 mod budget;
 mod bang;
+mod computer_models;
 mod conversation;
 mod direct;
 mod export;
@@ -883,6 +884,9 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             "provider" if !arg.is_empty() => drop(self.set_provider(arg)),
             "setup" => self.setup_command(arg),
             "live" => self.live_command(arg),
+            "computer" if matches!(arg.split_whitespace().next(), Some("models" | "model")) => {
+                self.computer_model_command(arg);
+            }
             "computer" if arg.split_whitespace().next() == Some("window") => {
                 if self.turn.is_some() {
                     self.note = Some(BUSY_NOTE.into());

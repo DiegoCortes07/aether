@@ -2251,6 +2251,81 @@ fn the_cached_label_and_choices_are_refreshed_by_a_slow_interval_too() {
     assert_eq!(panel.model_choices(), ["deepseek-flash", "deepseek-v4-pro"]);
 }
 
+#[test]
+fn computer_models_lists_local_routes_without_changing_selection_or_authority() {
+    let (_dir, db, mut panel) = real_panel();
+    assert!(panel.set_provider_model("deepseek", "deepseek-v4-pro"));
+    let before = stored(&db);
+    panel.run_command("computer models");
+    let (_, output) = last_output(&panel);
+    for line in [
+        "Effective: deepseek · deepseek-v4-pro",
+        "flash: deepseek / deepseek-flash · AX + screenshots",
+        "opus: anthropic-api / claude-opus-5-5 · AX + screenshots",
+        "astra: openai-api / gpt-6.3-astra · AX only",
+        "/computer model <key>",
+    ] {
+        assert!(output.contains(line), "{output}");
+    }
+    assert_eq!(stored(&db), before);
+    assert!(panel.computer_indicator().is_none());
+}
+
+#[test]
+fn computer_model_saves_native_pair_and_revokes_without_granting_access() {
+    let (_dir, db, mut panel) = real_panel();
+    for (key, engine, model) in [
+        ("flash", "deepseek", "deepseek-flash"),
+        ("opus", "anthropic-api", "claude-opus-5-5"),
+        ("astra", "openai-api", "gpt-6.3-astra"),
+    ] {
+        assert!(crate::assistant::registry::get(engine).unwrap().native);
+        crate::aether::activate_computer_fixture(&panel._backend.as_ref().unwrap().aether);
+        assert!(panel.computer_indicator().is_some());
+        let before = audits(&db);
+        panel.run_command(&format!("computer model {key}"));
+        assert_eq!(audits(&db), before + 1);
+        assert_eq!(Memory::open(&db).unwrap().engine_settings().engine, engine);
+        assert_eq!(stored(&db).0[engine], model);
+        assert!(panel.engine_label().unwrap().contains(model));
+        assert!(panel.note().unwrap().contains("reauthorize"));
+        assert!(panel.computer_indicator().is_none());
+        panel.run_command("computer models");
+        assert!(last_output(&panel).1.contains(&format!("Effective: {engine} · {model}")));
+    }
+}
+
+#[test]
+fn computer_model_refusals_preserve_settings_and_existing_off_and_status_work() {
+    let (_dir, db, mut panel) = real_panel();
+    let before = stored(&db);
+    let label = panel.engine_label();
+    crate::aether::activate_computer_fixture(&panel._backend.as_ref().unwrap().aether);
+    for cmd in ["computer model", "computer model nope", "computer model opus extra", "computer models flash"] {
+        panel.run_command(cmd);
+        assert_eq!(panel.note(), Some("Use /computer models or /computer model <key>."));
+        assert!(panel.computer_indicator().is_some());
+        assert_eq!(stored(&db), before);
+        assert_eq!(panel.engine_label(), label);
+    }
+    assert!(panel.start(panel.engine.clone().unwrap(), STATE_COMMAND, |_| Ok(Finished::default())));
+    panel.run_command("computer model opus");
+    assert_eq!(panel.note(), Some(BUSY_NOTE));
+    assert_eq!(stored(&db), before);
+    assert!(panel.computer_indicator().is_some());
+    panel.run_command("computer off");
+    assert_eq!(panel.note(), Some("Computer Use off."));
+    panel.turn = None;
+    panel.run_command("computer status");
+    assert!(panel.note().unwrap().starts_with("Computer Use is off."));
+    panel.run_command("plan");
+    assert!(panel.plan_mode());
+    panel.run_command("computer model opus");
+    assert_eq!(panel.note(), Some("Exit plan mode and resolve pending questions first."));
+    assert_eq!(stored(&db), before);
+    assert!(panel.computer_indicator().is_none());
+}
+
 // ---------- the two-step `/model` picker over the panel (T9, S17) ----------
 
 fn audits(db: &std::path::Path) -> usize {
