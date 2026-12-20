@@ -25,9 +25,10 @@ AETHER resuelve primero el motor efectivo, incluido `auto`. Si dispone de una b�
 | `Investiga con Claude Code sobre el telescopio Webb` | Sesión restringida de la CLI con el modelo elegido. Solo una llamada a `WebSearch`, sin servidores MCP, personalizaciones ni persistencia de esa sesión. |
 | `Investiga con OpenAI API sobre el telescopio Webb` | Responses con `web_search`, límite de una llamada y `store: false`. No es Chat Completions ni Codex CLI. |
 | `Investiga con Anthropic API sobre el telescopio Webb` | Messages con `web_search_20250305`, un uso y sin ejecución de código. |
+| `Investiga con Exa sobre el telescopio Webb` | Búsqueda pública sin clave. AETHER prioriza los pasajes que coinciden con la consulta y usa el inicio de la página si no hay coincidencias destacadas. |
 | `Investiga con Tavily el calendario de eclipses` | Una búsqueda básica en `https://api.tavily.com/search`. AETHER puede resumir después los extractos recuperados. |
 
-**Codex CLI, AGY, OpenCode, DeepSeek, local y las demás API compatibles** no heredan búsqueda aislada por admitir herramientas. Si no quieres enviar el tema a Tavily, rechaza la tarjeta y pide expresamente uno de los otros destinos. La [búsqueda que hace un agente delegado](aether-agent-web-search.md) es un flujo diferente.
+**Codex CLI, AGY, OpenCode, DeepSeek, local y las demás API compatibles** también pueden investigar: AETHER busca con Exa o Tavily y el modelo elegido resume los extractos. El modelo no necesita herramientas web propias. Incluso con un modelo local, confirmar la tarjeta envía el tema al buscador indicado. Para cambiar el destino, responde **no** y pídelo por nombre. La [búsqueda que hace un agente delegado](aether-agent-web-search.md) es un flujo diferente.
 
 ## Configurar Tavily y diagnosticar fallos
 
@@ -42,4 +43,4 @@ AETHER resuelve primero el motor efectivo, incluido `auto`. Si dispone de una b�
 
 Solo el tema aprobado se facilita como consulta, sin adjuntar el historial ni archivos del proyecto. La auditoría de la operación registra destino, decisión y resultado, no el secreto ni los extractos. Cancelar antes del envío evita la consulta; no retira lo ya recibido por el proveedor.
 
-Código: [detección y confirmación](../src-tauri/src/aether/research.rs), [Tavily](../src-tauri/src/web_research.rs), [API directas](../src-tauri/src/web_research/direct.rs) y [Claude Code](../src-tauri/src/assistant_claude/web_search.rs).
+Código: [detección y confirmación](../src-tauri/src/aether/research.rs), [Exa](../src-tauri/src/web_research/exa.rs), [Tavily](../src-tauri/src/web_research.rs), [API directas](../src-tauri/src/web_research/direct.rs) y [Claude Code](../src-tauri/src/assistant_claude/web_search.rs).
