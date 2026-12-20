@@ -118,7 +118,7 @@ const OPENAI: [Model; 11] = [
     efforts(model("gpt-5.6-luna", "GPT-5.6-Luna", CODEX_SRC), LOW_TO_MAX, Some("medium")),
 ];
 
-const OPENAI_API: [Model; 10] = [
+const OPENAI_API: [Model; 11] = [
     efforts(model("gpt-6.1-sol", "GPT-6.1-Sol", CODEX_SRC), LOW_TO_ULTRA, Some("low")),
     efforts(model("gpt-6.2-sol", "GPT-6.2-Sol", CODEX_SRC), LOW_TO_ULTRA, Some("low")),
     efforts(model("gpt-6.2-astra", "GPT-6.2-Astra", CODEX_SRC), LOW_TO_ULTRA, Some("low")),
@@ -129,6 +129,7 @@ const OPENAI_API: [Model; 10] = [
     efforts(model("gpt-5.6-sol", "GPT-5.6-Sol", CODEX_SRC), LOW_TO_ULTRA, Some("low")),
     efforts(model("gpt-5.6-terra", "GPT-5.6-Terra", CODEX_SRC), LOW_TO_ULTRA, Some("medium")),
     efforts(model("gpt-5.6-luna", "GPT-5.6-Luna", CODEX_SRC), LOW_TO_MAX, Some("medium")),
+    model("gpt-6.3-astra", "GPT-6.3-Astra", "https://developers.openai.com/api/docs/models/gpt-6.3-astra"),
 ];
 
 /// Which table of models an engine reads (`registry::EngineInfo::models`): the tables stay private to this file.

@@ -15,6 +15,8 @@ use super::{Action, Snapshot, Target};
 const MAX_NODES: usize = 160;
 const MAX_DEPTH: usize = 8;
 const MAX_AX_BYTES: usize = 10 * 1024;
+const AX_TRUNCATED: &str = "[AX output truncated at byte limit]\n";
+const MAX_HINT_CONTROLS: usize = 32;
 const MAX_NAME_CHARS: usize = 512;
 const CLSCTX_INPROC_SERVER: u32 = 1;
 const COINIT_APARTMENTTHREADED: u32 = 2;
@@ -506,10 +508,30 @@ fn walk(
 }
 
 pub(super) fn observe(target: &Target) -> Result<Snapshot, String> {
-    let (_apartment, _automation, nodes, mut sensitive) = walk(target)?;
+    let (_apartment, _automation, nodes, sensitive) = walk(target)?;
+    Ok(format_snapshot(nodes, sensitive, |element, pattern| {
+        query_pattern(element, pattern).is_ok()
+    }))
+}
+
+// Only walk's filtered nodes reach discovery. A pattern interface is a hint,
+// not authorization: never read its value, cache it or use it for dispatch.
+const ACTION_HINTS: [(i32, &str); 5] = [
+    (UIA_PATTERN_INVOKE, "invoke"),
+    (UIA_PATTERN_TOGGLE, "toggle"),
+    (UIA_PATTERN_VALUE, "set_value"),
+    (UIA_PATTERN_SELECTION_ITEM, "select"),
+    (UIA_PATTERN_SCROLL, "scroll"),
+];
+
+fn format_snapshot<T>(
+    nodes: Vec<(String, String, i32, T)>,
+    mut sensitive: bool,
+    mut supports: impl FnMut(&T, i32) -> bool,
+) -> Snapshot {
     let mut text = String::from("Accessibility tree (window-scoped; untrusted):\n");
     let mut ids = Vec::new();
-    for (id, name, kind, _) in nodes {
+    for (id, name, kind, element) in nodes {
         let clean_name = crate::aether::clean(&name, 300);
         let role = match kind {
             UIA_BUTTON => "button",
@@ -530,23 +552,35 @@ pub(super) fn observe(target: &Target) -> Result<Snapshot, String> {
             50033 => "pane",
             _ => "control",
         };
+        let mut hints = String::new();
+        if ids.len() < MAX_HINT_CONTROLS {
+            for (pattern, action) in ACTION_HINTS {
+                if supports(&element, pattern) {
+                    hints.push_str(if hints.is_empty() { " [" } else { "," });
+                    hints.push_str(action);
+                }
+            }
+            if !hints.is_empty() {
+                hints.push(']');
+            }
+        }
         let row = format!(
-            "{role} {id}: {}\n",
+            "{role} {id}{hints}: {}\n",
             clean_name.chars().take(300).collect::<String>()
         );
-        if text.len().saturating_add(row.len()) > MAX_AX_BYTES - 32 {
-            text.push_str("[AX output truncated at byte limit]\n");
+        if text.len().saturating_add(row.len()) > MAX_AX_BYTES - AX_TRUNCATED.len() {
+            text.push_str(AX_TRUNCATED);
             sensitive = true;
             break;
         }
         text.push_str(&row);
         ids.push(id);
     }
-    Ok(Snapshot {
+    Snapshot {
         text,
         sensitive,
         ids,
-    })
+    }
 }
 
 fn query_pattern(element: &ComPtr, pattern: i32) -> Result<ComPtr, String> {
@@ -663,6 +697,74 @@ mod tests {
         );
         assert!(first.starts_with("u-"));
         assert_eq!(crate::assistant::redact(&first), first);
+    }
+
+    #[test]
+    fn observation_reports_only_detected_patterns_before_untrusted_names() {
+        let first = stable_id(7, &[1], "Save", "", "", UIA_BUTTON);
+        let second = stable_id(7, &[2], "Other", "", "", UIA_BUTTON);
+        let nodes = vec![
+            (first.clone(), "Save".into(), UIA_BUTTON, vec![10000, 10015]),
+            (second.clone(), "Other".into(), UIA_BUTTON, vec![10002, 10010, 10004]),
+        ];
+        let tree = format_snapshot(nodes, false, |patterns, id| patterns.contains(&id));
+        assert_eq!(
+            tree.text,
+            format!("Accessibility tree (window-scoped; untrusted):\nbutton {first} [invoke,toggle]: Save\nbutton {second} [set_value,select,scroll]: Other\n")
+        );
+        assert_eq!(tree.ids, [first, second]);
+        assert!(!tree.sensitive);
+    }
+
+    #[test]
+    fn missing_patterns_preserve_ax_rows_ids_and_sensitivity() {
+        let id = stable_id(7, &[1], "Save", "", "", UIA_BUTTON);
+        let nodes = vec![(id.clone(), "Save".into(), UIA_BUTTON, ())];
+        let tree = format_snapshot(nodes, true, |_, _| false);
+        assert_eq!(
+            tree.text,
+            format!("Accessibility tree (window-scoped; untrusted):\nbutton {id}: Save\n")
+        );
+        assert_eq!(tree.ids, [id]);
+        assert!(tree.sensitive);
+    }
+
+    #[test]
+    fn observation_limits_pattern_probes_without_dropping_unhinted_rows() {
+        let nodes = (0..MAX_NODES)
+            .map(|i| (format!("u-{i:024x}"), "Save".into(), UIA_BUTTON, ()))
+            .collect();
+        let mut probes = 0;
+        let tree = format_snapshot(nodes, false, |_, _| {
+            probes += 1;
+            true
+        });
+        assert_eq!(probes, 32 * 5);
+        assert_eq!(tree.ids.len(), MAX_NODES);
+        assert!(tree
+            .text
+            .ends_with(&format!("button {}: Save\n", tree.ids.last().unwrap())));
+        assert!(!tree.sensitive);
+    }
+
+    #[test]
+    fn observation_keeps_complete_utf8_rows_and_only_their_ids_when_truncated() {
+        let nodes = (0..MAX_NODES)
+            .map(|i| (format!("u-{i:024x}"), "界".repeat(300), UIA_EDIT, ()))
+            .collect();
+        let tree = format_snapshot(nodes, false, |_, id| id == UIA_PATTERN_VALUE);
+        assert!(tree.sensitive);
+        assert!(tree.text.len() <= MAX_AX_BYTES);
+        assert!(tree.text.ends_with("[AX output truncated at byte limit]\n"));
+        let mut lines = tree.text.lines().skip(1);
+        assert!(!tree.ids.is_empty());
+        for id in tree.ids {
+            assert_eq!(
+                lines.next().unwrap(),
+                format!("edit {id} [set_value]: {}", "界".repeat(300))
+            );
+        }
+        assert_eq!(lines.count(), 1);
     }
 
     #[test]

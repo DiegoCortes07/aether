@@ -53,6 +53,12 @@ pub mod mcp_serve;
 /// JSON-RPC/MCP message handling shared by the stdio spike server and the engine bridge (odd/tasks/aether-mcp-native.md T0).
 pub mod mcp_rpc;
 pub(crate) mod computer;
+
+/// Seed a mock lease for TUI tests without exposing the lease or touching Windows.
+#[cfg(test)]
+pub(crate) fn activate_computer_fixture(aether: &Aether) {
+    aether.computer_fixture();
+}
 /// The engine side of the MCP bridge and the `--mcp-bridge` stdio relay (odd/tasks/aether-mcp-native.md T1).
 pub mod mcp_bridge;
 /// The tool registry served natively over MCP: tool list and rules (odd/tasks/aether-mcp-native.md T0).

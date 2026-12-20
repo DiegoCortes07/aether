@@ -2251,6 +2251,152 @@ fn the_cached_label_and_choices_are_refreshed_by_a_slow_interval_too() {
     assert_eq!(panel.model_choices(), ["deepseek-flash", "deepseek-v4-pro"]);
 }
 
+#[test]
+fn computer_lease_changes_trigger_an_idle_redraw_without_touching_chat_rows() {
+    let (_dir, _db, mut panel) = real_panel();
+    let engine = panel._backend.as_ref().unwrap().aether.clone();
+    panel.poll();
+    let rows = panel.rendered_rows();
+    crate::aether::activate_computer_fixture(&engine);
+    assert!(panel.poll(), "show newly active session");
+    assert!(!panel.poll(), "same countdown: no idle redraw");
+    engine.computer_command("off");
+    assert!(panel.poll(), "clear the indicator after an external stop");
+    assert!(Rc::ptr_eq(&rows, &panel.rendered_rows()));
+}
+
+#[test]
+fn computer_badge_opens_status_without_toggling_plan_or_revoking_access() {
+    use crate::tui::{composer_controls, Action, Position, State};
+    let (_dir, db, mut panel) = real_panel();
+    assert!(panel.set_provider_model("deepseek", "deepseek-flash"));
+    let before = stored(&db);
+    crate::aether::activate_computer_fixture(&panel._backend.as_ref().unwrap().aether);
+    let mut state = State::default();
+    for width in [20, 32, 50, 78, 120] {
+        let mut terminal = Terminal::new(TestBackend::new(width, 4)).unwrap();
+        let area = Rect::new(0, 0, width, 4);
+        terminal.draw(|frame| composer_controls::draw(frame, area, &panel)).unwrap();
+        let ((x,y), _) = find(&terminal, "CU");
+        let action = composer_controls::click(area, Position::new(x,y), &mut panel, &mut state);
+        assert_eq!(action, Some(Action::Command("computer status".into())), "{width}");
+    }
+    panel.run_command("computer status");
+    let (title, body) = last_output(&panel);
+    assert!(title.contains("Computer Use"));
+    for word in ["fixture.exe", "PID 2", "HWND 1", "deepseek-flash", "AX 0/20", "Acciones 0/5", "Capturas no", "Clic no", "/computer off", "Ctrl+Alt+Shift+Backspace"] {
+        assert!(body.contains(word), "{word}: {body}");
+    }
+    assert!(!body.contains("fixture-label"));
+    assert!(panel.computer_indicator().is_some());
+    assert!(!panel.plan_mode());
+    assert_eq!(stored(&db), before);
+    panel.run_command("computer off");
+    assert!(panel.computer_indicator().is_none());
+}
+
+#[test]
+fn computer_access_is_visible_in_both_interfaces_even_without_a_status_note() {
+    use crate::tui::interface::{self, Interface};
+    interface::set(Interface::Rail);
+    for (width, height) in [(80,24),(100,30),(140,40),(180,50)] {
+        let (_dir, _db, panel) = real_panel();
+        crate::aether::activate_computer_fixture(&panel._backend.as_ref().unwrap().aether);
+        let terminal = selection_script(VecDeque::from([press(KeyCode::Char('i'))]), panel, width, height);
+        find(&terminal, "CU ");
+        find(&terminal, "Acciones 0/5");
+        find(&terminal, "Ctrl+Alt+Shift+Backspace");
+    }
+}
+
+#[test]
+fn computer_model_menu_fits_the_narrow_chat_with_the_consequence_of_switching() {
+    let (_dir, _, mut panel) = real_panel();
+    assert!(panel.set_provider_model("deepseek", "deepseek-flash"));
+    panel.run_command("computer models");
+    let terminal = selection_script(VecDeque::from([press(KeyCode::Char('i'))]), panel, 80, 24);
+    for text in ["Actual:", "deepseek-flash", "claude-opus-5-5", "gpt-6.3-astra", "/computer model", "revoca el acceso"] {
+        find(&terminal, text);
+    }
+}
+
+#[test]
+fn computer_models_lists_local_routes_without_changing_selection_or_authority() {
+    let (_dir, db, mut panel) = real_panel();
+    assert!(panel.set_provider_model("deepseek", "deepseek-v4-pro"));
+    let before = stored(&db);
+    let lookups = crate::assistant::discovery::snapshot_calls();
+    panel.run_command("computer models");
+    assert_eq!(crate::assistant::discovery::snapshot_calls(), lookups, "local menu must not trigger provider discovery");
+    let (_, output) = last_output(&panel);
+    for line in [
+        "Actual: deepseek · deepseek-v4-pro",
+        "flash   deepseek       deepseek-flash      AX + capturas con permiso",
+        "opus    anthropic-api  claude-opus-5-5     AX + capturas con permiso",
+        "astra   openai-api     gpt-6.3-astra       Solo AX",
+        "/computer model <alias>",
+    ] {
+        assert!(output.contains(line), "{output}");
+    }
+    assert_eq!(stored(&db), before);
+    assert!(panel.computer_indicator().is_none());
+}
+
+#[test]
+fn computer_model_saves_native_pair_and_revokes_without_granting_access() {
+    let (_dir, db, mut panel) = real_panel();
+    for (key, engine, model) in [
+        ("flash", "deepseek", "deepseek-flash"),
+        ("opus", "anthropic-api", "claude-opus-5-5"),
+        ("astra", "openai-api", "gpt-6.3-astra"),
+    ] {
+        assert!(crate::assistant::registry::get(engine).unwrap().native);
+        crate::aether::activate_computer_fixture(&panel._backend.as_ref().unwrap().aether);
+        assert!(panel.computer_indicator().is_some());
+        let before = audits(&db);
+        panel.run_command(&format!("computer model {key}"));
+        assert_eq!(audits(&db), before + 1);
+        assert_eq!(Memory::open(&db).unwrap().engine_settings().engine, engine);
+        assert_eq!(stored(&db).0[engine], model);
+        assert!(panel.engine_label().unwrap().contains(model));
+        assert!(panel.note().unwrap().contains("vuelve a autorizar"));
+        assert!(panel.computer_indicator().is_none());
+        panel.run_command("computer models");
+        assert!(last_output(&panel).1.contains(&format!("Actual: {engine} · {model}")));
+    }
+}
+
+#[test]
+fn computer_model_refusals_preserve_settings_and_existing_off_and_status_work() {
+    let (_dir, db, mut panel) = real_panel();
+    let before = stored(&db);
+    let label = panel.engine_label();
+    crate::aether::activate_computer_fixture(&panel._backend.as_ref().unwrap().aether);
+    for cmd in ["computer model", "computer model nope", "computer model opus extra", "computer models flash"] {
+        panel.run_command(cmd);
+        assert_eq!(panel.note(), Some("Usa /computer models o /computer model <alias>."));
+        assert!(panel.computer_indicator().is_some());
+        assert_eq!(stored(&db), before);
+        assert_eq!(panel.engine_label(), label);
+    }
+    assert!(panel.start(panel.engine.clone().unwrap(), STATE_COMMAND, |_| Ok(Finished::default())));
+    panel.run_command("computer model opus");
+    assert_eq!(panel.note(), Some(BUSY_NOTE));
+    assert_eq!(stored(&db), before);
+    assert!(panel.computer_indicator().is_some());
+    panel.run_command("computer off");
+    assert_eq!(panel.note(), Some("Computer Use off."));
+    panel.turn = None;
+    panel.run_command("computer status");
+    assert!(panel.note().unwrap().starts_with("Computer Use is off."));
+    panel.run_command("plan");
+    assert!(panel.plan_mode());
+    panel.run_command("computer model opus");
+    assert_eq!(panel.note(), Some("Exit plan mode and resolve pending questions first."));
+    assert_eq!(stored(&db), before);
+    assert!(panel.computer_indicator().is_none());
+}
+
 // ---------- the two-step `/model` picker over the panel (T9, S17) ----------
 
 fn audits(db: &std::path::Path) -> usize {

@@ -12,6 +12,7 @@ mod uia;
 mod window;
 #[cfg(windows)]
 mod worker;
+pub(crate) use policy::{Indicator, STOP_KEY};
 pub(super) use policy::{scoped, tools, Access, Operation, State};
 
 #[cfg(windows)]

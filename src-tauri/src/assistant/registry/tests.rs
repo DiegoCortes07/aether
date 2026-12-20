@@ -22,8 +22,12 @@ fn the_catalogue_of_every_engine_is_what_it_was() {
     assert_eq!(openai.len(), 11);
     assert_eq!((openai[0], openai[1], openai[10]), ("default", "gpt-6.2-sol", "gpt-5.6-luna"));
     let api = names("openai-api");
-    assert_eq!(api.len(), 10);
-    assert_eq!((api[0], api[1], api[9]), ("gpt-6.1-sol", "gpt-6.2-sol", "gpt-5.6-luna"));
+    // Adding Astra to the direct API must not reorder older choices or change the CLI above.
+    assert_eq!(api, [
+        "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-astra", "gpt-6.1-terra",
+        "gpt-6-sol", "gpt-6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna",
+        "gpt-6.3-astra",
+    ]);
     assert_eq!(names("deepseek"), ["deepseek-flash", "deepseek-v4-pro"]);
     let agy = names("agy");
     assert_eq!(agy.len(), 18);

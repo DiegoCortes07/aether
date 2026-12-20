@@ -3945,6 +3945,9 @@ fn render_panels(frame: &mut Frame, p: &layout::Panels, state: &State, content: 
             continue;
         }
         if let (AETHER_TITLE, Some(panel)) = (title, panel) {
+            let block = if let Some(active) = panel.computer_indicator() {
+                block.title_bottom(composer_controls::classic_status(active, area.width.saturating_sub(2)))
+            } else { block };
             frame.render_widget(block, area);
             chat::render(frame, inner, panel);
             continue;
@@ -4048,7 +4051,12 @@ fn render_rail(frame: &mut Frame, p: &layout::Panels, state: &State, content: &C
     if hints_y < frame.area().y + frame.area().height {
         let bar = if alone && bar == shortcuts::BAR_ENTRADA { shortcuts::BAR_CONCENTRACION } else { bar };
         let room = input_box.width.saturating_sub(2);
-        frame.render_widget(Paragraph::new(Line::from(keybar::spans(bar, usize::from(room)))), Rect::new(input_box.x + 2, hints_y, room, 1));
+        let mut hints = if panel.and_then(Panel::computer_indicator).is_some() {
+            composer_controls::stop_hint(room)
+        } else { Vec::new() };
+        let used: usize = hints.iter().map(Span::width).sum();
+        hints.extend(keybar::spans(bar, usize::from(room).saturating_sub(used)));
+        frame.render_widget(Paragraph::new(Line::from(hints)), Rect::new(input_box.x + 2, hints_y, room, 1));
     }
     render_right(frame, p.quota, quota, content, panel);
 }

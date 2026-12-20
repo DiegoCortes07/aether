@@ -1,6 +1,6 @@
 # Computer Use en Aether — estado, funcionamiento y visión
 
-*Documento de trabajo — 16 de diciembre de 2026 · copia versionada en `docs/computer-use-en-aether.md`*
+*Estado revisado el 20 de diciembre de 2026 · copia versionada en `docs/computer-use-en-aether.md`*
 
 > Esta copia incorpora la revisión de diseño sobre inyección de instrucciones desde la pantalla, clases de acción, listas blancas, topes por motor, teclado, navegador y self-test. El original del Escritorio no se modifica.
 
@@ -25,7 +25,7 @@ La revisión añade una condición central: **la pantalla es contenido no confia
   - `fe83369` lease auditado por observación y acción confirmada
   - `281522e` selección local de ventana, vista previa y atajo de emergencia en la TUI
   - `1260ec0` documentación
-- Documentación del proyecto: `docs/aether-computer-use.md`.
+- Guías: [autorizar y detener](aether-computer-use.md) y [modelos, fuentes y mantenimiento](computer-use-modelos.md).
 - Código: `src-tauri/src/aether/computer/`
   - `mod.rs` — tipos y despacho al worker
   - `policy.rs` — concesión, lease, auditoría, herramientas del modelo
@@ -33,9 +33,8 @@ La revisión añade una condición central: **la pantalla es contenido no confia
   - `uia.rs` — árbol de accesibilidad y acciones UI Automation
   - `worker.rs` — proceso aislado, pipe privado, atajo de emergencia
   - `tests.rs` y `src-tauri/src/aether/tests/computer_use.rs` — pruebas
-- Pruebas relacionadas con `computer`: **15 passed, 0 failed** (ejecutadas el 16/12/2026).
-- El binario `src-tauri/target/release/aether-tui.exe` (el que usa el comando `aether`) ya incluye Computer Use.
-- No existe una prueba end-to-end automática contra una aplicación real; la verificación es unitaria y de protocolo.
+- Para comprobar esta versión, ejecuta `cargo test --lib computer` desde `src-tauri/`. Incluye pruebas de protocolo, observaciones simuladas, autorizaciones, selección de modelos y renderizado en terminal de prueba. El filtro también coincide con algunos nombres no relacionados.
+- Las pruebas no sustituyen una sesión manual con una aplicación real y una cuenta de proveedor. Si usas un binario instalado, comprueba que incorpore estos cambios.
 
 ---
 
@@ -47,7 +46,7 @@ La revisión añade una condición central: **la pantalla es contenido no confia
 2. Opciones: sin opciones (solo AX), `images` (captura), `actions` (acciones semánticas), `actions click` (clic izquierdo).
 3. Aether identifica la ventana en el worker aislado y muestra una vista previa local con un código aleatorio de un solo uso.
 4. `/computer allow <código>` dentro de 60 segundos.
-5. `/computer status` muestra el indicador; `/computer off` o el atajo global **Ctrl+Alt+Shift+Backspace** apagan el acceso. Si el atajo no se puede registrar, la autorización se deniega.
+5. El indicador **CU** muestra la cuenta atrás en el borde del chat clásico o en el compositor de riel. En el riel, pulsarlo equivale a `/computer status`: muestra una instantánea local de la ventana, el modelo, el uso y los permisos, sin otra observación. `/computer off` o **Ctrl+Alt+Shift+Backspace** apagan el acceso. Si no se puede registrar el atajo, se deniega la autorización.
 
 El modelo nunca puede activar el permiso ni elegir el HWND: solo lo activa un comando escrito por el usuario.
 
@@ -74,6 +73,7 @@ Solo aparecen en el catálogo mientras hay un lease activo para ese motor/modelo
 ### 2.5 Observación
 
 - **AX**: UI Automation por COM directo. Límites: profundidad 8, 160 nodos, 10 KiB de salida. Campos de contraseña excluidos y marcados como sensibles. IDs opacos `u-<hash>` ligados a runtime ID y metadatos.
+- **Acciones detectadas**: para los primeros 32 controles se consultan hasta cinco patrones por control. Una pista como `[invoke,toggle]` no confirma que el control esté habilitado ni reemplaza la autorización. Si falta, no se puede inferir que el control no admita acciones.
 - **Imagen**: captura de la ventana con `PrintWindow` a memoria (nunca del escritorio), PNG hasta 1280×720 y 384 KiB; rechaza capturas vacías o negras. Solo se permite tras observar AX y solo en modelos soportados.
 
 ### 2.6 Acciones
@@ -106,6 +106,8 @@ Solo aparecen en el catálogo mientras hay un lease activo para ese motor/modelo
 
 ## 3. Modelos que pueden usarlo
 
+`/computer models` consulta las recomendaciones locales. `/computer model flash`, `/computer model opus` y `/computer model astra` guardan el proveedor y modelo del chat y revocan la autorización. No hay cambio automático de proveedor durante una sesión autorizada. La [lista mantenible](computer-use-modelos.md) distingue las capacidades del proveedor de las entradas que Aether entrega.
+
 ### 3.1 Captura de pantalla (`images`)
 
 Solo estos:
@@ -115,17 +117,7 @@ Solo estos:
 | `deepseek` (DeepSeek API directo) | `deepseek-flash` (DeepSeek V4.1 Flash) | `deepseek-v4-pro` no está incluido |
 | `anthropic-api` (Anthropic API) | Modelos `claude-*` válidos del catálogo: `claude-sonnet-5-5`, `claude-opus-5-5`, `claude-fable-5-2`, `claude-haiku-5-5`, etc. | Anthropic API directa, no Claude Code CLI |
 
-La comprobación está en `src-tauri/src/aether/mcp_rpc.rs`:
-
-```rust
-pub(crate) fn supports_screenshot(engine: &str, model: &str) -> bool {
-    match engine {
-        "deepseek" => model == "deepseek-flash",
-        "anthropic-api" => model.starts_with("claude-") && crate::assistant::models::is_valid(engine, model),
-        _ => false,
-    }
-}
-```
+La regla está en [`screenshot_route`](../src-tauri/src/aether/mcp_rpc.rs). Para mostrar recomendaciones, `seeded_screenshot` usa el catálogo local sin consultar credenciales. Al autorizar y entregar capturas, `supports_screenshot` comprueba el modelo con el catálogo válido del proveedor.
 
 ### 3.2 Solo AX (sin `images`)
 
@@ -138,7 +130,7 @@ Cualquier otro motor/modelo seleccionado en el chat: Claude Code CLI, Codex/Open
 | OpenCode + DeepSeek V4.1 Flash | No | Motor `opencode`; al pedir `images` responde “This model is AX-only. Omit images.” |
 | Claude Opus vía Anthropic API directa | Sí | Computer Use completo con imágenes |
 | Claude Opus vía Claude Code CLI o AGY | No | Solo AX + acciones |
-| Astra (GPT-6.2 Astra) vía Codex CLI u OpenAI API | No | Solo AX + acciones |
+| GPT-6.3 Astra vía OpenAI API directa | No | AX y acciones autorizadas; Aether no transporta capturas en este canal |
 
 ### 3.4 Por qué no están los demás
 

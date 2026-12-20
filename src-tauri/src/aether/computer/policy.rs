@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 const OFF: &str =
     "Computer Use is off. Use /computer window <pick|HWND> [images] [actions] [click].";
 const USAGE: &str = "Use /computer window <pick|HWND> [images] [actions] [click], /computer allow <code>, /computer status or /computer off.";
-const STOP_KEY: &str = "Ctrl+Alt+Shift+Backspace";
+pub(crate) const STOP_KEY: &str = "Ctrl+Alt+Shift+Backspace";
 const LIFE: Duration = Duration::from_secs(180);
 const MAX_READS: u8 = 20;
 const MAX_ACTIONS: u8 = 5;
@@ -68,7 +68,62 @@ pub(in crate::aether) struct Lease {
     _hotkey: Option<worker::Hotkey>,
 }
 
+/// Cheap to compare on a terminal tick. No handles, window contents or approval data.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Indicator {
+    pub(crate) seconds: u64,
+    pub(crate) reads: u8,
+    pub(crate) actions: Option<u8>,
+    images: Option<usize>,
+    click: bool,
+}
+
+impl Indicator {
+    pub(crate) fn counter(self) -> String {
+        match self.actions {
+            Some(n) => format!("Acciones {n}/{MAX_ACTIONS}"),
+            None => format!("AX {}/{MAX_READS}", self.reads),
+        }
+    }
+}
+
 impl Lease {
+    fn indicator(&self) -> Indicator {
+        let modes = self.grant.modes;
+        let budget = self.budget.lock().unwrap();
+        let left = self.until.saturating_duration_since(Instant::now());
+        Indicator {
+            seconds: left.as_millis().div_ceil(1000) as u64,
+            reads: budget.reads,
+            actions: modes.actions.then_some(budget.actions),
+            images: modes.images.then_some(budget.screenshots.len()),
+            click: modes.click,
+        }
+    }
+
+    // A local snapshot, not an observation. Never print a window title, AX or user profile path.
+    fn status(&self) -> String {
+        let i = self.indicator();
+        let target = &self.grant.target;
+        let route = &self.grant.route;
+        let app = std::path::Path::new(&target.path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("—");
+        let actions = i.actions.map_or_else(|| "no".into(), |n| format!("{n}/{MAX_ACTIONS}"));
+        let images = i.images.map_or_else(|| "no".into(), |n| format!("{n}/2"));
+        let click = if i.click { "sí" } else { "no" };
+        format!(
+            "Ventana   {} · PID {} · HWND {}\n\
+             Modelo    {} / {}\n\
+             Uso       {} s restantes · AX {}/{MAX_READS} · Acciones {actions}\n\
+             Permisos  Capturas {images} · Clic {click}\n\
+             Detener   /computer off · {STOP_KEY}",
+            clean(app, 40), target.pid, target.hwnd,
+            clean(&route.engine, 48), clean(&route.model, 80), i.seconds, i.reads
+        )
+    }
+
     pub(in crate::aether) fn live(&self) -> bool {
         !self.stop.load(Ordering::SeqCst) && Instant::now() < self.until
     }
@@ -330,14 +385,8 @@ impl Aether {
         Some(a)
     }
 
-    pub(crate) fn computer_indicator(&self) -> Option<String> {
-        let a = self.computer.active()?;
-        let remaining = a.until.saturating_duration_since(Instant::now()).as_secs();
-        let budget = a.budget.lock().unwrap();
-        Some(format!(
-            "CU {}s {}/{} · {}",
-            remaining, budget.actions, MAX_ACTIONS, STOP_KEY
-        ))
+    pub(crate) fn computer_indicator(&self) -> Option<Indicator> {
+        self.computer.active().map(|access| access.indicator())
     }
 
     pub(crate) fn computer_command(&self, arg: &str) -> String {
@@ -347,7 +396,7 @@ impl Aether {
             return "Computer Use off.".into();
         }
         if words.is_empty() || words == ["status"] {
-            return self.computer_indicator().unwrap_or_else(|| OFF.into());
+            return self.computer.active().map_or_else(|| OFF.into(), |access| access.status());
         }
         let Ok(_turn) = self.turn.try_lock() else {
             return "Wait for the current turn to finish.".into();
