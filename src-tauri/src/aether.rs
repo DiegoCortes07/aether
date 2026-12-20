@@ -5033,7 +5033,7 @@ impl Aether {
         let raw = RawProposal {
             title: "Iniciar un agente".into(), target_session: call.text("folder"), action: "term_spawn".into(),
             payload: program, explanation: "Pedido por el usuario en el chat".into(),
-            launch: LaunchOptions { model: choice(model), effort: choice(effort), profile: choice(profile), shared_cargo_target: true },
+            launch: LaunchOptions { model: choice(model), effort: choice(effort), profile: choice(profile), shared_cargo_target: true, ..LaunchOptions::default() },
         };
         let followup = |task| Followup { task: edit::handoff::with_task_done_instruction(task), automatic: false };
         // A model's explicit no-task launch never skips the yes: only the user's own typed command does.
