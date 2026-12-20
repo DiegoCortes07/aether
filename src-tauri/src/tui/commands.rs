@@ -130,7 +130,7 @@ pub(crate) const COMMANDS: [Command; 79] = [
     Command { name: "synthesis", usage: "/synthesis [on|off]", about: "síntesis con IA de la memoria: estado; on la activa (gasta cuota), off la apaga", takes_args: true },
     Command { name: "autonomy", usage: "/autonomy [preset|set|stop] [--project <ruta>]", about: "estado y control de la autonomía; stop la apaga al instante", takes_args: true },
     Command { name: "budget", usage: "/budget [set|clear] <ámbito> [valor]", about: "consumo hoy y semana; set/clear fijan topes (global, project, mission)", takes_args: true },
-    Command { name: "computer", usage: "/computer [models|model <key>|window|allow|status|off]", about: "Windows 11: authorize one window; Ctrl+Alt+Shift+Backspace stops", takes_args: true },
+    Command { name: "computer", usage: "/computer [models|model <alias>|window|allow|status|off]", about: "Windows 11: elige modelo y autoriza una ventana; Ctrl+Alt+Shift+Backspace detiene el acceso", takes_args: true },
     Command { name: "mcp", usage: "/mcp [enable|disable|restart <nombre>]", about: "servidores MCP: estado y herramientas; enable, disable o restart un servidor", takes_args: true },
     Command { name: "pipelines", usage: "/pipelines", about: "pipelines de misiones: grafo y estado de cada paso (solo lectura)", takes_args: false },
     Command { name: "planet", usage: "/planet [corazón|nombre]", about: "enciende o apaga el corazón o el nombre del planeta (se guarda)", takes_args: true },

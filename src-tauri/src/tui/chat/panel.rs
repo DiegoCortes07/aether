@@ -684,6 +684,8 @@ pub(in crate::tui) struct Panel {
     question: Option<Asked>,
     /// What its live row says, as of the last `poll`: the row is drawn again when this changes, once a second.
     waiting: Option<Waiting>,
+    /// Last visible counters, not part of the conversation's layout cache.
+    pub(in crate::tui) computer_tick: Cell<Option<aether::computer::Indicator>>,
     scoped_approval: Option<String>,
     /// The tool the running turn uses now and what it acts on (`AetherEvent::ToolStart`, S14), until its `Tool` arrives.
     using: Option<(String, String)>,
@@ -814,7 +816,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     pub(in crate::tui) fn new(engine: Arc<dyn Engine>, events: Receiver<AetherEvent>) -> Self {
         let log = Log::default();
         let edits = engine.edits_enabled();
-        Self { origins: Default::default(), edits, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: Some(engine), events: Some(Box::new(move || events.try_recv().map(PanelEvent::Plain))), tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), question: None, waiting: None, scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None }
+        Self { origins: Default::default(), edits, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: Some(engine), events: Some(Box::new(move || events.try_recv().map(PanelEvent::Plain))), tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), question: None, waiting: None, computer_tick: Cell::new(None), scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None }
     }
 
     /// `/provider <name>` (T10, S10, S11): saves the choice through the assistant (one audited, atomic write), reads it back, and
@@ -912,7 +914,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                 };
                 if result.contains('\n') {
                     self.note = None;
-                    self.print(("Computer Use (local preview)".into(), result));
+                    self.print(("Computer Use · Estado al consultar".into(), result));
                 } else {
                     self.note = Some(result);
                 }
@@ -1170,7 +1172,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     /// Plan mode is on (S14): AETHER's model may only read.
     pub(in crate::tui) fn edits_mode(&self) -> bool { self.edits }
 
-    pub(in crate::tui) fn computer_indicator(&self) -> Option<String> {
+    pub(in crate::tui) fn computer_indicator(&self) -> Option<aether::computer::Indicator> {
         self._backend.as_ref()?.aether.computer_indicator()
     }
 
@@ -1906,7 +1908,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     pub(in crate::tui) fn unavailable(reason: &str) -> Self {
         let mut log = Log::default();
         log.push(Entry::Notice(reason.to_owned()));
-        Self { origins: Default::default(), edits: false, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: None, events: None, tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), question: None, waiting: None, scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None }
+        Self { origins: Default::default(), edits: false, autonomy_pending: None, selected: None, autonomy_badge: None, last_input_origin: None, log, arrivals: Vec::new(), merges: Default::default(), live_test: Default::default(), rendered: RefCell::new(None), selection_held: Cell::new(false), host: None, live_hidden: None, engine: None, events: None, tool_started: None, turn: None, state: STATE_IDLE, memory_state: "unavailable", note: None, note_expires: None, frame: 0, cancelling: false, asking: false, scroll: Cell::new(0), view: Cell::new(DEFAULT_VIEW), mark: 0, keys: None, _backend: None, view_cache: EngineView::empty(), requests: Vec::new(), watch: watch::Watch::default(), profile: None, last_submitted: None, last_images: Vec::new(), told_reader: None, exports: None, spend: None, quota: None, queue: VecDeque::new(), pending_tasks: Vec::new(), question: None, waiting: None, computer_tick: Cell::new(None), scoped_approval: None, using: None, plan: false, find: None, shell: None, shell_runner: Arc::new(crate::tui::shell::System), shell_timeout: crate::tui::shell::TIMEOUT, voice: None, voice_dir: None, voice_session: None }
     }
 
     /// First run: one non-blocking note suggesting `/setup`, only while `none_ready` and never after it was shown once. The offer
@@ -2707,6 +2709,8 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         // Its countdown is drawn under the conversation: the frame redraws with it, the laid out rows stay.
         let waiting = self.question.filter(|_| self.asking && self.turn.is_none()).map(|asked| Waiting::at(asked.asked_at, asked.expires_at, crate::collector::now_ms()));
         changed |= std::mem::replace(&mut self.waiting, waiting) != waiting;
+        let computer = self.computer_indicator();
+        changed |= self.computer_tick.replace(computer) != computer;
         if let Some(message) = self.live_test.poll_journal() {
             if !message.is_empty() { self.print(("Pruebas en vivo".into(), message)); }
             changed = true;

@@ -87,6 +87,9 @@ fn computer_use_requires_audited_typed_actions_and_revokes_pending_work() {
     assert!(a.run_op(&op, false).is_err());
     assert_eq!(window_audits(&b).len(), 1);
     a.run_op(&op, true).unwrap();
+    let status = a.computer_command("status");
+    assert!(status.contains("AX 1/20") && status.contains("Acciones 1/5"), "{status}");
+    assert!(!status.contains("private-input") && !status.contains("fixture-label"));
     let rows = window_audits(&b);
     assert_eq!(rows.len(), 2);
     assert!(rows

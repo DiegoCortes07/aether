@@ -3,7 +3,7 @@ use super::{Panel, BUSY_NOTE};
 use crate::aether::mcp_rpc::supports_screenshot;
 use crate::assistant::{models, registry};
 
-const USAGE: &str = "Use /computer models or /computer model <key>.";
+const USAGE: &str = "Usa /computer models o /computer model <alias>.";
 
 struct Route {
     key: &'static str,
@@ -35,17 +35,15 @@ impl Panel {
         match (words.next(), words.next(), words.next()) {
             (Some("models"), None, None) => {
                 // Reuse the header snapshot, including chat overrides, without a credential lookup.
-                let current = self.engine_label().unwrap_or_else(|| "unknown".into());
-                let mut lines = vec![format!("Effective: {current}"), USAGE.into()];
+                let current = self.engine_label().unwrap_or_else(|| "sin datos".into());
+                let mut lines = vec![format!("Actual: {current}")];
                 for Route { key, engine, model } in selectable() {
-                    let input = if supports_screenshot(engine, model) { "AX + screenshots" } else { "AX only" };
-                    lines.push(format!("{key}: {engine} / {model} · {input}"));
+                    let input = if supports_screenshot(engine, model) { "AX + capturas con permiso" } else { "Solo AX" };
+                    lines.push(format!("{key:<8}{engine:<15}{model:<20}{input}"));
                 }
-                lines.push("AX = accessibility tree. Screenshots require explicit permission.".into());
-                lines.push("Documented routes; account availability not checked.".into());
-                lines.push("Selection saves the chat default across sessions and ends Computer Use. Reauthorize separately.".into());
+                lines.push("/computer model <alias> · Guarda el modelo del chat y revoca el acceso.".into());
                 self.note = None;
-                self.print(("Computer Use · models".into(), lines.join("\n")));
+                self.print(("Computer Use · Modelos sugeridos (cuenta sin verificar)".into(), lines.join("\n")));
             }
             (Some("model"), Some(key), None) => {
                 let Some(route) = selectable().find(|route| route.key == key) else {
@@ -59,7 +57,7 @@ impl Panel {
                 } else if self.set_provider_model(route.engine, route.model) {
                     // The picker clears the chat override, which also revokes the preview and lease.
                     let saved = self.note.take().unwrap_or_default();
-                    self.note = Some(format!("Chat default saved; reauthorize Computer Use. {saved}"));
+                    self.note = Some(format!("Modelo guardado; vuelve a autorizar la ventana. {saved}"));
                 }
             }
             _ => self.note = Some(USAGE.into()),

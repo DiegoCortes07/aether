@@ -2,14 +2,20 @@
 
 Computer Use está desactivado hasta que autorices una ventana visible, no elevada. Empieza después de elegir proveedor/modelo y salir de `/plan`. No actives acceso con contraseñas, datos de pago o contenido que no quieras compartir con el proveedor.
 
+## Elegir el modelo
+
+Consulta `/computer models`. Para cambiar de modelo usa `/computer model flash`, `/computer model opus` o `/computer model astra`. **La elección se guarda para el chat y revoca el acceso anterior**. No activa Computer Use ni comprueba que tengas saldo o acceso a la API. Revisa las [rutas, las capturas admitidas y cómo actualizar la lista](computer-use-modelos.md).
+
 ## Autorizar una ventana
 
 1. Escribe `/computer window pick` y cambia a la ventana deseada dentro de cuatro segundos; o especifica un HWND que ya conozcas: `/computer window 0x1234`.
 2. Regresa a AETHER y revisa la vista previa local: aplicación, título no confiable, identidad, modelo, capacidades y aviso de retención.
 3. Teclea `/computer allow <código>` dentro de 60 segundos. El código aleatorio es de un uso; ningún modelo, MCP o respuesta JSON puede autorizar por ti.
-4. Verifica `/computer status` y el indicador del compositor. Para cerrar de inmediato usa `/computer off` o `Ctrl+Alt+Shift+Backspace`.
+4. Comprueba el indicador **CU** al pie del chat. Muestra el tiempo restante y, si hay espacio, las acciones consumidas o las lecturas AX cuando no se permiten acciones. Para cerrar de inmediato usa `/computer off` o `Ctrl+Alt+Shift+Backspace`.
 
-La concesión caduca a los 180 segundos, 20 observaciones, cinco acciones confirmadas o dos imágenes distintas. Cambiar proveedor, modelo, conversación, cancelar o entrar en plan mode la revoca. No persistimos la concesión. Una acción aceptada puede producir efectos que no se pueden deshacer; comprueba la aplicación al terminar.
+En la interfaz de riel, pulsa **CU** para consultar el estado. En cualquier interfaz, escribe `/computer status`. El informe local identifica la aplicación, la ventana y el modelo; muestra los límites usados y si están permitidos las capturas y el clic. Es una instantánea, no una nueva lectura de la ventana. El indicador se actualiza mientras el acceso siga activo.
+
+El acceso dura como máximo 180 segundos. Hay límites independientes: 20 observaciones, cinco acciones confirmadas y dos imágenes distintas. Cada intento consume su cuota de lectura o acción aunque la operación falle. Agotar una cuota no reinicia las demás. Cambiar proveedor, modelo, conversación, cancelar o entrar en plan mode la revoca. No persistimos la concesión. Una acción aceptada puede producir efectos que no se pueden deshacer; comprueba la aplicación al terminar.
 
 ## Capacidades opcionales
 

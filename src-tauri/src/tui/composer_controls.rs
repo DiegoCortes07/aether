@@ -6,9 +6,10 @@
 //! badge of the HUD while plan mode is on. A control's cells are its whole run, the blank cells that set it apart from
 //! its neighbours included, so two pills never touch and a click between them still lands on one.
 use super::*;
+use crate::aether::computer::{Indicator, STOP_KEY};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Control { Attach, Model, Effort, Mode, Context, Queue, Send }
+pub(super) enum Control { Attach, Model, Effort, Mode, Computer, Context, Queue, Send }
 
 /// A blank cell of the edge, between two controls.
 fn gap() -> Span<'static> {
@@ -43,19 +44,60 @@ fn wide(spans: &[Span<'static>]) -> u16 {
     spans.iter().map(Span::width).sum::<usize>() as u16
 }
 
+/// A live permission takes priority over optional controls. Never suggest an
+/// action budget when this window was authorized only for observation.
+fn badge(i: Indicator, room: u16) -> Vec<Span<'static>> {
+    let accent = if i.seconds <= 15 { theme::RUBY } else if i.actions.is_some() { theme::AMBER } else { theme::CYAN };
+    let clock = format!("{}:{:02}", i.seconds / 60, i.seconds % 60);
+    let mut spans = vec![theme::badge("CU", accent)];
+    for label in [format!("{clock} · {}", i.counter()), clock] {
+        let pill = theme::pill(label, accent);
+        if wide(&spans) + pill.width() as u16 <= room {
+            spans.push(pill);
+            break;
+        }
+    }
+    spans
+}
+
+/// Reuse the classic chat's bottom border and the rail's key row, so neither
+/// the countdown nor the emergency shortcut consumes a conversation row.
+pub(super) fn stop_hint(room: u16) -> Vec<Span<'static>> {
+    let mut stop = vec![theme::key(STOP_KEY), Span::styled(" Detener  ", Style::new().fg(theme::NEUTRAL))];
+    if wide(&stop) > room { stop.pop(); }
+    if wide(&stop) > room { stop = vec![theme::key("/computer off")]; }
+    if wide(&stop) > room { stop.clear(); }
+    stop
+}
+
+pub(super) fn classic_status(i: Indicator, room: u16) -> Line<'static> {
+    let stop = stop_hint(room.saturating_sub(4));
+    let mut spans = badge(i, room.saturating_sub(wide(&stop)));
+    spans.extend(stop);
+    Line::from(spans)
+}
+
 fn items(area: Rect, panel: &Panel) -> Vec<(Rect, Control, Vec<Span<'static>>)> {
+    let active = panel.computer_indicator();
+    panel.computer_tick.set(active);
+    controls(area, panel, active)
+}
+
+fn controls(area: Rect, panel: &Panel, active: Option<Indicator>) -> Vec<(Rect, Control, Vec<Span<'static>>)> {
     let (x, y) = (area.x.saturating_add(2), area.bottom().saturating_sub(1));
     let end = area.right().saturating_sub(2);
     if area.height < 3 || end.saturating_sub(x) < 8 { return Vec::new(); }
     let send = send(area.width >= 28);
     // What each control leaves free, in the order they are worth having: one that does not fit is left out.
     let mut free = end - x - wide(&send);
+    let badge_room = free;
     let mut fits = |look: &[Span<'static>]| { let fits = wide(look) <= free; if fits { free -= wide(look); } fits };
 
-    let mut left = vec![(Control::Attach, attach(area.width >= 58))];
+    let show_name = area.width >= if active.is_some() { 90 } else { 58 };
+    let mut left = vec![(Control::Attach, attach(show_name))];
     if panel.queue_len() > 0 { left.push((Control::Queue, vec![gap(), theme::pill(format!("Cola {}", panel.queue_len()), theme::AMBER), gap()])); }
-    if let Some(active) = panel.computer_indicator() {
-        left.insert(0, (Control::Mode, vec![gap(), quiet_pill(&active), gap()]));
+    if let Some(indicator) = active {
+        left.insert(0, (Control::Computer, badge(indicator, badge_room)));
     } else {
         left.push((Control::Mode, mode(panel.plan_mode())));
     }
@@ -100,7 +142,8 @@ pub(super) fn draw(frame: &mut Frame, area: Rect, panel: &Panel) {
 }
 
 pub(super) fn click(area: Rect, at: Position, panel: &mut Panel, state: &mut State) -> Option<Action> {
-    let (_, control, _) = items(area, panel).into_iter().find(|(rect, _, _)| rect.contains(at))?;
+    // Hit test the painted lease, even if it expired since the last frame.
+    let (_, control, _) = controls(area, panel, panel.computer_tick.get()).into_iter().find(|(rect, _, _)| rect.contains(at))?;
     if state.command_mode || state.secret.is_some() || state.modal.is_some() || state.search_view().is_some() || state.find_query().is_some() { return None; }
     let action = match control {
         Control::Attach => {
@@ -110,6 +153,7 @@ pub(super) fn click(area: Rect, at: Position, panel: &mut Panel, state: &mut Sta
         Control::Model => Action::Command("model".into()),
         Control::Effort => Action::Command("effort".into()),
         Control::Mode => Action::TogglePlan,
+        Control::Computer => Action::Command("computer status".into()),
         Control::Context => Action::Command("context".into()),
         Control::Queue if state.input.is_empty() => Action::Unqueue,
         Control::Queue => {
