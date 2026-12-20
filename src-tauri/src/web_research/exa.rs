@@ -11,7 +11,8 @@ pub(super) fn request(query: &str) -> SearchResult<Value> {
     Ok(json!({
         "jsonrpc": "2.0", "id": 1, "method": "tools/call",
         "params": {"name": "web_search_advanced_exa", "arguments": {
-            "query": query, "numResults": MAX_RESULTS, "textMaxCharacters": MAX_PASSAGE_CHARS
+            "query": query, "numResults": MAX_RESULTS, "textMaxCharacters": MAX_PASSAGE_CHARS,
+            "enableHighlights": true, "highlightsMaxCharacters": MAX_PASSAGE_CHARS
         }}
     }))
 }
@@ -49,9 +50,24 @@ pub(super) fn decode(body: &str, today: &str) -> SearchResult<String> {
     let sources = search.results.into_iter().filter_map(|row| Some(Source {
         title: row["title"].as_str()?.to_owned(),
         url: row["url"].as_str()?.to_owned(),
-        content: row["text"].as_str()?.to_owned(),
+        content: passage(&row)?,
         published_date: row["publishedDate"].as_str().map(str::to_owned),
     }));
     // No API key to redact; use the same non-matching sentinel as native_evidence.
     evidence_from(sources, "\0", today)
+}
+
+// The start of the page can be nothing but navigation. Prefer matched passages
+// from this same result, keeping their boundaries visible and the old text fallback.
+fn passage(row: &Value) -> Option<String> {
+    let matches: Vec<_> = row["highlights"].as_array().into_iter().flatten()
+        .filter_map(Value::as_str)
+        .map(|text| source_text(text, MAX_PASSAGE_CHARS))
+        .filter(|text| !text.is_empty())
+        .collect();
+    if matches.is_empty() {
+        row["text"].as_str().map(str::to_owned)
+    } else {
+        Some(matches.join(" … "))
+    }
 }

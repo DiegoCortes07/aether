@@ -11,7 +11,8 @@ fn exa_only_sends_the_public_topic_and_accepts_structured_search_results() {
     assert_eq!(exa::request("solar cells").unwrap(), json!({
         "jsonrpc": "2.0", "id": 1, "method": "tools/call",
         "params": {"name": "web_search_advanced_exa", "arguments": {
-            "query": "solar cells", "numResults": 5, "textMaxCharacters": 1200
+            "query": "solar cells", "numResults": 5, "textMaxCharacters": 1200,
+            "enableHighlights": true, "highlightsMaxCharacters": 1200
         }}
     }));
     assert!(exa::request("https://private.example").is_err());
@@ -34,6 +35,23 @@ fn exa_only_sends_the_public_topic_and_accepts_structured_search_results() {
     ] {
         assert!(exa::decode(&invalid.to_string(), TODAY).is_err());
     }
+}
+
+#[test]
+fn exa_prefers_query_matches_over_site_chrome_and_keeps_text_as_a_fallback() {
+    let payload = json!({"results": [
+        {"title":"Rover", "url":"https://science.nasa.gov/mars/", "text":"Sign in | Menu | Home",
+         "highlights":["<b>Perseverance</b> landed", "in Jezero Crater."]},
+        {"title":"Launch", "url":"https://www.nasa.gov/launch/", "text":"Launch date", "highlights":[null, " "]},
+        {"title":"Photo", "url":"https://images.nasa.gov/mars/", "highlights":["Rover panorama"]},
+        {"title":"Bad", "url":"http://localhost/", "highlights":["not public"]},
+    ]});
+    let frame = json!({"jsonrpc":"2.0", "id":1, "result":{"content":[{"type":"text","text":payload.to_string()}]}});
+    let decoded = exa::decode(&format!("event: message\ndata: {frame}\n\n"), TODAY).unwrap();
+    let rows = serde_json::from_str::<Value>(&decoded).unwrap();
+    let passages: Vec<_> = rows["evidence"].as_array().unwrap().iter()
+        .map(|r| r["source_passage"].as_str().unwrap()).collect();
+    assert_eq!(passages, ["Perseverance landed … in Jezero Crater.", "Launch date", "Rover panorama"]);
 }
 
 fn fixture(body: Value) -> SearchResult<String> {
