@@ -56,10 +56,15 @@ const ANTHROPIC: [(&str, Price); 13] = [
 ];
 
 /// OpenAI's standard prices, read on 2026-11-22 from https://developers.openai.com/api/docs/pricing.
-const OPENAI: [(&str, Price); 10] = [
+const OPENAI: [(&str, Price); 11] = [
     ("gpt-6.1-sol", openai(2.0, 0.10, 10.0, [4.0, 0.20, 15.0])),
     ("gpt-6.2-sol", openai(2.0, 0.10, 10.0, [4.0, 0.20, 15.0])),
     ("gpt-6.2-astra", openai(8.0, 0.40, 40.0, [16.0, 0.80, 60.0])),
+    // Standard, with 30-minute cache writes (2026-12-20): https://developers.openai.com/api/docs/models/gpt-6.3-astra
+    ("gpt-6.3-astra", Price {
+        input: 8.0, cache_read: 0.40, cache_write: 10.0, output: 40.0,
+        long_from: 272_000, long: [16.0, 0.80, 20.0, 60.0],
+    }),
     ("gpt-6-astra", openai(10.0, 1.0, 50.0, [20.0, 2.0, 75.0])),
     ("gpt-6.1-terra", openai(1.0, 0.05, 5.0, [2.0, 0.10, 7.5])),
     ("gpt-6-sol", openai(2.0, 0.20, 10.0, [4.0, 0.40, 15.0])),
@@ -137,6 +142,17 @@ mod tests {
         assert_eq!(cost_micro_usd("openai-api", "gpt-6.1-sol", &u), Some(3240));
         // No cached count at all: the whole prompt is plain input.
         assert_eq!(cost_micro_usd("openai-api", "gpt-6.1-sol", &usage(Some(1000), None, None, None, Some(200))), Some(4000));
+    }
+
+    #[test]
+    fn astra_63_switches_the_whole_request_to_long_prices_above_272k() {
+        let estimate = |tokens| {
+            let u = usage(Some(tokens), Some(900), Some(100), None, Some(1000));
+            cost_micro_usd("openai-api", "gpt-6.3-astra", &u)
+        };
+        // Plain input + cached input + standard 30-minute writes + output.
+        assert_eq!(estimate(272_000), Some(271_000 * 8 + 360 + 100 * 10 + 1000 * 40));
+        assert_eq!(estimate(272_001), Some(271_001 * 16 + 720 + 100 * 20 + 1000 * 60));
     }
 
     #[test]
