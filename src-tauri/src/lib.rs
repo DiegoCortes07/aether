@@ -58,6 +58,7 @@ pub mod pty_wait;
 pub mod pi_session;
 pub mod pi_watcher;
 pub mod pi_transcript;
+mod saved_session;
 pub mod store;
 pub mod tailer;
 pub mod terminal;

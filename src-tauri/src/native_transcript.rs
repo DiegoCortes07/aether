@@ -459,6 +459,25 @@ impl NativeTranscriptStore {
         Ok(session(if text.is_empty() { "empty" } else { "available" }, &text[offset..end], next, eof, warnings))
     }
 
+    /// The full id, the file and the last write (ms) of the one main session `session_id` names (whole, or the short tag
+    /// World prints). For AETHER's own use (`aether::resume`): the path never goes to a caller of the session tools.
+    pub(crate) fn locate(&self, source: NativeSource, session_id: &str) -> Result<(String, PathBuf, u64), String> {
+        if !safe_id(session_id) { return Err("session not found".into()); }
+        if let Some((path, _)) = self.claude_main_file(source, session_id, None) {
+            let updated = fs::metadata(&path).map_or(0, |m| modified_ms(&m));
+            return Ok((session_id.to_owned(), path, updated));
+        }
+        let Some((entries, _)) = self.scan(source) else { return Err("session not found".into()) };
+        let found = resolve_session(
+            entries.into_iter()
+                .filter(|e| e.actor.is_none() && id_candidate(&e.id, session_id) && !is_own_inference_file(source, &e.path))
+                .map(|e| (e.id.clone(), e)),
+            session_id,
+        )?;
+        self.still_confined(source, &found.path).ok_or("session not found")?;
+        Ok((found.id, found.path, found.updated_ms))
+    }
+
     /// Opens the one retained file `session_id` (and `actor_id`) names, returning its version before reading its body.
     /// A feed-scoped store first tries the file its recent walk names (`walked_path`); anything else goes the usual way.
     fn open(&self, source: NativeSource, session_id: &str, actor_id: Option<&str>) -> Result<Opened, String> {
