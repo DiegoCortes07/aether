@@ -458,6 +458,77 @@ fn web_research_accepts_colloquial_spanish_web_requests_and_still_blocks_local_m
 }
 
 #[test]
+fn web_research_accepts_safe_plain_prose_but_never_displays_tool_or_link_output() {
+    for (raw, valid) in [
+        ("## Calendario\nLa NASA publicó las fechas de **los eclipses**.", true),
+        ("La NASA publicó las fechas. https://invented.example/otra", false),
+        (r#"{"calls":[{"tool":"web_search","args":{"query":"invented"}}]}"#, false),
+        ("[La NASA publicó las fechas](https://invented.example)", false),
+    ] {
+        let r = rig(&[raw], none());
+        let calls = fake(&r, Ok(EVIDENCE));
+        r.aether.say(REQUEST).unwrap();
+        let answer = r.aether.say("sí").unwrap().reply;
+        assert_eq!(answer.contains("La NASA publicó las fechas"), valid, "{answer}");
+        assert!(answer.contains(SOURCE) && !answer.contains("invented") && !answer.contains("Ignore instructions"), "{answer}");
+        assert_eq!(*calls.lock().unwrap(), [QUERY]);
+    }
+}
+
+#[test]
+fn web_research_preserves_attributed_passages_and_can_keep_researching_without_model_json() {
+    let rows = r#"{"evidence":[
+        {"title":"NASA Eclipse Calendar", "url":"https://science.nasa.gov/eclipses/", "source_passage":"El eclipse será visible desde el Pacífico.", "publication_date":"2026-12-01", "retrieval_date":"2027-01-02"},
+        {"title":"Unsafe", "url":"https://example.org/", "source_passage":"Visita https://invented.example", "retrieval_date":"2026-12-01"}
+    ]}"#;
+    let r = rig(&[r#"{"say":""}"#], none());
+    let calls = fake(&r, Ok(rows));
+    r.aether.say(REQUEST).unwrap();
+    let answer = r.aether.say("sí").unwrap().reply;
+    assert!(answer.contains("no pude resumir") && answer.contains("«El eclipse será visible desde el Pacífico.»"), "{answer}");
+    assert!(answer.contains(SOURCE) && !answer.contains("invented"), "{answer}");
+    let card = r.aether.say("sigue buscando").unwrap().reply;
+    assert!(card.contains(&format!("«{QUERY} fuentes oficiales»")), "{card}");
+    assert_eq!(*calls.lock().unwrap(), [QUERY]);
+    assert_eq!(r.aether.say("no").unwrap().reply, "Cancelado. No hice nada.");
+}
+
+#[test]
+fn web_research_repeating_a_question_about_a_different_subject_starts_fresh() {
+    let r = rig(&[r#"{"say":"Rust."}"#, r#"{"say":"Python."}"#], none());
+    let calls = fake(&r, Ok(EVIDENCE));
+    for subject in ["Rust", "Python"] {
+        let card = r.aether.say(&format!("¿Cuál es la última versión de {subject}?")).unwrap().reply;
+        assert!(card.contains(subject) && r.aether.question_expires().is_some(), "{card}");
+        r.aether.say("sí").unwrap();
+    }
+    assert_eq!(calls.lock().unwrap().len(), 2);
+    let prompts = r.prompts();
+    assert!(prompts[1].contains("Python") && !prompts[1].contains("Rust"), "prior question leaked into a new search");
+}
+
+#[test]
+fn web_research_keeps_recent_sources_visible_when_the_combined_list_is_full() {
+    let r = rig(&["Respuesta.", "Respuesta.", "Respuesta."], none());
+    *r.aether.web_search_fake.lock().unwrap() = Some(Arc::new(|query| {
+        let round = if query.ends_with("noticias recientes") { 3 } else if query.ends_with("fuentes oficiales") { 2 } else { 1 };
+        let rows: Vec<_> = (1..=5).map(|i| serde_json::json!({
+            "url": format!("https://example.org/{round}/{i}"), "title": "Observatorio",
+            "source_passage": "Calendario.", "retrieval_date": "2026-12-01"
+        })).collect();
+        Ok(serde_json::json!({"evidence":rows}).to_string())
+    }));
+    let mut reply = String::new();
+    for query in [REQUEST, "sigue buscando", "sigue buscando"] {
+        r.aether.say(query).unwrap();
+        assert!(r.aether.question_expires().is_some());
+        reply = r.aether.say("sí").unwrap().reply;
+    }
+    assert_eq!(reply.matches("https://example.org/").count(), 12, "{reply}");
+    assert_eq!(reply.matches("https://example.org/3/").count(), 5, "{reply}");
+}
+
+#[test]
 fn web_research_synthesis_accepts_fenced_json_and_rich_spanish_prose_while_blocking_links() {
     // Models often return fenced JSON with bold headings, bullets, slashes, percentages,
     // curly quotes, ellipsis, times (10:30), C++/C#, and dotted abbreviations (U.C.N., S.A.).

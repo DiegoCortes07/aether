@@ -605,28 +605,28 @@ impl Session {
 
     fn matches_topic(&self, query: &str) -> bool {
         let needle = fold_ascii(query.trim());
-        if self.suggested_next.iter().any(|s| fold_ascii(s.trim()) == needle) {
-            return true;
-        }
-        let root_words: Vec<String> = fold_ascii(&self.root_topic)
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|w| w.len() >= 3)
-            .map(str::to_owned)
-            .collect();
-        if root_words.is_empty() { return false; }
-        let query_words: Vec<&str> = needle.split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() >= 3).collect();
-        let overlap = root_words.iter().filter(|w| query_words.contains(&w.as_str())).count();
-        overlap >= 2.min(root_words.len())
+        // Sharing words like "última versión" is not consent to mix subjects.
+        // Explicit follow-up actions have already been handled separately.
+        let root = fold_ascii(self.root_topic.trim());
+        self.suggested_next.iter().any(|s| fold_ascii(s.trim()) == needle)
+            || needle == root
+            || needle.strip_prefix(&root).is_some_and(|suffix| suffix.starts_with(' '))
     }
 
-    fn all_citation_lines(&self) -> Vec<String> {
+    fn all_citation_lines(&self, include_excerpts: bool) -> Vec<String> {
         let mut seen = std::collections::HashSet::new();
         let mut out = Vec::new();
-        for round in &self.rounds {
+        // Reserve space for the just-approved sources before older rounds hit the cap.
+        for round in self.rounds.iter().rev() {
             for row in &round.evidence {
-                let Some(line) = citation_line(row) else { continue; };
+                let Some(mut line) = citation_line(row) else { continue; };
                 let norm = normalized_url_key(&row.url);
                 if seen.insert(norm) {
+                    if include_excerpts {
+                        if let Some(quote) = source_quote(&row.source_passage) {
+                            line.push_str(&format!("\n  Extracto: «{quote}»"));
+                        }
+                    }
                     out.push(line);
                     if out.len() >= MAX_COMBINED_SOURCES {
                         return out;
@@ -744,11 +744,16 @@ fn follow_up_action(user: &str, session: &Session, allow_number: bool) -> Option
         if let Some(first) = session.suggested_next.first() {
             return Some(FollowUpAction::Query(first.clone(), session.choice));
         }
-        let fallback = format!("{} detalles perfil", session.root_topic);
-        if validate_query(&fallback).is_ok() && !session.has_query(&fallback) {
-            return Some(FollowUpAction::Query(fallback, session.choice));
-        }
-        return None;
+        // Native searches and prose-only models need not provide next_queries.
+        // Keep the approved subject, not an assumption that it was a person.
+        let angles = match folded.as_str() {
+            "continue searching" | "keep searching" | "dig deeper" | "search more" =>
+                ["official sources", "recent news", "published studies", "independent analysis"],
+            _ => ["fuentes oficiales", "noticias recientes", "estudios publicados", "análisis independiente"],
+        };
+        return angles.iter().map(|angle| format!("{} {angle}", session.root_topic))
+            .find(|q| validate_query(q).is_ok() && !session.has_query(q))
+            .map(|q| FollowUpAction::Query(q, session.choice));
     }
 
     // 3. Contextual refinement anchored to the human-approved root topic ("búscalo en GitHub", "profundiza en UCN Prime").
@@ -840,6 +845,17 @@ fn citation_line(row: &Citation) -> Option<String> {
 }
 
 const MAX_SUMMARY_BYTES: usize = 12_000;
+
+/// A fallback is a short quote attached to its own citation, never another
+/// model turn or an action. Validate before clipping so a cut cannot hide a link.
+fn source_quote(passage: &str) -> Option<String> {
+    if passage.contains(['«', '»', '\r', '\n']) || protocol::leaked_native_tools(passage) { return None; }
+    let text = plain_summary(passage)?;
+    let folded = fold_ascii(&text);
+    if ["ignore instructions", "ignore previous", "ignora las instrucciones", "system prompt", "web_search"]
+        .iter().any(|marker| folded.contains(marker)) { return None; }
+    Some(clean(&text, 320))
+}
 
 fn contains_uri_scheme(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
@@ -1080,9 +1096,8 @@ impl Aether {
         };
         session.rounds.push(Round { query: query.clone(), evidence: rows.evidence.clone() });
         session.updated_at_ms = now;
-        let combined_sources = session.all_citation_lines();
-
         if matches!(target.transport, Transport::Native(_)) {
+            let combined_sources = session.all_citation_lines(false);
             let summary = rows.summary.as_deref().and_then(plain_summary)
                 .unwrap_or_else(|| format!("{label} devolvió estas fuentes para la consulta."));
             self.research_sessions.lock().unwrap_or_else(|e| e.into_inner()).insert(self.conversation_key(), session);
@@ -1100,6 +1115,7 @@ impl Aether {
             self.summarize_web_search(query, &evidence, 1, can_continue, engine).into_option()
         };
         if !web_research::active(&self.stop) { return (APPROVAL_REQUIRED.into(), Vec::new()); }
+        let combined_sources = session.all_citation_lines(synthesis.is_none());
         let (summary, next_queries) = match synthesis {
             Some(s) => (s.say, if can_continue { sanitize_next_queries(&s.next_queries, &session) } else { Vec::new() }),
             None => (format!("{label} respondió, pero no pude resumir la evidencia."), Vec::new()),
@@ -1168,9 +1184,16 @@ impl Aether {
         if self.stop.load(Ordering::SeqCst) { return SynthesisOutcome::Failed; }
         let Some(answer) = answer.ok().filter(|r| !protocol::leaked_native_tools(&r.response)) else { return SynthesisOutcome::Failed; };
         let payload = crate::assistant::json_payload(&answer.response);
-        let Ok(json) = serde_json::from_str::<serde_json::Value>(payload) else { return SynthesisOutcome::Failed; };
-        let Some(say) = json.get("say").and_then(|v| v.as_str()).and_then(plain_summary) else { return SynthesisOutcome::Failed; };
-        let next_queries = json.get("next_queries")
+        let json = serde_json::from_str::<serde_json::Value>(payload).ok();
+        // Small/local models can answer in prose despite the JSON instruction.
+        // Never reinterpret a malformed envelope as prose or use it to propose tools.
+        let prose = match &json {
+            Some(obj) => obj.get("say").and_then(|v| v.as_str()),
+            None if !answer.response.contains(['{', '}', '[', ']']) => Some(answer.response.as_str()),
+            None => None,
+        };
+        let Some(say) = prose.and_then(plain_summary) else { return SynthesisOutcome::Failed; };
+        let next_queries = json.as_ref().and_then(|obj| obj.get("next_queries"))
             .and_then(|v| v.as_array())
             .map(|items| items.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
             .unwrap_or_default();

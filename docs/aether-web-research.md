@@ -11,8 +11,8 @@ Las preguntas generales o ambiguas pueden seguir en el chat. Para pedir una bús
 
 1. **Revisa la tarjeta.** Comprueba el tema exacto que saldrá del equipo y el destino. Una pregunta del modelo en texto libre no es la tarjeta de autorización.
 2. **Decide por teclado.** Escribe **sí** en el plazo de un minuto para confirmar la consulta o **no** para cancelarla. Ni la voz, ni el modo plan, ni la autonomía autorizan la búsqueda. Con `AETHER_OFFLINE=1` no se envía.
-3. **Comprueba la respuesta y las fuentes.** El modelo redacta una respuesta detallada y estructurada con lo encontrado, y la sección **Fuentes** muestra los enlaces públicos verificados de los resultados estructurados (hasta cinco por búsqueda y hasta doce deduplicados al encadenar rondas), nunca enlaces inventados en la prosa del modelo. Un extracto no equivale a haber leído la página completa.
-4. **Encadena búsquedas para profundizar.** Cuando conviene contrastar o ampliar en otros sitios, AETHER propone consultas de seguimiento validadas (hasta 5 rondas en la misma investigación). Puedes responder **sigue buscando**, elegir un número (`1`–`3`) o pedir otro enfoque (por ejemplo, «búscalo en GitHub» o «profundiza en LinkedIn»): cada nueva consulta vuelve a mostrarse en la tarjeta para confirmarla con **sí** y acumula la evidencia pública de las rondas anteriores en una respuesta más completa.
+3. **Comprueba la respuesta y las fuentes.** Los enlaces salen de los resultados del buscador, no del texto generado por el modelo. Verás hasta cinco por búsqueda y doce sin duplicados al encadenar rondas, con las fuentes de la última consulta primero. Un extracto no equivale a haber leído la página completa.
+4. **Encadena búsquedas para profundizar.** Escribe **sigue buscando**, elige una sugerencia (`1`–`3`) o pide otro enfoque, como «búscalo en GitHub». Si el modelo no propone nada, AETHER puede buscar fuentes oficiales, noticias recientes, estudios y análisis sobre el mismo tema. Cada consulta vuelve a la tarjeta para que la confirmes, hasta cinco rondas.
 
 No mezcles el tema con otra tarea local: «Investiga X y revisa mi repo» no es una consulta pública aislada. Envía un tema de hasta **400 bytes UTF-8**, sin URL, rutas, datos del proyecto, credenciales ni referencias a una conversación privada. El filtro es conservador; revisa tú también el texto.
 
@@ -40,6 +40,7 @@ AETHER resuelve primero el motor efectivo, incluido `auto`. Si dispone de una b�
 | Destino no configurado | Comprueba la sesión o la clave del adaptador elegido y que el modelo admita la función. AETHER no lo sustituye por otro a escondidas. |
 | Tarjeta vencida o cambió el motor, el modelo o el destino | Pide una consulta nueva. Una autorización anterior no se reutiliza. |
 | No hay fuentes suficientes | No des el resultado por verificado. Contrasta publicación, fecha y afirmación en el documento original. |
+| El modelo no pudo resumir | AETHER también acepta respuestas en texto normal. Si no hay una respuesta válida, conserva los enlaces y, cuando es posible, muestra un extracto breve bajo cada fuente. No cambia de modelo ni envía otra consulta por su cuenta. |
 
 Solo el tema aprobado se facilita como consulta, sin adjuntar el historial ni archivos del proyecto. La auditoría de la operación registra destino, decisión y resultado, no el secreto ni los extractos. Cancelar antes del envío evita la consulta; no retira lo ya recibido por el proveedor.
 
