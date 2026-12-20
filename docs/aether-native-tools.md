@@ -11,7 +11,7 @@ Al añadir una línea a `RULES`, declara también su esquema; una prueba falla s
 
 | Tarea | Nombres exactos |
 |---|---|
-| Evidencia de sesiones y agentes | `session_list`, `session_read`, `source_coverage`, `agent_status`, `last_failure`, `agent_tree`, `terminal_agents`, `start_agent`, `recommend_agent`, `message_agent`, `stop_agent`, `hide_agent`, `unhide_agent`, `hidden_agents`, `delete_agent` |
+| Evidencia de sesiones y agentes | `session_list`, `session_read`, `source_coverage`, `agent_status`, `last_failure`, `agent_tree`, `terminal_agents`, `start_agent`, `resume_agent` (condicional), `recommend_agent`, `message_agent`, `stop_agent`, `hide_agent`, `unhide_agent`, `hidden_agents`, `delete_agent` |
 | Preguntas y misiones | `dispatch_mission`, `mission_status`, `ask_mission_agent`, `mission_followups`, `mission_handoff` |
 | Proyectos y espacios | `project_card`, `list_projects`, `scan_projects`, `list_workspaces`, `add_root`, `create_project`, `create_github_repo` |
 | Archivos y terminal | `list_dir`, `read_file`, `search`, `terminal_tail`, `git_status`, `git`, `audit` |
@@ -23,6 +23,10 @@ Al añadir una línea a `RULES`, declara también su esquema; una prueba falla s
 El modo plan admite estos 44 nombres. Es una lista de permisos, no la suma de las filas de arriba: incluye capacidades condicionales y excluye operaciones con efectos. No todos los nombres se presentan en cada turno: `session_list`, `session_read`, `source_coverage`, `list_dir`, `read_file`, `search`, `terminal_tail`, `memory`, `audit`, `project_card`, `list_projects`, `scan_projects`, `agent_status`, `last_failure`, `agent_tree`, `verification_status`, `conversation_recall`, `chat_history`, `memory_status`, `memory_projects`, `memory_search`, `memory_context`, `memory_observation`, `terminal_agents`, `mission_followups`, `recommend_agent`, `mission_status`, `mission_handoff`, `hidden_agents`, `list_workspaces`, `git_status`, `git`, `worktrees_status`, `worktrees_integrate_plan`, `list_scheduled_integrations`, `pipeline_status`, `workbench_status`, `workbench_report`, `live_test_status`, `pr_status`, `ci_failure_log`, `mcp_list`, `mcp_describe_tool`, `look_at_image`.
 
 En modo normal, AETHER añade capacidades según la configuración, el contexto y los permisos del turno. Por ejemplo, [`edit_file` y `run_command`](aether-autonomy.md#ediciones-pequeñas-del-asistente) solo se ofrecen con `/edits on` y fuera del modo plan. Otras operaciones condicionales son `pipeline_status`, `workbench_status`, `workbench_report`, `live_test_plan`, `pr_status`, `ci_failure_log`, `mcp_list`, `mcp_describe_tool`, `mcp_call`, `web_research_intent`, `look_at_image`, `computer_observe` y `computer_act`. Las últimas dos solo se ofrecen durante una autorización activa de ventana; investigación web solo se agrega con destino y modo elegibles; servidor MCP solo con configuración disponible; pipeline/pruebas/CI dependen de turno, repositorio y función instalada. Las herramientas de imagen se invocan internamente con `look_at_image` (la CLI visible es `/vision`). La capacidad real se confirma en el `tools/list` del turno.
+
+## Continuar una sesión guardada
+
+`resume_agent` abre en una terminal de AETHER una sesión que ya existe, con su conversación, en vez de iniciar un agente nuevo. Su guía solo llega al modelo cuando el turno habla de continuar, retomar o reabrir algo, o responde a un ofrecimiento de AETHER. Siempre pide confirmación, una por sesión, y el modo plan la retira. Las reglas están en [Reanudar una sesión desde el chat](terminal-host.md#reanudar-una-sesión-desde-el-chat).
 
 ## Encargos (mesa de trabajo autónoma)
 

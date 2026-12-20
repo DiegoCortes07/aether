@@ -68,6 +68,20 @@ Para reanudar un CLI desde el selector de la TUI, elige la sesión y acción de 
 
 Si el cliente o la TUI se cierran, el host y las terminales alojadas pueden continuar. La sesión reaparece al reconectar mientras el host y el proceso sigan vivos. La salida que el usuario no alcanzó a ver está limitada por el anillo/scrollback; no es un registro de duración ilimitada.
 
+### Reanudar una sesión desde el chat
+
+Pide «retoma la sesión de cloud9» y AETHER continúa esa sesión en una terminal suya (`resume_agent`). La tarjeta dice que la sesión ya existe y que no se inicia un agente nuevo, y muestra la sesión, su última actividad, la carpeta y los permisos. Nada se abre antes de tu «sí»; si son varias sesiones, pregunta por cada una.
+
+| Regla | Qué hace AETHER |
+|---|---|
+| **No abrirla dos veces** | La rechaza si ya está en una terminal de AETHER, si Claude Code tiene un proceso vivo con ella o, en Windows, si Codex mantiene abierto su archivo. Lo comprueba al preguntar y otra vez al confirmar. |
+| **Cuando no se puede saber** | Gentle Shell, Antigravity y OpenCode (y Codex en Linux) no dejan una señal. Si la sesión escribió en los últimos dos minutos, la rechaza; si no, la tarjeta te avisa de que confirmes solo si la cerraste. |
+| **Carpeta** | La de trabajo real: si la sesión pasó a un worktree, se continúa en su raíz; si solo entró en una subcarpeta del mismo repositorio, donde se abrió. Si el worktree ya no existe, vuelve a donde se abrió y lo dice. Gentle Shell siempre usa la carpeta original, porque en otra crearía una sesión vacía. |
+| **Permisos** | Claude Code y Codex continúan con el último modo que registró la sesión, que la CLI no restaura por sí sola. Puedes pedir que pregunte antes de actuar; AETHER nunca los amplía. Si la sesión no dice su modo, o es uno que la CLI ya no admite, continúa pidiendo permiso. Los demás programas usan su propia configuración. |
+| **Host de otra compilación** | Si tiene terminales abiertas, no reanuda una sesión de Claude Code o Codex: ignoraría el modo de permisos. |
+
+Las sesiones de subagentes no se reanudan por separado. `/restart` no cambia: reinicia una terminal de AETHER y usa los permisos predeterminados del programa.
+
 ## Sistemas y consolas
 
 La implementación documentada cubre **Windows y Linux x64**; no se promete soporte de macOS.

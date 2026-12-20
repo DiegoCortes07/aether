@@ -56,6 +56,7 @@ pub(super) fn of_action(p: &Proposal, remembers: bool) -> Vec<&'static str> {
     let mut lines = match (p.action.as_str(), p.payload.as_str()) {
         ("term_write", _) => vec![AS_YOU],
         ("term_spawn", _) => vec!["El agente trabaja directamente en esa carpeta y consume uso."],
+        ("term_resume", _) => vec!["El agente vuelve con lo que sabía y puede seguir con lo que hacía; consume uso."],
         ("term_kill", _) | ("term_key", "interrupt") => vec![KEPT],
         ("term_key", "approve") => vec!["El agente recibe el permiso que pide en su pantalla."],
         _ => Vec::new(),

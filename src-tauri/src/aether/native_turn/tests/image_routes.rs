@@ -171,7 +171,7 @@ fn the_image_tool_is_listed_as_active_only_with_its_own_guide() {
     let active = |n: usize| prompts[n].0.lines().find_map(|l| l.strip_prefix("Active tools: ")).expect("the list of active tools").split(',').map(str::to_owned).collect::<Vec<_>>();
     let has = |n: usize, tool: &str| active(n).iter().any(|t| t == tool);
     assert!(has(0, "look_at_image"), "{:?}", active(0));
-    assert!(!has(1, "look_at_image"), "another guide does not stand for the image one: {:?}", active(1));
+    assert!(has(1, "resume_agent") && !has(1, "look_at_image"), "another guide does not stand for the image one: {:?}", active(1));
 }
 
 #[test]

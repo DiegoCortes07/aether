@@ -309,15 +309,29 @@ pub fn start(term: &dyn Terminals, program: &str, cwd: &str, title: &str, launch
 /// protocol refuses that request (`host_stale`, `host_outdated`), so the start is retried once without it, keeping the
 /// rest of the choice. A refusal of the retry is the host's own cause and its alternatives, never a loop.
 pub fn start_noted(term: &dyn Terminals, program: &str, cwd: &str, title: &str, launch: &LaunchOptions) -> Result<(String, bool), String> {
-    let attempt = |o: &LaunchOptions| if o.is_empty() && !o.shared_cargo_target { term.spawn(program, cwd, title) } else { term.spawn_launch(program, cwd, title, o) };
+    with_shared_cargo(launch, |o| if o.is_empty() && !o.shared_cargo_target { term.spawn(program, cwd, title) } else { term.spawn_launch(program, cwd, title, o) })
+        .map_err(|e| spawn_error(program, &e))
+}
+
+fn with_shared_cargo(launch: &LaunchOptions, attempt: impl Fn(&LaunchOptions) -> Result<String, TermError>) -> Result<(String, bool), TermError> {
     match attempt(launch) {
         Ok(id) => Ok((id, false)),
         Err(e) if launch.shared_cargo_target && matches!(e.code.as_str(), "host_stale" | "host_outdated") => {
-            let without = LaunchOptions { shared_cargo_target: false, ..launch.clone() };
-            attempt(&without).map(|id| (id, true)).map_err(|retry| spawn_error(program, &retry))
+            attempt(&LaunchOptions { shared_cargo_target: false, ..launch.clone() }).map(|id| (id, true))
         }
-        Err(e) => Err(spawn_error(program, &e)),
+        Err(e) => Err(e),
     }
+}
+
+/// Continues the saved session `session` (`resume_agent`), also saying whether it runs without the shared Cargo directory.
+/// A host that cannot carry its permission mode refuses: the session is never continued with another one.
+pub fn start_saved(term: &dyn Terminals, program: &str, cwd: &str, title: &str, launch: &LaunchOptions, session: &str) -> Result<(String, bool), String> {
+    with_shared_cargo(launch, |o| term.spawn_resume(program, cwd, title, session, o)).map_err(|e| match e.code.as_str() {
+        "host_stale" => format!("No reanudé la sesión: el host de terminales viene de otra compilación de AETHER y todavía tiene terminales abiertas, así que {} arrancaría con otros permisos que los de la tarjeta. Cierra esas terminales y vuelve a pedirlo.", label(program)),
+        "host_outdated" if !e.message.contains("activa") => "No reanudé la sesión: el host de terminales es de una versión anterior. Cierra sus terminales, vuelve a abrir AETHER y pídelo otra vez.".into(),
+        "resume_unsupported" | "bad_resume" => format!("No reanudé la sesión: {} no puede continuarla desde AETHER.", label(program)),
+        _ => spawn_error(program, &e),
+    })
 }
 
 /// `start`, continuing the agent session `resume` when one is given (`/restart`). A host that cannot continue it refuses;

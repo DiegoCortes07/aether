@@ -238,6 +238,12 @@ pub(super) fn declared(name: &str) -> Option<Declared> {
             ("instruction", instruction("task")),
             ("no_task", flag("Only when the user explicitly asked for an agent with no task; then omit task")),
         ], launch(PROGRAMS)].concat()),
+        "resume_agent" => ("Continues a saved agent session, with its conversation, in an AETHER terminal; the user confirms it.", &["session"], vec![
+            ("session", text("Id of the session, copied whole from World or session_list")),
+            ("task", text("Only what the user wants it told once it is back")),
+            ("permissions", text("same: the ones it ran with, by default; ask: only when the user wants it to ask before acting")),
+            ("folder", text("Only when a first call answered that the session's folder is not known")),
+        ]),
         // `task` is not required: a correction of a live test (`live_test_handoff`) may bring its id alone.
         "recommend_agent" => ("Ranks the agents that can start now for a task.", &[], vec![
             ("task", text("The user's request; always given, except with the live_run_id of a live test to correct")),

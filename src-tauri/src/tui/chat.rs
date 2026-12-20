@@ -2510,7 +2510,7 @@ impl Call<'_> {
 /// not know (another server's, a new one) is counted without a name.
 fn topic(tool: &str) -> Option<&'static str> {
     Some(match tool {
-        "agent_tree" | "agent_status" | "terminal_agents" | "hidden_agents" | "recommend_agent" | "start_agent" | "stop_agent"
+        "agent_tree" | "agent_status" | "terminal_agents" | "hidden_agents" | "recommend_agent" | "start_agent" | "resume_agent" | "stop_agent"
         | "message_agent" | "delete_agent" | "hide_agent" | "unhide_agent" => "agentes",
         "session_list" | "session_read" | "source_coverage" => "sesiones",
         "read_file" | "list_dir" | "search" | "edit_file" => "archivos",

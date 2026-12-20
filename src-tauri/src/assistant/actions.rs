@@ -44,6 +44,46 @@ pub const ACTION_RESTART: &str = "term_restart";
 /// only, like `ACTION_KEY`, never run alone, and refused while the terminal is alive.
 pub const ACTION_FORGET: &str = "term_forget";
 
+/// Continue a session an agent CLI keeps in its own store in a new terminal (`resume_agent`). Never part of a proposal
+/// (`RawProposal`): only `Registry::issue_resume` makes one, from what AETHER read of the session, and it never runs alone.
+pub const ACTION_RESUME: &str = "term_resume";
+
+/// A session to continue, as AETHER read it from its own record (`aether::resume`).
+#[derive(Debug, Clone)]
+pub struct ResumeRequest {
+    pub program: String,
+    pub session: String,
+    pub folder: String,
+    /// The new terminal's title.
+    pub title: String,
+    /// The permission mode it continues with; `None` is the program's own configuration.
+    pub permissions: Option<String>,
+    pub lock: crate::saved_session::Lock,
+    /// What the card and the question say (it must say that nothing new is started).
+    pub sentence: String,
+}
+
+/// The live terminal that already holds `session`, if one does: two processes on one conversation corrupt it.
+pub fn hosted_with<'a>(list: &'a [SessionInfo], session: &str) -> Option<&'a SessionInfo> {
+    let bare = |id: &str| id.rsplit(':').next().unwrap_or(id).to_ascii_lowercase();
+    let wanted = bare(session);
+    list.iter().filter(|s| s.alive).find(|s| {
+        s.linked_session_id.as_deref().is_some_and(|id| bare(id) == wanted)
+            || s.agents.iter().any(|run| run.running() && run.session_id.as_deref().is_some_and(|id| bare(id) == wanted))
+    })
+}
+
+/// Why a session that is open somewhere is not continued, or nothing when it is closed as far as it can be told.
+pub fn resume_refusal(list: &[SessionInfo], session: &str, lock: &crate::saved_session::Lock) -> Option<String> {
+    if let Some(s) = hosted_with(list, session) {
+        return Some(format!("Esa sesión ya está abierta en la terminal t-{}: sigue ahí con ella en vez de abrirla dos veces", s.id));
+    }
+    match lock.open() {
+        crate::saved_session::Open::Yes(why) => Some(format!("Esa sesión sigue abierta fuera de AETHER: {why}. Ciérrala allí primero; dos procesos a la vez dañarían la conversación")),
+        _ => None,
+    }
+}
+
 /// Why a terminal that still runs is not forgotten: close it first.
 pub fn forget_alive(id: &str) -> String {
     format!("La terminal t-{id} está viva; ciérrala con x o /stop")
@@ -391,6 +431,8 @@ enum Plan {
     Key { hosted_id: String, owner: ExpectedOwner, bytes: &'static [u8], expect: Option<Vec<String>> },
     /// `stop`: the owner the terminal had when it was proposed, when it still ran (it is stopped first).
     Restart { hosted_id: String, stop: Option<Option<ExpectedOwner>>, program: String, cwd: String, title: String, launch: LaunchOptions, resume: Option<String> },
+    /// A session of the program's own store, which must still be closed when the user says yes.
+    Resume { program: String, cwd: String, title: String, launch: LaunchOptions, session: String, lock: crate::saved_session::Lock },
     /// An ended terminal, which must still be listed and ended when the user says yes.
     Forget { hosted_id: String },
 }
@@ -615,6 +657,7 @@ impl Registry {
                 "{} | {program} · {cwd} | host={hosted_id} owner={} | resume={}", proposal.target_session,
                 stop.as_ref().map_or("terminada", |o| o.as_ref().map_or("-", |o| o.session_id.as_str())), resume.as_deref().unwrap_or("-"),
             ),
+            Plan::Resume { program, cwd, launch, session, .. } => resume_audit(program, cwd, launch, session),
             Plan::Forget { hosted_id } => format!("{} | {} | host={hosted_id}", proposal.target_session, target_label),
         };
         // Level 3: some kinds may run without a click, when the user switched them on, the audit log can
@@ -636,13 +679,48 @@ impl Registry {
         if auto.only_sessions.is_some() {
             return Err(invalid("Desde una alerta solo se ejecutan acciones automáticas sobre las sesiones de esa alerta"));
         }
+        self.hold(Stored { proposal, plan, audit_target, expires_at: now + TOKEN_TTL_MS, danger, remember }, target_label, screen, now).map(Issued::Pending)
+    }
+
+    /// Keeps a checked action until the user answers, and returns what the question needs.
+    fn hold(&self, stored: Stored, target_label: String, screen: Vec<String>, now: u64) -> Result<IssuedProposal, AssistantError> {
         let token = fresh_token();
-        let expires_at = now + TOKEN_TTL_MS;
         let mut pending = self.pending.lock().unwrap();
         pending.retain(|_, s| s.expires_at > now);
         if pending.len() >= MAX_PENDING { return Err(invalid("Hay demasiadas acciones sin resolver")); }
-        pending.insert(token.clone(), Stored { proposal: proposal.clone(), plan, audit_target, expires_at, danger: danger.clone(), remember });
-        Ok(Issued::Pending(IssuedProposal { token, proposal, target_label, expires_at, danger, screen }))
+        let issued = IssuedProposal { token: token.clone(), proposal: stored.proposal.clone(), target_label, expires_at: stored.expires_at, danger: stored.danger.clone(), screen };
+        pending.insert(token, stored);
+        Ok(issued)
+    }
+
+    /// Checks a session to continue against the live state and issues the token for it. It always waits for the user's yes:
+    /// the agent wakes up with everything it was doing, and with the permissions it had.
+    pub fn issue_resume(&self, request: &ResumeRequest, term: &dyn Terminals, known_projects: &[String], roots: &[String], launch_folders: &[String], now: u64) -> Result<IssuedProposal, AssistantError> {
+        if let Some(why) = term.spawn_refusal() { return Err(invalid(why)); }
+        let programs = term.programs().map_err(|_| invalid("No se pudo consultar los programas disponibles"))?;
+        let program = programs.iter().find(|p| p.id == request.program && spawnable(p))
+            .ok_or_else(|| invalid(&launch::refuse_program(&request.program, &programs)))?;
+        if !program.can_resume || !term.resumes() { return Err(invalid(&format!("{} no permite continuar una sesión desde AETHER en este equipo", clean(&program.label, 40)))); }
+        let session = request.session.strip_prefix("agy:").unwrap_or(&request.session);
+        crate::terminal::protocol::validate_resume_id(session).map_err(|_| invalid("El id de esa sesión no es válido para continuarla"))?;
+        if let Some(mode) = &request.permissions {
+            crate::terminal::protocol::permission_flags(&program.id, mode).map_err(|_| invalid("El modo de permisos de esa sesión no es uno que el programa acepte"))?;
+        }
+        let list = term.list().map_err(|_| invalid("No se pudo consultar las terminales de Radar"))?;
+        let (cwd, _) = start_folder(&request.folder, &list, known_projects, roots, launch_folders)?;
+        if is_network_path(&cwd) || !std::path::Path::new(&cwd).is_dir() { return Err(unavailable(&cwd)); }
+        if let Some(why) = resume_refusal(&list, session, &request.lock) { return Err(invalid(&why)); }
+        let proposal = Proposal {
+            title: format!("Reanudar una sesión que ya existe: {}", clean(&visible(&request.title), 60)), target_session: cwd.clone(), action: ACTION_RESUME.into(),
+            payload: format!("{} {session}", program.id), explanation: "Pedido por el usuario en el chat".into(), launch: LaunchOptions::default(),
+        };
+        let launch = LaunchOptions { permissions: request.permissions.clone(), shared_cargo_target: true, ..LaunchOptions::default() };
+        // Antigravity's is kept as its events spell it (`agy:<id>`): the host links the terminal to it.
+        let session = request.session.as_str();
+        let audit_target = resume_audit(&program.id, &cwd, &launch, session);
+        let title = Some(clean(&visible(&request.title), 60)).filter(|t| !t.is_empty()).unwrap_or_else(|| "Asistente".to_owned());
+        let plan = Plan::Resume { program: program.id.clone(), cwd, title, launch, session: session.to_owned(), lock: request.lock.clone() };
+        self.hold(Stored { proposal, plan, audit_target, expires_at: now + TOKEN_TTL_MS, danger: Vec::new(), remember: None }, request.sentence.clone(), Vec::new(), now)
     }
 
     /// What the pending start of `token` would save once the user says yes (`Stored::remember`); nothing is consumed.
@@ -673,7 +751,7 @@ impl Registry {
         let Some(only) = only else { return true };
         match plan {
             Plan::Write { owner, .. } => only.contains(&owner.session_id),
-            Plan::Kill { .. } | Plan::Spawn { .. } | Plan::Key { .. } | Plan::Restart { .. } | Plan::Forget { .. } => false,
+            Plan::Kill { .. } | Plan::Spawn { .. } | Plan::Key { .. } | Plan::Restart { .. } | Plan::Resume { .. } | Plan::Forget { .. } => false,
         }
     }
 
@@ -696,9 +774,9 @@ impl Registry {
             Plan::Write { text, .. } => s.auto_message && danger.is_empty() && super::policy::is_simple(text),
             Plan::Spawn { .. } => s.auto_spawn,
             Plan::Kill { .. } => s.auto_kill,
-            // A key answers for the user, a restart stops work and a forget drops what the host kept: never without the
-            // user's yes.
-            Plan::Key { .. } | Plan::Restart { .. } | Plan::Forget { .. } => false,
+            // A key answers for the user, a restart stops work, a resume wakes an agent with the permissions it had and a
+            // forget drops what the host kept: never without the user's yes.
+            Plan::Key { .. } | Plan::Restart { .. } | Plan::Resume { .. } | Plan::Forget { .. } => false,
         }
     }
 
@@ -849,6 +927,11 @@ impl Registry {
     }
 }
 
+/// What the audit log says of a resume: which session, where and with which permissions.
+fn resume_audit(program: &str, cwd: &str, launch: &LaunchOptions, session: &str) -> String {
+    format!("{program} · {cwd} | resume={session} | permissions={}", launch.permissions.as_deref().unwrap_or("config"))
+}
+
 fn entry(p: &Proposal, target: &str, now: u64, approved: bool, status: &str) -> AuditEntry {
     let payload = match p.action.as_str() {
         ACTION_SPAWN if p.launch.is_empty() => format!("{} @ {}", p.payload, p.target_session),
@@ -872,6 +955,12 @@ fn release_shared(hosted_id: &str) {
 /// Re-checks the world and does the thing. Errors are short fixed messages, never host internals.
 /// What a run produced: the words for the user and, for a start, the new terminal.
 struct Done { message: String, spawned: Option<String> }
+
+/// `launch` for a start in `cwd`: the shared Cargo directory is only for a worktree that has one.
+fn for_folder(launch: &LaunchOptions, cwd: &str) -> LaunchOptions {
+    let shared = launch.shared_cargo_target && crate::terminal::worktree_target::for_checkout(std::path::Path::new(cwd)).is_some();
+    LaunchOptions { shared_cargo_target: shared, ..launch.clone() }
+}
 
 fn run(plan: &Plan, term: &dyn Terminals, waiting: &[String], pace: echo::Pace) -> Result<Done, String> {
     let said = |m: &str| Done { message: m.to_owned(), spawned: None };
@@ -908,12 +997,20 @@ fn run(plan: &Plan, term: &dyn Terminals, waiting: &[String], pace: echo::Pace) 
             let programs = term.programs().map_err(|_| "No se pudo consultar los programas disponibles".to_owned())?;
             if !programs.iter().any(|p| p.id == *program && spawnable(p)) { return Err("El programa ya no está disponible".into()); }
             if !std::path::Path::new(cwd).is_dir() { return Err("La carpeta del proyecto ya no está disponible".into()); }
-            let mut launch = launch.clone();
-            launch.shared_cargo_target = launch.shared_cargo_target
-                && crate::terminal::worktree_target::for_checkout(std::path::Path::new(cwd)).is_some();
-            let (id, degraded) = launch::start_noted(term, program, cwd, "Asistente", &launch)?;
+            let (id, degraded) = launch::start_noted(term, program, cwd, "Asistente", &for_folder(launch, cwd))?;
             let message = if degraded { format!("Agente iniciado. {}", launch::WITHOUT_SHARED_CARGO) } else { "Agente iniciado.".into() };
             Ok(Done { message, spawned: Some(id) })
+        }
+        Plan::Resume { program, cwd, title, launch, session, lock } => {
+            let programs = term.programs().map_err(|_| "No se pudo consultar los programas disponibles; no se reanudó nada".to_owned())?;
+            if !programs.iter().any(|p| p.id == *program && p.can_resume && spawnable(p)) { return Err("El programa ya no está disponible; no se reanudó nada".into()); }
+            if !std::path::Path::new(cwd).is_dir() { return Err("La carpeta de la sesión ya no está disponible; no se reanudó nada".into()); }
+            // It may have been opened elsewhere since the question was asked.
+            let list = term.list().map_err(|_| "No se pudo consultar las terminales de Radar; no se reanudó nada".to_owned())?;
+            if let Some(why) = resume_refusal(&list, session, lock) { return Err(why); }
+            let (id, degraded) = launch::start_saved(term, program, cwd, title, &for_folder(launch, cwd), session)?;
+            let message = format!("Sesión reanudada en la terminal t-{id}, con su conversación.");
+            Ok(Done { message: if degraded { format!("{message} {}", launch::WITHOUT_SHARED_CARGO) } else { message }, spawned: Some(id) })
         }
         Plan::Key { hosted_id, owner, bytes, expect } => {
             let list = term.list().map_err(|_| "No se pudo consultar las terminales de Radar".to_owned())?;

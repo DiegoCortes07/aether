@@ -1914,6 +1914,14 @@ impl Assistant {
         }
     }
 
+    /// Checks a session to continue (`actions::Registry::issue_resume`) and issues its single-use token, or says why not.
+    pub(crate) fn propose_resume(&self, request: &actions::ResumeRequest) -> Result<actions::IssuedProposal, String> {
+        let term = self.terminals().ok_or("Las acciones no están disponibles: no hay conexión con las terminales de Radar")?;
+        let memory = self.memory().ok_or("Las acciones no están disponibles: no hay registro de auditoría")?;
+        self.actions.issue_resume(request, &*term, &self.known_projects(), &self.roots(), &memory.aether_launch_folders(), crate::collector::now_ms())
+            .map_err(|e| e.message)
+    }
+
     /// Only the approved dispatch operation calls this, after creating its worktree.
     /// The temporary scope belongs to this exact proposal, never to persisted roots or model input.
     pub(crate) fn spawn_approved_mission(&self, raw: &actions::RawProposal, plan: &crate::aether::dispatch::worktree::Plan) -> Result<actions::ActionOutcome, AssistantError> {
