@@ -568,22 +568,31 @@ mod tests {
 
     #[test]
     fn claude_json_marks_the_exact_project_and_existing_aliases_without_duplicating() {
-        let cwd = Path::new("C:\\Users\\dev\\Mission One");
-        let existing = r#"{
-  "other": 1,
-  "projects": {
-    "C:/Users/dev/Mission One": { "hasTrustDialogAccepted": false, "allowedTools": [] },
-    "c:/users/dev/mission one": { "hasTrustDialogAccepted": false }
-  }
-}"#;
-        let updated = claude_with_trusted_project(existing, cwd).unwrap().unwrap();
+        let (cwd, exact) = if cfg!(windows) {
+            (Path::new(r"C:\Users\dev\Mission One"), "C:/Users/dev/Mission One")
+        } else {
+            (Path::new("/home/dev/Mission One"), "/home/dev/Mission One")
+        };
+        let alias = format!("{exact}/");
+        let other_case = exact.to_lowercase();
+        let existing = json!({
+            "other": 1,
+            "projects": {
+                (exact): { "hasTrustDialogAccepted": false, "allowedTools": [] },
+                (&alias): { "hasTrustDialogAccepted": false },
+                (&other_case): { "hasTrustDialogAccepted": false }
+            }
+        });
+        let updated = claude_with_trusted_project(&existing.to_string(), cwd).unwrap().unwrap();
         let parsed: Value = serde_json::from_str(&updated).unwrap();
         assert_eq!(parsed["other"], 1);
         let projects = parsed["projects"].as_object().unwrap();
-        assert_eq!(projects.len(), 2, "no duplicate project key: {projects:?}");
-        assert_eq!(projects["C:/Users/dev/Mission One"]["hasTrustDialogAccepted"], true);
-        assert_eq!(projects["C:/Users/dev/Mission One"]["allowedTools"], json!([]));
-        assert_eq!(projects["c:/users/dev/mission one"]["hasTrustDialogAccepted"], true);
+        assert_eq!(projects.len(), 3, "no duplicate project key: {projects:?}");
+        assert_eq!(projects[exact]["hasTrustDialogAccepted"], true);
+        assert_eq!(projects[exact]["allowedTools"], json!([]));
+        assert_eq!(projects[&alias]["hasTrustDialogAccepted"], true);
+        // On Unix a differently cased path can be a separate project and must stay untrusted.
+        assert_eq!(projects[&other_case]["hasTrustDialogAccepted"], cfg!(windows));
         assert_eq!(claude_with_trusted_project(&updated, cwd).unwrap(), None, "second run changes nothing");
 
         let fresh = claude_with_trusted_project("{}", Path::new("C:/Work/App")).unwrap().unwrap();
