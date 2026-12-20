@@ -700,6 +700,11 @@ pub struct LaunchOptions {
     /// A saved Gentle Shell profile; the host resolves it from its own `profiles.json`, so the caller never supplies its model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
+    /// The permission mode a resumed session continues with (`validate_permissions`): the CLI does not restore it, it
+    /// takes the one of the user's settings, which may be a wider one. Read by AETHER from the session's own record,
+    /// never accepted through a serialized assistant proposal, and refused for a new session.
+    #[serde(skip)]
+    pub permissions: Option<String>,
     /// Internal launch intent; never accepted through a serialized assistant proposal.
     #[doc(hidden)]
     #[serde(skip)]
@@ -707,15 +712,35 @@ pub struct LaunchOptions {
 }
 
 impl LaunchOptions {
-    pub fn is_empty(&self) -> bool { self.model.is_none() && self.effort.is_none() && self.profile.is_none() }
+    pub fn is_empty(&self) -> bool { self.model.is_none() && self.effort.is_none() && self.profile.is_none() && self.permissions.is_none() }
 
-    /// The `model`, `effort` and `profile` fields of a host request: absent or null is "not chosen", anything but text is a bad request.
+    /// The `model`, `effort`, `profile` and `permissions` fields of a host request: absent or null is "not chosen", anything but text is a bad request.
     pub fn from_request(request: &serde_json::Value) -> Result<Self, TermError> {
         let field = |name: &str| match request.get(name) {
             None | Some(serde_json::Value::Null) => Ok(None),
             Some(value) => value.as_str().map(|s| Some(s.to_string())).ok_or_else(TermError::bad_request),
         };
-        Ok(LaunchOptions { model: field("model")?, effort: field("effort")?, profile: field("profile")?, ..Self::default() })
+        Ok(LaunchOptions { model: field("model")?, effort: field("effort")?, profile: field("profile")?, permissions: field("permissions")?, ..Self::default() })
+    }
+}
+
+/// The permission modes of Claude Code's `--permission-mode`.
+const CLAUDE_PERMISSIONS: [&str; 6] = ["acceptEdits", "auto", "bypassPermissions", "dontAsk", "manual", "plan"];
+/// Codex's `--ask-for-approval` and `--sandbox` values; its mode is written `<approval>/<sandbox>`.
+const CODEX_APPROVALS: [&str; 2] = ["never", "on-request"];
+const CODEX_SANDBOXES: [&str; 3] = ["danger-full-access", "read-only", "workspace-write"];
+
+/// The arguments that resume a session of `program` with the permission mode `mode`: only an exact listed value, and only
+/// for the programs that take one. Anything else is refused, never passed on.
+pub fn permission_flags(program: &str, mode: &str) -> Result<Vec<OsString>, TermError> {
+    let listed = |values: &[&'static str], value: &str| values.iter().copied().find(|v| *v == value).ok_or_else(TermError::bad_launch);
+    match program {
+        PROGRAM_CLAUDE => Ok(vec!["--permission-mode".into(), listed(&CLAUDE_PERMISSIONS, mode)?.into()]),
+        PROGRAM_CODEX => {
+            let (approval, sandbox) = mode.split_once('/').ok_or_else(TermError::bad_launch)?;
+            Ok(vec!["--ask-for-approval".into(), listed(&CODEX_APPROVALS, approval)?.into(), "--sandbox".into(), listed(&CODEX_SANDBOXES, sandbox)?.into()])
+        }
+        _ => Err(TermError::launch_unsupported()),
     }
 }
 
@@ -831,7 +856,12 @@ pub fn resolve_program_launch(
         return Err(TermError::resume_unsupported());
     }
     let options = &with_profile(id, options, env)?;
-    let flags = launch_flags(id, options)?;
+    let mut flags = launch_flags(id, options)?;
+    if let Some(mode) = &options.permissions {
+        // Only a session that already ran with a mode continues with it: a new one takes the user's own settings.
+        if resume.is_none() { return Err(TermError::launch_unsupported()); }
+        flags.extend(permission_flags(id, mode)?);
+    }
     match id {
         super::console::PROGRAM_SHELL => {
             if !super::console::shell_exe(env).is_file() {
@@ -1626,6 +1656,26 @@ mod tests {
                 assert!(r.env.is_empty() && r.handoff.is_none());
             }
         }
+    }
+
+    #[test]
+    fn a_resumed_session_keeps_its_permission_mode_and_no_other_start_takes_one() {
+        let fake = FakePath::of(&["claude", "codex", "opencode"]);
+        let env = fake.env();
+        let with = |mode: &str| LaunchOptions { permissions: Some(mode.into()), ..LaunchOptions::default() };
+        let args = |program: &str, mode: &str| resolve_program_launch(program, Some(RESUME_ID), &with(mode), &env)
+            .map(|r| r.argv.iter().map(|a| a.to_string_lossy().into_owned()).skip_while(|a| a != RESUME_ID).skip(1).collect::<Vec<_>>());
+        for mode in CLAUDE_PERMISSIONS { assert_eq!(args("claude", mode).unwrap(), ["--permission-mode", mode]); }
+        assert_eq!(args("codex", "never/danger-full-access").unwrap(), ["--ask-for-approval", "never", "--sandbox", "danger-full-access"]);
+        // Only a listed value, whole: nothing else reaches a command line.
+        for bad in ["", "default", "bypasspermissions", "plan --dangerously-skip-permissions", "never/danger-full-access"] { assert_eq!(args("claude", bad).unwrap_err().code, "bad_launch", "{bad}"); }
+        for bad in ["never", "never/", "always/read-only", "never/read-only/x", "plan"] { assert_eq!(args("codex", bad).unwrap_err().code, "bad_launch", "{bad}"); }
+        assert_eq!(args("opencode", "plan").unwrap_err().code, "launch_unsupported");
+        assert_eq!(resolve_program_launch("claude", None, &with("bypassPermissions"), &env).unwrap_err().code, "launch_unsupported", "a new session takes the user's own settings");
+        assert!(!with("plan").is_empty());
+        assert_eq!(LaunchOptions::from_request(&serde_json::json!({"permissions": "plan"})).unwrap(), with("plan"));
+        // A model's proposal cannot carry one.
+        assert!(serde_json::from_str::<LaunchOptions>(r#"{"permissions":"bypassPermissions"}"#).map_or(true, |o| o.permissions.is_none()));
     }
 
     #[test]

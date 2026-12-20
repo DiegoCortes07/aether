@@ -1335,8 +1335,9 @@ impl Aether {
         let autonomy = self.autonomy_prompt(t.session_id, t.terminals);
         let depth = if t.deep { NATIVE_DEPTH_NOTE } else { "" };
         // The tool lines of these sections become the tool list; the prose stays in the message.
-        let sections = [super::live_test_tools::prompt_for(t.user).to_owned(), self.pipeline_prompt(t.user).to_owned(), self.workbench_prompt(t.user).to_owned(), super::github_ci::prompt_for(t.user).to_owned(), self.mcp_prompt(),
-            self.image_prompt(t.engine, native.id, &native.model).to_owned()];
+        let image_guide = self.image_prompt(t.engine, native.id, &native.model);
+        let sections = [super::live_test_tools::prompt_for(t.user).to_owned(), self.pipeline_prompt(t.user).to_owned(), self.workbench_prompt(t.user).to_owned(), super::github_ci::prompt_for(t.user).to_owned(), self.resume_prompt(t.user).to_owned(), self.mcp_prompt(),
+            image_guide.to_owned()];
         // AETHER's own edits and checks join the list the same way, only in a turn that has them on.
         let catalogs = sections.concat() + &native_tools::only_catalog_lines(&autonomy);
         let autonomy = native_tools::strip_catalog_lines(&autonomy);
@@ -1379,7 +1380,7 @@ impl Aether {
             let window = self.computer_access(native.id, &native.model);
             let read_only = gate.is_read_only_only() || self.plan.load(Ordering::SeqCst);
             let catalog = TurnTools::catalog(read_only, &catalogs, window.as_ref(), attempt == 0 && research.is_some());
-            let has_image_guide = !sections[4].is_empty();
+            let has_image_guide = !image_guide.is_empty();
             let active = context::active_tools(
                 catalog.iter().filter_map(|t| t["name"].as_str()).filter(|&n| has_image_guide || n != super::image_reading::TOOL),
                 &gate,

@@ -276,7 +276,8 @@ impl TerminalClient {
         }
         // Gentle Shell takes a chosen profile or model through the host's own extension and handoff: only a host of this
         // build applies them. Remaining programs may use a busy older build.
-        let required = options.shared_cargo_target
+        // An older host would ignore the permission mode and resume with the user's default one, which may be wider.
+        let required = options.shared_cargo_target || options.permissions.is_some()
             || (program == protocol::PROGRAM_GENTLE_SHELL && (options.model.is_some() || options.profile.is_some()));
         self.inner.ensure_current_host(required)?;
         parse(self.inner.request("spawn_launch", fields, SPAWN_TIMEOUT).map_err(outdated_host)?)
@@ -646,7 +647,7 @@ impl Inner {
 /// The fields of a `spawn_launch` request: those of `spawn`, the resume id and the chosen model, effort and profile when there are any.
 fn launch_fields(program: &str, cwd: &str, title: Option<&str>, resume: Option<&str>, options: &protocol::LaunchOptions, cols: u16, rows: u16) -> Value {
     let mut fields = json!({ "program": program, "cwd": cwd, "title": title, "cols": cols, "rows": rows });
-    for (name, value) in [("resume", resume), ("model", options.model.as_deref()), ("effort", options.effort.as_deref()), ("profile", options.profile.as_deref())] {
+    for (name, value) in [("resume", resume), ("model", options.model.as_deref()), ("effort", options.effort.as_deref()), ("profile", options.profile.as_deref()), ("permissions", options.permissions.as_deref())] {
         if let Some(value) = value {
             fields[name] = json!(value);
         }
@@ -1109,6 +1110,17 @@ mod tests {
             assert_eq!(err, TermError::host_stale(), "{build:?} {options:?}");
             assert_eq!(host.ops(), ["hello", "shutdown"], "asked to step down, never asked to start Gentle Shell");
         }
+    }
+
+    #[test]
+    fn a_busy_host_of_another_build_never_resumes_a_session_with_other_permissions() {
+        // It would read the request, ignore the field it does not know and resume with the user's default mode.
+        let host = FakeHost::start(Some("another-build"), true);
+        let options = protocol::LaunchOptions { permissions: Some("manual".into()), ..Default::default() };
+        let err = host.client().spawn_launch("claude", "C:\\w", None, Some("0123456789abcdef"), &options, 80, 24).unwrap_err();
+        assert_eq!(err, TermError::host_stale());
+        assert_eq!(host.ops(), ["hello", "shutdown"]);
+        assert_eq!(launch_fields("claude", "C:\\w", None, Some("0123456789abcdef"), &options, 80, 24)["permissions"], "manual");
     }
 
     #[test]

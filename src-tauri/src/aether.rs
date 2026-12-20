@@ -32,6 +32,7 @@ mod worktree_tools;
 pub(crate) mod merge_activity;
 mod live_test_tools;
 mod github_ci;
+mod resume;
 mod mcp_tools;
 pub use mcp_tools::{McpOverview, McpServerView};
 mod live_test_handoff;
@@ -1819,7 +1820,7 @@ fn what_it_does(p: &Proposal, label: &str) -> String {
             "deny" => format!("pulsar Esc en {label} para rechazar el permiso que pide"),
             _ => format!("pulsar Esc en {label} para interrumpir lo que está haciendo"),
         },
-        "term_restart" => clean(label, 600),
+        "term_restart" | "term_resume" => clean(label, 600),
         _ => clean(&p.title, 120),
     }
 }
@@ -2116,6 +2117,8 @@ fn looks_like_question(lines: &[String]) -> bool {
         "theme", "paste ",
         // Codex's update prompt, whose default answer runs `npm install -g`.
         "update now", "skip until next version",
+        // Claude Code's, on continuing an old or long session: whole, or from a summary.
+        "resume from summary", "resume full session",
     ].iter().any(|k| {
         let packed: String = k.chars().filter(|c| !c.is_whitespace()).collect();
         tail.contains(k) || (packed.chars().count() >= 9 && glued.contains(&packed))
@@ -3571,6 +3574,7 @@ impl Aether {
             let workbench = self.workbench_prompt(user);
             // Same for PRs and CI: the schema of pr_status / ci_failure_log only on a turn that speaks of them.
             let github = github_ci::prompt_for(user);
+            let resume = self.resume_prompt(user);
             // Only when a server is enabled: its name and what it is for, and the three tools.
             let mut mcp = self.mcp_prompt();
             let research_request = typed_research.filter(|_| step == 1 && !seeded && results.is_empty() && !last && plan.is_empty());
@@ -3595,7 +3599,7 @@ impl Aether {
             // covered by the call itself (`EngineSnapshot::run_with_images`).
             let seen = if engine.blind(id, &model) { format!("\n{}\n", engine.image_text(id)) } else { String::new() };
             let close = if activity.closing.is_some() { turn_progress::CLOSE } else { "" };
-            let sections = format!("{live_test}{pipelines}{workbench}{github}{mcp}");
+            let sections = format!("{live_test}{pipelines}{workbench}{github}{resume}{mcp}");
             let read_only = !plan.is_empty() || gate.is_read_only_only();
             let mut names = if last { Vec::new() } else { native_tools::names_for(read_only, &sections) };
             if !last && !read_only {
@@ -4719,7 +4723,7 @@ impl Aether {
 
     fn run_tool_with_origin(&self, call: &Call, budget: usize, mut sources: Option<&mut response::Sources>, original: Option<&str>, require_start_confirmation: bool) -> ToolOutcome {
         let selected = self.thread.portable.has_selection();
-        if matches!(call.tool.as_str(), "start_agent" | "dispatch_mission" | "dispatch_pipeline" | "workbench_start" | "message_agent")
+        if matches!(call.tool.as_str(), "start_agent" | resume::TOOL | "dispatch_mission" | "dispatch_pipeline" | "workbench_start" | "message_agent")
             && (selected || original.and_then(recall::Range::parse).is_some()) {
             if !selected || original.is_none() || call.tool != "dispatch_mission"
                 || !matches!(call.text("isolation").trim(), "" | "worktree") || call.flag("no_task")
@@ -4795,6 +4799,7 @@ impl Aether {
             live_test_tools::STATUS_TOOL => self.live_test_status(call, budget),
             "live_test_note" => self.live_test_note(call),
             "start_agent" => self.start_agent_impl(call, LaunchAuthorization::Proposal, require_start_confirmation, original),
+            resume::TOOL => self.resume_agent(call),
             "recommend_agent" => self.recommend_agent(call),
             "dispatch_mission" => {
                 let exact = original.filter(|text| {
@@ -5172,7 +5177,7 @@ impl Aether {
         let raw = RawProposal {
             title: "Iniciar un agente".into(), target_session: call.text("folder"), action: "term_spawn".into(),
             payload: program, explanation: "Pedido por el usuario en el chat".into(),
-            launch: LaunchOptions { model: choice(model), effort: choice(effort), profile: choice(profile), shared_cargo_target: true },
+            launch: LaunchOptions { model: choice(model), effort: choice(effort), profile: choice(profile), shared_cargo_target: true, ..LaunchOptions::default() },
         };
         let followup = |task| Followup { task: edit::handoff::with_task_done_instruction(task), automatic: false, images: images.clone() };
         // A model's explicit no-task launch never skips the yes: only the user's own typed command does.

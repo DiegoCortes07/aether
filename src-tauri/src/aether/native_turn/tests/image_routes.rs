@@ -158,6 +158,22 @@ fn external_route_a_blind_model_answers_from_the_reading_of_another_one() {
     }
 }
 
+/// The image tool is in the list of active tools when its guide is in the turn, whatever other guides come with it.
+#[test]
+fn the_image_tool_is_listed_as_active_only_with_its_own_guide() {
+    let _catalogue = opencode_says(Some(false));
+    let (model, reader) = (Arc::new(Model::default()), Arc::new(Reader::default()));
+    let r = chat("opencode", &model, &reader);
+    r.aether.say_with_images("¿color?", &[picture(&r, "a.png", RED)], false, None, None).unwrap();
+    r.aether.assistant.set_image_reader(Choice::Off, 3).unwrap();
+    r.aether.say_with_images("retoma la sesión de ayer", &[picture(&r, "b.png", RED)], false, None, None).unwrap();
+    let prompts = model.prompts.lock().unwrap();
+    let active = |n: usize| prompts[n].0.lines().find_map(|l| l.strip_prefix("Active tools: ")).expect("the list of active tools").split(',').map(str::to_owned).collect::<Vec<_>>();
+    let has = |n: usize, tool: &str| active(n).iter().any(|t| t == tool);
+    assert!(has(0, "look_at_image"), "{:?}", active(0));
+    assert!(has(1, "resume_agent") && !has(1, "look_at_image"), "another guide does not stand for the image one: {:?}", active(1));
+}
+
 #[test]
 fn the_envelope_takes_the_external_route_too() {
     let (model, reader) = (Arc::new(Model::default()), Arc::new(Reader::default()));

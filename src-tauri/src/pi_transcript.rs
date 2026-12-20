@@ -261,6 +261,17 @@ impl TranscriptStore {
         }
         Ok(Self::sessions(found))
     }
+    /// The one session `id` names (whole, or by its unique end) and its file. For AETHER's own use (`aether::resume`).
+    pub(crate) fn locate(&self, id: &str) -> Result<(Session, PathBuf), String> {
+        let mut found = Vec::new();
+        for file in self.walk_files()? {
+            let Ok(v) = header(&file.path) else { continue };
+            let updated_ms = file.modified.and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |t| t.as_millis() as u64);
+            found.push((file.path, Arc::new(v), updated_ms));
+        }
+        let paths: Vec<PathBuf> = found.iter().map(|(path, _, _)| path.clone()).collect();
+        resolve_session(Self::sessions(found).into_iter().zip(paths).map(|(s, path)| (s.id.clone(), (s, path))), id)
+    }
     /// Sessions from each file's path, valid header and modification time, in walk order.
     fn sessions(found: impl IntoIterator<Item = (PathBuf, Arc<Value>, u64)>) -> Vec<Session> {
         let mut sessions = Vec::new();

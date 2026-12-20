@@ -14,6 +14,7 @@ mod computer_use;
 mod pipeline_tests;
 mod pipeline_tools_tests;
 mod workbench_tests;
+mod resume_tests;
 mod project_answers_tests;
 mod direct_investigation;
 mod grounded_followup;
