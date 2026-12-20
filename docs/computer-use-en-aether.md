@@ -117,17 +117,7 @@ Solo estos:
 | `deepseek` (DeepSeek API directo) | `deepseek-flash` (DeepSeek V4.1 Flash) | `deepseek-v4-pro` no está incluido |
 | `anthropic-api` (Anthropic API) | Modelos `claude-*` válidos del catálogo: `claude-sonnet-5-5`, `claude-opus-5-5`, `claude-fable-5-2`, `claude-haiku-5-5`, etc. | Anthropic API directa, no Claude Code CLI |
 
-La comprobación está en `src-tauri/src/aether/mcp_rpc.rs`:
-
-```rust
-pub(crate) fn supports_screenshot(engine: &str, model: &str) -> bool {
-    match engine {
-        "deepseek" => model == "deepseek-flash",
-        "anthropic-api" => model.starts_with("claude-") && crate::assistant::models::is_valid(engine, model),
-        _ => false,
-    }
-}
-```
+La regla está en [`screenshot_route`](../src-tauri/src/aether/mcp_rpc.rs). Para mostrar recomendaciones, `seeded_screenshot` usa el catálogo local sin consultar credenciales. Al autorizar y entregar capturas, `supports_screenshot` comprueba el modelo con el catálogo válido del proveedor.
 
 ### 3.2 Solo AX (sin `images`)
 

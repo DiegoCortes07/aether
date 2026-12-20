@@ -2325,7 +2325,9 @@ fn computer_models_lists_local_routes_without_changing_selection_or_authority() 
     let (_dir, db, mut panel) = real_panel();
     assert!(panel.set_provider_model("deepseek", "deepseek-v4-pro"));
     let before = stored(&db);
+    let lookups = crate::assistant::discovery::snapshot_calls();
     panel.run_command("computer models");
+    assert_eq!(crate::assistant::discovery::snapshot_calls(), lookups, "local menu must not trigger provider discovery");
     let (_, output) = last_output(&panel);
     for line in [
         "Actual: deepseek · deepseek-v4-pro",

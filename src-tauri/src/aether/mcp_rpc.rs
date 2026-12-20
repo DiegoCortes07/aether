@@ -44,9 +44,19 @@ impl ToolResult {
 
 /// Whether the selected direct API model is verified to accept screenshot tool results.
 pub(crate) fn supports_screenshot(engine: &str, model: &str) -> bool {
+    screenshot_route(engine, model, crate::assistant::models::is_valid)
+}
+
+/// Local recommendations must not consult credentials or schedule provider discovery.
+/// This is for display only; grants and tool results still use supports_screenshot.
+pub(crate) fn seeded_screenshot(engine: &str, model: &str) -> bool {
+    screenshot_route(engine, model, crate::assistant::models::is_seeded)
+}
+
+fn screenshot_route(engine: &str, model: &str, known: fn(&str, &str) -> bool) -> bool {
     match engine {
         "deepseek" => model == "deepseek-flash",
-        "anthropic-api" => model.starts_with("claude-") && crate::assistant::models::is_valid(engine, model),
+        "anthropic-api" => model.starts_with("claude-") && known(engine, model),
         _ => false,
     }
 }
@@ -225,6 +235,12 @@ mod tests {
         assert!(!supports_screenshot("anthropic-api", "unknown-model"));
         assert!(!supports_screenshot("openai-api", "gpt-6.1-sol"));
         assert!(!supports_screenshot("anthropic-api", "sonnet"));
+        assert!(!supports_screenshot("anthropic-api", "claude-not-in-catalog"));
+        for engine in ["anthropic-api", "openai-api", "deepseek"] {
+            for model in crate::assistant::models::names(engine) {
+                assert_eq!(seeded_screenshot(engine, model), supports_screenshot(engine, model), "{engine} {model}");
+            }
+        }
     }
 
     struct ImageHost;

@@ -887,7 +887,8 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             "setup" => self.setup_command(arg),
             "live" => self.live_command(arg),
             "computer" if matches!(arg.split_whitespace().next(), Some("models" | "model")) => {
-                self.computer_model_command(arg);
+                // A listing is local. On an explicit switch set_provider_model already refreshes the view.
+                return self.computer_model_command(arg);
             }
             "computer" if arg.split_whitespace().next() == Some("window") => {
                 if self.turn.is_some() {

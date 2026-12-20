@@ -520,6 +520,13 @@ pub(super) fn copy_dir() -> Option<PathBuf> {
 #[cfg(test)]
 thread_local! {
     static INJECTED: std::cell::RefCell<HashMap<Source, Snapshot>> = std::cell::RefCell::new(HashMap::new());
+    static SNAPSHOT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Test spy: in production even an empty snapshot may request credentials and a refresh.
+#[cfg(test)]
+pub(crate) fn snapshot_calls() -> usize {
+    SNAPSHOT_CALLS.get()
 }
 
 /// Makes `source` list `models` on the calling thread until the returned guard is dropped (tests only: no test reads the
@@ -572,6 +579,7 @@ impl Watch {
 pub(crate) fn snapshot(source: Source) -> Snapshot {
     #[cfg(test)]
     {
+        SNAPSHOT_CALLS.set(snapshot_calls() + 1);
         INJECTED.with(|m| m.borrow().get(&source).cloned().unwrap_or_default())
     }
     #[cfg(not(test))]

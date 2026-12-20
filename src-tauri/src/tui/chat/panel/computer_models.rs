@@ -1,6 +1,6 @@
 //! Local shortcuts to normal provider/model selection, not a separate runtime or permission.
 use super::{Panel, BUSY_NOTE};
-use crate::aether::mcp_rpc::supports_screenshot;
+use crate::aether::mcp_rpc::seeded_screenshot;
 use crate::assistant::{models, registry};
 
 const USAGE: &str = "Usa /computer models o /computer model <alias>.";
@@ -38,7 +38,7 @@ impl Panel {
                 let current = self.engine_label().unwrap_or_else(|| "sin datos".into());
                 let mut lines = vec![format!("Actual: {current}")];
                 for Route { key, engine, model } in selectable() {
-                    let input = if supports_screenshot(engine, model) { "AX + capturas con permiso" } else { "Solo AX" };
+                    let input = if seeded_screenshot(engine, model) { "AX + capturas con permiso" } else { "Solo AX" };
                     lines.push(format!("{key:<8}{engine:<15}{model:<20}{input}"));
                 }
                 lines.push("/computer model <alias> · Guarda el modelo del chat y revoca el acceso.".into());

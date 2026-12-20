@@ -23,5 +23,6 @@ Estas referencias no garantizan disponibilidad, versión desplegada ni rendimien
 Desde `src-tauri/`:
 
 1. Verifica la documentación del proveedor, `native` en `src/assistant/registry.rs` y el identificador exacto en `src/assistant/models.rs`. No cambies los valores predeterminados.
-2. Añade una clave única a `ROUTES` en `src/tui/chat/panel/computer_models.rs`. La compatibilidad con capturas procede de `supports_screenshot` en `src/aether/mcp_rpc.rs`; no la deduzcas de la capacidad general de visión.
-3. Actualiza esta tabla y los casos `computer_model` de `src/tui/chat/panel/tests.rs`. Ejecuta `cargo test --lib computer_model` para comprobar selección, permisos y rechazos sin usar el escritorio.
+2. Para `openai-api` y `anthropic-api`, comprueba también la tarifa en `src/assistant/pricing.rs`: entrada, caché, salida y umbral de contexto largo. Ejecuta `cargo test --lib assistant::pricing`.
+3. Añade una clave única a `ROUTES` en `src/tui/chat/panel/computer_models.rs`. La lista usa `seeded_screenshot` en `src/aether/mcp_rpc.rs`: aplica la misma regla de transporte que `supports_screenshot`, pero solo consulta los modelos incluidos en Aether. No deduzcas la compatibilidad de la capacidad general de visión.
+4. Actualiza esta tabla y los casos `computer_model` de `src/tui/chat/panel/tests.rs`. Ejecuta `cargo test --lib computer_model` para comprobar que la lista se lee sin consultar a los proveedores, que el cambio revoca el permiso y que los rechazos conservan la configuración.
