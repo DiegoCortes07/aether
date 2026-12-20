@@ -17,6 +17,10 @@ En la interfaz de riel, pulsa **CU** para consultar el estado. En cualquier inte
 
 El acceso dura como máximo 180 segundos. Hay límites independientes: 20 observaciones, cinco acciones confirmadas y dos imágenes distintas. Cada intento consume su cuota de lectura o acción aunque la operación falle. Agotar una cuota no reinicia las demás. Cambiar proveedor, modelo, conversación, cancelar o entrar en plan mode la revoca. No persistimos la concesión. Una acción aceptada puede producir efectos que no se pueden deshacer; comprueba la aplicación al terminar.
 
+![Estado local, uso de las cuotas y botón CU con el atajo de emergencia debajo](computer-use-estado.png)
+
+*Terminal de prueba, con una ventana simulada. El informe no incluye el título ni el contenido de la ventana.*
+
 ## Capacidades opcionales
 
 Añade opciones al comando de selección y revisa la tarjeta antes de permitir:
@@ -29,6 +33,13 @@ Añade opciones al comando de selección y revisa la tarjeta antes de permitir:
 En los primeros 32 controles del árbol AX, `computer_observe` indica entre corchetes las acciones detectadas por UI Automation, por ejemplo `[invoke,toggle]`. Son pistas: no conceden permisos ni garantizan que la acción funcione. Si no aparecen, el control aún podría admitir acciones.
 
 El modelo ve AX y, si se autorizó y pidió, los píxeles de esa ventana; aplican las políticas de retención del proveedor. La respuesta podría repetir contenido y persistir como texto del chat. Controles de contraseña se excluyen, pero eso no garantiza que otras etiquetas/píxeles no revelen secretos. Oculta el material confidencial antes de autorizar.
+
+## Prueba manual de solo lectura
+
+1. Usa una ventana de prueba sin datos personales y con algún botón que reconozcas. Comprueba qué proveedor va a recibir sus etiquetas. Una consulta real puede consumir cuota.
+2. Ejecuta `/computer window pick` **sin opciones**. Si el destino y los permisos son correctos, autoriza con el código de la vista previa.
+3. Pide: «Observa la ventana una vez y dime qué botones reconoces. No realices acciones». Compara el resultado con la aplicación. En `/computer status` deben figurar lecturas AX consumidas, sin acciones, capturas ni clic.
+4. Ejecuta `/computer off` y consulta el estado de nuevo. El indicador debe desaparecer y el estado debe indicar que no hay acceso.
 
 ## Límites y cancelación
 

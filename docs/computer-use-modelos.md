@@ -4,6 +4,8 @@
 2. Usa, por ejemplo, `/computer model opus` cuando no haya turnos ni preguntas pendientes y estés fuera del modo plan. **Guarda el proveedor y el modelo predeterminados del chat para futuras sesiones**, no solo para Computer Use. Sustituye la elección temporal de ese proveedor en el chat actual.
 3. Comprueba la selección con `/computer models`. El cambio revoca el acceso anterior. Para volver a autorizar una ventana, sigue la [guía de Computer Use](aether-computer-use.md). `/computer off` detiene el acceso, pero no restaura el modelo anterior.
 
+![Lista de modelos en una terminal de prueba, con el modelo actual y el efecto de cambiarlo](computer-use-modelos.png)
+
 ## Qué puede recibir cada ruta
 
 AX es el árbol de accesibilidad de la ventana. Las capturas requieren permiso explícito (`images`), incluso en las rutas compatibles. Ninguna selección concede permisos ni configura claves.
