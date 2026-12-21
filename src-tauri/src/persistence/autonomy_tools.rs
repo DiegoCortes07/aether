@@ -16,8 +16,30 @@ pub(crate) enum ToolMetadata<'a> {
     /// The same for a refused `start_agent`: without it the row only says «falló», and a refusal that protected the
     /// user reads like an error.
     StartRefusal(&'static str),
+    /// A failed local read (`read_file`, `list_dir`, `search`): the fixed cause the engine diagnosed, never the
+    /// refusal's own words, and the relative path the call named only when `failure_argument` accepts it. Without it
+    /// the row only said «falló», with nothing to tell a missing path from a protected one.
+    LocalFailure { tool: &'static str, cause: &'static str, argument: Option<&'a str> },
     /// A tool name from the Rust catalog, never a model argument.
     Other(&'static str),
+}
+
+const LOCAL_TOOLS: [&str; 3] = ["read_file", "list_dir", "search"];
+const MAX_ARGUMENT: usize = 120;
+
+/// The relative path a failed local read named, kept only when it is plain words a later prompt may quote: no drive,
+/// no absolute or parent path, no characters outside a short allowlist, and nothing the secret redaction would mask.
+/// Anything else is dropped and the row keeps only its cause.
+pub(crate) fn failure_argument(raw: &str) -> Option<String> {
+    if cfg!(not(windows)) && raw.contains('\\') { return None; }
+    let path = raw.trim().replace('\\', "/");
+    let path = path.trim_end_matches('/');
+    let plain = !path.is_empty() && path.len() <= MAX_ARGUMENT && !path.starts_with('/')
+        && path.chars().all(|c| c.is_alphanumeric() || " /._-".contains(c))
+        && path.split('/').all(|part| !part.is_empty() && part != "." && part != ".."
+            && !crate::assistant::lookups::secretish(part) && !crate::assistant::lookups::secret_dir(part))
+        && crate::assistant::redact(path) == path;
+    plain.then(|| path.to_owned())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -64,6 +86,15 @@ impl Memory {
             ToolMetadata::Check(command) => ("check", "run_command", check_label(command)?),
             ToolMetadata::MissionRefusal(reason) => ("tool", "dispatch_mission", reason.to_owned()),
             ToolMetadata::StartRefusal(reason) => ("tool", "start_agent", reason.to_owned()),
+            ToolMetadata::LocalFailure { tool, cause, argument } => {
+                if !LOCAL_TOOLS.contains(&tool) || cause.is_empty() || cause.len() > 80 {
+                    return Err("nombre de herramienta inválido".into());
+                }
+                match argument.and_then(failure_argument) {
+                    Some(path) => ("tool", tool, format!("{cause}: {path}")),
+                    None => ("tool", tool, cause.to_owned()),
+                }
+            }
             ToolMetadata::Other(tool) if !tool.is_empty() && tool.len() <= 48
                 && tool.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') => ("tool", tool, String::new()),
             ToolMetadata::Other(_) => return Err("nombre de herramienta inválido".into()),

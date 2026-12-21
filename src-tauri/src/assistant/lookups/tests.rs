@@ -940,3 +940,40 @@ fn a_text_file_that_mentions_the_pdf_header_is_still_read_as_text() {
     let (text, _) = one(&e, RawLookup { kind: "search".into(), project: p.name(), pattern: "NEEDLE_TOKEN notas".into(), ..Default::default() });
     assert!(text.contains("notes.md"), "{text}");
 }
+
+/// QA 2026-12-21, finding 2: a failed local read only said «lectura local no disponible o ruta no permitida», to the
+/// model and to the tool history alike. The history now gets the check that stopped it; the model text is unchanged.
+#[test]
+fn a_failed_local_read_names_its_cause_for_the_history_and_keeps_the_public_reason() {
+    let p = Project::new();
+    let memory = Memory::open_in_memory().unwrap();
+    let run = |kind: &str, path: &str, pattern: &str| local::run(
+        &RawLookup { kind: kind.into(), project: p.name(), path: path.into(), pattern: pattern.into(), ..Default::default() },
+        &[p.name()], Some(&memory), RESULT_CHARS);
+    let gone = p.root.join("gone.md").to_string_lossy().into_owned();
+    let refused = "refused: lectura local no disponible o ruta no permitida";
+    for (kind, path, pattern, cause, argument, public) in [
+        ("list_dir", "docs/missing", "", "La ruta no existe o no está permitida", Some("docs/missing"), refused),
+        ("read_file", gone.as_str(), "", "La ruta no existe o no está permitida", None, refused),
+        ("search", "nope", "NEEDLE", "La ruta no existe o no está permitida", Some("nope"), refused),
+        ("list_dir", "README.md", "", "No es una carpeta", Some("README.md"), refused),
+        ("read_file", "src", "", "No es un archivo", Some("src"), refused),
+        // Protected names are judged by name alone: their cause never says whether they exist, and they are not kept.
+        ("read_file", ".env", "", "Ruta protegida o no válida", None, refused),
+        ("read_file", "missing.pem", "", "Ruta protegida o no válida", None, refused),
+        ("list_dir", "../proj", "", "Ruta protegida o no válida", None, refused),
+        ("read_file", "image.bin", "", "No es un archivo de texto", Some("image.bin"), "refused: no es un archivo de texto"),
+        ("search", "", "ab", "El texto a buscar debe tener entre 3 y 100 caracteres", None, "refused: el texto a buscar debe tener"),
+        ("audit", "README.md", "", "Herramienta local desconocida", Some("README.md"), refused),
+    ] {
+        let out = run(kind, path, pattern);
+        assert!(!out.ok, "{kind} {path}");
+        assert_eq!((out.cause, out.argument.as_deref()), (Some(cause), argument), "{kind} {path}");
+        assert!(out.text.contains(public), "{kind} {path}: {}", out.text);
+        if public == refused { assert!(!out.text.contains(cause), "the model text names no cause: {}", out.text); }
+    }
+    for (kind, path, pattern) in [("read_file", "README.md", ""), ("list_dir", "src", ""), ("search", "", "NEEDLE")] {
+        let out = run(kind, path, pattern);
+        assert!(out.ok && out.cause.is_none() && out.argument.is_none(), "{kind} {path}: {}", out.text);
+    }
+}

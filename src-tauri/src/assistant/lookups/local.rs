@@ -2,7 +2,13 @@
 use super::*;
 use std::{fs::{File, OpenOptions}, io::Read};
 const REFUSED: &str = "lectura local no disponible o ruta no permitida";
-pub(crate) struct Outcome { pub text: String, pub summary: String, pub ok: bool, pub outside_reads: u64 }
+pub(crate) struct Outcome {
+    pub text: String, pub summary: String, pub ok: bool, pub outside_reads: u64,
+    /// A failure's fixed cause (`diagnose`), for the tool history only: `text` keeps the public reason it always had.
+    pub cause: Option<&'static str>,
+    /// The relative path a failed call named, when that path passes the same name checks a read does.
+    pub argument: Option<String>,
+}
 struct Reader<'a> { known: Vec<PathBuf>, memory: Option<&'a Memory>, outside_reads: u64, outside_audits: u64, remaining_entries: usize }
 
 /// Accept only ordinary absolute local paths. Check names before and after canonicalization.
@@ -261,6 +267,8 @@ pub(crate) fn run(lookup: &RawLookup, known: &[String], memory: Option<&Memory>,
         }),
         "search"=>reader.search(&path,&lookup.pattern,&lookup.after,room).map(|text|sanitize(&text,usize::MAX)),_=>Err(REFUSED.into()),
     }});
+    let cause=result.as_ref().err().map(|why|diagnose(&lookup.kind,&path,why));
+    let argument=cause.and_then(|_|(!lookup.path.trim().is_empty() && !raw.is_absolute() && permitted(&path,false)).then(||lookup.path.clone()));
     let ok=result.is_ok();let body=match result {Ok(text)=>text,Err(why)=>format!("refused: {why}")};
     let what=if known_project && reader.outside_audits==0 {
         let what=if lookup.kind=="search" {clean(&format!("\"{}\" en {}",lookup.pattern,lookup.project),160)}
@@ -271,7 +279,45 @@ pub(crate) fn run(lookup: &RawLookup, known: &[String], memory: Option<&Memory>,
             execution_status:if ok {"ok".into()} else {"refused".into()},
         });}what
     } else {"local".into()};
-    Outcome{text:format!("### lookup 1 ({} {what})\n{body}\n\n",lookup.kind),summary:clean(&what,120),ok,outside_reads:reader.outside_reads}
+    Outcome{text:format!("### lookup 1 ({} {what})\n{body}\n\n",lookup.kind),summary:clean(&what,120),ok,outside_reads:reader.outside_reads,cause,argument}
+}
+
+/// Why a local read failed, as one fixed cause for the user's tool history (`/tools`), which later prompts also read.
+/// It decides nothing: the read has already failed and the model keeps the same public reason as before. It looks again
+/// only at the path the call named, and says no more than which kind of check stopped it: a protected name, a missing
+/// entry, a link, or an entry of the wrong kind. Never a path, a size or the refusal's own words.
+/// One cause for a missing entry, one it cannot be consulted, and one whose real path is protected: a name that passes
+/// the name checks yet resolves to a protected entry (a Windows 8.3 alias such as `ENV~1`) must not reveal that it exists.
+const MISSING: &str = "La ruta no existe o no está permitida";
+pub(super) fn diagnose(kind: &str, path: &Path, why: &str) -> &'static str {
+    match why {
+        REFUSED => {}
+        NOT_TEXT => return "No es un archivo de texto",
+        DOCUMENT => return "Es un documento: solo read_file lo extrae",
+        "auditoría no disponible" => return "Auditoría no disponible",
+        _ if why.starts_with("el texto a buscar debe tener") => return "El texto a buscar debe tener entre 3 y 100 caracteres",
+        _ if why.contains("solo se leen documentos de hasta") => return "Documento demasiado grande",
+        _ if why.starts_with("es un documento") => return "Documento que no se puede extraer",
+        _ if why.starts_with("esa línea no existe") => return "La línea pedida no existe",
+        _ if why.starts_with("ese offset queda después del final") => return "El desplazamiento pasa del final",
+        _ => return "No se pudo leer",
+    }
+    if !matches!(kind, "read_file" | "list_dir" | "search") { return "Herramienta local desconocida"; }
+    if !permitted(path, false) { return "Ruta protegida o no válida"; }
+    let mut prefix = PathBuf::new();
+    for component in path.components() {
+        prefix.push(component.as_os_str());
+        if !matches!(component, Component::Normal(_)) { continue; }
+        if std::fs::symlink_metadata(&prefix).is_err() { return MISSING; }
+        if !plain(&prefix) { return "La ruta pasa por un enlace"; }
+    }
+    let Ok(real) = path.canonicalize() else { return MISSING };
+    if !permitted(&real, true) { return MISSING; }
+    match kind {
+        "list_dir" | "search" if !real.is_dir() => "No es una carpeta",
+        "read_file" if !real.is_file() => "No es un archivo",
+        _ => "No se pudo abrir o leer",
+    }
 }
 
 // ---- Ranged / cursor `read_file` (odd/tasks/aether-project-agent-copilot.md S3) ---------------------------------------

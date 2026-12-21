@@ -429,7 +429,8 @@ fn autonomy_live_digest_records_only_bounded_metadata_for_later_turns() {
         if edits {
             assert_eq!(rows.len(), 2);
             assert_eq!((rows[0].ok, rows[0].detail.as_str()), (true, "sample.rs"));
-            assert_eq!((rows[1].ok, rows[1].detail.as_str()), (false, ""));
+            // A protected name keeps the cause only: never the name it asked for.
+            assert_eq!((rows[1].ok, rows[1].detail.as_str()), (false, "Ruta protegida o no válida"));
             let digest = next.split_once("<turn_tool_digest>").unwrap().1.split_once("</turn_tool_digest>").unwrap().0;
             assert!(digest.contains("untrusted"));
             assert!(digest.contains("sample.rs") && digest.contains("falló"));
@@ -440,6 +441,36 @@ fn autonomy_live_digest_records_only_bounded_metadata_for_later_turns() {
             assert!(!next.contains("<turn_tool_digest>"));
         }
     }
+}
+
+/// QA 2026-12-21, finding 2: failed `list_dir`, `search` and `read_file` calls left only «falló», with no argument and no
+/// cause. The row now keeps a fixed cause and a plain relative path; the model's own result keeps its public reason.
+#[test]
+fn a_failed_local_lookup_is_recorded_with_its_cause_and_relative_path() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/aether-autonomy-tests").join(uuid::Uuid::new_v4().to_string());
+    let repo = root.join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::write(repo.join("sample.rs"), "SYNTHETIC_READ_BODY").unwrap();
+    let call = serde_json::json!({"calls":[
+        {"tool":"list_dir","args":{"folder":repo,"path":"docs/missing"}},
+        {"tool":"list_dir","args":{"folder":repo,"path":"sample.rs"}},
+        {"tool":"search","args":{"folder":repo,"pattern":"ab"}},
+        {"tool":"read_file","args":{"folder":repo,"path":"../outside.md"}}
+    ]}).to_string();
+    let rig = rig_for_repo(root.clone(), repo, root.join("checkpoints"), &[&call, r#"{"say":"listo"}"#], true);
+    assert_eq!(rig.aether.say("revisa la carpeta").unwrap().reply.lines().next(), Some("listo"));
+    let rows: Vec<_> = rig.aether.current_turn_tools().unwrap().into_iter().map(|r| (r.tool, r.ok, r.detail)).collect();
+    let row = |tool: &str, detail: &str| (tool.to_owned(), false, detail.to_owned());
+    assert_eq!(rows, [
+        row("list_dir", "La ruta no existe o no está permitida: docs/missing"),
+        row("list_dir", "No es una carpeta: sample.rs"),
+        row("search", "El texto a buscar debe tener entre 3 y 100 caracteres"),
+        row("read_file", "Ruta protegida o no válida"),
+    ]);
+    // What the model read this turn is unchanged: the same public reason, without the diagnosed cause.
+    let results = &rig.prompts()[1];
+    assert_eq!(results.matches("refused: lectura local no disponible o ruta no permitida").count(), 3, "{results}");
+    assert!(!results.contains("no está permitida") && !results.contains("No es una carpeta"), "{results}");
 }
 
 struct DelegationGit { root: PathBuf, mission: Mutex<Option<(String, String)>> }
