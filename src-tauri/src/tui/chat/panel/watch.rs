@@ -92,6 +92,12 @@ impl Watch {
         self.items.iter().map(Watched::label).collect()
     }
 
+    /// Each watched terminal as `/watch off` takes it (its `t-` ref, one word) and as a selector row shows it (its
+    /// label), in the order they were added.
+    pub(super) fn choices(&self) -> Vec<(String, String)> {
+        self.items.iter().map(|w| (format!("t-{}", w.id), w.label())).collect()
+    }
+
     /// The session each watched terminal's agent is (its owner, as the key actions check it), in order; empty when the
     /// listing does not say.
     pub(super) fn sessions(&self, list: &[SessionInfo]) -> Vec<String> {

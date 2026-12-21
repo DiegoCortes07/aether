@@ -106,7 +106,7 @@ fn data() -> Data {
         missions: vec![("selecciones-chat-visual".into(), "Mejorar el aspecto de todas las selecciones".into()), ("busqueda-sin-tildes".into(), "Que la búsqueda ignore tildes".into())],
         mcp: vec![("github".into(), true), ("playwright".into(), false)],
         roots: vec!["C:/work".into()],
-        watched: vec!["t-3f2a".into()],
+        watched: vec![("t-3f2a".into(), "t-3f2a (revisor · «voybus»)".into())],
         conversations: vec![
             talk("c-91ab", "Selecciones del chat más cuidadas", 4, 12, true),
             talk("c-77f0", "¿Por qué tarda tanto el primer turno con DeepSeek?", 95, 48, false),

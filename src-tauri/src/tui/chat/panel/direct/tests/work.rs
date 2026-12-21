@@ -158,6 +158,24 @@ fn watch_lists_and_stops_at_once_and_a_second_watch_of_the_same_agent_says_so() 
     assert!(r.writes().is_empty() && r.calls() == 0);
 }
 
+/// The `/watch` → `off` selector (QA finding 1): its row shows the watched terminal's label, and Enter runs the row's
+/// line as typed, so that line has to be `/watch off <ref>`, never the label, which `/watch off` refused with its usage.
+#[test]
+fn the_watch_off_selector_row_stops_watching_the_terminal_it_shows() {
+    let mut r = rig();
+    eventually(&mut r, "a first listing", |r| r.panel.host.as_ref().and_then(|h| h.latest_after(None)).is_some());
+    r.run("watch build");
+    r.run("watch t-a2");
+    let rows = crate::tui::commands::choices::choices("watch off", &r.panel.choice_data()).expect("/watch off lists the watched");
+    let shown: Vec<(&str, &str)> = rows.iter().map(|c| (c.label.as_str(), c.line.as_str())).collect();
+    assert_eq!(shown, [("t-a1 (codex · «build»)", "watch off t-a1"), ("t-a2 (codex · «review»)", "watch off t-a2")]);
+    r.panel.run_command(&rows[1].line);
+    assert_eq!(r.panel.note(), Some("Ya no vigilo t-a2 (codex · «review»)."));
+    let left = crate::tui::commands::choices::choices("watch off", &r.panel.choice_data()).unwrap();
+    assert_eq!(left.iter().map(|c| c.line.as_str()).collect::<Vec<_>>(), ["watch off t-a1"], "only the other one is still watched");
+    assert!(r.writes().is_empty() && r.calls() == 0);
+}
+
 #[test]
 fn profile_chooses_the_gentle_shell_profile_of_new_for_this_run_and_never_for_another_program() {
     let mut r = rig();
