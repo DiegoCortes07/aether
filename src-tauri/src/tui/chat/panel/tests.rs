@@ -1353,6 +1353,25 @@ fn an_idle_panel_without_a_notice_does_not_animate_and_a_running_frame_is_report
 }
 
 #[test]
+fn a_fallback_hop_relabels_the_running_turn_with_the_engine_that_answered() {
+    let (fake, tx, mut panel) = fixture(vec![], false);
+    panel.submit("x");
+    let turn = panel.turn.as_mut().unwrap();
+    (turn.engine_label, turn.started) = (Some("deepseek · deepseek-flash".into()), Instant::now() - Duration::from_secs(15));
+    panel.view_cache.label = Some("claude · claude-opus-5-5".into());
+    assert!(panel.activity().unwrap().progress.unwrap().starts_with("deepseek · deepseek-flash"), "the turn's own engine, not the header's");
+    tx.send(AetherEvent::Engine { engine: "deepseek", fell_back_from: None, reason: None }).unwrap();
+    panel.poll();
+    assert!(panel.activity().unwrap().progress.unwrap().starts_with("deepseek · deepseek-flash"), "no hop: the label stays");
+    tx.send(AetherEvent::Engine { engine: "agy", fell_back_from: Some("deepseek"), reason: None }).unwrap();
+    panel.poll();
+    let hop = panel.activity().unwrap().progress.unwrap();
+    assert!(hop.starts_with("agy · ") && !hop.contains("deepseek") && !hop.contains("claude"), "{hop}");
+    fake.release.send(Ok(())).unwrap();
+    wait_idle(&mut panel);
+}
+
+#[test]
 fn explicit_cancel_updates_the_live_row_and_a_narrow_panel_keeps_the_phase() {
     let (fake, tx, mut panel) = fixture(vec![], false);
     panel.submit("largo");
@@ -2456,6 +2475,28 @@ fn a_provider_and_its_model_are_saved_in_one_audited_change_and_the_header_and_n
     let memory = Memory::open(&db).unwrap();
     assert_eq!(memory.engine_settings().engine, "claude");
     assert_eq!(memory.engine_models().get("claude").map(String::as_str), Some("claude-opus-5-5"));
+}
+
+/// QA finding 3: a provider picked for the next turn while a turn runs must not relabel the running turn. The backend
+/// pins the engine at turn start (`chat_snapshot`) and `/cost` records whoever answered, so the live row keeps the
+/// engine the turn started with; the header and the note say the new choice, for the next turn.
+#[test]
+fn the_live_row_keeps_the_running_turns_engine_when_another_is_picked_for_the_next() {
+    let (_dir, _db, mut panel) = real_panel();
+    assert!(panel.set_provider_model("deepseek", "deepseek-flash"));
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    assert!(panel.start(panel.engine.clone().unwrap(), STATE_COMMAND, move |_| { let _ = wait.recv(); Ok(Finished::default()) }));
+    panel.turn.as_mut().unwrap().started = Instant::now() - Duration::from_secs(15);
+    let before = panel.activity().unwrap().progress.unwrap();
+    assert!(before.contains("deepseek"), "{before}");
+    assert!(panel.set_provider_model("claude", "claude-opus-5-5"), "the picker still saves while a turn runs");
+    assert!(panel.note().unwrap().contains("próximo turno"));
+    assert_eq!(panel.engine_label().as_deref(), Some("claude · claude-opus-5-5 · medium"), "the header says the next turn's engine");
+    let during = panel.activity().unwrap().progress.unwrap();
+    assert!(during.contains("deepseek") && !during.contains("claude"), "the running turn keeps its own engine: {during}");
+    release.send(()).unwrap();
+    wait_idle(&mut panel);
+    assert!(panel.activity().is_none());
 }
 
 #[test]

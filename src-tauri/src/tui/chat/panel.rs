@@ -606,6 +606,10 @@ struct Turn {
     handle: JoinHandle<()>,
     /// When Enter started it: the clock of the live row.
     started: Instant,
+    /// The engine this turn runs on, as the header said when it started: the backend pins it for the whole turn, so a
+    /// provider picked meanwhile is for the next turn and never relabels this one. A fallback hop puts the engine that
+    /// answered here.
+    engine_label: Option<String>,
     done: Receiver<Result<Finished, String>>,
     /// The result once read (`Some(None)`: the thread died without one); read before the events are drained.
     result: Option<Option<Result<Finished, String>>>,
@@ -1411,7 +1415,8 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
         self.scroll.set(0);
         self.turn = Some(Turn {
             log_start: self.log.pushed(), step: None, phase: "pensando", dispatch_refusal: None, stop_reason: None,
-            resendable: false, handle, started: Instant::now(), done, result: None, voice: false, call: RefCell::new(None),
+            resendable: false, handle, started: Instant::now(), engine_label: self.view_cache.label.clone(), done, result: None,
+            voice: false, call: RefCell::new(None),
         });
         true
     }
@@ -2015,11 +2020,13 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             else if self.using.is_some() {
                 if self.tool_secs() >= 2 { "resultado" } else { "herramienta" }
             } else { turn.phase };
+        // The running turn's own engine; the header's (the next turn's) only for a turn started with none known.
+        let engine = turn.engine_label.as_deref().or(self.view_cache.label.as_deref());
         let progress = if self.cancelling || matches!(state, "hablando" | "esperando" | "peligro") { None }
         else if turn.step.is_some() && turn.started.elapsed() >= Duration::from_secs(15) {
-            Some(self.view_cache.label.as_deref().unwrap_or("Aether").to_owned())
+            Some(engine.unwrap_or("Aether").to_owned())
         } else {
-            long_wait_progress(turn.started.elapsed(), self.view_cache.label.as_deref(),
+            long_wait_progress(turn.started.elapsed(), engine,
                 self.using.as_ref().map(|(tool, _)| tool.as_str()))
         };
         Some(Activity { step: turn.step, state, frame: self.frame, secs, cancelling: self.cancelling, progress })
@@ -2849,6 +2856,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
                         AetherEvent::SayDelta { text } if !text.trim().is_empty() => turn.phase = "hablando",
                         AetherEvent::Tool { .. } => turn.phase = "pensando",
                         AetherEvent::ToolWaiting { .. } => turn.phase = "esperando",
+                        AetherEvent::Engine { engine, fell_back_from: Some(_), .. } => turn.engine_label = Some((*engine).to_owned()),
                         _ => {}
                     }
                 }
