@@ -102,7 +102,7 @@ fn scan_quotes(text: &str, mut visit: impl FnMut(usize, char, bool)) {
 }
 
 /// Sequence words inside quoted instructions or code are content of the enclosing step.
-fn request_words(request: &str) -> Vec<(usize, &str, bool)> {
+pub(super) fn request_words(request: &str) -> Vec<(usize, &str, bool)> {
     let mut words = Vec::new();
     let mut start: Option<usize> = None;
     let mut any_outside = false;
@@ -665,6 +665,9 @@ pub(super) fn classify_step(clause: &str) -> StepKind {
     else if is_read_clause(clause) { StepKind::Read }
     else { StepKind::Action }
 }
+
+/// Whether `word` opens a request of its own: an action, a read or an answer.
+pub(super) fn asks_something(word: &str) -> bool { is_action_imperative(word) || is_imperative_read(word) || reply_step(word) }
 
 /// Returns only the immediate clause starting at `words[start_idx]`, stopping at the first unquoted
 /// sentence boundary or newline so a distant `?` later in the text never poisons earlier sentences.
