@@ -7,6 +7,8 @@ use crate::aether::workspace::SystemRunner;
 use aether_worktrees::{config, integrate};
 use std::path::{Path, PathBuf};
 
+mod batch;
+
 fn expected(id: &str, slug: &str, branch: &str, wt: &Path) -> Expected {
     Expected {
         mission: id.into(),
@@ -137,7 +139,7 @@ fn decide_waits_for_two_missions_until_both_settle() {
 }
 
 #[test]
-fn decide_cancels_when_a_mission_is_discarded_or_removed() {
+fn decide_cancels_when_a_mission_is_discarded_and_asks_nothing_of_one_it_does_not_know() {
     let repo = Path::new("/tmp/repo");
     let wt1 = Path::new("/tmp/wt1");
     let wt2 = Path::new("/tmp/wt2");
@@ -149,7 +151,7 @@ fn decide_cancels_when_a_mission_is_discarded_or_removed() {
         ],
         Mode::ConfirmWhenReady,
     );
-    let m1 = mission("m1", "uno", "aether/uno-1", repo, wt1);
+    let mut m1 = mission("m1", "uno", "aether/uno-1", repo, wt1);
     let mut m2 = mission("m2", "dos", "aether/dos-2", repo, wt2);
     m2.discarded = true;
 
@@ -158,10 +160,10 @@ fn decide_cancels_when_a_mission_is_discarded_or_removed() {
         other => panic!("expected Cancel for discarded mission, got {other:?}"),
     }
 
-    match decide(&item, &[m1]) {
-        Decision::Cancel(why) => assert!(why.contains("ya no está registrada"), "{why}"),
-        other => panic!("expected Cancel for missing mission, got {other:?}"),
-    }
+    // A mission of an earlier run is in no list: its branch, read when the batch is due, is what counts.
+    assert_eq!(decide(&item, &[m1.clone()]), Decision::Wait(vec!["uno".into()]));
+    m1.settled = Some("el agente terminó (código 0)".into());
+    assert_eq!(decide(&item, &[m1]), Decision::Due);
 }
 
 #[test]
@@ -189,6 +191,19 @@ fn decide_blocks_immediately_when_a_mission_fails_even_while_another_runs() {
         }
         other => panic!("expected Block for failed mission, got {other:?}"),
     }
+}
+
+#[test]
+fn an_end_from_before_the_batch_was_asked_for_does_not_stop_it() {
+    let (repo, wt) = (Path::new("/tmp/repo"), Path::new("/tmp/wt1"));
+    let item = sample_schedule(repo, vec![expected("m1", "uno", "aether/uno-1", wt)], Mode::Preauthorized);
+    let mut m = mission("m1", "uno", "aether/uno-1", repo, wt);
+    m.settled = Some("la detuviste tú (la terminal terminó con código 1)".into());
+    m.failed = m.settled.clone();
+    m.settled_ms = Some(item.created_ms);
+    assert_eq!(decide(&item, &[m.clone()]), Decision::Due);
+    m.settled_ms = Some(item.created_ms + 1);
+    assert!(matches!(decide(&item, &[m]), Decision::Block(_)));
 }
 
 #[test]
@@ -364,6 +379,20 @@ fn prepare_clean_two_branch_batch_succeeds_without_mutating_base() {
 
     assert_eq!(git(&t.repo, &["rev-parse", "refs/heads/main"]), base_before);
     assert_eq!(git(&t.repo, &["status", "--porcelain"]), status_before);
+}
+
+#[test]
+fn prepare_takes_a_named_branch_that_is_checked_out_nowhere() {
+    let t = repo_with_verify();
+    let wt = add_mission_worktree(&t, "suelta", "aether/suelta-1");
+    std::fs::write(wt.join("one.txt"), "uno\n").unwrap();
+    git(&wt, &["add", "-A"]);
+    git(&wt, &["commit", "-q", "-m", "add one"]);
+    git(&t.repo, &["worktree", "remove", &wt.to_string_lossy()]);
+
+    let item = sample_schedule(&t.repo, vec![expected("", "suelta", "aether/suelta-1", Path::new(""))], Mode::Preauthorized);
+    let prepared = prepare(&SystemRunner, &item).unwrap();
+    assert_eq!(prepared.op.to_integrate, ["aether/suelta-1"]);
 }
 
 // --- Block 2 (T2): chat tools, Radar confirmation for preauthorized, RULES ---
@@ -1646,16 +1675,15 @@ fn e2e_automatic_path_attached_aether_fires_when_missions_already_settled() {
     }
 }
 
-/// Cancels every waiting schedule the first time git is asked for a `merge-tree`, which `prepare` runs while it reads
-/// git: a cancel that lands while a due schedule prepares.
+/// Cancels every waiting schedule whenever git is asked for a `merge-tree`, which `prepare` runs while it reads git: a
+/// cancel that lands while a due schedule prepares. Asking for the batch runs one too, with nothing waiting yet.
 struct CancelWhilePreparing {
     schedules: Schedules,
-    fired: std::sync::atomic::AtomicBool,
 }
 
 impl Runner for CancelWhilePreparing {
     fn run(&self, program: &str, args: &[String], cwd: &Path) -> Result<(i32, String), String> {
-        if args.iter().any(|a| a == "merge-tree") && !self.fired.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        if args.iter().any(|a| a == "merge-tree") {
             self.schedules.cancel_all("cancelada por el usuario");
         }
         SystemRunner.run(program, args, cwd)
@@ -1682,7 +1710,7 @@ fn a_preauthorized_schedule_cancelled_while_it_prepares_never_starts_the_integra
     let mut h = harness(&[&sched_call], &repo.root);
     let schedules = h.aether.scheduled.clone();
     std::sync::Arc::get_mut(&mut h.aether).expect("the fixture owns the engine").runner =
-        std::sync::Arc::new(CancelWhilePreparing { schedules, fired: std::sync::atomic::AtomicBool::new(false) });
+        std::sync::Arc::new(CancelWhilePreparing { schedules });
     {
         let mut ms = h.aether.missions.lock().unwrap();
         ms.push(mission("m1", "uno", "aether/uno-1", &repo.repo, &wt1));

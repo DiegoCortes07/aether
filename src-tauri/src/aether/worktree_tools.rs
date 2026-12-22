@@ -165,6 +165,21 @@ fn build_plan_for(plan: &integrate::Plan) -> Result<Option<verify::Plan>, String
     Ok(Some(verify::plan(base_wt, &governing, verify::Level::Build)))
 }
 
+/// The commands a rebuild runs once `plan` is integrated; none when the base neither configures nor detects any.
+pub(in crate::aether) fn rebuild_commands(plan: &integrate::Plan) -> Result<Vec<String>, String> {
+    Ok(build_plan_for(plan)?.map(|build| build.steps.iter().map(|s| s.command_line()).collect()).unwrap_or_default())
+}
+
+/// What a rebuild adds when the AETHER that ran it came out of the checkout just rebuilt: it is still the old one.
+fn restart_hint(running: Option<&Path>, rebuilt: &Path) -> &'static str {
+    // Its folder: the file itself may have been set aside for the new one.
+    let folder = running.and_then(Path::parent).and_then(|dir| dir.canonicalize().ok());
+    match (folder, rebuilt.canonicalize()) {
+        (Some(folder), Ok(rebuilt)) if folder.starts_with(&rebuilt) => " Cierra y vuelve a abrir Aether para usar la versión nueva.",
+        _ => "",
+    }
+}
+
 fn parse_integrate_args(call: &Call) -> Result<(String, integrate::Request, bool), String> {
     let folder = call.text("folder");
     if folder.trim().is_empty() {
@@ -500,10 +515,11 @@ pub(in crate::aether) fn run_integrate_with(op: &IntegrateOp, step: &mut dyn FnM
     let step_lines: Vec<String> = build_report.steps.iter().map(step_summary).collect();
     match build_report.outcome() {
         verify::Outcome::Passed => Ok(format!(
-            "Integración completada en {} (base {}): {body}. Recompilación OK: {}.",
+            "Integración completada en {} (base {}): {body}. Recompilación OK: {}.{}",
             redact(&plan.checkout.to_string_lossy()),
             plan.base.branch,
-            step_lines.join("; ")
+            step_lines.join("; "),
+            restart_hint(std::env::current_exe().ok().as_deref(), base_wt)
         )),
         verify::Outcome::NotConfigured => Err(format!(
             "Integración completada ({body}). Recompilación: no hay pasos de compilación configurados."
@@ -1026,14 +1042,7 @@ pub(in crate::aether) fn prepare_integrate_op(
         .as_ref()
         .map(|v| v.steps.iter().map(|s| s.command_line()).collect())
         .unwrap_or_default();
-    let build_steps: Vec<String> = if rebuild {
-        match build_plan_for(plan)? {
-            Some(bp) => bp.steps.iter().map(|s| s.command_line()).collect(),
-            None => Vec::new(),
-        }
-    } else {
-        Vec::new()
-    };
+    let build_steps = if rebuild { rebuild_commands(plan)? } else { Vec::new() };
 
     let mut danger = Vec::new();
     if request.verify == integrate::VerifyChoice::None {
@@ -1399,6 +1408,17 @@ pub(in crate::aether) mod tests {
             }
         });
         commit_file(dir, ".aether/project.json", &serde_json::to_string_pretty(&cfg).unwrap());
+    }
+
+    #[test]
+    fn a_rebuild_says_to_reopen_aether_only_when_it_runs_from_what_was_rebuilt() {
+        let repo = temp_repo();
+        let release = repo.repo.join("src-tauri/target/release");
+        std::fs::create_dir_all(&release).unwrap();
+        let open = release.join("aether.exe");
+        assert!(restart_hint(Some(&open), &repo.repo).contains("vuelve a abrir Aether"));
+        assert_eq!(restart_hint(Some(&repo.root.join("aether.exe")), &repo.repo), "");
+        assert_eq!(restart_hint(None, &repo.repo), "");
     }
 
     #[test]
