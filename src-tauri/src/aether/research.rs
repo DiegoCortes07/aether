@@ -3,6 +3,9 @@ use super::*;
 use crate::assistant::engine::EngineSnapshot;
 use crate::web_research::{self, prose, NativeSearch};
 
+mod reference;
+pub(super) use reference::FromChat;
+
 pub(super) const TOOL: &str = "web_search";
 pub(super) const INTENT: &str = "web_research_intent";
 pub(super) const INTENT_CATALOGUE: &str = "\n{\"tool\":\"web_research_intent\",\"args\":{}} — sole call whenever the user asks to search or look up any public topic on the internet/web (including colloquial requests like «búscame a X», «puedes buscarme en LinkedIn», «quiero salir a internet y ver…», «averigua…»); Radar confirms the typed topic. Never use for local data or ask for a URL.\n";
@@ -120,8 +123,8 @@ impl Target {
 #[cfg(test)]
 pub(super) type Fake = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
 
-/// Only an explicit standalone human request can supply an outbound topic. No model output,
-/// history, World, agent text, or selected session contributes bytes to it.
+/// The topic a standalone human request names in its own words. No model output, history, World, agent text,
+/// or selected session contributes bytes to it. A request that names none («búscalo») is `reference`'s.
 pub(super) fn topic(user: &str) -> Option<String> {
     if user.chars().any(char::is_control) || user.contains(['\u{2028}', '\u{2029}']) { return None; }
     direct_topic(user).or_else(|| colloquial_web_search(user))
@@ -604,6 +607,8 @@ pub(super) struct Session {
     rounds: Vec<Round>,
     suggested_next: Vec<String>,
     updated_at_ms: u64,
+    /// The chat went on to something else after the last search: «búscalo» no longer means this topic.
+    drifted: bool,
 }
 
 #[derive(Clone)]
@@ -614,7 +619,7 @@ struct Round {
 
 impl Session {
     fn new(query: &str, choice: Choice, now_ms: u64) -> Self {
-        Self { root_topic: query.to_owned(), choice, rounds: Vec::new(), suggested_next: Vec::new(), updated_at_ms: now_ms }
+        Self { root_topic: query.to_owned(), choice, rounds: Vec::new(), suggested_next: Vec::new(), updated_at_ms: now_ms, drifted: false }
     }
 
     fn is_fresh(&self, now_ms: u64) -> bool {
@@ -756,6 +761,10 @@ fn follow_up_action(user: &str, session: &Session, allow_number: bool) -> Option
             }
         }
     }
+
+    // The conversation moved on: what «it» is now, `reference` reads from the chat.
+    if session.drifted && (folded.starts_with("buscal") || folded.starts_with("ahora buscal")
+        || matches!(folded.as_str(), "busca mas" | "buscar mas" | "search more")) { return None; }
 
     // 2. Explicit continuation ("sigue buscando", "profundiza", "busca en otros sitios", etc.)
     if matches!(
@@ -905,6 +914,12 @@ fn search_statement(label: &str, query: &str, sources: usize, extracts: bool, ro
 }
 
 impl Aether {
+    /// An ordinary turn after a search: the chat may be about something else now.
+    pub(super) fn note_research_drift(&self) {
+        let key = self.conversation_key();
+        if let Some(session) = self.research_sessions.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&key) { session.drifted = true; }
+    }
+
     pub(super) fn clear_research_session(&self) {
         self.research_sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.conversation_key());
     }
@@ -932,7 +947,7 @@ impl Aether {
             )),
             FollowUpAction::Query(query, choice) => {
                 self.drop_backlog();
-                Some(self.propose_web_search_with(&query, choice, engine, true))
+                Some(self.propose_web_search_with(&query, choice, engine, true, None))
             }
         }
     }
@@ -942,10 +957,10 @@ impl Aether {
         if self.plan_mode() { return APPROVAL_REQUIRED.into(); }
         let (choice, query) = search_choice(query);
         let continue_session = self.active_research_session().is_some_and(|s| s.rounds.len() < MAX_ROUNDS && s.matches_topic(query));
-        self.propose_web_search_with(query, choice, engine, continue_session)
+        self.propose_web_search_with(query, choice, engine, continue_session, None)
     }
 
-    fn propose_web_search_with(&self, query: &str, choice: Choice, engine: &EngineSnapshot, continue_session: bool) -> String {
+    fn propose_web_search_with(&self, query: &str, choice: Choice, engine: &EngineSnapshot, continue_session: bool, resolved: Option<&str>) -> String {
         if crate::offline::enabled() { return OFFLINE.into(); }
         if self.plan_mode() { return APPROVAL_REQUIRED.into(); }
         if let Err(why) = validate_query(query) { return why; }
@@ -954,7 +969,8 @@ impl Aether {
             let label = crate::assistant::registry::get(id).map_or(id, |e| e.label);
             return format!("La búsqueda web con {label} no está configurada. No envié nada. Configura el proveedor o elige otro destino.");
         };
-        let note = target.alternative();
+        let note = resolved.map(str::to_owned).into_iter().chain(target.alternative()).collect::<Vec<_>>().join("\n");
+        let note = (!note.is_empty()).then_some(note);
         match self.ask_op_noted(Op::WebSearch { query: query.to_owned(), target, continue_session }, vec![], note) {
             ToolOutcome::Ask(question) => question,
             ToolOutcome::Result(_) => unreachable!("ask_op always opens a confirmation"),
@@ -1007,6 +1023,7 @@ impl Aether {
         let mut session = earlier.filter(|s| s.rounds.len() < MAX_ROUNDS).unwrap_or_else(|| Session::new(query, target.choice, now));
         session.rounds.push(Round { query: query.clone(), evidence: rows.evidence });
         session.updated_at_ms = now;
+        session.drifted = false;
         let native = matches!(target.transport, Transport::Native(_));
         let statement = search_statement(label, query, current_sources.len(), !native, if native { 1 } else { session.rounds.len() });
         if native {

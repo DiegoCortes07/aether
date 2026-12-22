@@ -159,7 +159,7 @@ fn web_research_intent_cannot_carry_data_or_turn_voice_into_a_proposal() {
 }
 
 #[test]
-fn web_research_intent_will_not_resolve_a_deictic_topic_or_promote_local_results() {
+fn web_research_intent_has_nothing_to_resolve_without_a_conversation_and_never_promotes_local_results() {
     for (request, script) in [
         ("¿Puedes averiguar más sobre esto?", vec![INTENT]),
         (ASK, vec![r#"{"calls":[{"tool":"read_file","args":{"path":"notes.md"}}]}"#, INTENT, r#"{"say":"No se consultó."}"#]),

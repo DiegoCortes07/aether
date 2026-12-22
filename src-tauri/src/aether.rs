@@ -2898,6 +2898,14 @@ impl Aether {
                 let web_question = (!voice).then(|| {
                     self.propose_web_research_followup(text.trim(), &engine, allow_research_number)
                         .or_else(|| {
+                            // «Búscalo»: the topic is in the chat. With an attachment, «it» is what came with the message.
+                            if attached.is_empty() && total <= limit {
+                                match self.propose_from_chat(text.trim(), &history, &engine, allow_research_number) {
+                                    research::FromChat::Reply(reply) => return Some(reply),
+                                    research::FromChat::Ordinary => return None,
+                                    research::FromChat::NotAReference => {}
+                                }
+                            }
                             // Implicit lookups must not displace an attachment, a choice or work in progress.
                             let query = research::topic(text.trim()).or_else(|| {
                                 if !standalone || self.plan_mode() || crate::offline::enabled() { return None; }
@@ -2910,6 +2918,7 @@ impl Aether {
                 if let Some(question) = web_question {
                     self.finish_turn(&question, save_transcript)
                 } else {
+                    self.note_research_drift();
                     match profile_intent::for_turn(text, &history).and_then(|profile| {
                         self.check_profile(profile.as_deref())?;
                         Ok(profile)
