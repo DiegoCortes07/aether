@@ -129,8 +129,71 @@ fn how_a_turn_ended_is_told_apart() {
     assert_eq!((next.outcome, next.total_ms), (Outcome::Cancelled, None), "another prompt before its end: when it stopped is unknown");
     let (_, rows) = played(&[event(Kind::Prompt, 0), event(Kind::Error, 1_000), event(Kind::TurnEnd, 2_000)]);
     assert_eq!(rows[0].outcome, Outcome::Error);
-    let (_, rows) = played(&[event(Kind::Prompt, 0), event(Kind::Error, 1_000), said(1_500, "Ya", vec![]), event(Kind::TurnEnd, 2_000)]);
-    assert_eq!(rows[0].outcome, Outcome::Ok, "it recovered");
+    let recovered = |source: Option<&str>| {
+        let mut events = [event(Kind::Prompt, 0), event(Kind::Error, 1_000), said(1_500, "Ya", vec![]), event(Kind::TurnEnd, 2_000)];
+        for e in &mut events { e.source = source.map(str::to_owned); }
+        played(&events).1.iter().map(|r| r.outcome).collect::<Vec<_>>()
+    };
+    assert_eq!(recovered(Some(crate::pi_session::SOURCE)), [Outcome::Ok], "it tried again");
+    assert_eq!(recovered(None), [Outcome::Error], "Claude Code tells a failure when it gives up: words read later were said before");
+}
+
+/// A failure ends the turn of a program that says nothing else, and is on record before anything follows it.
+#[test]
+fn a_failure_with_no_end_after_it_is_an_error_and_not_a_cancelled_turn() {
+    let outcomes = |events: &[AgentEvent]| played(events).1.iter().map(|r| (r.outcome, r.total_ms)).collect::<Vec<_>>();
+    let start = [event(Kind::Prompt, 0), event(Kind::Error, 1_000)];
+    assert_eq!(outcomes(&start), [(Outcome::Error, Some(1_000))]);
+    for next in [Kind::Prompt, Kind::SessionEnd] {
+        assert_eq!(outcomes(&[&start[..], &[event(next, 90_000)]].concat()), [(Outcome::Error, Some(1_000))]);
+    }
+    // The notice Claude Code writes in place of an answer is not one, and its author is not a model.
+    let mut notice = event(Kind::Message, 1_100);
+    notice.model = Some("<synthetic>".into());
+    notice.measured = Some(Box::new(Measured { failed: true, ..Measured::default() }));
+    let (_, rows) = played(&[event(Kind::Prompt, 0), notice, event(Kind::Prompt, 90_000)]);
+    assert_eq!(rows.iter().map(|r| (r.outcome, r.model.as_str(), r.first_ms, r.answer)).collect::<Vec<_>>(), [(Outcome::Error, "", None, None)]);
+}
+
+#[test]
+fn a_program_that_tries_again_after_a_failure_keeps_one_answer() {
+    let shell = |mut e: AgentEvent| { e.source = Some(crate::pi_session::SOURCE.into()); e };
+    let turn = [event(Kind::Prompt, 0), event(Kind::Error, 1_000), event(Kind::Error, 9_000), said(20_000, "Ya", vec![call("a", 19_000, 10, 1)]), event(Kind::TurnEnd, 21_000)].map(shell);
+    let told = |m: &Memory| m.benchmark_rows(0).unwrap().iter().map(|r| (r.outcome, r.first_ms, r.total_ms, r.input)).collect::<Vec<_>>();
+    let (m, _) = played(&turn);
+    assert_eq!(told(&m), [(Outcome::Ok, Some(20_000), Some(21_000), Some(10))]);
+    // Read again from its record, also when AETHER closed between the failure and the end.
+    let (m, _) = played(&turn[..2]);
+    m.turns.lock().unwrap().forget_all();
+    for _ in 0..2 { for e in &turn { m.observe(e); } }
+    assert_eq!(told(&m), [(Outcome::Ok, Some(20_000), Some(21_000), Some(10))]);
+    // Work that begins by itself long after is another answer.
+    let (m, _) = played(&[&turn[..2], &[shell(said(3_600_000, "Aviso", vec![])), shell(event(Kind::TurnEnd, 3_601_000))]].concat());
+    assert_eq!(told(&m), [(Outcome::Error, None, Some(1_000), None), (Outcome::Ok, None, None, None)]);
+}
+
+#[test]
+fn what_is_read_after_the_next_prompt_still_belongs_to_the_answer_before_it() {
+    let mut late = said(4_200, "Tres palabras finales", vec![call("m1", 3_900, 500, 5)]);
+    late.measured.as_mut().unwrap().at = Some(T0 + 3_950);
+    let next = [said(6_000, "Dos palabras", vec![call("m1", 3_900, 500, 5), call("m2", 5_900, 70, 7)]), event(Kind::TurnEnd, 7_000)];
+    let (_, rows) = played(&[&[event(Kind::Prompt, 0), event(Kind::TurnEnd, 4_000), event(Kind::Prompt, 4_100), late.clone()], &next[..]].concat());
+    assert_eq!(rows.iter().map(|r| (r.first_ms, r.total_ms, r.input, r.answer.map(|a| a.words))).collect::<Vec<_>>(),
+        [(Some(3_950), Some(4_000), Some(500), Some(3)), (Some(1_900), Some(2_900), Some(70), Some(2))]);
+    // A call that only the next answer's words brought along is still the earlier answer's.
+    let (_, rows) = played(&[&[event(Kind::Prompt, 0), said(1_000, "Uno", vec![]), event(Kind::TurnEnd, 4_000), event(Kind::Prompt, 4_100)], &next[..]].concat());
+    assert_eq!(rows.iter().map(|r| r.input).collect::<Vec<_>>(), [Some(500), Some(70)]);
+    // The answer before was never seen: its last words are nobody's.
+    let (_, rows) = played(&[&[event(Kind::Prompt, 4_100), late], &next[..]].concat());
+    assert_eq!(rows.iter().map(|r| (r.first_ms, r.input)).collect::<Vec<_>>(), [(Some(1_900), Some(70))]);
+}
+
+#[test]
+fn a_session_that_closes_right_after_its_answer_does_not_lose_it() {
+    let mut late = said(4_300, "Hola", vec![call("m1", 3_900, 500, 5)]);
+    late.measured.as_mut().unwrap().at = Some(T0 + 3_950);
+    let (_, rows) = played(&[event(Kind::Prompt, 0), event(Kind::TurnEnd, 4_000), event(Kind::SessionEnd, 4_050), late]);
+    assert_eq!(rows.iter().map(|r| (r.outcome, r.first_ms, r.total_ms, r.input)).collect::<Vec<_>>(), [(Outcome::Ok, Some(3_950), Some(4_000), Some(500))]);
 }
 
 #[test]

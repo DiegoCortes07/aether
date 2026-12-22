@@ -86,9 +86,11 @@ pub struct Measured {
     /// the end.
     pub first_ms: Option<u64>,
     pub total_ms: Option<u64>,
-    /// On a `Prompt`: it is the program's own summary of a compacted conversation. Nobody asked anything: the turn it
-    /// landed in goes on.
+    /// On a `Prompt`: the turn it landed in goes on. It is the program's own summary of a compacted conversation, or a
+    /// message sent while the agent worked.
     pub continues: bool,
+    /// The program wrote here that its model could not answer; the text is its own notice, not an answer.
+    pub failed: bool,
 }
 
 impl Measured {

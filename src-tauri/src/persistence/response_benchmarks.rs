@@ -25,6 +25,8 @@ const MAX_CALLS: usize = 4_000;
 /// What a program writes about a turn this long after its end still belongs to it: a hook ends a Claude Code turn before the
 /// transcript's last line is read.
 const LATE_MS: u64 = 5_000;
+/// How long after a failure a program may try again and still be giving the same answer.
+const RETRY_MS: u64 = 120_000;
 /// Two prompts this close with nothing between them are one, reported twice.
 const SAME_PROMPT_MS: u64 = 2_000;
 
@@ -176,7 +178,8 @@ struct Turn {
     first: Option<u64>,
     /// The model gave something: text, reasoning, a tool call or a counted call.
     answered: bool,
-    failed: bool,
+    /// When it failed. The turn is over then, unless its program tries again.
+    failed: Option<u64>,
     program: &'static str,
     provider: Option<String>,
     model: Option<String>,
@@ -187,18 +190,32 @@ struct Turn {
     tools: u64,
     answer: Option<AnswerShape>,
     closed: Option<Closed>,
+    /// Its row once written, named after the first event that seemed to end it.
+    row: Option<i64>,
+    stamp: Option<u64>,
+    /// The answer before this one: its last words may be read after the next prompt.
+    previous: Option<Box<Turn>>,
 }
 
-struct Closed { at: u64, stamp: u64, total: Option<u64>, outcome: Outcome, row: Option<i64> }
+struct Closed { at: u64, total: Option<u64>, outcome: Outcome }
 
 /// The answers in progress, by session and sub-agent (empty for the session itself).
 #[derive(Default)]
 pub(super) struct Turns(HashMap<(String, String), Turn>);
 
+#[cfg(test)]
+impl Turns {
+    /// What closing AETHER does to the answers in progress.
+    pub(super) fn forget_all(&mut self) { self.0.clear(); }
+}
+
 fn program_of(e: &AgentEvent) -> &'static str {
     if e.source.as_deref() == Some(crate::pi_session::SOURCE) { return "gentle-shell"; }
     match e.agent { Agent::Claude => "claude-code", Agent::Codex => "codex", Agent::Opencode => "opencode", Agent::Agy => "antigravity", Agent::Deepseek => "deepseek" }
 }
+
+/// The name Claude Code signs its own notices with (`<synthetic>`): no model wrote them.
+fn is_notice(e: &AgentEvent) -> bool { e.model.as_deref().is_some_and(|m| m.starts_with('<')) }
 
 /// When `e` happened. Antigravity stamps a step with the moment it began, so without a live reading its time is unknown.
 fn seen_at(e: &AgentEvent) -> Option<u64> {
@@ -215,10 +232,18 @@ impl Turn {
     fn identify(&mut self, e: &AgentEvent) {
         self.last = self.last.max(e.ts);
         let keep = |slot: &mut Option<String>, new: &Option<String>| if new.as_deref().is_some_and(|n| !n.trim().is_empty()) { slot.clone_from(new); };
-        keep(&mut self.model, &e.model);
+        if !is_notice(e) { keep(&mut self.model, &e.model); }
         keep(&mut self.effort, &e.effort);
         keep(&mut self.project, &e.project);
         keep(&mut self.actor, &e.actor);
+    }
+
+    /// Something its model gave. Once the turn is over only a time the program wrote down tells when.
+    fn take_in(&mut self, m: &Measured, tool: bool) {
+        self.absorb(m);
+        self.answered = true;
+        if tool { self.tools += 1; }
+        if let (true, None, Some(started), Some(at)) = (self.closed.is_some(), self.first, self.started, m.at) { self.first = Some(at.saturating_sub(started)); }
     }
 
     fn absorb(&mut self, m: &Measured) {
@@ -237,6 +262,11 @@ impl Turn {
         }
     }
 
+    /// Whether its program may still go on after the failure that ended it. Claude Code tells only the failure it gave up on.
+    fn may_retry(&self) -> bool { self.failed.is_some() && self.program != "claude-code" }
+
+    fn key(&self, session: &str, actor: &str) -> String { format!("agent|{session}|{actor}|{}", self.stamp.unwrap_or(self.last)) }
+
     fn row(&self, session: &str, actor: &str, closed: &Closed) -> ResponseRow {
         let model = self.model.clone().unwrap_or_default();
         let sums = if self.calls.len() > MAX_CALLS { CallTotals::default() }
@@ -253,7 +283,7 @@ impl Turn {
             actor: self.actor.clone(), outcome: closed.outcome, first_ms: first.filter(|_| closed.total.is_some()), total_ms: closed.total,
             model_calls: (!self.calls.is_empty()).then_some(self.calls.len() as u64), tool_calls: Some(self.tools),
             input: sums.input, output: sums.output, cache_read: sums.cache_read, cache_write: sums.cache_write, cost: sums.cost,
-            answer: self.answer, dedupe_key: format!("agent|{session}|{actor}|{}", closed.stamp),
+            answer: self.answer, dedupe_key: self.key(session, actor),
         }
     }
 }
@@ -351,25 +381,32 @@ impl Memory {
             Kind::Prompt if e.measured.as_deref().is_some_and(|m| m.continues) => true,
             Kind::Prompt | Kind::SubagentStart => {
                 let mut ok = true;
-                if let Some(old) = turns.get_mut(&key).filter(|t| t.closed.is_none()) {
-                    if !old.answered && old.started.is_some_and(|s| e.ts.saturating_sub(s) < SAME_PROMPT_MS) { old.identify(e); return true; }
+                let mut previous = turns.remove(&key);
+                if let Some(mut old) = previous.take_if(|t| t.closed.is_none()) {
+                    if !old.answered && old.started.is_some_and(|s| e.ts.saturating_sub(s) < SAME_PROMPT_MS) {
+                        old.identify(e);
+                        turns.insert(key, old);
+                        return true;
+                    }
                     // Nobody said it ended, so when it did is unknown.
-                    ok = self.benchmark_close(old, &key, e.ts, None, Outcome::Cancelled);
+                    ok = self.benchmark_close(&mut old, &key, e.ts, None, Outcome::Cancelled);
+                    previous = Some(old);
                 }
                 let mut turn = Turn::starting(e, Some(e.measured.as_deref().and_then(|m| m.at).unwrap_or(e.ts)));
+                turn.previous = previous.map(|old| Box::new(Turn { previous: None, ..old }));
                 if e.kind == Kind::SubagentStart { turn.actor = e.tool.clone().or(turn.actor); }
                 turns.insert(key, turn);
                 ok
             }
             Kind::ModelCall | Kind::Message | Kind::Reasoning | Kind::ToolStart | Kind::Error => self.benchmark_feed(turns, key, e),
             Kind::TurnEnd | Kind::SubagentEnd => {
-                let Some(turn) = turns.get_mut(&key).filter(|t| t.closed.is_none()) else { return true };
+                let Some(turn) = turns.get_mut(&key).filter(|t| t.closed.is_none() || t.failed.is_some()) else { return true };
                 let measured = e.measured.as_deref();
                 if let Some(m) = measured { turn.absorb(m); }
                 // The end of a sub-agent is told by the event of its parent, whose model and folder are not its own.
                 if e.kind == Kind::TurnEnd { turn.identify(e); }
                 let outcome = if e.detail.as_deref() == Some(TURN_ABORTED) { Outcome::Cancelled }
-                    else if turn.failed || e.status == Some(Status::Error) { Outcome::Error } else { Outcome::Ok };
+                    else if turn.failed.is_some() || e.status == Some(Status::Error) { Outcome::Error } else { Outcome::Ok };
                 if let Some(first) = measured.and_then(|m| m.first_ms) { turn.first = Some(first); }
                 let total = measured.and_then(|m| m.total_ms).or_else(|| Some(seen_at(e)?.saturating_sub(turn.started?)));
                 self.benchmark_close(turn, &key, e.ts, total, outcome)
@@ -379,7 +416,7 @@ impl Memory {
                 for (key, turn) in turns.iter_mut().filter(|((s, _), t)| *s == e.session_id && t.closed.is_none()) {
                     ok &= self.benchmark_close(turn, key, e.ts, None, Outcome::Cancelled);
                 }
-                turns.retain(|(s, _), _| *s != e.session_id);
+                // They stay for what is read late: a one-shot run closes its session before its last words are read.
                 ok
             }
             _ => true,
@@ -390,53 +427,72 @@ impl Memory {
         let measured = e.measured.as_deref();
         // A call that only began is not an answer yet, and Antigravity reports the tools it asks for as messages.
         let tool = e.kind == Kind::ToolStart || (e.kind == Kind::Message && e.tool.is_some());
-        let output = tool || matches!(e.kind, Kind::Message | Kind::Reasoning) || measured.is_some_and(|m| !m.calls.is_empty());
-        if !output && e.kind != Kind::Error {
+        let words = (tool || matches!(e.kind, Kind::Message | Kind::Reasoning)) && !is_notice(e);
+        let output = words || measured.is_some_and(|m| !m.calls.is_empty());
+        let failed = e.kind == Kind::Error || measured.is_some_and(|m| m.failed);
+        if !output && !failed {
             if let Some(turn) = turns.get_mut(&key).filter(|t| t.closed.is_none()) { turn.identify(e); }
             return true;
         }
-        if turns.get(&key).is_none_or(|t| t.closed.as_ref().is_some_and(|c| e.ts.saturating_sub(c.at) > LATE_MS)) {
+        let mut ok = true;
+        if let (Some(turn), Some(m)) = (turns.get_mut(&key), measured) {
+            if let Some(started) = turn.started {
+                // Written before this turn's prompt and read after it: it belongs to the answer before, if AETHER saw that one.
+                let whole = m.at.is_some_and(|at| at < started);
+                let calls: Vec<CallUsage> = m.calls.iter().filter(|c| whole || c.ts.is_some_and(|at| at < started)).cloned().collect();
+                if let Some(old) = turn.previous.as_deref_mut().filter(|_| (whole && words) || !calls.is_empty()) {
+                    old.take_in(&Measured { calls, answer: m.answer.filter(|_| whole), at: m.at.filter(|_| whole), ..Measured::default() }, whole && tool);
+                    ok = self.benchmark_save(old, &key);
+                }
+                if whole { return ok; }
+            }
+        }
+        let over = |t: &Turn| t.closed.as_ref().is_some_and(|c| e.ts.saturating_sub(c.at) > if t.may_retry() { RETRY_MS } else { LATE_MS });
+        if turns.get(&key).is_none_or(over) {
             // It went on by itself (a background task that finished) or was already running: its beginning is unknown.
             turns.insert(key.clone(), Turn::starting(e, None));
         }
-        let Some(turn) = turns.get_mut(&key) else { return true };
+        let Some(turn) = turns.get_mut(&key) else { return ok };
         turn.identify(e);
-        if let Some(m) = measured { turn.absorb(m); }
-        if tool { turn.tools += 1; }
+        let seen = seen_at(e);
         if output {
-            turn.answered = true;
-            if turn.closed.is_none() {
-                turn.failed = false;
-                if let (None, Some(started), Some(seen)) = (turn.first, turn.started, seen_at(e)) { turn.first = Some(seen.saturating_sub(started)); }
+            if turn.may_retry() && turn.failed.zip(seen).is_none_or(|(failed, at)| at > failed) {
+                // It tried again and the model answers now: the turn that seemed over goes on.
+                (turn.closed, turn.failed) = (None, None);
+                if turn.row.is_none() { turn.row = self.benchmark_id(&turn.key(&key.0, &key.1)); }
             }
-        } else {
-            turn.failed = true;
+            if let (true, None, Some(started), Some(at)) = (turn.closed.is_none(), turn.first, turn.started, seen) { turn.first = Some(at.saturating_sub(started)); }
+            turn.take_in(measured.unwrap_or(&Measured::default()), tool);
         }
-        match turn.closed.take() {
-            None => true,
-            // The row is completed, or written now when nothing had been read by the time the turn ended.
-            Some(mut closed) => {
-                let written = self.benchmark_write(&turn.row(&key.0, &key.1, &closed), closed.row, MAX_ROWS);
-                let ok = written.is_ok();
-                closed.row = closed.row.or(written.ok().flatten());
-                turn.closed = Some(closed);
-                ok
-            }
+        if failed && (turn.closed.is_none() || turn.failed.is_some()) {
+            turn.failed = Some(seen.unwrap_or(e.ts));
+            let total = seen.zip(turn.started).map(|(at, started)| at.saturating_sub(started));
+            return ok & self.benchmark_close(turn, &key, e.ts, total, Outcome::Error);
         }
+        ok & self.benchmark_save(turn, &key)
     }
 
-    /// Ends `turn` and writes it, unless its model never gave a sign and nothing failed: there is nothing to measure.
-    fn benchmark_close(&self, turn: &mut Turn, (session, actor): &(String, String), stamp: u64, total: Option<u64>, outcome: Outcome) -> bool {
-        let mut closed = Closed { at: stamp, stamp, total, outcome, row: None };
-        let mut ok = true;
-        if turn.answered || turn.failed {
-            match self.benchmark_write(&turn.row(session, actor, &closed), None, MAX_ROWS) {
-                Ok(row) => closed.row = row,
-                Err(_) => ok = false,
-            }
-        }
-        turn.closed = Some(closed);
+    /// Ends `turn` and writes it.
+    fn benchmark_close(&self, turn: &mut Turn, key: &(String, String), stamp: u64, total: Option<u64>, outcome: Outcome) -> bool {
+        turn.stamp.get_or_insert(stamp);
+        turn.closed = Some(Closed { at: stamp, total, outcome });
+        self.benchmark_save(turn, key)
+    }
+
+    /// Writes `turn`, or completes its row, once it is over; unless its model never gave a sign and nothing failed: there is
+    /// nothing to measure yet.
+    fn benchmark_save(&self, turn: &mut Turn, (session, actor): &(String, String)) -> bool {
+        let Some(closed) = turn.closed.as_ref().filter(|_| turn.answered || turn.failed.is_some()) else { return true };
+        let written = self.benchmark_write(&turn.row(session, actor, closed), turn.row, MAX_ROWS);
+        let ok = written.is_ok();
+        turn.row = turn.row.or(written.ok().flatten());
         ok
+    }
+
+    /// The row an answer already has, from an earlier reading of the same record.
+    fn benchmark_id(&self, dedupe_key: &str) -> Option<i64> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.query_row("SELECT id FROM response_benchmarks WHERE dedupe_key = ?1", [dedupe_key], |r| r.get(0)).ok()
     }
 }
 

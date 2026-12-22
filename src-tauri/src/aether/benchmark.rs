@@ -23,8 +23,8 @@ fn row(meter: &Meter, total_ms: u64, outcome: Outcome, reply: Option<&str>, ende
     Some(ResponseRow {
         ended_ms, origin: Origin::Chat, program: "aether".into(), engine: Some(last.engine.into()), provider: provider_id(last.engine), model: last.model.clone(),
         effort: None, project_key: None, mission_id: None, session_id: "aether".into(), actor: None, outcome, first_ms: meter.first_ms, total_ms: Some(total_ms),
-        // A CLI's own run hides how many calls it made.
-        model_calls: answered.iter().all(|c| c.single).then_some(answered.len() as u64), tool_calls: None,
+        // A CLI's own run hides how many calls it made, and so does one that failed.
+        model_calls: (!answered.is_empty() && answered.iter().all(|c| c.single)).then_some(answered.len() as u64), tool_calls: None,
         input: sums.input, output: sums.output, cache_read: sums.cache_read, cache_write: sums.cache_write, cost: sums.cost,
         answer: reply.map(AnswerShape::of), dedupe_key: format!("chat|{}", uuid::Uuid::new_v4()),
     })

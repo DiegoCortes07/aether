@@ -45,8 +45,12 @@ impl PendingCalls {
         if let Some(at) = v.get("timestamp").and_then(Value::as_str).and_then(crate::timeutil::parse_iso_ms) {
             for event in events.iter_mut() { event.measured.get_or_insert_default().at = Some(at); }
         }
-        if v.get("isCompactSummary").and_then(Value::as_bool) == Some(true) {
+        let marked = |name: &str| v.get(name).and_then(Value::as_bool) == Some(true);
+        if marked("isCompactSummary") {
             for event in events.iter_mut() { event.measured.get_or_insert_default().continues = true; }
+        }
+        if marked("isApiErrorMessage") {
+            for event in events.iter_mut() { event.measured.get_or_insert_default().failed = true; }
         }
         if let (Some(first), false) = (events.first_mut(), self.0.is_empty()) {
             first.measured.get_or_insert_default().calls.append(&mut self.0);
@@ -144,7 +148,8 @@ pub fn parse_line_with(line: &str, now_ms: u64, capture_text: bool, hint: Option
                         .and_then(Value::as_str)
                         .map(str::to_owned);
                     ev.asks = crate::model::asks_user(text);
-                    ev.measured = Measured::answer(text);
+                    // A notice Claude Code writes itself (`<synthetic>`) is not an answer.
+                    if !ev.model.as_deref().is_some_and(|m| m.starts_with('<')) { ev.measured = Measured::answer(text); }
                     if capture_text {
                         ev.text = Some(truncate(text));
                     } else {
@@ -350,6 +355,16 @@ mod tests {
         assert_eq!((e.kind, e.actor_id.as_deref()), (Kind::Reasoning, Some("ab12")));
     }
 
+    #[test]
+    fn the_notice_of_a_failed_answer_is_not_measured_as_one() {
+        let notice = |failed: bool| {
+            let l = line(json!({"type":"assistant","sessionId":"s1","isApiErrorMessage":failed,"message":{"id":"m","model":"<synthetic>","content":[{"type":"text","text":"Aviso del programa"}]}}));
+            let mut evs = parse_line(&l, 1, true);
+            PendingCalls::default().ride(&l, &mut evs);
+            evs[0].measured.as_deref().is_some_and(|m| m.failed && m.answer.is_none())
+        };
+        assert_eq!((notice(true), notice(false)), (true, false));
+    }
     #[test]
     fn the_usage_of_a_line_without_events_rides_on_the_next_event_once_per_message() {
         let said = |id: &str, block: serde_json::Value, output: u64| line(json!({"type":"assistant","sessionId":"s1","message":{

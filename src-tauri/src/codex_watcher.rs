@@ -142,7 +142,10 @@ impl Session {
                 if text.is_empty() || self.id.is_none() || (kind == Kind::Prompt && context.iter().any(|tag| text.contains(tag))) { return events; }
                 self.announce(ts, &mut events);
                 let asks = kind == Kind::Message && crate::model::asks_user(&text);
-                let measured = if kind == Kind::Message { Measured::answer(&text) } else { None };
+                // A message sent while Codex works is read by the same turn: it does not begin another answer.
+                let working = matches!(self.turn, Some((_, Some(_))));
+                let measured = if kind == Kind::Message { Measured::answer(&text) }
+                    else { working.then(|| Box::new(Measured { continues: true, ..Measured::default() })) };
                 if let Some(mut event) = self.event(kind, ts, Some(text)) { event.asks = asks; event.measured = measured; events.push(event); }
                 if kind == Kind::Prompt {
                     if let Some(event) = self.event(Kind::ModelCall, ts, None) { events.push(event); }
@@ -442,6 +445,20 @@ impl CodexWatcher {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_message_sent_while_codex_works_belongs_to_the_turn_it_landed_in() {
+        let mut s = Session::default();
+        let said = |second: u64, role: &str, part: &str| serde_json::json!({"timestamp": format!("2026-12-05T10:00:0{second}Z"), "type": "response_item",
+            "payload": {"type":"message","role":role,"content":[{"type":part,"text":"Texto"}]}}).to_string();
+        let continues = |events: Vec<AgentEvent>| events.iter().find(|e| e.kind == Kind::Prompt).unwrap().measured.as_deref().is_some_and(|m| m.continues);
+        s.parse(META, true);
+        s.parse(r#"{"timestamp":"2026-12-05T10:00:00Z","type":"event_msg","payload":{"type":"task_started"}}"#, true);
+        assert!(!continues(s.parse(&said(1, "user", "input_text"), true)));
+        s.parse(&said(2, "assistant", "output_text"), true);
+        assert!(continues(s.parse(&said(3, "user", "input_text"), true)));
+        s.parse(r#"{"timestamp":"2026-12-05T10:00:05Z","type":"event_msg","payload":{"type":"task_complete"}}"#, true);
+        assert!(!continues(s.parse(&said(6, "user", "input_text"), true)));
+    }
     #[test]
     fn a_turn_is_timed_from_its_start_even_without_a_prompt_or_half_read() {
         let mut s = Session::default();

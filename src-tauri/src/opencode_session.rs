@@ -53,7 +53,9 @@ impl Session {
                     };
                     if prior.is_none() {
                         let mut e = make(Kind::ToolStart, Status::Pending, "start");
-                        e.measured = Measured::seen_at(now);
+                        // Its own time, or its message's when the record has none: AETHER may read an old one when it opens.
+                        let told = part["time"]["created"].as_u64().or(part["state"]["time"]["start"].as_u64()).or(v["time"]["completed"].as_u64());
+                        e.measured = Measured::seen_at(told.unwrap_or(now));
                         if capture {
                             let input = &part["state"]["input"];
                             let text = ["command", "path", "filePath", "description", "pattern", "content", "oldString", "newString"].iter()
@@ -201,6 +203,18 @@ mod tests {
         json!({"id":"msg3","type":"idle","time":{"created":5}}),
         json!({"id":"msg4","type":"system","text":"SECRET"})
     ] }
+    #[test]
+    fn a_tool_is_timed_by_its_own_record_and_not_by_when_it_was_read() {
+        let at = |time: Value, part: Value| {
+            let r = [json!({"id":"m","type":"assistant","time":time,"content":[part]})];
+            Session::default().apply("s", &r, false, true, 900).iter().find(|e| e.kind == Kind::ToolStart).unwrap().measured.as_deref().unwrap().at
+        };
+        let part = |time: Value, state: Value| json!({"id":"t","type":"tool","name":"shell","time":time,"state":state});
+        assert_eq!(at(json!({"created":1,"completed":40}), part(json!({"created":12,"ran":13}), json!({"status":"completed"}))), Some(12));
+        assert_eq!(at(json!({"created":1,"completed":40}), part(Value::Null, json!({"status":"completed","time":{"start":14}}))), Some(14));
+        assert_eq!(at(json!({"created":1,"completed":40}), part(Value::Null, json!({"status":"completed"}))), Some(40), "never later than its message");
+        assert_eq!(at(json!({"created":1}), part(Value::Null, json!({"status":"running"}))), Some(900));
+    }
     #[test]
     fn a_reply_is_measured_when_it_was_done_not_when_it_was_asked_for() {
         let events = Session::default().apply("s", &records(), false, true, 9);
