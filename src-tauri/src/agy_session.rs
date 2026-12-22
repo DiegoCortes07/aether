@@ -247,12 +247,16 @@ impl AgyParser {
             }
         }
         let response = v["source"] == "MODEL" && v["type"] == "PLANNER_RESPONSE";
-        if (!error && (!done || (!user && !response && !generic)))
+        // A cancelled turn: AGY marks the planner's response, or the tool step it had started, CANCELED and writes
+        // nothing else until the next prompt.
+        let cancelled = v["status"] == "CANCELED" && (response || generic);
+        if (!error && !cancelled && (!done || (!user && !response && !generic)))
             || self.floor.is_some_and(|f| step <= f) || !self.seen.insert(step) { return vec![]; }
         if self.seen.len() > 8192 { self.floor = self.seen.pop_first(); }
         let ts = v["created_at"].as_str().and_then(parse_iso_ms).unwrap_or(now);
 
-        if response {
+        // A cancelled response launched nothing: its sub-agent calls are not pending.
+        if response && !cancelled {
             for tool in v["tool_calls"].as_array().into_iter().flatten().take(100) {
                 let Some(name) = tool["name"].as_str() else { continue; };
                 if name == "invoke_subagent" || name.ends_with(":invoke_subagent") {
@@ -283,6 +287,12 @@ impl AgyParser {
             parser.enrich(&mut e);
             e
         };
+        if cancelled {
+            // Like the other parsers' aborted turns: interrupted, not at rest and not still working. Its body is not kept.
+            let mut e = make_event(self, Kind::TurnEnd, "cancelled");
+            e.detail = Some(crate::model::TURN_ABORTED.into());
+            return vec![e];
+        }
         if error {
             let mut e = make_event(self, Kind::Error, "error");
             e.detail = Some(if generic { "GENERIC ERROR; tool correlation unknown" } else { "Native transcript record reported ERROR" }.into());
@@ -730,6 +740,35 @@ mod tests {
         assert!(!kinds(RESPONSE).contains(&Kind::TurnEnd), "a response that asks for tools is not the end of the turn");
         assert!(!kinds(USER).contains(&Kind::TurnEnd));
     }
+    /// QA finding 6: AGY records a cancelled turn as a `CANCELED` step (the planner's own response, or the tool step it
+    /// had started, seen in real transcripts), and writes nothing else until the next prompt. That step ends the turn as
+    /// interrupted, so Radar stops saying «trabajando»; a model call after a cancelled tool step is work again.
+    #[test]
+    fn agy_cancelled_step_ends_the_turn_as_interrupted_not_working() {
+        let cancelled_answer = r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"CANCELED","created_at":"2026-11-02T03:00:01Z","input_tokens":1,"cache_read_tokens":0,"output_tokens":0,"thinking":"SECRET_THINKING"}"#;
+        let cancelled_tool = r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"CANCELED","created_at":"2026-11-02T03:00:02Z","content":"SECRET_OUTPUT"}"#;
+        let state = |lines: &[&str]| {
+            let mut p = AgyParser::new("cancel");
+            let events: Vec<_> = lines.iter().enumerate().flat_map(|(i, l)| p.parse_line(l, 10 + i as u64, true)).collect();
+            (crate::assistant::session_rows(&events)[0].state, events)
+        };
+        let (s, events) = state(&[USER, cancelled_answer]);
+        assert_eq!(s, "interrupted", "{events:?}");
+        let end = events.iter().find(|e| e.kind == Kind::TurnEnd).unwrap();
+        assert_eq!(end.detail.as_deref(), Some(crate::model::TURN_ABORTED));
+        assert!(end.text.is_none(), "a cancelled step's body is never captured");
+        let (s, events) = state(&[USER, RESPONSE, cancelled_tool]);
+        assert_eq!(s, "interrupted", "{events:?}");
+        assert!(events.iter().all(|e| e.text.as_deref() != Some("SECRET_OUTPUT")));
+        let resumed = r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","input_tokens":1,"cache_read_tokens":0,"output_tokens":2,"tool_calls":[{"name":"run_command","args":{}}]}"#;
+        assert_eq!(state(&[USER, RESPONSE, cancelled_tool, resumed]).0, "working", "work after the cancelled step is working again");
+        assert_eq!(state(&[USER, cancelled_answer, USER.replace("\"step_index\":0", "\"step_index\":4").as_str()]).0, "working");
+        // The same step twice is one event, like every other record.
+        let mut p = AgyParser::new("dup");
+        assert_eq!(p.parse_line(cancelled_answer, 1, true).len(), 1);
+        assert!(p.parse_line(cancelled_answer, 2, true).is_empty());
+    }
+
     #[test]
     fn agy_parser_rejects_unverified_records_caps_text_and_reports_errors() {
         let mut p = AgyParser::new("x");
