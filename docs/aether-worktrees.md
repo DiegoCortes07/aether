@@ -773,6 +773,8 @@ otra sesión de AETHER:
 - **Cerrar AETHER no cancela la espera.** Mientras está cerrado no integra nada; al abrirlo
   sigue donde estaba. Un lote `preauthorized` te pide entonces otro «sí»: sin él, te
   preguntará cuando esté listo.
+- **Con varias ventanas abiertas**, cada lote lo atiende la que lo programó. Si la cierras, lo
+  recoge otra. Desde cualquiera puedes verlo y cancelarlo.
 - **`preauthorized` vuelve a preguntar** solo si, después de programarlo, un agente se cerró a
   medio trabajo o terminó con `RAMA LISTA PARA INTEGRAR: no`, o si se alcanzó un tope de gasto.
 

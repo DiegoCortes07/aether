@@ -1,9 +1,42 @@
-//! A waiting integration as it is kept on disk, and how it comes back when AETHER is opened again.
+//! A waiting integration as it is kept on disk, which window attends it, and how it comes back when AETHER is opened
+//! again.
 use super::{parse_schedule_mode, parse_schedule_strategy, parse_schedule_verify, strategy_token, DeferredIntegration, Expected, Mode};
 use crate::aether::Call;
+use crate::observer::ownership::Guard;
+use crate::persistence::Memory;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::PathBuf;
+
+/// That a window attends a waiting integration, so no other one looks at it: a file it keeps locked. The system frees it
+/// when the window closes, however it ends, and then another one can take over.
+#[derive(Debug)]
+pub(in crate::aether) struct Attended {
+    _lock: Option<Guard>,
+}
+
+fn lock_of(disk: &Memory, id: &str) -> Option<PathBuf> {
+    Some(disk.folder()?.join("deferred").join(format!("{id}.lock")))
+}
+
+/// Takes charge of the integration `id` of `disk`; `None` while another open window does. Where nothing can be locked
+/// every window attends it, and the first one to delete its row acts.
+pub(super) fn attend(disk: &Memory, id: &str) -> Option<Attended> {
+    let Some(lock) = lock_of(disk, id) else { return Some(Attended { _lock: None }) };
+    let taken = lock.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| Guard::take(&lock));
+    match taken {
+        Ok(None) => None,
+        Ok(guard) => Some(Attended { _lock: guard }),
+        Err(_) => Some(Attended { _lock: None }),
+    }
+}
+
+/// Forgets the integration `id` of `disk`. Whether it was still kept: when it was not, another window ended it.
+pub(super) fn forget(disk: &Memory, id: &str) -> Result<bool, String> {
+    let kept = disk.deferred_take(id)?;
+    if let Some(lock) = lock_of(disk, id) { let _ = std::fs::remove_file(lock); }
+    Ok(kept)
+}
 
 /// The choices are kept as the tool takes them (`strategy`, `verify`, `mode`), so one reader serves both.
 #[derive(Serialize, Deserialize)]
@@ -48,6 +81,5 @@ pub(super) fn read(kept: &str) -> Option<DeferredIntegration> {
     item.rebuild = kept.rebuild;
     item.rebuild_steps = kept.rebuild_steps;
     item.renew = parse_schedule_mode(&choices).ok()? == Mode::Preauthorized;
-    item.kept = true;
     Some(item)
 }

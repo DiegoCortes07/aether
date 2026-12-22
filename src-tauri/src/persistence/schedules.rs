@@ -1,8 +1,10 @@
 //! The deferred integrations that still wait, kept so that closing AETHER does not forget them. A row lasts as long as
-//! the wait: it goes when its batch starts, is asked for, is blocked or is cancelled. Whoever deletes it is the one
-//! that acts on it, so two AETHER windows never integrate the same batch.
+//! the wait: it goes when its batch starts, is asked for, is blocked or is cancelled. One window attends it, which is
+//! told by a lock (`aether::deferred_integrate::kept`), and whoever deletes it is the one that acts on it, so two
+//! windows never integrate the same batch.
 use super::Memory;
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
+use std::path::{Path, PathBuf};
 
 pub(super) const TABLE: &str = "
 CREATE TABLE IF NOT EXISTS aether_deferred_integrations (
@@ -33,11 +35,25 @@ impl Memory {
             .map(|gone| gone > 0).map_err(|e| e.to_string())
     }
 
-    /// The kept integrations, oldest first. An unreadable store is none.
-    pub(crate) fn deferred_all(&self) -> Vec<String> {
+    /// The kept integrations, oldest first: the id of each one and what it is.
+    pub(crate) fn deferred_all(&self) -> Result<Vec<(String, String)>, String> {
         let conn = self.conn.lock().unwrap();
-        let Ok(mut stmt) = conn.prepare("SELECT batch FROM aether_deferred_integrations ORDER BY created_ms, id") else { return Vec::new() };
-        stmt.query_map([], |r| r.get(0)).map(|rows| rows.flatten().collect()).unwrap_or_default()
+        let mut stmt = conn.prepare("SELECT id, batch FROM aether_deferred_integrations ORDER BY created_ms, id").map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(|e| e.to_string())?;
+        rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
+    }
+
+    /// The kept integration `id`; `None` when it is not kept any more or cannot be read.
+    pub(crate) fn deferred_one(&self, id: &str) -> Option<String> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("SELECT batch FROM aether_deferred_integrations WHERE id = ?1", [id], |r| r.get(0)).optional().ok()?
+    }
+
+    /// The folder this database is in; `None` for one that is only in memory.
+    pub(crate) fn folder(&self) -> Option<PathBuf> {
+        let conn = self.conn.lock().unwrap();
+        let file = conn.path().filter(|file| !file.is_empty())?;
+        Path::new(file).parent().map(Path::to_path_buf)
     }
 }
 
@@ -55,9 +71,12 @@ mod tests {
         first.deferred_update("int-a", "a2").unwrap();
         first.deferred_update("int-c", "never kept").unwrap();
         let second = open();
-        assert_eq!(second.deferred_all(), ["a2", "b"], "oldest first");
+        let row = |id: &str, batch: &str| (id.to_owned(), batch.to_owned());
+        assert_eq!(second.deferred_all(), Ok(vec![row("int-a", "a2"), row("int-b", "b")]), "oldest first");
+        assert_eq!((second.deferred_one("int-a").as_deref(), second.deferred_one("int-c")), (Some("a2"), None));
         assert_eq!((second.deferred_take("int-a"), first.deferred_take("int-a")), (Ok(true), Ok(false)), "one of the two");
-        assert_eq!(first.deferred_all(), ["b"]);
+        assert_eq!(first.deferred_all(), Ok(vec![row("int-b", "b")]));
+        assert_eq!((first.folder(), Memory::open_in_memory().unwrap().folder()), (Some(dir.clone()), None));
         drop((first, second));
         let _ = std::fs::remove_dir_all(&dir);
     }

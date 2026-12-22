@@ -12,7 +12,7 @@ use crate::persistence::Memory;
 use aether_worktrees::{base, config, integrate, status};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -23,9 +23,9 @@ mod targets;
 mod tests;
 
 const MAX_KEPT: usize = 16;
-/// How an integration another AETHER acted on first ends here.
-const TAKEN: &str = "la atendió otra ventana de AETHER";
-const RENEWAL: &str = "La programaste antes de abrir esta ventana de AETHER. Si dices que no, te preguntaré cuando esté lista.";
+/// How an integration that is no longer kept, without this window having ended it, ends here.
+const TAKEN: &str = "otra ventana de AETHER la canceló o se hizo cargo de ella";
+const RENEWAL: &str = "La programaste en una ventana de AETHER que ya se cerró. Si dices que no, te preguntaré cuando esté lista.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(in crate::aether) enum Mode {
@@ -124,8 +124,8 @@ pub(in crate::aether) struct DeferredIntegration {
     pub mode: Mode,
     /// It waits since before AETHER was opened, and the yes it had to go in without asking is still to be asked again.
     pub renew: bool,
-    /// Whether it is on disk too. There, whoever takes it first is the one that acts on it.
-    pub kept: bool,
+    /// That it is on disk too, and that this window is the one that attends it.
+    pub kept: Option<Arc<kept::Attended>>,
     pub status: Status,
     pub created_ms: u64,
 }
@@ -160,7 +160,7 @@ impl DeferredIntegration {
             rebuild_steps: Vec::new(),
             mode: Mode::default(),
             renew: false,
-            kept: false,
+            kept: None,
             status: Status::Waiting,
             created_ms,
         }
@@ -297,8 +297,6 @@ fn folder_key(path: &Path) -> String {
 pub(in crate::aether) struct Schedules {
     items: Arc<Mutex<Vec<DeferredIntegration>>>,
     tick_lock: Arc<Mutex<()>>,
-    /// Whether a look-out runs. It changes only with `items` locked, so what is added while one ends gets another.
-    lookout: Arc<AtomicBool>,
     /// Since when the terminals cannot be read; 0 while they can.
     unseen_since: Arc<AtomicU64>,
     /// Where what waits is kept; unset only without a database.
@@ -309,18 +307,55 @@ pub(in crate::aether) struct Schedules {
 impl Schedules {
     /// Takes back what waited when AETHER was closed, and from now on keeps what waits.
     fn recover(&self, disk: Arc<Memory>) {
-        let kept = disk.deferred_all();
-        if self.disk.set(disk).is_ok() {
-            self.items.lock().unwrap().extend(kept.iter().filter_map(|batch| kept::read(batch)));
+        if self.disk.set(disk).is_ok() { self.catch_up(); }
+    }
+
+    /// Takes charge of what waits on disk and no open window attends, and lets go of what another one ended, which is
+    /// returned.
+    fn catch_up(&self) -> Vec<DeferredIntegration> {
+        let Some(disk) = self.disk.get() else { return Vec::new() };
+        let mut items = self.items.lock().unwrap();
+        let Ok(rows) = disk.deferred_all() else { return Vec::new() };
+        let mut gone = Vec::new();
+        for item in items.iter_mut().filter(|x| x.status.is_waiting() && x.kept.is_some() && !rows.iter().any(|(id, _)| *id == x.id)) {
+            item.kept = None;
+            item.status = Status::Cancelled(TAKEN.into());
+            gone.push(item.clone());
         }
+        for (id, _) in rows {
+            if items.iter().any(|x| x.id == id) { continue; }
+            let Some(attended) = kept::attend(disk, &id) else { continue };
+            // Read now that nobody else can end it: its window may just have done it.
+            let Some(mut item) = disk.deferred_one(&id).and_then(|batch| kept::read(&batch)) else { continue };
+            item.kept = Some(Arc::new(attended));
+            items.push(item);
+        }
+        gone
+    }
+
+    /// What waits on disk and another open window attends.
+    fn elsewhere(&self) -> Vec<DeferredIntegration> {
+        let rows = self.disk.get().and_then(|disk| disk.deferred_all().ok()).unwrap_or_default();
+        let items = self.items.lock().unwrap();
+        rows.iter().filter(|(id, _)| !items.iter().any(|x| x.id == *id)).filter_map(|(_, batch)| kept::read(batch)).map(|mut item| {
+            // Its yes is good there.
+            if item.renew { item.mode = Mode::Preauthorized; }
+            item
+        }).collect()
     }
 
     /// Adds a schedule, in place of the one with its id. Whether closing AETHER would not lose it.
     pub(in crate::aether) fn add(&self, mut item: DeferredIntegration) -> bool {
         let mut items = self.items.lock().unwrap();
-        items.retain(|x| x.id != item.id);
-        let saved = self.disk.get().is_some_and(|disk| disk.deferred_add(&item.id, item.created_ms, &kept::write(&item)).is_ok());
-        item.kept |= saved;
+        let before = items.iter().position(|x| x.id == item.id).map(|at| items.remove(at)).filter(|x| x.status.is_waiting());
+        item.kept = before.and_then(|x| x.kept);
+        let saved = self.disk.get().is_some_and(|disk| {
+            // Attended before any other window can see it there.
+            let Some(attended) = item.kept.clone().or_else(|| kept::attend(disk, &item.id).map(Arc::new)) else { return false };
+            let saved = disk.deferred_add(&item.id, item.created_ms, &kept::write(&item)).is_ok();
+            if saved { item.kept = Some(attended); }
+            saved
+        });
         items.push(item);
         while items.len() > MAX_KEPT {
             let drop_idx = items.iter().position(|x| !x.status.is_waiting()).unwrap_or(0);
@@ -334,9 +369,12 @@ impl Schedules {
         if let Some(disk) = self.disk.get() { let _ = disk.deferred_update(&item.id, &kept::write(item)); }
     }
 
-    /// Ends the wait of `item`. False when another AETHER ended it first, and so is the one that acts on it.
+    /// Ends the wait of `item`. False when another window ended it first, and so is the one that acts on it.
     fn end(&self, item: &mut DeferredIntegration, next: Status) -> bool {
-        let ours = !item.kept || self.disk.get().is_none_or(|disk| disk.deferred_take(&item.id).unwrap_or(true));
+        let forgotten = item.kept.as_ref().zip(self.disk.get()).map(|(_, disk)| kept::forget(disk, &item.id));
+        // One that stays on disk because the database failed stays attended: nobody else may take it up.
+        if !matches!(forgotten, Some(Err(_))) { item.kept = None; }
+        let ours = forgotten.is_none_or(|kept| kept.unwrap_or(true));
         item.status = if ours { next } else { Status::Cancelled(TAKEN.into()) };
         ours
     }
@@ -404,20 +442,6 @@ impl Schedules {
         true
     }
 
-    /// Whether the caller has to start a look-out: something waits and none runs.
-    fn begin_lookout(&self) -> bool {
-        let items = self.items.lock().unwrap();
-        items.iter().any(|x| x.status.is_waiting()) && !self.lookout.swap(true, Ordering::SeqCst)
-    }
-
-    /// Whether the look-out that asks goes on; it ends when nothing waits.
-    fn keep_lookout(&self) -> bool {
-        let items = self.items.lock().unwrap();
-        let waiting = items.iter().any(|x| x.status.is_waiting());
-        if !waiting { self.lookout.store(false, Ordering::SeqCst); }
-        waiting
-    }
-
     /// Says how a claimed schedule (moved out of `Waiting` by `transition` before it acted) ended up. Only a
     /// `Started` one changes: what was cancelled or finished stays as it is.
     pub(in crate::aether) fn revise(&self, id: &str, next: Status) -> bool {
@@ -442,11 +466,14 @@ impl Schedules {
         self.cancel(why, |_| true)
     }
 
+    /// Cancels what waits here, and what waits in another window too: that one lets go of it at its next look.
     fn cancel(&self, why: &str, which: impl Fn(&DeferredIntegration) -> bool) -> Vec<DeferredIntegration> {
-        let mut items = self.items.lock().unwrap();
         let mut cancelled = Vec::new();
-        for item in items.iter_mut().filter(|x| x.status.is_waiting() && which(x)) {
+        for item in self.items.lock().unwrap().iter_mut().filter(|x| x.status.is_waiting() && which(x)) {
             if self.end(item, Status::Cancelled(why.to_owned())) { cancelled.push(item.clone()); }
+        }
+        if let Some(disk) = self.disk.get() {
+            cancelled.extend(self.elsewhere().into_iter().filter(|x| which(x) && kept::forget(disk, &x.id) == Ok(true)));
         }
         cancelled
     }
@@ -853,20 +880,17 @@ impl Aether {
         }
     }
 
-    /// Looks at the waiting integrations now and then, on one thread, for as long as there are any: that an agent has
-    /// finished is something to be seen, not something it says.
+    /// Looks at the waiting integrations now and then, on a thread of its own, for as long as AETHER is open: that an
+    /// agent has finished is something to be seen, not something it says, and so is that another window has closed.
     pub(in crate::aether) fn look_out(&self) {
         let Some(me) = self.me.get().cloned() else { return };
-        if !self.scheduled.begin_lookout() { return; }
         // Six looks per silence that counts as quiet: one every 20 s.
         let pause = Duration::from_millis((self.settle.lock().unwrap().idle_ms / 6).clamp(10, 20_000));
-        let started = std::thread::Builder::new().name("aether-lookout".into()).spawn(move || loop {
+        let _ = std::thread::Builder::new().name("aether-lookout".into()).spawn(move || loop {
             std::thread::sleep(pause);
             let Some(me) = me.upgrade() else { return };
-            if !me.scheduled.keep_lookout() { return; }
             me.integrations_tick();
         });
-        if started.is_err() { self.scheduled.lookout.store(false, Ordering::SeqCst); }
     }
 
     /// Reads the call and checks the batch it asks for, changing nothing: the schedule, and what else to say about it.
@@ -957,7 +981,6 @@ impl Aether {
         if item.waiting_on.is_empty() {
             self.spawn_scheduled_tick();
         }
-        self.look_out();
         Ok(if kept { "" } else { " No pude guardarla en disco: se perderá si cierras AETHER." })
     }
 
@@ -1015,9 +1038,16 @@ impl Aether {
 
     pub(super) fn list_scheduled_integrations_tool(&self, budget: usize) -> ToolOutcome {
         const TOOL: &str = "list_scheduled_integrations";
-        let list = self.scheduled.list();
-        let waiting = list.iter().filter(|s| s.status.is_waiting()).count();
-        let rows: Vec<Value> = list.iter().map(DeferredIntegration::json).collect();
+        let (list, elsewhere) = (self.scheduled.list(), self.scheduled.elsewhere());
+        let waiting = list.iter().filter(|s| s.status.is_waiting()).count() + elsewhere.len();
+        let mut rows: Vec<Value> = list.iter().map(DeferredIntegration::json).collect();
+        rows.extend(elsewhere.iter().map(|item| {
+            let mut row = item.json();
+            // Only that window knows whom it waits for now.
+            row["waitingOn"] = Value::Null;
+            row["attendedBy"] = "otra ventana de AETHER".into();
+            row
+        }));
         let value = json!({
             "origin": "local:aether-deferred-integrate",
             "count": rows.len(),
@@ -1025,7 +1055,7 @@ impl Aether {
             "schedules": rows,
             "note": SCHEDULE_LIST_NOTE,
         });
-        let summary = format!("{} integración(es) diferida(s) ({waiting} en espera)", list.len());
+        let summary = format!("{} integración(es) diferida(s) ({waiting} en espera)", list.len() + elsewhere.len());
         self.emit(AetherEvent::Tool { tool: TOOL.into(), ok: true, summary });
         ToolOutcome::Result(worktree_tools::fit_json(value, budget))
     }
@@ -1114,6 +1144,9 @@ impl Aether {
     /// Looks at every waiting deferred integration. Must never be called while holding `self.turn`.
     fn integrations_tick(&self) {
         let _guard = self.scheduled.tick_lock.lock().unwrap();
+        for item in self.scheduled.catch_up() {
+            self.say_deferred(format!("Integración diferida {}: {TAKEN}.", item.id));
+        }
         let waiting = self.scheduled.waiting();
         if waiting.is_empty() {
             return;
@@ -1166,7 +1199,7 @@ impl Aether {
     fn renew(&self, item: &DeferredIntegration) {
         let _turn = self.turn.lock().unwrap();
         if self.asking() || !self.scheduled.take_renewal(&item.id) { return; }
-        let item = DeferredIntegration { mode: Mode::Preauthorized, renew: false, ..item.clone() };
+        let item = DeferredIntegration { mode: Mode::Preauthorized, renew: false, kept: None, ..item.clone() };
         let danger = item.danger();
         if let ToolOutcome::Ask(question) = self.ask_op_noted(Op::ScheduleIntegration(Box::new(item)), danger, Some(RENEWAL.into())) {
             self.say_deferred(question);

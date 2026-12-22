@@ -3080,7 +3080,13 @@ impl Aether {
                 backlog = if expired { self.take_backlog_on_expiry(question.as_deref()) } else { self.take_backlog(question.as_deref()) };
                 let cancelled = if backlog.is_some() { pending.summary() } else { String::new() };
                 resolved = Some((false, expired, cancelled));
-                "Cancelado. No hice nada.".to_owned()
+                match &pending {
+                    // It waited already: the question was whether it still may go in without asking.
+                    Pending::Op { op: Op::ScheduleIntegration(s), .. } if self.scheduled.waiting().iter().any(|x| x.id == s.id) => {
+                        "De acuerdo. Sigue en espera: te preguntaré cuando esté lista.".to_owned()
+                    }
+                    _ => "Cancelado. No hice nada.".to_owned(),
+                }
             }
             Answer::Yes if !pending.danger().is_empty() => {
                 // A plain yes is not enough for something dangerous: keep waiting for the exact phrase.
