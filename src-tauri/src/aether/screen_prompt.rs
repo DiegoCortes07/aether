@@ -4,15 +4,31 @@
 //! transcript shows a last command with no result, and nothing else. Its screen does show the question. These checks
 //! read the last lines of that screen (whose spaces the host sometimes drops, `Doyouwanttoproceed?`) and say what it
 //! asks, so an answer about the agent says it is waiting for the user instead of calling it at work.
+use super::first_task::current_input;
+use crate::assistant::actions::{echo::drawn_end, Terminals};
+use crate::terminal::protocol::SessionInfo;
 
 /// Lines of the screen's end looked at: a prompt is drawn at the bottom.
 const LAST_LINES: usize = 20;
 /// Words a question to the user is drawn with (lowercase, without spaces).
-const ASKS: [&str; 7] = ["doyouwanttoproceed", "doyouwanttomakethisedit", "doyouwanttocreate", "doyouwanttoallow", "doyouwanttorun", "yes,itrustthisfolder", "isthisaprojectyoucreatedoroneyoutrust"];
+const ASKS: [&str; 14] = ["doyouwanttoproceed", "doyouwanttomakethisedit", "doyouwanttocreate", "doyouwanttoallow", "doyouwanttorun", "yes,itrustthisfolder", "isthisaprojectyoucreatedoroneyoutrust",
+    // Codex's.
+    "wouldyouliketorunthefollowingcommand", "wouldyouliketomakethefollowingedits", "wouldyouliketograntthesepermissions", "doyouwanttoapprovenetworkaccess",
+    "hooksneedreview", "hooksareneworchanged.", "hookisneworchanged."];
 /// The options a permission prompt offers, any of which marks it as one.
-const OPTIONS: [&str; 4] = ["yes,anddon'taskagain", "no,andtellclaude", "yes,allow", "entertoconfirm"];
+const OPTIONS: [&str; 6] = ["yes,anddon'taskagain", "no,andtellclaude", "yes,allow", "entertoconfirm", "trustallandcontinue", "continuewithouttrusting"];
 
 fn flat(line: &str) -> String { line.to_lowercase().chars().filter(|c| !c.is_whitespace()).collect() }
+
+/// The lines a question of `host` is read from. What is drawn now, from the agent's own input on: a question it already
+/// got its answer to is gone from there. The transcript of a host that draws nothing keeps those too, so its end is
+/// all there is to go by.
+pub(super) fn lines_now(term: &dyn Terminals, host: &SessionInfo) -> Vec<String> {
+    match term.screen(&host.id) {
+        Ok(rows) => current_input(&host.program, drawn_end(&rows)).to_vec(),
+        Err(_) => term.tail(&host.id, 30).unwrap_or_default(),
+    }
+}
 
 /// What the screen asks the user, when its last lines draw a question waiting for an answer: the question with the
 /// lines just above it (the command or the file it is about), cleaned and bounded.
@@ -31,13 +47,17 @@ pub(super) fn question(screen: &[String]) -> Option<String> {
 /// Words other agents draw an approval with (S10: Gentle Shell and Antigravity do not use Claude Code's dialog).
 const APPROVAL: [&str; 6] = ["requiresapproval", "needsyourapproval", "waitingforapproval", "approvalrequired", "[y/n]", "(y/n)"];
 
+/// The longest row of options, without its spaces: the prose of an agent also speaks of what it allows and rejects.
+const OPTION_CHARS: usize = 48;
+
 /// An approval drawn another way: one of [`APPROVAL`], or an «allow» option next to a «deny» or «reject» one.
 fn approval(tail: &[String]) -> Option<String> {
     let flats: Vec<String> = tail.iter().map(|l| flat(l)).collect();
+    let option = |f: &String, words: [&str; 2]| f.chars().count() <= OPTION_CHARS && words.iter().any(|w| f.contains(w));
     let at = flats.iter().rposition(|f| APPROVAL.iter().any(|a| f.contains(a)))
         .or_else(|| {
-            let deny = flats.iter().rposition(|f| f.contains("deny") || f.contains("reject"))?;
-            flats[..=deny].iter().rposition(|f| f.contains("allow") || f.contains("approve")).filter(|a| deny - a <= 4)
+            let deny = flats.iter().rposition(|f| option(f, ["deny", "reject"]))?;
+            flats[..=deny].iter().rposition(|f| option(f, ["allow", "approve"])).filter(|a| deny - a <= 4)
         })?;
     let from = at.saturating_sub(2);
     let text: Vec<String> = tail[from..(at + 2).min(tail.len())].iter().map(|l| l.trim().to_owned()).filter(|l| !l.is_empty()).collect();
@@ -66,6 +86,21 @@ mod tests {
         assert!(question(&lines("Delete 3 files? [y/N]\n")).is_none() || question(&lines("Delete 3 files? [y/n]")).is_some());
         assert!(question(&lines("Bash: node gen.js\nThis command requires approval")).is_some());
         assert!(question(&lines("✓ allowed the request\nall good")).is_none(), "allow without deny is no prompt");
+    }
+
+    /// 2026-12-22: two agents stood at this screen of Codex and nothing said so.
+    #[test]
+    fn the_questions_codex_draws_are_read_with_what_they_are_about_glued_or_spaced() {
+        let hooks = "  Hooks need review\n  6 hooks are new or changed.\n  Hooks can run outside the sandbox after you trust them.\n\n› 1. Review hooks\n  2. Trust all and continue\n  3. Continue without trusting (hooks won't run)\n\n  Press enter to confirm or esc to go back";
+        for screen in [hooks.to_owned(), hooks.replace(' ', ""), hooks.replace("6 hooks are", "1 hook is")] {
+            let asked = question(&lines(&screen)).unwrap_or_else(|| panic!("not read: {screen}"));
+            assert!(flat(&asked).contains("hooksneedreview") && flat(&asked).contains("neworchanged"), "{asked}");
+        }
+        let command = include_str!("../../tests/fixtures/pty_wait/codex-approval.txt");
+        assert!(question(&lines(command)).is_some_and(|q| q.contains("Would you like to run the following command?")), "{:?}", question(&lines(command)));
+        for plain in ["• The guard used to allow every hook that had no owner at all, whatever it did,\n  and now it rejects the ones that nobody signed for.", "• 6 hooks are new or changed in this branch\n• Continue without trusting the old numbers", "• Would you like to run the tests next? Tell me and I will.\n\n› Ask Codex to do anything\n\n  ? for shortcuts"] {
+            assert!(question(&lines(plain)).is_none(), "{plain}");
+        }
     }
 
     #[test]

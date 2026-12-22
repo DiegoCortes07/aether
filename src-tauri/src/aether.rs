@@ -5403,6 +5403,8 @@ impl Aether {
             let mut last_poll = started;
             let mut readiness = Duration::ZERO;
             let mut question = false;
+            // Since when it stands at that question, until the user was told once.
+            let (mut asked_since, mut told) = (None, false);
             // Once a program said it was ready, later output that scrolls the line away does not unsay it.
             let mut announced = false;
             // The current attempt's audit row. A Gentle Shell launched with a profile may look ready before its
@@ -5444,7 +5446,15 @@ impl Aether {
                 let drawn = term.screen(&hosted).ok();
                 question = drawn.as_ref().map_or_else(|| asks(&tail), |rows| asks(crate::assistant::actions::echo::drawn_end(rows))) || target.as_ref().and_then(|t| t.owner.as_ref())
                     .is_some_and(|o| crate::assistant::waiting_sessions(&assistant.events()).contains(&o.session_id));
-                if question { continue; }
+                if question {
+                    if !told && now.duration_since(*asked_since.get_or_insert(now)) >= pace.tell {
+                        told = true;
+                        let rows = drawn.as_deref().map_or(&tail[..], crate::assistant::actions::echo::drawn_end);
+                        say(&first_task::waits_for_user(mission.as_ref().map(|m| m.slug.as_str()), current, rows));
+                    }
+                    continue;
+                }
+                asked_since = None;
                 let Some(t) = target else { continue };
                 let Some(owner) = t.owner.clone() else { continue };
                 if rejected_native.is_some() {

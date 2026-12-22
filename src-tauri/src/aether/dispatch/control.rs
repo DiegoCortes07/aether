@@ -27,8 +27,6 @@ fn system_role_models() -> Vec<(String, Vec<String>)> {
 const MAX_ROWS: usize = 12;
 const DEFAULT_LINES: usize = 40;
 const MAX_LINES: usize = 120;
-/// Live agents whose screen `terminal_agents` reads for a question waiting on the user.
-const SCREENS_CHECKED: usize = 4;
 const LINE_CHARS: usize = 240;
 
 impl Aether {
@@ -194,8 +192,10 @@ impl Aether {
         let folder = guarded(&target.cwd, &Access { roots: self.roots(), seen: vec![] }, true).ok()?;
         self.mission_repo_allowed(&folder).ok()?;
         if crate::assistant::actions::under_root(&target.cwd, &self.roots()).is_none() { return None; }
-        let tail = term.tail(&target.hosted_id, 30).ok()?;
-        if crate::aether::looks_like_question(&tail) { return None; }
+        // Its question can be in the transcript or only drawn in place: with either, the user confirms first.
+        let host = list.iter().find(|s| s.id == target.hosted_id)?;
+        let read = [term.tail(&target.hosted_id, 30).ok()?, super::super::screen_prompt::lines_now(&*term, host)];
+        if read.iter().any(|lines| crate::aether::looks_like_question(lines)) { return None; }
         let raw = RawProposal {
             title: "Mensaje a un agente".into(), target_session: target.reference, action: "term_write".into(),
             payload: text, explanation: "Instrucción local explícita del usuario".into(), launch: Default::default(),
@@ -299,9 +299,9 @@ impl Aether {
         let mut sorted: Vec<&SessionInfo> = list.iter().collect();
         sorted.sort_by(|a, b| b.alive.cmp(&a.alive).then(b.started_ms.cmp(&a.started_ms)));
         // What a live agent's screen asks the user (S9): a hook-less agent stopped on a permission prompt leaves no event
-        // saying so, only the question on its screen. The newest few live agents are looked at.
-        let asking: std::collections::HashMap<String, String> = sorted.iter().filter(|s| s.alive && s.program != crate::terminal::console::PROGRAM_SHELL).take(SCREENS_CHECKED)
-            .filter_map(|s| term.tail(&s.id, 30).ok().and_then(|lines| super::super::screen_prompt::question(&lines)).map(|q| (s.id.clone(), q)))
+        // saying so, only the question on its screen. Every one listed is looked at: a row never calls idle what it did not read.
+        let asking: std::collections::HashMap<String, String> = sorted.iter().filter(|s| s.alive && s.program != crate::terminal::console::PROGRAM_SHELL).take(MAX_ROWS)
+            .filter_map(|s| super::super::screen_prompt::question(&super::super::screen_prompt::lines_now(&*term, s)).map(|q| (s.id.clone(), q)))
             .collect();
         let mut rows: Vec<serde_json::Value> = sorted.into_iter().take(MAX_ROWS).map(|s| {
             let mission = missions.iter().rev().find(|m| m.hosted == s.id);

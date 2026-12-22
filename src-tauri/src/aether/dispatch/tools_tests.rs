@@ -2083,6 +2083,43 @@ fn terminal_agents_distinguishes_agent_folder_from_console_folder() {
     assert!(r.host.log.lock().unwrap().is_empty());
 }
 
+/// 2026-12-22: two agents stood at a question of their own and read as waiting for nothing, while one at work read as
+/// waiting for the question it already had its answer to.
+#[test]
+fn terminal_agents_reads_what_an_agent_asks_from_the_screen_it_draws_now() {
+    const HOOKS: [&str; 7] = ["Hooks need review", "6 hooks are new or changed.", "Hooks can run outside the sandbox after you trust them.", "", "› 1. Review hooks", "  2. Trust all and continue", "  3. Continue without trusting (hooks won't run)"];
+    let r = rig();
+    running_mission(&r, "estado");
+    let row = |transcript: &[&str], drawn: Option<&[&str]>| {
+        let lines = |rows: &[&str]| rows.iter().map(|l| (*l).to_owned()).collect::<Vec<_>>();
+        *r.host.tail.lock().unwrap() = lines(transcript);
+        // The host draws the whole screen: what is below the last row written is blank.
+        *r.host.screen.lock().unwrap() = drawn.map(|rows| { let mut all = lines(rows); all.resize(30, String::new()); all });
+        let list: serde_json::Value = serde_json::from_str(&result(r.aether.run_tool(&Call { tool: "terminal_agents".into(), args: serde_json::json!({}) }, 8_000))).unwrap();
+        list["rows"][0].clone()
+    };
+    for asks in [row(&["OpenAI Codex"], Some(&HOOKS)), row(&HOOKS, None)] {
+        assert_eq!(asks["waitingForAnswer"], true, "{asks}");
+        assert!(asks["waitingOn"].as_str().is_some_and(|q| q.contains("Hooks need review") && q.contains("6 hooks are new or changed")), "{asks}");
+    }
+    let permission = ["Bash command", "  which node", "Do you want to proceed?", "❯ 1. Yes", "  2. No, and tell Claude what to do differently (esc)"];
+    for answered in [&HOOKS[..], &permission[..]] {
+        let works = row(answered, Some(&["● Bash(which node)", "  ⎿  Running…", "✻ Working… (12s · esc to interrupt)", "❯"]));
+        assert_eq!((works["waitingForAnswer"].as_bool(), works["waitingOn"].is_null()), (Some(false), true), "{works}");
+    }
+}
+
+/// Only the newest four were looked at: any other read as waiting for nothing while it stood at its question.
+#[test]
+fn terminal_agents_looks_at_the_screen_of_every_agent_it_lists() {
+    let r = rig();
+    *r.host.spawned.lock().unwrap() = (1..=7).map(|n| (format!("n{n}"), r.repo())).collect();
+    *r.host.screen.lock().unwrap() = Some(vec!["Do you want to proceed?".into(), "❯ 1. Yes".into()]);
+    let list: serde_json::Value = serde_json::from_str(&result(r.aether.run_tool(&Call { tool: "terminal_agents".into(), args: serde_json::json!({}) }, 8_000))).unwrap();
+    let rows = list["rows"].as_array().unwrap();
+    assert_eq!((rows.len(), rows.iter().filter(|row| row["waitingForAnswer"] == true).count()), (7, 7), "{list}");
+}
+
 #[test]
 fn terminal_agents_reports_every_agent_and_the_tail_of_the_one_asked_for() {
     let r = rig();

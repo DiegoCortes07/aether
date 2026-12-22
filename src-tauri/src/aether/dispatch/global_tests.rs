@@ -38,6 +38,8 @@ impl Provider for Script {
 struct GlobalHost {
     sessions: Mutex<Vec<SessionInfo>>,
     tails: Mutex<HashMap<String, Vec<String>>>,
+    /// What the host draws of a terminal; without it the host is an old one, which has only the transcript.
+    screens: Mutex<HashMap<String, Vec<String>>>,
     write_errors: Mutex<HashMap<String, TermError>>,
     kill_errors: Mutex<HashMap<String, TermError>>,
     log: Mutex<Vec<String>>,
@@ -65,6 +67,7 @@ impl Terminals for GlobalHost {
         }
         self.log.lock().unwrap().push(format!("{id}:{}", String::from_utf8_lossy(bytes)));
         if bytes != b"\r" {
+            if let Some(rows) = self.screens.lock().unwrap().get_mut(id) { rows.push(format!("> {}", String::from_utf8_lossy(bytes))); }
             self.tails.lock().unwrap().entry(id.to_owned()).or_default().push(format!("> {}", String::from_utf8_lossy(bytes)));
         }
         Ok(())
@@ -83,6 +86,7 @@ impl Terminals for GlobalHost {
     fn tail(&self, id: &str, _: usize) -> Result<Vec<String>, TermError> {
         Ok(self.tails.lock().unwrap().get(id).cloned().unwrap_or_else(|| vec!["ready".into()]))
     }
+    fn screen(&self, id: &str) -> Result<Vec<String>, TermError> { self.screens.lock().unwrap().get(id).cloned().ok_or_else(TermError::bad_request) }
     fn spawn(&self, _: &str, _: &str, _: &str) -> Result<String, TermError> {
         Err(TermError::new("unsupported", "not used"))
     }
@@ -269,6 +273,23 @@ fn broadcast_omits_ended_internal_integrator_unwritable_and_waiting_agents_and_r
     assert!(done.contains("t-w1") && done.contains("esperando permiso"), "{done}");
     assert!(done.contains("t-w2") && done.contains("esperando respuesta"), "{done}");
     assert!(!done.contains("t-int1"), "internal integrator stays excluded from report: {done}");
+}
+
+/// 2026-12-22: an agent at work kept the question it had already got its answer to in its transcript, and one that stood
+/// at a question had nothing of it there. The screen drawn now says which is which.
+#[test]
+fn a_message_for_every_agent_reads_who_is_asking_from_the_screen_drawn_now() {
+    let r = rig(vec![live_session("a1", "codex", r"C:\work\repo-a", 1), live_session("w1", "codex", r"C:\work\repo-b", 2)]);
+    let lines = |rows: &[&str]| rows.iter().map(|l| (*l).to_owned()).collect::<Vec<_>>();
+    let hooks = lines(&["Hooks need review", "6 hooks are new or changed.", "› 1. Review hooks", "  2. Trust all and continue", "  3. Continue without trusting (hooks won't run)"]);
+    r.host.tails.lock().unwrap().extend([("a1".to_owned(), hooks.clone()), ("w1".to_owned(), lines(&["OpenAI Codex"]))]);
+    r.host.screens.lock().unwrap().extend([("a1".to_owned(), lines(&["• Working (12s • esc to interrupt)", "", "›"])), ("w1".to_owned(), hooks)]);
+    r.model(&[call_json("message_agent", serde_json::json!({"target": "all", "instruction": {"objective": "Hagan commit."}})), r#"{"say":"Listo."}"#.into()]);
+    r.aether.say("dile a todos los agentes que hagan commit").unwrap();
+    let done = r.aether.say("sí").unwrap().reply;
+    let log = r.host.log.lock().unwrap().clone();
+    assert!(log.iter().any(|l| l.starts_with("a1:")) && !log.iter().any(|l| l.starts_with("w1:")), "{log:?}");
+    assert!(done.contains("1 entregado, 1 omitido") && done.contains("Hooks need review"), "{done}");
 }
 
 #[test]

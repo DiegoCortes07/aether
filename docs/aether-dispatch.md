@@ -55,6 +55,10 @@ Si una pregunta vence, no se inicia nada: vuelve a pedirlo y AETHER retoma lo qu
 
 Si algo del pedido queda sin hacer, la respuesta lo nombra: «Quedó pendiente: … (van 1 de 3; faltan: …)».
 
+### Si un agente nuevo se detiene en una pregunta suya
+
+Algunos programas preguntan algo antes de empezar. Por ejemplo, Codex pide revisar sus hooks cuando cambian. AETHER lo avisa una vez en el chat, con el nombre del agente y la pregunta, y no la responde por ti. Contéstala en la terminal de ese agente y AETHER le pasa la tarea; espera hasta diez minutos. Mientras tanto el agente figura como a la espera de tu respuesta y no recibe los mensajes que envíes a todos.
+
 ### Cambiar, cancelar y reintentar
 
 Si el modelo no consigue proponer un lanzamiento, el chat muestra el motivo del último rechazo pendiente. Si corrige la propuesta, verás la tarjeta de confirmación en lugar del error anterior. Con `/edits on`, `/tools` muestra cada intento registrado de `dispatch_mission` y la categoría del rechazo, sin copiar la tarea ni las rutas del error.

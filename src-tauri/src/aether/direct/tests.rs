@@ -56,8 +56,11 @@ struct Host {
     sessions: Mutex<Vec<SessionInfo>>, log: Mutex<Vec<String>>, tail: Mutex<Vec<String>>,
     kill_result: Mutex<Option<Result<i64, TermError>>>, tail_reads: AtomicUsize, on_submit: Mutex<Option<OnSubmit>>,
     on_spawn: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// What the terminal draws, for the tests where it is not the end of its transcript.
+    drawn: Mutex<Option<Vec<String>>>,
 }
 impl Terminals for Host {
+    fn screen(&self, _: &str) -> Result<Vec<String>, TermError> { self.drawn.lock().unwrap().clone().ok_or_else(TermError::bad_request) }
     fn list(&self) -> Result<Vec<SessionInfo>, TermError> { Ok(self.sessions.lock().unwrap().clone()) }
     fn programs(&self) -> Result<Vec<ProgramInfo>, TermError> {
         Ok(vec![
@@ -174,6 +177,7 @@ fn rig_with_wait(runner: Arc<dyn workspace::Runner>, task_wait: Duration) -> Rig
         tail_reads: AtomicUsize::new(0),
         on_submit: Mutex::new(None),
         on_spawn: Mutex::new(None),
+        drawn: Mutex::new(None),
     });
     assistant.set_terminals(host.clone());
     let memory = Arc::new(Memory::open_in_memory().unwrap());
@@ -567,12 +571,16 @@ fn authorized_local_instruction_does_not_approve_danger_or_a_permission_prompt()
         assert_eq!(r.confirms(), 1, "{text}");
         assert_eq!(r.model_calls(), 0);
     }
-    let r = observed_local_rig();
-    *r.host.tail.lock().unwrap() = vec!["Allow this command? (y/n)".into()];
-    assert!(matches!(r.direct("message_agent", serde_json::json!({"target": "a1", "text": "corre los tests"})), Direct::Asked(_)));
-    assert!(r.writes().is_empty() && r.audit("term_write").is_empty());
-    assert_eq!(r.confirms(), 1);
-    assert_eq!(r.model_calls(), 0);
+    // Its question can be in the transcript, or only on the screen: a dialog drawn in place leaves no new line.
+    for drawn in [false, true] {
+        let r = observed_local_rig();
+        let question = vec!["Allow this command? (y/n)".to_owned()];
+        if drawn { *r.host.drawn.lock().unwrap() = Some(question); } else { *r.host.tail.lock().unwrap() = question; }
+        assert!(matches!(r.direct("message_agent", serde_json::json!({"target": "a1", "text": "corre los tests"})), Direct::Asked(_)), "drawn={drawn}");
+        assert!(r.writes().is_empty() && r.audit("term_write").is_empty());
+        assert_eq!(r.confirms(), 1);
+        assert_eq!(r.model_calls(), 0);
+    }
 }
 
 #[test]

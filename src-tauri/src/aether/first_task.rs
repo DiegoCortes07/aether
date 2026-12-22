@@ -39,7 +39,7 @@ const MAX_PRESSES: usize = 8;
 /// Claude Code's composer is also known by the marker it folds a long paste into («❯ [Pasted text #1 +41 lines]»): a
 /// task typed there is all the line holds, and no option of a dialog reads like that. Without it a folded task left no
 /// composer to find, and the whole screen was judged again (2026-12-19).
-fn current_input<'a>(program: &str, screen: &'a [String]) -> &'a [String] {
+pub(super) fn current_input<'a>(program: &str, screen: &'a [String]) -> &'a [String] {
     use crate::terminal::protocol::{PROGRAM_AGY, PROGRAM_CLAUDE, PROGRAM_CODEX};
     let at = screen.iter().enumerate().rev().find_map(|(i, line)| {
         let line = line.trim().trim_matches('│').trim();
@@ -85,6 +85,9 @@ pub(super) fn codex_starting(program: &str, transcript: &[String], drawn: Option
 /// The waits of one delivery, all in proportion to the time a new agent gets to be ready (60 s outside the tests).
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Pace {
+    /// How long a new agent stands at a question of its own before the user is told. The host answers the folder question
+    /// by itself well within it.
+    pub tell: Duration,
     /// How long a program that states its readiness is waited for before its silence is taken as readiness.
     pub declared: Duration,
     /// How long the typed text is watched for in the terminal. Without it there is no Enter: a program still
@@ -106,6 +109,7 @@ impl Pace {
     pub(super) fn of(wait: Duration) -> Self {
         let confirm = wait.mul_f32(0.75);
         Self {
+            tell: wait / 12,
             declared: wait / 3,
             echo: confirm,
             settle: (confirm / 30).min(Duration::from_millis(300)),
@@ -115,6 +119,18 @@ impl Pace {
             poll: (confirm / 150).clamp(Duration::from_millis(5), Duration::from_millis(250)),
         }
     }
+}
+
+/// What the user reads while a new agent stands at a question of its own: which agent, and what `rows` show that it asks.
+pub(super) fn waits_for_user(mission: Option<&str>, host: &SessionInfo, rows: &[String]) -> String {
+    let clean = crate::assistant::clean;
+    let program = clean(&host.program, 30);
+    let agent = match mission {
+        Some(slug) => format!("El agente de la misión «{slug}» ({program})"),
+        None => format!("El agente nuevo de «{}» ({program})", clean(crate::assistant::base_name(&host.cwd), 60)),
+    };
+    let asked = super::screen_prompt::question(rows).map_or_else(String::new, |asked| format!(": «{}»", crate::assistant::redact(&asked)));
+    format!("{agent} espera tu respuesta en su terminal{asked}. Cuando le contestes, le paso la tarea.")
 }
 
 /// What became of an instruction whose text reached the terminal.

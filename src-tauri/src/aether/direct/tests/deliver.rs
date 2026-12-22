@@ -51,6 +51,37 @@ fn deliver(r: &Rig, mission: &str) -> Result<Direct, String> {
     r.aether.run_direct(&Call { tool: "deliver_mission".into(), args: json!({"mission": mission}) })
 }
 
+/// 2026-12-22: two agents stood at Codex's hooks question for minutes, and the user learned it by asking.
+#[test]
+fn an_agent_that_stops_at_a_question_of_its_own_is_told_once_with_what_it_asks() {
+    const HOOKS: [&str; 6] = ["Hooks need review", "6 hooks are new or changed.", "", "› 1. Review hooks", "  2. Trust all and continue", "  3. Continue without trusting (hooks won't run)"];
+    let told = |r: &Rig| -> Vec<String> {
+        r.events.lock().unwrap().iter().filter_map(|e| match e { AetherEvent::Say { text, is_final: true } if text.contains("espera tu respuesta en su terminal") => Some(text.clone()), _ => None }).collect()
+    };
+    let (r, git) = dispatched(&HOOKS);
+    assert!(wait_for(|| !told(&r).is_empty()), "nobody said that the agent is waiting");
+    std::thread::sleep(WAIT);
+    let notices = told(&r);
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].contains("«prueba»") && notices[0].contains("Hooks need review") && notices[0].contains("6 hooks are new or changed"), "{notices:?}");
+    assert!(input(&r).is_empty(), "the question is the user's to answer");
+    screen(&r, &[HOOKS[0], HOOKS[1], "Claude Code", "❯", "? for shortcuts"]);
+    delivered(&r, git);
+    assert_eq!(told(&r).len(), 1);
+}
+
+/// The host answers the folder question of a new agent by itself: a dialog that comes and goes is nobody's business.
+#[test]
+fn a_question_that_is_gone_at_once_is_not_told() {
+    let r = rig_with_wait(Arc::new(workspace::SystemRunner), Duration::from_secs(12));
+    screen(&r, TRUST);
+    start(&r, "claude");
+    assert!(wait_for(|| r.host.tail_reads.load(Ordering::SeqCst) > 1), "delivery read the screen");
+    screen(&r, &["Claude Code", "❯", "? for shortcuts"]);
+    assert!(wait_for(|| !input(&r).is_empty()), "the task goes in once the question is gone");
+    assert!(!said(&r, |s| s.contains("espera tu respuesta en su terminal")));
+}
+
 #[test]
 fn question_pauses_the_readiness_budget_but_not_the_total_cap() {
     let (r, git) = dispatched(TRUST);

@@ -224,15 +224,11 @@ fn waiting_reason(
             });
         }
     }
-    if let Ok(lines) = term.tail(&session.id, 30) {
-        if let Some(question) = crate::aether::screen_prompt::question(&lines) {
-            return Some(format!("esperando respuesta del usuario ({})", clean(&question, 120)));
-        }
-        if crate::aether::looks_like_question(&lines) {
-            return Some("esperando permiso o pregunta en pantalla".into());
-        }
+    let lines = crate::aether::screen_prompt::lines_now(term, session);
+    if let Some(question) = crate::aether::screen_prompt::question(&lines) {
+        return Some(format!("esperando respuesta del usuario ({})", clean(&question, 120)));
     }
-    None
+    crate::aether::looks_like_question(&lines).then(|| "esperando permiso o pregunta en pantalla".into())
 }
 
 impl Aether {
