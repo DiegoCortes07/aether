@@ -8,6 +8,7 @@ use std::time::Instant;
 
 mod codex_continuity;
 mod message_calls;
+mod several_agents;
 mod opencode;
 
 struct Quiet;
@@ -516,7 +517,7 @@ fn input<'a>(user: &'a str, extra: &'a str) -> NativeInput<'a> {
         user, profile: None, delegation_only: None, engine: "claude", model: Some("claude-test"), effort: Some("low"),
         system: "SYSTEM", prompt: "PROMPT", history: &[], images: &[], extra_catalogs: extra, save_transcript: true, meter: None,
         research: None, sources: Default::default(), remaining_steps: Vec::new(), gate: backlog::OwnedToolGate::Normal,
-        continuing: false, max_turns: NATIVE_MAX_TURNS,
+        continuing: false, sent_on: None, max_turns: NATIVE_MAX_TURNS,
     }
 }
 

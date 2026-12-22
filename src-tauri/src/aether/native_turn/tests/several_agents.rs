@@ -1,0 +1,305 @@
+//! A request for several agents is finished without the user having to ask for the rest (2026-12-22: three were asked for in
+//! one sentence, one was proposed, and AETHER stopped there until «¿y los otros agentes?»). Every case runs over both
+//! transports with one script of model replies: the envelope reads them as JSON and a native engine plays them on the bridge.
+use super::*;
+use crate::aether::tests::{build, Build2};
+use crate::persistence::AutonomySettings;
+use std::collections::VecDeque;
+
+/// What a yes to a start with a task has always said.
+const STARTED: &str = "Hecho. Agente iniciado. Le paso la tarea en cuanto esté listo.";
+const PROJECTS: [&str; 3] = ["app-web", "app-movil", "app-datos"];
+const THREE: &str = "deja nuevos agentes en los 3 proyectos, para que propongan mejoras";
+
+type Step = Vec<(&'static str, Value)>;
+
+/// The model of a case: each reply is its calls, or its words when it calls nothing.
+#[derive(Default)]
+struct Model { replies: Mutex<VecDeque<(Step, String)>>, prompts: Mutex<Vec<String>>, unexpected: AtomicUsize }
+impl Model {
+    fn next(&self) -> (Step, String) {
+        self.replies.lock().unwrap().pop_front().unwrap_or_else(|| {
+            self.unexpected.fetch_add(1, Ordering::SeqCst);
+            (Vec::new(), "Fuera de guion.".into())
+        })
+    }
+}
+impl Provider for Model {
+    fn name(&self) -> &'static str { "claude" }
+    fn model(&self) -> String { "script".into() }
+    fn readiness(&self) -> Result<(), String> { Ok(()) }
+    fn run(&self, prompt: &str, _: &AtomicBool, _: &Limits) -> Result<ProviderReply, AssistantError> {
+        self.prompts.lock().unwrap().push(prompt.to_owned());
+        let (calls, say) = self.next();
+        let calls: Vec<Value> = calls.into_iter().map(|(tool, args)| json!({"tool": tool, "args": args})).collect();
+        Ok(ProviderReply { response: json!({"say": say, "calls": calls}).to_string(), model: "script".into(), usage: None })
+    }
+}
+impl NativeRunner for Model {
+    fn run_native(&self, req: &NativeRequest<'_>, cancel: &AtomicBool, _: &(dyn Fn(&str) + Sync)) -> Result<NativeAnswer, AssistantError> {
+        self.prompts.lock().unwrap().push(req.prompt.to_owned());
+        let mut mcp = Mcp::open(&req.mcp_config);
+        loop {
+            let (calls, say) = self.next();
+            for (tool, args) in &calls { mcp.call(tool, args.clone()); }
+            if calls.is_empty() { return answer(&say); }
+            if cancel.load(Ordering::SeqCst) { return Err(wait_for_cancel(cancel)); }
+        }
+    }
+}
+
+struct Case { rig: Build2, model: Arc<Model>, native: bool }
+impl Case {
+    fn new(native: bool, settings: AutonomySettings) -> Self {
+        let rig = build(vec![], settings);
+        let model = Arc::new(Model::default());
+        let a = rig.aether();
+        a.assistant.set_claude(model.clone());
+        a.assistant.set_engine("claude", false, 1).unwrap();
+        a.attach();
+        a.set_force_envelope(!native);
+        let runner = model.clone();
+        a.set_native_runner_for(Arc::new(move |_| Some(runner.clone() as Arc<dyn NativeRunner>)));
+        Self { rig, model, native }
+    }
+    /// The next reply of the model makes these calls.
+    fn calls(&self, step: Step) -> &Self { self.model.replies.lock().unwrap().push_back((step, String::new())); self }
+    fn says(&self, words: &str) -> &Self { self.model.replies.lock().unwrap().push_back((Vec::new(), words.into())); self }
+    fn say(&self, text: &str) -> String { self.rig.aether().say(text).unwrap().reply }
+    fn launch(&self, project: &str) -> (&'static str, Value) { self.launch_for(project, "propón mejoras") }
+    fn launch_for(&self, project: &str, task: &str) -> (&'static str, Value) {
+        ("start_agent", json!({"program": "claude", "folder": self.rig.project(project), "task": task}))
+    }
+    /// The projects where an agent was started, in order.
+    fn started(&self) -> Vec<String> {
+        self.rig.host_log().iter().filter_map(|line| line.strip_prefix("spawn claude ")).map(|path| path.rsplit(['\\', '/']).next().unwrap().to_owned()).collect()
+    }
+    fn cards(&self) -> usize { self.rig.sent().iter().filter(|e| matches!(e, AetherEvent::Confirm { .. })).count() }
+    /// The project the open question is about, as the user reads it.
+    fn asks_about(&self, reply: &str) -> Option<String> {
+        let (_, question) = reply.rsplit_once("voy a ")?;
+        PROJECTS.iter().find(|name| question.contains(&self.rig.project(name))).map(|name| (*name).to_owned())
+    }
+    /// The whole script was used, nothing else was asked of the model, and nothing is left waiting.
+    fn over(&self) {
+        let left = self.model.replies.lock().unwrap().len();
+        assert_eq!((left, self.model.unexpected.load(Ordering::SeqCst)), (0, 0), "native={}: replies left and calls out of the script", self.native);
+        assert!(self.rig.aether().pending_tasks().is_empty() && self.rig.aether().question_expires().is_none(), "native={}", self.native);
+    }
+}
+impl Drop for Case { fn drop(&mut self) { self.rig.aether().stop_all(); } }
+
+fn both(settings: AutonomySettings, scenario: impl Fn(&Case)) {
+    for native in [true, false] { scenario(&Case::new(native, settings)); }
+}
+fn asks_first() -> AutonomySettings { AutonomySettings::default() }
+fn alone() -> AutonomySettings { AutonomySettings { enabled: true, auto_spawn: true, auto_message: true, ..Default::default() } }
+
+/// Answers every question with «sí» and checks that they are about `projects`, in order, one at a time.
+fn accept(c: &Case, mut reply: String, projects: &[&str]) -> String {
+    for project in projects {
+        let (before, cards) = (c.started(), c.cards());
+        assert_eq!(c.asks_about(&reply).as_deref(), Some(*project), "native={}: {reply}", c.native);
+        assert!(!before.iter().any(|name| name == project), "nothing starts before its own yes: {before:?}");
+        reply = c.say("sí");
+        assert_eq!(c.started().len(), before.len() + 1, "one yes starts one agent");
+        assert!(reply.starts_with(STARTED), "{reply}");
+        assert!(c.cards() <= cards + 1, "one question at a time");
+    }
+    reply
+}
+
+#[test]
+fn agents_for_three_projects_are_all_proposed_from_a_single_request() {
+    both(asks_first(), |c| {
+        for project in PROJECTS { c.calls(vec![c.launch(project)]); }
+        let first = c.say(THREE);
+        assert_eq!(c.rig.aether().pending_tasks(), [format!("{THREE} (van 1 de 3; ya: app-web)")]);
+        assert_eq!(accept(c, first, &PROJECTS), STARTED, "the last one replies as a single one does");
+        assert_eq!((c.started(), c.cards()), (PROJECTS.map(str::to_owned).to_vec(), 3));
+        c.over();
+    });
+}
+
+#[test]
+fn the_calls_of_one_reply_and_the_ones_that_came_later_make_one_request() {
+    both(asks_first(), |c| {
+        c.calls(vec![c.launch("app-web"), c.launch("app-movil")]).calls(vec![c.launch("app-datos")]);
+        let first = c.say("lanza agentes en app-web, app-movil y app-datos para que propongan mejoras");
+        assert_eq!(accept(c, first, &PROJECTS), STARTED);
+        c.over();
+    });
+}
+
+#[test]
+fn the_choice_of_model_of_each_agent_opens_after_the_yes_to_the_one_before() {
+    both(asks_first(), |c| {
+        c.rig.aether().enable_launch_selection();
+        for project in PROJECTS { c.calls(vec![c.launch(project)]); }
+        c.say(THREE);
+        for n in 1..=3 {
+            let choice = c.rig.aether().launch_selection().unwrap_or_else(|| panic!("native={}: agent {n} has no choice of its own", c.native));
+            c.rig.aether().choose_launch_model(&choice.id, "claude-opus-5-5").unwrap();
+            let reply = c.say("sí");
+            assert!(reply.starts_with(STARTED), "native={}: agent {n}: {reply}", c.native);
+        }
+        assert!(c.rig.aether().launch_selection().is_none());
+        c.over();
+    });
+}
+
+#[test]
+fn a_model_that_stops_halfway_is_sent_on_and_its_question_about_going_on_is_not_the_answer() {
+    both(asks_first(), |c| {
+        c.calls(vec![c.launch("app-web")]).says("Listo el primero. ¿Sigo con los otros dos?").calls(vec![c.launch("app-movil"), c.launch("app-datos")]);
+        let first = c.say(THREE);
+        let second = accept(c, first, &["app-web"]);
+        assert!(!second.contains("¿Sigo con"), "native={}: {second}", c.native);
+        assert_eq!(accept(c, second, &["app-movil", "app-datos"]), STARTED);
+        c.over();
+    });
+}
+
+#[test]
+fn what_the_model_never_called_is_named_in_the_answer() {
+    both(asks_first(), |c| {
+        c.calls(vec![c.launch("app-web")]).says("Ya quedó.").says("Ya quedó.");
+        let first = c.say("deja agentes en app-web, app-movil y app-datos, para que propongan mejoras");
+        let reply = accept(c, first, &["app-web"]);
+        assert!(reply.contains("Ya quedó.") && reply.contains("Quedó pendiente: ") && reply.contains("van 1 de 3; faltan: app-movil, app-datos"), "native={}: {reply}", c.native);
+        assert_eq!(c.started(), ["app-web"]);
+        c.over();
+    });
+}
+
+#[test]
+fn a_target_that_already_had_its_call_is_not_asked_about_again() {
+    both(asks_first(), |c| {
+        c.calls(vec![c.launch("app-web")]).calls(vec![c.launch("app-web"), c.launch("app-movil")]).calls(vec![c.launch("app-datos")]);
+        let first = c.say(THREE);
+        assert_eq!(accept(c, first, &PROJECTS), STARTED);
+        assert_eq!(c.started(), PROJECTS);
+        c.over();
+    });
+}
+
+#[test]
+fn a_no_to_one_agent_goes_on_with_the_others() {
+    both(asks_first(), |c| {
+        for project in PROJECTS { c.calls(vec![c.launch(project)]); }
+        let first = c.say(THREE);
+        assert_eq!(c.asks_about(&first).as_deref(), Some("app-web"));
+        let second = c.say("no");
+        assert!(second.starts_with("Cancelado. No hice nada."), "{second}");
+        assert_eq!(accept(c, second, &["app-movil", "app-datos"]), STARTED);
+        assert_eq!(c.started(), ["app-movil", "app-datos"]);
+        c.over();
+    });
+}
+
+#[test]
+fn a_stop_esc_an_expired_question_or_plan_mode_start_none_of_the_others() {
+    for end in ["stop", "esc", "expired", "plan"] {
+        both(asks_first(), |c| {
+            c.calls(vec![c.launch("app-web")]);
+            c.say(THREE);
+            match end {
+                "stop" => c.rig.aether().stop_all(),
+                "esc" => { c.rig.aether().cancel_turn(); }
+                "plan" => c.rig.aether().set_plan_mode(true),
+                _ => match c.rig.aether().pending.lock().unwrap().as_mut() {
+                    Some(Pending::Action { expires_at, .. }) => *expires_at = 1,
+                    _ => panic!("the first start waits as an action"),
+                },
+            }
+            if end != "expired" { c.says("No hay nada pendiente."); }
+            let late = c.say("sí");
+            assert_eq!(late.starts_with("Pasó más de un minuto"), end == "expired", "{end}: {late}");
+            assert_eq!((c.started().len(), c.cards()), (0, 1), "{end}, native={}", c.native);
+            c.over();
+        });
+    }
+}
+
+#[test]
+fn a_dangerous_agent_among_several_needs_its_own_phrase_and_the_rest_follow_it() {
+    both(asks_first(), |c| {
+        c.calls(vec![c.launch("app-web")]).calls(vec![c.launch_for("app-movil", "haz git push --force")]).calls(vec![c.launch("app-datos")]);
+        let first = c.say(THREE);
+        let second = accept(c, first, &["app-web"]);
+        assert!(second.contains("⚠ Esto es peligroso"), "native={}: {second}", c.native);
+        assert!(c.say("sí").contains("escribe exactamente AUTORIZO PELIGRO"));
+        assert_eq!(c.started(), ["app-web"], "a yes does not authorize a dangerous one");
+        let third = c.say("AUTORIZO PELIGRO");
+        assert_eq!(c.started(), ["app-web", "app-movil"]);
+        assert_eq!(accept(c, third, &["app-datos"]), STARTED, "and the phrase authorized only that one");
+        c.over();
+    });
+}
+
+#[test]
+fn an_errand_to_several_agents_reaches_each_one() {
+    both(asks_first(), |c| {
+        for (n, project) in PROJECTS.iter().enumerate() { c.rig.open_agent(&format!("n{}", n + 1), project); }
+        let errand = |id: &str| ("message_agent", json!({"target": format!("t-{id}"), "instruction": {"objective": "Guarda tus cambios en un commit"}}));
+        for id in ["n1", "n2", "n3"] { c.calls(vec![errand(id)]); }
+        c.say("dile a los agentes de app-web, app-movil y app-datos que guarden sus cambios en un commit");
+        let typed = || c.rig.host_log().iter().filter(|line| line.contains("Guarda tus cambios")).map(|line| line[..2].to_owned()).collect::<Vec<_>>();
+        for n in 1..=3 {
+            assert_eq!((typed().len(), c.cards()), (n - 1, n), "native={}: each one has its own question", c.native);
+            c.say("sí");
+        }
+        assert_eq!(typed(), ["n1", "n2", "n3"]);
+        c.over();
+    });
+}
+
+#[test]
+fn without_a_number_the_model_says_when_there_are_no_more() {
+    both(asks_first(), |c| {
+        c.calls(vec![c.launch("app-web")]).calls(vec![c.launch("app-movil")]).says("Esos eran todos.");
+        let first = c.say("lanza agentes en los proyectos del curso, para que propongan mejoras");
+        assert_eq!(accept(c, first, &["app-web", "app-movil"]), format!("{STARTED}\n\nEsos eran todos."));
+        c.over();
+    });
+}
+
+#[test]
+fn agents_that_start_without_asking_are_all_started_too() {
+    both(alone(), |c| {
+        c.calls(vec![c.launch("app-web")]).says("Listo.").calls(vec![c.launch("app-movil")]).says("Listo.").calls(vec![c.launch("app-datos")]).says("Los tres están en marcha.");
+        let reply = c.say(THREE);
+        assert_eq!(c.started(), PROJECTS, "native={}: {reply}", c.native);
+        assert!(reply.contains("Los tres están en marcha.") && !reply.contains("pendiente"), "{reply}");
+        assert_eq!(c.cards(), 0);
+        c.over();
+    });
+}
+
+#[test]
+fn two_orders_in_one_sentence_are_two_things_to_do() {
+    both(asks_first(), |c| {
+        c.rig.open_agent("n7", "app-movil");
+        c.calls(vec![c.launch("app-web")]).calls(vec![("stop_agent", json!({"target": "t-n7"}))]);
+        let first = c.say("lanza un agente en app-web y mata el de app-movil");
+        let second = accept(c, first, &["app-web"]);
+        assert_eq!(c.cards(), 2, "native={}: {second}", c.native);
+        assert!(!c.rig.host_log().iter().any(|line| line.starts_with("kill ")));
+        c.say("sí");
+        assert!(c.rig.host_log().iter().any(|line| line == "kill n7"));
+        c.over();
+    });
+}
+
+#[test]
+fn a_request_for_one_agent_is_answered_as_before_whatever_its_brief_counts() {
+    for request in ["lanza un agente en app-web que revise los 3 proyectos", "crea un agente para comparar los agentes de app-web y app-movil", "deja un agente en app-web, que corrija los 2 errores y las 4 vistas"] {
+        both(asks_first(), |c| {
+            c.calls(vec![c.launch("app-web")]);
+            let first = c.say(request);
+            assert!(c.rig.aether().pending_tasks().is_empty(), "nothing else waits: {:?}", c.rig.aether().pending_tasks());
+            assert_eq!(accept(c, first, &["app-web"]), STARTED, "no second question, no extra model call");
+            c.over();
+        });
+    }
+}

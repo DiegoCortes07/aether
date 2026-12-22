@@ -9,6 +9,7 @@
 //! The backlog belongs to the question it was kept behind (`Aether::question_identity`): the answer to any other
 //! question never runs it. An answer after the question ran out, a message that is neither yes nor no, a new model turn, «parar todo», `forget` and a new or
 //! compacted conversation drop it.
+use super::several::{self, Asked, Family, Several};
 use super::*;
 use std::collections::VecDeque;
 
@@ -470,6 +471,10 @@ pub(super) enum StepKind {
 pub(super) struct PlanStep {
     pub(super) text: String,
     pub(super) kind: StepKind,
+    /// What its words ask of agents: one call does not attend a step for several.
+    agents: Option<Asked>,
+    /// All the request asks, in a single clause: no plan until a call attends it, so a turn that makes none is as before.
+    latent: bool,
 }
 
 impl PlanStep {
@@ -477,10 +482,66 @@ impl PlanStep {
         let text = step_full(item);
         if text.is_empty() { return None; }
         let kind = classify_step(&text);
-        Some(Self { text, kind })
+        let agents = if kind == StepKind::Action { several::asks(&text).into_iter().next().map(|(_, asked)| asked) } else { None };
+        // «Actualiza las dependencias en los 3 proyectos» is done by any action.
+        let agents = agents.filter(|asked| !matches!(asked, Asked::Several(several) if several.is_loose()));
+        Some(Self { text, kind, agents, latent: false })
     }
 
-    pub(super) fn label(&self) -> String { step_label(&self.text) }
+    /// A clause that asks agents for two things («lanza uno en A y mata el de B») is two steps.
+    fn split(self) -> Vec<Self> {
+        if self.kind != StepKind::Action { return vec![self]; }
+        let asks = several::asks(&self.text);
+        if asks.len() < 2 { return vec![self]; }
+        asks.into_iter().map(|(text, asked)| Self { text, kind: StepKind::Action, agents: Some(asked), latent: false }).collect()
+    }
+
+    /// What the only clause of a request asks of agents, when one call cannot attend it all.
+    fn latent(request: &str) -> Vec<Self> {
+        let words: String = match classify_request_shape(request) {
+            RequestShape::Plain(text) | RequestShape::WithMaterial { instruction: text } => text.chars().take(STEP_FULL_CHARS).collect(),
+            RequestShape::PastedDocument => return Vec::new(),
+        };
+        let asks = several::asks(&words);
+        if asks.len() < 2 && !matches!(asks.first(), Some((_, Asked::Several(_)))) { return Vec::new(); }
+        asks.into_iter().take(MAX_STEPS_QUEUED).map(|(text, asked)| Self { text: step_full(&text), kind: StepKind::Action, agents: Some(asked), latent: true }).collect()
+    }
+
+    fn several(&self) -> Option<&Several> {
+        match &self.agents { Some(Asked::Several(several)) => Some(several), _ => None }
+    }
+
+    fn several_mut(&mut self) -> Option<&mut Several> {
+        match &mut self.agents { Some(Asked::Several(several)) => Some(several), _ => None }
+    }
+
+    /// Whether `call` can be what this action step asks for.
+    fn may(&self, call: &Call) -> bool {
+        let family = Family::of(&call.tool);
+        match &self.agents {
+            Some(Asked::Several(several)) => several.takes(call),
+            Some(asked) => family.map_or(!self.latent, |family| asked.fits(family)),
+            None => true,
+        }
+    }
+
+    /// How many calls it still needs.
+    fn left(&self) -> usize { self.several().map_or(1, Several::missing) }
+
+    /// How many of its agents had no call yet, after others of them did.
+    fn owed(&self) -> usize { self.several().map_or(0, Several::owed) }
+
+    pub(super) fn label(&self) -> String {
+        let progress = clean(&self.several().map(Several::progress).unwrap_or_default(), TASK_CHARS / 2);
+        if progress.is_empty() { return step_label(&self.text); }
+        format!("{} ({progress})", clean(&self.text, TASK_CHARS - progress.chars().count() - 3).trim())
+    }
+
+    /// The whole step for the model, with what is done of it.
+    fn full(&self) -> String {
+        let progress = self.several().map(Several::progress).unwrap_or_default();
+        if progress.is_empty() { self.text.clone() } else { format!("{} ({progress})", self.text) }
+    }
 }
 
 fn clean_clause(text: &str) -> &str {
@@ -802,8 +863,12 @@ pub(super) fn decompose_request(request: &str) -> Vec<PlanStep> {
     }
 }
 
+/// The calls that only make room for agents: what the user asked is still to do after them.
+const PREPARES: [&str; 2] = ["add_root", "create_project"];
+
 /// Ordered plan tracker shared by native and envelope turns. A proposal replaces the plan;
 /// calling an action attends the first Action step without deleting an earlier Reply step.
+/// A step for several agents stays until each one had its own call (`several.rs`).
 #[derive(Clone, Default)]
 pub(super) struct PlanTracker {
     steps: Vec<PlanStep>,
@@ -812,11 +877,17 @@ pub(super) struct PlanTracker {
 impl PlanTracker {
     pub(super) fn from_request(request: &str) -> Self {
         let steps = decompose_request(request);
-        if steps.len() > 1 { Self { steps } } else { Self::default() }
+        // The pair form has its own recovery (`MissingAgent`).
+        if paired_agent_scopes(request).is_some() { return if steps.len() > 1 { Self { steps: steps.into_iter().map(|s| PlanStep { agents: None, ..s }).collect() } } else { Self::default() }; }
+        if steps.len() < 2 { return Self { steps: PlanStep::latent(request) }; }
+        Self { steps: steps.into_iter().flat_map(PlanStep::split).take(MAX_STEPS_QUEUED).collect() }
     }
 
+    /// The plan of a new turn: what its calls attend is counted apart from what earlier turns did.
     pub(super) fn from_steps(steps: Vec<PlanStep>) -> Self {
-        Self { steps: steps.into_iter().take(MAX_STEPS_QUEUED).collect() }
+        let mut steps: Vec<PlanStep> = steps.into_iter().take(MAX_STEPS_QUEUED).collect();
+        steps.iter_mut().filter_map(PlanStep::several_mut).for_each(Several::new_turn);
+        Self { steps }
     }
 
     pub(super) fn from_strings(items: impl IntoIterator<Item = String>) -> Self {
@@ -825,16 +896,21 @@ impl PlanTracker {
     }
 
     pub(super) fn replace(&mut self, steps: &[String]) {
-        self.steps = steps.iter().filter_map(|s| PlanStep::new(s)).take(MAX_STEPS_QUEUED).collect();
+        let declared: Vec<PlanStep> = steps.iter().filter_map(|s| PlanStep::new(s)).take(MAX_STEPS_QUEUED).collect();
+        // The user's own count stands when the model lists less than what is left of it.
+        let left: usize = self.steps.iter().map(PlanStep::left).sum();
+        let short = declared.len() < left && !declared.iter().any(|s| s.several().is_some());
+        if short && self.steps.iter().any(|s| s.several().is_some()) { return; }
+        self.steps = declared;
     }
 
-    pub(super) fn is_empty(&self) -> bool { self.steps.is_empty() }
+    fn shown(&self) -> impl Iterator<Item = &PlanStep> { self.steps.iter().filter(|s| !s.latent) }
+
+    pub(super) fn is_empty(&self) -> bool { self.shown().next().is_none() }
 
     pub(super) fn steps(&self) -> &[PlanStep] { &self.steps }
 
-    pub(super) fn labels(&self) -> Vec<String> { self.steps.iter().map(PlanStep::label).collect() }
-
-    pub(super) fn full_texts(&self) -> Vec<String> { self.steps.iter().map(|s| s.text.clone()).collect() }
+    pub(super) fn labels(&self) -> Vec<String> { self.shown().map(PlanStep::label).collect() }
 
     /// A prose/answer step explicitly requested BEFORE a subsequent action step («dime X, y luego crea un agente»).
     pub(super) fn preceding_reply(&self) -> Option<&PlanStep> {
@@ -864,21 +940,84 @@ impl PlanTracker {
         if call.tool == "run_command" && self.steps.first().is_some_and(|s| s.kind == StepKind::Read) {
             return Some(self.steps.remove(0).label());
         }
-        let pos = self.steps.iter().position(|s| s.kind == StepKind::Action)
-            .or_else(|| (call.tool == "run_command").then(|| self.steps.iter().position(|s| s.kind == StepKind::Read)).flatten())?;
-        Some(self.steps.remove(pos).label())
+        let action = |s: &PlanStep| s.kind == StepKind::Action;
+        let Some(pos) = self.steps.iter().position(|s| action(s) && s.may(call)).or_else(|| self.steps.iter().position(|s| action(s) && !s.latent && s.several().is_none())) else {
+            let read = (call.tool == "run_command").then(|| self.steps.iter().position(|s| s.kind == StepKind::Read)).flatten()?;
+            return Some(self.steps.remove(read).label());
+        };
+        let shown = !self.steps[pos].latent;
+        self.steps.iter_mut().for_each(|s| s.latent = false);
+        if let Some(several) = self.steps[pos].several_mut() {
+            let again = several.started();
+            several.attend(call);
+            let (told, complete) = (again && several.tells_each(), several.complete());
+            // «2 agentes, el primero…; luego un agente que…»: the later step is one of the ones already counted.
+            let one = told.then(|| self.steps.iter().skip(pos + 1).position(|s| matches!(s.agents, Some(Asked::One(_))) && s.may(call))).flatten();
+            let later = one.map(|i| self.steps.remove(pos + 1 + i).label());
+            if !complete { return later; }
+        }
+        let label = self.steps.remove(pos).label();
+        shown.then_some(label)
     }
 
+    /// What is left once `asking` put its question and `later`, the calls of the same reply, wait behind it.
     pub(super) fn after_ask_steps(mut self, asking: &Call, later: &[Call]) -> Vec<PlanStep> {
-        self.attend_call(asking);
-        for call in later.iter().filter(|c| !READ_ONLY_TOOLS.contains(&c.tool.as_str())) {
-            self.attend_call(call);
+        if PREPARES.contains(&asking.tool.as_str()) { self.steps.iter_mut().for_each(|s| s.latent = false); }
+        if !(PREPARES.contains(&asking.tool.as_str()) && self.steps.iter().all(|s| s.agents.is_some())) { self.attend_call(asking); }
+        for (i, call) in later.iter().filter(|c| !READ_ONLY_TOOLS.contains(&c.tool.as_str())).enumerate() {
+            // One past the queue is not going to be asked: the model has to call it again.
+            let queued = i < MAX_QUEUED;
+            if queued || !self.steps.iter().any(|s| s.several().is_some_and(|several| several.takes(call))) { self.attend_call(call); }
         }
+        self.steps.retain(|s| !s.latent && !s.several().is_some_and(Several::settled));
         self.steps
     }
 
+    /// The same, with what the model itself lists as left: its list stands when it leaves out nothing of the user's.
+    pub(super) fn after_ask_declared(self, asking: &Call, later: &[Call], declared: &[String]) -> Vec<PlanStep> {
+        let mut left = Self { steps: self.after_ask_steps(asking, later) };
+        if !declared.is_empty() { left.replace(declared); }
+        left.steps
+    }
+
+    /// The calls that came with `asking` and wait behind it, without the ones for a target that already had its own.
+    pub(super) fn without_repeats(&self, asking: &Call, later: &[Call]) -> Vec<Call> {
+        let mut plan = self.clone();
+        plan.attend_call(asking);
+        later.iter().filter(|call| {
+            let repeated = plan.repeats(call);
+            if !repeated { plan.attend_call(call); }
+            !repeated
+        }).cloned().collect()
+    }
+
+    /// A call for an agent of the plan was refused: that one is still to do.
+    pub(super) fn refuse(&mut self, call: &Call) {
+        if let Some(several) = self.steps.iter_mut().filter_map(PlanStep::several_mut).find(|several| several.takes(call)) { several.refuse(call); }
+    }
+
+    /// Its target already had a call of its own in this request.
+    pub(super) fn repeats(&self, call: &Call) -> bool {
+        self.steps.iter().filter_map(PlanStep::several).any(|several| several.takes(call) && several.repeats(call))
+    }
+
+    /// How many agents of the request had no call of their own yet, after others of it did.
+    pub(super) fn agents_left(&self) -> usize { self.steps.iter().map(PlanStep::owed).sum() }
+
+    /// The steps they belong to, for the user.
+    pub(super) fn owed_labels(&self) -> Vec<String> { self.steps.iter().filter(|s| s.owed() > 0).map(PlanStep::label).collect() }
+
+    /// How many more launches the user's own words justify.
+    pub(super) fn launches_left(&self) -> usize { self.steps.iter().filter_map(PlanStep::several).map(Several::launches_left).sum() }
+
+    /// The model ended its turn: without a number of agents, it is the one to say that there are no more. The first time
+    /// one alone is not enough for «los agentes»; `last` takes its word.
+    pub(super) fn close(&mut self, last: bool) {
+        self.steps.retain(|s| !s.several().is_some_and(|several| several.closed() || (last && several.started() && !several.counted())));
+    }
+
     pub(super) fn has_unattended_action_or_read(&self) -> bool {
-        self.steps.iter().any(|s| matches!(s.kind, StepKind::Action | StepKind::Read))
+        self.shown().any(|s| matches!(s.kind, StepKind::Action | StepKind::Read))
     }
 
     pub(super) fn into_steps(self) -> Vec<PlanStep> { self.steps }
@@ -912,9 +1051,30 @@ fn bounded_labels(items: impl IntoIterator<Item = String>, limit: usize) -> Vec<
     labels
 }
 
-pub(super) fn steps_seed(steps: &[String]) -> String {
-    format!("[AETHER] Quedan tareas pendientes de la petición del usuario: {}. Continúa ahora con la siguiente en orden.\n", steps.join("; "))
+pub(super) fn steps_seed(steps: &[PlanStep]) -> String {
+    let texts: Vec<String> = steps.iter().filter(|s| !s.latent).map(PlanStep::full).collect();
+    let each = if steps.iter().any(|s| s.several().is_some()) { SEVERAL_SEED } else { "" };
+    format!("[AETHER] Quedan tareas pendientes de la petición del usuario: {}. Continúa ahora con la siguiente en orden.\n{each}", texts.join("; "))
 }
+
+/// The model's own list of what is left, written after its calls, without the ones those calls already are.
+pub(super) fn not_called(mut declared: Vec<String>, asking: &Call, later: &[Call]) -> Vec<String> {
+    for call in std::iter::once(asking).chain(later) {
+        if let Some(i) = declared.iter().position(|step| several::is_about(step, call)) { declared.remove(i); }
+    }
+    declared
+}
+
+/// What the user reads when the turn ends with something of the request undone.
+pub(super) fn left_undone(said: &str, labels: &[String]) -> String {
+    if labels.is_empty() { said.to_owned() } else { format!("{said}\n\nQuedó pendiente: {}.", labels.join("; ")) }
+}
+
+/// Said with a step for several agents.
+const SEVERAL_SEED: &str = "[AETHER] El usuario pidió varios agentes y cada llamada atiende a uno. Haz ahora todas las llamadas que faltan, una por agente y todas en esta misma respuesta. No repitas las que ya van ni preguntes si sigues: cada una ya pide su confirmación. Si no falta ninguno, dilo en una frase; pregunta solo por un dato que de verdad te falte.\n";
+
+/// What a second call for the same target gets instead of another question to the user.
+pub(super) const REPEATED_TARGET: &str = "ese destino ya tuvo su llamada en este pedido. No la repitas: haz las que faltan o responde.";
 
 /// Recover only a directly requested pair with two distinct, identifiable scopes. A bare count,
 /// a quoted command, and prose about an earlier launch are not enough to open another card.
@@ -1268,9 +1428,9 @@ impl Backlog {
 
     /// Edits hand concrete calls back to the model too. Count those ahead of the textual steps so reissuing
     /// one of them does not consume a later clause that has yet to get a call of its own.
-    pub(super) fn edit_remaining_steps(&self) -> Vec<String> {
+    pub(super) fn edit_remaining_steps(&self) -> Vec<PlanStep> {
         if !self.has_steps() { return Vec::new(); }
-        self.calls.iter().chain(&self.overflow).take(MAX_QUEUED).map(call_label).chain(self.steps.iter().map(|s| s.text.clone())).collect()
+        self.calls.iter().chain(&self.overflow).take(MAX_QUEUED).filter_map(|call| PlanStep::new(&call_label(call))).chain(self.steps.iter().cloned()).collect()
     }
 
     fn should_continue(&self, ran: bool) -> bool {
@@ -1619,8 +1779,14 @@ impl Aether {
                 .map_or(ToolGate::Normal, ToolGate::Pair)
         };
         let limit = CONTINUE_STEPS;
+        let left: Vec<String> = remaining_steps.iter().map(PlanStep::label).collect();
         match self.think_with_origin(&backlog.request, user_limit, history, session_id, engine, backlog.profile.as_deref(), seeds, remaining_steps, limit, false, None, None, backlog.original.as_deref(), gate) {
             Ok(continued) if !continued.is_empty() => format!("{reply}\n\n{continued}"),
+            Err(e) if !left.is_empty() && missing.is_none() && !stopped() => {
+                self.publish_tasks(Vec::new());
+                let note = self.finish_turn(&left_undone(&format!("No pude seguir con el resto del pedido: {}", clean(&e.message, 200)), &left), save_transcript);
+                format!("{reply}\n\n{note}")
+            }
             _ => {
                 self.publish_tasks(Vec::new());
                 if let Some(agent) = missing.filter(|_| !stopped()) {

@@ -218,6 +218,8 @@ pub(super) struct NativeInput<'a> {
     pub gate: backlog::OwnedToolGate,
     /// Whether this turn is already a continuation (disables automatic post-tool nudge loops).
     pub continuing: bool,
+    /// How many agents of the request were left when the model was last sent on with them.
+    pub sent_on: Option<usize>,
     /// Turn cap passed to the provider (`NATIVE_MAX_TURNS` normally, smaller for bounded continuations).
     pub max_turns: u32,
 }
@@ -228,6 +230,8 @@ struct Asked {
     call: Call,
     /// What the model called after it, in order: `Backlog::after_ask` keeps the acting ones behind the question.
     later: Vec<Call>,
+    /// What the model listed as left after them, in the same message.
+    declared: Vec<String>,
     /// When the question was made.
     at: Instant,
     /// The research card: like the envelope loop, the turn ends on it and nothing waits behind it.
@@ -265,7 +269,9 @@ struct Guardrails {
 impl Guardrails {
     /// Why the envelope loop would skip this call, in its words as a tool result; `None` when it runs.
     fn skip(&mut self, call: &Call, aether: &Aether) -> Option<String> {
-        let why = if self.reads.already_read(call) {
+        let why = if self.plan.repeats(call) {
+            format!("{} -> not run: {}", super::clean(&call.tool, 30), backlog::REPEATED_TARGET)
+        } else if self.reads.already_read(call) {
             aether.skipped(|t| t.already_read += 1);
             REPEATED_READ_RESULT.to_owned()
         } else if let Some(why) = self.failed_git.blocked(call) {
@@ -287,7 +293,7 @@ impl Guardrails {
 
     /// What a dispatched call returned, remembered the way the envelope loop remembers it.
     fn record(&mut self, call: &Call, text: &str) -> Option<String> {
-        let attended = if !text.starts_with("refused: ") { self.plan.attend_call(call) } else { None };
+        let attended = if text.starts_with("refused: ") { self.plan.refuse(call); None } else { self.plan.attend_call(call) };
         self.reads.record(call, text);
         self.failed_git.record(call, text);
         self.missing_sessions.record(call, text);
@@ -418,7 +424,7 @@ impl TurnTools {
         let topic = research::intent_topic(request);
         let question = self.aether.propose_web_search(&topic, &self.aether.assistant.engine_snapshot());
         let call = Call { tool: research::INTENT.to_owned(), args: json!({}) };
-        self.asked.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(Asked { question, call, later: Vec::new(), at: Instant::now(), intent: true });
+        self.asked.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(Asked { question, call, later: Vec::new(), declared: Vec::new(), at: Instant::now(), intent: true });
         self.cancel.store(true, Ordering::SeqCst);
         (ASKED_RESULT.to_owned(), false)
     }
@@ -455,24 +461,26 @@ impl TurnTools {
         (text, false)
     }
 
-    fn propose_tasks(&self, args: &Value) -> (String, bool) {
-        let Some(items) = args.get("tasks").and_then(Value::as_array) else {
-            return (format!("{PROPOSE_TASKS}: «tasks» debe ser una lista de textos"), true);
-        };
-        let Some(labels) = items.iter().map(|item| item.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>() else {
-            return (format!("{PROPOSE_TASKS}: cada paso debe ser un texto"), true);
-        };
+    /// The steps a `propose_tasks` lists, or why none of them serve.
+    fn listed_tasks(args: &Value) -> Result<Vec<String>, String> {
+        let items = args.get("tasks").and_then(Value::as_array).ok_or_else(|| format!("{PROPOSE_TASKS}: «tasks» debe ser una lista de textos"))?;
+        let labels = items.iter().map(|item| item.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>().ok_or_else(|| format!("{PROPOSE_TASKS}: cada paso debe ser un texto"))?;
         let tasks = backlog::clean_steps(labels);
-        if tasks.is_empty() {
-            return (format!("{PROPOSE_TASKS}: ningún paso sirve; no se mostró nada"), true);
-        }
-        let text = format!("Pasos registrados ({}).", tasks.len());
+        if tasks.is_empty() { Err(format!("{PROPOSE_TASKS}: ningún paso sirve; no se mostró nada")) } else { Ok(tasks) }
+    }
+
+    fn propose_tasks(&self, args: &Value) -> (String, bool) {
+        let tasks = match Self::listed_tasks(args) { Ok(tasks) => tasks, Err(why) => return (why, true) };
         // A failed-check continuation never changes the queue (the envelope loop's own rule).
         if self.delegation_only.is_none() {
-            self.guards.lock().unwrap_or_else(|e| e.into_inner()).plan.replace(&tasks);
-            self.aether.publish_tasks(tasks);
+            let labels = {
+                let plan = &mut self.guards.lock().unwrap_or_else(|e| e.into_inner()).plan;
+                plan.replace(&tasks);
+                plan.labels()
+            };
+            self.aether.publish_tasks(labels);
         }
-        (text, false)
+        (format!("Pasos registrados ({}).", tasks.len()), false)
     }
 }
 
@@ -519,6 +527,15 @@ impl mcp_rpc::ToolHost for TurnTools {
         self.idle.message.received();
         // The turn ends on the question: what the model still calls is not run, only remembered for the backlog.
         if let Some(asked) = self.asked.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            // The list of what is left, written in the message that asked: only an engine that says where its message ends tells it from a later one.
+            if name == PROPOSE_TASKS && !asked.intent && self.delegation_only.is_none() && self.idle.message.reported() {
+                let listed = Self::listed_tasks(&args);
+                self.end_after(asked);
+                return match listed {
+                    Ok(tasks) => { let text = format!("Pasos registrados ({}).", tasks.len()); asked.declared = tasks; (text, false) }
+                    Err(why) => (why, true),
+                };
+            }
             let queued = !asked.intent && self.delegation_only.is_none() && !super::READ_ONLY_TOOLS.contains(&name) && !is_presentation_tool(name) && name != research::INTENT;
             if queued { asked.later.push(Call { tool: name.to_owned(), args }); }
             self.end_after(asked);
@@ -626,9 +643,13 @@ impl TurnTools {
         let mut sources = self.sources.lock().unwrap_or_else(|e| e.into_inner());
         match self.aether.dispatch_call_with_origin(&call, &self.user, self.profile.as_deref(), self.delegation_only.as_deref(), self.budget, Some(&mut sources), self.original.as_deref()) {
             ToolOutcome::Result(text) => {
-                if let Some(label) = self.guards.lock().unwrap_or_else(|e| e.into_inner()).record(&call, &text) {
-                    self.aether.emit_console_block(|| super::ConsoleMessage::StepAttended(label));
-                }
+                let (attended, left) = {
+                    let mut guards = self.guards.lock().unwrap_or_else(|e| e.into_inner());
+                    (guards.record(&call, &text), if guards.plan.agents_left() > 0 { guards.plan.labels() } else { Vec::new() })
+                };
+                if let Some(label) = attended { self.aether.emit_console_block(|| super::ConsoleMessage::StepAttended(label)); }
+                // Some of several agents are at work: the user sees how many are left.
+                if !left.is_empty() && self.delegation_only.is_none() { self.aether.publish_tasks(left); }
                 let refused = text.starts_with("refused: ");
                 // Only a real dispatch result counts. A skipped or out-of-order
                 // call neither spends the correction nor clears an existing refusal.
@@ -662,7 +683,7 @@ impl TurnTools {
                 // `dispatch_call` already stored the `Pending` and showed the card. The turn is told to stop before the
                 // model can read the result; the answer (a yes, or the phrase typed on the keyboard) is the user's.
                 let mut asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
-                self.end_after(asked.get_or_insert(Asked { question, call, later: Vec::new(), at: Instant::now(), intent: false }));
+                self.end_after(asked.get_or_insert(Asked { question, call, later: Vec::new(), declared: Vec::new(), at: Instant::now(), intent: false }));
                 (ASKED_RESULT.to_owned(), false)
             }
         }
@@ -678,6 +699,7 @@ enum NativeOutcome {
         remaining: Vec<backlog::PlanStep>,
         sources: response::Sources,
         committed: Vec<String>,
+        sent_on: Option<usize>,
     },
 }
 
@@ -914,13 +936,15 @@ impl Aether {
             // (the research card keeps nothing behind it, as in the envelope loop).
             if !asked.intent {
                 let plan = std::mem::take(&mut host.guards.lock().unwrap_or_else(|e| e.into_inner()).plan);
-                let remaining = plan.after_ask_steps(&asked.call, &asked.later);
+                let later = plan.without_repeats(&asked.call, &asked.later);
+                let declared = backlog::not_called(asked.declared, &asked.call, &later);
+                let remaining = plan.after_ask_declared(&asked.call, &later, &declared);
                 let unrun = std::mem::take(&mut *host.unrun.lock().unwrap_or_else(|e| e.into_inner()));
                 let is_pair_gate = matches!(input.gate, backlog::OwnedToolGate::PairRecover(_) | backlog::OwnedToolGate::PairNoMoreLaunches);
                 self.keep_backlog(if missing_agent.is_some() {
                     None
                 } else {
-                    backlog::Backlog::after_ask_steps(input.user, input.profile, &asked.call, &asked.later, &unrun, &remaining, true).map(|b| {
+                    backlog::Backlog::after_ask_steps(input.user, input.profile, &asked.call, &later, &unrun, &remaining, true).map(|b| {
                         let b = b.with_original(original).from_native_turn();
                         if is_pair_gate { b.without_more_launches() } else { b }
                     })
@@ -1032,12 +1056,16 @@ impl Aether {
                 if input.delegation_only.is_some() { return NativeOutcome::Done(Ok(String::new())); }
                 // One-shot continuation when tools ran without confirmation (e.g. hide_agent / auto_create / reads)
                 // and unattended steps remain from the user's request or propose_tasks.
-                let remaining = std::mem::take(&mut host.guards.lock().unwrap_or_else(|e| e.into_inner()).plan);
-                if allow_nudge && closing.is_none() && !input.continuing && !ran_out && !stopped_by_user && !self.plan.load(Ordering::SeqCst)
-                    && host.calls.load(Ordering::SeqCst) > 0 && options.is_empty()
+                let mut remaining = std::mem::take(&mut host.guards.lock().unwrap_or_else(|e| e.into_inner()).plan);
+                remaining.close(input.sent_on.is_some());
+                // The user already asked for every agent, so leaving some is no answer and neither is asking whether to go on.
+                // Only while each time does more of them than the one before.
+                let agents_left = remaining.agents_left();
+                let owed = turn.is_some() && agents_left > 0 && input.sent_on != Some(agents_left);
+                let chained = allow_nudge && !input.continuing && host.calls.load(Ordering::SeqCst) > 0 && options.is_empty()
                     && !answer.text.contains('?') && !remaining.is_empty()
-                    && (remaining.has_unattended_action_or_read() || !backlog::is_substantive_pre_ask_answer(&answer.text))
-                {
+                    && (remaining.has_unattended_action_or_read() || !backlog::is_substantive_pre_ask_answer(&answer.text));
+                if (owed || chained) && closing.is_none() && !ran_out && !stopped_by_user && !self.plan.load(Ordering::SeqCst) {
                     let mut tool_results = std::mem::take(&mut host.tool_log.lock().unwrap_or_else(|e| e.into_inner()).notes);
                     if !answer.text.trim().is_empty() {
                         let mut draft = input.draft.lock().unwrap_or_else(|e| e.into_inner());
@@ -1051,6 +1079,7 @@ impl Aether {
                         remaining: remaining.into_steps(),
                         sources,
                         committed,
+                        sent_on: if owed { Some(agents_left) } else { input.sent_on },
                     };
                 }
                 use super::portable::Route;
@@ -1077,6 +1106,7 @@ impl Aether {
                 let clean_completion = !answer.text.trim().is_empty() && host.listed.load(Ordering::SeqCst);
                 let mut said = if answer.text.trim().is_empty() { "No tengo nada que decir sobre eso.".to_owned() } else { answer.text };
                 said = super::unrun_note(said, &launches);
+                if closing.is_none() { said = backlog::left_undone(&said, &remaining.owed_labels()); }
                 if let Some(agent) = missing_agent {
                     said = format!("{said}\n\n{}", agent.note());
                 }
@@ -1388,6 +1418,7 @@ impl Aether {
         let draft = Arc::new(Mutex::new(Draft::default()));
         let unrun = Arc::new(Mutex::new(Vec::new()));
         let mut allow_nudge = !t.continuing;
+        let mut sent_on = None;
         let mut retried = false;
         let mut reduced_history = None;
         let mut refused_images = false;
@@ -1397,8 +1428,7 @@ impl Aether {
         // Neither failure may fall through into the envelope, which would replay the input.
         loop {
             let chain = if continuing && !remaining_steps.is_empty() {
-                let texts: Vec<String> = remaining_steps.iter().map(|s| s.text.clone()).collect();
-                backlog::steps_seed(&texts)
+                backlog::steps_seed(&remaining_steps)
             } else { String::new() };
             // The images in words for a model that does not see them: inside the budget, like everything else it reads.
             let seen = if sees || attached.is_empty() { String::new() } else { format!("\n{}\n", t.engine.image_text(native.id)) };
@@ -1462,6 +1492,7 @@ impl Aether {
                 remaining_steps: remaining_steps.clone(),
                 gate: gate.clone(),
                 continuing,
+                sent_on,
                 max_turns,
             };
             let outcome = self.native_turn_with_origin(&input, native.runner.as_ref(), IDLE_TIMEOUT, Some(&t), binding.as_mut(), allow_nudge, !continuing && !retried);
@@ -1490,7 +1521,8 @@ impl Aether {
                     retried = true;
                     reduced_history = reduced;
                 }
-                NativeOutcome::Continue { tool_results, remaining, sources: carried, committed } => {
+                NativeOutcome::Continue { tool_results, remaining, sources: carried, committed, sent_on: again } => {
+                    sent_on = again;
                     prior_committed.extend(committed);
                     sources = carried;
                     results.extend(tool_results);

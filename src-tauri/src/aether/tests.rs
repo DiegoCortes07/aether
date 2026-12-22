@@ -2742,16 +2742,22 @@ impl Terminals for Build {
         self.spawned.lock().unwrap().push((id.clone(), cwd.to_owned()));
         Ok(id)
     }
+    fn spawn_launch(&self, program: &str, cwd: &str, title: &str, _: &crate::terminal::protocol::LaunchOptions) -> Result<String, TermError> { self.spawn(program, cwd, title) }
 }
 
-struct Build2 { aether: Arc<Aether>, seq: Arc<Seq>, host: Arc<Build>, cmds: Arc<Cmds>, memory: Arc<Memory>, events: Arc<Mutex<Vec<AetherEvent>>>, root: std::path::PathBuf, store: Arc<EventStore> }
+pub(super) struct Build2 { aether: Arc<Aether>, seq: Arc<Seq>, host: Arc<Build>, cmds: Arc<Cmds>, memory: Arc<Memory>, events: Arc<Mutex<Vec<AetherEvent>>>, root: std::path::PathBuf, store: Arc<EventStore> }
 impl Drop for Build2 { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.root); } }
 impl Build2 {
     fn says(&self) -> Vec<String> { self.events.lock().unwrap().iter().filter_map(|e| if let AetherEvent::Say { text, .. } = e { Some(text.clone()) } else { None }).collect() }
-    fn project(&self, name: &str) -> String { let p = self.root.join(name); std::fs::create_dir_all(&p).unwrap(); p.to_string_lossy().into_owned() }
+    pub(super) fn project(&self, name: &str) -> String { let p = self.root.join(name); std::fs::create_dir_all(&p).unwrap(); p.to_string_lossy().into_owned() }
+    pub(super) fn aether(&self) -> &Arc<Aether> { &self.aether }
+    pub(super) fn sent(&self) -> Vec<AetherEvent> { self.events.lock().unwrap().clone() }
+    pub(super) fn host_log(&self) -> Vec<String> { self.host.log.lock().unwrap().clone() }
+    /// An agent that was already at work in a project.
+    pub(super) fn open_agent(&self, id: &str, name: &str) { self.host.spawned.lock().unwrap().push((id.to_owned(), self.project(name))); }
 }
 
-fn build(replies: Vec<String>, settings: AutonomySettings) -> Build2 {
+pub(super) fn build(replies: Vec<String>, settings: AutonomySettings) -> Build2 {
     let root = std::env::temp_dir().join(format!("agent-radar-aether-root-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&root).unwrap();
     let store = Arc::new(EventStore::new(100));

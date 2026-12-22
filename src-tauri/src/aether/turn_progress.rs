@@ -101,6 +101,8 @@ impl MessageCalls {
     /// A provider that reads the whole message before it runs any of its calls.
     pub(crate) fn complete(&self, calls: usize) { self.update(|s| *s = MessageState { written: calls, ..Default::default() }); }
     pub(crate) fn received(&self) { self.update(|s| s.received += 1); }
+    /// Whether the provider says which calls each message holds.
+    pub(crate) fn reported(&self) -> bool { self.state.lock().unwrap_or_else(|e| e.into_inner()).written > 0 }
 
     /// Holds an acting call until the model ended its message, so the question it raises finds the other calls written
     /// and the user keeps the whole minute to answer it. `stopped` ends the wait at once.

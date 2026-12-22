@@ -3157,8 +3157,7 @@ impl Aether {
                     // results, and it calls again what is still needed (never dispatched here too, or it would run twice).
                     let mut seeds = vec![seed];
                     seeds.extend(backlog.as_ref().map(backlog::Backlog::handover).unwrap_or_default());
-                    let remaining: Vec<backlog::PlanStep> = backlog.as_ref().map(backlog::Backlog::edit_remaining_steps).unwrap_or_default()
-                        .into_iter().filter_map(|s| backlog::PlanStep::new(&s)).collect();
+                    let remaining = backlog.as_ref().map(backlog::Backlog::edit_remaining_steps).unwrap_or_default();
                     let (request, profile, steps) = match backlog.as_ref().filter(|b| b.has_steps()) {
                         Some(b) => (b.request.as_str(), b.profile.as_deref(), backlog::CONTINUE_STEPS),
                         None => (user, None, 2),
@@ -3352,6 +3351,8 @@ impl Aether {
         };
         let continuing = !initial_results.is_empty();
         let (mut step_ran, mut chain_nudged) = (false, false);
+        // How many agents of the request were left when the model was last sent on with them.
+        let mut sent_on: Option<usize> = None;
         let mut results: Vec<String> = initial_results;
         let mut sources = response::Sources::default();
         // Results that no longer fit: the oldest are shortened first, and dropped whole only when that is not enough.
@@ -3601,8 +3602,7 @@ impl Aether {
             let retry = std::mem::take(&mut retry_note);
             let nudge = if !retry.is_empty() { retry.as_str() } else if nudged { LAUNCH_NUDGE } else { "" };
             let chain = if (continuing || chain_nudged) && !plan_tracker.is_empty() {
-                let texts = plan_tracker.full_texts();
-                backlog::steps_seed(&texts)
+                backlog::steps_seed(plan_tracker.steps())
             } else { String::new() };
             let autonomy = self.autonomy_prompt(session_id, &snapshot.terminals);
             let depth = if deep && !last { DEPTH_NOTE } else { "" };
@@ -3832,12 +3832,18 @@ impl Aether {
                     }
                 }
                 let said = if reply.say.trim().is_empty() { last_say.clone() } else { reply.say.clone() };
-                if reply.calls.is_empty() && !last && step_ran && !chain_nudged && !plan_tracker.is_empty()
-                    && !self.plan.load(Ordering::SeqCst) && !said.contains('?') && reply.choices().is_empty()
+                if reply.calls.is_empty() { plan_tracker.close(sent_on.is_some() || last); }
+                // The user already asked for every agent, so leaving some is no answer and neither is asking whether to go on.
+                // Only while each time does more of them than the one before.
+                let agents_left = plan_tracker.agents_left();
+                let owed = agents_left > 0 && sent_on != Some(agents_left);
+                if reply.calls.is_empty() && !last && !self.plan.load(Ordering::SeqCst)
+                    && (owed || (step_ran && !chain_nudged && !plan_tracker.is_empty() && !said.contains('?') && reply.choices().is_empty()))
                 {
                     chain_nudged = true;
+                    if owed { sent_on = Some(agents_left); }
                     // The nudge can be driven by the splitter or by model-declared tasks. Neither grants launch authority.
-                    chain_launch_limit = Some(backlog::explicit_chain_launches(user).max(1));
+                    chain_launch_limit = Some(backlog::explicit_chain_launches(user).max(1).max(launched + plan_tracker.launches_left()));
                     last_say = said;
                     self.publish_tasks(plan_tracker.labels());
                     continue;
@@ -3870,12 +3876,8 @@ impl Aether {
                 }
                 let said = if said.trim().is_empty() { "No tengo nada que decir sobre eso.".to_owned() } else { said };
                 let said = unrun_note(said, &unrun);
-                let remaining_labels = plan_tracker.labels();
-                let said = if (chain_nudged || continuing) && !remaining_labels.is_empty()
-                    && !said.contains('?') && reply.choices().is_empty()
-                {
-                    format!("{said}\n\nQuedó pendiente: {}.", remaining_labels.join("; "))
-                } else { said };
+                let asks_back = said.contains('?') || !reply.choices().is_empty();
+                let said = backlog::left_undone(&said, &if (chain_nudged || continuing) && !asks_back { plan_tracker.labels() } else { plan_tracker.owed_labels() });
                 let named = unrun.iter().any(|(tool, _)| LAUNCH_TOOLS.contains(&tool.as_str()));
                 let said = if announced && !named { format!("{}\n\n{NOT_LAUNCHED}", said.trim_end()) } else { said };
                 let said = if let Some(agent) = missing_agent { format!("{said}\n\n{}", agent.note()) } else { said };
@@ -3943,6 +3945,7 @@ impl Aether {
             let mut git_skipped = false;
             let mut session_skipped = false;
             let mut brake_skipped = false;
+            let mut target_skipped = false;
             let results_before = results.len();
             let mut read_consumed = false;
             // All calls in this batch were generated before the model could
@@ -3961,6 +3964,11 @@ impl Aether {
                     break;
                 }
                 if reads.already_read(call) { self.skipped(|t| t.already_read += 1); continue; }
+                if plan_tracker.repeats(call) {
+                    results.push(format!("[{step}.{}] {} -> not run: {}\n", i + 1, clean(&call.tool, 30), backlog::REPEATED_TARGET));
+                    target_skipped = true;
+                    continue;
+                }
                 // The same failure again would cost a whole step to say the same: the model is told, the call is not run.
                 if let Some(why) = failed_git.blocked(call) {
                     results.push(format!("[{step}.{}] {} -> not run: git already failed in this folder this turn ({why}). Do not repeat it: ask something else or answer with what you have.\n", i + 1, clean(&call.tool, 30)));
@@ -4007,7 +4015,7 @@ impl Aether {
                         if call.tool == "session_read" { text = self.note_focus(call, user, session_id, correction.as_ref(), text); }
                         let read_only = READ_ONLY_TOOLS.contains(&call.tool.as_str());
                         acted |= !read_only && !order_refused;
-                        if !text.starts_with("refused: ") {
+                        if text.starts_with("refused: ") { plan_tracker.refuse(call); } else {
                             step_ran = true;
                             if !read_only {
                                 if let Some(attended) = plan_tracker.attend_call(call) {
@@ -4067,12 +4075,8 @@ impl Aether {
                         // The turn ends on the question. What the reply still asked for after this call, and what the
                         // turn left refused, wait behind it (`backlog.rs`) instead of being dropped.
                         if delegation_only.is_none() {
-                            let later = &reply.calls[i + 1..];
-                            let remaining = if !declared.is_empty() {
-                                backlog::PlanTracker::from_strings(declared).into_steps()
-                            } else {
-                                plan_tracker.after_ask_steps(call, later)
-                            };
+                            let later = &plan_tracker.without_repeats(call, &reply.calls[i + 1..]);
+                            let remaining = plan_tracker.after_ask_declared(call, later, &declared);
                             // `plan_tracker` already decomposed the request at turn start (or received continuation steps),
                             // so an empty `remaining` means every step was attended and must not re-decompose `user`.
                             self.keep_backlog(if missing_agent.is_some() { None } else {
@@ -4102,7 +4106,7 @@ impl Aether {
             }
             if warning_due { results.push(format!("{}\n", turn_progress::WARNING)); }
             if !new_calls && activity.closing.is_none() {
-                results.push(if git_skipped { "[Git calls that already failed this turn were skipped; no new evidence was retrieved.]\n" } else if session_skipped { "[Sessions that no store had this turn were skipped; no new evidence was retrieved.]\n" } else if brake_skipped { "[Session pages over the per-session limit were skipped; no new evidence was retrieved.]\n" } else { "[Repeated session_read pages or ranged read_file calls were skipped; no new evidence was retrieved.]\n" }.into());
+                results.push(if git_skipped { "[Git calls that already failed this turn were skipped; no new evidence was retrieved.]\n" } else if session_skipped { "[Sessions that no store had this turn were skipped; no new evidence was retrieved.]\n" } else if brake_skipped { "[Session pages over the per-session limit were skipped; no new evidence was retrieved.]\n" } else if target_skipped { "[Calls for an agent that already had its own were skipped.]\n" } else { "[Repeated session_read pages or ranged read_file calls were skipped; no new evidence was retrieved.]\n" }.into());
                 // Give a different search or page a chance. Repeated blocked
                 // steps can never constitute evidence that work was completed.
                 if brake_warned {
