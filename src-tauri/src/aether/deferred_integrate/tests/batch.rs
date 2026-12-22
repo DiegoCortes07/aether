@@ -212,6 +212,18 @@ fn a_named_branch_that_cannot_go_in_is_refused_with_every_reason_at_once() {
 }
 
 #[test]
+fn its_card_says_what_a_yes_brings_now_and_later() {
+    let brings = |branches: Value| {
+        let c = real_case(&[]);
+        assert!(matches!(c.schedule(json!({ "branches": branches, "mode": "preauthorized" })), ToolOutcome::Ask(_)));
+        let events = c.h.events.lock().unwrap();
+        events.iter().find_map(|e| match e { AetherEvent::Confirm { parts, .. } => parts.last().map(|part| part.text.clone()), _ => None }).unwrap()
+    };
+    assert_eq!(brings(json!(slugs())), "Se hará más tarde. Si un agente queda a medias, volveré a preguntarte.");
+    assert_eq!(brings(json!([LEFT[0].0])), "Sigue en segundo plano: puedes seguir escribiendo y te aviso al terminar.");
+}
+
+#[test]
 fn it_can_wait_for_work_it_does_not_integrate() {
     let c = real_case(&[]);
     let said = c.answer(json!({ "branches": [LEFT[0].0, LEFT[2].0], "wait_for": [RUNNING[1].0] }));
