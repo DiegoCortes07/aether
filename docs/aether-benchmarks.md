@@ -49,7 +49,7 @@ Cada cifra es la **mediana por respuesta** de las que terminaron bien. Una raya 
 - DeepSeek se calcula con su tarifa de hora punta: es un máximo.
 - Un modelo sin precio conocido no tiene coste.
 - Si AETHER se abre con un turno ya empezado, o el agente sigue por su cuenta tras una notificación, esa respuesta queda sin tiempos.
-- Un turno que falla cuenta como fallo desde que el programa avisa. Si el programa reintenta y responde, es una sola respuesta correcta.
+- Un turno que falla cuenta como fallo desde que el programa avisa. Si el programa reintenta y responde, es una sola respuesta correcta. En Antigravity, un paso fallido solo cuenta si después no hay respuesta.
 - Un subagente de Claude Code solo tiene fila propia si los hooks de AETHER están instalados: sin ellos nadie avisa de su final.
 - Se mide desde esta versión: el historial anterior no se importa, salvo las sesiones recientes que AETHER relee al abrirse.
 

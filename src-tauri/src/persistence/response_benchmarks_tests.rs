@@ -172,6 +172,31 @@ fn a_program_that_tries_again_after_a_failure_keeps_one_answer() {
     assert_eq!(told(&m), [(Outcome::Error, None, Some(1_000), None), (Outcome::Ok, None, None, None)]);
 }
 
+/// Antigravity writes an ERROR step for a tool that failed and goes on, however long the tool took.
+#[test]
+fn a_failed_step_of_antigravity_is_not_the_end_of_its_answer() {
+    let turn = |live: bool| {
+        let mut events = [event(Kind::Prompt, 0), event(Kind::Error, 10_000), said(190_000, "Ya", vec![]), event(Kind::TurnEnd, 190_000)];
+        for (e, at) in events.iter_mut().zip([0, 189_000, 189_000, 200_000]) {
+            e.agent = Agent::Agy;
+            if live { e.measured.get_or_insert_default().at = Some(T0 + at); }
+        }
+        events
+    };
+    let told = |m: &Memory| m.benchmark_rows(0).unwrap().iter().map(|r| (r.outcome, r.first_ms, r.total_ms)).collect::<Vec<_>>();
+    let (m, _) = played(&turn(true));
+    assert_eq!(told(&m), [(Outcome::Ok, Some(189_000), Some(200_000))]);
+    // Read again without its times when AETHER opens: what was measured live stays.
+    m.turns.lock().unwrap().forget_all();
+    for e in &turn(false) { m.observe(e); }
+    assert_eq!(told(&m), [(Outcome::Ok, Some(189_000), Some(200_000))]);
+    // Nothing came after the failure.
+    let mut next = event(Kind::Prompt, 900_000);
+    next.agent = Agent::Agy;
+    let (m, _) = played(&[&turn(true)[..2], &[next]].concat());
+    assert_eq!(told(&m), [(Outcome::Error, None, None)]);
+}
+
 #[test]
 fn what_is_read_after_the_next_prompt_still_belongs_to_the_answer_before_it() {
     let mut late = said(4_200, "Tres palabras finales", vec![call("m1", 3_900, 500, 5)]);

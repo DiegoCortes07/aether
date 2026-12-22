@@ -178,8 +178,8 @@ struct Turn {
     first: Option<u64>,
     /// The model gave something: text, reasoning, a tool call or a counted call.
     answered: bool,
-    /// When it failed. The turn is over then, unless its program tries again.
-    failed: Option<u64>,
+    /// The last thing it told was a failure.
+    failed: bool,
     program: &'static str,
     provider: Option<String>,
     model: Option<String>,
@@ -263,7 +263,10 @@ impl Turn {
     }
 
     /// Whether its program may still go on after the failure that ended it. Claude Code tells only the failure it gave up on.
-    fn may_retry(&self) -> bool { self.failed.is_some() && self.program != "claude-code" }
+    fn may_retry(&self) -> bool { self.failed && self.program == "gentle-shell" }
+
+    /// How an answer that nobody said had ended is counted.
+    fn unfinished(&self) -> Outcome { if self.failed { Outcome::Error } else { Outcome::Cancelled } }
 
     fn key(&self, session: &str, actor: &str) -> String { format!("agent|{session}|{actor}|{}", self.stamp.unwrap_or(self.last)) }
 
@@ -389,7 +392,8 @@ impl Memory {
                         return true;
                     }
                     // Nobody said it ended, so when it did is unknown.
-                    ok = self.benchmark_close(&mut old, &key, e.ts, None, Outcome::Cancelled);
+                    let outcome = old.unfinished();
+                    ok = self.benchmark_close(&mut old, &key, e.ts, None, outcome);
                     previous = Some(old);
                 }
                 let mut turn = Turn::starting(e, Some(e.measured.as_deref().and_then(|m| m.at).unwrap_or(e.ts)));
@@ -400,13 +404,13 @@ impl Memory {
             }
             Kind::ModelCall | Kind::Message | Kind::Reasoning | Kind::ToolStart | Kind::Error => self.benchmark_feed(turns, key, e),
             Kind::TurnEnd | Kind::SubagentEnd => {
-                let Some(turn) = turns.get_mut(&key).filter(|t| t.closed.is_none() || t.failed.is_some()) else { return true };
+                let Some(turn) = turns.get_mut(&key).filter(|t| t.closed.is_none() || t.failed) else { return true };
                 let measured = e.measured.as_deref();
                 if let Some(m) = measured { turn.absorb(m); }
                 // The end of a sub-agent is told by the event of its parent, whose model and folder are not its own.
                 if e.kind == Kind::TurnEnd { turn.identify(e); }
                 let outcome = if e.detail.as_deref() == Some(TURN_ABORTED) { Outcome::Cancelled }
-                    else if turn.failed.is_some() || e.status == Some(Status::Error) { Outcome::Error } else { Outcome::Ok };
+                    else if turn.failed || e.status == Some(Status::Error) { Outcome::Error } else { Outcome::Ok };
                 if let Some(first) = measured.and_then(|m| m.first_ms) { turn.first = Some(first); }
                 let total = measured.and_then(|m| m.total_ms).or_else(|| Some(seen_at(e)?.saturating_sub(turn.started?)));
                 self.benchmark_close(turn, &key, e.ts, total, outcome)
@@ -414,7 +418,8 @@ impl Memory {
             Kind::SessionEnd => {
                 let mut ok = true;
                 for (key, turn) in turns.iter_mut().filter(|((s, _), t)| *s == e.session_id && t.closed.is_none()) {
-                    ok &= self.benchmark_close(turn, key, e.ts, None, Outcome::Cancelled);
+                    let outcome = turn.unfinished();
+                    ok &= self.benchmark_close(turn, key, e.ts, None, outcome);
                 }
                 // They stay for what is read late: a one-shot run closes its session before its last words are read.
                 ok
@@ -456,18 +461,22 @@ impl Memory {
         turn.identify(e);
         let seen = seen_at(e);
         if output {
-            if turn.may_retry() && turn.failed.zip(seen).is_none_or(|(failed, at)| at > failed) {
+            if turn.may_retry() {
                 // It tried again and the model answers now: the turn that seemed over goes on.
-                (turn.closed, turn.failed) = (None, None);
+                turn.closed = None;
                 if turn.row.is_none() { turn.row = self.benchmark_id(&turn.key(&key.0, &key.1)); }
             }
+            if turn.closed.is_none() { turn.failed = false; }
             if let (true, None, Some(started), Some(at)) = (turn.closed.is_none(), turn.first, turn.started, seen) { turn.first = Some(at.saturating_sub(started)); }
             turn.take_in(measured.unwrap_or(&Measured::default()), tool);
         }
-        if failed && (turn.closed.is_none() || turn.failed.is_some()) {
-            turn.failed = Some(seen.unwrap_or(e.ts));
-            let total = seen.zip(turn.started).map(|(at, started)| at.saturating_sub(started));
-            return ok & self.benchmark_close(turn, &key, e.ts, total, Outcome::Error);
+        if failed && (turn.closed.is_none() || turn.failed) {
+            turn.failed = true;
+            // A failed step of Antigravity is most often a tool: it goes on, and tells its own end.
+            if turn.program != "antigravity" {
+                let total = seen.zip(turn.started).map(|(at, started)| at.saturating_sub(started));
+                return ok & self.benchmark_close(turn, &key, e.ts, total, Outcome::Error);
+            }
         }
         ok & self.benchmark_save(turn, &key)
     }
@@ -482,7 +491,7 @@ impl Memory {
     /// Writes `turn`, or completes its row, once it is over; unless its model never gave a sign and nothing failed: there is
     /// nothing to measure yet.
     fn benchmark_save(&self, turn: &mut Turn, (session, actor): &(String, String)) -> bool {
-        let Some(closed) = turn.closed.as_ref().filter(|_| turn.answered || turn.failed.is_some()) else { return true };
+        let Some(closed) = turn.closed.as_ref().filter(|_| turn.answered || turn.failed) else { return true };
         let written = self.benchmark_write(&turn.row(session, actor, closed), turn.row, MAX_ROWS);
         let ok = written.is_ok();
         turn.row = turn.row.or(written.ok().flatten());
