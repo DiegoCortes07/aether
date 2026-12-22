@@ -793,6 +793,9 @@ fn follow_up_action(user: &str, session: &Session, allow_number: bool) -> Option
             .map(|q| FollowUpAction::Query(q, session.choice));
     }
 
+    // «Búscalo por favor» adds no angle: what it means is read from the chat.
+    if reference::chat_reference(user).is_some_and(|request| request.bare) { return None; }
+
     // 3. Contextual refinement anchored to the human-approved root topic ("búscalo en GitHub", "profundiza en UCN Prime").
     // Deliberately exclude broad local verbs like "ahora busca" / "ahora mira" so local turns are never hijacked.
     let rest = after_phrase(text, &[

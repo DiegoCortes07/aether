@@ -9,11 +9,11 @@ Escribe una pregunta en un mensaje independiente. No necesitas saber qué herram
 
 ## Decir «búscalo» sobre lo que estaban hablando
 
-No hace falta repetir el tema. Después de hablar de algo público, escribe **búscalo**, «búscalo en internet», «investígalo», «averígualo y dime qué encuentras», «busca más sobre eso» o «búscalo en GitHub». Si AETHER termina su mensaje ofreciéndose a buscar, también basta con **sí**.
+No hace falta repetir el tema. Después de hablar de algo público, escribe **búscalo**, «búscalo en internet», «investígalo», «averígualo y dime qué encuentras», «busca más sobre eso» o «búscalo en GitHub». Si AETHER termina su mensaje ofreciéndose a buscarlo en internet, también basta con **sí**.
 
 El modelo de tu chat lee los últimos mensajes de la conversación y escribe una consulta completa. Por ejemplo, después de hablar de la Steam Deck 2, «búscalo, quiero saber cuánto cuesta» se convierte en «precio de la Steam Deck 2». **La tarjeta muestra ese tema exacto antes de enviar nada**: si no es el que querías, responde **no** y di cuál es.
 
-- El modelo solo recibe esos mensajes, sin archivos, resultados de herramientas ni memoria guardada. La consulta que propone pasa los mismos filtros que una escrita por ti y debe tratar de algo que se dijo en el chat.
+- El modelo solo recibe esos mensajes, sin archivos, resultados de herramientas ni memoria guardada. La consulta que propone pasa los mismos filtros que una escrita por ti y debe nombrar algo que se dijo en el chat. Si pegaste un texto ajeno, revisa la tarjeta con más cuidado: lo pegado también cuenta como dicho.
 - Si hablaban de tu código, tus proyectos o tus agentes, no se propone una búsqueda web: responde el chat normal, o AETHER te lo aclara si pediste internet.
 - Si no queda claro qué tema es, AETHER lo dice y no envía nada.
 
@@ -24,7 +24,7 @@ Las preguntas generales o ambiguas pueden seguir en el chat. Si preguntas «¿Qu
 1. **Revisa la tarjeta.** Comprueba el tema exacto que saldrá del equipo y el destino. Una pregunta del modelo en texto libre no es la tarjeta de autorización.
 2. **Decide por teclado.** Escribe **sí** en el plazo de un minuto para confirmar la consulta o **no** para cancelarla. Ni la voz, ni el modo plan, ni la autonomía autorizan la búsqueda. Con `AETHER_OFFLINE=1` no se envía.
 3. **Lee la respuesta.** Empieza por lo que se buscó, dónde y cuántas fuentes se leyeron. Después explica la información: la respuesta directa, los datos concretos (cifras, fechas, precios, versiones), las comparaciones, los desacuerdos entre fuentes y lo que quedó sin responder.
-4. **Comprueba las fuentes.** Los enlaces salen de los resultados del buscador, no del texto generado por el modelo: si el modelo escribe una dirección propia, se quita esa frase y se conserva el resto. Verás hasta ocho por búsqueda y doce sin duplicados al encadenar rondas, con las fuentes de la última consulta primero. AETHER lee hasta 5.000 caracteres de cada página; no equivale a haberla leído completa.
+4. **Comprueba las fuentes.** Los enlaces salen de los resultados del buscador, no del texto generado por el modelo: si el modelo escribe una dirección propia, se quita esa frase, paréntesis o celda y se conserva el resto. Puede nombrar el sitio de una fuente («según nodejs.org»), pero no una página de él. Verás hasta ocho por búsqueda y doce sin duplicados al encadenar rondas, con las fuentes de la última consulta primero. AETHER lee hasta 5.000 caracteres de cada página; no equivale a haberla leído completa.
 5. **Encadena búsquedas para profundizar.** Escribe **sigue buscando**, elige una sugerencia (`1`–`3`) o pide otro enfoque, como «búscalo en GitHub». Si entretanto la conversación pasó a otro tema, «búscalo» se refiere al nuevo. Si el modelo no propone nada, AETHER puede buscar fuentes oficiales, noticias recientes, estudios y análisis sobre el mismo tema. Cada consulta vuelve a la tarjeta para que la confirmes, hasta cinco rondas.
 
 No mezcles el tema con otra tarea local: «Investiga X y revisa mi repo» no es una consulta pública aislada. Envía un tema de hasta **400 bytes UTF-8**, sin URL, rutas, datos del proyecto ni credenciales. El filtro es conservador; revisa tú también el texto.

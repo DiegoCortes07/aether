@@ -68,6 +68,49 @@ fn web_research_chat_reference_about_local_work_stays_in_the_chat() {
 }
 
 #[test]
+fn web_research_chat_ordinary_work_never_costs_a_resolver_call_or_opens_a_card() {
+    for (question, offer, request) in [
+        ("¿Por qué se cuelga el panel?", "No lo sé todavía. ¿Quieres que investigue por qué falla el build?", "sí"),
+        ("¿Por qué se cuelga el panel?", "No lo sé todavía. ¿Quieres que lo investigue?", "sí"),
+        ("El buscador va lento", "¿Añado un campo de búsqueda al panel?", "sí"),
+        ("¿Dónde está la constante?", "No la he visto.", "búscalo en los tests"),
+        ("¿Dónde está la constante?", "No la he visto.", "búscalo en src/aether.rs"),
+        ("¿Dónde está la constante?", "No la he visto.", "búscalo y reemplázalo"),
+        ("¿Dónde está la constante?", "No la he visto.", "revísalo en línea 42"),
+    ] {
+        let r = rig(&[&serde_json::json!({ "say": offer }).to_string(), r#"{"say":"Lo miro en el código."}"#], none());
+        r.aether.say(question).unwrap();
+        assert_eq!(r.aether.say(request).unwrap().reply, "Lo miro en el código.", "{request}");
+        assert!(r.prompts().len() == 2 && r.aether.question_expires().is_none(), "{request}");
+        assert!(!r.prompts()[1].contains("search the public internet for something the conversation"), "{request}");
+    }
+}
+
+#[test]
+fn web_research_chat_unresolved_reference_never_guesses_from_a_question_about_the_users_work() {
+    for (question, request) in [("¿Por qué se cuelga la aplicación?", "búscalo"), ("¿Qué es propose_from_chat?", "búscalo"), ("¿Por qué se cuelga la aplicación?", "búscalo en internet")] {
+        for unresolved in ["no es JSON", r#"{"scope":"unclear","query":""}"#, r#"{"scope":"private","query":"aplicación que se cuelga"}"#] {
+            let r = rig(&[r#"{"say":"No lo sé."}"#, unresolved, r#"{"say":"Lo miro."}"#], none());
+            r.aether.say(question).unwrap();
+            r.aether.say(request).unwrap();
+            assert!(r.aether.question_expires().is_none(), "{question} {request} {unresolved}");
+        }
+    }
+}
+
+#[test]
+fn web_research_chat_short_names_are_a_subject_and_politeness_is_not_an_angle() {
+    let release = r#"{"scope":"public","query":"fecha de lanzamiento de GTA VI"}"#;
+    let r = rig(&[r#"{"say":"Es el próximo juego de Rockstar."}"#, release, r#"{"say":"Sale en 2026."}"#, release], none());
+    web_research_tests::fake(&r, Ok(EVIDENCE));
+    r.aether.say("¿Qué sabes del GTA VI?").unwrap();
+    assert!(r.aether.say("búscalo, quiero saber cuándo sale").unwrap().reply.contains("«fecha de lanzamiento de GTA VI»"));
+    r.aether.say("sí").unwrap();
+    let card = r.aether.say("búscalo por favor").unwrap().reply;
+    assert!(card.contains("«fecha de lanzamiento de GTA VI»") && !card.contains("por favor»"), "{card}");
+}
+
+#[test]
 fn web_research_chat_unclear_request_to_investigate_goes_back_to_the_chat() {
     let r = rig(&[r#"{"say":"Falla al arrancar."}"#, r#"{"scope":"unclear","query":""}"#, r#"{"say":"Miro qué pasó."}"#], none());
     r.aether.say("Algo falla cuando arranco la aplicación").unwrap();

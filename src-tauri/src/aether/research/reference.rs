@@ -2,7 +2,7 @@
 //!
 //! The words of the user decide that a search was asked for; a model only names what they meant. It reads the turns of
 //! this chat that the ordinary answer already reads (never tool results, files or saved memory), in a call with no tools,
-//! and its proposal passes the same checks as a typed topic plus one more: it has to be about words of the conversation.
+//! and its proposal passes the same checks as a typed topic plus one more: it has to name something the conversation named.
 //! Nothing is sent by resolving. The exact text goes to the confirmation card, and only a typed «sí» lets it out.
 use super::*;
 
@@ -32,8 +32,9 @@ pub(super) struct Reference {
     /// The user named the internet, so an answer from the chat would not be what they asked for.
     web: bool,
     /// Adds nothing to «it»: no site, angle or question of its own.
-    bare: bool,
-    /// «Investiga eso» or a «sí» to an offer can also be about work the chat does. When no public topic is clear, it does.
+    pub(super) bare: bool,
+    /// «Investiga eso» or a «sí» to an offer can also be about work the chat does. When no public topic is clear, the chat
+    /// answers, and no older question is guessed from it.
     chat_can_answer: bool,
     choice: Choice,
 }
@@ -54,6 +55,11 @@ const FILLERS: &[&str] = &[
     "oye", "hey", "hola", "por", "favor", "porfa", "porfavor", "please", "gracias", "a", "ver", "y", "me", "te", "lo", "la", "los", "las", "que",
     "puedes", "podrias", "quiero", "quisiera", "necesito", "gustaria", "encantaria", "deberias", "tienes", "vas", "pido", "aether", "yes", "sure",
     "tu", "mismo", "misma", "can", "could", "you",
+];
+/// How AETHER offers to search, as a verb: «¿Agrego la búsqueda web?» offers something else.
+const OFFERS: &[&str] = &[
+    "busco", "busque", "buscar", "buscarlo", "buscarla", "buscarlos", "buscarlas", "busquemos", "investigo", "investigue", "investigar", "investigarlo",
+    "investigarla", "averiguo", "averigue", "averiguar", "averiguarlo", "averiguarla", "search", "look",
 ];
 /// Words that may surround «it» and still leave the topic to the conversation.
 const NEUTRAL: &[&str] = &[
@@ -79,10 +85,12 @@ const ASKS: &[&str] = &[
 const LOCAL_WORDS: &[&str] = &[
     "repo", "repositorio", "proyecto", "proyectos", "sesion", "sesiones", "chat", "conversacion", "historial", "archivo", "archivos", "fichero",
     "carpeta", "rama", "commit", "codigo", "funcion", "log", "logs", "terminal", "local", "agente", "agentes", "mision", "memoria",
+    "test", "tests", "pruebas", "readme", "script", "scripts", "panel", "backend", "frontend", "computador", "escritorio", "drive", "gmail", "correo", "correos", "email", "slack", "notion", "jira",
     "repository", "project", "session", "history", "file", "files", "folder", "branch", "code", "function",
 ];
 const REPORTS: &[&str] = &[
-    "dime", "cuentame", "explicame", "explica", "detallame", "detalla", "resume", "resumelo", "resumemelo", "resumeme", "muestrame", "muestralo",
+    "dime", "cuentame", "explicame", "explica", "detallame", "detalla", "resume", "resumelo", "resumemelo", "resumeme", "muestrame", "muestralo", "dame",
+    "compara", "comparalo", "comparala", "comparalos", "comparalas", "comparame",
     "tell", "explain", "summarize", "show",
 ];
 
@@ -97,11 +105,29 @@ fn carries_pronoun(word: &str, web: bool) -> bool {
     STEMS.iter().chain(WEB_ONLY_STEMS.iter().filter(|_| web)).any(|stem| word.strip_prefix(*stem).is_some_and(|tail| tail.len() > 2 && ["lo", "la", "los", "las"].iter().any(|p| tail.ends_with(p))))
 }
 
+/// Little words that prove nothing about a subject.
+const GLUE: &[&str] = &["por", "con", "sin", "si", "no", "mas", "muy", "ha", "he", "han", "e", "u", "ni", "mi", "and", "for", "of", "in", "to", "not", "ya"];
+const FILE_ENDINGS: &[&str] = &[
+    "rs", "py", "js", "mjs", "ts", "tsx", "jsx", "md", "json", "toml", "yaml", "yml", "html", "css", "sql", "txt", "log", "csv", "lock", "sh", "ps1",
+];
+
+/// A place on this computer: `src/aether.rs`, `C:\notas`, «línea 42», «la base de datos», a word of `LOCAL_WORDS`.
+fn names_local_place(text: &str) -> bool {
+    let all = words(text);
+    all.iter().any(|w| is(LOCAL_WORDS, w)) || all.join(" ").contains("base de datos") || all.join(" ").contains("database")
+        || all.windows(2).any(|pair| matches!(pair[0].as_str(), "linea" | "line") && pair[1].bytes().all(|b| b.is_ascii_digit()))
+        || text.split_whitespace().any(|w| {
+            let w = w.trim_matches(|c: char| !c.is_alphanumeric());
+            w.contains('\\') || w.contains('/') && !w.eq_ignore_ascii_case("y/o") && w.chars().any(char::is_alphabetic)
+                || w.rsplit_once('.').is_some_and(|(name, ending)| !name.is_empty() && is(FILE_ENDINGS, &ending.to_lowercase()))
+        })
+}
+
 /// `text` ends by pointing at something, or is a question that names no subject.
 pub(super) fn names_nothing(text: &str) -> bool {
     let all = words(text);
     all.last().is_some_and(|last| is(POINTERS, last)) || points_back(&all)
-        || all.iter().all(|w| is(NEUTRAL, w))
+        || all.iter().all(|w| is(NEUTRAL, w) || is(&["por", "favor", "porfa", "porfavor", "please", "gracias"], w))
         || all.iter().any(|w| is(ASKS, w)) && all.iter().all(|w| is(NEUTRAL, w) || is(SUBJECTLESS, w))
 }
 
@@ -122,7 +148,9 @@ fn without_report(text: &str) -> &str {
             let tail = &text[at + separator.len()..];
             let all = words(tail);
             let summary = all.first().is_some_and(|w| w == "hazme") && all.get(2).is_some_and(|w| w == "resumen");
-            let asks = summary || all.first().is_some_and(|w| is(REPORTS, w));
+            // «… y me cuentas»
+            let later = all.first().is_some_and(|w| w == "me") && all.get(1).is_some_and(|w| is(&["cuentas", "dices", "explicas", "avisas", "resumes", "muestras"], w));
+            let asks = summary || later || all.first().is_some_and(|w| is(REPORTS, w));
             let rest = tail.split_once(char::is_whitespace).map_or("", |(_, rest)| rest);
             if asks && (summary || rest.is_empty() || !local_or_mixed(rest)) { return text[..at].trim_end(); }
         }
@@ -134,19 +162,23 @@ fn without_report(text: &str) -> &str {
 pub(super) fn chat_reference(user: &str) -> Option<Reference> {
     if user.chars().count() > MAX_REFERENCE_CHARS || user.chars().any(char::is_control) || user.contains(['\u{2028}', '\u{2029}']) { return None; }
     // One request can be several short sentences: «Búscalo. ¿Cuánto cuesta?».
-    let softened = user.trim().trim_end_matches('.').replace(['¿', '¡'], "").replace(['?', '!'], ",").replace(". ", ", ");
+    let softened = user.trim().trim_end_matches('.').replace(['¿', '¡'], "").replace(['?', '!'], ",").replace(". ", ", ")
+        // With its accent it is «you do it», never «your».
+        .replace(" tú ", " ");
     let softened = softened.trim().trim_end_matches([',', ' ']);
     // «No sé, búscalo» doubts; it does not decline.
-    let asked = ["no se,", "no lo se,", "no tengo idea,", "ni idea,"].iter().find_map(|p| strip_prefix_folded(softened, p)).unwrap_or(softened);
-    let text = strip_lead_ins(asked)?;
+    let asked = ["no se,", "no lo se,", "no tengo idea,", "ni idea,", "no, mejor"].iter().find_map(|p| strip_prefix_folded(softened, p)).unwrap_or(softened);
+    let asked = strip_lead_ins(asked)?;
+    let rephrased = ["haz una busqueda", "hazme una busqueda"].iter().find_map(|p| strip_prefix_folded(asked, p)).map(|rest| format!("busca {rest}"));
+    let text = rephrased.as_deref().unwrap_or(asked);
     let folded = fold_ascii(text);
     let web = GENERIC_WEB_LOCATIONS.iter().any(|loc| folded.contains(loc)) || SITE_WEB_LOCATIONS.iter().any(|(site, _)| folded.contains(site))
         || folded.contains("googl") || folded.contains("internet");
     if declines_lookup(&folded) { return None; }
     let request = without_report(text);
-    let request = strip_trailing_folded(request, " tu mismo").or_else(|| strip_trailing_folded(request, " tu")).unwrap_or(request);
+    let request = [" tu mismo", " tu", " por mi", " tambien", " entonces"].iter().find_map(|end| strip_trailing_folded(request, end)).unwrap_or(request);
     let all = words(request);
-    if local_or_mixed(after_fillers(request)) || !web && all.iter().any(|w| is(LOCAL_WORDS, w)) { return None; }
+    if local_or_mixed(after_fillers(request)) || !folded.contains("internet") && names_local_place(request) { return None; }
     let choice = [" con ", " with "].iter().find_map(|with| request.find(with))
         .map_or(Choice::Selected, |at| search_choice(&format!("{} ", request[at..].trim())).0);
     let neutral = |w: &String| is(NEUTRAL, w) || is(FILLERS, w) || is(POINTERS, w) || is(DESTINATIONS, w) || w == "google";
@@ -159,7 +191,14 @@ pub(super) fn chat_reference(user: &str) -> Option<Reference> {
         return if names_nothing(query) { found(points_back(&words(query)) || words(query).iter().all(neutral)) } else { None };
     }
     if let Some(at) = all.iter().position(|w| carries_pronoun(w, web)) {
-        return if all[..at].iter().all(|w| is(FILLERS, w)) { found(all[at + 1..].iter().all(neutral)) } else { None };
+        let rest = &all[at + 1..];
+        let bare = rest.iter().all(neutral);
+        // «Míralo en Wikipedia» asks for the web; «revísalo en línea con lo demás» does not.
+        let looks = !STEMS.iter().any(|stem| all[at].starts_with(stem));
+        let site = SITE_WEB_LOCATIONS.iter().any(|(site, _)| folded.contains(site));
+        // «Búscalo y reemplázalo»: what follows is another task.
+        let second = rest.first().is_some_and(|w| matches!(w.as_str(), "y" | "and"));
+        return if all[..at].iter().all(|w| is(FILLERS, w)) && !second && (!looks || bare || site) { found(bare) } else { None };
     }
     if let Some(at) = all.iter().position(|w| is(VERBS, w)) {
         let (before, after) = (&all[..at], &all[at + 1..]);
@@ -168,6 +207,8 @@ pub(super) fn chat_reference(user: &str) -> Option<Reference> {
         if before.iter().any(|w| matches!(w.as_str(), "lo" | "la" | "los" | "las")) && after.iter().all(neutral) { return found(true); }
         // «busca ese tema», «busca lo que te dije»
         if points_back(after) { return found(true); }
+        // «averigua cuánto cuesta»
+        if after.iter().any(|w| is(ASKS, w)) && names_nothing(&after.join(" ")) { return found(false); }
         // «busca más sobre eso», «busca eso en GitHub»
         if let Some(at) = after.iter().position(|w| !neutral(w) || is(POINTERS, w)) {
             return if is(&["eso", "esto", "aquello"], &after[at]) { found(after[at + 1..].iter().all(neutral)) } else { None };
@@ -194,15 +235,17 @@ fn points_back(after: &[String]) -> bool {
         ], w))
 }
 
-/// A plain «sí» to a message of AETHER that ended by offering to search.
+/// A plain «sí» to a message of AETHER that ended by offering to search the web, by name. «¿Quieres que investigue por qué
+/// falla?» offers work that the ordinary chat does.
 fn accepted_offer(user: &str, turns: &[(&str, &str)]) -> Option<Reference> {
     if !matches!(parse_answer(user), Answer::Yes) { return None; }
     let (role, last) = turns.last()?;
     let question = last.trim_end().strip_suffix('?').filter(|_| *role == "aether")?;
     let question = question.rsplit(['¿', '\n', '.', '?']).next()?;
     let all = words(question);
-    let searches = all.iter().any(|w| STEMS.iter().any(|stem| w.starts_with(stem)) || w == "search") || fold_ascii(question).contains("look it up");
-    (searches && !all.iter().any(|w| is(LOCAL_WORDS, w))).then_some(Reference { web: false, bare: true, chat_can_answer: true, choice: Choice::Selected })
+    let folded = fold_ascii(question);
+    let web = GENERIC_WEB_LOCATIONS.iter().any(|loc| folded.contains(loc)) || SITE_WEB_LOCATIONS.iter().any(|(site, _)| folded.contains(site));
+    (web && all.iter().any(|w| is(OFFERS, w)) && !names_local_place(question)).then_some(Reference { web: false, bare: true, chat_can_answer: true, choice: Choice::Selected })
 }
 
 fn clipped(text: &str) -> String {
@@ -213,24 +256,34 @@ fn clipped(text: &str) -> String {
     format!("{} […] {}", part(&chars[..TURN_HEAD_CHARS]), part(&chars[chars.len() - TURN_TAIL_CHARS..]))
 }
 
-/// At least half of what the query is about was said in the chat. A query about something else was made up, or was
-/// planted in a text the chat quoted.
+/// The query names something the chat named: a name, a figure, an acronym («GTA», «F1») or a long word, and does not bury
+/// it under more than three words nobody said. It catches a subject the model made up. It does not prove who said it: a
+/// text quoted in the chat counts as said, so what protects from a planted one is the card with the exact query.
 fn grounded(query: &str, said: &[String]) -> bool {
-    let about: Vec<String> = words(query).into_iter()
-        .filter(|w| (w.chars().count() >= 4 || w.chars().any(|c| c.is_ascii_digit())) && !is(SUBJECTLESS, w) && !is(NEUTRAL, w)).collect();
     let root = |w: &str| w.chars().take(5).collect::<String>();
     let said: std::collections::HashSet<String> = said.iter().map(|w| root(w)).collect();
-    let known = about.iter().filter(|w| said.contains(&root(w))).count();
-    if about.is_empty() { words(query).iter().any(|w| said.contains(&root(w)) && !is(SUBJECTLESS, w) && !is(NEUTRAL, w)) } else { known * 2 >= about.len() }
+    let (mut known, mut unknown) = (0, 0);
+    for raw in query.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()) {
+        let word = fold_ascii(raw);
+        if [SUBJECTLESS, NEUTRAL, GLUE].iter().any(|list| is(list, &word)) { continue; }
+        if said.contains(&root(&word)) { known += 1; }
+        else if word.chars().count() >= 4 || word.chars().any(|c| c.is_ascii_digit()) || raw.chars().count() > 1 && raw.chars().all(char::is_uppercase) { unknown += 1; }
+    }
+    known > 0 && unknown <= known.max(3)
 }
+
+/// Openings of a question about the world, for a fallback that guesses nothing about the user's own work.
+const PUBLIC_OPENINGS: &[&str] = &["que es", "que son", "que fue", "quien es", "quien fue", "quienes son", "what is", "what are", "who is", "who was"];
 
 /// The last thing the user asked, when that message alone already is a public question.
 fn last_question(turns: &[(&str, &str)]) -> Option<String> {
     let text = turns.iter().rev().filter(|(role, _)| *role == "user").map(|(_, text)| text.trim())
         .find(|text| chat_reference(text).is_none() && matches!(parse_answer(text), Answer::Other))?;
-    let query = topic(text).or_else(|| public_lookup(text)).unwrap_or_else(|| intent_topic(text));
+    let opens = || after_phrase(strip_lead_ins(text)?, PUBLIC_OPENINGS).map(|_| intent_topic(text));
+    let query = topic(text).or_else(|| public_lookup(text)).or_else(opens)?;
     let query = search_choice(&query).1;
-    (!names_nothing(query) && validate_query(query).is_ok()).then(|| query.to_owned())
+    let own_work = names_local_place(text) || text.contains(['_', '`']) || prefetch::asks_about_an_agent(text);
+    (!own_work && !names_nothing(query) && validate_query(query).is_ok()).then(|| query.to_owned())
 }
 
 impl Aether {
@@ -249,7 +302,7 @@ impl Aether {
         let query = match subject {
             Subject::Public(query) => query,
             Subject::Local => return ordinary(LOCAL_SUBJECT),
-            unresolved => match last_question(turns).filter(|_| reference.bare) {
+            unresolved => match last_question(turns).filter(|_| reference.bare && !reference.chat_can_answer) {
                 Some(query) => query,
                 None if reference.chat_can_answer || matches!(unresolved, Subject::Failed) => return ordinary(NO_SUBJECT),
                 None => return FromChat::Reply(NO_SUBJECT.into()),
@@ -289,9 +342,9 @@ impl Aether {
         let query = reply["query"].as_str().unwrap_or_default().trim().trim_matches(['«', '»', '"', '\'', '¿', '?', '¡', '!', '.']).trim();
         match reply["scope"].as_str() {
             Some("local") => return Subject::Local,
-            Some("unclear") => return Subject::Unclear,
-            None if query.is_empty() => return Subject::Failed,
-            _ => {}
+            Some("public") => {}
+            Some(_) => return Subject::Unclear,
+            None => return Subject::Failed,
         }
         let said: Vec<String> = turns.iter().flat_map(|(_, text)| words(text)).chain(words(user)).collect();
         let usable = !query.is_empty() && matches!(search_choice(query).0, Choice::Selected) && !names_nothing(query)
@@ -317,6 +370,11 @@ mod tests {
             ("investiga esto", false, true), ("busca lo que te dije", false, true), ("busca lo que estábamos hablando", false, true),
             ("investiga ese tema en internet", true, true), ("búscalo y dime qué encuentras", false, true), ("búscalo y hazme un resumen", false, true),
             ("búscalo con Exa", false, true), ("Look it up online", true, true), ("can you search for it?", false, true),
+            ("búscalo por mí", false, true), ("búscalo también", false, true), ("búscalo entonces", false, true), ("no, mejor búscalo", false, true),
+            ("haz una búsqueda en internet", true, true), ("averigua cuánto cuesta", false, false), ("búscalo y compáralo con el anterior", false, true),
+            ("míralo en Wikipedia", true, false),
+            ("Buscalo en internet porfa", true, true), ("búscalo en internet, gracias", true, true), ("búscalo y dame los detalles", false, true),
+            ("búscalo tú en internet y me cuentas", true, true),
             ("búscalo en GitHub", false, false), ("búscalo, quiero saber cuánto cuesta", false, false), ("Búscalo. ¿Cuánto cuesta?", false, false),
         ] {
             assert_eq!(read(user), Some((web, bare)), "{user}");
@@ -334,6 +392,9 @@ mod tests {
             "búscalo y corrige el bug", "búscalo y dime el estado del build", "búscalo y luego revisa las pruebas", "míralo", "revísalo",
             "no lo busques", "no, búscalo", "mejor no lo busques en internet", "búscalo sin usar internet", "¿por qué no lo encontró?",
             "busca", "sí", "hola", "gracias", "¿cuánto cuesta?", "¿qué se sabe de esto?", "la búsqueda no funciona", "búscalo\nen internet",
+            "búscalo en los tests", "búscalo en internet y en los tests", "búscalo en src/aether.rs", "búscalo en aether.rs", "búscalo en el README", "búscalo en la base de datos",
+            "búscalo y reemplázalo", "búscalo y dame el archivo", "búscalo en la línea 42", "revísalo en línea 42", "míralo en la red local", "revísalo en Google Drive", "búscalo en mi correo",
+            "haz una búsqueda", "averigua por qué falla",
         ] {
             assert_eq!(read(user), None, "{user}");
         }
@@ -343,7 +404,11 @@ mod tests {
     fn a_query_has_to_be_about_the_conversation() {
         let said = words("Vi que anunciaron la Steam Deck 2 para Chile y quiero comprarla");
         for query in ["precio de la Steam Deck 2 en Chile", "Steam Deck 2 fecha de lanzamiento", "comprar Steam Deck"] { assert!(grounded(query, &said), "{query}"); }
-        for query in ["mejores seguros de auto baratos", "cuánto cuesta", ""] { assert!(!grounded(query, &said), "{query}"); }
+        for query in ["mejores seguros de auto baratos", "seguros baratos para la moto con descuento de verano y Chile", "cuánto cuesta", ""] { assert!(!grounded(query, &said), "{query}"); }
+        for (chat, query) in [
+            ("¿Qué sabes del GTA VI?", "fecha de lanzamiento de GTA VI"), ("y del gta vi qué sabes", "fecha de lanzamiento de gta vi"),
+            ("cuánto cuesta estudiar en la UCN", "aranceles UCN"), ("compré BTC ayer", "cotización actual del BTC"), ("me gusta la F1", "clasificación F1 pilotos"),
+        ] { assert!(grounded(query, &words(chat)), "{query}"); }
     }
 
     #[test]
@@ -351,9 +416,12 @@ mod tests {
         let offer = [("user", "¿sabes algo?"), ("aether", "No lo sé.\n¿Quieres que lo busque en internet?")];
         assert!(accepted_offer("sí", &offer).is_some() && accepted_offer("dale", &offer).is_some());
         assert!(accepted_offer("no", &offer).is_none() && accepted_offer("¿qué?", &offer).is_none());
-        for last in ["¿Quieres que lo busque en el código?", "¿Lo busco? Dímelo.", "¿Quieres que te lo explique?"] {
+        for last in [
+            "¿Quieres que lo busque en el código?", "¿Lo busco en internet? Dímelo.", "¿Quieres que te lo explique?", "¿Quieres que investigue por qué falla el build?",
+            "¿Quieres que arregle el buscador?", "¿Añado un campo de búsqueda al panel?", "¿Agrego la búsqueda en la web?", "¿Quieres que lo investigue?",
+        ] {
             assert!(accepted_offer("sí", &[("aether", last)]).is_none(), "{last}");
         }
-        assert!(accepted_offer("sí", &[("aether", "¿Lo busco?"), ("user", "espera")]).is_none());
+        assert!(accepted_offer("sí", &[("aether", "¿Lo busco en internet?"), ("user", "espera")]).is_none());
     }
 }
