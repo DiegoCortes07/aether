@@ -342,14 +342,14 @@ enum Kind { Act, Give, Wish, Any }
 
 /// The verbs of a request by what they do to agents: as an order, and as they read after «puedes» or «quiero que».
 const VERBS: [(Option<Family>, Kind, &str, &str); 7] = [
-    (Some(Family::Launch), Kind::Act, "lanza inicia crea abre arranca despacha levanta genera reanuda retoma reabre reinicia start launch create spawn dispatch open restart",
-        "lanzar lances iniciar inicies crear crees abrir abras arrancar arranques despachar despaches levantar levantes generar generes reanudar reanudes retomar retomes reabrir reabras reiniciar reinicies"),
+    (Some(Family::Launch), Kind::Act, "lanza relanza inicia crea abre arranca despacha levanta genera reanuda retoma reabre reinicia start launch relaunch create spawn dispatch open restart",
+        "lanzar lances relanzar relances iniciar inicies crear crees abrir abras arrancar arranques despachar despaches levantar levantes generar generes reanudar reanudes retomar retomes reabrir reabras reiniciar reinicies"),
     (Some(Family::Message), Kind::Give, "di avisa pregunta pide escribe comunica recuerda responde contesta informa tell ask message notify remind",
         "decir digas avisar avises preguntar preguntes pedir pidas escribir escribas comunicar comuniques recordar recuerdes responder respondas contestar contestes informar informes"),
     (Some(Family::End), Kind::Act, "mata deten cierra termina apaga frena elimina borra quita oculta stop kill close end delete remove hide",
         "matar mates detener detengas cerrar cierres terminar termines apagar apagues frenar frenes parar pares eliminar elimines borrar borres quitar quites ocultar ocultes"),
-    (None, Kind::Give, "manda envia encarga asigna reparte distribuye send assign distribute split",
-        "mandar mandes enviar envies encargar encargues asignar asignes repartir repartas distribuir distribuyas"),
+    (None, Kind::Give, "manda envia encarga asigna reparte divide distribuye send assign distribute split divide",
+        "mandar mandes enviar envies encargar encargues asignar asignes repartir repartas dividir dividas distribuir distribuyas"),
     (None, Kind::Act, "deja pon mete coloca agrega anade suma sigue continua leave keep put add continue",
         "dejar dejes poner pongas meter metas colocar coloques agregar agregues anadir anadas sumar sumes seguir sigas continuar continues"),
     (None, Kind::Wish, "quiero necesito quisiera falta faltan falto faltaron usa want need have get use", "usar uses tener tengas"),
@@ -360,7 +360,7 @@ const VERBS: [(Option<Family>, Kind, &str, &str); 7] = [
 /// Words that can come before an order in its clause.
 const OPENERS: &str = "y e and luego despues ahora entonces tambien ademas solo dale ok okay vale bien perfecto listo porfa favor please then now also just so pues genial bueno claro hoy mejor primero aparte ya igual gracias oye hola but pero yo i we you to por";
 const ASKING: &str = "puedes podrias podes pueden podrian quiero quisiera necesito queremos necesitamos debes deberias can could would you let's lets please want need";
-const ASKING_THAT: &str = "vamos hay tienes quiero necesito quisiera queremos pido gustaria ve want need have like";
+const ASKING_THAT: &str = "vamos hay tienes vuelve vuelvas volver quiero necesito quisiera queremos pido gustaria ve want need have like";
 const NEVER: &str = "no nunca jamas tampoco sin dont don't never not";
 
 #[derive(Clone, Copy)]
@@ -401,8 +401,12 @@ impl Verb {
             let stops = opening && Noun::read(words, at + 1, scope_end(words, at + 1)).is_some_and(|noun| noun.named);
             return stops.then_some(Self { family: Some(Family::End), kind: Kind::Act, dependent: false, pronoun: false, several: false });
         }
-        let verb = Self::of(&words[at].text)?;
         let (before, next) = (at.checked_sub(1).map(|i| &words[i]), words.get(at + 1).map_or("", |w| w.text.as_str()));
+        // «¿Me lanzas 3 agentes?» is a polite order; «¿me avisas?» asks AETHER itself.
+        if before.is_some_and(|w| w.text == "me") && words[..at - 1].iter().all(|w| has(OPENERS, &w.text)) {
+            return words[at].text.strip_suffix('s').and_then(Self::of).filter(|verb| !verb.dependent && verb.family != Some(Family::Message));
+        }
+        let verb = Self::of(&words[at].text)?;
         // «Tell me», «ask us»: that is AETHER too.
         if verb.family == Some(Family::Message) && has("me us", next) { return None; }
         let negated = (at.saturating_sub(3)..at).rev().take_while(|&i| !words[i].closes()).any(|i| has(NEVER, &words[i].text));
@@ -410,7 +414,7 @@ impl Verb {
         let earlier = at.checked_sub(2).map_or("", |i| words[i].text.as_str());
         let asked = if verb.dependent {
             // «¿Se pueden lanzar 3 agentes?» only wants to know, and an infinitive in a list describes something.
-            opening || before.colon || before.stop || (has(ASKING, &before.text) && earlier != "se") || (has("a que to", &before.text) && has(ASKING_THAT, earlier))
+            opening || before.colon || before.stop || (has(ASKING, &before.text) && earlier != "se") || (has("a que to", &before.text) && has(ASKING_THAT, earlier)) || goes_on(words, at)
         } else {
             // «Aether lanza 3 agentes» is an order at the start and a description anywhere else.
             let called = has("aether radar", &before.text) && words[..at - 1].iter().all(|w| has(OPENERS, &w.text));
@@ -418,6 +422,13 @@ impl Verb {
         };
         (asked && !negated).then_some(verb)
     }
+}
+
+/// «¿Puedes lanzar uno en A y cerrar el de B?»: a second order in the same question, and not the end of a brief («… para
+/// revisar X y cerrar Y»).
+fn goes_on(words: &[Word], at: usize) -> bool {
+    let first = |&i: &usize| Verb::of(&words[i].text).is_some_and(|verb| verb.dependent);
+    has(AND, &words[at - 1].text) && (0..at - 1).rev().find(first).is_some_and(|i| scope_end(words, i + 1) == at - 1 && Verb::at(words, i).is_some())
 }
 
 /// «En los 3 proyectos deja un agente»: the places that come right before the verb.
@@ -595,16 +606,28 @@ fn names(words: &[Word]) -> Vec<String> {
 }
 
 /// «… y otro para Y», «… y 2 en B»: how many more agents the clause lists, and whether it only tells apart the ones it
-/// already counted («3 agentes, uno en A, otro en B…»). `leads` are the words that can follow.
-fn others(words: &[Word], leads: &[&str]) -> (usize, bool) {
+/// already counted: «3 agentes, uno en A, otro en B…» or «un agente, uno para los tests», but not «un agente para A y uno
+/// para B». `leads` are the words that can follow.
+fn others(words: &[Word], leads: &[&str], several: bool) -> (usize, bool) {
     let mut listed = (1..words.len()).filter_map(|i| {
         let (before, word, next) = (&words[i - 1], words[i].text.as_str(), words.get(i + 1).map_or("", |w| w.text.as_str()));
         let more = if has("otro otra another", word) { Some(1) } else { number(word) }?;
         let joined = before.comma || has(AND, &before.text);
-        (joined && (leads.contains(&next) || (more == 1 && has(AGENT, next)))).then_some((more, has("uno una one", word)))
+        (joined && (leads.contains(&next) || (more == 1 && has(AGENT, next)))).then_some((more, has("uno una one", word), has(AND, &before.text)))
     }).peekable();
-    let apart = listed.peek().is_some_and(|(_, one)| *one);
-    (listed.map(|(more, _)| more).sum(), apart)
+    let one = listed.peek().is_some_and(|(_, one, _)| *one);
+    let (more, linked) = listed.fold((0, false), |(sum, linked), (more, _, and)| (sum + more, linked || and));
+    (more, one && (several || !linked))
+}
+
+/// «El agente de la web, el de la app y el de datos»: how many more of the ones there are come after the first, whose
+/// words end at `after`. With commas alone it goes on to something else: «mata el de la web, el de la app ya terminó».
+fn known_ones(words: &[Word], after: usize) -> usize {
+    let one = |i: usize| has("el la al the", &words[i].text) && words.get(i + 1).is_some_and(|w| has(OF, &w.text));
+    let first = after >= 2 && has("el la al the", &words[after - 2].text) && words.get(after).is_some_and(|w| has(OF, &w.text));
+    let and = |before: &&Word| has(AND, &before.text);
+    let listed: Vec<&Word> = (after + 1..words.len()).filter(|&i| one(i)).map(|i| &words[i - 1]).filter(|before| before.comma || and(before)).collect();
+    if first && listed.iter().any(and) { listed.len() } else { 0 }
 }
 
 /// What each verb of the clause asks of agents, with the words that ask it. Empty when it is about something else.
@@ -633,7 +656,9 @@ pub(super) fn asks(clause: &str) -> Vec<(String, Asked)> {
         found.push((start, asked));
     }
     if found.is_empty() { found.extend(wish.or(loose)); }
-    if found.is_empty() { return mention(&words).map(|asked| (clause.trim().to_owned(), asked)).into_iter().collect(); }
+    // «Que 2 agentes prueben la web», and not «¿que 2 agentes la prueban?».
+    let wanted = || words.iter().position(|w| !has(OPENERS, &w.text)).filter(|_| !clause.contains('?')).and_then(|at| wished(&words, at));
+    if found.is_empty() { return wanted().or_else(|| mention(&words)).map(|asked| (clause.trim().to_owned(), asked)).into_iter().collect(); }
     let starts: Vec<usize> = found.iter().map(|(start, _)| *start).collect();
     found.into_iter().enumerate().map(|(i, (start, asked))| {
         let (from, to) = (if i == 0 { 0 } else { start }, starts.get(i + 1).copied().unwrap_or(clause.len()));
@@ -643,13 +668,23 @@ pub(super) fn asks(clause: &str) -> Vec<(String, Asked)> {
     }).collect()
 }
 
+/// «Quiero que 3 agentes revisen…», «haz que 2 agentes…»: `at` is the «que», and the number says it all.
+fn wished(words: &[Word], at: usize) -> Option<Asked> {
+    if words.get(at)?.raw.to_lowercase() != "que" { return None; }
+    let count = Noun::read(words, at + 1, (at + 5).min(words.len())).filter(|noun| noun.named)?.count.filter(|n| *n > 1)?;
+    Some(Asked::Several(Several { count: Some(count), ..Default::default() }))
+}
+
 fn ask(words: &[Word], at: usize, verb: Verb) -> Option<Asked> {
+    if verb.kind == Kind::Wish || has("haz hagas hacer", &words[at].text) { if let Some(asked) = wished(words, at + 1) { return Some(asked); } }
     // «Sigue con los otros».
     let from = at + 1 + usize::from(has("sigue continua seguir sigas continuar continues continue", &words[at].text) && words.get(at + 1).is_some_and(|w| has("con with", &w.text)));
     let end = scope_end(words, from.min(words.len()));
     let first = leading_place(&words[..at]).map(Places::read).unwrap_or_default();
     let object = Places::read(&words[from.min(end)..end]);
-    let Some(noun) = Noun::read(words, from, end).filter(|noun| noun.named || verb.kind != Kind::Any) else {
+    // «Reparte las tareas en 3 agentes»: what is split says nothing of them.
+    let among = || (from..end).filter(|&i| verb.kind == Kind::Give && has(IN, &words[i].text)).find_map(|i| Noun::read(words, i + 1, end).filter(|noun| noun.named && noun.count > Some(1)));
+    let Some(noun) = Noun::read(words, from, end).filter(|noun| noun.named || verb.kind != Kind::Any).or_else(among) else {
         // «Diles que paren», «dile a A y a B que…»: the pronoun or the names say who.
         let to = (from..end).rev().find(|&i| has(TO, &words[i].text) && !has(AND, &words[i.saturating_sub(1)].text) && !words[i - 1].comma);
         let direct = (verb.family == Some(Family::End)).then_some(from);
@@ -680,10 +715,11 @@ fn ask(words: &[Word], at: usize, verb: Verb) -> Option<Asked> {
         if !(end..stop).any(|i| Verb::at(words, i).is_some() || has("que para con that for with", &words[i].text)) { places.names = names(&words[end..stop]); }
     }
     if !several && !written(&places.names) { places.names.clear(); }
-    let (inside, told_apart) = others(&words[from..end], &["para", "en", "que", "de", "con", "for", "in", "to", "with", "of", "a"]);
+    let (inside, told_apart) = others(&words[from..end], &["para", "en", "que", "de", "con", "for", "in", "to", "with", "of", "a"], several);
+    let inside = inside + if several { 0 } else { known_ones(&words[..end], noun.after) };
     // Past the brief of the first one only the same turn of phrase lists another: «uno que revise X y otro que revise Y».
     let leads: Vec<&str> = [words.get(end), words.get(noun.after)].into_iter().flatten().map(|w| w.text.as_str()).collect();
-    let (beyond, _) = others(&words[end..], &leads);
+    let (beyond, _) = others(&words[end..], &leads, several);
     let listed = if told_apart { 0 } else { inside } + if several { 0 } else { beyond };
     let said = noun.count.filter(|n| *n > 1);
     let listed = Some(noun.count.unwrap_or(1) + listed).filter(|_| listed > 0);
@@ -706,8 +742,8 @@ fn ask(words: &[Word], at: usize, verb: Verb) -> Option<Asked> {
 
 /// «¿Y los otros agentes?», «¿y en los otros dos proyectos?»: no verb, the agents alone ask.
 fn mention(words: &[Word]) -> Option<Asked> {
-    if words.is_empty() || words.len() > MENTION_WORDS { return None; }
     let from = words.iter().position(|w| !has(OPENERS, &w.text))?;
+    if words.len() > MENTION_WORDS { return None; }
     let end = scope_end(words, from);
     let several = |count, names, loose| Some(Asked::Several(Several { count, names, loose, ..Default::default() }));
     if has(IN, &words[from].text) {
