@@ -1,4 +1,5 @@
 //! Native Antigravity CLI transcript records; never interpret GENERIC as a response.
+use crate::measure::{agy_call, Measured};
 use crate::model::{Agent, AgentEvent, Kind, Status, Tokens};
 use crate::timeutil::parse_iso_ms;
 use serde_json::Value;
@@ -300,11 +301,13 @@ impl AgyParser {
             let mut call = make_event(self, Kind::ModelCall, "call");
             let tokens = Tokens { input: v["input_tokens"].as_u64(), output: v["output_tokens"].as_u64(), cached: v["cache_read_tokens"].as_u64() };
             if tokens != Tokens::default() { call.tokens = Some(tokens); }
+            call.measured = Measured::call(agy_call(&v, &call.id, ts));
             out.push(call);
         }
         if user || v["content"].is_string() {
             let mut e = make_event(self, if user { Kind::Prompt } else { Kind::Message }, "content");
             e.asks = !user && v["content"].as_str().is_some_and(crate::model::asks_user);
+            if !user { e.measured = v["content"].as_str().and_then(Measured::answer); }
             if capture {
                 if let Some((_, prompt_body)) = subagent_prompt {
                     e.text = Some(cap(prompt_body, 4000));

@@ -7,6 +7,7 @@
 //!
 //! `api-request` is an internal line and may change between versions, so it is best-effort.
 
+use crate::measure::{claude_call, CallUsage, Measured};
 use crate::model::{normalize_agent_id, reasoning_pulse, Agent, AgentEvent, Kind, Status};
 use serde_json::Value;
 
@@ -18,6 +19,39 @@ const MAX_TEXT_CHARS: usize = 4000;
 pub struct ActorHint {
     pub id: String,
     pub label: String,
+}
+
+/// The model calls of one transcript file that no event has carried yet. A line that only holds a tool call may give no event
+/// (a hook reports the tool), so its usage waits for the next event of the same file.
+#[derive(Default)]
+pub struct PendingCalls(Vec<CallUsage>);
+
+impl PendingCalls {
+    /// More calls than this without an event are not a session anybody follows; the oldest go.
+    const MAX: usize = 64;
+
+    /// Reads the usage and the time of `line`, and hands what is waiting to the first of its `events`.
+    pub fn ride(&mut self, line: &str, events: &mut [AgentEvent]) {
+        let answered = line.contains("\"assistant\"") && line.contains("\"usage\"");
+        if !answered && events.is_empty() { return; }
+        let Ok(v) = serde_json::from_str::<Value>(line) else { return };
+        if let Some(call) = claude_call(&v) {
+            // The lines of one message repeat its usage: the last one read is the complete one.
+            self.0.retain(|c| c.key != call.key);
+            if self.0.len() >= Self::MAX { self.0.remove(0); }
+            self.0.push(call);
+        }
+        // An event carries the time its line was READ; the line says when it was written.
+        if let Some(at) = v.get("timestamp").and_then(Value::as_str).and_then(crate::timeutil::parse_iso_ms) {
+            for event in events.iter_mut() { event.measured.get_or_insert_default().at = Some(at); }
+        }
+        if v.get("isCompactSummary").and_then(Value::as_bool) == Some(true) {
+            for event in events.iter_mut() { event.measured.get_or_insert_default().continues = true; }
+        }
+        if let (Some(first), false) = (events.first_mut(), self.0.is_empty()) {
+            first.measured.get_or_insert_default().calls.append(&mut self.0);
+        }
+    }
 }
 
 pub fn parse_line(line: &str, now_ms: u64, capture_text: bool) -> Vec<AgentEvent> {
@@ -110,6 +144,7 @@ pub fn parse_line_with(line: &str, now_ms: u64, capture_text: bool, hint: Option
                         .and_then(Value::as_str)
                         .map(str::to_owned);
                     ev.asks = crate::model::asks_user(text);
+                    ev.measured = Measured::answer(text);
                     if capture_text {
                         ev.text = Some(truncate(text));
                     } else {
@@ -313,6 +348,34 @@ mod tests {
             "message":{"content":[{"type":"thinking","thinking":"hm"}]}}));
         let e = &parse_line(&l, 1, true)[0];
         assert_eq!((e.kind, e.actor_id.as_deref()), (Kind::Reasoning, Some("ab12")));
+    }
+
+    #[test]
+    fn the_usage_of_a_line_without_events_rides_on_the_next_event_once_per_message() {
+        let said = |id: &str, block: serde_json::Value, output: u64| line(json!({"type":"assistant","sessionId":"s1","message":{
+            "id":id,"model":"claude-opus-5-5","usage":{"input_tokens":1,"cache_read_input_tokens":9,"output_tokens":output},"content":[block]}}));
+        let tool = json!({"type":"tool_use","id":"t","name":"Bash","input":{}});
+        let mut pending = PendingCalls::default();
+        for l in [said("m1", tool.clone(), 5), said("m1", tool, 8)] {
+            let mut evs = parse_line(&l, 1, true);
+            assert!(evs.is_empty());
+            pending.ride(&l, &mut evs);
+        }
+        let l = said("m2", json!({"type":"text","text":"Listo, señor."}), 3);
+        let mut evs = parse_line(&l, 1, true);
+        pending.ride(&l, &mut evs);
+        let measured = evs[0].measured.as_deref().unwrap();
+        assert_eq!(measured.calls.iter().map(|c| (c.key.as_str(), c.usage.input, c.usage.output)).collect::<Vec<_>>(),
+            [("m1", Some(10), Some(8)), ("m2", Some(10), Some(3))]);
+        assert_eq!(measured.answer.unwrap().words, 2);
+        assert!(!serde_json::to_string(&evs).unwrap().contains("measured"), "it never leaves the process");
+        let mut later = vec![AgentEvent::new(Agent::Claude, "s1", 2, Kind::Message)];
+        pending.ride("{}", &mut later);
+        assert_eq!(later[0].measured, None, "handed over once");
+        let mut summary = vec![AgentEvent::new(Agent::Claude, "s1", 3, Kind::Prompt)];
+        pending.ride(r#"{"type":"user","isCompactSummary":true,"timestamp":"2026-11-02T03:00:00.000Z"}"#, &mut summary);
+        let measured = summary[0].measured.as_deref().unwrap();
+        assert_eq!((measured.continues, measured.at), (true, Some(1_793_588_400_000)), "a compaction, at the time its line was written");
     }
 
     #[test]

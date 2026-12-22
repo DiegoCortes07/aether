@@ -12,7 +12,7 @@ use crate::adapters::claude::ClaudeAdapter;
 use crate::collector::{now_ms, Sink};
 use crate::linefeed::Cursor;
 use crate::model::{normalize_agent_id, Agent, AgentEvent, Kind};
-use crate::transcript::{hookless_events, parse_line_with, ActorHint, ToolNames};
+use crate::transcript::{hookless_events, parse_line_with, ActorHint, PendingCalls, ToolNames};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -48,6 +48,8 @@ struct Watch {
     hookless: bool,
     /// Belongs to Radar's own assistant/engine inference: drop every line and never discover sub-agents.
     own_inference: bool,
+    /// Usage read from lines that gave no event.
+    calls: PendingCalls,
 }
 
 /// What the scan of the projects directory remembers between passes.
@@ -239,6 +241,7 @@ impl Tailer {
             actor: None,
             hookless: false,
             own_inference: false,
+            calls: PendingCalls::default(),
         });
         // A hook named it: from now on the hooks say its prompt and tools, the transcript only its messages.
         watch.hookless = false;
@@ -319,6 +322,7 @@ impl Tailer {
                         actor: Some(ActorHint { id: normalize_agent_id(&stem), label: "subagent".to_owned() }),
                         hookless,
                         own_inference: false,
+                        calls: PendingCalls::default(),
                     },
                 );
             }
@@ -342,12 +346,16 @@ impl Tailer {
                 }
                 if w.hookless {
                     // No hook reports this session: the user lines (its prompt, its tool results) count too.
-                    for ev in hookless_events(text, now, capture, w.actor.as_ref(), &self.adapter, &mut names) {
+                    let mut events = hookless_events(text, now, capture, w.actor.as_ref(), &self.adapter, &mut names);
+                    w.calls.ride(text, &mut events);
+                    for ev in events {
                         (self.sink)(ev);
                     }
                 } else if text.contains("\"assistant\"") || text.contains("api-request") {
                     // Cheap prefilter: skip the (often huge) tool-result lines without parsing them.
-                    for ev in parse_line_with(text, now, capture, w.actor.as_ref()) {
+                    let mut events = parse_line_with(text, now, capture, w.actor.as_ref());
+                    w.calls.ride(text, &mut events);
+                    for ev in events {
                         (self.sink)(ev);
                     }
                 }
@@ -400,7 +408,7 @@ impl Tailer {
                     discovery.known.insert(path.clone());
                     let mut watched = self.watched.lock().unwrap();
                     if watched.contains_key(&path) { continue; }
-                    watched.insert(path.clone(), Watch { cursor: Cursor::at_start(), last_growth_ms: now, started_ms: now, actor: None, hookless: true, own_inference: false });
+                    watched.insert(path.clone(), Watch { cursor: Cursor::at_start(), last_growth_ms: now, started_ms: now, actor: None, hookless: true, own_inference: false, calls: PendingCalls::default() });
                     let mut start = AgentEvent::new(Agent::Claude, &session, now, Kind::SessionStart);
                     start.project = cwd;
                     (self.sink)(start);

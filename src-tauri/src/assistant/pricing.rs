@@ -97,7 +97,22 @@ pub fn is_priced(provider: &str) -> bool { price_list(provider) != PriceList::No
 /// What one call cost, in millionths of a US dollar. `None` when it cannot be known: the model has no listed price, or
 /// the provider did not report the output or the size of the prompt. An unknown is never counted as zero.
 pub fn cost_micro_usd(provider: &str, model: &str, usage: &Usage) -> Option<u64> {
-    let price = price(provider, model)?;
+    cost_at(price(provider, model)?, usage, 0, true)
+}
+
+/// What a call would cost at the public list price of its model, whoever served it: how a subscription's answers are
+/// compared with a paid key's. It is never a charge. The model is found by name (`Claude Opus 5.5`, `claude-opus-5-5`), and
+/// `None` means the tables do not list it or a count is missing. `hour_writes` is the part of the cache writes kept for an
+/// hour, listed at 2 times the input price (https://platform.claude.com/docs/en/build-with-claude/prompt-caching).
+/// `one_call` is false when `usage` adds up several calls: how long each prompt was is not known, so the long-prompt
+/// prices are left out.
+pub fn list_cost_micro_usd(model: &str, usage: &Usage, hour_writes: u64, one_call: bool) -> Option<u64> {
+    let (name, _) = super::model_name::parse(model)?;
+    let found = ANTHROPIC.iter().chain(&OPENAI).find(|(id, _)| super::model_name::parse(id).is_some_and(|(n, _)| n == name));
+    cost_at(found?.1, usage, hour_writes, one_call)
+}
+
+fn cost_at(price: Price, usage: &Usage, hour_writes: u64, one_call: bool) -> Option<u64> {
     let output = usage.output?;
     let write = usage.cache_write.unwrap_or(0);
     // `cache_miss` is the prompt that was not read from the cache, writes included. What was read is the count the
@@ -110,8 +125,9 @@ pub fn cost_micro_usd(provider: &str, model: &str, usage: &Usage) -> Option<u64>
         (None, Some(input), read) => (input.saturating_sub(read.unwrap_or(0)).saturating_sub(write), read.unwrap_or(0)),
     };
     let prompt = plain.saturating_add(read).saturating_add(write);
-    let [input, cache_read, cache_write, out] = if prompt > price.long_from { price.long } else { [price.input, price.cache_read, price.cache_write, price.output] };
-    let cost = plain as f64 * input + read as f64 * cache_read + write as f64 * cache_write + output as f64 * out;
+    let [input, cache_read, cache_write, out] = if one_call && prompt > price.long_from { price.long } else { [price.input, price.cache_read, price.cache_write, price.output] };
+    let kept = hour_writes.min(write) as f64 * (2.0 * input - cache_write).max(0.0);
+    let cost = plain as f64 * input + read as f64 * cache_read + write as f64 * cache_write + kept + output as f64 * out;
     Some(cost.round() as u64)
 }
 
@@ -163,6 +179,26 @@ mod tests {
         assert_eq!(cost_micro_usd("anthropic-api", "claude-haiku-5-5", &haiku), Some(100_000 + 2500));
         let short = usage(Some(100_000), Some(0), Some(0), Some(100_000), Some(1000));
         assert_eq!(cost_micro_usd("anthropic-api", "claude-haiku-5-5", &short), Some(10_000 + 500));
+    }
+
+    #[test]
+    fn the_list_price_follows_the_model_whoever_served_it() {
+        let u = usage(Some(15), Some(7), Some(5), None, Some(11));
+        let api = cost_micro_usd("anthropic-api", "claude-sonnet-5-5", &u);
+        for name in ["claude-sonnet-5-5", "Claude Sonnet 5.5", "claude-bridge/claude-sonnet-5-5"] {
+            assert_eq!(list_cost_micro_usd(name, &u, 0, true), api, "{name}");
+        }
+        // 5 writes kept for an hour cost 4.00 each, not 2.50.
+        assert_eq!(list_cost_micro_usd("claude-sonnet-5-5", &u, 5, true), Some(137));
+        assert_eq!(list_cost_micro_usd("Gemini 4 Neon", &u, 0, true), None, "a model without a listed price");
+        assert_eq!(list_cost_micro_usd("claude-sonnet-5-5", &usage(None, None, None, None, Some(5)), 0, true), None);
+    }
+
+    #[test]
+    fn a_sum_of_calls_is_not_taken_for_one_long_prompt() {
+        let u = usage(Some(300_000), Some(0), None, None, Some(1000));
+        assert_eq!(list_cost_micro_usd("gpt-6.1-sol", &u, 0, true), Some(300_000 * 4 + 1000 * 15));
+        assert_eq!(list_cost_micro_usd("gpt-6.1-sol", &u, 0, false), Some(300_000 * 2 + 1000 * 10));
     }
 
     #[test]

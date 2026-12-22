@@ -1,4 +1,5 @@
 //! Conversion of verified OpenCode v2 context records to the shared event model.
+use crate::measure::{opencode_call, Measured};
 use crate::model::{Agent, AgentEvent, Kind, Status, Tokens};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -52,6 +53,7 @@ impl Session {
                     };
                     if prior.is_none() {
                         let mut e = make(Kind::ToolStart, Status::Pending, "start");
+                        e.measured = Measured::seen_at(now);
                         if capture {
                             let input = &part["state"]["input"];
                             let text = ["command", "path", "filePath", "description", "pattern", "content", "oldString", "newString"].iter()
@@ -128,6 +130,9 @@ impl Session {
                     call.effort = effort.clone();
                     let tokens = Tokens { input: v["tokens"]["input"].as_u64(), output: v["tokens"]["output"].as_u64(), cached: v["tokens"]["cache"]["read"].as_u64() };
                     if tokens != Tokens::default() { call.tokens = Some(tokens); }
+                    let done = v["time"]["completed"].as_u64().unwrap_or(now);
+                    call.measured = Measured::seen_at(done);
+                    if let Some(m) = call.measured.as_mut() { m.calls.extend(opencode_call(v, &call.id, done)); }
                     out.push(call);
                 }
                 // Read only verified text parts; never serialize reasoning/state/system/tool content.
@@ -144,6 +149,10 @@ impl Session {
                         msg.model = model;
                         msg.effort = effort;
                         msg.asks = crate::model::asks_user(&text);
+                        let whole: String = v["content"].as_array().into_iter().flatten()
+                            .filter(|p| p["type"] == "text").filter_map(|p| p["text"].as_str()).collect();
+                        msg.measured = Measured::answer(&whole);
+                        if let Some(m) = msg.measured.as_mut() { m.at = v["time"]["streamed"].as_u64().or(v["time"]["completed"].as_u64()); }
                         if capture { msg.text = Some(truncate(&text, 4000)); }
                         else { msg.detail = Some(format!("{} characters", text.chars().count())); }
                         out.push(msg);
@@ -192,6 +201,17 @@ mod tests {
         json!({"id":"msg3","type":"idle","time":{"created":5}}),
         json!({"id":"msg4","type":"system","text":"SECRET"})
     ] }
+    #[test]
+    fn a_reply_is_measured_when_it_was_done_not_when_it_was_asked_for() {
+        let events = Session::default().apply("s", &records(), false, true, 9);
+        let of = |kind: Kind| events.iter().find(|e| e.kind == kind).unwrap();
+        let (call, message) = (of(Kind::ModelCall), of(Kind::Message));
+        assert_eq!((call.ts, call.measured.as_deref().unwrap().at, message.measured.as_deref().unwrap().at), (2, Some(4), Some(4)));
+        assert_eq!(call.measured.as_deref().unwrap().calls[0].usage.input, Some(1));
+        assert_eq!(message.measured.as_deref().unwrap().answer.unwrap().words, 2);
+        assert_eq!(of(Kind::Prompt).measured, None);
+    }
+
     #[test]
     fn tool_pending_terminal_baseline_and_capture() {
         for capture in [false, true] {
