@@ -84,6 +84,7 @@ mod answers;
 mod inspector;
 pub(in crate::tui) use inspector::InspectorMemory;
 mod budget;
+mod benchmarks;
 mod bang;
 mod computer_models;
 mod conversation;
@@ -100,6 +101,8 @@ mod voice;
 mod autonomy_tests;
 #[cfg(test)]
 mod budget_tests;
+#[cfg(test)]
+mod benchmarks_tests;
 #[cfg(test)]
 mod mcp_tests;
 #[cfg(test)]
@@ -937,6 +940,7 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
             "synthesis" => self.synthesis_command(arg),
             "autonomy" => self.autonomy_command(arg, session),
             "budget" => self.budget_command(arg, session),
+            "benchmarks" => self.benchmarks_command(arg),
             "pipelines" => self.pipelines_command(arg),
             "mcp" => self.mcp_command(arg),
             "tools" => self.tools_command(arg),
@@ -1214,6 +1218,13 @@ pub(in crate::tui) fn observe_host_with(mut self, terminals: Arc<dyn crate::assi
     /// Puts a structured cosmic usage card at the bottom of the log, and the view with it.
     fn print_usage(&mut self, card: super::UsageCard) {
         self.log.push(Entry::Usage(card));
+        self.rendered.take();
+        self.scroll.set(0);
+    }
+
+    /// Puts the compared benchmarks at the bottom of the log, and the view with them.
+    fn print_benchmarks(&mut self, card: super::benchmark_card::BenchmarkCard) {
+        self.log.push(Entry::Benchmarks(card));
         self.rendered.take();
         self.scroll.set(0);
     }

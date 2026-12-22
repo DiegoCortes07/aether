@@ -136,6 +136,7 @@ Historial, ramificación y comportamiento de mensajes se explican en [lectura de
 | `/synthesis` | `/synthesis [on o off]` | Consulta el estado de síntesis con IA de la memoria, la activa o la desactiva. `on` consume cuota. |
 | `/autonomy` | `/autonomy [preset o set o stop] [--project <ruta>]` | Consulta/controla autonomía; `stop` la detiene de inmediato. El alcance de proyecto debe ser explícito si se usa la opción. |
 | `/budget` | `/budget`, `/budget set <ámbito> <valor>` o `/budget clear <ámbito>` | Muestra el consumo de 24 horas y 7 días o cambia los [topes de gasto y de tokens](#presupuestos-y-avisos). |
+| `/benchmarks` | `/benchmarks [modelos o agentes o proveedores] [24h o 7d o 30d o todo] [filtro]` | Compara rapidez, coste, tokens y detalle de las respuestas medidas del chat y de los agentes. Véase [benchmarks](aether-benchmarks.md). |
 | `/computer` | `/computer [window o allow o status o off]` | En Windows 11, muestra/autoriza una ventana o consulta/detiene la sesión. **Ctrl+Alt+Shift+Backspace** es el paro de emergencia indicado por la interfaz. Revisa la ventana exacta antes de autorizar. |
 | `/mcp` | `/mcp [enable o disable o restart <nombre>]` | Consulta servidores MCP y herramientas, o habilita, deshabilita o reinicia un servidor específico. |
 
