@@ -277,3 +277,19 @@ fn branches_nobody_knows_a_repository_for_need_it_named() {
     assert!(!said.starts_with("refused:"), "{said}");
     assert_eq!(c2.scheduled(), [branch(LEFT[2].0, LEFT[2].1)]);
 }
+
+#[test]
+fn what_a_batch_says_by_itself_reaches_the_open_chat() {
+    let repo = repo_with_verify();
+    let h = harness(&[""], &repo.root);
+    h.aether.attach();
+    let chat = h.aether.console_events();
+    let lost = expected("", "perdida", "aether/perdida-a1b2c3", &repo.root.join("perdida"));
+    h.aether.scheduled.add(sample_schedule(&repo.repo, vec![lost], Mode::Preauthorized));
+    h.aether.scheduled_tick();
+    let said = std::iter::from_fn(|| chat.try_recv().ok()).find_map(|message| match message {
+        crate::aether::ConsoleMessage::BackgroundSay(text) => Some(text),
+        _ => None,
+    });
+    assert!(said.as_ref().is_some_and(|text| text.contains("bloqueada") && text.contains("ya no existe")), "{said:?}");
+}

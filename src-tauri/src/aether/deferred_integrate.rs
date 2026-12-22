@@ -975,7 +975,9 @@ impl Aether {
         if let Some(mem) = self.assistant.memory() {
             let _ = record_turn(&mem, conversation.as_ref(), "aether", &text, crate::collector::now_ms());
         }
-        (self.sink)(&AetherEvent::Say { text, is_final: true });
+        // The open chat reads a channel of its own, not the sink.
+        let engine = self.me.get().cloned().unwrap_or_default();
+        Aether::emit_background_notice(&engine, &self.sink, conversation.as_deref(), text);
     }
 
     /// Evaluates every waiting deferred integration. Must never be called while holding `self.turn`.

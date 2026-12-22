@@ -943,7 +943,11 @@ impl Log {
     }
 
     /// Late asynchronous status/delivery/background notice: inserted without dropping an active draft or stealing confirmation state.
+    /// Of one that ends with the question of the card on screen, only its own words are drawn: the card says the rest.
     pub(super) fn push_background_say(&mut self, text: &str) {
+        let asked = self.asked.as_deref().filter(|_| matches!(self.entries.back(), Some(Entry::Confirm { .. })));
+        let text = asked.and_then(|asked| text.strip_suffix(asked)).map_or(text, str::trim_end);
+        if text.is_empty() { return; }
         self.push_background(Entry::Aether { text: last::sanitize_reply(&say_text(text)), is_final: true });
     }
 
