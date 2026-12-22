@@ -61,6 +61,11 @@ const OFFERS: &[&str] = &[
     "busco", "busque", "buscar", "buscarlo", "buscarla", "buscarlos", "buscarlas", "busquemos", "investigo", "investigue", "investigar", "investigarlo",
     "investigarla", "averiguo", "averigue", "averiguar", "averiguarlo", "averiguarla", "search", "look",
 ];
+/// What an offer may say before its verb. «¿Quieres que añada un campo para buscar en la web?» offers to add a field.
+const OFFER_LEADS: &[&str] = &[
+    "quieres", "deseas", "prefieres", "necesitas", "te", "gustaria", "parece", "puedo", "debo", "si", "o", "y", "entonces", "que", "lo", "la", "los", "las",
+    "do", "you", "want", "me", "to", "should", "shall", "can", "i", "would", "like",
+];
 /// Words that may surround «it» and still leave the topic to the conversation.
 const NEUTRAL: &[&str] = &[
     "en", "internet", "web", "online", "linea", "red", "mas", "informacion", "info", "datos", "detalle", "detalles", "algo", "todo",
@@ -85,12 +90,13 @@ const ASKS: &[&str] = &[
 const LOCAL_WORDS: &[&str] = &[
     "repo", "repositorio", "proyecto", "proyectos", "sesion", "sesiones", "chat", "conversacion", "historial", "archivo", "archivos", "fichero",
     "carpeta", "rama", "commit", "codigo", "funcion", "log", "logs", "terminal", "local", "agente", "agentes", "mision", "memoria",
-    "test", "tests", "pruebas", "readme", "script", "scripts", "panel", "backend", "frontend", "computador", "escritorio", "drive", "gmail", "correo", "correos", "email", "slack", "notion", "jira",
+    "test", "tests", "pruebas", "readme", "script", "scripts", "worktree", "worktrees", "modulo", "modulos", "variable", "constante", "metodo", "endpoint", "grep", "rg", "ripgrep", "panel", "backend", "frontend", "computador", "escritorio", "drive", "gmail", "correo", "correos", "email", "slack", "notion", "jira",
     "repository", "project", "session", "history", "file", "files", "folder", "branch", "code", "function",
 ];
 const REPORTS: &[&str] = &[
     "dime", "cuentame", "explicame", "explica", "detallame", "detalla", "resume", "resumelo", "resumemelo", "resumeme", "muestrame", "muestralo", "dame",
     "compara", "comparalo", "comparala", "comparalos", "comparalas", "comparame",
+    "explicamelo", "explicalo", "explicamela", "cuentamelo", "detallamelo", "detallalo", "profundiza", "amplia", "analiza", "analizalo", "analizala",
     "tell", "explain", "summarize", "show",
 ];
 
@@ -110,6 +116,20 @@ const GLUE: &[&str] = &["por", "con", "sin", "si", "no", "mas", "muy", "ha", "he
 const FILE_ENDINGS: &[&str] = &[
     "rs", "py", "js", "mjs", "ts", "tsx", "jsx", "md", "json", "toml", "yaml", "yml", "html", "css", "sql", "txt", "log", "csv", "lock", "sh", "ps1",
 ];
+
+/// Places that «en la …» can name and that are on the web.
+const PUBLIC_PLACES: &[&str] = &[
+    "web", "red", "internet", "prensa", "noticias", "diarios", "periodicos", "revistas", "medios", "foros", "redes", "sitio", "sitios", "pagina", "paginas",
+    "documentacion", "docs", "tiendas", "tienda", "enciclopedia", "literatura", "articulos", "papers", "estudios", "fuentes", "videos", "wiki", "wikipedia",
+];
+
+/// «en el módulo de audio», «en la clase Usuario»: a common noun with its article that is no place of the web. A name
+/// with a capital («en el GitHub de Rust») can be one.
+fn in_some_other_place(text: &str) -> bool {
+    let all: Vec<&str> = text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    all.windows(3).any(|w| fold_ascii(w[0]) == "en" && matches!(fold_ascii(w[1]).as_str(), "el" | "la" | "los" | "las" | "ese" | "esa" | "este" | "esta")
+        && !is(PUBLIC_PLACES, &fold_ascii(w[2])) && !w[2].starts_with(char::is_uppercase))
+}
 
 /// A place on this computer: `src/aether.rs`, `C:\notas`, «línea 42», «la base de datos», a word of `LOCAL_WORDS`.
 fn names_local_place(text: &str) -> bool {
@@ -198,7 +218,8 @@ pub(super) fn chat_reference(user: &str) -> Option<Reference> {
         let site = SITE_WEB_LOCATIONS.iter().any(|(site, _)| folded.contains(site));
         // «Búscalo y reemplázalo»: what follows is another task.
         let second = rest.first().is_some_and(|w| matches!(w.as_str(), "y" | "and"));
-        return if all[..at].iter().all(|w| is(FILLERS, w)) && !second && (!looks || bare || site) { found(bare) } else { None };
+        let elsewhere = !web && in_some_other_place(request);
+        return if all[..at].iter().all(|w| is(FILLERS, w)) && !second && !elsewhere && (!looks || bare || site) { found(bare) } else { None };
     }
     if let Some(at) = all.iter().position(|w| is(VERBS, w)) {
         let (before, after) = (&all[..at], &all[at + 1..]);
@@ -245,7 +266,8 @@ fn accepted_offer(user: &str, turns: &[(&str, &str)]) -> Option<Reference> {
     let all = words(question);
     let folded = fold_ascii(question);
     let web = GENERIC_WEB_LOCATIONS.iter().any(|loc| folded.contains(loc)) || SITE_WEB_LOCATIONS.iter().any(|(site, _)| folded.contains(site));
-    (web && all.iter().any(|w| is(OFFERS, w)) && !names_local_place(question)).then_some(Reference { web: false, bare: true, chat_can_answer: true, choice: Choice::Selected })
+    let offers = all.iter().find(|w| !is(OFFER_LEADS, w)).is_some_and(|w| is(OFFERS, w));
+    (web && offers && !names_local_place(question)).then_some(Reference { web: false, bare: true, chat_can_answer: true, choice: Choice::Selected })
 }
 
 fn clipped(text: &str) -> String {
@@ -257,7 +279,7 @@ fn clipped(text: &str) -> String {
 }
 
 /// The query names something the chat named: a name, a figure, an acronym («GTA», «F1») or a long word, and does not bury
-/// it under more than three words nobody said. It catches a subject the model made up. It does not prove who said it: a
+/// it under more than two words nobody said, unless it names as many. It catches a subject the model made up. It does not prove who said it: a
 /// text quoted in the chat counts as said, so what protects from a planted one is the card with the exact query.
 fn grounded(query: &str, said: &[String]) -> bool {
     let root = |w: &str| w.chars().take(5).collect::<String>();
@@ -269,7 +291,7 @@ fn grounded(query: &str, said: &[String]) -> bool {
         if said.contains(&root(&word)) { known += 1; }
         else if word.chars().count() >= 4 || word.chars().any(|c| c.is_ascii_digit()) || raw.chars().count() > 1 && raw.chars().all(char::is_uppercase) { unknown += 1; }
     }
-    known > 0 && unknown <= known.max(3)
+    known > 0 && unknown <= known.max(2)
 }
 
 /// Openings of a question about the world, for a fallback that guesses nothing about the user's own work.
@@ -375,6 +397,8 @@ mod tests {
             ("míralo en Wikipedia", true, false),
             ("Buscalo en internet porfa", true, true), ("búscalo en internet, gracias", true, true), ("búscalo y dame los detalles", false, true),
             ("búscalo tú en internet y me cuentas", true, true),
+            ("búscalo y explícamelo", false, true), ("búscalo y profundiza", false, true), ("búscalo en la prensa", false, false),
+            ("búscalo en el GitHub de Rust", false, false), ("búscalo en inglés", false, false),
             ("búscalo en GitHub", false, false), ("búscalo, quiero saber cuánto cuesta", false, false), ("Búscalo. ¿Cuánto cuesta?", false, false),
         ] {
             assert_eq!(read(user), Some((web, bare)), "{user}");
@@ -393,6 +417,7 @@ mod tests {
             "no lo busques", "no, búscalo", "mejor no lo busques en internet", "búscalo sin usar internet", "¿por qué no lo encontró?",
             "busca", "sí", "hola", "gracias", "¿cuánto cuesta?", "¿qué se sabe de esto?", "la búsqueda no funciona", "búscalo\nen internet",
             "búscalo en los tests", "búscalo en internet y en los tests", "búscalo en src/aether.rs", "búscalo en aether.rs", "búscalo en el README", "búscalo en la base de datos",
+            "búscalo en el módulo de audio", "búscalo en el worktree", "búscalo en la clase Usuario", "búscalo en el servidor", "búscalo con grep",
             "búscalo y reemplázalo", "búscalo y dame el archivo", "búscalo en la línea 42", "revísalo en línea 42", "míralo en la red local", "revísalo en Google Drive", "búscalo en mi correo",
             "haz una búsqueda", "averigua por qué falla",
         ] {
@@ -404,7 +429,7 @@ mod tests {
     fn a_query_has_to_be_about_the_conversation() {
         let said = words("Vi que anunciaron la Steam Deck 2 para Chile y quiero comprarla");
         for query in ["precio de la Steam Deck 2 en Chile", "Steam Deck 2 fecha de lanzamiento", "comprar Steam Deck"] { assert!(grounded(query, &said), "{query}"); }
-        for query in ["mejores seguros de auto baratos", "seguros baratos para la moto con descuento de verano y Chile", "cuánto cuesta", ""] { assert!(!grounded(query, &said), "{query}"); }
+        for query in ["mejores seguros de auto baratos", "mejores seguros baratos Chile", "cuánto cuesta", ""] { assert!(!grounded(query, &said), "{query}"); }
         for (chat, query) in [
             ("¿Qué sabes del GTA VI?", "fecha de lanzamiento de GTA VI"), ("y del gta vi qué sabes", "fecha de lanzamiento de gta vi"),
             ("cuánto cuesta estudiar en la UCN", "aranceles UCN"), ("compré BTC ayer", "cotización actual del BTC"), ("me gusta la F1", "clasificación F1 pilotos"),
@@ -415,10 +440,13 @@ mod tests {
     fn only_a_yes_right_after_an_offer_to_search_accepts_it() {
         let offer = [("user", "¿sabes algo?"), ("aether", "No lo sé.\n¿Quieres que lo busque en internet?")];
         assert!(accepted_offer("sí", &offer).is_some() && accepted_offer("dale", &offer).is_some());
+        for last in ["¿Lo busco en internet?", "¿Te gustaría que lo investigue en la web?", "¿Quieres que busque en internet cuánto cuesta?", "Do you want me to search the web for it?"] {
+            assert!(accepted_offer("sí", &[("aether", last)]).is_some(), "{last}");
+        }
         assert!(accepted_offer("no", &offer).is_none() && accepted_offer("¿qué?", &offer).is_none());
         for last in [
             "¿Quieres que lo busque en el código?", "¿Lo busco en internet? Dímelo.", "¿Quieres que te lo explique?", "¿Quieres que investigue por qué falla el build?",
-            "¿Quieres que arregle el buscador?", "¿Añado un campo de búsqueda al panel?", "¿Agrego la búsqueda en la web?", "¿Quieres que lo investigue?",
+            "¿Quieres que añada un campo para buscar en la web?", "¿Quieres que arregle el buscador?", "¿Añado un campo de búsqueda al panel?", "¿Agrego la búsqueda en la web?", "¿Quieres que lo investigue?",
         ] {
             assert!(accepted_offer("sí", &[("aether", last)]).is_none(), "{last}");
         }

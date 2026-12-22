@@ -889,17 +889,33 @@ fn source_quote(passage: &str, hosts: &[String]) -> Option<String> {
     Some(text)
 }
 
+/// A price, an amount or a range: 1,25 · 128K · 300/mes · 5-10.
+fn is_figure(word: &str) -> bool {
+    let word = word.trim_matches(|c: char| !c.is_alphanumeric());
+    let amount = word.split('/').next().unwrap_or_default();
+    let digits = amount.trim_end_matches(char::is_alphabetic);
+    word.len() <= 24 && digits.starts_with(|c: char| c.is_ascii_digit()) && amount.len() <= digits.len() + 2
+        && digits.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | '-' | '–' | '\u{2011}'))
+}
+
+/// Whether `name`, which `redact` reads as the name of a credential, is an ordinary word here because of what follows it.
+fn is_public_label(name: &str, next: &str) -> bool {
+    let next_word = next.trim_matches(|c: char| !c.is_alphanumeric());
+    // «Tokenizador: SentencePiece», «Secretaria: Marta»: longer words that only contain one.
+    let longer = ["tokeni", "secretar", "passwordless"].iter().any(|start| name.starts_with(start)) && name.chars().all(char::is_alphabetic);
+    longer || match name {
+        "basic" => next_word.is_empty() || is_figure(next)
+            || next_word.chars().count() <= 14 && next_word.chars().all(char::is_alphabetic) && next_word.chars().skip(1).all(char::is_lowercase),
+        "bearer" => matches!(next_word.to_lowercase().as_str(), "token" | "tokens" | "auth" | "authentication" | "of" | "is"),
+        // «token: 123456» can be a code; «token: 0,000002» is a price.
+        "token" => is_figure(next) && (next_word.contains(['.', ',']) || next_word.len() <= 3),
+        name => name.ends_with("tokens") && is_figure(next),
+    }
+}
+
 /// `redact` for text about public sources. There, «tokens: 1,25 US$» and «plan Basic 10 €» are prices and no credential:
-/// the text is masked in pieces that end at such a word, when what follows it is a plain word or a figure.
+/// the text is masked in pieces that end at such a label. Everything else is masked as anywhere.
 fn redact_public(text: &str) -> String {
-    let plain = |word: &str| {
-        let word = word.trim_matches(|c: char| !c.is_alphanumeric());
-        // 1,25 · 128K · 300/mes
-        let amount = word.split('/').next().unwrap_or_default();
-        let digits = amount.trim_end_matches(char::is_alphabetic);
-        let figure = digits.starts_with(|c: char| c.is_ascii_digit()) && digits.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | ',')) && amount.len() <= digits.len() + 2;
-        word.len() <= 24 && (figure || word.chars().skip(1).all(char::is_lowercase))
-    };
     let mut out = String::with_capacity(text.len());
     let (mut piece, mut at) = (0, 0);
     while let Some(start) = text[at..].find(|c: char| !c.is_whitespace()).map(|i| at + i) {
@@ -908,14 +924,13 @@ fn redact_public(text: &str) -> String {
         // «tokens:1.000» carries both in one word, and «**Tokens:**» the end of its bold.
         let (name, value) = word.split_once([':', '=']).filter(|(_, value)| !value.trim_start_matches(|c: char| !c.is_alphanumeric()).starts_with(char::is_alphabetic)).unwrap_or((word, ""));
         let name = name.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+        // «tokens : 5», «tokens ≈ 5»: the figure is behind the sign.
+        let next = || if value.contains(char::is_alphanumeric) { value } else { text[end..].split_whitespace().find(|w| w.contains(char::is_alphanumeric)).unwrap_or_default() };
         let header = || text[..start].split_whitespace().next_back().is_some_and(|before| before.to_lowercase().contains("authorization"));
-        if matches!(name.as_str(), "tokens" | "basic" | "bearer") && !header() {
-            let next = if !value.contains(char::is_alphanumeric) { text[end..].split_whitespace().next().unwrap_or_default() } else { value };
-            if plain(next) {
-                let cut = end - value.len();
-                out.push_str(&crate::assistant::redact(&text[piece..cut]));
-                piece = cut;
-            }
+        if ["token", "basic", "bearer", "secretar", "passwordless"].iter().any(|part| name.contains(part)) && is_public_label(&name, next()) && !header() {
+            let cut = end - value.len();
+            out.push_str(&crate::assistant::redact(&text[piece..cut]));
+            piece = cut;
         }
         at = end;
     }
@@ -923,11 +938,17 @@ fn redact_public(text: &str) -> String {
     out
 }
 
+/// One printed call, in the shapes models write them. `prints_calls` knows the lists.
+fn prints_one_call(text: &str) -> bool {
+    let text = text.replace('\'', "\"").replace("\\\"", "\"");
+    let key = |name: &str| text.match_indices(&format!("\"{name}\"")).any(|(at, found)| text[at + found.len()..].trim_start().starts_with(':'));
+    key("tool") || key("name") && ["args", "arguments", "input", "parameters"].iter().any(|name| key(name))
+}
+
 /// The words of a model or a page without secrets, printed calls or addresses that are not a verified source's.
 fn plain_summary(raw: &str, hosts: &[String]) -> Option<String> {
     let text = protocol::final_answer(&redact_public(raw));
-    let one_call = ["\"tool\"", "\"args\""].iter().all(|key| text.contains(key));
-    if one_call || protocol::prints_calls(&text) { return None; }
+    if prints_one_call(&text) || protocol::prints_calls(&text) { return None; }
     prose::clean(&text, hosts).filter(|text| !protocol::prints_calls(text))
 }
 

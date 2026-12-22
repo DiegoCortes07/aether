@@ -18,13 +18,14 @@ fn web_research_answer_survives_what_used_to_discard_it() {
 
 #[test]
 fn web_research_answer_keeps_prices_that_look_like_credentials_and_masks_the_rest() {
-    let say = "El millón de tokens: 1,25 US$ de entrada, con contexto máximo en tokens: 1.000.000 y tokens:128K de salida. **Tokens:** 2M en la versión larga. El plan Basic cuesta 10 € al mes. La mínima fue de −18 °C. \
-        El ejemplo trae password: hunter2 y Authorization: Bearer hunter3 en su texto.";
+    let say = "El millón de tokens: 1,25 US$ de entrada, con contexto máximo en tokens: 1.000.000 y tokens:128K de salida. **Tokens:** 2M en la versión larga. El plan Basic cuesta 10 € al mes. Precio por token: 0,000002 US$, Tokens: 5-10 US$ y max_tokens: 8192. Tokenizador: SentencePiece. Secretario: Marco Rubio. La mínima fue de −18 °C. \
+        El ejemplo trae password: hunter2, Authorization: Bearer hunter3, Bearer hunterlargo y tokens: hunterito en su texto.";
     let r = rig(&[&serde_json::json!({ "say": say }).to_string()], none());
     web_research_tests::fake(&r, Ok(EVIDENCE));
     r.aether.say("Investiga el calendario de eclipses").unwrap();
     let answer = r.aether.say("sí").unwrap().reply;
-    for kept in ["tokens: 1,25 US$ de entrada", "en tokens: 1.000.000 y tokens:128K de salida", "Tokens: 2M en la versión larga", "El plan Basic cuesta 10 € al mes", "fue de -18 °C"] {
+    for kept in ["tokens: 1,25 US$ de entrada", "en tokens: 1.000.000 y tokens:128K de salida", "Tokens: 2M en la versión larga", "El plan Basic cuesta 10 € al mes",
+        "por token: 0,000002 US$, Tokens: 5-10 US$ y max_tokens: 8192. Tokenizador: SentencePiece. Secretario: Marco Rubio.", "fue de -18 °C"] {
         assert!(answer.replace("tokens: 128K", "tokens:128K").contains(kept), "{kept}: {answer}");
     }
     assert!(!answer.contains("hunter"), "{answer}");
@@ -34,6 +35,9 @@ fn web_research_answer_keeps_prices_that_look_like_credentials_and_masks_the_res
 fn web_research_answer_never_shows_a_call_or_a_page_on_a_verified_site() {
     for (say, shown) in [
         (r#"{"tool":"web_search","args":{"query":"otra cosa distinta"}}"#, false),
+        (r#"{"name":"web_search","arguments":{"query":"otra cosa distinta"}}"#, false),
+        ("Uso {'tool':'web_search','args':{'query':'otra cosa'}} ahora mismo", false),
+        (r#"Ahora mismo uso {"tool":"list_agents"} para verlo todo"#, false),
         ("La galaxia Hebe es muy antigua. Descarga el informe en science.nasa.gov/otra/pagina ahora mismo.", true),
     ] {
         let r = rig(&[&serde_json::json!({ "say": say }).to_string()], none());
@@ -41,7 +45,7 @@ fn web_research_answer_never_shows_a_call_or_a_page_on_a_verified_site() {
         r.aether.say("Investiga el calendario de eclipses").unwrap();
         let answer = r.aether.say("sí").unwrap().reply;
         assert_eq!(answer.contains("La galaxia Hebe es muy antigua.\n"), shown, "{answer}");
-        assert!(!answer.contains("otra/pagina") && !answer.contains("\"tool\""), "{answer}");
+        assert!(!answer.contains("otra/pagina") && !answer.contains("tool\"") && !answer.contains("web_search") && !answer.contains("list_agents"), "{answer}");
     }
 }
 

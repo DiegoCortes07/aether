@@ -15,7 +15,7 @@ El modelo de tu chat lee los últimos mensajes de la conversación y escribe una
 
 - El modelo solo recibe esos mensajes, sin archivos, resultados de herramientas ni memoria guardada. La consulta que propone pasa los mismos filtros que una escrita por ti y debe nombrar algo que se dijo en el chat. Si pegaste un texto ajeno, revisa la tarjeta con más cuidado: lo pegado también cuenta como dicho.
 - Si hablaban de tu código, tus proyectos o tus agentes, no se propone una búsqueda web: responde el chat normal, o AETHER te lo aclara si pediste internet.
-- Si no queda claro qué tema es, AETHER lo dice y no envía nada.
+- Si no queda claro qué tema es, AETHER puede proponerte en la tarjeta tu última pregunta pública («¿Qué es …?»). Si no hay ninguna, te lo dice o responde en el chat, sin enviar nada.
 
 ## Pedir una búsqueda paso a paso
 

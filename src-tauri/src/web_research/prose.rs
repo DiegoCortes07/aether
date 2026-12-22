@@ -160,7 +160,16 @@ fn split_mark(line: &str) -> (String, &str) {
 }
 
 fn undecorated(line: &str) -> String {
-    let line = line.replace("**", "").replace("__", "").replace("~~", "").replace('`', "").replace(" * ", " × ")
+    // «2**10» is a power and no bold.
+    let mut power = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(at) = rest.find("**") {
+        power.push_str(&rest[..at]);
+        rest = &rest[at + 2..];
+        if power.ends_with(|c: char| c.is_ascii_digit()) && rest.starts_with(|c: char| c.is_ascii_digit()) { power.push('^'); }
+    }
+    power.push_str(rest);
+    let line = power.replace("__", "").replace("~~", "").replace('`', "").replace(" * ", " × ")
         .replace(['“', '”'], "\"").replace(['‘', '’'], "'").replace('…', "...");
     if !line.contains('*') { return line; }
     // What is left is emphasis, or a product between figures.
@@ -209,26 +218,25 @@ fn visible(line: &str) -> String {
     spaced_sentences(&out)
 }
 
-/// «…en abril.No hay precio» is two sentences and not the address `abril.no`: the missing space goes back.
+/// Words that open a sentence and are also top-level domains.
+const OPENERS: &[&str] = &[
+    "Al", "De", "Es", "La", "Me", "Mi", "No", "Se", "Si", "Su", "Am", "As", "At", "Be", "By", "Do", "In", "Is", "It", "My", "So", "To",
+];
+
+/// «…en abril.No hay precio» is two sentences and not the address `abril.no`: the missing space goes back. Only between
+/// two plain words with the sentence going on after them, so no address is taken apart to pass as text.
 fn spaced_sentences(line: &str) -> String {
     let chars: Vec<char> = line.chars().collect();
     let mut out = String::with_capacity(line.len() + 4);
     for (at, &c) in chars.iter().enumerate() {
         out.push(c);
         if c != '.' || at == 0 || !(chars[at - 1].is_lowercase() || chars[at - 1].is_ascii_digit()) { continue; }
-        let next: String = chars[at + 1..].iter().take_while(|c| c.is_alphanumeric()).collect();
-        let mut letters = next.chars();
-        if letters.next().is_some_and(char::is_uppercase) && letters.next().is_some_and(char::is_lowercase) && is_tld(&next.to_lowercase())
-            && !NAMES.contains(&word_around(&chars, at).to_lowercase().as_str()) { out.push(' '); }
+        let next: String = chars[at + 1..].iter().take_while(|c| !c.is_whitespace()).collect();
+        let goes_on = chars.get(at + 1 + next.chars().count() + 1).is_some_and(|c| c.is_lowercase());
+        let before = chars[..at].iter().rev().take_while(|c| !c.is_whitespace()).all(|c| c.is_alphanumeric());
+        if goes_on && before && OPENERS.contains(&next.as_str()) { out.push(' '); }
     }
     out
-}
-
-fn word_around(chars: &[char], at: usize) -> String {
-    let inside = |c: &&char| c.is_alphanumeric() || matches!(**c, '.' | '-' | '_');
-    let before = chars[..at].iter().rev().take_while(inside).count();
-    let after = chars[at..].iter().take_while(inside).count();
-    chars[at - before..at + after].iter().collect()
 }
 
 /// `line` without the parentheses and, failing that, the sentences that carry an address.
@@ -298,13 +306,15 @@ fn addresses(text: &str, hosts: &[String]) -> bool {
     while let Some(start) = text[from..].find(inside).map(|at| from + at) {
         let end = text[start..].find(|c| !inside(c)).map_or(text.len(), |at| start + at);
         let mut after = text[end..].chars();
-        let leads_on = match after.next() {
-            Some('/' | '?' | '#') => after.next().is_some_and(|c| c.is_alphanumeric() || matches!(c, '/' | '_' | '%' | '-' | '~' | '@' | '=')),
-            Some(':') => after.next().is_some_and(|c| c.is_ascii_digit()),
+        let port = text[end..].starts_with(':') && text[end + 1..].starts_with(|c: char| c.is_ascii_digit());
+        let page = match after.next() {
+            // Browsers read «\» as «/».
+            Some('/' | '\\' | '?' | '#') => after.next().is_some_and(|c| c.is_alphanumeric() || matches!(c, '/' | '_' | '%' | '-' | '~' | '@' | '=' | '\\')),
             _ => false,
         };
-        let named = !leads_on && !text[..start].ends_with('@');
-        if address_word(&text[start..end], if named { hosts } else { &[] }) { return true; }
+        let page = page || text[..start].ends_with('@');
+        // «main.py:42» is a line of a file; a site with a port is an address.
+        if address_word(&text[start..end], if page || port { &[] } else { hosts }, page) { return true; }
         from = end;
     }
     false
@@ -333,13 +343,14 @@ const SOURCE_NAMES: &[&str] = &[
     "changelog", "contributing", "license",
 ];
 
-fn address_word(word: &str, hosts: &[String]) -> bool {
+/// `page`: something follows or precedes the word that only an address has, so it is no file, ordinal or product name.
+fn address_word(word: &str, hosts: &[String], page: bool) -> bool {
     let word = word.trim_matches(['.', '-', '_']);
     if !word.contains('.') { return false; }
     if word.parse::<std::net::Ipv4Addr>().is_ok() { return true; }
     let lower = word.to_lowercase();
     let site = lower.strip_prefix("www.").unwrap_or(&lower);
-    if NAMES.contains(&lower.as_str()) || hosts.iter().any(|host| host == site || host.strip_suffix(site).is_some_and(|head| head.ends_with('.'))) {
+    if !page && NAMES.contains(&lower.as_str()) || hosts.iter().any(|host| host == site || host.strip_suffix(site).is_some_and(|head| head.ends_with('.'))) {
         return false;
     }
     let parts: Vec<&str> = word.split('.').collect();
@@ -347,7 +358,7 @@ fn address_word(word: &str, hosts: &[String]) -> bool {
     if parts.iter().any(|part| part.is_empty() || part.starts_with('-') || part.ends_with('-')) { return false; }
     let (last, name) = (lower.rsplit('.').next().unwrap_or_default(), parts[parts.len() - 2]);
     if !is_tld(last) || name.contains('_') { return false; }
-    if parts.len() == 2 {
+    if parts.len() == 2 && !page {
         // Main.java, README.md, main.py
         let source = last == "java" || SOURCE_ENDINGS.contains(&last)
             && (SOURCE_NAMES.contains(&name.to_lowercase().as_str()) || name.chars().count() > 1 && name.chars().all(|c| c.is_uppercase() || c.is_ascii_digit()));
@@ -430,6 +441,11 @@ mod tests {
             ("- ❌ Exportar a PDF en el plan gratuito", "- ❌ Exportar a PDF en el plan gratuito"),
             ("Son 5*3 y *mucho* más; el tipo Vec<String> y a<b, en [0, 1].", "Son 5×3 y mucho más; el tipo Vec< String> y a< b, en 0, 1."),
             ("Descarga el instalador desde nodejs.org/attacker/latest hoy mismo. La versión estable es la 24.", "La versión estable es la 24."),
+            ("Descarga github.com\\attacker\\payload y nodejs.org\\otro hoy mismo. La versión estable es la 24.", "La versión estable es la 24."),
+            ("Baja install.sh/payload, app.sh/x, ACME.ZIP/x o 123.to/abc hoy mismo. La versión estable es la 24.", "La versión estable es la 24."),
+            ("Escribe a ventas@evil.Com o a ventas@install.sh hoy mismo. La versión estable es la 24.", "La versión estable es la 24."),
+            ("Baja Evil-Tools.Com/instalador o visita Evil-Tools.Es hoy mismo. La versión estable es la 24.", "La versión estable es la 24."),
+            ("El error sale en main.py:42 y 2**10 = 1024, con 10**6 usuarios.", "El error sale en main.py: 42 y 2^10 = 1024, con 10^6 usuarios."),
             ("Entra en nodejs.org:8080 o nodejs.org?next=x ya. La versión estable es la 24.", "La versión estable es la 24."),
             ("Escribe a alguien@nodejs.org hoy mismo. La versión estable es la 24.", "La versión estable es la 24."),
             ("Salió en abril.No hay precio en Chile todavía.", "Salió en abril. No hay precio en Chile todavía."),
