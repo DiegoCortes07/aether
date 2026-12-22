@@ -799,6 +799,7 @@ impl Aether {
                     first
                 };
                 input.draft.lock().unwrap_or_else(|e| e.into_inner()).push(text);
+                if first_words { self.latency.first_text(); }
                 if input.save_transcript && crate::assistant::api::Engine::from_id(input.engine).is_none() {
                     self.emit(AetherEvent::SayDelta { text: text.to_owned() });
                 } else if input.save_transcript && first_words {
@@ -807,7 +808,7 @@ impl Aether {
             }
         };
         runner.watch_listing(&host.listed);
-        let started = Instant::now();
+        let (started, calls_before) = (Instant::now(), self.latency.calls());
         let result = std::thread::scope(|scope| {
             scope.spawn(|| {
                 let mut guard = done.done.lock().unwrap_or_else(|e| e.into_inner());
@@ -848,6 +849,7 @@ impl Aether {
         if let Some(timing) = binding.and_then(|chat| chat.session.timing.lock().unwrap().take()) {
             self.latency.native(timing);
         }
+        self.latency.native_run(engine_label(input.engine), input.model.unwrap_or_default(), calls_before, &result, timed_out.load(Ordering::SeqCst));
 
         let sources = std::mem::take(&mut *host.sources.lock().unwrap_or_else(|e| e.into_inner()));
         let options = std::mem::take(&mut *host.options.lock().unwrap_or_else(|e| e.into_inner()));
@@ -1154,6 +1156,7 @@ impl Aether {
             budget, super::ANSWER_NOW, turn.digest, turn.guests,
         );
         let answer = provider.run(&prompt, &self.stop, &limits).ok()?;
+        self.latency.model_call(super::latency::ModelCall { engine, model: answer.model.clone(), usage: answer.usage.unwrap_or_default(), answered: true, single: true }, false);
         if self.stop.load(Ordering::SeqCst) || protocol::leaked_native_tools(&answer.response) { return None; }
         let reply = protocol::parse_reply(&answer.response);
         if !reply.calls.is_empty() || reply.say.trim().is_empty() || super::progress_note(&reply) { return None; }
@@ -1311,7 +1314,7 @@ impl Aether {
                     "agy" if availability::agy(&host) == Availability::Ready => Arc::new(crate::assistant_agy::AgyProvider::detect().native_runner()),
                     "opencode" if crate::assistant_opencode::executable_on(&host.path) => Arc::new(crate::assistant_opencode::OpenCodeProvider::for_engine().native_runner()),
                     // The API providers (every direct API row, compat ones included) the turn's snapshot built, with the model and effort applied (None: a CLI, or a disallowed DeepSeek base).
-                    id if id == "deepseek" || crate::assistant::api::Engine::from_id(id).is_some() => Arc::new(snapshot.provider_for(id)?.native_runner()?),
+                    id if id == "deepseek" || crate::assistant::api::Engine::from_id(id).is_some() => Arc::new(snapshot.provider_for(id)?.native_runner()?.with_call_hook(self.latency.request_hook(id))),
                     _ => return None,
                 }
             }

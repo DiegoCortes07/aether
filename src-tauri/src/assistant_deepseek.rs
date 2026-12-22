@@ -73,6 +73,14 @@ fn peak_rates(model: &str) -> (f64, f64, f64) {
     }
 }
 
+/// The most one call of `model` can cost, in micro-dollars (`peak_rates`). `None` without both token counts.
+pub(crate) fn cost_micro_usd(model: &str, usage: &crate::assistant::usage::Usage) -> Option<u64> {
+    let (hit, miss, out) = peak_rates(model);
+    let (input, output) = (usage.input?, usage.output?);
+    let read = usage.cache_read.unwrap_or(0).min(input);
+    Some((read as f64 * hit + (input - read) as f64 * miss + output as f64 * out).round() as u64)
+}
+
 impl SpendLog {
     pub fn new() -> Self { Self::default() }
 
@@ -669,6 +677,9 @@ mod tests {
         assert!((f - (800.0 * 0.006 + 200.0 * 0.30 + 50.0 * 1.20) / 1e6).abs() < 1e-12, "{f}");
         assert!((p - (800.0 * 0.044 + 200.0 * 1.32 + 50.0 * 3.96) / 1e6).abs() < 1e-12, "{p}");
         assert!(p > f);
+        let one = crate::assistant::usage::Usage { input: Some(1000), output: Some(50), cache_read: Some(800), ..Default::default() };
+        assert_eq!(cost_micro_usd("deepseek-flash", &one), Some((f * 1e6).round() as u64));
+        assert_eq!(cost_micro_usd("deepseek-flash", &Default::default()), None);
         let mixed = SpendLog::new();
         mixed.add_for("deepseek-flash", 1, usage());
         mixed.add_for("deepseek-v4-pro", 2, usage());

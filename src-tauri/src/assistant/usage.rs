@@ -498,9 +498,14 @@ mod tests {
         let sink: CallSink = { let told = told.clone(); Arc::new(move |p: &str, m: &str, _ts: u64, u: &Usage| told.lock().unwrap().push((p.to_owned(), m.to_owned(), u.input, u.output))) };
         let p = Metered::wrap_with(Arc::new(Api { model: "m".into() }), log.clone(), sink);
         // A provider rebuilt from it (`/model`, `/effort`) keeps the accounting.
-        let runner = p.with_model("m2").unwrap().native_runner().expect("the wrapper forwards the runner");
+        let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let second = heard.clone();
+        // A second listener hears every request too, and the log still counts each one once.
+        let runner = p.with_model("m2").unwrap().native_runner().expect("the wrapper forwards the runner")
+            .with_call_hook(Arc::new(move |model: &str, usage: &Usage| second.lock().unwrap().push((model.to_owned(), usage.input))));
         runner.report_call("m2", &usage(Some(100), Some(20), Some(40)));
         runner.report_call("m2", &usage(Some(7), Some(1), None));
+        assert_eq!(*heard.lock().unwrap(), [("m2".to_owned(), Some(100)), ("m2".to_owned(), Some(7))]);
         assert_eq!(*told.lock().unwrap(), [("api-fixture".to_owned(), "m2".to_owned(), Some(100), Some(20)), ("api-fixture".to_owned(), "m2".to_owned(), Some(7), Some(1))], "the sink hears each request once");
         let rows = log.by_provider(0);
         assert_eq!((rows.len(), rows[0].provider.as_str(), rows[0].model.as_str(), rows[0].totals.calls, rows[0].totals.usage.input), (1, "api-fixture", "m2", 2, Some(107)));
