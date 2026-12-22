@@ -785,6 +785,19 @@ fn immediate_clause<'a>(chunk: &'a str, words: &[(usize, &'a str, bool)], start_
     clean_clause(&chunk[from..end])
 }
 
+/// «¿Puedes crear un agente en A y otro en B?»: the mark closes the question that was already open, and what the «y» adds
+/// is more of the same request, unless it asks AETHER something («… y me dices cómo va?»).
+fn same_question(before: &str, rest: &str) -> bool {
+    if !is_polite_action_question(before) || is_action_imperative(before) || has_unquoted_question_mark(before) { return false; }
+    let rest = rest.trim_end_matches('?').to_lowercase();
+    let mut words = rest.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty());
+    let first = words.clone().next().unwrap_or("");
+    let to_the_user = matches!(first, "me" | "nos" | "te" | "si") || first.ends_with("rme") || first.ends_with("rnos");
+    let asks = words.any(|w| matches!(w, "qué" | "cómo" | "cuál" | "cuáles" | "cuánto" | "cuánta" | "cuántos" | "cuántas" | "cuándo" | "dónde" | "quién"
+        | "what" | "how" | "which" | "why" | "where" | "when" | "who" | "tell"));
+    !to_the_user && !asks && !reply_step(&rest)
+}
+
 /// Split a single non-sequenced chunk only at genuine unquoted multi-intent boundaries
 /// (never inside quotes, never noun coordinations like «el menú y la barra», never feature descriptions like T9).
 fn split_compound_chunk(chunk: &str) -> Vec<String> {
@@ -841,7 +854,8 @@ fn split_compound_chunk(chunk: &str) -> Vec<String> {
                 if !before.is_empty() && !next_clause.is_empty() {
                     let before_kind = classify_step(before);
                     let before_is_action = is_explicit_action_clause(before);
-                    let suffix_is_reply = reply_step(next_clause);
+                    let more = matches!(w.as_str(), "y" | "and" | "también" | "tambien" | "además" | "ademas" | "also");
+                    let suffix_is_reply = reply_step(next_clause) && !(more && same_question(before, next_clause));
                     let split_reply_after = before_is_action && suffix_is_reply;
                     let split_action_after = matches!(before_kind, StepKind::Reply | StepKind::Read) && is_action_imperative(next_clause);
                     let split_read_after = before_is_action

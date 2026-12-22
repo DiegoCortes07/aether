@@ -235,6 +235,44 @@ fn decompose_and_plan_tracker_respect_explicit_order_and_keep_simple_requests_si
 }
 
 #[test]
+fn a_polite_question_keeps_everything_it_asks_for() {
+    use super::backlog::{decompose_request, PlanTracker, StepKind::{Action, Read, Reply}};
+
+    for (request, kinds) in [
+        // The mark closes the question that was already open.
+        ("¿puedes crear un agente en nube4-bot y otro en nube4-notas?", vec![Action]),
+        ("puedes lanzar un agente para la web y otro para la app?", vec![Action]),
+        ("¿me lanzas un agente en nube4-bot y otro en nube4-notas?", vec![Action]),
+        ("¿podrías lanzar agentes en nube4-bot, nube4-notas y nube4-panel-web?", vec![Action]),
+        ("can you launch an agent in nube4-bot and another in nube4-notas?", vec![Action]),
+        ("¿creas un agente para el menú y el buscador?", vec![Action]),
+        ("¿puedes arreglar el menú y el buscador?", vec![Action]),
+        ("¿puedes lanzar un agente en nube4-bot y cerrar el de nube4-notas?", vec![Action]),
+        ("¿me lanzas un agente en nube4-bot y también otro en nube4-notas?", vec![Action]),
+        // What it asks AETHER, or another question, is still a step of its own.
+        ("¿puedes lanzar un agente y decirme cómo va?", vec![Action, Reply]),
+        ("¿puedes lanzar un agente en nube4-bot y me dices cómo va el otro?", vec![Action, Reply]),
+        ("¿puedes lanzar un agente en nube4-bot y contarme cómo va el otro?", vec![Action, Reply]),
+        ("¿lanzas un agente en nube4-bot y cómo va el otro?", vec![Action, Reply]),
+        ("¿puedes lanzar un agente y me avisas?", vec![Action, Reply]),
+        ("¿puedes lanzar un agente en nube4-bot, pero el de nube4-notas ya terminó?", vec![Action, Reply]),
+        ("crea un agente para X y qué opinas del menú?", vec![Action, Reply]),
+        ("crea un agente para X y el menú está roto?", vec![Action, Reply]),
+        ("¿puedes lanzar un agente? y el otro ya terminó?", vec![Action, Reply]),
+        ("lanza un agente para X y revisa el estado de los tests", vec![Action, Read]),
+    ] {
+        let steps = decompose_request(request);
+        assert_eq!(steps.iter().map(|step| step.kind).collect::<Vec<_>>(), kinds, "{request} -> {steps:?}");
+    }
+
+    // So the second agent is still to do after the first one.
+    let first = Call { tool: "dispatch_mission".into(), args: json!({"repo": "C:/hack/nube4-bot", "task": "mejoras"}) };
+    let left = PlanTracker::from_request("¿puedes crear un agente en nube4-bot y otro en nube4-notas?").after_ask_steps(&first, &[]);
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert!(left[0].label().ends_with("(van 1 de 2; falta: nube4-notas)"), "{}", left[0].label());
+}
+
+#[test]
 fn independent_after_expiry_drops_actions_but_preserves_consultations() {
     let refused = [("dispatch_mission".to_owned(), "fuera de las raíces".to_owned())];
     let backlog = Backlog::after_ask(

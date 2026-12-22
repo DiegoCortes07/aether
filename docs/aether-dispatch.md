@@ -41,7 +41,7 @@ El selector muestra lo que el host puede iniciar; cambiar de motor/modelo o de e
 
 ### Pedir varios agentes en un mensaje
 
-Pide todos en la misma frase, por ejemplo «deja agentes en los 3 proyectos» o «lanza un agente en web, otro en móvil y otro en datos». AETHER los propone uno tras otro, sin que tengas que pedir los que faltan. Cada agente tiene su selector de modelo, su tarjeta y, si corresponde, su `AUTORIZO PELIGRO`: aprobar uno no aprueba los demás.
+Pide todos en la misma frase, por ejemplo «deja agentes en los 3 proyectos» o «lanza un agente en web, otro en móvil y otro en datos»; también como pregunta: «¿puedes lanzar uno en web y otro en móvil?». AETHER los propone uno tras otro, sin que tengas que pedir los que faltan. Cada agente tiene su selector de modelo, su tarjeta y, si corresponde, su `AUTORIZO PELIGRO`: aprobar uno no aprueba los demás.
 
 | Si respondes | Qué pasa |
 |---|---|
