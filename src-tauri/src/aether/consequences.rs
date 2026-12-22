@@ -13,6 +13,7 @@ pub(super) const LABEL: &str = "Si autorizas";
 
 const AS_YOU: &str = "El agente lo recibe como si lo escribieras tú y puede actuar sobre tus archivos.";
 const KEPT: &str = "Se corta lo que esté haciendo; lo que ya escribió en disco se queda.";
+const GOES_ON: &str = "Sigue en segundo plano: puedes seguir escribiendo y te aviso al terminar.";
 
 /// What a yes to `op` brings.
 pub(super) fn of_op(op: &Op) -> Vec<&'static str> {
@@ -23,8 +24,10 @@ pub(super) fn of_op(op: &Op) -> Vec<&'static str> {
         Op::CreateRepo { public: false, .. } => vec!["Solo lo verás tú y a quien invites."],
         Op::PushInitial { .. } => vec!["Tu código sale de este equipo y lo ve quien tenga acceso al repositorio."],
         Op::Publish(_) => vec!["Los commits salen de este equipo y los ve quien tenga acceso al repositorio."],
-        Op::IntegrateWorktrees(_) => vec!["Sigue en segundo plano: puedes seguir escribiendo y te aviso al terminar."],
-        Op::ScheduleIntegration(_) => vec!["Se hará más tarde sin volver a preguntarte."],
+        Op::IntegrateWorktrees(_) => vec![GOES_ON],
+        // With nobody to wait for, it starts at once.
+        Op::ScheduleIntegration(s) if s.waiting_on.is_empty() => vec![GOES_ON],
+        Op::ScheduleIntegration(_) => vec!["Se hará más tarde. Si un agente queda a medias, volveré a preguntarte."],
         Op::Dispatch(m) => mission(m.plan.is_folder()),
         Op::Delegate(m) => mission(m.mission.plan.is_folder()),
         Op::Compare(_) => vec!["Dos agentes trabajan a la vez y los dos consumen uso.", "Cada uno tiene una carpeta y una rama propias; no toco tu árbol."],

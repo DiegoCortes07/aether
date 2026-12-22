@@ -33,12 +33,14 @@ Si puedes compilar, elige **una** de las dos entradas de cada fila. No hay que e
 |---|---|---|
 | Iterar | `aether-worktrees verify --quick` | `node scripts/verify.mjs quick` |
 | Probar los dos crates y los scripts | `aether-worktrees verify --full` | `node scripts/verify.mjs full` |
-| Generar binarios de desarrollo | `aether-worktrees build` | `node scripts/verify.mjs build` |
+| Generar los binarios optimizados | `aether-worktrees build` | `node scripts/verify.mjs release` |
+| Generar binarios de desarrollo | — | `node scripts/verify.mjs build` |
 
 - **Antes de ejecutar**: `aether-worktrees verify --list` y `aether-worktrees build --list` muestran pasos sin correrlos. Comprueba siempre la configuración de un repositorio nuevo: sus comandos ejecutan código local.
 - **Rápida**: `cargo check --lib --tests` desde `src-tauri/`, `cargo check --manifest-path crates/aether-worktrees/Cargo.toml --all-targets` desde la raíz y el grupo de pruebas Node. Cargo puede compilar dependencias y ejecutar scripts de construcción.
 - **Completa**: pruebas Rust del paquete principal desde `src-tauri/`, pruebas del crate de worktrees y `npm test`. El ejecutor puede detenerse en el primer paso fallido: no cuentes los restantes como aprobados. Las pruebas ignoradas, incluida la evaluación que consume cuentas reales, no se activan por defecto.
-- **Compilación**: `cargo build` para ambos paquetes, en perfil de desarrollo. No publica, no crea por sí sola los paquetes npm y no sustituye las pruebas. La compilación de distribución utiliza `--release`.
+- **Compilación**: `release` genera los cinco ejecutables optimizados y es lo que hace «recompila» desde el chat; `build` compila ambos paquetes en perfil de desarrollo. Ninguna publica, crea los paquetes npm ni sustituye las pruebas.
+- **Con Aether abierto** (Windows no deja sobrescribir un `.exe` en uso): `release` aparta el que esté corriendo como `….exe.old-…`, deja una copia en su sitio y compila encima. La sesión abierta sigue con la versión anterior: ciérrala y vuelve a abrirla para usar la nueva. La siguiente compilación borra lo apartado que ya no se use.
 
 La configuración del repositorio limita a 2.700 segundos los pasos de verificación y a 1.800 los de compilación cuando se ejecutan a través del gestor. No confundas esos límites con el tiempo estimado del trabajo.
 

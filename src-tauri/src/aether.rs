@@ -1250,10 +1250,10 @@ Tools:
 {\"tool\":\"resolve_worktree_conflicts\",\"args\":{\"folder\":\"absolute path of the repository\",\"branch\":\"local branch with real merge conflicts against base\",\"base\":\"optional base branch\",\"program\":\"optional agent program\",\"model\":\"optional\",\"effort\":\"optional\",\"profile\":\"optional, Gentle Shell only\"}}   (when integrating a branch hits real merge conflicts, creates an isolated resolution worktree and branch starting from that branch, runs the merge there leaving conflict markers only in that isolated tree, and launches an isolated agent with a handoff brief to resolve and verify without touching base or the original branch; ALWAYS asks for Radar confirmation first)
 - To integrate/merge branches or worktrees of an allowed project (and optionally rebuild), inspect with worktrees_status or worktrees_integrate_plan first, then call worktrees_integrate_apply so Radar asks the user for confirmation. For several branches into the same target use one confirmed batch, not separate calls. When combinedVerification is true the requested checks run once on the combined result before the target advances, not on each branch. Never push and never discard uncommitted user work.
 - Offer resolve_worktree_conflicts for real conflicts against the base. A conflict between sources may need the entire batch to reproduce. A recommendation is not a selected resolver: report the agent on the resolution confirmation, otherwise say the choice is pending.
-{\"tool\":\"schedule_worktree_integration\",\"args\":{\"missions\":[\"mission id or slug\"],\"repo\":\"optional absolute path of the repository\",\"base\":\"optional base branch\",\"strategy\":\"optional: merge|rebase\",\"verify\":\"optional: full|quick|none (default full)\",\"rebuild\":false,\"mode\":\"optional: confirm_when_ready (default)|preauthorized\"}}   (waits for the listed missions to finish and then prepares the confirmation card without touching git, or when mode is preauthorized integrates once all finish clean with commits and no conflicts; preauthorized requires Radar confirmation at registration, never pushes)
-{\"tool\":\"list_scheduled_integrations\",\"args\":{}}   (read-only: lists every deferred integration registered in this session with its status, missions and mode)
-{\"tool\":\"cancel_scheduled_integration\",\"args\":{\"id\":\"optional schedule id\",\"repo\":\"optional absolute path of the repository\"}}   (cancels waiting deferred integrations matching id or repo without touching git; pass exactly one of id or repo)
-- Use schedule_worktree_integration when the user asks to integrate missions \"cuando terminen\"; use mode preauthorized only when the user explicitly pre-authorizes that concrete batch (Radar confirms registration). A scheduled integration never pushes: publishing still needs publish_branches with its own Radar confirmation.
+{\"tool\":\"schedule_worktree_integration\",\"args\":{\"branches\":[\"branch, or mission id or slug; omit it for every pending one\"],\"wait_for\":[\"optional: other work to wait for, not integrated\"],\"repo\":\"optional absolute path of the repository\",\"base\":\"optional\",\"strategy\":\"optional: merge|rebase\",\"verify\":\"optional: full|quick|none (default full)\",\"rebuild\":false,\"mode\":\"optional: confirm_when_ready (default)|preauthorized\"}}   (waits until nobody works on those branches, then integrates them in one batch and, with rebuild:true, runs the build steps; confirm_when_ready asks then, and its question expires in a minute; preauthorized asks once, now. Never pushes)
+{\"tool\":\"list_scheduled_integrations\",\"args\":{}}   (read-only: status, branches, mode and who each one waits for)
+{\"tool\":\"cancel_scheduled_integration\",\"args\":{\"id\":\"schedule id\",\"repo\":\"or absolute path of the repository\"}}   (cancels waiting ones without touching git; pass exactly one of id or repo)
+- \"Integra las 5 ramas cuando terminen y recompila\" is ONE schedule_worktree_integration call: every branch meant, also those already finished or whose agent was stopped, rebuild true, mode preauthorized (the order is the authorization). Use confirm_when_ready only if the user wants to decide at the end. Publishing still needs publish_branches with its own Radar confirmation.
 {\"tool\":\"add_root\",\"args\":{\"path\":\"absolute path\"}}   (a new working root)
 {\"tool\":\"list_workspaces\",\"args\":{}}
 {\"tool\":\"list_dir\",\"args\":{\"folder\":\"...\",\"path\":\"relative or empty\"}}   (a folder with more entries than one result holds names the \"skip\" to pass for the next ones)
@@ -2154,6 +2154,7 @@ impl Aether {
     /// fixture can still take `Arc::get_mut` and calls it only when it needs those threads.
     pub(crate) fn attach(self: &Arc<Self>) {
         let _ = self.me.set(Arc::downgrade(self));
+        self.look_out();
     }
 
     /// The engine as an `Arc`, once `attach`ed and while it is alive.
@@ -2170,6 +2171,8 @@ impl Aether {
         engine.recover_pipelines();
         // An encargo that had a mission in flight, or was deciding, is paused; nothing is launched by loading it.
         engine.recover_workbenches();
+        // An integration that waited goes on waiting; one allowed to act alone needs a new yes for that.
+        engine.recover_schedules();
         engine
     }
 
@@ -2609,7 +2612,7 @@ impl Aether {
         self.pause_workbenches_for_stop();
         drop(workbenches);
         drop(pipelines);
-        self.scheduled.cancel_all("detenido por «parar todo»");
+        let _ = self.scheduled.cancel_all("detenido por «parar todo»");
         self.stop_integrators();
         self.drop_pending();
         self.drop_backlog();
@@ -3095,7 +3098,13 @@ impl Aether {
                 backlog = if expired { self.take_backlog_on_expiry(question.as_deref()) } else { self.take_backlog(question.as_deref()) };
                 let cancelled = if backlog.is_some() { pending.summary() } else { String::new() };
                 resolved = Some((false, expired, cancelled));
-                "Cancelado. No hice nada.".to_owned()
+                match &pending {
+                    // It waited already: the question was whether it still may go in without asking.
+                    Pending::Op { op: Op::ScheduleIntegration(s), .. } if self.scheduled.waiting().iter().any(|x| x.id == s.id) => {
+                        "De acuerdo. Sigue en espera: te preguntaré cuando esté lista.".to_owned()
+                    }
+                    _ => "Cancelado. No hice nada.".to_owned(),
+                }
             }
             Answer::Yes if !pending.danger().is_empty() => {
                 // A plain yes is not enough for something dangerous: keep waiting for the exact phrase.

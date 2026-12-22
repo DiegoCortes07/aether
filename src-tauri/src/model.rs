@@ -252,6 +252,18 @@ impl AgentEvent {
         fence.is_none()
     }
 
+    /// What its branch lacks, when a root agent says it is not ready to integrate: the other end of the line that
+    /// `declares_task_done` reads. Read loosely, because taking a quoted example for one only gets the user asked.
+    pub fn declares_not_ready(&self) -> Option<&str> {
+        if self.kind != Kind::Message || self.tool.is_some() || self.actor.is_some() || self.actor_id.is_some() || self.parent_session_id.is_some() {
+            return None;
+        }
+        let (_, said) = self.text.as_deref()?.rsplit_once("RAMA LISTA PARA INTEGRAR:")?;
+        let said = said.lines().next()?.trim_start_matches([' ', '*', '`']);
+        let missing = said.get(2..).filter(|_| said[..2].eq_ignore_ascii_case("no"))?;
+        (!missing.starts_with(char::is_alphanumeric)).then(|| missing.trim_matches([' ', '*', '`', ',', ':', ';', '.', '-', '–', '—']))
+    }
+
     pub fn new(agent: Agent, session_id: impl Into<String>, ts: u64, kind: Kind) -> Self {
         Self {
             id: uuid::Uuid::new_v4().to_string(),

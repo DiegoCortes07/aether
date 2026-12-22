@@ -32,13 +32,17 @@ fn folder_key(path: &str) -> String {
     n.strip_prefix("//?/").map(str::to_owned).unwrap_or(n)
 }
 
+/// Whether `path` is `folder` or inside it. Nothing is inside an empty one.
+pub(in crate::aether) fn inside(folder: &str, path: &str) -> bool {
+    let (root, path) = (folder_key(folder), folder_key(path));
+    !root.is_empty() && (path == root || path.starts_with(&format!("{root}/")))
+}
+
 /// The alive terminals of `list` that run in `folder` or inside it, the mission's own `hosted` one first: its own id,
 /// its folder, or the folder a running agent of it reported (a console shell's agent).
-fn live_in(list: &[SessionInfo], hosted: &str, folder: &str) -> Vec<String> {
-    let root = folder_key(folder);
-    let inside = |cwd: &str| { let c = folder_key(cwd); !root.is_empty() && (c == root || c.starts_with(&format!("{root}/"))) };
+pub(in crate::aether) fn live_in(list: &[SessionInfo], hosted: &str, folder: &str) -> Vec<String> {
     let mut ids: Vec<String> = list.iter()
-        .filter(|s| s.alive && (s.id == hosted || inside(&s.cwd) || s.agents.iter().any(|a| a.running() && inside(&a.cwd))))
+        .filter(|s| s.alive && (s.id == hosted || inside(folder, &s.cwd) || s.agents.iter().any(|a| a.running() && inside(folder, &a.cwd))))
         .map(|s| s.id.clone()).collect();
     ids.sort_by_key(|id| id != hosted);
     ids

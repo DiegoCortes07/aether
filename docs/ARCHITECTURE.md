@@ -91,7 +91,8 @@ Un Git worktree aísla los archivos de trabajo, **no** encierra al agente en una
 
 Dentro de **datos**:
 
-- `radar_memory.db` contiene tablas para proyectos, sesiones, auditoría, preferencias, conversaciones, ramas de chat, resúmenes, raíces de trabajo y misiones. `aether_conversations` identifica las conversaciones de la TUI y `aether_conversation_turns` guarda turnos. La tabla histórica `aether_turns` no es la conversación actual de la TUI.
+- `radar_memory.db` contiene tablas para proyectos, sesiones, auditoría, preferencias, conversaciones, ramas de chat, resúmenes, raíces de trabajo, misiones e integraciones en espera. `aether_conversations` identifica las conversaciones de la TUI y `aether_conversation_turns` guarda turnos. La tabla histórica `aether_turns` no es la conversación actual de la TUI.
+- `deferred/<id>.lock` indica que una ventana abierta atiende esa integración en espera. El sistema lo libera al cerrarla.
 - `tui-settings.json` conserva preferencias de la interfaz. `mcp-servers.json` es la configuración opcional de programas MCP. `prompts/` y `commands/` contienen [plantillas del usuario](aether-tui-commands.md); `exports/` contiene exportaciones y `pastes/` puede contener material pegado.
 - El [esquema de persistencia](../src-tauri/src/persistence.rs) separa metadatos observados, evidencia de herramientas e historial de chat. No asumas que la base solo contiene nombres de archivos: lo que envíes al asistente puede aparecer como contenido de conversación.
 

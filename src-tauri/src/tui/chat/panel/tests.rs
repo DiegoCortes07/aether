@@ -4988,6 +4988,29 @@ fn pre_ask_answer_remains_visible_above_confirmation_card_in_tui() {
     assert!(answer_pos < confirm_pos, "answer must render above confirmation card: {rendered}");
 }
 
+#[test]
+fn a_notice_that_announces_a_card_does_not_say_its_question_again() {
+    let (_, _, mut panel) = fixture(vec![], false);
+    let (tx, rx) = aether::console_queue::channel();
+    panel.set_console_events(rx);
+    let question = "Para esto necesito tu OK: voy a integrar las ramas. ¿Lo hago? (responde sí o no)";
+    tx.send(console_event(AetherEvent::Confirm {
+        title: "aether_worktrees_integrate".into(),
+        what: "integrar las ramas".into(),
+        danger: Vec::new(),
+        parts: Vec::new(),
+        question: question.into(),
+        expires_at: u64::MAX,
+    })).unwrap();
+    tx.send(aether::ConsoleMessage::BackgroundSay(format!("Integración diferida int-1 lista.\n{question}"))).unwrap();
+    tx.send(aether::ConsoleMessage::BackgroundSay(question.into())).unwrap();
+    panel.poll();
+    let entries: Vec<&Entry> = panel.log().entries().collect();
+    let said: Vec<&str> = entries.iter().filter_map(|e| match e { Entry::Aether { text, .. } => Some(text.as_str()), _ => None }).collect();
+    assert_eq!(said, ["Integración diferida int-1 lista."]);
+    assert!(matches!(entries.last(), Some(Entry::Confirm { .. })), "the card stays last, to be answered");
+}
+
 // ---- Choosing a message to act on (`pick`) ----------------------------------------------------------------------------
 
 /// A question, an answer that cites, one with code and the answer of another turn.

@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { Worker } from 'node:worker_threads';
-import { acquireBuildSlot, environment, extractFailedTests, isPidAlive, semaphoreDir, semaphoreSlots, steps, tempDir, writeVerifyReceipt } from './verify.mjs';
+import { acquireBuildSlot, environment, extractFailedTests, freeRunningBinaries, isPidAlive, semaphoreDir, semaphoreSlots, steps, tempDir, writeVerifyReceipt } from './verify.mjs';
 
 test('quick type-checks both crates and runs the script tests; full runs every test of both and npm test', () => {
   const quick = steps('quick');
@@ -25,6 +25,58 @@ test('quick type-checks both crates and runs the script tests; full runs every t
     ['cargo', ['build', '--manifest-path', 'crates/aether-worktrees/Cargo.toml'], '.'],
   ]);
   assert.equal(steps('other'), null);
+});
+
+test('release builds the five optimised binaries, and it is what this repository runs to rebuild', () => {
+  assert.deepEqual(steps('release'), [
+    ['cargo', ['build', '--release', '--bin', 'aether-tui', '--bin', 'aether-observer', '--bin', 'agent-radar-history', '--bin', 'aether-agy-statusline'], 'src-tauri'],
+    ['cargo', ['build', '--release', '--manifest-path', 'crates/aether-worktrees/Cargo.toml'], '.'],
+  ]);
+  const project = JSON.parse(fs.readFileSync(new URL('../.aether/project.json', import.meta.url), 'utf8'));
+  assert.deepEqual(project.build.steps, [{ run: 'node scripts/verify.mjs release' }]);
+});
+
+test('a running .exe is set aside so a release build can replace it, and a working copy stays in its place', { skip: process.platform !== 'win32' }, async (t) => {
+  const release = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'aether-running-exe-')), 'release');
+  const deps = path.join(release, 'deps');
+  fs.mkdirSync(deps, { recursive: true });
+  // As cargo leaves it: the binary and a hard link to it in `deps`.
+  const [exe, linked, idle] = [path.join(release, 'aether-tui.exe'), path.join(deps, 'aether_tui-1a2b.exe'), path.join(release, 'aether-observer.exe')];
+  fs.copyFileSync(process.execPath, linked);
+  fs.linkSync(linked, exe);
+  fs.writeFileSync(idle, 'not running');
+  const app = spawn(exe, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  const closed = new Promise((done) => app.once('exit', done));
+  t.after(async () => {
+    app.kill();
+    await closed;
+    fs.rmSync(path.dirname(release), { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  });
+  await new Promise((done, fail) => { app.once('spawn', done); app.once('error', fail); });
+  for (const file of [exe, linked]) assert.throws(() => fs.closeSync(fs.openSync(file, 'r+')), 'Windows refuses to write a running image');
+  const before = fs.statSync(exe);
+
+  assert.deepEqual(freeRunningBinaries(release), ['aether-tui.exe', 'aether_tui-1a2b.exe']);
+
+  for (const file of [exe, linked]) {
+    assert.equal(fs.statSync(file).size, before.size, `${path.basename(file)} still starts if the build fails`);
+    assert.equal(Math.round(fs.statSync(file).mtimeMs), Math.round(before.mtimeMs), 'cargo and the launcher see the same date');
+    fs.writeFileSync(file, 'the new build');
+  }
+  assert.ok(isPidAlive(app.pid), 'the open app is not touched');
+  assert.equal(fs.readFileSync(idle, 'utf8'), 'not running');
+  assert.deepEqual(freeRunningBinaries(release), [], 'nothing is in use any more');
+  const aside = () => [release, deps].flatMap((dir) => fs.readdirSync(dir)).filter((name) => name.includes('.exe.old-'));
+  assert.ok(aside().length >= 1, 'the image the app runs from is kept while it is open');
+
+  app.kill();
+  await closed;
+  assert.deepEqual(freeRunningBinaries(release), []);
+  assert.deepEqual(aside(), [], 'and removed by the next build once the app is closed');
+});
+
+test('a release folder that does not exist yet has nothing in use', () => {
+  assert.deepEqual(freeRunningBinaries(path.join(os.tmpdir(), 'aether-no-such-release')), []);
 });
 
 test('coordinator wraps the original argv only outside a live lease', async (t) => {
@@ -56,11 +108,11 @@ test('Windows cargo test bounds Git fan-out without overriding explicit thread c
   for (const extra of [['--test-threads=4'], ['--test-threads', '3']]) {
     assert.deepEqual(forStep(steps('full', ['--lib', '--', ...extra])[0]), base);
   }
-  for (const step of [npm, ...steps('quick'), ...steps('build')]) assert.deepEqual(forStep(step), base);
+  for (const step of [npm, ...steps('quick'), ...steps('build'), ...steps('release')]) assert.deepEqual(forStep(step), base);
 });
 
 test('the main crate runs from src-tauri, where cargo reads the fast linker config', () => {
-  for (const level of ['quick', 'full', 'build']) assert.equal(steps(level)[0][2], 'src-tauri');
+  for (const level of ['quick', 'full', 'build', 'release']) assert.equal(steps(level)[0][2], 'src-tauri');
 });
 
 test('the temp folder is next to the checkout, never inside it, and isolated per worktree', () => {
@@ -573,7 +625,7 @@ test('verify usage exits without acquiring a slot or running the plan', () => {
     });
     assert.equal(result.status, 2);
     assert.equal(result.stdout, '');
-    assert.equal(result.stderr, 'uso: node scripts/verify.mjs quick|full|build [-- <argumentos de cargo test>]\n');
+    assert.equal(result.stderr, 'uso: node scripts/verify.mjs quick|full|build|release [-- <argumentos de cargo test>]\n');
     assert.deepEqual(fs.readdirSync(dir), []);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

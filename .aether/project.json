@@ -10,7 +10,7 @@
     "timeoutSecs": 2700
   },
   "build": {
-    "steps": [ { "run": "node scripts/verify.mjs build" } ],
+    "steps": [ { "run": "node scripts/verify.mjs release" } ],
     "timeoutSecs": 1800
   }
 }
