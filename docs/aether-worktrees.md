@@ -760,8 +760,12 @@ otra sesión de AETHER:
 | Te hizo una pregunta, o se cortó por un error después de programar el lote (por ejemplo, por límite de uso) | Espera y te avisa una vez. |
 | 2 minutos en silencio, con cambios sin commitear o un merge a medias | Espera el commit. A los 10 minutos te avisa una vez. |
 | 2 minutos en silencio y todo en su rama, o ya no hay agente | Terminó. |
-| No puede leer las terminales | Espera. A los 10 minutos te avisa una vez. |
+| No puede leer las terminales, o solo queda una consola activa en el worktree | Espera. A los 10 minutos te avisa una vez. |
 
+- **Un agente en una terminal que no es de AETHER** cuenta igual, hasta 2 horas después de su
+  última actividad.
+- **Lo que pasó antes de tu pedido no hace esperar.** Si un agente ya había cerrado su turno con
+  una pregunta o un error, la tarjeta lo dice y su rama entra como está.
 - **Una operación a la vez.** Si hay otra en curso en el repositorio, o una pregunta abierta en
   el chat, el lote espera su turno.
 - **Lo que ya no hace falta, queda fuera.** Una rama que entretanto se integró por otra vía, o

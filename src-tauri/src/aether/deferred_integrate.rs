@@ -938,7 +938,7 @@ impl Aether {
             }
         }
         if let Some(sight) = &sight {
-            notes.extend(awaiting::known_not_ready(&item, &missions, sight));
+            notes.extend(awaiting::left_before(&item, &missions, sight));
         }
         notes.extend(warnings(&*self.runner, &plan, &item));
         Ok((item, notes))

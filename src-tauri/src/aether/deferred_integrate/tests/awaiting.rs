@@ -5,6 +5,7 @@ use crate::aether::worktree_tools::tests::{add_worktree, commit_file, git_head, 
 use crate::aether::Call;
 use crate::assistant::actions::Terminals;
 use crate::model::{Agent, AgentEvent, Kind};
+use crate::terminal::console::PROGRAM_SHELL;
 use crate::terminal::protocol::{ExpectedOwner, ProgramInfo, SessionInfo, TermError};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -38,7 +39,7 @@ impl Terminals for Host {
     fn tail(&self, _: &str, _: usize) -> Result<Vec<String>, TermError> { Ok(vec![]) }
 }
 
-pub(super) struct Case { pub(super) repo: TempRepo, pub(super) h: Harness, pub(super) host: Arc<Host> }
+pub(super) struct Case { pub(super) h: Harness, pub(super) host: Arc<Host>, pub(super) repo: TempRepo }
 
 /// «uno» and «dos»: a branch with a commit each and, in its worktree, an agent whose terminal has been quiet for a while.
 pub(super) fn case() -> Case {
@@ -65,6 +66,12 @@ impl Case {
     pub(super) fn terminal(&self, slug: &str, change: impl FnOnce(&mut SessionInfo)) {
         change(self.host.list.lock().unwrap().iter_mut().find(|t| t.title == slug).unwrap());
     }
+
+    /// Leaves the agent of `slug` in a terminal that is not AETHER's.
+    fn outside(&self, slug: &str) { self.host.list.lock().unwrap().retain(|t| t.title != slug); }
+
+    /// From now on a silence of `ms` is quiet.
+    pub(super) fn quiet_after(&self, ms: u64) { *self.h.aether.settle.lock().unwrap() = watch::Settle { active_ms: 10, idle_ms: ms, max_ms: 60_000 }; }
 
     /// An event of the agent of `slug`, `ago` ms old.
     fn event(&self, slug: &str, kind: Kind, ago: u64, change: impl FnOnce(&mut AgentEvent)) {
@@ -165,7 +172,9 @@ fn an_agent_at_a_question_is_waited_for_and_said_once() {
     // One that had closed its turn asking «¿algo más?» is answered by asking for its branch.
     c.event("dos", Kind::TurnEnd, QUIET, |e| e.asks = true);
     c.event("uno", Kind::ToolStart, QUIET, |e| e.tool = Some("AskUserQuestion".into()));
-    c.ask("confirm_when_ready");
+    let said = c.ask("confirm_when_ready");
+    assert!(said.contains("El agente de «dos» cerró su turno con una pregunta: su rama entra como está."), "{said}");
+    assert!(!said.contains("El agente de «uno» cerró"), "{said}");
     assert_eq!((c.look(), c.look()), ("waiting".into(), "waiting".into()));
     assert_eq!(c.waiting_on(), ["uno (te espera en su terminal)"]);
     assert!(c.said().len() == 1 && c.said()[0].contains("te hizo una pregunta"), "{:?}", c.said());
@@ -180,12 +189,74 @@ fn an_agent_at_a_question_is_waited_for_and_said_once() {
 #[test]
 fn a_question_counts_too_in_a_terminal_that_is_not_of_aether() {
     let c = case();
-    c.host.list.lock().unwrap().retain(|t| t.title != "uno");
+    c.outside("uno");
     c.event("uno", Kind::ToolStart, QUIET, |e| e.tool = Some("AskUserQuestion".into()));
     c.ask("confirm_when_ready");
     assert_eq!((c.look(), c.waiting_on()), ("waiting".into(), vec!["uno (te espera en su terminal)".into()]));
+    c.event("uno", Kind::SessionEnd, 0, |_| {});
+    assert_eq!(c.look(), "ready", "it closed: nobody is there");
+}
+
+#[test]
+fn an_agent_in_a_terminal_that_is_not_of_aether_is_waited_for_like_the_others() {
+    let c = case();
+    c.outside("uno");
+    // It closes its turn with its tests running in the background.
+    c.event("uno", Kind::Prompt, QUIET + 2, |_| {});
+    c.event("uno", Kind::ToolStart, QUIET + 1, |e| { e.tool = Some("Bash".into()); e.text = Some(r#"{"command":"cargo test","run_in_background":true}"#.into()); });
+    c.event("uno", Kind::TurnEnd, QUIET, |_| {});
+    c.ask("confirm_when_ready");
+    assert_eq!((c.look(), c.waiting_on()), ("waiting".into(), vec!["uno (espera 1 proceso en segundo plano)".into()]));
+
+    // It goes on, and closes again with something to commit.
+    std::fs::write(c.tree("uno").join("a medias.txt"), "x").unwrap();
     c.event("uno", Kind::Prompt, 0, |_| {});
     c.event("uno", Kind::TurnEnd, 0, |_| {});
+    assert_eq!((c.look(), c.waiting_on()), ("waiting".into(), vec!["uno".into()]), "a turn that has just closed is no silence");
+    c.quiet_after(20);
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!((c.look(), c.look()), ("waiting".into(), "waiting".into()));
+    assert_eq!(c.waiting_on(), ["uno (1 cambio sin commitear)"]);
+    assert!(c.said().len() == 1 && c.said()[0].contains("1 cambio sin commitear"), "{:?}", c.said());
+    commit_file(&c.tree("uno"), "a medias.txt", "x");
+    assert_eq!(c.look(), "ready");
+}
+
+#[test]
+fn an_agent_whose_terminal_was_opened_in_another_folder_is_waited_for_too() {
+    let c = case();
+    c.terminal("uno", |t| t.cwd = c.repo.repo.to_string_lossy().into_owned());
+    c.event("uno", Kind::Prompt, 1, |_| {});
+    c.event("uno", Kind::TurnEnd, 0, |_| {});
+    c.ask("confirm_when_ready");
+    assert_eq!((c.look(), c.waiting_on()), ("waiting".into(), vec!["uno".into()]));
+    c.quiet_after(20);
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(c.look(), "ready");
+}
+
+#[test]
+fn an_agent_outside_aether_that_gave_no_sign_for_hours_is_gone() {
+    let c = case();
+    c.outside("uno");
+    c.event("uno", Kind::TurnEnd, 3 * 60 * 60 * 1000, |_| {});
+    std::fs::write(c.tree("uno").join("a medias.txt"), "x").unwrap();
+    let said = c.ask("confirm_when_ready");
+    assert!(said.starts_with("refused:") && said.contains("sin commitear"), "nobody is there to commit it: {said}");
+}
+
+#[test]
+fn a_console_that_keeps_writing_holds_the_batch_and_is_said_once_after_a_while() {
+    let c = case();
+    // A server the user left on, say.
+    c.terminal("uno", |t| { t.program = PROGRAM_SHELL.into(); t.linked_session_id = None; t.idle_ms = Some(500); });
+    c.ask("confirm_when_ready");
+    assert_eq!((c.look(), c.waiting_on()), ("waiting".into(), vec!["uno (una consola sigue activa ahí)".into()]));
+    assert_eq!(c.said(), Vec::<String>::new());
+    c.h.aether.scheduled.items.lock().unwrap()[0].created_ms -= LONG;
+    assert_eq!((c.look(), c.look()), ("waiting".into(), "waiting".into()));
+    assert!(c.said().len() == 1 && c.said()[0].contains("una consola abierta en su worktree sigue activa"), "{:?}", c.said());
+    c.terminal("uno", |t| t.idle_ms = Some(QUIET));
     assert_eq!(c.look(), "ready");
 }
 
@@ -195,7 +266,8 @@ fn an_agent_whose_turn_was_cut_short_since_then_is_waited_for_until_it_goes_on()
     // Before the batch was asked for: whoever asked knew it, and wants the branch as it is.
     c.event("dos", Kind::Error, QUIET, |_| {});
     c.terminal("uno", |t| t.idle_ms = Some(500));
-    c.ask("confirm_when_ready");
+    let said = c.ask("confirm_when_ready");
+    assert!(said.contains("El agente de «dos» se detuvo por un error: su rama entra como está."), "{said}");
     assert_eq!(c.waiting_on(), ["uno"]);
 
     // It runs into its usage limit.
@@ -219,9 +291,9 @@ fn a_session_at_work_counts_while_its_terminal_lives_or_none_is_known() {
     assert_eq!((c.look(), c.waiting_on()), ("waiting".into(), vec!["uno".into()]));
 
     // The host forgot its terminal, or never had it: it works somewhere else.
-    c.host.list.lock().unwrap().retain(|t| t.title != "uno");
+    c.outside("uno");
     assert_eq!(c.look(), "waiting");
-    c.event("uno", Kind::TurnEnd, 0, |_| {});
+    c.event("uno", Kind::SessionEnd, 0, |_| {});
     assert_eq!(c.look(), "ready");
 }
 
@@ -263,7 +335,7 @@ fn terminals_that_stay_unreadable_are_said_once() {
     let c = case();
     c.host.broken.store(true, Ordering::SeqCst);
     c.ask("confirm_when_ready");
-    *c.h.aether.settle.lock().unwrap() = watch::Settle { active_ms: 10, idle_ms: 20, max_ms: 60_000 };
+    c.quiet_after(20);
     assert_eq!(c.look(), "waiting");
     assert_eq!(c.said(), Vec::<String>::new(), "it may be a hiccup");
     std::thread::sleep(Duration::from_millis(120));
@@ -416,9 +488,9 @@ fn a_watch_that_ended_before_the_work_or_a_stop_of_the_user_does_not_fail_the_ba
 #[test]
 fn it_looks_again_by_itself_until_the_batch_goes_in() {
     let c = case();
-    c.h.aether.attach();
     // A silence of 60 ms is quiet here, so it looks every 10 ms.
-    *c.h.aether.settle.lock().unwrap() = watch::Settle { active_ms: 10, idle_ms: 60, max_ms: 60_000 };
+    c.quiet_after(60);
+    c.h.aether.attach();
     c.terminal("uno", |t| t.idle_ms = Some(1));
     c.ask("confirm_when_ready");
     std::thread::sleep(Duration::from_millis(200));
