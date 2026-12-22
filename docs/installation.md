@@ -118,7 +118,7 @@ cd ..
 cargo build --release --manifest-path crates/aether-worktrees/Cargo.toml
 ```
 
-Con las rutas predeterminadas, los cuatro primeros quedan en `src-tauri/target/release/` y el quinto en `crates/aether-worktrees/target/release/`. Si configuraste `CARGO_TARGET_DIR` la salida puede estar en otro directorio. Una compilación local no instala el lanzador npm ni actualiza un ejecutable global anterior.
+Con las rutas predeterminadas, los cuatro primeros quedan en `src-tauri/target/release/` y el quinto en `crates/aether-worktrees/target/release/`. Si configuraste `CARGO_TARGET_DIR` la salida puede estar en otro directorio. `node scripts/verify.mjs release` ejecuta los dos comandos, espera su turno de compilación y funciona aunque Aether esté abierto desde uno de esos ejecutables. Una compilación local no instala el lanzador npm ni actualiza un ejecutable global anterior.
 
 ## Linux: escritorio, SSH y WSL
 

@@ -581,9 +581,10 @@ de integración en `merge`. Declara como regenerables `.codegraph`, `.atl`,
 `src-tauri/gen` y `src-tauri/.tmp`. Para `verify`, los pasos `quick` y `full`
 ejecutan respectivamente `node scripts/verify.mjs quick` y
 `node scripts/verify.mjs full`; cada paso tiene un límite de 2700 segundos.
-`build.steps` ejecuta `node scripts/verify.mjs build`, con límite de 1800
-segundos. Esta configuración describe operaciones disponibles: no las ejecutes
-como parte de una consulta de solo lectura.
+`build.steps` ejecuta `node scripts/verify.mjs release`, que genera los
+ejecutables optimizados [aunque Aether esté abierto](development.md), con límite
+de 1800 segundos. Esta configuración describe operaciones disponibles: no las
+ejecutes como parte de una consulta de solo lectura.
 
 | Clave | Tipo | Efecto | Por defecto |
 |---|---|---|---|

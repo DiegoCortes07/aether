@@ -3,7 +3,9 @@
 //
 //   node scripts/verify.mjs quick   type-checks both Rust crates and their tests and runs the standalone script tests
 //   node scripts/verify.mjs full    what CI runs: every Rust test of both crates, then `npm test` (the script tests)
-//   node scripts/verify.mjs build   compiles both Rust crates
+//   node scripts/verify.mjs build   compiles both Rust crates (development profile)
+//   node scripts/verify.mjs release compiles the five optimised binaries, also while Aether runs from one of them;
+//                                   it is the build step of this repository (`.aether/project.json`)
 //
 // Extra arguments after `--` go to the Rust test run of the main crate, to run only what a change touches:
 //   node scripts/verify.mjs full -- --lib aether::dispatch
@@ -28,6 +30,7 @@ export const SEMAPHORE_DIR_ENV = 'AETHER_BUILD_SEMAPHORE_DIR';
 export const SEMAPHORE_SLOTS_ENV = 'AETHER_BUILD_SLOTS';
 export const SEMAPHORE_HELD_ENV = 'AETHER_BUILD_SEMAPHORE_HELD';
 
+const RELEASE_BINS = ['aether-tui', 'aether-observer', 'agent-radar-history', 'aether-agy-statusline'];
 const DEFAULT_SLOTS = 1;
 const DEFAULT_POLL_MS = 150;
 const DEFAULT_REMINDER_MS = 10_000;
@@ -55,7 +58,52 @@ export function steps(level, extra = []) {
       ['cargo', ['build', '--manifest-path', 'crates/aether-worktrees/Cargo.toml'], '.'],
     ];
   }
+  if (level === 'release') {
+    return [
+      ['cargo', ['build', '--release', ...RELEASE_BINS.flatMap((bin) => ['--bin', bin])], 'src-tauri'],
+      ['cargo', ['build', '--release', '--manifest-path', 'crates/aether-worktrees/Cargo.toml'], '.'],
+    ];
+  }
   return null;
+}
+
+// The `release` folder a step writes to, asked to cargo itself so CARGO_TARGET_DIR and every config file count.
+function releaseDir(args, cwd, env) {
+  const manifest = args.indexOf('--manifest-path');
+  const asked = spawnSync('cargo', ['metadata', '--no-deps', '--format-version', '1', ...(manifest === -1 ? [] : args.slice(manifest, manifest + 2))],
+    { cwd, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 16 * 1024 * 1024 });
+  try { return path.join(JSON.parse(asked.stdout).target_directory, 'release'); } catch { return null; }
+}
+
+// Windows never lets a running .exe be overwritten or deleted, but it does let it be renamed. Each one in use in cargo's
+// `release` folder (and in its `deps`, the same file under another name) is set aside and a copy takes its place: the open
+// app goes on running, cargo can write, and there is a working .exe at every moment, even if the build fails. What an
+// earlier build set aside is deleted once nothing runs from it. Returns the names that were in use.
+export function freeRunningBinaries(release) {
+  if (process.platform !== 'win32') return [];
+  const inUse = [];
+  for (const dir of [release, path.join(release, 'deps')]) {
+    let names = [];
+    try { names = fs.readdirSync(dir); } catch { continue; }
+    for (const name of names) {
+      const file = path.join(dir, name);
+      if (/\.exe\.old-[0-9a-f-]+$/i.test(name)) {
+        try { fs.unlinkSync(file); } catch {}
+        continue;
+      }
+      if (!/\.exe$/i.test(name)) continue;
+      try { fs.closeSync(fs.openSync(file, 'r+')); continue; } catch (err) { if (err?.code === 'ENOENT') continue; }
+      const aside = `${file}.old-${randomUUID()}`;
+      try { fs.renameSync(file, aside); } catch { continue; }
+      try { fs.copyFileSync(aside, file); } catch (err) {
+        fs.rmSync(file, { force: true });
+        fs.renameSync(aside, file);
+        throw err;
+      }
+      inUse.push(name);
+    }
+  }
+  return inUse;
 }
 
 // The environment every step runs in: the temp folder below, the held build-semaphore marker (for anti-deadlock
@@ -442,7 +490,7 @@ export function coordinationCommand(env, argv) {
 async function main() {
   const plan = steps(level, extra);
   if (!plan) {
-    console.error('uso: node scripts/verify.mjs quick|full|build [-- <argumentos de cargo test>]');
+    console.error('uso: node scripts/verify.mjs quick|full|build|release [-- <argumentos de cargo test>]');
     return 2;
   }
 
@@ -468,7 +516,10 @@ async function main() {
     fs.mkdirSync(temp, { recursive: true });
     const env = environment(process.env, temp, onPath, guard.heldEnvValue);
     if (env.RUSTC_WRAPPER === 'sccache' && !process.env.RUSTC_WRAPPER) console.error('caché de compilación: sccache');
-    const startHead = level === 'build' ? null : cleanHead(root);
+    const checks = level === 'quick' || level === 'full';
+    const startHead = checks ? cleanHead(root) : null;
+    const outputs = new Set();
+    let inUse = 0;
     const report = [];
     const failedTests = [];
     let failed = false;
@@ -477,6 +528,11 @@ async function main() {
       if (failed) { report.push(`no ejecutado   ${label}`); continue; }
       console.error(`\n== ${label}`);
       const started = Date.now();
+      const release = level === 'release' ? releaseDir(args, path.join(root, folder), env) : null;
+      if (release) {
+        outputs.add(release);
+        inUse += freeRunningBinaries(release).length;
+      }
       // `.cmd` shims need a shell on Windows; every argument here is fixed text or the caller's own test filter.
       const done = await runStep(program, args, path.join(root, folder), env);
       const seconds = ((Date.now() - started) / 1000).toFixed(1);
@@ -489,8 +545,10 @@ async function main() {
       report.push(`${failed ? 'FALLÓ' : 'ok   '} ${seconds.padStart(7)} s  ${label}`);
     }
     try { writeVerifyReceipt(root, { level, passed: !failed, failedTests, startHead, filtered: extra.length > 0 }); } catch {}
-    console.error(`\n${level === 'build' ? 'Compilación' : `Verificación ${level}`}:`);
+    console.error(`\n${checks ? `Verificación ${level}` : level === 'release' ? 'Compilación release' : 'Compilación'}:`);
     for (const line of report) console.error(`  ${line}`);
+    if (!failed) for (const dir of outputs) console.error(`  ejecutables en ${dir}`);
+    if (!failed && inUse > 0) console.error('  Aether estaba abierto desde uno de ellos: ciérralo y vuelve a abrirlo para usar la versión nueva.');
     if (failedTests.length > 0) console.error(`  Tests fallidos: ${failedTests.join(', ')}`);
     return failed ? 1 : 0;
   } finally {
