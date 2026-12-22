@@ -336,11 +336,11 @@ pub(super) fn holding(item: &DeferredIntegration, missions: &[Mission], sight: R
     }).collect()
 }
 
-/// What a batch should not settle without the user: work that was cut short since it was asked for, that waits for an
-/// answer nobody gave, or that its own agent closed saying is not ready.
+/// What a batch should not settle without the user, in it or only waited for: work that was cut short since it was asked
+/// for, that waits for an answer nobody gave, or that its own agent closed saying is not ready.
 pub(super) fn doubts(item: &DeferredIntegration, missions: &[Mission], sight: &Sight) -> Vec<String> {
     let since = |ts: u64| ts > item.created_ms;
-    item.missions.iter().filter_map(|who| {
+    item.awaited().filter_map(|who| {
         let mission = mission_of(who, missions);
         let hosted = hosted_of(mission);
         let stopped = mission.is_some_and(|m| m.settled_ms.is_some_and(since) && m.settled.as_deref().is_some_and(|why| why.starts_with(watch::STOPPED_BY_USER)));

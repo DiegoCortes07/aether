@@ -133,9 +133,11 @@ fn a_branch_it_only_waits_for_needs_no_mission_either() {
     let said = c.schedule(json!({ "branches": ["uno"], "wait_for": ["dos"] }));
     assert!(said.contains("espero a [dos]"), "{said}");
     assert_eq!(c.look(), "waiting");
-    c.terminal("dos", |t| t.idle_ms = Some(QUIET));
+    c.event("dos", Kind::ToolStart, 0, |e| e.tool = Some("Bash".into()));
+    c.terminal("dos", |t| t.alive = false);
     assert_eq!(c.look(), "ready");
     assert_eq!(c.h.aether.scheduled.list()[0].branches(), ["aether/uno-a1b2c3"]);
+    assert!(c.said()[0].contains("El agente de «dos» se detuvo a medio trabajo."), "{:?}", c.said());
 }
 
 #[test]
